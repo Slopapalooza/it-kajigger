@@ -247,6 +247,12 @@ export default function AntivirusSection() {
         />
         <ManagedSettings />
         <SettingGroup title="Response" description="These apply whether or not Defender's settings are managed." />
+        <BoolSetting
+          path="defender_alerts"
+          fallback={true}
+          label="Alert when Defender is off"
+          help="The Antivirus health condition raises an alert when Defender is disabled, real-time protection is off, or its definitions are old. Devices where Windows reports another active antivirus never get these alerts. Turn this off for devices protected by a product Windows does not report."
+        />
         <ChoiceSetting
           path="on_threat.lockdown"
           label="Lock down the device automatically"

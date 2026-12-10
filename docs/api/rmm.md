@@ -257,6 +257,7 @@ Policy `config` (every key optional):
     "threat_actions": { "low": "quarantine", "moderate": "quarantine", "high": "quarantine", "severe": "remove" },   // quarantine | remove | allow
     "asr_rules": { "<rule guid, lowercase>": "block | audit | warn | off" },   // attack surface reduction; unlisted rules are not managed
     "asr_allow_own_programs": true,  // default true: while the prevalence rule (01443614-...) is block or warn, exempt the agent's and ITKJ Remote's folders from it
+    "defender_alerts": true,  // default true: the av_health condition alerts when Defender is off or out of date and no other antivirus is active (server only)
     "on_threat": { "lockdown": "never | severe | high | any", "create_ticket": true, "alert_severity": "critical" }
   },
   "lockdown": { "allow": ["203.0.113.10", "10.0.0.0/8", "dc01.corp.local"], "allow_dns": true, "allow_dhcp": true, "message": "..." },
@@ -286,7 +287,7 @@ Condition types and `params`:
 | `offline` | `duration_minutes` | device not connected for the duration (one per policy) |
 | `reboot_pending` | `duration_hours` | |
 | `uptime` | `threshold_days` | |
-| `av_health` | `max_signature_age_days` | Defender disabled, real-time protection off, or definitions too old |
+| `av_health` | `max_signature_age_days` | Defender disabled, in passive mode, real-time protection off, or definitions too old, while Windows reports no other active antivirus; never when the policy sets `antivirus.defender_alerts` to false |
 | `patch_failed` | | a patch failed to install |
 | `service` | `name`, `state` (`stopped`), `duration_minutes` | Windows service not running (checked by the agent) |
 | `process` | `name`, `state` (`running`|`not_running`), `duration_minutes` | (checked by the agent) |

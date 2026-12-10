@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -273,13 +274,7 @@ func (m *module) evalConditions(ctx context.Context, deviceID int64, mt *metrics
 		from devices d where id = $1`, deviceID).Scan(&rebootPending, &avRaw, &failedPatches); err != nil {
 		return
 	}
-	var av struct {
-		Status struct {
-			RealtimeEnabled  *bool    `json:"realtime_enabled"`
-			AntivirusEnabled *bool    `json:"antivirus_enabled"`
-			SignatureAgeDays *float64 `json:"signature_age_days"`
-		} `json:"status"`
-	}
+	var av avInventory
 	_ = json.Unmarshal(avRaw, &av)
 	now := time.Now()
 	var current map[string]fields.Current // custom field values, loaded when a condition needs them
@@ -333,15 +328,8 @@ func (m *module) evalConditions(ctx context.Context, deviceID int64, mt *metrics
 			}
 		case "av_health":
 			if applicable = len(avRaw) > 2; applicable {
-				maxAge := c.num("max_signature_age_days", 7)
-				switch {
-				case av.Status.AntivirusEnabled != nil && !*av.Status.AntivirusEnabled:
-					breached, msg = true, "Microsoft Defender antivirus is disabled"
-				case av.Status.RealtimeEnabled != nil && !*av.Status.RealtimeEnabled:
-					breached, msg = true, "Real-time protection is turned off"
-				case av.Status.SignatureAgeDays != nil && *av.Status.SignatureAgeDays > maxAge:
-					breached, msg = true, fmt.Sprintf("Antivirus definitions are %.0f days old", *av.Status.SignatureAgeDays)
-				}
+				msg = av.problem(defenderAlertsOn(ep), c.num("max_signature_age_days", 7))
+				breached = msg != ""
 			}
 		case "patch_failed":
 			breached, msg = failedPatches > 0, fmt.Sprintf("%d patch(es) failed to install", failedPatches)
@@ -376,6 +364,64 @@ func (m *module) evalConditions(ctx context.Context, deviceID int64, mt *metrics
 		m.raiseAlert(ctx, alertInput{DeviceID: deviceID, Key: key, Kind: c.Type, Severity: c.Severity, Title: nonEmpty(c.Name, msg),
 			Message: msg, Notify: c.notify(), CreateTicket: c.CreateTicket, RunScriptID: c.RunScriptID})
 	}
+}
+
+// avInventory is the part of a device's antivirus inventory (devices.av) that health and alerts read.
+type avInventory struct {
+	Status *struct {
+		RealtimeEnabled  *bool    `json:"realtime_enabled"`
+		AntivirusEnabled *bool    `json:"antivirus_enabled"`
+		SignatureAgeDays *float64 `json:"signature_age_days"`
+		RunningMode      string   `json:"running_mode"`
+	} `json:"status"`
+	// OtherProducts are the antivirus products besides Defender that Windows Security Center reports.
+	OtherProducts []struct {
+		Name    string `json:"name"`
+		Enabled *bool  `json:"enabled"`
+	} `json:"other_products"`
+}
+
+// otherActive reports whether Windows reports an antivirus besides Defender as on. Then Defender being off or in
+// passive mode is expected: Windows turns it off when another product registers.
+func (v avInventory) otherActive() bool {
+	for _, p := range v.OtherProducts {
+		if p.Enabled == nil || *p.Enabled {
+			return true
+		}
+	}
+	return false
+}
+
+// passiveMode matches Defender's running modes beside another antivirus ("Passive Mode", "EDR Block Mode").
+var passiveMode = regexp.MustCompile(`(?i)passive|edr block`)
+
+// problem is what the av_health condition reports for this inventory, "" when there is nothing to report. It
+// reports nothing while another antivirus is active, nor when the policy turns Defender alerts off
+// (antivirus.defender_alerts).
+func (v avInventory) problem(defenderAlerts bool, maxAgeDays float64) string {
+	if v.otherActive() || !defenderAlerts || v.Status == nil {
+		return ""
+	}
+	s := v.Status
+	switch {
+	case s.AntivirusEnabled != nil && !*s.AntivirusEnabled:
+		return "Microsoft Defender antivirus is disabled, and no other antivirus is active"
+	case passiveMode.MatchString(s.RunningMode):
+		return "Microsoft Defender is in passive mode, and no other antivirus is active"
+	case s.RealtimeEnabled != nil && !*s.RealtimeEnabled:
+		return "Real-time protection is turned off"
+	case s.SignatureAgeDays != nil && *s.SignatureAgeDays > maxAgeDays:
+		return fmt.Sprintf("Antivirus definitions are %.0f days old", *s.SignatureAgeDays)
+	}
+	return ""
+}
+
+// defenderAlertsOn reads antivirus.defender_alerts (default on): whether a device is alerted about Defender being
+// off or out of date when no other antivirus is active. It applies whether or not the policy manages Defender.
+func defenderAlertsOn(ep *effectivePolicy) bool {
+	av, _ := ep.Raw["antivirus"].(map[string]any)
+	on, ok := av["defender_alerts"].(bool)
+	return !ok || on
 }
 
 // onAgentCondition handles a triggered/reset event for a condition the agent evaluates.

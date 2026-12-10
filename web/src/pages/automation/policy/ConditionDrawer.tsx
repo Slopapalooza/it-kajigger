@@ -77,7 +77,7 @@ export const CONDITION_TYPES: Record<ConditionType, TypeInfo> = {
     fields: [{ key: "threshold_days", label: "Running for more than", kind: "number", suffix: "days", min: 1, max: 3650 }],
   },
   av_health: {
-    label: "Antivirus health", description: "Defender is disabled, real-time protection is off, or definitions are old.", icon: ShieldAlert, defaultName: "Antivirus needs attention", defaultSeverity: "major",
+    label: "Antivirus health", description: "Defender is disabled, real-time protection is off, or definitions are old, while no other antivirus is active.", icon: ShieldAlert, defaultName: "Antivirus needs attention", defaultSeverity: "major",
     defaults: { max_signature_age_days: 7 },
     fields: [{ key: "max_signature_age_days", label: "Definitions older than", kind: "number", suffix: "days", min: 1, max: 365 }],
   },
