@@ -183,6 +183,9 @@ jobs:
           UPDATER_DIGEST: ${{ steps.updater.outputs.digest }}
           PRE: ${{ steps.v.outputs.prerelease }}
         run: |
+          # actions/checkout leaves a lightweight copy of the tag, whose contents are the commit message: fetch the
+          # annotated tag itself so its annotation becomes the notes.
+          git fetch --force origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
           git tag -l --format='%(contents)' "$GITHUB_REF_NAME" > notes.md
           {
             echo
