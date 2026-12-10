@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 19:50:42 -0500
+Subject: [PATCH 12/15] Never report that the public server is in use
+
+using_public_server() was true whenever no rendezvous server is
+configured. The viewer never has one configured (the launch link brings
+it), so it was treated as a public-server client: custom frame rates
+were capped on relayed sessions and the public-server hints applied.
+There is no public server in this build, so the answer is always no.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/common.rs | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/src/common.rs b/src/common.rs
+index 57199215f..14f22fb97 100644
+--- a/src/common.rs
++++ b/src/common.rs
+@@ -2481,7 +2481,10 @@ pub fn create_symmetric_key_msg(their_pk_b: [u8; 32]) -> (Bytes, Bytes, secretbo
+ 
+ #[inline]
+ pub fn using_public_server() -> bool {
+-    crate::get_custom_rendezvous_server(get_option("custom-rendezvous-server")).is_empty()
++    // ITKJ Remote: there is no public server. Upstream answers "yes" whenever no server is
++    // configured, which is always the case for the viewer (its server comes from the launch
++    // link) and would cap its frame rate and show upstream's "set up your own server" hints.
++    false
+ }
+ 
+ pub struct ThrottledInterval {

@@ -1,0 +1,162 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 00:24:28 -0500
+Subject: [PATCH 17/20] Name the IT-Kajigger technician in the device's
+ connection window
+
+The connection window and the Accept prompt on the device named the
+controlling side by what the viewer says about itself: the Windows user
+name of the technician's computer and a viewer ID that is registered
+nowhere ("Kjadmin (285805788)"). Neither tells the device's user who is
+asking.
+
+The IT-Kajigger server now signs the technician's display name into the
+session token, and the rendezvous server passes it to the device in
+ControlledContext.conn_audit_ref as "<session reference>|<name>". The
+protocol has no field for it, and packing it there leaves the shared
+protocol definitions (libs/hbb_common) unpatched. The device splits the
+value: reports to the server carry the reference alone, as before, and
+the connection window shows "<name> (IT-Kajigger)". The name is reduced
+to one line of at most 64 characters. Without a name nothing changes.
+
+The viewer cannot set this: the rendezvous server discards any
+controlled_context a viewer sends and builds its own from the verified
+token.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/itkj.rs              | 56 ++++++++++++++++++++++++++++++++++++++++
+ src/server/connection.rs | 35 ++++++++++++++++++++++---
+ 2 files changed, 87 insertions(+), 4 deletions(-)
+
+diff --git a/src/itkj.rs b/src/itkj.rs
+index 9f70f6d70..3d21daa2a 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -261,6 +261,37 @@ pub const ERR_NOT_VERIFIED: &str =
+ pub const ERR_NO_SERVER: &str = "No rendezvous server is configured";
+ pub const ERR_NO_PUBLIC_SERVER: &str = "No public server is available in this build";
+ 
++/// Shown in place of the viewer's ID in the device's connection window when the technician's
++/// name comes from IT-Kajigger: "Dana Smith (IT-Kajigger)".
++pub const CONTROLLER_ID_LABEL: &str = "IT-Kajigger";
++/// Separates the session reference from the technician's name in
++/// `ControlledContext.conn_audit_ref`.
++pub const AUDIT_REF_NAME_SEPARATOR: char = '|';
++const CONTROLLER_NAME_MAX_CHARS: usize = 64;
++
++/// The rendezvous server fills `ControlledContext.conn_audit_ref` from the session token that
++/// the IT-Kajigger server signed: the session reference, optionally followed by `|` and the
++/// technician's display name. The protocol has no field of its own for the name, and this way
++/// the shared protocol definitions stay untouched. Returns (reference, name); the name is
++/// empty when there is none.
++pub fn split_audit_ref(value: &str) -> (&str, &str) {
++    match value.split_once(AUDIT_REF_NAME_SEPARATOR) {
++        Some((reference, name)) => (reference, name),
++        None => (value, ""),
++    }
++}
++
++/// A name fit to show to the device's user: one line, no control characters, at most 64
++/// characters.
++pub fn clean_controller_name(name: &str) -> String {
++    name.chars()
++        .filter(|c| !c.is_control())
++        .take(CONTROLLER_NAME_MAX_CHARS)
++        .collect::<String>()
++        .trim()
++        .to_owned()
++}
++
+ /// Shown in the viewer when a technician or the server ends the session from IT-Kajigger. The
+ /// word "manually" matters: `client::check_if_retry` does not reconnect after a text with it.
+ pub const CLOSED_BY_SERVER: &str = "The session was ended manually from IT-Kajigger.";
+@@ -277,3 +308,28 @@ pub fn is_final_error(text: &str) -> bool {
+     .iter()
+     .any(|message| text.contains(message))
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn audit_ref_with_and_without_a_name() {
++        assert_eq!(split_audit_ref("abc"), ("abc", ""));
++        assert_eq!(split_audit_ref("abc|Dana Smith"), ("abc", "Dana Smith"));
++        assert_eq!(split_audit_ref("abc|a|b"), ("abc", "a|b"));
++        assert_eq!(split_audit_ref(""), ("", ""));
++    }
++
++    #[test]
++    fn controller_name_is_one_short_line() {
++        assert_eq!(clean_controller_name("  Dana\r\nSmith\t "), "DanaSmith");
++        assert_eq!(clean_controller_name(&"x".repeat(200)).chars().count(), 64);
++        assert_eq!(clean_controller_name(" \n "), "");
++    }
++
++    #[test]
++    fn ending_a_session_from_the_server_is_not_retried() {
++        assert!(CLOSED_BY_SERVER.to_lowercase().contains("manually"));
++    }
++}
+diff --git a/src/server/connection.rs b/src/server/connection.rs
+index 7cebf83e8..540bb9e5c 100644
+--- a/src/server/connection.rs
++++ b/src/server/connection.rs
+@@ -1583,10 +1583,13 @@ impl Connection {
+     }
+ 
+     fn conn_audit_ref(&self) -> Option<&str> {
+-        let audit_ref = self
+-            .controlled_context
+-            .as_ref()
+-            .map(|c| c.conn_audit_ref.as_str())?;
++        // ITKJ Remote: the rendezvous server may append the technician's name to the
++        // reference (see `itkj::split_audit_ref`). Reports carry the reference alone.
++        let (audit_ref, _) = crate::itkj::split_audit_ref(
++            self.controlled_context
++                .as_ref()
++                .map(|c| c.conn_audit_ref.as_str())?,
++        );
+         if audit_ref.is_empty() {
+             None
+         } else {
+@@ -1594,6 +1597,22 @@ impl Connection {
+         }
+     }
+ 
++    /// ITKJ Remote: the technician's name as the IT-Kajigger server signed it into the session
++    /// token and the rendezvous server passed it on. None for a connection without one.
++    fn controller_name(&self) -> Option<String> {
++        let (_, name) = crate::itkj::split_audit_ref(
++            self.controlled_context
++                .as_ref()
++                .map(|c| c.conn_audit_ref.as_str())?,
++        );
++        let name = crate::itkj::clean_controller_name(name);
++        if name.is_empty() {
++            None
++        } else {
++            Some(name)
++        }
++    }
++
+     fn post_conn_audit(&self, v: Value) {
+         if self.server_audit_conn.is_empty() {
+             return;
+@@ -2435,6 +2454,14 @@ impl Connection {
+     }
+ 
+     fn try_start_cm(&mut self, peer_id: String, name: String, authorized: bool) {
++        // ITKJ Remote: the connection window and the Accept prompt name the technician as
++        // IT-Kajigger knows them. What the viewer says about itself (the Windows user name of
++        // the technician's computer and an ID that is registered nowhere) is used only when
++        // the session carries no name; it still goes into the audit report unchanged.
++        let (peer_id, name) = match self.controller_name() {
++            Some(technician) => (crate::itkj::CONTROLLER_ID_LABEL.to_owned(), technician),
++            None => (peer_id, name),
++        };
+         self.send_to_cm(ipc::Data::Login {
+             id: self.inner.id(),
+             is_file_transfer: self.file_transfer.is_some(),

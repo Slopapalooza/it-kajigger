@@ -1,0 +1,167 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 19:46:01 -0500
+Subject: [PATCH 09/15] Name the executable after the flavor and brand its
+ version resource
+
+- flutter/windows/runner/CMakeLists.txt: the output file is
+  ITKJ-Remote.exe or ITKJ-Remote-Viewer.exe, chosen by ITKJ_FLAVOR at
+  configure time. The CMake target (BINARY_NAME) is unchanged.
+- Runner.rc: CompanyName "ITKJ"; FileDescription and ProductName
+  "ITKJ Remote" / "ITKJ Remote Viewer"; InternalName and OriginalFilename
+  follow the executable. Upstream's LegalCopyright line is kept.
+- build.py: checks that the expected executable was built, removes one
+  left behind by a build of the other flavor, and passes the right name
+  to the portable packer.
+- install_me(): renames the copied executable to "<app name>.exe" when
+  the installer runs under another file name (update_me() already did),
+  because the service and the uninstall entry point at that name.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ build.py                              | 28 ++++++++++++++++++++++++++-
+ flutter/windows/runner/CMakeLists.txt | 12 ++++++++++++
+ flutter/windows/runner/Runner.rc      | 21 +++++++++++++++-----
+ src/platform/windows.rs               |  5 +++++
+ 4 files changed, 60 insertions(+), 6 deletions(-)
+
+diff --git a/build.py b/build.py
+index e2bb14406..d655315e9 100755
+--- a/build.py
++++ b/build.py
+@@ -35,6 +35,31 @@ else:
+ flutter_build_dir_2 = f'flutter/{flutter_build_dir}'
+ skip_cargo = False
+ 
++# ITKJ Remote: the Windows executable is named after the app name of the flavor being built
++# (ITKJ_FLAVOR: host by default, or viewer). flutter/windows/runner/CMakeLists.txt sets the name.
++ITKJ_EXE_NAMES = {'host': 'ITKJ-Remote.exe', 'viewer': 'ITKJ-Remote-Viewer.exe'}
++
++
++def itkj_exe_name():
++    flavor = os.environ.get('ITKJ_FLAVOR') or 'host'
++    if flavor not in ITKJ_EXE_NAMES:
++        print(f'ITKJ_FLAVOR must be host or viewer, not {flavor!r}')
++        exit(-1)
++    return ITKJ_EXE_NAMES[flavor]
++
++
++def itkj_check_windows_output():
++    exe_name = itkj_exe_name()
++    if not os.path.exists(os.path.join(flutter_build_dir_2, exe_name)):
++        print(f'flutter build did not produce {flutter_build_dir_2}{exe_name}')
++        exit(-1)
++    # An executable left behind by a build of the other flavor (or of upstream) must not ship.
++    for stale in list(ITKJ_EXE_NAMES.values()) + ['rustdesk.exe']:
++        path = os.path.join(flutter_build_dir_2, stale)
++        if stale != exe_name and os.path.exists(path):
++            print(f'removing stale {path}')
++            os.remove(path)
++
+ 
+ def get_deb_arch() -> str:
+     custom_arch = os.environ.get("DEB_ARCH")
+@@ -872,6 +897,7 @@ def build_flutter_windows(version, features, skip_portable_pack):
+     os.chdir('flutter')
+     system2('flutter build windows --release')
+     os.chdir('..')
++    itkj_check_windows_output()
+     shutil.copy2('target/release/deps/dylib_virtual_display.dll',
+                  flutter_build_dir_2)
+     if skip_portable_pack:
+@@ -879,7 +905,7 @@ def build_flutter_windows(version, features, skip_portable_pack):
+     os.chdir('libs/portable')
+     system2('pip3 install -r requirements.txt')
+     system2(
+-        f'python3 ./generate.py -f ../../{flutter_build_dir_2} -o . -e ../../{flutter_build_dir_2}/rustdesk.exe')
++        f'python3 ./generate.py -f ../../{flutter_build_dir_2} -o . -e ../../{flutter_build_dir_2}/{itkj_exe_name()}')
+     os.chdir('../..')
+     if os.path.exists('./rustdesk_portable.exe'):
+         os.replace('./target/release/rustdesk-portable-packer.exe',
+diff --git a/flutter/windows/runner/CMakeLists.txt b/flutter/windows/runner/CMakeLists.txt
+index 2dbf0a973..af9645cd1 100644
+--- a/flutter/windows/runner/CMakeLists.txt
++++ b/flutter/windows/runner/CMakeLists.txt
+@@ -17,6 +17,18 @@ add_executable(${BINARY_NAME} WIN32
+   "runner.exe.manifest"
+ )
+ 
++# ITKJ Remote: the executable is named after the app name of the flavor being built, chosen
++# with the ITKJ_FLAVOR environment variable (host by default, or viewer; the Rust side reads
++# the same variable). BINARY_NAME, the CMake target, stays "rustdesk" so the Flutter tool finds
++# what it expects; only the file name changes. ITKJ_VIEWER selects the viewer's strings in
++# Runner.rc.
++if("$ENV{ITKJ_FLAVOR}" STREQUAL "viewer")
++  set_target_properties(${BINARY_NAME} PROPERTIES OUTPUT_NAME "ITKJ-Remote-Viewer")
++  target_compile_definitions(${BINARY_NAME} PRIVATE "ITKJ_VIEWER")
++else()
++  set_target_properties(${BINARY_NAME} PROPERTIES OUTPUT_NAME "ITKJ-Remote")
++endif()
++
+ # Apply the standard set of build settings. This can be removed for applications
+ # that need different build settings.
+ apply_standard_settings(${BINARY_NAME})
+diff --git a/flutter/windows/runner/Runner.rc b/flutter/windows/runner/Runner.rc
+index 88d18544e..f8005fa2a 100644
+--- a/flutter/windows/runner/Runner.rc
++++ b/flutter/windows/runner/Runner.rc
+@@ -72,6 +72,17 @@ IDI_APP_ICON            ICON                    "resources\\app_icon.ico"
+ #define VERSION_AS_STRING "1.0.0"
+ #endif
+ 
++// ITKJ Remote: runner/CMakeLists.txt defines ITKJ_VIEWER when the viewer flavor is built.
++#ifdef ITKJ_VIEWER
++#define ITKJ_PRODUCT_NAME "ITKJ Remote Viewer"
++#define ITKJ_INTERNAL_NAME "ITKJ-Remote-Viewer"
++#define ITKJ_ORIGINAL_FILENAME "ITKJ-Remote-Viewer.exe"
++#else
++#define ITKJ_PRODUCT_NAME "ITKJ Remote"
++#define ITKJ_INTERNAL_NAME "ITKJ-Remote"
++#define ITKJ_ORIGINAL_FILENAME "ITKJ-Remote.exe"
++#endif
++
+ VS_VERSION_INFO VERSIONINFO
+  FILEVERSION VERSION_AS_NUMBER
+  PRODUCTVERSION VERSION_AS_NUMBER
+@@ -89,13 +100,13 @@ BEGIN
+     BEGIN
+         BLOCK "040904e4"
+         BEGIN
+-            VALUE "CompanyName", "Purslane Tech Pte. Ltd." "\0"
+-            VALUE "FileDescription", "RustDesk Remote Desktop" "\0"
++            VALUE "CompanyName", "ITKJ" "\0"
++            VALUE "FileDescription", ITKJ_PRODUCT_NAME "\0"
+             VALUE "FileVersion", VERSION_AS_STRING "\0"
+-            VALUE "InternalName", "rustdesk" "\0"
++            VALUE "InternalName", ITKJ_INTERNAL_NAME "\0"
+             VALUE "LegalCopyright", "Copyright © 2026 Purslane Tech Pte. Ltd. All rights reserved." "\0"
+-            VALUE "OriginalFilename", "rustdesk.exe" "\0"
+-            VALUE "ProductName", "RustDesk" "\0"
++            VALUE "OriginalFilename", ITKJ_ORIGINAL_FILENAME "\0"
++            VALUE "ProductName", ITKJ_PRODUCT_NAME "\0"
+             VALUE "ProductVersion", VERSION_AS_STRING "\0"
+         END
+     END
+diff --git a/src/platform/windows.rs b/src/platform/windows.rs
+index adeefff89..330ffa2cc 100644
+--- a/src/platform/windows.rs
++++ b/src/platform/windows.rs
+@@ -1790,6 +1790,7 @@ copy /Y \"{tmp_path}\\{app_name} Tray.lnk\" \"%PROGRAMDATA%\\Microsoft\\Windows\
+ chcp 65001
+ md \"{path}\"
+ {copy_exe}
++{rename_exe}
+ reg add {subkey} /f
+ reg add {subkey} /f /v DisplayIcon /t REG_SZ /d \"{display_icon}\"
+ reg add {subkey} /f /v DisplayName /t REG_SZ /d \"{app_name}\"
+@@ -1821,6 +1822,10 @@ copy /Y \"{tmp_path}\\Uninstall {app_name}.lnk\" \"{path}\\\"
+         sleep = if debug { "timeout 300" } else { "" },
+         dels = if debug { "" } else { &dels },
+         copy_exe = copy_exe_cmd(&src_exe, &exe, &path)?,
++        // ITKJ Remote: the service, the shortcuts, and the uninstall entry all point at
++        // "<app name>.exe". Rename the copied executable when the installer runs under another
++        // file name, as update_me() already does, instead of leaving them dangling.
++        rename_exe = rename_exe_cmd(&src_exe, &path)?,
+         import_config = get_import_config(&exe),
+     );
+     run_cmds(

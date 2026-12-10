@@ -1,0 +1,120 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 21:33:06 -0500
+Subject: [PATCH 09/14] Fetch the token key without following redirects,
+ reading a bounded body
+
+- reqwest follows up to ten redirects by default, also from https to
+  plain http and to another host. The check of ITKJ_SERVER_URL (https,
+  or plain http on the local network only) then said nothing about where
+  the key really came from: a redirect at the configured address handed
+  the fetch to a place that check would have refused. A redirect is now
+  an error, and ITKJ_SERVER_URL must name the server itself.
+- The response was read in full before the 4 KiB size check, so a large
+  or endless answer was held in memory. The body is now read only up to
+  that limit; a larger Content-Length is refused before reading.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/itkj.rs | 73 +++++++++++++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 71 insertions(+), 2 deletions(-)
+
+diff --git a/src/itkj.rs b/src/itkj.rs
+index e14134f..830e850 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -393,16 +393,30 @@ fn is_local_host(host: &str) -> bool {
+     }
+ }
+ 
++/// One `GET` of the token key. Redirects are not followed: the URL is the one the operator
++/// chose and `token_key_url` checked, and a redirect could lead from https to plain http or to
++/// another host. The body is read up to `KEY_RESPONSE_MAX` bytes and no further.
+ #[tokio::main(flavor = "current_thread")]
+ async fn fetch_key(url: &str) -> ResultType<sign::PublicKey> {
+     let client = reqwest::Client::builder()
+         .timeout(KEY_FETCH_TIMEOUT)
++        .redirect(reqwest::redirect::Policy::none())
+         .build()?;
+-    let res = client.get(url).send().await?;
++    let mut res = client.get(url).send().await?;
+     if !res.status().is_success() {
+         bail!("HTTP status {}", res.status());
+     }
+-    parse_key_response(&res.bytes().await?)
++    if res.content_length().unwrap_or(0) > KEY_RESPONSE_MAX as u64 {
++        bail!("response is larger than {KEY_RESPONSE_MAX} bytes");
++    }
++    let mut body = Vec::new();
++    while let Some(chunk) = res.chunk().await? {
++        if body.len() + chunk.len() > KEY_RESPONSE_MAX {
++            bail!("response is larger than {KEY_RESPONSE_MAX} bytes");
++        }
++        body.extend_from_slice(&chunk);
++    }
++    parse_key_response(&body)
+ }
+ 
+ fn current_key() -> Option<sign::PublicKey> {
+@@ -1041,6 +1055,61 @@ mod tests {
+         }
+     }
+ 
++    /// Serves one canned HTTP answer on 127.0.0.1 and returns the URL to fetch.
++    fn serve_once(answer: Vec<u8>) -> String {
++        use std::io::{Read, Write};
++        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
++        let url = format!("http://{}/remote/v1/token-key", listener.local_addr().unwrap());
++        std::thread::spawn(move || {
++            if let Ok((mut stream, _)) = listener.accept() {
++                let mut request = [0u8; 2048];
++                let _ = stream.read(&mut request);
++                let _ = stream.write_all(&answer);
++            }
++        });
++        url
++    }
++
++    fn http_answer(status: &str, headers: &[&str], body: &[u8]) -> Vec<u8> {
++        let mut out = format!("HTTP/1.1 {status}").into_bytes();
++        for header in headers.iter().chain(&["Connection: close", ""]) {
++            out.extend_from_slice(b"\r\n");
++            out.extend_from_slice(header.as_bytes());
++        }
++        out.extend_from_slice(b"\r\n");
++        out.extend_from_slice(body);
++        out
++    }
++
++    #[test]
++    fn the_token_key_is_fetched_without_redirects_and_with_a_bounded_body() {
++        let (pk, _) = sign::gen_keypair();
++        let body = format!(
++            r#"{{"public_key":"{}","algorithm":"ed25519"}}"#,
++            base64::encode(pk.as_ref())
++        );
++        let length = format!("Content-Length: {}", body.len());
++        let good = http_answer("200 OK", &[&length], body.as_bytes());
++        assert_eq!(fetch_key(&serve_once(good)).unwrap(), pk);
++        // A redirect is an error, wherever it points.
++        let redirect = http_answer(
++            "302 Found",
++            &["Location: http://attacker.example/remote/v1/token-key", "Content-Length: 0"],
++            b"",
++        );
++        let err = format!("{:#}", fetch_key(&serve_once(redirect)).unwrap_err());
++        assert!(err.contains("302"), "{err}");
++        // Too large by its Content-Length, and too large without one (read until close).
++        let big = vec![b' '; KEY_RESPONSE_MAX + 1];
++        let length = format!("Content-Length: {}", big.len());
++        let declared = http_answer("200 OK", &[&length], &big);
++        let err = format!("{:#}", fetch_key(&serve_once(declared)).unwrap_err());
++        assert!(err.contains("larger"), "{err}");
++        let endless = http_answer("200 OK", &[], &vec![b' '; KEY_RESPONSE_MAX * 4]);
++        let err = format!("{:#}", fetch_key(&serve_once(endless)).unwrap_err());
++        assert!(err.contains("larger"), "{err}");
++    }
++
+     #[test]
+     fn fail_limit_reads_the_setting() {
+         assert_eq!(fail_limit(None), DEFAULT_FAIL_LIMIT);

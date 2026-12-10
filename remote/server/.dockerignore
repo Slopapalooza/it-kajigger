@@ -1,0 +1,3 @@
+# The build only needs the patches; the source is cloned inside the build.
+*
+!patches

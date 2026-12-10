@@ -1,0 +1,67 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 21:31:01 -0500
+Subject: [PATCH 29/54] Ignore settings pushed in heartbeat replies
+
+While a connection is open the device posts a heartbeat to its API
+server, and upstream applies any "strategy" in the reply: a map of
+options written straight into the configuration. The filter in front of
+it keeps out the server addresses, the key, and a few credentials, but
+nothing else. Every option the host fixes only as a default could be
+changed that way: approve-mode, verification-method, and the
+enable-* permissions that patch 0028 turns off (terminal, tunnel, and
+the rest).
+
+IT-Kajigger never sends a strategy; the agent alone configures the
+module. Whoever can answer the heartbeat could, though: anyone on the
+network path where IT-Kajigger runs on plain http (the agent allows
+that when its own server URL is http), or anyone who can make the
+request fall back to the rendezvous link (next commit). The host now
+logs and ignores a strategy. The rest of the reply (the connections to
+close, a request for system information) is handled as before.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/hbbs_http/sync.rs |  6 +++++-
+ src/itkj.rs           | 11 +++++++++++
+ 2 files changed, 16 insertions(+), 1 deletion(-)
+
+diff --git a/src/hbbs_http/sync.rs b/src/hbbs_http/sync.rs
+index 17cb0a4d4..f52a80aef 100644
+--- a/src/hbbs_http/sync.rs
++++ b/src/hbbs_http/sync.rs
+@@ -270,7 +270,11 @@ async fn start_hbbs_sync_async() {
+                                 }
+                         }
+                         if let Some(strategy) = rsp.remove("strategy") {
+-                            if let Ok(strategy) = serde_json::from_value::<StrategyOptions>(strategy) {
++                            // ITKJ Remote: settings come from the RMM agent only (see
++                            // `itkj::accepts_server_strategy`).
++                            if !crate::itkj::accepts_server_strategy() {
++                                hbb_common::throttled_log!(API_LOG_INTERVAL, warn, "Ignored the settings in a heartbeat reply: this build is configured by its RMM agent only");
++                            } else if let Ok(strategy) = serde_json::from_value::<StrategyOptions>(strategy) {
+                                 #[cfg(all(target_os = "linux", feature = "drm"))]
+                                 let drm_capture_was_on = crate::platform::linux::drm_capture_enabled();
+                                 let result = handle_config_options(strategy.config_options).await;
+diff --git a/src/itkj.rs b/src/itkj.rs
+index 4c0b225dd..a4b452f5e 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -149,6 +149,17 @@ pub fn is_privacy_mode_available() -> bool {
+ 
+ pub const PRIVACY_MODE_UNAVAILABLE: &str = "Privacy mode is not available in this build";
+ 
++/// Whether a heartbeat reply from the API server may change this installation's settings
++/// (upstream's "strategy", which its paid server uses to push options). Never: the RMM agent is
++/// the only one that configures the module, and IT-Kajigger sends no strategy. Taking one would
++/// let whoever answers the heartbeat set every option that is only a default here, among them
++/// `approve-mode`, `verification-method`, and the `enable-*` permissions. The heartbeat travels
++/// over plain `http` where IT-Kajigger itself does.
++#[inline]
++pub fn accepts_server_strategy() -> bool {
++    false
++}
++
+ /// What a connection may use only when its IT-Kajigger session token allows it. The token
+ /// already denies each of these per connection; on the device they default to off as well, so
+ /// that a connection whose token says nothing about one never falls back to upstream's "on".

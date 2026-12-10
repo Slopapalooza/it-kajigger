@@ -1,0 +1,75 @@
+[package]
+name = "itkj-native-uac-proto"
+description = "Research only: prototype gates P0-P7 for the native UAC route. See docs/research/native-uac-prototype.md"
+version = "0.0.1"
+edition = "2021"
+license = "AGPL-3.0-only"
+publish = false
+
+# A workspace of its own: this prototype is never part of the agent build, its tests, or a release.
+[workspace]
+
+[lib]
+name = "itkj_native_uac_proto"
+crate-type = ["cdylib", "rlib"]
+path = "src/lib.rs"
+
+[[bin]]
+name = "native-uac-proto"
+path = "src/bin/native-uac-proto/main.rs"
+
+# Product-neutral lab observer (no credential provider, no broker): drives/observes the real JIT
+# product on the throwaway product-lab VM. Reuses the prototype's lab/user modules via #[path].
+[[bin]]
+name = "lab-observer"
+path = "src/bin/lab-observer/main.rs"
+
+# A program with an elevation manifest (requireAdministrator): the "started from Explorer" target of P1.
+[[bin]]
+name = "proto-target"
+path = "src/bin/proto-target.rs"
+
+[dependencies]
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-core = "0.61"
+windows = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Gdi",
+  "Win32_NetworkManagement_NetManagement",
+  "Win32_Security",
+  "Win32_Security_Authentication_Identity",
+  "Win32_Security_Authorization",
+  "Win32_Security_Credentials",
+  "Win32_Security_Cryptography",
+  "Win32_Security_Cryptography_Catalog",
+  "Win32_Security_Cryptography_Sip",
+  "Win32_Security_WinTrust",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Com",
+  "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_Environment",
+  "Win32_System_IO",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Ole",
+  "Win32_System_Pipes",
+  "Win32_System_Registry",
+  "Win32_System_RemoteDesktop",
+  "Win32_System_Services",
+  "Win32_System_StationsAndDesktops",
+  "Win32_System_SystemInformation",
+  "Win32_System_SystemServices",
+  "Win32_System_Threading",
+  "Win32_System_Variant",
+  "Win32_UI_Accessibility",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_Shell",
+  "Win32_UI_Shell_PropertiesSystem",
+  "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = "s"
+codegen-units = 1
+strip = true

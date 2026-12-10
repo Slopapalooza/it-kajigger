@@ -1,0 +1,234 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 13:30:41 -0500
+Subject: [PATCH 95/99] Viewer: clipboard data goes to a device only for a
+ current offer it asked for
+
+Patch 0059 lets the viewer answer the device's clipboard requests only
+for the file formats it offered that device. Two gaps remained:
+
+- The offer was never withdrawn. When the technician copied files, then
+  copied something without a file list (text, or a mail attachment,
+  which carries file contents without one), no new offer went out, and
+  the device could still ask for the file formats and read whatever the
+  clipboard held by then, an attachment's name and contents included.
+  A request now counts only while the clipboard still holds a list of
+  copied files; otherwise the old offer is dropped and the request is
+  refused. (Copying other files sends a new offer, as before.)
+- An answer was sent whenever this side's clipboard produced one. Two
+  sessions to the same device share one clipboard channel, so one
+  session could send out the answer to the other's request. Each
+  session now counts the device requests it passed on and sends at
+  most one answer per request.
+
+A new test drives a session's own message handlers: a request for
+CF_UNICODETEXT (format 13) from a modified device is refused and an
+answer arriving anyway is withheld; a request for an offered file
+format gets exactly one answer; after the technician copies something
+other than files, the offer no longer holds. The host is unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/client/io_loop.rs | 91 +++++++++++++++++++++++++++++++++++++++----
+ src/itkj.rs           | 32 ++++++++++++++-
+ 2 files changed, 115 insertions(+), 8 deletions(-)
+
+diff --git a/src/client/io_loop.rs b/src/client/io_loop.rs
+index 6991305e1..efc7bdb27 100644
+--- a/src/client/io_loop.rs
++++ b/src/client/io_loop.rs
+@@ -97,6 +97,9 @@ pub struct Remote<T: InvokeUiSession> {
+     // formats), the only ones the device may ask for.
+     #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
+     offered_clip_formats: Vec<i32>,
++    // ITKJ Remote: how many of the device's data requests were passed to this side's clipboard
++    // and not yet answered (see `handle_cliprdr_msg`).
++    clip_answers_owed: u32,
+     data_count: Arc<AtomicUsize>,
+     video_format: CodecFormat,
+     elevation_requested: bool,
+@@ -151,6 +154,7 @@ impl<T: InvokeUiSession> Remote<T> {
+             client_conn_id: 0,
+             #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
+             offered_clip_formats: Vec::new(),
++            clip_answers_owed: 0,
+             data_count: Arc::new(AtomicUsize::new(0)),
+             video_format: CodecFormat::Unknown,
+             stop_voice_call_sender: None,
+@@ -527,16 +531,29 @@ impl<T: InvokeUiSession> Remote<T> {
+                     let files_offered = !view_only && server_file_transfer_enabled && file_transfer_enabled;
+                     // ITKJ Remote: an answer with clipboard data goes out only while the device
+                     // may have files from this side at all.
+-                    if !files_offered
+-                        && matches!(
+-                            &clip,
+-                            clipboard::ClipboardFile::FormatDataResponse { .. }
+-                                | clipboard::ClipboardFile::FileContentsResponse { .. }
+-                        )
+-                    {
++                    let is_answer = matches!(
++                        &clip,
++                        clipboard::ClipboardFile::FormatDataResponse { .. }
++                            | clipboard::ClipboardFile::FileContentsResponse { .. }
++                    );
++                    if !files_offered && is_answer {
+                         log::warn!("Withheld clipboard data from the device: file transfer is off for this session");
+                         return;
+                     }
++                    // ITKJ Remote: and only as the answer to a request of this session's device
++                    // that was passed on (two sessions to one device share the clipboard
++                    // channel).
++                    if is_answer {
++                        if self.clip_answers_owed == 0 {
++                            hbb_common::throttled_log!(
++                                std::time::Duration::from_secs(60),
++                                warn,
++                                "Withheld clipboard data from the device: no request of this session is waiting for it"
++                            );
++                            return;
++                        }
++                        self.clip_answers_owed -= 1;
++                    }
+                     let stop = is_stopping_allowed
+                         && (view_only || !(server_file_transfer_enabled && file_transfer_enabled));
+                     log::debug!(
+@@ -2894,6 +2911,11 @@ impl<T: InvokeUiSession> Remote<T> {
+             _ => None,
+         };
+         if let Some(requested) = requested {
++            // ITKJ Remote: an offer holds only while the clipboard still holds what was offered
++            // (see `itkj::clipboard_offer_current`).
++            if !crate::itkj::clipboard_offer_current() {
++                self.offered_clip_formats.clear();
++            }
+             if !crate::itkj::viewer_answers_clipboard_request(
+                 file_transfer_enabled,
+                 &self.offered_clip_formats,
+@@ -2907,6 +2929,7 @@ impl<T: InvokeUiSession> Remote<T> {
+                 );
+                 return;
+             }
++            self.clip_answers_owed = (self.clip_answers_owed + 1).min(MAX_CLIP_ANSWERS_OWED);
+         }
+         log::debug!(
+                 "Process clipboard message from server peer, stop: {}, is_stopping_allowed: {}, file_transfer_enabled: {}",
+@@ -3243,6 +3266,9 @@ impl Drop for VideoThread {
+     }
+ }
+ 
++/// ITKJ Remote: how many unanswered clipboard data requests of the device a session remembers.
++const MAX_CLIP_ANSWERS_OWED: u32 = 256;
++
+ #[cfg(test)]
+ #[cfg(feature = "flutter")]
+ mod tests {
+@@ -3311,6 +3337,57 @@ mod tests {
+         );
+     }
+ 
++    fn format_data_request(format: i32) -> base::message_proto::Cliprdr {
++        crate::clipboard_file::clip_2_msg(clipboard::ClipboardFile::FormatDataRequest {
++            requested_format_id: format,
++        })
++        .take_cliprdr()
++    }
++
++    fn format_data_response() -> Option<clipboard::ClipboardFile> {
++        Some(clipboard::ClipboardFile::FormatDataResponse {
++            msg_flags: 1,
++            format_data: b"what the technician copied".to_vec(),
++        })
++    }
++
++    // ITKJ Remote: a modified device asks for CF_UNICODETEXT (13), for a format it was offered
++    // after the clipboard changed, and gets an answer only for a request of its own that was
++    // passed on, once.
++    #[cfg(target_os = "windows")]
++    #[tokio::test]
++    async fn a_device_gets_clipboard_data_only_for_a_current_offer_it_asked_for() {
++        let (mut remote, mut peer, mut far) = remote_and_peer().await;
++        remote.is_connected = true;
++        remote.handler.lc.write().unwrap().config.enable_file_copy_paste.v = true;
++        *remote.handler.server_file_transfer_enabled.write().unwrap() = true;
++        *remote.handler.server_keyboard_enabled.write().unwrap() = true;
++        let (fgd, fc) = (0xC0A1, 0xC0A2);
++        remote.offered_clip_formats = vec![fgd, fc];
++        crate::itkj::tests::set_clipboard_has_files(Some(true));
++
++        // Text: never offered, so refused, and an answer arriving anyway is withheld.
++        remote.handle_cliprdr_msg(format_data_request(13), &mut peer).await;
++        assert_eq!(remote.clip_answers_owed, 0);
++        remote.handle_local_clipboard_msg(&mut peer, format_data_response()).await;
++        assert!(!arrives(&mut far).await, "clipboard data went out for format 13");
++
++        // A file format that was offered: passed on, and its one answer goes out, once.
++        remote.handle_cliprdr_msg(format_data_request(fgd), &mut peer).await;
++        assert_eq!(remote.clip_answers_owed, 1);
++        remote.handle_local_clipboard_msg(&mut peer, format_data_response()).await;
++        assert!(arrives(&mut far).await, "the answer to an offered format was held back");
++        remote.handle_local_clipboard_msg(&mut peer, format_data_response()).await;
++        assert!(!arrives(&mut far).await, "a second answer went out for one request");
++
++        // The technician copied something other than files since: the offer no longer holds.
++        crate::itkj::tests::set_clipboard_has_files(Some(false));
++        remote.handle_cliprdr_msg(format_data_request(fgd), &mut peer).await;
++        assert_eq!(remote.clip_answers_owed, 0);
++        assert!(remote.offered_clip_formats.is_empty());
++        crate::itkj::tests::set_clipboard_has_files(None);
++    }
++
+     #[tokio::test]
+     async fn manual_fps_update_allows_the_same_automatic_limit_again() {
+         let (mut remote, mut peer, mut far) = remote_and_peer().await;
+diff --git a/src/itkj.rs b/src/itkj.rs
+index a0bfccafa..07950a14a 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -677,6 +677,26 @@ pub fn viewer_answers_clipboard_request(
+         }
+ }
+ 
++/// Whether the file formats the viewer offered the device still describe the clipboard: it
++/// still holds a list of copied files (`CF_HDROP`). The viewer offers its file formats when the
++/// technician copies files. When they then copy anything without such a list (text, or an
++/// attachment from a mail program, which carries file contents without one), no new offer goes
++/// out, and the old one used to let the device read whatever the clipboard held by then under
++/// the file formats. Asking whether a format is there renders nothing. Copying other files
++/// sends a new offer. Elsewhere than Windows the viewer offers no file formats.
++pub fn clipboard_offer_current() -> bool {
++    #[cfg(test)]
++    if let Some(has_files) = tests::CLIPBOARD_HAS_FILES.with(|v| v.get()) {
++        return has_files;
++    }
++    #[cfg(windows)]
++    return unsafe {
++        winapi::um::winuser::IsClipboardFormatAvailable(winapi::um::winuser::CF_HDROP) != 0
++    };
++    #[cfg(not(windows))]
++    return true;
++}
++
+ /// Whether a host option may be shown to a process without SYSTEM or administrator rights (the
+ /// connection window reads the options to decide what to show). Not the report address, which
+ /// carries the device's report credential, nor anything that holds a secret now or could later:
+@@ -1644,9 +1664,19 @@ pub fn is_final_error(text: &str) -> bool {
+ }
+ 
+ #[cfg(test)]
+-mod tests {
++pub(crate) mod tests {
+     use super::*;
+ 
++    thread_local! {
++        pub(crate) static CLIPBOARD_HAS_FILES: std::cell::Cell<Option<bool>> =
++            const { std::cell::Cell::new(None) };
++    }
++
++    /// What `clipboard_offer_current` answers on this thread; None asks the clipboard.
++    pub(crate) fn set_clipboard_has_files(value: Option<bool>) {
++        CLIPBOARD_HAS_FILES.with(|v| v.set(value));
++    }
++
+     #[test]
+     fn audit_ref_with_and_without_a_name() {
+         assert_eq!(split_audit_ref("abc"), ("abc", ""));

@@ -1,0 +1,22 @@
+{
+  "payload": {
+    "key_id": "3097e2dee2cb4a34",
+    "signature": "zjuM4UUCajutNMnvhT5sNQsLzBPEZPIQTT3pc6OP0b+cZpZa93iShIM+IDEF7Jtdw63Pw0Lim27AzDJF1w4PCQ==",
+    "statement": "eyJ2IjoxLCJzZXEiOjEwLCJraW5kIjoibGVhc2UiLCJhdCI6IjIwMjYtMTItMDFUMTI6MDA6MDBaIiwiYm9vdF9pZCI6IjBiMDA3NWVkLTVlZWQtNGMwMC04MDAwLTAwMDAwMDAwMDAwMSIsImJvZHkiOnsiZGV0YWlscyI6WyJUaGUgYnJva2VyIGhhcyBubyByZWNvcmQgb2YgdGhpcyBsZWFzZS4iXSwibGVhc2VfaWQiOiIxZTQ1MDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDA4OTkiLCJub19yZWNvcmQiOnRydWUsInN0YXRlIjoiY2xvc3VyZV91bnZlcmlmaWVkIn19"
+  },
+  "statement": {
+    "at": "2026-12-01T12:00:00Z",
+    "body": {
+      "details": [
+        "The broker has no record of this lease."
+      ],
+      "lease_id": "1e450000-0000-4000-8000-000000000899",
+      "no_record": true,
+      "state": "closure_unverified"
+    },
+    "boot_id": "0b0075ed-5eed-4c00-8000-000000000001",
+    "kind": "lease",
+    "seq": 10,
+    "v": 1
+  }
+}

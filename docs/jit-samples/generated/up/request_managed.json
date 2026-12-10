@@ -1,0 +1,105 @@
+{
+  "payload": {
+    "key_id": "3097e2dee2cb4a34",
+    "signature": "vvwg69GTX0YkCOyOZT+hV12Z7gSQOd2HxT3jz+il5TTvn5ZeNeZBOjhd+/KnkUeYyS5+KgtUY5ipZTABEzpmDA==",
+    "statement": "eyJ2IjoxLCJzZXEiOjIsImtpbmQiOiJyZXF1ZXN0IiwiYXQiOiIyMDI2LTEyLTAxVDEyOjAwOjAwWiIsImJvb3RfaWQiOiIwYjAwNzVlZC01ZWVkLTRjMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJib2R5Ijp7ImF0dGVtcHRzIjoxLCJkaXNwbGF5X25hbWUiOiJzZXR1cC5leGUiLCJldmlkZW5jZSI6eyJhcmd1bWVudHMiOnsiZGlzcGxheSI6Ii9xdWlldCIsImV4YWN0IjoiL3F1aWV0IiwiZXhhY3RfbGVuZ3RoIjo2LCJyZWRhY3RlZCI6MCwidHJ1bmNhdGVkIjpmYWxzZX0sImNvbGxlY3RlZF9hdCI6IjIwMjYtMTItMDFUMTE6NTk6NDFaIiwiZmlsZV9pZCI6eyJmaWxlX2lkIjoiMDAwMDAwMDAwMDAxYTJiMyIsInZvbHVtZV9zZXJpYWwiOiI1ZTJmMWEwYyJ9LCJmaWxlX3R5cGUiOiJleGUiLCJsb2NhdGlvbiI6eyJvd25lcl9hbGxvd2FuY2UiOmZhbHNlLCJwcm90ZWN0ZWQiOmZhbHNlLCJyZWFzb25zIjpbInVzZXJfd3JpdGFibGVfcGFyZW50Il0sInN0YWdlZCI6dHJ1ZX0sIm9yaWdpbiI6eyJob3N0X3VybCI6Imh0dHBzOi8vZG93bmxvYWRzLmNvbnRvc28uZXhhbXBsZS9zZXR1cC5leGUiLCJyZWZlcnJlcl91cmwiOm51bGwsInpvbmVfaWQiOjN9LCJwYXRoX2ZpbmFsIjoiQzpcXFByb2dyYW1EYXRhXFxJVEtKXFxKSVRcXHN0YWdpbmdcXDFhMGNhMWEwXFxzZXR1cC5leGUiLCJwYXRoX3JlcXVlc3RlZCI6IkM6XFxVc2Vyc1xccGF0XFxEb3dubG9hZHNcXHNldHVwLmV4ZSIsInBhdGhfcmVzb2x2ZWQiOiJDOlxcVXNlcnNcXHBhdFxcRG93bmxvYWRzXFxzZXR1cC5leGUiLCJwb3N0dXJlIjp7ImRlZmVuZGVyX2FjdGl2ZSI6dHJ1ZSwicXVhcmFudGluZWQiOm51bGwsInJlYWx0aW1lIjp0cnVlfSwic2NhbiI6eyJhdCI6IjIwMjYtMTItMDFUMTE6NTk6NDBaIiwiZW5naW5lIjoiZGVmZW5kZXIiLCJlbmdpbmVfdmVyc2lvbiI6IjEuMS4yNDA5MC4xMSIsImZpbGVfaWQiOnsiZmlsZV9pZCI6IjAwMDAwMDAwMDAwMWEyYjMiLCJ2b2x1bWVfc2VyaWFsIjoiNWUyZjFhMGMifSwicmVzdWx0Ijoibm9fZGV0ZWN0aW9uIiwic2hhMjU2IjoiNGYyYzhmMGQ5YTdiM2UxYzVkNmU3ZjgwOTFhMmIzYzRkNWU2ZjcwODE5MmEzYjRjNWQ2ZTdmODA5MWEyYjNjNCIsInNpZ25hdHVyZXNfdmVyc2lvbiI6IjEuNDIxLjEyLjAiLCJ0aHJlYXQiOm51bGx9LCJzaGEyNTYiOiI0ZjJjOGYwZDlhN2IzZTFjNWQ2ZTdmODA5MWEyYjNjNGQ1ZTZmNzA4MTkyYTNiNGM1ZDZlN2Y4MDkxYTJiM2M0Iiwic2lnbmF0dXJlIjp7Imlzc3VlciI6IkNOPUV4YW1wbGUgQ29kZSBTaWduaW5nIENBIiwicmV2b2NhdGlvbiI6Im5vdF9jaGVja2VkIiwic291cmNlIjoiZW1iZWRkZWQiLCJzdGF0ZSI6InRydXN0ZWQiLCJzdWJqZWN0IjoiQ049Q29udG9zbyBMdGQuLCBPPUNvbnRvc28gTHRkLiwgQz1VUyIsInRodW1icHJpbnQiOiI4ZjQzMjg4YWQyNzJmMzEwM2I2ZmIxNDI4NDg1ZWEzMDE0YzBiY2ZlOGY0MzI4OGFkMjcyZjMxMDNiNmZiMTQyIiwidGltZXN0YW1wIjoiMjAyNi0xMC0wMVQxMjowMDowMFoifSwic2l6ZSI6MTA0ODU3NiwidmVyc2lvbiI6eyJjb21wYW55X25hbWUiOiJDb250b3NvIEx0ZC4iLCJkZXNjcmlwdGlvbiI6IkNvbnRvc28gU2V0dXAiLCJmaWxlX3ZlcnNpb24iOiI0LjIuMC4wIiwib3JpZ2luYWxfZmlsZW5hbWUiOiJzZXR1cC5leGUiLCJwcm9kdWN0X25hbWUiOiJDb250b3NvIFNldHVwIn0sIndvcmtpbmdfZGlyIjoiQzpcXFVzZXJzXFxwYXRcXERvd25sb2FkcyJ9LCJoYW5kb2ZmX2F0dGVtcHQiOm51bGwsIml0ZW1faWQiOm51bGwsImtpbmQiOiJhcHAiLCJsb2NhbF9kZWNpc2lvbiI6bnVsbCwibG9jYWxfaWQiOiIxYTBjYTFhMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDA1MDEiLCJtYW5pZmVzdF9kaWdlc3QiOiI5ZDFlMGM3YjZhNWY0ZTNkMmMxYjBhOTk4ODc3NjY1NTQ0MzMyMjExMDBmZmVlZGRjY2JiYWE5OTg4Nzc2NjU1IiwibWFuaWZlc3RfdmVyc2lvbiI6MiwibmF0aXZlIjpudWxsLCJwYXJhbXMiOm51bGwsInBhcmVudF9sZWFzZSI6bnVsbCwicmVhc29uIjoiSW5zdGFsbCB0aGUgbGFiZWwgcHJpbnRlciBkcml2ZXIiLCJyZXF1ZXN0ZXIiOnsibG9nb25faWQiOiIweDAwMDAwMDAwMDAwYTFiMmMiLCJuYW1lIjoicGF0Iiwic2Vzc2lvbl9pZCI6MSwic2lkIjoiUy0xLTUtMjEtMTAwNDMzNjM0OC0xMTc3MjM4OTE1LTY4MjAwMzMzMC0xMDAxIn0sInJvdXRlIjoibWFuYWdlZF9sYXVuY2giLCJ0aWNrZXQiOiJULTEwNDIifX0="
+  },
+  "statement": {
+    "at": "2026-12-01T12:00:00Z",
+    "body": {
+      "attempts": 1,
+      "display_name": "setup.exe",
+      "evidence": {
+        "arguments": {
+          "display": "/quiet",
+          "exact": "/quiet",
+          "exact_length": 6,
+          "redacted": 0,
+          "truncated": false
+        },
+        "collected_at": "2026-12-01T11:59:41Z",
+        "file_id": {
+          "file_id": "000000000001a2b3",
+          "volume_serial": "5e2f1a0c"
+        },
+        "file_type": "exe",
+        "location": {
+          "owner_allowance": false,
+          "protected": false,
+          "reasons": [
+            "user_writable_parent"
+          ],
+          "staged": true
+        },
+        "origin": {
+          "host_url": "https://downloads.contoso.example/setup.exe",
+          "referrer_url": null,
+          "zone_id": 3
+        },
+        "path_final": "C:\\ProgramData\\ITKJ\\JIT\\staging\\1a0ca1a0\\setup.exe",
+        "path_requested": "C:\\Users\\pat\\Downloads\\setup.exe",
+        "path_resolved": "C:\\Users\\pat\\Downloads\\setup.exe",
+        "posture": {
+          "defender_active": true,
+          "quarantined": null,
+          "realtime": true
+        },
+        "scan": {
+          "at": "2026-12-01T11:59:40Z",
+          "engine": "defender",
+          "engine_version": "1.1.24090.11",
+          "file_id": {
+            "file_id": "000000000001a2b3",
+            "volume_serial": "5e2f1a0c"
+          },
+          "result": "no_detection",
+          "sha256": "4f2c8f0d9a7b3e1c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4",
+          "signatures_version": "1.421.12.0",
+          "threat": null
+        },
+        "sha256": "4f2c8f0d9a7b3e1c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4",
+        "signature": {
+          "issuer": "CN=Example Code Signing CA",
+          "revocation": "not_checked",
+          "source": "embedded",
+          "state": "trusted",
+          "subject": "CN=Contoso Ltd., O=Contoso Ltd., C=US",
+          "thumbprint": "8f43288ad272f3103b6fb1428485ea3014c0bcfe8f43288ad272f3103b6fb142",
+          "timestamp": "2026-10-01T12:00:00Z"
+        },
+        "size": 1048576,
+        "version": {
+          "company_name": "Contoso Ltd.",
+          "description": "Contoso Setup",
+          "file_version": "4.2.0.0",
+          "original_filename": "setup.exe",
+          "product_name": "Contoso Setup"
+        },
+        "working_dir": "C:\\Users\\pat\\Downloads"
+      },
+      "handoff_attempt": null,
+      "item_id": null,
+      "kind": "app",
+      "local_decision": null,
+      "local_id": "1a0ca1a0-0000-4000-8000-000000000501",
+      "manifest_digest": "9d1e0c7b6a5f4e3d2c1b0a99887766554433221100ffeeddccbbaa9988776655",
+      "manifest_version": 2,
+      "native": null,
+      "params": null,
+      "parent_lease": null,
+      "reason": "Install the label printer driver",
+      "requester": {
+        "logon_id": "0x00000000000a1b2c",
+        "name": "pat",
+        "session_id": 1,
+        "sid": "S-1-5-21-1004336348-1177238915-682003330-1001"
+      },
+      "route": "managed_launch",
+      "ticket": "T-1042"
+    },
+    "boot_id": "0b0075ed-5eed-4c00-8000-000000000001",
+    "kind": "request",
+    "seq": 2,
+    "v": 1
+  }
+}

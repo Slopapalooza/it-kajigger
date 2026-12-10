@@ -1,0 +1,360 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 19:38:32 -0500
+Subject: [PATCH 03/15] Remove the fallback to upstream's public servers and
+ key
+
+Nothing is compiled in for ITKJ Remote: an unconfigured build must talk to
+nobody. The submodule constants (RENDEZVOUS_SERVERS, RS_PUB_KEY) are left
+alone; instead every caller in this repository goes through two wrappers
+in src/itkj.rs that drop any rustdesk.com server, so "no server" is an
+empty list or an empty string.
+
+- no default rendezvous server (mediator, NAT test, online query, IPC)
+- no default server key (get_key, secure_connection, "<id>@public")
+- no default API server (was https://admin.rustdesk.com)
+- an outgoing connection without a server fails at once with
+  "No rendezvous server is configured"
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/client.rs                 | 34 +++++++++++++++++-----------------
+ src/common.rs                 | 29 +++++++++++++++++------------
+ src/ipc.rs                    | 30 +++++++++++++++++++-----------
+ src/itkj.rs                   | 22 +++++++++++++++++++++-
+ src/rendezvous_mediator.rs    |  2 +-
+ src/trusted_devices/client.rs |  4 ++--
+ src/ui_interface.rs           |  2 +-
+ 7 files changed, 78 insertions(+), 45 deletions(-)
+
+diff --git a/src/client.rs b/src/client.rs
+index ea71ca4f6..fad9225d1 100644
+--- a/src/client.rs
++++ b/src/client.rs
+@@ -47,7 +47,7 @@ use hbb_common::{
+     bail,
+     config::{
+         self, use_ws, Config, LocalConfig, PeerConfig, PeerInfoSerde, Resolution,
+-        CONNECT_TIMEOUT, READ_TIMEOUT, RELAY_PORT, RENDEZVOUS_PORT, RENDEZVOUS_SERVERS,
++        CONNECT_TIMEOUT, READ_TIMEOUT, RELAY_PORT, RENDEZVOUS_PORT,
+     },
+     futures::future::{select_ok, BoxFuture, FutureExt},
+     get_version_number, log,
+@@ -476,18 +476,16 @@ impl Client {
+             crate::get_rendezvous_server(1_000).await
+         } else {
+             if other_server == PUBLIC_SERVER {
+-                (
+-                    check_port(RENDEZVOUS_SERVERS[0], RENDEZVOUS_PORT),
+-                    RENDEZVOUS_SERVERS[1..]
+-                        .iter()
+-                        .map(|x| x.to_string())
+-                        .collect(),
+-                    true,
+-                )
++                // ITKJ Remote: "<id>@public" meant upstream's public server. This build has none.
++                bail!("No public server is available in this build");
+             } else {
+                 (check_port(other_server, RENDEZVOUS_PORT), Vec::new(), true)
+             }
+         };
++        // ITKJ Remote: no server is compiled in, so an unconfigured build has nothing to ask.
++        if rendezvous_server.is_empty() || rendezvous_server.starts_with(':') {
++            bail!("No rendezvous server is configured");
++        }
+ 
+         // Same relay gate as the v6 socket below: under any forced relay the v6 punch cannot
+         // be used, so probing v6 reachability is wasted work on every such connection.
+@@ -1658,11 +1656,8 @@ impl Client {
+         key: &str,
+         conn: &mut Stream,
+     ) -> ResultType<Option<Vec<u8>>> {
+-        let rs_pk = get_rs_pk(if key.is_empty() {
+-            config::RS_PUB_KEY
+-        } else {
+-            key
+-        });
++        // ITKJ Remote: no fallback to the key of upstream's public server.
++        let rs_pk = get_rs_pk(key);
+         // A WebRTC channel is peer-authenticated only once its DTLS fingerprint is bound to the
+         // verified peer identity below. Once a trusted identity IS established, every binding
+         // failure fails closed: any peer able to answer WebRTC also signs its fingerprint, so a
+@@ -2925,7 +2920,8 @@ impl LoginConfigHandler {
+             let server = server_key.next().unwrap_or_default();
+             let args = server_key.next().unwrap_or_default();
+             let key = if server == PUBLIC_SERVER {
+-                config::RS_PUB_KEY.to_owned()
++                // ITKJ Remote: no public server, so no public key either.
++                String::new()
+             } else {
+                 let mut args_map: HashMap<String, &str> = HashMap::new();
+                 for arg in args.split('&') {
+@@ -3784,8 +3780,12 @@ impl LoginConfigHandler {
+     ) -> Message {
+         let my_id = Config::get_id();
+         let (my_id, pure_id) = if let Some((id, _, _)) = self.other_server.as_ref() {
+-            let server = Config::get_rendezvous_server();
+-            (format!("{my_id}@{server}"), id.clone())
++            let server = crate::itkj::rendezvous_server();
++            if server.is_empty() {
++                (my_id, id.clone())
++            } else {
++                (format!("{my_id}@{server}"), id.clone())
++            }
+         } else {
+             (my_id, self.id.clone())
+         };
+diff --git a/src/common.rs b/src/common.rs
+index 872624bda..5f16881da 100644
+--- a/src/common.rs
++++ b/src/common.rs
+@@ -747,7 +747,11 @@ pub fn test_nat_type() {
+ async fn test_nat_type_() -> ResultType<bool> {
+     log::info!("Testing nat ...");
+     let start = std::time::Instant::now();
+-    let server1 = Config::get_rendezvous_server();
++    let server1 = crate::itkj::rendezvous_server();
++    if server1.is_empty() {
++        // ITKJ Remote: nothing to test against until a server is configured.
++        return Ok(false);
++    }
+     let server2 = crate::increase_port(&server1, -1);
+     let mut msg_out = RendezvousMessage::new();
+     let serial = Config::get_serial();
+@@ -810,6 +814,8 @@ pub async fn get_rendezvous_server(ms_timeout: u64) -> (String, Vec<String>, boo
+     }
+     let mut b: Vec<String> = b
+         .drain(..)
++        // ITKJ Remote: with no server configured the list can hold an empty entry.
++        .filter(|x| !x.is_empty())
+         .map(|x| socket_client::check_port(x, config::RENDEZVOUS_PORT))
+         .collect();
+     let c = if b.contains(&a) {
+@@ -826,8 +832,8 @@ pub async fn get_rendezvous_server(ms_timeout: u64) -> (String, Vec<String>, boo
+ #[cfg(any(target_os = "android", target_os = "ios"))]
+ fn get_rendezvous_server_(_ms_timeout: u64) -> (String, Vec<String>) {
+     (
+-        Config::get_rendezvous_server(),
+-        Config::get_rendezvous_servers(),
++        crate::itkj::rendezvous_server(),
++        crate::itkj::rendezvous_servers(),
+     )
+ }
+ 
+@@ -852,7 +858,7 @@ pub async fn get_nat_type(ms_timeout: u64) -> i32 {
+ // used for client to test which server is faster in case stop-servic=Y
+ #[tokio::main(flavor = "current_thread")]
+ async fn test_rendezvous_server_() {
+-    let servers = Config::get_rendezvous_servers();
++    let servers = crate::itkj::rendezvous_servers();
+     if servers.len() <= 1 {
+         return;
+     }
+@@ -1317,7 +1323,8 @@ fn get_api_server_(api: String, custom: String) -> String {
+             return format!("http://{}", s);
+         }
+     }
+-    "https://admin.rustdesk.com".to_owned()
++    // ITKJ Remote: no fallback to upstream's API server. Empty means "no API server".
++    "".to_owned()
+ }
+ 
+ #[inline]
+@@ -1368,7 +1375,7 @@ pub fn get_local_option(key: &str) -> String {
+         || key == keys::OPTION_ENABLE_WEBRTC
+     {
+         if v.is_empty() {
+-            if !is_public(&Config::get_rendezvous_server()) {
++            if !is_public(&crate::itkj::rendezvous_server()) {
+                 return "N".to_owned();
+             }
+         }
+@@ -1462,7 +1469,7 @@ fn tcp_proxy_log_target(url: &str) -> String {
+ 
+ #[inline]
+ fn get_tcp_proxy_addr() -> String {
+-    check_port(Config::get_rendezvous_server(), RENDEZVOUS_PORT)
++    check_port(crate::itkj::rendezvous_server(), RENDEZVOUS_PORT)
+ }
+ 
+ /// Send an HTTP request via the rendezvous server's TCP proxy using protobuf.
+@@ -2172,17 +2179,15 @@ pub async fn get_key(sync: bool) -> String {
+         }
+     }
+     #[cfg(target_os = "ios")]
+-    let mut key = Config::get_option("key");
++    let key = Config::get_option("key");
+     #[cfg(not(target_os = "ios"))]
+-    let mut key = if sync {
++    let key = if sync {
+         Config::get_option("key")
+     } else {
+         let mut options = crate::ipc::get_options_async().await;
+         options.remove("key").unwrap_or_default()
+     };
+-    if key.is_empty() {
+-        key = config::RS_PUB_KEY.to_owned();
+-    }
++    // ITKJ Remote: no fallback to the key of upstream's public server.
+     key
+ }
+ 
+diff --git a/src/ipc.rs b/src/ipc.rs
+index 7e2ad0a5e..809261c81 100644
+--- a/src/ipc.rs
++++ b/src/ipc.rs
+@@ -807,7 +807,7 @@ impl CheckIfRestart {
+     pub fn new() -> CheckIfRestart {
+         CheckIfRestart {
+             stop_service: Config::get_option("stop-service"),
+-            rendezvous_servers: Config::get_rendezvous_servers(),
++            rendezvous_servers: crate::itkj::rendezvous_servers(),
+             audio_input: Config::get_option("audio-input"),
+             voice_call_input: Config::get_option("voice-call-input"),
+             ws: Config::get_option(OPTION_ALLOW_WEBSOCKET),
+@@ -828,7 +828,7 @@ impl Drop for CheckIfRestart {
+             != Config::get_option(keys::OPTION_ALLOW_INSECURE_TLS_FALLBACK);
+         if allow_insecure_tls_fallback_changed
+             || self.stop_service != Config::get_option("stop-service")
+-            || self.rendezvous_servers != Config::get_rendezvous_servers()
++            || self.rendezvous_servers != crate::itkj::rendezvous_servers()
+             || self.ws != Config::get_option(OPTION_ALLOW_WEBSOCKET)
+             || self.disable_udp != Config::get_option(keys::OPTION_DISABLE_UDP)
+             || self.api_server != Config::get_option("api-server")
+@@ -986,11 +986,11 @@ async fn handle(data: Data, stream: &mut Connection) {
+                 } else if name == "rendezvous_server" {
+                     value = Some(format!(
+                         "{},{}",
+-                        Config::get_rendezvous_server(),
+-                        Config::get_rendezvous_servers().join(",")
++                        crate::itkj::rendezvous_server(),
++                        crate::itkj::rendezvous_servers().join(",")
+                     ));
+                 } else if name == "rendezvous_servers" {
+-                    value = Some(Config::get_rendezvous_servers().join(","));
++                    value = Some(crate::itkj::rendezvous_servers().join(","));
+                 } else if name == "fingerprint" {
+                     value = if Config::get_key_confirmed() {
+                         Some(crate::common::pk_to_fingerprint(Config::get_key_pair().1))
+@@ -2010,12 +2010,15 @@ pub async fn get_rendezvous_server(ms_timeout: u64) -> (String, Vec<String>) {
+     if let Ok(Some(v)) = get_config_async("rendezvous_server", ms_timeout).await {
+         let mut urls = v.split(",");
+         let a = urls.next().unwrap_or_default().to_owned();
+-        let b: Vec<String> = urls.map(|x| x.to_owned()).collect();
++        let b: Vec<String> = urls
++            .filter(|x| !x.is_empty())
++            .map(|x| x.to_owned())
++            .collect();
+         (a, b)
+     } else {
+         (
+-            Config::get_rendezvous_server(),
+-            Config::get_rendezvous_servers(),
++            crate::itkj::rendezvous_server(),
++            crate::itkj::rendezvous_servers(),
+         )
+     }
+ }
+@@ -2113,9 +2116,14 @@ pub async fn get_nat_type(ms_timeout: u64) -> i32 {
+ 
+ pub async fn get_rendezvous_servers(ms_timeout: u64) -> Vec<String> {
+     if let Ok(Some(v)) = get_config_async("rendezvous_servers", ms_timeout).await {
+-        return v.split(',').map(|x| x.to_owned()).collect();
+-    }
+-    return Config::get_rendezvous_servers();
++        // ITKJ Remote: an empty answer means no server, not one server with an empty name.
++        return v
++            .split(',')
++            .filter(|x| !x.is_empty())
++            .map(|x| x.to_owned())
++            .collect();
++    }
++    return crate::itkj::rendezvous_servers();
+ }
+ 
+ #[inline]
+diff --git a/src/itkj.rs b/src/itkj.rs
+index 9ee85c522..49c5d7158 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -16,7 +16,7 @@
+ use std::{collections::HashMap, sync::RwLock};
+ 
+ use base::config::keys;
+-use hbb_common::config;
++use hbb_common::config::{self, Config};
+ 
+ const FLAVOR: &str = match option_env!("ITKJ_FLAVOR") {
+     Some(v) => v,
+@@ -154,3 +154,23 @@ pub fn apply_build_configuration() {
+         "use-permanent-password",
+     );
+ }
++
++/// The rendezvous servers this installation is configured with. Upstream falls back to its
++/// public server when none is set. This build has no fallback: an empty list means "talk to
++/// nobody".
++pub fn rendezvous_servers() -> Vec<String> {
++    Config::get_rendezvous_servers()
++        .into_iter()
++        .filter(|server| !crate::common::is_public(server))
++        .collect()
++}
++
++/// The preferred rendezvous server as `host:port`, or an empty string when none is configured.
++pub fn rendezvous_server() -> String {
++    let server = Config::get_rendezvous_server();
++    if crate::common::is_public(&server) {
++        String::new()
++    } else {
++        server
++    }
++}
+diff --git a/src/rendezvous_mediator.rs b/src/rendezvous_mediator.rs
+index df9817a5a..4b4019def 100644
+--- a/src/rendezvous_mediator.rs
++++ b/src/rendezvous_mediator.rs
+@@ -351,7 +351,7 @@ impl RendezvousMediator {
+                 && !crate::platform::installing_service()
+             {
+                 let mut futs = Vec::new();
+-                let servers = Config::get_rendezvous_servers();
++                let servers = crate::itkj::rendezvous_servers();
+                 SHOULD_EXIT.store(false, Ordering::SeqCst);
+                 MANUAL_RESTARTED.store(false, Ordering::SeqCst);
+                 for host in servers.clone() {
+diff --git a/src/trusted_devices/client.rs b/src/trusted_devices/client.rs
+index 96a3ae92c..1c66011ee 100644
+--- a/src/trusted_devices/client.rs
++++ b/src/trusted_devices/client.rs
+@@ -3,7 +3,7 @@ use base::message_proto::{login_response, message, LoginResponse, Message};
+ use hbb_common::{
+     anyhow::anyhow,
+     bail,
+-    config::{Config, PeerConfig, PeerInfoSerde},
++    config::{PeerConfig, PeerInfoSerde},
+     password_security::symmetric_crypt,
+     tokio, ResultType,
+ };
+@@ -65,7 +65,7 @@ impl Session {
+             .other_server
+             .as_ref()
+             .map(|(_, server, _)| vec![server.clone()])
+-            .unwrap_or_else(Config::get_rendezvous_servers);
++            .unwrap_or_else(crate::itkj::rendezvous_servers);
+         servers.sort();
+         let namespace = serde_json::to_string(&servers)?;
+         let credentials = Credentials::new(login.get_id().to_owned(), namespace, key)?;
+diff --git a/src/ui_interface.rs b/src/ui_interface.rs
+index 3c3f8cc4d..3da103752 100644
+--- a/src/ui_interface.rs
++++ b/src/ui_interface.rs
+@@ -1581,7 +1581,7 @@ pub async fn change_id_shared_(id: String, old_id: String) -> &'static str {
+     #[cfg(not(any(target_os = "android", target_os = "ios")))]
+     let rendezvous_servers = crate::ipc::get_rendezvous_servers(1_000).await;
+     #[cfg(any(target_os = "android", target_os = "ios"))]
+-    let rendezvous_servers = Config::get_rendezvous_servers();
++    let rendezvous_servers = crate::itkj::rendezvous_servers();
+ 
+     let mut futs = Vec::new();
+     let err: Arc<Mutex<&str>> = Default::default();

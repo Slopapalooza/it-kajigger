@@ -1,0 +1,22 @@
+{
+  "request_id": "5b0e8c2a-7d1f-4c55-9a43-0f3b8a2d6e11",
+  "server_request_id": 124,
+  "kind": "app",
+  "display_name": "Contoso Label Setup",
+  "path": "",
+  "state": "approved",
+  "user_message": "Approved by Sam Ortiz.",
+  "reason_code": "prompt_closed",
+  "attempts": 1,
+  "created_at": "2026-12-07T18:00:03Z",
+  "expires_at": "2026-12-07T18:30:03Z",
+  "lease_id": null,
+  "deadline": null,
+  "correlation_id": "1f2e3d4c-5b6a-4978-8695-a4b3c2d1e0f9",
+  "route": "native_uac",
+  "approval_expires_at": "2026-12-07T18:06:00Z",
+  "next_action": "restart_program",
+  "decision": "redeemable",
+  "attempt": "canceled",
+  "evidence_class": "displayed"
+}

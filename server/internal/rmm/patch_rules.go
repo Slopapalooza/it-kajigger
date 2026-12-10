@@ -1,0 +1,561 @@
+package rmm
+
+// Patch approval rules (Patching > Auto approve and Blocked). A rule approves (Auto approve) or rejects
+// (Blocked) one update, named by KB number, Windows update ID, or Chocolatey package ID, or approves every
+// Windows update of one severity. It applies everywhere (global) or to chosen policies and their child policies.
+//
+// Rules come before a policy's own approval settings. Rules for one update come first, ranked by the device's
+// policy stack (its strongest policy, that policy's parents, the next policy, and so on), then global rules; at
+// the same place Blocked beats Auto approve. Severity rules come next; they only approve, follow the policy's deferral, apply only
+// where the policy manages Windows updates, and never cover drivers, feature updates, or definitions.
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+
+	"kajigger/internal/auth"
+	"kajigger/internal/httpx"
+)
+
+// dbtx is satisfied by both the connection pool and a transaction.
+type dbtx interface {
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+}
+
+// patchSeverities are the severities a severity rule can name; "unspecified" is an update with no rating.
+var patchSeverities = map[string]bool{"critical": true, "important": true, "moderate": true, "low": true, "unspecified": true}
+
+// globalRuleRank ranks global rules below any policy's rules.
+const globalRuleRank = 1 << 20
+
+const (
+	maxRulePolicies = 200
+	maxRuleNote     = 500
+)
+
+type patchRule struct {
+	ID        int64
+	Action    string // approve | reject
+	MatchType string // update | severity
+	Match     string // lower case
+	Rank      int    // place in the device's policy stack (0 = its strongest policy), globalRuleRank = global
+}
+
+// loadPatchRules returns the rules that apply to devices with these policies (strongest first, as
+// effectivePolicy.policyIDs lists them; none = global rules only), strongest first. A rule's rank is its policy's
+// place in the device's stack: each policy, then its parent chain, then the next policy.
+func (m *module) loadPatchRules(ctx context.Context, policyIDs []int64) ([]patchRule, error) {
+	if policyIDs == nil {
+		policyIDs = []int64{}
+	}
+	rows, err := m.a.DB.Query(ctx, `with recursive chain as (
+			select p.id, p.parent_id, s.ord, 0 as depth from unnest($1::bigint[]) with ordinality as s(id, ord) join policies p on p.id = s.id
+			union all
+			select p.id, p.parent_id, c.ord, c.depth + 1 from policies p join chain c on p.id = c.parent_id where c.depth < 10),
+		ranked as (select id, row_number() over (order by ord, depth) - 1 as rank from chain)
+		select r.id, r.action, r.match_type, lower(r.match),
+			case when r.global then $2 else (select min(k.rank) from patch_rule_policies rp join ranked k on k.id = rp.policy_id where rp.rule_id = r.id) end as rank
+		from patch_rules r
+		where r.global or exists (select 1 from patch_rule_policies rp join ranked k on k.id = rp.policy_id where rp.rule_id = r.id)
+		order by rank, r.action = 'approve', r.id`, policyIDs, globalRuleRank)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []patchRule
+	for rows.Next() {
+		var r patchRule
+		if err := rows.Scan(&r.ID, &r.Action, &r.MatchType, &r.Match, &r.Rank); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// updateRuleFor returns the strongest rule for this one update, or nil. rules are sorted strongest first.
+func updateRuleFor(p *missingPatch, rules []patchRule) *patchRule {
+	id, kb := strings.ToLower(p.UpdateID), strings.ToLower(p.KB)
+	for i := range rules {
+		r := &rules[i]
+		if r.MatchType == "update" && (r.Match == id || (kb != "" && r.Match == kb)) {
+			return r
+		}
+	}
+	return nil
+}
+
+// severityRuleFor reports whether a severity rule approves Windows updates under this approval key.
+func severityRuleFor(key string, rules []patchRule) bool {
+	if !patchSeverities[key] {
+		return false // drivers, feature updates, and definitions stay with the policy
+	}
+	for _, r := range rules {
+		if r.MatchType == "severity" && r.Match == key {
+			return true
+		}
+	}
+	return false
+}
+
+// ---------------------------------------------------------------- validation
+
+var kbNumber = regexp.MustCompile(`(?i)^(?:kb)?\s*(\d{4,8})$`)
+
+// ruleSpec is a rule as created or changed.
+type ruleSpec struct {
+	Action    string
+	MatchType string
+	Match     string
+	Kind      string // os | software | "" (looked up)
+	KB        string
+	Title     string
+	Global    bool
+	PolicyIDs []int64
+	Note      string
+}
+
+// cleanRuleMatch checks and normalizes what a rule matches. A bare number or "kb 1234567" becomes KB1234567.
+func cleanRuleMatch(matchType, match string) (string, error) {
+	match = strings.TrimSpace(match)
+	switch matchType {
+	case "severity":
+		match = strings.ToLower(match)
+		if !patchSeverities[match] {
+			return "", httpx.BadRequest("severity must be critical, important, moderate, low, or unspecified")
+		}
+		return match, nil
+	case "update":
+		if mm := kbNumber.FindStringSubmatch(match); mm != nil {
+			return "KB" + mm[1], nil
+		}
+		if !validPackageID(match) {
+			return "", httpx.BadRequest("enter a KB number (KB5046617), a Windows update ID, or a Chocolatey package ID")
+		}
+		return match, nil
+	}
+	return "", httpx.BadRequest("match_type must be update or severity")
+}
+
+// cleanRuleScope checks a rule's scope: global, or one or more existing policies.
+func (m *module) cleanRuleScope(ctx context.Context, global bool, ids []int64) ([]int64, error) {
+	if global {
+		return nil, nil
+	}
+	slices.Sort(ids)
+	ids = slices.Compact(ids)
+	if len(ids) == 0 {
+		return nil, httpx.BadRequest("choose at least one policy, or make the rule global")
+	}
+	if len(ids) > maxRulePolicies {
+		return nil, httpx.BadRequest(fmt.Sprintf("a rule can name at most %d policies", maxRulePolicies))
+	}
+	var n int
+	if err := m.a.DB.QueryRow(ctx, `select count(*) from policies where id = any($1)`, ids).Scan(&n); err != nil {
+		return nil, err
+	}
+	if n != len(ids) {
+		return nil, httpx.BadRequest("one of the policies no longer exists")
+	}
+	return ids, nil
+}
+
+func cleanRuleNote(note string) (string, error) {
+	note = strings.TrimSpace(note)
+	if len([]rune(note)) > maxRuleNote {
+		return "", httpx.BadRequest(fmt.Sprintf("the note can be at most %d characters", maxRuleNote))
+	}
+	return note, nil
+}
+
+// ---------------------------------------------------------------- saving
+
+// savePatchRule creates a rule, or merges it into the rule that already has the same decision for the same
+// match (the scopes join; a note given replaces the old one). For one update it also takes the opposite
+// decision out of the same scope: a global rule replaces the opposite rule everywhere, and a policy rule
+// takes its policies out of the opposite policy rule. It returns the rule's id.
+// What the devices reported about the update fills in s.Kind, s.KB, and s.Title when they are empty.
+func savePatchRule(ctx context.Context, tx pgx.Tx, s *ruleSpec, userID int64) (int64, error) {
+	if s.MatchType == "update" && (s.Title == "" || s.Kind == "") {
+		var kind, kb, title string
+		err := tx.QueryRow(ctx, `select p.kind, coalesce(p.kb, ''), p.title from device_patches p
+			where lower(p.update_id) = lower($1) or lower(p.kb) = lower($1) order by p.detected_at desc limit 1`, s.Match).Scan(&kind, &kb, &title)
+		if err == nil {
+			s.Kind, s.KB, s.Title = nonEmpty(s.Kind, kind), nonEmpty(s.KB, kb), nonEmpty(s.Title, title)
+		} else if !errors.Is(err, pgx.ErrNoRows) {
+			return 0, err
+		}
+	}
+	var id int64
+	var global bool
+	err := tx.QueryRow(ctx, `select id, global from patch_rules where action = $1 and match_type = $2 and lower(match) = lower($3) for update`,
+		s.Action, s.MatchType, s.Match).Scan(&id, &global)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		if err := tx.QueryRow(ctx, `insert into patch_rules(action, match_type, match, kind, kb, title, global, note, created_by)
+			values($1,$2,$3,nullif($4,''),nullif($5,''),nullif($6,''),$7,nullif($8,''),$9) returning id`,
+			s.Action, s.MatchType, s.Match, s.Kind, s.KB, s.Title, s.Global, s.Note, userID).Scan(&id); err != nil {
+			return 0, err
+		}
+		global = s.Global
+	case err != nil:
+		return 0, err
+	default:
+		global = global || s.Global
+		if _, err := tx.Exec(ctx, `update patch_rules set global = $2, note = coalesce(nullif($3,''), note),
+				kind = coalesce(kind, nullif($4,'')), kb = coalesce(kb, nullif($5,'')), title = coalesce(title, nullif($6,'')), updated_at = now()
+			where id = $1`, id, global, s.Note, s.Kind, s.KB, s.Title); err != nil {
+			return 0, err
+		}
+	}
+	if global {
+		if _, err := tx.Exec(ctx, `delete from patch_rule_policies where rule_id = $1`, id); err != nil {
+			return 0, err
+		}
+	} else if _, err := tx.Exec(ctx, `insert into patch_rule_policies(rule_id, policy_id) select $1, unnest($2::bigint[]) on conflict do nothing`, id, s.PolicyIDs); err != nil {
+		return 0, err
+	}
+	return id, takeOutOpposite(ctx, tx, *s)
+}
+
+// takeOutOpposite removes the opposite decision for the same update from the scope a rule now covers.
+func takeOutOpposite(ctx context.Context, tx pgx.Tx, s ruleSpec) error {
+	if s.MatchType != "update" {
+		return nil // severity rules only approve
+	}
+	opposite := map[string]string{"approve": "reject", "reject": "approve"}[s.Action]
+	if s.Global {
+		_, err := tx.Exec(ctx, `delete from patch_rules where action = $1 and match_type = 'update' and lower(match) = lower($2)`, opposite, s.Match)
+		return err
+	}
+	if _, err := tx.Exec(ctx, `delete from patch_rule_policies rp using patch_rules r
+		where r.id = rp.rule_id and r.action = $1 and r.match_type = 'update' and lower(r.match) = lower($2) and not r.global and rp.policy_id = any($3)`,
+		opposite, s.Match, s.PolicyIDs); err != nil {
+		return err
+	}
+	_, err := tx.Exec(ctx, `delete from patch_rules r where r.action = $1 and r.match_type = 'update' and lower(r.match) = lower($2) and not r.global
+		and not exists (select 1 from patch_rule_policies rp where rp.rule_id = r.id)`, opposite, s.Match)
+	return err
+}
+
+// ---------------------------------------------------------------- applying now
+
+// applyPatchRule re-decides, right away, the patches a new or changed rule covers instead of waiting for each
+// device's next scan. Waiting patches take the rules' verdict, a block also stops approved patches that have
+// not installed yet, and an approval lifts an earlier rule's block. A technician's rejection stands.
+// It returns the number of device patches changed.
+func (m *module) applyPatchRule(ctx context.Context, matchType, match string) (int64, error) {
+	rows, err := m.a.DB.Query(ctx, `select p.id, p.device_id, p.kind, p.update_id, coalesce(p.kb, ''), p.severity, coalesce(p.category, ''),
+			to_char(p.released_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'), p.status, coalesce(p.decided_by, '')
+		from device_patches p join devices d on d.id = p.device_id
+		where d.approval = 'approved' and p.status in ('pending', 'approved', 'failed', 'rejected')
+			and (($1 = 'update' and (lower(p.update_id) = lower($2) or lower(p.kb) = lower($2))) or ($1 = 'severity' and p.kind = 'os' and p.status = 'pending'))
+		order by p.device_id, p.id`, matchType, match)
+	if err != nil {
+		return 0, err
+	}
+	type row struct {
+		id, device      int64
+		p               missingPatch
+		status, decided string
+	}
+	var found []row
+	for rows.Next() {
+		var x row
+		var released *string
+		if err := rows.Scan(&x.id, &x.device, &x.p.Kind, &x.p.UpdateID, &x.p.KB, &x.p.Severity, &x.p.Category, &released, &x.status, &x.decided); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		x.p.ReleasedAt = released
+		found = append(found, x)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	rulesByPolicy := map[string][]patchRule{}
+	var changed int64
+	var devices []int64
+	for _, x := range found {
+		if matchType == "severity" && approvalKey(&x.p) != match {
+			continue
+		}
+		ep, err := m.cachedPolicy(ctx, x.device)
+		if err != nil {
+			continue // the device was removed meanwhile
+		}
+		ids := ep.policyIDs()
+		key := fmt.Sprint(ids)
+		rules, ok := rulesByPolicy[key]
+		if !ok {
+			if rules, err = m.loadPatchRules(ctx, ids); err != nil {
+				return changed, err
+			}
+			rulesByPolicy[key] = rules
+		}
+		verdict, by := decidePatch(&x.p, ep, rules, managedPackages(ep))
+		if by != "rule" {
+			continue
+		}
+		apply := (x.status == "pending" && verdict != "pending") ||
+			(verdict == "rejected" && (x.status == "approved" || x.status == "failed")) ||
+			(verdict == "approved" && x.status == "rejected" && x.decided == "rule")
+		if !apply {
+			continue
+		}
+		tag, err := m.a.DB.Exec(ctx, `update device_patches set status = $2, decided_by = 'rule', error = null, updated_at = now() where id = $1 and status = $3`,
+			x.id, verdict, x.status)
+		if err != nil {
+			return changed, err
+		}
+		if tag.RowsAffected() > 0 {
+			changed++
+			if len(devices) == 0 || devices[len(devices)-1] != x.device {
+				devices = append(devices, x.device)
+			}
+		}
+	}
+	return changed, refreshPatchSummary(ctx, m.a.DB, devices)
+}
+
+// managedPackages is the set of Chocolatey packages a policy installs (lower case). The value is false for a package
+// the policy keeps at a fixed version: an upgrade of it is never approved automatically.
+func managedPackages(ep *effectivePolicy) map[string]bool {
+	out := map[string]bool{}
+	for _, p := range ep.Cfg.Software.Packages {
+		if !p.Disabled && p.Action == "install" {
+			out[strings.ToLower(p.Package)] = strings.TrimSpace(p.Version) == ""
+		}
+	}
+	return out
+}
+
+// ---------------------------------------------------------------- REST
+
+// GET /rmm/patch-rules?action=approve|reject: rules, severity rules first.
+func (m *module) listPatchRules(w http.ResponseWriter, r *http.Request) error {
+	action := r.URL.Query().Get("action")
+	if action != "" && action != "approve" && action != "reject" {
+		return httpx.BadRequest("action must be approve or reject")
+	}
+	items, err := m.a.QueryMaps(r.Context(), `select r.id, r.action, r.match_type, r.match, r.kind, r.kb, r.title, r.global, r.note,
+			r.created_at, r.updated_at, (select u.name from users u where u.id = r.created_by) as created_by_name,
+			coalesce((select jsonb_agg(jsonb_build_object('id', p.id, 'name', p.name) order by p.name)
+				from patch_rule_policies rp join policies p on p.id = rp.policy_id where rp.rule_id = r.id), '[]'::jsonb) as policies
+		from patch_rules r where ($1 = '' or r.action = $1)
+		order by r.match_type = 'update', case r.match when 'critical' then 0 when 'important' then 1 when 'moderate' then 2 when 'low' then 3 when 'unspecified' then 4 else 5 end,
+			r.created_at desc`, action)
+	if err != nil {
+		return err
+	}
+	httpx.OK(w, httpx.List{Items: items, Total: int64(len(items))})
+	return nil
+}
+
+// POST /rmm/patch-rules: {action, match_type, match, global, policy_ids, note} -> {id, updated}.
+func (m *module) createPatchRule(w http.ResponseWriter, r *http.Request) error {
+	var in struct {
+		Action    string  `json:"action"`
+		MatchType string  `json:"match_type"`
+		Match     string  `json:"match"`
+		Global    *bool   `json:"global"`
+		PolicyIDs []int64 `json:"policy_ids"`
+		Note      string  `json:"note"`
+	}
+	if err := httpx.Decode(r, &in); err != nil {
+		return err
+	}
+	if in.MatchType == "" {
+		in.MatchType = "update"
+	}
+	s, err := m.ruleSpecFrom(r.Context(), in.Action, in.MatchType, in.Match, in.Global == nil || *in.Global, in.PolicyIDs, in.Note)
+	if err != nil {
+		return err
+	}
+	id, updated, err := m.savePatchRuleNow(r.Context(), &s, auth.From(r.Context()).ID)
+	if err != nil {
+		return err
+	}
+	m.a.Audit(r, "create", "patch_rule", id, 0, m.describeRule(r.Context(), s))
+	httpx.JSON(w, http.StatusCreated, map[string]any{"id": id, "updated": updated})
+	return nil
+}
+
+// PATCH /rmm/patch-rules/{id}: {global, policy_ids, note} -> {updated}. What a rule matches is fixed.
+func (m *module) updatePatchRule(w http.ResponseWriter, r *http.Request) error {
+	id, err := httpx.ID(r, "id")
+	if err != nil {
+		return err
+	}
+	var in struct {
+		Global    *bool   `json:"global"`
+		PolicyIDs []int64 `json:"policy_ids"`
+		Note      *string `json:"note"`
+	}
+	if err := httpx.Decode(r, &in); err != nil {
+		return err
+	}
+	ctx := r.Context()
+	var s ruleSpec
+	var note *string
+	if err := m.a.DB.QueryRow(ctx, `select action, match_type, match, global, note, coalesce(kind, ''), coalesce(kb, ''), coalesce(title, ''),
+			coalesce((select array_agg(policy_id) from patch_rule_policies where rule_id = $1), '{}')
+		from patch_rules where id = $1`, id).Scan(&s.Action, &s.MatchType, &s.Match, &s.Global, &note, &s.Kind, &s.KB, &s.Title, &s.PolicyIDs); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return httpx.NotFound("patch rule")
+		}
+		return err
+	}
+	if in.Global != nil {
+		s.Global = *in.Global
+		s.PolicyIDs = in.PolicyIDs
+	}
+	if s.PolicyIDs, err = m.cleanRuleScope(ctx, s.Global, s.PolicyIDs); err != nil {
+		return err
+	}
+	s.Note = derefOr(note, "")
+	if in.Note != nil {
+		if s.Note, err = cleanRuleNote(*in.Note); err != nil {
+			return err
+		}
+	}
+	err = pgx.BeginFunc(ctx, m.a.DB, func(tx pgx.Tx) error {
+		if err := lockPatchRules(ctx, tx, true); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `update patch_rules set global = $2, note = nullif($3, ''), updated_at = now() where id = $1`, id, s.Global, s.Note); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `delete from patch_rule_policies where rule_id = $1`, id); err != nil {
+			return err
+		}
+		if !s.Global {
+			if _, err := tx.Exec(ctx, `insert into patch_rule_policies(rule_id, policy_id) select $1, unnest($2::bigint[])`, id, s.PolicyIDs); err != nil {
+				return err
+			}
+		}
+		return takeOutOpposite(ctx, tx, s)
+	})
+	if err != nil {
+		return err
+	}
+	updated, err := m.applyPatchRule(ctx, s.MatchType, s.Match)
+	if err != nil {
+		return err
+	}
+	m.a.Audit(r, "update", "patch_rule", id, 0, m.describeRule(ctx, s))
+	httpx.OK(w, map[string]any{"ok": true, "updated": updated})
+	return nil
+}
+
+// DELETE /rmm/patch-rules/{id}. Decisions already made on devices stay.
+func (m *module) deletePatchRule(w http.ResponseWriter, r *http.Request) error {
+	id, err := httpx.ID(r, "id")
+	if err != nil {
+		return err
+	}
+	var s ruleSpec
+	// The policies are read before the delete removes them with the rule, so the audit entry can name them.
+	err = m.a.DB.QueryRow(r.Context(), `with scope as (select coalesce(array_agg(policy_id), '{}') as ids from patch_rule_policies where rule_id = $1)
+		delete from patch_rules where id = $1
+		returning action, match_type, match, global, coalesce(kind, ''), coalesce(kb, ''), coalesce(title, ''), (select ids from scope)`, id).
+		Scan(&s.Action, &s.MatchType, &s.Match, &s.Global, &s.Kind, &s.KB, &s.Title, &s.PolicyIDs)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return httpx.NotFound("patch rule")
+	}
+	if err != nil {
+		return err
+	}
+	m.a.Audit(r, "delete", "patch_rule", id, 0, "Deleted: "+m.describeRule(r.Context(), s))
+	httpx.OK(w, map[string]any{"ok": true})
+	return nil
+}
+
+// ruleSpecFrom checks a new rule's fields.
+func (m *module) ruleSpecFrom(ctx context.Context, action, matchType, match string, global bool, policyIDs []int64, note string) (ruleSpec, error) {
+	s := ruleSpec{Action: action, MatchType: matchType, Global: global}
+	if action != "approve" && action != "reject" {
+		return s, httpx.BadRequest("action must be approve or reject")
+	}
+	var err error
+	if s.Match, err = cleanRuleMatch(matchType, match); err != nil {
+		return s, err
+	}
+	if matchType == "severity" && action != "approve" {
+		return s, httpx.BadRequest("severity rules can only approve; block updates one at a time, or set the severity to Reject in a policy")
+	}
+	if s.PolicyIDs, err = m.cleanRuleScope(ctx, global, policyIDs); err != nil {
+		return s, err
+	}
+	if s.Note, err = cleanRuleNote(note); err != nil {
+		return s, err
+	}
+	return s, nil
+}
+
+// savePatchRuleNow saves a rule and applies it to the patches devices already reported.
+func (m *module) savePatchRuleNow(ctx context.Context, s *ruleSpec, userID int64) (int64, int64, error) {
+	var id int64
+	if err := pgx.BeginFunc(ctx, m.a.DB, func(tx pgx.Tx) error {
+		if err := lockPatchRules(ctx, tx, true); err != nil {
+			return err
+		}
+		var err error
+		id, err = savePatchRule(ctx, tx, s, userID)
+		return err
+	}); err != nil {
+		return 0, 0, err
+	}
+	updated, err := m.applyPatchRule(ctx, s.MatchType, s.Match)
+	return id, updated, err
+}
+
+// describeRule is the audit summary of a rule: what it covers, named the way people know it, and where.
+func (m *module) describeRule(ctx context.Context, s ruleSpec) string {
+	what := s.Match
+	switch {
+	case s.MatchType == "severity":
+		what = "every " + s.Match + " Windows update"
+	case s.Kind == "software":
+		// The package ID is what people type for software.
+	case s.KB != "":
+		what = s.KB
+	case s.Title != "":
+		what = s.Title
+	}
+	verb := map[string]string{"approve": "Auto approve", "reject": "Block"}[s.Action]
+	scope := "globally"
+	if !s.Global {
+		var names string
+		_ = m.a.DB.QueryRow(ctx, `select coalesce(string_agg(name, ', ' order by name), '') from policies where id = any($1)`, s.PolicyIDs).Scan(&names)
+		scope = "on " + nonEmpty(names, "no policies")
+	}
+	return verb + " " + what + " " + scope
+}
+
+func derefOr(p *string, def string) string {
+	if p == nil {
+		return def
+	}
+	return *p
+}
+
+// deferred reports whether an approved Windows update still waits out the policy's deferral. Definitions are
+// never deferred: stale definitions are the larger risk.
+func deferred(p *missingPatch, days int, key string) bool {
+	if days <= 0 || p.ReleasedAt == nil || key == "definitions" {
+		return false
+	}
+	t, err := time.Parse(time.RFC3339, *p.ReleasedAt)
+	return err == nil && time.Since(t) < time.Duration(days)*24*time.Hour
+}

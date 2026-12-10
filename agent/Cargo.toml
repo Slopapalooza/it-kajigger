@@ -1,0 +1,35 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/common",
+  "crates/agent",
+  "crates/tray",
+  "crates/jit-common",
+  "crates/jit-broker",
+  "crates/jit-ui",
+  "crates/jit-credprov",
+  "crates/jit-elevprov",
+]
+
+[workspace.package]
+version = "0.1.30"
+edition = "2021"
+license = "AGPL-3.0-only"
+repository = "https://github.com/it-kajigger/it-kajigger"
+
+[workspace.dependencies]
+kajigger-common = { path = "crates/common" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4"] }
+time = { version = "0.3", features = ["formatting", "parsing", "macros"] }
+log = { version = "0.4", features = ["std"] }
+anyhow = "1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+# Unwinding is kept on purpose: the service catches task panics instead of dying.
+panic = "unwind"

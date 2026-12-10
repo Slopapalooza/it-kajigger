@@ -1,0 +1,95 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 13:32:39 -0500
+Subject: [PATCH 96/99] Viewer: tell a lost punch answer from a broken
+ rendezvous connection
+
+The viewer sends its punch hole request up to three times on one
+connection to the rendezvous server and waits 3, 6, and 9 seconds for
+the answer that names the device's address or the relay. Upstream took
+a connection the server closed, a read error, and an unreadable message
+the same as no answer at all: it sent the request again on the same
+connection, waited out the next attempt, and logged nothing about which
+it was. The lab run of 2026-12-06 saw sessions under lockdown fail this
+way (lab finding 2), and the viewer's log could not say whether the
+answer never came or the connection had broken.
+
+A connection the server closes, or that fails, while the viewer waits
+now ends the attempt at once with that reason. An unreadable message is
+logged and skipped. Each attempt that ends without an answer is logged.
+The requests, their timing, and the messages taken are unchanged. The
+host opens no sessions and is unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/client.rs | 50 +++++++++++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 47 insertions(+), 3 deletions(-)
+
+diff --git a/src/client.rs b/src/client.rs
+index 8c915febc..63f460835 100644
+--- a/src/client.rs
++++ b/src/client.rs
+@@ -1051,9 +1051,8 @@ impl Client {
+                 let timeout_ms = remaining
+                     .as_millis()
+                     .clamp(1, u64::MAX as u128) as u64;
+-                let Some(msg_in) =
+-                    crate::get_next_nonkeyexchange_msg(&mut socket, Some(timeout_ms)).await
+-                else {
++                // ITKJ Remote: see `next_punch_answer`.
++                let Some(msg_in) = next_punch_answer(&mut socket, timeout_ms, i).await? else {
+                     break;
+                 };
+                 match msg_in.union {
+@@ -5431,6 +5430,51 @@ async fn hc_connection_(
+     Ok(())
+ }
+ 
++/// ITKJ Remote: the next message on the punch hole socket, None when `timeout_ms` passed without
++/// one (attempt `attempt` then ends and the next one is sent). Upstream treated a connection the
++/// rendezvous server closed, a read error, and an unreadable message the same as no answer: it
++/// sent the request again on the same socket and waited out the next attempt, and the log said
++/// nothing about which it was. A closed or failed connection now ends the session attempt with
++/// that reason; an unreadable message is logged and skipped; each attempt that ends without an
++/// answer is logged. This is what tells a lost answer from the device apart from a broken path
++/// to the rendezvous server.
++async fn next_punch_answer(
++    socket: &mut Stream,
++    timeout_ms: u64,
++    attempt: i32,
++) -> ResultType<Option<RendezvousMessage>> {
++    loop {
++        match hbb_common::timeout(timeout_ms, socket.next()).await {
++            Err(_) => {
++                log::info!(
++                    "Punch attempt #{attempt}: no answer from the rendezvous server in time"
++                );
++                return Ok(None);
++            }
++            Ok(None) => bail!(
++                "Failed to connect via rendezvous server: it closed the connection while waiting for the device"
++            ),
++            Ok(Some(Err(err))) => bail!(
++                "Failed to connect via rendezvous server: the connection failed while waiting for the device ({err})"
++            ),
++            Ok(Some(Ok(bytes))) => match RendezvousMessage::parse_from_bytes(&bytes) {
++                Ok(msg) => {
++                    if matches!(msg.union, Some(rendezvous_message::Union::KeyExchange(_))) {
++                        continue;
++                    }
++                    return Ok(Some(msg));
++                }
++                Err(err) => {
++                    log::warn!(
++                        "Punch attempt #{attempt}: ignored an unreadable message of {} bytes from the rendezvous server: {err}",
++                        bytes.len()
++                    );
++                }
++            },
++        }
++    }
++}
++
+ pub mod peer_online {
+     use hbb_common::{
+         anyhow::bail,

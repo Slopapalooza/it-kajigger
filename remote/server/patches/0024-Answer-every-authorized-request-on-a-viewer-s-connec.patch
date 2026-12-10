@@ -1,0 +1,504 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 13:29:23 -0500
+Subject: [PATCH 24/26] Answer every authorized request on a viewer's
+ connection
+
+A viewer sends its punch hole request up to three times on one
+connection, 3 and 6 seconds apart. hbbs moved the connection's only
+sink into the waiter table with the first request, and the device's
+first answer took it from there and dropped it after one send. If that
+one answer went missing on its way, the second and third request were
+still authorized and forwarded, the device answered each, and hbbs
+dropped those answers without a word because no viewer was waiting any
+more. The viewer gave up with "Please try later". This is the shape of
+lab finding 2 (two relay sessions under lockdown failing in a row, the
+device logging every request and answer, hbbs logging nothing).
+
+The connection's sink is now shared between the task that reads it and
+the answers, and every authorized request parks the connection again,
+so each repeated request is answered as well as the first. Sealing and
+sending happen under the sink's lock, so the key exchange's nonces
+still leave in order. A refused request, or a closed connection, takes
+the entry out; one answer still answers one request.
+
+hbbs also logs where each device answer goes: at info when it is passed
+to the viewer, and at warn (at most once a minute, with a count) when no
+viewer is waiting for it, so the next lost answer shows which leg lost
+it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/itkj.rs              |  49 ++++++++-
+ src/rendezvous_server.rs | 228 ++++++++++++++++++++++++---------------
+ 2 files changed, 190 insertions(+), 87 deletions(-)
+
+diff --git a/src/itkj.rs b/src/itkj.rs
+index 3c5bd8e..845cb58 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -684,7 +684,42 @@ impl FailureLimiter {
+     }
+ }
+ 
+-/// Untrusted text for a log line: nothing that could break out of it.
++/// A log line that anyone on the network can cause, written at most once per `every`.
++pub struct LogEvery {
++    every: Duration,
++    last: Mutex<Option<Instant>>,
++    suppressed: std::sync::atomic::AtomicU64,
++}
++
++impl LogEvery {
++    pub const fn new(every: Duration) -> Self {
++        Self {
++            every,
++            last: Mutex::new(None),
++            suppressed: std::sync::atomic::AtomicU64::new(0),
++        }
++    }
++
++    /// `Some(n)` when the line is due now, `n` being how many were held back since the last one.
++    pub fn due(&self) -> Option<u64> {
++        self.due_at(Instant::now())
++    }
++
++    fn due_at(&self, now: Instant) -> Option<u64> {
++        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
++        match *last {
++            Some(t) if now.saturating_duration_since(t) < self.every => {
++                self.suppressed.fetch_add(1, Ordering::Relaxed);
++                None
++            }
++            _ => {
++                *last = Some(now);
++                Some(self.suppressed.swap(0, Ordering::Relaxed))
++            }
++        }
++    }
++}
++
+ pub const ENV_KEEP_LIVE_REGISTRATION: &str = "ITKJ_KEEP_LIVE_REGISTRATION";
+ static KEEP_LIVE_REGISTRATION: Lazy<bool> = Lazy::new(|| {
+     get_arg_opt(ENV_KEEP_LIVE_REGISTRATION).map(|v| v.trim() != "0").unwrap_or(true)
+@@ -701,6 +736,7 @@ pub fn printable_id(id: &str) -> String {
+     printable(id)
+ }
+ 
++/// Untrusted text for a log line: nothing that could break out of it.
+ fn printable(s: &str) -> String {
+     s.chars()
+         .take(48)
+@@ -832,6 +868,17 @@ mod tests {
+         (permissions >> (permission.value() * 2)) & 0b11
+     }
+ 
++    #[test]
++    fn a_throttled_log_line_counts_what_it_held_back() {
++        let log = LogEvery::new(Duration::from_secs(60));
++        let start = Instant::now();
++        assert_eq!(log.due_at(start), Some(0));
++        assert_eq!(log.due_at(start + Duration::from_secs(1)), None);
++        assert_eq!(log.due_at(start + Duration::from_secs(59)), None);
++        assert_eq!(log.due_at(start + Duration::from_secs(60)), Some(2));
++        assert_eq!(log.due_at(start + Duration::from_secs(120)), Some(0));
++    }
++
+     #[test]
+     fn same_id_compares_digits() {
+         assert!(same_id("123456789", "123 456 789"));
+diff --git a/src/rendezvous_server.rs b/src/rendezvous_server.rs
+index 20ba21c..76b36b8 100644
+--- a/src/rendezvous_server.rs
++++ b/src/rendezvous_server.rs
+@@ -55,11 +55,18 @@ enum Sink {
+     TcpStream(TcpStreamSink, Option<crate::itkj_kx::SendCipher>),
+     Ws(WsSink),
+ }
++/// ITKJ: the sending half of a TCP or WebSocket connection, shared between the task that reads
++/// the connection and whoever answers on it. Sealing and sending happen under one lock, so the
++/// key exchange's nonces leave in order.
++type SharedSink = Arc<Mutex<Sink>>;
+ /// ITKJ: a viewer's connection waiting for the device's answer, and what its token was checked
+ /// for. Only a request that passed the token check parks its connection here, and only an
+-/// answer naming that device reaches it (see `take_waiter`).
+-struct Waiter {
+-    sink: Sink,
++/// answer naming that device reaches it (see `take_waiter`). Each authorized request parks the
++/// connection again, so a repeated request is answered as well as the first (lab finding 2:
++/// upstream moved the connection's only sink into the first entry, and once an answer had used
++/// it the viewer's repeats were forwarded to the device but their answers had nowhere to go).
++struct Waiter<S = SharedSink> {
++    sink: S,
+     /// The device ID the viewer was authorized for.
+     id: String,
+     /// The pair ID of the viewer's own authorized RequestRelay, if it sent one: the device's
+@@ -622,7 +629,7 @@ impl RendezvousServer {
+     async fn handle_tcp(
+         &mut self,
+         bytes: &[u8],
+-        sink: &mut Option<Sink>,
++        sink: &SharedSink,
+         addr: SocketAddr,
+         key: &str,
+         ws: bool,
+@@ -657,12 +664,8 @@ impl RendezvousServer {
+                                 refuse_reason: refusal.client_text().to_owned(),
+                                 ..Default::default()
+                             });
+-                            if sink.is_some() {
+-                                Self::send_to_sink(sink, msg_out).await;
+-                            } else {
+-                                // An earlier request on this connection moved the sink.
+-                                allow_err!(self.send_to_tcp_sync(msg_out, addr).await);
+-                            }
++                            self.unpark(addr, sink).await;
++                            Self::send_to_sink(sink, msg_out).await;
+                             return false;
+                         }
+                     };
+@@ -678,7 +681,6 @@ impl RendezvousServer {
+                     rf.licence_key.clear();
+                     rf.control_permissions = session.control_permissions();
+                     rf.controlled_context = session.controlled_context();
+-                    // there maybe several attempt, so sink can be none
+                     let authorized_id = if session.id.is_empty() { &rf.id } else { &session.id };
+                     self.park(addr, sink, authorized_id, Some(&rf.uuid)).await;
+                     if let Some(peer) = self.pm.get_in_memory(&rf.id).await {
+@@ -736,7 +738,7 @@ impl RendezvousServer {
+                         }
+                     }
+                     msg_out.set_relay_response(rr);
+-                    Self::send_to_sink(&mut Some(waiter.sink), msg_out).await;
++                    Self::send_to_sink(&waiter.sink, msg_out).await;
+                 }
+                 Some(rendezvous_message::Union::PunchHoleSent(phs)) => {
+                     allow_err!(self.handle_hole_sent(phs, addr, None).await);
+@@ -858,7 +860,7 @@ impl RendezvousServer {
+             socket.send(&msg_out, addr_a).await?;
+         } else if let Some(waiter) = self.take_waiter(addr_a, &phs.id, "PunchHoleSent", addr).await {
+             tokio::spawn(async move {
+-                Self::send_to_sink(&mut Some(waiter.sink), msg_out).await;
++                Self::send_to_sink(&waiter.sink, msg_out).await;
+             });
+         }
+         Ok(())
+@@ -892,7 +894,7 @@ impl RendezvousServer {
+             socket.send(&msg_out, addr_a).await?;
+         } else if let Some(waiter) = self.take_waiter(addr_a, &la.id, "LocalAddr", addr).await {
+             tokio::spawn(async move {
+-                Self::send_to_sink(&mut Some(waiter.sink), msg_out).await;
++                Self::send_to_sink(&waiter.sink, msg_out).await;
+             });
+         }
+         Ok(())
+@@ -1070,35 +1072,26 @@ impl RendezvousServer {
+         Ok(())
+     }
+ 
+-    /// ITKJ: parks a viewer's connection for the answer of the device it was authorized for.
+-    /// When an earlier request on the same connection already parked it, the entry now waits
+-    /// for this request's device instead.
++    /// ITKJ: parks a viewer's connection for the answer of the device it was authorized for, once
++    /// per authorized request (see `Waiter`).
+     async fn park(
+         &self,
+         addr: SocketAddr,
+-        sink: &mut Option<Sink>,
++        sink: &SharedSink,
+         authorized_id: &str,
+         relay_uuid: Option<&str>,
+     ) {
++        let mut waiting = self.tcp_punch.lock().await;
++        park_in(&mut waiting, try_into_v4(addr), sink, authorized_id, relay_uuid);
++    }
++
++    /// ITKJ: no longer waiting at `addr` (the viewer's request there was refused, or its
++    /// connection closed), unless another connection has parked there since.
++    async fn unpark(&self, addr: SocketAddr, sink: &SharedSink) {
+         let mut waiting = self.tcp_punch.lock().await;
+         let key = try_into_v4(addr);
+-        if let Some(sink) = sink.take() {
+-            waiting.insert(
+-                key,
+-                Waiter {
+-                    sink,
+-                    id: authorized_id.to_owned(),
+-                    relay_uuid: relay_uuid.unwrap_or_default().to_owned(),
+-                },
+-            );
+-        } else if let Some(waiter) = waiting.get_mut(&key) {
+-            if !crate::itkj::same_id(&waiter.id, authorized_id) {
+-                waiter.relay_uuid.clear();
+-            }
+-            waiter.id = authorized_id.to_owned();
+-            if let Some(uuid) = relay_uuid {
+-                waiter.relay_uuid = uuid.to_owned();
+-            }
++        if waiting.get(&key).map(|w| Arc::ptr_eq(&w.sink, sink)).unwrap_or(false) {
++            waiting.remove(&key);
+         }
+     }
+ 
+@@ -1107,7 +1100,8 @@ impl RendezvousServer {
+     /// knew a waiting viewer's address and port could steer it to another address or relay.
+     /// Now the answer must name the device the viewer was authorized for; a `RelayResponse`
+     /// may name none (the device's go-ahead for the viewer's own RequestRelay). The entry
+-    /// stays for the real answer when one does not match.
++    /// stays for the real answer when one does not match. Each answer that finds no viewer
++    /// waiting is logged (lab finding 2 left no trace of where the answers went).
+     async fn take_waiter(
+         &self,
+         addr: SocketAddr,
+@@ -1117,51 +1111,52 @@ impl RendezvousServer {
+     ) -> Option<Waiter> {
+         let mut waiting = self.tcp_punch.lock().await;
+         let may_name_none = kind == "RelayResponse";
+-        let taken = take_if_waiting_for(&mut waiting, try_into_v4(addr), from_id, may_name_none, |w| &w.id);
+-        if taken.is_none() && waiting.contains_key(&try_into_v4(addr)) {
+-            log::warn!(
++        let key = try_into_v4(addr);
++        let taken = take_if_waiting_for(&mut waiting, key, from_id, may_name_none, |w| &w.id);
++        let other_device = taken.is_none() && waiting.contains_key(&key);
++        drop(waiting);
++        let id = crate::itkj::printable_id(from_id);
++        match &taken {
++            Some(_) => log::info!("ITKJ passed a {kind} for ID {id:?} from {from} to the viewer at {addr}"),
++            None if other_device => log::warn!(
+                 "ITKJ dropped a {kind} from {from} for {addr}: it names a device other than the one that viewer is waiting for"
+-            );
++            ),
++            None => {
++                if let Some(more) = UNANSWERED_LOG.due() {
++                    log::warn!(
++                        "ITKJ dropped a {kind} for ID {id:?} from {from}: no viewer is waiting at {addr} (its connection closed, or this request was answered already){}",
++                        if more > 0 { format!("; {more} more since the last such line") } else { String::new() }
++                    );
++                }
++            }
+         }
+         taken
+     }
+ 
++    /// Seals (when the client took the key exchange) and sends one message. Nothing is sent once
++    /// the nonce counter is used up (never in practice).
+     #[inline]
+-    async fn send_to_sink(sink: &mut Option<Sink>, msg: RendezvousMessage) {
+-        if let Some(sink) = sink.as_mut() {
+-            if let Ok(bytes) = msg.write_to_bytes() {
+-                match sink {
+-                    Sink::TcpStream(s, cipher) => {
+-                        // ITKJ: sealed when the client took the key exchange. Nothing is sent
+-                        // once the nonce counter is used up (never in practice).
+-                        let bytes = match cipher {
+-                            Some(cipher) => match cipher.seal(&bytes) {
+-                                Some(sealed) => sealed,
+-                                None => return,
+-                            },
+-                            None => bytes,
+-                        };
+-                        allow_err!(s.send(Bytes::from(bytes)).await);
+-                    }
+-                    Sink::Ws(ws) => {
+-                        allow_err!(ws.send(tungstenite::Message::Binary(Bytes::from(bytes))).await);
+-                    }
+-                }
++    async fn send_to_sink(sink: &SharedSink, msg: RendezvousMessage) {
++        let Ok(bytes) = msg.write_to_bytes() else {
++            return;
++        };
++        match &mut *sink.lock().await {
++            Sink::TcpStream(s, cipher) => {
++                let bytes = match cipher {
++                    Some(cipher) => match cipher.seal(&bytes) {
++                        Some(sealed) => sealed,
++                        None => return,
++                    },
++                    None => bytes,
++                };
++                allow_err!(s.send(Bytes::from(bytes)).await);
++            }
++            Sink::Ws(ws) => {
++                allow_err!(ws.send(tungstenite::Message::Binary(Bytes::from(bytes))).await);
+             }
+         }
+     }
+ 
+-    #[inline]
+-    async fn send_to_tcp_sync(
+-        &mut self,
+-        msg: RendezvousMessage,
+-        addr: SocketAddr,
+-    ) -> ResultType<()> {
+-        let mut sink = self.tcp_punch.lock().await.remove(&try_into_v4(addr)).map(|w| w.sink);
+-        Self::send_to_sink(&mut sink, msg).await;
+-        Ok(())
+-    }
+-
+     #[inline]
+     async fn handle_tcp_punch_hole_request(
+         &mut self,
+@@ -1169,7 +1164,7 @@ impl RendezvousServer {
+         ph: PunchHoleRequest,
+         key: &str,
+         ws: bool,
+-        sink: &mut Option<Sink>,
++        sink: &SharedSink,
+     ) -> ResultType<()> {
+         let (msg, to_addr) = self.handle_punch_hole_request(addr, ph, key, ws).await?;
+         if let Some((peer_addr, authorized_id)) = to_addr {
+@@ -1177,11 +1172,9 @@ impl RendezvousServer {
+             // where a device answer could reach it.
+             self.park(addr, sink, &authorized_id, None).await;
+             self.tx.send(Data::Msg(msg.into(), peer_addr))?;
+-        } else if sink.is_some() {
+-            Self::send_to_sink(sink, msg).await;
+         } else {
+-            // An earlier request on this connection parked it.
+-            self.send_to_tcp_sync(msg, addr).await?;
++            self.unpark(addr, sink).await;
++            Self::send_to_sink(sink, msg).await;
+         }
+         Ok(())
+     }
+@@ -1498,7 +1491,7 @@ impl RendezvousServer {
+         key: &str,
+         ws: bool,
+     ) -> ResultType<()> {
+-        let mut sink;
++        let sink: SharedSink;
+         if ws {
+             use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+             let callback = |req: &Request, response: Response| {
+@@ -1528,10 +1521,10 @@ impl RendezvousServer {
+             )
+             .await??;
+             let (a, mut b) = ws_stream.split();
+-            sink = Some(Sink::Ws(a));
++            sink = Arc::new(Mutex::new(Sink::Ws(a)));
+             while let Ok(Some(Ok(msg))) = timeout(30_000, b.next()).await {
+                 if let tungstenite::Message::Binary(bytes) = msg {
+-                    if !self.handle_tcp(&bytes, &mut sink, addr, key, ws).await {
++                    if !self.handle_tcp(&bytes, &sink, addr, key, ws).await {
+                         break;
+                     }
+                 }
+@@ -1547,7 +1540,7 @@ impl RendezvousServer {
+                 timeout(30_000, framed.send(Bytes::copy_from_slice(offer.message()))).await??;
+             }
+             let (a, mut b) = framed.split();
+-            sink = Some(Sink::TcpStream(a, None));
++            sink = Arc::new(Mutex::new(Sink::TcpStream(a, None)));
+             let mut recv_cipher: Option<crate::itkj_kx::RecvCipher> = None;
+             let mut first = true;
+             while let Ok(Some(Ok(mut bytes))) = timeout(30_000, b.next()).await {
+@@ -1563,7 +1556,7 @@ impl RendezvousServer {
+                     {
+                         match offer.accept(&ex) {
+                             Ok((send, recv)) => {
+-                                if let Some(Sink::TcpStream(_, cipher)) = sink.as_mut() {
++                                if let Sink::TcpStream(_, cipher) = &mut *sink.lock().await {
+                                     *cipher = Some(send);
+                                 }
+                                 recv_cipher = Some(recv);
+@@ -1584,18 +1577,16 @@ impl RendezvousServer {
+                             "ITKJ refused a request from {addr}: {}",
+                             crate::itkj::Refusal::Unencrypted.reason()
+                         );
+-                        Self::send_to_sink(&mut sink, refusal).await;
++                        Self::send_to_sink(&sink, refusal).await;
+                         break;
+                     }
+                 }
+-                if !self.handle_tcp(&bytes, &mut sink, addr, key, ws).await {
++                if !self.handle_tcp(&bytes, &sink, addr, key, ws).await {
+                     break;
+                 }
+             }
+         }
+-        if sink.is_none() {
+-            self.tcp_punch.lock().await.remove(&try_into_v4(addr));
+-        }
++        self.unpark(addr, &sink).await;
+         log::debug!("Tcp connection from {:?} closed", addr);
+         Ok(())
+     }
+@@ -1833,6 +1824,34 @@ fn ticket_pair_id<'a>(answer_uuid: &'a str, names_device: bool, viewer_uuid: &'a
+     }
+ }
+ 
++/// ITKJ: parks the connection `sink` at `key` for the device `authorized_id`. A pair ID the
++/// viewer chose for its own RequestRelay (`relay_uuid`) is kept across a later request on the same
++/// connection for the same device, and forgotten when the device changes.
++fn park_in<S: Clone>(
++    waiting: &mut HashMap<SocketAddr, Waiter<S>>,
++    key: SocketAddr,
++    sink: &S,
++    authorized_id: &str,
++    relay_uuid: Option<&str>,
++) {
++    let relay_uuid = match (relay_uuid, waiting.get(&key)) {
++        (Some(uuid), _) => uuid.to_owned(),
++        (None, Some(w)) if crate::itkj::same_id(&w.id, authorized_id) => w.relay_uuid.clone(),
++        (None, _) => String::new(),
++    };
++    waiting.insert(
++        key,
++        Waiter {
++            sink: sink.clone(),
++            id: authorized_id.to_owned(),
++            relay_uuid,
++        },
++    );
++}
++
++/// ITKJ: device answers that found no viewer waiting, logged at most once a minute.
++static UNANSWERED_LOG: crate::itkj::LogEvery = crate::itkj::LogEvery::new(Duration::from_secs(60));
++
+ /// ITKJ: removes and returns the entry at `key` when it waits for the device `from_id`.
+ /// `may_name_none`: an answer that names no device is accepted too.
+ fn take_if_waiting_for<T>(
+@@ -1999,6 +2018,43 @@ mod tests {
+         assert!(take_if_waiting_for(&mut waiting, viewer, "", true, id_of).is_some());
+     }
+ 
++    /// Lab finding 2: a viewer sends its punch request up to three times on one connection. The
++    /// first device answer used to take the connection's only sink with it, so when that answer
++    /// went missing on its way, the device's answers to the second and third request found
++    /// nobody waiting and were dropped without a word, and the viewer gave up.
++    #[test]
++    fn a_repeated_request_is_answered_after_an_earlier_answer_went_missing() {
++        let viewer: SocketAddr = "192.168.100.81:58088".parse().unwrap();
++        let device = "288567440";
++        // The connection's sink, as the task reading the connection holds it.
++        let sink = Arc::new(7u32);
++        let mut waiting: HashMap<SocketAddr, Waiter<Arc<u32>>> = HashMap::new();
++        // Request #1, and the device's answer to it, which never reaches the viewer.
++        park_in(&mut waiting, viewer, &sink, device, None);
++        assert!(take_if_waiting_for(&mut waiting, viewer, device, false, |w| &w.id).is_some());
++        // Requests #2 and #3 on the same connection: each answer reaches it.
++        for _ in 0..2 {
++            park_in(&mut waiting, viewer, &sink, device, None);
++            let answer = take_if_waiting_for(&mut waiting, viewer, device, false, |w| &w.id);
++            assert!(Arc::ptr_eq(&answer.unwrap().sink, &sink));
++        }
++        // One answer per request: a second answer to the same request finds nobody.
++        assert!(take_if_waiting_for(&mut waiting, viewer, device, false, |w| &w.id).is_none());
++    }
++
++    #[test]
++    fn a_viewers_own_pair_id_is_kept_for_the_same_device_only() {
++        let viewer: SocketAddr = "198.51.100.7:50000".parse().unwrap();
++        let sink = Arc::new(1u32);
++        let mut waiting: HashMap<SocketAddr, Waiter<Arc<u32>>> = HashMap::new();
++        park_in(&mut waiting, viewer, &sink, "123456789", Some("viewer-pair"));
++        park_in(&mut waiting, viewer, &sink, "123 456 789", None);
++        assert_eq!(waiting[&viewer].relay_uuid, "viewer-pair");
++        park_in(&mut waiting, viewer, &sink, "987654321", None);
++        assert_eq!(waiting[&viewer].relay_uuid, "");
++        assert_eq!(waiting[&viewer].id, "987654321");
++    }
++
+     #[test]
+     fn only_a_token_in_clear_text_is_refused_when_the_exchange_is_required() {
+         let bytes = |msg: RendezvousMessage| msg.write_to_bytes().unwrap();

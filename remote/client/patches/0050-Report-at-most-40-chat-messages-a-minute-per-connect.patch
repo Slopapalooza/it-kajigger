@@ -1,0 +1,75 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 22:04:01 -0500
+Subject: [PATCH 50/54] Report at most 40 chat messages a minute per connection
+
+Patch 0027 posts every chat message to IT-Kajigger through the same
+ordered, retried queue as the connection reports, and the server takes
+120 reports a minute per device. A flood of messages, from the viewer
+or typed into the connection window, delayed the session's own reports
+(its close report among them) behind it and used up the device's
+quota, which the heartbeat needs too: its answer is how "End session"
+reaches a connected session.
+
+The device now reports at most 40 chat messages a minute per
+connection and logs once when it drops the rest of a minute's.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/server/connection.rs | 26 +++++++++++++++++++++++++-
+ 1 file changed, 25 insertions(+), 1 deletion(-)
+
+diff --git a/src/server/connection.rs b/src/server/connection.rs
+index 8ca49d79b..4b85cbfde 100644
+--- a/src/server/connection.rs
++++ b/src/server/connection.rs
+@@ -423,6 +423,9 @@ pub struct Connection {
+     // ITKJ Remote: the viewer presented the session password before the device's user was
+     // asked. Only then does an Accept from the connection window count (see `Data::Authorize`).
+     itkj_password_checked: bool,
++    // ITKJ Remote: chat reports in the current minute (see `post_chat_audit`).
++    itkj_chat_minute: Option<std::time::Instant>,
++    itkj_chat_reports: u32,
+     controlled_context: Option<ControlledContext>,
+     lr: LoginRequest,
+     // Authentication retries may update credentials, but not the requested session scope.
+@@ -635,6 +638,8 @@ impl Connection {
+             server_audit_file: "".to_owned(),
+             server_audit_chat: "".to_owned(),
+             itkj_password_checked: false,
++            itkj_chat_minute: None,
++            itkj_chat_reports: 0,
+             controlled_context,
+             lr: Default::default(),
+             login_scope: None,
+@@ -1668,10 +1673,29 @@ impl Connection {
+     /// arrived from the viewer and "user" for one typed in the connection window. The
+     /// reports share the connection reports' queue, so they arrive in order and are retried
+     /// like them; the nonce lets the server drop a retried copy.
+-    fn post_chat_audit(&self, from: &str, text: &str) {
++    fn post_chat_audit(&mut self, from: &str, text: &str) {
+         if self.server_audit_chat.is_empty() || text.trim().is_empty() {
+             return;
+         }
++        // At most this many chat reports a minute per connection. They share the ordered queue
++        // and the device's report quota with the connection reports and the heartbeat, which
++        // carries "End session"; a flood of messages from either side must not crowd those out.
++        const MAX_CHAT_REPORTS_PER_MINUTE: u32 = 40;
++        let now = std::time::Instant::now();
++        if !self
++            .itkj_chat_minute
++            .is_some_and(|start| now.duration_since(start) < std::time::Duration::from_secs(60))
++        {
++            self.itkj_chat_minute = Some(now);
++            self.itkj_chat_reports = 0;
++        }
++        self.itkj_chat_reports = self.itkj_chat_reports.saturating_add(1);
++        if self.itkj_chat_reports > MAX_CHAT_REPORTS_PER_MINUTE {
++            if self.itkj_chat_reports == MAX_CHAT_REPORTS_PER_MINUTE + 1 {
++                log::warn!("More than {MAX_CHAT_REPORTS_PER_MINUTE} chat messages in a minute; the rest of this minute's are not reported");
++            }
++            return;
++        }
+         // The server takes reports of up to 64 KiB.
+         const MAX_CHARS: usize = 4000;
+         let text: String = text.chars().take(MAX_CHARS).collect();

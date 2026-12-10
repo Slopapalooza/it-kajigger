@@ -1,0 +1,100 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 23:29:53 -0500
+Subject: [PATCH 72/76] Viewer: decide on the key exchange by the token the
+ request carries
+
+The punch hole request read the session token twice: once to decide
+whether the rendezvous connection must be encrypted first, and again,
+after the UDP test's wait, to fill the request. A link for the same
+device arriving in between (a session started without a token, say)
+put a token into a request on a connection that was never encrypted.
+The relay request also took its lenient legacy branch whenever the
+`token` parameter or a switch code was set, and then sent the token
+after a key exchange that may not have happened.
+
+Each attempt now reads the token once, requires the signed key
+exchange whenever its request will carry any token, and sends exactly
+that token.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/client.rs | 34 +++++++++++++++++++---------------
+ 1 file changed, 19 insertions(+), 15 deletions(-)
+
+diff --git a/src/client.rs b/src/client.rs
+index 2c00676c9..7734b66f5 100644
+--- a/src/client.rs
++++ b/src/client.rs
+@@ -880,6 +880,13 @@ impl Client {
+ 
+         let switch_code = interface.get_switch_code();
+         let legacy_secure = !key.is_empty() && (!token.is_empty() || !switch_code.is_empty());
++        // ITKJ Remote: the token this attempt sends, read once, so the exchange it requires
++        // below and the request that carries it go by the same token.
++        let rendezvous_token = if token.is_empty() {
++            crate::itkj::rendezvous_token(&peer)
++        } else {
++            token.clone()
++        };
+         let carries_offer = webrtc_offerer.as_ref().and_then(|g| g.stream()).is_some();
+         // Counted from before the key exchange, so the exchange spends the UDP NAT test's own
+         // wait rather than replacing it: the test runs beside both.
+@@ -911,7 +918,7 @@ impl Client {
+         // server key, must encrypt this socket first, or the attempt ends. A plain `secure_tcp`
+         // would go on unencrypted when the offer does not arrive, which anyone on the path can
+         // arrange by dropping it.
+-        if !exchanged && !crate::itkj::rendezvous_token(&peer).is_empty() {
++        if !exchanged && !rendezvous_token.is_empty() {
+             secure_tcp_required(&mut socket, &key)
+                 .await
+                 .map_err(|e| anyhow!("{} ({})", crate::itkj::ERR_RENDEZVOUS_NOT_ENCRYPTED, e))?;
+@@ -987,11 +994,6 @@ impl Client {
+         // stays empty, so `legacy_secure` above stays false and the viewer does not wait for a
+         // key exchange that the open-source rendezvous server never starts. `peer` is the bare
+         // device ID here, also for "<id>@<server>" peers.
+-        let rendezvous_token = if token.is_empty() {
+-            crate::itkj::rendezvous_token(&peer)
+-        } else {
+-            token.to_owned()
+-        };
+         msg_out.set_punch_hole_request(PunchHoleRequest {
+             id: peer.to_owned(),
+             token: rendezvous_token,
+@@ -1852,13 +1854,19 @@ impl Client {
+                 .await
+                 .with_context(|| "Failed to connect to rendezvous server")?;
+ 
+-            if !key.is_empty() && (!token.is_empty() || !switch_code.is_empty()) {
+-                secure_tcp(&mut socket, key).await?;
+-            } else if !crate::itkj::rendezvous_token(peer).is_empty() {
+-                // ITKJ Remote: as for the punch hole request, the token goes out encrypted only.
++            // ITKJ Remote: as for the punch hole request, a token goes out encrypted only,
++            // whichever token it is, read once for this attempt.
++            let request_token = if token.is_empty() {
++                crate::itkj::rendezvous_token(peer)
++            } else {
++                token.to_owned()
++            };
++            if !request_token.is_empty() {
+                 secure_tcp_required(&mut socket, key)
+                     .await
+                     .map_err(|e| anyhow!("{} ({})", crate::itkj::ERR_RENDEZVOUS_NOT_ENCRYPTED, e))?;
++            } else if !key.is_empty() && !switch_code.is_empty() {
++                secure_tcp(&mut socket, key).await?;
+             }
+ 
+             ipv4 = socket.local_addr().is_ipv4();
+@@ -1875,11 +1883,7 @@ impl Client {
+             msg_out.set_request_relay(RequestRelay {
+                 id: peer.to_owned(),
+                 // ITKJ Remote: same per-launch token as in the punch hole request.
+-                token: if token.is_empty() {
+-                    crate::itkj::rendezvous_token(peer)
+-                } else {
+-                    token.to_owned()
+-                },
++                token: request_token,
+                 uuid: uuid.clone(),
+                 relay_server: relay_server.clone(),
+                 secure,

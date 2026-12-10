@@ -1,0 +1,68 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 21:42:59 -0500
+Subject: [PATCH 31/54] Start the viewer after install with programs from the
+ Windows folders only
+
+After an install from the installer's window, the viewer is started
+through the desktop shell with `cmd /c timeout /t 2 & explorer.exe
+"<exe>"` (patch 0021). Each of those three names was looked up the
+usual way:
+
+- `cmd`: Rust looks next to the running program first, which is the
+  unpacked setup folder in the user's own profile.
+- `timeout` and `explorer.exe`: cmd looks in its current folder first,
+  inherited from wherever the setup was started, often Downloads.
+- cmd also runs the AutoRun command from the user's registry.
+
+When the setup runs elevated ("Run as administrator"), a file of the
+right name in one of those folders, or an AutoRun entry, ran elevated
+too. Now cmd is started by its full path from the system folder, with
+/d (no AutoRun), in the system folder, and with only the system and
+Windows folders on its path.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/platform/windows.rs | 29 ++++++++++++++++++++++++-----
+ 1 file changed, 24 insertions(+), 5 deletions(-)
+
+diff --git a/src/platform/windows.rs b/src/platform/windows.rs
+index 72ad533a4..6b1b71506 100644
+--- a/src/platform/windows.rs
++++ b/src/platform/windows.rs
+@@ -4162,11 +4162,30 @@ fn run_after_run_cmds(silent: bool) {
+         // (Windows blocks the message from a process that is not elevated), so every
+         // session started from IT-Kajigger would do nothing until that window is closed.
+         // Started through the desktop shell, the viewer runs as the signed-in user without
+-        // elevation.
+-        allow_err!(std::process::Command::new("cmd")
+-            .args(&["/c", "timeout", "/t", "2", "&", "explorer.exe", &format!("{exe}")])
+-            .creation_flags(winapi::um::winbase::CREATE_NO_WINDOW)
+-            .spawn());
++        // elevation. Every program here comes from the Windows folders: `cmd` by its full
++        // path (a bare name is looked up next to this program first, which is the unpacked
++        // setup folder), and `timeout` and `explorer.exe` from a command interpreter that
++        // starts in System32 with only the Windows folders on its path (it looks in its
++        // current folder first, which would otherwise be wherever the setup was started,
++        // often Downloads).
++        match installer_shell::get_system_executable(installer_shell::CMD_RELATIVE_PATH) {
++            Ok(cmd) => {
++                let system_dir = cmd.parent().map(Path::to_path_buf).unwrap_or_default();
++                let windows_dir = system_dir.parent().map(Path::to_path_buf).unwrap_or_default();
++                match std::env::join_paths([&system_dir, &windows_dir]) {
++                    Ok(path) => {
++                        allow_err!(std::process::Command::new(&cmd)
++                            .args(&["/d", "/c", "timeout", "/t", "2", "&", "explorer.exe", &format!("{exe}")])
++                            .current_dir(&system_dir)
++                            .env("PATH", path)
++                            .creation_flags(winapi::um::winbase::CREATE_NO_WINDOW)
++                            .spawn());
++                    }
++                    Err(err) => log::error!("Failed to start the viewer after install: {err}"),
++                }
++            }
++            Err(err) => log::error!("Failed to start the viewer after install: {err}"),
++        }
+     }
+     if Config::get_option("stop-service") != "Y" && !crate::itkj::is_tray_hidden() {
+         allow_err!(std::process::Command::new(&exe).arg("--tray").spawn());

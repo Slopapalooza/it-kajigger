@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 23:25:26 -0500
+Subject: [PATCH 66/76] Host: the connection window can never be hidden
+
+The connection window shows the device's user that someone is
+connected, who it is, and lets them end the session. Upstream hides it
+when `allow-hide-cm` is on, in password mode with only the permanent
+password, which is exactly the mode of every unattended session here.
+The option was left unset, so the window showed, but one setting was
+all that stood between a session and a hidden window. It is now fixed
+off. IT-Kajigger never sets it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/itkj.rs | 7 +++++--
+ 1 file changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/src/itkj.rs b/src/itkj.rs
+index ed400bdd3..be2809ea8 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -305,8 +305,11 @@ pub fn apply_build_configuration() {
+         keys::OPTION_ENABLE_LAN_DISCOVERY,
+         "N",
+     );
+-    // Defaults the agent changes per session with `--option`. `allow-hide-cm` is left unset,
+-    // so the connection window always shows the device's user who is connected.
++    // The connection window always shows the device's user who is connected. Upstream hides it
++    // when this option is on, in password mode with only the permanent password, which is the
++    // mode every unattended session here uses; fixed off, so no setting can hide it.
++    set(&config::OVERWRITE_SETTINGS, "allow-hide-cm", "N");
++    // Defaults the agent changes per session with `--option`.
+     set(&config::DEFAULT_SETTINGS, keys::OPTION_APPROVE_MODE, "password");
+     // Only the one-session password the agent sets, never upstream's one-time password as
+     // well: any other value (a typo included) turns on a six-character one-time password the

@@ -1,0 +1,296 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 13:35:44 -0500
+Subject: [PATCH 26/26] Limit the requests hbbs forwards to one device
+
+Every PunchHole, FetchLocalAddr, and RequestRelay hbbs forwards makes
+the device open a TCP connection to hbbs and then punch or relay. A
+session token is good for its whole life (up to ten minutes), and it
+crosses the hbbs-to-device leg in clear UDP, so whoever held one could
+keep the device busy with outbound connections for as long as it lasted
+(pass 2 D16): hbbs forwarded every authorized request.
+
+hbbs now forwards at most ITKJ_MAX_FORWARDS_PER_DEVICE requests a minute
+to one device ID, all viewers together (a token bucket holding one
+minute's worth; default 30, 0 turns the limit off). A viewer's attempt
+uses at most six (three punch hole requests, and up to three relay
+requests when hbbs gives no answer to one), so the default leaves room
+for five attempts a minute. Over the limit the viewer gets "Connection
+not allowed: too many connection requests for this device. Try again in
+a minute.", which it treats as final, and nothing reaches the device.
+It is not a token failure and never counts toward the lockout. The
+table holds only devices that requests with a valid token reached, and
+is bounded anyway.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/itkj.rs              |  39 ++++++++++++++
+ src/itkj_net.rs          | 114 +++++++++++++++++++++++++++++++++++++++
+ src/rendezvous_server.rs |  23 +++++++-
+ 3 files changed, 175 insertions(+), 1 deletion(-)
+
+diff --git a/src/itkj.rs b/src/itkj.rs
+index 845cb58..a835c1d 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -91,6 +91,8 @@ pub enum Refusal {
+     Throttled,
+     /// ITKJ_REQUIRE_KEY_EXCHANGE: a token on a TCP connection that skipped the key exchange.
+     Unencrypted,
++    /// ITKJ_MAX_FORWARDS_PER_DEVICE: the device has had its share of requests this minute.
++    Busy,
+ }
+ 
+ impl Refusal {
+@@ -106,6 +108,7 @@ impl Refusal {
+             Refusal::NoKey => "no token key has been obtained yet",
+             Refusal::Throttled => "too many failed token checks from this address",
+             Refusal::Unencrypted => "token sent without the key exchange",
++            Refusal::Busy => "too many requests forwarded to this device in the last minute",
+         }
+     }
+ 
+@@ -125,6 +128,9 @@ impl Refusal {
+             Refusal::Unencrypted => {
+                 "Connection not allowed: this viewer does not encrypt its connection to the server. Update ITKJ Remote Viewer."
+             }
++            Refusal::Busy => {
++                "Connection not allowed: too many connection requests for this device. Try again in a minute."
++            }
+             _ => "Connection not allowed: this session is not authorized. Start it again from IT-Kajigger.",
+         }
+     }
+@@ -609,6 +615,12 @@ pub fn init() -> ResultType<()> {
+             "accepted (ITKJ_REQUIRE_KEY_EXCHANGE=1 refuses them)"
+         }
+     );
++    let forwards = crate::itkj_net::FORWARDS.lock().unwrap_or_else(|e| e.into_inner()).limit();
++    if forwards == 0 {
++        log::warn!("{}=0: requests forwarded to a device are not limited", crate::itkj_net::ENV_MAX_FORWARDS_PER_DEVICE);
++    } else {
++        log::info!("ITKJ forwards at most {forwards} requests a minute to one device");
++    }
+     log::info!(
+         "ITKJ live device registrations {}",
+         if keep_live_registration() {
+@@ -820,6 +832,31 @@ pub fn authorize(
+     }
+ }
+ 
++/// The second gate, after `authorize`: whether one more request may be forwarded to the device
++/// `session` (or, without a token, `requested_id`) is for this minute (itkj_net::FORWARDS). Not a
++/// token failure: it never counts toward the lockout.
++pub fn may_forward(kind: &str, requested_id: &str, session: &Session, addr: SocketAddr) -> Result<(), Refusal> {
++    let id = if session.id.is_empty() { requested_id } else { &session.id };
++    let allowed = crate::itkj_net::FORWARDS
++        .lock()
++        .unwrap_or_else(|e| e.into_inner())
++        .take(id, Instant::now());
++    if allowed {
++        return Ok(());
++    }
++    if let Some(more) = BUSY_LOG.due() {
++        log::warn!(
++            "ITKJ refused {kind} from {addr} for ID {:?}: {}{}",
++            printable(id),
++            Refusal::Busy.reason(),
++            if more > 0 { format!(" ({more} more such refusals since the last line)") } else { String::new() }
++        );
++    }
++    Err(Refusal::Busy)
++}
++
++static BUSY_LOG: LogEvery = LogEvery::new(Duration::from_secs(60));
++
+ /// Signs a token. Only `itkj-probe` and the tests issue tokens; the IT-Kajigger server is the
+ /// real issuer.
+ pub fn sign_token(payload_json: &str, sk: &sign::SecretKey) -> String {
+@@ -1130,6 +1167,8 @@ mod tests {
+             Refusal::WrongId,
+             Refusal::NoKey,
+             Refusal::Throttled,
++            Refusal::Unencrypted,
++            Refusal::Busy,
+         ] {
+             assert!(refusal.client_text().to_lowercase().contains("not allowed"));
+             assert!(!refusal.reason().is_empty());
+diff --git a/src/itkj_net.rs b/src/itkj_net.rs
+index 63d2314..a045809 100644
+--- a/src/itkj_net.rs
++++ b/src/itkj_net.rs
+@@ -173,6 +173,75 @@ pub static NEW_IDS: Lazy<Mutex<RateLimiter>> = Lazy::new(|| {
+     Mutex::new(RateLimiter::per_minute(per_minute))
+ });
+ 
++/// hbbs: authorized requests (PunchHole, FetchLocalAddr, RequestRelay) forwarded to one device per
++/// minute, all viewers together.
++pub const ENV_MAX_FORWARDS_PER_DEVICE: &str = "ITKJ_MAX_FORWARDS_PER_DEVICE";
++const DEFAULT_MAX_FORWARDS_PER_DEVICE: usize = 30;
++/// Devices tracked before idle ones are dropped (at most once a minute), and the most tracked.
++const FORWARDS_PRUNE_AT: usize = 10_000;
++const FORWARDS_MAX: usize = 100_000;
++const MINUTE: std::time::Duration = std::time::Duration::from_secs(60);
++
++/// hbbs: how many requests may still be forwarded to each device. Each one makes the device
++/// connect to hbbs and then punch or relay, and a session token is good for its whole life, so
++/// whoever holds one (it crosses the hbbs-to-device leg in clear UDP) could otherwise keep a
++/// device busy with outbound connections until it expires (pass 2 D16). A viewer's attempt
++/// uses at most six (three punch hole requests, and up to three relay requests when hbbs gives
++/// no answer to one).
++pub static FORWARDS: Lazy<Mutex<ForwardLimiter>> = Lazy::new(|| {
++    Mutex::new(ForwardLimiter::per_minute(limit_setting(
++        get_arg_opt(ENV_MAX_FORWARDS_PER_DEVICE).as_deref(),
++        DEFAULT_MAX_FORWARDS_PER_DEVICE,
++    )))
++});
++
++/// One token bucket per device ID (0 per minute: no limit).
++pub struct ForwardLimiter {
++    per_minute: usize,
++    devices: HashMap<String, RateLimiter>,
++    pruned: Option<std::time::Instant>,
++}
++
++impl ForwardLimiter {
++    pub fn per_minute(per_minute: usize) -> Self {
++        Self {
++            per_minute,
++            devices: HashMap::new(),
++            pruned: None,
++        }
++    }
++
++    pub fn limit(&self) -> usize {
++        self.per_minute
++    }
++
++    /// Takes one for the device `id` (its digits), or `false` when it has had its share. Only
++    /// requests with a valid token get here, so the table grows only with devices that real
++    /// sessions reach; it is bounded anyway.
++    pub fn take(&mut self, id: &str, now: std::time::Instant) -> bool {
++        if self.per_minute == 0 {
++            return true;
++        }
++        if !self.devices.contains_key(id) && self.devices.len() >= FORWARDS_PRUNE_AT {
++            let due = self.pruned.map(|t| now.saturating_duration_since(t) >= MINUTE).unwrap_or(true);
++            if due || self.devices.len() >= FORWARDS_MAX {
++                self.pruned = Some(now);
++                // A bucket unused for a minute is full again: dropping it changes nothing.
++                self.devices.retain(|_, bucket| !bucket.idle_for(now, MINUTE));
++            }
++            if self.devices.len() >= FORWARDS_MAX {
++                log::warn!("ITKJ forward limits: {} devices within a minute; starting over", self.devices.len());
++                self.devices.clear();
++            }
++        }
++        let per_minute = self.per_minute;
++        self.devices
++            .entry(id.to_owned())
++            .or_insert_with(|| RateLimiter::per_minute(per_minute))
++            .take(now)
++    }
++}
++
+ /// A token bucket holding up to one minute's worth (0 per minute: no limit).
+ pub struct RateLimiter {
+     per_minute: usize,
+@@ -189,6 +258,11 @@ impl RateLimiter {
+         }
+     }
+ 
++    /// Whether nothing was taken for at least `d` (never used counts as idle).
++    fn idle_for(&self, now: std::time::Instant, d: std::time::Duration) -> bool {
++        self.last.map(|last| now.saturating_duration_since(last) >= d).unwrap_or(true)
++    }
++
+     /// Takes one, or `false` when none is left.
+     pub fn take(&mut self, now: std::time::Instant) -> bool {
+         if self.per_minute == 0 {
+@@ -312,6 +386,46 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn forwards_are_limited_per_device() {
++        let start = std::time::Instant::now();
++        let mut limiter = ForwardLimiter::per_minute(30);
++        for i in 0..30 {
++            assert!(limiter.take("123456789", start), "{i}");
++        }
++        // That device has had its share; another device has not.
++        assert!(!limiter.take("123456789", start));
++        assert!(limiter.take("987654321", start));
++        // One comes back every two seconds.
++        assert!(!limiter.take("123456789", start + std::time::Duration::from_millis(1900)));
++        assert!(limiter.take("123456789", start + std::time::Duration::from_secs(2)));
++        // Off.
++        let mut off = ForwardLimiter::per_minute(0);
++        for _ in 0..1000 {
++            assert!(off.take("123456789", start));
++        }
++    }
++
++    #[test]
++    fn the_forward_table_is_bounded() {
++        let start = std::time::Instant::now();
++        // Idle devices are dropped first.
++        let mut limiter = ForwardLimiter::per_minute(30);
++        for i in 0..FORWARDS_PRUNE_AT {
++            limiter.take(&i.to_string(), start);
++        }
++        assert!(limiter.take("busy", start + MINUTE));
++        assert_eq!(limiter.devices.len(), 1);
++        // Full of devices used within the minute: it starts over rather than growing.
++        let mut limiter = ForwardLimiter::per_minute(30);
++        for i in 0..FORWARDS_MAX {
++            limiter.take(&i.to_string(), start);
++        }
++        assert!(limiter.devices.len() <= FORWARDS_MAX);
++        assert!(limiter.take("new-device", start));
++        assert!(limiter.devices.len() < FORWARDS_MAX);
++    }
++
+     #[test]
+     fn limit_settings_are_read() {
+         assert_eq!(limit_setting(None, 64), 64);
+diff --git a/src/rendezvous_server.rs b/src/rendezvous_server.rs
+index 43d7617..15be338 100644
+--- a/src/rendezvous_server.rs
++++ b/src/rendezvous_server.rs
+@@ -669,6 +669,17 @@ impl RendezvousServer {
+                             return false;
+                         }
+                     };
++                    // ITKJ: and only so many a minute to one device.
++                    if let Err(refusal) = crate::itkj::may_forward("RequestRelay", &rf.id, &session, addr) {
++                        let mut msg_out = RendezvousMessage::new();
++                        msg_out.set_relay_response(RelayResponse {
++                            refuse_reason: refusal.client_text().to_owned(),
++                            ..Default::default()
++                        });
++                        self.unpark(addr, sink).await;
++                        Self::send_to_sink(sink, msg_out).await;
++                        return false;
++                    }
+                     // ITKJ: the target obeys the permissions and trusts the audit reference in
+                     // this message, so they come from the verified token, never from the
+                     // requester. The target has no use for the key, and gets the token only in
+@@ -958,7 +969,17 @@ impl RendezvousServer {
+                 });
+                 return Ok((msg_out, None));
+             }
+-            
++            // ITKJ: only so many requests a minute reach one device.
++            if let Err(refusal) = crate::itkj::may_forward("PunchHoleRequest", &id, &session, addr) {
++                let mut msg_out = RendezvousMessage::new();
++                msg_out.set_punch_hole_response(PunchHoleResponse {
++                    failure: punch_hole_response::Failure::LICENSE_MISMATCH.into(),
++                    other_failure: refusal.client_text().to_owned(),
++                    ..Default::default()
++                });
++                return Ok((msg_out, None));
++            }
++
+             // record punch hole request (from addr -> peer id/peer_addr)
+             record_punch_req(
+                 try_into_v4(addr).ip().to_string(),

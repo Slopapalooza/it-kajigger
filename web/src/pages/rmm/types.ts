@@ -1,0 +1,131 @@
+// Row shapes returned by the RMM API (docs/api/rmm.md). Only the fields the pages use are typed.
+import type { AvPreferences, PolicyLock } from "@/lib/antivirus";
+
+export type Volume = { name: string; label?: string | null; fs?: string | null; total: number; free: number };
+
+export type Metrics = {
+  cpu_percent?: number; mem_total?: number; mem_used?: number; uptime_seconds?: number; volumes?: Volume[] | null;
+  net_rx_bps?: number; net_tx_bps?: number; logged_in_users?: string[] | null; last_user?: string | null; reboot_pending?: boolean;
+};
+
+export type PatchSummary = { last_scan_at?: string | null; last_install_at?: string | null; pending?: number; approved?: number; failed?: number; rejected?: number };
+
+export type Device = {
+  id: number; client_id: number; client_name: string; hostname: string; display_name: string | null; description: string | null;
+  role: "workstation" | "server"; os_family: string | null; os_name: string | null; os_version: string | null; os_build: string | null; arch: string | null;
+  domain: string | null; manufacturer: string | null; model: string | null; serial: string | null; is_virtual: boolean; cpu_model: string | null;
+  cpu_cores: number | null; ram_bytes: number | null; last_user: string | null; public_ip: string | null; local_ips: string[] | null;
+  agent_version: string | null; last_boot_at: string | null; last_seen_at: string | null; online: boolean; approval: "approved" | "pending" | "rejected";
+  folder_id: number | null; reboot_pending: boolean; health: string; maintenance_until: string | null; maintenance_reason: string | null;
+  in_maintenance: boolean; isolation_desired: boolean; isolation_actual: boolean; isolation_reason: string | null; metrics: Metrics | null;
+  patch_summary: PatchSummary | null; netbox_object_type: string | null; netbox_object_id: number | null; tags: string[] | null; created_at: string;
+  open_alerts: number; active_threats: number; av_realtime: boolean | null; av_product: string | null;
+  /** ITKJ Remote on this device; null until the agent has reported. */
+  remote?: RemoteState | null;
+  /** True when a remote control session can be started right now. */
+  remote_ready?: boolean;
+};
+
+export type RemoteAccess = "unattended" | "prompt" | "prompt_if_signed_in";
+
+export type RemoteState = {
+  policy_enabled?: boolean | null; access?: RemoteAccess | null; installed?: boolean | null; version?: string | null; id?: string | null;
+  service?: "running" | "stopped" | "missing" | null; configured?: boolean | null; error?: string | null; reported_at?: string | null;
+};
+
+export type AvStatus = {
+  am_service_enabled?: boolean; antivirus_enabled?: boolean; antispyware_enabled?: boolean; realtime_enabled?: boolean;
+  behavior_monitor_enabled?: boolean; ioav_enabled?: boolean; nis_enabled?: boolean; tamper_protected?: boolean; running_mode?: string;
+  engine_version?: string; product_version?: string; signature_version?: string; signature_updated_at?: string | null;
+  signature_age_days?: number | null; quick_scan_at?: string | null; full_scan_at?: string | null;
+};
+
+export type OtherAv = { name: string; enabled?: boolean; up_to_date?: boolean };
+
+export type SystemInventory = {
+  bios?: { vendor?: string; version?: string; date?: string } | null;
+  disks?: { model?: string; size?: number; media_type?: string; serial?: string; health?: string }[] | null;
+  nics?: { name?: string; description?: string; mac?: string; ips?: string[] | null; gateway?: string; dns?: string[] | null; dhcp?: boolean; speed_bps?: number }[] | null;
+  gpus?: { name?: string; driver_version?: string }[] | null;
+  bitlocker?: { volume?: string; protection_status?: string }[] | null;
+  tpm?: { present?: boolean; version?: string } | null;
+  secure_boot?: boolean | null;
+};
+
+export type DeviceDetail = Device & {
+  machine_id: string | null; mac_addresses: string[] | null; timezone: string | null; last_inventory_at: string | null; notes: string | null;
+  av: {
+    product?: string | null; status?: AvStatus | null; other_products?: OtherAv[] | null; asr_rules?: { id: string; action: "block" | "audit" | "warn" | "off" }[] | null;
+    asr_exclusions?: { id: string; paths: string[] }[] | null; preferences?: AvPreferences | null; policy_locks?: PolicyLock[] | null;
+  } | null;
+  inventory: { system?: SystemInventory | null } | null;
+  isolation_changed_at: string | null; isolation_changed_by_name: string | null; software_count: number; patches_pending: number;
+  patches_approved: number; patches_failed: number; jobs_active: number; open_tickets: number; connected: boolean; safe_mode?: boolean;
+  connected_since?: string | null; effective_policy?: { id: number | null; name: string; policies: number; agent_version: number } | null;
+  /** "Client › Folder › Subfolder". */ folder_path?: string; netbox_url?: string | null;
+  agent_update?: import("./agentUpdates").DeviceAgentUpdate | null; policy_overrides?: Record<string, any> | null;
+};
+
+export type Alert = {
+  id: number; device_id: number | null; device_name: string | null; device_online: boolean | null; client_id: number | null; client_name: string | null;
+  kind: string; severity: string; title: string; message: string | null; status: "open" | "acknowledged" | "resolved"; ticket_id: number | null;
+  ticket_number: number | null; triggered_at: string; acknowledged_at: string | null; acknowledged_by_name: string | null; resolved_at: string | null;
+  data?: { backup_monitor_id?: number } | null;
+};
+
+export type DevicePatch = {
+  id: number; device_id: number; device_name: string; device_online: boolean; client_id: number; client_name: string; update_id: string;
+  kind: "os" | "software"; kb: string | null; title: string; severity: string; category: string | null; current_version: string | null;
+  new_version: string | null; size_bytes: number | null; released_at: string | null; status: string; decided_by: string | null;
+  reboot_required: boolean; error: string | null; detected_at: string | null; installed_at: string | null;
+};
+
+export type UpdateRow = {
+  kind: "os" | "software"; update_id: string; kb: string | null; title: string; severity: string; category: string | null; new_version: string | null;
+  released_at: string | null; devices: number; pending: number; approved: number; rejected: number; installed: number; failed: number;
+};
+
+export type Threat = {
+  id: number; device_id: number; device_name: string; device_online: boolean; isolation_actual: boolean; client_id: number; client_name: string;
+  threat_key: string; name: string; severity: string; category: string | null; status: string; resources: string[] | null;
+  process_name: string | null; user_name: string | null; action: string | null; detected_at: string | null; resolved_at: string | null;
+};
+
+export type AvRow = {
+  id: number; client_id: number; client_name: string; device_name: string; online: boolean; role: string; health: string;
+  isolation_actual: boolean; isolation_desired: boolean; product: string | null; status: AvStatus | null; other_products: OtherAv[] | null;
+  preferences: AvPreferences | null; policy_locks: PolicyLock[] | null; active_threats: number; total_threats: number;
+  /** Whether the device's policy manages Microsoft Defender. */
+  defender_managed: boolean;
+};
+
+export type Activity = {
+  id: number; ts: string; kind: string; severity: string; message: string; device_id: number | null; device_name: string | null;
+  client_id: number | null; client_name: string | null; user_name: string | null;
+  /** Event details; alert events carry alert_id. */
+  data?: Record<string, unknown> | null;
+};
+
+export type Policy = { id: number; name: string; device_class: string; enabled: boolean };
+
+export type BulkResult = { done: number; failed: { device_id: number; error: string }[] | null; warnings?: { device_id: number; warning: string }[] | null };
+
+export const deviceName = (d: { display_name?: string | null; hostname: string }) => d.display_name || d.hostname;
+
+export function deviceClass(d: { role: string; os_family: string | null }): string {
+  if (d.os_family === "linux") return "linux";
+  if (d.os_family === "macos" || d.os_family === "darwin") return "macos";
+  return d.role === "server" ? "windows_server" : "windows_workstation";
+}
+
+/** Percent used of the fullest volume, or null when no volumes are reported. */
+export function worstDisk(m: Metrics | null | undefined): number | null {
+  const vols = (m?.volumes ?? []).filter((v) => v.total > 0);
+  if (!vols.length) return null;
+  return Math.max(...vols.map((v) => ((v.total - v.free) / v.total) * 100));
+}
+
+export function memPercent(m: Metrics | null | undefined): number | null {
+  if (!m?.mem_total) return null;
+  return ((m.mem_used ?? 0) / m.mem_total) * 100;
+}

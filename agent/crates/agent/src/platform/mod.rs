@@ -1,0 +1,218 @@
+//! Operating-system helpers behind one interface.
+//!
+//! Windows has real implementations in `win.rs`. Other platforms get stubs
+//! that either do the obvious portable thing or report "unsupported on this
+//! platform", so the rest of the agent compiles unchanged.
+
+use std::io;
+#[cfg(not(windows))]
+use std::path::Path;
+use std::path::PathBuf;
+
+#[cfg(windows)]
+pub mod authenticode;
+#[cfg(windows)]
+pub mod win;
+
+/// Error text used by every stub.
+pub const UNSUPPORTED: &str = "unsupported on this platform";
+
+#[cfg_attr(windows, allow(dead_code))]
+pub fn unsupported<T>() -> io::Result<T> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, UNSUPPORTED))
+}
+
+/// A session with a signed-in user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionInfo {
+    pub id: u32,
+    /// `DOMAIN\user`.
+    pub user: String,
+    pub active: bool,
+}
+
+/// The device's time zone as reported in `system` inventory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimeZone {
+    /// IANA name when it can be determined, otherwise the operating system's name.
+    pub name: String,
+    /// Current offset from UTC, for example -300.
+    pub utc_offset_minutes: i32,
+}
+
+/// Network traffic totals since boot.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NetworkTotals {
+    pub received: u64,
+    pub sent: u64,
+    /// Packets in both directions; lets the caller notice drivers that count
+    /// packets but report no bytes.
+    pub packets: u64,
+}
+
+/// Access rules for the agent's directories.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirAcl {
+    /// SYSTEM and Administrators only.
+    Private,
+    /// As `Private`, plus read access for Users.
+    PublicRead,
+    /// As `Private`, plus Users may add files; a file belongs to its creator.
+    UserDropbox,
+}
+
+pub fn hostname() -> String {
+    sysinfo::System::host_name().unwrap_or_else(|| "unknown".to_string())
+}
+
+pub fn os_family() -> &'static str {
+    if cfg!(windows) {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else {
+        "linux"
+    }
+}
+
+pub fn arch() -> &'static str {
+    std::env::consts::ARCH
+}
+
+// ------------------------------------------------------------- Windows
+
+#[cfg(windows)]
+pub use win::{
+    check_trusted_folder, delete_on_reboot, file_owner_sid, grant_file_to_sid, is_elevated, is_system, kill_process,
+    last_user, machine_id, network_totals, on_fixed_drive, protect, read_untrusted_file, reboot_pending, restrict_dir,
+    time_zone, trusted_program_path, unprotect, user_sessions,
+};
+
+#[cfg(windows)]
+pub fn decode_console(bytes: &[u8]) -> String {
+    win::decode_oem(bytes)
+}
+
+#[cfg(windows)]
+pub fn system_program(name: &str) -> PathBuf {
+    win::system_dir().join(name)
+}
+
+#[cfg(windows)]
+pub fn powershell_path() -> PathBuf {
+    win::system_dir()
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe")
+}
+
+// --------------------------------------------------------- other systems
+
+#[cfg(not(windows))]
+mod other {
+    use super::*;
+
+    /// No machine-scope secret store here; the value is kept as is and the
+    /// file permissions are the only protection.
+    pub fn protect(data: &[u8]) -> io::Result<Vec<u8>> {
+        Ok(data.to_vec())
+    }
+    pub fn unprotect(data: &[u8]) -> io::Result<Vec<u8>> {
+        Ok(data.to_vec())
+    }
+    pub fn machine_id() -> Option<String> {
+        std::fs::read_to_string("/etc/machine-id")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+    pub fn last_user() -> Option<String> {
+        None
+    }
+    pub fn reboot_pending() -> bool {
+        Path::new("/var/run/reboot-required").exists()
+    }
+    pub fn user_sessions() -> Vec<SessionInfo> {
+        Vec::new()
+    }
+    /// Totals of all interfaces since boot.
+    pub fn network_totals() -> Option<NetworkTotals> {
+        let networks = sysinfo::Networks::new_with_refreshed_list();
+        let mut totals = NetworkTotals::default();
+        for data in networks.list().values() {
+            totals.received = totals.received.saturating_add(data.total_received());
+            totals.sent = totals.sent.saturating_add(data.total_transmitted());
+            totals.packets = totals
+                .packets
+                .saturating_add(data.total_packets_received())
+                .saturating_add(data.total_packets_transmitted());
+        }
+        Some(totals)
+    }
+    /// The zone name from `/etc/timezone` when present; the offset is not
+    /// determined on this platform yet.
+    pub fn time_zone() -> TimeZone {
+        let name = std::fs::read_to_string("/etc/timezone")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "UTC".to_string());
+        TimeZone {
+            name,
+            utc_offset_minutes: 0,
+        }
+    }
+    pub fn is_system() -> bool {
+        false
+    }
+    pub fn is_elevated() -> bool {
+        false
+    }
+    pub fn restrict_dir(_path: &Path, _acl: DirAcl) -> io::Result<()> {
+        unsupported()
+    }
+    pub fn file_owner_sid(_path: &Path) -> io::Result<String> {
+        unsupported()
+    }
+    pub fn grant_file_to_sid(_path: &Path, _sid: &str, _allow_delete: bool) -> io::Result<()> {
+        unsupported()
+    }
+    pub fn read_untrusted_file(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+        let meta = std::fs::symlink_metadata(path)?;
+        if !meta.file_type().is_file() {
+            return Err(io::Error::other("not a regular file"));
+        }
+        if meta.len() > max_bytes {
+            return Err(io::Error::other("file is too large"));
+        }
+        std::fs::read(path)
+    }
+    /// No access rules are checked here; Windows is the only supported platform.
+    pub fn trusted_program_path(path: &Path) -> io::Result<PathBuf> {
+        std::fs::canonicalize(path)
+    }
+    pub fn check_trusted_folder(_path: &Path) -> io::Result<()> {
+        Ok(())
+    }
+    pub fn on_fixed_drive(path: &Path) -> bool {
+        path.is_absolute()
+    }
+    pub fn delete_on_reboot(_path: &Path) -> io::Result<()> {
+        unsupported()
+    }
+    pub fn kill_process(_pid: u32) -> io::Result<()> {
+        unsupported()
+    }
+    pub fn decode_console(bytes: &[u8]) -> String {
+        String::from_utf8_lossy(bytes).into_owned()
+    }
+    pub fn system_program(name: &str) -> PathBuf {
+        PathBuf::from("/usr/bin").join(name)
+    }
+    pub fn powershell_path() -> PathBuf {
+        PathBuf::from("/usr/bin/pwsh")
+    }
+}
+
+#[cfg(not(windows))]
+pub use other::*;

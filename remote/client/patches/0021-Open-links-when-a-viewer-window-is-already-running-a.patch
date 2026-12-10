@@ -1,0 +1,148 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 01:50:57 -0500
+Subject: [PATCH] Open links when a viewer window is already running as
+ administrator
+
+After an install from the installer's window, starting a session from
+IT-Kajigger did nothing: the browser asked to open ITKJ Remote Viewer,
+and then no window appeared.
+
+The installer runs elevated and started the viewer directly when it
+finished, so that viewer was elevated too. A link reaches a viewer that
+is already open through a window message, and Windows does not deliver
+that message from a process that is not elevated (the browser's) to a
+window of one that is. Nothing reports the failure: the new process
+found the window, sent the message, and exited.
+
+Two changes:
+
+- The installer starts the viewer through the desktop shell
+  (explorer.exe), which runs it as the signed-in user without elevation.
+- A viewer started with a link checks whether the open window's process
+  is elevated while it is not itself. If so it opens the link in its own
+  window, as it does when no viewer is running. The --connect path gets
+  the same treatment: send_message_to_hnwd reports a blocked message as
+  not sent.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ flutter/windows/runner/main.cpp | 55 +++++++++++++++++++++++++++++++++
+ src/platform/windows.rs         | 18 +++++++++--
+ 2 files changed, 71 insertions(+), 2 deletions(-)
+
+diff --git a/flutter/windows/runner/main.cpp b/flutter/windows/runner/main.cpp
+index 907bd6169..66cbaf22a 100644
+--- a/flutter/windows/runner/main.cpp
++++ b/flutter/windows/runner/main.cpp
+@@ -21,6 +21,54 @@ const std::vector<std::string> parameters_white_list = {"--install", "--cm"};
+ 
+ const wchar_t* getWindowClassName();
+ 
++namespace {
++
++// 1 when the process is elevated, 0 when it is not, -1 when that cannot be read (the reason
++// is then in GetLastError).
++int ProcessElevation(HANDLE process) {
++  HANDLE token = NULL;
++  if (!::OpenProcessToken(process, TOKEN_QUERY, &token)) {
++    return -1;
++  }
++  TOKEN_ELEVATION elevation = {0};
++  DWORD size = 0;
++  BOOL ok = ::GetTokenInformation(token, TokenElevation, &elevation,
++                                  sizeof(elevation), &size);
++  DWORD error = ::GetLastError();
++  ::CloseHandle(token);
++  ::SetLastError(error);
++  if (!ok) {
++    return -1;
++  }
++  return elevation.TokenIsElevated ? 1 : 0;
++}
++
++// ITKJ Remote: a link is handed to a window that is already open with a window message.
++// Windows does not deliver that message to a window whose process runs elevated when the
++// sender does not, and reports nothing: the link would be dropped and nothing would open.
++// That is the normal case after an install started the program as administrator and a
++// browser, which is not elevated, then opens a link.
++bool CannotReceiveLinkFromThisProcess(HWND hwnd) {
++  if (ProcessElevation(::GetCurrentProcess()) == 1) {
++    return false;  // An elevated sender reaches every window.
++  }
++  DWORD pid = 0;
++  ::GetWindowThreadProcessId(hwnd, &pid);
++  if (pid == 0) {
++    return false;
++  }
++  HANDLE process = ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
++  if (process == NULL) {
++    return ::GetLastError() == ERROR_ACCESS_DENIED;
++  }
++  int elevation = ProcessElevation(process);
++  DWORD error = ::GetLastError();
++  ::CloseHandle(process);
++  return elevation == 1 || (elevation == -1 && error == ERROR_ACCESS_DENIED);
++}
++
++}  // namespace
++
+ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
+                       _In_ wchar_t *command_line, _In_ int show_command)
+ {
+@@ -96,6 +144,13 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
+ 
+   // Uri links dispatch
+   HWND hwnd = ::FindWindowW(getWindowClassName(), app_name.c_str());
++  // ITKJ Remote: when the open window cannot receive the link (see
++  // CannotReceiveLinkFromThisProcess), this process opens it itself, as it does when no
++  // window is open.
++  if (hwnd != NULL && !command_line_arguments.empty() &&
++      CannotReceiveLinkFromThisProcess(hwnd)) {
++    hwnd = NULL;
++  }
+   if (hwnd != NULL) {
+     // Allow multiple flutter instances when being executed by parameters
+     // contained in whitelists.
+diff --git a/src/platform/windows.rs b/src/platform/windows.rs
+index 63ffa4093..72ad533a4 100644
+--- a/src/platform/windows.rs
++++ b/src/platform/windows.rs
+@@ -2864,12 +2864,20 @@ pub fn send_message_to_hnwd(
+         println!("send {:?}", data_zero);
+         data_struct.cbData = data_zero.len() as _;
+         data_struct.lpData = data_zero.as_mut_ptr() as _;
+-        SendMessageW(
++        // ITKJ Remote: Windows does not deliver this message to a window of an elevated process
++        // when this process is not elevated, and SendMessageW then just returns 0. Report
++        // that as "not sent", so the caller opens the link itself instead of dropping it.
++        winapi::um::errhandlingapi::SetLastError(0);
++        let delivered = SendMessageW(
+             window,
+             WM_COPYDATA,
+             0,
+             &data_struct as *const COPYDATASTRUCT as _,
+         );
++        if delivered == 0 && GetLastError() == winapi::shared::winerror::ERROR_ACCESS_DENIED {
++            log::warn!("the open window runs elevated and did not accept the message");
++            return false;
++        }
+         if show_window {
+             ShowWindow(window, SW_NORMAL);
+             SetForegroundWindow(window);
+@@ -4149,8 +4157,14 @@ fn run_after_run_cmds(silent: bool) {
+     }
+     if !silent {
+         log::debug!("Spawn new window");
++        // ITKJ Remote: the installer runs elevated, and a program it starts directly is
++        // elevated too. An elevated viewer window cannot be handed a link by a browser
++        // (Windows blocks the message from a process that is not elevated), so every
++        // session started from IT-Kajigger would do nothing until that window is closed.
++        // Started through the desktop shell, the viewer runs as the signed-in user without
++        // elevation.
+         allow_err!(std::process::Command::new("cmd")
+-            .args(&["/c", "timeout", "/t", "2", "&", &format!("{exe}")])
++            .args(&["/c", "timeout", "/t", "2", "&", "explorer.exe", &format!("{exe}")])
+             .creation_flags(winapi::um::winbase::CREATE_NO_WINDOW)
+             .spawn());
+     }

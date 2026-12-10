@@ -1,0 +1,9 @@
+{
+  "body": {
+    "id": "1e450000-0000-4000-8000-000000000802",
+    "reason": "The technician ended the access.",
+    "scope": "lease",
+    "urgent": true
+  },
+  "kind": "revoke"
+}

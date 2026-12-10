@@ -1,0 +1,284 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 19:50:34 -0500
+Subject: [PATCH 11/15] Replace the user-visible RustDesk name and rustdesk.com
+ links
+
+Text people read now shows the display name ("ITKJ Remote" or
+"ITKJ Remote Viewer"); names the code derives things from stay the
+hyphenated app name.
+
+- lang.rs: translated strings get the display name in place of
+  "RustDesk".
+- Title bar of every window (tabbar_widget.dart), the whiteboard window,
+  the caption of the output message box, and DisplayName / Publisher
+  ("ITKJ") of the uninstall entry.
+- About page: the links to rustdesk.com (privacy statement, website) are
+  replaced by "Based on RustDesk, copyright Purslane Tech Pte. Ltd.,
+  licensed under AGPL-3.0" and a line saying the source is available from
+  whoever provided the build, with a link when ITKJ_SOURCE_URL was set at
+  build time. Upstream's copyright line stays.
+- Install page: the license link points at the AGPL-3.0 text instead of
+  rustdesk.com/privacy.html.
+- The pricing, download, release-notes, and "powered by" links are
+  removed (all four are in UI that this build never shows).
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ flutter/lib/common.dart                       |  6 +--
+ .../lib/desktop/pages/connection_page.dart    |  9 +----
+ .../lib/desktop/pages/desktop_home_page.dart  | 11 ++----
+ .../desktop/pages/desktop_setting_page.dart   | 39 +++++++++++--------
+ flutter/lib/desktop/pages/install_page.dart   |  6 ++-
+ .../lib/desktop/widgets/tabbar_widget.dart    |  7 ++--
+ flutter/windows/runner/service_control.h      |  2 +-
+ src/lang.rs                                   |  4 +-
+ src/platform/windows.rs                       |  8 ++--
+ src/whiteboard/windows.rs                     |  2 +-
+ 10 files changed, 50 insertions(+), 44 deletions(-)
+
+diff --git a/flutter/lib/common.dart b/flutter/lib/common.dart
+index 1c5c178d1..7743a6ff5 100644
+--- a/flutter/lib/common.dart
++++ b/flutter/lib/common.dart
+@@ -3802,9 +3802,9 @@ Widget loadPowered(BuildContext context) {
+   return MouseRegion(
+     cursor: SystemMouseCursors.click,
+     child: GestureDetector(
+-      onTap: () {
+-        launchUrl(Uri.parse('https://rustdesk.com'));
+-      },
++      // ITKJ Remote: no link to upstream's website. (This widget is never shown: both
++      // flavors set hide-powered-by-me.)
++      onTap: () {},
+       child: Opacity(
+           opacity: 0.5,
+           child: Text(
+diff --git a/flutter/lib/desktop/pages/connection_page.dart b/flutter/lib/desktop/pages/connection_page.dart
+index e552a772d..13d8cb966 100644
+--- a/flutter/lib/desktop/pages/connection_page.dart
++++ b/flutter/lib/desktop/pages/connection_page.dart
+@@ -10,7 +10,6 @@ import 'package:flutter_hbb/consts.dart';
+ import 'package:flutter_hbb/desktop/widgets/popup_menu.dart';
+ import 'package:flutter_hbb/models/state_model.dart';
+ import 'package:get/get.dart';
+-import 'package:url_launcher/url_launcher_string.dart';
+ import 'package:window_manager/window_manager.dart';
+ import 'package:flutter_hbb/models/peer_model.dart';
+ 
+@@ -41,12 +40,8 @@ class _OnlineStatusWidgetState extends State<OnlineStatusWidget> {
+   double? get height => bind.isIncomingOnly() ? null : em * 3;
+ 
+   void onUsePublicServerGuide() {
+-    const url = "https://rustdesk.com/pricing";
+-    canLaunchUrlString(url).then((can) {
+-      if (can) {
+-        launchUrlString(url);
+-      }
+-    });
++    // ITKJ Remote: upstream opens its pricing page here. This build has no public server and
++    // nothing to sell, so the guide does nothing.
+   }
+ 
+   @override
+diff --git a/flutter/lib/desktop/pages/desktop_home_page.dart b/flutter/lib/desktop/pages/desktop_home_page.dart
+index 0ed26e370..37ff8b4ea 100644
+--- a/flutter/lib/desktop/pages/desktop_home_page.dart
++++ b/flutter/lib/desktop/pages/desktop_home_page.dart
+@@ -445,10 +445,9 @@ class _DesktopHomePageState extends State<DesktopHomePage>
+         bind.mainUriPrefixSync().contains('rustdesk')) {
+       final isToUpdate = (isWindows || isMacOS) && bind.mainIsInstalled();
+       String btnText = isToUpdate ? 'Update' : 'Download';
+-      GestureTapCallback onPressed = () async {
+-        final Uri url = Uri.parse('https://rustdesk.com/download');
+-        await launchUrl(url);
+-      };
++      // ITKJ Remote: no link to upstream's download page. (This card is never shown: the
++      // update check is removed, so there is never an update URL.)
++      GestureTapCallback onPressed = () async {};
+       if (isToUpdate) {
+         onPressed = () {
+           handleUpdate(updateUrl);
+@@ -461,9 +460,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
+           onPressed,
+           closeButton: true,
+           help: isToUpdate ? 'Changelog' : null,
+-          link: isToUpdate
+-              ? 'https://github.com/rustdesk/rustdesk/releases/tag/${bind.mainGetNewVersion()}'
+-              : null);
++          link: null);
+     }
+     if (systemError.isNotEmpty) {
+       return buildInstallCard("", systemError, "", () {});
+diff --git a/flutter/lib/desktop/pages/desktop_setting_page.dart b/flutter/lib/desktop/pages/desktop_setting_page.dart
+index 07b982164..d9629e824 100644
+--- a/flutter/lib/desktop/pages/desktop_setting_page.dart
++++ b/flutter/lib/desktop/pages/desktop_setting_page.dart
+@@ -2592,6 +2592,9 @@ class _AboutState extends State<_About> {
+       final fingerprint = data['fingerprint'].toString();
+       final myId = data['myId'].toString();
+       const linkStyle = TextStyle(decoration: TextDecoration.underline);
++      // ITKJ Remote: where the source of this build can be obtained. Set at build time with
++      // ITKJ_SOURCE_URL; empty when the builder did not set it.
++      final sourceUrl = bind.mainGetBuildinOption(key: 'itkj-source-url');
+       final scrollController = ScrollController();
+       return SingleChildScrollView(
+         controller: scrollController,
+@@ -2615,22 +2618,26 @@ class _AboutState extends State<_About> {
+               SelectionArea(
+                   child: Text('${translate('ID')}: $myId')
+                       .marginSymmetric(vertical: 4.0)),
+-              InkWell(
+-                  onTap: () {
+-                    launchUrlString('https://rustdesk.com/privacy.html');
+-                  },
+-                  child: Text(
+-                    translate('Privacy Statement'),
+-                    style: linkStyle,
+-                  ).marginSymmetric(vertical: 4.0)),
+-              InkWell(
+-                  onTap: () {
+-                    launchUrlString('https://rustdesk.com');
+-                  },
+-                  child: Text(
+-                    translate('Website'),
+-                    style: linkStyle,
+-                  ).marginSymmetric(vertical: 4.0)),
++              // ITKJ Remote: upstream's privacy statement and website describe RustDesk's own
++              // service, not this build, so those links are replaced by the attribution and
++              // the source offer the license asks for.
++              SelectionArea(
++                  child: const Text(
++                          'Based on RustDesk, copyright Purslane Tech Pte. Ltd., licensed under AGPL-3.0')
++                      .marginSymmetric(vertical: 4.0)),
++              SelectionArea(
++                  child: const Text(
++                          'The source code of this build is available from whoever provided it to you.')
++                      .marginSymmetric(vertical: 4.0)),
++              if (sourceUrl.isNotEmpty)
++                InkWell(
++                    onTap: () {
++                      launchUrlString(sourceUrl);
++                    },
++                    child: Text(
++                      sourceUrl,
++                      style: linkStyle,
++                    ).marginSymmetric(vertical: 4.0)),
+               Container(
+                 decoration: const BoxDecoration(color: Color(0xFF2c8cff)),
+                 padding:
+diff --git a/flutter/lib/desktop/pages/install_page.dart b/flutter/lib/desktop/pages/install_page.dart
+index 58ff028f2..9039d86b4 100644
+--- a/flutter/lib/desktop/pages/install_page.dart
++++ b/flutter/lib/desktop/pages/install_page.dart
+@@ -232,10 +232,12 @@ class _InstallPageBodyState extends State<_InstallPageBody>
+                               .marginOnly(bottom: em),
+                           InkWell(
+                             hoverColor: Colors.transparent,
++                            // ITKJ Remote: the agreement for this program is its license,
++                            // the GNU AGPL version 3, not upstream's privacy page.
+                             onTap: () => launchUrlString(
+-                                'https://rustdesk.com/privacy.html'),
++                                'https://www.gnu.org/licenses/agpl-3.0.html'),
+                             child: Tooltip(
+-                              message: 'https://rustdesk.com/privacy.html',
++                              message: 'https://www.gnu.org/licenses/agpl-3.0.html',
+                               child: Row(children: [
+                                 Icon(Icons.launch_outlined, size: 16)
+                                     .marginOnly(right: 5),
+diff --git a/flutter/lib/desktop/widgets/tabbar_widget.dart b/flutter/lib/desktop/widgets/tabbar_widget.dart
+index 665f2f782..d7202f970 100644
+--- a/flutter/lib/desktop/widgets/tabbar_widget.dart
++++ b/flutter/lib/desktop/widgets/tabbar_widget.dart
+@@ -653,9 +653,10 @@ class _DesktopTabState extends State<DesktopTab>
+                         ),
+                         Offstage(
+                             offstage: !showTitle,
+-                            child: const Text(
+-                              "RustDesk",
+-                              style: TextStyle(fontSize: 13),
++                            // ITKJ Remote: the product name, e.g. "ITKJ Remote Viewer".
++                            child: Text(
++                              bind.mainGetAppNameSync().replaceAll('-', ' '),
++                              style: const TextStyle(fontSize: 13),
+                             ).marginOnly(left: 2))
+                       ]).marginOnly(
+                         left: 5,
+diff --git a/flutter/windows/runner/service_control.h b/flutter/windows/runner/service_control.h
+index 787c36c7e..902842571 100644
+--- a/flutter/windows/runner/service_control.h
++++ b/flutter/windows/runner/service_control.h
+@@ -172,7 +172,7 @@ inline std::optional<DWORD> HandleCommand(const wchar_t* command_line) {
+   LocalFree(args);
+   if (result != ERROR_SUCCESS) {
+     std::fwprintf(stderr,
+-                  L"RustDesk service control failed with Windows error %lu\n",
++                  L"Service control failed with Windows error %lu\n",
+                   result);
+   }
+   return result;
+diff --git a/src/lang.rs b/src/lang.rs
+index 0f03b2696..00d11104d 100644
+--- a/src/lang.rs
++++ b/src/lang.rs
+@@ -276,7 +276,9 @@ pub fn translate_locale(name: String, locale: &str) -> String {
+                 && !name.starts_with("upgrade_rustdesk_server_pro")
+                 && name != "powered_by_me"
+             {
+-                let app_name = crate::get_app_name();
++                // ITKJ Remote: text people read gets the display name ("ITKJ Remote"), not the
++                // hyphenated app name that file, service, and scheme names are derived from.
++                let app_name = crate::itkj::display_name();
+                 if !app_name.contains("RustDesk") {
+                     s = s.replace("RustDesk", &app_name);
+                 } else {
+diff --git a/src/platform/windows.rs b/src/platform/windows.rs
+index 330ffa2cc..f92492a46 100644
+--- a/src/platform/windows.rs
++++ b/src/platform/windows.rs
+@@ -1793,12 +1793,12 @@ md \"{path}\"
+ {rename_exe}
+ reg add {subkey} /f
+ reg add {subkey} /f /v DisplayIcon /t REG_SZ /d \"{display_icon}\"
+-reg add {subkey} /f /v DisplayName /t REG_SZ /d \"{app_name}\"
++reg add {subkey} /f /v DisplayName /t REG_SZ /d \"{display_name}\"
+ reg add {subkey} /f /v DisplayVersion /t REG_SZ /d \"{version}\"
+ reg add {subkey} /f /v Version /t REG_SZ /d \"{version}\"
+ reg add {subkey} /f /v BuildDate /t REG_SZ /d \"{build_date}\"
+ reg add {subkey} /f /v InstallLocation /t REG_SZ /d \"{path}\"
+-reg add {subkey} /f /v Publisher /t REG_SZ /d \"{app_name}\"
++reg add {subkey} /f /v Publisher /t REG_SZ /d \"ITKJ\"
+ reg add {subkey} /f /v VersionMajor /t REG_DWORD /d {version_major}
+ reg add {subkey} /f /v VersionMinor /t REG_DWORD /d {version_minor}
+ reg add {subkey} /f /v VersionBuild /t REG_DWORD /d {version_build}
+@@ -1816,6 +1816,8 @@ copy /Y \"{tmp_path}\\Uninstall {app_name}.lnk\" \"{path}\\\"
+ {sleep}
+     ",
+         display_icon = shortcut_icon_location.as_deref().unwrap_or(exe.as_str()),
++        // ITKJ Remote: the name shown in "Installed apps".
++        display_name = crate::itkj::display_name(),
+         nested_exe = escape_nested_cmd_ampersands(&exe),
+         version = crate::VERSION.replace("-", "."),
+         build_date = crate::BUILD_DATE,
+@@ -4223,7 +4225,7 @@ pub fn message_box(text: &str) {
+         .encode_utf16()
+         .chain(std::iter::once(0))
+         .collect::<Vec<u16>>();
+-    let caption = "RustDesk Output"
++    let caption = format!("{} Output", crate::itkj::display_name())
+         .encode_utf16()
+         .chain(std::iter::once(0))
+         .collect::<Vec<u16>>();
+diff --git a/src/whiteboard/windows.rs b/src/whiteboard/windows.rs
+index dc6a8c30e..b111ae15c 100644
+--- a/src/whiteboard/windows.rs
++++ b/src/whiteboard/windows.rs
+@@ -26,7 +26,7 @@ pub(super) fn create_event_loop() -> ResultType<()> {
+ 
+     let event_loop = EventLoopBuilder::<(String, CustomEvent)>::with_user_event().build();
+     let mut window_builder = WindowBuilder::new()
+-        .with_title("RustDesk whiteboard")
++        .with_title(format!("{} whiteboard", crate::itkj::display_name()))
+         .with_transparent(true)
+         .with_always_on_top(true)
+         .with_skip_taskbar(true)

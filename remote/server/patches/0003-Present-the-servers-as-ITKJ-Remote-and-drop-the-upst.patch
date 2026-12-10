@@ -1,0 +1,76 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 19:28:32 -0500
+Subject: [PATCH 3/3] Present the servers as ITKJ Remote and drop the upstream
+ version check
+
+The --help text and a startup log line name the ITKJ Remote rendezvous
+and relay servers and say they are based on RustDesk Server (AGPL-3.0).
+Binary names, authorship and license files are unchanged.
+
+hbbs no longer asks api.rustdesk.com for the latest version once a day.
+That request reports this host's OS, architecture and a device
+fingerprint, and the release it would announce is not one this fork can
+be upgraded to.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/hbbr.rs |  6 +++++-
+ src/main.rs | 13 +++++++++++--
+ 2 files changed, 16 insertions(+), 3 deletions(-)
+
+diff --git a/src/hbbr.rs b/src/hbbr.rs
+index e6763fa..313f6b3 100644
+--- a/src/hbbr.rs
++++ b/src/hbbr.rs
+@@ -21,7 +21,7 @@ fn main() -> ResultType<()> {
+     let matches = App::new("hbbr")
+         .version(version::VERSION)
+         .author("Purslane Ltd. <info@rustdesk.com>")
+-        .about("RustDesk Relay Server")
++        .about("ITKJ Remote relay server (based on RustDesk Relay Server)")
+         .args_from_usage(&args)
+         .get_matches();
+     if let Ok(v) = ini::Ini::load_from_file(".env") {
+@@ -29,6 +29,10 @@ fn main() -> ResultType<()> {
+             section.iter().for_each(|(k, v)| common::set_arg(k, v));
+         }
+     }
++    hbb_common::log::info!(
++        "ITKJ Remote relay server {}, based on RustDesk Server (AGPL-3.0)",
++        version::VERSION
++    );
+     let mut port = RELAY_PORT;
+     if let Some(v) = common::get_arg_opt("PORT") {
+         let v: i32 = v.parse().unwrap_or_default();
+diff --git a/src/main.rs b/src/main.rs
+index bb1b4cc..41aed40 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -25,7 +25,15 @@ fn main() -> ResultType<()> {
+         , --mask=[MASK] '[DEPRECATED] Determine if the connection comes from LAN, e.g. 192.168.0.0/16'
+         -k, --key=[KEY] 'Only allow the client with the same key'",
+     );
+-    init_args(&args, "hbbs", "RustDesk ID/Rendezvous Server");
++    init_args(
++        &args,
++        "hbbs",
++        "ITKJ Remote rendezvous server (based on RustDesk ID/Rendezvous Server)",
++    );
++    hbb_common::log::info!(
++        "ITKJ Remote rendezvous server {}, based on RustDesk Server (AGPL-3.0)",
++        env!("CARGO_PKG_VERSION")
++    );
+     // ITKJ: without a session token key source hbbs does not start.
+     hbbs::itkj::init()?;
+     let port = get_arg_or("port", RENDEZVOUS_PORT.to_string()).parse::<i32>()?;
+@@ -35,7 +43,8 @@ fn main() -> ResultType<()> {
+     let bind_addr = parse_bind_address(&get_arg("bind"))?;
+     let rmem = get_arg("rmem").parse::<usize>().unwrap_or(RMEM);
+     let serial: i32 = get_arg("serial").parse().unwrap_or(0);
+-    crate::common::check_software_update();
++    // ITKJ: no version check against rustdesk.com. It reports this host's OS and a device
++    // fingerprint, and the version it would announce is not one this fork can be upgraded to.
+     RendezvousServer::start_with_bind(
+         bind_addr,
+         port,

@@ -1,0 +1,436 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 21:39:52 -0500
+Subject: [PATCH 10/14] Limit open connections per source address on hbbs and
+ hbbr
+
+Upstream accepts any number of TCP connections from one address, and
+each may stay open for 30 seconds without sending a thing: hbbs waits
+that long for every message, hbbr for the relay request and then for the
+other side of the pair. hbbr also parks every connection that names a
+new pair ID, and the server key it checks is handed to every viewer and
+device. One host could therefore hold as many sockets, tasks, and
+waiting relay slots as the container allows.
+
+- hbbs: at most ITKJ_MAX_CONNS_PER_IP (default 64) open connections per
+  source across 21115, 21116, and the WebSocket port. A viewer opens one
+  or two at a time and a device one per answer, so a whole office behind
+  one address stays far below it.
+- hbbr: at most ITKJ_MAX_RELAY_WAITING_PER_IP (default 32) connections
+  per source that are not paired yet. A paired connection carries a
+  session and no longer counts, so concurrent sessions through one
+  address are not limited.
+- A source is an IPv4 address or an IPv6 /64, as for the token lockout,
+  and is the address the TCP connection comes from, never a forwarded-for
+  header. 0 turns a limit off. A source reaching its limit is logged once
+  per burst.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/itkj_net.rs          | 188 +++++++++++++++++++++++++++++++++++++++
+ src/lib.rs               |   1 +
+ src/relay_server.rs      |  68 +++++++++++---
+ src/rendezvous_server.rs |  11 +++
+ 4 files changed, 258 insertions(+), 10 deletions(-)
+ create mode 100644 src/itkj_net.rs
+
+diff --git a/src/itkj_net.rs b/src/itkj_net.rs
+new file mode 100644
+index 0000000..b7bb45c
+--- /dev/null
++++ b/src/itkj_net.rs
+@@ -0,0 +1,188 @@
++//! ITKJ Remote: per-address connection limits for hbbs and hbbr.
++//!
++//! Upstream accepts any number of TCP connections from one address, and each may stay open
++//! for 30 seconds without sending anything (hbbs waits that long for every message, hbbr for
++//! the relay request and then for the other side of the pair). One host could therefore hold
++//! as many sockets and tasks as the container allows. These limits count open connections per
++//! source (an IPv4 address, or an IPv6 /64, as the token lockout does), by the address the
++//! TCP connection really comes from, never by a forwarded-for header.
++
++use crate::common::get_arg_opt;
++use crate::itkj::FailureLimiter;
++use hbb_common::log;
++use once_cell::sync::Lazy;
++use std::{
++    collections::HashMap,
++    net::IpAddr,
++    sync::{Arc, Mutex},
++};
++
++/// hbbs: open TCP and WebSocket connections per source on 21115, 21116, and 21118 together.
++pub const ENV_MAX_CONNS_PER_IP: &str = "ITKJ_MAX_CONNS_PER_IP";
++/// hbbr: connections per source that are not paired yet (waiting for their relay request or
++/// for the other side). A paired connection carries a session and no longer counts.
++pub const ENV_MAX_RELAY_WAITING_PER_IP: &str = "ITKJ_MAX_RELAY_WAITING_PER_IP";
++const DEFAULT_MAX_CONNS_PER_IP: usize = 64;
++const DEFAULT_MAX_RELAY_WAITING_PER_IP: usize = 32;
++
++pub static RENDEZVOUS_CONNS: Lazy<Arc<ConnLimiter>> = Lazy::new(|| {
++    Arc::new(ConnLimiter::new(
++        "hbbs connections",
++        limit_setting(get_arg_opt(ENV_MAX_CONNS_PER_IP).as_deref(), DEFAULT_MAX_CONNS_PER_IP),
++    ))
++});
++pub static RELAY_WAITING: Lazy<Arc<ConnLimiter>> = Lazy::new(|| {
++    Arc::new(ConnLimiter::new(
++        "unpaired relay connections",
++        limit_setting(
++            get_arg_opt(ENV_MAX_RELAY_WAITING_PER_IP).as_deref(),
++            DEFAULT_MAX_RELAY_WAITING_PER_IP,
++        ),
++    ))
++});
++
++/// A number, or the default; 0 turns the limit off.
++fn limit_setting(value: Option<&str>, default: usize) -> usize {
++    value.and_then(|v| v.trim().parse().ok()).unwrap_or(default)
++}
++
++/// Open connections per source, up to `max` (0 = no limit).
++pub struct ConnLimiter {
++    what: &'static str,
++    max: usize,
++    open: Mutex<HashMap<IpAddr, usize>>,
++}
++
++/// One counted connection; dropping it frees the slot.
++pub struct ConnGuard {
++    limiter: Arc<ConnLimiter>,
++    source: Option<IpAddr>,
++}
++
++impl Drop for ConnGuard {
++    fn drop(&mut self) {
++        if let Some(source) = self.source {
++            let mut open = self.limiter.open.lock().unwrap_or_else(|e| e.into_inner());
++            if let Some(n) = open.get_mut(&source) {
++                *n = n.saturating_sub(1);
++                if *n == 0 {
++                    open.remove(&source);
++                }
++            }
++        }
++    }
++}
++
++impl ConnLimiter {
++    pub fn new(what: &'static str, max: usize) -> Self {
++        Self {
++            what,
++            max,
++            open: Mutex::new(HashMap::new()),
++        }
++    }
++
++    pub fn max(&self) -> usize {
++        self.max
++    }
++
++    /// A slot for a connection from `ip`, or `None` when its source already has `max` open.
++    pub fn try_acquire(self: &Arc<Self>, ip: IpAddr) -> Option<ConnGuard> {
++        if self.max == 0 {
++            return Some(ConnGuard {
++                limiter: self.clone(),
++                source: None,
++            });
++        }
++        let source = FailureLimiter::source(ip);
++        let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
++        let n = open.entry(source).or_insert(0);
++        if *n >= self.max {
++            log::debug!("ITKJ refused a connection from {ip}: {} {} open", n, self.what);
++            return None;
++        }
++        *n += 1;
++        if *n == self.max {
++            log::warn!(
++                "ITKJ {source} reached {} {} open; more are refused until some close",
++                self.max,
++                self.what
++            );
++        }
++        Some(ConnGuard {
++            limiter: self.clone(),
++            source: Some(source),
++        })
++    }
++
++    #[cfg(test)]
++    fn open_for(&self, ip: IpAddr) -> usize {
++        let open = self.open.lock().unwrap();
++        open.get(&FailureLimiter::source(ip)).copied().unwrap_or(0)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn a_source_gets_at_most_max_connections_until_one_closes() {
++        let limiter = Arc::new(ConnLimiter::new("test", 3));
++        let ip: IpAddr = "203.0.113.9".parse().unwrap();
++        let other: IpAddr = "203.0.113.10".parse().unwrap();
++        let mut held: Vec<_> = (0..3).map(|_| limiter.try_acquire(ip).unwrap()).collect();
++        assert!(limiter.try_acquire(ip).is_none());
++        // Another address is not affected.
++        let _o = limiter.try_acquire(other).unwrap();
++        // Closing one frees one slot.
++        held.pop();
++        assert_eq!(limiter.open_for(ip), 2);
++        let again = limiter.try_acquire(ip).unwrap();
++        assert!(limiter.try_acquire(ip).is_none());
++        drop(again);
++        assert_eq!(limiter.open_for(ip), 2);
++    }
++
++    #[test]
++    fn closed_sources_leave_nothing_behind() {
++        let limiter = Arc::new(ConnLimiter::new("test", 2));
++        for i in 0..1000u32 {
++            let ip = IpAddr::from(std::net::Ipv4Addr::from(0xC633_6400 + i));
++            let _g = limiter.try_acquire(ip).unwrap();
++        }
++        assert!(limiter.open.lock().unwrap().is_empty());
++    }
++
++    #[test]
++    fn ipv6_counts_per_64_and_mapped_ipv4_as_ipv4() {
++        let limiter = Arc::new(ConnLimiter::new("test", 1));
++        let a: IpAddr = "2001:db8:5:6:aaaa::1".parse().unwrap();
++        let b: IpAddr = "2001:db8:5:6:bbbb::2".parse().unwrap();
++        let c: IpAddr = "2001:db8:5:7::1".parse().unwrap();
++        let _g = limiter.try_acquire(a).unwrap();
++        assert!(limiter.try_acquire(b).is_none());
++        assert!(limiter.try_acquire(c).is_some());
++        let v4: IpAddr = "198.51.100.4".parse().unwrap();
++        let mapped: IpAddr = "::ffff:198.51.100.4".parse().unwrap();
++        let _h = limiter.try_acquire(v4).unwrap();
++        assert!(limiter.try_acquire(mapped).is_none());
++    }
++
++    #[test]
++    fn a_limit_of_zero_counts_nothing() {
++        let limiter = Arc::new(ConnLimiter::new("test", 0));
++        let ip: IpAddr = "192.0.2.1".parse().unwrap();
++        let held: Vec<_> = (0..500).map(|_| limiter.try_acquire(ip).unwrap()).collect();
++        assert_eq!(limiter.open_for(ip), 0);
++        drop(held);
++    }
++
++    #[test]
++    fn limit_settings_are_read() {
++        assert_eq!(limit_setting(None, 64), 64);
++        assert_eq!(limit_setting(Some("x"), 64), 64);
++        assert_eq!(limit_setting(Some(" 8 "), 64), 8);
++        assert_eq!(limit_setting(Some("0"), 64), 0);
++    }
++}
+diff --git a/src/lib.rs b/src/lib.rs
+index b232d84..5de7878 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -2,6 +2,7 @@ mod rendezvous_server;
+ pub use rendezvous_server::*;
+ pub mod common;
+ pub mod itkj;
++pub mod itkj_net;
+ mod database;
+ mod peer;
+ mod version;
+diff --git a/src/relay_server.rs b/src/relay_server.rs
+index 3f5a275..4de2d66 100644
+--- a/src/relay_server.rs
++++ b/src/relay_server.rs
+@@ -19,6 +19,7 @@ use hbb_common::{
+     },
+     ResultType,
+ };
++use hbbs::itkj_net::{ConnGuard, RELAY_WAITING};
+ use sodiumoxide::crypto::sign;
+ use std::{
+     collections::{HashMap, HashSet},
+@@ -30,7 +31,8 @@ use std::{
+ };
+ 
+ type Usage = (usize, usize, usize, usize);
+-type WaitingPeer = (Arc<()>, Box<dyn StreamTrait>);
++// ITKJ: the third part is the waiting connection's slot in the per-address limit.
++type WaitingPeer = (Arc<()>, Box<dyn StreamTrait>, Option<ConnGuard>);
+ 
+ lazy_static::lazy_static! {
+     static ref PEERS: Mutex<HashMap<String, WaitingPeer>> = Default::default();
+@@ -428,10 +430,15 @@ async fn handle_connection(
+         log::info!("{} blocked", ip);
+         return;
+     }
++    // ITKJ: a bounded number of unpaired connections per source address, counted by the address
++    // the connection comes from (before any forwarded-for header is read).
++    let Some(slot) = RELAY_WAITING.try_acquire(addr.ip()) else {
++        return;
++    };
+     let key = key.to_owned();
+     let limiter = limiter.clone();
+     tokio::spawn(async move {
+-        allow_err!(make_pair(stream, addr, &key, limiter, ws).await);
++        allow_err!(make_pair(stream, addr, &key, limiter, ws, Some(slot)).await);
+     });
+ }
+ 
+@@ -442,6 +449,7 @@ async fn make_pair(
+     key: &str,
+     limiter: Limiter,
+     ws: bool,
++    slot: Option<ConnGuard>,
+ ) -> ResultType<()> {
+     if ws {
+         use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+@@ -476,15 +484,21 @@ async fn make_pair(
+             tokio_tungstenite::accept_hdr_async_with_config(stream, callback, Some(ws_config)),
+         )
+         .await??;
+-        make_pair_(ws_stream, addr, key, limiter).await;
++        make_pair_(ws_stream, addr, key, limiter, slot).await;
+     } else {
+-        make_pair_(FramedStream::from(stream, addr), addr, key, limiter).await;
++        make_pair_(FramedStream::from(stream, addr), addr, key, limiter, slot).await;
+     }
+     Ok(())
+ }
+ 
+ /// Checks a configured relay key and pairs a request with a waiting connection.
+-async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limiter: Limiter) {
++async fn make_pair_(
++    stream: impl StreamTrait,
++    addr: SocketAddr,
++    key: &str,
++    limiter: Limiter,
++    slot: Option<ConnGuard>,
++) {
+     let mut stream = stream;
+     stream.set_max_packet_length(MAX_RELAY_REQUEST_LEN);
+     if let Ok(Some(Ok(bytes))) = timeout(30_000, stream.recv()).await {
+@@ -496,8 +510,11 @@ async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limit
+                 }
+                 if !rf.uuid.is_empty() {
+                     let mut peers = PEERS.lock().await;
+-                    if let Some((_, mut peer)) = peers.remove(&rf.uuid) {
++                    if let Some((_, mut peer, peer_slot)) = peers.remove(&rf.uuid) {
+                         drop(peers);
++                        // Paired: both legs now carry a session and leave the waiting count.
++                        drop(peer_slot);
++                        drop(slot);
+                         log::info!("Relayrequest {} from {} got paired", rf.uuid, addr);
+                         let id = format!("{}:{}", addr.ip(), addr.port());
+                         USAGE.write().await.insert(id.clone(), Default::default());
+@@ -520,7 +537,7 @@ async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limit
+                     } else {
+                         log::info!("New relay request {} from {}", rf.uuid, addr);
+                         let generation = Arc::new(());
+-                        peers.insert(rf.uuid.clone(), (generation.clone(), Box::new(stream)));
++                        peers.insert(rf.uuid.clone(), (generation.clone(), Box::new(stream), slot));
+                         drop(peers);
+                         sleep(30.).await;
+                         expire_waiter(&mut *PEERS.lock().await, &rf.uuid, &generation);
+@@ -533,7 +550,7 @@ async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limit
+ 
+ /// Removes a waiting connection only if it still owns the requested pair ID.
+ fn expire_waiter(peers: &mut HashMap<String, WaitingPeer>, id: &str, generation: &Arc<()>) {
+-    if peers.get(id).map(|(current, _)| Arc::ptr_eq(current, generation)).unwrap_or(false) {
++    if peers.get(id).map(|(current, _, _)| Arc::ptr_eq(current, generation)).unwrap_or(false) {
+         peers.remove(id);
+     }
+ }
+@@ -736,6 +753,37 @@ mod tests {
+         }
+     }
+ 
++    #[tokio::test]
++    async fn unpaired_connections_from_one_address_are_bounded() {
++        let max = RELAY_WAITING.max();
++        if max == 0 {
++            return;
++        }
++        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let addr: SocketAddr = "[::ffff:192.0.2.77]:1".parse().unwrap();
++        let mut held = Vec::new();
++        for _ in 0..max {
++            let client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
++            let (stream, _) = listener.accept().await.unwrap();
++            handle_connection(stream, addr, &Limiter::new(1_000_000.), "", false).await;
++            held.push(client);
++        }
++        // Every one of them is still waiting for its relay request.
++        for client in held.iter_mut() {
++            assert!(timeout(50, client.read(&mut [0; 1])).await.is_err());
++        }
++        // One more from the same address is closed at once; one from another is not.
++        let mut extra = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
++        let (stream, _) = listener.accept().await.unwrap();
++        handle_connection(stream, addr, &Limiter::new(1_000_000.), "", false).await;
++        assert!(matches!(timeout(1_000, extra.read(&mut [0; 1])).await, Ok(Ok(0))));
++        let mut other = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
++        let (stream, _) = listener.accept().await.unwrap();
++        let other_addr = "[::ffff:192.0.2.78]:1".parse().unwrap();
++        handle_connection(stream, other_addr, &Limiter::new(1_000_000.), "", false).await;
++        assert!(timeout(200, other.read(&mut [0; 1])).await.is_err());
++    }
++
+     #[tokio::test]
+     async fn a_client_blocklisted_in_either_form_is_refused_at_accept() {
+         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+@@ -863,7 +911,7 @@ mod message_size_tests {
+         let addr = listener.local_addr().unwrap();
+         tokio::spawn(async move {
+             let (stream, addr) = listener.accept().await.unwrap();
+-            allow_err!(make_pair(stream, addr, "", <Limiter>::new(f64::INFINITY), ws).await);
++            allow_err!(make_pair(stream, addr, "", <Limiter>::new(f64::INFINITY), ws, None).await);
+         });
+         addr
+     }
+@@ -983,7 +1031,7 @@ mod waiter_tests {
+         let old = Arc::new(());
+         let current = Arc::new(());
+         let mut peers: HashMap<String, WaitingPeer> = HashMap::new();
+-        peers.insert("pair".to_owned(), (current.clone(), Box::new(TestStream)));
++        peers.insert("pair".to_owned(), (current.clone(), Box::new(TestStream), None));
+         expire_waiter(&mut peers, "pair", &old);
+         assert!(peers.contains_key("pair"));
+         expire_waiter(&mut peers, "pair", &current);
+diff --git a/src/rendezvous_server.rs b/src/rendezvous_server.rs
+index 041b14b..ae7c6ab 100644
+--- a/src/rendezvous_server.rs
++++ b/src/rendezvous_server.rs
+@@ -1267,9 +1267,14 @@ impl RendezvousServer {
+             });
+             return;
+         }
++        // ITKJ: a bounded number of open connections per source address.
++        let Some(slot) = crate::itkj_net::RENDEZVOUS_CONNS.try_acquire(addr.ip()) else {
++            return;
++        };
+         let mut stream = FramedStream::from(stream, addr);
+         stream.codec_mut().set_max_packet_length(*MAX_MESSAGE);
+         tokio::spawn(async move {
++            let _slot = slot;
+             let mut stream = stream;
+             if let Some(Ok(bytes)) = stream.next_timeout(30_000).await {
+                 if let Ok(msg_in) = RendezvousMessage::parse_from_bytes(&bytes) {
+@@ -1294,9 +1299,15 @@ impl RendezvousServer {
+ 
+     async fn handle_listener(&self, stream: TcpStream, addr: SocketAddr, key: &str, ws: bool) {
+         log::debug!("Tcp connection from {:?}, ws: {}", addr, ws);
++        // ITKJ: a bounded number of open connections per source address, counted by the
++        // address the connection comes from (before any forwarded-for header is read).
++        let Some(slot) = crate::itkj_net::RENDEZVOUS_CONNS.try_acquire(addr.ip()) else {
++            return;
++        };
+         let mut rs = self.clone();
+         let key = key.to_owned();
+         tokio::spawn(async move {
++            let _slot = slot;
+             allow_err!(rs.handle_listener_inner(stream, addr, &key, ws).await);
+         });
+     }

@@ -1,0 +1,161 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 23:33:16 -0500
+Subject: [PATCH 22/23] Keep a device's live registration where it is
+
+A device registers its address with RegisterPeer over UDP every 15
+seconds. hbbs moved the registration to any new port as soon as a
+RegisterPeer for that ID came from the device's public address, and to
+any new address (or gave it another key) as soon as a RegisterPk with
+the device's uuid came, which the device sends in clear text. So anyone
+sharing the device's public address (the same office NAT, the same
+carrier NAT) took over its registration with the ID alone, and anyone
+who had seen its uuid did so from anywhere (pass 1 S11). They then
+received the device's punch requests, which name the viewer and now
+carry the session token for the device to check; they cannot complete
+the device's own handshake, but they can replay the token until it
+expires and keep sessions from reaching the device.
+
+A registration that the device keeps refreshing now stays where it is:
+another port or address takes it over only once the registered one has
+been quiet for 30 seconds (REG_TIMEOUT, when hbbs already reports the
+device offline). A RegisterPk that would move it earlier is answered
+TOO_FREQUENT, never UUID_MISMATCH, which would make a real device pick a
+new ID. The cost: a device whose own address or port changes (a new
+network, a NAT that remaps the port) is reachable again up to 30 seconds
+later instead of at once. ITKJ_KEEP_LIVE_REGISTRATION=0 restores the
+upstream behavior.
+
+What remains: someone who can do the above can still take over the ID
+of a device that is offline, and keep it by refreshing. Closing that
+needs the device to prove its key when it registers (client change).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/itkj.rs              | 11 +++++++
+ src/rendezvous_server.rs | 67 +++++++++++++++++++++++++++++++++++++++-
+ 2 files changed, 77 insertions(+), 1 deletion(-)
+
+diff --git a/src/itkj.rs b/src/itkj.rs
+index 91db1b2..bd0f732 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -653,6 +653,17 @@ impl FailureLimiter {
+ }
+ 
+ /// Untrusted text for a log line: nothing that could break out of it.
++pub const ENV_KEEP_LIVE_REGISTRATION: &str = "ITKJ_KEEP_LIVE_REGISTRATION";
++static KEEP_LIVE_REGISTRATION: Lazy<bool> = Lazy::new(|| {
++    get_arg_opt(ENV_KEEP_LIVE_REGISTRATION).map(|v| v.trim() != "0").unwrap_or(true)
++});
++
++/// hbbs: a device's live registration is not moved to another address (on unless
++/// ITKJ_KEEP_LIVE_REGISTRATION=0). See `may_move_registration` in rendezvous_server.
++pub fn keep_live_registration() -> bool {
++    *KEEP_LIVE_REGISTRATION
++}
++
+ /// A device ID for the log, as `printable` makes it.
+ pub fn printable_id(id: &str) -> String {
+     printable(id)
+diff --git a/src/rendezvous_server.rs b/src/rendezvous_server.rs
+index 8a90db4..ad774cd 100644
+--- a/src/rendezvous_server.rs
++++ b/src/rendezvous_server.rs
+@@ -511,6 +511,28 @@ impl RendezvousServer {
+                             )
+                         }
+                     };
++                    // ITKJ: a registered device's address or key changes only once its live
++                    // registration has gone quiet (see `may_move_registration`). TOO_FREQUENT,
++                    // never UUID_MISMATCH, which would make a real device pick a new ID.
++                    if changed {
++                        let p = peer.read().await;
++                        if !p.uuid.is_empty()
++                            && !may_move_registration(
++                                p.socket_addr,
++                                p.last_reg_time.elapsed().as_millis() as i64,
++                                addr,
++                            )
++                        {
++                            log::warn!(
++                                "ITKJ refused to move the live registration of {} from {} to {}",
++                                crate::itkj::printable_id(&id),
++                                p.socket_addr,
++                                addr
++                            );
++                            drop(p);
++                            return send_rk_res(socket, addr, TOO_FREQUENT).await;
++                        }
++                    }
+                     let mut req_pk = peer.read().await.reg_pk;
+                     if req_pk.1.elapsed().as_secs() > 6 {
+                         req_pk.0 = 0;
+@@ -768,9 +790,19 @@ impl RendezvousServer {
+                 ip.to_string() != old.info.ip
+             } && !ip.is_loopback();
+             let request_pk = old.pk.is_empty() || ip_change;
+-            if !request_pk {
++            // ITKJ: from the same public address but another port, only once the registered
++            // port has gone quiet (see `may_move_registration`). The answer is the same either
++            // way.
++            let movable = may_move_registration(
++                old.socket_addr,
++                old.last_reg_time.elapsed().as_millis() as i64,
++                socket_addr,
++            );
++            if !request_pk && movable {
+                 old.socket_addr = socket_addr;
+                 old.last_reg_time = Instant::now();
++            } else if !request_pk {
++                log::debug!("ITKJ kept the live registration of {} at {} (not {})", id, old.socket_addr, socket_addr);
+             }
+             let ip_change = if ip_change && old.reg_pk.0 <= 2 {
+                 Some(if old.socket_addr.port() == 0 {
+@@ -1684,6 +1716,24 @@ async fn test_hbbs(addr: SocketAddr) -> ResultType<()> {
+     }
+ }
+ 
++/// ITKJ: whether a registration that came from `from` may take over a device's registered
++/// address `current`, last refreshed `elapsed_ms` ago (pass 1 S11). Upstream let a RegisterPeer
++/// from the device's public address move it to any port at once, and a RegisterPk with the
++/// device's uuid (sent in clear text) move it to any address or give it another key, so whoever
++/// shared the device's public address (the same office or carrier NAT) or had seen its uuid
++/// received the device's punch requests, which carry the session token since the device checks
++/// it. A device refreshes its registration every 15 s, so while it is online it keeps it; only
++/// once the registered port has been quiet for REG_TIMEOUT (when hbbs already reports the
++/// device offline) may another take over. A device whose own address changed (a new network,
++/// a NAT that remapped its port) waits up to that long. ITKJ_KEEP_LIVE_REGISTRATION=0 restores
++/// upstream's behavior.
++fn may_move_registration(current: SocketAddr, elapsed_ms: i64, from: SocketAddr) -> bool {
++    current.port() == 0
++        || current == from
++        || elapsed_ms >= REG_TIMEOUT
++        || !crate::itkj::keep_live_registration()
++}
++
+ /// ITKJ: sources IP_BLOCKER holds before stale ones are dropped (at most once a minute), and
+ /// the most it holds at all. A full table refuses registrations from new sources (existing
+ /// devices keep theirs) until entries go stale: a day after a source's last registration, as
+@@ -1910,6 +1960,21 @@ mod tests {
+         assert!(take_if_waiting_for(&mut waiting, viewer, "", true, id_of).is_some());
+     }
+ 
++    #[test]
++    fn a_live_registration_is_not_moved() {
++        let device: SocketAddr = "203.0.113.10:40000".parse().unwrap();
++        let neighbor: SocketAddr = "203.0.113.10:40001".parse().unwrap();
++        let elsewhere: SocketAddr = "198.51.100.1:40000".parse().unwrap();
++        // While the device refreshes it, nobody else moves it, from its address or another.
++        assert!(!may_move_registration(device, 15_000, neighbor));
++        assert!(!may_move_registration(device, 0, elsewhere));
++        // The device itself refreshes it.
++        assert!(may_move_registration(device, 15_000, device));
++        // Once it is quiet, or never had an address (loaded from the database), it moves.
++        assert!(may_move_registration(device, REG_TIMEOUT, neighbor));
++        assert!(may_move_registration("0.0.0.0:0".parse().unwrap(), 0, elsewhere));
++    }
++
+     #[test]
+     fn the_registration_table_is_bounded() {
+         let mut blocker = HashMap::new();

@@ -1,0 +1,238 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 08:43:01 -0500
+Subject: [PATCH 80/80] Viewer: settings only for viewing sessions
+
+The viewer's settings still showed options that cannot apply to an
+outgoing-only program opened from IT-Kajigger, some of them switches
+that are fixed in code and do nothing.
+
+On the viewer, these are gone:
+- Printer: the viewer is never the controlled side, and IT-Kajigger's
+  session tokens never allow print jobs from a device.
+- Network: the ID/relay server (the viewer only opens sessions through
+  the server it is set up for, so the setting could only break them),
+  "Use WebSocket" (fixed off in code), and "Allow insecure TLS
+  fallback" (off unless someone switched it on). The proxy stays.
+- General: Recording (tokens never allow it), update check and auto
+  update (fixed off), UDP hole punching, IPv6 P2P, and WebRTC (the
+  device answers only the TCP punch and the relay), and port forwarding
+  reuse (tokens never allow TCP tunnels).
+- Display: the privacy mode choice and default, and the terminal
+  defaults.
+- About: the viewer's own ID and key fingerprint.
+
+Security, Account, and the service, audio input, and wallpaper options
+were already hidden on the viewer. Nothing else changes: the theme,
+language, hardware codec, other session and toolbar options, TCP hole
+punching, keyboard shortcuts, every display, quality, codec, and mouse
+default, and About stay. Hiding an option leaves its stored or fixed
+value as it was. The host shows no settings.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../desktop/pages/desktop_setting_page.dart   | 112 ++++++++++++------
+ 1 file changed, 77 insertions(+), 35 deletions(-)
+
+diff --git a/flutter/lib/desktop/pages/desktop_setting_page.dart b/flutter/lib/desktop/pages/desktop_setting_page.dart
+index d9629e824..35eed78b2 100644
+--- a/flutter/lib/desktop/pages/desktop_setting_page.dart
++++ b/flutter/lib/desktop/pages/desktop_setting_page.dart
+@@ -76,7 +76,12 @@ class DesktopSettingPage extends StatefulWidget {
+       SettingsTabKey.network,
+     if (!bind.isIncomingOnly()) SettingsTabKey.display,
+     if (!bind.isDisableAccount()) SettingsTabKey.account,
++    // ITKJ Remote: the viewer has no printer settings. Its printer is for
++    // jobs sent from this computer as the controlled side, which the viewer
++    // never is, and it takes no print jobs from a device, because
++    // IT-Kajigger's session tokens never allow them.
+     if (isWindows &&
++        !isItkjViewer &&
+         !bind.isDisableSettings() &&
+         bind.mainGetBuildinOption(key: kOptionHideRemotePrinterSetting) != 'Y')
+       SettingsTabKey.printer,
+@@ -420,7 +425,9 @@ class _GeneralState extends State<_General> {
+         _Card(title: 'Language', children: [language()]),
+         if (!isWeb) hwcodec(),
+         if (!isWeb) audio(context),
+-        if (!isWeb) record(context),
++        // ITKJ Remote: the viewer cannot record: IT-Kajigger's session
++        // tokens never allow recording a session.
++        if (!isWeb && !isItkjViewer) record(context),
+         if (!isWeb) WaylandCard(),
+         other(),
+         if (!bind.isIncomingOnly()) keyboardShortcuts(),
+@@ -524,8 +531,18 @@ class _GeneralState extends State<_General> {
+   Widget other() {
+     final incomingOnly = bind.isIncomingOnly();
+     final outgoingOnly = bind.isOutgoingOnly();
+-    final showAutoUpdate = (isWindows && bind.mainIsInstalled()) ||
+-    (isMacOS && bind.mainIsInstalled() && bind.mainIsInstalledDaemon(prompt: false) && !bind.isCustomClient());
++    // ITKJ Remote: on the viewer, no options that cannot apply. Updates are
++    // never checked for or installed (the options are fixed off). The device
++    // answers neither UDP, IPv6, nor WebRTC connections, only the TCP punch
++    // and the relay. Port forwarding needs a TCP tunnel, which IT-Kajigger's
++    // session tokens never allow.
++    final viewer = isItkjViewer;
++    final showAutoUpdate = !viewer &&
++        ((isWindows && bind.mainIsInstalled()) ||
++            (isMacOS &&
++                bind.mainIsInstalled() &&
++                bind.mainIsInstalledDaemon(prompt: false) &&
++                !bind.isCustomClient()));
+     final children = <Widget>[
+       if (!isWeb && !incomingOnly)
+         _OptionCheckBox(context, 'Confirm before closing multiple tabs',
+@@ -551,15 +568,16 @@ class _GeneralState extends State<_General> {
+           kOptionOpenNewConnInTabs,
+           isServer: false,
+         ),
+-        Tooltip(
+-          message: translate('port-forward-mux-tip'),
+-          child: _OptionCheckBox(
+-            context,
+-            'Reuse one connection for port forwarding',
+-            kOptionEnablePortForwardMux,
+-            isServer: false,
++        if (!viewer)
++          Tooltip(
++            message: translate('port-forward-mux-tip'),
++            child: _OptionCheckBox(
++              context,
++              'Reuse one connection for port forwarding',
++              kOptionEnablePortForwardMux,
++              isServer: false,
++            ),
+           ),
+-        ),
+         // though this is related to GUI, but opengl problem affects all users, so put in config rather than local
+         if (isLinux)
+           Tooltip(
+@@ -593,7 +611,7 @@ class _GeneralState extends State<_General> {
+             ),
+           ),
+       ],
+-      if (!isWeb && !bind.isCustomClient())
++      if (!isWeb && !viewer && !bind.isCustomClient())
+         _OptionCheckBox(
+           context,
+           'Check for software update on startup',
+@@ -620,20 +638,22 @@ class _GeneralState extends State<_General> {
+           kOptionEnableTcpPunch,
+           isServer: false,
+         ),
+-        _OptionCheckBox(
+-          context,
+-          'Enable UDP hole punching',
+-          kOptionEnableUdpPunch,
+-          isServer: false,
+-        ),
+-        _OptionCheckBox(
+-          context,
+-          'Enable IPv6 P2P connection',
+-          kOptionEnableIpv6Punch,
+-          isServer: false,
+-        ),
++        if (!viewer) ...[
++          _OptionCheckBox(
++            context,
++            'Enable UDP hole punching',
++            kOptionEnableUdpPunch,
++            isServer: false,
++          ),
++          _OptionCheckBox(
++            context,
++            'Enable IPv6 P2P connection',
++            kOptionEnableIpv6Punch,
++            isServer: false,
++          ),
++        ],
+       ],
+-      if (!incomingOnly) ...webrtcOptions(context),
++      if (!incomingOnly && !viewer) ...webrtcOptions(context),
+       if (!isWeb && !incomingOnly)
+         Tooltip(
+           message: translate('sync-clipboard-between-sessions-tip'),
+@@ -1830,11 +1850,18 @@ class _NetworkState extends State<_Network> with AutomaticKeepAliveClientMixin {
+   }
+ 
+   Widget network(BuildContext context) {
+-    final hideServer =
++    // ITKJ Remote: the viewer keeps the proxy only. It opens sessions only
++    // through the server its first link set up (or the one it was built
++    // for), whatever the server setting says, so that setting could only
++    // break connections. WebSocket and the insecure TLS fallback are fixed
++    // off in code; hiding the switches changes neither.
++    final viewer = isItkjViewer;
++    final hideServer = viewer ||
+         bind.mainGetBuildinOption(key: kOptionHideServerSetting) == 'Y';
+     final hideProxy =
+         isWeb || bind.mainGetBuildinOption(key: kOptionHideProxySetting) == 'Y';
+-    final hideWebSocket = isWeb ||
++    final hideWebSocket = viewer ||
++        isWeb ||
+         bind.mainGetBuildinOption(key: kOptionHideWebSocketSetting) == 'Y';
+ 
+     if (hideServer && hideProxy && hideWebSocket) {
+@@ -1945,7 +1972,7 @@ class _NetworkState extends State<_Network> with AutomaticKeepAliveClientMixin {
+                     'Use WebSocket',
+                     '${translate('websocket_tip')}\n\n${translate('server-oss-not-support-tip')}',
+                     kOptionAllowWebSocket),
+-              if (!isWeb)
++              if (!isWeb && !viewer)
+                 futureBuilder(
+                   future: bind.mainIsUsingPublicServer(),
+                   hasData: (isUsingPublicServer) {
+@@ -2014,7 +2041,8 @@ class _DisplayState extends State<_Display> {
+       imageQuality(context),
+       codec(context),
+       if (isDesktop) trackpadSpeed(context),
+-      if (!isWeb) privacyModeImpl(context),
++      // ITKJ Remote: privacy mode is not available in this build.
++      if (!isWeb && !isItkjViewer) privacyModeImpl(context),
+       other(context),
+     ]).marginOnly(bottom: _kListViewBottomMargin);
+   }
+@@ -2265,8 +2293,19 @@ class _DisplayState extends State<_Display> {
+   }
+ 
+   Widget other(BuildContext context) {
+-    final children =
+-        otherDefaultSettings().map((e) => otherRow(e.$1, e.$2)).toList();
++    // ITKJ Remote: on the viewer, no defaults for privacy mode (not available
++    // in this build) or the terminal (IT-Kajigger's session tokens never
++    // allow it).
++    final notOnViewer = {
++      kOptionPrivacyMode,
++      kOptionTerminalPersistent,
++      kOptionAllowTerminalClipboardWrite,
++    };
++    final viewer = isItkjViewer;
++    final children = otherDefaultSettings()
++        .where((e) => !(viewer && notOnViewer.contains(e.$2)))
++        .map((e) => otherRow(e.$1, e.$2))
++        .toList();
+     return _Card(title: 'Other Default Options', children: children);
+   }
+ }
+@@ -2611,13 +2650,16 @@ class _AboutState extends State<_About> {
+               SelectionArea(
+                   child: Text('${translate('Build Date')}: $buildDate')
+                       .marginSymmetric(vertical: 4.0)),
+-              if (!isWeb)
++              // ITKJ Remote: the viewer's own ID and key fingerprint are what
++              // a device would be reached by; the viewer is never reached.
++              if (!isWeb && !isItkjViewer)
+                 SelectionArea(
+                     child: Text('${translate('Fingerprint')}: $fingerprint')
+                         .marginSymmetric(vertical: 4.0)),
+-              SelectionArea(
+-                  child: Text('${translate('ID')}: $myId')
+-                      .marginSymmetric(vertical: 4.0)),
++              if (!isItkjViewer)
++                SelectionArea(
++                    child: Text('${translate('ID')}: $myId')
++                        .marginSymmetric(vertical: 4.0)),
+               // ITKJ Remote: upstream's privacy statement and website describe RustDesk's own
+               // service, not this build, so those links are replaced by the attribution and
+               // the source offer the license asks for.

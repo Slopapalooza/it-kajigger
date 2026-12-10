@@ -1,0 +1,164 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 23:32:04 -0500
+Subject: [PATCH 21/23] Limit how fast new device IDs can register
+
+Registration (RegisterPk over UDP) needs no authentication, and every
+ID registered for the first time stays in hbbs's memory and its database
+for good. The per-source limits (300 new IDs a day) bound one source,
+not many: forged or plentiful source addresses could fill memory and
+disk with made-up IDs.
+
+New IDs now register at most ITKJ_MAX_NEW_IDS_PER_MINUTE (default 120)
+a minute across all sources, as a token bucket that holds a minute's
+worth; 0 turns the limit off. Devices that are already registered are
+not affected. A new device that finds the bucket empty is answered
+TOO_FREQUENT, which the client only logs, and registers on its next try
+(it repeats every 15 seconds), so a mass rollout of the module takes
+longer during a flood but completes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/itkj.rs              |  5 +++
+ src/itkj_net.rs          | 74 ++++++++++++++++++++++++++++++++++++++++
+ src/rendezvous_server.rs | 19 ++++++++++-
+ 3 files changed, 97 insertions(+), 1 deletion(-)
+
+diff --git a/src/itkj.rs b/src/itkj.rs
+index 7243a92..91db1b2 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -653,6 +653,11 @@ impl FailureLimiter {
+ }
+ 
+ /// Untrusted text for a log line: nothing that could break out of it.
++/// A device ID for the log, as `printable` makes it.
++pub fn printable_id(id: &str) -> String {
++    printable(id)
++}
++
+ fn printable(s: &str) -> String {
+     s.chars()
+         .take(48)
+diff --git a/src/itkj_net.rs b/src/itkj_net.rs
+index 7eadd00..63d2314 100644
+--- a/src/itkj_net.rs
++++ b/src/itkj_net.rs
+@@ -157,6 +157,58 @@ impl ConnLimiter {
+     }
+ }
+ 
++/// hbbs: device IDs registered for the first time, per minute, from all sources together.
++pub const ENV_MAX_NEW_IDS_PER_MINUTE: &str = "ITKJ_MAX_NEW_IDS_PER_MINUTE";
++const DEFAULT_MAX_NEW_IDS_PER_MINUTE: usize = 120;
++
++/// hbbs: the rate at which new device IDs may register. Every new ID stays in memory and in the
++/// database for good, and registration is unauthenticated UDP, so without a bound a flood of
++/// made-up IDs fills both. Devices that are registered already are not affected; a new device
++/// that finds the bucket empty is told TOO_FREQUENT and registers on its next try (every 15 s).
++pub static NEW_IDS: Lazy<Mutex<RateLimiter>> = Lazy::new(|| {
++    let per_minute = limit_setting(
++        get_arg_opt(ENV_MAX_NEW_IDS_PER_MINUTE).as_deref(),
++        DEFAULT_MAX_NEW_IDS_PER_MINUTE,
++    );
++    Mutex::new(RateLimiter::per_minute(per_minute))
++});
++
++/// A token bucket holding up to one minute's worth (0 per minute: no limit).
++pub struct RateLimiter {
++    per_minute: usize,
++    tokens: f64,
++    last: Option<std::time::Instant>,
++}
++
++impl RateLimiter {
++    pub fn per_minute(per_minute: usize) -> Self {
++        Self {
++            per_minute,
++            tokens: per_minute as f64,
++            last: None,
++        }
++    }
++
++    /// Takes one, or `false` when none is left.
++    pub fn take(&mut self, now: std::time::Instant) -> bool {
++        if self.per_minute == 0 {
++            return true;
++        }
++        let capacity = self.per_minute as f64;
++        if let Some(last) = self.last {
++            let refill = now.saturating_duration_since(last).as_secs_f64() * capacity / 60.0;
++            self.tokens = (self.tokens + refill).min(capacity);
++        }
++        self.last = Some(now);
++        if self.tokens >= 1.0 {
++            self.tokens -= 1.0;
++            true
++        } else {
++            false
++        }
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -238,6 +290,28 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn new_ids_are_rate_limited() {
++        let start = std::time::Instant::now();
++        let mut limiter = RateLimiter::per_minute(120);
++        for i in 0..120 {
++            assert!(limiter.take(start), "{i}");
++        }
++        assert!(!limiter.take(start));
++        // Two a second come back, and never more than a minute's worth.
++        assert!(!limiter.take(start + std::time::Duration::from_millis(400)));
++        assert!(limiter.take(start + std::time::Duration::from_millis(500)));
++        let much_later = start + std::time::Duration::from_secs(3600);
++        for _ in 0..120 {
++            assert!(limiter.take(much_later));
++        }
++        assert!(!limiter.take(much_later));
++        let mut off = RateLimiter::per_minute(0);
++        for _ in 0..10_000 {
++            assert!(off.take(start));
++        }
++    }
++
+     #[test]
+     fn limit_settings_are_read() {
+         assert_eq!(limit_setting(None, 64), 64);
+diff --git a/src/rendezvous_server.rs b/src/rendezvous_server.rs
+index f5b8992..8a90db4 100644
+--- a/src/rendezvous_server.rs
++++ b/src/rendezvous_server.rs
+@@ -458,7 +458,24 @@ impl RendezvousServer {
+                     } else if !self.check_ip_blocker(&source, &id).await {
+                         return send_rk_res(socket, addr, TOO_FREQUENT).await;
+                     }
+-                    let peer = self.pm.get_or(&id).await;
++                    // ITKJ: a new ID only within the global rate (itkj_net::NEW_IDS).
++                    let peer = match self.pm.get(&id).await {
++                        Some(peer) => peer,
++                        None => {
++                            let allowed = crate::itkj_net::NEW_IDS
++                                .lock()
++                                .unwrap_or_else(|e| e.into_inner())
++                                .take(Instant::now());
++                            if !allowed {
++                                log::warn!(
++                                    "ITKJ refused to register the new ID {:?} from {addr}: too many new IDs this minute",
++                                    crate::itkj::printable_id(&id)
++                                );
++                                return send_rk_res(socket, addr, TOO_FREQUENT).await;
++                            }
++                            self.pm.get_or(&id).await
++                        }
++                    };
+                     let (changed, ip_changed) = {
+                         let peer = peer.read().await;
+                         if peer.uuid.is_empty() {

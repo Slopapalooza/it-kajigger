@@ -1,0 +1,26 @@
+{
+  "body": {
+    "local_id": "1a0ca1a0-0000-4000-8000-000000000503",
+    "request_id": 503,
+    "decision_id": 613,
+    "state": "revoked",
+    "route": "fixed_task",
+    "approved_at": "2026-12-01T11:55:00Z",
+    "redeem_until": "2026-12-01T12:05:00Z",
+    "slot_id": "5107a0a0-0000-4000-8000-000000000613",
+    "actor": "technician",
+    "approver": {
+      "id": 12,
+      "name": "Avery Tech"
+    },
+    "limits": {
+      "execution_seconds": 1800,
+      "child_policy": "none",
+      "child_policy_enforced": false,
+      "max_launches": 1
+    },
+    "reason_code": "policy_denied",
+    "user_message": "The approval was withdrawn."
+  },
+  "kind": "decision"
+}

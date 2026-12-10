@@ -1,0 +1,338 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 20:15:53 -0500
+Subject: [PATCH 08/15] Remove the privacy-mode helper and do not offer privacy
+ mode
+
+Upstream's main privacy mode on Windows copies the system's own
+RuntimeBroker.exe into the install folder as RuntimeBroker_rustdesk.exe,
+starts that copy suspended, and injects WindowInjection.dll into it to
+own the window that blanks the screen. A copied system executable with an
+injected DLL is what security products rightly flag, and a managed device
+must not carry one. This build never copies, starts, or stops such a
+helper, under any name:
+
+- installer: copy_exe_cmd() copies the program's folder only;
+  check_update_broker_process() does nothing
+- no "taskkill /F /IM RuntimeBroker_rustdesk.exe" in the uninstall and
+  service-removal scripts or at server start (it could only hit the
+  helper of a RustDesk installed beside this program)
+- portable wrapper: copy_runtime_broker() is removed
+- win_topmost_window::PrivacyModeImpl::start() refuses to run
+
+Privacy mode is therefore not offered at all in this release:
+itkj::is_privacy_mode_available() is false, no implementation is
+registered or advertised, the peer is told the feature is unsupported,
+and the host has enable-privacy-mode=N as an override. The remaining
+implementation (virtual display) is left unavailable too: it depends on
+the bundled display driver and would make the feature work on some
+devices only.
+
+WindowInjection.dll is not part of this tree; the packaging step must
+not add it to the output folder.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ libs/portable/src/main.rs              | 30 +----------
+ src/itkj.rs                            | 21 ++++++++
+ src/platform/windows.rs                | 74 ++++----------------------
+ src/privacy_mode.rs                    | 19 ++++++-
+ src/privacy_mode/win_topmost_window.rs |  6 +++
+ 5 files changed, 57 insertions(+), 93 deletions(-)
+
+diff --git a/libs/portable/src/main.rs b/libs/portable/src/main.rs
+index 34dff54b7..680c43870 100644
+--- a/libs/portable/src/main.rs
++++ b/libs/portable/src/main.rs
+@@ -188,8 +188,8 @@ fn setup(
+         file.write_to_file(&dir);
+     }
+     write_meta(&dir, ts, &metadata_paths);
+-    #[cfg(windows)]
+-    win::copy_runtime_broker(&dir);
++    // ITKJ Remote: upstream copies Windows' RuntimeBroker.exe into the extraction folder here
++    // as the privacy-mode helper. This build has no such helper.
+     #[cfg(linux)]
+     reader.configure_permission(&dir);
+     Some(dir.join(&reader.exe))
+@@ -317,12 +317,6 @@ fn main() -> Result<(), String> {
+ 
+ #[cfg(windows)]
+ mod win {
+-    use std::{fs, os::windows::process::CommandExt, path::Path, process::Command};
+-
+-    // Used for privacy mode(magnifier impl).
+-    pub const RUNTIME_BROKER_EXE: &'static str = "C:\\Windows\\System32\\RuntimeBroker.exe";
+-    pub const WIN_TOPMOST_INJECTED_PROCESS_EXE: &'static str = "RuntimeBroker_rustdesk.exe";
+-
+     pub(super) fn schedule_verified_update_cleanup() -> std::io::Result<()> {
+         use windows::{
+             core::{HSTRING, PCWSTR},
+@@ -350,26 +344,6 @@ mod win {
+         .map_err(std::io::Error::other)
+     }
+ 
+-    pub(super) fn copy_runtime_broker(dir: &Path) {
+-        let src = RUNTIME_BROKER_EXE;
+-        let tgt = WIN_TOPMOST_INJECTED_PROCESS_EXE;
+-        let target_file = dir.join(tgt);
+-        if target_file.exists() {
+-            if let (Ok(src_file), Ok(tgt_file)) = (fs::read(src), fs::read(&target_file)) {
+-                let src_md5 = format!("{:x}", md5::compute(&src_file));
+-                let tgt_md5 = format!("{:x}", md5::compute(&tgt_file));
+-                if src_md5 == tgt_md5 {
+-                    return;
+-                }
+-            }
+-        }
+-        let _allow_err = Command::new("taskkill")
+-            .args(&["/F", "/IM", "RuntimeBroker_rustdesk.exe"])
+-            .creation_flags(winapi::um::winbase::CREATE_NO_WINDOW)
+-            .output();
+-        let _allow_err = std::fs::copy(src, &format!("{}\\{}", dir.to_string_lossy(), tgt));
+-    }
+-
+     /// Check if the executable is a Quick Support version.
+     /// Note: This function must be kept in sync with `src/core_main.rs`.
+     #[inline]
+diff --git a/src/itkj.rs b/src/itkj.rs
+index e39a11058..115882723 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -97,6 +97,20 @@ pub fn is_tray_hidden() -> bool {
+     crate::get_builtin_option(keys::OPTION_HIDE_TRAY) == "Y"
+ }
+ 
++/// Privacy mode (blanking the device's screen while a technician works) is not offered in
++/// this release. Upstream's main implementation copies Windows' own RuntimeBroker.exe into the
++/// install folder and loads a DLL into that copy to own the blanking window. A copied system
++/// executable with an injected DLL is what security products rightly flag, so this build never
++/// installs or starts that helper. The other implementation needs the bundled virtual display
++/// driver and stays unavailable too, so the feature is plainly absent instead of working on
++/// some devices only.
++#[inline]
++pub fn is_privacy_mode_available() -> bool {
++    false
++}
++
++pub const PRIVACY_MODE_UNAVAILABLE: &str = "Privacy mode is not available in this build";
++
+ fn set(map: &RwLock<HashMap<String, String>>, key: &str, value: &str) {
+     map.write()
+         .unwrap()
+@@ -148,6 +162,13 @@ pub fn apply_build_configuration() {
+         keys::OPTION_ALLOW_REMOTE_CONFIG_MODIFICATION,
+         "N",
+     );
++    // Privacy mode is not offered (see `is_privacy_mode_available`): the viewer sees it as
++    // switched off.
++    set(
++        &config::OVERWRITE_SETTINGS,
++        keys::OPTION_ENABLE_PRIVACY_MODE,
++        "N",
++    );
+     // A managed device does not answer discovery broadcasts from the local network.
+     set(
+         &config::OVERWRITE_SETTINGS,
+diff --git a/src/platform/windows.rs b/src/platform/windows.rs
+index 17c33f2b0..adeefff89 100644
+--- a/src/platform/windows.rs
++++ b/src/platform/windows.rs
+@@ -2,7 +2,6 @@ use super::{validate_install_app_name, CursorData, ResultType};
+ use crate::{
+     custom_server::*,
+     ipc,
+-    privacy_mode::win_topmost_window::{self, WIN_TOPMOST_INJECTED_PROCESS_EXE},
+ };
+ use base::message_proto::{DisplayInfo, Resolution, WindowsSession};
+ use hbb_common::{
+@@ -1457,47 +1456,9 @@ fn get_default_install_path() -> String {
+ }
+ 
+ pub fn check_update_broker_process() -> ResultType<()> {
+-    let process_exe = win_topmost_window::INJECTED_PROCESS_EXE;
+-    let origin_process_exe = win_topmost_window::ORIGIN_PROCESS_EXE;
+-
+-    let exe_file = std::env::current_exe()?;
+-    let Some(cur_dir) = exe_file.parent() else {
+-        bail!("Cannot get parent of current exe file");
+-    };
+-    let cur_exe = cur_dir.join(process_exe);
+-
+-    // Force update broker exe if failed to check modified time.
+-    let cmds = format!(
+-        "
+-        chcp 65001
+-        taskkill /F /IM {process_exe}
+-        copy /Y \"{origin_process_exe}\" \"{cur_exe}\"
+-    ",
+-        cur_exe = cur_exe.to_string_lossy(),
+-    );
+-
+-    if !std::path::Path::new(&cur_exe).exists() {
+-        run_cmds(cmds, false, "update_broker")?;
+-        return Ok(());
+-    }
+-
+-    let ori_modified = fs::metadata(origin_process_exe)?.modified()?;
+-    if let Ok(metadata) = fs::metadata(&cur_exe) {
+-        if let Ok(cur_modified) = metadata.modified() {
+-            if cur_modified == ori_modified {
+-                return Ok(());
+-            } else {
+-                log::info!(
+-                    "broker process updated, modify time from {:?} to {:?}",
+-                    cur_modified,
+-                    ori_modified
+-                );
+-            }
+-        }
+-    }
+-
+-    run_cmds(cmds, false, "update_broker")?;
+-
++    // ITKJ Remote: upstream copies C:\Windows\System32\RuntimeBroker.exe next to the program
++    // here, as "RuntimeBroker_rustdesk.exe", to run it as the privacy-mode helper. This build
++    // never makes that copy (see `itkj::is_privacy_mode_available`).
+     Ok(())
+ }
+ 
+@@ -1529,15 +1490,9 @@ pub fn copy_raw_cmd(src_raw: &str, _raw: &str, _path: &str) -> ResultType<String
+ }
+ 
+ pub fn copy_exe_cmd(src_exe: &str, exe: &str, path: &str) -> ResultType<String> {
+-    let main_exe = copy_raw_cmd(src_exe, exe, path)?;
+-    Ok(format!(
+-        "
+-        {main_exe}
+-        copy /Y \"{ORIGIN_PROCESS_EXE}\" \"{path}\\{broker_exe}\"
+-        ",
+-        ORIGIN_PROCESS_EXE = win_topmost_window::ORIGIN_PROCESS_EXE,
+-        broker_exe = win_topmost_window::INJECTED_PROCESS_EXE,
+-    ))
++    // ITKJ Remote: only the program's own folder is copied. Upstream also copies Windows'
++    // RuntimeBroker.exe into the install folder here as the privacy-mode helper.
++    copy_raw_cmd(src_exe, exe, path)
+ }
+ 
+ #[inline]
+@@ -1907,13 +1862,11 @@ fn get_before_uninstall(kill_self: bool) -> ResultType<String> {
+         "
+     chcp 65001
+     {remove_service}
+-    taskkill /F /IM {broker_exe}
+     taskkill /F /IM {app_name}.exe{filter}
+     reg delete HKEY_CLASSES_ROOT\\.{ext} /f
+     reg delete HKEY_CLASSES_ROOT\\{ext} /f
+     netsh advfirewall firewall delete rule name=\"{app_name} Service\"
+-    ",
+-        broker_exe = WIN_TOPMOST_INJECTED_PROCESS_EXE,
++    "
+     ))
+ }
+ 
+@@ -3443,11 +3396,9 @@ pub fn uninstall_service(show_new_window: bool, _: bool) -> bool {
+     chcp 65001
+     {remove_service}
+     if exist \"%PROGRAMDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\{app_name} Tray.lnk\" del /f /q \"%PROGRAMDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\{app_name} Tray.lnk\"
+-    taskkill /F /IM {broker_exe}
+     taskkill /F /IM {app_name}.exe{filter}
+     ",
+         app_name = crate::get_app_name(),
+-        broker_exe = WIN_TOPMOST_INJECTED_PROCESS_EXE,
+     );
+     if let Err(err) = run_cmds(cmds, false, "uninstall") {
+         Config::set_option("stop-service".into(), "".into());
+@@ -4232,14 +4183,9 @@ pub fn try_remove_temp_update_files() {
+ 
+ #[inline]
+ pub fn try_kill_broker() {
+-    allow_err!(std::process::Command::new("cmd")
+-        .arg("/c")
+-        .arg(&format!(
+-            "taskkill /F /IM {}",
+-            WIN_TOPMOST_INJECTED_PROCESS_EXE
+-        ))
+-        .creation_flags(winapi::um::winbase::CREATE_NO_WINDOW)
+-        .spawn());
++    // ITKJ Remote: there is no privacy-mode helper to stop. Upstream runs
++    // "taskkill /F /IM RuntimeBroker_rustdesk.exe" here, which would only hit the helper of a
++    // RustDesk installed beside this program.
+ }
+ 
+ pub fn message_box(text: &str) {
+diff --git a/src/privacy_mode.rs b/src/privacy_mode.rs
+index 2daf63f5a..61e3d886e 100644
+--- a/src/privacy_mode.rs
++++ b/src/privacy_mode.rs
+@@ -175,6 +175,10 @@ lazy_static::lazy_static! {
+                     Box::new(win_virtual_display::PrivacyModeImpl::new(impl_key))
+                 });
+         }
++        // ITKJ Remote: no implementation is registered, so none can be created or switched to.
++        if !crate::itkj::is_privacy_mode_available() {
++            map.clear();
++        }
+         Arc::new(Mutex::new(map))
+     };
+ }
+@@ -227,6 +231,10 @@ pub fn prepare_virtual_display(
+     conn_id: i32,
+ ) -> ResultType<Option<oneshot::Receiver<ResultType<Option<u32>>>>> {
+     const LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
++    // ITKJ Remote: privacy mode is not offered, so no virtual display is prepared for it.
++    if !crate::itkj::is_privacy_mode_available() {
++        return Ok(None);
++    }
+     if get_supported_impl(impl_key) != PRIVACY_MODE_IMPL_WIN_VIRTUAL_DISPLAY
+         || !crate::virtual_display_manager::is_amyuni_idd()
+         || !crate::virtual_display_manager::is_virtual_display_supported()
+@@ -260,6 +268,10 @@ pub async fn turn_on_privacy(
+     conn_id: i32,
+     #[cfg(windows)] prepared_display: Option<u32>,
+ ) -> Option<ResultType<bool>> {
++    // ITKJ Remote: privacy mode is not offered in this release.
++    if !crate::itkj::is_privacy_mode_available() {
++        return Some(Err(anyhow!(crate::itkj::PRIVACY_MODE_UNAVAILABLE)));
++    }
+     #[cfg(windows)]
+     if get_supported_impl(impl_key) == PRIVACY_MODE_IMPL_WIN_VIRTUAL_DISPLAY
+         && crate::virtual_display_manager::is_amyuni_idd()
+@@ -437,6 +449,10 @@ async fn set_privacy_mode_state(
+ }
+ 
+ pub fn get_supported_privacy_mode_impl() -> Vec<(&'static str, &'static str)> {
++    // ITKJ Remote: nothing is advertised to the viewer.
++    if !crate::itkj::is_privacy_mode_available() {
++        return Vec::new();
++    }
+     #[cfg(target_os = "windows")]
+     {
+         let mut vec_impls = Vec::new();
+@@ -520,7 +536,8 @@ pub fn check_privacy_mode_err(
+ 
+ #[inline]
+ pub fn is_privacy_mode_supported() -> bool {
+-    !DEFAULT_PRIVACY_MODE_IMPL.is_empty()
++    // ITKJ Remote: reported to the viewer as unsupported.
++    crate::itkj::is_privacy_mode_available() && !DEFAULT_PRIVACY_MODE_IMPL.is_empty()
+ }
+ 
+ #[inline]
+diff --git a/src/privacy_mode/win_topmost_window.rs b/src/privacy_mode/win_topmost_window.rs
+index c8f865e3d..cb2f9a059 100644
+--- a/src/privacy_mode/win_topmost_window.rs
++++ b/src/privacy_mode/win_topmost_window.rs
+@@ -189,6 +189,12 @@ impl PrivacyModeImpl {
+     }
+ 
+     pub fn start(&mut self) -> ResultType<()> {
++        // ITKJ Remote: never start the helper process or load WindowInjection.dll into it.
++        // Nothing reaches this function while privacy mode is unavailable; this is the last
++        // line of defense.
++        if !crate::itkj::is_privacy_mode_available() {
++            bail!(crate::itkj::PRIVACY_MODE_UNAVAILABLE);
++        }
+         if self.handlers.hprocess != 0 {
+             return Ok(());
+         }

@@ -1,0 +1,347 @@
+package rmm
+
+import (
+	"context"
+)
+
+const workstationPolicy = `{
+  "agent": {"heartbeat_seconds": 60, "inventory_minutes": 60, "threat_poll_seconds": 60, "escrow_recovery_keys": true,
+            "trust_signing_certificate": true},
+  "tray": {"enabled": true, "help_request": true},
+  "conditions": [
+    {"id": "cpu-high", "name": "High CPU usage", "type": "cpu", "params": {"threshold": 90, "duration_minutes": 15}, "severity": "moderate"},
+    {"id": "mem-high", "name": "High memory usage", "type": "memory", "params": {"threshold": 92, "duration_minutes": 15}, "severity": "moderate"},
+    {"id": "disk-low", "name": "Low disk space", "type": "disk_free", "params": {"threshold_percent": 10}, "severity": "major"},
+    {"id": "av-health", "name": "Antivirus needs attention", "type": "av_health", "params": {"max_signature_age_days": 7}, "severity": "major"},
+    {"id": "reboot-pending", "name": "Restart pending for 3 days", "type": "reboot_pending", "params": {"duration_hours": 72}, "severity": "minor"},
+    {"id": "patch-failed", "name": "Patch installation failed", "type": "patch_failed", "params": {}, "severity": "moderate"}
+  ],
+  "scripts": [],
+  "software": {"packages": []},
+  "third_party": {"enabled": false, "mode": "managed", "schedule": {"type": "weekly", "days": [3], "time": "12:00"}, "exclude": []},
+  "patching": {
+    "enabled": true,
+    "scan_schedule": {"type": "daily", "time": "08:00"},
+    "install_schedule": {"type": "weekly", "days": [2], "time": "18:00"},
+    "approvals": {"critical": "approve", "important": "approve", "moderate": "approve", "low": "manual", "unspecified": "manual",
+                  "definitions": "approve", "drivers": "reject", "feature_packs": "manual"},
+    "defer_days": 3,
+    "reboot": {"mode": "if_required", "delay_minutes": 30, "message": "Your computer will restart to finish installing updates. Please save your work."}
+  },
+  "antivirus": {
+    "manage": true, "realtime_protection": true, "behavior_monitoring": true, "cloud_protection": "advanced",
+    "sample_submission": "safe", "pua_protection": "enabled", "network_protection": "enabled", "controlled_folder_access": "disabled",
+    "scan_archives": true, "scan_removable_drives": true, "scan_network_files": false, "scan_email": true,
+    "quick_scan": {"enabled": true, "time": "12:00"}, "full_scan": {"enabled": true, "day": "sunday", "time": "02:00"},
+    "signature_update_hours": 4, "cpu_load_percent": 50,
+    "exclusions": {"paths": [], "extensions": [], "processes": []},
+    "threat_actions": {"low": "quarantine", "moderate": "quarantine", "high": "quarantine", "severe": "remove"},
+    "asr_rules": {"56a863a9-875e-4185-98a7-b882c64b5ce5": "block", "9e6c4e1f-7d60-472f-ba1a-a39ef669e4b2": "block",
+                  "e6db77e5-3df2-4cf1-b95a-636979351e5b": "block"},
+    "asr_allow_own_programs": true,
+    "on_threat": {"lockdown": "never", "create_ticket": true, "alert_severity": "critical"}
+  },
+  "lockdown": {
+    "allow": [], "allow_dns": true, "allow_dhcp": true,
+    "message": "This computer has been isolated from the network by your IT provider because of a security issue. Please contact support."
+  },
+  "remote": {"enabled": true, "access": "prompt_if_signed_in", "clipboard": true, "file_transfer": true, "audio": true},
+  "ghost": {"enabled": true, "read": ["events", "services", "printers", "processes"], "write": ["services", "printers", "processes"],
+            "terminal": "system", "require_code": false, "notice": "none", "hours": 4}
+}`
+
+// Servers inherit nothing from the workstation policy (different device class), so this is a full config.
+const serverPolicy = `{
+  "agent": {"heartbeat_seconds": 60, "inventory_minutes": 60, "threat_poll_seconds": 60, "escrow_recovery_keys": true,
+            "trust_signing_certificate": true},
+  "tray": {"enabled": false, "help_request": false},
+  "conditions": [
+    {"id": "offline", "name": "Server is offline", "type": "offline", "params": {"duration_minutes": 10}, "severity": "critical", "create_ticket": true},
+    {"id": "cpu-high", "name": "High CPU usage", "type": "cpu", "params": {"threshold": 90, "duration_minutes": 30}, "severity": "moderate"},
+    {"id": "mem-high", "name": "High memory usage", "type": "memory", "params": {"threshold": 95, "duration_minutes": 30}, "severity": "moderate"},
+    {"id": "disk-low", "name": "Low disk space", "type": "disk_free", "params": {"threshold_percent": 10}, "severity": "major", "create_ticket": true},
+    {"id": "av-health", "name": "Antivirus needs attention", "type": "av_health", "params": {"max_signature_age_days": 7}, "severity": "major"},
+    {"id": "reboot-pending", "name": "Restart pending for 7 days", "type": "reboot_pending", "params": {"duration_hours": 168}, "severity": "minor"},
+    {"id": "patch-failed", "name": "Patch installation failed", "type": "patch_failed", "params": {}, "severity": "moderate"}
+  ],
+  "scripts": [],
+  "software": {"packages": []},
+  "third_party": {"enabled": false, "mode": "manual", "schedule": {"type": "weekly", "days": [0], "time": "03:00"}, "exclude": []},
+  "patching": {
+    "enabled": true,
+    "scan_schedule": {"type": "daily", "time": "06:00"},
+    "install_schedule": {"type": "weekly", "days": [0], "time": "02:00"},
+    "approvals": {"critical": "approve", "important": "approve", "moderate": "manual", "low": "manual", "unspecified": "manual",
+                  "definitions": "approve", "drivers": "reject", "feature_packs": "reject"},
+    "defer_days": 7,
+    "reboot": {"mode": "if_required", "delay_minutes": 5, "message": "This server will restart to finish installing updates."}
+  },
+  "antivirus": {
+    "manage": true, "realtime_protection": true, "behavior_monitoring": true, "cloud_protection": "advanced",
+    "sample_submission": "safe", "pua_protection": "enabled", "network_protection": "audit", "controlled_folder_access": "disabled",
+    "scan_archives": true, "scan_removable_drives": false, "scan_network_files": false, "scan_email": false,
+    "quick_scan": {"enabled": true, "time": "01:00"}, "full_scan": {"enabled": true, "day": "saturday", "time": "23:00"},
+    "signature_update_hours": 4, "cpu_load_percent": 30,
+    "exclusions": {"paths": [], "extensions": [], "processes": []},
+    "threat_actions": {"low": "quarantine", "moderate": "quarantine", "high": "quarantine", "severe": "quarantine"},
+    "asr_rules": {"56a863a9-875e-4185-98a7-b882c64b5ce5": "block", "9e6c4e1f-7d60-472f-ba1a-a39ef669e4b2": "block",
+                  "e6db77e5-3df2-4cf1-b95a-636979351e5b": "block"},
+    "asr_allow_own_programs": true,
+    "on_threat": {"lockdown": "never", "create_ticket": true, "alert_severity": "critical"}
+  },
+  "lockdown": {
+    "allow": [], "allow_dns": true, "allow_dhcp": true,
+    "message": "This server has been isolated from the network by your IT provider because of a security issue."
+  },
+  "remote": {"enabled": true, "access": "unattended", "clipboard": true, "file_transfer": true, "audio": true},
+  "ghost": {"enabled": true, "read": ["events", "services", "printers", "processes"], "write": ["services", "printers", "processes"],
+            "terminal": "system", "require_code": false, "notice": "none", "hours": 4}
+}`
+
+type builtinScript struct {
+	name, description, category, runAs, variables, content string
+}
+
+var builtinScripts = []builtinScript{
+	{"Clear temporary files", "Deletes files older than a number of days from the Windows and user temp folders and reports the space recovered.",
+		"Maintenance", "system", `[{"name":"DAYS","label":"Older than (days)","type":"integer","default":"7","required":true}]`,
+		`$days = [int]$env:DAYS
+$cutoff = (Get-Date).AddDays(-$days)
+$paths = @("$env:WINDIR\Temp") + (Get-ChildItem 'C:\Users' -Directory -ErrorAction SilentlyContinue | ForEach-Object { Join-Path $_.FullName 'AppData\Local\Temp' })
+$freed = 0
+foreach ($p in $paths) {
+    if (-not (Test-Path $p)) { continue }
+    Get-ChildItem $p -Recurse -Force -File -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -lt $cutoff } | ForEach-Object {
+        $size = $_.Length
+        try { Remove-Item $_.FullName -Force -ErrorAction Stop; $freed += $size } catch { }
+    }
+}
+Write-Output ("Recovered {0:N1} MB from {1} temp folders." -f ($freed / 1MB), $paths.Count)`},
+	{"Flush DNS cache", "Clears the DNS resolver cache.", "Network", "system", `[]`,
+		`Clear-DnsClientCache
+Write-Output 'DNS resolver cache cleared.'`},
+	{"Restart print spooler", "Stops the spooler, clears stuck print jobs, and starts it again.", "Printing", "system", `[]`,
+		`Stop-Service Spooler -Force
+Remove-Item "$env:WINDIR\System32\spool\PRINTERS\*" -Force -ErrorAction SilentlyContinue
+Start-Service Spooler
+Get-Service Spooler | Format-Table Name, Status -AutoSize`},
+	{"System summary", "Prints OS, uptime, CPU, memory, and disk details.", "Reporting", "system", `[]`,
+		`$os = Get-CimInstance Win32_OperatingSystem
+$cs = Get-CimInstance Win32_ComputerSystem
+[pscustomobject]@{
+    Computer     = $env:COMPUTERNAME
+    OS           = "$($os.Caption) $($os.Version)"
+    LastBoot     = $os.LastBootUpTime
+    Manufacturer = $cs.Manufacturer
+    Model        = $cs.Model
+    MemoryGB     = [math]::Round($cs.TotalPhysicalMemory / 1GB, 1)
+} | Format-List
+Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | Select-Object DeviceID, @{n='SizeGB';e={[math]::Round($_.Size/1GB,1)}}, @{n='FreeGB';e={[math]::Round($_.FreeSpace/1GB,1)}} | Format-Table -AutoSize`},
+	{"List local administrators", "Shows the members of the local Administrators group.", "Security", "system", `[]`,
+		`Get-LocalGroupMember -Group 'Administrators' | Select-Object Name, ObjectClass, PrincipalSource | Format-Table -AutoSize`},
+	{"Check BitLocker status", "Reports BitLocker protection for every volume.", "Security", "system", `[]`,
+		`Get-BitLockerVolume | Select-Object MountPoint, VolumeStatus, ProtectionStatus, EncryptionPercentage, EncryptionMethod | Format-Table -AutoSize`},
+	{"Run System File Checker", "Runs sfc /scannow and returns its summary. Can take 10 to 20 minutes.", "Maintenance", "system", `[]`,
+		`sfc.exe /scannow
+exit $LASTEXITCODE`},
+	{"Show a message to the signed-in user", "Displays a message box in the user's session.", "User", "user",
+		`[{"name":"MESSAGE","label":"Message","type":"string","default":"Please save your work. IT will restart this computer shortly.","required":true}]`,
+		`Add-Type -AssemblyName PresentationFramework
+[System.Windows.MessageBox]::Show($env:MESSAGE, 'Message from IT', 'OK', 'Information') | Out-Null`},
+	{"Report backup status: Windows Server Backup", "Reports the last Windows Server Backup run for backup monitoring. Backup monitors that collect with the agent run it.",
+		"Backup", "system", `[]`,
+		`# Reports the last Windows Server Backup run to IT-Kajigger with a KJ-BACKUP line.
+function Get-Iso($d) { if ($d -and $d -gt [datetime]'2000-01-02') { $d.ToUniversalTime().ToString('o') } else { $null } }
+try { Import-Module WindowsServerBackup -ErrorAction Stop } catch {
+    Write-Output 'Windows Server Backup is not installed on this device.'
+    exit 0
+}
+$summary = Get-WBSummary
+if (-not $summary.LastBackupTime -or $summary.LastBackupTime -lt [datetime]'2000-01-02') {
+    if (-not (Get-WBPolicy -ErrorAction SilentlyContinue)) { Write-Output 'No Windows Server Backup schedule is set up.'; exit 0 }
+}
+$status = if ($summary.LastBackupResultHR -eq 0) { 'success' } else { 'failed' }
+$message = if ($status -eq 'failed') {
+    if ($summary.DetailedMessage) { $summary.DetailedMessage } else { 'The last backup failed with error 0x{0:X8}.' -f $summary.LastBackupResultHR }
+} else { '{0} backup versions are available.' -f $summary.NumberOfVersions }
+$report = [ordered]@{
+    product = 'Windows Server Backup'; job = 'Scheduled backup'; status = $status
+    finished_at = Get-Iso $summary.LastBackupTime; last_success_at = Get-Iso $summary.LastSuccessfulBackupTime
+    message = "$message".Trim()
+}
+Write-Output ('KJ-BACKUP ' + ($report | ConvertTo-Json -Compress))
+Write-Output ('Last backup: {0} ({1}). Last successful backup: {2}.' -f $summary.LastBackupTime, $status, $summary.LastSuccessfulBackupTime)`},
+	{"Report backup status: Veeam Agent", "Reports Veeam Agent for Windows jobs for backup monitoring, from the Veeam Agent event log. Backup monitors that collect with the agent run it.",
+		"Backup", "system", `[]`,
+		`# Reports Veeam Agent for Windows backup jobs to IT-Kajigger with KJ-BACKUP lines, from the "Veeam Agent" event
+# log (event 190 is written when a job finishes; its level is the result).
+function Get-Iso($d) { if ($d) { $d.ToUniversalTime().ToString('o') } else { $null } }
+try {
+    $events = Get-WinEvent -FilterHashtable @{ LogName = 'Veeam Agent'; Id = 190 } -MaxEvents 500 -ErrorAction Stop
+} catch {
+    Write-Output 'No finished Veeam Agent backup jobs were found (Veeam Agent for Windows is not installed, or has not run yet).'
+    exit 0
+}
+$groups = $events | Group-Object { if ($_.Message -match "'([^']+)'") { $Matches[1] } else { 'Backup job' } }
+foreach ($g in $groups) {
+    $runs = @($g.Group | Sort-Object TimeCreated -Descending)
+    $last = $runs[0]
+    $status = switch ($last.Level) { 4 { 'success' } 3 { 'warning' } 2 { 'failed' } 1 { 'failed' } default { 'unknown' } }
+    $ok = $runs | Where-Object { $_.Level -eq 4 -or $_.Level -eq 3 } | Select-Object -First 1
+    $text = ("$($last.Message)" -split "[\r\n]+")[0]
+    $report = [ordered]@{
+        product = 'Veeam Agent'; job = $g.Name; status = $status
+        finished_at = Get-Iso $last.TimeCreated; last_success_at = if ($ok) { Get-Iso $ok.TimeCreated } else { $null }
+        message = $text.Trim()
+    }
+    Write-Output ('KJ-BACKUP ' + ($report | ConvertTo-Json -Compress))
+    Write-Output ('{0}: {1} at {2}' -f $g.Name, $status, $last.TimeCreated)
+}`},
+	{"Report backup status: Veeam Backup & Replication", "Reports the scheduled jobs of a Veeam Backup & Replication server for backup monitoring. Backup monitors that collect with the agent run it on the backup server.",
+		"Backup", "system", `[]`,
+		`# Reports the scheduled jobs of a Veeam Backup & Replication server to IT-Kajigger with KJ-BACKUP lines. Run it on
+# the backup server.
+function Get-Iso($d) { if ($d -and $d -gt [datetime]'2000-01-02') { $d.ToUniversalTime().ToString('o') } else { $null } }
+try {
+    Import-Module Veeam.Backup.PowerShell -ErrorAction Stop -WarningAction SilentlyContinue
+} catch {
+    try { Add-PSSnapin VeeamPSSnapin -ErrorAction Stop } catch {
+        Write-Output 'The Veeam Backup & Replication PowerShell module is not installed on this device.'
+        exit 0
+    }
+}
+$jobs = @(Get-VBRJob -WarningAction SilentlyContinue | Where-Object { $_.IsScheduleEnabled })
+if ($jobs.Count -eq 0) { Write-Output 'No scheduled Veeam jobs were found.'; exit 0 }
+$since = (Get-Date).AddDays(-30)
+$sessions = @(Get-VBRBackupSession | Where-Object { $_.CreationTime -gt $since })
+foreach ($job in $jobs) {
+    $mine = @($sessions | Where-Object { $_.JobId -eq $job.Id } | Sort-Object CreationTime -Descending)
+    $last = $mine | Select-Object -First 1
+    $ok = $mine | Where-Object { "$($_.Result)" -eq 'Success' -or "$($_.Result)" -eq 'Warning' } | Select-Object -First 1
+    $result = if ($last) { "$($last.Result)" } else { 'None' }
+    $state = if ($last) { "$($last.State)" } else { '' }
+    $status = switch ($result) { 'Success' { 'success' } 'Warning' { 'warning' } 'Failed' { 'failed' } default { if ($state -eq 'Working') { 'running' } else { 'unknown' } } }
+    $report = [ordered]@{
+        product = 'Veeam Backup & Replication'; job = $job.Name; status = $status
+        started_at = if ($last) { Get-Iso $last.CreationTime } else { $null }
+        finished_at = if ($last -and $state -ne 'Working') { Get-Iso $last.EndTime } else { $null }
+        last_success_at = if ($ok) { Get-Iso $ok.EndTime } else { $null }
+        duration_seconds = if ($last -and $state -ne 'Working') { [int]($last.EndTime - $last.CreationTime).TotalSeconds } else { $null }
+        message = if ($last) { "$($last.Description)".Trim() } else { 'No run in the last 30 days.' }
+    }
+    Write-Output ('KJ-BACKUP ' + ($report | ConvertTo-Json -Compress))
+    Write-Output ('{0}: {1}' -f $job.Name, $status)
+}`},
+	{"Report backup status: SQL Server", "Reports SQL Server Agent jobs and each database's last full or differential backup for backup monitoring. Run it on the SQL Server.",
+		"Backup", "system", `[]`,
+		`# Reports SQL Server backups to IT-Kajigger with KJ-BACKUP lines: the last run of each enabled SQL Server Agent job,
+# and each database's last full or differential backup (job "Database <name>"). The agent runs as SYSTEM, which
+# needs read access to msdb: add it to SQLAgentReaderRole and grant SELECT on msdb.dbo.backupset.
+function Get-Iso($d) { if ($d -is [datetime] -and $d -gt [datetime]'2000-01-02') { $d.ToUniversalTime().ToString('o') } }
+function Send-Line($report) { Write-Output ('KJ-BACKUP ' + ($report | ConvertTo-Json -Compress)) }
+$services = @(Get-Service -Name 'MSSQLSERVER', 'MSSQL$*' -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Running' })
+if ($services.Count -eq 0) { Write-Output 'No running SQL Server instance was found on this device.'; exit 0 }
+foreach ($svc in $services) {
+    $instance = if ($svc.Name -eq 'MSSQLSERVER') { '' } else { $svc.Name.Substring(6) }
+    $server = if ($instance) { '.\' + $instance } else { '.' }
+    $suffix = if ($instance) { ' (' + $instance + ')' } else { '' }
+    $conn = New-Object System.Data.SqlClient.SqlConnection ('Server={0};Database=msdb;Integrated Security=True;Connect Timeout=15;Application Name=IT-Kajigger' -f $server)
+    try { $conn.Open() } catch { Write-Output ('{0}: cannot connect: {1}' -f $server, $_.Exception.Message); continue }
+    function Get-Rows([string]$sql) {
+        $cmd = $conn.CreateCommand(); $cmd.CommandText = $sql; $cmd.CommandTimeout = 120
+        $table = New-Object System.Data.DataTable
+        $table.Load($cmd.ExecuteReader())
+        return ,$table
+    }
+    try {
+        $jobs = Get-Rows @'
+select j.name, h.run_status, msdb.dbo.agent_datetime(h.run_date, h.run_time) as started, h.run_duration, h.message,
+    (select max(msdb.dbo.agent_datetime(x.run_date, x.run_time)) from msdb.dbo.sysjobhistory x
+     where x.job_id = j.job_id and x.step_id = 0 and x.run_status = 1) as last_ok
+from msdb.dbo.sysjobs j
+cross apply (select top 1 * from msdb.dbo.sysjobhistory x where x.job_id = j.job_id and x.step_id = 0 order by x.instance_id desc) h
+where j.enabled = 1
+'@
+        foreach ($row in $jobs.Rows) {
+            $d = [int]$row.run_duration
+            $seconds = [int][math]::Floor($d / 10000) * 3600 + ([int][math]::Floor($d / 100) % 100) * 60 + ($d % 100)
+            $status = switch ([int]$row.run_status) { 1 { 'success' } 0 { 'failed' } 3 { 'warning' } default { 'running' } }
+            $started = [datetime]$row.started
+            $msg = ("$($row.message)" -replace '\s+', ' ').Trim()
+            if ($msg.Length -gt 400) { $msg = $msg.Substring(0, 400) }
+            $report = [ordered]@{ product = 'SQL Server'; job = "$($row.name)$suffix"; status = $status; started_at = Get-Iso $started
+                finished_at = if ($status -ne 'running') { Get-Iso $started.AddSeconds($seconds) } else { $null }
+                last_success_at = if ($row.last_ok -is [datetime]) { Get-Iso $row.last_ok } else { $null }
+                duration_seconds = $seconds; message = $msg }
+            Send-Line $report
+            Write-Output ('{0}: {1}' -f $report.job, $status)
+        }
+        $dbs = Get-Rows @'
+select d.name, max(case when b.type in ('D', 'I') then b.backup_finish_date end) as last_backup,
+    max(case when b.type = 'D' then b.backup_finish_date end) as last_full
+from sys.databases d left join msdb.dbo.backupset b on b.database_name = d.name and b.is_copy_only = 0
+where d.name <> 'tempdb' and d.state = 0 and d.source_database_id is null
+group by d.name
+'@
+        foreach ($row in $dbs.Rows) {
+            $job = "Database $($row.name)$suffix"
+            if ($row.last_backup -is [datetime]) {
+                $full = if ($row.last_full -is [datetime]) { 'last full backup {0:yyyy-MM-dd HH:mm}' -f $row.last_full } else { 'no full backup on record' }
+                Send-Line ([ordered]@{ product = 'SQL Server'; job = $job; status = 'success'; finished_at = Get-Iso $row.last_backup; message = "Backed up; $full" })
+            } else {
+                Send-Line ([ordered]@{ product = 'SQL Server'; job = $job; status = 'failed'; message = 'No full or differential backup is on record.' })
+            }
+            Write-Output ('{0}: last backup {1}' -f $job, $row.last_backup)
+        }
+    } catch {
+        Write-Output ('{0}: cannot read msdb ({1}). Give the agent read access; see the backup monitor setup.' -f $server, $_.Exception.Message)
+    } finally { $conn.Close() }
+}`},
+}
+
+// seedDefaults creates the default policies and built-in scripts on a fresh install.
+func (m *module) seedDefaults(ctx context.Context) error {
+	// Two servers starting together on a new database take turns, so neither adds the defaults twice.
+	conn, err := m.a.DB.Acquire(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Release()
+	if _, err := conn.Exec(ctx, `select pg_advisory_lock(hashtext('kajigger:seed-rmm'))`); err != nil {
+		return err
+	}
+	defer func() {
+		_, _ = conn.Exec(context.Background(), `select pg_advisory_unlock(hashtext('kajigger:seed-rmm'))`)
+	}()
+	var policies int
+	if err := m.a.DB.QueryRow(ctx, `select count(*) from policies`).Scan(&policies); err != nil {
+		return err
+	}
+	if policies == 0 {
+		for _, p := range []struct{ name, desc, class, cfg string }{
+			{"Windows Workstations", "Default policy for Windows desktops and laptops.", "windows_workstation", workstationPolicy},
+			{"Windows Servers", "Default policy for Windows servers.", "windows_server", serverPolicy},
+		} {
+			// A fresh install's defaults apply to every client: they go on the global level.
+			if _, err := m.a.DB.Exec(ctx, `with p as (insert into policies(name, description, device_class, config) values($1,$2,$3,$4::text::jsonb) returning id)
+				insert into folder_policies(folder_id, policy_id, position)
+				select g.id, p.id, (select count(*) from folder_policies o where o.folder_id = g.id) from p, device_folders g where g.kind = 'global'`,
+				p.name, p.desc, p.class, p.cfg); err != nil {
+				return err
+			}
+		}
+	}
+	if err := m.seedChocoCatalog(ctx); err != nil {
+		return err
+	}
+	// Built-in scripts are added once each, by name: a release that adds one adds it to existing installs too, and
+	// one that was archived or edited is left alone.
+	for _, s := range builtinScripts {
+		if _, err := m.a.DB.Exec(ctx, `insert into scripts(name, description, category, language, os, content, default_run_as, variables, builtin)
+			select $1,$2,$3,'powershell','windows',$4,$5,$6::text::jsonb,true where not exists (select 1 from scripts where name = $1)`,
+			s.name, s.description, s.category, s.content, s.runAs, s.variables); err != nil {
+			return err
+		}
+	}
+	return nil
+}

@@ -1,0 +1,132 @@
+// Banners across the top of every page: maintenance mode (everyone), and for administrators a new server release and
+// a problem with the HTTPS certificate.
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { CloudDownload, Lock, Wrench, X } from "lucide-react";
+import { useEffect, useState } from "react";
+import { Link, useLocation } from "react-router";
+import { fmtDateTime, httpUrl } from "@/lib/format";
+import { useAuthStatus, useIsAdmin, useScope } from "@/lib/scope";
+import { api } from "@/lib/api";
+import { PROBLEM_KEY } from "@/pages/automation/admin/Https";
+import { useUpdateStatus } from "@/pages/automation/admin/Updates";
+
+export default function SystemBanners() {
+  const isAdmin = useIsAdmin();
+  return (
+    <>
+      <MaintenanceBanner />
+      {isAdmin && <HttpsBanner />}
+      {isAdmin && <UpdateBanner />}
+    </>
+  );
+}
+
+function MaintenanceBanner() {
+  const status = useAuthStatus();
+  const qc = useQueryClient();
+  const isAdmin = useIsAdmin();
+  const scope = useScope();
+  // Follow maintenance mode while the app is open: it can start (an update) or end at any time. A write refused
+  // for maintenance (api.ts) refreshes it at once.
+  useEffect(() => {
+    const on = () => void qc.invalidateQueries({ queryKey: ["auth-status"] });
+    const timer = window.setInterval(on, 30_000);
+    window.addEventListener("kj:maintenance", on);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("kj:maintenance", on);
+    };
+  }, [qc]);
+  const m = status.data?.maintenance;
+  if (!m) return null;
+  return (
+    <div role="status" className="flex shrink-0 items-center gap-3 border-b border-amber-200 bg-amber-50 px-4 py-2 text-[13px] text-amber-900 print:hidden">
+      <Wrench className="size-4 shrink-0" />
+      <span className="min-w-0 flex-1">
+        <strong className="font-semibold">Maintenance mode:</strong> {m.reason}. Nothing can be changed until it ends (by {fmtDateTime(m.ends_at)} at the latest).
+      </span>
+      {isAdmin && <Link to={scope.to("/admin/updates")} className="shrink-0 font-semibold underline-offset-2 hover:underline">{m.run_id ? "See progress" : "Manage"}</Link>}
+    </div>
+  );
+}
+
+const HIDE_KEY = "kj.update.hidden";
+
+function UpdateBanner() {
+  const { data } = useUpdateStatus(false);
+  const scope = useScope();
+  const onUpdatesPage = useLocation().pathname.endsWith("/admin/updates");
+  const [hidden, setHidden] = useState<string | null>(() => {
+    try {
+      return localStorage.getItem(HIDE_KEY);
+    } catch {
+      return null;
+    }
+  });
+  if (onUpdatesPage || !data?.available || !data.latest || data.maintenance || hidden === data.latest.version) return null;
+  if (data.run && !["succeeded", "failed", "rolled_back", "rollback_failed", "canceled"].includes(data.run.state)) return null;
+  const hide = () => {
+    try {
+      localStorage.setItem(HIDE_KEY, data.latest!.version);
+    } catch { /* storage unavailable */ }
+    setHidden(data.latest!.version);
+  };
+  return (
+    <div role="status" className="flex shrink-0 items-center gap-3 border-b border-brand-200 bg-brand-50 px-4 py-2 text-[13px] text-brand-900 print:hidden">
+      <CloudDownload className="size-4 shrink-0" />
+      <span className="min-w-0 flex-1">
+        IT-Kajigger <strong className="font-semibold">{data.latest.version}</strong> is available (this server runs {data.version}).
+        {httpUrl(data.latest.notes_url) && <> <a href={httpUrl(data.latest.notes_url)!} target="_blank" rel="noreferrer" className="font-semibold underline-offset-2 hover:underline">Release notes</a></>}
+      </span>
+      <Link to={scope.to("/admin/updates")} className="shrink-0 rounded-md bg-brand-600 px-2.5 py-1 font-semibold text-white hover:bg-brand-700">Update now</Link>
+      <button type="button" onClick={hide} aria-label="Hide until the next release" title="Hide until the next release" className="shrink-0 rounded p-1 text-brand-700 hover:bg-brand-100">
+        <X className="size-4" />
+      </button>
+    </div>
+  );
+}
+
+const HTTPS_HIDE_KEY = "kj.https.hidden";
+
+/** A certificate that expired, failed to renew, or does not match the server's address. A warning can be hidden until its
+ * text changes; an error only for this browser session. */
+function HttpsBanner() {
+  const { data } = useQuery({
+    queryKey: PROBLEM_KEY,
+    queryFn: () => api.get<{ problem: { severity: "warning" | "error"; message: string } | null }>("/system/https/problem"),
+    refetchInterval: 10 * 60_000,
+    staleTime: 60_000,
+    retry: false,
+  });
+  const scope = useScope();
+  const onPage = useLocation().pathname.endsWith("/admin/https");
+  const p = data?.problem;
+  const store = p?.severity === "error" ? "session" : "local";
+  const read = () => {
+    try {
+      return (store === "session" ? sessionStorage : localStorage).getItem(HTTPS_HIDE_KEY);
+    } catch {
+      return null;
+    }
+  };
+  const [hidden, setHidden] = useState<string | null>(read);
+  useEffect(() => setHidden(read()), [store]); // eslint-disable-line react-hooks/exhaustive-deps
+  if (!p || onPage || hidden === p.message) return null;
+  const hide = () => {
+    try {
+      (store === "session" ? sessionStorage : localStorage).setItem(HTTPS_HIDE_KEY, p.message);
+    } catch { /* storage unavailable */ }
+    setHidden(p.message);
+  };
+  const error = p.severity === "error";
+  return (
+    <div role="status" className={`flex shrink-0 items-center gap-3 border-b px-4 py-2 text-[13px] print:hidden ${error ? "border-red-200 bg-red-50 text-red-900" : "border-amber-200 bg-amber-50 text-amber-900"}`}>
+      <Lock className="size-4 shrink-0" />
+      <span className="min-w-0 flex-1"><strong className="font-semibold">HTTPS:</strong> {p.message}</span>
+      <Link to={scope.to("/admin/https")} className="shrink-0 font-semibold underline-offset-2 hover:underline">Fix it</Link>
+      <button type="button" onClick={hide} aria-label="Hide" title="Hide" className={`shrink-0 rounded p-1 ${error ? "text-red-700 hover:bg-red-100" : "text-amber-700 hover:bg-amber-100"}`}>
+        <X className="size-4" />
+      </button>
+    </div>
+  );
+}

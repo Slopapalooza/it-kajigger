@@ -1,0 +1,195 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 14:28:18 -0500
+Subject: [PATCH] Packer: carry the payload after the program so a server can
+ sign it
+
+The setup file is the portable packer with the program folder compiled
+in (data.bin through include_bytes). Whoever signs the setup file can
+only sign the packer: the programs it unpacks and installs stay
+unsigned, and a server cannot open the compiled-in payload to sign them
+without a Rust toolchain.
+
+generate.py --appended <file> now writes the payload to a file of its
+own, ended by its length (8 bytes, little endian) and the marker
+ITKJPAY1, and builds the packer with an empty payload inside. The build
+appends that file to the packer. At startup the packer reads its own
+file and uses an appended payload when there is one; the payload ends
+before the Authenticode certificate table (and the up to seven bytes of
+padding a signer puts in front of it), so the setup file's signature
+covers the payload too. Without an appended payload nothing changes.
+
+The IT-Kajigger server takes the payload apart, signs each program in
+it with the MSP's certificate, packs it again, and signs the setup
+file.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ libs/portable/generate.py       |  15 +++++
+ libs/portable/src/bin_reader.rs | 111 ++++++++++++++++++++++++++++++++
+ 2 files changed, 126 insertions(+)
+
+diff --git a/libs/portable/generate.py b/libs/portable/generate.py
+index 26d0b3779..557bcca3e 100755
+--- a/libs/portable/generate.py
++++ b/libs/portable/generate.py
+@@ -119,6 +119,11 @@ if __name__ == '__main__':
+                       default=False,
+                       help="omit the executable from the blob, for a template whose "
+                            "executable ships in the package instead")
++    parser.add_option("--appended", dest="appended",
++                      help="ITKJ: write the payload to this file, ended by its length and "
++                           "a marker, for appending to the packer instead of compiling it in. "
++                           "The packer is built with an empty payload inside; a server can then "
++                           "sign the programs in the payload and pack it again")
+     (options, args) = parser.parse_args()
+     folder = options.folder or './rustdesk'
+     output_folder = os.path.abspath(options.output_folder or './')
+@@ -149,6 +154,16 @@ if __name__ == '__main__':
+         folder, options.level, exe if options.exclude_exe else None)
+     if options.package:
+         write_blob(md5_table, os.path.abspath(options.package), exe)
++    elif options.appended:
++        appended = os.path.abspath(options.appended)
++        write_blob(md5_table, appended, exe)
++        length = os.path.getsize(appended)
++        with open(appended, "ab") as f:
++            f.write(length.to_bytes(length=8, byteorder='little'))
++            f.write(b"ITKJPAY1")
++        write_blob({}, os.path.join(output_folder, "data.bin"), "")
++        write_app_metadata(output_folder)
++        build_portable(output_folder, options.target)
+     else:
+         write_package_metadata(md5_table, output_folder, exe)
+         write_app_metadata(output_folder)
+diff --git a/libs/portable/src/bin_reader.rs b/libs/portable/src/bin_reader.rs
+index da0006346..61c77da7a 100644
+--- a/libs/portable/src/bin_reader.rs
++++ b/libs/portable/src/bin_reader.rs
+@@ -136,8 +136,74 @@ fn parse(blob: &'static [u8]) -> Option<(Vec<BinaryData>, String)> {
+     Some((parsed, executable))
+ }
+ 
++// ITKJ: the payload can also follow the program image, ended by its length (8 bytes,
++// little endian) and this marker. A server can then take it apart, sign the
++// programs in it, put it back, and sign the whole file: the signature covers
++// everything before its certificate table, this payload included.
++pub(crate) const APPENDED_MARKER: &[u8; 8] = b"ITKJPAY1";
++const APPENDED_TRAILER: usize = 16;
++
++// The appended payload of a program file, or None when it has none. A signed
++// file ends in its certificate table, which the signer may precede with up to
++// seven bytes of zero padding; the payload ends before both.
++pub(crate) fn appended_payload(file: &[u8]) -> Option<&[u8]> {
++    let le32 = |at: usize| -> Option<u32> {
++        let b = file.get(at..at + 4)?;
++        Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
++    };
++    if file.get(0..2)? != b"MZ" {
++        return None;
++    }
++    let pe = le32(0x3c)? as usize;
++    if file.get(pe..pe + 4)? != b"PE\0\0" {
++        return None;
++    }
++    let optional = pe + 24;
++    let (count_at, directories) = match file.get(optional..optional + 2)? {
++        [0x0b, 0x02] => (optional + 108, optional + 112), // PE32+
++        [0x0b, 0x01] => (optional + 92, optional + 96),   // PE32
++        _ => return None,
++    };
++    let mut end = file.len();
++    if le32(count_at)? > 4 {
++        let (offset, size) = (le32(directories + 32)? as usize, le32(directories + 36)? as usize);
++        if offset != 0 && size != 0 {
++            if offset > file.len() {
++                return None;
++            }
++            end = offset;
++        }
++    }
++    let mut padding = 0;
++    while padding < 8 && end > 0 && file[end - 1] == 0 {
++        end -= 1;
++        padding += 1;
++    }
++    if end < APPENDED_TRAILER || &file[end - 8..end] != APPENDED_MARKER {
++        return None;
++    }
++    let b = &file[end - APPENDED_TRAILER..end - 8];
++    let length = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
++    let start = (end - APPENDED_TRAILER).checked_sub(usize::try_from(length).ok()?)?;
++    Some(&file[start..end - APPENDED_TRAILER])
++}
++
++// The running program's own appended payload. The file is read once and kept
++// for the life of the process, like the compiled-in payload.
++#[cfg(windows)]
++fn read_appended() -> Result<Option<&'static [u8]>, String> {
++    let exe = std::env::current_exe().map_err(|e| format!("own program file: {e}"))?;
++    let file = fs::read(&exe).map_err(|e| format!("own program file: {e}"))?;
++    let file: &'static [u8] = Box::leak(file.into_boxed_slice());
++    Ok(appended_payload(file))
++}
++
+ #[cfg(windows)]
+ fn read_embedded() -> Result<(Vec<BinaryData>, String), String> {
++    // A file with an appended payload carries only a placeholder inside.
++    if let Some(blob) = read_appended()? {
++        return parse(blob).ok_or_else(|| "the appended payload is not valid".to_owned());
++    }
+     parse(BIN_DATA).ok_or_else(|| "bin file is not valid!".to_owned())
+ }
+ 
+@@ -273,6 +339,51 @@ mod tests {
+         Box::leak(out.into_boxed_slice())
+     }
+ 
++    // A minimal PE32+ image: headers only, with or without a certificate table.
++    fn image(appended: Option<&[u8]>, signed: bool, padding: usize) -> Vec<u8> {
++        let mut f = vec![0u8; 0x200];
++        f[0..2].copy_from_slice(b"MZ");
++        f[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
++        f[0x80..0x84].copy_from_slice(b"PE\0\0");
++        let optional = 0x80 + 24;
++        f[optional..optional + 2].copy_from_slice(&[0x0b, 0x02]);
++        f[optional + 108..optional + 112].copy_from_slice(&16u32.to_le_bytes());
++        if let Some(payload) = appended {
++            f.extend_from_slice(payload);
++            f.extend_from_slice(&(payload.len() as u64).to_le_bytes());
++            f.extend_from_slice(APPENDED_MARKER);
++        }
++        if signed {
++            f.extend(std::iter::repeat(0u8).take(padding));
++            let at = f.len() as u32;
++            f.extend_from_slice(&[7u8; 40]);
++            let security = optional + 112 + 32;
++            f[security..security + 4].copy_from_slice(&at.to_le_bytes());
++            f[security + 4..security + 8].copy_from_slice(&40u32.to_le_bytes());
++        }
++        f
++    }
++
++    #[test]
++    fn finds_the_appended_payload_signed_or_not() {
++        let payload = blob(&[("./ITKJ-Remote.exe", b"app")], "./ITKJ-Remote.exe");
++        for (signed, padding) in [(false, 0), (true, 0), (true, 3), (true, 7)] {
++            let file = image(Some(payload), signed, padding);
++            assert_eq!(appended_payload(&file), Some(payload), "signed {signed}, padding {padding}");
++            let (files, exe) = parse(Box::leak(appended_payload(&file).unwrap().to_vec().into_boxed_slice())).unwrap();
++            assert_eq!(exe, "./ITKJ-Remote.exe");
++            assert_eq!(files.len(), 1);
++        }
++        assert_eq!(appended_payload(&image(None, false, 0)), None);
++        assert_eq!(appended_payload(&image(None, true, 4)), None);
++        assert_eq!(appended_payload(b"not a program"), None);
++        // A length that reaches before the file's start is not a payload.
++        let mut bad = image(Some(payload), false, 0);
++        let n = bad.len();
++        bad[n - 16..n - 8].copy_from_slice(&u64::MAX.to_le_bytes());
++        assert_eq!(appended_payload(&bad), None);
++    }
++
+     fn entry<'a>(files: &'a [BinaryData], path: &str) -> Option<&'a BinaryData> {
+         files
+             .iter()

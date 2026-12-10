@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 22:03:36 -0500
+Subject: [PATCH 49/54] Keep the report address out of logged request errors
+
+A failed HTTP request was logged with reqwest's error text, which
+includes the full address. The device's report address carries its
+credential in the path (/remote/v1/d/<device id>.<MAC>), so every
+failed report or heartbeat wrote that credential into the server
+process's log. The errors are now logged without the address.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/common.rs | 10 ++++++++--
+ 1 file changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/src/common.rs b/src/common.rs
+index 0cca2958f..77f63f85f 100644
+--- a/src/common.rs
++++ b/src/common.rs
+@@ -1823,7 +1823,8 @@ async fn post_request_(
+                 );
+                 Ok(resp)
+             }
+-            Err(e) => Err(anyhow!("{:?}", e)),
++            // ITKJ Remote: without the address, which can carry a report credential.
++            Err(e) => Err(anyhow!("{:?}", e.without_url())),
+         }
+     } else {
+         match req.body(body.clone()).timeout(to).send().await {
+@@ -1836,6 +1837,8 @@ async fn post_request_(
+                 Ok(resp)
+             }
+             Err(e) => {
++                // ITKJ Remote: without the address, which can carry a report credential.
++                let e = e.without_url();
+                 if (tls_type.is_none() || danger_accept_invalid_cert.is_none()) && e.is_request() {
+                     if danger_accept_invalid_cert.is_none() {
+                         api_log!(
+@@ -1931,7 +1934,8 @@ async fn get_http_response_async(
+                 );
+                 Ok(resp)
+             }
+-            Err(e) => Err(anyhow!("{:?}", e)),
++            // ITKJ Remote: without the address, which can carry a report credential.
++            Err(e) => Err(anyhow!("{:?}", e.without_url())),
+         }
+     } else {
+         if let Some(b) = body.clone() {
+@@ -1952,6 +1956,8 @@ async fn get_http_response_async(
+                 Ok(resp)
+             }
+             Err(e) => {
++                // ITKJ Remote: without the address, which can carry a report credential.
++                let e = e.without_url();
+                 if (tls_type.is_none() || danger_accept_invalid_cert.is_none()) && e.is_request() {
+                     if danger_accept_invalid_cert.is_none() {
+                         log::warn!(

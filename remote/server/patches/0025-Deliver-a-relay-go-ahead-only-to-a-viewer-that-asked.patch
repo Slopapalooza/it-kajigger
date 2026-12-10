@@ -1,0 +1,140 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 13:32:20 -0500
+Subject: [PATCH 25/26] Deliver a relay go-ahead only to a viewer that asked
+ for the relay
+
+A RelayResponse that names no device is the device's go-ahead for a
+RequestRelay the viewer sent; the viewer uses its own pair ID and relay
+then. hbbs passed such an answer to any viewer waiting at the address
+it named, also one waiting for its punch hole request. That viewer
+follows the pair ID and relay server in a RelayResponse, so whoever
+knew a waiting viewer's address and port could send it to a relay and
+pair ID of their choosing (without a ticket, but with
+ITKJ_RELAY_REQUIRE_TICKET off that pairs). The device's end-to-end
+handshake still stops a session there; the viewer's attempt fails.
+
+An answer that names no device now reaches only a connection on which
+the viewer sent a RequestRelay. Device answers that name the device are
+unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/rendezvous_server.rs | 59 ++++++++++++++++++++++++++++------------
+ 1 file changed, 41 insertions(+), 18 deletions(-)
+
+diff --git a/src/rendezvous_server.rs b/src/rendezvous_server.rs
+index 76b36b8..43d7617 100644
+--- a/src/rendezvous_server.rs
++++ b/src/rendezvous_server.rs
+@@ -1099,7 +1099,8 @@ impl RendezvousServer {
+     /// from `from`). Upstream delivered any answer to whatever address it named, so anyone who
+     /// knew a waiting viewer's address and port could steer it to another address or relay.
+     /// Now the answer must name the device the viewer was authorized for; a `RelayResponse`
+-    /// may name none (the device's go-ahead for the viewer's own RequestRelay). The entry
++    /// may name none only when the viewer sent a RequestRelay on that connection (the device's
++    /// go-ahead for it). The entry
+     /// stays for the real answer when one does not match. Each answer that finds no viewer
+     /// waiting is logged (lab finding 2 left no trace of where the answers went).
+     async fn take_waiter(
+@@ -1110,9 +1111,9 @@ impl RendezvousServer {
+         from: SocketAddr,
+     ) -> Option<Waiter> {
+         let mut waiting = self.tcp_punch.lock().await;
+-        let may_name_none = kind == "RelayResponse";
++        let go_ahead = kind == "RelayResponse";
+         let key = try_into_v4(addr);
+-        let taken = take_if_waiting_for(&mut waiting, key, from_id, may_name_none, |w| &w.id);
++        let taken = take_if_waiting_for(&mut waiting, key, from_id, |w| (&w.id, go_ahead && !w.relay_uuid.is_empty()));
+         let other_device = taken.is_none() && waiting.contains_key(&key);
+         drop(waiting);
+         let id = crate::itkj::printable_id(from_id);
+@@ -1853,15 +1854,17 @@ fn park_in<S: Clone>(
+ static UNANSWERED_LOG: crate::itkj::LogEvery = crate::itkj::LogEvery::new(Duration::from_secs(60));
+ 
+ /// ITKJ: removes and returns the entry at `key` when it waits for the device `from_id`.
+-/// `may_name_none`: an answer that names no device is accepted too.
++/// `waits_for` gives the device an entry waits for, and whether an answer that names no device
++/// is accepted too: only the device's go-ahead for a RequestRelay the viewer sent on that
++/// connection names none. Upstream took it for any waiting viewer, which would then follow the
++/// pair ID and relay in it, chosen by whoever sent it.
+ fn take_if_waiting_for<T>(
+     waiting: &mut HashMap<SocketAddr, T>,
+     key: SocketAddr,
+     from_id: &str,
+-    may_name_none: bool,
+-    id_of: impl Fn(&T) -> &str,
++    waits_for: impl Fn(&T) -> (&str, bool),
+ ) -> Option<T> {
+-    let waiting_for = id_of(waiting.get(&key)?);
++    let (waiting_for, may_name_none) = waits_for(waiting.get(&key)?);
+     if (may_name_none && from_id.is_empty()) || crate::itkj::same_id(waiting_for, from_id) {
+         waiting.remove(&key)
+     } else {
+@@ -2003,19 +2006,22 @@ mod tests {
+         let other: SocketAddr = "198.51.100.8:50000".parse().unwrap();
+         let mut waiting: HashMap<SocketAddr, String> = HashMap::new();
+         waiting.insert(viewer, "123456789".to_owned());
+-        fn id_of(w: &String) -> &str {
+-            w
++        fn punch(w: &String) -> (&str, bool) {
++            (w, false)
++        }
++        fn relay(w: &String) -> (&str, bool) {
++            (w, true)
+         }
+         // Another device, no device where one is required, nobody waiting at that address.
+-        assert!(take_if_waiting_for(&mut waiting, viewer, "987654321", true, id_of).is_none());
+-        assert!(take_if_waiting_for(&mut waiting, viewer, "", false, id_of).is_none());
+-        assert!(take_if_waiting_for(&mut waiting, other, "123456789", true, id_of).is_none());
++        assert!(take_if_waiting_for(&mut waiting, viewer, "987654321", relay).is_none());
++        assert!(take_if_waiting_for(&mut waiting, viewer, "", punch).is_none());
++        assert!(take_if_waiting_for(&mut waiting, other, "123456789", relay).is_none());
+         // The entry is still there for the real answer, which takes it once.
+-        assert!(take_if_waiting_for(&mut waiting, viewer, "123 456 789", false, id_of).is_some());
+-        assert!(take_if_waiting_for(&mut waiting, viewer, "123456789", false, id_of).is_none());
++        assert!(take_if_waiting_for(&mut waiting, viewer, "123 456 789", punch).is_some());
++        assert!(take_if_waiting_for(&mut waiting, viewer, "123456789", punch).is_none());
+         // A relay go-ahead names no device.
+         waiting.insert(viewer, "123456789".to_owned());
+-        assert!(take_if_waiting_for(&mut waiting, viewer, "", true, id_of).is_some());
++        assert!(take_if_waiting_for(&mut waiting, viewer, "", relay).is_some());
+     }
+ 
+     /// Lab finding 2: a viewer sends its punch request up to three times on one connection. The
+@@ -2031,15 +2037,32 @@ mod tests {
+         let mut waiting: HashMap<SocketAddr, Waiter<Arc<u32>>> = HashMap::new();
+         // Request #1, and the device's answer to it, which never reaches the viewer.
+         park_in(&mut waiting, viewer, &sink, device, None);
+-        assert!(take_if_waiting_for(&mut waiting, viewer, device, false, |w| &w.id).is_some());
++        assert!(take_if_waiting_for(&mut waiting, viewer, device, |w| (&w.id, false)).is_some());
+         // Requests #2 and #3 on the same connection: each answer reaches it.
+         for _ in 0..2 {
+             park_in(&mut waiting, viewer, &sink, device, None);
+-            let answer = take_if_waiting_for(&mut waiting, viewer, device, false, |w| &w.id);
++            let answer = take_if_waiting_for(&mut waiting, viewer, device, |w| (&w.id, false));
+             assert!(Arc::ptr_eq(&answer.unwrap().sink, &sink));
+         }
+         // One answer per request: a second answer to the same request finds nobody.
+-        assert!(take_if_waiting_for(&mut waiting, viewer, device, false, |w| &w.id).is_none());
++        assert!(take_if_waiting_for(&mut waiting, viewer, device, |w| (&w.id, false)).is_none());
++    }
++
++    #[test]
++    fn a_relay_go_ahead_reaches_only_a_viewer_that_asked_for_the_relay() {
++        let viewer: SocketAddr = "198.51.100.7:50000".parse().unwrap();
++        let sink = Arc::new(1u32);
++        fn waits_for(w: &Waiter<Arc<u32>>) -> (&str, bool) {
++            (&w.id, !w.relay_uuid.is_empty())
++        }
++        let mut waiting: HashMap<SocketAddr, Waiter<Arc<u32>>> = HashMap::new();
++        // Waiting for its punch hole request: an answer naming no device is not for it.
++        park_in(&mut waiting, viewer, &sink, "123456789", None);
++        assert!(take_if_waiting_for(&mut waiting, viewer, "", waits_for).is_none());
++        assert!(take_if_waiting_for(&mut waiting, viewer, "123456789", waits_for).is_some());
++        // Waiting for its own RequestRelay: the device's go-ahead names none.
++        park_in(&mut waiting, viewer, &sink, "123456789", Some("viewer-pair"));
++        assert!(take_if_waiting_for(&mut waiting, viewer, "", waits_for).is_some());
+     }
+ 
+     #[test]

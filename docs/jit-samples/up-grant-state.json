@@ -1,0 +1,8 @@
+{
+  "grant_id": "e2b7c4a1-9f3d-4e6b-8a52-1d0c7f9e3b66",
+  "attempt_id": "c3f1a9d2-4b6e-4f8a-9d21-7e5c0b3a8f44",
+  "slot_id": "a8d4e2f1-6c3b-4d7a-8e95-2f1b0c9d7e33",
+  "state": "void",
+  "reason_code": "stale_attempt",
+  "at": "2026-12-07T18:06:05Z"
+}

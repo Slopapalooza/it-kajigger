@@ -1,0 +1,13 @@
+{
+  "id": 2,
+  "ok": true,
+  "status": {
+    "seq": 4,
+    "phase": "approved",
+    "text": "Approved by Sam Ortiz. Choose Yes to continue.",
+    "detail": "Windows starts the program as a temporary administrator for up to 30 minutes.",
+    "yes": "release",
+    "reason_needed": false,
+    "auto_continue": false
+  }
+}

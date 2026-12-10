@@ -1,0 +1,158 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 19:43:14 -0500
+Subject: [PATCH 06/15] Make installs quiet: no shortcuts, toast, or tray link
+ for the host
+
+--silent-install used to hard-code "desktopicon startmenu" and always
+showed a toast. Now:
+
+- host: no desktop or Start menu shortcut, no toast after
+  --silent-install or --update (--update prints its result instead), no
+  main window opened after --install-service / --uninstall-service.
+- viewer: Start menu shortcut only.
+- both: no "<app> Tray.lnk" in the Startup folder and no --tray process
+  started by the installer, because the tray icon is hidden (hide-tray).
+
+The service, firewall rules, uninstall entry, and SoftwareSASGeneration
+policy are created as before.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/core_main.rs        | 11 +++++++++++
+ src/itkj.rs             |  6 ++++++
+ src/platform/windows.rs | 33 +++++++++++++++++++++++++++------
+ 3 files changed, 44 insertions(+), 6 deletions(-)
+
+diff --git a/src/core_main.rs b/src/core_main.rs
+index 6eb9fa3b1..42c718e8a 100644
+--- a/src/core_main.rs
++++ b/src/core_main.rs
+@@ -274,6 +274,12 @@ pub fn core_main() -> Option<CoreMainAction> {
+                         }
+                     },
+                 };
++                // ITKJ Remote: the host shows no notification to the device's user. The caller
++                // reads the result from standard output.
++                if crate::itkj::is_host() {
++                    println!("{text}");
++                    return None;
++                }
+                 Toast::new(Toast::POWERSHELL_APP_ID)
+                     .title(&config::APP_NAME.read().unwrap())
+                     .text1(&translate(text))
+@@ -306,6 +312,11 @@ pub fn core_main() -> Option<CoreMainAction> {
+                         translate("Installation failed!".to_string())
+                     }
+                 };
++                // ITKJ Remote: the host installs without a notification. The caller reads the
++                // result from standard output ("Failed with error: ..." on failure).
++                if crate::itkj::is_host() {
++                    return None;
++                }
+                 Toast::new(Toast::POWERSHELL_APP_ID)
+                     .title(&config::APP_NAME.read().unwrap())
+                     .text1(&text)
+diff --git a/src/itkj.rs b/src/itkj.rs
+index ce634d91f..e39a11058 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -91,6 +91,12 @@ pub fn display_name() -> String {
+     crate::get_app_name().replace('-', " ")
+ }
+ 
++/// Both flavors hide the tray icon, so the installer writes no Startup link for it and does not
++/// start it.
++pub fn is_tray_hidden() -> bool {
++    crate::get_builtin_option(keys::OPTION_HIDE_TRAY) == "Y"
++}
++
+ fn set(map: &RwLock<HashMap<String, String>>, key: &str, value: &str) {
+     map.write()
+         .unwrap()
+diff --git a/src/platform/windows.rs b/src/platform/windows.rs
+index 6666c4345..f49bbd957 100644
+--- a/src/platform/windows.rs
++++ b/src/platform/windows.rs
+@@ -1391,8 +1391,15 @@ pub fn get_install_options() -> String {
+ }
+ 
+ pub fn get_silent_install_options(printer_override: Option<bool>) -> &'static str {
++    // ITKJ Remote: a silent install of the host creates no shortcuts at all. One of the viewer
++    // creates the Start menu entry only. Upstream creates both shortcuts for every install.
++    let (shortcuts, shortcuts_and_printer) = if crate::itkj::is_host() {
++        ("", "printer")
++    } else {
++        ("startmenu", "startmenu printer")
++    };
+     if !is_win_10_or_greater() {
+-        return "desktopicon startmenu";
++        return shortcuts;
+     }
+ 
+     let install_printer = match printer_override {
+@@ -1409,9 +1416,9 @@ pub fn get_silent_install_options(printer_override: Option<bool>) -> &'static st
+         }
+     };
+     if install_printer {
+-        "desktopicon startmenu printer"
++        shortcuts_and_printer
+     } else {
+-        "desktopicon startmenu"
++        shortcuts
+     }
+ }
+ 
+@@ -1777,7 +1784,8 @@ if exist \"{tmp_path}\\{app_name} Tray.lnk\" del /f /q \"{tmp_path}\\{app_name}
+         Config::set_option("api-server".into(), lic.api);
+     }
+ 
+-    let tray_shortcuts = if config::is_outgoing_only() {
++    // ITKJ Remote: no Startup link either when the tray icon is hidden.
++    let tray_shortcuts = if config::is_outgoing_only() || crate::itkj::is_tray_hidden() {
+         "".to_owned()
+     } else {
+         format!("
+@@ -3457,12 +3465,20 @@ fn get_install_service_commands(path: &str, exe: &str) -> ResultType<InstallComm
+     let (tray_shortcut_commands, tray_shortcut_file) =
+         staged_tray_shortcut_commands(&app_name, exe, shortcut_icon_location.as_deref())?;
+     let filter = format!(" /FI \"PID ne {}\"", get_current_pid());
++    // ITKJ Remote: no Startup link when the tray icon is hidden.
++    let tray_shortcut_commands = if crate::itkj::is_tray_hidden() {
++        "".to_owned()
++    } else {
++        format!(
++            "{tray_shortcut_commands}
++copy /Y \"%RUSTDESK_OUTPUT_DIR%\\{app_name} Tray.lnk\" \"%PROGRAMDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\\""
++        )
++    };
+     let script = format!(
+         "
+ chcp 65001
+ taskkill /F /IM {app_name}.exe{filter}
+ {tray_shortcut_commands}
+-copy /Y \"%RUSTDESK_OUTPUT_DIR%\\{app_name} Tray.lnk\" \"%PROGRAMDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\\"
+ {import_config}
+ {create_service}
+     ",
+@@ -4146,6 +4162,11 @@ sc start {app_name}
+ 
+ fn run_after_run_cmds(silent: bool) {
+     let (_, _, _, exe) = get_install_info();
++    // ITKJ Remote: the host never opens its window or a tray icon after an install step.
++    if crate::itkj::is_host() {
++        std::thread::sleep(std::time::Duration::from_millis(300));
++        return;
++    }
+     if !silent {
+         log::debug!("Spawn new window");
+         allow_err!(std::process::Command::new("cmd")
+@@ -4153,7 +4174,7 @@ fn run_after_run_cmds(silent: bool) {
+             .creation_flags(winapi::um::winbase::CREATE_NO_WINDOW)
+             .spawn());
+     }
+-    if Config::get_option("stop-service") != "Y" {
++    if Config::get_option("stop-service") != "Y" && !crate::itkj::is_tray_hidden() {
+         allow_err!(std::process::Command::new(&exe).arg("--tray").spawn());
+     }
+     std::thread::sleep(std::time::Duration::from_millis(300));

@@ -1,0 +1,643 @@
+package rmm
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"strconv"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/jackc/pgx/v5"
+
+	"kajigger/internal/access"
+	"kajigger/internal/app"
+	"kajigger/internal/auth"
+	"kajigger/internal/httpx"
+)
+
+type missingPatch struct {
+	UpdateID       string  `json:"update_id"`
+	Kind           string  `json:"kind"`
+	KB             string  `json:"kb"`
+	Title          string  `json:"title"`
+	Severity       string  `json:"severity"`
+	Category       string  `json:"category"`
+	SizeBytes      *int64  `json:"size_bytes"`
+	ReleasedAt     *string `json:"released_at"`
+	CurrentVersion string  `json:"current_version"`
+	NewVersion     string  `json:"new_version"`
+	RebootRequired bool    `json:"reboot_required"`
+}
+
+// approvalKey maps a patch to the policy approval rule that governs it.
+func approvalKey(p *missingPatch) string {
+	// Agents send short category keys (driver, feature_pack, upgrade, definition, security, ...); Windows
+	// Update's own names ("Feature Packs", "Definition Updates") are accepted too.
+	cat := strings.ReplaceAll(strings.ToLower(p.Category), "_", " ")
+	switch {
+	case strings.Contains(cat, "driver"):
+		return "drivers"
+	case strings.Contains(cat, "feature pack"), strings.Contains(cat, "upgrade"):
+		return "feature_packs"
+	case strings.Contains(cat, "definition"):
+		return "definitions"
+	}
+	switch p.Severity {
+	case "critical", "important", "moderate", "low":
+		return p.Severity
+	}
+	// Microsoft leaves the MSRC severity blank on many updates (cumulative updates in particular), so fall
+	// back to the update classification: Critical Updates count as critical, Security Updates as important.
+	switch {
+	case strings.Contains(cat, "critical"):
+		return "critical"
+	case strings.Contains(cat, "security"):
+		return "important"
+	}
+	return "unspecified"
+}
+
+// decidePatch applies the approval rules (patch_rules.go), then the policy's settings, to a pending patch.
+// rules are the rules for the device's policy, strongest first. It returns the new status ("pending" when a
+// technician must decide) and who decided ("rule", "policy", or "").
+func decidePatch(p *missingPatch, ep *effectivePolicy, rules []patchRule, managed map[string]bool) (string, string) {
+	if r := updateRuleFor(p, rules); r != nil {
+		if r.Action == "approve" {
+			return "approved", "rule"
+		}
+		return "rejected", "rule"
+	}
+	if p.Kind == "software" {
+		tp := ep.Cfg.ThirdParty
+		if !tp.Enabled {
+			return "pending", ""
+		}
+		for _, ex := range tp.Exclude {
+			if strings.EqualFold(ex, p.UpdateID) {
+				return "rejected", "policy"
+			}
+		}
+		// A package the policy pins to a version stays there: its upgrade waits for a technician in every mode.
+		if follows, ok := managed[strings.ToLower(p.UpdateID)]; ok && !follows {
+			return "pending", ""
+		}
+		switch tp.Mode {
+		case "all":
+			return "approved", "policy"
+		case "managed":
+			if managed[strings.ToLower(p.UpdateID)] {
+				return "approved", "policy"
+			}
+		}
+		return "pending", ""
+	}
+	pc := ep.Cfg.Patching
+	if !pc.Enabled {
+		return "pending", ""
+	}
+	key := approvalKey(p)
+	decision, by := pc.Approvals[key], "policy"
+	if severityRuleFor(key, rules) {
+		decision, by = "approve", "rule"
+	}
+	switch decision {
+	case "approve":
+		if deferred(p, pc.DeferDays, key) {
+			return "pending", "" // still inside the deferral window; re-evaluated on the next scan
+		}
+		return "approved", by
+	case "reject":
+		return "rejected", "policy"
+	}
+	return "pending", ""
+}
+
+// refreshPatchSummary recounts the devices' patches by status into devices.patch_summary.
+func refreshPatchSummary(ctx context.Context, db dbtx, deviceIDs []int64) error {
+	if len(deviceIDs) == 0 {
+		return nil
+	}
+	_, err := db.Exec(ctx, `update devices d set patch_summary = d.patch_summary || jsonb_build_object(
+			'last_install_at', (select max(installed_at) from device_patches p where p.device_id = d.id and p.status = 'installed'),
+			'pending', (select count(*) from device_patches p where p.device_id = d.id and p.status = 'pending'),
+			'approved', (select count(*) from device_patches p where p.device_id = d.id and p.status = 'approved'),
+			'failed', (select count(*) from device_patches p where p.device_id = d.id and p.status = 'failed'),
+			'rejected', (select count(*) from device_patches p where p.device_id = d.id and p.status = 'rejected'))
+		where d.id = any($1)`, deviceIDs)
+	return err
+}
+
+const maxPatchReport = 5000
+
+// lockPatchRules serializes patch reports (shared) against approval rule changes (exclusive) for the rest of tx.
+func lockPatchRules(ctx context.Context, tx pgx.Tx, exclusive bool) error {
+	fn := "pg_advisory_xact_lock_shared"
+	if exclusive {
+		fn = "pg_advisory_xact_lock"
+	}
+	_, err := tx.Exec(ctx, `select `+fn+`(hashtext('kajigger:patch-rules'))`)
+	return err
+}
+
+func (m *module) ingestPatches(ctx context.Context, deviceID int64, data json.RawMessage) error {
+	var in struct {
+		ScannedAt *string        `json:"scanned_at"`
+		Missing   []missingPatch `json:"missing"`
+		Installed []struct {
+			UpdateID    string  `json:"update_id"`
+			Kind        string  `json:"kind"`
+			KB          string  `json:"kb"`
+			Title       string  `json:"title"`
+			InstalledAt *string `json:"installed_at"`
+		} `json:"recently_installed"`
+	}
+	if err := json.Unmarshal(data, &in); err != nil {
+		return err
+	}
+	// A Windows Update scan lists a few hundred updates at most; anything beyond this is not a real report.
+	if len(in.Missing) > maxPatchReport || len(in.Installed) > maxPatchReport {
+		return fmt.Errorf("patch report lists %d missing and %d installed updates; the limit is %d each", len(in.Missing), len(in.Installed), maxPatchReport)
+	}
+	okSeverity := map[string]bool{"critical": true, "important": true, "moderate": true, "low": true}
+	return pgx.BeginFunc(ctx, m.a.DB, func(tx pgx.Tx) error {
+		// Rule changes wait for reports in progress, and a report started after a rule change reads the new rules:
+		// otherwise a report could store "approved" for an update a rule saved meanwhile blocks.
+		if err := lockPatchRules(ctx, tx, false); err != nil {
+			return err
+		}
+		ep, err := m.resolvePolicy(ctx, deviceID)
+		if err != nil {
+			return err
+		}
+		rules, err := m.loadPatchRules(ctx, ep.policyIDs())
+		if err != nil {
+			return err
+		}
+		managed := managedPackages(ep)
+		osIDs, swIDs := []string{}, []string{}
+		for i := range in.Missing {
+			p := &in.Missing[i]
+			if p.UpdateID == "" || p.Title == "" || len(p.UpdateID) > 200 {
+				continue
+			}
+			p.Title = clipText(p.Title, 500)
+			if p.Kind != "software" {
+				p.Kind = "os"
+			}
+			if !okSeverity[p.Severity] {
+				p.Severity = "unspecified"
+			}
+			if p.Kind == "os" {
+				osIDs = append(osIDs, p.UpdateID)
+			} else {
+				swIDs = append(swIDs, p.UpdateID)
+			}
+			status, by := decidePatch(p, ep, rules, managed)
+			// Keep a technician's or earlier decision; only undecided (pending) rows take the new verdict. A block
+			// rule is the exception: like applyPatchRule, it overrides an approval that has not installed yet.
+			// A failed patch stays failed until someone approves it again.
+			if _, err := tx.Exec(ctx, `insert into device_patches(device_id, update_id, kind, kb, title, severity, category, current_version, new_version,
+					size_bytes, released_at, status, decided_by, reboot_required)
+				values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::text::timestamptz,$12,nullif($13,''),$14)
+				on conflict (device_id, kind, update_id) do update set title = excluded.title, severity = excluded.severity,
+					category = excluded.category, current_version = excluded.current_version, new_version = excluded.new_version,
+					size_bytes = excluded.size_bytes, reboot_required = excluded.reboot_required, updated_at = now(),
+					status = case when device_patches.status in ('pending','installed') then excluded.status
+						when excluded.decided_by = 'rule' and excluded.status = 'rejected' and device_patches.status in ('approved','failed') then 'rejected'
+						else device_patches.status end,
+					decided_by = case when device_patches.status in ('pending','installed') then excluded.decided_by
+						when excluded.decided_by = 'rule' and excluded.status = 'rejected' and device_patches.status in ('approved','failed') then 'rule'
+						else device_patches.decided_by end,
+					installed_at = null`,
+				deviceID, p.UpdateID, p.Kind, nz(p.KB), p.Title, p.Severity, nz(p.Category), nz(p.CurrentVersion), nz(p.NewVersion),
+				p.SizeBytes, p.ReleasedAt, status, by, p.RebootRequired); err != nil {
+				return err
+			}
+		}
+		for _, it := range in.Installed {
+			if it.UpdateID == "" || len(it.UpdateID) > 200 {
+				continue
+			}
+			it.Title = clipText(it.Title, 500)
+			if it.Kind != "software" {
+				it.Kind = "os"
+			}
+			if _, err := tx.Exec(ctx, `insert into device_patches(device_id, update_id, kind, kb, title, status, installed_at)
+				values($1,$2,$3,$4,$5,'installed',coalesce($6::text::timestamptz, now()))
+				on conflict (device_id, kind, update_id) do update set status = 'installed', error = null,
+					installed_at = coalesce(device_patches.installed_at, excluded.installed_at), updated_at = now()`,
+				deviceID, it.UpdateID, it.Kind, nz(it.KB), nonEmpty(it.Title, it.UpdateID), it.InstalledAt); err != nil {
+				return err
+			}
+		}
+		// Anything we were tracking that is no longer missing was installed or superseded.
+		for kind, ids := range map[string][]string{"os": osIDs, "software": swIDs} {
+			if _, err := tx.Exec(ctx, `update device_patches set status = 'installed', installed_at = coalesce(installed_at, now()), error = null, updated_at = now()
+				where device_id = $1 and kind = $2 and status in ('approved','failed') and not (update_id = any($3))`, deviceID, kind, ids); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, `delete from device_patches where device_id = $1 and kind = $2 and status in ('pending','rejected') and not (update_id = any($3))`,
+				deviceID, kind, ids); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.Exec(ctx, `update devices set patch_summary = patch_summary || jsonb_build_object('last_scan_at', coalesce($2::text::timestamptz, now()))
+			where id = $1`, deviceID, in.ScannedAt); err != nil {
+			return err
+		}
+		return refreshPatchSummary(ctx, tx, []int64{deviceID})
+	})
+}
+
+// rebootModes are the restart choices the agent understands (RebootMode in the agent's protocol).
+var rebootModes = map[string]bool{"none": true, "if_required": true, "force": true}
+
+const maxRebootDelay, maxRebootMessage = 10080, 512
+
+// validReboot checks the keys a policy sets under patching.reboot. Only those keys: a child policy may override just
+// one of them. The agent refuses a whole patch_install job whose reboot settings it cannot read, so a typo here would
+// otherwise make every install on the policy fail.
+func validReboot(rb map[string]any) error {
+	if rb == nil {
+		return nil
+	}
+	if v, ok := rb["mode"]; ok && v != nil {
+		if s, _ := v.(string); !rebootModes[s] {
+			return httpx.BadRequest("patching.reboot.mode must be none, if_required, or force")
+		}
+	}
+	if v, ok := rb["delay_minutes"]; ok && v != nil {
+		n, isNum := v.(float64)
+		if !isNum || n != float64(int(n)) || n < 0 || n > maxRebootDelay {
+			return httpx.BadRequest(fmt.Sprintf("patching.reboot.delay_minutes must be a whole number of minutes from 0 to %d", maxRebootDelay))
+		}
+	}
+	if v, ok := rb["message"]; ok && v != nil {
+		if s, isStr := v.(string); !isStr || utf8.RuneCountInString(s) > maxRebootMessage {
+			return httpx.BadRequest(fmt.Sprintf("patching.reboot.message must be text of at most %d characters", maxRebootMessage))
+		}
+	}
+	return nil
+}
+
+// rebootPayload is the reboot part of a patch_install job: the defaults with the policy's valid values on top. A
+// partial setting keeps the default restart mode (the agent's own default for a missing mode is "none"), and a
+// value stored before validation existed cannot break the job.
+func rebootPayload(rb map[string]any) map[string]any {
+	out := map[string]any{"mode": "if_required", "delay_minutes": 15}
+	if s, _ := rb["mode"].(string); rebootModes[s] {
+		out["mode"] = s
+	}
+	if n, ok := rb["delay_minutes"].(float64); ok && n == float64(int(n)) && n >= 0 && n <= maxRebootDelay {
+		out["delay_minutes"] = int(n)
+	}
+	if s, ok := rb["message"].(string); ok && strings.TrimSpace(s) != "" {
+		out["message"] = truncate(s, 4*maxRebootMessage)
+	}
+	return out
+}
+
+// installApproved queues installation of a device's approved patches. kinds chooses os, software, or both.
+// It returns the number of jobs created.
+func (m *module) installApproved(ctx context.Context, deviceID int64, ep *effectivePolicy, source string, userID int64, osPatches, software bool, only []int64) (int, error) {
+	rows, err := m.a.DB.Query(ctx, `select id, kind, update_id from device_patches
+		where device_id = $1 and status = 'approved' and (cardinality($2::bigint[]) = 0 or id = any($2)) order by id`, deviceID, only)
+	if err != nil {
+		return 0, err
+	}
+	var osIDs, pkgs []string
+	for rows.Next() {
+		var id int64
+		var kind, uid string
+		if err := rows.Scan(&id, &kind, &uid); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		if kind == "os" && osPatches {
+			osIDs = append(osIDs, uid)
+		} else if kind == "software" && software && validPackageID(uid) {
+			pkgs = append(pkgs, uid)
+		}
+	}
+	rows.Close()
+	// One install of each kind at a time: an hourly install schedule, or a click on Install during a scheduled run,
+	// must not start a second Windows Update or Chocolatey session beside the first (the agent runs jobs in
+	// parallel). The patches stay approved, so the next window picks up anything the running install misses.
+	busy := func(kind string) bool {
+		var yes bool
+		_ = m.a.DB.QueryRow(ctx, `select exists(select 1 from jobs where device_id = $1 and kind = $2 and status in ('queued','sent','running'))`,
+			deviceID, kind).Scan(&yes)
+		return yes
+	}
+	skipped := false
+	if len(osIDs) > 0 && busy("patch_install") {
+		osIDs, skipped = nil, true
+	}
+	if len(pkgs) > 0 && busy("software_upgrade") {
+		pkgs, skipped = nil, true
+	}
+	jobs := 0
+	if len(osIDs) > 0 {
+		var reboot map[string]any
+		if ep != nil {
+			reboot = rebootPayload(ep.Cfg.Patching.Reboot)
+		} else {
+			reboot = rebootPayload(nil)
+		}
+		if _, err := m.createJob(ctx, jobSpec{DeviceID: deviceID, Kind: "patch_install", Name: fmt.Sprintf("Install %d Windows update(s)", len(osIDs)),
+			Source: source, SourceRef: "patch_install", CreatedBy: userID, Timeout: 4 * 3600,
+			Payload: map[string]any{"update_ids": osIDs, "reboot": reboot}}); err != nil {
+			return jobs, err
+		}
+		jobs++
+	}
+	if len(pkgs) > 0 {
+		if _, err := m.createJob(ctx, jobSpec{DeviceID: deviceID, Kind: "software_upgrade", Name: fmt.Sprintf("Update %d application(s)", len(pkgs)),
+			Source: source, SourceRef: "software_upgrade", CreatedBy: userID, Timeout: 2 * 3600,
+			Payload: map[string]any{"packages": pkgs, "all": false}}); err != nil {
+			return jobs, err
+		}
+		jobs++
+	}
+	if jobs == 0 && skipped {
+		return 0, httpx.Conflict("an install is already queued or running on this device")
+	}
+	return jobs, nil
+}
+
+// applyPatchResults records per-update outcomes from a patch_install job.
+func (m *module) applyPatchResults(ctx context.Context, deviceID int64, status string, jobErr *string, result json.RawMessage) {
+	var res struct {
+		Updates []struct {
+			UpdateID       string `json:"update_id"`
+			Result         string `json:"result"`
+			HResult        any    `json:"hresult"`
+			RebootRequired bool   `json:"reboot_required"`
+		} `json:"updates"`
+	}
+	_ = json.Unmarshal(result, &res)
+	failed := 0
+	for _, u := range res.Updates {
+		switch u.Result {
+		case "installed":
+			_, _ = m.a.DB.Exec(ctx, `update device_patches set status = 'installed', installed_at = now(), error = null, updated_at = now()
+				where device_id = $1 and kind = 'os' and update_id = $2`, deviceID, u.UpdateID)
+		case "failed", "not_found":
+			failed++
+			msg := "Installation failed"
+			if u.Result == "not_found" {
+				msg = "Update is no longer offered by Windows Update"
+			}
+			if u.HResult != nil {
+				msg += fmt.Sprintf(" (%v)", u.HResult)
+			}
+			_, _ = m.a.DB.Exec(ctx, `update device_patches set status = 'failed', error = $3, updated_at = now()
+				where device_id = $1 and kind = 'os' and update_id = $2 and status = 'approved'`, deviceID, u.UpdateID, msg)
+		}
+	}
+	if len(res.Updates) > 0 {
+		sev := "success"
+		if failed > 0 {
+			sev = "warning"
+		}
+		m.a.LogActivity(ctx, app.Activity{DeviceID: deviceID, Kind: "patch.installed", Severity: sev,
+			Message: fmt.Sprintf("Windows updates: %d installed, %d failed", len(res.Updates)-failed, failed)})
+	}
+	m.evalConditions(ctx, deviceID, nil)
+}
+
+// ---------------------------------------------------------------- REST
+
+// GET /rmm/patches: per-device rows (device_id set) or one row per update across devices.
+func (m *module) listPatches(w http.ResponseWriter, r *http.Request) error {
+	where, args := []string{"d.approval = 'approved'"}, []any{}
+	add := func(expr string, v any) {
+		args = append(args, v)
+		where = append(where, strings.ReplaceAll(expr, "?", "$"+strconv.Itoa(len(args))))
+	}
+	where = append(where, access.FilterArgs(r, "d.client_id", &args, false))
+	q := r.URL.Query()
+	if v, ok := httpx.QInt64(r, "client_id"); ok {
+		add("d.client_id = ?", v)
+	}
+	deviceID, perDevice := httpx.QInt64(r, "device_id")
+	if perDevice {
+		add("p.device_id = ?", deviceID)
+	}
+	if v := q.Get("kind"); v == "os" || v == "software" {
+		add("p.kind = ?", v)
+	}
+	if v := q.Get("status"); v != "" {
+		add("p.status = any(string_to_array(?, ','))", v)
+	}
+	if v := q.Get("severity"); v != "" {
+		add("p.severity = any(string_to_array(?, ','))", v)
+	}
+	if v := q.Get("update_id"); v != "" {
+		add("p.update_id = ?", v)
+		perDevice = true
+	}
+	if v := strings.TrimSpace(q.Get("q")); v != "" {
+		add("(p.title ilike '%' || ? || '%' or p.kb ilike '%' || ? || '%' or p.update_id ilike '%' || ? || '%')", v)
+	}
+	cond := strings.Join(where, " and ")
+	limit := " limit " + strconv.Itoa(httpx.QInt(r, "limit", 100, 1, 1000)) + " offset " + strconv.Itoa(httpx.QInt(r, "offset", 0, 0, 1<<30))
+	sevOrder := "case p.severity when 'critical' then 0 when 'important' then 1 when 'moderate' then 2 when 'low' then 3 else 4 end"
+	var total int64
+	var items []map[string]any
+	var err error
+	if perDevice {
+		if err = m.a.DB.QueryRow(r.Context(), "select count(*) from device_patches p join devices d on d.id = p.device_id where "+cond, args...).Scan(&total); err != nil {
+			return err
+		}
+		items, err = m.a.QueryMaps(r.Context(), `select p.*, coalesce(d.display_name, d.hostname) as device_name, d.client_id, d.online as device_online,
+				(select c.name from clients c where c.id = d.client_id) as client_name
+			from device_patches p join devices d on d.id = p.device_id where `+cond+" order by "+sevOrder+", p.title, p.id"+limit, args...)
+	} else {
+		if err = m.a.DB.QueryRow(r.Context(), "select count(*) from (select 1 from device_patches p join devices d on d.id = p.device_id where "+cond+" group by p.kind, p.update_id) x", args...).Scan(&total); err != nil {
+			return err
+		}
+		items, err = m.a.QueryMaps(r.Context(), `select p.kind, p.update_id, max(p.kb) as kb, max(p.title) as title,
+				-- The highest severity any device reports (max() on the text would rank "unspecified" above "critical").
+				(array['unspecified','low','moderate','important','critical'])[max(array_position(array['unspecified','low','moderate','important','critical'], p.severity))] as severity,
+				max(p.category) as category, max(p.new_version) as new_version, max(p.released_at) as released_at,
+				count(*) as devices,
+				count(*) filter (where p.status = 'pending') as pending, count(*) filter (where p.status = 'approved') as approved,
+				count(*) filter (where p.status = 'rejected') as rejected, count(*) filter (where p.status = 'installed') as installed,
+				count(*) filter (where p.status = 'failed') as failed
+			from device_patches p join devices d on d.id = p.device_id where `+cond+`
+			group by p.kind, p.update_id order by min(`+sevOrder+`), max(p.title)`+limit, args...)
+	}
+	if err != nil {
+		return err
+	}
+	httpx.OK(w, httpx.List{Items: items, Total: total})
+	return nil
+}
+
+// POST /rmm/patches/decide: approve or reject patches.
+// Body: {action: approve|reject|reset, ids: [device_patch ids]} for specific devices, or
+// {action, update_id, kind, client_id?, rule?: {global, policy_ids, note}} for every device that needs that update
+// (at one client when client_id is set). rule also saves an approval rule for the update (Auto approve or
+// Blocked) so devices that need it later follow the decision.
+func (m *module) decidePatches(w http.ResponseWriter, r *http.Request) error {
+	var in struct {
+		Action   string  `json:"action"`
+		IDs      []int64 `json:"ids"`
+		UpdateID string  `json:"update_id"`
+		Kind     string  `json:"kind"`
+		ClientID int64   `json:"client_id"`
+		Rule     *struct {
+			Global    bool    `json:"global"`
+			PolicyIDs []int64 `json:"policy_ids"`
+			Note      string  `json:"note"`
+		} `json:"rule"`
+	}
+	if err := httpx.Decode(r, &in); err != nil {
+		return err
+	}
+	status := map[string]string{"approve": "approved", "reject": "rejected", "reset": "pending"}[in.Action]
+	if status == "" {
+		return httpx.BadRequest("action must be approve, reject, or reset")
+	}
+	if in.Kind != "software" {
+		in.Kind = "os"
+	}
+	u := auth.From(r.Context())
+	ctx := r.Context()
+	allowed := access.Clients(r)
+	// Check the rule before deciding anything, so a bad scope changes nothing.
+	var rule *ruleSpec
+	if in.Rule != nil {
+		if !u.Can("automation.edit") {
+			return httpx.Forbidden("approval rules apply across clients; your role does not allow them")
+		}
+		if in.UpdateID == "" || in.Action == "reset" {
+			return httpx.BadRequest("an approval rule needs update_id and an action of approve or reject")
+		}
+		s, err := m.ruleSpecFrom(ctx, in.Action, "update", in.UpdateID, in.Rule.Global, in.Rule.PolicyIDs, in.Rule.Note)
+		if err != nil {
+			return err
+		}
+		// Name the update the way the technician saw it in the list.
+		if err := m.a.DB.QueryRow(ctx, `select coalesce(max(kb), ''), coalesce(max(title), '') from device_patches where update_id = $1 and kind = $2`,
+			in.UpdateID, in.Kind).Scan(&s.KB, &s.Title); err != nil {
+			return err
+		}
+		s.Kind = in.Kind
+		rule = &s
+	}
+	var rows pgx.Rows
+	var err error
+	switch {
+	case len(in.IDs) > 0:
+		rows, err = m.a.DB.Query(ctx, `update device_patches set status = $1, decided_by = $2, error = null, updated_at = now()
+			where id = any($3) and status <> 'installed'
+				and device_id in (select id from devices where $4::bigint[] is null or client_id = any($4)) returning device_id`, status, u.Name, in.IDs, allowed)
+	case in.UpdateID != "":
+		rows, err = m.a.DB.Query(ctx, `update device_patches p set status = $1, decided_by = $2, error = null, updated_at = now()
+			from devices d where d.id = p.device_id and p.update_id = $3 and p.kind = $4 and p.status <> 'installed' and ($5 = 0 or d.client_id = $5)
+				and ($6::bigint[] is null or d.client_id = any($6))
+			returning p.device_id`, status, u.Name, in.UpdateID, in.Kind, in.ClientID, allowed)
+	default:
+		return httpx.BadRequest("ids or update_id is required")
+	}
+	if err != nil {
+		return err
+	}
+	devices, err := pgx.CollectRows(rows, pgx.RowTo[int64])
+	if err != nil {
+		return err
+	}
+	if err := refreshPatchSummary(ctx, m.a.DB, devices); err != nil {
+		return err
+	}
+	n := int64(len(devices))
+	m.a.Audit(r, in.Action, "patch", nonEmpty(in.UpdateID, fmt.Sprintf("%d patches", len(in.IDs))), in.ClientID, fmt.Sprintf("%s %d patch record(s)", in.Action, n))
+	out := map[string]any{"ok": true, "updated": n}
+	if rule != nil {
+		id, applied, err := m.savePatchRuleNow(ctx, rule, u.ID)
+		if err != nil {
+			return err
+		}
+		m.a.Audit(r, "create", "patch_rule", id, 0, m.describeRule(ctx, *rule))
+		out["rule_id"], out["rule_updated"] = id, applied
+	}
+	httpx.OK(w, out)
+	return nil
+}
+
+// ---------------------------------------------------------------- managed software (Chocolatey)
+
+// validPackageID accepts Chocolatey package ids: letters, digits, dot, dash, underscore, starting with a letter
+// or digit, and never the keyword "all". It matches the agent's check (agent/crates/common/src/validate.rs), so
+// an id the server accepts is not refused on the device.
+func validPackageID(s string) bool {
+	if s == "" || len(s) > 100 || strings.EqualFold(s, "all") {
+		return false
+	}
+	if c := s[0]; !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+		return false
+	}
+	for _, r := range s {
+		if !(r == '.' || r == '-' || r == '_' || (r >= '0' && r <= '9') || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z')) {
+			return false
+		}
+	}
+	return true
+}
+
+// enforceSoftware queues installs/uninstalls so the device matches its policy's managed package list.
+// Each package is attempted at most once every 6 hours per device.
+func (m *module) enforceSoftware(ctx context.Context, deviceID int64) {
+	ep, err := m.cachedPolicy(ctx, deviceID)
+	if err != nil || len(ep.Cfg.Software.Packages) == 0 {
+		return
+	}
+	var maintenance bool
+	if err := m.a.DB.QueryRow(ctx, `select coalesce(maintenance_until > now(), false) from devices where id = $1 and approval = 'approved'`, deviceID).Scan(&maintenance); err != nil || maintenance {
+		return
+	}
+	rows, err := m.a.DB.Query(ctx, `select lower(package_id) from device_software where device_id = $1 and source = 'choco' and package_id is not null`, deviceID)
+	if err != nil {
+		return
+	}
+	installed := map[string]bool{}
+	for rows.Next() {
+		var p string
+		if rows.Scan(&p) == nil {
+			installed[p] = true
+		}
+	}
+	rows.Close()
+	for _, p := range ep.Cfg.Software.Packages {
+		if p.Disabled || !validPackageID(p.Package) {
+			continue
+		}
+		has := installed[strings.ToLower(p.Package)]
+		var kind, verb string
+		switch {
+		case p.Action == "install" && !has:
+			kind, verb = "software_install", "Install "
+		case p.Action == "uninstall" && has:
+			kind, verb = "software_uninstall", "Uninstall "
+		default:
+			continue
+		}
+		key := "sw:" + strings.ToLower(p.Package)
+		var due bool
+		if err := m.a.DB.QueryRow(ctx, `insert into schedule_state(device_id, item_key, last_run_at) values($1,$2,now())
+			on conflict (device_id, item_key) do update set last_run_at = now() where schedule_state.last_run_at < now() - interval '6 hours'
+			returning true`, deviceID, key).Scan(&due); err != nil {
+			continue // attempted recently
+		}
+		payload := map[string]any{"package": p.Package}
+		if p.Version != "" {
+			payload["version"] = p.Version
+		}
+		_, _ = m.createJob(ctx, jobSpec{DeviceID: deviceID, Kind: kind, Name: verb + nonEmpty(p.Name, p.Package), Source: "policy",
+			SourceRef: key, Timeout: 3600, Payload: payload})
+	}
+}

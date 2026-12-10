@@ -1,0 +1,90 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 23:24:31 -0500
+Subject: [PATCH 64/76] Viewer: a device cannot supply the file list of a local
+ delete
+
+To delete a folder on the technician's own computer, the viewer lists
+it locally and keeps the list in a delete job with a number from the
+same counter as every other job. A file list from the device with that
+job's number replaced the local list: the viewer then deleted, on the
+technician's computer, the paths the device named relative to that
+folder (`..` included), and showed them in the confirmation instead of
+the folder's real files. Once the technician chose "do this for all",
+the rest went without asking. A list for a job the device was never
+asked about also reached the file manager, which takes the first list
+with a pending number for any folder it reads.
+
+A file list for a job now counts only for a download or for a delete
+on the device; anything else is ignored. Folder listings the
+technician browses are checked as before.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/client/io_loop.rs | 15 +++++++++++++++
+ src/itkj.rs           | 19 +++++++++++++++++++
+ 2 files changed, 34 insertions(+)
+
+diff --git a/src/client/io_loop.rs b/src/client/io_loop.rs
+index 903249003..9761e11c4 100644
+--- a/src/client/io_loop.rs
++++ b/src/client/io_loop.rs
+@@ -2003,6 +2003,21 @@ impl<T: InvokeUiSession> Remote<T> {
+                                     return true;
+                                 }
+                             }
++                            // ITKJ Remote: a list for a job is taken only for a download or a
++                            // delete on the device. A local delete's list comes from this computer,
++                            // and the device must not replace it (it would choose the files that are
++                            // deleted here), nor answer for a job it was never asked about.
++                            if !crate::itkj::viewer_takes_file_list(
++                                fd.id,
++                                fs::get_job_immutable(fd.id, &self.write_jobs).is_some(),
++                                self.remove_jobs.get(&fd.id).map(|job| job.is_remote),
++                            ) {
++                                log::warn!(
++                                    "Ignored a file list from the device for job {}, which is not one it serves",
++                                    fd.id
++                                );
++                                return true;
++                            }
+                             // We cannot call cancel_transfer_job/handle_job_status while holding
+                             // a mutable borrow from fs::get_job(&mut self.write_jobs), so defer
+                             // the error handling until after the borrow scope ends.
+diff --git a/src/itkj.rs b/src/itkj.rs
+index 563c80cd7..03afd425b 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -458,6 +458,15 @@ pub fn option_visible_to_unprivileged(key: &str) -> bool {
+             .any(|word| key.contains(word)))
+ }
+ 
++/// Whether the viewer takes a file list the device sends for job `id`. Lists without a job (a
++/// folder the technician browses, `id` 0 or less) are checked elsewhere. For a job, only a
++/// download (`is_download_job`) or a delete on the device (`remove_job_is_remote` true) is the
++/// device's to describe. A delete on this computer gets its list from this computer: a list the
++/// device sent for it would choose which of the technician's files are deleted.
++pub fn viewer_takes_file_list(id: i32, is_download_job: bool, remove_job_is_remote: Option<bool>) -> bool {
++    id <= 0 || is_download_job || remove_job_is_remote == Some(true)
++}
++
+ /// Refusals shown to the technician. Each ends the attempt: `client::check_if_retry` never
+ /// retries them, because trying again cannot change the answer.
+ pub const ERR_LINK_WITHOUT_KEY: &str =
+@@ -1568,6 +1577,16 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn the_device_describes_only_its_own_files() {
++        assert!(viewer_takes_file_list(0, false, None), "browsing");
++        assert!(viewer_takes_file_list(-1, false, None));
++        assert!(viewer_takes_file_list(7, true, None), "a download");
++        assert!(viewer_takes_file_list(7, false, Some(true)), "a delete on the device");
++        assert!(!viewer_takes_file_list(7, false, Some(false)), "a delete on this computer");
++        assert!(!viewer_takes_file_list(7, false, None), "no such job");
++    }
++
+     #[test]
+     fn ending_a_session_from_the_server_is_not_retried() {
+         assert!(CLOSED_BY_SERVER.to_lowercase().contains("manually"));

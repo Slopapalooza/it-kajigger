@@ -1,0 +1,199 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 13:12:52 -0500
+Subject: [PATCH 87/99] Viewer: a link for a device whose tab is open asks
+ before replacing it
+
+Each launch link is a new IT-Kajigger session with its own password and
+token. When a tab for the same device was open, the viewer only brought
+that tab forward and dropped the link. The lab run of 2026-12-06 hit
+this twice: with the "ended manually from IT-Kajigger" dialog still
+open, a new link did nothing, IT-Kajigger's session stayed "launched",
+and a technician who started over without first clicking OK lost every
+link they opened.
+
+Now the tab's window asks: "A launch link asks for a new session to
+<device>, whose session is open in this tab. Close this session and
+open the new one?", with "Keep this session" and "Open the new
+session". Opening it closes the tab, waits for its session to be
+released, and opens the link's session with the link's password and
+token, in the same window. Keeping it leaves the open session as it
+was, and since the previous patch its reconnects keep their own token.
+The viewer asks rather than replacing the tab outright, so a link from
+any web page cannot end a live session on its own. Sessions not started
+from a link (the connection box, the session toolbar) are unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ flutter/lib/common.dart                       |  3 +-
+ flutter/lib/consts.dart                       |  3 ++
+ .../lib/desktop/pages/remote_tab_page.dart    | 51 +++++++++++++++++++
+ flutter/lib/utils/multi_window_manager.dart   | 30 +++++++++++
+ 4 files changed, 86 insertions(+), 1 deletion(-)
+
+diff --git a/flutter/lib/common.dart b/flutter/lib/common.dart
+index 841c492b6..b747b1f0c 100644
+--- a/flutter/lib/common.dart
++++ b/flutter/lib/common.dart
+@@ -2391,7 +2391,8 @@ bool handleUriLink({List<String>? cmdArgs, Uri? uri, String? uriString}) {
+               loginMethod: loginMethod,
+               password: password,
+               switchUuid: switchUuid,
+-              forceRelay: forceRelay);
++              forceRelay: forceRelay,
++              fromLink: isItkjViewer);
+         });
+         break;
+       case UriLinkType.fileTransfer:
+diff --git a/flutter/lib/consts.dart b/flutter/lib/consts.dart
+index 0c570322a..b3e75a7a9 100644
+--- a/flutter/lib/consts.dart
++++ b/flutter/lib/consts.dart
+@@ -72,6 +72,9 @@ const String kWindowEventNewPortForward = "new_port_forward";
+ const String kWindowEventNewTerminal = "new_terminal";
+ const String kWindowEventRestoreTerminalSessions = "restore_terminal_sessions";
+ const String kWindowEventActiveSession = "active_session";
++// ITKJ Remote: a launch link for a device whose tab is open (see
++// RustDeskMultiWindowManager.newSession).
++const String kWindowEventItkjLinkForOpenTab = "itkj_link_for_open_tab";
+ const String kWindowEventActiveDisplaySession = "active_display_session";
+ const String kWindowEventGetRemoteList = "get_remote_list";
+ const String kWindowEventGetSessionIdList = "get_session_id_list";
+diff --git a/flutter/lib/desktop/pages/remote_tab_page.dart b/flutter/lib/desktop/pages/remote_tab_page.dart
+index 0da7288e4..1e7703950 100644
+--- a/flutter/lib/desktop/pages/remote_tab_page.dart
++++ b/flutter/lib/desktop/pages/remote_tab_page.dart
+@@ -8,6 +8,7 @@ import 'package:flutter_hbb/common.dart';
+ import 'package:flutter_hbb/common/shared_state.dart';
+ import 'package:flutter_hbb/consts.dart';
+ import 'package:flutter_hbb/models/input_model.dart';
++import 'package:flutter_hbb/models/model.dart';
+ import 'package:flutter_hbb/models/state_model.dart';
+ import 'package:flutter_hbb/desktop/pages/remote_page.dart';
+ import 'package:flutter_hbb/desktop/widgets/remote_toolbar.dart';
+@@ -390,6 +391,54 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
+     return widget.params["windowId"];
+   }
+ 
++  bool _hasTab(String id) =>
++      tabController.state.value.tabs.any((tab) => tab.key == id);
++
++  /// ITKJ Remote: a launch link for the device `id` arrived while this window
++  /// has a tab for it. Returns 'none' without such a tab, 'keep' when the
++  /// technician keeps the open session, and 'replaced' once the tab is closed
++  /// so that the main window can open the link's session.
++  Future<String> _itkjLinkForOpenTab(String id) async {
++    if (!_hasTab(id)) return 'none';
++    tabController.jumpToByKey(id);
++    await windowOnTop(windowId());
++    final label = itkjPeerLabel(id);
++    final replace = await gFFI.dialogManager.show<bool>((setState, close, context) {
++      submit() => close(true);
++      return CustomAlertDialog(
++        title: Text('New session to $label'),
++        content: Text(
++            'A launch link asks for a new session to $label, whose session is '
++            'open in this tab. Close this session and open the new one?\n\n'
++            'Choose this only if you just started the session from IT-Kajigger.'),
++        actions: [
++          dialogButton('Keep this session',
++              onPressed: () => close(false), isOutline: true),
++          dialogButton('Open the new session', onPressed: submit),
++        ],
++        onSubmit: submit,
++        onCancel: () => close(false),
++      );
++    });
++    if (replace != true) return 'keep';
++    if (!_hasTab(id)) return 'replaced';
++    final last = tabController.length == 1;
++    tabController.closeBy(id);
++    // The closed page releases its session asynchronously; wait for it, and
++    // for this window to hide when that was its last tab, before the new
++    // session is opened.
++    for (var i = 0; i < 30 && Get.isRegistered<FFI>(tag: id); i++) {
++      await Future.delayed(const Duration(milliseconds: 100));
++    }
++    if (last) {
++      final controller = WindowController.fromWindowId(windowId());
++      for (var i = 0; i < 30 && !await controller.isHidden(); i++) {
++        await Future.delayed(const Duration(milliseconds: 100));
++      }
++    }
++    return 'replaced';
++  }
++
+   Future<bool> handleWindowCloseButton() async {
+     final connLength = tabController.length;
+     if (connLength == 1) {
+@@ -485,6 +534,8 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
+       tabController.clear();
+     } else if (call.method == kWindowActionRebuild) {
+       reloadCurrentWindow();
++    } else if (call.method == kWindowEventItkjLinkForOpenTab) {
++      return await _itkjLinkForOpenTab(call.arguments as String);
+     } else if (call.method == kWindowEventActiveSession) {
+       final jumpOk = tabController.jumpToByKey(call.arguments);
+       if (jumpOk) {
+diff --git a/flutter/lib/utils/multi_window_manager.dart b/flutter/lib/utils/multi_window_manager.dart
+index 09bcc1a58..600b7b6b7 100644
+--- a/flutter/lib/utils/multi_window_manager.dart
++++ b/flutter/lib/utils/multi_window_manager.dart
+@@ -231,6 +231,7 @@ class RustDeskMultiWindowManager {
+     bool? isRDP,
+     bool? isSharedPassword,
+     String? connToken,
++    bool fromLink = false,
+   }) async {
+     var params = {
+       "type": type.index,
+@@ -259,6 +260,33 @@ class RustDeskMultiWindowManager {
+     bool openInTabs = type != WindowType.RemoteDesktop ||
+         mainGetLocalBoolOptionSync(kOptionOpenNewConnInTabs);
+ 
++    // ITKJ Remote: each launch link is a new IT-Kajigger session, with its own
++    // password and token. When a tab for the same device is open, upstream
++    // only brought that tab forward, and the link was lost (an ended session
++    // whose dialog was still open kept every new link out). The tab's window
++    // now asks the technician whether to close that session and open the new
++    // one; a link from a web page cannot end a live session without that.
++    if (fromLink) {
++      for (final windowId in List<int>.of(windows)) {
++        dynamic res;
++        try {
++          res = await DesktopMultiWindow.invokeMethod(
++              windowId, kWindowEventItkjLinkForOpenTab, remoteId);
++        } catch (e) {
++          debugPrint('Failed to ask window $windowId about the link: $e');
++        }
++        if (res == 'keep') {
++          return MultiWindowCallResult(windowId, null);
++        }
++        if (res == 'replaced') {
++          // The window has closed the tab (and hidden itself if it was the
++          // last); let the window list catch up before opening the new one.
++          await Future.delayed(const Duration(milliseconds: 300));
++          break;
++        }
++      }
++    }
++
+     if (windows.length > 1 || !openInTabs) {
+       for (final windowId in windows) {
+         if (await DesktopMultiWindow.invokeMethod(
+@@ -278,6 +306,7 @@ class RustDeskMultiWindowManager {
+     bool? isSharedPassword,
+     String? switchUuid,
+     bool? forceRelay,
++    bool fromLink = false,
+   }) async {
+     return await newSession(
+       WindowType.RemoteDesktop,
+@@ -289,6 +318,7 @@ class RustDeskMultiWindowManager {
+       forceRelay: forceRelay,
+       switchUuid: switchUuid,
+       isSharedPassword: isSharedPassword,
++      fromLink: fromLink,
+     );
+   }
+ 

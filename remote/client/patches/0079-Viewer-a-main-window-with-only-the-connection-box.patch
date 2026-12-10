@@ -1,0 +1,201 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 08:41:41 -0500
+Subject: [PATCH 79/80] Viewer: a main window with only the connection box
+
+The viewer's main window had upstream's left pane, which only said
+that this is a customized edition that other devices cannot connect to,
+with a settings button, and below the connection box the Recent,
+Favorites, and Discovered device lists with their search, selection,
+and view buttons. Sessions open from IT-Kajigger's links, and a device
+can be reached only during a session started there, so none of that
+helps a technician; the Discovered list also searched their local
+network.
+
+The viewer's main window is now the connection box alone, centered.
+Settings stay in the title bar. The Connect button's menu keeps
+"Transfer file" and drops the camera, the terminal, and TCP tunneling,
+which IT-Kajigger's session tokens never grant, and "Request approval",
+since the device always asks for the session password. The box's help
+text no longer describes direct IP addresses, other servers, or a
+public server, which the viewer does not connect to.
+
+The UI tells the flavors apart by a new built-in option,
+`itkj-flavor`, so the generated bridge does not change. The host shows
+no main window.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ flutter/lib/common.dart                       |  5 ++
+ .../common/widgets/connection_page_title.dart |  9 ++-
+ .../lib/desktop/pages/connection_page.dart    | 60 +++++++++++++------
+ .../lib/desktop/pages/desktop_home_page.dart  |  6 ++
+ src/itkj.rs                                   |  8 +++
+ 5 files changed, 70 insertions(+), 18 deletions(-)
+
+diff --git a/flutter/lib/common.dart b/flutter/lib/common.dart
+index cf44fa632..841c492b6 100644
+--- a/flutter/lib/common.dart
++++ b/flutter/lib/common.dart
+@@ -3387,6 +3387,11 @@ Widget buildErrorBanner(BuildContext context,
+       ));
+ }
+ 
++/// ITKJ Remote: whether this is the viewer flavor, the technician's program
++/// that only opens sessions (`itkj::OPTION_FLAVOR`, set at build time).
++bool get isItkjViewer =>
++    bind.mainGetBuildinOption(key: 'itkj-flavor') == 'viewer';
++
+ /// ITKJ Remote: a session started from a launch link has the peer
+ /// "<id>@<rendezvous server>?key=<server key>". Tab and window titles show the
+ /// ID alone: the server and its key say nothing to the technician, and a title
+diff --git a/flutter/lib/common/widgets/connection_page_title.dart b/flutter/lib/common/widgets/connection_page_title.dart
+index ba03c2656..c702c0540 100644
+--- a/flutter/lib/common/widgets/connection_page_title.dart
++++ b/flutter/lib/common/widgets/connection_page_title.dart
+@@ -20,7 +20,14 @@ Widget getConnectionPageTitle(BuildContext context, bool isWeb) {
+           ).marginOnly(right: 4),
+           Tooltip(
+             waitDuration: Duration(milliseconds: 300),
+-            message: translate(isWeb ? "web_id_input_tip" : "id_input_tip"),
++            // ITKJ Remote: upstream's tip describes direct IP addresses,
++            // other servers, and its public server, none of which the
++            // viewer connects to.
++            message: !isWeb && isItkjViewer
++                ? 'Sessions open here from IT-Kajigger. To connect to a device '
++                    'again while a session you started there is still open, '
++                    'enter its ID.'
++                : translate(isWeb ? "web_id_input_tip" : "id_input_tip"),
+             child: Icon(
+               Icons.help_outline_outlined,
+               size: 16,
+diff --git a/flutter/lib/desktop/pages/connection_page.dart b/flutter/lib/desktop/pages/connection_page.dart
+index 13d8cb966..1836266ab 100644
+--- a/flutter/lib/desktop/pages/connection_page.dart
++++ b/flutter/lib/desktop/pages/connection_page.dart
+@@ -298,6 +298,19 @@ class _ConnectionPageState extends State<ConnectionPage>
+ 
+   @override
+   Widget build(BuildContext context) {
++    // ITKJ Remote: the viewer shows the connection box alone. Sessions open
++    // from IT-Kajigger's links; the box is for connecting again during one.
++    // No recent, favorite, or discovered devices: a device can be reached
++    // only during a session started from IT-Kajigger, so a list of devices
++    // offers nothing to connect to (and the discovered list searched the
++    // technician's local network).
++    if (isItkjViewer) {
++      return Center(
++        child: SingleChildScrollView(
++          child: _buildRemoteIDTextField(context),
++        ),
++      ).paddingSymmetric(horizontal: 12.0);
++    }
+     final isOutgoingOnly = bind.isOutgoingOnly();
+     return Column(
+       children: [
+@@ -590,22 +603,29 @@ class _ConnectionPageState extends State<ConnectionPage>
+                                       'Transfer file',
+                                       () => onConnect(isFileTransfer: true)
+                                     ),
+-                                    (
+-                                      'View camera',
+-                                      () => onConnect(isViewCamera: true)
+-                                    ),
+-                                    (
+-                                      '${translate('Terminal')} (beta)',
+-                                      () => onConnect(isTerminal: true)
+-                                    ),
+-                                    // `connect` routes this through the
+-                                    // desktop path only; the peer card gates
+-                                    // it the same way.
+-                                    if (isDesktop)
++                                    // ITKJ Remote: the viewer's sessions
++                                    // get no camera, terminal, or TCP
++                                    // tunnel: IT-Kajigger's session tokens
++                                    // never grant them.
++                                    if (!isItkjViewer) ...[
++                                      (
++                                        'View camera',
++                                        () => onConnect(isViewCamera: true)
++                                      ),
+                                       (
+-                                        'TCP tunneling',
+-                                        () => onConnect(isTcpTunneling: true)
++                                        '${translate('Terminal')} (beta)',
++                                        () => onConnect(isTerminal: true)
+                                       ),
++                                      // `connect` routes this through the
++                                      // desktop path only; the peer card
++                                      // gates it the same way.
++                                      if (isDesktop)
++                                        (
++                                          'TCP tunneling',
++                                          () =>
++                                              onConnect(isTcpTunneling: true)
++                                        ),
++                                    ],
+                                   ]
+                                       .map<MenuEntryBase<String>>(
+                                           (e) => MenuEntryButton<String>(
+@@ -620,9 +640,15 @@ class _ConnectionPageState extends State<ConnectionPage>
+                                                     kDesktopMenuPadding.left),
+                                             dismissOnClicked: true,
+                                           ))
+-                                      .followedBy([
+-                                        MenuEntryDivider<String>(),
+-                                        _requestApprovalMenu(context),
++                                      .followedBy(<MenuEntryBase<String>>[
++                                        // ITKJ Remote: the device always
++                                        // asks for the session password, so
++                                        // the viewer has no approval to
++                                        // request.
++                                        if (!isItkjViewer) ...[
++                                          MenuEntryDivider<String>(),
++                                          _requestApprovalMenu(context),
++                                        ],
+                                       ])
+                                       .map((e) => e.build(
+                                           context,
+diff --git a/flutter/lib/desktop/pages/desktop_home_page.dart b/flutter/lib/desktop/pages/desktop_home_page.dart
+index 37ff8b4ea..18f6b6286 100644
+--- a/flutter/lib/desktop/pages/desktop_home_page.dart
++++ b/flutter/lib/desktop/pages/desktop_home_page.dart
+@@ -58,6 +58,12 @@ class _DesktopHomePageState extends State<DesktopHomePage>
+   @override
+   Widget build(BuildContext context) {
+     super.build(context);
++    // ITKJ Remote: the viewer's window is the connection box alone. Its left
++    // pane only said that this computer takes no incoming connections, and
++    // settings stay one click away in the title bar.
++    if (isItkjViewer) {
++      return _buildBlock(child: buildRightPane(context));
++    }
+     final isIncomingOnly = bind.isIncomingOnly();
+     return _buildBlock(
+         child: Row(
+diff --git a/src/itkj.rs b/src/itkj.rs
+index 74f3c2905..d8c494aa7 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -66,6 +66,9 @@ pub const SOURCE_URL: &str = match option_env!("ITKJ_SOURCE_URL") {
+ };
+ /// Built-in option the About page reads `SOURCE_URL` from.
+ pub const OPTION_SOURCE_URL: &str = "itkj-source-url";
++/// Built-in option the Flutter UI reads the flavor from ("host" or "viewer"), so that what it
++/// shows can follow the flavor without a change to the generated bridge.
++pub const OPTION_FLAVOR: &str = "itkj-flavor";
+ 
+ /// The version of this ITKJ Remote build, set at compile time with the environment variable
+ /// `ITKJ_VERSION` (for example `1.5.3-itkj.2`: the upstream version the build is based on and
+@@ -365,6 +368,11 @@ pub fn apply_build_configuration() {
+     set(&config::BUILTIN_SETTINGS, keys::OPTION_HIDE_POWERED_BY_ME, "Y");
+     set(&config::BUILTIN_SETTINGS, keys::OPTION_HIDE_TRAY, "Y");
+     set(&config::BUILTIN_SETTINGS, OPTION_SOURCE_URL, SOURCE_URL);
++    set(
++        &config::BUILTIN_SETTINGS,
++        OPTION_FLAVOR,
++        if IS_VIEWER { "viewer" } else { "host" },
++    );
+     set(
+         &config::OVERWRITE_LOCAL_SETTINGS,
+         keys::OPTION_ENABLE_CHECK_UPDATE,

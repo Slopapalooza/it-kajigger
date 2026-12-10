@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 00:23:57 -0500
+Subject: [PATCH 16/20] Say that IT-Kajigger ended the session
+
+When the management server lists a connection in its heartbeat reply, the
+device closes it and the viewer showed upstream's text, "Closed manually
+by web console". The technician ended the session in IT-Kajigger, so say
+that: "The session was ended manually from IT-Kajigger." The word
+"manually" stays because client::check_if_retry uses it to decide not to
+reconnect.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/itkj.rs              | 4 ++++
+ src/server/connection.rs | 9 ++++++---
+ 2 files changed, 10 insertions(+), 3 deletions(-)
+
+diff --git a/src/itkj.rs b/src/itkj.rs
+index 13157b075..9f70f6d70 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -261,6 +261,10 @@ pub const ERR_NOT_VERIFIED: &str =
+ pub const ERR_NO_SERVER: &str = "No rendezvous server is configured";
+ pub const ERR_NO_PUBLIC_SERVER: &str = "No public server is available in this build";
+ 
++/// Shown in the viewer when a technician or the server ends the session from IT-Kajigger. The
++/// word "manually" matters: `client::check_if_retry` does not reconnect after a text with it.
++pub const CLOSED_BY_SERVER: &str = "The session was ended manually from IT-Kajigger.";
++
+ /// True for a refusal that a retry cannot cure.
+ pub fn is_final_error(text: &str) -> bool {
+     [
+diff --git a/src/server/connection.rs b/src/server/connection.rs
+index 3e25d08ad..7cebf83e8 100644
+--- a/src/server/connection.rs
++++ b/src/server/connection.rs
+@@ -1090,8 +1090,11 @@ impl Connection {
+                 }
+                 Ok(conns) = hbbs_rx.recv() => {
+                     if conns.contains(&id) {
+-                        conn.send_close_reason_no_retry("Closed manually by web console").await;
+-                        conn.on_close("web console", true).await;
++                        // ITKJ Remote: the management server is IT-Kajigger. The text keeps the
++                        // word "manually", which is what stops the viewer from reconnecting
++                        // (`client::check_if_retry`).
++                        conn.send_close_reason_no_retry(crate::itkj::CLOSED_BY_SERVER).await;
++                        conn.on_close("IT-Kajigger", true).await;
+                         break;
+                     }
+                 }
+@@ -1424,7 +1427,7 @@ impl Connection {
+                     Ok(conns) = hbbs_rx.recv() => {
+                         if conns.contains(&self.inner.id) {
+                             // todo: check reconnect
+-                            bail!("Closed manually by the web console");
++                            bail!(crate::itkj::CLOSED_BY_SERVER);
+                         }
+                     }
+                 }

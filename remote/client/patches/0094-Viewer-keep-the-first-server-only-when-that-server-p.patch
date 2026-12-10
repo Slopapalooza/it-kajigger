@@ -1,0 +1,130 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 13:27:31 -0500
+Subject: [PATCH 94/99] Viewer: keep the first server only when that server
+ proves its key
+
+Patch 0071 keeps a server the technician confirmed only once a
+rendezvous server completes the signed key exchange under the confirmed
+key. It checked the key alone. Every link carries the real key, so a
+second link naming another server with that key, which the technician
+confirmed while the first session was still connecting, replaced the
+pending server; the real server then proved the key, and the viewer was
+set up for the other server from then on (every later link refused
+until --forget-server, or, if that server forwarded to the real one,
+all rendezvous traffic through it).
+
+The first server is now kept only when the server that completed the
+exchange is the confirmed one, with the confirmed key. The check moved
+from the key exchange itself to the viewer's two rendezvous paths,
+which know the server. The host never pins a server and is unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/client.rs |  7 ++++++-
+ src/common.rs |  1 -
+ src/itkj.rs   | 29 +++++++++++++++++++++++------
+ 3 files changed, 29 insertions(+), 8 deletions(-)
+
+diff --git a/src/client.rs b/src/client.rs
+index a4e7b5b7f..8c915febc 100644
+--- a/src/client.rs
++++ b/src/client.rs
+@@ -910,7 +910,10 @@ impl Client {
+             // socket since the failed exchange may have consumed a message on this one. Degrade
+             // to no WebRTC, never to WebRTC signalling in the clear.
+             match secure_tcp_required(&mut socket, &key).await {
+-                Ok(()) => exchanged = true,
++                Ok(()) => {
++                    crate::itkj::rendezvous_key_verified(&rendezvous_server, &key);
++                    exchanged = true
++                }
+                 Err(err) => {
+                     log::warn!(
+                         "WebRTC signalling to {} cannot be encrypted, punching without WebRTC: {}",
+@@ -932,6 +935,7 @@ impl Client {
+             secure_tcp_required(&mut socket, &key)
+                 .await
+                 .map_err(|e| anyhow!("{} ({})", crate::itkj::rendezvous_exchange_refusal(&e), e))?;
++            crate::itkj::rendezvous_key_verified(&rendezvous_server, &key);
+             exchanged = true;
+         }
+         if !exchanged && legacy_secure {
+@@ -1871,6 +1875,7 @@ impl Client {
+                 secure_tcp_required(&mut socket, key)
+                     .await
+                     .map_err(|e| anyhow!("{} ({})", crate::itkj::rendezvous_exchange_refusal(&e), e))?;
++                crate::itkj::rendezvous_key_verified(rendezvous_server, key);
+             } else if !key.is_empty() && !switch_code.is_empty() {
+                 secure_tcp(&mut socket, key).await?;
+             }
+diff --git a/src/common.rs b/src/common.rs
+index f9116c973..7abfed490 100644
+--- a/src/common.rs
++++ b/src/common.rs
+@@ -2459,7 +2459,6 @@ pub async fn secure_tcp_required(conn: &mut Stream, key: &str) -> ResultType<()>
+         return Ok(());
+     }
+     if key_exchange(conn, key, true, true).await? {
+-        crate::itkj::rendezvous_key_verified(key);
+         Ok(())
+     } else {
+         bail!("the rendezvous server did not complete the key exchange");
+diff --git a/src/itkj.rs b/src/itkj.rs
+index 6b1a16f6c..a0bfccafa 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -1037,16 +1037,19 @@ lazy_static::lazy_static! {
+ // One first-server question at a time; each is decided again once the one before is answered.
+ static FIRST_SERVER_QUESTION: Mutex<()> = Mutex::new(());
+ 
+-/// Called when a rendezvous server completed the signed key exchange under `key`, so it holds
+-/// the key's secret half. Only then is a confirmed first server kept: a link that names the
+-/// right server with a wrong key (which the technician cannot tell apart in the question) can no
+-/// longer set the viewer up for a key nobody answers to, which refused every real link after.
+-pub fn rendezvous_key_verified(key: &str) {
++/// Called when the rendezvous server `server` completed the signed key exchange under `key`, so
++/// it holds the key's secret half. Only then is a confirmed first server kept: a link that names
++/// the right server with a wrong key (which the technician cannot tell apart in the question) can
++/// no longer set the viewer up for a key nobody answers to, which refused every real link after.
++/// The server that proved the key must be the confirmed one: every link carries the real key, so
++/// a second link naming another server with that key, confirmed while the first session was
++/// still connecting, would otherwise have been kept once the real server proved the key.
++pub fn rendezvous_key_verified(server: &str, key: &str) {
+     if !is_viewer() || pinned_server().is_some() {
+         return;
+     }
+     let mut pending = PENDING_PIN.lock().unwrap();
+-    if pending.as_ref().is_some_and(|(_, k)| k.as_str() == key.trim()) {
++    if pending_pin_proven(pending.as_ref(), server, key) {
+         if let Some((server, key)) = pending.take() {
+             hbb_common::log::info!(
+                 "ITKJ Remote Viewer is now set up for the rendezvous server {server}"
+@@ -1057,6 +1060,10 @@ pub fn rendezvous_key_verified(key: &str) {
+     }
+ }
+ 
++fn pending_pin_proven(pending: Option<&(String, String)>, server: &str, key: &str) -> bool {
++    pending.is_some_and(|(s, k)| *s == normalized_server(server) && k.as_str() == key.trim())
++}
++
+ /// Asks the technician whether the viewer may be set up for `server` and its `key`, the first
+ /// rendezvous server a link names. A native dialog, so it shows whatever state the window is in.
+ #[cfg(windows)]
+@@ -2287,6 +2294,16 @@ mod tests {
+         assert!(is_final_error(ERR_DEVICE_ASKED_2FA) && is_final_error(ERR_DEVICE_REFUSED_PASSWORD));
+     }
+ 
++    #[test]
++    fn only_the_confirmed_server_proving_its_key_keeps_the_pin() {
++        let pending = ("rmm.example.com:21116".to_owned(), "KEY".to_owned());
++        assert!(pending_pin_proven(Some(&pending), "RMM.example.com:21116", " KEY "));
++        assert!(pending_pin_proven(Some(&pending), "rmm.example.com", "KEY"));
++        assert!(!pending_pin_proven(Some(&pending), "evil.example:21116", "KEY"));
++        assert!(!pending_pin_proven(Some(&pending), "rmm.example.com:21116", "OTHER"));
++        assert!(!pending_pin_proven(None, "rmm.example.com:21116", "KEY"));
++    }
++
+     #[test]
+     fn a_refused_setting_is_logged_by_a_cleaned_key() {
+         assert_eq!(loggable_key("temporary-password"), "temporary-password");

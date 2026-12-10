@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 23:26:25 -0500
+Subject: [PATCH 68/76] Host: no LAN discovery listener
+
+LAN discovery is fixed off on the host, but that only stopped the
+answer: the SYSTEM server still bound UDP port 21119 on every address
+and parsed every datagram that reached it, from anyone on any network
+the device joined (the installer's firewall rule lets them in). The
+listener is no longer started on the host.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/rendezvous_mediator.rs | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/src/rendezvous_mediator.rs b/src/rendezvous_mediator.rs
+index a49b9ae19..0636d5328 100644
+--- a/src/rendezvous_mediator.rs
++++ b/src/rendezvous_mediator.rs
+@@ -332,8 +332,10 @@ impl RendezvousMediator {
+         });
+         #[cfg(target_os = "android")]
+         let start_lan_listening = true;
++        // ITKJ Remote: a managed device does not answer discovery broadcasts (the option is
++        // fixed off), so it does not listen for them either.
+         #[cfg(not(any(target_os = "android", target_os = "ios")))]
+-        let start_lan_listening = crate::platform::is_installed();
++        let start_lan_listening = crate::platform::is_installed() && !crate::itkj::is_host();
+         if start_lan_listening {
+             std::thread::spawn(move || {
+                 allow_err!(super::lan::start_listening());

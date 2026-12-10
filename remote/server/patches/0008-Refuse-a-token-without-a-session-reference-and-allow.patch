@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 21:29:11 -0500
+Subject: [PATCH 08/14] Refuse a token without a session reference, and allow
+ longer tokens
+
+- A token whose `sid` is empty or blank was accepted. The device reports
+  the connection to IT-Kajigger under that reference, so such a session
+  could never be matched or ended by its reports. IT-Kajigger issues no
+  such token and refuses one itself; hbbs now refuses it as malformed.
+- Tokens may be up to 2048 characters (was 1024). A fully spelled-out
+  `perm` and a 64-character name made of characters that IT-Kajigger's
+  JSON encoder writes as six-byte escapes (`<`, `>`, `&`, U+2028) come to
+  about 1,150, which was refused as malformed. The message bound keeps
+  the larger limit cheap.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/itkj.rs | 41 ++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 38 insertions(+), 3 deletions(-)
+
+diff --git a/src/itkj.rs b/src/itkj.rs
+index 584b63a..e14134f 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -53,7 +53,10 @@ const KEY_RESPONSE_MAX: usize = 4096;
+ 
+ /// A token may be this many seconds past its `exp` and still be accepted.
+ pub const CLOCK_SKEW_SECS: i64 = 30;
+-const MAX_TOKEN_LEN: usize = 1024;
++/// Room for a fully spelled-out `perm` and a 64-character name made only of characters that the
++/// IT-Kajigger server's JSON encoder writes as six-byte escapes (`<`, `>`, `&`, U+2028): about
++/// 1,150 characters. The message bound keeps this cheap either way.
++const MAX_TOKEN_LEN: usize = 2048;
+ const MAX_ID_LEN: usize = 32;
+ const MAX_NAME_CHARS: usize = 64;
+ /// Between the session reference and the technician's name in `conn_audit_ref`.
+@@ -297,8 +300,11 @@ pub fn verify_token(
+         return Err(Refusal::Expired);
+     }
+     match (normalize_id(&payload.id), normalize_id(requested_id)) {
+-        // A session reference never contains the separator; one that does is not ours.
+-        (Some(_), Some(_)) if payload.sid.contains(NAME_SEPARATOR) => Err(Refusal::Malformed),
++        // A session reference never contains the separator, and is never empty (the device
++        // reports the connection under it); one that does or is is not ours.
++        (Some(_), Some(_)) if payload.sid.contains(NAME_SEPARATOR) || payload.sid.trim().is_empty() => {
++            Err(Refusal::Malformed)
++        }
+         (Some(granted), Some(requested)) if granted == requested => Ok(Session {
+             sid: payload.sid,
+             id: granted,
+@@ -904,6 +910,35 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn a_token_without_a_session_reference_is_refused() {
++        let (pk, sk) = sign::gen_keypair();
++        for sid in ["", " ", "\t"] {
++            let payload = token_payload(sid, ID, NOW + 120, None);
++            assert_eq!(
++                verify_token(&sign_token(&payload, &sk), ID, &pk, NOW),
++                Err(Refusal::Malformed),
++                "{sid:?}"
++            );
++        }
++    }
++
++    #[test]
++    fn the_longest_token_the_server_issues_fits() {
++        // What IT-Kajigger's signRemoteToken writes for a 64-character name of characters that
++        // Go's json.Marshal writes as six-byte escapes: every permission spelled out, a UUID session.
++        let (pk, sk) = sign::gen_keypair();
++        let name = r"\u003c".repeat(MAX_NAME_CHARS);
++        let payload = format!(
++            r#"{{"v":1,"sid":"5b0c7c0e-1d2e-4f30-9a1b-2c3d4e5f6a7b","id":"{ID}","exp":{},"perm":{{"keyboard":true,"clipboard":false,"file_transfer":false,"audio":false,"terminal":false,"tunnel":false,"camera":false,"remote_printer":false,"restart":false,"recording":false,"block_input":false,"privacy_mode":false,"remote_modify":false}},"name":"{name}"}}"#,
++            NOW + 600
++        );
++        let token = sign_token(&payload, &sk);
++        assert!(token.len() > 1024 && token.len() <= MAX_TOKEN_LEN, "{}", token.len());
++        let session = verify_token(&token, ID, &pk, NOW).unwrap();
++        assert_eq!(session.name, "<".repeat(MAX_NAME_CHARS));
++    }
++
+     #[test]
+     fn other_token_versions_are_refused() {
+         let (pk, sk) = sign::gen_keypair();

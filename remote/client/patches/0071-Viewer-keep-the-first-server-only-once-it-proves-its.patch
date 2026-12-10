@@ -1,0 +1,146 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 23:29:20 -0500
+Subject: [PATCH 71/76] Viewer: keep the first server only once it proves its
+ key
+
+Patch 0044 asks the technician before the viewer is set up for the
+first rendezvous server a link names. The question named the server
+but not its key, and the answer was kept at once. A web page could
+send, before the technician's first session, a link naming their own
+IT-Kajigger server with a wrong key: the technician recognizes the
+server and says yes, and every real link is refused afterwards as
+"a different server key" until they run --forget-server. Two
+questions open at once could also overwrite each other's answer.
+
+The question now shows the key as well, one question is open at a
+time, and a confirmed server is kept only once that server completes
+the signed key exchange under that key, which only the holder of the
+key's secret half can. Until then the confirmation holds for the
+viewer process only, and a link naming another server or key is asked
+about again.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/common.rs |  1 +
+ src/itkj.rs   | 58 ++++++++++++++++++++++++++++++++++++++++++---------
+ 2 files changed, 49 insertions(+), 10 deletions(-)
+
+diff --git a/src/common.rs b/src/common.rs
+index 7e1706c4b..17d15aa8d 100644
+--- a/src/common.rs
++++ b/src/common.rs
+@@ -2458,6 +2458,7 @@ pub async fn secure_tcp_required(conn: &mut Stream, key: &str) -> ResultType<()>
+         return Ok(());
+     }
+     if key_exchange(conn, key, true, true).await? {
++        crate::itkj::rendezvous_key_verified(key);
+         Ok(())
+     } else {
+         bail!("the rendezvous server did not complete the key exchange");
+diff --git a/src/itkj.rs b/src/itkj.rs
+index 72a288c13..06aa9e729 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -655,6 +655,9 @@ pub fn check_viewer_target(id: &str, server: &str, key: &str) -> Result<(), Stri
+     if !is_viewer() {
+         return Ok(());
+     }
++    let _question = FIRST_SERVER_QUESTION
++        .lock()
++        .unwrap_or_else(|poisoned| poisoned.into_inner());
+     let pinned = pinned_server();
+     let pin = decide_viewer_target(
+         id,
+@@ -664,31 +667,65 @@ pub fn check_viewer_target(id: &str, server: &str, key: &str) -> Result<(), Stri
+         &rendezvous_server(),
+     )?;
+     if let Some((server, key)) = pin {
++        // Confirmed already, and not proven yet: not asked about twice. Another server or key
++        // is asked about again, and replaces it if confirmed.
++        if PENDING_PIN.lock().unwrap().as_ref() == Some(&(server.clone(), key.clone())) {
++            return Ok(());
++        }
+         // A link from any web page can start the viewer, so the first server is not taken on
+         // the link's word alone: the technician confirms it.
+-        if !confirm_first_server(&server) {
++        if !confirm_first_server(&server, &key) {
+             return Err(format!(
+                 "{ERR_SERVER_NOT_CONFIRMED} The link named {server}. Start the session again from your IT-Kajigger server."
+             ));
+         }
+-        hbb_common::log::info!("ITKJ Remote Viewer is now set up for the rendezvous server {server}");
+-        config::LocalConfig::set_option(OPTION_PINNED_RENDEZVOUS.to_owned(), server);
+-        config::LocalConfig::set_option(OPTION_PINNED_KEY.to_owned(), key);
++        hbb_common::log::info!(
++            "ITKJ Remote Viewer will be set up for the rendezvous server {server} once it proves its key"
++        );
++        *PENDING_PIN.lock().unwrap() = Some((server, key));
+     }
+     Ok(())
+ }
+ 
+-/// Asks the technician whether the viewer may be set up for `server`, the first rendezvous
+-/// server a link names. A native dialog, so it shows whatever state the window is in.
++lazy_static::lazy_static! {
++    // The first server and key the technician confirmed, until the server proves it holds the
++    // key (see `rendezvous_key_verified`).
++    static ref PENDING_PIN: Mutex<Option<(String, String)>> = Default::default();
++}
++// One first-server question at a time; each is decided again once the one before is answered.
++static FIRST_SERVER_QUESTION: Mutex<()> = Mutex::new(());
++
++/// Called when a rendezvous server completed the signed key exchange under `key`, so it holds
++/// the key's secret half. Only then is a confirmed first server kept: a link that names the
++/// right server with a wrong key (which the technician cannot tell apart in the question) can no
++/// longer set the viewer up for a key nobody answers to, which refused every real link after.
++pub fn rendezvous_key_verified(key: &str) {
++    if !is_viewer() || pinned_server().is_some() {
++        return;
++    }
++    let mut pending = PENDING_PIN.lock().unwrap();
++    if pending.as_ref().is_some_and(|(_, k)| k.as_str() == key.trim()) {
++        if let Some((server, key)) = pending.take() {
++            hbb_common::log::info!(
++                "ITKJ Remote Viewer is now set up for the rendezvous server {server}"
++            );
++            config::LocalConfig::set_option(OPTION_PINNED_RENDEZVOUS.to_owned(), server);
++            config::LocalConfig::set_option(OPTION_PINNED_KEY.to_owned(), key);
++        }
++    }
++}
++
++/// Asks the technician whether the viewer may be set up for `server` and its `key`, the first
++/// rendezvous server a link names. A native dialog, so it shows whatever state the window is in.
+ #[cfg(windows)]
+-fn confirm_first_server(server: &str) -> bool {
++fn confirm_first_server(server: &str, key: &str) -> bool {
+     use winapi::um::winuser::{
+         MessageBoxW, IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO,
+     };
+     let text = format!(
+         "ITKJ Remote Viewer is not set up for an IT-Kajigger server yet.\n\n\
+-         This link asks it to use the server {server}. From then on the viewer opens sessions \
+-         through that server only.\n\n\
++         This link asks it to use the server {server}, with the server key {key}. From then \
++         on the viewer opens sessions through that server only.\n\n\
+          Choose Yes only if you just started this session from your own IT-Kajigger server. \
+          If you did not, or you do not recognize the server, choose No."
+     );
+@@ -706,7 +743,7 @@ fn confirm_first_server(server: &str) -> bool {
+ }
+ 
+ #[cfg(not(windows))]
+-fn confirm_first_server(_server: &str) -> bool {
++fn confirm_first_server(_server: &str, _key: &str) -> bool {
+     false
+ }
+ 
+@@ -717,6 +754,7 @@ pub fn forget_server() -> &'static str {
+     }
+     config::LocalConfig::set_option(OPTION_PINNED_RENDEZVOUS.to_owned(), String::new());
+     config::LocalConfig::set_option(OPTION_PINNED_KEY.to_owned(), String::new());
++    *PENDING_PIN.lock().unwrap() = None;
+     "The viewer is no longer set up for a server. The next session started from IT-Kajigger sets it again."
+ }
+ 

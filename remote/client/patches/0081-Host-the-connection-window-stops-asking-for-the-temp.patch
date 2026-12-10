@@ -1,0 +1,128 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 13:05:08 -0500
+Subject: [PATCH 81/99] Host: the connection window stops asking for the
+ temporary password
+
+The connection window runs as the device's signed-in user. Its status
+loop asked the server for the temporary password once a second, to show
+it the way upstream's main window does. The host has no temporary
+password (the verification method is fixed to the one-session
+password), and since patch 0061 the server refuses every password to
+that window, so each request was refused and logged: one warning a
+second for as long as a session was open, which buried the token-check
+lines in the module's log.
+
+On the host the status loop no longer asks for it. The refusal warning
+is now throttled to one line a minute with a count, and names a refused
+setting by its key (cut to safe characters) instead of an opaque
+variant number; a value is never logged. The viewer is unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/ipc.rs          | 23 ++++++++++++++++++++---
+ src/itkj.rs         | 25 +++++++++++++++++++++++++
+ src/ui_interface.rs |  8 +++++++-
+ 3 files changed, 52 insertions(+), 4 deletions(-)
+
+diff --git a/src/ipc.rs b/src/ipc.rs
+index cace253b7..85e4ff6a1 100644
+--- a/src/ipc.rs
++++ b/src/ipc.rs
+@@ -659,9 +659,14 @@ pub(crate) async fn start_with_listener(postfix: &str, mut incoming: Incoming) {
+                                         match host_request_for_unprivileged_peer(&data) {
+                                             UnprivilegedRequest::Allowed => {}
+                                             UnprivilegedRequest::Refused => {
+-                                                log::warn!(
+-                                                    "Refused an IPC request that needs SYSTEM or an administrator: {:?}",
+-                                                    std::mem::discriminant(&data)
++                                                // ITKJ Remote: throttled, so a process that repeats a
++                                                // refused request cannot fill the log and hide the
++                                                // token-check lines.
++                                                hbb_common::throttled_log!(
++                                                    std::time::Duration::from_secs(60),
++                                                    warn,
++                                                    "Refused an IPC request that needs SYSTEM or an administrator: {}",
++                                                    refused_request_name(&data)
+                                                 );
+                                                 refuse_unprivileged_request(&data, &mut stream).await;
+                                                 continue;
+@@ -917,6 +922,18 @@ fn host_request_for_unprivileged_peer(data: &Data) -> UnprivilegedRequest {
+     }
+ }
+ 
++/// ITKJ Remote: how a refused request is named in the log. A setting is named by its key (cut
++/// to letters, digits, `-` and `_`, since the caller chose it), never by its value; anything
++/// else by its kind only, which carries no data.
++#[cfg(windows)]
++fn refused_request_name(data: &Data) -> String {
++    match data {
++        Data::Config((name, _)) => format!("Config({})", crate::itkj::loggable_key(name)),
++        Data::Options(Some(_)) => "Options(set)".to_owned(),
++        _ => format!("{:?}", std::mem::discriminant(data)),
++    }
++}
++
+ /// Answers a refused request where the caller waits for an answer, so it does not hang.
+ #[cfg(windows)]
+ async fn refuse_unprivileged_request(data: &Data, stream: &mut Connection) {
+diff --git a/src/itkj.rs b/src/itkj.rs
+index d8c494aa7..e68ed1051 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -617,6 +617,23 @@ pub fn option_visible_to_unprivileged(key: &str) -> bool {
+             .any(|word| key.contains(word)))
+ }
+ 
++/// Whether the status loop of a window started as the signed-in user asks the server for the
++/// temporary password every second, as upstream's does to show it. Not on the host: its
++/// verification method is fixed to the one-session password, so there is no temporary password
++/// to show, and the server refuses that request to the connection window (which runs as the
++/// device's user) anyway. It used to log the refusal once a second while a session was open.
++pub fn status_loop_asks_temporary_password() -> bool {
++    !is_host()
++}
++
++/// A setting key a caller chose, cut for the log: letters, digits, `-` and `_`, at most 64.
++pub fn loggable_key(key: &str) -> String {
++    key.chars()
++        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
++        .take(64)
++        .collect()
++}
++
+ /// Whether the viewer takes a file list the device sends for job `id`. Lists without a job (a
+ /// folder the technician browses, `id` 0 or less) are checked elsewhere. For a job, only a
+ /// download (`is_download_job`) or a delete on the device (`remove_job_is_remote` true) is the
+@@ -1982,4 +1999,12 @@ mod tests {
+     fn ending_a_session_from_the_server_is_not_retried() {
+         assert!(CLOSED_BY_SERVER.to_lowercase().contains("manually"));
+     }
++
++    #[test]
++    fn a_refused_setting_is_logged_by_a_cleaned_key() {
++        assert_eq!(loggable_key("temporary-password"), "temporary-password");
++        assert_eq!(loggable_key("a\r\nWARN forged line"), "aWARNforgedline");
++        assert_eq!(loggable_key(&"k".repeat(500)).len(), 64);
++        assert_eq!(status_loop_asks_temporary_password(), !is_host());
++    }
+ }
+diff --git a/src/ui_interface.rs b/src/ui_interface.rs
+index 2046bb6ff..55e6112a8 100644
+--- a/src/ui_interface.rs
++++ b/src/ui_interface.rs
+@@ -1488,7 +1488,13 @@ async fn check_connect_status_(reconnect: bool, rx: mpsc::UnboundedReceiver<ipc:
+                         c.send(&ipc::Data::OnlineStatus(None)).await.ok();
+                         c.send(&ipc::Data::Options(None)).await.ok();
+                         c.send(&ipc::Data::Config(("id".to_owned(), None))).await.ok();
+-                        c.send(&ipc::Data::Config(("temporary-password".to_owned(), None))).await.ok();
++                        // ITKJ Remote: the host has no temporary password (the verification
++                        // method is fixed to the one-session password), and the server refuses
++                        // the connection window, which runs as the device's user, every
++                        // password (see `itkj::status_loop_asks_temporary_password`).
++                        if crate::itkj::status_loop_asks_temporary_password() {
++                            c.send(&ipc::Data::Config(("temporary-password".to_owned(), None))).await.ok();
++                        }
+                         #[cfg(feature = "flutter")]
+                         c.send(&ipc::Data::VideoConnCount(None)).await.ok();
+                         c.send(&ipc::Data::ControlPermissionsRemoteModify(None)).await.ok();

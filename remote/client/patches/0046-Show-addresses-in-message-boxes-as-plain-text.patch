@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 22:00:52 -0500
+Subject: [PATCH 46/54] Show addresses in message boxes as plain text
+
+A message box turned any http(s) address in its text into a link that
+opens the browser. Message boxes also show text from the other side of
+a session: a close reason, a login error, a message box the device
+sends. A compromised device could put "update your viewer at <link>"
+into the viewer's own dialog, where a working link looks trustworthy
+(paired with the first-server pin, "run --forget-server, then ..."). The
+message box's own link button is already limited to upstream's help
+address; the text is not.
+
+Addresses in message boxes now stay plain, selectable text. None of
+this build's own messages carries a link.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ flutter/lib/common.dart | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/flutter/lib/common.dart b/flutter/lib/common.dart
+index a673e8f2f..cf44fa632 100644
+--- a/flutter/lib/common.dart
++++ b/flutter/lib/common.dart
+@@ -1131,12 +1131,19 @@ class CustomAlertDialog extends StatelessWidget {
+   }
+ }
+ 
++// ITKJ Remote: see createDialogContent.
++const bool _kLinksInDialogs = false;
++
+ Widget createDialogContent(String text) {
+   final RegExp linkRegExp = RegExp(r'(https?://[^\s]+)');
+   bool hasLink = linkRegExp.hasMatch(text);
+ 
+   // Early return: no link, use default theme color
+-  if (!hasLink) {
++  // ITKJ Remote: an address in a message stays plain text. Message boxes also
++  // show text the other side of a session sent (a close reason, a login error,
++  // a message box from the device), and a link in the program's own dialog
++  // looks trustworthy. None of this build's own messages carries a link.
++  if (!hasLink || !_kLinksInDialogs) {
+     return SelectableText(text, style: const TextStyle(fontSize: 15));
+   }
+ 

@@ -1,0 +1,108 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 23:27:14 -0500
+Subject: [PATCH 69/76] Viewer: a device's message box opens no dialog of the
+ viewer's own
+
+The device sends message boxes with a kind of its choosing, and the
+viewer acts on the kind: besides plain boxes, some kinds open the
+viewer's own dialogs, which ask for the session password, a two-factor
+code, or a Windows user name and password for the device, and some
+reconnect the session. A compromised device could put such a prompt in
+front of the technician, in the viewer's own trusted window rather
+than on the remote screen, and receive what they type (an
+administrator's domain password, say).
+
+A message box from the device now keeps its kind only when that is a
+plain one (words from custom, nook, nocancel, hasclose, info, error);
+anything else is shown as a plain box with a close button. The kinds
+the host sends are all plain.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/client/io_loop.rs | 10 ++++++++--
+ src/itkj.rs           | 43 +++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 51 insertions(+), 2 deletions(-)
+
+diff --git a/src/client/io_loop.rs b/src/client/io_loop.rs
+index 9761e11c4..d338b1c12 100644
+--- a/src/client/io_loop.rs
++++ b/src/client/io_loop.rs
+@@ -2586,8 +2586,14 @@ impl<T: InvokeUiSession> Remote<T> {
+                         log::warn!("Message box ignore link {} for security", &link);
+                         link = "".to_string();
+                     }
+-                    self.handler
+-                        .msgbox(&msgbox.msgtype, &msgbox.title, &msgbox.text, &link);
++                    // ITKJ Remote: the device's message box is shown as one, not as a
++                    // password, login, or reconnect dialog of the viewer's own.
++                    self.handler.msgbox(
++                        crate::itkj::peer_message_box_type(&msgbox.msgtype),
++                        &msgbox.title,
++                        &msgbox.text,
++                        &link,
++                    );
+                 }
+                 Some(message::Union::VoiceCallRequest(request)) => {
+                     if request.is_connect {
+diff --git a/src/itkj.rs b/src/itkj.rs
+index 3d2964e6f..3312b593e 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -493,6 +493,23 @@ pub fn viewer_takes_file_list(id: i32, is_download_job: bool, remove_job_is_remo
+     id <= 0 || is_download_job || remove_job_is_remote == Some(true)
+ }
+ 
++/// The kind of dialog the viewer shows for a message box the device sends. The kind is a word
++/// list the UI acts on: besides plain boxes ("nook-nocancel-hasclose", "info", "error", ...),
++/// some kinds open the viewer's own dialogs, which ask for the session password, a two-factor
++/// code, or a Windows user name and password for the device, or which reconnect the session.
++/// A device that could choose those could put a trusted-looking credential prompt in front of
++/// the technician and collect what they type. Only plain kinds pass; anything else becomes a
++/// plain box with a close button.
++pub fn peer_message_box_type(msgtype: &str) -> &str {
++    const PLAIN: &str = "custom-nook-nocancel-hasclose";
++    let plain_words = ["custom", "nook", "nocancel", "hasclose", "info", "error"];
++    if !msgtype.is_empty() && msgtype.split('-').all(|word| plain_words.contains(&word)) {
++        msgtype
++    } else {
++        PLAIN
++    }
++}
++
+ /// Refusals shown to the technician. Each ends the attempt: `client::check_if_retry` never
+ /// retries them, because trying again cannot change the answer.
+ pub const ERR_LINK_WITHOUT_KEY: &str =
+@@ -1613,6 +1630,32 @@ mod tests {
+         assert!(!viewer_takes_file_list(7, false, None), "no such job");
+     }
+ 
++    #[test]
++    fn a_device_message_box_is_only_a_message_box() {
++        for plain in ["nook-nocancel-hasclose", "custom-nook-nocancel-hasclose", "info", "error", "custom-error"] {
++            assert_eq!(peer_message_box_type(plain), plain);
++        }
++        for dialog in [
++            "input-password",
++            "re-input-password",
++            "input-2fa",
++            "terminal-admin-login",
++            "terminal-admin-login-password",
++            "terminal-admin-login-request-approval",
++            "restarting",
++            "restarting-show",
++            "wait-remote-accept-nook",
++            "on-uac",
++            "wait-uac",
++            "elevation-error",
++            "session-login-password",
++            "",
++            "nook-input-password",
++        ] {
++            assert_eq!(peer_message_box_type(dialog), "custom-nook-nocancel-hasclose", "{dialog}");
++        }
++    }
++
+     #[test]
+     fn ending_a_session_from_the_server_is_not_retried() {
+         assert!(CLOSED_BY_SERVER.to_lowercase().contains("manually"));

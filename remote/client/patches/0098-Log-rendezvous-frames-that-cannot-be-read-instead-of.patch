@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 13:44:00 -0500
+Subject: [PATCH 98/99] Log rendezvous frames that cannot be read instead of
+ waiting silently
+
+Waiting for a rendezvous server's answer (the relay request, and the
+other short exchanges that use the same helper), a frame that failed to
+decrypt, a broken connection, and a message that could not be parsed
+all ended the wait exactly like no answer, with nothing in the log. An
+undecryptable answer would look like a lost one (lab finding 2, raised
+by the server fork's pass 3 review). They now end the wait as before
+and are logged. Both flavors.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/common.rs | 19 +++++++++++++++----
+ 1 file changed, 15 insertions(+), 4 deletions(-)
+
+diff --git a/src/common.rs b/src/common.rs
+index 7abfed490..d50716ef6 100644
+--- a/src/common.rs
++++ b/src/common.rs
+@@ -2243,17 +2243,28 @@ pub async fn get_next_nonkeyexchange_msg(
+ ) -> Option<RendezvousMessage> {
+     let timeout = timeout.unwrap_or(READ_TIMEOUT);
+     for _ in 0..2 {
+-        if let Some(Ok(bytes)) = conn.next_timeout(timeout).await {
+-            if let Ok(msg_in) = RendezvousMessage::parse_from_bytes(&bytes) {
+-                match &msg_in.union {
++        // ITKJ Remote: a frame that cannot be read (it fails to decrypt, or the connection
++        // breaks) and one that cannot be parsed still end the wait as upstream has it, but are
++        // logged: to the caller they look exactly like no answer.
++        match conn.next_timeout(timeout).await {
++            Some(Ok(bytes)) => match RendezvousMessage::parse_from_bytes(&bytes) {
++                Ok(msg_in) => match &msg_in.union {
+                     Some(rendezvous_message::Union::KeyExchange(_)) => {
+                         continue;
+                     }
+                     _ => {
+                         return Some(msg_in);
+                     }
+-                }
++                },
++                Err(err) => log::warn!(
++                    "Unreadable message of {} bytes from the rendezvous server: {err}",
++                    bytes.len()
++                ),
++            },
++            Some(Err(err)) => {
++                log::warn!("Failed to read from the rendezvous server: {err}");
+             }
++            None => {}
+         }
+         break;
+     }

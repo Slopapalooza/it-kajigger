@@ -1,0 +1,79 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 21:53:23 -0500
+Subject: [PATCH 42/54] Keep layout characters out of the technician's name
+
+The connection window and the Accept prompt show the technician's name
+from the session token. Patch 0017 dropped control characters only, so
+bidirectional overrides (a right-to-left override makes the rest of a
+name read backwards, or moves its end to the front), isolates,
+zero-width characters, and line separators reached the prompt. The
+name is now cleaned of those as well. When a session has no name, the
+viewer's own ID and name, which the host shows instead, follow the
+same rules.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/itkj.rs              | 23 ++++++++++++++++++++---
+ src/server/connection.rs |  5 +++++
+ 2 files changed, 25 insertions(+), 3 deletions(-)
+
+diff --git a/src/itkj.rs b/src/itkj.rs
+index 44826f299..63d973aee 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -565,11 +565,25 @@ pub fn split_audit_ref(value: &str) -> (&str, &str) {
+     }
+ }
+ 
+-/// A name fit to show to the device's user: one line, no control characters, at most 64
+-/// characters.
++/// Characters that change how the text around them is shown rather than adding to it: the
++/// bidirectional controls (an override can make a name read backwards or move text from the
++/// end to the front), zero-width characters, line and paragraph separators, and the like.
++fn is_layout_control(c: char) -> bool {
++    matches!(c,
++        '\u{00AD}' | '\u{061C}' | '\u{180E}'
++        | '\u{200B}'..='\u{200F}'
++        | '\u{2028}'..='\u{202E}'
++        | '\u{2060}'..='\u{206F}'
++        | '\u{FEFF}'
++        | '\u{FFF9}'..='\u{FFFB}'
++        | '\u{E0000}'..='\u{E007F}')
++}
++
++/// A name fit to show to the device's user: one line, no control or layout characters, at
++/// most 64 characters.
+ pub fn clean_controller_name(name: &str) -> String {
+     name.chars()
+-        .filter(|c| !c.is_control())
++        .filter(|c| !c.is_control() && !is_layout_control(*c))
+         .take(CONTROLLER_NAME_MAX_CHARS)
+         .collect::<String>()
+         .trim()
+@@ -611,6 +625,9 @@ mod tests {
+     #[test]
+     fn controller_name_is_one_short_line() {
+         assert_eq!(clean_controller_name("  Dana\r\nSmith\t "), "DanaSmith");
++        assert_eq!(clean_controller_name("Dana\u{202E}htimS\u{200B}\u{2028}x\u{FEFF}"), "DanahtimSx");
++        assert_eq!(clean_controller_name("D\u{2066}ana\u{2069} Sm\u{E0041}ith"), "Dana Smith");
++        assert_eq!(clean_controller_name("Zo\u{EB} \u{C5}ngstr\u{F6}m"), "Zo\u{EB} \u{C5}ngstr\u{F6}m");
+         assert_eq!(clean_controller_name(&"x".repeat(200)).chars().count(), 64);
+         assert_eq!(clean_controller_name(" \n "), "");
+     }
+diff --git a/src/server/connection.rs b/src/server/connection.rs
+index efbbcebf3..8ca49d79b 100644
+--- a/src/server/connection.rs
++++ b/src/server/connection.rs
+@@ -2535,6 +2535,11 @@ impl Connection {
+         // the session carries no name; it still goes into the audit report unchanged.
+         let (peer_id, name) = match self.controller_name() {
+             Some(technician) => (crate::itkj::CONTROLLER_ID_LABEL.to_owned(), technician),
++            // What the viewer says about itself, held to the same rules on the host.
++            None if crate::itkj::is_host() => (
++                crate::itkj::clean_controller_name(&peer_id),
++                crate::itkj::clean_controller_name(&name),
++            ),
+             None => (peer_id, name),
+         };
+         self.send_to_cm(ipc::Data::Login {

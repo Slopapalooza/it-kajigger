@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 23:23:41 -0500
+Subject: [PATCH 63/76] Host: no picture from the viewer in the connection
+ window
+
+The viewer sends the address of a picture for its user with the login,
+and the connection window loads it from wherever it points, in the
+signed-in user's session, and shows it next to the technician's name
+in the Accept prompt. Someone holding a session password could make
+the device fetch an address on its own network, or show a badge of
+their choosing beside the name. The host now passes the window no
+picture.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/itkj.rs              | 9 +++++++++
+ src/server/connection.rs | 7 ++++++-
+ 2 files changed, 15 insertions(+), 1 deletion(-)
+
+diff --git a/src/itkj.rs b/src/itkj.rs
+index a0e62951e..563c80cd7 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -709,6 +709,15 @@ pub fn shows_window_before_password() -> bool {
+     !is_host()
+ }
+ 
++/// Whether the device's connection window shows the picture the viewer names for its user. The
++/// viewer sends it as an address, which the window fetches in the signed-in user's session from
++/// wherever it points (an address on the device's own network included) and shows next to the
++/// technician's name, so it could be a "verified" badge of the sender's choosing. The host shows
++/// none; the viewer flavor takes no incoming connections.
++pub fn shows_viewer_avatar() -> bool {
++    !is_host()
++}
++
+ /// Shown in place of the viewer's ID in the device's connection window when the technician's
+ /// name comes from IT-Kajigger: "Dana Smith (IT-Kajigger)".
+ pub const CONTROLLER_ID_LABEL: &str = "IT-Kajigger";
+diff --git a/src/server/connection.rs b/src/server/connection.rs
+index 72f23e54d..ab68473aa 100644
+--- a/src/server/connection.rs
++++ b/src/server/connection.rs
+@@ -2578,7 +2578,12 @@ impl Connection {
+             port_forward: self.port_forward_address.clone(),
+             peer_id,
+             name,
+-            avatar: self.lr.avatar.clone(),
++            // ITKJ Remote: no picture from the viewer on the host (see `itkj::shows_viewer_avatar`).
++            avatar: if crate::itkj::shows_viewer_avatar() {
++                self.lr.avatar.clone()
++            } else {
++                String::new()
++            },
+             authorized,
+             keyboard: self.keyboard,
+             clipboard: self.clipboard,

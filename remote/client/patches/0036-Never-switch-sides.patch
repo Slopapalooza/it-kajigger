@@ -1,0 +1,96 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 21:48:44 -0500
+Subject: [PATCH 36/54] Never switch sides
+
+Upstream lets the controller ask the controlled side to switch sides:
+the device starts its own program with `--connect <controller's ID>
+--switch_uuid <uuid>`, and the controller then logs in to it without a
+password. On ITKJ Remote both halves are wrong:
+
+- The device's server process runs as SYSTEM in the user's session and
+  starts the program with its own token, so a technician in an
+  authorized session could put a full ITKJ Remote window running as
+  SYSTEM on the user's desktop, with the ID it connects to chosen by
+  the viewer. A window like that is a way out to SYSTEM (its dialogs),
+  which no session token grants.
+- A switch sides login is accepted without a password once a matching
+  uuid is known, and the main IPC hands out such uuids.
+
+The viewer takes no incoming connections, so switching sides could
+never work with ITKJ Remote, and the viewer's toolbar does not offer
+it. The device now ignores the request, refuses a switch sides login,
+and the main IPC no longer issues uuids for it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/ipc.rs               |  5 +++++
+ src/itkj.rs              |  9 +++++++++
+ src/server/connection.rs | 11 ++++++++++-
+ 3 files changed, 24 insertions(+), 1 deletion(-)
+
+diff --git a/src/ipc.rs b/src/ipc.rs
+index 809261c81..8485c1c78 100644
+--- a/src/ipc.rs
++++ b/src/ipc.rs
+@@ -1185,6 +1185,11 @@ async fn handle(data: Data, stream: &mut Connection) {
+         #[cfg(feature = "flutter")]
+         #[cfg(not(any(target_os = "android", target_os = "ios")))]
+         Data::SwitchSidesRequest(id) => {
++            // ITKJ Remote: see `itkj::allows_switching_sides`. No answer: the caller times out.
++            if !crate::itkj::allows_switching_sides() {
++                log::warn!("Ignored a request to switch sides over IPC");
++                return;
++            }
+             let uuid = uuid::Uuid::new_v4();
+             crate::server::insert_switch_sides_uuid(id, uuid.clone());
+             crate::hbbs_http::sync::register_switch_grant(uuid.to_string());
+diff --git a/src/itkj.rs b/src/itkj.rs
+index 8c7a09bc6..9a65970f5 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -501,6 +501,15 @@ pub fn click_needs_password(click_mode: bool, _password_set: bool) -> bool {
+     is_host() && click_mode
+ }
+ 
++/// Whether this side takes part in switching sides (the controlled side starts a connection back
++/// to the controller, which then controls it). The host never does: on request from the viewer it
++/// would start this program, as SYSTEM from the server process, with a full window on the
++/// user's desktop, and accept a login without a password from whoever answers. The viewer
++/// accepts no incoming connections, so it could not take part either.
++pub fn allows_switching_sides() -> bool {
++    false
++}
++
+ /// Whether a login that did not present the right password still opens the connection window
+ /// on the device. Upstream shows it ("... wants to connect"), with the name the connection
+ /// brings. On the host nobody reaches the device's user without the session password, so a
+diff --git a/src/server/connection.rs b/src/server/connection.rs
+index a74c68471..efbbcebf3 100644
+--- a/src/server/connection.rs
++++ b/src/server/connection.rs
+@@ -3343,6 +3343,12 @@ impl Connection {
+                 }
+             }
+         } else if let Some(message::Union::SwitchSidesResponse(_s)) = msg.union {
++            // ITKJ Remote: the host never switches sides (see `itkj::allows_switching_sides`).
++            if !crate::itkj::allows_switching_sides() {
++                log::warn!("Refused a switch sides response: this device does not switch sides");
++                self.send_login_error("Connection not allowed").await;
++                return false;
++            }
+             #[cfg(feature = "flutter")]
+             #[cfg(not(any(target_os = "android", target_os = "ios")))]
+             if let Some(lr) = _s.lr.clone().take() {
+@@ -4203,7 +4209,10 @@ impl Connection {
+                     #[cfg(feature = "flutter")]
+                     #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                     Some(misc::Union::SwitchSidesRequest(s)) => {
+-                        if let Ok(uuid) = uuid::Uuid::from_slice(&s.uuid.to_vec()[..]) {
++                        // ITKJ Remote: see `itkj::allows_switching_sides`.
++                        if !crate::itkj::allows_switching_sides() {
++                            log::warn!("Ignored a request to switch sides");
++                        } else if let Ok(uuid) = uuid::Uuid::from_slice(&s.uuid.to_vec()[..]) {
+                             if crate::server::insert_pending_switch_sides_uuid(
+                                 self.lr.my_id.clone(),
+                                 uuid.clone(),

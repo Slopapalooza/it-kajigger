@@ -1,0 +1,85 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 10:50:02 -0500
+Subject: [PATCH] Keep tunnels, the terminal, and the rest off unless a session
+ allows them
+
+The device falls back to its own option for any permission a session
+token does not set, and upstream treats an unset `enable-*` option as
+on. With the token naming only clipboard, file transfer, and audio,
+every session could open a TCP tunnel to any address the device can
+reach and use the terminal (as the signed-in user, or as SYSTEM).
+
+- The host defaults enable-terminal, enable-tunnel, enable-camera,
+  enable-remote-printer, enable-remote-restart, enable-record-session,
+  and enable-block-input to N. Defaults, not overrides: the agent writes
+  the same N for modules built before this, and an override would
+  refuse that write. A session token can still allow one of them.
+- access-mode is fixed to "custom". "full" would turn every permission
+  on locally whatever its own option says.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/itkj.rs | 35 +++++++++++++++++++++++++++++++++++
+ 1 file changed, 35 insertions(+)
+
+diff --git a/src/itkj.rs b/src/itkj.rs
+index 0cd608779..4c0b225dd 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -149,6 +149,21 @@ pub fn is_privacy_mode_available() -> bool {
+ 
+ pub const PRIVACY_MODE_UNAVAILABLE: &str = "Privacy mode is not available in this build";
+ 
++/// What a connection may use only when its IT-Kajigger session token allows it. The token
++/// already denies each of these per connection; on the device they default to off as well, so
++/// that a connection whose token says nothing about one never falls back to upstream's "on".
++/// Among them: a TCP tunnel reaches any address the device can reach, and the terminal runs as
++/// the signed-in user or as SYSTEM.
++pub const OFF_UNLESS_GRANTED: [&str; 7] = [
++    keys::OPTION_ENABLE_TERMINAL,
++    keys::OPTION_ENABLE_TUNNEL,
++    keys::OPTION_ENABLE_CAMERA,
++    keys::OPTION_ENABLE_REMOTE_PRINTER,
++    keys::OPTION_ENABLE_REMOTE_RESTART,
++    keys::OPTION_ENABLE_RECORD_SESSION,
++    keys::OPTION_ENABLE_BLOCK_INPUT,
++];
++
+ fn set(map: &RwLock<HashMap<String, String>>, key: &str, value: &str) {
+     map.write()
+         .unwrap()
+@@ -221,6 +236,14 @@ pub fn apply_build_configuration() {
+         keys::OPTION_VERIFICATION_METHOD,
+         "use-permanent-password",
+     );
++    // DEFAULT rather than OVERWRITE: the agent writes the same N, for modules built before
++    // these defaults, and an OVERWRITE key would refuse that write.
++    for key in OFF_UNLESS_GRANTED {
++        set(&config::DEFAULT_SETTINGS, key, "N");
++    }
++    // `access-mode` "full" turns every permission on locally whatever its own option says.
++    // Fixed to "custom", so the options above decide.
++    set(&config::OVERWRITE_SETTINGS, keys::OPTION_ACCESS_MODE, "custom");
+ }
+ 
+ /// The rendezvous servers this installation is configured with. Upstream falls back to its
+@@ -507,6 +530,18 @@ mod tests {
+         assert_eq!(decide_viewer_target("123456789", "rmm.example.com", "", None), Ok(None));
+     }
+ 
++    #[test]
++    fn tunnels_and_the_terminal_are_off_unless_granted() {
++        for key in [keys::OPTION_ENABLE_TUNNEL, keys::OPTION_ENABLE_TERMINAL] {
++            assert!(OFF_UNLESS_GRANTED.contains(&key), "{key}");
++        }
++        for key in OFF_UNLESS_GRANTED {
++            // An `enable-` option is on unless it says N.
++            assert!(!config::option2bool(key, "N"), "{key}");
++            assert!(config::option2bool(key, ""), "{key}");
++        }
++    }
++
+     #[test]
+     fn ending_a_session_from_the_server_is_not_retried() {
+         assert!(CLOSED_BY_SERVER.to_lowercase().contains("manually"));

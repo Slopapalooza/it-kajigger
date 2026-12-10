@@ -1,0 +1,61 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 19:38:57 -0500
+Subject: [PATCH 04/15] Never check for or install upstream updates
+
+The auto-updater is no longer started in the --server process, and
+do_check_software_update(), the one function every update path goes
+through (UI notice, manual check, auto-update), no longer contacts
+https://api.rustdesk.com/version/latest. With no update URL recorded, a
+manual check finds nothing and no upstream RustDesk release can be
+downloaded over ITKJ Remote. Updates are the RMM agent's job.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/common.rs              | 12 +++++++++++-
+ src/rendezvous_mediator.rs |  6 ++----
+ 2 files changed, 13 insertions(+), 5 deletions(-)
+
+diff --git a/src/common.rs b/src/common.rs
+index 5f16881da..57199215f 100644
+--- a/src/common.rs
++++ b/src/common.rs
+@@ -1188,10 +1188,20 @@ fn process_software_update_check_response(bytes: Bytes) -> ResultType<()> {
+     Ok(())
+ }
+ 
++/// ITKJ Remote: never asks upstream's update service. Every update path (the notice in the
++/// UI, the manual check, the auto-updater) goes through this function, and with no update URL
++/// recorded none of them has anything to download or install.
++pub fn do_check_software_update() -> hbb_common::ResultType<()> {
++    clear_software_update_url();
++    Ok(())
++}
++
++// Upstream's check, kept unused so later upstream changes still merge cleanly.
+ // No need to check `danger_accept_invalid_cert` for now.
+ // Because the url is always `https://api.rustdesk.com/version/latest`.
++#[allow(dead_code)]
+ #[tokio::main(flavor = "current_thread")]
+-pub async fn do_check_software_update() -> hbb_common::ResultType<()> {
++async fn do_check_software_update_upstream() -> hbb_common::ResultType<()> {
+     let (request, url) =
+         hbb_common::version_check_request(hbb_common::VER_TYPE_RUSTDESK_CLIENT.to_string());
+     let proxy_conf = Config::get_socks();
+diff --git a/src/rendezvous_mediator.rs b/src/rendezvous_mediator.rs
+index 4b4019def..c9663088c 100644
+--- a/src/rendezvous_mediator.rs
++++ b/src/rendezvous_mediator.rs
+@@ -319,10 +319,8 @@ impl RendezvousMediator {
+             }
+         }
+         crate::hbbs_http::sync::start();
+-        #[cfg(target_os = "windows")]
+-        if crate::platform::is_installed() && crate::is_server() {
+-            crate::updater::start_auto_update();
+-        }
++        // ITKJ Remote: upstream starts its auto-updater here. It is never started: the RMM
++        // agent installs and updates this program.
+         check_zombie();
+         let server = new_server();
+         if config::option2bool("stop-service", &Config::get_option("stop-service")) {

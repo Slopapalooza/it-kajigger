@@ -1,0 +1,41 @@
+{
+  "public_key": "6kpsY+KcUgq+9VB7Ey7F+ZVHdq6+vnuSQh7qaRRG0iw=",
+  "broker_version": "0.1.26",
+  "proto": 2,
+  "os": { "build": "10.0.26200.7840", "product_type": "workstation", "arch": "x86_64" },
+  "capabilities": {
+    "v": 2,
+    "matrix_rev": "2026.12.1",
+    "os": { "build": "10.0.26200.7840", "feature_release": "25H2", "product_type": "workstation", "arch": "x86_64" },
+    "security": {
+      "admin_protection": false,
+      "uac": { "enabled": true, "user_prompt": "credential", "secure_desktop": true, "enumerate_admins": false },
+      "app_control": "off",
+      "applocker": "off",
+      "credential_guard": false,
+      "lsa_protection": null,
+      "hvci": true,
+      "join": "workgroup",
+      "credential_providers": { "third_party": 0, "filters": 0 },
+      "logon_rights": { "temp_account_interactive": "allowed", "smartcard_required": false }
+    },
+    "providers": {
+      "scan": { "engine": "defender", "on_demand": true },
+      "enforcement": { "profile": "baseline", "rev": 1, "strict": false }
+    },
+    "routes": {
+      "fixed_task": { "state": "certified", "adapter_rev": 1, "reason": null, "identity": "broker_task", "observation": null, "continuation": null, "auto_rules": null },
+      "managed_launch": { "state": "certified", "adapter_rev": 1, "reason": null, "identity": "temp_account", "observation": null, "continuation": null, "auto_rules": null },
+      "native_uac": { "state": "certified", "adapter_rev": 1, "reason": null, "identity": "temp_account", "observation": "name_publisher", "continuation": "user_yes", "auto_rules": "off" },
+      "technician_login": { "state": "certified", "adapter_rev": 1, "reason": null, "identity": "temp_login", "observation": null, "continuation": null, "auto_rules": null }
+    },
+    "surfaces": [
+      { "surface": "context_menu", "route": "managed_launch", "detected": "explicit", "evidence": "file", "exact_binding": true, "broker_launch": true, "native_continuation": false, "execution_prevention": false, "closure_verified": true, "alternative": null },
+      { "surface": "manifest_elevation", "route": "native_uac", "detected": "prompt_only", "evidence": "observed", "exact_binding": false, "broker_launch": false, "native_continuation": true, "execution_prevention": false, "closure_verified": true, "alternative": "managed_launch" },
+      { "surface": "packaged_app", "route": null, "detected": "no", "evidence": "none", "exact_binding": false, "broker_launch": false, "native_continuation": false, "execution_prevention": false, "closure_verified": false, "alternative": "technician" }
+    ],
+    "is_vm": false,
+    "offline": true
+  },
+  "pins": { "policy_key_id": "0123456789abcdef", "grant_key_id": "fedcba9876543210" }
+}

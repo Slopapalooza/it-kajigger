@@ -1,0 +1,7 @@
+{
+  "attempt_id": "c3f1a9d2-4b6e-4f8a-9d21-7e5c0b3a8f44",
+  "local_id": "5b0e8c2a-7d1f-4c55-9a43-0f3b8a2d6e11",
+  "state": "stale",
+  "reason_code": "approval_expired",
+  "message": "The approval expired before the program was started. Ask again."
+}

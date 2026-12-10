@@ -1,0 +1,72 @@
+# IT-Kajigger with PostgreSQL. Copy .env.example to .env, fill it in, then: docker compose up -d
+# For HTTPS, either let IT-Kajigger get its own certificate (publish the HTTPS port below, then Administration >
+# HTTPS; docs/https.md), or put a TLS-terminating reverse proxy (Caddy, nginx, Traefik) in front and set
+# KAJIGGER_PUBLIC_URL to the https URL agents and technicians use. A proxy must allow WebSocket upgrades on
+# /agent/v1/ws.
+# To build the server from source instead of using the release image, add docker-compose.build.yml (see there).
+name: it-kajigger
+services:
+  kajigger:
+    # The release image, pinned by digest (.env). The updater changes this line when it installs an update.
+    image: ${KAJIGGER_IMAGE:-it-kajigger:local}
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      KAJIGGER_DATABASE_URL: postgres://kajigger:${POSTGRES_PASSWORD}@postgres:5432/kajigger?sslmode=disable
+      KAJIGGER_MASTER_KEY: ${KAJIGGER_MASTER_KEY}
+      KAJIGGER_PUBLIC_URL: ${KAJIGGER_PUBLIC_URL}
+      KAJIGGER_SNMP_LISTEN: ${KAJIGGER_SNMP_LISTEN:-}
+      KAJIGGER_TRUSTED_PROXIES: ${KAJIGGER_TRUSTED_PROXIES:-}
+      KAJIGGER_UPDATE_DIR: /update
+      # The host ports below, so Administration > HTTPS can check and link to them.
+      KAJIGGER_PUBLISHED_HTTP_PORT: ${KAJIGGER_PORT:-8080}
+      KAJIGGER_PUBLISHED_HTTPS_PORT: ${KAJIGGER_HTTPS_PORT:-}
+    ports:
+      - "${KAJIGGER_PORT:-8080}:8080"
+      # HTTPS handled by IT-Kajigger itself (docs/https.md). Leave it commented out when a reverse proxy on this host
+      # already uses the port. Let's Encrypt's web check also needs KAJIGGER_PORT=80.
+      # - "${KAJIGGER_HTTPS_PORT:-443}:8443"
+      # SNMP traps for backup monitoring (with KAJIGGER_SNMP_LISTEN=:1162):
+      # - "162:1162/udp"
+    volumes:
+      - data:/data
+      - update:/update
+
+  # One-click server updates from Administration > Updates (docs/self-update.md). This is the only container with
+  # the Docker socket, which amounts to root on this host: it publishes no ports, talks to the server only through
+  # the update volume, and installs only releases whose signature it checks itself. Leave "updater" out of
+  # COMPOSE_PROFILES in .env to run without it and update by hand.
+  updater:
+    image: ${KAJIGGER_UPDATER_IMAGE:-it-kajigger-updater:local}
+    profiles: ["updater"]
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - ${DOCKER_SOCKET:-/var/run/docker.sock}:/var/run/docker.sock
+      # This folder (.env, this file, and backups/). The updater sets KAJIGGER_HOST_DIR when it runs Compose.
+      - ${KAJIGGER_HOST_DIR:-.}:/deploy
+      - data:/data
+      - update:/update
+
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: kajigger
+      POSTGRES_DB: kajigger
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U kajigger"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+volumes:
+  data:
+  pgdata:
+  update:

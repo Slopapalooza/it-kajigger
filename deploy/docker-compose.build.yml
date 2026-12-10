@@ -1,0 +1,10 @@
+# Build the server from source instead of running the release image:
+#   docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
+# A source build is version "dev" and is not updated from Administration > Updates: update it by pulling the
+# source and running the same command again (take a backup first; docs/self-update.md).
+services:
+  kajigger:
+    image: it-kajigger:local
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile

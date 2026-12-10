@@ -1,0 +1,173 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 13:09:59 -0500
+Subject: [PATCH 86/99] Viewer: a session's reconnects send the token it
+ started with
+
+A launch link hands its rendezvous token to the viewer, which keeps one
+token per device ID and replaces it with every link for that ID, before
+anything is checked (the viewer cannot verify tokens). Patch 0073 made a
+session keep the permissions of the token it started with, but every
+attempt still sent whichever token came last. So a second link for a
+device whose session was open, from IT-Kajigger or from any web page,
+decided what the open session's reconnects sent: they went out under
+the other IT-Kajigger session's token (with this session's password, so
+the device refused them), or failed under a made-up one.
+
+Each viewer session now sends the token it was set up with on every
+attempt, reconnects included. A new link opens a new session, which is
+set up with the link's token. The host is unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/client.rs | 36 ++++++++++++++++++++--------------
+ src/itkj.rs   | 54 +++++++++++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 75 insertions(+), 15 deletions(-)
+
+diff --git a/src/client.rs b/src/client.rs
+index 776acab6f..db4e3181c 100644
+--- a/src/client.rs
++++ b/src/client.rs
+@@ -390,6 +390,17 @@ impl Client {
+         debug_assert!(peer == interface.get_id());
+         interface.update_direct(None);
+         interface.update_received(false);
++        // ITKJ Remote: on the viewer, every attempt of a session (its reconnects included)
++        // sends the rendezvous token the session was set up with, not whichever link for the
++        // same device came last (see `itkj::session_rendezvous_token`).
++        let session_token;
++        let token = if crate::itkj::is_viewer() {
++            let session_id = interface.get_lch().read().unwrap().session_id;
++            session_token = crate::itkj::session_rendezvous_token(session_id, peer);
++            session_token.as_str()
++        } else {
++            token
++        };
+         match Self::_start(peer, key, token, conn_type, interface.clone()).await {
+             Err(err) => {
+                 let err_str = err.to_string();
+@@ -474,7 +485,10 @@ impl Client {
+ 
+         let other_server = interface.get_lch().read().unwrap().other_server.clone();
+         let (peer, other_server, key, token) = if let Some((a, b, c)) = other_server.as_ref() {
+-            (a.as_ref(), b.as_ref(), c.as_ref(), "")
++            // ITKJ Remote: on the viewer `token` is the session's rendezvous token (see
++            // `start`), which belongs to exactly this server; upstream's token here is an
++            // account token for its own server, so it drops it.
++            (a.as_ref(), b.as_ref(), c.as_ref(), crate::itkj::token_for_other_server(token))
+         } else {
+             (peer, "", key, token)
+         };
+@@ -882,11 +896,7 @@ impl Client {
+         let legacy_secure = !key.is_empty() && (!token.is_empty() || !switch_code.is_empty());
+         // ITKJ Remote: the token this attempt sends, read once, so the exchange it requires
+         // below and the request that carries it go by the same token.
+-        let rendezvous_token = if token.is_empty() {
+-            crate::itkj::rendezvous_token(&peer)
+-        } else {
+-            token.clone()
+-        };
++        let rendezvous_token = crate::itkj::attempt_token(&token, &peer);
+         let carries_offer = webrtc_offerer.as_ref().and_then(|g| g.stream()).is_some();
+         // Counted from before the key exchange, so the exchange spends the UDP NAT test's own
+         // wait rather than replacing it: the test runs beside both.
+@@ -990,10 +1000,10 @@ impl Client {
+         } else {
+             transports.join("+")
+         };
+-        // ITKJ Remote: the per-launch token goes into the request only. The `token` parameter
+-        // stays empty, so `legacy_secure` above stays false and the viewer does not wait for a
+-        // key exchange that the open-source rendezvous server never starts. `peer` is the bare
+-        // device ID here, also for "<id>@<server>" peers.
++        // ITKJ Remote: the per-launch token goes into the request. On the viewer the `token`
++        // parameter is that same token (the session's, see `start`), so whenever it is set the
++        // required exchange above has already encrypted this socket and `legacy_secure` adds no
++        // second exchange. `peer` is the bare device ID here, also for "<id>@<server>" peers.
+         msg_out.set_punch_hole_request(PunchHoleRequest {
+             id: peer.to_owned(),
+             token: rendezvous_token,
+@@ -1856,11 +1866,7 @@ impl Client {
+ 
+             // ITKJ Remote: as for the punch hole request, a token goes out encrypted only,
+             // whichever token it is, read once for this attempt.
+-            let request_token = if token.is_empty() {
+-                crate::itkj::rendezvous_token(peer)
+-            } else {
+-                token.to_owned()
+-            };
++            let request_token = crate::itkj::attempt_token(token, peer);
+             if !request_token.is_empty() {
+                 secure_tcp_required(&mut socket, key)
+                     .await
+diff --git a/src/itkj.rs b/src/itkj.rs
+index 55fd8dc8a..378d8f66e 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -588,6 +588,39 @@ fn session_token(session_id: u64, peer: &str) -> String {
+         .clone()
+ }
+ 
++/// The rendezvous token the viewer's session `session_id` with `peer` sends, for every attempt
++/// it makes: the one it was set up with. Each link stores its token for the device ID before
++/// anything else happens, and the viewer cannot verify tokens, so a link for a device whose
++/// session is open (another IT-Kajigger session, or a link from any web page) used to change
++/// what that session's reconnects sent: a reconnect then went out under the other session's
++/// token, or failed under a made-up one. A new link now opens a new session (see the Flutter
++/// side), which is set up with the link's token.
++pub fn session_rendezvous_token(session_id: u64, peer: &str) -> String {
++    session_token(session_id, peer)
++}
++
++/// The `token` argument of a session start through `<id>@<server>`: kept on the viewer, where it
++/// is the session's own rendezvous token, dropped elsewhere, as upstream does.
++pub fn token_for_other_server(token: &str) -> &str {
++    if is_viewer() {
++        token
++    } else {
++        ""
++    }
++}
++
++/// The token one connection attempt to `peer` sends to the rendezvous server. On the viewer,
++/// exactly the session's token `token` (empty for a session that has none): never the token the
++/// last link stored for the device, which a link from anywhere can set. Elsewhere, `token` or,
++/// when empty, the stored one.
++pub fn attempt_token(token: &str, peer: &str) -> String {
++    if !token.is_empty() || is_viewer() {
++        token.to_owned()
++    } else {
++        rendezvous_token(bare_peer_id(peer))
++    }
++}
++
+ /// What a session's token says about `permission`: allowed only when it says so. A session
+ /// without a token goes by the device's word, as upstream does; one with a token the viewer
+ /// cannot read, or that does not name the permission, gets nothing.
+@@ -2116,6 +2149,27 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn a_session_keeps_sending_the_rendezvous_token_it_started_with() {
++        let key = format!("{RENDEZVOUS_TOKEN_KEY_PREFIX}771234567");
++        let peer = "771234567@rmm.example.com:21116?key=KEY";
++        assert!(set_rendezvous_token_from_env_call(&key, Some("first")));
++        let (live, next) = (0x7a11_0001u64, 0x7a11_0002u64);
++        assert_eq!(session_rendezvous_token(live, peer), "first");
++        // A second link for the same device replaces the stored token...
++        assert!(set_rendezvous_token_from_env_call(&key, Some("second")));
++        // ...but the open session's reconnects keep the token it was set up with,
++        assert_eq!(session_rendezvous_token(live, peer), "first");
++        // and the session the link opens gets the link's.
++        assert_eq!(session_rendezvous_token(next, peer), "second");
++        // What an attempt sends: on the viewer, the session's token through its own server and
++        // never the stored one, also when the session has none.
++        let latched = session_rendezvous_token(live, peer);
++        assert_eq!(attempt_token(token_for_other_server(&latched), peer), if is_viewer() { "first" } else { "second" });
++        assert_eq!(attempt_token("", peer), if is_viewer() { "" } else { "second" });
++        assert!(set_rendezvous_token_from_env_call(&key, None));
++    }
++
+     #[test]
+     fn a_refused_setting_is_logged_by_a_cleaned_key() {
+         assert_eq!(loggable_key("temporary-password"), "temporary-password");

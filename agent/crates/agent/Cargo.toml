@@ -1,0 +1,81 @@
+[package]
+name = "kajigger-agent"
+description = "IT-Kajigger endpoint agent (service and command line)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+build = "build.rs"
+
+# The installed program is itkj-agent.exe ("ITKJ Endpoint Agent").
+[[bin]]
+name = "itkj-agent"
+path = "src/main.rs"
+
+[dependencies]
+kajigger-common.workspace = true
+# The JIT admin module's pipe names and agent pipe frames (docs/jit-admin.md section 3.3).
+kajigger-jit-common = { path = "../jit-common" }
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+time.workspace = true
+log.workspace = true
+anyhow.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "fs", "io-util", "net", "signal"] }
+futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-manual-roots", "json", "multipart", "stream"] }
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-native-certs = "0.8"
+webpki-roots = "1"
+clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
+sysinfo = { version = "0.37", default-features = false, features = ["system", "disk", "network", "user"] }
+sha2 = "0.10"
+base64 = "0.22"
+# Software icons (inventory/software.rs); the tray already uses it.
+png = "0.17"
+fastrand = "2"
+# Ed25519 for the signed publisher list (section 10); already in the tree through rustls.
+ring = "0.17"
+
+[target.'cfg(windows)'.dependencies]
+windows-service = "0.8"
+winreg = "0.55"
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_Security_Cryptography",
+  "Win32_Security_Cryptography_Catalog",
+  "Win32_Security_Cryptography_Sip",
+  "Win32_Security_WinTrust",
+  "Win32_System_Threading",
+  "Win32_System_JobObjects",
+  "Win32_System_RemoteDesktop",
+  "Win32_System_Environment",
+  "Win32_System_Pipes",
+  "Win32_System_IO",
+  "Win32_System_Memory",
+  "Win32_System_SystemInformation",
+  "Win32_System_Console",
+  "Win32_System_Diagnostics_Debug",
+  "Win32_System_Time",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Services",
+  "Win32_System_EventLog",
+  "Win32_Graphics_Gdi",
+  "Win32_Graphics_Printing",
+  "Win32_UI_WindowsAndMessaging",
+  "Win32_System_Registry",
+  "Win32_Storage_FileSystem",
+  "Win32_Globalization",
+  "Win32_NetworkManagement_IpHelper",
+  "Win32_NetworkManagement_Ndis",
+  "Win32_Networking_WinSock",
+] }
+
+[build-dependencies]
+winresource = "0.1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }

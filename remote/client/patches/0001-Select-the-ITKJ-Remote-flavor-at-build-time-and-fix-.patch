@@ -1,0 +1,319 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 19:36:56 -0500
+Subject: [PATCH 01/15] Select the ITKJ Remote flavor at build time and fix its
+ configuration in code
+
+ITKJ_FLAVOR (host by default, or viewer) is read at compile time. The new
+module src/itkj.rs sets the app name and the hard, built-in, override, and
+default settings of the chosen flavor from load_custom_client(), which no
+longer reads custom.txt. read_custom_client() ignores its input, so no
+configuration signed with upstream's key (or anyone's) is accepted.
+
+host: ITKJ-Remote, incoming only, settings locked with command-line
+settings allowed, no tray, no address book or account, LAN discovery off.
+approve-mode and verification-method are defaults, not overrides, so the
+agent can change them per session.
+viewer: ITKJ-Remote-Viewer, outgoing only, no address book or account.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/common.rs |  98 +++----------------------------
+ src/itkj.rs   | 156 ++++++++++++++++++++++++++++++++++++++++++++++++++
+ src/lib.rs    |   2 +
+ 3 files changed, 166 insertions(+), 90 deletions(-)
+ create mode 100644 src/itkj.rs
+
+diff --git a/src/common.rs b/src/common.rs
+index 12916ab4b..872624bda 100644
+--- a/src/common.rs
++++ b/src/common.rs
+@@ -2516,27 +2516,12 @@ pub fn rustdesk_interval(i: Interval) -> ThrottledInterval {
+ }
+ 
+ pub fn load_custom_client() {
+-    #[cfg(debug_assertions)]
+-    if let Ok(data) = std::fs::read_to_string("./custom.txt") {
+-        read_custom_client(data.trim());
+-        return;
+-    }
+-    let Some(path) = std::env::current_exe().map_or(None, |x| x.parent().map(|x| x.to_path_buf()))
+-    else {
+-        return;
+-    };
+-    #[cfg(target_os = "macos")]
+-    let path = path.join("../Resources");
+-    let path = path.join("custom.txt");
+-    if path.is_file() {
+-        let Ok(data) = std::fs::read_to_string(&path) else {
+-            log::error!("Failed to read custom client config");
+-            return;
+-        };
+-        read_custom_client(&data.trim());
+-    }
++    // ITKJ Remote: the configuration of this build is fixed in code (see `itkj.rs`).
++    // `custom.txt` is never read.
++    crate::itkj::apply_build_configuration();
+ }
+ 
++#[allow(dead_code)]
+ fn read_custom_client_advanced_settings(
+     settings: serde_json::Value,
+     map_display_settings: &HashMap<String, &&str>,
+@@ -2613,77 +2598,10 @@ pub fn get_dst_align_rgba() -> usize {
+     1
+ }
+ 
+-pub fn read_custom_client(config: &str) {
+-    let Ok(data) = decode64(config) else {
+-        log::error!("Failed to decode custom client config");
+-        return;
+-    };
+-    const KEY: &str = "5Qbwsde3unUcJBtrx9ZkvUmwFNoExHzpryHuPUdqlWM=";
+-    let Some(pk) = get_rs_pk(KEY) else {
+-        log::error!("Failed to parse public key of custom client");
+-        return;
+-    };
+-    let Ok(data) = sign::verify(&data, &pk) else {
+-        log::error!("Failed to dec custom client config");
+-        return;
+-    };
+-    let Ok(mut data) =
+-        serde_json::from_slice::<std::collections::HashMap<String, serde_json::Value>>(&data)
+-    else {
+-        log::error!("Failed to parse custom client config");
+-        return;
+-    };
+-
+-    if let Some(app_name) = data.remove("app-name") {
+-        if let Some(app_name) = app_name.as_str() {
+-            *config::APP_NAME.write().unwrap() = app_name.to_owned();
+-        }
+-    }
+-
+-    let mut map_display_settings = HashMap::new();
+-    for s in keys::KEYS_DISPLAY_SETTINGS {
+-        map_display_settings.insert(s.replace("_", "-"), s);
+-    }
+-    let mut map_local_settings = HashMap::new();
+-    for s in keys::KEYS_LOCAL_SETTINGS {
+-        map_local_settings.insert(s.replace("_", "-"), s);
+-    }
+-    let mut map_settings = HashMap::new();
+-    for s in keys::KEYS_SETTINGS {
+-        map_settings.insert(s.replace("_", "-"), s);
+-    }
+-    let mut buildin_settings = HashMap::new();
+-    for s in keys::KEYS_BUILDIN_SETTINGS {
+-        buildin_settings.insert(s.replace("_", "-"), s);
+-    }
+-    if let Some(default_settings) = data.remove("default-settings") {
+-        read_custom_client_advanced_settings(
+-            default_settings,
+-            &map_display_settings,
+-            &map_local_settings,
+-            &map_settings,
+-            &buildin_settings,
+-            false,
+-        );
+-    }
+-    if let Some(overwrite_settings) = data.remove("override-settings") {
+-        read_custom_client_advanced_settings(
+-            overwrite_settings,
+-            &map_display_settings,
+-            &map_local_settings,
+-            &map_settings,
+-            &buildin_settings,
+-            true,
+-        );
+-    }
+-    for (k, v) in data {
+-        if let Some(v) = v.as_str() {
+-            config::HARD_SETTINGS
+-                .write()
+-                .unwrap()
+-                .insert(k, v.to_owned());
+-        };
+-    }
++pub fn read_custom_client(_config: &str) {
++    // ITKJ Remote: upstream verifies a custom client configuration signed with its own key
++    // here and applies it. This build takes no configuration from outside, signed or not.
++    crate::itkj::apply_build_configuration();
+ }
+ 
+ #[inline]
+diff --git a/src/itkj.rs b/src/itkj.rs
+new file mode 100644
+index 000000000..9ee85c522
+--- /dev/null
++++ b/src/itkj.rs
+@@ -0,0 +1,156 @@
++//! ITKJ Remote: what this fork adds to RustDesk lives here, so the changes to upstream files
++//! stay short and a rebase on a newer upstream commit has little to merge.
++//!
++//! Two flavors are built from one source tree. The environment variable `ITKJ_FLAVOR` picks one
++//! at compile time:
++//!
++//! - `host` (the default): the module on managed devices. Incoming connections only, no tray
++//!   icon, settings locked. The RMM agent drives it from the command line (`--config`,
++//!   `--option`, `--password`, `--get-id`).
++//! - `viewer`: the technician's program. Outgoing connections only, so it installs no service
++//!   and never registers with a rendezvous server.
++//!
++//! Neither flavor has servers or keys compiled in. The host gets them from the agent after
++//! install, the viewer gets them from the link that launches it.
++
++use std::{collections::HashMap, sync::RwLock};
++
++use base::config::keys;
++use hbb_common::config;
++
++const FLAVOR: &str = match option_env!("ITKJ_FLAVOR") {
++    Some(v) => v,
++    None => "host",
++};
++
++const fn str_eq(a: &str, b: &str) -> bool {
++    let a = a.as_bytes();
++    let b = b.as_bytes();
++    if a.len() != b.len() {
++        return false;
++    }
++    let mut i = 0;
++    while i < a.len() {
++        if a[i] != b[i] {
++            return false;
++        }
++        i += 1;
++    }
++    true
++}
++
++const IS_VIEWER: bool = str_eq(FLAVOR, "viewer");
++
++// A misspelled flavor must not silently build the other one.
++const _: () = assert!(
++    IS_VIEWER || str_eq(FLAVOR, "host") || str_eq(FLAVOR, ""),
++    "ITKJ_FLAVOR must be host or viewer"
++);
++
++/// App name of the host flavor. Letters, digits, and hyphens only: the installer rejects
++/// anything else, and the name is also the service name, the install folder, and the pipe name.
++pub const HOST_APP_NAME: &str = "ITKJ-Remote";
++/// App name of the viewer flavor. Its lower-case form is the link scheme
++/// (`itkj-remote-viewer://`). It differs from the host's name on purpose, so one PC can have
++/// both without them sharing pipes, configuration folders, or the scheme.
++pub const VIEWER_APP_NAME: &str = "ITKJ-Remote-Viewer";
++
++/// Where the source code of this build can be obtained, set at compile time with the
++/// environment variable `ITKJ_SOURCE_URL`. Empty when the builder did not set it.
++pub const SOURCE_URL: &str = match option_env!("ITKJ_SOURCE_URL") {
++    Some(v) => v,
++    None => "",
++};
++/// Built-in option the About page reads `SOURCE_URL` from.
++pub const OPTION_SOURCE_URL: &str = "itkj-source-url";
++
++#[inline]
++pub fn is_viewer() -> bool {
++    IS_VIEWER
++}
++
++#[inline]
++pub fn is_host() -> bool {
++    !IS_VIEWER
++}
++
++#[inline]
++pub fn app_name() -> &'static str {
++    if IS_VIEWER {
++        VIEWER_APP_NAME
++    } else {
++        HOST_APP_NAME
++    }
++}
++
++/// The product name for text people read: "ITKJ Remote" or "ITKJ Remote Viewer".
++pub fn display_name() -> String {
++    crate::get_app_name().replace('-', " ")
++}
++
++fn set(map: &RwLock<HashMap<String, String>>, key: &str, value: &str) {
++    map.write()
++        .unwrap()
++        .insert(key.to_owned(), value.to_owned());
++}
++
++/// Applies the fixed configuration of this build. It replaces upstream's signed `custom.txt`,
++/// which is never read. Safe to call more than once.
++///
++/// A key in an OVERWRITE map can never be changed or saved afterwards. A key in a DEFAULT map
++/// is only the value used until `--option` or the settings store a different one, so options
++/// the agent changes at run time go there.
++pub fn apply_build_configuration() {
++    *config::APP_NAME.write().unwrap() = app_name().to_owned();
++
++    // Both flavors.
++    set(&config::HARD_SETTINGS, "disable-ab", "Y");
++    set(&config::HARD_SETTINGS, "disable-account", "Y");
++    set(&config::BUILTIN_SETTINGS, keys::OPTION_HIDE_POWERED_BY_ME, "Y");
++    set(&config::BUILTIN_SETTINGS, keys::OPTION_HIDE_TRAY, "Y");
++    set(&config::BUILTIN_SETTINGS, OPTION_SOURCE_URL, SOURCE_URL);
++    set(
++        &config::OVERWRITE_LOCAL_SETTINGS,
++        keys::OPTION_ENABLE_CHECK_UPDATE,
++        "N",
++    );
++    set(
++        &config::OVERWRITE_SETTINGS,
++        keys::OPTION_ALLOW_AUTO_UPDATE,
++        "N",
++    );
++    set(&config::OVERWRITE_SETTINGS, keys::OPTION_DIRECT_SERVER, "N");
++
++    if is_viewer() {
++        set(&config::HARD_SETTINGS, "conn-type", "outgoing");
++        return;
++    }
++
++    set(&config::HARD_SETTINGS, "conn-type", "incoming");
++    set(&config::HARD_SETTINGS, "disable-settings", "Y");
++    set(
++        &config::BUILTIN_SETTINGS,
++        keys::OPTION_ALLOW_COMMAND_LINE_SETTINGS_WHEN_SETTINGS_DISABLED,
++        "Y",
++    );
++    set(&config::BUILTIN_SETTINGS, keys::OPTION_HIDE_STOP_SERVICE, "Y");
++    set(
++        &config::OVERWRITE_SETTINGS,
++        keys::OPTION_ALLOW_REMOTE_CONFIG_MODIFICATION,
++        "N",
++    );
++    // A managed device does not answer discovery broadcasts from the local network.
++    set(
++        &config::OVERWRITE_SETTINGS,
++        keys::OPTION_ENABLE_LAN_DISCOVERY,
++        "N",
++    );
++    // Defaults the agent changes per session with `--option`. `allow-hide-cm` is left unset,
++    // so the connection window always shows the device's user who is connected.
++    set(&config::DEFAULT_SETTINGS, keys::OPTION_APPROVE_MODE, "password");
++    set(
++        &config::DEFAULT_SETTINGS,
++        keys::OPTION_VERIFICATION_METHOD,
++        "use-permanent-password",
++    );
++}
+diff --git a/src/lib.rs b/src/lib.rs
+index f6e48a1be..089f5a7ef 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -21,6 +21,8 @@ mod rendezvous_mediator;
+ pub use self::rendezvous_mediator::*;
+ /// cbindgen:ignore
+ pub mod common;
++/// cbindgen:ignore
++pub mod itkj;
+ #[cfg(not(any(target_os = "ios")))]
+ pub mod ipc;
+ #[cfg(not(any(

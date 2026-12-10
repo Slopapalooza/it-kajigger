@@ -1,0 +1,125 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 19:26:11 -0500
+Subject: [PATCH 27/27] Device: report the chat to the IT-Kajigger server
+
+IT-Kajigger keeps each session's chat with the session's record, so a
+technician can read it later. The device side reports it: the server
+process (LocalSystem) passes every message between the viewer and the
+connection window, in both directions, so it sees the whole conversation
+whatever happens to the viewer.
+
+Each message is posted as an audit report to <api>/api/audit/chat, next
+to audit/conn and audit/file, through the connection reports' ordered
+queue, so messages arrive in order and are retried like those reports:
+
+  {"id": "<module ID>", "uuid": "...", "conn_id": 3, "session_id": 77,
+   "nonce": "<uuid>", "from": "technician" | "user", "name": "...",
+   "text": "...", "time": <milliseconds since 1970>}
+
+"name" is the technician's name from the session token for a technician
+message and the signed-in Windows user for a reply. Text is cut at 4000
+characters. Nothing is posted when no API server is configured; the
+public RustDesk servers never get one (get_audit_server).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/server/connection.rs | 50 ++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 50 insertions(+)
+
+diff --git a/src/server/connection.rs b/src/server/connection.rs
+index 0c802e5d6..faaaa8951 100644
+--- a/src/server/connection.rs
++++ b/src/server/connection.rs
+@@ -418,6 +418,8 @@ pub struct Connection {
+     video_ack_required: bool,
+     server_audit_conn: String,
+     server_audit_file: String,
++    // ITKJ Remote: where each chat message is reported (see `post_chat_audit`).
++    server_audit_chat: String,
+     controlled_context: Option<ControlledContext>,
+     lr: LoginRequest,
+     // Authentication retries may update credentials, but not the requested session scope.
+@@ -628,6 +630,7 @@ impl Connection {
+             video_ack_required: false,
+             server_audit_conn: "".to_owned(),
+             server_audit_file: "".to_owned(),
++            server_audit_chat: "".to_owned(),
+             controlled_context,
+             lr: Default::default(),
+             login_scope: None,
+@@ -798,6 +801,7 @@ impl Connection {
+                             }
+                         }
+                         ipc::Data::ChatMessage{text} => {
++                            conn.post_chat_audit("user", &text);
+                             let mut misc = Misc::new();
+                             misc.set_chat_message(ChatMessage {
+                                 text,
+@@ -1580,6 +1584,11 @@ impl Connection {
+             Config::get_option("custom-rendezvous-server"),
+             "file".to_owned(),
+         );
++        self.server_audit_chat = crate::get_audit_server(
++            Config::get_option("api-server"),
++            Config::get_option("custom-rendezvous-server"),
++            "chat".to_owned(),
++        );
+     }
+ 
+     fn conn_audit_ref(&self) -> Option<&str> {
+@@ -1628,6 +1637,46 @@ impl Connection {
+         allow_err!(self.tx_post_seq.send((url, v)));
+     }
+ 
++    /// ITKJ Remote: reports one chat message to the IT-Kajigger server, which keeps the
++    /// conversation with the session's record. `from` is "technician" for a message that
++    /// arrived from the viewer and "user" for one typed in the connection window. The
++    /// reports share the connection reports' queue, so they arrive in order and are retried
++    /// like them; the nonce lets the server drop a retried copy.
++    fn post_chat_audit(&self, from: &str, text: &str) {
++        if self.server_audit_chat.is_empty() || text.trim().is_empty() {
++            return;
++        }
++        // The server takes reports of up to 64 KiB.
++        const MAX_CHARS: usize = 4000;
++        let text: String = text.chars().take(MAX_CHARS).collect();
++        #[cfg(windows)]
++        let name = if from == "user" {
++            crate::platform::get_active_username()
++        } else {
++            self.controller_name().unwrap_or_default()
++        };
++        #[cfg(not(windows))]
++        let name = if from == "user" {
++            String::new()
++        } else {
++            self.controller_name().unwrap_or_default()
++        };
++        let v = json!({
++            "id": Config::get_id(),
++            "uuid": crate::encode64(hbb_common::get_uuid()),
++            "conn_id": self.inner.id,
++            "session_id": self.lr.session_id,
++            "nonce": uuid::Uuid::new_v4().to_string(),
++            "from": from,
++            "name": name,
++            "text": text,
++            "time": get_time(),
++        });
++        allow_err!(self
++            .tx_post_seq
++            .send((self.server_audit_chat.clone(), v)));
++    }
++
+     fn get_files_for_audit(job_type: fs::JobType, mut files: Vec<FileEntry>) -> Vec<(String, i64)> {
+         files
+             .drain(..)
+@@ -4039,6 +4088,7 @@ impl Connection {
+                         }
+                     }
+                     Some(misc::Union::ChatMessage(c)) => {
++                        self.post_chat_audit("technician", &c.text);
+                         self.send_to_cm(ipc::Data::ChatMessage { text: c.text });
+                         self.chat_unanswered = true;
+                         self.update_auto_disconnect_timer();

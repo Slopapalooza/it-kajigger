@@ -1,0 +1,2840 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 16:42:49 -0500
+Subject: [PATCH 26/54] Viewer: a labeled, grouped toolbar and a chat that
+ docks on either side
+
+Upstream's toolbar is a row of unlabeled icons in bright blue squares, and
+its menus are long flat lists. This build gives it a clearer layout:
+
+- The bar is dark in both app themes, so it reads the same over any
+  remote screen. Every button has an icon and a one-word label, and the
+  buttons come in groups: Pin; Screens (with more than one monitor) and
+  View; Actions and Input; Chat, Call, and Record; End. A button shows
+  when it is on (Pinned, a recording, a call ringing or connected) and
+  while its panel is open.
+- Every panel starts with a title, and its parts have headings. View:
+  Size, Scrolling, Picture, Cursor, Options. Input: Keyboard mode,
+  Input source, Control, Mouse. A few upstream labels get plainer names:
+  Original size, Fit to window, and Custom size for "Scale ...", Scroll
+  automatically, Scroll bars, and Scroll at the edges for "ScrollAuto",
+  "Scrollbar", and "ScrollEdge", and View only for "View Mode".
+- Actions is a grid of tiles in three sections (Send keys, Device,
+  Tools), with Ctrl+Alt+Del, lock, and clipboard keystrokes first. Each
+  tile explains itself on hover and names its keyboard shortcut.
+  TTextMenu gained icon, group, tip, and active for this; an action
+  without a group still shows, in a "More" list.
+- Chat opens or hides the chat in one click and counts unread messages.
+  Voice calls get their own Call button instead of hiding in the chat
+  menu.
+- Switching sides is not offered: the viewer takes no incoming
+  connections, so the device could never control this computer.
+
+The chat:
+
+- Its header has a Position menu: Floating (as upstream), Dock on the
+  left, or Dock on the right (the default). A docked chat is a panel
+  beside the remote screen; drag its inner edge for a width between 260
+  and 560 pixels. The position, the width, and whether a docked chat was
+  left open are kept between sessions (local options itkj-chat-dock,
+  itkj-chat-width, itkj-chat-open).
+- The remote screen keeps its place in the widget tree when the chat
+  opens or moves. Pointer positions are mapped from window coordinates,
+  so CanvasModel is told the docked chat's width: the canvas shrinks by
+  it, a chat on the left moves the origin (InputModel subtracts it), and
+  "Adjust window" counts it.
+- While the chat's input has the keyboard, hovering the remote screen no
+  longer takes it back; clicking the remote screen does.
+- Upstream compared each message's sender with an empty ID, so every
+  message looked like the other side's. Messages from this side are now
+  blue on the right, the other side's gray on the left, and an empty
+  chat says what it is for.
+- The floating window is larger (320 by 420) and has the same header.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ flutter/lib/common/widgets/chat_page.dart     |   97 +-
+ flutter/lib/common/widgets/overlay.dart       |   61 +-
+ flutter/lib/common/widgets/toolbar.dart       |   89 +-
+ flutter/lib/desktop/pages/remote_page.dart    |   53 +-
+ .../lib/desktop/widgets/itkj_chat_panel.dart  |  282 ++++
+ .../lib/desktop/widgets/remote_toolbar.dart   | 1230 ++++++++++++-----
+ flutter/lib/models/chat_model.dart            |  130 +-
+ flutter/lib/models/input_model.dart           |    2 +
+ flutter/lib/models/model.dart                 |   21 +-
+ 9 files changed, 1560 insertions(+), 405 deletions(-)
+ create mode 100644 flutter/lib/desktop/widgets/itkj_chat_panel.dart
+
+diff --git a/flutter/lib/common/widgets/chat_page.dart b/flutter/lib/common/widgets/chat_page.dart
+index 23ec594a7..961a65d4c 100644
+--- a/flutter/lib/common/widgets/chat_page.dart
++++ b/flutter/lib/common/widgets/chat_page.dart
+@@ -12,6 +12,14 @@ enum ChatPageType {
+   desktopCM,
+ }
+ 
++// ITKJ Remote: chat colors shared by the viewer and the device's window.
++const Color _kOwnBubbleColor = Color(0xFF2F7BF6);
++
++Color _otherBubbleColor(BuildContext context) =>
++    Theme.of(context).brightness == Brightness.dark
++        ? const Color(0xFF2A3442)
++        : const Color(0xFFEDF1F6);
++
+ class ChatPage extends StatelessWidget implements PageShape {
+   late final ChatModel chatModel;
+   final ChatPageType? type;
+@@ -113,20 +121,27 @@ class ChatPage extends StatelessWidget implements PageShape {
+                         isDense: true,
+                         hintText: translate('Write a message'),
+                         filled: true,
+-                        fillColor: Theme.of(context).colorScheme.background,
+-                        contentPadding: EdgeInsets.all(10),
++                        fillColor: _otherBubbleColor(context),
++                        contentPadding:
++                            EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+                         border: OutlineInputBorder(
+-                          borderRadius: BorderRadius.circular(10.0),
+-                          borderSide: const BorderSide(
+-                            width: 1,
+-                            style: BorderStyle.solid,
+-                          ),
++                          borderRadius: BorderRadius.circular(20.0),
++                          borderSide: BorderSide.none,
++                        ),
++                        enabledBorder: OutlineInputBorder(
++                          borderRadius: BorderRadius.circular(20.0),
++                          borderSide: BorderSide.none,
++                        ),
++                        focusedBorder: OutlineInputBorder(
++                          borderRadius: BorderRadius.circular(20.0),
++                          borderSide:
++                              BorderSide(color: _kOwnBubbleColor, width: 1.2),
+                         ),
+                       ),
+                       sendButtonBuilder: (send) => defaultSendButton(
+                         padding:
+                             EdgeInsets.symmetric(horizontal: 6, vertical: 0),
+-                        color: MyTheme.accent,
++                        color: _kOwnBubbleColor,
+                         icon: Icons.send_rounded,
+                       )(chatModel.isConnManager
+                           ? () => chatModel.checkSend(send)
+@@ -136,21 +151,27 @@ class ChatPage extends StatelessWidget implements PageShape {
+                       showOtherUsersAvatar: false,
+                       showOtherUsersName: false,
+                       textColor: Colors.white,
+-                      maxWidth: constraints.maxWidth * 0.7,
++                      maxWidth: constraints.maxWidth * 0.78,
++                      // ITKJ Remote: upstream compared the sender with an empty
++                      // id, so every message looked like the other side's.
+                       messageTextBuilder: (message, _, __) {
+-                        final isOwnMessage = message.user.id.isBlank!;
++                        final isOwnMessage = message.user.id == chatModel.me.id;
++                        final color = isOwnMessage
++                            ? Colors.white
++                            : Theme.of(context).textTheme.bodyMedium?.color;
+                         return Column(
+                           crossAxisAlignment: isOwnMessage
+                               ? CrossAxisAlignment.end
+                               : CrossAxisAlignment.start,
+                           children: <Widget>[
+                             Text(message.text,
+-                                style: TextStyle(color: Colors.white)),
++                                style: TextStyle(
++                                    color: color, fontSize: 13.5, height: 1.3)),
+                             Text(
+                               "${message.createdAt.hour}:${message.createdAt.minute.toString().padLeft(2, '0')}",
+                               style: TextStyle(
+-                                color: Colors.white,
+-                                fontSize: 8,
++                                color: color?.withOpacity(0.65),
++                                fontSize: 10,
+                               ),
+                             ).marginOnly(top: 3),
+                           ],
+@@ -158,20 +179,56 @@ class ChatPage extends StatelessWidget implements PageShape {
+                       },
+                       messageDecorationBuilder:
+                           (message, previousMessage, nextMessage) {
+-                        final isOwnMessage = message.user.id.isBlank!;
++                        final isOwnMessage = message.user.id == chatModel.me.id;
+                         return defaultMessageDecoration(
+-                          color:
+-                              isOwnMessage ? MyTheme.accent : Colors.blueGrey,
+-                          borderTopLeft: 8,
+-                          borderTopRight: 8,
+-                          borderBottomRight: isOwnMessage ? 2 : 8,
+-                          borderBottomLeft: isOwnMessage ? 8 : 2,
++                          color: isOwnMessage
++                              ? _kOwnBubbleColor
++                              : _otherBubbleColor(context),
++                          borderTopLeft: 14,
++                          borderTopRight: 14,
++                          borderBottomRight: isOwnMessage ? 4 : 14,
++                          borderBottomLeft: isOwnMessage ? 14 : 4,
+                         );
+                       },
+                     ),
+                   ).workaroundFreezeLinuxMint();
+                   return SelectionArea(child: chat);
+                 }),
++                // ITKJ Remote: say what the empty chat is for.
++                if ((chatModel.messages[chatModel.currentKey]?.chatMessages ??
++                            [])
++                        .isEmpty &&
++                    !readOnly)
++                  Positioned.fill(
++                    bottom: 64,
++                    child: IgnorePointer(
++                      child: Center(
++                        child: Padding(
++                          padding: const EdgeInsets.symmetric(horizontal: 24),
++                          child: Column(
++                            mainAxisSize: MainAxisSize.min,
++                            children: [
++                              Icon(Icons.forum_outlined,
++                                  size: 34,
++                                  color: Theme.of(context)
++                                      .hintColor
++                                      .withOpacity(0.5)),
++                              const SizedBox(height: 8),
++                              Text(
++                                translate(chatModel.isConnManager
++                                    ? 'Messages from the technician show here. Type below to reply.'
++                                    : 'Messages you send show on the device\'s screen.'),
++                                textAlign: TextAlign.center,
++                                style: TextStyle(
++                                    fontSize: 12.5,
++                                    color: Theme.of(context).hintColor),
++                              ),
++                            ],
++                          ),
++                        ),
++                      ),
++                    ),
++                  ),
+               ],
+             ).paddingOnly(bottom: 8);
+           },
+diff --git a/flutter/lib/common/widgets/overlay.dart b/flutter/lib/common/widgets/overlay.dart
+index fc21ef8a6..a95fcf055 100644
+--- a/flutter/lib/common/widgets/overlay.dart
++++ b/flutter/lib/common/widgets/overlay.dart
+@@ -7,7 +7,7 @@ import 'package:get/get.dart';
+ import 'package:provider/provider.dart';
+ 
+ import '../../consts.dart';
+-import '../../desktop/widgets/tabbar_widget.dart';
++import '../../desktop/widgets/itkj_chat_panel.dart';
+ import '../../models/chat_model.dart';
+ import '../../models/model.dart';
+ import 'chat_page.dart';
+@@ -67,8 +67,26 @@ class DraggableChatWindow extends StatelessWidget {
+                 body: ChatPage(chatModel: chatModel),
+               );
+               return Container(
+-                  decoration:
+-                      BoxDecoration(border: Border.all(color: MyTheme.border)),
++                  decoration: BoxDecoration(
++                    border: Border.all(
++                        color: (isDesktop || isWebDesktop)
++                            ? Theme.of(context).dividerColor
++                            : MyTheme.border),
++                    borderRadius: (isDesktop || isWebDesktop)
++                        ? BorderRadius.circular(10)
++                        : null,
++                    boxShadow: (isDesktop || isWebDesktop)
++                        ? [
++                            BoxShadow(
++                                color: Colors.black.withOpacity(0.35),
++                                blurRadius: 18,
++                                offset: const Offset(0, 6))
++                          ]
++                        : null,
++                  ),
++                  clipBehavior: (isDesktop || isWebDesktop)
++                      ? Clip.antiAlias
++                      : Clip.none,
+                   child: child);
+             });
+   }
+@@ -117,36 +135,15 @@ class DraggableChatWindow extends StatelessWidget {
+     );
+   }
+ 
++  // ITKJ Remote: the same header as the docked chat, with the Position menu
++  // that docks this window on a side of the remote window.
+   Widget _buildDesktopAppBar(BuildContext context) {
+-    return Container(
+-      decoration: BoxDecoration(
+-          border: Border(
+-              bottom: BorderSide(
+-                  color: Theme.of(context).hintColor.withOpacity(0.4)))),
+-      height: 38,
+-      child: Row(
+-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+-        children: [
+-          Padding(
+-              padding: const EdgeInsets.symmetric(horizontal: 15, vertical: 8),
+-              child: Obx(() => Opacity(
+-                  opacity: chatModel.isWindowFocus.value ? 1.0 : 0.4,
+-                  child: Row(children: [
+-                    Icon(Icons.chat_bubble_outline,
+-                        size: 20, color: Theme.of(context).colorScheme.primary),
+-                    SizedBox(width: 6),
+-                    Text(translate("Chat"))
+-                  ])))),
+-          Padding(
+-              padding: EdgeInsets.all(2),
+-              child: ActionIcon(
+-                message: 'Close',
+-                icon: IconFont.close,
+-                onTap: chatModel.hideChatWindowOverlay,
+-                isClose: true,
+-                boxSize: 32,
+-              ))
+-        ],
++    return Material(
++      color: Theme.of(context).scaffoldBackgroundColor,
++      child: ChatPanelHeader(
++        chatModel: chatModel,
++        subtitle: chatModel.viewerChatSubtitle,
++        focus: chatModel.isWindowFocus,
+       ),
+     );
+   }
+diff --git a/flutter/lib/common/widgets/toolbar.dart b/flutter/lib/common/widgets/toolbar.dart
+index c1964d787..3fdb17c4c 100644
+--- a/flutter/lib/common/widgets/toolbar.dart
++++ b/flutter/lib/common/widgets/toolbar.dart
+@@ -152,18 +152,32 @@ const _kToolbarKeyboardToggleActionIds = <String>[
+   kShortcutActionToggleSwapLeftRightMouse,
+ ];
+ 
++/// ITKJ Remote: the sections of the desktop viewer's Actions panel.
++enum TMenuGroup { keys, device, tools }
++
+ class TTextMenu {
+   final Widget child;
+   final VoidCallback? onPressed;
+   Widget? trailingIcon;
+   bool divider;
+   final String? actionId;
++  // ITKJ Remote: how the desktop Actions panel shows the entry: an icon, the
++  // section it belongs to, and one sentence that explains it on hover.
++  final IconData? icon;
++  final TMenuGroup? group;
++  final String? tip;
++  // True while the action is switched on (for example blocked input).
++  final RxBool? active;
+   TTextMenu(
+       {required this.child,
+       required this.onPressed,
+       this.trailingIcon,
+       this.divider = false,
+-      this.actionId});
++      this.actionId,
++      this.icon,
++      this.group,
++      this.tip,
++      this.active});
+ 
+   Widget getChild() {
+     if (trailingIcon != null) {
+@@ -472,7 +486,11 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
+       TTextMenu(
+           child: Text(translate('Request Elevation')),
+           onPressed: () =>
+-              showRequestElevationDialog(sessionId, ffi.dialogManager)),
++              showRequestElevationDialog(sessionId, ffi.dialogManager),
++          icon: Icons.admin_panel_settings_outlined,
++          group: TMenuGroup.device,
++          tip: 'Ask the device to run the remote session as an administrator, '
++              'so you can work in elevated windows.'),
+     );
+   }
+   // osPassword
+@@ -482,6 +500,10 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
+         child: Row(children: [
+           Text(translate('OS Password')),
+         ]),
++        icon: Icons.password_rounded,
++        group: TMenuGroup.keys,
++        tip: "Types the device's saved sign-in password for you. "
++            'Use the pencil to change the saved password.',
+         trailingIcon: Transform.scale(
+           scale: (isDesktop || isWebDesktop) ? 0.8 : 1,
+           child: IconButton(
+@@ -504,6 +526,10 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
+       perms['keyboard'] != false) {
+     v.add(TTextMenu(
+         child: Text(translate('Send clipboard keystrokes')),
++        icon: Icons.content_paste_go_rounded,
++        group: TMenuGroup.keys,
++        tip: 'Types the text on your clipboard into the device, one key at a '
++            'time, for places that do not accept a paste.',
+         onPressed: () async {
+           Future<void> sendClipboardKeystrokes() async {
+             ClipboardData? data = await Clipboard.getData(Clipboard.kTextPlain);
+@@ -593,22 +619,34 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
+     v.add(
+       TTextMenu(
+           child: Text(translate('Transfer file')),
+-          onPressed: () => connectWithToken(isFileTransfer: true)),
++          onPressed: () => connectWithToken(isFileTransfer: true),
++          icon: Icons.drive_file_move_outlined,
++          group: TMenuGroup.tools,
++          tip: 'Opens a file browser for copying files to and from the device.'),
+     );
+     v.add(
+       TTextMenu(
+           child: Text(translate('View camera')),
+-          onPressed: () => connectWithToken(isViewCamera: true)),
++          onPressed: () => connectWithToken(isViewCamera: true),
++          icon: Icons.videocam_outlined,
++          group: TMenuGroup.tools,
++          tip: "Shows the device's camera in a new tab."),
+     );
+     v.add(
+       TTextMenu(
+           child: Text('${translate('Terminal')} (beta)'),
+-          onPressed: () => connectWithToken(isTerminal: true)),
++          onPressed: () => connectWithToken(isTerminal: true),
++          icon: Icons.terminal_rounded,
++          group: TMenuGroup.tools,
++          tip: 'Opens a command prompt on the device in a new tab.'),
+     );
+     v.add(
+       TTextMenu(
+           child: Text(translate('TCP tunneling')),
+-          onPressed: () => connectWithToken(isTcpTunneling: true)),
++          onPressed: () => connectWithToken(isTcpTunneling: true),
++          icon: Icons.lan_outlined,
++          group: TMenuGroup.tools,
++          tip: 'Forwards a local port to a port on the device or its network.'),
+     );
+   }
+   // note
+@@ -616,6 +654,9 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
+     v.add(
+       TTextMenu(
+           child: Text(translate('Note')),
++          icon: Icons.sticky_note_2_outlined,
++          group: TMenuGroup.tools,
++          tip: 'Adds a note to this connection in the audit log.',
+           onPressed: () async {
+             bool isLogin =
+                 bind.mainGetLocalOption(key: 'access_token').isNotEmpty;
+@@ -647,7 +688,11 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
+       TTextMenu(
+           child: Text('${translate("Insert Ctrl + Alt + Del")}'),
+           onPressed: () => bind.sessionCtrlAltDel(sessionId: sessionId),
+-          actionId: kShortcutActionSendCtrlAltDel),
++          actionId: kShortcutActionSendCtrlAltDel,
++          icon: Icons.keyboard_alt_outlined,
++          group: TMenuGroup.keys,
++          tip: 'Sends Ctrl+Alt+Del to the device, for the sign-in screen, '
++              'Task Manager, or changing a password.'),
+     );
+   }
+   // restart
+@@ -661,7 +706,11 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
+           child: Text(translate('Restart remote device')),
+           onPressed: () =>
+               showRestartRemoteDevice(pi, id, sessionId, ffi.dialogManager),
+-          actionId: kShortcutActionRestartRemote),
++          actionId: kShortcutActionRestartRemote,
++          icon: Icons.restart_alt_rounded,
++          group: TMenuGroup.device,
++          tip: 'Restarts the device normally, after you confirm. The '
++              'connection drops while it restarts.'),
+     );
+   }
+   // insertLock
+@@ -670,7 +719,10 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
+       TTextMenu(
+           child: Text(translate('Insert Lock')),
+           onPressed: () => bind.sessionLockScreen(sessionId: sessionId),
+-          actionId: kShortcutActionInsertLock),
++          actionId: kShortcutActionInsertLock,
++          icon: Icons.lock_outline_rounded,
++          group: TMenuGroup.keys,
++          tip: 'Locks the Windows session on the device, like Windows+L.'),
+     );
+   }
+   // blockUserInput
+@@ -682,6 +734,11 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
+     v.add(TTextMenu(
+         child: Obx(() => Text(translate(
+             '${BlockInputState.find(id).value ? 'Unb' : 'B'}lock user input'))),
++        icon: Icons.do_not_touch_outlined,
++        group: TMenuGroup.device,
++        tip: "Stops the device's own keyboard and mouse while you work. "
++            'Click again to give them back.',
++        active: BlockInputState.find(id),
+         onPressed: () {
+           RxBool blockInput = BlockInputState.find(id);
+           bind.sessionToggleOption(
+@@ -694,6 +751,9 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
+   // switchSides
+   if (isDefaultConn &&
+       isDesktop &&
++      // ITKJ Remote: the viewer takes no incoming connections, so the device
++      // could never control this computer; switching sides is not offered.
++      !bind.isOutgoingOnly() &&
+       ffiModel.keyboard &&
+       pi.platform != kPeerPlatformAndroid &&
+       versionCmp(pi.version, '1.2.0') >= 0 &&
+@@ -702,7 +762,10 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
+         child: Text(translate('Switch Sides')),
+         onPressed: () =>
+             showConfirmSwitchSidesDialog(sessionId, id, ffi.dialogManager),
+-        actionId: kShortcutActionSwitchSides));
++        actionId: kShortcutActionSwitchSides,
++        icon: Icons.swap_horiz_rounded,
++        group: TMenuGroup.device,
++        tip: 'Lets the device control this computer instead.'));
+   }
+   // refresh
+   if (pi.version.isNotEmpty) {
+@@ -710,6 +773,9 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
+       child: Text(translate('Refresh')),
+       onPressed: () => sessionRefreshVideo(sessionId, pi),
+       actionId: kShortcutActionRefresh,
++      icon: Icons.refresh_rounded,
++      group: TMenuGroup.device,
++      tip: 'Asks the device for a fresh picture of the screen.',
+     ));
+   }
+   // record
+@@ -776,6 +842,9 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
+                 }
+               },
+         actionId: kShortcutActionScreenshot,
++        icon: Icons.photo_camera_outlined,
++        group: TMenuGroup.device,
++        tip: 'Saves a picture of the current screen to this computer.',
+       ));
+     }
+   }
+diff --git a/flutter/lib/desktop/pages/remote_page.dart b/flutter/lib/desktop/pages/remote_page.dart
+index 15a6ce622..d8fd573f7 100644
+--- a/flutter/lib/desktop/pages/remote_page.dart
++++ b/flutter/lib/desktop/pages/remote_page.dart
+@@ -14,12 +14,14 @@ import '../../common/widgets/remote_input.dart';
+ import '../../common.dart';
+ import '../../common/widgets/dialog.dart';
+ import '../../common/widgets/toolbar.dart';
++import '../../models/chat_model.dart';
+ import '../../models/model.dart';
+ import '../../models/input_model.dart';
+ import '../../models/platform_model.dart';
+ import '../../models/shortcut_model.dart';
+ import '../../common/shared_state.dart';
+ import '../../utils/image.dart';
++import '../widgets/itkj_chat_panel.dart';
+ import '../widgets/remote_toolbar.dart';
+ import '../widgets/kb_layout_type_chooser.dart';
+ import '../widgets/tabbar_widget.dart';
+@@ -177,6 +179,11 @@ class _RemotePageState extends State<RemotePage>
+             toolbarState: widget.toolbarState);
+         registerToolbarShortcuts(context, widget.id, _ffi);
+       }
++      // ITKJ Remote: a docked chat that was left open opens with the session.
++      if (_ffi.chatModel.dockedChatOpen.value) {
++        _ffi.chatModel
++            .changeCurrentKey(MessageKey(_ffi.id, ChatModel.clientModeID));
++      }
+     });
+     _ffi.canvasModel.initializeEdgeScrollFallback(this);
+     _ffi.start(
+@@ -200,6 +207,8 @@ class _RemotePageState extends State<RemotePage>
+     _ffi.ffiModel.updateEventListener(sessionId, widget.id);
+     _ffi.qualityMonitorModel.checkShowQualityMonitor(sessionId);
+     _ffi.dialogManager.loadMobileActionsOverlayVisible();
++    // ITKJ Remote: where the chat goes (floating, or docked on a side).
++    _ffi.chatModel.loadViewerChatOptions();
+     WidgetsBinding.instance.addPostFrameCallback((_) {
+       // Session option should be set after models.dart/FFI.start
+       _showRemoteCursor.value = bind.sessionGetToggleOptionSync(
+@@ -731,7 +740,7 @@ class _RemotePageState extends State<RemotePage>
+           setRemoteState: setState,
+         );
+ 
+-    bodyWidget() {
++    remoteWidget() {
+       return Stack(
+         children: [
+           Container(
+@@ -799,6 +808,41 @@ class _RemotePageState extends State<RemotePage>
+       );
+     }
+ 
++    // ITKJ Remote: the chat can be docked on the left or right of the remote
++    // screen. The remote screen always sits in the middle slot of the row, so
++    // opening or moving the chat never rebuilds it; the canvas is told how
++    // much of the window the chat takes, because pointer positions are
++    // mapped from window coordinates.
++    bodyWidget() {
++      final remote = remoteWidget();
++      return Obx(() {
++        final chatModel = _ffi.chatModel;
++        final docked = chatModel.isDocked &&
++            chatModel.dockedChatOpen.value &&
++            _ffi.ffiModel.pi.isSet.isTrue;
++        final onLeft = chatModel.chatDock.value == ChatModel.kChatDockLeft;
++        final width = docked ? chatModel.dockedChatWidth.value : 0.0;
++        _ffi.canvasModel.setDockInsets(
++            left: docked && onLeft ? width : 0,
++            right: docked && !onLeft ? width : 0);
++        Widget slot(bool left) => docked && left == onLeft
++            ? DockedChatPanel(
++                chatModel: chatModel,
++                onLeft: onLeft,
++                subtitle: chatModel.viewerChatSubtitle,
++              )
++            : const SizedBox.shrink();
++        return Row(
++          crossAxisAlignment: CrossAxisAlignment.stretch,
++          children: [
++            slot(true),
++            Expanded(child: remote),
++            slot(false),
++          ],
++        );
++      });
++    }
++
+     return Scaffold(
+       backgroundColor: Theme.of(context).colorScheme.background,
+       body: Obx(() {
+@@ -869,12 +913,15 @@ class _RemotePageState extends State<RemotePage>
+       // Blur unfocuses this node and nothing restores it, so the keyboard stayed
+       // dead until a click. Focus only while the window is really active, or a
+       // background window would grab system keys. onFocusChange does enterOrLeave.
++      // ITKJ Remote: and not while someone types in the chat; a click on the
++      // remote screen gives it the keyboard back.
+       if (!_isWindowBlur &&
+           _windowsCanFocusRemoteInput &&
+-          !_rawKeyFocusNode.hasFocus) {
++          !_rawKeyFocusNode.hasFocus &&
++          !_ffi.chatModel.inputNode.hasFocus) {
+         _rawKeyFocusNode.requestFocus();
+       }
+-    } else {
++    } else if (!_ffi.chatModel.inputNode.hasFocus) {
+       if (!_rawKeyFocusNode.hasFocus) {
+         _rawKeyFocusNode.requestFocus();
+       }
+diff --git a/flutter/lib/desktop/widgets/itkj_chat_panel.dart b/flutter/lib/desktop/widgets/itkj_chat_panel.dart
+new file mode 100644
+index 000000000..a99eadcf6
+--- /dev/null
++++ b/flutter/lib/desktop/widgets/itkj_chat_panel.dart
+@@ -0,0 +1,282 @@
++// ITKJ Remote: the viewer's chat, docked on the left or right of the remote
++// window, and the header it shares with the floating chat window.
++
++import 'package:flutter/material.dart';
++import 'package:get/get.dart';
++
++import '../../common.dart';
++import '../../common/widgets/chat_page.dart';
++import '../../models/chat_model.dart';
++
++const Color _kChatAccent = Color(0xFF2F7BF6);
++
++/// Title, who the chat is with, a Position menu, and a Hide button.
++class ChatPanelHeader extends StatelessWidget {
++  final ChatModel chatModel;
++  final String subtitle;
++
++  /// Dims the title while the floating window does not have the focus.
++  final RxBool? focus;
++
++  const ChatPanelHeader({
++    Key? key,
++    required this.chatModel,
++    this.subtitle = '',
++    this.focus,
++  }) : super(key: key);
++
++  @override
++  Widget build(BuildContext context) {
++    final theme = Theme.of(context);
++    final muted = theme.textTheme.bodySmall?.color?.withOpacity(0.7) ??
++        theme.hintColor;
++    Widget title = Row(
++      children: [
++        Container(
++          width: 28,
++          height: 28,
++          decoration: BoxDecoration(
++            color: _kChatAccent.withOpacity(0.14),
++            borderRadius: BorderRadius.circular(8),
++          ),
++          child: const Icon(Icons.chat_bubble_outline_rounded,
++              size: 16, color: _kChatAccent),
++        ),
++        const SizedBox(width: 10),
++        Expanded(
++          child: Column(
++            mainAxisSize: MainAxisSize.min,
++            crossAxisAlignment: CrossAxisAlignment.start,
++            children: [
++              Text(translate('Chat'),
++                  style: const TextStyle(
++                      fontSize: 14, fontWeight: FontWeight.w600)),
++              if (subtitle.isNotEmpty)
++                Text(
++                  subtitle,
++                  maxLines: 1,
++                  overflow: TextOverflow.ellipsis,
++                  style: TextStyle(fontSize: 11.5, color: muted),
++                ),
++            ],
++          ),
++        ),
++      ],
++    );
++    if (focus != null) {
++      final plain = title;
++      title =
++          Obx(() => Opacity(opacity: focus!.value ? 1.0 : 0.5, child: plain));
++    }
++    return Container(
++      height: 52,
++      padding: const EdgeInsets.only(left: 12, right: 6),
++      decoration: BoxDecoration(
++        border: Border(
++            bottom: BorderSide(color: theme.dividerColor.withOpacity(0.6))),
++      ),
++      child: Row(
++        children: [
++          Expanded(child: title),
++          ChatPositionButton(chatModel: chatModel),
++          Tooltip(
++            message: translate('Hide the chat'),
++            child: IconButton(
++              onPressed: chatModel.hideViewerChat,
++              icon: const Icon(Icons.close_rounded, size: 18),
++              splashRadius: 16,
++              padding: EdgeInsets.zero,
++              constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
++            ),
++          ),
++        ],
++      ),
++    );
++  }
++}
++
++/// A labeled menu that moves the chat: floating, docked left, docked right.
++class ChatPositionButton extends StatelessWidget {
++  final ChatModel chatModel;
++  const ChatPositionButton({Key? key, required this.chatModel})
++      : super(key: key);
++
++  static IconData iconFor(String dock) {
++    switch (dock) {
++      case ChatModel.kChatDockLeft:
++        return Icons.align_horizontal_left_rounded;
++      case ChatModel.kChatDockRight:
++        return Icons.align_horizontal_right_rounded;
++      default:
++        return Icons.picture_in_picture_alt_outlined;
++    }
++  }
++
++  static String labelFor(String dock) {
++    switch (dock) {
++      case ChatModel.kChatDockLeft:
++        return 'Docked left';
++      case ChatModel.kChatDockRight:
++        return 'Docked right';
++      default:
++        return 'Floating';
++    }
++  }
++
++  @override
++  Widget build(BuildContext context) {
++    final theme = Theme.of(context);
++    PopupMenuItem<String> item(String dock, String text, String detail) {
++      final selected = chatModel.chatDock.value == dock;
++      return PopupMenuItem<String>(
++        value: dock,
++        height: 44,
++        child: Row(
++          children: [
++            Icon(iconFor(dock),
++                size: 18, color: selected ? _kChatAccent : theme.hintColor),
++            const SizedBox(width: 10),
++            Expanded(
++              child: Column(
++                mainAxisSize: MainAxisSize.min,
++                crossAxisAlignment: CrossAxisAlignment.start,
++                children: [
++                  Text(translate(text),
++                      style: TextStyle(
++                          fontSize: 13,
++                          fontWeight:
++                              selected ? FontWeight.w600 : FontWeight.normal)),
++                  Text(translate(detail),
++                      style: TextStyle(fontSize: 11, color: theme.hintColor)),
++                ],
++              ),
++            ),
++            if (selected)
++              const Icon(Icons.check_rounded, size: 16, color: _kChatAccent),
++          ],
++        ),
++      );
++    }
++
++    return Obx(() {
++      final dock = chatModel.chatDock.value;
++      return PopupMenuButton<String>(
++        tooltip: translate('Where the chat shows: floating, or docked on a '
++            'side of the window. The choice is kept for later sessions.'),
++        position: PopupMenuPosition.under,
++        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
++        onSelected: chatModel.setChatDock,
++        itemBuilder: (_) => [
++          item(ChatModel.kChatDockFloat, 'Floating',
++              'A small window over the remote screen'),
++          item(ChatModel.kChatDockLeft, 'Dock on the left',
++              'A panel beside the remote screen'),
++          item(ChatModel.kChatDockRight, 'Dock on the right',
++              'A panel beside the remote screen'),
++        ],
++        child: Container(
++          height: 30,
++          padding: const EdgeInsets.symmetric(horizontal: 8),
++          decoration: BoxDecoration(
++            border: Border.all(color: theme.dividerColor),
++            borderRadius: BorderRadius.circular(8),
++          ),
++          child: Row(
++            mainAxisSize: MainAxisSize.min,
++            children: [
++              Icon(iconFor(dock), size: 15, color: theme.hintColor),
++              const SizedBox(width: 6),
++              Text(translate(labelFor(dock)),
++                  style: const TextStyle(fontSize: 12)),
++              Icon(Icons.arrow_drop_down_rounded,
++                  size: 18, color: theme.hintColor),
++            ],
++          ),
++        ),
++      );
++    });
++  }
++}
++
++/// The chat as a panel on one side of the remote window. Drag its inner edge
++/// to make it wider or narrower.
++class DockedChatPanel extends StatelessWidget {
++  final ChatModel chatModel;
++  final bool onLeft;
++  final String subtitle;
++
++  const DockedChatPanel({
++    Key? key,
++    required this.chatModel,
++    required this.onLeft,
++    this.subtitle = '',
++  }) : super(key: key);
++
++  @override
++  Widget build(BuildContext context) {
++    final theme = Theme.of(context);
++    final panel = Expanded(
++      child: Material(
++        color: theme.scaffoldBackgroundColor,
++        child: Column(
++          children: [
++            ChatPanelHeader(chatModel: chatModel, subtitle: subtitle),
++            Expanded(child: ChatPage(chatModel: chatModel)),
++          ],
++        ),
++      ),
++    );
++    final handle = _ResizeHandle(chatModel: chatModel, onLeft: onLeft);
++    return Obx(() => SizedBox(
++          width: chatModel.dockedChatWidth.value,
++          child: Row(
++            children: onLeft ? [panel, handle] : [handle, panel],
++          ),
++        ));
++  }
++}
++
++class _ResizeHandle extends StatefulWidget {
++  final ChatModel chatModel;
++  final bool onLeft;
++  const _ResizeHandle({Key? key, required this.chatModel, required this.onLeft})
++      : super(key: key);
++
++  @override
++  State<_ResizeHandle> createState() => _ResizeHandleState();
++}
++
++class _ResizeHandleState extends State<_ResizeHandle> {
++  bool _hover = false;
++  bool _dragging = false;
++
++  @override
++  Widget build(BuildContext context) {
++    final theme = Theme.of(context);
++    final lit = _hover || _dragging;
++    return MouseRegion(
++      cursor: SystemMouseCursors.resizeColumn,
++      onEnter: (_) => setState(() => _hover = true),
++      onExit: (_) => setState(() => _hover = false),
++      child: GestureDetector(
++        behavior: HitTestBehavior.opaque,
++        onHorizontalDragStart: (_) => setState(() => _dragging = true),
++        onHorizontalDragUpdate: (d) {
++          final w = widget.chatModel.dockedChatWidth.value;
++          widget.chatModel
++              .setDockedChatWidth(widget.onLeft ? w + d.delta.dx : w - d.delta.dx);
++        },
++        onHorizontalDragEnd: (_) {
++          setState(() => _dragging = false);
++          widget.chatModel.setDockedChatWidth(
++              widget.chatModel.dockedChatWidth.value,
++              save: true);
++        },
++        child: Container(
++          width: 5,
++          color: lit ? _kChatAccent.withOpacity(0.5) : theme.dividerColor,
++        ),
++      ),
++    );
++  }
++}
+diff --git a/flutter/lib/desktop/widgets/remote_toolbar.dart b/flutter/lib/desktop/widgets/remote_toolbar.dart
+index 9d75d905b..706c5055a 100644
+--- a/flutter/lib/desktop/widgets/remote_toolbar.dart
++++ b/flutter/lib/desktop/widgets/remote_toolbar.dart
+@@ -324,52 +324,142 @@ class ToolbarState {
+   }
+ }
+ 
++/// ITKJ Remote: one dark command bar in both app themes. Every button carries
++/// a label, buttons are grouped by what they do, and each opens a titled
++/// panel.
+ class _ToolbarTheme {
+-  static const Color blueColor = MyTheme.button;
+-  static const Color hoverBlueColor = MyTheme.accent;
+-  static Color inactiveColor = Colors.grey[800]!;
+-  static Color hoverInactiveColor = Colors.grey[850]!;
++  static const Color barColor = Color(0xFF17212E);
++  static const Color barBorder = Color(0xFF2C3B4E);
++  static const Color menuColor = Color(0xFF1C2735);
++  static const Color fg = Color(0xFFE6ECF3);
++  static const Color fgMuted = Color(0xFF94A3B5);
++  static const Color hoverBg = Color(0xFF283749);
++  static const Color tileBg = Color(0xFF233041);
++  static const Color tileHoverBg = Color(0xFF2E3F55);
++  static const Color accent = Color(0xFF2F7BF6);
++  static const Color accentHover = Color(0xFF4B8EFA);
++  static const Color danger = Color(0xFFE5484D);
++  static const Color dangerHover = Color(0xFFF0595E);
++  static const Color dangerFg = Color(0xFFFF9C9F);
++  static const Color success = Color(0xFF2EA66A);
++  static const Color successFg = Color(0xFF7FE0AC);
++  static const Color warning = Color(0xFFE0A100);
++  static const Color warningFg = Color(0xFFFFD36B);
++  static const Color separator = Color(0x33FFFFFF);
++
++  // Names kept from upstream for the monitor tiles and the collapse handle.
++  static const Color blueColor = accent;
++  static const Color hoverBlueColor = accentHover;
++  static const Color inactiveColor = tileBg;
++  static const Color hoverInactiveColor = tileHoverBg;
++  static const Color redColor = danger;
+ 
+-  static const Color redColor = Colors.redAccent;
+-  static const Color hoverRedColor = Colors.red;
+   // kMinInteractiveDimension
+   static const double height = 20.0;
+-  static const double dividerHeight = 12.0;
+ 
++  // Size of the monitor map and monitor tiles.
+   static const double buttonSize = 32;
+   static const double buttonHMargin = 2;
+   static const double buttonVMargin = 6;
+   static const double iconRadius = 8;
+-  static const double elevation = 3;
+-
+-  static double dividerSpaceToAction = isWindows ? 8 : 14;
+-
+-  static double menuBorderRadius = isWindows ? 5.0 : 7.0;
+-  static EdgeInsets menuPadding = isWindows
+-      ? EdgeInsets.fromLTRB(4, 12, 4, 12)
+-      : EdgeInsets.fromLTRB(6, 14, 6, 14);
+-  static const double menuButtonBorderRadius = 3.0;
+-
+-  static Color borderColor(BuildContext context) =>
+-      MyTheme.color(context).border3 ?? MyTheme.border;
+-
+-  static Color? dividerColor(BuildContext context) =>
+-      MyTheme.color(context).divider;
++  static const double elevation = 6;
++
++  // A labeled toolbar button: icon above a short label.
++  static const double faceWidth = 58;
++  static const double faceHeight = 48;
++  static const double faceIconSize = 20;
++  static const double faceLabelSize = 10.5;
++  static const double faceMargin = 2;
++
++  static const double menuBorderRadius = 10.0;
++  static const EdgeInsets menuPadding = EdgeInsets.fromLTRB(6, 8, 6, 8);
++  static const double menuButtonBorderRadius = 6.0;
++
++  static Color borderColor(BuildContext context) => barBorder;
++
++  static Color? dividerColor(BuildContext context) => separator;
++
++  /// The theme the bar and its panels are drawn with: the app's dark theme,
++  /// whatever theme the rest of the viewer uses, so the bar reads the same
++  /// over any remote screen.
++  static ThemeData theme(BuildContext context) {
++    final base = MyTheme.darkTheme;
++    return base.copyWith(
++      colorScheme: base.colorScheme.copyWith(
++        primary: accent,
++        secondary: accent,
++        surface: menuColor,
++      ),
++      iconTheme: const IconThemeData(color: fg, size: 18),
++      tooltipTheme: Theme.of(context).tooltipTheme,
++      checkboxTheme: base.checkboxTheme.copyWith(
++        fillColor: MaterialStateProperty.resolveWith((states) =>
++            states.contains(MaterialState.selected) ? accent : null),
++      ),
++      radioTheme: base.radioTheme.copyWith(
++        fillColor: MaterialStateProperty.resolveWith((states) =>
++            states.contains(MaterialState.selected) ? accent : fgMuted),
++      ),
++      menuButtonTheme: MenuButtonThemeData(
++        style: ButtonStyle(
++          minimumSize: const MaterialStatePropertyAll(Size(64, 34)),
++          padding: const MaterialStatePropertyAll(
++              EdgeInsets.symmetric(horizontal: 12)),
++          foregroundColor: MaterialStateProperty.resolveWith((states) =>
++              states.contains(MaterialState.disabled)
++                  ? fgMuted.withOpacity(0.6)
++                  : fg),
++          iconColor: MaterialStateProperty.resolveWith((states) =>
++              states.contains(MaterialState.disabled)
++                  ? fgMuted.withOpacity(0.6)
++                  : fgMuted),
++          backgroundColor: MaterialStateProperty.resolveWith((states) =>
++              states.contains(MaterialState.hovered) ||
++                      states.contains(MaterialState.focused)
++                  ? hoverBg
++                  : Colors.transparent),
++          overlayColor: const MaterialStatePropertyAll(Colors.transparent),
++          textStyle: const MaterialStatePropertyAll(
++            TextStyle(fontWeight: FontWeight.normal, fontSize: 13.5),
++          ),
++          shape: const MaterialStatePropertyAll(RoundedRectangleBorder(
++              borderRadius: BorderRadius.all(
++                  Radius.circular(_ToolbarTheme.menuButtonBorderRadius)))),
++        ),
++      ),
++      dividerTheme: const DividerThemeData(
++        space: 12,
++        thickness: 1,
++        color: separator,
++      ),
++      menuBarTheme: const MenuBarThemeData(
++        style: MenuStyle(
++          padding: MaterialStatePropertyAll(EdgeInsets.zero),
++          elevation: MaterialStatePropertyAll(0),
++          backgroundColor: MaterialStatePropertyAll(Colors.transparent),
++          shape: MaterialStatePropertyAll(BeveledRectangleBorder()),
++        ),
++      ),
++    );
++  }
+ 
+   static MenuStyle defaultMenuStyle(BuildContext context) => MenuStyle(
+-        side: MaterialStateProperty.all(BorderSide(
+-          width: 1,
+-          color: borderColor(context),
+-        )),
+-        shape: MaterialStatePropertyAll(RoundedRectangleBorder(
+-            borderRadius:
+-                BorderRadius.circular(_ToolbarTheme.menuBorderRadius))),
+-        padding: MaterialStateProperty.all(_ToolbarTheme.menuPadding),
++        backgroundColor: const MaterialStatePropertyAll(menuColor),
++        surfaceTintColor: const MaterialStatePropertyAll(Colors.transparent),
++        elevation: const MaterialStatePropertyAll(10),
++        shadowColor: MaterialStatePropertyAll(Colors.black.withOpacity(0.5)),
++        side: const MaterialStatePropertyAll(
++            BorderSide(width: 1, color: barBorder)),
++        shape: const MaterialStatePropertyAll(RoundedRectangleBorder(
++            borderRadius: BorderRadius.all(
++                Radius.circular(_ToolbarTheme.menuBorderRadius)))),
++        padding: const MaterialStatePropertyAll(_ToolbarTheme.menuPadding),
+       );
+   static final defaultMenuButtonStyle = ButtonStyle(
+     backgroundColor: MaterialStatePropertyAll(Colors.transparent),
+     padding: MaterialStatePropertyAll(EdgeInsets.zero),
+     overlayColor: MaterialStatePropertyAll(Colors.transparent),
++    minimumSize: MaterialStatePropertyAll(Size.zero),
+   );
+ 
+   static Widget borderWrapper(
+@@ -387,6 +477,266 @@ class _ToolbarTheme {
+   }
+ }
+ 
++/// ITKJ Remote: what a labeled toolbar button says about its state.
++enum _Tone {
++  /// An ordinary button.
++  normal,
++
++  /// Switched on, or its panel is open.
++  active,
++
++  /// Ends something (the session).
++  danger,
++
++  /// Something is running that the button stops (recording).
++  dangerActive,
++
++  /// A call is connected.
++  success,
++
++  /// Waiting for the other side (a call is ringing).
++  warning,
++}
++
++({Color bg, Color fg}) _toneColors(_Tone tone, bool hover) {
++  switch (tone) {
++    case _Tone.active:
++      return (
++        bg: hover ? _ToolbarTheme.accentHover : _ToolbarTheme.accent,
++        fg: Colors.white
++      );
++    case _Tone.danger:
++      return (
++        bg: hover
++            ? _ToolbarTheme.danger
++            : _ToolbarTheme.danger.withOpacity(0.16),
++        fg: hover ? Colors.white : _ToolbarTheme.dangerFg
++      );
++    case _Tone.dangerActive:
++      return (
++        bg: hover ? _ToolbarTheme.dangerHover : _ToolbarTheme.danger,
++        fg: Colors.white
++      );
++    case _Tone.success:
++      return (
++        bg: hover
++            ? _ToolbarTheme.success
++            : _ToolbarTheme.success.withOpacity(0.22),
++        fg: hover ? Colors.white : _ToolbarTheme.successFg
++      );
++    case _Tone.warning:
++      return (
++        bg: hover
++            ? _ToolbarTheme.warning.withOpacity(0.45)
++            : _ToolbarTheme.warning.withOpacity(0.22),
++        fg: _ToolbarTheme.warningFg
++      );
++    case _Tone.normal:
++      return (
++        bg: hover ? _ToolbarTheme.hoverBg : Colors.transparent,
++        fg: _ToolbarTheme.fg
++      );
++  }
++}
++
++/// ITKJ Remote: the face of a toolbar button, an icon above a one-word label.
++class _ToolbarFace extends StatelessWidget {
++  final Widget icon;
++  final String label;
++  final _Tone tone;
++  final bool hover;
++  final bool showChevron;
++  final int badge;
++
++  const _ToolbarFace({
++    Key? key,
++    required this.icon,
++    required this.label,
++    required this.tone,
++    required this.hover,
++    this.showChevron = false,
++    this.badge = 0,
++  }) : super(key: key);
++
++  @override
++  Widget build(BuildContext context) {
++    final colors = _toneColors(tone, hover);
++    Widget iconPart = IconTheme(
++      data: IconThemeData(color: colors.fg, size: _ToolbarTheme.faceIconSize),
++      child: SizedBox(
++        height: _ToolbarTheme.faceIconSize + 2,
++        child: Center(child: icon),
++      ),
++    );
++    if (badge > 0) {
++      iconPart = Stack(
++        clipBehavior: Clip.none,
++        children: [
++          iconPart,
++          Positioned(
++            right: -9,
++            top: -4,
++            child: Container(
++              constraints: const BoxConstraints(minWidth: 16),
++              height: 16,
++              padding: const EdgeInsets.symmetric(horizontal: 4),
++              decoration: BoxDecoration(
++                color: _ToolbarTheme.danger,
++                borderRadius: BorderRadius.circular(8),
++                border: Border.all(color: _ToolbarTheme.barColor, width: 1.5),
++              ),
++              alignment: Alignment.center,
++              child: Text(
++                badge > 9 ? '9+' : '$badge',
++                style: const TextStyle(
++                    color: Colors.white,
++                    fontSize: 9.5,
++                    height: 1,
++                    fontWeight: FontWeight.w700),
++              ),
++            ),
++          ),
++        ],
++      );
++    }
++    return AnimatedContainer(
++      duration: const Duration(milliseconds: 120),
++      width: _ToolbarTheme.faceWidth,
++      height: _ToolbarTheme.faceHeight,
++      decoration: BoxDecoration(
++        color: colors.bg,
++        borderRadius: BorderRadius.circular(_ToolbarTheme.iconRadius),
++      ),
++      child: Column(
++        mainAxisAlignment: MainAxisAlignment.center,
++        children: [
++          iconPart,
++          const SizedBox(height: 3),
++          Row(
++            mainAxisAlignment: MainAxisAlignment.center,
++            children: [
++              Flexible(
++                child: Text(
++                  label,
++                  maxLines: 1,
++                  overflow: TextOverflow.ellipsis,
++                  style: TextStyle(
++                    color: colors.fg,
++                    fontSize: _ToolbarTheme.faceLabelSize,
++                    height: 1.1,
++                    fontWeight: FontWeight.w500,
++                    letterSpacing: 0.1,
++                  ),
++                ),
++              ),
++              if (showChevron)
++                Icon(Icons.arrow_drop_down_rounded,
++                    size: 12, color: colors.fg.withOpacity(0.7)),
++            ],
++          ),
++        ],
++      ),
++    );
++  }
++}
++
++/// ITKJ Remote: the thin line between groups of toolbar buttons.
++class _ToolbarSeparator extends StatelessWidget {
++  final bool isHorizontal;
++  const _ToolbarSeparator({Key? key, required this.isHorizontal})
++      : super(key: key);
++
++  @override
++  Widget build(BuildContext context) {
++    return Container(
++      width: isHorizontal ? 1 : 30,
++      height: isHorizontal ? 30 : 1,
++      margin: isHorizontal
++          ? const EdgeInsets.symmetric(horizontal: 5)
++          : const EdgeInsets.symmetric(vertical: 5),
++      color: _ToolbarTheme.separator,
++    );
++  }
++}
++
++/// ITKJ Remote: the title at the top of a toolbar panel.
++class _MenuPanelTitle extends StatelessWidget {
++  final String title;
++  final IconData icon;
++  final String? subtitle;
++  const _MenuPanelTitle(
++      {Key? key, required this.title, required this.icon, this.subtitle})
++      : super(key: key);
++
++  @override
++  Widget build(BuildContext context) {
++    return Container(
++      constraints: const BoxConstraints(minWidth: 260),
++      padding: const EdgeInsets.fromLTRB(12, 4, 12, 8),
++      child: Row(
++        mainAxisSize: MainAxisSize.min,
++        children: [
++          Container(
++            width: 26,
++            height: 26,
++            decoration: BoxDecoration(
++              color: _ToolbarTheme.accent.withOpacity(0.18),
++              borderRadius: BorderRadius.circular(7),
++            ),
++            child: Icon(icon, size: 16, color: _ToolbarTheme.accentHover),
++          ),
++          const SizedBox(width: 10),
++          Flexible(
++            child: Column(
++              crossAxisAlignment: CrossAxisAlignment.start,
++              mainAxisSize: MainAxisSize.min,
++              children: [
++                Text(
++                  translate(title),
++                  style: const TextStyle(
++                      color: _ToolbarTheme.fg,
++                      fontSize: 14,
++                      fontWeight: FontWeight.w600),
++                ),
++                if (subtitle != null)
++                  Text(
++                    translate(subtitle!),
++                    style: const TextStyle(
++                        color: _ToolbarTheme.fgMuted, fontSize: 11.5),
++                  ),
++              ],
++            ),
++          ),
++        ],
++      ),
++    );
++  }
++}
++
++/// ITKJ Remote: a section heading inside a toolbar panel.
++class _MenuSection extends StatelessWidget {
++  final String title;
++  final bool first;
++  const _MenuSection(this.title, {Key? key, this.first = false})
++      : super(key: key);
++
++  @override
++  Widget build(BuildContext context) {
++    return Padding(
++      padding: EdgeInsets.fromLTRB(12, first ? 2 : 10, 12, 4),
++      child: Text(
++        translate(title).toUpperCase(),
++        style: const TextStyle(
++          color: _ToolbarTheme.fgMuted,
++          fontSize: 10.5,
++          fontWeight: FontWeight.w600,
++          letterSpacing: 0.9,
++        ),
++      ),
++    );
++  }
++}
++
+ typedef DismissFunc = void Function();
+ 
+ class RemoteMenuEntry {
+@@ -714,7 +1064,9 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
+           key: _toolbarKey,
+           child: collapse.isFalse
+               ? _buildToolbar(context, edge, isHorizontal)
+-              : _buildDraggableCollapse(context, edge, isHorizontal),
++              : Theme(
++                  data: _ToolbarTheme.theme(context),
++                  child: _buildDraggableCollapse(context, edge, isHorizontal)),
+         ),
+       );
+ 
+@@ -773,7 +1125,8 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
+         offstage: _dragging.isTrue,
+         child: Material(
+           elevation: _ToolbarTheme.elevation,
+-          shadowColor: MyTheme.color(context).shadow,
++          shadowColor: Colors.black.withOpacity(0.6),
++          color: _ToolbarTheme.barColor,
+           borderRadius: borderRadius,
+           child: _DraggableShowHide(
+             id: widget.id,
+@@ -802,8 +1155,13 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
+ 
+   Widget _buildToolbar(
+       BuildContext context, _ToolbarEdge edge, bool isHorizontal) {
++    // ITKJ Remote: the buttons come in groups, separated by a thin line:
++    // the bar itself (Pin), what you see (Screens, View), what you do
++    // (Actions, Input), talking to the user (Chat, Call, Record), and End.
+     final List<Widget> toolbarItems = [];
++    final separator = _ToolbarSeparator(isHorizontal: isHorizontal);
+     toolbarItems.add(_PinMenu(state: widget.state));
++    toolbarItems.add(separator);
+     toolbarItems.add(Obx(() {
+       final privacyModeState = PrivacyModeState.find(widget.id);
+       if ((privacyModeState.isEmpty ||
+@@ -834,25 +1192,27 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
+       }
+     }));
+ 
+-    toolbarItems
+-        .add(_ControlMenu(id: widget.id, ffi: widget.ffi, state: widget.state));
+     toolbarItems.add(_DisplayMenu(
+       id: widget.id,
+       ffi: widget.ffi,
+       state: widget.state,
+       setFullscreen: _setFullscreen,
+     ));
++    toolbarItems.add(separator);
++    toolbarItems
++        .add(_ControlMenu(id: widget.id, ffi: widget.ffi, state: widget.state));
+     // Do not show keyboard for camera connection type.
+     if (widget.ffi.connType == ConnType.defaultConn) {
+       toolbarItems.add(_KeyboardMenu(id: widget.id, ffi: widget.ffi));
+     }
++    toolbarItems.add(separator);
+     toolbarItems.add(_ChatMenu(id: widget.id, ffi: widget.ffi));
+     if (!isWeb) {
+       toolbarItems.add(_VoiceCallMenu(id: widget.id, ffi: widget.ffi));
+     }
+     if (!isWeb) toolbarItems.add(_RecordMenu());
++    toolbarItems.add(separator);
+     toolbarItems.add(_CloseMenu(id: widget.id, ffi: widget.ffi));
+-    final toolbarBorderRadius = BorderRadius.all(Radius.circular(4.0));
+     // innerAxis: how the toolbar icons themselves flow.
+     // outerAxis: how the toolbar block and the handle stack against each other
+     // (perpendicular to the dock edge, so the handle hangs off the interior face).
+@@ -861,22 +1221,22 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
+     final spacer = isHorizontal
+         ? SizedBox(width: _ToolbarTheme.buttonHMargin * 2)
+         : SizedBox(height: _ToolbarTheme.buttonHMargin * 2);
++    // The bar hangs from the docked edge: square corners on that side.
++    final barRadius = _barBorderRadius(edge);
+     final toolbarMaterial = Material(
+       elevation: _ToolbarTheme.elevation,
+-      shadowColor: MyTheme.color(context).shadow,
+-      borderRadius: toolbarBorderRadius,
+-      color: Theme.of(context)
+-          .menuBarTheme
+-          .style
+-          ?.backgroundColor
+-          ?.resolve(MaterialState.values.toSet()),
++      shadowColor: Colors.black.withOpacity(0.6),
++      borderRadius: barRadius,
++      color: _ToolbarTheme.barColor,
+       child: SingleChildScrollView(
+         scrollDirection: innerAxis,
+-        child: Theme(
+-          data: themeData(),
+-          child: _ToolbarTheme.borderWrapper(
+-              context,
+-              Flex(
++        child: _ToolbarTheme.borderWrapper(
++            context,
++            Padding(
++              padding: isHorizontal
++                  ? const EdgeInsets.symmetric(horizontal: 4, vertical: 3)
++                  : const EdgeInsets.symmetric(horizontal: 3, vertical: 4),
++              child: Flex(
+                 direction: innerAxis,
+                 mainAxisSize: MainAxisSize.min,
+                 children: [
+@@ -885,8 +1245,8 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
+                   spacer,
+                 ],
+               ),
+-              toolbarBorderRadius),
+-        ),
++            ),
++            barRadius),
+       ),
+     );
+     final handle = _buildDraggableCollapse(context, edge, isHorizontal);
+@@ -896,40 +1256,31 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
+     final children = (edge == _ToolbarEdge.top || edge == _ToolbarEdge.left)
+         ? [toolbarMaterial, handle]
+         : [handle, toolbarMaterial];
+-    return Flex(
+-      direction: outerAxis,
+-      mainAxisSize: MainAxisSize.min,
+-      children: children,
++    return Theme(
++      data: _ToolbarTheme.theme(context),
++      child: Flex(
++        direction: outerAxis,
++        mainAxisSize: MainAxisSize.min,
++        children: children,
++      ),
+     );
+   }
+ 
+-  ThemeData themeData() {
+-    return Theme.of(context).copyWith(
+-      menuButtonTheme: MenuButtonThemeData(
+-        style: ButtonStyle(
+-          minimumSize: MaterialStatePropertyAll(Size(64, 32)),
+-          textStyle: MaterialStatePropertyAll(
+-            TextStyle(fontWeight: FontWeight.normal),
+-          ),
+-          shape: MaterialStatePropertyAll(RoundedRectangleBorder(
+-              borderRadius:
+-                  BorderRadius.circular(_ToolbarTheme.menuButtonBorderRadius))),
+-        ),
+-      ),
+-      dividerTheme: DividerThemeData(
+-        space: _ToolbarTheme.dividerSpaceToAction,
+-        color: _ToolbarTheme.dividerColor(context),
+-      ),
+-      menuBarTheme: MenuBarThemeData(
+-          style: MenuStyle(
+-        padding: MaterialStatePropertyAll(EdgeInsets.zero),
+-        elevation: MaterialStatePropertyAll(0),
+-        shape: MaterialStatePropertyAll(BeveledRectangleBorder()),
+-      ).copyWith(
+-              backgroundColor:
+-                  Theme.of(context).menuBarTheme.style?.backgroundColor)),
+-    );
++  BorderRadius _barBorderRadius(_ToolbarEdge edge) {
++    const r = Radius.circular(12);
++    switch (edge) {
++      case _ToolbarEdge.top:
++        return const BorderRadius.vertical(bottom: r);
++      case _ToolbarEdge.bottom:
++        return const BorderRadius.vertical(top: r);
++      case _ToolbarEdge.left:
++        return const BorderRadius.horizontal(right: r);
++      case _ToolbarEdge.right:
++        return const BorderRadius.horizontal(left: r);
++    }
+   }
++
++  ThemeData themeData() => _ToolbarTheme.theme(context);
+ }
+ 
+ class _PinMenu extends StatelessWidget {
+@@ -940,14 +1291,13 @@ class _PinMenu extends StatelessWidget {
+   Widget build(BuildContext context) {
+     return Obx(
+       () => _IconMenuButton(
+-        assetName: state.pin ? "assets/pinned.svg" : "assets/unpinned.svg",
+-        tooltip: state.pin ? 'Unpin Toolbar' : 'Pin Toolbar',
++        iconData: state.pin ? Icons.push_pin : Icons.push_pin_outlined,
++        label: state.pin ? 'Pinned' : 'Pin',
++        tone: state.pin ? _Tone.active : _Tone.normal,
++        tooltip: state.pin
++            ? 'The toolbar stays open. Click to let it hide while you work.'
++            : 'The toolbar hides while you work. Click to keep it open.',
+         onPressed: state.switchPin,
+-        color:
+-            state.pin ? _ToolbarTheme.blueColor : _ToolbarTheme.inactiveColor,
+-        hoverColor: state.pin
+-            ? _ToolbarTheme.hoverBlueColor
+-            : _ToolbarTheme.hoverInactiveColor,
+       ),
+     );
+   }
+@@ -961,16 +1311,14 @@ class _MobileActionMenu extends StatelessWidget {
+   Widget build(BuildContext context) {
+     if (!ffi.ffiModel.isPeerAndroid) return Offstage();
+     return Obx(() => _IconMenuButton(
+-          assetName: 'assets/actions_mobile.svg',
++          iconData: Icons.phone_android_rounded,
++          label: 'Mobile',
++          tone: ffi.dialogManager.mobileActionsOverlayVisible.isTrue
++              ? _Tone.active
++              : _Tone.normal,
+           tooltip: 'Mobile Actions',
+           onPressed: () => ffi.dialogManager.setMobileActionsOverlayVisible(
+               !ffi.dialogManager.mobileActionsOverlayVisible.value),
+-          color: ffi.dialogManager.mobileActionsOverlayVisible.isTrue
+-              ? _ToolbarTheme.blueColor
+-              : _ToolbarTheme.inactiveColor,
+-          hoverColor: ffi.dialogManager.mobileActionsOverlayVisible.isTrue
+-              ? _ToolbarTheme.hoverBlueColor
+-              : _ToolbarTheme.hoverInactiveColor,
+         ));
+   }
+ }
+@@ -1023,34 +1371,23 @@ class _MainMonitorSwitchButton extends StatelessWidget {
+ 
+       return _IconMenuButton(
+         tooltip: cycle.tooltip,
+-        color: _ToolbarTheme.blueColor,
+-        hoverColor: _ToolbarTheme.hoverBlueColor,
++        label: '${translate('Screen')} $label',
+         onPressed: cycle.next,
+-        icon: SizedBox(
+-          width: _ToolbarTheme.buttonSize,
+-          height: _ToolbarTheme.buttonSize,
+-          child: Stack(
+-            alignment: const Alignment(0, -0.125),
+-            children: [
+-              SvgPicture.asset(
+-                'assets/display_switcher.svg',
+-                colorFilter:
+-                    const ColorFilter.mode(Colors.white, BlendMode.srcIn),
+-                width: _ToolbarTheme.buttonSize,
+-                height: _ToolbarTheme.buttonSize,
+-              ),
+-              Text(
+-                label,
+-                textAlign: TextAlign.center,
+-                style: const TextStyle(
+-                  color: Colors.black,
+-                  fontSize: 11,
+-                  height: 1,
+-                  fontWeight: FontWeight.bold,
+-                ),
++        icon: Stack(
++          alignment: const Alignment(0, -0.35),
++          children: [
++            const Icon(Icons.desktop_windows_outlined),
++            Text(
++              label,
++              textAlign: TextAlign.center,
++              style: const TextStyle(
++                color: _ToolbarTheme.fg,
++                fontSize: 9,
++                height: 1,
++                fontWeight: FontWeight.bold,
+               ),
+-            ],
+-          ),
++            ),
++          ],
+         ),
+       );
+     });
+@@ -1082,7 +1419,9 @@ class _MonitorMenu extends StatelessWidget {
+         ? buildMultiMonitorMenu(context)
+         : Obx(() => buildMonitorMenu(context));
+     final quarterTurns = _monitorMenuQuarterTurns(edge);
+-    if (quarterTurns == 0) return child;
++    // ITKJ Remote: the labeled Screens button reads the same on every edge;
++    // only a row of monitor tiles in the bar itself turns with a side edge.
++    if (quarterTurns == 0 || !showMonitorsToolbar) return child;
+     return RotatedBox(
+       quarterTurns: quarterTurns,
+       child: child,
+@@ -1090,19 +1429,15 @@ class _MonitorMenu extends StatelessWidget {
+   }
+ 
+   Widget buildMonitorMenu(BuildContext context) {
+-    final width = SimpleWrapper<double>(0);
+-    final monitorsIcon =
+-        globalMonitorsWidget(width, Colors.white, Colors.black38);
++    // Read through the observable count, so the Obx around this rebuilds.
++    final count = ffi.ffiModel.pi.displaysCount.value;
+     return _IconSubmenuButton(
+-        tooltip: 'Select Monitor',
+-        icon: monitorsIcon,
++        tooltip: "Choose which of the device's screens to show",
++        label: 'Screens',
++        iconData: Icons.desktop_windows_outlined,
++        menuTitle: 'Screens',
++        menuSubtitle: '$count screens on this device',
+         ffi: ffi,
+-        width: width.value,
+-        color: _ToolbarTheme.blueColor,
+-        hoverColor: _ToolbarTheme.hoverBlueColor,
+-        menuStyle: MenuStyle(
+-            padding:
+-                MaterialStatePropertyAll(EdgeInsets.symmetric(horizontal: 6))),
+         menuChildrenGetter: (_) => [buildMonitorSubmenuWidget(context)]);
+   }
+ 
+@@ -1113,8 +1448,12 @@ class _MonitorMenu extends StatelessWidget {
+   Widget buildMonitorSubmenuWidget(BuildContext context) {
+     return Column(
+       mainAxisSize: MainAxisSize.min,
++      crossAxisAlignment: CrossAxisAlignment.start,
+       children: [
+-        Row(children: buildMonitorList(context, false)),
++        Padding(
++          padding: const EdgeInsets.symmetric(horizontal: 6),
++          child: Row(children: buildMonitorList(context, false)),
++        ),
+         supportIndividualWindows ? Divider() : Offstage(),
+         supportIndividualWindows ? chooseDisplayBehavior() : Offstage(),
+       ],
+@@ -1310,49 +1649,193 @@ class _ControlMenu extends StatelessWidget {
+   @override
+   Widget build(BuildContext context) {
+     return _IconSubmenuButton(
+-        tooltip: 'Control Actions',
+-        svg: "assets/actions.svg",
+-        color: _ToolbarTheme.blueColor,
+-        hoverColor: _ToolbarTheme.hoverBlueColor,
++        tooltip: 'Send keys to the device, restart it, and open other tools',
++        label: 'Actions',
++        iconData: Icons.bolt_rounded,
++        menuTitle: 'Actions',
+         ffi: ffi,
+-        menuChildrenGetter: (_) => toolbarControls(context, id, ffi).map((e) {
+-              if (e.divider) {
+-                return Divider();
+-              } else {
+-                final hint = e.actionId == null
+-                    ? null
+-                    : ShortcutDisplay.formatFor(e.actionId!);
+-                final child = hint == null
+-                    ? e.child
+-                    : Row(
+-                        mainAxisSize: MainAxisSize.min,
+-                        children: [
+-                          Flexible(child: e.child),
+-                          Flexible(
+-                            child: Padding(
+-                              padding: const EdgeInsets.only(left: 16),
+-                              child: Text(
+-                                hint,
+-                                maxLines: 1,
+-                                overflow: TextOverflow.ellipsis,
+-                                style: Theme.of(context)
+-                                    .textTheme
+-                                    .bodySmall
+-                                    ?.copyWith(
+-                                      color: Theme.of(context).hintColor,
+-                                    ),
+-                              ),
+-                            ),
+-                          ),
+-                        ],
+-                      );
+-                return MenuButton(
+-                    child: child,
+-                    onPressed: e.onPressed,
+-                    ffi: ffi,
+-                    trailingIcon: e.trailingIcon);
++        menuChildrenGetter: (_) => _buildPanel(context));
++  }
++
++  // ITKJ Remote: the actions as labeled tiles in three sections. Hover a
++  // tile for what it does.
++  List<Widget> _buildPanel(BuildContext context) {
++    final entries =
++        toolbarControls(context, id, ffi).where((e) => !e.divider).toList();
++    final children = <Widget>[];
++    const groups = [
++      (TMenuGroup.keys, 'Send keys'),
++      (TMenuGroup.device, 'Device'),
++      (TMenuGroup.tools, 'Tools'),
++    ];
++    // The keys people reach for most come first.
++    const leading = [
++      kShortcutActionSendCtrlAltDel,
++      kShortcutActionInsertLock,
++      kShortcutActionSendClipboardKeystrokes,
++    ];
++    int rank(TTextMenu e) {
++      final i = leading.indexOf(e.actionId ?? '');
++      return i < 0 ? leading.length : i;
++    }
++
++    var first = true;
++    for (final g in groups) {
++      final inGroup = entries.where((e) => e.group == g.$1).toList();
++      final items = <TTextMenu>[
++        for (var r = 0; r <= leading.length; r++)
++          ...inGroup.where((e) => rank(e) == r),
++      ];
++      if (items.isEmpty) continue;
++      children.add(_MenuSection(g.$2, first: first));
++      first = false;
++      children.add(_ActionTileGrid(entries: items, ffi: ffi));
++    }
++    // Anything without a section (a later upstream addition) still shows.
++    final rest = entries.where((e) => e.group == null).toList();
++    if (rest.isNotEmpty) {
++      children.add(_MenuSection('More', first: first));
++      for (final e in rest) {
++        children.add(MenuButton(
++            child: e.child,
++            onPressed: e.onPressed,
++            ffi: ffi,
++            trailingIcon: e.trailingIcon));
++      }
++    }
++    return children;
++  }
++}
++
++/// ITKJ Remote: a grid of action tiles, three to a row.
++class _ActionTileGrid extends StatelessWidget {
++  final List<TTextMenu> entries;
++  final FFI ffi;
++  const _ActionTileGrid({Key? key, required this.entries, required this.ffi})
++      : super(key: key);
++
++  static const double tileWidth = 104;
++  static const double tileHeight = 72;
++  static const double gap = 6;
++
++  @override
++  Widget build(BuildContext context) {
++    return Padding(
++      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
++      child: SizedBox(
++        width: tileWidth * 3 + gap * 2,
++        child: Wrap(
++          spacing: gap,
++          runSpacing: gap,
++          children: entries.map((e) => _ActionTile(entry: e, ffi: ffi)).toList(),
++        ),
++      ),
++    );
++  }
++}
++
++class _ActionTile extends StatelessWidget {
++  final TTextMenu entry;
++  final FFI ffi;
++  const _ActionTile({Key? key, required this.entry, required this.ffi})
++      : super(key: key);
++
++  @override
++  Widget build(BuildContext context) {
++    final hint = entry.actionId == null
++        ? null
++        : ShortcutDisplay.formatFor(entry.actionId!);
++    final tipParts = <String>[
++      if (entry.tip != null) translate(entry.tip!),
++      if (hint != null) '${translate('Shortcut')}: $hint',
++    ];
++    Widget tile(bool active) {
++      final enabled = entry.onPressed != null;
++      final button = MenuItemButton(
++        onPressed: enabled
++            ? () {
++                _menuDismissCallback(ffi);
++                entry.onPressed?.call();
+               }
+-            }).toList());
++            : null,
++        style: ButtonStyle(
++          fixedSize: const MaterialStatePropertyAll(
++              Size(_ActionTileGrid.tileWidth, _ActionTileGrid.tileHeight)),
++          minimumSize: const MaterialStatePropertyAll(Size.zero),
++          padding: const MaterialStatePropertyAll(
++              EdgeInsets.symmetric(horizontal: 6, vertical: 6)),
++          alignment: Alignment.center,
++          backgroundColor: MaterialStateProperty.resolveWith((states) {
++            if (active) {
++              return _ToolbarTheme.accent.withOpacity(
++                  states.contains(MaterialState.hovered) ? 0.55 : 0.4);
++            }
++            return states.contains(MaterialState.hovered) ||
++                    states.contains(MaterialState.focused)
++                ? _ToolbarTheme.tileHoverBg
++                : _ToolbarTheme.tileBg;
++          }),
++          foregroundColor: MaterialStatePropertyAll(enabled
++              ? _ToolbarTheme.fg
++              : _ToolbarTheme.fgMuted.withOpacity(0.6)),
++          shape: MaterialStatePropertyAll(RoundedRectangleBorder(
++            borderRadius: BorderRadius.circular(8),
++            side: BorderSide(
++                color: active ? _ToolbarTheme.accent : Colors.transparent),
++          )),
++        ),
++        child: SizedBox(
++          width: _ActionTileGrid.tileWidth - 12,
++          child: Column(
++            mainAxisAlignment: MainAxisAlignment.center,
++            children: [
++              Icon(entry.icon ?? Icons.bolt_rounded,
++                  size: 22,
++                  color: enabled
++                      ? (active ? Colors.white : _ToolbarTheme.accentHover)
++                      : _ToolbarTheme.fgMuted.withOpacity(0.6)),
++              const SizedBox(height: 6),
++              DefaultTextStyle.merge(
++                textAlign: TextAlign.center,
++                maxLines: 2,
++                overflow: TextOverflow.ellipsis,
++                style: const TextStyle(fontSize: 11.5, height: 1.15),
++                child: Center(child: entry.child),
++              ),
++            ],
++          ),
++        ),
++      );
++      Widget result = button;
++      if (entry.trailingIcon != null) {
++        // The OS password tile carries a pencil to change the saved password.
++        result = Stack(
++          clipBehavior: Clip.none,
++          children: [
++            button,
++            Positioned(
++              right: 0,
++              top: 0,
++              child: SizedBox(
++                width: 28,
++                height: 28,
++                child: FittedBox(child: entry.trailingIcon),
++              ),
++            ),
++          ],
++        );
++      }
++      if (tipParts.isEmpty) return result;
++      return Tooltip(
++        message: tipParts.join('\n'),
++        waitDuration: const Duration(milliseconds: 350),
++        child: result,
++      );
++    }
++
++    final active = entry.active;
++    if (active == null) return tile(false);
++    return Obx(() => tile(active.value));
+   }
+ }
+ 
+@@ -1548,7 +2031,10 @@ class ScreenAdjustor {
+         horizontalEdges = windowEdge * 2;
+         verticalEdges = kDesktopRemoteTabBarHeight + windowEdge * 2;
+       } else {
+-        horizontalEdges = CanvasModel.leftToEdge + CanvasModel.rightToEdge;
++        horizontalEdges = CanvasModel.leftToEdge +
++            CanvasModel.rightToEdge +
++            canvasModel.dockInsetLeft +
++            canvasModel.dockInsetRight;
+         verticalEdges = CanvasModel.topToEdge + CanvasModel.bottomToEdge;
+       }
+       final width = (canvasModel.getDisplayWidth() * canvasModel.scale +
+@@ -1759,9 +2245,11 @@ class _DisplayMenuState extends State<_DisplayMenu> {
+     final colorScheme = Theme.of(context).colorScheme;
+     menuChildrenGetter(_IconSubmenuButtonState state) {
+       final menuChildren = <Widget>[
++        _MenuSection('Size', first: true),
+         _screenAdjustor.adjustWindow(context),
+         viewStyle(customPercent: _customPercent),
+         scrollStyle(state, colorScheme),
++        _MenuSection('Picture'),
+         imageQuality(),
+         codec(),
+         if (ffi.connType == ConnType.defaultConn)
+@@ -1777,7 +2265,7 @@ class _DisplayMenuState extends State<_DisplayMenu> {
+             child: Text(translate("Virtual display")),
+           ),
+         if (ffi.connType == ConnType.defaultConn) cursorToggles(),
+-        Divider(),
++        _MenuSection('Options'),
+         toggles(),
+       ];
+       // privacy mode
+@@ -1813,11 +2301,11 @@ class _DisplayMenuState extends State<_DisplayMenu> {
+     }
+ 
+     return _IconSubmenuButton(
+-      tooltip: 'Display Settings',
+-      svg: "assets/display.svg",
++      tooltip: 'Screen size, picture quality, and display options',
++      label: 'View',
++      iconData: Icons.aspect_ratio_rounded,
++      menuTitle: 'View',
+       ffi: widget.ffi,
+-      color: _ToolbarTheme.blueColor,
+-      hoverColor: _ToolbarTheme.hoverBlueColor,
+       menuChildrenGetter: menuChildrenGetter,
+     );
+   }
+@@ -1827,14 +2315,16 @@ class _DisplayMenuState extends State<_DisplayMenu> {
+         future: toolbarViewStyle(context, widget.id, widget.ffi),
+         hasData: (data) {
+           final v = data as List<TRadioMenu<String>>;
+-          final bool isCustomSelected = v.isNotEmpty
+-              ? v.first.groupValue == kRemoteViewStyleCustom
+-              : false;
+           return Column(children: [
+             ...v.map((e) {
+               final isCustom = e.value == kRemoteViewStyleCustom;
+-              final child =
+-                  isCustom ? Text(translate('Scale custom')) : e.child;
++              // ITKJ Remote: plain names for upstream's "Scale original",
++              // "Scale adaptive", and "Scale custom".
++              final child = Text(translate(isCustom
++                  ? 'Custom size'
++                  : e.value == kRemoteViewStyleAdaptive
++                      ? 'Fit to window'
++                      : 'Original size'));
+               // Whether the current selection is already custom
+               final bool isGroupCustomSelected =
+                   e.groupValue == kRemoteViewStyleCustom;
+@@ -1857,8 +2347,6 @@ class _DisplayMenuState extends State<_DisplayMenu> {
+                   // When entering custom, keep submenu open to show the slider controls
+                   closeOnActivate: !keepOpenForThisItem);
+             }).toList(),
+-            // Only show a divider when custom is NOT selected
+-            if (!isCustomSelected) Divider(),
+             _customControlsIfCustomSelected(
+                 onChanged: (v) => customPercent.value = v),
+           ]);
+@@ -1920,9 +2408,12 @@ class _DisplayMenuState extends State<_DisplayMenu> {
+         state.setState(() {});
+       }
+ 
+-      return Obx(() => Column(children: [
++      return Obx(() => Column(
++              crossAxisAlignment: CrossAxisAlignment.start,
++              children: [
++            _MenuSection('Scrolling'),
+             RdoMenuButton<String>(
+-              child: Text(translate('ScrollAuto')),
++              child: Text(translate('Scroll automatically')),
+               value: kRemoteScrollStyleAuto,
+               groupValue: groupValue,
+               onChanged: widget.ffi.canvasModel.imageOverflow.value
+@@ -1932,7 +2423,7 @@ class _DisplayMenuState extends State<_DisplayMenu> {
+               ffi: widget.ffi,
+             ),
+             RdoMenuButton<String>(
+-              child: Text(translate('Scrollbar')),
++              child: Text(translate('Scroll bars')),
+               value: kRemoteScrollStyleBar,
+               groupValue: groupValue,
+               onChanged: widget.ffi.canvasModel.imageOverflow.value
+@@ -1943,7 +2434,7 @@ class _DisplayMenuState extends State<_DisplayMenu> {
+             ),
+             if (!isWeb) ...[
+               RdoMenuButton<String>(
+-                child: Text(translate('ScrollEdge')),
++                child: Text(translate('Scroll at the edges')),
+                 value: kRemoteScrollStyleEdge,
+                 groupValue: groupValue,
+                 closeOnActivate: false,
+@@ -1960,7 +2451,6 @@ class _DisplayMenuState extends State<_DisplayMenu> {
+                     colorScheme: colorScheme,
+                   )),
+             ],
+-            Divider(),
+           ]));
+     });
+   }
+@@ -2012,8 +2502,8 @@ class _DisplayMenuState extends State<_DisplayMenu> {
+         hasData: (data) {
+           final v = data as List<TToggleMenu>;
+           if (v.isEmpty) return Offstage();
+-          return Column(children: [
+-            Divider(),
++          return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
++            _MenuSection('Cursor'),
+             ...v
+                 .map((e) => CkbMenuButton(
+                     value: e.value,
+@@ -2567,28 +3057,26 @@ class _KeyboardMenu extends StatelessWidget {
+               child: e.child,
+               ffi: ffi) as Widget)
+           .toList();
+-      if (toggles.isNotEmpty) {
+-        toggles.add(Divider());
+-      }
+       return toggles;
+     }
+ 
+     return _IconSubmenuButton(
+-        tooltip: 'Keyboard Settings',
+-        svg: "assets/keyboard_mouse.svg",
++        tooltip: 'Keyboard mode, view only, and mouse options',
++        label: 'Input',
++        iconData: Icons.keyboard_outlined,
++        menuTitle: 'Keyboard and mouse',
+         ffi: ffi,
+-        color: _ToolbarTheme.blueColor,
+-        hoverColor: _ToolbarTheme.hoverBlueColor,
+         menuChildrenGetter: (_) => [
++              _MenuSection('Keyboard mode', first: true),
+               keyboardMode(),
+               localKeyboardType(),
+               inputSource(),
+-              Divider(),
++              _MenuSection('Control'),
+               viewMode(),
+               if ([kPeerPlatformWindows, kPeerPlatformMacOS, kPeerPlatformLinux]
+                   .contains(pi.platform))
+                 showMyCursor(),
+-              Divider(),
++              _MenuSection('Mouse'),
+               ...toolbarToggles(),
+               ...mouseSpeed(),
+               ...mobileActions(),
+@@ -2709,7 +3197,7 @@ class _KeyboardMenu extends StatelessWidget {
+     if (supportedInputSourceList.length < 2) return Offstage();
+     final inputSource = stateGlobal.getInputSource();
+     final enabled = !ffi.ffiModel.viewOnly;
+-    final children = <Widget>[Divider()];
++    final children = <Widget>[_MenuSection('Input source')];
+     children.addAll(supportedInputSourceList.map((e) {
+       final d = e as List<dynamic>;
+       return RdoMenuButton<String>(
+@@ -2752,7 +3240,7 @@ class _KeyboardMenu extends StatelessWidget {
+               }
+             : null,
+         ffi: ffi,
+-        child: Text(translate('View Mode')));
++        child: Text(translate('View only')));
+   }
+ 
+   showMyCursor() {
+@@ -2834,38 +3322,28 @@ class _ChatMenuState extends State<_ChatMenu> {
+   // Using in StatelessWidget got `Looking up a deactivated widget's ancestor is unsafe`.
+   final chatButtonKey = GlobalKey();
+ 
++  // ITKJ Remote: one click opens or hides the chat (floating, or docked on
++  // a side of the window: see the chat's Position menu). Voice calls have
++  // their own Call button.
+   @override
+   Widget build(BuildContext context) {
+-    if (isWeb) {
+-      return buildTextChatButton();
+-    } else {
+-      return _IconSubmenuButton(
+-          tooltip: 'Chat',
+-          key: chatButtonKey,
+-          svg: 'assets/chat.svg',
+-          ffi: widget.ffi,
+-          color: _ToolbarTheme.blueColor,
+-          hoverColor: _ToolbarTheme.hoverBlueColor,
+-          menuChildrenGetter: (_) => [textChat(), voiceCall()]);
+-    }
+-  }
+-
+-  buildTextChatButton() {
+-    return _IconMenuButton(
+-      assetName: 'assets/message_24dp_5F6368.svg',
+-      tooltip: 'Text chat',
+-      key: chatButtonKey,
+-      onPressed: _textChatOnPressed,
+-      color: _ToolbarTheme.blueColor,
+-      hoverColor: _ToolbarTheme.hoverBlueColor,
+-    );
+-  }
+-
+-  textChat() {
+-    return MenuButton(
+-        child: Text(translate('Text chat')),
+-        ffi: widget.ffi,
+-        onPressed: _textChatOnPressed);
++    final chatModel = widget.ffi.chatModel;
++    return Obx(() {
++      final visible = chatModel.chatVisible.value;
++      return _IconMenuButton(
++        key: chatButtonKey,
++        iconData: visible
++            ? Icons.chat_bubble_rounded
++            : Icons.chat_bubble_outline_rounded,
++        label: 'Chat',
++        tone: visible ? _Tone.active : _Tone.normal,
++        badge: visible ? 0 : chatModel.unreadCount.value,
++        tooltip: visible
++            ? 'Hide the chat'
++            : 'Chat with the person at the device',
++        onPressed: _textChatOnPressed,
++      );
++    });
+   }
+ 
+   _textChatOnPressed() {
+@@ -2874,21 +3352,12 @@ class _ChatMenuState extends State<_ChatMenu> {
+     Offset? initPos;
+     if (renderBox != null) {
+       final pos = renderBox.localToGlobal(Offset.zero);
+-      initPos = Offset(pos.dx, pos.dy + _ToolbarTheme.dividerHeight);
++      initPos = Offset(pos.dx, pos.dy + _ToolbarTheme.faceHeight + 12);
+     }
+     widget.ffi.chatModel
+         .changeCurrentKey(MessageKey(widget.ffi.id, ChatModel.clientModeID));
+     widget.ffi.chatModel.toggleChatOverlay(chatInitPos: initPos);
+   }
+-
+-  voiceCall() {
+-    return MenuButton(
+-      child: Text(translate('Voice call')),
+-      ffi: widget.ffi,
+-      onPressed: () =>
+-          bind.sessionRequestVoiceCall(sessionId: widget.ffi.sessionId),
+-    );
+-  }
+ }
+ 
+ class _VoiceCallMenu extends StatelessWidget {
+@@ -2929,12 +3398,18 @@ class _VoiceCallMenu extends StatelessWidget {
+         isVoiceCall: true,
+       );
+       return [
++        _MenuSection('Microphone', first: true),
+         audioInput,
+         Divider(),
+-        MenuButton(
+-          child: Text(translate('Stop voice call')),
+-          onPressed: () => bind.sessionCloseVoiceCall(sessionId: ffi.sessionId),
+-          ffi: ffi,
++        MenuItemButton(
++          leadingIcon: const Icon(Icons.call_end_rounded,
++              color: _ToolbarTheme.dangerFg, size: 18),
++          onPressed: () {
++            _menuDismissCallback(ffi);
++            bind.sessionCloseVoiceCall(sessionId: ffi.sessionId);
++          },
++          child: Text(translate('Stop voice call'),
++              style: const TextStyle(color: _ToolbarTheme.dangerFg)),
+         ),
+       ];
+     }
+@@ -2947,14 +3422,22 @@ class _VoiceCallMenu extends StatelessWidget {
+           case VoiceCallStatus.connected:
+             return _IconSubmenuButton(
+               tooltip: 'Voice call',
+-              svg: 'assets/voice_call.svg',
+-              color: _ToolbarTheme.blueColor,
+-              hoverColor: _ToolbarTheme.hoverBlueColor,
++              label: 'In call',
++              iconData: Icons.phone_in_talk_rounded,
++              tone: _Tone.success,
++              menuTitle: 'Voice call',
+               menuChildrenGetter: menuChildrenGetter,
+               ffi: ffi,
+             );
+           default:
+-            return Offstage();
++            // ITKJ Remote: always offered, not hidden in the chat menu.
++            return _IconMenuButton(
++              iconData: Icons.call_outlined,
++              label: 'Call',
++              tooltip: 'Start a voice call with the person at the device',
++              onPressed: () =>
++                  bind.sessionRequestVoiceCall(sessionId: ffi.sessionId),
++            );
+         }
+       },
+     );
+@@ -2962,11 +3445,11 @@ class _VoiceCallMenu extends StatelessWidget {
+ 
+   Widget buildCallWaiting(BuildContext context) {
+     return _IconMenuButton(
+-      assetName: "assets/call_wait.svg",
+-      tooltip: "Waiting",
++      iconData: Icons.ring_volume_rounded,
++      label: 'Calling',
++      tone: _Tone.warning,
++      tooltip: 'Waiting for the device to answer. Click to cancel the call.',
+       onPressed: () => bind.sessionCloseVoiceCall(sessionId: ffi.sessionId),
+-      color: _ToolbarTheme.redColor,
+-      hoverColor: _ToolbarTheme.hoverRedColor,
+     );
+   }
+ }
+@@ -2984,17 +3467,15 @@ class _RecordMenu extends StatelessWidget {
+         (recordingModel.start || ffi.permissions['recording'] != false);
+     if (!visible) return Offstage();
+     return _IconMenuButton(
+-      assetName: 'assets/rec.svg',
++      iconData: recordingModel.start
++          ? Icons.stop_rounded
++          : Icons.fiber_manual_record_outlined,
++      label: recordingModel.start ? 'Stop' : 'Record',
++      tone: recordingModel.start ? _Tone.dangerActive : _Tone.normal,
+       tooltip: recordingModel.start
+           ? 'Stop session recording'
+           : 'Start session recording',
+       onPressed: () => recordingModel.toggle(),
+-      color: recordingModel.start
+-          ? _ToolbarTheme.redColor
+-          : _ToolbarTheme.blueColor,
+-      hoverColor: recordingModel.start
+-          ? _ToolbarTheme.hoverRedColor
+-          : _ToolbarTheme.hoverBlueColor,
+     );
+   }
+ }
+@@ -3008,16 +3489,16 @@ class _CloseMenu extends StatelessWidget {
+   @override
+   Widget build(BuildContext context) {
+     return _IconMenuButton(
+-      assetName: 'assets/close.svg',
+-      tooltip: 'Close',
++      iconData: Icons.close_rounded,
++      label: 'End',
++      tone: _Tone.danger,
++      tooltip: 'End the session',
+       onPressed: () async {
+         if (await showConnEndAuditDialogCloseCanceled(ffi: ffi)) {
+           return;
+         }
+         closeConnection(id: id);
+       },
+-      color: _ToolbarTheme.redColor,
+-      hoverColor: _ToolbarTheme.hoverRedColor,
+     );
+   }
+ }
+@@ -3025,6 +3506,11 @@ class _CloseMenu extends StatelessWidget {
+ class _IconMenuButton extends StatefulWidget {
+   final String? assetName;
+   final Widget? icon;
++  // ITKJ Remote: a top-level button shows [iconData] (or [icon]) above [label].
++  final IconData? iconData;
++  final String? label;
++  final _Tone tone;
++  final int badge;
+   final String tooltip;
+   final Color color;
+   final Color hoverColor;
+@@ -3037,9 +3523,13 @@ class _IconMenuButton extends StatefulWidget {
+     Key? key,
+     this.assetName,
+     this.icon,
++    this.iconData,
++    this.label,
++    this.tone = _Tone.normal,
++    this.badge = 0,
+     required this.tooltip,
+-    required this.color,
+-    required this.hoverColor,
++    this.color = _ToolbarTheme.inactiveColor,
++    this.hoverColor = _ToolbarTheme.hoverInactiveColor,
+     required this.onPressed,
+     this.hMargin,
+     this.vMargin,
+@@ -3054,47 +3544,80 @@ class _IconMenuButton extends StatefulWidget {
+ class _IconMenuButtonState extends State<_IconMenuButton> {
+   bool hover = false;
+ 
++  Widget _icon(Color fg) {
++    if (widget.icon != null) return widget.icon!;
++    if (widget.iconData != null) return Icon(widget.iconData);
++    return SvgPicture.asset(
++      widget.assetName!,
++      colorFilter: ColorFilter.mode(fg, BlendMode.srcIn),
++      width: widget.label != null
++          ? _ToolbarTheme.faceIconSize
++          : _ToolbarTheme.buttonSize,
++      height: widget.label != null
++          ? _ToolbarTheme.faceIconSize
++          : _ToolbarTheme.buttonSize,
++    );
++  }
++
+   @override
+   Widget build(BuildContext context) {
+-    assert(widget.assetName != null || widget.icon != null);
+-    final icon = widget.icon ??
+-        SvgPicture.asset(
+-          widget.assetName!,
+-          colorFilter: ColorFilter.mode(Colors.white, BlendMode.srcIn),
+-          width: _ToolbarTheme.buttonSize,
+-          height: _ToolbarTheme.buttonSize,
+-        );
++    assert(widget.assetName != null ||
++        widget.icon != null ||
++        widget.iconData != null);
++    final Widget face;
++    final double faceWidth;
++    final double faceHeight;
++    if (widget.label != null) {
++      // ITKJ Remote: labeled face for the toolbar itself.
++      face = _ToolbarFace(
++        icon: _icon(_toneColors(widget.tone, hover).fg),
++        label: translate(widget.label!),
++        tone: widget.tone,
++        hover: hover,
++        badge: widget.badge,
++      );
++      faceWidth = _ToolbarTheme.faceWidth;
++      faceHeight = _ToolbarTheme.faceHeight;
++    } else {
++      // Monitor tiles inside the Screens panel, or in the bar when the
++      // monitors are shown there directly.
++      face = Material(
++          type: MaterialType.transparency,
++          child: Ink(
++              decoration: BoxDecoration(
++                borderRadius: BorderRadius.circular(_ToolbarTheme.iconRadius),
++                color: hover ? widget.hoverColor : widget.color,
++              ),
++              child: _icon(Colors.white)));
++      faceWidth = widget.width ?? _ToolbarTheme.buttonSize;
++      faceHeight = _ToolbarTheme.buttonSize;
++    }
+     var button = SizedBox(
+-      width: widget.width ?? _ToolbarTheme.buttonSize,
+-      height: _ToolbarTheme.buttonSize,
++      width: faceWidth,
++      height: faceHeight,
+       child: MenuItemButton(
+-          style: ButtonStyle(
+-              backgroundColor: MaterialStatePropertyAll(Colors.transparent),
+-              padding: MaterialStatePropertyAll(EdgeInsets.zero),
+-              overlayColor: MaterialStatePropertyAll(Colors.transparent)),
++          style: _ToolbarTheme.defaultMenuButtonStyle,
+           onHover: (value) => setState(() {
+                 hover = value;
+               }),
+           onPressed: widget.onPressed,
+-          child: Tooltip(
+-            message: translate(widget.tooltip),
+-            child: Material(
+-                type: MaterialType.transparency,
+-                child: Ink(
+-                    decoration: BoxDecoration(
+-                      borderRadius:
+-                          BorderRadius.circular(_ToolbarTheme.iconRadius),
+-                      color: hover ? widget.hoverColor : widget.color,
+-                    ),
+-                    child: icon)),
+-          )),
++          child: face),
+     ).marginSymmetric(
+-        horizontal: widget.hMargin ?? _ToolbarTheme.buttonHMargin,
+-        vertical: widget.vMargin ?? _ToolbarTheme.buttonVMargin);
+-    button = Tooltip(
+-      message: translate(widget.tooltip),
+-      child: button,
+-    );
++        horizontal: widget.hMargin ??
++            (widget.label != null
++                ? _ToolbarTheme.faceMargin
++                : _ToolbarTheme.buttonHMargin),
++        vertical: widget.vMargin ??
++            (widget.label != null
++                ? _ToolbarTheme.faceMargin
++                : _ToolbarTheme.buttonVMargin));
++    if (widget.tooltip.isNotEmpty) {
++      button = Tooltip(
++        message: translate(widget.tooltip),
++        waitDuration: const Duration(milliseconds: 400),
++        child: button,
++      );
++    }
+     if (widget.topLevel) {
+       return MenuBar(children: [button]);
+     } else {
+@@ -3107,6 +3630,13 @@ class _IconSubmenuButton extends StatefulWidget {
+   final String tooltip;
+   final String? svg;
+   final Widget? icon;
++  // ITKJ Remote: the face shows [iconData] (or [icon]) above [label]; the
++  // panel it opens starts with [menuTitle] and [menuIcon].
++  final IconData? iconData;
++  final String? label;
++  final String? menuTitle;
++  final String? menuSubtitle;
++  final _Tone tone;
+   final Color color;
+   final Color hoverColor;
+   final List<Widget> Function(_IconSubmenuButtonState state) menuChildrenGetter;
+@@ -3118,9 +3648,14 @@ class _IconSubmenuButton extends StatefulWidget {
+     Key? key,
+     this.svg,
+     this.icon,
++    this.iconData,
++    this.label,
++    this.menuTitle,
++    this.menuSubtitle,
++    this.tone = _Tone.normal,
+     required this.tooltip,
+-    required this.color,
+-    required this.hoverColor,
++    this.color = _ToolbarTheme.inactiveColor,
++    this.hoverColor = _ToolbarTheme.hoverInactiveColor,
+     required this.menuChildrenGetter,
+     this.ffi,
+     this.menuStyle,
+@@ -3133,6 +3668,7 @@ class _IconSubmenuButton extends StatefulWidget {
+ 
+ class _IconSubmenuButtonState extends State<_IconSubmenuButton> {
+   bool hover = false;
++  bool open = false;
+ 
+   @override // discard @protected
+   void setState(VoidCallback fn) {
+@@ -3141,17 +3677,37 @@ class _IconSubmenuButtonState extends State<_IconSubmenuButton> {
+ 
+   @override
+   Widget build(BuildContext context) {
+-    assert(widget.svg != null || widget.icon != null);
++    assert(widget.svg != null || widget.icon != null || widget.iconData != null);
++    final tone = open && widget.tone == _Tone.normal ? _Tone.active : widget.tone;
++    final fg = _toneColors(tone, hover).fg;
+     final icon = widget.icon ??
+-        SvgPicture.asset(
+-          widget.svg!,
+-          colorFilter: ColorFilter.mode(Colors.white, BlendMode.srcIn),
+-          width: _ToolbarTheme.buttonSize,
+-          height: _ToolbarTheme.buttonSize,
+-        );
++        (widget.iconData != null
++            ? Icon(widget.iconData)
++            : SvgPicture.asset(
++                widget.svg!,
++                colorFilter: ColorFilter.mode(fg, BlendMode.srcIn),
++                width: _ToolbarTheme.faceIconSize,
++                height: _ToolbarTheme.faceIconSize,
++              ));
++    final face = _ToolbarFace(
++      icon: icon,
++      label: translate(widget.label ?? widget.tooltip),
++      tone: tone,
++      hover: hover,
++      showChevron: true,
++    );
++    final menuChildren = <Widget>[
++      if (widget.menuTitle != null)
++        _MenuPanelTitle(
++          title: widget.menuTitle!,
++          subtitle: widget.menuSubtitle,
++          icon: widget.iconData ?? Icons.tune_rounded,
++        ),
++      ...widget.menuChildrenGetter(this),
++    ];
+     final button = SizedBox(
+-        width: widget.width ?? _ToolbarTheme.buttonSize,
+-        height: _ToolbarTheme.buttonSize,
++        width: _ToolbarTheme.faceWidth,
++        height: _ToolbarTheme.faceHeight,
+         child: SubmenuButton(
+             menuStyle:
+                 widget.menuStyle ?? _ToolbarTheme.defaultMenuStyle(context),
+@@ -3159,25 +3715,21 @@ class _IconSubmenuButtonState extends State<_IconSubmenuButton> {
+             onHover: (value) => setState(() {
+                   hover = value;
+                 }),
++            onOpen: () => setState(() => open = true),
++            onClose: () {
++              if (mounted) setState(() => open = false);
++            },
+             child: Tooltip(
+                 message: translate(widget.tooltip),
+-                child: Material(
+-                    type: MaterialType.transparency,
+-                    child: Ink(
+-                        decoration: BoxDecoration(
+-                          borderRadius:
+-                              BorderRadius.circular(_ToolbarTheme.iconRadius),
+-                          color: hover ? widget.hoverColor : widget.color,
+-                        ),
+-                        child: icon))),
+-            menuChildren: widget
+-                .menuChildrenGetter(this)
++                waitDuration: const Duration(milliseconds: 400),
++                child: face),
++            menuChildren: menuChildren
+                 .map((e) => _buildPointerTrackWidget(e, widget.ffi))
+                 .toList()));
+     return MenuBar(children: [
+       button.marginSymmetric(
+-          horizontal: _ToolbarTheme.buttonHMargin,
+-          vertical: _ToolbarTheme.buttonVMargin)
++          horizontal: _ToolbarTheme.faceMargin,
++          vertical: _ToolbarTheme.faceMargin)
+     ]);
+   }
+ }
+@@ -3528,10 +4080,13 @@ class _DraggableShowHideState extends State<_DraggableShowHide> {
+         // floats away from the top while dragging and the toolbar looks
+         // unmoored. When multi-edge is on we need 2D drag for snap-to-edge.
+         axis: widget.multiEdgeEnabled ? null : Axis.horizontal,
+-        child: Icon(
+-          widget.isHorizontal ? Icons.drag_indicator : Icons.drag_handle,
+-          size: 20,
+-          color: MyTheme.color(context).drag_indicator,
++        child: Tooltip(
++          message: translate('Drag to move the toolbar'),
++          child: Icon(
++            widget.isHorizontal ? Icons.drag_indicator : Icons.drag_handle,
++            size: 18,
++            color: _ToolbarTheme.fgMuted,
++          ),
+         ),
+         feedback: widget,
+         onDragStarted: () {
+@@ -3558,7 +4113,9 @@ class _DraggableShowHideState extends State<_DraggableShowHide> {
+   Widget build(BuildContext context) {
+     final ButtonStyle buttonStyle = ButtonStyle(
+       minimumSize: MaterialStateProperty.all(const Size(0, 0)),
+-      padding: MaterialStateProperty.all(EdgeInsets.zero),
++      padding: MaterialStateProperty.all(
++          const EdgeInsets.symmetric(horizontal: 4, vertical: 1)),
++      foregroundColor: const MaterialStatePropertyAll(_ToolbarTheme.fg),
+     );
+     final isFullscreen = stateGlobal.fullscreen;
+     const double iconSize = 20;
+@@ -3656,20 +4213,19 @@ class _DraggableShowHideState extends State<_DraggableShowHide> {
+       data: TextButtonThemeData(style: buttonStyle),
+       child: Container(
+         decoration: BoxDecoration(
+-          color: Theme.of(context)
+-              .menuBarTheme
+-              .style
+-              ?.backgroundColor
+-              ?.resolve(MaterialState.values.toSet()),
++          color: _ToolbarTheme.barColor,
+           border: Border.all(
+             color: _ToolbarTheme.borderColor(context),
+             width: 1,
+           ),
+           borderRadius: widget.borderRadius,
+         ),
++        padding: widget.isHorizontal
++            ? const EdgeInsets.symmetric(horizontal: 6)
++            : const EdgeInsets.symmetric(vertical: 6),
+         child: SizedBox(
+-          height: widget.isHorizontal ? 20 : null,
+-          width: widget.isHorizontal ? null : 20,
++          height: widget.isHorizontal ? 22 : null,
++          width: widget.isHorizontal ? null : 22,
+           child: child,
+         ),
+       ),
+diff --git a/flutter/lib/models/chat_model.dart b/flutter/lib/models/chat_model.dart
+index ca2cfcecb..bea39c996 100644
+--- a/flutter/lib/models/chat_model.dart
++++ b/flutter/lib/models/chat_model.dart
+@@ -83,6 +83,119 @@ class ChatModel with ChangeNotifier {
+     notifyListeners();
+   }
+ 
++  // ITKJ Remote: in the viewer the chat floats over the remote screen or is
++  // docked on the left or right of the window. The choice, the docked panel's
++  // width, and whether the docked chat was left open are kept between sessions.
++  static const String kChatDockFloat = 'float';
++  static const String kChatDockLeft = 'left';
++  static const String kChatDockRight = 'right';
++  static const String _kOptionChatDock = 'itkj-chat-dock';
++  static const String _kOptionChatOpen = 'itkj-chat-open';
++  static const String _kOptionChatWidth = 'itkj-chat-width';
++  static const double kDockedChatMinWidth = 260;
++  static const double kDockedChatMaxWidth = 560;
++
++  final RxString chatDock = kChatDockRight.obs;
++  final RxBool dockedChatOpen = false.obs;
++  final RxDouble dockedChatWidth = 320.0.obs;
++
++  /// Whether the chat shows in any form; drives the toolbar's Chat button.
++  final RxBool chatVisible = false.obs;
++
++  /// Messages that arrived while the chat was hidden.
++  final RxInt unreadCount = 0.obs;
++
++  bool get isDocked =>
++      chatDock.value == kChatDockLeft || chatDock.value == kChatDockRight;
++
++  bool get _useDockedChat =>
++      (isDesktop || isWebDesktop) && !isConnManager && isDocked;
++
++  /// Reads the saved chat position. Called once by the viewer's remote page.
++  void loadViewerChatOptions() {
++    final dock = bind.getLocalFlutterOption(k: _kOptionChatDock);
++    if (dock == kChatDockFloat ||
++        dock == kChatDockLeft ||
++        dock == kChatDockRight) {
++      chatDock.value = dock;
++    }
++    final width =
++        double.tryParse(bind.getLocalFlutterOption(k: _kOptionChatWidth));
++    if (width != null) {
++      dockedChatWidth.value =
++          width.clamp(kDockedChatMinWidth, kDockedChatMaxWidth).toDouble();
++    }
++    if (isDocked && bind.getLocalFlutterOption(k: _kOptionChatOpen) == 'Y') {
++      dockedChatOpen.value = true;
++    }
++    _syncChatVisible();
++  }
++
++  void _syncChatVisible() {
++    final visible =
++        _useDockedChat ? dockedChatOpen.value : chatWindowOverlayEntry != null;
++    if (chatVisible.value != visible) chatVisible.value = visible;
++    if (visible) unreadCount.value = 0;
++  }
++
++  void setDockedChatOpen(bool open) {
++    dockedChatOpen.value = open;
++    bind.setLocalFlutterOption(k: _kOptionChatOpen, v: open ? 'Y' : 'N');
++    _syncChatVisible();
++    if (open) requestChatInputFocus();
++  }
++
++  void setDockedChatWidth(double width, {bool save = false}) {
++    dockedChatWidth.value =
++        width.clamp(kDockedChatMinWidth, kDockedChatMaxWidth).toDouble();
++    if (save) {
++      bind.setLocalFlutterOption(
++          k: _kOptionChatWidth, v: dockedChatWidth.value.round().toString());
++    }
++  }
++
++  /// Moves the chat between floating and docked, keeping it open if it was.
++  void setChatDock(String dock) {
++    if (dock == chatDock.value) return;
++    final wasVisible = chatVisible.value;
++    if (chatWindowOverlayEntry != null) hideChatWindowOverlay();
++    dockedChatOpen.value = false;
++    chatDock.value = dock;
++    bind.setLocalFlutterOption(k: _kOptionChatDock, v: dock);
++    if (wasVisible) {
++      if (isDocked) {
++        setDockedChatOpen(true);
++      } else {
++        // After the docked panel (which holds the input) has gone.
++        WidgetsBinding.instance.addPostFrameCallback((_) {
++          showChatWindowOverlay();
++        });
++      }
++    } else if (isDocked) {
++      bind.setLocalFlutterOption(k: _kOptionChatOpen, v: 'N');
++    }
++    _syncChatVisible();
++  }
++
++  /// "alex on DESKTOP-1": who the viewer's chat is with.
++  String get viewerChatSubtitle {
++    final pi = parent.target?.ffiModel.pi;
++    if (pi == null) return '';
++    final user = pi.username;
++    final host = pi.hostname;
++    if (user.isNotEmpty && host.isNotEmpty) return '$user on $host';
++    return user.isNotEmpty ? user : host;
++  }
++
++  /// Hides the chat, whichever form it has.
++  void hideViewerChat() {
++    if (_useDockedChat) {
++      setDockedChatOpen(false);
++    } else {
++      hideChatWindowOverlay();
++    }
++  }
++
+   @override
+   void dispose() {
+     inputNode.removeListener(_updateChatInputControl);
+@@ -237,12 +350,13 @@ class ChatModel with ChangeNotifier {
+           },
+           child: DraggableChatWindow(
+               position: chatInitPos ?? chatWindowPosition,
+-              width: 250,
+-              height: 350,
++              width: (isDesktop || isWebDesktop) ? 320 : 250,
++              height: (isDesktop || isWebDesktop) ? 420 : 350,
+               chatModel: this));
+     });
+     overlayState.insert(overlay);
+     chatWindowOverlayEntry = overlay;
++    _syncChatVisible();
+     if (isMobile && !requestSoftKeyboard) {
+       inputNode.addListener(_updateChatInputControl);
+       _updateChatInputControl();
+@@ -258,6 +372,7 @@ class ChatModel with ChangeNotifier {
+       _softKeyboardRequested.value = false;
+       inputNode.removeListener(_updateChatInputControl);
+       _restoreChatInputControl();
++      _syncChatVisible();
+       return;
+     }
+   }
+@@ -267,6 +382,10 @@ class ChatModel with ChangeNotifier {
+           chatWindowOverlayEntry == null);
+ 
+   toggleChatOverlay({Offset? chatInitPos, bool requestSoftKeyboard = true}) {
++    if (_useDockedChat) {
++      setDockedChatOpen(!dockedChatOpen.value);
++      return;
++    }
+     if (_isChatOverlayHide()) {
+       if (!isMobile) gFFI.invokeMethod("enable_soft_keyboard", true);
+       if (!(isDesktop || isWebDesktop)) {
+@@ -295,6 +414,10 @@ class ChatModel with ChangeNotifier {
+         if (currentKey != key) {
+           changeCurrentKey(key);
+         }
++      } else if (_useDockedChat) {
++        if (!dockedChatOpen.value) {
++          setDockedChatOpen(true);
++        }
+       } else {
+         if (_isChatOverlayHide()) {
+           await toggleChatOverlay();
+@@ -406,6 +529,9 @@ class ChatModel with ChangeNotifier {
+     }
+ 
+     final messagekey = MessageKey(peerId, id);
++    if (id == clientModeID && !chatVisible.value) {
++      unreadCount.value += 1;
++    }
+ 
+     // mobile: first message show overlay icon
+     if (!isDesktop && chatIconOverlayEntry == null) {
+diff --git a/flutter/lib/models/input_model.dart b/flutter/lib/models/input_model.dart
+index 995dd36b2..b85f8c7e3 100644
+--- a/flutter/lib/models/input_model.dart
++++ b/flutter/lib/models/input_model.dart
+@@ -2274,6 +2274,8 @@ class InputModel {
+ 
+     y -= CanvasModel.topToEdge;
+     x -= CanvasModel.leftToEdge;
++    // ITKJ Remote: a chat docked on the left moves the canvas right.
++    x -= parent.target?.canvasModel.dockInsetLeft ?? 0;
+     if (isMove) {
+       final canvasModel = parent.target!.canvasModel;
+ 
+diff --git a/flutter/lib/models/model.dart b/flutter/lib/models/model.dart
+index c3e917b7c..b605215e2 100644
+--- a/flutter/lib/models/model.dart
++++ b/flutter/lib/models/model.dart
+@@ -2336,11 +2336,30 @@ class CanvasModel with ChangeNotifier {
+   static double get bottomToEdge =>
+       isDesktop ? windowBorderWidth + kDragToResizeAreaPadding.bottom : 0;
+ 
++  // ITKJ Remote: width taken by the viewer's chat when it is docked on the
++  // left or right of the window. The canvas is narrower by that much, and a
++  // left dock moves its origin.
++  double _dockInsetLeft = 0;
++  double _dockInsetRight = 0;
++  double get dockInsetLeft => _dockInsetLeft;
++  double get dockInsetRight => _dockInsetRight;
++
++  /// Only records the insets: the canvas widget changes size in the same
++  /// frame, and that triggers [updateViewStyle].
++  void setDockInsets({required double left, required double right}) {
++    _dockInsetLeft = left;
++    _dockInsetRight = right;
++  }
++
+   Size getSize() {
+     final mediaData = MediaQueryData.fromView(ui.window);
+     final size = mediaData.size;
+     // If minimized, w or h may be negative here.
+-    double w = size.width - leftToEdge - rightToEdge;
++    double w = size.width -
++        leftToEdge -
++        rightToEdge -
++        _dockInsetLeft -
++        _dockInsetRight;
+     double h = size.height - topToEdge - bottomToEdge;
+     if (isMobile) {
+       // Account for horizontal safe area insets on both orientations.

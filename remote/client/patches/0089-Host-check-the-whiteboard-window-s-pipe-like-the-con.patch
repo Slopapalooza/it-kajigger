@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 13:21:47 -0500
+Subject: [PATCH 89/99] Host: check the whiteboard window's pipe like the
+ connection window's
+
+The host shows the technician's cursor on the device in a whiteboard
+window, which the server starts as the signed-in user and then reaches
+over the pipe `_whiteboard`. Patch 0048 checks the connection window's
+pipe (served from the server's own Windows session, by this program)
+but not this one. A user signed in to another Windows session of the
+device who created `\.\pipe\ITKJ-Remote\query_whiteboard` first would
+receive the technician's cursor positions and labels.
+
+The server now checks the whiteboard pipe the same way and refuses a
+pipe served from another session or by another program; the cursor is
+then not shown. The viewer is unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/ipc.rs | 7 +++++--
+ 1 file changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/src/ipc.rs b/src/ipc.rs
+index 85e4ff6a1..72da2e15f 100644
+--- a/src/ipc.rs
++++ b/src/ipc.rs
+@@ -1669,9 +1669,12 @@ pub async fn connect(ms_timeout: u64, postfix: &str) -> ResultType<ConnectionTmp
+             .await??,
+         ));
+     }
+-    // ITKJ Remote: see `ipc_windows::ensure_cm_server`.
++    // ITKJ Remote: see `ipc_windows::ensure_cm_server`. The whiteboard window (the technician's
++    // cursor shown on the device) is started the same way, as the signed-in user, and its pipe
++    // is checked the same way: a user in another Windows session who created it first would
++    // otherwise get the technician's cursor positions and labels.
+     #[cfg(windows)]
+-    if postfix == "_cm" && crate::itkj::is_host() {
++    if (postfix == "_cm" || postfix == "_whiteboard") && crate::itkj::is_host() {
+         let path = Config::ipc_path(postfix);
+         let client = timeout(ms_timeout, Endpoint::connect(&path)).await??;
+         if let Err(error) = ipc_windows::ensure_cm_server(&client) {

@@ -1,0 +1,95 @@
+{
+  "v": 2,
+  "revision": 1765130000,
+  "device_id": 42,
+  "client_id": 7,
+  "aud": "fe812c12f3ab4ce6",
+  "issued_at": "2026-12-07T17:53:20Z",
+  "halt": false,
+  "settings": {
+    "pending_lifetime_s": 1800,
+    "redeem_s": 300,
+    "qr_challenge_s": 60,
+    "qr_logon_s": 60,
+    "app_max_s": 1800,
+    "techmode_default_s": 900,
+    "techmode_max_s": 3600,
+    "login_default_s": 1800,
+    "login_max_s": 3600,
+    "inactivity_s": 300,
+    "denial_cooldown_s": 300,
+    "closure_grace_s": 60,
+    "warn_before_s": [300, 60],
+    "qr_login": true,
+    "techmode": true,
+    "techmode_hotkey": "Ctrl+Alt+Shift+F12",
+    "request_rate_per_hour": 10,
+    "attempt_grant_s": 60,
+    "native_wait_s": 100,
+    "native_auth_s": 30,
+    "native_quiet_s": 15,
+    "native_unidentified": "deny",
+    "native_displayed": "technician",
+    "native_auto_continue": "off",
+    "presence_loss_close_s": { "techmode": 120, "login": 0 }
+  },
+  "guardrails": {
+    "require_scan": true,
+    "deny_on_scan_unavailable": false,
+    "deny_unsigned_auto": true,
+    "require_strict_descendants": false,
+    "offline_allow_vm": false
+  },
+  "offline": { "max_policy_age_s": 86400, "max_lease_s": 1800 },
+  "route_overrides": [
+    { "route": "native_uac", "min_build": "10.0.26200.8000", "max_build": null, "reason": "A Windows update changed the elevation prompt; the route is off until it is certified again." }
+  ],
+  "hard_denies": [
+    {
+      "id": "bl-12",
+      "revision": 3,
+      "match": { "sha256": [], "original_filename": ["mshta.exe"], "signer_subject_sha256": [], "arguments_exact": null, "item_id": [], "path": null },
+      "category": "script_host",
+      "user_message": "Script hosts cannot be run with administrator rights."
+    }
+  ],
+  "auto_rules": [
+    {
+      "id": "r-40",
+      "revision": 2,
+      "kind": "app",
+      "routes": ["managed_launch", "native_uac"],
+      "match": { "sha256": ["5d41402abc4b2a76b9719d911017c5925d41402abc4b2a76b9719d911017c592"], "original_filename": [], "signer_subject_sha256": [], "arguments_exact": "/S", "item_id": [], "path": null },
+      "offline": true,
+      "max_s": 900,
+      "child_policy": "none",
+      "user_confirm": false,
+      "working_dir": null,
+      "until": "2026-12-21T00:00:00Z",
+      "start_by": "2026-12-08T17:53:20Z",
+      "finish_by": "2026-12-08T18:23:20Z",
+      "max_launches": 10
+    }
+  ],
+  "catalog": [
+    {
+      "item_id": "c-3",
+      "kind": "task",
+      "title": "Restart a service",
+      "description": "Restarts one of the listed services.",
+      "adapter": "service.restart",
+      "allowed": { "services": ["Spooler"] },
+      "auto": true,
+      "techmode_only": false,
+      "route": "fixed_task"
+    }
+  ],
+  "branding": {
+    "company_name": "Contoso IT",
+    "support_phone": "+1 555 0100",
+    "support_email": "it@contoso.example",
+    "request_text": "Tell us what you are installing and why.",
+    "denied_text": "Call the help desk if you still need this.",
+    "approved_text": "Approved. Choose Run now to start it."
+  }
+}

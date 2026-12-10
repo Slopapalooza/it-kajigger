@@ -1,0 +1,140 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 20:17:38 -0500
+Subject: [PATCH 15/15] Refuse sessions that are not verified end to end
+
+Upstream continues without end-to-end verification when it cannot check
+the device's identity (it asks the user first, then runs the session
+unencrypted between the two ends). This build ends the attempt instead.
+
+- Client::_start: a connection through a rendezvous server needs that
+  server's public key. With none, nothing is sent and the attempt ends
+  with "This link is missing the server key. Start the session again
+  from IT-Kajigger." For "<id>@<server>" the key is the one in the launch
+  link or command line, or the one saved with that peer by an earlier
+  session when the link has none.
+- Client::secure_connection: every path that used to fall back to an
+  unencrypted stream is now an error: no signed identity from the
+  rendezvous server, a server key that is not a valid key, a signature
+  that does not verify under it or names another ID, a reply from the
+  device that does not verify under its registered key, or an unexpected
+  reply. The last check is that the stream has a negotiated key.
+- check_if_retry: these refusals, and the two from the "no fallback"
+  patch, are final. The viewer does not retry them automatically.
+
+Not covered: a peer given as an IP address or host:port connects directly
+with no rendezvous server and therefore no signed identity, as upstream.
+ITKJ Remote hosts do not accept such connections (direct-server=N).
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/client.rs | 36 +++++++++++++++++++++++++++---------
+ src/itkj.rs   | 24 ++++++++++++++++++++++++
+ 2 files changed, 51 insertions(+), 9 deletions(-)
+
+diff --git a/src/client.rs b/src/client.rs
+index c3891b8d4..6f34eed42 100644
+--- a/src/client.rs
++++ b/src/client.rs
+@@ -477,14 +477,25 @@ impl Client {
+         } else {
+             if other_server == PUBLIC_SERVER {
+                 // ITKJ Remote: "<id>@public" meant upstream's public server. This build has none.
+-                bail!("No public server is available in this build");
++                bail!(crate::itkj::ERR_NO_PUBLIC_SERVER);
+             } else {
+                 (check_port(other_server, RENDEZVOUS_PORT), Vec::new(), true)
+             }
+         };
+         // ITKJ Remote: no server is compiled in, so an unconfigured build has nothing to ask.
+         if rendezvous_server.is_empty() || rendezvous_server.starts_with(':') {
+-            bail!("No rendezvous server is configured");
++            bail!(crate::itkj::ERR_NO_SERVER);
++        }
++        // ITKJ Remote: fail closed. The device's identity is checked against the rendezvous
++        // server's public key. Without that key upstream goes on with a session that is not
++        // verified end to end (after asking the user). Here the attempt ends before anything
++        // is sent. For "<id>@<server>" the key comes from the launch link or command line, or,
++        // when that has none, from the key saved with this peer by an earlier session.
++        if key.is_empty() {
++            if other_server.is_empty() {
++                bail!(crate::itkj::ERR_NO_SERVER_KEY);
++            }
++            bail!(crate::itkj::ERR_LINK_WITHOUT_KEY);
+         }
+ 
+         // Same relay gate as the v6 socket below: under any forced relay the v6 punch cannot
+@@ -1694,13 +1705,11 @@ impl Client {
+         let sign_pk = match sign_pk {
+             Some(v) => v,
+             None => {
+-                // No trusted peer identity (key-less deployment, or a blob that does not verify
+-                // under our root), so no fingerprint binding is possible. Fall through like TCP's
+-                // non-secure path with is_secured() false: bailing would only move the session to
+-                // a relay that fails the same check and then runs in plaintext.
+-                // send an empty message out in case server is setting up secure and waiting for first message
+-                conn.send(&Message::new()).await?;
+-                return Ok(option_pk);
++                // ITKJ Remote: fail closed. There is no trusted identity for the device: the
++                // rendezvous server sent no signed ID and key for it, the supplied server key
++                // is not a valid key, the signature does not verify under that key, or it is
++                // for another ID. Upstream continues unencrypted from here.
++                bail!(crate::itkj::ERR_NOT_VERIFIED);
+             }
+         };
+         match timeout(READ_TIMEOUT, conn.next()).await? {
+@@ -1787,6 +1796,13 @@ impl Client {
+                 bail!("Reset by the peer");
+             }
+         }
++        // ITKJ Remote: fail closed. Every branch above that could not agree on a session key
++        // with the verified device (its signed reply does not verify under its registered key,
++        // names another ID, or is not the expected message) falls back to an unencrypted
++        // stream upstream. A stream without a negotiated key is refused here instead.
++        if !conn.is_secured() {
++            bail!(crate::itkj::ERR_NOT_VERIFIED);
++        }
+         Ok(option_pk)
+     }
+ 
+@@ -5245,6 +5261,8 @@ lazy_static::lazy_static! {
+ pub fn check_if_retry(msgtype: &str, title: &str, text: &str, retry_for_relay: bool) -> bool {
+     msgtype == "error"
+         && title == "Connection Error"
++        // ITKJ Remote: a refusal is final.
++        && !crate::itkj::is_final_error(text)
+         && ((text.contains("10054") || text.contains("104")) && retry_for_relay
+             || (!text.to_lowercase().contains("offline")
+                 && !text.to_lowercase().contains("not exist")
+diff --git a/src/itkj.rs b/src/itkj.rs
+index 115882723..13157b075 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -249,3 +249,27 @@ pub fn rendezvous_token(peer_id: &str) -> String {
+         .cloned()
+         .unwrap_or_default()
+ }
++
++/// Refusals shown to the technician. Each ends the attempt: `client::check_if_retry` never
++/// retries them, because trying again cannot change the answer.
++pub const ERR_LINK_WITHOUT_KEY: &str =
++    "This link is missing the server key. Start the session again from IT-Kajigger.";
++pub const ERR_NO_SERVER_KEY: &str =
++    "No server key is configured, so the remote device cannot be verified. Start the session from IT-Kajigger.";
++pub const ERR_NOT_VERIFIED: &str =
++    "The remote device could not be verified with the server key, so the session was not started. Start the session again from IT-Kajigger.";
++pub const ERR_NO_SERVER: &str = "No rendezvous server is configured";
++pub const ERR_NO_PUBLIC_SERVER: &str = "No public server is available in this build";
++
++/// True for a refusal that a retry cannot cure.
++pub fn is_final_error(text: &str) -> bool {
++    [
++        ERR_LINK_WITHOUT_KEY,
++        ERR_NO_SERVER_KEY,
++        ERR_NOT_VERIFIED,
++        ERR_NO_SERVER,
++        ERR_NO_PUBLIC_SERVER,
++    ]
++    .iter()
++    .any(|message| text.contains(message))
++}

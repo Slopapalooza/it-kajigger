@@ -1,0 +1,57 @@
+[package]
+name = "kajigger-jit-credprov"
+description = "ITKJ JIT admin Credential Provider for QR technician sign-in (docs/jit-admin.md)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "itkj_jit_credprov"
+crate-type = ["cdylib", "rlib"]
+path = "src/lib.rs"
+
+[features]
+# Test seam: lets the in-process smoke test replace the logon pipe with a fake broker. Release builds never enable
+# it; without it the only transport is the real pipe client (session-0 server check, identification-only
+# impersonation level).
+test-seam = []
+
+[dependencies]
+kajigger-jit-common = { path = "../jit-common" }
+serde.workspace = true
+serde_json.workspace = true
+# QR encoding: Project Nayuki's reference encoder (MIT), no dependencies.
+qrcodegen = "1.8"
+zeroize = "1.9"
+
+[target.'cfg(windows)'.dependencies]
+windows-core = "0.61"
+windows = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Gdi",
+  "Win32_Security",
+  "Win32_Security_Authentication_Identity",
+  "Win32_Security_Credentials",
+  "Win32_System_Com",
+  "Win32_System_IO",
+  "Win32_System_LibraryLoader",
+  "Win32_System_RemoteDesktop",
+  "Win32_System_SystemInformation",
+  "Win32_System_SystemServices",
+  "Win32_System_Threading",
+  "Win32_UI_HiDpi",
+  "Win32_UI_Shell",
+  "Win32_UI_Shell_PropertiesSystem",
+  "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(windows)'.dev-dependencies]
+# Unit tests create a private named pipe to check the I/O deadlines.
+windows = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_System_Pipes"] }
+
+[build-dependencies]
+winresource = "0.1"
+
+[[test]]
+name = "smoke"
+required-features = ["test-seam"]

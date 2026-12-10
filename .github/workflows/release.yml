@@ -1,0 +1,201 @@
+# Publishes a release when a tag vX.Y.Z (or vX.Y.Z-beta.N) is pushed: server and updater images on GitHub
+# Container Registry, the agent and tray builds, and a signed release.json that servers verify before updating
+# (docs/self-update.md).
+#
+# Setup, once:
+#   - Repository variable KAJIGGER_RELEASE_PUBLIC_KEY and secret KAJIGGER_RELEASE_KEY: run
+#     `go run ./cmd/kajigger release keygen -out release-key.txt` in server/, put the printed public key in the
+#     variable and the file's content in the secret, then delete the file.
+#   - The release notes come from the tag's annotation (git tag -a v1.4.0 -m "...").
+name: release
+
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+*"]
+
+permissions:
+  contents: write # create the release
+  packages: write # push images to ghcr.io
+
+env:
+  REGISTRY: ghcr.io
+
+jobs:
+  # The JIT admin module's tests, on Windows. Among them are the source scans that keep the product from sending
+  # input to a Windows prompt (docs/jit-admin.md H28) and the elevation provider's forced-failure tests (H7). Tests
+  # that need the lab are marked ignored and stay ignored. No agent is built for a release unless these pass.
+  jit-tests:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test the JIT admin module
+        working-directory: agent
+        run: >-
+          cargo test --locked -p kajigger-jit-common -p kajigger-jit-broker -p kajigger-jit-ui
+          -p kajigger-jit-credprov -p kajigger-jit-elevprov
+      # The elevation provider loaded as consent.exe loads it, against a fake broker. The seam exists only in this
+      # test build, never in a release.
+      - name: Smoke-test the elevation provider
+        working-directory: agent
+        run: cargo test --locked -p kajigger-jit-elevprov --features test-seam --test smoke
+      # The cross-side wire test: the server reads what the broker's builders write (docs/jit-samples/generated/up),
+      # and the step above has the broker read what the server's builders write (generated/down). Both fail when a
+      # committed fixture no longer matches its builder.
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: server/go.mod
+      # A required gate (contract item 102, Fable's N2): a refused policy bundle stops the whole JIT module on a
+      # device, so any change to buildPolicyV2, the bundle types or the broker's policy parser must pass this step and
+      # the broker's cross_down and cross_up (run by "Test the JIT admin module" above). A change that adds or removes
+      # a code in decision_reasons.json, or changes any shared fixture, regenerates both sides with
+      # KAJIGGER_UPDATE_CROSS=1: Go first, then the broker (default build, never lab-certification). Then it runs the
+      # Go Cross tests and the broker's cross_down and cross_up again without it.
+      - name: Cross-test the JIT wire contract
+        working-directory: server
+        run: go test ./internal/jit/ -run Cross
+
+  agent:
+    needs: jit-tests
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the agent and tray
+        working-directory: agent
+        run: cargo build --release --locked
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agent
+          path: |
+            agent/target/release/itkj-agent.exe
+            agent/target/release/itkj-tray.exe
+          if-no-files-found: error
+
+  release:
+    needs: agent
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Version
+        id: v
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          owner="$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          echo "image=${REGISTRY}/${owner}/it-kajigger" >> "$GITHUB_OUTPUT"
+          echo "updater=${REGISTRY}/${owner}/it-kajigger-updater" >> "$GITHUB_OUTPUT"
+          echo "agent_version=$(sed -n 's/^version = "\(.*\)"/\1/p' agent/Cargo.toml | head -1)" >> "$GITHUB_OUTPUT"
+          case "$v" in *-*) echo "prerelease=true" >> "$GITHUB_OUTPUT";; *) echo "prerelease=false" >> "$GITHUB_OUTPUT";; esac
+
+      - name: Check the signing key is set up
+        env:
+          PUB: ${{ vars.KAJIGGER_RELEASE_PUBLIC_KEY }}
+          KEY: ${{ secrets.KAJIGGER_RELEASE_KEY }}
+        run: |
+          test -n "$PUB" || { echo "Set the repository variable KAJIGGER_RELEASE_PUBLIC_KEY"; exit 1; }
+          test -n "$KEY" || { echo "Set the repository secret KAJIGGER_RELEASE_KEY"; exit 1; }
+
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Server image
+        id: server
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/Dockerfile
+          push: true
+          tags: ${{ steps.v.outputs.image }}:${{ steps.v.outputs.version }}
+          build-args: |
+            VERSION=${{ steps.v.outputs.version }}
+            COMMIT=${{ github.sha }}
+            RELEASE_KEY=${{ vars.KAJIGGER_RELEASE_PUBLIC_KEY }}
+
+      - name: Updater image
+        id: updater
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/Dockerfile
+          target: updater
+          push: true
+          tags: ${{ steps.v.outputs.updater }}:${{ steps.v.outputs.version }}
+          build-args: |
+            VERSION=${{ steps.v.outputs.version }}
+            COMMIT=${{ github.sha }}
+            RELEASE_KEY=${{ vars.KAJIGGER_RELEASE_PUBLIC_KEY }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: agent
+          path: dist-agent
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: server/go.mod
+
+      - name: Manifest
+        env:
+          V: ${{ steps.v.outputs.version }}
+          AV: ${{ steps.v.outputs.agent_version }}
+          IMAGE: ${{ steps.v.outputs.image }}
+          DIGEST: ${{ steps.server.outputs.digest }}
+          UPDATER: ${{ steps.v.outputs.updater }}
+          UPDATER_DIGEST: ${{ steps.updater.outputs.digest }}
+        run: |
+          mkdir dist
+          cp dist-agent/itkj-agent.exe "dist/itkj-agent-${AV}-windows-x86_64.exe"
+          cp dist-agent/itkj-tray.exe "dist/itkj-tray-${AV}-windows-x86_64.exe"
+          build() { f="dist/$2"; jq -n --arg c "$1" --arg v "$AV" --arg a "$2" --arg s "$(sha256sum "$f" | cut -d' ' -f1)" --argjson n "$(stat -c %s "$f")" \
+            '{component:$c, version:$v, os:"windows", arch:"x86_64", asset:$a, sha256:$s, size:$n}'; }
+          agents="$(jq -s . <(build tray "itkj-tray-${AV}-windows-x86_64.exe") <(build agent "itkj-agent-${AV}-windows-x86_64.exe"))"
+          schema="$(ls server/internal/db/migrations | sort | tail -1)"
+          jq -n --arg v "$V" --arg t "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --arg notes "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${GITHUB_REF_NAME}" \
+            --arg image "$IMAGE" --arg digest "$DIGEST" --arg uimage "$UPDATER" --arg udigest "$UPDATER_DIGEST" \
+            --arg schema "$schema" --argjson agents "$agents" \
+            '{version:$v, released_at:$t, notes_url:$notes, image:$image, digest:$digest, updater_image:$uimage,
+              updater_digest:$udigest, schema:$schema, agent_builds:$agents}' > dist/release.json
+          cat dist/release.json
+
+      - name: Sign
+        working-directory: server
+        env:
+          KAJIGGER_RELEASE_KEY: ${{ secrets.KAJIGGER_RELEASE_KEY }}
+          PUB: ${{ vars.KAJIGGER_RELEASE_PUBLIC_KEY }}
+        run: |
+          go run ./cmd/kajigger release sign -in ../dist/release.json
+          go run ./cmd/kajigger release verify -in ../dist/release.json -pub "$PUB"
+
+      - name: Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          V: ${{ steps.v.outputs.version }}
+          IMAGE: ${{ steps.v.outputs.image }}
+          DIGEST: ${{ steps.server.outputs.digest }}
+          UPDATER: ${{ steps.v.outputs.updater }}
+          UPDATER_DIGEST: ${{ steps.updater.outputs.digest }}
+          PRE: ${{ steps.v.outputs.prerelease }}
+        run: |
+          git tag -l --format='%(contents)' "$GITHUB_REF_NAME" > notes.md
+          {
+            echo
+            echo "### Install or update by hand"
+            echo
+            echo "Servers with the updater install this from Administration > Updates. For a new install or a manual update, put these lines in \`deploy/.env\`:"
+            echo
+            echo '```'
+            echo "KAJIGGER_IMAGE=${IMAGE}:${V}@${DIGEST}"
+            echo "KAJIGGER_UPDATER_IMAGE=${UPDATER}:${V}@${UPDATER_DIGEST}"
+            echo '```'
+          } >> notes.md
+          flags=()
+          [ "$PRE" = true ] && flags+=(--prerelease)
+          gh release create "$GITHUB_REF_NAME" --title "IT-Kajigger $V" --notes-file notes.md "${flags[@]}" \
+            dist/release.json dist/release.json.sig dist/itkj-*.exe

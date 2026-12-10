@@ -1,0 +1,528 @@
+package rmm
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"kajigger/internal/access"
+	"kajigger/internal/app"
+	"kajigger/internal/auth"
+	"kajigger/internal/fields"
+	"kajigger/internal/httpx"
+)
+
+const maxJobOutput = 1100000 // a little over the agent's 1 MiB cap
+
+// jobSpec describes work to queue for one device.
+type jobSpec struct {
+	DeviceID  int64
+	Kind      string
+	Name      string
+	Payload   any
+	Source    string // manual | policy | schedule | condition | system
+	SourceRef string
+	ScriptID  int64
+	RunAs     string
+	CreatedBy int64
+	Timeout   int           // seconds; 0 = 900
+	ExpiresIn time.Duration // how long the job may wait for an offline device; 0 = 7 days
+}
+
+// createJob queues a job and sends it right away when the agent is connected.
+func (m *module) createJob(ctx context.Context, s jobSpec) (int64, error) {
+	if s.Source == "" {
+		s.Source = "manual"
+	}
+	if s.RunAs != "user" {
+		s.RunAs = "system"
+	}
+	if s.Timeout <= 0 {
+		s.Timeout = 900
+	}
+	if s.ExpiresIn <= 0 {
+		s.ExpiresIn = 7 * 24 * time.Hour
+	}
+	payload, err := json.Marshal(s.Payload)
+	if err != nil {
+		return 0, err
+	}
+	if s.Payload == nil {
+		payload = []byte("{}")
+	}
+	var id int64
+	err = m.a.DB.QueryRow(ctx, `insert into jobs(device_id, kind, name, payload, source, source_ref, script_id, run_as, created_by, timeout_seconds, expires_at)
+		values($1,$2,$3,$4::text::jsonb,$5,nullif($6,''),nullif($7,0),$8,nullif($9,0),$10, now() + make_interval(secs => $11))
+		returning id`, s.DeviceID, s.Kind, s.Name, string(payload), s.Source, s.SourceRef, s.ScriptID, s.RunAs, s.CreatedBy, s.Timeout,
+		s.ExpiresIn.Seconds()).Scan(&id)
+	if err != nil {
+		return 0, err
+	}
+	m.dispatch(ctx, s.DeviceID)
+	return id, nil
+}
+
+// dispatch sends queued jobs to a connected, approved agent.
+func (m *module) dispatch(ctx context.Context, deviceID int64) {
+	c := m.hub.get(deviceID)
+	if c == nil || !c.approved {
+		return
+	}
+	// Jobs wait while the agent is replacing itself; they go out when it reconnects.
+	if m.updateInFlight(ctx, deviceID) {
+		return
+	}
+	rows, err := m.a.DB.Query(ctx, `update jobs set status = 'sent', sent_at = now()
+		where id in (select id from jobs where device_id = $1 and status = 'queued' and (expires_at is null or expires_at > now())
+			order by id limit 25 for update skip locked)
+		returning id, kind, name, run_as, timeout_seconds, payload`, deviceID)
+	if err != nil {
+		slog.Warn("dispatch jobs", "device", deviceID, "err", err)
+		return
+	}
+	type out struct {
+		id      int64
+		kind    string
+		frame   map[string]any
+		payload json.RawMessage
+	}
+	var batch []out
+	for rows.Next() {
+		var o out
+		var name, runAs string
+		var timeout int
+		if err := rows.Scan(&o.id, &o.kind, &name, &runAs, &timeout, &o.payload); err != nil {
+			continue
+		}
+		o.frame = map[string]any{"type": "job", "job_id": o.id, "kind": o.kind, "name": name, "run_as": runAs,
+			"timeout_seconds": timeout, "payload": o.payload}
+		batch = append(batch, o)
+	}
+	rows.Close()
+	// Scripts read the device's custom fields as environment variables. Sealed secret variables are opened here,
+	// so their plain values exist only in the frame sent to the agent.
+	var env map[string]string
+	for i, o := range batch {
+		if o.kind != "script" {
+			continue
+		}
+		o.payload = m.openPayloadVariables(o.id, o.payload)
+		batch[i].frame["payload"] = o.payload
+		if env == nil {
+			if env, err = fields.ScriptEnv(ctx, m.a, deviceID); err != nil {
+				slog.Warn("custom field variables", "device", deviceID, "err", err)
+				env = map[string]string{}
+			}
+		}
+		batch[i].frame["payload"] = withFieldEnv(o.payload, env)
+	}
+	// Send in id order (RETURNING order is not guaranteed).
+	for i := 0; i < len(batch); i++ {
+		for j := i + 1; j < len(batch); j++ {
+			if batch[j].id < batch[i].id {
+				batch[i], batch[j] = batch[j], batch[i]
+			}
+		}
+	}
+	for _, o := range batch {
+		if !c.push(o.frame) {
+			_, _ = m.a.DB.Exec(ctx, `update jobs set status = 'queued', sent_at = null where id = $1 and status = 'sent'`, o.id)
+		}
+	}
+}
+
+// requeueLost puts back jobs that were sent but never acknowledged before the connection dropped.
+func (m *module) requeueLost(ctx context.Context, deviceID int64) {
+	_, _ = m.a.DB.Exec(ctx, `update jobs set status = 'queued', sent_at = null
+		where device_id = $1 and status = 'sent' and started_at is null and sent_at < now() - interval '2 minutes'`, deviceID)
+}
+
+func (m *module) onJobUpdate(ctx context.Context, c *agentConn, raw []byte) error {
+	var u struct {
+		JobID    int64           `json:"job_id"`
+		Status   string          `json:"status"`
+		Output   string          `json:"output"`
+		ExitCode *int            `json:"exit_code"`
+		Error    *string         `json:"error"`
+		Result   json.RawMessage `json:"result"`
+		Final    bool            `json:"final"`
+	}
+	if err := json.Unmarshal(raw, &u); err != nil {
+		return err
+	}
+	u.Output = strings.ToValidUTF8(strings.ReplaceAll(u.Output, "\x00", ""), "�")
+	if !u.Final {
+		_, err := m.a.DB.Exec(ctx, `update jobs set status = 'running', started_at = coalesce(started_at, now()),
+			output = left(output || $3, $4) where id = $1 and device_id = $2 and status in ('queued','sent','running')`,
+			u.JobID, c.deviceID, u.Output, maxJobOutput)
+		return err
+	}
+	if !map[string]bool{"success": true, "failed": true, "timeout": true, "canceled": true}[u.Status] {
+		u.Status = "failed"
+	}
+	var result *string
+	if len(u.Result) > 0 && string(u.Result) != "null" && json.Valid(u.Result) {
+		s := string(u.Result)
+		result = &s
+	}
+	var kind, name, source string
+	var sourceRef *string
+	var payload json.RawMessage
+	err := m.a.DB.QueryRow(ctx, `update jobs set status = $3, started_at = coalesce(started_at, now()), finished_at = now(),
+			output = left(output || $4, $5), exit_code = $6, error = $7, result = $8::text::jsonb
+		where id = $1 and device_id = $2 and status in ('queued','sent','running')
+		returning kind, name, source, source_ref, payload`,
+		u.JobID, c.deviceID, u.Status, u.Output, maxJobOutput, u.ExitCode, u.Error, result).Scan(&kind, &name, &source, &sourceRef, &payload)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil // already finished or canceled; duplicate final frames are expected after a reconnect
+	}
+	if err != nil {
+		return err
+	}
+	if kind == "script" {
+		m.afterScript(ctx, c.deviceID, u.JobID, source, sourceRef, u.Status, u.ExitCode)
+	}
+	m.afterJob(ctx, c.deviceID, u.JobID, kind, name, source, u.Status, u.Error, u.Result)
+	// dispatch sends at most 25 jobs at a time; a finished job makes room for the next queued one. Without this,
+	// jobs past the first 25 (a bulk run, for example) waited for the next reconnect or new job.
+	m.dispatch(ctx, c.deviceID)
+	return nil
+}
+
+// afterJob records the outcome and applies kind-specific follow-up.
+func (m *module) afterJob(ctx context.Context, deviceID, jobID int64, kind, name, source, status string, jobErr *string, result json.RawMessage) {
+	label := nonEmpty(name, kind)
+	sev, verb := "success", "completed"
+	if status != "success" {
+		sev, verb = "error", status
+		if status == "canceled" {
+			sev = "warning"
+		}
+	}
+	msg := fmt.Sprintf("%s %s", label, verb)
+	if jobErr != nil && *jobErr != "" {
+		msg += ": " + *jobErr
+	}
+	// Routine successful policy runs stay out of the feed unless they fail; manual work is always logged. Condition
+	// checks report through their alert.
+	quiet := source == "condition" && (status == "success" || status == "failed")
+	if !quiet && (source == "manual" || status != "success" || kind != "inventory") {
+		m.a.LogActivity(ctx, app.Activity{DeviceID: deviceID, Kind: "job." + status, Severity: sev, Message: msg,
+			Data: map[string]any{"job_id": jobID, "kind": kind, "source": source}})
+	}
+	switch kind {
+	case "patch_install":
+		m.applyPatchResults(ctx, deviceID, status, jobErr, result)
+	case "software_install", "software_uninstall", "software_upgrade":
+		if status != "success" && source != "manual" {
+			// Keyed by the job's name (one package for policy installs): a package that keeps failing on every retry
+			// keeps one open alert instead of raising a new one each time.
+			m.raiseAlert(ctx, alertInput{DeviceID: deviceID, Key: "software:" + kind + ":" + label, Kind: "software_failed",
+				Severity: "minor", Title: label + " failed", Message: deref(jobErr), Notify: false})
+		}
+	}
+	m.recomputeHealth(ctx, deviceID)
+}
+
+func deref(s *string) string {
+	if s == nil {
+		return ""
+	}
+	return *s
+}
+
+// ---------------------------------------------------------------- script runs
+
+type scriptRow struct {
+	ID        int64
+	Name      string
+	Language  string
+	Content   string
+	RunAs     string
+	Timeout   int
+	Variables []scriptVar
+}
+
+type scriptVar struct {
+	Name     string   `json:"name"`
+	Label    string   `json:"label"`
+	Type     string   `json:"type"`
+	Default  string   `json:"default"`
+	Required bool     `json:"required"`
+	Options  []string `json:"options"`
+}
+
+func (m *module) loadScript(ctx context.Context, id int64) (*scriptRow, error) {
+	s := &scriptRow{ID: id}
+	var vars []byte
+	err := m.a.DB.QueryRow(ctx, `select name, language, content, default_run_as, timeout_seconds, variables from scripts
+		where id = $1 and archived_at is null`, id).Scan(&s.Name, &s.Language, &s.Content, &s.RunAs, &s.Timeout, &vars)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, httpx.NotFound("script")
+	}
+	if err != nil {
+		return nil, err
+	}
+	_ = json.Unmarshal(vars, &s.Variables)
+	return s, nil
+}
+
+// scriptJob builds the job for running a library script with the given variable values.
+// strict makes missing required variables an error (manual runs); scheduled runs fall back to defaults.
+func (m *module) scriptJob(s *scriptRow, deviceID int64, values map[string]string, runAs string, strict bool) (jobSpec, error) {
+	env := map[string]string{}
+	for _, v := range s.Variables {
+		if !validEnvName(v.Name) {
+			continue
+		}
+		val, ok := values[v.Name]
+		if val == secretPlaceholder {
+			val = "" // a placeholder that reached a run has no value behind it
+		}
+		if !ok || val == "" {
+			val = v.Default
+		}
+		if val == "" && v.Required && strict {
+			return jobSpec{}, httpx.BadRequest("variable " + nonEmpty(v.Label, v.Name) + " is required")
+		}
+		if !isSealed(val) && len(val) > 8192 {
+			return jobSpec{}, httpx.BadRequest("variable " + v.Name + " is too long")
+		}
+		// A secret stays sealed in the stored job; dispatch opens it just before sending (openPayloadVariables).
+		if v.Type == "secret" && val != "" && !isSealed(val) {
+			sealed, err := m.sealValue(val)
+			if err != nil {
+				return jobSpec{}, err
+			}
+			val = sealed
+		}
+		env[v.Name] = val
+	}
+	if runAs == "" {
+		runAs = s.RunAs
+	}
+	return jobSpec{DeviceID: deviceID, Kind: "script", Name: s.Name, ScriptID: s.ID, RunAs: runAs, Timeout: s.Timeout,
+		Payload: map[string]any{"language": s.Language, "content": s.Content, "variables": env}}, nil
+}
+
+func validEnvName(n string) bool {
+	if n == "" || len(n) > 64 {
+		return false
+	}
+	for i, r := range n {
+		if !(r == '_' || (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') || (i > 0 && r >= '0' && r <= '9')) {
+			return false
+		}
+	}
+	return true
+}
+
+// ---------------------------------------------------------------- REST
+
+const jobListCols = `j.id, j.device_id, j.kind, j.name, j.status, j.source, j.source_ref, j.script_id, j.run_as, j.created_at, j.sent_at,
+	j.started_at, j.finished_at, j.exit_code, j.error, j.timeout_seconds,
+	coalesce(d.display_name, d.hostname) as device_name, d.client_id,
+	(select c.name from clients c where c.id = d.client_id) as client_name,
+	(select u.name from users u where u.id = j.created_by) as created_by_name`
+
+// GET /rmm/jobs
+func (m *module) listJobs(w http.ResponseWriter, r *http.Request) error {
+	where, args := []string{"true"}, []any{}
+	add := func(expr string, v any) {
+		args = append(args, v)
+		where = append(where, strings.ReplaceAll(expr, "?", "$"+strconv.Itoa(len(args))))
+	}
+	q := r.URL.Query()
+	if v, ok := httpx.QInt64(r, "device_id"); ok {
+		add("j.device_id = ?", v)
+	}
+	if v, ok := httpx.QInt64(r, "client_id"); ok {
+		add("d.client_id = ?", v)
+	}
+	if v, ok := httpx.QInt64(r, "script_id"); ok {
+		add("j.script_id = ?", v)
+	}
+	if v := q.Get("status"); v == "active" {
+		where = append(where, "j.status in ('queued','sent','running')")
+	} else if v != "" {
+		add("j.status = any(string_to_array(?, ','))", v)
+	}
+	if v := q.Get("kind"); v != "" {
+		add("j.kind = any(string_to_array(?, ','))", v)
+	}
+	if v := q.Get("source"); v != "" {
+		add("j.source = ?", v)
+	}
+	if v := strings.TrimSpace(q.Get("q")); v != "" {
+		add("(j.name ilike '%' || ? || '%' or d.hostname ilike '%' || ? || '%')", v)
+	}
+	where = append(where, access.FilterArgs(r, "d.client_id", &args, false))
+	cond := strings.Join(where, " and ")
+	var total int64
+	if err := m.a.DB.QueryRow(r.Context(), "select count(*) from jobs j join devices d on d.id = j.device_id where "+cond, args...).Scan(&total); err != nil {
+		return err
+	}
+	items, err := m.a.QueryMaps(r.Context(), "select "+jobListCols+" from jobs j join devices d on d.id = j.device_id where "+cond+
+		" order by j.id desc limit "+strconv.Itoa(httpx.QInt(r, "limit", 50, 1, 500))+" offset "+strconv.Itoa(httpx.QInt(r, "offset", 0, 0, 1<<30)), args...)
+	if err != nil {
+		return err
+	}
+	httpx.OK(w, httpx.List{Items: items, Total: total})
+	return nil
+}
+
+// GET /rmm/jobs/{id}: includes output. Script source and variable values are omitted (variables may hold secrets).
+func (m *module) getJob(w http.ResponseWriter, r *http.Request) error {
+	id, err := httpx.ID(r, "id")
+	if err != nil {
+		return err
+	}
+	row, err := m.a.QueryMap(r.Context(), "select "+jobListCols+`, j.output, j.result,
+		case when j.kind in ('script') then j.payload - 'content' - 'variables' else j.payload end as payload
+		from jobs j join devices d on d.id = j.device_id where j.id = $1`, id)
+	if err != nil {
+		return err
+	}
+	row["device_online"] = m.hub.online(row["device_id"].(int64))
+	httpx.OK(w, row)
+	return nil
+}
+
+// POST /rmm/jobs/{id}/cancel
+func (m *module) cancelJob(w http.ResponseWriter, r *http.Request) error {
+	id, err := httpx.ID(r, "id")
+	if err != nil {
+		return err
+	}
+	var deviceID int64
+	var status string
+	err = m.a.DB.QueryRow(r.Context(), `select device_id, status from jobs where id = $1`, id).Scan(&deviceID, &status)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return httpx.NotFound("job")
+	}
+	if err != nil {
+		return err
+	}
+	switch status {
+	case "queued":
+		_, err = m.a.DB.Exec(r.Context(), `update jobs set status = 'canceled', finished_at = now(), error = 'canceled before it started' where id = $1 and status = 'queued'`, id)
+	case "sent", "running":
+		if !m.hub.sendTo(deviceID, map[string]any{"type": "cancel", "job_id": id}) {
+			_, err = m.a.DB.Exec(r.Context(), `update jobs set status = 'canceled', finished_at = now(), error = 'canceled while the device was offline' where id = $1`, id)
+		}
+	default:
+		return httpx.BadRequest("job has already finished")
+	}
+	if err != nil {
+		return err
+	}
+	m.a.Audit(r, "cancel", "job", id, 0, "Canceled job")
+	httpx.OK(w, map[string]any{"ok": true})
+	return nil
+}
+
+// runRequest is the body for running a script or ad-hoc code on devices.
+type runRequest struct {
+	ScriptID  int64             `json:"script_id"`
+	Language  string            `json:"language"` // ad-hoc
+	Content   string            `json:"content"`  // ad-hoc
+	Name      string            `json:"name"`
+	RunAs     string            `json:"run_as"`
+	Variables map[string]string `json:"variables"`
+	Timeout   int               `json:"timeout_seconds"`
+}
+
+// buildRun turns a runRequest into a job for one device.
+func (m *module) buildRun(ctx context.Context, in *runRequest, deviceID, userID int64) (jobSpec, error) {
+	if in.RunAs != "" && in.RunAs != "system" && in.RunAs != "user" {
+		return jobSpec{}, httpx.BadRequest("run_as must be system or user")
+	}
+	var spec jobSpec
+	if in.ScriptID > 0 {
+		s, err := m.loadScript(ctx, in.ScriptID)
+		if err != nil {
+			return jobSpec{}, err
+		}
+		if spec, err = m.scriptJob(s, deviceID, in.Variables, in.RunAs, true); err != nil {
+			return jobSpec{}, err
+		}
+	} else {
+		if strings.TrimSpace(in.Content) == "" {
+			return jobSpec{}, httpx.BadRequest("script_id or content is required")
+		}
+		if !map[string]bool{"powershell": true, "cmd": true, "bash": true, "python": true}[in.Language] {
+			return jobSpec{}, httpx.BadRequest("language must be powershell, cmd, bash, or python")
+		}
+		// Ad-hoc code (a test run from the script editor) may pass variables, which reach it as environment variables.
+		env := map[string]string{}
+		if len(in.Variables) > 50 {
+			return jobSpec{}, httpx.BadRequest("too many variables")
+		}
+		for k, v := range in.Variables {
+			if !validEnvName(k) {
+				return jobSpec{}, httpx.BadRequest("variable names use letters, digits, and underscores, and do not start with a digit")
+			}
+			if len(v) > 8192 {
+				return jobSpec{}, httpx.BadRequest("variable " + k + " is too long")
+			}
+			env[k] = v
+		}
+		spec = jobSpec{DeviceID: deviceID, Kind: "script", Name: nonEmpty(in.Name, "Ad-hoc "+in.Language+" script"), RunAs: in.RunAs,
+			Payload: map[string]any{"language": in.Language, "content": in.Content, "variables": env}}
+	}
+	if in.Timeout >= 5 && in.Timeout <= 86400 {
+		spec.Timeout = in.Timeout
+	}
+	spec.CreatedBy = userID
+	return spec, nil
+}
+
+// POST /rmm/devices/{id}/run
+func (m *module) runOnDevice(w http.ResponseWriter, r *http.Request) error {
+	id, err := httpx.ID(r, "id")
+	if err != nil {
+		return err
+	}
+	var in runRequest
+	if err := httpx.Decode(r, &in); err != nil {
+		return err
+	}
+	dev, err := m.deviceBrief(r.Context(), id)
+	if err != nil {
+		return err
+	}
+	spec, err := m.buildRun(r.Context(), &in, id, auth.From(r.Context()).ID)
+	if err != nil {
+		return err
+	}
+	jobID, err := m.createJob(r.Context(), spec)
+	if err != nil {
+		return err
+	}
+	m.a.Audit(r, "run", "device", id, dev.ClientID, "Ran "+spec.Name+" on "+dev.Name)
+	httpx.JSON(w, http.StatusCreated, map[string]any{"job_id": jobID, "online": m.hub.online(id)})
+	return nil
+}
+
+type deviceBrief struct {
+	ID, ClientID int64
+	Name         string
+	Approval     string
+}
+
+func (m *module) deviceBrief(ctx context.Context, id int64) (*deviceBrief, error) {
+	d := &deviceBrief{ID: id}
+	err := m.a.DB.QueryRow(ctx, `select client_id, coalesce(display_name, hostname), approval from devices where id = $1`, id).Scan(&d.ClientID, &d.Name, &d.Approval)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, httpx.NotFound("device")
+	}
+	return d, err
+}

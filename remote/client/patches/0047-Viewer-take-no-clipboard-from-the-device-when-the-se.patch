@@ -1,0 +1,134 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 22:01:59 -0500
+Subject: [PATCH 47/54] Viewer: take no clipboard from the device when the
+ session denies it
+
+The viewer applied the device's clipboard whenever its own settings
+allowed it, and its file clipboard whenever the device said file
+transfer was allowed. Both go by the device's word. A compromised
+device could therefore overwrite the technician's clipboard at any
+time, also in a session whose policy turns the clipboard off: text
+the technician then pastes into a terminal on their own computer runs
+there.
+
+The viewer holds the session token from the launch link, and its
+`perm` map says what the session may do. When it denies `clipboard`,
+the viewer now ignores clipboard messages from the device; when it
+denies `file_transfer`, the device's file clipboard. Without a token,
+or one that does not name the permission, nothing changes. (Where the
+policy allows the clipboard, it is synchronized as before.)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/client/io_loop.rs | 17 +++++++++++++---
+ src/itkj.rs           | 47 +++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 61 insertions(+), 3 deletions(-)
+
+diff --git a/src/client/io_loop.rs b/src/client/io_loop.rs
+index 1b197a838..b4fb70de2 100644
+--- a/src/client/io_loop.rs
++++ b/src/client/io_loop.rs
+@@ -1858,7 +1858,10 @@ impl<T: InvokeUiSession> Remote<T> {
+                 Some(message::Union::Clipboard(cb)) => {
+                     let clipboard_allowed = {
+                         let lc = self.handler.lc.read().unwrap();
+-                        !lc.disable_clipboard.v && !lc.view_only.v
++                        // ITKJ Remote: not when the session token denies the clipboard.
++                        !lc.disable_clipboard.v
++                            && !lc.view_only.v
++                            && crate::itkj::viewer_accepts_from_device(&lc.id, "clipboard")
+                     };
+                     if clipboard_allowed {
+                         #[cfg(all(
+@@ -1896,7 +1899,10 @@ impl<T: InvokeUiSession> Remote<T> {
+                 Some(message::Union::MultiClipboards(_mcb)) => {
+                     let clipboard_allowed = {
+                         let lc = self.handler.lc.read().unwrap();
+-                        !lc.disable_clipboard.v && !lc.view_only.v
++                        // ITKJ Remote: not when the session token denies the clipboard.
++                        !lc.disable_clipboard.v
++                            && !lc.view_only.v
++                            && crate::itkj::viewer_accepts_from_device(&lc.id, "clipboard")
+                     };
+                     if clipboard_allowed {
+                         #[cfg(all(
+@@ -2821,7 +2827,12 @@ impl<T: InvokeUiSession> Remote<T> {
+         };
+ 
+         let is_stopping_allowed = clip.is_beginning_message();
+-        let file_transfer_enabled = self.handler.is_file_clipboard_required();
++        // ITKJ Remote: not when the session token denies file transfer.
++        let file_transfer_enabled = self.handler.is_file_clipboard_required()
++            && crate::itkj::viewer_accepts_from_device(
++                &self.handler.lc.read().unwrap().id,
++                "file_transfer",
++            );
+         let stop = is_stopping_allowed && !file_transfer_enabled;
+         log::debug!(
+                 "Process clipboard message from server peer, stop: {}, is_stopping_allowed: {}, file_transfer_enabled: {}",
+diff --git a/src/itkj.rs b/src/itkj.rs
+index d7d6ffbd5..6f923b60c 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -391,6 +391,37 @@ pub fn rendezvous_token(peer_id: &str) -> String {
+         .unwrap_or_default()
+ }
+ 
++/// The device ID in a peer as the viewer keeps it: without `@<server>`, `?key=...`, or `/r`.
++pub fn bare_peer_id(peer: &str) -> &str {
++    let id = peer.split(['@', '?']).next().unwrap_or_default();
++    id.strip_suffix("/r").unwrap_or(id)
++}
++
++/// What a session token says about one permission (`clipboard`, `file_transfer`, ...): its
++/// `perm` map, read without checking the signature (the viewer has no key for that; the token
++/// came with the link the technician opened, and the rendezvous server checks it). None when
++/// there is no token, it cannot be read, or it does not name the permission.
++fn token_permission(token: &str, permission: &str) -> Option<bool> {
++    use hbb_common::base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
++    let payload = token.split('.').next()?.trim_end_matches('=');
++    let payload = URL_SAFE_NO_PAD.decode(payload).ok()?;
++    let payload: serde_json::Value = serde_json::from_slice(&payload).ok()?;
++    payload.get("perm")?.get(permission)?.as_bool()
++}
++
++/// Whether the viewer takes `permission` from the device in the session with `peer`: the
++/// device's clipboard (`clipboard`) or its file clipboard (`file_transfer`). The viewer goes by
++/// what the device says it allows, and a compromised device can say anything; the session token
++/// from IT-Kajigger says what the session may do. When it denies a permission, the viewer
++/// refuses what the device sends under it, so a device cannot overwrite the technician's
++/// clipboard in a session whose policy turns the clipboard off.
++pub fn viewer_accepts_from_device(peer: &str, permission: &str) -> bool {
++    if !is_viewer() {
++        return true;
++    }
++    token_permission(&rendezvous_token(bare_peer_id(peer)), permission) != Some(false)
++}
++
+ /// Refusals shown to the technician. Each ends the attempt: `client::check_if_retry` never
+ /// retries them, because trying again cannot change the answer.
+ pub const ERR_LINK_WITHOUT_KEY: &str =
+@@ -787,6 +818,22 @@ mod tests {
+         assert!(!is_link_argument("\u{e9}"));
+     }
+ 
++    #[test]
++    fn the_token_says_what_the_viewer_takes_from_the_device() {
++        use hbb_common::base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
++        let token = |payload: &str| format!("{}.c2ln", URL_SAFE_NO_PAD.encode(payload));
++        let t = token(r#"{"v":1,"id":"123456789","perm":{"clipboard":false,"file_transfer":true}}"#);
++        assert_eq!(token_permission(&t, "clipboard"), Some(false));
++        assert_eq!(token_permission(&t, "file_transfer"), Some(true));
++        assert_eq!(token_permission(&t, "audio"), None);
++        assert_eq!(token_permission(&token(r#"{"v":1}"#), "clipboard"), None);
++        assert_eq!(token_permission("", "clipboard"), None);
++        assert_eq!(token_permission("!!!.x", "clipboard"), None);
++        assert_eq!(bare_peer_id("123456789@rmm.example.com:21116"), "123456789");
++        assert_eq!(bare_peer_id("123456789/r"), "123456789");
++        assert_eq!(bare_peer_id("123456789?key=x"), "123456789");
++    }
++
+     #[test]
+     fn ending_a_session_from_the_server_is_not_retried() {
+         assert!(CLOSED_BY_SERVER.to_lowercase().contains("manually"));

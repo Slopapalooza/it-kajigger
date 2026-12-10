@@ -1,0 +1,1292 @@
+//! The WebSocket session (protocol section 2): enroll when needed, connect,
+//! exchange frames, and reconnect with backoff.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use kajigger_common::protocol::{
+    AgentMessage, Approval, ErrorBody, Hello, JobUpdate, Section, ServerMessage, CAPABILITIES, CAPABILITY_JIT,
+    MAX_FRAME_BYTES,
+};
+use tokio::time::Instant;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_tungstenite::tungstenite::{Error as WsError, Message};
+use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
+
+use crate::backoff::Backoff;
+use crate::config::Secret;
+use crate::core::Core;
+use crate::enroll::{self, EnrollError};
+use crate::platform;
+
+type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const WELCOME_TIMEOUT: Duration = Duration::from_secs(30);
+/// How often an agent without key and token checks whether that changed.
+const IDLE_RECHECK: Duration = Duration::from_secs(60);
+/// How long a small frame may take to reach the connection. A peer that stops reading (or a network that
+/// drops packets without resetting the connection) would otherwise hold the session forever: while a
+/// send waits, no timeout of the session loop can fire, and the agent never reconnects.
+const SEND_TIMEOUT: Duration = Duration::from_secs(30);
+/// The slowest link a large frame must still get through (4 KiB/s, about 32 kbit/s). A fixed limit would
+/// cut a healthy slow link short: a 1 MB inventory needs minutes on a congested satellite or mobile link, and
+/// the agent sends all inventory (and replays durable frames) again after every reconnect, so it would never
+/// stay connected.
+const SLOWEST_LINK_BYTES_PER_SECOND: u64 = 4 * 1024;
+
+/// The time limit for sending a frame of `len` bytes.
+fn send_timeout(len: usize) -> Duration {
+    SEND_TIMEOUT + Duration::from_secs(len as u64 / SLOWEST_LINK_BYTES_PER_SECOND)
+}
+/// How long a goodbye may take on a connection that is being given up anyway.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Debug)]
+enum ConnectError {
+    /// `401` with code `unknown_device`: the key is dead.
+    UnknownDevice,
+    Other(String),
+}
+
+/// Decides what a failed WebSocket handshake means.
+fn classify_handshake_failure(status: u16, body: Option<&[u8]>) -> ConnectError {
+    let code = body
+        .and_then(|b| serde_json::from_slice::<ErrorBody>(b).ok())
+        .and_then(|b| b.code)
+        .unwrap_or_default();
+    if status == 401 && code == "unknown_device" {
+        ConnectError::UnknownDevice
+    } else {
+        ConnectError::Other(format!("the server answered {status} to the WebSocket request"))
+    }
+}
+
+async fn connect(core: &Core, key: &Secret) -> Result<Socket, ConnectError> {
+    let config = core.config();
+    let url = config.server.websocket();
+    let other = |m: String| ConnectError::Other(m);
+    let mut request = url
+        .as_str()
+        .into_client_request()
+        .map_err(|e| other(format!("invalid server URL: {e}")))?;
+    let mut bearer = HeaderValue::from_str(&format!("Bearer {}", key.expose()))
+        .map_err(|_| other("the stored device key is not usable".to_string()))?;
+    // Keeps the key out of anything that prints the request.
+    bearer.set_sensitive(true);
+    request.headers_mut().insert("Authorization", bearer);
+    request
+        .headers_mut()
+        .insert("User-Agent", HeaderValue::from_static(crate::net::USER_AGENT));
+
+    let ws_config = WebSocketConfig::default()
+        .max_message_size(Some(MAX_FRAME_BYTES))
+        .max_frame_size(Some(MAX_FRAME_BYTES));
+    let connector = if config.server.is_tls() {
+        Connector::Rustls(crate::net::tls_config().map_err(|e| other(format!("{e:#}")))?)
+    } else {
+        Connector::Plain
+    };
+    let attempt = tokio_tungstenite::connect_async_tls_with_config(request, Some(ws_config), true, Some(connector));
+    match tokio::time::timeout(CONNECT_TIMEOUT, attempt).await {
+        Err(_) => Err(other("connecting timed out".to_string())),
+        Ok(Ok((socket, _response))) => Ok(socket),
+        Ok(Err(WsError::Http(response))) => Err(classify_handshake_failure(
+            response.status().as_u16(),
+            response.body().as_deref(),
+        )),
+        Ok(Err(e)) => Err(other(format!("could not connect: {e}"))),
+    }
+}
+
+async fn send_frame(socket: &mut Socket, message: &AgentMessage) -> Result<(), String> {
+    let text = serde_json::to_string(message).map_err(|e| e.to_string())?;
+    if text.len() > MAX_FRAME_BYTES {
+        // Dropping one oversized frame is better than losing the session.
+        log::error!(target: "session", "a frame of {} bytes exceeds the protocol limit and was dropped", text.len());
+        return Ok(());
+    }
+    let limit = send_timeout(text.len());
+    match tokio::time::timeout(limit, socket.send(Message::Text(text.into()))).await {
+        Ok(sent) => sent.map_err(|e| e.to_string()),
+        Err(_) => Err(format!("a frame could not be sent within {} seconds", limit.as_secs())),
+    }
+}
+
+/// Says goodbye, but never waits long for a connection that is being given up.
+async fn close(socket: &mut Socket) {
+    let _ = tokio::time::timeout(CLOSE_TIMEOUT, socket.close(None)).await;
+}
+
+fn hello(core: &Core) -> AgentMessage {
+    let mut capabilities: Vec<String> = CAPABILITIES.iter().map(|s| s.to_string()).collect();
+    if core.jit.announce() {
+        capabilities.push(CAPABILITY_JIT.to_string());
+    }
+    AgentMessage::Hello(Hello {
+        agent_version: kajigger_common::AGENT_VERSION.to_string(),
+        os_family: platform::os_family().to_string(),
+        hostname: platform::hostname(),
+        policy_version: core.policy().version,
+        isolation_actual: core.isolation_actual(),
+        safe_mode: core.safe.is_enabled(),
+        capabilities,
+        server_url: core.config().server.as_str().to_string(),
+    })
+}
+
+/// Waits, but returns early (true) when the agent is stopping.
+async fn pause(core: &Core, duration: Duration) -> bool {
+    tokio::select! {
+        _ = tokio::time::sleep(duration) => false,
+        _ = core.stop.canceled() => true,
+    }
+}
+
+/// Enrolls with the stored token. Returns true when the agent now has a key.
+async fn try_enroll(core: &Core, token: &Secret) -> Result<(), EnrollError> {
+    let server = core.config().server;
+    log::info!(target: "enroll", "enrolling with {}", server.as_str());
+    let response = enroll::enroll(&core.http, &server, token).await?;
+    // The service enrolling on its own only adopts a pin it does not have yet; replacing one is for an
+    // installation by an administrator (signing::pin_at_install).
+    if let Some(list) = response.signing.clone() {
+        core.on_signing(list);
+    }
+    core.update_config(|c| {
+        c.device_id = Some(response.device_id);
+        c.device_key = Some(Secret::new(response.device_key.clone()));
+    });
+    log::info!(
+        target: "enroll",
+        "enrolled as device {} ({})",
+        response.device_id,
+        if response.approval == Approval::Approved { "approved" } else { "pending approval" }
+    );
+    Ok(())
+}
+
+/// The session loop. Runs until the agent stops.
+pub async fn run(core: Arc<Core>) {
+    let mut backoff = Backoff::new();
+    let mut idle_logged = false;
+    loop {
+        if core.stop.is_canceled() {
+            return;
+        }
+        let config = core.config();
+        let Some(key) = config.device_key.clone() else {
+            match config.enrollment_token.clone() {
+                Some(token) => match try_enroll(&core, &token).await {
+                    Ok(()) => {
+                        backoff.reset();
+                        continue;
+                    }
+                    Err(EnrollError::Rejected { code, message }) => {
+                        log::error!(target: "enroll", "the enrollment token was rejected ({code}): {message}");
+                        core.update_runtime_status(|s| {
+                            s.last_error = Some(format!("enrollment token rejected ({code})"))
+                        });
+                        // The token is dead; stop using it.
+                        core.update_config(|c| c.enrollment_token = None);
+                    }
+                    Err(EnrollError::Transient(message)) => {
+                        let delay = backoff.next_delay();
+                        log::warn!(target: "enroll", "enrollment failed: {message}; retrying in {} s", delay.as_secs());
+                        core.update_runtime_status(|s| s.last_error = Some(format!("enrollment failed: {message}")));
+                        if pause(&core, delay).await {
+                            return;
+                        }
+                    }
+                },
+                None => {
+                    if !idle_logged {
+                        log::error!(
+                            target: "session",
+                            "this agent has no device key and no enrollment token; it stays idle until it is enrolled again"
+                        );
+                        idle_logged = true;
+                    }
+                    if pause(&core, IDLE_RECHECK).await {
+                        return;
+                    }
+                    // An administrator may have enrolled the agent again in the meantime.
+                    if let Ok(Some(fresh)) = crate::config::AgentConfig::load(&core.paths) {
+                        if fresh.device_key.is_some() || fresh.enrollment_token.is_some() {
+                            core.update_config(|c| *c = fresh);
+                            idle_logged = false;
+                        }
+                    }
+                }
+            }
+            continue;
+        };
+
+        match connect(&core, &key).await {
+            Ok(socket) => {
+                log::info!(target: "session", "connected to {}", config.server.as_str());
+                core.set_connected(true);
+                let end = connection(&core, socket).await;
+                core.set_connected(false);
+                // A reconnect the relay asked for on this connection is done by this end, whatever ended it.
+                core.jit.relay.connection_ended();
+                // A session that failed right after a move may send the agent back to its previous address.
+                if end.welcomed || crate::relocate::session_failed(&core, &config.server, &end.reason, false) {
+                    backoff.reset();
+                }
+                log::warn!(target: "session", "disconnected: {}", end.reason);
+                core.update_runtime_status(|s| s.last_error = Some(end.reason.clone()));
+            }
+            Err(ConnectError::UnknownDevice) => {
+                // Right after a move, the server at the new address is not the one that knows this device: go back
+                // and keep the key.
+                if crate::relocate::session_failed(
+                    &core,
+                    &config.server,
+                    "the server there does not know this device",
+                    true,
+                ) {
+                    backoff.reset();
+                } else {
+                    log::error!(target: "session", "the server no longer knows this device; the device key is discarded");
+                    core.update_config(|c| c.device_key = None);
+                    core.update_runtime_status(|s| {
+                        s.last_error = Some("the device was deleted on the server".to_string())
+                    });
+                }
+                // Falls through to the backoff: a server that accepts the enrollment and then refuses the new
+                // key every time would otherwise get both requests in a tight loop.
+            }
+            Err(ConnectError::Other(message)) => {
+                log::warn!(target: "session", "{message}");
+                if crate::relocate::session_failed(&core, &config.server, &message, false) {
+                    backoff.reset();
+                }
+                core.update_runtime_status(|s| s.last_error = Some(message));
+            }
+        }
+        if core.stop.is_canceled() {
+            return;
+        }
+        let delay = backoff.next_delay();
+        log::info!(target: "session", "reconnecting in {:.1} s", delay.as_secs_f64());
+        if pause(&core, delay).await {
+            return;
+        }
+    }
+}
+
+struct SessionEnd {
+    welcomed: bool,
+    reason: String,
+}
+
+/// One connection, from `hello` until it ends.
+/// How often the same kind of unreadable frame is reported.
+const PARSE_WARNING_EVERY: Duration = Duration::from_secs(600);
+
+/// What is logged about a frame that could not be read: its `type` (when it has a plain one) and where the parser
+/// stopped, never its content, which may hold a password or a script.
+fn unreadable_frame(text: &str, error: &serde_json::Error) -> (String, String) {
+    let kind = serde_json::from_str::<serde_json::Value>(text)
+        .ok()
+        .and_then(|v| v.get("type").and_then(|t| t.as_str()).map(str::to_string))
+        .filter(|t| !t.is_empty() && t.len() <= 40 && t.bytes().all(|c| c.is_ascii_lowercase() || c == b'_'))
+        .unwrap_or_else(|| "(no readable type)".to_string());
+    let line = format!(
+        "a `{kind}` frame from the server could not be read and was ignored ({:?} error at line {}, column {})",
+        error.classify(),
+        error.line(),
+        error.column()
+    );
+    (kind, line)
+}
+
+/// Says once per kind of frame and ten minutes that frames are being ignored: a lost `state` or `job` must be
+/// visible, a server that keeps sending a bad frame must not fill the log.
+#[derive(Default)]
+struct ParseWarnings {
+    last: std::collections::HashMap<String, Instant>,
+}
+
+impl ParseWarnings {
+    fn should_warn(&mut self, kind: &str, now: Instant) -> bool {
+        if self
+            .last
+            .get(kind)
+            .is_some_and(|at| now.saturating_duration_since(*at) < PARSE_WARNING_EVERY)
+        {
+            return false;
+        }
+        // Only plain type names get here, but there is no need to remember many.
+        if self.last.len() >= 64 {
+            self.last.clear();
+        }
+        self.last.insert(kind.to_string(), now);
+        true
+    }
+}
+
+/// Sends the stored frames, oldest first, deleting each after it was written. Returns why the connection failed.
+async fn send_outbox(core: &Core, socket: &mut Socket) -> Result<(), String> {
+    loop {
+        core.outbox.begin_send();
+        let pending = core.outbox.pending(100);
+        let full = pending.len() == 100;
+        let mut all_removed = true;
+        for (path, message) in pending {
+            send_frame(socket, &message)
+                .await
+                .map_err(|e| format!("send failed: {e}"))?;
+            all_removed &= core.outbox.remove(&path);
+        }
+        // A full batch means there may be more. Not when a sent frame could not be deleted: the same batch
+        // would be sent again and again without a pause.
+        if !(full && all_removed) {
+            return Ok(());
+        }
+    }
+}
+
+async fn connection(core: &Arc<Core>, mut socket: Socket) -> SessionEnd {
+    let mut welcomed = false;
+    let end = |welcomed: bool, reason: String| SessionEnd { welcomed, reason };
+
+    // Frames queued for an earlier connection are stale.
+    let mut volatile = core.volatile_rx.lock().await;
+    while volatile.try_recv().is_ok() {}
+
+    // The address this session uses: when the configuration moves to another one, the session ends.
+    let connected_to = core.config().server;
+    if let Err(e) = send_frame(&mut socket, &hello(core)).await {
+        return end(false, format!("could not send hello: {e}"));
+    }
+
+    let connected_at = Instant::now();
+    let mut last_received = Instant::now();
+    let mut flush_outbox = false;
+    let mut parse_warnings = ParseWarnings::default();
+    let mut inventory_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut heartbeat_every = core.policy().config.agent.heartbeat();
+    let mut inventory_every = core.policy().config.agent.inventory();
+    let mut next_heartbeat = Instant::now() + heartbeat_every;
+    let mut next_inventory = Instant::now() + inventory_every;
+
+    let spawn_inventory = |core: &Arc<Core>, task: &mut Option<tokio::task::JoinHandle<()>>| {
+        // Unit tests exercise the session against a local server; they must
+        // not start Windows Update scans and package queries on the build machine.
+        if cfg!(test) || task.as_ref().is_some_and(|t| !t.is_finished()) {
+            return;
+        }
+        let core = core.clone();
+        *task = Some(tokio::spawn(async move { core.send_inventory(&Section::ALL).await }));
+    };
+    let spawn_heartbeat = |core: &Arc<Core>| {
+        let core = core.clone();
+        tokio::spawn(async move { core.send_heartbeat().await });
+    };
+
+    loop {
+        if flush_outbox && welcomed && core.is_approved() {
+            flush_outbox = false;
+            if let Err(reason) = send_outbox(core, &mut socket).await {
+                return end(welcomed, reason);
+            }
+        }
+
+        let idle_deadline = last_received + heartbeat_every * 3;
+        let welcome_deadline = connected_at + WELCOME_TIMEOUT;
+        tokio::select! {
+            incoming = socket.next() => {
+                let message = match incoming {
+                    Some(Ok(m)) => m,
+                    Some(Err(e)) => return end(welcomed, format!("connection error: {e}")),
+                    None => return end(welcomed, "the server closed the connection".to_string()),
+                };
+                last_received = Instant::now();
+                let text = match message {
+                    Message::Text(t) => t,
+                    Message::Close(_) => return end(welcomed, "the server closed the connection".to_string()),
+                    // Pings are answered by the WebSocket library; binary frames are not part of the protocol.
+                    _ => continue,
+                };
+                let parsed: ServerMessage = match serde_json::from_str(text.as_str()) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        let (kind, line) = unreadable_frame(text.as_str(), &e);
+                        if parse_warnings.should_warn(&kind, Instant::now()) {
+                            log::warn!(target: "session", "{line}");
+                        } else {
+                            log::debug!(target: "session", "{line}");
+                        }
+                        continue;
+                    }
+                };
+                match parsed {
+                    ServerMessage::Welcome(w) => {
+                        // The server knows this device, and this version can talk to it.
+                        crate::selfupdate::confirm_running(&core.paths);
+                        let was_approved = core.is_approved();
+                        let first = !welcomed;
+                        welcomed = true;
+                        core.set_approval(w.approval);
+                        log::info!(
+                            target: "session",
+                            "welcome: {}, server policy version {}",
+                            if w.approval == Approval::Approved { "approved" } else { "pending approval" },
+                            w.policy_version
+                        );
+                        if let (Some(theirs), Some(ours)) = (w.device_id, core.config().device_id) {
+                            if theirs != ours {
+                                log::warn!(target: "session", "the server calls this device {theirs}, the agent has {ours}");
+                            }
+                        }
+                        if first {
+                            // A move to this address is complete.
+                            crate::relocate::session_welcomed(core, &connected_to);
+                            // Releases held back and heartbeats sent on an earlier connection say nothing here.
+                            core.release_gate().reset();
+                            spawn_heartbeat(core);
+                            next_heartbeat = Instant::now() + heartbeat_every;
+                        }
+                        // Before anything else the server may send next (an update, for one).
+                        if let Some(list) = w.signing {
+                            core.on_signing(list);
+                        }
+                        if core.is_approved() {
+                            flush_outbox = true;
+                            // A welcome without the field changes nothing (it never releases).
+                            if let Some(desired) = w.isolation_desired {
+                                let c = core.clone();
+                                tokio::spawn(async move { c.on_server_isolation(desired, None, true).await });
+                            }
+                            // Tasks that waited for approval look again now.
+                            core.policy_changed.notify_waiters();
+                        }
+                        if first || (core.is_approved() && !was_approved) {
+                            spawn_inventory(core, &mut inventory_task);
+                            next_inventory = Instant::now() + inventory_every;
+                        }
+                    }
+                    ServerMessage::Policy(p) => {
+                        core.accept_policy(p.version, p.config).await;
+                        heartbeat_every = core.policy().config.agent.heartbeat();
+                        inventory_every = core.policy().config.agent.inventory();
+                        next_heartbeat = next_heartbeat.min(Instant::now() + heartbeat_every);
+                        next_inventory = next_inventory.min(Instant::now() + inventory_every);
+                    }
+                    ServerMessage::State(s) => {
+                        if !core.is_approved() {
+                            log::warn!(target: "session", "ignoring a state message while approval is pending");
+                        } else if let Some(desired) = s.isolation_desired {
+                            let c = core.clone();
+                            tokio::spawn(async move { c.on_server_isolation(desired, s.isolation_reason, false).await });
+                        }
+                    }
+                    ServerMessage::Job(job) => {
+                        if core.is_approved() {
+                            crate::jobs::start(core.clone(), job);
+                        } else {
+                            // No jobs run while approval is pending. The refusal is
+                            // stored and delivered once the device is approved.
+                            log::warn!(target: "session", "job {} refused: approval is pending", job.job_id);
+                            core.send_durable(AgentMessage::JobUpdate(JobUpdate::failed(
+                                job.job_id,
+                                "the device is pending approval",
+                            )));
+                        }
+                    }
+                    ServerMessage::Cancel(c) => {
+                        if !core.jobs.cancel(c.job_id) {
+                            log::debug!(target: "session", "cancel for job {} which is not running", c.job_id);
+                        }
+                    }
+                    ServerMessage::Ping => {
+                        if let Err(e) = send_frame(&mut socket, &AgentMessage::Pong).await {
+                            return end(welcomed, format!("send failed: {e}"));
+                        }
+                    }
+                    ServerMessage::Update(u) => {
+                        if core.is_approved() {
+                            let c = core.clone();
+                            tokio::spawn(async move { crate::selfupdate::handle(c, u).await });
+                        }
+                    }
+                    ServerMessage::Signing(message) => {
+                        if let Some(list) = message.into_signing() {
+                            core.on_signing(list);
+                        }
+                    }
+                    ServerMessage::Remote(message) => {
+                        // Queued, not handled here: arming can take seconds. The
+                        // message is never printed (it can carry a password).
+                        if core.is_approved() {
+                            core.remote.accept(message);
+                        } else {
+                            log::warn!(target: "session", "ignoring a remote access message while approval is pending");
+                        }
+                    }
+                    ServerMessage::Ghost(message) => {
+                        if core.is_approved() {
+                            crate::ghost::handle_message(core, message);
+                        } else {
+                            log::warn!(target: "session", "ignoring a Ghost Shell message while approval is pending");
+                        }
+                    }
+                    ServerMessage::GhostCall(call) => {
+                        if core.is_approved() {
+                            crate::ghost::handle_call(core, call);
+                        }
+                    }
+                    ServerMessage::GhostTerm(t) => {
+                        if core.is_approved() {
+                            crate::ghost::handle_term(core, t);
+                        }
+                    }
+                    ServerMessage::SnmpRelay(message) => {
+                        if core.is_approved() {
+                            crate::snmp_relay::handle_message(core, message);
+                        } else {
+                            log::warn!(target: "session", "ignoring SNMP relay settings while approval is pending");
+                        }
+                    }
+                    ServerMessage::BitlockerEscrowAck(ack) => {
+                        // Never logged in full: only which job and key it concerns.
+                        core.bitlocker.on_ack(ack);
+                    }
+                    ServerMessage::SoftwareIconsWanted(message) => {
+                        if core.is_approved() {
+                            crate::inventory::icons::send(core, &message.hashes);
+                        }
+                    }
+                    ServerMessage::DesktopPreviewRequest(request) => {
+                        if core.is_approved() {
+                            crate::desktop_preview::handle_request(core, request);
+                        }
+                    }
+                    ServerMessage::ServerAddress(message) => {
+                        if core.is_approved() {
+                            let c = core.clone();
+                            tokio::spawn(async move { crate::relocate::handle(c, message.url).await });
+                        }
+                    }
+                    ServerMessage::JitDown(frame) => {
+                        // Relayed unchanged and never logged: the agent does not read JIT frames.
+                        if core.is_approved() {
+                            core.jit.relay.down(frame.payload);
+                        } else {
+                            log::warn!(target: "session", "ignoring a JIT frame while approval is pending");
+                        }
+                    }
+                    ServerMessage::Unknown => {}
+                }
+            }
+            outgoing = volatile.recv() => {
+                let Some(message) = outgoing else { return end(welcomed, "the send queue closed".to_string()) };
+                // Durable frames stored before this one go first, whichever branch `select!` picked: the
+                // `ReleaseGate` relies on the isolation report leaving before a heartbeat queued after it.
+                if welcomed && core.is_approved() && core.outbox.has_unsent() {
+                    if let Err(reason) = send_outbox(core, &mut socket).await {
+                        return end(welcomed, reason);
+                    }
+                }
+                if let Err(e) = send_frame(&mut socket, &message).await {
+                    return end(welcomed, format!("send failed: {e}"));
+                }
+            }
+            _ = core.outbox.wait() => flush_outbox = true,
+            // The JIT broker linked after this connection's `hello`, which therefore did not announce the relay.
+            _ = core.jit.relay.reannounce.notified(), if welcomed => {
+                if !core.jit.announced() {
+                    close(&mut socket).await;
+                    return end(welcomed, "the JIT admin module started; reconnecting to announce it".to_string());
+                }
+            }
+            // The relay dropped JIT frames from the server (the broker is not reading them): the server sends
+            // everything open again when the agent connects.
+            _ = core.jit.relay.resync_due(), if welcomed => {
+                core.jit.relay.resync_started();
+                close(&mut socket).await;
+                return end(welcomed, "JIT frames for the broker were dropped; reconnecting so the server sends them again".to_string());
+            }
+            _ = tokio::time::sleep_until(next_heartbeat), if welcomed => {
+                spawn_heartbeat(core);
+                next_heartbeat = Instant::now() + heartbeat_every;
+            }
+            _ = tokio::time::sleep_until(next_inventory), if welcomed => {
+                spawn_inventory(core, &mut inventory_task);
+                next_inventory = Instant::now() + inventory_every;
+            }
+            _ = tokio::time::sleep_until(welcome_deadline), if !welcomed => {
+                close(&mut socket).await;
+                return end(false, "no welcome from the server".to_string());
+            }
+            _ = tokio::time::sleep_until(idle_deadline) => {
+                close(&mut socket).await;
+                return end(welcomed, "no frame arrived for three heartbeat intervals".to_string());
+            }
+            _ = core.stop.canceled() => {
+                close(&mut socket).await;
+                return end(welcomed, "the agent is stopping".to_string());
+            }
+            _ = core.reconnect.notified() => {
+                // A signal left over from an earlier session means nothing when the address is still this one.
+                if core.config().server != connected_to {
+                    close(&mut socket).await;
+                    return end(welcomed, format!("moving to {}", core.config().server.as_str()));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::testing;
+    use kajigger_common::protocol::{Event, EventKind, Severity};
+    use serde_json::{json, Value};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn handshake_failures() {
+        assert!(matches!(
+            classify_handshake_failure(401, Some(br#"{"error":"gone","code":"unknown_device"}"#)),
+            ConnectError::UnknownDevice
+        ));
+        for (status, body) in [
+            (401u16, Some(&br#"{"error":"bad key","code":"invalid_key"}"#[..])),
+            (401, None),
+            (403, Some(&br#"{"code":"unknown_device"}"#[..])),
+            (404, Some(&b"not found"[..])),
+            (502, Some(&b"<html>"[..])),
+        ] {
+            assert!(
+                matches!(classify_handshake_failure(status, body), ConnectError::Other(_)),
+                "{status}"
+            );
+        }
+    }
+
+    /// A known frame that does not parse is reported by its type and where the parser stopped; the content
+    /// (here a script) never reaches the log, and the same kind is reported once per ten minutes.
+    #[test]
+    fn unreadable_frames_are_reported_without_their_content() {
+        // Built to fail where a known type's field has the wrong kind of value.
+        let text_job = r#"{"type":"job","job_id":"not a number","kind":"script","payload":{"content":"SECRET"}}"#;
+        let error = serde_json::from_str::<ServerMessage>(text_job).expect_err("a job id must be a number");
+        let (kind, line) = unreadable_frame(text_job, &error);
+        assert_eq!(kind, "job");
+        assert!(
+            line.contains("`job`") && !line.contains("SECRET") && !line.contains("not a number"),
+            "{line}"
+        );
+        let error = serde_json::from_str::<serde_json::Value>("{").expect_err("cut short");
+        assert_eq!(unreadable_frame("{", &error).0, "(no readable type)");
+        let weird = r#"{"type":"Ghost
+INJECTED","x":1}"#;
+        assert_eq!(unreadable_frame(weird, &error).0, "(no readable type)");
+
+        let mut warnings = ParseWarnings::default();
+        let now = Instant::now();
+        assert!(warnings.should_warn("job", now));
+        assert!(!warnings.should_warn("job", now + Duration::from_secs(60)));
+        assert!(warnings.should_warn("state", now + Duration::from_secs(60)));
+        assert!(warnings.should_warn("job", now + PARSE_WARNING_EVERY));
+    }
+
+    #[test]
+    fn hello_reports_the_agent_state() {
+        let core = testing::core(true);
+        match hello(&core) {
+            AgentMessage::Hello(h) => {
+                assert!(h.safe_mode);
+                assert_eq!(h.policy_version, 0);
+                assert!(!h.isolation_actual);
+                assert_eq!(h.os_family, platform::os_family());
+                assert_eq!(h.capabilities.len(), 15);
+                assert!(h.capabilities.iter().any(|c| c == "server_address"));
+                assert_eq!(h.server_url, core.config().server.as_str());
+                assert!(h.capabilities.iter().any(|c| c == "bitlocker_enable"));
+                assert!(h.capabilities.iter().any(|c| c == "software_icons"));
+                assert!(h.capabilities.iter().any(|c| c == "desktop_preview"));
+                assert!(h.capabilities.iter().any(|c| c == "ghost"));
+                assert!(h.capabilities.iter().any(|c| c == "snmp_relay"));
+                assert!(h.capabilities.iter().any(|c| c == "ghost_user_context"));
+                assert!(h.capabilities.iter().any(|c| c == "remote"));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        testing::cleanup(&core);
+    }
+
+    /// A server that accepts the connection and then never reads: the agent's send gives up instead of
+    /// waiting forever, so the session can end and reconnect.
+    #[tokio::test]
+    async fn a_peer_that_stops_reading_does_not_hold_the_session() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let ws = tokio_tungstenite::accept_async(stream).await.expect("handshake");
+            // Holds the connection open without ever reading from it.
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+            drop(ws);
+        });
+        let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/"))
+            .await
+            .expect("connect");
+        let big = AgentMessage::JobUpdate(JobUpdate::running(1, "x".repeat(1024 * 1024)));
+        // Let paused time stand in for the 30 seconds once the socket buffers are full.
+        tokio::time::pause();
+        let mut failed = None;
+        for _ in 0..1000 {
+            if let Err(e) = send_frame(&mut socket, &big).await {
+                failed = Some(e);
+                break;
+            }
+        }
+        let error = failed.expect("a send that cannot complete must fail");
+        assert!(error.contains("could not be sent within"), "{error}");
+        server.abort();
+    }
+
+    /// The agent sends every inventory section after each reconnect; a fixed 30-second limit would cut a 1 MB
+    /// section short on a slow link and reconnect forever.
+    #[test]
+    fn large_frames_get_time_for_a_slow_link() {
+        assert_eq!(send_timeout(100), SEND_TIMEOUT);
+        let one_mb = send_timeout(1024 * 1024);
+        assert!(one_mb >= Duration::from_secs(250), "{one_mb:?}");
+        let largest = send_timeout(MAX_FRAME_BYTES);
+        assert!(
+            largest >= Duration::from_secs(1024) && largest <= Duration::from_secs(1200),
+            "{largest:?}"
+        );
+    }
+
+    /// A frame stored in the outbox goes out before a volatile frame queued after it, every time, even though
+    /// `select!` picks its ready branches at random. The `ReleaseGate` in `core.rs` relies on this.
+    #[allow(clippy::result_large_err)]
+    #[tokio::test]
+    async fn stored_frames_leave_before_volatile_frames_queued_after_them() {
+        const ROUNDS: usize = 20;
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let core = testing::core(false);
+        core.update_config(|c| {
+            c.server = crate::config::ServerUrl::parse(&format!("http://127.0.0.1:{port}")).expect("url");
+            c.device_id = Some(42);
+            c.device_key = Some(Secret::new(format!("kjd_42_{}", "k".repeat(43))));
+        });
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let mut ws = tokio_tungstenite::accept_async(stream).await.expect("handshake");
+            let mut seen = Vec::new();
+            next_of_type(&mut ws, "hello", &mut seen).await;
+            let welcome = json!({"type": "welcome", "approval": "approved", "device_id": 42, "policy_version": 0});
+            ws.send(Message::Text(welcome.to_string().into()))
+                .await
+                .expect("welcome");
+            let mut order = Vec::new();
+            while order.iter().filter(|t| *t == "pong").count() < ROUNDS {
+                let frame = next_of_type(&mut ws, "pong", &mut seen).await;
+                order.extend(seen.drain(..).filter_map(|v| {
+                    let t = v["type"].as_str()?;
+                    (t == "event" || t == "pong").then(|| t.to_string())
+                }));
+                drop(frame);
+            }
+            let _ = ws.close(None).await;
+            order
+        });
+        let session = tokio::spawn(run(core.clone()));
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !core.is_approved() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("welcomed");
+        for round in 0..ROUNDS {
+            core.emit_event(Event::other(
+                EventKind::AgentUpdated,
+                Severity::Info,
+                format!("round {round}"),
+                json!({}),
+            ));
+            core.send_volatile(AgentMessage::Pong);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let order = tokio::time::timeout(Duration::from_secs(60), server)
+            .await
+            .expect("server done")
+            .expect("join");
+        core.stop.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(30), session).await;
+        let mut events = 0;
+        let mut pongs = 0;
+        for t in &order {
+            if t == "event" {
+                events += 1;
+            } else {
+                pongs += 1;
+                assert!(events >= pongs, "a volatile frame overtook a stored one: {order:?}");
+            }
+        }
+        testing::cleanup(&core);
+    }
+
+    /// Reads text frames until one of the wanted type arrives.
+    async fn next_of_type(
+        ws: &mut WebSocketStream<tokio::net::TcpStream>,
+        wanted: &str,
+        seen: &mut Vec<Value>,
+    ) -> Value {
+        loop {
+            let message = tokio::time::timeout(Duration::from_secs(30), ws.next())
+                .await
+                .expect("frame in time")
+                .expect("open")
+                .expect("frame");
+            if let Message::Text(t) = message {
+                let v: Value = serde_json::from_str(t.as_str()).expect("json");
+                seen.push(v.clone());
+                if v["type"] == wanted {
+                    return v;
+                }
+            }
+        }
+    }
+
+    /// Serves one agent session: reads its hello, welcomes it, and keeps the connection until the agent closes it.
+    async fn welcome_one(listener: TcpListener) -> Value {
+        let (stream, _) = listener.accept().await.expect("accept");
+        let mut ws = tokio_tungstenite::accept_async(stream).await.expect("handshake");
+        let mut seen = Vec::new();
+        let hello = next_of_type(&mut ws, "hello", &mut seen).await;
+        let welcome = json!({"type": "welcome", "approval": "approved", "device_id": 42, "policy_version": 0});
+        ws.send(Message::Text(welcome.to_string().into()))
+            .await
+            .expect("welcome");
+        while let Ok(Some(Ok(message))) = tokio::time::timeout(Duration::from_secs(60), ws.next()).await {
+            if message.is_close() {
+                break;
+            }
+        }
+        hello
+    }
+
+    /// After a move the session leaves the old address, says hello at the new one with its address, and the
+    /// welcome there settles the move.
+    #[tokio::test]
+    async fn a_move_reconnects_to_the_new_address_and_its_welcome_settles_it() {
+        let old = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let new = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let old_url = format!("http://127.0.0.1:{}", old.local_addr().expect("addr").port());
+        let new_url = format!("http://127.0.0.1:{}", new.local_addr().expect("addr").port());
+        let core = testing::core(true);
+        core.update_config(|c| {
+            c.server = crate::config::ServerUrl::parse(&old_url).expect("url");
+            c.device_id = Some(42);
+            c.device_key = Some(Secret::new(format!("kjd_42_{}", "k".repeat(43))));
+        });
+        let at_old = tokio::spawn(welcome_one(old));
+        let at_new = tokio::spawn(welcome_one(new));
+        let session = tokio::spawn(run(core.clone()));
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !(core.is_connected() && core.is_approved()) {
+            assert!(Instant::now() < deadline, "no session at the old address");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        core.update_config(|c| {
+            c.previous_server = Some(c.server.clone());
+            c.server = crate::config::ServerUrl::parse(&new_url).expect("url");
+        });
+        core.reconnect.notify_one();
+
+        let hello = tokio::time::timeout(Duration::from_secs(30), at_old)
+            .await
+            .expect("old session ends")
+            .expect("join");
+        assert_eq!(hello["server_url"], old_url.as_str());
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while core.config().previous_server.is_some() {
+            assert!(Instant::now() < deadline, "the move was not settled");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        core.stop.cancel();
+        let hello = tokio::time::timeout(Duration::from_secs(30), at_new)
+            .await
+            .expect("new session ends")
+            .expect("join");
+        assert_eq!(hello["server_url"], new_url.as_str());
+        assert!(hello["capabilities"]
+            .as_array()
+            .expect("list")
+            .iter()
+            .any(|c| c == "server_address"));
+        tokio::time::timeout(Duration::from_secs(30), session)
+            .await
+            .expect("session stops")
+            .expect("join");
+        let stored = crate::config::AgentConfig::load(&core.paths)
+            .expect("load")
+            .expect("present");
+        assert_eq!(stored.server.as_str(), new_url);
+        assert!(stored.previous_server.is_none());
+        testing::cleanup(&core);
+    }
+
+    /// A complete exchange against an in-process WebSocket server: hello,
+    /// welcome, policy, ping/pong, a job, a remote access request, the durable
+    /// replay, and an unknown frame type that must be ignored.
+    #[cfg(windows)]
+    #[allow(clippy::result_large_err)] // the handshake callback's signature is tungstenite's
+    #[tokio::test]
+    async fn full_session_against_a_local_server() {
+        let log = crate::remote::fake::captured_log();
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+
+        let core = testing::core(true);
+        core.update_config(|c| {
+            c.server = crate::config::ServerUrl::parse(&format!("http://127.0.0.1:{port}")).expect("url");
+            c.device_id = Some(42);
+            c.device_key = Some(Secret::new(format!("kjd_42_{}", "k".repeat(43))));
+        });
+        // An event from before the connection must be replayed after welcome.
+        core.emit_event(Event::other(
+            EventKind::AgentUpdated,
+            Severity::Success,
+            "updated".into(),
+            json!({"to": "0.1.0"}),
+        ));
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let mut auth = None;
+            let callback =
+                |request: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                 response: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                    auth = request
+                        .headers()
+                        .get("Authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
+                    assert_eq!(request.uri().path(), "/agent/v1/ws");
+                    Ok(response)
+                };
+            let mut ws = tokio_tungstenite::accept_hdr_async(stream, callback)
+                .await
+                .expect("handshake");
+            assert_eq!(
+                auth.as_deref(),
+                Some(format!("Bearer kjd_42_{}", "k".repeat(43)).as_str())
+            );
+
+            let mut seen = Vec::new();
+            let hello = next_of_type(&mut ws, "hello", &mut seen).await;
+            assert_eq!(seen.len(), 1, "hello is the first frame");
+            assert_eq!(hello["safe_mode"], true);
+            assert_eq!(hello["policy_version"], 0);
+
+            let send = |v: Value| Message::Text(v.to_string().into());
+            ws.send(send(json!({
+                "type": "welcome", "approval": "approved", "device_id": 42, "policy_version": 3,
+                "isolation_desired": false,
+                "signing": {"install_trust": false, "publishers": [
+                    {"match": "subject", "subject": "CN=First Publisher"}
+                ]}
+            })))
+            .await
+            .expect("welcome");
+            ws.send(send(json!({"type": "something_from_the_future", "x": 1})))
+                .await
+                .expect("unknown");
+            ws.send(send(
+                json!({"type": "policy", "version": 3, "config": {"agent": {"heartbeat_seconds": 10}}}),
+            ))
+            .await
+            .expect("policy");
+            ws.send(send(json!({"type": "ping"}))).await.expect("ping");
+            ws.send(send(
+                json!({"type": "job", "job_id": 77, "kind": "script", "run_as": "system", "timeout_seconds": 60,
+                "payload": {"language": "cmd", "content": "@echo job-output"}}),
+            ))
+            .await
+            .expect("job");
+            ws.send(send(
+                json!({"type": "job", "job_id": 78, "kind": "reboot", "payload": {"delay_seconds": 0}}),
+            ))
+            .await
+            .expect("refused job");
+            ws.send(send(json!({
+                "type": "signing", "install_trust": false, "publishers": [
+                    {"match": "subject", "subject": "CN=First Publisher"},
+                    {"match": "subject", "subject": "CN=Second Publisher"}
+                ]
+            })))
+            .await
+            .expect("signing");
+            ws.send(send(json!({
+                "type": "remote", "action": "arm", "session_id": "7e0c1f6a-3b1d-4c55-9a39-1f2a9c1d2e3f",
+                "mode": "unattended", "password": "wire-password-5d1f", "ttl_seconds": 120
+            })))
+            .await
+            .expect("remote");
+
+            // Collect until both jobs have reported their final frame.
+            let mut finals = std::collections::HashMap::new();
+            while finals.len() < 2 {
+                let update = next_of_type(&mut ws, "job_update", &mut seen).await;
+                if update["final"] == true {
+                    finals.insert(update["job_id"].as_u64().expect("id"), update);
+                }
+            }
+            if !seen.iter().any(|v| v["type"] == "remote_state") {
+                next_of_type(&mut ws, "remote_state", &mut seen).await;
+            }
+            // The first heartbeat needs about a second to measure CPU use.
+            if !seen.iter().any(|v| v["type"] == "heartbeat") {
+                next_of_type(&mut ws, "heartbeat", &mut seen).await;
+            }
+            let _ = ws.close(None).await;
+            (seen, finals)
+        });
+
+        let session = tokio::spawn(run(core.clone()));
+        let remote = tokio::spawn(crate::remote::message_task(core.clone()));
+        let (seen, finals) = tokio::time::timeout(Duration::from_secs(90), server)
+            .await
+            .expect("server done")
+            .expect("join");
+        core.stop.cancel();
+        tokio::time::timeout(Duration::from_secs(30), session)
+            .await
+            .expect("session stops")
+            .expect("join");
+        tokio::time::timeout(Duration::from_secs(30), remote)
+            .await
+            .expect("remote messages stop")
+            .expect("join");
+
+        let types: Vec<&str> = seen.iter().filter_map(|v| v["type"].as_str()).collect();
+        assert!(types.contains(&"pong"), "{types:?}");
+        assert!(types.contains(&"heartbeat"), "{types:?}");
+        let replayed = seen
+            .iter()
+            .find(|v| v["type"] == "event")
+            .expect("the stored event was replayed");
+        assert_eq!(replayed["kind"], "agent_updated");
+        let heartbeat = seen.iter().find(|v| v["type"] == "heartbeat").expect("heartbeat");
+        assert!(heartbeat["metrics"]["mem_total"].as_u64().unwrap_or(0) > 0);
+        assert!(heartbeat["policy_version"].is_u64());
+
+        let ok = &finals[&77];
+        assert_eq!(ok["status"], "success");
+        assert_eq!(ok["exit_code"], 0);
+        let output: String = seen
+            .iter()
+            .filter(|v| v["type"] == "job_update" && v["job_id"] == 77)
+            .filter_map(|v| v["output"].as_str())
+            .collect();
+        assert!(output.contains("job-output"), "{output}");
+        let refused = &finals[&78];
+        assert_eq!(refused["status"], "failed");
+        assert_eq!(refused["error"], "refused: agent is in safe mode");
+
+        // The remote access request was answered (refused: this agent is in safe mode), and its
+        // password went nowhere.
+        let remote_state = seen
+            .iter()
+            .find(|v| v["type"] == "remote_state")
+            .expect("the remote request was answered");
+        assert_eq!(
+            remote_state,
+            &json!({"type": "remote_state", "session_id": "7e0c1f6a-3b1d-4c55-9a39-1f2a9c1d2e3f", "status": "failed",
+                    "id": null, "error": "refused: agent is in safe mode"})
+        );
+        assert!(seen.iter().all(|v| !v.to_string().contains("wire-password-5d1f")));
+        let logged = log.lines();
+        assert!(
+            logged
+                .iter()
+                .any(|line| line.contains("7e0c1f6a-3b1d-4c55-9a39-1f2a9c1d2e3f")),
+            "the refusal was logged"
+        );
+        assert!(logged.iter().all(|line| !line.contains("wire-password-5d1f")));
+
+        // The publisher list from `welcome` was replaced by the one in the later `signing` message.
+        let publishers = core.signing.current().publishers;
+        assert_eq!(publishers.len(), 2, "{publishers:?}");
+        assert_eq!(publishers[1].subject, "CN=Second Publisher");
+        assert_eq!(core.policy().version, 3, "the policy was stored");
+        assert_eq!(core.policy().config.agent.heartbeat_seconds, 10);
+        testing::cleanup(&core);
+    }
+
+    /// Ghost Shell over a real session: a workspace opens, a read is answered, a change in safe mode is
+    /// refused (and journaled, so a repeat is refused the same way), panels outside the grant are refused,
+    /// and the terminal runs a command only while its lease is live.
+    #[cfg(windows)]
+    #[allow(clippy::result_large_err)]
+    #[tokio::test]
+    async fn ghost_shell_over_a_session() {
+        use base64::Engine;
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let core = testing::core(true);
+        core.update_config(|c| {
+            c.server = crate::config::ServerUrl::parse(&format!("http://127.0.0.1:{port}")).expect("url");
+            c.device_id = Some(42);
+            c.device_key = Some(Secret::new(format!("kjd_42_{}", "k".repeat(43))));
+        });
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let mut ws = tokio_tungstenite::accept_async(stream).await.expect("handshake");
+            let mut seen = Vec::new();
+            let hello = next_of_type(&mut ws, "hello", &mut seen).await;
+            assert!(hello["capabilities"].as_array().unwrap().iter().any(|c| c == "ghost"));
+            let send = |v: Value| Message::Text(v.to_string().into());
+            ws.send(send(
+                json!({"type": "welcome", "approval": "approved", "device_id": 42, "policy_version": 0}),
+            ))
+            .await
+            .expect("welcome");
+            ws.send(send(json!({
+                "type": "ghost", "action": "open", "workspace_id": 5, "generation": 1, "technician": "Test",
+                "ticket": "#1", "seconds_left": 600, "read": ["processes", "services"], "write": ["processes"],
+                "terminal": "system"
+            })))
+            .await
+            .expect("open");
+            let state = next_of_type(&mut ws, "ghost_state", &mut seen).await;
+            assert_eq!(state["state"], "ready");
+
+            ws.send(send(
+                json!({"type": "ghost_call", "request_id": "r1", "workspace_id": 5, "generation": 1,
+                "operation": "processes.list"}),
+            ))
+            .await
+            .expect("read");
+            let read = next_of_type(&mut ws, "ghost_result", &mut seen).await;
+            assert_eq!(read["request_id"], "r1");
+            assert_eq!(read["status"], "ok", "{read}");
+            assert!(read["result"]["processes"].as_array().is_some_and(|p| !p.is_empty()));
+
+            let change = json!({"type": "ghost_call", "request_id": "r2", "workspace_id": 5, "generation": 1,
+                "operation": "processes.kill", "op_id": "op-safe-1", "params": {"pid": 999999}});
+            ws.send(send(change.clone())).await.expect("change");
+            let refused = next_of_type(&mut ws, "ghost_result", &mut seen).await;
+            assert_eq!(refused["op_id"], "op-safe-1");
+            assert_eq!(refused["status"], "refused", "{refused}");
+
+            for (id, op) in [("r3", "printers.list"), ("r4", "registry.read")] {
+                ws.send(send(
+                    json!({"type": "ghost_call", "request_id": id, "workspace_id": 5, "generation": 1,
+                    "operation": op}),
+                ))
+                .await
+                .expect("refused read");
+                let r = next_of_type(&mut ws, "ghost_result", &mut seen).await;
+                assert_eq!(r["status"], "refused", "{r}");
+            }
+            ws.send(send(
+                json!({"type": "ghost_call", "request_id": "r5", "workspace_id": 5, "generation": 1,
+                "operation": "services.control", "op_id": "op-ro-1", "params": {"name": "Spooler", "action": "stop"}}),
+            ))
+            .await
+            .expect("read-only change");
+            let r = next_of_type(&mut ws, "ghost_result", &mut seen).await;
+            assert_eq!(r["status"], "refused");
+            assert!(r["error"].as_str().unwrap_or_default().contains("read-only"), "{r}");
+
+            // The terminal: input without a lease is dropped; with one it reaches the shell.
+            let term = |action: &str, extra: Value| {
+                let mut v = json!({"type": "ghost_term", "workspace_id": 5, "generation": 1, "term_id": "t1", "action": action});
+                for (k, x) in extra.as_object().unwrap() {
+                    v[k] = x.clone();
+                }
+                send(v)
+            };
+            ws.send(term("open", json!({"shell": "cmd", "cols": 100, "rows": 30})))
+                .await
+                .expect("term open");
+            let opened = next_of_type(&mut ws, "ghost_term_out", &mut seen).await;
+            assert_eq!(opened["state"], "open", "{opened}");
+            ws.send(term("input", json!({"data": b64.encode("echo no-lease-marker\r\n")})))
+                .await
+                .expect("input");
+            ws.send(term("lease", json!({"lease_ms": 5000}))).await.expect("lease");
+            ws.send(term(
+                "input",
+                json!({"data": b64.encode("echo ghost-terminal-%USERNAME%\r\n")}),
+            ))
+            .await
+            .expect("input");
+            let mut output = String::new();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+            // The echoed command line and its output each contain the marker.
+            while output.matches("ghost-terminal-").count() < 2 {
+                assert!(tokio::time::Instant::now() < deadline, "terminal output: {output}");
+                let frame = next_of_type(&mut ws, "ghost_term_out", &mut seen).await;
+                if let Some(d) = frame["data"].as_str() {
+                    output.push_str(&String::from_utf8_lossy(&b64.decode(d).unwrap()));
+                }
+            }
+            assert!(
+                !output.contains("no-lease-marker"),
+                "input without a lease reached the shell: {output}"
+            );
+            ws.send(term("close", json!({}))).await.expect("term close");
+            loop {
+                let frame = next_of_type(&mut ws, "ghost_term_out", &mut seen).await;
+                if frame["state"].is_string() {
+                    assert_eq!(frame["state"], "closed", "{frame}");
+                    break;
+                }
+            }
+
+            // A repeat of the refused change is answered from the journal, not run.
+            ws.send(send(change)).await.expect("repeat");
+            let again = next_of_type(&mut ws, "ghost_result", &mut seen).await;
+            assert_eq!(again["status"], "refused");
+
+            ws.send(send(
+                json!({"type": "ghost", "action": "close", "workspace_id": 5, "generation": 1}),
+            ))
+            .await
+            .expect("close");
+            let closed = next_of_type(&mut ws, "ghost_state", &mut seen).await;
+            assert_eq!(closed["state"], "closed");
+            ws.send(send(
+                json!({"type": "ghost_call", "request_id": "r6", "workspace_id": 5, "generation": 1,
+                "operation": "processes.list"}),
+            ))
+            .await
+            .expect("after close");
+            let after = next_of_type(&mut ws, "ghost_result", &mut seen).await;
+            assert_eq!(after["status"], "refused");
+            let _ = ws.close(None).await;
+        });
+
+        let session = tokio::spawn(run(core.clone()));
+        tokio::time::timeout(Duration::from_secs(90), server)
+            .await
+            .expect("server done")
+            .expect("join");
+        core.stop.cancel();
+        tokio::time::timeout(Duration::from_secs(30), session)
+            .await
+            .expect("session stops")
+            .expect("join");
+        testing::cleanup(&core);
+    }
+}

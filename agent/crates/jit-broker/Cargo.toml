@@ -1,0 +1,99 @@
+[package]
+name = "kajigger-jit-broker"
+description = "ITKJ JIT admin broker and supervisor services (docs/jit-admin.md)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+build = "build.rs"
+
+# The installed program is itkj-jit-broker.exe: broker service, supervisor service, backstop sweep, installer.
+[[bin]]
+name = "itkj-jit-broker"
+path = "src/main.rs"
+
+[features]
+# A lab certification build (docs/jit-capability-matrix.md section 5): the native route's table certifies the
+# candidate row so the end-to-end lab can run the gates on the product, and every report says `matrix_rev` ...-lab.
+# Off by default. Never in a release build, never on a release version number.
+lab-certification = []
+
+[dependencies]
+kajigger-jit-common = { path = "../jit-common" }
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+log.workspace = true
+uuid.workspace = true
+time.workspace = true
+base64 = "0.22"
+sha2 = "0.10"
+ring = "0.17"
+zeroize = "1.9"
+# General category of a character, for the allow-list of what a native prompt shows (observed.rs, V1). No-std,
+# no dependencies; its build script only compiles the bundled Unicode 16 table.
+unicode-general-category = "1.1"
+
+[target.'cfg(windows)'.dependencies]
+windows-service = "0.8"
+winreg = "0.55"
+# UI Automation (COM) for the native route's observer (`sys/uia.rs`), and WMI's process-start trace for a released
+# native lease (`broker/native/procwatch.rs`); the same version the elevation provider uses.
+windows = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_System_Com",
+  "Win32_System_Ole",
+  "Win32_System_Variant",
+  "Win32_System_Wmi",
+  "Win32_UI_Accessibility",
+  "Win32_UI_WindowsAndMessaging",
+] }
+windows-sys = { version = "0.61", features = [
+  "Win32_Devices_DeviceAndDriverInstallation",
+  "Win32_Devices_Properties",
+  "Win32_Foundation",
+  "Win32_Globalization",
+  "Win32_Graphics_Gdi",
+  "Win32_Graphics_Printing",
+  "Win32_NetworkManagement_IpHelper",
+  "Win32_NetworkManagement_Ndis",
+  "Win32_NetworkManagement_NetManagement",
+  "Win32_Networking_WinSock",
+  "Win32_Security",
+  "Win32_Security_Authentication_Identity",
+  "Win32_Security_Authorization",
+  "Win32_Security_Cryptography",
+  "Win32_Security_Cryptography_Catalog",
+  "Win32_Security_Cryptography_Sip",
+  "Win32_Security_WinTrust",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Com",
+  "Win32_System_Console",
+  "Win32_System_Diagnostics_Debug",
+  "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_EventLog",
+  "Win32_System_Environment",
+  "Win32_System_IO",
+  "Win32_System_Ioctl",
+  "Win32_System_JobObjects",
+  "Win32_System_Kernel",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Memory",
+  "Win32_System_Pipes",
+  "Win32_System_ProcessStatus",
+  "Win32_System_Registry",
+  "Win32_System_RemoteDesktop",
+  "Win32_System_Services",
+  "Win32_System_StationsAndDesktops",
+  "Win32_System_SystemInformation",
+  "Win32_System_SystemServices",
+  "Win32_System_Threading",
+  "Win32_System_Time",
+  "Win32_System_WindowsProgramming",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+winresource = "0.1"
+png = "0.17"

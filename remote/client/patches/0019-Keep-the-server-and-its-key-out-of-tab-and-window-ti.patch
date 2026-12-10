@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 00:28:40 -0500
+Subject: [PATCH 19/20] Keep the server and its key out of tab and window
+ titles
+
+A session started from a launch link has the peer
+"<id>@<rendezvous server>?key=<server key>", and the session tab and the
+window title showed all of it. They now show the device ID alone (followed
+by the host name once it is known, as upstream does). The peer itself is
+unchanged, so nothing about how the session is found or saved changes.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ flutter/lib/common.dart | 11 ++++++++++-
+ 1 file changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/flutter/lib/common.dart b/flutter/lib/common.dart
+index 7743a6ff5..aedb135dc 100644
+--- a/flutter/lib/common.dart
++++ b/flutter/lib/common.dart
+@@ -3362,8 +3362,17 @@ Widget buildErrorBanner(BuildContext context,
+       ));
+ }
+ 
++/// ITKJ Remote: a session started from a launch link has the peer
++/// "<id>@<rendezvous server>?key=<server key>". Tab and window titles show the
++/// ID alone: the server and its key say nothing to the technician, and a title
++/// is no place for a key.
++String itkjPeerLabel(String peerId) {
++  final end = peerId.indexOf(RegExp(r'[@?]'));
++  return end > 0 ? peerId.substring(0, end) : peerId;
++}
++
+ String getDesktopTabLabel(String peerId, String alias) {
+-  String label = alias.isEmpty ? peerId : alias;
++  String label = alias.isEmpty ? itkjPeerLabel(peerId) : alias;
+   try {
+     String peer = bind.mainGetPeerSync(id: peerId);
+     Map<String, dynamic> config = jsonDecode(peer);

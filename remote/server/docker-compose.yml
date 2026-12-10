@@ -1,0 +1,84 @@
+# ITKJ Remote rendezvous (hbbs) and relay (hbbr) servers: RustDesk Server with the patches in ./patches.
+# Copy .env.example to .env, fill it in, then: docker compose up -d --build
+# The image is built on this host from ./Dockerfile. It is not published anywhere; do not push it.
+# See README.md for the variables, the ports, upgrades, and moving the relay to another host.
+name: itkj-remote
+services:
+  hbbs:
+    image: itkj-remote-server:local
+    build: .
+    restart: unless-stopped
+    user: "${ITKJ_UID:-1000}:${ITKJ_GID:-1000}"
+    # -k _  : clients must present this server's public key (data/id_ed25519.pub).
+    # -r    : the relay address handed to viewers and devices. They get it only from here.
+    command: ["hbbs", "-k", "_", "-r", "${ITKJ_RELAY_ADDRESS:-${ITKJ_PUBLIC_HOST:?set ITKJ_PUBLIC_HOST in .env}:21117}"]
+    # Nothing but /data is written; no privileges are needed for ports above 1024.
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      # Where the key that verifies session tokens comes from. One of the first two is required.
+      ITKJ_SERVER_URL: ${ITKJ_SERVER_URL:-}
+      ITKJ_TOKEN_PUBLIC_KEY: ${ITKJ_TOKEN_PUBLIC_KEY:-}
+      ITKJ_ALLOW_NO_TOKEN: ${ITKJ_ALLOW_NO_TOKEN:-}
+      ITKJ_TOKEN_FAIL_LIMIT: ${ITKJ_TOKEN_FAIL_LIMIT:-10}
+      # Plain http to ITKJ_SERVER_URL is accepted only on the local network unless this is 1.
+      ITKJ_ALLOW_HTTP_KEY_URL: ${ITKJ_ALLOW_HTTP_KEY_URL:-}
+      # Connection limit per source address, and whether online-status queries are answered truthfully.
+      ITKJ_MAX_CONNS_PER_IP: ${ITKJ_MAX_CONNS_PER_IP:-64}
+      ITKJ_ONLINE_STATUS: ${ITKJ_ONLINE_STATUS:-}
+      # Refuse a session token sent on 21116 without the key exchange (turn on once every viewer supports it).
+      ITKJ_REQUIRE_KEY_EXCHANGE: ${ITKJ_REQUIRE_KEY_EXCHANGE:-}
+      # A live device registration moves to another address only after 30 s without a refresh (0: at once).
+      ITKJ_KEEP_LIVE_REGISTRATION: ${ITKJ_KEEP_LIVE_REGISTRATION:-1}
+      # Device IDs registered for the first time per minute, all sources together (0 = no limit).
+      ITKJ_MAX_NEW_IDS_PER_MINUTE: ${ITKJ_MAX_NEW_IDS_PER_MINUTE:-120}
+      # Requests forwarded to one device ID per minute, all viewers together (0 = no limit).
+      ITKJ_MAX_FORWARDS_PER_DEVICE: ${ITKJ_MAX_FORWARDS_PER_DEVICE:-30}
+    extra_hosts:
+      # Lets ITKJ_SERVER_URL=http://host.docker.internal:8080 reach an IT-Kajigger server published on this host.
+      - "host.docker.internal:host-gateway"
+    # IPv4 only: Docker's userland proxy would hand IPv6 clients to the container as the bridge gateway, so every
+    # IPv6 client would share one per-address limit and lockout. Give the host no AAAA record (README, "Ports").
+    ports:
+      - "0.0.0.0:21115:21115"
+      - "0.0.0.0:21116:21116"
+      - "0.0.0.0:21116:21116/udp"
+    volumes:
+      - ./data:/data
+    healthcheck:
+      test: ["CMD", "nc", "-z", "-w", "2", "127.0.0.1", "21116"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+  hbbr:
+    image: itkj-remote-server:local
+    restart: unless-stopped
+    user: "${ITKJ_UID:-1000}:${ITKJ_GID:-1000}"
+    # -k <public key>: only clients that present the server key may use the relay. Without -k hbbr
+    # checks nothing. hbbr is given the public key alone; the private key stays with hbbs.
+    entrypoint: ["/bin/sh", "-c", "exec hbbr -k \"$$(cat /keys/id_ed25519.pub)\""]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      # Relay connections per source address still waiting for their other half.
+      ITKJ_MAX_RELAY_WAITING_PER_IP: ${ITKJ_MAX_RELAY_WAITING_PER_IP:-32}
+      # Pair only connections where one side has a pair ticket from hbbs (turn on once every viewer sends one).
+      ITKJ_RELAY_REQUIRE_TICKET: ${ITKJ_RELAY_REQUIRE_TICKET:-}
+    working_dir: /tmp
+    tmpfs: [/tmp]
+    depends_on:
+      hbbs:
+        condition: service_healthy
+    ports:
+      - "0.0.0.0:21117:21117"
+    volumes:
+      - ./data/id_ed25519.pub:/keys/id_ed25519.pub:ro
+    healthcheck:
+      test: ["CMD", "nc", "-z", "-w", "2", "127.0.0.1", "21117"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s

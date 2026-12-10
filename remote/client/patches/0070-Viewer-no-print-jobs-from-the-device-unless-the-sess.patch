@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 23:27:34 -0500
+Subject: [PATCH 70/76] Viewer: no print jobs from the device unless the
+ session grants them
+
+A device can send the viewer print jobs whenever it likes. Each one put
+an "incoming print job" prompt in front of the technician, or printed
+without asking once they had ticked that option for any device; the
+job's data, of the device's choosing and of any size, is parsed as XPS
+in the viewer and sent to their printer. The host keeps the remote
+printer off unless a session grants it, but the viewer never looked.
+
+The viewer now ignores incoming print jobs unless the session token
+grants the remote printer outright. IT-Kajigger's policy never does.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/client/io_loop.rs |  6 +++++-
+ src/itkj.rs           | 10 ++++++++++
+ 2 files changed, 15 insertions(+), 1 deletion(-)
+
+diff --git a/src/client/io_loop.rs b/src/client/io_loop.rs
+index d338b1c12..9398a17da 100644
+--- a/src/client/io_loop.rs
++++ b/src/client/io_loop.rs
+@@ -2547,7 +2547,11 @@ impl<T: InvokeUiSession> Remote<T> {
+                                 LocalConfig::get_option(keys::OPTION_PRINTER_INCOMING_JOB_ACTION);
+                             #[cfg(not(feature = "flutter"))]
+                             let action = "";
+-                            if action == "dismiss" {
++                            if action == "dismiss"
++                                || !crate::itkj::viewer_takes_print_jobs(
++                                    &self.handler.lc.read().unwrap().id,
++                                )
++                            {
+                                 // Just ignore the incoming print job.
+                             } else {
+                                 let id = fs::get_next_job_id();
+diff --git a/src/itkj.rs b/src/itkj.rs
+index 3312b593e..72a288c13 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -510,6 +510,16 @@ pub fn peer_message_box_type(msgtype: &str) -> &str {
+     }
+ }
+ 
++/// Whether the viewer takes a print job the device sends in the session with `peer`. Only when
++/// the session token grants the remote printer outright: a device can send print jobs whenever
++/// it likes, each one a prompt in front of the technician (or a print without one, once they
++/// chose so), and the job's data is parsed as XPS in the viewer and sent to their printer.
++/// IT-Kajigger never grants it.
++pub fn viewer_takes_print_jobs(peer: &str) -> bool {
++    !is_viewer()
++        || token_permission(&rendezvous_token(bare_peer_id(peer)), "remote_printer") == Some(true)
++}
++
+ /// Refusals shown to the technician. Each ends the attempt: `client::check_if_retry` never
+ /// retries them, because trying again cannot change the answer.
+ pub const ERR_LINK_WITHOUT_KEY: &str =

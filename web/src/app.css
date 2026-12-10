@@ -1,0 +1,111 @@
+@import "tailwindcss";
+@import "@fontsource-variable/inter";
+
+@theme {
+  --font-sans: "Inter Variable", ui-sans-serif, system-ui, "Segoe UI", Roboto, sans-serif;
+  --font-mono: ui-monospace, "Cascadia Code", "SF Mono", Consolas, monospace;
+
+  /* Brand: the violet of the gizmo (design/brand). It is never used as a status color. */
+  --color-brand-50: #f3f1ff;
+  --color-brand-100: #e9e5ff;
+  --color-brand-200: #d5ceff;
+  --color-brand-300: #b7a9ff;
+  --color-brand-400: #9480ff;
+  --color-brand-500: #7c63ff;
+  --color-brand-600: #6b4eff;
+  --color-brand-700: #5637e0;
+  --color-brand-800: #452db4;
+  --color-brand-900: #38278f;
+
+  /* Ink: the navy family used for the sidebar and text. */
+  --color-ink-50: #f5f6f9;
+  --color-ink-100: #e9ecf2;
+  --color-ink-200: #d3d8e3;
+  --color-ink-300: #b0b9cb;
+  --color-ink-400: #8792aa;
+  --color-ink-500: #5f6b85;
+  --color-ink-600: #434e68;
+  --color-ink-700: #2b3449;
+  --color-ink-800: #1e2638;
+  --color-ink-900: #161c2c;
+  --color-ink-950: #0f1420;
+
+  --shadow-card: 0 1px 2px rgb(16 24 40 / 0.05), 0 1px 3px rgb(16 24 40 / 0.06);
+  --shadow-pop: 0 10px 30px -8px rgb(16 24 40 / 0.25), 0 2px 6px rgb(16 24 40 / 0.08);
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    font-feature-settings: "cv11", "ss01";
+    -webkit-font-smoothing: antialiased;
+  }
+  body {
+    @apply bg-ink-50 text-ink-900;
+    font-size: 14px;
+    line-height: 1.45;
+  }
+  :focus-visible {
+    outline: 2px solid var(--color-brand-500);
+    outline-offset: 1px;
+  }
+  ::selection {
+    background: var(--color-brand-200);
+  }
+  button {
+    cursor: pointer;
+  }
+  button:disabled {
+    cursor: not-allowed;
+  }
+}
+
+/* Thin scrollbars, darker in the sidebar. */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-ink-300) transparent;
+}
+.sidebar-scroll {
+  scrollbar-color: var(--color-ink-600) transparent;
+}
+
+/* Rendered Markdown (tickets, knowledge base). */
+.prose-kj {
+  @apply text-[14px] leading-relaxed text-ink-800;
+}
+.prose-kj h1 { @apply mt-5 mb-2 text-xl font-semibold text-ink-900; }
+.prose-kj h2 { @apply mt-5 mb-2 text-lg font-semibold text-ink-900; }
+.prose-kj h3 { @apply mt-4 mb-1.5 text-base font-semibold text-ink-900; }
+.prose-kj p { @apply my-2; }
+.prose-kj ul { @apply my-2 list-disc pl-6; }
+.prose-kj ol { @apply my-2 list-decimal pl-6; }
+.prose-kj li { @apply my-0.5; }
+.prose-kj a { @apply text-brand-700 underline underline-offset-2; }
+/* Monospace text is commands, paths, keys, and passwords: show every character as typed. Cascadia Code (Windows)
+   would otherwise join "->", ">-<", "!=" and the like into single ligature glyphs. */
+.font-mono, code, pre, kbd, samp { font-variant-ligatures: none; }
+.prose-kj code { @apply rounded bg-ink-100 px-1 py-0.5 font-mono text-[12.5px]; }
+.prose-kj pre { @apply my-3 overflow-x-auto rounded-lg bg-ink-900 p-3 font-mono text-[12.5px] text-ink-100; }
+.prose-kj pre code { @apply bg-transparent p-0 text-inherit; }
+.prose-kj blockquote { @apply my-3 border-l-4 border-ink-200 pl-3 text-ink-600; }
+.prose-kj hr { @apply my-4 border-ink-200; }
+.prose-kj table { @apply my-3 w-full border-collapse text-[13px]; }
+.prose-kj th { @apply border border-ink-200 bg-ink-50 px-2 py-1 text-left font-semibold; }
+.prose-kj td { @apply border border-ink-200 px-2 py-1; }
+.prose-kj img { @apply my-2 max-w-full rounded-md; }
+.prose-kj > :first-child { @apply mt-0; }
+.prose-kj > :last-child { @apply mb-0; }
+
+/* Terminal / job output. */
+.term {
+  @apply overflow-auto rounded-lg bg-ink-950 p-3 font-mono text-[12.5px] leading-[1.5] whitespace-pre-wrap text-ink-100;
+}
+
+@keyframes kj-fade-in {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: none; }
+}
+.animate-in { animation: kj-fade-in 0.14s ease-out; }
+@media (prefers-reduced-motion: reduce) {
+  .animate-in { animation: none; }
+}

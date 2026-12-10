@@ -1,0 +1,277 @@
+// Package rmm implements remote monitoring and management: the agent gateway, devices, policies, scripts,
+// jobs, patching, antivirus, alerts, and the scheduler. The agent contract is docs/agent-protocol.md.
+package rmm
+
+import (
+	"context"
+	"net/http"
+	"sync"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+
+	"kajigger/internal/app"
+	"kajigger/internal/auth"
+	"kajigger/internal/fields"
+	"kajigger/internal/httpx"
+)
+
+type module struct {
+	a          *app.App
+	started    time.Time // when this process started; offline time is not counted from before it
+	hub        *hub
+	policies   *policyCache
+	remote     remoteState
+	transfers  remoteTransfers // file transfer requests waiting for the agent (remote_transfer.go)
+	signing    signingState
+	reportAuth remoteReportAuthState
+	ghost      *ghostState
+}
+
+var (
+	instance *module
+	once     sync.Once
+)
+
+// get returns the one module instance shared by the technician API, the agent API, and the workers.
+func get(a *app.App) *module {
+	once.Do(func() {
+		instance = &module{a: a, started: time.Now(), hub: newHub(), policies: &policyCache{m: map[int64]cachedPolicy{}}, ghost: newGhostState()}
+	})
+	return instance
+}
+
+// Mount registers technician-facing RMM routes.
+func Mount(pub, priv chi.Router, a *app.App) {
+	m := get(a)
+	// Secret script variable values stored before they were sealed are sealed once at startup (on every server,
+	// whether or not it runs the workers). Route-table tests mount without a database.
+	if a.DB != nil {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+			defer cancel()
+			m.sealStoredScriptSecrets(ctx)
+		}()
+	}
+	admin := priv.With(auth.RequireAdmin)
+	h := httpx.H
+
+	admin.Delete("/rmm/recovery-keys/{id}", h(m.deleteRecoveryKey))
+	admin.Route("/rmm/choco/catalog", func(c chi.Router) {
+		c.Post("/bulk", h(m.chocoCatalogBulk))
+		chocoCatalog.Mount(c, a)
+	})
+	priv.Route("/rmm", func(r chi.Router) {
+		// Devices
+		r.Get("/devices", h(m.listDevices))
+		r.Post("/devices/bulk", h(m.bulkDevices))
+		r.Get("/devices/{id}", h(m.getDevice))
+		r.Patch("/devices/{id}", h(m.updateDevice))
+		r.Delete("/devices/{id}", h(m.deleteDevice))
+		for _, verb := range []string{"approve", "reject", "isolate", "release", "maintenance", "actions", "netbox-sync"} {
+			r.Post("/devices/{id}/"+verb, h(m.deviceVerb(verb)))
+		}
+		r.Delete("/devices/{id}/maintenance", h(m.deviceVerb("maintenance")))
+		r.Post("/devices/{id}/run", h(m.runOnDevice))
+		r.Get("/devices/{id}/software", h(m.deviceSoftware))
+		r.Get("/devices/{id}/encryption", h(m.deviceEncryption))
+		r.Post("/devices/{id}/bitlocker", h(m.enableBitLocker))
+		r.Get("/recovery-keys", h(m.listRecoveryKeys))
+		r.Post("/recovery-keys/{id}/reveal", h(m.revealRecoveryKey))
+		r.Get("/devices/{id}/metrics", h(m.deviceMetrics))
+		r.Get("/devices/{id}/threats", h(m.listThreats))
+		r.Get("/devices/{id}/policy", h(m.devicePolicy))
+		fields.Owner{Entity: fields.Device, ClientOf: m.deviceClient, Changed: m.fieldsChanged}.Mount(r, a, "/devices/{id}")
+		m.mountBackups(r, pub)
+		r.Route("/groups", m.mountDeviceGroups)
+
+		// Jobs
+		r.Get("/jobs", h(m.listJobs))
+		r.Get("/jobs/{id}", h(m.getJob))
+		r.Post("/jobs/{id}/cancel", h(m.cancelJob))
+
+		// Automation library
+		r.Get("/scripts", h(m.listScripts))
+		r.Post("/scripts", h(m.saveScript))
+		r.Get("/scripts/{id}", h(m.getScript))
+		r.Patch("/scripts/{id}", h(m.saveScript))
+		r.Delete("/scripts/{id}", h(m.archiveScript(false)))
+		r.Post("/scripts/{id}/restore", h(m.archiveScript(true)))
+		r.Get("/scripts/{id}/versions", h(m.scriptVersions))
+		r.Route("/tasks", func(t chi.Router) { m.scheduledTasks().Mount(t, a) })
+
+		// Policies
+		r.Get("/policies", h(m.listPolicies))
+		r.Post("/policies", h(m.savePolicy))
+		r.Get("/policies/{id}", h(m.getPolicy))
+		r.Patch("/policies/{id}", h(m.savePolicy))
+		r.Delete("/policies/{id}", h(m.deletePolicy))
+		r.Post("/policies/{id}/duplicate", h(m.duplicatePolicy))
+		m.mountFolders(r)
+
+		// Monitoring
+		r.Get("/alerts", h(m.listAlerts))
+		for _, action := range []string{"ack", "resolve", "ticket"} {
+			r.Post("/alerts/{id}/"+action, h(m.alertAction(action)))
+		}
+
+		// Patching, antivirus, software
+		r.Get("/patches", h(m.listPatches))
+		r.Post("/patches/decide", h(m.decidePatches))
+		r.Get("/patch-rules", h(m.listPatchRules))
+		r.Post("/patch-rules", h(m.createPatchRule))
+		r.Patch("/patch-rules/{id}", h(m.updatePatchRule))
+		r.Delete("/patch-rules/{id}", h(m.deletePatchRule))
+		r.Get("/antivirus", h(m.listAntivirus))
+		r.Get("/asr-rules", h(m.listASRRules))
+		r.Get("/threats", h(m.listThreats))
+		r.Get("/software", h(m.listSoftwareInventory))
+		r.Get("/software/devices", h(m.softwareDevices))
+		r.Get("/software-icons/{hash}", h(m.getSoftwareIcon))
+		r.Get("/choco/packages", h(m.chocoPackages))
+		r.Get("/choco/search", h(m.chocoSearch))
+
+		// Enrollment
+		r.Get("/enrollment-tokens", h(m.listTokens))
+		r.Post("/enrollment-tokens", h(m.createToken))
+		r.Delete("/enrollment-tokens/{id}", h(m.revokeToken))
+		r.Get("/agent-releases", h(m.listReleases))
+		m.mountUpdates(r, admin)
+
+		// Remote access (ITKJ Remote)
+		r.Get("/remote/settings", h(m.getRemoteSettings))
+		r.Get("/remote/viewer", h(m.getRemoteViewer))
+		r.Post("/devices/{id}/remote", h(m.createRemoteSession))
+		r.Get("/remote/sessions", h(m.listRemoteSessions))
+		r.Get("/remote/sessions/{id}", h(m.getRemoteSession))
+		r.Get("/remote/sessions/{id}/chat", h(m.getRemoteSessionChat))
+		r.Post("/remote/sessions/{id}/launch", h(m.launchRemoteSession))
+		r.Post("/remote/sessions/{id}/transfer", h(m.transferRemoteSession))
+		r.Post("/remote/sessions/{id}/end", h(m.endRemoteSession))
+
+		// Ghost Shell (docs/ghost-shell.md)
+		r.Get("/devices/{id}/ghost", h(m.ghostEligibility))
+		r.Post("/devices/{id}/ghost", h(m.openGhost))
+		r.Get("/ghost", h(m.listGhost))
+		r.Get("/ghost/settings", h(m.getGhostSettings))
+		r.Get("/ghost/{wid}", h(m.getGhost))
+		r.Post("/ghost/{wid}/renew", h(m.renewGhost))
+		r.Post("/ghost/{wid}/close", h(func(w http.ResponseWriter, r *http.Request) error { return m.endGhost(w, r, false) }))
+		r.Post("/ghost/{wid}/call", h(m.callGhost))
+		r.Get("/ghost/{wid}/operations", h(m.ghostOperations))
+		r.Post("/ghost/{wid}/operations/{op}/check", h(m.checkGhostOperation))
+		r.Post("/ghost/{wid}/terminals", h(m.openGhostTerm))
+		r.Get("/ghost/{wid}/terminals/{tid}/output", h(m.ghostTermOutput))
+		r.Post("/ghost/{wid}/terminals/{tid}/input", h(m.ghostTermInput))
+		r.Post("/ghost/{wid}/terminals/{tid}/lease", h(m.ghostTermLease))
+		r.Post("/ghost/{wid}/terminals/{tid}/resize", h(m.ghostTermResize))
+		r.Post("/ghost/{wid}/terminals/{tid}/close", h(m.ghostTermClose))
+
+		// Desktop previews (docs/agent-protocol.md section 13)
+		r.Get("/devices/{id}/desktop-preview", h(m.getDesktopPreview))
+		r.Get("/devices/{id}/desktop-preview/{pid}/image", h(m.desktopPreviewImage))
+		r.Post("/devices/{id}/desktop-preview/capture", h(m.captureDesktopPreview))
+
+		// Code signing
+		r.Get("/signing", h(m.getSigning))
+		r.Get("/signing/certificate", h(m.downloadSigningCertificate))
+	})
+	admin.Put("/rmm/remote/settings", h(m.putRemoteSettings))
+	admin.Put("/rmm/ghost/settings", h(m.putGhostSettings))
+	admin.Post("/rmm/ghost/{wid}/revoke", h(func(w http.ResponseWriter, r *http.Request) error { return m.endGhost(w, r, true) }))
+	admin.Put("/rmm/signing", h(m.putSigning))
+	admin.Post("/rmm/signing/generate", h(m.generateSigning))
+	admin.Post("/rmm/signing/upload", h(m.uploadSigning))
+	admin.Post("/rmm/signing/list-key/replace", h(m.replaceSigningListKey))
+	admin.Post("/rmm/signing/azure/test", h(m.testAzureSigning))
+	admin.Post("/rmm/agent-releases", h(m.uploadRelease))
+	admin.Post("/rmm/agent-releases/{id}/sign", h(m.signRelease))
+	admin.Delete("/rmm/agent-releases/{id}", h(m.deleteRelease))
+	admin.Get("/rmm/notification-channels", h(m.listChannels))
+	admin.Post("/rmm/notification-channels", h(m.saveChannel))
+	admin.Patch("/rmm/notification-channels/{id}", h(m.saveChannel))
+	admin.Delete("/rmm/notification-channels/{id}", h(m.deleteChannel))
+	admin.Post("/rmm/notification-channels/{id}/test", h(m.testChannel))
+
+}
+
+// MountAgent registers the endpoint agent API (mounted at /agent/v1).
+func MountAgent(r chi.Router, a *app.App) {
+	m := get(a)
+	m.installJITHooks()
+	m.installHTTPSHooks()
+	// Maintenance mode holds agents off (the server answers 503 to new sessions): close the open ones. Agents keep
+	// final job results on disk and send them after reconnecting.
+	a.Maint.OnChange(func(on bool) {
+		if on {
+			for _, c := range m.hub.all() {
+				c.close()
+			}
+		}
+	})
+	r.Post("/enroll", httpx.H(m.enroll))
+	r.Get("/ws", m.agentSocket)
+	r.Get("/whoami", httpx.H(m.agentWhoami))
+	r.Post("/tickets", httpx.H(m.agentTicket))
+	r.Get("/download/{component}", httpx.H(m.agentDownload))
+	r.Get("/install.ps1", m.installPS1)
+}
+
+// MountRemote registers what the ITKJ Remote module and the rendezvous server call (mounted at /remote/v1).
+// Nothing here needs a sign-in. The module's reports go to the device's own report address, whose credential
+// is checked before a report is acted on (remote_reports_auth.go); they are hints for the audit trail, never
+// authorization.
+func MountRemote(r chi.Router, a *app.App) {
+	m := get(a)
+	r.Get("/token-key", httpx.H(m.remoteTokenKeyEndpoint))
+	r.Route("/d/{credential}/api", func(d chi.Router) {
+		d.Post("/heartbeat", m.withRemoteReportCredential(m.remoteHeartbeat, func(w http.ResponseWriter) { httpx.OK(w, map[string]any{}) }))
+		d.Post("/sysinfo", remoteSysinfo)
+		d.Post("/audit/conn", m.withRemoteReportCredential(m.remoteAuditConn, remoteReportStored))
+		d.Post("/audit/file", m.withRemoteReportCredential(m.remoteAuditFile, remoteReportStored))
+		d.Post("/audit/chat", m.withRemoteReportCredential(m.remoteAuditChat, remoteReportStored))
+	})
+	// The address without a credential, used by modules configured before report addresses existed.
+	r.Post("/api/sysinfo", remoteSysinfo)
+	r.Post("/api/heartbeat", m.remoteReportWithoutCredential)
+	r.Post("/api/audit/conn", m.remoteReportWithoutCredential)
+	r.Post("/api/audit/file", m.remoteReportWithoutCredential)
+	r.Post("/api/audit/chat", m.remoteReportWithoutCredential)
+}
+
+// StartWorkers launches the scheduler and monitors.
+func StartWorkers(ctx context.Context, a *app.App) {
+	m := get(a)
+	go m.runWorkers(ctx)
+	if a.Cfg.SNMPListen != "" {
+		go m.runTrapReceiver(ctx, a.Cfg.SNMPListen)
+	}
+}
+
+// GET /rmm/devices/{id}/policy: the merged policy that applies to a device.
+func (m *module) devicePolicy(w http.ResponseWriter, r *http.Request) error {
+	id, err := httpx.ID(r, "id")
+	if err != nil {
+		return err
+	}
+	ep, err := m.resolvePolicy(r.Context(), id)
+	if err != nil {
+		return err
+	}
+	policyOnly, overrides := ep.Raw, map[string]any{}
+	if ep.Overrides != nil {
+		policyOnly, overrides = ep.PolicyRaw, ep.Overrides
+	}
+	// Secret script variable values are never returned; the placeholder shows that one is set.
+	masked := m.maskConfigs(r.Context(), ep.Raw, policyOnly)
+	httpx.OK(w, map[string]any{"policy_id": nilIfZero(ep.PolicyID), "policy_name": ep.PolicyName, "config": masked[0],
+		// Where each setting comes from: every policy on the device's folder path (strongest first, applied or not and
+		// why), and for each setting path the index of the layer that supplied it.
+		"layers": ep.Layers, "sources": ep.Sources,
+		"policy_config": masked[1], "overrides": overrides, "agent_version": ep.AgentVer,
+		// Protections the policy keeps off (when it manages Defender); the antivirus tab warns before turning them on.
+		"antivirus_turns_off": avTurnsOff(ep.Raw),
+		// Sections whose defaults live on the server, filled in so the device's Settings tab can show what applies.
+		"resolved": map[string]any{"ghost": ep.Cfg.Ghost.resolved(), "desktop_preview": ep.Cfg.DesktopPreview.resolved()}})
+	return nil
+}

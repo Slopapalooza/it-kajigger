@@ -1,0 +1,784 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 23:28:52 -0500
+Subject: [PATCH 19/23] Issue relay pair tickets in hbbs and check them in hbbr
+
+hbbr pairs any two connections that present the server key, which is
+public (every launch link carries it), and the same pair ID (pass 1 S4).
+Anyone can use it as a free relay, and someone who learns a pair ID in
+flight and reaches hbbr first takes the viewer's place.
+
+hbbs now signs a short ticket for the pair ID with the server key and
+adds it to the RelayResponse it hands a viewer whose token it checked
+(new field itkj_relay_ticket = 1002, over the viewer's encrypted
+connection): for the pair ID the viewer chose in its own RequestRelay
+when the device's answer is only the go-ahead, or for the one the device
+chose when it starts the relay itself and names itself. The viewer
+copies the ticket unchanged into field 1002 of its RequestRelay to hbbr.
+The device's leg is unchanged.
+
+hbbr verifies it with the public key it already has (-k): signed by the
+server key for this pair ID, not expired (life 120 s, 30 s of clock
+difference allowed when hbbs and hbbr run on different hosts). With
+ITKJ_RELAY_REQUIRE_TICKET=1 it pairs two connections only when one of
+them carried a valid ticket, each ticket pairs once, a connection with an
+invalid ticket is closed, and a ticketless newcomer leaves the waiting
+side waiting for one that has a ticket; hbbr refuses to start with the
+switch on and no -k. Off by default, so viewers without tickets keep
+working: hbbr then pairs as before and logs whether each pair had a
+valid ticket, so operators can tell when every viewer sends one.
+
+The signed message starts with a zero byte and a domain string, so it
+can never be read as another message the server key signs (an IdPk, a
+key exchange offer key). The IT-Kajigger token itself never goes to
+hbbr, which cannot offer the key exchange.
+
+itkj-probe relay presents the ticket hbbs handed over, as a viewer will;
+--ticket presents another, --no-ticket none.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/itkj_probe.rs        |  43 ++++--
+ src/itkj_ticket.rs       | 279 +++++++++++++++++++++++++++++++++++++++
+ src/lib.rs               |   1 +
+ src/relay_server.rs      | 181 +++++++++++++++++++++++--
+ src/rendezvous_server.rs |  40 ++++++
+ 5 files changed, 521 insertions(+), 23 deletions(-)
+ create mode 100644 src/itkj_ticket.rs
+
+diff --git a/src/itkj_probe.rs b/src/itkj_probe.rs
+index 00fe3b6..80f8547 100644
+--- a/src/itkj_probe.rs
++++ b/src/itkj_probe.rs
+@@ -48,9 +48,12 @@ const USAGE: &str = "itkj-probe: test client for the ITKJ Remote rendezvous and
+ 
+   itkj-probe relay --server HOST[:PORT] --key SERVER_KEY --id ID [--token TOKEN]
+                    [--relay HOST[:PORT]] [--claim-permissions] [--secure]
++                   [--ticket TICKET | --no-ticket]
+       Sends a RequestRelay for ID, then meets the peer on the relay server and exchanges a
+       message through it. --claim-permissions adds an audit reference and force-enabled
+-      permissions of the requester's own making, which hbbs must not pass on.
++      permissions of the requester's own making, which hbbs must not pass on. The pair ticket
++      hbbs hands over is presented to the relay server as a viewer does; --ticket presents
++      TICKET instead, --no-ticket none.
+ 
+   --secure completes hbbs's key exchange first and sends the request encrypted, as a viewer
+   that uses it does; the probe fails when hbbs offers no key exchange.
+@@ -64,7 +67,7 @@ const RENDEZVOUS_PORT: u16 = 21116;
+ const RELAY_PORT: u16 = 21117;
+ const PING: &[u8] = b"itkj-probe ping";
+ const PONG: &[u8] = b"itkj-probe pong";
+-const FLAGS: &[&str] = &["claim-permissions", "secure"];
++const FLAGS: &[&str] = &["claim-permissions", "secure", "no-ticket"];
+ 
+ struct Args(HashMap<String, String>);
+ 
+@@ -374,14 +377,16 @@ async fn punch(args: &Args) -> ResultType<i32> {
+     }
+ }
+ 
+-async fn connect_relay(relay: &str, key: &str, uuid: &str) -> ResultType<FramedStream> {
++async fn connect_relay(relay: &str, key: &str, uuid: &str, ticket: &str) -> ResultType<FramedStream> {
+     let mut conn = FramedStream::new(relay, None, 5_000).await?;
+-    let mut msg_out = RendezvousMessage::new();
+-    msg_out.set_request_relay(RequestRelay {
++    let mut request = RequestRelay {
+         licence_key: key.to_owned(),
+         uuid: uuid.to_owned(),
+         ..Default::default()
+-    });
++    };
++    hbbs::itkj_fields::set(&mut request.special_fields, hbbs::itkj_fields::FIELD_RELAY_TICKET, ticket);
++    let mut msg_out = RendezvousMessage::new();
++    msg_out.set_request_relay(request);
+     conn.send(&msg_out).await?;
+     Ok(conn)
+ }
+@@ -423,18 +428,34 @@ async fn relay(args: &Args) -> ResultType<i32> {
+         if args.flag("claim-permissions") { ", claiming permissions of its own" } else { "" },
+         conn.channel(),
+     );
+-    match conn.next_message(10_000).await.and_then(|m| m.union) {
++    let handed_over = match conn.next_message(10_000).await.and_then(|m| m.union) {
+         Some(rendezvous_message::Union::RelayResponse(rr)) => {
+             if !rr.refuse_reason.is_empty() {
+                 println!("RESULT: REFUSED. The viewer shows: {:?}", rr.refuse_reason);
+                 return Ok(EXIT_REFUSED);
+             }
+-            println!("hbbs passed the request on and the device agreed to the relay");
++            let ticket = hbbs::itkj_fields::get(&rr.special_fields, hbbs::itkj_fields::FIELD_RELAY_TICKET);
++            println!(
++                "hbbs passed the request on and the device agreed to the relay; {}",
++                if ticket.is_empty() { "no pair ticket" } else { "hbbs handed over a pair ticket" }
++            );
++            ticket
+         }
+         Some(other) => bail!("unexpected answer: {other:?}"),
+         None => return Ok(no_answer()),
+-    }
+-    let mut relayed = connect_relay(&relay_server, key, &uuid).await?;
++    };
++    let ticket = match (args.get("ticket"), args.flag("no-ticket")) {
++        (Some(ticket), _) => {
++            println!("presenting the pair ticket given with --ticket instead");
++            ticket.to_owned()
++        }
++        (None, true) => {
++            println!("presenting no pair ticket (--no-ticket)");
++            String::new()
++        }
++        (None, false) => handed_over,
++    };
++    let mut relayed = connect_relay(&relay_server, key, &uuid, &ticket).await?;
+     relayed.send_bytes(Bytes::from_static(PING)).await?;
+     match relayed.next_timeout(10_000).await {
+         Some(Ok(bytes)) if &bytes[..] == PONG => {
+@@ -590,7 +611,7 @@ async fn peer(args: &Args) -> ResultType<i32> {
+                         let id = id.clone();
+                         tokio::spawn(async move {
+                             let outcome: ResultType<()> = async {
+-                                let mut relayed = connect_relay(&relay_server, &key, &rr.uuid).await?;
++                                let mut relayed = connect_relay(&relay_server, &key, &rr.uuid, "").await?;
+                                 match relayed.next_timeout(15_000).await {
+                                     Some(Ok(bytes)) if &bytes[..] == PING => {
+                                         relayed.send_bytes(Bytes::from_static(PONG)).await?;
+diff --git a/src/itkj_ticket.rs b/src/itkj_ticket.rs
+new file mode 100644
+index 0000000..2ab76ab
+--- /dev/null
++++ b/src/itkj_ticket.rs
+@@ -0,0 +1,279 @@
++//! ITKJ Remote: relay pair tickets.
++//!
++//! hbbr pairs two connections that present the server key (public: every launch link carries
++//! it) and the same pair ID. So anyone can use it as a free relay, and someone who learns a
++//! pair ID in flight can take a viewer's place. hbbr cannot check the IT-Kajigger session token
++//! (it has no connection to IT-Kajigger, and the token would cross the relay connection in
++//! clear text), but it holds the server's public key.
++//!
++//! So hbbs, which knows the pair ID once a viewer's authorized request leads to a relay, signs
++//! a ticket for it with the server key and adds it to the `RelayResponse` it hands that viewer
++//! (`itkj_fields::FIELD_RELAY_TICKET`, over the viewer's encrypted connection). The viewer
++//! copies it unchanged into the `RequestRelay` it sends hbbr for that pair ID. hbbr verifies it
++//! and, with `ITKJ_RELAY_REQUIRE_TICKET=1`, pairs two connections only when one of them carried
++//! a valid ticket for their pair ID, and each ticket pairs once. The device's leg is unchanged.
++//!
++//! Format: `"1." + base64url_nopad(exp || signature)`, `exp` the expiry in unix seconds as 8
++//! bytes big-endian, the Ed25519 signature over `DOMAIN || 1 || exp || pair ID`. The domain
++//! starts with a zero byte, which no protobuf message (such as the `IdPk` hbbs also signs) can
++//! start with, and makes every signed message longer than 32 bytes, the size of a key exchange
++//! offer key. Viewers treat the ticket as opaque text.
++
++use hbb_common::log;
++use once_cell::sync::Lazy;
++use sodiumoxide::crypto::sign;
++use std::{collections::HashMap, sync::Mutex};
++
++/// hbbr: `1` pairs only with a valid ticket. Off by default, so viewers without tickets keep
++/// working until every viewer sends one.
++pub const ENV_REQUIRE_TICKET: &str = "ITKJ_RELAY_REQUIRE_TICKET";
++/// How long a ticket is good for, from the moment hbbs hands it to the viewer.
++pub const TICKET_LIFE_SECS: i64 = 120;
++/// Allowed clock difference between hbbs and hbbr when they run on different hosts.
++const CLOCK_SKEW_SECS: i64 = 30;
++const DOMAIN: &[u8] = b"\0itkj-remote-relay-pair-ticket\0";
++const FORMAT: u8 = 1;
++const PREFIX: &str = "1.";
++const MAX_PAIR_ID_LEN: usize = 128;
++/// Pair IDs whose ticket has paired, remembered until the ticket expires. Only valid tickets
++/// get here, so the table grows only with authorized relay sessions; this bounds it anyway.
++const USED_MAX: usize = 100_000;
++
++fn signed_message(pair_id: &str, exp: i64) -> Vec<u8> {
++    let mut m = Vec::with_capacity(DOMAIN.len() + 1 + 8 + pair_id.len());
++    m.extend_from_slice(DOMAIN);
++    m.push(FORMAT);
++    m.extend_from_slice(&exp.to_be_bytes());
++    m.extend_from_slice(pair_id.as_bytes());
++    m
++}
++
++/// hbbs: a ticket for `pair_id`, good until `now + TICKET_LIFE_SECS`.
++pub fn issue(pair_id: &str, sk: &sign::SecretKey, now: i64) -> String {
++    let exp = now.saturating_add(TICKET_LIFE_SECS);
++    let signature = sign::sign_detached(&signed_message(pair_id, exp), sk);
++    let mut body = exp.to_be_bytes().to_vec();
++    body.extend_from_slice(signature.as_ref());
++    format!("{PREFIX}{}", base64::encode_config(body, base64::URL_SAFE_NO_PAD))
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum TicketError {
++    Malformed,
++    BadSignature,
++    Expired,
++    Used,
++}
++
++impl TicketError {
++    pub fn reason(&self) -> &'static str {
++        match self {
++            TicketError::Malformed => "malformed ticket",
++            TicketError::BadSignature => "ticket not signed by this server, or for another pair",
++            TicketError::Expired => "ticket expired",
++            TicketError::Used => "ticket already paired once",
++        }
++    }
++}
++
++/// hbbr: checks `ticket` for `pair_id` with the server's public key; the expiry on success.
++pub fn verify(ticket: &str, pair_id: &str, pk: &sign::PublicKey, now: i64) -> Result<i64, TicketError> {
++    if pair_id.is_empty() || pair_id.len() > MAX_PAIR_ID_LEN || ticket.len() > 128 {
++        return Err(TicketError::Malformed);
++    }
++    let body = ticket.strip_prefix(PREFIX).ok_or(TicketError::Malformed)?;
++    let body = base64::decode_config(body, base64::URL_SAFE_NO_PAD).map_err(|_| TicketError::Malformed)?;
++    if body.len() != 8 + sign::SIGNATUREBYTES {
++        return Err(TicketError::Malformed);
++    }
++    let exp = i64::from_be_bytes(body[..8].try_into().map_err(|_| TicketError::Malformed)?);
++    let signature = sign::Signature::from_bytes(&body[8..]).map_err(|_| TicketError::Malformed)?;
++    if !sign::verify_detached(&signature, &signed_message(pair_id, exp), pk) {
++        return Err(TicketError::BadSignature);
++    }
++    // Neither past its expiry nor (beyond the skew) further ahead than hbbs ever issues one.
++    if now > exp.saturating_add(CLOCK_SKEW_SECS)
++        || exp > now.saturating_add(TICKET_LIFE_SECS + CLOCK_SKEW_SECS)
++    {
++        return Err(TicketError::Expired);
++    }
++    Ok(exp)
++}
++
++/// hbbr: pair IDs whose ticket has paired, until the ticket expires.
++#[derive(Default)]
++pub struct UsedTickets(HashMap<String, i64>);
++
++impl UsedTickets {
++    pub fn is_used(&self, pair_id: &str, now: i64) -> bool {
++        self.0
++            .get(pair_id)
++            .map(|exp| now <= exp.saturating_add(CLOCK_SKEW_SECS))
++            .unwrap_or(false)
++    }
++
++    /// Records a pairing; `false` when the ticket for `pair_id` had paired already.
++    pub fn use_once(&mut self, pair_id: &str, exp: i64, now: i64) -> bool {
++        if self.is_used(pair_id, now) {
++            return false;
++        }
++        if self.0.len() >= USED_MAX {
++            self.0.retain(|_, exp| now <= exp.saturating_add(CLOCK_SKEW_SECS));
++            if self.0.len() >= USED_MAX {
++                // Only valid tickets get here; forgetting the oldest only allows a second use
++                // of a ticket whose pair ID its holder already used.
++                log::warn!("ITKJ relay ticket table full; forgetting used tickets");
++                self.0.clear();
++            }
++        }
++        self.0.insert(pair_id.to_owned(), exp);
++        true
++    }
++}
++
++pub static USED: Lazy<Mutex<UsedTickets>> = Lazy::new(Default::default);
++
++static REQUIRED: Lazy<bool> = Lazy::new(|| {
++    crate::common::get_arg_opt(ENV_REQUIRE_TICKET).map(|v| v.trim() == "1").unwrap_or(false)
++});
++
++/// hbbr: whether ITKJ_RELAY_REQUIRE_TICKET=1.
++pub fn required() -> bool {
++    *REQUIRED
++}
++
++/// hbbr: what to do when a connection for a pair ID finds the other side waiting. `mine` and
++/// `theirs` are the expiries of the valid tickets the two connections carried, if any. `Ok`
++/// with the ticket the pair is made under (`None`: paired without one, only when tickets are
++/// not required); `Err` with the reason to refuse the newcomer, whose waiting partner stays.
++pub fn pair_decision(
++    pair_id: &str,
++    mine: Option<i64>,
++    theirs: Option<i64>,
++    required: bool,
++    used: &mut UsedTickets,
++    now: i64,
++) -> Result<Option<i64>, &'static str> {
++    match mine.or(theirs) {
++        Some(exp) if used.use_once(pair_id, exp, now) => Ok(Some(exp)),
++        Some(_) if required => Err("its ticket already paired once"),
++        Some(_) => Ok(None),
++        None if required => Err("neither side carried a ticket"),
++        None => Ok(None),
++    }
++}
++
++/// What hbbr makes of the ticket one relay connection carried.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum Presented {
++    None,
++    Valid(i64),
++    Invalid(TicketError),
++}
++
++pub fn check(ticket: &str, pair_id: &str, pk: Option<&sign::PublicKey>, now: i64) -> Presented {
++    if ticket.is_empty() {
++        return Presented::None;
++    }
++    let Some(pk) = pk else {
++        return Presented::Invalid(TicketError::BadSignature);
++    };
++    match verify(ticket, pair_id, pk, now) {
++        Ok(_) if USED.lock().unwrap_or_else(|e| e.into_inner()).is_used(pair_id, now) => {
++            Presented::Invalid(TicketError::Used)
++        }
++        Ok(exp) => Presented::Valid(exp),
++        Err(err) => Presented::Invalid(err),
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    const NOW: i64 = 1_800_000_000;
++    const PAIR: &str = "e4c181d0-41c7-4ae6-8ef0-36581b6b2b12";
++
++    #[test]
++    fn a_ticket_verifies_for_its_pair_only_and_until_it_expires() {
++        let (pk, sk) = sign::gen_keypair();
++        let ticket = issue(PAIR, &sk, NOW);
++        assert!(ticket.starts_with("1.") && ticket.len() < 128, "{ticket}");
++        assert_eq!(verify(&ticket, PAIR, &pk, NOW), Ok(NOW + TICKET_LIFE_SECS));
++        assert!(verify(&ticket, PAIR, &pk, NOW + TICKET_LIFE_SECS + CLOCK_SKEW_SECS).is_ok());
++        assert_eq!(
++            verify(&ticket, PAIR, &pk, NOW + TICKET_LIFE_SECS + CLOCK_SKEW_SECS + 1),
++            Err(TicketError::Expired)
++        );
++        // Another pair ID, another server key.
++        assert_eq!(verify(&ticket, "another-pair", &pk, NOW), Err(TicketError::BadSignature));
++        let (other_pk, _) = sign::gen_keypair();
++        assert_eq!(verify(&ticket, PAIR, &other_pk, NOW), Err(TicketError::BadSignature));
++        // An hbbs clock far ahead of hbbr's: refused, not good for longer than its life.
++        let ahead = issue(PAIR, &sk, NOW + 3600);
++        assert_eq!(verify(&ahead, PAIR, &pk, NOW), Err(TicketError::Expired));
++    }
++
++    #[test]
++    fn a_tampered_or_malformed_ticket_is_refused() {
++        let (pk, sk) = sign::gen_keypair();
++        let ticket = issue(PAIR, &sk, NOW);
++        // A later expiry with the same signature.
++        let mut body = base64::decode_config(&ticket[2..], base64::URL_SAFE_NO_PAD).unwrap();
++        body[7] ^= 1;
++        let later = format!("1.{}", base64::encode_config(&body, base64::URL_SAFE_NO_PAD));
++        assert_eq!(verify(&later, PAIR, &pk, NOW), Err(TicketError::BadSignature));
++        for bad in ["", "1.", "2.AAAA", "1.!!!", &ticket[1..], &format!("{ticket}AA")] {
++            assert_eq!(verify(bad, PAIR, &pk, NOW), Err(TicketError::Malformed), "{bad}");
++        }
++        assert_eq!(verify(&ticket, "", &pk, NOW), Err(TicketError::Malformed));
++        assert_eq!(verify(&ticket, &"a".repeat(129), &pk, NOW), Err(TicketError::Malformed));
++    }
++
++    #[test]
++    fn the_signed_message_cannot_pass_for_another_signed_message() {
++        // Never 32 bytes (an offer key) and never a protobuf message (field number 0).
++        assert!(signed_message("a", 0).len() > 32);
++        assert_eq!(signed_message("a", 0)[0], 0);
++        use hbb_common::protobuf::Message as _;
++        assert!(hbb_common::message_proto::IdPk::parse_from_bytes(&signed_message(PAIR, NOW)).is_err());
++    }
++
++    #[test]
++    fn a_ticket_pairs_once() {
++        let mut used = UsedTickets::default();
++        assert!(used.use_once(PAIR, NOW + 120, NOW));
++        assert!(used.is_used(PAIR, NOW + 10));
++        assert!(!used.use_once(PAIR, NOW + 120, NOW + 10));
++        // Once the ticket has expired, the entry no longer counts.
++        assert!(!used.is_used(PAIR, NOW + 120 + CLOCK_SKEW_SECS + 1));
++        assert!(used.use_once("another", NOW + 120, NOW));
++    }
++
++    #[test]
++    fn a_pair_needs_one_valid_ticket_when_required() {
++        let mut used = UsedTickets::default();
++        let exp = NOW + TICKET_LIFE_SECS;
++        // Either side may carry it: the viewer comes first or second.
++        assert_eq!(pair_decision("p1", Some(exp), None, true, &mut used, NOW), Ok(Some(exp)));
++        assert_eq!(pair_decision("p2", None, Some(exp), true, &mut used, NOW), Ok(Some(exp)));
++        // Neither: refused when required, paired as upstream did otherwise.
++        assert!(pair_decision("p3", None, None, true, &mut used, NOW).is_err());
++        assert_eq!(pair_decision("p3", None, None, false, &mut used, NOW), Ok(None));
++        // A ticket pairs once.
++        assert!(pair_decision("p1", Some(exp), None, true, &mut used, NOW + 1).is_err());
++        assert_eq!(pair_decision("p1", Some(exp), None, false, &mut used, NOW + 1), Ok(None));
++    }
++
++    #[test]
++    fn check_sorts_what_a_connection_presented() {
++        let (pk, sk) = sign::gen_keypair();
++        let pair = "check-sorts-pair";
++        let ticket = issue(pair, &sk, NOW);
++        assert_eq!(check("", pair, Some(&pk), NOW), Presented::None);
++        assert_eq!(check(&ticket, pair, None, NOW), Presented::Invalid(TicketError::BadSignature));
++        assert_eq!(check(&ticket, pair, Some(&pk), NOW), Presented::Valid(NOW + TICKET_LIFE_SECS));
++        USED.lock().unwrap().use_once(pair, NOW + TICKET_LIFE_SECS, NOW);
++        assert_eq!(check(&ticket, pair, Some(&pk), NOW), Presented::Invalid(TicketError::Used));
++    }
++}
+diff --git a/src/lib.rs b/src/lib.rs
+index abbba36..9926733 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -5,6 +5,7 @@ pub mod itkj;
+ pub mod itkj_fields;
+ pub mod itkj_kx;
+ pub mod itkj_net;
++pub mod itkj_ticket;
+ mod database;
+ mod peer;
+ mod version;
+diff --git a/src/relay_server.rs b/src/relay_server.rs
+index 42f58aa..18f95c0 100644
+--- a/src/relay_server.rs
++++ b/src/relay_server.rs
+@@ -19,7 +19,11 @@ use hbb_common::{
+     },
+     ResultType,
+ };
+-use hbbs::itkj_net::{ConnGuard, RELAY_WAITING};
++use hbbs::{
++    itkj_fields::{self, FIELD_RELAY_TICKET},
++    itkj_net::{ConnGuard, RELAY_WAITING},
++    itkj_ticket::{self, Presented},
++};
+ use sodiumoxide::crypto::sign;
+ use std::{
+     collections::{HashMap, HashSet},
+@@ -31,8 +35,9 @@ use std::{
+ };
+ 
+ type Usage = (usize, usize, usize, usize);
+-// ITKJ: the third part is the waiting connection's slot in the per-address limit.
+-type WaitingPeer = (Arc<()>, Box<dyn StreamTrait>, Option<ConnGuard>);
++// ITKJ: the third part is the waiting connection's slot in the per-address limit, the fourth
++// the expiry of the valid pair ticket it carried, if any (itkj_ticket).
++type WaitingPeer = (Arc<()>, Box<dyn StreamTrait>, Option<ConnGuard>, Option<i64>);
+ 
+ lazy_static::lazy_static! {
+     static ref PEERS: Mutex<HashMap<String, WaitingPeer>> = Default::default();
+@@ -64,6 +69,18 @@ pub async fn start_with_bind(
+     key: &str,
+ ) -> ResultType<()> {
+     let key = get_server_sk(key)?;
++    // ITKJ: pair tickets are verified with the server's public key, the -k value.
++    if itkj_ticket::required() {
++        if hbbs::itkj::parse_public_key(&key).is_err() {
++            bail!("{} needs the server's public key (-k) to verify tickets", itkj_ticket::ENV_REQUIRE_TICKET);
++        }
++        log::info!("ITKJ relay pairs only connections that carry a valid pair ticket");
++    } else {
++        log::info!(
++            "ITKJ relay pairs connections with or without a pair ticket ({} is off)",
++            itkj_ticket::ENV_REQUIRE_TICKET
++        );
++    }
+     if let Ok(mut file) = std::fs::File::open(BLACKLIST_FILE) {
+         let mut contents = String::new();
+         if file.read_to_string(&mut contents).is_ok() {
+@@ -438,7 +455,8 @@ async fn handle_connection(
+     let key = key.to_owned();
+     let limiter = limiter.clone();
+     tokio::spawn(async move {
+-        allow_err!(make_pair(stream, addr, &key, limiter, ws, Some(slot)).await);
++        let required = itkj_ticket::required();
++        allow_err!(make_pair(stream, addr, &key, limiter, ws, Some(slot), required).await);
+     });
+ }
+ 
+@@ -450,6 +468,7 @@ async fn make_pair(
+     limiter: Limiter,
+     ws: bool,
+     slot: Option<ConnGuard>,
++    require_ticket: bool,
+ ) -> ResultType<()> {
+     if ws {
+         use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+@@ -479,9 +498,9 @@ async fn make_pair(
+             tokio_tungstenite::accept_hdr_async_with_config(stream, callback, Some(ws_config)),
+         )
+         .await??;
+-        make_pair_(ws_stream, addr, key, limiter, slot).await;
++        make_pair_(ws_stream, addr, key, limiter, slot, require_ticket).await;
+     } else {
+-        make_pair_(FramedStream::from(stream, addr), addr, key, limiter, slot).await;
++        make_pair_(FramedStream::from(stream, addr), addr, key, limiter, slot, require_ticket).await;
+     }
+     Ok(())
+ }
+@@ -493,6 +512,7 @@ async fn make_pair_(
+     key: &str,
+     limiter: Limiter,
+     slot: Option<ConnGuard>,
++    required: bool,
+ ) {
+     let mut stream = stream;
+     stream.set_max_packet_length(MAX_RELAY_REQUEST_LEN);
+@@ -504,13 +524,43 @@ async fn make_pair_(
+                     return;
+                 }
+                 if !rf.uuid.is_empty() {
++                    // ITKJ: the pair ticket hbbs gave the viewer, if this is the viewer's leg.
++                    let now = hbbs::common::now() as i64;
++                    let pk = hbbs::itkj::parse_public_key(key).ok();
++                    let ticket = itkj_fields::get(&rf.special_fields, FIELD_RELAY_TICKET);
++                    let mine = match itkj_ticket::check(&ticket, &rf.uuid, pk.as_ref(), now) {
++                        Presented::Valid(exp) => Some(exp),
++                        Presented::None => None,
++                        Presented::Invalid(err) => {
++                            log::warn!("ITKJ relay connection from {addr} for pair {}: {}", rf.uuid, err.reason());
++                            if required {
++                                return;
++                            }
++                            None
++                        }
++                    };
+                     let mut peers = PEERS.lock().await;
+-                    if let Some((_, mut peer, peer_slot)) = peers.remove(&rf.uuid) {
++                    let decision = peers.get(&rf.uuid).map(|(_, _, _, theirs)| {
++                        let mut used = itkj_ticket::USED.lock().unwrap_or_else(|e| e.into_inner());
++                        itkj_ticket::pair_decision(&rf.uuid, mine, *theirs, required, &mut used, now)
++                    });
++                    if let Some(Err(reason)) = decision {
++                        // The waiting side stays for a connection that has a ticket.
++                        drop(peers);
++                        log::warn!("ITKJ relay refused to pair {} from {}: {}", rf.uuid, addr, reason);
++                        return;
++                    }
++                    if let Some((_, mut peer, peer_slot, _)) = peers.remove(&rf.uuid) {
+                         drop(peers);
+                         // Paired: both legs now carry a session and leave the waiting count.
+                         drop(peer_slot);
+                         drop(slot);
+-                        log::info!("Relayrequest {} from {} got paired", rf.uuid, addr);
++                        log::info!(
++                            "Relayrequest {} from {} got paired {}",
++                            rf.uuid,
++                            addr,
++                            if matches!(decision, Some(Ok(Some(_)))) { "with a valid pair ticket" } else { "without a pair ticket" }
++                        );
+                         let id = format!("{}:{}", addr.ip(), addr.port());
+                         USAGE.write().await.insert(id.clone(), Default::default());
+                         if !stream.is_ws() && !peer.is_ws() {
+@@ -532,7 +582,7 @@ async fn make_pair_(
+                     } else {
+                         log::info!("New relay request {} from {}", rf.uuid, addr);
+                         let generation = Arc::new(());
+-                        peers.insert(rf.uuid.clone(), (generation.clone(), Box::new(stream), slot));
++                        peers.insert(rf.uuid.clone(), (generation.clone(), Box::new(stream), slot, mine));
+                         drop(peers);
+                         sleep(30.).await;
+                         expire_waiter(&mut *PEERS.lock().await, &rf.uuid, &generation);
+@@ -545,7 +595,7 @@ async fn make_pair_(
+ 
+ /// Removes a waiting connection only if it still owns the requested pair ID.
+ fn expire_waiter(peers: &mut HashMap<String, WaitingPeer>, id: &str, generation: &Arc<()>) {
+-    if peers.get(id).map(|(current, _, _)| Arc::ptr_eq(current, generation)).unwrap_or(false) {
++    if peers.get(id).map(|(current, _, _, _)| Arc::ptr_eq(current, generation)).unwrap_or(false) {
+         peers.remove(id);
+     }
+ }
+@@ -906,7 +956,7 @@ mod message_size_tests {
+         let addr = listener.local_addr().unwrap();
+         tokio::spawn(async move {
+             let (stream, addr) = listener.accept().await.unwrap();
+-            allow_err!(make_pair(stream, addr, "", <Limiter>::new(f64::INFINITY), ws, None).await);
++            allow_err!(make_pair(stream, addr, "", <Limiter>::new(f64::INFINITY), ws, None, false).await);
+         });
+         addr
+     }
+@@ -1026,10 +1076,117 @@ mod waiter_tests {
+         let old = Arc::new(());
+         let current = Arc::new(());
+         let mut peers: HashMap<String, WaitingPeer> = HashMap::new();
+-        peers.insert("pair".to_owned(), (current.clone(), Box::new(TestStream), None));
++        peers.insert("pair".to_owned(), (current.clone(), Box::new(TestStream), None, None));
+         expire_waiter(&mut peers, "pair", &old);
+         assert!(peers.contains_key("pair"));
+         expire_waiter(&mut peers, "pair", &current);
+         assert!(!peers.contains_key("pair"));
+     }
+ }
++
++#[cfg(test)]
++mod ticket_tests {
++    use super::*;
++
++    /// hbbr with ITKJ_RELAY_REQUIRE_TICKET=1 and the server public key `pk`.
++    async fn serve(pk: &sign::PublicKey) -> SocketAddr {
++        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let addr = listener.local_addr().unwrap();
++        let key = base64::encode(pk.as_ref());
++        tokio::spawn(async move {
++            loop {
++                let (stream, addr) = listener.accept().await.unwrap();
++                let key = key.clone();
++                tokio::spawn(async move {
++                    let limiter = <Limiter>::new(f64::INFINITY);
++                    allow_err!(make_pair(stream, addr, &key, limiter, false, None, true).await);
++                });
++            }
++        });
++        addr
++    }
++
++    async fn leg(relay: SocketAddr, key: &sign::PublicKey, uuid: &str, ticket: &str) -> FramedStream {
++        let mut conn = FramedStream::new(relay, None, 5_000).await.unwrap();
++        let mut request = RequestRelay {
++            licence_key: base64::encode(key.as_ref()),
++            uuid: uuid.to_owned(),
++            ..Default::default()
++        };
++        itkj_fields::set(&mut request.special_fields, FIELD_RELAY_TICKET, ticket);
++        let mut msg = RendezvousMessage::new();
++        msg.set_request_relay(request);
++        conn.send(&msg).await.unwrap();
++        conn
++    }
++
++    /// Whether a byte sent on `a` comes out of `b`.
++    async fn paired(a: &mut FramedStream, b: &mut FramedStream) -> bool {
++        // Let hbbr take both requests before data follows.
++        sleep(0.3).await;
++        if a.send_bytes(Bytes::from_static(b"ping")).await.is_err() {
++            return false;
++        }
++        matches!(b.next_timeout(1_000).await, Some(Ok(bytes)) if &bytes[..] == b"ping")
++    }
++
++    #[hbb_common::tokio::test]
++    async fn only_a_pair_with_a_valid_ticket_is_made_and_only_once() {
++        let (pk, sk) = sign::gen_keypair();
++        let relay = serve(&pk).await;
++        let now = hbbs::common::now() as i64;
++
++        // The device waits first, the viewer brings hbbs's ticket.
++        let pair = "ticket-pair-1";
++        let mut device = leg(relay, &pk, pair, "").await;
++        sleep(0.2).await;
++        let ticket = itkj_ticket::issue(pair, &sk, now);
++        let mut viewer = leg(relay, &pk, pair, &ticket).await;
++        assert!(paired(&mut viewer, &mut device).await);
++
++        // The viewer waits first; the device's leg, without a ticket, still pairs with it.
++        let pair = "ticket-pair-2";
++        let mut viewer = leg(relay, &pk, pair, &itkj_ticket::issue(pair, &sk, now)).await;
++        sleep(0.2).await;
++        let mut device = leg(relay, &pk, pair, "").await;
++        assert!(paired(&mut device, &mut viewer).await);
++
++        // Neither side has a ticket: no pair, and the waiting side is still there for one.
++        let pair = "ticket-pair-3";
++        let mut device = leg(relay, &pk, pair, "").await;
++        sleep(0.2).await;
++        let mut freeloader = leg(relay, &pk, pair, "").await;
++        assert!(!paired(&mut freeloader, &mut device).await);
++        let mut viewer = leg(relay, &pk, pair, &itkj_ticket::issue(pair, &sk, now)).await;
++        assert!(paired(&mut viewer, &mut device).await);
++
++        // A ticket for another pair, from another server key, or expired.
++        let (_, other_sk) = sign::gen_keypair();
++        for (i, (ticket_pair, signer, issued)) in [
++            ("another-pair", &sk, now),
++            ("ticket-pair-4", &other_sk, now),
++            ("ticket-pair-6", &sk, now - 600),
++        ]
++        .into_iter()
++        .enumerate()
++        {
++            let pair = format!("ticket-pair-{}", i + 4);
++            let mut device = leg(relay, &pk, &pair, "").await;
++            sleep(0.2).await;
++            let mut viewer = leg(relay, &pk, &pair, &itkj_ticket::issue(ticket_pair, signer, issued)).await;
++            assert!(!paired(&mut viewer, &mut device).await, "{pair}");
++        }
++
++        // A ticket pairs once: a second pair under it is refused.
++        let pair = "ticket-pair-7";
++        let ticket = itkj_ticket::issue(pair, &sk, now);
++        let mut device = leg(relay, &pk, pair, "").await;
++        sleep(0.2).await;
++        let mut viewer = leg(relay, &pk, pair, &ticket).await;
++        assert!(paired(&mut viewer, &mut device).await);
++        let mut device = leg(relay, &pk, pair, "").await;
++        sleep(0.2).await;
++        let mut viewer = leg(relay, &pk, pair, &ticket).await;
++        assert!(!paired(&mut viewer, &mut device).await);
++    }
++}
+diff --git a/src/rendezvous_server.rs b/src/rendezvous_server.rs
+index e15e717..711e2d6 100644
+--- a/src/rendezvous_server.rs
++++ b/src/rendezvous_server.rs
+@@ -666,6 +666,20 @@ impl RendezvousServer {
+                     let Some(waiter) = self.take_waiter(addr_b, id, "RelayResponse", addr).await else {
+                         return false;
+                     };
++                    // ITKJ: a pair ticket for hbbr (itkj_ticket), for the pair ID the viewer will
++                    // present there. Only this viewer, whose token was checked, gets it.
++                    if let (Some(pair_id), Some(sk)) = (
++                        ticket_pair_id(&rr.uuid, !id.is_empty(), &waiter.relay_uuid),
++                        self.inner.sk.as_ref(),
++                    ) {
++                        let ticket = crate::itkj_ticket::issue(pair_id, sk, crate::common::now() as i64);
++                        crate::itkj_fields::set(
++                            &mut rr.special_fields,
++                            crate::itkj_fields::FIELD_RELAY_TICKET,
++                            &ticket,
++                        );
++                    }
++                    let id = rr.id();
+                     if !id.is_empty() {
+                         let pk = self.get_pk(&rr.version, id.to_owned()).await;
+                         rr.set_pk(pk);
+@@ -1657,6 +1671,19 @@ fn with_device_token(
+     }
+ }
+ 
++/// ITKJ: the pair ID the viewer will present to hbbr after this `RelayResponse`: the one the
++/// device chose, when the device named itself (a relay it starts after a punch hole request),
++/// or the one the viewer chose in its own RequestRelay, when the device's answer is only the
++/// go-ahead for it (names no device and no pair ID). None otherwise: a pair ID in an answer
++/// that names no device did not come from the device the viewer was authorized for.
++fn ticket_pair_id<'a>(answer_uuid: &'a str, names_device: bool, viewer_uuid: &'a str) -> Option<&'a str> {
++    match (answer_uuid.is_empty(), names_device) {
++        (false, true) => Some(answer_uuid),
++        (true, _) if !viewer_uuid.is_empty() => Some(viewer_uuid),
++        _ => None,
++    }
++}
++
+ /// ITKJ: removes and returns the entry at `key` when it waits for the device `from_id`.
+ /// `may_name_none`: an answer that names no device is accepted too.
+ fn take_if_waiting_for<T>(
+@@ -1823,6 +1850,19 @@ mod tests {
+         assert!(take_if_waiting_for(&mut waiting, viewer, "", true, id_of).is_some());
+     }
+ 
++    #[test]
++    fn a_ticket_covers_the_pair_id_the_viewer_will_use() {
++        // The device starts the relay after a punch hole request and names itself.
++        assert_eq!(ticket_pair_id("device-pair", true, ""), Some("device-pair"));
++        assert_eq!(ticket_pair_id("device-pair", true, "viewer-pair"), Some("device-pair"));
++        // The device's go-ahead for the viewer's own RequestRelay.
++        assert_eq!(ticket_pair_id("", false, "viewer-pair"), Some("viewer-pair"));
++        // A pair ID without the device's name, or nothing to cover.
++        assert_eq!(ticket_pair_id("injected", false, "viewer-pair"), None);
++        assert_eq!(ticket_pair_id("", true, ""), None);
++        assert_eq!(ticket_pair_id("", false, ""), None);
++    }
++
+     #[test]
+     fn the_device_gets_the_verified_token_only() {
+         use crate::itkj_fields::{get, FIELD_TOKEN};

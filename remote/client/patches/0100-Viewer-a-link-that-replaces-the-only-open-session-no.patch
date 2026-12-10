@@ -1,0 +1,105 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 20:40:49 -0500
+Subject: [PATCH 100/100] Viewer: a link that replaces the only open session no
+ longer quits the viewer
+
+Patch 0087 lets a launch link for a device whose tab is open close that
+session and open the link's. In the lab run of review pass 3 the viewer
+quit instead: a viewer started from a link has no visible main window,
+the app quits as soon as no window is visible, and closing the only tab
+hides its window, so the app closed before the new session was opened
+(IT-Kajigger's new session stayed "launched").
+
+While a link replaces a session, the app is now held open until the new
+session's window shows (at most five seconds); if nothing opened, the
+usual rule applies again and the app quits as before.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ flutter/lib/common.dart                     |  5 ++-
+ flutter/lib/utils/multi_window_manager.dart | 40 ++++++++++++++++++++-
+ 2 files changed, 43 insertions(+), 2 deletions(-)
+
+diff --git a/flutter/lib/common.dart b/flutter/lib/common.dart
+index b747b1f0c..33d687d41 100644
+--- a/flutter/lib/common.dart
++++ b/flutter/lib/common.dart
+@@ -2920,7 +2920,10 @@ bool isRunningInPortableMode() {
+ Future<void> onActiveWindowChanged() async {
+   print(
+       "[MultiWindowHandler] active window changed: ${rustDeskWinManager.getActiveWindows()}");
+-  if (rustDeskWinManager.getActiveWindows().isEmpty) {
++  // ITKJ Remote: not while a launch link is replacing a session whose window
++  // has just hidden itself (RustDeskMultiWindowManager.newSession).
++  if (rustDeskWinManager.getActiveWindows().isEmpty &&
++      !rustDeskWinManager.itkjHoldingOpen) {
+     // close all sub windows
+     try {
+       if (isLinux) {
+diff --git a/flutter/lib/utils/multi_window_manager.dart b/flutter/lib/utils/multi_window_manager.dart
+index 600b7b6b7..16dc4df62 100644
+--- a/flutter/lib/utils/multi_window_manager.dart
++++ b/flutter/lib/utils/multi_window_manager.dart
+@@ -260,13 +260,25 @@ class RustDeskMultiWindowManager {
+     bool openInTabs = type != WindowType.RemoteDesktop ||
+         mainGetLocalBoolOptionSync(kOptionOpenNewConnInTabs);
+ 
++    if (!fromLink) {
++      return _openOrActivate(
++          openInTabs, type, methodName, remoteId, windows, msg);
++    }
++
+     // ITKJ Remote: each launch link is a new IT-Kajigger session, with its own
+     // password and token. When a tab for the same device is open, upstream
+     // only brought that tab forward, and the link was lost (an ended session
+     // whose dialog was still open kept every new link out). The tab's window
+     // now asks the technician whether to close that session and open the new
+     // one; a link from a web page cannot end a live session without that.
+-    if (fromLink) {
++    //
++    // A viewer started from a link has no visible main window, and the app
++    // quits as soon as no window is visible (onActiveWindowChanged). Closing
++    // the only tab hides its window, so until the new session's window shows,
++    // the app is held open (lab run of review pass 3: without the hold the
++    // viewer quit and the new session was never opened).
++    _itkjHoldOpen++;
++    try {
+       for (final windowId in List<int>.of(windows)) {
+         dynamic res;
+         try {
+@@ -285,8 +297,34 @@ class RustDeskMultiWindowManager {
+           break;
+         }
+       }
++      return await _openOrActivate(
++          openInTabs, type, methodName, remoteId, windows, msg);
++    } finally {
++      // The new session's window reports itself shown a moment after it was
++      // asked to open.
++      for (var i = 0; i < 50 && _activeWindows.isEmpty; i++) {
++        await Future.delayed(const Duration(milliseconds: 100));
++      }
++      _itkjHoldOpen--;
++      if (_itkjHoldOpen == 0 && _activeWindows.isEmpty) {
++        // Nothing opened after all: the usual rule applies again.
++        await _notifyActiveWindow();
++      }
+     }
++  }
+ 
++  /// ITKJ Remote: while above zero, a launch link is replacing a session and
++  /// the app must not quit for lack of a visible window.
++  int _itkjHoldOpen = 0;
++  bool get itkjHoldingOpen => _itkjHoldOpen > 0;
++
++  Future<MultiWindowCallResult> _openOrActivate(
++      bool openInTabs,
++      WindowType type,
++      String methodName,
++      String remoteId,
++      List<int> windows,
++      String msg) async {
+     if (windows.length > 1 || !openInTabs) {
+       for (final windowId in windows) {
+         if (await DesktopMultiWindow.invokeMethod(

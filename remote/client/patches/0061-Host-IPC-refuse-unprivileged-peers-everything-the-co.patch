@@ -1,0 +1,142 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 23:22:49 -0500
+Subject: [PATCH 61/76] Host IPC: refuse unprivileged peers everything the
+ connection window does not ask
+
+Patch 0037 refused a list of requests to peers that are neither SYSTEM
+nor elevated and let everything else through. What it let through
+included the SOCKS proxy settings with their user name and password,
+`Deployed` and `TestRendezvousServer` (each restarts the rendezvous
+connection, so a standard user sending them in a loop keeps the device
+from being reached), a process the server starts as SYSTEM, whether a
+session password is armed, and every request upstream adds in the
+future. The options reply dropped only the report address.
+
+Unprivileged peers now get only what the connection window asks for:
+the online state, the options, the ID, the connection count, the
+two permission states its status loop reads, whether to hide itself,
+the time of the last local input, and the microphone for a voice call.
+Everything else is refused. The options they see leave out the report
+address and anything whose name says it holds a password, PIN, token,
+secret, or credential, and the two-factor secret. SYSTEM and
+administrators (the agent) are unaffected.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/ipc.rs  | 41 +++++++++++++++++++++--------------------
+ src/itkj.rs | 24 ++++++++++++++++++++++++
+ 2 files changed, 45 insertions(+), 20 deletions(-)
+
+diff --git a/src/ipc.rs b/src/ipc.rs
+index 22699a00d..cace253b7 100644
+--- a/src/ipc.rs
++++ b/src/ipc.rs
+@@ -668,7 +668,9 @@ pub(crate) async fn start_with_listener(postfix: &str, mut incoming: Incoming) {
+                                             }
+                                             UnprivilegedRequest::OptionsWithoutSecrets => {
+                                                 let mut options = Config::get_options();
+-                                                options.remove("api-server");
++                                                options.retain(|key, _| {
++                                                    crate::itkj::option_visible_to_unprivileged(key)
++                                                });
+                                                 allow_err!(stream.send(&Data::Options(Some(options))).await);
+                                                 continue;
+                                             }
+@@ -880,9 +882,14 @@ impl Drop for CheckIfRestart {
+ /// computer that user owns the installation. On a managed device the signed-in user is not
+ /// meant to change the module or read its secrets: merely opening the installed program used to
+ /// copy the service's whole configuration, with the device's private key, the session password's
+-/// verifier, and the report address with its credential, into the user's own profile. Such a
+-/// process may still read options (without the report address) and the state the connection
+-/// window shows, and choose the microphone for a voice call.
++/// verifier, and the report address with its credential, into the user's own profile.
++///
++/// Such a process gets only what the connection window (which runs as that user) asks for: its
++/// status loop (online state, options without secrets, the ID, the connection count, and two
++/// permission states), whether to hide itself, the time of the last local input, and the
++/// microphone for a voice call. Everything else is refused, so a request upstream adds later is
++/// refused too until someone decides otherwise. The tray, also started as the user, is hidden in
++/// this build and asks nothing.
+ #[cfg(windows)]
+ enum UnprivilegedRequest {
+     Allowed,
+@@ -893,26 +900,20 @@ enum UnprivilegedRequest {
+ #[cfg(windows)]
+ fn host_request_for_unprivileged_peer(data: &Data) -> UnprivilegedRequest {
+     match data {
+-        Data::Close
+-        | Data::ConfirmedKey(_)
+-        | Data::Socks(Some(_))
+-        | Data::Options(Some(_))
+-        | Data::SyncConfig(_)
+-        | Data::TrustedDeviceManagement(_)
+-        | Data::InstallOption(Some(_))
+-        | Data::HwCodecConfig(Some(_))
+-        | Data::WaylandScreencastRestoreToken(_) => UnprivilegedRequest::Refused,
+-        Data::Config((name, Some(_))) if name != "voice-call-input" => UnprivilegedRequest::Refused,
++        Data::OnlineStatus(_)
++        | Data::VideoConnCount(None)
++        | Data::ControlPermissionsRemoteModify(_)
++        | Data::FileTransferEnabledState(_)
++        | Data::MouseMoveTime(_)
++        | Data::ClickTime(_) => UnprivilegedRequest::Allowed,
+         Data::Config((name, None))
+-            if matches!(
+-                name.as_str(),
+-                "temporary-password" | "permanent-password-storage-and-salt" | "salt" | "unlock-pin"
+-            ) =>
++            if matches!(name.as_str(), "id" | "hide_cm" | "voice-call-input") =>
+         {
+-            UnprivilegedRequest::Refused
++            UnprivilegedRequest::Allowed
+         }
++        Data::Config((name, Some(_))) if name == "voice-call-input" => UnprivilegedRequest::Allowed,
+         Data::Options(None) => UnprivilegedRequest::OptionsWithoutSecrets,
+-        _ => UnprivilegedRequest::Allowed,
++        _ => UnprivilegedRequest::Refused,
+     }
+ }
+ 
+diff --git a/src/itkj.rs b/src/itkj.rs
+index ea547d98d..a0e62951e 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -445,6 +445,19 @@ pub fn viewer_answers_clipboard_request(
+         }
+ }
+ 
++/// Whether a host option may be shown to a process without SYSTEM or administrator rights (the
++/// connection window reads the options to decide what to show). Not the report address, which
++/// carries the device's report credential, nor anything that holds a secret now or could later:
++/// the two-factor secret, passwords, PINs, tokens.
++pub fn option_visible_to_unprivileged(key: &str) -> bool {
++    let key = key.to_ascii_lowercase();
++    !(key == "api-server"
++        || key == "2fa"
++        || ["password", "secret", "token", "pin", "credential"]
++            .iter()
++            .any(|word| key.contains(word)))
++}
++
+ /// Refusals shown to the technician. Each ends the attempt: `client::check_if_retry` never
+ /// retries them, because trying again cannot change the answer.
+ pub const ERR_LINK_WITHOUT_KEY: &str =
+@@ -1535,6 +1548,17 @@ mod tests {
+         assert!(!viewer_answers_clipboard_request(false, &offered, None));
+     }
+ 
++    #[test]
++    fn unprivileged_processes_see_no_secret_options() {
++        for key in ["api-server", "2fa", "API-Server", "preset-password", "unlock-pin", "proxy-password", "itkj-token-key", "my-secret", "access-token"] {
++            assert!(!option_visible_to_unprivileged(key), "{key}");
++        }
++        // What the connection window reads.
++        for key in ["approve-mode", "verification-method", "access-mode", "allow-remote-config-modification", "stop-service", "custom-rendezvous-server", "relay-server", "key"] {
++            assert!(option_visible_to_unprivileged(key), "{key}");
++        }
++    }
++
+     #[test]
+     fn ending_a_session_from_the_server_is_not_retried() {
+         assert!(CLOSED_BY_SERVER.to_lowercase().contains("manually"));

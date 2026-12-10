@@ -1,0 +1,22 @@
+{
+  "manifest": {
+    "v": 2,
+    "kind": "app",
+    "route": "managed_launch",
+    "identity": "temp_account",
+    "adapter_rev": 1,
+    "closure": "job",
+    "sha256": "5d41402abc4b2a76b9719d911017c5925d41402abc4b2a76b9719d911017c592",
+    "arguments": "/S",
+    "working_dir": "C:\\Users\\pat\\Downloads",
+    "item_id": null,
+    "params": null,
+    "evidence_class": null,
+    "path": null,
+    "program_name": null,
+    "prompt_kind": null,
+    "publisher": null
+  },
+  "canonical": "{\"adapter_rev\":1,\"arguments\":\"/S\",\"closure\":\"job\",\"evidence_class\":null,\"identity\":\"temp_account\",\"item_id\":null,\"kind\":\"app\",\"params\":null,\"path\":null,\"program_name\":null,\"prompt_kind\":null,\"publisher\":null,\"route\":\"managed_launch\",\"sha256\":\"5d41402abc4b2a76b9719d911017c5925d41402abc4b2a76b9719d911017c592\",\"v\":2,\"working_dir\":\"C:\\\\Users\\\\pat\\\\Downloads\"}",
+  "digest": "252e1f2bed43b069b662c99903419b3567fa91e9d0eba371710d5e8ef874a06a"
+}

@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 22:13:36 -0500
+Subject: [PATCH 53/54] Viewer: send the session token only over an encrypted
+ rendezvous connection
+
+Patch 0005 put the launch link's token into the punch hole and relay
+requests but kept the connection to the rendezvous server in clear
+text: open-source hbbs offers no key exchange, and asking for one made
+the viewer wait 18 seconds. Anyone on the path saw the token, and
+nothing showed that the answers came from the real server.
+
+The rendezvous server fork now offers the key exchange, signed with the
+server key the viewer already holds, as the first message on every
+TCP connection. When a session carries a token, the viewer now
+requires that exchange before it sends anything (`secure_tcp_required`,
+not `secure_tcp`, which goes on in clear text when the offer does not
+arrive, so an attacker on the path could simply drop it), for the punch
+hole request and the relay request alike. Without it the attempt ends,
+final, with "The rendezvous server did not set up an encrypted
+connection".
+
+This needs the rendezvous server with the key exchange. Deploy that
+before (or with) a viewer built from this commit: against an older
+server, sessions from launch links fail.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/client.rs | 16 ++++++++++++++++
+ src/itkj.rs   |  3 +++
+ 2 files changed, 19 insertions(+)
+
+diff --git a/src/client.rs b/src/client.rs
+index aaadee470..05862f492 100644
+--- a/src/client.rs
++++ b/src/client.rs
+@@ -906,6 +906,17 @@ impl Client {
+                 }
+             }
+         }
++        // ITKJ Remote: a session started from IT-Kajigger carries a token for the rendezvous
++        // server. It never goes out in clear text: the server's key exchange, signed with the
++        // server key, must encrypt this socket first, or the attempt ends. A plain `secure_tcp`
++        // would go on unencrypted when the offer does not arrive, which anyone on the path can
++        // arrange by dropping it.
++        if !exchanged && !crate::itkj::rendezvous_token(&peer).is_empty() {
++            secure_tcp_required(&mut socket, &key)
++                .await
++                .map_err(|e| anyhow!("{} ({})", crate::itkj::ERR_RENDEZVOUS_NOT_ENCRYPTED, e))?;
++            exchanged = true;
++        }
+         if !exchanged && legacy_secure {
+             secure_tcp(&mut socket, &key)
+                 .await
+@@ -1840,6 +1851,11 @@ impl Client {
+ 
+             if !key.is_empty() && (!token.is_empty() || !switch_code.is_empty()) {
+                 secure_tcp(&mut socket, key).await?;
++            } else if !crate::itkj::rendezvous_token(peer).is_empty() {
++                // ITKJ Remote: as for the punch hole request, the token goes out encrypted only.
++                secure_tcp_required(&mut socket, key)
++                    .await
++                    .map_err(|e| anyhow!("{} ({})", crate::itkj::ERR_RENDEZVOUS_NOT_ENCRYPTED, e))?;
+             }
+ 
+             ipv4 = socket.local_addr().is_ipv4();
+diff --git a/src/itkj.rs b/src/itkj.rs
+index 65e377559..20c9faefe 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -436,6 +436,8 @@ pub const ERR_DIRECT_PEER: &str =
+     "This link names a computer address instead of a device ID. ITKJ Remote Viewer only connects to devices through your IT-Kajigger server. Start the session from IT-Kajigger.";
+ pub const ERR_BAD_PEER_ID: &str =
+     "This link does not name a valid ITKJ Remote device ID. Start the session from IT-Kajigger.";
++pub const ERR_RENDEZVOUS_NOT_ENCRYPTED: &str =
++    "The rendezvous server did not set up an encrypted connection, so the session was not started. Its ITKJ Remote server may need an update.";
+ pub const ERR_BAD_SERVER: &str =
+     "This link does not name a valid rendezvous server. Start the session from IT-Kajigger.";
+ pub const ERR_SERVER_NOT_CONFIRMED: &str =
+@@ -733,6 +735,7 @@ pub fn is_final_error(text: &str) -> bool {
+         ERR_OTHER_SERVER,
+         ERR_BAD_SERVER,
+         ERR_SERVER_NOT_CONFIRMED,
++        ERR_RENDEZVOUS_NOT_ENCRYPTED,
+     ]
+     .iter()
+     .any(|message| text.contains(message))

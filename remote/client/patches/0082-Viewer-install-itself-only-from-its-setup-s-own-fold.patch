@@ -1,0 +1,115 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 13:05:46 -0500
+Subject: [PATCH 82/99] Viewer: install itself only from its setup's own folder
+
+Patch 0077 has the viewer install itself whenever it starts without a
+link from anywhere but its install folder. The install copies the whole
+folder the program runs from into Program Files, for every user of the
+computer. Started from the setup file, that is the folder the setup
+unpacks into (%LOCALAPPDATA%\itkj-remote-viewer). Started as the program
+alone from anywhere else, such as a copy in Downloads, it would copy that
+folder with everything in it, and any library a web page had dropped
+there would then load into the installed viewer.
+
+The viewer now installs itself only when it runs from its setup's
+unpack folder (the folder the setup writes meta.toml into). Started
+anywhere else, it says that it installs only from its setup file and
+exits. Opening an installed viewer of the same or a newer version is
+unchanged, as are --noinstall and --silent-install. The host is not
+affected.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/itkj.rs             | 40 ++++++++++++++++++++++++++++++++++++++++
+ src/platform/windows.rs | 19 +++++++++++++++++++
+ 2 files changed, 59 insertions(+)
+
+diff --git a/src/itkj.rs b/src/itkj.rs
+index e68ed1051..0cb9db1a7 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -254,6 +254,26 @@ fn compare_versions(a: &str, b: &str) -> Option<std::cmp::Ordering> {
+     Some(pre_a.len().cmp(&pre_b.len()))
+ }
+ 
++/// Whether `exe_dir`, the folder of the running viewer, is the folder its setup file unpacks
++/// into: `<local app data>\<program name in lower case>` (`libs/portable`). The install copies
++/// the whole folder the program runs from into Program Files, for every user of the computer,
++/// so the viewer installs itself only from there. Started from anywhere else (the program alone,
++/// copied into Downloads, say), it would copy that folder, with whatever else is in it, and
++/// any library planted there would then load into every installed viewer.
++pub fn is_setup_unpack_folder(exe_dir: &std::path::Path, local_app_data: &std::path::Path) -> bool {
++    let expected = local_app_data.join(app_name().to_lowercase());
++    let normalize = |p: &std::path::Path| {
++        p.to_string_lossy()
++            .trim_end_matches(['\\', '/'])
++            .replace('/', "\\")
++            .to_lowercase()
++    };
++    !local_app_data.as_os_str().is_empty() && normalize(exe_dir) == normalize(&expected)
++}
++
++/// Shown when the viewer is started, not installed, from anywhere but its setup's folder.
++pub const SETUP_ONLY_FROM_SETUP_FILE: &str = "ITKJ Remote Viewer installs itself only from its setup file.\n\nDownload the viewer from IT-Kajigger and start the file you downloaded.";
++
+ /// Shown when the technician declines the administrator prompt of the viewer's setup.
+ pub const SETUP_NOT_APPROVED: &str = "ITKJ Remote Viewer was not installed, because installing it needs an administrator's approval.\n\nStart the setup again to install it.";
+ 
+@@ -2000,6 +2020,26 @@ mod tests {
+         assert!(CLOSED_BY_SERVER.to_lowercase().contains("manually"));
+     }
+ 
++    #[test]
++    fn the_viewer_installs_only_from_its_setup_folder() {
++        use std::path::Path;
++        let lad = Path::new(r"C:\Users\tech\AppData\Local");
++        let own = lad.join(app_name().to_lowercase());
++        assert!(is_setup_unpack_folder(&own, lad));
++        let upper = format!(r"C:\USERS\TECH\APPDATA\LOCAL\{}\", app_name().to_uppercase());
++        assert!(is_setup_unpack_folder(Path::new(&upper), lad));
++        for other in [
++            r"C:\Users\tech\Downloads",
++            r"C:\Users\tech\AppData\Local",
++            r"C:\Users\tech\AppData\Local\rustdesk",
++            r"C:\Users\tech\AppData\Local\Temp",
++        ] {
++            assert!(!is_setup_unpack_folder(Path::new(other), lad), "{other}");
++        }
++        assert!(!is_setup_unpack_folder(&own.join("sub"), lad));
++        assert!(!is_setup_unpack_folder(Path::new(&app_name().to_lowercase()), Path::new("")));
++    }
++
+     #[test]
+     fn a_refused_setting_is_logged_by_a_cleaned_key() {
+         assert_eq!(loggable_key("temporary-password"), "temporary-password");
+diff --git a/src/platform/windows.rs b/src/platform/windows.rs
+index e868b962d..61687cc70 100644
+--- a/src/platform/windows.rs
++++ b/src/platform/windows.rs
+@@ -4245,6 +4245,25 @@ pub fn run_viewer_setup() {
+             start_viewer_through_shell(&exe, false);
+         }
+         crate::itkj::ViewerSetup::Install => {
++            // The install copies the folder this program runs from; see
++            // `itkj::is_setup_unpack_folder`.
++            let exe_dir = std::env::current_exe()
++                .ok()
++                .and_then(|exe| exe.parent().map(Path::to_path_buf))
++                .unwrap_or_default();
++            let local_app_data =
++                installer_shell::get_known_folder(&::windows::Win32::UI::Shell::FOLDERID_LocalAppData)
++                    .unwrap_or_default();
++            if !crate::itkj::is_setup_unpack_folder(&exe_dir, &local_app_data)
++                || !exe_dir.join("meta.toml").is_file()
++            {
++                log::warn!(
++                    "Not installing the viewer from {}: not its setup's folder",
++                    exe_dir.display()
++                );
++                setup_notice(crate::itkj::SETUP_ONLY_FROM_SETUP_FILE);
++                return;
++            }
+             log::info!("Installing the viewer {own_version} (installed: {installed_version:?})");
+             let options = get_silent_install_options(Some(false));
+             if let Err(err) = install_me(options, String::new(), false, false) {

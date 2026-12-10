@@ -1,0 +1,83 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 21:52:38 -0500
+Subject: [PATCH 41/54] Host: refuse sessions that are not encrypted end to end
+
+The device skipped the key exchange when a relay request said
+`secure: false`, and continued in clear text when the peer answered its
+signed identity with an empty key or with another message. Patch 0015
+keeps the viewer from ever accepting such a session, so no genuine
+session was affected, but whoever chose those values (the relay
+request travels unauthenticated over the rendezvous server's UDP
+channel) got a session the device did not protect.
+
+On the host the exchange is now always offered, and a session without
+a negotiated key (or a device without a usable key pair) is refused.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/itkj.rs   |  8 ++++++++
+ src/server.rs | 12 ++++++++++++
+ 2 files changed, 20 insertions(+)
+
+diff --git a/src/itkj.rs b/src/itkj.rs
+index e5262a593..44826f299 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -519,6 +519,14 @@ pub fn click_needs_password(click_mode: bool, _password_set: bool) -> bool {
+     is_host() && click_mode
+ }
+ 
++/// Whether every incoming session must be encrypted end to end with a key negotiated against
++/// this device's signed identity. Upstream continues without one when the relay request says
++/// `secure: false` or the peer answers the identity with an empty key or another message. The
++/// viewer always negotiates one (patch 0015), so on the host anything else is refused.
++pub fn requires_encrypted_sessions() -> bool {
++    is_host()
++}
++
+ /// Whether this side takes part in switching sides (the controlled side starts a connection back
+ /// to the controller, which then controls it). The host never does: on request from the viewer it
+ /// would start this program, as SYSTEM from the server process, with a full window on the
+diff --git a/src/server.rs b/src/server.rs
+index a88e33a51..5d00cad49 100644
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -262,6 +262,10 @@ pub async fn create_tcp_connection(
+ /// Our signed identity goes out and, when `secure`, the controller's reply keys `stream`.
+ /// Separate so it can be raced against the connection's eviction.
+ async fn identity_handshake(stream: &mut Stream, secure: bool) -> ResultType<()> {
++    // ITKJ Remote: the host always offers the key exchange and never continues without one
++    // (see `itkj::requires_encrypted_sessions`).
++    let required = crate::itkj::requires_encrypted_sessions();
++    let secure = secure || required;
+     let (sk, pk) = Config::get_key_pair();
+     if secure && pk.len() == sign::PUBLICKEYBYTES && sk.len() == sign::SECRETKEYBYTES {
+         let mut sk_ = [0u8; sign::SECRETKEYBYTES];
+@@ -334,11 +338,17 @@ async fn identity_handshake(stream: &mut Stream, secure: bool) -> ResultType<()>
+                         } else if pk.asymmetric_value.is_empty() {
+                             Config::set_key_confirmed(false);
+                             log::info!("Force to update pk");
++                            if required {
++                                bail!("Handshake failed: the peer did not set up an encrypted session");
++                            }
+                         } else {
+                             bail!("Handshake failed: invalid public sign key length from peer");
+                         }
+                     } else {
+                         log::error!("Handshake failed: invalid message type");
++                        if required {
++                            bail!("Handshake failed: the peer did not set up an encrypted session");
++                        }
+                     }
+                 } else {
+                     bail!("Handshake failed: invalid message format");
+@@ -348,6 +358,8 @@ async fn identity_handshake(stream: &mut Stream, secure: bool) -> ResultType<()>
+                 bail!("Failed to receive public key");
+             }
+         }
++    } else if required {
++        bail!("Handshake failed: this device has no usable key pair");
+     }
+ 
+     Ok(())

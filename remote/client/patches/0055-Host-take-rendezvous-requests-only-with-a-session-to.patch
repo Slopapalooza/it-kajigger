@@ -1,0 +1,652 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 23:09:44 -0500
+Subject: [PATCH 55/76] Host: take rendezvous requests only with a session
+ token it verifies
+
+The rendezvous server checks the IT-Kajigger session token before it
+sends this device a punch hole, local address, or relay request, but
+the device takes those messages from its rendezvous socket without
+knowing who sent them (UDP, any source). Anyone who could send the
+module a datagram (its local network, or a program on the device)
+chose the address it connects to, the permissions, the session
+reference its reports carry, and the name its window shows, without a
+token. Patches 0034, 0035, and 0041 limited what that gets them; the
+session password was left as the only gate.
+
+The rendezvous server now passes the token it verified, unchanged, in
+field 1001 of each of those messages (read here as an unknown field, so
+the shared protocol definitions stay upstream's). When the agent has
+written the token key IT-Kajigger signs with (`--option itkj-token-key
+<base64>`, as `GET /remote/v1/token-key` serves it), the module takes
+such a request only when that token verifies under the key, names this
+device's ID, and has not expired (60 seconds of clock skew); the
+permissions, the session reference, and the technician's name then
+come from the token, by the rendezvous server's rules, and the server's
+own fields are replaced. Anything else is dropped before any punch,
+listen, relay, connection, window, or report. A key option that is set
+but not a key refuses every request; `--option` refuses such a value.
+
+Without the option the module behaves as before, so an older agent
+keeps working. The rendezvous server that sends field 1001 must be in
+place before the agent writes the key: with a key and an older server,
+every session is refused.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/core_main.rs           |   4 +
+ src/itkj.rs                | 524 +++++++++++++++++++++++++++++++++++++
+ src/rendezvous_mediator.rs |  31 ++-
+ 3 files changed, 556 insertions(+), 3 deletions(-)
+
+diff --git a/src/core_main.rs b/src/core_main.rs
+index a881980b2..e6f0d6699 100644
+--- a/src/core_main.rs
++++ b/src/core_main.rs
+@@ -595,6 +595,10 @@ pub fn core_main() -> Option<CoreMainAction> {
+                     let options = crate::ipc::get_options();
+                     println!("{}", options.get(&args[1]).unwrap_or(&"".to_owned()));
+                 } else if args.len() == 3 {
++                    if let Err(err) = crate::itkj::check_option_value(&args[1], &args[2]) {
++                        println!("{err}");
++                        return None;
++                    }
+                     #[cfg(all(target_os = "linux", feature = "drm"))]
+                     let drm_capture_was_on = crate::platform::linux::drm_capture_enabled();
+                     crate::ipc::set_option(&args[1], &args[2]);
+diff --git a/src/itkj.rs b/src/itkj.rs
+index 325df3249..ab6e88cfd 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -723,6 +723,336 @@ pub fn clean_controller_name(name: &str) -> String {
+         .to_owned()
+ }
+ 
++/// Host option the RMM agent writes: the public key IT-Kajigger signs session tokens with, as
++/// `GET /remote/v1/token-key` serves it (base64 of the 32-byte Ed25519 key). With it set, the
++/// module takes a punch hole, local address, or relay request only with a token that verifies
++/// under it (see `accept_rendezvous_request`). Without it, the module trusts the rendezvous
++/// server as before.
++pub const OPTION_TOKEN_KEY: &str = "itkj-token-key";
++/// Field of `PunchHole`, `FetchLocalAddr`, and `RequestRelay` in which the rendezvous server
++/// passes the device the session token it verified, unchanged. Read as an unknown field by
++/// number, so the shared protocol definitions stay upstream's.
++pub const FIELD_SESSION_TOKEN: u32 = 1001;
++/// A token is taken this many seconds past its `exp`: device clocks drift more than the
++/// rendezvous server's (which allows 30).
++const TOKEN_CLOCK_SKEW_SECS: i64 = 60;
++/// The longest token the rendezvous server accepts.
++const MAX_TOKEN_LEN: usize = 2048;
++
++/// The token key from the option's text: standard or URL-safe base64, with or without padding,
++/// of exactly 32 bytes. None for anything else.
++pub fn parse_token_key(value: &str) -> Option<[u8; 32]> {
++    use hbb_common::base64::{
++        engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD},
++        Engine as _,
++    };
++    let value = value.trim().trim_end_matches('=');
++    if value.is_empty() {
++        return None;
++    }
++    let bytes = if value.contains(['-', '_']) {
++        URL_SAFE_NO_PAD.decode(value)
++    } else {
++        STANDARD_NO_PAD.decode(value)
++    };
++    bytes.ok()?.try_into().ok()
++}
++
++/// Checks a value `--option` is about to store. The token key must be a key or empty (which
++/// turns the check off); anything else is refused and the stored value stays.
++pub fn check_option_value(key: &str, value: &str) -> Result<(), &'static str> {
++    if key == OPTION_TOKEN_KEY && !value.trim().is_empty() && parse_token_key(value).is_none() {
++        return Err("Not a token key: expected the base64 text of a 32-byte Ed25519 public key.");
++    }
++    Ok(())
++}
++
++/// Why the host dropped a rendezvous request. Logged, never shown or sent anywhere.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum TokenRefusal {
++    NoToken,
++    Malformed,
++    BadSignature,
++    UnsupportedVersion,
++    Expired,
++    WrongId,
++    BadKeyOption,
++}
++
++impl TokenRefusal {
++    pub fn reason(&self) -> &'static str {
++        match self {
++            TokenRefusal::NoToken => "it carries no session token",
++            TokenRefusal::Malformed => "its session token is malformed",
++            TokenRefusal::BadSignature => "its session token does not verify under the token key",
++            TokenRefusal::UnsupportedVersion => "its session token has an unsupported version",
++            TokenRefusal::Expired => "its session token has expired",
++            TokenRefusal::WrongId => "its session token was issued for another device",
++            TokenRefusal::BadKeyOption => "the token key option is not a valid key",
++        }
++    }
++}
++
++#[derive(serde_derive::Deserialize)]
++struct TokenPayload {
++    v: i64,
++    sid: String,
++    id: String,
++    exp: i64,
++    perm: Option<TokenPerm>,
++    name: Option<String>,
++}
++
++#[derive(Default, serde_derive::Deserialize)]
++struct TokenPerm {
++    keyboard: Option<bool>,
++    clipboard: Option<bool>,
++    file_transfer: Option<bool>,
++    audio: Option<bool>,
++    terminal: Option<bool>,
++    tunnel: Option<bool>,
++    camera: Option<bool>,
++    remote_printer: Option<bool>,
++    restart: Option<bool>,
++    recording: Option<bool>,
++    block_input: Option<bool>,
++    privacy_mode: Option<bool>,
++    remote_modify: Option<bool>,
++}
++
++impl TokenPerm {
++    /// The `ControlPermissions` bitmap, by the rendezvous server's rules (`Perm::bitmap` in the
++    /// server fork): two bits per permission at bit `index * 2`, 1 = disable, 2 = enable, 0 = not
++    /// set (the device's own option applies). Keyboard, clipboard, file transfer, and audio are
++    /// left unset when the token does not name them; everything else is disabled unless the
++    /// token enables it.
++    fn bitmap(&self) -> u64 {
++        use hbb_common::{protobuf::Enum, rendezvous_proto::control_permissions::Permission};
++        let as_given = [
++            (Permission::keyboard, self.keyboard),
++            (Permission::clipboard, self.clipboard),
++            (Permission::file, self.file_transfer),
++            (Permission::audio, self.audio),
++        ];
++        let off_unless_given = [
++            (Permission::terminal, self.terminal),
++            (Permission::tunnel, self.tunnel),
++            (Permission::camera, self.camera),
++            (Permission::remote_printer, self.remote_printer),
++            (Permission::restart, self.restart),
++            (Permission::recording, self.recording),
++            (Permission::block_input, self.block_input),
++            (Permission::privacy_mode, self.privacy_mode),
++            (Permission::remote_modify, self.remote_modify),
++        ]
++        .map(|(permission, allowed)| (permission, Some(allowed.unwrap_or(false))));
++        as_given
++            .into_iter()
++            .chain(off_unless_given)
++            .fold(0, |bits, (permission, allowed)| match allowed {
++                Some(allowed) => bits | (if allowed { 2 } else { 1 }) << (permission.value() * 2),
++                None => bits,
++            })
++    }
++}
++
++/// What a verified token says about the session.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct TokenSession {
++    pub sid: String,
++    pub name: String,
++    pub permissions: u64,
++}
++
++impl TokenSession {
++    /// `ControlledContext.conn_audit_ref` as the rest of the module reads it (`split_audit_ref`).
++    pub fn conn_audit_ref(&self) -> String {
++        if self.name.is_empty() {
++            self.sid.clone()
++        } else {
++            format!("{}{AUDIT_REF_NAME_SEPARATOR}{}", self.sid, self.name)
++        }
++    }
++}
++
++fn decode_base64url(s: &str) -> Option<Vec<u8>> {
++    use hbb_common::base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
++    if s.is_empty() || s.contains('=') {
++        return None;
++    }
++    URL_SAFE_NO_PAD.decode(s).ok()
++}
++
++/// A device ID as digits, with the spaces it may be written with removed. None when anything
++/// else is in it.
++fn id_digits(id: &str) -> Option<String> {
++    let digits: String = id.chars().filter(|c| !c.is_whitespace()).collect();
++    (!digits.is_empty() && digits.len() <= 32 && digits.bytes().all(|b| b.is_ascii_digit()))
++        .then_some(digits)
++}
++
++/// Checks a session token as the rendezvous server does (`verify_token` in the server fork):
++/// the Ed25519 signature over the first part before anything in the payload is read, then the
++/// version, the expiry (with `TOKEN_CLOCK_SKEW_SECS`), the session reference, and that the token
++/// names `own_id`.
++pub fn verify_session_token(
++    token: &str,
++    own_id: &str,
++    key: &[u8; 32],
++    now: i64,
++) -> Result<TokenSession, TokenRefusal> {
++    use hbb_common::sodiumoxide::crypto::sign;
++    let token = token.trim();
++    if token.is_empty() {
++        return Err(TokenRefusal::NoToken);
++    }
++    if token.len() > MAX_TOKEN_LEN {
++        return Err(TokenRefusal::Malformed);
++    }
++    let (signed_part, signature_part) = token.split_once('.').ok_or(TokenRefusal::Malformed)?;
++    if signature_part.contains('.') {
++        return Err(TokenRefusal::Malformed);
++    }
++    let signature = decode_base64url(signature_part).ok_or(TokenRefusal::Malformed)?;
++    if signature.len() != sign::SIGNATUREBYTES {
++        return Err(TokenRefusal::Malformed);
++    }
++    let payload = decode_base64url(signed_part).ok_or(TokenRefusal::Malformed)?;
++    // libsodium's combined form: signature, then the signed bytes.
++    let mut signed_message = signature;
++    signed_message.extend_from_slice(signed_part.as_bytes());
++    if sign::verify(&signed_message, &sign::PublicKey(*key)).is_err() {
++        return Err(TokenRefusal::BadSignature);
++    }
++    let payload: TokenPayload =
++        serde_json::from_slice(&payload).map_err(|_| TokenRefusal::Malformed)?;
++    if payload.v != 1 {
++        return Err(TokenRefusal::UnsupportedVersion);
++    }
++    if now > payload.exp.saturating_add(TOKEN_CLOCK_SKEW_SECS) {
++        return Err(TokenRefusal::Expired);
++    }
++    // The module reports the connection under the reference, and splits it from the name at
++    // the first separator.
++    if payload.sid.trim().is_empty() || payload.sid.contains(AUDIT_REF_NAME_SEPARATOR) {
++        return Err(TokenRefusal::Malformed);
++    }
++    match (id_digits(&payload.id), id_digits(own_id)) {
++        (Some(granted), Some(own)) if granted == own => Ok(TokenSession {
++            sid: payload.sid,
++            name: payload.name.as_deref().map(clean_controller_name).unwrap_or_default(),
++            permissions: payload.perm.unwrap_or_default().bitmap(),
++        }),
++        _ => Err(TokenRefusal::WrongId),
++    }
++}
++
++/// The text of a string field read as an unknown field: None when absent, an error when it
++/// appears more than once, is not length-delimited, or is not UTF-8.
++fn unknown_string_field(
++    fields: &hbb_common::protobuf::SpecialFields,
++    number: u32,
++) -> Result<Option<String>, ()> {
++    use hbb_common::protobuf::UnknownValueRef;
++    let mut found = None;
++    for (n, value) in fields.unknown_fields().iter() {
++        if n != number {
++            continue;
++        }
++        let UnknownValueRef::LengthDelimited(bytes) = value else {
++            return Err(());
++        };
++        if found.is_some() {
++            return Err(());
++        }
++        found = Some(String::from_utf8(bytes.to_vec()).map_err(|_| ())?);
++    }
++    Ok(found)
++}
++
++/// What the host does with a punch hole, local address, or relay request: Ok(None) to handle it
++/// as upstream does (no token key is set), Ok(Some) with what the verified token says, or the
++/// reason to drop it. `key_option` is the text of `OPTION_TOKEN_KEY`; a value that is set but not
++/// a key refuses everything, as the agent meant the check to be on.
++pub fn decide_rendezvous_request(
++    key_option: &str,
++    token: Result<Option<String>, ()>,
++    own_id: &str,
++    now: i64,
++) -> Result<Option<TokenSession>, TokenRefusal> {
++    if key_option.trim().is_empty() {
++        return Ok(None);
++    }
++    let key = parse_token_key(key_option).ok_or(TokenRefusal::BadKeyOption)?;
++    let token = token
++        .map_err(|_| TokenRefusal::Malformed)?
++        .ok_or(TokenRefusal::NoToken)?;
++    verify_session_token(&token, own_id, &key, now).map(Some)
++}
++
++fn unix_now() -> i64 {
++    std::time::SystemTime::now()
++        .duration_since(std::time::UNIX_EPOCH)
++        .map(|d| d.as_secs() as i64)
++        .unwrap_or(0)
++}
++
++/// The device checks the session token itself. The rendezvous server checks the token before it
++/// sends this device a punch hole, local address, or relay request, but those arrive over an
++/// unauthenticated channel (UDP from any source), so anyone who can send the module a datagram
++/// could choose the address it connects to, the permissions, the session reference its reports
++/// carry, and the name its window shows. When the agent has written the token key, a request
++/// counts only with the token the rendezvous server passes along, verified here; the
++/// permissions, reference, and name are then taken from that token and the server's own fields
++/// are replaced. Anything else is dropped before any connection, window, or report. Returns
++/// false when the request must be dropped.
++pub fn accept_rendezvous_request(
++    kind: &str,
++    fields: &hbb_common::protobuf::SpecialFields,
++    control_permissions: &mut hbb_common::protobuf::MessageField<
++        hbb_common::rendezvous_proto::ControlPermissions,
++    >,
++    controlled_context: &mut hbb_common::protobuf::MessageField<
++        hbb_common::rendezvous_proto::ControlledContext,
++    >,
++) -> bool {
++    use hbb_common::{
++        protobuf::MessageField,
++        rendezvous_proto::{ControlPermissions, ControlledContext},
++    };
++    if !is_host() {
++        return true;
++    }
++    match decide_rendezvous_request(
++        &Config::get_option(OPTION_TOKEN_KEY),
++        unknown_string_field(fields, FIELD_SESSION_TOKEN),
++        &Config::get_id(),
++        unix_now(),
++    ) {
++        Ok(None) => true,
++        Ok(Some(session)) => {
++            *control_permissions = MessageField::some(ControlPermissions {
++                permissions: session.permissions,
++                ..Default::default()
++            });
++            *controlled_context = MessageField::some(ControlledContext {
++                conn_audit_ref: session.conn_audit_ref(),
++                ..Default::default()
++            });
++            true
++        }
++        Err(refusal) => {
++            hbb_common::throttled_log!(
++                std::time::Duration::from_secs(60),
++                warn,
++                "Dropped a {kind} request: {}",
++                refusal.reason()
++            );
++            false
++        }
++    }
++}
++
+ /// Shown in the viewer when a technician or the server ends the session from IT-Kajigger. The
+ /// word "manually" matters: `client::check_if_retry` does not reconnect after a text with it.
+ pub const CLOSED_BY_SERVER: &str = "The session was ended manually from IT-Kajigger.";
+@@ -867,6 +1197,200 @@ mod tests {
+         assert_eq!(read(&"x".repeat(5000)).map(|p| p.len()), Some(1024));
+     }
+ 
++    /// A token as IT-Kajigger's `signRemoteToken` mints it, made by Go's crypto/ed25519 with the
++    /// seed [7; 32]: sid "8f0c2a4e-1b7d-4c55-9e1a-3d2f6b7c8a90", id "123456789", exp
++    /// 1764979200, keyboard and clipboard allowed, the rest denied, name "Dana <Smith> & Co".
++    const GO_TOKEN: &str = "eyJ2IjoxLCJzaWQiOiI4ZjBjMmE0ZS0xYjdkLTRjNTUtOWUxYS0zZDJmNmI3YzhhOTAiLCJpZCI6IjEyMzQ1Njc4OSIsImV4cCI6MTc2NDk3OTIwMCwicGVybSI6eyJrZXlib2FyZCI6dHJ1ZSwiY2xpcGJvYXJkIjp0cnVlLCJmaWxlX3RyYW5zZmVyIjpmYWxzZSwiYXVkaW8iOmZhbHNlLCJ0ZXJtaW5hbCI6ZmFsc2UsInR1bm5lbCI6ZmFsc2UsImNhbWVyYSI6ZmFsc2UsInJlbW90ZV9wcmludGVyIjpmYWxzZSwicmVzdGFydCI6ZmFsc2UsInJlY29yZGluZyI6ZmFsc2UsImJsb2NrX2lucHV0IjpmYWxzZSwicHJpdmFjeV9tb2RlIjpmYWxzZSwicmVtb3RlX21vZGlmeSI6ZmFsc2V9LCJuYW1lIjoiRGFuYSA8U21pdGg-ICYgQ28ifQ._N4MQ4HOv7S83FSFnBLJUH909LcLQDyfnppSrCvcgWuvwoGgYLZLdC0zZFXubZSveiYK550ZHFKNsNQoSHMKDQ";
++    /// The public key of that seed as `GET /remote/v1/token-key` serves it.
++    const GO_KEY: &str = "6kpsY+KcUgq+9VB7Ey7F+ZVHdq6+vnuSQh7qaRRG0iw=";
++    const GO_EXP: i64 = 1764979200;
++
++    fn bit(permission: hbb_common::rendezvous_proto::control_permissions::Permission, v: u64) -> u64 {
++        use hbb_common::protobuf::Enum;
++        v << (permission.value() * 2)
++    }
++
++    /// The bitmap of a token that grants nothing outside keyboard, clipboard, file transfer,
++    /// and audio: every other permission disabled.
++    fn off_unless_given() -> u64 {
++        use hbb_common::rendezvous_proto::control_permissions::Permission::*;
++        [terminal, tunnel, camera, remote_printer, restart, recording, block_input, privacy_mode, remote_modify]
++            .into_iter()
++            .map(|p| bit(p, 1))
++            .sum()
++    }
++
++    fn signed_token(payload: &str, seed: u8) -> String {
++        use hbb_common::base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
++        use hbb_common::sodiumoxide::crypto::sign;
++        let (_, sk) = sign::keypair_from_seed(&sign::Seed([seed; 32]));
++        let first = URL_SAFE_NO_PAD.encode(payload);
++        let signature = sign::sign_detached(first.as_bytes(), &sk);
++        format!("{first}.{}", URL_SAFE_NO_PAD.encode(signature.to_bytes()))
++    }
++
++    fn key_of(seed: u8) -> [u8; 32] {
++        use hbb_common::sodiumoxide::crypto::sign;
++        sign::keypair_from_seed(&sign::Seed([seed; 32])).0 .0
++    }
++
++    #[test]
++    fn the_device_verifies_a_token_as_its_server_mints_it() {
++        use hbb_common::rendezvous_proto::control_permissions::Permission::*;
++        let key = parse_token_key(GO_KEY).expect("the served key parses");
++        assert_eq!(key, key_of(7));
++        let session = verify_session_token(GO_TOKEN, "123456789", &key, GO_EXP - 10).expect("valid");
++        assert_eq!(session.sid, "8f0c2a4e-1b7d-4c55-9e1a-3d2f6b7c8a90");
++        assert_eq!(session.name, "Dana <Smith> & Co");
++        assert_eq!(
++            session.permissions,
++            bit(keyboard, 2) | bit(clipboard, 2) | bit(file, 1) | bit(audio, 1) | off_unless_given()
++        );
++        assert_eq!(session.permissions, 22369638, "the rendezvous server's bitmap for this token");
++        assert_eq!(session.conn_audit_ref(), "8f0c2a4e-1b7d-4c55-9e1a-3d2f6b7c8a90|Dana <Smith> & Co");
++        assert_eq!(split_audit_ref(&session.conn_audit_ref()), (session.sid.as_str(), session.name.as_str()));
++        // The ID may be written with spaces, as the rendezvous server allows.
++        assert!(verify_session_token(GO_TOKEN, "123 456 789", &key, GO_EXP).is_ok());
++    }
++
++    #[test]
++    fn the_device_refuses_tokens_that_do_not_verify() {
++        let key = key_of(7);
++        let now = GO_EXP - 10;
++        let check = |token: &str| verify_session_token(token, "123456789", &key, now);
++        // Expiry, with 60 seconds of clock skew.
++        assert!(verify_session_token(GO_TOKEN, "123456789", &key, GO_EXP + 60).is_ok());
++        assert_eq!(verify_session_token(GO_TOKEN, "123456789", &key, GO_EXP + 61), Err(TokenRefusal::Expired));
++        // Another device, or an ID that is not digits.
++        for id in ["987654321", "1234567890", "12345678", "", "123456789a"] {
++            assert_eq!(verify_session_token(GO_TOKEN, id, &key, now), Err(TokenRefusal::WrongId), "{id}");
++        }
++        // Signed with another key; payload changed after signing.
++        assert_eq!(verify_session_token(GO_TOKEN, "123456789", &key_of(8), now), Err(TokenRefusal::BadSignature));
++        let (first, signature) = GO_TOKEN.split_once('.').unwrap();
++        let other = signed_token(r#"{"v":1,"sid":"s","id":"123456789","exp":1764979200,"perm":{"terminal":true}}"#, 7);
++        let (other_first, _) = other.split_once('.').unwrap();
++        assert_eq!(check(&format!("{other_first}.{signature}")), Err(TokenRefusal::BadSignature));
++        // Not a token.
++        assert_eq!(check(""), Err(TokenRefusal::NoToken));
++        assert_eq!(check("   "), Err(TokenRefusal::NoToken));
++        for token in [
++            first.to_owned(),
++            format!("{first}.{signature}.x"),
++            format!("{first}.{signature}="),
++            format!("{first}=.{signature}"),
++            format!("{first}.AAAA"),
++            format!("{first}.!!!"),
++            format!(".{signature}"),
++            format!("{}.{signature}", "A".repeat(2100)),
++        ] {
++            assert_eq!(check(&token), Err(TokenRefusal::Malformed), "{token}");
++        }
++        // Signed, but not a token this module takes.
++        let payload = |p: &str| check(&signed_token(p, 7));
++        assert_eq!(payload(r#"{"v":2,"sid":"s","id":"123456789","exp":1764979200}"#), Err(TokenRefusal::UnsupportedVersion));
++        for p in [
++            r#"{"v":1,"sid":"","id":"123456789","exp":1764979200}"#,
++            r#"{"v":1,"sid":"  ","id":"123456789","exp":1764979200}"#,
++            r#"{"v":1,"sid":"a|b","id":"123456789","exp":1764979200}"#,
++            r#"{"v":1,"id":"123456789","exp":1764979200}"#,
++            r#"{"v":1,"sid":"s","id":"123456789"}"#,
++            r#"{"v":1,"sid":"s","id":"123456789","exp":1764979200,"perm":{"terminal":"yes"}}"#,
++            r#"{"v":1,"sid":"s","sid":"t","id":"123456789","exp":1764979200}"#,
++            r#"[1]"#,
++            "not json",
++        ] {
++            assert_eq!(payload(p), Err(TokenRefusal::Malformed), "{p}");
++        }
++    }
++
++    #[test]
++    fn the_token_decides_the_permissions_and_the_name() {
++        use hbb_common::rendezvous_proto::control_permissions::Permission::*;
++        let key = key_of(7);
++        let session = |p: &str| verify_session_token(&signed_token(p, 7), "123456789", &key, 0).unwrap();
++        // No perm: keyboard, clipboard, file transfer, and audio are left to the device, the
++        // rest is off.
++        assert_eq!(session(r#"{"v":1,"sid":"s","id":"123456789","exp":10}"#).permissions, off_unless_given());
++        // What a token enables it enables; unknown permissions are ignored.
++        let s = session(r#"{"v":1,"sid":"s","id":"123456789","exp":10,"perm":{"terminal":true,"file_transfer":false,"teleport":true}}"#);
++        assert_eq!(s.permissions, (off_unless_given() & !bit(terminal, 3)) | bit(terminal, 2) | bit(file, 1));
++        // The name as the module shows it: no layout characters, at most 64 characters.
++        let s = session(r#"{"v":1,"sid":"s","id":"123456789","exp":10,"name":"Dana\u202Eevil\u2028 Smith"}"#);
++        assert_eq!((s.name.as_str(), s.conn_audit_ref().as_str()), ("Danaevil Smith", "s|Danaevil Smith"));
++        let s = session(r#"{"v":1,"sid":"s","id":"123456789","exp":10,"name":" \u200B "}"#);
++        assert_eq!(s.conn_audit_ref(), "s");
++    }
++
++    #[test]
++    fn the_token_key_option() {
++        let key = key_of(7);
++        let standard = "6kpsY+KcUgq+9VB7Ey7F+ZVHdq6+vnuSQh7qaRRG0iw=";
++        for spelling in [standard, standard.trim_end_matches('='), "6kpsY-KcUgq-9VB7Ey7F-ZVHdq6-vnuSQh7qaRRG0iw", " 6kpsY+KcUgq+9VB7Ey7F+ZVHdq6+vnuSQh7qaRRG0iw=\n"] {
++            assert_eq!(parse_token_key(spelling), Some(key), "{spelling}");
++        }
++        for bad in ["", "=", "6kpsY+KcUgq+9VB7Ey7F+ZVHdq6+vnuSQh7qaRRG0", "6kpsY+KcUgq-9VB7Ey7F+ZVHdq6+vnuSQh7qaRRG0iw", "AAAA", "not base64 at all!"] {
++            assert_eq!(parse_token_key(bad), None, "{bad}");
++        }
++        assert_eq!(check_option_value(OPTION_TOKEN_KEY, standard), Ok(()));
++        assert_eq!(check_option_value(OPTION_TOKEN_KEY, ""), Ok(()), "empty turns the check off");
++        assert!(check_option_value(OPTION_TOKEN_KEY, "AAAA").is_err());
++        assert_eq!(check_option_value("approve-mode", "AAAA"), Ok(()));
++    }
++
++    #[test]
++    fn rendezvous_requests_need_a_token_once_the_key_is_set() {
++        let token = |t: &str| Ok(Some(t.to_owned()));
++        // No key: as before, whatever the request carries.
++        assert_eq!(decide_rendezvous_request("", Ok(None), "123456789", 0), Ok(None));
++        assert_eq!(decide_rendezvous_request(" ", token("junk"), "123456789", 0), Ok(None));
++        // A key: a valid token, and nothing else.
++        let session = decide_rendezvous_request(GO_KEY, token(GO_TOKEN), "123456789", GO_EXP).unwrap().unwrap();
++        assert_eq!(session.sid, "8f0c2a4e-1b7d-4c55-9e1a-3d2f6b7c8a90");
++        assert_eq!(decide_rendezvous_request(GO_KEY, Ok(None), "123456789", GO_EXP), Err(TokenRefusal::NoToken));
++        assert_eq!(decide_rendezvous_request(GO_KEY, Err(()), "123456789", GO_EXP), Err(TokenRefusal::Malformed));
++        assert_eq!(decide_rendezvous_request(GO_KEY, token(GO_TOKEN), "987654321", GO_EXP), Err(TokenRefusal::WrongId));
++        // A key option that is set but not a key refuses everything.
++        assert_eq!(decide_rendezvous_request("AAAA", token(GO_TOKEN), "123456789", GO_EXP), Err(TokenRefusal::BadKeyOption));
++    }
++
++    #[test]
++    fn the_token_field_is_read_from_the_message_as_it_arrives() {
++        use hbb_common::{
++            protobuf::Message as _,
++            rendezvous_proto::{PunchHole, RendezvousMessage},
++        };
++        let wire = |ph: PunchHole| {
++            let mut msg = RendezvousMessage::new();
++            msg.set_punch_hole(ph);
++            let bytes = msg.write_to_bytes().unwrap();
++            match RendezvousMessage::parse_from_bytes(&bytes).unwrap().union {
++                Some(hbb_common::rendezvous_proto::rendezvous_message::Union::PunchHole(ph)) => ph,
++                _ => panic!("not a punch hole"),
++            }
++        };
++        let mut ph = PunchHole::new();
++        assert_eq!(unknown_string_field(&wire(ph.clone()).special_fields, FIELD_SESSION_TOKEN), Ok(None));
++        ph.special_fields
++            .mut_unknown_fields()
++            .add_length_delimited(FIELD_SESSION_TOKEN, GO_TOKEN.as_bytes().to_vec());
++        let received = wire(ph.clone());
++        assert_eq!(unknown_string_field(&received.special_fields, FIELD_SESSION_TOKEN), Ok(Some(GO_TOKEN.to_owned())));
++        // Twice, or not a string: refused rather than guessed.
++        ph.special_fields
++            .mut_unknown_fields()
++            .add_length_delimited(FIELD_SESSION_TOKEN, b"other".to_vec());
++        assert_eq!(unknown_string_field(&wire(ph).special_fields, FIELD_SESSION_TOKEN), Err(()));
++        let mut ph = PunchHole::new();
++        ph.special_fields.mut_unknown_fields().add_varint(FIELD_SESSION_TOKEN, 5);
++        assert_eq!(unknown_string_field(&wire(ph).special_fields, FIELD_SESSION_TOKEN), Err(()));
++        let mut ph = PunchHole::new();
++        ph.special_fields
++            .mut_unknown_fields()
++            .add_length_delimited(FIELD_SESSION_TOKEN, vec![0xff, 0xfe]);
++        assert_eq!(unknown_string_field(&wire(ph).special_fields, FIELD_SESSION_TOKEN), Err(()));
++    }
++
+     #[test]
+     fn ending_a_session_from_the_server_is_not_retried() {
+         assert!(CLOSED_BY_SERVER.to_lowercase().contains("manually"));
+diff --git a/src/rendezvous_mediator.rs b/src/rendezvous_mediator.rs
+index c9663088c..4ecf69945 100644
+--- a/src/rendezvous_mediator.rs
++++ b/src/rendezvous_mediator.rs
+@@ -581,21 +581,46 @@ impl RendezvousMediator {
+                     log::info!("keep_alive: {}ms", self.keep_alive);
+                 }
+             }
+-            Some(rendezvous_message::Union::PunchHole(ph)) => {
++            Some(rendezvous_message::Union::PunchHole(mut ph)) => {
++                // ITKJ Remote: with a token key, only a request whose token verifies here counts.
++                if !crate::itkj::accept_rendezvous_request(
++                    "punch hole",
++                    &ph.special_fields,
++                    &mut ph.control_permissions,
++                    &mut ph.controlled_context,
++                ) {
++                    return Ok(());
++                }
+                 let rz = self.clone();
+                 let server = server.clone();
+                 tokio::spawn(async move {
+                     allow_err!(rz.handle_punch_hole(ph, server).await);
+                 });
+             }
+-            Some(rendezvous_message::Union::RequestRelay(rr)) => {
++            Some(rendezvous_message::Union::RequestRelay(mut rr)) => {
++                if !crate::itkj::accept_rendezvous_request(
++                    "relay",
++                    &rr.special_fields,
++                    &mut rr.control_permissions,
++                    &mut rr.controlled_context,
++                ) {
++                    return Ok(());
++                }
+                 let rz = self.clone();
+                 let server = server.clone();
+                 tokio::spawn(async move {
+                     allow_err!(rz.handle_request_relay(rr, server).await);
+                 });
+             }
+-            Some(rendezvous_message::Union::FetchLocalAddr(fla)) => {
++            Some(rendezvous_message::Union::FetchLocalAddr(mut fla)) => {
++                if !crate::itkj::accept_rendezvous_request(
++                    "local address",
++                    &fla.special_fields,
++                    &mut fla.control_permissions,
++                    &mut fla.controlled_context,
++                ) {
++                    return Ok(());
++                }
+                 let rz = self.clone();
+                 let server = server.clone();
+                 tokio::spawn(async move {

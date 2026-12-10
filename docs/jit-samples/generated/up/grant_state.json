@@ -1,0 +1,22 @@
+{
+  "payload": {
+    "key_id": "3097e2dee2cb4a34",
+    "signature": "pNsn2TVNqvyFbkyDMy1RJ6WIRl8yAsvg7ijILzN877dNWPR0tVNv5hW2KaMhe/DiCV0Ho2VGveumD1Or8XL1Cg==",
+    "statement": "eyJ2IjoxLCJzZXEiOjcsImtpbmQiOiJncmFudF9zdGF0ZSIsImF0IjoiMjAyNi0xMi0wMVQxMjowMDowMFoiLCJib290X2lkIjoiMGIwMDc1ZWQtNWVlZC00YzAwLTgwMDAtMDAwMDAwMDAwMDAxIiwiYm9keSI6eyJhdCI6IjIwMjYtMTItMDFUMTI6MDA6MDBaIiwiYXR0ZW1wdF9pZCI6ImE3N2UzOTcwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDYwMSIsImdyYW50X2lkIjoiNjJhNDcwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwNjAxIiwicmVhc29uX2NvZGUiOm51bGwsInNsb3RfaWQiOiI1MTA3YTBhMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJzdGF0ZSI6ImNvbnN1bWVkIn19"
+  },
+  "statement": {
+    "at": "2026-12-01T12:00:00Z",
+    "body": {
+      "at": "2026-12-01T12:00:00Z",
+      "attempt_id": "a77e3970-0000-4000-8000-000000000601",
+      "grant_id": "62a47000-0000-4000-8000-000000000601",
+      "reason_code": null,
+      "slot_id": "5107a0a0-0000-4000-8000-000000000001",
+      "state": "consumed"
+    },
+    "boot_id": "0b0075ed-5eed-4c00-8000-000000000001",
+    "kind": "grant_state",
+    "seq": 7,
+    "v": 1
+  }
+}

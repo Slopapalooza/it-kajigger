@@ -1,0 +1,106 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 23:26:25 -0500
+Subject: [PATCH 67/76] Host: answer only the TCP punch and the relay
+
+The viewer leaves the UDP (KCP) punch, the IPv6 punch, and WebRTC off
+with any rendezvous server other than upstream's, so it never asks a
+device for them. The host answered them anyway, whatever its own
+settings, for anyone holding a punch hole request, before any password:
+a WebRTC peer connection with its SDP, ICE, DTLS, and SCTP parsers
+(and ICE asking public STUN servers about every interface address), a
+KCP listener, an IPv6 socket, each in the SYSTEM process. None of it
+serves a session here.
+
+The host now sets up only the TCP punch and the relay; a request for a
+UDP punch is answered over the relay, and a WebRTC offer or an IPv6
+address in a request is ignored. Neither flavor asks public STUN
+servers for its public IPv6 address any more unless it punches over
+IPv6 itself, which neither does by default; upstream asked four public
+servers at every start.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/common.rs              |  5 ++++-
+ src/itkj.rs                | 13 +++++++++++++
+ src/rendezvous_mediator.rs | 11 +++++++----
+ 3 files changed, 24 insertions(+), 5 deletions(-)
+
+diff --git a/src/common.rs b/src/common.rs
+index eec78f521..7e1706c4b 100644
+--- a/src/common.rs
++++ b/src/common.rs
+@@ -702,7 +702,10 @@ impl Drop for CheckTestNatType {
+ }
+ 
+ pub fn test_nat_type() {
+-    test_ipv6_sync();
++    // ITKJ Remote: the public IPv6 probe asks public STUN servers; only when IPv6 punch is used.
++    if crate::itkj::takes_udp_paths() && get_ipv6_punch_enabled() {
++        test_ipv6_sync();
++    }
+     use std::sync::atomic::{AtomicBool, Ordering};
+     std::thread::spawn(move || {
+         static IS_RUNNING: AtomicBool = AtomicBool::new(false);
+diff --git a/src/itkj.rs b/src/itkj.rs
+index be2809ea8..3d2964e6f 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -189,6 +189,19 @@ pub fn derives_api_server() -> bool {
+     false
+ }
+ 
++/// Whether this side sets up the UDP paths of a session: the UDP (KCP) punch, the IPv6 punch,
++/// and WebRTC. The viewer goes by its own settings, which leave all three off with a rendezvous
++/// server other than upstream's, so it never asks a device for them. The host answered them
++/// anyway, whatever its settings, before any password: a WebRTC peer connection (its SDP,
++/// ICE, DTLS, and SCTP parsers, and ICE asking public STUN servers for every interface
++/// address), a KCP listener, an IPv6 socket, each as SYSTEM. It now takes only the TCP punch
++/// and the relay, which is what the viewer uses; a request for a UDP punch is answered over
++/// the relay. Neither side asks public STUN servers for its IPv6 address unless it punches
++/// over IPv6.
++pub fn takes_udp_paths() -> bool {
++    !is_host()
++}
++
+ /// What a connection may use only when its IT-Kajigger session token allows it. The token
+ /// already denies each of these per connection; on the device they default to off as well, so
+ /// that a connection whose token says nothing about one never falls back to upstream's "on".
+diff --git a/src/rendezvous_mediator.rs b/src/rendezvous_mediator.rs
+index 24ecbbf26..a49b9ae19 100644
+--- a/src/rendezvous_mediator.rs
++++ b/src/rendezvous_mediator.rs
+@@ -851,7 +851,7 @@ impl RendezvousMediator {
+             fla.control_permissions.clone().into_option(),
+             fla.controlled_context.clone().into_option(),
+         );
+-        if peer_addr_v6.port() > 0 && !relay {
++        if peer_addr_v6.port() > 0 && !relay && crate::itkj::takes_udp_paths() {
+             socket_addr_v6 = start_ipv6(
+                 peer_addr_v6,
+                 addr,
+@@ -1151,7 +1151,8 @@ impl RendezvousMediator {
+         // A proxy still rules it out — ICE would bypass it and leak the real IP.
+         let webrtc_viable = !ph.webrtc_sdp_offer.is_empty()
+             && !Config::is_proxy()
+-            && (!webrtc_relay_only || WebRTCStream::has_turn_server());
++            && (!webrtc_relay_only || WebRTCStream::has_turn_server())
++            && crate::itkj::takes_udp_paths();
+         let webrtc_sdp_answer = if webrtc_viable {
+             self.spawn_webrtc_answerer(
+                 &ph,
+@@ -1176,10 +1177,12 @@ impl RendezvousMediator {
+         let relay_v4 = ph.nat_type.enum_value() == Ok(NatType::SYMMETRIC)
+             || Config::get_nat_type() == NatType::SYMMETRIC as i32
+             || relay
+-            || (config::is_disable_tcp_listen() && ph.udp_port <= 0);
++            || (config::is_disable_tcp_listen() && ph.udp_port <= 0)
++            // ITKJ Remote: a UDP punch is answered over the relay instead.
++            || (ph.udp_port > 0 && !crate::itkj::takes_udp_paths());
+         let punch_udp = !relay_v4 && ph.udp_port > 0;
+         let punch_tcp = !relay_v4 && ph.udp_port <= 0 && ph.webrtc_sdp_offer.is_empty();
+-        let punch_v6 = peer_addr_v6.port() > 0 && !relay;
++        let punch_v6 = peer_addr_v6.port() > 0 && !relay && crate::itkj::takes_udp_paths();
+         let (slot_udp, slot_v6) = UDP_PUNCHES.take_pair(punch_udp, punch_v6);
+         let slot_tcp = punch_tcp.then(|| TCP_PUNCHES.take()).flatten();
+         if punch_v6 {

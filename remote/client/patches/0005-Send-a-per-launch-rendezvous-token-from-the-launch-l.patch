@@ -1,0 +1,389 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 19:40:30 -0500
+Subject: [PATCH 05/15] Send a per-launch rendezvous token from the launch link
+ or --token
+
+The viewer is started by a link of the form
+  itkj-remote-viewer://connect/<id>@<server>?key=<key>&password=<pw>&token=<token>
+or by "--connect <id> --token <token>". The token now reaches
+PunchHoleRequest.token and RequestRelay.token for that device:
+
+- Dart: urlLinkToCmdArgs turns ?token= into --token, and handleUriLink
+  hands it to Rust under the bare device ID through the existing
+  mainSetEnv call (no bridge signature changes).
+- Rust: main_set_env intercepts keys starting with ITKJ_RDV_TOKEN_ and
+  keeps the token in a process-wide map instead of the environment, so it
+  is not inherited by child processes and there is nothing to clear.
+- client.rs fills the token into the two requests when the token
+  argument is empty. That argument stays empty on purpose: a non-empty
+  one makes the client wait 18 s for a key exchange that open-source hbbs
+  never sends. The map is keyed by the bare ID, which is what both
+  functions get as peer for "<id>@<server>" peers too.
+- core_main: --token is forwarded to a running main window; values are
+  URL-encoded there and an id that already has "?key=" is continued with
+  "&" instead of a second "?".
+
+The debug prints that showed launch arguments, launch links, and the
+arguments of calls between windows (which include the session password)
+no longer print them.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ flutter/lib/common.dart                       | 29 ++++++++++-
+ .../lib/desktop/pages/desktop_home_page.dart  |  2 +-
+ .../desktop/pages/file_manager_tab_page.dart  |  2 +-
+ .../desktop/pages/port_forward_tab_page.dart  |  2 +-
+ .../lib/desktop/pages/remote_tab_page.dart    |  2 +-
+ .../lib/desktop/pages/terminal_tab_page.dart  |  2 +-
+ .../desktop/pages/view_camera_tab_page.dart   |  2 +-
+ flutter/lib/main.dart                         |  4 +-
+ src/client.rs                                 | 18 ++++++-
+ src/core_main.rs                              | 31 +++++++++++-
+ src/flutter_ffi.rs                            |  4 ++
+ src/itkj.rs                                   | 50 ++++++++++++++++++-
+ 12 files changed, 134 insertions(+), 14 deletions(-)
+
+diff --git a/flutter/lib/common.dart b/flutter/lib/common.dart
+index 17dc0fcff..1c5c178d1 100644
+--- a/flutter/lib/common.dart
++++ b/flutter/lib/common.dart
+@@ -2196,7 +2196,8 @@ Future<bool> initUniLinks() async {
+   // check cold boot
+   try {
+     final initialLink = await getInitialLink();
+-    print("initialLink: $initialLink");
++    // ITKJ Remote: a launch link carries a password and a token, so it is never printed.
++    print("initialLink: ${initialLink == null || initialLink.isEmpty ? 'none' : 'received'}");
+     if (initialLink == null || initialLink.isEmpty) {
+       return false;
+     }
+@@ -2223,7 +2224,8 @@ StreamSubscription? listenUniLinks({handleByFlutter = true}) {
+   }
+ 
+   final sub = uriLinkStream.listen((Uri? uri) {
+-    debugPrint("A uri was received: $uri. handleByFlutter $handleByFlutter");
++    // ITKJ Remote: a launch link carries a password and a token, so it is never printed.
++    debugPrint("A uri was received. handleByFlutter $handleByFlutter");
+     if (uri != null) {
+       if (handleByFlutter) {
+         handleUriLink(uri: uri);
+@@ -2284,6 +2286,7 @@ bool handleUriLink({List<String>? cmdArgs, Uri? uri, String? uriString}) {
+   UriLinkType? type;
+   String? id;
+   String? password;
++  String? token;
+   String? switchUuid;
+   bool? forceRelay;
+   var loginMethod = '';
+@@ -2330,6 +2333,11 @@ bool handleUriLink({List<String>? cmdArgs, Uri? uri, String? uriString}) {
+         password = args[i + 1];
+         i++;
+         break;
++      // ITKJ Remote: per-launch token for the rendezvous server.
++      case '--token':
++        token = args[i + 1];
++        i++;
++        break;
+       case '--request-approval':
+         loginMethod = 'request-approval';
+         break;
+@@ -2347,6 +2355,20 @@ bool handleUriLink({List<String>? cmdArgs, Uri? uri, String? uriString}) {
+   if (loginMethod == 'request-approval') {
+     password = null;
+   }
++  // ITKJ Remote: hand the token to the Rust side before the session starts. It is keyed by
++  // the bare device ID: no "@server", no "?key=", no "/r". The call looks like setting an
++  // environment variable, but the Rust side keeps this key in memory only (see itkj.rs).
++  final tokenId = id;
++  final launchToken = token;
++  if (tokenId != null && launchToken != null && launchToken.isNotEmpty) {
++    var bareId = tokenId.split('@').first.split('?').first;
++    if (bareId.endsWith('/r') || bareId.endsWith(r'\r')) {
++      bareId = bareId.substring(0, bareId.length - 2);
++    }
++    if (bareId.isNotEmpty) {
++      bind.mainSetEnv(key: 'ITKJ_RDV_TOKEN_$bareId', value: launchToken);
++    }
++  }
+   if (type != null && id != null) {
+     switch (type) {
+       case UriLinkType.remoteDesktop:
+@@ -2536,6 +2558,9 @@ List<String>? urlLinkToCmdArgs(Uri uri) {
+     var param = queryParameters;
+     String? password = param["password"];
+     if (password != null) args.addAll(['--password', password]);
++    // ITKJ Remote: per-launch token for the rendezvous server.
++    String? token = param["token"];
++    if (token != null) args.addAll(['--token', token]);
+     if (requestApproval) args.add('--request-approval');
+     String? switch_uuid = param["switch_uuid"];
+     if (switch_uuid != null) args.addAll(['--switch_uuid', switch_uuid]);
+diff --git a/flutter/lib/desktop/pages/desktop_home_page.dart b/flutter/lib/desktop/pages/desktop_home_page.dart
+index 71e3edecc..0ed26e370 100644
+--- a/flutter/lib/desktop/pages/desktop_home_page.dart
++++ b/flutter/lib/desktop/pages/desktop_home_page.dart
+@@ -795,7 +795,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
+     rustDeskWinManager.setMethodHandler((call, fromWindowId) async {
+       if (!isChattyMethod(call.method)) {
+         debugPrint(
+-          "[Main] call ${call.method} with args ${call.arguments} from window $fromWindowId");
++          "[Main] call ${call.method} from window $fromWindowId");
+       }
+       if (call.method == kWindowMainWindowOnTop) {
+         windowOnTop(null);
+diff --git a/flutter/lib/desktop/pages/file_manager_tab_page.dart b/flutter/lib/desktop/pages/file_manager_tab_page.dart
+index b6f633cf5..ae8b10dd3 100644
+--- a/flutter/lib/desktop/pages/file_manager_tab_page.dart
++++ b/flutter/lib/desktop/pages/file_manager_tab_page.dart
+@@ -68,7 +68,7 @@ class _FileManagerTabPageState extends State<FileManagerTabPage> {
+ 
+     rustDeskWinManager.setMethodHandler((call, fromWindowId) async {
+       debugPrint(
+-          "[FileTransfer] call ${call.method} with args ${call.arguments} from window $fromWindowId to ${windowId()}");
++          "[FileTransfer] call ${call.method} from window $fromWindowId to ${windowId()}");
+       // for simplify, just replace connectionId
+       if (call.method == kWindowEventNewFileTransfer) {
+         final args = jsonDecode(call.arguments);
+diff --git a/flutter/lib/desktop/pages/port_forward_tab_page.dart b/flutter/lib/desktop/pages/port_forward_tab_page.dart
+index a0833bf02..165374982 100644
+--- a/flutter/lib/desktop/pages/port_forward_tab_page.dart
++++ b/flutter/lib/desktop/pages/port_forward_tab_page.dart
+@@ -59,7 +59,7 @@ class _PortForwardTabPageState extends State<PortForwardTabPage> {
+ 
+     rustDeskWinManager.setMethodHandler((call, fromWindowId) async {
+       debugPrint(
+-          "[Port Forward] call ${call.method} with args ${call.arguments} from window $fromWindowId");
++          "[Port Forward] call ${call.method} from window $fromWindowId");
+       // for simplify, just replace connectionId
+       if (call.method == kWindowEventNewPortForward) {
+         final args = jsonDecode(call.arguments);
+diff --git a/flutter/lib/desktop/pages/remote_tab_page.dart b/flutter/lib/desktop/pages/remote_tab_page.dart
+index acd46db55..0da7288e4 100644
+--- a/flutter/lib/desktop/pages/remote_tab_page.dart
++++ b/flutter/lib/desktop/pages/remote_tab_page.dart
+@@ -423,7 +423,7 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
+ 
+   Future<dynamic> _remoteMethodHandler(call, fromWindowId) async {
+     debugPrint(
+-        "[Remote Page] call ${call.method} with args ${call.arguments} from window $fromWindowId");
++        "[Remote Page] call ${call.method} from window $fromWindowId");
+ 
+     dynamic returnValue;
+     // for simplify, just replace connectionId
+diff --git a/flutter/lib/desktop/pages/terminal_tab_page.dart b/flutter/lib/desktop/pages/terminal_tab_page.dart
+index 3fa93fb9c..e887a4497 100644
+--- a/flutter/lib/desktop/pages/terminal_tab_page.dart
++++ b/flutter/lib/desktop/pages/terminal_tab_page.dart
+@@ -506,7 +506,7 @@ class _TerminalTabPageState extends State<TerminalTabPage> {
+ 
+     rustDeskWinManager.setMethodHandler((call, fromWindowId) async {
+       print(
+-          "[Remote Terminal] call ${call.method} with args ${call.arguments} from window $fromWindowId");
++          "[Remote Terminal] call ${call.method} from window $fromWindowId");
+       if (call.method == kWindowEventNewTerminal) {
+         final args = jsonDecode(call.arguments);
+         final id = args['id'];
+diff --git a/flutter/lib/desktop/pages/view_camera_tab_page.dart b/flutter/lib/desktop/pages/view_camera_tab_page.dart
+index b72a8674f..332165b2d 100644
+--- a/flutter/lib/desktop/pages/view_camera_tab_page.dart
++++ b/flutter/lib/desktop/pages/view_camera_tab_page.dart
+@@ -387,7 +387,7 @@ class _ViewCameraTabPageState extends State<ViewCameraTabPage> {
+ 
+   Future<dynamic> _remoteMethodHandler(call, fromWindowId) async {
+     debugPrint(
+-        "[View Camera Page] call ${call.method} with args ${call.arguments} from window $fromWindowId");
++        "[View Camera Page] call ${call.method} from window $fromWindowId");
+ 
+     dynamic returnValue;
+     // for simplify, just replace connectionId
+diff --git a/flutter/lib/main.dart b/flutter/lib/main.dart
+index 09250a86c..d4f5818f2 100644
+--- a/flutter/lib/main.dart
++++ b/flutter/lib/main.dart
+@@ -39,7 +39,9 @@ Future<void> main(List<String> args) async {
+   earlyAssert();
+   WidgetsFlutterBinding.ensureInitialized();
+ 
+-  debugPrint("launch args: $args");
++  // ITKJ Remote: the arguments can hold a launch link with a password and a token, so only
++  // their number is printed.
++  debugPrint("launch args: ${args.length}");
+   kBootArgs = List.from(args);
+ 
+   if (!isDesktop) {
+diff --git a/src/client.rs b/src/client.rs
+index fad9225d1..c3891b8d4 100644
+--- a/src/client.rs
++++ b/src/client.rs
+@@ -950,9 +950,18 @@ impl Client {
+         } else {
+             transports.join("+")
+         };
++        // ITKJ Remote: the per-launch token goes into the request only. The `token` parameter
++        // stays empty, so `legacy_secure` above stays false and the viewer does not wait for a
++        // key exchange that the open-source rendezvous server never starts. `peer` is the bare
++        // device ID here, also for "<id>@<server>" peers.
++        let rendezvous_token = if token.is_empty() {
++            crate::itkj::rendezvous_token(&peer)
++        } else {
++            token.to_owned()
++        };
+         msg_out.set_punch_hole_request(PunchHoleRequest {
+             id: peer.to_owned(),
+-            token: token.to_owned(),
++            token: rendezvous_token,
+             nat_type: nat_type.into(),
+             licence_key: key.to_owned(),
+             conn_type: conn_type.into(),
+@@ -1819,7 +1828,12 @@ impl Client {
+             );
+             msg_out.set_request_relay(RequestRelay {
+                 id: peer.to_owned(),
+-                token: token.to_owned(),
++                // ITKJ Remote: same per-launch token as in the punch hole request.
++                token: if token.is_empty() {
++                    crate::itkj::rendezvous_token(peer)
++                } else {
++                    token.to_owned()
++                },
+                 uuid: uuid.clone(),
+                 relay_server: relay_server.clone(),
+                 secure,
+diff --git a/src/core_main.rs b/src/core_main.rs
+index b919b52a4..6eb9fa3b1 100644
+--- a/src/core_main.rs
++++ b/src/core_main.rs
+@@ -785,7 +785,13 @@ fn core_main_invoke_new_connection(mut args: std::env::Args) -> Option<Vec<Strin
+             }
+             "--password" => {
+                 if let Some(password) = args.next() {
+-                    param_array.push(format!("password={password}"));
++                    param_array.push(format!("password={}", encode_link_value(&password)));
++                }
++            }
++            // ITKJ Remote: per-launch token for the rendezvous server.
++            "--token" => {
++                if let Some(token) = args.next() {
++                    param_array.push(format!("token={}", encode_link_value(&token)));
+                 }
+             }
+             "--relay" => {
+@@ -811,8 +817,22 @@ fn core_main_invoke_new_connection(mut args: std::env::Args) -> Option<Vec<Strin
+             if id.ends_with(&ext) {
+                 id = id.replace(&ext, "");
+             }
++            // ITKJ Remote: "<id>@<server>?key=<key>" already has a query. Continue it with "&",
++            // and keep a "+" of the base64 key from being read back as a space.
++            let encoded_id = id
++                .split_once('?')
++                .map(|(path, query)| format!("{}?{}", path, query.replace('+', "%2B")));
++            if let Some(encoded_id) = encoded_id {
++                id = encoded_id;
++            }
+             let params = param_array.join("&");
+-            let params_flag = if params.is_empty() { "" } else { "?" };
++            let params_flag = if params.is_empty() {
++                ""
++            } else if id.contains('?') {
++                "&"
++            } else {
++                "?"
++            };
+             uni_links = format!(
+                 "{}{}/{}{}{}",
+                 crate::get_uri_prefix(),
+@@ -852,6 +872,13 @@ fn core_main_invoke_new_connection(mut args: std::env::Args) -> Option<Vec<Strin
+     }
+ }
+ 
++/// ITKJ Remote: the link built above is parsed again as a URL by the running main window, so
++/// a value must be encoded or "&", "+", "%", and "#" in a password or token would change it.
++#[cfg(feature = "flutter")]
++fn encode_link_value(value: &str) -> String {
++    url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
++}
++
+ #[cfg(all(target_os = "linux", feature = "flutter"))]
+ fn try_send_by_dbus(uni_links: String) -> Option<Vec<String>> {
+     use crate::dbus::invoke_new_connection;
+diff --git a/src/flutter_ffi.rs b/src/flutter_ffi.rs
+index dd4821387..2e13601e2 100644
+--- a/src/flutter_ffi.rs
++++ b/src/flutter_ffi.rs
+@@ -1255,6 +1255,10 @@ pub fn main_get_env(key: String) -> SyncReturn<String> {
+ //
+ // And we need to share the environment variables between rust and dart isolates sometimes.
+ pub fn main_set_env(key: String, value: Option<String>) -> SyncReturn<()> {
++    // ITKJ Remote: a rendezvous token is kept in memory, never in the environment or the log.
++    if crate::itkj::set_rendezvous_token_from_env_call(&key, value.as_deref()) {
++        return SyncReturn(());
++    }
+     let is_valid_key = !key.is_empty() && !key.contains('=') && !key.contains('\0');
+     debug_assert!(is_valid_key, "Invalid environment variable key: {}", key);
+     if !is_valid_key {
+diff --git a/src/itkj.rs b/src/itkj.rs
+index 49c5d7158..ce634d91f 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -13,7 +13,10 @@
+ //! Neither flavor has servers or keys compiled in. The host gets them from the agent after
+ //! install, the viewer gets them from the link that launches it.
+ 
+-use std::{collections::HashMap, sync::RwLock};
++use std::{
++    collections::HashMap,
++    sync::{Mutex, RwLock},
++};
+ 
+ use base::config::keys;
+ use hbb_common::config::{self, Config};
+@@ -174,3 +177,48 @@ pub fn rendezvous_server() -> String {
+         server
+     }
+ }
++
++/// Prefix of the pseudo environment variable the UI uses to hand over a rendezvous token:
++/// `ITKJ_RDV_TOKEN_<device ID>`. See `set_rendezvous_token_from_env_call`.
++pub const RENDEZVOUS_TOKEN_KEY_PREFIX: &str = "ITKJ_RDV_TOKEN_";
++
++lazy_static::lazy_static! {
++    // Device ID (without "@server", "?key=", or "/r") -> token for that device's next
++    // connection attempts.
++    static ref RENDEZVOUS_TOKENS: Mutex<HashMap<String, String>> = Default::default();
++}
++
++/// The launch link (or `--token` on the command line) carries a short-lived token that the
++/// rendezvous server checks before it lets this viewer reach a device. The UI passes it to
++/// this side through the existing `main_set_env` call, so the generated bridge does not
++/// change. The call is intercepted here: the token is kept in this process's memory only. It
++/// is never put in the environment (child processes would inherit it) and never logged.
++///
++/// Returns true when `key` was a token key and the call has been dealt with.
++pub fn set_rendezvous_token_from_env_call(key: &str, value: Option<&str>) -> bool {
++    let Some(peer_id) = key.strip_prefix(RENDEZVOUS_TOKEN_KEY_PREFIX) else {
++        return false;
++    };
++    let mut tokens = RENDEZVOUS_TOKENS.lock().unwrap();
++    match value {
++        Some(token) if !token.is_empty() && !peer_id.is_empty() => {
++            tokens.insert(peer_id.to_owned(), token.to_owned());
++        }
++        _ => {
++            tokens.remove(peer_id);
++        }
++    }
++    true
++}
++
++/// The token to send to the rendezvous server when asking for `peer_id`, or an empty string.
++/// A token is not removed after use: one connection attempt sends several requests, and a
++/// reconnect sends them again. The server decides how long a token stays valid.
++pub fn rendezvous_token(peer_id: &str) -> String {
++    RENDEZVOUS_TOKENS
++        .lock()
++        .unwrap()
++        .get(peer_id)
++        .cloned()
++        .unwrap_or_default()
++}

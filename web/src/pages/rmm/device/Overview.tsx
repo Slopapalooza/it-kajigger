@@ -1,0 +1,270 @@
+// Overview tab: what is wrong (with the fix inline), performance over time, volumes, key facts, running jobs, remote sessions, and recent activity.
+import { useQuery } from "@tanstack/react-query";
+import { AlertOctagon, CheckCircle2, ChevronRight, Lock, RotateCw, ShieldAlert, type LucideIcon } from "lucide-react";
+import { useMemo, useState, type ReactNode } from "react";
+import { Link } from "react-router";
+import { ActivityFeed, jobStatusTone, severityTone, StatusBadge, type ActivityItem } from "@/components/bits";
+import type { Job } from "@/components/jobs";
+import { Button, Card, cx, DL, ErrorNote, Loading, Meter } from "@/components/ui";
+import { api, type List } from "@/lib/api";
+import { useCan, useScope } from "@/lib/scope";
+import { fmtBytes, fmtDateTime, fmtDuration, plural, titleCase } from "@/lib/format";
+import { AlertActions, AlertTicket } from "../AlertActions";
+import { alertHref } from "../AlertDrawer";
+import { PercentChart, type Point } from "../charts";
+import { useAll } from "../lists";
+import { Ago, fmtBps } from "../parts";
+import type { Alert } from "../types";
+import AgentUpdateCard from "./AgentUpdate";
+import { useDevice } from "./context";
+import { DesktopPreviewCard } from "./DesktopPreview";
+import { RemoteSessionsCard } from "./RemoteSessions";
+import { DeviceBackupsCard } from "@/pages/backups";
+
+type Sample = { ts: string; cpu: number | null; mem: number | null; disk: number | null };
+const RANGES: [number, string][] = [[1, "1 h"], [24, "24 h"], [168, "7 d"]];
+
+function IssueRow({ icon: Icon, tone, title, detail, action }: { icon: LucideIcon; tone: "red" | "yellow"; title: ReactNode; detail?: ReactNode; action?: ReactNode }) {
+  return (
+    <li className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-2.5">
+      <span className={cx("flex size-8 shrink-0 items-center justify-center rounded-lg", tone === "red" ? "bg-red-50 text-red-600" : "bg-amber-50 text-amber-700")}>
+        <Icon className="size-4" />
+      </span>
+      <div className="min-w-0 flex-1 basis-56">
+        <p className="text-sm font-medium text-ink-900">{title}</p>
+        {detail && <p className="text-[12.5px] text-ink-500">{detail}</p>}
+      </div>
+      {action}
+    </li>
+  );
+}
+
+function HealthIssues() {
+  const { device, act, goToTab } = useDevice();
+  const canRun = useCan("devices.run");
+  const canTicket = useCan("tickets.edit");
+  const alerts = useAll<Alert>("rmm-device-alerts", "/rmm/alerts", { device_id: device.id }, { refetchInterval: 15_000 });
+  const open = alerts.data ?? [];
+  // Conditions that normally raise their own alert are only listed separately when no such alert is open.
+  const covered = new Set(open.map((a) => a.kind));
+  const view = (tab: string, extra?: Record<string, string>) => (
+    <Button size="sm" onClick={() => goToTab(tab, extra)}>View<ChevronRight className="size-3.5" /></Button>
+  );
+  const restart = canRun && (
+    <Button size="sm" icon={RotateCw} onClick={() => void act("reboot", {}, { ask: { title: "Restart this device?", message: "The device restarts right away. Anyone signed in will lose unsaved work.", confirmLabel: "Restart", danger: true } })}>Restart now</Button>
+  );
+  /** The quickest way to act on an alert, next to the acknowledge and resolve buttons. */
+  const fix = (kind: string): ReactNode => {
+    if (kind === "threat" || kind === "lockdown" || kind === "av_health") return view("antivirus");
+    if (kind === "patch_failed") return view("patches", { status: "failed" });
+    if (kind === "reboot_pending") return restart;
+    return null;
+  };
+  const rows: ReactNode[] = [];
+  if ((device.isolation_desired || device.isolation_actual) && !covered.has("lockdown")) {
+    rows.push(
+      <IssueRow key="lockdown" icon={Lock} tone="red" title={device.isolation_actual ? "Device is in lockdown" : "Lockdown requested"}
+        detail={device.isolation_reason ?? "Network isolation limits the device to IT-Kajigger and its policy's allow list."} action={view("antivirus")} />,
+    );
+  }
+  if (device.active_threats > 0 && !covered.has("threat")) {
+    rows.push(<IssueRow key="threats" icon={ShieldAlert} tone="red" title={plural(device.active_threats, "active threat")} detail="Antivirus found threats that have not been remediated." action={view("antivirus")} />);
+  }
+  if (device.patches_failed > 0 && !covered.has("patch_failed")) {
+    rows.push(<IssueRow key="patches" icon={AlertOctagon} tone="red" title={`${plural(device.patches_failed, "patch", "patches")} failed to install`} detail="Open the patch list to see the reason for each failure." action={view("patches", { status: "failed" })} />);
+  }
+  if (device.reboot_pending && !covered.has("reboot_pending")) {
+    rows.push(<IssueRow key="reboot" icon={RotateCw} tone="yellow" title="Restart pending" detail="Windows needs a restart to finish installing updates." action={restart} />);
+  }
+  const count = rows.length + open.length;
+  return (
+    <Card title="Health issues" pad={false} actions={count > 0 ? <span className="rounded-full bg-red-50 px-2 py-0.5 text-[12px] font-semibold text-red-700 tabular-nums">{count}</span> : undefined}>
+      {alerts.error ? <div className="p-4"><ErrorNote error={alerts.error} /></div> : alerts.isLoading ? <Loading /> : count === 0 ? (
+        <div className="flex items-center gap-3 px-4 py-5">
+          <CheckCircle2 className="size-5 text-emerald-500" />
+          <p className="text-sm font-medium text-ink-900">No open issues</p>
+        </div>
+      ) : (
+        <ul className="divide-y divide-ink-100">
+          {open.map((a) => (
+            <li key={a.id} className="flex flex-wrap items-center justify-end gap-x-3 gap-y-2 px-4 py-2.5">
+              <div className="min-w-0 flex-1 basis-64">
+                <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-sm font-medium text-ink-900">
+                  <StatusBadge value={a.severity} tones={severityTone} />
+                  <Link to={alertHref(a.id, a.client_id)} className="min-w-0 break-words hover:text-brand-700 hover:underline">{a.title}</Link>
+                </p>
+                <p className="mt-0.5 text-[12.5px] text-ink-500">
+                  {a.message && <>{a.message} · </>}
+                  <Ago ts={a.triggered_at} />
+                  {a.status === "acknowledged" && <> · acknowledged{a.acknowledged_by_name ? ` by ${a.acknowledged_by_name}` : ""}</>}
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center justify-end gap-1.5">
+                {fix(a.kind)}
+                <AlertActions alert={a} wrap />
+                {(a.ticket_id || canTicket) && <AlertTicket alert={a} />}
+              </div>
+            </li>
+          ))}
+          {rows}
+        </ul>
+      )}
+    </Card>
+  );
+}
+
+function Performance() {
+  const { device } = useDevice();
+  const [hours, setHours] = useState(24);
+  const { data, error, isLoading } = useQuery({
+    queryKey: ["rmm-device-metrics", device.id, hours],
+    queryFn: () => api.get<List<Sample>>(`/rmm/devices/${device.id}/metrics`, { hours }),
+    refetchInterval: 60_000,
+  });
+  const series = useMemo(() => {
+    const pick = (key: "cpu" | "mem" | "disk"): Point[] => (data?.items ?? []).filter((s) => s[key] !== null && s[key] !== undefined).map((s) => ({ t: new Date(s.ts).getTime(), v: Number(s[key]) }));
+    return { cpu: pick("cpu"), mem: pick("mem"), disk: pick("disk") };
+  }, [data]);
+  return (
+    <Card
+      title="Performance"
+      actions={
+        <div className="flex rounded-md bg-ink-100 p-0.5" role="group" aria-label="Time range">
+          {RANGES.map(([h, label]) => (
+            <button key={h} onClick={() => setHours(h)} aria-pressed={hours === h}
+              className={cx("rounded px-2.5 py-0.5 text-[12.5px] font-medium transition-colors", hours === h ? "bg-white text-ink-900 shadow-sm" : "text-ink-500 hover:text-ink-800")}>
+              {label}
+            </button>
+          ))}
+        </div>
+      }
+    >
+      {error ? <ErrorNote error={error} /> : isLoading ? <Loading /> : (
+        <div className="grid gap-x-6 gap-y-5 lg:grid-cols-3">
+          <PercentChart label="CPU" points={series.cpu} hours={hours} />
+          <PercentChart label="Memory" points={series.mem} hours={hours} />
+          <PercentChart label="Disk (fullest volume)" points={series.disk} hours={hours} />
+        </div>
+      )}
+    </Card>
+  );
+}
+
+function Volumes() {
+  const { device } = useDevice();
+  const volumes = (device.metrics?.volumes ?? []).filter((v) => v.total > 0);
+  if (!volumes.length) return null;
+  return (
+    <Card title="Volumes">
+      <div className="grid gap-x-8 gap-y-3.5 sm:grid-cols-2">
+        {volumes.map((v) => {
+          const used = ((v.total - v.free) / v.total) * 100;
+          return (
+            <div key={v.name}>
+              <div className="mb-1 flex items-baseline justify-between gap-2 text-[13px]">
+                <span className="truncate font-medium text-ink-900">{v.name}{v.label ? <span className="font-normal text-ink-500"> {v.label}</span> : null}</span>
+                <span className="whitespace-nowrap text-ink-600 tabular-nums">{fmtBytes(v.free)} free of {fmtBytes(v.total)}</span>
+              </div>
+              <Meter value={used} className="h-2" />
+              <div className="mt-1 text-[12px] text-ink-500 tabular-nums">{used.toFixed(0)}% used{v.fs ? ` · ${v.fs}` : ""}</div>
+            </div>
+          );
+        })}
+      </div>
+    </Card>
+  );
+}
+
+function RunningJobs() {
+  const { device, openJob } = useDevice();
+  const jobs = useAll<Job>("rmm-device-active-jobs", "/rmm/jobs", { device_id: device.id, status: "active" }, { refetchInterval: 3000 });
+  if (!jobs.data?.length) return null;
+  return (
+    <Card title="Running jobs" pad={false}>
+      <ul className="divide-y divide-ink-100">
+        {jobs.data.map((j) => (
+          <li key={j.id}>
+            <button onClick={() => openJob(j.id)} className="flex w-full items-center gap-3 px-4 py-2.5 text-left hover:bg-ink-50">
+              <div className="min-w-0 flex-1">
+                <p className="truncate text-sm font-medium text-ink-900">{j.name}</p>
+                <p className="text-[12px] text-ink-500">{j.created_by_name ?? titleCase(j.source)} · <Ago ts={j.created_at} /></p>
+              </div>
+              <StatusBadge value={j.status} tones={jobStatusTone} />
+            </button>
+          </li>
+        ))}
+      </ul>
+    </Card>
+  );
+}
+
+function RecentActivity() {
+  const { device, goToTab } = useDevice();
+  const { data, error, isLoading } = useQuery({
+    queryKey: ["rmm-device-activity", device.id],
+    queryFn: () => api.get<List<ActivityItem>>("/activities", { device_id: device.id, limit: 8 }),
+    refetchInterval: 30_000,
+  });
+  return (
+    <Card title="Recent activity" actions={<button onClick={() => goToTab("activity")} className="text-[13px] font-medium text-brand-700 hover:underline">View all</button>}>
+      {error ? <ErrorNote error={error} /> : isLoading ? <Loading /> : (
+        <div className="-my-2"><ActivityFeed items={(data?.items ?? []).map((a) => ({ ...a, device_id: null }))} /></div>
+      )}
+    </Card>
+  );
+}
+
+export default function OverviewTab() {
+  const { device, goToTab } = useDevice();
+  const scope = useScope();
+  const m = device.metrics;
+  // Live values (who is signed in, network rates, uptime) are only shown while the device is connected; otherwise they are stale.
+  const live = device.online ? m : null;
+  const ep = device.effective_policy;
+  const hardware = [device.manufacturer, device.model].filter(Boolean).join(" ");
+  return (
+    <div className="grid gap-4 xl:grid-cols-3">
+      <div className="min-w-0 space-y-4 xl:col-span-2">
+        <HealthIssues />
+        <Performance />
+        <Volumes />
+        <DeviceBackupsCard deviceId={device.id} />
+        <RemoteSessionsCard />
+        <RecentActivity />
+      </div>
+      <div className="min-w-0 space-y-4">
+        <DesktopPreviewCard />
+        <RunningJobs />
+        <Card title="Device information">
+          <DL items={[
+            ["Host name", device.hostname],
+            ["Description", device.description],
+            ["Role", titleCase(device.role)],
+            ["Operating system", [device.os_name, device.os_version, device.os_build && `(build ${device.os_build})`].filter(Boolean).join(" ")],
+            ["Hardware", hardware ? <>{hardware}{device.is_virtual ? " (virtual)" : ""}</> : null],
+            ["Serial number", device.serial],
+            ["Processor", device.cpu_model ? `${device.cpu_model}${device.cpu_cores ? ` · ${device.cpu_cores} cores` : ""}` : null],
+            ["Memory", live?.mem_total ? `${fmtBytes(live.mem_used)} of ${fmtBytes(live.mem_total)} in use` : device.ram_bytes ? fmtBytes(device.ram_bytes) : null],
+            ["Network", live ? <span className="tabular-nums">↓ {fmtBps(live.net_rx_bps)} · ↑ {fmtBps(live.net_tx_bps)}</span> : null],
+            ["IP addresses", [...(device.local_ips ?? []), device.public_ip ? `${device.public_ip} (public)` : null].filter(Boolean).join(", ")],
+            ["Domain", device.domain],
+            ["Signed in", live ? (live.logged_in_users ?? []).join(", ") || "Nobody" : null],
+            ["Uptime", live?.uptime_seconds ? fmtDuration(live.uptime_seconds) : null],
+            ["Last restart", device.last_boot_at ? fmtDateTime(device.last_boot_at) : null],
+            ["Folder", device.folder_id ? <Link to={scope.forClient(device.client_id, `/devices?folder_id=${device.folder_id}`)} className="font-medium text-brand-700 hover:underline">{device.folder_path}</Link> : null],
+            ["Policies", ep?.id ? (
+              <>
+                <Link to={scope.to(`/policies/${ep.id}`)} className="font-medium text-brand-700 hover:underline">{ep.name}</Link>
+                {ep.policies > 1 && <> and <button type="button" onClick={() => goToTab("settings")} className="font-medium text-brand-700 hover:underline">{plural(ep.policies - 1, "more")}</button></>}
+              </>
+            ) : ep ? <span className="text-amber-800">None apply</span> : null],
+            ["Enrolled", fmtDateTime(device.created_at)],
+            ["Tags", device.tags?.length ? device.tags.join(", ") : null],
+          ]} />
+          {device.notes && <p className="mt-3 border-t border-ink-100 pt-3 text-[13px] whitespace-pre-wrap text-ink-600">{device.notes}</p>}
+        </Card>
+        <AgentUpdateCard />
+      </div>
+    </div>
+  );
+}

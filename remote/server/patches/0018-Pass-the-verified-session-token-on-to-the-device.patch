@@ -1,0 +1,428 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 23:18:53 -0500
+Subject: [PATCH 18/23] Pass the verified session token on to the device
+
+The device takes a PunchHole, FetchLocalAddr, or RequestRelay from
+whoever sends its rendezvous socket a datagram, with the permissions and
+audit reference in it (pass 1 S17). hbbs's token check is a gate only for
+requests that go through hbbs: anyone who can reach the device's UDP port
+(its network, a program on it, a spoofed source) skips it.
+
+hbbs now puts the IT-Kajigger session token it verified for the request
+into a new field, itkj_token = 1001, of every PunchHole and
+FetchLocalAddr it sends a device and every RequestRelay it forwards, as
+the viewer sent it apart from surrounding white space. A module that
+verifies it (signature with the token key the agent writes, its own ID,
+expiry) no longer trusts the sender for authorization at all: a forged
+datagram carries no valid token. The permissions and audit reference are
+still stamped as before for modules that do not check the token yet.
+
+Only a token hbbs verified is passed on (none under
+ITKJ_ALLOW_NO_TOKEN). Fields 1001 and 1002 that a viewer put into its
+RequestRelay, or a device into its RelayResponse, are removed before
+hbbs forwards them, so only hbbs's own values arrive; other fields are
+left as they are. The field numbers sit far above upstream's and are
+written by number (itkj_fields), as patch 0013 does for the key
+exchange; the client fork declares them.
+
+A PunchHole with a typical token stays under 1,200 bytes, so it is not
+fragmented; the longest token hbbs accepts (2048 characters) makes a
+datagram of about 2.2 KB.
+
+itkj-probe peer prints whether each forwarded request carried the token
+and, with --token-key, whether it verifies for its ID; itkj-probe pubkey
+prints the public half of a test key file.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/itkj_fields.rs       | 100 +++++++++++++++++++++++++++++++++++++++
+ src/itkj_probe.rs        |  64 ++++++++++++++++++++-----
+ src/lib.rs               |   1 +
+ src/rendezvous_server.rs |  70 ++++++++++++++++++++++++---
+ 4 files changed, 218 insertions(+), 17 deletions(-)
+ create mode 100644 src/itkj_fields.rs
+
+diff --git a/src/itkj_fields.rs b/src/itkj_fields.rs
+new file mode 100644
+index 0000000..6e4220b
+--- /dev/null
++++ b/src/itkj_fields.rs
+@@ -0,0 +1,100 @@
++//! ITKJ Remote: fields this fork adds to upstream's rendezvous messages.
++//!
++//! The protocol definitions in `libs/hbb_common` are upstream's, so these fields are written and
++//! read by number, as `itkj_kx` does for the key exchange. The client fork declares them in its
++//! own `rendezvous.proto`. The numbers sit far above upstream's (12 at most today), so an
++//! upstream addition cannot collide with them.
++//!
++//! - `string itkj_token = 1001` in `PunchHole`, `FetchLocalAddr`, and `RequestRelay` (hbbs to
++//!   the device): the IT-Kajigger session token hbbs verified for this request, as the viewer
++//!   sent it, so the device can verify it itself and does not have to trust whoever sent the
++//!   datagram.
++//! - `string itkj_relay_ticket = 1002` in `RelayResponse` (hbbs to the viewer) and
++//!   `RequestRelay` (viewer to hbbr): the relay pair ticket (see `itkj_ticket`).
++
++use hbb_common::protobuf::{SpecialFields, UnknownValueRef};
++
++pub const FIELD_TOKEN: u32 = 1001;
++pub const FIELD_RELAY_TICKET: u32 = 1002;
++
++/// Removes this fork's fields from a message hbbs forwards, so that only hbbs's own values
++/// reach the other side (a viewer could otherwise hand the device a token of its choosing, or a
++/// device hand the viewer a ticket).
++pub fn strip(fields: &mut SpecialFields) {
++    let unknown = fields.mut_unknown_fields();
++    unknown.remove(FIELD_TOKEN);
++    unknown.remove(FIELD_RELAY_TICKET);
++}
++
++/// Sets the string field `number` to `value`, replacing any earlier value. Nothing is added
++/// for an empty value.
++pub fn set(fields: &mut SpecialFields, number: u32, value: &str) {
++    let unknown = fields.mut_unknown_fields();
++    unknown.remove(number);
++    if !value.is_empty() {
++        unknown.add_length_delimited(number, value.as_bytes().to_vec());
++    }
++}
++
++/// The string field `number`, or "" when it is absent or not text. protobuf keeps the last value
++/// of a repeated scalar field, and so does this.
++pub fn get(fields: &SpecialFields, number: u32) -> String {
++    let mut value = String::new();
++    for (n, v) in fields.unknown_fields().iter() {
++        if n == number {
++            value = match v {
++                UnknownValueRef::LengthDelimited(bytes) => {
++                    String::from_utf8(bytes.to_vec()).unwrap_or_default()
++                }
++                _ => String::new(),
++            };
++        }
++    }
++    value
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use hbb_common::{
++        protobuf::Message as _,
++        rendezvous_proto::{PunchHole, RequestRelay},
++    };
++
++    #[test]
++    fn a_field_survives_the_wire_and_is_replaced_not_repeated() {
++        let mut ph = PunchHole::new();
++        set(&mut ph.special_fields, FIELD_TOKEN, "from the viewer");
++        set(&mut ph.special_fields, FIELD_TOKEN, "verified.token");
++        let bytes = ph.write_to_bytes().unwrap();
++        let parsed = PunchHole::parse_from_bytes(&bytes).unwrap();
++        assert_eq!(get(&parsed.special_fields, FIELD_TOKEN), "verified.token");
++        assert_eq!(get(&parsed.special_fields, FIELD_RELAY_TICKET), "");
++        // As a client fork that declares `string itkj_token = 1001` would read it: tag
++        // (1001 << 3 | 2) as a varint, then the length and the bytes.
++        assert!(bytes.windows(2).any(|w| w == [0xca, 0x3e]));
++    }
++
++    #[test]
++    fn strip_leaves_upstream_and_other_unknown_fields_alone() {
++        let mut rr = RequestRelay {
++            uuid: "pair".to_owned(),
++            ..Default::default()
++        };
++        set(&mut rr.special_fields, FIELD_TOKEN, "forged");
++        set(&mut rr.special_fields, FIELD_RELAY_TICKET, "forged");
++        rr.special_fields.mut_unknown_fields().add_length_delimited(12, b"client field".to_vec());
++        strip(&mut rr.special_fields);
++        let parsed = RequestRelay::parse_from_bytes(&rr.write_to_bytes().unwrap()).unwrap();
++        assert_eq!(parsed.uuid, "pair");
++        assert_eq!(get(&parsed.special_fields, FIELD_TOKEN), "");
++        assert_eq!(get(&parsed.special_fields, FIELD_RELAY_TICKET), "");
++        assert!(parsed.special_fields.unknown_fields().get(12).is_some());
++        // The last of repeated values counts, as for a declared field.
++        let mut ph = PunchHole::new();
++        let unknown = ph.special_fields.mut_unknown_fields();
++        unknown.add_length_delimited(FIELD_TOKEN, b"first".to_vec());
++        unknown.add_length_delimited(FIELD_TOKEN, b"second".to_vec());
++        assert_eq!(get(&ph.special_fields, FIELD_TOKEN), "second");
++    }
++}
+diff --git a/src/itkj_probe.rs b/src/itkj_probe.rs
+index 3131b09..00fe3b6 100644
+--- a/src/itkj_probe.rs
++++ b/src/itkj_probe.rs
+@@ -33,10 +33,15 @@ const USAGE: &str = "itkj-probe: test client for the ITKJ Remote rendezvous and
+                    [--perm clipboard=false,file_transfer=true,audio=false]
+       Prints a session token for ID signed with the key in FILE (default --ttl 120).
+ 
++  itkj-probe pubkey --key-file FILE
++      Prints the public key of the private key in FILE.
++
+   itkj-probe peer --server HOST[:PORT] --id ID [--key SERVER_KEY] [--relay HOST[:PORT]]
+-                  [--seconds N]
++                  [--seconds N] [--token-key TOKEN_PUBLIC_KEY]
+       Registers ID like a device would and answers what hbbs forwards to it (default 60 s).
+-      Prints the audit reference and permissions hbbs stamped on each forwarded request.
++      Prints the audit reference and permissions hbbs stamped on each forwarded request, and
++      whether it carried the session token for the device; with --token-key, also whether
++      that token verifies for ID as the device would check it.
+ 
+   itkj-probe punch --server HOST[:PORT] --key SERVER_KEY --id ID [--token TOKEN] [--secure]
+       Sends a PunchHoleRequest for ID like a controlling client would and prints the answer.
+@@ -132,13 +137,23 @@ fn keygen(args: &Args) -> ResultType<i32> {
+     Ok(0)
+ }
+ 
++fn read_secret_key(key_file: &str) -> ResultType<sign::SecretKey> {
++    base64::decode(std::fs::read_to_string(key_file)?.trim())
++        .ok()
++        .and_then(|b| sign::SecretKey::from_slice(&b))
++        .with_context(|| format!("{key_file} does not hold a base64 Ed25519 private key"))
++}
++
++fn pubkey(args: &Args) -> ResultType<i32> {
++    let sk = read_secret_key(args.required("key-file")?)?;
++    println!("{}", base64::encode(sk.public_key().as_ref()));
++    Ok(0)
++}
++
+ fn token(args: &Args) -> ResultType<i32> {
+     let key_file = args.required("key-file")?;
+     let id = args.required("id")?;
+-    let sk = base64::decode(std::fs::read_to_string(key_file)?.trim())
+-        .ok()
+-        .and_then(|b| sign::SecretKey::from_slice(&b))
+-        .with_context(|| format!("{key_file} does not hold a base64 Ed25519 private key"))?;
++    let sk = read_secret_key(key_file)?;
+     let exp = match args.get("exp") {
+         Some(exp) => exp.parse().context("--exp")?,
+         None => unix_now() + args.get("ttl").unwrap_or("120").parse::<i64>().context("--ttl")?,
+@@ -159,6 +174,24 @@ fn token(args: &Args) -> ResultType<i32> {
+     Ok(0)
+ }
+ 
++/// Whether a forwarded request carried the session token for the device (`itkj_fields`), and,
++/// given the token key, whether it verifies for `id` as the device checks it.
++fn device_token(
++    fields: &hbb_common::protobuf::SpecialFields,
++    id: &str,
++    token_key: Option<&sign::PublicKey>,
++) -> String {
++    let token = hbbs::itkj_fields::get(fields, hbbs::itkj_fields::FIELD_TOKEN);
++    match (token.is_empty(), token_key) {
++        (true, _) => "device token absent".to_owned(),
++        (false, None) => "device token present".to_owned(),
++        (false, Some(key)) => match itkj::verify_token(&token, id, key, unix_now()) {
++            Ok(session) => format!("device token verifies for this ID (session {:?})", session.sid),
++            Err(refusal) => format!("device token does not verify: {}", refusal.reason()),
++        },
++    }
++}
++
+ /// What hbbs stamped on a request it forwarded to the device.
+ fn stamps(
+     permissions: &MessageField<ControlPermissions>,
+@@ -429,6 +462,11 @@ async fn peer(args: &Args) -> ResultType<i32> {
+     let key = args.get("key").unwrap_or_default().to_owned();
+     let seconds: u64 = args.get("seconds").unwrap_or("60").parse().context("--seconds")?;
+     let relay_override = args.get("relay").map(|r| with_port(r, RELAY_PORT));
++    let token_key = match args.get("token-key") {
++        Some(key) => Some(itkj::parse_public_key(key).context("--token-key")?),
++        None => None,
++    };
++    let token_key = token_key.as_ref();
+     let server_addr = lookup_host(server.as_str())
+         .await?
+         .next()
+@@ -488,9 +526,10 @@ async fn peer(args: &Args) -> ResultType<i32> {
+                     }
+                     Some(rendezvous_message::Union::PunchHole(ph)) => {
+                         println!(
+-                            "peer {id}: hbbs forwarded a punch hole request from {}: {}",
++                            "peer {id}: hbbs forwarded a punch hole request from {}: {}; {}",
+                             AddrMangle::decode(&ph.socket_addr),
+-                            stamps(&ph.control_permissions, &ph.controlled_context)
++                            stamps(&ph.control_permissions, &ph.controlled_context),
++                            device_token(&ph.special_fields, &id, token_key),
+                         );
+                         let mut msg_out = RendezvousMessage::new();
+                         msg_out.set_punch_hole_sent(PunchHoleSent {
+@@ -505,9 +544,10 @@ async fn peer(args: &Args) -> ResultType<i32> {
+                     }
+                     Some(rendezvous_message::Union::FetchLocalAddr(fla)) => {
+                         println!(
+-                            "peer {id}: hbbs forwarded a punch hole request from {} (same network, so it asks for the local address): {}",
++                            "peer {id}: hbbs forwarded a punch hole request from {} (same network, so it asks for the local address): {}; {}",
+                             AddrMangle::decode(&fla.socket_addr),
+-                            stamps(&fla.control_permissions, &fla.controlled_context)
++                            stamps(&fla.control_permissions, &fla.controlled_context),
++                            device_token(&fla.special_fields, &id, token_key),
+                         );
+                         let mut conn = FramedStream::new(server.as_str(), None, 5_000).await?;
+                         let mut msg_out = RendezvousMessage::new();
+@@ -531,12 +571,13 @@ async fn peer(args: &Args) -> ResultType<i32> {
+                             }
+                         });
+                         println!(
+-                            "peer {id}: hbbs forwarded a relay request from {} (pair {} on {relay_server}): {}; token field {}, key field {}",
++                            "peer {id}: hbbs forwarded a relay request from {} (pair {} on {relay_server}): {}; token field {}, key field {}; {}",
+                             AddrMangle::decode(&rr.socket_addr),
+                             rr.uuid,
+                             stamps(&rr.control_permissions, &rr.controlled_context),
+                             if rr.token.is_empty() { "empty" } else { "PRESENT" },
+                             if rr.licence_key.is_empty() { "empty" } else { "PRESENT" },
++                            device_token(&rr.special_fields, &id, token_key),
+                         );
+                         let mut msg_out = RendezvousMessage::new();
+                         msg_out.set_relay_response(RelayResponse {
+@@ -595,6 +636,7 @@ fn main() {
+     }
+     let outcome = Args::parse(&args[1..]).and_then(|args| match command {
+         "keygen" => keygen(&args),
++        "pubkey" => pubkey(&args),
+         "token" => token(&args),
+         _ => run(command, &args),
+     });
+diff --git a/src/lib.rs b/src/lib.rs
+index d18507e..abbba36 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -2,6 +2,7 @@ mod rendezvous_server;
+ pub use rendezvous_server::*;
+ pub mod common;
+ pub mod itkj;
++pub mod itkj_fields;
+ pub mod itkj_kx;
+ pub mod itkj_net;
+ mod database;
+diff --git a/src/rendezvous_server.rs b/src/rendezvous_server.rs
+index 26431f6..e15e717 100644
+--- a/src/rendezvous_server.rs
++++ b/src/rendezvous_server.rs
+@@ -626,8 +626,13 @@ impl RendezvousServer {
+                     };
+                     // ITKJ: the target obeys the permissions and trusts the audit reference in
+                     // this message, so they come from the verified token, never from the
+-                    // requester. The target has no use for the token or the key either.
+-                    rf.token.clear();
++                    // requester. The target has no use for the key, and gets the token only in
++                    // the field it verifies it from (`itkj_fields`), set by hbbs alone.
++                    let token = std::mem::take(&mut rf.token);
++                    crate::itkj_fields::strip(&mut rf.special_fields);
++                    if !session.sid.is_empty() {
++                        crate::itkj_fields::set(&mut rf.special_fields, crate::itkj_fields::FIELD_TOKEN, token.trim());
++                    }
+                     rf.licence_key.clear();
+                     rf.control_permissions = session.control_permissions();
+                     rf.controlled_context = session.controlled_context();
+@@ -653,6 +658,8 @@ impl RendezvousServer {
+                     }
+                     let addr_b = AddrMangle::decode(&rr.socket_addr);
+                     rr.socket_addr = Default::default();
++                    // ITKJ: nothing of this fork's own fields comes from the device.
++                    crate::itkj_fields::strip(&mut rr.special_fields);
+                     let id = rr.id();
+                     // ITKJ: only to a viewer waiting for this device. An answer to the viewer's
+                     // own RequestRelay names no device and only tells the viewer to go ahead.
+@@ -919,14 +926,16 @@ impl RendezvousServer {
+                     peer_addr,
+                     addr
+                 );
+-                msg_out.set_fetch_local_addr(FetchLocalAddr {
++                let mut fla = FetchLocalAddr {
+                     socket_addr,
+                     relay_server,
+                     // ITKJ: the session's permissions and audit reference, from the token.
+                     control_permissions: session.control_permissions(),
+                     controlled_context: session.controlled_context(),
+                     ..Default::default()
+-                });
++                };
++                with_device_token(&mut fla.special_fields, &session, &ph.token);
++                msg_out.set_fetch_local_addr(fla);
+             } else {
+                 log::debug!(
+                     "Punch hole {:?} {:?} request from {:?}",
+@@ -934,7 +943,7 @@ impl RendezvousServer {
+                     peer_addr,
+                     addr
+                 );
+-                msg_out.set_punch_hole(PunchHole {
++                let mut punch = PunchHole {
+                     socket_addr,
+                     nat_type: ph.nat_type,
+                     relay_server,
+@@ -942,7 +951,9 @@ impl RendezvousServer {
+                     control_permissions: session.control_permissions(),
+                     controlled_context: session.controlled_context(),
+                     ..Default::default()
+-                });
++                };
++                with_device_token(&mut punch.special_fields, &session, &ph.token);
++                msg_out.set_punch_hole(punch);
+             }
+             // ITKJ: the device the token was checked for (without a token, the one asked for).
+             let authorized_id = if session.id.is_empty() { id } else { session.id };
+@@ -1632,6 +1643,20 @@ async fn test_hbbs(addr: SocketAddr) -> ResultType<()> {
+     }
+ }
+ 
++/// ITKJ: the token hbbs verified for this request, for the device to verify itself (see
++/// `itkj_fields`). A device that checks it no longer has to trust whoever sent it the datagram:
++/// a forged `PunchHole` carries no valid token. Only a verified token is passed on (none
++/// under ITKJ_ALLOW_NO_TOKEN), as the viewer sent it apart from surrounding white space.
++fn with_device_token(
++    fields: &mut hbb_common::protobuf::SpecialFields,
++    session: &crate::itkj::Session,
++    token: &str,
++) {
++    if !session.sid.is_empty() {
++        crate::itkj_fields::set(fields, crate::itkj_fields::FIELD_TOKEN, token.trim());
++    }
++}
++
+ /// ITKJ: removes and returns the entry at `key` when it waits for the device `from_id`.
+ /// `may_name_none`: an answer that names no device is accepted too.
+ fn take_if_waiting_for<T>(
+@@ -1798,6 +1823,39 @@ mod tests {
+         assert!(take_if_waiting_for(&mut waiting, viewer, "", true, id_of).is_some());
+     }
+ 
++    #[test]
++    fn the_device_gets_the_verified_token_only() {
++        use crate::itkj_fields::{get, FIELD_TOKEN};
++        let verified = crate::itkj::Session {
++            sid: "session-1".to_owned(),
++            id: "123456789".to_owned(),
++            ..Default::default()
++        };
++        let mut punch = PunchHole::new();
++        with_device_token(&mut punch.special_fields, &verified, " head.sig
++");
++        let punch = PunchHole::parse_from_bytes(&punch.write_to_bytes().unwrap()).unwrap();
++        assert_eq!(get(&punch.special_fields, FIELD_TOKEN), "head.sig");
++        // ITKJ_ALLOW_NO_TOKEN: nothing was verified, so nothing is passed on.
++        let mut fla = FetchLocalAddr::new();
++        with_device_token(&mut fla.special_fields, &crate::itkj::Session::default(), "head.sig");
++        assert_eq!(get(&fla.special_fields, FIELD_TOKEN), "");
++        // The longest token hbbs accepts still fits in one datagram, and a typical one in
++        // an unfragmented one.
++        let mut punch = PunchHole {
++            socket_addr: AddrMangle::encode("[2001:db8::1]:65535".parse().unwrap()).into(),
++            relay_server: "relay.example.com:21117".to_owned(),
++            ..Default::default()
++        };
++        with_device_token(&mut punch.special_fields, &verified, &"t".repeat(2048));
++        let mut msg = RendezvousMessage::new();
++        msg.set_punch_hole(punch.clone());
++        assert!(msg.write_to_bytes().unwrap().len() < 2200);
++        with_device_token(&mut punch.special_fields, &verified, &"t".repeat(700));
++        msg.set_punch_hole(punch);
++        assert!(msg.write_to_bytes().unwrap().len() < 1200);
++    }
++
+     #[test]
+     fn only_a_32_byte_device_key_is_signed() {
+         let (_, sk) = sign::gen_keypair();

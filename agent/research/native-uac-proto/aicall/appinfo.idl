@@ -1,0 +1,54 @@
+// Research only (gate review rerun R2): the client side of the Application Information service's elevation request,
+// as far as this test needs it. Procedure 0 of the interface is the request that ShellExecute and
+// CreateProcess-with-elevation make on the caller's behalf; it takes the executable and the command line as separate
+// values. Layout as published in public research on the interface; not a supported Windows API.
+import "wtypesbase.idl";
+
+[
+    uuid(201ef99a-7fa0-444c-9399-19ba84f12a1a),
+    version(1.0),
+]
+interface LaunchAdminProcess
+{
+    typedef struct _MONITOR_POINT {
+        long MonitorLeft;
+        long MonitorRight;
+    } MONITOR_POINT;
+
+    typedef struct _APP_STARTUP_INFO {
+        [unique, string] wchar_t* lpszTitle;
+        long dwX;
+        long dwY;
+        long dwXSize;
+        long dwYSize;
+        long dwXCountChars;
+        long dwYCountChars;
+        long dwFillAttribute;
+        long dwFlags;
+        short wShowWindow;
+        MONITOR_POINT pt;
+    } APP_STARTUP_INFO;
+
+    // Handle values the service duplicates into the caller's process. (Declared as system handles, the reply after a
+    // started process could not be read: RPC_X_BAD_STUB_DATA.)
+    typedef struct _APP_PROCESS_INFORMATION {
+        unsigned __int3264 ProcessHandle;
+        unsigned __int3264 ThreadHandle;
+        long ProcessId;
+        long ThreadId;
+    } APP_PROCESS_INFORMATION;
+
+    long RAiLaunchAdminProcess(
+        [in] handle_t hBinding,
+        [in, unique, string] wchar_t* ExecutablePath,
+        [in, unique, string] wchar_t* CommandLine,
+        [in] long StartFlags,
+        [in] long CreateFlags,
+        [in, string] wchar_t* CurrentDirectory,
+        [in, string] wchar_t* WindowStation,
+        [in] APP_STARTUP_INFO* StartupInfo,
+        [in] __int3264 hWnd,
+        [in] long Timeout,
+        [out] APP_PROCESS_INFORMATION* ProcessInformation,
+        [out] long* ElevationType);
+}

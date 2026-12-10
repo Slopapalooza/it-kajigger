@@ -1,0 +1,1139 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 19:28:32 -0500
+Subject: [PATCH 1/3] Require an IT-Kajigger session token for connection
+ requests
+
+hbbs now answers a request to reach another ID only when it carries a
+valid session token issued by the IT-Kajigger server:
+
+- PunchHoleRequest (TCP and WebSocket; the UDP arm stays a no-op) is
+  checked in handle_punch_hole_request, after the server key check, so
+  every transport goes through it.
+- RequestRelay is checked before the requester's connection is
+  remembered. Upstream forwarded it to the target without any check.
+
+The token is base64url(payload) "." base64url(signature): an Ed25519
+signature over the first part, payload {"v":1,"sid","id","exp","perm"?}.
+It must verify against the configured key, have v = 1, not be expired
+(30 seconds of clock skew allowed) and name the requested ID. The key
+comes from ITKJ_TOKEN_PUBLIC_KEY, or is fetched from
+ITKJ_SERVER_URL/remote/v1/token-key at startup and every 5 minutes.
+With neither set hbbs refuses to start unless ITKJ_ALLOW_NO_TOKEN=1.
+
+What the target device receives is stamped from the verified token:
+controlled_context.conn_audit_ref is the session ID and
+control_permissions comes from "perm". On a forwarded RequestRelay the
+requester's own token, key, permissions and audit reference are
+discarded first, because the device obeys those fields.
+
+A refused request gets PunchHoleResponse.other_failure or
+RelayResponse.refuse_reason with a sentence for the person at the
+viewer; the reason is logged without the token. Failed checks are
+counted per source address (ITKJ_TOKEN_FAIL_LIMIT, default 10 per
+minute) and lock the address out for the rest of the minute.
+
+The protocol definitions are unchanged.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/itkj.rs              | 971 +++++++++++++++++++++++++++++++++++++++
+ src/lib.rs               |   1 +
+ src/main.rs              |   2 +
+ src/rendezvous_server.rs |  59 +++
+ 4 files changed, 1033 insertions(+)
+ create mode 100644 src/itkj.rs
+
+diff --git a/src/itkj.rs b/src/itkj.rs
+new file mode 100644
+index 0000000..2b2af43
+--- /dev/null
++++ b/src/itkj.rs
+@@ -0,0 +1,971 @@
++//! ITKJ Remote: session tokens.
++//!
++//! A controlling client must present a short-lived token issued by the IT-Kajigger server
++//! before hbbs tells the target device anything about it. The token is
++//! `base64url(payload) "." base64url(signature)` without padding, where the payload is the JSON
++//! `{"v":1,"sid":"<session id>","id":"<target ID, digits>","exp":<unix seconds>,"perm":{...}}`
++//! and the signature is Ed25519 over the ASCII bytes of the first part. `perm` is optional:
++//! `{"clipboard": bool, "file_transfer": bool, "audio": bool}`, any subset.
++//!
++//! A token is not single-use: a client repeats its request, and follows a punch hole request
++//! with a relay request, all with the same token. What limits it is its short life and the one
++//! ID it is good for.
++
++use crate::common::get_arg_opt;
++use hbb_common::{
++    anyhow::{anyhow, Context},
++    bail, log,
++    protobuf::{Enum as _, MessageField},
++    rendezvous_proto::{control_permissions::Permission, ControlPermissions, ControlledContext},
++    tokio, ResultType,
++};
++use once_cell::sync::Lazy;
++use serde_derive::Deserialize;
++use sodiumoxide::crypto::sign;
++use std::{
++    collections::HashMap,
++    net::{IpAddr, Ipv6Addr, SocketAddr},
++    sync::{
++        atomic::{AtomicBool, Ordering},
++        Mutex, RwLock,
++    },
++    time::{Duration, Instant},
++};
++
++pub const ENV_TOKEN_PUBLIC_KEY: &str = "ITKJ_TOKEN_PUBLIC_KEY";
++pub const ENV_SERVER_URL: &str = "ITKJ_SERVER_URL";
++pub const ENV_ALLOW_NO_TOKEN: &str = "ITKJ_ALLOW_NO_TOKEN";
++pub const ENV_TOKEN_FAIL_LIMIT: &str = "ITKJ_TOKEN_FAIL_LIMIT";
++
++const TOKEN_KEY_PATH: &str = "/remote/v1/token-key";
++/// How often the key is fetched again once one has been obtained.
++const KEY_REFRESH: Duration = Duration::from_secs(300);
++/// How often the fetch is retried while no key has been obtained yet.
++const KEY_RETRY: Duration = Duration::from_secs(15);
++const KEY_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
++const KEY_RESPONSE_MAX: usize = 4096;
++
++/// A token may be this many seconds past its `exp` and still be accepted.
++pub const CLOCK_SKEW_SECS: i64 = 30;
++const MAX_TOKEN_LEN: usize = 1024;
++const MAX_ID_LEN: usize = 32;
++
++/// Failed token checks allowed per source address in one window before it is locked out.
++const DEFAULT_FAIL_LIMIT: u32 = 10;
++const FAIL_WINDOW: Duration = Duration::from_secs(60);
++const FAIL_TABLE_MAX: usize = 100_000;
++
++/// Fail closed: until `init` decides otherwise, every request needs a token and there is no key.
++static ENFORCE: AtomicBool = AtomicBool::new(true);
++static TOKEN_KEY: Lazy<RwLock<Option<sign::PublicKey>>> = Lazy::new(Default::default);
++static FAILURES: Lazy<Mutex<FailureLimiter>> = Lazy::new(|| {
++    Mutex::new(FailureLimiter::new(
++        fail_limit(get_arg_opt(ENV_TOKEN_FAIL_LIMIT).as_deref()),
++        FAIL_WINDOW,
++    ))
++});
++
++/// Why a connection request was refused.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum Refusal {
++    NoToken,
++    Malformed,
++    BadSignature,
++    UnsupportedVersion,
++    Expired,
++    WrongId,
++    NoKey,
++    Throttled,
++}
++
++impl Refusal {
++    /// For the server log.
++    pub fn reason(&self) -> &'static str {
++        match self {
++            Refusal::NoToken => "no token",
++            Refusal::Malformed => "malformed token",
++            Refusal::BadSignature => "token signature does not verify",
++            Refusal::UnsupportedVersion => "unsupported token version",
++            Refusal::Expired => "token expired",
++            Refusal::WrongId => "token was issued for a different ID",
++            Refusal::NoKey => "no token key has been obtained yet",
++            Refusal::Throttled => "too many failed token checks from this address",
++        }
++    }
++
++    /// For the person at the controlling client. Every text contains "not allowed", which the
++    /// client treats as final instead of retrying automatically.
++    pub fn client_text(&self) -> &'static str {
++        match self {
++            Refusal::Expired => {
++                "Connection not allowed: this session has expired. Start it again from IT-Kajigger."
++            }
++            Refusal::NoKey => {
++                "Connection not allowed: the server cannot check IT-Kajigger sessions yet. Try again shortly."
++            }
++            Refusal::Throttled => {
++                "Connection not allowed: too many unauthorized requests from this address. Try again in a minute."
++            }
++            _ => "Connection not allowed: this session is not authorized. Start it again from IT-Kajigger.",
++        }
++    }
++}
++
++#[derive(Debug, Deserialize)]
++struct Payload {
++    v: i64,
++    sid: String,
++    id: String,
++    exp: i64,
++    perm: Option<Perm>,
++}
++
++#[derive(Debug, Deserialize)]
++struct Perm {
++    clipboard: Option<bool>,
++    file_transfer: Option<bool>,
++    audio: Option<bool>,
++}
++
++impl Perm {
++    /// The `ControlPermissions.permissions` bitmap: two bits per permission at bit
++    /// `index * 2`, 1 = disable, 2 = enable, 0 = not set (the device's own setting applies).
++    fn bitmap(&self) -> u64 {
++        [
++            (Permission::clipboard, self.clipboard),
++            (Permission::file, self.file_transfer),
++            (Permission::audio, self.audio),
++        ]
++        .into_iter()
++        .fold(0, |bits, (permission, allowed)| match allowed {
++            Some(allowed) => bits | (if allowed { 2 } else { 1 }) << (permission.value() * 2),
++            None => bits,
++        })
++    }
++}
++
++/// What a verified token says about the session.
++#[derive(Debug, Clone, Default, PartialEq, Eq)]
++pub struct Session {
++    pub sid: String,
++    pub id: String,
++    pub exp: i64,
++    /// See `Perm::bitmap`. 0 when the token sets no permission.
++    pub permissions: u64,
++}
++
++impl Session {
++    /// For the messages hbbs sends to the target device.
++    pub fn control_permissions(&self) -> MessageField<ControlPermissions> {
++        if self.permissions == 0 {
++            return MessageField::none();
++        }
++        MessageField::some(ControlPermissions {
++            permissions: self.permissions,
++            ..Default::default()
++        })
++    }
++
++    /// The device reports the connection to the IT-Kajigger server under this reference.
++    pub fn controlled_context(&self) -> MessageField<ControlledContext> {
++        if self.sid.is_empty() {
++            return MessageField::none();
++        }
++        MessageField::some(ControlledContext {
++            conn_audit_ref: self.sid.clone(),
++            ..Default::default()
++        })
++    }
++}
++
++#[inline]
++fn decode_base64url(s: &str) -> Option<Vec<u8>> {
++    if s.is_empty() || s.contains('=') {
++        return None;
++    }
++    base64::decode_config(s, base64::URL_SAFE_NO_PAD).ok()
++}
++
++/// IDs are compared as digits. They can be written with spaces ("123 456 789"); anything else
++/// that is not a digit makes the ID unusable instead of being skipped, so a token for 123456
++/// never matches a peer called "1a2b3c456".
++fn normalize_id(id: &str) -> Option<String> {
++    let digits: String = id.chars().filter(|c| !c.is_whitespace()).collect();
++    if digits.is_empty() || digits.len() > MAX_ID_LEN || !digits.bytes().all(|b| b.is_ascii_digit())
++    {
++        return None;
++    }
++    Some(digits)
++}
++
++/// Checks `token` for a request to reach `requested_id` at unix time `now`.
++pub fn verify_token(
++    token: &str,
++    requested_id: &str,
++    key: &sign::PublicKey,
++    now: i64,
++) -> Result<Session, Refusal> {
++    let token = token.trim();
++    if token.is_empty() {
++        return Err(Refusal::NoToken);
++    }
++    if token.len() > MAX_TOKEN_LEN {
++        return Err(Refusal::Malformed);
++    }
++    let (signed_part, signature_part) = token.split_once('.').ok_or(Refusal::Malformed)?;
++    if signature_part.contains('.') {
++        return Err(Refusal::Malformed);
++    }
++    let signature = decode_base64url(signature_part).ok_or(Refusal::Malformed)?;
++    if signature.len() != sign::SIGNATUREBYTES {
++        return Err(Refusal::Malformed);
++    }
++    let payload = decode_base64url(signed_part).ok_or(Refusal::Malformed)?;
++    // Nothing in the payload is looked at before the signature over it has been verified.
++    // libsodium's combined form is signature || message.
++    let mut signed_message = signature;
++    signed_message.extend_from_slice(signed_part.as_bytes());
++    if sign::verify(&signed_message, key).is_err() {
++        return Err(Refusal::BadSignature);
++    }
++    let payload: Payload = serde_json::from_slice(&payload).map_err(|_| Refusal::Malformed)?;
++    if payload.v != 1 {
++        return Err(Refusal::UnsupportedVersion);
++    }
++    if now > payload.exp.saturating_add(CLOCK_SKEW_SECS) {
++        return Err(Refusal::Expired);
++    }
++    match (normalize_id(&payload.id), normalize_id(requested_id)) {
++        (Some(granted), Some(requested)) if granted == requested => Ok(Session {
++            sid: payload.sid,
++            id: granted,
++            exp: payload.exp,
++            permissions: payload.perm.map(|p| p.bitmap()).unwrap_or(0),
++        }),
++        _ => Err(Refusal::WrongId),
++    }
++}
++
++/// Base64 of the 32-byte Ed25519 public key: standard or URL-safe, with or without padding.
++pub fn parse_public_key(value: &str) -> ResultType<sign::PublicKey> {
++    let normalized: String = value
++        .trim()
++        .trim_end_matches('=')
++        .chars()
++        .map(|c| match c {
++            '-' => '+',
++            '_' => '/',
++            c => c,
++        })
++        .collect();
++    let bytes = base64::decode_config(&normalized, base64::STANDARD_NO_PAD)
++        .map_err(|_| anyhow!("not valid base64"))?;
++    sign::PublicKey::from_slice(&bytes).ok_or_else(|| {
++        anyhow!(
++            "expected {} bytes, got {}",
++            sign::PUBLICKEYBYTES,
++            bytes.len()
++        )
++    })
++}
++
++#[derive(Debug, Deserialize)]
++struct TokenKeyResponse {
++    public_key: String,
++    #[serde(default)]
++    algorithm: String,
++}
++
++/// The body of `GET <ITKJ_SERVER_URL>/remote/v1/token-key`.
++pub fn parse_key_response(body: &[u8]) -> ResultType<sign::PublicKey> {
++    if body.len() > KEY_RESPONSE_MAX {
++        bail!("response is larger than {KEY_RESPONSE_MAX} bytes");
++    }
++    let res: TokenKeyResponse = serde_json::from_slice(body).context("response is not the expected JSON")?;
++    if !res.algorithm.eq_ignore_ascii_case("ed25519") {
++        bail!("unsupported algorithm {:?}", printable(&res.algorithm));
++    }
++    parse_public_key(&res.public_key).context("public_key")
++}
++
++fn token_key_url(server_url: &str) -> ResultType<String> {
++    let base = server_url.trim().trim_end_matches('/');
++    if !(base.starts_with("http://") || base.starts_with("https://")) {
++        bail!("{ENV_SERVER_URL} must start with http:// or https://");
++    }
++    Ok(format!("{base}{TOKEN_KEY_PATH}"))
++}
++
++#[tokio::main(flavor = "current_thread")]
++async fn fetch_key(url: &str) -> ResultType<sign::PublicKey> {
++    let client = reqwest::Client::builder()
++        .timeout(KEY_FETCH_TIMEOUT)
++        .build()?;
++    let res = client.get(url).send().await?;
++    if !res.status().is_success() {
++        bail!("HTTP status {}", res.status());
++    }
++    parse_key_response(&res.bytes().await?)
++}
++
++fn current_key() -> Option<sign::PublicKey> {
++    *TOKEN_KEY.read().unwrap_or_else(|e| e.into_inner())
++}
++
++fn set_key(key: sign::PublicKey, source: &str) {
++    let mut lock = TOKEN_KEY.write().unwrap_or_else(|e| e.into_inner());
++    if *lock != Some(key) {
++        let verb = if lock.is_some() { "changed" } else { "loaded" };
++        log::info!(
++            "ITKJ token key {verb} from {source}: {}",
++            base64::encode(key.as_ref())
++        );
++        *lock = Some(key);
++    }
++}
++
++/// One fetch. Returns whether a key is in place afterwards.
++fn refresh_key(url: &str) -> bool {
++    match fetch_key(url) {
++        Ok(key) => {
++            set_key(key, url);
++            true
++        }
++        Err(err) => {
++            if current_key().is_some() {
++                log::warn!("ITKJ token key refresh from {url} failed, keeping the last good key: {err:#}");
++                true
++            } else {
++                log::error!(
++                    "ITKJ token key could not be fetched from {url}: {err:#}. Every connection request is refused until it can be; retrying every {} seconds",
++                    KEY_RETRY.as_secs()
++                );
++                false
++            }
++        }
++    }
++}
++
++#[inline]
++fn env(name: &str) -> Option<String> {
++    get_arg_opt(name)
++        .map(|v| v.trim().to_owned())
++        .filter(|v| !v.is_empty())
++}
++
++fn fail_limit(value: Option<&str>) -> u32 {
++    value
++        .and_then(|v| v.trim().parse().ok())
++        .unwrap_or(DEFAULT_FAIL_LIMIT)
++}
++
++/// Decides where the token key comes from. Called once, before hbbs listens.
++///
++/// `ITKJ_TOKEN_PUBLIC_KEY`, otherwise `ITKJ_SERVER_URL`; with neither, hbbs does not start unless
++/// `ITKJ_ALLOW_NO_TOKEN=1` turns the check off.
++pub fn init() -> ResultType<()> {
++    let allow_no_token = env(ENV_ALLOW_NO_TOKEN).as_deref() == Some("1");
++    if let Some(value) = env(ENV_TOKEN_PUBLIC_KEY) {
++        let key = parse_public_key(&value)
++            .with_context(|| format!("{ENV_TOKEN_PUBLIC_KEY} is not a base64 Ed25519 public key"))?;
++        set_key(key, ENV_TOKEN_PUBLIC_KEY);
++        if env(ENV_SERVER_URL).is_some() {
++            log::info!("{ENV_SERVER_URL} is not used for the token key because {ENV_TOKEN_PUBLIC_KEY} is set");
++        }
++    } else if let Some(server_url) = env(ENV_SERVER_URL) {
++        let url = token_key_url(&server_url)?;
++        // The fetch runs on its own thread (it brings its own runtime); the first attempt is
++        // waited for, so a key that is available is in place before hbbs listens.
++        let (first_attempt_done, first_attempt) = std::sync::mpsc::channel();
++        std::thread::Builder::new()
++            .name("itkj-token-key".to_owned())
++            .spawn(move || {
++                let mut have_key = refresh_key(&url);
++                first_attempt_done.send(()).ok();
++                loop {
++                    std::thread::sleep(if have_key { KEY_REFRESH } else { KEY_RETRY });
++                    have_key = refresh_key(&url);
++                }
++            })
++            .context("Failed to start the ITKJ token key refresh thread")?;
++        first_attempt.recv().ok();
++    } else if allow_no_token {
++        ENFORCE.store(false, Ordering::SeqCst);
++        for _ in 0..3 {
++            log::warn!(
++                "!!! {ENV_ALLOW_NO_TOKEN}=1: SESSION TOKENS ARE NOT CHECKED. Anyone who knows this server's key and a device ID can ask to reach that device. Development only !!!"
++            );
++        }
++        return Ok(());
++    } else {
++        bail!(
++            "No session token key is configured. Set {ENV_SERVER_URL} to the IT-Kajigger server's URL (the key is fetched from <url>{TOKEN_KEY_PATH}), or set {ENV_TOKEN_PUBLIC_KEY} to the base64 Ed25519 public key. For development only, {ENV_ALLOW_NO_TOKEN}=1 starts without the check."
++        );
++    }
++    if allow_no_token {
++        log::warn!("{ENV_ALLOW_NO_TOKEN}=1 is ignored because a token key source is configured");
++    }
++    let limit = FAILURES.lock().unwrap_or_else(|e| e.into_inner()).limit;
++    if limit == 0 {
++        log::warn!("{ENV_TOKEN_FAIL_LIMIT}=0: failed token checks are not rate limited");
++    } else {
++        log::info!(
++            "ITKJ session tokens are required; more than {limit} failed checks from one address within {} seconds lock it out for the rest of that time",
++            FAIL_WINDOW.as_secs()
++        );
++    }
++    Ok(())
++}
++
++/// Counts failed token checks per source address in fixed windows.
++pub struct FailureLimiter {
++    limit: u32,
++    window: Duration,
++    entries: HashMap<IpAddr, (Instant, u32)>,
++}
++
++impl FailureLimiter {
++    pub fn new(limit: u32, window: Duration) -> Self {
++        Self {
++            limit,
++            window,
++            entries: HashMap::new(),
++        }
++    }
++
++    /// IPv4 addresses count on their own; an IPv6 /64 counts as one source.
++    pub fn source(ip: IpAddr) -> IpAddr {
++        match ip {
++            IpAddr::V4(_) => ip,
++            IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
++                Some(v4) => IpAddr::V4(v4),
++                None => {
++                    let s = v6.segments();
++                    IpAddr::V6(Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
++                }
++            },
++        }
++    }
++
++    pub fn is_locked_out(&self, ip: IpAddr, now: Instant) -> bool {
++        self.limit > 0
++            && self
++                .entries
++                .get(&Self::source(ip))
++                .map(|(start, count)| {
++                    *count >= self.limit && now.saturating_duration_since(*start) < self.window
++                })
++                .unwrap_or(false)
++    }
++
++    /// Returns true when this failure is the one that starts a lockout.
++    pub fn record_failure(&mut self, ip: IpAddr, now: Instant) -> bool {
++        if self.limit == 0 {
++            return false;
++        }
++        let window = self.window;
++        if self.entries.len() >= FAIL_TABLE_MAX {
++            self.entries
++                .retain(|_, (start, _)| now.saturating_duration_since(*start) < window);
++            if self.entries.len() >= FAIL_TABLE_MAX {
++                // Still full of live windows: start over instead of growing without bound.
++                self.entries.clear();
++            }
++        }
++        let entry = self.entries.entry(Self::source(ip)).or_insert((now, 0));
++        if now.saturating_duration_since(entry.0) >= window {
++            *entry = (now, 0);
++        }
++        entry.1 += 1;
++        entry.1 == self.limit
++    }
++}
++
++/// Untrusted text for a log line: nothing that could break out of it.
++fn printable(s: &str) -> String {
++    s.chars()
++        .take(48)
++        .map(|c| {
++            if c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.' | ':') {
++                c
++            } else {
++                '?'
++            }
++        })
++        .collect()
++}
++
++#[inline]
++fn unix_now() -> i64 {
++    crate::common::now() as i64
++}
++
++/// The gate for a request to reach `requested_id` (`kind` names the message for the log,
++/// `channel` how it arrived). The token itself is never logged.
++pub fn authorize(
++    kind: &str,
++    requested_id: &str,
++    token: &str,
++    addr: SocketAddr,
++    channel: &str,
++) -> Result<Session, Refusal> {
++    if !ENFORCE.load(Ordering::SeqCst) {
++        // ITKJ_ALLOW_NO_TOKEN: a session nobody vouched for, with nothing to stamp.
++        return Ok(Session::default());
++    }
++    let ip = addr.ip();
++    let now = Instant::now();
++    if FAILURES
++        .lock()
++        .unwrap_or_else(|e| e.into_inner())
++        .is_locked_out(ip, now)
++    {
++        // Logged once, when the lockout starts.
++        return Err(Refusal::Throttled);
++    }
++    let checked = match current_key() {
++        Some(key) => verify_token(token, requested_id, &key, unix_now()),
++        None => Err(Refusal::NoKey),
++    };
++    match checked {
++        Ok(session) => {
++            log::info!(
++                "ITKJ session {} authorized: {kind} from {addr} for ID {} over {channel}",
++                printable(&session.sid),
++                session.id
++            );
++            Ok(session)
++        }
++        Err(refusal) => {
++            log::warn!(
++                "ITKJ refused {kind} from {addr} for ID {:?} over {channel}: {}",
++                printable(requested_id),
++                refusal.reason()
++            );
++            // A server without a key is our problem, not a sign of a misbehaving client.
++            if refusal != Refusal::NoKey
++                && FAILURES
++                    .lock()
++                    .unwrap_or_else(|e| e.into_inner())
++                    .record_failure(ip, now)
++            {
++                log::warn!(
++                    "ITKJ locked out {} for up to {} seconds after repeated failed token checks",
++                    FailureLimiter::source(ip),
++                    FAIL_WINDOW.as_secs()
++                );
++            }
++            Err(refusal)
++        }
++    }
++}
++
++/// Signs a token. Only `itkj-probe` and the tests issue tokens; the IT-Kajigger server is the
++/// real issuer.
++pub fn sign_token(payload_json: &str, sk: &sign::SecretKey) -> String {
++    let signed_part = base64::encode_config(payload_json, base64::URL_SAFE_NO_PAD);
++    let signed = sign::sign(signed_part.as_bytes(), sk);
++    let signature = base64::encode_config(&signed[..sign::SIGNATUREBYTES], base64::URL_SAFE_NO_PAD);
++    format!("{signed_part}.{signature}")
++}
++
++/// `perm` is the JSON object for the payload's optional `perm`, if any.
++pub fn token_payload(sid: &str, id: &str, exp: i64, perm: Option<serde_json::Value>) -> String {
++    let mut payload = serde_json::json!({ "v": 1, "sid": sid, "id": id, "exp": exp });
++    if let Some(perm) = perm {
++        payload["perm"] = perm;
++    }
++    payload.to_string()
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::net::Ipv4Addr;
++
++    const NOW: i64 = 1_800_000_000;
++    const ID: &str = "123456789";
++
++    fn token(sk: &sign::SecretKey, id: &str, exp: i64) -> String {
++        sign_token(&token_payload("5b0c7c0e-session", id, exp, None), sk)
++    }
++
++    #[test]
++    fn valid_token_is_accepted() {
++        let (pk, sk) = sign::gen_keypair();
++        let session = verify_token(&token(&sk, ID, NOW + 120), ID, &pk, NOW).unwrap();
++        assert_eq!(session.sid, "5b0c7c0e-session");
++        assert_eq!(session.id, ID);
++        assert_eq!(session.exp, NOW + 120);
++        // No perm in the token: nothing is imposed on the device.
++        assert_eq!(session.permissions, 0);
++        assert!(session.control_permissions().is_none());
++        assert_eq!(
++            session.controlled_context().unwrap().conn_audit_ref,
++            "5b0c7c0e-session"
++        );
++        // Surrounding whitespace is not part of the token.
++        let padded = format!(" {}\n", token(&sk, ID, NOW + 120));
++        assert!(verify_token(&padded, ID, &pk, NOW).is_ok());
++    }
++
++    #[test]
++    fn token_matches_the_documented_wire_format() {
++        // Built by hand, not through sign_token: base64url without padding on both parts and an
++        // Ed25519 signature over the ASCII bytes of the first part.
++        let (pk, sk) = sign::gen_keypair();
++        let payload = format!(r#"{{"v":1,"sid":"s-1","id":"{ID}","exp":{}}}"#, NOW + 60);
++        let part1 = base64::encode_config(&payload, base64::URL_SAFE_NO_PAD);
++        let signature = sign::sign_detached(part1.as_bytes(), &sk);
++        let part2 = base64::encode_config(signature.as_ref(), base64::URL_SAFE_NO_PAD);
++        assert!(!part1.contains('=') && !part2.contains('='));
++        assert_eq!(part2.len(), 86);
++        assert!(verify_token(&format!("{part1}.{part2}"), ID, &pk, NOW).is_ok());
++        // Padded base64 is not the format.
++        assert_eq!(
++            verify_token(&format!("{part1}.{part2}=="), ID, &pk, NOW),
++            Err(Refusal::Malformed)
++        );
++    }
++
++    #[test]
++    fn expired_token_is_refused_after_the_clock_skew_allowance() {
++        let (pk, sk) = sign::gen_keypair();
++        let t = token(&sk, ID, NOW);
++        assert!(verify_token(&t, ID, &pk, NOW).is_ok());
++        assert!(verify_token(&t, ID, &pk, NOW + CLOCK_SKEW_SECS).is_ok());
++        assert_eq!(
++            verify_token(&t, ID, &pk, NOW + CLOCK_SKEW_SECS + 1),
++            Err(Refusal::Expired)
++        );
++        assert_eq!(
++            verify_token(&token(&sk, ID, NOW - 3600), ID, &pk, NOW),
++            Err(Refusal::Expired)
++        );
++        // An absurd expiry does not overflow into "valid forever" or panic.
++        assert!(verify_token(&token(&sk, ID, i64::MAX), ID, &pk, NOW).is_ok());
++        assert_eq!(
++            verify_token(&token(&sk, ID, i64::MIN), ID, &pk, NOW),
++            Err(Refusal::Expired)
++        );
++    }
++
++    #[test]
++    fn token_for_another_id_is_refused() {
++        let (pk, sk) = sign::gen_keypair();
++        let t = token(&sk, ID, NOW + 120);
++        for requested in ["987654321", "1234567890", "12345678", "", "abc", "123456789a", "1a2b3c456789"] {
++            assert_eq!(
++                verify_token(&t, requested, &pk, NOW),
++                Err(Refusal::WrongId),
++                "{requested:?}"
++            );
++        }
++    }
++
++    #[test]
++    fn ids_are_compared_as_digits_ignoring_spaces() {
++        let (pk, sk) = sign::gen_keypair();
++        assert!(verify_token(&token(&sk, ID, NOW + 120), "123 456 789", &pk, NOW).is_ok());
++        assert!(verify_token(&token(&sk, "123 456 789", NOW + 120), ID, &pk, NOW).is_ok());
++        assert!(verify_token(&token(&sk, " 123456789 ", NOW + 120), "123 456789", &pk, NOW).is_ok());
++        // A token whose own ID is not digits authorizes nothing.
++        let too_long = "1".repeat(MAX_ID_LEN + 1);
++        for granted in ["", "   ", "abc", "12345678x", too_long.as_str()] {
++            assert_eq!(
++                verify_token(&token(&sk, granted, NOW + 120), granted, &pk, NOW),
++                Err(Refusal::WrongId),
++                "{granted:?}"
++            );
++        }
++    }
++
++    #[test]
++    fn tampered_payload_is_refused() {
++        let (pk, sk) = sign::gen_keypair();
++        let t = token(&sk, ID, NOW + 120);
++        let (_, signature) = t.split_once('.').unwrap();
++        // The same signature over a payload for another ID, and one with a later expiry.
++        for payload in [
++            token_payload("5b0c7c0e-session", "987654321", NOW + 120, None),
++            token_payload("5b0c7c0e-session", ID, NOW + 86_400, None),
++            token_payload(
++                "5b0c7c0e-session",
++                ID,
++                NOW + 120,
++                Some(serde_json::json!({ "file_transfer": true })),
++            ),
++        ] {
++            let forged = format!(
++                "{}.{signature}",
++                base64::encode_config(payload, base64::URL_SAFE_NO_PAD)
++            );
++            assert_eq!(
++                verify_token(&forged, "987654321", &pk, NOW),
++                Err(Refusal::BadSignature)
++            );
++            assert_eq!(verify_token(&forged, ID, &pk, NOW), Err(Refusal::BadSignature));
++        }
++        // One flipped character anywhere in the signed part.
++        let mut bytes = t.clone().into_bytes();
++        bytes[3] = if bytes[3] == b'A' { b'B' } else { b'A' };
++        let flipped = String::from_utf8(bytes).unwrap();
++        assert_eq!(verify_token(&flipped, ID, &pk, NOW), Err(Refusal::BadSignature));
++    }
++
++    #[test]
++    fn token_signed_by_another_key_is_refused() {
++        let (pk, _) = sign::gen_keypair();
++        let (_, other_sk) = sign::gen_keypair();
++        assert_eq!(
++            verify_token(&token(&other_sk, ID, NOW + 120), ID, &pk, NOW),
++            Err(Refusal::BadSignature)
++        );
++    }
++
++    #[test]
++    fn malformed_tokens_are_refused() {
++        let (pk, sk) = sign::gen_keypair();
++        let good = token(&sk, ID, NOW + 120);
++        let (part1, part2) = good.split_once('.').unwrap();
++        for missing in ["", " ", "\n"] {
++            assert_eq!(verify_token(missing, ID, &pk, NOW), Err(Refusal::NoToken));
++        }
++        let too_long = "A".repeat(MAX_TOKEN_LEN + 1);
++        let short_signature = format!("{part1}.{}", &part2[..40]);
++        let three_parts = format!("{good}.{part2}");
++        let not_base64 = format!("{part1}.{}", "!".repeat(86));
++        let swapped = format!("{part2}.{part1}");
++        for malformed in [
++            "x",
++            ".",
++            "a.",
++            ".b",
++            "not a token",
++            part1,
++            part2,
++            too_long.as_str(),
++            short_signature.as_str(),
++            three_parts.as_str(),
++            not_base64.as_str(),
++            swapped.as_str(),
++        ] {
++            assert_eq!(
++                verify_token(malformed, ID, &pk, NOW),
++                Err(Refusal::Malformed),
++                "{malformed:?}"
++            );
++        }
++        // Correctly signed, but not the payload we expect.
++        for payload in [
++            "not json".to_owned(),
++            "[]".to_owned(),
++            format!(r#"{{"v":1,"id":"{ID}","exp":{}}}"#, NOW + 120),
++            format!(r#"{{"v":1,"sid":"s","id":{ID},"exp":{}}}"#, NOW + 120),
++            format!(r#"{{"v":1,"sid":"s","id":"{ID}","exp":"{}"}}"#, NOW + 120),
++            format!(r#"{{"v":1,"sid":"s","id":"{ID}"}}"#),
++            format!(r#"{{"v":1,"sid":"s","id":"{ID}","exp":{},"perm":"all"}}"#, NOW + 120),
++            format!(r#"{{"v":1,"sid":"s","id":"{ID}","exp":{},"perm":{{"audio":"yes"}}}}"#, NOW + 120),
++        ] {
++            assert_eq!(
++                verify_token(&sign_token(&payload, &sk), ID, &pk, NOW),
++                Err(Refusal::Malformed),
++                "{payload}"
++            );
++        }
++    }
++
++    #[test]
++    fn other_token_versions_are_refused() {
++        let (pk, sk) = sign::gen_keypair();
++        for v in [0, 2, -1] {
++            let payload = format!(r#"{{"v":{v},"sid":"s","id":"{ID}","exp":{}}}"#, NOW + 120);
++            assert_eq!(
++                verify_token(&sign_token(&payload, &sk), ID, &pk, NOW),
++                Err(Refusal::UnsupportedVersion)
++            );
++        }
++    }
++
++    #[test]
++    fn every_refusal_text_stops_the_client_from_retrying() {
++        for refusal in [
++            Refusal::NoToken,
++            Refusal::Malformed,
++            Refusal::BadSignature,
++            Refusal::UnsupportedVersion,
++            Refusal::Expired,
++            Refusal::WrongId,
++            Refusal::NoKey,
++            Refusal::Throttled,
++        ] {
++            assert!(refusal.client_text().to_lowercase().contains("not allowed"));
++            assert!(!refusal.reason().is_empty());
++        }
++    }
++
++    #[test]
++    fn public_key_is_read_in_every_base64_spelling() {
++        // 0xfb 0xff ... gives '+' and '/' in standard base64, '-' and '_' in URL-safe.
++        let mut raw = [0xffu8; sign::PUBLICKEYBYTES];
++        raw[0] = 0xfb;
++        let expected = sign::PublicKey(raw);
++        let standard = base64::encode(raw);
++        let url_safe = base64::encode_config(raw, base64::URL_SAFE);
++        assert!(standard.contains('/') && standard.ends_with('='));
++        assert!(url_safe.contains('_') && url_safe.ends_with('='));
++        for spelling in [
++            standard.clone(),
++            standard.trim_end_matches('=').to_owned(),
++            url_safe.clone(),
++            url_safe.trim_end_matches('=').to_owned(),
++            format!("  {standard}\n"),
++        ] {
++            assert_eq!(parse_public_key(&spelling).unwrap(), expected, "{spelling:?}");
++        }
++        let (short, long) = (base64::encode([0u8; 31]), base64::encode([0u8; 64]));
++        for bad in ["", "AAAA", "not base64!", short.as_str(), long.as_str()] {
++            assert!(parse_public_key(bad).is_err(), "{bad:?}");
++        }
++    }
++
++    #[test]
++    fn token_key_response_is_checked() {
++        let (pk, _) = sign::gen_keypair();
++        let b64 = base64::encode(pk.as_ref());
++        let body = format!(r#"{{"public_key":"{b64}","algorithm":"ed25519"}}"#);
++        assert_eq!(parse_key_response(body.as_bytes()).unwrap(), pk);
++        for bad in [
++            format!(r#"{{"public_key":"{b64}","algorithm":"rsa"}}"#),
++            format!(r#"{{"public_key":"{b64}"}}"#),
++            r#"{"public_key":"AAAA","algorithm":"ed25519"}"#.to_owned(),
++            r#"{"algorithm":"ed25519"}"#.to_owned(),
++            "<html>".to_owned(),
++            format!(r#"{{"public_key":"{b64}","algorithm":"ed25519","pad":"{}"}}"#, "x".repeat(KEY_RESPONSE_MAX)),
++        ] {
++            assert!(parse_key_response(bad.as_bytes()).is_err(), "{bad}");
++        }
++    }
++
++    #[test]
++    fn token_key_url_is_built_from_the_server_url() {
++        assert_eq!(
++            token_key_url("https://rmm.example.com").unwrap(),
++            "https://rmm.example.com/remote/v1/token-key"
++        );
++        assert_eq!(
++            token_key_url(" http://kajigger:8080// ").unwrap(),
++            "http://kajigger:8080/remote/v1/token-key"
++        );
++        assert!(token_key_url("rmm.example.com").is_err());
++        assert!(token_key_url("file:///etc/passwd").is_err());
++    }
++
++    #[test]
++    fn fail_limit_reads_the_setting() {
++        assert_eq!(fail_limit(None), DEFAULT_FAIL_LIMIT);
++        assert_eq!(fail_limit(Some("abc")), DEFAULT_FAIL_LIMIT);
++        assert_eq!(fail_limit(Some(" 25 ")), 25);
++        assert_eq!(fail_limit(Some("0")), 0);
++    }
++
++    #[test]
++    fn failures_lock_a_source_out_until_the_window_ends() {
++        let window = Duration::from_secs(60);
++        let mut limiter = FailureLimiter::new(3, window);
++        let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7));
++        let other = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 8));
++        let start = Instant::now();
++        assert!(!limiter.is_locked_out(ip, start));
++        assert!(!limiter.record_failure(ip, start));
++        assert!(!limiter.record_failure(ip, start + Duration::from_secs(1)));
++        assert!(!limiter.is_locked_out(ip, start + Duration::from_secs(1)));
++        // The third failure starts the lockout.
++        assert!(limiter.record_failure(ip, start + Duration::from_secs(2)));
++        assert!(limiter.is_locked_out(ip, start + Duration::from_secs(2)));
++        assert!(limiter.is_locked_out(ip, start + Duration::from_secs(59)));
++        assert!(!limiter.is_locked_out(other, start + Duration::from_secs(2)));
++        // The window ends 60 seconds after its first failure, and counting starts over.
++        assert!(!limiter.is_locked_out(ip, start + window));
++        assert!(!limiter.record_failure(ip, start + window));
++        assert!(!limiter.is_locked_out(ip, start + window));
++    }
++
++    #[test]
++    fn failure_sources_group_ipv6_by_prefix_and_unmap_ipv4() {
++        let mapped: IpAddr = "::ffff:203.0.113.7".parse().unwrap();
++        let v4: IpAddr = "203.0.113.7".parse().unwrap();
++        assert_eq!(FailureLimiter::source(mapped), v4);
++        let a: IpAddr = "2001:db8:1:2:aaaa::1".parse().unwrap();
++        let b: IpAddr = "2001:db8:1:2:bbbb::2".parse().unwrap();
++        let c: IpAddr = "2001:db8:1:3::1".parse().unwrap();
++        assert_eq!(FailureLimiter::source(a), FailureLimiter::source(b));
++        assert_ne!(FailureLimiter::source(a), FailureLimiter::source(c));
++        let mut limiter = FailureLimiter::new(1, Duration::from_secs(60));
++        let now = Instant::now();
++        assert!(limiter.record_failure(a, now));
++        assert!(limiter.is_locked_out(b, now));
++        assert!(!limiter.is_locked_out(c, now));
++    }
++
++    #[test]
++    fn a_limit_of_zero_turns_the_lockout_off() {
++        let mut limiter = FailureLimiter::new(0, Duration::from_secs(60));
++        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
++        let now = Instant::now();
++        for _ in 0..100 {
++            assert!(!limiter.record_failure(ip, now));
++        }
++        assert!(!limiter.is_locked_out(ip, now));
++    }
++
++    #[test]
++    fn log_text_cannot_carry_control_characters() {
++        assert_eq!(printable("123 456 789"), "123 456 789");
++        assert_eq!(printable("12\r\n[fake log line]"), "12???fake log line?");
++        assert_eq!(printable(&"9".repeat(500)).len(), 48);
++    }
++
++    #[test]
++    fn permissions_come_from_the_token() {
++        let (pk, sk) = sign::gen_keypair();
++        let session_with = |perm: serde_json::Value| {
++            let payload = token_payload("s-1", ID, NOW + 120, Some(perm));
++            verify_token(&sign_token(&payload, &sk), ID, &pk, NOW).unwrap()
++        };
++        // Two bits per permission at bit index * 2 (clipboard 2, file 3, audio 4):
++        // 1 = disable, 2 = enable.
++        let all_off = session_with(
++            serde_json::json!({ "clipboard": false, "file_transfer": false, "audio": false }),
++        );
++        assert_eq!(all_off.permissions, 0b01_01_01_00_00);
++        let all_on = session_with(
++            serde_json::json!({ "clipboard": true, "file_transfer": true, "audio": true }),
++        );
++        assert_eq!(all_on.permissions, 0b10_10_10_00_00);
++        let mixed = session_with(serde_json::json!({ "clipboard": true, "audio": false }));
++        assert_eq!(mixed.permissions, 0b01_00_10_00_00);
++        assert_eq!(mixed.control_permissions().unwrap().permissions, mixed.permissions);
++        // Absent keys, an empty object, null, and keys we do not know leave everything unset.
++        for perm in [
++            serde_json::json!({}),
++            serde_json::Value::Null,
++            serde_json::json!({ "keyboard": false, "restart": true }),
++        ] {
++            let session = session_with(perm);
++            assert_eq!(session.permissions, 0);
++            assert!(session.control_permissions().is_none());
++        }
++        assert_eq!(
++            session_with(serde_json::json!({ "file_transfer": false })).permissions,
++            1 << 6
++        );
++    }
++
++    #[test]
++    fn a_session_without_a_token_stamps_nothing() {
++        let session = Session::default();
++        assert!(session.control_permissions().is_none());
++        assert!(session.controlled_context().is_none());
++    }
++}
+diff --git a/src/lib.rs b/src/lib.rs
+index 8da29a2..b232d84 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,6 +1,7 @@
+ mod rendezvous_server;
+ pub use rendezvous_server::*;
+ pub mod common;
++pub mod itkj;
+ mod database;
+ mod peer;
+ mod version;
+diff --git a/src/main.rs b/src/main.rs
+index d422c3c..bb1b4cc 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -26,6 +26,8 @@ fn main() -> ResultType<()> {
+         -k, --key=[KEY] 'Only allow the client with the same key'",
+     );
+     init_args(&args, "hbbs", "RustDesk ID/Rendezvous Server");
++    // ITKJ: without a session token key source hbbs does not start.
++    hbbs::itkj::init()?;
+     let port = get_arg_or("port", RENDEZVOUS_PORT.to_string()).parse::<i32>()?;
+     if port < 3 {
+         bail!("Invalid port");
+diff --git a/src/rendezvous_server.rs b/src/rendezvous_server.rs
+index 84c0293..041b14b 100644
+--- a/src/rendezvous_server.rs
++++ b/src/rendezvous_server.rs
+@@ -587,6 +587,38 @@ impl RendezvousServer {
+                         );
+                         return false;
+                     }
++                    // ITKJ: a relay request makes the target connect out to a relay for this
++                    // client, so it needs the same authorization as a punch hole request.
++                    let session = match crate::itkj::authorize(
++                        "RequestRelay",
++                        &rf.id,
++                        &rf.token,
++                        addr,
++                        if ws { "websocket" } else { "tcp" },
++                    ) {
++                        Ok(session) => session,
++                        Err(refusal) => {
++                            let mut msg_out = RendezvousMessage::new();
++                            msg_out.set_relay_response(RelayResponse {
++                                refuse_reason: refusal.client_text().to_owned(),
++                                ..Default::default()
++                            });
++                            if sink.is_some() {
++                                Self::send_to_sink(sink, msg_out).await;
++                            } else {
++                                // An earlier request on this connection moved the sink.
++                                allow_err!(self.send_to_tcp_sync(msg_out, addr).await);
++                            }
++                            return false;
++                        }
++                    };
++                    // ITKJ: the target obeys the permissions and trusts the audit reference in
++                    // this message, so they come from the verified token, never from the
++                    // requester. The target has no use for the token or the key either.
++                    rf.token.clear();
++                    rf.licence_key.clear();
++                    rf.control_permissions = session.control_permissions();
++                    rf.controlled_context = session.controlled_context();
+                     // there maybe several attempt, so sink can be none
+                     if let Some(sink) = sink.take() {
+                         self.tcp_punch.lock().await.insert(try_into_v4(addr), sink);
+@@ -791,6 +823,27 @@ impl RendezvousServer {
+             });
+             return Ok((msg_out, None));
+         }
++        // ITKJ: nothing is sent to the target unless the IT-Kajigger server authorized this
++        // session. Every transport that accepts a punch hole request ends up here.
++        let session = match crate::itkj::authorize(
++            "PunchHoleRequest",
++            &ph.id,
++            &ph.token,
++            addr,
++            if ws { "websocket" } else { "tcp" },
++        ) {
++            Ok(session) => session,
++            Err(refusal) => {
++                let mut msg_out = RendezvousMessage::new();
++                msg_out.set_punch_hole_response(PunchHoleResponse {
++                    // Clients that do not show other_failure say "Key mismatch".
++                    failure: punch_hole_response::Failure::LICENSE_MISMATCH.into(),
++                    other_failure: refusal.client_text().to_owned(),
++                    ..Default::default()
++                });
++                return Ok((msg_out, None));
++            }
++        };
+         let id = ph.id;
+         // punch hole request from A, relay to B,
+         // check if in same intranet first,
+@@ -849,6 +902,9 @@ impl RendezvousServer {
+                 msg_out.set_fetch_local_addr(FetchLocalAddr {
+                     socket_addr,
+                     relay_server,
++                    // ITKJ: the session's permissions and audit reference, from the token.
++                    control_permissions: session.control_permissions(),
++                    controlled_context: session.controlled_context(),
+                     ..Default::default()
+                 });
+             } else {
+@@ -862,6 +918,9 @@ impl RendezvousServer {
+                     socket_addr,
+                     nat_type: ph.nat_type,
+                     relay_server,
++                    // ITKJ: the session's permissions and audit reference, from the token.
++                    control_permissions: session.control_permissions(),
++                    controlled_context: session.controlled_context(),
+                     ..Default::default()
+                 });
+             }

@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 23:23:30 -0500
+Subject: [PATCH 62/76] Host: start the connection window only for a login that
+ reaches it
+
+The server started the connection window process (and the tray) as the
+signed-in user as soon as a login request arrived, before it looked at
+the password. Patch 0035 keeps such a login from reaching the window,
+but the window still came up: an empty, always-on-top window that
+takes the focus, hides again half a second later, and exits after a
+few seconds. Anyone able to start a login could repeat that without
+end, taking the keyboard away from the device's user each time. While
+nobody is signed in, each such login also left a task waiting for the
+next sign-in, which then started the window once per waiting task.
+
+On the host the window process now starts when the server hands it a
+login, which only happens after the session password (or, for a
+connection still waiting for Accept, after the password and before
+the prompt). The terminal's own path is unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/server/connection.rs | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/src/server/connection.rs b/src/server/connection.rs
+index 4b85cbfde..72f23e54d 100644
+--- a/src/server/connection.rs
++++ b/src/server/connection.rs
+@@ -2553,6 +2553,10 @@ impl Connection {
+     }
+ 
+     fn try_start_cm(&mut self, peer_id: String, name: String, authorized: bool) {
++        #[cfg(not(any(target_os = "android", target_os = "ios")))]
++        if crate::itkj::is_host() {
++            self.try_start_cm_ipc();
++        }
+         // ITKJ Remote: the connection window and the Accept prompt name the technician as
+         // IT-Kajigger knows them. What the viewer says about itself (the Windows user name of
+         // the technician's computer and an ID that is registered nowhere) is used only when
+@@ -3209,8 +3213,12 @@ impl Connection {
+                 return false;
+             }
+ 
++            // ITKJ Remote: on the host the connection window starts only for a login that
++            // gets to it (`try_start_cm`), after the session password.
+             #[cfg(not(any(target_os = "android", target_os = "ios")))]
+-            if !should_use_terminal_os_login_scope(self.terminal, &lr.os_login.username) {
++            if crate::itkj::shows_window_before_password()
++                && !should_use_terminal_os_login_scope(self.terminal, &lr.os_login.username)
++            {
+                 self.try_start_cm_ipc();
+             }
+ 

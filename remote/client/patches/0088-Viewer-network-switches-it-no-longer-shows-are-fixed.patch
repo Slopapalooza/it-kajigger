@@ -1,0 +1,111 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 13:14:46 -0500
+Subject: [PATCH 88/99] Viewer: network switches it no longer shows are fixed
+ off
+
+Patch 0080 took several switches out of the viewer's settings and said
+that hiding them changes nothing. For three of them the stored value
+still decided, and nothing in the viewer could show or change it any
+more:
+
+- "Allow insecure TLS fallback" was fixed off on the host only. It is
+  now fixed off on both flavors, as 0080's comment already assumed.
+- "Enable UDP hole punching", "Enable IPv6 P2P connection", and WebRTC
+  are off by default with a rendezvous server of one's own, but a value
+  switched on earlier kept the viewer asking every device for paths it
+  never answers (patch 0067), and with WebRTC put every interface
+  address of the technician's computer into an offer. On the viewer the
+  three are now fixed off.
+
+The TCP punch and the proxy setting, which the settings still show, are
+unchanged. The host is unchanged apart from where its TLS line sits.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/itkj.rs | 48 ++++++++++++++++++++++++++++++++++++++++++------
+ 1 file changed, 42 insertions(+), 6 deletions(-)
+
+diff --git a/src/itkj.rs b/src/itkj.rs
+index 378d8f66e..c50f002b6 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -379,6 +379,13 @@ fn set(map: &RwLock<HashMap<String, String>>, key: &str, value: &str) {
+ /// A key in an OVERWRITE map can never be changed or saved afterwards. A key in a DEFAULT map
+ /// is only the value used until `--option` or the settings store a different one, so options
+ /// the agent changes at run time go there.
++/// Local options fixed off on the viewer; see `apply_build_configuration`.
++pub const VIEWER_FIXED_OFF_LOCAL: [&str; 3] = [
++    keys::OPTION_ENABLE_UDP_PUNCH,
++    keys::OPTION_ENABLE_IPV6_PUNCH,
++    keys::OPTION_ENABLE_WEBRTC,
++];
++
+ pub fn apply_build_configuration() {
+     *config::APP_NAME.write().unwrap() = app_name().to_owned();
+ 
+@@ -409,9 +416,25 @@ pub fn apply_build_configuration() {
+     // would send its session token in clear text, and the device would take its rendezvous
+     // messages unauthenticated. IT-Kajigger's rendezvous server publishes no WebSocket ports.
+     set(&config::OVERWRITE_SETTINGS, keys::OPTION_ALLOW_WEBSOCKET, "N");
++    // No HTTPS request falls back to accepting an invalid certificate. Fixed for both flavors:
++    // the viewer's settings no longer show the switch (patch 0080), so a value stored before
++    // could not be seen or turned off there.
++    set(
++        &config::OVERWRITE_SETTINGS,
++        keys::OPTION_ALLOW_INSECURE_TLS_FALLBACK,
++        "N",
++    );
+ 
+     if is_viewer() {
+         set(&config::HARD_SETTINGS, "conn-type", "outgoing");
++        // The UDP punch, the IPv6 punch, and WebRTC: every device answers only the TCP punch
++        // and the relay (patch 0067), and the viewer's settings no longer show the switches
++        // (patch 0080). Fixed off, so a value stored before cannot keep the viewer asking for
++        // paths no device answers, or putting every interface address of the technician's
++        // computer into a WebRTC offer.
++        for key in VIEWER_FIXED_OFF_LOCAL {
++            set(&config::OVERWRITE_LOCAL_SETTINGS, key, "N");
++        }
+         return;
+     }
+ 
+@@ -456,12 +479,6 @@ pub fn apply_build_configuration() {
+         keys::OPTION_VERIFICATION_METHOD,
+         "use-permanent-password",
+     );
+-    // An HTTPS report never falls back to accepting an invalid certificate.
+-    set(
+-        &config::OVERWRITE_SETTINGS,
+-        keys::OPTION_ALLOW_INSECURE_TLS_FALLBACK,
+-        "N",
+-    );
+     // DEFAULT rather than OVERWRITE: the agent writes the same N, for modules built before
+     // these defaults, and an OVERWRITE key would refuse that write.
+     for key in OFF_UNLESS_GRANTED {
+@@ -2170,6 +2187,25 @@ mod tests {
+         assert!(set_rendezvous_token_from_env_call(&key, None));
+     }
+ 
++    #[test]
++    fn hidden_network_switches_stay_fixed_off() {
++        apply_build_configuration();
++        assert_eq!(
++            Config::get_option(keys::OPTION_ALLOW_INSECURE_TLS_FALLBACK),
++            "N"
++        );
++        assert_eq!(Config::get_option(keys::OPTION_ALLOW_WEBSOCKET), "N");
++        for key in VIEWER_FIXED_OFF_LOCAL {
++            let fixed = config::OVERWRITE_LOCAL_SETTINGS.read().unwrap().get(key).cloned();
++            if is_viewer() {
++                assert_eq!(fixed.as_deref(), Some("N"), "{key}");
++                assert_eq!(config::LocalConfig::get_option(key), "N", "{key}");
++            } else {
++                assert_eq!(fixed, None, "{key}");
++            }
++        }
++    }
++
+     #[test]
+     fn a_refused_setting_is_logged_by_a_cleaned_key() {
+         assert_eq!(loggable_key("temporary-password"), "temporary-password");

@@ -1,0 +1,24 @@
+{
+  "payload": {
+    "key_id": "3097e2dee2cb4a34",
+    "signature": "BwJ5hKoDV1TxakREnGpVPu31k7nGoy6vbwR+4/bn7Sldlks4mi9FMYbR/KzuC4ttqFDpTksgvprc9MGEmjnkBw==",
+    "statement": "eyJ2IjoxLCJzZXEiOjYsImtpbmQiOiJhdHRlbXB0X3VwZGF0ZSIsImF0IjoiMjAyNi0xMi0wMVQxMjowMDowMFoiLCJib290X2lkIjoiMGIwMDc1ZWQtNWVlZC00YzAwLTgwMDAtMDAwMDAwMDAwMDAxIiwiYm9keSI6eyJhdCI6IjIwMjYtMTItMDFUMTI6MDA6MDBaIiwiYXR0ZW1wdF9pZCI6ImxvY2FsOjFhMGNhMWEwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDUwMSIsImdyYW50X2lkIjpudWxsLCJsZWFzZV9pZCI6IjFlNDUwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDgwMiIsImxvY2FsX2lkIjoiMWEwY2ExYTAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwNTAxIiwibWVzc2FnZSI6IkFwcHJvdmVkIG9uIHRoZSBkZXZpY2UgYnkgYSBwdWJsaXNoZWQgcnVsZS4iLCJyZWFzb25fY29kZSI6bnVsbCwic3RhdGUiOiJyZWFkeSJ9fQ=="
+  },
+  "statement": {
+    "at": "2026-12-01T12:00:00Z",
+    "body": {
+      "at": "2026-12-01T12:00:00Z",
+      "attempt_id": "local:1a0ca1a0-0000-4000-8000-000000000501",
+      "grant_id": null,
+      "lease_id": "1e450000-0000-4000-8000-000000000802",
+      "local_id": "1a0ca1a0-0000-4000-8000-000000000501",
+      "message": "Approved on the device by a published rule.",
+      "reason_code": null,
+      "state": "ready"
+    },
+    "boot_id": "0b0075ed-5eed-4c00-8000-000000000001",
+    "kind": "attempt_update",
+    "seq": 6,
+    "v": 1
+  }
+}

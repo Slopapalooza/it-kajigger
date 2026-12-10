@@ -1,0 +1,10 @@
+{
+  "body": {
+    "attempt_id": "a77e3970-0000-4000-8000-000000000601",
+    "local_id": "1a0ca1a0-0000-4000-8000-000000000501",
+    "state": "expired",
+    "reason_code": "approval_expired",
+    "message": "The approval was not used in time."
+  },
+  "kind": "attempt_state"
+}

@@ -1,0 +1,19 @@
+{
+  "body": {
+    "intent_id": "1e7e0000-0000-4000-8000-000000000612",
+    "local_id": "1a0ca1a0-0000-4000-8000-000000000504",
+    "request_id": 504,
+    "decision_id": 612,
+    "slot_id": "5107a0a0-0000-4000-8000-000000000612",
+    "lease_id": "7ec40000-0000-4000-8000-000000000701",
+    "item_id": "c-3",
+    "params": null,
+    "technician": {
+      "id": 12,
+      "name": "Avery Tech"
+    },
+    "requested_at": "2026-12-01T11:59:00Z",
+    "expires_at": "2026-12-01T12:10:00Z"
+  },
+  "kind": "launch_intent"
+}

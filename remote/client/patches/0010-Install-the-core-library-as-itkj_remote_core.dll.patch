@@ -1,0 +1,67 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 19:46:28 -0500
+Subject: [PATCH 10/15] Install the core library as itkj_remote_core.dll
+
+Cargo's output name (librustdesk.dll) is unchanged; only the copy placed
+next to the executable is renamed. Three references follow it:
+flutter/windows/CMakeLists.txt (install RENAME), runner/main.cpp
+(LoadLibraryA), and lib/models/native_model.dart (DynamicLibrary.open).
+
+This patch is independent: leave it out to keep the upstream DLL name.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ flutter/lib/models/native_model.dart | 3 ++-
+ flutter/windows/CMakeLists.txt       | 4 +++-
+ flutter/windows/runner/main.cpp      | 5 +++--
+ 3 files changed, 8 insertions(+), 4 deletions(-)
+
+diff --git a/flutter/lib/models/native_model.dart b/flutter/lib/models/native_model.dart
+index a5307fb5f..7dbee670f 100644
+--- a/flutter/lib/models/native_model.dart
++++ b/flutter/lib/models/native_model.dart
+@@ -142,7 +142,8 @@ class PlatformFFI {
+         : isLinux
+             ? _openLinuxCoreLib()
+             : isWindows
+-                ? DynamicLibrary.open('librustdesk.dll')
++                // ITKJ Remote: the name the Windows build installs the core library under.
++                ? DynamicLibrary.open('itkj_remote_core.dll')
+                 :
+                 // Use executable itself as the dynamic library for MacOS.
+                 // Multiple dylib instances will cause some global instances to be invalid.
+diff --git a/flutter/windows/CMakeLists.txt b/flutter/windows/CMakeLists.txt
+index 926941b84..7d30ecbe1 100644
+--- a/flutter/windows/CMakeLists.txt
++++ b/flutter/windows/CMakeLists.txt
+@@ -104,8 +104,10 @@ endif()
+ set(RUSTDESK_LIB_BUILD_TYPE $<IF:$<CONFIG:Debug>,debug,release>)
+ message(STATUS "rustdesk lib build type: ${RUSTDESK_LIB_BUILD_TYPE}")
+ set(RUSTDESK_LIB "../../target/${RUSTDESK_LIB_BUILD_TYPE}/librustdesk.dll")
++# ITKJ Remote: cargo still builds librustdesk.dll; it is installed next to the executable as
++# itkj_remote_core.dll. runner/main.cpp and lib/models/native_model.dart load it by that name.
+ install(FILES "${RUSTDESK_LIB}" DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
+-COMPONENT Runtime RENAME librustdesk.dll)
++COMPONENT Runtime RENAME itkj_remote_core.dll)
+ 
+ # Fully re-copy the assets directory on each build to avoid having stale files
+ # from a previous install.
+diff --git a/flutter/windows/runner/main.cpp b/flutter/windows/runner/main.cpp
+index 4ac6b9983..907bd6169 100644
+--- a/flutter/windows/runner/main.cpp
++++ b/flutter/windows/runner/main.cpp
+@@ -27,10 +27,11 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
+   if (auto result = service_control::HandleCommand(command_line)) {
+     return static_cast<int>(*result);
+   }
+-  HINSTANCE hInstance = LoadLibraryA("librustdesk.dll");
++  // ITKJ Remote: the core library is installed under this name (see ../CMakeLists.txt).
++  HINSTANCE hInstance = LoadLibraryA("itkj_remote_core.dll");
+   if (!hInstance)
+   {
+-    std::cout << "Failed to load librustdesk.dll." << std::endl;
++    std::cout << "Failed to load itkj_remote_core.dll." << std::endl;
+     return EXIT_FAILURE;
+   }
+   FUNC_RUSTDESK_CORE_MAIN rustdesk_core_main =

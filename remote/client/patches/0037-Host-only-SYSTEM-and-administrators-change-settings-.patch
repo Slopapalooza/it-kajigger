@@ -1,0 +1,210 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 21:50:45 -0500
+Subject: [PATCH 37/54] Host: only SYSTEM and administrators change settings or
+ read secrets over IPC
+
+The server process (SYSTEM, in the signed-in user's session) serves the
+main IPC pipe, and upstream trusts every process of that session that
+runs this program. The command line refuses `--password`, `--option`,
+and `--config` to users who are not administrators, but the pipe
+itself checked nothing more, and the program can simply be started (or
+code put into one's own process). On a personal computer that is the
+owner; on a managed device it is the user the settings are locked
+against.
+
+- Opening the installed ITKJ-Remote.exe, with no tools at all, started
+  upstream's main window, which syncs the service's whole configuration
+  into the user's own profile: the device's private key, the verifier
+  of the session password (enough to log in, while it is set), and the
+  report address with its credential (enough to post reports for the
+  device, including chat attributed to the technician).
+- A process of that user could also set any option that is not fixed:
+  the rendezvous and API servers and key, the password, approve-mode,
+  verification-method, the enable-* permissions; replace the whole
+  configuration; or stop the server.
+- The service's own pipe admitted the same processes: `Close` stops
+  the service, `UserSid` moves the server to another Windows session.
+
+On the host, a peer that is neither SYSTEM nor an elevated
+administrator may now only read options (without the report address)
+and the state the connection window needs, and choose the microphone
+for a voice call. Writes, the configuration sync, the key pair, the
+password verifier and salt, the one-time password, and the unlock PIN
+are refused, and the service's pipe refuses such a peer altogether.
+The agent runs its commands as SYSTEM, so nothing it does changes. The
+host also no longer opens a window when started without arguments.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/core_main.rs        |  6 ++++
+ src/ipc.rs              | 80 +++++++++++++++++++++++++++++++++++++++++
+ src/ipc/auth.rs         | 10 ++++++
+ src/platform/windows.rs | 11 ++++++
+ 4 files changed, 107 insertions(+)
+
+diff --git a/src/core_main.rs b/src/core_main.rs
+index 532ec8ec2..deea6dc0c 100644
+--- a/src/core_main.rs
++++ b/src/core_main.rs
+@@ -221,6 +221,12 @@ pub fn core_main() -> Option<CoreMainAction> {
+         crate::platform::elevate_or_run_as_system(click_setup, _is_elevate, _is_run_as_system);
+         return None;
+     }
++    // ITKJ Remote: the host has no window of its own to open. Started without arguments it
++    // would open upstream's main window, which syncs the service's settings into the user's
++    // profile; the agent always passes a command.
++    if args.is_empty() && crate::itkj::is_host() {
++        return None;
++    }
+     if args.is_empty() || crate::common::is_empty_uni_link(&args[0]) {
+         #[cfg(target_os = "macos")]
+         {
+diff --git a/src/ipc.rs b/src/ipc.rs
+index 8485c1c78..763e4b5e0 100644
+--- a/src/ipc.rs
++++ b/src/ipc.rs
+@@ -642,6 +642,10 @@ pub(crate) async fn start_with_listener(postfix: &str, mut incoming: Incoming) {
+                             continue;
+                         }
+                     }
++                    // ITKJ Remote: see `host_request_for_unprivileged_peer`.
++                    #[cfg(windows)]
++                    let restricted =
++                        postfix.is_empty() && crate::itkj::is_host() && !stream.peer_is_privileged();
+                     tokio::spawn(async move {
+                         loop {
+                             match stream.next().await {
+@@ -650,6 +654,26 @@ pub(crate) async fn start_with_listener(postfix: &str, mut incoming: Incoming) {
+                                     break;
+                                 }
+                                 Ok(Some(data)) => {
++                                    #[cfg(windows)]
++                                    if restricted {
++                                        match host_request_for_unprivileged_peer(&data) {
++                                            UnprivilegedRequest::Allowed => {}
++                                            UnprivilegedRequest::Refused => {
++                                                log::warn!(
++                                                    "Refused an IPC request that needs SYSTEM or an administrator: {:?}",
++                                                    std::mem::discriminant(&data)
++                                                );
++                                                refuse_unprivileged_request(&data, &mut stream).await;
++                                                continue;
++                                            }
++                                            UnprivilegedRequest::OptionsWithoutSecrets => {
++                                                let mut options = Config::get_options();
++                                                options.remove("api-server");
++                                                allow_err!(stream.send(&Data::Options(Some(options))).await);
++                                                continue;
++                                            }
++                                        }
++                                    }
+                                     // On Linux/macOS, the protected `_service` channel is used only for
+                                     // syncing config between root service and the active user process.
+                                     //
+@@ -850,6 +874,62 @@ impl Drop for CheckIfRestart {
+     }
+ }
+ 
++/// ITKJ Remote: what a process without SYSTEM or administrator rights may ask of the host's
++/// main IPC. Upstream trusts every process of the signed-in user that runs this program (the
++/// program can simply be started, and code put into one's own process), because on a personal
++/// computer that user owns the installation. On a managed device the signed-in user is not
++/// meant to change the module or read its secrets: merely opening the installed program used to
++/// copy the service's whole configuration, with the device's private key, the session password's
++/// verifier, and the report address with its credential, into the user's own profile. Such a
++/// process may still read options (without the report address) and the state the connection
++/// window shows, and choose the microphone for a voice call.
++#[cfg(windows)]
++enum UnprivilegedRequest {
++    Allowed,
++    Refused,
++    OptionsWithoutSecrets,
++}
++
++#[cfg(windows)]
++fn host_request_for_unprivileged_peer(data: &Data) -> UnprivilegedRequest {
++    match data {
++        Data::Close
++        | Data::ConfirmedKey(_)
++        | Data::Socks(Some(_))
++        | Data::Options(Some(_))
++        | Data::SyncConfig(_)
++        | Data::TrustedDeviceManagement(_)
++        | Data::InstallOption(Some(_))
++        | Data::HwCodecConfig(Some(_))
++        | Data::WaylandScreencastRestoreToken(_) => UnprivilegedRequest::Refused,
++        Data::Config((name, Some(_))) if name != "voice-call-input" => UnprivilegedRequest::Refused,
++        Data::Config((name, None))
++            if matches!(
++                name.as_str(),
++                "temporary-password" | "permanent-password-storage-and-salt" | "salt" | "unlock-pin"
++            ) =>
++        {
++            UnprivilegedRequest::Refused
++        }
++        Data::Options(None) => UnprivilegedRequest::OptionsWithoutSecrets,
++        _ => UnprivilegedRequest::Allowed,
++    }
++}
++
++/// Answers a refused request where the caller waits for an answer, so it does not hang.
++#[cfg(windows)]
++async fn refuse_unprivileged_request(data: &Data, stream: &mut Connection) {
++    match data {
++        Data::Config((name, None)) => {
++            allow_err!(stream.send(&Data::Config((name.clone(), None))).await);
++        }
++        Data::Config((name, Some(_))) if name == "permanent-password" => {
++            allow_err!(stream.send(&Data::Config((name.clone(), Some("N".to_owned())))).await);
++        }
++        _ => {}
++    }
++}
++
+ async fn handle(data: Data, stream: &mut Connection) {
+     match data {
+         Data::SystemInfo(_) => {
+diff --git a/src/ipc/auth.rs b/src/ipc/auth.rs
+index 06a9597e4..d94d00c7f 100644
+--- a/src/ipc/auth.rs
++++ b/src/ipc/auth.rs
+@@ -731,6 +731,16 @@ where
+ 
+ #[cfg(windows)]
+ impl ConnectionTmpl<parity_tokio_ipc::Connection> {
++    /// ITKJ Remote: whether the process at the other end runs as SYSTEM or as an elevated
++    /// administrator. False when that cannot be determined.
++    pub(crate) fn peer_is_privileged(&self) -> bool {
++        let Some(pid) = self.peer_pid() else {
++            return false;
++        };
++        crate::platform::windows::is_process_running_as_system(pid).unwrap_or(false)
++            || crate::platform::windows::is_elevated(Some(pid)).unwrap_or(false)
++    }
++
+     fn peer_pid(&self) -> Option<u32> {
+         let pipe_handle = self.inner.get_ref().as_raw_handle();
+         if pipe_handle.is_null() {
+diff --git a/src/platform/windows.rs b/src/platform/windows.rs
+index 6b1b71506..6664de341 100644
+--- a/src/platform/windows.rs
++++ b/src/platform/windows.rs
+@@ -649,6 +649,17 @@ fn authorize_service_scoped_ipc_connection(
+             );
+         return false;
+     }
++    // ITKJ Remote: the service's pipe stops the service (`Close`) and moves the server process
++    // to another Windows session (`UserSid`). Only the server process (SYSTEM) and an
++    // administrator's commands use it; the signed-in user of the session, whom upstream also
++    // admits, may not.
++    if crate::itkj::is_host() && !stream.peer_is_privileged() {
++        log::warn!(
++            "Rejected a connection on the service's IPC channel from a process that is neither SYSTEM nor elevated: peer_pid={:?}",
++            peer_pid
++        );
++        return false;
++    }
+     true
+ }
+ 

@@ -1,0 +1,159 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 00:25:18 -0500
+Subject: [PATCH] Pass the technician's name from the session token to the
+ device
+
+The device's connection window named the controlling side by what the
+viewer says about itself. The IT-Kajigger server now signs the
+technician's display name into the session token as the optional "name",
+and hbbs passes it to the device with the session reference:
+ControlledContext.conn_audit_ref becomes "<sid>|<name>". The protocol has
+no field for the name, and this leaves libs/hbb_common unpatched. The
+ITKJ Remote module splits the value, reports the reference alone, and
+shows the name. The name is reduced to one line of at most 64 characters;
+without one, the reference is sent alone as before. A token whose sid
+contains the separator is refused as malformed.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/itkj.rs | 68 +++++++++++++++++++++++++++++++++++++++++++++++++----
+ 1 file changed, 64 insertions(+), 4 deletions(-)
+
+diff --git a/src/itkj.rs b/src/itkj.rs
+index 2b2af43..0797dd6 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -3,9 +3,10 @@
+ //! A controlling client must present a short-lived token issued by the IT-Kajigger server
+ //! before hbbs tells the target device anything about it. The token is
+ //! `base64url(payload) "." base64url(signature)` without padding, where the payload is the JSON
+-//! `{"v":1,"sid":"<session id>","id":"<target ID, digits>","exp":<unix seconds>,"perm":{...}}`
++//! `{"v":1,"sid":"<session id>","id":"<target ID, digits>","exp":<unix seconds>,"perm":{...},"name":"..."}`
+ //! and the signature is Ed25519 over the ASCII bytes of the first part. `perm` is optional:
+-//! `{"clipboard": bool, "file_transfer": bool, "audio": bool}`, any subset.
++//! `{"clipboard": bool, "file_transfer": bool, "audio": bool}`, any subset. `name` is optional:
++//! the technician's display name, which the target device shows to its user.
+ //!
+ //! A token is not single-use: a client repeats its request, and follows a punch hole request
+ //! with a relay request, all with the same token. What limits it is its short life and the one
+@@ -49,6 +50,9 @@ const KEY_RESPONSE_MAX: usize = 4096;
+ pub const CLOCK_SKEW_SECS: i64 = 30;
+ const MAX_TOKEN_LEN: usize = 1024;
+ const MAX_ID_LEN: usize = 32;
++const MAX_NAME_CHARS: usize = 64;
++/// Between the session reference and the technician's name in `conn_audit_ref`.
++const NAME_SEPARATOR: char = '|';
+ 
+ /// Failed token checks allowed per source address in one window before it is locked out.
+ const DEFAULT_FAIL_LIMIT: u32 = 10;
+@@ -118,6 +122,7 @@ struct Payload {
+     id: String,
+     exp: i64,
+     perm: Option<Perm>,
++    name: Option<String>,
+ }
+ 
+ #[derive(Debug, Deserialize)]
+@@ -152,6 +157,8 @@ pub struct Session {
+     pub exp: i64,
+     /// See `Perm::bitmap`. 0 when the token sets no permission.
+     pub permissions: u64,
++    /// The technician's display name, cleaned by `clean_name`. Empty when the token has none.
++    pub name: String,
+ }
+ 
+ impl Session {
+@@ -166,18 +173,37 @@ impl Session {
+         })
+     }
+ 
+-    /// The device reports the connection to the IT-Kajigger server under this reference.
++    /// The device reports the connection to the IT-Kajigger server under this reference. The
++    /// protocol has no field for the technician's name, so it follows the reference after a
++    /// `|`; the ITKJ Remote module splits the two, reports the reference alone, and shows the
++    /// name in its connection window.
+     pub fn controlled_context(&self) -> MessageField<ControlledContext> {
+         if self.sid.is_empty() {
+             return MessageField::none();
+         }
++        let conn_audit_ref = if self.name.is_empty() {
++            self.sid.clone()
++        } else {
++            format!("{}{NAME_SEPARATOR}{}", self.sid, self.name)
++        };
+         MessageField::some(ControlledContext {
+-            conn_audit_ref: self.sid.clone(),
++            conn_audit_ref,
+             ..Default::default()
+         })
+     }
+ }
+ 
++/// A name fit to show to the device's user: one line, no control characters, at most
++/// `MAX_NAME_CHARS` characters.
++fn clean_name(name: &str) -> String {
++    name.chars()
++        .filter(|c| !c.is_control())
++        .take(MAX_NAME_CHARS)
++        .collect::<String>()
++        .trim()
++        .to_owned()
++}
++
+ #[inline]
+ fn decode_base64url(s: &str) -> Option<Vec<u8>> {
+     if s.is_empty() || s.contains('=') {
+@@ -236,11 +262,14 @@ pub fn verify_token(
+         return Err(Refusal::Expired);
+     }
+     match (normalize_id(&payload.id), normalize_id(requested_id)) {
++        // A session reference never contains the separator; one that does is not ours.
++        (Some(_), Some(_)) if payload.sid.contains(NAME_SEPARATOR) => Err(Refusal::Malformed),
+         (Some(granted), Some(requested)) if granted == requested => Ok(Session {
+             sid: payload.sid,
+             id: granted,
+             exp: payload.exp,
+             permissions: payload.perm.map(|p| p.bitmap()).unwrap_or(0),
++            name: payload.name.as_deref().map(clean_name).unwrap_or_default(),
+         }),
+         _ => Err(Refusal::WrongId),
+     }
+@@ -962,6 +991,37 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn the_technician_name_follows_the_session_reference() {
++        let (pk, sk) = sign::gen_keypair();
++        let session_named = |sid: &str, name: serde_json::Value| {
++            let payload =
++                serde_json::json!({ "v": 1, "sid": sid, "id": ID, "exp": NOW + 120, "name": name });
++            verify_token(&sign_token(&payload.to_string(), &sk), ID, &pk, NOW)
++        };
++        let session = session_named("s-1", serde_json::json!("Dana Smith")).unwrap();
++        assert_eq!(session.name, "Dana Smith");
++        assert_eq!(
++            session.controlled_context().unwrap().conn_audit_ref,
++            "s-1|Dana Smith"
++        );
++        // One line of at most 64 characters, whatever the token says.
++        let session = session_named("s-1", serde_json::json!("  Dana\r\n\tSmith  ")).unwrap();
++        assert_eq!(session.name, "DanaSmith");
++        let long = session_named("s-1", serde_json::json!("é".repeat(200))).unwrap();
++        assert_eq!(long.name.chars().count(), 64);
++        // No name, an empty one, or null: the reference alone, as before.
++        for name in [serde_json::json!(""), serde_json::json!("  "), serde_json::Value::Null] {
++            let session = session_named("s-1", name).unwrap();
++            assert_eq!(session.controlled_context().unwrap().conn_audit_ref, "s-1");
++        }
++        // A reference with the separator in it would be read as reference and name.
++        assert_eq!(
++            session_named("s-1|Mallory", serde_json::Value::Null),
++            Err(Refusal::Malformed)
++        );
++    }
++
+     #[test]
+     fn a_session_without_a_token_stamps_nothing() {
+         let session = Session::default();

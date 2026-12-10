@@ -1,0 +1,41 @@
+[package]
+name = "kajigger-tray"
+description = "IT-Kajigger per-user tray helper"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+build = "build.rs"
+
+[[bin]]
+name = "itkj-tray"
+path = "src/main.rs"
+
+[dependencies]
+kajigger-common.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+png = "0.17"
+# Desktop previews (protocol section 13). No dependencies of its own; its DCT is derived from the Independent JPEG
+# Group's code (see agent/README.md for the acknowledgment the IJG license asks for).
+jpeg-encoder = { version = "0.7", default-features = false, features = ["std"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Graphics_Gdi",
+  "Win32_Storage_Xps",
+  "Win32_System_LibraryLoader",
+  "Win32_System_StationsAndDesktops",
+  "Win32_System_Threading",
+  "Win32_UI_WindowsAndMessaging",
+  "Win32_UI_Shell",
+  "Win32_UI_Controls",
+  "Win32_UI_HiDpi",
+  "Win32_UI_Input_KeyboardAndMouse",
+] }
+
+[build-dependencies]
+winresource = "0.1"
+png = "0.17"

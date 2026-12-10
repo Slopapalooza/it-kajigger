@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 19:43:39 -0500
+Subject: [PATCH 07/15] Do not register a link scheme or file type handler for
+ the host
+
+The installer registered HKCR\<app> as a URL protocol and an open command
+for .<app> files for every install. The host is incoming only and has
+nothing to open, so on a managed device this was only a way for a web
+page or document to start it. The host now skips both; the viewer still
+registers itkj-remote-viewer:// and its file type.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/platform/windows.rs | 25 ++++++++++++++++++-------
+ 1 file changed, 18 insertions(+), 7 deletions(-)
+
+diff --git a/src/platform/windows.rs b/src/platform/windows.rs
+index f49bbd957..17c33f2b0 100644
+--- a/src/platform/windows.rs
++++ b/src/platform/windows.rs
+@@ -1640,12 +1640,14 @@ fn get_after_install(
+         })
+         .unwrap_or_default();
+ 
+-    format!("
+-    chcp 65001
+-    reg add HKEY_CLASSES_ROOT\\.{ext} /f
+-    {desktop_shortcuts}
+-    {start_menu_shortcuts}
+-    {reg_printer}
++    // ITKJ Remote: only the viewer opens links and recordings. The host registers neither the
++    // link scheme nor an open command for its file type, so nothing on a managed device can
++    // start it by following a link. The HKCR\.<ext> key itself stays for both flavors: the
++    // installer keeps its own options there.
++    let open_handlers = if crate::itkj::is_host() {
++        "".to_owned()
++    } else {
++        format!("
+     reg add HKEY_CLASSES_ROOT\\.{ext}\\DefaultIcon /f
+     reg add HKEY_CLASSES_ROOT\\.{ext}\\DefaultIcon /f /ve /t REG_SZ  /d \"\\\"{nested_exe}\\\",0\"
+     reg add HKEY_CLASSES_ROOT\\.{ext}\\shell /f
+@@ -1657,7 +1659,16 @@ fn get_after_install(
+     reg add HKEY_CLASSES_ROOT\\{ext}\\shell /f
+     reg add HKEY_CLASSES_ROOT\\{ext}\\shell\\open /f
+     reg add HKEY_CLASSES_ROOT\\{ext}\\shell\\open\\command /f
+-    reg add HKEY_CLASSES_ROOT\\{ext}\\shell\\open\\command /f /ve /t REG_SZ /d \"\\\"{nested_exe}\\\" \\\"%%1\\\"\"
++    reg add HKEY_CLASSES_ROOT\\{ext}\\shell\\open\\command /f /ve /t REG_SZ /d \"\\\"{nested_exe}\\\" \\\"%%1\\\"\"")
++    };
++
++    format!("
++    chcp 65001
++    reg add HKEY_CLASSES_ROOT\\.{ext} /f
++    {desktop_shortcuts}
++    {start_menu_shortcuts}
++    {reg_printer}
++    {open_handlers}
+     reg add HKEY_CLASSES_ROOT\\.{ext} /f /v FIREWALLRULES /t REG_SZ /d \"{firewall_rules}\"
+     if not \"%errorlevel%\"==\"0\" echo WARNING: Failed to save FIREWALLRULES. Continuing installation; future upgrades may use the default. 1>&2
+     if \"{firewall_rules}\"==\"1\" (

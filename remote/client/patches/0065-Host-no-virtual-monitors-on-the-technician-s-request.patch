@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 23:25:04 -0500
+Subject: [PATCH 65/76] Host: no virtual monitors on the technician's request
+
+Any session could ask the device to plug in a virtual monitor, whatever
+its permissions and whatever the session token allowed: the module
+then installed its virtual display driver as SYSTEM and added up to
+four monitors the device's user cannot see. Windows moved onto them
+are out of the user's view while the technician works there, which is
+what privacy mode does, and privacy mode is not offered so that the
+user always sees what is done on their computer.
+
+The host now ignores the request. It still plugs a virtual monitor in
+by itself when the device has no display at all, so a headless device
+can be reached as before.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/itkj.rs              | 10 ++++++++++
+ src/server/connection.rs |  3 ++-
+ 2 files changed, 12 insertions(+), 1 deletion(-)
+
+diff --git a/src/itkj.rs b/src/itkj.rs
+index 03afd425b..ed400bdd3 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -149,6 +149,16 @@ pub fn is_privacy_mode_available() -> bool {
+ 
+ pub const PRIVACY_MODE_UNAVAILABLE: &str = "Privacy mode is not available in this build";
+ 
++/// Whether a technician may plug virtual monitors into the device from the viewer. Upstream lets
++/// any session do it, whatever its permissions: the module installs its virtual display driver
++/// as SYSTEM and adds up to four monitors the device's user cannot see, so windows moved onto
++/// them are out of the user's view, which is what privacy mode does and why it is not offered.
++/// The host plugs one in by itself only when the device has no display at all (upstream's
++/// headless support), which stays.
++pub fn viewer_adds_virtual_displays() -> bool {
++    !is_host()
++}
++
+ /// Whether a heartbeat reply from the API server may change this installation's settings
+ /// (upstream's "strategy", which its paid server uses to push options). Never: the RMM agent is
+ /// the only one that configures the module, and IT-Kajigger sends no strategy. Taking one would
+diff --git a/src/server/connection.rs b/src/server/connection.rs
+index ab68473aa..95fb7f3ce 100644
+--- a/src/server/connection.rs
++++ b/src/server/connection.rs
+@@ -4164,7 +4164,8 @@ impl Connection {
+                     }
+                     #[cfg(windows)]
+                     Some(misc::Union::ToggleVirtualDisplay(t)) => {
+-                        if !self.view_camera {
++                        // ITKJ Remote: see `itkj::viewer_adds_virtual_displays`.
++                        if !self.view_camera && crate::itkj::viewer_adds_virtual_displays() {
+                             self.toggle_virtual_display(t).await;
+                         }
+                     }

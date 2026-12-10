@@ -1,0 +1,102 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 13:07:44 -0500
+Subject: [PATCH 84/99] Viewer: no camera, terminal, or TCP tunnel sessions
+
+Patch 0079 took the camera, the terminal, and TCP tunneling out of the
+connection box's menu, but a session's own toolbar still offered all
+three (View camera, Terminal (beta), TCP tunneling), as the lab run of
+2026-12-06 noted. IT-Kajigger's session tokens never grant them and the
+agent turns them off on every device, so each one only ever ended in
+the device's refusal.
+
+The session toolbar no longer offers them on the viewer, and the viewer
+now refuses to set up such a session at all: only remote control and
+file transfer sessions are added, whatever asks for one (a menu, the
+command line with --view-camera, --terminal, --port-forward, or --rdp,
+or a menu added later). The host opens no sessions and is unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ flutter/lib/common/widgets/toolbar.dart |  5 +++++
+ src/flutter.rs                          |  4 ++++
+ src/itkj.rs                             | 28 +++++++++++++++++++++++++
+ 3 files changed, 37 insertions(+)
+
+diff --git a/flutter/lib/common/widgets/toolbar.dart b/flutter/lib/common/widgets/toolbar.dart
+index 3fdb17c4c..567ec9483 100644
+--- a/flutter/lib/common/widgets/toolbar.dart
++++ b/flutter/lib/common/widgets/toolbar.dart
+@@ -624,6 +624,11 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
+           group: TMenuGroup.tools,
+           tip: 'Opens a file browser for copying files to and from the device.'),
+     );
++  }
++  // ITKJ Remote: the viewer opens no camera, terminal, or TCP tunnel
++  // sessions (itkj::opens_session): IT-Kajigger's session tokens never grant
++  // them, and every device refuses them.
++  if (isDefaultConn && isDesktop && !isItkjViewer) {
+     v.add(
+       TTextMenu(
+           child: Text(translate('View camera')),
+diff --git a/src/flutter.rs b/src/flutter.rs
+index 31e6582e6..c0e78019d 100644
+--- a/src/flutter.rs
++++ b/src/flutter.rs
+@@ -1333,6 +1333,10 @@ pub fn session_add(
+     } else {
+         ConnType::DEFAULT_CONN
+     };
++    // ITKJ Remote: see `itkj::opens_session`.
++    if !crate::itkj::opens_session(conn_type) {
++        bail!(crate::itkj::ERR_SESSION_KIND);
++    }
+ 
+     // to-do: check the same id session.
+     if let Some(session) = sessions::get_session_by_session_id(&session_id) {
+diff --git a/src/itkj.rs b/src/itkj.rs
+index d133a97df..84a9c3d71 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -654,6 +654,19 @@ pub fn loggable_key(key: &str) -> String {
+         .collect()
+ }
+ 
++/// Whether this program opens a session of `conn_type`. The viewer opens remote desktop and
++/// file transfer sessions only. IT-Kajigger's session tokens never grant the camera, the
++/// terminal, or TCP tunnels (RDP included), and every device refuses them, so the viewer does not
++/// ask: not from its menus, not from the command line (`--view-camera`, `--terminal`,
++/// `--port-forward`, `--rdp`), and not from a menu a later change might add.
++pub fn opens_session(conn_type: hbb_common::rendezvous_proto::ConnType) -> bool {
++    use hbb_common::rendezvous_proto::ConnType;
++    !is_viewer() || matches!(conn_type, ConnType::DEFAULT_CONN | ConnType::FILE_TRANSFER)
++}
++
++pub const ERR_SESSION_KIND: &str =
++    "ITKJ Remote Viewer opens remote control and file transfer sessions only.";
++
+ /// Whether the viewer takes a file list the device sends for job `id`. Lists without a job (a
+ /// folder the technician browses, `id` 0 or less) are checked elsewhere. For a job, only a
+ /// download (`is_download_job`) or a delete on the device (`remove_job_is_remote` true) is the
+@@ -2076,6 +2089,21 @@ mod tests {
+         assert!(!is_setup_unpack_folder(Path::new(&app_name().to_lowercase()), Path::new("")));
+     }
+ 
++    #[test]
++    fn the_viewer_opens_remote_control_and_file_transfer_sessions_only() {
++        use hbb_common::rendezvous_proto::ConnType;
++        assert!(opens_session(ConnType::DEFAULT_CONN));
++        assert!(opens_session(ConnType::FILE_TRANSFER));
++        for other in [
++            ConnType::VIEW_CAMERA,
++            ConnType::TERMINAL,
++            ConnType::PORT_FORWARD,
++            ConnType::RDP,
++        ] {
++            assert_eq!(opens_session(other), !is_viewer(), "{other:?}");
++        }
++    }
++
+     #[test]
+     fn a_refused_setting_is_logged_by_a_cleaned_key() {
+         assert_eq!(loggable_key("temporary-password"), "temporary-password");

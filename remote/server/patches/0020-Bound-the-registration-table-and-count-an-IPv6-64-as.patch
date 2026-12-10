@@ -1,0 +1,123 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 23:30:56 -0500
+Subject: [PATCH 20/23] Bound the registration table and count an IPv6 /64 as
+ one source
+
+hbbs limits device registrations (RegisterPk) per source: 30 a minute and
+300 IDs a day. It kept an entry for every source that ever registered,
+and only the console's "ip-blocker" command dropped stale ones, so
+registrations from ever new addresses grew the table without end. They
+come over UDP, so the source can be forged where networks do not filter
+spoofed traffic, and every IPv6 address counted on its own, so one host
+with a /64 had 2^64 fresh sources for both limits.
+
+The limits now count an IPv6 /64 as one source, as the token lockout and
+the connection limits do. Above 10,000 entries the table drops stale ones
+(no registration for a day, as the console counts them) at most once a
+minute, and the IP change log with it; at 100,000 live entries a
+registration from a new source is refused with TOO_FREQUENT until
+entries go stale. Devices that are already registered keep their entry.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/rendezvous_server.rs | 63 +++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 62 insertions(+), 1 deletion(-)
+
+diff --git a/src/rendezvous_server.rs b/src/rendezvous_server.rs
+index 711e2d6..f5b8992 100644
+--- a/src/rendezvous_server.rs
++++ b/src/rendezvous_server.rs
+@@ -450,9 +450,12 @@ impl RendezvousServer {
+                     }
+                     let id = rk.id;
+                     let ip = addr.ip().to_string();
++                    // ITKJ: the registration limits count an IPv6 /64 as one source, as the
++                    // token lockout and the connection limits do.
++                    let source = crate::itkj::FailureLimiter::source(addr.ip()).to_string();
+                     if id.len() < 6 || id.len() > MAX_PEER_ID_LEN {
+                         return send_rk_res(socket, addr, UUID_MISMATCH).await;
+-                    } else if !self.check_ip_blocker(&ip, &id).await {
++                    } else if !self.check_ip_blocker(&source, &id).await {
+                         return send_rk_res(socket, addr, TOO_FREQUENT).await;
+                     }
+                     let peer = self.pm.get_or(&id).await;
+@@ -1155,6 +1158,13 @@ impl RendezvousServer {
+     async fn check_ip_blocker(&self, ip: &str, id: &str) -> bool {
+         let mut lock = IP_BLOCKER.lock().await;
+         let now = Instant::now();
++        // ITKJ: upstream kept an entry for every source that ever registered and only the
++        // console's "ip-blocker" command dropped stale ones, so registrations from ever new
++        // addresses (UDP, so the source can be forged) grew the table without end.
++        if !lock.contains_key(ip) && !make_room_in_ip_blocker(&mut lock, now) {
++            log::warn!("ITKJ refused a registration from a new source: the registration table is full");
++            return false;
++        }
+         if let Some(old) = lock.get_mut(ip) {
+             let counter = &mut old.0;
+             if counter.1.elapsed().as_secs() > IP_BLOCK_DUR {
+@@ -1657,6 +1667,39 @@ async fn test_hbbs(addr: SocketAddr) -> ResultType<()> {
+     }
+ }
+ 
++/// ITKJ: sources IP_BLOCKER holds before stale ones are dropped (at most once a minute), and
++/// the most it holds at all. A full table refuses registrations from new sources (existing
++/// devices keep theirs) until entries go stale: a day after a source's last registration, as
++/// the console's "ip-blocker" command counts it.
++const IP_BLOCKER_PRUNE_AT: usize = 10_000;
++const IP_BLOCKER_MAX: usize = 100_000;
++const IP_BLOCKER_PRUNE_EVERY: Duration = Duration::from_secs(60);
++static IP_BLOCKER_PRUNED: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
++
++/// Whether IP_BLOCKER has room for one more source, dropping stale entries first when it is
++/// large. Also drops IP_CHANGES entries the console would drop.
++fn make_room_in_ip_blocker(
++    blocker: &mut HashMap<String, ((u32, Instant), (std::collections::HashSet<String>, Instant))>,
++    now: Instant,
++) -> bool {
++    if blocker.len() < IP_BLOCKER_PRUNE_AT {
++        return true;
++    }
++    let mut pruned = IP_BLOCKER_PRUNED.lock().unwrap_or_else(|e| e.into_inner());
++    let due = pruned.map(|t| now.duration_since(t) >= IP_BLOCKER_PRUNE_EVERY).unwrap_or(true);
++    if due || blocker.len() >= IP_BLOCKER_MAX {
++        *pruned = Some(now);
++        blocker.retain(|_, (a, b)| {
++            now.duration_since(a.1).as_secs() <= IP_BLOCK_DUR
++                || now.duration_since(b.1).as_secs() <= DAY_SECONDS
++        });
++        if let Ok(mut changes) = IP_CHANGES.try_lock() {
++            changes.retain(|_, v| v.0.elapsed().as_secs() < IP_CHANGE_DUR_X2 && v.1.len() > 1);
++        }
++    }
++    blocker.len() < IP_BLOCKER_MAX
++}
++
+ /// ITKJ: the token hbbs verified for this request, for the device to verify itself (see
+ /// `itkj_fields`). A device that checks it no longer has to trust whoever sent it the datagram:
+ /// a forged `PunchHole` carries no valid token. Only a verified token is passed on (none
+@@ -1850,6 +1893,24 @@ mod tests {
+         assert!(take_if_waiting_for(&mut waiting, viewer, "", true, id_of).is_some());
+     }
+ 
++    #[test]
++    fn the_registration_table_is_bounded() {
++        let mut blocker = HashMap::new();
++        let now = Instant::now();
++        let fresh = ((1, now), (Default::default(), now));
++        for i in 0..IP_BLOCKER_MAX {
++            assert!(make_room_in_ip_blocker(&mut blocker, now), "{i}");
++            blocker.insert(format!("source-{i}"), fresh.clone());
++        }
++        // Full of live sources: a new one is refused, the table does not grow.
++        assert!(!make_room_in_ip_blocker(&mut blocker, now));
++        assert_eq!(blocker.len(), IP_BLOCKER_MAX);
++        // Once they are stale, they make room.
++        let later = now + Duration::from_secs(DAY_SECONDS + IP_BLOCK_DUR + 1);
++        assert!(make_room_in_ip_blocker(&mut blocker, later));
++        assert!(blocker.is_empty());
++    }
++
+     #[test]
+     fn a_ticket_covers_the_pair_id_the_viewer_will_use() {
+         // The device starts the relay after a punch hole request and names itself.

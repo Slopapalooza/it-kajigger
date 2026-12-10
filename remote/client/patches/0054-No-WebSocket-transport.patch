@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 22:15:13 -0500
+Subject: [PATCH 54/54] No WebSocket transport
+
+With `allow-websocket` on, the connection to the rendezvous server goes
+over a WebSocket, and `secure_tcp`/`secure_tcp_required` return at once
+without a key exchange, on the assumption that the WebSocket is already
+encrypted. That holds for wss:// only. On ws:// the viewer would send
+its session token in clear text despite the previous commit, and the
+device's rendezvous messages would arrive unauthenticated.
+
+The option is only a default upstream, which the viewer's settings page
+can change. It is now fixed off in both flavors. IT-Kajigger's
+rendezvous server publishes no WebSocket ports, so nothing that works
+today stops working. (Pointed out by the server fork's review.)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/itkj.rs | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/src/itkj.rs b/src/itkj.rs
+index 20c9faefe..325df3249 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -258,6 +258,11 @@ pub fn apply_build_configuration() {
+         "N",
+     );
+     set(&config::OVERWRITE_SETTINGS, keys::OPTION_DIRECT_SERVER, "N");
++    // No WebSocket transport. With it on, the rendezvous connection skips its own key exchange
++    // (the WebSocket is taken to be encrypted already), also over plain `ws://`, so the viewer
++    // would send its session token in clear text, and the device would take its rendezvous
++    // messages unauthenticated. IT-Kajigger's rendezvous server publishes no WebSocket ports.
++    set(&config::OVERWRITE_SETTINGS, keys::OPTION_ALLOW_WEBSOCKET, "N");
+ 
+     if is_viewer() {
+         set(&config::HARD_SETTINGS, "conn-type", "outgoing");

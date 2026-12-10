@@ -1,0 +1,5 @@
+# Server key pair and database, local settings, and test keys never belong in the repository.
+data/
+.env
+test-token-key
+*.log

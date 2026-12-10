@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 19:37:16 -0500
+Subject: [PATCH 02/15] Stop the executable name from choosing the servers
+
+get_license_from_exe_name() now always returns an error, so a renamed
+executable (host=...,key=... in the file name, the encoded blob, or the
+RUSTDESK_APPNAME variable of the portable wrapper) can no longer redirect
+a host or viewer to another rendezvous, relay, or API server. The --config
+command line is unaffected: it parses its own argument.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/platform/windows.rs | 11 ++++-------
+ 1 file changed, 4 insertions(+), 7 deletions(-)
+
+diff --git a/src/platform/windows.rs b/src/platform/windows.rs
+index d7d194a6a..6666c4345 100644
+--- a/src/platform/windows.rs
++++ b/src/platform/windows.rs
+@@ -1,6 +1,5 @@
+ use super::{validate_install_app_name, CursorData, ResultType};
+ use crate::{
+-    common::PORTABLE_APPNAME_RUNTIME_ENV_KEY,
+     custom_server::*,
+     ipc,
+     privacy_mode::win_topmost_window::{self, WIN_TOPMOST_INJECTED_PROCESS_EXE},
+@@ -2210,12 +2209,10 @@ pub fn prepare_custom_client_update() -> ResultType<bool> {
+ }
+ 
+ pub fn get_license_from_exe_name() -> ResultType<CustomServer> {
+-    let mut exe = std::env::current_exe()?.to_str().unwrap_or("").to_owned();
+-    // if defined portable appname entry, replace original executable name with it.
+-    if let Ok(portable_exe) = std::env::var(PORTABLE_APPNAME_RUNTIME_ENV_KEY) {
+-        exe = portable_exe;
+-    }
+-    get_custom_server_from_string(&exe)
++    // ITKJ Remote: the name of the executable (or the RUSTDESK_APPNAME environment variable the
++    // portable wrapper sets) must not be able to choose the servers. The agent configures the
++    // host with `--config`; the viewer takes its server from the launch link.
++    bail!("Server settings in the executable name are not supported")
+ }
+ 
+ // We can't directly use `RegKey::set_value` to update the registry value, because it will fail with `ERROR_ACCESS_DENIED`

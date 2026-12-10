@@ -1,0 +1,55 @@
+{
+  "payload": {
+    "key_id": "3097e2dee2cb4a34",
+    "signature": "icNtsEfMzEy3/bT7M3MENRvqUG/IU8c5m22jMRPg+UL6hogpLuNcc5dbWGRbxhJwG+9bkNqwRRr3yfNjuAu4AQ==",
+    "statement": "eyJ2IjoxLCJzZXEiOjQsImtpbmQiOiJuYXRpdmVfYXR0ZW1wdCIsImF0IjoiMjAyNi0xMi0wMVQxMjowMDowMFoiLCJib290X2lkIjoiMGIwMDc1ZWQtNWVlZC00YzAwLTgwMDAtMDAwMDAwMDAwMDAxIiwiYm9keSI6eyJhdCI6IjIwMjYtMTItMDFUMTI6MDA6MDBaIiwiYXR0ZW1wdF9pZCI6ImE3N2UzOTcwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDYxMCIsImV2aWRlbmNlX2NsYXNzIjoiZGlzcGxheWVkIiwiaG9zdCI6eyJjcmVhdGVkX2F0IjoiMjAyNi0xMi0wMVQxMTo1OTo1MFoiLCJpbWFnZSI6IkM6XFxXaW5kb3dzXFxTeXN0ZW0zMlxcY29uc2VudC5leGUiLCJpbnRlZ3JpdHkiOiJzeXN0ZW0iLCJwYXJlbnRfaW1hZ2UiOiJDOlxcV2luZG93c1xcU3lzdGVtMzJcXHN2Y2hvc3QuZXhlIiwicGFyZW50X3NlcnZpY2UiOiJBcHBpbmZvIiwicGlkIjo0MjQyLCJzZXNzaW9uX2lkIjoxLCJzaWduZXIiOiJNaWNyb3NvZnQgV2luZG93cyIsInVzZXJfc2lkIjoiUy0xLTUtMTgiLCJ2ZXJpZmllZCI6dHJ1ZX0sImxvY2FsX2lkIjoiMWEwY2ExYTAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwNTEwIiwib2JzZXJ2YXRpb24iOnsiYXJndW1lbnRzIjpudWxsLCJjbHNpZCI6bnVsbCwiZGV0YWlsc19vcGVuZWQiOmZhbHNlLCJraW5kIjoicHJvZ3JhbSIsIm9yaWdpbiI6IkhhcmQgZHJpdmUgb24gdGhpcyBjb21wdXRlciIsInBhdGgiOm51bGwsInByb2dyYW1fbmFtZSI6InNldHVwLmV4ZSIsInB1Ymxpc2hlciI6IkNvbnRvc28gTHRkLiIsInB1Ymxpc2hlcl92ZXJpZmllZCI6bnVsbCwicmVhZF9hdCI6IjIwMjYtMTItMDFUMTE6NTk6NTVaIiwicmVhZGVyIjoidWlhIn0sInByZXZpZXciOiJzZW50IiwicHJvbXB0X2lkIjoiOWUwYjAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwNjEwIiwicmVhc29uX2NvZGUiOm51bGwsInJlcXVlc3RlciI6eyJsb2dvbl9pZCI6IjB4MDAwMDAwMDAwMDBhMWIyYyIsIm5hbWUiOiJwYXQiLCJzZXNzaW9uX2lkIjoxLCJzaWQiOiJTLTEtNS0yMS0xMDA0MzM2MzQ4LTExNzcyMzg5MTUtNjgyMDAzMzMwLTEwMDEifSwic3RhdGUiOiJ3YWl0aW5nIn19"
+  },
+  "statement": {
+    "at": "2026-12-01T12:00:00Z",
+    "body": {
+      "at": "2026-12-01T12:00:00Z",
+      "attempt_id": "a77e3970-0000-4000-8000-000000000610",
+      "evidence_class": "displayed",
+      "host": {
+        "created_at": "2026-12-01T11:59:50Z",
+        "image": "C:\\Windows\\System32\\consent.exe",
+        "integrity": "system",
+        "parent_image": "C:\\Windows\\System32\\svchost.exe",
+        "parent_service": "Appinfo",
+        "pid": 4242,
+        "session_id": 1,
+        "signer": "Microsoft Windows",
+        "user_sid": "S-1-5-18",
+        "verified": true
+      },
+      "local_id": "1a0ca1a0-0000-4000-8000-000000000510",
+      "observation": {
+        "arguments": null,
+        "clsid": null,
+        "details_opened": false,
+        "kind": "program",
+        "origin": "Hard drive on this computer",
+        "path": null,
+        "program_name": "setup.exe",
+        "publisher": "Contoso Ltd.",
+        "publisher_verified": null,
+        "read_at": "2026-12-01T11:59:55Z",
+        "reader": "uia"
+      },
+      "preview": "sent",
+      "prompt_id": "9e0b0000-0000-4000-8000-000000000610",
+      "reason_code": null,
+      "requester": {
+        "logon_id": "0x00000000000a1b2c",
+        "name": "pat",
+        "session_id": 1,
+        "sid": "S-1-5-21-1004336348-1177238915-682003330-1001"
+      },
+      "state": "waiting"
+    },
+    "boot_id": "0b0075ed-5eed-4c00-8000-000000000001",
+    "kind": "native_attempt",
+    "seq": 4,
+    "v": 1
+  }
+}

@@ -1,0 +1,67 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 22:04:37 -0500
+Subject: [PATCH 51/54] Install only into the program's folder under Program
+ Files
+
+The install page let the technician choose the install folder, and the
+installer took any path it was given. A new folder outside Program
+Files (anywhere under C:\, for example) inherits write access for every
+user of the computer, and the installer set no permissions of its own.
+Another user could then replace the program's libraries there, and
+they ran as the technician each time the viewer started and as
+administrator when the uninstaller ran. The same holds for the host,
+which runs from its folder as a SYSTEM service.
+
+The program now always goes into %ProgramFiles%\<app name>, which only
+administrators can change, and the install page shows that folder
+without a button to change it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ flutter/lib/desktop/pages/install_page.dart | 13 ++++---------
+ src/platform/windows.rs                     |  7 ++++++-
+ 2 files changed, 10 insertions(+), 10 deletions(-)
+
+diff --git a/flutter/lib/desktop/pages/install_page.dart b/flutter/lib/desktop/pages/install_page.dart
+index 9039d86b4..d89c9b7dc 100644
+--- a/flutter/lib/desktop/pages/install_page.dart
++++ b/flutter/lib/desktop/pages/install_page.dart
+@@ -183,15 +183,10 @@ class _InstallPageBodyState extends State<_InstallPageBody>
+                           contentPadding: EdgeInsets.all(0.75 * em),
+                         ),
+                       ).workaroundFreezeLinuxMint().marginOnly(right: 10),
+-                      Obx(
+-                        () => OutlinedButton.icon(
+-                          icon: Icon(Icons.folder_outlined, size: 16),
+-                          onPressed:
+-                              btnEnabled.value ? selectInstallPath : null,
+-                          style: buttonStyle,
+-                          label: Text(translate('Change Path')),
+-                        ),
+-                      ),
++                      // ITKJ Remote: the program always goes into its folder
++                      // under Program Files (see install_me), so the path cannot
++                      // be changed.
++                      const SizedBox.shrink(),
+                     ],
+                   ),
+                   TableRow(
+diff --git a/src/platform/windows.rs b/src/platform/windows.rs
+index 6664de341..26341f11f 100644
+--- a/src/platform/windows.rs
++++ b/src/platform/windows.rs
+@@ -1662,7 +1662,12 @@ pub fn install_me(options: &str, path: String, silent: bool, debug: bool) -> Res
+         bail!("Cannot install the EXE package over an existing MSI installation");
+     }
+     let uninstall_str = get_uninstall(false, false)?;
+-    let mut path = path.trim_end_matches('\\').to_owned();
++    // ITKJ Remote: always the default folder under Program Files, which only administrators can
++    // change. A folder chosen elsewhere (any new folder under C:\, say) inherits write access
++    // for every user, and both flavors run from it: the host as a SYSTEM service, the viewer as
++    // the technician, and the uninstaller elevated. The install page no longer offers a choice.
++    let _ = path;
++    let mut path = String::new();
+     let (subkey, _path, start_menu, exe) = get_default_install_info();
+     let mut exe = exe;
+     if path.is_empty() {

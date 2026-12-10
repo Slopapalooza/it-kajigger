@@ -1,0 +1,22 @@
+{
+  "manifest": {
+    "v": 2,
+    "kind": "app",
+    "route": "native_uac",
+    "identity": "temp_account",
+    "adapter_rev": 1,
+    "closure": "sid",
+    "sha256": null,
+    "arguments": null,
+    "working_dir": null,
+    "item_id": null,
+    "params": null,
+    "evidence_class": "displayed",
+    "path": null,
+    "program_name": "Contoso Label Setup",
+    "prompt_kind": "program",
+    "publisher": "Contoso Ltd."
+  },
+  "canonical": "{\"adapter_rev\":1,\"arguments\":null,\"closure\":\"sid\",\"evidence_class\":\"displayed\",\"identity\":\"temp_account\",\"item_id\":null,\"kind\":\"app\",\"params\":null,\"path\":null,\"program_name\":\"Contoso Label Setup\",\"prompt_kind\":\"program\",\"publisher\":\"Contoso Ltd.\",\"route\":\"native_uac\",\"sha256\":null,\"v\":2,\"working_dir\":null}",
+  "digest": "b2259c40c1ae735f7422ce54eb5d0567f81c09e37c92caa356d71ae67fa5b09e"
+}

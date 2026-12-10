@@ -1,0 +1,248 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 23:31:19 -0500
+Subject: [PATCH 73/76] Viewer: a session keeps the permissions of the token it
+ started with
+
+The viewer reads the session token's `perm` for what it exchanges with
+the device (clipboard, file clipboard, print jobs). It read the token
+stored for the device ID at that moment, and every link for that ID
+replaces the stored token before anything is checked (the viewer
+cannot verify tokens). A link sent to the technician during a live
+session, carrying a made-up token for the same device, therefore
+loosened what that session took from the device. A token whose `perm`
+could not be read also allowed everything.
+
+Each session now takes its token once, when it is set up, and keeps
+it. A permission counts only when that token allows it; a session with
+a token the viewer cannot read, or that does not name the permission,
+gets nothing. A session without a token goes by the device's word, as
+before.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/client.rs               |  1 +
+ src/client/io_loop.rs       | 18 +++-----
+ src/itkj.rs                 | 82 +++++++++++++++++++++++++++++--------
+ src/ui_session_interface.rs |  8 ++--
+ 4 files changed, 76 insertions(+), 33 deletions(-)
+
+diff --git a/src/client.rs b/src/client.rs
+index 7734b66f5..d884ad5ca 100644
+--- a/src/client.rs
++++ b/src/client.rs
+@@ -3047,6 +3047,7 @@ impl LoginConfigHandler {
+             }
+         }
+         self.session_id = sid;
++        crate::itkj::latch_session_token(sid, &self.id);
+         self.supported_encoding = Default::default();
+         self.clear_restarting_remote_device();
+         // Three scopes: what was decided about this PEER, what this CLIENT is set up as (proxy),
+diff --git a/src/client/io_loop.rs b/src/client/io_loop.rs
+index 9398a17da..6991305e1 100644
+--- a/src/client/io_loop.rs
++++ b/src/client/io_loop.rs
+@@ -522,10 +522,7 @@ impl<T: InvokeUiSession> Remote<T> {
+                     // ITKJ Remote: and only when the session token allows file transfer.
+                     let file_transfer_enabled =
+                         self.handler.lc.read().unwrap().enable_file_copy_paste.v
+-                            && crate::itkj::viewer_accepts_from_device(
+-                                &self.handler.lc.read().unwrap().id,
+-                                "file_transfer",
+-                            );
++                            && crate::itkj::viewer_accepts_from_device(&self.handler.lc.read().unwrap(), "file_transfer");
+                     let view_only = self.handler.lc.read().unwrap().view_only.v;
+                     let files_offered = !view_only && server_file_transfer_enabled && file_transfer_enabled;
+                     // ITKJ Remote: an answer with clipboard data goes out only while the device
+@@ -1892,7 +1889,7 @@ impl<T: InvokeUiSession> Remote<T> {
+                         // ITKJ Remote: not when the session token denies the clipboard.
+                         !lc.disable_clipboard.v
+                             && !lc.view_only.v
+-                            && crate::itkj::viewer_accepts_from_device(&lc.id, "clipboard")
++                            && crate::itkj::viewer_accepts_from_device(&lc, "clipboard")
+                     };
+                     if clipboard_allowed {
+                         #[cfg(all(
+@@ -1933,7 +1930,7 @@ impl<T: InvokeUiSession> Remote<T> {
+                         // ITKJ Remote: not when the session token denies the clipboard.
+                         !lc.disable_clipboard.v
+                             && !lc.view_only.v
+-                            && crate::itkj::viewer_accepts_from_device(&lc.id, "clipboard")
++                            && crate::itkj::viewer_accepts_from_device(&lc, "clipboard")
+                     };
+                     if clipboard_allowed {
+                         #[cfg(all(
+@@ -2548,9 +2545,7 @@ impl<T: InvokeUiSession> Remote<T> {
+                             #[cfg(not(feature = "flutter"))]
+                             let action = "";
+                             if action == "dismiss"
+-                                || !crate::itkj::viewer_takes_print_jobs(
+-                                    &self.handler.lc.read().unwrap().id,
+-                                )
++                                || !crate::itkj::viewer_takes_print_jobs(&self.handler.lc.read().unwrap())
+                             {
+                                 // Just ignore the incoming print job.
+                             } else {
+@@ -2885,10 +2880,7 @@ impl<T: InvokeUiSession> Remote<T> {
+         let is_stopping_allowed = clip.is_beginning_message();
+         // ITKJ Remote: not when the session token denies file transfer.
+         let file_transfer_enabled = self.handler.is_file_clipboard_required()
+-            && crate::itkj::viewer_accepts_from_device(
+-                &self.handler.lc.read().unwrap().id,
+-                "file_transfer",
+-            );
++            && crate::itkj::viewer_accepts_from_device(&self.handler.lc.read().unwrap(), "file_transfer");
+         let stop = is_stopping_allowed && !file_transfer_enabled;
+         // ITKJ Remote: a request for data from this side's clipboard is answered only for a
+         // format this viewer offered the device (its file formats), and only while file
+diff --git a/src/itkj.rs b/src/itkj.rs
+index 06aa9e729..fa7c0c506 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -440,17 +440,47 @@ fn token_permission(token: &str, permission: &str) -> Option<bool> {
+     payload.get("perm")?.get(permission)?.as_bool()
+ }
+ 
+-/// Whether the viewer takes `permission` from the device in the session with `peer`: the
+-/// device's clipboard (`clipboard`) or its file clipboard (`file_transfer`). The viewer goes by
+-/// what the device says it allows, and a compromised device can say anything; the session token
+-/// from IT-Kajigger says what the session may do. When it denies a permission, the viewer
+-/// refuses what the device sends under it, so a device cannot overwrite the technician's
+-/// clipboard in a session whose policy turns the clipboard off.
+-pub fn viewer_accepts_from_device(peer: &str, permission: &str) -> bool {
+-    if !is_viewer() {
+-        return true;
++lazy_static::lazy_static! {
++    // Session (`LoginConfigHandler::session_id`) -> the token it was set up with.
++    static ref SESSION_TOKENS: Mutex<HashMap<u64, String>> = Default::default();
++}
++
++/// Called when the viewer sets up a session with `peer`: the token its permissions are read
++/// from for as long as the session lasts. The stored token of a device ID is replaced by every
++/// link for that ID, before anything is checked (the viewer cannot verify tokens), so a link
++/// sent to the technician during a live session could otherwise loosen what that session takes
++/// from the device.
++pub fn latch_session_token(session_id: u64, peer: &str) {
++    if is_viewer() {
++        session_token(session_id, peer);
+     }
+-    token_permission(&rendezvous_token(bare_peer_id(peer)), permission) != Some(false)
++}
++
++fn session_token(session_id: u64, peer: &str) -> String {
++    SESSION_TOKENS
++        .lock()
++        .unwrap()
++        .entry(session_id)
++        .or_insert_with(|| rendezvous_token(bare_peer_id(peer)))
++        .clone()
++}
++
++/// What a session's token says about `permission`: allowed only when it says so. A session
++/// without a token goes by the device's word, as upstream does; one with a token the viewer
++/// cannot read, or that does not name the permission, gets nothing.
++fn session_allows(token: &str, permission: &str) -> bool {
++    token.is_empty() || token_permission(token, permission) == Some(true)
++}
++
++/// Whether the viewer exchanges `permission` with the device in the session `lc`: the device's
++/// clipboard (`clipboard`) or its file clipboard (`file_transfer`), in either direction. The
++/// viewer goes by what the device says it allows, and a compromised device can say anything;
++/// the session token from IT-Kajigger says what the session may do. When it does not allow a
++/// permission, the viewer neither takes what the device sends under it nor sends it anything
++/// under it, so a device cannot overwrite or read the technician's clipboard in a session whose
++/// policy turns the clipboard off.
++pub fn viewer_accepts_from_device(lc: &crate::client::LoginConfigHandler, permission: &str) -> bool {
++    !is_viewer() || session_allows(&session_token(lc.session_id, lc.get_id()), permission)
+ }
+ 
+ /// Whether the viewer answers the device's request for data from the technician's clipboard:
+@@ -510,14 +540,14 @@ pub fn peer_message_box_type(msgtype: &str) -> &str {
+     }
+ }
+ 
+-/// Whether the viewer takes a print job the device sends in the session with `peer`. Only when
+-/// the session token grants the remote printer outright: a device can send print jobs whenever
+-/// it likes, each one a prompt in front of the technician (or a print without one, once they
+-/// chose so), and the job's data is parsed as XPS in the viewer and sent to their printer.
++/// Whether the viewer takes a print job the device sends in the session `lc`. Only when the
++/// session token grants the remote printer outright: a device can send print jobs whenever it
++/// likes, each one a prompt in front of the technician (or a print without one, once they chose
++/// so), and the job's data is parsed as XPS in the viewer and sent to their printer.
+ /// IT-Kajigger never grants it.
+-pub fn viewer_takes_print_jobs(peer: &str) -> bool {
++pub fn viewer_takes_print_jobs(lc: &crate::client::LoginConfigHandler) -> bool {
+     !is_viewer()
+-        || token_permission(&rendezvous_token(bare_peer_id(peer)), "remote_printer") == Some(true)
++        || token_permission(&session_token(lc.session_id, lc.get_id()), "remote_printer") == Some(true)
+ }
+ 
+ /// Refusals shown to the technician. Each ends the attempt: `client::check_if_retry` never
+@@ -1704,6 +1734,26 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn a_session_with_a_token_gets_only_what_the_token_allows() {
++        use hbb_common::base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
++        let token = |payload: &str| format!("{}.c2ln", URL_SAFE_NO_PAD.encode(payload));
++        let t = token(r#"{"v":1,"perm":{"clipboard":true,"file_transfer":false}}"#);
++        assert!(session_allows(&t, "clipboard"));
++        assert!(!session_allows(&t, "file_transfer"));
++        assert!(!session_allows(&t, "remote_printer"), "not named");
++        assert!(!session_allows(&token(r#"{"v":1}"#), "clipboard"), "no perm");
++        assert!(!session_allows("not a token", "clipboard"), "unreadable");
++        assert!(session_allows("", "clipboard"), "no token: the device's word");
++        // The token is taken once per session; a later link for the device does not change it.
++        set_rendezvous_token_from_env_call("ITKJ_RDV_TOKEN_123456789", Some(&t));
++        assert_eq!(session_token(42, "123456789@rmm.example.com"), t);
++        set_rendezvous_token_from_env_call("ITKJ_RDV_TOKEN_123456789", Some("other"));
++        assert_eq!(session_token(42, "123456789"), t);
++        assert_eq!(session_token(43, "123456789"), "other");
++        set_rendezvous_token_from_env_call("ITKJ_RDV_TOKEN_123456789", None);
++    }
++
+     #[test]
+     fn ending_a_session_from_the_server_is_not_retried() {
+         assert!(CLOSED_BY_SERVER.to_lowercase().contains("manually"));
+diff --git a/src/ui_session_interface.rs b/src/ui_session_interface.rs
+index 778412145..e5f49a6a8 100644
+--- a/src/ui_session_interface.rs
++++ b/src/ui_session_interface.rs
+@@ -191,7 +191,7 @@ impl SessionPermissionConfig {
+             && !self.lc.read().unwrap().view_only.v
+             // ITKJ Remote: the device says whether it takes the clipboard, the session token
+             // whether it may.
+-            && crate::itkj::viewer_accepts_from_device(&self.lc.read().unwrap().id, "clipboard")
++            && crate::itkj::viewer_accepts_from_device(&self.lc.read().unwrap(), "clipboard")
+     }
+ 
+     #[cfg(feature = "unix-file-copy-paste")]
+@@ -201,7 +201,7 @@ impl SessionPermissionConfig {
+             && *self.server_file_transfer_enabled.read().unwrap()
+             && lc.enable_file_copy_paste.v
+             && !lc.view_only.v
+-            && crate::itkj::viewer_accepts_from_device(&lc.id, "file_transfer")
++            && crate::itkj::viewer_accepts_from_device(&lc, "file_transfer")
+     }
+ }
+ 
+@@ -434,7 +434,7 @@ impl<T: InvokeUiSession> Session<T> {
+             && !self.lc.read().unwrap().view_only.v
+             // ITKJ Remote: the device says whether it takes the clipboard, the session token
+             // whether it may.
+-            && crate::itkj::viewer_accepts_from_device(&self.lc.read().unwrap().id, "clipboard")
++            && crate::itkj::viewer_accepts_from_device(&self.lc.read().unwrap(), "clipboard")
+     }
+ 
+     #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
+@@ -444,7 +444,7 @@ impl<T: InvokeUiSession> Session<T> {
+             && *self.server_file_transfer_enabled.read().unwrap()
+             && lc.enable_file_copy_paste.v
+             && !lc.view_only.v
+-            && crate::itkj::viewer_accepts_from_device(&lc.id, "file_transfer")
++            && crate::itkj::viewer_accepts_from_device(&lc, "file_transfer")
+     }
+ 
+     #[cfg(feature = "flutter")]

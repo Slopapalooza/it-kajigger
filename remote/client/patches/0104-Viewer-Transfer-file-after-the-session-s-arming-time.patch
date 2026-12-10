@@ -1,0 +1,379 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 10:40:15 -0500
+Subject: [PATCH 104/104] Viewer: Transfer file after the session's arming time
+ points to IT-Kajigger
+
+"Transfer file" inside a remote control session opens a file transfer
+session with that session's token. Once the token has expired (the
+session's arming time, two minutes by default), the rendezvous server
+refuses it with "this session has expired. Start it again from
+IT-Kajigger", although the remote control session itself is still
+connected (lab run of review pass 3, finding 2).
+
+The viewer no longer asks for that connection: when the token of a
+file transfer that "Transfer file" opened is more than 30 seconds past
+its expiry by the viewer's clock (a margin for clocks that run ahead),
+it says "File transfer for this session has to be opened from
+IT-Kajigger now. Use Transfer files on the session in IT-Kajigger." and
+does not retry. IT-Kajigger's Transfer files hands out a file-transfer
+link with a new token for the same session; a file transfer from a
+link is always left to the rendezvous server, as are remote control
+sessions and tokens the viewer cannot read.
+
+"Transfer file" now always takes its remote control session's token.
+With a session password it shared that session's ID already; without
+one (prompt mode) it took whatever token the last link stored for the
+device. The toolbar names its session to the Rust side, and the file
+transfer session set up next for that device (within 30 seconds, and
+not after a link for it) takes that session's token.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ flutter/lib/common.dart                     |   9 +
+ flutter/lib/common/widgets/toolbar.dart     |   9 +
+ flutter/lib/utils/multi_window_manager.dart |   1 +
+ src/client.rs                               |  10 +-
+ src/flutter_ffi.rs                          |  11 ++
+ src/itkj.rs                                 | 189 +++++++++++++++++++-
+ 6 files changed, 223 insertions(+), 6 deletions(-)
+
+diff --git a/flutter/lib/common.dart b/flutter/lib/common.dart
+index 17796eae7..6cae7f597 100644
+--- a/flutter/lib/common.dart
++++ b/flutter/lib/common.dart
+@@ -3424,6 +3424,15 @@ void itkjStoreLinkToken(String peerId, String? token) {
+   bind.mainSetEnv(key: 'ITKJ_RDV_TOKEN_$bareId', value: token);
+ }
+ 
++/// ITKJ Remote: a launch link's session is about to open for `peerId`, with
++/// or without a token: a "Transfer file" just chosen in a session with that
++/// device is not this one (itkj::note_file_transfer_parent).
++void itkjForgetTransferFileFor(String peerId) {
++  final bareId = itkjBarePeerId(peerId);
++  if (bareId.isEmpty) return;
++  bind.mainSetEnv(key: 'ITKJ_FT_PARENT_$bareId', value: '');
++}
++
+ String getDesktopTabLabel(String peerId, String alias) {
+   String label = alias.isEmpty ? itkjPeerLabel(peerId) : alias;
+   try {
+diff --git a/flutter/lib/common/widgets/toolbar.dart b/flutter/lib/common/widgets/toolbar.dart
+index 567ec9483..1f5436dc4 100644
+--- a/flutter/lib/common/widgets/toolbar.dart
++++ b/flutter/lib/common/widgets/toolbar.dart
+@@ -604,6 +604,15 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
+       bool isTcpTunneling = false,
+       bool isTerminal = false}) {
+     final connToken = bind.sessionGetConnToken(sessionId: ffi.sessionId);
++    // ITKJ Remote: the file transfer session takes this session's token, and
++    // the viewer says to use IT-Kajigger's Transfer files once it has expired
++    // (itkj::note_file_transfer_parent). The call looks like setting an
++    // environment variable; the Rust side takes it.
++    if (isFileTransfer && isItkjViewer) {
++      bind.mainSetEnv(
++          key: 'ITKJ_FT_PARENT_${itkjBarePeerId(id)}',
++          value: ffi.sessionId.toString());
++    }
+     connect(context, id,
+         loginMethod: bind.sessionGetCommonSync(
+                 sessionId: ffi.sessionId, key: 'login_method', param: '') ??
+diff --git a/flutter/lib/utils/multi_window_manager.dart b/flutter/lib/utils/multi_window_manager.dart
+index c2c2bc434..5c3512b4a 100644
+--- a/flutter/lib/utils/multi_window_manager.dart
++++ b/flutter/lib/utils/multi_window_manager.dart
+@@ -303,6 +303,7 @@ class RustDeskMultiWindowManager {
+           break;
+         }
+       }
++      itkjForgetTransferFileFor(remoteId);
+       itkjStoreLinkToken(remoteId, itkjToken);
+       return await _openOrActivate(
+           openInTabs, type, methodName, remoteId, windows, msg);
+diff --git a/src/client.rs b/src/client.rs
+index 63f460835..8d7412b55 100644
+--- a/src/client.rs
++++ b/src/client.rs
+@@ -394,13 +394,19 @@ impl Client {
+         // sends the rendezvous token the session was set up with, not whichever link for the
+         // same device came last (see `itkj::session_rendezvous_token`).
+         let session_token;
++        let session_id = interface.get_lch().read().unwrap().session_id;
+         let token = if crate::itkj::is_viewer() {
+-            let session_id = interface.get_lch().read().unwrap().session_id;
+             session_token = crate::itkj::session_rendezvous_token(session_id, peer);
+             session_token.as_str()
+         } else {
+             token
+         };
++        // ITKJ Remote: see `itkj::file_transfer_token_refusal`.
++        if let Some(refusal) =
++            crate::itkj::file_transfer_token_refusal_now(conn_type, token, session_id)
++        {
++            bail!(refusal);
++        }
+         match Self::_start(peer, key, token, conn_type, interface.clone()).await {
+             Err(err) => {
+                 let err_str = err.to_string();
+@@ -3064,7 +3070,7 @@ impl LoginConfigHandler {
+             }
+         }
+         self.session_id = sid;
+-        crate::itkj::latch_session_token(sid, &self.id);
++        crate::itkj::latch_session_token(sid, &self.id, conn_type);
+         self.supported_encoding = Default::default();
+         self.clear_restarting_remote_device();
+         // Three scopes: what was decided about this PEER, what this CLIENT is set up as (proxy),
+diff --git a/src/flutter_ffi.rs b/src/flutter_ffi.rs
+index 2e13601e2..f81ba2da1 100644
+--- a/src/flutter_ffi.rs
++++ b/src/flutter_ffi.rs
+@@ -1259,6 +1259,17 @@ pub fn main_set_env(key: String, value: Option<String>) -> SyncReturn<()> {
+     if crate::itkj::set_rendezvous_token_from_env_call(&key, value.as_deref()) {
+         return SyncReturn(());
+     }
++    // ITKJ Remote: "Transfer file" names its remote control session (see
++    // `itkj::note_file_transfer_parent`).
++    if let Some(peer_id) = key.strip_prefix(crate::itkj::FILE_TRANSFER_PARENT_KEY_PREFIX) {
++        let parent = value
++            .as_deref()
++            .and_then(|v| SessionID::parse_str(v).ok())
++            .and_then(|id| sessions::get_session_by_session_id(&id))
++            .map(|session| session.lc.read().unwrap().session_id);
++        crate::itkj::note_file_transfer_parent(peer_id, parent);
++        return SyncReturn(());
++    }
+     let is_valid_key = !key.is_empty() && !key.contains('=') && !key.contains('\0');
+     debug_assert!(is_valid_key, "Invalid environment variable key: {}", key);
+     if !is_valid_key {
+diff --git a/src/itkj.rs b/src/itkj.rs
+index f1c036723..0b67d4d1c 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -549,6 +549,8 @@ pub fn set_rendezvous_token_from_env_call(key: &str, value: Option<&str>) -> boo
+     match value {
+         Some(token) if !token.is_empty() && !peer_id.is_empty() => {
+             tokens.insert(peer_id.to_owned(), token.to_owned());
++            // A link's session is opening for this device: it is not "Transfer file"'s.
++            FILE_TRANSFER_PARENTS.lock().unwrap().remove(peer_id);
+         }
+         _ => {
+             tokens.remove(peer_id);
+@@ -587,20 +589,130 @@ fn token_permission(token: &str, permission: &str) -> Option<bool> {
+     payload.get("perm")?.get(permission)?.as_bool()
+ }
+ 
++/// When a session token expires (its `exp`, Unix seconds), read without checking the
++/// signature, as `token_permission` reads it. None when it cannot be read.
++fn token_expiry(token: &str) -> Option<i64> {
++    use hbb_common::base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
++    let payload = token.split('.').next()?.trim_end_matches('=');
++    let payload = URL_SAFE_NO_PAD.decode(payload).ok()?;
++    let payload: serde_json::Value = serde_json::from_slice(&payload).ok()?;
++    payload.get("exp")?.as_i64()
++}
++
++/// What the viewer says instead of starting a file transfer whose token has expired (agreed
++/// with IT-Kajigger, whose button on a connected session is named "Transfer files").
++pub const ERR_FILE_TRANSFER_TOKEN_EXPIRED: &str = "File transfer for this session has to be opened from IT-Kajigger now. Use Transfer files on the session in IT-Kajigger.";
++
++/// How far past its `exp` a token must be before the viewer refuses a file transfer with it:
++/// the viewer's clock may run ahead of the rendezvous server's.
++const FILE_TRANSFER_EXPIRY_MARGIN_SECS: i64 = 30;
++
++/// A file transfer that "Transfer file" in a remote control session opens (`from_toolbar`) is
++/// not started with that session's token once the token has expired: the rendezvous server
++/// refuses it ("this session has expired"), and the technician only learns that a new session
++/// is needed, once the session's arming time (two minutes by default) is over (lab run of
++/// review pass 3, finding 2). IT-Kajigger hands out a `file-transfer` link with a new token for
++/// a connected session instead. Only past `exp` plus FILE_TRANSFER_EXPIRY_MARGIN_SECS by the
++/// viewer's clock. A file transfer from a link, a token the viewer cannot read, and remote
++/// control are left to the rendezvous server as before.
++pub fn file_transfer_token_refusal(
++    conn_type: hbb_common::rendezvous_proto::ConnType,
++    token: &str,
++    now: i64,
++    from_toolbar: bool,
++) -> Option<&'static str> {
++    if !is_viewer()
++        || !from_toolbar
++        || conn_type != hbb_common::rendezvous_proto::ConnType::FILE_TRANSFER
++    {
++        return None;
++    }
++    match token_expiry(token) {
++        Some(exp) if now > exp.saturating_add(FILE_TRANSFER_EXPIRY_MARGIN_SECS) => {
++            Some(ERR_FILE_TRANSFER_TOKEN_EXPIRED)
++        }
++        _ => None,
++    }
++}
++
++/// `file_transfer_token_refusal` for the viewer's session `session_id`, at this moment.
++pub fn file_transfer_token_refusal_now(
++    conn_type: hbb_common::rendezvous_proto::ConnType,
++    token: &str,
++    session_id: u64,
++) -> Option<&'static str> {
++    let from_toolbar = TOOLBAR_FILE_TRANSFERS.lock().unwrap().contains(&session_id);
++    file_transfer_token_refusal(conn_type, token, unix_now(), from_toolbar)
++}
++
+ lazy_static::lazy_static! {
+     // Session (`LoginConfigHandler::session_id`) -> the token it was set up with.
+     static ref SESSION_TOKENS: Mutex<HashMap<u64, String>> = Default::default();
++    // Device ID -> the remote control session whose "Transfer file" was just chosen, and when.
++    static ref FILE_TRANSFER_PARENTS: Mutex<HashMap<String, (u64, std::time::Instant)>> =
++        Default::default();
++    // File transfer sessions "Transfer file" opened, which carry their parent's token.
++    static ref TOOLBAR_FILE_TRANSFERS: Mutex<std::collections::HashSet<u64>> = Default::default();
++}
++
++/// Prefix of the pseudo environment variable the session toolbar sets before "Transfer file":
++/// `ITKJ_FT_PARENT_<device ID>`, with the remote control session's UI session ID as the value
++/// (see `note_file_transfer_parent`).
++pub const FILE_TRANSFER_PARENT_KEY_PREFIX: &str = "ITKJ_FT_PARENT_";
++
++/// How long a "Transfer file" waits for its file transfer session to be set up.
++const FILE_TRANSFER_PARENT_SECS: u64 = 30;
++
++/// "Transfer file" was chosen in the remote control session `parent` (its
++/// `LoginConfigHandler::session_id`) with the device `peer_id`: the file transfer session set
++/// up next for that device takes that session's token, not the one the last link stored for the
++/// device. With a session password the file transfer session shares its parent's session ID
++/// anyway; without one (prompt mode) it did not. Every launch link for the device that opens a
++/// session clears the note (`itkjForgetTransferFileFor` in the UI), with or without a token.
++pub fn note_file_transfer_parent(peer_id: &str, parent: Option<u64>) {
++    if !is_viewer() || peer_id.is_empty() {
++        return;
++    }
++    let mut parents = FILE_TRANSFER_PARENTS.lock().unwrap();
++    match parent {
++        Some(parent) => {
++            parents.insert(peer_id.to_owned(), (parent, std::time::Instant::now()));
++        }
++        None => {
++            parents.remove(peer_id);
++        }
++    }
+ }
+ 
+ /// Called when the viewer sets up a session with `peer`: the token its permissions are read
+ /// from for as long as the session lasts. The stored token of a device ID is replaced by every
+ /// link for that ID, before anything is checked (the viewer cannot verify tokens), so a link
+ /// sent to the technician during a live session could otherwise loosen what that session takes
+-/// from the device.
+-pub fn latch_session_token(session_id: u64, peer: &str) {
+-    if is_viewer() {
+-        session_token(session_id, peer);
++/// from the device. A file transfer session that "Transfer file" opened takes its remote control
++/// session's token (`note_file_transfer_parent`).
++pub fn latch_session_token(
++    session_id: u64,
++    peer: &str,
++    conn_type: hbb_common::rendezvous_proto::ConnType,
++) {
++    if !is_viewer() {
++        return;
++    }
++    if conn_type == hbb_common::rendezvous_proto::ConnType::FILE_TRANSFER {
++        let parent = FILE_TRANSFER_PARENTS.lock().unwrap().remove(bare_peer_id(peer));
++        if let Some((parent, at)) = parent {
++            let parent_token = SESSION_TOKENS.lock().unwrap().get(&parent).cloned();
++            if let (Some(token), true) = (
++                parent_token,
++                at.elapsed() < std::time::Duration::from_secs(FILE_TRANSFER_PARENT_SECS),
++            ) {
++                SESSION_TOKENS.lock().unwrap().insert(session_id, token);
++                TOOLBAR_FILE_TRANSFERS.lock().unwrap().insert(session_id);
++                return;
++            }
++        }
+     }
++    session_token(session_id, peer);
+ }
+ 
+ fn session_token(session_id: u64, peer: &str) -> String {
+@@ -1774,6 +1886,7 @@ pub fn is_final_error(text: &str) -> bool {
+         ERR_SERVER_KEY_MISMATCH,
+         ERR_DEVICE_REFUSED_PASSWORD,
+         ERR_DEVICE_ASKED_2FA,
++        ERR_FILE_TRANSFER_TOKEN_EXPIRED,
+     ]
+     .iter()
+     .any(|message| text.contains(message))
+@@ -2464,6 +2577,74 @@ pub(crate) mod tests {
+         assert_eq!(status_loop_asks_temporary_password(), !is_host());
+     }
+ 
++    // Lab run of pass 3, finding 2: "Transfer file" after the arming time does not ask the
++    // rendezvous server for a connection it refuses; the technician is sent to IT-Kajigger.
++    #[test]
++    fn file_transfer_with_an_expired_token_is_not_started() {
++        use hbb_common::{
++            base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _},
++            rendezvous_proto::ConnType,
++        };
++        let token = |exp: i64| {
++            let payload = format!(r#"{{"v":1,"sid":"s","id":"123456789","exp":{exp}}}"#);
++            format!("{}.c2ln", URL_SAFE_NO_PAD.encode(payload))
++        };
++        let expired = if is_viewer() {
++            Some(ERR_FILE_TRANSFER_TOKEN_EXPIRED)
++        } else {
++            None
++        };
++        let ft = ConnType::FILE_TRANSFER;
++        // From the toolbar: refused once past `exp` and the margin for clock differences.
++        assert_eq!(file_transfer_token_refusal(ft, &token(1_000), 1_031, true), expired);
++        assert_eq!(file_transfer_token_refusal(ft, &token(1_000), 1_030, true), None);
++        assert_eq!(file_transfer_token_refusal(ft, &token(1_000), 1_000, true), None);
++        // From a link: the rendezvous server decides, whatever the viewer's clock says.
++        assert_eq!(file_transfer_token_refusal(ft, &token(1_000), 5_000, false), None);
++        // Remote control is left to the rendezvous server, as before.
++        assert_eq!(file_transfer_token_refusal(ConnType::DEFAULT_CONN, &token(1_000), 5_000, true), None);
++        // No token, or one the viewer cannot read: the server decides.
++        assert_eq!(file_transfer_token_refusal(ft, "", 5_000, true), None);
++        assert_eq!(file_transfer_token_refusal(ft, "not.a-token", 5_000, true), None);
++        assert_eq!(
++            ERR_FILE_TRANSFER_TOKEN_EXPIRED,
++            "File transfer for this session has to be opened from IT-Kajigger now. Use Transfer files on the session in IT-Kajigger."
++        );
++        // No automatic retry: it would be refused the same way.
++        assert!(is_final_error(ERR_FILE_TRANSFER_TOKEN_EXPIRED));
++    }
++
++    // "Transfer file" takes its remote control session's token, also without a session
++    // password (no shared session ID); a link for the device in between cancels that.
++    #[test]
++    fn transfer_file_takes_its_sessions_token() {
++        use hbb_common::rendezvous_proto::ConnType;
++        let device = "987654321";
++        let peer = "987654321@rmm.example.com:21116?key=K";
++        set_rendezvous_token_from_env_call(&format!("{RENDEZVOUS_TOKEN_KEY_PREFIX}{device}"), Some("remote-control-token"));
++        latch_session_token(7001, peer, ConnType::DEFAULT_CONN);
++        // A link from elsewhere stores another token for the device.
++        set_rendezvous_token_from_env_call(&format!("{RENDEZVOUS_TOKEN_KEY_PREFIX}{device}"), Some("other-token"));
++        note_file_transfer_parent(device, Some(7001));
++        latch_session_token(7002, peer, ConnType::FILE_TRANSFER);
++        let toolbar = TOOLBAR_FILE_TRANSFERS.lock().unwrap().contains(&7002);
++        if is_viewer() {
++            assert_eq!(session_rendezvous_token(7002, peer), "remote-control-token");
++            assert!(toolbar);
++        } else {
++            assert!(!toolbar);
++        }
++        // A link for the device after "Transfer file": its session is the link's.
++        note_file_transfer_parent(device, Some(7001));
++        set_rendezvous_token_from_env_call(&format!("{RENDEZVOUS_TOKEN_KEY_PREFIX}{device}"), Some("link-token"));
++        latch_session_token(7003, peer, ConnType::FILE_TRANSFER);
++        assert!(!TOOLBAR_FILE_TRANSFERS.lock().unwrap().contains(&7003));
++        if is_viewer() {
++            assert_eq!(session_rendezvous_token(7003, peer), "link-token");
++        }
++        set_rendezvous_token_from_env_call(&format!("{RENDEZVOUS_TOKEN_KEY_PREFIX}{device}"), None);
++    }
++
+     // Lab run of pass 3, finding 5: a refused name is shown as it is, and the technician is
+     // told which names were left out and why.
+     #[test]

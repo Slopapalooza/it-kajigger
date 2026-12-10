@@ -1,0 +1,245 @@
+// Package httpx has small helpers for JSON request/response handling.
+package httpx
+
+import (
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+)
+
+// Error is an error with an HTTP status that is safe to show to the caller.
+type Error struct {
+	Status  int            `json:"-"`
+	Message string         `json:"error"`
+	Code    string         `json:"code,omitempty"`
+	Fields  map[string]any `json:"fields,omitempty"`
+}
+
+func (e *Error) Error() string { return e.Message }
+
+func BadRequest(msg string) *Error { return &Error{Status: http.StatusBadRequest, Message: msg} }
+func NotFound(what string) *Error {
+	return &Error{Status: http.StatusNotFound, Message: what + " not found", Code: "not_found"}
+}
+func Forbidden(msg string) *Error {
+	return &Error{Status: http.StatusForbidden, Message: msg, Code: "forbidden"}
+}
+func Unauthorized() *Error {
+	return &Error{Status: http.StatusUnauthorized, Message: "sign in required", Code: "unauthorized"}
+}
+func Conflict(msg string) *Error { return &Error{Status: http.StatusConflict, Message: msg} }
+
+// JSON writes v as a JSON response.
+func JSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	if v != nil {
+		if err := json.NewEncoder(w).Encode(v); err != nil {
+			slog.Warn("write response", "err", err)
+		}
+	}
+}
+
+// OK writes a 200 JSON response.
+func OK(w http.ResponseWriter, v any) { JSON(w, http.StatusOK, v) }
+
+// List is the standard list envelope.
+type List struct {
+	Items any   `json:"items"`
+	Total int64 `json:"total"`
+}
+
+// Fail maps an error to a JSON error response. Unknown errors become a generic 500 and are logged.
+func Fail(w http.ResponseWriter, r *http.Request, err error) {
+	var he *Error
+	var pg *pgconn.PgError
+	switch {
+	case errors.As(err, &he):
+		JSON(w, he.Status, he)
+	case errors.Is(err, pgx.ErrNoRows):
+		JSON(w, http.StatusNotFound, &Error{Message: "not found", Code: "not_found"})
+	case errors.As(err, &pg) && pg.Code == "23505":
+		JSON(w, http.StatusConflict, &Error{Message: "a record with that value already exists", Code: "duplicate"})
+	case errors.As(err, &pg) && pg.Code == "23503":
+		JSON(w, http.StatusConflict, &Error{Message: "this record is referenced by, or refers to, another record that prevents the change", Code: "reference"})
+	// Check constraint, bad syntax, not null, date/time format and range, numeric range, value too long.
+	case errors.As(err, &pg) && (pg.Code == "23514" || pg.Code == "22P02" || pg.Code == "23502" || pg.Code == "22007" || pg.Code == "22008" ||
+		pg.Code == "22003" || pg.Code == "22001"):
+		JSON(w, http.StatusBadRequest, &Error{Message: "invalid value: " + pg.Message, Code: "invalid"})
+	default:
+		// The route pattern, not the path: a public link carries its secret in the path (/pay/{key}).
+		slog.Error("request failed", "method", r.Method, "route", routePattern(r), "err", err)
+		JSON(w, http.StatusInternalServerError, &Error{Message: "internal server error", Code: "internal"})
+	}
+}
+
+// routePattern is the matched route ("/api/v1/pay/{key}"), or "unrouted" outside a chi router.
+func routePattern(r *http.Request) string {
+	if rc := chi.RouteContext(r.Context()); rc != nil {
+		if p := rc.RoutePattern(); p != "" {
+			return p
+		}
+	}
+	return "unrouted"
+}
+
+// Handler is an http handler that returns an error.
+type Handler func(w http.ResponseWriter, r *http.Request) error
+
+// H adapts a Handler to http.HandlerFunc.
+func H(h Handler) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if err := h(w, r); err != nil {
+			Fail(w, r, err)
+		}
+	}
+}
+
+// Decode reads a JSON body (max 8 MiB) into v.
+func Decode(r *http.Request, v any) error {
+	body, err := io.ReadAll(io.LimitReader(r.Body, 8<<20))
+	if err != nil {
+		return BadRequest("could not read request body")
+	}
+	if len(body) == 0 {
+		return BadRequest("request body is empty")
+	}
+	if err := json.Unmarshal(body, v); err != nil {
+		return BadRequest("invalid JSON: " + err.Error())
+	}
+	return nil
+}
+
+// ID returns a positive int64 URL parameter.
+func ID(r *http.Request, name string) (int64, error) {
+	v, err := strconv.ParseInt(chi.URLParam(r, name), 10, 64)
+	if err != nil || v <= 0 {
+		return 0, BadRequest("invalid " + name)
+	}
+	return v, nil
+}
+
+// QInt reads an integer query parameter with a default and bounds.
+func QInt(r *http.Request, name string, def, min, max int) int {
+	s := r.URL.Query().Get(name)
+	if s == "" {
+		return def
+	}
+	v, err := strconv.Atoi(s)
+	if err != nil {
+		return def
+	}
+	if v < min {
+		return min
+	}
+	if v > max {
+		return max
+	}
+	return v
+}
+
+// QInt64 reads an optional int64 query parameter; ok is false when absent or invalid.
+func QInt64(r *http.Request, name string) (int64, bool) {
+	s := r.URL.Query().Get(name)
+	if s == "" {
+		return 0, false
+	}
+	v, err := strconv.ParseInt(s, 10, 64)
+	return v, err == nil
+}
+
+// trustedProxies are the networks whose X-Forwarded-For and X-Real-IP headers ClientIP believes. Set once at
+// startup (SetTrustedProxies); by default the loopback, private and link-local ranges, where a reverse proxy on the
+// same host or Docker network connects from.
+var trustedProxies = DefaultTrustedProxies()
+
+// DefaultTrustedProxies returns the loopback, private (RFC 1918, unique local) and link-local networks.
+func DefaultTrustedProxies() []*net.IPNet {
+	var out []*net.IPNet
+	for _, c := range []string{"127.0.0.0/8", "::1/128", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7", "169.254.0.0/16", "fe80::/10"} {
+		_, n, _ := net.ParseCIDR(c)
+		out = append(out, n)
+	}
+	return out
+}
+
+// SetTrustedProxies replaces the trusted proxy networks. An empty list trusts no forwarding headers at all.
+// Call it before serving.
+func SetTrustedProxies(nets []*net.IPNet) { trustedProxies = nets }
+
+func trustedProxy(ip net.IP) bool {
+	for _, n := range trustedProxies {
+		if n.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// RequestIsHTTPS reports whether the browser or agent reached the server over https: the connection is TLS, or
+// a trusted proxy (see ClientIP) says in X-Forwarded-Proto that it took the request over https.
+func RequestIsHTTPS(r *http.Request) bool {
+	if r.TLS != nil {
+		return true
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	peer := net.ParseIP(host)
+	if peer == nil || !trustedProxy(peer) {
+		return false
+	}
+	// The right-most value is what the trusted proxy in front of the server saw: values further left came from
+	// earlier hops (or from the client, when a proxy appends instead of replacing).
+	values := r.Header.Values("X-Forwarded-Proto")
+	if len(values) == 0 {
+		return false
+	}
+	last := values[len(values)-1]
+	if i := strings.LastIndexByte(last, ','); i >= 0 {
+		last = last[i+1:]
+	}
+	return strings.EqualFold(strings.TrimSpace(last), "https")
+}
+
+// ClientIP returns the caller's address. Forwarding headers count only when the connection comes from a trusted
+// proxy; otherwise anyone could choose their own address and slip past the per-address sign-in limits. Behind
+// proxies, the client is the right-most X-Forwarded-For entry that is not itself a trusted proxy (entries further
+// left are whatever the client sent), or X-Real-IP when there is no X-Forwarded-For.
+func ClientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	peer := net.ParseIP(host)
+	if peer == nil || !trustedProxy(peer) {
+		return host
+	}
+	if xff := r.Header.Values("X-Forwarded-For"); len(xff) > 0 {
+		hops := strings.Split(strings.Join(xff, ","), ",")
+		for i := len(hops) - 1; i >= 0; i-- {
+			ip := net.ParseIP(strings.TrimSpace(hops[i]))
+			if ip == nil {
+				return host // a malformed entry: believe nothing to its left
+			}
+			if !trustedProxy(ip) || i == 0 {
+				return ip.String()
+			}
+		}
+	}
+	if ip := net.ParseIP(strings.TrimSpace(r.Header.Get("X-Real-IP"))); ip != nil {
+		return ip.String()
+	}
+	return host
+}

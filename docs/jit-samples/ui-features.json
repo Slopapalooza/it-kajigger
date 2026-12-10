@@ -1,0 +1,8 @@
+{
+  "request": true,
+  "catalog": true,
+  "techmode": true,
+  "techmode_hotkey": "Ctrl+Alt+Shift+F12",
+  "reason_required": false,
+  "native_uac": true
+}

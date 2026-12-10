@@ -1,0 +1,785 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 21:47:35 -0500
+Subject: [PATCH 13/14] Offer the client's key exchange on the rendezvous TCP
+ port
+
+The viewer sends its session token to hbbs in a plain PunchHoleRequest
+or RequestRelay on TCP 21116, and nothing tells it that the answers come
+from this server. Anyone on the path could read the token and replay it
+until it expired (learning the device's address and making it reach
+out), or answer in hbbs's place. The client already speaks a key
+exchange that authenticates the server and encrypts the connection;
+open-source hbbs never offered it, so the client fork leaves it unused.
+
+hbbs now sends the offer as the first message of every TCP connection
+to 21116: a fresh X25519 key signed with the server key that viewers and
+devices already pin, at version 1 of the client's exchange, with the
+parameters signed too and marked as signed, so the key and the version
+cannot be swapped or lowered on the way. A client that answers gets one
+key per direction (the client's split-key derivation, bound to both
+public keys) and secretbox framing with a counter nonce. Answers with
+version 0 (one key and one nonce sequence for both directions, which
+would reuse every nonce once per direction), with keys of the wrong size,
+or with a sealed key that does not open close the connection, as does a
+later message that does not decrypt.
+
+A client that does not answer reads past the offer, as the stock client
+and the current viewer do, and talks in clear text as before; device
+messages are unchanged. The WebSocket port, which compose does not
+publish, is left as it is. The viewer has to use the exchange before the
+token is protected (see remote/client, patch 0005).
+
+itkj-probe punch and relay take --secure to run the exchange as a
+viewer would and fail when it is not offered.
+
+Checked against a running hbbs with the client fork's own hbb_common
+(Encrypt::new_split, KeyExchange.version, KxParams): the exchange
+completes at version 1 and an encrypted PunchHoleRequest gets its
+encrypted answer.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/itkj_kx.rs           | 459 +++++++++++++++++++++++++++++++++++++++
+ src/itkj_probe.rs        | 112 +++++++---
+ src/lib.rs               |   1 +
+ src/rendezvous_server.rs |  49 ++++-
+ 4 files changed, 591 insertions(+), 30 deletions(-)
+ create mode 100644 src/itkj_kx.rs
+
+diff --git a/src/itkj_kx.rs b/src/itkj_kx.rs
+new file mode 100644
+index 0000000..12648f5
+--- /dev/null
++++ b/src/itkj_kx.rs
+@@ -0,0 +1,459 @@
++//! ITKJ Remote: the rendezvous server's half of the client's key exchange on TCP.
++//!
++//! Open-source hbbs never offers one, so the viewer sends its session token to hbbs in clear
++//! text, and nothing tells it that the answers come from the real server. The client already
++//! speaks the exchange (`secure_tcp` in its `common.rs`, `Encrypt` in its `hbb_common`), so
++//! hbbs offers it on every TCP connection to 21116:
++//!
++//! 1. hbbs sends `KeyExchange { keys: [sign(pk)], version: 1, signed_params }` first, where
++//!    `pk` is a fresh X25519 key for this connection with bit 255 set, signed with the server
++//!    key that viewers and devices already pin (`id_ed25519`). X25519 ignores that bit; the
++//!    client takes it to mean "this server signs its parameters" and then requires
++//!    `signed_params` = `sign("rdkx-params" || KxParams { pk, version })`, so a man in the
++//!    middle can neither replace the key nor lower the version.
++//! 2. A client that wants the channel answers `KeyExchange { keys: [its pk, sealed key],
++//!    version: 1 }`: a random secretbox key sealed with `crypto_box` to our `pk` (zero nonce).
++//! 3. Both derive one key per direction from it (version 1 of the exchange: keyed BLAKE2b over
++//!    "rdkx-spl", the direction, both versions, and both public keys) and frame every later
++//!    message as `secretbox(message, nonce = counter)`, the counter starting at 1 per
++//!    direction.
++//!
++//! A client that does not want the channel ignores the offer (the client reads past a
++//! `KeyExchange` it did not ask for) and talks in clear text, as before. Version 0 of the
++//! exchange, which uses one key and one nonce sequence for both directions, is refused: it
++//! would reuse every nonce once per direction.
++//!
++//! The protocol definitions in `libs/hbb_common` predate `version`, `signed_params`, and
++//! `KxParams`, so those are written and read as protobuf fields by number here. The numbers
++//! are the client's: `KeyExchange.version = 2`, `KeyExchange.signed_params = 3`,
++//! `KxParams.pk = 1`, `KxParams.version = 2`.
++
++use hbb_common::{
++    bytes::BytesMut,
++    protobuf::{Message as _, UnknownValueRef},
++    rendezvous_proto::{KeyExchange, RendezvousMessage},
++};
++use sodiumoxide::crypto::{box_, generichash, secretbox, sign};
++
++/// The exchange version hbbs speaks and requires.
++pub const KX_VERSION: u32 = 1;
++/// What the server signs `KxParams` under, as the client checks it.
++pub const KX_PARAMS_DOMAIN: &[u8] = b"rdkx-params";
++const KX_SPLIT_CONTEXT: &[u8] = b"rdkx-spl";
++const KX_SPLIT_INITIATOR: u8 = 1;
++const KX_SPLIT_RESPONDER: u8 = 2;
++/// Bit 255 of the offered X25519 key: "this server signs its parameters".
++const SIGNED_PARAMS_MARK: u8 = 0x80;
++const FIELD_VERSION: u32 = 2;
++const FIELD_SIGNED_PARAMS: u32 = 3;
++
++/// The two public keys and two versions both sides mix into the per-direction keys.
++struct Transcript<'a> {
++    /// The client's public key, the side that sent the sealed key.
++    initiator_pk: &'a [u8],
++    /// Our offered key as signed (bit 255 set).
++    responder_pk: &'a [u8],
++    advertised: u32,
++    picked: u32,
++}
++
++fn derive_subkey(key: &secretbox::Key, direction: u8, t: &Transcript) -> Option<secretbox::Key> {
++    if t.initiator_pk.len() != box_::PUBLICKEYBYTES || t.responder_pk.len() != box_::PUBLICKEYBYTES
++    {
++        return None;
++    }
++    let mut h = generichash::State::new(Some(secretbox::KEYBYTES), Some(&key.0)).ok()?;
++    for part in [
++        KX_SPLIT_CONTEXT,
++        &[direction][..],
++        &t.advertised.to_le_bytes(),
++        &t.picked.to_le_bytes(),
++        t.initiator_pk,
++        t.responder_pk,
++    ] {
++        h.update(part).ok()?;
++    }
++    secretbox::Key::from_slice(h.finalize().ok()?.as_ref())
++}
++
++fn nonce(counter: u64) -> secretbox::Nonce {
++    let mut nonce = secretbox::Nonce([0u8; secretbox::NONCEBYTES]);
++    nonce.0[..8].copy_from_slice(&counter.to_le_bytes());
++    nonce
++}
++
++/// Seals what hbbs sends on a secured connection.
++pub struct SendCipher {
++    key: secretbox::Key,
++    counter: u64,
++}
++
++impl SendCipher {
++    pub fn seal(&mut self, message: &[u8]) -> Vec<u8> {
++        self.counter += 1;
++        secretbox::seal(message, &nonce(self.counter), &self.key)
++    }
++}
++
++/// Opens what the client sends on a secured connection.
++pub struct RecvCipher {
++    key: secretbox::Key,
++    counter: u64,
++}
++
++impl RecvCipher {
++    /// Like the client, a frame of one byte or less is not encrypted and is left as it is.
++    pub fn open(&mut self, frame: &mut BytesMut) -> Result<(), ()> {
++        if frame.len() <= 1 {
++            return Ok(());
++        }
++        self.counter += 1;
++        let plain = secretbox::open(frame, &nonce(self.counter), &self.key)?;
++        frame.clear();
++        frame.extend_from_slice(&plain);
++        Ok(())
++    }
++}
++
++/// `KxParams { pk = 1, version = 2 }`, encoded by hand (the message is not in our protos).
++fn encode_kx_params(pk: &[u8; box_::PUBLICKEYBYTES], version: u32) -> Vec<u8> {
++    let mut out = Vec::with_capacity(2 + pk.len() + 6);
++    out.push(0x0a); // field 1, length-delimited
++    out.push(pk.len() as u8);
++    out.extend_from_slice(pk);
++    out.push(0x10); // field 2, varint
++    let mut v = version;
++    loop {
++        let byte = (v & 0x7f) as u8;
++        v >>= 7;
++        if v == 0 {
++            out.push(byte);
++            break;
++        }
++        out.push(byte | 0x80);
++    }
++    out
++}
++
++/// The version field of a `KeyExchange`; absent means 0, the original scheme.
++fn version_of(ex: &KeyExchange) -> u64 {
++    match ex.special_fields.unknown_fields().get(FIELD_VERSION) {
++        Some(UnknownValueRef::Varint(v)) => v,
++        _ => 0,
++    }
++}
++
++/// Why a client's answer to the offer was refused (for the log).
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum KxError {
++    Malformed,
++    Version,
++    Sealed,
++}
++
++impl KxError {
++    pub fn reason(&self) -> &'static str {
++        match self {
++            KxError::Malformed => "malformed key exchange answer",
++            KxError::Version => "key exchange version other than 1",
++            KxError::Sealed => "the sealed key does not open",
++        }
++    }
++}
++
++/// The offer hbbs makes on one connection.
++pub struct Offer {
++    /// The offered X25519 key with bit 255 set, as signed.
++    marked_pk: [u8; box_::PUBLICKEYBYTES],
++    box_sk: box_::SecretKey,
++    message: Vec<u8>,
++}
++
++impl Offer {
++    /// A fresh key pair, signed with the server key.
++    pub fn new(server_sk: &sign::SecretKey) -> Self {
++        let (pk, box_sk) = box_::gen_keypair();
++        let mut marked_pk = pk.0;
++        marked_pk[box_::PUBLICKEYBYTES - 1] |= SIGNED_PARAMS_MARK;
++        let mut params = KX_PARAMS_DOMAIN.to_vec();
++        params.extend_from_slice(&encode_kx_params(&marked_pk, KX_VERSION));
++        let mut ex = KeyExchange {
++            keys: vec![sign::sign(&marked_pk, server_sk).into()],
++            ..Default::default()
++        };
++        let unknown = ex.special_fields.mut_unknown_fields();
++        unknown.add_varint(FIELD_VERSION, KX_VERSION as u64);
++        unknown.add_length_delimited(FIELD_SIGNED_PARAMS, sign::sign(&params, server_sk));
++        let mut msg = RendezvousMessage::new();
++        msg.set_key_exchange(ex);
++        Self {
++            marked_pk,
++            box_sk,
++            message: msg.write_to_bytes().unwrap_or_default(),
++        }
++    }
++
++    /// The `RendezvousMessage` to send first.
++    pub fn message(&self) -> &[u8] {
++        &self.message
++    }
++
++    /// The client's answer: the ciphers for the rest of the connection.
++    pub fn accept(&self, answer: &KeyExchange) -> Result<(SendCipher, RecvCipher), KxError> {
++        if answer.keys.len() != 2 || answer.keys[0].len() != box_::PUBLICKEYBYTES {
++            return Err(KxError::Malformed);
++        }
++        if version_of(answer) != KX_VERSION as u64 {
++            return Err(KxError::Version);
++        }
++        let client_pk = box_::PublicKey::from_slice(&answer.keys[0]).ok_or(KxError::Malformed)?;
++        let opened = box_::open(
++            &answer.keys[1],
++            &box_::Nonce([0u8; box_::NONCEBYTES]),
++            &client_pk,
++            &self.box_sk,
++        )
++        .map_err(|_| KxError::Sealed)?;
++        let key = secretbox::Key::from_slice(&opened).ok_or(KxError::Sealed)?;
++        let t = Transcript {
++            initiator_pk: &answer.keys[0],
++            responder_pk: &self.marked_pk,
++            advertised: KX_VERSION,
++            picked: KX_VERSION,
++        };
++        let send = derive_subkey(&key, KX_SPLIT_RESPONDER, &t).ok_or(KxError::Malformed)?;
++        let recv = derive_subkey(&key, KX_SPLIT_INITIATOR, &t).ok_or(KxError::Malformed)?;
++        Ok((
++            SendCipher { key: send, counter: 0 },
++            RecvCipher { key: recv, counter: 0 },
++        ))
++    }
++}
++
++/// The client's side, as the viewer runs it (`key_exchange` in the client's `common.rs`). For
++/// `itkj-probe --secure` and the tests.
++pub mod client {
++    use super::*;
++
++    /// The client's ciphers: it sends under the initiator key and receives under the
++    /// responder key.
++    pub struct ClientCiphers {
++        pub send: SendCipher,
++        pub recv: RecvCipher,
++    }
++
++    /// Checks hbbs's offer against the pinned server key and returns the answer to send and
++    /// the ciphers to use once it is sent.
++    pub fn answer(
++        offer: &KeyExchange,
++        server_pk: &sign::PublicKey,
++    ) -> Result<(RendezvousMessage, ClientCiphers), String> {
++        if offer.keys.len() != 1 {
++            return Err("invalid key exchange message".to_owned());
++        }
++        let their_pk = sign::verify(&offer.keys[0], server_pk)
++            .map_err(|_| "signature mismatch in key exchange".to_owned())?;
++        let their_pk: [u8; 32] = their_pk
++            .as_slice()
++            .try_into()
++            .map_err(|_| "wrong public key length in key exchange".to_owned())?;
++        let advertised = version_of(offer) as u32;
++        let signed_params = match offer.special_fields.unknown_fields().get(FIELD_SIGNED_PARAMS) {
++            Some(UnknownValueRef::LengthDelimited(b)) => b.to_vec(),
++            _ => Vec::new(),
++        };
++        if their_pk[31] & SIGNED_PARAMS_MARK != 0 || !signed_params.is_empty() {
++            let signed = sign::verify(&signed_params, server_pk)
++                .map_err(|_| "missing or invalid signed key exchange parameters".to_owned())?;
++            let expected = encode_kx_params(&their_pk, advertised);
++            if signed.strip_prefix(KX_PARAMS_DOMAIN) != Some(&expected[..]) {
++                return Err("key exchange version or public key does not match its signature".to_owned());
++            }
++        }
++        let picked = advertised.min(KX_VERSION);
++        if picked != KX_VERSION {
++            return Err(format!("the server offers key exchange version {advertised}"));
++        }
++        let (our_pk, our_sk) = box_::gen_keypair();
++        let key = secretbox::gen_key();
++        let sealed = box_::seal(
++            &key.0,
++            &box_::Nonce([0u8; box_::NONCEBYTES]),
++            &box_::PublicKey(their_pk),
++            &our_sk,
++        );
++        let t = Transcript {
++            initiator_pk: &our_pk.0,
++            responder_pk: &their_pk,
++            advertised,
++            picked,
++        };
++        let send = derive_subkey(&key, KX_SPLIT_INITIATOR, &t).ok_or("key derivation failed")?;
++        let recv = derive_subkey(&key, KX_SPLIT_RESPONDER, &t).ok_or("key derivation failed")?;
++        let mut ex = KeyExchange {
++            keys: vec![our_pk.0.to_vec().into(), sealed.into()],
++            ..Default::default()
++        };
++        ex.special_fields
++            .mut_unknown_fields()
++            .add_varint(FIELD_VERSION, picked as u64);
++        let mut msg = RendezvousMessage::new();
++        msg.set_key_exchange(ex);
++        Ok((
++            msg,
++            ClientCiphers {
++                send: SendCipher { key: send, counter: 0 },
++                recv: RecvCipher { key: recv, counter: 0 },
++            },
++        ))
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use hbb_common::rendezvous_proto::rendezvous_message;
++
++    fn key_exchange_of(bytes: &[u8]) -> KeyExchange {
++        match RendezvousMessage::parse_from_bytes(bytes).unwrap().union {
++            Some(rendezvous_message::Union::KeyExchange(ex)) => ex,
++            other => panic!("not a key exchange: {other:?}"),
++        }
++    }
++
++    #[test]
++    fn a_client_completes_the_exchange_and_both_directions_open() {
++        let (server_pk, server_sk) = sign::gen_keypair();
++        let offer = Offer::new(&server_sk);
++        let offered = key_exchange_of(offer.message());
++        let (answer, mut client) = client::answer(&offered, &server_pk).unwrap();
++        let answer = key_exchange_of(&answer.write_to_bytes().unwrap());
++        let (mut send, mut recv) = offer.accept(&answer).unwrap();
++        for i in 0..3 {
++            let from_client = format!("viewer message {i}");
++            let mut frame = BytesMut::from(&client.send.seal(from_client.as_bytes())[..]);
++            recv.open(&mut frame).unwrap();
++            assert_eq!(&frame[..], from_client.as_bytes());
++            let from_server = format!("hbbs message {i}");
++            let mut frame = BytesMut::from(&send.seal(from_server.as_bytes())[..]);
++            client.recv.open(&mut frame).unwrap();
++            assert_eq!(&frame[..], from_server.as_bytes());
++        }
++    }
++
++    #[test]
++    fn the_two_directions_never_share_a_key_and_nonce() {
++        let (server_pk, server_sk) = sign::gen_keypair();
++        let offer = Offer::new(&server_sk);
++        let (answer, mut client) = client::answer(&key_exchange_of(offer.message()), &server_pk).unwrap();
++        let (mut send, _) = offer.accept(&key_exchange_of(&answer.write_to_bytes().unwrap())).unwrap();
++        // The first message each way: same counter, so the keys must differ.
++        let message = b"same plaintext";
++        assert_ne!(client.send.seal(message), send.seal(message));
++        // A message sealed by one side does not open as the other side's.
++        let (mut send2, _) = offer.accept(&key_exchange_of(&answer.write_to_bytes().unwrap())).unwrap();
++        let mut frame = BytesMut::from(&send2.seal(message)[..]);
++        let mut loopback = RecvCipher {
++            key: secretbox::Key(client.send.key.0),
++            counter: 0,
++        };
++        assert!(loopback.open(&mut frame).is_err());
++    }
++
++    #[test]
++    fn the_offer_is_signed_with_the_server_key_and_marks_its_parameters() {
++        let (server_pk, server_sk) = sign::gen_keypair();
++        let offered = key_exchange_of(Offer::new(&server_sk).message());
++        assert_eq!(offered.keys.len(), 1);
++        let pk = sign::verify(&offered.keys[0], &server_pk).unwrap();
++        assert_eq!(pk.len(), 32);
++        assert_ne!(pk[31] & 0x80, 0);
++        assert_eq!(version_of(&offered), 1);
++        // Another server key does not verify it.
++        let (other_pk, _) = sign::gen_keypair();
++        assert!(client::answer(&offered, &other_pk).is_err());
++        // Each connection gets its own key.
++        let again = key_exchange_of(Offer::new(&server_sk).message());
++        assert_ne!(offered.keys[0], again.keys[0]);
++    }
++
++    #[test]
++    fn a_stripped_or_lowered_offer_is_refused_by_the_client() {
++        let (server_pk, server_sk) = sign::gen_keypair();
++        let offered = key_exchange_of(Offer::new(&server_sk).message());
++        // Without the signed parameters: the marked key still requires them.
++        let mut stripped = offered.clone();
++        stripped.special_fields.mut_unknown_fields().remove(FIELD_SIGNED_PARAMS);
++        assert!(client::answer(&stripped, &server_pk).is_err());
++        // A lowered version no longer matches what was signed.
++        let mut lowered = offered.clone();
++        lowered.special_fields.mut_unknown_fields().remove(FIELD_VERSION);
++        assert!(client::answer(&lowered, &server_pk).is_err());
++    }
++
++    #[test]
++    fn answers_hbbs_does_not_take() {
++        let (server_pk, server_sk) = sign::gen_keypair();
++        let offer = Offer::new(&server_sk);
++        let (answer, _) = client::answer(&key_exchange_of(offer.message()), &server_pk).unwrap();
++        let good = key_exchange_of(&answer.write_to_bytes().unwrap());
++        assert!(offer.accept(&good).is_ok());
++        // Version 0 (absent) and anything else but 1.
++        for version in [None, Some(0u64), Some(2)] {
++            let mut ex = good.clone();
++            ex.special_fields.mut_unknown_fields().remove(FIELD_VERSION);
++            if let Some(v) = version {
++                ex.special_fields.mut_unknown_fields().add_varint(FIELD_VERSION, v);
++            }
++            assert_eq!(offer.accept(&ex).err(), Some(KxError::Version), "{version:?}");
++        }
++        // Wrong number or size of keys.
++        let mut ex = good.clone();
++        ex.keys.pop();
++        assert_eq!(offer.accept(&ex).err(), Some(KxError::Malformed));
++        let mut ex = good.clone();
++        ex.keys[0] = vec![0u8; 31].into();
++        assert_eq!(offer.accept(&ex).err(), Some(KxError::Malformed));
++        // A key sealed to another offer.
++        let other = Offer::new(&server_sk);
++        assert_eq!(other.accept(&good).err(), Some(KxError::Sealed));
++        // A tampered sealed key.
++        let mut ex = good.clone();
++        let mut sealed = ex.keys[1].to_vec();
++        sealed[0] ^= 1;
++        ex.keys[1] = sealed.into();
++        assert_eq!(offer.accept(&ex).err(), Some(KxError::Sealed));
++    }
++
++    #[test]
++    fn frames_are_checked_in_order() {
++        let (server_pk, server_sk) = sign::gen_keypair();
++        let offer = Offer::new(&server_sk);
++        let (answer, mut client) = client::answer(&key_exchange_of(offer.message()), &server_pk).unwrap();
++        let (_, mut recv) = offer.accept(&key_exchange_of(&answer.write_to_bytes().unwrap())).unwrap();
++        let first = client.send.seal(b"first");
++        let second = client.send.seal(b"second");
++        // Replayed or reordered: the counter does not match.
++        let mut frame = BytesMut::from(&second[..]);
++        assert!(recv.open(&mut frame).is_err());
++        // Tampered.
++        let (_, mut recv) = offer.accept(&key_exchange_of(&answer.write_to_bytes().unwrap())).unwrap();
++        let mut tampered = first.clone();
++        tampered[5] ^= 1;
++        let mut frame = BytesMut::from(&tampered[..]);
++        assert!(recv.open(&mut frame).is_err());
++        // An empty frame stays as it is, as in the client.
++        let mut frame = BytesMut::new();
++        assert!(recv.open(&mut frame).is_ok());
++    }
++
++    #[test]
++    fn kx_params_encoding_is_plain_protobuf() {
++        let pk = [7u8; 32];
++        let encoded = encode_kx_params(&pk, 1);
++        assert_eq!(encoded.len(), 2 + 32 + 2);
++        assert_eq!(&encoded[..2], &[0x0a, 32]);
++        assert_eq!(&encoded[34..], &[0x10, 1]);
++        assert_eq!(&encode_kx_params(&pk, 300)[34..], &[0x10, 0xac, 0x02]);
++    }
++}
+diff --git a/src/itkj_probe.rs b/src/itkj_probe.rs
+index 9b887b9..7252cd5 100644
+--- a/src/itkj_probe.rs
++++ b/src/itkj_probe.rs
+@@ -15,7 +15,7 @@ use hbb_common::{
+     udp::FramedSocket,
+     AddrMangle, ResultType,
+ };
+-use hbbs::itkj;
++use hbbs::{itkj, itkj_kx};
+ use sodiumoxide::crypto::{hash::sha256, sign};
+ use std::{
+     collections::HashMap,
+@@ -38,15 +38,18 @@ const USAGE: &str = "itkj-probe: test client for the ITKJ Remote rendezvous and
+       Registers ID like a device would and answers what hbbs forwards to it (default 60 s).
+       Prints the audit reference and permissions hbbs stamped on each forwarded request.
+ 
+-  itkj-probe punch --server HOST[:PORT] --key SERVER_KEY --id ID [--token TOKEN]
++  itkj-probe punch --server HOST[:PORT] --key SERVER_KEY --id ID [--token TOKEN] [--secure]
+       Sends a PunchHoleRequest for ID like a controlling client would and prints the answer.
+ 
+   itkj-probe relay --server HOST[:PORT] --key SERVER_KEY --id ID [--token TOKEN]
+-                   [--relay HOST[:PORT]] [--claim-permissions]
++                   [--relay HOST[:PORT]] [--claim-permissions] [--secure]
+       Sends a RequestRelay for ID, then meets the peer on the relay server and exchanges a
+       message through it. --claim-permissions adds an audit reference and force-enabled
+       permissions of the requester's own making, which hbbs must not pass on.
+ 
++  --secure completes hbbs's key exchange first and sends the request encrypted, as a viewer
++  that uses it does; the probe fails when hbbs offers no key exchange.
++
+   Exit status: 0 accepted, 3 refused, 4 no answer, 1 anything else.";
+ 
+ const VERSION: &str = "1.4.5";
+@@ -56,7 +59,7 @@ const RENDEZVOUS_PORT: u16 = 21116;
+ const RELAY_PORT: u16 = 21117;
+ const PING: &[u8] = b"itkj-probe ping";
+ const PONG: &[u8] = b"itkj-probe pong";
+-const FLAGS: &[&str] = &["claim-permissions"];
++const FLAGS: &[&str] = &["claim-permissions", "secure"];
+ 
+ struct Args(HashMap<String, String>);
+ 
+@@ -195,22 +198,77 @@ fn stamps(
+     format!("audit reference {audit_ref}, permissions {permissions}")
+ }
+ 
+-/// The next message that is not a key exchange offer (some servers send one unasked).
+-async fn next_message(conn: &mut FramedStream, ms: u64) -> Option<RendezvousMessage> {
+-    let deadline = Instant::now() + Duration::from_millis(ms);
+-    loop {
+-        let left = deadline.saturating_duration_since(Instant::now()).as_millis() as u64;
+-        if left == 0 {
+-            return None;
++/// A connection to hbbs as a viewer makes it. With `--secure` hbbs's key exchange is completed
++/// first, against the server key, and everything after it is encrypted; the probe fails when
++/// hbbs offers none. Without it the offer is skipped and everything goes in clear text.
++struct Rendezvous {
++    conn: FramedStream,
++    ciphers: Option<itkj_kx::client::ClientCiphers>,
++}
++
++impl Rendezvous {
++    async fn connect(server: &str, key: &str, secure: bool) -> ResultType<Self> {
++        let mut conn = FramedStream::new(server, None, 5_000).await?;
++        let mut ciphers = None;
++        if secure {
++            let server_pk = itkj::parse_public_key(key).context("--key")?;
++            let bytes = conn
++                .next_timeout(5_000)
++                .await
++                .context("hbbs sent no key exchange offer")??;
++            let offer = match RendezvousMessage::parse_from_bytes(&bytes)?.union {
++                Some(rendezvous_message::Union::KeyExchange(ex)) => ex,
++                _ => bail!("the first message from hbbs is not a key exchange offer"),
++            };
++            let (answer, client) =
++                itkj_kx::client::answer(&offer, &server_pk).map_err(|e| anyhow!(e))?;
++            conn.send(&answer).await?;
++            ciphers = Some(client);
+         }
+-        let bytes = conn.next_timeout(left).await?.ok()?;
+-        match RendezvousMessage::parse_from_bytes(&bytes) {
+-            Ok(RendezvousMessage {
+-                union: Some(rendezvous_message::Union::KeyExchange(_)),
+-                ..
+-            }) => continue,
+-            Ok(msg) => return Some(msg),
+-            Err(_) => return None,
++        Ok(Self { conn, ciphers })
++    }
++
++    fn channel(&self) -> &'static str {
++        if self.ciphers.is_some() {
++            "over an encrypted channel"
++        } else {
++            "in clear text"
++        }
++    }
++
++    async fn send(&mut self, msg: &RendezvousMessage) -> ResultType<()> {
++        match self.ciphers.as_mut() {
++            Some(c) => {
++                let sealed = c.send.seal(&msg.write_to_bytes()?);
++                self.conn.send_bytes(Bytes::from(sealed)).await
++            }
++            None => self.conn.send(msg).await,
++        }
++    }
++
++    /// The next message that is not a key exchange offer.
++    async fn next_message(&mut self, ms: u64) -> Option<RendezvousMessage> {
++        let deadline = Instant::now() + Duration::from_millis(ms);
++        loop {
++            let left = deadline.saturating_duration_since(Instant::now()).as_millis() as u64;
++            if left == 0 {
++                return None;
++            }
++            let mut bytes = self.conn.next_timeout(left).await?.ok()?;
++            if let Some(c) = self.ciphers.as_mut() {
++                if c.recv.open(&mut bytes).is_err() {
++                    println!("an answer from hbbs did not decrypt");
++                    return None;
++                }
++            }
++            match RendezvousMessage::parse_from_bytes(&bytes) {
++                Ok(RendezvousMessage {
++                    union: Some(rendezvous_message::Union::KeyExchange(_)),
++                    ..
++                }) => continue,
++                Ok(msg) => return Some(msg),
++                Err(_) => return None,
++            }
+         }
+     }
+ }
+@@ -224,7 +282,7 @@ async fn punch(args: &Args) -> ResultType<i32> {
+     let key = args.required("key")?;
+     let id = args.required("id")?;
+     let server = with_port(args.required("server")?, RENDEZVOUS_PORT);
+-    let mut conn = FramedStream::new(server.as_str(), None, 5_000).await?;
++    let mut conn = Rendezvous::connect(&server, key, args.flag("secure")).await?;
+     let mut msg_out = RendezvousMessage::new();
+     msg_out.set_punch_hole_request(PunchHoleRequest {
+         id: id.to_owned(),
+@@ -236,10 +294,11 @@ async fn punch(args: &Args) -> ResultType<i32> {
+     });
+     conn.send(&msg_out).await?;
+     println!(
+-        "sent PunchHoleRequest for ID {id} to {server} {}",
+-        if args.get("token").is_some() { "with a token" } else { "without a token" }
++        "sent PunchHoleRequest for ID {id} to {server} {} {}",
++        if args.get("token").is_some() { "with a token" } else { "without a token" },
++        conn.channel()
+     );
+-    match next_message(&mut conn, 10_000).await.and_then(|m| m.union) {
++    match conn.next_message(10_000).await.and_then(|m| m.union) {
+         Some(rendezvous_message::Union::PunchHoleResponse(ph)) => {
+             if !ph.socket_addr.is_empty() {
+                 println!(
+@@ -300,7 +359,7 @@ async fn relay(args: &Args) -> ResultType<i32> {
+         None => with_port(host_of(&server), RELAY_PORT),
+     };
+     let uuid = uuid::Uuid::new_v4().to_string();
+-    let mut conn = FramedStream::new(server.as_str(), None, 5_000).await?;
++    let mut conn = Rendezvous::connect(&server, key, args.flag("secure")).await?;
+     let mut request = RequestRelay {
+         id: id.to_owned(),
+         token: args.get("token").unwrap_or_default().to_owned(),
+@@ -323,11 +382,12 @@ async fn relay(args: &Args) -> ResultType<i32> {
+     msg_out.set_request_relay(request);
+     conn.send(&msg_out).await?;
+     println!(
+-        "sent RequestRelay for ID {id} to {server} {}{} (pair {uuid} on {relay_server})",
++        "sent RequestRelay for ID {id} to {server} {}{} {} (pair {uuid} on {relay_server})",
+         if args.get("token").is_some() { "with a token" } else { "without a token" },
+         if args.flag("claim-permissions") { ", claiming permissions of its own" } else { "" },
++        conn.channel(),
+     );
+-    match next_message(&mut conn, 10_000).await.and_then(|m| m.union) {
++    match conn.next_message(10_000).await.and_then(|m| m.union) {
+         Some(rendezvous_message::Union::RelayResponse(rr)) => {
+             if !rr.refuse_reason.is_empty() {
+                 println!("RESULT: REFUSED. The viewer shows: {:?}", rr.refuse_reason);
+diff --git a/src/lib.rs b/src/lib.rs
+index 5de7878..d18507e 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -2,6 +2,7 @@ mod rendezvous_server;
+ pub use rendezvous_server::*;
+ pub mod common;
+ pub mod itkj;
++pub mod itkj_kx;
+ pub mod itkj_net;
+ mod database;
+ mod peer;
+diff --git a/src/rendezvous_server.rs b/src/rendezvous_server.rs
+index 067e17d..1ffb6df 100644
+--- a/src/rendezvous_server.rs
++++ b/src/rendezvous_server.rs
+@@ -51,7 +51,8 @@ const REG_TIMEOUT: i64 = 30_000;
+ type TcpStreamSink = SplitSink<Framed<TcpStream, BytesCodec>, Bytes>;
+ type WsSink = SplitSink<tokio_tungstenite::WebSocketStream<TcpStream>, tungstenite::Message>;
+ enum Sink {
+-    TcpStream(TcpStreamSink),
++    // ITKJ: with the sending half of the key exchange's ciphers once the client took it.
++    TcpStream(TcpStreamSink, Option<crate::itkj_kx::SendCipher>),
+     Ws(WsSink),
+ }
+ type Sender = mpsc::UnboundedSender<Data>;
+@@ -984,7 +985,12 @@ impl RendezvousServer {
+         if let Some(sink) = sink.as_mut() {
+             if let Ok(bytes) = msg.write_to_bytes() {
+                 match sink {
+-                    Sink::TcpStream(s) => {
++                    Sink::TcpStream(s, cipher) => {
++                        // ITKJ: sealed when the client took the key exchange.
++                        let bytes = match cipher {
++                            Some(cipher) => cipher.seal(&bytes),
++                            None => bytes,
++                        };
+                         allow_err!(s.send(Bytes::from(bytes)).await);
+                     }
+                     Sink::Ws(ws) => {
+@@ -1369,9 +1375,44 @@ impl RendezvousServer {
+         } else {
+             let mut framed = Framed::new(stream, BytesCodec::new());
+             framed.codec_mut().set_max_packet_length(*MAX_MESSAGE);
++            // ITKJ: offer the client's key exchange before anything else (see itkj_kx). A client
++            // that answers it gets an encrypted channel that only this server could have
++            // opened; one that does not talks in clear text as before.
++            let offer = self.inner.sk.as_ref().map(crate::itkj_kx::Offer::new);
++            if let Some(offer) = offer.as_ref() {
++                timeout(30_000, framed.send(Bytes::copy_from_slice(offer.message()))).await??;
++            }
+             let (a, mut b) = framed.split();
+-            sink = Some(Sink::TcpStream(a));
+-            while let Ok(Some(Ok(bytes))) = timeout(30_000, b.next()).await {
++            sink = Some(Sink::TcpStream(a, None));
++            let mut recv_cipher: Option<crate::itkj_kx::RecvCipher> = None;
++            let mut first = true;
++            while let Ok(Some(Ok(mut bytes))) = timeout(30_000, b.next()).await {
++                if let Some(cipher) = recv_cipher.as_mut() {
++                    if cipher.open(&mut bytes).is_err() {
++                        log::warn!("ITKJ closed the connection from {addr}: a message did not decrypt");
++                        break;
++                    }
++                } else if std::mem::take(&mut first) {
++                    // Only the first message may answer the offer.
++                    if let (Some(offer), Ok(RendezvousMessage { union: Some(rendezvous_message::Union::KeyExchange(ex)), .. })) =
++                        (offer.as_ref(), RendezvousMessage::parse_from_bytes(&bytes))
++                    {
++                        match offer.accept(&ex) {
++                            Ok((send, recv)) => {
++                                if let Some(Sink::TcpStream(_, cipher)) = sink.as_mut() {
++                                    *cipher = Some(send);
++                                }
++                                recv_cipher = Some(recv);
++                                log::info!("ITKJ connection from {addr} is encrypted (key exchange version {})", crate::itkj_kx::KX_VERSION);
++                                continue;
++                            }
++                            Err(err) => {
++                                log::warn!("ITKJ closed the connection from {addr}: {}", err.reason());
++                                break;
++                            }
++                        }
++                    }
++                }
+                 if !self.handle_tcp(&bytes, &mut sink, addr, key, ws).await {
+                     break;
+                 }

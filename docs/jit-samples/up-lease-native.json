@@ -1,0 +1,36 @@
+{
+  "lease_id": "f7a3d1c9-2e8b-4a6f-9c14-5b0d3e7a2c88",
+  "grant_id": "e2b7c4a1-9f3d-4e6b-8a52-1d0c7f9e3b66",
+  "local_id": "5b0e8c2a-7d1f-4c55-9a43-0f3b8a2d6e11",
+  "attempt_id": "c3f1a9d2-4b6e-4f8a-9d21-7e5c0b3a8f44",
+  "route": "native_uac",
+  "kind": "native",
+  "state": "active",
+  "started_at": "2026-12-07T18:01:05Z",
+  "deadline": "2026-12-07T18:31:05Z",
+  "account": { "sid": "S-1-5-21-1111111111-2222222222-3333333333-1106", "name": "itkjjit_4e5f6a7b", "state": "disabled", "profile": "present" },
+  "logon_id": "0x00000000003c4d60",
+  "process": { "pid": 7344, "image": "C:\\Users\\pat\\Downloads\\LabelSetup.exe", "created_at": "2026-12-07T18:01:11Z" },
+  "children": [],
+  "parent_lease": null,
+  "technician": "Sam Ortiz",
+  "access": { "checks": [], "closed_at": null },
+  "disposal": { "state": "not_required", "steps": [], "updated_at": "2026-12-07T18:01:05Z" },
+  "exchange": {
+    "state": "started",
+    "prepared_at": "2026-12-07T18:01:05Z",
+    "released_at": "2026-12-07T18:01:10Z",
+    "authenticated_at": "2026-12-07T18:01:10Z",
+    "started_at": "2026-12-07T18:01:11Z",
+    "credential_closed_at": "2026-12-07T18:01:11Z",
+    "reason_code": null
+  },
+  "workload": {
+    "state": "running",
+    "first_process": { "pid": 7344, "image": "C:\\Users\\pat\\Downloads\\LabelSetup.exe", "created_at": "2026-12-07T18:01:11Z", "matches": null },
+    "ended_at": null,
+    "untracked": []
+  },
+  "no_record": false,
+  "details": []
+}

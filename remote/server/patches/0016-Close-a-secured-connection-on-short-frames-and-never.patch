@@ -1,0 +1,217 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 23:09:01 -0500
+Subject: [PATCH 16/23] Close a secured connection on short frames, and never
+ wrap a nonce
+
+Three gaps in the key exchange of patch 0013, none reachable as an
+attack today:
+
+- A frame of one byte or less passed RecvCipher::open unchecked, as the
+  client's framing does for its own reasons. The client never sends one
+  once the exchange is done and a sealed frame is at least 16 bytes, so
+  such a frame can only come from someone else on the path. hbbs only
+  closed the connection because an empty message has no type; it now
+  refuses the frame like one that does not decrypt.
+- The nonce counters were u64 += 1, which wraps silently in a release
+  build. Sealing now stops and opening fails before a nonce repeats.
+- The offer's encoding fell back to an empty first frame on an encoding
+  error that cannot happen; it is now an explicit expectation.
+
+itkj-probe --secure now also refuses an offer without the mark that says
+its parameters are signed (the legacy form, whose version nothing
+signs), as the viewer should when it holds a token. hbbs always sends
+the marked form.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/itkj_kx.rs           | 81 +++++++++++++++++++++++++++++++---------
+ src/itkj_probe.rs        |  5 ++-
+ src/rendezvous_server.rs |  8 +++-
+ 3 files changed, 74 insertions(+), 20 deletions(-)
+
+diff --git a/src/itkj_kx.rs b/src/itkj_kx.rs
+index 12648f5..bd075b3 100644
+--- a/src/itkj_kx.rs
++++ b/src/itkj_kx.rs
+@@ -89,9 +89,10 @@ pub struct SendCipher {
+ }
+ 
+ impl SendCipher {
+-    pub fn seal(&mut self, message: &[u8]) -> Vec<u8> {
+-        self.counter += 1;
+-        secretbox::seal(message, &nonce(self.counter), &self.key)
++    /// `None` once the counter would wrap (a nonce would repeat): the connection must end.
++    pub fn seal(&mut self, message: &[u8]) -> Option<Vec<u8>> {
++        self.counter = self.counter.checked_add(1)?;
++        Some(secretbox::seal(message, &nonce(self.counter), &self.key))
+     }
+ }
+ 
+@@ -102,12 +103,15 @@ pub struct RecvCipher {
+ }
+ 
+ impl RecvCipher {
+-    /// Like the client, a frame of one byte or less is not encrypted and is left as it is.
++    /// The client leaves a frame of one byte or less unencrypted, but never sends one once the
++    /// exchange is done (every message it sends here is longer), and a sealed frame is at least
++    /// 16 bytes. So a short frame is refused like one that does not decrypt: it can only come
++    /// from someone else on the path. So is a frame after the counter would wrap.
+     pub fn open(&mut self, frame: &mut BytesMut) -> Result<(), ()> {
+         if frame.len() <= 1 {
+-            return Ok(());
++            return Err(());
+         }
+-        self.counter += 1;
++        self.counter = self.counter.checked_add(1).ok_or(())?;
+         let plain = secretbox::open(frame, &nonce(self.counter), &self.key)?;
+         frame.clear();
+         frame.extend_from_slice(&plain);
+@@ -189,7 +193,8 @@ impl Offer {
+         Self {
+             marked_pk,
+             box_sk,
+-            message: msg.write_to_bytes().unwrap_or_default(),
++            // Fields set in memory always encode; an empty first frame would be no offer.
++            message: msg.write_to_bytes().expect("a KeyExchange encodes"),
+         }
+     }
+ 
+@@ -262,7 +267,13 @@ pub mod client {
+             Some(UnknownValueRef::LengthDelimited(b)) => b.to_vec(),
+             _ => Vec::new(),
+         };
+-        if their_pk[31] & SIGNED_PARAMS_MARK != 0 || !signed_params.is_empty() {
++        // hbbs always marks its key and signs its parameters. An unmarked offer is the legacy
++        // form, which carries no signed version and which a signed 32-byte message of another
++        // kind could pass for, so the probe, like the viewer when it holds a token, refuses it.
++        if their_pk[31] & SIGNED_PARAMS_MARK == 0 {
++            return Err("the key exchange offer does not sign its parameters".to_owned());
++        }
++        {
+             let signed = sign::verify(&signed_params, server_pk)
+                 .map_err(|_| "missing or invalid signed key exchange parameters".to_owned())?;
+             let expected = encode_kx_params(&their_pk, advertised);
+@@ -331,11 +342,11 @@ mod tests {
+         let (mut send, mut recv) = offer.accept(&answer).unwrap();
+         for i in 0..3 {
+             let from_client = format!("viewer message {i}");
+-            let mut frame = BytesMut::from(&client.send.seal(from_client.as_bytes())[..]);
++            let mut frame = BytesMut::from(&client.send.seal(from_client.as_bytes()).unwrap()[..]);
+             recv.open(&mut frame).unwrap();
+             assert_eq!(&frame[..], from_client.as_bytes());
+             let from_server = format!("hbbs message {i}");
+-            let mut frame = BytesMut::from(&send.seal(from_server.as_bytes())[..]);
++            let mut frame = BytesMut::from(&send.seal(from_server.as_bytes()).unwrap()[..]);
+             client.recv.open(&mut frame).unwrap();
+             assert_eq!(&frame[..], from_server.as_bytes());
+         }
+@@ -349,10 +360,10 @@ mod tests {
+         let (mut send, _) = offer.accept(&key_exchange_of(&answer.write_to_bytes().unwrap())).unwrap();
+         // The first message each way: same counter, so the keys must differ.
+         let message = b"same plaintext";
+-        assert_ne!(client.send.seal(message), send.seal(message));
++        assert_ne!(client.send.seal(message).unwrap(), send.seal(message).unwrap());
+         // A message sealed by one side does not open as the other side's.
+         let (mut send2, _) = offer.accept(&key_exchange_of(&answer.write_to_bytes().unwrap())).unwrap();
+-        let mut frame = BytesMut::from(&send2.seal(message)[..]);
++        let mut frame = BytesMut::from(&send2.seal(message).unwrap()[..]);
+         let mut loopback = RecvCipher {
+             key: secretbox::Key(client.send.key.0),
+             counter: 0,
+@@ -431,8 +442,8 @@ mod tests {
+         let offer = Offer::new(&server_sk);
+         let (answer, mut client) = client::answer(&key_exchange_of(offer.message()), &server_pk).unwrap();
+         let (_, mut recv) = offer.accept(&key_exchange_of(&answer.write_to_bytes().unwrap())).unwrap();
+-        let first = client.send.seal(b"first");
+-        let second = client.send.seal(b"second");
++        let first = client.send.seal(b"first").unwrap();
++        let second = client.send.seal(b"second").unwrap();
+         // Replayed or reordered: the counter does not match.
+         let mut frame = BytesMut::from(&second[..]);
+         assert!(recv.open(&mut frame).is_err());
+@@ -442,9 +453,45 @@ mod tests {
+         tampered[5] ^= 1;
+         let mut frame = BytesMut::from(&tampered[..]);
+         assert!(recv.open(&mut frame).is_err());
+-        // An empty frame stays as it is, as in the client.
+-        let mut frame = BytesMut::new();
+-        assert!(recv.open(&mut frame).is_ok());
++        // Frames of one byte or less, which the client leaves unencrypted but never sends once
++        // the exchange is done, are refused like ones that do not decrypt.
++        let (_, mut recv) = offer.accept(&key_exchange_of(&answer.write_to_bytes().unwrap())).unwrap();
++        assert!(recv.open(&mut BytesMut::new()).is_err());
++        assert!(recv.open(&mut BytesMut::from(&[8u8][..])).is_err());
++    }
++
++    #[test]
++    fn a_counter_never_wraps() {
++        let mut send = SendCipher { key: secretbox::gen_key(), counter: u64::MAX - 1 };
++        assert!(send.seal(b"last").is_some());
++        assert!(send.seal(b"one too many").is_none());
++        assert!(send.seal(b"still none").is_none());
++        let key = secretbox::gen_key();
++        let frame = secretbox::seal(b"x", &nonce(1), &key);
++        let mut recv = RecvCipher { key, counter: u64::MAX };
++        assert!(recv.open(&mut BytesMut::from(&frame[..])).is_err());
++    }
++
++    #[test]
++    fn the_client_half_refuses_an_unmarked_offer() {
++        let (server_pk, server_sk) = sign::gen_keypair();
++        // A signed 32-byte message without the mark, such as a signed IdPk of a 6-byte ID and
++        // a 22-byte key once was: the legacy form, with nothing that signs the version.
++        let mut unmarked = [0u8; 32];
++        unmarked[..2].copy_from_slice(&[0x0a, 0x06]);
++        unmarked[2..8].copy_from_slice(b"abcdef");
++        unmarked[8..10].copy_from_slice(&[0x12, 0x16]);
++        for version in [None, Some(1u64)] {
++            let mut ex = KeyExchange {
++                keys: vec![sign::sign(&unmarked, &server_sk).into()],
++                ..Default::default()
++            };
++            if let Some(v) = version {
++                ex.special_fields.mut_unknown_fields().add_varint(FIELD_VERSION, v);
++            }
++            let err = client::answer(&ex, &server_pk).err().unwrap();
++            assert!(err.contains("does not sign its parameters"), "{err}");
++        }
+     }
+ 
+     #[test]
+diff --git a/src/itkj_probe.rs b/src/itkj_probe.rs
+index 7252cd5..3131b09 100644
+--- a/src/itkj_probe.rs
++++ b/src/itkj_probe.rs
+@@ -239,7 +239,10 @@ impl Rendezvous {
+     async fn send(&mut self, msg: &RendezvousMessage) -> ResultType<()> {
+         match self.ciphers.as_mut() {
+             Some(c) => {
+-                let sealed = c.send.seal(&msg.write_to_bytes()?);
++                let sealed = c
++                    .send
++                    .seal(&msg.write_to_bytes()?)
++                    .ok_or_else(|| anyhow!("nonce counter used up"))?;
+                 self.conn.send_bytes(Bytes::from(sealed)).await
+             }
+             None => self.conn.send(msg).await,
+diff --git a/src/rendezvous_server.rs b/src/rendezvous_server.rs
+index 7f77cb5..50916a8 100644
+--- a/src/rendezvous_server.rs
++++ b/src/rendezvous_server.rs
+@@ -990,9 +990,13 @@ impl RendezvousServer {
+             if let Ok(bytes) = msg.write_to_bytes() {
+                 match sink {
+                     Sink::TcpStream(s, cipher) => {
+-                        // ITKJ: sealed when the client took the key exchange.
++                        // ITKJ: sealed when the client took the key exchange. Nothing is sent
++                        // once the nonce counter is used up (never in practice).
+                         let bytes = match cipher {
+-                            Some(cipher) => cipher.seal(&bytes),
++                            Some(cipher) => match cipher.seal(&bytes) {
++                                Some(sealed) => sealed,
++                                None => return,
++                            },
+                             None => bytes,
+                         };
+                         allow_err!(s.send(Bytes::from(bytes)).await);

@@ -1,0 +1,210 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 21:44:23 -0500
+Subject: [PATCH 32/54] Packer: refuse a payload without its program, and
+ unpack only inside its folder
+
+The setup file trusted its payload completely:
+
+- A file whose appended payload is missing (stripped, or laid out by a
+  signer in a way the reader does not know) falls back to the empty
+  placeholder compiled into the packer. That has no files and no
+  program name, so the unpack folder became %LOCALAPPDATA%\rustdesk,
+  which was deleted, nothing was started, and the setup exited with
+  success. The agent only noticed later that nothing was installed.
+- Each file was written to `<unpack folder>\<path from the payload>`,
+  so `..\`, a drive, or an alternate data stream wrote elsewhere, and
+  the program to start could be any path.
+- A brotli error wrote a truncated file, and the recorded MD5 was only
+  used to skip unchanged files.
+
+The setup file's signature is what makes a payload trustworthy, and the
+agent checks it, so none of this was reachable with a genuine file. But
+these checks are cheap: before anything is deleted the packer now
+requires a program that is in the payload, and every path to stay
+inside the unpack folder (the rule `meta.toml` entries already follow).
+A file that does not decompress or does not match its MD5 stops the
+setup, and a setup that unpacks nothing says so and exits with an
+error.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ libs/portable/src/bin_reader.rs | 92 ++++++++++++++++++++++++++++++---
+ libs/portable/src/main.rs       | 12 ++++-
+ 2 files changed, 95 insertions(+), 9 deletions(-)
+
+diff --git a/libs/portable/src/bin_reader.rs b/libs/portable/src/bin_reader.rs
+index 61c77da7a..0f4269111 100644
+--- a/libs/portable/src/bin_reader.rs
++++ b/libs/portable/src/bin_reader.rs
+@@ -43,6 +43,8 @@ impl BinaryReader {
+         let package = read_package()?;
+         let package_paths = package.0.iter().map(|f| f.path.clone()).collect();
+         let (files, exe) = merge(read_embedded()?, package);
++        #[cfg(windows)]
++        check_payload(&files, &exe)?;
+         Ok(Self {
+             files,
+             exe,
+@@ -90,6 +92,31 @@ fn merge(
+     (files, exe)
+ }
+ 
++// ITKJ: what the setup file would unpack and start, checked before anything is
++// deleted or written. A file whose payload is missing (stripped, or after a signer
++// laid the file out in a way this reader does not know) carries only the empty
++// placeholder: without this check it wiped %LOCALAPPDATA%ustdesk, started nothing,
++// and exited with success. Every path must also stay inside the unpack folder, the
++// same rule `meta.toml` entries already follow: the setup file's signature is what
++// makes the payload trustworthy, and this keeps a bad one from writing or starting
++// anything elsewhere.
++#[cfg(windows)]
++fn check_payload(files: &[BinaryData], exe: &str) -> Result<(), String> {
++    let base = Path::new(".");
++    if exe.trim().is_empty() || crate::resolve_within(base, exe).is_none() {
++        return Err("this setup file carries no program to install".to_owned());
++    }
++    if !files.iter().any(|file| normalize_path(&file.path) == normalize_path(exe)) {
++        return Err(format!("this setup file does not contain its program {exe}"));
++    }
++    for file in files {
++        if crate::resolve_within(base, &file.path).is_none() {
++            return Err(format!("this setup file names a file outside its folder: {}", file.path));
++        }
++    }
++    Ok(())
++}
++
+ pub(crate) fn normalize_path(path: &str) -> String {
+     path.replace('\\', "/")
+         .trim_start_matches("./")
+@@ -267,16 +294,21 @@ fn read_resource(name: &str) -> Option<&'static [u8]> {
+ }
+ 
+ impl BinaryData {
+-    fn decompress(&self) -> Vec<u8> {
++    fn decompress(&self) -> Result<Vec<u8>, String> {
+         let cursor = Cursor::new(self.raw);
+         let mut decoder = brotli::Decompressor::new(cursor, BUF_SIZE);
+         let mut buf = Vec::new();
+-        decoder.read_to_end(&mut buf).ok();
+-        buf
++        // ITKJ: a damaged entry is an error, not a shorter file.
++        decoder
++            .read_to_end(&mut buf)
++            .map_err(|e| format!("{} is damaged in this setup file: {e}", self.path))?;
++        Ok(buf)
+     }
+ 
+-    pub fn write_to_file(&self, prefix: &Path) {
+-        let p = prefix.join(&self.path);
++    pub fn write_to_file(&self, prefix: &Path) -> Result<(), String> {
++        // ITKJ: never outside the unpack folder (see `check_payload`).
++        let p = crate::resolve_within(prefix, &self.path)
++            .ok_or_else(|| format!("this setup file names a file outside its folder: {}", self.path))?;
+         if let Some(parent) = p.parent() {
+             if !parent.exists() {
+                 let _ = fs::create_dir_all(parent);
+@@ -290,13 +322,22 @@ impl BinaryData {
+             if digest == md5_record {
+                 // same, skip this file
+                 println!("skip {}", &self.path);
+-                return;
++                return Ok(());
+             } else {
+                 println!("writing {}", p.display());
+                 println!("{} -> {}", md5_record, digest)
+             }
+         }
+-        let _ = fs::write(p, self.decompress());
++        let data = self.decompress()?;
++        // ITKJ: the recorded MD5 is of the unpacked file. It is no protection against a
++        // deliberate change (whoever writes the data writes the digest), but it does
++        // catch a damaged or truncated entry before it is installed.
++        if format!("{:x}", md5::compute(&data)).as_bytes() != self.md5_code {
++            return Err(format!("{} is damaged in this setup file", self.path));
++        }
++        // As upstream: a file that cannot be replaced (in use) keeps its old content.
++        let _ = fs::write(p, data);
++        Ok(())
+     }
+ }
+ 
+@@ -463,4 +504,41 @@ mod tests {
+         );
+         assert_eq!(entry(&files, "./librustdesk.dll").unwrap().raw, b"core");
+     }
++
++    #[cfg(windows)]
++    #[test]
++    fn refuses_a_payload_without_its_program_or_with_files_elsewhere() {
++        let check = |files: &[(&str, &[u8])], exe: &str| {
++            let (files, exe) = parse(blob(files, exe)).unwrap();
++            check_payload(&files, &exe)
++        };
++        assert!(check(&[("./ITKJ-Remote.exe", b"app")], "./ITKJ-Remote.exe").is_ok());
++        assert!(check(&[(r".\ITKJ-Remote.exe", b"app")], r".\ITKJ-Remote.exe").is_ok());
++        // The empty placeholder a packer is built with when the payload is appended.
++        assert!(check(&[], "").is_err());
++        // A program that is not in the payload, or not inside the folder.
++        assert!(check(&[("./other.exe", b"x")], "./ITKJ-Remote.exe").is_err());
++        assert!(check(&[("./ITKJ-Remote.exe", b"app")], r"C:\Windows\System32\cmd.exe").is_err());
++        assert!(check(&[("./ITKJ-Remote.exe", b"app")], "../ITKJ-Remote.exe").is_err());
++        // Files outside the folder.
++        for path in ["../evil.dll", r"..\evil.dll", r"C:\Windows\evil.dll", "/evil.dll", "./a.dll:stream"] {
++            assert!(
++                check(&[("./ITKJ-Remote.exe", b"app"), (path, b"x")], "./ITKJ-Remote.exe").is_err(),
++                "{path}"
++            );
++        }
++    }
++
++    #[test]
++    fn a_damaged_entry_is_not_written() {
++        let dir = std::env::temp_dir().join(format!("itkj-packer-test-{}", std::process::id()));
++        let _ = fs::remove_dir_all(&dir);
++        fs::create_dir_all(&dir).unwrap();
++        let (files, _) = parse(blob(&[("./x.dll", b"not brotli")], "./x.dll")).unwrap();
++        assert!(files[0].write_to_file(&dir).is_err());
++        assert!(!dir.join("x.dll").exists());
++        let (files, _) = parse(blob(&[("../escape.dll", b"x")], "./x.dll")).unwrap();
++        assert!(files[0].write_to_file(&dir).is_err());
++        let _ = fs::remove_dir_all(&dir);
++    }
+ }
+diff --git a/libs/portable/src/main.rs b/libs/portable/src/main.rs
+index 680c43870..049eca90e 100644
+--- a/libs/portable/src/main.rs
++++ b/libs/portable/src/main.rs
+@@ -185,14 +185,19 @@ fn setup(
+     let mut metadata_paths = reader.package_paths.clone();
+     metadata_paths.extend(remove_dropped_package_files(&dir, &reader.package_paths));
+     for file in reader.files.iter() {
+-        file.write_to_file(&dir);
++        // ITKJ: a damaged or misplaced entry stops the setup before anything is started.
++        if let Err(err) = file.write_to_file(&dir) {
++            eprintln!("{}", err);
++            return None;
++        }
+     }
+     write_meta(&dir, ts, &metadata_paths);
+     // ITKJ Remote: upstream copies Windows' RuntimeBroker.exe into the extraction folder here
+     // as the privacy-mode helper. This build has no such helper.
+     #[cfg(linux)]
+     reader.configure_permission(&dir);
+-    Some(dir.join(&reader.exe))
++    // ITKJ: the program to start is inside the unpack folder, whatever the payload says.
++    resolve_within(&dir, &reader.exe)
+ }
+ 
+ fn use_null_stdio() -> bool {
+@@ -311,6 +316,9 @@ fn main() -> Result<(), String> {
+             args = vec!["--quick_support".to_owned()];
+         }
+         execute(exe, args, ui);
++    } else {
++        // ITKJ: say so, instead of exiting as if the setup had worked.
++        return Err("the setup could not unpack its program".to_owned());
+     }
+     Ok(())
+ }

@@ -1,0 +1,191 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 21:42:30 -0500
+Subject: [PATCH 11/14] Believe forwarded-for headers only from a proxy on the
+ local network
+
+hbbs and hbbr took X-Real-IP or X-Forwarded-For on their WebSocket
+ports from anyone, so whoever could reach a port directly chose the
+address that hbbs counts the token lockout against, logs, keys its
+waiting connections by, and hands to the device to punch to, and that
+hbbr checks its blocklist and blacklist against. Compose does not
+publish the two ports, but nothing in the servers enforced that.
+
+The headers now count only when the connection comes from a loopback,
+private, link-local, or IPv6 unique local address, where a reverse proxy
+in front of these ports runs. X-Real-IP is preferred; otherwise the last
+X-Forwarded-For entry, the one the proxy itself added (upstream parsed
+the whole list and so ignored any list). The per-address connection
+limits already count the real peer address.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/itkj_net.rs          | 60 ++++++++++++++++++++++++++++++++++++++++
+ src/relay_server.rs      | 29 ++++++++-----------
+ src/rendezvous_server.rs | 28 ++++++++-----------
+ 3 files changed, 83 insertions(+), 34 deletions(-)
+
+diff --git a/src/itkj_net.rs b/src/itkj_net.rs
+index b7bb45c..7eadd00 100644
+--- a/src/itkj_net.rs
++++ b/src/itkj_net.rs
+@@ -6,6 +6,8 @@
+ //! as many sockets and tasks as the container allows. These limits count open connections per
+ //! source (an IPv4 address, or an IPv6 /64, as the token lockout does), by the address the
+ //! TCP connection really comes from, never by a forwarded-for header.
++//!
++//! Also here: which forwarded-for header to believe on the WebSocket ports.
+ 
+ use crate::common::get_arg_opt;
+ use crate::itkj::FailureLimiter;
+@@ -17,6 +19,39 @@ use std::{
+     sync::{Arc, Mutex},
+ };
+ 
++/// Loopback, private, link-local, and IPv6 unique local addresses: where a reverse proxy in
++/// front of the WebSocket ports runs (the same host, a Docker network, the LAN).
++pub fn is_local_network(ip: IpAddr) -> bool {
++    match ip {
++        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
++        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
++            Some(v4) => is_local_network(IpAddr::V4(v4)),
++            None => {
++                v6.is_loopback()
++                    || (v6.segments()[0] & 0xfe00) == 0xfc00
++                    || (v6.segments()[0] & 0xffc0) == 0xfe80
++            }
++        },
++    }
++}
++
++/// The client address a reverse proxy reports for a WebSocket connection from `peer`:
++/// `X-Real-IP`, else the last entry of `X-Forwarded-For` (the one the proxy itself added).
++/// Believed only when `peer`, the address the connection really comes from, is on the local
++/// network. Upstream believed it from anyone, so whoever could reach the port directly chose
++/// the address that the lockout and logs count and that hbbs hands to the device.
++pub fn forwarded_client_ip(
++    peer: IpAddr,
++    real_ip: Option<&str>,
++    forwarded_for: Option<&str>,
++) -> Option<IpAddr> {
++    if !is_local_network(peer) {
++        return None;
++    }
++    let value = real_ip.or_else(|| forwarded_for.and_then(|v| v.rsplit(',').next()))?;
++    value.trim().parse().ok()
++}
++
+ /// hbbs: open TCP and WebSocket connections per source on 21115, 21116, and 21118 together.
+ pub const ENV_MAX_CONNS_PER_IP: &str = "ITKJ_MAX_CONNS_PER_IP";
+ /// hbbr: connections per source that are not paired yet (waiting for their relay request or
+@@ -178,6 +213,31 @@ mod tests {
+         drop(held);
+     }
+ 
++    #[test]
++    fn forwarded_addresses_are_believed_only_from_a_local_proxy() {
++        let client: IpAddr = "198.51.100.23".parse().unwrap();
++        for proxy in ["127.0.0.1", "::1", "172.18.0.5", "10.1.2.3", "192.168.1.1", "fd00::7", "::ffff:172.18.0.5"] {
++            let proxy: IpAddr = proxy.parse().unwrap();
++            assert_eq!(forwarded_client_ip(proxy, Some("198.51.100.23"), None), Some(client), "{proxy}");
++            // X-Real-IP wins; otherwise the last X-Forwarded-For entry, which the proxy added.
++            assert_eq!(
++                forwarded_client_ip(proxy, Some(" 198.51.100.23 "), Some("203.0.113.1")),
++                Some(client)
++            );
++            assert_eq!(
++                forwarded_client_ip(proxy, None, Some("203.0.113.1, 198.51.100.23")),
++                Some(client)
++            );
++            assert_eq!(forwarded_client_ip(proxy, None, None), None);
++            assert_eq!(forwarded_client_ip(proxy, Some("not an address"), None), None);
++        }
++        // A caller from the internet does not get to name its own address.
++        for direct in ["203.0.113.50", "2001:db8::1", "::ffff:203.0.113.50"] {
++            let direct: IpAddr = direct.parse().unwrap();
++            assert_eq!(forwarded_client_ip(direct, Some("10.0.0.1"), Some("10.0.0.1")), None);
++        }
++    }
++
+     #[test]
+     fn limit_settings_are_read() {
+         assert_eq!(limit_setting(None, 64), 64);
+diff --git a/src/relay_server.rs b/src/relay_server.rs
+index 4de2d66..42f58aa 100644
+--- a/src/relay_server.rs
++++ b/src/relay_server.rs
+@@ -455,23 +455,18 @@ async fn make_pair(
+         use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+         let callback = |req: &Request, response: Response| {
+             let headers = req.headers();
+-            // X-Real-IP / X-Forwarded-For are trusted as-is so that the real
+-            // client IP is preserved when the WebSocket port runs behind a
+-            // reverse proxy (WSS). They are NOT validated: anyone who can reach
+-            // this port directly can spoof an arbitrary IP, bypassing IP-based
+-            // rate limiting / blocking and corrupting logged IPs. Do not expose
+-            // the WebSocket port directly to untrusted networks; only the
+-            // reverse proxy, which overwrites these headers, should be able to
+-            // connect to it.
+-            // https://github.com/rustdesk/rustdesk-server/issues/634
+-            let real_ip = headers
+-                .get("X-Real-IP")
+-                .or_else(|| headers.get("X-Forwarded-For"))
+-                .and_then(|header_value| header_value.to_str().ok());
+-            if let Some(ip) = real_ip {
+-                if let Ok(ip) = ip.parse() {
+-                    addr = SocketAddr::new(ip, addr.port());
+-                }
++            // ITKJ: X-Real-IP / X-Forwarded-For keep the real client address behind a reverse
++            // proxy (WSS), and are believed only when the connection comes from the local
++            // network, where that proxy runs. Upstream believed them from anyone, which let a
++            // direct caller dodge the blocklist and blacklist
++            // (https://github.com/rustdesk/rustdesk-server/issues/634).
++            let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
++            if let Some(ip) = hbbs::itkj_net::forwarded_client_ip(
++                addr.ip(),
++                header("X-Real-IP"),
++                header("X-Forwarded-For"),
++            ) {
++                addr = SocketAddr::new(ip, addr.port());
+             }
+             Ok(response)
+         };
+diff --git a/src/rendezvous_server.rs b/src/rendezvous_server.rs
+index ae7c6ab..b00478b 100644
+--- a/src/rendezvous_server.rs
++++ b/src/rendezvous_server.rs
+@@ -1326,23 +1326,17 @@ impl RendezvousServer {
+             use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+             let callback = |req: &Request, response: Response| {
+                 let headers = req.headers();
+-                // X-Real-IP / X-Forwarded-For are trusted as-is so that the real
+-                // client IP is preserved when the WebSocket port runs behind a
+-                // reverse proxy (WSS). They are NOT validated: anyone who can reach
+-                // this port directly can spoof an arbitrary IP, bypassing IP-based
+-                // rate limiting / blocking and corrupting logged IPs. Do not expose
+-                // the WebSocket port directly to untrusted networks; only the
+-                // reverse proxy, which overwrites these headers, should be able to
+-                // connect to it.
+-                // https://github.com/rustdesk/rustdesk-server/issues/634
+-                let real_ip = headers
+-                    .get("X-Real-IP")
+-                    .or_else(|| headers.get("X-Forwarded-For"))
+-                    .and_then(|header_value| header_value.to_str().ok());
+-                if let Some(ip) = real_ip {
+-                    if let Ok(ip) = ip.parse() {
+-                        addr = SocketAddr::new(ip, addr.port());
+-                    }
++                // ITKJ: X-Real-IP / X-Forwarded-For keep the real client address behind a
++                // reverse proxy (WSS), and are believed only when the connection comes from the
++                // local network, where that proxy runs. Upstream believed them from anyone
++                // (https://github.com/rustdesk/rustdesk-server/issues/634).
++                let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
++                if let Some(ip) = crate::itkj_net::forwarded_client_ip(
++                    addr.ip(),
++                    header("X-Real-IP"),
++                    header("X-Forwarded-For"),
++                ) {
++                    addr = SocketAddr::new(ip, addr.port());
+                 }
+                 Ok(response)
+             };

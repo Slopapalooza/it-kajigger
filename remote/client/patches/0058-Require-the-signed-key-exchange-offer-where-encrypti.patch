@@ -1,0 +1,183 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 23:20:02 -0500
+Subject: [PATCH 58/76] Require the signed key exchange offer where encryption
+ is required
+
+`secure_tcp_required` (the viewer's rendezvous connection when it sends
+a session token, and the module's connections that carry its WebRTC
+answer and ICE candidates) accepted an offer in its older, unmarked
+form: a 32-byte value signed with the server key, nothing else. The
+version it then ran was the offer's own, unsigned. The rendezvous
+server signs other 32-byte values with the same key: a device's
+`IdPk` (its ID and key) with a 6-byte ID and a 22-byte key is exactly
+32 bytes. Someone who registers such a key, finds one whose bytes are
+an X25519 public key they hold the secret for, and gets the server's
+signature over it, could stand in for the server on the viewer's path,
+receive the viewer's session token, and answer its requests. (Found by
+the server fork's review; that side now refuses keys that are not 32
+bytes.)
+
+Where encryption is required, the offer must now be the signed form:
+the marked key and `signed_params` over `KxParams` with version 1 or
+later, so the version and the key are both the server's word. The
+rendezvous server fork's key exchange always sends that form.
+`secure_tcp` keeps taking the older one.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/common.rs | 90 ++++++++++++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 86 insertions(+), 4 deletions(-)
+
+diff --git a/src/common.rs b/src/common.rs
+index 77f63f85f..eec78f521 100644
+--- a/src/common.rs
++++ b/src/common.rs
+@@ -2339,13 +2339,20 @@ async fn secure_tcp_impl(conn: &mut Stream, key: &str, log_on_success: bool) ->
+     if use_ws() {
+         return Ok(());
+     }
+-    key_exchange(conn, key, log_on_success).await.map(|_| ())
++    key_exchange(conn, key, log_on_success, false).await.map(|_| ())
+ }
+ 
+ /// The server's key exchange on `conn`. `Ok(true)` once the stream is encrypted. `Ok(false)`
+ /// when the server sent something else first, nothing parseable, or closed: `secure_tcp`
+ /// tolerates that for servers from before the exchange, `secure_tcp_required` does not.
+-async fn key_exchange(conn: &mut Stream, key: &str, log_on_success: bool) -> ResultType<bool> {
++/// `signed_only` (ITKJ Remote, for `secure_tcp_required`) refuses an offer without signed
++/// parameters: see there.
++async fn key_exchange(
++    conn: &mut Stream,
++    key: &str,
++    log_on_success: bool,
++    signed_only: bool,
++) -> ResultType<bool> {
+     let rs_pk = get_rs_pk(key);
+     let Some(rs_pk) = rs_pk else {
+         bail!("Handshake failed: invalid public key from rendezvous server");
+@@ -2362,6 +2369,11 @@ async fn key_exchange(conn: &mut Stream, key: &str, log_on_success: bool) -> Res
+                             .map_err(|_| anyhow!("Signature mismatch in key exchange"))?;
+                         let their_pk_b = get_pk(&their_pk_b)
+                             .context("Wrong their public length in key exchange")?;
++                        if signed_only
++                            && (their_pk_b[31] & 0x80 == 0 || ex.signed_params.is_empty())
++                        {
++                            bail!("The rendezvous server's key exchange offer has no signed parameters");
++                        }
+                         // The signed X25519 high bit marks servers that sign their parameters.
+                         // X25519 ignores that bit, so old clients use the key unchanged; keep
+                         // the bytes as signed, since the transcript and KxParams carry them so.
+@@ -2383,6 +2395,9 @@ async fn key_exchange(conn: &mut Stream, key: &str, log_on_success: bool) -> Res
+                         let (asymmetric_value, symmetric_value, key) =
+                             create_symmetric_key_msg(their_pk_b);
+                         let picked = hbb_common::tcp::kx_version_for(ex.version);
++                        if signed_only && picked < 1 {
++                            bail!("The rendezvous server offered a key exchange without split keys");
++                        }
+                         let mut msg_out = RendezvousMessage::new();
+                         msg_out.set_key_exchange(KeyExchange {
+                             keys: vec![asymmetric_value.clone(), symmetric_value],
+@@ -2427,11 +2442,19 @@ async fn secure_tcp_silent(conn: &mut Stream, key: &str) -> ResultType<()> {
+ /// caller can withhold what it was about to send instead of sending it in the clear.
+ /// `secure_tcp` keeps tolerating such a server, which the paths from before the exchange depend
+ /// on. WebSocket is treated as `secure_tcp` treats it, as a transport that is encrypted already.
++///
++/// ITKJ Remote: only an offer whose parameters the server signed counts here (the marked key
++/// and `signed_params` over `KxParams`, version 1 or later). An unmarked offer is a 32-byte
++/// value signed with the server key and nothing more, and the server signs other 32-byte values
++/// with that key too (a device's `IdPk`, which a registering device chooses); someone who got
++/// such a signature over bytes whose X25519 secret they know could stand in for the server
++/// here. Servers with the key exchange of the ITKJ Remote server fork always send the signed
++/// form; `secure_tcp` keeps taking the unmarked one.
+ pub async fn secure_tcp_required(conn: &mut Stream, key: &str) -> ResultType<()> {
+     if use_ws() {
+         return Ok(());
+     }
+-    if key_exchange(conn, key, true).await? {
++    if key_exchange(conn, key, true, true).await? {
+         Ok(())
+     } else {
+         bail!("the rendezvous server did not complete the key exchange");
+@@ -3417,7 +3440,10 @@ mod tests {
+                     };
+                     msg.set_key_exchange(ex);
+                     s.send(&msg).await.unwrap();
+-                    let reply = s.next_timeout(3000).await.unwrap().unwrap();
++                    // A client that refuses the offer closes without a reply.
++                    let Some(Ok(reply)) = s.next_timeout(3000).await else {
++                        return;
++                    };
+                     let reply = RendezvousMessage::parse_from_bytes(&reply).unwrap();
+                     let Some(rendezvous_message::Union::KeyExchange(ex)) = reply.union else {
+                         panic!("expected the client's key exchange");
+@@ -3456,6 +3482,12 @@ mod tests {
+                 })
+                 .await;
+                 let mut conn = connect(&host).await;
++                if required && !signed {
++                    // ITKJ Remote: an unsigned offer does not count where encryption is required.
++                    assert!(secure_tcp_required(&mut conn, &key).await.is_err());
++                    assert!(!conn.is_secured());
++                    continue;
++                }
+                 if required {
+                     secure_tcp_required(&mut conn, &key).await.unwrap();
+                 } else {
+@@ -3575,6 +3607,56 @@ mod tests {
+         }
+     }
+ 
++    /// ITKJ Remote: a value the server signed for another purpose cannot stand in for its offer
++    /// where encryption is required. A device's `IdPk` with a 6-byte ID and a 22-byte key encodes
++    /// to 32 bytes, and its last byte has the marker bit clear.
++    #[tokio::test]
++    async fn test_secure_tcp_required_refuses_an_offer_without_signed_parameters() {
++        let (key, sk) = server_key();
++        let id_pk = IdPk {
++            id: "123456".to_owned(),
++            pk: vec![0x11u8; 22].into(),
++            ..Default::default()
++        }
++        .write_to_bytes()
++        .unwrap();
++        assert_eq!(id_pk.len(), box_::PUBLICKEYBYTES);
++        assert_eq!(id_pk[31] & 0x80, 0);
++        for version in [0, 1] {
++            let ex = KeyExchange {
++                keys: vec![sign::sign(&id_pk, &sk).into()],
++                version,
++                ..Default::default()
++            };
++            let mut msg = RendezvousMessage::new();
++            msg.set_key_exchange(ex);
++            let (tx, rx) = tokio::sync::oneshot::channel();
++            let host = rendezvous_stub(move |mut s| async move {
++                s.send(&msg).await.unwrap();
++                tx.send(s.next_timeout(3000).await.is_none()).unwrap();
++            })
++            .await;
++            let mut conn = connect(&host).await;
++            assert!(secure_tcp_required(&mut conn, &key).await.is_err(), "version {version}");
++            assert!(!conn.is_secured());
++            drop(conn);
++            assert!(rx.await.unwrap(), "replied to version {version}");
++        }
++        // A marked key with signed parameters for version 0 is not enough either.
++        let (mut eph_pk, _) = box_::gen_keypair();
++        eph_pk.0[31] |= 0x80;
++        let mut msg = RendezvousMessage::new();
++        msg.set_key_exchange(signed_key_exchange(&eph_pk, &sk, 0));
++        let host = rendezvous_stub(move |mut s| async move {
++            s.send(&msg).await.unwrap();
++            sleep(Duration::from_secs(2)).await;
++        })
++        .await;
++        let mut conn = connect(&host).await;
++        assert!(secure_tcp_required(&mut conn, &key).await.is_err());
++        assert!(!conn.is_secured());
++    }
++
+     #[test]
+     fn test_dtls_fingerprint_travels_signed_and_binds() {
+         let (pk, sk) = sign::gen_keypair();

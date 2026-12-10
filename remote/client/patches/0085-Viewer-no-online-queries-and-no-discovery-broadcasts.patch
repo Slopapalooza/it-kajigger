@@ -1,0 +1,83 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 13:08:23 -0500
+Subject: [PATCH 85/99] Viewer: no online queries and no discovery broadcasts
+
+The viewer asked which remembered devices are online every 6 seconds
+while its main window was open. The request is a plain, unencrypted
+message to the port below the rendezvous port of the server in the
+viewer's settings, carrying the viewer's own ID and the remembered
+device IDs. That setting is normally empty on the viewer (links name
+their server), so the lab run of 2026-12-06 saw "Failed to create peers
+online stream" logged every 6 seconds; with a server set, the IDs would
+have gone to it in the clear. The device lists the answers filled are
+gone since patch 0079, and so is the Discovered list that a LAN
+discovery broadcast filled.
+
+On the viewer, the online query now answers "offline" for every device
+without sending anything, and LAN discovery sends nothing. The host is
+unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/client.rs       |  6 ++++++
+ src/itkj.rs         | 12 ++++++++++++
+ src/ui_interface.rs |  5 +++++
+ 3 files changed, 23 insertions(+)
+
+diff --git a/src/client.rs b/src/client.rs
+index 67cc8f1d4..776acab6f 100644
+--- a/src/client.rs
++++ b/src/client.rs
+@@ -5427,6 +5427,12 @@ pub mod peer_online {
+     };
+ 
+     pub async fn query_online_states<F: FnOnce(Vec<String>, Vec<String>)>(ids: Vec<String>, f: F) {
++        // ITKJ Remote: the viewer asks nobody which devices are online; see
++        // `itkj::queries_peers_outside_sessions`. Every device reads as offline.
++        if !crate::itkj::queries_peers_outside_sessions() {
++            f(vec![], ids);
++            return;
++        }
+         let test = false;
+         if test {
+             sleep(1.5).await;
+diff --git a/src/itkj.rs b/src/itkj.rs
+index 84a9c3d71..55fd8dc8a 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -664,6 +664,18 @@ pub fn opens_session(conn_type: hbb_common::rendezvous_proto::ConnType) -> bool
+     !is_viewer() || matches!(conn_type, ConnType::DEFAULT_CONN | ConnType::FILE_TRANSFER)
+ }
+ 
++/// Whether this program asks about devices outside a session: which of the remembered ones are
++/// online (a plain, unencrypted request to the rendezvous server's port below the rendezvous
++/// port, carrying this program's ID and the remembered device IDs), and which answer a
++/// discovery broadcast on the local network. Not the viewer: patch 0079 removed the device
++/// lists those answers fill, its online query asked every 6 seconds for as long as the main
++/// window was open (logging "Failed to create peers online stream" when no rendezvous server is
++/// set in its settings, which is normal), and a broadcast tells the technician's network what
++/// program they run. The host keeps upstream's behavior; it shows no device lists.
++pub fn queries_peers_outside_sessions() -> bool {
++    !is_viewer()
++}
++
+ pub const ERR_SESSION_KIND: &str =
+     "ITKJ Remote Viewer opens remote control and file transfer sessions only.";
+ 
+diff --git a/src/ui_interface.rs b/src/ui_interface.rs
+index 55e6112a8..3582319e2 100644
+--- a/src/ui_interface.rs
++++ b/src/ui_interface.rs
+@@ -831,6 +831,11 @@ pub fn create_shortcut(_id: String) {
+ #[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]
+ #[inline]
+ pub fn discover() {
++    // ITKJ Remote: the viewer does not search the technician's network for devices; see
++    // `itkj::queries_peers_outside_sessions`.
++    if !crate::itkj::queries_peers_outside_sessions() {
++        return;
++    }
+     std::thread::spawn(move || {
+         allow_err!(crate::lan::discover());
+     });

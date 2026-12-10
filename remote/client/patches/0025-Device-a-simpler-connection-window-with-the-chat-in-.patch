@@ -1,0 +1,1214 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 16:42:48 -0500
+Subject: [PATCH 25/27] Device: a simpler connection window with the chat in
+ view
+
+The window the person at the device sees during a session was upstream's:
+a large gradient card with a 70-pixel avatar, the technician's name and
+"(IT-Kajigger)" (the controlling side's ID line), a grid of large blue
+squares for the permissions with only a tooltip to say what each one is,
+and the chat hidden behind an unlabeled icon that widened the window.
+
+Now, top to bottom:
+
+- The technician's name with a 36-pixel avatar, and a colored dot with
+  "Wants to connect", "Connected" and the session time, or
+  "Disconnected". The ID line is gone: it names the viewer program, not
+  a person.
+- Permissions, as a list that folds away. It is open while the user is
+  asked to accept, so they see what they allow, and folds once the
+  session runs; folded, its header shows a small icon per permission,
+  blue when it is allowed. Each line has an icon, a name, and a switch,
+  and hovering it explains the permission. When the build does not let
+  the user change them, the switches are off and the list says so.
+- The chat, shown as soon as the session is accepted. Before that, a
+  short explanation of the request takes its place. After the session,
+  if anything was said, the chat stays readable without its input, so
+  the user can reread what the technician wrote. Only the selected
+  connection's page builds the chat, because all pages share one input.
+- Plainer buttons: Accept, Decline, Disconnect.
+- Upstream kept the whole page out of keyboard focus, so the
+  technician's keystrokes cannot press a focused button. The chat input
+  is on this page now, so only the header, the permissions, the
+  explanation, and the buttons are kept out; the chat can take the
+  keyboard.
+
+The window is 340 by 580 pixels (upstream: 300 by 490, widened to 700 to
+show the chat); the side panel is kept for file transfer logs only. A new
+chat message no longer opens that side panel; it selects the conversation.
+The window no longer minimizes itself after Accept, so the chat stays in
+view.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ flutter/lib/consts.dart                    |   6 +-
+ flutter/lib/desktop/pages/server_page.dart | 930 +++++++++++++--------
+ flutter/lib/models/chat_model.dart         |   6 +-
+ 3 files changed, 580 insertions(+), 362 deletions(-)
+
+diff --git a/flutter/lib/consts.dart b/flutter/lib/consts.dart
+index d81b904c5..0c570322a 100644
+--- a/flutter/lib/consts.dart
++++ b/flutter/lib/consts.dart
+@@ -355,8 +355,10 @@ extension StringExtension on String {
+   String get nonBreaking => replaceAll(' ', String.fromCharCode($nbsp));
+ }
+ 
+-const Size kConnectionManagerWindowSizeClosedChat = Size(300, 490);
+-const Size kConnectionManagerWindowSizeOpenChat = Size(700, 490);
++// ITKJ Remote: the chat is part of the connection window, so it is a little
++// wider and taller than upstream's; the side page only holds file transfers.
++const Size kConnectionManagerWindowSizeClosedChat = Size(340, 580);
++const Size kConnectionManagerWindowSizeOpenChat = Size(740, 580);
+ // Tabbar transition duration, now we remove the duration
+ const Duration kTabTransitionDuration = Duration.zero;
+ const double kEmptyMarginTop = 50;
+diff --git a/flutter/lib/desktop/pages/server_page.dart b/flutter/lib/desktop/pages/server_page.dart
+index eeb51b650..e8706965a 100644
+--- a/flutter/lib/desktop/pages/server_page.dart
++++ b/flutter/lib/desktop/pages/server_page.dart
+@@ -94,7 +94,7 @@ class _DesktopServerPageState extends State<DesktopServerPage>
+       child: Consumer<ServerModel>(
+         builder: (context, serverModel, child) {
+           final body = Scaffold(
+-            backgroundColor: Theme.of(context).colorScheme.background,
++            backgroundColor: _cmBackground(context),
+             body: ConnectionManager(),
+           );
+           return isLinux
+@@ -258,16 +258,20 @@ class ConnectionManagerState extends State<ConnectionManager>
+                         width: realClosedWidth,
+                         child: SizedBox(
+                             width: realClosedWidth,
++                            // ITKJ Remote: upstream kept the whole page out of
++                            // keyboard focus. The chat input is on this page
++                            // now, so buildConnectionCard excludes the
++                            // controls and leaves the chat focusable.
+                             child: allowRemoteCMModification()
+                                 ? pageView
+                                 : buildRemoteBlock(
+-                                    child: _buildKeyEventBlock(pageView),
++                                    child: pageView,
+                                     block: _controlPageBlock,
+                                     mask: false,
+                                   ))),
+                   ]);
+                   return Container(
+-                    color: Theme.of(context).scaffoldBackgroundColor,
++                    color: _cmBackground(context),
+                     child: row,
+                   );
+                 },
+@@ -289,9 +293,6 @@ class ConnectionManagerState extends State<ConnectionManager>
+     }
+   }
+ 
+-  Widget _buildKeyEventBlock(Widget child) {
+-    return ExcludeFocus(child: child, excluding: true);
+-  }
+ 
+   Widget buildTitleBar() {
+     return SizedBox(
+@@ -360,28 +361,71 @@ class ConnectionManagerState extends State<ConnectionManager>
+   }
+ }
+ 
++// ITKJ Remote: colors of the device's connection window. The window is what
++// the person at the device sees while a technician is connected, so it says
++// plainly who is connected, what they may do, and how to talk to them.
++const Color _kCmAccent = Color(0xFF2F7BF6);
++const Color _kCmGreen = Color(0xFF2EA66A);
++const Color _kCmAmber = Color(0xFFE0A100);
++const Color _kCmRed = Color(0xFFE5484D);
++
++bool _cmDark(BuildContext context) =>
++    Theme.of(context).brightness == Brightness.dark;
++Color _cmBackground(BuildContext context) =>
++    _cmDark(context) ? const Color(0xFF15191F) : const Color(0xFFF2F4F7);
++Color _cmCard(BuildContext context) =>
++    _cmDark(context) ? const Color(0xFF20262E) : Colors.white;
++Color _cmBorder(BuildContext context) =>
++    _cmDark(context) ? const Color(0xFF2E3640) : const Color(0xFFE1E5EA);
++Color _cmMuted(BuildContext context) =>
++    _cmDark(context) ? const Color(0xFF9AA5B1) : const Color(0xFF66707C);
++
++BoxDecoration _cmCardDecoration(BuildContext context) => BoxDecoration(
++      color: _cmCard(context),
++      borderRadius: BorderRadius.circular(12),
++      border: Border.all(color: _cmBorder(context)),
++    );
++
+ Widget buildConnectionCard(Client client) {
+   return Consumer<ServerModel>(
+-    builder: (context, value, child) => Column(
+-      mainAxisAlignment: MainAxisAlignment.start,
+-      crossAxisAlignment: CrossAxisAlignment.start,
+-      key: ValueKey(client.id),
+-      children: [
+-        _CmHeader(client: client),
+-        client.type_() == ClientType.file ||
+-                client.type_() == ClientType.portForward ||
+-                client.type_() == ClientType.terminal ||
+-                client.disconnected
+-            ? Offstage()
+-            : _PrivilegeBoard(client: client),
+-        Expanded(
+-          child: Align(
+-            alignment: Alignment.bottomCenter,
+-            child: _CmControlPanel(client: client),
++    builder: (context, value, child) {
++      final type = client.type_();
++      final showPermissions = !(type == ClientType.file ||
++          type == ClientType.portForward ||
++          type == ClientType.terminal ||
++          client.disconnected);
++      // ITKJ Remote: the chat shows as soon as the session is accepted, and
++      // stays readable after the session ends if anything was said, so the
++      // user can still read what the technician wrote.
++      final chatted = gFFI.chatModel.messages[
++                  MessageKey(client.peerId, client.id)]
++              ?.chatMessages
++              .isNotEmpty ==
++          true;
++      final showChat = client.authorized &&
++          (!client.disconnected || chatted) &&
++          (type == ClientType.remote || type == ClientType.camera);
++      // The technician's keystrokes must not reach the switches and buttons
++      // (a Space on a focused Accept or Disconnect), so unless remote changes
++      // to this window are allowed, only the chat can take the keyboard.
++      final lockKeys = !allowRemoteCMModification();
++      Widget controls(Widget child) =>
++          ExcludeFocus(excluding: lockKeys, child: child);
++      return Column(
++        key: ValueKey(client.id),
++        crossAxisAlignment: CrossAxisAlignment.stretch,
++        children: [
++          controls(_CmHeader(client: client)),
++          if (showPermissions) controls(_PrivilegeBoard(client: client)),
++          Expanded(
++            child: showChat
++                ? _CmChat(client: client)
++                : controls(_CmBody(client: client)),
+           ),
+-        )
+-      ],
+-    ).paddingSymmetric(vertical: 4.0, horizontal: 8.0),
++          controls(_CmControlPanel(client: client)),
++        ],
++      ).paddingSymmetric(vertical: 8.0, horizontal: 10.0);
++    },
+   );
+ }
+ 
+@@ -452,128 +496,100 @@ class _CmHeaderState extends State<_CmHeader>
+     super.dispose();
+   }
+ 
++  // ITKJ Remote: the technician's name and the state of the session, with a
++  // small avatar. The controlling side's ID is left out: it identifies the
++  // viewer program, not a person, and means nothing to the user.
+   @override
+   Widget build(BuildContext context) {
+     super.build(context);
++    final type = client.type_();
++    String? kind;
++    if (type == ClientType.terminal) {
++      kind = translate('Terminal');
++    } else if (type == ClientType.file) {
++      kind = translate('Transfer file');
++    } else if (type == ClientType.camera) {
++      kind = translate('View camera');
++    } else if (client.portForward.isNotEmpty) {
++      kind = 'Port Forward: ${client.portForward}';
++    }
++    final Color dot;
++    final String status;
++    if (!client.authorized) {
++      dot = _kCmAmber;
++      status = translate('Wants to connect');
++    } else if (client.disconnected) {
++      dot = Colors.grey;
++      status = translate('Disconnected');
++    } else {
++      dot = _kCmGreen;
++      status = translate('Connected');
++    }
++    final muted = _cmMuted(context);
+     return Container(
+-      decoration: BoxDecoration(
+-        borderRadius: BorderRadius.circular(10.0),
+-        gradient: LinearGradient(
+-          begin: Alignment.topRight,
+-          end: Alignment.bottomLeft,
+-          colors: [
+-            Color(0xff00bfe1),
+-            Color(0xff0071ff),
+-          ],
+-        ),
+-      ),
+-      margin: EdgeInsets.symmetric(horizontal: 5.0, vertical: 10.0),
+-      padding: EdgeInsets.only(
+-        top: 10.0,
+-        bottom: 10.0,
+-        left: 10.0,
+-        right: 5.0,
+-      ),
++      padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
++      decoration: _cmCardDecoration(context),
+       child: Row(
+-        crossAxisAlignment: CrossAxisAlignment.start,
+         children: [
+-          _buildClientAvatar().marginOnly(right: 10.0),
++          _buildClientAvatar(),
++          const SizedBox(width: 10),
+           Expanded(
+             child: Column(
+-              mainAxisAlignment: MainAxisAlignment.start,
++              mainAxisSize: MainAxisSize.min,
+               crossAxisAlignment: CrossAxisAlignment.start,
+               children: [
+-                FittedBox(
+-                    child: Text(
+-                  client.name,
+-                  style: TextStyle(
+-                    color: Colors.white,
+-                    fontWeight: FontWeight.bold,
+-                    fontSize: 20,
+-                    overflow: TextOverflow.ellipsis,
+-                  ),
+-                  maxLines: 1,
+-                )),
+-                FittedBox(
++                Tooltip(
++                  message: client.name,
++                  waitDuration: const Duration(seconds: 1),
+                   child: Text(
+-                    "(${client.peerId})",
+-                    style: TextStyle(color: Colors.white, fontSize: 14),
++                    client.name,
++                    maxLines: 1,
++                    overflow: TextOverflow.ellipsis,
++                    style: const TextStyle(
++                        fontSize: 15, fontWeight: FontWeight.w600),
+                   ),
+                 ),
+-                if (client.type_() == ClientType.terminal)
+-                  FittedBox(
+-                    child: Text(
+-                      translate("Terminal"),
+-                      style: TextStyle(color: Colors.white70, fontSize: 12),
+-                    ),
+-                  ),
+-                if (client.type_() == ClientType.file)
+-                  FittedBox(
+-                    child: Text(
+-                      translate("Transfer file"),
+-                      style: TextStyle(color: Colors.white70, fontSize: 12),
+-                    ),
+-                  ),
+-                if (client.type_() == ClientType.camera)
+-                  FittedBox(
+-                    child: Text(
+-                      translate("View camera"),
+-                      style: TextStyle(color: Colors.white70, fontSize: 12),
++                const SizedBox(height: 3),
++                Row(
++                  children: [
++                    Container(
++                      width: 8,
++                      height: 8,
++                      decoration:
++                          BoxDecoration(color: dot, shape: BoxShape.circle),
+                     ),
+-                  ),
+-                if (client.portForward.isNotEmpty)
+-                  FittedBox(
+-                    child: Text(
+-                      "Port Forward: ${client.portForward}",
+-                      style: TextStyle(color: Colors.white70, fontSize: 12),
++                    const SizedBox(width: 6),
++                    Flexible(
++                      child: Text(
++                        status,
++                        maxLines: 1,
++                        overflow: TextOverflow.ellipsis,
++                        style: TextStyle(fontSize: 12, color: muted),
++                      ),
+                     ),
+-                  ),
+-                SizedBox(height: 10.0),
+-                FittedBox(
+-                    child: Row(
+-                  children: [
+-                    Text(
+-                      client.authorized
+-                          ? client.disconnected
+-                              ? translate("Disconnected")
+-                              : translate("Connected")
+-                          : "${translate("Request access to your device")}...",
+-                      style: TextStyle(color: Colors.white),
+-                    ).marginOnly(right: 8.0),
+-                    if (client.authorized)
++                    if (client.authorized && !client.disconnected)
+                       Obx(
+                         () => Text(
+-                          formatDurationToTime(
+-                            Duration(seconds: _time.value),
++                          '  ·  ${formatDurationToTime(Duration(seconds: _time.value))}',
++                          style: TextStyle(
++                            fontSize: 12,
++                            color: muted,
++                            fontFeatures: const [FontFeature.tabularFigures()],
+                           ),
+-                          style: TextStyle(color: Colors.white),
+                         ),
+-                      )
++                      ),
+                   ],
+-                ))
++                ),
++                if (kind != null)
++                  Text(
++                    kind,
++                    maxLines: 1,
++                    overflow: TextOverflow.ellipsis,
++                    style: TextStyle(fontSize: 11.5, color: muted),
++                  ).marginOnly(top: 2),
+               ],
+             ),
+           ),
+-          Offstage(
+-            offstage: !client.authorized ||
+-                (client.type_() != ClientType.remote &&
+-                    client.type_() != ClientType.file &&
+-                    client.type_() != ClientType.camera),
+-            child: IconButton(
+-              onPressed: () => checkClickTime(client.id, () {
+-                if (client.type_() == ClientType.file) {
+-                  gFFI.chatModel.toggleCMFilePage();
+-                } else {
+-                  gFFI.chatModel
+-                      .toggleCMChatPage(MessageKey(client.peerId, client.id));
+-                }
+-              }),
+-              icon: SvgPicture.asset(client.type_() == ClientType.file
+-                  ? 'assets/file_transfer.svg'
+-                  : 'assets/chat2.svg'),
+-              splashRadius: kDesktopIconButtonSplashRadius,
+-            ),
+-          )
+         ],
+       ),
+     );
+@@ -582,11 +598,13 @@ class _CmHeaderState extends State<_CmHeader>
+   @override
+   bool get wantKeepAlive => true;
+ 
++  static const double _avatarSize = 36;
++
+   Widget _buildClientAvatar() {
+     return buildAvatarWidget(
+           avatar: client.avatar,
+-          size: 70,
+-          borderRadius: 15,
++          size: _avatarSize,
++          borderRadius: _avatarSize / 2,
+           fallback: _buildInitialAvatar(),
+         ) ??
+         _buildInitialAvatar();
+@@ -594,25 +612,35 @@ class _CmHeaderState extends State<_CmHeader>
+ 
+   Widget _buildInitialAvatar() {
+     return Container(
+-      width: 70,
+-      height: 70,
++      width: _avatarSize,
++      height: _avatarSize,
+       alignment: Alignment.center,
+       decoration: BoxDecoration(
+         color: str2color(client.name),
+-        borderRadius: BorderRadius.circular(15.0),
++        shape: BoxShape.circle,
+       ),
+       child: Text(
+-        client.name.isNotEmpty ? client.name[0] : '?',
+-        style: TextStyle(
+-          fontWeight: FontWeight.bold,
++        client.name.isNotEmpty ? client.name[0].toUpperCase() : '?',
++        style: const TextStyle(
++          fontWeight: FontWeight.w600,
+           color: Colors.white,
+-          fontSize: 55,
++          fontSize: 16,
+         ),
+       ),
+     );
+   }
+ }
+ 
++/// ITKJ Remote: one permission the person at the device can switch.
++class _Permission {
++  final String name;
++  final IconData icon;
++  final String label;
++  final String tip;
++  final bool value;
++  const _Permission(this.name, this.icon, this.label, this.tip, this.value);
++}
++
+ class _PrivilegeBoard extends StatefulWidget {
+   final Client client;
+ 
+@@ -622,34 +650,250 @@ class _PrivilegeBoard extends StatefulWidget {
+   State<StatefulWidget> createState() => _PrivilegeBoardState();
+ }
+ 
++// ITKJ Remote: the permissions as a list that folds away. It is open while
++// the user is asked to accept the session, so they see what they allow, and
++// folds once the session runs, to give the chat the room. Each line has an
++// icon, a name, and a switch; hovering explains it.
+ class _PrivilegeBoardState extends State<_PrivilegeBoard> {
+   late final client = widget.client;
+-  Widget buildPermissionIcon(bool enabled, IconData iconData,
+-      Function(bool)? onTap, String tooltipText,
+-      {required bool canModify}) {
+-    return Tooltip(
+-      message: "$tooltipText: ${enabled ? "ON" : "OFF"}",
+-      waitDuration: Duration.zero,
+-      child: Container(
+-        decoration: BoxDecoration(
+-          color: enabled
+-              ? (canModify ? MyTheme.accent : MyTheme.accent.withOpacity(0.6))
+-              : Colors.grey[700],
+-          borderRadius: BorderRadius.circular(10.0),
++  late bool _expanded = !widget.client.authorized;
++  late bool _wasAuthorized = widget.client.authorized;
++
++  void _switch(String name, bool enabled) {
++    bind.cmSwitchPermission(connId: client.id, name: name, enabled: enabled);
++    setState(() {
++      switch (name) {
++        case 'keyboard':
++          client.keyboard = enabled;
++          break;
++        case 'clipboard':
++          client.clipboard = enabled;
++          break;
++        case 'audio':
++          client.audio = enabled;
++          break;
++        case 'file':
++          client.file = enabled;
++          break;
++        case 'restart':
++          client.restart = enabled;
++          break;
++        case 'recording':
++          client.recording = enabled;
++          break;
++        case 'block_input':
++          client.blockInput = enabled;
++          break;
++        case 'privacy_mode':
++          client.privacyMode = enabled;
++          break;
++      }
++    });
++  }
++
++  List<_Permission> _permissions() {
++    const audio = 'audio';
++    const recording = 'recording';
++    final audioPerm = _Permission(
++        audio,
++        Icons.volume_up_outlined,
++        'Sound',
++        "Plays this computer's sound on the technician's computer.",
++        client.audio);
++    final recordingPerm = _Permission(
++        recording,
++        Icons.videocam_outlined,
++        'Record the session',
++        'Lets the technician save a video of this session.',
++        client.recording);
++    if (client.type_() == ClientType.camera) {
++      return [audioPerm, recordingPerm];
++    }
++    return [
++      _Permission(
++          'keyboard',
++          Icons.keyboard_alt_outlined,
++          'Keyboard and mouse',
++          'Lets the technician use this computer with their keyboard and '
++              'mouse. When off, they can only watch.',
++          client.keyboard),
++      _Permission(
++          'clipboard',
++          Icons.content_paste_rounded,
++          'Clipboard',
++          "Lets copied text and pictures pass between this computer and the "
++              "technician's.",
++          client.clipboard),
++      audioPerm,
++      _Permission(
++          'file',
++          Icons.file_copy_outlined,
++          'Copy and paste files',
++          'Lets files be copied and pasted between the two computers.',
++          client.file),
++      _Permission('restart', Icons.restart_alt_rounded, 'Restart',
++          'Lets the technician restart this computer.', client.restart),
++      recordingPerm,
++      // only windows support block input
++      if (isWindows)
++        _Permission(
++            'block_input',
++            Icons.do_not_touch_outlined,
++            'Block my keyboard and mouse',
++            "Lets the technician stop this computer's keyboard and mouse "
++                'while they work.',
++            client.blockInput),
++      if (bind.mainSupportedPrivacyModeImpls() != '[]')
++        _Permission(
++            'privacy_mode',
++            Icons.visibility_off_outlined,
++            'Privacy mode',
++            'Lets the technician blank this screen while they work.',
++            client.privacyMode),
++    ];
++  }
++
++  @override
++  Widget build(BuildContext context) {
++    if (!_wasAuthorized && client.authorized) {
++      _wasAuthorized = true;
++      _expanded = false;
++    }
++    final canModify =
++        bind.mainGetBuildinOption(key: kOptionEnablePermChangeInAcceptWindow) !=
++            'N';
++    final perms = _permissions();
++    final on = perms.where((p) => p.value).length;
++    final muted = _cmMuted(context);
++    final header = Tooltip(
++      message: translate(_expanded
++          ? 'Hide what the technician may do'
++          : 'Show what the technician may do, and change it'),
++      waitDuration: const Duration(milliseconds: 500),
++      child: InkWell(
++        onTap: () => setState(() => _expanded = !_expanded),
++        child: Padding(
++          padding: const EdgeInsets.fromLTRB(12, 10, 8, 10),
++          child: Row(
++            children: [
++              const Icon(Icons.shield_outlined, size: 18, color: _kCmAccent),
++              const SizedBox(width: 8),
++              Text(translate('Permissions'),
++                  style: const TextStyle(
++                      fontSize: 13.5, fontWeight: FontWeight.w600)),
++              const SizedBox(width: 8),
++              Expanded(
++                child: _expanded
++                    ? Text('$on ${translate('of')} ${perms.length} ${translate('allowed')}',
++                        textAlign: TextAlign.right,
++                        style: TextStyle(fontSize: 12, color: muted))
++                    : Row(
++                        mainAxisAlignment: MainAxisAlignment.end,
++                        children: perms
++                            .map((p) => Padding(
++                                  padding:
++                                      const EdgeInsets.symmetric(horizontal: 2),
++                                  child: Icon(p.icon,
++                                      size: 14,
++                                      color: p.value
++                                          ? _kCmAccent
++                                          : muted.withOpacity(0.35)),
++                                ))
++                            .toList(),
++                      ),
++              ),
++              AnimatedRotation(
++                turns: _expanded ? 0.5 : 0,
++                duration: const Duration(milliseconds: 150),
++                child: Icon(Icons.expand_more_rounded, size: 20, color: muted),
++              ),
++            ],
++          ),
+         ),
+-        padding: EdgeInsets.all(8.0),
+-        child: InkWell(
+-          onTap: canModify
+-              ? () =>
+-                  checkClickTime(widget.client.id, () => onTap?.call(!enabled))
+-              : null,
+-          child: Column(
+-            mainAxisAlignment: MainAxisAlignment.spaceAround,
++      ),
++    );
++    return Container(
++      margin: const EdgeInsets.only(top: 8),
++      decoration: _cmCardDecoration(context),
++      clipBehavior: Clip.antiAlias,
++      child: Material(
++        type: MaterialType.transparency,
++        child: Column(
++          mainAxisSize: MainAxisSize.min,
++          crossAxisAlignment: CrossAxisAlignment.stretch,
++          children: [
++            header,
++            AnimatedSize(
++              duration: const Duration(milliseconds: 150),
++              alignment: Alignment.topCenter,
++              child: _expanded
++                  ? Column(
++                      mainAxisSize: MainAxisSize.min,
++                      crossAxisAlignment: CrossAxisAlignment.stretch,
++                      children: [
++                        Divider(height: 1, color: _cmBorder(context)),
++                        const SizedBox(height: 4),
++                        ...perms.map((p) => _row(context, p, canModify)),
++                        if (!canModify)
++                          Padding(
++                            padding: const EdgeInsets.fromLTRB(12, 2, 12, 6),
++                            child: Text(
++                              translate('These are set by your IT provider.'),
++                              style: TextStyle(fontSize: 11.5, color: muted),
++                            ),
++                          ),
++                        const SizedBox(height: 4),
++                      ],
++                    )
++                  : const SizedBox(width: double.infinity),
++            ),
++          ],
++        ),
++      ),
++    );
++  }
++
++  Widget _row(BuildContext context, _Permission p, bool canModify) {
++    final muted = _cmMuted(context);
++    void toggle(bool v) => checkClickTime(client.id, () => _switch(p.name, v));
++    return Tooltip(
++      message: '${translate(p.label)}: ${translate(p.tip)}',
++      waitDuration: const Duration(milliseconds: 300),
++      child: InkWell(
++        onTap: canModify ? () => toggle(!p.value) : null,
++        child: Padding(
++          padding: const EdgeInsets.fromLTRB(12, 0, 4, 0),
++          child: Row(
+             children: [
++              Icon(p.icon, size: 18, color: p.value ? _kCmAccent : muted),
++              const SizedBox(width: 10),
+               Expanded(
+-                child: Icon(
+-                  iconData,
+-                  color: Colors.white,
++                child: Text(
++                  translate(p.label),
++                  maxLines: 1,
++                  overflow: TextOverflow.ellipsis,
++                  style: TextStyle(
++                    fontSize: 13,
++                    color: p.value
++                        ? null
++                        : Theme.of(context)
++                            .textTheme
++                            .bodyMedium
++                            ?.color
++                            ?.withOpacity(0.6),
++                  ),
++                ),
++              ),
++              SizedBox(
++                height: 32,
++                child: FittedBox(
++                  child: Switch(
++                    value: p.value,
++                    onChanged: canModify ? toggle : null,
++                    activeColor: Colors.white,
++                    activeTrackColor: _kCmAccent,
++                    materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
++                  ),
+                 ),
+               ),
+             ],
+@@ -658,211 +902,173 @@ class _PrivilegeBoardState extends State<_PrivilegeBoard> {
+       ),
+     );
+   }
++}
++
++/// ITKJ Remote: the chat with the technician, part of the window.
++class _CmChat extends StatelessWidget {
++  final Client client;
++  const _CmChat({Key? key, required this.client}) : super(key: key);
+ 
+   @override
+   Widget build(BuildContext context) {
+-    final crossAxisCount = 4;
+-    final spacing = 10.0;
+-    final canModifyPermission =
+-        bind.mainGetBuildinOption(key: kOptionEnablePermChangeInAcceptWindow) !=
+-            'N';
++    final muted = _cmMuted(context);
+     return Container(
+-      width: double.infinity,
+-      height: 160.0,
+-      margin: EdgeInsets.all(5.0),
+-      padding: EdgeInsets.all(5.0),
+-      decoration: BoxDecoration(
+-        borderRadius: BorderRadius.circular(10.0),
+-        color: Theme.of(context).colorScheme.background,
+-        boxShadow: [
+-          BoxShadow(
+-            color: Colors.black.withOpacity(0.2),
+-            spreadRadius: 1,
+-            blurRadius: 1,
+-            offset: Offset(0, 1.5),
+-          ),
+-        ],
+-      ),
++      margin: const EdgeInsets.only(top: 8),
++      decoration: _cmCardDecoration(context),
++      clipBehavior: Clip.antiAlias,
+       child: Column(
+-        crossAxisAlignment: CrossAxisAlignment.center,
++        crossAxisAlignment: CrossAxisAlignment.stretch,
+         children: [
+-          Text(
+-            translate("Permissions"),
+-            style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+-            textAlign: TextAlign.center,
+-          ).marginOnly(left: 4.0, bottom: 8.0),
+-          Expanded(
+-            child: GridView.count(
+-              crossAxisCount: crossAxisCount,
+-              padding: EdgeInsets.symmetric(horizontal: spacing),
+-              mainAxisSpacing: spacing,
+-              crossAxisSpacing: spacing,
+-              children: client.type_() == ClientType.camera
+-                  ? [
+-                      buildPermissionIcon(
+-                        client.audio,
+-                        Icons.volume_up_rounded,
+-                        (enabled) {
+-                          bind.cmSwitchPermission(
+-                              connId: client.id,
+-                              name: "audio",
+-                              enabled: enabled);
+-                          setState(() {
+-                            client.audio = enabled;
+-                          });
+-                        },
+-                        translate('Enable audio'),
+-                        canModify: canModifyPermission,
+-                      ),
+-                      buildPermissionIcon(
+-                        client.recording,
+-                        Icons.videocam_rounded,
+-                        (enabled) {
+-                          bind.cmSwitchPermission(
+-                              connId: client.id,
+-                              name: "recording",
+-                              enabled: enabled);
+-                          setState(() {
+-                            client.recording = enabled;
+-                          });
+-                        },
+-                        translate('Enable recording session'),
+-                        canModify: canModifyPermission,
+-                      ),
+-                    ]
+-                  : [
+-                      buildPermissionIcon(
+-                        client.keyboard,
+-                        Icons.keyboard,
+-                        (enabled) {
+-                          bind.cmSwitchPermission(
+-                              connId: client.id,
+-                              name: "keyboard",
+-                              enabled: enabled);
+-                          setState(() {
+-                            client.keyboard = enabled;
+-                          });
+-                        },
+-                        translate('Enable keyboard/mouse'),
+-                        canModify: canModifyPermission,
+-                      ),
+-                      buildPermissionIcon(
+-                        client.clipboard,
+-                        Icons.assignment_rounded,
+-                        (enabled) {
+-                          bind.cmSwitchPermission(
+-                              connId: client.id,
+-                              name: "clipboard",
+-                              enabled: enabled);
+-                          setState(() {
+-                            client.clipboard = enabled;
+-                          });
+-                        },
+-                        translate('Enable clipboard'),
+-                        canModify: canModifyPermission,
+-                      ),
+-                      buildPermissionIcon(
+-                        client.audio,
+-                        Icons.volume_up_rounded,
+-                        (enabled) {
+-                          bind.cmSwitchPermission(
+-                              connId: client.id,
+-                              name: "audio",
+-                              enabled: enabled);
+-                          setState(() {
+-                            client.audio = enabled;
+-                          });
+-                        },
+-                        translate('Enable audio'),
+-                        canModify: canModifyPermission,
+-                      ),
+-                      buildPermissionIcon(
+-                        client.file,
+-                        Icons.upload_file_rounded,
+-                        (enabled) {
+-                          bind.cmSwitchPermission(
+-                              connId: client.id,
+-                              name: "file",
+-                              enabled: enabled);
+-                          setState(() {
+-                            client.file = enabled;
+-                          });
+-                        },
+-                        translate('Enable file copy and paste'),
+-                        canModify: canModifyPermission,
+-                      ),
+-                      buildPermissionIcon(
+-                        client.restart,
+-                        Icons.restart_alt_rounded,
+-                        (enabled) {
+-                          bind.cmSwitchPermission(
+-                              connId: client.id,
+-                              name: "restart",
+-                              enabled: enabled);
+-                          setState(() {
+-                            client.restart = enabled;
+-                          });
+-                        },
+-                        translate('Enable remote restart'),
+-                        canModify: canModifyPermission,
+-                      ),
+-                      buildPermissionIcon(
+-                        client.recording,
+-                        Icons.videocam_rounded,
+-                        (enabled) {
+-                          bind.cmSwitchPermission(
+-                              connId: client.id,
+-                              name: "recording",
+-                              enabled: enabled);
+-                          setState(() {
+-                            client.recording = enabled;
+-                          });
+-                        },
+-                        translate('Enable recording session'),
+-                        canModify: canModifyPermission,
+-                      ),
+-                      // only windows support block input
+-                      if (isWindows)
+-                        buildPermissionIcon(
+-                          client.blockInput,
+-                          Icons.block,
+-                          (enabled) {
+-                            bind.cmSwitchPermission(
+-                                connId: client.id,
+-                                name: "block_input",
+-                                enabled: enabled);
+-                            setState(() {
+-                              client.blockInput = enabled;
+-                            });
+-                          },
+-                          translate('Enable blocking user input'),
+-                          canModify: canModifyPermission,
+-                        ),
+-                      if (bind.mainSupportedPrivacyModeImpls() != '[]')
+-                        buildPermissionIcon(
+-                          client.privacyMode,
+-                          Icons.visibility_off,
+-                          (enabled) {
+-                            bind.cmSwitchPermission(
+-                                connId: client.id,
+-                                name: "privacy_mode",
+-                                enabled: enabled);
+-                            setState(() {
+-                              client.privacyMode = enabled;
+-                            });
+-                          },
+-                          translate('Enable privacy mode'),
+-                          canModify: canModifyPermission,
+-                        )
+-                    ],
++          Padding(
++            padding: const EdgeInsets.fromLTRB(12, 10, 12, 8),
++            child: Row(
++              children: [
++                const Icon(Icons.chat_bubble_outline_rounded,
++                    size: 17, color: _kCmAccent),
++                const SizedBox(width: 8),
++                Text(translate('Chat'),
++                    style: const TextStyle(
++                        fontSize: 13.5, fontWeight: FontWeight.w600)),
++                const SizedBox(width: 8),
++                Expanded(
++                  child: Text(
++                    '${translate('with')} ${client.name}',
++                    maxLines: 1,
++                    overflow: TextOverflow.ellipsis,
++                    style: TextStyle(fontSize: 12, color: muted),
++                  ),
++                ),
++              ],
+             ),
+           ),
++          Divider(height: 1, color: _cmBorder(context)),
++          // Only the selected connection's page holds the chat input: all
++          // pages share one input field.
++          Expanded(
++            child: Obx(() {
++              final selected = gFFI.serverModel.tabController.state.value
++                  .selectedTabInfo.key;
++              if (selected != client.id.toString()) {
++                return const SizedBox.shrink();
++              }
++              return Theme(
++                data: Theme.of(context).copyWith(
++                    scaffoldBackgroundColor: _cmCard(context)),
++                child: ChatPage(type: ChatPageType.desktopCM),
++              );
++            }),
++          ),
++          // After the session the chat stays readable, without an input.
++          if (client.disconnected)
++            Container(
++              padding: const EdgeInsets.fromLTRB(12, 9, 12, 10),
++              decoration: BoxDecoration(
++                border: Border(top: BorderSide(color: _cmBorder(context))),
++              ),
++              child: Row(
++                children: [
++                  Icon(Icons.link_off_rounded, size: 16, color: muted),
++                  const SizedBox(width: 8),
++                  Expanded(
++                    child: Text(
++                      translate(
++                          'The session has ended. You can close this window when you are done reading.'),
++                      style: TextStyle(fontSize: 12, color: muted),
++                    ),
++                  ),
++                ],
++              ),
++            ),
+         ],
+       ),
+     );
+   }
+ }
+ 
++/// ITKJ Remote: what fills the window when there is no chat: the request to
++/// connect, a file transfer, or the end of the session.
++class _CmBody extends StatelessWidget {
++  final Client client;
++  const _CmBody({Key? key, required this.client}) : super(key: key);
++
++  @override
++  Widget build(BuildContext context) {
++    final muted = _cmMuted(context);
++    final type = client.type_();
++    IconData icon;
++    String title;
++    String detail;
++    Widget? action;
++    if (client.disconnected) {
++      icon = Icons.link_off_rounded;
++      title = translate('The session has ended');
++      detail = translate('You can close this window.');
++    } else if (!client.authorized) {
++      final model = Provider.of<ServerModel>(context);
++      icon = Icons.waving_hand_outlined;
++      title = '${client.name} ${translate('wants to connect to this computer')}';
++      detail = model.approveMode != 'password'
++          ? translate(
++              'Check what they may do under Permissions, then choose Accept or Decline.')
++          : translate('Connecting...');
++    } else if (type == ClientType.file) {
++      icon = Icons.drive_file_move_outlined;
++      title = translate('Files are being copied');
++      detail = translate('The technician is copying files to or from this computer.');
++      action = OutlinedButton.icon(
++        onPressed: () =>
++            checkClickTime(client.id, () => gFFI.chatModel.toggleCMFilePage()),
++        icon: const Icon(Icons.list_alt_rounded, size: 16),
++        label: Text(translate('Show transfers')),
++      );
++    } else if (type == ClientType.terminal) {
++      icon = Icons.terminal_rounded;
++      title = translate('Command prompt in use');
++      detail = translate('The technician has a command prompt open on this computer.');
++    } else {
++      icon = Icons.swap_horiz_rounded;
++      title = translate('Connected');
++      detail = client.portForward.isNotEmpty
++          ? 'Port Forward: ${client.portForward}'
++          : '';
++    }
++    return Container(
++      margin: const EdgeInsets.only(top: 8),
++      decoration: _cmCardDecoration(context),
++      child: LayoutBuilder(builder: (context, constraints) {
++        // Scrolls rather than overflows when the permissions list is open.
++        return SingleChildScrollView(
++          padding: const EdgeInsets.all(14),
++          child: ConstrainedBox(
++            constraints: BoxConstraints(
++                minHeight: max(0.0, constraints.maxHeight - 28)),
++            child: Column(
++        mainAxisAlignment: MainAxisAlignment.center,
++        children: [
++          if (constraints.maxHeight > 150) ...[
++            Icon(icon, size: 30, color: _kCmAccent.withOpacity(0.8)),
++            const SizedBox(height: 10),
++          ],
++          Text(title,
++              textAlign: TextAlign.center,
++              style:
++                  const TextStyle(fontSize: 14, fontWeight: FontWeight.w600)),
++          if (detail.isNotEmpty) ...[
++            const SizedBox(height: 6),
++            Text(detail,
++                textAlign: TextAlign.center,
++                style: TextStyle(fontSize: 12.5, color: muted, height: 1.35)),
++          ],
++          if (action != null) ...[const SizedBox(height: 12), action],
++        ],
++            ),
++          ),
++        );
++      }),
++    );
++  }
++}
++
+ const double buttonBottomMargin = 8;
+ 
+ class _CmControlPanel extends StatelessWidget {
+@@ -886,6 +1092,7 @@ class _CmControlPanel extends StatelessWidget {
+         model.showElevation &&
+         client.type_() == ClientType.remote;
+     return Column(
++      mainAxisSize: MainAxisSize.min,
+       mainAxisAlignment: MainAxisAlignment.end,
+       children: [
+         Offstage(
+@@ -1038,13 +1245,14 @@ class _CmControlPanel extends StatelessWidget {
+           children: [
+             Expanded(
+               child: buildButton(context,
+-                  color: Colors.redAccent,
++                  color: _kCmRed,
+                   onClick: handleDisconnect,
+                   text: 'Disconnect',
++                  tooltip: 'End the session and disconnect the technician',
+                   icon: Icon(
+                     Icons.link_off_rounded,
+                     color: Colors.white,
+-                    size: 14,
++                    size: 16,
+                   ),
+                   textColor: Colors.white),
+             ),
+@@ -1079,6 +1287,7 @@ class _CmControlPanel extends StatelessWidget {
+             'Y';
+     final showAccept = model.approveMode != 'password';
+     return Column(
++      mainAxisSize: MainAxisSize.min,
+       mainAxisAlignment: MainAxisAlignment.end,
+       children: [
+         Offstage(
+@@ -1106,12 +1315,15 @@ class _CmControlPanel extends StatelessWidget {
+                   children: [
+                     buildButton(
+                       context,
+-                      color: MyTheme.accent,
++                      color: _kCmAccent,
++                      // ITKJ Remote: the window stays open after Accept, so the
++                      // chat with the technician is in view.
+                       onClick: () {
+                         handleAccept(context);
+-                        windowManager.minimize();
+                       },
+                       text: 'Accept',
++                      icon: Icon(Icons.check_rounded,
++                          color: Colors.white, size: 16),
+                       textColor: Colors.white,
+                     ),
+                   ],
+@@ -1120,10 +1332,10 @@ class _CmControlPanel extends StatelessWidget {
+             Expanded(
+               child: buildButton(
+                 context,
+-                color: Colors.transparent,
+-                border: Border.all(color: Colors.grey),
++                color: _cmCard(context),
++                border: Border.all(color: _cmBorder(context)),
+                 onClick: handleDisconnect,
+-                text: 'Cancel',
++                text: 'Decline',
+                 textColor: null,
+               ),
+             ),
+@@ -1144,24 +1356,26 @@ class _CmControlPanel extends StatelessWidget {
+       GestureTapDownCallback? onTapDown}) {
+     assert(!(onClick == null && onTapDown == null));
+     Widget textWidget;
++    final textStyle = TextStyle(
++        color: textColor, fontSize: 13.5, fontWeight: FontWeight.w600);
+     if (icon != null) {
+       textWidget = Text(
+         translate(text),
+-        style: TextStyle(color: textColor),
++        style: textStyle,
+         textAlign: TextAlign.center,
+       );
+     } else {
+       textWidget = Expanded(
+         child: Text(
+           translate(text),
+-          style: TextStyle(color: textColor),
++          style: textStyle,
+           textAlign: TextAlign.center,
+         ),
+       );
+     }
+-    final borderRadius = BorderRadius.circular(10.0);
++    final borderRadius = BorderRadius.circular(8.0);
+     final btn = Container(
+-      height: 28,
++      height: 36,
+       decoration: BoxDecoration(
+           color: color, borderRadius: borderRadius, border: border),
+       child: InkWell(
+diff --git a/flutter/lib/models/chat_model.dart b/flutter/lib/models/chat_model.dart
+index 1f0baf196..ca2cfcecb 100644
+--- a/flutter/lib/models/chat_model.dart
++++ b/flutter/lib/models/chat_model.dart
+@@ -290,8 +290,10 @@ class ChatModel with ChangeNotifier {
+   showChatPage(MessageKey key) async {
+     if (isDesktop) {
+       if (isConnManager) {
+-        if (!_isShowCMSidePage) {
+-          await toggleCMChatPage(key);
++        // ITKJ Remote: the chat is part of the connection window and always
++        // shows there, so a new message only selects its conversation.
++        if (currentKey != key) {
++          changeCurrentKey(key);
+         }
+       } else {
+         if (_isChatOverlayHide()) {

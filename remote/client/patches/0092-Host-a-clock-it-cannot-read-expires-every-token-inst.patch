@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 13:22:00 -0500
+Subject: [PATCH 92/99] Host: a clock it cannot read expires every token
+ instead of none
+
+The device checks that a session token has not expired against its own
+clock. When the clock could not be read as a time after 1970, the check
+used 0 for "now", and every token, however old, passed. The clock now
+reads as the far future in that case, so every token has expired. The
+viewer is unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/itkj.rs | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/src/itkj.rs b/src/itkj.rs
+index 8e21901d0..31b966365 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -1472,7 +1472,9 @@ fn unix_now() -> i64 {
+     std::time::SystemTime::now()
+         .duration_since(std::time::UNIX_EPOCH)
+         .map(|d| d.as_secs() as i64)
+-        .unwrap_or(0)
++        // ITKJ Remote: a clock before 1970 reads as the far future, so every token has expired,
++        // instead of as 0, which would have accepted every token.
++        .unwrap_or(i64::MAX)
+ }
+ 
+ /// The device checks the session token itself. The rendezvous server checks the token before it
+@@ -2237,6 +2239,11 @@ mod tests {
+         assert_eq!(forwards_window_file_clipboard(false), !is_host());
+     }
+ 
++    #[test]
++    fn the_clock_never_reads_as_before_every_token() {
++        assert!(unix_now() > 1_700_000_000);
++    }
++
+     #[test]
+     fn a_refused_setting_is_logged_by_a_cleaned_key() {
+         assert_eq!(loggable_key("temporary-password"), "temporary-password");

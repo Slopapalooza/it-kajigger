@@ -1,0 +1,9 @@
+.git
+.claude
+**/node_modules
+agent/target
+server/bin
+server/data
+server/web/dist
+**/.env
+docs/screenshots

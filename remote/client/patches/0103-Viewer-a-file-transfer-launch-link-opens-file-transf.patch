@@ -1,0 +1,301 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 12:17:08 -0500
+Subject: [PATCH 103/104] Viewer: a file-transfer launch link opens file
+ transfer for that session
+
+File transfer opens its own connection with the session's token, so
+"Transfer file" stopped working once the session's arming time was
+over (lab run of review pass 3, finding 2). IT-Kajigger now arms the
+device again for a connected session and hands out a launch link that
+opens file transfer: the connect link with "file-transfer" as its host
+word, the same parameters and escaping (fixes-contract.md, agreed with
+the IT-Kajigger session on 2026-12-07).
+
+The viewer took only "connect" links (patch 0022) and ignored this one.
+It now opens the file transfer window for that device with the link's
+password and token. The link goes through every check a connect link
+gets (server pin, key, token, key exchange): they are in the session
+setup both kinds share. It never touches the remote control window: a
+file transfer link only asks file transfer windows about an open tab.
+When a file transfer tab for that device is open, its window asks
+whether to close it and open the new one, as patch 0087 does for remote
+control ("Keep this file transfer" / "Open the new file transfer"),
+instead of only bringing the tab forward and dropping the link.
+
+A link's token (remote control or file transfer) is now stored for its
+device only once its session is going to open: a link the technician
+answers with "Keep" leaves the stored token as it was.
+
+An itkj.9 viewer ignores the link: no token is stored and nothing
+connects (a viewer started by it shows its main window).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ flutter/lib/common.dart                       | 63 ++++++++++++-------
+ .../desktop/pages/file_manager_tab_page.dart  | 57 +++++++++++++++++
+ flutter/lib/utils/multi_window_manager.dart   | 16 +++++
+ 3 files changed, 114 insertions(+), 22 deletions(-)
+
+diff --git a/flutter/lib/common.dart b/flutter/lib/common.dart
+index 33d687d41..17796eae7 100644
+--- a/flutter/lib/common.dart
++++ b/flutter/lib/common.dart
+@@ -2369,20 +2369,11 @@ bool handleUriLink({List<String>? cmdArgs, Uri? uri, String? uriString}) {
+   if (loginMethod == 'request-approval') {
+     password = null;
+   }
+-  // ITKJ Remote: hand the token to the Rust side before the session starts. It is keyed by
+-  // the bare device ID: no "@server", no "?key=", no "/r". The call looks like setting an
+-  // environment variable, but the Rust side keeps this key in memory only (see itkj.rs).
+-  final tokenId = id;
++  // ITKJ Remote: the token goes to the Rust side with the session it is for
++  // (RustDeskMultiWindowManager.newSession stores it once the session is going
++  // to open, not when the technician keeps an open one instead). Other kinds of
++  // session are refused on the viewer and get no token.
+   final launchToken = token;
+-  if (tokenId != null && launchToken != null && launchToken.isNotEmpty) {
+-    var bareId = tokenId.split('@').first.split('?').first;
+-    if (bareId.endsWith('/r') || bareId.endsWith(r'\r')) {
+-      bareId = bareId.substring(0, bareId.length - 2);
+-    }
+-    if (bareId.isNotEmpty) {
+-      bind.mainSetEnv(key: 'ITKJ_RDV_TOKEN_$bareId', value: launchToken);
+-    }
+-  }
+   if (type != null && id != null) {
+     switch (type) {
+       case UriLinkType.remoteDesktop:
+@@ -2392,14 +2383,18 @@ bool handleUriLink({List<String>? cmdArgs, Uri? uri, String? uriString}) {
+               password: password,
+               switchUuid: switchUuid,
+               forceRelay: forceRelay,
+-              fromLink: isItkjViewer);
++              fromLink: isItkjViewer,
++              itkjToken: launchToken);
+         });
+         break;
+       case UriLinkType.fileTransfer:
+         Future.delayed(Duration.zero, () {
+           rustDeskWinManager.newFileTransfer(id!,
+               loginMethod: loginMethod,
+-              password: password, forceRelay: forceRelay);
++              password: password,
++              forceRelay: forceRelay,
++              fromLink: isItkjViewer,
++              itkjToken: launchToken);
+         });
+         break;
+       case UriLinkType.viewCamera:
+@@ -2442,15 +2437,20 @@ List<String>? urlLinkToCmdArgs(Uri uri) {
+   String? command;
+   String? id;
+   // ITKJ Remote: links come from IT-Kajigger and only ever open a session
+-  // ("connect/<device id>@<server>?key=..."), or bring the window forward.
+-  // Every other form upstream accepts (other actions, bare IDs, relay forms,
+-  // config and password links) is ignored. The session itself is checked
+-  // again in Rust (itkj::check_viewer_target): device IDs only, and only
+-  // through the server this viewer is set up for.
++  // ("connect/<device id>@<server>?key=..."), open file transfer for a
++  // connected session ("file-transfer/...", the same form; IT-Kajigger's
++  // Transfer files), or bring the window forward. Every other form upstream
++  // accepts (other actions, bare IDs, relay forms, config and password links)
++  // is ignored. The session itself is checked again in Rust
++  // (itkj::check_viewer_target and the rest of Client::start, for both kinds
++  // alike): device IDs only, only through the server this viewer is set up
++  // for, with the link's key and token.
+   final bringForward =
+       uri.authority.isEmpty && uri.path.split('').every((char) => char == '/');
+-  if (!bringForward && uri.authority != "connect") {
+-    debugPrint("Ignoring a link that is not a connect link");
++  if (!bringForward &&
++      uri.authority != "connect" &&
++      uri.authority != "file-transfer") {
++    debugPrint("Ignoring a link that is not a connect or file-transfer link");
+     return null;
+   }
+   final options = [
+@@ -3405,6 +3405,25 @@ String itkjPeerLabel(String peerId) {
+   return end > 0 ? peerId.substring(0, end) : peerId;
+ }
+ 
++/// ITKJ Remote: the device ID the Rust side keys rendezvous tokens by: no
++/// "@server", no "?key=", no "/r" (itkj::bare_peer_id).
++String itkjBarePeerId(String peerId) {
++  var bareId = peerId.split('@').first.split('?').first;
++  if (bareId.endsWith('/r') || bareId.endsWith(r'\r')) {
++    bareId = bareId.substring(0, bareId.length - 2);
++  }
++  return bareId;
++}
++
++/// ITKJ Remote: hands a launch link's token for `peerId` to the Rust side,
++/// which keeps it in memory only (the call looks like setting an environment
++/// variable; see itkj::set_rendezvous_token_from_env_call).
++void itkjStoreLinkToken(String peerId, String? token) {
++  final bareId = itkjBarePeerId(peerId);
++  if (token == null || token.isEmpty || bareId.isEmpty) return;
++  bind.mainSetEnv(key: 'ITKJ_RDV_TOKEN_$bareId', value: token);
++}
++
+ String getDesktopTabLabel(String peerId, String alias) {
+   String label = alias.isEmpty ? itkjPeerLabel(peerId) : alias;
+   try {
+diff --git a/flutter/lib/desktop/pages/file_manager_tab_page.dart b/flutter/lib/desktop/pages/file_manager_tab_page.dart
+index ae8b10dd3..6dba91431 100644
+--- a/flutter/lib/desktop/pages/file_manager_tab_page.dart
++++ b/flutter/lib/desktop/pages/file_manager_tab_page.dart
+@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
+ import 'package:flutter_hbb/common.dart';
+ import 'package:flutter_hbb/common/widgets/dialog.dart';
+ import 'package:flutter_hbb/consts.dart';
++import 'package:flutter_hbb/models/model.dart';
+ import 'package:flutter_hbb/models/state_model.dart';
+ import 'package:flutter_hbb/desktop/pages/file_manager_page.dart';
+ import 'package:flutter_hbb/desktop/widgets/tabbar_widget.dart';
+@@ -102,6 +103,8 @@ class _FileManagerTabPageState extends State<FileManagerTabPage> {
+         tabController.clear();
+       } else if (call.method == kWindowActionRebuild) {
+         reloadCurrentWindow();
++      } else if (call.method == kWindowEventItkjLinkForOpenTab) {
++        return await _itkjLinkForOpenTab(call.arguments as String);
+       }
+     });
+     Future.delayed(Duration.zero, () {
+@@ -149,6 +152,60 @@ class _FileManagerTabPageState extends State<FileManagerTabPage> {
+     return widget.params["windowId"];
+   }
+ 
++  bool _hasTab(String id) =>
++      tabController.state.value.tabs.any((tab) => tab.key == id);
++
++  /// ITKJ Remote: a file transfer launch link for the device `id` arrived while
++  /// this window has a file transfer tab for it, as remote control links do
++  /// (see _itkjLinkForOpenTab in remote_tab_page.dart). Each link is a new
++  /// arming of the device with its own password and token, so the open tab
++  /// cannot take it. Returns 'none' without such a tab, 'keep' when the
++  /// technician keeps the open file transfer, and 'replaced' once the tab is
++  /// closed so that the new one can open. Remote control windows are never
++  /// asked: a file transfer link does not touch the session's remote control.
++  Future<String> _itkjLinkForOpenTab(String id) async {
++    if (!_hasTab(id)) return 'none';
++    tabController.jumpToByKey(id);
++    await windowOnTop(windowId());
++    final label = itkjPeerLabel(id);
++    final replace =
++        await gFFI.dialogManager.show<bool>((setState, close, context) {
++      submit() => close(true);
++      return CustomAlertDialog(
++        title: Text('New file transfer to $label'),
++        content: Text(
++            'A launch link asks for a new file transfer to $label, whose file '
++            'transfer is open in this tab. Close this file transfer and open '
++            'the new one?\n\n'
++            'Choose this only if you just used Transfer files in IT-Kajigger.'),
++        actions: [
++          dialogButton('Keep this file transfer',
++              onPressed: () => close(false), isOutline: true),
++          dialogButton('Open the new file transfer', onPressed: submit),
++        ],
++        onSubmit: submit,
++        onCancel: () => close(false),
++      );
++    });
++    if (replace != true) return 'keep';
++    if (!_hasTab(id)) return 'replaced';
++    final last = tabController.length == 1;
++    tabController.closeBy(id);
++    // The closed page releases its session asynchronously; wait for it, and
++    // for this window to hide when that was its last tab, before the new
++    // file transfer is opened.
++    for (var i = 0; i < 30 && Get.isRegistered<FFI>(tag: 'ft_$id'); i++) {
++      await Future.delayed(const Duration(milliseconds: 100));
++    }
++    if (last) {
++      final controller = WindowController.fromWindowId(windowId());
++      for (var i = 0; i < 30 && !await controller.isHidden(); i++) {
++        await Future.delayed(const Duration(milliseconds: 100));
++      }
++    }
++    return 'replaced';
++  }
++
+   Future<bool> handleWindowCloseButton() async {
+     final connLength = tabController.state.value.tabs.length;
+     if (connLength == 1) {
+diff --git a/flutter/lib/utils/multi_window_manager.dart b/flutter/lib/utils/multi_window_manager.dart
+index 16dc4df62..c2c2bc434 100644
+--- a/flutter/lib/utils/multi_window_manager.dart
++++ b/flutter/lib/utils/multi_window_manager.dart
+@@ -232,6 +232,9 @@ class RustDeskMultiWindowManager {
+     bool? isSharedPassword,
+     String? connToken,
+     bool fromLink = false,
++    // ITKJ Remote: the launch link's rendezvous token, stored for the device
++    // only once the link's session is going to open (itkjStoreLinkToken).
++    String? itkjToken,
+   }) async {
+     var params = {
+       "type": type.index,
+@@ -261,6 +264,7 @@ class RustDeskMultiWindowManager {
+         mainGetLocalBoolOptionSync(kOptionOpenNewConnInTabs);
+ 
+     if (!fromLink) {
++      itkjStoreLinkToken(remoteId, itkjToken);
+       return _openOrActivate(
+           openInTabs, type, methodName, remoteId, windows, msg);
+     }
+@@ -288,6 +292,8 @@ class RustDeskMultiWindowManager {
+           debugPrint('Failed to ask window $windowId about the link: $e');
+         }
+         if (res == 'keep') {
++          // The link is dropped, and so is its token: what is stored for the
++          // device stays as it was.
+           return MultiWindowCallResult(windowId, null);
+         }
+         if (res == 'replaced') {
+@@ -297,6 +303,7 @@ class RustDeskMultiWindowManager {
+           break;
+         }
+       }
++      itkjStoreLinkToken(remoteId, itkjToken);
+       return await _openOrActivate(
+           openInTabs, type, methodName, remoteId, windows, msg);
+     } finally {
+@@ -345,6 +352,7 @@ class RustDeskMultiWindowManager {
+     String? switchUuid,
+     bool? forceRelay,
+     bool fromLink = false,
++    String? itkjToken,
+   }) async {
+     return await newSession(
+       WindowType.RemoteDesktop,
+@@ -357,6 +365,7 @@ class RustDeskMultiWindowManager {
+       switchUuid: switchUuid,
+       isSharedPassword: isSharedPassword,
+       fromLink: fromLink,
++      itkjToken: itkjToken,
+     );
+   }
+ 
+@@ -367,6 +376,11 @@ class RustDeskMultiWindowManager {
+     bool? isSharedPassword,
+     bool? forceRelay,
+     String? connToken,
++    // ITKJ Remote: from a `file-transfer` launch link. Only file transfer
++    // windows are asked about an open tab (see newSession); remote control
++    // tabs of the same device are left as they are.
++    bool fromLink = false,
++    String? itkjToken,
+   }) async {
+     return await newSession(
+       WindowType.FileTransfer,
+@@ -378,6 +392,8 @@ class RustDeskMultiWindowManager {
+       forceRelay: forceRelay,
+       isSharedPassword: isSharedPassword,
+       connToken: connToken,
++      fromLink: fromLink,
++      itkjToken: itkjToken,
+     );
+   }
+ 

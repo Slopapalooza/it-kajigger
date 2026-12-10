@@ -1,0 +1,182 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 21:46:24 -0500
+Subject: [PATCH 34/54] A session gets no more than the device's settings allow
+
+The device let a permission set in the session's ControlPermissions
+override its own option. That message reaches the device from the
+rendezvous server over UDP, and the device takes any datagram that
+arrives on its rendezvous socket without checking where it came from.
+Anyone who can send the module a datagram (on the local network, or a
+program on the device itself) can name their own address and choose the
+permissions: terminal, TCP tunnel, camera, file transfer. The session
+password is still required, but a technician holding a launch link
+whose token denies tunnels and the terminal could have both, which
+undid patch 0028 and the token's own denials.
+
+- On the host a token can now only narrow: a permission is on when the
+  token allows it and the device's own option does too. The options
+  are written by the agent from policy, and IT-Kajigger's tokens never
+  grant more than the policy, so no session loses anything.
+- The connection window can switch a permission off for a connection,
+  but no longer on when the connection does not have it. The window
+  runs as the signed-in user, whom the technician controls during the
+  session; the device now refuses such a switch, and the window shows
+  those switches as fixed.
+- `allow-remote-cm-modification`, which lets pointer input from the
+  technician operate the connection window, is read from the signed-in
+  user's own settings file. It is now fixed off.
+
+The unauthenticated UDP channel itself remains (it needs the rendezvous
+server to register devices over an encrypted TCP connection).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ flutter/lib/desktop/pages/server_page.dart | 10 ++++
+ src/itkj.rs                                | 53 ++++++++++++++++++++++
+ src/server/connection.rs                   | 19 +++++++-
+ 3 files changed, 81 insertions(+), 1 deletion(-)
+
+diff --git a/flutter/lib/desktop/pages/server_page.dart b/flutter/lib/desktop/pages/server_page.dart
+index e8706965a..a42758d43 100644
+--- a/flutter/lib/desktop/pages/server_page.dart
++++ b/flutter/lib/desktop/pages/server_page.dart
+@@ -658,6 +658,15 @@ class _PrivilegeBoardState extends State<_PrivilegeBoard> {
+   late final client = widget.client;
+   late bool _expanded = !widget.client.authorized;
+   late bool _wasAuthorized = widget.client.authorized;
++  // ITKJ Remote: what the session was given when it arrived. A permission it
++  // was not given can be shown but not switched on: the device refuses that.
++  late final Map<String, bool> _granted;
++
++  @override
++  void initState() {
++    super.initState();
++    _granted = {for (final p in _permissions()) p.name: p.value};
++  }
+ 
+   void _switch(String name, bool enabled) {
+     bind.cmSwitchPermission(connId: client.id, name: name, enabled: enabled);
+@@ -855,6 +864,7 @@ class _PrivilegeBoardState extends State<_PrivilegeBoard> {
+ 
+   Widget _row(BuildContext context, _Permission p, bool canModify) {
+     final muted = _cmMuted(context);
++    canModify = canModify && (p.value || (_granted[p.name] ?? false));
+     void toggle(bool v) => checkClickTime(client.id, () => _switch(p.name, v));
+     return Tooltip(
+       message: '${translate(p.label)}: ${translate(p.tip)}',
+diff --git a/src/itkj.rs b/src/itkj.rs
+index 0cdb53b2b..cc6fea3c1 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -186,6 +186,38 @@ pub const OFF_UNLESS_GRANTED: [&str; 7] = [
+     keys::OPTION_ENABLE_BLOCK_INPUT,
+ ];
+ 
++/// What a connection may use when its session token sets a permission. Upstream lets the token
++/// (`ControlPermissions` from the rendezvous server) decide alone, so a token could turn on what
++/// this device's own settings turn off. On the host the token can only narrow: a permission is
++/// on when the token allows it and the device's setting does too. The device's settings are
++/// written by the RMM agent, from policy. The message that carries the token's permissions also
++/// travels without authentication on the rendezvous server's UDP channel, so anyone who can send
++/// the module a datagram can choose them; with this rule they can choose no more than the device
++/// allows. IT-Kajigger's tokens never grant more than the policy, so nothing is lost.
++pub fn session_permission(granted_by_token: bool, enabled_on_device: bool) -> bool {
++    if is_host() {
++        granted_by_token && enabled_on_device
++    } else {
++        granted_by_token
++    }
++}
++
++/// The option behind a permission as the connection window names it, for the permissions the
++/// person at the device can switch for one connection.
++pub fn permission_option(name: &str) -> Option<&'static str> {
++    Some(match name {
++        "keyboard" => keys::OPTION_ENABLE_KEYBOARD,
++        "clipboard" => keys::OPTION_ENABLE_CLIPBOARD,
++        "audio" => keys::OPTION_ENABLE_AUDIO,
++        "file" => keys::OPTION_ENABLE_FILE_TRANSFER,
++        "restart" => keys::OPTION_ENABLE_REMOTE_RESTART,
++        "recording" => keys::OPTION_ENABLE_RECORD_SESSION,
++        "block_input" => keys::OPTION_ENABLE_BLOCK_INPUT,
++        "privacy_mode" => keys::OPTION_ENABLE_PRIVACY_MODE,
++        _ => return None,
++    })
++}
++
+ fn set(map: &RwLock<HashMap<String, String>>, key: &str, value: &str) {
+     map.write()
+         .unwrap()
+@@ -266,6 +298,14 @@ pub fn apply_build_configuration() {
+     // `access-mode` "full" turns every permission on locally whatever its own option says.
+     // Fixed to "custom", so the options above decide.
+     set(&config::OVERWRITE_SETTINGS, keys::OPTION_ACCESS_MODE, "custom");
++    // The connection window ignores pointer input from the technician unless this local option
++    // of the signed-in user says otherwise. It lives in that user's own settings file, which
++    // the technician can edit during a session, so it is fixed off here.
++    set(
++        &config::OVERWRITE_LOCAL_SETTINGS,
++        "allow-remote-cm-modification",
++        "N",
++    );
+ }
+ 
+ /// The rendezvous servers this installation is configured with. Upstream falls back to its
+@@ -564,6 +604,19 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn a_session_token_can_only_narrow_what_the_device_allows() {
++        assert!(is_host(), "the unit tests are built as the host");
++        assert!(session_permission(true, true));
++        assert!(!session_permission(true, false), "a token cannot turn on what the device turns off");
++        assert!(!session_permission(false, true));
++        assert!(!session_permission(false, false));
++        for name in ["keyboard", "clipboard", "audio", "file", "restart", "recording", "block_input", "privacy_mode"] {
++            assert!(permission_option(name).is_some(), "{name}");
++        }
++        assert_eq!(permission_option("terminal"), None);
++    }
++
+     #[test]
+     fn ending_a_session_from_the_server_is_not_retried() {
+         assert!(CLOSED_BY_SERVER.to_lowercase().contains("manually"));
+diff --git a/src/server/connection.rs b/src/server/connection.rs
+index faaaa8951..be5df2e1a 100644
+--- a/src/server/connection.rs
++++ b/src/server/connection.rs
+@@ -814,6 +814,18 @@ impl Connection {
+                         }
+                         ipc::Data::SwitchPermission{name, enabled} => {
+                             log::info!("Change permission {} -> {}", name, enabled);
++                            // ITKJ Remote: the connection window can take a permission away from a
++                            // session, never give it one that its token or this device's settings
++                            // deny. The window runs as the signed-in user, whom the technician
++                            // controls during the session.
++                            if enabled && crate::itkj::is_host() {
++                                if let Some(option) = crate::itkj::permission_option(&name) {
++                                    if !Self::permission(option, &conn.control_permissions) {
++                                        log::warn!("Refused to turn on {} for a connection that does not have it", name);
++                                        continue;
++                                    }
++                                }
++                            }
+                             // Android broadcasts these to every connection; only remote sessions use them.
+                             if (&name == "keyboard" || &name == "clipboard") && !conn.is_remote() {
+                                 continue;
+@@ -2873,7 +2885,12 @@ impl Connection {
+                 if let Some(enabled) =
+                     crate::get_control_permission(control_permissions.permissions, permission)
+                 {
+-                    return enabled;
++                    // ITKJ Remote: on the device the token can only narrow (see
++                    // `itkj::session_permission`).
++                    return crate::itkj::session_permission(
++                        enabled,
++                        Self::is_permission_enabled_locally(enable_prefix_option),
++                    );
+                 }
+             }
+         }

@@ -1,0 +1,83 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 00:28:18 -0500
+Subject: [PATCH 18/20] Viewer install: no firewall rules, secure-attention
+ policy, or file type
+
+The installer treated the viewer like the host. It added inbound and
+outbound firewall rules for a program that only makes outgoing
+connections, set the SoftwareSASGeneration policy (which lets a service
+send Ctrl+Alt+Del, needed only on the controlled side), and registered
+the file type .itkj-remote-viewer with an open command.
+
+The viewer now gets none of the three. It still registers the
+itkj-remote-viewer:// link scheme, which is how IT-Kajigger starts it.
+The host is unchanged. Reinstalling over an earlier viewer removes that
+install's firewall rules and file type, because the installer runs the
+uninstall steps first; the policy value an earlier install set stays as
+it is.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/platform/windows.rs | 29 +++++++++++++++++++----------
+ 1 file changed, 19 insertions(+), 10 deletions(-)
+
+diff --git a/src/platform/windows.rs b/src/platform/windows.rs
+index f92492a46..31afc1e2c 100644
+--- a/src/platform/windows.rs
++++ b/src/platform/windows.rs
+@@ -1566,6 +1566,20 @@ fn get_after_install(
+             .open_subkey(format!(".{ext}"))?
+             .get_value("FIREWALLRULES")
+     });
++    // ITKJ Remote: the viewer only makes outgoing connections and controls nothing on the
++    // computer it is installed on. It gets no firewall rules, whatever was asked for, and it
++    // does not switch on the policy that lets a service send Ctrl+Alt+Del. The host needs
++    // both.
++    let firewall_rules = if crate::itkj::is_viewer() {
++        "0"
++    } else {
++        firewall_rules
++    };
++    let allow_secure_attention = if crate::itkj::is_viewer() {
++        ""
++    } else {
++        "reg add HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System /f /v SoftwareSASGeneration /t REG_DWORD /d 1"
++    };
+     let nested_exe = escape_nested_cmd_ampersands(exe);
+ 
+     // reg delete HKEY_CURRENT_USER\Software\Classes for
+@@ -1595,20 +1609,15 @@ fn get_after_install(
+         })
+         .unwrap_or_default();
+ 
+-    // ITKJ Remote: only the viewer opens links and recordings. The host registers neither the
+-    // link scheme nor an open command for its file type, so nothing on a managed device can
+-    // start it by following a link. The HKCR\.<ext> key itself stays for both flavors: the
++    // ITKJ Remote: only the viewer opens links. The host registers no link scheme, so nothing
++    // on a managed device can start it by following a link. Neither flavor registers an open
++    // command for a file type: the viewer is started by links from IT-Kajigger and has no
++    // files of its own to open. The HKCR\.<ext> key itself stays for both flavors: the
+     // installer keeps its own options there.
+     let open_handlers = if crate::itkj::is_host() {
+         "".to_owned()
+     } else {
+         format!("
+-    reg add HKEY_CLASSES_ROOT\\.{ext}\\DefaultIcon /f
+-    reg add HKEY_CLASSES_ROOT\\.{ext}\\DefaultIcon /f /ve /t REG_SZ  /d \"\\\"{nested_exe}\\\",0\"
+-    reg add HKEY_CLASSES_ROOT\\.{ext}\\shell /f
+-    reg add HKEY_CLASSES_ROOT\\.{ext}\\shell\\open /f
+-    reg add HKEY_CLASSES_ROOT\\.{ext}\\shell\\open\\command /f
+-    reg add HKEY_CLASSES_ROOT\\.{ext}\\shell\\open\\command /f /ve /t REG_SZ /d \"\\\"{nested_exe}\\\" --play \\\"%%1\\\"\"
+     reg add HKEY_CLASSES_ROOT\\{ext} /f
+     reg add HKEY_CLASSES_ROOT\\{ext} /f /v \"URL Protocol\" /t REG_SZ /d \"\"
+     reg add HKEY_CLASSES_ROOT\\{ext}\\shell /f
+@@ -1631,7 +1640,7 @@ fn get_after_install(
+     netsh advfirewall firewall add rule name=\"{app_name} Service\" dir=in action=allow program=\"{exe}\" enable=yes
+     )
+     {create_service}
+-    reg add HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System /f /v SoftwareSASGeneration /t REG_DWORD /d 1
++    {allow_secure_attention}
+     ", create_service=get_create_service(&exe))
+ }
+ 

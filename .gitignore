@@ -1,0 +1,21 @@
+# secrets and local state
+.env
+*.env
+!.env.example
+server/data/
+server/bin/
+# builds
+server/web/dist/*
+!server/web/dist/.placeholder
+web/node_modules/
+web/dist/
+agent/target/
+*.exe
+*.log
+.DS_Store
+.claude/worktrees/
+.playwright-mcp/
+*.tsbuildinfo
+.env.*
+!.env.example
+.claude/launch.json

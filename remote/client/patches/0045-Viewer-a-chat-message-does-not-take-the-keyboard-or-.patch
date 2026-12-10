@@ -1,0 +1,137 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 22:00:14 -0500
+Subject: [PATCH 45/54] Viewer: a chat message does not take the keyboard or
+ raise the window
+
+When a chat message arrived from the device, the viewer opened the chat
+(docked by default since patch 0026) and moved the keyboard into its
+input, and a minimized viewer window was brought to the front. Patch
+0026 also stopped the pointer from taking the keyboard back to the
+remote screen. So a message from the device (its user, or a
+compromised device) in the middle of the technician typing, a password
+into the remote screen for example, sent the rest of the keystrokes
+into the chat, where Enter sends them to the device and into the
+session's chat record. And raising the window took the keyboard from
+whatever the technician was typing into on their own computer and sent
+those keys to the device.
+
+A message now opens the chat without moving the keyboard and never
+brings the window forward; one for a tab in the background is counted
+on that tab. The chat input still takes the keyboard when the technician
+opens the chat or clicks into it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ flutter/lib/models/chat_model.dart | 48 +++++++++++++++++-------------
+ 1 file changed, 27 insertions(+), 21 deletions(-)
+
+diff --git a/flutter/lib/models/chat_model.dart b/flutter/lib/models/chat_model.dart
+index bea39c996..8d12e90ac 100644
+--- a/flutter/lib/models/chat_model.dart
++++ b/flutter/lib/models/chat_model.dart
+@@ -138,11 +138,11 @@ class ChatModel with ChangeNotifier {
+     if (visible) unreadCount.value = 0;
+   }
+ 
+-  void setDockedChatOpen(bool open) {
++  void setDockedChatOpen(bool open, {bool focusInput = true}) {
+     dockedChatOpen.value = open;
+     bind.setLocalFlutterOption(k: _kOptionChatOpen, v: open ? 'Y' : 'N');
+     _syncChatVisible();
+-    if (open) requestChatInputFocus();
++    if (open && focusInput) requestChatInputFocus();
+   }
+ 
+   void setDockedChatWidth(double width, {bool save = false}) {
+@@ -322,7 +322,9 @@ class ChatModel with ChangeNotifier {
+   }
+ 
+   showChatWindowOverlay(
+-      {Offset? chatInitPos, bool requestSoftKeyboard = true}) {
++      {Offset? chatInitPos,
++      bool requestSoftKeyboard = true,
++      bool focusInput = true}) {
+     if (chatWindowOverlayEntry != null) return;
+     isWindowFocus.value = true;
+     _blockableOverlayState.setMiddleBlocked(true);
+@@ -361,7 +363,7 @@ class ChatModel with ChangeNotifier {
+       inputNode.addListener(_updateChatInputControl);
+       _updateChatInputControl();
+     }
+-    requestChatInputFocus();
++    if (focusInput) requestChatInputFocus();
+   }
+ 
+   hideChatWindowOverlay() {
+@@ -381,9 +383,12 @@ class ChatModel with ChangeNotifier {
+       ((!(isDesktop || isWebDesktop) && chatIconOverlayEntry == null) ||
+           chatWindowOverlayEntry == null);
+ 
+-  toggleChatOverlay({Offset? chatInitPos, bool requestSoftKeyboard = true}) {
++  toggleChatOverlay(
++      {Offset? chatInitPos,
++      bool requestSoftKeyboard = true,
++      bool focusInput = true}) {
+     if (_useDockedChat) {
+-      setDockedChatOpen(!dockedChatOpen.value);
++      setDockedChatOpen(!dockedChatOpen.value, focusInput: focusInput);
+       return;
+     }
+     if (_isChatOverlayHide()) {
+@@ -392,7 +397,9 @@ class ChatModel with ChangeNotifier {
+         showChatIconOverlay();
+       }
+       showChatWindowOverlay(
+-          chatInitPos: chatInitPos, requestSoftKeyboard: requestSoftKeyboard);
++          chatInitPos: chatInitPos,
++          requestSoftKeyboard: requestSoftKeyboard,
++          focusInput: focusInput);
+     } else {
+       hideChatIconOverlay();
+       hideChatWindowOverlay();
+@@ -415,12 +422,17 @@ class ChatModel with ChangeNotifier {
+           changeCurrentKey(key);
+         }
+       } else if (_useDockedChat) {
++        // ITKJ Remote: a message from the device opens the chat but leaves the
++        // keyboard where it is. The technician may be typing into the remote
++        // screen (a password, say); taking the keyboard would send the rest of
++        // it into the chat, where Enter sends it to the device's user and into
++        // the session's chat record.
+         if (!dockedChatOpen.value) {
+-          setDockedChatOpen(true);
++          setDockedChatOpen(true, focusInput: false);
+         }
+       } else {
+         if (_isChatOverlayHide()) {
+-          await toggleChatOverlay();
++          await toggleChatOverlay(focusInput: false);
+         }
+       }
+     } else {
+@@ -553,18 +565,12 @@ class ChatModel with ChangeNotifier {
+               .indexWhere((e) => e.key == session.id);
+           final notSelected =
+               index >= 0 && tabController.state.value.selected != index;
+-          // minisized: top and switch tab
+-          // not minisized: add count
+-          if (await WindowController.fromWindowId(stateGlobal.windowId)
+-              .isMinimized()) {
+-            windowOnTop(stateGlobal.windowId);
+-            if (notSelected) {
+-              tabController.jumpTo(index);
+-            }
+-          } else {
+-            if (notSelected) {
+-              UnreadChatCountState.find(peerId).value += 1;
+-            }
++          // ITKJ Remote: a message never brings the window forward, minimized or
++          // not; the tab counts it. Raising the window would take the keyboard
++          // from whatever the technician is typing into on their own computer,
++          // and send those keys to the device.
++          if (notSelected) {
++            UnreadChatCountState.find(peerId).value += 1;
+           }
+         }
+       }

@@ -1,0 +1,328 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Admin Access Fluent redesign</title>
+<meta name="claude:search" content="Design proposal and mockups for restyling a small Windows tray utility, the Admin Access app, in the Windows 11 Fluent style. It shows before and after windows, status states in light, dark and high contrast, the request form, lists, dialogs and tray icons, then design tokens, implementation options and open questions. It reads like a design review document with UI mockups.">
+<style>
+/*
+VOICE: a design review for one decision-maker: conclusion first, calm, exact.
+IDEA: a Windows 11 settings sheet: the mockups are the content, set on a quiet layer like the OS itself.
+PICTURE: the running-access window before and after, side by side, then every surface as a real-looking window.
+COLOUR and TYPE: Windows neutrals; the status lights from the brand kit; Segoe UI Variable with fallbacks.
+LAYOUT: one column of text, wide galleries of windows that wrap; tables for tokens and options.
+*/
+:root{color-scheme:light dark;--bg:light-dark(#f3f3f3,#1c1c1c);--ink:light-dark(#1a1a1a,#f2f2f2);--ink2:light-dark(#5d5d5d,#bdbdbd);--card:light-dark(#fff,#262626);--line:light-dark(#e3e3e3,#383838)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 "Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;overflow-x:clip}
+.band{padding:clamp(28px,4vw,56px) max(5vw,16px)}
+.in{max-width:1240px;margin:0 auto}
+h1{font:600 clamp(32px,4.4vw,46px)/1.08 "Segoe UI Variable Display","Segoe UI",system-ui,sans-serif;margin:0 0 14px;text-wrap:balance;max-width:20ch}
+h2{font:600 26px/1.2 "Segoe UI Variable Display","Segoe UI",system-ui,sans-serif;margin:0 0 10px;text-wrap:balance}
+h3{font:600 17px/1.3 inherit;margin:22px 0 6px}
+p,li{max-width:72ch}.lead{font-size:18px;max-width:64ch}
+.facts{display:flex;flex-wrap:wrap;gap:12px;margin:22px 0 0;padding:0;list-style:none}
+.facts li{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:10px 14px;font-size:14px}
+.facts b{display:block;font-size:20px;font-weight:600}
+.scroll{overflow-x:auto;display:flex;gap:10px;flex-wrap:wrap;font-size:14px;margin-top:18px}.scroll a{flex:none;color:inherit}
+.gal{display:flex;flex-wrap:wrap;gap:28px;align-items:flex-start;margin-top:18px}
+figure{margin:0;max-width:100%}figcaption{font-size:13px;color:var(--ink2);margin-top:8px;max-width:440px}
+.note{font-size:13px;color:var(--ink2)}
+table{border-collapse:collapse;width:100%;font-size:14px;background:var(--card);border:1px solid var(--line);border-radius:8px;overflow:hidden;margin-top:12px}
+th,td{text-align:left;vertical-align:top;padding:8px 12px;border-bottom:1px solid var(--line)}th{font-weight:600}
+.rec{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:18px 20px;margin-top:14px}
+code{font:13px Consolas,monospace;overflow-wrap:anywhere}
+/* ---------- Mock windows ---------- */
+.w{--base:#f3f3f3;--card:#fff;--stroke:#e5e5e5;--ctl:#fdfdfd;--cs:#d6d6d6;--cb:#868686;--tx:#1a1a1a;--tx2:#5f5f5f;--acc:#005fb8;--acct:#fff;--mica:linear-gradient(100deg,#ece8f6,#e7edf5 60%,#eef0ee);
+ font:14px/20px "Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;color:var(--tx);background:var(--base);border:1px solid #0000002a;border-radius:8px;overflow:hidden;box-shadow:0 8px 28px #00000038;width:var(--ww,440px);max-width:100%;text-align:left}
+.w[data-t=dark]{--base:#202020;--card:#2b2b2b;--stroke:#3a3a3a;--ctl:#2d2d2d;--cs:#3d3d3d;--cb:#9a9a9a;--tx:#fff;--tx2:#c5c5c5;--acc:#60cdff;--acct:#000;--mica:linear-gradient(100deg,#221f2e,#1d2129 60%,#1f2220);border-color:#ffffff22}
+.w[data-t=hc]{--base:#000;--card:#000;--stroke:#fff;--ctl:#000;--cs:#fff;--cb:#fff;--tx:#fff;--tx2:#fff;--acc:#1aebff;--acct:#000;--mica:#000;border:1px solid #fff;border-radius:0}
+.w[data-acc=violet]{--acc:#6b4eff;--acct:#fff}.w[data-t=dark][data-acc=violet]{--acc:#b7a9ff;--acct:#000}
+.tb{height:32px;display:flex;align-items:center;gap:8px;padding-left:12px;background:var(--mica);font-size:12px}
+.w[data-t=hc] .tb{border-bottom:1px solid #fff}
+.tb svg{width:16px;height:16px;flex:none}.tb span{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cap{font:10px "Segoe Fluent Icons","Segoe MDL2 Assets";width:46px;height:32px;display:grid;place-items:center}
+.g{font-family:"Segoe Fluent Icons","Segoe MDL2 Assets";font-style:normal;line-height:1}
+.bd{padding:16px 16px 0;display:grid;gap:8px}
+.cd{background:var(--card);border:1px solid var(--stroke);border-radius:8px;padding:14px 16px}
+.hero{display:grid;grid-template-columns:40px 1fr;gap:4px 12px;align-items:center}
+.hero .ic{grid-row:span 2;width:40px;height:40px;border-radius:50%;display:grid;place-items:center;font-size:18px;background:var(--tf);color:var(--tg)}
+.hero h4{margin:0;font:600 20px/28px "Segoe UI Variable Display","Segoe UI",sans-serif}
+.sub{color:var(--tx2);font-size:12px;line-height:16px}
+.big{font:600 28px/36px "Segoe UI Variable Display","Segoe UI",sans-serif;font-variant-numeric:tabular-nums;margin-top:12px}
+.big small{font:400 14px/20px "Segoe UI Variable Text","Segoe UI",sans-serif;color:var(--tx2);margin-left:6px}
+.bar{height:4px;border-radius:2px;background:var(--stroke);margin-top:8px;overflow:hidden}.bar i{display:block;height:100%;border-radius:2px;background:var(--tg)}
+.dl{display:grid;grid-template-columns:auto 1fr;gap:4px 16px;font-size:14px}.dl dt{color:var(--tx2)}.dl dd{margin:0;overflow-wrap:anywhere}
+.ib{display:grid;grid-template-columns:16px 1fr;gap:12px;padding:12px 14px;border-radius:4px;border:1px solid var(--stroke);background:var(--ibb,var(--card))}
+.ib .g{font-size:16px;margin-top:2px;color:var(--ibc,var(--acc))}
+.ib.warn{--ibb:#fff4ce;--ibc:#9d5d00}.ib.err{--ibb:#fde7e9;--ibc:#c42b1c}.ib.ok{--ibb:#dff6dd;--ibc:#0f7b0f}
+.w[data-t=dark] .ib.warn{--ibb:#433519;--ibc:#fce100}.w[data-t=dark] .ib.err{--ibb:#442726;--ibc:#ff99a4}.w[data-t=dark] .ib.ok{--ibb:#393d1b;--ibc:#6ccb5f}
+.w[data-t=hc] .ib{--ibb:#000;--ibc:#fff}
+.ft{display:flex;gap:8px;align-items:center;padding:16px;margin-top:16px;border-top:1px solid var(--stroke)}
+.ft .sp{flex:1}
+.bt{height:32px;padding:0 12px;min-width:96px;border-radius:4px;border:1px solid var(--cs);border-bottom-color:color-mix(in srgb,var(--cs),#000 18%);background:var(--ctl);color:var(--tx);font:14px "Segoe UI Variable Text","Segoe UI",sans-serif;display:inline-flex;align-items:center;justify-content:center;gap:8px;white-space:nowrap}
+.bt.ac{background:var(--acc);color:var(--acct);border-color:color-mix(in srgb,var(--acc),#fff 12%)}
+.bt.df{outline:2px solid var(--tx);outline-offset:1px}
+.bt u{text-decoration:underline}
+.w[data-t=hc] .bt{border:1px solid #fff;background:#000;color:#fff}.w[data-t=hc] .bt.ac{border:2px solid #1aebff}
+.lb{font-size:14px;margin:0 0 6px;display:block}
+.tx{height:32px;border:1px solid var(--cs);border-bottom:1px solid var(--cb);border-radius:4px;background:var(--ctl);padding:5px 10px;color:var(--tx2);overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.tx.ml{height:68px;white-space:normal}.tx.fo{border-bottom:2px solid var(--acc);color:var(--tx)}
+.hint{font-size:12px;color:var(--tx2);margin-top:4px;line-height:16px}
+.cb{display:flex;justify-content:space-between;align-items:center}.cb .g{font-size:12px}
+.lv{border:1px solid var(--stroke);border-radius:8px;background:var(--card);padding:4px}
+.lr{display:grid;grid-template-columns:20px 1fr auto;gap:10px;align-items:center;padding:7px 10px;border-radius:4px;position:relative}
+.lr.sel{background:color-mix(in srgb,var(--tx) 6%,transparent)}.lr.sel::before{content:"";position:absolute;left:0;top:9px;bottom:9px;width:3px;border-radius:2px;background:var(--acc)}
+.lr .g{font-size:16px;color:var(--tg)}.lr .t2{font-size:12px;color:var(--tx2);line-height:16px}
+.lh{font-size:12px;font-weight:600;color:var(--tx2);padding:8px 10px 2px}
+.split{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.tone-wait{--tf:#e6e8ee;--tg:#4a5468}.tone-act{--tf:#dcebfa;--tg:#005fb8}.tone-run{--tf:#fff1cc;--tg:#8a5a00}.tone-ok{--tf:#dbf5e6;--tg:#0e6b3a}.tone-bad{--tf:#ffe1e1;--tg:#b42318}.tone-tech{--tf:#dff3ff;--tg:#075985}
+.w[data-t=dark] .tone-wait,.w[data-t=dark].tone-wait{--tf:#3a3d46;--tg:#c9d0de}.w[data-t=dark] .tone-act,.w[data-t=dark].tone-act{--tf:#1b3a52;--tg:#60cdff}.w[data-t=dark] .tone-run,.w[data-t=dark].tone-run{--tf:#4a3b12;--tg:#ffc83d}.w[data-t=dark] .tone-ok,.w[data-t=dark].tone-ok{--tf:#173d2a;--tg:#2fd27a}.w[data-t=dark] .tone-tech,.w[data-t=dark].tone-tech{--tf:#133447;--tg:#5cc8ff}.w[data-t=dark] .tone-bad,.w[data-t=dark].tone-bad{--tf:#4a1f1f;--tg:#ff8a8a}
+.w[data-t=hc] .bar{background:#000;border:1px solid #fff;height:6px}
+.w[data-t=hc] *{--tf:#000;--tg:#fff}.w[data-t=hc] .hero .ic{border:1px solid #fff}
+/* classic before */
+.old{width:442px;max-width:100%;font:12px/15px "Segoe UI",Tahoma,sans-serif;color:#000;background:#f0f0f0;border:1px solid #707070;box-shadow:0 6px 20px #0003}
+.old .ot{height:30px;background:#fff;display:flex;align-items:center;gap:8px;padding-left:8px}.old .ot svg{width:16px;height:16px}
+.old .oc{position:relative;height:440px}.old .oc>*{position:absolute}
+.old .ob{border:1px solid #adadad;background:#e1e1e1;display:grid;place-items:center}.old .ob.d{border:1px solid #0078d7;box-shadow:inset 0 0 0 1px #0078d7}
+.old .oe{border:1px solid #7a7a7a;background:#fff;padding:2px 4px;white-space:pre-wrap;overflow:hidden}
+/* menu and toast */
+.menu{width:262px;padding:4px;border-radius:8px;border:1px solid #0000001f;background:#f9f9f9;box-shadow:0 8px 20px #0003;font:14px "Segoe UI Variable Text","Segoe UI",sans-serif;color:#1a1a1a}
+.menu div{padding:6px 12px;border-radius:4px}.menu hr{border:0;border-top:1px solid #e5e5e5;margin:4px 0}.menu .hov{background:#0000000a}
+.toast{width:364px;max-width:100%;border-radius:8px;background:#f9f9f9;border:1px solid #0000001f;box-shadow:0 8px 24px #0003;padding:12px 14px;font:14px/20px "Segoe UI Variable Text","Segoe UI",sans-serif;color:#1a1a1a}
+.toast .hd{display:flex;align-items:center;gap:8px;font-size:12px;margin-bottom:10px}.toast svg{width:16px;height:16px}
+.tray{display:flex;gap:18px;flex-wrap:wrap}.tray div{text-align:center;font-size:12px;color:var(--ink2);width:92px}.tray svg{width:40px;height:40px;display:block;margin:0 auto 6px}
+.pick{display:inline-flex;gap:6px;margin-top:10px}.pick button{font:14px inherit;padding:6px 12px;border-radius:6px;border:1px solid var(--line);background:var(--card);color:var(--ink);min-height:36px}.pick button[aria-pressed=true]{outline:2px solid currentColor}
+@media(max-width:600px){table{font-size:13px}.split{grid-template-columns:1fr}.facts li{flex:1 1 100%}}
+@media(max-width:600px){.stack thead{display:none}.stack tr{display:grid;padding-block:10px}.stack td{display:flow-root;border:0;padding:3px 12px;padding-inline-start:8em;text-align:start}.stack td::before{content:attr(data-l);float:inline-start;width:7.5em;margin-inline-start:-8em;font-weight:600;white-space:normal}.stack td:empty{display:none}}
+</style>
+<script>new MutationObserver(()=>{for(const c of document.querySelectorAll('.stack td:not([data-l])')){let i=0,p=c;while(p=p.previousElementSibling)i+=p.colSpan;c.dataset.l=c.closest('table').rows[0].cells[i]?.textContent||''}}).observe(document,{childList:true,subtree:true})</script>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
+<symbol id="crown" viewBox="0 0 256 256"><path d="M66.07 127.1A7 7 0 0 1 57.96 121.43L46.28 55.17A7 7 0 0 1 56.88 48.01L82.6 64.08A7 7 0 0 0 92.6 61.21L108.84 27.96A7 7 0 0 1 119.99 25.99L146.63 51.69A7 7 0 0 0 157 50.96L175.68 27.07A7 7 0 0 1 188.09 30.16L199.77 96.42A7 7 0 0 1 194.1 104.53Z"/></symbol>
+<symbol id="body" viewBox="0 0 256 256"><path d="M99.68 98L156.32 98C207.93 98 228 118.07 228 169.68L228 172.32C228 223.93 207.93 244 156.32 244L99.68 244C48.07 244 28 223.93 28 172.32L28 169.68C28 118.07 48.07 98 99.68 98Z"/></symbol>
+<symbol id="eyes" viewBox="0 0 256 256"><path fill="#fff" d="M79 157A17 17 0 0 1 113 157L113 185A17 17 0 0 1 79 185ZM143 157A17 17 0 0 1 177 157L177 185A17 17 0 0 1 143 185Z"/></symbol>
+<symbol id="shut" viewBox="0 0 256 256"><path fill="none" stroke="#fff" stroke-width="12" stroke-linecap="round" d="M82 176h28M146 176h28"/></symbol>
+</defs></svg>
+
+<header class="band"><div class="in">
+<h1>Admin Access, restyled for Windows 11</h1>
+<p class="lead">Keep the Win32 app and its standard controls, and draw them the Windows 11 way. Every surface below gets Fluent type, spacing, color, light and dark themes, and a clear status at the top of each window. The broker contract, the security rules and the window behavior stay exactly as they are.</p>
+<ul class="facts">
+<li><b>Win32, kept</b>Standard controls, restyled</li>
+<li><b>About 1,500 lines</b>in 8 to 10 small commits</li>
+<li><b>About +40 KB</b>no new libraries or runtimes</li>
+<li><b>Windows 10 22H2</b>same layout, no Mica</li>
+</ul>
+<nav class="scroll" aria-label="Sections"><a href="#before-after">Before and after</a><a href="#states">Status states</a><a href="#themes">Dark and high contrast</a><a href="#windows">Other windows</a><a href="#critique">Critique</a><a href="#tokens">Design tokens</a><a href="#approach">Approach</a><a href="#effort">Effort</a><a href="#questions">Open questions</a></nav>
+</div></header>
+
+<section class="band" id="before-after" style="padding-top:0"><div class="in">
+<h2>The running-access window, before and after</h2>
+<p>The status sits at the top in words, with a glyph and a status color. The time left is the largest thing in the window, and the details become a readable list instead of a box of text.</p>
+<div class="gal" id="ba"></div>
+<p class="note">The "before" is redrawn from the control positions in <code>app.rs</code>, because the real window needs a broker to open. A real screenshot of the "not available" message is in <code>design/jit-ui/before/</code>. All names in the mockups are made up.</p>
+</div></section>
+
+<section class="band" id="states" style="padding-top:0"><div class="in">
+<h2>Four states you can tell apart at a glance</h2>
+<p>Each state has a glyph, a headline in words, and one of the brand's status lights. Color is never the only signal.</p>
+<div class="pick" role="group" aria-label="Accent color for the mockups"><button type="button" data-acc="system" aria-pressed="true">Windows accent color</button><button type="button" data-acc="violet" aria-pressed="false">Brand violet</button></div>
+<div class="gal" id="st"></div>
+</div></section>
+
+<section class="band" id="themes" style="padding-top:0"><div class="in">
+<h2>Dark mode and high contrast follow Windows</h2>
+<p>Light and dark follow the Windows app mode. With a high contrast theme on, the app stops custom drawing and uses the theme's own colors, borders and focus marks.</p>
+<div class="gal" id="th"></div>
+</div></section>
+
+<section class="band" id="windows" style="padding-top:0"><div class="in">
+<h2>The other windows</h2>
+<div class="gal" id="ow"></div>
+<h3>Tray icon: the crown's color is the status</h3>
+<div class="tray" id="tr"></div>
+<p class="note">These use the brand kit's JIT gizmo. Today the tray icon never changes color.</p>
+</div></section>
+
+<section class="band" id="critique" style="padding-top:0"><div class="in">
+<h2>Critique of the current UI</h2>
+<p>It works, and it gets the hard parts right: plain words for every state, safe defaults, real controls that Narrator reads, and correct DPI handling. What makes it look like a 2000s app is the look, not the behavior.</p>
+<table class="stack"><thead><tr><th>Where</th><th>What holds it back</th><th>Fix</th></tr></thead><tbody id="cr"></tbody></table>
+</div></section>
+
+<section class="band" id="tokens" style="padding-top:0"><div class="in">
+<h2>Design tokens</h2>
+<table class="stack"><thead><tr><th>Token</th><th>Value</th><th>Notes</th></tr></thead><tbody id="tk"></tbody></table>
+<h3>Status tones</h3>
+<table class="stack"><thead><tr><th>Tone</th><th>Brand light</th><th>Glyph</th><th>Phases</th></tr></thead><tbody id="tn"></tbody></table>
+</div></section>
+
+<section class="band" id="approach" style="padding-top:0"><div class="in">
+<h2>Approach: keep Win32 and modernize it (option a)</h2>
+<div class="rec">
+<p><b>Recommended.</b> The app keeps its standard EDIT, BUTTON, COMBOBOX and list controls. It draws their surroundings and faces in the Fluent style through the documented hooks: <code>WM_CTLCOLOR*</code> for colors, <code>NM_CUSTOMDRAW</code> for button faces, and parent painting for cards, text-box borders and status glyphs. Buttons stay real push buttons (MSAA role 43, Invoke, access keys, Enter and Esc). The DWM sets rounded corners, a dark title bar and Mica on the title bar. Confirmations and notices move from <code>MessageBox</code> to a small modal window built from the same standard controls, so they follow the theme and the buttons can say what they do; the safe button stays the default, and Esc answers it. (<code>TaskDialogIndirect</code> would be less code, but Windows draws it light only.)</p>
+<p><b>Mica:</b> standard controls draw with GDI, which cannot draw on Mica correctly (text and fills lose their alpha). So Mica goes on the title bar only, through <code>DWMWA_SYSTEMBACKDROP_TYPE</code>. The content sits on the solid layer color that Windows itself uses where Mica is off. That is the same pattern as a Windows 11 window with a Mica title area over a solid content layer. Full-window Mica would mean custom-drawing every control.</p>
+</div>
+<table class="stack"><thead><tr><th>Option</th><th>Effort and risk</th><th>Size and deployment</th><th>Windows 10 22H2</th><th>Verdict</th></tr></thead><tbody id="op"></tbody></table>
+</div></section>
+
+<section class="band" id="effort" style="padding-top:0"><div class="in">
+<h2>Effort, in commits</h2>
+<ol id="ef"></ol>
+<h3>Guardrails, unchanged</h3>
+<ul id="gr"></ul>
+</div></section>
+
+<section class="band" id="questions" style="padding-top:0"><div class="in">
+<h2>Open questions for the maintainer</h2>
+<ol id="oq"></ol>
+</div></section>
+
+<script>
+{
+const $=id=>document.getElementById(id);
+const giz=(crown='#FFC83D',body='#6B4EFF',shut=false)=>`<svg viewBox="0 0 256 256" aria-hidden="true"><use href="#crown" fill="${crown}"/><use href="#body" fill="${body}"/><use href="#${shut?'shut':'eyes'}"/></svg>`;
+const G=c=>`<i class="g" aria-hidden="true">&#x${c};</i>`;
+const crownOf={off:'#8792AA',wait:'#8792AA',act:'#FFC83D',run:'#FFC83D',ok:'#2FD27A',bad:'#FF5A5A',tech:'#5CC8FF'};
+const win=({t='light',w=440,title,tone='wait',body,foot,acc})=>`<div class="w tone-${tone}" data-t="${t}" ${acc?`data-acc="${acc}"`:''} style="--ww:${w}px"><div class="tb">${giz(crownOf[tone])}<span>${title}</span><i class="cap">&#xE921;</i><i class="cap">&#xE8BB;</i></div><div class="bd">${body}</div><div class="ft">${foot}</div></div>`;
+const hero=(g,h,s)=>`<div class="hero"><div class="ic">${G(g)}</div><h4>${h}</h4><div class="sub">${s}</div></div>`;
+const dl=rows=>`<dl class="dl">${rows.map(([a,b])=>`<dt>${a}</dt><dd>${b}</dd>`).join('')}</dl>`;
+const ib=(kind,g,text)=>`<div class="ib ${kind}">${G(g)}<div>${text}</div></div>`;
+const bt=(label,cls='',glyph='')=>`<span class="bt ${cls}">${glyph}<span>${label}</span></span>`;
+const fig=(html,cap)=>`<figure>${html}<figcaption>${cap}</figcaption></figure>`;
+const prog='Label Printer Setup';
+const path='C:\\Users\\sam\\Downloads\\LabelPrint-Setup.exe';
+const running=(t,acc)=>win({t,acc,title:'Admin Access',tone:'run',body:
+ `<div class="cd">${hero('E785','Administrator access is active',prog+' · runs as a temporary administrator')}
+ <div class="big">11:42<small>left · ends at 2:30 PM</small></div><div class="bar"><i style="width:38%"></i></div></div>
+ <div class="cd">${dl([['Company','Lakeside Dental'],['Computer','FRONTDESK-02'],['File',path],['Access','Elevated application'],['Request ID','7c1e-49a2-b0f3']])}</div>
+ ${ib('','E946','Closing this window does not end access. Choose End access when you are done.')}`,
+ foot:`${bt('<u>E</u>nd access')}<span class="sp"></span>${bt('Close','df')}`});
+const old=`<div class="old" role="img" aria-label="The current running-access window: plain gray dialog, a bold headline, a large sunken text box of details, a bold countdown line, a second text box, and three gray buttons."><div class="ot">${giz()}<span>Admin Access</span></div><div class="oc">
+<b style="left:16px;top:14px">Administrator access is active</b>
+<div class="oe" style="left:16px;top:42px;width:408px;height:160px">Company: Lakeside Dental
+Computer: FRONTDESK-02
+Program: ${prog}
+File: ${path}
+Access: Elevated application (runs as a temporary administrator account)
+Status: Administrator access is active
+Request ID: 7c1e2b0a-49a2-4d1e-b0f3-5a0c9e2d7f11</div>
+<b style="left:16px;top:210px;width:408px">Ends at 2:30 PM (11 minutes left)</b>
+<div class="oe" style="left:16px;top:248px;width:408px;height:80px">Closing this window does not end access. Choose End access when you are done.</div>
+<span class="ob" style="left:156px;top:394px;width:140px;height:30px">End access</span>
+<span class="ob d" style="left:324px;top:394px;width:100px;height:30px">Close</span></div></div>`;
+$('ba').innerHTML=fig(old,'Before: one gray surface, a bold line for state and time, and the facts in a sunken text box.')+fig(running('light'),'After: status and time first, then the facts, then what to know. Close stays the default button.');
+
+const states=acc=>[
+ fig(win({acc,title:'Admin Access',tone:'wait',body:`<div class="cd">${hero('E823','Waiting for approval',prog)}<div class="big">23 min<small>until the request expires at 2:30 PM</small></div></div><div class="cd">${dl([['File',path],['Access','Elevated application'],['Asked','2:07 PM · asked 2 times'],['Request ID','7c1e-49a2-b0f3']])}</div>${ib('','E946','Your IT provider has been asked. You can keep working; this window updates by itself.')}`,foot:`${bt('<u>C</u>ancel request')}<span class="sp"></span>${bt('Close','df')}`}),'Waiting: neutral gray, clock glyph.'),
+ fig(win({acc,title:'Admin Access',tone:'act',body:`<div class="cd">${hero('E930','Approved: ready to run',prog+' · approved by Jordan at Lakeside IT')}<div class="big">9 min<small>to start it · approval expires at 2:30 PM</small></div></div><div class="cd">${dl([['File',path],['Access','Elevated application'],['Request ID','7c1e-49a2-b0f3']])}</div>${ib('','E946','Nothing starts until you choose Run now.')}`,foot:`${bt('<u>C</u>ancel request')}<span class="sp"></span>${bt('<u>R</u>un now','ac')}${bt('Close','df')}`}),'Approved: accent color and the one accent button. Enter still means Close.'),
+ fig(running('light',acc),'Running: amber, the brand light for raised admin rights, with a big countdown.'),
+ fig(win({acc,title:'Admin Access',tone:'ok',body:`<div class="cd">${hero('E930','Administrator access has ended',prog)}<div class="sub" style="margin-top:10px">Ended at 2:30 PM. Your account is back to standard rights.</div></div><div class="cd">${dl([['Program run','Finished'],['Cleanup','Done'],['Request ID','7c1e-49a2-b0f3']])}</div>`,foot:`<span class="sp"></span>${bt('Close','df')}`}),'Ended: green. Closes by itself 2 minutes after it ends if it opened by itself.')
+].join('');
+const paint=acc=>{$('st').innerHTML=states(acc==='violet'?'violet':'');};
+paint('system');
+document.querySelectorAll('.pick button').forEach(b=>b.addEventListener('click',()=>{document.querySelectorAll('.pick button').forEach(x=>x.setAttribute('aria-pressed',x===b));paint(b.dataset.acc);}));
+
+$('th').innerHTML=fig(running('dark'),'Dark: the same layout on the dark layer; the title bar turns dark too.')+
+ fig(win({t:'dark',title:'Admin Access',tone:'bad',body:`<div class="cd">${hero('E783','Access could not be confirmed ended',prog)}</div>${ib('err','E783','Your IT provider has been told and will check this computer. You do not need to do anything.')}`,foot:`<span class="sp"></span>${bt('Close','df')}`}),'Dark, alert: red is used only here and for failures.')+
+ fig(running('hc'),'High contrast (Night sky): system colors only, borders instead of fills, no custom tones.');
+
+const form=win({w:480,title:'Request administrator access',tone:'act',body:
+ `<div class="cd" style="display:grid;grid-template-columns:32px 1fr auto;gap:12px;align-items:center"><span class="g" style="font-size:24px">&#xE8A5;</span><div><b>LabelPrint-Setup.exe</b><div class="sub">C:\\Users\\sam\\Downloads</div></div>${bt('C<u>h</u>oose a file...')}</div>
+ <div class="cd" style="display:grid;gap:14px"><div><span class="lb"><u>A</u>rguments (optional)</span><div class="tx"></div><div class="hint">Exactly as the program needs them. The approval covers only these.</div></div>
+ <div><span class="lb"><u>R</u>eason (required)</span><div class="tx ml fo">Install the new label printer at the front desk</div></div>
+ <div><span class="lb"><u>T</u>icket number (optional)</span><div class="tx" style="width:180px"></div></div></div>
+ ${ib('','E946','Lakeside IT reviews requests from 8 AM to 6 PM. Outside those hours, call 555-0142.')}`,
+ foot:`<span class="sp"></span>${bt('<u>S</u>end request','ac df')}${bt('Cancel')}`});
+const rows=[['act','E930','Label Printer Setup','Approved, not run yet','2:07 PM',1],['run','E785','Backup Agent Update','Active','1:40 PM'],['wait','E823','Scanner Driver','Waiting for approval','1:12 PM'],['wait','E711','PDF Editor','Declined','Yesterday'],['ok','E930','Accounting Plug-in','Ended','Mon']];
+const list=win({w:480,title:'My requests',tone:'wait',body:`<div class="cd" style="padding:10px"><span class="lb" style="padding:0 6px"><u>Y</u>our requests, newest first</span><div class="lv">${rows.map(([t,g,a,b,c,s])=>`<div class="lr tone-${t} ${s?'sel':''}">${G(g)}<div>${a}<div class="t2">${b}</div></div><span class="t2">${c}</span></div>`).join('')}</div></div>`,
+ foot:`${bt('<u>R</u>efresh','',G('E72C'))}<span class="sp"></span>${bt('<u>O</u>pen','ac df')}${bt('Close')}`});
+const cat=win({w:620,title:'Run an approved task',tone:'act',body:`<div class="split"><div class="cd" style="padding:10px"><span class="lb" style="padding:0 6px">Categor<u>y</u></span><div class="tx cb" style="margin:0 6px 10px;color:var(--tx)">All<span class="g">&#xE70D;</span></div><div class="lv"><div class="lh">Software installs</div><div class="lr sel tone-act">${G('E896')}<div>Label printer driver</div><span></span></div><div class="lr tone-act">${G('E896')}<div>PDF reader</div><span></span></div><div class="lh">Settings changes</div><div class="lr tone-act">${G('E713')}<div>DNS servers</div><span></span></div><div class="lr tone-act">${G('E713')}<div>Time zone</div><span></span></div></div></div>
+ <div class="cd" style="display:grid;gap:12px;align-content:start"><b>Label printer driver</b><div class="sub" style="font-size:14px;line-height:20px">Installs the driver for the front-desk label printer.</div><div><span class="lb">Printer model</span><div class="tx cb">Choose a printer model<span class="g">&#xE70D;</span></div></div></div></div>`,
+ foot:`<span class="sp"></span>${bt('<u>R</u>un','ac')}${bt('Close','df')}`});
+const tech=win({w:480,title:'Technician Mode',tone:'tech',body:`<div class="cd">${hero('E7EF','Technician Mode is active','Jordan Lee · Lakeside IT')}<div class="big">42 min<small>left · ends at 3:15 PM</small></div><div class="bar"><i style="width:30%"></i></div></div>
+ <div class="cd" style="padding:10px"><span class="lb" style="padding:0 6px">A<u>p</u>proved items for this session</span><div class="lv"><div class="lr sel tone-tech">${G('E756')}<div>Command Prompt</div><span></span></div><div class="lr tone-tech">${G('E7F8')}<div>Device Manager</div><span></span></div></div></div>
+ ${ib('','E823','Waiting for technician confirmation: Device Manager')}`,
+ foot:`${bt('<u>L</u>aunch...')}${bt('<u>E</u>nd access')}<span class="sp"></span>${bt('Close','df')}`});
+const td=(title,tone,head,text,btns,w=420)=>`<div class="w" style="--ww:${w}px"><div class="tb">${giz(crownOf[tone],tone==='off'?'#8792AA':'#6B4EFF',tone==='off')}<span>${title}</span><i class="cap">&#xE8BB;</i></div><div class="bd" style="padding:20px 24px 0"><div style="font:600 20px/28px 'Segoe UI Variable Display','Segoe UI',sans-serif">${head}</div><div>${text}</div></div><div class="ft"><span class="sp"></span>${btns}</div></div>`;
+const confirm=td('Admin Access','act','Run Label Printer Setup as administrator?','It starts now and keeps administrator rights until 2:30 PM, or until you choose End access.',bt('<u>R</u>un now','ac')+bt('Don\u2019t run','df'));
+const unavail=td('Admin Access','off','Admin Access isn\u2019t available right now','Nothing was asked or approved. For help, call Lakeside IT at 555-0142.',bt('OK','df'));
+const menu=`<div class="menu" role="img" aria-label="Tray menu"><div>Request administrator access...</div><div class="hov">My requests</div><div>Run an approved task...</div><div>Technician Mode</div><hr><div>About</div></div>`;
+const toast=`<div class="toast" role="img" aria-label="Notification"><div class="hd">${giz()}Admin Access</div><b>Approved: Label Printer Setup</b><div>Choose Run now in the request window. Nothing starts until you do.</div></div>`;
+$('ow').innerHTML=fig(form,'Request form: labels above fields, a helper line under Arguments, the tenant text as an information bar.')+fig(list,'My requests: a list with a status glyph, the state and the time on each row.')+fig(cat,'Approved tasks: list on the left, details and settings on the right. Run is not the default button.')+fig(tech,'Technician Mode: sky, the brand light for a connected technician.')+fig(confirm,'Confirmations: a themed dialog whose buttons say what they do. The safe one is the default.')+fig(unavail,'Unavailable: the same dialog style, with the sleeping gizmo.')+fig(menu,'Tray menu: the standard Windows 11 menu, unchanged except for dark mode (open question 3).')+fig(toast,'Notification: unchanged wording, with the gizmo as the app icon once the installer registers it.');
+$('tr').innerHTML=[['#2FD27A','#6B4EFF',0,'No access raised'],['#FFC83D','#6B4EFF',0,'Access running'],['#5CC8FF','#6B4EFF',0,'Technician Mode'],['#FF5A5A','#6B4EFF',0,'Needs attention'],['#8792AA','#8792AA',1,'Not available']].map(([c,b,s,l])=>`<div>${giz(c,b,!!s)}${l}</div>`).join('');
+
+const esc=s=>s;
+$('cr').innerHTML=[
+['All windows','One flat 3D-face gray, 12 px message font, bold-only hierarchy, square sunken edits and buttons. Nothing says Windows 11.','Layer and card surfaces, Segoe UI Variable at 14 px body, 20 and 28 px for state and time, rounded 4 px controls, 8 px cards, Mica title bar.'],
+['Status windows','Headline, countdown and details all compete; the state is a bold label, the time is a sentence, and the facts are a 160 px sunken box with a scroll bar.','A status card at the top: glyph, headline, one-line subject, large time left with a progress bar. Facts as a two-column list. The next-step note as an information bar.'],
+['Status windows','Run now, Cancel request and Close look the same, so the one safe next step is not visible.','Run now gets the accent fill; Cancel request sits left; Close stays the default (focus ring), so Enter still never starts anything.'],
+['Request form','Labels crowd their fields; the tenant text and errors are plain gray text at the bottom.','Labels above fields with 8 px space, helper text under Arguments, the tenant text as an information bar, errors as an error bar.'],
+['My requests','A single-line list box: name, state and time run together in one string.','Rows with a status glyph, name, state on a second line, and the time on the right. An empty state with a sentence.'],
+['Approved tasks','Category, list, description and settings are stacked; the window grows with every setting.','Two panes: list with category headings on the left, details and settings on the right.'],
+['Technician Mode','Same stacked layout as status, so it does not look different from a request.','Sky tone, technician name in the status card, palette below.'],
+['Message boxes','Yes/No questions with an information icon; the buttons do not say what they do. Always light.','Themed dialogs with a headline, plain text and verb buttons (Run now / Don\u2019t run), safe button default.'],
+['About','A long message box.','A themed dialog with the gizmo, version, and the native-route help under "More about the Windows prompt".'],
+['Tray icon','Always the same, so the user cannot see that rights are raised.','The crown color shows the state; the tooltip already says it in words.'],
+['Dark mode','Ignored: a light window in a dark desktop.','Follows the Windows app mode, including the title bar.']
+].map(r=>`<tr>${r.map(c=>`<td>${esc(c)}</td>`).join('')}</tr>`).join('');
+$('tk').innerHTML=[
+['Font','Segoe UI Variable Text / Display','Windows 10: Segoe UI. Sizes are scaled from the Windows message font, so the Text size setting still applies.'],
+['Type ramp','Caption 12/16 · Body 14/20 · Body strong 14/20 semibold · Subtitle 20/28 semibold · Title 28/36 semibold','Subtitle for the state headline, Title for time left.'],
+['Spacing','4 px grid: 4, 8, 12, 16, 24','16 px window padding, 8 px between cards, 12 px inside lists, 24 px in dialogs.'],
+['Radius','4 px controls · 8 px cards and windows','Windows 11 rounds the window itself; Windows 10 stays square.'],
+['Controls','32 px tall buttons and text boxes; buttons at least 96 px wide','Focus shown by the system focus rectangle or a 2 px ring.'],
+['Light','Layer #F3F3F3 · card #FFFFFF · stroke #E5E5E5 · text #1A1A1A / #5F5F5F','From the Windows 11 light theme.'],
+['Dark','Layer #202020 · card #2B2B2B · stroke #3A3A3A · text #FFFFFF / #C5C5C5','From the Windows 11 dark theme.'],
+['Accent','Windows accent color (GetSysColor / DWM color)','Only on the one action button and the selected row. See open question 1.'],
+['Icons','Segoe Fluent Icons; Segoe MDL2 Assets on Windows 10','Decorative only: every glyph sits next to words.'],
+['High contrast','System colors only','When SPI_GETHIGHCONTRAST is on, all custom drawing is off.']
+].map(r=>`<tr>${r.map(c=>`<td>${c}</td>`).join('')}</tr>`).join('');
+$('tn').innerHTML=[
+['Waiting','Gray','Clock','Checking, Waiting, Still with IT'],
+['Closed','Gray','Cancel','Declined, Withdrawn, Canceled, Expired, Approval expired, Joined an earlier request'],
+['Your move','Accent','Check mark','Needs confirmation, Approved, Getting ready, Continue in the Windows prompt, Start it again'],
+['Check this','Amber','Warning','Start not confirmed (the approval was used; the program may have run)'],
+['Running','Amber (raised rights)','Unlocked lock','Starting, Active, Ending'],
+['Ended','Green (back to standard)','Check mark','Ended, Ended with cleanup still running'],
+['Alert','Red','Error','End not confirmed, Could not be completed'],
+['Technician','Sky','Admin','Technician Mode, technician sign-in']
+].map(r=>`<tr>${r.map(c=>`<td>${c}</td>`).join('')}</tr>`).join('');
+$('op').innerHTML=[
+['(a) Win32, modernized','Medium. About 1,500 lines in jit-ui, no rewrite. Low risk: same controls, same message loop, same tests.','About +40 KB on a 1 MB exe. Nothing new to deploy or sign.','Same layout and colors; square corners; no Mica; dark title bar on 20H1 and later.','Recommended'],
+['(b) WinUI 3 / Windows App SDK','High: a rewrite of app.rs and wnd.rs (about 4,000 lines). Rust has no supported XAML tooling; WinUI 3 from Rust is community-only.','Windows App Runtime (tens of MB) installed by the agent, or bundled DLLs beside the exe, which breaks the System32-only DLL loading rule. About 60 to 100 MB of memory per session instead of a few MB.','Runs on 1809 and later without Mica.','No: cost and attack surface far above the gain'],
+['(c) XAML Islands','High. System XAML islands give Windows 10 styled controls; Windows 11 styles need WinUI, so the same runtime as (b).','As (b), plus island hosting code.','Works, looks like Windows 10.','No']
+].map(r=>`<tr>${r.map(c=>`<td>${c}</td>`).join('')}</tr>`).join('');
+$('ef').innerHTML=[
+'Theme module: light, dark and high contrast palettes, change notifications, fonts from the message font. Unit tested.',
+'DWM attributes: dark title bar, rounded corners, Mica title bar on Windows 11 22H2 and later (checked on this PC first), a matching caption color on 21H2.',
+'A small stack layout in wnd.rs that measures text, so larger text sizes grow the window instead of clipping. Unit tested.',
+'Painting: cards, text-box borders with a focus line, information bars, status card with glyph, time left and progress bar.',
+'Buttons through NM_CUSTOMDRAW (still standard push buttons), accent button, focus ring.',
+'Status window and Technician Mode in the new layout; tone and time-left parts in model.rs and text.rs. Unit tested.',
+'Request form, My requests (owner-drawn rows that keep their text), Approved tasks in two panes.',
+'Themed dialogs for confirmations, About and the unavailable message; tray icon by state.',
+'Before and after screenshots, Narrator and keyboard pass, README update.'
+].map(s=>`<li>${s}</li>`).join('');
+$('gr').innerHTML=[
+'Same broker calls, pipe protocol and jit-common types; no new network access, elevation, web content or scripting.',
+'Broker text is still plain text in controls that draw text; nothing becomes markup or rich text.',
+'Passive windows still open without focus, cascade by 28 px and close 2 minutes after their request ends.',
+'Enter never starts or ends anything; every start or end still asks first with the safe answer as default.',
+'Buttons stay BUTTON controls (MSAA role 43, Invoke); text stays in STATIC and read-only EDIT controls, focusable and readable by Narrator.'
+].map(s=>`<li>${s}</li>`).join('');
+$('oq').innerHTML=[
+'<b>Accent color:</b> the Windows accent color (recommended: it is a Windows utility and violet must not mean a status), or brand violet? Try the switch above the status states.',
+'<b>Tray icon colors:</b> may the crown change color by state (green, amber, sky, red, gray)? The brand kit gives the JIT crown amber as its product color.',
+'<b>Dark tray menu:</b> Windows has no documented way for a Win32 app to darken its popup menus. Keep the menu light in dark mode (recommended), or use the undocumented call that many apps use?',
+'<b>Mica:</b> is a Mica title bar over a solid content layer enough, or do you want full-window Mica, which means custom-drawing every control (about twice the work, and more accessibility risk)?',
+'<b>Confirmation wording:</b> verb buttons ("Run now" / "Don\u2019t run") instead of Yes/No. The README and the security notes say "Yes/No (default No)"; the meaning stays the same, only the labels change. OK?'
+].map(s=>`<li>${s}</li>`).join('');
+}
+</script>
+</body>
+</html>

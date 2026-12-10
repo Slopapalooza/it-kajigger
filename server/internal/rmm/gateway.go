@@ -1,0 +1,598 @@
+package rmm
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/go-chi/chi/v5"
+	"github.com/jackc/pgx/v5"
+
+	"kajigger/internal/app"
+	"kajigger/internal/auth"
+	"kajigger/internal/httpx"
+	"kajigger/internal/jit"
+	"kajigger/internal/psa"
+)
+
+const (
+	heartbeatDefault = 60 * time.Second
+	wsReadLimit      = 4 << 20
+)
+
+func agentErr(status int, code, msg string) *httpx.Error {
+	return &httpx.Error{Status: status, Code: code, Message: msg}
+}
+
+// POST /agent/v1/enroll
+func (m *module) enroll(w http.ResponseWriter, r *http.Request) error {
+	var in struct {
+		Token        string `json:"token"`
+		MachineID    string `json:"machine_id"`
+		Hostname     string `json:"hostname"`
+		OSFamily     string `json:"os_family"`
+		OSName       string `json:"os_name"`
+		OSVersion    string `json:"os_version"`
+		OSBuild      string `json:"os_build"`
+		Arch         string `json:"arch"`
+		AgentVersion string `json:"agent_version"`
+		RoleHint     string `json:"role_hint"`
+		IsVirtual    bool   `json:"is_virtual"`
+		Manufacturer string `json:"manufacturer"`
+		Model        string `json:"model"`
+		Serial       string `json:"serial"`
+		Domain       string `json:"domain"`
+	}
+	if err := httpx.Decode(r, &in); err != nil {
+		return err
+	}
+	in.MachineID, in.Hostname = strings.TrimSpace(in.MachineID), strings.TrimSpace(in.Hostname)
+	if in.Token == "" || in.MachineID == "" || in.Hostname == "" || len(in.MachineID) > 200 || len(in.Hostname) > 255 {
+		return httpx.BadRequest("token, machine_id, and hostname are required")
+	}
+	if in.OSFamily != "linux" && in.OSFamily != "macos" {
+		in.OSFamily = "windows"
+	}
+	ctx := r.Context()
+	var (
+		tokenID, clientID int64
+		tokenRole         string
+		tokenFolder       *int64
+		expires, revoked  *time.Time
+		maxUses           *int
+		uses              int
+		approvalMode      string
+	)
+	err := m.a.DB.QueryRow(ctx, `select t.id, t.client_id, t.device_role, t.folder_id, t.expires_at, t.revoked_at, t.max_uses, t.uses, c.device_approval
+		from enrollment_tokens t join clients c on c.id = t.client_id where t.token_hash = $1 and c.archived_at is null`,
+		auth.HashToken(in.Token)).Scan(&tokenID, &clientID, &tokenRole, &tokenFolder, &expires, &revoked, &maxUses, &uses, &approvalMode)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		return agentErr(http.StatusUnauthorized, "invalid_token", "enrollment token is not valid")
+	case err != nil:
+		return err
+	case revoked != nil:
+		return agentErr(http.StatusUnauthorized, "invalid_token", "enrollment token has been revoked")
+	case expires != nil && expires.Before(time.Now()):
+		return agentErr(http.StatusForbidden, "token_expired", "enrollment token has expired")
+	case maxUses != nil && uses >= *maxUses:
+		return agentErr(http.StatusForbidden, "token_exhausted", "enrollment token has no uses left")
+	}
+	errExhausted := agentErr(http.StatusForbidden, "token_exhausted", "enrollment token has no uses left")
+	role := tokenRole
+	if role == "auto" {
+		role = "workstation"
+		if in.RoleHint == "server" {
+			role = "server"
+		}
+	}
+	approval := "approved"
+	if approvalMode == "manual" {
+		approval = "pending"
+	}
+	// A new device goes into the token's folder, else the deepest folder that takes its class, else the client root.
+	folderID := deref64(tokenFolder)
+	if folderID == 0 {
+		if folderID, err = m.placeFolder(ctx, clientID, deviceClass(in.OSFamily, role)); err != nil {
+			return err
+		}
+	}
+	var deviceID int64
+	var inserted bool
+	var key string
+	err = pgx.BeginFunc(ctx, m.a.DB, func(tx pgx.Tx) error {
+		// A re-enrolling machine keeps its id, role, policy, and approval; only the key and facts change.
+		if err := tx.QueryRow(ctx, `insert into devices(client_id, machine_id, agent_key_hash, hostname, role, os_family, os_name, os_version,
+				os_build, arch, agent_version, is_virtual, manufacturer, model, serial, domain, approval, folder_id)
+			values($1,$2,'',$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
+			on conflict (client_id, machine_id) do update set hostname = excluded.hostname, os_name = excluded.os_name,
+				os_version = excluded.os_version, os_build = excluded.os_build, arch = excluded.arch,
+				agent_version = excluded.agent_version, updated_at = now()
+			returning id, (xmax = 0)`,
+			clientID, in.MachineID, in.Hostname, role, in.OSFamily, nz(in.OSName), nz(in.OSVersion), nz(in.OSBuild), nz(in.Arch),
+			nz(in.AgentVersion), in.IsVirtual, nz(in.Manufacturer), nz(in.Model), nz(in.Serial), nz(in.Domain), approval, folderID,
+		).Scan(&deviceID, &inserted); err != nil {
+			return err
+		}
+		secret, _ := auth.NewToken("")
+		key = fmt.Sprintf("kjd_%d_%s", deviceID, secret)
+		if _, err := tx.Exec(ctx, `update devices set agent_key_hash = $1 where id = $2`, auth.HashToken(key), deviceID); err != nil {
+			return err
+		}
+		// Count the use only while one is left: two installs racing for the last use of a token must not both enroll.
+		tag, err := tx.Exec(ctx, `update enrollment_tokens set uses = uses + 1
+			where id = $1 and revoked_at is null and (max_uses is null or uses < max_uses)`, tokenID)
+		if err == nil && tag.RowsAffected() == 0 {
+			return errExhausted
+		}
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	if err := m.a.DB.QueryRow(ctx, `select approval from devices where id = $1`, deviceID).Scan(&approval); err != nil {
+		return err
+	}
+	msg := "Agent enrolled: " + in.Hostname
+	if !inserted {
+		msg = "Agent re-enrolled: " + in.Hostname
+	}
+	m.a.LogActivity(ctx, app.Activity{ClientID: clientID, DeviceID: deviceID, Kind: "device.enrolled", Severity: "success", Message: msg})
+	if old := m.hub.get(deviceID); old != nil {
+		old.close() // the old key is no longer valid
+	}
+	go m.syncNetBox(deviceID)
+	answer := map[string]any{"device_id": deviceID, "device_key": key, "approval": approval, "server_time": time.Now().UTC()}
+	if s := m.signingForEnrollment(ctx); s != nil {
+		answer["signing"] = s // the agent pins the signed publisher list from here (section 10)
+	}
+	httpx.OK(w, answer)
+	return nil
+}
+
+func nz(s string) *string {
+	if s = strings.TrimSpace(s); s == "" {
+		return nil
+	}
+	// Cut by bytes at a character boundary: half a multi-byte character is invalid UTF-8, which PostgreSQL refuses.
+	s = truncate(s, 500)
+	return &s
+}
+
+// agentDevice is the authenticated device behind an agent request.
+type agentDevice struct {
+	ID, ClientID int64
+	Approval     string
+	Hostname     string
+	Isolation    bool
+	IsoReason    *string
+}
+
+// authDevice validates "Authorization: Bearer kjd_<id>_<secret>".
+func (m *module) authDevice(r *http.Request) (*agentDevice, error) {
+	key := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	parts := strings.SplitN(key, "_", 3)
+	if len(parts) != 3 || parts[0] != "kjd" {
+		return nil, agentErr(http.StatusUnauthorized, "unauthorized", "device key required")
+	}
+	id, err := strconv.ParseInt(parts[1], 10, 64)
+	if err != nil {
+		return nil, agentErr(http.StatusUnauthorized, "unauthorized", "device key required")
+	}
+	d := &agentDevice{ID: id}
+	err = m.a.DB.QueryRow(r.Context(), `select client_id, approval, hostname, isolation_desired, isolation_reason from devices
+		where id = $1 and agent_key_hash = $2`, id, auth.HashToken(key)).Scan(&d.ClientID, &d.Approval, &d.Hostname, &d.Isolation, &d.IsoReason)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, agentErr(http.StatusUnauthorized, "unknown_device", "this device is not enrolled")
+	}
+	if err != nil {
+		return nil, err
+	}
+	if d.Approval == "rejected" {
+		return nil, agentErr(http.StatusForbidden, "rejected", "this device was rejected")
+	}
+	return d, nil
+}
+
+// GET /agent/v1/ws
+func (m *module) agentSocket(w http.ResponseWriter, r *http.Request) {
+	dev, err := m.authDevice(r)
+	if err != nil {
+		httpx.Fail(w, r, err)
+		return
+	}
+	ws, err := websocket.Accept(w, r, nil)
+	if err != nil {
+		return
+	}
+	defer ws.CloseNow()
+	ws.SetReadLimit(wsReadLimit)
+
+	// The request context ends when the handler returns; the session uses its own.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// First frame must be hello.
+	hctx, hcancel := context.WithTimeout(ctx, 30*time.Second)
+	_, raw, err := ws.Read(hctx)
+	hcancel()
+	if err != nil {
+		return
+	}
+	var hello struct {
+		Type            string   `json:"type"`
+		AgentVersion    string   `json:"agent_version"`
+		Hostname        string   `json:"hostname"`
+		PolicyVersion   int      `json:"policy_version"`
+		IsolationActual bool     `json:"isolation_actual"`
+		SafeMode        bool     `json:"safe_mode"`
+		Capabilities    []string `json:"capabilities"`
+		ServerURL       string   `json:"server_url"` // agent 0.1.26 and later
+	}
+	if json.Unmarshal(raw, &hello) != nil || hello.Type != "hello" {
+		ws.Close(websocket.StatusPolicyViolation, "expected hello")
+		return
+	}
+	hello.AgentVersion = truncate(hello.AgentVersion, 64)
+	c := &agentConn{deviceID: dev.ID, clientID: dev.ClientID, approved: dev.Approval == "approved", safeMode: hello.SafeMode, version: hello.AgentVersion,
+		caps: map[string]bool{}, send: make(chan []byte, 256), done: make(chan struct{}), connected: time.Now(),
+		serverURL: agentServerURL(hello.ServerURL)}
+	for _, name := range hello.Capabilities[:min(len(hello.Capabilities), 64)] {
+		c.caps[name] = true
+	}
+	c.policyVer.Store(int64(hello.PolicyVersion))
+	m.hub.add(c)
+	_, _ = m.a.DB.Exec(ctx, `update devices set online = true, last_seen_at = now(), agent_version = coalesce(nullif($2,''), agent_version),
+		isolation_actual = $3, agent_server_url = $4 where id = $1`, dev.ID, hello.AgentVersion, hello.IsolationActual, c.serverURL)
+	slog.Info("agent connected", "device", dev.ID, "host", dev.Hostname, "version", hello.AgentVersion)
+
+	welcome := map[string]any{"type": "welcome", "server_time": time.Now().UTC(), "device_id": dev.ID, "approval": dev.Approval,
+		"policy_version": hello.PolicyVersion, "isolation_desired": dev.Isolation, "isolation_reason": dev.IsoReason}
+	// Which publishers the agent accepts signed builds from (docs/agent-protocol.md section 10). Later
+	// changes reach a connected agent as a "signing" message with the same content.
+	if body, ver, ok := m.signingFor(ctx, c); ok {
+		welcome["signing"] = body
+		c.signingVer.Store(ver)
+	}
+	c.push(welcome)
+	if c.approved {
+		m.pushPolicy(ctx, c)
+		if dev.Isolation != hello.IsolationActual {
+			c.push(map[string]any{"type": "state", "isolation_desired": dev.Isolation, "isolation_reason": dev.IsoReason})
+		}
+		// The version it reports settles any update in progress (jobs wait while one is), then jobs go
+		// out, then see whether another update is due.
+		m.noteAgentVersion(ctx, dev.ID, hello.AgentVersion)
+		m.requeueLost(ctx, dev.ID)
+		m.dispatch(ctx, dev.ID)
+		m.considerUpdate(ctx, c)
+		m.ghostResume(ctx, c)
+		m.pushSNMPRelay(ctx, c)
+		m.offerAddress(c)
+		if c.caps["jit"] {
+			jit.AgentConnected(dev.ID)
+		}
+	}
+	m.resolveAlert(ctx, dev.ID, "offline", "Device is back online")
+	m.recomputeHealth(ctx, dev.ID)
+
+	// Writer.
+	go func() {
+		ping := time.NewTicker(30 * time.Second)
+		defer ping.Stop()
+		for {
+			var frame []byte
+			select {
+			case <-c.done:
+				ws.Close(websocket.StatusNormalClosure, "")
+				cancel()
+				return
+			case frame = <-c.send:
+			case <-ping.C:
+				frame = []byte(`{"type":"ping"}`)
+			}
+			wctx, wcancel := context.WithTimeout(ctx, 20*time.Second)
+			err := ws.Write(wctx, websocket.MessageText, frame)
+			wcancel()
+			if err != nil {
+				c.close()
+				cancel()
+				return
+			}
+		}
+	}()
+
+	// Reader.
+	for {
+		rctx, rcancel := context.WithTimeout(ctx, 3*heartbeatDefault+30*time.Second)
+		_, raw, err := ws.Read(rctx)
+		rcancel()
+		if err != nil {
+			break
+		}
+		jit.AgentFrame(c.deviceID) // the JIT in-use alert counts the time the agent was demonstrably connected
+		m.handleFrame(ctx, c, raw)
+	}
+	c.close()
+	if m.hub.remove(c) {
+		// Use a fresh context: ctx is being canceled.
+		bg, bcancel := context.WithTimeout(context.Background(), 10*time.Second)
+		_, _ = m.a.DB.Exec(bg, `update devices set online = false where id = $1`, dev.ID)
+		m.ghostOffline(bg, dev.ID)
+		m.recomputeHealth(bg, dev.ID)
+		bcancel()
+		slog.Info("agent disconnected", "device", dev.ID, "host", dev.Hostname)
+	}
+}
+
+// handleFrame routes one agent frame. A bad frame is logged and skipped; it never ends the session.
+func (m *module) handleFrame(ctx context.Context, c *agentConn, raw []byte) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			slog.Error("agent frame handler panicked", "device", c.deviceID, "panic", rec)
+		}
+	}()
+	var head struct {
+		Type    string `json:"type"`
+		Section string `json:"section"`
+	}
+	if json.Unmarshal(raw, &head) != nil {
+		return
+	}
+	// While approval is pending an agent sends only heartbeats and system inventory (docs/agent-protocol.md
+	// section 2.2); anything else from it is dropped, so an unapproved machine cannot raise alerts, log events,
+	// or fill in software, patches, and threats.
+	if !c.approved && head.Type != "heartbeat" && (head.Type != "inventory" || head.Section != "system") {
+		return
+	}
+	var err error
+	switch head.Type {
+	case "heartbeat":
+		err = m.onHeartbeat(ctx, c, raw)
+	case "inventory":
+		err = m.onInventory(ctx, c, raw)
+	case "job_update":
+		err = m.onJobUpdate(ctx, c, raw)
+	case "event":
+		err = m.onEvent(ctx, c, raw)
+	case "remote_state":
+		if c.approved {
+			err = m.onRemoteState(ctx, c, raw)
+		}
+	case "ghost_state":
+		if c.approved {
+			err = m.onGhostState(ctx, c, raw)
+		}
+	case "ghost_result":
+		if c.approved {
+			err = m.onGhostResult(ctx, c, raw)
+		}
+	case "ghost_term_out":
+		if c.approved {
+			err = m.onGhostTermOut(ctx, c, raw)
+		}
+	case "snmp_trap":
+		if c.approved {
+			err = m.onSNMPTrap(ctx, c, raw)
+		}
+	case "snmp_relay_state":
+		if c.approved {
+			err = m.onSNMPRelayState(ctx, c, raw)
+		}
+	case "bitlocker_escrow":
+		if c.approved {
+			err = m.onBitLockerEscrow(ctx, c, raw)
+		}
+	case "software_icons":
+		if c.approved {
+			err = m.onSoftwareIcons(ctx, c, raw)
+		}
+	case "desktop_preview":
+		if c.approved {
+			err = m.onDesktopPreview(ctx, c, raw)
+		}
+	case "jit_up":
+		// JIT admin envelopes, relayed unchanged from the broker (docs/jit-admin.md section 4.3). The jit package
+		// verifies each with the broker's own key; the agent is only the courier.
+		if c.approved {
+			jit.HandleUp(ctx, c.deviceID, c.clientID, raw)
+		}
+	case "pong", "hello":
+	}
+	if err != nil {
+		slog.Warn("agent frame failed", "device", c.deviceID, "type", head.Type, "err", err)
+	}
+}
+
+// pushPolicy sends the effective policy when the agent's version differs.
+func (m *module) pushPolicy(ctx context.Context, c *agentConn) {
+	ep, err := m.resolvePolicy(ctx, c.deviceID)
+	if err != nil {
+		slog.Warn("resolve policy", "device", c.deviceID, "err", err)
+		return
+	}
+	if int64(ep.AgentVer) == c.policyVer.Load() {
+		return
+	}
+	if c.push(map[string]any{"type": "policy", "version": ep.AgentVer, "config": ep.AgentCfg}) {
+		c.policyVer.Store(int64(ep.AgentVer))
+		_, _ = m.a.DB.Exec(ctx, `update devices set policy_version_applied = $2 where id = $1`, c.deviceID, ep.AgentVer)
+	}
+}
+
+// refreshPolicies re-evaluates every connected agent's policy after a policy or assignment change.
+func (m *module) refreshPolicies() {
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		for _, c := range m.hub.all() {
+			if c.approved {
+				m.pushPolicy(ctx, c)
+			}
+			// The policy decides whether the device trusts the instance's signing certificate.
+			m.pushSigning(ctx, c)
+		}
+		// Update settings (automatic, pinned version, window) may have changed too.
+		m.offerUpdatesToAll()
+		// Previews of devices whose policy no longer takes them are deleted now.
+		m.sweepPreviews(ctx)
+		// Open Ghost Shell workspaces keep only what their device's policy still allows.
+		m.reconcileGhost(ctx, 0)
+	}()
+}
+
+// POST /agent/v1/tickets: help request from the tray (multipart, optional screenshot).
+func (m *module) agentTicket(w http.ResponseWriter, r *http.Request) error {
+	dev, err := m.authDevice(r)
+	if err != nil {
+		return err
+	}
+	if dev.Approval != "approved" {
+		return agentErr(http.StatusForbidden, "pending", "device is awaiting approval")
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 12<<20)
+	if err := r.ParseMultipartForm(2 << 20); err != nil {
+		return httpx.BadRequest("invalid form or request too large (10 MiB limit)")
+	}
+	defer r.MultipartForm.RemoveAll()
+	// truncate keeps whole characters: a subject cut inside a multi-byte character would make the insert fail.
+	clip := func(s string, n int) string { return truncate(strings.TrimSpace(s), n) }
+	subject := clip(r.FormValue("subject"), 300)
+	if subject == "" {
+		return httpx.BadRequest("subject is required")
+	}
+	userName, email, phone := clip(r.FormValue("user_name"), 200), clip(r.FormValue("user_email"), 200), clip(r.FormValue("phone"), 60)
+	details := clip(r.FormValue("description"), 20000)
+	details += "\n\n---\nSubmitted from the IT-Kajigger tray on **" + dev.Hostname + "**"
+	if userName != "" {
+		details += " by " + userName
+	}
+	if phone != "" {
+		details += " (phone " + phone + ")"
+	}
+	ctx := r.Context()
+	id, number, err := psa.CreateTicket(ctx, m.a, psa.TicketInput{ClientID: dev.ClientID, DeviceID: dev.ID, Subject: subject, Details: details,
+		Source: "agent", RequesterName: userName, RequesterEmail: email})
+	if err != nil {
+		return err
+	}
+	if f, hdr, err := r.FormFile("screenshot"); err == nil {
+		defer f.Close()
+		head := make([]byte, 512)
+		n, _ := io.ReadFull(f, head)
+		mime := http.DetectContentType(head[:n])
+		if mime == "image/png" || mime == "image/jpeg" {
+			ext := map[string]string{"image/png": ".png", "image/jpeg": ".jpg"}[mime]
+			_, ferr := psa.SaveFile(ctx, m.a, psa.FileInput{ClientID: dev.ClientID, EntityType: "ticket", EntityID: id,
+				Name: "screenshot" + ext, Mime: mime, Content: io.MultiReader(strings.NewReader(string(head[:n])), io.LimitReader(f, 10<<20))})
+			if ferr != nil {
+				slog.Warn("save ticket screenshot", "ticket", id, "err", ferr)
+			}
+		} else {
+			slog.Warn("ignored non-image screenshot", "ticket", id, "name", hdr.Filename, "mime", mime)
+		}
+	}
+	m.a.LogActivity(ctx, app.Activity{ClientID: dev.ClientID, DeviceID: dev.ID, Kind: "ticket.created",
+		Message: fmt.Sprintf("Help request #%d submitted from the tray: %s", number, subject), Data: map[string]any{"ticket_id": id}})
+	httpx.OK(w, map[string]any{"ticket_id": id, "number": number})
+	return nil
+}
+
+// GET /agent/v1/download/{component}
+func (m *module) agentDownload(w http.ResponseWriter, r *http.Request) error {
+	component := chi.URLParam(r, "component")
+	if !releaseComponents[component] {
+		return httpx.NotFound("agent build")
+	}
+	osName, arch := r.URL.Query().Get("os"), r.URL.Query().Get("arch")
+	if osName == "" {
+		osName = "windows"
+	}
+	if arch == "" {
+		arch = "x86_64"
+	}
+	// Updates name the version they want; installs take the newest build.
+	want := r.URL.Query().Get("version")
+	if want != "" && !versionRe.MatchString(want) {
+		return httpx.BadRequest("invalid version")
+	}
+	var version, key, sum string
+	var signed bool
+	// A build whose rollout halted itself is not handed to new installs; it can still be asked for by version.
+	err := m.a.DB.QueryRow(r.Context(), `select a.version, a.storage_key, a.sha256, coalesce(a.signature->>'signed' = 'true', false) from agent_releases a
+		where a.component = $1 and a.os = $2 and a.arch = $3 and a.active and ($4 = '' or a.version = $4)
+			and ($4 <> '' or not exists (select 1 from agent_rollouts r where r.version = a.version and r.os = a.os and r.arch = a.arch and r.state = 'halted'))
+		order by a.created_at desc limit 1`, component, osName, arch, want).Scan(&version, &key, &sum, &signed)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return httpx.NotFound("agent build")
+	}
+	if err != nil {
+		return err
+	}
+	f, err := os.Open(filepath.Join(m.a.Cfg.DataDir, "agents", filepath.Base(key)))
+	if err != nil {
+		return httpx.NotFound("agent build file")
+	}
+	defer f.Close()
+	name := releaseFileName(component, osName)
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Disposition", `attachment; filename="`+name+`"`)
+	w.Header().Set("X-Kajigger-Version", version)
+	w.Header().Set("X-Kajigger-SHA256", sum)
+	if signed {
+		// The file carries an Authenticode signature the agent checks against its publisher list.
+		w.Header().Set("X-Kajigger-Signed", "1")
+	}
+	st, _ := f.Stat()
+	http.ServeContent(w, r, name, st.ModTime(), f)
+	return nil
+}
+
+const installScript = `# ITKJ Endpoint Agent installer. Run in an elevated PowerShell:
+#   & ([scriptblock]::Create((irm '{{SERVER}}/agent/v1/install.ps1'))) -Token '<enrollment token>'
+# Against an http:// server the agent refuses to install unless -AllowHttp is added: anyone on the network path
+# could then read and change what the agent receives.
+param([Parameter(Mandatory = $true)][string]$Token, [switch]$AllowHttp)
+$ErrorActionPreference = 'Stop'
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+$server = '{{SERVER}}'
+$dir = Join-Path $env:TEMP ('itkj-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $dir | Out-Null
+try {
+    foreach ($component in 'agent', 'tray') {
+        $out = Join-Path $dir "itkj-$component.exe"
+        try {
+            $resp = Invoke-WebRequest -UseBasicParsing -Uri "$server/agent/v1/download/$($component)?os=windows&arch=x86_64" -OutFile $out -PassThru
+        } catch {
+            if ($component -eq 'tray') { Write-Warning 'Tray helper is not published on this server; continuing without it.'; continue }
+            throw
+        }
+        $expected = [string]$resp.Headers['X-Kajigger-SHA256']
+        $actual = (Get-FileHash -Algorithm SHA256 -Path $out).Hash.ToLower()
+        if ($expected -and ($expected.ToLower() -ne $actual)) { throw "Checksum mismatch for the $component download." }
+    }
+    $installArgs = @('install', '--server', $server, '--token', $Token)
+    if ($AllowHttp) { $installArgs += '--allow-http' }
+    & (Join-Path $dir 'itkj-agent.exe') @installArgs
+    if ($LASTEXITCODE -ne 0) { throw "Agent install failed with exit code $LASTEXITCODE." }
+    Write-Host 'ITKJ Endpoint Agent installed.'
+} finally {
+    Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
+}
+`
+
+// GET /agent/v1/install.ps1
+func (m *module) installPS1(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	_, _ = w.Write([]byte(strings.ReplaceAll(installScript, "{{SERVER}}", m.a.PublicURL())))
+}

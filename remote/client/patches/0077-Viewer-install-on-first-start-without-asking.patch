@@ -1,0 +1,357 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 08:38:18 -0500
+Subject: [PATCH 77/80] Viewer: install on first start without asking
+
+The viewer's setup file (the one IT-Kajigger serves) opened the main
+window with an Install card, and the install page behind it asked for
+shortcuts and an agreement before installing. The viewer exists to open
+IT-Kajigger's links, and only an installed viewer can (the installer
+registers the link scheme), so there is nothing to ask.
+
+Started without a link from anywhere but its install folder, the viewer
+now installs itself (Start menu entry only, no remote printer) and opens
+the installed viewer through the desktop shell, as the signed-in user.
+Windows still asks for an administrator's approval; when the technician
+declines, a message says the viewer was not installed. When the same
+version or a newer one is installed already (by the version label in
+its uninstall entry, compared as a semantic version), the setup only
+opens the installed viewer, so starting an earlier download again never
+downgrades it. An older installed viewer, or one whose version cannot
+be read, is replaced. `--noinstall` still runs the viewer without
+installing it, and `--silent-install` is unchanged. The host is not
+affected.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/core_main.rs        |  21 ++++++-
+ src/itkj.rs             | 121 +++++++++++++++++++++++++++++++++++++
+ src/platform/windows.rs | 130 +++++++++++++++++++++++++++++++---------
+ 3 files changed, 242 insertions(+), 30 deletions(-)
+
+diff --git a/src/core_main.rs b/src/core_main.rs
+index 23ed42020..3732be80e 100644
+--- a/src/core_main.rs
++++ b/src/core_main.rs
+@@ -162,7 +162,9 @@ pub fn core_main() -> Option<CoreMainAction> {
+         args.push("--install".to_owned());
+         flutter_args.push("--install".to_string());
+     }
+-    if args.contains(&"--noinstall".to_string()) {
++    // ITKJ Remote: `--noinstall` still runs the viewer without installing it (see below).
++    let _no_install = args.contains(&"--noinstall".to_string());
++    if _no_install {
+         args.clear();
+     }
+     // The portable wrapper injects `--install` when its name ends with `install.exe`,
+@@ -210,6 +212,23 @@ pub fn core_main() -> Option<CoreMainAction> {
+     }
+     hbb_common::init_log(false, &log_name);
+ 
++    // ITKJ Remote: the viewer started without a link from anywhere but its install folder is
++    // its setup (the file IT-Kajigger serves, unpacked and started by the packer, or the
++    // install page upstream opens for a setup file named "...install.exe"). It installs
++    // without asking, or opens the installed viewer when this version or a newer one is
++    // installed already; see `itkj::viewer_setup_action`.
++    #[cfg(windows)]
++    if crate::itkj::is_viewer()
++        && !_no_install
++        && !_is_elevate
++        && !_is_run_as_system
++        && (args.is_empty() || args == ["--install"])
++        && !crate::platform::is_cur_exe_the_installed()
++    {
++        crate::platform::windows::run_viewer_setup();
++        return None;
++    }
++
+     // linux uni (url) go here.
+     #[cfg(all(target_os = "linux", feature = "flutter"))]
+     if args.len() > 0 && args[0].starts_with(&crate::get_uri_prefix()) {
+diff --git a/src/itkj.rs b/src/itkj.rs
+index 945f865e1..015de9901 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -168,6 +168,92 @@ pub fn host_opens_window(args: &[String]) -> bool {
+     args.first().is_some_and(|arg| arg == "--cm") || args.iter().any(|arg| arg == "--install")
+ }
+ 
++/// What the viewer does when it starts without a link and is not the installed copy: the setup
++/// file a technician downloads from IT-Kajigger, which unpacks the program and starts it.
++#[derive(Debug, PartialEq, Eq)]
++pub enum ViewerSetup {
++    /// Install this build without asking (over an older one, if any), then open the installed
++    /// viewer.
++    Install,
++    /// This version or a newer one is installed already: open it instead.
++    OpenInstalled,
++}
++
++/// Whether the viewer's setup installs, from whether a viewer is installed, the version of the
++/// installed one (its uninstall entry's `DisplayVersion`, which the installer sets to
++/// `version()`), and this build's `version()`. Upstream shows an install page that asks first;
++/// the viewer exists to open IT-Kajigger's links, which only an installed viewer can (the
++/// installer registers the link scheme), so there is nothing to ask. A setup file of the
++/// installed version or an older one, such as an earlier download started again from the
++/// Downloads folder, opens the installed viewer and never downgrades it. An installed version
++/// that cannot be read as one is replaced. (Not the build date: it is fixed when a build tree
++/// first compiles, so successive releases from one tree share it.)
++pub fn viewer_setup_action(installed: bool, installed_version: &str, own_version: &str) -> ViewerSetup {
++    match installed
++        .then(|| compare_versions(installed_version, own_version))
++        .flatten()
++    {
++        Some(std::cmp::Ordering::Equal | std::cmp::Ordering::Greater) => ViewerSetup::OpenInstalled,
++        _ => ViewerSetup::Install,
++    }
++}
++
++/// Compares two version labels by semantic version precedence: `1.5.3-itkj.7` < `1.5.3-itkj.8`
++/// < `1.5.3-itkj.10` < `1.5.3`. Build metadata after `+` is ignored. None when either is not a
++/// version: the part before the first `-` must be numbers separated by dots.
++fn compare_versions(a: &str, b: &str) -> Option<std::cmp::Ordering> {
++    use std::cmp::Ordering;
++    fn parse(label: &str) -> Option<(Vec<u64>, Vec<&str>)> {
++        let label = label.trim().split('+').next().unwrap_or_default();
++        let (core, pre) = match label.split_once('-') {
++            Some((core, pre)) => (core, pre.split('.').collect::<Vec<_>>()),
++            None => (label, Vec::new()),
++        };
++        let core = core
++            .split('.')
++            .map(|n| {
++                (!n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
++                    .then(|| n.parse::<u64>().ok())
++                    .flatten()
++            })
++            .collect::<Option<Vec<_>>>()?;
++        (!pre.iter().any(|p| p.is_empty())).then_some((core, pre))
++    }
++    let (core_a, pre_a) = parse(a)?;
++    let (core_b, pre_b) = parse(b)?;
++    let len = core_a.len().max(core_b.len());
++    let at = |v: &[u64], i: usize| v.get(i).copied().unwrap_or(0);
++    let core = (0..len)
++        .map(|i| at(&core_a, i).cmp(&at(&core_b, i)))
++        .find(|o| o.is_ne())
++        .unwrap_or(Ordering::Equal);
++    if core.is_ne() {
++        return Some(core);
++    }
++    // A release ranks above any prerelease of it.
++    match (pre_a.is_empty(), pre_b.is_empty()) {
++        (true, true) => return Some(Ordering::Equal),
++        (true, false) => return Some(Ordering::Greater),
++        (false, true) => return Some(Ordering::Less),
++        (false, false) => {}
++    }
++    for (x, y) in pre_a.iter().zip(pre_b.iter()) {
++        let order = match (x.parse::<u64>(), y.parse::<u64>()) {
++            (Ok(x), Ok(y)) => x.cmp(&y),
++            (Ok(_), Err(_)) => Ordering::Less,
++            (Err(_), Ok(_)) => Ordering::Greater,
++            (Err(_), Err(_)) => x.cmp(y),
++        };
++        if order.is_ne() {
++            return Some(order);
++        }
++    }
++    Some(pre_a.len().cmp(&pre_b.len()))
++}
++
++/// Shown when the technician declines the administrator prompt of the viewer's setup.
++pub const SETUP_NOT_APPROVED: &str = "ITKJ Remote Viewer was not installed, because installing it needs an administrator's approval.\n\nStart the setup again to install it.";
++
+ /// Whether a heartbeat reply from the API server may change this installation's settings
+ /// (upstream's "strategy", which its paid server uses to push options). Never: the RMM agent is
+ /// the only one that configures the module, and IT-Kajigger sends no strategy. Taking one would
+@@ -1799,6 +1885,41 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn the_viewer_setup_installs_unless_this_version_or_a_newer_one_is_installed() {
++        let own = "1.5.3-itkj.8";
++        assert_eq!(viewer_setup_action(false, "", own), ViewerSetup::Install);
++        // An uninstall entry left behind without the program is not an installed viewer.
++        assert_eq!(viewer_setup_action(false, own, own), ViewerSetup::Install);
++        for older in ["1.5.3-itkj.7", "1.5.3-itkj.5.3", "1.5.2", "1.4.9-itkj.9"] {
++            assert_eq!(viewer_setup_action(true, older, own), ViewerSetup::Install, "{older}");
++        }
++        // Not readable as a version: replaced.
++        for unreadable in ["", "itkj.8", "1.5.x-itkj.9", "1.5.3-", "1.5.3-itkj..9"] {
++            assert_eq!(viewer_setup_action(true, unreadable, own), ViewerSetup::Install, "{unreadable}");
++        }
++        assert_eq!(viewer_setup_action(true, own, own), ViewerSetup::OpenInstalled);
++        for newer in ["1.5.3-itkj.9", "1.5.3-itkj.10", "1.5.3-itkj.8.1", "1.5.3", "1.5.4-itkj.1", "1.6"] {
++            assert_eq!(viewer_setup_action(true, newer, own), ViewerSetup::OpenInstalled, "{newer}");
++        }
++    }
++
++    #[test]
++    fn version_labels_compare_by_semantic_version_precedence() {
++        use std::cmp::Ordering::*;
++        assert_eq!(compare_versions("1.5.3-itkj.7", "1.5.3-itkj.10"), Some(Less));
++        assert_eq!(compare_versions("1.5.3-itkj.5", "1.5.3-itkj.5.1"), Some(Less));
++        assert_eq!(compare_versions("1.5.3-itkj.7", "1.5.3"), Some(Less));
++        assert_eq!(compare_versions("1.5.3-itkj.7", "1.5.3-itkj-viewerdev.1"), Some(Less));
++        assert_eq!(compare_versions("1.5.3-alpha.1", "1.5.3-1"), Some(Greater));
++        assert_eq!(compare_versions("1.5.3-itkj.7+b2", "1.5.3-itkj.7+b1"), Some(Equal));
++        assert_eq!(compare_versions("1.5", "1.5.0"), Some(Equal));
++        assert_eq!(compare_versions("1.10.0", "1.9.9"), Some(Greater));
++        assert_eq!(compare_versions(" 1.5.3-itkj.7 ", "1.5.3-itkj.7"), Some(Equal));
++        assert_eq!(compare_versions("", "1.5.3"), None);
++        assert_eq!(compare_versions("1.5.3", "v1.5.3"), None);
++    }
++
+     #[test]
+     fn the_connection_window_sends_the_technician_file_transfer_replies_only() {
+         use base::message_proto::{FileAction, FileResponse, Message, MessageBox};
+diff --git a/src/platform/windows.rs b/src/platform/windows.rs
+index 26341f11f..e868b962d 100644
+--- a/src/platform/windows.rs
++++ b/src/platform/windows.rs
+@@ -4173,35 +4173,7 @@ fn run_after_run_cmds(silent: bool) {
+     }
+     if !silent {
+         log::debug!("Spawn new window");
+-        // ITKJ Remote: the installer runs elevated, and a program it starts directly is
+-        // elevated too. An elevated viewer window cannot be handed a link by a browser
+-        // (Windows blocks the message from a process that is not elevated), so every
+-        // session started from IT-Kajigger would do nothing until that window is closed.
+-        // Started through the desktop shell, the viewer runs as the signed-in user without
+-        // elevation. Every program here comes from the Windows folders: `cmd` by its full
+-        // path (a bare name is looked up next to this program first, which is the unpacked
+-        // setup folder), and `timeout` and `explorer.exe` from a command interpreter that
+-        // starts in System32 with only the Windows folders on its path (it looks in its
+-        // current folder first, which would otherwise be wherever the setup was started,
+-        // often Downloads).
+-        match installer_shell::get_system_executable(installer_shell::CMD_RELATIVE_PATH) {
+-            Ok(cmd) => {
+-                let system_dir = cmd.parent().map(Path::to_path_buf).unwrap_or_default();
+-                let windows_dir = system_dir.parent().map(Path::to_path_buf).unwrap_or_default();
+-                match std::env::join_paths([&system_dir, &windows_dir]) {
+-                    Ok(path) => {
+-                        allow_err!(std::process::Command::new(&cmd)
+-                            .args(&["/d", "/c", "timeout", "/t", "2", "&", "explorer.exe", &format!("{exe}")])
+-                            .current_dir(&system_dir)
+-                            .env("PATH", path)
+-                            .creation_flags(winapi::um::winbase::CREATE_NO_WINDOW)
+-                            .spawn());
+-                    }
+-                    Err(err) => log::error!("Failed to start the viewer after install: {err}"),
+-                }
+-            }
+-            Err(err) => log::error!("Failed to start the viewer after install: {err}"),
+-        }
++        start_viewer_through_shell(&exe, true);
+     }
+     if Config::get_option("stop-service") != "Y" && !crate::itkj::is_tray_hidden() {
+         allow_err!(std::process::Command::new(&exe).arg("--tray").spawn());
+@@ -4209,6 +4181,106 @@ fn run_after_run_cmds(silent: bool) {
+     std::thread::sleep(std::time::Duration::from_millis(300));
+ }
+ 
++/// ITKJ Remote: starts the installed viewer `exe` through the desktop shell, after a two-second
++/// pause when `after_install` (for the install script to finish).
++///
++/// The installer runs elevated, and a program it starts directly is elevated too. An elevated
++/// viewer window cannot be handed a link by a browser (Windows blocks the message from a
++/// process that is not elevated), so every session started from IT-Kajigger would do nothing
++/// until that window is closed. Started through the desktop shell, the viewer runs as the
++/// signed-in user without elevation, also when the setup itself was started elevated. Every
++/// program here comes from the Windows folders: `cmd` by its full path (a bare name is looked
++/// up next to this program first, which is the unpacked setup folder), and `timeout` and
++/// `explorer.exe` from a command interpreter that starts in System32 with only the Windows
++/// folders on its path (it looks in its current folder first, which would otherwise be
++/// wherever the setup was started, often Downloads).
++fn start_viewer_through_shell(exe: &str, after_install: bool) {
++    let cmd = match installer_shell::get_system_executable(installer_shell::CMD_RELATIVE_PATH) {
++        Ok(cmd) => cmd,
++        Err(err) => {
++            log::error!("Failed to start the viewer: {err}");
++            return;
++        }
++    };
++    let system_dir = cmd.parent().map(Path::to_path_buf).unwrap_or_default();
++    let windows_dir = system_dir.parent().map(Path::to_path_buf).unwrap_or_default();
++    let path = match std::env::join_paths([&system_dir, &windows_dir]) {
++        Ok(path) => path,
++        Err(err) => {
++            log::error!("Failed to start the viewer: {err}");
++            return;
++        }
++    };
++    let mut args = vec!["/d", "/c"];
++    if after_install {
++        args.extend(["timeout", "/t", "2", "&"]);
++    }
++    args.extend(["explorer.exe", exe]);
++    allow_err!(std::process::Command::new(&cmd)
++        .args(&args)
++        .current_dir(&system_dir)
++        .env("PATH", path)
++        .creation_flags(winapi::um::winbase::CREATE_NO_WINDOW)
++        .spawn());
++}
++
++/// ITKJ Remote: the viewer's setup, started without a link (see `itkj::viewer_setup_action`).
++/// Installs this build without asking and opens the installed viewer, or, when this version or a
++/// newer one is installed already, only opens that one. The install creates the Start menu
++/// entry and no remote printer (the viewer is never the controlled side), and still asks
++/// Windows for an administrator's approval: it writes under Program Files and registers the
++/// link scheme for every user of the computer.
++pub fn run_viewer_setup() {
++    let installed = is_installed();
++    let installed_version = if installed {
++        get_reg("DisplayVersion")
++    } else {
++        String::new()
++    };
++    let own_version = crate::itkj::version();
++    match crate::itkj::viewer_setup_action(installed, &installed_version, own_version) {
++        crate::itkj::ViewerSetup::OpenInstalled => {
++            log::info!("{installed_version} is installed, this is {own_version}; opening the installed viewer");
++            let (_, _, _, exe) = get_install_info();
++            start_viewer_through_shell(&exe, false);
++        }
++        crate::itkj::ViewerSetup::Install => {
++            log::info!("Installing the viewer {own_version} (installed: {installed_version:?})");
++            let options = get_silent_install_options(Some(false));
++            if let Err(err) = install_me(options, String::new(), false, false) {
++                log::error!("Installation failed: {err:#}");
++                let declined = err
++                    .downcast_ref::<::windows::core::Error>()
++                    .is_some_and(|err| {
++                        err.code() == ::windows::Win32::Foundation::ERROR_CANCELLED.to_hresult()
++                    });
++                if declined {
++                    setup_notice(crate::itkj::SETUP_NOT_APPROVED);
++                } else {
++                    setup_notice(&format!(
++                        "ITKJ Remote Viewer could not be installed:\n\n{err:#}"
++                    ));
++                }
++            }
++        }
++    }
++}
++
++/// A message box of the viewer's setup. Not `message_box`, which copies most texts to the
++/// clipboard.
++fn setup_notice(text: &str) {
++    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
++    let (text, caption) = (wide(text), wide(&crate::itkj::display_name()));
++    unsafe {
++        MessageBoxW(
++            std::ptr::null_mut(),
++            text.as_ptr(),
++            caption.as_ptr(),
++            MB_OK | MB_ICONWARNING | MB_SETFOREGROUND,
++        )
++    };
++}
++
+ #[inline]
+ pub fn try_remove_temp_update_files() {
+     let temp_dir = std::env::temp_dir();

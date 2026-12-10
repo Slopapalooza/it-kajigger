@@ -1,0 +1,237 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 10:49:50 -0500
+Subject: [PATCH] Deny every permission outside the policy unless the token
+ grants it
+
+A session token named three permissions (clipboard, file transfer,
+audio) and left every other one unset, so the device used its own
+setting, and an unset setting there means "on". Every session could
+therefore open a TCP tunnel to any address the device can reach and use
+the device's terminal.
+
+- `perm` now knows every permission the module has: keyboard, clipboard,
+  file_transfer, audio, terminal, tunnel, camera, remote_printer,
+  restart, recording, block_input, privacy_mode, remote_modify.
+- Keyboard, clipboard, file transfer, and audio are still left to the
+  device when the token does not name them. Every other permission is
+  disabled unless the token enables it, also for a token without `perm`
+  and for one from an IT-Kajigger server that does not list it yet.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/itkj.rs | 144 ++++++++++++++++++++++++++++++++++++++++------------
+ 1 file changed, 112 insertions(+), 32 deletions(-)
+
+diff --git a/src/itkj.rs b/src/itkj.rs
+index fd8e2ec..584b63a 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -5,8 +5,12 @@
+ //! `base64url(payload) "." base64url(signature)` without padding, where the payload is the JSON
+ //! `{"v":1,"sid":"<session id>","id":"<target ID, digits>","exp":<unix seconds>,"perm":{...},"name":"..."}`
+ //! and the signature is Ed25519 over the ASCII bytes of the first part. `perm` is optional:
+-//! `{"clipboard": bool, "file_transfer": bool, "audio": bool}`, any subset. `name` is optional:
+-//! the technician's display name, which the target device shows to its user.
++//! `{"keyboard": bool, "clipboard": bool, "file_transfer": bool, "audio": bool, "terminal": bool,
++//! "tunnel": bool, "camera": bool, "remote_printer": bool, "restart": bool, "recording": bool,
++//! "block_input": bool, "privacy_mode": bool, "remote_modify": bool}`, any subset.
++//! Of these, only the first four are left to the device when the token does not name them;
++//! the others are then disabled (see `Perm::bitmap`). `name` is optional: the technician's
++//! display name, which the target device shows to its user.
+ //!
+ //! A token is not single-use: a client repeats its request, and follows a punch hole request
+ //! with a relay request, all with the same token. What limits it is its short life and the one
+@@ -126,27 +130,57 @@ struct Payload {
+     name: Option<String>,
+ }
+ 
+-#[derive(Debug, Deserialize)]
++#[derive(Debug, Default, Deserialize)]
+ struct Perm {
++    keyboard: Option<bool>,
+     clipboard: Option<bool>,
+     file_transfer: Option<bool>,
+     audio: Option<bool>,
++    terminal: Option<bool>,
++    tunnel: Option<bool>,
++    camera: Option<bool>,
++    remote_printer: Option<bool>,
++    restart: Option<bool>,
++    recording: Option<bool>,
++    block_input: Option<bool>,
++    privacy_mode: Option<bool>,
++    remote_modify: Option<bool>,
+ }
+ 
+ impl Perm {
+     /// The `ControlPermissions.permissions` bitmap: two bits per permission at bit
+     /// `index * 2`, 1 = disable, 2 = enable, 0 = not set (the device's own setting applies).
++    ///
++    /// Keyboard, clipboard, file transfer, and audio are left unset when the token does not
++    /// mention them. Every other permission is disabled unless the token enables it, so a
++    /// token without `perm`, or one from an IT-Kajigger server that does not list a
++    /// permission, still cannot open a tunnel through the device or reach its terminal.
+     fn bitmap(&self) -> u64 {
+-        [
++        let as_given = [
++            (Permission::keyboard, self.keyboard),
+             (Permission::clipboard, self.clipboard),
+             (Permission::file, self.file_transfer),
+             (Permission::audio, self.audio),
++        ];
++        let off_unless_given = [
++            (Permission::terminal, self.terminal),
++            (Permission::tunnel, self.tunnel),
++            (Permission::camera, self.camera),
++            (Permission::remote_printer, self.remote_printer),
++            (Permission::restart, self.restart),
++            (Permission::recording, self.recording),
++            (Permission::block_input, self.block_input),
++            (Permission::privacy_mode, self.privacy_mode),
++            (Permission::remote_modify, self.remote_modify),
+         ]
+-        .into_iter()
+-        .fold(0, |bits, (permission, allowed)| match allowed {
+-            Some(allowed) => bits | (if allowed { 2 } else { 1 }) << (permission.value() * 2),
+-            None => bits,
+-        })
++        .map(|(permission, allowed)| (permission, Some(allowed.unwrap_or(false))));
++        as_given
++            .into_iter()
++            .chain(off_unless_given)
++            .fold(0, |bits, (permission, allowed)| match allowed {
++                Some(allowed) => bits | (if allowed { 2 } else { 1 }) << (permission.value() * 2),
++                None => bits,
++            })
+     }
+ }
+ 
+@@ -269,7 +303,7 @@ pub fn verify_token(
+             sid: payload.sid,
+             id: granted,
+             exp: payload.exp,
+-            permissions: payload.perm.map(|p| p.bitmap()).unwrap_or(0),
++            permissions: payload.perm.unwrap_or_default().bitmap(),
+             name: payload.name.as_deref().map(clean_name).unwrap_or_default(),
+         }),
+         _ => Err(Refusal::WrongId),
+@@ -663,6 +697,24 @@ mod tests {
+         sign_token(&token_payload("5b0c7c0e-session", id, exp, None), sk)
+     }
+ 
++    /// The bitmap of a token that grants none of the permissions outside the policy: "disable"
++    /// (1) at bit `index * 2` for remote printer 1, camera 5, terminal 6, tunnel 7, restart 8,
++    /// recording 9, block input 10, remote modify 11, and privacy mode 12.
++    const OFF_UNLESS_GIVEN: u64 = 1 << 2
++        | 1 << 10
++        | 1 << 12
++        | 1 << 14
++        | 1 << 16
++        | 1 << 18
++        | 1 << 20
++        | 1 << 22
++        | 1 << 24;
++
++    /// The two bits of one permission: 0 = not set, 1 = disable, 2 = enable.
++    fn bits(permissions: u64, permission: Permission) -> u64 {
++        (permissions >> (permission.value() * 2)) & 0b11
++    }
++
+     #[test]
+     fn valid_token_is_accepted() {
+         let (pk, sk) = sign::gen_keypair();
+@@ -670,9 +722,13 @@ mod tests {
+         assert_eq!(session.sid, "5b0c7c0e-session");
+         assert_eq!(session.id, ID);
+         assert_eq!(session.exp, NOW + 120);
+-        // No perm in the token: nothing is imposed on the device.
+-        assert_eq!(session.permissions, 0);
+-        assert!(session.control_permissions().is_none());
++        // No perm in the token: the four policy permissions are left to the device, and
++        // everything else is disabled.
++        assert_eq!(session.permissions, OFF_UNLESS_GIVEN);
++        assert_eq!(
++            session.control_permissions().unwrap().permissions,
++            OFF_UNLESS_GIVEN
++        );
+         assert_eq!(
+             session.controlled_context().unwrap().conn_audit_ref,
+             "5b0c7c0e-session"
+@@ -1022,33 +1078,57 @@ mod tests {
+             let payload = token_payload("s-1", ID, NOW + 120, Some(perm));
+             verify_token(&sign_token(&payload, &sk), ID, &pk, NOW).unwrap()
+         };
+-        // Two bits per permission at bit index * 2 (clipboard 2, file 3, audio 4):
+-        // 1 = disable, 2 = enable.
+-        let all_off = session_with(
+-            serde_json::json!({ "clipboard": false, "file_transfer": false, "audio": false }),
+-        );
+-        assert_eq!(all_off.permissions, 0b01_01_01_00_00);
+-        let all_on = session_with(
+-            serde_json::json!({ "clipboard": true, "file_transfer": true, "audio": true }),
+-        );
+-        assert_eq!(all_on.permissions, 0b10_10_10_00_00);
++        // Two bits per permission at bit index * 2 (keyboard 0, clipboard 2, file 3, audio 4):
++        // 1 = disable, 2 = enable. Whatever the token says about these four, the rest are
++        // disabled.
++        let all_off = session_with(serde_json::json!({
++            "keyboard": false, "clipboard": false, "file_transfer": false, "audio": false
++        }));
++        assert_eq!(all_off.permissions, 0b01_01_01_00_01 | OFF_UNLESS_GIVEN);
++        let all_on = session_with(serde_json::json!({
++            "keyboard": true, "clipboard": true, "file_transfer": true, "audio": true
++        }));
++        assert_eq!(all_on.permissions, 0b10_10_10_00_10 | OFF_UNLESS_GIVEN);
+         let mixed = session_with(serde_json::json!({ "clipboard": true, "audio": false }));
+-        assert_eq!(mixed.permissions, 0b01_00_10_00_00);
++        assert_eq!(mixed.permissions, 0b01_00_10_00_00 | OFF_UNLESS_GIVEN);
+         assert_eq!(mixed.control_permissions().unwrap().permissions, mixed.permissions);
+-        // Absent keys, an empty object, null, and keys we do not know leave everything unset.
++        assert_eq!(
++            session_with(serde_json::json!({ "file_transfer": false })).permissions,
++            1 << 6 | OFF_UNLESS_GIVEN
++        );
++        // Absent keys, an empty object, null, and keys we do not know leave the four policy
++        // permissions unset and disable the rest.
+         for perm in [
+             serde_json::json!({}),
+             serde_json::Value::Null,
+-            serde_json::json!({ "keyboard": false, "restart": true }),
++            serde_json::json!({ "screen_saver": true }),
+         ] {
+             let session = session_with(perm);
+-            assert_eq!(session.permissions, 0);
+-            assert!(session.control_permissions().is_none());
++            assert_eq!(session.permissions, OFF_UNLESS_GIVEN);
++            for permission in [
++                Permission::keyboard,
++                Permission::clipboard,
++                Permission::file,
++                Permission::audio,
++            ] {
++                assert_eq!(bits(session.permissions, permission), 0, "{permission:?}");
++            }
++            for permission in [Permission::terminal, Permission::tunnel, Permission::camera] {
++                assert_eq!(bits(session.permissions, permission), 1, "{permission:?}");
++            }
+         }
+-        assert_eq!(
+-            session_with(serde_json::json!({ "file_transfer": false })).permissions,
+-            1 << 6
+-        );
++        // What the IT-Kajigger server sends for a session: every permission spelled out.
++        let spelled_out = session_with(serde_json::json!({
++            "keyboard": true, "clipboard": true, "file_transfer": false, "audio": true,
++            "terminal": false, "tunnel": false, "camera": false, "remote_printer": false,
++            "restart": false, "recording": false, "block_input": false, "privacy_mode": false,
++            "remote_modify": false
++        }));
++        assert_eq!(spelled_out.permissions, 0b10_01_10_00_10 | OFF_UNLESS_GIVEN);
++        // A token can still grant one of the others (nothing issues such a token yet).
++        let tunnel = session_with(serde_json::json!({ "tunnel": true }));
++        assert_eq!(bits(tunnel.permissions, Permission::tunnel), 2);
++        assert_eq!(bits(tunnel.permissions, Permission::terminal), 1);
+     }
+ 
+     #[test]

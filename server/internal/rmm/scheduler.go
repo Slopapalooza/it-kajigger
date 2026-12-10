@@ -1,0 +1,275 @@
+package rmm
+
+import (
+	"context"
+	"encoding/json"
+	"log/slog"
+	"time"
+
+	"kajigger/internal/retention"
+)
+
+// runWorkers drives everything time-based: offline detection, schedules, job expiry, and pruning.
+func (m *module) runWorkers(ctx context.Context) {
+	// Nothing is connected right after a restart.
+	if _, err := m.a.DB.Exec(ctx, `update devices set online = false where online`); err != nil {
+		slog.Warn("reset online flags", "err", err)
+	}
+	if err := m.seedDefaults(ctx); err != nil {
+		slog.Warn("seed RMM defaults", "err", err)
+	}
+	tick := time.NewTicker(30 * time.Second)
+	defer tick.Stop()
+	n := 0
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+		if m.a.Maint.Active() { // maintenance mode: no background work
+			continue
+		}
+		n++
+		m.safely("housekeeping", func() { m.housekeeping(ctx) })
+		m.safely("offline check", func() { m.checkOffline(ctx) })
+		m.safely("remote sessions", func() { m.sweepRemoteSessions(ctx) })
+		m.safely("ghost shell", func() { m.sweepGhost(ctx) })
+		if n%2 == 0 {
+			m.safely("schedules", func() { m.runSchedules(ctx) })
+			m.safely("agent updates", func() { m.sweepUpdates(ctx) })
+			m.safely("backups", func() { m.backupTick(ctx) })
+		}
+		if n%4 == 0 {
+			// Catches a signing change made through another server that shares this database.
+			m.safely("signing", m.refreshSigning)
+		}
+		if n%120 == 0 {
+			m.safely("prune", func() { m.prune(ctx) })
+		}
+	}
+}
+
+func (m *module) safely(what string, fn func()) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			slog.Error("worker panicked", "worker", what, "panic", rec)
+		}
+	}()
+	fn()
+}
+
+func (m *module) housekeeping(ctx context.Context) {
+	// Devices marked online that no longer have a session (the agent vanished without a clean close).
+	ids := []int64{}
+	for _, c := range m.hub.all() {
+		ids = append(ids, c.deviceID)
+	}
+	rows, err := m.a.DB.Query(ctx, `update devices set online = false where online and not (id = any($1)) returning id`, ids)
+	if err == nil {
+		var stale []int64
+		for rows.Next() {
+			var id int64
+			if rows.Scan(&id) == nil {
+				stale = append(stale, id)
+			}
+		}
+		rows.Close()
+		for _, id := range stale {
+			m.recomputeHealth(ctx, id)
+		}
+	}
+	_, _ = m.a.DB.Exec(ctx, `update jobs set status = 'expired', finished_at = now(), error = 'the device did not come online before the job expired'
+		where status = 'queued' and expires_at < now()`)
+	_, _ = m.a.DB.Exec(ctx, `update jobs set status = 'timeout', finished_at = now(), error = 'no result was received from the agent'
+		where status in ('sent','running') and coalesce(started_at, sent_at) < now() - make_interval(secs => timeout_seconds + 900)`)
+	// Maintenance windows that ended.
+	_, _ = m.a.DB.Exec(ctx, `update devices set maintenance_until = null, maintenance_reason = null where maintenance_until < now()`)
+}
+
+func (m *module) prune(ctx context.Context) {
+	// Metrics, activity, jobs, alerts, backup results, email logs, and the audit log, as configured.
+	retention.Purge(ctx, m.a)
+	_, _ = m.a.DB.Exec(ctx, `delete from sessions where expires_at < now()`)
+	m.pruneSoftwareIcons(ctx)
+	m.sweepPreviews(ctx)
+}
+
+type scheduledTask struct {
+	ID        int64
+	Name      string
+	ScriptID  int64
+	RunAs     string
+	Schedule  Schedule
+	Variables map[string]string
+	Targets   struct {
+		All       bool    `json:"all"`
+		ClientIDs []int64 `json:"client_ids"`
+		DeviceIDs []int64 `json:"device_ids"`
+	}
+}
+
+func (t *scheduledTask) matches(deviceID, clientID int64) bool {
+	if t.Targets.All {
+		return true
+	}
+	for _, id := range t.Targets.DeviceIDs {
+		if id == deviceID {
+			return true
+		}
+	}
+	for _, id := range t.Targets.ClientIDs {
+		if id == clientID {
+			return true
+		}
+	}
+	return false
+}
+
+// runSchedules creates the jobs that are due on each connected device. Offline devices are skipped; when
+// they reconnect, runs missed within the last day are made up (see Schedule.Due).
+func (m *module) runSchedules(ctx context.Context) {
+	var tasks []scheduledTask
+	rows, err := m.a.DB.Query(ctx, `select id, name, script_id, run_as, schedule, variables, targets from scheduled_tasks where enabled`)
+	if err == nil {
+		for rows.Next() {
+			var t scheduledTask
+			var sched, vars, targets []byte
+			if rows.Scan(&t.ID, &t.Name, &t.ScriptID, &t.RunAs, &sched, &vars, &targets) == nil {
+				_ = json.Unmarshal(sched, &t.Schedule)
+				_ = json.Unmarshal(vars, &t.Variables)
+				_ = json.Unmarshal(targets, &t.Targets)
+				tasks = append(tasks, t)
+			}
+		}
+		rows.Close()
+	}
+	type dev struct {
+		id, clientID int64
+		tz           *string
+		offset       *int
+	}
+	var devices []dev
+	// The offset comes from the agent: a value that is not a whole number of minutes is ignored rather than
+	// failing the query (and with it every schedule on every device).
+	rows, err = m.a.DB.Query(ctx, `select id, client_id, timezone,
+			case when inventory -> 'system' ->> 'utc_offset_minutes' ~ '^-?[0-9]{1,4}$' then (inventory -> 'system' ->> 'utc_offset_minutes')::int end
+		from devices where online and approval = 'approved' and (maintenance_until is null or maintenance_until < now())`)
+	if err != nil {
+		slog.Warn("schedules: list devices", "err", err)
+		return
+	}
+	for rows.Next() {
+		var d dev
+		if rows.Scan(&d.id, &d.clientID, &d.tz, &d.offset) == nil {
+			devices = append(devices, d)
+		}
+	}
+	rows.Close()
+
+	now := time.Now()
+	for _, d := range devices {
+		if ctx.Err() != nil || !m.hub.online(d.id) {
+			continue
+		}
+		ep, err := m.cachedPolicy(ctx, d.id)
+		if err != nil {
+			continue
+		}
+		loc := deviceLocation(d.tz)
+		if loc == time.UTC && d.offset != nil && *d.offset != 0 {
+			loc = time.FixedZone("device", *d.offset*60)
+		}
+		state := map[string]time.Time{}
+		srows, err := m.a.DB.Query(ctx, `select item_key, last_run_at from schedule_state where device_id = $1`, d.id)
+		if err != nil {
+			continue
+		}
+		for srows.Next() {
+			var k string
+			var t time.Time
+			if srows.Scan(&k, &t) == nil {
+				state[k] = t
+			}
+		}
+		srows.Close()
+		// claim records the run before queuing. It succeeds only while the stored last run is still the one read
+		// above, so a second tick (or a second server on the same database) cannot queue the same occurrence again.
+		claim := func(key string) bool {
+			var prev *time.Time
+			if t, ok := state[key]; ok {
+				prev = &t
+			}
+			tag, err := m.a.DB.Exec(ctx, `insert into schedule_state(device_id, item_key, last_run_at) values($1,$2,now())
+				on conflict (device_id, item_key) do update set last_run_at = now()
+				where schedule_state.last_run_at is not distinct from $3`, d.id, key, prev)
+			return err == nil && tag.RowsAffected() > 0
+		}
+		runScript := func(key string, scriptID int64, name, runAs string, vars map[string]string, source string) {
+			s, err := m.loadScript(ctx, scriptID)
+			if err != nil {
+				return
+			}
+			spec, err := m.scriptJob(s, d.id, vars, runAs, false)
+			if err != nil {
+				return
+			}
+			spec.Source, spec.SourceRef, spec.ExpiresIn = source, key, 24*time.Hour
+			if name != "" {
+				spec.Name = name
+			}
+			_, _ = m.createJob(ctx, spec)
+		}
+
+		for _, s := range ep.Cfg.Scripts {
+			key := "script:" + s.ID
+			if s.Disabled || s.ScriptID <= 0 || !s.Schedule.Due(now, state[key], loc) || !claim(key) {
+				continue
+			}
+			runScript(key, s.ScriptID, s.Name, s.RunAs, s.Variables, "policy")
+		}
+		// Script conditions run their check script on an interval; the result raises or resolves the alert.
+		for _, c := range ep.Cfg.Conditions {
+			if c.Disabled || c.ID == "" || c.Type != "script" {
+				continue
+			}
+			key, every := "cond:"+c.ID, int(c.num("every_minutes", 60))
+			if every < 5 {
+				every = 5
+			}
+			if c.num("script_id", 0) <= 0 || !(Schedule{Type: "interval", EveryMinutes: every}).Due(now, state[key], loc) || !claim(key) {
+				continue
+			}
+			runScript(key, int64(c.num("script_id", 0)), "Check: "+c.Name, c.str("run_as", ""), nil, "condition")
+		}
+		for i := range tasks {
+			t := &tasks[i]
+			key := "task:" + itoa64(t.ID)
+			if !t.matches(d.id, d.clientID) || !t.Schedule.Due(now, state[key], loc) || !claim(key) {
+				continue
+			}
+			runScript(key, t.ScriptID, t.Name, t.RunAs, t.Variables, "schedule")
+		}
+		if p := ep.Cfg.Patching; p.Enabled {
+			scan := p.ScanSchedule
+			if scan.Type == "" {
+				scan = Schedule{Type: "interval", EveryMinutes: 24 * 60}
+			}
+			if scan.Due(now, state["patch_scan"], loc) && claim("patch_scan") {
+				_, _ = m.createJob(ctx, jobSpec{DeviceID: d.id, Kind: "patch_scan", Name: "Scan for updates", Source: "policy",
+					SourceRef: "patch_scan", Timeout: 3600, ExpiresIn: 12 * time.Hour})
+			}
+			if p.InstallSchedule.Type != "" && p.InstallSchedule.Due(now, state["patch_install"], loc) && claim("patch_install") {
+				_, _ = m.installApproved(ctx, d.id, ep, "policy", 0, true, false, []int64{})
+			}
+		}
+		if tp := ep.Cfg.ThirdParty; tp.Enabled && tp.Schedule.Type != "" && tp.Schedule.Due(now, state["software_upgrade"], loc) && claim("software_upgrade") {
+			_, _ = m.installApproved(ctx, d.id, ep, "policy", 0, false, true, []int64{})
+		}
+	}
+}
+
+func itoa64(n int64) string {
+	b, _ := json.Marshal(n)
+	return string(b)
+}

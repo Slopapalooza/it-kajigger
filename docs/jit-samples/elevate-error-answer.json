@@ -1,0 +1,5 @@
+{
+  "id": 1,
+  "ok": false,
+  "error": { "code": "consumer_unverified", "message": "This prompt cannot request access.", "correlation_id": "1f2e3d4c-5b6a-4978-8695-a4b3c2d1e0f9" }
+}

@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 23:21:48 -0500
+Subject: [PATCH 60/76] Viewer: send the clipboard to the device only when the
+ session allows it
+
+Patch 0047 made the viewer refuse the device's clipboard when the
+session token denies the clipboard (or file transfer, for files). The
+other direction still went by what the device said: it reports whether
+its clipboard is enabled, and the viewer then sends every text the
+technician copies to it, for the whole session and also while its tab
+is in the background. A compromised device in a session whose policy
+turns the clipboard off only had to say it was on.
+
+Whether the viewer syncs its text clipboard, and its file clipboard,
+with a device now also needs the session token to allow it
+(`perm.clipboard`, `perm.file_transfer`), as it does for what the
+viewer takes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/ui_session_interface.rs | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/src/ui_session_interface.rs b/src/ui_session_interface.rs
+index d9146f2d4..778412145 100644
+--- a/src/ui_session_interface.rs
++++ b/src/ui_session_interface.rs
+@@ -189,6 +189,9 @@ impl SessionPermissionConfig {
+             && *self.server_keyboard_enabled.read().unwrap()
+             && !self.lc.read().unwrap().disable_clipboard.v
+             && !self.lc.read().unwrap().view_only.v
++            // ITKJ Remote: the device says whether it takes the clipboard, the session token
++            // whether it may.
++            && crate::itkj::viewer_accepts_from_device(&self.lc.read().unwrap().id, "clipboard")
+     }
+ 
+     #[cfg(feature = "unix-file-copy-paste")]
+@@ -198,6 +201,7 @@ impl SessionPermissionConfig {
+             && *self.server_file_transfer_enabled.read().unwrap()
+             && lc.enable_file_copy_paste.v
+             && !lc.view_only.v
++            && crate::itkj::viewer_accepts_from_device(&lc.id, "file_transfer")
+     }
+ }
+ 
+@@ -428,6 +432,9 @@ impl<T: InvokeUiSession> Session<T> {
+             && *self.server_keyboard_enabled.read().unwrap()
+             && !self.lc.read().unwrap().disable_clipboard.v
+             && !self.lc.read().unwrap().view_only.v
++            // ITKJ Remote: the device says whether it takes the clipboard, the session token
++            // whether it may.
++            && crate::itkj::viewer_accepts_from_device(&self.lc.read().unwrap().id, "clipboard")
+     }
+ 
+     #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
+@@ -437,6 +444,7 @@ impl<T: InvokeUiSession> Session<T> {
+             && *self.server_file_transfer_enabled.read().unwrap()
+             && lc.enable_file_copy_paste.v
+             && !lc.view_only.v
++            && crate::itkj::viewer_accepts_from_device(&lc.id, "file_transfer")
+     }
+ 
+     #[cfg(feature = "flutter")]

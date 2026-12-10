@@ -1,0 +1,66 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 21:31:22 -0500
+Subject: [PATCH 30/54] Never send reports through the rendezvous server's TCP
+ proxy
+
+When an HTTP request to the API server fails or answers 5xx, upstream
+retries it through the rendezvous server's TCP proxy (a feature of its
+paid server). That link is encrypted only when the server completes a
+key exchange signed with the server key; when it does not, upstream
+sends the request in the clear and trusts the answer.
+
+So someone on the network path who blocks the HTTPS request and answers
+on the rendezvous port gets each report as written: the device's report
+address with its credential, every chat message of the session, and
+the connection reports. They also answer the heartbeat, which decides
+which connections the device closes.
+
+API requests now never take that path. The open-source rendezvous
+server has no such proxy, so nothing that works today stops working: a
+failed report is retried over HTTP as before.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/common.rs |  5 +++++
+ src/itkj.rs   | 11 +++++++++++
+ 2 files changed, 16 insertions(+)
+
+diff --git a/src/common.rs b/src/common.rs
+index 14f22fb97..f8ba1c04d 100644
+--- a/src/common.rs
++++ b/src/common.rs
+@@ -1438,6 +1438,11 @@ fn should_use_tcp_proxy_for_api_url(url: &str, api_url: &str) -> bool {
+ 
+ #[inline]
+ fn is_tcp_proxy_api_target(url: &str) -> bool {
++    // ITKJ Remote: API requests never go through the rendezvous server's TCP proxy (see
++    // `itkj::api_over_rendezvous_link`).
++    if !crate::itkj::api_over_rendezvous_link() {
++        return false;
++    }
+     should_use_tcp_proxy_for_api_url(url, &ui_get_api_server())
+ }
+ 
+diff --git a/src/itkj.rs b/src/itkj.rs
+index a4b452f5e..0cdb53b2b 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -160,6 +160,17 @@ pub fn accepts_server_strategy() -> bool {
+     false
+ }
+ 
++/// Whether reports to the API server may fall back to the rendezvous server's TCP proxy when the
++/// HTTP request fails. Never: that link is encrypted only when the server completes a key
++/// exchange, and upstream sends the request in the clear when it does not. A report carries the
++/// device's report credential in its address and chat text in its body, and the reply to a
++/// heartbeat decides which connections are closed; none of that may go to whoever answers on the
++/// rendezvous port. The open-source rendezvous server has no such proxy anyway.
++#[inline]
++pub fn api_over_rendezvous_link() -> bool {
++    false
++}
++
+ /// What a connection may use only when its IT-Kajigger session token allows it. The token
+ /// already denies each of these per connection; on the device they default to off as well, so
+ /// that a connection whose token says nothing about one never falls back to upstream's "on".

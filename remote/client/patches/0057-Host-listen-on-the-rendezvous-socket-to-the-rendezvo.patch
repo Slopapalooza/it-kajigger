@@ -1,0 +1,119 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 23:11:29 -0500
+Subject: [PATCH 57/76] Host: listen on the rendezvous socket to the rendezvous
+ server only
+
+The module takes whatever arrives on its rendezvous UDP socket, from any
+address. Besides punch hole and relay requests, that includes the
+answers to its registration: a forged `RegisterPkResponse` saying
+`UUID_MISMATCH` makes it pick a new random ID, so the device drops out
+of IT-Kajigger until the agent notices, and one saying `request_pk`
+makes it register its key again. A program on the device needs nothing
+but the socket's port (shown by netstat); a host elsewhere only has to
+guess it.
+
+Datagrams that do not come from the rendezvous server's address (the
+one the module sends its registrations to) are now ignored, with a
+throttled log line. Windows lets no unprivileged program forge a source
+address, so this closes the channel to programs on the device; someone
+on the network path who can forge the server's address still reaches
+it, which the session token check of the previous commits answers for
+punch hole and relay requests. Through a SOCKS proxy the server is a
+name and the proxy decides, as before.
+
+This assumes the rendezvous server answers from the address the device
+sends to, as a single-address host or Docker's published ports do.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/itkj.rs                | 47 ++++++++++++++++++++++++++++++++++++++
+ src/rendezvous_mediator.rs | 10 ++++++++
+ 2 files changed, 57 insertions(+)
+
+diff --git a/src/itkj.rs b/src/itkj.rs
+index c10bab1da..231127ae7 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -1079,6 +1079,34 @@ pub fn add_relay_ticket(fields: &mut hbb_common::protobuf::SpecialFields, ticket
+     }
+ }
+ 
++/// Whether a datagram on the host's rendezvous socket came from the rendezvous server. Upstream
++/// takes whatever arrives there from anyone: punch hole and relay requests (see
++/// `accept_rendezvous_request`), but also registration answers, among them `UUID_MISMATCH`,
++/// on which the module picks a new random ID (and drops out of IT-Kajigger until the agent
++/// notices). Anything not from the server's address is ignored, so a program on the device or
++/// a host elsewhere cannot send them; only someone who can forge the server's source address
++/// on the way to the device still can. Through a SOCKS proxy (`server` is a name) the proxy
++/// decides, as before.
++pub fn is_from_rendezvous_server(
++    server: &hbb_common::TargetAddr<'_>,
++    from: &hbb_common::TargetAddr<'_>,
++) -> bool {
++    use hbb_common::TargetAddr;
++    use std::net::{IpAddr, SocketAddr};
++    fn canonical(addr: &SocketAddr) -> (IpAddr, u16) {
++        let ip = match addr.ip() {
++            IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
++            ip => ip,
++        };
++        (ip, addr.port())
++    }
++    match (server, from) {
++        (TargetAddr::Ip(server), TargetAddr::Ip(from)) => canonical(server) == canonical(from),
++        (TargetAddr::Ip(_), _) => false,
++        _ => true,
++    }
++}
++
+ /// Shown in the viewer when a technician or the server ends the session from IT-Kajigger. The
+ /// word "manually" matters: `client::check_if_retry` does not reconnect after a text with it.
+ pub const CLOSED_BY_SERVER: &str = "The session was ended manually from IT-Kajigger.";
+@@ -1455,6 +1483,25 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn the_rendezvous_socket_listens_to_the_rendezvous_server_only() {
++        use hbb_common::TargetAddr;
++        let ip = |s: &str| TargetAddr::Ip(s.parse().unwrap());
++        let server = ip("203.0.113.7:21116");
++        assert!(is_from_rendezvous_server(&server, &ip("203.0.113.7:21116")));
++        assert!(is_from_rendezvous_server(&server, &ip("[::ffff:203.0.113.7]:21116")));
++        for other in ["203.0.113.7:21117", "203.0.113.8:21116", "127.0.0.1:21116", "[::1]:21116"] {
++            assert!(!is_from_rendezvous_server(&server, &ip(other)), "{other}");
++        }
++        assert!(!is_from_rendezvous_server(&server, &TargetAddr::Domain("x".into(), 21116)));
++        let v6 = ip("[2001:db8::7]:21116");
++        assert!(is_from_rendezvous_server(&v6, &ip("[2001:db8::7]:21116")));
++        assert!(!is_from_rendezvous_server(&v6, &ip("[2001:db8::8]:21116")));
++        // Through a SOCKS proxy the server is a name, and the proxy decides.
++        let proxied = TargetAddr::Domain("rmm.example.com".into(), 21116);
++        assert!(is_from_rendezvous_server(&proxied, &ip("198.51.100.1:1080")));
++    }
++
+     #[test]
+     fn ending_a_session_from_the_server_is_not_retried() {
+         assert!(CLOSED_BY_SERVER.to_lowercase().contains("manually"));
+diff --git a/src/rendezvous_mediator.rs b/src/rendezvous_mediator.rs
+index 4ecf69945..24ecbbf26 100644
+--- a/src/rendezvous_mediator.rs
++++ b/src/rendezvous_mediator.rs
+@@ -464,6 +464,16 @@ impl RendezvousMediator {
+             select! {
+                 n = socket.next() => {
+                     match n {
++                        Some(Ok((bytes, from))) if !crate::itkj::is_from_rendezvous_server(&addr, &from) => {
++                            // ITKJ Remote: only the rendezvous server talks to this socket.
++                            hbb_common::throttled_log!(
++                                PUNCH_LOG_INTERVAL,
++                                warn,
++                                "Ignored {} bytes on the rendezvous socket from {:?}, which is not the rendezvous server",
++                                bytes.len(),
++                                from
++                            );
++                        },
+                         Some(Ok((bytes, _))) => {
+                             if let Ok(msg) = Message::parse_from_bytes(&bytes) {
+                                 rz.handle_resp(msg.union, Sink::Framed(&mut socket, &addr), &server, &mut update_latency).await?;

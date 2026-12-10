@@ -1,0 +1,100 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 21:50:20 -0500
+Subject: [PATCH 14/14] Drop direction-changing characters from the
+ technician's name
+
+The token's name is shown on the device's Accept prompt and connection
+window. hbbs removed control characters only, so a right-to-left
+override, an isolate, a direction mark, or a line or paragraph
+separator passed through: a name could make the prompt read as another
+technician's, or move the "(IT-Kajigger)" that the module puts after it.
+
+hbbs now drops the same characters IT-Kajigger's remoteTokenName drops
+since 2026-12-05 (U+061C, U+200E, U+200F, U+2028, U+2029,
+U+202A-202E, U+2066-2069), so a token from an older IT-Kajigger server
+is cleaned the same way. Ordinary right-to-left text is kept.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/itkj.rs | 44 ++++++++++++++++++++++++++++++++++++--------
+ 1 file changed, 36 insertions(+), 8 deletions(-)
+
+diff --git a/src/itkj.rs b/src/itkj.rs
+index 7a06fa6..729fc43 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -54,9 +54,9 @@ const KEY_RESPONSE_MAX: usize = 4096;
+ 
+ /// A token may be this many seconds past its `exp` and still be accepted.
+ pub const CLOCK_SKEW_SECS: i64 = 30;
+-/// Room for a fully spelled-out `perm` and a 64-character name made only of characters that the
+-/// IT-Kajigger server's JSON encoder writes as six-byte escapes (`<`, `>`, `&`, U+2028): about
+-/// 1,150 characters. The message bound keeps this cheap either way.
++/// Room for a fully spelled-out `perm` and a 64-character name made only of characters that a
++/// JSON encoder may write as six-byte escapes (IT-Kajigger servers before 2026-12-05 did so for
++/// `<`, `>`, and `&`): about 1,150 characters. The message bound keeps this cheap either way.
+ const MAX_TOKEN_LEN: usize = 2048;
+ const MAX_ID_LEN: usize = 32;
+ const MAX_NAME_CHARS: usize = 64;
+@@ -232,11 +232,26 @@ impl Session {
+     }
+ }
+ 
+-/// A name fit to show to the device's user: one line, no control characters, at most
+-/// `MAX_NAME_CHARS` characters.
++/// Characters a displayed name must not carry besides control characters: the line and
++/// paragraph separators, and the marks, embeddings, overrides, and isolates that change the
++/// direction of text. With them a name could make the device's Accept prompt read as another
++/// technician's, or move the "(IT-Kajigger)" the module puts after it. The same set as
++/// `remoteTokenName` in IT-Kajigger.
++fn is_hidden_or_reordering(c: char) -> bool {
++    c.is_control()
++        || matches!(
++            c,
++            '\u{2028}' | '\u{2029}' | '\u{061c}' | '\u{200e}' | '\u{200f}'
++                | '\u{202a}'..='\u{202e}'
++                | '\u{2066}'..='\u{2069}'
++        )
++}
++
++/// A name fit to show to the device's user: one line, no control or direction-changing
++/// characters, at most `MAX_NAME_CHARS` characters.
+ fn clean_name(name: &str) -> String {
+     name.chars()
+-        .filter(|c| !c.is_control())
++        .filter(|c| !is_hidden_or_reordering(*c))
+         .take(MAX_NAME_CHARS)
+         .collect::<String>()
+         .trim()
+@@ -963,8 +978,8 @@ mod tests {
+ 
+     #[test]
+     fn the_longest_token_the_server_issues_fits() {
+-        // What IT-Kajigger's signRemoteToken writes for a 64-character name of characters that
+-        // Go's json.Marshal writes as six-byte escapes: every permission spelled out, a UUID session.
++        // What an IT-Kajigger server from before 2026-12-05 wrote for a 64-character name of
++        // characters that Go's json.Marshal escapes: every permission spelled out, a UUID session.
+         let (pk, sk) = sign::gen_keypair();
+         let name = r"\u003c".repeat(MAX_NAME_CHARS);
+         let payload = format!(
+@@ -1285,6 +1300,19 @@ mod tests {
+         // One line of at most 64 characters, whatever the token says.
+         let session = session_named("s-1", serde_json::json!("  Dana\r\n\tSmith  ")).unwrap();
+         assert_eq!(session.name, "DanaSmith");
++        // Nothing that turns the text around or breaks the line: "Dana" followed by a
++        // right-to-left override would show the rest of the prompt reversed.
++        for reorder in [
++            '\u{202e}', '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}', '\u{2066}', '\u{2067}',
++            '\u{2068}', '\u{2069}', '\u{200e}', '\u{200f}', '\u{061c}', '\u{2028}', '\u{2029}',
++        ] {
++            let name = format!("Dana{reorder}Smith");
++            let session = session_named("s-1", serde_json::json!(name)).unwrap();
++            assert_eq!(session.name, "DanaSmith", "U+{:04X}", reorder as u32);
++        }
++        // Ordinary right-to-left text is kept.
++        let session = session_named("s-1", serde_json::json!("דנה סמית")).unwrap();
++        assert_eq!(session.name, "דנה סמית");
+         let long = session_named("s-1", serde_json::json!("é".repeat(200))).unwrap();
+         assert_eq!(long.name.chars().count(), 64);
+         // No name, an empty one, or null: the reference alone, as before.

@@ -1,0 +1,264 @@
+package access
+
+import (
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"testing"
+
+	"kajigger/internal/auth"
+)
+
+func user(perms []string, all bool, clients ...int64) *auth.User {
+	u := &auth.User{ID: 1, Perms: map[string]bool{}, AllClients: all, ClientIDs: clients}
+	for _, p := range perms {
+		u.Perms[p] = true
+	}
+	u.Role = auth.Level(u.Perms)
+	return u
+}
+
+func TestRouteTablePermissions(t *testing.T) {
+	cases := []struct {
+		method, path string
+		want         []string
+	}{
+		{"GET", "/tickets", []string{"tickets.view"}},
+		{"POST", "/tickets/12/replies", []string{"tickets.edit"}},
+		{"DELETE", "/tickets/12", []string{"tickets.delete"}},
+		{"DELETE", "/tickets/12/replies/4", []string{"tickets.edit"}},
+		{"GET", "/canned-replies", []string{"tickets.view"}},
+		{"POST", "/canned-replies", []string{"tickets.edit"}},
+		{"POST", "/canned-replies/3/render", []string{"tickets.edit"}},
+		{"DELETE", "/canned-replies/3", []string{"tickets.edit"}},
+		{"POST", "/credentials/3/reveal", []string{"credentials.reveal"}},
+		{"GET", "/credentials/3/otp", []string{"credentials.reveal"}},
+		{"GET", "/credentials", []string{"credentials.view"}},
+		{"POST", "/rmm/devices/5/run", []string{"devices.run"}},
+		{"POST", "/rmm/devices/5/isolate", []string{"devices.isolate"}},
+		{"POST", "/rmm/devices/5/remote", []string{"remote.control"}},
+		{"POST", "/rmm/devices/5/bitlocker", []string{"devices.encrypt"}},
+		{"GET", "/rmm/devices/5/encryption", []string{"devices.view"}},
+		{"POST", "/rmm/devices/5/ghost", []string{"ghost.use"}},
+		{"GET", "/rmm/devices/5/ghost", []string{"devices.view"}},
+		{"GET", "/rmm/devices/5/desktop-preview", []string{"desktop_preview.view"}},
+		{"GET", "/rmm/devices/5/desktop-preview/9/image", []string{"desktop_preview.view"}},
+		{"POST", "/rmm/devices/5/desktop-preview/capture", []string{"desktop_preview.view"}},
+		{"PATCH", "/rmm/devices/5", []string{"devices.manage"}},
+		{"POST", "/rmm/devices/bulk", []string{"devices.manage", "devices.run", "devices.isolate"}},
+		{"PUT", "/rmm/remote/settings", []string{"admin"}},
+		{"POST", "/rmm/scripts", []string{"automation.edit"}},
+		{"POST", "/rmm/alerts/9/ticket", []string{"tickets.edit"}},
+		{"POST", "/rmm/alerts/9/ack", []string{"devices.manage"}},
+		{"POST", "/files", []string{"docs.edit", "tickets.edit"}},
+		{"PUT", "/billing/settings", []string{"admin"}},
+		{"POST", "/billing/invoices/2/send", []string{"billing.edit"}},
+		{"GET", "/clients/4/netbox/summary", []string{"netbox.view"}},
+		{"PATCH", "/clients/4", []string{"clients.edit"}},
+		{"GET", "/clients", nil},
+		{"GET", "/tickets/12/custom-fields", []string{"tickets.view"}},
+		{"PUT", "/tickets/12/custom-fields", []string{"tickets.edit"}},
+		{"POST", "/tickets/12/custom-fields/po/reveal", []string{"credentials.reveal"}},
+		{"GET", "/contacts/3/custom-fields", []string{"docs.view"}},
+		{"PUT", "/contacts/3/custom-fields", []string{"docs.edit"}},
+		{"POST", "/contacts/3/custom-fields/pin/reveal", []string{"credentials.reveal"}},
+	}
+	for _, c := range cases {
+		got, ok := Match(c.method, c.path)
+		if !ok {
+			t.Errorf("%s %s: no rule", c.method, c.path)
+			continue
+		}
+		if !slices.Equal(got, c.want) {
+			t.Errorf("%s %s: permissions %v, want %v", c.method, c.path, got, c.want)
+		}
+	}
+}
+
+func TestCheckRoute(t *testing.T) {
+	tech := user([]string{"tickets.view", "tickets.edit", "devices.view", "devices.run", "automation.edit", "clients.edit"}, true)
+	limited := user([]string{"tickets.view", "tickets.edit", "devices.view", "automation.edit", "clients.edit"}, false, 4)
+	readonly := user([]string{"tickets.view", "devices.view"}, true)
+	admin := user([]string{"admin"}, false) // administrators always have every client (resolve sets AllClients)
+	admin.AllClients = true
+	revealer := user([]string{"credentials.reveal", "devices.view"}, true)
+	viewerRevealer := user([]string{"credentials.reveal", "credentials.view", "tickets.view"}, true)
+
+	cases := []struct {
+		name         string
+		u            *auth.User
+		method, path string
+		allowed      bool
+	}{
+		{"tech replies", tech, "POST", "/tickets/1/replies", true},
+		{"tech cannot delete tickets", tech, "DELETE", "/tickets/1", false},
+		{"tech runs scripts", tech, "POST", "/rmm/devices/1/run", true},
+		{"tech cannot isolate", tech, "POST", "/rmm/devices/1/isolate", false},
+		{"readonly cannot reply", readonly, "POST", "/tickets/1/replies", false},
+		{"readonly reads", readonly, "GET", "/rmm/devices", true},
+		{"limited loses automation", limited, "POST", "/rmm/scripts", false},
+		{"limited cannot create clients", limited, "POST", "/clients", false},
+		{"limited edits its client", limited, "PATCH", "/clients/4", true},
+		{"unlisted write is admin only", tech, "POST", "/something/new", false},
+		{"admin unlisted write", admin, "POST", "/something/new", true},
+		{"unlisted read is open", readonly, "GET", "/something/new", true},
+		{"admin settings", admin, "PUT", "/rmm/remote/settings", true},
+		{"tech settings", tech, "PUT", "/rmm/remote/settings", false},
+		// Reveal needs "Reveal secrets" and the right to see the record.
+		{"revealer without ticket view", revealer, "POST", "/tickets/1/custom-fields/pin/reveal", false},
+		{"revealer without credential view", revealer, "POST", "/credentials/1/reveal", false},
+		{"revealer without docs view", revealer, "POST", "/software/1/reveal", false},
+		{"revealer sees devices", revealer, "POST", "/rmm/devices/1/custom-fields/bios/reveal", true},
+		{"revealer on client fields", revealer, "POST", "/clients/1/custom-fields/k/reveal", true},
+		{"viewer and revealer", viewerRevealer, "POST", "/credentials/1/reveal", true},
+		{"one-time code without credential view", revealer, "GET", "/credentials/1/otp", false},
+		{"one-time code with credential view", viewerRevealer, "GET", "/credentials/1/otp", true},
+		{"viewer and revealer, ticket field", viewerRevealer, "POST", "/tickets/1/custom-fields/pin/reveal", true},
+	}
+	for _, c := range cases {
+		err := checkRoute(c.u, c.method, split(c.path))
+		if (err == nil) != c.allowed {
+			t.Errorf("%s: %s %s allowed=%v, err=%v", c.name, c.method, c.path, c.allowed, err)
+		}
+	}
+}
+
+func TestRecordID(t *testing.T) {
+	var tickets, devices, sessions recordRoute
+	for _, rr := range recordRoutes {
+		switch rr.pattern[0] + "/" + rr.pattern[1] {
+		case "tickets/{id}":
+			tickets = rr
+		case "rmm/devices":
+			devices = rr
+		case "rmm/remote":
+			sessions = rr
+		}
+	}
+	for _, c := range []struct {
+		rr   recordRoute
+		path string
+		id   string
+		ok   bool
+	}{
+		{tickets, "/tickets/12", "12", true},
+		{tickets, "/tickets/12/replies/3", "12", true},
+		{tickets, "/tickets", "", false},
+		{tickets, "/tickets/summary", "summary", true}, // looked up, not found, handler answers
+		{devices, "/rmm/devices/7/run", "7", true},
+		{devices, "/rmm/devices", "", false},
+		{sessions, "/rmm/remote/sessions/ab-12/chat", "ab-12", true},
+		{sessions, "/rmm/remote/settings", "", false},
+	} {
+		id, ok := c.rr.recordID(split(c.path))
+		if id != c.id || ok != c.ok {
+			t.Errorf("%s: got (%q, %v), want (%q, %v)", c.path, id, ok, c.id, c.ok)
+		}
+	}
+}
+
+func TestLevel(t *testing.T) {
+	if l := auth.Level(map[string]bool{"tickets.view": true}); l != "readonly" {
+		t.Errorf("view-only role: %s", l)
+	}
+	if l := auth.Level(map[string]bool{"tickets.view": true, "tickets.edit": true}); l != "technician" {
+		t.Errorf("edit role: %s", l)
+	}
+	if l := auth.Level(map[string]bool{"admin": true}); l != "admin" {
+		t.Errorf("admin role: %s", l)
+	}
+	u := user([]string{"automation.edit"}, false)
+	if u.Can("automation.edit") {
+		t.Error("a technician limited to some clients must not get an all-clients permission")
+	}
+	_ = http.MethodGet
+}
+
+// The keys checkBodyClients treats as client fields are exactly the ones encoding/json would put in them.
+func TestJSONFoldMatchesEncodingJSON(t *testing.T) {
+	for _, key := range []string{"client_id", "Client_ID", "client_idſ", "client_ids", "CLIENT_IDS", "into_client_id",
+		"client_idK", "clİent_id", "clıent_id", "client-id", "clientid", "client_idss"} {
+		var in struct {
+			ClientID     any `json:"client_id"`
+			ClientIDs    any `json:"client_ids"`
+			IntoClientID any `json:"into_client_id"`
+		}
+		_ = json.Unmarshal([]byte(`{"`+key+`": 1}`), &in)
+		decoded := map[string]bool{"CLIENT_ID": in.ClientID != nil, "CLIENT_IDS": in.ClientIDs != nil, "INTO_CLIENT_ID": in.IntoClientID != nil}
+		for field, filled := range decoded {
+			if (jsonFold(key) == field) != filled {
+				t.Errorf("key %q: encoding/json fills %s = %v, jsonFold gives %q", key, field, filled, jsonFold(key))
+			}
+		}
+	}
+}
+
+// The middleware splits a path where the router does: an encoded slash stays inside its segment.
+func TestRelPathSplitsLikeTheRouter(t *testing.T) {
+	for path, want := range map[string][]string{
+		"/api/v1/rmm/devices/9/remote":      {"rmm", "devices", "9", "remote"},
+		"/api/v1/rmm/devices/9%2F..%2F8":    {"rmm", "devices", "9/../8"},
+		"/api/v1/rmm/devices/%39/remote":    {"rmm", "devices", "9", "remote"},
+		"/api/v1/rmm/devices/9%2Fremote":    {"rmm", "devices", "9/remote"},
+		"/api/v1/netbox/o/dcim%2Fx/devices": {"netbox", "o", "dcim/x", "devices"},
+	} {
+		r := httptest.NewRequest(http.MethodGet, path, nil)
+		if got := relPath(r); !slices.Equal(got, want) {
+			t.Errorf("%s: %q, want %q", path, got, want)
+		}
+	}
+}
+
+func TestCheckBodyClients(t *testing.T) {
+	limited := user([]string{"tickets.edit"}, false, 4)
+	for _, c := range []struct {
+		body string
+		ok   bool
+	}{
+		{`{"client_id": 4}`, true},
+		{`{"client_id": 9}`, false},
+		{`{"Client_ID": 9}`, false}, // encoding/json fills a client_id field from any case
+		{`{"client_id": "9"}`, false},
+		{`{"client_id": 4, "CLIENT_ID": 9}`, false},
+		{`{"into_client_id": 9}`, false},
+		{`{"client_ids": [4, 9]}`, false},
+		{`{"client_ids": [4]}`, true},
+		// encoding/json folds the long s to S and the Kelvin sign to K when it matches keys to fields.
+		{"{\"client_idſ\": [9]}", false},
+		{"{\"CLIENT_IDſ\": [4]}", true},
+		{`{"title": "no client"}`, true},
+		{`not json`, true},
+	} {
+		err := checkBodyClients(limited, []byte(c.body))
+		if (err == nil) != c.ok {
+			t.Errorf("%s: ok=%v, err=%v", c.body, c.ok, err)
+		}
+	}
+}
+
+func TestBodyCheckIgnoresContentType(t *testing.T) {
+	limited := user([]string{"tickets.edit"}, false, 4)
+	r, _ := http.NewRequest("POST", "/api/v1/tickets", strings.NewReader(`{"client_id": 9}`))
+	r.Header.Set("Content-Type", "text/plain") // httpx.Decode does not look at the Content-Type
+	if err := checkClients(r, nil, limited, split("/tickets")); err == nil {
+		t.Fatal("a JSON body sent as text/plain must still be checked")
+	}
+	body, _ := io.ReadAll(r.Body)
+	if string(body) != `{"client_id": 9}` {
+		t.Fatalf("the body must be left for the handler, got %q", body)
+	}
+}
+
+// A record lookup compares the id as the type the handler parses it to. A text comparison misses spellings the
+// handler accepts (an upper-case UUID, a number with a leading zero); the record is then "not found" here, left to
+// the handler, and served without the client check.
+func TestRecordLookupsDoNotCompareText(t *testing.T) {
+	for _, rr := range recordRoutes {
+		if strings.Contains(rr.lookup, "::text = $1") || strings.Contains(rr.lookup, "= $1::text`") || strings.HasSuffix(rr.lookup, "= $1::text") {
+			t.Errorf("/%s compares the id as text: %s", strings.Join(rr.pattern, "/"), rr.lookup)
+		}
+	}
+}

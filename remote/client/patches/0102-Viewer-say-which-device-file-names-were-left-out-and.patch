@@ -1,0 +1,988 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 12:17:08 -0500
+Subject: [PATCH 102/104] Viewer: say which device file names were left out and
+ why
+
+Patch 0097 refuses device file names it judges unsafe (characters that
+change the direction text is shown in, control characters, names
+Windows keeps for devices), but silently: in the lab run of review
+pass 3, "invoice<U+202E>fdp.exe" was simply missing, and downloading its
+folder said "Finished, 0/0 files" (finding 5). Nothing told the
+technician that a file was left out, or why.
+
+- File pane: a name a download refuses is not shown, and a message
+  names each one with the reason. It comes once per folder and set of
+  names (kept as a hash, at most 256 folders) and at most once every
+  three seconds, whatever the device sends. A drive is listed only as
+  its letter and a colon.
+- Folder download: those files are skipped when the device offers them
+  (the job's list keeps them, so the file numbers stay the device's);
+  the other files are downloaded. A message names the skipped files
+  with the reason, and the job's line says "1 file left out (unsafe
+  name)".
+- A single file with such a name: the message says why it was not
+  downloaded, and the job's line says so, instead of only "Error".
+- Paste: a file list from the device's clipboard with such a name is
+  not pasted (as before for names Windows refuses), and the session
+  says why. A device cannot drop "invoice<U+202E>fdp.exe" onto the
+  technician's desktop that way either.
+
+Names are shown with every invisible or direction-changing character
+spelled out ("invoice<U+202E>fdp.exe"), from one set in libs/base that
+the file pane and the clipboard code share, so nothing that changes how
+text is shown reaches the window. Line and paragraph separators are now
+refused in download names too. The reasons come from one rule
+(refused_download_component in libs/base) that the downloads apply.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ flutter/lib/models/file_model.dart      |  21 +++
+ flutter/lib/models/model.dart           |   3 +
+ libs/base/src/fs/download.rs            | 120 +++++++++++++++--
+ libs/base/src/fs/download_tests.rs      |  46 +++++++
+ libs/clipboard/src/platform/windows.rs  |  70 ++++++++++
+ libs/clipboard/src/windows/wf_cliprdr.c | 112 +++++++++++++++-
+ src/client/io_loop.rs                   | 166 ++++++++++++++++++++++--
+ src/flutter.rs                          |   5 +
+ src/itkj.rs                             | 163 +++++++++++++++++++++++
+ src/ui_session_interface.rs             |   4 +
+ 10 files changed, 687 insertions(+), 23 deletions(-)
+
+diff --git a/flutter/lib/models/file_model.dart b/flutter/lib/models/file_model.dart
+index 8879cb715..9e7b9774e 100644
+--- a/flutter/lib/models/file_model.dart
++++ b/flutter/lib/models/file_model.dart
+@@ -1235,6 +1235,17 @@ class JobController {
+     }
+   }
+ 
++  // ITKJ Remote: a note the viewer adds to a transfer job's line, such as files it left out
++  // because their names were refused. The text comes from the viewer, never from the device.
++  void jobNote(Map<String, dynamic> evt) {
++    final id = int.tryParse(evt['id']?.toString() ?? '');
++    if (id == null) return;
++    final jobIndex = getJob(id);
++    if (jobIndex == -1) return;
++    jobTable[jobIndex].note = evt['note']?.toString() ?? '';
++    jobTable.refresh();
++  }
++
+   void jobError(Map<String, dynamic> evt) {
+     final err = evt['err'].toString();
+     final id = int.tryParse(evt['id']?.toString() ?? '');
+@@ -1854,6 +1865,8 @@ class JobProgress {
+   var to = "";
+   var showHidden = false;
+   var err = "";
++  // ITKJ Remote: see JobController.jobNote.
++  var note = "";
+   int lastTransferredSize = 0;
+ 
+   double get percent =>
+@@ -1874,6 +1887,7 @@ class JobProgress {
+     remote = "";
+     to = "";
+     err = "";
++    note = "";
+   }
+ 
+   String display() {
+@@ -1951,6 +1965,13 @@ class JobProgress {
+         }
+         res += sizePercentStr;
+       }
++      // ITKJ Remote: for example "1 file left out (unsafe name)".
++      if (note.isNotEmpty) {
++        if (res.isNotEmpty) {
++          res += ", ";
++        }
++        res += note;
++      }
+       return res;
+     }
+     return '';
+diff --git a/flutter/lib/models/model.dart b/flutter/lib/models/model.dart
+index b605215e2..6a9b3dc50 100644
+--- a/flutter/lib/models/model.dart
++++ b/flutter/lib/models/model.dart
+@@ -383,6 +383,9 @@ class FfiModel with ChangeNotifier {
+         }
+       } else if (name == 'job_error') {
+         parent.target?.fileModel.handleJobError(evt);
++      } else if (name == 'job_note') {
++        // ITKJ Remote: a note on a transfer job's line, such as files it left out.
++        parent.target?.fileModel.jobController.jobNote(evt);
+       } else if (name == 'override_file_confirm') {
+         parent.target?.fileModel.postOverrideFileConfirm(evt);
+       } else if (name == 'load_last_job') {
+diff --git a/libs/base/src/fs/download.rs b/libs/base/src/fs/download.rs
+index 3d62181ae..234554b83 100644
+--- a/libs/base/src/fs/download.rs
++++ b/libs/base/src/fs/download.rs
+@@ -63,40 +63,122 @@ pub fn validate_listing(entries: &[FileEntry], peer_windows: bool) -> ResultType
+ }
+ 
+ pub fn validate_download_name(path: &str, peer_windows: bool) -> ResultType<()> {
++    validate_component(download_leaf(path, peer_windows))
++}
++
++fn download_leaf(path: &str, peer_windows: bool) -> &str {
+     let separator = |c| c == '/' || (peer_windows && c == '\\');
+     let path = path.trim_end_matches(separator);
+-    validate_component(path.rsplit(separator).next().unwrap_or(""))
++    path.rsplit(separator).next().unwrap_or("")
+ }
+ 
+-fn validate_component(name: &str) -> ResultType<()> {
+-    validate_file_name_no_traversal(name)?;
+-    if name.is_empty() || name == "." || name.contains('/') {
+-        bail!("invalid download file name: {name}");
++/// ITKJ Remote: why a download refuses a name from the device, so the viewer can tell the
++/// technician which files it left out and why (`itkj::refused_name_reason`).
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum RefusedName {
++    /// Empty, ".", "..", or a path rather than a name.
++    NotAName,
++    /// Characters Windows does not allow in a name, or a name ending in a dot or a space.
++    WindowsInvalid,
++    /// A name Windows opens as a device (`CON`, `NUL`, `COM1`, ...).
++    WindowsDevice,
++    /// A control character, or a line or paragraph separator.
++    Control(char),
++    /// A character that changes the direction text is shown in.
++    Direction(char),
++}
++
++/// ITKJ Remote: why a download would refuse the name `path` ends in (its last component, as
++/// `validate_download_name` takes it), or `None` if it would not.
++pub fn refused_download_name(path: &str, peer_windows: bool) -> Option<RefusedName> {
++    refused_download_component(download_leaf(path, peer_windows))
++}
++
++/// ITKJ Remote: why a download would refuse a name in a job's file list, which may name
++/// folders inside the job (`folder/file.txt`), or `None` if it would not.
++pub fn refused_download_path(name: &str, peer_windows: bool) -> Option<RefusedName> {
++    if validate_file_name_no_traversal(name).is_err() {
++        return Some(RefusedName::NotAName);
++    }
++    name.split(|c| c == '/' || ((peer_windows || cfg!(windows)) && c == '\\'))
++        .filter(|part| !part.is_empty())
++        .find_map(refused_download_component)
++}
++
++/// ITKJ Remote: the rules `validate_component` applies, with the reason.
++pub fn refused_download_component(name: &str) -> Option<RefusedName> {
++    if validate_file_name_no_traversal(name).is_err()
++        || name.is_empty()
++        || name == "."
++        || name.contains('/')
++    {
++        return Some(RefusedName::NotAName);
++    }
++    // "invoice<U+202E>fdp.exe" is listed as "invoiceexe.pdf".
++    if let Some(c) = name.chars().find(|c| is_direction_control(*c)) {
++        return Some(RefusedName::Direction(c));
++    }
++    if let Some(c) = name.chars().find(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')) {
++        return Some(RefusedName::Control(c));
++    }
++    #[cfg(windows)]
++    if is_windows_device_name(name) {
++        return Some(RefusedName::WindowsDevice);
+     }
+     #[cfg(windows)]
+     if name.contains(['\\', ':', '<', '>', '"', '|', '?', '*'])
+         || name.ends_with('.')
+         || name.ends_with(' ')
+-        || is_windows_device_name(name)
+     {
+-        bail!("invalid Windows download file name: {name}");
++        return Some(RefusedName::WindowsInvalid);
+     }
+-    // ITKJ Remote: no control characters, and none that change the direction text is shown in:
+-    // "invoice<U+202E>fdp.exe" is listed as "invoiceexe.pdf".
+-    if name.chars().any(|c| c.is_control() || is_direction_control(c)) {
+-        bail!("download file name with control characters: {}", name.escape_debug());
++    None
++}
++
++fn validate_component(name: &str) -> ResultType<()> {
++    match refused_download_component(name) {
++        None => Ok(()),
++        Some(RefusedName::NotAName) => {
++            validate_file_name_no_traversal(name)?;
++            bail!("invalid download file name: {}", name.escape_debug())
++        }
++        Some(RefusedName::WindowsInvalid | RefusedName::WindowsDevice) => {
++            bail!("invalid Windows download file name: {}", name.escape_debug())
++        }
++        // ITKJ Remote: no control characters, and none that change the direction text is
++        // shown in.
++        Some(RefusedName::Control(_) | RefusedName::Direction(_)) => {
++            bail!("download file name with control characters: {}", name.escape_debug())
++        }
+     }
+-    Ok(())
+ }
+ 
+ /// ITKJ Remote: whether `c` changes the direction of the text around it.
+-fn is_direction_control(c: char) -> bool {
++pub fn is_direction_control(c: char) -> bool {
+     matches!(
+         c,
+         '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+     )
+ }
+ 
++/// ITKJ Remote: whether a device's file name shown to the technician writes `c` as
++/// `<U+XXXX>`: control characters, characters that change direction, invisible ones
++/// (zero-width, soft hyphen, word joiner, byte order mark, tags), and line and paragraph
++/// separators. The viewer's clipboard code spells out the same set
++/// (`wf_cliprdr_char_spelled_out` in libs/clipboard).
++pub fn is_spelled_out(c: char) -> bool {
++    c.is_control()
++        || is_direction_control(c)
++        || matches!(c,
++            '\u{00AD}' | '\u{061C}' | '\u{180E}'
++            | '\u{200B}'..='\u{200F}'
++            | '\u{2028}'..='\u{202E}'
++            | '\u{2060}'..='\u{206F}'
++            | '\u{FEFF}'
++            | '\u{FFF9}'..='\u{FFFB}'
++            | '\u{E0000}'..='\u{E007F}')
++}
++
+ /// ITKJ Remote: a name Windows opens as a device whatever folder it is in, with or without an
+ /// extension: `CON`, `PRN`, `AUX`, `NUL`, `COM0`-`COM9`, `LPT0`-`LPT9` (also with the
+ /// superscript digits 1, 2, 3). A download named so would be written to that device, not saved.
+@@ -198,6 +280,18 @@ impl TransferJob {
+         self.download.is_some()
+     }
+ 
++    /// ITKJ Remote: the device offers file `file_num`, which the viewer skips without looking
++    /// at its target (its name is refused). Finishes the file before it first, as
++    /// `download_digest` does for a file it takes.
++    pub fn finish_previous_download(&mut self, file_num: i32) -> ResultType<()> {
++        if self.file_num != file_num && self.data_stream.is_some() {
++            let result = self.finish_download();
++            self.data_stream.take();
++            result?;
++        }
++        Ok(())
++    }
++
+     pub fn download_target(&self, file_num: i32) -> ResultType<PathBuf> {
+         let entry = self
+             .files
+diff --git a/libs/base/src/fs/download_tests.rs b/libs/base/src/fs/download_tests.rs
+index d125535ea..4c99dcdf9 100644
+--- a/libs/base/src/fs/download_tests.rs
++++ b/libs/base/src/fs/download_tests.rs
+@@ -349,3 +349,49 @@ fn download_names_are_not_devices_or_direction_tricks() {
+     #[cfg(windows)]
+     assert!(download::validate_download_name("COM1.txt", true).is_err());
+ }
++
++// ITKJ Remote: the reason a name is refused, for the technician (lab run of pass 3, finding 5).
++#[test]
++fn refused_download_names_say_why() {
++    use download::RefusedName::*;
++    assert_eq!(
++        download::refused_download_name("invoice\u{202E}fdp.exe", false),
++        Some(Direction('\u{202E}'))
++    );
++    assert_eq!(
++        download::refused_download_name("C:\\x\\a\u{2066}b", true),
++        Some(Direction('\u{2066}'))
++    );
++    assert_eq!(download::refused_download_name("tab\tname", false), Some(Control('\t')));
++    assert_eq!(
++        download::refused_download_name("line\u{2028}break.exe", false),
++        Some(Control('\u{2028}'))
++    );
++    assert_eq!(download::refused_download_name("", false), Some(NotAName));
++    assert_eq!(download::refused_download_name("report.pdf", false), None);
++    assert_eq!(download::refused_download_component(".."), Some(NotAName));
++    #[cfg(windows)]
++    {
++        assert_eq!(download::refused_download_name("CON.txt", true), Some(WindowsDevice));
++        assert_eq!(download::refused_download_component("bad|name"), Some(WindowsInvalid));
++        assert_eq!(download::refused_download_component("file:stream"), Some(WindowsInvalid));
++        assert_eq!(download::refused_download_component("trailing."), Some(WindowsInvalid));
++        // A drive letter reads as a path, not a name.
++        assert_eq!(download::refused_download_component("a:b"), Some(NotAName));
++    }
++    // A job's list names files inside the folder being downloaded.
++    assert_eq!(
++        download::refused_download_path("docs/invoice\u{202E}fdp.exe", false),
++        Some(Direction('\u{202E}'))
++    );
++    assert_eq!(download::refused_download_path("docs\\..\\up", true), Some(NotAName));
++    assert_eq!(download::refused_download_path("docs/sub/report.pdf", false), None);
++    // Every name refused for a reason is refused by the download itself.
++    for name in ["invoice\u{202E}fdp.exe", "tab\tname", "line\u{2028}break.exe", ".."] {
++        assert!(
++            download::validate_download_name(name, false).is_err(),
++            "{}",
++            name.escape_debug()
++        );
++    }
++}
+diff --git a/libs/clipboard/src/platform/windows.rs b/libs/clipboard/src/platform/windows.rs
+index b785708ca..db315b4f3 100644
+--- a/libs/clipboard/src/platform/windows.rs
++++ b/libs/clipboard/src/platform/windows.rs
+@@ -530,6 +530,16 @@ extern "C" {
+     #[cfg(test)]
+     fn wf_cliprdr_zone_text_untrusted(text: *const u8, len: usize) -> BOOL;
+     #[cfg(test)]
++    fn wf_cliprdr_pasted_name_char_refused(c: WCHAR) -> BOOL;
++    #[cfg(test)]
++    fn wf_cliprdr_char_spelled_out(c: WCHAR) -> BOOL;
++    #[cfg(test)]
++    fn wf_cliprdr_pasted_name_for_display(
++        name: *const WCHAR,
++        out: *mut std::os::raw::c_char,
++        out_size: i32,
++    );
++    #[cfg(test)]
+     fn wf_cliprdr_pasted_folder_length(
+         path: *const WCHAR,
+         path_len: usize,
+@@ -1507,6 +1517,66 @@ mod tests {
+         }
+     }
+ 
++    // The same characters a download refuses (libs/base, refused_download_component), besides
++    // those below U+0020, which every paste refuses.
++    #[test]
++    fn pasted_names_refuse_what_downloads_refuse() {
++        for c in [
++            0x061Cu16, 0x200E, 0x200F, 0x202A, 0x202B, 0x202C, 0x202D, 0x202E, 0x2066, 0x2067,
++            0x2068, 0x2069, 0x007F, 0x0085, 0x009F, 0x2028, 0x2029,
++        ] {
++            assert_eq!(
++                unsafe { wf_cliprdr_pasted_name_char_refused(c) },
++                TRUE,
++                "U+{c:04X}"
++            );
++        }
++        for c in "report März 2026_ok-(1).pdf \u{00A0}\u{0627}\u{05D0}\u{200C}".encode_utf16() {
++            assert_eq!(
++                unsafe { wf_cliprdr_pasted_name_char_refused(c) },
++                FALSE,
++                "U+{c:04X}"
++            );
++        }
++        for c in 0x20u32..0x10000 {
++            let refused = unsafe { wf_cliprdr_pasted_name_char_refused(c as WCHAR) } == TRUE;
++            let ch = char::from_u32(c);
++            if let Some(ch) = ch {
++                let download_refuses = base::fs::download::is_direction_control(ch)
++                    || ch.is_control()
++                    || matches!(ch, '\u{2028}' | '\u{2029}');
++                assert_eq!(refused, download_refuses, "U+{c:04X}");
++            }
++        }
++    }
++
++    // A refused paste names the file as the file pane does (`itkj::display_device_name`).
++    #[test]
++    fn pasted_names_are_shown_with_the_same_characters_spelled_out() {
++        for c in 0u32..0x10000 {
++            if let Some(ch) = char::from_u32(c) {
++                assert_eq!(
++                    unsafe { wf_cliprdr_char_spelled_out(c as WCHAR) } == TRUE,
++                    base::fs::download::is_spelled_out(ch),
++                    "U+{c:04X}"
++                );
++            }
++        }
++        fn shown(name: &str) -> String {
++            let name: Vec<WCHAR> = name.encode_utf16().chain(once(0)).collect();
++            let mut out = vec![0u8; 8192];
++            unsafe {
++                wf_cliprdr_pasted_name_for_display(name.as_ptr(), out.as_mut_ptr() as _, out.len() as i32)
++            };
++            let end = out.iter().position(|b| *b == 0).unwrap();
++            String::from_utf8(out[..end].to_vec()).unwrap()
++        }
++        assert_eq!(shown("invoice\u{202E}fdp.exe"), "invoice<U+202E>fdp.exe");
++        assert_eq!(shown("a\u{E0041}b\u{E007F}"), "a<U+E0041>b<U+E007F>");
++        assert_eq!(shown("x\u{00AD}y\u{2060}z\u{FFFA}"), "x<U+00AD>y<U+2060>z<U+FFFA>");
++        assert_eq!(shown("März 😀.txt"), "März 😀.txt");
++    }
++
+     #[test]
+     fn pasted_item_is_found_by_its_name_in_the_list() {
+         fn folder_len(path: &str, rel: &str) -> usize {
+diff --git a/libs/clipboard/src/windows/wf_cliprdr.c b/libs/clipboard/src/windows/wf_cliprdr.c
+index de3f6abb5..a8876741d 100644
+--- a/libs/clipboard/src/windows/wf_cliprdr.c
++++ b/libs/clipboard/src/windows/wf_cliprdr.c
+@@ -787,6 +787,109 @@ size_t wf_cliprdr_pasted_folder_length(const WCHAR *path, size_t path_len, const
+ 	return folder_len;
+ }
+ 
++/* Characters a download refuses in a name besides those every paste refuses (below U+0020):
++ * the ones that change the direction text is shown in ("invoice<U+202E>fdp.exe" reads as
++ * "invoiceexe.pdf"), the other control characters, and line and paragraph separators. The
++ * same as libs/base's refused_download_component. Exported for the tests. */
++BOOL wf_cliprdr_pasted_name_char_refused(WCHAR c)
++{
++	return c == 0x061C || c == 0x200E || c == 0x200F || (c >= 0x202A && c <= 0x202E) ||
++		   (c >= 0x2066 && c <= 0x2069) || (c >= 0x007F && c <= 0x009F) || c == 0x2028 ||
++		   c == 0x2029;
++}
++
++/* Whether a name in the peer's list is one the viewer does not paste. */
++static BOOL wf_cliprdr_pasted_name_refused(const WCHAR *name)
++{
++	size_t i;
++
++	for (i = 0; i < MAX_PATH && name[i]; i++)
++	{
++		if (wf_cliprdr_pasted_name_char_refused(name[i]))
++			return TRUE;
++	}
++	return FALSE;
++}
++
++/* Whether a name shows this character as <U+XXXX>: a control character, a character that
++ * changes direction, an invisible one, a separator (U+2028-U+202E, U+2060-U+206F), or the
++ * like. The same set as libs/base's is_spelled_out (and so itkj::display_device_name), for
++ * the characters of the Basic Multilingual Plane; the tag characters U+E0000-U+E007F, which
++ * are pairs here, are spelled out by wf_cliprdr_pasted_name_for_display, and so is a lone
++ * half of a pair. Exported for the tests. */
++BOOL wf_cliprdr_char_spelled_out(WCHAR c)
++{
++	return c < 0x20 || (c >= 0x007F && c <= 0x009F) || c == 0x00AD || c == 0x061C ||
++		   c == 0x180E || (c >= 0x200B && c <= 0x200F) || (c >= 0x2028 && c <= 0x202E) ||
++		   (c >= 0x2060 && c <= 0x206F) || c == 0xFEFF || (c >= 0xFFF9 && c <= 0xFFFB) ||
++		   (c >= 0xD800 && c <= 0xDFFF);
++}
++
++/* `name` fit to show, as UTF-8: every character wf_cliprdr_char_spelled_out names, and the tag
++ * characters, written as <U+XXXX>. Exported for the tests. */
++void wf_cliprdr_pasted_name_for_display(const WCHAR *name, char *out, int out_size)
++{
++	WCHAR shown[MAX_PATH * 9 + 1];
++	size_t len = 0;
++	size_t i;
++
++	for (i = 0; i < MAX_PATH && name[i] && len + 10 < ARRAYSIZE(shown); i++)
++	{
++		const WCHAR c = name[i];
++		if (c == 0xDB40 && i + 1 < MAX_PATH && name[i + 1] >= 0xDC00 && name[i + 1] <= 0xDC7F)
++		{
++			len += swprintf_s(shown + len, ARRAYSIZE(shown) - len, L"<U+%05X>",
++							  0xE0000u + (unsigned)(name[i + 1] - 0xDC00));
++			i++;
++		}
++		else if (c >= 0xD800 && c <= 0xDBFF && i + 1 < MAX_PATH && name[i + 1] >= 0xDC00 &&
++				 name[i + 1] <= 0xDFFF)
++		{
++			shown[len++] = c;
++			shown[len++] = name[++i];
++		}
++		else if (wf_cliprdr_char_spelled_out(c))
++			len += swprintf_s(shown + len, ARRAYSIZE(shown) - len, L"<U+%04X>", (unsigned)c);
++		else
++			shown[len++] = c;
++	}
++	shown[len] = L'\0';
++	if (!WideCharToMultiByte(CP_UTF8, 0, shown, -1, out, out_size, NULL, NULL))
++		out[0] = '\0';
++}
++
++/* If the peer's list names a file the viewer does not paste, the message saying so (the first
++ * such name, spelled out) in `text`, and TRUE. */
++static BOOL wf_cliprdr_refused_names_text(const FILEGROUPDESCRIPTORW *group, UINT count, char *text,
++										  size_t text_size)
++{
++	char name[MAX_PATH * 9 * 3 + 1];
++	UINT refused = 0;
++	UINT first = count;
++	UINT i;
++
++	for (i = 0; i < count; i++)
++	{
++		if (wf_cliprdr_pasted_name_refused(group->fgd[i].cFileName))
++		{
++			if (first == count)
++				first = i;
++			refused++;
++		}
++	}
++	if (first == count)
++		return FALSE;
++	wf_cliprdr_pasted_name_for_display(group->fgd[first].cFileName, name, sizeof(name));
++	_snprintf_s(text, text_size, _TRUNCATE,
++				"Nothing was pasted. %s on the device's clipboard %s a name that could mislead you "
++				"or would not be safe on this computer, because it contains a character that "
++				"changes the direction text is shown in, an invisible control character, or a line "
++				"break: %s%s\n\nTo get such a file, rename it on the device first.",
++				refused == 1 ? "A file" : "Some files", refused == 1 ? "has" : "have", name,
++				refused > 1 ? " (and others)" : "");
++	return TRUE;
++}
++
+ /* Where the extension of a file name starts (its last '.', not a leading one), or `len`. */
+ static size_t wf_cliprdr_extension_at(const WCHAR *name, size_t len)
+ {
+@@ -2903,11 +3006,16 @@ static HRESULT STDMETHODCALLTYPE CliprdrDataObject_GetData(IDataObject *This, FO
+ 			return wf_cliprdr_fail_locked_file_descriptor_data(
+ 			    clipboard, pMedium, instance, NULL, 0, E_UNEXPECTED);
+ 
+-		/* ITKJ Remote: the viewer pastes a list only when it can follow every item, and says
+-		 * why not (see wfPasteWatch). */
++		/* ITKJ Remote: the viewer pastes a list only when it can follow every item, and no name
++		 * a download refuses (lab run of review pass 3, finding 5); it says why not (see
++		 * wfPasteWatch). */
+ 		if (wf_cliprdr_marks_pasted_files())
+ 		{
++			char names_text[MAX_PATH * 9 * 3 + 512];
+ 			const char *refusal = wf_cliprdr_pasted_list_refusal(dsc, stream_count);
++			if (!refusal &&
++				wf_cliprdr_refused_names_text(dsc, stream_count, names_text, sizeof(names_text)))
++				refusal = names_text;
+ 			if (refusal)
+ 			{
+ 				wf_cliprdr_notify_paste_refused(
+diff --git a/src/client/io_loop.rs b/src/client/io_loop.rs
+index efc7bdb27..f4532b511 100644
+--- a/src/client/io_loop.rs
++++ b/src/client/io_loop.rs
+@@ -82,6 +82,12 @@ pub struct Remote<T: InvokeUiSession> {
+     read_jobs: Vec<fs::TransferJob>,
+     write_jobs: Vec<fs::TransferJob>,
+     remove_jobs: HashMap<i32, RemoveJob>,
++    // ITKJ Remote: per download job, the files it skips because a download refuses their names.
++    left_out_files: HashMap<i32, HashSet<i32>>,
++    // ITKJ Remote: hashes of the device folders (with the names left out) the technician was
++    // told about, and when the last such message was shown.
++    left_out_listings: HashSet<u64>,
++    left_out_message_at: Option<Instant>,
+     timer: crate::RustDeskInterval,
+     last_update_jobs_status: (Instant, HashMap<i32, u64>),
+     // Set after PeerInfo for this round, not when the transport connects.
+@@ -144,6 +150,9 @@ impl<T: InvokeUiSession> Remote<T> {
+             read_jobs: Vec::new(),
+             write_jobs: Vec::new(),
+             remove_jobs: Default::default(),
++            left_out_files: Default::default(),
++            left_out_listings: Default::default(),
++            left_out_message_at: None,
+             timer: crate::rustdesk_interval(time::interval(SEC30)),
+             last_update_jobs_status: (Instant::now(), Default::default()),
+             is_connected: false,
+@@ -901,10 +910,21 @@ impl<T: InvokeUiSession> Remote<T> {
+                     log::debug!("New job {}, write to {} from remote {}", id, to, path);
+                     let to = match r#type {
+                         fs::JobType::Generic => {
+-                            if let Err(err) = fs::download::validate_download_name(
+-                                &path,
+-                                self.handler.peer_platform() == "Windows",
+-                            ) {
++                            let peer_windows = self.handler.peer_platform() == "Windows";
++                            if let Err(err) = fs::download::validate_download_name(&path, peer_windows) {
++                                // ITKJ Remote: say which name and why, not only "Error".
++                                if let Some(reason) =
++                                    fs::download::refused_download_name(&path, peer_windows)
++                                {
++                                    self.handler.msgbox(
++                                        "custom-info-nocancel-nook-hasclose",
++                                        "Not downloaded",
++                                        &crate::itkj::refused_download_text(&path, reason),
++                                        "",
++                                    );
++                                    self.handler
++                                        .job_note(id, crate::itkj::left_out_job_note(1));
++                                }
+                                 self.handle_job_status(id, -1, Some(err.to_string()));
+                                 return true;
+                             }
+@@ -2008,14 +2028,72 @@ impl<T: InvokeUiSession> Remote<T> {
+                                     fs::transform_windows_path(&mut entries);
+                                 }
+                             }
++                            let peer_windows = self.handler.peer_platform() == "Windows";
++                            #[allow(unused_mut)]
++                            let mut entries = entries;
+                             if fd.id <= 0 {
+-                                if let Err(err) = fs::download::validate_listing(
+-                                    &entries,
+-                                    self.handler.peer_platform() == "Windows",
+-                                ) {
++                                if let Err(err) =
++                                    fs::download::validate_listing(&entries, peer_windows)
++                                {
+                                     self.handle_job_status(fd.id, -1, Some(err.to_string()));
+                                     return true;
+                                 }
++                                // ITKJ Remote: a name a download refuses is not shown, since it
++                                // could pass for another file ("invoice<U+202E>fdp.exe" reads as
++                                // "invoiceexe.pdf"). The technician is told which and why, once per
++                                // folder and set of names.
++                                let mut left_out = Vec::new();
++                                entries.retain(|entry| {
++                                    // A drive is listed as its letter and a colon, nothing else.
++                                    if entry.entry_type.enum_value() == Ok(FileType::DirDrive)
++                                        && matches!(entry.name.as_bytes(), [drive, b':'] if drive.is_ascii_alphabetic())
++                                    {
++                                        return true;
++                                    }
++                                    match fs::download::refused_download_component(&entry.name) {
++                                        Some(reason) => {
++                                            left_out.push((
++                                                crate::itkj::display_device_name(&entry.name),
++                                                reason,
++                                            ));
++                                            false
++                                        }
++                                        None => true,
++                                    }
++                                });
++                                // Remembered by a hash, at most 256 folders; and at most one
++                                // message every three seconds, whatever the device sends.
++                                if !left_out.is_empty() {
++                                    use std::hash::{Hash, Hasher};
++                                    let mut hasher = std::collections::hash_map::DefaultHasher::new();
++                                    fd.path.hash(&mut hasher);
++                                    for (name, reason) in &left_out {
++                                        name.hash(&mut hasher);
++                                        format!("{reason:?}").hash(&mut hasher);
++                                    }
++                                    if self.left_out_listings.len() >= 256 {
++                                        self.left_out_listings.clear();
++                                    }
++                                    let recent = self
++                                        .left_out_message_at
++                                        .map_or(false, |at| at.elapsed() < Duration::from_secs(3));
++                                    let key = hasher.finish();
++                                    // A folder held back by the rate is told on its next listing.
++                                    if !recent && self.left_out_listings.insert(key) {
++                                        self.left_out_message_at = Some(Instant::now());
++                                        self.handler.msgbox(
++                                            "custom-info-nocancel-nook-hasclose",
++                                            "Not shown",
++                                            &crate::itkj::left_out_of_listing_text(&fd.path, &left_out),
++                                            "",
++                                        );
++                                    } else {
++                                        log::info!(
++                                            "{} item(s) of a device folder not shown: names a download refuses",
++                                            left_out.len()
++                                        );
++                                    }
++                                }
+                             }
+                             // ITKJ Remote: a list for a job is taken only for a download or a
+                             // delete on the device. A local delete's list comes from this computer,
+@@ -2038,9 +2116,47 @@ impl<T: InvokeUiSession> Remote<T> {
+                             let mut set_files_err = None;
+                             if let Some(job) = fs::get_job(fd.id, &mut self.write_jobs) {
+                                 log::info!("job set_files: {:?}", entries);
++                                // ITKJ Remote: files whose names a download refuses are skipped
++                                // when the device offers them (the list keeps them, so the file
++                                // numbers stay the device's), and the technician is told which and
++                                // why, in a message and on the job's line.
++                                let left_out: Vec<(i32, String, fs::download::RefusedName)> = entries
++                                    .iter()
++                                    .enumerate()
++                                    .filter_map(|(index, entry)| {
++                                        fs::download::refused_download_path(&entry.name, peer_windows)
++                                            .map(|reason| {
++                                                (
++                                                    index as i32,
++                                                    crate::itkj::display_device_name(&entry.name),
++                                                    reason,
++                                                )
++                                            })
++                                    })
++                                    .collect();
+                                 if let Err(err) = job.set_files(entries) {
+                                     set_files_err = Some(err.to_string());
+                                 } else {
++                                    if !left_out.is_empty() {
++                                        self.left_out_files.insert(
++                                            fd.id,
++                                            left_out.iter().map(|(index, _, _)| *index).collect(),
++                                        );
++                                        let named: Vec<(String, fs::download::RefusedName)> = left_out
++                                            .iter()
++                                            .map(|(_, name, reason)| (name.clone(), *reason))
++                                            .collect();
++                                        self.handler.msgbox(
++                                            "custom-info-nocancel-nook-hasclose",
++                                            "Files left out",
++                                            &crate::itkj::left_out_of_download_text(&fd.path, &named),
++                                            "",
++                                        );
++                                        self.handler.job_note(
++                                            fd.id,
++                                            crate::itkj::left_out_job_note(left_out.len()),
++                                        );
++                                    }
+                                     job.set_finished_size_on_resume();
+                                     self.handler.update_folder_files(
+                                         fd.id,
+@@ -2116,6 +2232,39 @@ impl<T: InvokeUiSession> Remote<T> {
+                                     }
+                                 }
+                             } else {
++                                // ITKJ Remote: a file the download leaves out (`left_out_files`)
++                                // is skipped, as a file that is already here would be.
++                                if self
++                                    .left_out_files
++                                    .get(&digest.id)
++                                    .map_or(false, |files| files.contains(&digest.file_num))
++                                {
++                                    let mut finish_err = None;
++                                    if let Some(job) = fs::get_job(digest.id, &mut self.write_jobs) {
++                                        if let Err(err) = job.finish_previous_download(digest.file_num)
++                                        {
++                                            finish_err = Some(err.to_string());
++                                        } else {
++                                            let req = FileTransferSendConfirmRequest {
++                                                id: digest.id,
++                                                file_num: digest.file_num,
++                                                union: Some(
++                                                    file_transfer_send_confirm_request::Union::Skip(
++                                                        true,
++                                                    ),
++                                                ),
++                                                ..Default::default()
++                                            };
++                                            job.confirm(&req).await;
++                                            allow_err!(peer.send(&new_send_confirm(req)).await);
++                                        }
++                                    }
++                                    if let Some(err) = finish_err {
++                                        self.cancel_transfer_job(digest.id, peer).await;
++                                        self.handle_job_status(digest.id, -1, Some(err));
++                                    }
++                                    return true;
++                                }
+                                 if let Some(job) = fs::get_job(digest.id, &mut self.write_jobs) {
+                                     if let Some(file) = job.files().get(digest.file_num as usize) {
+                                         if let fs::DataSource::FilePath(p) = &job.data_source {
+@@ -2239,6 +2388,7 @@ impl<T: InvokeUiSession> Remote<T> {
+                             }
+                         }
+                         Some(file_response::Union::Done(d)) => {
++                            self.left_out_files.remove(&d.id);
+                             let mut err: Option<String> = None;
+                             let mut job_type = fs::JobType::Generic;
+                             let mut printer_data = None;
+diff --git a/src/flutter.rs b/src/flutter.rs
+index c0e78019d..f2e3651ef 100644
+--- a/src/flutter.rs
++++ b/src/flutter.rs
+@@ -775,6 +775,11 @@ impl InvokeUiSession for FlutterHandler {
+         );
+     }
+ 
++    // ITKJ Remote: see `InvokeUiSession::job_note`.
++    fn job_note(&self, id: i32, note: String) {
++        self.push_event("job_note", &[("id", &id.to_string()), ("note", &note)], &[]);
++    }
++
+     // unused in flutter
+     fn clear_all_jobs(&self) {}
+ 
+diff --git a/src/itkj.rs b/src/itkj.rs
+index c72112f57..f1c036723 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -776,6 +776,118 @@ pub fn viewer_takes_file_list(id: i32, is_download_job: bool, remove_job_is_remo
+     id <= 0 || is_download_job || remove_job_is_remote == Some(true)
+ }
+ 
++/// A device's file name fit to show to the technician: every character that is invisible or
++/// changes how the text around it is shown (`base::fs::download::is_spelled_out`: control,
++/// direction, zero-width, separators, tags) is written as `<U+XXXX>`, so
++/// `invoice<U+202E>fdp.exe` reads as it is instead of as "invoiceexe.pdf". The clipboard code
++/// spells out the same set. At most 120 characters, then "...".
++pub fn display_device_name(name: &str) -> String {
++    const MAX_CHARS: usize = 120;
++    let mut out = String::new();
++    for (count, c) in name.chars().enumerate() {
++        if count == MAX_CHARS {
++            out.push_str("...");
++            break;
++        }
++        if base::fs::download::is_spelled_out(c) {
++            out.push_str(&format!("<U+{:04X}>", c as u32));
++        } else {
++            out.push(c);
++        }
++    }
++    out
++}
++
++/// Why the viewer does not download a file of this name, in words for a technician.
++pub fn refused_name_reason(reason: base::fs::download::RefusedName) -> String {
++    use base::fs::download::RefusedName::*;
++    match reason {
++        Direction(c) => format!(
++            "its name contains a character that changes the direction text is shown in (U+{:04X}), so it can look like another kind of file",
++            c as u32
++        ),
++        Control(c) => format!(
++            "its name contains an invisible control character (U+{:04X})",
++            c as u32
++        ),
++        WindowsDevice => "Windows reserves its name for a device (like CON, NUL, or COM1)".to_owned(),
++        WindowsInvalid => {
++            "its name is not allowed on Windows (it has one of \\ / : * ? \" < > |, or ends in a dot or a space)"
++                .to_owned()
++        }
++        NotAName => "its name is not a plain file name".to_owned(),
++    }
++}
++
++/// The names (already made fit to show) and reasons of files the viewer left out, as lines for
++/// a message: "- name: reason". At most 10, then how many more.
++pub fn left_out_lines(left_out: &[(String, base::fs::download::RefusedName)]) -> String {
++    const MAX_LINES: usize = 10;
++    let mut lines: Vec<String> = left_out
++        .iter()
++        .take(MAX_LINES)
++        .map(|(name, reason)| format!("- {}: {}.", name, refused_name_reason(*reason)))
++        .collect();
++    if left_out.len() > MAX_LINES {
++        lines.push(format!("- and {} more.", left_out.len() - MAX_LINES));
++    }
++    lines.join("\n")
++}
++
++/// The message for items the file pane does not show in the device's folder `folder`.
++pub fn left_out_of_listing_text(
++    folder: &str,
++    left_out: &[(String, base::fs::download::RefusedName)],
++) -> String {
++    let count = if left_out.len() == 1 {
++        "1 item".to_owned()
++    } else {
++        format!("{} items", left_out.len())
++    };
++    format!(
++        "{count} in {} on the device {} not shown and cannot be downloaded, because the name could mislead you or would not be safe on this computer:\n{}\n\nTo get such a file, rename it on the device first.",
++        display_device_name(folder),
++        if left_out.len() == 1 { "is" } else { "are" },
++        left_out_lines(left_out),
++    )
++}
++
++/// The message for files a download left out of the device's folder `folder`.
++pub fn left_out_of_download_text(
++    folder: &str,
++    left_out: &[(String, base::fs::download::RefusedName)],
++) -> String {
++    let count = if left_out.len() == 1 {
++        "1 file".to_owned()
++    } else {
++        format!("{} files", left_out.len())
++    };
++    format!(
++        "The download of {} leaves out {count}, because the name could mislead you or would not be safe on this computer:\n{}\n\nThe other files are downloaded. To get such a file, rename it on the device first.",
++        display_device_name(folder),
++        left_out_lines(left_out),
++    )
++}
++
++/// The message for a single file the viewer does not download (`path` is its path on the
++/// device).
++pub fn refused_download_text(path: &str, reason: base::fs::download::RefusedName) -> String {
++    format!(
++        "{} was not downloaded: {}.\n\nTo get this file, rename it on the device first.",
++        display_device_name(path),
++        refused_name_reason(reason),
++    )
++}
++
++/// The short note on the transfer job's line for files it left out.
++pub fn left_out_job_note(count: usize) -> String {
++    if count == 1 {
++        "1 file left out (unsafe name)".to_owned()
++    } else {
++        format!("{count} files left out (unsafe names)")
++    }
++}
++
+ /// The kind of dialog the viewer shows for a message box the device sends. The kind is a word
+ /// list the UI acts on: besides plain boxes ("nook-nocancel-hasclose", "info", "error", ...),
+ /// some kinds open the viewer's own dialogs, which ask for the session password, a two-factor
+@@ -2351,4 +2463,55 @@ pub(crate) mod tests {
+         assert_eq!(loggable_key(&"k".repeat(500)).len(), 64);
+         assert_eq!(status_loop_asks_temporary_password(), !is_host());
+     }
++
++    // Lab run of pass 3, finding 5: a refused name is shown as it is, and the technician is
++    // told which names were left out and why.
++    #[test]
++    fn device_names_are_shown_with_their_hidden_characters_spelled_out() {
++        assert_eq!(display_device_name("invoice\u{202E}fdp.exe"), "invoice<U+202E>fdp.exe");
++        assert_eq!(display_device_name("a\u{2066}b\u{2069}"), "a<U+2066>b<U+2069>");
++        assert_eq!(display_device_name("tab\tname\u{7}"), "tab<U+0009>name<U+0007>");
++        assert_eq!(display_device_name("x\u{200B}y\u{2028}z\u{FEFF}"), "x<U+200B>y<U+2028>z<U+FEFF>");
++        assert_eq!(display_device_name("Bericht März 2026.pdf"), "Bericht März 2026.pdf");
++        assert_eq!(display_device_name(&"a".repeat(130)), format!("{}...", "a".repeat(120)));
++        // Nothing that changes how text is shown is left.
++        for shown in [
++            display_device_name("\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2066}\u{2067}\u{2068}\u{2069}\u{200E}\u{200F}\u{061C}"),
++            display_device_name("\u{0}\u{1b}[31m\u{85}\u{2029}"),
++        ] {
++            assert!(
++                !shown.chars().any(|c| c.is_control() || is_layout_control(c)),
++                "{}",
++                shown.escape_debug()
++            );
++        }
++    }
++
++    #[test]
++    fn left_out_files_are_named_with_the_reason() {
++        use base::fs::download::{refused_download_name, RefusedName};
++        let left_out = vec![(
++            display_device_name("invoice\u{202E}fdp.exe"),
++            refused_download_name("invoice\u{202E}fdp.exe", true).unwrap(),
++        )];
++        let text = left_out_of_listing_text("C:\\Users\\Public\\p3\u{202E}", &left_out);
++        assert!(text.starts_with("1 item in C:\\Users\\Public\\p3<U+202E> on the device is not shown"), "{text}");
++        assert!(text.contains(
++            "- invoice<U+202E>fdp.exe: its name contains a character that changes the direction text is shown in (U+202E)"
++        ));
++        assert!(!text.chars().any(is_layout_control));
++
++        let many: Vec<(String, RefusedName)> =
++            (0..12).map(|i| (format!("con{i}"), RefusedName::WindowsDevice)).collect();
++        let text = left_out_of_download_text("D:\\logs", &many);
++        assert!(text.starts_with("The download of D:\\logs leaves out 12 files"), "{text}");
++        assert!(text.contains("- con9: Windows reserves its name for a device"));
++        assert!(!text.contains("con10"));
++        assert!(text.contains("- and 2 more."));
++
++        assert_eq!(left_out_job_note(1), "1 file left out (unsafe name)");
++        assert_eq!(left_out_job_note(3), "3 files left out (unsafe names)");
++        assert!(refused_download_text("C:\\x\\a\u{2066}b", RefusedName::Direction('\u{2066}'))
++            .starts_with("C:\\x\\a<U+2066>b was not downloaded: its name contains a character"));
++    }
+ }
+diff --git a/src/ui_session_interface.rs b/src/ui_session_interface.rs
+index e5f49a6a8..ca8966047 100644
+--- a/src/ui_session_interface.rs
++++ b/src/ui_session_interface.rs
+@@ -1727,6 +1727,10 @@ pub trait InvokeUiSession: Send + Sync + Clone + 'static + Sized + Default {
+     fn set_fingerprint(&self, fingerprint: String);
+     fn job_error(&self, id: i32, err: String, file_num: i32);
+     fn job_done(&self, id: i32, file_num: i32);
++    /// ITKJ Remote: a short note shown on the transfer job's line, such as files it left out.
++    /// The text is the viewer's own; a name from the device in it must be made fit to show
++    /// (`itkj::display_device_name`).
++    fn job_note(&self, _id: i32, _note: String) {}
+     fn clear_all_jobs(&self);
+     fn new_message(&self, msg: String);
+     fn update_transfer_list(&self);

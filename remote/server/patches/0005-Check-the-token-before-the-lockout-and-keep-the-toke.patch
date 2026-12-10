@@ -1,0 +1,190 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 11:46:55 -0500
+Subject: [PATCH 5/5] Check the token before the lockout, and keep the token
+ key hbbs started with
+
+- A valid session token is accepted even from an address that is locked
+  out after failed checks. Before, someone sharing a technician's address
+  (an office, a carrier NAT) could lock the technician out by sending bad
+  tokens; the lockout now applies to failed checks only.
+- ITKJ_SERVER_URL over plain http is refused unless the host is on the
+  local network (a container name, host.docker.internal, localhost, or a
+  loopback, private, or link-local address) or ITKJ_ALLOW_HTTP_KEY_URL=1.
+- The first token key is kept until hbbs restarts. A refresh that brings a
+  different key is refused and logged, so whoever answers for the server
+  URL later cannot swap in a key of their own.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/itkj.rs | 106 ++++++++++++++++++++++++++++++++++++++++------------
+ 1 file changed, 83 insertions(+), 23 deletions(-)
+
+diff --git a/src/itkj.rs b/src/itkj.rs
+index 0797dd6..fd8e2ec 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -37,6 +37,7 @@ pub const ENV_TOKEN_PUBLIC_KEY: &str = "ITKJ_TOKEN_PUBLIC_KEY";
+ pub const ENV_SERVER_URL: &str = "ITKJ_SERVER_URL";
+ pub const ENV_ALLOW_NO_TOKEN: &str = "ITKJ_ALLOW_NO_TOKEN";
+ pub const ENV_TOKEN_FAIL_LIMIT: &str = "ITKJ_TOKEN_FAIL_LIMIT";
++pub const ENV_ALLOW_HTTP_KEY_URL: &str = "ITKJ_ALLOW_HTTP_KEY_URL";
+ 
+ const TOKEN_KEY_PATH: &str = "/remote/v1/token-key";
+ /// How often the key is fetched again once one has been obtained.
+@@ -317,14 +318,41 @@ pub fn parse_key_response(body: &[u8]) -> ResultType<sign::PublicKey> {
+     parse_public_key(&res.public_key).context("public_key")
+ }
+ 
+-fn token_key_url(server_url: &str) -> ResultType<String> {
++fn token_key_url(server_url: &str, allow_http: bool) -> ResultType<String> {
+     let base = server_url.trim().trim_end_matches('/');
+-    if !(base.starts_with("http://") || base.starts_with("https://")) {
++    if base.starts_with("http://") {
++        let host = reqwest::Url::parse(base)
++            .ok()
++            .and_then(|u| u.host_str().map(str::to_owned))
++            .unwrap_or_default();
++        if !allow_http && !is_local_host(&host) {
++            bail!(
++                "{ENV_SERVER_URL} uses plain http to {host}, which is not on this host's own network: anyone on the way could hand hbbs a key of their own. Use https://, or set {ENV_ALLOW_HTTP_KEY_URL}=1 to accept it"
++            );
++        }
++    } else if !base.starts_with("https://") {
+         bail!("{ENV_SERVER_URL} must start with http:// or https://");
+     }
+     Ok(format!("{base}{TOKEN_KEY_PATH}"))
+ }
+ 
++/// A host that plain http may reach without leaving the local network: a name without dots (a
++/// container on the same Docker network), host.docker.internal, localhost, and loopback,
++/// private, and link-local addresses.
++fn is_local_host(host: &str) -> bool {
++    let name = host.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
++    if name.is_empty() {
++        return false;
++    }
++    match name.parse::<IpAddr>() {
++        Ok(IpAddr::V4(ip)) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
++        Ok(IpAddr::V6(ip)) => {
++            ip.is_loopback() || (ip.segments()[0] & 0xfe00) == 0xfc00 || (ip.segments()[0] & 0xffc0) == 0xfe80
++        }
++        Err(_) => !name.contains('.') || name == "host.docker.internal" || name == "localhost",
++    }
++}
++
+ #[tokio::main(flavor = "current_thread")]
+ async fn fetch_key(url: &str) -> ResultType<sign::PublicKey> {
+     let client = reqwest::Client::builder()
+@@ -341,15 +369,26 @@ fn current_key() -> Option<sign::PublicKey> {
+     *TOKEN_KEY.read().unwrap_or_else(|e| e.into_inner())
+ }
+ 
+-fn set_key(key: sign::PublicKey, source: &str) {
++/// Takes the token key. The first key is kept until hbbs restarts: a refresh that brings a
++/// different one is refused (and logged each time), so whoever answers for the server URL later
++/// cannot swap in a key of their own.
++fn set_key(key: sign::PublicKey, source: &str) -> bool {
+     let mut lock = TOKEN_KEY.write().unwrap_or_else(|e| e.into_inner());
+-    if *lock != Some(key) {
+-        let verb = if lock.is_some() { "changed" } else { "loaded" };
+-        log::info!(
+-            "ITKJ token key {verb} from {source}: {}",
+-            base64::encode(key.as_ref())
+-        );
+-        *lock = Some(key);
++    match *lock {
++        Some(current) if current == key => true,
++        Some(current) => {
++            log::error!(
++                "ITKJ token key from {source} changed to {}; keeping {} until hbbs is restarted. Restart it if the IT-Kajigger server's key really changed",
++                base64::encode(key.as_ref()),
++                base64::encode(current.as_ref())
++            );
++            false
++        }
++        None => {
++            log::info!("ITKJ token key loaded from {source}: {}", base64::encode(key.as_ref()));
++            *lock = Some(key);
++            true
++        }
+     }
+ }
+ 
+@@ -402,7 +441,7 @@ pub fn init() -> ResultType<()> {
+             log::info!("{ENV_SERVER_URL} is not used for the token key because {ENV_TOKEN_PUBLIC_KEY} is set");
+         }
+     } else if let Some(server_url) = env(ENV_SERVER_URL) {
+-        let url = token_key_url(&server_url)?;
++        let url = token_key_url(&server_url, env(ENV_ALLOW_HTTP_KEY_URL).as_deref() == Some("1"))?;
+         // The fetch runs on its own thread (it brings its own runtime); the first attempt is
+         // waited for, so a key that is available is in place before hbbs listens.
+         let (first_attempt_done, first_attempt) = std::sync::mpsc::channel();
+@@ -544,18 +583,23 @@ pub fn authorize(
+     }
+     let ip = addr.ip();
+     let now = Instant::now();
+-    if FAILURES
+-        .lock()
+-        .unwrap_or_else(|e| e.into_inner())
+-        .is_locked_out(ip, now)
+-    {
+-        // Logged once, when the lockout starts.
+-        return Err(Refusal::Throttled);
+-    }
++    // The token is checked first: a valid one is accepted even from a locked-out address, so
++    // someone sharing a technician's address (the same office, the same carrier NAT) cannot lock
++    // the technician out by sending bad tokens. Guessing a signature is hopeless either way; the
++    // lockout only spares the log and the checks.
+     let checked = match current_key() {
+         Some(key) => verify_token(token, requested_id, &key, unix_now()),
+         None => Err(Refusal::NoKey),
+     };
++    if checked.is_err()
++        && FAILURES
++            .lock()
++            .unwrap_or_else(|e| e.into_inner())
++            .is_locked_out(ip, now)
++    {
++        // Logged once, when the lockout starts.
++        return Err(Refusal::Throttled);
++    }
+     match checked {
+         Ok(session) => {
+             log::info!(
+@@ -879,15 +923,31 @@ mod tests {
+     #[test]
+     fn token_key_url_is_built_from_the_server_url() {
+         assert_eq!(
+-            token_key_url("https://rmm.example.com").unwrap(),
++            token_key_url("https://rmm.example.com", false).unwrap(),
+             "https://rmm.example.com/remote/v1/token-key"
+         );
+         assert_eq!(
+-            token_key_url(" http://kajigger:8080// ").unwrap(),
++            token_key_url(" http://kajigger:8080// ", false).unwrap(),
+             "http://kajigger:8080/remote/v1/token-key"
+         );
+-        assert!(token_key_url("rmm.example.com").is_err());
+-        assert!(token_key_url("file:///etc/passwd").is_err());
++        assert!(token_key_url("rmm.example.com", false).is_err());
++        assert!(token_key_url("file:///etc/passwd", false).is_err());
++        // Plain http only on the local network, unless allowed.
++        for local in [
++            "http://host.docker.internal:8080",
++            "http://192.168.10.5:8080",
++            "http://10.0.0.2",
++            "http://127.0.0.1:8080/x",
++            "http://[::1]:8080",
++            "http://[fd00::5]:8080",
++            "http://localhost",
++        ] {
++            assert!(token_key_url(local, false).is_ok(), "{local}");
++        }
++        for remote in ["http://rmm.example.com", "http://8.8.8.8:8080", "http://[2001:db8::1]:80"] {
++            assert!(token_key_url(remote, false).is_err(), "{remote}");
++            assert!(token_key_url(remote, true).is_ok(), "{remote} with the override");
++        }
+     }
+ 
+     #[test]

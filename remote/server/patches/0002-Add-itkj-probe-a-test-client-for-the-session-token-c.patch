@@ -1,0 +1,587 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 19:28:32 -0500
+Subject: [PATCH 2/3] Add itkj-probe, a test client for the session token check
+
+A small binary that speaks the real rendezvous and relay protocol:
+
+- punch / relay play the controlling side and print what hbbs answers
+  with and without a token (exit status 0 accepted, 3 refused);
+- peer registers an ID like a device and prints what hbbs forwards to
+  it, including the audit reference and permissions hbbs stamped;
+- keygen / token issue test tokens when the IT-Kajigger server is not
+  there to do it.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ Cargo.toml        |   4 +
+ src/itkj_probe.rs | 545 ++++++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 549 insertions(+)
+ create mode 100644 src/itkj_probe.rs
+
+diff --git a/Cargo.toml b/Cargo.toml
+index c3889e9..83779d2 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -14,6 +14,10 @@ path = "src/hbbr.rs"
+ name = "rustdesk-utils"
+ path = "src/utils.rs"
+ 
++[[bin]]
++name = "itkj-probe"
++path = "src/itkj_probe.rs"
++
+ # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+ 
+ [dependencies]
+diff --git a/src/itkj_probe.rs b/src/itkj_probe.rs
+new file mode 100644
+index 0000000..9b887b9
+--- /dev/null
++++ b/src/itkj_probe.rs
+@@ -0,0 +1,545 @@
++//! itkj-probe: a small test client for the ITKJ Remote rendezvous and relay servers.
++//!
++//! It speaks the real protocol, so it shows what hbbs answers with and without a session
++//! token: `punch` and `relay` play the controlling side, `peer` plays a registered device, and
++//! `keygen` / `token` stand in for the IT-Kajigger server when it is not there to issue tokens.
++
++use hbb_common::{
++    anyhow::{anyhow, Context},
++    bail,
++    bytes::Bytes,
++    protobuf::{Message as _, MessageField},
++    rendezvous_proto::*,
++    tcp::FramedStream,
++    tokio::{self, net::lookup_host},
++    udp::FramedSocket,
++    AddrMangle, ResultType,
++};
++use hbbs::itkj;
++use sodiumoxide::crypto::{hash::sha256, sign};
++use std::{
++    collections::HashMap,
++    net::SocketAddr,
++    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
++};
++
++const USAGE: &str = "itkj-probe: test client for the ITKJ Remote rendezvous and relay servers
++
++  itkj-probe keygen --out FILE
++      Writes a new Ed25519 private key for signing test tokens to FILE and prints the public
++      key (the value for ITKJ_TOKEN_PUBLIC_KEY).
++
++  itkj-probe token --key-file FILE --id ID [--ttl SECONDS] [--exp UNIX_SECONDS] [--sid TEXT]
++                   [--perm clipboard=false,file_transfer=true,audio=false]
++      Prints a session token for ID signed with the key in FILE (default --ttl 120).
++
++  itkj-probe peer --server HOST[:PORT] --id ID [--key SERVER_KEY] [--relay HOST[:PORT]]
++                  [--seconds N]
++      Registers ID like a device would and answers what hbbs forwards to it (default 60 s).
++      Prints the audit reference and permissions hbbs stamped on each forwarded request.
++
++  itkj-probe punch --server HOST[:PORT] --key SERVER_KEY --id ID [--token TOKEN]
++      Sends a PunchHoleRequest for ID like a controlling client would and prints the answer.
++
++  itkj-probe relay --server HOST[:PORT] --key SERVER_KEY --id ID [--token TOKEN]
++                   [--relay HOST[:PORT]] [--claim-permissions]
++      Sends a RequestRelay for ID, then meets the peer on the relay server and exchanges a
++      message through it. --claim-permissions adds an audit reference and force-enabled
++      permissions of the requester's own making, which hbbs must not pass on.
++
++  Exit status: 0 accepted, 3 refused, 4 no answer, 1 anything else.";
++
++const VERSION: &str = "1.4.5";
++const EXIT_REFUSED: i32 = 3;
++const EXIT_NO_ANSWER: i32 = 4;
++const RENDEZVOUS_PORT: u16 = 21116;
++const RELAY_PORT: u16 = 21117;
++const PING: &[u8] = b"itkj-probe ping";
++const PONG: &[u8] = b"itkj-probe pong";
++const FLAGS: &[&str] = &["claim-permissions"];
++
++struct Args(HashMap<String, String>);
++
++impl Args {
++    fn parse(args: &[String]) -> ResultType<Self> {
++        let mut map = HashMap::new();
++        let mut it = args.iter();
++        while let Some(arg) = it.next() {
++            let Some(name) = arg.strip_prefix("--") else {
++                bail!("unexpected argument {arg:?}");
++            };
++            if FLAGS.contains(&name) {
++                map.insert(name.to_owned(), "1".to_owned());
++            } else {
++                let value = it.next().with_context(|| format!("--{name} needs a value"))?;
++                map.insert(name.to_owned(), value.to_owned());
++            }
++        }
++        Ok(Self(map))
++    }
++
++    fn get(&self, name: &str) -> Option<&str> {
++        self.0.get(name).map(|v| v.as_str())
++    }
++
++    fn required(&self, name: &str) -> ResultType<&str> {
++        self.get(name).with_context(|| format!("--{name} is required"))
++    }
++
++    fn flag(&self, name: &str) -> bool {
++        self.0.contains_key(name)
++    }
++}
++
++/// `host` or `host:port` (IPv6 as `[addr]:port`) to `host:port`.
++fn with_port(host: &str, port: u16) -> String {
++    match host.rsplit_once(':') {
++        Some((h, _)) if !h.contains(':') || h.ends_with(']') => host.to_owned(),
++        _ => format!("{host}:{port}"),
++    }
++}
++
++fn host_of(host_port: &str) -> &str {
++    host_port.rsplit_once(':').map(|(h, _)| h).unwrap_or(host_port)
++}
++
++fn unix_now() -> i64 {
++    SystemTime::now()
++        .duration_since(UNIX_EPOCH)
++        .map(|d| d.as_secs() as i64)
++        .unwrap_or_default()
++}
++
++fn keygen(args: &Args) -> ResultType<i32> {
++    use std::io::Write;
++    let out = args.required("out")?;
++    let (pk, sk) = sign::gen_keypair();
++    let mut options = std::fs::OpenOptions::new();
++    options.write(true).create_new(true);
++    #[cfg(unix)]
++    {
++        use std::os::unix::fs::OpenOptionsExt;
++        options.mode(0o600);
++    }
++    options
++        .open(out)
++        .with_context(|| format!("Failed to create {out} (it must not exist yet)"))?
++        .write_all(base64::encode(&sk.0[..]).as_bytes())?;
++    println!("{}", base64::encode(pk.as_ref()));
++    Ok(0)
++}
++
++fn token(args: &Args) -> ResultType<i32> {
++    let key_file = args.required("key-file")?;
++    let id = args.required("id")?;
++    let sk = base64::decode(std::fs::read_to_string(key_file)?.trim())
++        .ok()
++        .and_then(|b| sign::SecretKey::from_slice(&b))
++        .with_context(|| format!("{key_file} does not hold a base64 Ed25519 private key"))?;
++    let exp = match args.get("exp") {
++        Some(exp) => exp.parse().context("--exp")?,
++        None => unix_now() + args.get("ttl").unwrap_or("120").parse::<i64>().context("--ttl")?,
++    };
++    let perm = match args.get("perm") {
++        Some(list) => {
++            let mut perm = serde_json::Map::new();
++            for item in list.split(',') {
++                let (name, value) = item.split_once('=').context("--perm takes name=true|false,...")?;
++                perm.insert(name.to_owned(), value.parse::<bool>().context("--perm")?.into());
++            }
++            Some(serde_json::Value::Object(perm))
++        }
++        None => None,
++    };
++    let sid = args.get("sid").unwrap_or("itkj-probe-session");
++    println!("{}", itkj::sign_token(&itkj::token_payload(sid, id, exp, perm), &sk));
++    Ok(0)
++}
++
++/// What hbbs stamped on a request it forwarded to the device.
++fn stamps(
++    permissions: &MessageField<ControlPermissions>,
++    context: &MessageField<ControlledContext>,
++) -> String {
++    let audit_ref = context
++        .as_ref()
++        .map(|c| format!("{:?}", c.conn_audit_ref))
++        .unwrap_or_else(|| "none".to_owned());
++    let permissions = match permissions.as_ref().map(|p| p.permissions).unwrap_or(0) {
++        0 => "none".to_owned(),
++        bits => {
++            use control_permissions::Permission::*;
++            let names = [
++                (keyboard, "keyboard"),
++                (clipboard, "clipboard"),
++                (file, "file"),
++                (audio, "audio"),
++                (camera, "camera"),
++                (terminal, "terminal"),
++                (tunnel, "tunnel"),
++                (restart, "restart"),
++                (recording, "recording"),
++                (block_input, "block_input"),
++            ];
++            let mut set = Vec::new();
++            for (permission, name) in names {
++                match (bits >> (permission as u64 * 2)) & 0b11 {
++                    1 => set.push(format!("{name}=disable")),
++                    2 => set.push(format!("{name}=enable")),
++                    _ => {}
++                }
++            }
++            format!("{} (bitmap {bits:#b})", set.join(" "))
++        }
++    };
++    format!("audit reference {audit_ref}, permissions {permissions}")
++}
++
++/// The next message that is not a key exchange offer (some servers send one unasked).
++async fn next_message(conn: &mut FramedStream, ms: u64) -> Option<RendezvousMessage> {
++    let deadline = Instant::now() + Duration::from_millis(ms);
++    loop {
++        let left = deadline.saturating_duration_since(Instant::now()).as_millis() as u64;
++        if left == 0 {
++            return None;
++        }
++        let bytes = conn.next_timeout(left).await?.ok()?;
++        match RendezvousMessage::parse_from_bytes(&bytes) {
++            Ok(RendezvousMessage {
++                union: Some(rendezvous_message::Union::KeyExchange(_)),
++                ..
++            }) => continue,
++            Ok(msg) => return Some(msg),
++            Err(_) => return None,
++        }
++    }
++}
++
++fn no_answer() -> i32 {
++    println!("RESULT: NO ANSWER within 10 seconds (hbbs passed the request on but no device answered, or the connection was closed)");
++    EXIT_NO_ANSWER
++}
++
++async fn punch(args: &Args) -> ResultType<i32> {
++    let key = args.required("key")?;
++    let id = args.required("id")?;
++    let server = with_port(args.required("server")?, RENDEZVOUS_PORT);
++    let mut conn = FramedStream::new(server.as_str(), None, 5_000).await?;
++    let mut msg_out = RendezvousMessage::new();
++    msg_out.set_punch_hole_request(PunchHoleRequest {
++        id: id.to_owned(),
++        token: args.get("token").unwrap_or_default().to_owned(),
++        nat_type: NatType::ASYMMETRIC.into(),
++        licence_key: key.to_owned(),
++        version: VERSION.to_owned(),
++        ..Default::default()
++    });
++    conn.send(&msg_out).await?;
++    println!(
++        "sent PunchHoleRequest for ID {id} to {server} {}",
++        if args.get("token").is_some() { "with a token" } else { "without a token" }
++    );
++    match next_message(&mut conn, 10_000).await.and_then(|m| m.union) {
++        Some(rendezvous_message::Union::PunchHoleResponse(ph)) => {
++            if !ph.socket_addr.is_empty() {
++                println!(
++                    "RESULT: ACCEPTED. The device answered through hbbs: address {}{}, relay server {:?}, signed device key {}",
++                    AddrMangle::decode(&ph.socket_addr),
++                    if ph.is_local() { " (its local address: same network)" } else { "" },
++                    ph.relay_server,
++                    if ph.pk.is_empty() { "absent" } else { "present" },
++                );
++                return Ok(0);
++            }
++            if !ph.other_failure.is_empty() {
++                println!("RESULT: REFUSED. The viewer shows: {:?}", ph.other_failure);
++                return Ok(EXIT_REFUSED);
++            }
++            match ph.failure.enum_value() {
++                Ok(punch_hole_response::Failure::ID_NOT_EXIST) => {
++                    println!("RESULT: ACCEPTED by the token check; the viewer shows: \"ID does not exist\"");
++                    Ok(0)
++                }
++                Ok(punch_hole_response::Failure::OFFLINE) => {
++                    println!("RESULT: ACCEPTED by the token check; the viewer shows: \"Remote desktop is offline\"");
++                    Ok(0)
++                }
++                Ok(punch_hole_response::Failure::LICENSE_MISMATCH) => {
++                    println!("RESULT: REFUSED. The viewer shows: \"Key mismatch\"");
++                    Ok(EXIT_REFUSED)
++                }
++                other => {
++                    println!("RESULT: REFUSED. Failure {other:?}");
++                    Ok(EXIT_REFUSED)
++                }
++            }
++        }
++        Some(other) => bail!("unexpected answer: {other:?}"),
++        None => Ok(no_answer()),
++    }
++}
++
++async fn connect_relay(relay: &str, key: &str, uuid: &str) -> ResultType<FramedStream> {
++    let mut conn = FramedStream::new(relay, None, 5_000).await?;
++    let mut msg_out = RendezvousMessage::new();
++    msg_out.set_request_relay(RequestRelay {
++        licence_key: key.to_owned(),
++        uuid: uuid.to_owned(),
++        ..Default::default()
++    });
++    conn.send(&msg_out).await?;
++    Ok(conn)
++}
++
++async fn relay(args: &Args) -> ResultType<i32> {
++    let key = args.required("key")?;
++    let id = args.required("id")?;
++    let server = with_port(args.required("server")?, RENDEZVOUS_PORT);
++    let relay_server = match args.get("relay") {
++        Some(relay) => with_port(relay, RELAY_PORT),
++        None => with_port(host_of(&server), RELAY_PORT),
++    };
++    let uuid = uuid::Uuid::new_v4().to_string();
++    let mut conn = FramedStream::new(server.as_str(), None, 5_000).await?;
++    let mut request = RequestRelay {
++        id: id.to_owned(),
++        token: args.get("token").unwrap_or_default().to_owned(),
++        uuid: uuid.clone(),
++        relay_server: relay_server.clone(),
++        ..Default::default()
++    };
++    if args.flag("claim-permissions") {
++        // Everything enabled (2 in every two-bit slot) and an audit reference of our own.
++        request.control_permissions = MessageField::some(ControlPermissions {
++            permissions: 0xAAAA_AAAA,
++            ..Default::default()
++        });
++        request.controlled_context = MessageField::some(ControlledContext {
++            conn_audit_ref: "forged-by-the-requester".to_owned(),
++            ..Default::default()
++        });
++    }
++    let mut msg_out = RendezvousMessage::new();
++    msg_out.set_request_relay(request);
++    conn.send(&msg_out).await?;
++    println!(
++        "sent RequestRelay for ID {id} to {server} {}{} (pair {uuid} on {relay_server})",
++        if args.get("token").is_some() { "with a token" } else { "without a token" },
++        if args.flag("claim-permissions") { ", claiming permissions of its own" } else { "" },
++    );
++    match next_message(&mut conn, 10_000).await.and_then(|m| m.union) {
++        Some(rendezvous_message::Union::RelayResponse(rr)) => {
++            if !rr.refuse_reason.is_empty() {
++                println!("RESULT: REFUSED. The viewer shows: {:?}", rr.refuse_reason);
++                return Ok(EXIT_REFUSED);
++            }
++            println!("hbbs passed the request on and the device agreed to the relay");
++        }
++        Some(other) => bail!("unexpected answer: {other:?}"),
++        None => return Ok(no_answer()),
++    }
++    let mut relayed = connect_relay(&relay_server, key, &uuid).await?;
++    relayed.send_bytes(Bytes::from_static(PING)).await?;
++    match relayed.next_timeout(10_000).await {
++        Some(Ok(bytes)) if &bytes[..] == PONG => {
++            println!("RESULT: ACCEPTED. Paired with the device on {relay_server} and exchanged a message through the relay");
++            Ok(0)
++        }
++        _ => {
++            println!("RESULT: hbbs accepted the request, but nothing came back through the relay {relay_server}");
++            Ok(1)
++        }
++    }
++}
++
++async fn send_tcp(server: &str, msg: &RendezvousMessage) -> ResultType<SocketAddr> {
++    let mut conn = FramedStream::new(server, None, 5_000).await?;
++    conn.send(msg).await?;
++    // Let it reach the server before the connection goes away.
++    tokio::time::sleep(Duration::from_millis(200)).await;
++    Ok(conn.local_addr())
++}
++
++async fn peer(args: &Args) -> ResultType<i32> {
++    let id = args.required("id")?.to_owned();
++    let server = with_port(args.required("server")?, RENDEZVOUS_PORT);
++    let key = args.get("key").unwrap_or_default().to_owned();
++    let seconds: u64 = args.get("seconds").unwrap_or("60").parse().context("--seconds")?;
++    let relay_override = args.get("relay").map(|r| with_port(r, RELAY_PORT));
++    let server_addr = lookup_host(server.as_str())
++        .await?
++        .next()
++        .context("the server name does not resolve")?;
++    // The same ID always registers with the same uuid and key, as a real device does;
++    // hbbs refuses an ID that comes back with different ones.
++    let seed = sha256::hash(format!("itkj-probe peer {id}").as_bytes());
++    let (pk, _) = sign::keypair_from_seed(&sign::Seed(seed.0));
++    let uuid = sha256::hash(format!("itkj-probe uuid {id}").as_bytes()).0[..16].to_vec();
++
++    let local = if server_addr.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
++    let mut socket = FramedSocket::new(local).await?;
++    let mut register = RendezvousMessage::new();
++    register.set_register_peer(RegisterPeer {
++        id: id.clone(),
++        ..Default::default()
++    });
++    let deadline = tokio::time::sleep(Duration::from_secs(seconds));
++    tokio::pin!(deadline);
++    let mut keep_alive = tokio::time::interval(Duration::from_secs(10));
++    let mut registered = false;
++    loop {
++        tokio::select! {
++            _ = &mut deadline => {
++                println!("peer {id}: done after {seconds} seconds");
++                return Ok(0);
++            }
++            _ = keep_alive.tick() => {
++                socket.send(&register, server_addr).await?;
++            }
++            received = socket.next() => {
++                let Some(Ok((bytes, _))) = received else { continue };
++                let Ok(msg) = RendezvousMessage::parse_from_bytes(&bytes) else { continue };
++                match msg.union {
++                    Some(rendezvous_message::Union::RegisterPeerResponse(res)) => {
++                        if res.request_pk {
++                            let mut msg_out = RendezvousMessage::new();
++                            msg_out.set_register_pk(RegisterPk {
++                                id: id.clone(),
++                                uuid: uuid.clone().into(),
++                                pk: pk.0.to_vec().into(),
++                                ..Default::default()
++                            });
++                            socket.send(&msg_out, server_addr).await?;
++                        } else if !registered {
++                            registered = true;
++                            println!("peer {id}: registered with {server} over UDP without a token, waiting for requests");
++                        }
++                    }
++                    Some(rendezvous_message::Union::RegisterPkResponse(res)) => {
++                        match res.result.enum_value() {
++                            Ok(register_pk_response::Result::OK) => {
++                                socket.send(&register, server_addr).await?;
++                            }
++                            other => bail!("peer {id}: the server refused the registration: {other:?}"),
++                        }
++                    }
++                    Some(rendezvous_message::Union::PunchHole(ph)) => {
++                        println!(
++                            "peer {id}: hbbs forwarded a punch hole request from {}: {}",
++                            AddrMangle::decode(&ph.socket_addr),
++                            stamps(&ph.control_permissions, &ph.controlled_context)
++                        );
++                        let mut msg_out = RendezvousMessage::new();
++                        msg_out.set_punch_hole_sent(PunchHoleSent {
++                            socket_addr: ph.socket_addr,
++                            id: id.clone(),
++                            relay_server: ph.relay_server,
++                            nat_type: NatType::ASYMMETRIC.into(),
++                            version: VERSION.to_owned(),
++                            ..Default::default()
++                        });
++                        send_tcp(&server, &msg_out).await?;
++                    }
++                    Some(rendezvous_message::Union::FetchLocalAddr(fla)) => {
++                        println!(
++                            "peer {id}: hbbs forwarded a punch hole request from {} (same network, so it asks for the local address): {}",
++                            AddrMangle::decode(&fla.socket_addr),
++                            stamps(&fla.control_permissions, &fla.controlled_context)
++                        );
++                        let mut conn = FramedStream::new(server.as_str(), None, 5_000).await?;
++                        let mut msg_out = RendezvousMessage::new();
++                        msg_out.set_local_addr(LocalAddr {
++                            socket_addr: fla.socket_addr,
++                            local_addr: AddrMangle::encode(conn.local_addr()).into(),
++                            relay_server: fla.relay_server,
++                            id: id.clone(),
++                            version: VERSION.to_owned(),
++                            ..Default::default()
++                        });
++                        conn.send(&msg_out).await?;
++                        tokio::time::sleep(Duration::from_millis(200)).await;
++                    }
++                    Some(rendezvous_message::Union::RequestRelay(rr)) => {
++                        let relay_server = relay_override.clone().unwrap_or_else(|| {
++                            if rr.relay_server.is_empty() {
++                                with_port(host_of(&server), RELAY_PORT)
++                            } else {
++                                with_port(&rr.relay_server, RELAY_PORT)
++                            }
++                        });
++                        println!(
++                            "peer {id}: hbbs forwarded a relay request from {} (pair {} on {relay_server}): {}; token field {}, key field {}",
++                            AddrMangle::decode(&rr.socket_addr),
++                            rr.uuid,
++                            stamps(&rr.control_permissions, &rr.controlled_context),
++                            if rr.token.is_empty() { "empty" } else { "PRESENT" },
++                            if rr.licence_key.is_empty() { "empty" } else { "PRESENT" },
++                        );
++                        let mut msg_out = RendezvousMessage::new();
++                        msg_out.set_relay_response(RelayResponse {
++                            socket_addr: rr.socket_addr,
++                            version: VERSION.to_owned(),
++                            ..Default::default()
++                        });
++                        send_tcp(&server, &msg_out).await?;
++                        let key = key.clone();
++                        let id = id.clone();
++                        tokio::spawn(async move {
++                            let outcome: ResultType<()> = async {
++                                let mut relayed = connect_relay(&relay_server, &key, &rr.uuid).await?;
++                                match relayed.next_timeout(15_000).await {
++                                    Some(Ok(bytes)) if &bytes[..] == PING => {
++                                        relayed.send_bytes(Bytes::from_static(PONG)).await?;
++                                        tokio::time::sleep(Duration::from_millis(200)).await;
++                                        println!("peer {id}: answered the controlling side through the relay");
++                                        Ok(())
++                                    }
++                                    _ => Err(anyhow!("nothing arrived through the relay")),
++                                }
++                            }
++                            .await;
++                            if let Err(err) = outcome {
++                                println!("peer {id}: relay leg failed: {err}");
++                            }
++                        });
++                    }
++                    _ => {}
++                }
++            }
++        }
++    }
++}
++
++#[tokio::main(flavor = "current_thread")]
++async fn run(command: &str, args: &Args) -> ResultType<i32> {
++    match command {
++        "peer" => peer(args).await,
++        "punch" => punch(args).await,
++        "relay" => relay(args).await,
++        _ => bail!("unknown command {command:?}\n\n{USAGE}"),
++    }
++}
++
++fn main() {
++    let args: Vec<String> = std::env::args().skip(1).collect();
++    let Some(command) = args.first().map(|c| c.as_str()) else {
++        println!("{USAGE}");
++        std::process::exit(1);
++    };
++    if matches!(command, "-h" | "--help" | "help") {
++        println!("{USAGE}");
++        return;
++    }
++    let outcome = Args::parse(&args[1..]).and_then(|args| match command {
++        "keygen" => keygen(&args),
++        "token" => token(&args),
++        _ => run(command, &args),
++    });
++    match outcome {
++        Ok(code) => std::process::exit(code),
++        Err(err) => {
++            eprintln!("itkj-probe: {err:#}");
++            std::process::exit(1);
++        }
++    }
++}

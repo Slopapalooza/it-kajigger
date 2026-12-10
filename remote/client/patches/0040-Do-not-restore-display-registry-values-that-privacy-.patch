@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 21:51:48 -0500
+Subject: [PATCH 40/54] Do not restore display registry values that privacy
+ mode never saved
+
+When the server process starts it writes a saved registry value back
+under HKLM (the monitor connectivity that upstream's virtual display
+privacy mode changes and records in the `reg_recovery` option). This
+build has no privacy mode, so there is never anything legitimate to
+restore, while the value comes from the settings: a process that could
+write options (until the previous commits, any process of the signed-in
+user) chose what SYSTEM wrote there. Upstream's fix for CVE-2026-131827
+checks the target key; this skips the restore altogether.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/core_main.rs | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/src/core_main.rs b/src/core_main.rs
+index deea6dc0c..e5881c37b 100644
+--- a/src/core_main.rs
++++ b/src/core_main.rs
+@@ -427,8 +427,13 @@ pub fn core_main() -> Option<CoreMainAction> {
+                     .ok();
+                 hbb_common::allow_err!(crate::run_me(vec!["--tray"]));
+             }
++            // ITKJ Remote: this restores display registry values saved by upstream's virtual
++            // display privacy mode, which this build does not have. Skipped, so whatever ends up
++            // in the saved value is never written to the registry by SYSTEM.
+             #[cfg(windows)]
+-            crate::privacy_mode::restore_reg_connectivity(true, false);
++            if crate::itkj::is_privacy_mode_available() {
++                crate::privacy_mode::restore_reg_connectivity(true, false);
++            }
+             #[cfg(any(target_os = "linux", target_os = "windows"))]
+             {
+                 crate::start_server(true, false);

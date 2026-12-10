@@ -1,0 +1,9 @@
+{
+  "body": {
+    "challenge_id": "c4a11e90-0000-4000-8000-000000000001",
+    "local_challenge_id": "10ca1c4a-0000-4000-8000-000000000001",
+    "reason_code": "",
+    "state": "approved"
+  },
+  "kind": "login_challenge_state"
+}

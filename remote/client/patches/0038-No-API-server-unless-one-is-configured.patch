@@ -1,0 +1,75 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 21:51:12 -0500
+Subject: [PATCH 38/54] No API server unless one is configured
+
+Patch 0003 removed upstream's fallback to its own API server, but an
+empty `api-server` option still meant `http://<rendezvous host>:21114`.
+The agent leaves the option empty when IT-Kajigger gives it no report
+address (the server sends none while it has no report key), so the
+device then sent every connection, file, and chat report in clear text
+to port 21114 of the rendezvous host, and closed connections when the
+heartbeat's answer from there said so. That also contradicted patch
+0027, which says nothing is posted without an API server.
+
+An empty option now means no API server: nothing is reported and no
+heartbeat is sent.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/common.rs | 14 ++++++++++++--
+ src/itkj.rs   |  8 ++++++++
+ 2 files changed, 20 insertions(+), 2 deletions(-)
+
+diff --git a/src/common.rs b/src/common.rs
+index f8ba1c04d..0cca2958f 100644
+--- a/src/common.rs
++++ b/src/common.rs
+@@ -1319,6 +1319,13 @@ fn get_api_server_(api: String, custom: String) -> String {
+     if !api.is_empty() {
+         return api.to_owned();
+     }
++    // ITKJ Remote: no API server unless one is configured. Upstream derives
++    // `http://<rendezvous host>:21114` when none is set, and the device would send its
++    // connection and chat reports there in clear text and close connections on the answer.
++    // The agent leaves the address empty when IT-Kajigger has none to give.
++    if !crate::itkj::derives_api_server() {
++        return "".to_owned();
++    }
+     let s0 = get_custom_rendezvous_server(custom);
+     if !s0.is_empty() {
+         let s = crate::increase_port(&s0, -2);
+@@ -3226,9 +3233,12 @@ mod tests {
+ 
+     #[test]
+     fn test_api_server_from_bare_ipv6_rendezvous_server() {
++        // ITKJ Remote: no API server is derived from the rendezvous server.
++        assert_eq!(get_api_server_("".to_owned(), "2001:db8::1".to_owned()), "");
++        assert_eq!(get_api_server_("".to_owned(), "rmm.example.com".to_owned()), "");
+         assert_eq!(
+-            get_api_server_("".to_owned(), "2001:db8::1".to_owned()),
+-            "http://[2001:db8::1]:21114"
++            get_api_server_("https://rmm.example.com/remote/v1/d/1.x".to_owned(), "rmm.example.com".to_owned()),
++            "https://rmm.example.com/remote/v1/d/1.x"
+         );
+     }
+ 
+diff --git a/src/itkj.rs b/src/itkj.rs
+index 9a65970f5..25c4c697a 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -171,6 +171,14 @@ pub fn api_over_rendezvous_link() -> bool {
+     false
+ }
+ 
++/// Whether an empty API server option means "the rendezvous host on port 21114, over plain
++/// http", as upstream has it. Never here: an empty option means no API server, so nothing is
++/// reported and no heartbeat is sent.
++#[inline]
++pub fn derives_api_server() -> bool {
++    false
++}
++
+ /// What a connection may use only when its IT-Kajigger session token allows it. The token
+ /// already denies each of these per connection; on the device they default to off as well, so
+ /// that a connection whose token says nothing about one never falls back to upstream's "on".

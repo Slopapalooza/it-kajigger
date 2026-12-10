@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 14:49:12 -0500
+Subject: [PATCH 99/99] Tests: the itkj unit tests pass in both flavors
+
+Two tests from earlier review passes asserted the host's behavior
+whatever the flavor (one even asserted that the tests are built as the
+host), so the itkj unit tests failed when built as the viewer: a session
+token narrowed by the device's settings, and the connection window's
+message filter, which exist only on the host. Both tests now check each
+flavor's own rule. No program code changes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/itkj.rs | 16 +++++++++++-----
+ 1 file changed, 11 insertions(+), 5 deletions(-)
+
+diff --git a/src/itkj.rs b/src/itkj.rs
+index 07950a14a..cb18e347b 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -1745,11 +1745,15 @@ pub(crate) mod tests {
+ 
+     #[test]
+     fn a_session_token_can_only_narrow_what_the_device_allows() {
+-        assert!(is_host(), "the unit tests are built as the host");
+         assert!(session_permission(true, true));
+-        assert!(!session_permission(true, false), "a token cannot turn on what the device turns off");
+         assert!(!session_permission(false, true));
+         assert!(!session_permission(false, false));
++        // On the host the device's setting narrows the token; the viewer has no device setting.
++        assert_eq!(
++            session_permission(true, false),
++            !is_host(),
++            "a token cannot turn on what the device turns off"
++        );
+         for name in ["keyboard", "clipboard", "audio", "file", "restart", "recording", "block_input", "privacy_mode"] {
+             assert!(permission_option(name).is_some(), "{name}");
+         }
+@@ -2214,9 +2218,11 @@ pub(crate) mod tests {
+         assert!(forwards_from_connection_window(&bytes(action)));
+         let mut msgbox = Message::new();
+         msgbox.set_message_box(MessageBox::new());
+-        assert!(!forwards_from_connection_window(&bytes(msgbox)));
+-        assert!(!forwards_from_connection_window(&bytes(Message::new())));
+-        assert!(!forwards_from_connection_window(&[0xff, 0xff, 0xff]));
++        // Only the host has a connection window whose messages are filtered.
++        let filtered = is_host();
++        assert_eq!(forwards_from_connection_window(&bytes(msgbox)), !filtered);
++        assert_eq!(forwards_from_connection_window(&bytes(Message::new())), !filtered);
++        assert_eq!(forwards_from_connection_window(&[0xff, 0xff, 0xff]), !filtered);
+     }
+ 
+     #[test]

@@ -1,0 +1,6 @@
+{
+  "id": 1,
+  "ok": true,
+  "attempt_id": "c3f1a9d2-4b6e-4f8a-9d21-7e5c0b3a8f44",
+  "status": { "seq": 1, "phase": "checking", "text": "Checking with IT...", "detail": null, "yes": "none", "reason_needed": false, "auto_continue": false }
+}

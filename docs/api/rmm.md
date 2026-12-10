@@ -1,0 +1,996 @@
+# RMM and core API reference
+
+All paths are under `/api/v1`. JSON, `snake_case`. Lists return `{ "items": [...], "total": n }` and accept
+`q`, `limit`, `offset` unless noted. Errors are `{ "error": "message", "code"?: "...", "fields"?: {...} }`.
+Writes need the header `X-Requested-With: kajigger` (the UI's `api()` helper adds it). Timestamps are RFC 3339.
+
+## Core
+
+| Method | Path | Notes |
+|---|---|---|
+| GET | `/auth/status` | `{needs_setup, user|null, company_name, sso: {enabled, label, password_login}}`. `user`: `id, email, name, role` (access level: admin, technician, readonly), `role_name, permissions[], all_clients, client_ids[], totp_enabled, has_password, sso_linked, preferences` |
+| POST | `/auth/login` | Needs `X-Requested-With: kajigger`, like `/auth/setup` and `/auth/logout`. `{email, password, code?}`; 401 code `totp_required` / `totp_invalid` / `invalid_credentials`; 403 code `sso_required` when single sign-on allows passwords for administrators only |
+| GET | `/auth/sso/start?next=/path` | Browser navigation (not JSON): redirects to the identity provider. See "Access control" below |
+| GET | `/auth/sso/callback` | The identity provider's redirect URI. Signs in and redirects to `next`, or to `/login?sso_error=<message>` |
+| POST | `/auth/logout` | |
+| PATCH | `/me` | `{name?, preferences?: object (merged)}` |
+| POST | `/me/password` | `{current, new}` (12+ characters) |
+| POST | `/me/totp/setup` | -> `{secret, url}` (otpauth URL for a QR code); then `POST /me/totp/enable {code}`; `POST /me/totp/disable {password}` |
+| GET | `/users` | `id, email, name, role` (level), `role_id, role_name, role_builtin, client_access (all|selected), client_ids[], totp_enabled, disabled, has_password, sso_linked, last_login_at, created_at` |
+| POST | `/users` | admin. `{name, email, password?, role_id (or role: admin|technician|readonly), client_access?, client_ids?}`. The password may be left out only while single sign-on is on |
+| PATCH | `/users/{id}` | admin. `{name?, email?, role_id?, client_access?, client_ids?, disabled?, password?, reset_totp?, unlink_sso?}` |
+| DELETE | `/users/{id}` | admin |
+| GET | `/roles` | `{items: [{id, name, description, permissions[], builtin (admin|technician|readonly|null), level, users}], total, permissions: [{key, group, label, help, write, all_clients?}]}` (the catalog) |
+| POST / PATCH | `/roles`, `/roles/{id}` | admin. `{name, description?, permissions[]}`. The Administrator role's permissions cannot change; no other role can have `admin` |
+| DELETE | `/roles/{id}` | admin. 409 for built-in roles and roles still given to technicians |
+| GET / PUT | `/sso/settings` | admin. `{config: {enabled, issuer, client_id, label, allowed_domains[], auto_create, default_role_id, password_login (all|admins), mfa_acr_values[]}, has_client_secret, callback_url, start_url}`. PUT the config fields plus `client_secret` (omit to keep) or `clear_client_secret`. The audit entry names a changed `issuer` and `mfa_acr_values`, old and new |
+| POST | `/sso/test` | admin. `{issuer?}` -> `{ok, error?, authorization_endpoint?, token_endpoint?}` (OpenID Connect discovery) |
+| GET/POST | `/clients/` | crud. Fields: `name*, abbreviation, type, website, phone, email, address, city, state, postal_code, country, notes, hourly_rate, tags[], netbox_tenant_id, netbox_tenant_slug, netbox_tenant_name, device_approval (automatic|manual)`. Rows add `contact_count, device_count, devices_online, open_tickets, open_alerts`. `?archived=1` |
+| GET/PATCH/DELETE | `/clients/{id}` | DELETE archives; `POST /clients/{id}/restore` |
+| GET | `/clients/{id}/overview` | `{counts, expiring[], tickets[], activity[]}` |
+| GET | `/dashboard` | `{counts, clients[], alerts[], activity[]}` |
+| GET | `/search?q=` | `{results: [{type, id, title, subtitle, client_id}]}` |
+| GET/PUT | `/settings/{key}` | key in `company`, `tickets`, `rmm`; free-form object. PUT is admin. `company`: `{name, phone, email, website, address}`. `tickets`: `{autoclose_hours}` |
+| GET | `/audit` | filters `client_id, user_id, entity_type, q`. Rows: `ts,user_name,client_name,action,entity_type,entity_id,summary,ip` |
+| GET | `/activities` | filters `client_id, device_id, user_id, kind (prefix), severity, q`. Rows: `ts,kind,severity (info|success|warning|error),message,device_id,device_name,client_id,client_name,user_name,data` |
+| GET/POST | `/api-keys` | POST `{name, expires_at?}` -> `{id, key}` (shown once). `DELETE /api-keys/{id}` |
+
+### Access control
+
+A technician's **role** is a named set of permissions (`GET /roles` returns the catalog). Every role-checked route is
+listed in the route table in `server/internal/access/access.go`, with the permission it needs; a write route that is
+not listed is for administrators only, and a test fails until it is listed. The built-in roles are Administrator
+(everything), Technician (everything except administration and deleting tickets), and Read-only (the `*.view`
+permissions and reports).
+
+**Client access**: a technician with `client_access: "selected"` works only with the clients in `client_ids`.
+Lists leave other clients' rows out, and the record in the path (`/tickets/12`, `/rmm/devices/7/...`), a
+`client_id` in the query string, and a `client_id`/`client_ids` in a JSON body are checked: another client's record
+answers 403 `you do not have access to this client`. Records without a client are left out too, except global
+knowledge base articles, shared vendors, folders, and files. Permissions that act on every client at once
+(`automation.edit`, `admin`) and creating clients are not available to these technicians, and the global NetBox
+object lists are limited to shared catalog models (manufacturers, device types, ...). Administrators always have
+every client.
+
+**Single sign-on** (OpenID Connect, authorization code with PKCE): the provider's redirect URI is `callback_url`.
+A technician already linked to the provider's subject signs in. Otherwise a technician with the same email is
+linked when the provider marks the email verified or its domain is in `allowed_domains`; otherwise, with
+`auto_create`, a technician is created with `default_role_id` (never Administrator) and no password. Technicians
+who sign in this way skip IT-Kajigger's own two-factor prompt (the identity provider handles it). With
+`password_login: "admins"` only administrators can still use a password.
+
+## Devices
+
+`GET /rmm/devices` filters: `client_id`, `q`, `role` (workstation|server), `health` (comma list of healthy,attention,unhealthy,unknown),
+`approval` (default approved; `pending`, `rejected`, `all`), `os` (contains), `policy_id` (devices the policy applies to), `folder_id` (the folder and its subfolders; the global level: every device), `tag`, `software` (has title containing),
+`missing_software`, `patch` (update id still needed), `group_id`, and booleans (`true`/`false`): `online`, `reboot_pending`, `isolated`,
+`maintenance`, `virtual`, `threats`, `alerts`, `patches_pending`, `patches_failed`. `sort`: `hostname, client, os, last_seen_at, health, last_user, role, created_at` (prefix `-` for descending).
+
+Device row: `id, client_id, client_name, hostname, display_name, description, role, os_family, os_name, os_version, os_build, arch, domain,
+manufacturer, model, serial, is_virtual, cpu_model, cpu_cores, ram_bytes, last_user, public_ip, local_ips[], agent_version, last_boot_at,
+last_seen_at, online, approval, folder_id (its folder; the client root when it sits there), reboot_pending, health, maintenance_until, maintenance_reason,
+in_maintenance, isolation_desired, isolation_actual, isolation_reason, metrics, patch_summary, netbox_object_type, netbox_object_id, tags[],
+created_at, open_alerts, active_threats, av_realtime, av_product`.
+
+- `metrics`: `{cpu_percent, mem_total, mem_used, uptime_seconds, volumes: [{name,label,fs,total,free}], net_rx_bps, net_tx_bps, logged_in_users[], last_user, reboot_pending}`
+- `patch_summary`: `{last_scan_at, last_install_at, pending, approved, failed, rejected}`
+
+`GET /rmm/devices/{id}` adds: `machine_id, mac_addresses[], timezone, last_inventory_at, notes, av, inventory, policy_version_applied,
+isolation_changed_at, isolation_changed_by_name, software_count, patches_pending, patches_approved, patches_failed, jobs_active, open_tickets,
+credential_count, connected, safe_mode?, connected_since?, effective_policy: {id (the strongest policy that applies, or null), name, policies (how many apply), agent_version}, folder_path ("Client › Folder › Subfolder"), netbox_url?`.
+
+- `inventory.system`: `{bios:{vendor,version,date}, disks:[{model,size,media_type,serial,health}], nics:[{name,description,mac,ips[],gateway,dns[],dhcp,speed_bps}], gpus:[{name,driver_version}], bitlocker:[{volume,protection_status}], tpm:{present,version}, secure_boot, ...}`
+- `av`: `{product, status:{am_service_enabled, antivirus_enabled, antispyware_enabled, realtime_enabled, behavior_monitor_enabled, ioav_enabled, nis_enabled, tamper_protected, running_mode, engine_version, product_version, signature_version, signature_updated_at, signature_age_days, quick_scan_at, full_scan_at}, preferences:{...}, other_products:[{name,enabled,up_to_date}]}`
+
+| Method | Path | Body / notes |
+|---|---|---|
+| PATCH | `/rmm/devices/{id}` | any of `display_name, description, notes, role, folder_id (a folder of the device's client), client_id, tags[], netbox_object_type, netbox_object_id`. Changing `client_id` without `folder_id` puts the device where a new device of its class would land in the new client |
+| DELETE | `/rmm/devices/{id}?uninstall=1` | removes the record; `uninstall=1` also tells a connected agent to uninstall |
+| POST | `/rmm/devices/{id}/approve`, `/reject` | pending devices |
+| POST | `/rmm/devices/{id}/isolate` | `{reason}` engage lockdown (network isolation). `POST .../release` lifts it. `isolation_actual` follows once the agent applies it |
+| POST | `/rmm/devices/{id}/maintenance` | `{hours}` or `{until}` plus `reason`. `DELETE` ends it |
+| POST | `/rmm/devices/{id}/actions` | `{action, params}` -> `{job_id, online}`. Actions: `reboot {delay_seconds,message}`, `shutdown`, `inventory`, `patch_scan`, `patch_install {ids?: device_patch ids}` (installs approved patches; `job_id` is 0), `av_scan {scan_type: quick|full|custom, path?}`, `av_update`, `av_threat_action {threat_key, action: remove|quarantine|allow}`, `av_enable {features?: [realtime_protection|behavior_monitoring|ioav_protection|cloud_protection|pua_protection|network_protection], all?: true}` (see below), `software_install {package, version?}`, `software_uninstall {package}`, `software_upgrade {packages[] | all: true}` (Chocolatey ids), `process_kill {pid}`, `list_processes` (job `result.processes: [{pid,name,user,cpu_percent,mem_bytes}]`) |
+| POST | `/rmm/devices/{id}/run` | `{script_id, variables?: {NAME: value}, run_as?: system|user, timeout_seconds?}` or ad hoc `{language: powershell|cmd|bash|python, content, name?, run_as?, variables?, timeout_seconds?}` -> `{job_id, online}` |
+| GET | `/rmm/devices/{id}/encryption` | Disk encryption as last reported: `{reported, reported_at, supported, escrow, reason, volumes: [{mount_point, label, volume_type, protection, status, percent, method, locked, auto_unlock, capacity_gb, protectors[], recovery_key_ids[]}], keys: [recovery key rows], readiness, server_checks, can_enable, enable_job}`. Never contains a recovery password. The last four are about turning BitLocker on (see below) |
+| POST | `/rmm/devices/{id}/bitlocker` | Needs `devices.encrypt`. Turn BitLocker on for the Windows drive: `{mount_point?: "C:" (default: the Windows drive), encryption_method?: XtsAes128 (default) \| XtsAes256 \| Aes128 \| Aes256, used_space_only?: true, hardware_test?: false}` -> `201 {job_id, online}`. See "Turning BitLocker on" below |
+| GET | `/rmm/recovery-keys` | Stored BitLocker recovery keys. Filters: `q` (start of the key ID in any case, device name, serial, client), `client_id`, `device_id`, `active` (`1` \| `0`), `orphaned=1` (device record deleted), `limit`, `offset`. Row: `id, device_id, client_id, client_name, device_name, serial, mount_point, volume_label, volume_type, protector_id, active, first_seen_at, last_seen_at, device_exists, device_online`. No passwords |
+| POST | `/rmm/recovery-keys/{id}/reveal` | -> `{id, protector_id, mount_point, device_name, recovery_password}`. Not for read-only users. Each call is written to the audit log (`view_secret`, `recovery_key`) and to the device's activity |
+| DELETE | `/rmm/recovery-keys/{id}` | Admin. Forget a key that no longer protects a volume (or whose device is gone); 409 while it is in use |
+| GET | `/rmm/devices/{id}/software?q=` | `name, version, publisher, install_date, source (registry|choco|appx), package_id, size_bytes` |
+| GET | `/rmm/devices/{id}/metrics?hours=24` | points `{ts, cpu, mem, disk, rx, tx}` (percentages; rx/tx in bits per second) |
+| GET | `/rmm/devices/{id}/threats` | see Threats |
+| GET | `/rmm/devices/{id}/policy` | `{policy_id, policy_name, config, policy_config, overrides, layers, sources, antivirus_turns_off, resolved}`: the merged effective policy (see Device folders); `policy_id`/`policy_name` name the strongest policy that applies (null when none does); `antivirus_turns_off` see below |
+| POST | `/rmm/devices/{id}/netbox-sync` | find or create the NetBox record now; 409 when NetBox is not configured or the client has no tenant |
+| POST | `/rmm/devices/bulk` | `{device_ids[], action, params?, run?}` -> `{done, failed: [{device_id, error}], warnings?: [{device_id, warning}]}`. `action`: any action above, or `run` (with `run` = the body of `/run`), `approve`, `reject`, `isolate {reason}`, `release`, `maintenance {hours, reason}`, `end_maintenance`, `move_folder {folder_id}` (the folder must belong to each device's client; devices of other clients and unknown devices are reported in `failed`), `update_agent {version?}`. A role with any of `devices.manage`, `devices.run`, or `devices.isolate` reaches the endpoint; each action then needs the permission of its single-device route, checked before any device (403 otherwise): `devices.run` for `run` and every job action (`reboot`, `shutdown`, scans, `av_*`, `software_*`, `patch_install`, `process_kill`, ...); `devices.isolate` for `isolate` and `release`; `devices.manage` for `approve`, `reject`, `maintenance`, `end_maintenance`, `move_folder`, and `update_agent` |
+| crud | `/rmm/groups` | saved device searches: `name*, description, filters (object of the GET /rmm/devices query parameters), shared`. Use `?group_id=` on the device list |
+
+### Turning BitLocker on
+
+The agent's `encryption` inventory carries `readiness` for the Windows drive (agents with the `bitlocker_enable`
+capability; see `docs/agent-protocol.md`, section 3):
+
+```json
+{ "mount_point": "C:", "state": "ready | blocked | protected | in_progress | pending_restart", "ready": true,
+  "policy_method": "XtsAes256", "policy_used_space_only": false,
+  "checks": [ { "id": "tpm", "label": "TPM", "status": "pass | warn | fail | info", "detail": "TPM 2.0 is ready.", "fix": "..." } ] }
+```
+
+The agent checks the Windows edition, the drive's state, the TPM, the firmware mode, Secure Boot, a separate system
+partition, the Windows Recovery Environment, BitLocker group policy, a bootable disc in a CD or DVD drive, and a
+pending restart. `fail` stops BitLocker;
+`warn` does not. `policy_method` and `policy_used_space_only` are present when group policy on the device decides them.
+
+`server_checks` uses the same shape for what this server adds: the device is approved and online, its agent can turn
+BitLocker on and is not in safe mode, its policy stores recovery keys here (`agent.escrow_recovery_keys`), and no
+`bitlocker_enable` job is already running. `can_enable` is true when `readiness.ready` is true and no server check
+failed. `enable_job` is the newest `bitlocker_enable` job (`id, status, error, result, payload, created_at, started_at,
+finished_at, created_by_name`) or null.
+
+`POST /rmm/devices/{id}/bitlocker` repeats every check and answers `409` with the first failure, or `400` for a drive
+that is not the Windows drive, an unknown method, or a method or encryption type that differs from group policy. It
+queues a `bitlocker_enable` job (expires after 15 minutes, times out after 10), writes `bitlocker_enable` to the audit
+log, and logs `device.bitlocker_enable` on the device's activity. A device has at most one such job at a time.
+
+When the last inventory shows that Windows already encrypted the drive but nothing protects it yet ("waiting for
+activation": `status: "fully_encrypted"`, `protection: "off"`, no protectors), turning BitLocker on only protects it:
+the drive keeps its method, `encryption_method`, `used_space_only`, and `hardware_test` are ignored (the job is queued
+with the drive's own method and no hardware test), and there is nothing to encrypt or restart. The job succeeds only
+once the drive reports protection on (the agent switches the protectors on after adding the TPM; see the protocol).
+
+The agent adds a recovery password and sends it to the server, which seals and stores it (a row in `/rmm/recovery-keys`,
+`volume_type: "os"`) and logs `device.recovery_key_stored` before it confirms. Encryption starts only after that
+confirmation; without it the agent removes the new key again and the job fails. While the drive is encrypted the agent
+reports the `encryption` section every two minutes.
+
+## Jobs
+
+`GET /rmm/jobs` filters `device_id, client_id, script_id, status` (`active` = queued/sent/running, or a comma list), `kind`, `source`, `q`.
+Row: `id, device_id, device_name, client_id, client_name, kind, name, status (queued|sent|running|success|failed|timeout|canceled|expired),
+source (manual|policy|schedule|condition|system), script_id, run_as, created_at, sent_at, started_at, finished_at, exit_code, error, timeout_seconds, created_by_name`.
+`GET /rmm/jobs/{id}` adds `output` (text, grows while running; poll every 1-2 s until the status is final), `result` (object), `payload`, `device_online`.
+`POST /rmm/jobs/{id}/cancel`.
+
+## Scripts
+
+| Method | Path | Notes |
+|---|---|---|
+| GET | `/rmm/scripts` | filters `q, category, language, archived=1`. Row: `id, name, description, category, language, os, default_run_as, timeout_seconds, variables, builtin, updated_at, updated_by_name, runs_30d, last_run_at` |
+| GET | `/rmm/scripts/{id}` | adds `content` |
+| POST / PATCH | `/rmm/scripts`, `/rmm/scripts/{id}` | `name*, description, category, language (powershell|cmd|bash|python), os (windows|linux|macos|any), content, default_run_as (system|user), timeout_seconds (5-86400), variables` |
+| DELETE | `/rmm/scripts/{id}` | archive; `POST .../restore` |
+| GET | `/rmm/scripts/{id}/versions` | previous contents: `id, content, created_at, created_by_name` |
+
+`variables`: `[{name (environment variable name: letters, digits, underscore), label, type: string|integer|decimal|checkbox|date|dropdown|ip|secret, default, required, options[] (dropdown)}]`.
+The run dialog renders these as a form; values are sent as `variables: {NAME: "value"}` (checkbox as `"true"`/`"false"`).
+
+Scripts also get the device's custom field values as environment variables, and set them by printing `KJ-FIELD`
+lines (see Custom fields).
+
+Scheduled tasks (`/rmm/tasks`, crud): `name*, script_id*, targets: {all, client_ids[], device_ids[]}, schedule, run_as, variables: {NAME: value}, enabled`. Rows add `script_name, last_run_at`.
+
+## Policies
+
+| Method | Path | Notes |
+|---|---|---|
+| GET | `/rmm/policies` | Row: `id, name, description, device_class (all|windows_workstation|windows_server|linux|macos), parent_id, parent_name, enabled, version, updated_at, devices (approved devices it applies to), assignments (folder levels that list it), global (the global level lists it), children` |
+| GET | `/rmm/policies/{id}` | adds `config` (what this policy sets), `effective` (merged with ancestors), `parent_effective` (what it would inherit), `inherited_sections[]`, `assignments: [{folder_id, kind, client_id, folder_name, position, level_policies}]` |
+| POST / PATCH | `/rmm/policies`, `/rmm/policies/{id}` | `name*, description, device_class, parent_id, clear_parent, config, enabled` -> `{id}`. Parent must have the same device class. A policy assigned to folders (or the default folders) keeps its device class |
+| DELETE | `/rmm/policies/{id}` | 409 while other policies inherit from it. Folders that list it lose it |
+| POST | `/rmm/policies/{id}/duplicate` | `{name?}` -> `{id}` |
+
+A policy of class `all` applies to every device; any other class applies to devices of that class only (`windows_server` is a Windows
+device with the server role). Policies reach devices through device folders (below).
+
+A policy stores only what it sets. A policy with a parent is its ancestors merged root-first: objects merge key by key; lists whose
+items have an `id` (conditions, scripts, software.packages) merge by id, so a child overrides an inherited item by repeating its id
+(set `"disabled": true` to switch an inherited item off); other lists are replaced. The editor should show, per section, whether the
+value is inherited or overridden, with a "revert to inherited" action that deletes the key from `config`.
+
+### Device folders
+
+Every client has a tree of device folders under its root, and one global level sits above all clients. Every level (the global level, a
+client root, a folder) has an ordered list of policies. A device sits in one folder of its client (its root when nothing else). Its
+effective policy merges, weakest first:
+
+1. the global level, then the client root, then each folder down to the device's own;
+2. within one level, the list from the bottom up, so the policy listed first wins over those below it;
+3. the device's own `policy_overrides` last.
+
+Only enabled policies of the device's class (or `all`) apply. A level with `replace_inherited` ignores every level above it for a device
+that gets at least one policy from it (a level with no policy for that device's class does not replace anything). Each applied policy
+contributes its parent chain. Merging is setting by setting, with the same rules as policy inheritance: objects key by key (ASR rules
+per rule, patch approvals per category), lists of items with an `id` item by item (a stronger level's item replaces a weaker one with the
+same id, so duplicated policies share ids and the stronger copy wins), other lists and plain values replaced whole by the strongest level
+that sets them. The agent receives one merged policy (docs/agent-protocol.md section 4), so nothing changes for it.
+
+`GET /rmm/devices/{id}/policy` shows where each setting came from. `layers` lists every policy on the device's folder path, strongest
+first: `{kind (global|client|folder|overrides), folder_id, folder_name ("All clients", "Client", "Client › Folder"), policy_id,
+policy_name, position, applied, reason? (disabled|other_class|replaced)}`; a device with overrides has them as layer 0. `sources` maps
+each setting path to the index of the layer that supplied it: `patching.defer_days`, `antivirus.asr_rules.<guid>`, `conditions[<id>]`
+for items of id lists, `third_party.exclude` for a whole list.
+
+New devices land in the enrollment token's folder, else in the deepest folder of their client whose `auto_classes` lists their class
+(the first in tree order among equals), else in the client root. Existing devices never move on their own.
+
+| Method | Path | Notes |
+|---|---|---|
+| GET | `/rmm/device-folders?client_id=` | The global level and every client's folders (or one client's): `id, client_id, client_name, parent_id, kind (global|client|folder), name, position, replace_inherited, auto_classes[], policies: [{id, name, device_class, enabled}] (top first), devices (approved devices directly in it)` |
+| POST | `/rmm/device-folders` | `{parent_id* (a client root or folder), name*, replace_inherited?, auto_classes?, policy_ids?, position?}` -> `{id}`. Names are unique among siblings; at most 8 levels below a client root |
+| PATCH | `/rmm/device-folders/{id}` | any of `name, parent_id (within the same client), position (among siblings), replace_inherited, auto_classes, policy_ids (the whole ordered list, at most 20)`. The global level has only `policy_ids` (technicians limited to some clients cannot change it); a client root has `policy_ids` and `replace_inherited` |
+| DELETE | `/rmm/device-folders/{id}` | Its devices (and enrollment tokens) move to the parent folder. 409 while it has subfolders; roots cannot be deleted |
+| POST | `/rmm/device-folders/{id}/devices` | `{device_ids[]}` (1-1000, all of the folder's client) -> `{moved}`. `devices.manage` |
+| GET / PUT | `/rmm/folder-template` | The default structure every new client gets (administrators): `{folders: [{id?, name, replace_inherited, auto_classes[], policy_ids[], policies?, children: [...]}]}`; PUT replaces it (at most 100 folders) |
+| POST | `/rmm/folder-template/apply` | `{client_ids? (empty: every active client), place_devices?}` -> `{clients, folders_created, devices_placed}`. Adds the template folders a client does not have yet (matched by name under the same parent; existing folders are left alone). `place_devices` also moves devices sitting in a client's root to where a new device of their class would land |
+
+Folder structure and policy lists need `automation.edit`; moving devices needs `devices.manage`. A new client gets its root and the
+template's folders from the database itself (trigger on `clients`), whichever way it is created.
+
+Policy `config` (every key optional):
+
+```jsonc
+{
+  "agent": { "heartbeat_seconds": 60, "inventory_minutes": 60, "threat_poll_seconds": 60, "escrow_recovery_keys": true },
+  "tray": { "enabled": true, "help_request": true, "company_name": "", "support_phone": "", "support_email": "" },
+  "conditions": [
+    { "id": "cpu-high", "name": "High CPU usage", "type": "cpu", "params": { "threshold": 90, "duration_minutes": 15 },
+      "severity": "moderate",            // none | minor | moderate | major | critical
+      "auto_reset": true, "notify": true, "create_ticket": false, "run_script_id": 0, "disabled": false }
+  ],
+  "scripts": [ { "id": "s1", "name": "Weekly cleanup", "script_id": 1, "schedule": { /* Schedule */ }, "run_as": "system", "variables": { "DAYS": "7" }, "disabled": false } ],
+  "software": { "packages": [ { "id": "p1", "package": "googlechrome", "name": "Google Chrome", "action": "install", "version": "", "disabled": false } ] },
+  "third_party": { "enabled": false, "mode": "all | managed | manual", "schedule": { /* Schedule */ }, "exclude": ["packageid"] },
+  "patching": {
+    "enabled": true, "scan_schedule": { /* Schedule */ }, "install_schedule": { /* Schedule */ },
+    "approvals": { "critical": "approve", "important": "approve", "moderate": "approve", "low": "manual", "unspecified": "manual",
+                   "definitions": "approve", "drivers": "reject", "feature_packs": "manual" },   // approve | manual | reject
+    "defer_days": 3,
+    "reboot": { "mode": "none | if_required | force", "delay_minutes": 30, "message": "" }
+  },
+  "antivirus": {
+    "manage": true, "realtime_protection": true, "behavior_monitoring": true, "cloud_protection": "advanced | basic | disabled",
+    "sample_submission": "safe | all | never | prompt", "pua_protection": "enabled | audit | disabled",
+    "network_protection": "enabled | audit | disabled", "controlled_folder_access": "enabled | audit | disabled",
+    "scan_archives": true, "scan_removable_drives": false, "scan_network_files": false, "scan_email": false,
+    "quick_scan": { "enabled": true, "time": "12:00" }, "full_scan": { "enabled": true, "day": "sunday", "time": "02:00" },
+    "signature_update_hours": 4, "cpu_load_percent": 50,
+    "exclusions": { "paths": [], "extensions": [], "processes": [] },
+    "threat_actions": { "low": "quarantine", "moderate": "quarantine", "high": "quarantine", "severe": "remove" },   // quarantine | remove | allow
+    "asr_rules": { "<rule guid, lowercase>": "block | audit | warn | off" },   // attack surface reduction; unlisted rules are not managed
+    "asr_allow_own_programs": true,  // default true: while the prevalence rule (01443614-...) is block or warn, exempt the agent's and ITKJ Remote's folders from it
+    "on_threat": { "lockdown": "never | severe | high | any", "create_ticket": true, "alert_severity": "critical" }
+  },
+  "lockdown": { "allow": ["203.0.113.10", "10.0.0.0/8", "dc01.corp.local"], "allow_dns": true, "allow_dhcp": true, "message": "..." },
+  "desktop_preview": { "enabled": false, "interval_minutes": 5, "notify_user": false, "keep": 1 },
+      // pictures of the console screen (see Desktop previews below); interval 2-60 minutes, keep 1-12
+  "agent_update": {
+    "auto": true,                 // automatic agent updates; false = only "update now" changes the version
+    "pin_version": "",            // "0.1.6" keeps devices on exactly that version (moving up or down to it)
+    "window": { "enabled": false, "days": [1, 2, 3, 4, 5], "start": "01:00", "end": "05:00" }
+        // when automatic and pinned updates may start, in device local time; days 0 = Sunday, empty = every day;
+        // start later than end means a window across midnight that belongs to the day it starts on
+  }
+}
+```
+
+`Schedule`: `{ "type": "interval", "every_minutes": 60 }` (5 minimum) | `{ "type": "daily", "time": "HH:MM" }` |
+`{ "type": "weekly", "days": [0-6, 0 = Sunday], "time": "HH:MM" }` | `{ "type": "monthly", "day_of_month": 1-28 (0 = last day), "time": "HH:MM" }` |
+`{ "type": "once", "at": "RFC 3339" }` | `{ "type": "onboarding" }` (once, when a device first gets the policy) | `{ "type": "manual" }`. Times are device-local.
+
+Condition types and `params`:
+
+| type | params | meaning |
+|---|---|---|
+| `cpu` | `threshold` (%), `duration_minutes` | CPU at or above threshold for the duration |
+| `memory` | `threshold` (%), `duration_minutes` | |
+| `disk_free` | `threshold_percent`, `threshold_gb` (optional), `volume` (optional, e.g. `C:`) | any matching volume at or below the free threshold |
+| `offline` | `duration_minutes` | device not connected for the duration (one per policy) |
+| `reboot_pending` | `duration_hours` | |
+| `uptime` | `threshold_days` | |
+| `av_health` | `max_signature_age_days` | Defender disabled, real-time protection off, or definitions too old |
+| `patch_failed` | | a patch failed to install |
+| `service` | `name`, `state` (`stopped`), `duration_minutes` | Windows service not running (checked by the agent) |
+| `process` | `name`, `state` (`running`|`not_running`), `duration_minutes` | (checked by the agent) |
+| `event_log` | `log`, `source`, `event_ids[]`, `count`, `window_minutes` | (checked by the agent) |
+| `script` | `script_id`, `every_minutes` (5-1440, default 60), `when` (`exit_nonzero` default, `exit_code` with `exit_codes[]`, `output_contains` or `output_missing` with `text`) | runs the check script on the interval (job source `condition`); the result raises or resolves the alert, with the script's last output line as the message. Timed-out or canceled runs change nothing. |
+| `custom_field` | `field` (a device field key, or `client.<key>` for the client's), `operator` (`is_empty`, `is_not_empty`, `equals`, `not_equals`, `contains`, `not_contains`, `greater_than`, `less_than`, `within_days`), `value`, `days` | checked on each heartbeat and right after the device's fields change. `within_days` is met for dates within `days` from today and for past dates. Secret fields can't be compared. |
+
+### Attack surface reduction rules and per-device overrides
+
+`GET /rmm/asr-rules` returns Microsoft's rule catalog: `id` (GUID), `name`, `description`, `category`, `standard` (one of Microsoft's
+standard protection rules), `warn_supported`, `note`. A policy sets rules in `antivirus.asr_rules`; a rule that is not listed is
+inherited from the parent policy or, with no parent, left as it is on each device. Unknown GUIDs are accepted (Microsoft adds rules).
+
+A device can override parts of its policy: `PATCH /rmm/devices/{id}` with `policy_overrides`, a partial policy config limited to the
+sections `antivirus`, `lockdown`, `tray`, `agent`, `patching`, `third_party`, and `agent_update` (send the whole overrides object each time; `{}` clears it).
+It is merged over the device's effective policy with the same rules as policy inheritance, and pushed to the agent at once.
+`GET /rmm/devices/{id}` returns `policy_overrides`, and `av.asr_rules: [{id, action}]` and `av.asr_exclusions: [{id, paths}]`
+(per-rule exemptions) with what the device reports.
+`GET /rmm/devices/{id}/policy` returns `config` (effective, overrides included), `policy_config` (the policy alone), and `overrides`.
+
+### Desktop previews
+
+A policy's `desktop_preview` section makes the agent send a small picture of the console session's screen every
+`interval_minutes` (docs/agent-protocol.md section 13). Off by default. Nothing is taken while nobody is signed in at
+the console, the session is locked, or the sign-in screen or a UAC prompt is showing; remote desktop sessions are
+never captured. The server keeps the newest `keep` previews per device (default 1), never longer than 24 hours, and
+deletes them all as soon as the device's policy turns previews off. The routes need the `desktop_preview.view`
+permission ("See desktop previews"), which only administrators have until it is added to a role.
+
+| Method | Path | Notes |
+|---|---|---|
+| GET | `/rmm/devices/{id}/desktop-preview` | `{enabled, interval_minutes, notify_user, keep, online, supported (null while offline; false when the agent is too old), agent_version, state, items, pending_since}`. `state`: the agent's last report `{status: ok\|no_user\|locked\|disabled\|failed, message, user, reported_at}` or null. `items` (newest first, no pictures): `{id, captured_at, received_at, width, height, user, requested_by_name}`. `pending_since`: a Capture now still waiting for its answer. With previews off, deletes whatever was kept and returns `enabled: false` |
+| GET | `/rmm/devices/{id}/desktop-preview/{pid}/image` | The JPEG (`Cache-Control: private, no-store`). The first picture a technician opens for a device in each quarter hour is audited (`desktop_preview.view`) |
+| POST | `/rmm/devices/{id}/desktop-preview/capture` | Capture now -> `{request_id, requested_at}`. 400 when previews are off, 409 when the device is offline, waiting for approval, or its agent cannot take previews, 429 within 10 seconds of the last one. Audited (`desktop_preview.capture`) |
+
+## Custom fields
+
+Typed fields of your own on devices, clients, tickets, and contacts. Definitions: `GET /custom-fields?entity=device|client|ticket|contact`
+(every technician; rows add `env_name` and `value_count`), `POST /custom-fields`, `PATCH /custom-fields/{id}`,
+`DELETE /custom-fields/{id}` (deletes the values too; "Edit automation" for device and client fields, administrators
+for ticket and contact fields). Fields:
+`entity* (device|client|ticket|contact), key* (^[a-z][a-z0-9_]{0,62}$), label*, type (text|multiline|number|checkbox|date|select|url|secret),
+options[] (select), description, technicians (edit|read|hidden), scripts (read_write|read|none), sort_order, required`. The entity
+and key never change; the type changes only while no record has a value. Ticket and contact fields have no scripts
+(`scripts` is always `none`, `env_name` is `""`) and can be `required` (only with `technicians: edit`): a technician
+then has to give a value when creating the record and can't clear it. Records that already exist without a value
+keep working until the field is saved. Ticket and contact values: see psa.md.
+
+Values: `GET /rmm/devices/{id}/custom-fields` and `GET /clients/{id}/custom-fields` list the fields that are not hidden,
+each with `value` (typed: numbers, booleans, `YYYY-MM-DD` dates, text), `has_value`, `source (technician|script)`,
+`updated_at`, `updated_by_name`. `PUT` the same path with `{values: {key: value}}` ("Manage devices" or "Manage
+clients"; fields with `technicians: edit` only); keys left out are unchanged and `null` or `""` clears one. Values are
+checked against the type: dates accept `2027-03-31`, RFC 3339, and `3/31/2027`; a list value must be one of its options.
+Secret values are sealed and never listed: `POST .../custom-fields/{key}/reveal` returns one ("Reveal secrets",
+audited).
+
+In scripts: device fields are environment variables `KJ_FIELD_<KEY>` and client fields `KJ_CLIENT_FIELD_<KEY>` (fields
+with `scripts` other than `none`; secrets included). They are added when the job is sent to the agent, so they are
+current and never stored with the job; a script variable of the same name wins. A script sets a value by printing a
+line `KJ-FIELD key=value` (or `KJ-CLIENT-FIELD key=value` for its client), for fields with `scripts: read_write`. An
+empty value clears the field, and a value starting with `"` is read as a JSON string (for line breaks). The lines are
+applied when the job finishes, whatever its exit code; secret values are masked in the stored output, and lines that
+could not be applied are listed in a `fields.updated` activity.
+
+## Backups
+
+Backup monitoring is per client. A **backup monitor** watches one backup job (or, with an empty job match, every job
+a source reports) for a client; a job can protect several devices, linked optionally. Results arrive by email, webhook,
+SNMP trap, the agent, or the API. Each monitor's rules turn a notification into `success`, `warning`, `failed`, or
+`running` and name its job; its schedule says when a result is due; its health is `ok`, `warning`, `failed`, `missed`,
+`blocked` (results cannot arrive: its SNMP relay cannot listen on the monitor's port, could not open its firewall, runs
+an agent older than 0.1.19, or has been offline for more than 30 minutes; a failed backup still shows as `failed`),
+`running`, `pending` (waiting for the first result), or `paused`. `failed` (after `failures_to_alert` failures in a
+row), `missed` and `blocked` (both with `alert_missed`), and (optionally) `warning` raise a client alert (`condition_key` `backup:<id>`, no device) that resolves
+itself when the backup is healthy again, with an optional ticket and notifications. Results are kept 400 days.
+
+### Sources
+
+`GET /rmm/backup-sources` lists the presets: `key, name, platform, summary, channels, job_label, job_hint, schedule`,
+the rule sets per channel (`email`, `webhook`, `snmp`), and `agent_script`/`agent_product`:
+
+| Key | Product | Channels |
+|---|---|---|
+| `veeam_br` | Veeam Backup & Replication | email, webhook (post-job script), SNMP, agent |
+| `veeam_agent_windows` | Veeam Agent for Windows | agent (event 190), webhook (event-triggered task), email |
+| `veeam_agent_linux` | Veeam Agent for Linux | webhook (post-job script) |
+| `windows_server_backup` | Windows Server Backup | agent, webhook (event-triggered task) |
+| `sql_server` | Microsoft SQL Server | webhook (report steps added to the job), agent (msdb), email |
+| `proxmox_ve` | Proxmox VE backups (vzdump) | webhook (notification target, 8.3+), email |
+| `proxmox_bs` | Proxmox Backup Server | webhook (3.3+), email |
+| `synology` | Synology Active Backup / Hyper Backup | email, webhook |
+| `acronis` | Acronis Cyber Protect | email |
+| `datto` | Datto BCDR / Endpoint Backup | email (problems only) |
+| `cove` | N-able Cove Data Protection | email (problems only) |
+| `macrium` | Macrium Reflect | email |
+| `linux_script` | restic, Borg, rsync, database dumps (wrapper script) | webhook |
+| `generic` | anything else, with your own rules | email, webhook, SNMP |
+
+Where a vendor documents its formats (Veeam's subject and SNMP variables, SQL Server's job email, Proxmox's
+notification fields) the rules follow them; elsewhere they look for the usual failure, warning, and success words.
+Every monitor can replace its source's rules, and the rule tester shows what a real message turns into.
+
+### Monitors
+
+`GET /rmm/backups` filters `client_id, device_id` (linked, collecting, or relaying), `q, state` (`problem`: failed, blocked, missed,
+or warning; or one health), `limit, offset`; returns `{items, total, unmatched}` (the unmatched count in scope). Problems
+sort first. Row: the settings below plus `client_name, source_name, email_address` (the monitor's own address),
+`has_snmp_community, snmp_relay_device_name, agent_device_name, agent_last_run_at, health, health_reason, last_status, last_result_at,
+last_success_at, last_message, last_size_bytes, consecutive_failures, devices[] {id, name, online}, open_alert_id`, and
+`days[]` (the last 14 days in the monitor's time zone: `{date, status, count}`, status
+`success|warning|failed|missed|none` from the day's latest result; `missed` when a `days` schedule's result never
+came). `GET /rmm/backups/{id}` is one row.
+
+`POST /rmm/backups` and `PUT /rmm/backups/{id}` ("Manage devices"; a monitor stays with its client) take:
+`client_id*` (create), `name*`, `source*`, `job_match` (the job as the product names it; empty for any job; `*` is a
+wildcard; case is ignored), `notes`, `enabled`, `email_enabled`, `email_from` (addresses or `@domain`,
+comma-separated), `webhook_enabled`, `snmp_enabled`, `snmp_source` (IP addresses or CIDR ranges; empty for any),
+`snmp_community` (omitted keeps it, `""` clears it; sealed), `snmp_relay_device_id` (the client's device whose
+agent receives the traps; `null`: the server's own receiver; with SNMP on, `snmp_source` is then required, no range
+broader than /8 for IPv4 or /32 for IPv6, and at most 200 entries across the relay's monitors), `snmp_relay_port`
+(1-65535, default 162), `agent_enabled`, `agent_device_id` (required with the
+agent; the client's device), `agent_every_minutes` (5-1440, default 240), `rules` (per channel, below; `null` uses the
+source's), `schedule`, `timezone` (IANA, default UTC), `alert_failure` (default true), `failures_to_alert` (1-20,
+default 1), `alert_missed` (default true), `alert_warning`, `severity` (`minor|moderate|major|critical`, default
+major), `notify` (default true), `create_ticket`, `device_ids[]` (the client's devices). Each enabled channel must be
+one the source supports.
+
+`schedule`: `{"type": "interval", "hours": 26}` (a result at least every `hours`; missed after that long without one),
+`{"type": "days", "days": [1,2,3,4,5], "due": "08:00"}` (a result due by `due` on each day, 0 = Sunday; missed when no
+result came since the previous due time), `{"type": "failures", "hours": 24}` (the product reports only problems, as
+Datto and Cove do; a problem clears after `hours` without another), or `{"type": "none"}`.
+
+`DELETE /rmm/backups/{id}` deletes the monitor and its history and resolves its alert.
+`GET /rmm/backups/{id}/runs?status=&limit=&offset=` lists results newest first (`id, status, channel, job, started_at,
+finished_at, received_at, size_bytes, duration_seconds, message, has_raw`); `GET /rmm/backups/{id}/runs/{run}` adds
+`raw`, what arrived (the email, payload, or trap variables). `POST /rmm/backups/{id}/collect` runs the agent's
+collection now. `POST /rmm/backups/{id}/webhook/rotate` replaces the webhook URL (the old one stops working). `POST /rmm/backups/{id}/email/rotate` replaces the monitor's email address (mail to the old one goes to Unmatched).
+
+`GET /rmm/backups/{id}/setup` returns, per channel the source supports, `enabled` and `steps[] {title, text, code,
+lang, file}` with this monitor's address, URL, job, and file names filled into the sample scripts, plus `email
+{address, shared, sender}`, `webhook {url}`, `snmp {listening, host, port, community, source, relay}`, `agent {script,
+device_id, every_minutes}`, and `job_missing`. With a relay, `host` and `port` are the relay device's first IPv4
+address (private ones first) and the monitor's relay port, and `relay` is `{device_id, device_name, agent_version,
+online, addresses[], desired {ports, allow}, sent_at, unsupported_version, state, state_at, traps, last_trap_at,
+last_trap_from}`: `state` is the agent's last report (`docs/agent-protocol.md` section 12), `unsupported_version` the
+version of an agent that connected without the relay (older than 0.1.19), and `traps` the number it forwarded. The webhook URL and community string are masked; `POST
+/rmm/backups/{id}/setup/reveal` shows them and is audited.
+
+### Rules
+
+A rule set per channel: `only[]` (every rule must match, or the message is skipped: other notifications on the same
+channel), then `failure[]`, `warning[]`, `running[]`, `success[]` (the first list with a matching rule gives the
+status), `otherwise` (`warning`, `failed`, or `ignore`), `job_field` and `job_pattern` (group 1, or the whole match, is
+the job), `message_field`. A rule is `{field, op, value}`; ops `contains`, `not_contains`, `equals`, `matches` (a
+regular expression, case-insensitive, multi-line), `present`, `absent`. A field may list several, `a|b`: the first set.
+
+Fields: email `subject, body, from, from_name, to, any`; webhook `body` (as received), every JSON key (nested keys
+joined with dots: `fields.job-id`), form field, and query parameter, with `status` also read from
+`result|outcome|state`, `job` from `job_name`, and `message` from `msg|details`; SNMP `trap` (the trap OID), `source`,
+each variable by its OID (no leading dot), and `varbinds`. `any` is all of the text.
+
+`POST /rmm/backups/{id}/test {channel, rules?, job_match?, text | subject, from, body, content_type, address, run_id}`
+tries rules (the monitor's, or edited ones) on a sample or on a stored result (`run_id`); `POST /rmm/backup-rules/test
+{source, channel, ...}` does the same before a monitor exists. Both return `{outcome {status, ignored, reason, job,
+message, explicit}, fields[], job_matches, note}`. For email, `text` is the message with its headers, a blank line,
+and the body.
+
+### Channels
+
+**Email.** Ticket email reads backup notifications before they could become tickets (logged as `backup` in the
+inbound log). A message to a monitor's own address, `<local>+bk-<code>@<domain>`, belongs to it; the address is built
+on the shared backup address (`GET/PUT /rmm/backup-settings {email_address}`, administrators; default: the first
+ticket mailbox with `+backups`), so the mailbox must accept plus addresses. The same setting holds `defaults` for new
+monitors (`{severity, failures_to_alert (1-20), alert_warning, notify, create_ticket, timezone}`; the form fills them
+in, existing monitors keep their own); GET adds `company_timezone`, and PUT changes only the fields it sends. Envelope recipients (`Delivered-To`,
+`X-Original-To`) count, so Bcc and forwarding work. Without the tag, a message from a monitor's `email_from` is taken
+when the monitor's rules recognize it (a rule, not `otherwise`, gave the status) and its job matches; the most
+specific monitor wins. A message to the shared address that no monitor claims goes to Unmatched, and so does one for a
+job its monitor does not watch. Anything else becomes a ticket as usual.
+
+**Webhook.** `GET, POST, or PUT /api/v1/public/backup-hooks/{token}` (no sign-in; the token is the monitor's, sealed
+at rest; 120 calls a minute). The body may be JSON (read leniently: raw control characters are tolerated), a form, or
+text; query parameters count too. Read: `status`, `job`, `message`, `started_at` and `finished_at` (RFC 3339, Unix
+seconds, or `/Date(ms)/`; `timestamp` counts as the finish), `size_bytes`, `duration_seconds`. Replies `202 {ok,
+status, job, duplicate}`, or `200 {ok, ignored, reason}` when the rules skip it or the job is another one's. A result
+with a finish time is stored once.
+
+**SNMP traps.** Two ways in. Through a relay (`snmp_relay_device_id`): the agent on a device in the client's network
+listens on `snmp_relay_port` and forwards each trap over its own connection (agent 0.1.19 and later;
+`docs/agent-protocol.md` section 12). The relay accepts only the senders its monitors name (a relayed monitor must
+name at least one) and keeps a Windows Firewall rule limited to them; a monitor saved without a sender is left out
+of the relay and shows as `blocked`. A relayed trap goes only to the monitors that use that relay,
+and one they do not claim is listed under Unmatched with the relay's client and device. Or at the server's own
+receiver: off unless `KAJIGGER_SNMP_LISTEN` is set (for example `:162`; publish the UDP port in Docker), at most 200
+traps a second, for monitors without a relay. Traps are not encrypted, so the receiver needs a VPN or site-to-site
+link; the relay does not. Either way SNMP v1 and v2c, and a trap goes to the monitor whose `snmp_source`, community
+string, rules, and job match; otherwise to Unmatched (one row per sender and trap). Veeam's job trap carries the job
+name in `1.3.6.1.4.1.31023.1.1.102` and the result in `.103`; per-machine traps (with `.107`) are skipped.
+
+**Agent.** A monitor with the agent on runs its source's built-in script ("Report backup status: Veeam Backup &
+Replication", "Veeam Agent", "Windows Server Backup", or "SQL Server") on `agent_device_id` every
+`agent_every_minutes` while the device is online (job source `system`, one run per device and source). Any script can
+report with lines `KJ-BACKUP {json}`: `product*`, `job`, `status*` (`success|warning|failed|running`), `started_at`,
+`finished_at`, `last_success_at`, `size_bytes`, `duration_seconds`, `message`. A line goes to the client's monitor
+that collects on that device (or, without a collecting device, is linked to it) for the same product and job; else to
+Unmatched with the client and device. The same run reported again is stored once. The SQL Server script needs the
+agent's account (SYSTEM) in msdb's `SQLAgentReaderRole` with `SELECT` on `dbo.backupset`; the setup shows the T-SQL.
+
+**API.** `POST /rmm/backup-reports` ("Manage devices"; for integrations with an API key) takes the `KJ-BACKUP` object
+plus `monitor_id` (stored on that monitor) or `device_id` (routed like an agent report).
+
+### Unmatched
+
+`GET /rmm/backup-unmatched?client_id=` lists results no monitor claimed, newest first: `id, channel, client_id,
+client_name, device_id, device_name, source` (the preset it looks like), `source_name, sender, job, status, summary,
+raw, count, first_seen_at, last_seen_at`. Repeats of the same sender, source, and job add to `count`. `POST
+/rmm/backup-unmatched/{id}/monitor` takes monitor settings, creates the monitor, and records the result as its first;
+`DELETE /rmm/backup-unmatched/{id}` dismisses it. Entries are dropped after 30 days without a repeat.
+
+## Alerts
+
+`GET /rmm/alerts` filters `client_id, device_id, status` (default open + acknowledged; `open`, `acknowledged`, `resolved`, `all`), `severity` (comma list), `q`.
+Row: `id, device_id, device_name, device_online, client_id, client_name, condition_key, kind, severity (none|minor|moderate|major|critical), title, message,
+status, data, ticket_id, ticket_number, triggered_at, acknowledged_at, acknowledged_by_name, resolved_at`.
+`POST /rmm/alerts/{id}/ack`, `/resolve`, `/ticket` (-> `{ticket_id}`; creates or returns the linked ticket).
+
+## Patching
+
+`GET /rmm/patches` filters `client_id, kind (os|software), status (comma list of pending,approved,rejected,installed,failed), severity, q`.
+
+- Without `device_id`: one row per update: `kind, update_id, kb, title, severity (critical|important|moderate|low|unspecified), category, new_version, released_at, devices, pending, approved, rejected, installed, failed`.
+- With `device_id` (or `update_id` to list the devices needing one update): `id, device_id, device_name, device_online, client_id, client_name, update_id, kind, kb, title, severity, category, current_version, new_version, size_bytes, released_at, status, decided_by, reboot_required, error, detected_at, installed_at`.
+
+`POST /rmm/patches/decide`: `{action: approve|reject|reset, ids: [device patch ids]}` or `{action, update_id, kind, client_id?, rule?: {global, policy_ids, note?}}`
+(every device needing that update, at one client when `client_id` is set) -> `{updated, rule_id?, rule_updated?}`. `pending` means "awaiting a technician's approval".
+`rule` also saves an approval rule for that exact update (Auto approve for `approve`, Blocked for `reject`; not allowed with `reset`) and applies it
+at once; `rule_updated` counts the other device patches it changed. `decided_by` is `policy`, `rule`, or the technician's name.
+Policy approval settings are keyed by MSRC severity; when Microsoft leaves the severity blank, Critical Updates count as `critical` and
+Security Updates as `important`. Drivers, feature packs/upgrades, and definitions use their own keys, and definitions ignore `defer_days`.
+Approved patches install in the policy's install window, or now via the device action `patch_install`.
+
+### Approval rules
+
+Patching > Auto approve and Blocked. A rule has `action` `approve` (Auto approve) or `reject` (Blocked) and `match_type`:
+
+- `update`: `match` is a KB number (a bare number or `kb 1234567` is stored as `KB1234567`), a Windows update ID, or a Chocolatey
+  package ID. A KB rule covers every update with that KB.
+- `severity` (Auto approve only): `match` is `critical|important|moderate|low|unspecified`, the severity the update list shows. It approves
+  Windows updates of that severity only where the policy manages Windows updates, after the policy's `defer_days`, and never drivers,
+  feature packs/upgrades, or definitions.
+
+Scope: `global: true`, or `global: false` with `policy_ids` (devices those policies apply to, directly or through a policy that inherits from them). There is one
+rule per action and match; saving another merges the scopes. Saving an update rule also takes the opposite decision for the same `match` out of
+its scope: a global rule deletes the opposite rule, a policy rule removes its policies from the opposite policy rule.
+
+Order for each detected update: update rules (by the device's policy stack: its strongest policy, then that policy's parents, then the next
+policy and its parents, and so on, then global; at the same place Blocked wins), then severity rules, then the policy's approval settings. Creating or changing a rule applies it at once: waiting patches take
+its verdict, a block also stops approved and failed patches that have not installed, and an approval lifts an earlier rule's block. A
+technician's rejection stands, and deleting a rule changes no decision already made.
+
+| Method | Path | Notes |
+|---|---|---|
+| GET | `/rmm/patch-rules?action=approve\|reject` | `id, action, match_type, match, kind (os\|software\|null), kb, title, global, note, policies [{id, name}], created_at, updated_at, created_by_name`. `kind`, `kb`, and `title` describe the update from what devices reported, for display. Severity rules first. |
+| POST | `/rmm/patch-rules` | `{action, match_type (default update), match, global (default true), policy_ids?, note?}` -> `{id, updated}` (device patches changed now) |
+| PATCH | `/rmm/patch-rules/{id}` | `{global?, policy_ids?, note?}` -> `{updated}`. What a rule matches cannot change. |
+| DELETE | `/rmm/patch-rules/{id}` | |
+
+## Antivirus and threats
+
+`GET /rmm/antivirus` (device filters as in the device list): `id, client_id, client_name, device_name, online, role, health, isolation_actual, isolation_desired, product, status (the av.status object), other_products, preferences {cloud_protection, pua_protection, network_protection}, policy_locks [{feature, source: group_policy|mdm, setting}], active_threats, total_threats`.
+
+`GET /rmm/threats` filters `client_id, device_id, status` (`active` = active or failed; or a comma list of `active,quarantined,removed,allowed,failed`), `q`.
+Row: `id, device_id, device_name, device_online, isolation_actual, client_id, client_name, threat_key, name, severity (low|moderate|high|severe|unknown), category, status, resources[], process_name, user_name, action, detected_at, resolved_at`.
+Act on a threat with the device action `av_threat_action`; scan with `av_scan`; isolate with `/isolate`.
+
+### Turning protections back on
+
+The device action `av_enable` queues the agent job of the same name (docs/agent-protocol.md section 3.1), which turns
+Microsoft Defender protections on with `Set-MpPreference`, reads them back, refreshes the `antivirus` inventory, and
+reports per protection whether it took and why not (a Group Policy or Intune setting, another antivirus product,
+passive mode, tamper protection, the cmdlet's error). The job's `result.features` has one entry per protection:
+`{feature, result: turned_on|already_on|still_off|not_supported, cause?, reason?, warning?}`.
+
+- `params`: `features` (any of `realtime_protection`, `behavior_monitoring`, `ioav_protection`, `cloud_protection`,
+  `pua_protection`, `network_protection`; duplicates are dropped and the order is the agent's), or `all: true` for
+  every one of them that is off on the device. 400 for an unknown name, for neither, and for `tamper_protection`
+  (Windows does not let scripts change it: the error says to use the Windows Security app, an Intune antivirus policy,
+  or the Microsoft Defender portal) and `network_inspection` (no setting of its own).
+- Needs `devices.run`, in bulk as one device at a time (403 otherwise).
+- Audited as `run` on the device (bulk: `bulk`), with the job's name ("Turn on real-time protection", "Turn on 3
+  Defender protections", "Turn on Defender protections" for `all`) and, for several, the protections.
+- Refused by an agent in safe mode. Agents older than this job fail it with `unsupported job kind`.
+- `warnings` (in the `/actions` response, and per device in the bulk response): one sentence per requested
+  protection that the device's IT-Kajigger policy keeps off while it manages Defender, naming the policy (or "this
+  device's overrides of the policy"). The job still runs; the agent sets the protection back the next time it applies
+  the policy, at the latest within a day.
+- `GET /rmm/devices/{id}/policy` returns the same information ahead of time as `antivirus_turns_off`: protection ->
+  the value the policy sets (`off`, `disabled`, `audit`, ...), empty when the policy does not manage Defender.
+- The `antivirus` inventory's `policy_locks` names machine policies (Group Policy, MDM) that keep a protection off; the
+  UI shows them next to the protection.
+
+## Software inventory
+
+`GET /rmm/software?client_id=&q=`: one row per title: `name, publisher, devices, versions, latest_version, package_id`.
+`GET /rmm/software/devices?name=&client_id=`: `device_id, device_name, client_id, client_name, online, version, install_date, source, package_id`.
+
+## Chocolatey packages
+
+For the package ID field of the Install package and managed package dialogs.
+
+`GET /rmm/choco/packages?client_id=`: `{items: [{id, name, category, listed, devices, seen_as}]}`. The package list
+(`listed: true`, see below) merged with the packages found on devices (of one client with `client_id`); `devices`
+counts the devices that have the package, each once. Packages on devices come first, most devices first, then the
+rest of the list in its order. The browser filters the list as the technician types.
+
+A package is found on a device when:
+
+- Chocolatey's own inventory (`source: "choco"`) has it. Chocolatey itself, its `.extension` packages, and `KB…`
+  update packages are left out: Chocolatey installs those as dependencies. A `.install` or `.portable` package counts
+  toward its main package (`7zip.install` toward `7zip`) when that is in the list or on devices.
+- An installed program (`source: "registry"`) matches a list entry: its name, one of its `installed_as` names, or its
+  package ID without punctuation ("Google Chrome" is `googlechrome`). Names are compared without case, bracketed
+  notes, versions, architectures, and languages, so "7-Zip 26.06 (x64)" matches "7-Zip". An `installed_as` name ending
+  in `*` matches every name that starts with it at a word boundary ("Java 8 Update*").
+- An installed program that matches nothing in the list was looked up in the Chocolatey community repository and a
+  moderated package has its name as title (or its name, without punctuation, as ID). The server looks names up in the
+  background after this request, at most 40 per run and one per second, most widespread first, and checks them again
+  after 30 days (7 when nothing was found). The `choco` setting `{"lookup_installed": false}` turns lookups off
+  (`GET`/`PUT /settings/choco`).
+
+`seen_as` is the installed program name most of those devices list, when the package was recognized from one. A list
+entry that is hidden is left out, and so is the same package found on devices.
+
+### Package list
+
+Administrators only (Administration > Chocolatey packages). The packages technicians pick from, filled once with a built-in
+list of packages managed service providers commonly install. A crud resource (list, get, create, `PATCH`, `DELETE`)
+at `/rmm/choco/catalog`: `id, package_id*, name*, category, installed_as, hidden, created_at, updated_at`, in the order
+they were added. `package_id` is stored in lower case
+and is unique; `installed_as` holds at most 20 names of up to 200 characters. Setting `hidden` removes a package from
+the suggestions, including when it is found on devices; deleting the row forgets it, so a package found on devices is
+suggested again.
+
+`POST /rmm/choco/catalog/bulk {ids: [1-1000 row ids], hidden: true|false}` removes several packages from the list at
+once, or adds them back -> `{changed}` (the rows whose state changed; one audit entry names them).
+
+`GET /rmm/choco/search?q=`: `{items: [{id, name, version, downloads, approved, summary}]}`. The latest packages in the
+Chocolatey community repository that match `q`, most downloaded first, at most 20. `approved` is false for packages
+the repository's moderators have not approved. Characters other than letters, digits, spaces, and `.-_+#` are turned
+into spaces (the repository refuses some, such as `&`); `q` needs two letters or digits and at most 100 characters.
+Every word must match. Results are kept for ten minutes. `502` with `code: "choco_unreachable"` when the repository
+cannot be reached; the ID can still be typed by hand.
+
+## Enrollment and agent builds
+
+| Method | Path | Notes |
+|---|---|---|
+| GET | `/rmm/enrollment-tokens?client_id=` | `id, name, token_prefix, client_id, client_name, device_role (auto|workstation|server), folder_id, folder_name, expires_at, max_uses, uses, revoked_at, active, created_at, created_by_name` |
+| POST | `/rmm/enrollment-tokens` | `{name, client_id*, device_role?, folder_id? (a folder of that client; new devices enroll into it), netbox_site_id?, expires_in_days?, max_uses?}` -> `{id, token, install_command, manual_command, download_url, agent_published, plain_http}`. The token and commands are shown once. `plain_http` is true when the server's address is `http://`: the agent then refuses to install unless `-AllowHttp` (script) or `--allow-http` (manual) is added, which the commands leave to the person installing |
+| DELETE | `/rmm/enrollment-tokens/{id}` | revoke |
+| GET | `/rmm/agent-releases` | `id, version, os, arch, component (agent|tray|remote|viewer|jit_broker|jit_ui|jit_credprov|jit_elevprov), sha256, size, active, created_at, signature` (see Code signing) |
+| POST | `/rmm/agent-releases` | admin, multipart: `file`, `version` (e.g. 0.1.0), `component`, `os`, `arch`. For the agent component, `rollout` = `pilot` or `all` also starts a rollout (with `pilot_group_id`, `pilot_percent`, `max_failures`, `auto_promote_hours` as for `POST /rmm/agent-rollouts`; `1` is accepted for `all`). -> `{id, sha256, size, signature, signing_note?, rollout?}`. A Windows build is signed when it is published (see Code signing). Publish the tray build of a version before its agent build, so agents can take both together. The JIT admin module's programs (`jit_broker`, `jit_ui`, `jit_credprov`; Windows only; `jit_credprov` must be a DLL and the others programs, built for `arch`, with a `ProductVersion` equal to `version`) are offered to devices whose policy turns on `jit.enabled` once all three of one version are published (docs/agent-protocol.md section 14.1). Agent 0.1.26 adds a fourth program, `jit_elevprov` (the elevation provider, a DLL checked like `jit_credprov`): from the module version that first ships it, a build is complete only with all four, and it is offered only to agents at 0.1.26 or later (docs/agent-protocol.md section 14.5). |
+| DELETE | `/rmm/agent-releases/{id}` | admin. Its rollout goes with it. |
+
+## Agent updates
+
+The server decides which agent version each device should run and tells the agent with an `update` message: when
+the agent connects, about every five minutes while it stays connected, and whenever a release, a rollout, or a policy
+changes. A device that was offline when a release was published is therefore offered it when it reconnects. In order:
+
+1. A version a technician asked for with "update now" (ignores the policy, the window, and rollouts; may be older).
+2. Nothing, when the policy's `agent_update.auto` is false.
+3. The policy's `agent_update.pin_version` (may be older than what the device runs).
+4. The newest release above the device's version whose rollout is active and includes the device.
+
+Cases 3 and 4 wait for the policy's update window. After a failure the same version is offered again after 15
+minutes, then 1, 4, 12, and 24 hours; after five failures the server stops until someone uses "update now". A build
+without a rollout is only used for new installs, pinned policies, and "update now". Agents in safe mode are never
+offered updates. While an agent is replacing itself (up to five minutes after it reports `started`) new jobs wait.
+
+For two minutes after an update succeeded or was rolled back, nothing further is offered to that device, in any of
+the four cases; its `agent_update.state` is `waiting` with the reason, and "update now" answers `offered: false`
+with it. The server looks at the device again when the two minutes are over. The reason: the restart helper of
+the last update is still watching the service, and a second update in that time made it put the wrong files back.
+
+**Rollouts** offer one agent release (`version`, `os`, `arch`) automatically. `stage` is `pilot` (only the pilot ring:
+the devices matched by the device group `pilot_group_id`, a stable `pilot_percent` of all devices, or both) or `all`.
+A halted build is also no longer "the newest build": new installs and "update now" without a version skip it
+until its rollout is resumed or removed. `state` is `active`, `paused` (by a person), or `halted` (by itself: as many devices as `max_failures`, default 2,
+failed to update or rolled back; `halted_reason` says so, an alert is raised, and devices that already updated stay
+on the new version). With `auto_promote_hours` a pilot becomes `all` by itself once that many hours have passed
+with at least one success and no failure.
+
+| Method | Path | Notes |
+|---|---|---|
+| GET | `/rmm/agent-updates/overview` | `{releases, versions, attention, devices, requested}`, see below |
+| GET | `/rmm/agent-updates` | Attempts: filters `version`, `status` (comma list), `device_id`, `client_id`, `limit`, `offset` |
+| POST | `/rmm/devices/{id}/update-agent` | "Update now": `{version?}` (left out = the newest published build, not counting a build whose rollout has halted) -> `{requested, target_version, offered, reason?}`. `offered` is false when the device is not connected (it is offered at the next connect) or already runs that version. 409 when that version is not published for the device's platform. Also the bulk action `update_agent` with `params.version`. |
+| POST | `/rmm/agent-rollouts` | admin. `{version*, os?, arch?, stage: pilot|all, pilot_group_id?, pilot_percent?, max_failures?, auto_promote_hours?}` -> the rollout. Creates it, or restarts an existing one for that release with the new settings. 400 when the build is not published, or a pilot has neither a group nor a percentage. |
+| POST | `/rmm/agent-rollouts/{id}/pause` | admin. active -> paused |
+| POST | `/rmm/agent-rollouts/{id}/resume` | admin. paused or halted -> active; devices that failed are offered the version again without waiting out their backoff |
+| POST | `/rmm/agent-rollouts/{id}/promote` | admin. pilot -> all |
+| DELETE | `/rmm/agent-rollouts/{id}` | admin. Stop offering the version |
+
+Overview:
+
+- `releases` (agent builds, newest version first): `id, version, os, arch, sha256, size, active, created_at, has_tray,
+  devices_on` (approved devices running it), `offered, started, succeeded, failed, rolled_back` (attempt counts), and
+  `rollout` (null or `{id, version, os, arch, stage, state, pilot_group_id, pilot_group_name, pilot_percent,
+  max_failures, auto_promote_hours, halted_reason, started_at, promoted_at, created_by_name}`).
+- `versions`: the version spread, `[{version, os, devices, online}]` (`unknown` when a device never reported one).
+- `attention`: the latest failed or rolled-back attempts (attempt rows, at most 50).
+- `devices`: approved devices in total; `requested`: devices with an "update now" request still open.
+
+Attempt row: `id, device_id, device_name, client_id, client_name, online, agent_version` (what the device runs now),
+`version` (the target), `from_version, source (rollout|pin|manual), status (offered|started|succeeded|failed|rolled_back),
+reason, offers, failures, offered_at, started_at, finished_at, next_offer_at`. There is one row per device and target
+version; offering the same version again reuses it.
+
+`GET /rmm/devices/{id}` adds `agent_update`: `{current_version, newest_version, target_version, source, state, reason,
+requested, policy: {auto, pin_version, window}, last_attempt}`. `state` is `current` (nothing to do; `reason` may say
+why a newer build is not for this device yet), `pending` (will be offered at the next check or connect), `waiting`
+(for the window, a retry time, or an update in progress), `off` (automatic updates are off by policy), or `blocked`
+(needs a person: the pinned or requested version is not published, or the update failed five times).
+
+Activity kinds: `agent.update_offered`, `agent.update_requested`, `agent.update_succeeded`, `agent.update_failed`,
+`agent.update_rolled_back`, `agent.rollout_halted`, `agent.rollout_promoted`, `agent.rollout_pause|resume|promote`.
+Alerts use kind `agent_update`: one per device when an update is rolled back or has failed three times (severity
+`moderate`; its message and failure count follow later failures, and it rises to `major` with a second notification
+at the fifth failure, when the server stops trying by itself; resolved when an update of that device next
+succeeds, or by hand), and one (`major`) when a rollout halts (resolved when the rollout is resumed or removed).
+
+## Notification channels (admin)
+
+`GET /rmm/notification-channels`: `id, name, type (email|webhook|teams|slack), config, min_severity, enabled, has_secret`.
+`POST` / `PATCH /{id}`: `{name, type, config, secret, min_severity, enabled}`. For `webhook`, `teams`, and `slack` the `secret` is the
+incoming-webhook URL. For `email`, `config` is `{host, port, username, from, to (comma separated), tls: starttls|tls|none}` and `secret` is the SMTP password.
+`DELETE /{id}`. `POST /{id}/test` -> `{ok, error?}`.
+
+## Remote access (ITKJ Remote)
+
+Background and decisions are in `docs/remote-access.md`; the agent side is section 9 of `docs/agent-protocol.md`.
+A session is brokered: IT-Kajigger checks the technician, tells the agent to arm the module for one session,
+hands the technician's viewer a one-time launch link, and records what happened. No device has a standing password.
+
+### Settings (`remote` setting)
+
+| Method | Path | Notes |
+|---|---|---|
+| GET | `/rmm/remote/settings` | Any technician. |
+| PUT | `/rmm/remote/settings` | Admin. Send the fields to change. |
+
+Fields: `enabled`; `rendezvous_address` and `relay_address` (`host[:port]`, defaults ports 21116 and 21117; empty =
+the host of the server's public URL); `server_key` (the rendezvous server's public key, base64; empty = read from the
+file named by `KAJIGGER_REMOTE_KEY_FILE` when that is set, which is how a rendezvous server on the same host is picked
+up without typing anything); `session_ttl_seconds` (how long a device stays armed waiting for the viewer, 30 to 600,
+default 120); `device_token_check` (default false: whether devices check session tokens themselves; turn it on only once
+the rendezvous server forwards each verified token to the device, and off again before rolling that server back, because a
+device with the key refuses every request without a valid token; see "Session tokens"). Read-only: `effective_rendezvous`, `effective_relay`, `effective_key`, `key_source`
+(`setting` | `file` | `none`), `api_url` (what devices are told to report to), `token_public_key` (base64 Ed25519 key the
+rendezvous server, and devices while `device_token_check` is on, use to check session tokens; created on first use), `ready` (enabled, key known, and a `remote`
+package published), `not_ready_reason`, `packages` (`{remote: {version, sha256, size, created_at} | null, viewer: ... | null}`),
+`config_changed_at` (when a setting devices write into the module last changed: anything but `session_ttl_seconds`;
+null before the first such change), `devices_pending` and `devices_pending_offline` (approved devices with ITKJ Remote
+installed whose last report says the module is not configured, or is older than `config_changed_at`, and how many of
+those are offline). An online device confirms a change within seconds; wait for `devices_pending` to equal
+`devices_pending_offline` after turning `device_token_check` off and before rolling the rendezvous server back.
+
+Packages are published like agent builds: `POST /rmm/agent-releases` with `component` = `remote` (the installer the
+agent runs on devices) or `viewer` (what technicians install), and are downloaded from
+`/agent/v1/download/{component}`.
+
+### Policy
+
+Policy section `remote`: `{ enabled, access: "unattended" | "prompt" | "prompt_if_signed_in", clipboard, file_transfer,
+audio }`. The server adds `server` and `package` when it sends the policy to an agent, and sends `enabled: false`
+while the instance is not `ready`. `server.token_key` is `token_public_key` while `device_token_check` is on and `""`
+otherwise (protocol section 9.1).
+
+### Devices
+
+Device rows and details gain `remote`: `{ policy_enabled, access, installed, version, id, service, configured, error,
+reported_at }` (null until the agent has reported) and `remote_ready` (the instance is ready, the policy enables it,
+the module is installed and running, and the device is online).
+
+### Sessions
+
+| Method | Path | Body / notes |
+|---|---|---|
+| POST | `/rmm/devices/{id}/remote` | `{mode?: "unattended" | "prompt", reason?}` -> 201 the session. Starts arming. 409 when the device is offline, remote access is not ready for it, or the requested mode is not allowed by its policy (`prompt` policies never allow `unattended`); 400 for `prompt` when nobody is signed in. Read-only users cannot call it. |
+| GET | `/rmm/remote/sessions/{id}` | The session. Poll while `status` is `arming`. |
+| POST | `/rmm/remote/sessions/{id}/launch` | Only the technician who started it, only while `armed`, only once -> `{launch_url, viewer: {published, version, download_url}}`. The browser navigates to `launch_url`, which opens the viewer. The link carries the one-session password and a signed token for the rendezvous server, and is never stored or logged; a second call returns 409. |
+| POST | `/rmm/remote/sessions/{id}/transfer` | File transfer for a connected session. Only the technician who started it, only while it is `connected`, only when the device's policy allows file transfer, and only while the device is online. Arms the device again for the same session with a new one-session password, waits for the agent's answer (up to 30 seconds; usually about one), then -> `{launch_url, mode, viewer: {published, version, download_url}}`. `launch_url` is a `file-transfer` link (see "Session tokens") with a fresh token for the session; `mode` is the mode the device was armed in. Call it again whenever file transfer is needed again. Needs ITKJ Remote Viewer 1.5.3-itkj.10 or later. |
+| POST | `/rmm/remote/sessions/{id}/end` | Disarms the device and marks the session ended. |
+| GET | `/rmm/remote/sessions` | Filters `device_id`, `client_id`, `user_id`, `status`, `limit`, `offset`; newest first. |
+| GET | `/rmm/remote/sessions/{id}/chat` | The session's chat, oldest first: `{items: [{id, sender, sender_name, body, sent_at, received_at}], total}`. `sender` is `technician` (sent from the viewer) or `user` (typed at the device); `sender_name` is the session's technician for a technician's message and the signed-in Windows user for a reply; `sent_at` is when the device saw the message (its clock, when that is within minutes of the server's). |
+| GET | `/rmm/remote/viewer` | `{published, version, size, download_url, scheme}` for the "Install the viewer" prompt. |
+
+A technician limited to selected clients gets 403 on every `/rmm/remote/sessions/{id}` route for a session of a
+device that belongs to another client, and sees only their clients' sessions in the list. The check is made both
+before the request reaches the handler and in the handler, for every spelling of the ID the handler accepts.
+
+Session: `id` (UUID), `device_id`, `device_name`, `client_id`, `client_name`, `user_id`, `user_name`, `mode`, `reason`,
+`status`, `error`, `created_at`, `armed_at`, `launched_at`, `connected_at`, `ended_at`, `peer_ip`, `peer_name`,
+`chat_count` (messages in its chat), `no_answer`.
+
+`no_answer` is true while a session is `launched`, no connection has reached the device, and the link was handed out
+more than 30 seconds ago. The module reports a connection as soon as one arrives (before sign-in and before the Accept
+prompt), so this means the viewer never asked (it is not installed, or the browser's prompt was dismissed) or the
+device dropped the request: its session token failed the device token check (a rendezvous server that does not
+forward tokens while `device_token_check` is on, a device that has not taken the current settings yet, or a device
+clock that is minutes off), or the device has lost its connection to the rendezvous server. The viewer then shows only
+"Please try later"; the device cannot tell it why.
+
+Statuses: `arming` -> `armed` -> `launched` -> `connected` -> `ended`; or `failed` (the agent could not arm, or did
+not answer within 30 seconds, with `error`), `expired` (armed or launched but not connected within
+`session_ttl_seconds` plus 60 seconds). `connected` comes from the module's own connection reports (below): the
+session becomes connected when the module reports that the viewer signed in or was accepted, so while a device's
+user is still looking at the Accept prompt the session is `launched` with `peer_ip` already set. A prompt that is
+declined cannot be told from other closes and ends as `expired`. `ended`
+comes from the module's close report, from a technician ending the session, or after 12 hours without a close
+report. `error` is a complete sentence the UI can show as it is.
+
+Rules worth knowing:
+
+- Mode: an `unattended` policy gives unattended, or prompt when asked for. A `prompt` policy gives prompt only. A
+  `prompt_if_signed_in` policy gives prompt while someone is signed in (asking for unattended is then refused) and
+  unattended otherwise.
+- A new request for a device ends its sessions that are still `arming`, `armed`, or `launched` ("Replaced by a newer
+  request."); a connected session is left alone.
+- A session can hold several connections (the viewer opens more for file transfer); it ends when the last one
+  closes, and ending it closes all of them.
+- File transfer later in a session: the viewer opens file transfer as a new connection, which needs an armed device
+  and an unexpired token, and both last only `session_ttl_seconds`. The viewer's own "Transfer file" in the remote
+  desktop window always uses the token of the session's launch link, so after that time only `transfer` opens file
+  transfer (viewer 1.5.3-itkj.10 says so once that token is more than 30 seconds past its `exp` by the viewer's clock;
+  before that the rendezvous server's expiry refusal shows). `transfer` arms the device again for the same
+  session ID (agent protocol 9.3) and signs a token with the same `sid` and a new `exp`, so the new connection's
+  reports are filed under the session, which stays `connected` throughout. The token's `perm` is read from the
+  device's policy at that moment, as for a launch. The device is armed in the session's mode, or in `prompt` when its
+  policy now asks the signed-in user (someone signed in during an unattended session under `prompt_if_signed_in`,
+  say). In `prompt` mode the device's user has to accept the file transfer connection like any other, and with
+  nobody signed in the request is refused.
+- `transfer` and other requests for the same device: it is refused while another session of the device is
+  `arming`, `armed`, or `launched` (arming would replace that request's password), and while another `transfer` for
+  the device waits for the agent. A new request for the device ends a `transfer` that is still waiting for the agent;
+  one started after the file transfer link was handed out, before the viewer connected, makes that link stop working
+  (the device takes the newest password).
+- Error codes: 409 `device_not_approved`, `device_offline`, `remote_not_ready`, `mode_not_allowed`; 400
+  `nobody_signed_in`; launch 409 `not_armed`, `already_launched`, `session_over`, 403 for another technician; 404 for
+  an unknown session. `end` may be called by any technician who can write and is harmless on a finished session.
+- `transfer` error codes: 403 for another technician; 409 `not_connected` (the session has not connected yet),
+  `session_over` (it is over, or ended while the device was being armed), `file_transfer_off` (the device's policy
+  does not allow file transfer), `device_offline`, `device_not_approved`, `remote_not_ready` (remote access is off on
+  the server or in the device's policy, or ITKJ Remote is not running on the device), `remote_busy` (see above),
+  `transfer_failed` (the device could not be armed, with its reason, or did not answer within 30 seconds); 400
+  `nobody_signed_in`. `transfer_failed` also tells the device to disarm, in case it armed late.
+- The list accepts `q` (device, technician, reason, peer), a comma list in `status`, and `limit` up to 500.
+- `GET /rmm/remote/viewer`, `launch`, and `transfer` accept `os` and `arch` (default `windows`, `x86_64`);
+  `download_url` is a path on this server.
+- `remote` on a device is null until its agent has reported, and devices cannot override the `remote` policy
+  section individually.
+
+Every request, launch, file transfer link, connection, and end is written to the audit log and the device's activity
+feed (kinds `remote.requested`, `remote.launched`, `remote.transfer`, `remote.connected`, `remote.file`,
+`remote.ended`, `remote.failed`; audit actions `remote_request`, `remote_launch`, `remote_transfer`, `remote_connect`,
+`remote_disconnect`, `remote_end` on entity type `remote_session`). A `transfer` the device could not be armed for is
+a `remote.failed` entry with `data.file_transfer = true`; the session itself is not changed. The password, the token,
+and the launch link never appear in either.
+
+### Session tokens
+
+`launch_url` includes a token for the rendezvous server: `base64url(payload) + "." + base64url(signature)`, where
+payload is the JSON `{"v":1,"sid":"<session id>","id":"<module id>","exp":<unix seconds>,"perm":{...},"name":"..."}`
+and the signature is Ed25519 over the first part's ASCII bytes with the instance's token key. The rendezvous server refuses a
+connection request whose token is missing, expired, signed by another key, or issued for a different ID. Tokens live
+for `session_ttl_seconds`; `transfer` signs another one for the same session, with the same `sid` and `id`. A token is
+not single-use: the viewer repeats its request several times while it connects, so the protection is the short life
+and the binding to one ID.
+
+While `device_token_check` is on, the device checks the token too: the rendezvous server forwards the token it verified
+with every request it sends the device, and the module refuses a request whose token is missing, not signed with
+`token_public_key`, issued for another ID, or expired (it allows its own clock 60 seconds of drift). That closes the
+way around the rendezvous server's check: a datagram sent straight to the device. The module ID the agent's arm answer
+names becomes the token's `id`; an answer that names another device's ID fails the session (protocol section 9.3).
+
+`perm` carries every permission of the session, each one allowed or denied: `{"keyboard": true, "clipboard": bool,
+"file_transfer": bool, "audio": bool, "terminal": false, "tunnel": false, "camera": false, "remote_printer": false,
+"restart": false, "recording": false, "block_input": false, "privacy_mode": false, "remote_modify": false}`. Clipboard, file transfer, and audio come from the device's policy (all three false when the policy
+cannot be read); keyboard and mouse control is always allowed; nothing in a policy turns on the others. The
+rendezvous server turns each key into a per-connection permission that the module enforces for that connection,
+discards any permission the viewer tried to set itself, and stamps the session ID on the connection so the module's
+reports can be matched to the session exactly. IT-Kajigger puts `perm` with every key into every token. For a token
+without `perm`, or a key it does not list, the rendezvous server leaves keyboard, clipboard, file transfer, and audio to
+the module's own setting and denies everything else, while the viewer (client pass 2) fails closed: it exchanges the
+clipboard and the file clipboard, and takes print jobs, only when the key is `true`.
+A token can only narrow what the device allows: a permission is on for a connection only when the token allows it and
+the device's own option, which the agent writes from the policy, allows it too. Allowing something for one session
+that the policy does not (the terminal, say) would also need the agent to write that option when it arms.
+
+`name` is optional: the display name of the technician who opened the session, reduced to one line of at most 64
+characters, without control characters, line or paragraph separators, or characters that change the direction of
+text (so a name cannot make the Accept prompt read as someone else's). The payload is JSON without HTML escaping, so
+`&`, `<`, and `>` take one byte each; the longest token stays under 1024 characters. The rendezvous server passes it to the module together with the session ID (as
+`<session ID>|<name>`), and the module shows it to the device's user in its connection window and in the Accept
+prompt as "`<name>` (IT-Kajigger)". The viewer cannot set or change it. In a report from a module that does not
+know about the name, `conn_audit_ref` holds that whole value; the server reads the part before the first `|`.
+
+The viewer is a separate program from the device module (`ITKJ-Remote-Viewer`, link scheme `itkj-remote-viewer`), so a
+technician's computer that is itself a managed device can have both. The launch link has the form
+`itkj-remote-viewer://connect/<module id>@<rendezvous address>?key=<server key>&password=<one-session password>&token=<token>`,
+so the viewer needs no configuration of its own. Both modes carry a password: in prompt mode the device asks the
+viewer for it before it shows the Accept prompt. `transfer` hands out the same link with `file-transfer` in place of
+`connect`, with the same parameters and escaping:
+`itkj-remote-viewer://file-transfer/<module id>@<rendezvous address>?key=<server key>&password=<one-session password>&token=<token>`.
+The viewer (1.5.3-itkj.10 and later) opens the file transfer window for that device beside the session's remote
+desktop window, never in its place, and checks the link exactly like a `connect` link; when a file transfer window
+for that device is already open, it asks whether to keep that one or open the new one (keeping it leaves the link
+unused, and the device's new arming ends at its time limit). A file transfer opened from a link is never checked
+against the viewer's clock; the rendezvous server refuses one whose token has expired. A viewer before 1.5.3-itkj.10
+ignores a `file-transfer` link (its link handler takes only `connect` links, client patch 0022): it starts no session
+and sends nothing to the rendezvous server or the device, so no file transfer window opens; a viewer that was not
+running shows its empty main window. The session is not affected, and the device stays armed until its time limit.
+The viewer opens only `connect` and `file-transfer` links to device IDs (digits), and only
+through the rendezvous server and key it was built for or that its first session used; a link naming another server
+or key, an IP address, or `host:port` is refused (`ITKJ-Remote-Viewer.exe --forget-server` clears a server that was
+set by a first session).
+
+### Endpoints used by the module and the rendezvous server (no sign-in)
+
+| Method | Path | Notes |
+|---|---|---|
+| GET | `/remote/v1/token-key` | `{public_key, algorithm: "ed25519"}`: the rendezvous server fetches this at startup and every few minutes. |
+| POST | `/remote/v1/d/{credential}/api/heartbeat` | Sent by the module every few seconds while a connection is open. The reply `{"disconnect": [conn ids]}` makes the module close those connections, which is how "End session" ends a session that is already connected. The request lists the module's open connections (`conns`; absent when there are none, and then it is sent every 15 seconds or more). A session that has been connected for 20 seconds and has none of its connections in that list is ended with the error "The device no longer has this connection (ITKJ Remote restarted or the connection dropped).": a module that restarts never sends the closing report. |
+| POST | `/remote/v1/d/{credential}/api/sysinfo` | Acknowledged with the text `SYSINFO_UPDATED` and otherwise ignored. |
+| POST | `/remote/v1/d/{credential}/api/audit/conn` | The module reports a connection opening (`action: "new"`, with `conn_audit_ref` = the session ID when the rendezvous server stamped it), the peer after login (`peer: [id, name]`), and closing (`action: "close"`); every report carries `id`, `uuid`, and `conn_id`. Matched by `conn_audit_ref`, then by the `conn_id` remembered from the opening report, then by the device's most recent open session; always among the sessions of the device the credential names. Unknown IDs are ignored. |
+| POST | `/remote/v1/d/{credential}/api/audit/file` | File transfers during a session; recorded in the device's activity feed (`remote.file`). |
+| POST | `/remote/v1/d/{credential}/api/audit/chat` | One chat message (client patch 0027): `{id, uuid, conn_id, session_id, nonce, from: "technician" \| "user", name, text, time}`, `time` in milliseconds. Stored with the session that remembered `conn_id`, else the device's connected session; dropped when it matches none. A retried report (same `nonce`) is stored once, text is kept up to 16 KiB, and a session keeps at most 5,000 messages. |
+| POST | `/remote/v1/api/heartbeat`, `.../audit/conn`, `.../audit/file`, `.../audit/chat` | The address without a credential (modules configured before report addresses existed): `401`, nothing is recorded. |
+
+`{credential}` is `<device id>.<MAC>`, where MAC is an HMAC-SHA256 of the device ID under a key only the server holds
+(24 base64url characters). The server puts the whole address into the device's policy (`remote.server.api`), which
+reaches the agent over its own authenticated connection; the agent hands it to the module. A report is acted on only
+when the MAC checks out and the module ID in its body is the one that device's agent reported or armed a session
+with. A report for another module ID is answered as handled (so the module does not resend it) and ignored. A report
+only ever touches sessions of the device its credential names, whatever module ID it carries: an agent can report any
+module ID, so a device that claims another's ID still reaches only its own sessions. Each
+device may post 120 reports a minute (`429` beyond that), and requests with a missing or wrong credential are answered
+`401`, at most 30 a minute per source address (`429` beyond). Even then the reports are hints for the audit trail,
+never authorization: someone who can read the module's settings on the device itself can send reports for that one
+device.
+
+## Code signing
+
+Each instance signs the Windows programs it hands out: the agent, the tray helper, the ITKJ Remote module, and the
+viewer. `docs/remote-access.md` ("Code signing") explains the choices and what each does and does not achieve; the
+agent side is section 10 of `docs/agent-protocol.md`.
+
+| Method | Path | Notes |
+|---|---|---|
+| GET | `/rmm/signing` | Any technician. The current signing identity and options. |
+| PUT | `/rmm/signing` | Admin. `{mode?, timestamp?, timestamp_urls?, trust_on_devices?, azure?}`. `azure` is `{endpoint?, account?, profile?, tenant_id?, client_id?, client_secret?}`; it is applied before `mode`, so an Artifact Signing account can be entered and switched to in one request. `client_secret` is write only; an empty or missing value keeps the stored one. |
+| POST | `/rmm/signing/azure/test` | Admin. Same body as `azure` above; fields left out (and an empty secret) come from the saved settings. Signs a random digest with Artifact Signing and answers `{ok: true, subject, issuer, not_before, not_after, sha256, chain, seconds}` or `{ok: false, problem}` (Azure's refusal in plain words). Changes nothing, except that a test of the saved settings records the certificate it returned. 400 for invalid fields. |
+| POST | `/rmm/signing/generate` | Admin. Creates a new self-signed certificate (`{common_name?, organization?, years? (1-10, default 5)}`) and makes it current. The previous one stays accepted by agents while any published build is signed with it. |
+| POST | `/rmm/signing/upload` | Admin. Multipart: `file` (PFX/P12, or PEM holding certificate and private key), `password?`. For certificates from a private or enterprise certificate authority. Rejects a file without a private key, a certificate without the code signing purpose, an expired certificate, and ECDSA keys (Windows code signing policy needs RSA). |
+| GET | `/rmm/signing/certificate` | The current certificate as a `.cer` download (public). |
+| POST | `/rmm/signing/list-key/replace` | Admin. `{confirm: true}`. Makes a new publisher list key, for when the old one cannot be opened anymore (a lost vault master key). Every agent that pinned the old key refuses new lists until it is installed again with an enrollment token (section 10.1 of `docs/agent-protocol.md`). |
+| POST | `/rmm/agent-releases/{id}/sign` | Admin. Signs (or re-signs) one published build with the current identity. 409 for a build that arrived already signed. |
+
+`GET /rmm/signing` returns: `mode` (`self_signed` | `uploaded` | `presigned` | `azure`), `certificate` (`{subject,
+issuer, sha256, sha1, not_before, not_after, self_issued, key}` or null; the stored certificate, unused in `presigned`
+and `azure` mode), `timestamp` (bool; always true in `azure` mode) and `timestamp_urls` (RFC 3161 services tried in
+order), `trust_on_devices` (the default for the policy key `agent.trust_signing_certificate`), `publishers` (what
+agents are told to accept: the server's own publisher plus the signer of every active published build), `list`
+(`{signed: true, seq, key_sha256}` when the list agents receive is signed, or `{signed: false, problem}`), `azure`
+(`{endpoint, account, profile, tenant_id, client_id, has_client_secret, certificate}`, where `certificate` is
+`{subject, issuer, sha256, not_before, not_after, key, seen_at}` of the certificate Artifact Signing signed with last,
+or null), and `ready` with `not_ready_reason`. Technicians who are not administrators get neither `timestamp_urls`
+nor the `azure` account fields, only `azure.certificate`.
+
+Modes:
+
+- `self_signed` (default): the server creates an RSA code-signing certificate on first use and signs every build
+  when it is published.
+- `uploaded`: the same, with the operator's certificate and key. The private key is sealed in the vault and never
+  returned.
+- `presigned`: the server does not sign. The operator signs builds on their own computer (for example with a
+  hardware token and SignTool) and uploads the signed files; the server reads each file's signature, refuses an
+  unsigned upload, and tells agents to accept that publisher by subject.
+- `azure`: the server signs every build through an Azure Artifact Signing account. It sends the Authenticode digest
+  (never the file) to `{endpoint}/codesigningaccounts/{account}/certificateprofiles/{profile}/sign` with a Microsoft
+  Entra ID token (client credentials for the app registration, which needs the Artifact Signing Certificate Profile
+  Signer role) and gets back the signature and the certificate. `endpoint` must be an
+  `https://<region>.codesigning.azure.net` address. The certificate is renewed daily and valid for 72 hours, so
+  every signature carries a timestamp: when no timestamp service answers, the build is refused (409) instead of
+  signed without one, and `timestamp: false` is refused in this mode. While the timestamp list is the standard one,
+  Microsoft's service (`http://timestamp.acs.microsoft.com`) is asked first. Agents accept this publisher by subject,
+  never by one day's certificate. The client secret is sealed in the vault (setting `signing.azure_client_secret`)
+  and never returned or logged; the account fields are kept in the `signing` setting, and the certificate used
+  last in `signing.azure_certificate` (forgotten when the account or profile changes).
+
+Switching modes never changes a published build: the certificate the server held before stays a pinned publisher
+while a build carries its signature, and builds signed through Artifact Signing stay accepted by subject.
+
+In every mode, a build that is uploaded already signed is kept as it is. Rows of `/rmm/agent-releases` gain
+`signature`: `{signed, source: "server" | "upload", subject, sha256, timestamped, signed_at}` (or `{signed: false}`),
+and their `sha256` and `size` describe the file as served, after signing.

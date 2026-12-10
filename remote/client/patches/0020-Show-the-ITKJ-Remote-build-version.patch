@@ -1,0 +1,128 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 00:29:12 -0500
+Subject: [PATCH 20/20] Show the ITKJ Remote build version
+
+The programs reported upstream's version (1.5.3) everywhere, so two ITKJ
+Remote releases based on the same upstream version could not be told
+apart on a device.
+
+The build variable ITKJ_VERSION (for example 1.5.3-itkj.2) is now compiled
+in and shown by --version, on the About page, and as DisplayVersion in the
+uninstall entry. It may contain letters, digits, '.', '-', '+', and '_';
+anything else fails the build, because the installer writes the value
+with a command script. Without the variable the upstream version is shown
+as before.
+
+crate::VERSION is unchanged. It is what the two sides of a session send
+each other and compare to decide which protocol features the other side
+has, and what the numeric Version values of the uninstall entry are
+derived from.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/core_main.rs        |  3 ++-
+ src/itkj.rs             | 38 ++++++++++++++++++++++++++++++++++++++
+ src/platform/windows.rs |  4 +++-
+ src/ui_interface.rs     |  3 ++-
+ 4 files changed, 45 insertions(+), 3 deletions(-)
+
+diff --git a/src/core_main.rs b/src/core_main.rs
+index 42c718e8a..7cbbb17ca 100644
+--- a/src/core_main.rs
++++ b/src/core_main.rs
+@@ -162,7 +162,8 @@ pub fn core_main() -> Option<CoreMainAction> {
+     }
+     if args.len() > 0 {
+         if args[0] == "--version" {
+-            println!("{}", crate::VERSION);
++            // ITKJ Remote: the build's own version (see `itkj::version`).
++            println!("{}", crate::itkj::version());
+             return None;
+         } else if args[0] == "--build-date" {
+             println!("{}", crate::BUILD_DATE);
+diff --git a/src/itkj.rs b/src/itkj.rs
+index 3d21daa2a..9e7d21359 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -67,6 +67,44 @@ pub const SOURCE_URL: &str = match option_env!("ITKJ_SOURCE_URL") {
+ /// Built-in option the About page reads `SOURCE_URL` from.
+ pub const OPTION_SOURCE_URL: &str = "itkj-source-url";
+ 
++/// The version of this ITKJ Remote build, set at compile time with the environment variable
++/// `ITKJ_VERSION` (for example `1.5.3-itkj.2`: the upstream version the build is based on and
++/// our own release number). Empty when the builder did not set it.
++const VERSION_LABEL: &str = match option_env!("ITKJ_VERSION") {
++    Some(v) => v,
++    None => "",
++};
++
++const fn is_version_label(s: &str) -> bool {
++    let s = s.as_bytes();
++    let mut i = 0;
++    while i < s.len() {
++        if !(s[i].is_ascii_alphanumeric() || matches!(s[i], b'.' | b'-' | b'+' | b'_')) {
++            return false;
++        }
++        i += 1;
++    }
++    true
++}
++
++// The label is written into the uninstall entry by a command script, so it must not be able
++// to carry anything a command line would interpret.
++const _: () = assert!(
++    is_version_label(VERSION_LABEL),
++    "ITKJ_VERSION may only contain letters, digits, '.', '-', '+', and '_'"
++);
++
++/// The version to show to people: `--version`, the About page, and the uninstall entry.
++/// `crate::VERSION` stays upstream's number, because the two sides of a session compare it to
++/// decide which protocol features the other one has.
++pub fn version() -> &'static str {
++    if VERSION_LABEL.is_empty() {
++        crate::VERSION
++    } else {
++        VERSION_LABEL
++    }
++}
++
+ #[inline]
+ pub fn is_viewer() -> bool {
+     IS_VIEWER
+diff --git a/src/platform/windows.rs b/src/platform/windows.rs
+index 31afc1e2c..63ffa4093 100644
+--- a/src/platform/windows.rs
++++ b/src/platform/windows.rs
+@@ -1803,7 +1803,7 @@ md \"{path}\"
+ reg add {subkey} /f
+ reg add {subkey} /f /v DisplayIcon /t REG_SZ /d \"{display_icon}\"
+ reg add {subkey} /f /v DisplayName /t REG_SZ /d \"{display_name}\"
+-reg add {subkey} /f /v DisplayVersion /t REG_SZ /d \"{version}\"
++reg add {subkey} /f /v DisplayVersion /t REG_SZ /d \"{display_version}\"
+ reg add {subkey} /f /v Version /t REG_SZ /d \"{version}\"
+ reg add {subkey} /f /v BuildDate /t REG_SZ /d \"{build_date}\"
+ reg add {subkey} /f /v InstallLocation /t REG_SZ /d \"{path}\"
+@@ -1829,6 +1829,8 @@ copy /Y \"{tmp_path}\\Uninstall {app_name}.lnk\" \"{path}\\\"
+         display_name = crate::itkj::display_name(),
+         nested_exe = escape_nested_cmd_ampersands(&exe),
+         version = crate::VERSION.replace("-", "."),
++        // ITKJ Remote: "Installed apps" shows the build's own version.
++        display_version = crate::itkj::version(),
+         build_date = crate::BUILD_DATE,
+         sleep = if debug { "timeout 300" } else { "" },
+         dels = if debug { "" } else { &dels },
+diff --git a/src/ui_interface.rs b/src/ui_interface.rs
+index 3da103752..2046bb6ff 100644
+--- a/src/ui_interface.rs
++++ b/src/ui_interface.rs
+@@ -812,7 +812,8 @@ pub fn get_new_version() -> String {
+ 
+ #[inline]
+ pub fn get_version() -> String {
+-    crate::VERSION.to_owned()
++    // ITKJ Remote: shown on the About page (see `itkj::version`).
++    crate::itkj::version().to_owned()
+ }
+ 
+ #[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]

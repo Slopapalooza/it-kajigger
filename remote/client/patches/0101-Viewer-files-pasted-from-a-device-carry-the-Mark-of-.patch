@@ -1,0 +1,2715 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 10:23:56 -0500
+Subject: [PATCH 101/104] Viewer: files pasted from a device carry the Mark of
+ the Web
+
+Patch 0097 marks downloads from a device (zone 3), but a file copied on
+the device and pasted on the technician's computer was written without
+the mark: Windows' copy engine (Explorer) writes those files from the
+viewer's clipboard data object, and the data object said nothing about
+where they came from. Opened from there, a document skipped Office's
+Protected View and a program skipped SmartScreen's check (lab run of
+review pass 3, finding 1).
+
+On the viewer:
+
+- The data object offers CFSTR_ZONEIDENTIFIER (zone 3, "to be used
+  with CFSTR_FILECONTENTS data transfers"), so Windows writes the mark
+  itself. Windows 11 (builds 26100 and 26300) does so for the first
+  item of a paste only.
+- The viewer marks the other files itself, but only a file it can prove
+  the paste wrote: a regular file whose path ends in the item's name
+  from the list (or the shell's "name (2).ext"), written at or after
+  the paste started, exactly as long as what the stream served for that
+  item, with the same first and last 2 KiB. A file the technician
+  already had, or one another program writes meanwhile, does not hold
+  the bytes the device just served, so a device cannot get the
+  technician's own files marked. Paths come from the names created on
+  the local drives and from the shell's change notifications; one not
+  proven yet is checked again every two seconds, and a folder a file
+  was proven in is searched for the other items. The checks and the
+  mark use open handles, so the mark goes to the file just checked.
+- The device's list loses its file times (the files take the time they
+  are written, which the proof relies on) and its attributes except
+  "folder" and "archive" (no hidden, system, or read-only files).
+- A list with more than 1000 items, or naming a file twice (ignoring
+  case), is not pasted, and the session says why: the viewer could not
+  follow it. A device's short answer is a read error (the shell says it
+  cannot read the file), not the end of a shorter file.
+- Following a paste is bounded: the drive watch filters names itself
+  and hands at most 256 paths over behind one wake-up; a paste is over
+  after 15 seconds without a read or a mark (10 minutes while the shell
+  still holds a file's stream, 4 hours at most); stopping never waits
+  more than 5 seconds for the drive watch.
+
+Not covered: more than about ten items pasted into a network folder,
+and a file written after the paste was followed (a "Replace or skip"
+question left open longer than that). The host is unchanged: files a
+technician pastes on a device are written as before.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ libs/clipboard/Cargo.toml               |    3 +
+ libs/clipboard/build.rs                 |    5 +
+ libs/clipboard/src/lib.rs               |    2 +
+ libs/clipboard/src/platform/windows.rs  |  347 ++++
+ libs/clipboard/src/windows/wf_cliprdr.c | 2072 ++++++++++++++++++++++-
+ src/itkj.rs                             |    4 +
+ 6 files changed, 2339 insertions(+), 94 deletions(-)
+
+diff --git a/libs/clipboard/Cargo.toml b/libs/clipboard/Cargo.toml
+index 5ca2a4d53..0f9c3a6c0 100644
+--- a/libs/clipboard/Cargo.toml
++++ b/libs/clipboard/Cargo.toml
+@@ -23,6 +23,9 @@ unix-file-copy-paste = [
+ "dep:once_cell",
+ "dep:cacao"
+ ]
++# ITKJ Remote: builds the C test helpers of wf_cliprdr.c, which the paste tests call. For tests
++# only: `cargo test -p clipboard --features clipboard/test-helpers`.
++test-helpers = []
+ 
+ [dependencies]
+ thiserror = "1.0"
+diff --git a/libs/clipboard/build.rs b/libs/clipboard/build.rs
+index 3902eaa40..c2c18cda1 100644
+--- a/libs/clipboard/build.rs
++++ b/libs/clipboard/build.rs
+@@ -3,6 +3,11 @@ fn build_c_impl() {
+     let mut build = cc::Build::new();
+ 
+     build.file("src/windows/wf_cliprdr.c");
++    // ITKJ Remote: the C test helpers exist only in builds for the tests
++    // (`cargo test -p clipboard --features clipboard/test-helpers`).
++    if std::env::var_os("CARGO_FEATURE_TEST_HELPERS").is_some() {
++        build.define("WF_CLIPRDR_TEST_HELPERS", None);
++    }
+ 
+     {
+         build.flag_if_supported("-Wno-c++0x-extensions");
+diff --git a/libs/clipboard/src/lib.rs b/libs/clipboard/src/lib.rs
+index a28c6da70..997ceae85 100644
+--- a/libs/clipboard/src/lib.rs
++++ b/libs/clipboard/src/lib.rs
+@@ -28,6 +28,8 @@ pub mod platform;
+     all(target_os = "macos", feature = "unix-file-copy-paste")
+ ))]
+ pub use context_send::*;
++#[cfg(target_os = "windows")]
++pub use platform::windows::mark_files_from_peer;
+ 
+ #[cfg(target_os = "windows")]
+ const ERR_CODE_SERVER_FUNCTION_NONE: u32 = 0x00000001;
+diff --git a/libs/clipboard/src/platform/windows.rs b/libs/clipboard/src/platform/windows.rs
+index b9767f570..b785708ca 100644
+--- a/libs/clipboard/src/platform/windows.rs
++++ b/libs/clipboard/src/platform/windows.rs
+@@ -522,8 +522,60 @@ extern "C" {
+     pub(crate) fn init_cliprdr(context: *mut CliprdrClientContext) -> BOOL;
+     pub(crate) fn uninit_cliprdr(context: *mut CliprdrClientContext) -> BOOL;
+     pub(crate) fn empty_cliprdr(context: *mut CliprdrClientContext, connID: UINT32) -> BOOL;
++    fn wf_cliprdr_set_mark_files_from_peer(on: BOOL);
+     #[cfg(test)]
+     fn wf_cliprdr_file_descriptor_name_valid(name: *const WCHAR) -> BOOL;
++    #[cfg(test)]
++    fn wf_cliprdr_pasted_file_attributes(attributes: u32) -> u32;
++    #[cfg(test)]
++    fn wf_cliprdr_zone_text_untrusted(text: *const u8, len: usize) -> BOOL;
++    #[cfg(test)]
++    fn wf_cliprdr_pasted_folder_length(
++        path: *const WCHAR,
++        path_len: usize,
++        rel: *const WCHAR,
++        rel_len: usize,
++    ) -> usize;
++    #[cfg(test)]
++    fn wf_cliprdr_pasted_path_folder(
++        path: *const WCHAR,
++        path_len: usize,
++        rel: *const WCHAR,
++        rel_len: usize,
++    ) -> usize;
++    #[cfg(test)]
++    fn wf_cliprdr_pasted_descriptor_flags(flags: u32) -> u32;
++    #[cfg(test)]
++    fn wf_cliprdr_pasted_names_unique(names: *const *const WCHAR, count: u32) -> BOOL;
++    #[cfg(all(test, feature = "test-helpers"))]
++    fn wf_cliprdr_pasted_bytes_mark(
++        path: *const WCHAR,
++        data: *const u8,
++        len: u64,
++        started_time: u64,
++    ) -> BOOL;
++    #[cfg(all(test, feature = "test-helpers"))]
++    fn wf_cliprdr_pasted_bytes_mark_retried(
++        path: *const WCHAR,
++        data: *const u8,
++        len: u64,
++        stop: u64,
++        retry: u64,
++        started_time: u64,
++    ) -> BOOL;
++    #[cfg(test)]
++    fn wf_cliprdr_pasted_name_may_be_short_name(name: *const WCHAR) -> BOOL;
++    #[cfg(all(test, feature = "test-helpers"))]
++    fn wf_cliprdr_paste_lists_kept_apart() -> i32;
++}
++
++/// ITKJ Remote: whether files pasted from the peer get the Mark of the Web (zone 3) when the
++/// paste is proven to have written them, and lose the hidden, system, and read-only attributes
++/// and the file times the peer gave them. The viewer turns this on at start: its peer is a
++/// device the technician does not control. Off on the host, so files a technician pastes on a
++/// device are written as before. See `wfPasteWatch` in `wf_cliprdr.c`.
++pub fn mark_files_from_peer(on: bool) {
++    unsafe { wf_cliprdr_set_mark_files_from_peer(if on { TRUE } else { FALSE }) }
+ }
+ 
+ unsafe impl Send for CliprdrClientContext {}
+@@ -1401,4 +1453,299 @@ mod tests {
+             FALSE
+         );
+     }
++
++    // ITKJ Remote: files pasted from the peer (`wfPasteWatch` in wf_cliprdr.c).
++
++    #[test]
++    fn pasted_files_keep_only_folder_and_archive() {
++        const READONLY: u32 = 0x1;
++        const HIDDEN: u32 = 0x2;
++        const SYSTEM: u32 = 0x4;
++        const DIRECTORY: u32 = 0x10;
++        const ARCHIVE: u32 = 0x20;
++        const NORMAL: u32 = 0x80;
++        const REPARSE_POINT: u32 = 0x400;
++        for (given, kept) in [
++            (READONLY, NORMAL),
++            (HIDDEN | SYSTEM, NORMAL),
++            (HIDDEN | SYSTEM | ARCHIVE, ARCHIVE),
++            (READONLY | ARCHIVE, ARCHIVE),
++            (DIRECTORY | HIDDEN | SYSTEM | READONLY, DIRECTORY),
++            (REPARSE_POINT, NORMAL),
++            (NORMAL, NORMAL),
++            (0, NORMAL),
++        ] {
++            assert_eq!(
++                unsafe { wf_cliprdr_pasted_file_attributes(given) },
++                kept,
++                "attributes {given:#x}"
++            );
++        }
++    }
++
++    #[test]
++    fn zone_text_of_internet_or_restricted_is_kept() {
++        for (text, untrusted) in [
++            ("[ZoneTransfer]\r\nZoneId=3\r\n", true),
++            // What Windows itself writes for a pasted file (a NUL after the value).
++            ("[ZoneTransfer]\r\nZoneId=3\0", true),
++            ("[ZoneTransfer]\r\nZoneId=4\r\nHostUrl=about:internet\r\n", true),
++            ("[ZoneTransfer]\r\nZoneId=3", true),
++            ("[ZoneTransfer]\r\nZoneId=0\r\n", false),
++            ("[ZoneTransfer]\r\nZoneId=1\r\n", false),
++            ("[ZoneTransfer]\r\nZoneId=2\r\n", false),
++            ("[ZoneTransfer]\r\nZoneId=33\r\n", false),
++            ("[ZoneTransfer]\r\nReferrerUrl=x?ZoneId=3\r\nZoneId=1\r\n", false),
++            ("", false),
++            ("garbage", false),
++        ] {
++            assert_eq!(
++                unsafe { wf_cliprdr_zone_text_untrusted(text.as_ptr(), text.len()) } == TRUE,
++                untrusted,
++                "zone text {text:?}"
++            );
++        }
++    }
++
++    #[test]
++    fn pasted_item_is_found_by_its_name_in_the_list() {
++        fn folder_len(path: &str, rel: &str) -> usize {
++            let path: Vec<WCHAR> = path.encode_utf16().collect();
++            let rel: Vec<WCHAR> = rel.encode_utf16().collect();
++            unsafe {
++                wf_cliprdr_pasted_folder_length(path.as_ptr(), path.len(), rel.as_ptr(), rel.len())
++            }
++        }
++        assert_eq!(folder_len(r"C:\Users\t\Desktop\a.txt", "a.txt"), 18);
++        assert_eq!(folder_len(r"C:\Users\t\Desktop\A.TXT", "a.txt"), 18);
++        assert_eq!(folder_len(r"C:\dest\folder\inner.txt", r"folder\inner.txt"), 7);
++        assert_eq!(folder_len(r"C:\a.txt", "a.txt"), 2);
++        assert_eq!(folder_len(r"\\server\share\a.txt", "a.txt"), 14);
++        // Only a whole name counts.
++        assert_eq!(folder_len(r"C:\dest\data.txt", "a.txt"), 0);
++        assert_eq!(folder_len(r"C:\dest\inner.txt", r"folder\inner.txt"), 0);
++        assert_eq!(folder_len(r"a.txt", "a.txt"), 0);
++        assert_eq!(folder_len(r"\a.txt", "a.txt"), 0);
++        assert_eq!(folder_len(r"C:\dest\a.txt", ""), 0);
++    }
++
++    fn wide(s: &str) -> Vec<WCHAR> {
++        s.encode_utf16().collect()
++    }
++
++    #[test]
++    fn pasted_item_is_found_under_the_shells_keep_both_name() {
++        fn path_folder(path: &str, rel: &str) -> usize {
++            let (path, rel) = (wide(path), wide(rel));
++            unsafe {
++                wf_cliprdr_pasted_path_folder(path.as_ptr(), path.len(), rel.as_ptr(), rel.len())
++            }
++        }
++        assert_eq!(path_folder(r"C:\dest\report.docx", "report.docx"), 7);
++        assert_eq!(path_folder(r"C:\dest\report (2).docx", "report.docx"), 7);
++        assert_eq!(path_folder(r"C:\dest\REPORT (12).DOCX", "report.docx"), 7);
++        assert_eq!(path_folder(r"C:\dest\x\p (2).exe", r"x\p.exe"), 7);
++        assert_eq!(path_folder(r"C:\dest\notes (3)", "notes"), 7);
++        assert_eq!(path_folder(r"C:\dest\a.b (2).tar", "a.b.tar"), 7);
++        // Only that form, and only of the same name.
++        assert_eq!(path_folder(r"C:\dest\report(2).docx", "report.docx"), 0);
++        assert_eq!(path_folder(r"C:\dest\report (x).docx", "report.docx"), 0);
++        assert_eq!(path_folder(r"C:\dest\report (2).doc", "report.docx"), 0);
++        assert_eq!(path_folder(r"C:\dest\other (2).docx", "report.docx"), 0);
++        assert_eq!(path_folder(r"C:\dest\y\p (2).exe", r"x\p.exe"), 0);
++        assert_eq!(path_folder(r"C:\dest\report (1234567890).docx", "report.docx"), 0);
++    }
++
++    #[test]
++    fn pasted_items_lose_their_file_times() {
++        const FD_ATTRIBUTES: u32 = 0x4;
++        const FD_CREATETIME: u32 = 0x8;
++        const FD_ACCESSTIME: u32 = 0x10;
++        const FD_WRITESTIME: u32 = 0x20;
++        const FD_FILESIZE: u32 = 0x40;
++        const FD_PROGRESSUI: u32 = 0x4000;
++        let all = FD_ATTRIBUTES | FD_CREATETIME | FD_ACCESSTIME | FD_WRITESTIME | FD_FILESIZE | FD_PROGRESSUI;
++        assert_eq!(
++            unsafe { wf_cliprdr_pasted_descriptor_flags(all) },
++            FD_ATTRIBUTES | FD_FILESIZE | FD_PROGRESSUI
++        );
++    }
++
++    #[test]
++    fn a_list_naming_a_file_twice_is_refused() {
++        fn unique(names: &[&str]) -> bool {
++            let names: Vec<Vec<WCHAR>> =
++                names.iter().map(|n| n.encode_utf16().chain(once(0)).collect()).collect();
++            let pointers: Vec<*const WCHAR> = names.iter().map(|n| n.as_ptr()).collect();
++            unsafe { wf_cliprdr_pasted_names_unique(pointers.as_ptr(), pointers.len() as u32) == TRUE }
++        }
++        assert!(unique(&["a.txt", "b.txt", r"x\a.txt", "x"]));
++        assert!(unique(&[]));
++        assert!(!unique(&["a.txt", "b.txt", "A.TXT"]));
++        assert!(!unique(&[r"x\p.exe", "x/P.exe"]));
++        assert!(!unique(&["x", "x"]));
++    }
++
++    // A name in the form of a short name can be the other name of another file of the paste.
++    #[test]
++    fn a_list_with_a_name_in_the_form_of_a_short_name_is_refused() {
++        fn short(name: &str) -> bool {
++            let name: Vec<WCHAR> = name.encode_utf16().chain(once(0)).collect();
++            unsafe { wf_cliprdr_pasted_name_may_be_short_name(name.as_ptr()) == TRUE }
++        }
++        assert!(short("LONGFI~1.EXE"));
++        assert!(short("longfi~1.exe"));
++        assert!(short("LO1A2B~1.TXT"));
++        assert!(short("A~123456"));
++        assert!(short(r"folder\LONGFO~1\x.txt"));
++        assert!(short("x/LONGFO~2"));
++        assert!(!short("longfilename.exe"));
++        assert!(!short("Document~1.docx"));
++        assert!(!short("file.txt~"));
++        assert!(!short("~$report.docx"));
++        assert!(!short("~WRL0001.tmp"));
++        assert!(!short("NAME~1.HTML"));
++        assert!(!short("a b~1.txt"));
++        assert!(!short("ab~x.txt"));
++        assert!(!short("ab~.txt"));
++        assert!(!short("ab~1."));
++        assert!(!short(""));
++    }
++
++    // The tests below call C test helpers, built only with the "test-helpers" feature:
++    // `cargo test -p clipboard --features clipboard/test-helpers`.
++    #[cfg(not(feature = "test-helpers"))]
++    #[test]
++    #[ignore = "the paste proof and paste session tests need --features clipboard/test-helpers"]
++    fn paste_proof_and_session_tests_need_the_test_helpers_feature() {}
++
++    // A list is a paste of its own by its bytes, not by the list id a device can make any bytes
++    // hash to, and a stream books what it serves under its own paste. A paste still going on
++    // never makes room for another list.
++    #[cfg(feature = "test-helpers")]
++    #[test]
++    fn each_list_is_its_own_paste_whatever_its_list_id() {
++        assert_eq!(unsafe { wf_cliprdr_paste_lists_kept_apart() }, 0);
++    }
++
++    // The shell trying a failed read again from an earlier offset.
++    #[cfg(feature = "test-helpers")]
++    #[test]
++    fn a_file_read_again_from_an_earlier_offset_is_still_proven() {
++        use std::{
++            fs,
++            time::{Duration, SystemTime, UNIX_EPOCH},
++        };
++        let dir = std::env::temp_dir().join(format!("itkj-paste-retry-{}", std::process::id()));
++        let _ = fs::remove_dir_all(&dir);
++        fs::create_dir_all(&dir).unwrap();
++        let started = (SystemTime::now() - Duration::from_secs(5))
++            .duration_since(UNIX_EPOCH)
++            .unwrap()
++            .as_nanos() as u64
++            / 100
++            + 116_444_736_000_000_000;
++        let served: Vec<u8> = (0..10_000u32).map(|i| (i * 13 % 251) as u8).collect();
++        let mark = |name: &str, stop: u64, retry: u64| -> bool {
++            fs::write(dir.join(name), &served).unwrap();
++            let path: Vec<WCHAR> = wide(dir.join(name).to_str().unwrap()).into_iter().chain(once(0)).collect();
++            unsafe {
++                wf_cliprdr_pasted_bytes_mark_retried(
++                    path.as_ptr(),
++                    served.as_ptr(),
++                    served.len() as u64,
++                    stop,
++                    retry,
++                    started,
++                ) == TRUE
++            }
++        };
++        // Read to the end, then again from the middle or from the last 2 KiB.
++        assert!(mark("again.exe", 10_000, 2_500));
++        assert!(mark("tail.exe", 10_000, 9_000));
++        // Read to the middle, then again from earlier on to the end.
++        assert!(mark("middle.exe", 6_000, 1_000));
++        // A gap is never proven.
++        assert!(!mark("gap.exe", 1_000, 2_000));
++        let _ = fs::remove_dir_all(&dir);
++    }
++
++    // The proof a pasted file must pass before the viewer marks it (`wf_cliprdr_prove_and_mark`).
++    #[cfg(feature = "test-helpers")]
++    #[test]
++    fn only_a_file_holding_what_the_paste_served_is_marked() {
++        use std::{
++            fs,
++            time::{Duration, SystemTime, UNIX_EPOCH},
++        };
++        let dir = std::env::temp_dir().join(format!("itkj-paste-proof-{}", std::process::id()));
++        let _ = fs::remove_dir_all(&dir);
++        fs::create_dir_all(&dir).unwrap();
++        // 100 ns units since 1601, as file times are.
++        let file_time = |t: SystemTime| {
++            (t.duration_since(UNIX_EPOCH).unwrap().as_nanos() / 100) as u64 + 116_444_736_000_000_000
++        };
++        let started = file_time(SystemTime::now() - Duration::from_secs(5));
++        let served: Vec<u8> = (0..10_000u32).map(|i| (i * 7 % 251) as u8).collect();
++        let mark = |name: &str, data: &[u8]| -> bool {
++            let path = wide(dir.join(name).to_str().unwrap());
++            let path: Vec<WCHAR> = path.into_iter().chain(once(0)).collect();
++            unsafe {
++                wf_cliprdr_pasted_bytes_mark(path.as_ptr(), data.as_ptr(), data.len() as u64, started)
++                    == TRUE
++            }
++        };
++        let zone = |name: &str| fs::read(format!("{}:Zone.Identifier", dir.join(name).display())).ok();
++
++        // The pasted file: marked with zone 3.
++        fs::write(dir.join("pasted.exe"), &served).unwrap();
++        assert!(mark("pasted.exe", &served));
++        assert_eq!(zone("pasted.exe").unwrap(), b"[ZoneTransfer]\r\nZoneId=3\r\n");
++
++        // The same name and size, other bytes at the start or at the end: not marked.
++        let mut other_head = served.clone();
++        other_head[10] ^= 1;
++        fs::write(dir.join("head.exe"), &other_head).unwrap();
++        assert!(!mark("head.exe", &served));
++        let mut other_tail = served.clone();
++        other_tail[9_990] ^= 1;
++        fs::write(dir.join("tail.exe"), &other_tail).unwrap();
++        assert!(!mark("tail.exe", &served));
++        // Another length: not marked.
++        fs::write(dir.join("short.exe"), &served[..9_999]).unwrap();
++        assert!(!mark("short.exe", &served));
++        assert!(zone("head.exe").is_none() && zone("tail.exe").is_none() && zone("short.exe").is_none());
++
++        // The same bytes, written before the paste started: the technician's own file.
++        fs::write(dir.join("old.exe"), &served).unwrap();
++        let old = fs::File::options().write(true).open(dir.join("old.exe")).unwrap();
++        old.set_modified(SystemTime::now() - Duration::from_secs(3600)).unwrap();
++        drop(old);
++        assert!(!mark("old.exe", &served));
++        assert!(zone("old.exe").is_none());
++
++        // A small file is compared whole.
++        fs::write(dir.join("small.txt"), b"hello").unwrap();
++        assert!(!mark("small.txt", b"hellO"));
++        assert!(mark("small.txt", b"hello"));
++
++        // A zone 4 already there stays; a zone 1 is replaced.
++        fs::write(dir.join("four.exe"), &served).unwrap();
++        fs::write(format!("{}:Zone.Identifier", dir.join("four.exe").display()), "[ZoneTransfer]\r\nZoneId=4\r\n").unwrap();
++        assert!(mark("four.exe", &served));
++        assert_eq!(zone("four.exe").unwrap(), b"[ZoneTransfer]\r\nZoneId=4\r\n");
++        fs::write(dir.join("one.exe"), &served).unwrap();
++        fs::write(format!("{}:Zone.Identifier", dir.join("one.exe").display()), "[ZoneTransfer]\r\nZoneId=1\r\n").unwrap();
++        assert!(mark("one.exe", &served));
++        assert_eq!(zone("one.exe").unwrap(), b"[ZoneTransfer]\r\nZoneId=3\r\n");
++
++        // A folder, a missing file, and an empty item are never marked.
++        fs::create_dir_all(dir.join("folder.exe")).unwrap();
++        assert!(!mark("folder.exe", &served));
++        assert!(!mark("missing.exe", &served));
++        fs::write(dir.join("empty.txt"), b"").unwrap();
++        assert!(!mark("empty.txt", b""));
++
++        let _ = fs::remove_dir_all(&dir);
++    }
+ }
+diff --git a/libs/clipboard/src/windows/wf_cliprdr.c b/libs/clipboard/src/windows/wf_cliprdr.c
+index ca3397e24..de3f6abb5 100644
+--- a/libs/clipboard/src/windows/wf_cliprdr.c
++++ b/libs/clipboard/src/windows/wf_cliprdr.c
+@@ -26,6 +26,7 @@
+ #define COBJMACROS
+ 
+ #include <ole2.h>
++#include <limits.h>
+ #include <stdint.h>
+ #include <shlobj.h>
+ #include <wchar.h>
+@@ -380,6 +381,13 @@ struct _CliprdrStream
+ 	UINT32 m_connID;
+ 	UINT32 m_streamId;   // unique CLIPRDR streamId; avoids leaking a heap pointer
+ 	UINT32 m_clipDataId; // id of the file list this stream was created from
++	/* ITKJ Remote: whether the data object holds its reference, and whether the shell took
++	 * the stream (counted in wfPasteWatch.streams_out until it lets it go). */
++	BOOL m_owner_holds;
++	BOOL m_handed_out;
++	/* ITKJ Remote: the paste (wfPasteSession.serial) this stream books what it serves under,
++	 * 0 for none. */
++	UINT64 m_paste_serial;
+ };
+ typedef struct _CliprdrStream CliprdrStream;
+ 
+@@ -396,6 +404,10 @@ struct _CliprdrDataObject
+ 	void *m_pData;
+ 	DWORD m_processID;
+ 	UINT32 m_connID;
++	/* ITKJ Remote: on the viewer, the descriptors of the first list this data object handed to
++	 * the shell; a later request must get the same (see wfPasteWatch). */
++	BYTE *m_list;
++	SIZE_T m_list_size;
+ };
+ typedef struct _CliprdrDataObject CliprdrDataObject;
+ 
+@@ -414,115 +426,1834 @@ struct wf_served_file_list
+ };
+ typedef struct wf_served_file_list wfServedFileList;
+ 
++/*
++ * ITKJ Remote: the Mark of the Web on files pasted from the peer (the viewer only; see
++ * wf_cliprdr_set_mark_files_from_peer).
++ *
++ * Files the technician copies on a device and pastes on their own computer are written by
++ * Windows (the shell's copy engine, mostly in Explorer) from this data object's
++ * FileGroupDescriptorW and FileContents. Downloads in the file transfer window carry the
++ * Mark of the Web (libs/base, mark_from_remote_device); pasted files did not, so a document
++ * opened from there skipped Office's Protected View and a program skipped SmartScreen's
++ * check, although it came from a computer the technician does not control.
++ *
++ * 1. The data object offers CFSTR_ZONEIDENTIFIER, a DWORD zone "to be used with
++ *    CFSTR_FILECONTENTS data transfers" (ShlObj_core.h), and the shell writes the mark itself.
++ *    Windows 11 (26100, 26300) applies it to the first item of a paste only.
++ * 2. So the viewer marks the other files itself, but only a file it can prove the paste wrote:
++ *    a regular file whose path ends in the item's name from the list (or the shell's
++ *    "name (2).ext" when the name was taken), written at or after the paste started, exactly as
++ *    long as what the stream served for that item, and holding the same first and last
++ *    WF_CLIPRDR_PASTE_SAMPLE bytes. A file the technician already had, or one another program
++ *    writes meanwhile, does not hold the bytes the device just served, so a device cannot get
++ *    the technician's own files marked. Paths come from the names created on the local drives
++ *    (ReadDirectoryChangesW, filtered by the items' names) and from the shell's change
++ *    notifications (which name each item of a paste of up to about ten items, and also cover
++ *    network folders). A path not proven yet is checked again every two seconds; a folder a
++ *    file was proven in is searched for the other items. The mark is the text the downloads
++ *    get (zone 3); a zone 3 or 4 already there is kept.
++ * 3. A device's list is cut down to what the paste needs: attributes to "folder" and
++ *    "archive" (a device cannot make a pasted file hidden, system, or read-only), and no file
++ *    times (the files take the time they are written, which the proof relies on). A list with
++ *    more than WF_CLIPRDR_PASTE_MAX_ITEMS items, with a name twice (ignoring case), or with a
++ *    name that can be another file's short name on this computer ("LONGFI~1.EXE"), is not
++ *    pasted: the viewer could not follow it. Nor is a list that differs from the one the same
++ *    paste got before (the shell asks for it more than once). A device's short answer is a read
++ *    error, not the end of the file.
++ * 4. What a paste is followed by belongs to the viewer, not to the device: each paste has its
++ *    own serial number, kept only for the very bytes of its list, and each file stream books
++ *    what it served under its own paste and item. The list id the device's bytes hash to (sent
++ *    back in its file contents requests) plays no part.
++ *
++ * Not covered: a paste of more than about ten items into a network folder, and a file written
++ * after the paste was followed (15 s without a read, or 10 minutes while the shell still holds
++ * a file's stream, for example at a "Replace or skip" question left open). The shell's own
++ * mark still covers the first item then. And a file another program writes while a paste is
++ * followed (up to 4 hours), with an item's name, size, and first and last
++ * WF_CLIPRDR_PASTE_SAMPLE bytes, gets the mark too: the device must already hold those bytes.
++ */
++#ifndef CFSTR_ZONEIDENTIFIER
++#define CFSTR_ZONEIDENTIFIER TEXT("ZoneIdentifier")
++#endif
++/* URLZONE_INTERNET in urlmon.h. */
++#define WF_CLIPRDR_ZONE_INTERNET 3u
++/* Pastes followed at once (a paste of the same list again is the same one). */
++#define WF_CLIPRDR_PASTE_SESSIONS 4u
++/* The most items a pasted list may have: the viewer follows every one. */
++#define WF_CLIPRDR_PASTE_MAX_ITEMS 1000u
++/* Bytes compared at the start and at the end of a file. */
++#define WF_CLIPRDR_PASTE_SAMPLE 2048u
++/* Paths kept per item until one is proven, and folders kept per paste. */
++#define WF_CLIPRDR_PASTE_CANDIDATES 4u
++#define WF_CLIPRDR_PASTE_BASES 4u
++/* A paste is over after this long without a read or a mark... */
++#define WF_CLIPRDR_PASTE_IDLE_MS 15000u
++/* ...or this long while the shell still holds a file's stream... */
++#define WF_CLIPRDR_PASTE_HELD_IDLE_MS 600000u
++/* ...and in any case this long after it started. */
++#define WF_CLIPRDR_PASTE_MAX_MS 14400000u
++/* File checks per two-second tick, and at the end of a paste. */
++#define WF_CLIPRDR_PASTE_CHECKS_PER_TICK 256u
++#define WF_CLIPRDR_PASTE_CHECKS_AT_END 2048u
++/* Paths the drive watch hands over between two looks of the clipboard thread. */
++#define WF_CLIPRDR_PASTE_QUEUE 256u
++#define WF_CLIPRDR_PASTE_TIMER_ID 0x4B4A54u
++#define WF_CLIPRDR_PASTE_TIMER_MS 2000u
++#define WF_CLIPRDR_PASTE_PATH_CCH 4096u
++/* File times may round; 2 s in 100 ns units. */
++#define WF_CLIPRDR_PASTE_TIME_SLACK 20000000ull
++
++/* The same text libs/base writes on downloads (ZONE_IDENTIFIER in download.rs). */
++static const char WF_CLIPRDR_ZONE_IDENTIFIER_TEXT[] = "[ZoneTransfer]\r\nZoneId=3\r\n";
++
++struct wf_pasted_item
++{
++	WCHAR *rel;      /* the item's name in the list, folders separated by '\\' */
++	size_t rel_len;
++	BOOL is_dir;
++	/* What the stream served for this item, in order from offset 0; a read from an earlier
++	 * offset (the shell trying again) goes back there. */
++	UINT64 served;
++	UINT64 high;     /* the most `served` was since the last read from 0 */
++	BYTE *head;      /* the first WF_CLIPRDR_PASTE_SAMPLE bytes */
++	BYTE *tail;      /* the last WF_CLIPRDR_PASTE_SAMPLE bytes, as a ring */
++	BOOL unordered;  /* served out of order: never proven */
++	WCHAR *candidates[WF_CLIPRDR_PASTE_CANDIDATES]; /* paths with its name, not proven yet */
++	UINT next_candidate;
++	UINT marked_bases; /* bit k: marked (or found marked) in the paste's folder k */
++	BOOL settled;      /* marked somewhere since its data was last served from the start */
++};
++typedef struct wf_pasted_item wfPastedItem;
++
++struct wf_paste_session
++{
++	wfPastedItem *items; /* NULL while the slot is free */
++	UINT count;
++	UINT64 serial;       /* the viewer's number for this paste, never 0 */
++	BYTE *list;          /* the list's descriptors as the device sent them */
++	SIZE_T list_size;
++	LONG streams_out;    /* this paste's file streams the shell holds */
++	BOOL served_any;     /* a stream of this paste served bytes */
++	ULONGLONG last_read; /* when it last did, or a stream was taken */
++	ULONGLONG started_tick;
++	ULONGLONG started_time; /* system time, 100 ns since 1601, as file times are */
++	WCHAR *bases[WF_CLIPRDR_PASTE_BASES]; /* folders a file of this paste was proven in */
++	UINT n_bases;
++	UINT next_check;
++};
++typedef struct wf_paste_session wfPasteSession;
++
++/* Shared with the drive watch thread, which outlives a stop that did not wait for it. */
++struct wf_paste_shared
++{
++	SRWLOCK lock;
++	volatile LONG refs;
++	HWND hwnd;
++	HANDLE stop;
++	UINT32 *leaves; /* hashes of the items' last names, sorted */
++	UINT n_leaves;
++	WCHAR *queue[WF_CLIPRDR_PASTE_QUEUE];
++	UINT queued;
++	BOOL wake_posted;
++};
++typedef struct wf_paste_shared wfPasteShared;
++
++struct wf_paste_watch
++{
++	wfPasteSession sessions[WF_CLIPRDR_PASTE_SESSIONS];
++	ULONG notify_id;     /* SHChangeNotifyRegister, 0 while not listening */
++	PIDLIST_ABSOLUTE notify_root;
++	wfPasteShared *shared;
++	HANDLE volume_thread;
++	ULONGLONG last_activity;
++	volatile LONG streams_out; /* file streams the shell holds */
++	BOOL timer;
++};
++typedef struct wf_paste_watch wfPasteWatch;
++
+ struct wf_clipboard
+ {
+-	// wfContext* wfc;
+-	// rdpChannels* channels;
+-	CliprdrClientContext *context;
++	// wfContext* wfc;
++	// rdpChannels* channels;
++	CliprdrClientContext *context;
++
++	BOOL sync;
++	UINT32 capabilities;
++
++	// This flag is not really needed,
++	// but we can use it to double confirm that files can only be pasted after `Ctrl+C`.
++	// Not sure `is_file_descriptor_from_remote()` is engough to check all cases on all Windows.
++	BOOL copied;
++
++	size_t map_size;
++	size_t map_capacity;
++	formatMapping *format_mappings;
++	/* Protects map replacement by Tokio callbacks against clipboard STA readers.
++	 * ContextSend serializes callback processing, so callback-local reads need no lock. */
++	SRWLOCK format_map_lock;
++
++	UINT32 requestedFormatId;
++
++	HWND hwnd;
++	HANDLE hmem;
++	SIZE_T hmem_data_len;
++	HANDLE thread;
++	HANDLE formatDataRespEvent;
++	BOOL formatDataRespReceived;
++	/* Only the pending request may publish hmem; the STA owns it after the response. */
++	SRWLOCK format_data_lock;
++	BOOL format_data_pending;
++	UINT32 format_data_conn_id;
++
++	LPDATAOBJECT data_obj;
++	HANDLE data_obj_mutex;
++
++	ULONG req_fsize;
++	char *req_fdata;
++	HANDLE req_fevent;
++	BOOL req_f_received;
++	UINT32 req_f_conn_id_expected;     // connID of the outstanding request
++	UINT32 req_f_stream_id_expected;   // streamId of the outstanding request; responses for another are dropped
++	ULONG req_fsize_expected;           // maximum response size of the outstanding request
++	LONG req_f_stream_id_seq;          // source of unique per-stream ids
++
++	size_t nFiles;
++	size_t file_array_size;
++	WCHAR **file_names;
++	size_t first_file_index;
++	FILEDESCRIPTORW **fileDescriptor;
++	DWORD file_list_seq;   // clipboard sequence number the file list was read at
++	UINT32 file_list_id;   // wf_cliprdr_file_list_id() of the file list, 0 while none is valid
++	wfServedFileList served_file_lists[WF_CLIPRDR_SERVED_FILE_LISTS];
++	UINT64 served_file_list_seq;
++
++	BOOL legacyApi;
++	HMODULE hUser32;
++	HWND hWndNextViewer;
++	fnAddClipboardFormatListener AddClipboardFormatListener;
++	fnRemoveClipboardFormatListener RemoveClipboardFormatListener;
++	fnGetUpdatedClipboardFormats GetUpdatedClipboardFormats;
++
++	/* ITKJ Remote: files pasted from the peer, used on the clipboard thread only. */
++	wfPasteWatch paste_watch;
++	UINT64 paste_serial_seq; /* last wfPasteSession.serial given out; outlives the watch */
++};
++typedef struct wf_clipboard wfClipboard;
++
++#define WM_CLIPRDR_MESSAGE (WM_USER + 156)
++#define WM_CLIPRDR_SHELL_NOTIFY (WM_USER + 157)
++/* The drive watch queued paths (wfPasteShared.queue); posted once until they are taken. */
++#define WM_CLIPRDR_PASTE_PATH (WM_USER + 158)
++#define OLE_SETCLIPBOARD 1
++#define DELAYED_RENDERING 2
++#define OLE_EMPTYCLIPBOARD 3
++
++BOOL wf_cliprdr_init(wfClipboard *clipboard, CliprdrClientContext *cliprdr);
++BOOL wf_cliprdr_uninit(wfClipboard *clipboard, CliprdrClientContext *cliprdr);
++BOOL wf_do_empty_cliprdr(wfClipboard *clipboard, UINT32 connID);
++static BOOL wf_empty_cliprdr_on_sta(wfClipboard *clipboard_ctx, UINT32 connID);
++
++static BOOL wf_create_file_obj(UINT32 *connID, wfClipboard *clipboard, IDataObject **ppDataObject);
++static void wf_destroy_file_obj(IDataObject *instance);
++static UINT32 get_remote_format_id(wfClipboard *clipboard, UINT32 local_format);
++static UINT cliprdr_send_data_request(UINT32 connID, wfClipboard *clipboard, UINT32 format);
++static UINT cliprdr_send_lock(wfClipboard *clipboard);
++static UINT cliprdr_send_unlock(wfClipboard *clipboard);
++static UINT cliprdr_send_request_filecontents(wfClipboard *clipboard, UINT32 connID, UINT32 streamId,
++											  UINT32 clipDataId, ULONG index, UINT32 flag,
++											  DWORD positionhigh, DWORD positionlow, ULONG request);
++
++static BOOL is_file_descriptor_from_remote();
++static BOOL is_set_by_instance(wfClipboard *clipboard);
++
++static void CliprdrDataObject_Delete(CliprdrDataObject *instance);
++
++static HRESULT CliprdrEnumFORMATETC_New(ULONG nFormats, FORMATETC *pFormatEtc,
++										CliprdrEnumFORMATETC **ppInstance);
++static void CliprdrEnumFORMATETC_Delete(CliprdrEnumFORMATETC *instance);
++
++static void CliprdrStream_Delete(CliprdrStream *instance);
++static HRESULT wf_cliprdr_stream_read_split(IStream *This, BYTE *pv, ULONG cb, ULONG *pcbRead);
++
++static BOOL try_open_clipboard(HWND hwnd)
++{
++	size_t x;
++	for (x = 0; x < 10; x++)
++	{
++		if (OpenClipboard(hwnd))
++			return TRUE;
++		Sleep(10);
++	}
++	return FALSE;
++}
++
++/**
++ * ITKJ Remote: the Mark of the Web on files pasted from the peer (see wfPasteWatch).
++ */
++
++#ifdef _MSC_VER
++#pragma comment(lib, "shell32.lib")
++#endif
++
++static volatile LONG wf_cliprdr_mark_pasted = 0;
++
++/* The viewer turns this on at start: its peer is a device the technician does not control.
++ * The host leaves it off, so files a technician pastes on a device are written as before. */
++void wf_cliprdr_set_mark_files_from_peer(BOOL on)
++{
++	InterlockedExchange(&wf_cliprdr_mark_pasted, on ? 1 : 0);
++}
++
++static BOOL wf_cliprdr_marks_pasted_files(void)
++{
++	return InterlockedCompareExchange(&wf_cliprdr_mark_pasted, 0, 0) != 0;
++}
++
++/* The attributes a pasted item keeps: "folder" and "archive", or "normal" for a file without
++ * either. Exported for the tests. */
++DWORD wf_cliprdr_pasted_file_attributes(DWORD attributes)
++{
++	attributes &= FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_ARCHIVE;
++	return attributes ? attributes : FILE_ATTRIBUTE_NORMAL;
++}
++
++/* The descriptor flags a pasted item keeps: no file times, so the shell gives each file the
++ * time it writes it (wf_cliprdr_prove_and_mark relies on that). Exported for the tests. */
++DWORD wf_cliprdr_pasted_descriptor_flags(DWORD flags)
++{
++	return flags & ~(DWORD)(FD_CREATETIME | FD_ACCESSTIME | FD_WRITESTIME);
++}
++
++static void wf_cliprdr_limit_pasted_descriptors(FILEGROUPDESCRIPTORW *group, UINT count)
++{
++	UINT i;
++
++	for (i = 0; i < count; i++)
++	{
++		if (group->fgd[i].dwFlags & FD_ATTRIBUTES)
++			group->fgd[i].dwFileAttributes =
++				wf_cliprdr_pasted_file_attributes(group->fgd[i].dwFileAttributes);
++		group->fgd[i].dwFlags = wf_cliprdr_pasted_descriptor_flags(group->fgd[i].dwFlags);
++	}
++}
++
++/* Whether the text of a Zone.Identifier stream puts the file in zone 3 (internet) or 4
++ * (restricted) already. Windows ends the value with a NUL, a browser with a line break.
++ * Exported for the tests. */
++BOOL wf_cliprdr_zone_text_untrusted(const char *text, size_t len)
++{
++	static const char key[] = "ZoneId=";
++	const size_t key_len = sizeof(key) - 1;
++	size_t i;
++
++	if (!text)
++		return FALSE;
++	for (i = 0; i + key_len < len; i++)
++	{
++		if ((i == 0 || text[i - 1] == '\n') && memcmp(text + i, key, key_len) == 0)
++		{
++			const char zone = text[i + key_len];
++			const size_t next = i + key_len + 1;
++			return (zone == '3' || zone == '4') &&
++				   (next == len || text[next] == '\r' || text[next] == '\n' || text[next] == '\0');
++		}
++	}
++	return FALSE;
++}
++
++static BOOL wf_cliprdr_names_equal(const WCHAR *a, size_t a_len, const WCHAR *b, size_t b_len)
++{
++	if (a_len != b_len || a_len > INT_MAX)
++		return FALSE;
++	return a_len == 0 ||
++		   CompareStringOrdinal(a, (int)a_len, b, (int)b_len, TRUE) == CSTR_EQUAL;
++}
++
++/* If `path` is `<folder>\<rel>`, the length of `<folder>`, otherwise 0. Names compare as
++ * Windows compares file names (ordinal, ignoring case). Exported for the tests. */
++size_t wf_cliprdr_pasted_folder_length(const WCHAR *path, size_t path_len, const WCHAR *rel,
++									   size_t rel_len)
++{
++	size_t folder_len;
++
++	if (!path || !rel || rel_len == 0 || rel_len > INT_MAX || path_len <= rel_len + 1)
++		return 0;
++	folder_len = path_len - rel_len - 1;
++	if (path[folder_len] != L'\\')
++		return 0;
++	if (CompareStringOrdinal(path + folder_len + 1, (int)rel_len, rel, (int)rel_len, TRUE) !=
++		CSTR_EQUAL)
++		return 0;
++	return folder_len;
++}
++
++/* Where the extension of a file name starts (its last '.', not a leading one), or `len`. */
++static size_t wf_cliprdr_extension_at(const WCHAR *name, size_t len)
++{
++	size_t i;
++
++	for (i = len; i > 1; i--)
++	{
++		if (name[i - 1] == L'.')
++			return i - 1;
++	}
++	return len;
++}
++
++/* If `leaf` is the shell's name for a pasted file whose name was taken ("Keep both"):
++ * "<stem> (<number>)<extension>", the length of its " (<number>)" part, otherwise 0. */
++static size_t wf_cliprdr_keep_both_number_len(const WCHAR *leaf, size_t len, size_t *stem_len)
++{
++	size_t ext_at = wf_cliprdr_extension_at(leaf, len);
++	size_t close_at, open_at;
++
++	if (ext_at < 4 || leaf[ext_at - 1] != L')')
++		return 0;
++	close_at = ext_at - 1;
++	open_at = close_at;
++	while (open_at > 0 && leaf[open_at - 1] >= L'0' && leaf[open_at - 1] <= L'9')
++		open_at--;
++	if (open_at == close_at || close_at - open_at > 9 || open_at < 3 || leaf[open_at - 1] != L'(' ||
++		leaf[open_at - 2] != L' ')
++		return 0;
++	*stem_len = open_at - 2;
++	return ext_at - *stem_len;
++}
++
++/* If `path` is `<folder>\<rel>`, or that with the shell's "Keep both" form of rel's last name
++ * ("report (2).docx" for "report.docx"), the length of `<folder>`, otherwise 0. Exported for
++ * the tests. */
++size_t wf_cliprdr_pasted_path_folder(const WCHAR *path, size_t path_len, const WCHAR *rel,
++									 size_t rel_len)
++{
++	size_t folder_len = wf_cliprdr_pasted_folder_length(path, path_len, rel, rel_len);
++	size_t rel_leaf_at, path_leaf_at, path_leaf_len, rel_leaf_len, stem_len = 0, number_len;
++
++	if (folder_len || !path || !rel || rel_len == 0)
++		return folder_len;
++	rel_leaf_at = rel_len;
++	while (rel_leaf_at > 0 && rel[rel_leaf_at - 1] != L'\\')
++		rel_leaf_at--;
++	path_leaf_at = path_len;
++	while (path_leaf_at > 0 && path[path_leaf_at - 1] != L'\\')
++		path_leaf_at--;
++	if (path_leaf_at < 2)
++		return 0;
++	path_leaf_len = path_len - path_leaf_at;
++	rel_leaf_len = rel_len - rel_leaf_at;
++	number_len = wf_cliprdr_keep_both_number_len(path + path_leaf_at, path_leaf_len, &stem_len);
++	if (number_len == 0 || path_leaf_len != rel_leaf_len + number_len ||
++		!wf_cliprdr_names_equal(path + path_leaf_at, stem_len, rel + rel_leaf_at, stem_len) ||
++		!wf_cliprdr_names_equal(path + path_leaf_at + stem_len + number_len,
++								path_leaf_len - stem_len - number_len,
++								rel + rel_leaf_at + stem_len, rel_leaf_len - stem_len))
++		return 0;
++	if (rel_leaf_at == 0)
++		return path_leaf_at - 1;
++	return wf_cliprdr_pasted_folder_length(path, path_leaf_at - 1, rel, rel_leaf_at - 1);
++}
++
++/* A hash of a file name, ignoring case, for the drive watch's filter (a collision only lets a
++ * path through to the full check). */
++static UINT32 wf_cliprdr_leaf_hash(const WCHAR *a, size_t a_len, const WCHAR *b, size_t b_len)
++{
++	UINT32 hash = 2166136261u;
++	size_t i;
++
++	for (i = 0; i < a_len + b_len; i++)
++	{
++		const WCHAR c = i < a_len ? a[i] : b[i - a_len];
++		hash ^= (UINT32)(WCHAR)(ULONG_PTR)CharUpperW((LPWSTR)(ULONG_PTR)c);
++		hash *= 16777619u;
++	}
++	return hash;
++}
++
++static int wf_cliprdr_compare_u32(const void *a, const void *b)
++{
++	const UINT32 x = *(const UINT32 *)a;
++	const UINT32 y = *(const UINT32 *)b;
++	return x < y ? -1 : (x > y ? 1 : 0);
++}
++
++/* Whether a file of this last name may be one of the followed pastes' items. */
++static BOOL wf_cliprdr_paste_leaf_wanted(wfPasteShared *shared, const WCHAR *leaf, size_t len)
++{
++	UINT32 hashes[2];
++	size_t stem_len = 0, number_len;
++	UINT n = 0, i;
++	BOOL found = FALSE;
++
++	if (!shared || len == 0)
++		return FALSE;
++	hashes[n++] = wf_cliprdr_leaf_hash(leaf, len, NULL, 0);
++	number_len = wf_cliprdr_keep_both_number_len(leaf, len, &stem_len);
++	if (number_len)
++		hashes[n++] = wf_cliprdr_leaf_hash(leaf, stem_len, leaf + stem_len + number_len,
++										   len - stem_len - number_len);
++	AcquireSRWLockShared(&shared->lock);
++	for (i = 0; i < n && !found; i++)
++		found = shared->leaves &&
++				bsearch(&hashes[i], shared->leaves, shared->n_leaves, sizeof(UINT32),
++						wf_cliprdr_compare_u32) != NULL;
++	ReleaseSRWLockShared(&shared->lock);
++	return found;
++}
++
++static void wf_cliprdr_paste_shared_release(wfPasteShared *shared)
++{
++	UINT i;
++
++	if (!shared || InterlockedDecrement(&shared->refs) != 0)
++		return;
++	for (i = 0; i < shared->queued; i++)
++		free(shared->queue[i]);
++	free(shared->leaves);
++	if (shared->stop)
++		CloseHandle(shared->stop);
++	free(shared);
++}
++
++/* Tells the technician why a paste from the device was refused, once per file list (the shell
++ * asks for the list more than once in one paste). */
++static void wf_cliprdr_notify_paste_refused(wfClipboard *clipboard, UINT32 connID, UINT32 list_id,
++											const char *text)
++{
++	static UINT32 last_list_id = 0;
++	NOTIFICATION_MESSAGE msg;
++
++	if (list_id == last_list_id || !clipboard->context || !clipboard->context->NotifyClipboardMsg)
++		return;
++	last_list_id = list_id;
++	msg.type = 1;
++	msg.msg = (char *)text;
++	msg.details = NULL;
++	clipboard->context->NotifyClipboardMsg(connID, &msg);
++}
++
++static int wf_cliprdr_compare_names(const void *a, const void *b)
++{
++	const WCHAR *x = *(const WCHAR *const *)a;
++	const WCHAR *y = *(const WCHAR *const *)b;
++	return CompareStringOrdinal(x, -1, y, -1, TRUE) - CSTR_EQUAL;
++}
++
++/* Whether no two names are the same file name, ignoring case, with '/' read as '\'. Exported
++ * for the tests. */
++BOOL wf_cliprdr_pasted_names_unique(const WCHAR *const *names, UINT count)
++{
++	WCHAR **copies;
++	BOOL unique = TRUE;
++	UINT i;
++	size_t k, len;
++
++	if (count < 2)
++		return TRUE;
++	copies = (WCHAR **)calloc(count, sizeof(WCHAR *));
++	if (!copies)
++		return FALSE;
++	for (i = 0; i < count && unique; i++)
++	{
++		len = wcsnlen(names[i], MAX_PATH);
++		copies[i] = (WCHAR *)calloc(len + 1, sizeof(WCHAR));
++		if (!copies[i])
++		{
++			unique = FALSE;
++			break;
++		}
++		for (k = 0; k < len; k++)
++			copies[i][k] = names[i][k] == L'/' ? L'\\' : names[i][k];
++	}
++	if (unique)
++	{
++		qsort(copies, count, sizeof(WCHAR *), wf_cliprdr_compare_names);
++		for (i = 1; i < count && unique; i++)
++			unique = CompareStringOrdinal(copies[i - 1], -1, copies[i], -1, TRUE) != CSTR_EQUAL;
++	}
++	for (i = 0; i < count; i++)
++		free(copies[i]);
++	free(copies);
++	return unique;
++}
++
++/* Whether a folder or file name in `name` has the form of a Windows short name, such as
++ * "LONGFI~1.EXE": at most eight characters ending in '~' and digits, then at most three after
++ * one '.', in the characters short names use. On a volume with short names it can be the other
++ * name of another file of the same paste ("longfilename.exe"), which the viewer could not
++ * follow. Exported for the tests. */
++BOOL wf_cliprdr_pasted_name_may_be_short_name(const WCHAR *name)
++{
++	static const WCHAR not_in_short_names[] = L"\"*+,/:;<=>?[\\]|";
++	const size_t len = name ? wcsnlen(name, MAX_PATH) : 0;
++	size_t start = 0;
++
++	while (start < len)
++	{
++		size_t end = start, dot = SIZE_MAX, tilde = SIZE_MAX, base_end, i;
++		BOOL shaped = TRUE;
++
++		while (end < len && name[end] != L'\\' && name[end] != L'/')
++			end++;
++		for (i = start; i < end && shaped; i++)
++		{
++			const WCHAR c = name[i];
++
++			if (c == L'.')
++			{
++				shaped = dot == SIZE_MAX;
++				dot = i;
++			}
++			else if (c == L'~')
++			{
++				shaped = tilde == SIZE_MAX && dot == SIZE_MAX;
++				tilde = i;
++			}
++			else if (c <= L' ' || c >= 0x7F || wcschr(not_in_short_names, c))
++				shaped = FALSE;
++		}
++		base_end = dot == SIZE_MAX ? end : dot;
++		if (shaped && tilde != SIZE_MAX && tilde > start && tilde + 1 < base_end &&
++			base_end - start <= 8 && (dot == SIZE_MAX || (end - dot - 1 >= 1 && end - dot - 1 <= 3)))
++		{
++			for (i = tilde + 1; i < base_end && name[i] >= L'0' && name[i] <= L'9'; i++)
++				;
++			if (i == base_end)
++				return TRUE;
++		}
++		start = end + 1;
++	}
++	return FALSE;
++}
++
++/* Why the viewer does not paste a list, in words for the technician, or NULL: it pastes only a
++ * list whose every item it can follow (see wfPasteWatch). */
++static const char *wf_cliprdr_pasted_list_refusal(const FILEGROUPDESCRIPTORW *group, UINT count)
++{
++	const WCHAR **names;
++	BOOL unique;
++	UINT i;
++
++	if (count > WF_CLIPRDR_PASTE_MAX_ITEMS)
++		return "Nothing was pasted: the device's clipboard holds more than 1000 files and folders. "
++			   "Every file pasted from a device is marked as coming from another computer, and the "
++			   "viewer can follow no more at once. Copy fewer, or download them in the file "
++			   "transfer window.";
++	names = (const WCHAR **)calloc(count ? count : 1, sizeof(WCHAR *));
++	if (!names)
++		return "Nothing was pasted: the viewer is out of memory.";
++	for (i = 0; i < count; i++)
++		names[i] = group->fgd[i].cFileName;
++	unique = wf_cliprdr_pasted_names_unique(names, count);
++	free((void *)names);
++	if (!unique)
++		return "Nothing was pasted: the device's clipboard holds a file list that names the same "
++			   "file twice. Copy the files on the device again.";
++	for (i = 0; i < count; i++)
++	{
++		if (wf_cliprdr_pasted_name_may_be_short_name(group->fgd[i].cFileName))
++			return "Nothing was pasted: the device's clipboard holds a name in the form of a short "
++				   "file name, such as LONGFI~1.EXE, which on this computer can be the other name of "
++				   "another file in the same paste. Rename it on the device, or download the files in "
++				   "the file transfer window.";
++	}
++	return NULL;
++}
++
++/* The descriptors of a list as the device sent them: the bytes that decide what is pasted. */
++static SIZE_T wf_cliprdr_pasted_list_size(UINT count)
++{
++	return offsetof(FILEGROUPDESCRIPTORW, fgd) + (SIZE_T)count * sizeof(FILEDESCRIPTORW);
++}
++
++/* An item took `len` bytes the stream served at `offset`: kept as far as the proof needs. */
++static void wf_cliprdr_pasted_item_take(wfPastedItem *item, UINT64 offset, const BYTE *data,
++										ULONG len)
++{
++	ULONG keep, i;
++
++	if (item->is_dir || len == 0)
++		return;
++	if (offset == 0)
++	{
++		/* Served again from the start: another copy is being written. */
++		item->served = 0;
++		item->high = 0;
++		item->unordered = FALSE;
++		item->settled = FALSE;
++		item->marked_bases = 0;
++	}
++	if (item->unordered)
++		return;
++	if (offset > item->served)
++	{
++		item->unordered = TRUE;
++		return;
++	}
++	if (offset < item->served)
++	{
++		/* Read again from an earlier offset (the shell trying a failed read again): what is
++		 * served from there replaces what was kept, and the item is proven only once it was
++		 * served at least as far as before (`high`). */
++		item->served = offset;
++		item->settled = FALSE;
++		item->marked_bases = 0;
++	}
++	if (!item->head)
++		item->head = (BYTE *)calloc(WF_CLIPRDR_PASTE_SAMPLE, 1);
++	if (!item->tail)
++		item->tail = (BYTE *)calloc(WF_CLIPRDR_PASTE_SAMPLE, 1);
++	if (!item->head || !item->tail)
++	{
++		item->unordered = TRUE;
++		return;
++	}
++	if (offset < WF_CLIPRDR_PASTE_SAMPLE)
++		memcpy(item->head + offset, data,
++			   (size_t)min((UINT64)len, WF_CLIPRDR_PASTE_SAMPLE - offset));
++	keep = len < WF_CLIPRDR_PASTE_SAMPLE ? len : WF_CLIPRDR_PASTE_SAMPLE;
++	for (i = len - keep; i < len; i++)
++		item->tail[(offset + i) % WF_CLIPRDR_PASTE_SAMPLE] = data[i];
++	item->served += len;
++	if (item->served > item->high)
++		item->high = item->served;
++}
++
++static BOOL wf_cliprdr_read_at(HANDLE file, UINT64 offset, BYTE *buffer, DWORD len)
++{
++	LARGE_INTEGER at;
++	DWORD read = 0;
++	DWORD total = 0;
++
++	at.QuadPart = (LONGLONG)offset;
++	if (!SetFilePointerEx(file, at, NULL, FILE_BEGIN))
++		return FALSE;
++	while (total < len)
++	{
++		if (!ReadFile(file, buffer + total, len - total, &read, NULL) || read == 0)
++			return FALSE;
++		total += read;
++	}
++	return TRUE;
++}
++
++/* Whether the open `file` holds what the stream served for `item`, as far as kept: its first
++ * and last WF_CLIPRDR_PASTE_SAMPLE bytes (the size is compared by the caller). */
++static BOOL wf_cliprdr_file_holds_served(HANDLE file, const wfPastedItem *item)
++{
++	BYTE sample[WF_CLIPRDR_PASTE_SAMPLE];
++	const DWORD head_len =
++		(DWORD)(item->served < WF_CLIPRDR_PASTE_SAMPLE ? item->served : WF_CLIPRDR_PASTE_SAMPLE);
++	UINT64 tail_from;
++	DWORD i;
++
++	if (!wf_cliprdr_read_at(file, 0, sample, head_len) || memcmp(sample, item->head, head_len) != 0)
++		return FALSE;
++	if (item->served <= WF_CLIPRDR_PASTE_SAMPLE)
++		return TRUE;
++	tail_from = item->served - WF_CLIPRDR_PASTE_SAMPLE;
++	if (!wf_cliprdr_read_at(file, tail_from, sample, WF_CLIPRDR_PASTE_SAMPLE))
++		return FALSE;
++	for (i = 0; i < WF_CLIPRDR_PASTE_SAMPLE; i++)
++	{
++		if (sample[i] != item->tail[(tail_from + i) % WF_CLIPRDR_PASTE_SAMPLE])
++			return FALSE;
++	}
++	return TRUE;
++}
++
++typedef LONG(NTAPI *wf_nt_create_file_fn)(PHANDLE, ACCESS_MASK, PVOID, PVOID, PLARGE_INTEGER, ULONG,
++										   ULONG, ULONG, ULONG, PVOID, ULONG);
++
++/* NtCreateFile's arguments that this file uses (winternl.h). */
++typedef struct
++{
++	USHORT Length;
++	USHORT MaximumLength;
++	PWSTR Buffer;
++} WF_UNICODE_STRING;
++typedef struct
++{
++	ULONG Length;
++	HANDLE RootDirectory;
++	WF_UNICODE_STRING *ObjectName;
++	ULONG Attributes;
++	PVOID SecurityDescriptor;
++	PVOID SecurityQualityOfService;
++} WF_OBJECT_ATTRIBUTES;
++typedef struct
++{
++	union
++	{
++		LONG Status;
++		PVOID Pointer;
++	};
++	ULONG_PTR Information;
++} WF_IO_STATUS_BLOCK;
++#define WF_OBJ_CASE_INSENSITIVE 0x00000040ul
++#define WF_FILE_OPEN_IF 0x00000003ul
++#define WF_FILE_NON_DIRECTORY_FILE 0x00000040ul
++#define WF_FILE_SYNCHRONOUS_IO_NONALERT 0x00000020ul
++#define WF_FILE_OPEN_REPARSE_POINT 0x00200000ul
++
++/* The Zone.Identifier stream of the open `file`, opened (or created) through that handle, so it
++ * belongs to the file just checked even if another file took its path meanwhile. */
++static HANDLE wf_cliprdr_open_zone_stream(HANDLE file)
++{
++	static WCHAR name[] = L":Zone.Identifier";
++	static wf_nt_create_file_fn nt_create_file = NULL;
++	WF_UNICODE_STRING object_name;
++	WF_OBJECT_ATTRIBUTES attributes;
++	WF_IO_STATUS_BLOCK io;
++	HANDLE stream = NULL;
++
++	if (!nt_create_file)
++	{
++		HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
++		nt_create_file =
++			ntdll ? (wf_nt_create_file_fn)(void *)GetProcAddress(ntdll, "NtCreateFile") : NULL;
++		if (!nt_create_file)
++			return INVALID_HANDLE_VALUE;
++	}
++	object_name.Buffer = name;
++	object_name.Length = (USHORT)((ARRAYSIZE(name) - 1) * sizeof(WCHAR));
++	object_name.MaximumLength = (USHORT)sizeof(name);
++	ZeroMemory(&attributes, sizeof(attributes));
++	attributes.Length = sizeof(attributes);
++	attributes.RootDirectory = file;
++	attributes.ObjectName = &object_name;
++	attributes.Attributes = WF_OBJ_CASE_INSENSITIVE;
++	ZeroMemory(&io, sizeof(io));
++	if (nt_create_file(&stream, FILE_GENERIC_READ | FILE_GENERIC_WRITE | SYNCHRONIZE, &attributes,
++					   &io, NULL, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, WF_FILE_OPEN_IF,
++					   WF_FILE_NON_DIRECTORY_FILE | WF_FILE_SYNCHRONOUS_IO_NONALERT |
++						   WF_FILE_OPEN_REPARSE_POINT,
++					   NULL, 0) < 0 ||
++		!stream)
++		return INVALID_HANDLE_VALUE;
++	return stream;
++}
++
++/* Marks `path` as coming from the internet (zone 3) if the paste is proven to have written it
++ * for `item`: a regular file (not a link), written at or after `started_time`, exactly as long
++ * as what the stream served, with the same first and last bytes. A zone 3 or 4 already there
++ * is kept. TRUE when the file carries zone 3 or 4 afterwards. Everything is checked on open
++ * handles, and the mark goes to the file just checked, not to one put in its place. */
++static BOOL wf_cliprdr_prove_and_mark(const WCHAR *path, const wfPastedItem *item,
++									  ULONGLONG started_time)
++{
++	const DWORD text_len = (DWORD)(sizeof(WF_CLIPRDR_ZONE_IDENTIFIER_TEXT) - 1);
++	BY_HANDLE_FILE_INFORMATION file_info, stream_info;
++	HANDLE file;
++	HANDLE stream = INVALID_HANDLE_VALUE;
++	ULONGLONG written_time;
++	char existing[512];
++	DWORD read = 0;
++	DWORD written = 0;
++	BOOL marked = FALSE;
++
++	if (!path || !item || item->is_dir || item->unordered || !item->head || item->served == 0 ||
++		item->served != item->high)
++		return FALSE;
++	/* A cheap look first: most paths seen are files still being written. */
++	{
++		WIN32_FILE_ATTRIBUTE_DATA quick;
++		if (!GetFileAttributesExW(path, GetFileExInfoStandard, &quick) ||
++			(quick.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
++			((((UINT64)quick.nFileSizeHigh) << 32) | quick.nFileSizeLow) != item->served)
++			return FALSE;
++	}
++	file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++					   NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN,
++					   NULL);
++	if (file == INVALID_HANDLE_VALUE)
++		return FALSE;
++	if (!GetFileInformationByHandle(file, &file_info))
++		goto out;
++	written_time = (((ULONGLONG)file_info.ftLastWriteTime.dwHighDateTime) << 32) |
++				   file_info.ftLastWriteTime.dwLowDateTime;
++	if ((file_info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
++		((((UINT64)file_info.nFileSizeHigh) << 32) | file_info.nFileSizeLow) != item->served ||
++		written_time + WF_CLIPRDR_PASTE_TIME_SLACK < started_time ||
++		!wf_cliprdr_file_holds_served(file, item))
++		goto out;
++
++	stream = wf_cliprdr_open_zone_stream(file);
++	if (stream == INVALID_HANDLE_VALUE || !GetFileInformationByHandle(stream, &stream_info) ||
++		stream_info.dwVolumeSerialNumber != file_info.dwVolumeSerialNumber ||
++		stream_info.nFileIndexHigh != file_info.nFileIndexHigh ||
++		stream_info.nFileIndexLow != file_info.nFileIndexLow)
++		goto out;
++	if (ReadFile(stream, existing, sizeof(existing), &read, NULL) &&
++		wf_cliprdr_zone_text_untrusted(existing, read))
++		marked = TRUE;
++	else if (SetFilePointer(stream, 0, NULL, FILE_BEGIN) != INVALID_SET_FILE_POINTER &&
++			 WriteFile(stream, WF_CLIPRDR_ZONE_IDENTIFIER_TEXT, text_len, &written, NULL) &&
++			 written == text_len && SetEndOfFile(stream))
++		marked = TRUE;
++out:
++	if (stream != INVALID_HANDLE_VALUE)
++		CloseHandle(stream);
++	CloseHandle(file);
++	return marked;
++}
++
++#ifdef WF_CLIPRDR_TEST_HELPERS
++/* Test helpers, built only with the clipboard crate's "test-helpers" feature (build.rs). */
++
++/* For the tests: what wf_cliprdr_prove_and_mark does for a file the stream served as `data`,
++ * read up to `stop`, then again from `retry` to the end (the shell trying again). */
++BOOL wf_cliprdr_pasted_bytes_mark_retried(const WCHAR *path, const BYTE *data, UINT64 len,
++										  UINT64 stop, UINT64 retry, ULONGLONG started_time)
++{
++	wfPastedItem item;
++	UINT64 offset = 0;
++	BOOL marked;
++	int pass;
++
++	ZeroMemory(&item, sizeof(item));
++	for (pass = 0; pass < 2; pass++)
++	{
++		const UINT64 end = pass == 0 ? min(stop, len) : len;
++
++		offset = pass == 0 ? 0 : retry;
++		while (offset < end)
++		{
++			const ULONG chunk = (ULONG)min(end - offset, (UINT64)1000);
++			wf_cliprdr_pasted_item_take(&item, offset, data + offset, chunk);
++			offset += chunk;
++		}
++	}
++	marked = wf_cliprdr_prove_and_mark(path, &item, started_time);
++	free(item.head);
++	free(item.tail);
++	return marked;
++}
++
++/* For the tests: what wf_cliprdr_prove_and_mark does for a file the stream served as `data`. */
++BOOL wf_cliprdr_pasted_bytes_mark(const WCHAR *path, const BYTE *data, UINT64 len,
++								  ULONGLONG started_time)
++{
++	return wf_cliprdr_pasted_bytes_mark_retried(path, data, len, len, len, started_time);
++}
++#endif /* WF_CLIPRDR_TEST_HELPERS */
++
++static void wf_cliprdr_paste_session_free(wfPasteSession *session)
++{
++	UINT i, k;
++
++	if (session->items)
++	{
++		for (i = 0; i < session->count; i++)
++		{
++			wfPastedItem *item = &session->items[i];
++			free(item->rel);
++			free(item->head);
++			free(item->tail);
++			for (k = 0; k < WF_CLIPRDR_PASTE_CANDIDATES; k++)
++				free(item->candidates[k]);
++		}
++		free(session->items);
++	}
++	free(session->list);
++	for (k = 0; k < WF_CLIPRDR_PASTE_BASES; k++)
++		free(session->bases[k]);
++	ZeroMemory(session, sizeof(*session));
++}
++
++/* The paste followed for exactly these descriptors, if any. */
++static wfPasteSession *wf_cliprdr_paste_session_by_list(wfPasteWatch *watch, const BYTE *list,
++														SIZE_T list_size)
++{
++	UINT s;
++
++	for (s = 0; s < WF_CLIPRDR_PASTE_SESSIONS; s++)
++	{
++		const wfPasteSession *session = &watch->sessions[s];
++
++		if (session->items && session->list && session->list_size == list_size &&
++			memcmp(session->list, list, list_size) == 0)
++			return &watch->sessions[s];
++	}
++	return NULL;
++}
++
++static wfPasteSession *wf_cliprdr_paste_session_by_serial(wfPasteWatch *watch, UINT64 serial)
++{
++	UINT s;
++
++	for (s = 0; serial && s < WF_CLIPRDR_PASTE_SESSIONS; s++)
++	{
++		if (watch->sessions[s].items && watch->sessions[s].serial == serial)
++			return &watch->sessions[s];
++	}
++	return NULL;
++}
++
++/* The drive watch's filter: the last names of every file item of the followed pastes. */
++static void wf_cliprdr_paste_update_filter(wfPasteWatch *watch)
++{
++	UINT32 *leaves = NULL;
++	UINT n = 0, total = 0, s, i;
++
++	if (!watch->shared)
++		return;
++	for (s = 0; s < WF_CLIPRDR_PASTE_SESSIONS; s++)
++		total += watch->sessions[s].items ? watch->sessions[s].count : 0;
++	if (total)
++		leaves = (UINT32 *)malloc(total * sizeof(UINT32));
++	for (s = 0; s < WF_CLIPRDR_PASTE_SESSIONS && leaves; s++)
++	{
++		for (i = 0; watch->sessions[s].items && i < watch->sessions[s].count; i++)
++		{
++			const wfPastedItem *item = &watch->sessions[s].items[i];
++			size_t leaf_at = item->rel_len;
++
++			if (item->is_dir)
++				continue;
++			while (leaf_at > 0 && item->rel[leaf_at - 1] != L'\\')
++				leaf_at--;
++			leaves[n++] = wf_cliprdr_leaf_hash(item->rel + leaf_at, item->rel_len - leaf_at, NULL, 0);
++		}
++	}
++	if (leaves)
++		qsort(leaves, n, sizeof(UINT32), wf_cliprdr_compare_u32);
++	AcquireSRWLockExclusive(&watch->shared->lock);
++	free(watch->shared->leaves);
++	watch->shared->leaves = leaves;
++	watch->shared->n_leaves = n;
++	ReleaseSRWLockExclusive(&watch->shared->lock);
++}
++
++static void wf_cliprdr_paste_add_base(wfPasteSession *session, const WCHAR *folder,
++									  size_t folder_len, UINT *index)
++{
++	UINT k;
++
++	*index = WF_CLIPRDR_PASTE_BASES;
++	for (k = 0; k < session->n_bases; k++)
++	{
++		if (wcslen(session->bases[k]) == folder_len &&
++			wf_cliprdr_names_equal(session->bases[k], folder_len, folder, folder_len))
++		{
++			*index = k;
++			return;
++		}
++	}
++	if (session->n_bases == WF_CLIPRDR_PASTE_BASES)
++		return;
++	session->bases[session->n_bases] = (WCHAR *)calloc(folder_len + 1, sizeof(WCHAR));
++	if (!session->bases[session->n_bases])
++		return;
++	memcpy(session->bases[session->n_bases], folder, folder_len * sizeof(WCHAR));
++	*index = session->n_bases++;
++}
++
++/* `path` was proven and marked for `item`, in the folder its first `folder_len` characters name:
++ * the other items are looked for in that folder too. */
++static void wf_cliprdr_paste_proven(wfPasteWatch *watch, wfPasteSession *session,
++									wfPastedItem *item, const WCHAR *path, size_t folder_len)
++{
++	UINT index;
++
++	item->settled = TRUE;
++	wf_cliprdr_paste_add_base(session, path, folder_len, &index);
++	if (index < WF_CLIPRDR_PASTE_BASES)
++		item->marked_bases |= 1u << index;
++	watch->last_activity = GetTickCount64();
++}
++
++static void wf_cliprdr_paste_add_candidate(wfPastedItem *item, const WCHAR *path, size_t path_len)
++{
++	UINT k, slot = WF_CLIPRDR_PASTE_CANDIDATES;
++
++	for (k = 0; k < WF_CLIPRDR_PASTE_CANDIDATES; k++)
++	{
++		if (!item->candidates[k])
++		{
++			if (slot == WF_CLIPRDR_PASTE_CANDIDATES)
++				slot = k;
++		}
++		else if (wcslen(item->candidates[k]) == path_len &&
++				 wf_cliprdr_names_equal(item->candidates[k], path_len, path, path_len))
++			return;
++	}
++	if (slot == WF_CLIPRDR_PASTE_CANDIDATES)
++	{
++		slot = item->next_candidate++ % WF_CLIPRDR_PASTE_CANDIDATES;
++		free(item->candidates[slot]);
++		item->candidates[slot] = NULL;
++	}
++	item->candidates[slot] = (WCHAR *)calloc(path_len + 1, sizeof(WCHAR));
++	if (item->candidates[slot])
++		memcpy(item->candidates[slot], path, path_len * sizeof(WCHAR));
++}
++
++/* A path was created or changed. One that ends in an item's name is checked for that item now,
++ * and kept to be checked again until it is proven: a match by name alone never counts. */
++static void wf_cliprdr_paste_path_seen(wfClipboard *clipboard, const WCHAR *path)
++{
++	wfPasteWatch *watch = &clipboard->paste_watch;
++	size_t path_len = wcsnlen(path, WF_CLIPRDR_PASTE_PATH_CCH);
++	size_t leaf_at = path_len;
++	UINT s, i;
++
++	while (leaf_at > 0 && path[leaf_at - 1] != L'\\')
++		leaf_at--;
++	if (path_len >= WF_CLIPRDR_PASTE_PATH_CCH ||
++		!wf_cliprdr_paste_leaf_wanted(watch->shared, path + leaf_at, path_len - leaf_at))
++		return;
++	for (s = 0; s < WF_CLIPRDR_PASTE_SESSIONS; s++)
++	{
++		wfPasteSession *session = &watch->sessions[s];
++
++		for (i = 0; session->items && i < session->count; i++)
++		{
++			wfPastedItem *item = &session->items[i];
++			size_t folder_len;
++
++			if (item->is_dir)
++				continue;
++			folder_len = wf_cliprdr_pasted_path_folder(path, path_len, item->rel, item->rel_len);
++			if (folder_len == 0)
++				continue;
++			if (wf_cliprdr_prove_and_mark(path, item, session->started_time))
++				wf_cliprdr_paste_proven(watch, session, item, path, folder_len);
++			else
++				wf_cliprdr_paste_add_candidate(item, path, path_len);
++		}
++	}
++}
++
++/* Checks kept paths, and the items in the folders files were proven in, at most `budget`
++ * files; returns how many it checked. */
++static UINT wf_cliprdr_paste_check(wfPasteWatch *watch, wfPasteSession *session, UINT budget)
++{
++	WCHAR *path;
++	UINT used = 0, seen = 0, k;
++
++	while (seen < session->count && used < budget)
++	{
++		wfPastedItem *item = &session->items[session->next_check];
++
++		session->next_check = (session->next_check + 1) % session->count;
++		seen++;
++		if (item->is_dir || !item->head)
++			continue;
++		for (k = 0; k < WF_CLIPRDR_PASTE_CANDIDATES && used < budget; k++)
++		{
++			size_t len, folder_len;
++
++			if (!item->candidates[k])
++				continue;
++			used++;
++			len = wcslen(item->candidates[k]);
++			folder_len = wf_cliprdr_pasted_path_folder(item->candidates[k], len, item->rel,
++														item->rel_len);
++			if (folder_len &&
++				wf_cliprdr_prove_and_mark(item->candidates[k], item, session->started_time))
++			{
++				wf_cliprdr_paste_proven(watch, session, item, item->candidates[k], folder_len);
++				free(item->candidates[k]);
++				item->candidates[k] = NULL;
++			}
++		}
++		for (k = 0; k < session->n_bases && used < budget; k++)
++		{
++			size_t base_len;
++
++			if (item->marked_bases & (1u << k))
++				continue;
++			used++;
++			base_len = wcslen(session->bases[k]);
++			path = (WCHAR *)calloc(base_len + 1 + item->rel_len + 1, sizeof(WCHAR));
++			if (!path)
++				continue;
++			memcpy(path, session->bases[k], base_len * sizeof(WCHAR));
++			path[base_len] = L'\\';
++			memcpy(path + base_len + 1, item->rel, item->rel_len * sizeof(WCHAR));
++			if (GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES &&
++				wf_cliprdr_prove_and_mark(path, item, session->started_time))
++			{
++				item->marked_bases |= 1u << k;
++				item->settled = TRUE;
++				watch->last_activity = GetTickCount64();
++			}
++			free(path);
++		}
++	}
++	return used;
++}
++
++#define WF_CLIPRDR_VOLUME_BUFFER (64u * 1024u)
++
++struct wf_drive_watch
++{
++	WCHAR root[4];
++	HANDLE dir;
++	OVERLAPPED overlapped;
++	BYTE *buffer;
++	BOOL pending;
++};
++
++static BOOL wf_cliprdr_drive_watch_issue(struct wf_drive_watch *drive)
++{
++	ResetEvent(drive->overlapped.hEvent);
++	drive->pending = ReadDirectoryChangesW(
++		drive->dir, drive->buffer, WF_CLIPRDR_VOLUME_BUFFER, TRUE,
++		FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME, NULL, &drive->overlapped, NULL);
++	return drive->pending;
++}
++
++/* Queues each name created on the drive that may be an item's, and wakes the clipboard thread
++ * once for all of them. A full queue drops the rest: the clipboard thread still checks the
++ * folders files were proven in. */
++static void wf_cliprdr_drive_watch_post(wfPasteShared *shared, const struct wf_drive_watch *drive,
++										DWORD bytes)
++{
++	DWORD offset = 0;
++	const size_t root_cch = wcslen(drive->root);
++
++	while (bytes >= sizeof(FILE_NOTIFY_INFORMATION) && offset <= bytes - sizeof(FILE_NOTIFY_INFORMATION))
++	{
++		const FILE_NOTIFY_INFORMATION *info = (const FILE_NOTIFY_INFORMATION *)(drive->buffer + offset);
++		const size_t name_cch = info->FileNameLength / sizeof(WCHAR);
++
++		if ((info->Action == FILE_ACTION_ADDED || info->Action == FILE_ACTION_RENAMED_NEW_NAME) &&
++			offset + offsetof(FILE_NOTIFY_INFORMATION, FileName) + info->FileNameLength <= bytes &&
++			root_cch + name_cch < WF_CLIPRDR_PASTE_PATH_CCH)
++		{
++			size_t leaf_at = name_cch;
++			WCHAR *path;
++			BOOL wake = FALSE;
++
++			while (leaf_at > 0 && info->FileName[leaf_at - 1] != L'\\')
++				leaf_at--;
++			if (wf_cliprdr_paste_leaf_wanted(shared, info->FileName + leaf_at, name_cch - leaf_at) &&
++				(path = (WCHAR *)malloc((root_cch + name_cch + 1) * sizeof(WCHAR))) != NULL)
++			{
++				memcpy(path, drive->root, root_cch * sizeof(WCHAR));
++				memcpy(path + root_cch, info->FileName, name_cch * sizeof(WCHAR));
++				path[root_cch + name_cch] = L'\0';
++				AcquireSRWLockExclusive(&shared->lock);
++				if (shared->queued < WF_CLIPRDR_PASTE_QUEUE)
++				{
++					shared->queue[shared->queued++] = path;
++					path = NULL;
++					if (!shared->wake_posted)
++						wake = shared->wake_posted = TRUE;
++				}
++				ReleaseSRWLockExclusive(&shared->lock);
++				free(path);
++				if (wake && !PostMessage(shared->hwnd, WM_CLIPRDR_PASTE_PATH, 0, 0))
++				{
++					AcquireSRWLockExclusive(&shared->lock);
++					shared->wake_posted = FALSE;
++					ReleaseSRWLockExclusive(&shared->lock);
++				}
++			}
++		}
++		if (info->NextEntryOffset == 0)
++			break;
++		offset += info->NextEntryOffset;
++	}
++}
++
++/* While pastes are followed: the names created on the local drives (fixed or removable). The
++ * shell's own notifications name each item only for small pastes; for more than about ten
++ * items it sends one notification for everything, which names no folder. Holds its own
++ * reference to `shared` and ends when its stop event is set. */
++static DWORD WINAPI wf_cliprdr_paste_volumes(LPVOID arg)
++{
++	wfPasteShared *shared = (wfPasteShared *)arg;
++	struct wf_drive_watch drives[26];
++	HANDLE events[27];
++	DWORD index[27];
++	DWORD count = 0;
++	DWORD mask = GetLogicalDrives();
++	DWORD i;
+ 
+-	BOOL sync;
+-	UINT32 capabilities;
++	ZeroMemory(drives, sizeof(drives));
++	for (i = 0; i < 26; i++)
++	{
++		struct wf_drive_watch *drive = &drives[i];
++		UINT type;
+ 
+-	// This flag is not really needed,
+-	// but we can use it to double confirm that files can only be pasted after `Ctrl+C`.
+-	// Not sure `is_file_descriptor_from_remote()` is engough to check all cases on all Windows.
+-	BOOL copied;
++		if (!(mask & (1u << i)))
++			continue;
++		drive->root[0] = (WCHAR)(L'A' + i);
++		drive->root[1] = L':';
++		drive->root[2] = L'\\';
++		type = GetDriveTypeW(drive->root);
++		if (type != DRIVE_FIXED && type != DRIVE_REMOVABLE)
++			continue;
++		drive->dir = CreateFileW(drive->root, FILE_LIST_DIRECTORY,
++								 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
++								 OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, NULL);
++		if (drive->dir == INVALID_HANDLE_VALUE)
++		{
++			drive->dir = NULL;
++			continue;
++		}
++		drive->buffer = (BYTE *)malloc(WF_CLIPRDR_VOLUME_BUFFER);
++		drive->overlapped.hEvent = CreateEvent(NULL, TRUE, FALSE, NULL);
++		if (!drive->buffer || !drive->overlapped.hEvent || !wf_cliprdr_drive_watch_issue(drive))
++			continue;
++		events[count] = drive->overlapped.hEvent;
++		index[count] = i;
++		count++;
++	}
++	events[count] = shared->stop;
++
++	for (;;)
++	{
++		DWORD bytes = 0;
++		DWORD r = WaitForMultipleObjects(count + 1, events, FALSE, INFINITE);
++		struct wf_drive_watch *drive;
++
++		if (r >= WAIT_OBJECT_0 + count)
++			break; /* stopped, or the wait failed */
++		drive = &drives[index[r - WAIT_OBJECT_0]];
++		drive->pending = FALSE;
++		/* 0 bytes: the buffer overflowed and the names are lost; the folder checks still run. */
++		if (GetOverlappedResult(drive->dir, &drive->overlapped, &bytes, FALSE) && bytes > 0)
++			wf_cliprdr_drive_watch_post(shared, drive, bytes);
++		if (!wf_cliprdr_drive_watch_issue(drive))
++		{
++			/* The drive went away: stop waiting on it. */
++			events[r - WAIT_OBJECT_0] = events[count - 1];
++			index[r - WAIT_OBJECT_0] = index[count - 1];
++			events[count - 1] = shared->stop;
++			count--;
++		}
++	}
+ 
+-	size_t map_size;
+-	size_t map_capacity;
+-	formatMapping *format_mappings;
+-	/* Protects map replacement by Tokio callbacks against clipboard STA readers.
+-	 * ContextSend serializes callback processing, so callback-local reads need no lock. */
+-	SRWLOCK format_map_lock;
++	for (i = 0; i < 26; i++)
++	{
++		struct wf_drive_watch *drive = &drives[i];
++		DWORD ignored;
+ 
+-	UINT32 requestedFormatId;
++		if (drive->dir)
++		{
++			if (drive->pending && CancelIoEx(drive->dir, &drive->overlapped))
++				GetOverlappedResult(drive->dir, &drive->overlapped, &ignored, TRUE);
++			CloseHandle(drive->dir);
++		}
++		if (drive->overlapped.hEvent)
++			CloseHandle(drive->overlapped.hEvent);
++		free(drive->buffer);
++	}
++	wf_cliprdr_paste_shared_release(shared);
++	return 0;
++}
+ 
+-	HWND hwnd;
+-	HANDLE hmem;
+-	SIZE_T hmem_data_len;
+-	HANDLE thread;
+-	HANDLE formatDataRespEvent;
+-	BOOL formatDataRespReceived;
+-	/* Only the pending request may publish hmem; the STA owns it after the response. */
+-	SRWLOCK format_data_lock;
+-	BOOL format_data_pending;
+-	UINT32 format_data_conn_id;
++/* Takes the paths the drive watch queued and checks them. */
++static void wf_cliprdr_paste_drain(wfClipboard *clipboard)
++{
++	wfPasteShared *shared = clipboard->paste_watch.shared;
++	WCHAR *paths[WF_CLIPRDR_PASTE_QUEUE];
++	UINT n, i;
+ 
+-	LPDATAOBJECT data_obj;
+-	HANDLE data_obj_mutex;
++	if (!shared)
++		return;
++	AcquireSRWLockExclusive(&shared->lock);
++	n = shared->queued;
++	memcpy(paths, shared->queue, n * sizeof(WCHAR *));
++	shared->queued = 0;
++	shared->wake_posted = FALSE;
++	ReleaseSRWLockExclusive(&shared->lock);
++	for (i = 0; i < n; i++)
++	{
++		wf_cliprdr_paste_path_seen(clipboard, paths[i]);
++		free(paths[i]);
++	}
++}
+ 
+-	ULONG req_fsize;
+-	char *req_fdata;
+-	HANDLE req_fevent;
+-	BOOL req_f_received;
+-	UINT32 req_f_conn_id_expected;     // connID of the outstanding request
+-	UINT32 req_f_stream_id_expected;   // streamId of the outstanding request; responses for another are dropped
+-	ULONG req_fsize_expected;           // maximum response size of the outstanding request
+-	LONG req_f_stream_id_seq;          // source of unique per-stream ids
++static void wf_cliprdr_paste_watch_stop(wfClipboard *clipboard, BOOL final_check)
++{
++	wfPasteWatch *watch = &clipboard->paste_watch;
++	LONG streams_out = watch->streams_out;
++	MSG msg;
++	UINT s;
+ 
+-	size_t nFiles;
+-	size_t file_array_size;
+-	WCHAR **file_names;
+-	size_t first_file_index;
+-	FILEDESCRIPTORW **fileDescriptor;
+-	DWORD file_list_seq;   // clipboard sequence number the file list was read at
+-	UINT32 file_list_id;   // wf_cliprdr_file_list_id() of the file list, 0 while none is valid
+-	wfServedFileList served_file_lists[WF_CLIPRDR_SERVED_FILE_LISTS];
+-	UINT64 served_file_list_seq;
++	for (s = 0; s < WF_CLIPRDR_PASTE_SESSIONS; s++)
++	{
++		if (final_check && watch->sessions[s].items)
++		{
++			watch->sessions[s].next_check = 0;
++			wf_cliprdr_paste_check(watch, &watch->sessions[s], WF_CLIPRDR_PASTE_CHECKS_AT_END);
++		}
++		wf_cliprdr_paste_session_free(&watch->sessions[s]);
++	}
++	if (watch->notify_id)
++		SHChangeNotifyDeregister(watch->notify_id);
++	if (watch->notify_root)
++		CoTaskMemFree(watch->notify_root);
++	if (watch->shared)
++	{
++		SetEvent(watch->shared->stop);
++		/* The drive watch ends at once; if it did not, it ends on its own later, with its own
++		 * reference to the shared state, and stopping does not wait for it. */
++		if (watch->volume_thread)
++			WaitForSingleObject(watch->volume_thread, 5000);
++		wf_cliprdr_paste_shared_release(watch->shared);
++	}
++	if (watch->volume_thread)
++		CloseHandle(watch->volume_thread);
++	if (clipboard->hwnd)
++	{
++		if (watch->timer)
++			KillTimer(clipboard->hwnd, WF_CLIPRDR_PASTE_TIMER_ID);
++		while (PeekMessage(&msg, clipboard->hwnd, WM_CLIPRDR_PASTE_PATH, WM_CLIPRDR_PASTE_PATH,
++						   PM_REMOVE))
++			;
++	}
++	ZeroMemory(watch, sizeof(*watch));
++	/* Streams the shell still holds are still counted when it lets them go. */
++	watch->streams_out = streams_out;
++}
+ 
+-	BOOL legacyApi;
+-	HMODULE hUser32;
+-	HWND hWndNextViewer;
+-	fnAddClipboardFormatListener AddClipboardFormatListener;
+-	fnRemoveClipboardFormatListener RemoveClipboardFormatListener;
+-	fnGetUpdatedClipboardFormats GetUpdatedClipboardFormats;
+-};
+-typedef struct wf_clipboard wfClipboard;
++static void wf_cliprdr_paste_watch_start(wfClipboard *clipboard)
++{
++	wfPasteWatch *watch = &clipboard->paste_watch;
++	SHChangeNotifyEntry entry;
+ 
+-#define WM_CLIPRDR_MESSAGE (WM_USER + 156)
+-#define OLE_SETCLIPBOARD 1
+-#define DELAYED_RENDERING 2
+-#define OLE_EMPTYCLIPBOARD 3
++	if (!watch->timer)
++		watch->timer =
++			SetTimer(clipboard->hwnd, WF_CLIPRDR_PASTE_TIMER_ID, WF_CLIPRDR_PASTE_TIMER_MS, NULL) != 0;
++	if (!watch->shared)
++	{
++		wfPasteShared *shared = (wfPasteShared *)calloc(1, sizeof(wfPasteShared));
+ 
+-BOOL wf_cliprdr_init(wfClipboard *clipboard, CliprdrClientContext *cliprdr);
+-BOOL wf_cliprdr_uninit(wfClipboard *clipboard, CliprdrClientContext *cliprdr);
+-BOOL wf_do_empty_cliprdr(wfClipboard *clipboard, UINT32 connID);
+-static BOOL wf_empty_cliprdr_on_sta(wfClipboard *clipboard_ctx, UINT32 connID);
++		if (shared)
++		{
++			InitializeSRWLock(&shared->lock);
++			shared->refs = 1;
++			shared->hwnd = clipboard->hwnd;
++			shared->stop = CreateEvent(NULL, TRUE, FALSE, NULL);
++			if (!shared->stop)
++			{
++				free(shared);
++				shared = NULL;
++			}
++		}
++		watch->shared = shared;
++		if (shared)
++		{
++			InterlockedIncrement(&shared->refs);
++			watch->volume_thread = CreateThread(NULL, 0, wf_cliprdr_paste_volumes, shared, 0, NULL);
++			if (!watch->volume_thread)
++				InterlockedDecrement(&shared->refs);
++		}
++	}
++	if (watch->notify_id)
++		return;
++	if (!watch->notify_root &&
++		FAILED(SHGetSpecialFolderLocation(NULL, CSIDL_DESKTOP, &watch->notify_root)))
++	{
++		watch->notify_root = NULL;
++		return;
++	}
++	/* Shell-level events from the whole namespace: the copy engine reports each item it wrote. */
++	entry.pidl = watch->notify_root;
++	entry.fRecursive = TRUE;
++	watch->notify_id = SHChangeNotifyRegister(
++		clipboard->hwnd, SHCNRF_ShellLevel | SHCNRF_NewDelivery,
++		SHCNE_CREATE | SHCNE_UPDATEITEM | SHCNE_RENAMEITEM, WM_CLIPRDR_SHELL_NOTIFY, 1, &entry);
++	if (!watch->notify_id)
++		DEBUG_CLIPRDR("SHChangeNotifyRegister failed; the drive watch still runs.");
++}
+ 
+-static BOOL wf_create_file_obj(UINT32 *connID, wfClipboard *clipboard, IDataObject **ppDataObject);
+-static void wf_destroy_file_obj(IDataObject *instance);
+-static UINT32 get_remote_format_id(wfClipboard *clipboard, UINT32 local_format);
+-static UINT cliprdr_send_data_request(UINT32 connID, wfClipboard *clipboard, UINT32 format);
+-static UINT cliprdr_send_lock(wfClipboard *clipboard);
+-static UINT cliprdr_send_unlock(wfClipboard *clipboard);
+-static UINT cliprdr_send_request_filecontents(wfClipboard *clipboard, UINT32 connID, UINT32 streamId,
+-											  UINT32 clipDataId, ULONG index, UINT32 flag,
+-											  DWORD positionhigh, DWORD positionlow, ULONG request);
++/* Whether the clipboard thread, which owns the paste watch, is the one calling. */
++static BOOL wf_cliprdr_on_paste_thread(const wfClipboard *clipboard)
++{
++	return clipboard && clipboard->hwnd &&
++		   GetWindowThreadProcessId(clipboard->hwnd, NULL) == GetCurrentThreadId();
++}
+ 
+-static BOOL is_file_descriptor_from_remote();
+-static BOOL is_set_by_instance(wfClipboard *clipboard);
++/* Whether a followed paste may make room for another: not while the shell holds one of its
++ * streams, nor within WF_CLIPRDR_PASTE_IDLE_MS of its last read (the shell lets one file's
++ * stream go before it takes the next). A list fetched but never read, as a clipboard manager
++ * does, may. */
++static BOOL wf_cliprdr_paste_session_idle(const wfPasteSession *session, ULONGLONG now)
++{
++	return session->streams_out <= 0 &&
++		   (!session->served_any || now - session->last_read >= WF_CLIPRDR_PASTE_IDLE_MS);
++}
+ 
+-static void CliprdrDataObject_Delete(CliprdrDataObject *instance);
++/* Called with a validated file list (relative names, no "..", terminated, unique, at most
++ * WF_CLIPRDR_PASTE_MAX_ITEMS), as the device sent it, about to be handed to the shell. On the
++ * clipboard thread only, which owns the window, its timer, and this state. The very same
++ * descriptors again are the same paste. Returns the paste's serial for the list's streams; 0
++ * means the list must not be pasted, and `refusal` says why. */
++static UINT64 wf_cliprdr_paste_begin(wfClipboard *clipboard, const FILEGROUPDESCRIPTORW *group,
++									 UINT count, const char **refusal)
++{
++	wfPasteWatch *watch = &clipboard->paste_watch;
++	wfPasteSession *session = NULL;
++	const SIZE_T list_size = wf_cliprdr_pasted_list_size(count);
++	const ULONGLONG tick = GetTickCount64();
++	FILETIME now;
++	UINT s;
++	UINT i;
+ 
+-static HRESULT CliprdrEnumFORMATETC_New(ULONG nFormats, FORMATETC *pFormatEtc,
+-										CliprdrEnumFORMATETC **ppInstance);
+-static void CliprdrEnumFORMATETC_Delete(CliprdrEnumFORMATETC *instance);
++	*refusal = "Nothing was pasted: the viewer could not follow this paste. Paste again.";
++	if (!wf_cliprdr_marks_pasted_files() || !group || count == 0 ||
++		count > WF_CLIPRDR_PASTE_MAX_ITEMS || !wf_cliprdr_on_paste_thread(clipboard))
++		return 0;
++	watch->last_activity = tick;
++	session = wf_cliprdr_paste_session_by_list(watch, (const BYTE *)group, list_size);
++	if (session)
++		return session->serial;
+ 
+-static void CliprdrStream_Delete(CliprdrStream *instance);
+-static HRESULT wf_cliprdr_stream_read_split(IStream *This, BYTE *pv, ULONG cb, ULONG *pcbRead);
++	for (s = 0; s < WF_CLIPRDR_PASTE_SESSIONS && !session; s++)
++	{
++		if (!watch->sessions[s].items)
++			session = &watch->sessions[s];
++	}
++	if (!session)
++	{
++		/* All in use: the paste idle the longest makes room, never one still going on. */
++		for (s = 0; s < WF_CLIPRDR_PASTE_SESSIONS; s++)
++		{
++			wfPasteSession *candidate = &watch->sessions[s];
+ 
+-static BOOL try_open_clipboard(HWND hwnd)
++			if (wf_cliprdr_paste_session_idle(candidate, tick) &&
++				(!session || candidate->last_read < session->last_read))
++				session = candidate;
++		}
++		if (!session)
++		{
++			*refusal = "Nothing was pasted: four pastes from the device are still going on. Paste "
++					   "again when they are done.";
++			return 0;
++		}
++		session->next_check = 0;
++		wf_cliprdr_paste_check(watch, session, WF_CLIPRDR_PASTE_CHECKS_AT_END);
++		wf_cliprdr_paste_session_free(session);
++	}
++
++	session->items = (wfPastedItem *)calloc(count, sizeof(wfPastedItem));
++	session->list = (BYTE *)malloc(list_size);
++	if (!session->items || !session->list)
++	{
++		wf_cliprdr_paste_session_free(session);
++		*refusal = "Nothing was pasted: the viewer is out of memory.";
++		return 0;
++	}
++	session->last_read = tick;
++	memcpy(session->list, group, list_size);
++	session->list_size = list_size;
++	session->count = count;
++	session->serial = ++clipboard->paste_serial_seq;
++	session->started_tick = GetTickCount64();
++	GetSystemTimeAsFileTime(&now);
++	session->started_time = (((ULONGLONG)now.dwHighDateTime) << 32) | now.dwLowDateTime;
++	for (i = 0; i < count; i++)
++	{
++		const FILEDESCRIPTORW *dsc = &group->fgd[i];
++		wfPastedItem *item = &session->items[i];
++		size_t len = wcsnlen(dsc->cFileName, MAX_PATH);
++		size_t k;
++
++		item->rel = (WCHAR *)calloc(len + 1, sizeof(WCHAR));
++		if (!item->rel)
++		{
++			wf_cliprdr_paste_session_free(session);
++			*refusal = "Nothing was pasted: the viewer is out of memory.";
++			return 0;
++		}
++		for (k = 0; k < len; k++)
++			item->rel[k] = dsc->cFileName[k] == L'/' ? L'\\' : dsc->cFileName[k];
++		item->rel_len = len;
++		item->is_dir = (dsc->dwFlags & FD_ATTRIBUTES) &&
++					   (dsc->dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY);
++		item->settled = item->is_dir;
++	}
++	wf_cliprdr_paste_watch_start(clipboard);
++	wf_cliprdr_paste_update_filter(watch);
++	return session->serial;
++}
++
++/* The stream of item `index` of the paste `serial` served `len` bytes at `offset`. */
++static void wf_cliprdr_paste_served(wfClipboard *clipboard, UINT64 serial, ULONG index,
++									UINT64 offset, const BYTE *data, ULONG len)
+ {
+-	size_t x;
+-	for (x = 0; x < 10; x++)
++	wfPasteSession *session;
++
++	if (!clipboard || !wf_cliprdr_marks_pasted_files())
++		return;
++	session = wf_cliprdr_paste_session_by_serial(&clipboard->paste_watch, serial);
++	if (!session || index >= session->count)
++		return;
++	clipboard->paste_watch.last_activity = GetTickCount64();
++	session->served_any = TRUE;
++	session->last_read = clipboard->paste_watch.last_activity;
++	wf_cliprdr_pasted_item_take(&session->items[index], offset, data, len);
++}
++
++/* The shell took a file's stream; it is counted, for the watch and for its paste, until the
++ * shell lets it go (CliprdrStream_Release). A paste is not over while one is held, and does not
++ * make room for another. */
++static void wf_cliprdr_paste_stream_out(wfClipboard *clipboard, CliprdrStream *stream)
++{
++	wfPasteSession *session;
++
++	if (!clipboard || !stream || !wf_cliprdr_marks_pasted_files())
++		return;
++	clipboard->paste_watch.last_activity = GetTickCount64();
++	if (!stream->m_handed_out)
++	{
++		stream->m_handed_out = TRUE;
++		InterlockedIncrement(&clipboard->paste_watch.streams_out);
++		if (wf_cliprdr_on_paste_thread(clipboard) &&
++			(session = wf_cliprdr_paste_session_by_serial(&clipboard->paste_watch,
++														  stream->m_paste_serial)) != NULL)
++		{
++			session->streams_out++;
++			session->last_read = clipboard->paste_watch.last_activity;
++		}
++	}
++}
++
++static void wf_cliprdr_paste_stream_back(wfClipboard *clipboard, CliprdrStream *stream)
++{
++	wfPasteSession *session;
++
++	if (!clipboard)
++		return;
++	if (InterlockedDecrement(&clipboard->paste_watch.streams_out) < 0)
++		InterlockedExchange(&clipboard->paste_watch.streams_out, 0);
++	if (stream && wf_cliprdr_on_paste_thread(clipboard) &&
++		(session = wf_cliprdr_paste_session_by_serial(&clipboard->paste_watch,
++													  stream->m_paste_serial)) != NULL &&
++		session->streams_out > 0)
+ 	{
+-		if (OpenClipboard(hwnd))
+-			return TRUE;
+-		Sleep(10);
++		session->streams_out--;
++		session->last_read = GetTickCount64();
+ 	}
+-	return FALSE;
+ }
+ 
++static void wf_cliprdr_paste_notified(wfClipboard *clipboard, WPARAM wParam, LPARAM lParam)
++{
++	PIDLIST_ABSOLUTE *pidls = NULL;
++	LONG event = 0;
++	HANDLE lock;
++	WCHAR *path;
++	int k;
++
++	lock = SHChangeNotification_Lock((HANDLE)wParam, (DWORD)lParam, &pidls, &event);
++	if (!lock)
++		return;
++	path = (WCHAR *)malloc(WF_CLIPRDR_PASTE_PATH_CCH * sizeof(WCHAR));
++	if (path && pidls)
++	{
++		/* A rename names the old and the new path; other events name one. */
++		for (k = 0; k < 2; k++)
++		{
++			if (pidls[k] &&
++				SHGetPathFromIDListEx(pidls[k], path, WF_CLIPRDR_PASTE_PATH_CCH, GPFIDL_DEFAULT))
++				wf_cliprdr_paste_path_seen(clipboard, path);
++		}
++	}
++	free(path);
++	SHChangeNotification_Unlock(lock);
++}
++
++/* Every two seconds while pastes are followed: check kept paths and the proven folders, and
++ * stop once the pastes are over (see WF_CLIPRDR_PASTE_IDLE_MS and the two after it). */
++static void wf_cliprdr_paste_tick(wfClipboard *clipboard)
++{
++	wfPasteWatch *watch = &clipboard->paste_watch;
++	const ULONGLONG now = GetTickCount64();
++	const BOOL held = InterlockedCompareExchange(&watch->streams_out, 0, 0) > 0;
++	ULONGLONG idle;
++	UINT budget = WF_CLIPRDR_PASTE_CHECKS_PER_TICK;
++	BOOL any = FALSE, settled = TRUE;
++	UINT s, i;
++
++	for (s = 0; s < WF_CLIPRDR_PASTE_SESSIONS; s++)
++	{
++		wfPasteSession *session = &watch->sessions[s];
++
++		if (!session->items)
++			continue;
++		if (now - session->started_tick >= WF_CLIPRDR_PASTE_MAX_MS)
++		{
++			session->next_check = 0;
++			wf_cliprdr_paste_check(watch, session, WF_CLIPRDR_PASTE_CHECKS_AT_END);
++			wf_cliprdr_paste_session_free(session);
++			wf_cliprdr_paste_update_filter(watch);
++			continue;
++		}
++		any = TRUE;
++		budget -= wf_cliprdr_paste_check(watch, session, budget);
++		for (i = 0; i < session->count && settled; i++)
++			settled = session->items[i].settled;
++	}
++	/* After the checks, which may have marked files just now. */
++	idle = GetTickCount64();
++	idle = idle > watch->last_activity ? idle - watch->last_activity : 0;
++	if (!any || (settled && !held && idle >= WF_CLIPRDR_PASTE_TIMER_MS) ||
++		idle >= (held ? WF_CLIPRDR_PASTE_HELD_IDLE_MS : WF_CLIPRDR_PASTE_IDLE_MS))
++		wf_cliprdr_paste_watch_stop(clipboard, TRUE);
++}
++
++#ifdef WF_CLIPRDR_TEST_HELPERS
++/* For the tests: a one-item list naming `name`. */
++static FILEGROUPDESCRIPTORW *wf_cliprdr_test_list(const WCHAR *name)
++{
++	FILEGROUPDESCRIPTORW *list =
++		(FILEGROUPDESCRIPTORW *)calloc(1, wf_cliprdr_pasted_list_size(1));
++
++	if (list)
++	{
++		list->cItems = 1;
++		list->fgd[0].dwFlags = FD_ATTRIBUTES | FD_FILESIZE;
++		list->fgd[0].dwFileAttributes = FILE_ATTRIBUTE_ARCHIVE;
++		list->fgd[0].nFileSizeLow = 6;
++		wcscpy_s(list->fgd[0].cFileName, MAX_PATH, name);
++	}
++	return list;
++}
++
++/* For the tests: a device's list A ("readme.txt"), then a list B ("a.txt", "payload.exe") with
++ * bytes after its descriptors, are two pastes, whatever list id their bytes hash to; the same
++ * bytes again are the same paste; and what B's streams serve is booked under B's items only.
++ * Then, with all four pastes followed: a paste whose stream the shell holds, or that was read
++ * just now, never makes room for another list (which is refused instead); one never read does.
++ * Returns 0, or the number of the check that failed. Switches marking on while it runs. */
++int wf_cliprdr_paste_lists_kept_apart(void)
++{
++	static const BYTE served[] = "MZ payload";
++	static const WCHAR *names_b[] = {L"a.txt", L"payload.exe"};
++	const SIZE_T size_b = wf_cliprdr_pasted_list_size(2) + 4;
++	const BOOL was_on = wf_cliprdr_marks_pasted_files();
++	wfClipboard *clipboard = (wfClipboard *)calloc(1, sizeof(wfClipboard));
++	FILEGROUPDESCRIPTORW *list_a = wf_cliprdr_test_list(L"readme.txt");
++	FILEGROUPDESCRIPTORW *list_b = (FILEGROUPDESCRIPTORW *)calloc(1, size_b);
++	FILEGROUPDESCRIPTORW *list_c = wf_cliprdr_test_list(L"c.txt");
++	FILEGROUPDESCRIPTORW *list_d = wf_cliprdr_test_list(L"d.txt");
++	FILEGROUPDESCRIPTORW *list_e = wf_cliprdr_test_list(L"e.txt");
++	FILEGROUPDESCRIPTORW *list_f = wf_cliprdr_test_list(L"f.txt");
++	CliprdrStream held[4];
++	wfPasteSession *session_a, *session_b;
++	const char *refusal = NULL;
++	UINT64 a = 0, b = 0, a_again = 0, b_again = 0, c = 0, d = 0, e = 0, f = 0;
++	int failed = 0;
++	UINT i;
++
++	ZeroMemory(held, sizeof(held));
++	if (!clipboard || !list_a || !list_b || !list_c || !list_d || !list_e || !list_f)
++		failed = 90;
++	if (!failed)
++	{
++		clipboard->hwnd =
++			CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, NULL, NULL);
++		if (!clipboard->hwnd)
++			failed = 91;
++	}
++	if (!failed)
++	{
++		list_b->cItems = 2;
++		for (i = 0; i < 2; i++)
++		{
++			list_b->fgd[i].dwFlags = FD_ATTRIBUTES | FD_FILESIZE;
++			list_b->fgd[i].dwFileAttributes = FILE_ATTRIBUTE_ARCHIVE;
++			list_b->fgd[i].nFileSizeLow = (DWORD)(sizeof(served) - 1);
++			wcscpy_s(list_b->fgd[i].cFileName, MAX_PATH, names_b[i]);
++		}
++		/* Bytes a device can choose to give B any list id it wants. */
++		memset((BYTE *)list_b + size_b - 4, 0x5A, 4);
++		wf_cliprdr_set_mark_files_from_peer(TRUE);
++		a = wf_cliprdr_paste_begin(clipboard, list_a, 1, &refusal);
++		b = wf_cliprdr_paste_begin(clipboard, list_b, 2, &refusal);
++		a_again = wf_cliprdr_paste_begin(clipboard, list_a, 1, &refusal);
++		/* The bytes after the descriptors do not make another paste. */
++		memset((BYTE *)list_b + size_b - 4, 0xA5, 4);
++		b_again = wf_cliprdr_paste_begin(clipboard, list_b, 2, &refusal);
++		if (!a || !b)
++			failed = 1;
++		else if (a == b)
++			failed = 2;
++		else if (a_again != a || b_again != b)
++			failed = 3;
++	}
++	if (!failed)
++	{
++		wf_cliprdr_paste_served(clipboard, b, 1, 0, served, (ULONG)(sizeof(served) - 1));
++		session_a = wf_cliprdr_paste_session_by_serial(&clipboard->paste_watch, a);
++		session_b = wf_cliprdr_paste_session_by_serial(&clipboard->paste_watch, b);
++		if (!session_a || !session_b || session_a->count != 1 || session_b->count != 2)
++			failed = 4;
++		else if (session_b->items[1].served != sizeof(served) - 1 || session_b->items[0].served ||
++				 session_a->items[0].served)
++			failed = 5;
++		else if (wcscmp(session_b->items[1].rel, L"payload.exe") != 0)
++			failed = 6;
++	}
++	if (!failed)
++	{
++		/* Four pastes, each with a stream the shell holds: a fifth list is refused. */
++		c = wf_cliprdr_paste_begin(clipboard, list_c, 1, &refusal);
++		d = wf_cliprdr_paste_begin(clipboard, list_d, 1, &refusal);
++		held[0].m_paste_serial = a;
++		held[1].m_paste_serial = b;
++		held[2].m_paste_serial = c;
++		held[3].m_paste_serial = d;
++		for (i = 0; i < 4; i++)
++			wf_cliprdr_paste_stream_out(clipboard, &held[i]);
++		refusal = NULL;
++		e = wf_cliprdr_paste_begin(clipboard, list_e, 1, &refusal);
++		if (!c || !d)
++			failed = 7;
++		else if (e || !refusal)
++			failed = 8;
++	}
++	if (!failed)
++	{
++		/* D's stream goes back, and D was never read: E takes its place. */
++		wf_cliprdr_paste_stream_back(clipboard, &held[3]);
++		held[3].m_handed_out = FALSE;
++		e = wf_cliprdr_paste_begin(clipboard, list_e, 1, &refusal);
++		if (!e || wf_cliprdr_paste_session_by_serial(&clipboard->paste_watch, d) ||
++			!wf_cliprdr_paste_session_by_serial(&clipboard->paste_watch, a) ||
++			!wf_cliprdr_paste_session_by_serial(&clipboard->paste_watch, b) ||
++			!wf_cliprdr_paste_session_by_serial(&clipboard->paste_watch, c))
++			failed = 9;
++	}
++	if (!failed)
++	{
++		/* B's stream goes back, but B was read just now: F takes E's place, never B's. */
++		wf_cliprdr_paste_stream_back(clipboard, &held[1]);
++		held[1].m_handed_out = FALSE;
++		f = wf_cliprdr_paste_begin(clipboard, list_f, 1, &refusal);
++		if (!f || !wf_cliprdr_paste_session_by_serial(&clipboard->paste_watch, b) ||
++			wf_cliprdr_paste_session_by_serial(&clipboard->paste_watch, e))
++			failed = 10;
++	}
++	for (i = 0; i < 4; i++)
++	{
++		if (held[i].m_handed_out)
++			wf_cliprdr_paste_stream_back(clipboard, &held[i]);
++	}
++	if (clipboard)
++	{
++		wf_cliprdr_paste_watch_stop(clipboard, FALSE);
++		if (clipboard->hwnd)
++			DestroyWindow(clipboard->hwnd);
++	}
++	wf_cliprdr_set_mark_files_from_peer(was_on);
++	free(list_a);
++	free(list_b);
++	free(list_c);
++	free(list_d);
++	free(list_e);
++	free(list_f);
++	free(clipboard);
++	return failed;
++}
++#endif /* WF_CLIPRDR_TEST_HELPERS */
++
+ /**
+  * IStream
+  */
+@@ -566,6 +2297,13 @@ static ULONG STDMETHODCALLTYPE CliprdrStream_Release(IStream *This)
+ 
+ 	count = InterlockedDecrement(&instance->m_lRefCount);
+ 
++	/* ITKJ Remote: the shell let the stream go (see wf_cliprdr_paste_stream_out). */
++	if (instance->m_handed_out && count <= (instance->m_owner_holds ? 1 : 0))
++	{
++		instance->m_handed_out = FALSE;
++		wf_cliprdr_paste_stream_back((wfClipboard *)instance->m_pData, instance);
++	}
++
+ 	if (count == 0)
+ 	{
+ 		CliprdrStream_Delete(instance);
+@@ -618,6 +2356,17 @@ static HRESULT STDMETHODCALLTYPE CliprdrStream_Read(IStream *This, void *pv, ULO
+ 		return STG_E_READFAULT;
+ 	}
+ 
++	/* ITKJ Remote: on the viewer, a short answer before the end the stream announced is a
++	 * read error, not the end of the file: the shell would write a file shorter than the list
++	 * says (see wfPasteWatch). */
++	if (wf_cliprdr_marks_pasted_files() && clipboard->req_fsize < cb &&
++		instance->m_lOffset.QuadPart + clipboard->req_fsize < instance->m_lSize.QuadPart)
++	{
++		free(clipboard->req_fdata);
++		clipboard->req_fdata = NULL;
++		return STG_E_READFAULT;
++	}
++
+ 	if (clipboard->req_fdata)
+ 	{
+ 		CopyMemory(pv, clipboard->req_fdata, clipboard->req_fsize);
+@@ -634,6 +2383,10 @@ static HRESULT STDMETHODCALLTYPE CliprdrStream_Read(IStream *This, void *pv, ULO
+ 		return S_FALSE;
+ 	}
+ 	instance->m_lOffset.QuadPart += clipboard->req_fsize;
++	/* ITKJ Remote: what the paste's proof compares (see wfPasteWatch). */
++	wf_cliprdr_paste_served(clipboard, instance->m_paste_serial, instance->m_lIndex,
++							instance->m_lOffset.QuadPart - clipboard->req_fsize, (const BYTE *)pv,
++							clipboard->req_fsize);
+ 
+ 	if (clipboard->req_fsize < cb)
+ 		return S_FALSE;
+@@ -846,6 +2599,7 @@ static CliprdrStream *CliprdrStream_New(UINT32 connID, ULONG index, void *pData,
+ 			iStream->lpVtbl->Clone = CliprdrStream_Clone;
+ 			instance->m_lRefCount = 1;
+ 			instance->m_lIndex = index;
++			instance->m_owner_holds = TRUE;
+ 			instance->m_pData = pData;
+ 			instance->m_lOffset.QuadPart = 0;
+ 			instance->m_connID = connID;
+@@ -924,7 +2678,11 @@ static void wf_cliprdr_release_streams(IStream **streams, ULONG count)
+ 	for (i = 0; i < count; i++)
+ 	{
+ 		if (streams[i])
++		{
++			/* ITKJ Remote: the data object's reference goes (see CliprdrStream_Release). */
++			((CliprdrStream *)streams[i])->m_owner_holds = FALSE;
+ 			CliprdrStream_Release(streams[i]);
++		}
+ 	}
+ 
+ 	free(streams);
+@@ -1032,6 +2790,30 @@ static ULONG STDMETHODCALLTYPE CliprdrDataObject_Release(IDataObject *This)
+ 		return count;
+ }
+ 
++/* ITKJ Remote: why the viewer does not hand `dsc` to the shell, or NULL. The shell asks this
++ * data object for the list more than once in one paste (when the files are dragged over a
++ * folder and when they are dropped), and reads the files through the streams of the last
++ * request: a list that differs from the first one this data object handed out could have the
++ * shell write one list's names with another list's files. */
++static const char *wf_cliprdr_pasted_list_changed(CliprdrDataObject *instance,
++												  const FILEGROUPDESCRIPTORW *dsc, UINT count)
++{
++	const SIZE_T list_size = wf_cliprdr_pasted_list_size(count);
++
++	if (instance->m_list)
++		return instance->m_list_size == list_size &&
++					   memcmp(instance->m_list, dsc, list_size) == 0
++				   ? NULL
++				   : "Nothing was pasted: the device's file list changed while it was being "
++					 "pasted. Copy the files on the device again.";
++	instance->m_list = (BYTE *)malloc(list_size);
++	if (!instance->m_list)
++		return "Nothing was pasted: the viewer is out of memory.";
++	memcpy(instance->m_list, dsc, list_size);
++	instance->m_list_size = list_size;
++	return NULL;
++}
++
+ static HRESULT STDMETHODCALLTYPE CliprdrDataObject_GetData(IDataObject *This, FORMATETC *pFormatEtc,
+ 														   STGMEDIUM *pMedium)
+ {
+@@ -1121,6 +2903,36 @@ static HRESULT STDMETHODCALLTYPE CliprdrDataObject_GetData(IDataObject *This, FO
+ 			return wf_cliprdr_fail_locked_file_descriptor_data(
+ 			    clipboard, pMedium, instance, NULL, 0, E_UNEXPECTED);
+ 
++		/* ITKJ Remote: the viewer pastes a list only when it can follow every item, and says
++		 * why not (see wfPasteWatch). */
++		if (wf_cliprdr_marks_pasted_files())
++		{
++			const char *refusal = wf_cliprdr_pasted_list_refusal(dsc, stream_count);
++			if (refusal)
++			{
++				wf_cliprdr_notify_paste_refused(
++					clipboard, instance->m_connID,
++					wf_cliprdr_file_list_id((const BYTE *)dsc, hmem_size), refusal);
++				return wf_cliprdr_fail_locked_file_descriptor_data(
++					clipboard, pMedium, instance, NULL, 0, E_UNEXPECTED);
++			}
++		}
++
++		/* ITKJ Remote: one paste asks for the list more than once; it must stay the same (see
++		 * wfPasteWatch). */
++		if (wf_cliprdr_marks_pasted_files())
++		{
++			const char *changed = wf_cliprdr_pasted_list_changed(instance, dsc, stream_count);
++			if (changed)
++			{
++				wf_cliprdr_notify_paste_refused(
++					clipboard, instance->m_connID,
++					wf_cliprdr_file_list_id((const BYTE *)dsc, hmem_size), changed);
++				return wf_cliprdr_fail_locked_file_descriptor_data(
++					clipboard, pMedium, instance, NULL, 0, E_UNEXPECTED);
++			}
++		}
++
+ 		streams = (IStream **)calloc(stream_count, sizeof(IStream *));
+ 		if (!streams)
+ 			return wf_cliprdr_fail_locked_file_descriptor_data(
+@@ -1138,6 +2950,28 @@ static HRESULT STDMETHODCALLTYPE CliprdrDataObject_GetData(IDataObject *This, FO
+ 			}
+ 		}
+ 
++		/* ITKJ Remote: see wfPasteWatch. The paste is followed for the list as the device sent
++		 * it, and its streams book what they serve under it; a paste the viewer cannot follow is
++		 * not handed to the shell. Then the shell's copy of the list is cut down (the streams
++		 * keep their own copy of each descriptor). */
++		if (wf_cliprdr_marks_pasted_files())
++		{
++			const char *refusal = NULL;
++			const UINT64 serial = wf_cliprdr_paste_begin(clipboard, dsc, stream_count, &refusal);
++
++			if (!serial)
++			{
++				wf_cliprdr_notify_paste_refused(
++					clipboard, instance->m_connID,
++					wf_cliprdr_file_list_id((const BYTE *)dsc, hmem_size), refusal);
++				return wf_cliprdr_fail_locked_file_descriptor_data(
++					clipboard, pMedium, instance, streams, stream_count, E_UNEXPECTED);
++			}
++			for (i = 0; i < stream_count; i++)
++				((CliprdrStream *)streams[i])->m_paste_serial = serial;
++			wf_cliprdr_limit_pasted_descriptors(dsc, stream_count);
++		}
++
+ 		GlobalUnlock(clipboard->hmem);
+ 		wf_cliprdr_reset_streams(instance);
+ 		instance->m_pStream = streams;
+@@ -1153,10 +2987,30 @@ static HRESULT STDMETHODCALLTYPE CliprdrDataObject_GetData(IDataObject *This, FO
+ 		{
+ 			pMedium->pstm = instance->m_pStream[pFormatEtc->lindex];
+ 			IDataObject_AddRef(instance->m_pStream[pFormatEtc->lindex]);
++			wf_cliprdr_paste_stream_out(clipboard,
++										(CliprdrStream *)instance->m_pStream[pFormatEtc->lindex]);
+ 		}
+ 		else
+ 			return E_INVALIDARG;
+ 	}
++	else if (instance->m_pFormatEtc[idx].cfFormat == RegisterClipboardFormat(CFSTR_ZONEIDENTIFIER))
++	{
++		/* ITKJ Remote: the zone the shell marks pasted files with (see wfPasteWatch). */
++		DWORD *zone;
++		HGLOBAL hglobal = GlobalAlloc(GMEM_MOVEABLE, sizeof(DWORD));
++
++		if (!hglobal)
++			return E_OUTOFMEMORY;
++		zone = (DWORD *)GlobalLock(hglobal);
++		if (!zone)
++		{
++			GlobalFree(hglobal);
++			return E_OUTOFMEMORY;
++		}
++		*zone = WF_CLIPRDR_ZONE_INTERNET;
++		GlobalUnlock(hglobal);
++		pMedium->hGlobal = hglobal;
++	}
+ 	else
+ 		return E_UNEXPECTED;
+ 
+@@ -1338,13 +3192,12 @@ void CliprdrDataObject_Delete(CliprdrDataObject *instance)
+ 
+ 		if (instance->m_pStream)
+ 		{
+-			ULONG i;
+-
+-			for (i = 0; i < instance->m_nStreams; i++)
+-				CliprdrStream_Release(instance->m_pStream[i]);
+-
+-			free(instance->m_pStream);
++			/* ITKJ Remote: through wf_cliprdr_release_streams, which marks the data object's
++			 * reference as gone. */
++			wf_cliprdr_release_streams(instance->m_pStream, instance->m_nStreams);
++			instance->m_pStream = NULL;
+ 		}
++		free(instance->m_list);
+ 
+ 		free(instance);
+ 	}
+@@ -1352,8 +3205,9 @@ void CliprdrDataObject_Delete(CliprdrDataObject *instance)
+ 
+ static BOOL wf_create_file_obj(UINT32 *connID, wfClipboard *clipboard, IDataObject **ppDataObject)
+ {
+-	FORMATETC fmtetc[2];
+-	STGMEDIUM stgmeds[2];
++	FORMATETC fmtetc[3];
++	STGMEDIUM stgmeds[3];
++	ULONG count = 2;
+ 
+ 	if (!ppDataObject)
+ 		return FALSE;
+@@ -1374,7 +3228,20 @@ static BOOL wf_create_file_obj(UINT32 *connID, wfClipboard *clipboard, IDataObje
+ 	stgmeds[1].tymed = TYMED_ISTREAM;
+ 	stgmeds[1].pstm = NULL;
+ 	stgmeds[1].pUnkForRelease = NULL;
+-	*ppDataObject = (IDataObject *)CliprdrDataObject_New(*connID, fmtetc, stgmeds, 2, clipboard);
++	/* ITKJ Remote: the zone the shell marks pasted files with (see wfPasteWatch). */
++	if (wf_cliprdr_marks_pasted_files())
++	{
++		fmtetc[2].cfFormat = RegisterClipboardFormat(CFSTR_ZONEIDENTIFIER);
++		fmtetc[2].dwAspect = DVASPECT_CONTENT;
++		fmtetc[2].lindex = -1;
++		fmtetc[2].ptd = NULL;
++		fmtetc[2].tymed = TYMED_HGLOBAL;
++		stgmeds[2].tymed = TYMED_HGLOBAL;
++		stgmeds[2].hGlobal = NULL;
++		stgmeds[2].pUnkForRelease = NULL;
++		count = 3;
++	}
++	*ppDataObject = (IDataObject *)CliprdrDataObject_New(*connID, fmtetc, stgmeds, count, clipboard);
+ 	return (*ppDataObject) ? TRUE : FALSE;
+ }
+ 
+@@ -2364,6 +4231,21 @@ static LRESULT CALLBACK cliprdr_proc(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM
+ 
+ 		break;
+ 
++	/* ITKJ Remote: files pasted from the peer (see wfPasteWatch). */
++	case WM_CLIPRDR_SHELL_NOTIFY:
++		wf_cliprdr_paste_notified(clipboard, wParam, lParam);
++		break;
++
++	case WM_CLIPRDR_PASTE_PATH:
++		wf_cliprdr_paste_drain(clipboard);
++		break;
++
++	case WM_TIMER:
++		if (wParam != WF_CLIPRDR_PASTE_TIMER_ID)
++			return DefWindowProc(hWnd, Msg, wParam, lParam);
++		wf_cliprdr_paste_tick(clipboard);
++		break;
++
+ 	case WM_DESTROYCLIPBOARD:
+ 		// to-do: clear clipboard data?
+ 	case WM_ASKCBFORMATNAME:
+@@ -2437,6 +4319,8 @@ static DWORD WINAPI cliprdr_thread_func(LPVOID arg)
+ 		}
+ 	}
+ 
++	/* ITKJ Remote: stop following pastes on the thread that owns the window and its state. */
++	wf_cliprdr_paste_watch_stop(clipboard, FALSE);
+ 	OleUninitialize();
+ 	return 0;
+ }
+diff --git a/src/itkj.rs b/src/itkj.rs
+index cb18e347b..c72112f57 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -438,6 +438,10 @@ pub fn apply_build_configuration() {
+         for key in VIEWER_FIXED_OFF_LOCAL {
+             set(&config::OVERWRITE_LOCAL_SETTINGS, key, "N");
+         }
++        // Files pasted from a device carry the Mark of the Web, as downloads do (libs/base),
++        // and cannot be made hidden, system, or read-only by the device (libs/clipboard).
++        #[cfg(windows)]
++        clipboard::mark_files_from_peer(true);
+         return;
+     }
+ 

@@ -1,0 +1,191 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 23:21:37 -0500
+Subject: [PATCH 59/76] Viewer: answer the device's clipboard requests only for
+ files it offered
+
+When the technician copies files while file transfer is on, the viewer
+offers the device two clipboard formats: the file list and the file
+contents. The device then asks for one with `FormatDataRequest`. The
+viewer answered any format the device named with whatever the
+technician's clipboard held at that moment (`GetClipboardData`), and
+served `FileContentsRequest` whenever asked, whatever the session
+allowed. The gate of patch 0047 stops only the device's offers, not
+its requests. A compromised device could ask every second for format
+13 (Unicode text) and read every password and code the technician
+copied anywhere on their computer, in sessions whose policy denies the
+clipboard and file transfer, in view-only mode, and in a background
+tab.
+
+The viewer now remembers the formats it last offered each device and
+answers a `FormatDataRequest` only for one of them, and a
+`FileContentsRequest` only after it offered a file list, both only
+while file transfer is on for the session (the technician's file copy
+setting, the device's, view-only off, and the session token's
+`file_transfer`). It offers files only under the same conditions, and
+withholds clipboard data replies otherwise.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/client/io_loop.rs | 59 ++++++++++++++++++++++++++++++++++++++++++-
+ src/itkj.rs           | 33 ++++++++++++++++++++++++
+ 2 files changed, 91 insertions(+), 1 deletion(-)
+
+diff --git a/src/client/io_loop.rs b/src/client/io_loop.rs
+index b4fb70de2..903249003 100644
+--- a/src/client/io_loop.rs
++++ b/src/client/io_loop.rs
+@@ -93,6 +93,10 @@ pub struct Remote<T: InvokeUiSession> {
+     first_frame: bool,
+     #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
+     client_conn_id: i32, // used for file clipboard
++    // ITKJ Remote: the clipboard formats this viewer last offered the device (its own file
++    // formats), the only ones the device may ask for.
++    #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
++    offered_clip_formats: Vec<i32>,
+     data_count: Arc<AtomicUsize>,
+     video_format: CodecFormat,
+     elevation_requested: bool,
+@@ -145,6 +149,8 @@ impl<T: InvokeUiSession> Remote<T> {
+             first_frame: false,
+             #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
+             client_conn_id: 0,
++            #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
++            offered_clip_formats: Vec::new(),
+             data_count: Arc::new(AtomicUsize::new(0)),
+             video_format: CodecFormat::Unknown,
+             stop_voice_call_sender: None,
+@@ -513,9 +519,27 @@ impl<T: InvokeUiSession> Remote<T> {
+                     let is_stopping_allowed = clip.is_stopping_allowed();
+                     let server_file_transfer_enabled =
+                         *self.handler.server_file_transfer_enabled.read().unwrap();
++                    // ITKJ Remote: and only when the session token allows file transfer.
+                     let file_transfer_enabled =
+-                        self.handler.lc.read().unwrap().enable_file_copy_paste.v;
++                        self.handler.lc.read().unwrap().enable_file_copy_paste.v
++                            && crate::itkj::viewer_accepts_from_device(
++                                &self.handler.lc.read().unwrap().id,
++                                "file_transfer",
++                            );
+                     let view_only = self.handler.lc.read().unwrap().view_only.v;
++                    let files_offered = !view_only && server_file_transfer_enabled && file_transfer_enabled;
++                    // ITKJ Remote: an answer with clipboard data goes out only while the device
++                    // may have files from this side at all.
++                    if !files_offered
++                        && matches!(
++                            &clip,
++                            clipboard::ClipboardFile::FormatDataResponse { .. }
++                                | clipboard::ClipboardFile::FileContentsResponse { .. }
++                        )
++                    {
++                        log::warn!("Withheld clipboard data from the device: file transfer is off for this session");
++                        return;
++                    }
+                     let stop = is_stopping_allowed
+                         && (view_only || !(server_file_transfer_enabled && file_transfer_enabled));
+                     log::debug!(
+@@ -523,6 +547,9 @@ impl<T: InvokeUiSession> Remote<T> {
+                         view_only, stop, is_stopping_allowed, server_file_transfer_enabled, file_transfer_enabled
+                     );
+                     if stop {
++                        if matches!(&clip, clipboard::ClipboardFile::FormatList { .. }) {
++                            self.offered_clip_formats.clear();
++                        }
+                         #[cfg(target_os = "windows")]
+                         {
+                             ContextSend::set_is_stopped();
+@@ -538,6 +565,10 @@ impl<T: InvokeUiSession> Remote<T> {
+                         if matches!(&clip, clipboard::ClipboardFile::FormatList { .. }) {
+                             self.initial_clipboard_pending = false;
+                         }
++                        if let clipboard::ClipboardFile::FormatList { format_list } = &clip {
++                            self.offered_clip_formats =
++                                format_list.iter().map(|(id, _)| *id).collect();
++                        }
+                         let msg = crate::clipboard_file::clip_2_msg(clip);
+                         allow_err!(peer.send(&msg).await);
+                     }
+@@ -2834,6 +2865,32 @@ impl<T: InvokeUiSession> Remote<T> {
+                 "file_transfer",
+             );
+         let stop = is_stopping_allowed && !file_transfer_enabled;
++        // ITKJ Remote: a request for data from this side's clipboard is answered only for a
++        // format this viewer offered the device (its file formats), and only while file
++        // transfer is on. Upstream answers any format with whatever the technician's clipboard
++        // holds at that moment, text and passwords included.
++        let requested = match &clip {
++            clipboard::ClipboardFile::FormatDataRequest {
++                requested_format_id,
++            } => Some(Some(*requested_format_id)),
++            clipboard::ClipboardFile::FileContentsRequest { .. } => Some(None),
++            _ => None,
++        };
++        if let Some(requested) = requested {
++            if !crate::itkj::viewer_answers_clipboard_request(
++                file_transfer_enabled,
++                &self.offered_clip_formats,
++                requested,
++            ) {
++                hbb_common::throttled_log!(
++                    std::time::Duration::from_secs(60),
++                    warn,
++                    "Refused the device's request for clipboard data {:?}: not offered to it",
++                    requested
++                );
++                return;
++            }
++        }
+         log::debug!(
+                 "Process clipboard message from server peer, stop: {}, is_stopping_allowed: {}, file_transfer_enabled: {}",
+                 stop, is_stopping_allowed, file_transfer_enabled);
+diff --git a/src/itkj.rs b/src/itkj.rs
+index 231127ae7..ea547d98d 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -427,6 +427,24 @@ pub fn viewer_accepts_from_device(peer: &str, permission: &str) -> bool {
+     token_permission(&rendezvous_token(bare_peer_id(peer)), permission) != Some(false)
+ }
+ 
++/// Whether the viewer answers the device's request for data from the technician's clipboard:
++/// `requested` is the format a `FormatDataRequest` names, or None for a `FileContentsRequest`.
++/// The viewer offers the device its file formats only (the file list and the file contents),
++/// and only when file transfer is on; a request for anything else, such as the text the
++/// technician copied a moment ago in another program, is refused. So is file content before
++/// a file list was offered.
++pub fn viewer_answers_clipboard_request(
++    files_allowed: bool,
++    offered: &[i32],
++    requested: Option<i32>,
++) -> bool {
++    files_allowed
++        && match requested {
++            Some(format) => offered.contains(&format),
++            None => !offered.is_empty(),
++        }
++}
++
+ /// Refusals shown to the technician. Each ends the attempt: `client::check_if_retry` never
+ /// retries them, because trying again cannot change the answer.
+ pub const ERR_LINK_WITHOUT_KEY: &str =
+@@ -1502,6 +1520,21 @@ mod tests {
+         assert!(is_from_rendezvous_server(&proxied, &ip("198.51.100.1:1080")));
+     }
+ 
++    #[test]
++    fn the_device_gets_only_the_clipboard_data_the_viewer_offered() {
++        let offered = [0xC0A1, 0xC0A2];
++        assert!(viewer_answers_clipboard_request(true, &offered, Some(0xC0A1)));
++        assert!(viewer_answers_clipboard_request(true, &offered, None));
++        // CF_UNICODETEXT, CF_HDROP, and anything else not offered.
++        for format in [13, 15, 1, 0xC0A3, -1] {
++            assert!(!viewer_answers_clipboard_request(true, &offered, Some(format)), "{format}");
++        }
++        assert!(!viewer_answers_clipboard_request(true, &[], None), "file content before a file list");
++        assert!(!viewer_answers_clipboard_request(true, &[], Some(13)));
++        assert!(!viewer_answers_clipboard_request(false, &offered, Some(0xC0A1)), "file transfer off");
++        assert!(!viewer_answers_clipboard_request(false, &offered, None));
++    }
++
+     #[test]
+     fn ending_a_session_from_the_server_is_not_retried() {
+         assert!(CLOSED_BY_SERVER.to_lowercase().contains("manually"));

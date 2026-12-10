@@ -1,0 +1,51 @@
+[package]
+name = "kajigger-jit-ui"
+description = "ITKJ JIT admin per-session UI (docs/jit-admin.md)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+build = "build.rs"
+
+[[bin]]
+name = "itkj-jit-ui"
+path = "src/main.rs"
+
+[features]
+# Sample answers in place of the broker, to look at the windows (`itkj-jit-ui preview <scene>`). Never in a release.
+preview = []
+
+[dependencies]
+kajigger-jit-common = { path = "../jit-common" }
+# Only to read the agent's public status file (support contact and device name) when the broker is not reachable.
+kajigger-common.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+time.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Globalization",
+  "Win32_Graphics_Dwm",
+  "Win32_Graphics_Gdi",
+  "Win32_System_DataExchange",
+  "Win32_System_Diagnostics_Debug",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Registry",
+  "Win32_System_RemoteDesktop",
+  "Win32_System_Threading",
+  "Win32_System_Time",
+  "Win32_System_WindowsProgramming",
+  "Win32_UI_Accessibility",
+  "Win32_UI_Controls",
+  "Win32_UI_Controls_Dialogs",
+  "Win32_UI_HiDpi",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+winresource = "0.1"
+png = "0.17"

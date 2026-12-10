@@ -1,0 +1,358 @@
+# IT-Kajigger
+
+**Open-source RMM and PSA for managed service providers and internal IT teams.** Monitor and patch Windows endpoints,
+give users administrator rights one approved task at a time, run the service desk, bill for the work, and keep the
+network documented in NetBox, all in one self-hosted application.
+
+IT-Kajigger is for MSPs and internal IT teams who want one tool for the endpoint, the ticket, and the invoice,
+without per-device licensing or a vendor cloud in the middle. The interface puts health first, keeps clicks few, and
+puts the fix next to the problem. The PSA data model is adapted from [ITFlow](https://github.com/itflow-org/itflow), and
+infrastructure lives in a standard, unmodified [NetBox](https://github.com/netbox-community/netbox).
+
+![Dashboard: device health, open alerts, threats, pending patches, and tickets across all clients](docs/images/dashboard.webp)
+
+**Running IT for one organization?** Single company mode drops clients, billing, and accounting and keeps the rest:
+tickets, time, projects, purchasing, the RMM, NetBox, and a self-service portal for employees. Switching to MSP mode
+later is one setting and changes no data ([docs/single-company-mode.md](docs/single-company-mode.md)).
+
+> **Status:** early. Everything below is built and runs daily on a test fleet, and things still change between
+> releases. Endpoints are Windows only for now.
+
+## Contents
+
+- [RMM](#rmm)
+- [Remote access (ITKJ Remote)](#remote-access-itkj-remote)
+- [Admin access (just-in-time)](#admin-access-just-in-time)
+- [PSA](#psa)
+- [NetBox as the source of truth](#netbox-as-the-source-of-truth)
+- [Administration and security](#administration-and-security)
+- [Architecture](#architecture)
+- [Install](#install)
+- [Develop](#develop)
+- [Documentation](#documentation)
+- [Contributing](#contributing)
+- [License and attribution](#license-and-attribution)
+
+## RMM
+
+![Device list with health, utilization, pending patches, and threats](docs/images/devices.webp)
+
+**A small Rust agent.** The ITKJ Endpoint Agent runs as a Windows service and makes a single outbound WebSocket
+connection to the server; the server never connects to endpoints, so nothing has to be opened on client networks. It
+reports hardware, software, patches, Defender, BitLocker, and live performance, and its tray icon lets users ask for
+help with a screenshot that lands straight in a ticket.
+
+**Self-updating, signed by you.** Agent builds roll out to a pilot group first, stop by themselves when updated
+devices fail to come back, and roll back on the device if a new build does not stay up. Each server signs what it
+distributes with its own code-signing certificate, and agents only accept builds from the publishers their server
+named in a signed, pinned list.
+
+**Monitoring and alerts.** Policy conditions watch CPU, memory, disk, Defender health, pending restarts, failed
+patches, services, processes, event logs, and script results. Alerts can open tickets and notify by email, Microsoft
+Teams, Slack, or webhook.
+
+![Device overview with health issues, 24-hour performance, and device details](docs/images/device-overview.webp)
+
+**Patching with approval rules.** Windows updates (through the Windows Update Agent) and third-party applications
+(through Chocolatey) are scanned and installed on each policy's schedule and maintenance window. Auto-approve rules
+by severity (after a deferral period), by KB, by update, or by package, and Blocked rules that stop an update
+everywhere, can be global or limited to chosen policies; anything left over waits for a technician.
+
+![Patching: OS updates with severity, device counts, and approval status](docs/images/patching.webp)
+
+**Device folders and layered policies.** Policies hold conditions, scheduled scripts, software deployment, patching,
+antivirus, lockdown, remote access, Ghost Shell, desktop previews, and agent settings. Assign them globally, to a
+client, or to any folder in a client's device tree; each device gets every policy above it merged setting by setting,
+and its Settings tab shows which policy supplied each one. New clients start from a folder template, and new devices
+land in the right folder for their type.
+
+![Policy editor showing the conditions section](docs/images/policy-editor.webp)
+
+**Microsoft Defender, ASR, and BitLocker.** Policies set Defender's protections and attack surface reduction rules
+(each rule on its own, with per-device overrides), and turning protections back on, scans, and threat actions are a
+click away. When a threat is found, a device can be isolated from the network except for IT-Kajigger and an allow
+list. BitLocker status is collected from every device; turning BitLocker on escrows the recovery key first.
+
+![Antivirus: Defender status, protections turned off, definition age, and active threats](docs/images/antivirus.webp)
+
+**Scripting and automation.** A script library (PowerShell, cmd, Python, or bash) runs as SYSTEM or as the signed-in
+user, with variables and secrets sealed at rest, from a device, from a bulk selection, from a policy schedule, or as
+a scheduled task. Jobs stream their output live. Software is deployed and kept current through Chocolatey with a
+curated package catalog.
+
+**Ghost Shell.** Background administration that never touches the user's screen, keyboard, or session: event logs
+(with filters and custom views), services, printers and print queues, processes, and a SYSTEM terminal, all in the
+browser. Workspaces are time-limited, can require an authenticator code, check that nothing changed since the
+technician looked before applying a change, and are recorded in the audit log.
+
+**Backup monitoring.** Track backup jobs by email, webhook, SNMP trap, agent script, or API, with schedules that flag
+missed runs. An agent on the client's network can relay SNMP traps from the backup server over its existing
+connection, so unencrypted SNMP never leaves the client's network and nothing is exposed to the internet.
+
+**And the rest of the toolbox:** software inventory with program icons, desktop previews (off unless a policy turns
+them on), device groups and saved filters, and custom fields on devices that scripts and conditions can use.
+
+## Remote access (ITKJ Remote)
+
+![Remote control dialog on a device page](docs/images/remote-control.webp)
+
+Remote control is built in, using **ITKJ Remote**, a hardened, rebranded build of [RustDesk](https://github.com/rustdesk/rustdesk)
+with self-hosted rendezvous and relay servers (a patched [RustDesk Server](https://github.com/rustdesk/rustdesk-server)
+that runs next to IT-Kajigger in Docker, or on its own host).
+
+- **Started from the device page.** IT-Kajigger checks the technician's role, tells the agent to arm the device for
+  that one session, and opens the desktop viewer already connected. No device has a standing password.
+- **Policy decides the mode:** unattended, ask the signed-in user, or ask only when someone is signed in; clipboard,
+  file transfer, and audio are on or off per policy.
+- **The user knows who is connecting.** The accept prompt and connection window name the technician, and both sides
+  can chat during the session. The chat, the reason given, and the start and end of every session are recorded in
+  the audit log and the device's activity.
+- **Managed by the agent.** The agent installs, configures, updates, and removes the module where a policy allows
+  remote control. Installers are signed by your server. A device in network isolation can still be reached.
+
+We've refreshed RustDesk's viewer and device window, for example a labeled toolbar, chat docked beside the remote
+screen, and permissions the user can see before accepting.
+
+![ITKJ Remote viewer with the Actions panel open and the chat docked on the right](docs/images/remote-viewer.webp)
+
+![The device's connection window: the accept prompt with its permissions, then the chat during the session](docs/images/remote-device.webp)
+
+### Security changes we made to RustDesk
+
+The patches are in [`remote/client/patches`](remote/client/patches) (device module and viewer) and
+[`remote/server/patches`](remote/server/patches) (rendezvous and relay).
+
+- The rendezvous server refuses connection and relay requests without a short-lived, signed session token that
+  IT-Kajigger issues for that device, and rate-limits failed attempts per address.
+- Every session's permissions come from the token: the terminal, TCP tunnels, camera, remote printing, remote
+  restart, recording, and blocking the user's input are off unless allowed (upstream treats an unset option as on).
+- Every session also needs a one-time password set by the agent, including attended sessions, so an intercepted
+  token cannot even raise an accept prompt.
+- Sessions that cannot be verified end to end with the server's key are refused instead of falling back to an
+  unencrypted connection.
+- No fallback to RustDesk's public servers, keys, or API, and a renamed executable can no longer redirect a client to
+  other servers.
+- Upstream's self-updater is disabled; the module is updated only by the agent, which checks the signature.
+- The viewer opens only device IDs through the server it is set up for: links naming an IP address, `host:port`,
+  another server or key, or any action other than "connect" are refused.
+- The device module registers no link scheme or file type, and the viewer's installer adds no firewall rules.
+- Privacy mode is removed, because upstream implements it by copying a Windows system executable and injecting a DLL
+  into it.
+- Launch links and session passwords are no longer written to debug output.
+
+Known limits: Windows x64 only, a desktop viewer (no browser viewer yet), and the relay server itself does not check
+tokens (it only pairs connections that the rendezvous server set up). Details, setup, and test results:
+[docs/remote-access.md](docs/remote-access.md).
+
+## Admin access (just-in-time)
+
+Users keep standard accounts. When someone needs administrator rights to install a program or change a setting, they
+ask, a technician approves that one piece of work on that one device, and the device enforces the limits itself, even
+when it cannot reach the server. Every admin session ends with a cleanup result: the device reports whether it could
+confirm that the rights were removed.
+
+**Ways to ask.** "Run with IT approval..." on an `.exe` or `.msi` in Explorer, the Admin Access app on the desktop, a
+hotkey that asks for Technician Mode, or the Windows elevation prompt itself (see below). Technicians can also start
+access from the portal, and a technician at the device can sign in at the Windows sign-in screen by scanning a QR code
+with a phone and approving it in the portal.
+
+**Never the user's own account.** The user is never added to Administrators, and nothing they ask for runs as SYSTEM.
+An approved program runs under a temporary local administrator made for that one session: a new account with a
+random password that never leaves the device, hidden from the sign-in screen and barred from network sign-in. When
+the session ends, the account and its profile are deleted. Common fixes come from a task catalog and run as fixed
+operations with no administrator account at all.
+
+**Evidence, kept apart.** The technician sees the file's hash, its signature, a Microsoft Defender scan, optional
+VirusTotal reputation, and what Windows showed on the prompt, each labeled by where it came from. There is no "trusted"
+badge, and an approval makes no claim that a program is safe.
+
+**Rules with guardrails.** Rules can approve a known program automatically (exact hash and arguments), deny elevation
+for tools attackers like to misuse, and cap how long access lasts. A rule change can be tried against past requests
+before it is published, and publishing can require a second person. The server signs policies and approvals, and the
+device checks them against keys it pinned on first contact, so the agent that relays them cannot forge one. One switch
+stops every approval for every client, and every request, decision, and session lands in a hash-chained audit log.
+
+**The Windows prompt route.** Off by default. A policy can add one choice to a standard user's elevation prompt,
+"Request access from IT" under "More choices". The user's session waits at the prompt while IT decides, and after an
+approval the user's own "Yes" lets Windows continue as a temporary administrator. Typing an administrator's password
+works exactly as it always did, whether or not the module is running. The route runs only on configurations that
+passed lab testing (so far Windows 11 25H2, workgroup devices, local accounts, at the console). A device with another
+credential provider installed, which many remote-support tools add, keeps the route off, and its users ask through the
+Admin Access app instead.
+
+The design, the agent and server contract, and what the product does not claim are in
+[docs/jit-admin.md](docs/jit-admin.md); which Windows configurations support which route is in
+[docs/jit-capability-matrix.md](docs/jit-capability-matrix.md).
+
+## PSA
+
+![Ticket with public replies, an internal note, a reply by email, time worked, and SLA targets](docs/images/ticket.webp)
+
+**Service desk.** Tickets arrive by email (IMAP or Microsoft 365 through Graph, threaded by headers or ticket number),
+the client portal, the agent's tray icon, alerts, or the API. Public replies, internal notes, watchers, merging,
+canned replies with placeholders, categories, custom ticket and contact fields, and automatic closing of resolved
+tickets.
+
+**SLAs.** Response and resolution targets per priority, measured in business hours with holiday calendars, paused
+while a ticket is on hold, with escalation emails when a target is missed.
+
+**Time tracking.** Time is logged with each reply or with a timer, and work types carry their own rates. Timesheets
+show a technician's week.
+
+**Quotes and projects.** Quotes are sent as a link the client can accept or decline online, then become a project
+(with the quote as its budget) or an invoice. Projects group tickets and track hours and money against the budget.
+
+**Agreements and billing.** Managed-service agreements bill per device, per contact, or a flat fee, with included
+hours that time is drawn down against. Recurring invoices, unbilled time and materials swept into invoices on a
+schedule, purchase orders and stock, and online payment by card or ACH through Stripe with saved payment methods,
+autopay, and an optional card surcharge.
+
+![Invoice editor with lines, payments, and notes](docs/images/invoice.webp)
+
+**Accounting sync.** Clients, invoices, payments, vendors, bills, and Stripe payouts are sent one way to QuickBooks
+Online, Xero, or QuickBooks Desktop, mapped to the accounts and items that already exist there
+([setup guide](docs/accounting-setup.md)).
+
+**Client portal.** Contacts sign in with a one-time email link or a password, open and follow tickets, view and pay
+invoices, answer quotes, and read the knowledge base articles shared with them.
+
+**Documentation.** A knowledge base with version history, an encrypted credential vault (each reveal is audited, and
+stored authenticator seeds show live codes), domains and TLS certificates with expiry tracking, software licenses,
+files, and vendors, per client.
+
+**Reports.** Time and utilization, tickets and SLAs, revenue, receivables aging, recurring revenue, device health, and
+a per-client summary.
+
+## NetBox as the source of truth
+
+![NetBox devices for one client, shown inside IT-Kajigger](docs/images/netbox-devices.webp)
+
+Each client maps to a tenant in a standard NetBox instance. Sites, racks, devices, virtual machines, interfaces,
+IPAM, VLANs, circuits, wireless, VPN, and power are listed, viewed, created, and edited inside IT-Kajigger, live
+against the NetBox API, so there is no second copy to drift. Devices enrolled in the RMM are found or created in
+NetBox (as devices or virtual machines) and kept up to date. NetBox is never modified or forked.
+
+## Administration and security
+
+- Roles with fine-grained permissions, and technicians limited to selected clients.
+- Single sign-on with OpenID Connect (Microsoft Entra ID, Google Workspace, Okta, Authentik, Keycloak, and others),
+  plus authenticator-app two-factor sign-in.
+- API keys and a documented REST API ([docs/api](docs/api)).
+- An audit log of technician actions, and an activity feed per device.
+- Stored secrets (credentials, authenticator seeds, integration tokens, webhook URLs) encrypted at rest with
+  AES-256-GCM under a master key you hold.
+- Your logo and company details on invoices, quotes, emails, and the portal, with editable email templates.
+- Data retention settings, and one-click server updates with maintenance mode, a database backup, health checks,
+  and automatic rollback ([docs/self-update.md](docs/self-update.md)).
+
+## Architecture
+
+| Part | Stack | Location |
+|---|---|---|
+| Server: API, agent gateway, background workers | Go, PostgreSQL | `server/` |
+| Web UI | React, TypeScript, Vite, Tailwind (built into the server binary) | `web/` |
+| Endpoint agent and tray helper | Rust | `agent/` |
+| ITKJ Remote: patches, build scripts, rendezvous and relay image | RustDesk fork | `remote/` |
+| Docker Compose deployment and updater | | `deploy/` |
+
+The server is a single binary that serves the UI, the API under `/api/v1`, and the agent WebSocket. The agent and
+server contract is [docs/agent-protocol.md](docs/agent-protocol.md).
+
+## Install
+
+Requirements: a Linux host with Docker and Docker Compose, and for production a host name for HTTPS. IT-Kajigger can
+get and renew its own certificate from Let's Encrypt ([docs/https.md](docs/https.md)), or sit behind a
+TLS-terminating reverse proxy. For the infrastructure pages, a NetBox 4.5 or later instance with an API token that has
+write access.
+
+```sh
+git clone https://github.com/Slopapalooza/it-kajigger.git
+cd it-kajigger/deploy
+cp .env.example .env
+# In .env: set POSTGRES_PASSWORD, KAJIGGER_MASTER_KEY (openssl rand -hex 32; back it up), KAJIGGER_PUBLIC_URL,
+# and the two image lines from the notes of the release you install.
+docker compose up -d
+```
+
+The updater service then installs later releases from **Administration > Server updates**. To build from source
+instead, leave `COMPOSE_PROFILES` empty and run `docker compose -f docker-compose.yml -f docker-compose.build.yml up -d
+--build`; a source build never offers updates.
+
+Open the public URL, create the first administrator, choose MSP or single company mode, then:
+
+1. **Administration > NetBox integration**: enter the NetBox URL and token, and link clients to tenants (or import
+   tenants as clients).
+2. **Administration > Agent installers**: create an enrollment token for a client and run the install command it
+   shows in an elevated PowerShell on a Windows device.
+3. **Automation > Policies**: review the default workstation and server policies, which apply to every device from
+   the global level, and the default folders under **Administration > Settings > Device folders**.
+4. Optional: set up remote access ([docs/remote-access.md](docs/remote-access.md), "Setting it up") and online
+   payments and accounting (**Administration > Receivables** and **Accounting**).
+
+A reverse proxy must allow WebSocket upgrades on `/agent/v1/ws`, pass `/remote/v1/` to the server when remote
+access is used, and keep `itkj-remote-viewer:` in `frame-src` if it sets its own Content-Security-Policy.
+
+## Develop
+
+```sh
+# Server (needs PostgreSQL; settings come from server/.env, see internal/config)
+cd server && go run ./cmd/kajigger
+
+# Web UI with hot reload (proxies /api and /agent to :8080, or to KAJIGGER_API in web/.env.local)
+cd web && npm ci && npm run dev
+
+# A simulated fleet that speaks the real agent protocol
+cd server && go run ./cmd/fakeagent -token <enrollment token> -prefix DEMO -count 8
+
+# Demo clients and matching NetBox data (sites, racks, devices, VMs, IPAM)
+cd server && go run ./cmd/devseed
+
+# Agent and tray helper (Windows, MSVC toolchain)
+cd agent && cargo build --release
+```
+
+`itkj-agent run --safe` runs the agent in the foreground without changing Defender, the firewall, installed
+software, or power state; use it on a machine you care about. More in [agent/README.md](agent/README.md).
+
+## Documentation
+
+| Document | What it covers |
+|---|---|
+| [docs/agent-protocol.md](docs/agent-protocol.md) | Enrollment, the WebSocket protocol, job kinds, policy format, self-update, signing, Ghost Shell, SNMP relay |
+| [docs/api](docs/api) | REST API reference for PSA, billing, RMM, NetBox, and reports |
+| [docs/remote-access.md](docs/remote-access.md) | ITKJ Remote design, setup, code signing, and test results |
+| [docs/jit-admin.md](docs/jit-admin.md) | Just-in-time admin access: design, agent and server contract, and limits |
+| [docs/jit-capability-matrix.md](docs/jit-capability-matrix.md) | Which Windows configurations support which admin access route |
+| [docs/https.md](docs/https.md) | HTTPS handled by the server itself, with Let's Encrypt |
+| [docs/ghost-shell.md](docs/ghost-shell.md) | Ghost Shell design and safety rules |
+| [docs/single-company-mode.md](docs/single-company-mode.md) | What single company mode hides and keeps, and switching between modes |
+| [docs/self-update.md](docs/self-update.md) | Releases, one-click server updates, and updating by hand |
+| [docs/accounting-setup.md](docs/accounting-setup.md) | Connecting QuickBooks Online, Xero, or QuickBooks Desktop |
+| [agent/README.md](agent/README.md) | Building, installing, and how the agent is put together |
+
+## Contributing
+
+Issues and pull requests are welcome. Before opening a pull request:
+
+- Server: `go vet ./... && go build ./...` from `server/`. UI: `npm run build` from `web/`. Agent:
+  `cargo test --workspace` and `cargo clippy --all-targets` from `agent/`.
+- A change to the agent/server contract updates both sides and [docs/agent-protocol.md](docs/agent-protocol.md)
+  together.
+- Schema changes are new migration files in `server/internal/db/migrations`.
+- Code, comments, UI text, and docs use American English.
+
+Project conventions (packages, handlers, API shape, secrets handling) are summarized in [CLAUDE.md](CLAUDE.md).
+
+## License and attribution
+
+IT-Kajigger is licensed under the GNU Affero General Public License v3.0 (see [LICENSE](LICENSE)).
+
+The PSA data model and several workflows are adapted from [ITFlow](https://github.com/itflow-org/itflow) (AGPL-3.0).
+ITKJ Remote is a modified version of [RustDesk](https://github.com/rustdesk/rustdesk) and
+[RustDesk Server](https://github.com/rustdesk/rustdesk-server) (both AGPL-3.0); see [remote/NOTICE](remote/NOTICE).
+IT-Kajigger is an independent project and is not affiliated with or endorsed by ITFlow, NetBox Labs, or
+RustDesk. NetBox is used through its public REST API and is not modified or redistributed.
+
+Software logos come from [Simple Icons](https://simpleicons.org) (CC0-1.0). The logos are trademarks of their owners,
+are shown only to identify their products, and do not imply endorsement; see
+[docs/software-icons.md](docs/software-icons.md).

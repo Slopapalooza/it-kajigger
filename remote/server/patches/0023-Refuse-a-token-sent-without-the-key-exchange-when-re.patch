@@ -1,0 +1,202 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 23:35:46 -0500
+Subject: [PATCH 23/23] Refuse a token sent without the key exchange when
+ required
+
+Since patch 0013 hbbs offers the key exchange, and since client patch
+0053 the viewer runs it before it sends a session token. A viewer from
+before that, or one that regressed, still sends the token in clear text,
+and nothing shows it: every token it sends can be read and replayed on
+the path.
+
+With ITKJ_REQUIRE_KEY_EXCHANGE=1, hbbs answers a PunchHoleRequest or
+RequestRelay that carries a token on a TCP connection that skipped the
+exchange with a final refusal ("this viewer does not encrypt its
+connection to the server. Update ITKJ Remote Viewer.") and closes the
+connection, without acting on the token. It does not protect a token
+that has already crossed the path; it makes an old viewer fail at once
+instead of leaking tokens unnoticed. Requests without a token, device
+answers, and the WebSocket port (where the viewer never runs the
+exchange; compose does not publish it) are not affected. Off by default
+until every viewer runs patch 0053; turn it on then.
+
+hbbs now also logs at startup how ITKJ_REQUIRE_KEY_EXCHANGE and
+ITKJ_KEEP_LIVE_REGISTRATION are set.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/itkj.rs              | 32 +++++++++++++++++
+ src/rendezvous_server.rs | 74 ++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 106 insertions(+)
+
+diff --git a/src/itkj.rs b/src/itkj.rs
+index bd0f732..3c5bd8e 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -89,6 +89,8 @@ pub enum Refusal {
+     WrongId,
+     NoKey,
+     Throttled,
++    /// ITKJ_REQUIRE_KEY_EXCHANGE: a token on a TCP connection that skipped the key exchange.
++    Unencrypted,
+ }
+ 
+ impl Refusal {
+@@ -103,6 +105,7 @@ impl Refusal {
+             Refusal::WrongId => "token was issued for a different ID",
+             Refusal::NoKey => "no token key has been obtained yet",
+             Refusal::Throttled => "too many failed token checks from this address",
++            Refusal::Unencrypted => "token sent without the key exchange",
+         }
+     }
+ 
+@@ -119,6 +122,9 @@ impl Refusal {
+             Refusal::Throttled => {
+                 "Connection not allowed: too many unauthorized requests from this address. Try again in a minute."
+             }
++            Refusal::Unencrypted => {
++                "Connection not allowed: this viewer does not encrypt its connection to the server. Update ITKJ Remote Viewer."
++            }
+             _ => "Connection not allowed: this session is not authorized. Start it again from IT-Kajigger.",
+         }
+     }
+@@ -512,6 +518,16 @@ fn switched_on(value: Option<&str>) -> bool {
+     value.map(str::trim) == Some("1")
+ }
+ 
++pub const ENV_REQUIRE_KEY_EXCHANGE: &str = "ITKJ_REQUIRE_KEY_EXCHANGE";
++static REQUIRE_KEY_EXCHANGE: Lazy<bool> =
++    Lazy::new(|| switched_on(get_arg_opt(ENV_REQUIRE_KEY_EXCHANGE).as_deref()));
++
++/// hbbs: whether a token is refused on a TCP connection that did not take the key exchange
++/// (ITKJ_REQUIRE_KEY_EXCHANGE=1). Off by default, for viewers from before client patch 0053.
++pub fn key_exchange_required() -> bool {
++    *REQUIRE_KEY_EXCHANGE
++}
++
+ static ONLINE_STATUS: Lazy<bool> = Lazy::new(|| switched_on(get_arg_opt(ENV_ONLINE_STATUS).as_deref()));
+ 
+ /// Whether hbbs answers online-status queries (`OnlineRequest` on 21115) truthfully. Off by
+@@ -585,6 +601,22 @@ pub fn init() -> ResultType<()> {
+             "answered with every ID offline (ITKJ_ONLINE_STATUS=1 answers them)"
+         }
+     );
++    log::info!(
++        "ITKJ tokens on TCP connections without the key exchange are {}",
++        if key_exchange_required() {
++            "refused (ITKJ_REQUIRE_KEY_EXCHANGE=1)"
++        } else {
++            "accepted (ITKJ_REQUIRE_KEY_EXCHANGE=1 refuses them)"
++        }
++    );
++    log::info!(
++        "ITKJ live device registrations {}",
++        if keep_live_registration() {
++            "stay where they are until they go quiet (ITKJ_KEEP_LIVE_REGISTRATION=0 lets them move at once)"
++        } else {
++            "move at once (ITKJ_KEEP_LIVE_REGISTRATION=0)"
++        }
++    );
+     Ok(())
+ }
+ 
+diff --git a/src/rendezvous_server.rs b/src/rendezvous_server.rs
+index ad774cd..20ba21c 100644
+--- a/src/rendezvous_server.rs
++++ b/src/rendezvous_server.rs
+@@ -1577,6 +1577,17 @@ impl RendezvousServer {
+                         }
+                     }
+                 }
++                // ITKJ: with ITKJ_REQUIRE_KEY_EXCHANGE=1, a token only over the key exchange.
++                if recv_cipher.is_none() && crate::itkj::key_exchange_required() {
++                    if let Some(refusal) = refuse_unencrypted_token(&bytes) {
++                        log::warn!(
++                            "ITKJ refused a request from {addr}: {}",
++                            crate::itkj::Refusal::Unencrypted.reason()
++                        );
++                        Self::send_to_sink(&mut sink, refusal).await;
++                        break;
++                    }
++                }
+                 if !self.handle_tcp(&bytes, &mut sink, addr, key, ws).await {
+                     break;
+                 }
+@@ -1716,6 +1727,34 @@ async fn test_hbbs(addr: SocketAddr) -> ResultType<()> {
+     }
+ }
+ 
++/// ITKJ: the refusal for a `PunchHoleRequest` or `RequestRelay` that carries a token, for a TCP
++/// connection that skipped the key exchange while ITKJ_REQUIRE_KEY_EXCHANGE=1. Such a token has
++/// crossed the network in clear text already; refusing it makes a viewer that does not encrypt
++/// fail at once instead of leaking every token unnoticed. Requests without a token, device
++/// answers, and the WebSocket port (where the viewer never runs the exchange; compose does not
++/// publish it) are not affected.
++fn refuse_unencrypted_token(bytes: &[u8]) -> Option<RendezvousMessage> {
++    let text = crate::itkj::Refusal::Unencrypted.client_text().to_owned();
++    let mut msg_out = RendezvousMessage::new();
++    match RendezvousMessage::parse_from_bytes(bytes).ok()?.union? {
++        rendezvous_message::Union::PunchHoleRequest(ph) if !ph.token.trim().is_empty() => {
++            msg_out.set_punch_hole_response(PunchHoleResponse {
++                failure: punch_hole_response::Failure::LICENSE_MISMATCH.into(),
++                other_failure: text,
++                ..Default::default()
++            });
++        }
++        rendezvous_message::Union::RequestRelay(rf) if !rf.token.trim().is_empty() => {
++            msg_out.set_relay_response(RelayResponse {
++                refuse_reason: text,
++                ..Default::default()
++            });
++        }
++        _ => return None,
++    }
++    Some(msg_out)
++}
++
+ /// ITKJ: whether a registration that came from `from` may take over a device's registered
+ /// address `current`, last refreshed `elapsed_ms` ago (pass 1 S11). Upstream let a RegisterPeer
+ /// from the device's public address move it to any port at once, and a RegisterPk with the
+@@ -1960,6 +1999,41 @@ mod tests {
+         assert!(take_if_waiting_for(&mut waiting, viewer, "", true, id_of).is_some());
+     }
+ 
++    #[test]
++    fn only_a_token_in_clear_text_is_refused_when_the_exchange_is_required() {
++        let bytes = |msg: RendezvousMessage| msg.write_to_bytes().unwrap();
++        let mut punch = RendezvousMessage::new();
++        punch.set_punch_hole_request(PunchHoleRequest {
++            id: "123456789".to_owned(),
++            token: "head.sig".to_owned(),
++            ..Default::default()
++        });
++        let refusal = refuse_unencrypted_token(&bytes(punch.clone())).unwrap();
++        match refusal.union {
++            Some(rendezvous_message::Union::PunchHoleResponse(r)) => {
++                assert!(r.other_failure.contains("not allowed"))
++            }
++            other => panic!("{other:?}"),
++        }
++        let mut relay = RendezvousMessage::new();
++        relay.set_request_relay(RequestRelay {
++            token: "head.sig".to_owned(),
++            ..Default::default()
++        });
++        assert!(matches!(
++            refuse_unencrypted_token(&bytes(relay)).unwrap().union,
++            Some(rendezvous_message::Union::RelayResponse(r)) if r.refuse_reason.contains("not allowed")
++        ));
++        // No token (refused by the token check anyway), device answers, other messages.
++        let mut no_token = punch.clone();
++        no_token.mut_punch_hole_request().token = " ".to_owned();
++        assert!(refuse_unencrypted_token(&bytes(no_token)).is_none());
++        let mut sent = RendezvousMessage::new();
++        sent.set_punch_hole_sent(PunchHoleSent::new());
++        assert!(refuse_unencrypted_token(&bytes(sent)).is_none());
++        assert!(refuse_unencrypted_token(b"").is_none());
++    }
++
+     #[test]
+     fn a_live_registration_is_not_moved() {
+         let device: SocketAddr = "203.0.113.10:40000".parse().unwrap();

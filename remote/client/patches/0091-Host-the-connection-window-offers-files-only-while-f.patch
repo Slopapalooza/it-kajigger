@@ -1,0 +1,90 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 13:21:56 -0500
+Subject: [PATCH 91/99] Host: the connection window offers files only while
+ file transfer is on
+
+The connection window runs as the device's signed-in user, and that
+user can make it send anything. The server passed every file clipboard
+message from it to the technician once the session was authorized,
+whatever the session allowed. So the device's user could send the
+technician's viewer clipboard requests (format lists, data requests;
+the viewer refuses those since patch 0059) or offer files in a session
+whose file transfer is off. The window could also have the SYSTEM
+server start upstream's portable service, which an installed host never
+uses.
+
+The server now passes the window's file clipboard messages only while
+file transfer is on for the session (the same switch that lets the
+window take the technician's file clipboard), and ignores its requests
+to start the portable service. The viewer is unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/itkj.rs              | 17 +++++++++++++++++
+ src/server/connection.rs | 10 ++++++++++
+ 2 files changed, 27 insertions(+)
+
+diff --git a/src/itkj.rs b/src/itkj.rs
+index 54cc6a850..8e21901d0 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -732,6 +732,17 @@ pub fn queries_peers_outside_sessions() -> bool {
+ pub const ERR_SESSION_KIND: &str =
+     "ITKJ Remote Viewer opens remote control and file transfer sessions only.";
+ 
++/// Whether the host passes a file clipboard message from the connection window on to the
++/// technician. The window runs as the device's signed-in user, and that user can put any
++/// message into it; the server used to pass every one once the session was authorized,
++/// whatever the session allowed, so the device's user could ask the technician's viewer for
++/// its clipboard (stopped there by patch 0059) or offer files where file transfer is off. Now
++/// only while file transfer is on for the session, which is when the window takes the
++/// technician's file clipboard too.
++pub fn forwards_window_file_clipboard(file_transfer_enabled: bool) -> bool {
++    !is_host() || file_transfer_enabled
++}
++
+ /// Whether the viewer takes a file list the device sends for job `id`. Lists without a job (a
+ /// folder the technician browses, `id` 0 or less) are checked elsewhere. For a job, only a
+ /// download (`is_download_job`) or a delete on the device (`remove_job_is_remote` true) is the
+@@ -2220,6 +2231,12 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn the_connection_window_offers_files_only_while_file_transfer_is_on() {
++        assert!(forwards_window_file_clipboard(true));
++        assert_eq!(forwards_window_file_clipboard(false), !is_host());
++    }
++
+     #[test]
+     fn a_refused_setting_is_logged_by_a_cleaned_key() {
+         assert_eq!(loggable_key("temporary-password"), "temporary-password");
+diff --git a/src/server/connection.rs b/src/server/connection.rs
+index a360f93c4..5a634c804 100644
+--- a/src/server/connection.rs
++++ b/src/server/connection.rs
+@@ -981,6 +981,10 @@ impl Connection {
+                                 log::debug!("Discarding file clipboard message before authorization");
+                                 continue;
+                             }
++                            // ITKJ Remote: see `itkj::forwards_window_file_clipboard`.
++                            if !crate::itkj::forwards_window_file_clipboard(conn.file_transfer_enabled()) {
++                                continue;
++                            }
+                             match clip {
+                                 clipboard::ClipboardFile::Files { files } => {
+                                     let files = files.into_iter().map(|(f, s)| {
+@@ -1025,6 +1029,12 @@ impl Connection {
+                         }
+                         #[cfg(windows)]
+                         ipc::Data::DataPortableService(ipc::DataPortableService::RequestStart) => {
++                            // ITKJ Remote: the host is always installed and runs as a service;
++                            // the connection window, which runs as the device's user, cannot
++                            // have the server start the portable service.
++                            if crate::itkj::is_host() {
++                                continue;
++                            }
+                             if let Err(e) = portable_client::start_portable_service(portable_client::StartPara::Direct) {
+                                 log::error!("Failed to start portable service from cm: {:?}", e);
+                             }

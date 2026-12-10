@@ -1,0 +1,202 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 21:58:23 -0500
+Subject: [PATCH 44/54] Viewer: the technician confirms the first server, and
+ links name real servers
+
+A viewer built without -PinRendezvous is held to the rendezvous server
+and key of the first session it opens (patch 0022). Any web page can
+start that first session with a crafted link, and the server was pinned
+on the link's word before anything was sent: from then on every real
+link from IT-Kajigger was refused, until someone ran --forget-server
+(which the refusal itself suggests), and the viewer opened sessions to
+"devices" of the sender's choosing, verified under the sender's key.
+
+- Before the first server is pinned, a native dialog names it and asks
+  the technician to confirm that they just started the session from
+  their own IT-Kajigger server (No is the default). Declining ends the
+  attempt, final, with nothing pinned.
+- The server a link names must be a host name or an IPv4 address with
+  a port (letters, digits, '.', '-', ':'). Anything else is refused,
+  so the dialog never shows text a link made up.
+- A link without a server goes through the viewer's own settings. Those
+  must now name the pinned server when one is pinned.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/itkj.rs | 103 +++++++++++++++++++++++++++++++++++++++++++++++-----
+ 1 file changed, 94 insertions(+), 9 deletions(-)
+
+diff --git a/src/itkj.rs b/src/itkj.rs
+index 7c0c28d95..d7d6ffbd5 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -405,6 +405,10 @@ pub const ERR_DIRECT_PEER: &str =
+     "This link names a computer address instead of a device ID. ITKJ Remote Viewer only connects to devices through your IT-Kajigger server. Start the session from IT-Kajigger.";
+ pub const ERR_BAD_PEER_ID: &str =
+     "This link does not name a valid ITKJ Remote device ID. Start the session from IT-Kajigger.";
++pub const ERR_BAD_SERVER: &str =
++    "This link does not name a valid rendezvous server. Start the session from IT-Kajigger.";
++pub const ERR_SERVER_NOT_CONFIRMED: &str =
++    "ITKJ Remote Viewer was not set up for this server, so the session was not started.";
+ pub const ERR_OTHER_SERVER: &str =
+     "This link names a different rendezvous server or server key than the IT-Kajigger server this viewer is set up for, so it was not opened.";
+ 
+@@ -460,20 +464,47 @@ fn pinned_server() -> Option<(String, String)> {
+     (!server.is_empty() && !key.is_empty()).then(|| (server, key))
+ }
+ 
++/// A rendezvous server as a link may name it: a host name or an IPv4 address, with a port.
++fn is_server_name(server: &str) -> bool {
++    !server.is_empty()
++        && server
++            .bytes()
++            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':'))
++}
++
+ /// What to do with a session to `id` through `server` with `key`: refuse it (the text to
+-/// show), or go ahead, pinning `server` and `key` when nothing is pinned yet.
++/// show), or go ahead, pinning `server` and `key` when nothing is pinned yet. `configured` is
++/// the rendezvous server of the viewer's own settings, which a session without a server of its
++/// own goes through.
+ pub fn decide_viewer_target(
+     id: &str,
+     server: &str,
+     key: &str,
+     pinned: Option<(&str, &str)>,
++    configured: &str,
+ ) -> Result<Option<(String, String)>, String> {
+     if !is_device_id(id) {
+         return Err(ERR_BAD_PEER_ID.to_owned());
+     }
+     let server = normalized_server(server);
+     let key = key.trim();
+-    if server.is_empty() || key.is_empty() {
++    if server.is_empty() {
++        // A link without a server goes through the viewer's own settings: through the pinned
++        // server only. With no server there either, `Client::_start` refuses it.
++        let configured = normalized_server(configured);
++        if let Some((s, _)) = pinned {
++            if !configured.is_empty() && configured != s {
++                return Err(format!(
++                    "{ERR_OTHER_SERVER} The viewer's settings name {configured}; the viewer is set up for {s}."
++                ));
++            }
++        }
++        return Ok(None);
++    }
++    if !is_server_name(&server) {
++        return Err(ERR_BAD_SERVER.to_owned());
++    }
++    if key.is_empty() {
+         // The checks in `Client::_start` refuse this with their own words.
+         return Ok(None);
+     }
+@@ -499,8 +530,16 @@ pub fn check_viewer_target(id: &str, server: &str, key: &str) -> Result<(), Stri
+         server,
+         key,
+         pinned.as_ref().map(|(s, k)| (s.as_str(), k.as_str())),
++        &rendezvous_server(),
+     )?;
+     if let Some((server, key)) = pin {
++        // A link from any web page can start the viewer, so the first server is not taken on
++        // the link's word alone: the technician confirms it.
++        if !confirm_first_server(&server) {
++            return Err(format!(
++                "{ERR_SERVER_NOT_CONFIRMED} The link named {server}. Start the session again from your IT-Kajigger server."
++            ));
++        }
+         hbb_common::log::info!("ITKJ Remote Viewer is now set up for the rendezvous server {server}");
+         config::LocalConfig::set_option(OPTION_PINNED_RENDEZVOUS.to_owned(), server);
+         config::LocalConfig::set_option(OPTION_PINNED_KEY.to_owned(), key);
+@@ -508,6 +547,38 @@ pub fn check_viewer_target(id: &str, server: &str, key: &str) -> Result<(), Stri
+     Ok(())
+ }
+ 
++/// Asks the technician whether the viewer may be set up for `server`, the first rendezvous
++/// server a link names. A native dialog, so it shows whatever state the window is in.
++#[cfg(windows)]
++fn confirm_first_server(server: &str) -> bool {
++    use winapi::um::winuser::{
++        MessageBoxW, IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO,
++    };
++    let text = format!(
++        "ITKJ Remote Viewer is not set up for an IT-Kajigger server yet.\n\n\
++         This link asks it to use the server {server}. From then on the viewer opens sessions \
++         through that server only.\n\n\
++         Choose Yes only if you just started this session from your own IT-Kajigger server. \
++         If you did not, or you do not recognize the server, choose No."
++    );
++    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
++    let (text, caption) = (wide(&text), wide("ITKJ Remote Viewer"));
++    let answer = unsafe {
++        MessageBoxW(
++            std::ptr::null_mut(),
++            text.as_ptr(),
++            caption.as_ptr(),
++            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND | MB_TOPMOST,
++        )
++    };
++    answer == IDYES
++}
++
++#[cfg(not(windows))]
++fn confirm_first_server(_server: &str) -> bool {
++    false
++}
++
+ /// `--forget-server`: the next session the viewer opens sets the server again.
+ pub fn forget_server() -> &'static str {
+     if !BUILT_RENDEZVOUS.is_empty() {
+@@ -615,6 +686,8 @@ pub fn is_final_error(text: &str) -> bool {
+         ERR_DIRECT_PEER,
+         ERR_BAD_PEER_ID,
+         ERR_OTHER_SERVER,
++        ERR_BAD_SERVER,
++        ERR_SERVER_NOT_CONFIRMED,
+     ]
+     .iter()
+     .any(|message| text.contains(message))
+@@ -647,23 +720,35 @@ mod tests {
+         let key = "S2V5PQ==";
+         // Nothing pinned yet: the first server is pinned, with the default port.
+         assert_eq!(
+-            decide_viewer_target("123456789", "Rmm.Example.com", key, None),
++            decide_viewer_target("123456789", "Rmm.Example.com", key, None, ""),
+             Ok(Some(("rmm.example.com:21116".to_owned(), key.to_owned())))
+         );
+         let pinned = Some(("rmm.example.com:21116", key));
+-        assert_eq!(decide_viewer_target("123456789", "rmm.example.com:21116", key, pinned), Ok(None));
++        assert_eq!(decide_viewer_target("123456789", "rmm.example.com:21116", key, pinned, ""), Ok(None));
+         // Another server, or the same server with another key.
+         for (server, k) in [("evil.example.net", key), ("rmm.example.com:21116", "T3RoZXI=")] {
+-            let err = decide_viewer_target("123456789", server, k, pinned).expect_err("refused");
++            let err = decide_viewer_target("123456789", server, k, pinned, "").expect_err("refused");
+             assert!(err.starts_with(ERR_OTHER_SERVER) && is_final_error(&err), "{err}");
+         }
+         // Not a device ID.
+         for id in ["10.0.0.5", "host:21118", "abc123456", "12345", "123456789@x"] {
+-            assert_eq!(decide_viewer_target(id, "rmm.example.com", key, pinned), Err(ERR_BAD_PEER_ID.to_owned()));
++            assert_eq!(decide_viewer_target(id, "rmm.example.com", key, pinned, ""), Err(ERR_BAD_PEER_ID.to_owned()));
++        }
++        // Not a server name: refused, also before anything is pinned.
++        for server in ["evil.example.net/x", "a b", "evil\u{202E}ten.example", "[::1]:21116", "x%2Fy"] {
++            for pin in [None, pinned] {
++                let err = decide_viewer_target("123456789", server, key, pin, "").expect_err(server);
++                assert!(err == ERR_BAD_SERVER && is_final_error(&err), "{server}: {err}");
++            }
+         }
+-        // No server or no key: left to the checks that word those refusals.
+-        assert_eq!(decide_viewer_target("123456789", "", key, pinned), Ok(None));
+-        assert_eq!(decide_viewer_target("123456789", "rmm.example.com", "", None), Ok(None));
++        // No server: the viewer's own settings, which must name the pinned server if any.
++        assert_eq!(decide_viewer_target("123456789", "", key, pinned, ""), Ok(None));
++        assert_eq!(decide_viewer_target("123456789", "", key, pinned, "rmm.example.com"), Ok(None));
++        let err = decide_viewer_target("123456789", "", key, pinned, "evil.example.net").expect_err("refused");
++        assert!(err.starts_with(ERR_OTHER_SERVER), "{err}");
++        assert_eq!(decide_viewer_target("123456789", "", key, None, "evil.example.net"), Ok(None));
++        // No key: left to the check that words that refusal.
++        assert_eq!(decide_viewer_target("123456789", "rmm.example.com", "", None, ""), Ok(None));
+     }
+ 
+     #[test]

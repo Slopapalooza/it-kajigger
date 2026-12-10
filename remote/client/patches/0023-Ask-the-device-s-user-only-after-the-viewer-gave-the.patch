@@ -1,0 +1,76 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 11:30:43 -0500
+Subject: [PATCH 23/23] Ask the device's user only after the viewer gave the
+ session password
+
+In "click" mode (the signed-in user accepts the session) upstream needs no
+credential before the Accept prompt appears, so the rendezvous token alone
+was enough, and it crosses the network to the rendezvous server in clear
+text. A token seen on the way could put a prompt with a name of the
+sender's choosing in front of the user.
+
+The agent now also sets a password for that one session when it arms it
+in click mode. While one is set, the host checks it before anything else
+and refuses a login without it ("Wrong Password"); only then is the user
+asked. The password is checked through the encrypted session and never
+reaches the rendezvous server. With no password set (a module armed by an
+older agent) click mode works as before.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/itkj.rs              |  8 ++++++++
+ src/server/connection.rs | 21 +++++++++++++++++++++
+ 2 files changed, 29 insertions(+)
+
+diff --git a/src/itkj.rs b/src/itkj.rs
+index 16262e30a..0cd608779 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -405,6 +405,14 @@ pub fn forget_server() -> &'static str {
+     "The viewer is no longer set up for a server. The next session started from IT-Kajigger sets it again."
+ }
+ 
++/// Whether a login in "click" mode must present the session password before the device's
++/// user is asked (see `Connection::on_message`). Only the host does this, and only while the
++/// agent has set a password: a module armed by an older agent (no password in click mode)
++/// asks as before.
++pub fn click_needs_password(click_mode: bool, password_set: bool) -> bool {
++    is_host() && click_mode && password_set
++}
++
+ /// Shown in place of the viewer's ID in the device's connection window when the technician's
+ /// name comes from IT-Kajigger: "Dana Smith (IT-Kajigger)".
+ pub const CONTROLLER_ID_LABEL: &str = "IT-Kajigger";
+diff --git a/src/server/connection.rs b/src/server/connection.rs
+index 540bb9e5c..0c802e5d6 100644
+--- a/src/server/connection.rs
++++ b/src/server/connection.rs
+@@ -3132,6 +3132,27 @@ impl Connection {
+             if (password::approve_mode() == ApproveMode::Click && !allow_logon_screen_password)
+                 || password::approve_mode() == ApproveMode::Both && !password::has_valid_password()
+             {
++                // ITKJ Remote: when the agent arms a session that the signed-in user must accept,
++                // it also sets a password for that one session. The viewer has to present it
++                // before the user is asked at all, so a session token seen on the network path is
++                // not enough to put an Accept prompt in front of the user. The password is
++                // checked through the encrypted session, never seen by the rendezvous server.
++                if crate::itkj::click_needs_password(
++                    password::approve_mode() == ApproveMode::Click,
++                    password::has_valid_password(),
++                ) {
++                    let (failure, res) = self.check_failure(0).await;
++                    if !res {
++                        return true;
++                    }
++                    if lr.password.is_empty() || !self.validate_password(false) {
++                        self.update_failure_with_scope(failure, false, 0, FailureScope::Default);
++                        self.send_login_error(crate::client::LOGIN_MSG_PASSWORD_WRONG)
++                            .await;
++                        return true;
++                    }
++                    self.update_failure_with_scope(failure, true, 0, FailureScope::Default);
++                }
+                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                 if should_use_terminal_os_login_scope(self.terminal, &lr.os_login.username) {
+                     if let Some(keep_alive) = self.prepare_terminal_login_for_authorization().await

@@ -1,0 +1,139 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 23:06:04 -0500
+Subject: [PATCH 15/23] Sign only 32-byte device keys
+
+A device registers its key over UDP with RegisterPk, and hbbs stored
+whatever it was given as long as it was not empty. When a viewer or a
+device answer names that ID, hbbs signs IdPk { id, pk } with the server
+key. A 6-byte ID and a 22-byte key encode to exactly 32 bytes, and the
+viewer takes any signed 32-byte message in the rendezvous key exchange
+as the server's X25519 key (the legacy, unmarked form). Someone who
+searched for an X25519 key whose bytes also read as such an IdPk
+(about 2^41 tries), registered it, and had hbbs sign it (one valid
+token, or a race with a refused request) held a server-signed offer
+whose secret they knew: on a viewer's path they could pose as hbbs,
+read the session token, and pass it on. The signature never expires.
+
+hbbs now ignores a RegisterPk whose key is not 32 bytes (a real device
+key always is; no answer, since UUID_MISMATCH would make a device pick
+a new ID) and never signs a stored key of another length, which covers
+keys registered before this change. A signed IdPk is then at least 36
+bytes. The viewer should also require the marked, signed offer when it
+holds a token (client side).
+
+Found by the pass 2 review of patch 0013.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/rendezvous_server.rs | 75 ++++++++++++++++++++++++++++++++--------
+ 1 file changed, 61 insertions(+), 14 deletions(-)
+
+diff --git a/src/rendezvous_server.rs b/src/rendezvous_server.rs
+index 1ffb6df..7f77cb5 100644
+--- a/src/rendezvous_server.rs
++++ b/src/rendezvous_server.rs
+@@ -430,7 +430,11 @@ impl RendezvousServer {
+                     }
+                 }
+                 Some(rendezvous_message::Union::RegisterPk(rk)) => {
+-                    if rk.uuid.is_empty() || rk.pk.is_empty() {
++                    // ITKJ: a device key is a 32-byte Ed25519 public key. hbbs signs what it
++                    // stores here (see `signed_id_pk`), so any other length is refused; the
++                    // device's real key always passes. No answer: UUID_MISMATCH would make a
++                    // real device pick a new ID.
++                    if rk.uuid.is_empty() || !is_device_pk(&rk.pk) {
+                         return Ok(());
+                     }
+                     let id = rk.id;
+@@ -1430,20 +1434,10 @@ impl RendezvousServer {
+         if version.is_empty() || self.inner.sk.is_none() {
+             Bytes::new()
+         } else {
+-            match self.pm.get(&id).await {
+-                Some(peer) => {
++            match (self.pm.get(&id).await, self.inner.sk.as_ref()) {
++                (Some(peer), Some(sk)) => {
+                     let pk = peer.read().await.pk.clone();
+-                    sign::sign(
+-                        &hbb_common::message_proto::IdPk {
+-                            id,
+-                            pk,
+-                            ..Default::default()
+-                        }
+-                        .write_to_bytes()
+-                        .unwrap_or_default(),
+-                        self.inner.sk.as_ref().unwrap(),
+-                    )
+-                    .into()
++                    signed_id_pk(id, pk, sk)
+                 }
+                 _ => Bytes::new(),
+             }
+@@ -1562,6 +1556,35 @@ async fn test_hbbs(addr: SocketAddr) -> ResultType<()> {
+     }
+ }
+ 
++/// ITKJ: a device's key as the client sends it, a 32-byte Ed25519 public key.
++fn is_device_pk(pk: &[u8]) -> bool {
++    pk.len() == sign::PUBLICKEYBYTES
++}
++
++/// The server's signature over a device's ID and key (`IdPk`), which the viewer checks before
++/// trusting the device. ITKJ: nothing is signed for a key of any other length, including one
++/// stored before `is_device_pk` was checked at registration. With a 6-byte ID and a 22-byte
++/// key the signed message was exactly 32 bytes, and a viewer takes a signed 32-byte message
++/// in the key exchange as the server's X25519 key: whoever registered such a key, chosen so
++/// that it is also an X25519 key they hold the secret for, could have posed as hbbs. With a
++/// 32-byte key the message is at least 36 bytes.
++fn signed_id_pk(id: String, pk: Bytes, sk: &sign::SecretKey) -> Bytes {
++    if !is_device_pk(&pk) {
++        return Bytes::new();
++    }
++    let message = hbb_common::message_proto::IdPk {
++        id,
++        pk,
++        ..Default::default()
++    }
++    .write_to_bytes()
++    .unwrap_or_default();
++    if message.len() <= 32 {
++        return Bytes::new();
++    }
++    sign::sign(&message, sk).into()
++}
++
+ #[inline]
+ async fn send_rk_res(
+     socket: &mut FramedSocket,
+@@ -1661,6 +1684,30 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn only_a_32_byte_device_key_is_signed() {
++        let (_, sk) = sign::gen_keypair();
++        // 6-byte ID, 22-byte key: IdPk would be exactly 32 bytes, the size of an offer key.
++        let short = Bytes::from(vec![7u8; 22]);
++        assert!(!is_device_pk(&short));
++        assert!(signed_id_pk("abcdef".to_owned(), short, &sk).is_empty());
++        for len in [0, 1, 31, 33, 64] {
++            let pk = Bytes::from(vec![7u8; len]);
++            assert!(signed_id_pk("abcdef".to_owned(), pk, &sk).is_empty(), "{len}");
++        }
++        // A real device key: signed, and the signed message is never 32 bytes.
++        let (pk, _) = sign::gen_keypair();
++        let pk = Bytes::copy_from_slice(&pk.0);
++        assert!(is_device_pk(&pk));
++        let signed = signed_id_pk("abcdef".to_owned(), pk.clone(), &sk);
++        let message = sign::verify(&signed, &sign::PublicKey(sk.0[32..].try_into().unwrap())).unwrap();
++        assert!(message.len() > 32);
++        let id_pk = hbb_common::message_proto::IdPk::parse_from_bytes(&message).unwrap();
++        assert_eq!((id_pk.id.as_str(), &id_pk.pk[..]), ("abcdef", &pk[..]));
++        // The shortest ID a device can register is 6 characters.
++        assert!(signed_id_pk(String::new(), pk, &sk).len() > 32 + sign::SIGNATUREBYTES);
++    }
++
+     #[hbb_common::tokio::test]
+     async fn udp_listener_uses_bind_address() {
+         let bind_addr = IpAddr::V4(Ipv4Addr::LOCALHOST);

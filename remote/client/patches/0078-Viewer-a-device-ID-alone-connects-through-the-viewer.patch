@@ -1,0 +1,94 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 08:41:23 -0500
+Subject: [PATCH 78/80] Viewer: a device ID alone connects through the viewer's
+ server
+
+A device ID typed into the viewer's connection box without
+"@<server>" went through the rendezvous server of the viewer's own
+settings. Links always name their server, so that setting is normally
+empty and such a connection ended with "No rendezvous server is
+configured"; a technician had to type the server and its key to connect
+by hand. The viewer only ever opens sessions through the one server it
+is set up for anyway (built in, or confirmed with its first link).
+
+On the viewer, a device ID typed alone now goes through that server and
+its key, as if "<id>@<server>?key=<key>" had been typed, and the
+session is kept under the same peer as one opened from a link. Before
+the viewer is set up for a server, nothing changes. The host opens no
+sessions.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/client.rs |  7 +++++++
+ src/itkj.rs   | 32 ++++++++++++++++++++++++++++++++
+ 2 files changed, 39 insertions(+)
+
+diff --git a/src/client.rs b/src/client.rs
+index d884ad5ca..da7b8b3b7 100644
+--- a/src/client.rs
++++ b/src/client.rs
+@@ -3018,6 +3018,13 @@ impl LoginConfigHandler {
+                 force_relay = true;
+                 id = real_id.to_owned();
+             }
++            // ITKJ Remote: on the viewer, a device ID typed without a server goes through the
++            // server the viewer is set up for, as if the technician had typed
++            // "<id>@<server>?key=<key>" (see `itkj::server_for_bare_id`).
++            if let Some((server, key)) = crate::itkj::server_for_bare_id(&id) {
++                self.other_server = Some((id.clone(), server.clone(), key));
++                id = format!("{id}@{server}");
++            }
+         }
+ 
+         self.id = id;
+diff --git a/src/itkj.rs b/src/itkj.rs
+index 015de9901..74f3c2905 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -720,6 +720,27 @@ fn pinned_server() -> Option<(String, String)> {
+     (!server.is_empty() && !key.is_empty()).then(|| (server, key))
+ }
+ 
++/// The server and key a session to a device ID typed without `@<server>` goes through on the
++/// viewer: the one the viewer is set up for (built in, or confirmed with its first link). None
++/// when nothing is set up yet, and always on the host. Upstream sends such a session through
++/// the rendezvous server of the viewer's own settings, which the viewer no longer lets the
++/// technician change, and could only ever be the same server here (`decide_viewer_target`).
++pub fn server_for_bare_id(id: &str) -> Option<(String, String)> {
++    pinned_server_for_bare_id(is_viewer(), id, pinned_server())
++}
++
++fn pinned_server_for_bare_id(
++    viewer: bool,
++    id: &str,
++    pinned: Option<(String, String)>,
++) -> Option<(String, String)> {
++    if viewer && is_device_id(id) {
++        pinned
++    } else {
++        None
++    }
++}
++
+ /// A rendezvous server as a link may name it: a host name or an IPv4 address, with a port.
+ fn is_server_name(server: &str) -> bool {
+     !server.is_empty()
+@@ -1885,6 +1906,17 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn a_bare_device_id_goes_through_the_pinned_server_on_the_viewer_only() {
++        let pin = || Some(("rmm.example.com:21116".to_owned(), "KEY".to_owned()));
++        assert_eq!(pinned_server_for_bare_id(true, "123456789", pin()), pin());
++        assert_eq!(pinned_server_for_bare_id(true, "123456789", None), None);
++        assert_eq!(pinned_server_for_bare_id(false, "123456789", pin()), None);
++        for not_an_id in ["", "12345", "123456789a", "123 456 789", "10.0.0.5", "host.example.com"] {
++            assert_eq!(pinned_server_for_bare_id(true, not_an_id, pin()), None, "{not_an_id}");
++        }
++    }
++
+     #[test]
+     fn the_viewer_setup_installs_unless_this_version_or_a_newer_one_is_installed() {
+         let own = "1.5.3-itkj.8";

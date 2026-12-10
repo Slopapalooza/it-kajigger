@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 20:01:36 -0500
+Subject: [PATCH 14/15] Brand the self-extracting installer
+
+Only matters when build.py runs without --skip-portable-pack:
+- libs/portable/Cargo.toml: the packer's version resource says
+  "ITKJ Remote Setup" by "ITKJ" (upstream's copyright line is kept).
+- build.py: the installer is written as
+  ITKJ-Remote-<version>-install.exe or
+  ITKJ-Remote-Viewer-<version>-install.exe.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ build.py                 | 7 +++++--
+ libs/portable/Cargo.toml | 9 ++++++---
+ 2 files changed, 11 insertions(+), 5 deletions(-)
+
+diff --git a/build.py b/build.py
+index d655315e9..069d30f55 100755
+--- a/build.py
++++ b/build.py
+@@ -915,9 +915,12 @@ def build_flutter_windows(version, features, skip_portable_pack):
+                   './rustdesk_portable.exe')
+     print(
+         f'output location: {os.path.abspath(os.curdir)}/rustdesk_portable.exe')
+-    os.rename('./rustdesk_portable.exe', f'./rustdesk-{version}-install.exe')
++    # ITKJ Remote: the installer is named after the flavor. The name must keep ending in
++    # "install.exe": that ending is what makes a double-click open the install page.
++    installer = f'{itkj_exe_name()[:-len(".exe")]}-{version}-install.exe'
++    os.replace('./rustdesk_portable.exe', f'./{installer}')
+     print(
+-        f'output location: {os.path.abspath(os.curdir)}/rustdesk-{version}-install.exe')
++        f'output location: {os.path.abspath(os.curdir)}/{installer}')
+ 
+ 
+ def main():
+diff --git a/libs/portable/Cargo.toml b/libs/portable/Cargo.toml
+index 2074525dc..19b52c245 100644
+--- a/libs/portable/Cargo.toml
++++ b/libs/portable/Cargo.toml
+@@ -28,9 +28,12 @@ native-windows-gui = {version = "1.0", default-features = false, features = ["an
+ 
+ [package.metadata.winres]
+ LegalCopyright = "Copyright © 2026 Purslane Tech Pte. Ltd. All rights reserved."
+-ProductName = "RustDesk"
+-OriginalFilename = "rustdesk.exe"
+-FileDescription = "RustDesk Remote Desktop"
++# ITKJ Remote: the version resource of the self-extracting installer. One packer serves both
++# flavors, so the names here are not flavor-specific.
++CompanyName = "ITKJ"
++ProductName = "ITKJ Remote"
++OriginalFilename = "ITKJ-Remote-install.exe"
++FileDescription = "ITKJ Remote Setup"
+ #ProductVersion = ""
+ 
+ [target.'cfg(target_os="windows")'.build-dependencies]

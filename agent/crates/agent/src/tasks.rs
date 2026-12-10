@@ -1,0 +1,640 @@
+//! Background loops of the running agent: Defender policy and threat
+//! polling, agent-evaluated conditions, lockdown upkeep, and the tray helper.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use kajigger_common::protocol::{
+    AgentMessage, ConditionEventData, ConditionState, Event, Inventory, IsolationEventData, IsolationSource, Section,
+    Severity, ThreatEventData,
+};
+use kajigger_common::timefmt::parse_rfc3339;
+use serde_json::json;
+
+use crate::conditions::{self, Condition, EdgeDetector};
+use crate::core::Core;
+use crate::defender::Threat;
+
+/// Waits for `duration`, a policy change, or shutdown. Returns false on shutdown.
+async fn wait(core: &Core, duration: Duration) -> bool {
+    tokio::select! {
+        _ = tokio::time::sleep(duration) => true,
+        _ = core.policy_changed.notified() => true,
+        _ = core.stop.canceled() => false,
+    }
+}
+
+/// Waits for `duration` or shutdown only.
+async fn sleep(core: &Core, duration: Duration) -> bool {
+    tokio::select! {
+        _ = tokio::time::sleep(duration) => true,
+        _ = core.stop.canceled() => false,
+    }
+}
+
+// ------------------------------------------------------- Defender policy
+
+/// Whether the Defender preferences should be applied now: after a policy
+/// change, and once a day to correct drift.
+pub fn antivirus_apply_due(
+    manage: bool,
+    policy_version: u64,
+    applied_version: Option<u64>,
+    applied_at: Option<&str>,
+    now: time::OffsetDateTime,
+) -> bool {
+    if !manage {
+        return false;
+    }
+    if applied_version != Some(policy_version) {
+        return true;
+    }
+    match applied_at.and_then(parse_rfc3339) {
+        Some(at) => now - at >= time::Duration::hours(24),
+        None => true,
+    }
+}
+
+pub async fn antivirus_policy(core: Arc<Core>) {
+    loop {
+        if core.is_approved() && !core.safe.is_enabled() {
+            let policy = core.policy();
+            let (version, at) = {
+                let state = core.state.lock().unwrap_or_else(|e| e.into_inner());
+                (state.av_applied_version, state.av_applied_at.clone())
+            };
+            if antivirus_apply_due(
+                policy.config.antivirus.manage,
+                policy.version,
+                version,
+                at.as_deref(),
+                time::OffsetDateTime::now_utc(),
+            ) {
+                core.apply_antivirus_policy().await;
+            }
+        }
+        if !wait(&core, Duration::from_secs(600)).await {
+            return;
+        }
+    }
+}
+
+// --------------------------------------------------------- threat polling
+
+/// Active threats that have not been reported before.
+pub fn new_active_threats<'a>(threats: &'a [Threat], seen: &BTreeSet<String>) -> Vec<&'a Threat> {
+    threats
+        .iter()
+        .filter(|t| t.status == "active" && !seen.contains(&t.threat_key))
+        .collect()
+}
+
+/// The reported-threat memory after a poll: everything active now, so a
+/// threat that goes away and comes back later is reported again.
+pub fn remember_threats(threats: &[Threat]) -> BTreeSet<String> {
+    threats
+        .iter()
+        .filter(|t| t.status == "active")
+        .map(|t| t.threat_key.clone())
+        .take(2000)
+        .collect()
+}
+
+/// Every detection with its status, to compare one poll with the next.
+pub fn threat_states(threats: &[Threat]) -> BTreeSet<String> {
+    threats
+        .iter()
+        .take(2000)
+        .map(|t| format!("{}|{}", t.threat_key, t.status))
+        .collect()
+}
+
+fn threat_severity(severity: &str) -> Severity {
+    match severity {
+        "severe" | "high" => Severity::Error,
+        _ => Severity::Warning,
+    }
+}
+
+/// Consecutive failed threat polls. A poll that keeps failing also disables threat-triggered lockdown, so it
+/// must show in the log, but not with a line every minute.
+#[derive(Debug, Default)]
+pub struct FailureStreak {
+    count: u32,
+}
+
+impl FailureStreak {
+    /// Failures before the first warning.
+    const WARN_AFTER: u32 = 3;
+    /// Then one warning per this many failures (about an hour at the default poll interval).
+    const WARN_EVERY: u32 = 60;
+
+    /// Notes a failure; true when this one should be logged as a warning.
+    pub fn failed(&mut self) -> bool {
+        self.count = self.count.saturating_add(1);
+        self.count == Self::WARN_AFTER
+            || (self.count > Self::WARN_AFTER && (self.count - Self::WARN_AFTER).is_multiple_of(Self::WARN_EVERY))
+    }
+
+    /// Notes a success; returns how many failures came before it, when they were warned about.
+    pub fn succeeded(&mut self) -> Option<u32> {
+        let before = std::mem::take(&mut self.count);
+        (before >= Self::WARN_AFTER).then_some(before)
+    }
+}
+
+async fn poll_threats(core: &Arc<Core>, streak: &mut FailureStreak) {
+    let threats = match crate::defender::detections().await {
+        Ok(Some(t)) => t,
+        // Defender is not present on this machine.
+        Ok(None) => return,
+        Err(e) => {
+            if streak.failed() {
+                log::warn!(
+                    target: "defender",
+                    "threat polling has failed {} times in a row, so new threats are not reported and do not trigger lockdown: {e:#}",
+                    streak.count
+                );
+            } else {
+                log::debug!(target: "defender", "threat poll failed: {e:#}");
+            }
+            return;
+        }
+    };
+    if let Some(failures) = streak.succeeded() {
+        log::info!(target: "defender", "threat polling works again after {failures} failed polls");
+    }
+    let seen = core
+        .state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .seen_threats
+        .clone();
+    let fresh = new_active_threats(&threats, &seen);
+    let remembered = remember_threats(&threats);
+    let states = threat_states(&threats);
+    let states_changed = core.state.lock().unwrap_or_else(|e| e.into_inner()).threat_states != states;
+    if fresh.is_empty() {
+        if states_changed {
+            // Something changed that is not a new active threat: Defender
+            // quarantined a detection on its own, or an action took effect.
+            // The server should not have to wait for the hourly inventory.
+            core.send_volatile(AgentMessage::Inventory(Inventory {
+                section: Section::Threats,
+                data: json!({ "items": threats }),
+            }));
+            log::info!(target: "defender", "the detection list changed; threats inventory sent");
+        }
+        if states_changed || remembered != seen {
+            core.with_state(|s| {
+                s.seen_threats = remembered;
+                s.threat_states = states;
+            });
+        }
+        return;
+    }
+
+    let rule = core.policy().config.antivirus.on_threat.lockdown;
+    let mut isolate_for: Option<String> = None;
+    for threat in &fresh {
+        core.emit_event(Event::threat_detected(
+            threat_severity(&threat.severity),
+            format!("Threat detected: {}", threat.name),
+            &ThreatEventData {
+                threat_key: threat.threat_key.clone(),
+                name: threat.name.clone(),
+                severity: threat.severity.clone(),
+            },
+        ));
+        if isolate_for.is_none() && rule.matches(&threat.severity) {
+            isolate_for = Some(threat.name.clone());
+        }
+    }
+    // The event is followed at once by the full list. Both take the durable
+    // path, which keeps them in this order.
+    core.send_durable(AgentMessage::Inventory(Inventory {
+        section: Section::Threats,
+        data: json!({ "items": threats }),
+    }));
+    core.with_state(|s| {
+        s.seen_threats = remembered;
+        s.threat_states = states;
+    });
+
+    if let Some(name) = isolate_for {
+        // Policy says: isolate now, without waiting for the server.
+        core.set_isolation(true, IsolationSource::Policy, &format!("Threat detected: {name}"))
+            .await;
+    }
+}
+
+pub async fn threat_poller(core: Arc<Core>) {
+    // Let the session come up first.
+    if !sleep(&core, Duration::from_secs(20)).await {
+        return;
+    }
+    let mut streak = FailureStreak::default();
+    loop {
+        if core.is_approved() {
+            poll_threats(&core, &mut streak).await;
+        }
+        let interval = core.policy().config.agent.threat_poll();
+        if !sleep(&core, interval).await {
+            return;
+        }
+    }
+}
+
+// -------------------------------------------------------------- conditions
+
+async fn evaluate_conditions(core: &Arc<Core>, detector: &mut EdgeDetector) {
+    let policy = core.policy();
+    let specs = &policy.config.conditions;
+    detector.sync(specs);
+    if specs.is_empty() {
+        return;
+    }
+    let parsed: Vec<(usize, Condition)> = conditions::usable(specs);
+
+    let needs_processes = parsed.iter().any(|(_, c)| matches!(c, Condition::Process { .. }));
+    let process_names = if needs_processes {
+        tokio::task::spawn_blocking(conditions::running_process_names)
+            .await
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let event_conditions: Vec<(String, Condition)> = parsed
+        .iter()
+        .filter(|(_, c)| matches!(c, Condition::EventLog { .. }))
+        .map(|(i, c)| (specs[*i].id.clone(), c.clone()))
+        .collect();
+    let event_counts = conditions::event_counts(&event_conditions).await;
+
+    let now = Instant::now();
+    let mut changed = false;
+    for (index, condition) in &parsed {
+        let spec = &specs[*index];
+        let (observation, description) = match condition {
+            Condition::Service { name, state, .. } => {
+                let name_for_thread = name.clone();
+                let status = tokio::task::spawn_blocking(move || conditions::service_status(&name_for_thread))
+                    .await
+                    .unwrap_or_else(|_| "unknown".to_string());
+                if status == "unknown" {
+                    continue;
+                }
+                (
+                    conditions::observe_service(state, &status),
+                    format!("Service {name} is {status}"),
+                )
+            }
+            Condition::Process { name, running, .. } => {
+                let is_running = process_names.iter().any(|p| conditions::process_name_matches(name, p));
+                let text = if is_running { "running" } else { "not running" };
+                (
+                    conditions::observe_process(*running, is_running),
+                    format!("Process {name} is {text}"),
+                )
+            }
+            Condition::EventLog {
+                log,
+                count,
+                window_minutes,
+                ..
+            } => {
+                // A log that could not be read says nothing either way.
+                let Some(Some(found)) = event_counts.get(&spec.id).copied() else {
+                    continue;
+                };
+                (
+                    conditions::observe_event_count(*count, found),
+                    format!("{found} matching events in the {log} log in the last {window_minutes} minutes"),
+                )
+            }
+        };
+        if let Some(edge) = detector.observe(spec, &observation, conditions::hold_time(condition), now) {
+            changed = true;
+            let (severity, message) = match edge.state {
+                ConditionState::Triggered => (Severity::Warning, description),
+                ConditionState::Reset => (Severity::Success, format!("{description} (condition reset)")),
+            };
+            core.emit_event(Event::condition(
+                severity,
+                message,
+                &ConditionEventData {
+                    condition_id: edge.condition_id,
+                    state: edge.state,
+                    value: edge.value,
+                },
+            ));
+        }
+    }
+    let triggered = detector.triggered();
+    if changed
+        || core
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .triggered_conditions
+            != triggered
+    {
+        core.with_state(|s| s.triggered_conditions = triggered);
+    }
+}
+
+pub async fn condition_monitor(core: Arc<Core>) {
+    let mut detector = EdgeDetector::default();
+    {
+        let saved = core
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .triggered_conditions
+            .clone();
+        detector.restore(&saved, &core.policy().config.conditions);
+    }
+    loop {
+        if core.is_approved() {
+            evaluate_conditions(&core, &mut detector).await;
+        }
+        if !sleep(&core, conditions::CHECK_INTERVAL).await {
+            return;
+        }
+    }
+}
+
+// ---------------------------------------------------------------- lockdown
+
+/// Whether the refresh should report that isolation stopped holding: once when a policy starts keeping it from
+/// holding on the networks in use (the machine joined a network whose firewall profile Group Policy keeps off,
+/// for example), not again every five minutes, and again after it held in between. `reported` is the problem last
+/// reported: a different one (a lockdown removed by hand on top of a policy problem already reported, which the
+/// lockdown says only once) is reported too, not taken for the one already known.
+pub fn lapse_to_report(reported: &mut Option<String>, problem_now: Option<&str>) -> Option<String> {
+    match problem_now {
+        Some(problem) if reported.as_deref() != Some(problem) => {
+            *reported = Some(problem.to_string());
+            Some(format!("Isolation does not hold on the networks in use now: {problem}"))
+        }
+        Some(_) => None,
+        None => {
+            *reported = None;
+            None
+        }
+    }
+}
+
+/// Resolves host names again every five minutes while isolated.
+pub async fn lockdown_refresh(core: Arc<Core>) {
+    let mut lapse_reported: Option<String> = None;
+    loop {
+        if !wait(&core, crate::lockdown::REFRESH_INTERVAL).await {
+            return;
+        }
+        if !core.lockdown.is_isolated() {
+            lapse_reported = None;
+            continue;
+        }
+        let Ok(permit) = core.safe.authorize("lockdown refresh") else {
+            continue;
+        };
+        let manager = core.lockdown.clone();
+        let request = core.lockdown_request(&manager.state().reason);
+        match tokio::task::spawn_blocking(move || manager.refresh(&permit, &request)).await {
+            Ok(Ok(true)) => log::info!(target: "lockdown", "allow rules updated after resolving host names again"),
+            Ok(Ok(false)) => {}
+            Ok(Err(e)) => log::error!(target: "lockdown", "could not refresh the allow rules: {e}"),
+            Err(e) => log::error!(target: "lockdown", "the refresh task failed: {e}"),
+        }
+        // Isolation was allowed because the policy that keeps a firewall profile open applied only to networks not
+        // in use; on such a network now, containment has lapsed, and the server must hear it.
+        let manager = core.lockdown.clone();
+        if let Ok(Ok(found)) = tokio::task::spawn_blocking(move || manager.enforcement()).await {
+            // When the networks in use could not be read, every profile was counted, and a problem found that
+            // way is a guess: this round reports nothing and leaves what was already reported as it is.
+            let lapse = if found.in_use_known {
+                lapse_to_report(&mut lapse_reported, found.now.as_deref())
+            } else {
+                None
+            };
+            if let Some(message) = lapse {
+                log::error!(target: "lockdown", "{message}");
+                core.emit_event(Event::isolation_changed(
+                    Severity::Error,
+                    message.clone(),
+                    &IsolationEventData {
+                        isolated: core.isolation_actual(),
+                        source: IsolationSource::Server,
+                        reason: message,
+                    },
+                ));
+            }
+        }
+        core.write_tray_status();
+    }
+}
+
+// -------------------------------------------------------------------- tray
+
+/// Starts the tray helper in every user session that does not have one
+/// (service mode only; at start, when a session appears, and once a minute).
+#[cfg(windows)]
+pub async fn tray_launcher(core: Arc<Core>) {
+    use kajigger_common::paths::TRAY_EXE;
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
+
+    let tray = match std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join(TRAY_EXE)))
+    {
+        Some(p) if p.is_file() => p,
+        _ => {
+            log::info!(target: "tray", "the tray helper is not installed next to the agent");
+            return;
+        }
+    };
+    loop {
+        if core.policy().config.tray.enabled {
+            let tray_path = tray.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let mut system = System::new();
+                system.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
+                let sessions_with_tray: Vec<u32> = system
+                    .processes()
+                    .values()
+                    .filter(|p| p.name().to_string_lossy().eq_ignore_ascii_case(TRAY_EXE))
+                    .filter_map(|p| p.session_id().map(|s| s.as_u32()))
+                    .collect();
+                for session in crate::platform::user_sessions() {
+                    if !session.active || sessions_with_tray.contains(&session.id) {
+                        continue;
+                    }
+                    match crate::proc::spawn_in_session(session.id, &tray_path) {
+                        Ok(()) => log::info!(target: "tray", "started the tray helper in session {}", session.id),
+                        Err(e) => {
+                            log::warn!(target: "tray", "could not start the tray helper in session {}: {e}", session.id)
+                        }
+                    }
+                }
+            })
+            .await;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+            _ = core.session_changed.notified() => {
+                // The shell needs a moment before a notification icon can be added.
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+            _ = core.stop.canceled() => return,
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub async fn tray_launcher(_core: Arc<Core>) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A lapse of isolation is reported once, not at every five-minute refresh, and again after it held in between.
+    #[test]
+    fn a_lapse_of_isolation_is_reported_once() {
+        let mut reported = None;
+        assert_eq!(lapse_to_report(&mut reported, None), None);
+        let first = lapse_to_report(
+            &mut reported,
+            Some("a policy keeps the firewall off for the Domain profile"),
+        );
+        assert!(first.expect("reported").contains("Domain profile"));
+        assert_eq!(
+            lapse_to_report(
+                &mut reported,
+                Some("a policy keeps the firewall off for the Domain profile")
+            ),
+            None
+        );
+        assert_eq!(lapse_to_report(&mut reported, None), None);
+        assert!(lapse_to_report(&mut reported, Some("again")).is_some());
+
+        // A lockdown removed by hand while a policy problem was already reported: the lockdown says so once, and
+        // that report must not be taken for the one already made.
+        let policy = "a policy keeps the firewall off for the Public profile";
+        let mut reported = None;
+        assert!(lapse_to_report(&mut reported, Some(policy)).is_some());
+        let gone = format!("the lockdown was removed from the firewall; also, {policy}");
+        let message = lapse_to_report(&mut reported, Some(&gone)).expect("the removal is reported");
+        assert!(message.contains("removed"));
+        assert_eq!(lapse_to_report(&mut reported, Some(&gone)), None);
+    }
+
+    #[test]
+    fn a_failing_threat_poll_is_warned_about_but_not_every_minute() {
+        let mut streak = FailureStreak::default();
+        let warned: Vec<u32> = (1..=200u32).filter(|_| streak.failed()).collect();
+        assert_eq!(warned, vec![3, 63, 123, 183]);
+        assert_eq!(streak.succeeded(), Some(200), "the recovery is noted");
+        assert_eq!(streak.succeeded(), None);
+        assert!(!streak.failed() && !streak.failed());
+        assert_eq!(streak.succeeded(), None, "two failures were never warned about");
+    }
+
+    fn threat(key: &str, status: &str, severity: &str) -> Threat {
+        Threat {
+            threat_key: key.into(),
+            name: format!("Threat {key}"),
+            severity: severity.into(),
+            category: "trojan".into(),
+            status: status.into(),
+            resources: vec![],
+            process_name: String::new(),
+            user_name: String::new(),
+            action: "quarantine".into(),
+            detected_at: None,
+        }
+    }
+
+    #[test]
+    fn only_new_active_threats_are_reported() {
+        let threats = vec![
+            threat("1:a", "active", "severe"),
+            threat("2:b", "quarantined", "high"),
+            threat("3:c", "active", "low"),
+            threat("4:d", "removed", "severe"),
+        ];
+        let mut seen = BTreeSet::new();
+        let fresh: Vec<&str> = new_active_threats(&threats, &seen)
+            .iter()
+            .map(|t| t.threat_key.as_str())
+            .collect();
+        assert_eq!(fresh, vec!["1:a", "3:c"]);
+
+        seen = remember_threats(&threats);
+        assert!(
+            new_active_threats(&threats, &seen).is_empty(),
+            "nothing is reported twice"
+        );
+
+        // 1:a is cleaned and later becomes active again: it is new again.
+        let cleaned = vec![threat("1:a", "quarantined", "severe"), threat("3:c", "active", "low")];
+        seen = remember_threats(&cleaned);
+        assert_eq!(seen.len(), 1);
+        assert_eq!(new_active_threats(&threats, &seen).len(), 1);
+    }
+
+    #[test]
+    fn status_changes_are_noticed_between_polls() {
+        let first = vec![threat("1:a", "active", "severe")];
+        let quarantined = vec![threat("1:a", "quarantined", "severe")];
+        let more = vec![
+            threat("1:a", "quarantined", "severe"),
+            threat("2:b", "quarantined", "low"),
+        ];
+        assert_ne!(
+            threat_states(&first),
+            threat_states(&quarantined),
+            "same detection, new status"
+        );
+        assert_ne!(
+            threat_states(&quarantined),
+            threat_states(&more),
+            "a detection Defender already dealt with"
+        );
+        assert_eq!(threat_states(&more), threat_states(&more.clone()));
+        assert!(threat_states(&[]).is_empty());
+    }
+
+    #[test]
+    fn defender_policy_schedule() {
+        let now = time::OffsetDateTime::from_unix_timestamp(1_800_000_000).expect("time");
+        let stamp = |hours_ago: i64| kajigger_common::timefmt::format_rfc3339(now - time::Duration::hours(hours_ago));
+        assert!(
+            !antivirus_apply_due(false, 5, None, None, now),
+            "never when manage is off"
+        );
+        assert!(antivirus_apply_due(true, 5, None, None, now), "first time");
+        assert!(
+            antivirus_apply_due(true, 5, Some(4), Some(&stamp(1)), now),
+            "policy changed"
+        );
+        assert!(
+            !antivirus_apply_due(true, 5, Some(5), Some(&stamp(1)), now),
+            "applied recently"
+        );
+        assert!(
+            antivirus_apply_due(true, 5, Some(5), Some(&stamp(25)), now),
+            "daily drift correction"
+        );
+        assert!(antivirus_apply_due(true, 5, Some(5), Some("garbage"), now));
+    }
+
+    #[test]
+    fn threat_event_severity() {
+        assert_eq!(threat_severity("severe"), Severity::Error);
+        assert_eq!(threat_severity("high"), Severity::Error);
+        assert_eq!(threat_severity("low"), Severity::Warning);
+        assert_eq!(threat_severity("unknown"), Severity::Warning);
+    }
+}

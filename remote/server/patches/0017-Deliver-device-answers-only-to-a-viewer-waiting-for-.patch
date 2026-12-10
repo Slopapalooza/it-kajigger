@@ -1,0 +1,373 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 23:13:35 -0500
+Subject: [PATCH 17/23] Deliver device answers only to a viewer waiting for
+ that device
+
+A viewer's connection waits in tcp_punch for the device's answer
+(PunchHoleSent, LocalAddr, or RelayResponse, sent to hbbs over a new TCP
+connection). Upstream delivered any answer to whatever viewer address it
+named, so anyone who knew a waiting viewer's address and port could
+steer it to an address or relay of their choosing; now that the viewer's
+connection is encrypted, such an answer even arrives sealed as if it
+were genuine. A punch hole request's connection was also parked before
+its token was checked, so for a moment a refused request could receive
+an answer (and the signed device key in it).
+
+Each parked connection now remembers the device its token was checked
+for (and the pair ID of the viewer's own RequestRelay), and is parked
+only after the check passed. PunchHoleSent and LocalAddr reach it only
+when they name that device; a RelayResponse only when it names that
+device or none (the device's go-ahead for the viewer's own relay
+request names none). An answer that does not match is dropped and
+logged, and the viewer keeps waiting for the real one.
+
+This does not tie an answer to the device's address: a device's TCP
+and UDP can leave through different public addresses (pooled carrier
+NAT), and the device ID is not a secret. It narrows the injection to
+someone who knows both the viewer's address and port and the device it
+is connecting to.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/itkj.rs              |  20 +++++
+ src/rendezvous_server.rs | 166 ++++++++++++++++++++++++++++++++-------
+ 2 files changed, 158 insertions(+), 28 deletions(-)
+
+diff --git a/src/itkj.rs b/src/itkj.rs
+index 729fc43..7243a92 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -278,6 +278,16 @@ fn normalize_id(id: &str) -> Option<String> {
+     Some(digits)
+ }
+ 
++/// Whether two IDs name the same device, compared as `verify_token` compares them. IDs that
++/// are not digits (only with ITKJ_ALLOW_NO_TOKEN) must be equal and not empty.
++pub fn same_id(a: &str, b: &str) -> bool {
++    match (normalize_id(a), normalize_id(b)) {
++        (Some(a), Some(b)) => a == b,
++        (None, None) => !a.is_empty() && a == b,
++        _ => false,
++    }
++}
++
+ /// Checks `token` for a request to reach `requested_id` at unix time `now`.
+ pub fn verify_token(
+     token: &str,
+@@ -774,6 +784,16 @@ mod tests {
+         (permissions >> (permission.value() * 2)) & 0b11
+     }
+ 
++    #[test]
++    fn same_id_compares_digits() {
++        assert!(same_id("123456789", "123 456 789"));
++        assert!(!same_id("123456789", "123456788"));
++        assert!(!same_id("123456", "1a2b3c456"));
++        assert!(!same_id("", ""));
++        assert!(same_id("host-a", "host-a"));
++        assert!(!same_id("host-a", "host-b"));
++    }
++
+     #[test]
+     fn valid_token_is_accepted() {
+         let (pk, sk) = sign::gen_keypair();
+diff --git a/src/rendezvous_server.rs b/src/rendezvous_server.rs
+index 50916a8..26431f6 100644
+--- a/src/rendezvous_server.rs
++++ b/src/rendezvous_server.rs
+@@ -55,6 +55,17 @@ enum Sink {
+     TcpStream(TcpStreamSink, Option<crate::itkj_kx::SendCipher>),
+     Ws(WsSink),
+ }
++/// ITKJ: a viewer's connection waiting for the device's answer, and what its token was checked
++/// for. Only a request that passed the token check parks its connection here, and only an
++/// answer naming that device reaches it (see `take_waiter`).
++struct Waiter {
++    sink: Sink,
++    /// The device ID the viewer was authorized for.
++    id: String,
++    /// The pair ID of the viewer's own authorized RequestRelay, if it sent one: the device's
++    /// answer to that request names no pair ID, since the viewer chose it.
++    relay_uuid: String,
++}
+ type Sender = mpsc::UnboundedSender<Data>;
+ type Receiver = mpsc::UnboundedReceiver<Data>;
+ static ROTATION_RELAY_SERVER: AtomicUsize = AtomicUsize::new(0);
+@@ -141,7 +152,7 @@ struct Inner {
+ 
+ #[derive(Clone)]
+ pub struct RendezvousServer {
+-    tcp_punch: Arc<Mutex<HashMap<SocketAddr, Sink>>>,
++    tcp_punch: Arc<Mutex<HashMap<SocketAddr, Waiter>>>,
+     pm: PeerMap,
+     tx: Sender,
+     relay_servers: Arc<RelayServers>,
+@@ -577,11 +588,7 @@ impl RendezvousServer {
+         if let Ok(msg_in) = RendezvousMessage::parse_from_bytes(bytes) {
+             match msg_in.union {
+                 Some(rendezvous_message::Union::PunchHoleRequest(ph)) => {
+-                    // there maybe several attempt, so sink can be none
+-                    if let Some(sink) = sink.take() {
+-                        self.tcp_punch.lock().await.insert(try_into_v4(addr), sink);
+-                    }
+-                    allow_err!(self.handle_tcp_punch_hole_request(addr, ph, key, ws).await);
++                    allow_err!(self.handle_tcp_punch_hole_request(addr, ph, key, ws, sink).await);
+                     return true;
+                 }
+                 Some(rendezvous_message::Union::RequestRelay(mut rf)) => {
+@@ -625,9 +632,8 @@ impl RendezvousServer {
+                     rf.control_permissions = session.control_permissions();
+                     rf.controlled_context = session.controlled_context();
+                     // there maybe several attempt, so sink can be none
+-                    if let Some(sink) = sink.take() {
+-                        self.tcp_punch.lock().await.insert(try_into_v4(addr), sink);
+-                    }
++                    let authorized_id = if session.id.is_empty() { &rf.id } else { &session.id };
++                    self.park(addr, sink, authorized_id, Some(&rf.uuid)).await;
+                     if let Some(peer) = self.pm.get_in_memory(&rf.id).await {
+                         let mut msg_out = RendezvousMessage::new();
+                         rf.socket_addr = AddrMangle::encode(addr).into();
+@@ -648,6 +654,11 @@ impl RendezvousServer {
+                     let addr_b = AddrMangle::decode(&rr.socket_addr);
+                     rr.socket_addr = Default::default();
+                     let id = rr.id();
++                    // ITKJ: only to a viewer waiting for this device. An answer to the viewer's
++                    // own RequestRelay names no device and only tells the viewer to go ahead.
++                    let Some(waiter) = self.take_waiter(addr_b, id, "RelayResponse", addr).await else {
++                        return false;
++                    };
+                     if !id.is_empty() {
+                         let pk = self.get_pk(&rr.version, id.to_owned()).await;
+                         rr.set_pk(pk);
+@@ -662,7 +673,7 @@ impl RendezvousServer {
+                         }
+                     }
+                     msg_out.set_relay_response(rr);
+-                    allow_err!(self.send_to_tcp_sync(msg_out, addr_b).await);
++                    Self::send_to_sink(&mut Some(waiter.sink), msg_out).await;
+                 }
+                 Some(rendezvous_message::Union::PunchHoleSent(phs)) => {
+                     allow_err!(self.handle_hole_sent(phs, addr, None).await);
+@@ -762,7 +773,7 @@ impl RendezvousServer {
+         let mut msg_out = RendezvousMessage::new();
+         let mut p = PunchHoleResponse {
+             socket_addr: AddrMangle::encode(addr).into(),
+-            pk: self.get_pk(&phs.version, phs.id).await,
++            pk: self.get_pk(&phs.version, phs.id.clone()).await,
+             relay_server: phs.relay_server.clone(),
+             ..Default::default()
+         };
+@@ -772,8 +783,10 @@ impl RendezvousServer {
+         msg_out.set_punch_hole_response(p);
+         if let Some(socket) = socket {
+             socket.send(&msg_out, addr_a).await?;
+-        } else {
+-            self.send_to_tcp(msg_out, addr_a).await;
++        } else if let Some(waiter) = self.take_waiter(addr_a, &phs.id, "PunchHoleSent", addr).await {
++            tokio::spawn(async move {
++                Self::send_to_sink(&mut Some(waiter.sink), msg_out).await;
++            });
+         }
+         Ok(())
+     }
+@@ -796,7 +809,7 @@ impl RendezvousServer {
+         let mut msg_out = RendezvousMessage::new();
+         let mut p = PunchHoleResponse {
+             socket_addr: la.local_addr.clone(),
+-            pk: self.get_pk(&la.version, la.id).await,
++            pk: self.get_pk(&la.version, la.id.clone()).await,
+             relay_server: la.relay_server,
+             ..Default::default()
+         };
+@@ -804,8 +817,10 @@ impl RendezvousServer {
+         msg_out.set_punch_hole_response(p);
+         if let Some(socket) = socket {
+             socket.send(&msg_out, addr_a).await?;
+-        } else {
+-            self.send_to_tcp(msg_out, addr_a).await;
++        } else if let Some(waiter) = self.take_waiter(addr_a, &la.id, "LocalAddr", addr).await {
++            tokio::spawn(async move {
++                Self::send_to_sink(&mut Some(waiter.sink), msg_out).await;
++            });
+         }
+         Ok(())
+     }
+@@ -817,7 +832,7 @@ impl RendezvousServer {
+         ph: PunchHoleRequest,
+         key: &str,
+         ws: bool,
+-    ) -> ResultType<(RendezvousMessage, Option<SocketAddr>)> {
++    ) -> ResultType<(RendezvousMessage, Option<(SocketAddr, String)>)> {
+         let mut ph = ph;
+         if !key.is_empty() && ph.licence_key != key {
+             log::warn!("Authentication failed from {} for peer {} - invalid key", addr, ph.id);
+@@ -929,7 +944,9 @@ impl RendezvousServer {
+                     ..Default::default()
+                 });
+             }
+-            Ok((msg_out, Some(peer_addr)))
++            // ITKJ: the device the token was checked for (without a token, the one asked for).
++            let authorized_id = if session.id.is_empty() { id } else { session.id };
++            Ok((msg_out, Some((peer_addr, authorized_id))))
+         } else {
+             let mut msg_out = RendezvousMessage::new();
+             msg_out.set_punch_hole_response(PunchHoleResponse {
+@@ -976,12 +993,60 @@ impl RendezvousServer {
+         Ok(())
+     }
+ 
+-    #[inline]
+-    async fn send_to_tcp(&mut self, msg: RendezvousMessage, addr: SocketAddr) {
+-        let mut tcp = self.tcp_punch.lock().await.remove(&try_into_v4(addr));
+-        tokio::spawn(async move {
+-            Self::send_to_sink(&mut tcp, msg).await;
+-        });
++    /// ITKJ: parks a viewer's connection for the answer of the device it was authorized for.
++    /// When an earlier request on the same connection already parked it, the entry now waits
++    /// for this request's device instead.
++    async fn park(
++        &self,
++        addr: SocketAddr,
++        sink: &mut Option<Sink>,
++        authorized_id: &str,
++        relay_uuid: Option<&str>,
++    ) {
++        let mut waiting = self.tcp_punch.lock().await;
++        let key = try_into_v4(addr);
++        if let Some(sink) = sink.take() {
++            waiting.insert(
++                key,
++                Waiter {
++                    sink,
++                    id: authorized_id.to_owned(),
++                    relay_uuid: relay_uuid.unwrap_or_default().to_owned(),
++                },
++            );
++        } else if let Some(waiter) = waiting.get_mut(&key) {
++            if !crate::itkj::same_id(&waiter.id, authorized_id) {
++                waiter.relay_uuid.clear();
++            }
++            waiter.id = authorized_id.to_owned();
++            if let Some(uuid) = relay_uuid {
++                waiter.relay_uuid = uuid.to_owned();
++            }
++        }
++    }
++
++    /// ITKJ: the viewer's connection at `addr`, for an answer from the device `from_id` (sent
++    /// from `from`). Upstream delivered any answer to whatever address it named, so anyone who
++    /// knew a waiting viewer's address and port could steer it to another address or relay.
++    /// Now the answer must name the device the viewer was authorized for; a `RelayResponse`
++    /// may name none (the device's go-ahead for the viewer's own RequestRelay). The entry
++    /// stays for the real answer when one does not match.
++    async fn take_waiter(
++        &self,
++        addr: SocketAddr,
++        from_id: &str,
++        kind: &str,
++        from: SocketAddr,
++    ) -> Option<Waiter> {
++        let mut waiting = self.tcp_punch.lock().await;
++        let may_name_none = kind == "RelayResponse";
++        let taken = take_if_waiting_for(&mut waiting, try_into_v4(addr), from_id, may_name_none, |w| &w.id);
++        if taken.is_none() && waiting.contains_key(&try_into_v4(addr)) {
++            log::warn!(
++                "ITKJ dropped a {kind} from {from} for {addr}: it names a device other than the one that viewer is waiting for"
++            );
++        }
++        taken
+     }
+ 
+     #[inline]
+@@ -1015,7 +1080,7 @@ impl RendezvousServer {
+         msg: RendezvousMessage,
+         addr: SocketAddr,
+     ) -> ResultType<()> {
+-        let mut sink = self.tcp_punch.lock().await.remove(&try_into_v4(addr));
++        let mut sink = self.tcp_punch.lock().await.remove(&try_into_v4(addr)).map(|w| w.sink);
+         Self::send_to_sink(&mut sink, msg).await;
+         Ok(())
+     }
+@@ -1027,11 +1092,18 @@ impl RendezvousServer {
+         ph: PunchHoleRequest,
+         key: &str,
+         ws: bool,
++        sink: &mut Option<Sink>,
+     ) -> ResultType<()> {
+         let (msg, to_addr) = self.handle_punch_hole_request(addr, ph, key, ws).await?;
+-        if let Some(addr) = to_addr {
+-            self.tx.send(Data::Msg(msg.into(), addr))?;
++        if let Some((peer_addr, authorized_id)) = to_addr {
++            // ITKJ: parked only now, after the token check, so a refused request never sits
++            // where a device answer could reach it.
++            self.park(addr, sink, &authorized_id, None).await;
++            self.tx.send(Data::Msg(msg.into(), peer_addr))?;
++        } else if sink.is_some() {
++            Self::send_to_sink(sink, msg).await;
+         } else {
++            // An earlier request on this connection parked it.
+             self.send_to_tcp_sync(msg, addr).await?;
+         }
+         Ok(())
+@@ -1048,7 +1120,7 @@ impl RendezvousServer {
+         self.tx.send(Data::Msg(
+             msg.into(),
+             match to_addr {
+-                Some(addr) => addr,
++                Some((addr, _)) => addr,
+                 None => addr,
+             },
+         ))?;
+@@ -1560,6 +1632,23 @@ async fn test_hbbs(addr: SocketAddr) -> ResultType<()> {
+     }
+ }
+ 
++/// ITKJ: removes and returns the entry at `key` when it waits for the device `from_id`.
++/// `may_name_none`: an answer that names no device is accepted too.
++fn take_if_waiting_for<T>(
++    waiting: &mut HashMap<SocketAddr, T>,
++    key: SocketAddr,
++    from_id: &str,
++    may_name_none: bool,
++    id_of: impl Fn(&T) -> &str,
++) -> Option<T> {
++    let waiting_for = id_of(waiting.get(&key)?);
++    if (may_name_none && from_id.is_empty()) || crate::itkj::same_id(waiting_for, from_id) {
++        waiting.remove(&key)
++    } else {
++        None
++    }
++}
++
+ /// ITKJ: a device's key as the client sends it, a 32-byte Ed25519 public key.
+ fn is_device_pk(pk: &[u8]) -> bool {
+     pk.len() == sign::PUBLICKEYBYTES
+@@ -1688,6 +1777,27 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn an_answer_reaches_only_a_viewer_waiting_for_that_device() {
++        let viewer: SocketAddr = "198.51.100.7:50000".parse().unwrap();
++        let other: SocketAddr = "198.51.100.8:50000".parse().unwrap();
++        let mut waiting: HashMap<SocketAddr, String> = HashMap::new();
++        waiting.insert(viewer, "123456789".to_owned());
++        fn id_of(w: &String) -> &str {
++            w
++        }
++        // Another device, no device where one is required, nobody waiting at that address.
++        assert!(take_if_waiting_for(&mut waiting, viewer, "987654321", true, id_of).is_none());
++        assert!(take_if_waiting_for(&mut waiting, viewer, "", false, id_of).is_none());
++        assert!(take_if_waiting_for(&mut waiting, other, "123456789", true, id_of).is_none());
++        // The entry is still there for the real answer, which takes it once.
++        assert!(take_if_waiting_for(&mut waiting, viewer, "123 456 789", false, id_of).is_some());
++        assert!(take_if_waiting_for(&mut waiting, viewer, "123456789", false, id_of).is_none());
++        // A relay go-ahead names no device.
++        waiting.insert(viewer, "123456789".to_owned());
++        assert!(take_if_waiting_for(&mut waiting, viewer, "", true, id_of).is_some());
++    }
++
+     #[test]
+     fn only_a_32_byte_device_key_is_signed() {
+         let (_, sk) = sign::gen_keypair();

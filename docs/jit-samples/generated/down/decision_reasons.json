@@ -1,0 +1,35 @@
+{
+  "codes": [
+    "already_consumed",
+    "approval_expired",
+    "authentication_required",
+    "bad_request",
+    "changed_artifact",
+    "changed_session",
+    "connectivity_required",
+    "consumer_unverified",
+    "device_client_changed",
+    "enforcement_unavailable",
+    "execution_unconfirmed",
+    "expired_grant",
+    "grant_reused",
+    "halted",
+    "malware_detected",
+    "native_mismatch",
+    "native_route_held",
+    "outside_technician_scope",
+    "policy_denied",
+    "program_unexamined",
+    "program_unidentified",
+    "stale_attempt",
+    "techmode_ended",
+    "unsupported_artifact",
+    "unsupported_route",
+    "update_required"
+  ],
+  "dynamic": [
+    "issuer.go: code",
+    "lifecycle.go: reason",
+    "requests.go: code"
+  ]
+}

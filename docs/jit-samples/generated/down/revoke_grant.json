@@ -1,0 +1,9 @@
+{
+  "body": {
+    "id": "62a47000-0000-4000-8000-000000000698",
+    "reason": "The approval was withdrawn.",
+    "scope": "grant",
+    "urgent": true
+  },
+  "kind": "revoke"
+}

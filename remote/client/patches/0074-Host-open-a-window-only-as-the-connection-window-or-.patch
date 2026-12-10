@@ -1,0 +1,86 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 23:32:01 -0500
+Subject: [PATCH 74/76] Host: open a window only as the connection window or
+ the install page
+
+Patch 0037 made the host exit when started without arguments, so that
+opening the installed program no longer brings up upstream's main
+window, which syncs and shows the service's settings. Any argument the
+program does not know (`ITKJ-Remote.exe --x`) still led to that window,
+and so did the options that open outgoing sessions.
+
+On the host a window now opens only for the connection window (`--cm`,
+which the server starts as the signed-in user) and the setup file's
+install page; any other command line that would open one ends the
+program instead.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/core_main.rs |  7 +++++++
+ src/itkj.rs      | 20 ++++++++++++++++++++
+ 2 files changed, 27 insertions(+)
+
+diff --git a/src/core_main.rs b/src/core_main.rs
+index e6f0d6699..23ed42020 100644
+--- a/src/core_main.rs
++++ b/src/core_main.rs
+@@ -151,6 +151,10 @@ pub fn core_main() -> Option<CoreMainAction> {
+     }
+     #[cfg(feature = "flutter")]
+     if _is_flutter_invoke_new_connection {
++        // ITKJ Remote: the host opens no outgoing sessions (see `itkj::host_opens_window`).
++        if crate::itkj::is_host() {
++            return None;
++        }
+         return core_main_invoke_new_connection(std::env::args()).map(CoreMainAction::StartUi);
+     }
+     let click_setup = cfg!(windows) && args.is_empty() && crate::common::is_setup(&arg_exe);
+@@ -800,6 +804,9 @@ pub fn core_main() -> Option<CoreMainAction> {
+         }
+     }
+     //_async_logger_holder.map(|x| x.flush());
++    if crate::itkj::is_host() && !crate::itkj::host_opens_window(&args) {
++        return None;
++    }
+     #[cfg(feature = "flutter")]
+     return Some(CoreMainAction::StartUi(flutter_args));
+     #[cfg(not(feature = "flutter"))]
+diff --git a/src/itkj.rs b/src/itkj.rs
+index fa7c0c506..75ff58388 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -159,6 +159,15 @@ pub fn viewer_adds_virtual_displays() -> bool {
+     !is_host()
+ }
+ 
++/// Whether the host opens a window for the command line `args` (without the program): the
++/// connection window (`--cm`, which the server starts as the signed-in user) and the install
++/// page of the setup file. Upstream opens its main window for anything else, unknown options
++/// included, and that window syncs and shows the service's settings; patch 0037 refuses it
++/// what it would read, and the host has no use for it.
++pub fn host_opens_window(args: &[String]) -> bool {
++    args.first().is_some_and(|arg| arg == "--cm") || args.iter().any(|arg| arg == "--install")
++}
++
+ /// Whether a heartbeat reply from the API server may change this installation's settings
+ /// (upstream's "strategy", which its paid server uses to push options). Never: the RMM agent is
+ /// the only one that configures the module, and IT-Kajigger sends no strategy. Taking one would
+@@ -1754,6 +1763,17 @@ mod tests {
+         set_rendezvous_token_from_env_call("ITKJ_RDV_TOKEN_123456789", None);
+     }
+ 
++    #[test]
++    fn the_host_opens_only_the_connection_window_and_the_install_page() {
++        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
++        assert!(host_opens_window(&args(&["--cm"])));
++        assert!(host_opens_window(&args(&["--install"])));
++        assert!(host_opens_window(&args(&["--silent", "--install"])));
++        for other in [&[][..], &["--x"], &["--connect", "123456789"], &["--port-forward"], &["--settings"], &["x", "--cm"]] {
++            assert!(!host_opens_window(&args(other)), "{other:?}");
++        }
++    }
++
+     #[test]
+     fn ending_a_session_from_the_server_is_not_retried() {
+         assert!(CLOSED_BY_SERVER.to_lowercase().contains("manually"));

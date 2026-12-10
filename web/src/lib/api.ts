@@ -1,0 +1,116 @@
+// Single entry point for server calls. Adds the CSRF header and turns error bodies into ApiError.
+
+import { noteBuild } from "./build";
+import { noteServerTime } from "./serverTime";
+
+export class ApiError extends Error {
+  status: number;
+  code?: string;
+  fields?: Record<string, unknown>;
+  constructor(status: number, message: string, code?: string, fields?: Record<string, unknown>) {
+    super(message);
+    this.status = status;
+    this.code = code;
+    this.fields = fields;
+  }
+}
+
+export type List<T> = { items: T[]; total: number };
+export type Query = Record<string, string | number | boolean | null | undefined>;
+
+type Options = { method?: string; body?: unknown; query?: Query; signal?: AbortSignal; form?: FormData };
+
+export function qs(query?: Query): string {
+  if (!query) return "";
+  const p = new URLSearchParams();
+  for (const [k, v] of Object.entries(query)) {
+    if (v === undefined || v === null || v === "") continue;
+    p.set(k, String(v));
+  }
+  const s = p.toString();
+  return s ? "?" + s : "";
+}
+
+/**
+ * Paths are often built from route parameters (`/public/invoices/${key}/sync`), and the router decodes "%2F". A
+ * parameter such as "../../rmm/devices/5/isolate?" would otherwise turn the page's own request into a different one,
+ * sent with the technician's session and the CSRF header. A path must therefore stay a plain path: no dot segments
+ * (also encoded), no backslashes, and no query or fragment (those go in `query`).
+ */
+function unsafePath(path: string): boolean {
+  if (/[?#\\]/.test(path)) return true;
+  return path.split("/").some((seg) => {
+    let s = seg;
+    try {
+      s = decodeURIComponent(seg);
+    } catch {
+      return true;
+    }
+    return s === "." || s === ".." || /[/\\]/.test(s);
+  });
+}
+
+export async function api<T = unknown>(path: string, opts: Options = {}): Promise<T> {
+  if (unsafePath(path)) throw new ApiError(400, "This link is not valid.");
+  const headers: Record<string, string> = { "X-Requested-With": "kajigger", Accept: "application/json" };
+  let body: BodyInit | undefined;
+  if (opts.form) {
+    body = opts.form;
+  } else if (opts.body !== undefined) {
+    headers["Content-Type"] = "application/json";
+    body = JSON.stringify(opts.body);
+  }
+  let res: Response;
+  const sentAt = Date.now();
+  try {
+    res = await fetch("/api/v1" + path + qs(opts.query), {
+      method: opts.method ?? (body ? "POST" : "GET"),
+      headers,
+      body,
+      signal: opts.signal,
+      credentials: "same-origin",
+    });
+  } catch (e) {
+    if ((e as Error).name === "AbortError") throw e;
+    throw new ApiError(0, "Cannot reach the server. Check your connection and try again.");
+  }
+  noteBuild(res);
+  noteServerTime(res, sentAt, Date.now());
+  const text = await res.text();
+  let data: any = null;
+  if (text) {
+    try {
+      data = JSON.parse(text);
+    } catch {
+      data = null;
+    }
+  }
+  if (!res.ok) {
+    if (res.status === 401 && data?.code === "unauthorized") {
+      window.dispatchEvent(new Event("kj:unauthorized"));
+    }
+    if (res.status === 503 && data?.code === "maintenance") {
+      window.dispatchEvent(new Event("kj:maintenance")); // the banner picks it up
+    }
+    throw new ApiError(res.status, data?.error ?? `Request failed (${res.status})`, data?.code, data?.fields);
+  }
+  return data as T;
+}
+
+api.get = <T = unknown>(path: string, query?: Query, signal?: AbortSignal) => api<T>(path, { query, signal });
+api.post = <T = unknown>(path: string, body?: unknown) => api<T>(path, { method: "POST", body: body ?? {} });
+api.patch = <T = unknown>(path: string, body: unknown) => api<T>(path, { method: "PATCH", body });
+api.put = <T = unknown>(path: string, body: unknown) => api<T>(path, { method: "PUT", body });
+api.del = <T = unknown>(path: string, query?: Query) => api<T>(path, { method: "DELETE", query });
+api.upload = <T = unknown>(path: string, form: FormData) => api<T>(path, { method: "POST", form });
+
+export function errorMessage(e: unknown): string {
+  if (e instanceof ApiError) {
+    if (e.fields && Object.keys(e.fields).length) {
+      const parts = Object.entries(e.fields).map(([k, v]) => `${k}: ${Array.isArray(v) ? v.join(", ") : String(v)}`);
+      return `${e.message} (${parts.join("; ")})`;
+    }
+    return e.message;
+  }
+  return e instanceof Error ? e.message : "Something went wrong";
+}

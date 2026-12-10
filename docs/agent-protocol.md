@@ -1,0 +1,1826 @@
+# IT-Kajigger agent protocol (v1)
+
+This is the contract between the endpoint agent (`agent/`, Rust) and the server (`server/internal/rmm`, Go).
+Change both sides together and keep this file current.
+
+All agent traffic goes to `{server}/agent/v1`. The agent only makes outbound connections. JSON everywhere,
+`snake_case` keys, timestamps in RFC 3339 UTC, sizes in bytes.
+
+## 1. Enrollment
+
+`POST /agent/v1/enroll` (no auth; the enrollment token is the credential)
+
+```json
+{
+  "token": "kje_...",
+  "machine_id": "stable id (Windows: MachineGuid from HKLM\\SOFTWARE\\Microsoft\\Cryptography)",
+  "hostname": "BLUE-APP01",
+  "os_family": "windows",
+  "os_name": "Windows 11 Pro", "os_version": "25H2", "os_build": "26200.1234", "arch": "x86_64",
+  "agent_version": "0.1.0",
+  "role_hint": "workstation | server",
+  "is_virtual": false, "manufacturer": "Dell Inc.", "model": "OptiPlex 7010", "serial": "ABC123", "domain": "corp.local"
+}
+```
+
+Response `200`:
+
+```json
+{ "device_id": 42, "device_key": "kjd_42_<43 url-safe chars>", "approval": "approved | pending", "server_time": "...",
+  "signing": { "install_trust": false, "publishers": [ ... ], "list": { ... } } }
+```
+
+- `signing` is the publisher list of section 10, so `itkj-agent install` pins it before the agent first connects.
+
+- Errors use `{ "error": "...", "code": "invalid_token | token_expired | token_exhausted" }` with status 401/403.
+- Enrolling a `machine_id` that already exists under the same client keeps the same `device_id` and rotates the key.
+- The agent stores `device_id`, `device_key`, and the server URL in `%ProgramData%\ITKJ\Endpoint Agent\agent.json`. The key is
+  protected with DPAPI (machine scope) and the file ACL allows only SYSTEM and Administrators.
+
+Every later request sends `Authorization: Bearer <device_key>`. The server reads the device id from the key
+(`kjd_<id>_<secret>`) and compares a SHA-256 hash. `401` with code `unknown_device` means the device was deleted:
+the agent stops retrying with that key and waits for re-enrollment (it keeps running and retries enrollment only
+if an enrollment token is still present in its config).
+
+## 2. WebSocket session
+
+`GET /agent/v1/ws` upgraded to a WebSocket. Text frames; each frame is one JSON object with a `type` field.
+Maximum frame size is 4 MiB. Unknown `type` values and unknown fields must be ignored by both sides. A frame of a known
+`type` that the agent cannot read (a field of the wrong type, a required field missing) is ignored too; the agent
+logs a warning naming the type, never the content. The agent sends nothing larger than 4 MiB, and a frame it cannot
+write within 30 seconds plus one second per 4 KiB ends the connection (it reconnects with the usual backoff).
+
+The agent reconnects with exponential backoff (2 s doubling to 5 min, with jitter). If no frame arrives for
+3 heartbeat intervals, either side closes the connection.
+
+### 2.1 Agent to server
+
+**`hello`** (first frame after connect)
+
+```json
+{ "type": "hello", "agent_version": "0.1.0", "os_family": "windows", "hostname": "BLUE-APP01",
+  "policy_version": 7, "isolation_actual": false, "safe_mode": false, "server_url": "https://rmm.example.com",
+  "capabilities": ["script", "choco", "windows_update", "defender", "lockdown", "tray", "run_as_user", "remote", "ghost",
+                   "ghost_user_context", "snmp_relay", "bitlocker_enable", "software_icons",
+                   "desktop_preview", "server_address"] }
+```
+
+The server only sends a message that depends on a capability to an agent that announced it. `ghost` (section 11)
+is such a message; an agent without the capability never receives one. `ghost_user_context` (agent 0.1.17 and later)
+means a terminal can be opened with `context: "user"` (section 11.3). `snmp_relay` (agent 0.1.19 and later) means the
+agent can relay SNMP traps (section 12). `bitlocker_enable` (agent 0.1.19 and later) means the agent reports
+`readiness` in the `encryption` section and runs the `bitlocker_enable` job (section 3.2); the server sends that job
+only to an agent that announced it. `software_icons` (also 0.1.19) means software items carry `icon` and the
+agent answers `software_icons_wanted` (section 2.4). `desktop_preview` (also 0.1.19) means the agent takes
+desktop previews when its policy asks and answers `desktop_preview_request` (section 13). `jit` (agent 0.1.24 and
+later) means the agent relays for the JIT admin module's broker (section 14): it is in the list when the agent's relay
+is linked to the broker or the module is installed at the time of `hello`. When the broker first links after a
+`hello` without it (the module was just installed), the agent closes the connection once and reconnects, so the next
+`hello` carries it. Unlike the other capabilities it is not in every `hello` of a given agent version.
+`server_address` (agent 0.1.26 and later) means the agent moves to the server's https address when told
+(section 2.5); `server_url` (also 0.1.26) is the address the agent uses, which the server keeps per device.
+
+`safe_mode` is true when the agent runs with `--safe` (development): it reports inventory and runs scripts but
+refuses anything that changes system protection or installs software (see section 5).
+
+**`heartbeat`** (every `heartbeat_seconds`, default 60)
+
+```json
+{ "type": "heartbeat", "ts": "...",
+  "metrics": {
+    "cpu_percent": 12.5, "mem_total": 17179869184, "mem_used": 9126805504, "uptime_seconds": 86400,
+    "volumes": [ { "name": "C:", "label": "Windows", "fs": "NTFS", "total": 510000000000, "free": 210000000000 } ],
+    "net_rx_bps": 12000, "net_tx_bps": 4000,          // bits per second
+    "logged_in_users": ["CORP\\jsmith"], "last_user": "CORP\\jsmith",
+    "reboot_pending": false
+  },
+  "isolation_actual": false }
+```
+
+**`inventory`** (one frame per section; sent after `welcome`, then every `inventory_minutes`, and after any job that changes it)
+
+```json
+{ "type": "inventory", "section": "system | remote | jit | software | patches | antivirus | threats | encryption", "data": { } }
+```
+
+`data` per section:
+
+- `system`: `{ hostname, domain, os_name, os_version, os_build, arch, manufacturer, model, serial, is_virtual,
+  cpu_model, cpu_cores, ram_bytes, timezone (IANA name such as "America/New_York" when it can be determined, otherwise the OS name),
+  utc_offset_minutes (current offset from UTC, for example -300), last_boot_at, local_ips[], mac_addresses[],
+  bios: {vendor, version, date}, disks: [{model, size, media_type, serial, health}],
+  nics: [{name, description, mac, ips[], gateway, dns[], dhcp, speed_bps}], gpus: [{name, driver_version}],
+  bitlocker: [{volume, protection_status}], tpm: {present, version}, secure_boot }`
+- `software`: `{ items: [{name, version, publisher, install_date ("YYYY-MM-DD" or null), source ("registry"|"choco"|"appx"), package_id, size_bytes, icon}] }`.
+  `icon` is the lowercase hex SHA-256 of the program's icon as a PNG, or null (section 2.4).
+  This is the full list; the server replaces what it had.
+- `patches`: `{ scanned_at, missing: [{update_id, kind ("os"|"software"), kb, title, severity ("critical"|"important"|"moderate"|"low"|"unspecified"),
+  category, size_bytes, released_at, current_version, new_version, reboot_required}], recently_installed: [{update_id, kind, kb, title, installed_at}] }`.
+  `category` is one of `security`, `critical`, `definition`, `rollup`, `service_pack`, `feature_pack`, `upgrade`, `driver`,
+  `tool`, `update`, `other`, or `software`. `missing` is the full list of updates not yet installed. OS updates come from the Windows Update Agent
+  (`update_id` = `Identity.UpdateID`); software updates come from `choco outdated` (`update_id` = package id).
+- `antivirus`: `{ product: "Microsoft Defender", status: { am_service_enabled, antivirus_enabled, antispyware_enabled,
+  realtime_enabled, behavior_monitor_enabled, ioav_enabled, nis_enabled, tamper_protected, running_mode,
+  engine_version, product_version, signature_version, signature_updated_at, signature_age_days,
+  quick_scan_at, full_scan_at }, preferences: { ...the settings in section 4.2 as currently applied... },
+  asr_rules: [{id, action}], asr_exclusions: [{id, paths[]}] (both see section 4.2), other_products: [{name, enabled, up_to_date}],
+  policy_locks: [{feature, source: "group_policy"|"mdm", setting}] }`. `policy_locks` lists the machine policies that keep
+  a protection from section 3.1 off (Group Policy, or Intune and other MDMs through the Policy CSP); `setting` is the
+  registry value as `HKLM\...\Name = value`. Agents older than this field leave it out.
+- `threats`: `{ items: [{threat_key, name, severity ("low"|"moderate"|"high"|"severe"|"unknown"), category,
+  status ("active"|"quarantined"|"removed"|"allowed"|"failed"), resources[], process_name, user_name, action, detected_at}] }`.
+  Detections from Defender's history of the last 30 days: active ones first, then the newest, at most 20 per threat
+  ID and 500 in all. Text is cut (name 200, each resource path 1,024, process 260, user 128 characters; at most 20
+  resources per detection), and resource paths share 400,000 characters, given out in that order, so the last
+  detections of a long list may have none. `threat_key` = `<ThreatID>:<DetectionID>`.
+
+
+The `encryption` section (agent 0.1.7 and later) reports BitLocker per volume:
+
+```json
+{ "supported": true, "escrow": true,
+  "volumes": [ { "mount_point": "C:", "label": "Windows", "volume_type": "os | data | other", "protection": "on | off | unknown",
+                 "status": "fully_encrypted | fully_decrypted | encryption_in_progress | decryption_in_progress | encryption_paused | decryption_paused",
+                 "percent": 100, "method": "XtsAes128", "locked": false, "auto_unlock": false, "capacity_gb": 237.3,
+                 "protectors": ["recovery_password", "tpm"],
+                 "recovery_keys": [ { "id": "1B2C3D4E-0000-4A5B-8C9D-0123456789AB", "password": "111111-222222-...-888888" } ] } ] }
+```
+
+Agents with the `bitlocker_enable` capability add `readiness`: whether BitLocker can be turned on for the Windows
+drive, check by check.
+
+```json
+"readiness": { "mount_point": "C:", "state": "ready | blocked | protected | in_progress | pending_restart", "ready": true,
+               "policy_method": "XtsAes256", "policy_used_space_only": false,
+               "checks": [ { "id": "tpm", "label": "TPM", "status": "pass | warn | fail | info",
+                             "detail": "TPM 2.0 is ready.", "fix": "only when there is something to do" } ] }
+```
+
+| id | Fails when | Warns when |
+|---|---|---|
+| `edition` | Home edition (`EditionID` starting with `Core`), or the BitLocker cmdlets are missing (Windows Server without the BitLocker feature) | |
+| `os_volume` | The Windows drive was not reported, is locked, has suspended protection (resume it instead), or is being encrypted or decrypted; or it has a TPM protector but is not encrypted and no hardware test waits for a restart (an earlier attempt that did not finish: remove the drive's key protectors and turn BitLocker on again) | |
+| `tpm` | `Get-Tpm` finds no TPM, it is not ready (enabled, activated, owned), it waits for a restart, or it cannot be read | |
+| `firmware` | Legacy BIOS with a TPM 2.0 (BitLocker needs UEFI for that) | Legacy BIOS with an unknown TPM version |
+| `secure_boot` | | Off, or not available (Legacy BIOS) |
+| `system_partition` | No system partition apart from the Windows partition (`bdehdcfg -target default` makes one) | The partitions could not be read |
+| `winre` | | The Windows Recovery Environment is off (`ReAgent.xml`, else `reagentc /info`) |
+| `group_policy` | Policy under `HKLM\SOFTWARE\Policies\Microsoft\FVE` requires a startup PIN or key or forbids the TPM alone, or forbids 48-digit recovery passwords | Policy requires a backup to Active Directory before BitLocker turns on |
+| `boot_media` | A CD or DVD drive holds a bootable disc (`bootmgr`, `efi\boot`, `boot\etfsboot.com`, or `isolinux` at its root), such as a Windows setup ISO left in a virtual machine: Windows then refuses the TPM protector. Removing the disc is enough; no restart is needed | |
+| `pending_restart` | | Windows Update or servicing waits for a restart |
+
+`info` means a fact could not be determined; it does not block. `state` is `protected` when BitLocker already protects
+the drive, `in_progress` while it is being encrypted or decrypted (or paused), `pending_restart` when BitLocker was
+turned on with the hardware test and waits for the restart, otherwise `blocked` when any check failed and `ready` when
+none did. `policy_method` (`EncryptionMethodWithXtsOs`) and `policy_used_space_only` (`OSEncryptionType`) are present
+when group policy decides them. The facts are read without changing anything. The TPM state needs administrator rights,
+so a foreground agent run by a normal user reports the TPM as unreadable. When the checks cannot run at all the section
+is sent without `readiness`.
+
+While a volume is `encryption_in_progress` or `decryption_in_progress` the agent sends the `encryption` section every
+two minutes (also after a restart, once the first inventory shows it), so the console shows the progress.
+
+`recovery_keys` lists every recovery-password protector by its key ID (uppercase, no braces: the "Key ID" Windows shows
+on the recovery screen). The `password` is included only when the policy's `agent.escrow_recovery_keys` is true
+(the default); with it false, `escrow` is false, keys are listed by ID only, and the agent does not read the
+passwords at all. `supported: false` with a `reason`
+means BitLocker could not be read (an edition without it, or the query failed); the server then leaves what it holds
+untouched. The agent reads the passwords at collection time and keeps no copy: they are not logged, not written to
+its state, and inventory frames are never stored in the outbox. The server seals each password with its master key,
+keeps keys after their protector is removed from the volume and after the device record is deleted, and returns a
+password only through an audited request (see `docs/api/rmm.md`).
+
+**`job_update`**
+
+```json
+{ "type": "job_update", "job_id": 991, "status": "running | success | failed | timeout | canceled",
+  "output": "text appended since the last update (at most 64 KiB per frame)",
+  "exit_code": 0, "error": null, "result": { }, "final": true }
+```
+
+- Send `running` when the job starts, further `running` frames to stream output (at most one per second), and
+  one frame with `final: true`. `exit_code`, `error`, and `result` are only meaningful on the final frame.
+- Total output is capped at 1 MiB per job; after that the agent appends `\n[output truncated]` once.
+- If the connection drops, the agent buffers final frames on disk and replays them after reconnecting.
+
+**`event`** (things the agent noticed on its own)
+
+```json
+{ "type": "event", "kind": "threat_detected | condition | isolation_changed | user_logon | agent_updated | agent_update | reboot_initiated | server_address",
+  "severity": "info | success | warning | error", "message": "human-readable", "data": { } }
+```
+
+Required `data` by kind:
+
+- `condition` (agent-evaluated conditions, section 4.3): `{ "condition_id": "...", "state": "triggered" | "reset", "value": "..." }`
+- `isolation_changed`: `{ "isolated": true | false, "source": "server" | "policy" | "startup" | "rollback", "reason": "..." }`.
+  `source: "policy"` means the agent isolated itself under the `on_threat.lockdown` rule; the server then records
+  `isolation_desired = true`. `rollback` means lockdown was attempted and undone (`isolated: false`, severity `error`).
+- `threat_detected`: `{ "threat_key": "...", "name": "...", "severity": "..." }`
+- `server_address` (section 2.5): `{ "state": "moved" | "waiting" | "failed" | "reverted", "from": "<url>", "to": "<url>", "error": "..." }`
+  (`error` only with `failed` and `reverted`).
+
+Heartbeats also carry `"policy_version": <int>` (the version the agent has applied).
+
+**`bitlocker_escrow`** (during a `bitlocker_enable` job, section 3.2)
+
+```json
+{ "type": "bitlocker_escrow", "job_id": 991, "mount_point": "C:", "protector_id": "1B2C3D4E-0000-4A5B-8C9D-0123456789AB",
+  "password": "111111-222222-333333-444444-555555-666666-777777-888888" }
+```
+
+The recovery password the job just added. It travels only over the live connection: it is never stored in the outbox,
+never logged, and never part of the job's output or result. The agent sends it again every 20 seconds until the
+server answers, for up to two minutes. The server accepts it only for a `bitlocker_enable` job of this device that is
+`sent` or `running`, for the job's drive, and with a well-formed key ID and password. Repeating it stores nothing new.
+
+**`jit_up`** `{ "type": "jit_up", "payload": { ... } }`: a frame from the JIT admin module's broker, relayed
+unchanged (section 14.3). Only while the device is approved; never stored in the outbox.
+
+**`pong`** `{ "type": "pong" }` in reply to `ping`.
+
+### 2.2 Server to agent
+
+**`welcome`** (reply to `hello`)
+
+```json
+{ "type": "welcome", "server_time": "...", "device_id": 42, "approval": "approved | pending",
+  "policy_version": 7, "isolation_desired": false, "isolation_reason": null }
+```
+
+While `approval` is `pending` the agent only sends heartbeats and `system` inventory, and runs no jobs. An approval
+change reaches the agent as a new `welcome`: the server closes the session and the agent reconnects.
+
+`isolation_desired` is acted on only while the device is approved. Absent, `null`, or not a boolean, it changes
+nothing (the rest of the `welcome` still applies); a server or proxy that drops the field must never release an
+isolated device. `false` releases an isolation the server ordered, or one the agent started itself under
+`on_threat.lockdown` (section 4.2) once the server has confirmed it by sending `isolation_desired: true`. An
+isolation the agent started itself that the server has not confirmed yet is released only by a `state` message
+with `isolation_desired: false` that arrives after the agent's next heartbeat on the same connection; a `welcome`
+never releases it. A server that repeats the release in answer to that heartbeat frees the device within about one
+heartbeat interval. Sending `isolation_desired: true` while the device is isolated confirms the isolation, and a later
+release then acts at once.
+
+**`policy`** (sent after `welcome` when the agent's `policy_version` differs, and whenever the effective policy changes)
+
+```json
+{ "type": "policy", "version": 8, "config": { ...section 4... } }
+```
+
+The agent persists the policy to disk, applies it, and reports the new version in its next `hello`/`heartbeat`
+(`"policy_version": 8` may be added to heartbeats).
+
+**`state`** (desired state changes outside policy)
+
+```json
+{ "type": "state", "isolation_desired": true, "isolation_reason": "Threat detected: Trojan:Win32/..." }
+```
+
+**`job`**
+
+```json
+{ "type": "job", "job_id": 991, "kind": "script", "name": "Clear temp files",
+  "run_as": "system | user", "timeout_seconds": 900, "payload": { } }
+```
+
+**`cancel`** `{ "type": "cancel", "job_id": 991 }` kills the job's process tree; the agent answers with a final `job_update` (`status: "canceled"`).
+
+**`jit_down`** `{ "type": "jit_down", "payload": { ... } }`: a frame for the JIT admin module's broker, relayed
+unchanged (section 14.3). Sent only to an agent that announced `jit`; an agent that is not approved ignores it.
+
+**`bitlocker_escrow_ack`** (reply to `bitlocker_escrow`)
+
+```json
+{ "type": "bitlocker_escrow_ack", "job_id": 991, "protector_id": "1B2C3D4E-0000-4A5B-8C9D-0123456789AB", "stored": true, "error": null }
+```
+
+`stored: true` only after the server sealed the password with its master key, committed it, read it back, and opened
+it again. Otherwise `stored: false` with an `error` that never repeats the password. An answer for a job or key the
+agent is not waiting for is ignored.
+
+**`ping`** `{ "type": "ping" }`
+
+**`server_address`** `{ "type": "server_address", "url": "https://rmm.example.com" }`: the server's address is now
+this https URL; the agent checks it and moves there (section 2.5).
+
+**`update`**
+
+```json
+{ "type": "update", "version": "0.2.0",
+  "url": "/agent/v1/download/agent?os=windows&arch=x86_64&version=0.2.0", "sha256": "...", "signed": true,
+  "tray_url": "/agent/v1/download/tray?os=windows&arch=x86_64&version=0.2.0", "tray_sha256": "...", "tray_signed": true,
+  "allow_downgrade": false }
+```
+
+The server sends it whenever it decides the device should run a different version (section 2.3). `tray_url` and
+`tray_sha256` are present when the server has the tray helper of the same version. `signed` and `tray_signed` are
+present (true) when that build carries a signature (section 10). `allow_downgrade` is true only when the server
+means to move the device to an older version. The agent downloads, verifies the hashes and the signatures, waits
+until no job is running, swaps its binaries, and restarts its service.
+
+### 2.3 Self-update
+
+The server decides when: on every connect, about every five minutes while the agent stays connected, and when a
+release, rollout, or policy changes, it works out the version the device should run (a technician's "update now",
+a version pinned by policy, or the newest release whose rollout includes the device, inside the policy's update
+window) and sends `update` if that differs from the version in `hello`. The same message may arrive again while an
+update is in progress; the agent handles one at a time and ignores the rest. The policy's `agent_update` section is
+acted on by the server and is not part of the policy sent to agents.
+
+The agent decides whether it is safe, in this order:
+
+1. The message must name a valid version and SHA-256. The running version is ignored. A version older than the
+   running one is refused unless `allow_downgrade` is true, so a replayed old message cannot put an old build back.
+   Versions are ordered as semantic versions, by agent and server alike: build metadata (`+...`) is ignored, a
+   prerelease sorts before its release, and prerelease parts are compared dot by dot, numbers by value and before
+   text, text as text. So `rc10` sorts before `rc9`: name prereleases with a dot (`rc.9`, `rc.10`).
+2. Only an installed service updates itself. A foreground `run` ignores the message; safe mode refuses it.
+3. The agent build is downloaded to `<agent>.new` and its SHA-256 checked against the message. A failed download
+   is tried again after 30 seconds, 2 minutes, and 5 minutes. Then the tray helper of the same version is downloaded
+   to `<tray>.new` and checked against `tray_sha256`; if that fails, the update fails and nothing is replaced. (With
+   a server that sends no `tray_url`, the agent asks the tray download endpoint and trusts its `X-Kajigger-SHA256`
+   header, as before; that path is best effort.) Each file that passed its hash check and is marked as signed
+   (`signed`, `tray_signed`, or the `X-Kajigger-Signed` header) then has its signature checked against the agent's
+   publisher list (section 10). Last, the build's own file version (major.minor.patch, from its version resource)
+   must be the version the message names; prerelease and build metadata are not compared, and a build without a
+   file version is accepted only with `allow_downgrade`. A file that is refused is deleted and not downloaded again;
+   the update fails (reason, for example, `the downloaded agent was refused: the build is version 0.1.18, not the
+   0.1.19 the update named`). A tray helper fetched without being named in the message is checked the same way, but
+   one that fails there only stays out of the update.
+4. The agent waits until no job is running (a script, a patch installation) and until 90 seconds have passed
+   since the server first welcomed this process, for up to an hour; while it waits it sends one `agent_update`
+   event with `state: "deferred"`. The 90 seconds keep a second update away from the restart helper of the update
+   that started this process (step 6): that helper takes a stopping service for a new version that did not stay
+   up. The server holds its offers back for two minutes after an update for the same reason, which also covers
+   agents older than 0.1.18. When idle it records the pending update in `state.json`
+   (first, so that a restart or power cut at any later point is reported by the next start), sends
+   `state: "started"`, waits three seconds, and checks again. The server holds new jobs back for five minutes after
+   `started`.
+5. It renames the running binary to `<agent>.old` and the new one into place, does the same for the tray helper
+   after ending the running helpers, and exits. A helper process (`itkj-agent restart-service`) starts the service
+   again.
+6. If the new version is not running one minute after the start, has stopped ten seconds later, or has not been
+   welcomed by the server within five minutes, the helper puts `<agent>.old` back, starts the service, and leaves
+   `update-result.json` in the data directory. An agent writes its version to `update-confirmed` in the data
+   directory when it receives `welcome`; that file is what the helper waits for, so a build that runs but can no
+   longer reach or satisfy the server does not stay. (The helper does not wait when the target is older than
+   0.1.10, which never writes the file.) The previous binaries are removed ten minutes after a start, and only
+   once the server has welcomed the agent.
+7. The helper is one process, and a restart of the machine or a power cut ends it. So once the builds are
+   downloaded and verified, before it waits for running jobs (step 4), the agent writes `update-recovery.json` in
+   the data directory (the target version, the SHA-256 of the new agent binary, and the SHA-256 of the one that is
+   running) and registers a scheduled task, "ITKJ Endpoint Agent update recovery": at system start, as SYSTEM,
+   also on battery power, it runs `<agent>.old recover-update`. The task starts it through `cmd.exe`, because the
+   Task Scheduler does not start a file whose name does not end in `.exe`. The record, the task's definition file,
+   and the registry hive that holds the task are flushed to disk at once; without that, a power cut in the next
+   seconds finds no task. That helper looks at what is on disk:
+   - The installed agent binary is the new one and nobody removed the record: it does what the lost helper was
+     doing (step 6), with ten minutes instead of five for the server's welcome, because a network can take longer
+     to come up after a start. The reason it reports ends with "(checked after the device restarted during the
+     update)".
+   - The agent binary is missing and `<agent>.old` is there (power was lost between the two renames): it renames
+     the previous binary back and starts the service. The agent reports the interrupted update as `failed`.
+   - The installed agent binary is neither the new one nor the previous one, and `<agent>.old` is the previous
+     one (the new file was damaged when the machine went down): it restores the previous binaries without
+     starting the damaged one, reported as `rolled_back`.
+   - Anything else (the swap never happened, the update was already confirmed, or no record): nothing to do.
+
+   Then it removes the task and the record. They are also removed by the restart helper when it is done, by an
+   agent when the server welcomes it, when the update fails before the swap, and by `uninstall`. If the task
+   cannot be registered the update goes on without it and the agent logs a warning.
+
+Reporting, all as `event` frames (durable: they are delivered after a reconnect):
+
+| kind | `data` | When |
+|---|---|---|
+| `agent_update` | `{ version, state: "deferred", reason, from }` | Waiting for running jobs. |
+| `agent_update` | `{ version, state: "started", from }` | About to replace the binaries. |
+| `agent_update` | `{ version, state: "failed", reason, from }` | The download, verification, or swap failed; or at the next start, the device is still on the old version and nothing says why (a reboot or a stopped service in the middle). Downloads that were not put in place are removed. |
+| `agent_update` | `{ version, state: "rolled_back", reason, from }` | At the next start: the helper restored the previous version. |
+| `agent_updated` | `{ from, to }` | The first start of a different version. |
+
+About a minute after it has an approved connection, an agent whose tray helper is not known to be its own version
+asks `GET /agent/v1/download/tray?...&version=<its version>`, compares the `X-Kajigger-SHA256` header with the
+installed file, and replaces the helper when they differ. This covers the update from 0.1.9 or older (those agents
+ask for "the newest tray build", which is not always the version they are moving to) and a tray swap that failed.
+
+The server treats the version in `hello` as success, and an `agent_updated` event only when it names the version
+the connection said hello with (the event is durable, so one from a version that was rolled back can arrive late).
+It counts a `started` update as failed when the device has not reported the new version 20 minutes later (whether
+it is offline or back online on its old version without having said why), and an offer that was repeated 36 times
+without the device ever starting on it as failed too.
+
+Known limits of the update flow:
+
+- Pausing or halting a rollout stops new offers only. An agent that already has the offer still installs it, up to
+  an hour later when it is waiting for running jobs. Offers to a stage `all` rollout go out a quarter of a second
+  apart, so a large fleet can be fully offered before the first failure is known.
+- Failures with a local cause (jobs that never finish, a download that keeps failing) count toward a rollout's
+  `max_failures` like a build that was rolled back.
+- A device that goes offline right after an offer and never returns is not counted as a failure.
+- The recovery task for a restart of the machine (step 7) is only registered by agents from 0.1.18 on, and only
+  where the Task Scheduler accepts it. Without it, a restart while the helper is waiting leaves the new binary in
+  place whether it works or not. With it, a build that cannot run still keeps the device offline until the next
+  system start has put the previous one back (plus up to ten minutes when the build runs but cannot connect). A tray helper whose own swap was cut between its two renames is put back only
+  together with a rollback of the agent; otherwise the agent downloads it again about a minute after it connects.
+- "Update now" to an older version does not hold while a rollout offers a newer one: the device is offered the
+  newer version again two minutes later. Pin the version in a policy or a device override to keep it.
+- Any technician who can write may use "update now" (also to an older build) and set `pin_version`; only
+  administrators publish builds and manage rollouts.
+- The download endpoint needs no credential, and with `version` it serves any published build.
+- New installs get the most recently uploaded build, which is not always the highest version.
+
+Limits to know about: the hash in the `update` message is only as trustworthy as the server and the connection to
+it, and the downgrade guard does not stop someone who can forge messages (they can set `allow_downgrade`). Signature
+verification (section 10) narrows the first: a build marked as signed must come from a publisher the agent was told
+to accept. The file version check stops an older build from being passed off under a newer version number, so what
+remains of the second is a forged message that sets `allow_downgrade` and names the older version openly.
+
+### 2.4 Software icons
+
+Agents with the `software_icons` capability draw each registry program's own icon: the one its uninstall key names
+in `DisplayIcon` (`"C:\Program Files\App\app.exe",0`; a negative index is a resource ID), at 32 x 32 pixels, as an
+RGBA PNG. An MSI-installed program (`WindowsInstaller` = 1) usually leaves `DisplayIcon` empty; the agent then reads
+`ProductIcon` from the product's Windows Installer registration (`HKLM\SOFTWARE\Classes\Installer\Products\<packed
+product code>`, or the user's `Software\Microsoft\Installer\Products` for a per-user install). The `software`
+inventory gives each item the PNG's SHA-256 as `icon`. Equal icons produce equal bytes, so each icon is stored once
+per server however many devices have it.
+
+The agent treats these values as untrusted (per-user keys are writable by their user, and the agent runs as
+SYSTEM). It opens only `.exe`, `.dll`, and `.ico` files on a fixed local drive (`X:\...`; no network, removable, or
+`\\?\` paths, no device names such as `COM1.exe`, and no link or junction anywhere in the path), plus, for `ProductIcon`
+only, files without an extension directly inside
+`%SystemRoot%\Installer\{product}\` (where Windows Installer keeps them; only administrators can write there). It
+reads them as resources only (no code from them runs), skips `.ico` and extensionless files over 1 MiB, and draws at most
+500 files per scan within about 20 seconds. A path with a folder or file name that ends in a dot or a space is skipped
+(Windows would open a different name than the one checked), and so is a file someone else holds open in a way that
+would make the agent wait: one user cannot stall the inventory. Unchanged files are not drawn again. Chocolatey items have no `icon`.
+
+After storing a `software` inventory, the server asks for the icons it does not have yet, at most 200 per message
+(the next inventory asks for the rest):
+
+```json
+{ "type": "software_icons_wanted", "hashes": ["3f0a...", "9bc1..."] }
+```
+
+The agent answers with the icons from its last scan, up to 50 per frame, leaving out any it no longer has:
+
+```json
+{ "type": "software_icons", "items": [{ "hash": "3f0a...", "png": "<base64>" }] }
+```
+
+The server takes only icons it asked this connection for, whose SHA-256 matches `hash`, that are at most 16 KiB and
+decode as a PNG of at most 64 x 64 pixels, and stores them re-encoded. Icons no device lists any more are deleted
+by the daily prune. Neither message is sent while approval is pending.
+
+### 2.5 Moving to the server's https address
+
+When an administrator switches the server's address to https (Administration > HTTPS, `docs/https.md`), agents move
+to it on their own. While the server address is `https://...` and an agent with the `server_address` capability
+reports another `server_url` in `hello`, the server sends:
+
+```json
+{ "type": "server_address", "url": "https://rmm.example.com" }
+```
+
+It sends it after `welcome` (approved devices only), again about every 15 minutes while the agent stays connected and
+still uses another address, and to every connected agent at once when the address is switched. The agent:
+
+1. Ignores an address that is not `https://` (an agent never moves to plain http), that has a path (the server sends
+   only scheme, host and port), that equals the one it uses, or that arrives while an earlier move is not settled yet
+   (step 4).
+2. Waits while the device is isolated (section 4.1): lockdown lets it reach only the address it uses. It reports
+   `state: "waiting"` (at most once a day), and the server's next offer after the isolation ends moves it. The server
+   refuses HTTPS only while an isolated device still uses another address.
+3. Checks the address: `GET {url}/agent/v1/whoami` with its device key must answer `200` with this device's
+   `device_id`, over a TLS connection that this machine trusts, without a redirect, within 30 seconds. The check
+   sends the device key there, so the agent checks no more than three different addresses a day (the server only
+   ever offers its own). When the check fails, the agent stays where it is, reports a `server_address` event with
+   `state: "failed"` (at most once a day per address), and does not check that address again for an hour.
+4. Saves the new address in `agent.json`, keeps the old one as `previous_server_url`, reports `state: "moved"`
+   (delivered after reconnecting), closes the session, and connects to the new address. The move is settled when a
+   session there is welcomed; `previous_server_url` is then removed.
+5. Goes back to the old address when sessions at the new one keep ending without a welcome (at least three, over at
+   least ten minutes, so a server restart right after the move does not count), or at once when the server there
+   answers `unknown_device` (the device key is kept). It reports `state: "reverted"` and leaves the
+   new address alone for a day. `previous_server_url` survives a restart, so a reboot in the middle changes nothing.
+
+Agents older than 0.1.26 do not report `server_url` and stay on the address they were installed with. Plain http
+keeps serving them until the administrator turns on HTTPS only, which refuses `/agent/` over plain http with `403`
+and `{ "code": "https_only" }`.
+
+A plain http session is as trustworthy as the network path: someone who can change its frames can also send
+`server_address`. Step 3 needs a certificate this machine trusts, but a name the attacker controls has one. Plain http
+is for test setups (`install --allow-http`, section 8).
+
+## 3. Job kinds
+
+| kind | payload | notes |
+|---|---|---|
+| `script` | `{ language: "powershell"\|"cmd"\|"python"\|"bash", content, variables: {NAME: "value"} }` | Written to a temp file, run with the variables as environment variables, deleted afterward. PowerShell runs with `-NoProfile -NonInteractive -ExecutionPolicy Bypass`. Exit code 0 = success. |
+| `software_install` | `{ package, version?, params? }` | Chocolatey. The agent installs Chocolatey first if it is missing. Followed by `software` inventory. |
+| `software_uninstall` | `{ package }` | Chocolatey. Followed by `software` inventory. |
+| `software_upgrade` | `{ packages: ["id"], all: false }` | `choco upgrade`. Followed by `software` and `patches` inventory. |
+| `patch_scan` | `{ }` | Scan Windows Update and `choco outdated`, then send `patches` inventory. |
+| `patch_install` | `{ update_ids: ["..."], reboot: { mode: "none"\|"if_required"\|"force", delay_minutes: 15, message } }` | Windows Update Agent download + install. Final `result`: `{ updates: [{update_id, result: "installed"\|"failed"\|"not_found", hresult, reboot_required}] }`. Followed by `patches` inventory. |
+| `av_scan` | `{ scan_type: "quick"\|"full"\|"custom", path? }` | `Start-MpScan`. A `custom` `path` must be an absolute path on a drive of the device (`C:\Users`); network, device, and relative paths are refused. Followed by `antivirus` and `threats` inventory. |
+| `av_update` | `{ }` | `Update-MpSignature`. Followed by `antivirus` inventory. |
+| `av_threat_action` | `{ threat_key, action: "remove"\|"quarantine"\|"allow" }` | Sets the threat's default action (`Add-MpPreference -ThreatIDDefaultAction...`), prints `Applied: the default action for threat <id> is now <action>.` as soon as it took effect, then (`remove`, `quarantine`) runs `Remove-MpThreat`. A job stopped during `Remove-MpThreat` keeps that line: the default action stays set. |
+| `av_enable` | `{ features: ["realtime_protection", ...], all: false }` | Turns Microsoft Defender protections back on (section 3.1). Followed by `antivirus` inventory. |
+| `inventory` | `{ sections: ["system", ...] }` | Empty list = all sections. |
+| `reboot` | `{ delay_seconds: 60, message, force: true }` | `shutdown /r`. |
+| `shutdown` | `{ delay_seconds: 60, message, force: true }` | |
+| `process_kill` | `{ pid }` | |
+| `list_processes` | `{ }` | Final `result`: `{ processes: [{pid, name, user, cpu_percent, mem_bytes}] }`. |
+| `uninstall_agent` | `{ }` | Removes the service, tray, and data, after sending the final update. |
+| `bitlocker_enable` | `{ mount_point: "C:", encryption_method: "XtsAes128"\|"XtsAes256"\|"Aes128"\|"Aes256", used_space_only: true, hardware_test: false }` | Turns BitLocker on for the Windows drive, recovery key first (section 3.2). Final `result`: `{ mount_point, protector_id, status, protection, percent, method, used_space_only, restart_required }`. Followed by `encryption` inventory. |
+
+`run_as: "user"` runs the process in the active console session with the signed-in user's token
+(`WTSQueryUserToken` + `CreateProcessAsUser`). If nobody is signed in the job fails with `error: "no user is signed in"`.
+
+A job that runs past its `timeout_seconds` fails with `error: "the job timed out and its processes were stopped;
+anything it had done by then may have taken effect, so check the device"`: stopping a job undoes nothing it already
+did.
+
+Unknown kinds fail immediately with `error: "unsupported job kind"`. A payload that cannot be read fails with
+`error: "invalid payload: <what>"`, which names a missing field or says that a value has the wrong type or is not one
+of the allowed choices, without repeating the value. `null` in place of a list or map (`variables`, `packages`,
+`features`, `sections`) counts as empty, so `{ "packages": null, "all": true }` upgrades everything.
+
+**Script variables.** At most 200, each value at most 32 KiB, and the script at most 2 MiB. A name is letters,
+digits, and `_`, does not start with a digit, and has at most 128 characters. Names that decide what an interpreter or
+Windows loads, or that the agent uses itself, are refused whatever their case (`variable name <name> is reserved`):
+`PATH`, `PATHEXT`, `ComSpec`, `SystemRoot`, `windir`, `SystemDrive`, `ProgramData`, `ProgramFiles`, `ProgramW6432`,
+`CommonProgramFiles`, `CommonProgramW6432`, `ALLUSERSPROFILE`, `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`, `TEMP`,
+`TMP`, `PSModulePath`, `PSExecutionPolicyPreference`, `__PSLockdownPolicy`, `NoDefaultCurrentDirectoryInExePath`,
+`PYTHONPATH`, `PYTHONSTARTUP`, `PYTHONHOME`, `PYTHONINSPECT`, `PYTHONUSERBASE`, `PYTHONNOUSERSITE`, `PYTHONSAFEPATH`,
+`PYTHONEXECUTABLE`, `PYTHONPLATLIBDIR`, `PYTHONWARNINGS`, `PYTHONBREAKPOINT`, `PERL5LIB`, `PERL5OPT`, `PERLLIB`,
+`RUBYLIB`, `RUBYOPT`, `NODE_OPTIONS`, `NODE_PATH`, `JAVA_TOOL_OPTIONS`, `_JAVA_OPTIONS`, `JDK_JAVA_OPTIONS`,
+`BASH_ENV`, `ENV`, `SHELLOPTS`, `BASHOPTS`, `PS4`, and every name starting with `KJ_`, `ITKJ_`, `KAJIGGER_`, `COR_`,
+`CORECLR_`, `COMPLUS_`, `DOTNET_`, `LD_`, `DYLD_`, or `BASH_FUNC_`. A script that needs one of them (for example
+`DOTNET_CLI_TELEMETRY_OPTOUT`) sets it itself.
+
+**Programs the agent finds on the device.** PowerShell and cmd are Windows' own. Python comes from `PATH`, or else from
+the list of the Python launcher (`py -0p`; the launcher itself never starts the script), and bash is Git for
+Windows' `bash.exe` under Program Files or one in `PATH`. Only `PATH` folders on a fixed local drive are searched
+(`C:\Tools`, also written `C:/Tools`); network folders (`\\server\share`, or a letter mapped to one) are skipped
+without being opened, so SYSTEM never signs in to another computer to look for a program. Chocolatey is `choco.exe`
+in `%ChocolateyInstall%` or `%ProgramData%\chocolatey`. Each is used only when nobody but SYSTEM, Administrators, and
+TrustedInstaller can change it, add files beside it, or rename a folder above it, it sits on a fixed drive, and no
+folder on the way is a link or junction. A program, or a folder on the way, owned by a member of the local
+Administrators group (directly or through a domain group) counts as owned by an administrator; this is how
+Windows records what an administrator installs when it makes the installing account the owner. When that
+membership cannot be checked (a domain account with no domain controller in reach), the program is refused. Any user may create folders under `%ProgramData%` and in many folders that installers add to `PATH`, so a
+program that fails this is never run: the next candidate is tried, and when none is left the job fails with
+`<path> is not used: <reason>` (for example `... can be changed by Users (S-1-5-32-545), who is not an
+administrator`). A `choco.exe` that fails it also leaves the `software` inventory without Chocolatey packages, and
+the agent does not install Chocolatey into an existing Chocolatey folder that fails it
+(`Chocolatey will not be installed into <folder>: <reason>`). The agent's own PowerShell scripts (inventory,
+Defender, firewall, BitLocker) load modules only from `%ProgramFiles%\WindowsPowerShell\Modules` and Windows' own
+module folder, and find Windows' programs before anything else in `PATH`; technician scripts run with the machine's
+settings. A program that another program holds open in a way that would make starting it wait (any user can do this
+to a file they may read, `powershell.exe` included) is waited for at most 10 seconds; then the job fails with
+`<path> was not started: <reason>`, for example `... another program holds an opportunistic lock on it and does not
+let go`.
+
+### 3.1 `av_enable`: turning Defender protections back on
+
+`features` lists protections to turn on (only its first 32 entries are read); `all: true` means every protection
+below that is off on the device (with or
+without `features`). The agent:
+
+| feature | `Set-MpPreference` | counts as on when |
+|---|---|---|
+| `realtime_protection` | `-DisableRealtimeMonitoring $false` | `Get-MpComputerStatus` `RealTimeProtectionEnabled` |
+| `behavior_monitoring` | `-DisableBehaviorMonitoring $false` | `BehaviorMonitorEnabled` |
+| `ioav_protection` | `-DisableIOAVProtection $false` (downloaded files and attachments) | `IoavProtectionEnabled` |
+| `cloud_protection` | `-MAPSReporting Advanced` | `Get-MpPreference` `MAPSReporting` is not 0 |
+| `pua_protection` | `-PUAProtection Enabled` | `PUAProtection` is 1 (audit counts as off) |
+| `network_protection` | `-EnableNetworkProtection Enabled`; on Windows Server first `-AllowNetworkProtectionOnWinServer $true`, without which Windows Server ignores the setting | `EnableNetworkProtection` is 1 (audit counts as off) |
+
+1. Reads Defender's state and the machine policies for each protection (the registry values below). When Defender is
+   not the active antivirus it changes nothing and reports why: not installed, not answering, in passive mode or EDR
+   in block mode (`AMRunningMode`; another product is primary, and Defender's protections do not run in that mode
+   whatever their settings say), or turned off because another product is registered in Windows Security Center
+   (Windows turns Defender back on by itself when that product is removed).
+2. Skips protections that are already on and calls `Set-MpPreference` for the rest, one at a time, so one refusal
+   does not stop the others. A protection that a machine policy keeps off is still set locally, but nothing
+   promises that local value survives once the policy goes away (on a Windows 11 test device network protection kept
+   it, PUA protection came back in audit mode).
+3. Waits up to 20 seconds for Defender to report them on (not for those a machine policy keeps off), reads them
+   back, and judges each one. When step 2 does not finish within 180 seconds, the agent still reads the protections
+   back: each one it tried is `turned_on` or `still_off` with `cause: "error"` ("the step that turns protections on
+   did not finish"). A protection that
+   stayed off is explained by, in this order: a machine policy that keeps it off (Group Policy or MDM; a local change
+   does not override either), the `Set-MpPreference` error, tamper protection (Defender kept its own value), or
+   "unknown" with advice to restart and look for another security product.
+4. Adds a warning to a protection that is on when something will turn it off again: a machine policy that also sets
+   it off (it may be turned off at the next policy refresh), or this agent's own policy (section 4.2) when it manages
+   Defender and sets that protection off (`realtime_protection` / `behavior_monitoring` false, `cloud_protection`
+   `disabled`, `pua_protection` / `network_protection` other than `enabled`): the agent sets it back when it next
+   applies the policy, at the latest within a day.
+
+Machine policies the agent reads (a value that keeps the protection off is a lock):
+
+| source | key | values |
+|---|---|---|
+| Group Policy | `HKLM\SOFTWARE\Policies\Microsoft\Windows Defender` | `DisableAntiSpyware` = 1 (all of Defender, legacy), `PUAProtection` other than 1 |
+| Group Policy | `...\Windows Defender\Real-Time Protection` | `DisableRealtimeMonitoring`, `DisableOnAccessProtection` (real-time), `DisableBehaviorMonitoring`, `DisableIOAVProtection` = 1 |
+| Group Policy | `...\Windows Defender\Spynet` | `SpynetReporting` = 0 |
+| Group Policy | `...\Windows Defender\MpEngine` | `MpEnablePus` other than 1 |
+| Group Policy | `...\Windows Defender\Windows Defender Exploit Guard\Network Protection` | `EnableNetworkProtection` other than 1 |
+| MDM (Policy CSP) | `HKLM\SOFTWARE\Microsoft\PolicyManager\current\device\Defender` and `HKLM\SOFTWARE\Policies\Microsoft\Windows Defender\Policy Manager` | `AllowRealtimeMonitoring`, `AllowOnAccessProtection`, `AllowBehaviorMonitoring`, `AllowIOAVProtection`, `AllowCloudProtection` = 0; `PUAProtection`, `EnableNetworkProtection` other than 1 |
+
+Final `result`: `{ features: [{feature, result, cause?, reason?, warning?}], notes: [], running_mode }`, in the order of
+the table above. `result` is `turned_on`, `already_on`, `still_off`, or `not_supported`. `cause` (for `still_off` and
+`not_supported`) is one of `group_policy`, `mdm`, `passive_mode`, `other_antivirus`, `defender_off`,
+`not_installed`, `not_answering`, `error`, `tamper_protection`, `unknown`, `manual_only`, `no_setting`,
+`unknown_feature`. `reason` and `warning` are sentences for the technician; the job output has one line per protection
+too. The job succeeds when every protection it was asked for is on (or `all` found nothing off) and fails with
+`error: "<n> of <m> protections are still off"` otherwise. `features` may be empty when `all` found nothing to do.
+
+Not turned on by this job:
+
+- `tamper_protection` (reported as `not_supported`, `cause: "manual_only"`): Windows does not let scripts change it
+  ("You can't use PowerShell to configure tamper protection during normal operation", Microsoft Learn). It is turned on
+  in the Windows Security app on the device by a local administrator, in an Intune antivirus policy for devices
+  onboarded to Defender for Endpoint, or for the whole tenant in the Microsoft Defender portal. The server refuses a
+  request for it with that guidance.
+- `network_inspection` (`not_supported`, `cause: "no_setting"`): `Set-MpPreference` has no documented setting for it.
+- Controlled folder access and attack surface reduction rules: opt-in hardening that can block legitimate programs;
+  set them through the policy (section 4.2).
+
+The kind is refused in safe mode (section 5).
+
+### 3.2 Turning BitLocker on (`bitlocker_enable`)
+
+The order is what makes it safe: the recovery key is on the server before anything is encrypted.
+
+1. A job whose time limit (`timeout_seconds`) is under 180 seconds fails at once, because the key could not be
+   stored on the server in time; nothing is changed. Otherwise the agent runs the `readiness` checks again
+   (section 2.1, `encryption`). The job fails before any change when
+   `mount_point` is not the Windows drive, `state` is not `ready`, or group policy on the device requires a different
+   method or encryption type. A drive Windows already encrypted but never protected ("waiting for activation": fully
+   encrypted, protection off, no protectors; common on Windows 11) is `ready`; its method and encryption type stay as
+   they are, and Windows runs no hardware test for it, so `hardware_test` is ignored and step 4 protects it at once.
+   (A bootable CD or DVD in a drive also stops it: Windows refuses the TPM protector then; see the `boot_media` check.)
+2. It adds a recovery password protector (`Add-BitLockerKeyProtector -RecoveryPasswordProtector`). Nothing is encrypted
+   yet. Warnings are switched off, so the password Windows prints as a warning never reaches any output.
+3. It sends `bitlocker_escrow` and waits for `bitlocker_escrow_ack`. No answer within two minutes, `stored: false`,
+   or a canceled job removes the new protector again (`Remove-BitLockerKeyProtector`) and fails the job: the drive is
+   as it was. A job canceled or stopped at its time limit before that removal finished still has the key removed,
+   by the agent after the job ended; until that is done, another `bitlocker_enable` fails with `Another job is
+   turning BitLocker on right now; nothing was changed.`
+4. Only then: `Enable-BitLocker -TpmProtector` with the method, `-UsedSpaceOnly` when asked, and `-SkipHardwareTest`
+   unless `hardware_test` is true. With the hardware test, Windows checks at the next restart that the TPM unlocks the
+   drive and starts encrypting after it (`state: "pending_restart"` until then). On a drive Windows already encrypted,
+   `Enable-BitLocker` only adds the TPM protector and leaves protection off (the clear key stays), so the agent then
+   runs `Resume-BitLocker`, which switches the protectors on and removes the clear key; the job succeeds only when the
+   drive then reports protection on. If `Enable-BitLocker` or that last step fails while the drive is still as it was
+   (unprotected, not being encrypted), the protectors the job added are removed again; if the drive changed, nothing
+   is undone and the error says so (the key is stored either way).
+
+The job's output describes each step (key IDs, never passwords). The server queues it only for an approved, connected
+device whose agent announced `bitlocker_enable` and is not in safe mode, whose policy stores recovery keys
+(`agent.escrow_recovery_keys`), and which has no other `bitlocker_enable` job queued or running. Data drives are not
+covered yet.
+
+## 4. Policy config
+
+The server sends the *effective* policy (parent chain already merged). Every key is optional; the agent
+uses the defaults shown when a key is absent. `null` counts as absent (the default applies), and `null` items in a
+list are left out. A value of the wrong type (a number as a string, a fraction where a whole number belongs) makes
+the agent refuse the whole policy: it keeps the policy it had, logs why on the device (`itkj-agent status` shows it
+too, section 8), and its heartbeats go on
+reporting the old `policy_version`. Keys the agent does not know are ignored; `agent.trust_signing_certificate`
+(section 10) and `antivirus.on_threat.create_ticket` and `alert_severity` are for the server only.
+
+```json
+{
+  "agent": { "heartbeat_seconds": 60, "inventory_minutes": 60, "threat_poll_seconds": 60, "escrow_recovery_keys": true },
+  "tray": { "enabled": true, "help_request": true, "company_name": "Kajigger MSP", "support_phone": "", "support_email": "" },
+  "antivirus": { ...4.2... },
+  "lockdown": { ...4.1... },
+  "conditions": [ ...4.3, agent-evaluated types only... ],
+  "desktop_preview": { ...section 13, present only while previews are on... },
+  "jit": { ...section 14.1, present only while the JIT admin module is on... }
+}
+```
+
+Scheduled scripts, software deployment, and patch windows are scheduled by the server, which sends ordinary
+jobs when they are due. The agent does not need to understand those policy sections.
+
+### 4.1 Lockdown (network isolation)
+
+```json
+"lockdown": {
+  "allow": ["203.0.113.10", "10.0.0.0/8", "dc01.corp.local"],
+  "allow_dns": true, "allow_dhcp": true,
+  "message": "This computer has been isolated by IT because of a security issue. Contact support."
+}
+```
+
+When `isolation_desired` becomes true the agent:
+
+1. Saves the current Windows Firewall profile state (enabled flags and default actions) to `%ProgramData%\ITKJ\Endpoint Agent\lockdown-backup.json`.
+2. Resolves the server host and every FQDN in `allow` to IPs (and re-resolves every 5 minutes while isolated). Only
+   the first 1,000 entries of `allow` and the first 64 host names in it are used. Names are looked up side by side,
+   within 20 seconds per round, at most 32 addresses each; a name that does not resolve keeps its last known
+   addresses. A range broader than /8 (IPv4) or /7 (IPv6) is ignored, and so is a range that would bring the ranges
+   before it in the list to more than eight /8s or eight /7s in all, since too little would be left to block.
+3. Creates firewall rules in the group `ITKJ Lockdown`:
+   - **Allow** rules, inbound and outbound, for the server IPs and the `allow` list.
+   - **Block** rules for every address outside that allowed set. Windows Firewall evaluates block rules before allow
+     rules, so this is what stops rules that already exist on the machine (Remote Desktop, file sharing, per-application
+     outbound rules) from bypassing isolation; changing the default action alone does not. The agent computes the
+     complement of the allowed addresses as address ranges (IPv4 and IPv6) and blocks, for those ranges:
+     outbound TCP (all remote ports, except 53 when `allow_dns`), outbound UDP (all remote ports, except 53 when
+     `allow_dns` and 67 when `allow_dhcp`), inbound TCP, inbound UDP (all local ports, except 68 when `allow_dhcp`),
+     and ICMPv4, ICMPv6, GRE, ESP, and AH in both directions. `allow_dhcp` also exempts DHCPv6 (remote UDP 547 out,
+     local UDP 546 in). Other IP protocols are stopped by the default Block action only. When an allowed address is IPv6, link-local and multicast
+     ICMPv6 (neighbor discovery) stay allowed so the allowed address remains reachable.
+   - Loopback is never blocked. With `allow_dns`, outbound port 53 is open to every address, so a program on the
+     device could tunnel through isolation over DNS; where that matters, turn it off and put the DNS servers the
+     allowed host names need on the allow list.
+   - Rules are split at 500 addresses each, and the resolved allow list is capped at 500 addresses (the server's own
+     addresses are never dropped by the cap).
+4. Enables all three firewall profiles and sets default inbound **and** outbound action to Block. If Group Policy
+   or MDM keeps the firewall off, or makes it ignore local rules, for the profile of a network in use, the change is
+   rolled back and reported as an error (`lockdown was rolled back: a policy keeps the firewall off for the Domain
+   profile`); such a policy on profiles of networks not in use is only logged. While isolated the agent checks this
+   every 5 minutes and reports a problem once, as an `isolation_changed` event with severity `error`
+   (`Isolation does not hold on the networks in use now: ...`), and again only when the problem changes or after
+   isolation held in between. A round in which the agent could not tell which networks are in use reports nothing.
+5. Verifies it can still reach the server. If it cannot within 60 seconds, it rolls the change back and reports
+   `event` `isolation_changed` with severity `error`. The agent must never strand a machine it can no longer manage.
+6. Reports `isolation_actual: true` and an `isolation_changed` event; the tray shows `message`. When allow-list
+   entries were left out (too broad, not resolvable, past a limit, not an address or host name), the event says so,
+   for example `Device isolated: <reason>. 2 allow-list entries were ignored: "0.0.0.0/0" (broader than /8);
+   "nas01.corp.local" (does not resolve).`: up to three by name, the rest counted. That is the first place to look
+   when an address on the allow list cannot be reached during isolation.
+
+Releasing isolation removes the `ITKJ Lockdown` rule group and restores the saved profile state. When the saved
+state is missing or unreadable, Windows' defaults are restored instead (firewall on, inbound blocked, outbound
+allowed) and the release is reported with an error. When restoring the profiles fails, the lockdown rules stay and
+the device stays isolated, so the agent can still reach the server. A release that restored the firewall but could
+not record that on the device is reported as not isolated, with an error that says so; if the agent restarts before
+the record is corrected, it applies isolation again until the server's `welcome` or `state` releases it. An
+isolation attempt cut off by a restart is undone at the next start (`isolation_changed`, severity `error`: `An
+interrupted lockdown attempt was undone at startup`). A release cut off after the firewall was restored is finished
+at the next start (`isolation_changed`, severity `warning`, source `startup`, `isolated: false`: `An interrupted
+release of device isolation was finished at startup`); one cut off before that leaves the device isolated, and
+isolation is applied again.
+While isolated, the agent rebuilds the rules whenever the resolved address set changes (FQDN re-resolution, server address change).
+Lockdown state survives reboots: the agent re-applies it at startup before connecting, whatever the firewall shows,
+and reports `Device isolation re-applied at startup` (severity `warning`), followed by the ignored allow-list
+entries as in step 6.
+
+Someone with administrator rights on the device can remove the lockdown from the firewall. The agent puts it back
+rather than treating the device as released:
+
+- At a refresh (every 5 minutes): when neither lockdown rules nor a blocking profile are left, it applies the whole
+  lockdown again and reports `isolation_changed` with severity `error`, `isolated: true`, source `server`: `Isolation
+  does not hold on the networks in use now: the lockdown had been removed from the firewall (...); the agent applied
+  it again`. When only the rules are gone while a profile still blocks, it creates the rules again.
+- At startup: the `Device isolation re-applied at startup` event then begins with `The lockdown had been removed
+  from the firewall ...`.
+
+A release the server asks for is never undone this way.
+In `safe_mode` the agent never changes the firewall; it reports an `isolation_changed` event with severity
+`warning` and message `lockdown skipped: agent is in safe mode`.
+
+### 4.2 Antivirus (Microsoft Defender)
+
+```json
+"antivirus": {
+  "manage": true,
+  "realtime_protection": true, "behavior_monitoring": true, "cloud_protection": "advanced | basic | disabled",
+  "sample_submission": "safe | all | never | prompt", "pua_protection": "enabled | audit | disabled",
+  "network_protection": "enabled | audit | disabled", "controlled_folder_access": "enabled | audit | disabled",
+  "scan_archives": true, "scan_removable_drives": false, "scan_network_files": false, "scan_email": false,
+  "quick_scan": { "enabled": true, "time": "12:00" },
+  "full_scan": { "enabled": true, "day": "sunday", "time": "02:00" },
+  "signature_update_hours": 4, "cpu_load_percent": 50,
+  "exclusions": { "paths": [], "extensions": [], "processes": [] },
+  "threat_actions": { "low": "quarantine", "moderate": "quarantine", "high": "quarantine", "severe": "remove" },
+  "asr_rules": { "56a863a9-875e-4185-98a7-b882c64b5ce5": "block", "d4f940ab-401b-4efc-aadc-ad5f3c50688a": "audit" },
+  "asr_allow_own_programs": true,
+  "on_threat": { "lockdown": "never | severe | high | any" }
+}
+```
+
+`asr_rules` maps an attack surface reduction rule GUID (lowercase) to `block`, `audit`, `warn`, or `off`. The agent
+applies each listed rule with `Add-MpPreference -AttackSurfaceReductionRules_Ids <ids> -AttackSurfaceReductionRules_Actions <n>`
+(`off` = 0, `block` = 1, `audit` = 2, `warn` = 6), which sets those rules and leaves every other rule on the machine
+as it is. A rule that is not listed is not managed: the agent never changes it, including when it was listed in an
+earlier policy version. GUIDs must be validated as GUIDs before use; unknown GUIDs are passed through (Microsoft adds
+rules over time) and a rule Defender rejects is logged and skipped without failing the rest. The `antivirus` inventory
+reports what the machine has: `asr_rules: [{ "id": "<guid lowercase>", "action": "block" | "audit" | "warn" | "off" }]`
+from `Get-MpPreference` (`AttackSurfaceReductionRules_Ids` / `_Actions`; action 5 or anything unknown is omitted).
+
+`asr_allow_own_programs` (default `true` when absent) concerns one rule, `01443614-cd74-433a-b99e-2ecdc07bfc25`
+("Block executable files from running unless they meet a prevalence, age, or trusted list criterion"). Defender
+decides that rule by how often and how long Microsoft's cloud has seen a file, not by its signature, so it blocks every
+new agent build and ITKJ Remote module however they are signed. While `asr_rules` sets that rule to `block` or `warn`
+and this is true, the agent exempts its own folders from that rule only, with
+`Add-MpPreference -AttackSurfaceReductionRules_RuleSpecificExclusions_Id <rule> -AttackSurfaceReductionRules_RuleSpecificExclusions <folder>`:
+the agent's program folder (`%ProgramFiles%\ITKJ\Endpoint Agent\`), its temporary folder (`<data dir>\tmp\`, where
+builds and setup files are downloaded), ITKJ Remote's program folder (`%ProgramFiles%\ITKJ-Remote\`), and the folder the
+module's setup file unpacks itself into (`%LOCALAPPDATA%\itkj-remote\` of the service account, LocalSystem; a
+foreground run exempts no folder of its own account's profile). Only
+administrators and the system can write to them. The exemptions are added before the rules are applied, so switching
+the rule to block never stops the agent. When the rule is set to anything else, is not listed, or this is false, the
+agent removes those folders again (only those; exemptions made another way are never touched). The rule's other
+exemptions, and every other rule, stay as they are. After changing the rule's exemptions the agent renews the rule:
+it sets it briefly to `audit` (or `off`, for a rule in `audit`) and back to its mode, because Defender was seen to
+stop enforcing the rule, while still reporting it as `block`, after several of its exemptions were removed in a row.
+The `antivirus` inventory reports every per-rule exemption on the
+machine: `asr_exclusions: [{ "id": "<guid lowercase>", "paths": ["C:\\...\\"] }]` from
+`AttackSurfaceReductionRules_RuleSpecificExclusions_Id` / `_RuleSpecificExclusions` (Defender keeps one rule's
+folders as one `|`-joined string). A device whose rule is already on block before the agent is installed blocks the
+installer too; install it first, or turn the rule to audit until the policy has been applied once.
+
+When `manage` is true the agent applies these with `Set-MpPreference` whenever the policy changes and once a
+day to correct drift, then sends `antivirus` inventory. Exclusions are replaced, not merged. When `manage` is
+false the agent only reports status. In `safe_mode` it never calls `Set-MpPreference`.
+
+The agent polls Defender detections every `threat_poll_seconds`. A new active threat sends a `threat_detected`
+event immediately followed by `threats` inventory. If `on_threat.lockdown` matches the threat's severity
+(`severe` = severe only, `high` = high and severe, `any` = everything), the agent isolates itself at once without
+waiting for the server, and reports it; the server then records `isolation_desired = true`.
+
+### 4.3 Agent-evaluated conditions
+
+The server evaluates CPU, memory, disk, offline, reboot-pending, antivirus, and patch conditions itself from
+heartbeats and inventory. These types are evaluated by the agent because they need local polling:
+
+```json
+{ "id": "c1a2", "type": "service", "params": { "name": "Spooler", "state": "stopped", "duration_minutes": 2 } }
+{ "id": "d3b4", "type": "process", "params": { "name": "backup.exe", "state": "not_running" | "running", "duration_minutes": 5 } }
+{ "id": "e5c6", "type": "event_log", "params": { "log": "System", "source": "disk", "event_ids": [7, 11], "count": 3, "window_minutes": 60 } }
+```
+
+The agent checks these once a minute and sends an `event` with `kind: "condition"` when a condition becomes
+`triggered` and again when it `reset`s. It does not repeat events while the state is unchanged. It checks at most
+256 conditions; the rest of a longer list are not checked (logged on the device).
+
+### 4.4 Agent behaviors worth knowing
+
+- `threats` inventory is sent whenever the detection list or a threat's status changes, not only for new active threats.
+- `antivirus` inventory is retried and then withheld while Defender does not answer (during a platform update, for
+  example), so good data is not replaced by an empty status.
+- When the online Windows Update scan fails (an isolated or offline device), `patches` inventory reports Windows
+  Update's local results instead of an empty list.
+- `reboot_pending` comes from the Windows Update and Component Based Servicing markers; pending file rename operations
+  alone do not count.
+- With tamper protection on, Defender silently ignores some preference changes (the threat default actions in
+  particular). The agent reads settings back and logs the ones that did not apply.
+- Engaging lockdown takes about 12 seconds; an isolated agent rebuilds its rules at service start before it connects.
+
+## 5. Safe mode
+
+`itkj-agent run --safe` is for development on a machine you care about. In safe mode the agent refuses the
+job kinds `software_install`, `software_uninstall`, `software_upgrade`, `patch_install`, `av_threat_action`,
+`av_enable`, `reboot`, `shutdown`, `process_kill`, `uninstall_agent`, and `bitlocker_enable` with
+`status: "failed", error: "refused: agent is in safe mode"`, never changes Defender preferences, and never
+touches the firewall. Scripts still run, as the user who started the agent.
+
+## 6. HTTP endpoints
+
+| endpoint | auth | purpose |
+|---|---|---|
+| `POST /agent/v1/enroll` | enrollment token in body | section 1 |
+| `GET /agent/v1/ws` | device key | section 2 |
+| `GET /agent/v1/whoami` | device key | `{ "device_id": 42 }`: the device the key belongs to. Agents call it at a new server address before they move there (section 2.5). `401` as for the WebSocket. |
+| `POST /agent/v1/tickets` | device key | Help request from the tray. `multipart/form-data` with fields `subject`, `description`, `user_name`, `user_email` (optional), `phone` (optional) and an optional file part `screenshot` (PNG or JPEG, at most 10 MiB). Response: `{ "ticket_id": 7, "number": 1007 }`. The server keeps at most 300 bytes of `subject`, 20,000 of `description`, 200 of `user_name` and of `user_email`, and 60 of `phone`; text outside ASCII takes more than one byte a character, so it can end up shorter than the agent's limits (section 7). |
+| `GET /agent/v1/download/{component}?os=&arch=&version=` | none | A build file: `agent`, `tray`, `remote` (the ITKJ Remote installer for devices), `viewer` (ITKJ Remote Viewer for technicians), or one of the JIT admin module's programs `jit_broker`, `jit_ui`, `jit_credprov` (the last is a DLL, served as `itkj_jit_credprov.dll`), with `X-Kajigger-Version` and `X-Kajigger-SHA256` headers. Without `version`, the newest published build, skipping an agent build whose rollout has halted (what the install script uses); with it, exactly that version (what updates use) or `404`. `404` too when no build is published. |
+| `GET /agent/v1/install.ps1` | none | Bootstrap script: downloads the agent and runs `itkj-agent.exe install --server <url> --token <token>`. Takes `-Token`. |
+
+## 7. Tray helper and help requests
+
+`itkj-tray.exe` runs in each user session (started at logon from an `HKLM\...\Run` entry and by the service
+when a session appears). It never talks to the server. It exchanges files with the service:
+
+- The tray status, in `%ProgramData%\ITKJ\Endpoint Agent\public\` (written by the service, readable by users):
+  `{ "company_name", "support_phone", "support_email", "tray_enabled": true, "help_request": true, "isolated": false, "isolation_message": "", "device_name": "", "agent_version": "" }`.
+  The texts come from the policy; the service cleans and cuts them when it writes the status, and the tray again
+  when it reads it: company 100, phone 40, email 254, isolation message 1,000 (several lines), device 255, version 32
+  characters, and the Ghost Shell notice's technician 100 and ticket 200. The tray reads the status every 5 seconds
+  (at most 64 KiB). Without a status it shows its defaults; a status it cannot read changes nothing it already
+  shows, so a damaged or oversized file never withdraws the isolation, background-work, or preview notices.
+
+  The status is built so that no user of the device can freeze it for the others:
+
+  - The service writes each status as a new file, `status-<20-digit sequence>.json`. Users can only read it, and
+    nobody can lock it against the trays or the service. Sequence numbers only go up, across restarts too, and a
+    tray reads the highest one.
+  - The service removes older numbered files once nobody has them open; one that a user holds stays until they let
+    go. It keeps the `public` folder open so that nobody can keep the trays from listing it.
+  - `status.json` is still written, with the same content, for tray helpers from 0.1.19 and earlier. A current tray
+    reads it only when there is no numbered file (a service from 0.1.19 or earlier) or when it is newer than the
+    newest numbered file (an older service wrote it after a downgrade); if it cannot read it then, it reads the
+    numbered file.
+  - A tray never waits on a file that someone else holds: it passes it over and keeps what it shows, and does the
+    same when the folder cannot be listed. A newest file that cannot be read never sends a tray back to an older
+    one.
+- `%ProgramData%\ITKJ\Endpoint Agent\spool\tickets\<uuid>.json` (written by the tray; the folder is writable by users):
+  `{ "subject", "description", "user_name", "user_email", "phone", "screenshot": "<uuid>.png" | null }`, with the image beside it.
+  The service uploads the request (limit 10 MiB, it treats every field as untrusted), then writes
+  `<uuid>.result.json` `{ "ok": true, "number": 1007 }` or `{ "ok": false, "error": "..." }` and deletes the request
+  files (a file the user still has open is left, and removed by a later cleanup).
+  The tray shows the ticket number and deletes the result file. Requests wait in the spool while the agent is offline,
+  for at most 7 days (`the request waited too long and was not sent`). The service cleans each text and cuts it:
+  subject 200 characters (required), description 10,000, name 100 (`Unknown user` when empty), phone 40; an email
+  must be at most 254 bytes and look like an address, or the request fails. It sends at most 10 requests per hour for
+  each account (the owner of the request file), and the count survives a restart of the service or the device;
+  further ones get `{ "ok": false, "error": "too many help requests
+  were sent from this account in the last hour; please wait a while or contact support another way" }`. The name,
+  email, and phone are what the user typed; the agent does not check them against the account.
+
+Tray menu: **Request support...** (form with subject, description, name, email, phone, and an "Attach a
+screenshot" option that captures all monitors before the form opens), **About** (device name, agent version,
+company contact details). When `isolated` is true the tray shows the isolation message as a notification.
+
+The tray status also carries `"preview_notice": { "interval_minutes": 5 }` while the policy takes desktop previews and
+asks the tray to say so (section 13); it is absent otherwise. The same program, started as `itkj-tray.exe
+--desktop-preview`, takes one preview for the service and exits (section 13).
+
+## 8. Agent command line
+
+```
+itkj-agent install --server <url> --token <kje_...>   Install to %ProgramFiles%\ITKJ\Endpoint Agent, register the service, enroll, start.
+itkj-agent uninstall                                  Stop and remove the service, tray autostart, and data.
+itkj-agent service                                    Entry point used by the Windows service manager.
+itkj-agent run --server <url> --token <kje_...> [--data-dir <dir>] [--safe]
+                                                          Run in the foreground (development).
+itkj-agent status                                     Print connection and enrollment state.
+```
+
+`status` also prints `Refused policy:   version <n> at <time>: <reason>` for the last policy the agent refused
+(section 4), until a policy at least as new is applied. That is the device-side answer to "why does the heartbeat
+still report the old `policy_version`?".
+
+Three more commands are started only by the agent itself and are hidden from the help text: `restart-service`
+(after a self-update), `recover-update` (by a scheduled task, when the machine restarted during a self-update;
+section 2.3), and `migrate-legacy` (the move from the old names, below).
+
+Service name `ITKJEndpointAgent`, display name `ITKJ Endpoint Agent`, LocalSystem, automatic (delayed) start,
+recovery: restart after 1 minute.
+
+**Data folders.** Any user may create folders under `%ProgramData%`, and a folder made there in advance would give
+that user control of the agent's files. So `install` moves aside a `%ProgramData%\ITKJ` or
+`%ProgramData%\ITKJ\Endpoint Agent` that is a link or belongs to anyone but SYSTEM, Administrators, TrustedInstaller,
+or the installing account (to `<name>.untrusted-<random>`, with a warning, and does not use it). It then makes the
+Administrators group the owner of the data folders and of what it wrote in them, however the command ends.
+`%ProgramData%\ITKJ` is readable by users. At every start the service checks its folders (`%ProgramData%\ITKJ`, the
+data folder, `logs`, `tmp`, `outbox`, `public`, `spool`, `spool\tickets`) and everything directly in them except the
+help requests. A link or junction, or an entry that belongs to an account other than SYSTEM, Administrators,
+TrustedInstaller, or the owner of the program folder, stops the service with an error that names it and ends
+`Remove <data folder> and install the agent again`; the service manager then tries again every minute. An entry that
+belongs to a member of the Administrators group is accepted when its folder is closed to everyone else, and the
+service makes SYSTEM its owner. The service also stops when it cannot set the access rules of its private folders
+and other accounts can change them.
+
+`uninstall` finishes from a copy of the agent, `%ProgramFiles%\ITKJ\itkj-uninstall-<random>.exe`, which Windows
+deletes at the next restart. It also removes data folders an earlier `install` moved aside
+(`Endpoint Agent.untrusted-*`); a `%ProgramData%\ITKJ.untrusted-*` is left for an administrator to look at.
+
+The agent is listed under installed apps as **ITKJ Endpoint Agent** (registry key
+`HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\ITKJEndpointAgent`, with the version, the install
+location, and `itkj-agent.exe uninstall` as its uninstall command). The entry is written by `install` and refreshed
+each time the service starts, so it follows self-updates.
+
+### 8.1 Installations from before 0.1.6
+
+Until 0.1.6 the agent was installed as "IT-Kajigger Agent": service `KajiggerAgent`, programs `kajigger-agent.exe`
+and `kajigger-tray.exe` in `%ProgramFiles%\Kajigger`, data in `%ProgramData%\Kajigger`, firewall rule group
+`Kajigger Lockdown`. Nothing changes on the server side: the download endpoints and the `update` message are the
+same, so such an agent updates itself to 0.1.6 or later as usual. On its first start under the old service the new
+version moves the installation:
+
+1. The old service starts `itkj-agent migrate-legacy` as a separate process and waits to be stopped.
+2. That helper stops the old service and tray helpers, moves the data folder (the device keeps its id, key, policy,
+   and lockdown state), copies the programs to the new folder under their new names, registers the new service and
+   tray autostart, and starts the new service.
+3. Once the new service has stayed up, the old service, autostart entry, and folder are removed. If it does not come
+   up, the move is undone and the old service is started again.
+4. After three failed attempts the agent stops trying and keeps running under the old names.
+
+A `%ProgramData%\Kajigger` that is a link or belongs to anyone but SYSTEM, Administrators, TrustedInstaller, or the
+installing account was not made by an installation of the agent and is never carried over: `migrate-legacy` fails
+(the old service is started again), and `install` leaves it in place and says so.
+
+Firewall rules in the old group are replaced the next time the rule group is built and removed when isolation is
+released. `install` over an old installation replaces it (and enrolls again, as any install does); `uninstall`
+removes anything an old installation left behind.
+
+## 9. ITKJ Remote (remote control)
+
+ITKJ Remote is a separate program (a rebranded, host-only fork of RustDesk; see `docs/remote-access.md` and
+`remote/`) that the agent installs, configures, and arms. The agent never streams the screen itself. Agents that
+support it list `"remote"` in `capabilities`. The messages below (`remote`, `remote_state`) and the `remote` inventory
+section belong to sections 2.1 and 2.2.
+
+On a device the module is the program `%ProgramFiles%\ITKJ-Remote\ITKJ-Remote.exe` and the Windows service
+`ITKJ-Remote` (the installer rejects names with spaces, so the hyphenated name is what Windows shows). The agent
+drives it only through its command line, run as LocalSystem with the installed program: `--silent-install`,
+`--config`, `--option`, `--password` or `--password-stdin`, `--get-id`, `--uninstall`. It runs the program, and registers its service, only
+when nobody but SYSTEM, Administrators, and TrustedInstaller can change it, add files beside it, or rename a folder
+above it (the module's own installer leaves its folder that way; an owner who is a member of the Administrators
+group counts as an administrator, as in section 3). Otherwise arming, configuring, and removing fail
+with `ITKJ Remote's program is not used: <reason>`, which the `remote_state` answer and the inventory `error` carry.
+
+### 9.1 Policy
+
+```json
+"remote": {
+  "enabled": true,
+  "access": "prompt_if_signed_in",
+  "clipboard": true, "file_transfer": true, "audio": true,
+  "server": { "rendezvous": "rmm.example.com:21116", "relay": "rmm.example.com:21117", "key": "<base64>",
+              "api": "https://rmm.example.com/remote/v1/d/42.<credential>", "token_key": "<base64>" },
+  "package": { "version": "1.5.3-itkj.1", "sha256": "<hex>", "url": "/agent/v1/download/remote?os=windows&arch=x86_64",
+               "signed": true, "allow_downgrade": false }
+}
+```
+
+- `enabled` (default false): the module is installed and kept configured. The server sends `enabled: true` only
+  when remote access is set up for the instance, the policy enables it, and a package is published for the device's
+  platform. `server` is always filled in by the server; `package` is left out when there is none.
+- When `enabled` is false the agent disarms the module, and removes it if the agent itself installed it. A copy
+  that was already on the device is disarmed and left alone.
+- `access` (default `prompt_if_signed_in`): `unattended` (a technician connects without anyone at the device),
+  `prompt` (the signed-in user must accept; with nobody signed in the request fails), or `prompt_if_signed_in`
+  (prompt when someone is signed in, unattended otherwise).
+- `clipboard`, `file_transfer`, `audio` (default true): what a session may use. The agent writes them to the
+  module's settings; the rendezvous server also enforces them per connection from the session token.
+- Whatever the policy says, the agent also writes `N` for `enable-terminal`, `enable-tunnel`, `enable-camera`,
+  `enable-remote-printer`, `enable-remote-restart`, `enable-record-session`, and `enable-block-input`, and reads
+  each one back: no session may use the module's terminal, open a TCP tunnel through the device, use its camera or
+  the remote printer, restart the device from the viewer, record on the technician's side, or block the user's
+  input. Session tokens deny the same per connection, and module builds from 1.5.3-itkj.6 on default them to `N`;
+  the writes cover older builds, where an unset option means on. A module that does not keep one of them `N` is
+  reported as not configured.
+- `package`: the agent downloads `url` from its server (same origin only), checks the SHA-256 (and the signature,
+  section 10), and installs or upgrades when the installed package version differs. `version` must match
+  `[A-Za-z0-9.+-]{1,32}` and `sha256` must be 64 hex characters, or the agent refuses the package. A version older
+  than the installed one (compared like semantic versions: `1.5.3-itkj.10` is newer than `1.5.3-itkj.9`) is refused
+  unless `allow_downgrade` is true; the server sets it when another build for the platform has a newer version (a
+  newer build was deleted, which keeps it as a withdrawn entry, or an older build was uploaded after it).
+  A failed install is retried after 10 minutes, then 20, doubling up to 6 hours. Only the installed service installs
+  or upgrades the module; a foreground run (`itkj-agent run`) reports `this agent runs in the foreground; only the
+  installed service installs or upgrades ITKJ Remote`.
+- `server`: applied to the module's settings after every install and whenever it changes. `rendezvous`, `key`, and
+  `api` are required; `relay` may be empty. Without `api` the module sends no reports and no heartbeat, so the server
+  could neither see a connection nor close one when a technician ends the session; the module is then not configured
+  (inventory `error`: `ITKJ Remote was not configured: the policy has no report URL`). `api` is the device's own report address,
+  `<server>/remote/v1/d/<device id>.<credential>`: the credential is an HMAC of the device ID that only the server can
+  make, so the module's reports are accepted only from an address the server gave that device (`docs/api/rmm.md`,
+  "Remote access"). Because `api` carries that credential, it must be `https://`; plain `http://` is accepted only
+  when the agent's own server URL is `http` too. Otherwise the module is not configured (inventory `error`:
+  `ITKJ Remote was not configured: the report URL in the policy is not valid`). None of the values may contain
+  commas, quotes, or whitespace. The
+  relay address given here must be the same string the rendezvous server announces, or the module ignores relay
+  requests.
+- `server.token_key`: the public key the module checks each session token with (the same standard, padded base64
+  of a 32-byte Ed25519 key as `GET /remote/v1/token-key` serves), or `""`. The server sends the key only while the
+  remote access setting `device_token_check` is on, which an administrator turns on once the rendezvous server
+  forwards each verified token to the device (server fork, pass 2). The agent writes it with
+  `--option itkj-token-key <key>`, or `--option itkj-token-key ""` to clear it, with the rest of `server`, then reads
+  it back and requires the same value; otherwise the module is not configured (inventory `error`: `ITKJ Remote could
+  not be configured: ITKJ Remote did not keep itkj-token-key ...`). A value that is not 32 bytes of standard base64
+  leaves the module unconfigured (`ITKJ Remote was not configured: the session token key in the policy is not
+  valid`). A module with the key refuses every connection request whose token it cannot verify (signature, `v`,
+  its own ID, expiry); one without it, or a build from before the option, ignores it. The agent writes it whatever
+  the module's version.
+- Installing, upgrading, configuring, and removing happen only while the agent is connected and approved: when a
+  policy arrives, on approval, and every 10 minutes.
+
+The module is always left disarmed: it accepts no connection until the agent arms it for one session. Disarmed
+means the module requires a password, no password is set (so every attempt fails), and it does not prompt.
+
+### 9.2 Inventory section `remote`
+
+```json
+{ "type": "inventory", "section": "remote",
+  "data": { "installed": true, "version": "1.5.3-itkj.1", "id": "123456789", "service": "running",
+            "configured": true, "error": null } }
+```
+
+`service` is `running`, `stopped`, or `missing`. `id` is the module's rendezvous ID (digits; it can change, so the
+agent reads it each time) and is null when it cannot be read. `version` is the package version the agent installed,
+null for a module it did not install. `error` is the last install, configuration, or disarm failure in plain words
+(in safe mode: `remote access skipped: agent is in safe mode`). Sent after `welcome`, after any install, upgrade, or
+removal, after the agent writes new settings into the module even when no value changes (agent 0.1.23; the server
+counts a device as having taken a settings change only once a report arrives after it), whenever one of the values
+changes, and with the regular inventory; not sent while approval is pending.
+
+### 9.3 Arming a session
+
+Server to agent:
+
+```json
+{ "type": "remote", "action": "arm", "session_id": "7e0c...", "mode": "unattended", "password": "<random>",
+  "ttl_seconds": 120 }
+{ "type": "remote", "action": "disarm", "session_id": "7e0c..." }
+```
+
+Agent to server:
+
+```json
+{ "type": "remote_state", "session_id": "7e0c...", "status": "armed", "id": "123456789", "error": null }
+```
+
+- `arm`: the module must already be installed (arming never installs; the answer is then
+  `failed: ITKJ Remote is not installed on this device`). The agent starts the service if it is stopped, configures
+  the module if needed, and opens it for one session. `mode` is already resolved by the server to `unattended` or
+  `prompt`. In `unattended` mode the agent sets the module's password to `password` (random, generated by the server
+  for this session only). In `prompt` mode the module asks the signed-in user to accept; with nobody signed in the
+  answer is `failed: nobody is signed in to accept the connection`. The server sends a one-session `password` in
+  `prompt` mode too, and the agent sets it together with click approval: the module (client patch 0023) then asks
+  the viewer for the password before it shows the Accept prompt, so the session token, which the rendezvous server
+  sees, is not enough to reach the user. The agent sets the password first and then click approval, so the
+  password of a session this one replaces never brings up the prompt. A `prompt` arm without a password is refused
+  with `the server sent no password for this session, and ITKJ Remote only asks the signed-in user after the viewer
+  gives one`: the module refuses every connection in click mode without one (client review pass 1). One whose
+  password cannot be set (it has control characters, is longer than 128 characters, or is not a
+  string) is refused with `the server sent a password for this session that cannot be used`, never armed with the
+  prompt alone; in `unattended` mode such a password, or none, gets `the server sent no usable password for an
+  unattended session`. The agent refuses
+  `unattended` when the device's policy says `prompt`. It answers `armed` with the module's ID, or `failed` with
+  `error`.
+- The server takes the `armed` answer's `id` (6 to 20 digits) for the session's launch link. It fails the session,
+  and sends `disarm`, when `id` is longer than 20 digits, or is not the ID this device last reported in its
+  inventory but is the ID another device reports. When this device and another report the same ID (a cloned
+  machine), the session goes ahead and the device's activity feed gets a warning.
+- Timing: the server waits 30 seconds for the answer; the agent gives itself 25. If an install or configuration is
+  in progress the answer is `failed: ITKJ Remote is being installed or configured; try again in a few minutes`.
+- After `ttl_seconds` (default 120, limited to 10 seconds through 1 hour), or on `disarm`, whichever comes first,
+  the agent disarms and sends `status: "disarmed"`. A session that is already connected continues; disarming only
+  stops new connections.
+- One session is armed at a time. A new `arm` replaces the previous one, which is answered `disarmed`. A `disarm`
+  for a session that is no longer the armed one is answered `disarmed` without touching the module.
+- An `arm` may name a session that was armed before, also long after its time limit: that is how the server opens
+  file transfer for a session that is still connected (`POST /rmm/remote/sessions/{id}/transfer`). The agent handles
+  it like any other `arm`: the new password replaces the old one, the time limit starts again, and connections that
+  are already open are not touched. An `arm` for the session that is armed right now is answered `armed` alone,
+  without a `disarmed` before it. The agent keeps no record of past session IDs, so this needed no agent change
+  (checked with 0.1.23).
+- The agent also disarms at startup, when it stops while a session is armed (waiting up to 15 seconds for whatever
+  the module is busy with), after an arm that failed halfway, and when the policy reconfigures or disables remote
+  access. A disarm that fails is reported as `failed` with
+  `ITKJ Remote could not be disarmed: ...`, retried every minute, and shown in the inventory `error`.
+- `session_id` must be 1 to 64 letters, digits, or `-`; other messages are ignored.
+- An `arm` that waited in the agent's queue behind another one is not carried out when the device is no longer
+  approved by then.
+- `password` is never written to the agent's log or to disk by the agent. A module the agent installed from
+  release `1.5.3-itkj.7` on gets it as the first line of standard input of `--password-stdin` (client patch 0052), so
+  it is on no command line. An older module, or one the agent did not install (its version is unknown), only takes
+  it as the argument of `--password`, where Windows process auditing with command lines (event 4688), where an
+  administrator has turned that on, and security products that record command lines see it.
+- Neither message is a job: nothing about a session's password is stored in the job tables.
+
+### 9.4 Lockdown
+
+While a device is isolated, the rendezvous and relay hosts stay reachable like the management server itself, so a
+technician can still investigate. The server does this: it adds those hosts to the `lockdown.allow` list it sends to
+devices whose policy enables remote access, and the agent builds its usual address-based allow rules from that list.
+Consequences on an isolated device: sessions go through the relay (direct viewer-to-device connections are blocked),
+host names resolve only when `allow_dns` is on, and the module's connection reports reach the server only if the
+address in `remote.server.api` is the management server or one of those hosts.
+
+### 9.5 Safe mode
+
+Installing, configuring, arming, and removing the module are system changes. In safe mode `arm` (and `disarm`
+while the module is installed) are answered `failed: refused: agent is in safe mode`, nothing is installed or
+changed, and the inventory section says so in `error`.
+
+## 10. Code signing
+
+Each instance signs the builds it distributes (see "Code signing" in `docs/remote-access.md`). The server tells
+every agent which publishers to accept, and the agent checks downloaded programs against that list before it
+installs them. This is in addition to the SHA-256 check, which stays.
+
+`welcome` and the enrollment answer (section 1) carry the list (agents that do not know the field ignore it), and
+the server sends the same content as a message of its own whenever it changes while the agent is connected:
+
+```json
+"signing": {
+  "install_trust": true,
+  "publishers": [
+    { "match": "certificate", "sha256": "<hex SHA-256 of the certificate>", "subject": "CN=Example MSP Code Signing",
+      "subject_sha256": "<hex SHA-256 of the certificate's encoded subject name>",
+      "certificate": "<base64 DER>", "self_issued": true }
+  ],
+  "list": { "key": "<base64 Ed25519 public key>", "statement": "<base64 JSON>", "signature": "<base64>" }
+}
+```
+
+```json
+{ "type": "signing", "install_trust": true, "publishers": [ ... ], "list": { ... } }
+```
+
+### 10.1 The signed list and the pin
+
+The server signs every list with an Ed25519 key of its own, the list key (kept sealed in the database, separate from
+the code-signing certificate, so replacing or uploading a certificate does not touch it). `statement` is the JSON
+`{"v": 1, "seq": <number>, "key": "<the same base64 key>", "issued_at": "...", "publishers": [ ... ]}`, and
+`signature` is the Ed25519 signature over the bytes `itkj-publisher-list-v1` and a newline (LF), followed by the
+statement's bytes exactly as they are encoded in `statement`. Every change of the list gets a higher `seq` (at least
+the time it was issued, in Unix seconds, so the numbers keep rising after the server's database is restored from a
+backup); a list that comes back after a change gets a new number too. `publishers` beside `list` repeats the statement's publishers
+for agents that do not check the signature.
+
+- **Pinning.** The agent pins the list key the first time it receives a signed list it can verify: at
+  `itkj-agent install` from the enrollment answer, or, for an agent that was enrolled before it knew about signed
+  lists, from the first signed list it receives after the upgrade. The pin and the number of the newest list are kept
+  in `signing-pin.json` (not secret).
+- **Once pinned**, the agent takes the publishers from the statement only, and refuses a list that has no signature,
+  whose signature does not verify, that another key signed, whose number is lower than the one it holds (or equal
+  with different publishers), or that names no publishers while the agent holds some. A refused list changes nothing:
+  the agent keeps the publishers it holds, logs the reason, and reports it once per reason as an `event` of kind
+  `agent_update_failed` (severity `error`, data `{component: "signing", reason}`). A list whose pin cannot be written
+  to disk (three tries within a fraction of a second) is refused the same way, reported each time, and taken when it
+  comes again.
+- **What replaces a pin.** Only `itkj-agent install` with an enrollment token, run by an administrator on the device:
+  it pins the list in the enrollment answer, or, if enrollment does not complete then, drops the pin so the service
+  pins the first signed list it receives. The service re-enrolling on its own (after `unknown_device`, section 1) only
+  pins when it holds no pin; it never replaces one.
+- **Losing the list key.** If the server's database or the vault's master key is lost, the server cannot sign with
+  the old key anymore. An administrator makes a new one (`POST /api/v1/rmm/signing/list-key/replace`); agents that
+  pinned the old key refuse every list from then on and keep checking builds against the publishers they hold, so a
+  build signed with a new certificate is refused too. Each such device is brought back by running the install
+  command again with an enrollment token (by script, group policy, or another tool that reaches the device).
+- **Before an instance signs anything**, the signed list is empty. The agent pins the key anyway, and builds pass on
+  their SHA-256 until a list names a publisher.
+
+- `match: "certificate"`: the signer's certificate must be exactly this one (`sha256`). Used for the built-in
+  self-signed certificate and for uploaded certificates. `match: "subject"`: the signer's certificate must have this
+  subject and chain to a root Windows already trusts; used for builds the operator signed with a publicly trusted
+  certificate and for signing services whose certificates rotate. `certificate` is present for `certificate` matches.
+  A server that signs through Azure Artifact Signing lists itself this way: the service issues a new certificate with
+  the same subject every day, valid for 72 hours, and the server signs only with a timestamp, so a build stays
+  accepted after its certificate expires (an expired certificate passes a `subject` match only with a timestamp from
+  when it was valid). Such a publisher is not `self_issued`, so `install_trust` adds nothing for it.
+- `subject_sha256` decides a `subject` match: it is compared with the SHA-256 of the signer certificate's encoded
+  subject name, so no text is compared. `subject` is for people (the server writes it in RFC 2253 form). An agent
+  falls back to comparing the text, attribute by attribute and ignoring case, only when the field is absent.
+- The agent stores the list (it is not secret) and uses the newest one it accepted (section 10.1). A `welcome`
+  without `signing` changes nothing. An empty list means the instance does not sign yet: the agent then relies on the
+  SHA-256 alone. An agent that never received a signed list (a server without section 10.1) takes each list as it
+  comes, an empty one included.
+- `install_trust` (policy key `agent.trust_signing_certificate`, default true; absent in the message means false;
+  always false for a device that is not approved): for publishers marked `self_issued`, the agent adds the
+  certificate to the machine's Trusted Root Certification Authorities and Trusted Publishers stores so Windows shows
+  a verified publisher. Before adding, the agent checks that the certificate matches its `sha256`, really is
+  self-issued, allows code signing and nothing else, cannot issue other certificates (it has basic constraints or a
+  key usage, and neither allows it: no CA flag, no certificate or CRL signing), and has an RSA key of at least 2048
+  bits or an EC key of at least 256 bits; a certificate that fails is not added (logged only).
+  Certificates the agent added are removed again when they leave the list, when they no longer pass these checks,
+  when the setting is turned off, and when the agent is uninstalled. None of this affects verification: a build
+  signed with a pinned `certificate` publisher still verifies whether or not its certificate is in the stores. The
+  agent records what it added (`signing-trust.json`), never removes a certificate it
+  did not add, and retries a store that refused at every connect. Only the installed service and the elevated
+  uninstall change the stores; safe mode and foreground runs never do.
+
+The `update` message and `remote.package` gain `"signed": true` when the build the server is offering carries a
+signature (`"tray_signed": true` for the tray helper named in the same `update` message), and downloads of signed
+builds carry the header `X-Kajigger-Signed: 1` (which covers a tray helper fetched without being named in the
+message). For a build marked signed, the agent verifies before installing or running
+it that the file has an intact Authenticode signature (the file was not changed after signing) and that the signer
+matches a publisher in its list; otherwise it deletes the download, logs why, and reports the failure: an `event` of
+kind `agent_update_failed` (severity `error`, data `{component: "agent" | "tray", version, reason}`) for updates
+(followed, during an update, by the `agent_update` event with `state: "failed"` that every failed update sends),
+and the `remote` (or `jit`, section 14) inventory `error` for the module, where the usual install back-off applies.
+The JIT admin module's three programs (`jit.package`, section 14.1) are checked the same way, the Credential Provider
+DLL included; one refused program means none of the three is installed.
+
+What counts as acceptable:
+
+| Result of the Windows check | `certificate` match | `subject` match |
+|---|---|---|
+| Valid and trusted (an expired certificate with a valid timestamp counts) | accepted | accepted |
+| Intact, but the root is not trusted by Windows, or the certificate has expired | accepted | refused |
+| No signature, changed after signing, explicitly distrusted, or revoked | refused | refused |
+
+Only the first embedded signature is checked, catalog signatures do not count, and no revocation check is made.
+While the agent holds no publishers, every build is installed on its SHA-256 alone. Once it holds some, a build that
+is not marked signed is refused (with the same reports as a build that fails the check).
+
+Downgrades: the agent refuses an agent update older than itself unless the `update` message has
+`allow_downgrade: true`, and an ITKJ Remote package older than the installed module unless `remote.package` has
+`allow_downgrade: true`. The server sets the latter when another build of the module for the platform has a newer
+version: a newer build was deleted (deleting the module build that is in use while another remains keeps it as a
+withdrawn, inactive entry), or an older build was uploaded after it.
+
+What this does and does not protect: the pin stops anyone who cannot use the server's list key (someone who altered
+the stored build files, or who answers in the server's place without its database and vault) from making agents
+accept builds signed by somebody else. The server builds the list from its database, so someone who can write the
+publisher records in the database gets their publisher onto the next list it signs. It does not protect against the server itself, which can also send
+scripts to run, and over plain `http://` anyone on the network path can do the same. That is why
+`itkj-agent install` refuses an `http://` server unless `--allow-http` is given (the install script takes
+`-AllowHttp`); `localhost`, `127.0.0.1`, and `::1` need no flag, and agents already installed over http keep
+working.
+
+## 11. Ghost Shell (Host tools)
+
+Ghost Shell lets a technician work on a device in the background without touching the signed-in user's screen,
+keyboard, focus, clipboard, or session (see `docs/ghost-shell.md`). On the device it is the agent and nothing else:
+typed operations the agent runs itself through documented Windows interfaces, and a pseudoconsole terminal the agent
+owns. Nothing here creates a desktop, captures a window or the screen, or sends input to anything but the agent's
+own pseudoconsole. Agents that support it list `"ghost"` in `capabilities`. The messages below belong to sections
+2.1 and 2.2; while approval is pending the agent ignores all of them.
+
+### 11.1 Workspaces
+
+A workspace is an authorization context, not a Windows session. The server opens it, renews it, and closes it:
+
+```json
+{ "type": "ghost", "action": "open | renew | close", "workspace_id": 17, "generation": 1,
+  "technician": "Sam Ortiz", "ticket": "#2214 Front desk can't print", "seconds_left": 14400,
+  "read": ["events", "services", "printers", "processes"], "write": ["services", "printers", "processes"],
+  "terminal": "system", "notice": true, "reason": "ended by the technician" }
+```
+
+- `open` creates the grant: which panels may be read (`read`), which may change things (`write`, always a subset of
+  `read`), and whether the terminal may be used (`terminal`: `"system"`, or absent for no terminal). A second `open`
+  with the same `workspace_id` and `generation` refreshes the grant (the server sends one after every reconnect); one
+  with a higher `generation` replaces it and ends what the old one had running. One with a lower generation is
+  refused. Any `open` without `terminal` (also a refresh of the same generation) ends the workspace's running
+  terminals. At most 16 workspaces are open on a device; an `open` for a further one is answered `failed` with
+  `too many workspaces are open on this device`.
+- `notice` (default false): while the grant is open, the tray helper tells the signed-in user that someone is
+  working on the computer in the background (the company name from the tray policy, `ticket`, and `technician`).
+  It is an ordinary notification that takes no focus, and the tray icon's tooltip says so until the last such
+  grant closes. The agent writes it to the tray status (section 7) as `ghost_notice: { technician, ticket }`.
+- `renew` sets a new `seconds_left` for the same generation; a `renew` for a grant whose time has already run out is
+  ignored. `close` ends the grant; `reason` is for the log. A `close` for a generation older than the open one
+  leaves the newer grant open (it is still answered `closed`).
+- The agent keeps grants in memory only. It counts `seconds_left` on its own clock and closes a grant that is not
+  renewed in time, so a server that stops talking cannot leave one open. A restart of the agent closes every grant.
+  `seconds_left` is at most 12 hours.
+- The agent answers every `open` and `close` with a `ghost_state` frame, and sends one by itself when a grant
+  expires. `ghost_state` frames are durable (stored and sent after a reconnect, like final job updates):
+
+```json
+{ "type": "ghost_state", "workspace_id": 17, "generation": 1, "state": "ready | closed | failed", "error": null }
+```
+
+### 11.2 Operations
+
+Every panel action is one typed operation. Reads are a request and an answer, never stored.
+Changes carry an operation ID and are journaled.
+
+```json
+{ "type": "ghost_call", "request_id": "5f1c...", "workspace_id": 17, "generation": 1,
+  "operation": "services.control", "op_id": "op-7q3a...", "check_only": false,
+  "params": { "name": "Spooler", "action": "restart" }, "expect": { "status": "running", "pid": 4120 } }
+```
+
+```json
+{ "type": "ghost_result", "request_id": "5f1c...", "workspace_id": 17, "op_id": "op-7q3a...",
+  "status": "ok | stale | refused | failed | running | outcome_unknown | not_found",
+  "error": null, "result": { } }
+```
+
+- The agent refuses (`status: "refused"`) a call whose workspace or generation it does not hold, whose grant has
+  expired, whose panel is not in `read` (or, for a change, not in `write`), or, in safe mode, any change.
+  `request_id` and `op_id` are chosen by the server, at most 64 characters of `[A-Za-z0-9_-]` each.
+- **Reads** have no `op_id`. The answer is sent once and is lost if the connection drops; the server waits 30
+  seconds. Results are bounded (each operation below states its limit) so a frame stays well under 4 MiB.
+- **Changes** have an `op_id`. Before running one, the agent writes a record to `ghost-ops\op-<op_id in hex>.json` in
+  its data directory (one file per ID: Windows file names ignore case); after it, the outcome. The answer to a change
+  is durable. A call with an `op_id` the agent has
+  seen is never run again: it gets the recorded outcome, `running` while it is still in progress, or
+  `outcome_unknown` when the agent stopped part-way (the record says started, nothing says finished). With
+  `check_only: true` the agent only reports (`not_found` when it has no record) and runs nothing. Records are
+  removed after 7 days.
+- `expect` is the state the technician saw. The agent checks it right before the change; when the state has moved
+  on it changes nothing and answers `stale` with the current state in `result.actual`.
+- `failed` means the change was tried and Windows refused or the operation did not finish; `error` says why.
+
+| operation | change | params | expect | result |
+|---|---|---|---|---|
+| `events.channels` | | `{ }` | | `{ channels: [{ name, kind ("admin"\|"operational"), enabled, classic }] }`. Analytic and debug channels are left out. |
+| `events.query` | | `{ channel?, query_xml?, levels?: [1..5], ids?: [n], providers?: [name], since_hours?, text?, before_record?, limit? }` | | `{ events: [{ record_id, channel, time, level, provider, event_id, task, keywords, computer, user, message }], more }`. Newest first, at most `limit` (default 100, at most 200). `query_xml` is an Event Viewer custom view (`<QueryList>`, also inside an exported view file) and replaces `channel` and the filters. It may query event channels only: inside `<QueryList>` only `Query`, `Select`, and `Suppress` elements, every `Path` an event channel name (never a log file, drive, share, or URL), and no comments, declarations, or character references; anything else is refused. `text` matches the rendered message, case-insensitively, among the first 5,000 events the filters select. `before_record` pages within one channel. Messages are cut at 4 KiB. |
+| `events.detail` | | `{ channel, record_id }` | | `{ xml, message }` (the event as Windows renders it, at most 256 KiB). |
+| `services.list` | | `{ }` | | `{ services: [{ name, display_name, status, start_type, account, pid, description }] }` |
+| `services.control` | yes | `{ name, action: "start"\|"stop"\|"restart"\|"set_startup", startup? }` | `{ status?, start_type?, pid? }` | `{ status, start_type, pid }`. The agent's own service is refused, and so are drivers (anything `services.list` does not show): `failed`. |
+| `printers.list` | | `{ }` | | `{ printers: [{ name, status: [..], jobs, driver, port, shared, share_name, location, comment, default_for: [user] }], spooler: { status, pid } }` |
+| `printers.jobs` | | `{ printer }` | | `{ jobs: [{ id, document, owner, pages, size, submitted, status: [..] }] }` (at most 500). `printer` must be a printer the device lists; another name is answered `failed` with `there is no printer of that name on this device`. |
+| `printers.job_control` | yes | `{ printer, job_id, action: "cancel"\|"pause"\|"resume"\|"restart" }` | `{ document?, submitted? }` | `{ }`. `printer` as for `printers.jobs`. |
+| `printers.restart_spooler` | yes | `{ }` | `{ pid? }` | `{ status, pid }` |
+| `processes.list` | | `{ }` | | `{ processes: [{ pid, parent_pid, name, user, cpu_percent, mem_bytes, started_at, command_line }] }` (command lines cut at 1 KiB) |
+| `processes.kill` | yes | `{ pid }` | `{ name?, started_at? }` | `{ }`. Critical system processes and the agent are refused. |
+
+Unknown operations are refused with `error: "unsupported operation"`. The panel of an operation is the part of its
+name before the dot.
+
+### 11.3 Terminal
+
+The terminal is a pseudoconsole (ConPTY, Windows 10 1809 and later) that the agent creates and owns. The shell runs
+in the agent's account (SYSTEM), never as the signed-in user and never in their session.
+
+```json
+{ "type": "ghost_term", "workspace_id": 17, "generation": 1, "term_id": "t-1",
+  "action": "open | input | resize | lease | close", "shell": "powershell | cmd", "context": "system | user",
+  "cols": 120, "rows": 34, "data": "<base64 of UTF-8 input>", "lease_ms": 5000 }
+```
+
+```json
+{ "type": "ghost_term_out", "workspace_id": 17, "term_id": "t-1", "seq": 12, "data": "<base64 of UTF-8 output>",
+  "state": "open | exited | failed | closed", "exit_code": 0, "error": null, "user": "KJ-WIN11-TEST\\kjadmin" }
+```
+
+- **`context`** of `open` is `system` when absent. `user` (agents that list `ghost_user_context`) is still SYSTEM,
+  with the signed-in user's surroundings: the agent finds the user as for `run_as: "user"` jobs and fails the
+  terminal with `no user is signed in` when there is none. The shell starts in `%SystemRoot%\System32`, like the
+  plain terminal: the user can write to their own folders, and a program run from there could load a library they
+  planted. `ITKJ_USER_PROFILE` names the profile folder Windows registered for them (`ProfileList`, which only
+  administrators change; not their own `USERPROFILE` variable), the note shown when the shell starts names it too,
+  and going there is the technician's choice (`cd $env:ITKJ_USER_PROFILE`, or `cd /d "%ITKJ_USER_PROFILE%"` in
+  cmd). The terminal fails with `the signed-in user's profile folder is not registered on this device` when there is
+  none. In PowerShell `HKCU:` is their hive (`HKEY_USERS\<SID>`); the variables `ITKJ_USER` (`DOMAIN\name`),
+  `ITKJ_USER_SID`, `ITKJ_USER_PROFILE`, `ITKJ_USER_APPDATA`, and `ITKJ_USER_LOCALAPPDATA` name them and their folders
+  (the last two only when they are on a drive of the device, not a share), with
+  `NoDefaultCurrentDirectoryInExePath=1` so nothing in the current folder runs by name. Everything else in the
+  environment is the agent's own: the user's PATH, module path, and other variables are theirs to change, so a
+  SYSTEM shell never takes them. The shell's first command does this from those variables alone, so nothing about
+  the user is ever part of a command line. The `open` state frame names the user in `user`.
+
+- `open` needs a grant with `terminal`. At most two terminals per workspace and four per device. `cols` is 20 to
+  500 and `rows` 5 to 200.
+- **Typing needs a live lease.** `lease` renews it for `lease_ms` (at most 10,000) on the agent's own clock, and
+  `input` is dropped unless the lease is live. The browser renews it every two seconds through the server, so a
+  closed tab, a lost connection, or a server that stops relaying stops typing on the device within the lease time.
+- `ghost_term_out` frames are not stored. `seq` counts frames per terminal, so the server can tell a gap left by a
+  dropped connection; output produced while the agent was offline is lost. Output is sent in chunks of at most
+  32 KiB; after 50 MiB in total the agent stops forwarding output and says so once.
+- A frame with `state` reports a change: `open` once the shell runs, `exited` with `exit_code`, `failed` with
+  `error`, `closed` after `close`, after the grant ends, or when the agent stops. `input` or `lease` for a
+  terminal the agent does not run (it restarted, or the grant ended) is answered with `state: "closed"` and the
+  reason in `error`; the server sends a `lease` for each terminal it knows after every reconnect, so a terminal
+  that did not survive is reported at once. A `lease` that arrives while the shell is still starting is kept and
+  applied when it runs. When a `ghost_term` is refused because the workspace's grant no longer covers the terminal
+  (terminal not allowed, workspace not open, grant expired, another generation), a shell running under that
+  `term_id` is ended before the agent answers `closed` (`input`, `lease`) or `failed` (`open`), so the device never
+  keeps running a shell the server shows as closed.
+- **No windows.** The shell runs in a job object. Every half second the agent looks for top-level windows owned by
+  a process in the job that are marked visible and have a title bar (it reads the window's style: on the service
+  session's desktop, which is never displayed, Windows reports every window as not visible). Such a process is
+  ended at once, and the agent writes a line into the terminal output saying that nothing could be shown and
+  naming the ways forward. Console programs, and programs that run without showing a window (`msiexec /qn`, for
+  example, whose helper windows are hidden), are unaffected.
+- Ending the shell or closing the terminal ends every process in the job.
+
+## 12. SNMP trap relay
+
+Backup products (Veeam Backup & Replication, NAS units, anything with "send SNMP traps") report to a receiver on
+their own network. A backup monitor (`docs/api/rmm.md`, Backups) can name a device on that network as its relay:
+that device's agent listens for traps and forwards each one over its connection, so nothing is opened to the
+internet and SNMP v1/v2c, which is not encrypted, never leaves the client's network. The server decodes the SNMP
+message; the agent only checks that a packet could be one.
+
+**`snmp_relay`** (server to agent): the relay's settings.
+
+```json
+{ "type": "snmp_relay", "ports": [162], "allow": ["10.0.0.5", "10.0.1.0/24"] }
+```
+
+- `ports`: the UDP ports to listen on (at most 8). Empty: stop listening and remove the firewall rule.
+- `allow`: the senders to accept, as addresses or ranges (at most 200; the rest of a longer list is left out). The
+  relay listens only when it names at least one sender: with ports but no sender, it opens nothing and reports each
+  port as not listening with the error `no sender is allowed: name the backup server's address on the monitor`.
+
+The server sends it after `welcome` to every approved agent that announced `snmp_relay`, also when no monitor uses
+the device (so a former relay closes its port), and again whenever a monitor that uses the device, or used it, is
+created, changed, or deleted. `ports` is every port its monitors name; `allow` joins their sender lists (a
+monitor must name at least one sender to use a relay; one saved without is left out, port and all). Settings that do not parse are left out entry by entry. The agent
+saves them (`snmp-relay.json` in the data directory, not secret) and listens from the moment the service starts.
+Settings equal to the current ones only bring a fresh `snmp_relay_state`. While approval is pending the message is
+ignored.
+
+**Listening.** The agent listens on every IPv4 address (`0.0.0.0:<port>`); IPv6 senders are not relayed. A port it
+cannot open is reported and tried again every minute. On Windows, port 162 is often held by the Windows "SNMP Trap"
+service while it runs (the bind fails with "access denied"); stop that service or use another port in the monitor
+and in the backup product.
+
+**What is forwarded.** A packet is kept when it is at most 16 KiB, starts with an ASN.1 SEQUENCE (`0x30`, as every
+SNMP message does), comes from a sender in `allow` (IPv4-mapped IPv6 addresses count as IPv4), and fits within 50
+packets a second. Everything else is counted as `dropped`. Kept packets wait in memory for
+an approved connection, at most 500 (the oldest go first); a restart of the agent loses them. A trap that was on its
+way when the connection dropped goes back to the front of the queue (`queued`) and is sent first once the
+connection is back. While connected, a trap the connection does not take within five seconds is lost and counted
+as `dropped`, not `forwarded`.
+
+`allow` and the firewall rule judge a packet by its UDP source address only. Anyone on the network who can send
+packets with a forged source address can therefore inject traps that the server records as coming from an allowed
+sender; the community string, which the server checks and SNMP v1/v2c sends in the clear, is the only other check.
+In `snmp_trap`, `source` is the source address as received and `received_at` is the agent's clock.
+
+**`snmp_trap`** (agent to server), one per trap:
+
+```json
+{ "type": "snmp_trap", "received_at": "2026-12-01T10:00:00.123456Z", "source": "10.0.0.5", "port": 162,
+  "packet": "<the UDP payload, base64>" }
+```
+
+`received_at` carries microseconds: the server records the result at that time (it may have waited for a
+connection; a time more than a minute ahead or a week behind is replaced by the time it arrived) and stores the
+same trap from the same relay once. The server takes at most 600 traps a minute from one relay and decodes SNMP v1
+and v2c traps (v3 is ignored). A relayed trap goes only to the monitors that use that relay, matched like a trap at
+the server's own receiver (sender, community string, rules, job); one that no monitor claims is listed under
+Unmatched with the relay's client and device. A trap at the server's own receiver never goes to a monitor that
+uses a relay.
+
+**`snmp_relay_state`** (agent to server): sent after the relay starts listening with new settings, after a port
+that failed opens, and in answer to settings that did not change.
+
+```json
+{ "type": "snmp_relay_state",
+  "ports": [ { "port": 162, "listening": false,
+               "error": "UDP port 162 is in use by another program (often the Windows SNMP Trap service, which holds it while it runs)" } ],
+  "firewall": "ok | failed | skipped | unmanaged | none", "firewall_error": null,
+  "received": 12, "forwarded": 10, "dropped": 2, "queued": 0 }
+```
+
+The counters run from the agent's start. `firewall`: `ok` (the rule is in place), `failed` (`firewall_error` says
+why), `skipped` (safe mode), `unmanaged` (not Windows), `none` (not listening).
+
+**Firewall.** On Windows the agent keeps one inbound rule in the group `ITKJ SNMP relay`, named
+`ITKJ SNMP relay (UDP <ports>)`: UDP, the relay's ports, its own program, every profile, remote addresses `allow`
+(never more: a rule without senders is refused). The new rule is made before the old one is removed. It is made again when the
+settings change and at every start of the service (someone may have removed it), and removed when `ports` becomes
+empty and when the agent is uninstalled. Safe mode never changes the firewall. A device in lockdown (section 4.1)
+blocks the relay like everything else.
+
+## 13. Desktop previews
+
+When a device's policy turns them on, the agent sends a small picture of the console session's screen every
+`interval_minutes`, and one more whenever a technician asks for it ("Capture now" on the device page). They are off
+unless a policy turns them on. This is separate from Ghost Shell (section 11), which never captures the screen, and
+from ITKJ Remote (section 9), which streams it only during a session.
+
+**Policy** (section 4; the server sends the section only while previews are on, and an agent treats an absent or
+malformed section as off):
+
+```json
+"desktop_preview": { "enabled": true, "interval_minutes": 5, "notify_user": false }
+```
+
+- `interval_minutes`: 2 to 60 (default 5); the agent clamps other values.
+- `notify_user`: the tray tells the signed-in user (below). Off by default.
+- The policy editor's `keep` (how many previews the server keeps, 1 to 12, default 1) is acted on by the server only
+  and is not sent.
+
+**Which screen.** Only the session attached to the physical console, and only while a user is signed in there and the
+session is connected. Remote desktop sessions are never captured: on a computer whose user connected over remote
+desktop the console has no user, and the agent reports `no_user`. No picture is taken while the session is locked
+(the agent asks Windows for the session's lock state first), or while the sign-in screen or a UAC prompt is showing
+(the helper checks that the desktop receiving input is the user's own `Default` desktop); the agent reports `locked`.
+
+**How the picture is taken.** The service runs in session 0 and cannot see a user's screen. It starts
+`itkj-tray.exe --desktop-preview` (the tray helper of section 7, next to the agent) in the console session with the
+signed-in user's token (`WTSQueryUserToken`, `CreateProcessAsUser` on `winsta0\default`), inside a Job Object, with a
+30-second limit. The helper does not take the tray's one-per-session lock and shows nothing. It captures every monitor
+(the virtual screen, per-monitor DPI aware), scales the picture down to fit inside 1920 x 720 (a 1920 x 1080 screen
+becomes 1280 x 720; it is never enlarged), encodes a baseline JPEG at quality 70, lowering the quality and then the
+size until it is at most 1 MiB, writes it to its standard output (a pipe the service holds), and exits. Exit codes:
+`0` the JPEG is on standard output, `2` arguments not understood, `3` locked or a secure screen is showing, `4` the
+screen could not be read, `5` the picture could not be encoded small enough; a short reason goes to standard error.
+Nothing is written to disk. The service checks that the output is a JPEG of at most 1 MiB with a readable frame header.
+An agent running by hand as an ordinary user (development) runs the helper as itself.
+
+**Timing.** The first preview is taken as soon as the agent is connected and approved with previews on, then every
+`interval_minutes`. A preview is never queued: while the agent is offline or approval is pending nothing is taken.
+
+**`desktop_preview_request`** (server to agent): take a preview now. Sent only to an agent that announced
+`desktop_preview`.
+
+```json
+{ "type": "desktop_preview_request", "request_id": "5f0c2a9e41b7d3c8e6a1f4b2" }
+```
+
+The agent answers at once (requests that arrive while one is being answered share the next picture, with the last
+`request_id`). With previews off in its policy it answers `disabled` without capturing anything.
+
+**`desktop_preview`** (agent to server): one picture, or why there is none.
+
+```json
+{ "type": "desktop_preview", "request_id": "5f0c2a9e41b7d3c8e6a1f4b2", "status": "ok | no_user | locked | disabled | failed",
+  "captured_at": "2026-12-01T10:05:00Z", "user": "CORP\\jsmith", "width": 1280, "height": 720,
+  "image": "<the JPEG, base64>", "error": "the tray helper did not finish within 30 seconds" }
+```
+
+`request_id` is present when the frame answers a request. `image`, `width`, and `height` are present only with `ok`;
+`error` only with `failed`; `user` when someone is signed in at the console. The frame is sent only while connected
+(it is never stored in the outbox).
+
+**Server.** A frame is taken only from an approved device whose effective policy has previews on; otherwise everything
+the server kept for the device is deleted. The server decodes the JPEG (at most 1 MiB and 4096 x 4096 pixels) and
+encodes it again at quality 80, so technicians' browsers only ever decode pictures the server produced. It keeps the
+newest `keep` previews per device, never serves or keeps one received more than 24 hours ago, and deletes all of a
+device's previews and its last status as soon as its policy turns previews off (after every policy change, when the
+device's previews are next asked for, and hourly). `captured_at` more than a minute ahead or ten minutes behind the
+server's clock is replaced by the time the frame arrived.
+
+**Who sees them.** The `desktop_preview.view` permission ("See desktop previews"), which only administrators have
+until an administrator adds it to a role, plus access to the device's client. The first picture a technician opens
+for a device in each quarter hour is written to the audit log (`desktop_preview.view`), and so is every "Capture now"
+(`desktop_preview.capture`). Pictures are sent with `Cache-Control: private, no-store`.
+
+**Telling the user.** With `notify_user`, the tray status (section 7) carries `preview_notice: { interval_minutes }` and the
+tray shows a notification once each time the user signs in ("<company> can see previews of this screen"), adds
+"(screen previews on)" to its tooltip, and explains the previews in its About box. It needs the tray icon
+(`tray.enabled`); the policy editor warns when that is off.
+
+## 14. JIT admin module
+
+Just-in-time admin ("Admin access" in the UI; `docs/jit-admin.md` is the build contract) runs in a separate module
+the agent installs and talks for: two LocalSystem services (`ITKJJitBroker`, `ITKJJitSupervisor`), a per-session user
+interface, and a Credential Provider. The agent takes part in no decision. It installs the module as the policy
+says, reports on it, and carries opaque frames between the server and the broker, which never opens a network
+connection of its own. The broker does not trust the agent: grants and policy are signed by the server with keys the
+broker pins, and the broker signs what it sends.
+
+On a device the module is `%ProgramFiles%\ITKJ\JIT\` with `itkj-jit-broker.exe` (services, installer),
+`itkj-jit-ui.exe`, and `itkj_jit_credprov.dll`, and from agent 0.1.26 also `itkj_jit_elevprov.dll` (section 14.5). Only
+SYSTEM and Administrators can change that folder; users can read and run what is in it.
+
+### 14.1 Policy
+
+The server sends the key only to Windows devices whose effective policy turns the module on; an absent key means off.
+
+```json
+"jit": {
+  "enabled": true,
+  "qr_login": false,
+  "package": {
+    "version": "0.1.24",
+    "jit_broker":   { "url": "/agent/v1/download/jit_broker?arch=x86_64&os=windows&version=0.1.24",   "sha256": "<hex>", "signed": true },
+    "jit_ui":       { "url": "/agent/v1/download/jit_ui?arch=x86_64&os=windows&version=0.1.24",       "sha256": "<hex>", "signed": true },
+    "jit_credprov": { "url": "/agent/v1/download/jit_credprov?arch=x86_64&os=windows&version=0.1.24", "sha256": "<hex>", "signed": true },
+    "allow_downgrade": false
+  }
+}
+```
+
+- `enabled` (default false). The policy author sets `enabled` and `qr_login` (policy editor, "Admin access (JIT)");
+  the server adds `package`: the newest version for the device's platform whose three programs (release components
+  `jit_broker`, `jit_ui`, `jit_credprov`) are all published and active. A version with one of them missing is never
+  offered. Without a complete build `package` is left out, and the agent reports `no complete JIT admin module build
+  (broker, user interface, and Credential Provider of one version) is published on the server` while keeping a module
+  it already has.
+- Each `url` names an exact version, so the three programs are always one build. The agent downloads each from its own
+  server (same origin only), checks its SHA-256 and, when `signed`, its signature (section 10; the DLL is checked the
+  same way), and installs nothing unless all three pass. `version` must match `[A-Za-z0-9.+-]{1,32}` and each
+  `sha256` must be 64 hex characters. A version older than the installed one is refused unless `allow_downgrade` is
+  true. The server sets it when the build it offers is older than the newest complete build ever published for the
+  platform; it keeps a record of those (`jit_release_history`) that deleting builds does not erase.
+- **No publishers means SHA-256 only.** While the agent holds no publishers (section 10: the server has not signed
+  anything yet), each program is installed on its SHA-256 alone. That includes `itkj_jit_credprov.dll`, which
+  Windows loads into the sign-in screen (`LogonUI.exe`, as SYSTEM). The SHA-256 comes from the policy over the
+  agent's authenticated connection, so the module trusts the server exactly as agent updates do. To bind the module
+  to a signer as well, set up code signing on the server before publishing the module.
+- **What the server accepts as a build.** `jit_credprov` must be a Windows DLL and `jit_broker`/`jit_ui` Windows
+  programs, built for the release's `arch` (AMD64 or ARM64), whose version resource (`ProductVersion`) equals the
+  release `version`, build metadata (`+...`) aside. Anything else is refused at upload, before it is stored or
+  signed.
+- **Install and update.** The agent copies the three programs into the program folder (it sets the folder's access rules
+  first and refuses a folder others can change), hashes each copy again there, and runs `itkj-jit-broker.exe install`,
+  adding `--qr-login` when `qr_login` is true. An installed program that is running is renamed aside rather than
+  overwritten, so an update never stops on a file in use; the replaced copies are deleted after the installer has
+  restarted the services. `install` runs again whenever the version, a program, or `qr_login` changes, and when either
+  service is missing, or is not running and `repair` (below) did not start it. It must end with exit code 0, leave both services running, and leave none of the registrations
+  below missing; otherwise the failure (with the end of what the installer printed) is the inventory `error`, and it is
+  tried again after 10 minutes, then 20, doubling up to 6 hours. When the installer ends well but a service is not
+  running, the next attempt comes after 90 seconds, doubling up to 10 minutes. The installer may wait up to 30 minutes
+  for active leases; the agent waits up to 40.
+- **Repair.** When the programs, version, `qr_login`, and both services are right but something else the installer set
+  up is missing or no longer as it wrote it, the agent runs `itkj-jit-broker.exe repair` (with `--qr-login` when
+  `qr_login` is true), which rewrites only the registrations and never drains leases or stops the services. When the
+  programs, version, and `qr_login` are right but a service has stopped, the agent runs `repair` too: it starts a stopped
+  service (the supervisor first) and leaves a running one alone, so leases are not drained. If either service is still
+  not running afterward, the agent runs `install` in the same pass, so a start that does not work is tried no more
+  often than `install` is retried. Starting services is not counted as a repair below; after three starts within an
+  hour the agent reports `"error": "the JIT admin module's services keep stopping after they are started"` until an
+  hour has passed since the last one. Checked: the
+  user interface's Run entry and the two context menu entries (each must run the module's own `itkj-jit-ui.exe`), the
+  backstop task `\ITKJ\JIT cleanup`, the install state (`HKLM\SOFTWARE\ITKJ\JIT` `Version` and `QrLogin`), and the
+  Credential Provider registration, which must name the module's DLL while `qr_login` is true and must be absent while
+  it is false (and on a domain controller, where the broker never registers it). A repair that fails, or ends with
+  something still missing, is tried again after 10 minutes, doubling up to 6 hours, and is not counted. After three
+  successful repairs within 24 hours the agent reports `"error": "registrations keep being removed"` and from then on
+  repairs at most once every 6 hours, so the backstop task and the Credential Provider registration are never left
+  missing for long; the error stays in the inventory between those repairs (a failed one reports its own error instead),
+  and the server raises a major `jit` alert for any reported `error` and resolves it once the error clears. A policy
+  change that reinstalls the module (another build or `qr_login` setting), or its removal, ends the slow mode and starts
+  the count again; a restart of stopped services does not. The count and the slow mode are kept in `jit-state.json` and
+  saved as soon as they change, so they survive restarts.
+- **Remove.** When the key is absent or `enabled` is false, the agent runs `itkj-jit-broker.exe uninstall` and then
+  deletes the program folder. Never before the agent has received its first policy. A removal counts only once
+  nothing of the module is left: the two services, the Credential Provider registration, the user interface's Run
+  entry, the context menu entries, and the backstop task `\ITKJ\JIT cleanup` must all be gone, and the programs stay
+  until they are. If the broker program is missing while any of those remain, the agent downloads the build it last
+  installed (checked as for an install) and puts it back so its `uninstall` can run. Otherwise, a failed removal is
+  the inventory `error` and is retried like an install. A file still in use is renamed to a name of its own and
+  deleted at the next restart, so a module installed again later is never deleted at boot.
+- **Agent uninstall.** `itkj-agent uninstall` stops the agent service and removes the module before anything else.
+  If that fails (the uninstaller ended with exit code 3 because a lease could not be closed, it timed out, or parts
+  of the module remain), the agent service is started again and the uninstall ends with the reason. The agent is not
+  removed around a module it alone installs and relays for.
+- Only the installed service installs the module; a foreground run reports `this agent runs in the foreground; only the
+  installed service installs or updates the JIT admin module`. All of this happens only while the agent is connected
+  and approved: when a policy arrives, on approval, every 10 minutes, and within a minute of either service stopping.
+
+`qr_login` turns on QR technician sign-in: the broker's installer registers the Credential Provider only then.
+
+### 14.2 Inventory section `jit`
+
+```json
+{ "type": "inventory", "section": "jit",
+  "data": { "installed": true, "version": "0.1.24", "broker": "running", "supervisor": "running",
+            "credential_provider": false, "error": null } }
+```
+
+`installed` is whether the broker program is in the program folder. `version` is the build whose installer last
+succeeded, null when the module is not installed or that is not known. `broker` and `supervisor` are `running`,
+`stopped`, or `missing`. `credential_provider` is whether the Credential Provider is registered with Windows. `error`
+is the last install, update, or removal failure in plain words. Sent after `welcome`, after any install, update, or
+removal, whenever a value changes, and with the regular inventory; not sent while approval is pending. The server
+keeps the last report in `devices.jit`.
+
+### 14.3 Relay
+
+The agent connects to the broker's pipe `\\.\pipe\itkj-jit-agent` while the module is installed, and again within
+seconds whenever the broker restarts. Before it sends anything it checks who serves the pipe: the server process must
+run in session 0, be the process of the running `ITKJJitBroker` service, run as LocalSystem, and be
+`%ProgramFiles%\ITKJ\JIT\itkj-jit-broker.exe`; the pipe is opened for identification only.
+Pipe frames are a 4-byte little-endian length and that much UTF-8 JSON, at most 4 MiB.
+
+| Pipe frame | Direction | |
+| --- | --- | --- |
+| `{"t": "hello", "agent_version": "0.1.24", "device_id": 42, "server_url": "https://..."}` | agent to broker | First frame. |
+| `{"t": "link", "online": true}` | agent to broker | Second frame, then on every change: whether the agent is connected and the device approved. |
+| `{"t": "down", "payload": {...}}` | agent to broker | The payload of a `jit_down` frame. Dropped when no broker is linked (the server sends again what the broker has not acknowledged). |
+| `{"t": "up", "payload": {...}}` | broker to agent | Sent to the server as `jit_up` with the same payload. |
+
+The agent never reads or changes a payload. It keeps at most 256 `up` frames and 16 MiB while it cannot send them
+(offline, or not approved) and drops the oldest beyond either; the broker resends what the server has not acknowledged. A pipe
+frame over 4 MiB, a frame that is not one of these, or a `hello`, `link`, or `down` from the broker ends the pipe
+connection, and the agent connects again. A `down` frame that would exceed 4 MiB on the pipe, and an `up` frame too
+large for a WebSocket frame, is dropped with a warning in the agent's log.
+
+The agent queues `down` frames for the broker, at most 4096 frames and 16 MiB; its WebSocket reader never waits for
+the broker. A `down` frame beyond either is dropped with a warning, and the agent reconnects so the server sends
+everything open again (it does at every connect). It empties the queue at that reconnect, and forces such a reconnect
+at most once a minute, so a broker that stopped reading cannot make it reconnect in a loop. `docs/jit-admin.md`
+section 4.4 lists what the server sends again at connect.
+
+### 14.4 Safe mode
+
+In safe mode nothing is downloaded, installed, run, or removed. The `jit` inventory `error` is
+`JIT admin module changes skipped: agent is in safe mode` whenever the policy asks for a change. The relay runs only
+in the installed service: the broker accepts nothing else, so a foreground run does not connect to it.
+
+### 14.5 The native route (agent 0.1.26)
+
+The module's native route (`docs/jit-admin.md` D27 and section 11) adds an optional choice, "Request access from IT",
+to a standard user's Windows elevation prompt. It needs a fourth program and a policy switch. Agents before 0.1.26 do
+not know either; what this section describes starts with 0.1.26 and is not released yet.
+
+```json
+"jit": {
+  "enabled": true,
+  "qr_login": false,
+  "native_uac": false,
+  "package": {
+    "version": "0.1.26",
+    "jit_broker":   { "url": "...", "sha256": "<hex>", "signed": true },
+    "jit_ui":       { "url": "...", "sha256": "<hex>", "signed": true },
+    "jit_credprov": { "url": "...", "sha256": "<hex>", "signed": true },
+    "jit_elevprov": { "url": "/agent/v1/download/jit_elevprov?arch=x86_64&os=windows&version=0.1.26", "sha256": "<hex>", "signed": true },
+    "allow_downgrade": false
+  }
+}
+```
+
+- `native_uac` (default false) turns the native route on, separately from `enabled` and `qr_login`. The policy
+  author sets it in the policy editor next to `qr_login`.
+- `jit_elevprov` is the elevation provider, `itkj_jit_elevprov.dll` (release component `jit_elevprov`, a Windows DLL
+  checked at upload like `jit_credprov`). Windows loads it into `consent.exe` as SYSTEM, so it is checked like the
+  others (SHA-256, and the signature when `signed`) and installed only when all four pass. From the module version
+  that first ships it, a build is complete only with all four programs; earlier versions stay complete with three.
+  The server offers a four-program build only to agents at 0.1.26 or later; an older agent keeps the module it has
+  until the agent itself is updated.
+- **Install and repair** add `--native-uac` when `native_uac` is true. The installer registers the elevation provider
+  only when the broker finds the route certified on the device (`docs/jit-capability-matrix.md`); otherwise it
+  registers nothing, and the broker reports the route `unsupported` with its reason. `install` also runs again when
+  `native_uac` changes. Repair checks one more registration: the elevation provider must name the module's DLL while
+  `native_uac` is true and the route is certified, and must be absent otherwise. The install state gains `NativeUac`.
+- **Remove** also needs the elevation provider registration gone.
+- **Inventory** section `jit` gains `elevation_provider`, whether the elevation provider is registered with Windows.
+  Whether the route is certified is not in the inventory: the broker reports it in its own signed registration,
+  because the server refuses work based on it and the agent is not trusted for authorization.
+- **Relay.** Unchanged. The module's frames are payloads like any other: the agent reads none of them, and the pipe and
+  WebSocket limits are the same.

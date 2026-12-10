@@ -1,0 +1,97 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 23:35:51 -0500
+Subject: [PATCH 76/76] Host: the connection window sends the technician file
+ transfer replies only
+
+The connection window does the device's file transfer I/O and passes
+the server its replies ready-made, and the server sent them into the
+session unread. The window runs as the device's signed-in user, who
+can make it send anything, so any user of the device, with no
+privileges, could put any message into the technician's session: a
+request for the technician's clipboard, a message box that opens one
+of the viewer's own credential dialogs, print jobs. The viewer now
+refuses those, but it should not have to depend on that.
+
+The host now passes on such a message only when it is a file response
+or a file action, which is all the window sends; anything else is
+dropped and logged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/itkj.rs              | 36 ++++++++++++++++++++++++++++++++++++
+ src/server/connection.rs |  7 ++++++-
+ 2 files changed, 42 insertions(+), 1 deletion(-)
+
+diff --git a/src/itkj.rs b/src/itkj.rs
+index ee765b8d7..945f865e1 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -858,6 +858,24 @@ pub fn shows_viewer_avatar() -> bool {
+     !is_host()
+ }
+ 
++/// Whether the host sends the technician a message the connection window passes it ready-made
++/// (`ipc::Data::RawMessage`). The window runs as the device's signed-in user, who can make it
++/// send anything, and the server sent it on unread, so any user of the device could put any
++/// message into the technician's session (clipboard requests, message boxes, print jobs, ...).
++/// The window does file transfer I/O and sends only its replies: file responses and file
++/// actions. Nothing else passes on the host.
++pub fn forwards_from_connection_window(bytes: &[u8]) -> bool {
++    use base::message_proto::{message, Message};
++    use hbb_common::protobuf::Message as _;
++    if !is_host() {
++        return true;
++    }
++    matches!(
++        Message::parse_from_bytes(bytes).map(|msg| msg.union),
++        Ok(Some(message::Union::FileResponse(_))) | Ok(Some(message::Union::FileAction(_)))
++    )
++}
++
+ /// Shown in place of the viewer's ID in the device's connection window when the technician's
+ /// name comes from IT-Kajigger: "Dana Smith (IT-Kajigger)".
+ pub const CONTROLLER_ID_LABEL: &str = "IT-Kajigger";
+@@ -1781,6 +1799,24 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn the_connection_window_sends_the_technician_file_transfer_replies_only() {
++        use base::message_proto::{FileAction, FileResponse, Message, MessageBox};
++        use hbb_common::protobuf::Message as _;
++        let bytes = |msg: Message| msg.write_to_bytes().unwrap();
++        let mut reply = Message::new();
++        reply.set_file_response(FileResponse::new());
++        assert!(forwards_from_connection_window(&bytes(reply)));
++        let mut action = Message::new();
++        action.set_file_action(FileAction::new());
++        assert!(forwards_from_connection_window(&bytes(action)));
++        let mut msgbox = Message::new();
++        msgbox.set_message_box(MessageBox::new());
++        assert!(!forwards_from_connection_window(&bytes(msgbox)));
++        assert!(!forwards_from_connection_window(&bytes(Message::new())));
++        assert!(!forwards_from_connection_window(&[0xff, 0xff, 0xff]));
++    }
++
+     #[test]
+     fn ending_a_session_from_the_server_is_not_retried() {
+         assert!(CLOSED_BY_SERVER.to_lowercase().contains("manually"));
+diff --git a/src/server/connection.rs b/src/server/connection.rs
+index 95fb7f3ce..a360f93c4 100644
+--- a/src/server/connection.rs
++++ b/src/server/connection.rs
+@@ -964,7 +964,12 @@ impl Connection {
+                             }
+                         }
+                         ipc::Data::RawMessage(bytes) => {
+-                            allow_err!(conn.stream.send_raw(bytes).await);
++                            // ITKJ Remote: see `itkj::forwards_from_connection_window`.
++                            if crate::itkj::forwards_from_connection_window(&bytes) {
++                                allow_err!(conn.stream.send_raw(bytes).await);
++                            } else {
++                                log::warn!("Dropped a message from the connection window that is not a file transfer reply");
++                            }
+                         }
+                         #[cfg(target_os = "windows")]
+                         ipc::Data::ClipboardFile(clip) => {

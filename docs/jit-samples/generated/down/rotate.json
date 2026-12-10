@@ -1,0 +1,8 @@
+{
+  "body": {
+    "key_id": "63ed95d660e07cb9",
+    "statement": "eyJ2IjoxLCJwdXJwb3NlIjoiZ3JhbnQiLCJvbGRfa2V5X2lkIjoiNjNlZDk1ZDY2MGUwN2NiOSIsIm5ld19rZXkiOiJPNVNPL1dpZ2NYOU1iSVZvT2xoa0kvdjhSSDBNTitpVkNyVHRabVluZVNzPSIsImlzc3VlZF9hdCI6IjIwMjYtMTItMDFUMTI6MDA6MDBaIn0=",
+    "signature": "LXVzahcfo5wPjRHp3c9nK+7nWuvGmf02s9dsJFYRj/NtTzI/EQ6baH+EENBnyTLVMUwIScVPZsZpxriTIwRdDg=="
+  },
+  "kind": "rotate"
+}

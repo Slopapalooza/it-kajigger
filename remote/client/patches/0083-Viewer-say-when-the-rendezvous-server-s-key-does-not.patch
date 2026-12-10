@@ -1,0 +1,172 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 13:06:56 -0500
+Subject: [PATCH 83/99] Viewer: say when the rendezvous server's key does not
+ match
+
+When the rendezvous server's key exchange failed where the viewer
+requires it, the technician always read that the server "did not set up
+an encrypted connection" and "may need an update". The lab run of
+2026-12-06 hit this with a link whose server key was wrong: the text
+sent them looking at the server's version instead of the key.
+
+A key that is not a key, or an offer the server did not sign with the
+key in the link, now reads: "The rendezvous server's key does not match
+the server key in this link, so the session was not started. Start the
+session again from IT-Kajigger; if this keeps happening, the server key
+in IT-Kajigger's settings is wrong." Like the other refusals it is not
+retried. A server that sends no offer, or a malformed one, keeps the old
+text. The key exchange itself is unchanged; its two errors are now typed
+so the viewer can tell them apart, with the same wording in the log.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/client.rs |  4 ++--
+ src/common.rs | 43 +++++++++++++++++++++++++++++++++++++++++--
+ src/itkj.rs   | 36 ++++++++++++++++++++++++++++++++++++
+ 3 files changed, 79 insertions(+), 4 deletions(-)
+
+diff --git a/src/client.rs b/src/client.rs
+index da7b8b3b7..67cc8f1d4 100644
+--- a/src/client.rs
++++ b/src/client.rs
+@@ -921,7 +921,7 @@ impl Client {
+         if !exchanged && !rendezvous_token.is_empty() {
+             secure_tcp_required(&mut socket, &key)
+                 .await
+-                .map_err(|e| anyhow!("{} ({})", crate::itkj::ERR_RENDEZVOUS_NOT_ENCRYPTED, e))?;
++                .map_err(|e| anyhow!("{} ({})", crate::itkj::rendezvous_exchange_refusal(&e), e))?;
+             exchanged = true;
+         }
+         if !exchanged && legacy_secure {
+@@ -1864,7 +1864,7 @@ impl Client {
+             if !request_token.is_empty() {
+                 secure_tcp_required(&mut socket, key)
+                     .await
+-                    .map_err(|e| anyhow!("{} ({})", crate::itkj::ERR_RENDEZVOUS_NOT_ENCRYPTED, e))?;
++                    .map_err(|e| anyhow!("{} ({})", crate::itkj::rendezvous_exchange_refusal(&e), e))?;
+             } else if !key.is_empty() && !switch_code.is_empty() {
+                 secure_tcp(&mut socket, key).await?;
+             }
+diff --git a/src/common.rs b/src/common.rs
+index 17d15aa8d..f9116c973 100644
+--- a/src/common.rs
++++ b/src/common.rs
+@@ -2358,7 +2358,8 @@ async fn key_exchange(
+ ) -> ResultType<bool> {
+     let rs_pk = get_rs_pk(key);
+     let Some(rs_pk) = rs_pk else {
+-        bail!("Handshake failed: invalid public key from rendezvous server");
++        // ITKJ Remote: typed, so the viewer can say the key does not match.
++        return Err(crate::itkj::ServerKeyMismatch::InvalidKey.into());
+     };
+     match timeout(READ_TIMEOUT, conn.next()).await? {
+         Some(Ok(bytes)) => {
+@@ -2369,7 +2370,7 @@ async fn key_exchange(
+                             bail!("Handshake failed: invalid key exchange message");
+                         }
+                         let their_pk_b = sign::verify(&ex.keys[0], &rs_pk)
+-                            .map_err(|_| anyhow!("Signature mismatch in key exchange"))?;
++                            .map_err(|_| crate::itkj::ServerKeyMismatch::Signature)?;
+                         let their_pk_b = get_pk(&their_pk_b)
+                             .context("Wrong their public length in key exchange")?;
+                         if signed_only
+@@ -3423,6 +3424,44 @@ mod tests {
+         let mut conn = connect(&host).await;
+         secure_tcp(&mut conn, &key).await.unwrap();
+         assert!(!conn.is_secured());
++        let host = rendezvous_stub(serve).await;
++        let mut conn = connect(&host).await;
++        let err = secure_tcp_required(&mut conn, &key).await.unwrap_err();
++        assert_eq!(
++            crate::itkj::rendezvous_exchange_refusal(&err),
++            crate::itkj::ERR_RENDEZVOUS_NOT_ENCRYPTED
++        );
++    }
++
++    // ITKJ Remote: a server that signs with another key, or a key that is not one, is told
++    // apart from a server without the exchange.
++    #[tokio::test]
++    async fn test_secure_tcp_required_names_a_key_mismatch() {
++        let (key, _) = server_key();
++        let (_, other_sk) = server_key();
++        let serve = move |mut s: hbb_common::tcp::FramedStream| {
++            let other_sk = other_sk.clone();
++            async move {
++                let (mut eph_pk, _) = box_::gen_keypair();
++                eph_pk.0[31] |= 0x80;
++                let mut msg = RendezvousMessage::new();
++                msg.set_key_exchange(signed_key_exchange(&eph_pk, &other_sk, 1));
++                s.send(&msg).await.unwrap();
++                sleep(Duration::from_secs(2)).await;
++            }
++        };
++        for key in [key.as_str(), "not a key", "AAAA"] {
++            let host = rendezvous_stub(serve.clone()).await;
++            let mut conn = connect(&host).await;
++            let err = secure_tcp_required(&mut conn, key).await.unwrap_err();
++            assert_eq!(
++                crate::itkj::rendezvous_exchange_refusal(&err),
++                crate::itkj::ERR_SERVER_KEY_MISMATCH,
++                "{key}: {err}"
++            );
++            assert!(!conn.is_secured());
++            assert!(crate::itkj::is_final_error(crate::itkj::ERR_SERVER_KEY_MISMATCH));
++        }
+     }
+ 
+     #[tokio::test]
+diff --git a/src/itkj.rs b/src/itkj.rs
+index 0cb9db1a7..d133a97df 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -706,6 +706,41 @@ pub const ERR_BAD_PEER_ID: &str =
+     "This link does not name a valid ITKJ Remote device ID. Start the session from IT-Kajigger.";
+ pub const ERR_RENDEZVOUS_NOT_ENCRYPTED: &str =
+     "The rendezvous server did not set up an encrypted connection, so the session was not started. Its ITKJ Remote server may need an update.";
++pub const ERR_SERVER_KEY_MISMATCH: &str =
++    "The rendezvous server's key does not match the server key in this link, so the session was not started. Start the session again from IT-Kajigger; if this keeps happening, the server key in IT-Kajigger's settings is wrong.";
++
++/// Why the rendezvous server's key exchange failed when the failure says the server does not
++/// hold the key the viewer has for it: the key is not a key at all, or the offer is not signed
++/// with it. Kept apart from the other failures (no offer, a malformed one), which say the
++/// server did not encrypt the connection.
++#[derive(Debug)]
++pub enum ServerKeyMismatch {
++    /// The key is not a 32-byte public key in base64.
++    InvalidKey,
++    /// The offer's signature does not verify with the key.
++    Signature,
++}
++
++impl std::fmt::Display for ServerKeyMismatch {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.write_str(match self {
++            Self::InvalidKey => "Handshake failed: invalid public key from rendezvous server",
++            Self::Signature => "Signature mismatch in key exchange",
++        })
++    }
++}
++
++impl std::error::Error for ServerKeyMismatch {}
++
++/// The text shown when a required key exchange with the rendezvous server fails with `err`.
++pub fn rendezvous_exchange_refusal(err: &hbb_common::anyhow::Error) -> &'static str {
++    if err.downcast_ref::<ServerKeyMismatch>().is_some() {
++        ERR_SERVER_KEY_MISMATCH
++    } else {
++        ERR_RENDEZVOUS_NOT_ENCRYPTED
++    }
++}
++
+ pub const ERR_BAD_SERVER: &str =
+     "This link does not name a valid rendezvous server. Start the session from IT-Kajigger.";
+ pub const ERR_SERVER_NOT_CONFIRMED: &str =
+@@ -1475,6 +1510,7 @@ pub fn is_final_error(text: &str) -> bool {
+         ERR_BAD_SERVER,
+         ERR_SERVER_NOT_CONFIRMED,
+         ERR_RENDEZVOUS_NOT_ENCRYPTED,
++        ERR_SERVER_KEY_MISMATCH,
+     ]
+     .iter()
+     .any(|message| text.contains(message))

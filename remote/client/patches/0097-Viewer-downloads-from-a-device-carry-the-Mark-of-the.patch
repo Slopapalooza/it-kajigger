@@ -1,0 +1,155 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 13:34:41 -0500
+Subject: [PATCH 97/99] Viewer: downloads from a device carry the Mark of the
+ Web
+
+A file downloaded from a device was saved like a local file. Opened
+from the download folder, a document skipped Office's Protected View
+and a program skipped SmartScreen's check, although it came from a
+computer the technician does not control (pass 2, V10). Names Windows
+opens as devices (CON, NUL, COM1, LPT1, with any extension) and names
+with control characters or characters that change the direction text
+is shown in ("invoice<U+202E>fdp.exe" listed as "invoiceexe.pdf") also
+passed the name checks.
+
+A finished download now carries the Mark of the Web a browser gives a
+download from the internet (Zone.Identifier, zone 3). A drive that
+cannot hold it (FAT) keeps the file, with a warning in the log. Device
+names, control characters, and direction-changing characters are
+refused in download names. The host's handling of files the technician
+sends is unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ libs/base/src/fs/download.rs       | 54 ++++++++++++++++++++++++++++++
+ libs/base/src/fs/download_tests.rs | 27 +++++++++++++++
+ 2 files changed, 81 insertions(+)
+
+diff --git a/libs/base/src/fs/download.rs b/libs/base/src/fs/download.rs
+index 61bad489f..3d62181ae 100644
+--- a/libs/base/src/fs/download.rs
++++ b/libs/base/src/fs/download.rs
+@@ -19,6 +19,21 @@ use tokio::{
+ 
+ const SINGLE_LINK_COUNT: u64 = 1;
+ 
++/// ITKJ Remote: the Mark of the Web a file downloaded from a device carries, as a browser marks
++/// a download from the internet (zone 3). Without it, a document opened from the download folder
++/// skipped Office's Protected View and a program skipped SmartScreen's check, although the file
++/// came from a computer the technician does not control. A drive without alternate data
++/// streams (FAT) cannot hold the mark; the download is kept anyway.
++#[cfg(windows)]
++pub(super) const ZONE_IDENTIFIER: &str = "[ZoneTransfer]\r\nZoneId=3\r\n";
++
++#[cfg(windows)]
++pub(super) fn mark_from_remote_device(target: &Path) -> std::io::Result<()> {
++    let mut stream = target.as_os_str().to_owned();
++    stream.push(":Zone.Identifier");
++    std::fs::write(stream, ZONE_IDENTIFIER)
++}
++
+ #[derive(Default, Debug)]
+ pub(super) struct DownloadState {
+     pub(super) confirmation: Option<(i32, u32)>,
+@@ -62,12 +77,43 @@ fn validate_component(name: &str) -> ResultType<()> {
+     if name.contains(['\\', ':', '<', '>', '"', '|', '?', '*'])
+         || name.ends_with('.')
+         || name.ends_with(' ')
++        || is_windows_device_name(name)
+     {
+         bail!("invalid Windows download file name: {name}");
+     }
++    // ITKJ Remote: no control characters, and none that change the direction text is shown in:
++    // "invoice<U+202E>fdp.exe" is listed as "invoiceexe.pdf".
++    if name.chars().any(|c| c.is_control() || is_direction_control(c)) {
++        bail!("download file name with control characters: {}", name.escape_debug());
++    }
+     Ok(())
+ }
+ 
++/// ITKJ Remote: whether `c` changes the direction of the text around it.
++fn is_direction_control(c: char) -> bool {
++    matches!(
++        c,
++        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
++    )
++}
++
++/// ITKJ Remote: a name Windows opens as a device whatever folder it is in, with or without an
++/// extension: `CON`, `PRN`, `AUX`, `NUL`, `COM0`-`COM9`, `LPT0`-`LPT9` (also with the
++/// superscript digits 1, 2, 3). A download named so would be written to that device, not saved.
++#[cfg(any(windows, test))]
++pub(super) fn is_windows_device_name(name: &str) -> bool {
++    let stem = name.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
++    match stem.as_str() {
++        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" => true,
++        _ => {
++            let chars: Vec<char> = stem.chars().collect();
++            chars.len() == 4
++                && (stem.starts_with("COM") || stem.starts_with("LPT"))
++                && (chars[3].is_ascii_digit() || matches!(chars[3], '\u{B9}' | '\u{B2}' | '\u{B3}'))
++        }
++    }
++}
++
+ pub(super) fn validated_target(base: &PathBuf, name: &str) -> ResultType<PathBuf> {
+     let parent = base
+         .parent()
+@@ -317,6 +363,14 @@ impl TransferJob {
+             bail!("download overwrite requires confirmation");
+         }
+         std::fs::rename(format!("{}.download", target.display()), &target)?;
++        // ITKJ Remote: see `mark_from_remote_device`.
++        #[cfg(windows)]
++        if let Err(err) = mark_from_remote_device(&target) {
++            hbb_common::log::warn!(
++                "Could not mark {} as downloaded from another computer: {err}",
++                target.display()
++            );
++        }
+         remove_if_exists(&PathBuf::from(format!("{}.digest", target.display())))?;
+         let entry = self
+             .files
+diff --git a/libs/base/src/fs/download_tests.rs b/libs/base/src/fs/download_tests.rs
+index 3c43ee868..d125535ea 100644
+--- a/libs/base/src/fs/download_tests.rs
++++ b/libs/base/src/fs/download_tests.rs
+@@ -108,6 +108,12 @@ async fn download_requires_confirmation_to_overwrite() {
+     assert!(job.set_files(vec![FileEntry::default()]).is_err());
+     job.finish_download().unwrap();
+     assert_eq!(std::fs::read(&target).unwrap(), b"received");
++    // ITKJ Remote: the finished download carries the Mark of the Web.
++    #[cfg(windows)]
++    assert_eq!(
++        std::fs::read_to_string(format!("{}:Zone.Identifier", target.display())).unwrap(),
++        download::ZONE_IDENTIFIER
++    );
+ }
+ 
+ #[tokio::test]
+@@ -322,3 +328,24 @@ async fn download_refuses_linked_target_and_staging_files() {
+             .is_symlink());
+     }
+ }
++
++// ITKJ Remote: device names and direction-changing characters are refused.
++#[test]
++fn download_names_are_not_devices_or_direction_tricks() {
++    for device in ["CON", "con.txt", "NUL", "Aux.log", "COM1", "lpt9.docx", "COM\u{B9}", "PRN ", "conin$"] {
++        assert!(download::is_windows_device_name(device), "{}", device);
++    }
++    for name in ["CONSOLE", "COM10", "LPT", "report.txt", "com", "NULL.txt", "x.CON"] {
++        assert!(!download::is_windows_device_name(name), "{}", name);
++    }
++    for name in ["invoice\u{202E}fdp.exe", "a\u{2066}b", "tab\tname", "new\nline", "a\u{200F}"] {
++        assert!(
++            download::validate_download_name(name, false).is_err(),
++            "{}",
++            name.escape_debug()
++        );
++    }
++    assert!(download::validate_download_name("report-2026.pdf", false).is_ok());
++    #[cfg(windows)]
++    assert!(download::validate_download_name("COM1.txt", true).is_err());
++}

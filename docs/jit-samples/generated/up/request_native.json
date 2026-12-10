@@ -1,0 +1,134 @@
+{
+  "payload": {
+    "key_id": "3097e2dee2cb4a34",
+    "signature": "TjoHAaXOEeqe4x9W2kRPWEpKW03hMN/7h2NIREVDUHY6ohJgjoKP6BQVuIXMjVwJ3xYIGb+aE+H/HuM1+CQJBQ==",
+    "statement": "eyJ2IjoxLCJzZXEiOjMsImtpbmQiOiJyZXF1ZXN0IiwiYXQiOiIyMDI2LTEyLTAxVDEyOjAwOjAwWiIsImJvb3RfaWQiOiIwYjAwNzVlZC01ZWVkLTRjMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJib2R5Ijp7ImF0dGVtcHRzIjoxLCJldmlkZW5jZSI6eyJhcmd1bWVudHMiOnsiZGlzcGxheSI6Ii9xdWlldCIsImV4YWN0IjoiL3F1aWV0IiwiZXhhY3RfbGVuZ3RoIjo2LCJyZWRhY3RlZCI6MCwidHJ1bmNhdGVkIjpmYWxzZX0sImNvbGxlY3RlZF9hdCI6IjIwMjYtMTItMDFUMTE6NTk6NDFaIiwiZmlsZV9pZCI6eyJmaWxlX2lkIjoiMDAwMDAwMDAwMDAxYTJiMyIsInZvbHVtZV9zZXJpYWwiOiI1ZTJmMWEwYyJ9LCJmaWxlX3R5cGUiOiJleGUiLCJsb2NhdGlvbiI6eyJvd25lcl9hbGxvd2FuY2UiOmZhbHNlLCJwcm90ZWN0ZWQiOnRydWUsInJlYXNvbnMiOltdLCJzdGFnZWQiOmZhbHNlfSwib3JpZ2luIjp7Imhvc3RfdXJsIjoiaHR0cHM6Ly9kb3dubG9hZHMuY29udG9zby5leGFtcGxlL3NldHVwLmV4ZSIsInJlZmVycmVyX3VybCI6bnVsbCwiem9uZV9pZCI6M30sInBhdGhfZmluYWwiOiJDOlxcUHJvZ3JhbSBGaWxlc1xcQ29udG9zb1xcc2V0dXAuZXhlIiwicGF0aF9yZXF1ZXN0ZWQiOiJDOlxcVXNlcnNcXHBhdFxcRG93bmxvYWRzXFxzZXR1cC5leGUiLCJwYXRoX3Jlc29sdmVkIjoiQzpcXFVzZXJzXFxwYXRcXERvd25sb2Fkc1xcc2V0dXAuZXhlIiwicG9zdHVyZSI6eyJkZWZlbmRlcl9hY3RpdmUiOnRydWUsInF1YXJhbnRpbmVkIjpudWxsLCJyZWFsdGltZSI6dHJ1ZX0sInNjYW4iOnsiYXQiOiIyMDI2LTEyLTAxVDExOjU5OjQwWiIsImVuZ2luZSI6ImRlZmVuZGVyIiwiZW5naW5lX3ZlcnNpb24iOiIxLjEuMjQwOTAuMTEiLCJmaWxlX2lkIjp7ImZpbGVfaWQiOiIwMDAwMDAwMDAwMDFhMmIzIiwidm9sdW1lX3NlcmlhbCI6IjVlMmYxYTBjIn0sInJlc3VsdCI6Im5vX2RldGVjdGlvbiIsInNoYTI1NiI6IjRmMmM4ZjBkOWE3YjNlMWM1ZDZlN2Y4MDkxYTJiM2M0ZDVlNmY3MDgxOTJhM2I0YzVkNmU3ZjgwOTFhMmIzYzQiLCJzaWduYXR1cmVzX3ZlcnNpb24iOiIxLjQyMS4xMi4wIiwidGhyZWF0IjpudWxsfSwic2hhMjU2IjoiNGYyYzhmMGQ5YTdiM2UxYzVkNmU3ZjgwOTFhMmIzYzRkNWU2ZjcwODE5MmEzYjRjNWQ2ZTdmODA5MWEyYjNjNCIsInNpZ25hdHVyZSI6eyJpc3N1ZXIiOiJDTj1FeGFtcGxlIENvZGUgU2lnbmluZyBDQSIsInJldm9jYXRpb24iOiJub3RfY2hlY2tlZCIsInNvdXJjZSI6ImVtYmVkZGVkIiwic3RhdGUiOiJ0cnVzdGVkIiwic3ViamVjdCI6IkNOPUNvbnRvc28gTHRkLiwgTz1Db250b3NvIEx0ZC4sIEM9VVMiLCJ0aHVtYnByaW50IjoiOGY0MzI4OGFkMjcyZjMxMDNiNmZiMTQyODQ4NWVhMzAxNGMwYmNmZThmNDMyODhhZDI3MmYzMTAzYjZmYjE0MiIsInRpbWVzdGFtcCI6IjIwMjYtMTAtMDFUMTI6MDA6MDBaIn0sInNpemUiOjEwNDg1NzYsInZlcnNpb24iOnsiY29tcGFueV9uYW1lIjoiQ29udG9zbyBMdGQuIiwiZGVzY3JpcHRpb24iOiJDb250b3NvIFNldHVwIiwiZmlsZV92ZXJzaW9uIjoiNC4yLjAuMCIsIm9yaWdpbmFsX2ZpbGVuYW1lIjoic2V0dXAuZXhlIiwicHJvZHVjdF9uYW1lIjoiQ29udG9zbyBTZXR1cCJ9LCJ3b3JraW5nX2RpciI6IkM6XFxVc2Vyc1xccGF0XFxEb3dubG9hZHMifSwiaGFuZG9mZl9hdHRlbXB0IjpudWxsLCJpdGVtX2lkIjpudWxsLCJraW5kIjoiYXBwIiwibG9jYWxfZGVjaXNpb24iOm51bGwsImxvY2FsX2lkIjoiMWEwY2ExYTAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwNTEwIiwibWFuaWZlc3RfZGlnZXN0IjoiOWQxZTBjN2I2YTVmNGUzZDJjMWIwYTk5ODg3NzY2NTU0NDMzMjIxMTAwZmZlZWRkY2NiYmFhOTk4ODc3NjY1NSIsIm1hbmlmZXN0X3ZlcnNpb24iOjIsIm5hdGl2ZSI6eyJhdHRlbXB0X2lkIjoiYTc3ZTM5NzAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwNjEwIiwiY2xhc3NfcmVhc29uIjoibG9jYXRpb25fZnJvbV9yZXF1ZXN0ZXIiLCJldmlkZW5jZV9jbGFzcyI6ImRpc3BsYXllZCIsImhvc3QiOnsiY3JlYXRlZF9hdCI6IjIwMjYtMTItMDFUMTE6NTk6NTBaIiwiaW1hZ2UiOiJDOlxcV2luZG93c1xcU3lzdGVtMzJcXGNvbnNlbnQuZXhlIiwiaW50ZWdyaXR5Ijoic3lzdGVtIiwicGFyZW50X2ltYWdlIjoiQzpcXFdpbmRvd3NcXFN5c3RlbTMyXFxzdmNob3N0LmV4ZSIsInBhcmVudF9zZXJ2aWNlIjoiQXBwaW5mbyIsInBpZCI6NDI0Miwic2Vzc2lvbl9pZCI6MSwic2lnbmVyIjoiTWljcm9zb2Z0IFdpbmRvd3MiLCJ1c2VyX3NpZCI6IlMtMS01LTE4IiwidmVyaWZpZWQiOnRydWV9LCJpbml0aWF0b3IiOiJ1bmtub3duIiwib2JzZXJ2YXRpb24iOnsiYXJndW1lbnRzIjpudWxsLCJjbHNpZCI6bnVsbCwiZGV0YWlsc19vcGVuZWQiOmZhbHNlLCJraW5kIjoicHJvZ3JhbSIsIm9yaWdpbiI6IkhhcmQgZHJpdmUgb24gdGhpcyBjb21wdXRlciIsInBhdGgiOm51bGwsInByb2dyYW1fbmFtZSI6InNldHVwLmV4ZSIsInB1Ymxpc2hlciI6IkNvbnRvc28gTHRkLiIsInB1Ymxpc2hlcl92ZXJpZmllZCI6bnVsbCwicmVhZF9hdCI6IjIwMjYtMTItMDFUMTE6NTk6NTVaIiwicmVhZGVyIjoidWlhIn0sInByb21wdF9pZCI6IjllMGIwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDYxMCIsInJlcXVlc3Rlcl9iYXNpcyI6InNlc3Npb25fdXNlciIsInNlbnRfYnlfdXNlciI6dHJ1ZX0sInBhcmFtcyI6bnVsbCwicmVhc29uIjoiSW5zdGFsbCB0aGUgbGFiZWwgcHJpbnRlciBkcml2ZXIiLCJyZXF1ZXN0ZXIiOnsibG9nb25faWQiOiIweDAwMDAwMDAwMDAwYTFiMmMiLCJuYW1lIjoicGF0Iiwic2Vzc2lvbl9pZCI6MSwic2lkIjoiUy0xLTUtMjEtMTAwNDMzNjM0OC0xMTc3MjM4OTE1LTY4MjAwMzMzMC0xMDAxIn0sInJvdXRlIjoibmF0aXZlX3VhYyIsInRpY2tldCI6bnVsbH19"
+  },
+  "statement": {
+    "at": "2026-12-01T12:00:00Z",
+    "body": {
+      "attempts": 1,
+      "evidence": {
+        "arguments": {
+          "display": "/quiet",
+          "exact": "/quiet",
+          "exact_length": 6,
+          "redacted": 0,
+          "truncated": false
+        },
+        "collected_at": "2026-12-01T11:59:41Z",
+        "file_id": {
+          "file_id": "000000000001a2b3",
+          "volume_serial": "5e2f1a0c"
+        },
+        "file_type": "exe",
+        "location": {
+          "owner_allowance": false,
+          "protected": true,
+          "reasons": [],
+          "staged": false
+        },
+        "origin": {
+          "host_url": "https://downloads.contoso.example/setup.exe",
+          "referrer_url": null,
+          "zone_id": 3
+        },
+        "path_final": "C:\\Program Files\\Contoso\\setup.exe",
+        "path_requested": "C:\\Users\\pat\\Downloads\\setup.exe",
+        "path_resolved": "C:\\Users\\pat\\Downloads\\setup.exe",
+        "posture": {
+          "defender_active": true,
+          "quarantined": null,
+          "realtime": true
+        },
+        "scan": {
+          "at": "2026-12-01T11:59:40Z",
+          "engine": "defender",
+          "engine_version": "1.1.24090.11",
+          "file_id": {
+            "file_id": "000000000001a2b3",
+            "volume_serial": "5e2f1a0c"
+          },
+          "result": "no_detection",
+          "sha256": "4f2c8f0d9a7b3e1c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4",
+          "signatures_version": "1.421.12.0",
+          "threat": null
+        },
+        "sha256": "4f2c8f0d9a7b3e1c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4",
+        "signature": {
+          "issuer": "CN=Example Code Signing CA",
+          "revocation": "not_checked",
+          "source": "embedded",
+          "state": "trusted",
+          "subject": "CN=Contoso Ltd., O=Contoso Ltd., C=US",
+          "thumbprint": "8f43288ad272f3103b6fb1428485ea3014c0bcfe8f43288ad272f3103b6fb142",
+          "timestamp": "2026-10-01T12:00:00Z"
+        },
+        "size": 1048576,
+        "version": {
+          "company_name": "Contoso Ltd.",
+          "description": "Contoso Setup",
+          "file_version": "4.2.0.0",
+          "original_filename": "setup.exe",
+          "product_name": "Contoso Setup"
+        },
+        "working_dir": "C:\\Users\\pat\\Downloads"
+      },
+      "handoff_attempt": null,
+      "item_id": null,
+      "kind": "app",
+      "local_decision": null,
+      "local_id": "1a0ca1a0-0000-4000-8000-000000000510",
+      "manifest_digest": "9d1e0c7b6a5f4e3d2c1b0a99887766554433221100ffeeddccbbaa9988776655",
+      "manifest_version": 2,
+      "native": {
+        "attempt_id": "a77e3970-0000-4000-8000-000000000610",
+        "class_reason": "location_from_requester",
+        "evidence_class": "displayed",
+        "host": {
+          "created_at": "2026-12-01T11:59:50Z",
+          "image": "C:\\Windows\\System32\\consent.exe",
+          "integrity": "system",
+          "parent_image": "C:\\Windows\\System32\\svchost.exe",
+          "parent_service": "Appinfo",
+          "pid": 4242,
+          "session_id": 1,
+          "signer": "Microsoft Windows",
+          "user_sid": "S-1-5-18",
+          "verified": true
+        },
+        "initiator": "unknown",
+        "observation": {
+          "arguments": null,
+          "clsid": null,
+          "details_opened": false,
+          "kind": "program",
+          "origin": "Hard drive on this computer",
+          "path": null,
+          "program_name": "setup.exe",
+          "publisher": "Contoso Ltd.",
+          "publisher_verified": null,
+          "read_at": "2026-12-01T11:59:55Z",
+          "reader": "uia"
+        },
+        "prompt_id": "9e0b0000-0000-4000-8000-000000000610",
+        "requester_basis": "session_user",
+        "sent_by_user": true
+      },
+      "params": null,
+      "reason": "Install the label printer driver",
+      "requester": {
+        "logon_id": "0x00000000000a1b2c",
+        "name": "pat",
+        "session_id": 1,
+        "sid": "S-1-5-21-1004336348-1177238915-682003330-1001"
+      },
+      "route": "native_uac",
+      "ticket": null
+    },
+    "boot_id": "0b0075ed-5eed-4c00-8000-000000000001",
+    "kind": "request",
+    "seq": 3,
+    "v": 1
+  }
+}

@@ -1,0 +1,106 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 21:43:34 -0500
+Subject: [PATCH 12/14] Answer online-status queries with every ID offline
+ unless enabled
+
+OnlineRequest on 21115 needs no token and no server key. Upstream
+answers which of the listed IDs are registered and online, up to about
+5,000 IDs per query within the message bound, so anyone could map which
+device IDs exist and when they are up: the one question about devices
+that the token check (patch 0001) does not cover.
+
+IT-Kajigger and the device module never ask it; the viewer asks only to
+color its list of recent sessions. hbbs now answers with the same
+response shape and every ID offline, and looks nothing up, unless
+ITKJ_ONLINE_STATUS=1. The startup log says which.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/itkj.rs              | 33 +++++++++++++++++++++++++++++++++
+ src/rendezvous_server.rs |  7 +++++++
+ 2 files changed, 40 insertions(+)
+
+diff --git a/src/itkj.rs b/src/itkj.rs
+index 830e850..7a06fa6 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -42,6 +42,7 @@ pub const ENV_SERVER_URL: &str = "ITKJ_SERVER_URL";
+ pub const ENV_ALLOW_NO_TOKEN: &str = "ITKJ_ALLOW_NO_TOKEN";
+ pub const ENV_TOKEN_FAIL_LIMIT: &str = "ITKJ_TOKEN_FAIL_LIMIT";
+ pub const ENV_ALLOW_HTTP_KEY_URL: &str = "ITKJ_ALLOW_HTTP_KEY_URL";
++pub const ENV_ONLINE_STATUS: &str = "ITKJ_ONLINE_STATUS";
+ 
+ const TOKEN_KEY_PATH: &str = "/remote/v1/token-key";
+ /// How often the key is fetched again once one has been obtained.
+@@ -481,6 +482,21 @@ fn fail_limit(value: Option<&str>) -> u32 {
+         .unwrap_or(DEFAULT_FAIL_LIMIT)
+ }
+ 
++/// `1` turns a setting on; anything else, or nothing, leaves it off.
++fn switched_on(value: Option<&str>) -> bool {
++    value.map(str::trim) == Some("1")
++}
++
++static ONLINE_STATUS: Lazy<bool> = Lazy::new(|| switched_on(get_arg_opt(ENV_ONLINE_STATUS).as_deref()));
++
++/// Whether hbbs answers online-status queries (`OnlineRequest` on 21115) truthfully. Off by
++/// default: the query needs no token, so its answer would tell anyone which of the IDs they
++/// list are registered and online, about 5,000 IDs per query. IT-Kajigger and the device module
++/// never ask; the viewer asks only for its list of recent sessions.
++pub fn online_status_enabled() -> bool {
++    *ONLINE_STATUS
++}
++
+ /// Decides where the token key comes from. Called once, before hbbs listens.
+ ///
+ /// `ITKJ_TOKEN_PUBLIC_KEY`, otherwise `ITKJ_SERVER_URL`; with neither, hbbs does not start unless
+@@ -536,6 +552,14 @@ pub fn init() -> ResultType<()> {
+             FAIL_WINDOW.as_secs()
+         );
+     }
++    log::info!(
++        "ITKJ online-status queries are {}",
++        if online_status_enabled() {
++            "answered (ITKJ_ONLINE_STATUS=1)"
++        } else {
++            "answered with every ID offline (ITKJ_ONLINE_STATUS=1 answers them)"
++        }
++    );
+     Ok(())
+ }
+ 
+@@ -1110,6 +1134,15 @@ mod tests {
+         assert!(err.contains("larger"), "{err}");
+     }
+ 
++    #[test]
++    fn switches_are_on_only_with_1() {
++        assert!(switched_on(Some("1")));
++        assert!(switched_on(Some(" 1 ")));
++        for off in [None, Some(""), Some("0"), Some("yes"), Some("true"), Some("Y")] {
++            assert!(!switched_on(off), "{off:?}");
++        }
++    }
++
+     #[test]
+     fn fail_limit_reads_the_setting() {
+         assert_eq!(fail_limit(None), DEFAULT_FAIL_LIMIT);
+diff --git a/src/rendezvous_server.rs b/src/rendezvous_server.rs
+index b00478b..067e17d 100644
+--- a/src/rendezvous_server.rs
++++ b/src/rendezvous_server.rs
+@@ -942,6 +942,13 @@ impl RendezvousServer {
+         peers: Vec<String>,
+     ) -> ResultType<()> {
+         let mut states = BytesMut::zeroed((peers.len() + 7) / 8);
++        // ITKJ: without ITKJ_ONLINE_STATUS=1 every ID reads as offline. The question needs no
++        // token, so the answer would tell anyone which device IDs exist and are online.
++        let peers = if crate::itkj::online_status_enabled() {
++            peers
++        } else {
++            Vec::new()
++        };
+         for (i, peer_id) in peers.iter().enumerate() {
+             if let Some(peer) = self.pm.get_in_memory(peer_id).await {
+                 let elapsed = peer.read().await.last_reg_time.elapsed().as_millis() as i64;

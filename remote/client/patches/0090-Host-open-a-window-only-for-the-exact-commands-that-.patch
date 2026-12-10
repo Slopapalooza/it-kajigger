@@ -1,0 +1,67 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 13:21:51 -0500
+Subject: [PATCH 90/99] Host: open a window only for the exact commands that
+ need one
+
+Patch 0074 lets the host open a window only as the connection window
+(`--cm`) or the setup's install page (`--install`), but it took
+`--install` anywhere on the command line. The UI reads the raw command
+line itself and acts on its first word, so a user of the device could
+start the installed program as `ITKJ-Remote.exe multi_window 1 {...}
+--install` and get a remote desktop, file transfer, terminal, or port
+forwarding window of their choosing from the module's own program.
+Those windows open no session on the host (it takes incoming sessions
+only), but nothing on the host is meant to show them.
+
+The host now opens a window only for exactly `--cm`, `--install`, or
+`--silent --install`. The viewer is unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/itkj.rs | 24 +++++++++++++++++++-----
+ 1 file changed, 19 insertions(+), 5 deletions(-)
+
+diff --git a/src/itkj.rs b/src/itkj.rs
+index c50f002b6..54cc6a850 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -164,11 +164,14 @@ pub fn viewer_adds_virtual_displays() -> bool {
+ 
+ /// Whether the host opens a window for the command line `args` (without the program): the
+ /// connection window (`--cm`, which the server starts as the signed-in user) and the install
+-/// page of the setup file. Upstream opens its main window for anything else, unknown options
+-/// included, and that window syncs and shows the service's settings; patch 0037 refuses it
+-/// what it would read, and the host has no use for it.
++/// page of the setup file (`--install`). Upstream opens its main window for anything else,
++/// unknown options included, and that window syncs and shows the service's settings; patch 0037
++/// refuses it what it would read, and the host has no use for it. Only these exact commands:
++/// the UI reads the raw command line itself and acts on its first word, so `--install` anywhere
++/// else (`multi_window 1 {...} --install`) used to open a session window of the UI's choosing.
+ pub fn host_opens_window(args: &[String]) -> bool {
+-    args.first().is_some_and(|arg| arg == "--cm") || args.iter().any(|arg| arg == "--install")
++    let args: Vec<&str> = args.iter().map(String::as_str).collect();
++    matches!(args.as_slice(), ["--cm"] | ["--install"] | ["--silent", "--install"])
+ }
+ 
+ /// What the viewer does when it starts without a link and is not the installed copy: the setup
+@@ -2057,7 +2060,18 @@ mod tests {
+         assert!(host_opens_window(&args(&["--cm"])));
+         assert!(host_opens_window(&args(&["--install"])));
+         assert!(host_opens_window(&args(&["--silent", "--install"])));
+-        for other in [&[][..], &["--x"], &["--connect", "123456789"], &["--port-forward"], &["--settings"], &["x", "--cm"]] {
++        for other in [
++            &[][..],
++            &["--x"],
++            &["--connect", "123456789"],
++            &["--port-forward"],
++            &["--settings"],
++            &["x", "--cm"],
++            &["multi_window", "1", "{\"type\":0}", "--install"],
++            &["--connect", "123456789", "--install"],
++            &["--install", "--x"],
++            &["--cm", "--install"],
++        ] {
+             assert!(!host_opens_window(&args(other)), "{other:?}");
+         }
+     }

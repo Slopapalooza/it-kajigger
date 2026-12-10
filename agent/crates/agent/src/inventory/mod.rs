@@ -1,0 +1,54 @@
+//! Inventory collectors, one per protocol section.
+
+pub mod encryption;
+pub mod icons;
+pub mod metrics;
+pub mod software;
+pub mod system;
+
+use anyhow::Result;
+use kajigger_common::protocol::Section;
+use serde_json::Value;
+
+/// Options that change how a collector works.
+#[derive(Debug, Clone, Copy)]
+pub struct Options {
+    /// Ask the update service for new updates. When false the patch scan
+    /// reads only what Windows Update already knows on this machine.
+    pub online_patch_scan: bool,
+    /// Include BitLocker recovery passwords in the `encryption` section.
+    pub escrow_recovery_keys: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options {
+            online_patch_scan: true,
+            escrow_recovery_keys: false,
+        }
+    }
+}
+
+/// Collects one section and returns its `data` document.
+pub async fn collect(section: Section, options: Options) -> Result<Value> {
+    match section {
+        Section::System => system::collect().await,
+        // Known only to the running agent, which reports it itself (see `Core::collect_and_send`).
+        Section::Remote => anyhow::bail!("the remote section is reported by the running agent"),
+        Section::Jit => anyhow::bail!("the jit section is reported by the running agent"),
+        Section::Software => software::collect().await,
+        Section::Patches => crate::updates::scan(options.online_patch_scan).await,
+        Section::Antivirus => crate::defender::collect_antivirus().await,
+        Section::Threats => crate::defender::collect_threats().await,
+        Section::Encryption => encryption::collect(options.escrow_recovery_keys).await,
+    }
+}
+
+/// Heartbeat metrics as JSON (for the `collect metrics` developer command).
+pub async fn collect_metrics() -> Result<Value> {
+    let collector = std::sync::Arc::new(std::sync::Mutex::new(metrics::MetricsCollector::new()));
+    let metrics = metrics::sample(&collector)
+        .await
+        .ok_or_else(|| anyhow::anyhow!("the metrics could not be sampled"))?;
+    Ok(serde_json::to_value(metrics)?)
+}

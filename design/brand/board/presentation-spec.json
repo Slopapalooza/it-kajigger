@@ -1,0 +1,37 @@
+{
+  "brand": "IT-Kajigger",
+  "tagline": "Open-source RMM and PSA for managed service providers",
+  "brief": "IT-Kajigger puts health first: few clicks, the fix next to the problem. Its agent, remote access, and just-in-time admin tools sit on client machines, so the brand has to look friendly to the person at the keyboard and still tell a technician the state of the device at a glance.",
+  "adjectives": ["approachable", "trustworthy", "handy", "health first"],
+  "criteria": "Success: one family for the server and every endpoint tool, readable at 16 px in the Windows tray on light and dark taskbars, status visible in the icon itself, works in one color.",
+  "industry": "software",
+  "nav": ["Health", "Devices", "Tickets"],
+  "brand_color": "#6B4EFF",
+  "tile_color": "#1B1640",
+  "greyscale": false,
+  "final": true,
+  "designer": "IT-Kajigger project",
+  "concepts": [
+    {
+      "name": "Gizmo with Lights",
+      "symbol": "../logo/itkj-symbol.svg",
+      "lockup": "../logo/it-kajigger-horizontal.svg",
+      "stacked": "../logo/it-kajigger-stacked.svg",
+      "avatar": "../logo/itkj-symbol.svg",
+      "symbol_on_tile": "../logo/itkj-symbol.svg",
+      "lockup_on_tile": "../logo/it-kajigger-horizontal-on-dark.svg",
+      "stacked_on_tile": "../logo/it-kajigger-stacked-on-dark.svg",
+      "symbol_on_dark": "../logo/itkj-symbol.svg",
+      "lockup_on_dark": "../logo/it-kajigger-horizontal-on-dark.svg",
+      "stacked_on_dark": "../logo/it-kajigger-stacked-on-dark.svg",
+      "idea": "One violet gizmo: what it wears says which product, and the color of what it wears is the status light.",
+      "rationale": [
+        "The antenna light is the device's health, so the tray icon reports status without a badge",
+        "The name's three dots are the same lights: healthy, attention, alert",
+        "Violet is the brand and never a status color, so brand and alerts cannot be confused",
+        "New tools join the family by changing the gear, not the character"
+      ]
+    }
+  ],
+  "recommendation": "Gizmo with Lights is the approved direction. Antenna for the Endpoint Agent, headset for Remote, a borrowed crown for JIT Admin."
+}

@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 21:44:46 -0500
+Subject: [PATCH 33/54] Packer: load libraries from System32 only
+
+The setup file is typically started from a downloads folder, and by
+default Windows looks for a library the program needs in the program's
+own folder first. A library of the right name that lies there (left
+by an earlier download, for example) was loaded into the setup, which
+technicians may run as administrator.
+
+The packer is now linked with /DEPENDENTLOADFLAG:LOAD_LIBRARY_SEARCH_SYSTEM32
+(the libraries it imports come from System32), and it calls
+SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) before anything
+else (so do the libraries it loads later). The program it unpacks and
+starts keeps the usual search order: its own libraries live next to it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ libs/portable/build.rs    | 6 ++++++
+ libs/portable/src/main.rs | 8 ++++++++
+ 2 files changed, 14 insertions(+)
+
+diff --git a/libs/portable/build.rs b/libs/portable/build.rs
+index 74e7cc70e..14b6d84e3 100644
+--- a/libs/portable/build.rs
++++ b/libs/portable/build.rs
+@@ -1,4 +1,10 @@
+ fn main() {
++    // ITKJ: the setup file is usually started from a downloads folder, where anything else
++    // can lie next to it. Have Windows look for the libraries it imports in System32 only
++    // (LOAD_LIBRARY_SEARCH_SYSTEM32), never in the folder of the setup file.
++    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
++        println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
++    }
+     #[cfg(windows)]
+     {
+         use std::io::Write;
+diff --git a/libs/portable/src/main.rs b/libs/portable/src/main.rs
+index 049eca90e..8da5f63f0 100644
+--- a/libs/portable/src/main.rs
++++ b/libs/portable/src/main.rs
+@@ -277,6 +277,14 @@ fn execute(path: PathBuf, args: Vec<String>, _ui: bool) {
+ }
+ 
+ fn main() -> Result<(), String> {
++    // ITKJ: libraries loaded at run time come from System32 only, not from the folder the
++    // setup file was started in (see also `/DEPENDENTLOADFLAG` in build.rs).
++    #[cfg(windows)]
++    unsafe {
++        winapi::um::libloaderapi::SetDefaultDllDirectories(
++            winapi::um::libloaderapi::LOAD_LIBRARY_SEARCH_SYSTEM32,
++        );
++    }
+     let mut args = Vec::new();
+     let mut arg_exe = Default::default();
+     let mut i = 0;

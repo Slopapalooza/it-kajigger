@@ -1,0 +1,86 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 22:03:04 -0500
+Subject: [PATCH 48/54] Host: hand connections only to a connection window in
+ the server's own session
+
+The connection manager's pipe has a fixed, machine-wide name. The
+device's server process (SYSTEM) connects to whatever serves it, and
+starts the real connection window only when nothing does; it never
+checked who that was. A user in another Windows session (a terminal
+server, fast user switching) could serve the pipe first. Since the
+previous commits such a process can no longer accept a connection that
+lacks the session password, but it still got every connection's
+sign-in, the chat in both directions, and the files the technician
+sends or fetches (file transfers run in the connection manager), and
+for a prompted session it could accept on behalf of the person at the
+console, who never saw a window.
+
+On the host the server process now connects to that pipe only when it
+is served from its own Windows session by this same program.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/ipc.rs         | 11 +++++++++++
+ src/ipc/windows.rs | 26 ++++++++++++++++++++++++++
+ 2 files changed, 37 insertions(+)
+
+diff --git a/src/ipc.rs b/src/ipc.rs
+index 763e4b5e0..22699a00d 100644
+--- a/src/ipc.rs
++++ b/src/ipc.rs
+@@ -1651,6 +1651,17 @@ pub async fn connect(ms_timeout: u64, postfix: &str) -> ResultType<ConnectionTmp
+             .await??,
+         ));
+     }
++    // ITKJ Remote: see `ipc_windows::ensure_cm_server`.
++    #[cfg(windows)]
++    if postfix == "_cm" && crate::itkj::is_host() {
++        let path = Config::ipc_path(postfix);
++        let client = timeout(ms_timeout, Endpoint::connect(&path)).await??;
++        if let Err(error) = ipc_windows::ensure_cm_server(&client) {
++            log::warn!("Refused the connection manager's pipe: {error}");
++            return Err(error);
++        }
++        return Ok(ConnectionTmpl::new(client));
++    }
+     #[cfg(any(target_os = "linux", target_os = "macos"))]
+     {
+         let use_user_main_ipc = USE_USER_MAIN_IPC.with(|use_user_main| use_user_main.get());
+diff --git a/src/ipc/windows.rs b/src/ipc/windows.rs
+index b98729c8f..20f145f6d 100644
+--- a/src/ipc/windows.rs
++++ b/src/ipc/windows.rs
+@@ -133,6 +133,32 @@ fn ensure_server(client: &ConnectionClient, require_system: bool) -> ResultType<
+     Ok(())
+ }
+ 
++/// ITKJ Remote: authenticates the connection manager's pipe before the server process (SYSTEM)
++/// hands it a connection. The name is fixed and machine-wide, and the server process uses
++/// whatever serves it, starting the real connection window only when nothing does. A user in
++/// another Windows session (a terminal server, fast user switching) could serve it first: they
++/// would get every connection's sign-in, its chat, and the files the technician sends or fetches
++/// (file transfers run in the connection manager), and could accept a session for the person at
++/// the console, who would see no window at all. The real connection manager is this program,
++/// started in the server's own session.
++pub(super) fn ensure_cm_server(client: &ConnectionClient) -> ResultType<()> {
++    let pipe = HANDLE(client.as_raw_handle());
++    let mut pid = 0;
++    unsafe { GetNamedPipeServerProcessId(pipe, &mut pid) }
++        .context("Failed to resolve the connection manager's process")?;
++    if pid == 0 {
++        bail!("The connection manager's process is unavailable");
++    }
++    let mut session = 0;
++    unsafe { GetNamedPipeServerSessionId(pipe, &mut session) }
++        .context("Failed to resolve the connection manager's session")?;
++    if platform::get_current_process_session_id() != Some(session) {
++        bail!("The connection manager's pipe is served from another session");
++    }
++    super::ipc_auth::ensure_peer_executable_matches_current_by_pid_opt(Some(pid), "_cm")?;
++    Ok(())
++}
++
+ fn ensure_pipe_security(pipe: HANDLE, require_system: bool) -> ResultType<bool> {
+     let mut owner = PSID::default();
+     let mut dacl = std::ptr::null_mut();

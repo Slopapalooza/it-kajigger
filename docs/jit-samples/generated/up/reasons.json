@@ -1,0 +1,1250 @@
+{
+  "already_consumed": {
+    "attempt_update": {
+      "payload": {
+        "key_id": "3097e2dee2cb4a34",
+        "signature": "9WZ9rLTak7hTO+ZCwc6wQ5xYU4Tc6hH7KC89U/r46bRI+AqJRYrBIT+HNM6i0o9DUwn1MLNFRYS5HAE1Stj2Bg==",
+        "statement": "eyJ2IjoxLCJzZXEiOjExLCJraW5kIjoiYXR0ZW1wdF91cGRhdGUiLCJhdCI6IjIwMjYtMTItMDFUMTI6MDA6MDBaIiwiYm9vdF9pZCI6IjBiMDA3NWVkLTVlZWQtNGMwMC04MDAwLTAwMDAwMDAwMDAwMSIsImJvZHkiOnsiYXQiOiIyMDI2LTEyLTAxVDEyOjAwOjAwWiIsImF0dGVtcHRfaWQiOiJhNzdlMzk3MC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDA2MDEiLCJncmFudF9pZCI6bnVsbCwibGVhc2VfaWQiOm51bGwsImxvY2FsX2lkIjoiMWEwY2ExYTAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwNTAxIiwibWVzc2FnZSI6IlRoZSBhcHByb3ZhbCB3YXMgd2l0aGRyYXduLiIsInJlYXNvbl9jb2RlIjoiYWxyZWFkeV9jb25zdW1lZCIsInN0YXRlIjoic3RhbGUifX0="
+      },
+      "statement": {
+        "at": "2026-12-01T12:00:00Z",
+        "body": {
+          "at": "2026-12-01T12:00:00Z",
+          "attempt_id": "a77e3970-0000-4000-8000-000000000601",
+          "grant_id": null,
+          "lease_id": null,
+          "local_id": "1a0ca1a0-0000-4000-8000-000000000501",
+          "message": "The approval was withdrawn.",
+          "reason_code": "already_consumed",
+          "state": "stale"
+        },
+        "boot_id": "0b0075ed-5eed-4c00-8000-000000000001",
+        "kind": "attempt_update",
+        "seq": 11,
+        "v": 1
+      }
+    },
+    "grant_state": {
+      "payload": {
+        "key_id": "3097e2dee2cb4a34",
+        "signature": "C1vUkdLZCcVbdLbbpBvsy5iNw52JEPbBo/KDlBZ8N8UsPH9Z2RYL52oBekKsOW6rQGfndI1GAvAogX4UCLQnBA==",
+        "statement": "eyJ2IjoxLCJzZXEiOjEyLCJraW5kIjoiZ3JhbnRfc3RhdGUiLCJhdCI6IjIwMjYtMTItMDFUMTI6MDA6MDBaIiwiYm9vdF9pZCI6IjBiMDA3NWVkLTVlZWQtNGMwMC04MDAwLTAwMDAwMDAwMDAwMSIsImJvZHkiOnsiYXQiOiIyMDI2LTEyLTAxVDEyOjAwOjAwWiIsImF0dGVtcHRfaWQiOiJhNzdlMzk3MC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDA2MDEiLCJncmFudF9pZCI6IjYyYTQ3MDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDYwMSIsInJlYXNvbl9jb2RlIjoiYWxyZWFkeV9jb25zdW1lZCIsInNsb3RfaWQiOiI1MTA3YTBhMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJzdGF0ZSI6InZvaWQifX0="
+      },
+      "statement": {
+        "at": "2026-12-01T12:00:00Z",
+        "body": {
+          "at": "2026-12-01T12:00:00Z",
+          "attempt_id": "a77e3970-0000-4000-8000-000000000601",
+          "grant_id": "62a47000-0000-4000-8000-000000000601",
+          "reason_code": "already_consumed",
+          "slot_id": "5107a0a0-0000-4000-8000-000000000001",
+          "state": "void"
+        },
+        "boot_id": "0b0075ed-5eed-4c00-8000-000000000001",
+        "kind": "grant_state",
+        "seq": 12,
+        "v": 1
+      }
+    }
+  },
+  "approval_expired": {
+    "attempt_update": {
+      "payload": {
+        "key_id": "3097e2dee2cb4a34",
+        "signature": "Hmjkf3vnK8fLZPxfRMp62U5sJKvLSIJ1s5pY5kZ+vuiJGFKtZiKgKxVzqThUnNOR6aTeca1Gda5uB9ImlUHZAQ==",
+        "statement": "eyJ2IjoxLCJzZXEiOjEzLCJraW5kIjoiYXR0ZW1wdF91cGRhdGUiLCJhdCI6IjIwMjYtMTItMDFUMTI6MDA6MDBaIiwiYm9vdF9pZCI6IjBiMDA3NWVkLTVlZWQtNGMwMC04MDAwLTAwMDAwMDAwMDAwMSIsImJvZHkiOnsiYXQiOiIyMDI2LTEyLTAxVDEyOjAwOjAwWiIsImF0dGVtcHRfaWQiOiJhNzdlMzk3MC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDA2MDEiLCJncmFudF9pZCI6bnVsbCwibGVhc2VfaWQiOm51bGwsImxvY2FsX2lkIjoiMWEwY2ExYTAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwNTAxIiwibWVzc2FnZSI6IlRoZSBhcHByb3ZhbCB3YXMgd2l0aGRyYXduLiIsInJlYXNvbl9jb2RlIjoiYXBwcm92YWxfZXhwaXJlZCIsInN0YXRlIjoic3RhbGUifX0="
+      },
+      "statement": {
+        "at": "2026-12-01T12:00:00Z",
+        "body": {
+          "at": "2026-12-01T12:00:00Z",
+          "attempt_id": "a77e3970-0000-4000-8000-000000000601",
+          "grant_id": null,
+          "lease_id": null,
+          "local_id": "1a0ca1a0-0000-4000-8000-000000000501",
+          "message": "The approval was withdrawn.",
+          "reason_code": "approval_expired",
+          "state": "stale"
+        },
+        "boot_id": "0b0075ed-5eed-4c00-8000-000000000001",
+        "kind": "attempt_update",
+        "seq": 13,
+        "v": 1
+      }
+    },
+    "grant_state": {
+      "payload": {
+        "key_id": "3097e2dee2cb4a34",
+        "signature": "cu8x01tPUUx65/a6DaglIsQdwsl5mp28F18FFpl0ADrViE/2ICywB4xUP3wV+lcrArmhNWWLTocfU3U5V5NlCA==",
+        "statement": "eyJ2IjoxLCJzZXEiOjE0LCJraW5kIjoiZ3JhbnRfc3RhdGUiLCJhdCI6IjIwMjYtMTItMDFUMTI6MDA6MDBaIiwiYm9vdF9pZCI6IjBiMDA3NWVkLTVlZWQtNGMwMC04MDAwLTAwMDAwMDAwMDAwMSIsImJvZHkiOnsiYXQiOiIyMDI2LTEyLTAxVDEyOjAwOjAwWiIsImF0dGVtcHRfaWQiOiJhNzdlMzk3MC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDA2MDEiLCJncmFudF9pZCI6IjYyYTQ3MDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDYwMSIsInJlYXNvbl9jb2RlIjoiYXBwcm92YWxfZXhwaXJlZCIsInNsb3RfaWQiOiI1MTA3YTBhMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJzdGF0ZSI6InZvaWQifX0="
+      },
+      "statement": {
+        "at": "2026-12-01T12:00:00Z",
+        "body": {
+          "at": "2026-12-01T12:00:00Z",
+          "attempt_id": "a77e3970-0000-4000-8000-000000000601",
+          "grant_id": "62a47000-0000-4000-8000-000000000601",
+          "reason_code": "approval_expired",
+          "slot_id": "5107a0a0-0000-4000-8000-000000000001",
+          "state": "void"
+        },
+        "boot_id": "0b0075ed-5eed-4c00-8000-000000000001",
+        "kind": "grant_state",
+        "seq": 14,
+        "v": 1
+      }
+    }
+  },
+  "authentication_required": {
+    "attempt_update": {
+      "payload": {
+        "key_id": "3097e2dee2cb4a34",
+        "signature": "3ZizgxtiEOeniB4j956j0kZ0xK0HWT51jYjlifgZFz2y3dqBMXryF0ifB0jqy6Mj5lMy6pCpIHbyfHqSRjdFCw==",
+        "statement": "eyJ2IjoxLCJzZXEiOjE1LCJraW5kIjoiYXR0ZW1wdF91cGRhdGUiLCJhdCI6IjIwMjYtMTItMDFUMTI6MDA6MDBaIiwiYm9vdF9pZCI6IjBiMDA3NWVkLTVlZWQtNGMwMC04MDAwLTAwMDAwMDAwMDAwMSIsImJvZHkiOnsiYXQiOiIyMDI2LTEyLTAxVDEyOjAwOjAwWiIsImF0dGVtcHRfaWQiOiJhNzdlMzk3MC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDA2MDEiLCJncmFudF9pZCI6bnVsbCwibGVhc2VfaWQiOm51bGwsImxvY2FsX2lkIjoiMWEwY2ExYTAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwNTAxIiwibWVzc2FnZSI6IlRoZSBhcHByb3ZhbCB3YXMgd2l0aGRyYXduLiIsInJlYXNvbl9jb2RlIjoiYXV0aGVudGljYXRpb25fcmVxdWlyZWQiLCJzdGF0ZSI6InN0YWxlIn19"
+      },
+      "statement": {
+        "at": "2026-12-01T12:00:00Z",
+        "body": {
+          "at": "2026-12-01T12:00:00Z",
+          "attempt_id": "a77e3970-0000-4000-8000-000000000601",
+          "grant_id": null,
+          "lease_id": null,
+          "local_id": "1a0ca1a0-0000-4000-8000-000000000501",
+          "message": "The approval was withdrawn.",
+          "reason_code": "authentication_required",
+          "state": "stale"
+        },
+        "boot_id": "0b0075ed-5eed-4c00-8000-000000000001",
+        "kind": "attempt_update",
+        "seq": 15,
+        "v": 1
+      }
+    },
+    "grant_state": {
+      "payload": {
+        "key_id": "3097e2dee2cb4a34",
+        "signature": "uaW07GIL262+ufSgKSIoKp1/EywYvueLzCNehaLNYGyti28PqEdRevefnRn4iC3zRVKX7gN3qZ9m49HgrWcnBA==",
+        "statement": "eyJ2IjoxLCJzZXEiOjE2LCJraW5kIjoiZ3JhbnRfc3RhdGUiLCJhdCI6IjIwMjYtMTItMDFUMTI6MDA6MDBaIiwiYm9vdF9pZCI6IjBiMDA3NWVkLTVlZWQtNGMwMC04MDAwLTAwMDAwMDAwMDAwMSIsImJvZHkiOnsiYXQiOiIyMDI2LTEyLTAxVDEyOjAwOjAwWiIsImF0dGVtcHRfaWQiOiJhNzdlMzk3MC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDA2MDEiLCJncmFudF9pZCI6IjYyYTQ3MDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDYwMSIsInJlYXNvbl9jb2RlIjoiYXV0aGVudGljYXRpb25fcmVxdWlyZWQiLCJzbG90X2lkIjoiNTEwN2EwYTAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDAxIiwic3RhdGUiOiJ2b2lkIn19"
+      },
+      "statement": {
+        "at": "2026-12-01T12:00:00Z",
+        "body": {
+          "at": "2026-12-01T12:00:00Z",
+          "attempt_id": "a77e3970-0000-4000-8000-000000000601",
+          "grant_id": "62a47000-0000-4000-8000-000000000601",
+          "reason_code": "authentication_required",
+          "slot_id": "5107a0a0-0000-4000-8000-000000000001",
+          "state": "void"
+        },
+        "boot_id": "0b0075ed-5eed-4c00-8000-000000000001",
+        "kind": "grant_state",
+        "seq": 16,
+        "v": 1
+      }
+    }
+  },
+  "bad_request": {
+    "attempt_update": {
+      "payload": {
+        "key_id": "3097e2dee2cb4a34",
+        "signature": "tEN3kTbVxZZHFKyQgkqJNUV6c2DOUOWfFVXmMvJ8zfW2hsYLu6GKJLI+yJHbjSVIwGSpdcrW+FR+wY6fFtBQBQ==",
+        "statement": "eyJ2IjoxLCJzZXEiOjE3LCJraW5kIjoiYXR0ZW1wdF91cGRhdGUiLCJhdCI6IjIwMjYtMTItMDFUMTI6MDA6MDBaIiwiYm9vdF9pZCI6IjBiMDA3NWVkLTVlZWQtNGMwMC04MDAwLTAwMDAwMDAwMDAwMSIsImJvZHkiOnsiYXQiOiIyMDI2LTEyLTAxVDEyOjAwOjAwWiIsImF0dGVtcHRfaWQiOiJhNzdlMzk3MC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDA2MDEiLCJncmFudF9pZCI6bnVsbCwibGVhc2VfaWQiOm51bGwsImxvY2FsX2lkIjoiMWEwY2ExYTAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwNTAxIiwibWVzc2FnZSI6IlRoZSBhcHByb3ZhbCB3YXMgd2l0aGRyYXduLiIsInJlYXNvbl9jb2RlIjoiYmFkX3JlcXVlc3QiLCJzdGF0ZSI6InN0YWxlIn19"
+      },
+      "statement": {
+        "at": "2026-12-01T12:00:00Z",
+        "body": {
+          "at": "2026-12-01T12:00:00Z",
+          "attempt_id": "a77e3970-0000-4000-8000-000000000601",
+          "grant_id": null,
+          "lease_id": null,
+          "local_id": "1a0ca1a0-0000-4000-8000-000000000501",
+          "message": "The approval was withdrawn.",
+          "reason_code": "bad_request",
+          "state": "stale"
+        },
+        "boot_id": "0b0075ed-5eed-4c00-8000-000000000001",
+        "kind": "attempt_update",
+        "seq": 17,
+        "v": 1
+      }
+    },
+    "grant_state": {
+      "payload": {
+        "key_id": "3097e2dee2cb4a34",
+        "signature": "4PYXCYjrL5Mz1Ti8pcIQ1YEzQzg/4SnAxwvJSUcX6w5mIXn4xEpu0ei3Guy02+CccfF7NyEDeyib68v6sJz0BQ==",
+        "statement": "eyJ2IjoxLCJzZXEiOjE4LCJraW5kIjoiZ3JhbnRfc3RhdGUiLCJhdCI6IjIwMjYtMTItMDFUMTI6MDA6MDBaIiwiYm9vdF9pZCI6IjBiMDA3NWVkLTVlZWQtNGMwMC04MDAwLTAwMDAwMDAwMDAwMSIsImJvZHkiOnsiYXQiOiIyMDI2LTEyLTAxVDEyOjAwOjAwWiIsImF0dGVtcHRfaWQiOiJhNzdlMzk3MC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDA2MDEiLCJncmFudF9pZCI6IjYyYTQ3MDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDYwMSIsInJlYXNvbl9jb2RlIjoiYmFkX3JlcXVlc3QiLCJzbG90X2lkIjoiNTEwN2EwYTAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDAxIiwic3RhdGUiOiJ2b2lkIn19"
+      },
+      "statement": {
+        "at": "2026-12-01T12:00:00Z",
+        "body": {
+          "at": "2026-12-01T12:00:00Z",
+          "attempt_id": "a77e3970-0000-4000-8000-000000000601",
+          "grant_id": "62a47000-0000-4000-8000-000000000601",
+          "reason_code": "bad_request",
+          "slot_id": "5107a0a0-0000-4000-8000-000000000001",
+          "state": "void"
+        },
+        "boot_id": "0b0075ed-5eed-4c00-8000-000000000001",
+        "kind": "grant_state",
+        "seq": 18,
+        "v": 1
+      }
+    }
+  },
+  "changed_artifact": {
+    "attempt_update": {
+      "payload": {
+        "key_id": "3097e2dee2cb4a34",
+        "signature": "3uK2BboDH3/8VWN3i1b0xnq3QMCVVxt5LlkfwVO3eVfZeMV8AVJepqd6Jb+7ic7tKUoDcRzNKkHXexZ7XONtDg==",
+        "statement": "eyJ2IjoxLCJzZXEiOjE5LCJraW5kIjoiYXR0ZW1wdF91cGRhdGUiLCJhdCI6IjIwMjYtMTItMDFUMTI6MDA6MDBaIiwiYm9vdF9pZCI6IjBiMDA3NWVkLTVlZWQtNGMwMC04MDAwLTAwMDAwMDAwMDAwMSIsImJvZHkiOnsiYXQiOiIyMDI2LTEyLTAxVDEyOjAwOjAwWiIsImF0dGVtcHRfaWQiOiJhNzdlMzk3MC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDA2MDEiLCJncmFudF9pZCI6bnVsbCwibGVhc2VfaWQiOm51bGwsImxvY2FsX2lkIjoiMWEwY2ExYTAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwNTAxIiwibWVzc2FnZSI6IlRoZSBhcHByb3ZhbCB3YXMgd2l0aGRyYXduLiIsInJlYXNvbl9jb2RlIjoiY2hhbmdlZF9hcnRpZmFjdCIsInN0YXRlIjoic3RhbGUifX0="
+      },
+      "statement": {
+        "at": "2026-12-01T12:00:00Z",
+        "body": {
+          "at": "2026-12-01T12:00:00Z",
+          "attempt_id": "a77e3970-0000-4000-8000-000000000601",
+          "grant_id": null,
+          "lease_id": null,
+          "local_id": "1a0ca1a0-0000-4000-8000-000000000501",
+          "message": "The approval was withdrawn.",
+          "reason_code": "changed_artifact",
+          "state": "stale"
+        },
+        "boot_id": "0b0075ed-5eed-4c00-8000-000000000001",
+        "kind": "attempt_update",
+        "seq": 19,
+        "v": 1
+      }
+    },
+    "grant_state": {
+      "payload": {
+        "key_id": "3097e2dee2cb4a34",
+        "signature": "OlB2rm+GzqgEbOxrWxkNuEDLTrIB9MUFmZw7bf8GBZ97e8v9hKAqltJLy7IO++U4qGPjVdMaAi5eza9kZ3ZzAQ==",
+        "statement": "eyJ2IjoxLCJzZXEiOjIwLCJraW5kIjoiZ3JhbnRfc3RhdGUiLCJhdCI6IjIwMjYtMTItMDFUMTI6MDA6MDBaIiwiYm9vdF9pZCI6IjBiMDA3NWVkLTVlZWQtNGMwMC04MDAwLTAwMDAwMDAwMDAwMSIsImJvZHkiOnsiYXQiOiIyMDI2LTEyLTAxVDEyOjAwOjAwWiIsImF0dGVtcHRfaWQiOiJhNzdlMzk3MC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDA2MDEiLCJncmFudF9pZCI6IjYyYTQ3MDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDYwMSIsInJlYXNvbl9jb2RlIjoiY2hhbmdlZF9hcnRpZmFjdCIsInNsb3RfaWQiOiI1MTA3YTBhMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJzdGF0ZSI6InZvaWQifX0="
+      },
+      "statement": {
+        "at": "2026-12-01T12:00:00Z",
+        "body": {
+          "at": "2026-12-01T12:00:00Z",
+          "attempt_id": "a77e3970-0000-4000-8000-000000000601",
+          "grant_id": "62a47000-0000-4000-8000-000000000601",
+          "reason_code": "changed_artifact",
+          "slot_id": "5107a0a0-0000-4000-8000-000000000001",
+          "state": "void"
+        },
+        "boot_id": "0b0075ed-5eed-4c00-8000-000000000001",
+        "kind": "grant_state",
+        "seq": 20,
+        "v": 1
+      }
+    }
+  },
+  "changed_session": {
+    "attempt_update": {
+      "payload": {
+        "key_id": "3097e2dee2cb4a34",
+        "signature": "yGGMKg9JHBqY3h7GchRtzqk3JTi8sjvGP91FMhLy4+ICEM/fiDtC4A7r5nkL2gl/bpmTmx+ik/wGaS1Ttq8IBg==",
+        "statement": "eyJ2IjoxLCJzZXEiOjIxLCJraW5kIjoiYXR0ZW1wdF91cGRhdGUiLCJhdCI6IjIwMjYtMTItMDFUMTI6MDA6MDBaIiwiYm9vdF9pZCI6IjBiMDA3NWVkLTVlZWQtNGMwMC04MDAwLTAwMDAwMDAwMDAwMSIsImJvZHkiOnsiYXQiOiIyMDI2LTEyLTAxVDEyOjAwOjAwWiIsImF0dGVtcHRfaWQiOiJhNzdlMzk3MC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDA2MDEiLCJncmFudF9pZCI6bnVsbCwibGVhc2VfaWQiOm51bGwsImxvY2FsX2lkIjoiMWEwY2ExYTAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwNTAxIiwibWVzc2FnZSI6IlRoZSBhcHByb3ZhbCB3YXMgd2l0aGRyYXduLiIsInJlYXNvbl9jb2RlIjoiY2hhbmdlZF9zZXNzaW9uIiwic3RhdGUiOiJzdGFsZSJ9fQ=="
+      },
+      "statement": {
+        "at": "2026-12-01T12:00:00Z",
+        "body": {
+          "at": "2026-12-01T12:00:00Z",
+          "attempt_id": "a77e3970-0000-4000-8000-000000000601",
+          "grant_id": null,
+          "lease_id": null,
+          "local_id": "1a0ca1a0-0000-4000-8000-000000000501",
+          "message": "The approval was withdrawn.",
+          "reason_code": "changed_session",
+          "state": "stale"
+        },
+        "boot_id": "0b0075ed-5eed-4c00-8000-000000000001",
+        "kind": "attempt_update",
+        "seq": 21,
+        "v": 1
+      }
+    },
+    "grant_state": {
+      "payload": {
+        "key_id": "3097e2dee2cb4a34",
+        "signature": "jWgE1VvTiOKe57Ej8SJ2jhq1Z1IkBFwDvoRICbZmuefw3wq1tg1oF4+wzpNW5K9Kt1mCDVEUPOjHDFO10sRnBA==",
+        "statement": "eyJ2IjoxLCJzZXEiOjIyLCJraW5kIjoiZ3JhbnRfc3RhdGUiLCJhdCI6IjIwMjYtMTItMDFUMTI6MDA6MDBaIiwiYm9vdF9pZCI6IjBiMDA3NWVkLTVlZWQtNGMwMC04MDAwLTAwMDAwMDAwMDAwMSIsImJvZHkiOnsiYXQiOiIyMDI2LTEyLTAxVDEyOjAwOjAwWiIsImF0dGVtcHRfaWQiOiJhNzdlMzk3MC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDA2MDEiLCJncmFudF9pZCI6IjYyYTQ3MDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDYwMSIsInJlYXNvbl9jb2RlIjoiY2hhbmdlZF9zZXNzaW9uIiwic2xvdF9pZCI6IjUxMDdhMGEwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMSIsInN0YXRlIjoidm9pZCJ9fQ=="
+      },
+      "statement": {
+        "at": "2026-12-01T12:00:00Z",
+        "body": {
+          "at": "2026-12-01T12:00:00Z",
+          "attempt_id": "a77e3970-0000-4000-8000-000000000601",
+          "grant_id": "62a47000-0000-4000-8000-000000000601",
+          "reason_code": "changed_session",
+          "slot_id": "5107a0a0-0000-4000-8000-000000000001",
+          "state": "void"
+        },
+        "boot_id": "0b0075ed-5eed-4c00-8000-000000000001",
+        "kind": "grant_state",
+        "seq": 22,
+        "v": 1
+      }
+    }
+  },
+  "connectivity_required": {
+    "attempt_update": {
+      "payload": {
+        "key_id": "3097e2dee2cb4a34",
+        "signature": "UjDpAI3kX92WEUNjWIKpNJeoc/OJH6dQaLbpol/inVjDwnlJ6BPld0QpF02cmRllnmUmCWSh0iNmxue9BQImAw==",
+        "statement": "eyJ2IjoxLCJzZXEiOjIzLCJraW5kIjoiYXR0ZW1wdF91cGRhdGUiLCJhdCI6IjIwMjYtMTItMDFUMTI6MDA6MDBaIiwiYm9vdF9pZCI6IjBiMDA3NWVkLTVlZWQtNGMwMC04MDAwLTAwMDAwMDAwMDAwMSIsImJvZHkiOnsiYXQiOiIyMDI2LTEyLTAxVDEyOjAwOjAwWiIsImF0dGVtcHRfaWQiOiJhNzdlMzk3MC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDA2MDEiLCJncmFudF9pZCI6bnVsbCwibGVhc2VfaWQiOm51bGwsImxvY2FsX2lkIjoiMWEwY2ExYTAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwNTAxIiwibWVzc2FnZSI6IlRoZSBhcHByb3ZhbCB3YXMgd2l0aGRyYXduLiIsInJlYXNvbl9jb2RlIjoiY29ubmVjdGl2aXR5X3JlcXVpcmVkIiwic3RhdGUiOiJzdGFsZSJ9fQ=="
+      },
+      "statement": {
+        "at": "2026-12-01T12:00:00Z",
+        "body": {
+          "at": "2026-12-01T12:00:00Z",
+          "attempt_id": "a77e3970-0000-4000-8000-000000000601",
+          "grant_id": null,
+          "lease_id": null,
+          "local_id": "1a0ca1a0-0000-4000-8000-000000000501",
+          "message": "The approval was withdrawn.",
+          "reason_code": "connectivity_required",
+          "state": "stale"
+        },
+        "boot_id": "0b0075ed-5eed-4c00-8000-000000000001",
+        "kind": "attempt_update",
+        "seq": 23,
+        "v": 1
+      }
+    },
+    "grant_state": {
+      "payload": {
+        "key_id": "3097e2dee2cb4a34",
+        "signature": "pzi8a2iqSv9hPgS6bbturD9l08UdhRvKQ26gJhfG5Ye5BV4zanIvb7gnvuEwE3N3jNPY8Tuq/JyUYZr/47/zDw==",
+        "statement": "eyJ2IjoxLCJzZXEiOjI0LCJraW5kIjoiZ3JhbnRfc3RhdGUiLCJhdCI6IjIwMjYtMTItMDFUMTI6MDA6MDBaIiwiYm9vdF9pZCI6IjBiMDA3NWVkLTVlZWQtNGMwMC04MDAwLTAwMDAwMDAwMDAwMSIsImJvZHkiOnsiYXQiOiIyMDI2LTEyLTAxVDEyOjAwOjAwWiIsImF0dGVtcHRfaWQiOiJhNzdlMzk3MC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDA2MDEiLCJncmFudF9pZCI6IjYyYTQ3MDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDYwMSIsInJlYXNvbl9jb2RlIjoiY29ubmVjdGl2aXR5X3JlcXVpcmVkIiwic2xvdF9pZCI6IjUxMDdhMGEwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMSIsInN0YXRlIjoidm9pZCJ9fQ=="
+      },
+      "statement": {
+        "at": "2026-12-01T12:00:00Z",
+        "body": {
+          "at": "2026-12-01T12:00:00Z",
+          "attempt_id": "a77e3970-0000-4000-8000-000000000601",
+          "grant_id": "62a47000-0000-4000-8000-000000000601",
+          "reason_code": "connectivity_required",
+          "slot_id": "5107a0a0-0000-4000-8000-000000000001",
+          "state": "void"
+        },
+        "boot_id": "0b0075ed-5eed-4c00-8000-000000000001",
+        "kind": "grant_state",
+        "seq": 24,
+        "v": 1
+      }
+    }
+  },
+  "consumer_unverified": {
+    "attempt_update": {
+      "payload": {
+        "key_id": "3097e2dee2cb4a34",
+        "signature": "UrF0INZZanSWr4KFCBAkQJoQBCq38NPw527Zo3GHF3zGGBmzs1q028n2YYyQqNaLc6ZXuCckPXFH1XuIhjDVCA==",
+        "statement": "eyJ2IjoxLCJzZXEiOjI1LCJraW5kIjoiYXR0ZW1wdF91cGRhdGUiLCJhdCI6IjIwMjYtMTItMDFUMTI6MDA6MDBaIiwiYm9vdF9pZCI6IjBiMDA3NWVkLTVlZWQtNGMwMC04MDAwLTAwMDAwMDAwMDAwMSIsImJvZHkiOnsiYXQiOiIyMDI2LTEyLTAxVDEyOjAwOjAwWiIsImF0dGVtcHRfaWQiOiJhNzdlMzk3MC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDA2MDEiLCJncmFudF9pZCI6bnVsbCwibGVhc2VfaWQiOm51bGwsImxvY2FsX2lkIjoiMWEwY2ExYTAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwNTAxIiwibWVzc2FnZSI6IlRoZSBhcHByb3ZhbCB3YXMgd2l0aGRyYXduLiIsInJlYXNvbl9jb2RlIjoiY29uc3VtZXJfdW52ZXJpZmllZCIsInN0YXRlIjoic3RhbGUifX0="
+      },
+      "statement": {
+        "at": "2026-12-01T12:00:00Z",
+        "body": {
+          "at": "2026-12-01T12:00:00Z",
+          "attempt_id": "a77e3970-0000-4000-8000-000000000601",
+          "grant_id": null,
+          "lease_id": null,
+          "local_id": "1a0ca1a0-0000-4000-8000-000000000501",
+          "message": "The approval was withdrawn.",
+          "reason_code": "consumer_unverified",
+          "state": "stale"
+        },
+        "boot_id": "0b0075ed-5eed-4c00-8000-000000000001",
+        "kind": "attempt_update",
+        "seq": 25,
+        "v": 1
+      }
+    },
+    "grant_state": {
+      "payload": {
+        "key_id": "3097e2dee2cb4a34",
+        "signature": "0sY2KaQ0bXRVY2AvpioHPxsE2NQROeWJx1wClKYSwL3+MA1YUZ6l8wx62L2TT9LhuQcwcI+NZQn49ejaBb73Ag==",
+        "statement": "eyJ2IjoxLCJzZXEiOjI2LCJraW5kIjoiZ3JhbnRfc3RhdGUiLCJhdCI6IjIwMjYtMTItMDFUMTI6MDA6MDBaIiwiYm9vdF9pZCI6IjBiMDA3NWVkLTVlZWQtNGMwMC04MDAwLTAwMDAwMDAwMDAwMSIsImJvZHkiOnsiYXQiOiIyMDI2LTEyLTAxVDEyOjAwOjAwWiIsImF0dGVtcHRfaWQiOiJhNzdlMzk3MC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDA2MDEiLCJncmFudF9pZCI6IjYyYTQ3MDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDYwMSIsInJlYXNvbl9jb2RlIjoiY29uc3VtZXJfdW52ZXJpZmllZCIsInNsb3RfaWQiOiI1MTA3YTBhMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJzdGF0ZSI6InZvaWQifX0="
+      },
+      "statement": {
+        "at": "2026-12-01T12:00:00Z",
+        "body": {
+          "at": "2026-12-01T12:00:00Z",
+          "attempt_id": "a77e3970-0000-4000-8000-000000000601",
+          "grant_id": "62a47000-0000-4000-8000-000000000601",
+          "reason_code": "consumer_unverified",
+          "slot_id": "5107a0a0-0000-4000-8000-000000000001",
+          "state": "void"
+        },
+        "boot_id": "0b0075ed-5eed-4c00-8000-000000000001",
+        "kind": "grant_state",
+        "seq": 26,
+        "v": 1
+      }
+    }
+  },
+  "device_client_changed": {
+    "attempt_update": {
+      "payload": {
+        "key_id": "3097e2dee2cb4a34",
+        "signature": "tHif11u9WqLgc8Kc/FczFSHGMT4VparCzyyRIVy3wFbkrzgvTXe1xqLvR3YEtEUS+C22v7NFXvQZabVV4kVBAA==",
+        "statement": "eyJ2IjoxLCJzZXEiOjI3LCJraW5kIjoiYXR0ZW1wdF91cGRhdGUiLCJhdCI6IjIwMjYtMTItMDFUMTI6MDA6MDBaIiwiYm9vdF9pZCI6IjBiMDA3NWVkLTVlZWQtNGMwMC04MDAwLTAwMDAwMDAwMDAwMSIsImJvZHkiOnsiYXQiOiIyMDI2LTEyLTAxVDEyOjAwOjAwWiIsImF0dGVtcHRfaWQiOiJhNzdlMzk3MC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDA2MDEiLCJncmFudF9pZCI6bnVsbCwibGVhc2VfaWQiOm51bGwsImxvY2FsX2lkIjoiMWEwY2ExYTAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwNTAxIiwibWVzc2FnZSI6IlRoZSBhcHByb3ZhbCB3YXMgd2l0aGRyYXduLiIsInJlYXNvbl9jb2RlIjoiZGV2aWNlX2NsaWVudF9jaGFuZ2VkIiwic3RhdGUiOiJzdGFsZSJ9fQ=="
+      },
+      "statement": {
+        "at": "2026-12-01T12:00:00Z",
+        "body": {
+          "at": "2026-12-01T12:00:00Z",
+          "attempt_id": "a77e3970-0000-4000-8000-000000000601",
+          "grant_id": null,
+          "lease_id": null,
+          "local_id": "1a0ca1a0-0000-4000-8000-000000000501",
+          "message": "The approval was withdrawn.",
+          "reason_code": "device_client_changed",
+          "state": "stale"
+        },
+        "boot_id": "0b0075ed-5eed-4c00-8000-000000000001",
+        "kind": "attempt_update",
+        "seq": 27,
+        "v": 1
+      }
+    },
+    "grant_state": {
+      "payload": {
+        "key_id": "3097e2dee2cb4a34",
+        "signature": "77f3mXPPrVx5IN1hjFrB3mK/gqMkgxuA6cGtVzgW2jw8/AfNtJUD0t2WnQ8JCdZZtkG2qVXQvvcJqKTDU2bCBQ==",
+        "statement": "eyJ2IjoxLCJzZXEiOjI4LCJraW5kIjoiZ3JhbnRfc3RhdGUiLCJhdCI6IjIwMjYtMTItMDFUMTI6MDA6MDBaIiwiYm9vdF9pZCI6IjBiMDA3NWVkLTVlZWQtNGMwMC04MDAwLTAwMDAwMDAwMDAwMSIsImJvZHkiOnsiYXQiOiIyMDI2LTEyLTAxVDEyOjAwOjAwWiIsImF0dGVtcHRfaWQiOiJhNzdlMzk3MC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDA2MDEiLCJncmFudF9pZCI6IjYyYTQ3MDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDYwMSIsInJlYXNvbl9jb2RlIjoiZGV2aWNlX2NsaWVudF9jaGFuZ2VkIiwic2xvdF9pZCI6IjUxMDdhMGEwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMSIsInN0YXRlIjoidm9pZCJ9fQ=="
+      },
+      "statement": {
+        "at": "2026-12-01T12:00:00Z",
+        "body": {
+          "at": "2026-12-01T12:00:00Z",
+          "attempt_id": "a77e3970-0000-4000-8000-000000000601",
+          "grant_id": "62a47000-0000-4000-8000-000000000601",
+          "reason_code": "device_client_changed",
+          "slot_id": "5107a0a0-0000-4000-8000-000000000001",
+          "state": "void"
+        },
+        "boot_id": "0b0075ed-5eed-4c00-8000-000000000001",
+        "kind": "grant_state",
+        "seq": 28,
+        "v": 1
+      }
+    }
+  },
+  "enforcement_unavailable": {
+    "attempt_update": {
+      "payload": {
+        "key_id": "3097e2dee2cb4a34",
+        "signature": "vSYPSFrpvkUstoNP0D0vtQymCWjfXOligdqecFnhATLZdC6KSSI6nsESYo75Fv0vaW93I2fNUcqWqNh7XN2pDA==",
+        "statement": "eyJ2IjoxLCJzZXEiOjI5LCJraW5kIjoiYXR0ZW1wdF91cGRhdGUiLCJhdCI6IjIwMjYtMTItMDFUMTI6MDA6MDBaIiwiYm9vdF9pZCI6IjBiMDA3NWVkLTVlZWQtNGMwMC04MDAwLTAwMDAwMDAwMDAwMSIsImJvZHkiOnsiYXQiOiIyMDI2LTEyLTAxVDEyOjAwOjAwWiIsImF0dGVtcHRfaWQiOiJhNzdlMzk3MC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDA2MDEiLCJncmFudF9pZCI6bnVsbCwibGVhc2VfaWQiOm51bGwsImxvY2FsX2lkIjoiMWEwY2ExYTAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwNTAxIiwibWVzc2FnZSI6IlRoZSBhcHByb3ZhbCB3YXMgd2l0aGRyYXduLiIsInJlYXNvbl9jb2RlIjoiZW5mb3JjZW1lbnRfdW5hdmFpbGFibGUiLCJzdGF0ZSI6InN0YWxlIn19"
+      },
+      "statement": {
+        "at": "2026-12-01T12:00:00Z",
+        "body": {
+          "at": "2026-12-01T12:00:00Z",
+          "attempt_id": "a77e3970-0000-4000-8000-000000000601",
+          "grant_id": null,
+          "lease_id": null,
+          "local_id": "1a0ca1a0-0000-4000-8000-000000000501",
+          "message": "The approval was withdrawn.",
+          "reason_code": "enforcement_unavailable",
+          "state": "stale"
+        },
+        "boot_id": "0b0075ed-5eed-4c00-8000-000000000001",
+        "kind": "attempt_update",
+        "seq": 29,
+        "v": 1
+      }
+    },
+    "grant_state": {
+      "payload": {
+        "key_id": "3097e2dee2cb4a34",
+        "signature": "ottRmRV9hxmBOvWCxAsZ0/yJfb2bHFBfZvBjTnDZk3KBpOwstDv5+LonUesMJaveSRu0u8qHScAU5hxOeuzLCA==",
+        "statement": "eyJ2IjoxLCJzZXEiOjMwLCJraW5kIjoiZ3JhbnRfc3RhdGUiLCJhdCI6IjIwMjYtMTItMDFUMTI6MDA6MDBaIiwiYm9vdF9pZCI6IjBiMDA3NWVkLTVlZWQtNGMwMC04MDAwLTAwMDAwMDAwMDAwMSIsImJvZHkiOnsiYXQiOiIyMDI2LTEyLTAxVDEyOjAwOjAwWiIsImF0dGVtcHRfaWQiOiJhNzdlMzk3MC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDA2MDEiLCJncmFudF9pZCI6IjYyYTQ3MDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDYwMSIsInJlYXNvbl9jb2RlIjoiZW5mb3JjZW1lbnRfdW5hdmFpbGFibGUiLCJzbG90X2lkIjoiNTEwN2EwYTAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDAxIiwic3RhdGUiOiJ2b2lkIn19"
+      },
+      "statement": {
+        "at": "2026-12-01T12:00:00Z",
+        "body": {
+          "at": "2026-12-01T12:00:00Z",
+          "attempt_id": "a77e3970-0000-4000-8000-000000000601",
+          "grant_id": "62a47000-0000-4000-8000-000000000601",
+          "reason_code": "enforcement_unavailable",
+          "slot_id": "5107a0a0-0000-4000-8000-000000000001",
+          "state": "void"
+        },
+        "boot_id": "0b0075ed-5eed-4c00-8000-000000000001",
+        "kind": "grant_state",
+        "seq": 30,
+        "v": 1
+      }
+    }
+  },
+  "execution_unconfirmed": {
+    "attempt_update": {
+      "payload": {
+        "key_id": "3097e2dee2cb4a34",
+        "signature": "DwzsfowZVhNrTymfsu/xDkYsjF1buVJu+gBvH85e6LFfQBJbzhTLEfOINx4PFgP71Dys+HgG+NSWZ6yTuyuvAg==",
+        "statement": "eyJ2IjoxLCJzZXEiOjMxLCJraW5kIjoiYXR0ZW1wdF91cGRhdGUiLCJhdCI6IjIwMjYtMTItMDFUMTI6MDA6MDBaIiwiYm9vdF9pZCI6IjBiMDA3NWVkLTVlZWQtNGMwMC04MDAwLTAwMDAwMDAwMDAwMSIsImJvZHkiOnsiYXQiOiIyMDI2LTEyLTAxVDEyOjAwOjAwWiIsImF0dGVtcHRfaWQiOiJhNzdlMzk3MC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDA2MDEiLCJncmFudF9pZCI6bnVsbCwibGVhc2VfaWQiOm51bGwsImxvY2FsX2lkIjoiMWEwY2ExYTAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwNTAxIiwibWVzc2FnZSI6IlRoZSBhcHByb3ZhbCB3YXMgd2l0aGRyYXduLiIsInJlYXNvbl9jb2RlIjoiZXhlY3V0aW9uX3VuY29uZmlybWVkIiwic3RhdGUiOiJzdGFsZSJ9fQ=="
+      },
+      "statement": {
+        "at": "2026-12-01T12:00:00Z",
+        "body": {
+          "at": "2026-12-01T12:00:00Z",
+          "attempt_id": "a77e3970-0000-4000-8000-000000000601",
+          "grant_id": null,
+          "lease_id": null,
+          "local_id": "1a0ca1a0-0000-4000-8000-000000000501",
+          "message": "The approval was withdrawn.",
+          "reason_code": "execution_unconfirmed",
+          "state": "stale"
+        },
+        "boot_id": "0b0075ed-5eed-4c00-8000-000000000001",
+        "kind": "attempt_update",
+        "seq": 31,
+        "v": 1
+      }
+    },
+    "grant_state": {
+      "payload": {
+        "key_id": "3097e2dee2cb4a34",
+        "signature": "OusxHq6f8cgTKKCaYtlvVlZ3z0YQDQ2+N4F1jYLuKdoQZR2Vo1JlZm83Or/bnz+N1GIXDl5PRWcOps9nAPG7Dw==",
+        "statement": "eyJ2IjoxLCJzZXEiOjMyLCJraW5kIjoiZ3JhbnRfc3RhdGUiLCJhdCI6IjIwMjYtMTItMDFUMTI6MDA6MDBaIiwiYm9vdF9pZCI6IjBiMDA3NWVkLTVlZWQtNGMwMC04MDAwLTAwMDAwMDAwMDAwMSIsImJvZHkiOnsiYXQiOiIyMDI2LTEyLTAxVDEyOjAwOjAwWiIsImF0dGVtcHRfaWQiOiJhNzdlMzk3MC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDA2MDEiLCJncmFudF9pZCI6IjYyYTQ3MDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDYwMSIsInJlYXNvbl9jb2RlIjoiZXhlY3V0aW9uX3VuY29uZmlybWVkIiwic2xvdF9pZCI6IjUxMDdhMGEwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMSIsInN0YXRlIjoidm9pZCJ9fQ=="
+      },
+      "statement": {
+        "at": "2026-12-01T12:00:00Z",
+        "body": {
+          "at": "2026-12-01T12:00:00Z",
+          "attempt_id": "a77e3970-0000-4000-8000-000000000601",
+          "grant_id": "62a47000-0000-4000-8000-000000000601",
+          "reason_code": "execution_unconfirmed",
+          "slot_id": "5107a0a0-0000-4000-8000-000000000001",
+          "state": "void"
+        },
+        "boot_id": "0b0075ed-5eed-4c00-8000-000000000001",
+        "kind": "grant_state",
+        "seq": 32,
+        "v": 1
+      }
+    }
+  },
+  "expired_grant": {
+    "attempt_update": {
+      "payload": {
+        "key_id": "3097e2dee2cb4a34",
+        "signature": "FKApsIrqv+14hK96Q3JDOB1cjPYmdBD6aHLGnuEByrfRA5E/72zXkNn8FB1qWrTA42njYcLNANFiFUfeBec3Ag==",
+        "statement": "eyJ2IjoxLCJzZXEiOjMzLCJraW5kIjoiYXR0ZW1wdF91cGRhdGUiLCJhdCI6IjIwMjYtMTItMDFUMTI6MDA6MDBaIiwiYm9vdF9pZCI6IjBiMDA3NWVkLTVlZWQtNGMwMC04MDAwLTAwMDAwMDAwMDAwMSIsImJvZHkiOnsiYXQiOiIyMDI2LTEyLTAxVDEyOjAwOjAwWiIsImF0dGVtcHRfaWQiOiJhNzdlMzk3MC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDA2MDEiLCJncmFudF9pZCI6bnVsbCwibGVhc2VfaWQiOm51bGwsImxvY2FsX2lkIjoiMWEwY2ExYTAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwNTAxIiwibWVzc2FnZSI6IlRoZSBhcHByb3ZhbCB3YXMgd2l0aGRyYXduLiIsInJlYXNvbl9jb2RlIjoiZXhwaXJlZF9ncmFudCIsInN0YXRlIjoic3RhbGUifX0="
+      },
+      "statement": {
+        "at": "2026-12-01T12:00:00Z",
+        "body": {
+          "at": "2026-12-01T12:00:00Z",
+          "attempt_id": "a77e3970-0000-4000-8000-000000000601",
+          "grant_id": null,
+          "lease_id": null,
+          "local_id": "1a0ca1a0-0000-4000-8000-000000000501",
+          "message": "The approval was withdrawn.",
+          "reason_code": "expired_grant",
+          "state": "stale"
+        },
+        "boot_id": "0b0075ed-5eed-4c00-8000-000000000001",
+        "kind": "attempt_update",
+        "seq": 33,
+        "v": 1
+      }
+    },
+    "grant_state": {
+      "payload": {
+        "key_id": "3097e2dee2cb4a34",
+        "signature": "r7xa4afou14fmKWhHuJhgvx2Ht1au9yD8ZVf+PdKe0ZKrbU6x73QE1wOyNSc0kN02KRsweaQSf3t2k35rNuWBA==",
+        "statement": "eyJ2IjoxLCJzZXEiOjM0LCJraW5kIjoiZ3JhbnRfc3RhdGUiLCJhdCI6IjIwMjYtMTItMDFUMTI6MDA6MDBaIiwiYm9vdF9pZCI6IjBiMDA3NWVkLTVlZWQtNGMwMC04MDAwLTAwMDAwMDAwMDAwMSIsImJvZHkiOnsiYXQiOiIyMDI2LTEyLTAxVDEyOjAwOjAwWiIsImF0dGVtcHRfaWQiOiJhNzdlMzk3MC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDA2MDEiLCJncmFudF9pZCI6IjYyYTQ3MDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDYwMSIsInJlYXNvbl9jb2RlIjoiZXhwaXJlZF9ncmFudCIsInNsb3RfaWQiOiI1MTA3YTBhMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJzdGF0ZSI6InZvaWQifX0="
+      },
+      "statement": {
+        "at": "2026-12-01T12:00:00Z",
+        "body": {
+          "at": "2026-12-01T12:00:00Z",
+          "attempt_id": "a77e3970-0000-4000-8000-000000000601",
+          "grant_id": "62a47000-0000-4000-8000-000000000601",
+          "reason_code": "expired_grant",
+          "slot_id": "5107a0a0-0000-4000-8000-000000000001",
+          "state": "void"
+        },
+        "boot_id": "0b0075ed-5eed-4c00-8000-000000000001",
+        "kind": "grant_state",
+        "seq": 34,
+        "v": 1
+      }
+    }
+  },
+  "grant_reused": {
+    "attempt_update": {
+      "payload": {
+        "key_id": "3097e2dee2cb4a34",
+        "signature": "vvdSTjqQSUlPv9bk6mQy0u+ueNZXB/Pgfrx/Dgjk+g8ntXkt06OGIydoxXyJJUEko7LYTh8uOWkZamfuVtfYDA==",
+        "statement": "eyJ2IjoxLCJzZXEiOjM1LCJraW5kIjoiYXR0ZW1wdF91cGRhdGUiLCJhdCI6IjIwMjYtMTItMDFUMTI6MDA6MDBaIiwiYm9vdF9pZCI6IjBiMDA3NWVkLTVlZWQtNGMwMC04MDAwLTAwMDAwMDAwMDAwMSIsImJvZHkiOnsiYXQiOiIyMDI2LTEyLTAxVDEyOjAwOjAwWiIsImF0dGVtcHRfaWQiOiJhNzdlMzk3MC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDA2MDEiLCJncmFudF9pZCI6bnVsbCwibGVhc2VfaWQiOm51bGwsImxvY2FsX2lkIjoiMWEwY2ExYTAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwNTAxIiwibWVzc2FnZSI6IlRoZSBhcHByb3ZhbCB3YXMgd2l0aGRyYXduLiIsInJlYXNvbl9jb2RlIjoiZ3JhbnRfcmV1c2VkIiwic3RhdGUiOiJzdGFsZSJ9fQ=="
+      },
+      "statement": {
+        "at": "2026-12-01T12:00:00Z",
+        "body": {
+          "at": "2026-12-01T12:00:00Z",
+          "attempt_id": "a77e3970-0000-4000-8000-000000000601",
+          "grant_id": null,
+          "lease_id": null,
+          "local_id": "1a0ca1a0-0000-4000-8000-000000000501",
+          "message": "The approval was withdrawn.",
+          "reason_code": "grant_reused",
+          "state": "stale"
+        },
+        "boot_id": "0b0075ed-5eed-4c00-8000-000000000001",
+        "kind": "attempt_update",
+        "seq": 35,
+        "v": 1
+      }
+    },
+    "grant_state": {
+      "payload": {
+        "key_id": "3097e2dee2cb4a34",
+        "signature": "IEQZRugc+ercGKUPwsVEpuMGjw5GEp45qUDHCWjpG7QYWH0Cac/lvpWOSEbP4Oajvwix3CzwRbWulOaAzlEOCA==",
+        "statement": "eyJ2IjoxLCJzZXEiOjM2LCJraW5kIjoiZ3JhbnRfc3RhdGUiLCJhdCI6IjIwMjYtMTItMDFUMTI6MDA6MDBaIiwiYm9vdF9pZCI6IjBiMDA3NWVkLTVlZWQtNGMwMC04MDAwLTAwMDAwMDAwMDAwMSIsImJvZHkiOnsiYXQiOiIyMDI2LTEyLTAxVDEyOjAwOjAwWiIsImF0dGVtcHRfaWQiOiJhNzdlMzk3MC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDA2MDEiLCJncmFudF9pZCI6IjYyYTQ3MDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDYwMSIsInJlYXNvbl9jb2RlIjoiZ3JhbnRfcmV1c2VkIiwic2xvdF9pZCI6IjUxMDdhMGEwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMSIsInN0YXRlIjoidm9pZCJ9fQ=="
+      },
+      "statement": {
+        "at": "2026-12-01T12:00:00Z",
+        "body": {
+          "at": "2026-12-01T12:00:00Z",
+          "attempt_id": "a77e3970-0000-4000-8000-000000000601",
+          "grant_id": "62a47000-0000-4000-8000-000000000601",
+          "reason_code": "grant_reused",
+          "slot_id": "5107a0a0-0000-4000-8000-000000000001",
+          "state": "void"
+        },
+        "boot_id": "0b0075ed-5eed-4c00-8000-000000000001",
+        "kind": "grant_state",
+        "seq": 36,
+        "v": 1
+      }
+    }
+  },
+  "halted": {
+    "attempt_update": {
+      "payload": {
+        "key_id": "3097e2dee2cb4a34",
+        "signature": "Bi3xC4KzCCBFuBpTyGCdJLtt+CyuwN6/aYlBp+21pou/JGAvJRaBzvhfmM47mbrLvJaLH0S/hLzCzJaI2tqKAA==",
+        "statement": "eyJ2IjoxLCJzZXEiOjM3LCJraW5kIjoiYXR0ZW1wdF91cGRhdGUiLCJhdCI6IjIwMjYtMTItMDFUMTI6MDA6MDBaIiwiYm9vdF9pZCI6IjBiMDA3NWVkLTVlZWQtNGMwMC04MDAwLTAwMDAwMDAwMDAwMSIsImJvZHkiOnsiYXQiOiIyMDI2LTEyLTAxVDEyOjAwOjAwWiIsImF0dGVtcHRfaWQiOiJhNzdlMzk3MC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDA2MDEiLCJncmFudF9pZCI6bnVsbCwibGVhc2VfaWQiOm51bGwsImxvY2FsX2lkIjoiMWEwY2ExYTAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwNTAxIiwibWVzc2FnZSI6IlRoZSBhcHByb3ZhbCB3YXMgd2l0aGRyYXduLiIsInJlYXNvbl9jb2RlIjoiaGFsdGVkIiwic3RhdGUiOiJzdGFsZSJ9fQ=="
+      },
+      "statement": {
+        "at": "2026-12-01T12:00:00Z",
+        "body": {
+          "at": "2026-12-01T12:00:00Z",
+          "attempt_id": "a77e3970-0000-4000-8000-000000000601",
+          "grant_id": null,
+          "lease_id": null,
+          "local_id": "1a0ca1a0-0000-4000-8000-000000000501",
+          "message": "The approval was withdrawn.",
+          "reason_code": "halted",
+          "state": "stale"
+        },
+        "boot_id": "0b0075ed-5eed-4c00-8000-000000000001",
+        "kind": "attempt_update",
+        "seq": 37,
+        "v": 1
+      }
+    },
+    "grant_state": {
+      "payload": {
+        "key_id": "3097e2dee2cb4a34",
+        "signature": "hXnfHkmitdBHj108hM4ELok3bie3BGp2Ss6biQXQs++kQiejbkpKkTU2Dcf1zrs0hk1FUXqy2jgE0g+4a14kBA==",
+        "statement": "eyJ2IjoxLCJzZXEiOjM4LCJraW5kIjoiZ3JhbnRfc3RhdGUiLCJhdCI6IjIwMjYtMTItMDFUMTI6MDA6MDBaIiwiYm9vdF9pZCI6IjBiMDA3NWVkLTVlZWQtNGMwMC04MDAwLTAwMDAwMDAwMDAwMSIsImJvZHkiOnsiYXQiOiIyMDI2LTEyLTAxVDEyOjAwOjAwWiIsImF0dGVtcHRfaWQiOiJhNzdlMzk3MC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDA2MDEiLCJncmFudF9pZCI6IjYyYTQ3MDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDYwMSIsInJlYXNvbl9jb2RlIjoiaGFsdGVkIiwic2xvdF9pZCI6IjUxMDdhMGEwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMSIsInN0YXRlIjoidm9pZCJ9fQ=="
+      },
+      "statement": {
+        "at": "2026-12-01T12:00:00Z",
+        "body": {
+          "at": "2026-12-01T12:00:00Z",
+          "attempt_id": "a77e3970-0000-4000-8000-000000000601",
+          "grant_id": "62a47000-0000-4000-8000-000000000601",
+          "reason_code": "halted",
+          "slot_id": "5107a0a0-0000-4000-8000-000000000001",
+          "state": "void"
+        },
+        "boot_id": "0b0075ed-5eed-4c00-8000-000000000001",
+        "kind": "grant_state",
+        "seq": 38,
+        "v": 1
+      }
+    }
+  },
+  "malware_detected": {
+    "attempt_update": {
+      "payload": {
+        "key_id": "3097e2dee2cb4a34",
+        "signature": "zBjuhHuxEwkI/+Iqf7d/Psba0bRn6el9t2xd6LuY1DPOd1kKhM5k3TMUDrtFrHWHTKUkpHrvxIFUrfuZ18sDCw==",
+        "statement": "eyJ2IjoxLCJzZXEiOjM5LCJraW5kIjoiYXR0ZW1wdF91cGRhdGUiLCJhdCI6IjIwMjYtMTItMDFUMTI6MDA6MDBaIiwiYm9vdF9pZCI6IjBiMDA3NWVkLTVlZWQtNGMwMC04MDAwLTAwMDAwMDAwMDAwMSIsImJvZHkiOnsiYXQiOiIyMDI2LTEyLTAxVDEyOjAwOjAwWiIsImF0dGVtcHRfaWQiOiJhNzdlMzk3MC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDA2MDEiLCJncmFudF9pZCI6bnVsbCwibGVhc2VfaWQiOm51bGwsImxvY2FsX2lkIjoiMWEwY2ExYTAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwNTAxIiwibWVzc2FnZSI6IlRoZSBhcHByb3ZhbCB3YXMgd2l0aGRyYXduLiIsInJlYXNvbl9jb2RlIjoibWFsd2FyZV9kZXRlY3RlZCIsInN0YXRlIjoic3RhbGUifX0="
+      },
+      "statement": {
+        "at": "2026-12-01T12:00:00Z",
+        "body": {
+          "at": "2026-12-01T12:00:00Z",
+          "attempt_id": "a77e3970-0000-4000-8000-000000000601",
+          "grant_id": null,
+          "lease_id": null,
+          "local_id": "1a0ca1a0-0000-4000-8000-000000000501",
+          "message": "The approval was withdrawn.",
+          "reason_code": "malware_detected",
+          "state": "stale"
+        },
+        "boot_id": "0b0075ed-5eed-4c00-8000-000000000001",
+        "kind": "attempt_update",
+        "seq": 39,
+        "v": 1
+      }
+    },
+    "grant_state": {
+      "payload": {
+        "key_id": "3097e2dee2cb4a34",
+        "signature": "qtyyME4GHmDm9N55tgu43Qvl3ww5InSpfwGQSlzL2yHJGrFujK7a9GXp4cgOEJp7CzMTmLatI8ROk0Q2jNvdDA==",
+        "statement": "eyJ2IjoxLCJzZXEiOjQwLCJraW5kIjoiZ3JhbnRfc3RhdGUiLCJhdCI6IjIwMjYtMTItMDFUMTI6MDA6MDBaIiwiYm9vdF9pZCI6IjBiMDA3NWVkLTVlZWQtNGMwMC04MDAwLTAwMDAwMDAwMDAwMSIsImJvZHkiOnsiYXQiOiIyMDI2LTEyLTAxVDEyOjAwOjAwWiIsImF0dGVtcHRfaWQiOiJhNzdlMzk3MC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDA2MDEiLCJncmFudF9pZCI6IjYyYTQ3MDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDYwMSIsInJlYXNvbl9jb2RlIjoibWFsd2FyZV9kZXRlY3RlZCIsInNsb3RfaWQiOiI1MTA3YTBhMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJzdGF0ZSI6InZvaWQifX0="
+      },
+      "statement": {
+        "at": "2026-12-01T12:00:00Z",
+        "body": {
+          "at": "2026-12-01T12:00:00Z",
+          "attempt_id": "a77e3970-0000-4000-8000-000000000601",
+          "grant_id": "62a47000-0000-4000-8000-000000000601",
+          "reason_code": "malware_detected",
+          "slot_id": "5107a0a0-0000-4000-8000-000000000001",
+          "state": "void"
+        },
+        "boot_id": "0b0075ed-5eed-4c00-8000-000000000001",
+        "kind": "grant_state",
+        "seq": 40,
+        "v": 1
+      }
+    }
+  },
+  "native_mismatch": {
+    "attempt_update": {
+      "payload": {
+        "key_id": "3097e2dee2cb4a34",
+        "signature": "87JHvVZvyETjLqtG9iHPkWzqMWIxySnZcQPeAPVbd8LrfNr7jng/I0lQnec96oH1MXcSg1fQM/9k8bwrjrThDQ==",
+        "statement": "eyJ2IjoxLCJzZXEiOjQxLCJraW5kIjoiYXR0ZW1wdF91cGRhdGUiLCJhdCI6IjIwMjYtMTItMDFUMTI6MDA6MDBaIiwiYm9vdF9pZCI6IjBiMDA3NWVkLTVlZWQtNGMwMC04MDAwLTAwMDAwMDAwMDAwMSIsImJvZHkiOnsiYXQiOiIyMDI2LTEyLTAxVDEyOjAwOjAwWiIsImF0dGVtcHRfaWQiOiJhNzdlMzk3MC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDA2MDEiLCJncmFudF9pZCI6bnVsbCwibGVhc2VfaWQiOm51bGwsImxvY2FsX2lkIjoiMWEwY2ExYTAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwNTAxIiwibWVzc2FnZSI6IlRoZSBhcHByb3ZhbCB3YXMgd2l0aGRyYXduLiIsInJlYXNvbl9jb2RlIjoibmF0aXZlX21pc21hdGNoIiwic3RhdGUiOiJzdGFsZSJ9fQ=="
+      },
+      "statement": {
+        "at": "2026-12-01T12:00:00Z",
+        "body": {
+          "at": "2026-12-01T12:00:00Z",
+          "attempt_id": "a77e3970-0000-4000-8000-000000000601",
+          "grant_id": null,
+          "lease_id": null,
+          "local_id": "1a0ca1a0-0000-4000-8000-000000000501",
+          "message": "The approval was withdrawn.",
+          "reason_code": "native_mismatch",
+          "state": "stale"
+        },
+        "boot_id": "0b0075ed-5eed-4c00-8000-000000000001",
+        "kind": "attempt_update",
+        "seq": 41,
+        "v": 1
+      }
+    },
+    "grant_state": {
+      "payload": {
+        "key_id": "3097e2dee2cb4a34",
+        "signature": "MkVi5ytwZW782Y1JDWZUHb4bFUCbNteHvlIjg98HpFMQnWacoU2jcttzm1uvh8v5md/de/Dht77ewGG97VToAw==",
+        "statement": "eyJ2IjoxLCJzZXEiOjQyLCJraW5kIjoiZ3JhbnRfc3RhdGUiLCJhdCI6IjIwMjYtMTItMDFUMTI6MDA6MDBaIiwiYm9vdF9pZCI6IjBiMDA3NWVkLTVlZWQtNGMwMC04MDAwLTAwMDAwMDAwMDAwMSIsImJvZHkiOnsiYXQiOiIyMDI2LTEyLTAxVDEyOjAwOjAwWiIsImF0dGVtcHRfaWQiOiJhNzdlMzk3MC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDA2MDEiLCJncmFudF9pZCI6IjYyYTQ3MDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDYwMSIsInJlYXNvbl9jb2RlIjoibmF0aXZlX21pc21hdGNoIiwic2xvdF9pZCI6IjUxMDdhMGEwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMSIsInN0YXRlIjoidm9pZCJ9fQ=="
+      },
+      "statement": {
+        "at": "2026-12-01T12:00:00Z",
+        "body": {
+          "at": "2026-12-01T12:00:00Z",
+          "attempt_id": "a77e3970-0000-4000-8000-000000000601",
+          "grant_id": "62a47000-0000-4000-8000-000000000601",
+          "reason_code": "native_mismatch",
+          "slot_id": "5107a0a0-0000-4000-8000-000000000001",
+          "state": "void"
+        },
+        "boot_id": "0b0075ed-5eed-4c00-8000-000000000001",
+        "kind": "grant_state",
+        "seq": 42,
+        "v": 1
+      }
+    }
+  },
+  "native_route_held": {
+    "attempt_update": {
+      "payload": {
+        "key_id": "3097e2dee2cb4a34",
+        "signature": "8hLzVtG/z9Rn3fEHKYYXpPERLRAr7/hFhtpbek8DEjF+1dmoUIXeyLLGS4ydIl02qkb17HCagJhFZGFMSwRaAg==",
+        "statement": "eyJ2IjoxLCJzZXEiOjQzLCJraW5kIjoiYXR0ZW1wdF91cGRhdGUiLCJhdCI6IjIwMjYtMTItMDFUMTI6MDA6MDBaIiwiYm9vdF9pZCI6IjBiMDA3NWVkLTVlZWQtNGMwMC04MDAwLTAwMDAwMDAwMDAwMSIsImJvZHkiOnsiYXQiOiIyMDI2LTEyLTAxVDEyOjAwOjAwWiIsImF0dGVtcHRfaWQiOiJhNzdlMzk3MC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDA2MDEiLCJncmFudF9pZCI6bnVsbCwibGVhc2VfaWQiOm51bGwsImxvY2FsX2lkIjoiMWEwY2ExYTAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwNTAxIiwibWVzc2FnZSI6IlRoZSBhcHByb3ZhbCB3YXMgd2l0aGRyYXduLiIsInJlYXNvbl9jb2RlIjoibmF0aXZlX3JvdXRlX2hlbGQiLCJzdGF0ZSI6InN0YWxlIn19"
+      },
+      "statement": {
+        "at": "2026-12-01T12:00:00Z",
+        "body": {
+          "at": "2026-12-01T12:00:00Z",
+          "attempt_id": "a77e3970-0000-4000-8000-000000000601",
+          "grant_id": null,
+          "lease_id": null,
+          "local_id": "1a0ca1a0-0000-4000-8000-000000000501",
+          "message": "The approval was withdrawn.",
+          "reason_code": "native_route_held",
+          "state": "stale"
+        },
+        "boot_id": "0b0075ed-5eed-4c00-8000-000000000001",
+        "kind": "attempt_update",
+        "seq": 43,
+        "v": 1
+      }
+    },
+    "grant_state": {
+      "payload": {
+        "key_id": "3097e2dee2cb4a34",
+        "signature": "dWl7IA/EKT4qWujgF5AHIMoH8OR3NCWaTYO6PWukdOtknEGyTU2M5kyqXx8Eo+6uS8BNwvBZJX4EaBToUtGgDw==",
+        "statement": "eyJ2IjoxLCJzZXEiOjQ0LCJraW5kIjoiZ3JhbnRfc3RhdGUiLCJhdCI6IjIwMjYtMTItMDFUMTI6MDA6MDBaIiwiYm9vdF9pZCI6IjBiMDA3NWVkLTVlZWQtNGMwMC04MDAwLTAwMDAwMDAwMDAwMSIsImJvZHkiOnsiYXQiOiIyMDI2LTEyLTAxVDEyOjAwOjAwWiIsImF0dGVtcHRfaWQiOiJhNzdlMzk3MC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDA2MDEiLCJncmFudF9pZCI6IjYyYTQ3MDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDYwMSIsInJlYXNvbl9jb2RlIjoibmF0aXZlX3JvdXRlX2hlbGQiLCJzbG90X2lkIjoiNTEwN2EwYTAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDAxIiwic3RhdGUiOiJ2b2lkIn19"
+      },
+      "statement": {
+        "at": "2026-12-01T12:00:00Z",
+        "body": {
+          "at": "2026-12-01T12:00:00Z",
+          "attempt_id": "a77e3970-0000-4000-8000-000000000601",
+          "grant_id": "62a47000-0000-4000-8000-000000000601",
+          "reason_code": "native_route_held",
+          "slot_id": "5107a0a0-0000-4000-8000-000000000001",
+          "state": "void"
+        },
+        "boot_id": "0b0075ed-5eed-4c00-8000-000000000001",
+        "kind": "grant_state",
+        "seq": 44,
+        "v": 1
+      }
+    }
+  },
+  "outside_technician_scope": {
+    "attempt_update": {
+      "payload": {
+        "key_id": "3097e2dee2cb4a34",
+        "signature": "IlXWdWEsbUN33wntV9V6ebbu5gDJnMqnvcpjxTvpxDdP1rqAAqjh28Nit0fOYTn4yigtsG28iuohT1bNzVstAA==",
+        "statement": "eyJ2IjoxLCJzZXEiOjQ1LCJraW5kIjoiYXR0ZW1wdF91cGRhdGUiLCJhdCI6IjIwMjYtMTItMDFUMTI6MDA6MDBaIiwiYm9vdF9pZCI6IjBiMDA3NWVkLTVlZWQtNGMwMC04MDAwLTAwMDAwMDAwMDAwMSIsImJvZHkiOnsiYXQiOiIyMDI2LTEyLTAxVDEyOjAwOjAwWiIsImF0dGVtcHRfaWQiOiJhNzdlMzk3MC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDA2MDEiLCJncmFudF9pZCI6bnVsbCwibGVhc2VfaWQiOm51bGwsImxvY2FsX2lkIjoiMWEwY2ExYTAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwNTAxIiwibWVzc2FnZSI6IlRoZSBhcHByb3ZhbCB3YXMgd2l0aGRyYXduLiIsInJlYXNvbl9jb2RlIjoib3V0c2lkZV90ZWNobmljaWFuX3Njb3BlIiwic3RhdGUiOiJzdGFsZSJ9fQ=="
+      },
+      "statement": {
+        "at": "2026-12-01T12:00:00Z",
+        "body": {
+          "at": "2026-12-01T12:00:00Z",
+          "attempt_id": "a77e3970-0000-4000-8000-000000000601",
+          "grant_id": null,
+          "lease_id": null,
+          "local_id": "1a0ca1a0-0000-4000-8000-000000000501",
+          "message": "The approval was withdrawn.",
+          "reason_code": "outside_technician_scope",
+          "state": "stale"
+        },
+        "boot_id": "0b0075ed-5eed-4c00-8000-000000000001",
+        "kind": "attempt_update",
+        "seq": 45,
+        "v": 1
+      }
+    },
+    "grant_state": {
+      "payload": {
+        "key_id": "3097e2dee2cb4a34",
+        "signature": "7k8jqN5pJWCnX75OoW2kyaGvX9nW7IHZ5xllQehX0lTiyjK2sZbKswtSbwuhRYoTjO0MRlxG01OJfL4Fpk+fCQ==",
+        "statement": "eyJ2IjoxLCJzZXEiOjQ2LCJraW5kIjoiZ3JhbnRfc3RhdGUiLCJhdCI6IjIwMjYtMTItMDFUMTI6MDA6MDBaIiwiYm9vdF9pZCI6IjBiMDA3NWVkLTVlZWQtNGMwMC04MDAwLTAwMDAwMDAwMDAwMSIsImJvZHkiOnsiYXQiOiIyMDI2LTEyLTAxVDEyOjAwOjAwWiIsImF0dGVtcHRfaWQiOiJhNzdlMzk3MC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDA2MDEiLCJncmFudF9pZCI6IjYyYTQ3MDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDYwMSIsInJlYXNvbl9jb2RlIjoib3V0c2lkZV90ZWNobmljaWFuX3Njb3BlIiwic2xvdF9pZCI6IjUxMDdhMGEwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMSIsInN0YXRlIjoidm9pZCJ9fQ=="
+      },
+      "statement": {
+        "at": "2026-12-01T12:00:00Z",
+        "body": {
+          "at": "2026-12-01T12:00:00Z",
+          "attempt_id": "a77e3970-0000-4000-8000-000000000601",
+          "grant_id": "62a47000-0000-4000-8000-000000000601",
+          "reason_code": "outside_technician_scope",
+          "slot_id": "5107a0a0-0000-4000-8000-000000000001",
+          "state": "void"
+        },
+        "boot_id": "0b0075ed-5eed-4c00-8000-000000000001",
+        "kind": "grant_state",
+        "seq": 46,
+        "v": 1
+      }
+    }
+  },
+  "policy_denied": {
+    "attempt_update": {
+      "payload": {
+        "key_id": "3097e2dee2cb4a34",
+        "signature": "Nn5hC9O5wFr4Cxs+Jm01Np2ta8pl8zMGY0Bl3QLdNG5LTShiVOJkgI2uUBNDVUsyEpScLmPF6yHkaayXhvF6Bg==",
+        "statement": "eyJ2IjoxLCJzZXEiOjQ3LCJraW5kIjoiYXR0ZW1wdF91cGRhdGUiLCJhdCI6IjIwMjYtMTItMDFUMTI6MDA6MDBaIiwiYm9vdF9pZCI6IjBiMDA3NWVkLTVlZWQtNGMwMC04MDAwLTAwMDAwMDAwMDAwMSIsImJvZHkiOnsiYXQiOiIyMDI2LTEyLTAxVDEyOjAwOjAwWiIsImF0dGVtcHRfaWQiOiJhNzdlMzk3MC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDA2MDEiLCJncmFudF9pZCI6bnVsbCwibGVhc2VfaWQiOm51bGwsImxvY2FsX2lkIjoiMWEwY2ExYTAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwNTAxIiwibWVzc2FnZSI6IlRoZSBhcHByb3ZhbCB3YXMgd2l0aGRyYXduLiIsInJlYXNvbl9jb2RlIjoicG9saWN5X2RlbmllZCIsInN0YXRlIjoic3RhbGUifX0="
+      },
+      "statement": {
+        "at": "2026-12-01T12:00:00Z",
+        "body": {
+          "at": "2026-12-01T12:00:00Z",
+          "attempt_id": "a77e3970-0000-4000-8000-000000000601",
+          "grant_id": null,
+          "lease_id": null,
+          "local_id": "1a0ca1a0-0000-4000-8000-000000000501",
+          "message": "The approval was withdrawn.",
+          "reason_code": "policy_denied",
+          "state": "stale"
+        },
+        "boot_id": "0b0075ed-5eed-4c00-8000-000000000001",
+        "kind": "attempt_update",
+        "seq": 47,
+        "v": 1
+      }
+    },
+    "grant_state": {
+      "payload": {
+        "key_id": "3097e2dee2cb4a34",
+        "signature": "2bgKZjwmlyCNDV8OeuV9N93k01ZmsAa6YFYHOLpWM2edutp/16I8ZEX6u0UKGmaluPUW87ZFAC8WNx2CFk4ZDg==",
+        "statement": "eyJ2IjoxLCJzZXEiOjQ4LCJraW5kIjoiZ3JhbnRfc3RhdGUiLCJhdCI6IjIwMjYtMTItMDFUMTI6MDA6MDBaIiwiYm9vdF9pZCI6IjBiMDA3NWVkLTVlZWQtNGMwMC04MDAwLTAwMDAwMDAwMDAwMSIsImJvZHkiOnsiYXQiOiIyMDI2LTEyLTAxVDEyOjAwOjAwWiIsImF0dGVtcHRfaWQiOiJhNzdlMzk3MC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDA2MDEiLCJncmFudF9pZCI6IjYyYTQ3MDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDYwMSIsInJlYXNvbl9jb2RlIjoicG9saWN5X2RlbmllZCIsInNsb3RfaWQiOiI1MTA3YTBhMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJzdGF0ZSI6InZvaWQifX0="
+      },
+      "statement": {
+        "at": "2026-12-01T12:00:00Z",
+        "body": {
+          "at": "2026-12-01T12:00:00Z",
+          "attempt_id": "a77e3970-0000-4000-8000-000000000601",
+          "grant_id": "62a47000-0000-4000-8000-000000000601",
+          "reason_code": "policy_denied",
+          "slot_id": "5107a0a0-0000-4000-8000-000000000001",
+          "state": "void"
+        },
+        "boot_id": "0b0075ed-5eed-4c00-8000-000000000001",
+        "kind": "grant_state",
+        "seq": 48,
+        "v": 1
+      }
+    }
+  },
+  "program_unexamined": {
+    "attempt_update": {
+      "payload": {
+        "key_id": "3097e2dee2cb4a34",
+        "signature": "2gVsGdbVaMW/w8uv07sG4FzizW9ve59qq9TLoQujOVD4cPbteV+O+rfmCj+njafHwLJB+FxIsanX3C8BT5lmCA==",
+        "statement": "eyJ2IjoxLCJzZXEiOjQ5LCJraW5kIjoiYXR0ZW1wdF91cGRhdGUiLCJhdCI6IjIwMjYtMTItMDFUMTI6MDA6MDBaIiwiYm9vdF9pZCI6IjBiMDA3NWVkLTVlZWQtNGMwMC04MDAwLTAwMDAwMDAwMDAwMSIsImJvZHkiOnsiYXQiOiIyMDI2LTEyLTAxVDEyOjAwOjAwWiIsImF0dGVtcHRfaWQiOiJhNzdlMzk3MC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDA2MDEiLCJncmFudF9pZCI6bnVsbCwibGVhc2VfaWQiOm51bGwsImxvY2FsX2lkIjoiMWEwY2ExYTAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwNTAxIiwibWVzc2FnZSI6IlRoZSBhcHByb3ZhbCB3YXMgd2l0aGRyYXduLiIsInJlYXNvbl9jb2RlIjoicHJvZ3JhbV91bmV4YW1pbmVkIiwic3RhdGUiOiJzdGFsZSJ9fQ=="
+      },
+      "statement": {
+        "at": "2026-12-01T12:00:00Z",
+        "body": {
+          "at": "2026-12-01T12:00:00Z",
+          "attempt_id": "a77e3970-0000-4000-8000-000000000601",
+          "grant_id": null,
+          "lease_id": null,
+          "local_id": "1a0ca1a0-0000-4000-8000-000000000501",
+          "message": "The approval was withdrawn.",
+          "reason_code": "program_unexamined",
+          "state": "stale"
+        },
+        "boot_id": "0b0075ed-5eed-4c00-8000-000000000001",
+        "kind": "attempt_update",
+        "seq": 49,
+        "v": 1
+      }
+    },
+    "grant_state": {
+      "payload": {
+        "key_id": "3097e2dee2cb4a34",
+        "signature": "IHDivroVZCXgbgMPPKEf6DTHBUBfADor/XNByFQh6igryxI0rpWhcuDRej8KHOk1viyJ7mMlQgNy4O06K+ceAg==",
+        "statement": "eyJ2IjoxLCJzZXEiOjUwLCJraW5kIjoiZ3JhbnRfc3RhdGUiLCJhdCI6IjIwMjYtMTItMDFUMTI6MDA6MDBaIiwiYm9vdF9pZCI6IjBiMDA3NWVkLTVlZWQtNGMwMC04MDAwLTAwMDAwMDAwMDAwMSIsImJvZHkiOnsiYXQiOiIyMDI2LTEyLTAxVDEyOjAwOjAwWiIsImF0dGVtcHRfaWQiOiJhNzdlMzk3MC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDA2MDEiLCJncmFudF9pZCI6IjYyYTQ3MDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDYwMSIsInJlYXNvbl9jb2RlIjoicHJvZ3JhbV91bmV4YW1pbmVkIiwic2xvdF9pZCI6IjUxMDdhMGEwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMSIsInN0YXRlIjoidm9pZCJ9fQ=="
+      },
+      "statement": {
+        "at": "2026-12-01T12:00:00Z",
+        "body": {
+          "at": "2026-12-01T12:00:00Z",
+          "attempt_id": "a77e3970-0000-4000-8000-000000000601",
+          "grant_id": "62a47000-0000-4000-8000-000000000601",
+          "reason_code": "program_unexamined",
+          "slot_id": "5107a0a0-0000-4000-8000-000000000001",
+          "state": "void"
+        },
+        "boot_id": "0b0075ed-5eed-4c00-8000-000000000001",
+        "kind": "grant_state",
+        "seq": 50,
+        "v": 1
+      }
+    }
+  },
+  "program_unidentified": {
+    "attempt_update": {
+      "payload": {
+        "key_id": "3097e2dee2cb4a34",
+        "signature": "xi1d8akBM6uT+x2mX7kqi5ACQArKrBQ1AN0WbVtLD/3bILQFwkyrDMgYYZL/bBOVRVscHS47bceY1DgpNZRUBQ==",
+        "statement": "eyJ2IjoxLCJzZXEiOjUxLCJraW5kIjoiYXR0ZW1wdF91cGRhdGUiLCJhdCI6IjIwMjYtMTItMDFUMTI6MDA6MDBaIiwiYm9vdF9pZCI6IjBiMDA3NWVkLTVlZWQtNGMwMC04MDAwLTAwMDAwMDAwMDAwMSIsImJvZHkiOnsiYXQiOiIyMDI2LTEyLTAxVDEyOjAwOjAwWiIsImF0dGVtcHRfaWQiOiJhNzdlMzk3MC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDA2MDEiLCJncmFudF9pZCI6bnVsbCwibGVhc2VfaWQiOm51bGwsImxvY2FsX2lkIjoiMWEwY2ExYTAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwNTAxIiwibWVzc2FnZSI6IlRoZSBhcHByb3ZhbCB3YXMgd2l0aGRyYXduLiIsInJlYXNvbl9jb2RlIjoicHJvZ3JhbV91bmlkZW50aWZpZWQiLCJzdGF0ZSI6InN0YWxlIn19"
+      },
+      "statement": {
+        "at": "2026-12-01T12:00:00Z",
+        "body": {
+          "at": "2026-12-01T12:00:00Z",
+          "attempt_id": "a77e3970-0000-4000-8000-000000000601",
+          "grant_id": null,
+          "lease_id": null,
+          "local_id": "1a0ca1a0-0000-4000-8000-000000000501",
+          "message": "The approval was withdrawn.",
+          "reason_code": "program_unidentified",
+          "state": "stale"
+        },
+        "boot_id": "0b0075ed-5eed-4c00-8000-000000000001",
+        "kind": "attempt_update",
+        "seq": 51,
+        "v": 1
+      }
+    },
+    "grant_state": {
+      "payload": {
+        "key_id": "3097e2dee2cb4a34",
+        "signature": "1OvaUeUgXgIfb1hpGWOL7Cs/GlqI1fbaFVwC6NoGmpSgv3uduvCaUb9LRZNHZsNCIp9s4m8x7HYm880kyjnfDQ==",
+        "statement": "eyJ2IjoxLCJzZXEiOjUyLCJraW5kIjoiZ3JhbnRfc3RhdGUiLCJhdCI6IjIwMjYtMTItMDFUMTI6MDA6MDBaIiwiYm9vdF9pZCI6IjBiMDA3NWVkLTVlZWQtNGMwMC04MDAwLTAwMDAwMDAwMDAwMSIsImJvZHkiOnsiYXQiOiIyMDI2LTEyLTAxVDEyOjAwOjAwWiIsImF0dGVtcHRfaWQiOiJhNzdlMzk3MC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDA2MDEiLCJncmFudF9pZCI6IjYyYTQ3MDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDYwMSIsInJlYXNvbl9jb2RlIjoicHJvZ3JhbV91bmlkZW50aWZpZWQiLCJzbG90X2lkIjoiNTEwN2EwYTAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDAxIiwic3RhdGUiOiJ2b2lkIn19"
+      },
+      "statement": {
+        "at": "2026-12-01T12:00:00Z",
+        "body": {
+          "at": "2026-12-01T12:00:00Z",
+          "attempt_id": "a77e3970-0000-4000-8000-000000000601",
+          "grant_id": "62a47000-0000-4000-8000-000000000601",
+          "reason_code": "program_unidentified",
+          "slot_id": "5107a0a0-0000-4000-8000-000000000001",
+          "state": "void"
+        },
+        "boot_id": "0b0075ed-5eed-4c00-8000-000000000001",
+        "kind": "grant_state",
+        "seq": 52,
+        "v": 1
+      }
+    }
+  },
+  "stale_attempt": {
+    "attempt_update": {
+      "payload": {
+        "key_id": "3097e2dee2cb4a34",
+        "signature": "kvLD2Bp9445Qckbl7Sfn+BBi5X92tMUNhz147g5kZw1CmIJyqm5mDPWpT/I9P4SqT+TVGNJtkNjtCH9uCH2MBQ==",
+        "statement": "eyJ2IjoxLCJzZXEiOjUzLCJraW5kIjoiYXR0ZW1wdF91cGRhdGUiLCJhdCI6IjIwMjYtMTItMDFUMTI6MDA6MDBaIiwiYm9vdF9pZCI6IjBiMDA3NWVkLTVlZWQtNGMwMC04MDAwLTAwMDAwMDAwMDAwMSIsImJvZHkiOnsiYXQiOiIyMDI2LTEyLTAxVDEyOjAwOjAwWiIsImF0dGVtcHRfaWQiOiJhNzdlMzk3MC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDA2MDEiLCJncmFudF9pZCI6bnVsbCwibGVhc2VfaWQiOm51bGwsImxvY2FsX2lkIjoiMWEwY2ExYTAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwNTAxIiwibWVzc2FnZSI6IlRoZSBhcHByb3ZhbCB3YXMgd2l0aGRyYXduLiIsInJlYXNvbl9jb2RlIjoic3RhbGVfYXR0ZW1wdCIsInN0YXRlIjoic3RhbGUifX0="
+      },
+      "statement": {
+        "at": "2026-12-01T12:00:00Z",
+        "body": {
+          "at": "2026-12-01T12:00:00Z",
+          "attempt_id": "a77e3970-0000-4000-8000-000000000601",
+          "grant_id": null,
+          "lease_id": null,
+          "local_id": "1a0ca1a0-0000-4000-8000-000000000501",
+          "message": "The approval was withdrawn.",
+          "reason_code": "stale_attempt",
+          "state": "stale"
+        },
+        "boot_id": "0b0075ed-5eed-4c00-8000-000000000001",
+        "kind": "attempt_update",
+        "seq": 53,
+        "v": 1
+      }
+    },
+    "grant_state": {
+      "payload": {
+        "key_id": "3097e2dee2cb4a34",
+        "signature": "Las0ewSDCNurGgKj8RId6hY+HKnIiu2hhIlyIZ7vElr36DlfXuq8+EMP5fg++6B1mlEhAca9eGqbaPKb4jemBg==",
+        "statement": "eyJ2IjoxLCJzZXEiOjU0LCJraW5kIjoiZ3JhbnRfc3RhdGUiLCJhdCI6IjIwMjYtMTItMDFUMTI6MDA6MDBaIiwiYm9vdF9pZCI6IjBiMDA3NWVkLTVlZWQtNGMwMC04MDAwLTAwMDAwMDAwMDAwMSIsImJvZHkiOnsiYXQiOiIyMDI2LTEyLTAxVDEyOjAwOjAwWiIsImF0dGVtcHRfaWQiOiJhNzdlMzk3MC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDA2MDEiLCJncmFudF9pZCI6IjYyYTQ3MDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDYwMSIsInJlYXNvbl9jb2RlIjoic3RhbGVfYXR0ZW1wdCIsInNsb3RfaWQiOiI1MTA3YTBhMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJzdGF0ZSI6InZvaWQifX0="
+      },
+      "statement": {
+        "at": "2026-12-01T12:00:00Z",
+        "body": {
+          "at": "2026-12-01T12:00:00Z",
+          "attempt_id": "a77e3970-0000-4000-8000-000000000601",
+          "grant_id": "62a47000-0000-4000-8000-000000000601",
+          "reason_code": "stale_attempt",
+          "slot_id": "5107a0a0-0000-4000-8000-000000000001",
+          "state": "void"
+        },
+        "boot_id": "0b0075ed-5eed-4c00-8000-000000000001",
+        "kind": "grant_state",
+        "seq": 54,
+        "v": 1
+      }
+    }
+  },
+  "techmode_ended": {
+    "attempt_update": {
+      "payload": {
+        "key_id": "3097e2dee2cb4a34",
+        "signature": "W1pYzqV7OOG+/tLsHE7wnJl+gpE5WbkKW8eh20rCo6zLuKV/O7mtGqXW6njFtj22BrlrpRAysYjtQEPZVOyiBA==",
+        "statement": "eyJ2IjoxLCJzZXEiOjU1LCJraW5kIjoiYXR0ZW1wdF91cGRhdGUiLCJhdCI6IjIwMjYtMTItMDFUMTI6MDA6MDBaIiwiYm9vdF9pZCI6IjBiMDA3NWVkLTVlZWQtNGMwMC04MDAwLTAwMDAwMDAwMDAwMSIsImJvZHkiOnsiYXQiOiIyMDI2LTEyLTAxVDEyOjAwOjAwWiIsImF0dGVtcHRfaWQiOiJhNzdlMzk3MC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDA2MDEiLCJncmFudF9pZCI6bnVsbCwibGVhc2VfaWQiOm51bGwsImxvY2FsX2lkIjoiMWEwY2ExYTAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwNTAxIiwibWVzc2FnZSI6IlRoZSBhcHByb3ZhbCB3YXMgd2l0aGRyYXduLiIsInJlYXNvbl9jb2RlIjoidGVjaG1vZGVfZW5kZWQiLCJzdGF0ZSI6InN0YWxlIn19"
+      },
+      "statement": {
+        "at": "2026-12-01T12:00:00Z",
+        "body": {
+          "at": "2026-12-01T12:00:00Z",
+          "attempt_id": "a77e3970-0000-4000-8000-000000000601",
+          "grant_id": null,
+          "lease_id": null,
+          "local_id": "1a0ca1a0-0000-4000-8000-000000000501",
+          "message": "The approval was withdrawn.",
+          "reason_code": "techmode_ended",
+          "state": "stale"
+        },
+        "boot_id": "0b0075ed-5eed-4c00-8000-000000000001",
+        "kind": "attempt_update",
+        "seq": 55,
+        "v": 1
+      }
+    },
+    "grant_state": {
+      "payload": {
+        "key_id": "3097e2dee2cb4a34",
+        "signature": "yHQX68arJLRqYquXIkhcebNkvRIR3Znkkme42IWM0VXLQtAhcJUBhlB9/EWHncvjYUxjNEWTQsv/34HW5UX+BA==",
+        "statement": "eyJ2IjoxLCJzZXEiOjU2LCJraW5kIjoiZ3JhbnRfc3RhdGUiLCJhdCI6IjIwMjYtMTItMDFUMTI6MDA6MDBaIiwiYm9vdF9pZCI6IjBiMDA3NWVkLTVlZWQtNGMwMC04MDAwLTAwMDAwMDAwMDAwMSIsImJvZHkiOnsiYXQiOiIyMDI2LTEyLTAxVDEyOjAwOjAwWiIsImF0dGVtcHRfaWQiOiJhNzdlMzk3MC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDA2MDEiLCJncmFudF9pZCI6IjYyYTQ3MDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDYwMSIsInJlYXNvbl9jb2RlIjoidGVjaG1vZGVfZW5kZWQiLCJzbG90X2lkIjoiNTEwN2EwYTAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDAxIiwic3RhdGUiOiJ2b2lkIn19"
+      },
+      "statement": {
+        "at": "2026-12-01T12:00:00Z",
+        "body": {
+          "at": "2026-12-01T12:00:00Z",
+          "attempt_id": "a77e3970-0000-4000-8000-000000000601",
+          "grant_id": "62a47000-0000-4000-8000-000000000601",
+          "reason_code": "techmode_ended",
+          "slot_id": "5107a0a0-0000-4000-8000-000000000001",
+          "state": "void"
+        },
+        "boot_id": "0b0075ed-5eed-4c00-8000-000000000001",
+        "kind": "grant_state",
+        "seq": 56,
+        "v": 1
+      }
+    }
+  },
+  "unsupported_artifact": {
+    "attempt_update": {
+      "payload": {
+        "key_id": "3097e2dee2cb4a34",
+        "signature": "sIInhAWETYgGFcfghXEU3RJaMPGu/OEg+Jjqf7fHqe9Ms0pC55vciHlLo0tm3VFPMrrxsJ/qJhh+Txcramy3BQ==",
+        "statement": "eyJ2IjoxLCJzZXEiOjU3LCJraW5kIjoiYXR0ZW1wdF91cGRhdGUiLCJhdCI6IjIwMjYtMTItMDFUMTI6MDA6MDBaIiwiYm9vdF9pZCI6IjBiMDA3NWVkLTVlZWQtNGMwMC04MDAwLTAwMDAwMDAwMDAwMSIsImJvZHkiOnsiYXQiOiIyMDI2LTEyLTAxVDEyOjAwOjAwWiIsImF0dGVtcHRfaWQiOiJhNzdlMzk3MC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDA2MDEiLCJncmFudF9pZCI6bnVsbCwibGVhc2VfaWQiOm51bGwsImxvY2FsX2lkIjoiMWEwY2ExYTAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwNTAxIiwibWVzc2FnZSI6IlRoZSBhcHByb3ZhbCB3YXMgd2l0aGRyYXduLiIsInJlYXNvbl9jb2RlIjoidW5zdXBwb3J0ZWRfYXJ0aWZhY3QiLCJzdGF0ZSI6InN0YWxlIn19"
+      },
+      "statement": {
+        "at": "2026-12-01T12:00:00Z",
+        "body": {
+          "at": "2026-12-01T12:00:00Z",
+          "attempt_id": "a77e3970-0000-4000-8000-000000000601",
+          "grant_id": null,
+          "lease_id": null,
+          "local_id": "1a0ca1a0-0000-4000-8000-000000000501",
+          "message": "The approval was withdrawn.",
+          "reason_code": "unsupported_artifact",
+          "state": "stale"
+        },
+        "boot_id": "0b0075ed-5eed-4c00-8000-000000000001",
+        "kind": "attempt_update",
+        "seq": 57,
+        "v": 1
+      }
+    },
+    "grant_state": {
+      "payload": {
+        "key_id": "3097e2dee2cb4a34",
+        "signature": "+lC+qAZ1oLLOFghDABaXj1M/tCK7Fhz6MgfOVm36tuPlZCclAlwb01be+9LQ2KCFaMiSm0/9HxBrP+zKtijDCA==",
+        "statement": "eyJ2IjoxLCJzZXEiOjU4LCJraW5kIjoiZ3JhbnRfc3RhdGUiLCJhdCI6IjIwMjYtMTItMDFUMTI6MDA6MDBaIiwiYm9vdF9pZCI6IjBiMDA3NWVkLTVlZWQtNGMwMC04MDAwLTAwMDAwMDAwMDAwMSIsImJvZHkiOnsiYXQiOiIyMDI2LTEyLTAxVDEyOjAwOjAwWiIsImF0dGVtcHRfaWQiOiJhNzdlMzk3MC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDA2MDEiLCJncmFudF9pZCI6IjYyYTQ3MDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDYwMSIsInJlYXNvbl9jb2RlIjoidW5zdXBwb3J0ZWRfYXJ0aWZhY3QiLCJzbG90X2lkIjoiNTEwN2EwYTAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDAxIiwic3RhdGUiOiJ2b2lkIn19"
+      },
+      "statement": {
+        "at": "2026-12-01T12:00:00Z",
+        "body": {
+          "at": "2026-12-01T12:00:00Z",
+          "attempt_id": "a77e3970-0000-4000-8000-000000000601",
+          "grant_id": "62a47000-0000-4000-8000-000000000601",
+          "reason_code": "unsupported_artifact",
+          "slot_id": "5107a0a0-0000-4000-8000-000000000001",
+          "state": "void"
+        },
+        "boot_id": "0b0075ed-5eed-4c00-8000-000000000001",
+        "kind": "grant_state",
+        "seq": 58,
+        "v": 1
+      }
+    }
+  },
+  "unsupported_route": {
+    "attempt_update": {
+      "payload": {
+        "key_id": "3097e2dee2cb4a34",
+        "signature": "+tROHX71+3+8qzNiGaE6KL9839eKJ44x56jVrJsUy7D7dbdUDty+TnYhL+bO0AP1rQkDsMbYktnrhibYUnsLAQ==",
+        "statement": "eyJ2IjoxLCJzZXEiOjU5LCJraW5kIjoiYXR0ZW1wdF91cGRhdGUiLCJhdCI6IjIwMjYtMTItMDFUMTI6MDA6MDBaIiwiYm9vdF9pZCI6IjBiMDA3NWVkLTVlZWQtNGMwMC04MDAwLTAwMDAwMDAwMDAwMSIsImJvZHkiOnsiYXQiOiIyMDI2LTEyLTAxVDEyOjAwOjAwWiIsImF0dGVtcHRfaWQiOiJhNzdlMzk3MC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDA2MDEiLCJncmFudF9pZCI6bnVsbCwibGVhc2VfaWQiOm51bGwsImxvY2FsX2lkIjoiMWEwY2ExYTAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwNTAxIiwibWVzc2FnZSI6IlRoZSBhcHByb3ZhbCB3YXMgd2l0aGRyYXduLiIsInJlYXNvbl9jb2RlIjoidW5zdXBwb3J0ZWRfcm91dGUiLCJzdGF0ZSI6InN0YWxlIn19"
+      },
+      "statement": {
+        "at": "2026-12-01T12:00:00Z",
+        "body": {
+          "at": "2026-12-01T12:00:00Z",
+          "attempt_id": "a77e3970-0000-4000-8000-000000000601",
+          "grant_id": null,
+          "lease_id": null,
+          "local_id": "1a0ca1a0-0000-4000-8000-000000000501",
+          "message": "The approval was withdrawn.",
+          "reason_code": "unsupported_route",
+          "state": "stale"
+        },
+        "boot_id": "0b0075ed-5eed-4c00-8000-000000000001",
+        "kind": "attempt_update",
+        "seq": 59,
+        "v": 1
+      }
+    },
+    "grant_state": {
+      "payload": {
+        "key_id": "3097e2dee2cb4a34",
+        "signature": "pD0F9Pnl4o+fN31fFun71WNuDVZ/YInZzUTGcHgizaISnYD3Q4ex/f4efhGN1tt5yfC9FrMLCYk+1VorNlztBA==",
+        "statement": "eyJ2IjoxLCJzZXEiOjYwLCJraW5kIjoiZ3JhbnRfc3RhdGUiLCJhdCI6IjIwMjYtMTItMDFUMTI6MDA6MDBaIiwiYm9vdF9pZCI6IjBiMDA3NWVkLTVlZWQtNGMwMC04MDAwLTAwMDAwMDAwMDAwMSIsImJvZHkiOnsiYXQiOiIyMDI2LTEyLTAxVDEyOjAwOjAwWiIsImF0dGVtcHRfaWQiOiJhNzdlMzk3MC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDA2MDEiLCJncmFudF9pZCI6IjYyYTQ3MDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDYwMSIsInJlYXNvbl9jb2RlIjoidW5zdXBwb3J0ZWRfcm91dGUiLCJzbG90X2lkIjoiNTEwN2EwYTAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDAxIiwic3RhdGUiOiJ2b2lkIn19"
+      },
+      "statement": {
+        "at": "2026-12-01T12:00:00Z",
+        "body": {
+          "at": "2026-12-01T12:00:00Z",
+          "attempt_id": "a77e3970-0000-4000-8000-000000000601",
+          "grant_id": "62a47000-0000-4000-8000-000000000601",
+          "reason_code": "unsupported_route",
+          "slot_id": "5107a0a0-0000-4000-8000-000000000001",
+          "state": "void"
+        },
+        "boot_id": "0b0075ed-5eed-4c00-8000-000000000001",
+        "kind": "grant_state",
+        "seq": 60,
+        "v": 1
+      }
+    }
+  },
+  "update_required": {
+    "attempt_update": {
+      "payload": {
+        "key_id": "3097e2dee2cb4a34",
+        "signature": "Uafr6a4imZOPxj3FWFJnXbfswIo7UhpYAxZ9TlYsZaJ4A0DsfyjCTRT63jO/kB0Gk9/lgC2F1CqoMSs92WlyBA==",
+        "statement": "eyJ2IjoxLCJzZXEiOjYxLCJraW5kIjoiYXR0ZW1wdF91cGRhdGUiLCJhdCI6IjIwMjYtMTItMDFUMTI6MDA6MDBaIiwiYm9vdF9pZCI6IjBiMDA3NWVkLTVlZWQtNGMwMC04MDAwLTAwMDAwMDAwMDAwMSIsImJvZHkiOnsiYXQiOiIyMDI2LTEyLTAxVDEyOjAwOjAwWiIsImF0dGVtcHRfaWQiOiJhNzdlMzk3MC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDA2MDEiLCJncmFudF9pZCI6bnVsbCwibGVhc2VfaWQiOm51bGwsImxvY2FsX2lkIjoiMWEwY2ExYTAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwNTAxIiwibWVzc2FnZSI6IlRoZSBhcHByb3ZhbCB3YXMgd2l0aGRyYXduLiIsInJlYXNvbl9jb2RlIjoidXBkYXRlX3JlcXVpcmVkIiwic3RhdGUiOiJzdGFsZSJ9fQ=="
+      },
+      "statement": {
+        "at": "2026-12-01T12:00:00Z",
+        "body": {
+          "at": "2026-12-01T12:00:00Z",
+          "attempt_id": "a77e3970-0000-4000-8000-000000000601",
+          "grant_id": null,
+          "lease_id": null,
+          "local_id": "1a0ca1a0-0000-4000-8000-000000000501",
+          "message": "The approval was withdrawn.",
+          "reason_code": "update_required",
+          "state": "stale"
+        },
+        "boot_id": "0b0075ed-5eed-4c00-8000-000000000001",
+        "kind": "attempt_update",
+        "seq": 61,
+        "v": 1
+      }
+    },
+    "grant_state": {
+      "payload": {
+        "key_id": "3097e2dee2cb4a34",
+        "signature": "bM6vDNoFNxPCFvvAq64zcW7++Zltl1Lmfolx+/F0T68HmrnfHAfG6XCucaZDuRXoRxh7x4dnfXqitY8k2qznCA==",
+        "statement": "eyJ2IjoxLCJzZXEiOjYyLCJraW5kIjoiZ3JhbnRfc3RhdGUiLCJhdCI6IjIwMjYtMTItMDFUMTI6MDA6MDBaIiwiYm9vdF9pZCI6IjBiMDA3NWVkLTVlZWQtNGMwMC04MDAwLTAwMDAwMDAwMDAwMSIsImJvZHkiOnsiYXQiOiIyMDI2LTEyLTAxVDEyOjAwOjAwWiIsImF0dGVtcHRfaWQiOiJhNzdlMzk3MC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDA2MDEiLCJncmFudF9pZCI6IjYyYTQ3MDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDYwMSIsInJlYXNvbl9jb2RlIjoidXBkYXRlX3JlcXVpcmVkIiwic2xvdF9pZCI6IjUxMDdhMGEwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMSIsInN0YXRlIjoidm9pZCJ9fQ=="
+      },
+      "statement": {
+        "at": "2026-12-01T12:00:00Z",
+        "body": {
+          "at": "2026-12-01T12:00:00Z",
+          "attempt_id": "a77e3970-0000-4000-8000-000000000601",
+          "grant_id": "62a47000-0000-4000-8000-000000000601",
+          "reason_code": "update_required",
+          "slot_id": "5107a0a0-0000-4000-8000-000000000001",
+          "state": "void"
+        },
+        "boot_id": "0b0075ed-5eed-4c00-8000-000000000001",
+        "kind": "grant_state",
+        "seq": 62,
+        "v": 1
+      }
+    }
+  }
+}

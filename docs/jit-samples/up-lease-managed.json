@@ -1,0 +1,42 @@
+{
+  "lease_id": "f7a3d1c9-2e8b-4a6f-9c14-5b0d3e7a2c88",
+  "grant_id": "e2b7c4a1-9f3d-4e6b-8a52-1d0c7f9e3b66",
+  "local_id": "5b0e8c2a-7d1f-4c55-9a43-0f3b8a2d6e11",
+  "attempt_id": "c3f1a9d2-4b6e-4f8a-9d21-7e5c0b3a8f44",
+  "route": "managed_launch",
+  "kind": "app",
+  "state": "access_closed",
+  "started_at": "2026-12-07T18:05:02Z",
+  "deadline": "2026-12-07T18:35:02Z",
+  "account": { "sid": "S-1-5-21-1111111111-2222222222-3333333333-1105", "name": "itkjjit_0a1b2c3d", "state": "deleted", "profile": "pending_restart" },
+  "logon_id": "0x00000000003c4d5e",
+  "process": { "pid": 5120, "image": "C:\\ProgramData\\ITKJ\\JIT\\staging\\f7a3d1c9-2e8b-4a6f-9c14-5b0d3e7a2c88\\setup.exe", "created_at": "2026-12-07T18:05:03Z" },
+  "children": [ { "pid": 6100, "image": "C:\\Windows\\System32\\msiexec.exe" } ],
+  "parent_lease": null,
+  "technician": "Sam Ortiz",
+  "access": {
+    "checks": [
+      { "check": "processes_ended", "result": "pass", "detail": null },
+      { "check": "sessions_logged_off", "result": "not_applicable", "detail": null },
+      { "check": "account_disabled", "result": "pass", "detail": null },
+      { "check": "admin_membership_removed", "result": "pass", "detail": null },
+      { "check": "logon_rights_removed", "result": "pass", "detail": null },
+      { "check": "desktop_access_removed", "result": "pass", "detail": null }
+    ],
+    "closed_at": "2026-12-07T18:20:14Z"
+  },
+  "disposal": {
+    "state": "retrying",
+    "steps": [
+      { "step": "account_deleted", "result": "done", "attempts": 1, "detail": null },
+      { "step": "profile_deleted", "result": "pending", "attempts": 2, "detail": "A file in the profile is in use; it is deleted at the next restart." },
+      { "step": "staging_deleted", "result": "done", "attempts": 1, "detail": null },
+      { "step": "lease_task_deleted", "result": "done", "attempts": 1, "detail": null }
+    ],
+    "updated_at": "2026-12-07T18:21:00Z"
+  },
+  "exchange": null,
+  "workload": null,
+  "no_record": false,
+  "details": []
+}

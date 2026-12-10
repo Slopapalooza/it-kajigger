@@ -1,0 +1,30 @@
+ITKJ Remote: remote control for IT-Kajigger
+
+This folder builds modified versions of two programs by other authors. Neither project made or endorses
+ITKJ Remote, and the RustDesk name and logo are not used in what is built here.
+
+1. RustDesk (https://github.com/rustdesk/rustdesk), Copyright (c) Purslane Tech Pte. Ltd. and the RustDesk
+   contributors, licensed under the GNU Affero General Public License, version 3 (AGPL-3.0).
+   remote/client/patches holds our changes to commit 104ef2a86505ba4988dd7dca040aa92de49ab139. Each patch
+   file carries its date and a description of the change. Built from them: the device module
+   ("ITKJ Remote", ITKJ-Remote.exe) and the technician's viewer ("ITKJ Remote Viewer",
+   ITKJ-Remote-Viewer.exe). The shared hbb_common library inside that tree comes from
+   https://github.com/rustdesk/hbb_common and is used unchanged.
+
+2. RustDesk Server (https://github.com/rustdesk/rustdesk-server), Copyright (c) Purslane Tech Pte. Ltd. and
+   its contributors, licensed under AGPL-3.0. remote/server/patches holds our changes to commit
+   680b60395ecf99a76f74a1d934e453bb6e5e0aa2, built into the rendezvous and relay server image.
+
+The modified versions are licensed under AGPL-3.0 as well, like IT-Kajigger itself (see LICENSE at the root
+of this repository).
+
+What this means for an operator: installing the module on a client's device, or handing the viewer to a
+technician, conveys AGPL-3.0 software, and running the rendezvous server lets others interact with modified
+AGPL-3.0 software over a network. In both cases the recipients must be able to get the corresponding
+source. remote/build/build.ps1 therefore refuses to build the module or the viewer without -SourceUrl, the
+address where this repository (or your copy of it, with any further changes of yours) can be had, and it
+writes LICENSE.txt and NOTICE.txt (the upstream commit, each patch with its date, and that address) into the
+program folder, which the installer carries along and installs next to the program. The viewer also shows
+the address on its About page.
+
+This is a description of how the build meets the license, not legal advice.
