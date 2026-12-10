@@ -37,6 +37,9 @@ param(
     # rustup-init from the versioned archive (the unversioned address changes with every release).
     [string]$RustupVersion = '1.28.2',
     [string]$PythonWingetId = 'Python.Python.3.12',
+    # Where LLVM goes. A machine that already has another LLVM version there (GitHub's Windows runners do) gets
+    # this one in a folder of its own, for example C:\tools\llvm.
+    [string]$LlvmRoot = (Join-Path $env:ProgramFiles 'LLVM'),
     [switch]$SkipBridgeTools
 )
 
@@ -68,7 +71,6 @@ $PubCache = Join-Path $ToolsRoot 'pub-cache'
 $VcpkgCache = Join-Path $ToolsRoot 'vcpkg-cache'
 $FlutterRoot = Join-Path $ToolsRoot 'flutter'
 $BridgeFlutterRoot = Join-Path $ToolsRoot "flutter-$BridgeFlutterVersion"
-$LlvmRoot = Join-Path $env:ProgramFiles 'LLVM'
 $Timings = New-Object System.Collections.ArrayList
 
 function Write-Step([string]$Message) {
@@ -132,11 +134,14 @@ function Update-SessionPath {
     $env:Path = (@($machine, $user) | Where-Object { $_ }) -join ';'
 }
 
+# Puts Dir first on the machine PATH, so the pinned tools win over other versions already installed (GitHub's Windows
+# runners come with their own Rust and LLVM).
 function Add-MachinePath([string]$Dir) {
     $current = [Environment]::GetEnvironmentVariable('Path', 'Machine')
-    $parts = $current -split ';' | Where-Object { $_ }
-    if ($parts -notcontains $Dir) {
-        [Environment]::SetEnvironmentVariable('Path', (($parts + $Dir) -join ';'), 'Machine')
+    $parts = @($current -split ';' | Where-Object { $_ })
+    if (($parts.Count -eq 0) -or ($parts[0] -ne $Dir)) {
+        $rest = @($parts | Where-Object { $_ -ne $Dir })
+        [Environment]::SetEnvironmentVariable('Path', ((@($Dir) + $rest) -join ';'), 'Machine')
     }
     Update-SessionPath
 }
@@ -288,7 +293,8 @@ Invoke-Timed "LLVM $LlvmVersion" {
     if ($have -notmatch [regex]::Escape("version $LlvmVersion")) {
         $installer = Join-Path $Downloads "LLVM-$LlvmVersion-win64.exe"
         Get-Download "https://github.com/llvm/llvm-project/releases/download/llvmorg-$LlvmVersion/LLVM-$LlvmVersion-win64.exe" $installer (Get-PinnedSha256 "LLVM-$LlvmVersion-win64.exe")
-        $process = Start-Process -FilePath $installer -ArgumentList '/S' -Wait -PassThru
+        # /D (the installer's target folder) must come last and is not quoted, even with spaces.
+        $process = Start-Process -FilePath $installer -ArgumentList "/S /D=$LlvmRoot" -Wait -PassThru
         if ($process.ExitCode -ne 0) { throw "LLVM installer exited with code $($process.ExitCode)" }
         Remove-Item -Force $installer
     }

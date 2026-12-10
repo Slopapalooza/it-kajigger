@@ -1,0 +1,92 @@
+# Builds ITKJ Remote for Windows x64: the module for managed devices ("host", component remote) and the technician
+# viewer ("viewer"), from upstream at the pinned commit plus remote/client/patches, with remote/build's scripts.
+# Neither is signed here: every IT-Kajigger server signs them with its own identity when it registers them.
+#
+# The release workflow calls this one. A build of the same sources (patches, assets, build scripts, remote/VERSION)
+# is reused from the cache, so a release only builds ITKJ Remote when it changed. Pushes to main that change those
+# sources build it ahead of the release, and keep the cache warm where tag builds can read it.
+# Bump remote/VERSION whenever the patches change: devices install a module only when its version is new to them.
+name: remote
+
+on:
+  workflow_call:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ["remote/client/**", "remote/build/**", "remote/VERSION", ".github/workflows/remote.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Version
+        id: v
+        shell: pwsh
+        run: |
+          $v = (Get-Content remote/VERSION -Raw).Trim()
+          if ($v -notmatch '^\d+\.\d+\.\d+-itkj\.\d+$') { throw "remote/VERSION holds '$v', not a version like 1.5.3-itkj.10" }
+          "version=$v" >> $env:GITHUB_OUTPUT
+
+      - name: Reuse a build of the same sources
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: C:\itkj\dist
+          key: remote-${{ steps.v.outputs.version }}-${{ hashFiles('remote/client/**', 'remote/build/*.ps1', 'remote/VERSION') }}
+
+      - name: vcpkg binary cache
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: C:\tools\vcpkg-cache
+          key: vcpkg-x64-windows-static-${{ github.run_id }}
+          restore-keys: vcpkg-x64-windows-static-
+
+      - name: Toolchain
+        if: steps.cache.outputs.cache-hit != 'true'
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File remote\build\setup-toolchain.ps1 -LlvmRoot C:\tools\llvm
+
+      - name: Build the module and the viewer
+        if: steps.cache.outputs.cache-hit != 'true'
+        shell: powershell
+        env:
+          V: ${{ steps.v.outputs.version }}
+          SOURCE_URL: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force C:\itkj\patches, C:\itkj\dist | Out-Null
+          Copy-Item remote\client\patches\*.patch C:\itkj\patches
+          foreach ($flavor in 'host', 'viewer') {
+            powershell -NoProfile -ExecutionPolicy Bypass -File remote\build\build.ps1 -Flavor $flavor -PatchesDir C:\itkj\patches -Version $env:V -SourceUrl $env:SOURCE_URL
+            if ($LASTEXITCODE -ne 0) { throw "build.ps1 -Flavor $flavor exited with code $LASTEXITCODE" }
+          }
+          Copy-Item "C:\itkj\out\ITKJ-Remote-$env:V-install.exe", "C:\itkj\out\ITKJ-Remote-Viewer-$env:V-install.exe" C:\itkj\dist
+          Get-ChildItem C:\itkj\out -Filter *.build-info.json | Copy-Item -Destination C:\itkj\dist
+          Get-ChildItem C:\itkj\dist | ForEach-Object { "{0}  {1}  {2}" -f (Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLower(), $_.Length, $_.Name }
+
+      - name: Keep the vcpkg binary cache
+        if: always() && steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: C:\tools\vcpkg-cache
+          key: vcpkg-x64-windows-static-${{ github.run_id }}
+
+      - name: Keep this build for later releases
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: C:\itkj\dist
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: remote
+          path: C:\itkj\dist\*
+          if-no-files-found: error
