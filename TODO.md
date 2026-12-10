@@ -30,3 +30,26 @@ Work: `src/itkj.rs` and its callers in `src/client.rs`, unit tests (list, migrat
 client patch and README row, `remote/VERSION` 1.5.3-itkj.11; docs in `docs/remote-access.md` (viewer and security
 sections) and `docs/api/rmm.md` (viewer paragraph); a GitHub Actions build; a test with one viewer and two servers;
 ship in the next IT-Kajigger release.
+
+## Ghost Shell printers: the signed-in user's printers, with status, queue, and job actions
+
+The Printers panel lists only printers installed for the whole computer, because the agent runs as SYSTEM. Printers a
+user mapped for themselves (`\\printserver\printer`) live in that user's profile and do not show, and when one is the
+user's default printer, no default shows for that user at all.
+
+Plan:
+
+1. The tray, which runs as the signed-in user, lists that user's printers through Windows with the user's own
+   sign-in: name, print server, status, and job count, and which one is the default.
+2. The panel shows them with the computer's printers, marked with the user they belong to. Each signed-in user with a
+   running tray adds their own.
+3. The queue and the job actions (pause, resume, restart, cancel) for a user's printer run through that user's tray,
+   with the same permits and audit as for the computer's printers.
+4. Where no tray runs (the server policy turns it off, or it was closed), the agent still lists the user's printer
+   connections from their loaded profile in the registry, without status, queue, or actions.
+5. The agent itself never opens a `\\server\printer` connection: as SYSTEM, Windows would sign in to that server as
+   the computer, which a relay attack can use against other servers (see `agent/crates/agent/src/ghost/printers.rs`).
+
+Work: a tray request for printers and jobs and its message to the agent (`docs/agent-protocol.md`), the registry
+fallback next to `defaults_by_user`, the Printers panel in the web UI, tests, a new agent and tray version, and a test
+on a device with a mapped network printer.
