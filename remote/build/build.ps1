@@ -366,9 +366,12 @@ Invoke-Stage 'bridge' {
         try { Invoke-Native flutter @('pub', 'get') } finally { Pop-Location }
         Push-Location $SourceDir
         try {
-            Invoke-Native flutter_rust_bridge_codegen @('--rust-input', './src/flutter_ffi.rs',
+            $bridgeArgs = @('--rust-input', './src/flutter_ffi.rs',
                 '--dart-output', './flutter/lib/generated_bridge.dart',
                 '--c-output', './flutter/macos/Runner/bridge_generated.h')
+            # ffigen looks for libclang only in LLVM's default folder; setup-toolchain.ps1 -LlvmRoot puts it elsewhere.
+            if ($env:LLVM_PATH) { $bridgeArgs += @('--llvm-path', $env:LLVM_PATH) }
+            Invoke-Native flutter_rust_bridge_codegen $bridgeArgs
             Copy-Item -Force 'flutter\macos\Runner\bridge_generated.h' 'flutter\ios\Runner\bridge_generated.h'
         } finally { Pop-Location }
     } finally {
