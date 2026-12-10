@@ -1383,6 +1383,13 @@ mod tests {
         let _ = std::fs::remove_dir(p.join("DIR"));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&p).unwrap();
+        // The folder's long form: where the temporary folder's path has a short 8.3 name (as on build machines), the
+        // decoy would be started by that name while the held file reports the long one, and the paths would differ
+        // for a reason this test is not about.
+        let base = std::path::PathBuf::from(
+            crate::evidence::parse::plain_drive_text(std::fs::canonicalize(&base).unwrap().to_str().unwrap()).unwrap(),
+        );
+        let p = base.join("P");
         let marked = std::process::Command::new("fsutil.exe")
             .args(["file", "setCaseSensitiveInfo"])
             .arg(&p)
