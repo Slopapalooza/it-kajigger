@@ -31,6 +31,36 @@ client patch and README row, `remote/VERSION` 1.5.3-itkj.11; docs in `docs/remot
 sections) and `docs/api/rmm.md` (viewer paragraph); a GitHub Actions build; a test with one viewer and two servers;
 ship in the next IT-Kajigger release.
 
+## ITKJ Remote Viewer: custom zoom steps of 5%
+
+The - and + buttons next to the custom zoom slider change the zoom by 1% (`nudgeScale` in
+`flutter/lib/common/widgets/custom_scale_base.dart`). They should move to the next multiple of 5 instead: from 102%,
++ goes to 105% and - to 100%; from 100%, + goes to 105% and - to 95%. Still within 5% to 1000%, and the slider still
+moves in 1% steps. A small client patch, with a test for the rounding (exact multiples, values in between, both
+limits).
+
+## ITKJ Remote: the session survives switching users
+
+Switching users on the device ends the remote session, and the technician has to start a new one from IT-Kajigger.
+Likely cause: the module's host process moves to the new console session, which drops the connection, and the
+viewer's automatic reconnect is refused because the one-session password and token from arming are used or past the
+arming time.
+
+Plan:
+
+1. Reproduce on a lab device with two local accounts: switch user, sign out and in, lock and unlock, and an RDP
+   connection taking over the console. Note which ones drop the session, from the module's and the agent's logs.
+2. Use the reconnect mechanism planned for "Restart remote device" (`docs/remote-access.md`, Safe Mode restart):
+   IT-Kajigger keeps the session open in a "reconnecting" state; the agent, which is already told about session
+   changes, arms the module again for the same session with a new password and token; the viewer says "The device
+   switched users, reconnecting..." and reconnects without a new link.
+3. Consent: with "ask the signed-in user", the newly signed-in user is asked again, since they did not accept the
+   session, and the technician sees who is being asked. At the sign-in screen the session continues as the policy
+   allows with nobody signed in.
+4. A time limit for the reconnect (for example 2 minutes), after which the session ends as today, with the reason.
+
+Building this mechanism also gives "Restart remote device" a restart that reconnects.
+
 ## Ghost Shell printers: the signed-in user's printers, with status, queue, and job actions
 
 The Printers panel lists only printers installed for the whole computer, because the agent runs as SYSTEM. Printers a
@@ -53,3 +83,64 @@ Plan:
 Work: a tray request for printers and jobs and its message to the agent (`docs/agent-protocol.md`), the registry
 fallback next to `defaults_by_user`, the Printers panel in the web UI, tests, a new agent and tray version, and a test
 on a device with a mapped network printer.
+
+## Ghost Shell: Files panel
+
+Planned in `docs/ghost-shell.md` (Files: browse, properties, hashes; staged upload, download, rename, delete). Points
+to settle when it is built:
+
+1. Browse local drives as SYSTEM, with paging and sorting for large folders and long paths. Works with nobody signed
+   in, unlike file transfer in ITKJ Remote, which runs in the user's session.
+2. Properties: size, times, attributes, owner, file version, and the digital signature; SHA-256 on request.
+3. Reparse points (junctions, symbolic links) are shown with their target and never followed without a click.
+4. Network paths (`\\server\share`) and mapped drives are refused: as SYSTEM, Windows would sign in to that server
+   as the computer (the same relay risk as printers).
+5. Download and upload with a size limit, streamed through the agent's connection; uploads go to a staging folder
+   first and move into place only when the target is still as expected. Every transfer is audited with its hash.
+6. Writes (rename, delete, upload over a file) carry the size and time or hash they expect, so a changed file is not
+   overwritten or deleted.
+7. Credential stores are not downloadable: the registry hive files and their backups under
+   `System32\config`, `ntds.dit`, and similar files. They are listed, not read.
+8. Policy: `ghost.read` / `ghost.write` gain `files`, so a policy can allow browsing without writes.
+
+## Ghost Shell: Registry panel
+
+Planned in `docs/ghost-shell.md` (Registry: browse, search a key, values; write and delete with the value it
+expects to replace). Points to settle when it is built:
+
+1. Roots: HKLM, HKU (loaded profiles labeled with the user's name, so a signed-in user's HKCU is easy to find), HKCR,
+   HKCC; the 32-bit view (WOW6432Node) as well as the 64-bit one.
+2. Values with their types: strings, expandable and multi-strings, DWORD and QWORD in hex and decimal, binary as hex,
+   with a size limit; keys the agent cannot open show "access denied".
+3. Search under a key by key name, value name, or data, with a time and result limit, and cancelable.
+4. Never read `HKLM\SAM` or `HKLM\SECURITY` (password hashes and stored secrets), and mask secrets stored in plain
+   values such as the automatic sign-in password (`Winlogon\DefaultPassword`).
+5. Writes: create a key, set, rename, or delete a value, delete a key. Each carries the value it expects to replace,
+   exports what it replaces first so the change can be undone from the audit entry, and is audited with before and
+   after.
+6. Policy: `ghost.read` / `ghost.write` gain `registry`.
+
+## Email alert monitoring for hardware (RAID controllers, Dell iDRAC, HPE iLO, Synology, and more)
+
+Many devices without an agent report problems only by email: RAID controller managers, server management
+controllers, NAS units, UPS cards. IT-Kajigger should turn those emails into alerts, with templates so that each new
+email sample can extend the supported devices.
+
+Plan, building on backup monitoring, which already gives each monitor its own email address (an alias of a ticket
+mailbox), offers incoming email to monitoring before ticketing, and reads results with rule sets and a rule tester:
+
+1. A template per device family, as data files in the repository: what identifies its emails (sender, subject),
+   how to read severity (critical, warning, information, recovered), which fields to extract (device name, service
+   tag or serial number, IP address, component, message) with patterns, and a deduplication key.
+2. Email samples for each template kept in the repository (redacted), with tests that run every template against
+   its samples. Supporting a new device means adding samples and a template, and the tests prove it.
+3. Matching an alert to a device: a monitor for one device, or the extracted name, serial number, or IP address
+   matched against IT-Kajigger devices and NetBox devices (management controllers and NAS units are often only in
+   NetBox). Unmatched alerts go to the client of the monitor.
+4. A "recovered" email closes the open alert it matches; repeats of an open alert count on it instead of opening new
+   ones; alerts can open tickets like other alerts.
+5. Emails from a monitored sender that no template reads are kept as "unread samples", with a button to start a
+   template from one in the rule tester. Admins can add their own templates the same way.
+6. Optional "no email in N days" warning for devices that send regular status emails, as backup monitors do.
+7. First templates, as samples allow: Dell iDRAC, HPE iLO, Synology DSM, Broadcom (LSI) MegaRAID, Microchip
+   (Adaptec) maxView. The same templates could later read SNMP traps through the existing trap relay.
