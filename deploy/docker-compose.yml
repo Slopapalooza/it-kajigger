@@ -1,6 +1,6 @@
 # IT-Kajigger with PostgreSQL. Copy .env.example to .env, fill it in, then: docker compose up -d
 # For HTTPS, either let IT-Kajigger get its own certificate (publish the HTTPS port below, then Administration >
-# HTTPS; docs/https.md), or put a TLS-terminating reverse proxy (Caddy, nginx, Traefik) in front and set
+# HTTPS; docs/https.md), or put a TLS-terminating reverse proxy in front and set
 # KAJIGGER_PUBLIC_URL to the https URL agents and technicians use. A proxy must allow WebSocket upgrades on
 # /agent/v1/ws.
 # To build the server from source instead of using the release image, add docker-compose.build.yml (see there).
