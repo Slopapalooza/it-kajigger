@@ -33,7 +33,7 @@ const (
 	updaterFresh = 2 * time.Minute
 )
 
-// Config is what an administrator sets under Administration > Updates.
+// Config is what an administrator sets under Administration > Server updates.
 type Config struct {
 	Enabled     bool   `json:"enabled"`      // daily check for new releases
 	Channel     string `json:"channel"`      // stable, or beta to include pre-releases

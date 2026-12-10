@@ -240,7 +240,7 @@ jobs:
             echo
             echo "### Install or update by hand"
             echo
-            echo "Servers with the updater install this from Administration > Updates. For a new install or a manual update, put these lines in \`deploy/.env\`:"
+            echo "Servers with the updater install this from Administration > Server updates. For a new install or a manual update, put these lines in \`deploy/.env\`:"
             echo
             echo '```'
             echo "KAJIGGER_IMAGE=${IMAGE}:${V}@${DIGEST}"

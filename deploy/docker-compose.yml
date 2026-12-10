@@ -37,7 +37,7 @@ services:
       - data:/data
       - update:/update
 
-  # One-click server updates from Administration > Updates (docs/self-update.md). This is the only container with
+  # One-click server updates from Administration > Server updates (docs/self-update.md). This is the only container with
   # the Docker socket, which amounts to root on this host: it publishes no ports, talks to the server only through
   # the update volume, and installs only releases whose signature it checks itself. Leave "updater" out of
   # COMPOSE_PROFILES in .env to run without it and update by hand.
