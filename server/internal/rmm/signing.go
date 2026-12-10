@@ -429,11 +429,11 @@ func (m *module) storeSigningIdentity(ctx context.Context, id *signing.Identity,
 		}
 		_, err := tx.Exec(ctx, `insert into signing_certificates(sha256, sha1, subject, issuer, not_before, not_after, self_issued, key_algorithm,
 				source, certificate, chain, key_enc, current, created_by)
-			values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,true,$13)
+			values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,true,nullif($13::bigint, 0))
 			on conflict (sha256) do update set source = excluded.source, chain = excluded.chain, key_enc = excluded.key_enc,
 				current = true, retired_at = null, created_at = now(), created_by = excluded.created_by`,
 			info.SHA256, info.SHA1, info.Subject, info.Issuer, info.NotBefore, info.NotAfter, info.SelfIssued, info.Key,
-			source, id.Certificate.Raw, chain, sealed, userID)
+			source, id.Certificate.Raw, chain, sealed, userID) // user 0 is the server itself, which has no row in users
 		return err
 	})
 }

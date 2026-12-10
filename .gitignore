@@ -19,3 +19,6 @@ agent/target/
 .env.*
 !.env.example
 .claude/launch.json
+# filled by the release workflow
+deploy/bundle/*
+!deploy/bundle/README.md

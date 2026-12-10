@@ -43,7 +43,11 @@ func (a *App) Audit(r *http.Request, action, entityType string, entityID any, cl
 	var uid *int64
 	var uname *string
 	if u := auth.From(r.Context()); u != nil {
-		uid, uname = &u.ID, &u.Name
+		// ID 0 is the server itself (System), which has no row in users.
+		if u.ID != 0 {
+			uid = &u.ID
+		}
+		uname = &u.Name
 	}
 	var cid *int64
 	if clientID > 0 {

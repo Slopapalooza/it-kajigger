@@ -40,7 +40,10 @@ COPY --from=server /out/kajigger /app/kajigger
 # writable by the server (a volume mounted on a folder that does not exist in the image belongs to root).
 COPY --from=server --chown=65532:65532 /out/data /data
 COPY --from=server --chown=65532:65532 /out/update /update
-ENV KAJIGGER_LISTEN=:8080 KAJIGGER_DATA_DIR=/data KAJIGGER_UPDATE_DIR=/update
+# The Windows builds that go with this version (deploy/bundle: filled by the release workflow, only a README in a
+# source build). The server registers them when it starts.
+COPY deploy/bundle/ /app/bundle/
+ENV KAJIGGER_LISTEN=:8080 KAJIGGER_DATA_DIR=/data KAJIGGER_UPDATE_DIR=/update KAJIGGER_BUNDLE_DIR=/app/bundle
 VOLUME /data
 EXPOSE 8080 8443
 USER nonroot

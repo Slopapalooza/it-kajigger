@@ -1,6 +1,9 @@
 # Publishes a release when a tag vX.Y.Z (or vX.Y.Z-beta.N) is pushed: server and updater images on GitHub
-# Container Registry, the agent and tray builds, and a signed release.json that servers verify before updating
-# (docs/self-update.md).
+# Container Registry, and a signed release.json that servers verify before updating (docs/self-update.md).
+#
+# The server image carries every Windows build that goes with it (deploy/bundle): the agent, the tray, the admin
+# access module (broker, user interface, Credential Provider, elevation provider), and the ITKJ Remote module and
+# viewer. The release attaches the same files. A server registers and signs them itself when it starts.
 #
 # Setup, once:
 #   - Repository variable KAJIGGER_RELEASE_PUBLIC_KEY and secret KAJIGGER_RELEASE_KEY: run
@@ -59,7 +62,9 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Build the agent and tray
+      # The whole workspace: the agent, the tray, and the admin access module. No lab features (a lab
+      # certification build never ships; docs/jit-capability-matrix.md section 5).
+      - name: Build the agent, the tray, and the admin access module
         working-directory: agent
         run: cargo build --release --locked
       - uses: actions/upload-artifact@v4
@@ -68,10 +73,18 @@ jobs:
           path: |
             agent/target/release/itkj-agent.exe
             agent/target/release/itkj-tray.exe
+            agent/target/release/itkj-jit-broker.exe
+            agent/target/release/itkj-jit-ui.exe
+            agent/target/release/itkj_jit_credprov.dll
+            agent/target/release/itkj_jit_elevprov.dll
           if-no-files-found: error
 
+  # ITKJ Remote, reused from the cache when its sources did not change (.github/workflows/remote.yml).
+  remote:
+    uses: ./.github/workflows/remote.yml
+
   release:
-    needs: agent
+    needs: [agent, remote]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -87,6 +100,7 @@ jobs:
           echo "image=${REGISTRY}/${owner}/it-kajigger" >> "$GITHUB_OUTPUT"
           echo "updater=${REGISTRY}/${owner}/it-kajigger-updater" >> "$GITHUB_OUTPUT"
           echo "agent_version=$(sed -n 's/^version = "\(.*\)"/\1/p' agent/Cargo.toml | head -1)" >> "$GITHUB_OUTPUT"
+          echo "remote_version=$(tr -d '[:space:]' < remote/VERSION)" >> "$GITHUB_OUTPUT"
           case "$v" in *-*) echo "prerelease=true" >> "$GITHUB_OUTPUT";; *) echo "prerelease=false" >> "$GITHUB_OUTPUT";; esac
 
       - name: Check the signing key is set up
@@ -96,6 +110,42 @@ jobs:
         run: |
           test -n "$PUB" || { echo "Set the repository variable KAJIGGER_RELEASE_PUBLIC_KEY"; exit 1; }
           test -n "$KEY" || { echo "Set the repository secret KAJIGGER_RELEASE_KEY"; exit 1; }
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: agent
+          path: dist-agent
+      - uses: actions/download-artifact@v4
+        with:
+          name: remote
+          path: dist-remote
+
+      # The builds the image carries (deploy/bundle) and the release attaches (dist), under the same names.
+      - name: Bundle
+        env:
+          AV: ${{ steps.v.outputs.agent_version }}
+          RV: ${{ steps.v.outputs.remote_version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          rm -f deploy/bundle/*.exe deploy/bundle/*.dll deploy/bundle/bundle.json
+          entries=()
+          add() { # component version source file name
+            cp "$3" "deploy/bundle/$4"
+            cp "$3" "dist/$4"
+            entries+=("$(jq -n --arg c "$1" --arg v "$2" --arg f "$4" --arg s "$(sha256sum "deploy/bundle/$4" | cut -d' ' -f1)" \
+              --argjson n "$(stat -c %s "deploy/bundle/$4")" '{component:$c, version:$v, os:"windows", arch:"x86_64", file:$f, sha256:$s, size:$n}')")
+          }
+          add tray         "$AV" dist-agent/itkj-tray.exe          "itkj-tray-${AV}-windows-x86_64.exe"
+          add agent        "$AV" dist-agent/itkj-agent.exe         "itkj-agent-${AV}-windows-x86_64.exe"
+          add jit_broker   "$AV" dist-agent/itkj-jit-broker.exe    "itkj-jit-broker-${AV}-windows-x86_64.exe"
+          add jit_ui       "$AV" dist-agent/itkj-jit-ui.exe        "itkj-jit-ui-${AV}-windows-x86_64.exe"
+          add jit_credprov "$AV" dist-agent/itkj_jit_credprov.dll  "itkj-jit-credprov-${AV}-windows-x86_64.dll"
+          add jit_elevprov "$AV" dist-agent/itkj_jit_elevprov.dll  "itkj-jit-elevprov-${AV}-windows-x86_64.dll"
+          add remote       "$RV" "dist-remote/ITKJ-Remote-${RV}-install.exe"        "ITKJ-Remote-${RV}-install.exe"
+          add viewer       "$RV" "dist-remote/ITKJ-Remote-Viewer-${RV}-install.exe" "ITKJ-Remote-Viewer-${RV}-install.exe"
+          printf '%s\n' "${entries[@]}" | jq -s '{builds: .}' > deploy/bundle/bundle.json
+          cat deploy/bundle/bundle.json
 
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
@@ -131,11 +181,6 @@ jobs:
             COMMIT=${{ github.sha }}
             RELEASE_KEY=${{ vars.KAJIGGER_RELEASE_PUBLIC_KEY }}
 
-      - uses: actions/download-artifact@v4
-        with:
-          name: agent
-          path: dist-agent
-
       - uses: actions/setup-go@v5
         with:
           go-version-file: server/go.mod
@@ -143,25 +188,18 @@ jobs:
       - name: Manifest
         env:
           V: ${{ steps.v.outputs.version }}
-          AV: ${{ steps.v.outputs.agent_version }}
           IMAGE: ${{ steps.v.outputs.image }}
           DIGEST: ${{ steps.server.outputs.digest }}
           UPDATER: ${{ steps.v.outputs.updater }}
           UPDATER_DIGEST: ${{ steps.updater.outputs.digest }}
         run: |
-          mkdir dist
-          cp dist-agent/itkj-agent.exe "dist/itkj-agent-${AV}-windows-x86_64.exe"
-          cp dist-agent/itkj-tray.exe "dist/itkj-tray-${AV}-windows-x86_64.exe"
-          build() { f="dist/$2"; jq -n --arg c "$1" --arg v "$AV" --arg a "$2" --arg s "$(sha256sum "$f" | cut -d' ' -f1)" --argjson n "$(stat -c %s "$f")" \
-            '{component:$c, version:$v, os:"windows", arch:"x86_64", asset:$a, sha256:$s, size:$n}'; }
-          agents="$(jq -s . <(build tray "itkj-tray-${AV}-windows-x86_64.exe") <(build agent "itkj-agent-${AV}-windows-x86_64.exe"))"
           schema="$(ls server/internal/db/migrations | sort | tail -1)"
           jq -n --arg v "$V" --arg t "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
             --arg notes "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${GITHUB_REF_NAME}" \
             --arg image "$IMAGE" --arg digest "$DIGEST" --arg uimage "$UPDATER" --arg udigest "$UPDATER_DIGEST" \
-            --arg schema "$schema" --argjson agents "$agents" \
+            --arg schema "$schema" \
             '{version:$v, released_at:$t, notes_url:$notes, image:$image, digest:$digest, updater_image:$uimage,
-              updater_digest:$udigest, schema:$schema, agent_builds:$agents}' > dist/release.json
+              updater_digest:$udigest, schema:$schema}' > dist/release.json
           cat dist/release.json
 
       - name: Sign
@@ -189,6 +227,17 @@ jobs:
           git tag -l --format='%(contents)' "$GITHUB_REF_NAME" > notes.md
           {
             echo
+            echo "### Included Windows builds"
+            echo
+            echo "The server registers and signs these itself when it starts; they are attached here as well."
+            echo
+            echo "| Build | Version | File |"
+            echo "|---|---|---|"
+            jq -r '.builds[] | "| \(.component) | \(.version) | `\(.file)` |"' deploy/bundle/bundle.json \
+              | sed -e 's/^| tray /| Tray /; s/^| agent /| Agent /; s/^| jit_broker /| Admin access broker /; s/^| jit_ui /| Admin access user interface /' \
+                    -e 's/^| jit_credprov /| Admin access Credential Provider /; s/^| jit_elevprov /| Admin access elevation provider /' \
+                    -e 's/^| remote /| ITKJ Remote module /; s/^| viewer /| ITKJ Remote Viewer /'
+            echo
             echo "### Install or update by hand"
             echo
             echo "Servers with the updater install this from Administration > Updates. For a new install or a manual update, put these lines in \`deploy/.env\`:"
@@ -201,4 +250,4 @@ jobs:
           flags=()
           [ "$PRE" = true ] && flags+=(--prerelease)
           gh release create "$GITHUB_REF_NAME" --title "IT-Kajigger $V" --notes-file notes.md "${flags[@]}" \
-            dist/release.json dist/release.json.sig dist/itkj-*.exe
+            dist/release.json dist/release.json.sig dist/*.exe dist/*.dll

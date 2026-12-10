@@ -2,17 +2,19 @@
 
 How the IT-Kajigger server (the Docker Compose deployment in `deploy/`) finds new releases, tells administrators,
 and updates itself with one click: maintenance mode, backup, new version, database migrations, health check, and
-automatic rollback. Agent and tray builds can ride along with a server release (section 8).
+automatic rollback. Each server release carries the Windows builds made for it (section 8).
 
 Decisions (maintainer, 2026-12-01): releases are GitHub Releases with prebuilt images on GitHub Container Registry and
 a signed `release.json`; the container is replaced by an updater sidecar in the same Compose project; a server
-release may carry agent builds, which are imported after a successful update but never rolled out by it.
+release may carry agent builds, which are imported after a successful update but never rolled out by it. From 0.1.1
+(maintainer, 2026-12-10) the server image carries every Windows build instead, published when the server starts, and
+uploads are off by default.
 
 ## 1. Pieces
 
 | Piece | Where | Does |
 |---|---|---|
-| Release pipeline | `.github/workflows/release.yml` | On tag `vX.Y.Z`: builds the server and updater images, pushes them to ghcr.io, builds the agent and tray, writes and signs `release.json`, creates the GitHub Release. |
+| Release pipeline | `.github/workflows/release.yml` | On tag `vX.Y.Z`: builds the agent, tray, and admin access module, and ITKJ Remote (`remote.yml`), puts them in the server image, builds the server and updater images, pushes them to ghcr.io, writes and signs `release.json`, creates the GitHub Release with the Windows builds attached. |
 | Server | `server/internal/update` | Daily release check and "Check now", the Updates page API, maintenance mode endpoints, the run watcher, the agent build import. |
 | Maintenance mode | `server/internal/app/maintenance.go`, `update/guard.go` | Refuses changes, pauses background work, holds agents off. |
 | Updater | `server/internal/updater` (`kajigger updater`) | The only part with Docker access. Verifies, downloads, backs up, replaces the server, checks it, rolls back. |
@@ -31,10 +33,10 @@ the signed manifest lists by hash, and the updater only runs images the signed m
   "notes_url": "https://github.com/Slopapalooza/it-kajigger/releases/tag/v1.4.0",
   "image": "ghcr.io/slopapalooza/it-kajigger", "digest": "sha256:…",
   "updater_image": "ghcr.io/slopapalooza/it-kajigger-updater", "updater_digest": "sha256:…",
-  "min_from": "", "schema": "0094_server_updates.sql",
-  "agent_builds": [ { "component": "agent", "version": "0.1.19", "os": "windows", "arch": "x86_64",
-                      "asset": "itkj-agent-0.1.19-windows-x86_64.exe", "sha256": "…", "size": 9876543 } ] }
+  "min_from": "", "schema": "0094_server_updates.sql" }
 ```
+
+Release 0.1.0 also lists its agent and tray builds under `agent_builds` (section 8).
 
 - The public key is stamped into release builds (`RELEASE_KEY` build argument, from the repository variable
   `KAJIGGER_RELEASE_PUBLIC_KEY`). `KAJIGGER_UPDATE_PUBLIC_KEY` overrides it for forks and tests. A build without a
@@ -161,7 +163,7 @@ runs the older version), and ends maintenance mode by itself; otherwise end it o
 | 4. Backup (section 6). A failed backup ends the run with nothing changed. | updater | read-only |
 | 5. `KAJIGGER_IMAGE` in `.env` set to the new image, `docker compose up -d --no-deps kajigger`. The new server starts in maintenance mode, runs its migrations, writes `server.json`. | updater | restarting |
 | 6. Health: `server.json` shows the new version with migrations done, `/healthz` answers, and the container stays up for 30 s without restarting. Timeout 10 min. | updater | read-only |
-| 7a. Success: old backups pruned, run `succeeded`. The new server ends maintenance mode, audits it, and imports the release's agent builds. The updater hands over to the new updater image (a one-off helper container recreates it). | both | up |
+| 7a. Success: old backups pruned, run `succeeded`. The new server ends maintenance mode, audits it, and imports the agent builds its manifest lists, if any (section 8). The updater hands over to the new updater image (a one-off helper container recreates it). | both | up |
 | 7b. Failure in 5 or 6: stop the new server, drop and restore the database, restore the data volume, set `KAJIGGER_IMAGE` back, start the previous image (still on disk), check its health. Run `rolled_back` with the reason; the old server ends maintenance mode and audits it. | both | restarting, then up |
 | 7c. The rollback fails too: run `rollback_failed`; maintenance mode stays on; restore by hand. | updater | down or read-only |
 
@@ -175,14 +177,30 @@ runs the older version), and ends maintenance mode by itself; otherwise end it o
 - Audit log entries: update started, maintenance on, outcome (succeeded, failed, rolled back, canceled), maintenance
   off, agent builds imported, settings changes, checks.
 
-## 8. Agent builds
+## 8. Windows builds
 
-A release may attach agent and tray builds; the signed manifest lists each with its SHA-256 and size. After a
-successful server update the new server downloads them, checks them against the manifest, and stores them exactly
-like an upload under Agent updates (same checks, signed with this server's code-signing certificate as configured,
-same audit entry in the name of the administrator who started the update). They are not rolled out: they are used
-for new installs, pinned policies, and "Update now", and an administrator starts a rollout as before. A build
-version already on the server is left alone. There is still no separate check for agent releases.
+The server image carries every Windows build made for its version in `/app/bundle` (`KAJIGGER_BUNDLE_DIR`): the agent
+and tray, the four programs of the admin access module, and the ITKJ Remote module and viewer. The release workflow
+builds them (`release.yml`, with `remote.yml` for ITKJ Remote), writes `bundle.json` with each file's SHA-256 and
+size, and attaches the same files to the GitHub release. The signed manifest pins the image by digest, so its
+signature covers the builds too.
+
+When the server starts, it publishes each bundled build it has not published before (`server/internal/rmm/bundle.go`):
+it checks the file against `bundle.json`, then stores it exactly like an upload (same checks, signed with this
+server's code-signing certificate, audited in the System's name). A bundled build an administrator deletes stays
+deleted. Failures go to the activity feed and the audit log and are tried again at the next start.
+
+Publishing never starts an agent rollout: a new agent build is used for new installs, pinned policies, and "Update
+now", and an administrator starts the rollout under Agent updates. The admin access module and the ITKJ Remote module
+have no rollout of their own: devices that have them turned on move to the newest published build, as they did after
+an upload.
+
+Uploads under Agent updates and Remote access are off. `KAJIGGER_ALLOW_BUILD_UPLOADS=1` turns them on for development
+and lab servers. A server set to accept only builds the operator signs (Code signing, presigned) cannot publish the
+unsigned bundled builds: it skips them, says so in the activity feed, and allows uploads of the signed copies.
+
+Release 0.1.0 attached only the agent and tray, listed under `agent_builds` in its manifest; a server that updates to
+0.1.0 imports them after the update the same way. Later manifests leave the list out.
 
 An agent installs a build only when the build's own file version (major.minor.patch) is the version it was offered
 under, so a build must be published under the version its files carry; `deploy/publish-agent.ps1` takes it from the
@@ -216,7 +234,8 @@ simulated agents):
 - Updater killed during the post-install health watch and started again: it rolled back by itself.
 - Updater stopped: the page and the API refuse to start an update and say why.
 - Manual maintenance: writes refused, ended by hand, and a second window ended at its end time (audited).
-- Agent builds attached to a release imported after the update, not rolled out; already present ones skipped.
+- Agent builds attached to a release imported after the update, not rolled out; already present ones skipped (the
+  0.1.0 mechanism; later releases bundle them, section 8).
 - Backup retention (oldest pruned) and the "Restore by hand" commands above, run as written.
 
 Not exercised end to end: a private ghcr.io pull with the token, the GitHub Actions workflow, the real Windows

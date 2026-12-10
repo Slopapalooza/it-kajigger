@@ -14,6 +14,7 @@ import {
 import { Ago, Chips, dash, DeviceWithClient } from "@/pages/rmm/parts";
 import { RowMenu } from "../shared";
 import { RolloutDialog, UploadBuildDialog, type BuildFile } from "./AgentUpdateDialogs";
+import { bundledVersion, useBuildBundle } from "./buildBundle";
 
 const th = "px-3 py-2 font-semibold";
 /** Columns that only fit beside the rest on wide screens. */
@@ -504,6 +505,9 @@ export default function AgentUpdates() {
   const { toast, confirm } = useFeedback();
   const overview = useUpdatesOverview({ refetchInterval: 15_000 });
   const files = useQuery({ queryKey: ["list", "/rmm/agent-releases"], queryFn: () => api.get<List<BuildFile>>("/rmm/agent-releases"), refetchInterval: 60_000 });
+  const bundle = useBuildBundle();
+  const canUpload = isAdmin && !!bundle.data?.uploads_allowed;
+  const bundledAgent = bundledVersion(bundle.data, "agent");
   const [uploading, setUploading] = useState(false);
   const [rolloutFor, setRolloutFor] = useState<AgentRelease | null>(null);
   const [openId, setOpenId] = useState<number | null>(null);
@@ -529,7 +533,7 @@ export default function AgentUpdates() {
     }
   };
 
-  const uploadButton = isAdmin && <Button variant="primary" icon={Upload} onClick={() => setUploading(true)}>Upload build</Button>;
+  const uploadButton = canUpload && <Button variant="primary" icon={Upload} onClick={() => setUploading(true)}>Upload build</Button>;
   const d = overview.data;
   return (
     <>
@@ -538,6 +542,7 @@ export default function AgentUpdates() {
         title="Agent updates"
         subtitle={
           <>
+            {bundledAgent && <span className="text-ink-500">This server comes with agent <span className="font-mono">{bundledAgent}</span></span>}
             {d && d.requested > 0 && <Badge tone="blue">{plural(d.requested, "Update now request")} waiting for the device</Badge>}
           </>
         }
@@ -557,7 +562,11 @@ export default function AgentUpdates() {
               <>
                 <EmptyState icon={PackageOpen} title="No agent build is published yet" action={uploadButton || undefined}>
                   Install commands and updates download the agent from this server.{" "}
-                  {isAdmin ? "Upload the tray build of a version first, then its agent build." : "An administrator uploads the builds here."}
+                  {canUpload
+                    ? "Upload the tray build of a version first, then its agent build."
+                    : bundledAgent
+                      ? "The server publishes the agent that comes with it when it starts. If it does not appear, the activity feed says why."
+                      : "This server has no agent build of its own. Releases from GitHub include one."}
                 </EmptyState>
                 <WaitingTrayBuilds trays={waitingTrays} isAdmin={isAdmin} run={run} />
                 <HowItWorks />

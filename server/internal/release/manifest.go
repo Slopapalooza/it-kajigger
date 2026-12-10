@@ -34,8 +34,9 @@ type Manifest struct {
 	MinFrom string `json:"min_from,omitempty"`
 	// Schema is the newest migration file in the release, for display.
 	Schema string `json:"schema,omitempty"`
-	// AgentBuilds are agent and tray builds attached to the release. After a successful update the server imports
-	// them like a manual upload, without rolling them out.
+	// AgentBuilds are agent and tray builds attached to the release (0.1.0 only). After a successful update the
+	// server imports them like a manual upload, without rolling them out. Later releases carry every Windows build in
+	// the server image instead (rmm/bundle.go) and leave this empty.
 	AgentBuilds []AgentBuild `json:"agent_builds,omitempty"`
 }
 

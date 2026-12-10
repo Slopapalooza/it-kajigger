@@ -96,7 +96,7 @@ function NewTokenDialog({ open, onClose, onCreated }: { open: boolean; onClose: 
           {!result.agent_published && (
             <div className="flex items-start gap-2.5 rounded-lg border border-red-200 bg-red-50 px-3 py-2.5 text-[13px] text-red-800">
               <AlertTriangle className="mt-0.5 size-4 shrink-0" />
-              <span>No agent build is published on this server yet, so the install command has nothing to download. An administrator needs to upload an agent build first (under Administration, Agent updates).</span>
+              <span>No agent build is published on this server yet, so the install command has nothing to download. Administration, Agent updates shows why.</span>
             </div>
           )}
           {result.plain_http && (
@@ -236,8 +236,8 @@ export default function Installers() {
         <div className="mb-4 flex items-start gap-2.5 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2.5 text-[13px] text-amber-900">
           <AlertTriangle className="mt-0.5 size-4 shrink-0" />
           <span>
-            <span className="font-semibold">No agent build is published yet.</span> Install commands download the agent from this server, so they will fail until a build is uploaded.{" "}
-            {isAdmin ? <Link to={scope.to("/admin/agent-updates")} className="font-semibold underline">Upload one under Agent updates.</Link> : "Ask an administrator to upload one."}
+            <span className="font-semibold">No agent build is published yet.</span> Install commands download the agent from this server, so they will fail until one is published.{" "}
+            {isAdmin ? <Link to={scope.to("/admin/agent-updates")} className="font-semibold underline">See Agent updates.</Link> : "Ask an administrator to check Agent updates."}
           </span>
         </div>
       )}

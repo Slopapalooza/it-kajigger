@@ -197,6 +197,16 @@ These only matter to upstream's release process, or are not wanted in ITKJ Remot
 - The GitHub Actions vcpkg binary cache and the Rust cache. A local vcpkg binary cache in `C:\tools\vcpkg-cache`
   takes their place.
 
+## On GitHub Actions
+
+`.github/workflows/remote.yml` runs these scripts on a GitHub-hosted Windows runner: `setup-toolchain.ps1 -LlvmRoot
+C:\tools\llvm` (the runner has an LLVM of its own in the default folder, so the pinned one goes beside it and first on
+PATH), then `build.ps1` for both flavors with `-Version` from `remote/VERSION` and `-SourceUrl` set to the repository.
+The release workflow calls it and puts both installers in the server image. A build of the same sources (patches,
+assets, scripts, `remote/VERSION`) comes from the Actions cache, and a push to `main` that changes them builds ahead
+of the next release. Bump `remote/VERSION` with every patch change, so a new build never shares a version with an
+old one.
+
 ## Release 1.5.3-itkj.10
 
 Built on 2026-12-07 from the pinned commit plus the 104 patches at IT-Kajigger `main` `4fb4d02`, `-Version

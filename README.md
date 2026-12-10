@@ -277,9 +277,15 @@ docker compose up -d
 The server answers HTTP on port 8080 (`KAJIGGER_PORT`) and HTTPS on port 443 (`KAJIGGER_HTTPS_PORT`). Port 443 shows a
 self-signed certificate until **Administration > HTTPS** gets a real one.
 
+Each release image carries the Windows builds made for it: the agent and tray, the admin access module, and the ITKJ
+Remote module and viewer. The server publishes them when it starts, signed with its own code-signing certificate, so
+there is nothing to upload. A new agent version reaches devices only when you roll it out under **Administration >
+Agent updates**. The GitHub release attaches the same files.
+
 The updater service then installs later releases from **Administration > Server updates**. To build from source
 instead, leave `COMPOSE_PROFILES` empty and run `docker compose -f docker-compose.yml -f docker-compose.build.yml up -d
---build`; a source build never offers updates.
+--build`; a source build never offers updates and carries no Windows builds, so set `KAJIGGER_ALLOW_BUILD_UPLOADS=1`
+and upload them.
 
 Open the public URL, create the first administrator, choose MSP or single company mode, then:
 
@@ -311,9 +317,11 @@ cd server && go run ./cmd/fakeagent -token <enrollment token> -prefix DEMO -coun
 # Demo clients and matching NetBox data (sites, racks, devices, VMs, IPAM)
 cd server && go run ./cmd/devseed
 
-# Agent and tray helper (Windows, MSVC toolchain)
+# Agent, tray helper, and admin access module (Windows, MSVC toolchain)
 cd agent && cargo build --release
 ```
+
+A development server publishes builds of its own only with `KAJIGGER_ALLOW_BUILD_UPLOADS=1`.
 
 `itkj-agent run --safe` runs the agent in the foreground without changing Defender, the firewall, installed
 software, or power state; use it on a machine you care about. More in [agent/README.md](agent/README.md).

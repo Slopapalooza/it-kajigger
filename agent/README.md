@@ -75,7 +75,10 @@ itkj-agent collect <system|software|patches|antivirus|threats|encryption|metrics
 
 ## Publishing builds and updating agents
 
-A server offers agents only the builds an administrator has published to it. Nothing is fetched from the internet.
+A server offers agents only the builds published to it; agents fetch nothing from the internet. Each release image
+carries the agent, tray, and admin access builds made for it, and the server publishes them when it starts
+(`docs/self-update.md`, section 8). A development or lab server started with `KAJIGGER_ALLOW_BUILD_UPLOADS=1` can
+publish builds of its own:
 
 - **By hand:** Administration > Agent updates > Upload build. Upload the tray helper of a version before its agent
   build, so agents take both together.

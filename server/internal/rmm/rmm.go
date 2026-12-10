@@ -136,6 +136,7 @@ func Mount(pub, priv chi.Router, a *app.App) {
 		r.Post("/enrollment-tokens", h(m.createToken))
 		r.Delete("/enrollment-tokens/{id}", h(m.revokeToken))
 		r.Get("/agent-releases", h(m.listReleases))
+		r.Get("/build-bundle", h(m.getBuildBundle))
 		m.mountUpdates(r, admin)
 
 		// Remote access (ITKJ Remote)
@@ -184,7 +185,7 @@ func Mount(pub, priv chi.Router, a *app.App) {
 	admin.Post("/rmm/signing/upload", h(m.uploadSigning))
 	admin.Post("/rmm/signing/list-key/replace", h(m.replaceSigningListKey))
 	admin.Post("/rmm/signing/azure/test", h(m.testAzureSigning))
-	admin.Post("/rmm/agent-releases", h(m.uploadRelease))
+	admin.Post("/rmm/agent-releases", h(m.uploadReleaseIfAllowed))
 	admin.Post("/rmm/agent-releases/{id}/sign", h(m.signRelease))
 	admin.Delete("/rmm/agent-releases/{id}", h(m.deleteRelease))
 	admin.Get("/rmm/notification-channels", h(m.listChannels))
@@ -243,6 +244,7 @@ func MountRemote(r chi.Router, a *app.App) {
 func StartWorkers(ctx context.Context, a *app.App) {
 	m := get(a)
 	go m.runWorkers(ctx)
+	go m.registerBundle(ctx)
 	if a.Cfg.SNMPListen != "" {
 		go m.runTrapReceiver(ctx, a.Cfg.SNMPListen)
 	}

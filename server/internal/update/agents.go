@@ -24,6 +24,9 @@ import (
 // (the maintainer's decision: imported like a manual upload, never rolled out). Each build is downloaded, checked against
 // the hash in the signed manifest, and stored through the same code as an upload. Failures are recorded on the
 // run and in the audit log; they do not undo the server update.
+//
+// Only release 0.1.0 lists agent builds in its manifest. Later releases carry them in the server image, which registers
+// them when it starts (rmm/bundle.go).
 func (m *module) importAgentBuilds(ctx context.Context, rn *run) {
 	mf, err := release.Verify([]byte(rn.Manifest), rn.Signature, version.PublicKey())
 	if err != nil || len(mf.AgentBuilds) == 0 {

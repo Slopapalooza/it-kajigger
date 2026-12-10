@@ -273,8 +273,10 @@ arms the module for that one session, and the viewer opens connected.
 2. In IT-Kajigger, Administration > Remote access: enable it, enter the rendezvous address, and the server key (the
    content of the rendezvous server's `id_ed25519.pub`), or set `KAJIGGER_REMOTE_KEY_FILE` so it is read from that
    file. The relay address shown there must be the same one the rendezvous server announces.
-3. Build the two installers (`remote/build/README.md`) and publish them on the same page as "ITKJ Remote" and
-   "ITKJ Remote Viewer". The server signs them (Administration > Code signing).
+3. Nothing to build: the server image carries both installers ("ITKJ Remote" and "ITKJ Remote Viewer"), and the
+   server publishes them when it starts, signed with its own certificate (Administration > Code signing). A
+   development server with `KAJIGGER_ALLOW_BUILD_UPLOADS=1` can instead publish builds of its own on the same page
+   (`remote/build/README.md`).
 4. Devices whose policy allows remote control (Policies > Remote access; on by default) install the module within
    minutes. Technicians install the viewer once from the Remote control dialog: the download installs itself.
 

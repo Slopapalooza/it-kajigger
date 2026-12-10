@@ -10,6 +10,7 @@ import { fmtBytes, fmtDateTime, timeAgo } from "@/lib/format";
 import { useInvalidate, useScope } from "@/lib/scope";
 import type { RemotePackage, RemoteSettings, RemoteViewer } from "@/pages/rmm/remote";
 import { AdminOnly, CopyButton, isJsonEqual, NumberInput, useUnsavedGuard } from "../shared";
+import { useBuildBundle } from "./buildBundle";
 
 type Form = { enabled: boolean; rendezvous_address: string; relay_address: string; server_key: string; session_ttl_seconds: number | undefined; device_token_check: boolean };
 type Component = "remote" | "viewer";
@@ -352,6 +353,8 @@ function PackagesCard({ settings }: { settings: RemoteSettings }) {
   const qc = useQueryClient();
   const invalidate = useInvalidate();
   const [uploading, setUploading] = useState<Component | null>(null);
+  const bundle = useBuildBundle();
+  const canUpload = !!bundle.data?.uploads_allowed;
   const viewer = useQuery({ queryKey: ["rmm-remote-viewer"], queryFn: () => api.get<RemoteViewer>("/rmm/remote/viewer"), enabled: !!settings.packages?.viewer, staleTime: 30_000 });
   const viewerHref = viewer.data?.download_url && /^(\/(?!\/)|https?:\/\/)/i.test(viewer.data.download_url) ? viewer.data.download_url : null;
 
@@ -364,7 +367,7 @@ function PackagesCard({ settings }: { settings: RemoteSettings }) {
             <h4 className="text-sm font-semibold text-ink-900">{info.title} <span className="font-normal text-ink-500">· {info.kind}</span></h4>
             <p className="mt-0.5 text-[12.5px] leading-snug text-ink-500">{info.about}</p>
           </div>
-          <Button size="sm" icon={Upload} onClick={() => setUploading(component)}>Upload</Button>
+          {canUpload && <Button size="sm" icon={Upload} onClick={() => setUploading(component)}>Upload</Button>}
         </div>
         {pkg ? (
           <dl className="mt-3 grid grid-cols-[5.5rem_minmax(0,1fr)] gap-x-3 gap-y-1.5 text-[13px]">
@@ -382,7 +385,8 @@ function PackagesCard({ settings }: { settings: RemoteSettings }) {
           </dl>
         ) : (
           <p className="mt-3 flex items-start gap-2 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-[13px] text-amber-900">
-            <PackageOpen className="mt-0.5 size-4 shrink-0" />{info.missing}
+            <PackageOpen className="mt-0.5 size-4 shrink-0" />
+            {canUpload ? info.missing : "Not published yet. The server publishes the build that comes with it when it starts; if it does not appear, the activity feed says why."}
           </p>
         )}
         {component === "viewer" && pkg && viewerHref && (
@@ -399,7 +403,7 @@ function PackagesCard({ settings }: { settings: RemoteSettings }) {
         {block("viewer", settings.packages?.viewer)}
       </div>
       <p className="border-t border-ink-100 bg-ink-50/50 px-4 py-2 text-[12px] text-ink-500">
-        The newest upload of each is published. Earlier builds are under Published files on the{" "}
+        {canUpload ? "The newest upload of each is published." : "Both come with this server and move to a new version when the server is updated."} Earlier builds are under Published files on the{" "}
         <Link to={scope.to("/admin/code-signing")} className="font-medium text-brand-700 hover:underline">Code signing</Link> page.
       </p>
       <UploadDialog

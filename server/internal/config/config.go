@@ -40,6 +40,13 @@ type Config struct {
 	// capability reports carry a matrix_rev ending in "-lab". Only the lab server sets it; anywhere else such a broker is
 	// refused and issued nothing (docs/api/jit.md).
 	JITAllowLabBrokers bool
+	// BundleDir (KAJIGGER_BUNDLE_DIR; /app/bundle in the image) holds the Windows builds that come with this version
+	// (deploy/bundle). The server registers them when it starts. "" when there is none, as in local development.
+	BundleDir string
+	// AllowBuildUploads (KAJIGGER_ALLOW_BUILD_UPLOADS=1) lets administrators upload agent, admin access, and ITKJ
+	// Remote builds of their own, for development and lab servers. Off by default: a server uses the builds that come
+	// with it. Uploads are always allowed when code signing is set to builds the operator signs (presigned).
+	AllowBuildUploads bool
 	// TLSListen (KAJIGGER_TLS_LISTEN, default ":8443") is where the server answers https itself with the
 	// certificate from Administration > HTTPS (docs/https.md); "" when KAJIGGER_TLS_LISTEN=off.
 	TLSListen string
@@ -65,6 +72,7 @@ func Load() (*Config, error) {
 		RemoteKeyFile: os.Getenv("KAJIGGER_REMOTE_KEY_FILE"),
 		SNMPListen:    strings.TrimSpace(os.Getenv("KAJIGGER_SNMP_LISTEN")),
 		UpdateDir:     strings.TrimSpace(os.Getenv("KAJIGGER_UPDATE_DIR")),
+		BundleDir:     strings.TrimSpace(os.Getenv("KAJIGGER_BUNDLE_DIR")),
 
 		TLSListen:          envOr("KAJIGGER_TLS_LISTEN", ":8443"),
 		PublishedHTTPPort:  portEnv("KAJIGGER_PUBLISHED_HTTP_PORT"),
@@ -85,6 +93,9 @@ func Load() (*Config, error) {
 		return nil, err
 	}
 	if c.JITAllowLabBrokers, err = parseSwitch("KAJIGGER_JIT_ALLOW_LAB_BROKERS", os.Getenv("KAJIGGER_JIT_ALLOW_LAB_BROKERS")); err != nil {
+		return nil, err
+	}
+	if c.AllowBuildUploads, err = parseSwitch("KAJIGGER_ALLOW_BUILD_UPLOADS", os.Getenv("KAJIGGER_ALLOW_BUILD_UPLOADS")); err != nil {
 		return nil, err
 	}
 	if err := os.MkdirAll(c.DataDir, 0o750); err != nil {

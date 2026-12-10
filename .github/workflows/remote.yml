@@ -13,10 +13,15 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ["remote/client/**", "remote/build/**", "remote/VERSION", ".github/workflows/remote.yml"]
+    paths: ["remote/client/**", "remote/build/*.ps1", "remote/VERSION", ".github/workflows/remote.yml"]
 
 permissions:
   contents: read
+
+# One build per ref at a time: a second run waits for the first, then takes its build from the cache.
+concurrency:
+  group: remote-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build:

@@ -131,7 +131,7 @@ export function BuildFilesCard() {
     <Card title="Published files" pad={false}>
       {files.error ? <div className="p-4"><ErrorNote error={files.error} /></div> : files.isLoading ? <Loading /> : builds.length === 0 ? (
         <EmptyState icon={PackageOpen} title="Nothing is published yet">
-          Agent and tray builds are uploaded under Agent updates, ITKJ Remote and its viewer under Remote access.
+          The server publishes the agent, admin access, and ITKJ Remote builds that come with it when it starts.
         </EmptyState>
       ) : (
         <div className="overflow-x-auto">
@@ -172,8 +172,8 @@ export function BuildFilesCard() {
         </div>
       )}
       <p className="border-t border-ink-100 bg-ink-50/50 px-4 py-2 text-[12px] text-ink-500">
-        Agent, tray, and admin access builds are uploaded and deleted under{" "}
-        <Link to={scope.to("/admin/agent-updates")} className="font-medium text-brand-700 hover:underline">Agent updates</Link>, ITKJ Remote and its viewer are uploaded under{" "}
+        Agent, tray, and admin access builds are managed under{" "}
+        <Link to={scope.to("/admin/agent-updates")} className="font-medium text-brand-700 hover:underline">Agent updates</Link>, ITKJ Remote and its viewer under{" "}
         <Link to={scope.to("/admin/remote-access")} className="font-medium text-brand-700 hover:underline">Remote access</Link>.
       </p>
     </Card>
