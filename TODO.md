@@ -163,3 +163,39 @@ Plan:
 
 Trade-off: a token stays readable on the server for its lifetime instead of only at creation, so expiry dates and
 use limits matter more. New tokens could default to an expiry (for example 30 days).
+
+## Patching: delayed auto-approval for every update, and patch groups (Testing, General Release)
+
+Today a patch policy's Deferral holds auto-approved Windows updates for a number of days after their release
+(`defer_days`, Patching section of a policy). Third-party app updates install as soon as a scan finds them, an
+update with no release date is not held at all, and every device under a policy gets an update on the same day.
+
+Plan:
+
+1. The delay covers every automatic approval: third-party app updates too, counted from when IT-Kajigger first saw
+   the update on any device when it has no release date, and per package version, so a new version starts its own
+   delay. Definitions stay exempt. A technician's approval and an Auto approve rule for one update still take effect
+   at once.
+2. Patch groups, defined once for all clients under Patching > Groups, in order. Defaults: Testing, then General
+   Release. Each later group has a delay ("7 days after Testing") and a gate: the update installed on at least a set
+   number of devices in the group before it (default 1) and failed on none.
+3. A device's group comes from its policy (`patching.group`), so a folder or a policy can make a set of devices
+   Testing, and a device override can move a single device. Devices without a group are in the last one.
+4. The first group gets an update when the policy's deferral ends. Each later group gets it when its delay since the
+   group before has passed and the gate holds, so updates move through the groups in order. The gate is checked
+   on a timer as well as on scans, since it can open without a new scan.
+5. A failure in an earlier group holds the update for the later groups and raises an alert, with "Release anyway"
+   and "Block" next to it. A technician can also move an update on to the next group early.
+6. The Patching page shows where each update is, for example "Testing: installed on 4 of 5; General Release in
+   3 days", or "Held: failed on PC-12".
+7. The gate counts devices of all clients, since an MSP's own Testing devices test for everyone; a group can instead
+   require Testing devices of the same client, for clients with their own line-of-business software.
+
+Trade-off: updates reach General Release later than today, by the Testing delay. Critical security updates may need
+a shorter path: an option per severity to skip the later groups' delays once the gate holds.
+
+Work: a table of when each update and package version was first seen; group definitions and their API
+(`docs/api/rmm.md`); the group setting in the policy config and the policy's Patching section; the decision in
+`patches.go` and `patch_rules.go` (waits on the group's delay and gate) and the timer; the alert; per-group status on
+the Patching page; tests (delay from first seen, package versions, gate passes and fails, group order, device
+overrides).
