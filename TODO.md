@@ -199,3 +199,34 @@ Work: a table of when each update and package version was first seen; group defi
 `patches.go` and `patch_rules.go` (waits on the group's delay and gate) and the timer; the alert; per-group status on
 the Patching page; tests (delay from first seen, package versions, gate passes and fails, group order, device
 overrides).
+
+## Patching: install windows with an end time, set in the policy
+
+A policy's Install window for Windows updates, and the schedule for app updates, is only a start time (daily,
+weekly, or monthly at a set time). A run missed because the device was off is made up when it next comes online, up
+to 24 hours later, so a laptop that was off at 18:00 can install and restart at 9:00 the next morning. Nothing keeps
+a long install from running into working hours.
+
+Plan:
+
+1. A window has a start and an end, on chosen days of the week or a day of the month, in the device's time zone. A
+   policy can have more than one (for example weeknights 22:00 to 05:00, and all of Sunday). Windows updates and app
+   updates share the policy's windows unless app updates get their own.
+2. Installs start only inside a window. The agent installs one update at a time and starts no new one after the end;
+   the one in progress finishes, since Windows cannot stop an install safely. The rest wait for the next window.
+3. Restarts happen only inside a window. An install that finishes after the end leaves the device "restart pending"
+   until the next window, unless the policy says to follow the restart setting anyway.
+4. Missed windows wait for the next window by default. A policy setting catches up outside the window after a number
+   of missed windows (for laptops that are never on at night); the signed-in user still gets the restart warning
+   with the policy's delay and message.
+5. Time zone: the device's own by default, or a fixed zone set in the policy (for example servers on UTC).
+6. The device page and the Patching page show when the next window opens. A technician's "Install now" ignores the
+   windows, as it does today.
+
+Patch groups (see the entry above) get different windows through their policies.
+
+Work: a window type in the policy schedule (`Schedule` in `policy.go`) with validation; the scheduler's due check and
+missed-window rule; a deadline on the install job (`docs/agent-protocol.md`) so the agent stops starting updates and
+holds the restart, which needs a new agent version; the window editor in the policy's Patching section and app update
+settings; next-window display; tests (windows across midnight, daylight saving changes, missed windows, a deadline
+reached mid-install).
