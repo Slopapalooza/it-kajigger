@@ -109,8 +109,13 @@ func (m *module) enroll(w http.ResponseWriter, r *http.Request) error {
 	}
 	var deviceID int64
 	var inserted bool
-	var key string
+	var key, copyOf string
 	err = pgx.BeginFunc(ctx, m.a.DB, func(tx pgx.Tx) error {
+		machineID, other, err := m.enrollIdentity(ctx, tx, clientID, in.MachineID, in.Hostname, in.Serial)
+		if err != nil {
+			return err
+		}
+		copyOf = other
 		// A re-enrolling machine keeps its id, role, policy, and approval; only the key and facts change.
 		if err := tx.QueryRow(ctx, `insert into devices(client_id, machine_id, agent_key_hash, hostname, role, os_family, os_name, os_version,
 				os_build, arch, agent_version, is_virtual, manufacturer, model, serial, domain, approval, folder_id)
@@ -119,7 +124,7 @@ func (m *module) enroll(w http.ResponseWriter, r *http.Request) error {
 				os_version = excluded.os_version, os_build = excluded.os_build, arch = excluded.arch,
 				agent_version = excluded.agent_version, updated_at = now()
 			returning id, (xmax = 0)`,
-			clientID, in.MachineID, in.Hostname, role, in.OSFamily, nz(in.OSName), nz(in.OSVersion), nz(in.OSBuild), nz(in.Arch),
+			clientID, machineID, in.Hostname, role, in.OSFamily, nz(in.OSName), nz(in.OSVersion), nz(in.OSBuild), nz(in.Arch),
 			nz(in.AgentVersion), in.IsVirtual, nz(in.Manufacturer), nz(in.Model), nz(in.Serial), nz(in.Domain), approval, folderID,
 		).Scan(&deviceID, &inserted); err != nil {
 			return err
@@ -143,11 +148,15 @@ func (m *module) enroll(w http.ResponseWriter, r *http.Request) error {
 	if err := m.a.DB.QueryRow(ctx, `select approval from devices where id = $1`, deviceID).Scan(&approval); err != nil {
 		return err
 	}
-	msg := "Agent enrolled: " + in.Hostname
-	if !inserted {
+	msg, severity := "Agent enrolled: "+in.Hostname, "success"
+	switch {
+	case copyOf != "":
+		msg, severity = fmt.Sprintf("Agent enrolled as a separate device: %s has the same Windows machine ID as %s (computers copied from one disk image)",
+			in.Hostname, copyOf), "warning"
+	case !inserted:
 		msg = "Agent re-enrolled: " + in.Hostname
 	}
-	m.a.LogActivity(ctx, app.Activity{ClientID: clientID, DeviceID: deviceID, Kind: "device.enrolled", Severity: "success", Message: msg})
+	m.a.LogActivity(ctx, app.Activity{ClientID: clientID, DeviceID: deviceID, Kind: "device.enrolled", Severity: severity, Message: msg})
 	if old := m.hub.get(deviceID); old != nil {
 		old.close() // the old key is no longer valid
 	}
@@ -158,6 +167,59 @@ func (m *module) enroll(w http.ResponseWriter, r *http.Request) error {
 	}
 	httpx.OK(w, answer)
 	return nil
+}
+
+// enrollIdentity picks the machine ID an enrolling computer is stored under. Windows' machine ID (MachineGuid) is
+// copied with a disk image, so computers installed from one image can report the same one. Matched on it alone, each
+// took the other's device record and key in turn, and both enrolled again every few seconds for as long as they ran.
+//
+// A computer that reports a known machine ID but is evidently another computer gets a record of its own, stored under
+// the machine ID plus its host name, and finds that record again when it enrolls again (by that name, or by the host
+// name the record has now if the computer was renamed). Evidently another computer: both have serial numbers and they
+// differ, or the record's agent is connected (or was in the last two minutes) under another host name. A reinstall
+// keeps the serial number and host name, and a renamed computer's old agent is no longer connected. Equal serial
+// numbers prove nothing, and so do not name records: some boards ship with the same placeholder.
+//
+// It returns the machine ID to store and, when that is a new record of its own, the host name of the record it shares
+// the machine ID with.
+func (m *module) enrollIdentity(ctx context.Context, tx pgx.Tx, clientID int64, machineID, hostname, serial string) (string, string, error) {
+	own := machineID + "#host:" + strings.ToLower(hostname)
+	var found string
+	err := tx.QueryRow(ctx, `select machine_id from devices where client_id = $1
+			and (machine_id = $2 or (starts_with(machine_id, $3) and lower(hostname) = lower($4)))
+		order by machine_id = $2 desc, id limit 1`, clientID, own, machineID+"#host:", hostname).Scan(&found)
+	switch {
+	case err == nil:
+		return found, "", nil // a record of its own from an earlier enrollment
+	case !errors.Is(err, pgx.ErrNoRows):
+		return "", "", err
+	}
+	serial = strings.ToLower(strings.TrimSpace(serial))
+	var (
+		id         int64
+		host       string
+		oldSerial  *string
+		recentSeen bool
+	)
+	// Locked as the upsert below would lock it, so two computers enrolling at once are decided one after the other.
+	err = tx.QueryRow(ctx, `select id, hostname, serial, coalesce(last_seen_at > now() - interval '2 minutes', false)
+		from devices where client_id = $1 and machine_id = $2 for no key update`, clientID, machineID).Scan(&id, &host, &oldSerial, &recentSeen)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		return machineID, "", nil
+	case err != nil:
+		return "", "", err
+	}
+	known := ""
+	if oldSerial != nil {
+		known = strings.ToLower(strings.TrimSpace(*oldSerial))
+	}
+	otherSerial := serial != "" && known != "" && serial != known
+	otherHost := (recentSeen || m.hub.online(id)) && !strings.EqualFold(strings.TrimSpace(host), hostname)
+	if otherSerial || otherHost {
+		return own, host, nil
+	}
+	return machineID, "", nil
 }
 
 func nz(s string) *string {

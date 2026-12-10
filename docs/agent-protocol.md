@@ -33,7 +33,11 @@ Response `200`:
 - `signing` is the publisher list of section 10, so `itkj-agent install` pins it before the agent first connects.
 
 - Errors use `{ "error": "...", "code": "invalid_token | token_expired | token_exhausted" }` with status 401/403.
-- Enrolling a `machine_id` that already exists under the same client keeps the same `device_id` and rotates the key.
+- Enrolling a `machine_id` that already exists under the same client keeps the same `device_id` and rotates the key,
+  unless the request evidently comes from another computer: both have serial numbers and they differ, or that device's
+  agent is connected (or was in the last two minutes) under another host name. Computers installed from one disk image
+  can share a machine ID; such a computer gets a device of its own, stored under `<machine_id>#host:<host name>`, and
+  finds it again when it enrolls later (by that name, or by the device's current host name after a rename).
 - The agent stores `device_id`, `device_key`, and the server URL in `%ProgramData%\ITKJ\Endpoint Agent\agent.json`. The key is
   protected with DPAPI (machine scope) and the file ACL allows only SYSTEM and Administrators.
 
