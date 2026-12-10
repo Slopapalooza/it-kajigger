@@ -144,3 +144,22 @@ mailbox), offers incoming email to monitoring before ticketing, and reads result
 6. Optional "no email in N days" warning for devices that send regular status emails, as backup monitors do.
 7. First templates, as samples allow: Dell iDRAC, HPE iLO, Synology DSM, Broadcom (LSI) MegaRAID, Microchip
    (Adaptec) maxView. The same templates could later read SNMP traps through the existing trap relay.
+
+## Agent installers: show an enrollment token's install command again
+
+An enrollment token and its install commands are shown once, when the token is created; the server keeps only a
+hash of the token (`enrollment_tokens.token_hash`). A technician who closes the dialog has to create a new token.
+
+Plan:
+
+1. Also keep the token sealed with the server's vault (`token_enc`, like stored credentials), next to its hash.
+2. Administration > Agent installers gets "Show install command" on each active token. The command is built at that
+   moment from the current server address, so after a switch to HTTPS or a new name it shows the new address.
+3. Only technicians who may create tokens can show them; every showing is audited. Expired, used-up, and revoked
+   tokens cannot be shown.
+4. Tokens created before this change have only a hash and cannot be shown; the dialog says so and offers to create a
+   replacement with the same settings.
+5. `crud.Scrub` already drops `*_enc` columns from lists; the token leaves the server only through the new endpoint.
+
+Trade-off: a token stays readable on the server for its lifetime instead of only at creation, so expiry dates and
+use limits matter more. New tokens could default to an expiry (for example 30 days).
