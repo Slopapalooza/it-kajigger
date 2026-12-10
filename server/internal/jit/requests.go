@@ -970,6 +970,10 @@ func (m *module) sendRequestState(ctx context.Context, id int64) {
 	if err != nil {
 		return
 	}
+	if cooldown != nil { // UTC like every other time on the wire, whatever the server's time zone
+		u := cooldown.UTC()
+		cooldown = &u
+	}
 	ids := append([]string{local}, locals...)
 	slices.Sort(ids)
 	for _, l := range slices.Compact(ids) {

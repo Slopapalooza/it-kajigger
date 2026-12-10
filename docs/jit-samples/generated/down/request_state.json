@@ -1,6 +1,6 @@
 {
   "body": {
-    "cooldown_until": "2026-12-01T07:05:00-05:00",
+    "cooldown_until": "2026-12-01T12:05:00Z",
     "expires_at": "2026-12-01T12:30:00Z",
     "local_id": "1a0ca1a0-0000-4000-8000-000000000506",
     "reason_code": "policy_denied",
