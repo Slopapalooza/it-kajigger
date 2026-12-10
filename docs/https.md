@@ -19,12 +19,18 @@ Cloudflare only in the first release; agents move to the https address on their 
 | TLS (`tls-alpn-01`) | Port 443 on the name reaches the server | Port 80 is closed. |
 | DNS (`dns-01`) | The name's zone is on Cloudflare, and an API token for it | The server is not reachable from the internet, or you want `*.example.com`. |
 
-- The HTTPS port published in Docker Compose. In `deploy/docker-compose.yml`, uncomment the line
-  `"${KAJIGGER_HTTPS_PORT:-443}:8443"`. For the web check, also publish port 80: set `KAJIGGER_PORT=80` in `.env`.
-  Then run `docker compose up -d`.
+- Port 443 on the host forwarded to the server. `deploy/docker-compose.yml` does this by default
+  (`KAJIGGER_HTTPS_PORT` in `.env`, 443 when unset). For the web check, also publish port 80: set `KAJIGGER_PORT=80`
+  in `.env` and run `docker compose up -d`.
+- A `docker-compose.yml` copied from release 0.1.0 or earlier has the HTTPS line commented out. The updater never
+  changes that file, so do it once by hand: remove the `#` in front of `- "${KAJIGGER_HTTPS_PORT:-443}:8443"`, set
+  `KAJIGGER_HTTPS_PORT=443` in `.env`, and run `docker compose up -d`.
 
 The container always listens for HTTPS on port 8443 (`KAJIGGER_TLS_LISTEN`; `off` turns it off). Until a
 certificate exists it answers with a self-signed stand-in, so browsers warn but nothing breaks.
+
+With a reverse proxy on the same host that uses port 443 itself, set `KAJIGGER_HTTPS_PORT=127.0.0.1:8443` in `.env`.
+Otherwise Docker cannot give the port to both, and the server does not start.
 
 For the DNS check, create a Cloudflare API token from the "Edit zone DNS" template and limit it to the zone that
 holds the names. IT-Kajigger stores it encrypted, adds a TXT record for each name, and removes it when the CA is done.

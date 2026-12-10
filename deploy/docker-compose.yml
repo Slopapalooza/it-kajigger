@@ -1,8 +1,8 @@
 # IT-Kajigger with PostgreSQL. Copy .env.example to .env, fill it in, then: docker compose up -d
-# For HTTPS, either let IT-Kajigger get its own certificate (publish the HTTPS port below, then Administration >
-# HTTPS; docs/https.md), or put a TLS-terminating reverse proxy in front and set
-# KAJIGGER_PUBLIC_URL to the https URL agents and technicians use. A proxy must allow WebSocket upgrades on
-# /agent/v1/ws.
+# For HTTPS, either let IT-Kajigger get its own certificate (Administration > HTTPS; docs/https.md), or put a
+# TLS-terminating reverse proxy in front and set KAJIGGER_PUBLIC_URL to the https URL agents and technicians use. A
+# proxy must allow WebSocket upgrades on /agent/v1/ws, and when it runs on this host and uses port 443 itself, set
+# KAJIGGER_HTTPS_PORT=127.0.0.1:8443 in .env so the two do not collide.
 # To build the server from source instead of using the release image, add docker-compose.build.yml (see there).
 name: it-kajigger
 services:
@@ -23,12 +23,13 @@ services:
       KAJIGGER_UPDATE_DIR: /update
       # The host ports below, so Administration > HTTPS can check and link to them.
       KAJIGGER_PUBLISHED_HTTP_PORT: ${KAJIGGER_PORT:-8080}
-      KAJIGGER_PUBLISHED_HTTPS_PORT: ${KAJIGGER_HTTPS_PORT:-}
+      KAJIGGER_PUBLISHED_HTTPS_PORT: ${KAJIGGER_HTTPS_PORT:-443}
     ports:
       - "${KAJIGGER_PORT:-8080}:8080"
-      # HTTPS handled by IT-Kajigger itself (docs/https.md). Leave it commented out when a reverse proxy on this host
-      # already uses the port. Let's Encrypt's web check also needs KAJIGGER_PORT=80.
-      # - "${KAJIGGER_HTTPS_PORT:-443}:8443"
+      # HTTPS handled by IT-Kajigger itself (docs/https.md). Until it has a certificate it answers with a self-signed
+      # stand-in. KAJIGGER_HTTPS_PORT moves it (127.0.0.1:8443 keeps it off the network). Let's Encrypt's web check
+      # also needs KAJIGGER_PORT=80.
+      - "${KAJIGGER_HTTPS_PORT:-443}:8443"
       # SNMP traps for backup monitoring (with KAJIGGER_SNMP_LISTEN=:1162):
       # - "162:1162/udp"
     volumes:

@@ -274,6 +274,9 @@ cp .env.example .env
 docker compose up -d
 ```
 
+The server answers HTTP on port 8080 (`KAJIGGER_PORT`) and HTTPS on port 443 (`KAJIGGER_HTTPS_PORT`). Port 443 shows a
+self-signed certificate until **Administration > HTTPS** gets a real one.
+
 The updater service then installs later releases from **Administration > Server updates**. To build from source
 instead, leave `COMPOSE_PROFILES` empty and run `docker compose -f docker-compose.yml -f docker-compose.build.yml up -d
 --build`; a source build never offers updates.
@@ -290,7 +293,8 @@ Open the public URL, create the first administrator, choose MSP or single compan
    payments and accounting (**Administration > Receivables** and **Accounting**).
 
 A reverse proxy must allow WebSocket upgrades on `/agent/v1/ws`, pass `/remote/v1/` to the server when remote
-access is used, and keep `itkj-remote-viewer:` in `frame-src` if it sets its own Content-Security-Policy.
+access is used, and keep `itkj-remote-viewer:` in `frame-src` if it sets its own Content-Security-Policy. A proxy on
+the same host that uses port 443 needs `KAJIGGER_HTTPS_PORT=127.0.0.1:8443` in `.env`, or the server cannot start.
 
 ## Develop
 

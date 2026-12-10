@@ -44,8 +44,8 @@ type Config struct {
 	// certificate from Administration > HTTPS (docs/https.md); "" when KAJIGGER_TLS_LISTEN=off.
 	TLSListen string
 	// PublishedHTTPPort and PublishedHTTPSPort (KAJIGGER_PUBLISHED_HTTP_PORT, KAJIGGER_PUBLISHED_HTTPS_PORT) are the
-	// host ports Docker Compose forwards to Listen and TLSListen; 0 when unknown (no Compose, as in development).
-	// Administration > HTTPS uses them to say whether a certificate check can reach the server.
+	// host ports Docker Compose forwards to Listen and TLSListen; 0 when unknown (no Compose, as in development) or
+	// bound only to loopback. Administration > HTTPS uses them to say whether a certificate check can reach the server.
 	PublishedHTTPPort  int
 	PublishedHTTPSPort int
 }
@@ -138,7 +138,22 @@ func parseSwitch(name, v string) (bool, error) {
 
 // portEnv reads a port number; 0 when it is unset or not a port.
 func portEnv(k string) int {
-	n, err := strconv.Atoi(strings.TrimSpace(os.Getenv(k)))
+	return publishedPort(os.Getenv(k))
+}
+
+// publishedPort reads a Docker Compose host port: "443", or with the address it binds to, "0.0.0.0:443" or
+// "[::]:443". A port bound only to loopback ("127.0.0.1:8443", a reverse proxy on the same host in front) cannot be
+// reached from other machines, so it counts as not published: 0, like anything unreadable.
+func publishedPort(v string) int {
+	v = strings.TrimSpace(v)
+	if i := strings.LastIndex(v, ":"); i >= 0 {
+		host := strings.Trim(v[:i], "[]")
+		if ip := net.ParseIP(host); host == "localhost" || (ip != nil && ip.IsLoopback()) {
+			return 0
+		}
+		v = v[i+1:]
+	}
+	n, err := strconv.Atoi(v)
 	if err != nil || n < 1 || n > 65535 {
 		return 0
 	}

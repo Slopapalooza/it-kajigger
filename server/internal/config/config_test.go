@@ -33,3 +33,15 @@ func TestParseSwitch(t *testing.T) {
 		}
 	}
 }
+
+func TestPublishedPort(t *testing.T) {
+	for v, want := range map[string]int{
+		"": 0, "443": 443, " 8443 ": 8443, "0.0.0.0:443": 443, "192.168.1.5:8443": 8443, "[::]:443": 443,
+		"127.0.0.1:8443": 0, "[::1]:8443": 0, "localhost:8443": 0, "127.0.0.2:443": 0,
+		"0": 0, "65536": 0, "8443-8444": 0, "abc": 0, "1.2.3.4:": 0,
+	} {
+		if got := publishedPort(v); got != want {
+			t.Fatalf("%q = %d; want %d", v, got, want)
+		}
+	}
+}
