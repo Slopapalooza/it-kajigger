@@ -28,7 +28,7 @@ later is one setting and changes no data ([docs/single-company-mode.md](docs/sin
 - [Remote access (ITKJ Remote)](#remote-access-itkj-remote)
 - [Admin access (just-in-time)](#admin-access-just-in-time)
 - [PSA](#psa)
-- [NetBox as the source of truth](#netbox-as-the-source-of-truth)
+- [NetBox integration](#netbox-integration)
 - [Administration and security](#administration-and-security)
 - [Architecture](#architecture)
 - [Install](#install)
@@ -233,9 +233,12 @@ files, and vendors, per client.
 **Reports.** Time and utilization, tickets and SLAs, revenue, receivables aging, recurring revenue, device health, and
 a per-client summary.
 
-## NetBox as the source of truth
+## NetBox integration
 
 ![NetBox devices for one client, shown inside IT-Kajigger](docs/images/netbox-devices.webp)
+
+We already documented our networks in NetBox, as many other MSPs and IT teams do, and it does that job very well.
+Rather than rebuild it, IT-Kajigger integrates with the NetBox you run.
 
 Each client maps to a tenant in a standard NetBox instance. Sites, racks, devices, virtual machines, interfaces,
 IPAM, VLANs, circuits, wireless, VPN, and power are listed, viewed, created, and edited inside IT-Kajigger, live
