@@ -156,15 +156,21 @@ hotkey that asks for Technician Mode, or the Windows elevation prompt itself (se
 access from the portal, and a technician at the device can sign in at the Windows sign-in screen by scanning a QR code
 with a phone and approving it in the portal.
 
+![The Admin Access app on a user's computer: asking to run an installer with a reason and a ticket number, then the window while access is active](docs/images/jit-app.webp)
+
 **Never the user's own account.** The user is never added to Administrators, and nothing they ask for runs as SYSTEM.
 An approved program runs under a temporary local administrator made for that one session: a new account with a
 random password that never leaves the device, hidden from the sign-in screen and barred from network sign-in. When
 the session ends, the account and its profile are deleted. Common fixes come from a task catalog and run as fixed
 operations with no administrator account at all.
 
+![Admin sessions: running sessions with their temporary accounts and time left, and ended ones](docs/images/jit-sessions.webp)
+
 **Evidence, kept apart.** The technician sees the file's hash, its signature, a Microsoft Defender scan, optional
 VirusTotal reputation, and what Windows showed on the prompt, each labeled by where it came from. There is no "trusted"
 badge, and an approval makes no claim that a program is safe.
+
+![A request waiting for approval: what it asks for, the user's reason and ticket, and each file check with its source](docs/images/jit-request.webp)
 
 **Rules with guardrails.** Rules can approve a known program automatically (exact hash and arguments), deny elevation
 for tools attackers like to misuse, and cap how long access lasts. A rule change can be tried against past requests
