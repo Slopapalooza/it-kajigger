@@ -1,10 +1,9 @@
 import { QueryClient, QueryClientProvider, useQueryClient } from "@tanstack/react-query";
-import { SearchX } from "lucide-react";
 import { StrictMode, useEffect, useRef, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
-import { BrowserRouter, Link, Navigate, Outlet, Route, Routes, useLocation, useNavigate } from "react-router";
+import { BrowserRouter, Navigate, Outlet, Route, Routes, useLocation, useNavigate } from "react-router";
 import "./app.css";
-import { Button, EmptyState, FeedbackProvider, Loading } from "./components/ui";
+import { FeedbackProvider, Loading } from "./components/ui";
 import AppShell from "./layout/AppShell";
 import { ApiError } from "./lib/api";
 import { shouldLoadNewBuild } from "./lib/build";
@@ -16,6 +15,7 @@ import PayPage from "./pages/billing/PayPage";
 import { billingRoutes } from "./pages/billing/routes";
 import Clients from "./pages/Clients";
 import Dashboard from "./pages/Dashboard";
+import NotFound from "./pages/NotFound";
 import { netboxRoutes } from "./pages/netbox/routes";
 import { psaRoutes } from "./pages/psa/routes";
 import { jitQrRoute, jitRoutes } from "./pages/jit/routes";
@@ -69,11 +69,9 @@ function LoadNewBuild() {
   return null;
 }
 
-function NotFound() {
+function ScopedNotFound() {
   const { base } = useScope();
-  return (
-    <EmptyState icon={SearchX} title="Page not found" action={<Link to={base || "/"}><Button>Go to the dashboard</Button></Link>} />
-  );
+  return <NotFound home={base || "/"} />;
 }
 
 /** "/c/:clientId/x" in MSP mode. Single company mode has no client addresses: links to one go to "/x". */
@@ -97,7 +95,7 @@ function scopedRoutes() {
       {automationRoutes()}
       {netboxRoutes()}
       {reportRoutes()}
-      <Route path="*" element={<NotFound />} />
+      <Route path="*" element={<ScopedNotFound />} />
     </>
   );
 }
