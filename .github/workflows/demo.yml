@@ -1,0 +1,50 @@
+# Builds the browser-only demo (fictional data, no server; docs/demo.md) and publishes it on GitHub Pages at
+# https://slopapalooza.github.io/it-kajigger/ whenever main changes.
+#
+# Setup, once: Settings > Pages > Build and deployment > Source: "GitHub Actions".
+name: demo
+
+on:
+  push:
+    branches: [main]
+    paths: ["web/**", ".github/workflows/demo.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write # publish to Pages
+  id-token: write # prove the deployment came from this workflow
+
+# One deployment at a time; a newer push replaces a waiting one but never cancels a deployment in progress.
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Build the demo
+        working-directory: web
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build:demo
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: web/demo-dist
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

@@ -1,0 +1,71 @@
+# The browser-only demo
+
+The demo at https://slopapalooza.github.io/it-kajigger/ is the real web UI with a fake API that runs in the browser.
+GitHub Pages hosts only static files, so there is no server, database, or agent behind it. Everything shown belongs to
+a fictional MSP, Brightline IT, and its clients Summit Ridge Accounting, Harborview Dental, and Bluewater Logistics.
+
+## What visitors can and cannot do
+
+- They are signed in as the administrator Alex Morgan. Signing out and back in with any email and password works.
+- Pages read from fixtures. Some changes stay until the page is reloaded (ticket replies, status changes and time,
+  acknowledging and resolving alerts, approving patches, approving Admin access requests, invoices made from unbilled
+  work); other changes answer "Changes are not saved in the demo."
+- Anything that needs a live device or server answers "... is not available in the demo": remote control, file
+  transfer, Ghost Shell, running scripts, payments, and email.
+- File downloads, software icons, desktop previews, and rack elevations are images or files a real server serves, so
+  they do not load in the demo.
+
+## How it is built
+
+`npm run build:demo` (in `web/`) runs `vite build --mode demo`. In that mode:
+
+- `vite.config.ts` sets the base path to `/it-kajigger/` (`KAJIGGER_DEMO_BASE` overrides it), writes to `web/demo-dist`,
+  and copies `index.html` to `404.html`. Pages serves `404.html` for any path without a file, so a deep link such as
+  `/it-kajigger/c/1/devices/5` loads the app, and the router opens the page. The app keeps its normal URLs this way;
+  a hash router would have needed a second set of links.
+- `main.tsx` passes the base path to the router and, only when `import.meta.env.MODE` is `"demo"`, imports
+  `src/demo/install.ts` before the first render. That file replaces `fetch` for `/api/v1/...` with the fake API.
+  Because the import sits behind a build-time constant, the normal build (`npm run build`) contains no demo code or
+  data. To check: `grep -rl "Brightline" ../server/web/dist` after `npm run build` finds nothing.
+- `SystemBanners.tsx` shows a slim banner saying that the data is fictional and nothing is saved.
+
+The workflow `.github/workflows/demo.yml` builds the demo on every push to `main` that touches `web/` and deploys it
+with the official Pages actions. It needs Pages turned on once: Settings > Pages > Build and deployment > Source:
+"GitHub Actions".
+
+To look at it locally as Pages serves it:
+
+```sh
+cd web && npm run build:demo && npm run preview:demo
+# then open http://localhost:4173/it-kajigger/
+```
+
+`npm run dev:demo` runs the same demo with hot reload at http://localhost:5173/it-kajigger/.
+
+## Updating the fixtures
+
+The fake API lives in `web/src/demo/`:
+
+| File | What it holds |
+|---|---|
+| `server.ts` | The route table (`on`, `get`), list paging and filtering like the server's, error answers, and time helpers |
+| `install.ts` | Replaces `fetch` and registers every fixture module |
+| `data/base.ts` | The cast: technicians, clients, and the 22 devices, each with a `trait` (threat, low disk, ...) the other modules follow |
+| `data/core.ts` | Sign-in, users, clients, the dashboards (counted from the other modules' tables), and search |
+| `data/rmm.ts` | Devices and their tabs, alerts, patching, antivirus, jobs, and the activity feed |
+| `data/psa.ts`, `data/billing.ts` | Tickets and replies, contacts, documentation, time, invoices, quotes, and agreements |
+| `data/netbox.ts` | NetBox objects per client, the same sites, racks, and networks `server/cmd/devseed` creates |
+| `data/jit.ts` | Admin access requests, sessions, rules, catalog, blocklist, audit, and settings |
+| `data/misc.ts` | Scripts, scheduled tasks, policies, reports, and company settings |
+
+Fixtures use the server's response shapes: `snake_case` keys, lists as `{ "items": [...], "total": n }`. When a
+page changes what it reads, check the handler under `server/internal/...` or `docs/api/` and change the fixture to
+match. Times are relative to when the demo loads (`minutesAgo`, `daysAgo`, `day`), so the data never looks stale.
+
+A GET without a fixture answers an empty list and logs `[demo] no fixture for GET /path` in the browser console, so a
+new page shows its empty state instead of an error. A write without a route answers "Changes are not saved in the
+demo." To add data for a page, register its route in the matching module with `get("/path/:id", (ctx) => ...)`, or
+`on("POST", ...)` for a write kept in memory.
+
+All demo data is invented. Use the documentation IP ranges (192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24) or
+private addresses, `.example` domains, and 555-01xx phone numbers, and never real customer data or secrets.

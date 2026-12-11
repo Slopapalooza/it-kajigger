@@ -9,6 +9,10 @@ without per-device licensing or a vendor cloud in the middle. The interface puts
 puts the fix next to the problem. The PSA data model is adapted from [ITFlow](https://github.com/itflow-org/itflow), and
 infrastructure lives in a standard, unmodified [NetBox](https://github.com/netbox-community/netbox).
 
+**[Try the demo](https://slopapalooza.github.io/it-kajigger/)**: the web interface with a fictional MSP and its clients, running
+entirely in your browser. Nothing you change is saved, and features that need a real device, such as remote control, are
+switched off.
+
 ![Dashboard: device health, open alerts, threats, pending patches, and tickets across all clients](docs/images/dashboard.webp)
 
 **Running IT for one organization?** Single company mode drops clients, billing, and accounting and keeps the rest:
@@ -323,6 +327,9 @@ cd server && go run ./cmd/fakeagent -token <enrollment token> -prefix DEMO -coun
 # Demo clients and matching NetBox data (sites, racks, devices, VMs, IPAM)
 cd server && go run ./cmd/devseed
 
+# The browser-only demo with fictional data, as GitHub Pages serves it (docs/demo.md)
+cd web && npm run build:demo && npm run preview:demo
+
 # Agent, tray helper, and admin access module (Windows, MSVC toolchain)
 cd agent && cargo build --release
 ```
@@ -346,6 +353,7 @@ software, or power state; use it on a machine you care about. More in [agent/REA
 | [docs/single-company-mode.md](docs/single-company-mode.md) | What single company mode hides and keeps, and switching between modes |
 | [docs/self-update.md](docs/self-update.md) | Releases, one-click server updates, and updating by hand |
 | [docs/accounting-setup.md](docs/accounting-setup.md) | Connecting QuickBooks Online, Xero, or QuickBooks Desktop |
+| [docs/demo.md](docs/demo.md) | The browser-only demo: how it is built and how to update its data |
 | [agent/README.md](agent/README.md) | Building, installing, and how the agent is put together |
 
 ## Contributing

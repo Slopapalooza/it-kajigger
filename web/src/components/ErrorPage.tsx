@@ -12,7 +12,7 @@ export function ErrorPage({ detail }: { detail?: string }) {
       {detail && <p className="mt-3 max-w-lg font-mono text-[12px] text-ink-500">{detail}</p>}
       <div className="mt-6 flex gap-2">
         <Button onClick={() => window.location.reload()}>Reload</Button>
-        <Button variant="ghost" onClick={() => window.location.assign("/")}>Go to the dashboard</Button>
+        <Button variant="ghost" onClick={() => window.location.assign(import.meta.env.BASE_URL)}>Go to the dashboard</Button>
       </div>
     </div>
   );

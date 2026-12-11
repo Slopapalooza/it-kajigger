@@ -275,7 +275,7 @@ function Sidebar({ rail, onToggleRail, mobileOpen, onCloseMobile }: { rail: bool
       >
         <div className={cx("flex h-14 shrink-0 items-center border-b border-white/5", rail ? "justify-center" : "px-4")}>
           <Link to={base || "/"} aria-label="IT-Kajigger home" className="flex items-center gap-2.5">
-            {rail ? <img src="/favicon.svg" alt="" className="size-7" /> : <img src="/logo-on-dark.svg" alt="" className="h-[26px] w-auto" />}
+            {rail ? <img src={`${import.meta.env.BASE_URL}favicon.svg`} alt="" className="size-7" /> : <img src={`${import.meta.env.BASE_URL}logo-on-dark.svg`} alt="" className="h-[26px] w-auto" />}
           </Link>
           <button type="button" onClick={onCloseMobile} aria-label="Close menu" className="-mr-1.5 ml-auto rounded-md p-1.5 text-ink-400 hover:bg-white/5 hover:text-white lg:hidden">
             <X className="size-5" />
