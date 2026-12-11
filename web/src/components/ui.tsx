@@ -272,7 +272,7 @@ export function EmptyState({ icon: Icon, title, children, action }: { icon?: Luc
 // ---------------------------------------------------------------- errors
 
 /** What the internal pages say when the server fails or cannot be reached, or a page crashes. */
-export const BREAKDOWN_LINE = "The whole kajigger's done broke its whatchacallit. Scram for a while I whack it with a stick";
+export const BREAKDOWN_LINE = "The whole kajigger's done broke its whatchacallit. Scram while I whack it with a stick";
 
 const CustomerFacingContext = createContext(false);
 
