@@ -4,6 +4,7 @@
 
 import { DemoError, dispatch } from "./server";
 import { register as registerCore } from "./data/core";
+import { register as registerGhost } from "./data/ghost";
 import { register as registerRmm } from "./data/rmm";
 import { register as registerPsa } from "./data/psa";
 import { register as registerBilling } from "./data/billing";
@@ -14,6 +15,7 @@ import { register as registerMisc } from "./data/misc";
 export function installDemo() {
   // Order matters only where patterns overlap: the first registered route that matches answers.
   registerCore();
+  registerGhost();
   registerRmm();
   registerPsa();
   registerBilling();
@@ -35,16 +37,28 @@ export function installDemo() {
         body = null;
       }
     }
-    // A short wait, so loading states look the way they do against a real server.
-    await new Promise((r) => setTimeout(r, 60 + Math.random() * 90));
-    const headers = { "Content-Type": "application/json", Date: new Date().toUTCString() };
-    try {
-      const out = dispatch(method, path, url.searchParams, body);
-      return new Response(out === undefined ? "" : JSON.stringify(out), { status: 200, headers });
-    } catch (e) {
-      if (e instanceof DemoError) return new Response(JSON.stringify({ error: e.error, code: e.code }), { status: e.status, headers });
-      console.error(`[demo] ${method} ${path} failed`, e);
-      return new Response(JSON.stringify({ error: "The demo could not answer this request." }), { status: 500, headers });
-    }
+    const answer = async () => {
+      // A short wait, so loading states look the way they do against a real server.
+      await new Promise((r) => setTimeout(r, 60 + Math.random() * 90));
+      const headers = { "Content-Type": "application/json", Date: new Date().toUTCString() };
+      try {
+        // A route may answer later (the Ghost Shell terminal waits for output), so the answer is awaited.
+        const out = await dispatch(method, path, url.searchParams, body);
+        return new Response(out === undefined ? "" : JSON.stringify(out), { status: 200, headers });
+      } catch (e) {
+        if (e instanceof DemoError) return new Response(JSON.stringify({ error: e.error, code: e.code }), { status: e.status, headers });
+        console.error(`[demo] ${method} ${path} failed`, e);
+        return new Response(JSON.stringify({ error: "The demo could not answer this request." }), { status: 500, headers });
+      }
+    };
+    const signal = init?.signal;
+    if (!signal) return answer();
+    // Like a real request, an aborted one rejects at once (the terminal aborts its long poll when the panel closes).
+    return new Promise<Response>((resolve, reject) => {
+      const abort = () => reject(new DOMException("The request was aborted.", "AbortError"));
+      if (signal.aborted) return abort();
+      signal.addEventListener("abort", abort, { once: true });
+      answer().then(resolve, reject);
+    });
   };
 }
