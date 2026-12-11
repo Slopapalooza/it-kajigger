@@ -209,15 +209,20 @@ policy_name, position, applied, reason? (disabled|other_class|replaced)}`; a dev
 each setting path to the index of the layer that supplied it: `patching.defer_days`, `antivirus.asr_rules.<guid>`, `conditions[<id>]`
 for items of id lists, `third_party.exclude` for a whole list.
 
-New devices land in the enrollment token's folder, else in the deepest folder of their client whose `auto_classes` lists their class
-(the first in tree order among equals), else in the client root. Existing devices never move on their own.
+New devices land in the folder whose deployment ID they were installed with (or their enrollment token's folder), else in the
+deepest folder of their client whose `auto_classes` lists their class (the first in tree order among equals), else in the client
+root. Existing devices never move on their own.
+
+Every client root and folder has a deployment ID (`deploy_id`, a GUID that never changes and is not a secret), which the install
+command passes to the agent (docs/agent-protocol.md section 1).
 
 | Method | Path | Notes |
 |---|---|---|
 | GET | `/rmm/device-folders?client_id=` | The global level and every client's folders (or one client's): `id, client_id, client_name, parent_id, kind (global|client|folder), name, position, replace_inherited, auto_classes[], policies: [{id, name, device_class, enabled}] (top first), devices (approved devices directly in it)` |
 | POST | `/rmm/device-folders` | `{parent_id* (a client root or folder), name*, replace_inherited?, auto_classes?, policy_ids?, position?}` -> `{id}`. Names are unique among siblings; at most 8 levels below a client root |
 | PATCH | `/rmm/device-folders/{id}` | any of `name, parent_id (within the same client), position (among siblings), replace_inherited, auto_classes, policy_ids (the whole ordered list, at most 20)`. The global level has only `policy_ids` (technicians limited to some clients cannot change it); a client root has `policy_ids` and `replace_inherited` |
-| DELETE | `/rmm/device-folders/{id}` | Its devices (and enrollment tokens) move to the parent folder. 409 while it has subfolders; roots cannot be deleted |
+| DELETE | `/rmm/device-folders/{id}` | Its devices (and enrollment tokens) move to the parent folder. 409 while it has subfolders; roots cannot be deleted. Its deployment ID stops working; agents keep their client's |
+| GET | `/rmm/device-folders/{id}/install` | `devices.manage`. For a client root or folder (404 for the global level): `{folder_id, kind (client|folder), name, deploy_id, client_id, client_name, device_approval, install_command, manual_command, download_url, agent_published, plain_http}`. The Add device dialog |
 | POST | `/rmm/device-folders/{id}/devices` | `{device_ids[]}` (1-1000, all of the folder's client) -> `{moved}`. `devices.manage` |
 | GET / PUT | `/rmm/folder-template` | The default structure every new client gets (administrators): `{folders: [{id?, name, replace_inherited, auto_classes[], policy_ids[], policies?, children: [...]}]}`; PUT replaces it (at most 100 folders) |
 | POST | `/rmm/folder-template/apply` | `{client_ids? (empty: every active client), place_devices?}` -> `{clients, folders_created, devices_placed}`. Adds the template folders a client does not have yet (matched by name under the same parent; existing folders are left alone). `place_devices` also moves devices sitting in a client's root to where a new device of their class would land |
@@ -642,6 +647,10 @@ Every word must match. Results are kept for ten minutes. `502` with `code: "choc
 cannot be reached; the ID can still be typed by hand.
 
 ## Enrollment and agent builds
+
+Enrollment tokens are retiring: install commands use deployment IDs (above, under device folders). Tokens keep working until they
+are revoked, and agents that hold one switch to their client's deployment ID when they connect. The web app only lists and
+revokes them, from the client's settings.
 
 | Method | Path | Notes |
 |---|---|---|

@@ -5,6 +5,7 @@ import {
   RefreshCcw, RotateCw, ShieldAlert, SlidersHorizontal, Ticket, UserCheck, Wrench, type LucideIcon,
 } from "lucide-react";
 import { Link } from "react-router";
+import { useAddDevice } from "@/pages/rmm/AddDevice";
 import { ActivityFeed, Expiry, HealthBar, priorityTone, severityTone, Stat, StatusBadge, ticketStatusTone, type ActivityItem } from "@/components/bits";
 import { Badge, Button, Card, cx, DL, EmptyState, ErrorNote, Loading, PageHeader } from "@/components/ui";
 import { api } from "@/lib/api";
@@ -192,6 +193,7 @@ type Overview = {
 export function ClientDashboard() {
   const scope = useScope();
   const user = useUser();
+  const addDevice = useAddDevice();
   const dev = can(user, "devices.view");
   const tix = can(user, "tickets.view");
   const docs = can(user, ["docs.view", "credentials.view"]);
@@ -221,7 +223,7 @@ export function ClientDashboard() {
         actions={
           <>
             {can(user, "tickets.edit") && <Link to={scope.to("/tickets?new=1")}><Button variant="primary" icon={Ticket}>New ticket</Button></Link>}
-            {can(user, "devices.manage") && <Link to={scope.to("/admin/installers")}><Button icon={Monitor}>Add device</Button></Link>}
+            {can(user, "devices.manage") && <Button icon={Monitor} onClick={addDevice}>Add device</Button>}
             <Link to={scope.to("/settings")}><Button icon={SlidersHorizontal}>Client settings</Button></Link>
           </>
         }

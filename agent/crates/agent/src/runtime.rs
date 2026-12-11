@@ -27,35 +27,50 @@ pub struct RunOptions {
     pub server: Option<String>,
     /// Enrollment token from the command line (`run --token`).
     pub token: Option<String>,
+    /// Deployment ID from the command line (`run --deploy`).
+    pub deploy: Option<String>,
     /// Signaled by the service control handler when a user session appears.
     pub session_changed: Arc<Notify>,
 }
 
 /// Combines what is stored with what was given on the command line. A stored
-/// device key is kept only while the server stays the same.
-pub fn resolve_config(stored: Option<AgentConfig>, server: Option<&str>, token: Option<&str>) -> Result<AgentConfig> {
+/// device key is kept only while the server stays the same. A deployment ID or
+/// token given replaces the stored one of either kind.
+pub fn resolve_config(
+    stored: Option<AgentConfig>,
+    server: Option<&str>,
+    token: Option<&str>,
+    deploy: Option<&str>,
+) -> Result<AgentConfig> {
     let token = token.map(str::trim).filter(|t| !t.is_empty()).map(Secret::new);
-    match (stored, server) {
-        (Some(mut existing), Some(server)) => {
+    let deploy = match deploy.map(str::trim).filter(|d| !d.is_empty()) {
+        Some(d) => Some(
+            kajigger_common::protocol::parse_deploy_id(d)
+                .ok_or_else(|| anyhow::anyhow!("--deploy needs a deployment ID (a GUID)"))?,
+        ),
+        None => None,
+    };
+    let mut config = match (stored, server) {
+        (Some(existing), Some(server)) => {
             let server = ServerUrl::parse(server)?;
             if existing.server == server {
-                if token.is_some() {
-                    existing.enrollment_token = token;
-                }
-                Ok(existing)
+                existing
             } else {
-                Ok(AgentConfig::new(server, token))
+                AgentConfig::new(server, None)
             }
         }
-        (Some(mut existing), None) => {
-            if token.is_some() {
-                existing.enrollment_token = token;
-            }
-            Ok(existing)
-        }
-        (None, Some(server)) => Ok(AgentConfig::new(ServerUrl::parse(server)?, token)),
-        (None, None) => bail!("the agent is not configured: give --server and --token"),
+        (Some(existing), None) => existing,
+        (None, Some(server)) => AgentConfig::new(ServerUrl::parse(server)?, None),
+        (None, None) => bail!("the agent is not configured: give --server and --deploy"),
+    };
+    if let Some(id) = deploy {
+        config.deploy_id = Some(id);
+        config.enrollment_token = None;
+    } else if let Some(token) = token {
+        config.enrollment_token = Some(token);
+        config.deploy_id = None;
     }
+    Ok(config)
 }
 
 /// Runs a task forever: if it returns or panics while the agent is still
@@ -237,7 +252,12 @@ fn note_version(core: &Core) {
 pub async fn run(options: RunOptions, stop: CancelFlag) -> Result<ExitAction> {
     Core::prepare_directories(&options.paths)?;
     let stored = AgentConfig::load(&options.paths)?;
-    let config = resolve_config(stored, options.server.as_deref(), options.token.as_deref())?;
+    let config = resolve_config(
+        stored,
+        options.server.as_deref(),
+        options.token.as_deref(),
+        options.deploy.as_deref(),
+    )?;
     config
         .save(&options.paths)
         .context("could not save the configuration")?;
@@ -343,6 +363,7 @@ mod tests {
             Some(stored("http://localhost:8080")),
             Some("http://localhost:8080/"),
             Some("kje_new"),
+            None,
         )
         .expect("same");
         assert!(c.device_key.is_some());
@@ -353,6 +374,7 @@ mod tests {
             Some(stored("http://localhost:8080")),
             Some("https://other.example.com"),
             Some("kje_new"),
+            None,
         )
         .expect("other");
         assert!(c.device_key.is_none());
@@ -360,15 +382,27 @@ mod tests {
         assert_eq!(c.server.as_str(), "https://other.example.com");
 
         // Nothing on the command line: use what is stored.
-        let c = resolve_config(Some(stored("http://localhost:8080")), None, None).expect("stored");
+        let c = resolve_config(Some(stored("http://localhost:8080")), None, None, None).expect("stored");
         assert!(c.device_key.is_some());
         assert_eq!(c.enrollment_token.as_ref().map(Secret::expose), Some("kje_old"));
 
         // Fresh start.
-        let c = resolve_config(None, Some("http://localhost:8080"), Some(" kje_x ")).expect("fresh");
+        let c = resolve_config(None, Some("http://localhost:8080"), Some(" kje_x "), None).expect("fresh");
         assert_eq!(c.enrollment_token.as_ref().map(Secret::expose), Some("kje_x"));
-        assert!(resolve_config(None, None, Some("kje_x")).is_err());
-        assert!(resolve_config(None, Some("not a url"), None).is_err());
+        assert!(resolve_config(None, None, Some("kje_x"), None).is_err());
+        assert!(resolve_config(None, Some("not a url"), None, None).is_err());
+
+        // A deployment ID replaces a stored token; the device key stays.
+        let c = resolve_config(
+            Some(stored("http://localhost:8080")),
+            None,
+            None,
+            Some("{0B6F2C1E-8D1A-4F43-9D0E-2A7C5B9E4F10}"),
+        )
+        .expect("deploy");
+        assert!(c.device_key.is_some() && c.enrollment_token.is_none());
+        assert_eq!(c.deploy_id.as_deref(), Some("0b6f2c1e-8d1a-4f43-9d0e-2a7c5b9e4f10"));
+        assert!(resolve_config(None, Some("http://localhost:8080"), None, Some("kje_x")).is_err());
     }
 
     /// The whole agent against a server that is not there: it must come up,
@@ -386,6 +420,7 @@ mod tests {
             mode: RunMode::Foreground,
             server: Some("http://127.0.0.1:9".to_string()),
             token: Some("kje_test_token".to_string()),
+            deploy: None,
             session_changed: Arc::new(Notify::new()),
         };
         let handle = tokio::spawn(run(options, stop.clone()));

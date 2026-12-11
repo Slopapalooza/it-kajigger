@@ -271,7 +271,7 @@ pub fn clean_serial(serial: &str) -> String {
 }
 
 /// The enrollment document (protocol section 1).
-pub async fn enroll_request(token: &str) -> EnrollRequest {
+pub async fn enroll_request() -> EnrollRequest {
     let b = tokio::task::spawn_blocking(basics).await.unwrap_or_default();
     #[derive(Deserialize, Default)]
     struct Serial {
@@ -286,7 +286,9 @@ pub async fn enroll_request(token: &str) -> EnrollRequest {
         }
     };
     EnrollRequest {
-        token: token.to_string(),
+        token: String::new(),
+        deploy_id: String::new(),
+        reenroll: false,
         machine_id: platform::machine_id().unwrap_or_default(),
         hostname: b.hostname,
         os_family: platform::os_family().to_string(),

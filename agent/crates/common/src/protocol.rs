@@ -105,10 +105,25 @@ pub const CAPABILITY_JIT: &str = "jit";
 
 // ---------------------------------------------------------------- enrollment
 
-/// `Debug` leaves out the enrollment token, which is a credential.
+/// Reads a deployment ID (a client's or folder's, section 1) in any spelling a GUID has; `None` for anything else.
+/// The result is the lowercase hyphenated form.
+pub fn parse_deploy_id(text: &str) -> Option<String> {
+    let id = uuid::Uuid::parse_str(text.trim()).ok()?;
+    (!id.is_nil()).then(|| id.hyphenated().to_string())
+}
+
+/// What an agent enrolls with: exactly one of `token` (an enrollment token) and `deploy_id` (a deployment ID).
+/// `Debug` leaves both out: they let a computer join a client.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct EnrollRequest {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub token: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub deploy_id: String,
+    /// The agent enrolls again on its own, after the server stopped knowing its key. The server refuses that for a
+    /// device a technician removed; an installation (`false`) enrolls it again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reenroll: bool,
     pub machine_id: String,
     pub hostname: String,
     pub os_family: String,
@@ -128,7 +143,9 @@ pub struct EnrollRequest {
 impl std::fmt::Debug for EnrollRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("EnrollRequest")
-            .field("token", &"***")
+            .field("token", &if self.token.is_empty() { "" } else { "***" })
+            .field("deploy_id", &if self.deploy_id.is_empty() { "" } else { "***" })
+            .field("reenroll", &self.reenroll)
             .field("machine_id", &self.machine_id)
             .field("hostname", &self.hostname)
             .field("os_family", &self.os_family)
@@ -1120,6 +1137,10 @@ pub struct Welcome {
     /// fit: what the agent has stays.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub signing: Option<Signing>,
+    /// The deployment ID of the device's client (section 1): the agent keeps it, in place of an enrollment token,
+    /// for enrolling again. `None` when absent or not a string; the agent checks the form itself.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub deploy_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1698,6 +1719,8 @@ mod tests {
     fn enroll_request_and_response() {
         let req = EnrollRequest {
             token: "kje_x".into(),
+            deploy_id: String::new(),
+            reenroll: false,
             machine_id: "guid".into(),
             hostname: "BLUE-APP01".into(),
             os_family: "windows".into(),
@@ -1718,6 +1741,17 @@ mod tests {
         assert_eq!(v["role_hint"], "workstation");
         assert_eq!(v["is_virtual"], false);
         assert_eq!(v.as_object().map(|o| o.len()), Some(15));
+        // A deployment ID goes instead of the token, and an agent enrolling on its own says so.
+        let again = EnrollRequest {
+            token: String::new(),
+            deploy_id: "0b6f2c1e-8d1a-4f43-9d0e-2a7c5b9e4f10".into(),
+            reenroll: true,
+            ..req.clone()
+        };
+        let v = serde_json::to_value(&again).expect("serialize");
+        assert!(v.get("token").is_none());
+        assert_eq!(v["deploy_id"], "0b6f2c1e-8d1a-4f43-9d0e-2a7c5b9e4f10");
+        assert_eq!(v["reenroll"], true);
 
         let resp: EnrollResponse = serde_json::from_value(json!({
             "device_id": 42, "device_key": "kjd_42_abc", "approval": "pending", "server_time": "2026-01-01T00:00:00Z",
@@ -2444,14 +2478,37 @@ mod tests {
     }
 
     #[test]
+    fn deploy_ids_are_guids() {
+        assert_eq!(
+            parse_deploy_id(" {0B6F2C1E-8D1A-4F43-9D0E-2A7C5B9E4F10} ").as_deref(),
+            Some("0b6f2c1e-8d1a-4f43-9d0e-2a7c5b9e4f10")
+        );
+        for bad in [
+            "",
+            "kje_abc",
+            "00000000-0000-0000-0000-000000000000",
+            "0b6f2c1e-8d1a-4f43-9d0e",
+        ] {
+            assert_eq!(parse_deploy_id(bad), None, "{bad}");
+        }
+        // A welcome whose deploy_id is not a string still parses.
+        match parse_server(json!({"type": "welcome", "deploy_id": 5})) {
+            ServerMessage::Welcome(w) => assert_eq!(w.deploy_id, None),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
     fn welcome() {
         let msg = parse_server(json!({
             "type": "welcome", "server_time": "2026-01-01T00:00:00Z", "device_id": 42, "approval": "approved",
-            "policy_version": 7, "isolation_desired": true, "future_field": [1, 2, 3]
+            "policy_version": 7, "isolation_desired": true, "future_field": [1, 2, 3],
+            "deploy_id": "0B6F2C1E-8D1A-4F43-9D0E-2A7C5B9E4F10"
         }));
         match msg {
             ServerMessage::Welcome(w) => {
                 assert_eq!(w.device_id, Some(42));
+                assert_eq!(w.deploy_id.as_deref(), Some("0B6F2C1E-8D1A-4F43-9D0E-2A7C5B9E4F10"));
                 assert_eq!(w.approval, Approval::Approved);
                 assert_eq!(w.policy_version, 7);
                 assert_eq!(w.isolation_desired, Some(true));
@@ -2467,6 +2524,7 @@ mod tests {
                     "a welcome without the field leaves isolation alone"
                 );
                 assert_eq!(w.signing, None, "an older server sends no publisher list");
+                assert_eq!(w.deploy_id, None, "an older server sends no deployment ID");
             }
             other => panic!("unexpected {other:?}"),
         }

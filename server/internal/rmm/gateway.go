@@ -16,6 +16,7 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
 	"kajigger/internal/app"
@@ -38,6 +39,8 @@ func agentErr(status int, code, msg string) *httpx.Error {
 func (m *module) enroll(w http.ResponseWriter, r *http.Request) error {
 	var in struct {
 		Token        string `json:"token"`
+		DeployID     string `json:"deploy_id"`
+		Reenroll     bool   `json:"reenroll"`
 		MachineID    string `json:"machine_id"`
 		Hostname     string `json:"hostname"`
 		OSFamily     string `json:"os_family"`
@@ -57,8 +60,15 @@ func (m *module) enroll(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	in.MachineID, in.Hostname = strings.TrimSpace(in.MachineID), strings.TrimSpace(in.Hostname)
-	if in.Token == "" || in.MachineID == "" || in.Hostname == "" || len(in.MachineID) > 200 || len(in.Hostname) > 255 {
-		return httpx.BadRequest("token, machine_id, and hostname are required")
+	in.DeployID = strings.TrimSpace(in.DeployID)
+	// An agent from before deployment IDs, installed with --token <deployment ID>, sends the ID as its token.
+	if t := strings.TrimSpace(in.Token); in.DeployID == "" && !strings.HasPrefix(t, "kje_") {
+		if _, err := uuid.Parse(t); err == nil {
+			in.DeployID, in.Token = t, ""
+		}
+	}
+	if (in.Token == "") == (in.DeployID == "") || in.MachineID == "" || in.Hostname == "" || len(in.MachineID) > 200 || len(in.Hostname) > 255 {
+		return httpx.BadRequest("a token or a deploy_id (one of them), machine_id, and hostname are required")
 	}
 	if in.OSFamily != "linux" && in.OSFamily != "macos" {
 		in.OSFamily = "windows"
@@ -73,9 +83,33 @@ func (m *module) enroll(w http.ResponseWriter, r *http.Request) error {
 		uses              int
 		approvalMode      string
 	)
-	err := m.a.DB.QueryRow(ctx, `select t.id, t.client_id, t.device_role, t.folder_id, t.expires_at, t.revoked_at, t.max_uses, t.uses, c.device_approval
+	var err error
+	if in.DeployID != "" {
+		// A deployment ID names a client root or one of its folders (migration 0170). It is permanent and not a
+		// secret: the client's device approval setting decides whether new devices wait for a technician.
+		id, perr := uuid.Parse(in.DeployID)
+		if perr != nil {
+			return agentErr(http.StatusUnauthorized, "invalid_deploy_id", "deployment ID is not valid")
+		}
+		var folderID int64
+		var kind string
+		err = m.a.DB.QueryRow(ctx, `select f.id, f.kind, f.client_id, c.device_approval from device_folders f join clients c on c.id = f.client_id
+			where f.deploy_id = $1::text::uuid and f.kind in ('client', 'folder') and c.archived_at is null`, id.String()).Scan(&folderID, &kind, &clientID, &approvalMode)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return agentErr(http.StatusUnauthorized, "invalid_deploy_id", "deployment ID is not valid")
+		}
+		if err != nil {
+			return err
+		}
+		tokenRole = "auto"
+		if kind == "folder" {
+			tokenFolder = &folderID
+		}
+	} else {
+		err = m.a.DB.QueryRow(ctx, `select t.id, t.client_id, t.device_role, t.folder_id, t.expires_at, t.revoked_at, t.max_uses, t.uses, c.device_approval
 		from enrollment_tokens t join clients c on c.id = t.client_id where t.token_hash = $1 and c.archived_at is null`,
-		auth.HashToken(in.Token)).Scan(&tokenID, &clientID, &tokenRole, &tokenFolder, &expires, &revoked, &maxUses, &uses, &approvalMode)
+			auth.HashToken(in.Token)).Scan(&tokenID, &clientID, &tokenRole, &tokenFolder, &expires, &revoked, &maxUses, &uses, &approvalMode)
+	}
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
 		return agentErr(http.StatusUnauthorized, "invalid_token", "enrollment token is not valid")
@@ -89,6 +123,7 @@ func (m *module) enroll(w http.ResponseWriter, r *http.Request) error {
 		return agentErr(http.StatusForbidden, "token_exhausted", "enrollment token has no uses left")
 	}
 	errExhausted := agentErr(http.StatusForbidden, "token_exhausted", "enrollment token has no uses left")
+	errRemoved := agentErr(http.StatusForbidden, "device_removed", "this device was removed; install the agent again to enroll it")
 	role := tokenRole
 	if role == "auto" {
 		role = "workstation"
@@ -116,6 +151,19 @@ func (m *module) enroll(w http.ResponseWriter, r *http.Request) error {
 			return err
 		}
 		copyOf = other
+		// A technician removed this device: its agent's own re-enrollment is refused, an explicit install clears it.
+		if in.Reenroll {
+			var removed bool
+			if err := tx.QueryRow(ctx, `select exists(select 1 from removed_devices where client_id = $1 and machine_id = $2)`,
+				clientID, machineID).Scan(&removed); err != nil {
+				return err
+			}
+			if removed {
+				return errRemoved
+			}
+		} else if _, err := tx.Exec(ctx, `delete from removed_devices where client_id = $1 and machine_id = $2`, clientID, machineID); err != nil {
+			return err
+		}
 		// A re-enrolling machine keeps its id, role, policy, and approval; only the key and facts change.
 		if err := tx.QueryRow(ctx, `insert into devices(client_id, machine_id, agent_key_hash, hostname, role, os_family, os_name, os_version,
 				os_build, arch, agent_version, is_virtual, manufacturer, model, serial, domain, approval, folder_id)
@@ -133,6 +181,9 @@ func (m *module) enroll(w http.ResponseWriter, r *http.Request) error {
 		key = fmt.Sprintf("kjd_%d_%s", deviceID, secret)
 		if _, err := tx.Exec(ctx, `update devices set agent_key_hash = $1 where id = $2`, auth.HashToken(key), deviceID); err != nil {
 			return err
+		}
+		if in.DeployID != "" {
+			return nil
 		}
 		// Count the use only while one is left: two installs racing for the last use of a token must not both enroll.
 		tag, err := tx.Exec(ctx, `update enrollment_tokens set uses = uses + 1
@@ -320,6 +371,14 @@ func (m *module) agentSocket(w http.ResponseWriter, r *http.Request) {
 
 	welcome := map[string]any{"type": "welcome", "server_time": time.Now().UTC(), "device_id": dev.ID, "approval": dev.Approval,
 		"policy_version": hello.PolicyVersion, "isolation_desired": dev.Isolation, "isolation_reason": dev.IsoReason}
+	// The client's deployment ID: the agent keeps it, in place of an enrollment token, for enrolling again if the
+	// server ever stops knowing its key (docs/agent-protocol.md section 1). The client root's, not the device's
+	// folder's, so a deleted folder never leaves an agent holding an ID that no longer works.
+	var deployID string
+	if err := m.a.DB.QueryRow(ctx, `select deploy_id::text from device_folders where client_id = $1 and kind = 'client'`,
+		dev.ClientID).Scan(&deployID); err == nil {
+		welcome["deploy_id"] = deployID
+	}
 	// Which publishers the agent accepts signed builds from (docs/agent-protocol.md section 10). Later
 	// changes reach a connected agent as a "signing" message with the same content.
 	if body, ver, ok := m.signingFor(ctx, c); ok {
@@ -621,11 +680,13 @@ func (m *module) agentDownload(w http.ResponseWriter, r *http.Request) error {
 }
 
 const installScript = `# ITKJ Endpoint Agent installer. Run in an elevated PowerShell:
-#   & ([scriptblock]::Create((irm '{{SERVER}}/agent/v1/install.ps1'))) -Token '<enrollment token>'
+#   & ([scriptblock]::Create((irm '{{SERVER}}/agent/v1/install.ps1'))) -Deploy '<deployment ID>'
+# -Deploy takes the deployment ID of a client or folder (Add device); -Token an older enrollment token.
 # Against an http:// server the agent refuses to install unless -AllowHttp is added: anyone on the network path
 # could then read and change what the agent receives.
-param([Parameter(Mandatory = $true)][string]$Token, [switch]$AllowHttp)
+param([string]$Deploy, [string]$Token, [switch]$AllowHttp)
 $ErrorActionPreference = 'Stop'
+if ([string]::IsNullOrWhiteSpace($Deploy) -eq [string]::IsNullOrWhiteSpace($Token)) { throw 'Give -Deploy with a deployment ID (or -Token with an enrollment token).' }
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 $server = '{{SERVER}}'
 $dir = Join-Path $env:TEMP ('itkj-' + [guid]::NewGuid().ToString('N'))
@@ -643,7 +704,8 @@ try {
         $actual = (Get-FileHash -Algorithm SHA256 -Path $out).Hash.ToLower()
         if ($expected -and ($expected.ToLower() -ne $actual)) { throw "Checksum mismatch for the $component download." }
     }
-    $installArgs = @('install', '--server', $server, '--token', $Token)
+    if ($Deploy) { $installArgs = @('install', '--server', $server, '--deploy', $Deploy.Trim()) }
+    else { $installArgs = @('install', '--server', $server, '--token', $Token) }
     if ($AllowHttp) { $installArgs += '--allow-http' }
     & (Join-Path $dir 'itkj-agent.exe') @installArgs
     if ($LASTEXITCODE -ne 0) { throw "Agent install failed with exit code $LASTEXITCODE." }

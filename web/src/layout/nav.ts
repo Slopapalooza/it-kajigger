@@ -1,6 +1,6 @@
 // Sidebar structure. Paths are relative to the current scope ("/tickets" becomes "/c/12/tickets" when a client is selected).
 import {
-  Activity, AppWindow, BellRing, BookOpen, Boxes, Building2, Cable, CalendarClock, Cloud, Contact, CreditCard, Database, Disc3, Download,
+  Activity, AppWindow, BellRing, BookOpen, Boxes, Building2, Cable, CalendarClock, Cloud, Contact, CreditCard, Database, Disc3,
   Files, Globe, Headset, KeyRound, Lock, LayoutDashboard, ListChecks, ListPlus, MapPin, Monitor, Network, Package, PackageSearch, Plug, Receipt,
   RefreshCcw, Repeat, Route, Rows3, ScrollText, Server, Settings, ShieldAlert, ShieldCheck, ShoppingCart, SlidersHorizontal,
   SquareTerminal, Ticket, Timer, Truck, type LucideIcon, UserCog, Users, Waypoints, Wifi, Workflow, Zap,
@@ -260,7 +260,6 @@ export const NAV: NavSection[] = [
       { label: "Single sign-on", path: "/admin/sso", icon: KeyRound, admin: true, keywords: "sso oidc entra okta login" },
       { label: "API keys", path: "/admin/api-keys", icon: KeySquare, admin: true, keywords: "api tokens integrations automation rest" },
       { heading: "Devices" },
-      { label: "Agent installers", path: "/admin/installers", icon: Download, perm: "devices.manage", keywords: "enroll enrollment tokens add device" },
       { label: "Remote access", path: "/admin/remote-access", icon: ScreenShare, admin: true, keywords: "itkj remote control relay rendezvous server key" },
       { label: "Code signing", path: "/admin/code-signing", icon: Signature, admin: true, keywords: "certificates authenticode timestamp azure artifact signing trusted signing publishers" },
       { label: "Agent updates", path: "/admin/agent-updates", icon: CircleFadingArrowUp, perm: "devices.view", keywords: "rollout pilot version" },

@@ -4,6 +4,7 @@ import { BookOpen, Building2, Check, ChevronDown, ChevronRight, Contact, Globe, 
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Link, NavLink, Outlet, useLocation, useNavigate } from "react-router";
 import { PageBoundary } from "@/components/ErrorPage";
+import { AddDeviceDialog, useAddDevice } from "@/pages/rmm/AddDevice";
 import { Badge, Button, cx, Menu, Tooltip, useDebounced, type MenuItem } from "@/components/ui";
 import { api, type List } from "@/lib/api";
 import { initials, titleCase } from "@/lib/format";
@@ -99,6 +100,7 @@ export default function AppShell() {
             </PageBoundary>
           </div>
         </main>
+        <AddDeviceDialog />
       </div>
     </div>
   );
@@ -625,6 +627,7 @@ function TopBar({ onOpenMobile }: { onOpenMobile: () => void }) {
   const qc = useQueryClient();
   const scope = useScope();
   const { single } = useMode();
+  const addDevice = useAddDevice();
   const [searching, setSearching] = useState(false);
   // The New menu offers only what the role may create; read-only users get none.
   const may = (perm: string) => user.role !== "readonly" && can(user, perm);
@@ -636,7 +639,7 @@ function TopBar({ onOpenMobile }: { onOpenMobile: () => void }) {
     may("docs.edit") && { label: "Knowledge base article", icon: BookOpen, onSelect: () => navigate(scope.to("/documents?new=1")) },
   ].filter(Boolean) as MenuItem[];
   const newDevice = [
-    may("devices.manage") && { label: "Add a device", icon: Monitor, onSelect: () => navigate(scope.to("/admin/installers")) },
+    may("devices.manage") && { label: "Add a device", icon: Monitor, onSelect: addDevice },
     may("automation.edit") && { label: "Script", icon: SquareTerminal, onSelect: () => navigate(scope.to("/scripts/new")) },
   ].filter(Boolean) as MenuItem[];
   const newMenu: MenuItem[] = newItems.length && newDevice.length ? [...newItems, "separator", ...newDevice] : [...newItems, ...newDevice];

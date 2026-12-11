@@ -6,13 +6,14 @@ import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { Link, useNavigate } from "react-router";
 import { FormFields } from "@/components/form";
 import { Badge, Button, Card, EmptyState, ErrorNote, Loading, PageHeader, Spinner, Switch, useFeedback } from "@/components/ui";
-import { api, errorMessage } from "@/lib/api";
+import { api, errorMessage, type List } from "@/lib/api";
 import { plural } from "@/lib/format";
-import { useCan, useCanWrite, useInvalidate, useIsAdmin, useMode, useScope, type Client } from "@/lib/scope";
+import { useCan, useCanEdit, useCanWrite, useInvalidate, useIsAdmin, useMode, useScope, type Client } from "@/lib/scope";
 import { ClientBillingCard } from "@/pages/billing/ClientBillingCard";
 import { clientFields } from "@/pages/Clients";
 import { ClientNetBoxCard } from "@/pages/netbox/ClientNetBoxCard";
 import { FolderIndex, PolicyListEditor, REPLACE_HINT, useFolders } from "@/pages/rmm/folders";
+import { useAddDevice } from "@/pages/rmm/AddDevice";
 import { isJsonEqual, Segmented, useUnsavedGuard } from "./shared";
 
 // Device approval is on the Devices card, and the hourly rate is edited on the Billing card.
@@ -155,6 +156,15 @@ function ClientFoldersCard({ clientId, canWrite }: { clientId: number; canWrite:
 
 function DevicesCard({ client, canWrite, onSaved }: { client: Client; canWrite: boolean; onSaved: () => void }) {
   const scope = useScope();
+  const addDevice = useAddDevice();
+  const canAdd = useCanEdit("devices.manage");
+  // Enrollment tokens are retiring: deployment IDs replaced them (Add device). Ones that still work are listed here.
+  const tokens = useQuery({
+    queryKey: ["list", "/rmm/enrollment-tokens", { client_id: client.id }],
+    queryFn: () => api.get<List<{ active: boolean }>>("/rmm/enrollment-tokens", { client_id: client.id }),
+    enabled: canAdd,
+  });
+  const activeTokens = tokens.data?.items.filter((t) => t.active).length ?? 0;
   const { toast } = useFeedback();
   const [busy, setBusy] = useState(false);
   const change = async (mode: "automatic" | "manual") => {
@@ -173,7 +183,7 @@ function DevicesCard({ client, canWrite, onSaved }: { client: Client; canWrite: 
   return (
     <Card
       title="Devices"
-      actions={<Link to={scope.to("/admin/installers")}><Button size="sm" icon={Download}>Agent installers</Button></Link>}
+      actions={canAdd ? <Button size="sm" icon={Download} onClick={addDevice}>Add device</Button> : undefined}
     >
       <p className="text-[13px] text-ink-600">
         {client.device_count ? `${plural(client.device_count, "device")} enrolled, ${client.devices_online} online.` : "No devices are enrolled yet."}
@@ -193,8 +203,14 @@ function DevicesCard({ client, canWrite, onSaved }: { client: Client; canWrite: 
         <p className="mt-2 text-[12.5px] text-ink-500">
           {client.device_approval === "manual"
             ? "A newly installed agent stays dormant until a technician approves the device."
-            : "Anyone with a valid enrollment token for this client can add a device."}
+            : "Anyone with this client's install command can add a device."}
         </p>
+        {activeTokens > 0 && (
+          <p className="mt-2 text-[12.5px] text-ink-500">
+            {activeTokens === 1 ? "1 enrollment token" : `${activeTokens} enrollment tokens`} from older install commands still {activeTokens === 1 ? "works" : "work"} for this client.{" "}
+            <Link to={scope.forClient(client.id, "/admin/installers")} className="font-medium text-brand-700 hover:underline">Review</Link>
+          </p>
+        )}
       </div>
     </Card>
   );

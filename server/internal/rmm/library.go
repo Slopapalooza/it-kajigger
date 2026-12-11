@@ -635,17 +635,55 @@ func (m *module) createToken(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	m.a.Audit(r, "create", "enrollment_token", id, in.ClientID, in.Name)
+	out := m.installCommands(r, "Token", "token", token)
+	out["id"], out["token"] = id, token
+	httpx.JSON(w, http.StatusCreated, out)
+	return nil
+}
+
+// installCommands are the ready-to-paste install commands for a credential: the script's parameter and the agent's
+// flag ("Deploy"/"deploy" for a deployment ID, "Token"/"token" for an enrollment token) with its value.
+func (m *module) installCommands(r *http.Request, scriptParam, flag, value string) map[string]any {
 	base := m.a.PublicURL()
-	httpx.JSON(w, http.StatusCreated, map[string]any{
-		"id": id, "token": token,
-		"install_command": fmt.Sprintf(`& ([scriptblock]::Create((irm '%s/agent/v1/install.ps1'))) -Token '%s'`, base, token),
-		"manual_command":  fmt.Sprintf(`.\itkj-agent.exe install --server %s --token %s`, base, token),
+	return map[string]any{
+		"install_command": fmt.Sprintf(`& ([scriptblock]::Create((irm '%s/agent/v1/install.ps1'))) -%s '%s'`, base, scriptParam, value),
+		"manual_command":  fmt.Sprintf(`.\itkj-agent.exe install --server %s --%s %s`, base, flag, value),
 		"download_url":    base + "/agent/v1/download/agent?os=windows&arch=x86_64",
 		"agent_published": m.agentPublished(r),
 		// The agent refuses an http:// server unless the install command says --allow-http (-AllowHttp for
 		// the script); the commands above leave that to the person installing, on purpose.
 		"plain_http": strings.HasPrefix(strings.ToLower(base), "http://"),
-	})
+	}
+}
+
+// GET /rmm/device-folders/{id}/install: the deployment ID of a client root or folder (migration 0170) with its
+// install commands. A device installed with it enrolls into that client, and into that folder for a folder.
+func (m *module) folderInstall(w http.ResponseWriter, r *http.Request) error {
+	id, err := httpx.ID(r, "id")
+	if err != nil {
+		return err
+	}
+	var (
+		clientID             int64
+		kind, name, deployID string
+		clientName, approval string
+	)
+	err = m.a.DB.QueryRow(r.Context(), `select f.client_id, f.kind, f.name, f.deploy_id::text, c.name, c.device_approval
+		from device_folders f join clients c on c.id = f.client_id
+		where f.id = $1 and f.kind in ('client', 'folder') and c.archived_at is null`, id).Scan(&clientID, &kind, &name, &deployID, &clientName, &approval)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return httpx.NotFound("folder")
+	}
+	if err != nil {
+		return err
+	}
+	if kind == "client" {
+		name = clientName
+	}
+	out := m.installCommands(r, "Deploy", "deploy", deployID)
+	out["folder_id"], out["kind"], out["name"], out["deploy_id"] = id, kind, name, deployID
+	out["client_id"], out["client_name"], out["device_approval"] = clientID, clientName, approval
+	httpx.OK(w, out)
 	return nil
 }
 

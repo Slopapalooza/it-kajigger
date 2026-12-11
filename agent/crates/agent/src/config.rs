@@ -141,7 +141,11 @@ pub struct AgentConfig {
     pub server: ServerUrl,
     pub device_id: Option<i64>,
     pub device_key: Option<Secret>,
-    /// Kept so the agent can enroll again if the device is deleted.
+    /// The deployment ID of the device's client or folder (section 1), kept so the agent can enroll again if the
+    /// server stops knowing its key. Not a secret. Used before `enrollment_token`, which the agent drops once the
+    /// server sends a deployment ID.
+    pub deploy_id: Option<String>,
+    /// An enrollment token, from installations made before deployment IDs; used like `deploy_id`.
     pub enrollment_token: Option<Secret>,
     /// The address the agent used before it moved to `server` (section 2.5), until a session there is welcomed.
     /// The agent goes back to it when the new address does not work.
@@ -156,10 +160,21 @@ struct StoredConfig {
     /// DPAPI (machine scope) ciphertext, base64, with a scheme prefix.
     #[serde(default)]
     device_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    deploy_id: Option<String>,
     #[serde(default)]
     enrollment_token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     previous_server_url: Option<String>,
+}
+
+/// What the agent enrolls with.
+#[derive(Debug, Clone)]
+pub enum Enrollment {
+    /// A client's or folder's deployment ID.
+    Deploy(String),
+    /// An enrollment token.
+    Token(Secret),
 }
 
 const SCHEME: &str = if cfg!(windows) { "dpapi:" } else { "plain:" };
@@ -191,8 +206,17 @@ impl AgentConfig {
             server,
             device_id: None,
             device_key: None,
+            deploy_id: None,
             enrollment_token,
             previous_server: None,
+        }
+    }
+
+    /// What the agent enrolls with when it has no device key: the deployment ID, else the enrollment token.
+    pub fn enrollment(&self) -> Option<Enrollment> {
+        match &self.deploy_id {
+            Some(id) => Some(Enrollment::Deploy(id.clone())),
+            None => self.enrollment_token.clone().map(Enrollment::Token),
         }
     }
 
@@ -221,6 +245,11 @@ impl AgentConfig {
             server,
             device_id: stored.device_id,
             device_key: open(stored.device_key, "device key"),
+            // One that is not a GUID is forgotten, like a secret that cannot be read.
+            deploy_id: stored
+                .deploy_id
+                .as_deref()
+                .and_then(kajigger_common::protocol::parse_deploy_id),
             enrollment_token: open(stored.enrollment_token, "enrollment token"),
             // An address that no longer parses is forgotten: the agent then stays where it is.
             previous_server: stored
@@ -235,6 +264,7 @@ impl AgentConfig {
             server_url: self.server.as_str().to_string(),
             device_id: self.device_id,
             device_key: self.device_key.as_ref().map(seal).transpose()?,
+            deploy_id: self.deploy_id.clone(),
             enrollment_token: self.enrollment_token.as_ref().map(seal).transpose()?,
             previous_server_url: self.previous_server.as_ref().map(|u| u.as_str().to_string()),
         };
@@ -447,6 +477,32 @@ mod tests {
         );
         assert_eq!(loaded.enrollment_token.as_ref().map(Secret::expose), Some("kje_token"));
         assert_eq!(format!("{:?}", loaded.device_key), "Some(Secret(***))");
+        assert!(matches!(loaded.enrollment(), Some(Enrollment::Token(_))));
+        let _ = std::fs::remove_dir_all(&paths.data_dir);
+    }
+
+    #[test]
+    fn a_deployment_id_is_kept_and_used_before_a_token() {
+        let paths = temp_paths();
+        let mut cfg = AgentConfig::new(
+            ServerUrl::parse("http://localhost:8080").expect("url"),
+            Some(Secret::new("kje_token")),
+        );
+        cfg.deploy_id = Some("0b6f2c1e-8d1a-4f43-9d0e-2a7c5b9e4f10".into());
+        cfg.save(&paths).expect("save");
+        let loaded = AgentConfig::load(&paths).expect("load").expect("present");
+        match loaded.enrollment() {
+            Some(Enrollment::Deploy(id)) => assert_eq!(id, "0b6f2c1e-8d1a-4f43-9d0e-2a7c5b9e4f10"),
+            other => panic!("unexpected {other:?}"),
+        }
+        // A stored value that is not a GUID is dropped.
+        std::fs::write(
+            paths.config_file(),
+            r#"{"server_url":"http://localhost:8080","deploy_id":"not-a-guid"}"#,
+        )
+        .expect("write");
+        let loaded = AgentConfig::load(&paths).expect("load").expect("present");
+        assert!(loaded.deploy_id.is_none() && loaded.enrollment().is_none());
         let _ = std::fs::remove_dir_all(&paths.data_dir);
     }
 

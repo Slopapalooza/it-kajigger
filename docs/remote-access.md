@@ -118,7 +118,7 @@ viewer.
   server's own and pinned: the agent takes the key at installation (or once, after upgrading from an agent that did
   not know about it) and from then on accepts only newer lists that key signed, never an empty one, and only signed
   builds. Replacing the certificate is a new list under the same key. If the key is lost, each device is brought
-  back by installing the agent over itself with an enrollment token (section 10.1 of `docs/agent-protocol.md`).
+  back by running the install command over the agent (section 10.1 of `docs/agent-protocol.md`).
 - **Windows shows a verified publisher.** For a self-signed or private certificate the agent adds it to the
   machine's trusted root and trusted publishers stores (policy can turn this off), and removes it again when the
   agent is uninstalled. It adds only a certificate that cannot issue other certificates and has an RSA key of at

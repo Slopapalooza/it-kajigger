@@ -135,6 +135,7 @@ func Mount(pub, priv chi.Router, a *app.App) {
 		r.Get("/enrollment-tokens", h(m.listTokens))
 		r.Post("/enrollment-tokens", h(m.createToken))
 		r.Delete("/enrollment-tokens/{id}", h(m.revokeToken))
+		r.Get("/device-folders/{id}/install", h(m.folderInstall))
 		r.Get("/agent-releases", h(m.listReleases))
 		r.Get("/build-bundle", h(m.getBuildBundle))
 		m.mountUpdates(r, admin)

@@ -220,6 +220,7 @@ var rules = compile([]struct {
 	{write, "/rmm/tasks/**", p("automation.edit"), false},
 	{write, "/rmm/policies/**", p("automation.edit"), false},
 	// Device folders: moving devices is device management; the folder trees and their policy lists are automation.
+	{get, "/rmm/device-folders/{}/install", p("devices.manage"), false}, // the Add device dialog
 	{write, "/rmm/device-folders/{}/devices", p("devices.manage"), false},
 	{write, "/rmm/device-folders/**", p("automation.edit"), false},
 	{write, "/rmm/folder-template/**", p("admin"), false},

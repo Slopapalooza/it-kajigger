@@ -465,6 +465,12 @@ func (m *module) deleteDevice(w http.ResponseWriter, r *http.Request) error {
 	// The delete holds the device's row strongly and then, through the cascade, removes its broker row, while a JIT
 	// path may hold that broker row and wait to store a row for the device: PostgreSQL fails one side (review W1M2-N2).
 	// As for a client change, the delete is retried once when it is the side that failed; what follows runs once.
+	// Remember the removal, so the agent of a device deleted without uninstalling it does not enroll itself again.
+	if _, err := m.a.DB.Exec(r.Context(), `insert into removed_devices(client_id, machine_id, hostname)
+		select client_id, machine_id, hostname from devices where id = $1
+		on conflict (client_id, machine_id) do update set hostname = excluded.hostname, removed_at = now()`, id); err != nil {
+		return err
+	}
 	for attempt := 1; ; attempt++ {
 		_, err = m.a.DB.Exec(r.Context(), `delete from devices where id = $1`, id)
 		if attempt == 1 && isDeadlock(err) {

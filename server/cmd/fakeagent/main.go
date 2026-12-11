@@ -1,7 +1,7 @@
 // Command fakeagent simulates a fleet of endpoint agents for development and demos. It speaks the real
 // agent protocol (docs/agent-protocol.md) but invents its inventory and only pretends to run jobs.
 //
-//	go run ./cmd/fakeagent -server http://localhost:8080 -token kje_... -prefix BLUE -count 8
+//	go run ./cmd/fakeagent -server http://localhost:8080 -deploy <deployment ID> -prefix BLUE -count 8
 //
 // The simulated devices also pretend to have ITKJ Remote (section 9 of the protocol): they report the module
 // as installed once their policy turns remote access on, and answer a request to arm. One device, named by
@@ -108,7 +108,8 @@ func (a *agent) simulateUpdate(ctx context.Context, drop context.CancelFunc, ver
 
 func main() {
 	server := flag.String("server", "http://localhost:8080", "IT-Kajigger server URL")
-	token := flag.String("token", "", "enrollment token (kje_...)")
+	deploy := flag.String("deploy", "", "deployment ID of a client or folder (Add device in the web app)")
+	token := flag.String("token", "", "enrollment token (kje_...), in place of -deploy")
 	prefix := flag.String("prefix", "DEMO", "hostname prefix")
 	count := flag.Int("count", 6, "number of simulated devices")
 	beat := flag.Duration("heartbeat", 20*time.Second, "heartbeat interval")
@@ -117,8 +118,13 @@ func main() {
 	failUpdate := flag.String("fail-update", "", "simulate a failed, rolled back agent update when this version is offered")
 	flag.Parse()
 	failUpdateVersion = *failUpdate
-	if *token == "" {
-		log.Fatal("-token is required")
+	// What the simulated agents enroll with (protocol section 1).
+	cred := map[string]any{"deploy_id": *deploy}
+	switch {
+	case (*deploy == "") == (*token == ""):
+		log.Fatal("give -deploy (or -token)")
+	case *token != "":
+		cred = map[string]any{"token": *token}
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
@@ -134,7 +140,7 @@ func main() {
 		go func(i int) {
 			defer wg.Done()
 			time.Sleep(time.Duration(i) * 300 * time.Millisecond)
-			a.run(ctx, *token, *beat)
+			a.run(ctx, cred, *beat)
 		}(i)
 	}
 	wg.Wait()
@@ -170,9 +176,9 @@ func fleet(prefix string, n int) []profile {
 	return out
 }
 
-func (a *agent) run(ctx context.Context, token string, beat time.Duration) {
+func (a *agent) run(ctx context.Context, cred map[string]any, beat time.Duration) {
 	for ctx.Err() == nil {
-		if err := a.enroll(ctx, token); err != nil {
+		if err := a.enroll(ctx, cred); err != nil {
 			log.Printf("%s: enroll: %v", a.p.name, err)
 			sleep(ctx, 10*time.Second)
 			continue
@@ -192,10 +198,14 @@ func sleep(ctx context.Context, d time.Duration) {
 	}
 }
 
-func (a *agent) enroll(ctx context.Context, token string) error {
-	body, _ := json.Marshal(map[string]any{"token": token, "machine_id": "fake-" + strings.ToLower(a.p.name), "hostname": a.p.name,
+func (a *agent) enroll(ctx context.Context, cred map[string]any) error {
+	fields := map[string]any{"machine_id": "fake-" + strings.ToLower(a.p.name), "hostname": a.p.name,
 		"os_family": "windows", "os_name": a.p.osName, "os_version": a.p.osVer, "os_build": a.p.build, "arch": "x86_64", "agent_version": "0.1.0-sim",
-		"role_hint": a.p.role, "is_virtual": a.p.virtual, "manufacturer": a.p.maker, "model": a.p.model, "serial": serial(a.p.name), "domain": "corp.local"})
+		"role_hint": a.p.role, "is_virtual": a.p.virtual, "manufacturer": a.p.maker, "model": a.p.model, "serial": serial(a.p.name), "domain": "corp.local"}
+	for k, v := range cred {
+		fields[k] = v
+	}
+	body, _ := json.Marshal(fields)
 	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, a.server+"/agent/v1/enroll", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	res, err := http.DefaultClient.Do(req)

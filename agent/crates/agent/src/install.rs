@@ -4,7 +4,7 @@
 use anyhow::Result;
 
 #[cfg(not(windows))]
-pub fn install(_server: &str, _token: &str, _allow_http: bool) -> Result<()> {
+pub fn install(_server: &str, _deploy: Option<&str>, _token: Option<&str>, _allow_http: bool) -> Result<()> {
     anyhow::bail!(crate::platform::UNSUPPORTED)
 }
 
@@ -129,7 +129,7 @@ mod imp {
     use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_ALL_ACCESS, KEY_SET_VALUE, KEY_WOW64_64KEY};
     use winreg::RegKey;
 
-    use crate::config::{AgentConfig, Secret, ServerUrl};
+    use crate::config::{AgentConfig, Enrollment, Secret, ServerUrl};
     use crate::core::{apply_directory_acls, Core};
     use crate::enroll::EnrollError;
     use crate::platform;
@@ -658,8 +658,9 @@ mod imp {
         }
     }
 
-    /// `itkj-agent install --server <url> --token <kje_...> [--allow-http]`.
-    pub fn install(server: &str, token: &str, allow_http: bool) -> Result<()> {
+    /// `itkj-agent install --server <url> --deploy <deployment ID> [--allow-http]`, or `--token <kje_...>` in place
+    /// of `--deploy` for an enrollment token.
+    pub fn install(server: &str, deploy: Option<&str>, token: Option<&str>, allow_http: bool) -> Result<()> {
         require_elevation()?;
         let server = ServerUrl::parse(server)?;
         if let Some(refusal) = server.plain_http_refusal(allow_http) {
@@ -671,10 +672,15 @@ mod imp {
                 server.as_str()
             );
         }
-        let token = token.trim();
-        if token.is_empty() {
-            bail!("an enrollment token is required");
-        }
+        let with = match (deploy.map(str::trim), token.map(str::trim)) {
+            (Some(id), None) => {
+                Enrollment::Deploy(kajigger_common::protocol::parse_deploy_id(id).ok_or_else(|| {
+                    anyhow::anyhow!("--deploy needs a deployment ID (a GUID); copy it from Add device")
+                })?)
+            }
+            (None, Some(token)) if !token.is_empty() => Enrollment::Token(Secret::new(token)),
+            _ => bail!("give --deploy with a deployment ID (or --token with an enrollment token)"),
+        };
         let paths = Paths::resolve(None);
         let target_dir = install_dir();
 
@@ -703,17 +709,21 @@ mod imp {
         claim_data_folders(&paths)?;
         crate::logging::init(Some(&paths.log_file()), false);
 
-        // Enroll now so that a bad token is reported to the person installing.
-        let mut config = AgentConfig::new(server.clone(), Some(Secret::new(token)));
+        // Enroll now so that a bad deployment ID or token is reported to the person installing.
+        let mut config = AgentConfig::new(server.clone(), None);
+        match &with {
+            Enrollment::Deploy(id) => config.deploy_id = Some(id.clone()),
+            Enrollment::Token(token) => config.enrollment_token = Some(token.clone()),
+        }
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
         let http = crate::net::http_client()?;
         println!("Enrolling with {}", server.as_str());
-        match runtime.block_on(crate::enroll::enroll(&http, &server, &Secret::new(token))) {
+        match runtime.block_on(crate::enroll::enroll(&http, &server, &with, false)) {
             Ok(response) => {
                 config.device_id = Some(response.device_id);
                 config.device_key = Some(Secret::new(response.device_key));
                 println!("Enrolled as device {}.", response.device_id);
-                // Installing with a token is the one place the publisher list pin is replaced (section 10).
+                // Installing is the one place the publisher list pin is replaced (section 10).
                 match crate::signing::pin_at_install(&paths, response.signing.as_ref()) {
                     Ok(Some(key)) => println!("Pinned the server's publisher list key {key}."),
                     Ok(None) => {
@@ -723,7 +733,7 @@ mod imp {
                 }
             }
             Err(EnrollError::Rejected { code, message }) => {
-                bail!("the server rejected the enrollment token ({code}): {message}");
+                bail!("the server refused enrollment ({code}): {message}");
             }
             Err(EnrollError::Transient(message)) => {
                 println!("Could not enroll yet ({message}). The service will keep trying.");

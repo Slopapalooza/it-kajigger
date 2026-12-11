@@ -47,10 +47,10 @@ forward DCT comes from mozjpeg, so the helper is based in part on the work of th
 ## Command line
 
 ```
-itkj-agent install --server <url> --token <kje_...>
+itkj-agent install --server <url> --deploy <deployment ID>     (or --token <kje_...>)
 itkj-agent uninstall
 itkj-agent service
-itkj-agent run [--server <url>] [--token <kje_...>] [--data-dir <dir>] [--safe]
+itkj-agent run [--server <url>] [--deploy <ID> | --token <kje_...>] [--data-dir <dir>] [--safe]
 itkj-agent status [--data-dir <dir>]
 itkj-agent collect <system|software|patches|antivirus|threats|encryption|metrics> [--offline]
 ```
@@ -60,13 +60,14 @@ itkj-agent collect <system|software|patches|antivirus|threats|encryption|metrics
   aside one that it did not make, see "Where files live"); enrolls; registers the
   service `ITKJEndpointAgent` ("ITKJ Endpoint Agent", LocalSystem, automatic delayed start, restart after one minute
   on failure); registers the tray under `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run`; and starts the
-  service. A rejected token stops the installation; a server that cannot be reached does not (the service
-  keeps trying).
+  service. `--deploy` takes the deployment ID of the client or folder the device joins (Add device in the web app);
+  `--token` an enrollment token from before deployment IDs. A refused ID or token stops the installation; a server
+  that cannot be reached does not (the service keeps trying).
 - `uninstall` (elevated) reverses all of it and releases network isolation if it is active. It finishes from a copy
   of the agent in `%ProgramFiles%\ITKJ` (`itkj-uninstall-<random>.exe`, deleted at the next restart).
 - `service` is what the service manager runs. It is not meant to be started by hand.
-- `run` runs the agent in a terminal until Ctrl+C. `--server` and `--token` are only needed the first time
-  for a data directory.
+- `run` runs the agent in a terminal until Ctrl+C. `--server` and `--deploy` (or `--token`) are only needed the
+  first time for a data directory.
 - `status` prints the service state, enrollment, policy version, and the last connection state. It never
   prints secrets.
 - `collect` is a developer command: it runs one inventory collector and prints the JSON it would send.
@@ -113,7 +114,7 @@ which the tray honors too; both are for development).
 
 | Path | Contents | Access |
 |---|---|---|
-| `agent.json` | Server URL, device id, device key, and enrollment token. The two secrets are encrypted with DPAPI in machine scope. | SYSTEM, Administrators |
+| `agent.json` | Server URL, device id, device key, and the client's deployment ID (or, until the server sends that, an enrollment token). The device key and the token are encrypted with DPAPI in machine scope. | SYSTEM, Administrators |
 | `policy.json` | The last policy the server sent, as received. | SYSTEM, Administrators |
 | `state.json` | Bookkeeping: reported threats, triggered conditions, last version, when Defender settings were applied. | SYSTEM, Administrators |
 | `runtime-status.json` | Connection state, and the last policy the agent refused, for `status`. | SYSTEM, Administrators |
@@ -492,7 +493,7 @@ the collector then reports them as empty or null instead of failing.
 ### Running against a development server
 
 ```
-target\debug\itkj-agent.exe run --safe --data-dir target\devdata --server http://localhost:8080 --token kje_...
+target\debug\itkj-agent.exe run --safe --data-dir target\devdata --server http://localhost:8080 --deploy <deployment ID>
 ```
 
 `http://` and `ws://` work for development; production servers use `https://` (TLS 1.2 or newer, trusting

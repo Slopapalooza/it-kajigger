@@ -304,8 +304,8 @@ Open the public URL, create the first administrator, choose MSP or single compan
 
 1. **Administration > NetBox integration**: enter the NetBox URL and token, and link clients to tenants (or import
    tenants as clients).
-2. **Administration > Agent installers**: create an enrollment token for a client and run the install command it
-   shows in an elevated PowerShell on a Windows device.
+2. **Add device** (on the dashboard or Devices): pick the client and folder, then run the command it shows in an
+   elevated PowerShell on a Windows device. The same command works for every computer of that client or folder.
 3. **Automation > Policies**: review the default workstation and server policies, which apply to every device from
    the global level, and the default folders under **Administration > Settings > Device folders**.
 4. Optional: set up remote access ([docs/remote-access.md](docs/remote-access.md), "Setting it up") and online
@@ -325,7 +325,7 @@ cd server && go run ./cmd/kajigger
 cd web && npm ci && npm run dev
 
 # A simulated fleet that speaks the real agent protocol
-cd server && go run ./cmd/fakeagent -token <enrollment token> -prefix DEMO -count 8
+cd server && go run ./cmd/fakeagent -deploy <deployment ID from Add device> -prefix DEMO -count 8
 
 # Demo clients and matching NetBox data (sites, racks, devices, VMs, IPAM)
 cd server && go run ./cmd/devseed

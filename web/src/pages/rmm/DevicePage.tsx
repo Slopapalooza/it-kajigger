@@ -77,8 +77,8 @@ function DeleteDeviceDialog({ device, open, onClose }: { device: DeviceDetail; o
         <Checkbox checked={uninstall} onChange={setUninstall} label="Also uninstall the agent from the device" />
         <p className="text-[13px] text-ink-500">
           {uninstall
-            ? device.online ? "The agent is told to uninstall itself now." : "The device is offline, so the agent cannot be told to uninstall. If it comes back it will try to enroll again."
-            : "If the agent stays installed, the device will enroll again the next time it connects."}
+            ? device.online ? "The agent is told to uninstall itself now." : "The device is offline, so the agent cannot be told to uninstall. It stays installed but does not enroll again on its own."
+            : "If the agent stays installed, the device stops reporting and does not enroll again on its own. Running the install command on it adds it back."}
         </p>
         <ErrorNote error={error} />
       </div>

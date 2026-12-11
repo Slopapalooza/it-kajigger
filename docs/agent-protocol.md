@@ -8,11 +8,12 @@ All agent traffic goes to `{server}/agent/v1`. The agent only makes outbound con
 
 ## 1. Enrollment
 
-`POST /agent/v1/enroll` (no auth; the enrollment token is the credential)
+`POST /agent/v1/enroll` (no auth; the deployment ID or enrollment token is the credential)
 
 ```json
 {
-  "token": "kje_...",
+  "deploy_id": "0b6f2c1e-8d1a-4f43-9d0e-2a7c5b9e4f10",
+  "reenroll": false,
   "machine_id": "stable id (Windows: MachineGuid from HKLM\\SOFTWARE\\Microsoft\\Cryptography)",
   "hostname": "BLUE-APP01",
   "os_family": "windows",
@@ -31,20 +32,35 @@ Response `200`:
 ```
 
 - `signing` is the publisher list of section 10, so `itkj-agent install` pins it before the agent first connects.
+- The request carries exactly one of `deploy_id` and `token`:
+  - `deploy_id` is the deployment ID of a client root or a folder: a GUID that every client and folder has, which never
+    changes and is not a secret. A client root's ID places a new device by its class (the deepest folder whose
+    `auto_classes` lists it, else the client root); a folder's ID places it in that folder. New devices are approved
+    or wait for a technician by the client's approval setting.
+  - `token` is an enrollment token (`kje_...`), from installations made before deployment IDs. Tokens keep working
+    until they are revoked; a `token` that is a GUID is read as a `deploy_id` (older agents installed with
+    `--token <deployment ID>`).
+- `reenroll` is `true` when the agent enrolls again on its own, after `unknown_device` (below), and absent for an
+  installation. The server refuses it (`device_removed`) for a device a technician removed, so a removed device does
+  not come back by itself; an installation enrolls it again and clears the removal.
 
-- Errors use `{ "error": "...", "code": "invalid_token | token_expired | token_exhausted" }` with status 401/403.
+- Errors use `{ "error": "...", "code": "..." }` with status 401/403: `invalid_deploy_id`, `device_removed`,
+  `invalid_token`, `token_expired`, `token_exhausted`. The agent does not retry any of them with the same value.
 - Enrolling a `machine_id` that already exists under the same client keeps the same `device_id` and rotates the key,
   unless the request evidently comes from another computer: both have serial numbers and they differ, or that device's
   agent is connected (or was in the last two minutes) under another host name. Computers installed from one disk image
   can share a machine ID; such a computer gets a device of its own, stored under `<machine_id>#host:<host name>`, and
   finds it again when it enrolls later (by that name, or by the device's current host name after a rename).
-- The agent stores `device_id`, `device_key`, and the server URL in `%ProgramData%\ITKJ\Endpoint Agent\agent.json`. The key is
-  protected with DPAPI (machine scope) and the file ACL allows only SYSTEM and Administrators.
+- The agent stores `device_id`, `device_key`, the server URL, and what it enrolls with in
+  `%ProgramData%\ITKJ\Endpoint Agent\agent.json`. The key (and an enrollment token) is protected with DPAPI (machine
+  scope) and the file ACL allows only SYSTEM and Administrators. Every `welcome` names the deployment ID of the device's
+  client (section 2); the agent keeps that one and drops an enrollment token it holds, so agents installed with a
+  token move to the client's deployment ID.
 
 Every later request sends `Authorization: Bearer <device_key>`. The server reads the device id from the key
 (`kjd_<id>_<secret>`) and compares a SHA-256 hash. `401` with code `unknown_device` means the device was deleted:
-the agent stops retrying with that key and waits for re-enrollment (it keeps running and retries enrollment only
-if an enrollment token is still present in its config).
+the agent stops retrying with that key and enrolls again with its stored deployment ID (or enrollment token),
+`reenroll: true`. When it holds neither, or the server refuses, it keeps running idle until it is installed again.
 
 ## 2. WebSocket session
 
@@ -249,8 +265,12 @@ unchanged (section 14.3). Only while the device is approved; never stored in the
 
 ```json
 { "type": "welcome", "server_time": "...", "device_id": 42, "approval": "approved | pending",
-  "policy_version": 7, "isolation_desired": false, "isolation_reason": null }
+  "policy_version": 7, "isolation_desired": false, "isolation_reason": null,
+  "deploy_id": "0b6f2c1e-8d1a-4f43-9d0e-2a7c5b9e4f10" }
 ```
+
+`deploy_id` is the deployment ID of the device's client root (section 1), which the agent keeps for enrolling again.
+It is the client's and not the folder's, so deleting a folder never leaves agents with an ID that no longer works.
 
 While `approval` is `pending` the agent only sends heartbeats and `system` inventory, and runs no jobs. An approval
 change reaches the agent as a new `welcome`: the server closes the session and the agent reconnects.
@@ -893,12 +913,12 @@ touches the firewall. Scripts still run, as the user who started the agent.
 
 | endpoint | auth | purpose |
 |---|---|---|
-| `POST /agent/v1/enroll` | enrollment token in body | section 1 |
+| `POST /agent/v1/enroll` | deployment ID or enrollment token in body | section 1 |
 | `GET /agent/v1/ws` | device key | section 2 |
 | `GET /agent/v1/whoami` | device key | `{ "device_id": 42 }`: the device the key belongs to. Agents call it at a new server address before they move there (section 2.5). `401` as for the WebSocket. |
 | `POST /agent/v1/tickets` | device key | Help request from the tray. `multipart/form-data` with fields `subject`, `description`, `user_name`, `user_email` (optional), `phone` (optional) and an optional file part `screenshot` (PNG or JPEG, at most 10 MiB). Response: `{ "ticket_id": 7, "number": 1007 }`. The server keeps at most 300 bytes of `subject`, 20,000 of `description`, 200 of `user_name` and of `user_email`, and 60 of `phone`; text outside ASCII takes more than one byte a character, so it can end up shorter than the agent's limits (section 7). |
 | `GET /agent/v1/download/{component}?os=&arch=&version=` | none | A build file: `agent`, `tray`, `remote` (the ITKJ Remote installer for devices), `viewer` (ITKJ Remote Viewer for technicians), or one of the JIT admin module's programs `jit_broker`, `jit_ui`, `jit_credprov` (the last is a DLL, served as `itkj_jit_credprov.dll`), with `X-Kajigger-Version` and `X-Kajigger-SHA256` headers. Without `version`, the newest published build, skipping an agent build whose rollout has halted (what the install script uses); with it, exactly that version (what updates use) or `404`. `404` too when no build is published. |
-| `GET /agent/v1/install.ps1` | none | Bootstrap script: downloads the agent and runs `itkj-agent.exe install --server <url> --token <token>`. Takes `-Token`. |
+| `GET /agent/v1/install.ps1` | none | Bootstrap script: downloads the agent and runs `itkj-agent.exe install --server <url> --deploy <deployment ID>`. Takes `-Deploy` (or `-Token` for an enrollment token) and `-AllowHttp`. |
 
 ## 7. Tray helper and help requests
 
@@ -952,10 +972,11 @@ asks the tray to say so (section 13); it is absent otherwise. The same program, 
 ## 8. Agent command line
 
 ```
-itkj-agent install --server <url> --token <kje_...>   Install to %ProgramFiles%\ITKJ\Endpoint Agent, register the service, enroll, start.
+itkj-agent install --server <url> --deploy <ID>      Install to %ProgramFiles%\ITKJ\Endpoint Agent, register the service, enroll, start.
+                                                      --token <kje_...> in place of --deploy for an enrollment token.
 itkj-agent uninstall                                  Stop and remove the service, tray autostart, and data.
 itkj-agent service                                    Entry point used by the Windows service manager.
-itkj-agent run --server <url> --token <kje_...> [--data-dir <dir>] [--safe]
+itkj-agent run --server <url> [--deploy <ID> | --token <kje_...>] [--data-dir <dir>] [--safe]
                                                           Run in the foreground (development).
 itkj-agent status                                     Print connection and enrollment state.
 ```
@@ -1246,7 +1267,7 @@ for agents that do not check the signature.
   `agent_update_failed` (severity `error`, data `{component: "signing", reason}`). A list whose pin cannot be written
   to disk (three tries within a fraction of a second) is refused the same way, reported each time, and taken when it
   comes again.
-- **What replaces a pin.** Only `itkj-agent install` with an enrollment token, run by an administrator on the device:
+- **What replaces a pin.** Only `itkj-agent install`, run by an administrator on the device:
   it pins the list in the enrollment answer, or, if enrollment does not complete then, drops the pin so the service
   pins the first signed list it receives. The service re-enrolling on its own (after `unknown_device`, section 1) only
   pins when it holds no pin; it never replaces one.
@@ -1254,7 +1275,7 @@ for agents that do not check the signature.
   the old key anymore. An administrator makes a new one (`POST /api/v1/rmm/signing/list-key/replace`); agents that
   pinned the old key refuse every list from then on and keep checking builds against the publishers they hold, so a
   build signed with a new certificate is refused too. Each such device is brought back by running the install
-  command again with an enrollment token (by script, group policy, or another tool that reaches the device).
+  command again (by script, group policy, or another tool that reaches the device).
 - **Before an instance signs anything**, the signed list is empty. The agent pins the key anyway, and builds pass on
   their SHA-256 until a list names a publisher.
 

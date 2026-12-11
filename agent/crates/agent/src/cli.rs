@@ -18,9 +18,12 @@ pub enum Command {
         /// Server URL, for example https://rmm.example.com
         #[arg(long)]
         server: String,
-        /// Enrollment token (kje_...)
+        /// Deployment ID of the client or folder the device joins (Add device in the web app)
+        #[arg(long, required_unless_present = "token", conflicts_with = "token")]
+        deploy: Option<String>,
+        /// Enrollment token (kje_...), from servers before deployment IDs
         #[arg(long)]
-        token: String,
+        token: Option<String>,
         /// Install against an http:// server. Anyone on the network path can then read and change what the
         /// agent receives; for test setups only.
         #[arg(long)]
@@ -35,6 +38,9 @@ pub enum Command {
         /// Server URL; optional when the data directory is already configured
         #[arg(long)]
         server: Option<String>,
+        /// Deployment ID of a client or folder; optional when already enrolled
+        #[arg(long, conflicts_with = "token")]
+        deploy: Option<String>,
         /// Enrollment token (kje_...); optional when already enrolled
         #[arg(long)]
         token: Option<String>,
@@ -96,12 +102,13 @@ mod tests {
         {
             Command::Install {
                 server,
+                deploy,
                 token,
                 allow_http,
             } => {
                 assert_eq!(server, "https://rmm.example.com");
-                assert_eq!(token, "kje_x");
-                assert!(!allow_http);
+                assert_eq!(token.as_deref(), Some("kje_x"));
+                assert!(deploy.is_none() && !allow_http);
             }
             other => panic!("unexpected {other:?}"),
         }
@@ -135,6 +142,7 @@ mod tests {
                 token,
                 data_dir,
                 safe,
+                ..
             } => {
                 assert_eq!(server.as_deref(), Some("http://localhost:8080"));
                 assert_eq!(token.as_deref(), Some("kje_x"));
@@ -146,10 +154,12 @@ mod tests {
         match parse(&["run"]).expect("run without arguments").command {
             Command::Run {
                 server,
+                deploy,
                 token,
                 data_dir,
                 safe,
             } => {
+                assert!(deploy.is_none());
                 assert!(server.is_none() && token.is_none() && data_dir.is_none() && !safe);
             }
             other => panic!("unexpected {other:?}"),
@@ -157,9 +167,21 @@ mod tests {
     }
 
     #[test]
-    fn install_requires_server_and_token() {
+    fn install_requires_server_and_a_deployment_id_or_token() {
         assert!(parse(&["install"]).is_err());
         assert!(parse(&["install", "--server", "https://x"]).is_err());
+        let id = "0b6f2c1e-8d1a-4f43-9d0e-2a7c5b9e4f10";
+        assert!(parse(&["install", "--server", "https://x", "--deploy", id, "--token", "kje_x"]).is_err());
+        match parse(&["install", "--server", "https://x", "--deploy", id])
+            .expect("deploy")
+            .command
+        {
+            Command::Install { deploy, token, .. } => {
+                assert_eq!(deploy.as_deref(), Some(id));
+                assert!(token.is_none());
+            }
+            other => panic!("unexpected {other:?}"),
+        }
         match parse(&["install", "--server", "http://x", "--token", "kje_x", "--allow-http"])
             .expect("install")
             .command

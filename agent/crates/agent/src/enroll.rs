@@ -2,12 +2,12 @@
 
 use kajigger_common::protocol::{EnrollResponse, ErrorBody};
 
-use crate::config::{Secret, ServerUrl};
+use crate::config::{Enrollment, ServerUrl};
 
 /// Why enrollment did not produce a device key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EnrollError {
-    /// The server refused the token; trying again with it is pointless.
+    /// The server refused the deployment ID or token, or this device; trying again with it is pointless.
     Rejected { code: String, message: String },
     /// Anything else: the network, a server that is not ready, an odd answer.
     Transient(String),
@@ -17,20 +17,28 @@ impl std::fmt::Display for EnrollError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             EnrollError::Rejected { code, message } => {
-                write!(f, "the server rejected the enrollment token ({code}): {message}")
+                write!(f, "the server refused enrollment ({code}): {message}")
             }
             EnrollError::Transient(m) => write!(f, "{m}"),
         }
     }
 }
 
-const TOKEN_ERROR_CODES: [&str; 3] = ["invalid_token", "token_expired", "token_exhausted"];
+/// The refusals that trying again does not change. `device_removed`: a technician removed this device, and only
+/// an installation enrolls it again.
+const REFUSAL_CODES: [&str; 5] = [
+    "invalid_deploy_id",
+    "device_removed",
+    "invalid_token",
+    "token_expired",
+    "token_exhausted",
+];
 
 /// Classifies a non-success answer from `POST /agent/v1/enroll`.
 pub fn classify_failure(status: u16, body: &[u8]) -> EnrollError {
     let parsed: ErrorBody = serde_json::from_slice(body).unwrap_or_default();
     let code = parsed.code.unwrap_or_default();
-    if (status == 401 || status == 403) && TOKEN_ERROR_CODES.contains(&code.as_str()) {
+    if (status == 401 || status == 403) && REFUSAL_CODES.contains(&code.as_str()) {
         let message = kajigger_common::validate::clean_text(&parsed.error, 200, false);
         return EnrollError::Rejected { code, message };
     }
@@ -53,9 +61,19 @@ pub fn validate_response(response: &EnrollResponse) -> Result<(), String> {
     Ok(())
 }
 
-/// Sends the enrollment request once.
-pub async fn enroll(http: &reqwest::Client, server: &ServerUrl, token: &Secret) -> Result<EnrollResponse, EnrollError> {
-    let request = crate::inventory::system::enroll_request(token.expose()).await;
+/// Sends the enrollment request once. `reenroll`: the agent enrolls again on its own, not as part of an installation.
+pub async fn enroll(
+    http: &reqwest::Client,
+    server: &ServerUrl,
+    with: &Enrollment,
+    reenroll: bool,
+) -> Result<EnrollResponse, EnrollError> {
+    let mut request = crate::inventory::system::enroll_request().await;
+    match with {
+        Enrollment::Deploy(id) => request.deploy_id = id.clone(),
+        Enrollment::Token(token) => request.token = token.expose().to_string(),
+    }
+    request.reenroll = reenroll;
     if request.machine_id.is_empty() {
         return Err(EnrollError::Transient("this machine has no machine id".to_string()));
     }
@@ -106,8 +124,8 @@ mod tests {
     use kajigger_common::protocol::Approval;
 
     #[test]
-    fn token_errors_are_permanent() {
-        for code in TOKEN_ERROR_CODES {
+    fn refusals_are_permanent() {
+        for code in REFUSAL_CODES {
             let body = format!(r#"{{"error":"no good","code":"{code}"}}"#);
             for status in [401, 403] {
                 match classify_failure(status, body.as_bytes()) {

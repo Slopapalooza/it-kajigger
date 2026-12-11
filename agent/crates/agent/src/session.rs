@@ -17,7 +17,7 @@ use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
 
 use crate::backoff::Backoff;
-use crate::config::Secret;
+use crate::config::{Enrollment, Secret};
 use crate::core::Core;
 use crate::enroll::{self, EnrollError};
 use crate::platform;
@@ -138,6 +138,28 @@ fn hello(core: &Core) -> AgentMessage {
     })
 }
 
+/// Keeps the deployment ID of the device's client from a `welcome` for enrolling again (section 1), in place of an
+/// enrollment token: an agent installed with a token moves over to the ID here.
+fn adopt_deploy_id(core: &Core, sent: Option<&str>) {
+    let Some(id) = sent.and_then(kajigger_common::protocol::parse_deploy_id) else {
+        return;
+    };
+    let config = core.config();
+    if config.deploy_id.as_deref() == Some(id.as_str()) && config.enrollment_token.is_none() {
+        return;
+    }
+    let had_token = config.enrollment_token.is_some();
+    core.update_config(|c| {
+        c.deploy_id = Some(id);
+        c.enrollment_token = None;
+    });
+    if had_token {
+        log::info!(target: "session", "the client's deployment ID replaces the stored enrollment token");
+    } else {
+        log::info!(target: "session", "stored the client's deployment ID for enrolling again");
+    }
+}
+
 /// Waits, but returns early (true) when the agent is stopping.
 async fn pause(core: &Core, duration: Duration) -> bool {
     tokio::select! {
@@ -146,11 +168,12 @@ async fn pause(core: &Core, duration: Duration) -> bool {
     }
 }
 
-/// Enrolls with the stored token. Returns true when the agent now has a key.
-async fn try_enroll(core: &Core, token: &Secret) -> Result<(), EnrollError> {
+/// Enrolls with the stored deployment ID or token. `reenroll`: this device was enrolled before (the server
+/// refuses that for a device a technician removed); a fresh installation whose first try failed is not.
+async fn try_enroll(core: &Core, with: &Enrollment, reenroll: bool) -> Result<(), EnrollError> {
     let server = core.config().server;
     log::info!(target: "enroll", "enrolling with {}", server.as_str());
-    let response = enroll::enroll(&core.http, &server, token).await?;
+    let response = enroll::enroll(&core.http, &server, with, reenroll).await?;
     // The service enrolling on its own only adopts a pin it does not have yet; replacing one is for an
     // installation by an administrator (signing::pin_at_install).
     if let Some(list) = response.signing.clone() {
@@ -179,19 +202,20 @@ pub async fn run(core: Arc<Core>) {
         }
         let config = core.config();
         let Some(key) = config.device_key.clone() else {
-            match config.enrollment_token.clone() {
-                Some(token) => match try_enroll(&core, &token).await {
+            match config.enrollment() {
+                Some(with) => match try_enroll(&core, &with, config.device_id.is_some()).await {
                     Ok(()) => {
                         backoff.reset();
                         continue;
                     }
                     Err(EnrollError::Rejected { code, message }) => {
-                        log::error!(target: "enroll", "the enrollment token was rejected ({code}): {message}");
-                        core.update_runtime_status(|s| {
-                            s.last_error = Some(format!("enrollment token rejected ({code})"))
+                        log::error!(target: "enroll", "enrollment was refused ({code}): {message}");
+                        core.update_runtime_status(|s| s.last_error = Some(format!("enrollment refused ({code})")));
+                        // What was refused is dead; stop using it.
+                        core.update_config(|c| match with {
+                            Enrollment::Deploy(_) => c.deploy_id = None,
+                            Enrollment::Token(_) => c.enrollment_token = None,
                         });
-                        // The token is dead; stop using it.
-                        core.update_config(|c| c.enrollment_token = None);
                     }
                     Err(EnrollError::Transient(message)) => {
                         let delay = backoff.next_delay();
@@ -206,7 +230,7 @@ pub async fn run(core: Arc<Core>) {
                     if !idle_logged {
                         log::error!(
                             target: "session",
-                            "this agent has no device key and no enrollment token; it stays idle until it is enrolled again"
+                            "this agent has no device key and nothing to enroll with; it stays idle until it is installed again"
                         );
                         idle_logged = true;
                     }
@@ -215,7 +239,7 @@ pub async fn run(core: Arc<Core>) {
                     }
                     // An administrator may have enrolled the agent again in the meantime.
                     if let Ok(Some(fresh)) = crate::config::AgentConfig::load(&core.paths) {
-                        if fresh.device_key.is_some() || fresh.enrollment_token.is_some() {
+                        if fresh.device_key.is_some() || fresh.enrollment().is_some() {
                             core.update_config(|c| *c = fresh);
                             idle_logged = false;
                         }
@@ -444,6 +468,7 @@ async fn connection(core: &Arc<Core>, mut socket: Socket) -> SessionEnd {
                                 log::warn!(target: "session", "the server calls this device {theirs}, the agent has {ours}");
                             }
                         }
+                        adopt_deploy_id(core, w.deploy_id.as_deref());
                         if first {
                             // A move to this address is complete.
                             crate::relocate::session_welcomed(core, &connected_to);

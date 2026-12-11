@@ -54,10 +54,13 @@ pub fn report(paths: &Paths) -> Vec<String> {
             lines.push(match (config.device_id, config.is_enrolled()) {
                 (Some(id), true) => format!("Enrollment:       enrolled as device {id}"),
                 (_, true) => "Enrollment:       enrolled".to_string(),
+                (_, false) if config.deploy_id.is_some() => {
+                    "Enrollment:       not enrolled yet (a deployment ID is stored)".to_string()
+                }
                 (_, false) if config.enrollment_token.is_some() => {
                     "Enrollment:       not enrolled yet (an enrollment token is stored)".to_string()
                 }
-                (_, false) => "Enrollment:       not enrolled and no enrollment token is stored".to_string(),
+                (_, false) => "Enrollment:       not enrolled; install the agent again to enroll it".to_string(),
             });
         }
         Ok(None) => lines.push("Enrollment:       not configured".to_string()),

@@ -363,6 +363,17 @@ function policyDetail(id: string) {
   };
 }
 
+/** A GUID that looks real and stays the same for a folder between visits. */
+function demoDeployId(id: number): string {
+  let x = (id * 2654435761) >>> 0;
+  let hex = "";
+  while (hex.length < 32) {
+    x = (Math.imul(x ^ (x >>> 15), 2246822519) + 0x9e3779b9) >>> 0;
+    hex += x.toString(16).padStart(8, "0");
+  }
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-a${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+}
+
 const folderList = (clientId: number | null) => folderRows
   .filter((f) => f.kind === "global" || !clientId || f.client_id === clientId)
   .map(({ policyIds, ...f }) => ({
@@ -1309,6 +1320,22 @@ export function register() {
     const items = folderList(qNum(c, "client_id"));
     return { items, total: items.length };
   });
+  // Add device: a made-up deployment ID per folder, and the commands built from it as the server does.
+  get("/rmm/device-folders/:id/install", (c) => {
+    const f = folderRows.find((x) => x.id === Number(c.params.id));
+    if (!f || f.kind === "global") throw new DemoError(404, "folder not found", "not_found");
+    const client = clients.find((x) => x.id === f.client_id)!;
+    const deployId = demoDeployId(f.id);
+    const server = "https://rmm.example.com";
+    return {
+      folder_id: f.id, kind: f.kind, name: f.kind === "client" ? client.name : f.name, deploy_id: deployId,
+      client_id: client.id, client_name: client.name, device_approval: client.device_approval,
+      install_command: `& ([scriptblock]::Create((irm '${server}/agent/v1/install.ps1'))) -Deploy '${deployId}'`,
+      manual_command: `.\\itkj-agent.exe install --server ${server} --deploy ${deployId}`,
+      download_url: "#", agent_published: true, plain_http: false,
+    };
+  });
+  get("/rmm/enrollment-tokens", () => ({ items: [], total: 0 }));
   get("/rmm/groups", (c) => list(groups, c, { defaultSort: "name" }));
   get("/rmm/groups/:id", (c) => find(groups, c.params.id!, "group"));
   get("/rmm/policies", (c) => list(policies(), c, { defaultSort: "name" }));

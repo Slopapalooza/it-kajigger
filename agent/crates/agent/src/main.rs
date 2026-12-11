@@ -63,6 +63,7 @@ fn async_runtime() -> Result<tokio::runtime::Runtime> {
 /// `run`: the agent in the foreground until Ctrl+C.
 fn run_foreground(
     server: Option<String>,
+    deploy: Option<String>,
     token: Option<String>,
     data_dir: Option<std::path::PathBuf>,
     safe: bool,
@@ -84,6 +85,7 @@ fn run_foreground(
         mode: RunMode::Foreground,
         server,
         token,
+        deploy,
         session_changed: Arc::new(tokio::sync::Notify::new()),
     };
     let result = runtime.block_on(runtime::run(options, stop)).map(|_| ());
@@ -120,17 +122,19 @@ fn dispatch(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Install {
             server,
+            deploy,
             token,
             allow_http,
-        } => install::install(&server, &token, allow_http),
+        } => install::install(&server, deploy.as_deref(), token.as_deref(), allow_http),
         Command::Uninstall => install::uninstall(),
         Command::Service => service::run_dispatcher(),
         Command::Run {
             server,
+            deploy,
             token,
             data_dir,
             safe,
-        } => run_foreground(server, token, data_dir, safe),
+        } => run_foreground(server, deploy, token, data_dir, safe),
         Command::Status { data_dir } => status::print(&Paths::resolve(data_dir.as_deref())),
         Command::Collect { section, offline } => collect(section, offline),
         Command::RestartService => service::restart_after_update(),

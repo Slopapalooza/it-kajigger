@@ -6,6 +6,7 @@ import {
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { Link, useNavigate } from "react-router";
+import { useAddDevice } from "./AddDevice";
 import { HealthIcon, OnlineDot } from "@/components/bits";
 import { RunScriptDialog } from "@/components/jobs";
 import { DataTable, type Column } from "@/components/table";
@@ -93,6 +94,7 @@ function SaveGroupDialog({ open, onClose, filters, onSaved }: { open: boolean; o
 
 export default function Devices() {
   const scope = useScope();
+  const addDevice = useAddDevice();
   // Each bulk action needs the permission of its single-device route (the server checks the same).
   const canManage = useCan("devices.manage");
   const canRun = useCan("devices.run");
@@ -385,7 +387,7 @@ export default function Devices() {
               items={groupItems.length ? groupItems : [{ label: "No groups yet", onSelect: () => {}, disabled: true }]}
             />
             <Button icon={RefreshCcw} onClick={list.refetch}>Refresh</Button>
-            {canManage && <Link to={scope.to("/admin/installers")}><Button variant="primary" icon={Download}>Add device</Button></Link>}
+            {canManage && <Button variant="primary" icon={Download} onClick={addDevice}>Add device</Button>}
           </>
         }
       />
@@ -446,7 +448,7 @@ export default function Devices() {
           ) : selectedFolder ? (
             <EmptyState icon={FolderOpen} title="No devices in this folder">{canManage ? "Select devices, then choose More › Move to folder." : null}</EmptyState>
           ) : (
-            <EmptyState icon={Monitor} title="No devices yet" action={canManage && <Link to={scope.to("/admin/installers")}><Button variant="primary" icon={Download}>Open agent installers</Button></Link>}>
+            <EmptyState icon={Monitor} title="No devices yet" action={canManage && <Button variant="primary" icon={Download} onClick={addDevice}>Add device</Button>}>
               Install the agent on a computer to start monitoring it.
             </EmptyState>
           )

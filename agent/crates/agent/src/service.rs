@@ -163,6 +163,7 @@ mod imp {
             mode: RunMode::Service,
             server: None,
             token: None,
+            deploy: None,
             session_changed,
         };
         let result = runtime.block_on(runtime::run(options, stop));
