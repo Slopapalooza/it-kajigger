@@ -1,8 +1,9 @@
 import * as Popover from "@radix-ui/react-popover";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { BookOpen, Building2, Check, ChevronDown, ChevronRight, Contact, Globe, KeyRound, LogOut, type LucideIcon, Menu as MenuIcon, Monitor, PanelLeftClose, PanelLeftOpen, Plus, Search, SlidersHorizontal, SquareTerminal, Ticket, UserCog, X } from "lucide-react";
-import { Component, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Link, NavLink, Outlet, useLocation, useNavigate } from "react-router";
+import { PageBoundary } from "@/components/ErrorPage";
 import { Badge, Button, cx, Menu, Tooltip, useDebounced, type MenuItem } from "@/components/ui";
 import { api, type List } from "@/lib/api";
 import { initials, titleCase } from "@/lib/format";
@@ -93,7 +94,7 @@ export default function AppShell() {
         <WaitingToasts />
         <main className="min-h-0 flex-1 overflow-y-auto">
           <div className="mx-auto max-w-[1600px] px-4 py-5 sm:px-6">
-            <PageBoundary key={location.pathname}>
+            <PageBoundary>
               <Outlet />
             </PageBoundary>
           </div>
@@ -101,25 +102,6 @@ export default function AppShell() {
       </div>
     </div>
   );
-}
-
-/** Keeps a rendering error on one page from blanking the whole shell. Resets when the route changes. */
-class PageBoundary extends Component<{ children: ReactNode }, { error: Error | null }> {
-  state = { error: null as Error | null };
-  static getDerivedStateFromError(error: Error) {
-    return { error };
-  }
-  render() {
-    if (!this.state.error) return this.props.children;
-    return (
-      <div className="mx-auto mt-16 max-w-lg rounded-xl border border-red-200 bg-white p-6 text-center shadow-card">
-        <p className="text-base font-semibold text-ink-900">This page hit an error</p>
-        <p className="mt-1 text-[13px] text-ink-600">The rest of IT-Kajigger is still working. Try reloading the page; if it keeps happening, report the message below.</p>
-        <pre className="mt-3 overflow-x-auto rounded-md bg-ink-50 p-2 text-left text-[12px] text-red-700">{this.state.error.message}</pre>
-        <Button className="mt-4" onClick={() => window.location.reload()}>Reload</Button>
-      </div>
-    );
-  }
 }
 
 // ---------------------------------------------------------------- sidebar

@@ -3,7 +3,7 @@ import { StrictMode, useEffect, useRef, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { BrowserRouter, Navigate, Outlet, Route, Routes, useLocation, useNavigate } from "react-router";
 import "./app.css";
-import { FeedbackProvider, Loading } from "./components/ui";
+import { CustomerFacing, FeedbackProvider, Loading } from "./components/ui";
 import AppShell from "./layout/AppShell";
 import { ApiError } from "./lib/api";
 import { shouldLoadNewBuild } from "./lib/build";
@@ -112,9 +112,12 @@ function renderApp() {
             <Routes>
               <Route path="/login" element={<Login />} />
               <Route path="/setup" element={<Setup />} />
-              <Route path="/pay/:key" element={<PayPage />} />
-              <Route path="/quote/:key" element={<QuoteView />} />
-              {portalRoutes()}
+              {/* Pages customers see: plain errors, never the internal error picture. */}
+              <Route element={<CustomerFacing><Outlet /></CustomerFacing>}>
+                <Route path="/pay/:key" element={<PayPage />} />
+                <Route path="/quote/:key" element={<QuoteView />} />
+                {portalRoutes()}
+              </Route>
               {jitQrRoute()}
               <Route element={<RequireAuth><AppShell /></RequireAuth>}>
                 <Route path="/c/:clientId" element={<ClientScope />}>{scopedRoutes()}</Route>

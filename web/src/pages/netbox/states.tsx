@@ -1,8 +1,9 @@
 // First-class screens for the states every NetBox page can be in: not configured, client not linked, tenant gone.
 import { useQuery } from "@tanstack/react-query";
 import { Building2, Link2Off, PlugZap, SearchX, Unplug } from "lucide-react";
-import { Component, type ReactNode } from "react";
+import { type ReactNode } from "react";
 import { Link, useLocation } from "react-router";
+import { PageBoundary } from "@/components/ErrorPage";
 import { Button, ErrorNote, Loading } from "@/components/ui";
 import { api, type List } from "@/lib/api";
 import { useCan, useIsAdmin, useNetBoxScope, useUser, type Client } from "@/lib/scope";
@@ -108,28 +109,8 @@ export function NotFoundState({ title, children, action }: { title: string; chil
   return <StateCard icon={SearchX} title={title} action={action}>{children}</StateCard>;
 }
 
-/** Keeps a rendering error inside one NetBox page from blanking the whole application. */
-class PageBoundary extends Component<{ children: ReactNode }, { error: Error | null }> {
-  state = { error: null as Error | null };
-  static getDerivedStateFromError(error: Error) {
-    return { error };
-  }
-  render() {
-    if (!this.state.error) return this.props.children;
-    return (
-      <StateCard icon={SearchX} title="This page could not be shown" action={<Button onClick={() => window.location.reload()}>Reload</Button>}>
-        Something went wrong while drawing this NetBox page. Your data in NetBox is not affected.
-        <span className="mt-2 block font-mono text-[12px] text-ink-500">{this.state.error.message}</span>
-      </StateCard>
-    );
-  }
-}
-
-/** Error boundary for a routed page; it resets when the address changes. */
-export function Guarded({ children }: { children: ReactNode }) {
-  const location = useLocation();
-  return <PageBoundary key={location.pathname}>{children}</PageBoundary>;
-}
+/** Error boundary for a routed NetBox page; it resets when the address changes. */
+export const Guarded = PageBoundary;
 
 /** Renders the matching screen for a NetBox state error, or null when the error is something else. */
 export function stateScreen(error: unknown, clientId: number | undefined, clientName?: string, what = "these records"): ReactNode | null {

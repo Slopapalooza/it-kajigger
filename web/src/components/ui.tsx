@@ -11,6 +11,8 @@ import {
   Children, createContext, forwardRef, useCallback, useContext, useEffect, useMemo, useRef, useState,
   type ButtonHTMLAttributes, type InputHTMLAttributes, type ReactNode, type SelectHTMLAttributes, type TextareaHTMLAttributes,
 } from "react";
+import breakdownPicture from "@/assets/broken.webp";
+import { ApiError } from "@/lib/api";
 
 export const cx = clsx;
 
@@ -267,9 +269,45 @@ export function EmptyState({ icon: Icon, title, children, action }: { icon?: Luc
   );
 }
 
+// ---------------------------------------------------------------- errors
+
+/** What the internal pages say when the server fails or cannot be reached, or a page crashes. */
+export const BREAKDOWN_LINE = "The whole kajigger's done broke its whatchacallit. Scram for a while I whack it with a stick";
+
+const CustomerFacingContext = createContext(false);
+
+/** Marks pages customers see (the portal, payment and quote links): their errors stay plain, without the picture. */
+export function CustomerFacing({ children }: { children: ReactNode }) {
+  return <CustomerFacingContext.Provider value={true}>{children}</CustomerFacingContext.Provider>;
+}
+
+export function useCustomerFacing() {
+  return useContext(CustomerFacingContext);
+}
+
+/** A failure on the server's side (it answered 5xx, or could not be reached), as opposed to a request it refused. */
+export function isBreakdown(error: unknown): boolean {
+  return error instanceof ApiError && (error.status === 0 || error.status >= 500);
+}
+
+/** The compact breakdown note: the picture, the line, and what actually failed. */
+export function BreakdownNote({ message, className }: { message: string; className?: string }) {
+  return (
+    <div role="alert" className={cx("flex items-center gap-3 rounded-md border border-amber-200 bg-amber-50 px-3 py-2", className)}>
+      <img src={breakdownPicture} alt="" width={40} height={92} className="h-[92px] w-auto shrink-0" />
+      <div className="min-w-0">
+        <p className="text-[13.5px] font-medium text-ink-900">{BREAKDOWN_LINE}</p>
+        <p className="mt-1 text-[12.5px] text-ink-600">{message}</p>
+      </div>
+    </div>
+  );
+}
+
 export function ErrorNote({ error, className }: { error: unknown; className?: string }) {
+  const customerFacing = useCustomerFacing();
   if (!error) return null;
   const msg = error instanceof Error ? error.message : String(error);
+  if (!customerFacing && isBreakdown(error)) return <BreakdownNote message={msg} className={className} />;
   return (
     <div className={cx("flex items-start gap-2 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-[13px] text-red-800", className)}>
       <AlertTriangle className="mt-0.5 size-4 shrink-0" />

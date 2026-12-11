@@ -411,6 +411,20 @@ function Account({ status }: { status: Status }) {
   );
 }
 
+/** A plain "page not found" for customers. */
+function PortalNotFound() {
+  return (
+    <Card>
+      <div className="flex flex-col items-center py-12 text-center">
+        <p className="text-4xl font-semibold tracking-tight text-ink-300">404</p>
+        <h1 className="mt-2 text-lg font-semibold text-ink-900">Page not found</h1>
+        <p className="mt-1 max-w-sm text-[13.5px] text-ink-500">The page you are looking for does not exist or has moved.</p>
+        <Link to="/portal" className="mt-5"><Button>Back to your requests</Button></Link>
+      </div>
+    </Card>
+  );
+}
+
 export function portalRoutes() {
   const wrap = (el: (s: Status) => ReactNode) => <RequirePortal>{el}</RequirePortal>;
   return (
@@ -425,9 +439,7 @@ export function portalRoutes() {
       <Route path="/portal/articles" element={wrap(() => <Articles />)} />
       <Route path="/portal/articles/:id" element={wrap(() => <Article />)} />
       <Route path="/portal/account" element={wrap((s) => <Account status={s} />)} />
-      <Route path="/portal/*" element={wrap(() => (
-        <Card><p className="py-6 text-center text-[13.5px] text-ink-500">This page does not exist. <Link to="/portal" className="text-brand-700 hover:underline">Back to your requests</Link></p></Card>
-      ))} />
+      <Route path="/portal/*" element={wrap(() => <PortalNotFound />)} />
     </>
   );
 }
