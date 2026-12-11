@@ -1,5 +1,5 @@
 # Builds the browser-only demo (fictional data, no server; docs/demo.md) and publishes it on GitHub Pages at
-# https://slopapalooza.github.io/it-kajigger/ whenever main changes.
+# https://itkajigger.com/ (the custom domain set in Settings > Pages) whenever main changes.
 #
 # Setup, once: Settings > Pages > Build and deployment > Source: "GitHub Actions".
 name: demo
