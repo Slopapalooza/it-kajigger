@@ -10,8 +10,11 @@ a fictional MSP, Brightline IT, and its clients Summit Ridge Accounting, Harborv
 - Pages read from fixtures. Some changes stay until the page is reloaded (ticket replies, status changes and time,
   acknowledging and resolving alerts, approving patches, approving Admin access requests, invoices made from unbilled
   work); other changes answer "Changes are not saved in the demo."
-- Anything that needs a live device or server answers "... is not available in the demo": remote control, file
-  transfer, Ghost Shell, running scripts, payments, and email.
+- Ghost Shell works on a pretend computer behind each online device: services, processes, printers, and event logs
+  change as the visitor works, and the terminal is a simulated PowerShell and Command Prompt that knows the common
+  commands (`help` lists them). The front desk PC SRA-WS-102 has a print job stuck at the reception copier to fix.
+- Anything else that needs a live device or server answers "... is not available in the demo": remote control, file
+  transfer, running scripts, payments, and email.
 - File downloads, software icons, desktop previews, and rack elevations are images or files a real server serves, so
   they do not load in the demo.
 
@@ -54,6 +57,9 @@ The fake API lives in `web/src/demo/`:
 | `data/base.ts` | The cast: technicians, clients, and the 22 devices, each with a `trait` (threat, low disk, ...) the other modules follow |
 | `data/core.ts` | Sign-in, users, clients, the dashboards (counted from the other modules' tables), and search |
 | `data/rmm.ts` | Devices and their tabs, alerts, patching, antivirus, jobs, and the activity feed |
+| `data/ghost.ts` | Ghost Shell: who may open a workspace, the workspaces, panel calls, and the record of changes |
+| `data/ghost-host.ts` | The pretend computer behind each device: services, processes, printers and queues, event logs |
+| `data/ghost-shell.ts` | The simulated terminal: line editing, the commands it knows, and their output |
 | `data/psa.ts`, `data/billing.ts` | Tickets and replies, contacts, documentation, time, invoices, quotes, and agreements |
 | `data/netbox.ts` | NetBox objects per client, the same sites, racks, and networks `server/cmd/devseed` creates |
 | `data/jit.ts` | Admin access requests, sessions, rules, catalog, blocklist, audit, and settings |

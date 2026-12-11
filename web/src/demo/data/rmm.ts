@@ -330,6 +330,12 @@ function devicePolicy(d: DemoDevice) {
     resolved: { ghost: config.ghost, desktop_preview: { enabled: true, interval_minutes: 5, notify_user: true, keep: 6, ...config.desktop_preview } },
   };
 }
+/** The Ghost Shell part of a device's effective policy, for the Ghost Shell fixtures (ghost.ts). */
+export function ghostPolicyOf(d: DemoDevice) {
+  const p = devicePolicy(d);
+  return { policy_id: p.policy_id, policy_name: p.policy_name, policy: p.resolved.ghost as GhostPolicyShape };
+}
+export type GhostPolicyShape = { enabled: boolean; read: string[]; write: string[]; terminal: "system" | "off"; require_code: boolean; notice: "tray" | "none"; hours: number };
 const appliedPolicies = (d: DemoDevice) => devicePolicy(d).layers.filter((l) => l.applied && l.kind !== "overrides");
 
 /** Policy rows (`GET /rmm/policies`). Exported so the automation fixtures can reuse them. */
@@ -1283,16 +1289,7 @@ export function register() {
     return { items, total: items.length };
   });
   on("POST", "/rmm/devices/:id/custom-fields/:key/reveal", () => { throw unavailable("Showing secret fields"); });
-  get("/rmm/devices/:id/ghost", (c) => {
-    const d = find(devices, c.params.id!, "device");
-    const pol = devicePolicy(d);
-    return {
-      available: d.online, code: d.online ? "" : "offline", reason: d.online ? "" : "The device is offline.", totp_enabled: true, policy_name: pol.policy_name,
-      policy_id: pol.policy_id, policy: pol.resolved.ghost, switches: { host_tools: true, terminal: true }, open: null, tickets: [],
-      device: { id: d.id, name: d.hostname, client_id: d.client_id, os: `${d.os_name} ${d.os_version}`, last_user: d.last_user, role: d.role },
-    };
-  });
-  on("POST", "/rmm/devices/:id/ghost", () => { throw unavailable("Ghost Shell"); });
+  // Ghost Shell (eligibility, workspaces, panels, and the terminal) lives in ghost.ts.
   on("POST", "/rmm/devices/:id/actions", (c) => { throw actionUnavailable(String(c.body?.action ?? "")); });
   on("POST", "/rmm/devices/:id/run", () => { throw unavailable("Running scripts"); });
   on("POST", "/rmm/devices/:id/isolate", () => { throw unavailable("Lockdown"); });
@@ -1549,10 +1546,6 @@ export function register() {
   on("POST", "/rmm/remote/sessions/:id/launch", () => { throw unavailable("Remote control"); });
   on("POST", "/rmm/remote/sessions/:id/transfer", () => { throw unavailable("File transfer"); });
   get("/rmm/remote/viewer", () => ({ published: false, version: null, size: null, download_url: null, scheme: null }));
-
-  // Ghost Shell: no workspaces in the demo.
-  get("/rmm/ghost/settings", () => ({ host_tools: true, terminal: true }));
-  on("*", "/rmm/ghost/:id/:op", () => { throw unavailable("Ghost Shell"); });
 
   // BitLocker keys
   get("/rmm/recovery-keys", (c) => {
