@@ -1,0 +1,112 @@
+// Automation (scripts and scheduled tasks), reports, and company settings. Policies live in rmm.ts with the device folders.
+
+import { COMPANY, devices, userName } from "./base";
+import { tickets } from "./psa";
+import { daysAgo, find, get, hoursAgo, list, on, unavailable, type Ctx } from "../server";
+
+// ---------------------------------------------------------------- scripts
+
+const script = (id: number, name: string, category: string, description: string, content: string, extra: Record<string, unknown> = {}) => ({
+  id, name, description, category, language: "powershell", os: "windows", default_run_as: "system", timeout_seconds: 300, variables: null,
+  builtin: false, updated_at: daysAgo(10 + id * 3), updated_by_name: userName(1 + (id % 4)), archived_at: null, runs_30d: (id * 17) % 60, last_run_at: hoursAgo(id * 5),
+  created_by_name: userName(1), content, ...extra,
+});
+
+const scripts = [
+  script(1, "Clear temporary files", "Maintenance", "Deletes files older than a number of days from the Windows and user temp folders.",
+    `param([int]$Days = $env:DAYS)\nif (-not $Days) { $Days = 7 }\n$cutoff = (Get-Date).AddDays(-$Days)\n$paths = @("$env:windir\\Temp", "C:\\Users\\*\\AppData\\Local\\Temp")\n$freed = 0\nforeach ($p in $paths) {\n  Get-ChildItem -Path $p -Recurse -Force -ErrorAction SilentlyContinue |\n    Where-Object { -not $_.PSIsContainer -and $_.LastWriteTime -lt $cutoff } |\n    ForEach-Object { $freed += $_.Length; Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue }\n}\n"Freed {0:N1} MB" -f ($freed / 1MB)\n`,
+    { variables: [{ name: "DAYS", label: "Older than (days)", type: "number", default: "7", required: false }] }),
+  script(2, "Restart the print spooler", "Printing", "Stops the spooler, clears stuck jobs, and starts it again.",
+    `Stop-Service -Name Spooler -Force\nRemove-Item "$env:windir\\System32\\spool\\PRINTERS\\*" -Force -ErrorAction SilentlyContinue\nStart-Service -Name Spooler\nGet-Service Spooler | Select-Object Status, Name\n`),
+  script(3, "Flush DNS and renew the address", "Network", "Clears the DNS cache and renews DHCP leases on every adapter.",
+    `ipconfig /flushdns\nipconfig /release | Out-Null\nipconfig /renew | Out-Null\nGet-NetIPConfiguration | Select-Object InterfaceAlias, IPv4Address, DNSServer\n`),
+  script(4, "Check disk health", "Hardware", "Reports SMART status and free space for every fixed disk.",
+    `Get-PhysicalDisk | Select-Object FriendlyName, HealthStatus, OperationalStatus, @{n='SizeGB';e={[math]::Round($_.Size/1GB)}}\nGet-Volume | Where-Object DriveType -eq 'Fixed' |\n  Select-Object DriveLetter, FileSystemLabel, @{n='FreeGB';e={[math]::Round($_.SizeRemaining/1GB,1)}}\n`),
+  script(5, "List local administrators", "Security", "Lists members of the local Administrators group, for access reviews.",
+    `Get-LocalGroupMember -Group Administrators | Select-Object Name, ObjectClass, PrincipalSource\n`),
+  script(6, "Reset Windows Update components", "Patching", "Stops the update services, renames the download cache, and starts them again.",
+    `$services = 'wuauserv','bits','cryptsvc'\nStop-Service $services -Force\nRename-Item "$env:windir\\SoftwareDistribution" "SoftwareDistribution.old-$(Get-Date -f yyyyMMdd)" -ErrorAction SilentlyContinue\nStart-Service $services\n"Windows Update components reset."\n`,
+    { timeout_seconds: 900 }),
+  script(7, "Map the shared drives", "Users", "Maps the office file shares for the signed-in user.",
+    `New-PSDrive -Name S -PSProvider FileSystem -Root "\\\\$env:USERDNSDOMAIN\\shared" -Persist -Scope Global\n`,
+    { default_run_as: "user" }),
+];
+
+const tasks = [
+  { id: 1, name: "Weekly temp cleanup", script_id: 1, targets: { all: true }, schedule: { type: "weekly", days: [0], time: "03:00" }, run_as: "system", variables: { DAYS: "14" }, enabled: true, last_run_at: daysAgo(4) },
+  { id: 2, name: "Monthly disk health check", script_id: 4, targets: { client_ids: [1, 3] }, schedule: { type: "monthly", day_of_month: 1, time: "06:00" }, run_as: "system", variables: null, enabled: true, last_run_at: daysAgo(10) },
+  { id: 3, name: "Quarterly administrator review", script_id: 5, targets: { client_ids: [2] }, schedule: { type: "monthly", day_of_month: 15, time: "07:30" }, run_as: "system", variables: null, enabled: false, last_run_at: daysAgo(57) },
+].map((t) => ({ ...t, script_name: scripts.find((s) => s.id === t.script_id)?.name ?? null }));
+
+// ---------------------------------------------------------------- reports
+
+const reportCatalog = [
+  { key: "devices", title: "Device health", description: "Devices, health, patch compliance, and open alerts.", category: "Devices", groups: [{ value: "client", label: "Client" }, { value: "os", label: "Operating system" }, { value: "role", label: "Role" }], dated: false, needs_client: false },
+  { key: "tickets", title: "Service desk", description: "Tickets opened and resolved, and how many are still open.", category: "Service desk", groups: [{ value: "client", label: "Client" }, { value: "priority", label: "Priority" }], dated: true, needs_client: false },
+];
+
+function devicesReport(ctx: Ctx) {
+  const group = ctx.query.get("group") || "client";
+  const cid = ctx.query.get("client_id");
+  const keyOf = (d: (typeof devices)[number]) => (group === "os" ? d.os_name ?? "Unknown" : group === "role" ? (d.role === "server" ? "Server" : "Workstation") : d.client_name);
+  const groups = new Map<string, typeof devices>();
+  for (const d of devices.filter((x) => !cid || String(x.client_id) === cid)) groups.set(keyOf(d), [...(groups.get(keyOf(d)) ?? []), d]);
+  const rows = [...groups.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([name, ds]) => ({
+    name, devices: ds.length, online: ds.filter((d) => d.online).length, offline_7d: 0, unhealthy: ds.filter((d) => d.health === "unhealthy").length,
+    attention: ds.filter((d) => d.health === "attention").length,
+    compliance: Math.round((100 * ds.filter((d) => !d.patch_summary.failed).length) / ds.length),
+    patches_failed: ds.reduce((n, d) => n + d.patch_summary.failed, 0), reboot_pending: ds.filter((d) => d.reboot_pending).length, open_alerts: ds.reduce((n, d) => n + d.open_alerts, 0),
+  }));
+  const sum = (k: keyof (typeof rows)[number]) => rows.reduce((n, r) => n + Number(r[k]), 0);
+  const total = sum("devices");
+  return {
+    key: "devices", title: "Device health", group,
+    columns: [
+      { key: "name", label: group === "os" ? "Operating system" : group === "role" ? "Role" : "Client", kind: "text" }, { key: "devices", label: "Devices", kind: "number" },
+      { key: "online", label: "Online", kind: "number" }, { key: "unhealthy", label: "Unhealthy", kind: "number" }, { key: "attention", label: "Needs attention", kind: "number" },
+      { key: "compliance", label: "Patch compliance", kind: "percent" }, { key: "patches_failed", label: "Patches failed", kind: "number" },
+      { key: "reboot_pending", label: "Restart pending", kind: "number" }, { key: "open_alerts", label: "Open alerts", kind: "number" },
+    ],
+    rows,
+    totals: { name: "Total", devices: total, online: sum("online"), unhealthy: sum("unhealthy"), attention: sum("attention"), compliance: total ? Math.round(rows.reduce((n, r) => n + r.compliance * r.devices, 0) / total) : 0, patches_failed: sum("patches_failed"), reboot_pending: sum("reboot_pending"), open_alerts: sum("open_alerts") },
+    notes: [],
+  };
+}
+
+function ticketsReport(ctx: Ctx) {
+  const group = ctx.query.get("group") || "client";
+  const cid = ctx.query.get("client_id");
+  const keyOf = (t: (typeof tickets)[number]) => (group === "priority" ? t.priority : t.client_name);
+  const groups = new Map<string, typeof tickets>();
+  for (const t of tickets.filter((x) => !cid || String(x.client_id) === cid)) groups.set(keyOf(t), [...(groups.get(keyOf(t)) ?? []), t]);
+  const rows = [...groups.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([name, ts]) => ({
+    name, opened: ts.length, resolved: ts.filter((t) => ["resolved", "closed"].includes(t.status)).length, open: ts.filter((t) => !["resolved", "closed"].includes(t.status)).length,
+  }));
+  const sum = (k: "opened" | "resolved" | "open") => rows.reduce((n, r) => n + r[k], 0);
+  return {
+    key: "tickets", title: "Service desk", group, from: ctx.query.get("from") ?? undefined, to: ctx.query.get("to") ?? undefined,
+    columns: [{ key: "name", label: group === "priority" ? "Priority" : "Client", kind: "text" }, { key: "opened", label: "Opened", kind: "number" }, { key: "resolved", label: "Resolved", kind: "number" }, { key: "open", label: "Open now", kind: "number" }],
+    rows, totals: { name: "Total", opened: sum("opened"), resolved: sum("resolved"), open: sum("open") }, notes: [],
+  };
+}
+
+export function register() {
+  get("/rmm/scripts", (c) => {
+    const lang = c.query.get("language");
+    return list(scripts.filter((s) => (!lang || s.language === lang) && (c.query.get("archived") === "1") === !!s.archived_at), c, { search: ["name", "description", "category"], filters: ["category"], defaultSort: "name" });
+  });
+  get("/rmm/scripts/:id", (c) => find(scripts, c.params.id!, "script"));
+  get("/rmm/scripts/:id/versions", () => ({ items: [], total: 0 }));
+  on("POST", "/rmm/devices/:id/run", () => { throw unavailable("Running scripts"); });
+  on("POST", "/rmm/devices/bulk", () => { throw unavailable("Running actions on devices"); });
+
+  get("/rmm/tasks", (c) => list(tasks, c, { defaultSort: "name" }));
+  get("/rmm/tasks/:id", (c) => find(tasks, c.params.id!, "task"));
+
+  get("/reports", () => ({ items: reportCatalog, total: reportCatalog.length }));
+  get("/reports/devices", devicesReport);
+  get("/reports/tickets", ticketsReport);
+
+  get("/settings/company", () => ({ name: COMPANY, phone: "(720) 555-0100", email: "help@brightline-it.example", website: "https://brightline-it.example", address: "1450 Wynkoop St, Suite 200, Denver, CO 80202" }));
+  get("/settings/:key", () => ({}));
+}

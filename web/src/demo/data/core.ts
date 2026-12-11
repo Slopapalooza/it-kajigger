@@ -1,0 +1,181 @@
+// Core: sign-in, the signed-in technician, users and roles, clients, the dashboards, and search.
+
+import { COMPANY, clients, devices, me, users } from "./base";
+import { activities, alerts, jobs, patches, threats } from "./rmm";
+import { certificates, contacts, credentials, documents, domains, software, tickets } from "./psa";
+import { DemoError, daysAgo, find, get, list, newId, notSaved, on, type Ctx } from "../server";
+
+let signedIn = true;
+
+const OPEN_TICKET = (t: { status: string }) => !["resolved", "closed"].includes(t.status);
+const OPEN_ALERT = (a: { status: string }) => a.status !== "resolved";
+
+function forClients(ids: number[] | null) {
+  const inScope = (r: { client_id?: number | null }) => !ids || (r.client_id != null && ids.includes(r.client_id));
+  const dev = devices.filter(inScope);
+  const devIds = new Set(dev.map((d) => d.id));
+  const onDev = (r: { device_id: number }) => devIds.has(r.device_id);
+  return { inScope, dev, onDev };
+}
+
+function counts(clientId: number | null) {
+  const { inScope, dev, onDev } = forClients(clientId ? [clientId] : null);
+  const open = tickets.filter((t) => inScope(t) && OPEN_TICKET(t));
+  const health = (h: string) => dev.filter((d) => d.health === h).length;
+  const now = Date.now();
+  return {
+    clients: clients.length,
+    contacts: contacts.filter(inScope).length,
+    credentials: credentials.filter(inScope).length,
+    documents: documents.filter(inScope).length,
+    domains: domains.filter(inScope).length,
+    certificates: certificates.filter(inScope).length,
+    software: software.filter(inScope).length,
+    devices: dev.length,
+    devices_online: dev.filter((d) => d.online).length,
+    devices_pending: 0,
+    devices_unhealthy: health("unhealthy"),
+    devices_attention: health("attention"),
+    devices_unknown: health("unknown"),
+    devices_reboot_pending: dev.filter((d) => d.reboot_pending).length,
+    devices_isolated: 0,
+    servers_offline: dev.filter((d) => d.role === "server" && !d.online).length,
+    health_healthy: health("healthy"),
+    health_attention: health("attention"),
+    health_unhealthy: health("unhealthy"),
+    health_unknown: health("unknown"),
+    reboot_pending: dev.filter((d) => d.reboot_pending).length,
+    isolated: 0,
+    in_maintenance: 0,
+    open_alerts: alerts.filter((a) => inScope(a) && OPEN_ALERT(a)).length,
+    active_threats: threats.filter((t) => onDev(t) && t.status === "active").length,
+    os_patches_pending: patches.filter((p) => onDev(p) && p.kind === "os" && ["pending", "approved"].includes(p.status)).length,
+    software_patches_pending: patches.filter((p) => onDev(p) && p.kind === "software" && ["pending", "approved"].includes(p.status)).length,
+    patches_pending: patches.filter((p) => onDev(p) && ["pending", "approved"].includes(p.status)).length,
+    patches_failed: patches.filter((p) => onDev(p) && p.status === "failed").length,
+    jobs_running: jobs.filter((j) => onDev(j) && ["queued", "sent", "running"].includes(j.status)).length,
+    open_tickets: open.length,
+    new_tickets: open.filter((t) => t.status === "new").length,
+    unassigned_tickets: open.filter((t) => t.assigned_to == null).length,
+    overdue_tickets: open.filter((t) => t.due_at && Date.parse(t.due_at) < now).length,
+    expiring: expiring(clientId).length,
+  };
+}
+
+function expiring(clientId: number | null) {
+  const soon = Date.now() + 45 * 86400_000;
+  const rows = [
+    ...domains.map((d) => ({ kind: "domain", id: d.id, name: d.name, expires_at: d.expires_at, client_id: d.client_id })),
+    ...certificates.map((c) => ({ kind: "certificate", id: c.id, name: c.name, expires_at: c.expires_at, client_id: c.client_id })),
+    ...software.filter((s) => s.expires_at).map((s) => ({ kind: "software", id: s.id, name: s.name, expires_at: s.expires_at, client_id: s.client_id })),
+  ];
+  return rows.filter((r) => r.expires_at && Date.parse(r.expires_at) < soon && (!clientId || r.client_id === clientId))
+    .sort((a, b) => a.expires_at!.localeCompare(b.expires_at!));
+}
+
+const alertRow = (a: (typeof alerts)[number]) => {
+  const d = devices.find((x) => x.id === a.device_id);
+  return { id: a.id, title: a.title, severity: a.severity, status: a.status, triggered_at: a.triggered_at, device_id: a.device_id ?? null, device_name: d?.hostname ?? null, client_id: a.client_id ?? null, client_name: clients.find((c) => c.id === a.client_id)?.name ?? null };
+};
+
+/** Client rows with the counts the server adds to them. */
+const clientRows = () => clients.map((c) => ({
+  ...c,
+  contact_count: contacts.filter((x) => x.client_id === c.id).length,
+  open_tickets: tickets.filter((t) => t.client_id === c.id && OPEN_TICKET(t)).length,
+  open_alerts: alerts.filter((a) => a.client_id === c.id && OPEN_ALERT(a)).length,
+}));
+
+function search(ctx: Ctx) {
+  const q = (ctx.query.get("q") ?? "").trim().toLowerCase();
+  if (q.length < 2) return { results: [] };
+  const hit = (s: string | null | undefined) => (s ?? "").toLowerCase().includes(q);
+  const results = [
+    ...clients.filter((c) => hit(c.name)).map((c) => ({ type: "client", id: c.id, title: c.name, subtitle: c.type, client_id: c.id })),
+    ...devices.filter((d) => hit(d.hostname) || hit(d.last_user)).map((d) => ({ type: "device", id: d.id, title: d.hostname, subtitle: d.client_name, client_id: d.client_id })),
+    ...tickets.filter((t) => hit(t.subject) || hit(String(t.number))).map((t) => ({ type: "ticket", id: t.id, title: `#${t.number} ${t.subject}`, subtitle: t.client_name ?? null, client_id: t.client_id })),
+    ...contacts.filter((c) => hit(c.name) || hit(c.email)).map((c) => ({ type: "contact", id: c.id, title: c.name, subtitle: c.title ?? null, client_id: c.client_id })),
+    ...documents.filter((d) => hit(d.name)).map((d) => ({ type: "document", id: d.id, title: d.name, subtitle: null, client_id: d.client_id ?? null })),
+  ];
+  return { results: results.slice(0, 25) };
+}
+
+const roles = [
+  { id: 1, name: "Administrator", description: "Everything, including administration.", permissions: ["admin"], builtin: "admin", level: "admin", users: 1 },
+  { id: 2, name: "Technician", description: "Everything except administration and deleting tickets.", permissions: [], builtin: "technician", level: "technician", users: 3 },
+  { id: 3, name: "Read-only", description: "Sees everything, changes nothing.", permissions: [], builtin: "readonly", level: "readonly", users: 0 },
+];
+
+export function register() {
+  get("/auth/status", () => ({
+    needs_setup: false, user: signedIn ? me : null, company_name: COMPANY, logo_url: "", mode: "msp", version: "demo",
+    sso: { enabled: false, label: "", password_login: "all" }, maintenance: null,
+  }));
+  // Any email and password sign in again as the demo administrator.
+  on("POST", "/auth/login", () => {
+    signedIn = true;
+    return { ok: true };
+  });
+  on("POST", "/auth/logout", () => {
+    signedIn = false;
+    return { ok: true };
+  });
+  on("PATCH", "/me", (c) => {
+    if (c.body?.name) me.name = String(c.body.name);
+    if (c.body?.preferences) me.preferences = { ...me.preferences, ...c.body.preferences };
+    return me;
+  });
+  on("POST", "/me/password", () => { throw notSaved(); });
+  on("POST", "/me/totp/:step", () => { throw notSaved(); });
+  get("/system/https/problem", () => ({ problem: null }));
+  get("/system/update", () => ({
+    version: "demo", commit: "demo", release_build: true, key_configured: true,
+    config: { enabled: true, channel: "stable", repo: "Slopapalooza/it-kajigger", keep_backups: 3 }, has_token: false, checked_at: daysAgo(0), check_error: "",
+    available: false, can_update: false, blocked_reason: "Updates are not available in the demo.",
+    updater: { ok: false, problem: "The demo has no updater." }, run: null, maintenance: null,
+  }));
+
+  get("/users", (c) => list(users, c, { search: ["name", "email"], defaultSort: "name" }));
+  get("/users/:id", (c) => find(users, c.params.id!, "user"));
+  get("/roles", () => ({ items: roles, total: roles.length, permissions: [] }));
+
+  get("/clients", (c) => list(clientRows(), c, { search: ["name", "abbreviation", "city"], defaultSort: "name" }));
+  on("POST", "/clients", (c) => {
+    const name = String(c.body?.name ?? "").trim();
+    if (!name) throw new DemoError(400, "Validation failed", "validation");
+    const row = { ...clients[0]!, ...c.body, id: newId(), name, abbreviation: c.body?.abbreviation ?? null, device_count: 0, devices_online: 0, contact_count: 0, open_tickets: 0, open_alerts: 0, netbox_tenant_id: null, netbox_tenant_slug: null, netbox_tenant_name: null, created_at: new Date().toISOString() };
+    clients.push(row);
+    return row;
+  });
+  get("/clients/:id", (c) => find(clientRows(), c.params.id!, "client"));
+  on("PATCH", "/clients/:id", (c) => Object.assign(find(clients, c.params.id!, "client"), c.body));
+  get("/clients/:id/overview", (c) => {
+    const id = Number(c.params.id);
+    find(clients, id, "client");
+    return {
+      counts: counts(id),
+      expiring: expiring(id),
+      tickets: tickets.filter((t) => t.client_id === id && OPEN_TICKET(t)).sort((a, b) => b.updated_at.localeCompare(a.updated_at)).slice(0, 8)
+        .map((t) => ({ id: t.id, number: t.number, subject: t.subject, status: t.status, priority: t.priority, updated_at: t.updated_at, assigned_name: users.find((u) => u.id === t.assigned_to)?.name ?? null })),
+      activity: activities.filter((a) => a.client_id === id).slice(0, 15),
+    };
+  });
+  get("/dashboard", () => ({
+    counts: counts(null),
+    clients: clientRows().map((c) => {
+      const dev = devices.filter((d) => d.client_id === c.id);
+      return {
+        id: c.id, name: c.name, devices: dev.length, unhealthy: dev.filter((d) => d.health === "unhealthy").length, attention: dev.filter((d) => d.health === "attention").length,
+        unknown: dev.filter((d) => d.health === "unknown").length, open_alerts: c.open_alerts, open_tickets: c.open_tickets,
+      };
+    }),
+    alerts: alerts.filter(OPEN_ALERT).sort((a, b) => b.triggered_at.localeCompare(a.triggered_at)).slice(0, 10).map(alertRow),
+    activity: activities.slice(0, 20),
+  }));
+  get("/search", search);
+  // `kind` matches by prefix, as on the server ("alert" finds "alert.triggered").
+  get("/activities", (c) => {
+    const kind = c.query.get("kind");
+    return list(kind ? activities.filter((a) => a.kind.startsWith(kind)) : activities, c, { search: ["message", "device_name"], filters: ["device_id", "severity"] });
+  });
+}

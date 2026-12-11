@@ -1,7 +1,7 @@
-// Banners across the top of every page: maintenance mode (everyone), and for administrators a new server release and
-// a problem with the HTTPS certificate.
+// Banners across the top of every page: the demo notice (demo build only), maintenance mode (everyone), and for
+// administrators a new server release and a problem with the HTTPS certificate.
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { CloudDownload, Lock, Wrench, X } from "lucide-react";
+import { CloudDownload, FlaskConical, Lock, Wrench, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Link, useLocation } from "react-router";
 import { fmtDateTime, httpUrl } from "@/lib/format";
@@ -14,10 +14,25 @@ export default function SystemBanners() {
   const isAdmin = useIsAdmin();
   return (
     <>
+      {import.meta.env.MODE === "demo" && <DemoBanner />}
       <MaintenanceBanner />
       {isAdmin && <HttpsBanner />}
       {isAdmin && <UpdateBanner />}
     </>
+  );
+}
+
+/** The demo build (docs/demo.md): says what this is, so nobody mistakes the sample data for a real company's. */
+function DemoBanner() {
+  return (
+    <div role="note" className="flex shrink-0 items-center gap-2 border-b border-brand-200 bg-brand-50 px-4 py-1.5 text-[13px] text-brand-900 print:hidden">
+      <FlaskConical className="size-4 shrink-0" />
+      <span className="min-w-0 flex-1">
+        <strong className="font-semibold">Demo:</strong> every company, person, and device here is fictional. It runs in your browser with no server, so
+        changes last until you reload, and remote control, scripts, payments, and email are not available.
+      </span>
+      <a href="https://github.com/Slopapalooza/it-kajigger" target="_blank" rel="noreferrer" className="shrink-0 font-semibold underline-offset-2 hover:underline">Get IT-Kajigger</a>
+    </div>
   );
 }
 

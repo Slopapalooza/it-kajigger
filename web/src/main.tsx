@@ -100,6 +100,9 @@ function scopedRoutes() {
   );
 }
 
+/** The path the app is served under: "/" normally, "/it-kajigger/" for the demo build on GitHub Pages (vite.config.ts). */
+const ROUTER_BASE = import.meta.env.BASE_URL.replace(/\/$/, "") || "/";
+
 // Reuse the root across hot reloads in development (creating a second root on the same node breaks React).
 function renderApp() {
   const container = document.getElementById("root")! as HTMLElement & { __kjRoot?: ReturnType<typeof createRoot> };
@@ -107,7 +110,7 @@ function renderApp() {
     <StrictMode>
       <QueryClientProvider client={queryClient}>
         <FeedbackProvider>
-          <BrowserRouter>
+          <BrowserRouter basename={ROUTER_BASE}>
             <LoadNewBuild />
             <Routes>
               <Route path="/login" element={<Login />} />
@@ -134,7 +137,14 @@ function renderApp() {
 // Development only: canned Admin access answers while the server lacks them. A dynamic import inside the DEV branch,
 // so the production build has no chunk for the mock and none of its sample data (a static import kept its top-level
 // data in the bundle). The app renders after the mock is installed, so the first requests already see it.
-if (import.meta.env.DEV) {
+if (import.meta.env.MODE === "demo") {
+  // The demo build (docs/demo.md): a fake API with fictional data answers every request in the browser. The same
+  // pattern as the dev mock below: a dynamic import behind a build-time constant, so other builds contain none of it.
+  import("./demo/install")
+    .then((m) => m.installDemo())
+    .catch((e: unknown) => console.error("The demo data did not load.", e))
+    .finally(renderApp);
+} else if (import.meta.env.DEV) {
   import("./pages/jit/devMock")
     .then((m) => m.installJitDevMock())
     .catch((e: unknown) => console.error("The Admin access dev mock did not load.", e))

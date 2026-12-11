@@ -16,7 +16,7 @@ function AuthFrame({ title, subtitle, children }: { title: string; subtitle: str
   return (
     <div className="flex min-h-screen">
       <div className="hidden w-[44%] flex-col justify-between bg-ink-900 p-10 text-white lg:flex">
-        <img src="/logo-on-dark.svg" alt="IT-Kajigger" className="h-10 w-auto self-start" />
+        <img src={`${import.meta.env.BASE_URL}logo-on-dark.svg`} alt="IT-Kajigger" className="h-10 w-auto self-start" />
         <div>
           {single ? (
             <>
@@ -45,7 +45,7 @@ function AuthFrame({ title, subtitle, children }: { title: string; subtitle: str
           {brand?.logo_url ? (
             <div className="mb-6"><BrandLogo src={brand.logo_url} alt={brand.company_name ?? ""} className="max-h-14 max-w-[240px]" /></div>
           ) : (
-            <img src="/logo.svg" alt="IT-Kajigger" className="mb-6 h-9 w-auto lg:hidden" />
+            <img src={`${import.meta.env.BASE_URL}logo.svg`} alt="IT-Kajigger" className="mb-6 h-9 w-auto lg:hidden" />
           )}
           <h1 className="text-2xl font-semibold text-ink-900">{title}</h1>
           <p className="mt-1 mb-6 text-sm text-ink-500">{subtitle}</p>
@@ -101,6 +101,9 @@ export function Login() {
 
   return (
     <AuthFrame title="Sign in" subtitle={status.data?.company_name ? `Technician access for ${status.data.company_name}` : "Technician access"}>
+      {import.meta.env.MODE === "demo" && (
+        <p className="mb-4 rounded-md bg-brand-50 px-3 py-2 text-[13px] text-brand-900">Demo: any email and password signs you in again.</p>
+      )}
       {status.data?.maintenance && (
         <p className="mb-4 rounded-md bg-amber-50 px-3 py-2 text-[13px] text-amber-900">
           Maintenance mode: {status.data.maintenance.reason}. You can sign in and look around, but nothing can be changed until it ends.

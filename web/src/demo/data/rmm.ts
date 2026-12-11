@@ -1,0 +1,1617 @@
+// RMM fixtures: the device list and every device tab, alerts, patching, antivirus and threats, software inventory,
+// jobs, remote sessions, BitLocker keys, backups, and the activity feed.
+//
+// Everything is derived from the device rows in base.ts and their demo-only `trait` (what is wrong with each device),
+// so the pages agree with each other and with the dashboards in core.ts. To change what a device shows, change its
+// trait in base.ts or the per-device rules below (search for the hostname). Random-looking values come from `hash()`,
+// so they are the same on every visit.
+
+import { clients, devices, users, type DemoDevice } from "./base";
+import { DemoError, day, daysAgo, find, get, hoursAgo, iso, list, minutesAgo, newId, notSaved, on, unavailable, type Ctx } from "../server";
+
+// ---------------------------------------------------------------- helpers
+
+/** A stable 32-bit number from any inputs (FNV-1a with a final mix, so neighboring inputs differ). */
+function hash(...parts: (string | number)[]): number {
+  let h = 2166136261;
+  for (const ch of parts.join("|")) {
+    h ^= ch.charCodeAt(0);
+    h = Math.imul(h, 16777619);
+  }
+  h ^= h >>> 16;
+  h = Math.imul(h, 0x85ebca6b);
+  h ^= h >>> 13;
+  h = Math.imul(h, 0xc2b2ae35);
+  h ^= h >>> 16;
+  return h >>> 0;
+}
+const frac = (...parts: (string | number)[]) => hash(...parts) / 4294967296;
+const hex = (seed: string, n: number) => {
+  let out = "";
+  for (let i = 0; out.length < n; i++) out += hash(seed, i).toString(16).padStart(8, "0");
+  return out.slice(0, n);
+};
+const guid = (seed: string) => {
+  const h = hex(seed, 32);
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-${"89ab"[hash(seed, "v") % 4]}${h.slice(17, 20)}-${h.slice(20, 32)}`;
+};
+const GB = 1024 ** 3;
+const MB = 1024 ** 2;
+const nowIso = () => new Date().toISOString();
+/** A time `seconds` after another ISO time. */
+const after = (ts: string, seconds: number) => new Date(Date.parse(ts) + seconds * 1000).toISOString();
+
+const named = (hostname: string) => {
+  const d = devices.find((x) => x.hostname === hostname);
+  if (!d) throw new Error(`demo fixture: no device ${hostname}`);
+  return d;
+};
+const devById = (id: number | null | undefined) => devices.find((d) => d.id === id);
+/** "WS-102" for "SRA-WS-102". */
+const shortName = (d: DemoDevice) => d.hostname.slice(d.hostname.indexOf("-") + 1);
+const isServer = (d: DemoDevice) => d.role === "server";
+const isLaptop = (d: DemoDevice) => shortName(d).startsWith("LT-");
+const clientCode = (d: DemoDevice) => d.hostname.slice(0, 3);
+const deviceClass = (d: DemoDevice) => (isServer(d) ? "windows_server" : "windows_workstation");
+const deviceRef = (d: DemoDevice) => ({ device_id: d.id, device_name: d.hostname, device_online: d.online, client_id: d.client_id, client_name: d.client_name });
+const ALEX = users[0]!;
+const PRIYA = users[1]!;
+const MARCUS = users[2]!;
+const JORDAN = users[3]!;
+const userById = (id: number | null | undefined) => users.find((u) => u.id === id) ?? null;
+
+/** Pages a pre-filtered, pre-sorted array the way the server does. */
+function paged<T>(rows: T[], ctx: Ctx) {
+  const offset = Number(ctx.query.get("offset") || 0);
+  const limit = Number(ctx.query.get("limit") || 0);
+  return { items: limit ? rows.slice(offset, offset + limit) : rows.slice(offset), total: rows.length };
+}
+const qText = (ctx: Ctx) => (ctx.query.get("q") ?? "").trim().toLowerCase();
+const qNum = (ctx: Ctx, key: string) => (ctx.query.get(key) ? Number(ctx.query.get(key)) : null);
+const qList = (ctx: Ctx, key: string) => (ctx.query.get(key) ? ctx.query.get(key)!.split(",") : null);
+const inClient = (ctx: Ctx, clientId: number | null | undefined) => !ctx.query.get("client_id") || String(clientId) === ctx.query.get("client_id");
+const byNewest = <T extends Record<string, any>>(key: keyof T) => (a: T, b: T) => String(b[key] ?? "").localeCompare(String(a[key] ?? ""));
+
+// The devices the screenshots feature, and the devices with a trait.
+const SRA_DC01 = named("SRA-DC01");
+const SRA_FS01 = named("SRA-FS01"); // lowdisk
+const SRA_APP01 = named("SRA-APP01");
+const SRA_WS101 = named("SRA-WS-101");
+const SRA_WS102 = named("SRA-WS-102"); // reboot
+const SRA_LT201 = named("SRA-LT-201"); // threat
+const SRA_LT202 = named("SRA-LT-202");
+const SRA_WS103 = named("SRA-WS-103"); // patchfail (Windows 10)
+const HVD_APP01 = named("HVD-APP01"); // busy
+const HVD_WS101 = named("HVD-WS-101"); // patchfail
+const HVD_WS102 = named("HVD-WS-102");
+const HVD_LT201 = named("HVD-LT-201");
+const HVD_LT202 = named("HVD-LT-202"); // avoff
+const BWL_DC01 = named("BWL-DC01");
+const BWL_FS01 = named("BWL-FS01");
+const BWL_WS101 = named("BWL-WS-101");
+const BWL_WS102 = named("BWL-WS-102"); // offline
+const BWL_LT201 = named("BWL-LT-201");
+const BWL_LT202 = named("BWL-LT-202"); // reboot
+
+// ---------------------------------------------------------------- policies and folders
+
+/** Public attack surface reduction rule IDs (Microsoft's ASR rules reference). */
+const ASR = {
+  vulnerableDrivers: "56a863a9-875e-4185-98a7-b882c64b5ce5",
+  lsass: "9e6c4e1f-7d60-472f-ba1a-a39ef669e4b2",
+  wmiPersistence: "e6db77e5-3df2-4cf1-b95a-636979351e5b",
+  officeChild: "d4f940ab-401b-4efc-aadc-ad5f3c50688a",
+  emailExecutable: "be9ba2d9-53ea-4cdc-84e5-9b1eeee46550",
+  obfuscatedScripts: "5beb7efe-fd9a-4556-801d-275e5ffc04cc",
+  officeExecutable: "3b576869-a4ec-4529-8536-b80a7769e899",
+  usb: "b2b3f03d-6a65-4f7b-a9c7-1c7ef74a9ba4",
+  webshell: "a8f5898e-1dc8-49a9-9878-85004b8a61e6",
+  ransomware: "c1db55ab-c21a-4637-bb3f-a12568109d35",
+};
+const asrCatalog = [
+  { id: ASR.vulnerableDrivers, name: "Block abuse of exploited vulnerable signed drivers", description: "Stops applications from writing a vulnerable signed driver to disk, a common way to gain kernel access.", category: "System", standard: true, warn_supported: true },
+  { id: ASR.lsass, name: "Block credential stealing from the Windows local security authority subsystem", description: "Blocks untrusted processes from reading credentials out of lsass.exe.", category: "Credentials", standard: true, warn_supported: false, note: "Not needed when LSA protection with Credential Guard is enabled." },
+  { id: ASR.wmiPersistence, name: "Block persistence through WMI event subscription", description: "Prevents malware from using WMI event subscriptions to stay on a device.", category: "System", standard: true, warn_supported: true },
+  { id: ASR.officeChild, name: "Block all Office applications from creating child processes", description: "Stops Word, Excel, PowerPoint, OneNote, and Access from launching other processes.", category: "Office", standard: false, warn_supported: true, note: "Some line-of-business add-ins launch helper processes; try audit mode first." },
+  { id: ASR.emailExecutable, name: "Block executable content from email client and webmail", description: "Blocks executables and scripts opened from Outlook and common webmail sites.", category: "Email", standard: false, warn_supported: true },
+  { id: ASR.obfuscatedScripts, name: "Block execution of potentially obfuscated scripts", description: "Detects and blocks scripts that look deliberately obfuscated.", category: "Scripts", standard: false, warn_supported: true },
+  { id: ASR.officeExecutable, name: "Block Office applications from creating executable content", description: "Stops Office applications from writing executable files to disk.", category: "Office", standard: false, warn_supported: true },
+  { id: ASR.usb, name: "Block untrusted and unsigned processes that run from USB", description: "Blocks unsigned or untrusted executables launched from removable drives.", category: "Devices", standard: false, warn_supported: true },
+  { id: ASR.webshell, name: "Block Webshell creation for Servers", description: "Blocks web shell script creation on servers.", category: "Servers", standard: false, warn_supported: true, note: "Applies to servers (Exchange role on Windows Server 2016 and 2019)." },
+  { id: ASR.ransomware, name: "Use advanced protection against ransomware", description: "Uses cloud heuristics to block files that resemble ransomware. Requires cloud-delivered protection.", category: "Ransomware", standard: false, warn_supported: true },
+];
+
+type Config = Record<string, any>;
+type PolicyDef = { id: number; name: string; description: string; device_class: string; parent_id: number | null; enabled: boolean; version: number; updated_at: string; config: Config };
+
+const cond = (id: string, name: string, type: string, params: Config, severity: string, extra: Config = {}) =>
+  ({ id, name, type, params, severity, auto_reset: true, notify: true, create_ticket: false, run_script_id: 0, disabled: false, ...extra });
+
+const policyDefs: PolicyDef[] = [
+  {
+    id: 1, name: "Brightline baseline", description: "Monitoring, Microsoft Defender, remote access, and the agent for every device.", device_class: "all", parent_id: null,
+    enabled: true, version: 14, updated_at: daysAgo(9),
+    config: {
+      conditions: [
+        cond("cpu-high", "CPU above 85%", "cpu", { threshold: 85, duration_minutes: 15 }, "moderate"),
+        cond("memory-high", "Memory above 90%", "memory", { threshold: 90, duration_minutes: 15 }, "moderate"),
+        cond("disk-low", "Low disk space", "disk_free", { percent: 10 }, "major", { create_ticket: true }),
+        cond("av-health", "Antivirus protection is off", "av_health", { max_signature_age_days: 3 }, "major", { create_ticket: true }),
+      ],
+      antivirus: {
+        manage: true, realtime_protection: true, behavior_monitoring: true, cloud_protection: "advanced", sample_submission: "safe", pua_protection: "enabled",
+        network_protection: "enabled", controlled_folder_access: "audit", scan_archives: true, scan_removable_drives: true, scan_network_files: false, scan_email: false,
+        quick_scan: { enabled: true, time: "12:00" }, full_scan: { enabled: true, day: "sunday", time: "02:00" }, signature_update_hours: 4, cpu_load_percent: 50,
+        exclusions: { paths: [], extensions: [], processes: [] }, threat_actions: { low: "quarantine", moderate: "quarantine", high: "quarantine", severe: "remove" },
+        asr_allow_own_programs: true, defender_alerts: true, on_threat: { severity: "critical", create_ticket: true },
+        asr_rules: {
+          [ASR.vulnerableDrivers]: "block", [ASR.lsass]: "block", [ASR.wmiPersistence]: "block", [ASR.officeChild]: "audit", [ASR.emailExecutable]: "block",
+          [ASR.obfuscatedScripts]: "block", [ASR.officeExecutable]: "block", [ASR.usb]: "block", [ASR.ransomware]: "block",
+        },
+      },
+      agent: { heartbeat_seconds: 60, inventory_minutes: 60, threat_poll_seconds: 60, escrow_recovery_keys: true },
+      tray: { enabled: true, help_request: true, company_name: "Brightline IT", support_phone: "(720) 555-0100", support_email: "help@brightline-it.example" },
+      lockdown: { allow: [] },
+      remote: { enabled: true, access: "prompt_if_signed_in" },
+      ghost: { enabled: true, read: ["events", "services", "printers", "processes"], write: ["services", "printers", "processes"], terminal: "system", require_code: false, notice: "tray", hours: 4 },
+      desktop_preview: { enabled: true, interval_minutes: 5, notify_user: true, keep: 6 },
+      agent_update: { auto: true, window: { enabled: true, days: [1, 2, 3, 4, 5], start: "01:00", end: "05:00" } },
+    },
+  },
+  {
+    id: 2, name: "Windows workstations", description: "Patching at lunch twice a week, managed browsers and readers, weekly cleanup.", device_class: "windows_workstation", parent_id: null,
+    enabled: true, version: 22, updated_at: daysAgo(4),
+    config: {
+      conditions: [
+        cond("reboot-pending", "Restart pending", "reboot_pending", { days: 1 }, "minor", { notify: false }),
+        cond("patch-failed", "Patch installation failed", "patch_failed", {}, "minor"),
+      ],
+      patching: {
+        enabled: true, scan_schedule: { type: "daily", time: "11:00" }, install_schedule: { type: "weekly", days: [2, 4], time: "12:30" },
+        approvals: { critical: "approve", important: "manual", moderate: "manual", low: "manual", unspecified: "manual", definitions: "approve", drivers: "reject", feature_packs: "manual" },
+        defer_days: 0, reboot: { mode: "if_required", delay_minutes: 30, message: "Your computer will restart in 30 minutes to finish installing updates." },
+      },
+      third_party: { enabled: true, mode: "managed", schedule: { type: "weekly", days: [3], time: "12:00" }, exclude: [] },
+      software: { packages: [
+        { id: "googlechrome", package: "googlechrome", name: "Google Chrome", action: "install", version: "", disabled: false },
+        { id: "adobereader", package: "adobereader", name: "Adobe Acrobat Reader", action: "install", version: "", disabled: false },
+        { id: "7zip", package: "7zip", name: "7-Zip", action: "install", version: "", disabled: false },
+      ] },
+      scripts: [{ id: "clear-temp", name: "Clear temp files", script_id: 1, schedule: { type: "weekly", days: [5], time: "17:30" }, run_as: "system", variables: { DAYS: "7" }, disabled: false }],
+    },
+  },
+  {
+    id: 3, name: "Windows servers", description: "Sunday night patching, unattended remote access, offline alerts.", device_class: "windows_server", parent_id: null,
+    enabled: true, version: 9, updated_at: daysAgo(21),
+    config: {
+      conditions: [
+        cond("offline", "Server offline", "offline", { minutes: 10 }, "critical", { create_ticket: true }),
+        cond("patch-failed", "Patch installation failed", "patch_failed", {}, "major"),
+        cond("uptime", "Up for more than 45 days", "uptime", { days: 45 }, "minor", { notify: false }),
+      ],
+      patching: {
+        enabled: true, scan_schedule: { type: "daily", time: "06:00" }, install_schedule: { type: "weekly", days: [0], time: "02:00" },
+        approvals: { critical: "approve", important: "approve", moderate: "manual", low: "manual", unspecified: "manual", definitions: "approve", drivers: "reject", feature_packs: "reject" },
+        defer_days: 3, reboot: { mode: "force", delay_minutes: 5, message: "" },
+      },
+      third_party: { enabled: false, mode: "managed", exclude: [] },
+      remote: { access: "unattended" },
+      antivirus: { asr_rules: { [ASR.webshell]: "block" } },
+      desktop_preview: { interval_minutes: 15 },
+      scripts: [{ id: "disk-report", name: "Disk health report", script_id: 4, schedule: { type: "weekly", days: [1], time: "07:00" }, run_as: "system", disabled: false }],
+    },
+  },
+  {
+    id: 4, name: "Clinical workstations", description: "Harborview Dental chairside and imaging PCs: updates after clinic hours, no desktop previews.", device_class: "windows_workstation",
+    parent_id: 2, enabled: true, version: 5, updated_at: daysAgo(33),
+    config: {
+      patching: { install_schedule: { type: "daily", time: "19:30" } },
+      third_party: { schedule: { type: "weekly", days: [6], time: "08:00" } },
+      remote: { access: "prompt" },
+      desktop_preview: { enabled: false },
+    },
+  },
+];
+
+/** Objects merge key by key; lists of items with an `id` merge by id; anything else is replaced (as the server merges policies). */
+function merge(a: any, b: any): any {
+  if (b === undefined) return a;
+  if (Array.isArray(a) && Array.isArray(b) && b.every((x) => x && typeof x === "object" && "id" in x)) {
+    const out = [...a];
+    for (const item of b) {
+      const i = out.findIndex((x) => x?.id === item.id);
+      if (i >= 0) out[i] = merge(out[i], item);
+      else out.push(item);
+    }
+    return out;
+  }
+  if (a && b && typeof a === "object" && typeof b === "object" && !Array.isArray(a) && !Array.isArray(b)) {
+    const out: Config = { ...a };
+    for (const [k, v] of Object.entries(b)) out[k] = k in out ? merge(out[k], v) : v;
+    return out;
+  }
+  return b;
+}
+const policyDef = (id: number) => policyDefs.find((p) => p.id === id)!;
+/** A policy merged with its ancestors. */
+const policyChainConfig = (p: PolicyDef): Config => (p.parent_id ? merge(policyChainConfig(policyDef(p.parent_id)), p.config) : p.config);
+/** Setting paths a config sets, the way `sources` names them ("patching.install_schedule", "conditions[cpu-high]"). */
+function settingPaths(cfg: Config): string[] {
+  const out: string[] = [];
+  for (const [k, v] of Object.entries(cfg)) {
+    if (Array.isArray(v)) v.forEach((x) => out.push(x && typeof x === "object" && "id" in x ? `${k}[${x.id}]` : k));
+    else if (v && typeof v === "object") for (const sub of Object.keys(v)) out.push(`${k}.${sub}`);
+    else out.push(k);
+  }
+  return out;
+}
+
+type FolderRow = {
+  id: number; client_id: number | null; client_name: string | null; parent_id: number | null; kind: "global" | "client" | "folder"; name: string; position: number;
+  replace_inherited: boolean; auto_classes: string[]; policyIds: number[];
+};
+const subfolderNames: Record<number, [string, string, string]> = { 1: ["Servers", "Workstations", "Laptops"], 2: ["Servers", "Clinical", "Front office"], 3: ["Servers", "Warehouse", "Office"] };
+const folderRows: FolderRow[] = [
+  { id: 1, client_id: null, client_name: null, parent_id: null, kind: "global", name: "All clients", position: 0, replace_inherited: false, auto_classes: [], policyIds: [1, 2, 3] },
+  ...clients.flatMap((c, i): FolderRow[] => {
+    const root = 2 + i * 4;
+    const [servers, desks, laptops] = subfolderNames[c.id]!;
+    const sub = (id: number, name: string, position: number, auto: string[], policyIds: number[] = []): FolderRow => ({
+      id, client_id: c.id, client_name: c.name, parent_id: root, kind: "folder", name, position, replace_inherited: false, auto_classes: auto, policyIds,
+    });
+    return [
+      { id: root, client_id: c.id, client_name: c.name, parent_id: null, kind: "client", name: c.name, position: 0, replace_inherited: false, auto_classes: [], policyIds: [] },
+      sub(root + 1, servers, 0, ["windows_server"]),
+      sub(root + 2, desks, 1, ["windows_workstation"], c.id === 2 ? [4] : []),
+      sub(root + 3, laptops, 2, []),
+    ];
+  }),
+];
+const folderById = (id: number | null | undefined) => folderRows.find((f) => f.id === id);
+const clientRoot = (clientId: number) => folderRows.find((f) => f.kind === "client" && f.client_id === clientId)!;
+/** Servers in Servers, desktops in the second folder, laptops in the third. */
+for (const d of devices) {
+  const root = clientRoot(d.client_id).id;
+  d.folder_id = isServer(d) ? root + 1 : isLaptop(d) ? root + 3 : root + 2;
+}
+/** A folder and the folders above it, deepest first, then the global level. */
+function folderChain(id: number | null): FolderRow[] {
+  const out: FolderRow[] = [];
+  for (let f = folderById(id); f; f = folderById(f.parent_id)) out.push(f);
+  out.push(folderRows[0]!);
+  return out;
+}
+const folderPath = (d: DemoDevice) => folderChain(d.folder_id).filter((f) => f.kind !== "global").reverse().map((f) => f.name).join(" › ");
+function subtree(id: number): Set<number> {
+  const out = new Set<number>([id]);
+  for (const f of folderRows) if (f.parent_id === id) for (const x of subtree(f.id)) out.add(x);
+  return out;
+}
+
+type Layer = { kind: "global" | "client" | "folder" | "overrides"; folder_id?: number; folder_name?: string; policy_id?: number; policy_name?: string; position: number; applied: boolean; reason?: string };
+
+/** Per-device policy overrides (PATCH policy_overrides). HVD-WS-101 runs an imaging add-in that the Office child-process rule would block. */
+const overrides: Record<number, Config> = {
+  [HVD_WS101.id]: { antivirus: { asr_rules: { [ASR.officeChild]: "off" } } },
+};
+
+/** GET /rmm/devices/{id}/policy: the policies on the device's folder path, strongest first, and the merged config. */
+function devicePolicy(d: DemoDevice) {
+  const layers: Layer[] = [];
+  for (const f of folderChain(d.folder_id)) {
+    // Within a level, the later policy is the stronger one.
+    [...f.policyIds].reverse().forEach((pid) => {
+      const p = policyDef(pid);
+      const applied = p.enabled && (p.device_class === "all" || p.device_class === deviceClass(d));
+      layers.push({
+        kind: f.kind, folder_id: f.id, folder_name: f.kind === "global" ? "All clients" : f.name, policy_id: p.id, policy_name: p.name,
+        position: f.policyIds.indexOf(pid), applied, ...(applied ? {} : { reason: p.enabled ? "other_class" : "disabled" }),
+      });
+    });
+  }
+  const own = overrides[d.id] ?? null;
+  if (own) layers.unshift({ kind: "overrides", position: 0, applied: true });
+  const sources: Record<string, number> = {};
+  let policyConfig: Config = {};
+  // Weakest first, so stronger layers overwrite.
+  for (let i = layers.length - 1; i >= 0; i--) {
+    const l = layers[i]!;
+    if (!l.applied || l.kind === "overrides") continue;
+    const p = policyDef(l.policy_id!);
+    policyConfig = merge(policyConfig, policyChainConfig(p));
+    for (const path of settingPaths(policyChainConfig(p))) sources[path] = i;
+  }
+  if (own) for (const path of settingPaths(own)) sources[path] = 0;
+  const config = own ? merge(policyConfig, own) : policyConfig;
+  const strongest = layers.find((l) => l.applied && l.kind !== "overrides");
+  return {
+    policy_id: strongest?.policy_id ?? null, policy_name: strongest?.policy_name ?? "", layers, sources, config, policy_config: policyConfig, overrides: own,
+    antivirus_turns_off: {} as Record<string, string>,
+    resolved: { ghost: config.ghost, desktop_preview: { enabled: true, interval_minutes: 5, notify_user: true, keep: 6, ...config.desktop_preview } },
+  };
+}
+const appliedPolicies = (d: DemoDevice) => devicePolicy(d).layers.filter((l) => l.applied && l.kind !== "overrides");
+
+/** Policy rows (`GET /rmm/policies`). Exported so the automation fixtures can reuse them. */
+export const policies = () => policyDefs.map((p) => ({
+  id: p.id, name: p.name, description: p.description, device_class: p.device_class, parent_id: p.parent_id,
+  parent_name: p.parent_id ? policyDef(p.parent_id).name : null, enabled: p.enabled, version: p.version, updated_at: p.updated_at,
+  devices: devices.filter((d) => appliedPolicies(d).some((l) => l.policy_id === p.id)).length,
+  assignments: folderRows.filter((f) => f.kind !== "global" && f.policyIds.includes(p.id)).length,
+  global: folderRows[0]!.policyIds.includes(p.id), children: policyDefs.filter((c) => c.parent_id === p.id).length,
+}));
+/** GET /rmm/policies/{id}: the policy, what it sets, what it inherits, and the folder levels that list it. */
+function policyDetail(id: string) {
+  const p = policyDefs.find((x) => String(x.id) === id);
+  if (!p) throw new DemoError(404, "policy not found", "not_found");
+  const parent = p.parent_id ? policyDef(p.parent_id) : null;
+  const parentEffective = parent ? policyChainConfig(parent) : undefined;
+  const levels = folderRows.filter((f) => f.policyIds.includes(p.id));
+  return {
+    ...policies().find((x) => x.id === p.id)!, config: p.config, effective: policyChainConfig(p), parent_effective: parentEffective,
+    inherited_sections: parentEffective ? Object.keys(parentEffective).filter((k) => !(k in p.config)) : [],
+    assignments: levels.map((f) => ({
+      folder_id: f.id, kind: f.kind, client_id: f.client_id, folder_name: f.kind === "folder" ? `${f.client_name} › ${f.name}` : f.name,
+      position: f.policyIds.indexOf(p.id), level_policies: f.policyIds.length,
+    })),
+  };
+}
+
+const folderList = (clientId: number | null) => folderRows
+  .filter((f) => f.kind === "global" || !clientId || f.client_id === clientId)
+  .map(({ policyIds, ...f }) => ({
+    ...f,
+    policies: policyIds.map((id) => {
+      const p = policyDef(id);
+      return { id: p.id, name: p.name, device_class: p.device_class, enabled: p.enabled };
+    }),
+    devices: devices.filter((d) => d.folder_id === f.id).length,
+  }));
+
+// Saved device searches (Devices > Save as group).
+type GroupSeed = { id: number; name: string; description: string | null; filters: Record<string, string>; shared: boolean; created_by: number };
+const groupSeeds: GroupSeed[] = [
+  { id: 1, name: "Needs a restart", description: "Restart pending after updates.", filters: { reboot_pending: "true" }, shared: true, created_by: PRIYA.id },
+  { id: 2, name: "Servers with issues", description: null, filters: { role: "server", health: "attention,unhealthy" }, shared: true, created_by: MARCUS.id },
+  { id: 3, name: "Failed patches", description: "Anything a patch run could not finish.", filters: { patches_failed: "true" }, shared: true, created_by: ALEX.id },
+  { id: 4, name: "Windows 10 stragglers", description: "Replace before support runs out.", filters: { os: "Windows 10" }, shared: false, created_by: ALEX.id },
+];
+const groups = groupSeeds.map((g, i) => ({ ...g, created_by_name: userById(g.created_by)?.name ?? null, created_at: daysAgo(80 - i * 15), updated_at: daysAgo(20 - i * 4) }));
+
+// ---------------------------------------------------------------- software
+
+type SoftwareDef = { name: string; publisher: string; version: string; source: "registry" | "choco" | "appx"; package_id: string | null; size_mb: number };
+const sw = (name: string, publisher: string, version: string, size_mb: number, source: SoftwareDef["source"] = "registry", package_id: string | null = null): SoftwareDef =>
+  ({ name, publisher, version, source, package_id, size_mb });
+
+/** Chocolatey packages with a newer version out. `key` matches the catalog below. */
+const softwareUpdates = [
+  { key: "chrome", id: "googlechrome", title: "Google Chrome", old: "143.0.7499.41", new: "143.0.7499.110", severity: "important", category: "Web browsers", released: 2 },
+  { key: "acrobat", id: "adobereader", title: "Adobe Acrobat Reader", old: "25.001.20937", new: "25.001.20982", severity: "important", category: "Documents", released: 6 },
+  { key: "firefox", id: "firefox", title: "Mozilla Firefox", old: "145.0.1", new: "146.0", severity: "important", category: "Web browsers", released: 3 },
+  { key: "zoom", id: "zoom", title: "Zoom Workplace", old: "6.6.11", new: "6.7.0", severity: "low", category: "Communication", released: 5 },
+  { key: "sevenzip", id: "7zip", title: "7-Zip", old: "25.00", new: "25.01", severity: "moderate", category: "Utilities", released: 9 },
+  { key: "vlc", id: "vlc", title: "VLC media player", old: "3.0.21", new: "3.0.22", severity: "moderate", category: "Media", released: 12 },
+  { key: "npp", id: "notepadplusplus", title: "Notepad++", old: "8.8.7", new: "8.8.8", severity: "low", category: "Developer tools", released: 4 },
+];
+
+const catalog: Record<string, SoftwareDef> = {
+  edge: sw("Microsoft Edge", "Microsoft Corporation", "143.0.3650.66", 612),
+  webview: sw("Microsoft Edge WebView2 Runtime", "Microsoft Corporation", "143.0.3650.66", 598),
+  vcredist: sw("Microsoft Visual C++ 2015-2022 Redistributable (x64) - 14.44.35211", "Microsoft Corporation", "14.44.35211.0", 21),
+  agent: sw("IT-Kajigger Agent", "IT-Kajigger", "0.1.30", 14),
+  remote: sw("ITKJ Remote", "IT-Kajigger", "1.5.3-itkj.10", 31),
+  m365: sw("Microsoft 365 Apps for business - en-us", "Microsoft Corporation", "16.0.19328.20190", 2870),
+  teams: sw("Microsoft Teams", "Microsoft Corporation", "25306.804.4102.7193", 410, "appx", "MSTeams"),
+  onedrive: sw("Microsoft OneDrive", "Microsoft Corporation", "25.214.1104.0003", 320),
+  chrome: sw("Google Chrome", "Google LLC", "143.0.7499.110", 540, "choco", "googlechrome"),
+  acrobat: sw("Adobe Acrobat (64-bit)", "Adobe", "25.001.20982", 1240, "choco", "adobereader"),
+  firefox: sw("Mozilla Firefox (x64 en-US)", "Mozilla", "146.0", 245, "choco", "firefox"),
+  zoom: sw("Zoom Workplace (64-bit)", "Zoom Communications, Inc.", "6.7.0", 380, "choco", "zoom"),
+  sevenzip: sw("7-Zip (x64)", "Igor Pavlov", "25.01", 6, "choco", "7zip"),
+  vlc: sw("VLC media player", "VideoLAN", "3.0.22", 168, "choco", "vlc"),
+  npp: sw("Notepad++ (64-bit x64)", "Notepad++ Team", "8.8.8", 15, "choco", "notepadplusplus"),
+  pwsh: sw("PowerShell 7-x64", "Microsoft Corporation", "7.5.4.0", 260, "choco", "powershell-core"),
+  sql: sw("Microsoft SQL Server 2022 (64-bit)", "Microsoft Corporation", "16.0.4215.2", 1980),
+  // Client line-of-business software (fictional products).
+  ledger: sw("Ledgerline Tax Pro 2026", "Ledgerline Software", "26.4.1180", 1830),
+  ledgerDb: sw("Ledgerline Practice Database Server", "Ledgerline Software", "26.4.1180", 640),
+  dentaChart: sw("DentaChart Practice Manager", "DentaChart Systems", "11.2.7", 920),
+  dentaChartSrv: sw("DentaChart Database Service", "DentaChart Systems", "11.2.7", 510),
+  imaging: sw("ClearView Imaging Bridge", "ClearView Dental Imaging", "9.0.3.412", 730),
+  dispatch: sw("Bluewater Dispatch Console", "Bluewater Logistics", "4.18.2", 88),
+  dispatchSrv: sw("Bluewater Dispatch Server", "Bluewater Logistics", "4.18.2", 120),
+  labels: sw("LabelStation Print Client", "LabelStation", "3.2.0", 64),
+};
+
+/** Which catalog entries a device has installed. */
+function installedKeys(d: DemoDevice): string[] {
+  const out = ["edge", "webview", "vcredist", "agent", "remote", "sevenzip"];
+  const c = clientCode(d);
+  if (isServer(d)) {
+    out.push("pwsh", "npp");
+    if (shortName(d) === "APP01") out.push("sql", c === "SRA" ? "ledgerDb" : c === "HVD" ? "dentaChartSrv" : "dispatchSrv");
+    return out;
+  }
+  out.push("m365", "teams", "onedrive", "chrome", "acrobat");
+  if (hash(d.id, "zoom") % 3 !== 0) out.push("zoom");
+  if (hash(d.id, "vlc") % 2 === 0) out.push("vlc");
+  if (c === "SRA") out.push("ledger");
+  if (c === "HVD") out.push("dentaChart", ...(isLaptop(d) ? [] : ["imaging"]));
+  if (c === "BWL") out.push("firefox", "dispatch", ...(isLaptop(d) ? [] : ["labels"]));
+  return out;
+}
+
+/** The state of a Chocolatey update on a device, or null when the device has no row for it. */
+function softwareUpdateState(d: DemoDevice, key: string): { status: string; decided_by: string | null } | null {
+  const h = hash(d.id, key);
+  switch (key) {
+    case "chrome": // an Auto approve rule covers Chrome
+      return h % 2 ? { status: "installed", decided_by: "rule" } : { status: "approved", decided_by: "rule" };
+    case "acrobat":
+      return h % 3 === 0 ? { status: "installed", decided_by: PRIYA.name } : { status: "pending", decided_by: null };
+    case "sevenzip":
+      return isServer(d) ? { status: "pending", decided_by: null } : { status: "installed", decided_by: "policy" };
+    case "npp":
+      return { status: "approved", decided_by: MARCUS.name };
+    case "zoom":
+    case "vlc":
+    case "firefox":
+      return { status: "pending", decided_by: null };
+  }
+  return null;
+}
+
+const softwareByDevice = new Map<number, { name: string; version: string | null; publisher: string | null; install_date: string | null; source: string; package_id: string | null; size_bytes: number | null; icon_hash: null }[]>();
+for (const d of devices) {
+  const rows = installedKeys(d).map((key) => {
+    const s = catalog[key]!;
+    const upd = softwareUpdates.find((u) => u.key === key);
+    const state = upd ? softwareUpdateState(d, key) : null;
+    let version = s.version;
+    if (key === "agent") version = d.agent_version;
+    if (upd && state && state.status !== "installed") version = upd.old;
+    const name = key === "sevenzip" ? `7-Zip ${version} (x64)` : s.name;
+    const installedDaysAgo = upd && state?.status === "installed" ? 1 + (hash(d.id, key, "i") % 3) : 20 + (hash(d.id, key) % 300);
+    return { name, version, publisher: s.publisher, install_date: day(-installedDaysAgo), source: s.source, package_id: s.package_id, size_bytes: Math.round(s.size_mb * MB), icon_hash: null };
+  });
+  softwareByDevice.set(d.id, rows.sort((a, b) => a.name.localeCompare(b.name)));
+}
+
+// ---------------------------------------------------------------- patches
+
+export type PatchRow = {
+  id: number; device_id: number; update_id: string; kind: "os" | "software"; kb: string | null; title: string; severity: string; category: string | null;
+  current_version: string | null; new_version: string | null; size_bytes: number | null; released_at: string | null; status: string; decided_by: string | null;
+  reboot_required: boolean; error: string | null; detected_at: string | null; installed_at: string | null;
+};
+export const patches: PatchRow[] = [];
+let patchId = 1000;
+const addPatch = (d: DemoDevice, p: Omit<PatchRow, "id" | "device_id">) => patches.push({ id: ++patchId, device_id: d.id, ...p });
+
+const ymCur = day(-3).slice(0, 7);
+const ymPrev = day(-33).slice(0, 7);
+type OsFam = "w11" | "w10" | "s2022" | "s2025";
+const osFam = (d: DemoDevice): OsFam => (d.os_name.startsWith("Windows 11") ? "w11" : d.os_name.startsWith("Windows 10") ? "w10" : d.os_name.includes("2022") ? "s2022" : "s2025");
+const osTitle = (d: DemoDevice) => {
+  const f = osFam(d);
+  return f === "w11" ? `Windows 11 Version ${d.os_version}` : f === "w10" ? "Windows 10 Version 22H2" : `Microsoft server operating system version ${d.os_version}`;
+};
+const KB = {
+  cur: { w11: "KB5072033", w10: "KB5071546", s2022: "KB5071547", s2025: "KB5072033" },
+  prev: { w11: "KB5068861", w10: "KB5068781", s2022: "KB5068787", s2025: "KB5068861" },
+  net: { w11: "KB5070962", w10: "KB5070963", s2022: "KB5070964", s2025: "KB5070962" },
+};
+const osPatchFailures: Record<number, string> = {
+  [SRA_WS103.id]: "0x800f0922: The update could not be installed. The system reserved partition may be too small for this update.",
+  [HVD_WS101.id]: "0x80073712: A file Windows Update needs is missing or damaged. Run DISM /Online /Cleanup-Image /RestoreHealth, then scan again.",
+};
+
+for (const d of devices) {
+  const fam = osFam(d);
+  const os = osTitle(d);
+  const t = d.trait;
+  const scanned = d.patch_summary.last_scan_at;
+  const osRow = (title: string, kb: string | null, severity: string, category: string, sizeMb: number, released: string, status: string, extra: Partial<PatchRow> = {}) =>
+    addPatch(d, {
+      update_id: guid(`update:${title}`), kind: "os", kb, title, severity, category, current_version: null, new_version: null, size_bytes: Math.round(sizeMb * MB),
+      released_at: released, status, decided_by: null, reboot_required: category !== "Definition Updates" && category !== "Update Rollups",
+      error: null, detected_at: status === "installed" ? null : scanned, installed_at: null, ...extra,
+    });
+
+  // Last month's cumulative update: installed everywhere.
+  osRow(`${ymPrev} Cumulative Update for ${os} for x64-based Systems (${KB.prev[fam]})`, KB.prev[fam], "critical", "Security Updates", fam === "w10" ? 690 : 860, daysAgo(31), "installed",
+    { decided_by: "rule", installed_at: daysAgo(isServer(d) ? 27 : 29 - (d.id % 3)), detected_at: daysAgo(31) });
+
+  // This month's cumulative update.
+  const cu = `${ymCur} Cumulative Update for ${os} for x64-based Systems (${KB.cur[fam]})`;
+  if (osPatchFailures[d.id]) osRow(cu, KB.cur[fam], "critical", "Security Updates", 880, daysAgo(3), "failed", { decided_by: "rule", error: osPatchFailures[d.id]! });
+  else if (t === "reboot") osRow(cu, KB.cur[fam], "critical", "Security Updates", 880, daysAgo(3), "installed", { decided_by: "rule", installed_at: hoursAgo(21 + d.id) });
+  else if (isServer(d) || !d.online || d.id % 2) osRow(cu, KB.cur[fam], "critical", "Security Updates", 880, daysAgo(3), "approved", { decided_by: "rule" });
+  else osRow(cu, KB.cur[fam], "critical", "Security Updates", 880, daysAgo(3), "installed", { decided_by: "rule", installed_at: hoursAgo(26 + d.id) });
+
+  // .NET Framework: important, so it waits for a person on workstations.
+  const netTitle = fam === "w10"
+    ? `${ymCur} Cumulative Update for .NET Framework 3.5, 4.8 and 4.8.1 for Windows 10 Version 22H2 for x64 (${KB.net[fam]})`
+    : fam === "w11"
+      ? `${ymCur} Cumulative Update for .NET Framework 3.5 and 4.8.1 for Windows 11, version ${d.os_version} for x64 (${KB.net[fam]})`
+      : `${ymCur} Cumulative Update for .NET Framework 3.5, 4.8 and 4.8.1 for ${os} for x64 (${KB.net[fam]})`;
+  if (isServer(d)) osRow(netTitle, KB.net[fam], "important", "Security Updates", 74, daysAgo(3), "approved", { decided_by: "rule" });
+  else if (d.id % 3 === 0) osRow(netTitle, KB.net[fam], "important", "Security Updates", 74, daysAgo(3), "approved", { decided_by: PRIYA.name });
+  else osRow(netTitle, KB.net[fam], "important", "Security Updates", 74, daysAgo(3), "pending");
+
+  // Malicious Software Removal Tool and the Defender platform.
+  osRow("Windows Malicious Software Removal Tool x64 - v5.137 (KB890830)", "KB890830", "unspecified", "Update Rollups", 78, daysAgo(3),
+    d.id % 2 && d.online ? "installed" : "approved", d.id % 2 && d.online ? { decided_by: "policy", installed_at: hoursAgo(30 + d.id) } : { decided_by: "policy" });
+  osRow("Update for Microsoft Defender Antivirus antimalware platform - KB4052623 (Version 4.18.25110.2) - Current Channel (Broad)", "KB4052623", "unspecified",
+    "Definition Updates", 14, daysAgo(8), "installed", { decided_by: "policy", installed_at: daysAgo(5 + (d.id % 3)), reboot_required: false });
+
+  // A display driver on the Dell desktops; the clinical PCs block it (imaging software is certified on the current driver).
+  if (d.manufacturer === "Dell Inc.") {
+    const clinical = d.folder_id === 8;
+    osRow("Intel Corporation - Display - 32.0.101.6979", null, "unspecified", "Drivers", 410, daysAgo(14), clinical ? "rejected" : "pending",
+      { decided_by: clinical ? "rule" : null, reboot_required: false });
+  }
+
+  // Chocolatey updates for what the device has installed.
+  for (const u of softwareUpdates) {
+    if (!installedKeys(d).includes(u.key)) continue;
+    const state = softwareUpdateState(d, u.key);
+    if (!state) continue;
+    addPatch(d, {
+      update_id: u.id, kind: "software", kb: null, title: u.title, severity: u.severity, category: u.category,
+      current_version: u.old, new_version: u.new, size_bytes: null, released_at: daysAgo(u.released),
+      status: state.status, decided_by: state.decided_by, reboot_required: false, error: null,
+      detected_at: daysAgo(Math.max(0, u.released - 1)), installed_at: state.status === "installed" ? hoursAgo(18 + (hash(d.id, u.key) % 40)) : null,
+    });
+  }
+}
+
+const patchRow = (p: PatchRow) => ({ ...p, ...deviceRef(devById(p.device_id)!) });
+
+/** One row per update across devices, as the Patching page lists them. */
+function patchUpdates(rows: PatchRow[]) {
+  const groupsByKey = new Map<string, PatchRow[]>();
+  for (const p of rows) {
+    const key = `${p.kind}:${p.update_id}`;
+    groupsByKey.set(key, [...(groupsByKey.get(key) ?? []), p]);
+  }
+  const sevRank = ["critical", "important", "moderate", "low", "unspecified"];
+  return [...groupsByKey.values()].map((g) => {
+    const f = g[0]!;
+    const count = (s: string) => g.filter((p) => p.status === s).length;
+    return {
+      kind: f.kind, update_id: f.update_id, kb: f.kb, title: f.title, severity: f.severity, category: f.category, new_version: f.new_version, released_at: f.released_at,
+      devices: g.length, pending: count("pending"), approved: count("approved"), rejected: count("rejected"), installed: count("installed"), failed: count("failed"),
+    };
+  }).sort((a, b) => sevRank.indexOf(a.severity) - sevRank.indexOf(b.severity) || a.title.localeCompare(b.title));
+}
+
+// Patching > Auto approve and Blocked.
+type PatchRuleRow = {
+  id: number; action: string; match_type: string; match: string; kind: string | null; kb: string | null; title: string | null; global: boolean; note: string | null;
+  policies: { id: number; name: string }[]; created_by: number; created_at: string; updated_at: string; created_by_name: string | null;
+};
+const patchRules: PatchRuleRow[] = [
+  { id: 1, action: "approve", match_type: "severity", match: "critical", kind: "os", kb: null, title: null, global: true, note: "Security fixes go out with the next install window.", policies: [], created_by: ALEX.id, created_at: daysAgo(160) },
+  { id: 2, action: "approve", match_type: "update", match: "googlechrome", kind: "software", kb: null, title: "Google Chrome", global: true, note: null, policies: [], created_by: PRIYA.id, created_at: daysAgo(95) },
+  { id: 3, action: "approve", match_type: "update", match: "kb890830", kind: "os", kb: "KB890830", title: "Windows Malicious Software Removal Tool x64", global: true, note: null, policies: [], created_by: MARCUS.id, created_at: daysAgo(70) },
+  {
+    id: 4, action: "reject", match_type: "update", match: guid("update:Intel Corporation - Display - 32.0.101.6979"), kind: "os", kb: null, title: "Intel Corporation - Display - 32.0.101.6979",
+    global: false, note: "The imaging bridge is certified on the current display driver only.", policies: [{ id: 4, name: "Clinical workstations" }], created_by: MARCUS.id, created_at: daysAgo(12),
+  },
+].map((r) => ({ ...r, updated_at: r.created_at, created_by_name: userById(r.created_by)?.name ?? null }));
+
+// ---------------------------------------------------------------- threats
+
+export type ThreatRow = {
+  id: number; device_id: number; threat_key: string; name: string; severity: string; category: string | null; status: string; resources: string[] | null;
+  process_name: string | null; user_name: string | null; action: string | null; detected_at: string | null; resolved_at: string | null;
+};
+const userOf = (d: DemoDevice) => d.last_user?.split("\\")[1] ?? "user";
+export const threats: ThreatRow[] = [
+  {
+    id: 1, device_id: SRA_LT201.id, threat_key: "2147735503", name: "Trojan:Win32/Wacatac.H!ml", severity: "severe", category: "Trojan", status: "active",
+    resources: [`file:C:\\Users\\${userOf(SRA_LT201)}\\Downloads\\Statement_Nov_2026.pdf.exe`], process_name: "msedge.exe", user_name: SRA_LT201.last_user,
+    action: null, detected_at: minutesAgo(41), resolved_at: null,
+  },
+  {
+    id: 2, device_id: HVD_WS102.id, threat_key: "2147814523", name: "PUA:Win32/OfferCore", severity: "low", category: "Potentially unwanted software", status: "quarantined",
+    resources: [`file:C:\\Users\\${userOf(HVD_WS102)}\\Downloads\\PDFConverterSetup.exe`], process_name: "chrome.exe", user_name: HVD_WS102.last_user,
+    action: "quarantine", detected_at: daysAgo(2.1), resolved_at: daysAgo(2.1),
+  },
+  {
+    id: 3, device_id: BWL_LT201.id, threat_key: "2147727392", name: "TrojanDownloader:O97M/Donoff.SBR!MTB", severity: "high", category: "Trojan downloader", status: "removed",
+    resources: [`file:C:\\Users\\${userOf(BWL_LT201)}\\AppData\\Local\\Microsoft\\Windows\\INetCache\\Content.Outlook\\X7Q2M1ZP\\Remittance advice 1187.docm`],
+    process_name: "OUTLOOK.EXE", user_name: BWL_LT201.last_user, action: "remove", detected_at: daysAgo(4.3), resolved_at: daysAgo(4.3),
+  },
+  {
+    id: 4, device_id: SRA_WS101.id, threat_key: "2147760253", name: "PUA:Win32/Presenoker", severity: "low", category: "Potentially unwanted software", status: "quarantined",
+    resources: [`file:C:\\Users\\${userOf(SRA_WS101)}\\AppData\\Local\\Temp\\setup_helper.exe`], process_name: "explorer.exe", user_name: SRA_WS101.last_user,
+    action: "quarantine", detected_at: daysAgo(9), resolved_at: daysAgo(9),
+  },
+  {
+    id: 5, device_id: HVD_LT201.id, threat_key: "2147793361", name: "Trojan:HTML/Phish.AMQ!MTB", severity: "severe", category: "Phishing", status: "removed",
+    resources: [`file:C:\\Users\\${userOf(HVD_LT201)}\\Downloads\\SharedDocument_Review.html`], process_name: "msedge.exe", user_name: HVD_LT201.last_user,
+    action: "remove", detected_at: daysAgo(16), resolved_at: daysAgo(16),
+  },
+];
+const threatRow = (t: ThreatRow) => {
+  const d = devById(t.device_id)!;
+  return { ...t, ...deviceRef(d), isolation_actual: d.isolation_actual };
+};
+
+// ---------------------------------------------------------------- alerts
+
+export type AlertRow = {
+  id: number; device_id: number | null; client_id: number | null; condition_key: string; kind: string; severity: string; title: string; message: string | null;
+  data: Record<string, unknown> | null; ticket_id: number | null; status: "open" | "acknowledged" | "resolved"; triggered_at: string;
+  acknowledged_at: string | null; acknowledged_by: number | null; resolved_at: string | null;
+};
+let alertId = 300;
+function alert(d: DemoDevice | null, kind: string, key: string, severity: string, title: string, message: string, triggered: string,
+  state: { acked?: [number, string]; resolved?: string; clientId?: number; data?: Record<string, unknown> } = {}): AlertRow {
+  return {
+    id: ++alertId, device_id: d?.id ?? null, client_id: d?.client_id ?? state.clientId ?? null, condition_key: key, kind, severity, title, message, data: state.data ?? null,
+    ticket_id: null, status: state.resolved ? "resolved" : state.acked ? "acknowledged" : "open", triggered_at: triggered,
+    acknowledged_at: state.acked?.[1] ?? null, acknowledged_by: state.acked?.[0] ?? null, resolved_at: state.resolved ?? null,
+  };
+}
+const fsVolume = SRA_FS01.metrics!.volumes[0]!;
+const fsFree = `Volume C: has ${(fsVolume.free / GB).toFixed(1)} GB free (${Math.round((fsVolume.free / fsVolume.total) * 100)}%)`;
+
+export const alerts: AlertRow[] = [
+  // Resolved history (oldest first).
+  alert(BWL_DC01, "uptime", "cond:uptime", "minor", "Up for more than 45 days", "Device has been up for 46 days (threshold 45)", daysAgo(9), { resolved: daysAgo(6) }),
+  alert(SRA_APP01, "offline", "offline", "critical", "Server offline", "SRA-APP01 has not checked in for 12 minutes", daysAgo(5.1), { resolved: daysAgo(5.09), acked: [MARCUS.id, daysAgo(5.095)] }),
+  alert(BWL_LT201, "threat", "threat", "critical", "Active threat: TrojanDownloader:O97M/Donoff.SBR!MTB", "Microsoft Defender reports threats that have not been remediated.", daysAgo(4.3), { resolved: daysAgo(4.29) }),
+  alert(named("BWL-FS01"), "disk_free", "cond:disk-low", "major", "Low disk space", "Volume C: has 152.4 GB free (8%)", daysAgo(3.6), { acked: [JORDAN.id, daysAgo(3.5)], resolved: daysAgo(3) }),
+  alert(HVD_WS102, "threat", "threat", "critical", "Active threat: PUA:Win32/OfferCore", "Microsoft Defender reports threats that have not been remediated.", daysAgo(2.1), { resolved: daysAgo(2.09) }),
+  alert(SRA_DC01, "cpu", "cond:cpu-high", "moderate", "CPU above 85%", "CPU usage is 93% (threshold 85%) for 15m0s", hoursAgo(31), { resolved: hoursAgo(30) }),
+  // Open and acknowledged.
+  alert(SRA_WS103, "patch_failed", "cond:patch-failed", "minor", "Patch installation failed", "1 patch(es) failed to install", hoursAgo(12.8), { acked: [PRIYA.id, hoursAgo(11)] }),
+  alert(HVD_WS101, "patch_failed", "cond:patch-failed", "minor", "Patch installation failed", "1 patch(es) failed to install", hoursAgo(13.8)),
+  alert(SRA_WS102, "reboot_pending", "cond:reboot-pending", "minor", "Restart pending", "A restart is pending for 24h0m0s", hoursAgo(22 + SRA_WS102.id - 24)),
+  alert(BWL_LT202, "reboot_pending", "cond:reboot-pending", "minor", "Restart pending", "A restart is pending for 24h0m0s", hoursAgo(22 + BWL_LT202.id - 24)),
+  alert(SRA_FS01, "disk_free", "cond:disk-low", "major", "Low disk space", fsFree, hoursAgo(5), { acked: [MARCUS.id, hoursAgo(4)] }),
+  alert(null, "backup", "backup:3", "major", "Backup failed: Offsite copy of BWL-FS01", "Job finished with errors: 2 files could not be read because they were in use.", hoursAgo(7),
+    { clientId: BWL_FS01.client_id, data: { backup_monitor_id: 3 } }),
+  alert(HVD_LT202, "av_health", "cond:av-health", "major", "Antivirus protection is off", "Real-time protection is turned off", hoursAgo(3)),
+  alert(HVD_APP01, "memory", "cond:memory-high", "moderate", "Memory above 90%", "Memory usage is 91% (threshold 90%) for 15m0s", minutesAgo(95)),
+  alert(HVD_APP01, "cpu", "cond:cpu-high", "moderate", "CPU above 85%", "CPU usage is 87% (threshold 85%) for 15m0s", minutesAgo(70)),
+  alert(SRA_LT201, "threat", "threat", "critical", "Active threat: Trojan:Win32/Wacatac.H!ml", "Microsoft Defender reports threats that have not been remediated.", minutesAgo(40)),
+];
+
+const severityRank: Record<string, number> = { critical: 0, major: 1, moderate: 2, minor: 3 };
+function alertRow(a: AlertRow) {
+  const d = devById(a.device_id);
+  return {
+    ...a, device_name: d?.hostname ?? null, device_online: d ? d.online : null, client_name: clients.find((c) => c.id === a.client_id)?.name ?? null,
+    ticket_number: null, acknowledged_by_name: userById(a.acknowledged_by)?.name ?? null,
+  };
+}
+
+// ---------------------------------------------------------------- jobs
+
+export type JobRow = {
+  id: number; device_id: number; kind: string; name: string; status: string; source: string; script_id: number | null; run_as: string; created_at: string;
+  sent_at: string | null; started_at: string | null; finished_at: string | null; exit_code: number | null; error: string | null; timeout_seconds: number;
+  created_by: number | null; output: string; result: Record<string, unknown> | null; payload: Record<string, unknown> | null;
+};
+export const jobs: JobRow[] = [];
+let jobId = 4000;
+function job(d: DemoDevice, kind: string, name: string, status: string, source: string, created: string, seconds: number,
+  opts: Partial<Pick<JobRow, "output" | "error" | "exit_code" | "result" | "payload" | "script_id" | "run_as">> & { by?: number } = {}) {
+  const queued = status === "queued";
+  const started = queued ? null : after(created, 2);
+  const final = !["queued", "sent", "running"].includes(status);
+  const row: JobRow = {
+    id: ++jobId, device_id: d.id, kind, name, status, source, script_id: opts.script_id ?? null, run_as: opts.run_as ?? "system", created_at: created,
+    sent_at: queued ? null : after(created, 1), started_at: started, finished_at: final && started ? after(started, seconds) : null,
+    exit_code: opts.exit_code ?? (final ? (status === "success" ? 0 : 1) : null), error: opts.error ?? null, timeout_seconds: kind === "script" ? 300 : 3600,
+    created_by: opts.by ?? null, output: opts.output ?? "", result: opts.result ?? null, payload: opts.payload ?? null,
+  };
+  jobs.push(row);
+  return row;
+}
+
+// Daily update scans on every device (policy).
+for (const d of devices) {
+  for (const n of [1, 0]) {
+    const when = d.online ? hoursAgo(3 + (d.id % 6) + n * 24) : daysAgo(1 + n + 0.1);
+    const pending = patches.filter((p) => p.device_id === d.id && p.status !== "installed");
+    job(d, "patch_scan", "Scan for updates", "success", "policy", when, 40 + (d.id % 50), {
+      output: `Searching for Windows updates…\nFound ${pending.filter((p) => p.kind === "os").length} applicable updates.\nChecking Chocolatey packages…\n` +
+        `${pending.filter((p) => p.kind === "software").length} packages are outdated.\nReported to the server.`,
+    });
+  }
+}
+// Policy install runs, including the two that failed.
+for (const d of [SRA_WS103, HVD_WS101]) {
+  const failure = patches.find((p) => p.device_id === d.id && p.status === "failed")!;
+  job(d, "patch_install", "Install Windows updates", "failed", "schedule", hoursAgo(d === SRA_WS103 ? 13.2 : 14.2), 1260, {
+    error: "1 of 2 updates failed",
+    output: `Downloading 2 updates…\nInstalling ${failure.title}…\n  Failed: ${failure.error}\nInstalling Windows Malicious Software Removal Tool x64 - v5.137 (KB890830)…\n  Installed.\n`,
+    result: { updates: [{ update_id: failure.update_id, status: "failed", error: failure.error }] },
+  });
+}
+for (const d of [SRA_WS102, BWL_LT202]) {
+  job(d, "patch_install", "Install Windows updates", "success", "schedule", hoursAgo(22 + d.id), 1430, {
+    output: `Downloading 2 updates…\nInstalling ${ymCur} Cumulative Update…\n  Installed. A restart is required to finish.\nInstalling Windows Malicious Software Removal Tool x64 - v5.137 (KB890830)…\n  Installed.\nThe user postponed the restart.`,
+  });
+}
+// Scripts and actions technicians ran.
+job(SRA_FS01, "script", "Disk usage report", "success", "manual", hoursAgo(4.2), 48, {
+  by: MARCUS.id, script_id: 5,
+  output: "Largest folders on C:\n\n  Size (GB)  Path\n  ---------  ----\n     812.4  C:\\Shares\\Clients\n     506.9  C:\\Shares\\Scans\n     214.7  C:\\Shares\\Archive\\2019-2022\n" +
+    "     148.2  C:\\Windows\n      61.0  C:\\Shares\\Templates\n\nScans older than 3 years: 388.1 GB in 41,227 files.",
+});
+job(HVD_APP01, "script", "Top processes by CPU", "success", "manual", hoursAgo(1.1), 6, {
+  by: MARCUS.id, script_id: 7,
+  output: "  CPU %  Memory (MB)  Process\n  -----  -----------  -------\n   61.4      9,842.0  DentaChart.DbService.exe\n   12.8      1,204.5  sqlservr.exe\n" +
+    "    4.1        612.3  MsMpEng.exe\n    2.0        188.9  svchost.exe (netsvcs)\n    1.2         96.4  kajigger-agent.exe",
+});
+job(HVD_APP01, "script", "Restart DentaChart database service", "success", "manual", minutesAgo(52), 31, {
+  by: PRIYA.id, script_id: 8, output: "Stopping DentaChart Database Service…\nService stopped.\nStarting DentaChart Database Service…\nService is running.",
+});
+job(SRA_LT201, "av_update", "Update definitions", "success", "manual", minutesAgo(33), 24, {
+  by: PRIYA.id, output: "Security intelligence updated from 1.443.497.0 to 1.443.512.0.",
+});
+job(SRA_LT201, "av_scan", "Antivirus full scan", "running", "manual", minutesAgo(31), 0, {
+  by: PRIYA.id, payload: { scan_type: "full" }, output: "Full scan started.\nScanning C:\\…\n",
+});
+job(BWL_WS102, "script", "Clear Windows Update cache", "queued", "manual", hoursAgo(3), 0, { by: JORDAN.id, script_id: 9 });
+job(HVD_LT202, "av_scan", "Antivirus quick scan", "success", "manual", hoursAgo(2.6), 312, {
+  by: PRIYA.id, payload: { scan_type: "quick" }, output: "Quick scan started.\nQuick scan finished. No threats found.\nNote: real-time protection is off on this device.",
+});
+job(SRA_WS102, "script", "Reset Outlook profile cache", "success", "manual", hoursAgo(5.3), 14, {
+  by: PRIYA.id, script_id: 10, run_as: "user", output: "Closed Outlook.\nRenamed the offline cache to Outlook.ost.bak.\nOutlook rebuilds the cache when it opens.",
+});
+job(BWL_LT201, "software_upgrade", "Upgrade firefox", "success", "manual", hoursAgo(20), 96, {
+  by: JORDAN.id, payload: { packages: ["firefox"] }, output: "Chocolatey v2.5.1\nUpgrading the following packages:\nfirefox\nfirefox v146.0 [Approved]\nThe upgrade of firefox was successful.",
+});
+job(SRA_APP01, "reboot", "Restart", "success", "manual", daysAgo(5.11), 4, { by: MARCUS.id, output: "Restart scheduled in 0 seconds." });
+for (const d of devices.filter((x) => !isServer(x) && x.online).slice(0, 9)) {
+  job(d, "script", "Clear temp files", "success", "policy", daysAgo(6 - (d.id % 3) * 0.01), 22 + (d.id % 30), {
+    script_id: 3, output: `Removed ${120 + (hash(d.id, "tmp") % 900)} files (${(0.3 + frac(d.id, "tmp") * 2.4).toFixed(1)} GB) from temp folders and the Windows Update download cache.`,
+  });
+}
+const jobRow = (j: JobRow) => {
+  const d = devById(j.device_id)!;
+  const { created_by, output, result, payload, ...rest } = j;
+  return { ...rest, device_name: d.hostname, client_id: d.client_id, client_name: d.client_name, created_by_name: userById(created_by)?.name ?? null };
+};
+const ACTIVE_JOB = ["queued", "sent", "running"];
+
+// ---------------------------------------------------------------- remote sessions
+
+type SessionRow = {
+  id: string; device_id: number; user_id: number; mode: "unattended" | "prompt"; reason: string | null; status: string; error: string | null; created_at: string;
+  armed_at: string | null; launched_at: string | null; connected_at: string | null; ended_at: string | null; peer_ip: string | null; peer_name: string | null;
+};
+function session(d: DemoDevice, user: { id: number }, mode: SessionRow["mode"], reason: string | null, status: string, created: string, minutes: number, error: string | null = null): SessionRow {
+  const connected = status === "ended" ? after(created, 35) : null;
+  return {
+    id: guid(`session:${d.id}:${created}`), device_id: d.id, user_id: user.id, mode, reason, status, error, created_at: created, armed_at: after(created, 3),
+    launched_at: after(created, 6), connected_at: connected, ended_at: status === "expired" || status === "failed" ? after(created, 120) : connected ? after(connected, minutes * 60) : null,
+    peer_ip: connected ? `192.0.2.${200 + user.id}` : null, peer_name: connected ? `BRIGHTLINE-${user.id === 1 ? "AM" : user.id === 2 ? "PS" : user.id === 3 ? "ML" : "JE"}01` : null,
+  };
+}
+const sessions: SessionRow[] = [
+  session(SRA_WS102, PRIYA, "prompt", "Outlook keeps asking for the password", "ended", hoursAgo(5.4), 22),
+  session(HVD_WS101, MARCUS, "unattended", "Imaging bridge does not detect the sensor", "ended", hoursAgo(19), 41),
+  session(BWL_LT202, JORDAN, "prompt", "Printer mapping for the new dispatch office", "failed", hoursAgo(26), 0, "The signed-in user declined the request."),
+  session(SRA_DC01, ALEX, "unattended", "Check replication after the update", "ended", daysAgo(2.2), 12),
+  session(HVD_LT201, PRIYA, "prompt", null, "expired", daysAgo(2.6), 0),
+  session(BWL_WS101, JORDAN, "unattended", "Label printer driver", "ended", daysAgo(3.3), 18),
+  session(SRA_LT201, PRIYA, "prompt", "VPN does not connect from home", "ended", daysAgo(6.2), 27),
+];
+const chats: Record<string, { sender: "technician" | "user"; sender_name: string; body: string; offset: number }[]> = {
+  [sessions[0]!.id]: [
+    { sender: "technician", sender_name: PRIYA.name, body: "Hi, this is Priya from Brightline IT. I'm connected now and will look at Outlook.", offset: 40 },
+    { sender: "user", sender_name: SRA_WS102.last_user!, body: "Thanks! It pops up every few minutes.", offset: 75 },
+    { sender: "technician", sender_name: PRIYA.name, body: "All set. I reset the cached profile, so Outlook may take a minute to open the first time.", offset: 1260 },
+  ],
+};
+const sessionRow = (s: SessionRow) => {
+  const d = devById(s.device_id)!;
+  return {
+    ...s, device_name: d.hostname, client_id: d.client_id, client_name: d.client_name, user_name: userById(s.user_id)?.name ?? null,
+    chat_count: chats[s.id]?.length ?? 0, no_answer: false,
+  };
+};
+
+// ---------------------------------------------------------------- BitLocker
+
+/** Desktops and laptops have BitLocker on, except the old Windows 10 desktop (ready to turn on). Servers are virtual machines without a TPM. */
+const encrypted = (d: DemoDevice) => !isServer(d) && d !== SRA_WS103;
+type KeyRow = {
+  id: number; device_id: number | null; client_id: number; device_name: string; serial: string | null; mount_point: string; volume_label: string | null;
+  volume_type: string; protector_id: string; active: boolean; first_seen_at: string; last_seen_at: string;
+};
+const keyId = (seed: string) => guid(`protector:${seed}`).toUpperCase();
+const recoveryKeys: KeyRow[] = [];
+for (const d of devices.filter(encrypted)) {
+  recoveryKeys.push({
+    id: 700 + d.id, device_id: d.id, client_id: d.client_id, device_name: d.hostname, serial: d.serial, mount_point: "C:", volume_label: "Windows", volume_type: "os",
+    protector_id: keyId(`${d.id}:C`), active: true, first_seen_at: daysAgo(100 - d.id), last_seen_at: d.online ? hoursAgo(2 + (d.id % 5)) : daysAgo(1),
+  });
+}
+// The laptop whose key was rotated after a recovery, and a key kept for a laptop that was retired.
+recoveryKeys.push(
+  { id: 790, device_id: SRA_LT202.id, client_id: SRA_LT202.client_id, device_name: SRA_LT202.hostname, serial: SRA_LT202.serial, mount_point: "C:", volume_label: "Windows",
+    volume_type: "os", protector_id: keyId("SRA-LT-202:old"), active: false, first_seen_at: daysAgo(118), last_seen_at: daysAgo(41) },
+  { id: 791, device_id: null, client_id: 1, device_name: "SRA-LT-198", serial: "LESRA4Q7N", mount_point: "C:", volume_label: "Windows", volume_type: "os",
+    protector_id: keyId("SRA-LT-198"), active: true, first_seen_at: daysAgo(400), last_seen_at: daysAgo(63) },
+);
+const keyRow = (k: KeyRow) => {
+  const d = devById(k.device_id);
+  return { ...k, client_name: clients.find((c) => c.id === k.client_id)?.name ?? null, device_exists: !!d, device_online: d ? d.online : null };
+};
+
+const check = (id: string, label: string, status: "pass" | "warn" | "fail" | "info", detail: string, fix?: string) => ({ id, label, status, detail, ...(fix ? { fix } : {}) });
+function encryption(d: DemoDevice) {
+  const keys = recoveryKeys.filter((k) => k.device_id === d.id);
+  const active = keys.filter((k) => k.active);
+  const capacity = Math.round((d.metrics?.volumes[0]?.total ?? 256 * GB) / GB);
+  const base = { reported: true, reported_at: d.online ? hoursAgo(2 + (d.id % 5)) : daysAgo(1), supported: true, escrow: true, reason: "", keys: keys.map(keyRow) };
+  if (encrypted(d)) {
+    return {
+      ...base,
+      volumes: [{
+        mount_point: "C:", label: "Windows", volume_type: "os", protection: "on", status: "fully_encrypted", percent: 100, method: "XtsAes128", locked: false,
+        auto_unlock: false, capacity_gb: capacity, protectors: ["tpm", "recovery_password"], recovery_key_ids: active.map((k) => k.protector_id),
+      }],
+      readiness: { mount_point: "C:", state: "protected", ready: false, checks: [] }, server_checks: [], can_enable: false, enable_job: null,
+    };
+  }
+  const volume = {
+    mount_point: "C:", label: isServer(d) ? "System" : "Windows", volume_type: "os", protection: "off", status: "fully_decrypted", percent: 0, method: "None",
+    locked: false, auto_unlock: false, capacity_gb: capacity, protectors: [] as string[], recovery_key_ids: [] as string[],
+  };
+  const serverChecks = [
+    check("approved", "Approved", "pass", "The device is approved."),
+    check("online", "Online", d.online ? "pass" : "fail", d.online ? "The device is connected." : "The device is offline."),
+    check("agent", "Agent", "pass", `Agent ${d.agent_version} can turn BitLocker on.`),
+    check("escrow", "Recovery key storage", "pass", "The device's policy stores recovery keys here."),
+    check("job", "No job running", "pass", "No BitLocker job is running on this device."),
+  ];
+  if (isServer(d)) {
+    return {
+      ...base, volumes: [volume],
+      readiness: {
+        mount_point: "C:", state: "blocked", ready: false, checks: [
+          check("edition", "Windows edition", "pass", `${d.os_name} supports BitLocker.`),
+          check("tpm", "TPM", "fail", "No TPM was found.", "Add a virtual TPM to the virtual machine (it needs to be a generation 2 machine with Secure Boot), then refresh the inventory."),
+          check("firmware", "Firmware", "pass", "UEFI."),
+          check("secure_boot", "Secure Boot", "pass", "Secure Boot is on."),
+          check("partition", "System partition", "pass", "A separate 100 MB system partition exists."),
+          check("winre", "Windows Recovery Environment", "warn", "The Windows Recovery Environment is turned off.", "Run reagentc /enable on the server."),
+          check("restart", "Pending restart", "pass", "No restart is pending."),
+        ],
+      },
+      server_checks: serverChecks, can_enable: false, enable_job: null,
+    };
+  }
+  return {
+    ...base, volumes: [volume],
+    readiness: {
+      mount_point: "C:", state: "ready", ready: true, policy_method: undefined, checks: [
+        check("edition", "Windows edition", "pass", "Windows 10 Pro supports BitLocker."),
+        check("tpm", "TPM", "pass", "TPM 2.0 is ready."),
+        check("firmware", "Firmware", "pass", "UEFI."),
+        check("secure_boot", "Secure Boot", "pass", "Secure Boot is on."),
+        check("partition", "System partition", "pass", "A separate 100 MB system partition exists."),
+        check("winre", "Windows Recovery Environment", "pass", "The Windows Recovery Environment is enabled."),
+        check("group_policy", "BitLocker group policy", "info", "No group policy sets BitLocker options on this device."),
+        check("disc", "Bootable disc", "pass", "No disc is in an optical drive."),
+        check("restart", "Pending restart", "pass", "No restart is pending."),
+      ],
+    },
+    server_checks: serverChecks, can_enable: d.online, enable_job: null,
+  };
+}
+
+// ---------------------------------------------------------------- backups
+
+type Day = { date: string; status: "success" | "warning" | "failed" | "missed" | "none"; count: number };
+type MonitorSeed = {
+  id: number; client: number; name: string; source: string; source_name: string; job_match: string; channel: "email" | "webhook" | "agent"; device: DemoDevice;
+  health: string; health_reason: string; sizeGb: number; minutes: number; days: Day["status"][]; message: string;
+};
+const okDays = (n: number): Day["status"][] => Array.from({ length: n }, () => "success" as const);
+const monitorSeeds: MonitorSeed[] = [
+  { id: 1, client: 1, name: "Nightly file server backup", source: "windows_server_backup", source_name: "Windows Server Backup", job_match: "", channel: "agent", device: SRA_FS01,
+    health: "ok", health_reason: "", sizeGb: 1184, minutes: 96, days: okDays(14), message: "The backup operation completed." },
+  { id: 2, client: 1, name: "Practice database", source: "sql_server", source_name: "Microsoft SQL Server", job_match: "Ledgerline nightly full", channel: "webhook", device: SRA_APP01,
+    health: "ok", health_reason: "", sizeGb: 38, minutes: 7, days: okDays(14), message: "The job succeeded." },
+  { id: 3, client: 3, name: "Offsite copy of BWL-FS01", source: "generic", source_name: "Generic (your own rules)", job_match: "FS01 offsite", channel: "email", device: BWL_FS01,
+    health: "failed", health_reason: "The last result failed.", sizeGb: 846, minutes: 141, days: [...okDays(11), "warning", "success", "failed"],
+    message: "Job finished with errors: 2 files could not be read because they were in use." },
+  { id: 4, client: 2, name: "DentaChart database", source: "sql_server", source_name: "Microsoft SQL Server", job_match: "DentaChart full backup", channel: "webhook", device: HVD_APP01,
+    health: "ok", health_reason: "", sizeGb: 22, minutes: 5, days: [...okDays(6), "warning", ...okDays(7)], message: "The job succeeded." },
+];
+type Run = { id: number; status: string; channel: string; job: string; started_at: string | null; finished_at: string | null; received_at: string; size_bytes: number | null; duration_seconds: number | null; message: string; has_raw: boolean };
+const runsByMonitor = new Map<number, Run[]>();
+for (const m of monitorSeeds) {
+  const runs: Run[] = [];
+  m.days.forEach((status, i) => {
+    const ago = 13 - i; // the last entry is today
+    const started = iso(-ago * 86400 - 9 * 3600 - m.id * 600);
+    const finished = after(started, m.minutes * 60);
+    runs.push({
+      id: m.id * 100 + i, status: status === "none" || status === "missed" ? "failed" : status, channel: m.channel, job: m.job_match || "Daily backup",
+      started_at: started, finished_at: finished, received_at: after(finished, 20), size_bytes: Math.round((m.sizeGb + i * 0.7) * GB), duration_seconds: m.minutes * 60,
+      message: status === "success" ? m.message : status === "warning" ? "Completed with warnings: 1 file was skipped because it was locked." : m.message, has_raw: false,
+    });
+  });
+  runsByMonitor.set(m.id, runs.reverse());
+}
+function monitorRow(m: MonitorSeed) {
+  const runs = runsByMonitor.get(m.id)!;
+  const last = runs[0]!;
+  const lastOk = runs.find((r) => r.status === "success");
+  const c = clients.find((x) => x.id === m.client)!;
+  const days: Day[] = m.days.map((status, i) => ({ date: day(i - 13), status, count: 1 }));
+  return {
+    id: m.id, client_id: m.client, client_name: c.name, name: m.name, source: m.source, source_name: m.source_name, job_match: m.job_match, notes: "",
+    enabled: true, email_enabled: m.channel === "email", email_address: `backup+${hex(`mon${m.id}`, 10)}@kajigger.brightline-it.example`, email_from: m.channel === "email" ? "@bluewater-logistics.example" : "",
+    webhook_enabled: m.channel === "webhook", snmp_enabled: false, snmp_source: "", has_snmp_community: false, snmp_relay_device_id: null, snmp_relay_device_name: null,
+    snmp_relay_port: 162, agent_enabled: m.channel === "agent", agent_device_id: m.channel === "agent" ? m.device.id : null, agent_device_name: m.channel === "agent" ? m.device.hostname : null,
+    agent_every_minutes: 240, agent_last_run_at: m.channel === "agent" ? hoursAgo(1.5) : null, rules: null, schedule: { type: "interval", hours: 26 }, timezone: "America/Denver",
+    alert_failure: true, alert_warning: false, alert_missed: true, failures_to_alert: 1, severity: "major", notify: true, create_ticket: false,
+    health: m.health, health_reason: m.health_reason, last_status: last.status, last_result_at: last.received_at, last_success_at: lastOk?.received_at ?? null,
+    last_message: last.message, last_size_bytes: last.size_bytes, consecutive_failures: last.status === "failed" ? 1 : 0, created_at: daysAgo(150 - m.id * 20),
+    devices: [{ id: m.device.id, name: m.device.hostname, online: m.device.online }], open_alert_id: alerts.find((a) => a.condition_key === `backup:${m.id}` && a.status !== "resolved")?.id ?? null,
+    days,
+  };
+}
+const emptyRules = { failure: [], warning: [], success: [], otherwise: "warning" };
+const backupSources = [
+  { key: "windows_server_backup", name: "Windows Server Backup", platform: "Windows", summary: "The agent reads the backup event log on the server.", channels: ["agent", "webhook"], job_label: "Backup", job_hint: "Leave empty for every backup on the server.", schedule: { type: "interval", hours: 26 }, webhook: emptyRules },
+  { key: "sql_server", name: "Microsoft SQL Server", platform: "Windows", summary: "A report step added to each backup job posts the result.", channels: ["webhook", "agent", "email"], job_label: "Agent job", job_hint: "The SQL Server Agent job name.", schedule: { type: "interval", hours: 26 }, webhook: emptyRules, email: emptyRules },
+  { key: "generic", name: "Generic (your own rules)", platform: "Any", summary: "Anything that can send an email, a webhook, or an SNMP trap, with your own rules.", channels: ["email", "webhook"], job_label: "Job", job_hint: "Text that identifies the job in the message.", schedule: { type: "interval", hours: 26 }, email: emptyRules, webhook: emptyRules },
+];
+
+// ---------------------------------------------------------------- device detail
+
+const tzName: Record<string, string> = { SRA: "(UTC-07:00) Mountain Time (US & Canada)", HVD: "(UTC-08:00) Pacific Time (US & Canada)", BWL: "(UTC-05:00) Eastern Time (US & Canada)" };
+const mac = (d: DemoDevice, n = 0) => (d.is_virtual ? "00:15:5D" : "02:4B:3E").concat(":", hex(`mac${d.id}${n}`, 6).toUpperCase().match(/../g)!.join(":"));
+const lan = (d: DemoDevice) => d.local_ips[0]!;
+const dcIp = (d: DemoDevice) => named(`${clientCode(d)}-DC01`).local_ips[0]!;
+
+function systemInventory(d: DemoDevice) {
+  const ip = lan(d);
+  const gateway = ip.split(".").slice(0, 3).concat("1").join(".");
+  const bios = d.is_virtual ? { vendor: "Microsoft Corporation", version: "Hyper-V UEFI Release v4.1", date: "2024-03-06" }
+    : d.manufacturer === "Dell Inc." ? { vendor: "Dell Inc.", version: d.model === "OptiPlex 5090" ? "1.29.0" : "1.14.0", date: d.model === "OptiPlex 5090" ? "2025-06-10" : "2025-08-12" }
+      : d.manufacturer === "LENOVO" ? { vendor: "LENOVO", version: "N47ET21W (1.08 )", date: "2025-07-22" } : { vendor: "HP", version: "W70 Ver. 01.05.02", date: "2025-09-03" };
+  const diskSize = d.metrics?.volumes[0]?.total ?? (shortName(d) === "WS-102" ? 512 : 256) * GB;
+  return {
+    bios,
+    disks: [{ model: d.is_virtual ? "Microsoft Virtual Disk" : `NVMe PC SSD ${Math.round(diskSize / GB) >= 1000 ? "1TB" : `${Math.round(diskSize / GB)}GB`}`, size: diskSize, media_type: "SSD", serial: d.is_virtual ? null : hex(`disk${d.id}`, 16).toUpperCase(), health: "Healthy" }],
+    nics: [{
+      name: isLaptop(d) ? "Wi-Fi" : "Ethernet",
+      description: d.is_virtual ? "Microsoft Hyper-V Network Adapter" : isLaptop(d) ? "Intel(R) Wi-Fi 7 BE200 320MHz" : "Intel(R) Ethernet Connection (17) I219-LM",
+      mac: mac(d), ips: [ip, `fe80::${hex(`v6${d.id}`, 4)}:${hex(`v6b${d.id}`, 4)}:${hex(`v6c${d.id}`, 4)}:${hex(`v6d${d.id}`, 4)}`], gateway,
+      dns: shortName(d) === "DC01" ? ["127.0.0.1", ip] : [dcIp(d)], dhcp: !isServer(d), speed_bps: d.is_virtual ? 10_000_000_000 : isLaptop(d) ? 2_402_000_000 : 1_000_000_000,
+    }],
+    gpus: [{ name: d.is_virtual ? "Microsoft Hyper-V Video" : d.model === "OptiPlex 5090" ? "Intel(R) UHD Graphics 630" : "Intel(R) Graphics", driver_version: d.is_virtual ? "10.0.20348.1" : "32.0.101.6874" }],
+    bitlocker: [{ volume: "C:", protection_status: encrypted(d) ? "On" : "Off" }],
+    tpm: d.is_virtual ? { present: false } : { present: true, version: "2.0" },
+    secure_boot: true,
+  };
+}
+
+function avStatus(d: DemoDevice) {
+  const off = d.trait === "avoff";
+  return {
+    am_service_enabled: true, antivirus_enabled: true, antispyware_enabled: true, realtime_enabled: !off, behavior_monitor_enabled: !off, ioav_enabled: true, nis_enabled: !off,
+    tamper_protected: !isServer(d), running_mode: "Normal", engine_version: "1.1.25110.1", product_version: "4.18.25110.2",
+    signature_version: d.online ? "1.443.512.0" : "1.443.468.0", signature_updated_at: d.online ? hoursAgo(1 + (d.id % 5)) : daysAgo(1.2), signature_age_days: d.online ? 0 : 1,
+    quick_scan_at: d.online ? hoursAgo(8 + (d.id % 14)) : daysAgo(1.4), full_scan_at: daysAgo(4 + (d.id % 9)),
+  };
+}
+const avPreferences = (d: DemoDevice) => ({ cloud_protection: "advanced", pua_protection: "enabled", network_protection: isServer(d) ? "audit" : "enabled" });
+function avInfo(d: DemoDevice) {
+  const asr = devicePolicy(d).config.antivirus?.asr_rules ?? {};
+  return {
+    product: "Microsoft Defender Antivirus", status: avStatus(d), other_products: [], preferences: avPreferences(d), policy_locks: [],
+    asr_rules: Object.entries(asr).map(([id, action]) => ({ id, action })), asr_exclusions: null,
+  };
+}
+
+function agentUpdate(d: DemoDevice) {
+  const behind = d.agent_version !== "0.1.30";
+  return {
+    current_version: d.agent_version, newest_version: "0.1.30", target_version: behind ? "0.1.30" : null, source: behind ? "rollout" : null,
+    state: behind ? "pending" : "current", reason: behind ? "the device is offline; it updates when it reconnects" : null, requested: null,
+    policy: { auto: true, pin_version: null, window: { enabled: true, days: [1, 2, 3, 4, 5], start: "01:00", end: "05:00" } },
+    last_attempt: behind
+      ? { version: "0.1.30", from_version: "0.1.29", source: "rollout", status: "offered", reason: null, offers: 1, failures: 0, offered_at: daysAgo(1.1), started_at: null, finished_at: null, next_offer_at: null }
+      : { version: "0.1.30", from_version: "0.1.29", source: "rollout", status: "succeeded", reason: null, offers: 1, failures: 0, offered_at: daysAgo(9 - (d.id % 3) * 0.5), started_at: daysAgo(9 - (d.id % 3) * 0.5), finished_at: daysAgo(9 - (d.id % 3) * 0.5 - 0.002), next_offer_at: null },
+  };
+}
+
+const deviceNotes: Record<number, string> = {
+  [SRA_FS01.id]: "Scans share grows fast during tax season. Archive anything older than three years to the NAS before April.",
+  [HVD_APP01.id]: "DentaChart database server. Restart the database service only after 6 PM Pacific unless the clinic agrees.",
+  [BWL_WS102.id]: "Dispatch desk 2. Turned off when the night shift is not staffed.",
+};
+
+function detail(d: DemoDevice) {
+  const pol = devicePolicy(d);
+  const own = patches.filter((p) => p.device_id === d.id);
+  const applied = appliedPolicies(d);
+  const { trait: _trait, ...row } = d;
+  return {
+    ...row,
+    machine_id: hex(`machine${d.id}`, 32), mac_addresses: [mac(d)], timezone: tzName[clientCode(d)] ?? null, last_inventory_at: d.online ? hoursAgo(2 + (d.id % 5)) : daysAgo(1.1),
+    notes: deviceNotes[d.id] ?? null, av: avInfo(d), inventory: { system: systemInventory(d) }, policy_version_applied: 14,
+    isolation_changed_at: null, isolation_changed_by_name: null, software_count: softwareByDevice.get(d.id)!.length,
+    patches_pending: own.filter((p) => p.status === "pending").length, patches_approved: own.filter((p) => p.status === "approved").length,
+    patches_failed: own.filter((p) => p.status === "failed").length, jobs_active: jobs.filter((j) => j.device_id === d.id && ACTIVE_JOB.includes(j.status)).length,
+    open_tickets: 0, credential_count: 0, connected: d.online, safe_mode: false, connected_since: d.online ? hoursAgo(2 + (d.id % 7) * 3) : null,
+    effective_policy: { id: pol.policy_id, name: pol.policy_name, policies: applied.length, agent_version: 3 },
+    folder_path: folderPath(d), netbox_url: null, agent_update: agentUpdate(d), policy_overrides: overrides[d.id] ?? null,
+  };
+}
+const listRow = (d: DemoDevice) => {
+  const { trait: _trait, ...row } = d;
+  return row;
+};
+
+/** 24-hour (or 1-hour, 7-day) performance samples. */
+function metricSeries(d: DemoDevice, hours: number) {
+  const step = hours <= 1 ? 60 : hours <= 24 ? 300 : 3600;
+  const end = d.online ? Date.now() : Date.parse(d.last_seen_at);
+  const start = Date.now() - hours * 3600_000;
+  const m = d.metrics;
+  const cpuBase = d.trait === "busy" ? 52 : 6 + (d.id % 7);
+  const memBase = m ? (m.mem_used / m.mem_total) * 100 : 45;
+  const vol = m?.volumes[0];
+  const diskNow = vol ? ((vol.total - vol.free) / vol.total) * 100 : 60;
+  const items: { ts: string; cpu: number; mem: number; disk: number; rx: number; tx: number }[] = [];
+  for (let t = Math.ceil(start / (step * 1000)) * step * 1000; t <= end; t += step * 1000) {
+    const hoursBack = (Date.now() - t) / 3600_000;
+    const local = new Date(t).getUTCHours() - 7; // the clients work US hours
+    const workday = local >= 8 && local <= 17 ? 1 : 0.35;
+    const n = frac(d.id, Math.floor(t / (step * 1000)));
+    let cpu = cpuBase * (isServer(d) ? 1 : workday) + n * 9 + (n > 0.97 ? 35 : 0);
+    if (d.trait === "busy" && hoursBack < 2.2) cpu = 84 + n * 12;
+    const mem = d.trait === "busy" && hoursBack < 3 ? 89 + n * 3 : memBase - 4 + n * 6 + (isServer(d) ? 0 : workday * 6);
+    // Disk fills slowly; the low-disk file server climbs through the day.
+    const disk = diskNow - (d.trait === "lowdisk" ? hoursBack * 0.05 : hoursBack * 0.004);
+    items.push({
+      ts: new Date(t).toISOString(), cpu: Math.round(Math.min(100, cpu) * 10) / 10, mem: Math.round(Math.min(100, mem) * 10) / 10, disk: Math.round(disk * 10) / 10,
+      rx: Math.round((m?.net_rx_bps ?? 20_000) * 8 * (0.4 + n * 1.2 * workday)), tx: Math.round((m?.net_tx_bps ?? 8_000) * 8 * (0.4 + frac(n) * workday)),
+    });
+  }
+  return { items, total: items.length };
+}
+
+function desktopPreview(d: DemoDevice) {
+  const cfg = devicePolicy(d).resolved.desktop_preview;
+  return {
+    enabled: !!cfg.enabled, interval_minutes: cfg.interval_minutes, notify_user: cfg.notify_user, keep: cfg.keep, retention_hours: 24, online: d.online, supported: true,
+    agent_version: d.agent_version,
+    // Pictures need a live device, so every preview reads as "nobody at the console" or "locked".
+    state: d.online ? { status: isServer(d) ? "no_user" : "locked", message: "", user: isServer(d) ? "" : d.last_user ?? "", reported_at: minutesAgo(2 + (d.id % 4)) } : null,
+    items: [], pending_since: null,
+  };
+}
+
+function customFields(d: DemoDevice) {
+  const field = (id: number, key: string, label: string, type: string, value: string | boolean | null, by: string | null, description = "") => ({
+    id, key, label, type, options: [], description, required: false, technicians: "edit", scripts: "read", value, has_value: value !== null && value !== "",
+    source: by ? "technician" : value !== null ? "script" : null, updated_at: value !== null ? daysAgo(30 + (d.id % 40)) : null, updated_by_name: by,
+  });
+  const location = isServer(d) ? "Server closet, rack 1" : clientCode(d) === "HVD" && d.folder_id === 8 ? `Operatory ${(d.id % 4) + 1}` : isLaptop(d) ? "Mobile" : "Main office";
+  return [
+    field(1, "asset_tag", "Asset tag", "text", `BL-${clientCode(d)}-${String(1040 + d.id * 7).padStart(5, "0")}`, PRIYA.name),
+    field(2, "location", "Location", "text", location, MARCUS.name),
+    field(3, "warranty_expires", "Warranty expires", "date", d.is_virtual ? null : day(120 + (hash(d.id, "w") % 600)), null, "Filled in by the warranty lookup script."),
+    field(4, "backup_verified", "Backup restore tested", "checkbox", isServer(d) ? d.id % 2 === 1 : null, isServer(d) ? JORDAN.name : null),
+  ];
+}
+
+// ---------------------------------------------------------------- activity feed
+
+export type ActivityRow = {
+  id: number; ts: string; kind: string; severity: string; message: string; device_id: number | null; device_name: string | null; client_id: number | null;
+  client_name: string | null; user_name: string | null; data: Record<string, unknown> | null;
+};
+export const activities: ActivityRow[] = [];
+function activity(ts: string, kind: string, severity: string, message: string, d: DemoDevice | null, opts: { clientId?: number; user?: string | null; data?: Record<string, unknown> } = {}) {
+  const clientId = d?.client_id ?? opts.clientId ?? null;
+  activities.push({
+    id: 0, ts, kind, severity, message, device_id: d?.id ?? null, device_name: d?.hostname ?? null, client_id: clientId,
+    client_name: clients.find((c) => c.id === clientId)?.name ?? null, user_name: opts.user ?? null, data: opts.data ?? null,
+  });
+}
+const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
+const alertSeverity = (s: string) => (s === "critical" || s === "major" ? "error" : "warning");
+for (const a of alerts) {
+  const d = devById(a.device_id) ?? null;
+  activity(a.triggered_at, "alert.triggered", alertSeverity(a.severity), `Alert: ${a.title}`, d, { clientId: a.client_id ?? undefined, data: { alert_id: a.id } });
+  if (a.resolved_at) activity(a.resolved_at, "alert.reset", "success", `Alert reset: ${a.title}`, d, { clientId: a.client_id ?? undefined, data: { alert_id: a.id } });
+}
+for (const t of threats) {
+  activity(t.detected_at!, "threat.detected", t.status === "active" ? "error" : "warning", `Threat detected: ${t.name} (${cap(t.severity)}, ${cap(t.status === "removed" ? "active" : t.status)})`, devById(t.device_id)!);
+}
+for (const j of jobs) {
+  if (j.kind === "patch_scan" || !j.finished_at) continue;
+  const d = devById(j.device_id)!;
+  activity(j.finished_at, `job.${j.status}`, j.status === "success" ? "success" : "error", `${j.name} ${j.status === "success" ? "completed" : j.status}${j.error ? `: ${j.error}` : ""}`, d,
+    { user: userById(j.created_by)?.name ?? null, data: { job_id: j.id, kind: j.kind, source: j.source } });
+  if (j.kind === "patch_install") {
+    const failed = j.status === "failed" ? 1 : 0;
+    activity(after(j.finished_at, 1), "patch.installed", failed ? "warning" : "success", `Windows updates: ${2 - failed} installed, ${failed} failed`, d);
+  }
+}
+for (const s of sessions) {
+  const d = devById(s.device_id)!;
+  const by = userById(s.user_id)!.name;
+  activity(s.created_at, "remote.requested", "info", `Remote control requested by ${by}${s.reason ? `: ${s.reason}` : ""}`, d, { user: by, data: { session_id: s.id } });
+  if (s.status === "ended") activity(s.ended_at!, "remote.ended", "info", `Remote control ended by ${by}`, d, { user: by, data: { session_id: s.id } });
+  if (s.status === "failed") activity(s.ended_at!, "remote.failed", "warning", `Remote control could not start. ${s.error}`, d, { user: by, data: { session_id: s.id } });
+  if (s.status === "expired") activity(s.ended_at!, "remote.failed", "warning", "Remote control request expired without a connection being accepted.", d, { user: by, data: { session_id: s.id, expired: true } });
+}
+activity(hoursAgo(26), "device.offline", "warning", "BWL-WS-102 went offline", BWL_WS102);
+activity(hoursAgo(7), "backup.failed", "error", "Backup failed: Offsite copy of BWL-FS01 (Job finished with errors: 2 files could not be read because they were in use.)", null, { clientId: 3, data: { backup_monitor_id: 3 } });
+activity(daysAgo(1.2), "agent.update_offered", "info", "Agent update to 0.1.30 offered (rollout); the device is offline, so it updates when it reconnects", BWL_WS102);
+activity(daysAgo(1.6), "device.recovery_key_stored", "success", "BitLocker recovery key stored for C:", HVD_LT202);
+activity(hoursAgo(2.4), "fields.updated", "info", "Custom field Location changed", SRA_LT201, { user: MARCUS.name });
+activities.sort(byNewest("ts"));
+activities.forEach((a, i) => (a.id = 90_000 - i));
+
+// ---------------------------------------------------------------- keep the device rows in step
+
+function syncDevice(d: DemoDevice) {
+  const own = patches.filter((p) => p.device_id === d.id);
+  const count = (s: string) => own.filter((p) => p.status === s).length;
+  const installed = own.map((p) => p.installed_at).filter(Boolean).sort() as string[];
+  d.patch_summary.pending = count("pending");
+  d.patch_summary.approved = count("approved");
+  d.patch_summary.failed = count("failed");
+  d.patch_summary.rejected = count("rejected");
+  if (installed.length) d.patch_summary.last_install_at = installed[installed.length - 1]!;
+  d.open_alerts = alerts.filter((a) => a.device_id === d.id && a.status !== "resolved").length;
+  d.active_threats = threats.filter((t) => t.device_id === d.id && (t.status === "active" || t.status === "failed")).length;
+}
+devices.forEach(syncDevice);
+
+// ---------------------------------------------------------------- device list filters
+
+const healthRank: Record<string, number> = { unhealthy: 0, attention: 1, unknown: 2, healthy: 3 };
+const truthy = (v: string | null) => (v === null ? null : v === "true" || v === "1");
+function matchesDeviceFilters(d: DemoDevice, get: (k: string) => string | null): boolean {
+  const bool = (k: string, value: boolean) => {
+    const want = truthy(get(k));
+    return want === null || want === value;
+  };
+  const approval = get("approval") || "approved";
+  if (approval !== "all" && d.approval !== approval) return false;
+  if (get("role") && d.role !== get("role")) return false;
+  if (get("health") && !get("health")!.split(",").includes(d.health)) return false;
+  if (get("os") && !`${d.os_name} ${d.os_version}`.toLowerCase().includes(get("os")!.toLowerCase())) return false;
+  if (get("tag") && !d.tags.includes(get("tag")!)) return false;
+  if (get("folder_id")) {
+    const f = folderById(Number(get("folder_id")));
+    if (f && f.kind !== "global" && !subtree(f.id).has(d.folder_id ?? -1)) return false;
+  }
+  if (get("policy_id") && !appliedPolicies(d).some((l) => String(l.policy_id) === get("policy_id"))) return false;
+  const titles = () => softwareByDevice.get(d.id)!.map((s) => s.name.toLowerCase());
+  if (get("software") && !titles().some((t) => t.includes(get("software")!.toLowerCase()))) return false;
+  if (get("missing_software") && titles().some((t) => t.includes(get("missing_software")!.toLowerCase()))) return false;
+  if (get("patch") && !patches.some((p) => p.device_id === d.id && p.update_id === get("patch") && p.status !== "installed")) return false;
+  const text = (get("q") ?? "").trim().toLowerCase();
+  if (text && ![d.hostname, d.display_name, d.last_user, d.serial, d.os_name, d.client_name, ...d.local_ips].some((v) => (v ?? "").toLowerCase().includes(text))) return false;
+  return bool("online", d.online) && bool("reboot_pending", d.reboot_pending) && bool("isolated", d.isolation_desired || d.isolation_actual)
+    && bool("maintenance", d.in_maintenance) && bool("virtual", d.is_virtual) && bool("threats", d.active_threats > 0) && bool("alerts", d.open_alerts > 0)
+    && bool("patches_pending", d.patch_summary.pending > 0) && bool("patches_failed", d.patch_summary.failed > 0);
+}
+function deviceList(ctx: Ctx) {
+  const q = ctx.query;
+  let rows = devices.filter((d) => inClient(ctx, d.client_id) && matchesDeviceFilters(d, (k) => q.get(k)));
+  const group = groups.find((g) => String(g.id) === q.get("group_id"));
+  if (group) rows = rows.filter((d) => matchesDeviceFilters(d, (k) => group.filters[k] ?? null));
+  const sort = q.get("sort") || "";
+  const desc = sort.startsWith("-");
+  const key = sort.replace(/^-/, "");
+  const value = (d: DemoDevice): string | number => {
+    switch (key) {
+      case "client": return d.client_name;
+      case "os": return d.os_name;
+      case "last_seen_at": return d.last_seen_at;
+      case "health": return healthRank[d.health] ?? 9;
+      case "last_user": return d.last_user ?? "";
+      case "role": return d.role;
+      case "created_at": return d.created_at;
+      default: return d.hostname;
+    }
+  };
+  rows = [...rows].sort((a, b) => {
+    const x = value(a);
+    const y = value(b);
+    const c = typeof x === "number" && typeof y === "number" ? x - y : String(x).localeCompare(String(y), undefined, { numeric: true });
+    return (desc ? -c : c) || a.hostname.localeCompare(b.hostname);
+  });
+  return paged(rows.map(listRow), ctx);
+}
+
+// ---------------------------------------------------------------- what needs a live device
+
+const actionNames: Record<string, string> = {
+  reboot: "Restarting devices", shutdown: "Shutting down devices", inventory: "Refreshing inventory", patch_scan: "Scanning for updates",
+  patch_install: "Installing patches", av_scan: "Antivirus scans", av_update: "Updating definitions", av_threat_action: "Acting on threats",
+  av_enable: "Turning on Defender protections", software_install: "Installing software", software_uninstall: "Uninstalling software",
+  software_upgrade: "Upgrading software", process_kill: "Ending processes", list_processes: "Listing processes", run: "Running scripts",
+  isolate: "Lockdown", release: "Lockdown", update_agent: "Agent updates",
+};
+const actionUnavailable = (action: string) => unavailable(actionNames[action] ?? "This action");
+
+function remember(kind: string, severity: string, message: string, d: DemoDevice | null, clientId: number | null, data: Record<string, unknown> | null) {
+  activities.unshift({
+    id: newId(), ts: nowIso(), kind, severity, message, device_id: d?.id ?? null, device_name: d?.hostname ?? null, client_id: clientId,
+    client_name: clients.find((c) => c.id === clientId)?.name ?? null, user_name: ALEX.name, data,
+  });
+}
+
+// ---------------------------------------------------------------- routes
+
+export function register() {
+  // Devices
+  get("/rmm/devices", deviceList);
+  get("/rmm/devices/:id", (c) => detail(find(devices, c.params.id!, "device")));
+  get("/rmm/devices/:id/metrics", (c) => metricSeries(find(devices, c.params.id!, "device"), Math.min(168, Math.max(1, Number(c.query.get("hours") || 24)))));
+  get("/rmm/devices/:id/software", (c) => {
+    const rows = softwareByDevice.get(find(devices, c.params.id!, "device").id)!;
+    return list(rows, c, { search: ["name", "publisher", "package_id"] });
+  });
+  get("/rmm/devices/:id/policy", (c) => devicePolicy(find(devices, c.params.id!, "device")));
+  get("/rmm/devices/:id/threats", (c) => {
+    const d = find(devices, c.params.id!, "device");
+    const statuses = qList(c, "status");
+    return paged(threats.filter((t) => t.device_id === d.id && (!statuses || statuses.includes(t.status))).sort(byNewest("detected_at")).map(threatRow), c);
+  });
+  get("/rmm/devices/:id/encryption", (c) => encryption(find(devices, c.params.id!, "device")));
+  get("/rmm/devices/:id/desktop-preview", (c) => desktopPreview(find(devices, c.params.id!, "device")));
+  on("POST", "/rmm/devices/:id/desktop-preview/capture", () => { throw unavailable("Desktop preview capture"); });
+  get("/rmm/devices/:id/custom-fields", (c) => {
+    const items = customFields(find(devices, c.params.id!, "device"));
+    return { items, total: items.length };
+  });
+  on("POST", "/rmm/devices/:id/custom-fields/:key/reveal", () => { throw unavailable("Showing secret fields"); });
+  get("/rmm/devices/:id/ghost", (c) => {
+    const d = find(devices, c.params.id!, "device");
+    const pol = devicePolicy(d);
+    return {
+      available: d.online, code: d.online ? "" : "offline", reason: d.online ? "" : "The device is offline.", totp_enabled: true, policy_name: pol.policy_name,
+      policy_id: pol.policy_id, policy: pol.resolved.ghost, switches: { host_tools: true, terminal: true }, open: null, tickets: [],
+      device: { id: d.id, name: d.hostname, client_id: d.client_id, os: `${d.os_name} ${d.os_version}`, last_user: d.last_user, role: d.role },
+    };
+  });
+  on("POST", "/rmm/devices/:id/ghost", () => { throw unavailable("Ghost Shell"); });
+  on("POST", "/rmm/devices/:id/actions", (c) => { throw actionUnavailable(String(c.body?.action ?? "")); });
+  on("POST", "/rmm/devices/:id/run", () => { throw unavailable("Running scripts"); });
+  on("POST", "/rmm/devices/:id/isolate", () => { throw unavailable("Lockdown"); });
+  on("POST", "/rmm/devices/:id/release", () => { throw unavailable("Lockdown"); });
+  on("POST", "/rmm/devices/:id/remote", () => { throw unavailable("Remote control"); });
+  on("POST", "/rmm/devices/:id/bitlocker", () => { throw unavailable("Turning BitLocker on"); });
+  on("POST", "/rmm/devices/:id/update-agent", () => { throw unavailable("Agent updates"); });
+  on("POST", "/rmm/devices/:id/netbox-sync", () => { throw unavailable("NetBox sync"); });
+  on("POST", "/rmm/devices/bulk", (c) => {
+    const action = String(c.body?.action ?? "");
+    if (["approve", "reject", "maintenance", "end_maintenance", "move_folder"].includes(action)) throw notSaved();
+    throw actionUnavailable(action);
+  });
+
+  // Folders, groups, policies
+  get("/rmm/device-folders", (c) => {
+    const items = folderList(qNum(c, "client_id"));
+    return { items, total: items.length };
+  });
+  get("/rmm/groups", (c) => list(groups, c, { defaultSort: "name" }));
+  get("/rmm/groups/:id", (c) => find(groups, c.params.id!, "group"));
+  get("/rmm/policies", (c) => list(policies(), c, { defaultSort: "name" }));
+  get("/rmm/policies/:id", (c) => policyDetail(c.params.id!));
+  get("/rmm/asr-rules", () => ({ items: asrCatalog, total: asrCatalog.length }));
+
+  // Alerts
+  get("/rmm/alerts", (c) => {
+    const status = c.query.get("status") || "active";
+    const severities = qList(c, "severity");
+    const text = qText(c);
+    const rows = alerts.map(alertRow).filter((a) =>
+      inClient(c, a.client_id)
+      && (!qNum(c, "device_id") || a.device_id === qNum(c, "device_id"))
+      && (!qNum(c, "id") || a.id === qNum(c, "id"))
+      && (status === "all" || (status === "active" ? a.status !== "resolved" : a.status === status))
+      && (!severities || severities.includes(a.severity))
+      && (!text || `${a.title} ${a.message ?? ""} ${a.device_name ?? ""}`.toLowerCase().includes(text)))
+      .sort((a, b) => Number(a.status === "resolved") - Number(b.status === "resolved") || (severityRank[a.severity] ?? 4) - (severityRank[b.severity] ?? 4) || b.triggered_at.localeCompare(a.triggered_at));
+    return paged(rows, c);
+  });
+  on("POST", "/rmm/alerts/:id/ack", (c) => {
+    const a = find(alerts, c.params.id!, "alert");
+    if (a.status === "open") {
+      Object.assign(a, { status: "acknowledged", acknowledged_at: nowIso(), acknowledged_by: ALEX.id });
+      remember("alert.acknowledged", "info", `Alert acknowledged by ${ALEX.name}: ${a.title}`, devById(a.device_id) ?? null, a.client_id, { alert_id: a.id });
+    }
+    return { ok: true };
+  });
+  on("POST", "/rmm/alerts/:id/resolve", (c) => {
+    const a = find(alerts, c.params.id!, "alert");
+    if (a.status !== "resolved") {
+      Object.assign(a, { status: "resolved", resolved_at: nowIso() });
+      const d = devById(a.device_id) ?? null;
+      if (d) syncDevice(d);
+      remember("alert.reset", "success", `Alert resolved by ${ALEX.name}: ${a.title}`, d, a.client_id, { alert_id: a.id });
+    }
+    return { ok: true };
+  });
+  on("POST", "/rmm/alerts/:id/ticket", () => { throw notSaved(); });
+
+  // Patching
+  get("/rmm/patches", (c) => {
+    const statuses = qList(c, "status");
+    const severities = qList(c, "severity");
+    const kind = c.query.get("kind");
+    const deviceId = qNum(c, "device_id");
+    const updateId = c.query.get("update_id");
+    const text = qText(c);
+    const rows = patches.filter((p) => {
+      const d = devById(p.device_id)!;
+      return inClient(c, d.client_id) && (!deviceId || p.device_id === deviceId) && (!updateId || p.update_id === updateId)
+        && (kind !== "os" && kind !== "software" || p.kind === kind) && (!statuses || statuses.includes(p.status)) && (!severities || severities.includes(p.severity))
+        && (!text || `${p.title} ${p.kb ?? ""} ${p.update_id}`.toLowerCase().includes(text));
+    });
+    if (deviceId || updateId) {
+      const sevRank = ["critical", "important", "moderate", "low", "unspecified"];
+      return paged([...rows].sort((a, b) => sevRank.indexOf(a.severity) - sevRank.indexOf(b.severity) || a.title.localeCompare(b.title) || a.id - b.id).map(patchRow), c);
+    }
+    return paged(patchUpdates(rows), c);
+  });
+  on("POST", "/rmm/patches/decide", (c) => {
+    const body = c.body ?? {};
+    const action = String(body.action ?? "");
+    if (!["approve", "reject", "reset"].includes(action)) throw new DemoError(400, "action must be approve, reject, or reset", "bad_request");
+    const ids: number[] = Array.isArray(body.ids) ? body.ids.map(Number) : [];
+    const targets = ids.length
+      ? patches.filter((p) => ids.includes(p.id))
+      : patches.filter((p) => p.update_id === body.update_id && (!body.kind || p.kind === body.kind) && (!body.client_id || devById(p.device_id)!.client_id === Number(body.client_id)));
+    let updated = 0;
+    for (const p of targets) {
+      if (p.status === "installed") continue;
+      p.status = action === "approve" ? "approved" : action === "reject" ? "rejected" : "pending";
+      p.decided_by = action === "reset" ? null : ALEX.name;
+      if (action === "approve") p.error = null;
+      updated++;
+    }
+    new Set(targets.map((p) => p.device_id)).forEach((id) => syncDevice(devById(id)!));
+    if (updated && action !== "reset") {
+      const first = targets[0]!;
+      remember(`patch.${action === "approve" ? "approved" : "rejected"}`, "info", `${action === "approve" ? "Approved" : "Rejected"} ${first.title} on ${updated} ${updated === 1 ? "device" : "devices"}`,
+        targets.length === 1 ? devById(first.device_id)! : null, targets.length === 1 ? devById(first.device_id)!.client_id : null, null);
+    }
+    let ruleId: number | undefined;
+    if (body.rule && body.update_id && action !== "reset") {
+      const first = targets[0];
+      ruleId = newId();
+      patchRules.unshift({
+        id: ruleId, action, match_type: "update", match: String(body.update_id).toLowerCase(), kind: first?.kind ?? body.kind ?? "os", kb: first?.kb ?? null, title: first?.title ?? null,
+        global: !!body.rule.global, note: body.rule.note || null, policies: (body.rule.policy_ids ?? []).map((id: number) => ({ id, name: policyDef(id)?.name ?? `Policy ${id}` })),
+        created_by: ALEX.id, created_at: nowIso(), updated_at: nowIso(), created_by_name: ALEX.name,
+      });
+    }
+    return { updated, ...(ruleId ? { rule_id: ruleId, rule_updated: 0 } : {}) };
+  });
+  get("/rmm/patch-rules", (c) => {
+    const action = c.query.get("action");
+    const items = patchRules.filter((r) => !action || r.action === action);
+    return { items, total: items.length };
+  });
+  on("POST", "/rmm/patch-rules", (c) => {
+    const b = c.body ?? {};
+    const id = newId();
+    patchRules.unshift({
+      id, action: b.action, match_type: b.match_type, match: String(b.match ?? "").toLowerCase(), kind: b.match_type === "severity" ? "os" : null, kb: /^kb\d+$/i.test(b.match ?? "") ? String(b.match).toUpperCase() : null,
+      title: null, global: !!b.global, note: b.note || null, policies: (b.policy_ids ?? []).map((pid: number) => ({ id: pid, name: policyDef(pid)?.name ?? `Policy ${pid}` })),
+      created_by: ALEX.id, created_at: nowIso(), updated_at: nowIso(), created_by_name: ALEX.name,
+    });
+    return { id, updated: 0 };
+  });
+  on("PATCH", "/rmm/patch-rules/:id", (c) => {
+    const r = find(patchRules, c.params.id!, "rule");
+    const b = c.body ?? {};
+    Object.assign(r, {
+      ...(b.global !== undefined ? { global: !!b.global } : {}), ...(b.note !== undefined ? { note: b.note || null } : {}),
+      ...(b.policy_ids ? { policies: b.policy_ids.map((pid: number) => ({ id: pid, name: policyDef(pid)?.name ?? `Policy ${pid}` })) } : {}), updated_at: nowIso(),
+    });
+    return { updated: 0 };
+  });
+  on("DELETE", "/rmm/patch-rules/:id", (c) => {
+    const i = patchRules.findIndex((r) => String(r.id) === c.params.id);
+    if (i < 0) throw new DemoError(404, "rule not found", "not_found");
+    patchRules.splice(i, 1);
+    return { ok: true };
+  });
+
+  // Antivirus and threats
+  get("/rmm/antivirus", (c) => {
+    const text = qText(c);
+    const rows = devices.filter((d) => inClient(c, d.client_id) && (!text || d.hostname.toLowerCase().includes(text)))
+      .sort((a, b) => b.active_threats - a.active_threats || Number(a.av_realtime) - Number(b.av_realtime) || a.hostname.localeCompare(b.hostname))
+      .map((d) => {
+        const av = avInfo(d);
+        return {
+          id: d.id, client_id: d.client_id, client_name: d.client_name, device_name: d.hostname, online: d.online, role: d.role, health: d.health,
+          isolation_actual: d.isolation_actual, isolation_desired: d.isolation_desired, product: av.product, status: av.status, other_products: av.other_products,
+          preferences: av.preferences, policy_locks: av.policy_locks, active_threats: d.active_threats, total_threats: threats.filter((t) => t.device_id === d.id).length,
+          defender_managed: devicePolicy(d).config.antivirus?.manage === true,
+        };
+      });
+    return paged(rows, c);
+  });
+  get("/rmm/threats", (c) => {
+    const statuses = qList(c, "status") ?? ["active", "failed"];
+    const rows = threats.map(threatRow).filter((t) => inClient(c, t.client_id) && statuses.includes(t.status) && (!qNum(c, "device_id") || t.device_id === qNum(c, "device_id")))
+      .sort(byNewest("detected_at"));
+    return paged(rows, c);
+  });
+
+  // Software inventory
+  get("/rmm/software", (c) => {
+    const titles = new Map<string, { name: string; publisher: string | null; devices: number; versions: Set<string>; latest_version: string | null; package_id: string | null; icon_hash: null }>();
+    for (const d of devices) {
+      if (!inClient(c, d.client_id)) continue;
+      for (const s of softwareByDevice.get(d.id)!) {
+        const key = s.name.replace(/^7-Zip [\d.]+ /, "7-Zip ");
+        const t = titles.get(key) ?? { name: key === "7-Zip (x64)" ? "7-Zip (x64)" : s.name, publisher: s.publisher, devices: 0, versions: new Set<string>(), latest_version: null, package_id: s.package_id, icon_hash: null };
+        t.devices++;
+        if (s.version) t.versions.add(s.version);
+        titles.set(key, t);
+      }
+    }
+    const text = qText(c);
+    const rows = [...titles.values()].map((t) => {
+      const versions = [...t.versions].sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+      return { ...t, versions: versions.length, latest_version: versions[0] ?? null };
+    }).filter((t) => !text || `${t.name} ${t.publisher ?? ""}`.toLowerCase().includes(text));
+    const sort = c.query.get("sort") || "-devices";
+    const key = sort.replace(/^-/, "") as "name" | "devices" | "publisher" | "versions";
+    rows.sort((a, b) => {
+      const x = a[key] ?? "";
+      const y = b[key] ?? "";
+      const cmp = typeof x === "number" && typeof y === "number" ? x - y : String(x).localeCompare(String(y));
+      return (sort.startsWith("-") ? -cmp : cmp) || a.name.localeCompare(b.name);
+    });
+    return paged(rows, c);
+  });
+  get("/rmm/software/devices", (c) => {
+    const name = c.query.get("name") ?? "";
+    const rows = devices.filter((d) => inClient(c, d.client_id)).flatMap((d) => softwareByDevice.get(d.id)!
+      .filter((s) => s.name === name || (name.startsWith("7-Zip") && s.name.startsWith("7-Zip")))
+      .map((s) => ({ device_id: d.id, device_name: d.hostname, client_id: d.client_id, client_name: d.client_name, online: d.online, version: s.version, install_date: s.install_date, source: s.source, package_id: s.package_id })));
+    return paged(rows, c);
+  });
+  get("/rmm/choco/packages", () => {
+    const items = softwareUpdates.map((u) => ({
+      id: u.id, name: u.title, category: u.category, listed: true, devices: devices.filter((d) => installedKeys(d).includes(u.key)).length, seen_as: catalog[u.key]?.name ?? null,
+    }));
+    return { items, total: items.length };
+  });
+  get("/rmm/choco/search", () => ({ items: [], total: 0 }));
+
+  // Jobs
+  get("/rmm/jobs", (c) => {
+    const status = c.query.get("status");
+    const statuses = status === "active" ? ACTIVE_JOB : status ? status.split(",") : null;
+    const text = qText(c);
+    const rows = jobs.filter((j) => {
+      const d = devById(j.device_id)!;
+      return inClient(c, d.client_id) && (!qNum(c, "device_id") || j.device_id === qNum(c, "device_id")) && (!statuses || statuses.includes(j.status))
+        && (!c.query.get("kind") || j.kind === c.query.get("kind")) && (!c.query.get("source") || j.source === c.query.get("source"))
+        && (!qNum(c, "script_id") || j.script_id === qNum(c, "script_id")) && (!text || `${j.name} ${d.hostname}`.toLowerCase().includes(text));
+    }).sort(byNewest("created_at")).map(jobRow);
+    return paged(rows, c);
+  });
+  get("/rmm/jobs/:id", (c) => {
+    const j = find(jobs, c.params.id!, "job");
+    return { ...jobRow(j), output: j.output, result: j.result, payload: j.payload, device_online: devById(j.device_id)!.online };
+  });
+  on("POST", "/rmm/jobs/:id/cancel", () => { throw unavailable("Canceling jobs"); });
+
+  // Remote sessions
+  get("/rmm/remote/settings", () => ({
+    enabled: true, rendezvous_address: "remote.brightline-it.example", relay_address: "remote.brightline-it.example", server_key: null, session_ttl_seconds: 600,
+    device_token_check: true, effective_rendezvous: "remote.brightline-it.example:21116", effective_relay: "remote.brightline-it.example:21117", effective_key: null,
+    key_source: "file", api_url: "https://kajigger.brightline-it.example", token_public_key: null, ready: true, not_ready_reason: null, devices_pending: 0,
+    devices_pending_offline: 0, config_changed_at: daysAgo(40), packages: null,
+  }));
+  get("/rmm/remote/sessions", (c) => {
+    const status = c.query.get("status");
+    const statuses = status === "open" ? ["arming", "armed", "launched", "connected"] : status ? status.split(",") : null;
+    const rows = sessions.map(sessionRow).filter((s) => inClient(c, s.client_id) && (!qNum(c, "device_id") || s.device_id === qNum(c, "device_id")) && (!statuses || statuses.includes(s.status)))
+      .sort(byNewest("created_at"));
+    return paged(rows, c);
+  });
+  get("/rmm/remote/sessions/:id", (c) => sessionRow(find(sessions, c.params.id!, "session")));
+  get("/rmm/remote/sessions/:id/chat", (c) => {
+    const s = find(sessions, c.params.id!, "session");
+    const items = (chats[s.id] ?? []).map((m, i) => ({
+      id: i + 1, sender: m.sender, sender_name: m.sender_name, body: m.body, sent_at: after(s.connected_at ?? s.created_at, m.offset), received_at: after(s.connected_at ?? s.created_at, m.offset + 1),
+    }));
+    return { items, total: items.length };
+  });
+  on("POST", "/rmm/remote/sessions/:id/end", () => { throw unavailable("Remote control"); });
+  on("POST", "/rmm/remote/sessions/:id/launch", () => { throw unavailable("Remote control"); });
+  on("POST", "/rmm/remote/sessions/:id/transfer", () => { throw unavailable("File transfer"); });
+  get("/rmm/remote/viewer", () => ({ published: false, version: null, size: null, download_url: null, scheme: null }));
+
+  // Ghost Shell: no workspaces in the demo.
+  get("/rmm/ghost/settings", () => ({ host_tools: true, terminal: true }));
+  on("*", "/rmm/ghost/:id/:op", () => { throw unavailable("Ghost Shell"); });
+
+  // BitLocker keys
+  get("/rmm/recovery-keys", (c) => {
+    const text = qText(c);
+    const active = c.query.get("active");
+    const rows = recoveryKeys.map(keyRow).filter((k) =>
+      inClient(c, k.client_id) && (!qNum(c, "device_id") || k.device_id === qNum(c, "device_id"))
+      && (active === null || active === "" || k.active === (active === "1")) && (c.query.get("orphaned") !== "1" || !k.device_exists)
+      && (!text || k.protector_id.toLowerCase().startsWith(text) || `${k.device_name} ${k.serial ?? ""} ${k.client_name ?? ""}`.toLowerCase().includes(text)))
+      .sort((a, b) => a.device_name.localeCompare(b.device_name) || Number(b.active) - Number(a.active));
+    return paged(rows, c);
+  });
+  on("POST", "/rmm/recovery-keys/:id/reveal", () => { throw unavailable("Showing recovery keys"); });
+
+  // Agent updates (the device card and the Update now dialog)
+  get("/rmm/agent-updates/overview", () => ({
+    releases: ["0.1.30", "0.1.29"].map((version, i) => ({
+      id: 30 - i, version, os: "windows", arch: "x86_64", sha256: hex(`build${version}`, 64), size: 9_830_000 - i * 41_000, active: true, created_at: daysAgo(12 + i * 21), has_tray: true,
+      devices_on: devices.filter((d) => d.agent_version === version).length, offered: i ? 22 : 22, started: i ? 22 : 21, succeeded: i ? 22 : 21, failed: 0, rolled_back: 0,
+      rollout: {
+        id: 30 - i, version, os: "windows", arch: "x86_64", stage: "all", state: "active", pilot_group_id: null, pilot_group_name: null, pilot_percent: 10, max_failures: 2,
+        auto_promote_hours: 48, halted_reason: null, started_at: daysAgo(11 + i * 21), promoted_at: daysAgo(9 + i * 21), created_by_name: ALEX.name,
+      },
+    })),
+    versions: ["0.1.30", "0.1.29"].map((version) => ({ version, os: "windows", devices: devices.filter((d) => d.agent_version === version).length, online: devices.filter((d) => d.agent_version === version && d.online).length })),
+    attention: [], devices: devices.length, requested: 0,
+  }));
+
+  // Backups
+  get("/rmm/backups", (c) => {
+    const state = c.query.get("state");
+    const text = qText(c);
+    const deviceId = qNum(c, "device_id");
+    const problem = ["failed", "blocked", "missed", "warning"];
+    const rows = monitorSeeds.map(monitorRow).filter((m) =>
+      inClient(c, m.client_id) && (!deviceId || m.devices.some((x) => x.id === deviceId) || m.agent_device_id === deviceId)
+      && (!state || (state === "problem" ? problem.includes(m.health) : m.health === state))
+      && (!text || `${m.name} ${m.job_match} ${m.client_name} ${m.source_name}`.toLowerCase().includes(text)))
+      .sort((a, b) => Number(problem.includes(b.health)) - Number(problem.includes(a.health)) || a.name.localeCompare(b.name));
+    return { ...paged(rows, c), unmatched: 0 };
+  });
+  get("/rmm/backups/:id", (c) => monitorRow(find(monitorSeeds, c.params.id!, "backup monitor")));
+  get("/rmm/backups/:id/runs", (c) => {
+    const runs = runsByMonitor.get(find(monitorSeeds, c.params.id!, "backup monitor").id)!;
+    const status = c.query.get("status");
+    return { ...paged(runs.filter((r) => !status || r.status === status), c), kept_days: 400 };
+  });
+  get("/rmm/backups/:id/runs/:run", (c) => {
+    const runs = runsByMonitor.get(find(monitorSeeds, c.params.id!, "backup monitor").id)!;
+    return { ...find(runs, c.params.run!, "result"), raw: "" };
+  });
+  get("/rmm/backups/:id/setup", () => { throw unavailable("Backup setup instructions"); });
+  on("POST", "/rmm/backups/:id/collect", () => { throw unavailable("Collecting backup results"); });
+  on("POST", "/rmm/backups/:id/test", () => { throw unavailable("Testing backup rules"); });
+  get("/rmm/backup-sources", () => ({ items: backupSources, total: backupSources.length }));
+  get("/rmm/backup-unmatched", () => ({ items: [], total: 0, kept_days: 30 }));
+  get("/rmm/backup-settings", () => ({
+    email_address: "backups@kajigger.brightline-it.example", shared_address: "backups@kajigger.brightline-it.example", base_address: "kajigger.brightline-it.example",
+    defaults: { severity: "major", failures_to_alert: 1, alert_warning: false, notify: true, create_ticket: false, timezone: "America/Denver" }, company_timezone: "America/Denver",
+    snmp: { listening: false, configured: "", host: "", port: "162" },
+  }));
+}

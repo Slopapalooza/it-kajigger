@@ -9,6 +9,7 @@ server/web/dist/*
 !server/web/dist/.placeholder
 web/node_modules/
 web/dist/
+web/demo-dist/
 agent/target/
 *.exe
 *.log
