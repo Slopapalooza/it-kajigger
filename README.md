@@ -9,7 +9,7 @@ without per-device licensing or a vendor cloud in the middle. The interface puts
 puts the fix next to the problem. The PSA data model is adapted from [ITFlow](https://github.com/itflow-org/itflow), and
 infrastructure lives in a standard, unmodified [NetBox](https://github.com/netbox-community/netbox).
 
-**[Try the demo](https://slopapalooza.github.io/it-kajigger/)**: the web interface with a fictional MSP and its clients, running
+**[Try the demo](https://itkajigger.com/)**: the web interface with a fictional MSP and its clients, running
 entirely in your browser. Nothing you change is saved, and features that need a real device, such as remote control, are
 switched off.
 

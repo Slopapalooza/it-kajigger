@@ -1,6 +1,6 @@
 # The browser-only demo
 
-The demo at https://slopapalooza.github.io/it-kajigger/ is the real web UI with a fake API that runs in the browser.
+The demo at https://itkajigger.com/ is the real web UI with a fake API that runs in the browser.
 GitHub Pages hosts only static files, so there is no server, database, or agent behind it. Everything shown belongs to
 a fictional MSP, Brightline IT, and its clients Summit Ridge Accounting, Harborview Dental, and Bluewater Logistics.
 
@@ -19,9 +19,8 @@ a fictional MSP, Brightline IT, and its clients Summit Ridge Accounting, Harborv
 
 `npm run build:demo` (in `web/`) runs `vite build --mode demo`. In that mode:
 
-- `vite.config.ts` sets the base path to `/it-kajigger/` (`KAJIGGER_DEMO_BASE` overrides it), writes to `web/demo-dist`,
-  and copies `index.html` to `404.html`. Pages serves `404.html` for any path without a file, so a deep link such as
-  `/it-kajigger/c/1/devices/5` loads the app, and the router opens the page. The app keeps its normal URLs this way;
+- `vite.config.ts` writes to `web/demo-dist` and copies `index.html` to `404.html`. Pages serves `404.html` for any
+  path without a file, so a deep link such as `/c/1/devices/5` loads the app, and the router opens the page. The app keeps its normal URLs this way;
   a hash router would have needed a second set of links.
 - `main.tsx` passes the base path to the router and, only when `import.meta.env.MODE` is `"demo"`, imports
   `src/demo/install.ts` before the first render. That file replaces `fetch` for `/api/v1/...` with the fake API.
@@ -30,17 +29,19 @@ a fictional MSP, Brightline IT, and its clients Summit Ridge Accounting, Harborv
 - `SystemBanners.tsx` shows a slim banner saying that the data is fictional and nothing is saved.
 
 The workflow `.github/workflows/demo.yml` builds the demo on every push to `main` that touches `web/` and deploys it
-with the official Pages actions. It needs Pages turned on once: Settings > Pages > Build and deployment > Source:
-"GitHub Actions".
+with the official Pages actions. Pages is set up in Settings > Pages: Source "GitHub Actions" and the custom domain
+`itkajigger.com`. The demo is served from the site root. To serve it under a path instead, such as
+`https://<owner>.github.io/it-kajigger/` without a custom domain, set `KAJIGGER_DEMO_BASE=/it-kajigger/` for the
+build step.
 
 To look at it locally as Pages serves it:
 
 ```sh
 cd web && npm run build:demo && npm run preview:demo
-# then open http://localhost:4173/it-kajigger/
+# then open http://localhost:4173/
 ```
 
-`npm run dev:demo` runs the same demo with hot reload at http://localhost:5173/it-kajigger/.
+`npm run dev:demo` runs the same demo with hot reload at http://localhost:5173/.
 
 ## Updating the fixtures
 

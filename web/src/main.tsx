@@ -100,7 +100,7 @@ function scopedRoutes() {
   );
 }
 
-/** The path the app is served under: "/" normally, "/it-kajigger/" for the demo build on GitHub Pages (vite.config.ts). */
+/** The path the app is served under: "/" unless KAJIGGER_DEMO_BASE sets another path for the demo build (vite.config.ts). */
 const ROUTER_BASE = import.meta.env.BASE_URL.replace(/\/$/, "") || "/";
 
 // Reuse the root across hot reloads in development (creating a second root on the same node breaks React).
