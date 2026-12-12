@@ -2,7 +2,7 @@
 
 use std::ptr::null_mut;
 
-use windows_sys::Win32::Foundation::{LocalFree, SYSTEMTIME};
+use windows_sys::Win32::Foundation::LocalFree;
 use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::{LookupAccountSidW, PSID, SID_NAME_USE};
 
@@ -24,17 +24,6 @@ pub fn filetime_to_rfc3339(ft: u64) -> Option<String> {
     let nanos = (i128::from(ft) - EPOCH_DIFF) * 100;
     let t = time::OffsetDateTime::from_unix_timestamp_nanos(nanos).ok()?;
     Some(kajigger_common::timefmt::format_rfc3339(t))
-}
-
-/// A SYSTEMTIME in UTC as RFC 3339.
-pub fn systemtime_to_rfc3339(st: &SYSTEMTIME) -> Option<String> {
-    let month = time::Month::try_from(st.wMonth as u8).ok()?;
-    let date = time::Date::from_calendar_date(i32::from(st.wYear), month, st.wDay as u8).ok()?;
-    let clock =
-        time::Time::from_hms_milli(st.wHour as u8, st.wMinute as u8, st.wSecond as u8, st.wMilliseconds).ok()?;
-    Some(kajigger_common::timefmt::format_rfc3339(
-        time::PrimitiveDateTime::new(date, clock).assume_utc(),
-    ))
 }
 
 /// `DOMAIN\name` for a SID, or the `S-1-...` form when it has no name.

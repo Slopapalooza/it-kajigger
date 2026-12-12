@@ -49,7 +49,7 @@ const workstationPolicy = `{
     "message": "This computer has been isolated from the network by your IT provider because of a security issue. Please contact support."
   },
   "remote": {"enabled": true, "access": "prompt_if_signed_in", "clipboard": true, "file_transfer": true, "audio": true},
-  "ghost": {"enabled": true, "read": ["events", "services", "printers", "processes"], "write": ["services", "printers", "processes"],
+  "ghost": {"enabled": true, "read": ["events", "services", "printers", "processes", "registry", "files"], "write": ["services", "printers", "processes", "registry", "files"],
             "terminal": "system", "require_code": false, "notice": "none", "hours": 4}
 }`
 
@@ -100,7 +100,7 @@ const serverPolicy = `{
     "message": "This server has been isolated from the network by your IT provider because of a security issue."
   },
   "remote": {"enabled": true, "access": "unattended", "clipboard": true, "file_transfer": true, "audio": true},
-  "ghost": {"enabled": true, "read": ["events", "services", "printers", "processes"], "write": ["services", "printers", "processes"],
+  "ghost": {"enabled": true, "read": ["events", "services", "printers", "processes", "registry", "files"], "write": ["services", "printers", "processes", "registry", "files"],
             "terminal": "system", "require_code": false, "notice": "none", "hours": 4}
 }`
 

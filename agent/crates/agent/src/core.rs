@@ -225,6 +225,7 @@ pub fn allowed_while_pending(message: &AgentMessage) -> bool {
         | AgentMessage::GhostState(_)
         | AgentMessage::GhostResult(_)
         | AgentMessage::GhostTermOut(_)
+        | AgentMessage::GhostFileOut(_)
         | AgentMessage::SnmpTrap(_)
         | AgentMessage::SnmpRelayState(_)
         | AgentMessage::BitlockerEscrow(_)
@@ -917,6 +918,8 @@ impl Core {
     /// because a user who holds `status.json` with an opportunistic lock can stall its replacement.
     pub fn write_tray_status(&self) {
         let policy = self.policy();
+        // A tray the policy turns off is not asked for anything (protocol section 7.1).
+        crate::traylink::hub().set_tray_enabled(policy.config.tray.enabled);
         let isolated = self.isolation_actual();
         let status = TrayStatus {
             company_name: policy.config.tray.company_name.clone(),

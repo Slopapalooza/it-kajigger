@@ -11,6 +11,7 @@
 //! Nothing here creates a desktop, captures a window or the screen, or sends
 //! input anywhere but the agent's own pseudoconsole.
 
+mod files;
 mod journal;
 mod ops;
 mod processes;
@@ -19,6 +20,8 @@ mod processes;
 mod events;
 #[cfg(windows)]
 mod printers;
+#[cfg(windows)]
+mod registry;
 #[cfg(windows)]
 mod services;
 #[cfg(windows)]
@@ -161,10 +164,16 @@ fn grant_from(m: &GhostMessage, now: Instant) -> Grant {
 
 impl Ghost {
     pub fn new(data_dir: &Path) -> Ghost {
+        files::init(data_dir);
         Ghost {
             state: Mutex::new(State::default()),
             journal: journal::Journal::open(&data_dir.join("ghost-ops")),
         }
+    }
+
+    /// Whether the open grant of a workspace still covers a panel: for streams that outlive the call that began them.
+    pub fn allows(&self, workspace: i64, generation: u64, panel: &str, change: bool) -> Result<(), String> {
+        check_grant(&self.lock().grants, workspace, generation, panel, change)
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -269,6 +278,9 @@ pub fn handle_message(core: &Arc<Core>, m: GhostMessage) {
             if ends_terminals(replaced, &grant) {
                 ghost.close_terminals(Some(m.workspace_id));
             }
+            if replaced {
+                files::transfer::end_workspace(m.workspace_id);
+            }
             log::info!(
                 target: "ghost",
                 "workspace {} (generation {}) open for {} ({}): read {:?}, change {:?}, terminal {}",
@@ -303,6 +315,7 @@ pub fn handle_message(core: &Arc<Core>, m: GhostMessage) {
             };
             if removed.is_some() {
                 ghost.close_terminals(Some(m.workspace_id));
+                files::transfer::end_workspace(m.workspace_id);
             }
             if removed.is_some() {
                 log::info!(target: "ghost", "workspace {} closed: {}", m.workspace_id, clean_label(m.reason.as_deref().unwrap_or("by the server")));
@@ -370,9 +383,11 @@ async fn sweep(core: Arc<Core>) {
             }
             (ids, done)
         };
+        files::transfer::purge();
         for (id, generation) in expired {
             log::info!(target: "ghost", "workspace {id} expired");
             core.ghost.close_terminals(Some(id));
+            files::transfer::end_workspace(id);
             core.send_durable(state_frame(
                 id,
                 generation,
@@ -527,6 +542,11 @@ pub fn handle_call(core: &Arc<Core>, call: GhostCall) {
         log::info!(target: "ghost", "workspace {}: change {op_id} finished: {:?}", call.workspace_id, outcome.status);
         core.send_durable(result_frame(&call, outcome));
     });
+}
+
+/// `ghost_file`: a Files panel transfer's data and control (protocol 11.4).
+pub fn handle_file(core: &Arc<Core>, f: kajigger_common::protocol::GhostFile) {
+    files::transfer::handle_file(core, f);
 }
 
 fn term_state(core: &Core, t: &GhostTerm, state: GhostTermState, error: impl Into<String>) {
@@ -734,7 +754,7 @@ mod tests {
     #[test]
     fn a_grant_keeps_only_known_panels_and_writes_it_can_read() {
         let g = grant_from(
-            &open(&["events", "services", "registry"], &["services", "printers"], false),
+            &open(&["events", "services", "unknown"], &["services", "printers"], false),
             Instant::now(),
         );
         assert_eq!(

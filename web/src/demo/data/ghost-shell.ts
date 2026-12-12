@@ -536,10 +536,46 @@ function resolve(h: Host, name: string): { ip: string; fqdn: string; up: boolean
   return null;
 }
 
-// A small pretend disk.
-type Entry = { name: string; dir?: boolean; size?: number; at?: number };
-function fsOf(t: Term): Map<string, { path: string; entries: Entry[] }> {
-  const h = t.h;
+// A small pretend disk, the same one the Files panel shows and changes (ghost-files.ts).
+export type Entry = {
+  name: string; dir?: boolean; size?: number; at?: number;
+  /** For the Files panel: a link (listed with its target, never followed), attributes, and a file only in the cloud. */
+  link?: { type: "junction" | "symlink" | "mount"; target: string };
+  attrs?: string[];
+  cloud?: boolean;
+  /** An uploaded file's bytes; any other file's content is made up from its name and size. */
+  data?: Uint8Array;
+};
+export type Disk = Map<string, { path: string; entries: Entry[] }>;
+const disks = new Map<number, Disk>();
+
+/**
+ * A device's pretend disk: made once, then kept, so what the Files panel changes shows in the terminal too. The print
+ * spool folder always shows the queue as it is now.
+ */
+export function diskOf(h: Host): Disk {
+  const fresh = seedDisk(h);
+  const disk = disks.get(h.d.id) ?? fresh;
+  disks.set(h.d.id, disk);
+  const spool = "c:\\windows\\system32\\spool\\printers";
+  disk.set(spool, fresh.get(spool)!);
+  return disk;
+}
+
+/** What the terminal's `dir` shows: hidden items are left out, as Windows does. */
+function fsOf(t: Term): Disk {
+  const out: Disk = new Map();
+  for (const [k, v] of diskOf(t.h)) out.set(k, { path: v.path, entries: v.entries.filter((e) => !e.attrs?.includes("hidden")) });
+  return out;
+}
+
+/** The text of the few files the terminal can show (`type`, `Get-Content`), for the Files panel's downloads. */
+export function knownText(h: Host, path: string): string | null {
+  const f = FILES[path.toLowerCase()];
+  return f ? f({ h } as Term) : null;
+}
+
+function seedDisk(h: Host): Disk {
   const d = h.d;
   const old = (days: number) => Date.now() - days * 86400_000;
   const L = lobOf(h.code);
@@ -577,6 +613,67 @@ function fsOf(t: Term): Map<string, { path: string; entries: Entry[] }> {
   }));
   add("C:\\Windows\\Temp", [{ name: "MpCmdRun.log", size: 41_210, at: old(0.4) }, { name: "itkj-update.log", size: 1_877, at: old(9) }]);
   add("C:\\WINDOWS\\system32\\config\\systemprofile", dirs("AppData", "Desktop"));
+
+  // Hidden and system items, links, and files that are listed but never read: what the Files panel shows besides.
+  const hs = ["hidden", "system"];
+  const GiB = 1024 ** 3;
+  map.get("c:\\")!.entries.push(
+    { name: "Documents and Settings", dir: true, at: old(400), attrs: hs, link: { type: "junction", target: "C:\\Users" } },
+    { name: "pagefile.sys", size: (d.role === "server" ? 8 : 4) * GiB, at: old(2), attrs: ["hidden", "system", "archive"] },
+    ...(d.role === "workstation" ? [{ name: "hiberfil.sys", size: 6 * GiB, at: old(2), attrs: ["hidden", "system", "archive"] }] : []),
+    { name: "swapfile.sys", size: 16 * 1024 ** 2, at: old(2), attrs: ["hidden", "system", "archive"] },
+  );
+  map.get("c:\\users")!.entries.push(
+    { name: "All Users", dir: true, at: old(400), attrs: hs, link: { type: "symlink", target: "C:\\ProgramData" } },
+    { name: "Default", dir: true, at: old(400), attrs: ["hidden", "read_only"] },
+    { name: "Default User", dir: true, at: old(400), attrs: hs, link: { type: "junction", target: "C:\\Users\\Default" } },
+  );
+  add("C:\\Users\\Default", dirs("AppData", "Desktop", "Documents"));
+  map.get(home.toLowerCase())!.entries.push(
+    { name: "AppData", dir: true, at: old(90), attrs: ["hidden"] },
+    { name: "Application Data", dir: true, at: old(90), attrs: hs, link: { type: "junction", target: `${home}\\AppData\\Roaming` } },
+    { name: "NTUSER.DAT", size: 3_407_872, at: old(0.1), attrs: ["hidden", "archive"] },
+    ...(d.role === "workstation" ? [{ name: "Synced Files", dir: true, at: old(80) }] : []),
+  );
+  add(`${home}\\AppData`, dirs("Local", "LocalLow", "Roaming"));
+  add(`${home}\\AppData\\Roaming`, dirs("Microsoft"));
+  add(`${home}\\AppData\\Roaming\\Microsoft`, dirs("Credentials", "Protect", "Windows").map((e) => ({ ...e, attrs: ["system"] })));
+  add(`${home}\\AppData\\Roaming\\Microsoft\\Credentials`, [{ name: "DFBE70A7E5CC19A398EBF1B96859CE5D", size: 11_874, at: old(30), attrs: hs }]);
+  if (d.role === "workstation") {
+    add(`${home}\\Synced Files`, [
+      { name: "Team budget 2027.xlsx", size: 228_311, at: old(2), cloud: true, attrs: ["archive", "cloud_only"] },
+      { name: "Onboarding checklist.docx", size: 61_440, at: old(40), cloud: true, attrs: ["archive", "cloud_only"] },
+      { name: "Phone list.txt", size: 1_204, at: old(9), attrs: ["archive", "pinned"] },
+    ]);
+  }
+  add("C:\\Windows\\System32\\config", [
+    ...dirs("RegBack", "systemprofile"),
+    ...["DEFAULT", "SAM", "SECURITY", "SOFTWARE", "SYSTEM"].map((name, i) => ({ name, size: [786_432, 65_536, 32_768, 98_041_856, 18_350_080][i], at: old(0.01), attrs: ["archive"] })),
+  ]);
+  add("C:\\Windows\\System32\\config\\RegBack", []);
+  add("C:\\ProgramData\\ITKJ", [...dirs("ghost-staging", "logs"), { name: "agent.db", size: 2_310_144, at: old(0.01) }, { name: "device.key", size: 1_679, at: old(120) }]);
+  if (d.hostname.includes("DC")) {
+    map.get("c:\\windows")!.entries.push({ name: "NTDS", dir: true, at: old(500) });
+    add("C:\\Windows\\NTDS", [{ name: "ntds.dit", size: 41_943_040, at: old(0.01) }, { name: "edb.log", size: 10_485_760, at: old(0.01) }]);
+  }
+  // A file server's shares, with one folder large enough to page through.
+  if (d.hostname.includes("FS")) {
+    map.get("c:\\")!.entries.push({ name: "Shares", dir: true, at: old(300) });
+    add("C:\\Shares", dirs("Clients", "Public", "Scans"));
+    add("C:\\Shares\\Scans", Array.from({ length: 460 }, (_, i) => {
+      const at = old(0.05 + i * 0.37);
+      const t = new Date(at);
+      const two = (n: number) => String(n).padStart(2, "0");
+      const stamp = `${t.getFullYear()}-${two(t.getMonth() + 1)}-${two(t.getDate())} ${two(t.getHours())}${two(t.getMinutes())}`;
+      return { name: `Scan ${stamp}.pdf`, size: 90_000 + ((i * 104_729) % 2_400_000), at };
+    }));
+  }
+  for (const v of d.metrics?.volumes ?? []) {
+    if (v.name === "C:" || map.has(`${v.name.toLowerCase()}\\`)) continue;
+    const big = (name: string, gb: number, days: number) => ({ name, size: Math.round(gb * GiB), at: old(days) });
+    add(`${v.name}\\`, [...dirs("Archive", "Nightly"), { name: "README.txt", size: 312, at: old(200) }]);
+    add(`${v.name}\\Nightly`, [big(`${d.hostname} 2026-12-11.vhdx`, 212, 1), big(`${d.hostname} 2026-12-10.vhdx`, 209, 2)]);
+  }
   return map;
 }
 

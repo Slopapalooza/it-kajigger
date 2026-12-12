@@ -30,10 +30,28 @@ pub const OPS: &[Op] = &[
     op("printers.restart_spooler", "printers", true),
     op("processes.list", "processes", false),
     op("processes.kill", "processes", true),
+    op("registry.list", "registry", false),
+    op("registry.value", "registry", false),
+    op("registry.search", "registry", false),
+    op("registry.search_cancel", "registry", false),
+    op("registry.create_key", "registry", true),
+    op("registry.set_value", "registry", true),
+    op("registry.rename_value", "registry", true),
+    op("registry.delete_value", "registry", true),
+    op("registry.delete_key", "registry", true),
+    op("registry.restore_key", "registry", true),
+    op("files.drives", "files", false),
+    op("files.list", "files", false),
+    op("files.properties", "files", false),
+    op("files.hash", "files", false),
+    op("files.download", "files", false),
+    op("files.rename", "files", true),
+    op("files.delete", "files", true),
+    op("files.upload", "files", true),
 ];
 
 /// Panels a grant may name. Anything else in a grant is ignored.
-pub const PANELS: &[&str] = &["events", "services", "printers", "processes"];
+pub const PANELS: &[&str] = &["events", "services", "printers", "processes", "registry", "files"];
 
 pub fn lookup(name: &str) -> Option<Op> {
     OPS.iter().copied().find(|o| o.name == name)
@@ -118,6 +136,9 @@ pub fn run(call: &GhostCall, permit: Option<&SystemChange>) -> Outcome {
         "services" => super::services::run(op.name, call, permit),
         #[cfg(windows)]
         "printers" => super::printers::run(op.name, call, permit),
+        #[cfg(windows)]
+        "registry" => super::registry::run(op.name, call, permit),
+        "files" => super::files::run(op.name, call, permit),
         _ => Outcome::failed("this operation needs Windows"),
     }
 }
@@ -135,6 +156,10 @@ mod tests {
         assert!(lookup("services.control").unwrap().change);
         assert!(!lookup("events.query").unwrap().change);
         assert!(lookup("registry.write").is_none());
+        assert!(lookup("registry.set_value").unwrap().change);
+        assert!(!lookup("registry.search_cancel").unwrap().change);
+        assert!(lookup("files.upload").unwrap().change);
+        assert!(!lookup("files.download").unwrap().change);
     }
 
     #[test]

@@ -19,6 +19,13 @@ export type Printer = {
   name: string; status: string[]; jobs: number; driver: string; port: string; shared: boolean; share_name: string | null; location: string | null;
   comment: string | null; default_for: string[];
 };
+/** A printer the signed-in user connected for themselves (\\server\printer), as the agent lists it with the computer's. */
+export type UserPrinter = Omit<Printer, "status" | "jobs" | "driver" | "port"> & {
+  status: string[] | null; jobs: number | null; driver: string | null; port: string | null;
+  server: string | null; user: string; user_sid: string; source: "tray" | "registry";
+};
+/** How a signed-in user's own printers were read: by their tray helper, or from their profile when it did not answer. */
+export type UserSource = { user: string; sid: string; source: "tray" | "registry"; reason: string | null; error: string | null };
 export type Job = {
   id: number; document: string; owner: string; pages: number; pages_printed: number; size: number; submitted: string | null; status: string[];
   status_text: string | null; position: number;
@@ -38,6 +45,15 @@ type Svc = Service & { exe: string; args: string; user: string; cpu: number; mem
 type P = Proc & { base_cpu: number; service?: string; critical?: boolean };
 type J = Job & { started?: number };
 type Pr = Omit<Printer, "status" | "jobs">;
+/** The signed-in user's own printer connections, which live in their profile rather than the computer's. */
+type Own = {
+  /** DOMAIN\user and their SID. */
+  user: string; sid: string;
+  printers: { name: string; server: string; driver: string; port: string; location: string | null }[];
+  default: string | null;
+  /** Whether their tray helper runs; when it does not, the agent reads their connections from the registry. */
+  tray: boolean;
+};
 
 export type Host = {
   d: DemoDevice;
@@ -51,6 +67,8 @@ export type Host = {
   services: Svc[];
   procs: P[];
   printers: Pr[];
+  /** The signed-in user's own printers, or null when nobody is signed in. */
+  own: Own | null;
   jobs: Map<string, J[]>;
   events: Map<string, EventRow[]>;
   /** Spool files still on disk for each job id (C:\Windows\System32\spool\PRINTERS). */
@@ -94,6 +112,16 @@ const clientPrinters: Record<string, [string, string, number, string][]> = {
   BWL: [["Dispatch Laser", "Dispatch office", 250, "Microsoft IPP Class Driver"], ["Bay 2 Label Printer", "Warehouse bay 2", 251, "Generic / Text Only"]],
 };
 
+/** Each client's domain SID, for the signed-in users' SIDs. */
+const domainSid: Record<string, string> = {
+  SRA: "S-1-5-21-1913746002-2876403771-3364120543", HVD: "S-1-5-21-2240911637-1048736250-2718439906", BWL: "S-1-5-21-3091827364-1573920486-904216773",
+};
+export const sidOf = (code: string, user: string) =>
+  `${domainSid[code] ?? "S-1-5-21-1004336348-1177238915-682003330"}-${1100 + ([...user].reduce((a, c) => a * 31 + c.charCodeAt(0), 7) % 900)}`;
+
+/** A laptop whose user closed the tray helper: the agent lists their printers from the registry, without status or queues. */
+const noTray = new Set(["SRA-LT-201"]);
+
 export function hostFor(d: DemoDevice): Host {
   let h = hosts.get(d.id);
   if (!h) {
@@ -112,7 +140,7 @@ function build(d: DemoDevice): Host {
   const user = d.role === "server" ? null : (d.last_user?.split("\\")[1] ?? null);
   const h: Host = {
     d, code, user, lan, gateway: `${net}.1`, dc: `${base}.20.10`, fqdn: `${d.hostname}.${d.domain}`,
-    services: [], procs: [], printers: [], jobs: new Map(), events: new Map(), spoolFiles: new Set(), rand,
+    services: [], procs: [], printers: [], own: null, jobs: new Map(), events: new Map(), spoolFiles: new Set(), rand,
   };
   buildServices(h);
   buildProcesses(h);
@@ -265,7 +293,7 @@ function buildProcesses(h: Host) {
     ];
     if (h.code === "SRA") userProcs.push(["EXCEL.EXE", 0.4, 210, "\"C:\\Program Files\\Microsoft Office\\root\\Office16\\EXCEL.EXE\" \"C:\\Users\\" + h.user + "\\Documents\\Q4 estimates.xlsx\""]);
     let explorer = 0;
-    for (const [name, cpu, mem, cmd] of userProcs) {
+    for (const [name, cpu, mem, cmd] of userProcs.filter(([n]) => n !== "itkj-tray.exe" || !noTray.has(h.d.hostname))) {
       const pid = newPid(h);
       if (name === "explorer.exe") explorer = pid;
       h.procs.push({
@@ -355,13 +383,24 @@ function buildPrinters(h: Host) {
   if (d.role === "workstation" || r === "FS01") {
     (clientPrinters[h.code] ?? []).forEach(([name, location, octet, driver], i) => {
       const ip = `${net}.40.${octet}`;
+      // A workstation has the first printer installed for the computer. Its user connected to the others through the
+      // file server themselves, so those are in their profile, and one of them is their default.
+      if (d.role === "workstation" && i > 0) {
+        if (!h.user) return;
+        const server = `\\\\${h.code}-FS01`;
+        const conn = { name: `${server}\\${name.replace(/\s+/g, "")}`, server, driver, port: ip, location };
+        h.own ??= { user: `${h.code}\\${h.user}`, sid: sidOf(h.code, h.user), printers: [], default: conn.name, tray: !noTray.has(d.hostname) };
+        h.own.printers.push(conn);
+        return;
+      }
       h.printers.push({
         name, driver, port: r === "FS01" ? ip : `IPP_${ip}`, shared: r === "FS01", share_name: r === "FS01" ? name.replace(/\s+/g, "") : null, location,
-        comment: r === "FS01" ? "Shared from the file server" : null, default_for: i === 0 && h.user ? [`${h.code}\\${h.user}`] : [],
+        comment: r === "FS01" ? "Shared from the file server" : null, default_for: [],
       });
     });
   }
   for (const p of h.printers) h.jobs.set(p.name, []);
+  for (const p of h.own?.printers ?? []) h.jobs.set(p.name, []);
 
   // The front desk PC at Summit Ridge has a job stuck in the reception copier's queue, with two more waiting
   // behind it: the classic call that Ghost Shell fixes without interrupting anyone.
@@ -374,6 +413,12 @@ function buildPrinters(h: Host) {
       { id: 39, document: "Invoice 2026-118 - Bennett.pdf", owner: `${h.code}\\lbennett`, pages: 1, pages_printed: 0, size: 188_416, submitted: ago(9), status: [], status_text: "Waiting", position: 3 },
     ]);
     for (const id of [37, 38, 39]) h.spoolFiles.add(id);
+    // The tax room laser is shared from the file server, and the queue there is the server's: tross sees a
+    // colleague's job as well, and may only change their own.
+    h.jobs.set("\\\\SRA-FS01\\TaxRoomLaser", [
+      { id: 214, document: "Client organizer - Alvarez Family.pdf", owner: `${h.code}\\lbennett`, pages: 14, pages_printed: 0, size: 2_310_144, submitted: ago(41), status: ["paused"], status_text: "Paused", position: 1 },
+      { id: 216, document: "Extension request - Okafor.pdf", owner, pages: 4, pages_printed: 0, size: 601_088, submitted: ago(6), status: ["paused"], status_text: "Paused", position: 2 },
+    ]);
   }
   if (d.hostname === "HVD-WS-103" || d.hostname === "BWL-WS-101") {
     const name = h.code === "HVD" ? "Front Desk Laser" : "Dispatch Laser";
@@ -412,6 +457,8 @@ function tick(h: Host, printer: string) {
 function spoolerStarted(h: Host) {
   // A restarted spooler retries the job that was stuck, from its first page.
   for (const [printer, list] of h.jobs) {
+    // A user's connection queues on its print server, which this computer's spooler does not hold.
+    if (printer.startsWith("\\\\")) continue;
     for (const j of list) {
       if (j.status.includes("error")) Object.assign(j, { status: [], status_text: "Waiting", pages_printed: 0, started: undefined });
       else if (j.status.includes("printing")) Object.assign(j, { status: [], status_text: "Waiting", pages_printed: 0, started: undefined });
@@ -429,6 +476,59 @@ export function readPrinters(h: Host): { printers: Printer[]; spooler: { status:
     return { ...p, status, jobs: list.length };
   });
   return { printers, spooler: { status: sp.status, pid: sp.pid, start_type: sp.start_type } };
+}
+
+/** The Printers panel: the computer's printers, then the signed-in user's own, read by their tray helper or, when it
+ *  does not answer, from their profile in the registry. `Get-Printer` in the shell runs as SYSTEM and lists only the
+ *  computer's (readPrinters). */
+export function readPanelPrinters(h: Host): { printers: (Printer | UserPrinter)[]; spooler: ReturnType<typeof readPrinters>["spooler"]; users: UserSource[] } {
+  const { printers, spooler } = readPrinters(h);
+  const own = h.own;
+  if (!own) return { printers, spooler, users: [] };
+  // The tray reads its connections through this computer's spooler, so with the spooler stopped it fails too.
+  const running = spooler.status === "running";
+  const how: UserSource = !own.tray
+    ? { user: own.user, sid: own.sid, source: "registry", reason: "no_tray", error: null }
+    : running
+      ? { user: own.user, sid: own.sid, source: "tray", reason: null, error: null }
+      : { user: own.user, sid: own.sid, source: "registry", reason: "tray_failed", error: "The RPC server is unavailable. (os error 1722)" };
+  const mine: UserPrinter[] = own.printers.map((p) => {
+    const base = { name: p.name, shared: false, share_name: null, comment: null, default_for: own.default === p.name ? [own.user] : [], server: p.server, user: own.user, user_sid: own.sid };
+    if (how.source === "registry") return { ...base, status: null, jobs: null, driver: null, port: null, location: null, source: "registry" };
+    const list = tick(h, p.name);
+    const status = list.some((j) => j.status.includes("printing")) ? ["printing"] : ["ready"];
+    return { ...base, status, jobs: list.length, driver: p.driver, port: p.port, location: p.location, source: "tray" };
+  });
+  return { printers: [...printers, ...mine], spooler, users: [how] };
+}
+
+/** Why a user's printer cannot be reached through their tray, as the agent says it; null when it can. */
+function trayUnreachable(h: Host, sid: string, printer: string): string | null {
+  const own = h.own;
+  if (!own || own.sid !== sid || !own.tray) {
+    return "this printer belongs to a user, and the tray helper that reads their printers is not running in their session (they may have signed out, or it was closed)";
+  }
+  if (spoolerOf(h).status !== "running") return "The RPC server is unavailable. (os error 1722)";
+  if (!own.printers.some((p) => p.name.toLowerCase() === printer.toLowerCase())) return `${printer} is not one of this user's printer connections`;
+  return null;
+}
+
+/** A user's queue, read by their tray helper with their sign-in to the print server. */
+export function readUserJobs(h: Host, printer: string, sid: string): Outcome {
+  const why = trayUnreachable(h, sid, printer);
+  if (why) return { status: "failed", error: why, result: null };
+  return { status: "ok", error: null, result: { jobs: tick(h, printer).map(({ started: _s, ...j }) => j) } };
+}
+
+/** A job change on a user's printer, made by their tray helper: the print server lets them change only their own jobs. */
+export function userJobControl(h: Host, printer: string, sid: string, id: number, action: string): Outcome {
+  const why = trayUnreachable(h, sid, printer);
+  if (why) return { status: "failed", error: why, result: null };
+  const j = tick(h, printer).find((x) => x.id === id);
+  if (j && j.owner.toLowerCase() !== h.own!.user.toLowerCase()) {
+    return { status: "failed", error: `Access is denied. (os error 5). The user may only ${action} their own jobs on this printer unless the print server lets them manage its documents`, result: null };
+  }
+  return jobControl(h, printer, id, action);
 }
 
 export function readJobs(h: Host, printer: string): Outcome {

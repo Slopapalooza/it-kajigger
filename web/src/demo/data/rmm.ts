@@ -170,7 +170,7 @@ const policyDefs: PolicyDef[] = [
       tray: { enabled: true, help_request: true, company_name: "Brightline IT", support_phone: "(720) 555-0100", support_email: "help@brightline-it.example" },
       lockdown: { allow: [] },
       remote: { enabled: true, access: "prompt_if_signed_in" },
-      ghost: { enabled: true, read: ["events", "services", "printers", "processes"], write: ["services", "printers", "processes"], terminal: "system", require_code: false, notice: "tray", hours: 4 },
+      ghost: { enabled: true, read: ["events", "services", "printers", "processes", "registry", "files"], write: ["services", "printers", "processes", "registry", "files"], terminal: "system", require_code: false, notice: "tray", hours: 4 },
       desktop_preview: { enabled: true, interval_minutes: 5, notify_user: true, keep: 6 },
       agent_update: { auto: true, window: { enabled: true, days: [1, 2, 3, 4, 5], start: "01:00", end: "05:00" } },
     },

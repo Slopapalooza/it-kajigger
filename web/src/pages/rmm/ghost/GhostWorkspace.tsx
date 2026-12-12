@@ -2,7 +2,7 @@
 // account the work runs as; below it, IT-Kajigger's own panels and the terminal.
 import { useQuery } from "@tanstack/react-query";
 import {
-  Activity, ChevronLeft, Clock, Cpu, Ghost, Printer, ScrollText, ShieldCheck, SlidersHorizontal, SquareTerminal, Ticket, TriangleAlert, type LucideIcon,
+  Activity, ChevronLeft, Clock, Cpu, FileStack, FolderTree, Ghost, Printer, ScrollText, ShieldCheck, SlidersHorizontal, SquareTerminal, Ticket, TriangleAlert, type LucideIcon,
 } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import { Link, useParams, useSearchParams } from "react-router";
@@ -12,12 +12,14 @@ import { useInvalidate, useScope } from "@/lib/scope";
 import { fmtLeft, PANEL_LABEL, useEligibility, type Panel, type Workspace } from "./api";
 import ChangesPanel, { useOperations } from "./ChangesPanel";
 import EventsPanel from "./EventsPanel";
+import FilesPanel from "./FilesPanel";
 import PrintersPanel from "./PrintersPanel";
 import ProcessesPanel from "./ProcessesPanel";
+import RegistryPanel from "./RegistryPanel";
 import ServicesPanel from "./ServicesPanel";
 import TerminalPanel from "./TerminalPanel";
 
-const PANEL_ICON: Record<Panel, LucideIcon> = { events: ScrollText, services: SlidersHorizontal, printers: Printer, processes: Cpu };
+const PANEL_ICON: Record<Panel, LucideIcon> = { events: ScrollText, services: SlidersHorizontal, printers: Printer, processes: Cpu, registry: FolderTree, files: FileStack };
 type View = Panel | "terminal" | "changes";
 
 export default function GhostWorkspace() {
@@ -86,6 +88,8 @@ function WorkspaceView({ ws, onClosed }: { ws: Workspace; onClosed: (w: Workspac
 
   const panel: Record<View, ReactNode> = {
     events: <EventsPanel ws={ws} />, services: <ServicesPanel ws={ws} />, printers: <PrintersPanel ws={ws} />, processes: <ProcessesPanel ws={ws} />,
+    registry: <RegistryPanel ws={ws} />,
+    files: <FilesPanel ws={ws} />,
     terminal: <TerminalPanel ws={ws} />, changes: <ChangesPanel ws={ws} />,
   };
 

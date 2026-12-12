@@ -57,8 +57,8 @@ export default function GhostShellSection() {
         <PanelChoice
           path="write"
           label="Panels that can change things"
-          help="Starting and stopping services, canceling print jobs and restarting the spooler, ending processes. A panel that is not in the list above stays closed."
-          fallback={["services", "printers", "processes"]}
+          help="Starting and stopping services, canceling print jobs and restarting the spooler, ending processes, changing registry values and keys (each registry change is exported first, so it can be undone), and uploading, renaming, and deleting files. A panel that is not in the list above stays closed."
+          fallback={["services", "printers", "processes", "registry", "files"]}
         />
         <ChoiceSetting
           path="terminal"

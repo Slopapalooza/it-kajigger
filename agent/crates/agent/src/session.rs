@@ -571,6 +571,11 @@ async fn connection(core: &Arc<Core>, mut socket: Socket) -> SessionEnd {
                             crate::ghost::handle_term(core, t);
                         }
                     }
+                    ServerMessage::GhostFile(f) => {
+                        if core.is_approved() {
+                            crate::ghost::handle_file(core, f);
+                        }
+                    }
                     ServerMessage::SnmpRelay(message) => {
                         if core.is_approved() {
                             crate::snmp_relay::handle_message(core, message);
@@ -732,8 +737,9 @@ INJECTED","x":1}"#;
                 assert_eq!(h.policy_version, 0);
                 assert!(!h.isolation_actual);
                 assert_eq!(h.os_family, platform::os_family());
-                assert_eq!(h.capabilities.len(), 15);
+                assert_eq!(h.capabilities.len(), 16);
                 assert!(h.capabilities.iter().any(|c| c == "server_address"));
+                assert!(h.capabilities.iter().any(|c| c == "ghost_files"));
                 assert_eq!(h.server_url, core.config().server.as_str());
                 assert!(h.capabilities.iter().any(|c| c == "bitlocker_enable"));
                 assert!(h.capabilities.iter().any(|c| c == "software_icons"));

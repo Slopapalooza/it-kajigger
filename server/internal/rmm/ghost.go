@@ -64,9 +64,27 @@ var ghostOps = map[string]struct {
 	"printers.restart_spooler": {"printers", true},
 	"processes.list":           {"processes", false},
 	"processes.kill":           {"processes", true},
+	"registry.list":            {"registry", false},
+	"registry.value":           {"registry", false},
+	"registry.search":          {"registry", false},
+	"registry.search_cancel":   {"registry", false},
+	"registry.create_key":      {"registry", true},
+	"registry.set_value":       {"registry", true},
+	"registry.rename_value":    {"registry", true},
+	"registry.delete_value":    {"registry", true},
+	"registry.delete_key":      {"registry", true},
+	"registry.restore_key":     {"registry", true},
+	"files.drives":             {"files", false},
+	"files.list":               {"files", false},
+	"files.properties":         {"files", false},
+	"files.hash":               {"files", false},
+	"files.download":           {"files", false},
+	"files.rename":             {"files", true},
+	"files.delete":             {"files", true},
+	"files.upload":             {"files", true},
 }
 
-var ghostPanels = []string{"events", "services", "printers", "processes"}
+var ghostPanels = []string{"events", "services", "printers", "processes", "registry", "files"}
 
 // GhostPolicy is the policy section "ghost". Read it through resolved(), which fills in the defaults.
 type GhostPolicy struct {
@@ -100,7 +118,7 @@ func (g GhostPolicy) resolved() GhostPolicy {
 	}
 	g.Read = known(g.Read)
 	if g.Write == nil {
-		g.Write = []string{"services", "printers", "processes"}
+		g.Write = []string{"services", "printers", "processes", "registry", "files"}
 	}
 	write := []string{}
 	for _, p := range known(g.Write) {
@@ -405,6 +423,8 @@ func (m *module) decorateWorkspace(row map[string]any, viewer *auth.User) {
 	row["online"] = c != nil
 	// Whether the device's agent can start a terminal with the signed-in user's context (0.1.17 and later).
 	row["user_context"] = c != nil && c.caps[ghostUserContextCap]
+	// Whether the device's agent has the Files panel (0.1.32 and later).
+	row["files_supported"] = c != nil && c.caps[ghostFilesCap]
 	if uid, ok := row["user_id"].(int64); ok && viewer != nil {
 		row["is_mine"] = uid == viewer.ID
 	}
@@ -742,6 +762,7 @@ func (m *module) closeWorkspaceRow(ctx context.Context, wid, byUser int64, reaso
 		return false
 	}
 	m.ghost.endTerms(wid, reason)
+	endFileTransfers(wid, "the workspace closed: "+reason)
 	return tag.RowsAffected() > 0
 }
 
@@ -878,6 +899,12 @@ func truncate(s string, n int) string {
 // ---------------------------------------------------------------- operations
 
 func describeChange(op string, params, expect map[string]any) string {
+	if strings.HasPrefix(op, "registry.") {
+		return describeRegistryChange(op, params, expect)
+	}
+	if strings.HasPrefix(op, "files.") {
+		return describeFileChange(op, params, expect)
+	}
 	str := func(m map[string]any, k string) string { s, _ := m[k].(string); return s }
 	num := func(m map[string]any, k string) string {
 		if f, ok := m[k].(float64); ok {
@@ -903,7 +930,12 @@ func describeChange(op string, params, expect map[string]any) string {
 		if verb == "" {
 			verb = "Change"
 		}
-		return fmt.Sprintf("%s job %s on %s", verb, num(params, "job_id"), str(params, "printer"))
+		s := fmt.Sprintf("%s job %s on %s", verb, num(params, "job_id"), str(params, "printer"))
+		// A printer a user connected for themselves: the change goes through their tray helper.
+		if u := str(params, "user"); u != "" {
+			s += " (" + u + "'s printer)"
+		}
+		return s
 	case "printers.restart_spooler":
 		return "Restart the print spooler"
 	case "processes.kill":
@@ -961,12 +993,57 @@ func (m *module) callGhost(w http.ResponseWriter, r *http.Request) error {
 	if len(in.Params) > ghostMaxParams || len(in.Expect) > ghostMaxParams {
 		return httpx.BadRequest("parameters are limited to 64 KiB")
 	}
+	if err := ghostPanelAllowed(ws, in.Operation); err != nil {
+		return err
+	}
+	call := ghostSend{operation: in.Operation, params: in.Params, expect: in.Expect}
+	if op.panel == "registry" {
+		if err := registryCall(in.Operation, in.Params); err != nil {
+			return err
+		}
+		if op.change {
+			call.meta = registryCallMeta(in.Operation, in.Params, in.Expect)
+		}
+	}
+	if op.panel == "files" {
+		if call.wait, err = m.filesCall(r.Context(), ws, in.Operation, in.Params); err != nil {
+			return err
+		}
+	}
+	return m.sendGhost(w, r, ws, u, call)
+}
+
+// ghostPanelAllowed refuses an operation whose panel the workspace does not include, or a change to a read-only panel.
+func ghostPanelAllowed(ws *ghostWorkspace, operation string) error {
+	op, ok := ghostOps[operation]
+	if !ok {
+		return httpx.BadRequest("unknown operation")
+	}
 	if !slices.Contains(ws.Read, op.panel) {
 		return &httpx.Error{Status: http.StatusForbidden, Code: "PolicyDenied", Message: "the " + op.panel + " panel is not allowed in this workspace"}
 	}
 	if op.change && !slices.Contains(ws.Write, op.panel) {
 		return &httpx.Error{Status: http.StatusForbidden, Code: "PolicyDenied", Message: "the " + op.panel + " panel is read-only in this workspace"}
 	}
+	return nil
+}
+
+// ghostSend is one operation on its way to the device, after the checks of the route that sends it.
+type ghostSend struct {
+	operation      string
+	params, expect json.RawMessage
+	summary        string         // the change's line in the record; describeChange when empty
+	meta           map[string]any // audit details of a change, or nil
+	wait           time.Duration  // how long a read may take; ghostReadWait when zero
+}
+
+// sendGhost sends an operation in a workspace and answers with the device's result. A change is recorded and audited
+// before it is sent; a change that cannot be recorded is not sent (SEC-08).
+func (m *module) sendGhost(w http.ResponseWriter, r *http.Request, ws *ghostWorkspace, u *auth.User, s ghostSend) error {
+	if err := ghostPanelAllowed(ws, s.operation); err != nil {
+		return err
+	}
+	op := ghostOps[s.operation]
 	ctx := r.Context()
 	if !m.ghostSwitches(ctx).HostTools {
 		return &httpx.Error{Status: http.StatusConflict, Code: "PolicyDenied", Message: "an administrator has turned Ghost Shell off"}
@@ -985,21 +1062,30 @@ func (m *module) callGhost(w http.ResponseWriter, r *http.Request) error {
 		if err != nil {
 			return err
 		}
-		var params, expect map[string]any
-		_ = json.Unmarshal(in.Params, &params)
-		_ = json.Unmarshal(in.Expect, &expect)
-		summary := describeChange(in.Operation, params, expect)
+		summary := s.summary
+		if summary == "" {
+			var params, expect map[string]any
+			_ = json.Unmarshal(s.params, &params)
+			_ = json.Unmarshal(s.expect, &expect)
+			summary = describeChange(s.operation, params, expect)
+		}
 		// The record comes first: a change that cannot be recorded is not sent (SEC-08).
 		if _, err := m.a.DB.Exec(ctx, `insert into ghost_operations(op_id, workspace_id, device_id, user_id, operation, summary, params, expect)
 			values($1, $2, $3, $4, $5, $6, coalesce($7::text::jsonb, '{}'), $8::text::jsonb)`,
-			opID, ws.ID, ws.DeviceID, u.ID, in.Operation, summary, nullableJSON(in.Params), nullableJSON(in.Expect)); err != nil {
+			opID, ws.ID, ws.DeviceID, u.ID, s.operation, summary, nullableJSON(s.params), nullableJSON(s.expect)); err != nil {
 			return fmt.Errorf("record ghost change: %w", err)
 		}
-		m.a.Audit(r, "ghost_change", "device", ws.DeviceID, ws.ClientID, summary+" through Ghost Shell"+forTicket(ws.ticketLabel())+" ("+opID+")")
+		text := summary + " through Ghost Shell" + forTicket(ws.ticketLabel()) + " (" + opID + ")"
+		if s.meta != nil {
+			s.meta["op_id"] = opID
+			m.a.AuditMeta(r, "ghost_change", "device", ws.DeviceID, ws.ClientID, text, s.meta)
+		} else {
+			m.a.Audit(r, "ghost_change", "device", ws.DeviceID, ws.ClientID, text)
+		}
 	}
 	answer := m.ghost.waitCall(requestID, ws.DeviceID)
 	defer m.ghost.forgetCall(requestID)
-	if !m.pushCall(c, ws, requestID, in.Operation, opID, in.Params, in.Expect, false) {
+	if !m.pushCall(c, ws, requestID, s.operation, opID, s.params, s.expect, false) {
 		if op.change {
 			m.finishOperation(context.Background(), ws.DeviceID, ghostResultFrame{OpID: opID, Status: "failed", Error: "the device went offline before it got the change"})
 		}
@@ -1008,6 +1094,8 @@ func (m *module) callGhost(w http.ResponseWriter, r *http.Request) error {
 	wait := ghostReadWait
 	if op.change {
 		wait = ghostChangeWait
+	} else if s.wait > 0 {
+		wait = s.wait
 	}
 	timeout := time.NewTimer(wait)
 	defer timeout.Stop()
@@ -1096,6 +1184,7 @@ func (m *module) finishOperation(ctx context.Context, deviceID int64, res ghostR
 		}
 		m.a.LogActivity(ctx, app.Activity{DeviceID: deviceID, Kind: "ghost.change", Severity: severity[status], Message: msg,
 			Data: map[string]any{"op_id": res.OpID}})
+		m.auditRegistryOutcome(ctx, deviceID, res.OpID, status, res.Error, res.Result)
 	}
 }
 
@@ -1105,8 +1194,11 @@ func (m *module) ghostOperations(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	rows, err := m.a.QueryMaps(r.Context(), `select o.op_id, o.operation, o.summary, o.status, o.error, o.result, o.expect, o.created_at,
-		o.finished_at, u.name as technician from ghost_operations o left join users u on u.id = o.user_id
+	// A registry change's export and undo can be large; the registry routes serve them one change at a time.
+	rows, err := m.a.QueryMaps(r.Context(), `select o.op_id, o.operation, o.summary, o.status, o.error,
+		case when o.operation like 'registry.%' then o.result - 'reg' - 'undo' else o.result end as result,
+		coalesce(o.operation like 'registry.%' and o.status = 'ok' and jsonb_typeof(o.result->'undo') = 'object', false) as can_undo,
+		o.expect, o.created_at, o.finished_at, u.name as technician from ghost_operations o left join users u on u.id = o.user_id
 		where o.workspace_id = $1 order by o.created_at desc limit 200`, id)
 	if err != nil {
 		return err
@@ -1420,6 +1512,7 @@ func (m *module) onGhostState(ctx context.Context, c *agentConn, raw []byte) err
 		_, _ = m.a.DB.Exec(ctx, `update ghost_workspaces set state = 'closed', closed_at = now(), close_reason = $3
 			where id = $1 and device_id = $2 and closed_at is null`, st.WorkspaceID, c.deviceID, reason)
 		m.ghost.endTerms(st.WorkspaceID, reason)
+		endFileTransfers(st.WorkspaceID, "the workspace closed: "+reason)
 	case "failed":
 		_, _ = m.a.DB.Exec(ctx, `update ghost_workspaces set state = 'failed', error = $3 where id = $1 and device_id = $2 and closed_at is null`,
 			st.WorkspaceID, c.deviceID, truncate(st.Error, 500))
@@ -1551,6 +1644,7 @@ func (m *module) sweepGhost(ctx context.Context) {
 	}
 	for _, e := range list {
 		m.ghost.endTerms(e.ID, "the workspace expired")
+		endFileTransfers(e.ID, "the workspace expired")
 		m.hub.sendTo(e.DeviceID, map[string]any{"type": "ghost", "action": "close", "workspace_id": e.ID, "generation": e.Generation,
 			"reason": "expired"})
 		m.a.LogActivity(ctx, app.Activity{DeviceID: e.DeviceID, Kind: "ghost.closed", Message: "Ghost Shell workspace expired",

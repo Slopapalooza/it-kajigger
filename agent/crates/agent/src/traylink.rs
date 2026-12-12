@@ -1,0 +1,975 @@
+//! The service's end of the tray link (protocol section 7.1; frames and messages in `kajigger_common::traylink`).
+//!
+//! Every tray helper connects to the pipe and says hello. Who it is comes from the connection, never from what it
+//! says: the token Windows took when the tray opened the pipe (read with `ImpersonateNamedPipeClient` at
+//! identification level, which lets the agent learn the user but not act as them). A program a user runs can only
+//! ever speak for that user.
+//!
+//! Ghost Shell's Printers panel asks the tray of a signed-in user for that user's own printers ([`Hub::ask`]). The
+//! asking side runs on a blocking thread (the panel's operations do) and waits on a channel; the pipe side runs on
+//! the runtime.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
+
+use kajigger_common::traylink::{encode, AgentToTray, PrintersAnswer, PrintersOp, PrintersRequest};
+
+/// Connections from tray helpers at once, for all users together.
+#[cfg_attr(not(windows), allow(dead_code))]
+const MAX_CONNECTIONS: usize = 64;
+/// Connections one user may hold at once (one per session they are signed in to is normal).
+const MAX_PER_USER: usize = 4;
+/// Connections that have not said hello yet.
+#[cfg_attr(not(windows), allow(dead_code))]
+const MAX_HANDSHAKES: usize = 16;
+/// How long a new connection has to say hello.
+#[cfg_attr(not(windows), allow(dead_code))]
+const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long writing one request to a tray may take.
+#[cfg_attr(not(windows), allow(dead_code))]
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Frames a tray may send that answer nothing it was asked before the agent hangs up on it.
+#[cfg_attr(not(windows), allow(dead_code))]
+const MAX_UNASKED_FRAMES: u32 = 20;
+/// Requests waiting to be written to one tray.
+const QUEUE: usize = 16;
+
+/// A connected tray helper.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrayInfo {
+    pub conn: u64,
+    /// The user's SID, from the connection.
+    pub sid: String,
+    /// `DOMAIN\name` of the SID (the SID itself when it has no name).
+    pub user: String,
+    /// The Windows session the tray runs in.
+    pub session: u32,
+    /// What the tray said its version is (cleaned; for the log only).
+    pub version: String,
+    /// It answers printer requests.
+    pub printers: bool,
+}
+
+/// Why a tray could not answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AskError {
+    /// No tray of that user is connected, or none that answers printer requests.
+    NoTray,
+    /// The tray has too many requests waiting.
+    Busy,
+    /// No answer in time.
+    TimedOut,
+    /// The tray hung up before it answered.
+    Gone,
+}
+
+struct Conn {
+    info: TrayInfo,
+    connected: Instant,
+    tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+}
+
+struct Pending {
+    conn: u64,
+    reply: std::sync::mpsc::SyncSender<PrintersAnswer>,
+}
+
+#[derive(Default)]
+struct State {
+    conns: Vec<Conn>,
+    pending: HashMap<u64, Pending>,
+}
+
+/// The connected trays and the questions waiting for them.
+pub struct Hub {
+    state: Mutex<State>,
+    next_request: AtomicU64,
+    next_conn: AtomicU64,
+    tray_enabled: AtomicBool,
+}
+
+static HUB: OnceLock<Hub> = OnceLock::new();
+
+/// The agent's one hub.
+pub fn hub() -> &'static Hub {
+    HUB.get_or_init(Hub::new)
+}
+
+impl Hub {
+    fn new() -> Hub {
+        Hub {
+            state: Mutex::new(State::default()),
+            next_request: AtomicU64::new(1),
+            next_conn: AtomicU64::new(1),
+            tray_enabled: AtomicBool::new(true),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether the policy shows the tray (`tray.enabled`). A tray turned off by policy does not connect.
+    pub fn tray_enabled(&self) -> bool {
+        self.tray_enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn set_tray_enabled(&self, on: bool) {
+        self.tray_enabled.store(on, Ordering::Relaxed);
+    }
+
+    fn new_conn_id(&self) -> u64 {
+        self.next_conn.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Adds a tray that said hello. `false` when its user already holds [`MAX_PER_USER`] connections.
+    fn register(&self, info: TrayInfo, tx: tokio::sync::mpsc::Sender<Vec<u8>>) -> bool {
+        let mut st = self.lock();
+        if st.conns.iter().filter(|c| c.info.sid == info.sid).count() >= MAX_PER_USER {
+            return false;
+        }
+        st.conns.push(Conn {
+            info,
+            connected: Instant::now(),
+            tx,
+        });
+        true
+    }
+
+    /// Forgets a tray; whoever waits for one of its answers hears that it is gone.
+    fn unregister(&self, conn: u64) {
+        let mut st = self.lock();
+        st.conns.retain(|c| c.info.conn != conn);
+        st.pending.retain(|_, p| p.conn != conn);
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn connections(&self) -> usize {
+        self.lock().conns.len()
+    }
+
+    /// Hands an answer to whoever asked, if it was asked of this connection. `false` for an answer nobody waits for.
+    fn deliver(&self, conn: u64, answer: PrintersAnswer) -> bool {
+        let mut st = self.lock();
+        match st.pending.get(&answer.id) {
+            Some(p) if p.conn == conn => {
+                let p = st.pending.remove(&answer.id).expect("present");
+                let _ = p.reply.try_send(answer);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The newest connected tray of each user that answers printer requests.
+    pub fn printer_trays(&self) -> Vec<TrayInfo> {
+        let st = self.lock();
+        let mut out: Vec<(&Conn, TrayInfo)> = Vec::new();
+        for c in st.conns.iter().filter(|c| c.info.printers) {
+            match out.iter_mut().find(|(_, t)| t.sid == c.info.sid) {
+                Some(slot) if slot.0.connected < c.connected => *slot = (c, c.info.clone()),
+                Some(_) => {}
+                None => out.push((c, c.info.clone())),
+            }
+        }
+        out.into_iter().map(|(_, t)| t).collect()
+    }
+
+    /// Any connected tray of this user, also one that does not answer printer requests (an older tray).
+    pub fn any_tray(&self, sid: &str) -> Option<TrayInfo> {
+        self.lock()
+            .conns
+            .iter()
+            .find(|c| c.info.sid == sid)
+            .map(|c| c.info.clone())
+    }
+
+    /// Sends a request to the newest tray of `sid` that answers printer requests.
+    fn send(&self, sid: &str, op: PrintersOp) -> Result<(u64, std::sync::mpsc::Receiver<PrintersAnswer>), AskError> {
+        // A tray the policy turned off may still be connected until it notices; it is not asked.
+        if !self.tray_enabled() {
+            return Err(AskError::NoTray);
+        }
+        let tray = self
+            .printer_trays()
+            .into_iter()
+            .find(|t| t.sid == sid)
+            .ok_or(AskError::NoTray)?;
+        let id = self.next_request.fetch_add(1, Ordering::Relaxed);
+        let frame =
+            encode(&AgentToTray::PrintersRequest(PrintersRequest { id, request: op })).map_err(|_| AskError::Busy)?;
+        let (reply, rx) = std::sync::mpsc::sync_channel(1);
+        let mut st = self.lock();
+        let conn = st
+            .conns
+            .iter()
+            .find(|c| c.info.conn == tray.conn)
+            .ok_or(AskError::Gone)?;
+        conn.tx.try_send(frame).map_err(|e| match e {
+            tokio::sync::mpsc::error::TrySendError::Full(_) => AskError::Busy,
+            tokio::sync::mpsc::error::TrySendError::Closed(_) => AskError::Gone,
+        })?;
+        st.pending.insert(id, Pending { conn: tray.conn, reply });
+        Ok((id, rx))
+    }
+
+    /// Waits for the answer to request `id` until `deadline`. A question that times out is forgotten, so a late
+    /// answer to it is ignored.
+    fn wait(
+        &self,
+        id: u64,
+        rx: std::sync::mpsc::Receiver<PrintersAnswer>,
+        deadline: Instant,
+    ) -> Result<PrintersAnswer, AskError> {
+        let answer = match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(answer) => return Ok(answer),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(AskError::TimedOut),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(AskError::Gone),
+        };
+        self.lock().pending.remove(&id);
+        answer
+    }
+
+    /// Asks the tray of `sid` and waits for its answer. Blocks: call it from a blocking thread.
+    pub fn ask(&self, sid: &str, op: PrintersOp, timeout: Duration) -> Result<PrintersAnswer, AskError> {
+        let deadline = Instant::now() + timeout;
+        let (id, rx) = self.send(sid, op)?;
+        self.wait(id, rx, deadline)
+    }
+
+    /// Asks several trays at once and waits at most `timeout` for all of them together. Blocks.
+    pub fn ask_each(
+        &self,
+        asks: Vec<(String, PrintersOp)>,
+        timeout: Duration,
+    ) -> Vec<Result<PrintersAnswer, AskError>> {
+        let deadline = Instant::now() + timeout;
+        let sent: Vec<_> = asks.into_iter().map(|(sid, op)| self.send(&sid, op)).collect();
+        sent.into_iter()
+            .map(|r| r.and_then(|(id, rx)| self.wait(id, rx, deadline)))
+            .collect()
+    }
+}
+
+#[cfg(windows)]
+pub use server::run;
+
+#[cfg(not(windows))]
+pub async fn run(_core: std::sync::Arc<crate::core::Core>) {
+    std::future::pending::<()>().await
+}
+
+#[cfg(windows)]
+mod server {
+    use std::ffi::c_void;
+    use std::io;
+    use std::ptr::{null, null_mut};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use kajigger_common::traylink::{body_len, decode, TrayToAgent, FEATURE_PRINTERS, PIPE_NAME};
+    use kajigger_common::validate::clean_text;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::windows::named_pipe::{NamedPipeServer, PipeMode, ServerOptions};
+    use windows_sys::Win32::Foundation::{LocalFree, HANDLE};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, RevertToSelf, TokenSessionId, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY,
+    };
+    use windows_sys::Win32::System::Pipes::ImpersonateNamedPipeClient;
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
+
+    use super::*;
+    use crate::core::Core;
+    use crate::platform::win::{token_user_sid, wide, Handle};
+    use crate::proc::CancelFlag;
+
+    /// Only SYSTEM may create instances of the pipe; signed-in users may connect, read, and write (`0x0012018b`:
+    /// read and write data, attributes, extended attributes, read control, synchronize, but not
+    /// `FILE_CREATE_PIPE_INSTANCE`). Network sign-ins are denied, and remote clients are refused as well.
+    const DACL: &str = "D:P(D;;GA;;;NU)(A;;GA;;;SY)(A;;0x0012018b;;;AU)";
+
+    /// The pipe's security. The service makes LocalSystem its owner, which is what trays check (no user can make an
+    /// object SYSTEM's). An agent run by hand (in development, and the tests) leaves the pipe to its own user, and
+    /// OWNER RIGHTS gives that user what SYSTEM has, or it could not create the pipe's next instance.
+    fn sddl() -> String {
+        if crate::platform::is_system() {
+            format!("O:{}{DACL}", kajigger_common::traylink::SERVICE_OWNER_SID)
+        } else {
+            format!("{DACL}(A;;GA;;;OW)")
+        }
+    }
+
+    /// A security descriptor made from SDDL, freed on drop.
+    struct Descriptor(PSECURITY_DESCRIPTOR);
+
+    impl Descriptor {
+        fn new(sddl: &str) -> io::Result<Descriptor> {
+            let w = wide(sddl);
+            let mut sd: PSECURITY_DESCRIPTOR = null_mut();
+            // SAFETY: `sd` receives a LocalAlloc security descriptor that Drop frees.
+            if unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(w.as_ptr(), SDDL_REVISION_1, &mut sd, null_mut())
+            } == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Descriptor(sd))
+        }
+    }
+
+    impl Drop for Descriptor {
+        fn drop(&mut self) {
+            // SAFETY: allocated by ConvertStringSecurityDescriptorToSecurityDescriptorW.
+            unsafe { LocalFree(self.0) };
+        }
+    }
+
+    fn create(name: &str, first: bool) -> io::Result<NamedPipeServer> {
+        let sd = Descriptor::new(&sddl())?;
+        let mut attrs = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd.0,
+            bInheritHandle: 0,
+        };
+        // SAFETY: `attrs` and the descriptor it points to live until the call returns.
+        unsafe {
+            ServerOptions::new()
+                .first_pipe_instance(first)
+                .reject_remote_clients(true)
+                .pipe_mode(PipeMode::Byte)
+                .max_instances(MAX_CONNECTIONS + MAX_HANDSHAKES + 1)
+                .in_buffer_size(64 * 1024)
+                .out_buffer_size(64 * 1024)
+                .create_with_security_attributes_raw(name, &mut attrs as *mut SECURITY_ATTRIBUTES as *mut c_void)
+        }
+    }
+
+    /// Serves the pipe until the agent stops. When the name is taken (another program created it first, or an
+    /// earlier agent is still stopping) it tries again every 30 seconds; trays refuse a pipe that is not served by
+    /// SYSTEM, so whoever holds the name learns nothing.
+    pub async fn run(core: Arc<Core>) {
+        let handshakes = Arc::new(AtomicUsize::new(0));
+        loop {
+            // A name with no instance of ours could have been taken meanwhile: the first instance makes sure it
+            // was not.
+            let first = hub().connections() == 0 && handshakes.load(Ordering::Relaxed) == 0;
+            if let Err(e) = serve(PIPE_NAME, &core.stop, &handshakes, first).await {
+                log::warn!(target: "tray", "the tray link pipe could not be served: {e}");
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+                _ = core.stop.canceled() => return,
+            }
+        }
+    }
+
+    /// `first`: the name must not exist yet (no instance of ours holds it), so it is created as the first instance
+    /// and creating it fails if another program holds the name.
+    pub(super) async fn serve(
+        name: &str,
+        stop: &CancelFlag,
+        handshakes: &Arc<AtomicUsize>,
+        first: bool,
+    ) -> io::Result<()> {
+        let mut server = create(name, first)?;
+        log::info!(target: "tray", "serving the tray link");
+        loop {
+            tokio::select! {
+                r = server.connect() => r?,
+                _ = stop.canceled() => return Ok(()),
+            }
+            // The connected instance is handed off before the next one is made, so a failure to make it does not
+            // drop a tray that has just connected.
+            let pipe = server;
+            if handshakes.load(Ordering::Relaxed) >= MAX_HANDSHAKES || hub().connections() >= MAX_CONNECTIONS {
+                log::debug!(target: "tray", "a tray link connection was refused: too many connections");
+                drop(pipe);
+            } else {
+                handshakes.fetch_add(1, Ordering::Relaxed);
+                let stop = stop.clone();
+                let handshakes = handshakes.clone();
+                tokio::spawn(async move {
+                    connection(stop, pipe, handshakes).await;
+                });
+            }
+            server = create(name, false)?;
+        }
+    }
+
+    async fn read_body<R: AsyncReadExt + Unpin>(r: &mut R) -> io::Result<Vec<u8>> {
+        let mut header = [0u8; 4];
+        r.read_exact(&mut header).await?;
+        let len = body_len(header).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let mut body = vec![0u8; len];
+        r.read_exact(&mut body).await?;
+        Ok(body)
+    }
+
+    async fn connection(stop: CancelFlag, mut pipe: NamedPipeServer, handshakes: Arc<AtomicUsize>) {
+        let hello = tokio::time::timeout(HELLO_TIMEOUT, read_body(&mut pipe)).await;
+        let identified = match hello {
+            Ok(Ok(body)) => match decode::<TrayToAgent>(&body) {
+                Ok(TrayToAgent::Hello { version, features }) => {
+                    identify(&pipe).map(|(sid, user, session)| (sid, user, session, version, features))
+                }
+                Ok(_) => Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "the first frame was not hello",
+                )),
+                Err(e) => Err(io::Error::new(io::ErrorKind::InvalidData, e)),
+            },
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, "no hello in time")),
+        };
+        handshakes.fetch_sub(1, Ordering::Relaxed);
+        let (sid, user, session, version, features) = match identified {
+            Ok(v) => v,
+            Err(e) => {
+                log::debug!(target: "tray", "a tray link connection was dropped: {e}");
+                return;
+            }
+        };
+        let conn = hub().new_conn_id();
+        let info = TrayInfo {
+            conn,
+            sid,
+            user,
+            session,
+            version: clean_text(&version, 32, false),
+            printers: features.iter().any(|f| f == FEATURE_PRINTERS),
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(QUEUE);
+        if !hub().register(info.clone(), tx) {
+            log::warn!(target: "tray", "{} already holds {MAX_PER_USER} tray link connections; another was refused", info.user);
+            return;
+        }
+        log::info!(target: "tray", "the tray helper of {} in session {} connected (version {})", info.user, info.session, info.version);
+
+        let (mut rd, mut wr) = tokio::io::split(pipe);
+        let reader = async {
+            let mut unasked = 0u32;
+            loop {
+                let body = read_body(&mut rd).await?;
+                let answered = match decode::<TrayToAgent>(&body) {
+                    Ok(TrayToAgent::PrintersAnswer(answer)) => hub().deliver(conn, answer),
+                    _ => false,
+                };
+                if !answered {
+                    unasked += 1;
+                    if unasked > MAX_UNASKED_FRAMES {
+                        return Err::<(), io::Error>(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "too many frames that answer nothing",
+                        ));
+                    }
+                }
+            }
+        };
+        let writer = async {
+            while let Some(frame) = rx.recv().await {
+                match tokio::time::timeout(WRITE_TIMEOUT, wr.write_all(&frame)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => return e,
+                    Err(_) => {
+                        return io::Error::new(io::ErrorKind::TimedOut, "the tray did not take a request in time")
+                    }
+                }
+            }
+            io::Error::other("closed")
+        };
+        let ended = tokio::select! {
+            r = reader => r.err().map(|e| e.to_string()).unwrap_or_default(),
+            e = writer => e.to_string(),
+            _ = stop.canceled() => "the agent is stopping".to_string(),
+        };
+        hub().unregister(conn);
+        log::info!(target: "tray", "the tray helper of {} in session {} disconnected: {ended}", info.user, info.session);
+    }
+
+    /// The user and session of the pipe's client, from the token Windows took when the client opened the pipe.
+    /// Must run after a frame was read (Windows allows impersonation only then); the impersonation lasts for these
+    /// few calls on this thread, with nothing awaited in between.
+    fn identify(pipe: &NamedPipeServer) -> io::Result<(String, String, u32)> {
+        use std::os::windows::io::AsRawHandle;
+        let handle = pipe.as_raw_handle() as HANDLE;
+        // SAFETY: a connected pipe handle.
+        if unsafe { ImpersonateNamedPipeClient(handle) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut token: HANDLE = null_mut();
+        // SAFETY: the thread impersonates the client; OpenAsSelf checks access as the agent.
+        let opened = unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut token) };
+        let open_error = io::Error::last_os_error();
+        // SAFETY: plain call. A thread that could not stop impersonating must not run anything else.
+        if unsafe { RevertToSelf() } == 0 {
+            log::error!(target: "tray", "could not stop impersonating a tray link client; stopping");
+            std::process::abort();
+        }
+        if opened == 0 {
+            // An anonymous client has no token to open.
+            return Err(open_error);
+        }
+        let token = Handle(token);
+        let sid = token_user_sid(token.raw())?;
+        if sid == "S-1-5-7" {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "the client is anonymous",
+            ));
+        }
+        let mut session = 0u32;
+        let mut len = 0u32;
+        // SAFETY: `session` is a u32, the size of TokenSessionId's information.
+        if unsafe {
+            GetTokenInformation(
+                token.raw(),
+                TokenSessionId,
+                &mut session as *mut u32 as *mut c_void,
+                std::mem::size_of::<u32>() as u32,
+                &mut len,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let user = account_name(&sid).unwrap_or_else(|| sid.clone());
+        Ok((sid, user, session))
+    }
+
+    /// `DOMAIN\name` of a SID in text form.
+    fn account_name(sid: &str) -> Option<String> {
+        use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
+        use windows_sys::Win32::Security::{LookupAccountSidW, PSID, SID_NAME_USE};
+        let w = wide(sid);
+        let mut psid: PSID = null_mut();
+        // SAFETY: `psid` receives a LocalAlloc SID freed below.
+        if unsafe { ConvertStringSidToSidW(w.as_ptr(), &mut psid) } == 0 {
+            return None;
+        }
+        let mut name = [0u16; 256];
+        let mut domain = [0u16; 256];
+        let mut name_len = name.len() as u32;
+        let mut domain_len = domain.len() as u32;
+        let mut kind: SID_NAME_USE = 0;
+        // SAFETY: the buffers and their lengths are valid; `psid` is a valid SID.
+        let ok = unsafe {
+            LookupAccountSidW(
+                null(),
+                psid,
+                name.as_mut_ptr(),
+                &mut name_len,
+                domain.as_mut_ptr(),
+                &mut domain_len,
+                &mut kind,
+            )
+        };
+        // SAFETY: allocated by ConvertStringSidToSidW.
+        unsafe { LocalFree(psid) };
+        if ok == 0 {
+            return None;
+        }
+        let n = String::from_utf16_lossy(&name[..name_len as usize]);
+        let d = String::from_utf16_lossy(&domain[..domain_len as usize]);
+        Some(if d.is_empty() { n } else { format!("{d}\\{n}") })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kajigger_common::traylink::{decode, AnswerStatus};
+    use serde_json::json;
+
+    fn tray(conn: u64, sid: &str, printers: bool) -> TrayInfo {
+        TrayInfo {
+            conn,
+            sid: sid.to_string(),
+            user: format!("CORP\\{sid}"),
+            session: 1,
+            version: "0.1.32".to_string(),
+            printers,
+        }
+    }
+
+    fn request_id(frame: &[u8]) -> u64 {
+        let AgentToTray::PrintersRequest(r) = decode::<AgentToTray>(&frame[4..]).expect("request");
+        r.id
+    }
+
+    #[test]
+    fn a_question_reaches_the_users_tray_and_only_its_answer_counts() {
+        let hub = Hub::new();
+        let (tx1, mut rx1) = tokio::sync::mpsc::channel(QUEUE);
+        let (tx2, mut rx2) = tokio::sync::mpsc::channel(QUEUE);
+        assert!(hub.register(tray(1, "S-1-5-21-1", true), tx1));
+        assert!(hub.register(tray(2, "S-1-5-21-2", true), tx2));
+        std::thread::scope(|s| {
+            let asked = s.spawn(|| hub.ask("S-1-5-21-1", PrintersOp::List, Duration::from_secs(10)));
+            let id = request_id(&rx1.blocking_recv().expect("a request for the first tray"));
+            // Another user's tray cannot answer it.
+            assert!(!hub.deliver(2, PrintersAnswer::ok(id, json!({ "printers": [] }))));
+            assert!(hub.deliver(1, PrintersAnswer::ok(id, json!({ "printers": [] }))));
+            let answer = asked.join().expect("thread").expect("answer");
+            assert_eq!((answer.id, answer.status), (id, AnswerStatus::Ok));
+            // The same answer twice counts once.
+            assert!(!hub.deliver(1, PrintersAnswer::ok(id, json!({}))));
+        });
+        assert!(rx2.try_recv().is_err(), "the other tray was not asked");
+    }
+
+    #[test]
+    fn unanswered_questions_time_out_and_late_answers_are_ignored() {
+        let hub = Hub::new();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(QUEUE);
+        assert!(hub.register(tray(1, "S-1-5-21-1", true), tx));
+        assert_eq!(
+            hub.ask("S-1-5-21-1", PrintersOp::List, Duration::from_millis(50)),
+            Err(AskError::TimedOut)
+        );
+        let id = request_id(&rx.try_recv().expect("the request was sent"));
+        assert!(!hub.deliver(1, PrintersAnswer::ok(id, json!({}))));
+        assert!(hub.lock().pending.is_empty());
+    }
+
+    #[test]
+    fn a_tray_that_hangs_up_fails_its_questions() {
+        let hub = Hub::new();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(QUEUE);
+        assert!(hub.register(tray(1, "S-1-5-21-1", true), tx));
+        std::thread::scope(|s| {
+            let asked = s.spawn(|| hub.ask("S-1-5-21-1", PrintersOp::List, Duration::from_secs(10)));
+            rx.blocking_recv().expect("request");
+            hub.unregister(1);
+            assert_eq!(asked.join().expect("thread"), Err(AskError::Gone));
+        });
+        assert_eq!(
+            hub.ask("S-1-5-21-1", PrintersOp::List, Duration::from_secs(1)),
+            Err(AskError::NoTray)
+        );
+    }
+
+    #[test]
+    fn the_newest_tray_of_a_user_answers_and_each_user_holds_a_few_connections() {
+        let hub = Hub::new();
+        let mut keep = Vec::new();
+        for conn in 1..=MAX_PER_USER as u64 {
+            let (tx, rx) = tokio::sync::mpsc::channel(QUEUE);
+            keep.push(rx);
+            assert!(hub.register(tray(conn, "S-1-5-21-1", true), tx));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let (tx, _rx) = tokio::sync::mpsc::channel(QUEUE);
+        assert!(!hub.register(tray(99, "S-1-5-21-1", true), tx), "one too many");
+        let trays = hub.printer_trays();
+        assert_eq!(trays.len(), 1);
+        assert_eq!(trays[0].conn, MAX_PER_USER as u64);
+
+        // A tray from before the tray link answered printers is connected but not asked.
+        let (tx, _rx2) = tokio::sync::mpsc::channel(QUEUE);
+        assert!(hub.register(tray(50, "S-1-5-21-7", false), tx));
+        assert!(hub.printer_trays().iter().all(|t| t.sid != "S-1-5-21-7"));
+        assert!(hub.any_tray("S-1-5-21-7").is_some());
+        assert_eq!(
+            hub.ask("S-1-5-21-7", PrintersOp::List, Duration::from_secs(1)),
+            Err(AskError::NoTray)
+        );
+    }
+
+    #[test]
+    fn several_trays_are_asked_at_once() {
+        let hub = Hub::new();
+        let (tx1, mut rx1) = tokio::sync::mpsc::channel(QUEUE);
+        let (tx2, _rx2) = tokio::sync::mpsc::channel(QUEUE);
+        assert!(hub.register(tray(1, "S-1-5-21-1", true), tx1));
+        assert!(hub.register(tray(2, "S-1-5-21-2", true), tx2));
+        std::thread::scope(|s| {
+            let asked = s.spawn(|| {
+                hub.ask_each(
+                    vec![
+                        ("S-1-5-21-1".to_string(), PrintersOp::List),
+                        ("S-1-5-21-2".to_string(), PrintersOp::List),
+                        ("S-1-5-21-3".to_string(), PrintersOp::List),
+                    ],
+                    Duration::from_millis(300),
+                )
+            });
+            let id = request_id(&rx1.blocking_recv().expect("request"));
+            assert!(hub.deliver(1, PrintersAnswer::failed(id, "no spooler")));
+            let answers = asked.join().expect("thread");
+            assert_eq!(answers[0].as_ref().map(|a| a.status), Ok(AnswerStatus::Failed));
+            assert_eq!(answers[1], Err(AskError::TimedOut));
+            assert_eq!(answers[2], Err(AskError::NoTray));
+        });
+    }
+
+    #[test]
+    fn a_tray_the_policy_turned_off_is_not_asked() {
+        let hub = Hub::new();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(QUEUE);
+        assert!(hub.register(tray(1, "S-1-5-21-1", true), tx));
+        assert!(hub.tray_enabled());
+        hub.set_tray_enabled(false);
+        assert_eq!(
+            hub.ask("S-1-5-21-1", PrintersOp::List, Duration::from_secs(1)),
+            Err(AskError::NoTray)
+        );
+        assert!(rx.try_recv().is_err());
+    }
+}
+
+#[cfg(all(test, windows))]
+mod pipe_tests {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
+
+    use kajigger_common::traylink::{
+        decode, encode, AgentToTray, AnswerStatus, PrintersAnswer, PrintersOp, TrayToAgent, CLIENT_ACCESS,
+        FEATURE_PRINTERS,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::windows::named_pipe::NamedPipeClient;
+    use windows_sys::Win32::Foundation::{GENERIC_ALL, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_CREATE_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, OPEN_EXISTING, SECURITY_IDENTIFICATION,
+        SECURITY_SQOS_PRESENT,
+    };
+
+    use super::server::serve;
+    use super::*;
+    use crate::platform::win::wide;
+    use crate::proc::CancelFlag;
+
+    fn open_raw(name: &str, access: u32) -> std::io::Result<NamedPipeClient> {
+        let w = wide(name);
+        // SAFETY: plain call; the handle is handed to tokio, which closes it.
+        let h = unsafe {
+            CreateFileW(
+                w.as_ptr(),
+                access,
+                0,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+                std::ptr::null_mut(),
+            )
+        };
+        if h == INVALID_HANDLE_VALUE {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: an overlapped pipe handle we own.
+        unsafe { NamedPipeClient::from_raw_handle(h as _) }
+    }
+
+    fn pipe_owner(client: &NamedPipeClient) -> String {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Security::Authorization::{ConvertSidToStringSidW, GetSecurityInfo, SE_KERNEL_OBJECT};
+        use windows_sys::Win32::Security::{OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID};
+        let mut owner: PSID = std::ptr::null_mut();
+        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        // SAFETY: the handle is open with READ_CONTROL; `sd` is freed below and `owner` points into it.
+        let status = unsafe {
+            GetSecurityInfo(
+                client.as_raw_handle() as _,
+                SE_KERNEL_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                &mut owner,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut sd,
+            )
+        };
+        assert_eq!(status, 0, "the owner of the pipe can be read");
+        let mut text: *mut u16 = std::ptr::null_mut();
+        // SAFETY: `owner` is valid while `sd` lives; `text` is freed below.
+        unsafe {
+            assert_ne!(ConvertSidToStringSidW(owner, &mut text), 0);
+            let s = crate::platform::win::from_wide_ptr(text);
+            windows_sys::Win32::Foundation::LocalFree(text as _);
+            windows_sys::Win32::Foundation::LocalFree(sd);
+            s
+        }
+    }
+
+    /// The pipe's DACL as (allows, SID, rights) for each entry.
+    fn pipe_aces(client: &NamedPipeClient) -> Vec<(bool, String, u32)> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Security::Authorization::{ConvertSidToStringSidW, GetSecurityInfo, SE_KERNEL_OBJECT};
+        use windows_sys::Win32::Security::{
+            GetAce, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+        };
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        // SAFETY: the handle is open with READ_CONTROL; `sd` is freed below and `dacl` points into it.
+        let status = unsafe {
+            GetSecurityInfo(
+                client.as_raw_handle() as _,
+                SE_KERNEL_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut dacl,
+                std::ptr::null_mut(),
+                &mut sd,
+            )
+        };
+        assert_eq!(status, 0, "the DACL of the pipe can be read");
+        assert!(!dacl.is_null());
+        let mut out = Vec::new();
+        // SAFETY: `dacl` is valid while `sd` lives; each entry is read through its header first. Allow (type 0) and
+        // deny (type 1) entries share the ACCESS_ALLOWED_ACE layout.
+        unsafe {
+            for i in 0..(*dacl).AceCount as u32 {
+                let mut ace = std::ptr::null_mut();
+                assert_ne!(GetAce(dacl, i, &mut ace), 0);
+                let kind = (*(ace as *const ACE_HEADER)).AceType;
+                if kind > 1 {
+                    continue;
+                }
+                let entry = &*(ace as *const ACCESS_ALLOWED_ACE);
+                let mut text: *mut u16 = std::ptr::null_mut();
+                assert_ne!(ConvertSidToStringSidW(&entry.SidStart as *const u32 as _, &mut text), 0);
+                out.push((kind == 0, crate::platform::win::from_wide_ptr(text), entry.Mask));
+                windows_sys::Win32::Foundation::LocalFree(text as _);
+            }
+            windows_sys::Win32::Foundation::LocalFree(sd);
+        }
+        out
+    }
+
+    fn own_sid() -> String {
+        let mut token = std::ptr::null_mut();
+        // SAFETY: a pseudo handle; the token handle is wrapped and closed.
+        unsafe {
+            windows_sys::Win32::System::Threading::OpenProcessToken(
+                windows_sys::Win32::System::Threading::GetCurrentProcess(),
+                windows_sys::Win32::Security::TOKEN_QUERY,
+                &mut token,
+            )
+        };
+        let token = crate::platform::win::Handle(token);
+        crate::platform::win::token_user_sid(token.raw()).expect("own SID")
+    }
+
+    async fn read_request(client: &mut NamedPipeClient) -> kajigger_common::traylink::PrintersRequest {
+        let mut header = [0u8; 4];
+        client.read_exact(&mut header).await.expect("header");
+        let mut body = vec![0u8; kajigger_common::traylink::body_len(header).expect("length")];
+        client.read_exact(&mut body).await.expect("body");
+        let AgentToTray::PrintersRequest(r) = decode(&body).expect("request");
+        r
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_tray_connects_is_identified_by_windows_and_answers() {
+        let name = format!(r"\\.\pipe\itkj-traylink-test-{}", uuid::Uuid::new_v4().simple());
+        let stop = CancelFlag::new();
+        let server = {
+            let (name, stop) = (name.clone(), stop.clone());
+            tokio::spawn(async move { serve(&name, &stop, &Arc::new(AtomicUsize::new(0)), true).await })
+        };
+        let mut client = loop {
+            match open_raw(&name, CLIENT_ACCESS) {
+                Ok(c) => break c,
+                Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        };
+        // Signed-in users may connect, read, and write, but not create instances of the pipe; only SYSTEM and the
+        // pipe's owner may (here the user running the test, as the owner of an agent run by hand). Network sign-ins
+        // are denied outright.
+        let aces = pipe_aces(&client);
+        let users = aces
+            .iter()
+            .find(|a| a.0 && a.1 == "S-1-5-11")
+            .expect("an entry for signed-in users");
+        assert_eq!(users.2, 0x0012_018b);
+        assert_eq!(users.2 & FILE_CREATE_PIPE_INSTANCE, 0);
+        for (allow, sid, mask) in &aces {
+            if *allow && mask & (FILE_CREATE_PIPE_INSTANCE | GENERIC_ALL) != 0 {
+                assert!(sid == "S-1-5-18" || sid == "S-1-3-4", "{sid} may create instances");
+            }
+        }
+        assert!(
+            aces.iter().any(|a| !a.0 && a.1 == "S-1-5-2"),
+            "network sign-ins are denied"
+        );
+        // A tray can read who owns the pipe: an agent run by hand (as here) leaves it to its own user, the service
+        // makes it SYSTEM's.
+        assert_eq!(pipe_owner(&client), own_sid());
+
+        // What the tray says about itself is not who it is: the user comes from the connection.
+        // Short enough to survive the 32-character cut the agent applies to a tray's version.
+        let version = format!("test-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+        let hello = TrayToAgent::Hello {
+            version: version.clone(),
+            features: vec![FEATURE_PRINTERS.to_string()],
+        };
+        client.write_all(&encode(&hello).unwrap()).await.unwrap();
+        let tray = loop {
+            if let Some(t) = hub().printer_trays().into_iter().find(|t| t.version == version) {
+                break t;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert!(kajigger_common::traylink::plausible_sid(&tray.sid), "{}", tray.sid);
+        assert!(!tray.user.is_empty());
+        let mut session = 0u32;
+        // SAFETY: plain call with a valid out pointer.
+        unsafe { windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId(std::process::id(), &mut session) };
+        assert_eq!(tray.session, session);
+
+        let sid = tray.sid.clone();
+        let asked = tokio::task::spawn_blocking(move || {
+            hub().ask(
+                &sid,
+                PrintersOp::Jobs {
+                    printer: r"\\print01\Front desk".to_string(),
+                },
+                Duration::from_secs(10),
+            )
+        });
+        let request = read_request(&mut client).await;
+        assert_eq!(
+            request.request,
+            PrintersOp::Jobs {
+                printer: r"\\print01\Front desk".to_string()
+            }
+        );
+        let answer = TrayToAgent::PrintersAnswer(PrintersAnswer::ok(request.id, serde_json::json!({ "jobs": [] })));
+        client.write_all(&encode(&answer).unwrap()).await.unwrap();
+        let got = asked.await.unwrap().expect("answer");
+        assert_eq!((got.id, got.status), (request.id, AnswerStatus::Ok));
+
+        // A tray that hangs up is forgotten.
+        drop(client);
+        while hub().printer_trays().iter().any(|t| t.version == version) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        stop.cancel();
+        server.await.unwrap().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_name_cannot_be_served_twice() {
+        let name = format!(r"\\.\pipe\itkj-traylink-test-{}", uuid::Uuid::new_v4().simple());
+        let stop = CancelFlag::new();
+        let first = {
+            let (name, stop) = (name.clone(), stop.clone());
+            tokio::spawn(async move { serve(&name, &stop, &Arc::new(AtomicUsize::new(0)), true).await })
+        };
+        while open_raw(&name, CLIENT_ACCESS).is_err() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // Whoever comes second (a program that wants the trays to talk to it) gets nothing.
+        let second = serve(&name, &CancelFlag::new(), &Arc::new(AtomicUsize::new(0)), true).await;
+        assert!(second.is_err());
+        stop.cancel();
+        first.await.unwrap().unwrap();
+    }
+}

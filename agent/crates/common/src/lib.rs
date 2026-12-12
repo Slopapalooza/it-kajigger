@@ -10,8 +10,10 @@ pub mod policy;
 pub mod preview;
 pub mod protocol;
 pub mod secret;
+pub mod spooler;
 pub mod status_handoff;
 pub mod timefmt;
+pub mod traylink;
 pub mod validate;
 
 /// Version reported in `hello`, enrollment, and the tray's About window.

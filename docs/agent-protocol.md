@@ -99,6 +99,8 @@ is linked to the broker or the module is installed at the time of `hello`. When 
 `hello` carries it. Unlike the other capabilities it is not in every `hello` of a given agent version.
 `server_address` (agent 0.1.26 and later) means the agent moves to the server's https address when told
 (section 2.5); `server_url` (also 0.1.26) is the address the agent uses, which the server keeps per device.
+`ghost_files` (agent 0.1.32 and later) means the agent has the Ghost Shell Files panel: the `files.*` operations and
+the `ghost_file` transfers (section 11.4). The server offers the panel only on agents that announced it.
 
 `safe_mode` is true when the agent runs with `--safe` (development): it reports inventory and runs scripts but
 refuses anything that changes system protection or installs software (see section 5).
@@ -977,6 +979,53 @@ The tray status also carries `"preview_notice": { "interval_minutes": 5 }` while
 asks the tray to say so (section 13); it is absent otherwise. The same program, started as `itkj-tray.exe
 --desktop-preview`, takes one preview for the service and exits (section 13).
 
+### 7.1 Tray link
+
+The service also serves a named pipe that each tray connects to, so that it can ask a signed-in user's tray for what
+only that user can see: the printers they connected for themselves, and the queues on those print servers, which
+Windows opens with the user's own sign-in (section 11.2, users' own printers). It is the only way the tray and the
+service talk besides the files above.
+
+- Pipe `\\.\pipe\ITKJEndpointAgent.tray`, byte mode, local clients only. The service creates its first instance with
+  `FILE_FLAG_FIRST_PIPE_INSTANCE`, so it never serves a name that another program created first; it tries again
+  every 30 seconds.
+- Security: `O:SY D:P(D;;GA;;;NU)(A;;GA;;;SY)(A;;0x0012018b;;;AU)`. SYSTEM owns the pipe and alone may create
+  instances; signed-in users may connect, read, and write (`0x0012018b` leaves out `FILE_CREATE_PIPE_INSTANCE`), and
+  network sign-ins are denied. An agent run by hand leaves the pipe to its own user and adds `(A;;GA;;;OW)`.
+- The tray opens the pipe asking for exactly `0x00120083` (read and write data, read attributes, read control,
+  synchronize), with identification-level impersonation (`SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`): the
+  service can learn who connected, but cannot act as them. Before it sends anything, the tray checks that the pipe's
+  owner is LocalSystem (`S-1-5-18`), or its own user for an agent run by hand, and hangs up otherwise.
+- The service takes the user (SID, account) and session from the client's token, by impersonating it for a moment
+  after the first frame; nothing the tray says about itself counts. If it cannot stop impersonating, the agent ends.
+- Frames are a 4-byte little-endian length, then that many bytes of UTF-8 JSON, at most 1 MiB; a longer one ends
+  the connection.
+
+| Direction | `type` | Fields |
+|---|---|---|
+| tray to service, first | `hello` | `{ version, features: ["printers"] }`, within 10 seconds of connecting |
+| service to tray | `printers_request` | `{ id, request }`. `request` is `{ op: "list" }`, `{ op: "jobs", printer }`, or `{ op: "job_control", printer, job_id, action: "cancel"\|"pause"\|"resume"\|"restart", expect: { document?, submitted? } }` |
+| tray to service | `printers_answer` | `{ id, status: "ok"\|"stale"\|"failed", error, result }` |
+
+- `list` answers `{ printers: [{ name, server, status: [..], jobs, driver, port, location, comment }], default }`:
+  the user's connections (`EnumPrinters` with `PRINTER_ENUM_CONNECTIONS`) and their default printer.
+- `jobs` answers `{ jobs: [..] }` as `printers.jobs` does (section 11.2), at most 500.
+- `job_control` answers `{ }`, or `stale` with `{ id, exists: false }` or the job's `{ document, submitted }` when the
+  job is gone or is not the one expected.
+
+The tray answers only for printers in its own connection list, opens them with `PRINTER_ACCESS_USE`, and checks the
+expected job before it changes it. The service treats every answer as untrusted: at most 200 printers, known status
+words only, texts cut to one line, errors to 500 characters.
+
+Limits on the service side: 64 connections, 4 for each user (their newest is asked), and 16 that have not said hello
+yet. An answer counts only from the connection the request went to, and only while the service still waits for it
+(list 8 seconds, jobs 15, job control 20); a connection holds at most 16 requests. A write that takes over 10 seconds
+ends the connection, and so do more than 20 frames that answer nothing asked.
+
+The tray connects only while `tray_enabled` is true in the tray status, and again 10 seconds after a connection ends.
+While the policy turns the tray off, the service asks no tray, and a tray still connected answers `failed` and hangs
+up.
+
 ## 8. Agent command line
 
 ```
@@ -1439,15 +1488,56 @@ Changes carry an operation ID and are journaled.
 | `events.detail` | | `{ channel, record_id }` | | `{ xml, message }` (the event as Windows renders it, at most 256 KiB). |
 | `services.list` | | `{ }` | | `{ services: [{ name, display_name, status, start_type, account, pid, description }] }` |
 | `services.control` | yes | `{ name, action: "start"\|"stop"\|"restart"\|"set_startup", startup? }` | `{ status?, start_type?, pid? }` | `{ status, start_type, pid }`. The agent's own service is refused, and so are drivers (anything `services.list` does not show): `failed`. |
-| `printers.list` | | `{ }` | | `{ printers: [{ name, status: [..], jobs, driver, port, shared, share_name, location, comment, default_for: [user] }], spooler: { status, pid } }` |
-| `printers.jobs` | | `{ printer }` | | `{ jobs: [{ id, document, owner, pages, size, submitted, status: [..] }] }` (at most 500). `printer` must be a printer the device lists; another name is answered `failed` with `there is no printer of that name on this device`. |
-| `printers.job_control` | yes | `{ printer, job_id, action: "cancel"\|"pause"\|"resume"\|"restart" }` | `{ document?, submitted? }` | `{ }`. `printer` as for `printers.jobs`. |
+| `printers.list` | | `{ }` | | `{ printers: [{ name, status: [..], jobs, driver, port, shared, share_name, location, comment, default_for: [user] }], spooler: { status, pid }, users: [..] }`. After the computer's printers come each signed-in user's own (below). |
+| `printers.jobs` | | `{ printer, user_sid? }` | | `{ jobs: [{ id, document, owner, pages, size, submitted, status: [..] }] }` (at most 500). `printer` must be a printer the device lists; another name is answered `failed` with `there is no printer of that name on this device`. With `user_sid`, the queue of that user's own printer, read by their tray (below). |
+| `printers.job_control` | yes | `{ printer, job_id, action: "cancel"\|"pause"\|"resume"\|"restart", user_sid?, user? }` | `{ document?, submitted? }` | `{ }`. `printer` as for `printers.jobs`; with `user_sid`, made by that user's tray. `user` is the account shown with the printer, for the audit text only. |
 | `printers.restart_spooler` | yes | `{ }` | `{ pid? }` | `{ status, pid }` |
 | `processes.list` | | `{ }` | | `{ processes: [{ pid, parent_pid, name, user, cpu_percent, mem_bytes, started_at, command_line }] }` (command lines cut at 1 KiB) |
 | `processes.kill` | yes | `{ pid }` | `{ name?, started_at? }` | `{ }`. Critical system processes and the agent are refused. |
+| `files.drives` | | `{ }` | | `{ drives: [{ name ("C:\\"), path, kind ("fixed"\|"removable"\|"cdrom"\|"ram"\|"other"), ready, label, file_system, size, free, error? }], refused: [{ name, why }] }`. Mapped network drives and `subst` drives are in `refused`, never opened. |
+| `files.list` | | `{ path, offset?, limit?, sort? ("name"\|"size"\|"modified"\|"type"), desc?, q? }` | | `{ path, parent, protected, items: [{ name, path, kind ("file"\|"folder"\|"link"), folder, size, modified, created, attributes: [..], cloud_only, protected, link }], total, offset, truncated }`. Folders come first in any order. `limit` is 200 by default, at most 1,000; `q` keeps names that contain it (case-insensitive). A folder with more than 100,000 entries is cut there (`truncated`). |
+| `files.properties` | | `{ path }` | | `{ path, name, kind, size, created, modified, accessed, attributes, cloud_only, links, owner, protected, link, version, signature, content }`. `version`: `{ file_version, product_version, company, description, product, original_name, copyright }` from the file's version resource. `signature` (files that can carry one): `{ state ("valid"\|"unsigned"\|"untrusted"\|"modified"\|"distrusted"\|"expired"\|"invalid"\|"not_checked"), source ("embedded"\|"catalog"), subject, issuer, thumbprint, timestamp, revocation: "not_checked" }`. Both are read through the agent's own handle; Windows fetches nothing for the signature. `content` says why they were not read. |
+| `files.hash` | | `{ path }` | | `{ path, sha256, size, modified }`. The server waits up to five minutes; the agent stops hashing after four. |
+| `files.download` | | `{ path, transfer_id }` | | `{ transfer_id, path, name, size, modified }`: the file is open and waits for `start` (section 11.4). Sent only by the server's download endpoint. |
+| `files.rename` | yes | `{ path, new_name }` | `{ kind, size, modified, sha256? }` | `{ path, old_path, kind }`. A new name in the same folder; an item that already has that name is never replaced (`failed`). |
+| `files.delete` | yes | `{ path }` | `{ kind, size, modified, sha256? }` | `{ path, kind }`. A file, an empty folder, or a link itself (never what it points to). A folder with anything in it is `failed`. |
+| `files.upload` | yes | `{ transfer_id, path, size, sha256 }` | `{ exists: false }`, or `{ kind, size, modified, sha256? }` of the file it replaces | `{ path, size, sha256, replaced, kept_old }`. Moves a staged upload into place (section 11.4). Sent only by the server's upload endpoint. |
+| `registry.list` | | `{ root ("HKLM"\|"HKU"\|"HKCR"\|"HKCC"), path, view? ("64"\|"32"), offset?, limit? }` | | `{ root, path, view, real, key: { subkeys, values, stamp, modified }, subkeys: [{ name, subkeys?, denied?, blocked?, link?, user?, classes?, signed_in? }], subkeys_total, more, values: [value], values_more }`, or `{ root, path, exists: false }` or `{ root, path, denied: true }` when the key is missing or Windows will not open it. Subkeys are sorted by name, `limit` (default 1,000, at most 5,000) from `offset`; at most 2,000 values (section 11.5). |
+| `registry.value` | | `{ root, path, view?, name }` | | One `value` with `exists: true`, its data read up to 256 KiB of text or 64 KiB of bytes, or `{ exists: false }`. |
+| `registry.search` | | `{ root, path, view?, query, keys?, values?, data?, max_results?, max_seconds?, search_id }` | | `{ matches: [{ path, kind ("key"\|"value"\|"data"), value?, type?, data? }], keys_scanned, denied, stopped (null\|"limit"\|"time"\|"canceled"), seconds }` |
+| `registry.search_cancel` | | `{ search_id }` | | `{ canceled }`: whether a running search of this workspace had that ID. |
+| `registry.create_key` | yes | `{ root, path, view?, name }` (`path` is the parent) | `{ exists: false }` | A registry change result (section 11.5). |
+| `registry.set_value` | yes | `{ root, path, view?, name, type, data }` or `{ ..., type, hex }` | `{ exists: false }`, or `{ exists: true, type?, fingerprint }` of the value it replaces | A registry change result. |
+| `registry.rename_value` | yes | `{ root, path, view?, name, new_name }` | `{ exists: true, type?, fingerprint }` | A registry change result. |
+| `registry.delete_value` | yes | `{ root, path, view?, name }` | `{ exists: true, type?, fingerprint }` | A registry change result. |
+| `registry.delete_key` | yes | `{ root, path, view? }` | `{ subkeys, values, stamp? }` of the key itself | A registry change result. |
+| `registry.restore_key` | yes | `{ root, path, view?, keys: [{ path, values: [{ name, type, hex }] }] }` | `{ exists: false }` | A registry change result. Puts back a deleted key; sent only by the server's undo endpoint. |
 
 Unknown operations are refused with `error: "unsupported operation"`. The panel of an operation is the part of its
 name before the dot.
+
+**Users' own printers.** A printer a user connected for themselves (`\\server\printer`) lives in their profile,
+so the agent, running as SYSTEM, does not see it among the computer's printers. `printers.list` adds each signed-in
+user's own printers after the computer's (one that is also the computer's is listed once, as the computer's), with
+`server`, `user` (`DOMAIN\name`), `user_sid`, and `source`:
+
+- `"tray"`: the user's tray helper listed them over the tray link (section 7.1), with status and job count.
+- `"registry"`: no tray answered, so the agent read the user's connections from their loaded profile
+  (`HKEY_USERS\<SID>\Printers\Connections`, at most 200) and their default from
+  `...\Windows NT\CurrentVersion\Windows\Device`. `status`, `jobs`, `driver`, and `port` are `null`, and the
+  printer has no queue or job actions.
+
+`users` says how each signed-in user's printers were read: `[{ user, sid, source, reason, error }]`, where `reason` is
+`null` for the tray, or why the registry was read: `tray_off` (the policy turns the tray off), `tray_outdated` (their
+tray does not offer printers), `no_tray` (no tray of theirs is connected), `no_answer` (it did not answer in 8
+seconds), or `tray_failed` (it answered with `error`). An agent older than the tray link sends no `users`, and lists
+only the computer's printers.
+
+`printers.jobs` and `printers.job_control` with `user_sid` go to that user's newest tray, which waits at most 15
+seconds for the queue and 20 for a change; a user with no tray connected is answered `failed`. The tray opens the
+printer with the user's own rights, so the print server usually lets them change only their own jobs. The agent never
+opens a `\\server\printer` connection itself: as SYSTEM, Windows would sign in to that server as the computer, which
+a relay attack can use against other servers.
 
 ### 11.3 Terminal
 
@@ -1505,6 +1595,180 @@ in the agent's account (SYSTEM), never as the signed-in user and never in their 
   naming the ways forward. Console programs, and programs that run without showing a window (`msiexec /qn`, for
   example, whose helper windows are hidden), are unaffected.
 - Ending the shell or closing the terminal ends every process in the job.
+
+### 11.4 Files
+
+Agents that list `ghost_files` have a `files` panel: the device's local drives as SYSTEM sees them, with nobody
+signed in or with someone working. What it opens, and how:
+
+- **Paths** are full paths on a drive letter (`C:\Users\sam\report.pdf`; `/` counts as `\`). Network paths
+  (`\\server\share`, `\\?\UNC\...`), device paths (`\\?\`, `\\.\`, `\??\`), drive-relative paths (`C:name`), `.` and
+  `..` components, alternate data streams (a `:` in a name), and characters Windows does not allow in names are
+  refused before anything is opened. A drive letter is opened only when it stands for a local disk
+  (`\Device\Harddisk...`, `\Device\CdRom...`, `\Device\Floppy...`): mapped network drives and `subst` drives are
+  refused. As SYSTEM, Windows would sign in to a network server as the computer, which a relay attack can use against
+  other servers (the reason the Printers panel never opens a `\\server\printer` either).
+- **Links are never followed.** The agent opens a path one folder at a time from the drive's root, each folder as
+  itself, so it never passes through a junction, symbolic link, or mount point, not even one a user puts in the way
+  while the agent is on its way down. An operation whose path goes through one is `refused`, and `error` names the
+  link's target. A link is listed with `kind: "link"` and `link: { type ("junction"|"symlink"|"mount"|"other"),
+  target, follow, why_not }`: `follow` is the target as a path the panel can open (a relative symbolic link resolved
+  against its folder, a mount point as its volume's drive letter), or `null` with the reason in `why_not` (a network
+  target, a volume without a drive letter). The panel goes there only when the technician opens `follow`. Other
+  reparse points (compressed system files, deduplicated files, files a sync client manages) are ordinary files and
+  folders; their content is read through the driver that owns them.
+- **Credential stores are listed, never read or changed**, and say why in `protected`: the registry hives and their
+  backups in `System32\config` and `SysWOW64\config`, `Windows\repair`, `ntds.dit` and `NTDS` folders, user hives
+  (`NTUSER.DAT*`, `UsrClass.dat*`, `NTUSER.MAN`), the keys and saved credentials under `Microsoft\Protect`,
+  `Microsoft\Credentials`, `Microsoft\Vault`, and `Microsoft\Crypto`, the page, swap, and hibernation files at a
+  volume's root, and the agent's own data folder. Before content is read, the check runs again on the file's full long
+  name as Windows reports it for the open handle, and on every other name of a file with hard links.
+- **Files only in the cloud** (`cloud_only`: the content is not on the device) are listed; their content is not read,
+  since reading it as SYSTEM would download it.
+- **Times** are UTC with all seven decimal places Windows keeps (`2026-12-12T08:30:15.1234567Z`). `expect.modified`
+  is compared as text, so a file written again within the same second still counts as changed.
+- **Changes** (`files.rename`, `files.delete`, `files.upload` over a file) take the item with a handle that keeps
+  everyone else from writing to it or deleting it, check `expect` (a hash, when expected, is read through that same
+  hold), and change that handle's file. `expect` may name `exists` (`false`: nothing may have the name), `kind`
+  (`file`, `folder`, `link`), `size` (0 for folders and links), `modified`, and `sha256`; a change that could delete
+  or overwrite something must name at least one, and the server sends what the technician's listing showed. `stale`
+  answers carry `actual: { exists, kind, size, modified, sha256? }`.
+
+**Transfers** move a file through the agent's own connection in chunks of at most 192 KiB (base64 in `data`), never
+stored on the server. Files larger than 256 MiB are refused both ways.
+
+```json
+{ "type": "ghost_file", "workspace_id": 17, "generation": 1, "transfer_id": "tr-9f2c...",
+  "action": "upload | data | start | ack | cancel", "seq": 0, "data": "<base64>", "size": 48213 }
+```
+
+```json
+{ "type": "ghost_file_out", "workspace_id": 17, "transfer_id": "tr-9f2c...", "seq": 0, "data": "<base64>",
+  "ack": 0, "state": "ready | staged | done | failed", "size": 48213, "sha256": "<hex>", "error": null }
+```
+
+- **Download.** `files.download` opens the file, with every check of a content read, and keeps it open for 60
+  seconds. `start` (the grant must read `files`) sends it: `ghost_file_out` frames with `data` and `seq` counting from
+  0. The agent keeps at most 8 chunks beyond the server's acknowledgment (`ghost_file` `ack` with the `seq` the server
+  has passed on) and gives up when none comes for 60 seconds. The last frame has `state: "done"` with the `size` and
+  `sha256` of what was sent.
+- **Upload.** `upload` with `size` (the grant must write `files`) creates a staging file in the agent's data folder
+  (`ghost-staging`), which only SYSTEM and administrators can open and which is deleted when the agent lets go of it,
+  and answers `state: "ready"`. The server sends `data` chunks with `seq` counting from 0, at most 8 beyond the last
+  `ack: <seq>` the agent sent. A chunk out of order, more data than `size`, or no data for 60 seconds fails the
+  upload. With every byte written the agent answers `state: "staged"` with `size` and `sha256` and keeps the file for
+  10 minutes, for one `files.upload` change: the content is copied into a temporary file in the target's folder (so it
+  takes that folder's permissions) and checked against `size` and `sha256` again, then given the target's name only if
+  the target is still as `expect` says. A file being replaced is renamed aside first and deleted afterwards (or put
+  back when anything fails; `kept_old` names it when it could not be deleted). The staged file is used once: a failed
+  or `stale` move deletes it.
+- `cancel` ends a transfer, and so does the close, replacement, or expiry of its workspace; every chunk is checked
+  against the grant. `failed` frames carry the reason in `error`; `start` or `data` for a transfer the agent does not
+  hold is answered `failed`. An agent restart ends every transfer and deletes staged uploads.
+- `ghost_file_out` frames are not stored, and the agent ignores `ghost_file` while approval is pending.
+
+### 11.5 Registry
+
+The `registry` panel reads and changes the registry as SYSTEM sees it. Agents that list `"ghost"` and answer
+`registry.*` operations have it; an older agent answers them `refused` with `unsupported operation`.
+
+**Roots and views.** `root` is `HKLM`, `HKU`, `HKCR`, or `HKCC` (the long names `HKEY_LOCAL_MACHINE` and so on are
+accepted too). `HKCU` is not a root: as SYSTEM it would be the SYSTEM account's own profile, so a user's settings
+are opened through `HKU\<their SID>`. `path` is the key below the root (`\` or `/` between names, empty for the root
+itself, each name at most 255 characters). `view` `"32"` opens what 32-bit programs see (`HKLM\SOFTWARE` and `HKCR`
+through `WOW6432Node`); the default is `"64"`. Every listing names the key's `real` location, as
+`HKEY_LOCAL_MACHINE\...` or `HKEY_USERS\...`, after Windows has followed links and the 32-bit view.
+
+**Never read.** `HKLM\SAM` and `HKLM\SECURITY` hold password hashes and stored secrets. The agent refuses any
+operation on them or below them, by name and by where a key really leads (a link, or `HKCR` merged from a profile,
+cannot reach them either): `refused` with `HKLM\SAM and HKLM\SECURITY hold password hashes and stored secrets, so
+Ghost Shell never reads them`. They are listed under `HKLM` with `blocked: true` and never opened; a search skips them.
+
+**Subkeys.** Each subkey of a listing carries `subkeys` (its own count), or `denied` (Windows will not open it for
+SYSTEM), `blocked` (above), or `link` (a registry link, such as `HKLM\SYSTEM\CurrentControlSet`; it is opened, and
+listed, at the key it points to). Under `HKU`, a loaded profile carries `user` (`DOMAIN\name`, or `NT AUTHORITY\...`
+for the built-in accounts), `classes: true` for its `<SID>_Classes` hive, and `signed_in: true` when that user has a
+session on the computer.
+
+**Values.** `value` is `{ name, type, size, format, data, fingerprint, truncated?, masked? }`. `name` is `""` for the
+default value. `type` is the `REG_*` name, or `0x` and eight hex digits for a type Windows does not name. `format`
+says how `data` is written:
+
+- `"string"` (`REG_SZ`, `REG_EXPAND_SZ`, `REG_LINK`): the text, unexpanded, cut at 8,192 characters in a listing.
+- `"multi"` (`REG_MULTI_SZ`): a list of lines, 8,192 characters in all in a listing.
+- `"dword"` (`REG_DWORD`, `REG_DWORD_BIG_ENDIAN` of 4 bytes): a number. `"qword"` (`REG_QWORD` of 8 bytes): a number
+  written as a decimal string, since it can exceed what JSON numbers hold exactly.
+- `"hex"` (everything else, and the number types of another size): lower-case hex, cut at 4 KiB in a listing.
+
+`truncated: true` marks data cut short; `registry.value` reads it in full (256 KiB of text, 64 KiB of bytes). A
+listing holds at most 1 MiB of value data in all; after that, values carry `truncated` and no more data.
+
+**Masked values.** A value whose name contains `password`, `passwd`, `pwd`, `passphrase`, or `secret` (for the
+default value, the key's name), of type `REG_NONE`, `REG_SZ`, `REG_EXPAND_SZ`, `REG_BINARY`, or `REG_MULTI_SZ`, holds a
+secret in plain text (the automatic sign-in password in `Winlogon\DefaultPassword`, for example). It is listed with
+`masked: true` and `data: null`, its data is never searched, sent, or exported, and Ghost Shell never writes one:
+`set_value` refuses to create one or overwrite one, `rename_value` refuses to rename one or to give a value such a
+name, and `restore_key` refuses a tree with one in it. It can be deleted, which cannot be undone (below).
+
+**Fingerprints.** A value's `fingerprint` is what a change to it must expect. `s1:` and 32 hex digits is the first 16
+bytes of SHA-256 over the type (4 bytes, little-endian) and the data. A masked value's is `k1:` and an HMAC-SHA-256
+with a key the agent draws at random when it starts, so the server never holds anything that could test a guess at the
+secret; it changes when the agent restarts, and a change that expects the old one is then answered `stale`.
+
+**Search.** `registry.search` walks the tree below the key, in name order, matching `query` (1 to 256 characters,
+case-insensitive) against key names (`keys`), value names (`values`), and data (`data`); all three are on unless set
+to false. Data means the text of string and multi-string values, and DWORD and QWORD values as decimal and as
+`0x`-padded hex; masked values and binary data are not searched. A match carries the key's `path` (below the root),
+the `value` name and `type` for a value or data match, and up to 200 characters of the matching `data`. The search
+stops at `max_results` matches (default 200, at most 1,000) or after `max_seconds` (default 15, at most 20, below the
+server's 30-second wait for a read), and says which in `stopped`. Links are not followed: what they point to is
+searched where it really is. `denied` counts keys Windows would not open. `search_id` (at most 64 characters of
+`[A-Za-z0-9_-]`) names the search, so `registry.search_cancel` with the same ID from the same workspace stops it; the
+canceled search answers with what it had found. A device runs at most two searches at once; a third is `refused`.
+
+**Changes.** Every change names what it expects to replace, and the agent checks it right before the change:
+
+- `set_value`: `type` is a `REG_*` name or `0x` hex. `data` is text for `REG_SZ` and `REG_EXPAND_SZ`, a list of
+  non-empty lines for `REG_MULTI_SZ`, and a number (or a decimal or `0x` hex string) for `REG_DWORD`,
+  `REG_DWORD_BIG_ENDIAN`, and `REG_QWORD`; `hex` gives the exact bytes for any type instead (at most 1 MiB). `expect`
+  is `{ exists: false }` for a new value, or the `type` and `fingerprint` of the value being replaced.
+- `rename_value` and `delete_value`: `expect` is the value's `type` and `fingerprint`. A rename to a name already in
+  use is `failed`; the default value cannot be renamed, and nothing is renamed to it.
+- `create_key`: `name` is the new key below `path` (no `\`), and `expect` must be `{ exists: false }`. A key that
+  already exists is `stale` (`actual: { exists: true }`).
+- `delete_key` deletes the key with everything below it. `expect` is the `subkeys` and `values` counts of the key
+  itself and, when given, its `stamp` (the last-written time as a decimal string of Windows file time). Before
+  deleting, the agent reads the whole tree for the export; a tree with a key it cannot read, a link, more than 2,000
+  keys, or more than 256 KiB of value data is not deleted (`failed` or `refused`, nothing changed).
+- `restore_key` writes a deleted key back from its export: `keys` lists the key itself first (`path: ""`) and then
+  the keys below it by relative path, each with its values as `{ name, type, hex }`. The key must not exist
+  (`expect: { exists: false }`).
+
+The agent refuses (`refused`) changes to a root or a hive's top key (`HKLM\SOFTWARE`, `HKU\<SID>`); to links; to the
+agent's own service key (`HKLM\SYSTEM\CurrentControlSet\Services\<agent>`) and anything below it, and the deletion
+of any key above it; and to the never-read keys. Each change opens the key with only the access it needs.
+
+A registry change result is:
+
+```json
+{ "key": "HKEY_LOCAL_MACHINE\\SOFTWARE\\Contoso", "before": { }, "after": { },
+  "reg": "Windows Registry Editor Version 5.00\r\n...",
+  "undo": { "operation": "registry.set_value", "params": { "root": "HKLM", "path": "SOFTWARE\\Contoso", "view": "64", "name": "Port", "type": "REG_DWORD", "hex": "50000000" },
+            "expect": { "exists": true, "type": "REG_DWORD", "fingerprint": "s1:..." } },
+  "masked_not_exported": 1 }
+```
+
+- `key` is the real location. `before` and `after` are the value as listed (or `{ exists: false }`), or for a key
+  `{ exists, subkeys, values, keys? }` (`keys` counts the whole tree).
+- `reg` is what the change replaced, exported before it was made, as a registration file (UTF-16 when saved, CRLF
+  line ends): importing it puts the old state back. For a new value it removes the value (`"name"=-`); for a new key
+  it removes the key (`[-HKEY_...]`).
+- `undo` is the change that puts it back: an operation, its `params` (by the key's real location and the 64-bit
+  view, so it finds the same key from any view), and the `expect` that holds while nothing else has changed it. The
+  server sends it on request as a change of its own, with a new `op_id`. `undo` is `null` when the change cannot be
+  undone: the deletion of a masked value, whose data was never exported.
+- `masked_not_exported` counts masked values in a deleted tree. They are left out of `reg` and `undo` (the export says
+  so in a comment), so undoing the deletion puts back everything except them.
 
 ## 12. SNMP trap relay
 

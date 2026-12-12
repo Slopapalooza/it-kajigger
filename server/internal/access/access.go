@@ -554,8 +554,8 @@ func checkClients(r *http.Request, db *pgxpool.Pool, u *auth.User, segs []string
 		}
 	}
 	// client_id in a JSON body. httpx.Decode reads JSON whatever the Content-Type says, so every body that is not a
-	// multipart upload (those handlers check their own fields) is inspected.
-	if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Body != nil &&
+	// multipart upload (those handlers check their own fields) or a file's raw bytes (rawBody) is inspected.
+	if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Body != nil && !rawBody(r.Method, segs) &&
 		!strings.HasPrefix(strings.ToLower(r.Header.Get("Content-Type")), "multipart/") {
 		body, err := io.ReadAll(io.LimitReader(r.Body, 8<<20))
 		if err != nil {
@@ -567,6 +567,13 @@ func checkClients(r *http.Request, db *pgxpool.Pool, u *auth.User, segs []string
 		}
 	}
 	return nil
+}
+
+// rawBody reports a route whose body is a file's bytes, which the handler streams and never reads as JSON: a Ghost
+// Shell upload (up to 256 MiB, more than is read here). The workspace in its path is checked above like any record.
+func rawBody(method string, segs []string) bool {
+	return method == http.MethodPut && len(segs) == 6 && segs[0] == "rmm" && segs[1] == "ghost" && segs[3] == "files" &&
+		segs[4] == "uploads"
 }
 
 // checkBodyClients refuses a JSON body whose top-level client_id, into_client_id, or client_ids names a client the

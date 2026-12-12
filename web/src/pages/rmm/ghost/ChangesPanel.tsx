@@ -6,6 +6,7 @@ import { Badge, Button, Card, EmptyState, ErrorNote, Loading, useFeedback } from
 import { api, errorMessage, type List } from "@/lib/api";
 import { fmtDateTime } from "@/lib/format";
 import { statusLabel, statusTone, type CallResult, type Operation, type Workspace } from "./api";
+import { RegistryChangeActions, stateText, useRegistryUndo } from "./RegistryPanel";
 
 export function useOperations(wsId: number) {
   return useQuery({
@@ -16,6 +17,7 @@ export function useOperations(wsId: number) {
 }
 
 function detail(op: Operation): string | null {
+  if (op.status === "stale" && op.operation.startsWith("registry.")) return `Found: ${stateText(op.result?.actual)}.`;
   if (op.status === "stale") {
     const a = op.result?.actual;
     if (a && typeof a === "object") {
@@ -32,6 +34,7 @@ export default function ChangesPanel({ ws }: { ws: Workspace }) {
   const qc = useQueryClient();
   const { toast } = useFeedback();
   const [checking, setChecking] = useState<string | null>(null);
+  const registry = useRegistryUndo(ws);
   const check = async (op: Operation) => {
     setChecking(op.op_id);
     try {
@@ -76,6 +79,7 @@ export default function ChangesPanel({ ws }: { ws: Workspace }) {
                     <td className="hidden px-3 py-2 font-mono text-xs text-ink-500 lg:table-cell">{op.op_id.slice(0, 11)}</td>
                     <td className="px-3 py-2 text-right">
                       {open && <Button size="sm" loading={checking === op.op_id} onClick={() => void check(op)}>Check now</Button>}
+                      {op.operation.startsWith("registry.") && <RegistryChangeActions ws={ws} op={op} tools={registry} />}
                     </td>
                   </tr>
                 );

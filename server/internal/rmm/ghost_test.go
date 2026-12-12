@@ -15,14 +15,14 @@ func TestGhostPolicyDefaults(t *testing.T) {
 	if !*g.Enabled {
 		t.Fatal("Ghost Shell must be on unless a policy turns it off")
 	}
-	if !slices.Equal(g.Read, ghostPanels) || !slices.Equal(g.Write, []string{"services", "printers", "processes"}) {
+	if !slices.Equal(g.Read, ghostPanels) || !slices.Equal(g.Write, []string{"services", "printers", "processes", "registry", "files"}) {
 		t.Fatalf("defaults: read %v write %v", g.Read, g.Write)
 	}
 	if g.Terminal != "system" || g.RequireCode || g.Notice != "none" || g.Hours != 4 {
 		t.Fatalf("defaults: %+v", g)
 	}
 	no := false
-	g = GhostPolicy{Enabled: &no, Read: []string{"events", "registry", "events"}, Write: []string{"services", "events"},
+	g = GhostPolicy{Enabled: &no, Read: []string{"events", "unknown", "events"}, Write: []string{"services", "events"},
 		Terminal: "off", RequireCode: true, Notice: "tray", Hours: 99}.resolved()
 	if !slices.Equal(g.Read, []string{"events"}) {
 		t.Fatalf("unknown and repeated panels must be dropped: %v", g.Read)
@@ -56,6 +56,8 @@ func TestDescribeChange(t *testing.T) {
 		{"services.control", map[string]any{"name": "Fax", "action": "set_startup", "startup": "disabled"}, nil,
 			"Set the startup type of service Fax to disabled"},
 		{"printers.job_control", map[string]any{"printer": "Front Desk", "job_id": 14.0, "action": "cancel"}, nil, "Cancel job 14 on Front Desk"},
+		{"printers.job_control", map[string]any{"printer": `\\print01\Tax Room`, "job_id": 3.0, "action": "pause", "user_sid": "S-1-5-21-1-1001", "user": `SRA\tross`}, nil,
+			`Pause job 3 on \\print01\Tax Room (SRA\tross's printer)`},
 		{"printers.restart_spooler", nil, nil, "Restart the print spooler"},
 		{"processes.kill", map[string]any{"pid": 4120.0}, map[string]any{"name": "mmc.exe"}, "End process 4120 (mmc.exe)"},
 	}

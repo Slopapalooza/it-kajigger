@@ -2,9 +2,9 @@
 import { useQuery } from "@tanstack/react-query";
 import { api, ApiError } from "@/lib/api";
 
-export type Panel = "events" | "services" | "printers" | "processes";
-export const PANELS: Panel[] = ["events", "services", "printers", "processes"];
-export const PANEL_LABEL: Record<Panel, string> = { events: "Events", services: "Services", printers: "Printers", processes: "Processes" };
+export type Panel = "events" | "services" | "printers" | "processes" | "registry" | "files";
+export const PANELS: Panel[] = ["events", "services", "printers", "processes", "registry", "files"];
+export const PANEL_LABEL: Record<Panel, string> = { events: "Events", services: "Services", printers: "Printers", processes: "Processes", registry: "Registry", files: "Files" };
 
 export type GhostPolicy = {
   enabled: boolean;
@@ -49,6 +49,8 @@ export type Workspace = {
   online: boolean;
   /** The device's agent can start a terminal with the signed-in user's context (agent 0.1.17 and later). */
   user_context: boolean;
+  /** The device's agent has the Files panel (agent 0.1.32 and later). Missing from servers older than this UI. */
+  files_supported?: boolean;
   is_mine?: boolean;
 };
 
@@ -81,6 +83,8 @@ export type Operation = {
   created_at: string;
   finished_at: string | null;
   technician: string | null;
+  /** Registry changes: what the change replaced can be put back (agent protocol 11.2). */
+  can_undo?: boolean;
 };
 
 export function useEligibility(deviceId: number, enabled = true) {

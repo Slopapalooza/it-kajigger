@@ -308,6 +308,7 @@ pub async fn run(options: RunOptions, stop: CancelFlag) -> Result<ExitAction> {
         supervise("SNMP relay", &core, crate::snmp_relay::run),
         supervise("BitLocker progress", &core, crate::bitlocker::progress_task),
         supervise("desktop previews", &core, crate::desktop_preview::run),
+        supervise("tray link", &core, crate::traylink::run),
     ];
     if options.mode == RunMode::Service {
         tasks.push(supervise("tray launcher", &core, crate::tasks::tray_launcher));

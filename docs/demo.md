@@ -59,7 +59,8 @@ The fake API lives in `web/src/demo/`:
 | `data/rmm.ts` | Devices and their tabs, alerts, patching, antivirus, jobs, and the activity feed |
 | `data/ghost.ts` | Ghost Shell: who may open a workspace, the workspaces, panel calls, and the record of changes |
 | `data/ghost-host.ts` | The pretend computer behind each device: services, processes, printers and queues, event logs |
-| `data/ghost-shell.ts` | The simulated terminal: line editing, the commands it knows, and their output |
+| `data/ghost-shell.ts` | The simulated terminal: line editing, the commands it knows, and their output, and the pretend disk it shares with the Files panel |
+| `data/ghost-files.ts` | Ghost Shell Files panel: browsing that disk, properties and hashes, and downloads, uploads, renames, and deletes |
 | `data/psa.ts`, `data/billing.ts` | Tickets and replies, contacts, documentation, time, invoices, quotes, and agreements |
 | `data/netbox.ts` | NetBox objects per client, the same sites, racks, and networks `server/cmd/devseed` creates |
 | `data/jit.ts` | Admin access requests, sessions, rules, catalog, blocklist, audit, and settings |

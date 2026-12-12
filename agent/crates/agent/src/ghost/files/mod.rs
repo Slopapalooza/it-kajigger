@@ -1,0 +1,603 @@
+//! The Files panel (protocol 11.4): browse the device's local drives as SYSTEM, read a file's properties and hash,
+//! and move files through the agent's own connection.
+//!
+//! - Only paths on local drives are accepted ([`path`]); network paths and mapped drives are refused before anything
+//!   is opened.
+//! - Every path is opened one component at a time from the drive's root, each component as itself, so a junction or a
+//!   symbolic link is shown with its target and never followed (`win.rs`).
+//! - Credential stores are listed and never read ([`path::protected`]).
+//! - Changes (rename, delete, upload) carry the state the technician saw; a file that changed since is left alone.
+//! - Uploads are staged in the agent's data folder and moved into place by a journaled change ([`transfer`]).
+
+mod path;
+mod pe;
+
+#[cfg(windows)]
+pub mod transfer;
+/// Transfers need Windows; elsewhere every one is refused.
+#[cfg(not(windows))]
+pub mod transfer {
+    use kajigger_common::protocol::{AgentMessage, GhostFile, GhostFileAction, GhostFileOut, GhostFileState};
+
+    pub fn handle_file(core: &std::sync::Arc<crate::core::Core>, f: GhostFile) {
+        if matches!(f.action, GhostFileAction::Upload | GhostFileAction::Start) {
+            core.send_volatile(AgentMessage::GhostFileOut(GhostFileOut {
+                workspace_id: f.workspace_id,
+                transfer_id: f.transfer_id,
+                state: Some(GhostFileState::Failed),
+                error: Some("file transfers need Windows".into()),
+                ..GhostFileOut::default()
+            }));
+        }
+    }
+
+    pub fn end_workspace(_workspace_id: i64) {}
+
+    pub fn purge() {}
+}
+
+#[cfg(windows)]
+mod signature;
+#[cfg(windows)]
+mod win;
+
+#[cfg(all(test, windows))]
+mod tests;
+
+use std::path::Path;
+use std::sync::Mutex;
+
+use kajigger_common::protocol::GhostCall;
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use super::ops::{self, Outcome};
+use crate::safety::SystemChange;
+pub use path::LocalPath;
+
+/// The largest file a download or an upload may move: transfers stream through the agent's connection.
+pub const MAX_TRANSFER_BYTES: u64 = 256 * 1024 * 1024;
+/// Bytes in one transfer chunk (before base64): a frame stays far below the 4 MiB frame limit.
+pub const CHUNK_BYTES: usize = 192 * 1024;
+/// Chunks a sender may have on the way before it waits for an acknowledgment.
+pub const WINDOW: u64 = 8;
+/// Most entries one `files.list` returns.
+const MAX_LIMIT: usize = 1000;
+const DEFAULT_LIMIT: usize = 200;
+/// Most entries a folder listing reads; a larger folder is cut off (`truncated`).
+pub const MAX_ENTRIES: usize = 100_000;
+
+/// Where uploads are staged and which folder is the agent's own (never listed as readable).
+#[derive(Default)]
+struct Setup {
+    staging: Option<std::path::PathBuf>,
+    agent_data: Option<LocalPath>,
+}
+
+static SETUP: Mutex<Setup> = Mutex::new(Setup {
+    staging: None,
+    agent_data: None,
+});
+
+fn setup() -> std::sync::MutexGuard<'static, Setup> {
+    SETUP.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Names the agent's data folder: uploads are staged in `ghost-staging` below it (emptied here, since a staged upload
+/// does not outlive the agent), and the folder itself is never read through the Files panel.
+pub fn init(data_dir: &Path) {
+    let staging = data_dir.join("ghost-staging");
+    if staging.exists() {
+        if let Ok(entries) = std::fs::read_dir(&staging) {
+            for e in entries.flatten() {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+    let agent_data = data_dir.to_str().and_then(|t| LocalPath::parse(t).ok());
+    let mut s = setup();
+    s.staging = Some(staging);
+    s.agent_data = agent_data;
+}
+
+pub fn staging_dir() -> Option<std::path::PathBuf> {
+    setup().staging.clone()
+}
+
+/// Why `path` is listed but never read or changed, if it is.
+pub fn protected(path: &LocalPath) -> Option<&'static str> {
+    let s = setup();
+    path::protected(path, s.agent_data.as_ref())
+}
+
+/// What a Files operation came to, before it becomes an [`Outcome`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum Problem {
+    /// Refused on principle (a network path, a credential store, a link not followed).
+    Refused(String),
+    Failed(String),
+    /// The item is not what the technician saw: nothing was changed. Carries what is there now.
+    Stale(Value),
+}
+
+impl Problem {
+    /// The text a technician reads.
+    pub fn text(&self) -> String {
+        match self {
+            Problem::Refused(e) | Problem::Failed(e) => e.clone(),
+            Problem::Stale(_) => "the item changed since it was shown; nothing was changed".into(),
+        }
+    }
+}
+
+impl From<Problem> for Outcome {
+    fn from(p: Problem) -> Outcome {
+        match p {
+            Problem::Refused(e) => Outcome::refused(e),
+            Problem::Failed(e) => Outcome::failed(e),
+            Problem::Stale(actual) => Outcome::stale(actual),
+        }
+    }
+}
+
+impl From<path::PathError> for Problem {
+    fn from(e: path::PathError) -> Problem {
+        match e {
+            path::PathError::Invalid(_) => Problem::Failed(e.to_string()),
+            _ => Problem::Refused(e.to_string()),
+        }
+    }
+}
+
+/// Parses a path from the technician: a network or device path is refused here, before anything is opened.
+pub fn local_path(text: &str) -> Result<LocalPath, Problem> {
+    Ok(LocalPath::parse(text)?)
+}
+
+/// Refuses reading or changing a credential store or the agent's own data.
+pub fn not_protected(p: &LocalPath) -> Result<(), Problem> {
+    match protected(p) {
+        Some(why) => Err(Problem::Refused(format!("{} is protected ({why}): it is listed, never read or changed", p.display()))),
+        None => Ok(()),
+    }
+}
+
+/// An item as the expectations of a change see it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Facts {
+    pub kind: &'static str,
+    pub size: u64,
+    /// [`exact_time`] of the last write.
+    pub modified: Option<String>,
+}
+
+impl Facts {
+    pub fn json(&self) -> Value {
+        json!({ "exists": true, "kind": self.kind, "size": self.size, "modified": self.modified })
+    }
+}
+
+/// What a change expects to find (`expect` of the call). Fields left out are not checked.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Expect {
+    pub exists: Option<bool>,
+    pub kind: Option<String>,
+    pub size: Option<u64>,
+    pub modified: Option<String>,
+    pub sha256: Option<String>,
+}
+
+impl Expect {
+    pub fn from_call(call: &GhostCall) -> Result<Expect, Problem> {
+        if call.expect.is_null() {
+            return Ok(Expect::default());
+        }
+        serde_json::from_value(call.expect.clone()).map_err(|e| Problem::Failed(format!("invalid expectations: {e}")))
+    }
+
+    /// Whether this names a state at all. A change that could overwrite or delete something must.
+    pub fn says_something(&self) -> bool {
+        self.exists.is_some()
+            || self.kind.is_some()
+            || self.size.is_some()
+            || self.modified.is_some()
+            || self.sha256.is_some()
+    }
+
+    /// Whether `actual` (None: nothing there) is what this expects. `sha256` is the item's hash when one was needed.
+    pub fn matches(&self, actual: Option<&Facts>, sha256: Option<&str>) -> bool {
+        let Some(a) = actual else {
+            return self.exists != Some(true)
+                && self.kind.is_none()
+                && self.size.is_none()
+                && self.modified.is_none()
+                && self.sha256.is_none();
+        };
+        if self.exists == Some(false) {
+            return false;
+        }
+        if self.kind.as_deref().is_some_and(|k| k != a.kind) {
+            return false;
+        }
+        if self.size.is_some_and(|s| s != a.size) {
+            return false;
+        }
+        if self.modified.is_some() && self.modified != a.modified {
+            return false;
+        }
+        if let Some(want) = &self.sha256 {
+            if !sha256.is_some_and(|got| got.eq_ignore_ascii_case(want)) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// What a stale answer says is there now.
+pub fn actual_json(actual: Option<&Facts>, sha256: Option<&str>) -> Value {
+    match actual {
+        None => json!({ "exists": false }),
+        Some(f) => {
+            let mut v = f.json();
+            if let Some(h) = sha256 {
+                v["sha256"] = json!(h);
+            }
+            v
+        }
+    }
+}
+
+const EPOCH_DIFF_SECS: i64 = 11_644_473_600;
+
+/// A FILETIME (100 ns units since 1601) as RFC 3339 with all seven decimal places, in UTC:
+/// `2026-12-12T08:30:15.1234567Z`. Changes compare this text exactly, so a file written within the same second
+/// still counts as changed. `None` for 0 (not set) and times out of range.
+pub fn exact_time(ft: i64) -> Option<String> {
+    if ft <= 0 {
+        return None;
+    }
+    let secs = ft / 10_000_000 - EPOCH_DIFF_SECS;
+    let frac = ft % 10_000_000;
+    let t = time::OffsetDateTime::from_unix_timestamp(secs).ok()?;
+    if t.year() > 9999 || t.year() < 1 {
+        return None;
+    }
+    Some(format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:07}Z",
+        t.year(),
+        u8::from(t.month()),
+        t.day(),
+        t.hour(),
+        t.minute(),
+        t.second(),
+        frac
+    ))
+}
+
+/// The attribute bits technicians recognize, by name.
+pub fn attribute_names(attributes: u32) -> Vec<&'static str> {
+    const NAMES: [(u32, &str); 13] = [
+        (0x1, "read_only"),
+        (0x2, "hidden"),
+        (0x4, "system"),
+        (0x20, "archive"),
+        (0x100, "temporary"),
+        (0x200, "sparse"),
+        (0x800, "compressed"),
+        (0x1000, "offline"),
+        (0x2000, "not_indexed"),
+        (0x4000, "encrypted"),
+        (0x8_0000, "pinned"),
+        (0x10_0000, "unpinned"),
+        (0x40_0000, "cloud_only"),
+    ];
+    NAMES.iter().filter(|(bit, _)| attributes & bit != 0).map(|(_, n)| *n).collect()
+}
+
+/// Whether the content is only in the cloud: reading it would download it (as SYSTEM, from the user's account).
+pub fn cloud_only(attributes: u32) -> bool {
+    attributes & (0x40_0000 | 0x1000) != 0
+}
+
+/// One entry of a folder, as enumerated (before its link target is read).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Entry {
+    pub name: String,
+    pub folder: bool,
+    pub link: bool,
+    pub size: u64,
+    pub modified: i64,
+    pub created: i64,
+    pub attributes: u32,
+    pub tag: u32,
+}
+
+impl Entry {
+    pub fn kind(&self) -> &'static str {
+        if self.link {
+            "link"
+        } else if self.folder {
+            "folder"
+        } else {
+            "file"
+        }
+    }
+}
+
+/// `files.list` parameters.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ListParams {
+    pub path: String,
+    #[serde(default)]
+    pub offset: usize,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub sort: Option<String>,
+    #[serde(default)]
+    pub desc: bool,
+    #[serde(default)]
+    pub q: Option<String>,
+}
+
+/// Filters, sorts, and pages enumerated entries; returns the page and how many matched. Folders (and links to
+/// folders) come first whatever the order; names compare without case.
+pub fn page(mut entries: Vec<Entry>, p: &ListParams) -> (Vec<Entry>, usize) {
+    if let Some(q) = p.q.as_deref().map(str::trim).filter(|q| !q.is_empty()) {
+        let q = q.to_lowercase();
+        entries.retain(|e| e.name.to_lowercase().contains(&q));
+    }
+    let key = |e: &Entry| e.name.to_lowercase();
+    let ext = |e: &Entry| {
+        e.name
+            .rsplit_once('.')
+            .filter(|_| !e.folder)
+            .map(|(_, x)| x.to_lowercase())
+            .unwrap_or_default()
+    };
+    let sort = p.sort.as_deref().unwrap_or("name");
+    entries.sort_by(|a, b| {
+        let by = match sort {
+            "size" => a.size.cmp(&b.size),
+            "modified" => a.modified.cmp(&b.modified),
+            "type" => ext(a).cmp(&ext(b)),
+            _ => std::cmp::Ordering::Equal,
+        }
+        .then_with(|| key(a).cmp(&key(b)));
+        let by = if p.desc { by.reverse() } else { by };
+        b.folder.cmp(&a.folder).then(by)
+    });
+    let total = entries.len();
+    let limit = p.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
+    let page = entries.into_iter().skip(p.offset).take(limit).collect();
+    (page, total)
+}
+
+#[derive(Deserialize)]
+struct PathParams {
+    path: String,
+}
+
+#[derive(Deserialize)]
+struct DownloadParams {
+    path: String,
+    transfer_id: String,
+}
+
+#[derive(Deserialize)]
+struct RenameParams {
+    path: String,
+    new_name: String,
+}
+
+#[derive(Deserialize)]
+struct UploadParams {
+    transfer_id: String,
+    path: String,
+    size: u64,
+    sha256: String,
+}
+
+fn params<T: serde::de::DeserializeOwned>(call: &GhostCall) -> Result<T, Problem> {
+    ops::params(&call.params).map_err(|o| Problem::Failed(o.error.unwrap_or_default()))
+}
+
+/// Runs a Files operation. Changes get a permit; reads never do.
+pub fn run(name: &str, call: &GhostCall, permit: Option<&SystemChange>) -> Outcome {
+    let result = dispatch(name, call, permit);
+    match result {
+        Ok(v) => Outcome::ok(v),
+        Err(p) => p.into(),
+    }
+}
+
+#[cfg(windows)]
+fn dispatch(name: &str, call: &GhostCall, permit: Option<&SystemChange>) -> Result<Value, Problem> {
+    match name {
+        "files.drives" => win::drives(),
+        "files.list" => win::list(&params::<ListParams>(call)?),
+        "files.properties" => win::properties(&local_path(&params::<PathParams>(call)?.path)?),
+        "files.hash" => win::hash(&local_path(&params::<PathParams>(call)?.path)?),
+        "files.download" => {
+            let p: DownloadParams = params(call)?;
+            if !super::valid_id(&p.transfer_id) {
+                return Err(Problem::Failed("invalid transfer id".into()));
+            }
+            let target = local_path(&p.path)?;
+            let (file, facts, name) = win::open_for_download(&target)?;
+            transfer::register_download(call.workspace_id, call.generation, &p.transfer_id, file, facts.size)?;
+            Ok(json!({
+                "transfer_id": p.transfer_id,
+                "path": target.display(),
+                "name": name,
+                "size": facts.size,
+                "modified": facts.modified,
+            }))
+        }
+        "files.rename" | "files.delete" | "files.upload" => {
+            if permit.is_none() {
+                return Err(Problem::Refused("refused: agent is in safe mode".into()));
+            }
+            let expect = Expect::from_call(call)?;
+            match name {
+                "files.rename" => {
+                    let p: RenameParams = params(call)?;
+                    win::rename(&local_path(&p.path)?, &p.new_name, &expect)
+                }
+                "files.delete" => win::delete(&local_path(&params::<PathParams>(call)?.path)?, &expect),
+                _ => {
+                    let p: UploadParams = params(call)?;
+                    let target = local_path(&p.path)?;
+                    let staged = transfer::take_staged(call.workspace_id, &p.transfer_id)?;
+                    if staged.size != p.size || !staged.sha256.eq_ignore_ascii_case(&p.sha256) {
+                        return Err(Problem::Failed(
+                            "the staged upload is not the file the server received; nothing was changed".into(),
+                        ));
+                    }
+                    win::place(&staged, &target, &expect, &p.transfer_id)
+                }
+            }
+        }
+        _ => Err(Problem::Refused("unsupported operation".into())),
+    }
+}
+
+#[cfg(not(windows))]
+fn dispatch(_name: &str, _call: &GhostCall, _permit: Option<&SystemChange>) -> Result<Value, Problem> {
+    Err(Problem::Failed("this operation needs Windows".into()))
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    fn entry(name: &str, folder: bool, size: u64, modified: i64) -> Entry {
+        Entry {
+            name: name.into(),
+            folder,
+            link: false,
+            size,
+            modified,
+            created: 0,
+            attributes: 0,
+            tag: 0,
+        }
+    }
+
+    fn list(sort: &str, desc: bool, q: Option<&str>, offset: usize, limit: usize) -> ListParams {
+        ListParams {
+            path: r"C:\".into(),
+            offset,
+            limit: Some(limit),
+            sort: Some(sort.into()),
+            desc,
+            q: q.map(str::to_string),
+        }
+    }
+
+    fn names(v: &[Entry]) -> Vec<&str> {
+        v.iter().map(|e| e.name.as_str()).collect()
+    }
+
+    #[test]
+    fn folders_come_first_and_pages_cut_where_asked() {
+        let entries = vec![
+            entry("b.txt", false, 30, 3),
+            entry("Zeta", true, 0, 1),
+            entry("a.log", false, 10, 9),
+            entry("alpha", true, 0, 5),
+            entry("C.TXT", false, 20, 1),
+        ];
+        let (p, total) = page(entries.clone(), &list("name", false, None, 0, 100));
+        assert_eq!(total, 5);
+        assert_eq!(names(&p), ["alpha", "Zeta", "a.log", "b.txt", "C.TXT"]);
+        let (p, _) = page(entries.clone(), &list("size", true, None, 0, 100));
+        assert_eq!(names(&p), ["Zeta", "alpha", "b.txt", "C.TXT", "a.log"]);
+        let (p, _) = page(entries.clone(), &list("modified", false, None, 0, 100));
+        assert_eq!(names(&p), ["Zeta", "alpha", "C.TXT", "b.txt", "a.log"]);
+        let (p, _) = page(entries.clone(), &list("type", false, None, 0, 100));
+        assert_eq!(names(&p), ["alpha", "Zeta", "a.log", "b.txt", "C.TXT"]);
+        let (p, total) = page(entries.clone(), &list("name", false, Some("TXT"), 0, 100));
+        assert_eq!((names(&p), total), (vec!["b.txt", "C.TXT"], 2));
+        let (p, total) = page(entries.clone(), &list("name", false, None, 2, 2));
+        assert_eq!((names(&p), total), (vec!["a.log", "b.txt"], 5));
+        // A limit is kept between 1 and the most a page may hold.
+        let (p, _) = page(entries, &list("name", false, None, 0, 0));
+        assert_eq!(p.len(), 1);
+    }
+
+    #[test]
+    fn exact_times_keep_every_digit() {
+        // 2026-12-12T08:30:15Z is Unix 1797064215.
+        let ft = (1_797_064_215 + EPOCH_DIFF_SECS) * 10_000_000 + 1_234_567;
+        assert_eq!(exact_time(ft).as_deref(), Some("2026-12-12T08:30:15.1234567Z"));
+        assert_eq!(exact_time(ft - 1_234_567).as_deref(), Some("2026-12-12T08:30:15.0000000Z"));
+        assert_eq!(exact_time(0), None);
+        assert_eq!(exact_time(-5), None);
+    }
+
+    #[test]
+    fn expectations_compare_what_they_name() {
+        let file = Facts {
+            kind: "file",
+            size: 10,
+            modified: Some("2026-12-12T08:30:15.1234567Z".into()),
+        };
+        let seen = Expect {
+            kind: Some("file".into()),
+            size: Some(10),
+            modified: Some("2026-12-12T08:30:15.1234567Z".into()),
+            ..Expect::default()
+        };
+        assert!(seen.matches(Some(&file), None));
+        // Written again within the same second: changed.
+        let rewritten = Facts {
+            modified: Some("2026-12-12T08:30:15.1234568Z".into()),
+            ..file.clone()
+        };
+        assert!(!seen.matches(Some(&rewritten), None));
+        assert!(!seen.matches(None, None), "deleted meanwhile");
+        let folder = Facts {
+            kind: "folder",
+            ..file.clone()
+        };
+        assert!(!seen.matches(Some(&folder), None));
+
+        let absent = Expect {
+            exists: Some(false),
+            ..Expect::default()
+        };
+        assert!(absent.matches(None, None));
+        assert!(!absent.matches(Some(&file), None), "a file appeared");
+
+        let hashed = Expect {
+            sha256: Some("ABCD".into()),
+            ..Expect::default()
+        };
+        assert!(hashed.matches(Some(&file), Some("abcd")));
+        assert!(!hashed.matches(Some(&file), Some("abce")));
+        assert!(!hashed.matches(Some(&file), None));
+        assert!(!Expect::default().says_something());
+        assert!(absent.says_something());
+        assert_eq!(actual_json(None, None), json!({"exists": false}));
+        assert_eq!(actual_json(Some(&file), Some("ab"))["sha256"], "ab");
+    }
+
+    #[test]
+    fn attributes_read_as_names() {
+        assert_eq!(attribute_names(0x1 | 0x2 | 0x20), vec!["read_only", "hidden", "archive"]);
+        assert!(cloud_only(0x40_0000));
+        assert!(cloud_only(0x1000));
+        assert!(!cloud_only(0x8_0000));
+    }
+
+    #[test]
+    fn path_errors_are_refusals_or_failures() {
+        assert!(matches!(local_path(r"\\server\share\x"), Err(Problem::Refused(_))));
+        assert!(matches!(local_path(r"\\?\C:\x"), Err(Problem::Refused(_))));
+        assert!(matches!(local_path(r"C:\a\..\b"), Err(Problem::Failed(_))));
+        assert!(local_path(r"C:\Users").is_ok());
+    }
+}

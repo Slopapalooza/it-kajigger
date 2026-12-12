@@ -92,6 +92,7 @@ pub const CAPABILITIES: &[&str] = &[
     "remote",
     "ghost",
     "ghost_user_context",
+    "ghost_files",
     "snmp_relay",
     "bitlocker_enable",
     "software_icons",
@@ -231,6 +232,7 @@ pub enum AgentMessage {
     GhostState(GhostState),
     GhostResult(GhostResult),
     GhostTermOut(GhostTermOut),
+    GhostFileOut(GhostFileOut),
     SnmpTrap(SnmpTrap),
     SnmpRelayState(SnmpRelayState),
     BitlockerEscrow(BitlockerEscrow),
@@ -1102,6 +1104,7 @@ pub enum ServerMessage {
     Ghost(GhostMessage),
     GhostCall(GhostCall),
     GhostTerm(GhostTerm),
+    GhostFile(GhostFile),
     SnmpRelay(SnmpRelayMessage),
     BitlockerEscrowAck(BitlockerEscrowAck),
     SoftwareIconsWanted(SoftwareIconsWanted),
@@ -1695,6 +1698,112 @@ impl std::fmt::Debug for GhostTermOut {
     }
 }
 
+/// What a `ghost_file` frame asks for (section 11.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum GhostFileAction {
+    /// Begin a staged upload of `size` bytes.
+    Upload,
+    /// One chunk of an upload, `seq` counting from 0.
+    Data,
+    /// Send a download that a `files.download` call opened.
+    Start,
+    /// The server passed a download's chunks on, through `seq`.
+    Ack,
+    /// Stop the transfer; a staged upload is deleted.
+    Cancel,
+    /// Absent, or a value this agent does not know; ignored.
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+/// Drives a Ghost Shell file transfer (server to agent). `Debug` shows the size of `data`, never its content.
+#[derive(Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct GhostFile {
+    pub workspace_id: i64,
+    #[serde(default)]
+    pub generation: u64,
+    pub transfer_id: String,
+    #[serde(default)]
+    pub action: GhostFileAction,
+    #[serde(default)]
+    pub seq: u64,
+    /// Base64 of the chunk (`data`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub data: String,
+    /// The upload's size in bytes (`upload`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+}
+
+impl std::fmt::Debug for GhostFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GhostFile")
+            .field("workspace_id", &self.workspace_id)
+            .field("generation", &self.generation)
+            .field("transfer_id", &self.transfer_id)
+            .field("action", &self.action)
+            .field("seq", &self.seq)
+            .field("data", &format_args!("<{} bytes>", self.data.len()))
+            .field("size", &self.size)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GhostFileState {
+    /// The staging file for an upload exists; send its chunks.
+    Ready,
+    /// Every byte of an upload is in the staging file (`size`, `sha256`); it waits for `files.upload`.
+    Staged,
+    /// A download's last chunk was sent (`size`, `sha256` of what was sent).
+    Done,
+    /// The transfer stopped (`error`); a staged upload was deleted.
+    Failed,
+}
+
+/// Transfer data and states (agent to server). Never stored. `Debug` shows the size of `data` only.
+#[derive(Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct GhostFileOut {
+    pub workspace_id: i64,
+    pub transfer_id: String,
+    /// A download chunk's number, counting from 0.
+    #[serde(default)]
+    pub seq: u64,
+    /// Base64 of a download chunk.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub data: String,
+    /// The upload chunk with this `seq` is written to the staging file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ack: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<GhostFileState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl std::fmt::Debug for GhostFileOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GhostFileOut")
+            .field("workspace_id", &self.workspace_id)
+            .field("transfer_id", &self.transfer_id)
+            .field("seq", &self.seq)
+            .field("data", &format_args!("<{} bytes>", self.data.len()))
+            .field("ack", &self.ack)
+            .field("state", &self.state)
+            .field("size", &self.size)
+            .field("sha256", &self.sha256)
+            .field("error", &self.error)
+            .finish()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1918,8 +2027,9 @@ mod tests {
         assert_eq!(v["safe_mode"], true);
         assert_eq!(v["server_url"], "https://rmm.example.com");
         assert_eq!(v["capabilities"][0], "script");
-        assert_eq!(v["capabilities"].as_array().map(|a| a.len()), Some(15));
+        assert_eq!(v["capabilities"].as_array().map(|a| a.len()), Some(16));
         assert!(CAPABILITIES.contains(&"server_address"));
+        assert!(CAPABILITIES.contains(&"ghost_files"));
         assert!(CAPABILITIES.contains(&"ghost"));
         assert!(CAPABILITIES.contains(&"remote"));
         assert!(CAPABILITIES.contains(&"snmp_relay"));
@@ -2138,6 +2248,49 @@ mod tests {
         assert_eq!(v["type"], "ghost_term_out");
         assert_eq!(v["state"], "exited");
         assert!(v.get("data").is_none());
+    }
+
+    #[test]
+    fn ghost_file_frames() {
+        let m: ServerMessage = serde_json::from_value(json!({
+            "type": "ghost_file", "workspace_id": 17, "generation": 2, "transfer_id": "x-1", "action": "data",
+            "seq": 4, "data": "aGVsbG8="
+        }))
+        .unwrap();
+        match m {
+            ServerMessage::GhostFile(f) => {
+                assert_eq!(f.action, GhostFileAction::Data);
+                assert_eq!((f.workspace_id, f.generation, f.seq), (17, 2, 4));
+                let shown = format!("{f:?}");
+                assert!(shown.contains("<8 bytes>") && !shown.contains("aGVsbG8"), "{shown}");
+            }
+            other => panic!("{other:?}"),
+        }
+        // An action this agent does not know is kept as Unknown, so it is ignored rather than refused.
+        let m: ServerMessage =
+            serde_json::from_value(json!({"type": "ghost_file", "workspace_id": 1, "transfer_id": "x", "action": "rewind"}))
+                .unwrap();
+        assert!(matches!(m, ServerMessage::GhostFile(GhostFile { action: GhostFileAction::Unknown, .. })));
+
+        let v = round_trip_agent(&AgentMessage::GhostFileOut(GhostFileOut {
+            workspace_id: 17,
+            transfer_id: "x-1".into(),
+            state: Some(GhostFileState::Staged),
+            size: Some(5),
+            sha256: Some("2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824".into()),
+            ..GhostFileOut::default()
+        }));
+        assert_eq!(v["type"], "ghost_file_out");
+        assert_eq!(v["state"], "staged");
+        assert!(v.get("data").is_none() && v.get("ack").is_none() && v.get("error").is_none());
+        let shown = format!(
+            "{:?}",
+            GhostFileOut {
+                data: "c2VjcmV0".into(),
+                ..GhostFileOut::default()
+            }
+        );
+        assert!(!shown.contains("c2VjcmV0"), "{shown}");
     }
 
     #[test]

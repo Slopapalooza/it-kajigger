@@ -44,6 +44,9 @@ func TestRouteTablePermissions(t *testing.T) {
 		{"GET", "/rmm/devices/5/encryption", []string{"devices.view"}},
 		{"POST", "/rmm/devices/5/ghost", []string{"ghost.use"}},
 		{"GET", "/rmm/devices/5/ghost", []string{"devices.view"}},
+		{"GET", "/rmm/ghost/7/registry/changes", []string{"ghost.use"}},
+		{"GET", "/rmm/ghost/7/registry/changes/op-1", []string{"ghost.use"}},
+		{"POST", "/rmm/ghost/7/registry/undo", []string{"ghost.use"}},
 		{"GET", "/rmm/devices/5/desktop-preview", []string{"desktop_preview.view"}},
 		{"GET", "/rmm/devices/5/desktop-preview/9/image", []string{"desktop_preview.view"}},
 		{"POST", "/rmm/devices/5/desktop-preview/capture", []string{"desktop_preview.view"}},
@@ -211,6 +214,26 @@ func TestRelPathSplitsLikeTheRouter(t *testing.T) {
 		r := httptest.NewRequest(http.MethodGet, path, nil)
 		if got := relPath(r); !slices.Equal(got, want) {
 			t.Errorf("%s: %q, want %q", path, got, want)
+		}
+	}
+}
+
+// A Ghost Shell upload's body is the file itself (up to 256 MiB): it is streamed by the handler, never read here.
+func TestRawBodyRoutes(t *testing.T) {
+	cases := []struct {
+		method, path string
+		raw          bool
+	}{
+		{"PUT", "/rmm/ghost/17/files/uploads/tr-abc", true},
+		{"POST", "/rmm/ghost/17/files/uploads/tr-abc", false},
+		{"POST", "/rmm/ghost/17/files/uploads", false},
+		{"PUT", "/rmm/ghost/17/files/downloads/tr-abc", false},
+		{"PUT", "/rmm/ghost/17/files/uploads/tr-abc/x", false},
+		{"PUT", "/rmm/devices/17/files/uploads/tr-abc", false},
+	}
+	for _, c := range cases {
+		if got := rawBody(c.method, split(c.path)); got != c.raw {
+			t.Errorf("%s %s: %v", c.method, c.path, got)
 		}
 	}
 }

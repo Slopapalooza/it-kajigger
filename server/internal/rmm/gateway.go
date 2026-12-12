@@ -502,6 +502,10 @@ func (m *module) handleFrame(ctx context.Context, c *agentConn, raw []byte) {
 		if c.approved {
 			err = m.onGhostTermOut(ctx, c, raw)
 		}
+	case "ghost_file_out":
+		if c.approved {
+			err = m.onGhostFileOut(ctx, c, raw)
+		}
 	case "snmp_trap":
 		if c.approved {
 			err = m.onSNMPTrap(ctx, c, raw)

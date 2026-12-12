@@ -264,6 +264,8 @@ fn balloon(main: HWND, title: &str, text: &str, warning: bool) {
 /// Brings the icon, tooltip, and notifications in line with `status.json`.
 fn apply_status(app: &mut App, status: TrayStatus) {
     let wanted = status.tray_enabled;
+    // A tray the policy turns off answers nothing about this user's printers either.
+    crate::link::set_enabled(wanted);
     if wanted && !app.icon_shown {
         app.icon_shown = show_icon(app.main, app.icon, &status, false);
     } else if !wanted && app.icon_shown {
@@ -1315,6 +1317,8 @@ pub fn run() {
         SetTimer(main, TIMER_STATUS, STATUS_POLL_MS, None);
         if selftest {
             SetTimer(main, TIMER_SELFTEST, 700, None);
+        } else {
+            crate::link::start();
         }
 
         let mut message: MSG = std::mem::zeroed();

@@ -7,12 +7,14 @@ import { tickets } from "./psa";
 import { activities, ghostPolicyOf } from "./rmm";
 import { DemoError, find, get, on, type Ctx } from "../server";
 import {
-  channelsOf, controlService, eventXml, findEvent, findService, hostFor, jobControl, killProcess, queryEvents, readJobs, readPrinters, readProcesses,
-  readServices, restartSpooler, setStartup, spoolerOf, type Outcome,
+  channelsOf, controlService, eventXml, findEvent, findService, hostFor, jobControl, killProcess, queryEvents, readJobs, readPanelPrinters, readProcesses,
+  readServices, readUserJobs, restartSpooler, setStartup, spoolerOf, userJobControl, type Outcome,
 } from "./ghost-host";
 import { closeTerm, startTerm, termInput, termOutput, type Term } from "./ghost-shell";
+import { describeRegistry, registryChange, registryRead, registryRefusal, REGISTRY_CHANGES } from "./ghost-registry";
+import { describeFiles, filesChange, filesRead, filesRefusal, FILES_CHANGES, startDownload, startUpload, stageUpload, takeDownload } from "./ghost-files";
 
-type Panel = "events" | "services" | "printers" | "processes";
+type Panel = "events" | "services" | "printers" | "processes" | "registry" | "files";
 type WsRow = {
   id: number; device_id: number; user_id: number; ticket_id: number | null; purpose: string | null; read: Panel[]; write: Panel[]; terminal: "system" | null;
   state: "ready" | "closed"; generation: number; created: number; expires: number; closed: number | null; close_reason: string | null; closed_by: number | null;
@@ -65,7 +67,7 @@ function view(w: WsRow) {
     ticket_id: w.ticket_id, ticket_number: t?.number ?? null, ticket_subject: t?.subject ?? null, purpose: w.purpose, read: w.read, write: w.write,
     terminal: switches.terminal ? w.terminal : null, state: w.state, error: null, generation: w.generation, expires_at: iso(w.expires)!,
     seconds_left: Math.max(0, Math.floor((w.expires - Date.now()) / 1000)), created_at: iso(w.created)!, ready_at: iso(w.created + 1200), closed_at: iso(w.closed),
-    close_reason: w.close_reason, closed_by_name: w.closed_by ? userName(w.closed_by) : null, online: d.online, user_context: true, is_mine: w.user_id === ME,
+    close_reason: w.close_reason, closed_by_name: w.closed_by ? userName(w.closed_by) : null, online: d.online, user_context: true, files_supported: true, is_mine: w.user_id === ME,
   };
 }
 
@@ -106,19 +108,22 @@ function describe(op: string, params: Record<string, any>, expect: Record<string
     }
     case "printers.job_control": {
       const verb = ({ cancel: "Cancel", pause: "Pause", resume: "Resume", restart: "Restart" } as Record<string, string>)[params.action] ?? "Change";
-      return `${verb} job ${params.job_id} on ${params.printer}`;
+      // A printer a user connected for themselves: the change goes through their tray helper.
+      return `${verb} job ${params.job_id} on ${params.printer}${params.user ? ` (${params.user}'s printer)` : ""}`;
     }
     case "printers.restart_spooler": return "Restart the print spooler";
     case "processes.kill": return `End process ${params.pid}${expect?.name ? ` (${expect.name})` : ""}`;
-    default: return op;
+    default: return op.startsWith("registry.") ? describeRegistry(op, params, expect) : op.startsWith("files.") ? describeFiles(op, params, expect) : op;
   }
 }
 
 const panelOf = (op: string) => op.split(".")[0] as Panel;
-const isChange = (op: string) => ["services.control", "printers.job_control", "printers.restart_spooler", "processes.kill"].includes(op);
+const isChange = (op: string) => ["services.control", "printers.job_control", "printers.restart_spooler", "processes.kill"].includes(op) || REGISTRY_CHANGES.includes(op) || FILES_CHANGES.includes(op);
 
 /** The change itself, after the check that the state is still what the technician saw. */
 function change(d: DemoDevice, op: string, p: Record<string, any>, expect: Record<string, any> | null): Outcome {
+  if (op.startsWith("registry.")) return registryChange(d, op, p, expect);
+  if (op.startsWith("files.")) return filesChange(d, op, p, expect);
   const h = hostFor(d);
   if (op === "services.control") {
     const s = findService(h, String(p.name ?? ""));
@@ -143,12 +148,17 @@ function change(d: DemoDevice, op: string, p: Record<string, any>, expect: Recor
     return restartSpooler(h);
   }
   if (op === "printers.job_control") {
+    // With user_sid the printer is one that user connected for themselves, and their tray helper makes the change.
+    const sid = p.user_sid ? String(p.user_sid) : null;
     if (expect) {
-      const job = readJobs(h, String(p.printer)).result as { jobs: { id: number; document: string; submitted: string | null }[] } | null;
+      const queue = sid ? readUserJobs(h, String(p.printer), sid) : readJobs(h, String(p.printer));
+      const job = queue.result as { jobs: { id: number; document: string; submitted: string | null }[] } | null;
       const j = job?.jobs.find((x) => x.id === Number(p.job_id));
       if (j && (j.document !== expect.document || j.submitted !== expect.submitted)) return { status: "stale", error: null, result: { actual: { document: j.document, submitted: j.submitted } } };
     }
-    return jobControl(h, String(p.printer), Number(p.job_id), String(p.action));
+    return sid
+      ? userJobControl(h, String(p.printer), sid, Number(p.job_id), String(p.action))
+      : jobControl(h, String(p.printer), Number(p.job_id), String(p.action));
   }
   return { status: "failed", error: `The agent does not know the operation ${op}.`, result: null };
 }
@@ -159,8 +169,8 @@ function read(d: DemoDevice, op: string, p: Record<string, any>): Outcome {
   switch (op) {
     case "services.list": return { status: "ok", error: null, result: { services: readServices(h) } };
     case "processes.list": return { status: "ok", error: null, result: { processes: readProcesses(h) } };
-    case "printers.list": return { status: "ok", error: null, result: readPrinters(h) };
-    case "printers.jobs": return readJobs(h, String(p.printer ?? ""));
+    case "printers.list": return { status: "ok", error: null, result: readPanelPrinters(h) };
+    case "printers.jobs": return p.user_sid ? readUserJobs(h, String(p.printer ?? ""), String(p.user_sid)) : readJobs(h, String(p.printer ?? ""));
     case "events.channels": return { status: "ok", error: null, result: { channels: channelsOf(h) } };
     case "events.query": return { status: "ok", error: null, result: queryEvents(h, p) };
     case "events.detail": {
@@ -183,13 +193,24 @@ async function call(c: Ctx) {
   const panel = panelOf(op);
   if (!w.read.includes(panel)) throw new DemoError(403, `the ${panel} panel is not allowed in this workspace`, "PolicyDenied");
   if (!switches.host_tools) throw new DemoError(409, "an administrator has turned Ghost Shell off", "PolicyDenied");
+  // Paths the agent would refuse, and transfers, never reach the device through /call.
+  if (panel === "files") filesRefusal(op, params);
   if (!isChange(op)) {
     // Reading the event log takes the agent a moment; the rest is quick.
     await wait(op.startsWith("events.") ? 250 + Math.random() * 350 : 120 + Math.random() * 200);
+    if (panel === "registry") return { ...(await registryRead(d, w.id, op, params)), op_id: null };
+    if (panel === "files") return { ...(await filesRead(d, op, params)), op_id: null };
     return { ...read(d, op, params), op_id: null };
   }
   if (!w.write.includes(panel)) throw new DemoError(403, `the ${panel} panel is read-only in this workspace`, "PolicyDenied");
-  const summary = describe(op, params, expect);
+  // The server refuses a registry write that would store a secret before anything is recorded.
+  const refusal = panel === "registry" ? registryRefusal(op, params, true) : null;
+  if (refusal) throw new DemoError(403, refusal, "forbidden");
+  return record(w, d, op, params, expect, describe(op, params, expect));
+}
+
+/** A change: recorded first, then made on the pretend computer, then logged. */
+async function record(w: WsRow, d: DemoDevice, op: string, params: Record<string, any>, expect: Record<string, any> | null, summary: string) {
   const row: OpRow = {
     op_id: opId(), ws_id: w.id, operation: op, summary, status: "running", error: null, result: null, expect, created_at: new Date().toISOString(), finished_at: null,
     technician: userName(ME),
@@ -202,6 +223,13 @@ async function call(c: Ctx) {
   const severity: Record<string, string> = { ok: "success", stale: "warning", refused: "warning", failed: "error" };
   logActivity(d, "ghost.change", severity[res.status]!, `Ghost Shell: ${summary} (${userName(ME)}): ${words[res.status]}${res.error && res.status !== "ok" ? `. ${res.error}` : ""}`);
   return { status: res.status, error: res.error, result: res.result, op_id: row.op_id };
+}
+
+/** A change as the lists show it: a registry change without its export and undo, which are served one at a time. */
+function registryRow<T extends Omit<OpRow, "ws_id">>(o: T) {
+  if (!o.operation.startsWith("registry.")) return o;
+  const { reg, undo, ...rest } = (o.result ?? {}) as Record<string, unknown>;
+  return { ...o, result: o.result ? rest : null, can_undo: o.status === "ok" && !!undo, has_export: o.status === "ok" && typeof reg === "string" };
 }
 
 // ---------------------------------------------------------------- routes
@@ -302,8 +330,40 @@ export function register() {
 
   get("/rmm/ghost/:id/operations", (c) => {
     const w = wsById(c.params.id!);
-    const items = operations.filter((o) => o.ws_id === w.id).map(({ ws_id: _w, ...o }) => o);
+    const items = operations.filter((o) => o.ws_id === w.id).map(({ ws_id: _w, ...o }) => registryRow(o));
     return { items, total: items.length };
+  });
+
+  // Registry changes on the workspace's device, from any workspace; a change's export; Undo.
+  const deviceOps = (w: WsRow) => operations.filter((o) => o.operation.startsWith("registry.") && workspaces.find((x) => x.id === o.ws_id)?.device_id === w.device_id);
+  const registryWs = (c: Ctx, write: boolean) => {
+    const w = mine(wsById(c.params.id!));
+    if (!w.read.includes("registry")) throw new DemoError(403, "the registry panel is not allowed in this workspace", "PolicyDenied");
+    if (write && !w.write.includes("registry")) throw new DemoError(403, "the registry panel is read-only in this workspace", "PolicyDenied");
+    return w;
+  };
+  get("/rmm/ghost/:id/registry/changes", (c) => {
+    const items = deviceOps(registryWs(c, false)).slice(0, 100).map(({ ws_id, ...o }) => ({ ...registryRow(o), workspace_id: ws_id }));
+    return { items, total: items.length };
+  });
+  get("/rmm/ghost/:id/registry/changes/:op", (c) => {
+    const o = deviceOps(registryWs(c, false)).find((x) => x.op_id === c.params.op && x.status === "ok");
+    const res = (o?.result ?? null) as { key?: string; reg?: string } | null;
+    if (!o || !res?.reg) throw new DemoError(404, "export not found", "not_found");
+    return { op_id: o.op_id, summary: o.summary, key: res.key ?? null, reg: res.reg };
+  });
+  on("POST", "/rmm/ghost/:id/registry/undo", async (c) => {
+    const w = registryWs(c, true);
+    if (!switches.host_tools) throw new DemoError(409, "an administrator has turned Ghost Shell off", "PolicyDenied");
+    const o = deviceOps(w).find((x) => x.op_id === c.body?.op_id);
+    if (!o) throw new DemoError(404, "change not found", "not_found");
+    if (o.status !== "ok") throw new DemoError(409, "only a change the device made can be undone");
+    const plan = (o.result as { undo?: { operation: string; params: Record<string, any>; expect: Record<string, any> } | null }).undo;
+    if (!plan) throw new DemoError(409, "this change cannot be undone: what it replaced held a secret, so it was never exported");
+    const refusal = registryRefusal(plan.operation, plan.params, false);
+    if (refusal) throw new DemoError(403, refusal, "forbidden");
+    const d = find(devices, w.device_id, "device");
+    return record(w, d, plan.operation, plan.params, plan.expect, `Undo ${o.op_id}: ${describe(plan.operation, plan.params, plan.expect)}`);
   });
 
   on("POST", "/rmm/ghost/:id/operations/:op/check", (c) => {
@@ -313,6 +373,38 @@ export function register() {
   });
 
   // The terminal.
+  // Files panel transfers (agent protocol 11.4): a download streams the file once; an upload is staged, then moved into
+  // place as a recorded change with its SHA-256.
+  const filesWs = (c: Ctx, write: boolean) => {
+    const w = mine(wsById(c.params.id!));
+    if (!w.read.includes("files")) throw new DemoError(403, "the files panel is not allowed in this workspace", "PolicyDenied");
+    if (write && !w.write.includes("files")) throw new DemoError(403, "the files panel is read-only in this workspace", "PolicyDenied");
+    return w;
+  };
+  on("POST", "/rmm/ghost/:id/files/downloads", async (c) => {
+    const w = filesWs(c, false);
+    await wait(150);
+    return startDownload(find(devices, w.device_id, "device"), w.id, c.body?.path);
+  });
+  get("/rmm/ghost/:id/files/downloads/:tid", async (c) => {
+    const w = filesWs(c, false);
+    const d = find(devices, w.device_id, "device");
+    const t = await takeDownload(w.id, c.params.tid!);
+    logActivity(d, "ghost.download", "info", `Ghost Shell: Downloaded ${t.path} (${t.size} bytes, SHA-256 ${t.sha256}) (${userName(ME)})`);
+    return t.response;
+  });
+  on("POST", "/rmm/ghost/:id/files/uploads", async (c) => {
+    const w = filesWs(c, true);
+    await wait(120);
+    return startUpload(w.id, c.body ?? {});
+  });
+  on("PUT", "/rmm/ghost/:id/files/uploads/:tid", async (c) => {
+    const w = filesWs(c, true);
+    const d = find(devices, w.device_id, "device");
+    const { params, expect } = await stageUpload(w.id, c.params.tid!, c.body);
+    await wait(Math.min(2500, 300 + params.size / 40_000));
+    return record(w, d, "files.upload", params, expect, describeFiles("files.upload", params, expect));
+  });
   on("POST", "/rmm/ghost/:id/terminals", async (c) => {
     const w = mine(wsById(c.params.id!));
     if (!w.terminal) throw new DemoError(403, "the terminal is not allowed in this workspace", "PolicyDenied");

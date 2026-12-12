@@ -796,6 +796,63 @@ succeeds, or by hand), and one (`major`) when a rollout halts (resolved when the
 incoming-webhook URL. For `email`, `config` is `{host, port, username, from, to (comma separated), tls: starttls|tls|none}` and `secret` is the SMTP password.
 `DELETE /{id}`. `POST /{id}/test` -> `{ok, error?}`.
 
+## Ghost Shell: Files
+
+The Files panel of a Ghost Shell workspace (`docs/ghost-shell.md`; the agent side is section 11.4 of
+`docs/agent-protocol.md`). Only the technician who opened the workspace can use these routes, and only while it is
+open. Every route answers 409 `AgentTooOld` when the device's agent is older than 0.1.32 (the workspace's
+`files_supported` is then false), and 403 `PolicyDenied` when the workspace does not include the `files` panel, or
+holds it read-only and the route changes something. The policy section `ghost` lists `files` in `read` and `write`
+by default; a policy that names its panels gains it only when an administrator adds it.
+
+Browsing and changes go through `POST /rmm/ghost/{wid}/call` like every panel: `files.drives`, `files.list`,
+`files.properties`, `files.hash`, `files.rename`, and `files.delete`, with the parameters and results of protocol
+section 11.2. The server refuses a path that is not on a drive letter (`\\server\share`, `\\?\`, a relative
+path) with 400 `PathRefused` or 400 before anything reaches the device, and waits up to five minutes for
+`files.hash` and `files.properties`. `files.download` and `files.upload` are refused there: they use the routes below.
+
+| Method | Path | Body / notes |
+|---|---|---|
+| POST | `/rmm/ghost/{wid}/files/downloads` | `{path}`. The agent opens the file, with every check of a content read, and holds it for a minute. -> `{status: "ok", transfer_id, path, name, size, modified, href, expires_in}`, or the agent's answer `{status: "refused" \| "failed", error}`. |
+| GET | `/rmm/ghost/{wid}/files/downloads/{tid}` | The `href` above, once, within a minute, by the same technician: the file as an attachment (`Content-Length`, `Cache-Control: no-store`). 410 `TransferGone` for a link that was used, expired, or is someone else's. An agent that cannot send the file answers 409 `TransferFailed` before any byte; a failure after the first byte cuts the connection, so the browser marks the file failed. Audited as `ghost_download` with the full SHA-256, or with how far it got. |
+| POST | `/rmm/ghost/{wid}/files/uploads` | `{path, size, expect}`. `expect` is required: `{"exists": false}` for a new file, or `{kind, size, modified, sha256?}` of the file it replaces (protocol 11.4). 413 `TooLarge` over 256 MiB. The agent creates the staging file -> `{status: "ok", transfer_id, href, chunk_bytes}`, or `{status: "failed", error}`. |
+| PUT | `/rmm/ghost/{wid}/files/uploads/{tid}` | The file's bytes as the body, exactly `size` of them, within a minute of the POST. Streamed to the agent; the server and the agent each hash it, and the file moves into place only when both agree and the target is still as `expect` says. -> the change's answer as `/call` gives it: `{status, error, result, op_id}`, with `result` `{path, size, sha256, replaced, kept_old}`. Recorded in the workspace's changes and audited as `ghost_change` with the SHA-256 before it is sent. A body shorter or longer than `size`, or a stage that does not match, answers 409 `TransferFailed` and is audited as `ghost_upload`. |
+
+A technician has at most eight transfers open at once (409 `TooManyTransfers`). Closing, revoking, or the expiry
+of the workspace ends its transfers. Nothing is stored on the server: the bytes pass through it to the browser or the
+agent. The PUT body is not read by the client check that inspects JSON bodies (see "Access control"); the workspace
+in the path is checked like every record.
+
+## Ghost Shell: Registry
+
+The Registry panel of a Ghost Shell workspace (`docs/ghost-shell.md`; the agent side is section 11.5 of
+`docs/agent-protocol.md`). The routes below, like `/call`, are for the technician who opened the workspace while it is
+open, and answer 403 `PolicyDenied` when the workspace does not include the `registry` panel, or holds it read-only and
+the route changes something. The policy section `ghost` lists `registry` in `read` and `write` by default; a policy
+that names its panels gains it only when an administrator adds it.
+
+Browsing and changes go through `POST /rmm/ghost/{wid}/call` like every panel: `registry.list`, `registry.value`,
+`registry.search`, `registry.search_cancel`, `registry.create_key`, `registry.set_value`, `registry.rename_value`,
+`registry.delete_value`, and `registry.delete_key`, with the parameters and results of protocol section 11.2. Before
+anything is recorded or sent, the server refuses with 403:
+
+- a `set_value` whose name marks it as holding a secret (`password`, `passwd`, `pwd`, `passphrase`, or `secret` in the
+  value's name, or the key's for the default value, on a string or binary type): Ghost Shell never writes one;
+- `registry.restore_key`: a deleted key is put back only with Undo, below.
+
+Each change is audited twice: `ghost_change` when it is recorded, with `meta` holding the key, the value's name, its
+type, and the data it writes (`data` or `hex` up to 4 KiB, otherwise a summary), and `ghost_change_outcome` when the
+device answers, with `meta` holding the result's `before` and `after`, `can_undo`, and, for a stale answer, what the
+device found (`found`). The change's export and undo stay in its record, not in the audit log. In the workspace's list of
+operations (`GET /rmm/ghost/{wid}/operations`) a registry change's `result` leaves out `reg` and `undo`, and `can_undo`
+says whether it can be undone.
+
+| Method | Path | Body / notes |
+|---|---|---|
+| GET | `/rmm/ghost/{wid}/registry/changes` | The registry changes made on the workspace's device, from any workspace, newest first, at most 100. -> `{items: [{op_id, workspace_id, operation, summary, status, error, result, can_undo, has_export, created_at, finished_at, technician}], total}`; `result` without `reg` and `undo`. |
+| GET | `/rmm/ghost/{wid}/registry/changes/{op}` | What a successful registry change on the device replaced. -> `{op_id, summary, key, reg}`, where `reg` is the text of a registration file (the panel saves it in UTF-16 with a byte order mark, as Windows writes them). 404 for a change that is not the device's, did not succeed, or has no export. |
+| POST | `/rmm/ghost/{wid}/registry/undo` | `{op_id}` of a registry change on the device. Sends the change's `undo` (protocol 11.5) as a new change: recorded, audited (`meta.undo_of` names the change it undoes), and made only if the key or value is still as the change left it, so a later change is never overwritten (the answer is then `stale`, with what the device found). -> the change's answer as `/call` gives it: `{status, error, result, op_id}`. 404 for a change that is not the device's; 400 for one that is not a registry change; 409 for one the device did not make (`status` other than `ok`) or that cannot be undone (the deletion of a value that held a secret, never exported). |
+
 ## Remote access (ITKJ Remote)
 
 Background and decisions are in `docs/remote-access.md`; the agent side is section 9 of `docs/agent-protocol.md`.

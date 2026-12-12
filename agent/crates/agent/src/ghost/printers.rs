@@ -1,34 +1,49 @@
 //! Printers panel, through the print spooler API.
 //!
-//! The agent runs as SYSTEM, so it sees the printers installed for the whole
-//! computer. Printer connections a user added for themselves live in that
-//! user's profile and are not listed.
+//! The agent runs as SYSTEM, so the spooler shows it the printers installed for the whole computer. A printer
+//! connection a user made for themselves (`\\printserver\printer`) lives in that user's profile. The agent asks the
+//! user's tray helper for those (`crate::traylink`, protocol section 7.1): it runs as the user and reads them with
+//! the user's own sign-in to the print server, and their queues and job changes go through it as well. When no tray
+//! answers, the agent lists the user's connections from their loaded registry hive, without status or queue.
+//!
+//! The agent itself never opens a `\\server\printer` connection: as SYSTEM, Windows would sign in to that server as
+//! the computer, which a relay attack can use against other servers in the network.
 
-use std::ptr::{null, null_mut};
+use std::time::Duration;
 
 use kajigger_common::protocol::GhostCall;
+use kajigger_common::spooler::{
+    self, plausible_printer_name, JobAction, JobExpect, PrinterEntry, PRINTER_ACCESS_USE, PRINTER_ALL_ACCESS,
+    PRINTER_ATTRIBUTE_SHARED, PRINTER_ENUM_CONNECTIONS, PRINTER_ENUM_LOCAL,
+};
+use kajigger_common::traylink::{
+    clean_error, clean_job, clean_jobs, clean_list, plausible_sid, AnswerStatus, JobsResult, ListResult,
+    PrintersAnswer, PrintersOp, UserPrinter,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use windows_sys::Win32::Foundation::{GetLastError, ERROR_INVALID_PARAMETER};
-use windows_sys::Win32::Graphics::Printing::{
-    ClosePrinter, EnumJobsW, EnumPrintersW, GetJobW, OpenPrinterW, SetJobW, JOB_CONTROL_DELETE, JOB_CONTROL_PAUSE,
-    JOB_CONTROL_RESTART, JOB_CONTROL_RESUME, JOB_INFO_2W, PRINTER_ACCESS_USE, PRINTER_ALL_ACCESS, PRINTER_DEFAULTSW,
-    PRINTER_ENUM_CONNECTIONS, PRINTER_ENUM_LOCAL, PRINTER_HANDLE, PRINTER_INFO_2W,
-};
 
 use super::ops::{expected, params, Outcome};
-use super::winutil::{opt_wide, systemtime_to_rfc3339, wide};
 use crate::safety::SystemChange;
+use crate::traylink::{hub, AskError};
 
-const MAX_JOBS: u32 = 500;
-const PRINTER_ATTRIBUTE_SHARED: u32 = 0x8;
-const PRINTER_ATTRIBUTE_WORK_OFFLINE: u32 = 0x400;
+/// How long the list waits for the trays, all together.
+const LIST_WAIT: Duration = Duration::from_secs(8);
+/// How long a queue read waits for a tray.
+const JOBS_WAIT: Duration = Duration::from_secs(15);
+/// How long a job change waits for a tray.
+const CONTROL_WAIT: Duration = Duration::from_secs(20);
+/// A user's printer connections read from the registry, at most.
+const MAX_REGISTRY_CONNECTIONS: usize = 200;
 
 pub fn run(name: &str, call: &GhostCall, permit: Option<&SystemChange>) -> Outcome {
     match name {
         "printers.list" => list().into(),
         "printers.jobs" => match params::<JobsParams>(&call.params) {
-            Ok(p) => jobs(&p.printer).map(|j| json!({ "jobs": j })).into(),
+            Ok(p) => match p.user_sid {
+                Some(sid) => user_jobs(&sid, &p.printer),
+                None => jobs(&p.printer).map(|j| json!({ "jobs": j })).into(),
+            },
             Err(o) => o,
         },
         "printers.job_control" => match permit {
@@ -43,168 +58,9 @@ pub fn run(name: &str, call: &GhostCall, permit: Option<&SystemChange>) -> Outco
     }
 }
 
-const PRINTER_STATUS: [(u32, &str); 25] = [
-    (0x1, "paused"),
-    (0x2, "error"),
-    (0x4, "pending_deletion"),
-    (0x8, "paper_jam"),
-    (0x10, "paper_out"),
-    (0x20, "manual_feed"),
-    (0x40, "paper_problem"),
-    (0x80, "offline"),
-    (0x100, "io_active"),
-    (0x200, "busy"),
-    (0x400, "printing"),
-    (0x800, "output_bin_full"),
-    (0x1000, "not_available"),
-    (0x2000, "waiting"),
-    (0x4000, "processing"),
-    (0x8000, "initializing"),
-    (0x10000, "warming_up"),
-    (0x20000, "toner_low"),
-    (0x40000, "no_toner"),
-    (0x80000, "page_punt"),
-    (0x100000, "user_intervention"),
-    (0x200000, "out_of_memory"),
-    (0x400000, "door_open"),
-    (0x800000, "server_unknown"),
-    (0x1000000, "power_save"),
-];
-
-const JOB_STATUS: [(u32, &str); 15] = [
-    (0x1, "paused"),
-    (0x2, "error"),
-    (0x4, "deleting"),
-    (0x8, "spooling"),
-    (0x10, "printing"),
-    (0x20, "offline"),
-    (0x40, "paper_out"),
-    (0x80, "printed"),
-    (0x100, "deleted"),
-    (0x200, "blocked"),
-    (0x400, "user_intervention"),
-    (0x800, "restarting"),
-    (0x1000, "complete"),
-    (0x2000, "retained"),
-    (0x4000, "rendering_locally"),
-];
-
-pub fn printer_status(status: u32, attributes: u32) -> Vec<&'static str> {
-    let mut out: Vec<&str> = PRINTER_STATUS
-        .iter()
-        .filter(|(bit, _)| status & bit != 0)
-        .map(|(_, n)| *n)
-        .collect();
-    if attributes & PRINTER_ATTRIBUTE_WORK_OFFLINE != 0 && !out.contains(&"offline") {
-        out.push("offline");
-    }
-    if out.is_empty() {
-        out.push("ready");
-    }
-    out
-}
-
-pub fn job_status(status: u32) -> Vec<&'static str> {
-    let out: Vec<&str> = JOB_STATUS
-        .iter()
-        .filter(|(bit, _)| status & bit != 0)
-        .map(|(_, n)| *n)
-        .collect();
-    if out.is_empty() {
-        vec!["waiting"]
-    } else {
-        out
-    }
-}
-
-/// A printer handle, closed on drop.
-struct Printer(PRINTER_HANDLE);
-
-impl Drop for Printer {
-    fn drop(&mut self) {
-        // SAFETY: the handle came from OpenPrinterW and is closed once.
-        unsafe { ClosePrinter(self.0) };
-    }
-}
-
-fn open(name: &str, access: u32) -> Result<Printer, String> {
-    let w = wide(name);
-    let defaults = PRINTER_DEFAULTSW {
-        pDatatype: null_mut(),
-        pDevMode: null_mut(),
-        DesiredAccess: access,
-    };
-    let mut handle = PRINTER_HANDLE { Value: null_mut() };
-    // SAFETY: `w` and `defaults` outlive the call; `handle` receives the printer handle.
-    if unsafe { OpenPrinterW(w.as_ptr(), &mut handle, &defaults) } == 0 {
-        return Err(format!(
-            "could not open printer {name}: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    Ok(Printer(handle))
-}
-
-/// Printer names each signed-in user has as their default printer.
-fn defaults_by_user() -> Vec<(String, String)> {
-    use winreg::enums::HKEY_USERS;
-    use winreg::RegKey;
-    let mut out = Vec::new();
-    for session in crate::platform::user_sessions() {
-        let Ok(token) = crate::platform::win::user_token(session.id) else {
-            continue;
-        };
-        let Ok(sid) = crate::platform::win::token_user_sid(token.raw()) else {
-            continue;
-        };
-        let path = format!(r"{sid}\Software\Microsoft\Windows NT\CurrentVersion\Windows");
-        let device: Option<String> = RegKey::predef(HKEY_USERS)
-            .open_subkey(path)
-            .ok()
-            .and_then(|k| k.get_value("Device").ok());
-        if let Some(name) = device.and_then(|d| d.split(',').next().map(str::to_string)) {
-            out.push((name, session.user.clone()));
-        }
-    }
-    out
-}
-
-/// Calls `f` with the printers installed for the whole computer (and connections made for every user).
-fn with_printers<R>(f: impl FnOnce(&[PRINTER_INFO_2W]) -> R) -> Result<R, String> {
-    let flags = PRINTER_ENUM_LOCAL | PRINTER_ENUM_CONNECTIONS;
-    let mut needed = 0u32;
-    let mut returned = 0u32;
-    // SAFETY: the first call only asks for the size.
-    unsafe { EnumPrintersW(flags, null(), 2, null_mut(), 0, &mut needed, &mut returned) };
-    let mut buffer = vec![0u64; (needed as usize).div_ceil(8).max(1)];
-    // SAFETY: the buffer is at least `needed` bytes and aligned for PRINTER_INFO_2W.
-    let ok = unsafe {
-        EnumPrintersW(
-            flags,
-            null(),
-            2,
-            buffer.as_mut_ptr() as *mut u8,
-            (buffer.len() * 8) as u32,
-            &mut needed,
-            &mut returned,
-        )
-    };
-    if ok == 0 && needed != 0 {
-        return Err(format!("could not list printers: {}", std::io::Error::last_os_error()));
-    }
-    let printers = if ok == 0 {
-        &[][..]
-    } else {
-        // SAFETY: on success the buffer starts with `returned` PRINTER_INFO_2W entries.
-        unsafe { std::slice::from_raw_parts(buffer.as_ptr() as *const PRINTER_INFO_2W, returned as usize) }
-    };
-    Ok(f(printers))
-}
-
-/// A name that can only mean one printer. OpenPrinter reads what follows a comma as a request for something else
-/// (`,Job 5`, `,XcvPort ...`, `,XcvMonitor ...`), and Windows does not allow commas in printer names.
-fn plausible_printer_name(name: &str) -> bool {
-    !name.is_empty() && name.chars().count() <= 260 && !name.contains(',') && !name.chars().any(char::is_control)
+/// The printers installed for the whole computer (and connections made for every user).
+fn computer_printers() -> Result<Vec<PrinterEntry>, String> {
+    spooler::enum_printers(PRINTER_ENUM_LOCAL | PRINTER_ENUM_CONNECTIONS)
 }
 
 /// The name of the installed printer the server asks for, as Windows spells it. Only a printer the device lists
@@ -214,136 +70,327 @@ fn installed_printer(name: &str) -> Result<String, String> {
     if !plausible_printer_name(name) {
         return Err("invalid printer name".to_string());
     }
-    with_printers(|printers| {
-        printers
-            .iter()
-            .map(|p| opt_wide(p.pPrinterName))
-            .find(|n| n.eq_ignore_ascii_case(name))
-    })?
-    .ok_or_else(|| "there is no printer of that name on this device".to_string())
+    computer_printers()?
+        .into_iter()
+        .map(|p| p.name)
+        .find(|n| n.eq_ignore_ascii_case(name))
+        .ok_or_else(|| "there is no printer of that name on this device".to_string())
+}
+
+// ------------------------------------------------------------------ signed-in users
+
+/// A user signed in to the device, once however many sessions they have.
+struct SignedIn {
+    sid: String,
+    user: String,
+    /// Their default printer as their registry names it.
+    default: Option<String>,
+}
+
+fn signed_in_users() -> Vec<SignedIn> {
+    let mut out: Vec<SignedIn> = Vec::new();
+    for session in crate::platform::user_sessions() {
+        let Ok(token) = crate::platform::win::user_token(session.id) else {
+            continue;
+        };
+        let Ok(sid) = crate::platform::win::token_user_sid(token.raw()) else {
+            continue;
+        };
+        if out.iter().any(|u| u.sid == sid) {
+            continue;
+        }
+        let default = registry_default(&sid);
+        out.push(SignedIn {
+            sid,
+            user: session.user.clone(),
+            default,
+        });
+    }
+    out
+}
+
+/// The printer a user's registry names as their default (`Device` is `name,winspool,port`).
+fn registry_default(sid: &str) -> Option<String> {
+    use winreg::enums::HKEY_USERS;
+    use winreg::RegKey;
+    let path = format!(r"{sid}\Software\Microsoft\Windows NT\CurrentVersion\Windows");
+    let device: String = RegKey::predef(HKEY_USERS)
+        .open_subkey(path)
+        .ok()?
+        .get_value("Device")
+        .ok()?;
+    device
+        .split(',')
+        .next()
+        .map(str::to_string)
+        .filter(|n| plausible_printer_name(n))
+}
+
+/// A printer connection from its key under `Printers\Connections` (`,,server,printer`): `(\\server\printer,
+/// \\server)`.
+fn connection_from_key(key: &str) -> Option<(String, String)> {
+    let rest = key.strip_prefix(",,")?;
+    let (server, printer) = rest.split_once(',')?;
+    if server.is_empty() || printer.is_empty() || printer.contains(',') {
+        return None;
+    }
+    let name = format!(r"\\{server}\{printer}");
+    plausible_printer_name(&name).then(|| (name, format!(r"\\{server}")))
+}
+
+/// The printer connections a signed-in user made for themselves, from their loaded registry hive. Reading the
+/// registry opens nothing on the print server.
+fn registry_connections(sid: &str) -> Vec<(String, String)> {
+    use winreg::enums::HKEY_USERS;
+    use winreg::RegKey;
+    let Ok(key) = RegKey::predef(HKEY_USERS).open_subkey(format!(r"{sid}\Printers\Connections")) else {
+        return Vec::new();
+    };
+    key.enum_keys()
+        .filter_map(Result::ok)
+        .filter_map(|k| connection_from_key(&k))
+        .take(MAX_REGISTRY_CONNECTIONS)
+        .collect()
+}
+
+// ------------------------------------------------------------------ the list
+
+/// Where a user's printers came from.
+#[derive(Debug, Clone, PartialEq)]
+enum Source {
+    Tray,
+    /// The registry, and why the tray did not answer.
+    Registry {
+        reason: &'static str,
+        error: Option<String>,
+    },
+}
+
+/// One signed-in user's own printers.
+#[derive(Debug, Clone, PartialEq)]
+struct UserPrinters {
+    sid: String,
+    user: String,
+    source: Source,
+    default: Option<String>,
+    /// From the tray: with status and job count.
+    printers: Vec<UserPrinter>,
+    /// From the registry: `(name, server)`, nothing else known.
+    connections: Vec<(String, String)>,
+}
+
+fn reason_for(e: &AskError, tray_enabled: bool, older_tray: bool) -> &'static str {
+    match e {
+        AskError::NoTray if !tray_enabled => "tray_off",
+        AskError::NoTray if older_tray => "tray_outdated",
+        AskError::NoTray => "no_tray",
+        AskError::TimedOut | AskError::Busy => "no_answer",
+        AskError::Gone => "no_tray",
+    }
+}
+
+/// Each signed-in user's own printers: from their tray when it answers, from their registry otherwise.
+fn users_printers() -> Vec<UserPrinters> {
+    let users = signed_in_users();
+    let tray_enabled = hub().tray_enabled();
+    let asks = users
+        .iter()
+        .map(|u| (u.sid.clone(), PrintersOp::List))
+        .collect::<Vec<_>>();
+    let answers = if tray_enabled {
+        hub().ask_each(asks, LIST_WAIT)
+    } else {
+        users.iter().map(|_| Err(AskError::NoTray)).collect()
+    };
+    users
+        .into_iter()
+        .zip(answers)
+        .map(|(u, answer)| from_answer(u, answer, tray_enabled))
+        .collect()
+}
+
+fn from_answer(u: SignedIn, answer: Result<PrintersAnswer, AskError>, tray_enabled: bool) -> UserPrinters {
+    let registry = |reason: &'static str, error: Option<String>| UserPrinters {
+        connections: registry_connections(&u.sid),
+        sid: u.sid.clone(),
+        user: u.user.clone(),
+        source: Source::Registry { reason, error },
+        default: u.default.clone(),
+        printers: Vec::new(),
+    };
+    match answer {
+        Ok(a) if a.status == AnswerStatus::Ok => match serde_json::from_value::<ListResult>(a.result) {
+            Ok(list) => {
+                let list = clean_list(list);
+                UserPrinters {
+                    default: list.default.or(u.default.clone()),
+                    sid: u.sid,
+                    user: u.user,
+                    source: Source::Tray,
+                    printers: list.printers,
+                    connections: Vec::new(),
+                }
+            }
+            Err(e) => registry("tray_failed", Some(format!("the tray's answer could not be read: {e}"))),
+        },
+        Ok(a) => registry("tray_failed", clean_error(a.error)),
+        Err(e) => {
+            let older = hub().any_tray(&u.sid).is_some();
+            registry(reason_for(&e, tray_enabled, older), None)
+        }
+    }
 }
 
 pub fn list() -> Result<Value, String> {
-    with_printers(printers_value)?
+    let computer = computer_printers()?;
+    let users = users_printers();
+    let spooler = super::services::status("Spooler").unwrap_or_else(|_| json!({ "status": "unknown" }));
+    Ok(panel_value(&computer, &users, spooler))
 }
 
-fn printers_value(printers: &[PRINTER_INFO_2W]) -> Result<Value, String> {
-    let defaults = defaults_by_user();
-    let list: Vec<Value> = printers
+/// The `printers.list` answer: the computer's printers, then each signed-in user's own (a connection that is the
+/// computer's as well is listed once, as the computer's), and how each user's were read.
+fn panel_value(computer: &[PrinterEntry], users: &[UserPrinters], spooler: Value) -> Value {
+    let is_computers = |name: &str| computer.iter().any(|p| p.name.eq_ignore_ascii_case(name));
+    let defaults_for = |name: &str| -> Vec<&str> {
+        users
+            .iter()
+            .filter(|u| u.default.as_deref().is_some_and(|d| d.eq_ignore_ascii_case(name)))
+            .map(|u| u.user.as_str())
+            .collect()
+    };
+    let mut list: Vec<Value> = computer
         .iter()
         .map(|p| {
-            let name = opt_wide(p.pPrinterName);
-            let default_for: Vec<&String> = defaults
-                .iter()
-                .filter(|(printer, _)| printer.eq_ignore_ascii_case(&name))
-                .map(|(_, user)| user)
-                .collect();
             json!({
-                "name": name,
-                "status": printer_status(p.Status, p.Attributes),
-                "jobs": p.cJobs,
-                "driver": opt_wide(p.pDriverName),
-                "port": opt_wide(p.pPortName),
-                "shared": p.Attributes & PRINTER_ATTRIBUTE_SHARED != 0,
-                "share_name": Some(opt_wide(p.pShareName)).filter(|s| !s.is_empty()),
-                "location": Some(opt_wide(p.pLocation)).filter(|s| !s.is_empty()),
-                "comment": Some(opt_wide(p.pComment)).filter(|s| !s.is_empty()),
-                "default_for": default_for,
+                "name": p.name,
+                "status": p.status,
+                "jobs": p.jobs,
+                "driver": p.driver,
+                "port": p.port,
+                "shared": p.attributes & PRINTER_ATTRIBUTE_SHARED != 0,
+                "share_name": Some(&p.share_name).filter(|s| !s.is_empty()),
+                "location": Some(&p.location).filter(|s| !s.is_empty()),
+                "comment": Some(&p.comment).filter(|s| !s.is_empty()),
+                "default_for": defaults_for(&p.name),
             })
         })
         .collect();
-    let spooler = super::services::status("Spooler").unwrap_or_else(|_| json!({ "status": "unknown" }));
-    Ok(json!({ "printers": list, "spooler": spooler }))
+    let mut summary = Vec::new();
+    for u in users {
+        let is_default = |name: &str| u.default.as_deref().is_some_and(|d| d.eq_ignore_ascii_case(name));
+        let default_for = |name: &str| {
+            if is_default(name) {
+                vec![u.user.as_str()]
+            } else {
+                vec![]
+            }
+        };
+        let (source, reason, error) = match &u.source {
+            Source::Tray => ("tray", None, None),
+            Source::Registry { reason, error } => ("registry", Some(*reason), error.clone()),
+        };
+        for p in u.printers.iter().filter(|p| !is_computers(&p.name)) {
+            list.push(json!({
+                "name": p.name,
+                "status": p.status,
+                "jobs": p.jobs,
+                "driver": p.driver,
+                "port": p.port,
+                "shared": false,
+                "share_name": null,
+                "location": Some(&p.location).filter(|s| !s.is_empty()),
+                "comment": Some(&p.comment).filter(|s| !s.is_empty()),
+                "default_for": default_for(&p.name),
+                "server": Some(&p.server).filter(|s| !s.is_empty()),
+                "user": u.user,
+                "user_sid": u.sid,
+                "source": source,
+            }));
+        }
+        for (name, server) in u.connections.iter().filter(|(n, _)| !is_computers(n)) {
+            list.push(json!({
+                "name": name,
+                "status": null,
+                "jobs": null,
+                "driver": null,
+                "port": null,
+                "shared": false,
+                "share_name": null,
+                "location": null,
+                "comment": null,
+                "default_for": default_for(name),
+                "server": server,
+                "user": u.user,
+                "user_sid": u.sid,
+                "source": source,
+            }));
+        }
+        summary.push(json!({ "user": u.user, "sid": u.sid, "source": source, "reason": reason, "error": error }));
+    }
+    json!({ "printers": list, "spooler": spooler, "users": summary })
 }
+
+// ------------------------------------------------------------------ queues
 
 #[derive(Deserialize)]
 struct JobsParams {
     printer: String,
+    /// Set for a printer a user connected for themselves: the call goes to that user's tray.
+    #[serde(default)]
+    user_sid: Option<String>,
 }
 
-fn job_value(j: &JOB_INFO_2W) -> Value {
-    json!({
-        "id": j.JobId,
-        "document": opt_wide(j.pDocument),
-        "owner": opt_wide(j.pUserName),
-        "pages": j.TotalPages,
-        "pages_printed": j.PagesPrinted,
-        "size": j.Size,
-        "submitted": systemtime_to_rfc3339(&j.Submitted),
-        "status": job_status(j.Status),
-        "status_text": Some(opt_wide(j.pStatus)).filter(|s| !s.is_empty()),
-        "position": j.Position,
-    })
-}
-
-pub fn jobs(printer: &str) -> Result<Vec<Value>, String> {
+pub fn jobs(printer: &str) -> Result<Vec<spooler::Job>, String> {
     let printer = installed_printer(printer)?;
-    let p = open(&printer, PRINTER_ACCESS_USE)?;
-    let mut needed = 0u32;
-    let mut returned = 0u32;
-    // SAFETY: the first call only asks for the size.
-    unsafe { EnumJobsW(p.0, 0, MAX_JOBS, 2, null_mut(), 0, &mut needed, &mut returned) };
-    if needed == 0 {
-        return Ok(Vec::new());
-    }
-    let mut buffer = vec![0u64; (needed as usize).div_ceil(8)];
-    // SAFETY: the buffer is at least `needed` bytes and aligned for JOB_INFO_2W.
-    let ok = unsafe {
-        EnumJobsW(
-            p.0,
-            0,
-            MAX_JOBS,
-            2,
-            buffer.as_mut_ptr() as *mut u8,
-            (buffer.len() * 8) as u32,
-            &mut needed,
-            &mut returned,
-        )
-    };
-    if ok == 0 {
-        return Err(format!(
-            "could not list the jobs on {printer}: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    // SAFETY: on success the buffer starts with `returned` JOB_INFO_2W entries.
-    let jobs = unsafe { std::slice::from_raw_parts(buffer.as_ptr() as *const JOB_INFO_2W, returned as usize) };
-    Ok(jobs.iter().map(job_value).collect())
+    let p = spooler::open(&printer, PRINTER_ACCESS_USE)?;
+    spooler::jobs(&p, &printer)
 }
 
-/// One job as it is now, or `None` when it no longer exists.
-fn job(p: &Printer, job_id: u32) -> Result<Option<Value>, String> {
-    let mut needed = 0u32;
-    // SAFETY: the first call only asks for the size.
-    unsafe { GetJobW(p.0, job_id, 2, null_mut(), 0, &mut needed) };
-    if needed == 0 {
-        // SAFETY: plain call.
-        return if unsafe { GetLastError() } == ERROR_INVALID_PARAMETER {
-            Ok(None)
-        } else {
-            Err(format!(
-                "could not read job {job_id}: {}",
-                std::io::Error::last_os_error()
-            ))
-        };
+/// Why a user's tray could not be asked, for the technician.
+fn tray_error(e: AskError) -> String {
+    match e {
+        AskError::NoTray if !hub().tray_enabled() => {
+            "this printer belongs to a user, and the tray helper that reads their printers is turned off in this \
+             device's policy"
+                .to_string()
+        }
+        AskError::NoTray | AskError::Gone => {
+            "this printer belongs to a user, and the tray helper that reads their printers is not running in their \
+             session (they may have signed out, or it was closed)"
+                .to_string()
+        }
+        AskError::Busy => "the user's tray helper is still answering earlier requests".to_string(),
+        AskError::TimedOut => "the user's tray helper did not answer in time".to_string(),
     }
-    let mut buffer = vec![0u64; (needed as usize).div_ceil(8)];
-    // SAFETY: the buffer is at least `needed` bytes.
-    let ok = unsafe {
-        GetJobW(
-            p.0,
-            job_id,
-            2,
-            buffer.as_mut_ptr() as *mut u8,
-            (buffer.len() * 8) as u32,
-            &mut needed,
-        )
+}
+
+fn user_target(sid: &str, printer: &str) -> Result<(), String> {
+    if !plausible_sid(sid) {
+        return Err("invalid user".to_string());
+    }
+    if !plausible_printer_name(printer) {
+        return Err("invalid printer name".to_string());
+    }
+    Ok(())
+}
+
+/// The queue of a printer a user connected for themselves, read by their tray with their sign-in.
+fn user_jobs(sid: &str, printer: &str) -> Outcome {
+    if let Err(e) = user_target(sid, printer) {
+        return Outcome::failed(e);
+    }
+    let op = PrintersOp::Jobs {
+        printer: printer.to_string(),
     };
-    if ok == 0 {
-        return Ok(None);
+    match hub().ask(sid, op, JOBS_WAIT) {
+        Ok(a) if a.status == AnswerStatus::Ok => match serde_json::from_value::<JobsResult>(a.result) {
+            Ok(r) => Outcome::ok(json!({ "jobs": clean_jobs(r).jobs })),
+            Err(e) => Outcome::failed(format!("the tray's answer could not be read: {e}")),
+        },
+        Ok(a) => Outcome::failed(clean_error(a.error).unwrap_or_else(|| "the tray could not read the queue".into())),
+        Err(e) => Outcome::failed(tray_error(e)),
     }
-    // SAFETY: on success the buffer holds a JOB_INFO_2W.
-    Ok(Some(job_value(unsafe { &*(buffer.as_ptr() as *const JOB_INFO_2W) })))
 }
 
 #[derive(Deserialize)]
@@ -351,30 +398,31 @@ struct JobControlParams {
     printer: String,
     job_id: u32,
     action: String,
+    #[serde(default)]
+    user_sid: Option<String>,
 }
 
-fn job_control(call: &GhostCall, _permit: &SystemChange) -> Outcome {
+fn job_control(call: &GhostCall, permit: &SystemChange) -> Outcome {
     let p: JobControlParams = match params(&call.params) {
         Ok(p) => p,
         Err(o) => return o,
     };
-    let command = match p.action.as_str() {
-        "cancel" => JOB_CONTROL_DELETE,
-        "pause" => JOB_CONTROL_PAUSE,
-        "resume" => JOB_CONTROL_RESUME,
-        "restart" => JOB_CONTROL_RESTART,
-        other => return Outcome::failed(format!("unknown job action {other:?}")),
+    let Some(action) = JobAction::parse(&p.action) else {
+        return Outcome::failed(format!("unknown job action {:?}", p.action));
     };
+    if let Some(sid) = &p.user_sid {
+        return user_job_control(call, sid, &p, action, permit);
+    }
     let name = match installed_printer(&p.printer) {
         Ok(name) => name,
         Err(e) => return Outcome::failed(e),
     };
-    let printer = match open(&name, PRINTER_ALL_ACCESS) {
+    let printer = match spooler::open(&name, PRINTER_ALL_ACCESS) {
         Ok(h) => h,
         Err(e) => return Outcome::failed(e),
     };
-    let current = match job(&printer, p.job_id) {
-        Ok(Some(j)) => j,
+    let current = match spooler::job(&printer, p.job_id) {
+        Ok(Some(j)) => serde_json::to_value(j).unwrap_or(Value::Null),
         Ok(None) => return Outcome::stale(json!({ "id": p.job_id, "exists": false })),
         Err(e) => return Outcome::failed(e),
     };
@@ -384,16 +432,55 @@ fn job_control(call: &GhostCall, _permit: &SystemChange) -> Outcome {
     if moved {
         return Outcome::stale(current);
     }
-    // SAFETY: level 0 with a null job buffer sends only the command.
-    if unsafe { SetJobW(printer.0, p.job_id, 0, null(), command) } == 0 {
-        return Outcome::failed(format!(
-            "could not {} job {}: {}",
-            p.action,
-            p.job_id,
-            std::io::Error::last_os_error()
-        ));
+    match spooler::control_job(&printer, p.job_id, action) {
+        Ok(()) => Outcome::ok(json!({})),
+        Err(e) => Outcome::failed(e),
     }
-    Outcome::ok(json!({}))
+}
+
+/// A job change on a printer a user connected for themselves: their tray checks that the job is still the one the
+/// technician saw and makes the change with the user's own rights. The permit was checked like any other change.
+fn user_job_control(
+    call: &GhostCall,
+    sid: &str,
+    p: &JobControlParams,
+    action: JobAction,
+    _permit: &SystemChange,
+) -> Outcome {
+    if let Err(e) = user_target(sid, &p.printer) {
+        return Outcome::failed(e);
+    }
+    let expect: JobExpect = if call.expect.is_null() {
+        JobExpect::default()
+    } else {
+        match serde_json::from_value(call.expect.clone()) {
+            Ok(e) => e,
+            Err(e) => return Outcome::failed(format!("invalid expect: {e}")),
+        }
+    };
+    let op = PrintersOp::JobControl {
+        printer: p.printer.clone(),
+        job_id: p.job_id,
+        action,
+        expect,
+    };
+    match hub().ask(sid, op, CONTROL_WAIT) {
+        Ok(a) => match a.status {
+            AnswerStatus::Ok => Outcome::ok(json!({})),
+            AnswerStatus::Stale => match serde_json::from_value::<spooler::Job>(a.result) {
+                Ok(job) => Outcome::stale(serde_json::to_value(clean_job(job)).unwrap_or(Value::Null)),
+                Err(_) => Outcome::stale(json!({ "id": p.job_id, "exists": false })),
+            },
+            AnswerStatus::Failed => Outcome::failed(
+                clean_error(a.error).unwrap_or_else(|| format!("the tray could not {} the job", action.word())),
+            ),
+        },
+        // The request may have reached the tray: say so rather than claim nothing happened.
+        Err(AskError::TimedOut) => Outcome::failed(
+            "the user's tray helper did not answer in time; the job may have changed anyway, so read the queue again",
+        ),
+        Err(e) => Outcome::failed(tray_error(e)),
+    }
 }
 
 fn restart_spooler(call: &GhostCall, permit: &SystemChange) -> Outcome {
@@ -411,30 +498,36 @@ fn restart_spooler(call: &GhostCall, permit: &SystemChange) -> Outcome {
 mod tests {
     use super::*;
 
-    #[test]
-    fn status_flags_read_as_words() {
-        assert_eq!(printer_status(0, 0), vec!["ready"]);
-        assert_eq!(printer_status(0x2 | 0x8, 0), vec!["error", "paper_jam"]);
-        assert_eq!(printer_status(0, PRINTER_ATTRIBUTE_WORK_OFFLINE), vec!["offline"]);
-        assert_eq!(job_status(0), vec!["waiting"]);
-        assert_eq!(job_status(0x10 | 0x2), vec!["error", "printing"]);
+    fn entry(name: &str) -> PrinterEntry {
+        PrinterEntry {
+            name: name.to_string(),
+            server: String::new(),
+            status: vec!["ready"],
+            jobs: 0,
+            driver: "Microsoft IPP Class Driver".to_string(),
+            port: "IPP_10.0.40.250".to_string(),
+            attributes: 0,
+            share_name: String::new(),
+            location: String::new(),
+            comment: String::new(),
+        }
+    }
+
+    fn user_printer(name: &str) -> UserPrinter {
+        UserPrinter {
+            name: name.to_string(),
+            server: r"\\print01".to_string(),
+            status: vec!["printing".to_string()],
+            jobs: 2,
+            driver: "Driver".to_string(),
+            port: "Port".to_string(),
+            location: "Front desk".to_string(),
+            comment: String::new(),
+        }
     }
 
     #[test]
     fn only_a_printer_the_device_lists_is_opened() {
-        assert!(plausible_printer_name("HP LaserJet 4 (Front desk)"));
-        assert!(plausible_printer_name(r"\\print01\Front desk"));
-        for bad in [
-            "",
-            "Printer,Job 5",
-            "Printer,XcvPort LPT1:",
-            ",XcvMonitor Local Port",
-            "a\nb",
-            "a\0b",
-        ] {
-            assert!(!plausible_printer_name(bad), "{bad:?}");
-        }
-        assert!(!plausible_printer_name(&"p".repeat(261)));
         // A name the device does not list never reaches OpenPrinter, so no connection to that host is made.
         for name in [r"\\203.0.113.9\share", r"\\attacker.example\x", "No such printer here"] {
             assert_eq!(
@@ -454,6 +547,156 @@ mod tests {
         // Every Windows install has at least the spooler; a list with no printers is fine.
         let v = list().expect("printer list");
         assert!(v["printers"].is_array());
+        assert!(v["users"].is_array());
         assert!(v["spooler"]["status"].is_string());
+    }
+
+    #[test]
+    fn registry_keys_name_the_connection_and_its_server() {
+        assert_eq!(
+            connection_from_key(",,print01,Front desk"),
+            Some((r"\\print01\Front desk".to_string(), r"\\print01".to_string()))
+        );
+        assert_eq!(
+            connection_from_key(",,print01.corp.example,HP 4 (2nd floor)"),
+            Some((
+                r"\\print01.corp.example\HP 4 (2nd floor)".to_string(),
+                r"\\print01.corp.example".to_string()
+            ))
+        );
+        for bad in [
+            "",
+            "Front desk",
+            ",print01,x",
+            ",,print01",
+            ",,,x",
+            ",,print01,",
+            ",,print01,a,b",
+            ",,s,a\nb",
+        ] {
+            assert_eq!(connection_from_key(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_users_printers_join_the_computers_marked_with_the_user() {
+        let computer = vec![entry("Reception Copier"), entry(r"\\print01\Everyone")];
+        let users = vec![
+            UserPrinters {
+                sid: "S-1-5-21-1-1001".into(),
+                user: r"SRA\tross".into(),
+                source: Source::Tray,
+                default: Some(r"\\print01\Tax room".into()),
+                // A connection made for every user is the computer's and is listed once.
+                printers: vec![user_printer(r"\\print01\Tax room"), user_printer(r"\\PRINT01\everyone")],
+                connections: vec![],
+            },
+            UserPrinters {
+                sid: "S-1-5-21-1-1002".into(),
+                user: r"SRA\lbennett".into(),
+                source: Source::Registry {
+                    reason: "no_tray",
+                    error: None,
+                },
+                default: Some("Reception Copier".into()),
+                printers: vec![],
+                connections: vec![(r"\\print01\Lab".into(), r"\\print01".into())],
+            },
+        ];
+        let v = panel_value(&computer, &users, json!({ "status": "running", "pid": 4120 }));
+        let printers = v["printers"].as_array().expect("printers");
+        assert_eq!(printers.len(), 4);
+        assert_eq!(printers[0]["name"], "Reception Copier");
+        assert_eq!(printers[0]["default_for"], json!([r"SRA\lbennett"]));
+        assert!(printers[0].get("user").is_none());
+
+        let tax = &printers[2];
+        assert_eq!(tax["name"], r"\\print01\Tax room");
+        assert_eq!(tax["user"], r"SRA\tross");
+        assert_eq!(tax["user_sid"], "S-1-5-21-1-1001");
+        assert_eq!(tax["source"], "tray");
+        assert_eq!(tax["server"], r"\\print01");
+        assert_eq!(tax["status"], json!(["printing"]));
+        assert_eq!(tax["jobs"], 2);
+        assert_eq!(tax["default_for"], json!([r"SRA\tross"]));
+
+        let lab = &printers[3];
+        assert_eq!(lab["name"], r"\\print01\Lab");
+        assert_eq!(lab["source"], "registry");
+        assert!(lab["status"].is_null() && lab["jobs"].is_null());
+        assert_eq!(lab["default_for"], json!([]));
+
+        assert_eq!(
+            v["users"],
+            json!([
+                { "user": r"SRA\tross", "sid": "S-1-5-21-1-1001", "source": "tray", "reason": null, "error": null },
+                { "user": r"SRA\lbennett", "sid": "S-1-5-21-1-1002", "source": "registry", "reason": "no_tray", "error": null },
+            ])
+        );
+    }
+
+    #[test]
+    fn why_the_registry_was_read() {
+        assert_eq!(reason_for(&AskError::NoTray, false, false), "tray_off");
+        assert_eq!(reason_for(&AskError::NoTray, true, true), "tray_outdated");
+        assert_eq!(reason_for(&AskError::NoTray, true, false), "no_tray");
+        assert_eq!(reason_for(&AskError::TimedOut, true, false), "no_answer");
+        assert_eq!(reason_for(&AskError::Gone, true, false), "no_tray");
+    }
+
+    #[test]
+    fn a_tray_answer_is_cleaned_and_a_failed_one_falls_back_to_the_registry() {
+        let u = || SignedIn {
+            sid: "S-1-5-21-9-1001".into(),
+            user: r"CORP\jsmith".into(),
+            default: Some("Fallback".into()),
+        };
+        let answer = PrintersAnswer::ok(
+            1,
+            json!({ "printers": [
+                { "name": r"\\print01\Front desk", "server": r"\\print01", "status": ["ready"], "jobs": 0 },
+                { "name": r"\\print01\x,XcvPort y", "status": ["ready"], "jobs": 0 },
+            ], "default": r"\\print01\Front desk" }),
+        );
+        let from_tray = from_answer(u(), Ok(answer), true);
+        assert_eq!(from_tray.source, Source::Tray);
+        assert_eq!(from_tray.printers.len(), 1);
+        assert_eq!(from_tray.default.as_deref(), Some(r"\\print01\Front desk"));
+
+        let failed = from_answer(u(), Ok(PrintersAnswer::failed(2, "the spooler\nis not running")), true);
+        assert_eq!(
+            failed.source,
+            Source::Registry {
+                reason: "tray_failed",
+                error: Some("the spooler is not running".into())
+            }
+        );
+        assert_eq!(failed.default.as_deref(), Some("Fallback"));
+        let garbled = from_answer(u(), Ok(PrintersAnswer::ok(3, json!({ "printers": 5 }))), true);
+        assert!(matches!(
+            garbled.source,
+            Source::Registry {
+                reason: "tray_failed",
+                ..
+            }
+        ));
+        let off = from_answer(u(), Err(AskError::NoTray), false);
+        assert!(matches!(off.source, Source::Registry { reason: "tray_off", .. }));
+    }
+
+    #[test]
+    fn a_users_printer_is_only_asked_of_their_tray_with_a_plausible_name() {
+        assert_eq!(
+            user_target("not a sid", r"\\print01\x"),
+            Err("invalid user".to_string())
+        );
+        assert_eq!(
+            user_target("S-1-5-21-1-1001", "x,XcvMonitor Local Port"),
+            Err("invalid printer name".to_string())
+        );
+        // No tray of this user is connected: the queue is not read, and nothing is opened by the agent.
+        let out = user_jobs("S-1-5-21-424242-1001", r"\\print01\Front desk");
+        assert_eq!(out.status, kajigger_common::protocol::GhostStatus::Failed);
+        assert!(out.error.unwrap().contains("tray helper"));
     }
 }

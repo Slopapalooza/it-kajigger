@@ -39,6 +39,7 @@ mod snmp_relay;
 mod spool;
 mod status;
 mod tasks;
+mod traylink;
 mod updates;
 
 use std::process::ExitCode;

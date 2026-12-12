@@ -7,7 +7,8 @@ gates in "Order of work", F9 included.
 
 - **Agent** (protocol section 11): workspace grants with local expiry; the change journal (no change runs twice);
   the Events (channels, filtered and paged queries, Event Viewer custom views, event XML), Services, Printers (printers,
-  queues, job control, spooler restart), and Processes operations, each change checking the state the technician
+  queues, job control, spooler restart, and each signed-in user's own printers through their tray helper), and
+  Processes operations, each change checking the state the technician
   saw; the ConPTY terminal as SYSTEM in a limited job object, with the typing lease and the window check; the tray
   notice.
 - **Server**: workspaces (an authenticator code each time when policy asks for one, each code accepted once; a ticket
@@ -25,8 +26,28 @@ gates in "Order of work", F9 included.
   check-only, refusals, the terminal as SYSTEM, the window check, reconnect after an agent restart, both kill
   switches, revoke; and the old device terminal and services endpoints, the `service_control` action, and the stored
   service lists are gone), plus unit tests on both sides.
+- **Users' own printers** (2026-12-12, after that test): a printer a user connected for themselves
+  (`\\server\printer`) is listed with the computer's, marked with its user, with status, queue, and job actions made
+  by that user's tray helper over the tray link (agent-protocol.md 7.1 and 11.2). Where no tray answers, the agent
+  lists the user's connections from their profile, without status or queue. Unit tests, and tests of the pipe between
+  a tray and an agent on one Windows computer; not yet tested on a device with a mapped network printer.
+- **Files** (2026-12-12, agent 0.1.32): the device's local drives as SYSTEM sees them, so it works with nobody signed
+  in. Browse with paging and sorting, properties (owner, file version, digital signature), SHA-256 on request,
+  download, upload, rename, and delete (agent-protocol.md 11.4). Links are shown with their target and never followed;
+  network paths and mapped drives are refused; credential stores are listed but never read. Every change carries the
+  size, time, or hash the technician saw. Unit tests on both sides and Windows tests of the agent's file code; not yet
+  tested end to end on a device.
+- **Registry** (2026-12-12): HKLM, HKU, HKCR, and HKCC as SYSTEM sees them, in the 64-bit or the 32-bit view. HKU
+  names each loaded profile's user and marks who is signed in. Values show their type, numbers in decimal and hex.
+  A search under a key matches key names, value names, and data, stops at a time and result limit, and can be
+  canceled. Create a key; set, rename, or delete a value; delete a key (agent-protocol.md 11.5). Each write carries
+  the value or key it expects to replace, exports what it replaces first, and is audited with before and after;
+  Undo puts it back as a change of its own, and the export downloads as a `.reg` file. HKLM\SAM and HKLM\SECURITY are
+  never read, values that hold a password are masked and never written, and the agent's own service key is not
+  changed. Unit tests on both sides, an integration test of the server's routes, and Windows tests of the agent's
+  registry code; not yet tested end to end on a device.
 
-Not built yet: the Registry, Files, Scheduled tasks, Devices, Local accounts, and Network panels; observers and
+Not built yet: the Scheduled tasks, Devices, Local accounts, and Network panels; observers and
 handing over typing; "Open in my own tools" exports; the unmet-requirements list; end-to-end encryption between
 browser and agent (decision 5); the Server desktop; and the release gates (F0 to F9, rollout rings).
 
@@ -113,7 +134,7 @@ through documented Windows interfaces, not GUI automation (spec 7).
 |---|---|---|---|
 | Event Viewer | **Events**: channels (including Applications and Services Logs), filtered and paged queries, event detail with the rendered message and XML. Accepts Event Viewer's own custom-view XML (QueryList), so saved views work; a view may name event channels only (one that opens a saved log file, a share, or another computer is refused) | `EvtQuery`, `EvtNext`, `EvtFormatMessage` | Clear a log (with export first); export a filtered log |
 | Services | **Services** (extends today's tab): status, startup type, account, dependencies, recovery actions, the process behind it | Service Control Manager | Start, stop, restart, startup type, with the state it expects (services only: drivers and the agent's own service are refused) |
-| Print Management | **Printers**: printers, queues and jobs, drivers, ports, sharing, the spooler's health | Print spooler API | Pause, resume, cancel jobs, restart the spooler, print a test page, remove a printer (only printers the device lists; a name that is not one of them, such as a printer on another computer, is refused) |
+| Print Management | **Printers**: printers, queues and jobs, drivers, ports, sharing, the spooler's health, and each signed-in user's own printers | Print spooler API; a user's own printers through their tray helper | Pause, resume, cancel jobs, restart the spooler, print a test page, remove a printer (only printers the device lists; a name that is not one of them, such as a printer on another computer, is refused). On a user's own printer, job actions are made by their tray helper with their rights on the print server |
 | Task Manager | **Processes** (extends `list_processes`): tree, command line, owner, CPU, memory, handles | Toolhelp, process APIs | End a process or a tree |
 | Registry Editor | **Registry**: browse, search a key, values | Registry API | Write and delete with the value it expects to replace |
 | File Explorer | **Files**: browse, properties, hashes | File APIs with reparse-point checks | Staged upload, download, rename, delete |
@@ -136,6 +157,27 @@ never pretend to be the Windows tool.
 - **Workers**: explicit executable paths, validated arguments, no shell interpolation of request fields, protected
   temporary folders, and a job object with CPU and memory limits (spec 7, F7). The agent never loads the signed-in
   user's profile or uses their token.
+- **Users' own printers** are the one place a user's rights are used, and only by their tray helper, which runs as
+  them anyway. The agent asks it over a pipe that only SYSTEM can serve and learns who connected at identification
+  level, which cannot act as them. When no tray answers, it reads the user's printer connections from the profile
+  Windows already loaded. It never opens a `\\server\printer` connection itself: as SYSTEM, Windows would sign in to the
+  print server as the computer, which a relay attack can use against other servers.
+- **Files** are opened one folder at a time from the drive's root, each folder as itself, so no junction or symbolic
+  link is followed on the way, not even one put there while the agent walks down. A link shows its target, and the
+  panel goes there only when the technician opens it. Network paths and mapped drives are refused for the reason
+  given for printers. Registry hives, `ntds.dit`, saved credentials, and keys are listed but never read, and the check
+  runs again on the name Windows reports for the open file and on every other name it has.
+- **The registry** is read and written as SYSTEM, which can change almost anything, so the panel's limits are the
+  agent's. HKLM\SAM and HKLM\SECURITY hold password hashes and stored secrets: refused by name and by where a key
+  really leads, so no link or merged view reaches them. A value named like a password (the automatic sign-in
+  password in `Winlogon`, for example) is listed masked; its data never leaves the device, is never searched, and
+  Ghost Shell never writes one, so it cannot be used to plant a password either. Before any write the agent exports
+  what it replaces and checks it against the fingerprint the technician saw; a key is deleted only when its whole tree
+  could be exported. The agent's own service key is never changed, and nothing above it deleted, so a write cannot
+  stop the agent or take the device out of management.
+- **Transfers** stream through the agent's own connection and are never stored on the server, up to 256 MiB each
+  way. An upload lands in a staging file only SYSTEM can open, and moves into place only if the target is still what
+  the technician saw. The audit log keeps the full SHA-256 of every file that moves.
 - **Disruptive actions** (restarting a shared service, a driver change, a reboot, logging a user off) show an
   impact notice and need the change authorization the policy asks for (NI-03).
 

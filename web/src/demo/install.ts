@@ -36,6 +36,8 @@ export function installDemo() {
       } catch {
         body = null;
       }
+    } else if (init?.body instanceof Blob) {
+      body = init.body; // a Ghost Shell upload's file
     }
     const answer = async () => {
       // A short wait, so loading states look the way they do against a real server.
@@ -44,6 +46,7 @@ export function installDemo() {
       try {
         // A route may answer later (the Ghost Shell terminal waits for output), so the answer is awaited.
         const out = await dispatch(method, path, url.searchParams, body);
+        if (out instanceof Response) return out; // a file download
         return new Response(out === undefined ? "" : JSON.stringify(out), { status: 200, headers });
       } catch (e) {
         if (e instanceof DemoError) return new Response(JSON.stringify({ error: e.error, code: e.code }), { status: e.status, headers });

@@ -3,16 +3,21 @@
 //! Runs in each user session, shows a notification icon with "Request
 //! support..." and "About", and exchanges files with the agent service
 //! (`public\status.json` and `spool\tickets\`). It never talks to the server.
+//! While the policy shows it, it also answers the service's questions about
+//! the user's own printers over the tray link pipe (protocol section 7.1).
 //!
 //! Built for the Windows GUI subsystem: no console window appears.
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod image;
+mod printers;
 mod spoolio;
 
 #[cfg(windows)]
 mod capture;
+#[cfg(windows)]
+mod link;
 #[cfg(windows)]
 mod preview;
 #[cfg(windows)]
