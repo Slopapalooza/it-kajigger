@@ -53,7 +53,7 @@ export const CONDITION_TYPES: Record<ConditionType, TypeInfo> = {
     fields: [{ key: "threshold", label: "Memory at or above", kind: "number", suffix: "%", min: 1, max: 100 }, minutes()],
   },
   disk_free: {
-    label: "Low disk space", description: "A volume drops to or below a free-space threshold.", icon: HardDrive, defaultName: "Low disk space", defaultSeverity: "major",
+    label: "Low disk space", description: "A volume drops to or below a free-space threshold. Volumes taken out of monitoring on a device's page are skipped.", icon: HardDrive, defaultName: "Low disk space", defaultSeverity: "major",
     defaults: { threshold_percent: 10 },
     fields: [
       { key: "threshold_percent", label: "Free space at or below", kind: "number", suffix: "% of the volume", min: 1, max: 99 },

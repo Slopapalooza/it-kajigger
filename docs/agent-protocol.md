@@ -117,6 +117,10 @@ refuses anything that changes system protection or installs software (see sectio
   "isolation_actual": false }
 ```
 
+Each volume's `name` is its mount point without a trailing separator (`C:`, `D:\Mounts\Archive`, `/`). The server keys
+per-volume settings on it (volumes a technician takes out of disk space monitoring), so it must stay the same from one
+heartbeat to the next. The agent leaves out volumes Windows reports as removable (most USB flash drives).
+
 **`inventory`** (one frame per section; sent after `welcome`, then every `inventory_minutes`, and after any job that changes it)
 
 ```json

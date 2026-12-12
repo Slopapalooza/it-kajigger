@@ -3,6 +3,15 @@ import type { AvPreferences, PolicyLock } from "@/lib/antivirus";
 
 export type Volume = { name: string; label?: string | null; fs?: string | null; total: number; free: number };
 
+/** A volume a technician took out of disk space monitoring on one device. */
+export type VolumeExclusion = { volume: string; label: string | null; reason: string; excluded_at: string; excluded_by_name: string | null };
+
+/** Whether two names are the same volume, the way the server matches them: ignoring case and a trailing separator. */
+export function sameVolume(a: string, b: string): boolean {
+  const key = (s: string) => (s.trim().replace(/[\\/]+$/, "") || s.trim()).toLowerCase();
+  return key(a) === key(b);
+}
+
 export type Metrics = {
   cpu_percent?: number; mem_total?: number; mem_used?: number; uptime_seconds?: number; volumes?: Volume[] | null;
   net_rx_bps?: number; net_tx_bps?: number; logged_in_users?: string[] | null; last_user?: string | null; reboot_pending?: boolean;
@@ -24,6 +33,8 @@ export type Device = {
   remote?: RemoteState | null;
   /** True when a remote control session can be started right now. */
   remote_ready?: boolean;
+  /** Volumes not monitored on this device (see `volume_exclusions` on the device detail); null when none. */
+  unmonitored_volumes?: string[] | null;
 };
 
 export type RemoteAccess = "unattended" | "prompt" | "prompt_if_signed_in";
@@ -64,13 +75,15 @@ export type DeviceDetail = Device & {
   connected_since?: string | null; effective_policy?: { id: number | null; name: string; policies: number; agent_version: number } | null;
   /** "Client › Folder › Subfolder". */ folder_path?: string; netbox_url?: string | null;
   agent_update?: import("./agentUpdates").DeviceAgentUpdate | null; policy_overrides?: Record<string, any> | null;
+  volume_exclusions?: VolumeExclusion[] | null;
 };
 
 export type Alert = {
   id: number; device_id: number | null; device_name: string | null; device_online: boolean | null; client_id: number | null; client_name: string | null;
   kind: string; severity: string; title: string; message: string | null; status: "open" | "acknowledged" | "resolved"; ticket_id: number | null;
   ticket_number: number | null; triggered_at: string; acknowledged_at: string | null; acknowledged_by_name: string | null; resolved_at: string | null;
-  data?: { backup_monitor_id?: number } | null;
+  /** volume: the volume a low disk space alert is about. */
+  data?: { backup_monitor_id?: number; volume?: string } | null;
 };
 
 export type DevicePatch = {
@@ -118,9 +131,9 @@ export function deviceClass(d: { role: string; os_family: string | null }): stri
   return d.role === "server" ? "windows_server" : "windows_workstation";
 }
 
-/** Percent used of the fullest volume, or null when no volumes are reported. */
-export function worstDisk(m: Metrics | null | undefined): number | null {
-  const vols = (m?.volumes ?? []).filter((v) => v.total > 0);
+/** Percent used of the fullest monitored volume, or null when no monitored volumes are reported. */
+export function worstDisk(m: Metrics | null | undefined, unmonitored?: string[] | null): number | null {
+  const vols = (m?.volumes ?? []).filter((v) => v.total > 0 && !unmonitored?.some((u) => sameVolume(u, v.name)));
   if (!vols.length) return null;
   return Math.max(...vols.map((v) => ((v.total - v.free) / v.total) * 100));
 }

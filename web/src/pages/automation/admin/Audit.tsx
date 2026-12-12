@@ -79,7 +79,7 @@ function sentence(s: string): string {
 
 const ACTION_TONE: Record<string, Tone> = {
   create: "green", update: "blue", delete: "red", archive: "yellow", restore: "green", login: "gray", run: "purple", revoke: "red", reveal: "yellow",
-  approve: "green", reject: "red", isolate: "red", release: "green",
+  approve: "green", reject: "red", isolate: "red", release: "green", stop_monitoring: "yellow", resume_monitoring: "green",
 };
 
 export default function Audit() {

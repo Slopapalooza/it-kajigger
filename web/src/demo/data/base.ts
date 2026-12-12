@@ -69,6 +69,12 @@ const traits: Record<string, Record<number, Profile["trait"]>> = {
   HVD: { 2: "busy", 3: "patchfail", 6: "avoff" },
   BWL: { 4: "offline", 6: "reboot" },
 };
+// Volumes besides C:. BWL-FS01's USB backup disk is always nearly full; it is taken out of disk space monitoring
+// (rmm.ts, volumeExclusions).
+const extraVolumes: Record<string, { name: string; label: string; fs: string; totalGB: number; freeShare: number }[]> = {
+  "BWL-FS01": [{ name: "E:", label: "Backup", fs: "NTFS", totalGB: 4000, freeShare: 0.03 }],
+  "HVD-FS01": [{ name: "D:", label: "Imaging", fs: "NTFS", totalGB: 3000, freeShare: 0.41 }],
+};
 const wanBase: Record<string, string> = { SRA: "192.0.2", HVD: "198.51.100", BWL: "203.0.113" };
 const lanOctet: Record<string, number> = { SRA: 30, HVD: 20, BWL: 10 };
 const GB = 1024 ** 3;
@@ -94,7 +100,10 @@ function makeDevice(clientId: number, code: string, p: Profile, index: number, i
     metrics: online ? {
       cpu_percent: trait === "busy" ? 87 : 4 + ((id * 13) % 22), mem_total: p.ramGB * GB, mem_used: Math.round(p.ramGB * GB * memUsed),
       uptime_seconds: trait === "reboot" ? 19 * 86400 : (2 + (id % 5)) * 86400, net_rx_bps: 20_000 + id * 4_100, net_tx_bps: 8_000 + id * 1_900,
-      volumes: [{ name: "C:", label: p.role === "server" ? "System" : "Windows", fs: "NTFS", total: p.diskGB * GB, free: Math.round(p.diskGB * GB * diskFree) }],
+      volumes: [
+        { name: "C:", label: p.role === "server" ? "System" : "Windows", fs: "NTFS", total: p.diskGB * GB, free: Math.round(p.diskGB * GB * diskFree) },
+        ...(extraVolumes[`${code}-${p.name}`] ?? []).map((v) => ({ name: v.name, label: v.label, fs: v.fs, total: v.totalGB * GB, free: Math.round(v.totalGB * GB * v.freeShare) })),
+      ],
       logged_in_users: p.role === "server" ? [] : [user], last_user: user, reboot_pending: trait === "reboot",
     } : null,
     patch_summary: {

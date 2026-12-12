@@ -35,7 +35,8 @@ const deviceListCols = `d.id, d.client_id, d.hostname, d.display_name, d.descrip
 	(select count(*) from alerts a where a.device_id = d.id and a.status <> 'resolved') as open_alerts,
 	(select count(*) from device_threats t where t.device_id = d.id and t.status in ('active','failed')) as active_threats,
 	(d.av -> 'status' ->> 'realtime_enabled')::boolean as av_realtime,
-	d.av ->> 'product' as av_product, ` + remoteDeviceCols
+	d.av ->> 'product' as av_product,
+	(select array_agg(x.volume order by lower(x.volume)) from device_volume_exclusions x where x.device_id = d.id) as unmonitored_volumes, ` + remoteDeviceCols
 
 // deviceWhere turns list filters into SQL. Used by GET /rmm/devices, groups, and scheduled-task targeting.
 func (m *module) deviceWhere(ctx context.Context, q url.Values) (string, []any, error) {
@@ -221,6 +222,9 @@ func (m *module) getDevice(w http.ResponseWriter, r *http.Request) error {
 		row["folder_path"] = m.folderPath(ctx, fid)
 	}
 	row["agent_update"] = m.deviceUpdateState(ctx, id)
+	if row["volume_exclusions"], err = m.volumeExclusions(ctx, id); err != nil {
+		return err
+	}
 	if t, _ := row["netbox_object_type"].(string); t != "" {
 		if nid, ok := row["netbox_object_id"].(int64); ok {
 			row["netbox_url"] = netbox.ObjectURL(ctx, m.a, t, nid)

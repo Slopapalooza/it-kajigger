@@ -255,7 +255,7 @@ export default function Devices() {
     },
     { key: "cpu", header: "CPU", className: "w-14", cell: (d) => <MiniMeter value={d.metrics?.cpu_percent} dim={offline(d)} /> },
     { key: "mem", header: "Memory", className: "w-14", cell: (d) => <MiniMeter value={memPercent(d.metrics)} dim={offline(d)} /> },
-    { key: "disk", header: "Disk", className: "w-14", cell: (d) => <MiniMeter value={worstDisk(d.metrics)} dim={offline(d)} /> },
+    { key: "disk", header: "Disk", className: "w-14", cell: (d) => <MiniMeter value={worstDisk(d.metrics, d.unmonitored_volumes)} dim={offline(d)} /> },
     {
       key: "patches", header: "Patches", className: "hidden whitespace-nowrap min-[1440px]:table-cell",
       cell: (d) => {

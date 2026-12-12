@@ -201,6 +201,8 @@ var rules = compile([]struct {
 	{get, "/rmm/devices/{}/ghost", p("devices.view"), false},
 	{write, "/rmm/devices/{}/custom-fields/{}/reveal", p("credentials.reveal"), false},
 	{write, "/rmm/devices/{}/ghost", p("ghost.use"), false},
+	// Taking a volume out of disk space monitoring, or putting it back: a device setting, like maintenance mode.
+	{write, "/rmm/devices/{}/volume-exclusions", p("devices.manage"), false},
 	// Bulk actions: any of the permissions a bulk action can need gets in; bulkDevices then checks the one its action
 	// needs (the same as the single-device route for that action).
 	{write, "/rmm/devices/bulk", p("devices.manage", "devices.run", "devices.isolate"), false},

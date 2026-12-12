@@ -169,6 +169,11 @@ func (m *module) resolveAlert(ctx context.Context, deviceID int64, key, note str
 	if err != nil {
 		return
 	}
+	m.alertWasReset(ctx, deviceID, id, ticketID, title, note)
+}
+
+// alertWasReset records an alert the server resolved: in the activity feed, and on its ticket if it has one.
+func (m *module) alertWasReset(ctx context.Context, deviceID, id int64, ticketID *int64, title, note string) {
 	m.a.LogActivity(ctx, app.Activity{DeviceID: deviceID, Kind: "alert.reset", Severity: "success", Message: "Alert reset: " + title,
 		Data: map[string]any{"alert_id": id}})
 	if ticketID != nil {
@@ -269,9 +274,11 @@ func (m *module) evalConditions(ctx context.Context, deviceID int64, mt *metrics
 		rebootPending bool
 		avRaw         []byte
 		failedPatches int
+		unmonitored   []string // volumes a technician took out of monitoring (volumes.go)
 	)
-	if err := m.a.DB.QueryRow(ctx, `select reboot_pending, av, (select count(*) from device_patches p where p.device_id = d.id and p.status = 'failed')
-		from devices d where id = $1`, deviceID).Scan(&rebootPending, &avRaw, &failedPatches); err != nil {
+	if err := m.a.DB.QueryRow(ctx, `select reboot_pending, av, (select count(*) from device_patches p where p.device_id = d.id and p.status = 'failed'),
+			coalesce((select array_agg(x.volume) from device_volume_exclusions x where x.device_id = d.id), '{}')
+		from devices d where id = $1`, deviceID).Scan(&rebootPending, &avRaw, &failedPatches, &unmonitored); err != nil {
 		return
 	}
 	var av avInventory
@@ -284,6 +291,7 @@ func (m *module) evalConditions(ctx context.Context, deviceID int64, mt *metrics
 		}
 		var breached, applicable = false, true
 		var msg string
+		var data any
 		duration := time.Duration(c.num("duration_minutes", 0)) * time.Minute
 		switch c.Type {
 		case "cpu":
@@ -303,7 +311,7 @@ func (m *module) evalConditions(ctx context.Context, deviceID int64, mt *metrics
 				thPct, thGB := c.num("threshold_percent", 10), c.num("threshold_gb", 0)
 				only := strings.ToUpper(c.str("volume", ""))
 				for _, v := range mt.Volumes {
-					if v.Total <= 0 || (only != "" && !strings.HasPrefix(strings.ToUpper(v.Name), only)) {
+					if v.Total <= 0 || (only != "" && !strings.HasPrefix(strings.ToUpper(v.Name), only)) || volumeExcluded(unmonitored, v.Name) {
 						continue
 					}
 					freePct := float64(v.Free) / float64(v.Total) * 100
@@ -311,6 +319,8 @@ func (m *module) evalConditions(ctx context.Context, deviceID int64, mt *metrics
 					if freePct <= thPct || (thGB > 0 && freeGB <= thGB) {
 						breached = true
 						msg = fmt.Sprintf("Volume %s has %.1f GB free (%.0f%%)", v.Name, freeGB, freePct)
+						// Named, so taking the volume out of monitoring resolves this alert (resolveVolumeAlerts).
+						data = map[string]any{"volume": volumeKey(v.Name)}
 						break
 					}
 				}
@@ -362,7 +372,7 @@ func (m *module) evalConditions(ctx context.Context, deviceID int64, mt *metrics
 			msg += fmt.Sprintf(" for %s", duration.Round(time.Minute))
 		}
 		m.raiseAlert(ctx, alertInput{DeviceID: deviceID, Key: key, Kind: c.Type, Severity: c.Severity, Title: nonEmpty(c.Name, msg),
-			Message: msg, Notify: c.notify(), CreateTicket: c.CreateTicket, RunScriptID: c.RunScriptID})
+			Message: msg, Data: data, Notify: c.notify(), CreateTicket: c.CreateTicket, RunScriptID: c.RunScriptID})
 	}
 }
 

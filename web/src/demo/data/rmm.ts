@@ -93,6 +93,23 @@ const BWL_WS102 = named("BWL-WS-102"); // offline
 const BWL_LT201 = named("BWL-LT-201");
 const BWL_LT202 = named("BWL-LT-202"); // reboot
 
+// ---------------------------------------------------------------- volumes not monitored
+
+type VolumeExclusionRow = { volume: string; label: string | null; reason: string; excluded_at: string; excluded_by_name: string | null };
+/** Volumes taken out of disk space monitoring, per device id. Kept in memory, so Stop and Resume monitoring work in the demo. */
+const volumeExclusions = new Map<number, VolumeExclusionRow[]>([
+  [BWL_FS01.id, [{ volume: "E:", label: "Backup", excluded_at: daysAgo(12), excluded_by_name: JORDAN.name,
+    reason: "USB backup disk. The backup job removes the oldest copies when it fills, so it always looks full." }]],
+]);
+/** The server's volume key: the mount point without a trailing separator, compared without regard to case. */
+const volumeKey = (s: string) => s.trim().replace(/[\\/]+$/, "") || s.trim();
+const sameVolume = (a: string, b: string) => volumeKey(a).toLowerCase() === volumeKey(b).toLowerCase();
+const exclusionsOf = (d: DemoDevice) => [...(volumeExclusions.get(d.id) ?? [])].sort((a, b) => a.volume.toLowerCase().localeCompare(b.volume.toLowerCase()));
+const unmonitoredVolumes = (d: DemoDevice) => {
+  const names = exclusionsOf(d).map((x) => x.volume);
+  return names.length ? names : null;
+};
+
 // ---------------------------------------------------------------- policies and folders
 
 /** Public attack surface reduction rule IDs (Microsoft's ASR rules reference). */
@@ -682,7 +699,7 @@ export const alerts: AlertRow[] = [
   alert(BWL_DC01, "uptime", "cond:uptime", "minor", "Up for more than 45 days", "Device has been up for 46 days (threshold 45)", daysAgo(9), { resolved: daysAgo(6) }),
   alert(SRA_APP01, "offline", "offline", "critical", "Server offline", "SRA-APP01 has not checked in for 12 minutes", daysAgo(5.1), { resolved: daysAgo(5.09), acked: [MARCUS.id, daysAgo(5.095)] }),
   alert(BWL_LT201, "threat", "threat", "critical", "Active threat: TrojanDownloader:O97M/Donoff.SBR!MTB", "Microsoft Defender reports threats that have not been remediated.", daysAgo(4.3), { resolved: daysAgo(4.29) }),
-  alert(named("BWL-FS01"), "disk_free", "cond:disk-low", "major", "Low disk space", "Volume C: has 152.4 GB free (8%)", daysAgo(3.6), { acked: [JORDAN.id, daysAgo(3.5)], resolved: daysAgo(3) }),
+  alert(named("BWL-FS01"), "disk_free", "cond:disk-low", "major", "Low disk space", "Volume C: has 152.4 GB free (8%)", daysAgo(3.6), { acked: [JORDAN.id, daysAgo(3.5)], resolved: daysAgo(3), data: { volume: "C:" } }),
   alert(HVD_WS102, "threat", "threat", "critical", "Active threat: PUA:Win32/OfferCore", "Microsoft Defender reports threats that have not been remediated.", daysAgo(2.1), { resolved: daysAgo(2.09) }),
   alert(SRA_DC01, "cpu", "cond:cpu-high", "moderate", "CPU above 85%", "CPU usage is 93% (threshold 85%) for 15m0s", hoursAgo(31), { resolved: hoursAgo(30) }),
   // Open and acknowledged.
@@ -690,7 +707,7 @@ export const alerts: AlertRow[] = [
   alert(HVD_WS101, "patch_failed", "cond:patch-failed", "minor", "Patch installation failed", "1 patch(es) failed to install", hoursAgo(13.8)),
   alert(SRA_WS102, "reboot_pending", "cond:reboot-pending", "minor", "Restart pending", "A restart is pending for 24h0m0s", hoursAgo(22 + SRA_WS102.id - 24)),
   alert(BWL_LT202, "reboot_pending", "cond:reboot-pending", "minor", "Restart pending", "A restart is pending for 24h0m0s", hoursAgo(22 + BWL_LT202.id - 24)),
-  alert(SRA_FS01, "disk_free", "cond:disk-low", "major", "Low disk space", fsFree, hoursAgo(5), { acked: [MARCUS.id, hoursAgo(4)] }),
+  alert(SRA_FS01, "disk_free", "cond:disk-low", "major", "Low disk space", fsFree, hoursAgo(5), { acked: [MARCUS.id, hoursAgo(4)], data: { volume: "C:" } }),
   alert(null, "backup", "backup:3", "major", "Backup failed: Offsite copy of BWL-FS01", "Job finished with errors: 2 files could not be read because they were in use.", hoursAgo(7),
     { clientId: BWL_FS01.client_id, data: { backup_monitor_id: 3 } }),
   alert(HVD_LT202, "av_health", "cond:av-health", "major", "Antivirus protection is off", "Real-time protection is turned off", hoursAgo(3)),
@@ -1071,11 +1088,12 @@ function detail(d: DemoDevice) {
     open_tickets: 0, credential_count: 0, connected: d.online, safe_mode: false, connected_since: d.online ? hoursAgo(2 + (d.id % 7) * 3) : null,
     effective_policy: { id: pol.policy_id, name: pol.policy_name, policies: applied.length, agent_version: 3 },
     folder_path: folderPath(d), netbox_url: null, agent_update: agentUpdate(d), policy_overrides: overrides[d.id] ?? null,
+    unmonitored_volumes: unmonitoredVolumes(d), volume_exclusions: exclusionsOf(d),
   };
 }
 const listRow = (d: DemoDevice) => {
   const { trait: _trait, ...row } = d;
-  return row;
+  return { ...row, unmonitored_volumes: unmonitoredVolumes(d) };
 };
 
 /** 24-hour (or 1-hour, 7-day) performance samples. */
@@ -1293,6 +1311,44 @@ export function register() {
     return paged(threats.filter((t) => t.device_id === d.id && (!statuses || statuses.includes(t.status))).sort(byNewest("detected_at")).map(threatRow), c);
   });
   get("/rmm/devices/:id/encryption", (c) => encryption(find(devices, c.params.id!, "device")));
+  get("/rmm/devices/:id/volume-exclusions", (c) => {
+    const items = exclusionsOf(find(devices, c.params.id!, "device"));
+    return { items, total: items.length };
+  });
+  on("POST", "/rmm/devices/:id/volume-exclusions", (c) => {
+    const d = find(devices, c.params.id!, "device");
+    const typed = volumeKey(String(c.body?.volume ?? ""));
+    const reason = String(c.body?.reason ?? "").trim();
+    if (!typed) throw new DemoError(400, "volume is required, as the device reports it (for example E:)");
+    if (!reason) throw new DemoError(400, "say why this volume is not monitored");
+    const reported = d.metrics?.volumes.find((v) => sameVolume(v.name, typed));
+    const own = volumeExclusions.get(d.id) ?? [];
+    const existing = own.find((x) => sameVolume(x.volume, typed));
+    const volume = reported ? volumeKey(reported.name) : existing?.volume ?? typed;
+    const row: VolumeExclusionRow = { volume, label: reported?.label ?? existing?.label ?? null, reason, excluded_at: nowIso(), excluded_by_name: ALEX.name };
+    volumeExclusions.set(d.id, [...own.filter((x) => x !== existing), row]);
+    // Its open low disk space alerts are resolved, as on the server.
+    const open = alerts.filter((a) => a.device_id === d.id && a.kind === "disk_free" && a.status !== "resolved"
+      && (typeof a.data?.volume === "string" ? sameVolume(a.data.volume, volume) : (a.message ?? "").toLowerCase().startsWith(`volume ${volume.toLowerCase()} has `)));
+    for (const a of open) {
+      Object.assign(a, { status: "resolved", resolved_at: nowIso() });
+      remember("alert.reset", "success", `Alert reset: ${a.title}`, d, d.client_id, { alert_id: a.id });
+    }
+    syncDevice(d);
+    remember("device.volume_monitoring", "info", existing ? `Changed the reason volume ${volume} is not monitored: ${reason}` : `Stopped monitoring volume ${volume}: ${reason}`,
+      d, d.client_id, { volume, monitored: false });
+    return { ok: true, volume, resolved_alerts: open.length };
+  });
+  on("DELETE", "/rmm/devices/:id/volume-exclusions", (c) => {
+    const d = find(devices, c.params.id!, "device");
+    const typed = volumeKey(c.query.get("volume") ?? "");
+    const own = volumeExclusions.get(d.id) ?? [];
+    const existing = own.find((x) => sameVolume(x.volume, typed));
+    if (!existing) throw new DemoError(404, `volume ${typed} among the volumes not monitored on this device not found`, "not_found");
+    volumeExclusions.set(d.id, own.filter((x) => x !== existing));
+    remember("device.volume_monitoring", "info", `Resumed monitoring volume ${existing.volume}`, d, d.client_id, { volume: existing.volume, monitored: true });
+    return { ok: true, volume: existing.volume };
+  });
   get("/rmm/devices/:id/desktop-preview", (c) => desktopPreview(find(devices, c.params.id!, "device")));
   on("POST", "/rmm/devices/:id/desktop-preview/capture", () => { throw unavailable("Desktop preview capture"); });
   get("/rmm/devices/:id/custom-fields", (c) => {

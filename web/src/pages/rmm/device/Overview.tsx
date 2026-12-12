@@ -1,13 +1,13 @@
 // Overview tab: what is wrong (with the fix inline), performance over time, volumes, key facts, running jobs, remote sessions, and recent activity.
 import { useQuery } from "@tanstack/react-query";
-import { AlertOctagon, CheckCircle2, ChevronRight, Lock, RotateCw, ShieldAlert, type LucideIcon } from "lucide-react";
+import { AlertOctagon, BellOff, CheckCircle2, ChevronRight, Lock, RotateCw, ShieldAlert, type LucideIcon } from "lucide-react";
 import { useMemo, useState, type ReactNode } from "react";
 import { Link } from "react-router";
 import { ActivityFeed, jobStatusTone, severityTone, StatusBadge, type ActivityItem } from "@/components/bits";
 import type { Job } from "@/components/jobs";
-import { Button, Card, cx, DL, ErrorNote, Loading, Meter } from "@/components/ui";
+import { Button, Card, cx, DL, ErrorNote, Loading } from "@/components/ui";
 import { api, type List } from "@/lib/api";
-import { useCan, useScope } from "@/lib/scope";
+import { useCan, useCanEdit, useScope } from "@/lib/scope";
 import { fmtBytes, fmtDateTime, fmtDuration, plural, titleCase } from "@/lib/format";
 import { AlertActions, AlertTicket } from "../AlertActions";
 import { alertHref } from "../AlertDrawer";
@@ -19,6 +19,7 @@ import AgentUpdateCard from "./AgentUpdate";
 import { useDevice } from "./context";
 import { DesktopPreviewCard } from "./DesktopPreview";
 import { RemoteSessionsCard } from "./RemoteSessions";
+import VolumesCard, { StopMonitoringDialog } from "./Volumes";
 import { DeviceBackupsCard } from "@/pages/backups";
 
 type Sample = { ts: string; cpu: number | null; mem: number | null; disk: number | null };
@@ -43,6 +44,8 @@ function HealthIssues() {
   const { device, act, goToTab } = useDevice();
   const canRun = useCan("devices.run");
   const canTicket = useCan("tickets.edit");
+  const canManage = useCanEdit("devices.manage");
+  const [stopping, setStopping] = useState<string | null>(null);
   const alerts = useAll<Alert>("rmm-device-alerts", "/rmm/alerts", { device_id: device.id }, { refetchInterval: 15_000 });
   const open = alerts.data ?? [];
   // Conditions that normally raise their own alert are only listed separately when no such alert is open.
@@ -54,10 +57,18 @@ function HealthIssues() {
     <Button size="sm" icon={RotateCw} onClick={() => void act("reboot", {}, { ask: { title: "Restart this device?", message: "The device restarts right away. Anyone signed in will lose unsaved work.", confirmLabel: "Restart", danger: true } })}>Restart now</Button>
   );
   /** The quickest way to act on an alert, next to the acknowledge and resolve buttons. */
-  const fix = (kind: string): ReactNode => {
+  const fix = (a: Alert): ReactNode => {
+    const kind = a.kind;
     if (kind === "threat" || kind === "lockdown" || kind === "av_health") return view("antivirus");
     if (kind === "patch_failed") return view("patches", { status: "failed" });
     if (kind === "reboot_pending") return restart;
+    // A volume that is meant to fill up (a backup disk) is taken out of monitoring right here. Not offered for the
+    // system drive, where the fix is to free space; the Volumes card still has the control.
+    const volume = a.data?.volume;
+    const system = !!volume && (/^c:$/i.test(volume) || volume === "/");
+    if (kind === "disk_free" && volume && !system && canManage) {
+      return <Button size="sm" variant="ghost" icon={BellOff} onClick={() => setStopping(volume)}>Stop monitoring {volume}</Button>;
+    }
     return null;
   };
   const rows: ReactNode[] = [];
@@ -100,7 +111,7 @@ function HealthIssues() {
                 </p>
               </div>
               <div className="flex flex-wrap items-center justify-end gap-1.5">
-                {fix(a.kind)}
+                {fix(a)}
                 <AlertActions alert={a} wrap />
                 {(a.ticket_id || canTicket) && <AlertTicket alert={a} />}
               </div>
@@ -109,6 +120,7 @@ function HealthIssues() {
           {rows}
         </ul>
       )}
+      <StopMonitoringDialog volume={stopping} label={(device.metrics?.volumes ?? []).find((v) => v.name === stopping)?.label} onClose={() => setStopping(null)} />
     </Card>
   );
 }
@@ -146,31 +158,6 @@ function Performance() {
           <PercentChart label="Disk (fullest volume)" points={series.disk} hours={hours} />
         </div>
       )}
-    </Card>
-  );
-}
-
-function Volumes() {
-  const { device } = useDevice();
-  const volumes = (device.metrics?.volumes ?? []).filter((v) => v.total > 0);
-  if (!volumes.length) return null;
-  return (
-    <Card title="Volumes">
-      <div className="grid gap-x-8 gap-y-3.5 sm:grid-cols-2">
-        {volumes.map((v) => {
-          const used = ((v.total - v.free) / v.total) * 100;
-          return (
-            <div key={v.name}>
-              <div className="mb-1 flex items-baseline justify-between gap-2 text-[13px]">
-                <span className="truncate font-medium text-ink-900">{v.name}{v.label ? <span className="font-normal text-ink-500"> {v.label}</span> : null}</span>
-                <span className="whitespace-nowrap text-ink-600 tabular-nums">{fmtBytes(v.free)} free of {fmtBytes(v.total)}</span>
-              </div>
-              <Meter value={used} className="h-2" />
-              <div className="mt-1 text-[12px] text-ink-500 tabular-nums">{used.toFixed(0)}% used{v.fs ? ` · ${v.fs}` : ""}</div>
-            </div>
-          );
-        })}
-      </div>
     </Card>
   );
 }
@@ -227,7 +214,7 @@ export default function OverviewTab() {
       <div className="min-w-0 space-y-4 xl:col-span-2">
         <HealthIssues />
         <Performance />
-        <Volumes />
+        <VolumesCard />
         <DeviceBackupsCard deviceId={device.id} />
         <RemoteSessionsCard />
         <RecentActivity />

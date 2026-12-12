@@ -70,14 +70,16 @@ Device row: `id, client_id, client_name, hostname, display_name, description, ro
 manufacturer, model, serial, is_virtual, cpu_model, cpu_cores, ram_bytes, last_user, public_ip, local_ips[], agent_version, last_boot_at,
 last_seen_at, online, approval, folder_id (its folder; the client root when it sits there), reboot_pending, health, maintenance_until, maintenance_reason,
 in_maintenance, isolation_desired, isolation_actual, isolation_reason, metrics, patch_summary, netbox_object_type, netbox_object_id, tags[],
-created_at, open_alerts, active_threats, av_realtime, av_product`.
+created_at, open_alerts, active_threats, av_realtime, av_product, unmonitored_volumes[]` (`unmonitored_volumes`: the names of the
+volumes taken out of disk space monitoring on this device, or null; see "Volumes not monitored").
 
 - `metrics`: `{cpu_percent, mem_total, mem_used, uptime_seconds, volumes: [{name,label,fs,total,free}], net_rx_bps, net_tx_bps, logged_in_users[], last_user, reboot_pending}`
 - `patch_summary`: `{last_scan_at, last_install_at, pending, approved, failed, rejected}`
 
 `GET /rmm/devices/{id}` adds: `machine_id, mac_addresses[], timezone, last_inventory_at, notes, av, inventory, policy_version_applied,
 isolation_changed_at, isolation_changed_by_name, software_count, patches_pending, patches_approved, patches_failed, jobs_active, open_tickets,
-credential_count, connected, safe_mode?, connected_since?, effective_policy: {id (the strongest policy that applies, or null), name, policies (how many apply), agent_version}, folder_path ("Client › Folder › Subfolder"), netbox_url?`.
+credential_count, connected, safe_mode?, connected_since?, effective_policy: {id (the strongest policy that applies, or null), name, policies (how many apply), agent_version}, folder_path ("Client › Folder › Subfolder"), netbox_url?,
+volume_exclusions: [{volume, label, reason, excluded_at, excluded_by_name}]` (the volumes not monitored, below).
 
 - `inventory.system`: `{bios:{vendor,version,date}, disks:[{model,size,media_type,serial,health}], nics:[{name,description,mac,ips[],gateway,dns[],dhcp,speed_bps}], gpus:[{name,driver_version}], bitlocker:[{volume,protection_status}], tpm:{present,version}, secure_boot, ...}`
 - `av`: `{product, status:{am_service_enabled, antivirus_enabled, antispyware_enabled, realtime_enabled, behavior_monitor_enabled, ioav_enabled, nis_enabled, tamper_protected, running_mode, engine_version, product_version, signature_version, signature_updated_at, signature_age_days, quick_scan_at, full_scan_at}, preferences:{...}, other_products:[{name,enabled,up_to_date}]}`
@@ -89,6 +91,9 @@ credential_count, connected, safe_mode?, connected_since?, effective_policy: {id
 | POST | `/rmm/devices/{id}/approve`, `/reject` | pending devices |
 | POST | `/rmm/devices/{id}/isolate` | `{reason}` engage lockdown (network isolation). `POST .../release` lifts it. `isolation_actual` follows once the agent applies it |
 | POST | `/rmm/devices/{id}/maintenance` | `{hours}` or `{until}` plus `reason`. `DELETE` ends it |
+| GET | `/rmm/devices/{id}/volume-exclusions` | The volumes not monitored on this device: `{items: [{volume, label, reason, excluded_at, excluded_by_name}], total}` |
+| POST | `/rmm/devices/{id}/volume-exclusions` | Needs `devices.manage`. `{volume, reason}` takes a volume out of disk space monitoring -> `{ok, volume, resolved_alerts}`; again for a volume that is out already, it changes the reason. See "Volumes not monitored" |
+| DELETE | `/rmm/devices/{id}/volume-exclusions?volume=E:` | Needs `devices.manage`. Monitors the volume again from the device's next heartbeat -> `{ok, volume}`; 404 when it is monitored already |
 | POST | `/rmm/devices/{id}/actions` | `{action, params}` -> `{job_id, online}`. Actions: `reboot {delay_seconds,message}`, `shutdown`, `inventory`, `patch_scan`, `patch_install {ids?: device_patch ids}` (installs approved patches; `job_id` is 0), `av_scan {scan_type: quick|full|custom, path?}`, `av_update`, `av_threat_action {threat_key, action: remove|quarantine|allow}`, `av_enable {features?: [realtime_protection|behavior_monitoring|ioav_protection|cloud_protection|pua_protection|network_protection], all?: true}` (see below), `software_install {package, version?}`, `software_uninstall {package}`, `software_upgrade {packages[] | all: true}` (Chocolatey ids), `process_kill {pid}`, `list_processes` (job `result.processes: [{pid,name,user,cpu_percent,mem_bytes}]`) |
 | POST | `/rmm/devices/{id}/run` | `{script_id, variables?: {NAME: value}, run_as?: system|user, timeout_seconds?}` or ad hoc `{language: powershell|cmd|bash|python, content, name?, run_as?, variables?, timeout_seconds?}` -> `{job_id, online}` |
 | GET | `/rmm/devices/{id}/encryption` | Disk encryption as last reported: `{reported, reported_at, supported, escrow, reason, volumes: [{mount_point, label, volume_type, protection, status, percent, method, locked, auto_unlock, capacity_gb, protectors[], recovery_key_ids[]}], keys: [recovery key rows], readiness, server_checks, can_enable, enable_job}`. Never contains a recovery password. The last four are about turning BitLocker on (see below) |
@@ -103,6 +108,25 @@ credential_count, connected, safe_mode?, connected_since?, effective_policy: {id
 | POST | `/rmm/devices/{id}/netbox-sync` | find or create the NetBox record now; 409 when NetBox is not configured or the client has no tenant |
 | POST | `/rmm/devices/bulk` | `{device_ids[], action, params?, run?}` -> `{done, failed: [{device_id, error}], warnings?: [{device_id, warning}]}`. `action`: any action above, or `run` (with `run` = the body of `/run`), `approve`, `reject`, `isolate {reason}`, `release`, `maintenance {hours, reason}`, `end_maintenance`, `move_folder {folder_id}` (the folder must belong to each device's client; devices of other clients and unknown devices are reported in `failed`), `update_agent {version?}`. A role with any of `devices.manage`, `devices.run`, or `devices.isolate` reaches the endpoint; each action then needs the permission of its single-device route, checked before any device (403 otherwise): `devices.run` for `run` and every job action (`reboot`, `shutdown`, scans, `av_*`, `software_*`, `patch_install`, `process_kill`, ...); `devices.isolate` for `isolate` and `release`; `devices.manage` for `approve`, `reject`, `maintenance`, `end_maintenance`, `move_folder`, and `update_agent` |
 | crud | `/rmm/groups` | saved device searches: `name*, description, filters (object of the GET /rmm/devices query parameters), shared`. Use `?group_id=` on the device list |
+
+### Volumes not monitored
+
+A technician can take one volume of one device out of disk space monitoring, such as a USB backup disk that is always
+nearly full or an archive volume that is full by design. Every `disk_free` condition then skips that volume on that device;
+the device's other volumes are checked as before.
+
+- `volume` is the volume's `name` from the device's heartbeat `metrics.volumes`: its mount point without a trailing
+  separator (`C:`, `E:`, `D:\Mounts\Archive`, `/srv/backup`). Matching ignores case and a trailing `\` or `/`. A mount point
+  rather than a disk or volume ID, so a rotating set of backup disks on one drive letter needs one entry, and a volume
+  can be taken out while it is unplugged. When the volume is in the last heartbeat, the server stores the agent's spelling
+  of the name and its `label`.
+- `reason` is required (at most 300 characters). It is shown on the device page.
+- Taking a volume out resolves the device's open `disk_free` alerts about it, whatever the condition's `auto_reset`:
+  those whose `data.volume` names it, and older ones whose message starts `Volume <name> has`. Their tickets get a reply.
+  `resolved_alerts` says how many.
+- Each change is written to the audit log (`stop_monitoring` or `resume_monitoring`, entity `device`) and to the device's
+  activity (`device.volume_monitoring`).
+- The device list's disk meter in the UI counts only monitored volumes. The performance history (`/metrics`) is unchanged.
 
 ### Turning BitLocker on
 
@@ -288,7 +312,7 @@ Condition types and `params`:
 |---|---|---|
 | `cpu` | `threshold` (%), `duration_minutes` | CPU at or above threshold for the duration |
 | `memory` | `threshold` (%), `duration_minutes` | |
-| `disk_free` | `threshold_percent`, `threshold_gb` (optional), `volume` (optional, e.g. `C:`) | any matching volume at or below the free threshold |
+| `disk_free` | `threshold_percent`, `threshold_gb` (optional), `volume` (optional, e.g. `C:`) | any matching volume at or below the free threshold. Skips volumes not monitored on the device (see "Volumes not monitored"). The alert's `data.volume` names the volume |
 | `offline` | `duration_minutes` | device not connected for the duration (one per policy) |
 | `reboot_pending` | `duration_hours` | |
 | `uptime` | `threshold_days` | |
