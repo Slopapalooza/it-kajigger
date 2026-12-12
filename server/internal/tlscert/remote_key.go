@@ -127,7 +127,8 @@ func (s *Service) noteKeyFetch(r *http.Request, https, refused bool) {
 	}
 	prev := *slot
 	if prev != nil && f.At.Sub(prev.At) < 10*time.Minute {
-		f.Interval = f.At.Sub(prev.At)
+		// At least a nanosecond: the wall clock can give two fetches the same time, and 0 means no fetch before.
+		f.Interval = max(f.At.Sub(prev.At), time.Nanosecond)
 	}
 	*slot = f
 	since := f.At.Sub(*written)
