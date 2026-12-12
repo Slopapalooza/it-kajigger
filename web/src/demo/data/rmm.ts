@@ -6,7 +6,7 @@
 // trait in base.ts or the per-device rules below (search for the hostname). Random-looking values come from `hash()`,
 // so they are the same on every visit.
 
-import { clients, devices, users, type DemoDevice } from "./base";
+import { AGENT_PREVIOUS, AGENT_VERSION, clients, devices, users, type DemoDevice } from "./base";
 import { DemoError, day, daysAgo, find, get, hoursAgo, iso, list, minutesAgo, newId, notSaved, on, unavailable, type Ctx } from "../server";
 
 // ---------------------------------------------------------------- helpers
@@ -416,7 +416,7 @@ const catalog: Record<string, SoftwareDef> = {
   edge: sw("Microsoft Edge", "Microsoft Corporation", "143.0.3650.66", 612),
   webview: sw("Microsoft Edge WebView2 Runtime", "Microsoft Corporation", "143.0.3650.66", 598),
   vcredist: sw("Microsoft Visual C++ 2015-2022 Redistributable (x64) - 14.44.35211", "Microsoft Corporation", "14.44.35211.0", 21),
-  agent: sw("IT-Kajigger Agent", "IT-Kajigger", "0.1.30", 14),
+  agent: sw("IT-Kajigger Agent", "IT-Kajigger", AGENT_VERSION, 14),
   remote: sw("ITKJ Remote", "IT-Kajigger", "1.5.3-itkj.10", 31),
   m365: sw("Microsoft 365 Apps for business - en-us", "Microsoft Corporation", "16.0.19328.20190", 2870),
   teams: sw("Microsoft Teams", "Microsoft Corporation", "25306.804.4102.7193", 410, "appx", "MSTeams"),
@@ -1039,14 +1039,14 @@ function avInfo(d: DemoDevice) {
 }
 
 function agentUpdate(d: DemoDevice) {
-  const behind = d.agent_version !== "0.1.30";
+  const behind = d.agent_version !== AGENT_VERSION;
   return {
-    current_version: d.agent_version, newest_version: "0.1.30", target_version: behind ? "0.1.30" : null, source: behind ? "rollout" : null,
+    current_version: d.agent_version, newest_version: AGENT_VERSION, target_version: behind ? AGENT_VERSION : null, source: behind ? "rollout" : null,
     state: behind ? "pending" : "current", reason: behind ? "the device is offline; it updates when it reconnects" : null, requested: null,
     policy: { auto: true, pin_version: null, window: { enabled: true, days: [1, 2, 3, 4, 5], start: "01:00", end: "05:00" } },
     last_attempt: behind
-      ? { version: "0.1.30", from_version: "0.1.29", source: "rollout", status: "offered", reason: null, offers: 1, failures: 0, offered_at: daysAgo(1.1), started_at: null, finished_at: null, next_offer_at: null }
-      : { version: "0.1.30", from_version: "0.1.29", source: "rollout", status: "succeeded", reason: null, offers: 1, failures: 0, offered_at: daysAgo(9 - (d.id % 3) * 0.5), started_at: daysAgo(9 - (d.id % 3) * 0.5), finished_at: daysAgo(9 - (d.id % 3) * 0.5 - 0.002), next_offer_at: null },
+      ? { version: AGENT_VERSION, from_version: AGENT_PREVIOUS, source: "rollout", status: "offered", reason: null, offers: 1, failures: 0, offered_at: daysAgo(1.1), started_at: null, finished_at: null, next_offer_at: null }
+      : { version: AGENT_VERSION, from_version: AGENT_PREVIOUS, source: "rollout", status: "succeeded", reason: null, offers: 1, failures: 0, offered_at: daysAgo(9 - (d.id % 3) * 0.5), started_at: daysAgo(9 - (d.id % 3) * 0.5), finished_at: daysAgo(9 - (d.id % 3) * 0.5 - 0.002), next_offer_at: null },
   };
 }
 
@@ -1176,7 +1176,7 @@ for (const s of sessions) {
 }
 activity(hoursAgo(26), "device.offline", "warning", "BWL-WS-102 went offline", BWL_WS102);
 activity(hoursAgo(7), "backup.failed", "error", "Backup failed: Offsite copy of BWL-FS01 (Job finished with errors: 2 files could not be read because they were in use.)", null, { clientId: 3, data: { backup_monitor_id: 3 } });
-activity(daysAgo(1.2), "agent.update_offered", "info", "Agent update to 0.1.30 offered (rollout); the device is offline, so it updates when it reconnects", BWL_WS102);
+activity(daysAgo(1.2), "agent.update_offered", "info", `Agent update to ${AGENT_VERSION} offered (rollout); the device is offline, so it updates when it reconnects`, BWL_WS102);
 activity(daysAgo(1.6), "device.recovery_key_stored", "success", "BitLocker recovery key stored for C:", HVD_LT202);
 activity(hoursAgo(2.4), "fields.updated", "info", "Custom field Location changed", SRA_LT201, { user: MARCUS.name });
 activities.sort(byNewest("ts"));
@@ -1332,7 +1332,7 @@ export function register() {
       client_id: client.id, client_name: client.name, device_approval: client.device_approval,
       install_command: `& ([scriptblock]::Create((irm '${server}/agent/v1/install.ps1'))) -Deploy '${deployId}'`,
       manual_command: `.\\itkj-agent.exe install --server ${server} --deploy ${deployId}`,
-      download_url: "#", agent_published: true, plain_http: false,
+      download_url: "https://github.com/Slopapalooza/it-kajigger/releases/latest", agent_published: true, plain_http: false,
     };
   });
   get("/rmm/enrollment-tokens", () => ({ items: [], total: 0 }));
@@ -1587,9 +1587,19 @@ export function register() {
   });
   on("POST", "/rmm/recovery-keys/:id/reveal", () => { throw unavailable("Showing recovery keys"); });
 
+  // The Windows builds that come with the server, as GET /rmm/build-bundle lists them. Uploads are off, as on a
+  // production server.
+  get("/rmm/build-bundle", () => ({
+    uploads_allowed: false,
+    builds: [
+      ...["tray", "agent", "jit_broker", "jit_ui", "jit_credprov", "jit_elevprov"].map((component) => ({ component, version: AGENT_VERSION })),
+      ...["remote", "viewer"].map((component) => ({ component, version: "1.5.3-itkj.10" })),
+    ].map((b) => ({ ...b, os: "windows", arch: "x86_64" })),
+  }));
+
   // Agent updates (the device card and the Update now dialog)
   get("/rmm/agent-updates/overview", () => ({
-    releases: ["0.1.30", "0.1.29"].map((version, i) => ({
+    releases: [AGENT_VERSION, AGENT_PREVIOUS].map((version, i) => ({
       id: 30 - i, version, os: "windows", arch: "x86_64", sha256: hex(`build${version}`, 64), size: 9_830_000 - i * 41_000, active: true, created_at: daysAgo(12 + i * 21), has_tray: true,
       devices_on: devices.filter((d) => d.agent_version === version).length, offered: i ? 22 : 22, started: i ? 22 : 21, succeeded: i ? 22 : 21, failed: 0, rolled_back: 0,
       rollout: {
@@ -1597,7 +1607,7 @@ export function register() {
         auto_promote_hours: 48, halted_reason: null, started_at: daysAgo(11 + i * 21), promoted_at: daysAgo(9 + i * 21), created_by_name: ALEX.name,
       },
     })),
-    versions: ["0.1.30", "0.1.29"].map((version) => ({ version, os: "windows", devices: devices.filter((d) => d.agent_version === version).length, online: devices.filter((d) => d.agent_version === version && d.online).length })),
+    versions: [AGENT_VERSION, AGENT_PREVIOUS].map((version) => ({ version, os: "windows", devices: devices.filter((d) => d.agent_version === version).length, online: devices.filter((d) => d.agent_version === version && d.online).length })),
     attention: [], devices: devices.length, requested: 0,
   }));
 

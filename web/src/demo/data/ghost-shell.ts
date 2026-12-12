@@ -3,7 +3,7 @@
 // reaches for first, and works on the same pretend computer as the panels (ghost-host.ts). Anything else answers with
 // the shell's usual "not recognized" error and a pointer to `help`.
 
-import { devices } from "./base";
+import { devices, previousVersion } from "./base";
 import {
   controlService, deleteSpoolFiles, eventsOf, findService, jobControl, killProcess, lobOf, printerJobs, readPrinters, readProcesses, setStartup,
   spoolerOf, type Host,
@@ -583,7 +583,7 @@ function fsOf(t: Term): Map<string, { path: string; entries: Entry[] }> {
 const FILES: Record<string, (t: Term) => string> = {
   "c:\\windows\\system32\\drivers\\etc\\hosts": () => "# Copyright (c) 1993-2009 Microsoft Corp.\n#\n# This is a sample HOSTS file used by Microsoft TCP/IP for Windows.\n#\n# localhost name resolution is handled within DNS itself.\n#\t127.0.0.1       localhost\n#\t::1             localhost\n",
   "c:\\windows\\win.ini": () => "; for 16-bit app support\n[fonts]\n[extensions]\n[mci extensions]\n[files]\n[Mail]\nMAPI=1\n",
-  "c:\\windows\\temp\\itkj-update.log": (t) => `${new Date(Date.now() - 9 * 86400_000).toISOString()} updated ITKJ Endpoint Agent from 0.1.29 to ${t.h.d.agent_version}\n${new Date(Date.now() - 9 * 86400_000 + 41_000).toISOString()} service ITKJEndpointAgent is running\n`,
+  "c:\\windows\\temp\\itkj-update.log": (t) => `${new Date(Date.now() - 9 * 86400_000).toISOString()} updated ITKJ Endpoint Agent from ${previousVersion(t.h.d.agent_version)} to ${t.h.d.agent_version}\n${new Date(Date.now() - 9 * 86400_000 + 41_000).toISOString()} service ITKJEndpointAgent is running\n`,
 };
 
 function resolvePath(t: Term, p: string): string {

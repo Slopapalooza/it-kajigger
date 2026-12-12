@@ -6,6 +6,12 @@ import { daysAgo, hoursAgo, minutesAgo } from "../server";
 
 export const COMPANY = "Brightline IT";
 
+/** The newest agent, matching the latest release. The offline device is one version behind. */
+export const AGENT_VERSION = "0.1.31";
+/** The version before `v` (same major and minor, patch minus one). */
+export const previousVersion = (v: string) => v.replace(/(\d+)$/, (n) => String(Math.max(0, Number(n) - 1)));
+export const AGENT_PREVIOUS = previousVersion(AGENT_VERSION);
+
 export const users = [
   { id: 1, name: "Alex Morgan", email: "alex.morgan@brightline-it.example", role: "admin", role_id: 1, role_name: "Administrator", role_builtin: "admin" },
   { id: 2, name: "Priya Shah", email: "priya.shah@brightline-it.example", role: "technician", role_id: 2, role_name: "Technician", role_builtin: "technician" },
@@ -81,7 +87,7 @@ function makeDevice(clientId: number, code: string, p: Profile, index: number, i
     role: p.role, os_family: "windows", os_name: p.os, os_version: p.ver, os_build: p.build, arch: "x86_64", domain: `${code.toLowerCase()}.local`,
     manufacturer: p.maker, model: p.model, serial: p.virtual ? `${String(4127 + id * 131).padStart(4, "0")}-${String((id * 389) % 10000).padStart(4, "0")}-6052-8436-1180-7731-${String(10 + id).padStart(2, "0")}` : `${p.maker.slice(0, 2).toUpperCase()}${code}${(4100 + id * 13).toString(36).toUpperCase()}`,
     is_virtual: !!p.virtual, cpu_model: p.cpu, cpu_cores: p.cores, ram_bytes: p.ramGB * GB, last_user: user, public_ip: `${wanBase[code]}.${10 + clientId}`,
-    local_ips: [lan], agent_version: trait === "offline" ? "0.1.29" : "0.1.30", last_boot_at: trait === "reboot" ? daysAgo(19) : daysAgo(2 + (id % 5)),
+    local_ips: [lan], agent_version: trait === "offline" ? AGENT_PREVIOUS : AGENT_VERSION, last_boot_at: trait === "reboot" ? daysAgo(19) : daysAgo(2 + (id % 5)),
     last_seen_at: online ? minutesAgo(id % 3) : hoursAgo(26), online, approval: "approved" as const, folder_id: null as number | null,
     reboot_pending: trait === "reboot", health, maintenance_until: null, maintenance_reason: null, in_maintenance: false,
     isolation_desired: false, isolation_actual: false, isolation_reason: null,
