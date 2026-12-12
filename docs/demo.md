@@ -55,7 +55,7 @@ The fake API lives in `web/src/demo/`:
 | `server.ts` | The route table (`on`, `get`), list paging and filtering like the server's, error answers, and time helpers |
 | `install.ts` | Replaces `fetch` and registers every fixture module |
 | `data/base.ts` | The cast: technicians, clients, and the 22 devices, each with a `trait` (threat, low disk, ...) the other modules follow |
-| `data/core.ts` | Sign-in, users, clients, the dashboards (counted from the other modules' tables), search, and the HTTPS page |
+| `data/core.ts` | Sign-in, users, clients, the dashboards (counted from the other modules' tables), search, the HTTPS page, and the Server updates history |
 | `data/rmm.ts` | Devices and their tabs, alerts, patching, antivirus, jobs, and the activity feed |
 | `data/ghost.ts` | Ghost Shell: who may open a workspace, the workspaces, panel calls, and the record of changes |
 | `data/ghost-host.ts` | The pretend computer behind each device: services, processes, printers and queues, event logs |

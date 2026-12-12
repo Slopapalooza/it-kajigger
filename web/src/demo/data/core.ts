@@ -10,6 +10,64 @@ let signedIn = true;
 const OPEN_TICKET = (t: { status: string }) => !["resolved", "closed"].includes(t.status);
 const OPEN_ALERT = (a: { status: string }) => a.status !== "resolved";
 
+/** Server updates: past runs for History, with the steps and log the updater reports. One was rolled back. */
+function updateRun(id: string, from: string, to: string, started: string, by: string, failed = false) {
+  const at = (sec: number) => new Date(new Date(started).getTime() + sec * 1000).toISOString();
+  const image = `ghcr.io/slopapalooza/it-kajigger:${to}`;
+  const backup = `/opt/kajigger/backups/${started.slice(0, 10).replace(/-/g, "")}-${from}-to-${to}`;
+  const log: [number, string][] = [
+    [0, `Release ${to} verified (signed, image ${image})`],
+    [1, "Database 28.4 MiB, data folder 64.0 MiB; 41.7 GiB free where backups go, 1.1 GiB needed"],
+    [1, `Downloading ${image}`],
+    [4, `Downloading ghcr.io/slopapalooza/it-kajigger-updater:${to}`],
+    [5, "Ready to install; waiting for the server to turn maintenance mode on"],
+    [9, `Maintenance mode is on; installing ${to}`],
+    [9, "Dumping the database"],
+    [10, "Archiving the data folder"],
+    [11, `Starting ${image}`],
+    ...(failed
+      ? ([
+        [611, `Version ${to} did not report its database migrations within 10 minutes`],
+        [611, "Rolling back: restoring the database and the data folder"],
+        [619, `Starting ghcr.io/slopapalooza/it-kajigger:${from}`],
+        [625, `Version ${from} is back; health check passed`],
+        [626, "rolled_back"],
+      ] as [number, string][])
+      : ([
+        [14, `Version ${to} started; database migrations done`],
+        [14, "Health check passed; watching it for 30s"],
+        [44, "succeeded"],
+      ] as [number, string][])),
+  ];
+  const step = (name: string, a: number, b: number, state = "done", message?: string) => ({ step: name, state, started_at: at(a), finished_at: at(b), message });
+  const end = failed ? 626 : 44;
+  return {
+    id, from_version: from, to_version: to, state: failed ? "rolled_back" : "succeeded",
+    notes_url: `https://github.com/Slopapalooza/it-kajigger/releases/tag/v${to}`, requested_by_name: by,
+    started_at: started, install_at: at(9), finished_at: at(end), backup_dir: backup,
+    error: failed ? `Version ${to} did not finish starting within 10 minutes. The backup was restored and ${from} is running again.` : "",
+    status: {
+      state: failed ? "rolled_back" : "succeeded", backup_dir: backup, backup_size: 66_060_288,
+      steps: [
+        step("verify", 0, 0, "done", `Signed release ${to}`), step("space", 1, 1), step("download", 1, 5),
+        step("backup", 9, 11, "done", backup), step("install", 11, 12),
+        ...(failed
+          ? [step("health", 12, 611, "failed", "No migrations reported within 10 minutes"), step("rollback", 611, 625)]
+          : [step("health", 12, 44), step("cleanup", 44, 44)]),
+      ],
+      log: log.map(([s, text]) => ({ at: at(s), text })),
+    },
+    agent_import: null,
+  };
+}
+
+const updateRuns = [
+  updateRun("5b0d3c8e-6a52-4f0e-9d0e-3f1c2a7b9e41", "0.1.2", "0.1.3", daysAgo(2), users[0]!.name),
+  updateRun("0f6e2a91-3c4d-4b7a-8e15-9a2d6c0b7f33", "0.1.1", "0.1.2", new Date(new Date(daysAgo(9)).getTime() + 3600_000).toISOString(), users[0]!.name),
+  updateRun("a3c71e5f-2b08-4d96-b4c3-7e5f1a9d2c60", "0.1.1", "0.1.2", daysAgo(9), users[1]!.name, true),
+  updateRun("d94b6f20-8e17-4a3c-9f5b-2c6e0d1a8b74", "0.1.0", "0.1.1", daysAgo(16), users[0]!.name),
+];
+
 function forClients(ids: number[] | null) {
   const inScope = (r: { client_id?: number | null }) => !ids || (r.client_id != null && ids.includes(r.client_id));
   const dev = devices.filter(inScope);
@@ -170,6 +228,15 @@ export function register() {
     available: false, can_update: false, blocked_reason: "Updates are not available in the demo.",
     updater: { ok: false, problem: "The demo has no updater." }, run: null, maintenance: null,
   }));
+  get("/system/update/runs", () => {
+    const items = updateRuns.map(({ status: _s, agent_import: _a, ...r }) => r);
+    return { items, total: items.length };
+  });
+  get("/system/update/runs/:id", (c) => {
+    const run = updateRuns.find((r) => r.id === c.params.id);
+    if (!run) throw new DemoError(404, "update run not found", "not_found");
+    return run;
+  });
 
   get("/users", (c) => list(users, c, { search: ["name", "email"], defaultSort: "name" }));
   get("/users/:id", (c) => find(users, c.params.id!, "user"));

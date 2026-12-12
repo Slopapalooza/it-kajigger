@@ -1,10 +1,11 @@
 // Administration > Server updates: the running version, new releases, one-click update with live progress,
-// maintenance mode, the updater and its backups, and the update history (docs/self-update.md). Administrators only.
+// maintenance mode, the updater and its backups, and the update history, where each update opens with its steps and
+// log (docs/self-update.md). Administrators only.
 import { useQuery } from "@tanstack/react-query";
 import { CheckCircle2, Circle, CloudDownload, ExternalLink, History, Loader2, RefreshCw, Wrench, XCircle } from "lucide-react";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Markdown } from "@/components/markdown";
-import { Badge, Button, Card, cx, DL, EmptyState, ErrorNote, Field, Input, Loading, PageHeader, Select, Switch, useFeedback, type Tone } from "@/components/ui";
+import { Badge, Button, Card, cx, DL, Drawer, EmptyState, ErrorNote, Field, Input, Loading, PageHeader, Select, Switch, useFeedback, type Tone } from "@/components/ui";
 import { api, errorMessage, type List } from "@/lib/api";
 import { fmtBytes, fmtDateTime, httpUrl, timeAgo } from "@/lib/format";
 import { useInvalidate } from "@/lib/scope";
@@ -92,12 +93,18 @@ function UpdatesPage() {
   useEffect(() => {
     invalidate("auth-status");
   }, [maintOn, runState]); // eslint-disable-line react-hooks/exhaustive-deps
+  // An update's progress shows only while it runs. One this page watched stays until the page is left, so its result
+  // is seen; past updates open from History.
+  const run = data?.run ?? null;
+  const active = !!run && !TERMINAL.has(run.state);
+  const [watched, setWatched] = useState<string | null>(null);
+  useEffect(() => {
+    if (run && active) setWatched(run.id);
+  }, [run?.id, active]); // eslint-disable-line react-hooks/exhaustive-deps
 
   if (isLoading) return <Loading />;
   if (!data) return <ErrorNote error={error} />;
 
-  const run = data.run;
-  const active = !!run && !TERMINAL.has(run.state);
   const checkNow = async () => {
     setBusy("check");
     setActionError(null);
@@ -156,7 +163,7 @@ function UpdatesPage() {
       )}
       <ErrorNote error={actionError} />
 
-      {run && (active || Date.now() - new Date(run.finished_at ?? run.started_at).getTime() < 7 * 24 * 3600_000) && (
+      {run && (active || run.id === watched) && (
         <RunCard run={run} onChanged={() => { void refetch(); invalidate("auth-status"); }} />
       )}
 
@@ -223,15 +230,8 @@ function stepIcon(s?: Step) {
 function RunCard({ run, onChanged }: { run: UpdateRun; onChanged: () => void }) {
   const { confirm, toast } = useFeedback();
   const [canceling, setCanceling] = useState(false);
-  const st = run.status;
   const active = !TERMINAL.has(run.state);
   const [label, tone] = STATE[run.state] ?? [run.state, "gray"];
-  const byStep = new Map((st?.steps ?? []).map((s) => [s.step, s]));
-  const shown = STEPS.filter(([k]) => (k === "rollback" ? byStep.has(k) : true));
-  const logRef = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    logRef.current?.scrollTo({ top: logRef.current.scrollHeight });
-  }, [st?.log?.length]);
   const cancel = async () => {
     if (!(await confirm({ title: "Cancel this update?", message: "Nothing has been changed yet.", confirmLabel: "Cancel update", danger: true }))) return;
     setCanceling(true);
@@ -250,40 +250,76 @@ function RunCard({ run, onChanged }: { run: UpdateRun; onChanged: () => void }) 
       title={<span className="flex items-center gap-2">Update {run.from_version} → {run.to_version} <Badge tone={tone} dot>{label}</Badge></span>}
       actions={active && !run.install_at ? <Button size="sm" loading={canceling} onClick={() => void cancel()}>Cancel</Button> : undefined}
     >
-      <div className="grid gap-4 md:grid-cols-[260px_minmax(0,1fr)]">
-        <ol className="space-y-2">
-          {shown.map(([k, text]) => {
-            const s = byStep.get(k);
-            return (
-              <li key={k} className="flex items-start gap-2 text-sm">
-                <span className="mt-0.5">{stepIcon(s)}</span>
-                <span className="min-w-0">
-                  <span className={cx(s ? "text-ink-900" : "text-ink-400")}>{text}</span>
-                  {s?.message && <span className="block truncate text-[12px] text-ink-500" title={s.message}>{s.message}</span>}
-                </span>
-              </li>
-            );
-          })}
-        </ol>
-        <div className="min-w-0 space-y-2">
-          {run.state === "requested" && <p className="text-sm text-ink-600">Waiting for the updater to pick up the request…</p>}
-          {(run.state === "installing" || run.state === "verifying" || run.state === "rolling_back") && (
-            <p className="rounded-md bg-amber-50 px-3 py-2 text-[13px] text-amber-900">Maintenance mode is on. The server restarts during this step; this page keeps checking and catches up when it is back.</p>
-          )}
-          {run.error && <p className={cx("rounded-md px-3 py-2 text-[13px]", run.state === "canceled" ? "bg-ink-50 text-ink-700" : "bg-red-50 text-red-800")}>{run.error}</p>}
-          {run.backup_dir && <p className="text-[13px] text-ink-600">Backup on the Docker host: <code className="rounded bg-ink-100 px-1">{run.backup_dir}</code>{st?.backup_size ? ` (${fmtBytes(st.backup_size)})` : ""}</p>}
-          {run.agent_import && run.agent_import.length > 0 && (
-            <p className="text-[13px] text-ink-600">Agent builds: {run.agent_import.map((a) => `${a.component} ${a.version} ${a.error ? `failed (${a.error})` : a.skipped ? "already here" : "imported, not rolled out"}`).join("; ")}</p>
-          )}
-          <div ref={logRef} className="max-h-64 overflow-y-auto rounded-md bg-ink-900 p-2.5 font-mono text-[12px] leading-relaxed text-ink-100">
-            {(st?.log ?? []).length === 0 ? <span className="text-ink-400">No output yet.</span> : st!.log.map((l, i) => (
-              <div key={i}><span className="text-ink-400">{new Date(l.at).toLocaleTimeString()}</span> {l.text}</div>
-            ))}
-          </div>
-          <p className="text-[12px] text-ink-500">Started by {run.requested_by_name || "an administrator"} {timeAgo(run.started_at)}{run.finished_at && <> · finished {fmtDateTime(run.finished_at)}</>}</p>
-        </div>
-      </div>
+      <RunDetails run={run} />
     </Card>
+  );
+}
+
+/** An update's steps, notes and log: on the page while it runs, and from History afterwards (stacked, in a panel). */
+function RunDetails({ run, stacked = false }: { run: UpdateRun; stacked?: boolean }) {
+  const st = run.status;
+  const byStep = new Map((st?.steps ?? []).map((s) => [s.step, s]));
+  const shown = STEPS.filter(([k]) => (k === "rollback" ? byStep.has(k) : true));
+  const logRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    logRef.current?.scrollTo({ top: logRef.current.scrollHeight });
+  }, [st?.log?.length]);
+  return (
+    <div className={stacked ? "space-y-4" : "grid gap-4 md:grid-cols-[260px_minmax(0,1fr)]"}>
+      <ol className={stacked ? "grid gap-2 sm:grid-cols-2" : "space-y-2"}>
+        {shown.map(([k, text]) => {
+          const s = byStep.get(k);
+          return (
+            <li key={k} className="flex items-start gap-2 text-sm">
+              <span className="mt-0.5">{stepIcon(s)}</span>
+              <span className="min-w-0">
+                <span className={cx(s ? "text-ink-900" : "text-ink-400")}>{text}</span>
+                {s?.message && <span className="block truncate text-[12px] text-ink-500" title={s.message}>{s.message}</span>}
+              </span>
+            </li>
+          );
+        })}
+      </ol>
+      <div className="min-w-0 space-y-2">
+        {run.state === "requested" && <p className="text-sm text-ink-600">Waiting for the updater to pick up the request…</p>}
+        {(run.state === "installing" || run.state === "verifying" || run.state === "rolling_back") && (
+          <p className="rounded-md bg-amber-50 px-3 py-2 text-[13px] text-amber-900">Maintenance mode is on. The server restarts during this step; this page keeps checking and catches up when it is back.</p>
+        )}
+        {run.error && <p className={cx("rounded-md px-3 py-2 text-[13px]", run.state === "canceled" ? "bg-ink-50 text-ink-700" : "bg-red-50 text-red-800")}>{run.error}</p>}
+        {run.backup_dir && <p className="text-[13px] text-ink-600">Backup on the Docker host: <code className="rounded bg-ink-100 px-1">{run.backup_dir}</code>{st?.backup_size ? ` (${fmtBytes(st.backup_size)})` : ""}</p>}
+        {run.agent_import && run.agent_import.length > 0 && (
+          <p className="text-[13px] text-ink-600">Agent builds: {run.agent_import.map((a) => `${a.component} ${a.version} ${a.error ? `failed (${a.error})` : a.skipped ? "already here" : "imported, not rolled out"}`).join("; ")}</p>
+        )}
+        <div ref={logRef} className={cx("overflow-y-auto rounded-md bg-ink-900 p-2.5 font-mono text-[12px] leading-relaxed [overflow-wrap:anywhere] text-ink-100", stacked ? "max-h-[50vh]" : "max-h-64")}>
+          {(st?.log ?? []).length === 0 ? <span className="text-ink-400">No output yet.</span> : st!.log.map((l, i) => (
+            <div key={i}><span className="text-ink-400">{new Date(l.at).toLocaleTimeString()}</span> {l.text}</div>
+          ))}
+        </div>
+        <p className="text-[12px] text-ink-500">Started by {run.requested_by_name || "an administrator"} {timeAgo(run.started_at)}{run.finished_at && <> · finished {fmtDateTime(run.finished_at)}</>}</p>
+      </div>
+    </div>
+  );
+}
+
+/** One update from History, with the steps and log the page showed while it ran. */
+function RunDrawer({ id, onClose }: { id: string | null; onClose: () => void }) {
+  const { data: run, error, isLoading } = useQuery({
+    queryKey: ["system-update-run", id],
+    queryFn: () => api.get<UpdateRun>(`/system/update/runs/${id}`),
+    enabled: !!id,
+    refetchInterval: (q) => (q.state.data && !TERMINAL.has(q.state.data.state) ? 2000 : false),
+  });
+  const [label, tone] = run ? STATE[run.state] ?? [run.state, "gray"] : ["", "gray" as Tone];
+  return (
+    <Drawer
+      open={!!id}
+      onClose={onClose}
+      width="max-w-3xl"
+      title={run ? `Update ${run.from_version} → ${run.to_version}` : "Update"}
+      subtitle={run && <span className="flex items-center gap-2"><Badge tone={tone} dot>{label}</Badge>{fmtDateTime(run.started_at)}</span>}
+    >
+      {isLoading ? <Loading /> : run ? <RunDetails run={run} stacked /> : <ErrorNote error={error} />}
+    </Drawer>
   );
 }
 
@@ -441,6 +477,7 @@ function SettingsCard({ data, onSaved }: { data: UpdateStatus; onSaved: () => vo
 function HistoryCard() {
   const { data } = useQuery({ queryKey: ["system-update-runs"], queryFn: () => api.get<List<UpdateRun>>("/system/update/runs"), refetchInterval: 30_000 });
   const items = data?.items ?? [];
+  const [opened, setOpened] = useState<string | null>(null);
   return (
     <Card title={<span className="flex items-center gap-2"><History className="size-4 text-ink-500" />History</span>} pad={items.length === 0}>
       {items.length === 0 ? <EmptyState title="No updates yet" /> : (
@@ -452,9 +489,13 @@ function HistoryCard() {
             {items.map((r) => {
               const [label, tone] = STATE[r.state] ?? [r.state, "gray"];
               return (
-                <tr key={r.id} className="border-b border-ink-50 align-top last:border-0">
+                <tr key={r.id} onClick={() => setOpened(r.id)} className="cursor-pointer border-b border-ink-50 align-top last:border-0 hover:bg-ink-50">
                   <td className="px-4 py-2 whitespace-nowrap text-ink-700">{fmtDateTime(r.started_at)}</td>
-                  <td className="px-2 py-2 whitespace-nowrap">{r.from_version} → {r.to_version}</td>
+                  <td className="px-2 py-2 whitespace-nowrap">
+                    <button type="button" className="font-medium text-brand-700 hover:underline" onClick={(e) => { e.stopPropagation(); setOpened(r.id); }}>
+                      {r.from_version} → {r.to_version}
+                    </button>
+                  </td>
                   <td className="px-2 py-2"><Badge tone={tone}>{label}</Badge>{r.error && <span className="mt-0.5 block text-[12px] text-ink-500">{r.error}</span>}</td>
                   <td className="px-4 py-2 text-ink-700">{r.requested_by_name}</td>
                 </tr>
@@ -463,6 +504,7 @@ function HistoryCard() {
           </tbody>
         </table>
       )}
+      <RunDrawer id={opened} onClose={() => setOpened(null)} />
     </Card>
   );
 }

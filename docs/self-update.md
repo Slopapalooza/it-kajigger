@@ -19,7 +19,7 @@ uploads are off by default.
 | Maintenance mode | `server/internal/app/maintenance.go`, `update/guard.go` | Refuses changes, pauses background work, holds agents off. |
 | Updater | `server/internal/updater` (`kajigger updater`) | The only part with Docker access. Verifies, downloads, backs up, replaces the server, checks it, rolls back. |
 | Shared format | `server/internal/release` | The manifest, its signature check, and the files server and updater exchange. |
-| UI | Administration > Server updates; banners in `web/src/layout/SystemBanners.tsx` | Status, release notes, Update now with live progress, maintenance mode, backups, settings, history. |
+| UI | Administration > Server updates; banners in `web/src/layout/SystemBanners.tsx` | Status, release notes, Update now with live progress (shown while an update runs), maintenance mode, backups, settings, and the history, where each update opens with its steps and log. |
 
 Nothing downloaded is trusted without the signature: the server only reads release metadata and the agent builds
 the signed manifest lists by hash, and the updater only runs images the signed manifest pins by digest.
