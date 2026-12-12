@@ -160,7 +160,8 @@ now spells out all of them, and the module and agent turn the same ones off on t
 - **0008: session reference required, longer tokens.** A token with an empty `sid` is refused as malformed; tokens
   may be up to 2048 characters.
 - **0009: token key fetch.** No redirects, so `ITKJ_SERVER_URL` must answer `GET <url>/remote/v1/token-key` with 200
-  itself (an http-to-https redirect fails; give the https URL). The body is read up to 4 KiB.
+  itself (an http-to-https redirect fails; since 0028 the server's answer names its https address instead, and hbbs
+  moves there itself). The body is read up to 4 KiB.
 - **0010: connection limits.** hbbs: at most `ITKJ_MAX_CONNS_PER_IP` open connections per address on 21115, 21116,
   and 21118 together; hbbr: at most `ITKJ_MAX_RELAY_WAITING_PER_IP` connections per address that are not paired yet.
   An IPv6 /64 counts as one address. Behind a reverse proxy the proxy's address is what counts.
@@ -224,6 +225,33 @@ now spells out all of them, and the module and agent turn the same ones off on t
   sessions. A normal session (connecting, file transfer, a retry) stays well under its share. Two tokens sending
   together can still use up the device's allowance. No new setting; the viewer's text is the same.
 
+### 0028: following the IT-Kajigger server to https (2026-12-12)
+
+When the IT-Kajigger server's address is https, hbbs moves its key fetch from a plain `http://` `ITKJ_SERVER_URL` to
+that address on its own. Switching the server to https no longer needs a change here. Before, hbbs kept fetching over
+plain http, and once the server's HTTPS only refused that, an hbbs that restarted had no key and refused every
+connection request.
+
+- The server names its https address (`server_url`) in the key it answers over plain http, and in its HTTPS only
+  refusal (`403`, `{"code":"https_only"}`), so an hbbs that starts after HTTPS only was turned on moves as well.
+- hbbs tries the address as DNS here resolves it, then through the host the plain http URL reached: that host's
+  address on the https port, then on each port the server named (`https_ports`: the one Docker publishes on the
+  server's host, and the server's own https listener inside its container). Inside a container the server's name can
+  resolve to the container itself (Linux hosts often map their own name to 127.0.1.1, and the container's lookups
+  can see that). TLS checks the certificate for the server's name on every route, against the image's trusted roots.
+- A route counts only when it answers with the key hbbs already holds, or, while it holds none, with a key over that
+  TLS. The log says where it went: `ITKJ token key source moved from <old> to <new>`.
+- A failed move is logged with each route's error and tried again after an hour (after a minute while hbbs has no
+  key). Until then hbbs keeps the key it has and keeps fetching over plain http.
+- The move is not saved. After a restart hbbs starts from `ITKJ_SERVER_URL` again, and the server's first answer moves
+  it again.
+- hbbs names itself in these requests (`User-Agent: itkj-hbbs/<version>`). The server's HTTPS page shows whether hbbs
+  fetches over https, moves at its next fetch, or cannot move, and asks before HTTPS only would cut off one that
+  cannot.
+
+An `https://` `ITKJ_SERVER_URL` is never moved. Over plain http, the address hbbs moves to is as trustworthy as the key
+itself: both come from whoever answers that URL.
+
 ### The containers
 
 The base images are pinned by digest in the `Dockerfile`. Both services run with a read-only root file system, no
@@ -266,7 +294,7 @@ Compose reads them from `.env` (copy `.env.example`).
 |---|---|---|
 | `ITKJ_PUBLIC_HOST` | Compose | The name or IP address viewers and devices use to reach this host. Required. |
 | `ITKJ_RELAY_ADDRESS` | Compose | `host[:port]` of the relay that hbbs hands out (`hbbs -r`). Default `<ITKJ_PUBLIC_HOST>:21117`. Viewers and devices learn the relay only from hbbs's answers. |
-| `ITKJ_SERVER_URL` | hbbs | The IT-Kajigger server's URL. The token key is fetched from `<url>/remote/v1/token-key` (JSON `{"public_key":"<base64>","algorithm":"ed25519"}`): once at startup, every 15 seconds until a key has been obtained, then every 5 minutes. A failed refresh keeps the last good key. While no key has ever been obtained, every request is refused. |
+| `ITKJ_SERVER_URL` | hbbs | The IT-Kajigger server's URL. The token key is fetched from `<url>/remote/v1/token-key` (JSON `{"public_key":"<base64>","algorithm":"ed25519"}`): once at startup, every 15 seconds until a key has been obtained, then every 5 minutes. A failed refresh keeps the last good key. While no key has ever been obtained, every request is refused. A plain `http://` URL moves to the server's https address on its own once the server has one (patch 0028). |
 | `ITKJ_TOKEN_PUBLIC_KEY` | hbbs | The token key itself: base64 of the 32-byte Ed25519 public key (standard or URL-safe, padding optional). Takes precedence; `ITKJ_SERVER_URL` is then not used. |
 | `ITKJ_ALLOW_NO_TOKEN` | hbbs | `1` starts hbbs with no token check when neither variable above is set, and logs a loud warning. Development only. Ignored when a key source is set. |
 | `ITKJ_TOKEN_FAIL_LIMIT` | hbbs | Failed token checks per source address per minute before the lockout. Default 10; 0 turns the lockout off. |
@@ -285,8 +313,8 @@ With neither `ITKJ_SERVER_URL` nor `ITKJ_TOKEN_PUBLIC_KEY` set, hbbs refuses to 
 to allowing requests.
 
 Use an `https://` URL for `ITKJ_SERVER_URL`, or an address that stays on the host or a private network (for a server
-published on the same host: `http://host.docker.internal:8080`). Whoever can answer that URL decides which tokens are
-valid. When the IT-Kajigger token key changes, hbbs picks the new one up within 5 minutes; restart hbbs to apply it at
+published on the same host: `http://host.docker.internal:8080`). A plain http address moves to https by itself once
+the server is switched to https (patch 0028). Whoever can answer that URL decides which tokens are valid. When the IT-Kajigger token key changes, hbbs picks the new one up within 5 minutes; restart hbbs to apply it at
 once.
 
 Upstream's own options still work as environment variables or flags (`ALWAYS_USE_RELAY=Y`, `MAX_MESSAGE_KB`,

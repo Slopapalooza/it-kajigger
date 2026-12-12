@@ -1,0 +1,565 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 12:14:10 -0500
+Subject: [PATCH 28/28] Follow the IT-Kajigger server to its https address
+
+Once an IT-Kajigger server's address is https and HTTPS only is on, it
+refuses the token key over plain http. hbbs kept fetching from a plain
+http ITKJ_SERVER_URL (the documented setup for a server on the same
+host), so an hbbs that restarted had no key and refused every
+connection request.
+
+The server now names its https address (server_url, https_ports) when
+it answers the key over plain http, and in its HTTPS only refusal.
+hbbs moves there: it tries the name as DNS resolves it, then the host
+the plain http URL reached, on the address's port and on each port the
+server named, with TLS checking the certificate for the name. A route
+counts only when it answers with the key hbbs holds, or with any key
+over that TLS while it holds none. A failed move is logged and tried
+again after an hour (after a minute without a key). The move is not
+saved: after a restart the server's first answer moves hbbs again.
+
+hbbs names itself (User-Agent itkj-hbbs/<version>), so the server's
+HTTPS page can tell an hbbs that moves from one that cannot.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/itkj.rs | 456 ++++++++++++++++++++++++++++++++++++++++++++++++----
+ 1 file changed, 429 insertions(+), 27 deletions(-)
+
+diff --git a/src/itkj.rs b/src/itkj.rs
+index de0d8e7..acb41fe 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -401,6 +401,93 @@ pub fn parse_key_response(body: &[u8]) -> ResultType<sign::PublicKey> {
+     parse_public_key(&res.public_key).context("public_key")
+ }
+ 
++/// The https address an answer over plain http names (`server_url`), and the ports the server's https
++/// listener may also be reached on from here (`https_ports`: the port Docker publishes on the
++/// server's host, then the listener's own port in its container). IT-Kajigger servers add these
++/// while their address is https, to the key and to the `403` refusal of HTTPS only.
++#[derive(Clone, Debug, Default, PartialEq)]
++pub struct MoveHint {
++    pub server_url: String,
++    pub https_ports: Vec<u16>,
++}
++
++impl MoveHint {
++    fn from_json(v: &serde_json::Value) -> Option<Self> {
++        let server_url = v.get("server_url")?.as_str()?.trim().to_owned();
++        if server_url.is_empty() {
++            return None;
++        }
++        let https_ports = v
++            .get("https_ports")
++            .and_then(|p| p.as_array())
++            .map(|ports| {
++                ports
++                    .iter()
++                    .filter_map(|p| p.as_u64())
++                    .filter_map(|p| u16::try_from(p).ok())
++                    .filter(|p| *p != 0)
++                    .take(4)
++                    .collect()
++            })
++            .unwrap_or_default();
++        Some(Self { server_url, https_ports })
++    }
++}
++
++/// What the IT-Kajigger server answered.
++#[derive(Debug, PartialEq)]
++pub enum KeyAnswer {
++    Key { key: sign::PublicKey, hint: Option<MoveHint> },
++    /// `403` with `{"code":"https_only"}`: the server takes only https.
++    HttpsOnly { hint: Option<MoveHint> },
++}
++
++/// A `200` answer: the key, and the https address when the server names one.
++pub fn parse_key_answer(body: &[u8]) -> ResultType<KeyAnswer> {
++    let key = parse_key_response(body)?;
++    let hint = serde_json::from_slice::<serde_json::Value>(body)
++        .ok()
++        .and_then(|v| MoveHint::from_json(&v));
++    Ok(KeyAnswer::Key { key, hint })
++}
++
++/// A `403` answer: the refusal of HTTPS only, or `None` for any other refusal.
++fn parse_refusal(body: &[u8]) -> Option<KeyAnswer> {
++    let v: serde_json::Value = serde_json::from_slice(body).ok()?;
++    if v.get("code")?.as_str()? != "https_only" {
++        return None;
++    }
++    Some(KeyAnswer::HttpsOnly { hint: MoveHint::from_json(&v) })
++}
++
++/// Where the token key is fetched from. A move to https may find the server through the host
++/// hbbs already reached it on (`connect_to`): the connection goes there, and TLS still checks the
++/// certificate for the URL's name.
++#[derive(Clone, Debug, PartialEq)]
++pub struct KeySource {
++    pub url: String,
++    pub connect_to: Option<SocketAddr>,
++}
++
++impl KeySource {
++    fn plain(url: String) -> Self {
++        Self { url, connect_to: None }
++    }
++
++    fn is_http(&self) -> bool {
++        self.url.starts_with("http://")
++    }
++}
++
++impl std::fmt::Display for KeySource {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        match self.connect_to {
++            Some(addr) => write!(f, "{} (connecting to {addr})", self.url),
++            None => f.write_str(&self.url),
++        }
++    }
++}
++
+ fn token_key_url(server_url: &str, allow_http: bool) -> ResultType<String> {
+     let base = server_url.trim().trim_end_matches('/');
+     if base.starts_with("http://") {
+@@ -436,18 +523,37 @@ fn is_local_host(host: &str) -> bool {
+     }
+ }
+ 
++/// How hbbs names itself to the IT-Kajigger server. The server takes this name to mean that hbbs
++/// moves to https on its own (its HTTPS page warns about one that cannot).
++const USER_AGENT: &str = concat!("itkj-hbbs/", env!("CARGO_PKG_VERSION"));
++/// How long a move attempt waits for a connection on each route.
++const MOVE_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
++/// After a failed move, how long hbbs waits before trying the same address again: an hour while it
++/// holds a key (the plain http fetch still works), a minute while it has none (every request is
++/// refused meanwhile).
++const MOVE_RETRY_WITH_KEY: Duration = Duration::from_secs(3600);
++const MOVE_RETRY_WITHOUT_KEY: Duration = Duration::from_secs(60);
++
+ /// One `GET` of the token key. Redirects are not followed: the URL is the one the operator
+-/// chose and `token_key_url` checked, and a redirect could lead from https to plain http or to
+-/// another host. The body is read up to `KEY_RESPONSE_MAX` bytes and no further.
++/// chose and `token_key_url` checked (or one a move checked), and a redirect could lead from
++/// https to plain http or to another host. The body is read up to `KEY_RESPONSE_MAX` bytes and
++/// no further.
+ #[tokio::main(flavor = "current_thread")]
+-async fn fetch_key(url: &str) -> ResultType<sign::PublicKey> {
+-    let client = reqwest::Client::builder()
++async fn fetch_key(source: &KeySource) -> ResultType<KeyAnswer> {
++    let mut builder = reqwest::Client::builder()
+         .timeout(KEY_FETCH_TIMEOUT)
+         .redirect(reqwest::redirect::Policy::none())
+-        .build()?;
+-    let mut res = client.get(url).send().await?;
+-    if !res.status().is_success() {
+-        bail!("HTTP status {}", res.status());
++        .user_agent(USER_AGENT);
++    if let Some(addr) = source.connect_to {
++        let url = reqwest::Url::parse(&source.url)?;
++        let host = url.host_str().context("the URL has no host")?;
++        builder = builder.resolve(host, addr).connect_timeout(MOVE_CONNECT_TIMEOUT);
++    }
++    let client = builder.build()?;
++    let mut res = client.get(&source.url).send().await?;
++    let status = res.status();
++    if !status.is_success() && status != reqwest::StatusCode::FORBIDDEN {
++        bail!("HTTP status {}", status);
+     }
+     if res.content_length().unwrap_or(0) > KEY_RESPONSE_MAX as u64 {
+         bail!("response is larger than {KEY_RESPONSE_MAX} bytes");
+@@ -459,7 +565,96 @@ async fn fetch_key(url: &str) -> ResultType<sign::PublicKey> {
+         }
+         body.extend_from_slice(&chunk);
+     }
+-    parse_key_response(&body)
++    if status == reqwest::StatusCode::FORBIDDEN {
++        return parse_refusal(&body).ok_or_else(|| anyhow!("HTTP status {}", status));
++    }
++    parse_key_answer(&body)
++}
++
++/// The https address a hint names, checked: `https://`, a host, and nothing after the port.
++fn move_target(hint: &MoveHint) -> ResultType<reqwest::Url> {
++    let url = reqwest::Url::parse(&hint.server_url).context("not a URL")?;
++    if url.scheme() != "https" {
++        bail!("not an https address");
++    }
++    if url.host_str().unwrap_or("").is_empty()
++        || !matches!(url.path(), "" | "/")
++        || url.query().is_some()
++        || url.fragment().is_some()
++        || !url.username().is_empty()
++        || url.password().is_some()
++    {
++        bail!("not a server address (scheme, host and port only)");
++    }
++    Ok(url)
++}
++
++/// The ways to reach the https address, in the order a move tries them: the name as DNS on this
++/// host resolves it, then through the host the plain http URL reaches the server on (inside a
++/// container the server's name may resolve to the container itself), on the address's port and
++/// then on each port the server named.
++fn move_routes(current: &KeySource, target: &reqwest::Url, ports: &[u16]) -> Vec<KeySource> {
++    let host = target.host_str().unwrap_or_default();
++    let port = target.port_or_known_default().unwrap_or(443);
++    let mut routes = vec![KeySource::plain(format!(
++        "https://{host}{}{TOKEN_KEY_PATH}",
++        target.port().map(|p| format!(":{p}")).unwrap_or_default()
++    ))];
++    if host.parse::<IpAddr>().is_ok() || host.starts_with('[') {
++        return routes;
++    }
++    let http_host = reqwest::Url::parse(&current.url)
++        .ok()
++        .and_then(|u| u.host_str().map(|h| h.trim_start_matches('[').trim_end_matches(']').to_owned()));
++    let via = current.connect_to.map(|a| a.ip()).or_else(|| {
++        use std::net::ToSocketAddrs;
++        let http_host = http_host?;
++        let mut addrs: Vec<IpAddr> = (http_host.as_str(), 0).to_socket_addrs().ok()?.map(|a| a.ip()).collect();
++        addrs.sort_by_key(|ip| !ip.is_ipv4());
++        addrs.into_iter().next()
++    });
++    let Some(ip) = via else {
++        return routes;
++    };
++    let mut seen = Vec::new();
++    for p in std::iter::once(port).chain(ports.iter().copied()) {
++        if seen.contains(&p) {
++            continue;
++        }
++        seen.push(p);
++        let shown = if p == 443 { String::new() } else { format!(":{p}") };
++        routes.push(KeySource {
++            url: format!("https://{host}{shown}{TOKEN_KEY_PATH}"),
++            connect_to: Some(SocketAddr::new(ip, p)),
++        });
++    }
++    routes
++}
++
++/// Tries the routes to the https address a hint names, in order. A route counts when it answers
++/// with the key hbbs holds, or with a key at all while it holds none; anyone can name an address,
++/// but only the IT-Kajigger server answers there with its key, over TLS this host trusts. Returns
++/// the route and its key, or why each route failed.
++fn try_move(
++    current: &KeySource,
++    hint: &MoveHint,
++    held: Option<sign::PublicKey>,
++    fetch: impl Fn(&KeySource) -> ResultType<KeyAnswer>,
++) -> Result<(KeySource, sign::PublicKey), String> {
++    let target = move_target(hint).map_err(|e| format!("{}: {e:#}", printable_url(&hint.server_url)))?;
++    let mut failures = Vec::new();
++    for route in move_routes(current, &target, &hint.https_ports) {
++        match fetch(&route) {
++            Ok(KeyAnswer::Key { key, .. }) if held.map_or(true, |h| h == key) => return Ok((route, key)),
++            Ok(KeyAnswer::Key { key, .. }) => failures.push(format!(
++                "{route}: answered with another key ({})",
++                base64::encode(key.as_ref())
++            )),
++            Ok(KeyAnswer::HttpsOnly { .. }) => failures.push(format!("{route}: refused as plain http")),
++            Err(err) => failures.push(format!("{route}: {err:#}")),
++        }
++    }
++    Err(failures.join("; "))
+ }
+ 
+ fn current_key() -> Option<sign::PublicKey> {
+@@ -489,22 +684,82 @@ fn set_key(key: sign::PublicKey, source: &str) -> bool {
+     }
+ }
+ 
+-/// One fetch. Returns whether a key is in place afterwards.
+-fn refresh_key(url: &str) -> bool {
+-    match fetch_key(url) {
+-        Ok(key) => {
+-            set_key(key, url);
++/// Fetches the token key, and moves from plain http to the server's https address when the
++/// server names one. The move is not saved: after a restart hbbs starts again from
++/// `ITKJ_SERVER_URL`, and the server's answer (or its refusal) moves it again.
++struct KeyFetcher {
++    source: KeySource,
++    /// The address of the last failed move and when it failed.
++    move_failed: Option<(String, Instant)>,
++}
++
++impl KeyFetcher {
++    fn new(url: String) -> Self {
++        Self { source: KeySource::plain(url), move_failed: None }
++    }
++
++    /// One fetch. Returns whether a key is in place afterwards.
++    fn refresh(&mut self) -> bool {
++        match fetch_key(&self.source) {
++            Ok(KeyAnswer::Key { key, hint }) => {
++                set_key(key, &self.source.url);
++                if let Some(hint) = hint.filter(|_| self.source.is_http()) {
++                    self.move_to(&hint, fetch_key);
++                }
++                true
++            }
++            Ok(KeyAnswer::HttpsOnly { hint }) => {
++                let moved = match hint.filter(|_| self.source.is_http()) {
++                    Some(hint) => self.move_to(&hint, fetch_key),
++                    None => false,
++                };
++                moved || self.fetch_failed(&anyhow!("the IT-Kajigger server accepts only https"))
++            }
++            Err(err) => self.fetch_failed(&err),
++        }
++    }
++
++    fn fetch_failed(&self, err: &hbb_common::anyhow::Error) -> bool {
++        let url = &self.source;
++        if current_key().is_some() {
++            log::warn!("ITKJ token key refresh from {url} failed, keeping the last good key: {err:#}");
+             true
++        } else {
++            log::error!(
++                "ITKJ token key could not be fetched from {url}: {err:#}. Every connection request is refused until it can be; retrying every {} seconds",
++                KEY_RETRY.as_secs()
++            );
++            false
+         }
+-        Err(err) => {
+-            if current_key().is_some() {
+-                log::warn!("ITKJ token key refresh from {url} failed, keeping the last good key: {err:#}");
++    }
++
++    /// Moves to the https address in a hint. Returns whether hbbs fetches from there now.
++    fn move_to(&mut self, hint: &MoveHint, fetch: impl Fn(&KeySource) -> ResultType<KeyAnswer>) -> bool {
++        let held = current_key();
++        if let Some((url, at)) = &self.move_failed {
++            let wait = if held.is_some() { MOVE_RETRY_WITH_KEY } else { MOVE_RETRY_WITHOUT_KEY };
++            if *url == hint.server_url && at.elapsed() < wait {
++                return false;
++            }
++        }
++        match try_move(&self.source, hint, held, fetch) {
++            Ok((route, key)) => {
++                log::info!(
++                    "ITKJ token key source moved from {} to {route}: the IT-Kajigger server's address is https",
++                    self.source
++                );
++                self.source = route;
++                self.move_failed = None;
++                set_key(key, &self.source.url);
+                 true
+-            } else {
+-                log::error!(
+-                    "ITKJ token key could not be fetched from {url}: {err:#}. Every connection request is refused until it can be; retrying every {} seconds",
+-                    KEY_RETRY.as_secs()
++            }
++            Err(why) => {
++                log::warn!(
++                    "ITKJ token key source stays at {}: could not move to the IT-Kajigger server's https address {}: {why}. Once the server accepts only https, hbbs has no key after a restart and refuses every connection request; set {ENV_SERVER_URL} to an https address this container reaches",
++                    self.source,
++                    printable_url(&hint.server_url)
+                 );
++                self.move_failed = Some((hint.server_url.clone(), Instant::now()));
+                 false
+             }
+         }
+@@ -570,11 +825,12 @@ pub fn init() -> ResultType<()> {
+         std::thread::Builder::new()
+             .name("itkj-token-key".to_owned())
+             .spawn(move || {
+-                let mut have_key = refresh_key(&url);
++                let mut fetcher = KeyFetcher::new(url);
++                let mut have_key = fetcher.refresh();
+                 first_attempt_done.send(()).ok();
+                 loop {
+                     std::thread::sleep(if have_key { KEY_REFRESH } else { KEY_RETRY });
+-                    have_key = refresh_key(&url);
++                    have_key = fetcher.refresh();
+                 }
+             })
+             .context("Failed to start the ITKJ token key refresh thread")?;
+@@ -772,6 +1028,14 @@ fn printable(s: &str) -> String {
+         .collect()
+ }
+ 
++/// A URL from an answer, for the log: printable ASCII only, at most 200 characters.
++fn printable_url(s: &str) -> String {
++    s.chars()
++        .take(200)
++        .map(|c| if c.is_ascii_graphic() { c } else { '?' })
++        .collect()
++}
++
+ #[inline]
+ fn unix_now() -> i64 {
+     crate::common::now() as i64
+@@ -1325,26 +1589,164 @@ mod tests {
+         );
+         let length = format!("Content-Length: {}", body.len());
+         let good = http_answer("200 OK", &[&length], body.as_bytes());
+-        assert_eq!(fetch_key(&serve_once(good)).unwrap(), pk);
++        assert_eq!(fetch_key(&KeySource::plain(serve_once(good))).unwrap(), KeyAnswer::Key { key: pk, hint: None });
+         // A redirect is an error, wherever it points.
+         let redirect = http_answer(
+             "302 Found",
+             &["Location: http://attacker.example/remote/v1/token-key", "Content-Length: 0"],
+             b"",
+         );
+-        let err = format!("{:#}", fetch_key(&serve_once(redirect)).unwrap_err());
++        let err = format!("{:#}", fetch_key(&KeySource::plain(serve_once(redirect))).unwrap_err());
+         assert!(err.contains("302"), "{err}");
+         // Too large by its Content-Length, and too large without one (read until close).
+         let big = vec![b' '; KEY_RESPONSE_MAX + 1];
+         let length = format!("Content-Length: {}", big.len());
+         let declared = http_answer("200 OK", &[&length], &big);
+-        let err = format!("{:#}", fetch_key(&serve_once(declared)).unwrap_err());
++        let err = format!("{:#}", fetch_key(&KeySource::plain(serve_once(declared))).unwrap_err());
+         assert!(err.contains("larger"), "{err}");
+         let endless = http_answer("200 OK", &[], &vec![b' '; KEY_RESPONSE_MAX * 4]);
+-        let err = format!("{:#}", fetch_key(&serve_once(endless)).unwrap_err());
++        let err = format!("{:#}", fetch_key(&KeySource::plain(serve_once(endless))).unwrap_err());
+         assert!(err.contains("larger"), "{err}");
+     }
+ 
++    fn key_body(pk: &sign::PublicKey, extra: &str) -> String {
++        format!(r#"{{"public_key":"{}","algorithm":"ed25519"{extra}}}"#, base64::encode(pk.as_ref()))
++    }
++
++    #[test]
++    fn an_answer_over_plain_http_names_the_https_address() {
++        let (pk, _) = sign::gen_keypair();
++        let hint = |extra: &str| match parse_key_answer(key_body(&pk, extra).as_bytes()).unwrap() {
++            KeyAnswer::Key { key, hint } => {
++                assert_eq!(key, pk);
++                hint
++            }
++            other => panic!("{other:?}"),
++        };
++        assert_eq!(hint(""), None);
++        assert_eq!(hint(r#","server_url":"""#), None);
++        assert_eq!(
++            hint(r#","server_url":"https://rmm.example.com","https_ports":[443,8443,0,70000,"x",-1]"#),
++            Some(MoveHint { server_url: "https://rmm.example.com".to_owned(), https_ports: vec![443, 8443] })
++        );
++        // A hint that cannot be read leaves the key alone.
++        assert_eq!(hint(r#","server_url":5,"https_ports":"443""#), None);
++    }
++
++    #[test]
++    fn the_https_only_refusal_is_read() {
++        let refusal = br#"{"error":"This server accepts only https. Use https://rmm.example.com.","code":"https_only","server_url":"https://rmm.example.com","https_ports":[443,8443]}"#;
++        let length = format!("Content-Length: {}", refusal.len());
++        let answer = fetch_key(&KeySource::plain(serve_once(http_answer("403 Forbidden", &[&length], refusal)))).unwrap();
++        assert_eq!(
++            answer,
++            KeyAnswer::HttpsOnly {
++                hint: Some(MoveHint { server_url: "https://rmm.example.com".to_owned(), https_ports: vec![443, 8443] })
++            }
++        );
++        // An older server refuses without naming the address.
++        let bare = br#"{"error":"This server accepts only https.","code":"https_only"}"#;
++        let length = format!("Content-Length: {}", bare.len());
++        let answer = fetch_key(&KeySource::plain(serve_once(http_answer("403 Forbidden", &[&length], bare)))).unwrap();
++        assert_eq!(answer, KeyAnswer::HttpsOnly { hint: None });
++        // Any other 403 is an error.
++        for body in [&br#"{"error":"no","code":"forbidden"}"#[..], b"<html>"] {
++            let length = format!("Content-Length: {}", body.len());
++            let err = fetch_key(&KeySource::plain(serve_once(http_answer("403 Forbidden", &[&length], body)))).unwrap_err();
++            assert!(format!("{err:#}").contains("403"), "{err:#}");
++        }
++    }
++
++    #[test]
++    fn a_move_goes_only_to_a_server_address_over_https() {
++        let target = |url: &str| move_target(&MoveHint { server_url: url.to_owned(), https_ports: vec![] });
++        for good in ["https://rmm.example.com", "https://rmm.example.com:8443/", "https://10.0.0.5"] {
++            assert!(target(good).is_ok(), "{good}");
++        }
++        for bad in [
++            "http://rmm.example.com",
++            "https://rmm.example.com/x",
++            "https://rmm.example.com/?a=1",
++            "https://rmm.example.com/#x",
++            "https://u:p@rmm.example.com",
++            "rmm.example.com",
++            "file:///etc/passwd",
++        ] {
++            assert!(target(bad).is_err(), "{bad}");
++        }
++    }
++
++    #[test]
++    fn a_move_tries_dns_then_the_host_plain_http_reached() {
++        let current = KeySource::plain("http://127.0.0.1:8080/remote/v1/token-key".to_owned());
++        let via = |port: u16| Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port));
++        let target = reqwest::Url::parse("https://rmm.example.com").unwrap();
++        assert_eq!(
++            move_routes(&current, &target, &[443, 8443]),
++            vec![
++                KeySource::plain("https://rmm.example.com/remote/v1/token-key".to_owned()),
++                KeySource { url: "https://rmm.example.com/remote/v1/token-key".to_owned(), connect_to: via(443) },
++                KeySource { url: "https://rmm.example.com:8443/remote/v1/token-key".to_owned(), connect_to: via(8443) },
++            ]
++        );
++        let target = reqwest::Url::parse("https://rmm.example.com:9443").unwrap();
++        let routes = move_routes(&current, &target, &[8443]);
++        assert_eq!(routes[0].url, "https://rmm.example.com:9443/remote/v1/token-key");
++        assert_eq!(routes.iter().map(|r| r.connect_to).collect::<Vec<_>>(), vec![None, via(9443), via(8443)]);
++        // An address that is an IP address is reached only directly.
++        let target = reqwest::Url::parse("https://10.0.0.5").unwrap();
++        assert_eq!(move_routes(&current, &target, &[8443]).len(), 1);
++    }
++
++    #[test]
++    fn a_move_needs_the_key_hbbs_holds() {
++        let (pk, _) = sign::gen_keypair();
++        let (other, _) = sign::gen_keypair();
++        let current = KeySource::plain("http://127.0.0.1:8080/remote/v1/token-key".to_owned());
++        let hint = MoveHint { server_url: "https://rmm.example.com".to_owned(), https_ports: vec![8443] };
++        // DNS fails, the host's port 443 answers with another key, its port 8443 with ours.
++        let answers = |route: &KeySource| -> ResultType<KeyAnswer> {
++            match route.connect_to.map(|a| a.port()) {
++                None => bail!("connection refused"),
++                Some(443) => Ok(KeyAnswer::Key { key: other, hint: None }),
++                Some(_) => Ok(KeyAnswer::Key { key: pk, hint: None }),
++            }
++        };
++        let (route, key) = try_move(&current, &hint, Some(pk), answers).unwrap();
++        assert_eq!(key, pk);
++        assert_eq!(route.url, "https://rmm.example.com:8443/remote/v1/token-key");
++        // Holding another key, no route will do, and each says why.
++        let (third, _) = sign::gen_keypair();
++        let why = try_move(&current, &hint, Some(third), answers).unwrap_err();
++        assert!(why.contains("connection refused") && why.matches("another key").count() == 2, "{why}");
++        // Holding none (hbbs started after HTTPS only was turned on), the first key over https will do.
++        let (route, key) = try_move(&current, &hint, None, answers).unwrap();
++        assert_eq!((route.connect_to.map(|a| a.port()), key), (Some(443), other));
++        // A hint that is not an https server address is not followed at all.
++        let never = |_: &KeySource| -> ResultType<KeyAnswer> { panic!("fetched") };
++        for url in ["http://rmm.example.com", "https://rmm.example.com/evil"] {
++            let hint = MoveHint { server_url: url.to_owned(), https_ports: vec![] };
++            assert!(try_move(&current, &hint, Some(pk), never).is_err(), "{url}");
++        }
++    }
++
++    #[test]
++    fn a_url_is_logged_as_printable_ascii() {
++        assert_eq!(printable_url("https://rmm.example.com:8443"), "https://rmm.example.com:8443");
++        assert_eq!(printable_url("https://a b\n\u{202e}c"), "https://a?b??c");
++        assert_eq!(printable_url(&"x".repeat(500)).len(), 200);
++    }
++
++    #[test]
++    fn a_failed_move_is_not_tried_again_at_once() {
++        let mut fetcher = KeyFetcher::new("http://127.0.0.1:8080/remote/v1/token-key".to_owned());
++        let hint = MoveHint { server_url: "https://rmm.example.com".to_owned(), https_ports: vec![] };
++        fetcher.move_failed = Some((hint.server_url.clone(), Instant::now()));
++        let never = |_: &KeySource| -> ResultType<KeyAnswer> { panic!("fetched") };
++        assert!(!fetcher.move_to(&hint, never));
++        assert!(fetcher.source.is_http());
++    }
++
+     #[test]
+     fn switches_are_on_only_with_1() {
+         assert!(switched_on(Some("1")));

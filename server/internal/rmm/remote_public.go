@@ -16,6 +16,7 @@ import (
 
 	"kajigger/internal/app"
 	"kajigger/internal/httpx"
+	"kajigger/internal/tlscert"
 )
 
 // The endpoints under /remote/v1. The rendezvous server fetches the token key; the module posts the
@@ -46,13 +47,20 @@ const (
 	remoteLostText = "The device no longer has this connection (ITKJ Remote restarted or the connection dropped)."
 )
 
-// GET /remote/v1/token-key
+// GET /remote/v1/token-key. Over plain http, while the server address is https, the answer also names that address
+// (server_url, https_ports): the rendezvous server moves there on its own (tlscert.AddressHint).
 func (m *module) remoteTokenKeyEndpoint(w http.ResponseWriter, r *http.Request) error {
 	pub, err := m.remoteTokenPublicKey(r.Context())
 	if err != nil {
 		return err
 	}
-	httpx.OK(w, map[string]any{"public_key": pub, "algorithm": "ed25519"})
+	out := map[string]any{"public_key": pub, "algorithm": "ed25519"}
+	if !httpx.RequestIsHTTPS(r) {
+		for k, v := range tlscert.AddressHint(m.a) {
+			out[k] = v
+		}
+	}
+	httpx.OK(w, out)
 	return nil
 }
 

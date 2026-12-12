@@ -163,7 +163,7 @@ func (s *Service) getStatus(w http.ResponseWriter, r *http.Request) error {
 			"published_https_port": s.a.Cfg.PublishedHTTPSPort},
 		"request":     map[string]any{"https": httpx.RequestIsHTTPS(r), "direct_tls": r.TLS != nil, "host": hostOnly(r.Host)},
 		"certificate": active, "certificates": certs, "orders": orders, "running_order": running,
-		"agents": agents, "problem": s.problem(ctx, cfg, row), "integrations": s.integrations(ctx),
+		"agents": agents, "remote": s.remoteKeyState(cfg, time.Now()), "problem": s.problem(ctx, cfg, row), "integrations": s.integrations(ctx),
 		"ca":    map[string]any{"name": caName(cfg.directory()), "directory": cfg.directory(), "test_directory": cfg.testDirectory(), "terms_url": terms},
 		"ready": cfg.readyToOrder(cfTok != "", eab != ""),
 	})
@@ -180,7 +180,19 @@ func (s *Service) getProblem(w http.ResponseWriter, r *http.Request) error {
 }
 
 // problem is what the banner and the page's status card warn about; nil when all is well (or HTTPS is not used).
+// A certificate error comes first, then HTTPS only refusing ITKJ Remote, then a certificate warning.
 func (s *Service) problem(ctx context.Context, cfg Config, row *certRow) *problem {
+	cp := s.certProblem(ctx, cfg, row)
+	if cp != nil && cp.Severity == "error" {
+		return cp
+	}
+	if rp := s.remoteKeyProblem(cfg, time.Now()); rp != nil {
+		return rp
+	}
+	return cp
+}
+
+func (s *Service) certProblem(ctx context.Context, cfg Config, row *certRow) *problem {
 	addr := s.a.PublicURL()
 	switched := cfg.Redirect && strings.HasPrefix(addr, "https://")
 	if row == nil {

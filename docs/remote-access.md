@@ -261,7 +261,7 @@ arms the module for that one session, and the viewer opens connected.
 |---|---|---|
 | Device module and viewer | `remote/client` (104 patches on upstream `104ef2a`), private repository `itkj-remote` | Built for Windows x64 as two installers. `ITKJ-Remote` (device, incoming only, driven by the agent) and `ITKJ-Remote-Viewer` (technician, registers `itkj-remote-viewer://`). |
 | Build | `remote/build` | Scripts and notes for a Windows build machine; a clean build takes about an hour, a patched rebuild about ten minutes. |
-| Rendezvous and relay | `remote/server` (27 patches on upstream `680b603`), private repository `itkj-remote-server` | Docker image with both servers. Refuses connection requests without a valid session token and sets each session's permissions itself. |
+| Rendezvous and relay | `remote/server` (28 patches on upstream `680b603`), private repository `itkj-remote-server` | Docker image with both servers. Refuses connection requests without a valid session token and sets each session's permissions itself. |
 | Server | `server/internal/rmm/remote*.go`, `signing.go`, `server/internal/signing` | Settings, sessions, one-time launch links, tokens, audit trail (including each session's chat), policy, lockdown allow list, code signing. |
 | UI | `web/src/pages/rmm` (dialog, sessions, chat), `web/src/pages/automation/admin` (Remote access, Code signing), policy section | Complete for phase 1. A session's chat opens from the Chat column of Remote sessions and from the device page. |
 | Agent | `agent/crates/agent/src/remote`, `signing` (agent 0.1.10) | Installs, configures, arms, disarms, reports, verifies signatures, manages trusted certificates. Runs the module only from a folder that only administrators can change, gives it an `https` report address only (plain `http` only with a plain-`http` server), and refuses a prompt session whose password cannot be set rather than arming it with the prompt alone (protocol section 9). |
@@ -719,8 +719,9 @@ per-session share. The acceptance row for Transfer files stays "Not run yet".
 
 Roll back in the reverse order of the upgrade (rendezvous and relay, then the module and viewer release, then
 IT-Kajigger and the agent, then **Devices check session tokens**, then the strict switches), and only as far as
-needed. Rendezvous images: **P3** (server patches 0001-0027; going back to 0001-0026 is an image swap with no setting
-change), **P2** (0001-0023), **P1** (0001-0014), **0005** (0001-0005). Client releases: **itkj.6** (client patches
+needed. Rendezvous images: **0028** (server patches 0001-0028: hbbs follows the server to https; going back to
+0001-0027 is an image swap, but then set `ITKJ_SERVER_URL` to the https address yourself if the server has HTTPS
+only on), **P3** (0001-0027; going back to 0001-0026 is an image swap with no setting change), **P2** (0001-0023), **P1** (0001-0014), **0005** (0001-0005). Client releases: **itkj.6** (client patches
 0001-0027), **itkj.7** (0001-0076), **itkj.8** (0001-0099, review pass 3), **itkj.9** (0001-0100), and **itkj.10**
 (0001-0104, the lab run's fixes). What works together:
 

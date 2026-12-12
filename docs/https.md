@@ -79,13 +79,20 @@ After the switch:
 - Agents 0.1.26 and later move to the new address on their own within minutes. Each first checks that the
   address reaches this server and knows the device, and goes back if the new address does not work
   (`docs/agent-protocol.md` section 2.5). Older agents stay on the old address until they are updated.
+- ITKJ Remote's rendezvous server moves too, at its next key fetch (within 5 minutes), if it fetches its session key
+  over plain http. The answer names the https address, and it moves there after checking that it gets the same key
+  (`remote/server/README.md`, patch 0028). The page shows how it fetches. One built before that patch stays on plain
+  http until it is rebuilt.
 - The page lists what outside IT-Kajigger still has the old address: the single sign-on redirect URI, the Stripe
   webhook, the accounting connection, and backup webhooks. Change those yourself.
 
 Two more settings, for when everything has moved:
 
 - **HTTPS only** refuses plain http for agents, the API, and remote access as well. Agents still on the old address
-  lose contact until they are updated, so wait until the page shows them all on https. It cannot be turned on while
+  lose contact until they are updated, so wait until the page shows them all on https. A rendezvous server that still
+  fetches over plain http keeps the key it has, but once it restarts it has none and refuses every remote session: the
+  page asks before turning HTTPS only on, and its banner says so if it happens. A current rendezvous server moves to
+  https even then, because the refusal names the address. It cannot be turned on while
   an isolated device still uses the old address: isolation lets it reach only that address, so it could neither move
   nor be released.
 - **HSTS** tells browsers to use only https for this name for a year. Turn it on once https works well: switching back

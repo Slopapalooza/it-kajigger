@@ -3,7 +3,7 @@
 import { COMPANY, clients, devices, me, users } from "./base";
 import { activities, alerts, jobs, patches, threats } from "./rmm";
 import { certificates, contacts, credentials, documents, domains, software, tickets } from "./psa";
-import { DemoError, daysAgo, find, get, list, newId, notSaved, on, type Ctx } from "../server";
+import { DemoError, daysAgo, find, get, list, minutesAgo, newId, notSaved, on, type Ctx } from "../server";
 
 let signedIn = true;
 
@@ -128,6 +128,42 @@ export function register() {
   on("POST", "/me/password", () => { throw notSaved(); });
   on("POST", "/me/totp/:step", () => { throw notSaved(); });
   get("/system/https/problem", () => ({ problem: null }));
+  // Administration > HTTPS: switched to https two and a half months ago, renewed since, and everything moved over:
+  // the agents and ITKJ Remote's rendezvous server.
+  get("/system/https", () => {
+    const name = "kajigger.brightline-it.example";
+    const approved = devices.filter((d) => d.approval === "approved").length;
+    const cert = (id: number, issued: number, active: boolean) => ({
+      id, source: "acme", names: [name], issuer: "R11", ca: "Let's Encrypt", serial: `04${(id * 0x5b3e9d1).toString(16)}a7c2`,
+      not_before: daysAgo(issued), not_after: daysAgo(issued - 90), active, created_at: daysAgo(issued),
+      retired_at: active ? null : daysAgo(20), ...(active ? { renew_at: daysAgo(-40) } : {}),
+    });
+    const order = (id: number, kind: "order" | "renew", days: number, certificate_id: number, started_by: string) => ({
+      id, kind, status: "succeeded", names: [name], challenge: "dns-01", ca: "Let's Encrypt", error: "", certificate_id,
+      started_by, created_at: daysAgo(days), finished_at: daysAgo(days),
+    });
+    return {
+      config: {
+        names: [name], challenge: "dns-01", dns_provider: "cloudflare", ca: "letsencrypt", directory: "", eab_key_id: "",
+        email: me.email, profile: "", tos_agreed: true, auto_renew: true, redirect: true, switched_at: daysAgo(80),
+        https_only: true, hsts: false,
+      },
+      has_cloudflare_token: true, has_eab_hmac: false,
+      address: { current: `https://${name}`, environment: `http://${name}`, overridden: true, https: true, host: name },
+      listener: { tls_listen: ":8443", published_http_port: 80, published_https_port: 443 },
+      request: { https: true, direct_tls: true, host: name },
+      certificate: cert(2, 20, true), certificates: [cert(2, 20, true), cert(1, 80, false)],
+      orders: [order(2, "renew", 20, 2, "Automatic renewal"), order(1, "order", 80, 1, users[0].name)], running_order: null,
+      agents: { total: approved, current: approved, other: 0, other_offline: 0, old: 0 },
+      remote: { state: "https", at: minutesAgo(3), from: "172.18.0.4", client: "itkj-hbbs/1.1.17", refused: false, recent: true, no_key: false },
+      problem: null, integrations: [],
+      ca: {
+        name: "Let's Encrypt", directory: "https://acme-v02.api.letsencrypt.org/directory",
+        test_directory: "https://acme-staging-v02.api.letsencrypt.org/directory", terms_url: "https://letsencrypt.org/repository/",
+      },
+      ready: "",
+    };
+  });
   get("/system/update", () => ({
     version: "demo", commit: "demo", release_build: true, key_configured: true,
     config: { enabled: true, channel: "stable", repo: "Slopapalooza/it-kajigger", keep_backups: 3 }, has_token: false, checked_at: daysAgo(0), check_error: "",

@@ -78,6 +78,12 @@ type Service struct {
 	alpnCache map[string]alpnEntry
 	// notified remembers the last renewal-failure notification, so a failing renewal does not page every hour.
 	notified time.Time
+
+	// How ITKJ Remote's rendezvous server last fetched the token key (remote_key.go), and when each scheme's fetch
+	// was last written to the database (http, https).
+	keyMu      sync.Mutex
+	keyFetches keyFetches
+	keyWritten [2]time.Time
 }
 
 type alpnEntry struct {
@@ -118,6 +124,9 @@ func (s *Service) Load(ctx context.Context) error {
 		return err
 	}
 	s.cfg.Store(&c)
+	if err := s.loadKeyFetches(ctx); err != nil {
+		return err
+	}
 	return s.loadActive(ctx)
 }
 

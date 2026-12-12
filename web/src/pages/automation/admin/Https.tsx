@@ -27,6 +27,14 @@ type Order = {
   ca: string; error: string; certificate_id: number | null; started_by: string; created_at: string; finished_at: string | null; log?: LogStep[];
 };
 type Problem = { severity: "warning" | "error"; message: string };
+/**
+ * How ITKJ Remote's rendezvous server last fetched the key that checks session tokens. Over plain http it is told the
+ * https address and moves there on its own ("moving"), unless the move failed ("stuck") or it is too old ("old").
+ */
+type RemoteKey = {
+  state: "" | "https" | "moving" | "stuck" | "old"; at: string | null; from: string; client: string;
+  refused: boolean; recent: boolean; no_key: boolean;
+};
 type Check = { id: string; status: "ok" | "warning" | "fail" | "info"; text: string };
 export type HttpsStatus = {
   config: HttpsConfig; has_cloudflare_token: boolean; has_eab_hmac: boolean;
@@ -35,6 +43,7 @@ export type HttpsStatus = {
   request: { https: boolean; direct_tls: boolean; host: string };
   certificate: Cert | null; certificates: Cert[]; orders: Order[]; running_order: number | null;
   agents: { total: number; current: number; other: number; other_offline: number; old: number };
+  remote?: RemoteKey;
   problem: Problem | null; integrations: { name: string; detail: string; path: string }[];
   ca: { name: string; directory: string; test_directory: string; terms_url: string };
   ready: string;
@@ -521,6 +530,7 @@ function SwitchCard({ data, onChanged }: { data: HttpsStatus; onChanged: (st: Ht
   const target = `https://${name}${httpsPortSuffix(data.listener)}`;
   const here = data.request.https && data.request.host === name;
   const a = data.agents;
+  const remote = data.remote?.state;
 
   const go = async (to: "https" | "http") => {
     const ok = await confirm(to === "https"
@@ -528,7 +538,10 @@ function SwitchCard({ data, onChanged }: { data: HttpsStatus; onChanged: (st: Ht
         title: `Switch to ${target}?`, confirmLabel: "Switch to https",
         message: (
           <div className="space-y-2">
-            <p>Browsers that open the plain http address are sent here. Agents check that they can connect to the new address, then move to it on their own.</p>
+            <p>
+              Browsers that open the plain http address are sent here. Agents check that they can connect to the new address, then move to it on their own.
+              {remote === "moving" && " So does ITKJ Remote's rendezvous server."}
+            </p>
             <p>Plain http keeps serving agents that have not moved yet, until you turn on HTTPS only.</p>
             <p>Everyone else signed in, technicians and portal users, signs in again: their sign-ins began over plain http, where they could be read on the way. You stay signed in.</p>
           </div>
@@ -591,6 +604,8 @@ function SwitchCard({ data, onChanged }: { data: HttpsStatus; onChanged: (st: Ht
           Move the server's address from {data.address.current} to <strong>{target}</strong>.
           {a.total > 0 && <> {a.total === 1 ? "The agent moves" : `The ${a.total} agents move`} on their own after checking that they can connect.</>}
           {a.old > 0 && <> {plural(a.old, "agent is", "agents are")} older than 0.1.26 and stay on plain http until updated.</>}
+          {remote === "moving" && <> ITKJ Remote's rendezvous server moves too.</>}
+          {remote === "old" && <> ITKJ Remote's rendezvous server cannot move on its own and stays on plain http until it is rebuilt with the current patches.</>}
         </p>
         {integrations}
         {here ? (
@@ -614,12 +629,19 @@ function AgentsCard({ data, onChanged }: { data: HttpsStatus; onChanged: (st: Ht
   const [busy, setBusy] = useState<"" | "https_only" | "hsts">("");
   const a = data.agents;
   const cfg = data.config;
+  const r = data.remote;
+  // One that is "moving" moves at its next fetch even once HTTPS only refuses it: the refusal names the address too.
+  const remoteBehind = !!r && r.recent && (r.state === "stuck" || r.state === "old");
   const toggle = async (k: "https_only" | "hsts", v: boolean) => {
-    if (k === "https_only" && v && a.other + a.old > 0) {
-      const ok = await confirm({
-        title: "Refuse plain http?", confirmLabel: "Turn on HTTPS only", danger: true,
-        message: `${plural(a.other + a.old, "agent still uses", "agents still use")} the plain http address. They lose contact with the server until they are updated or reinstalled.`,
-      });
+    if (k === "https_only" && v && (a.other + a.old > 0 || remoteBehind)) {
+      const parts: string[] = [];
+      if (a.other + a.old > 0) {
+        parts.push(`${plural(a.other + a.old, "agent still uses", "agents still use")} the plain http address. They lose contact with the server until they are updated or reinstalled.`);
+      }
+      if (remoteBehind) {
+        parts.push("ITKJ Remote's rendezvous server still fetches its session key over plain http. It keeps the key it has, but after its next restart every remote session fails until it uses https.");
+      }
+      const ok = await confirm({ title: "Refuse plain http?", confirmLabel: "Turn on HTTPS only", danger: true, message: parts.join(" ") });
       if (!ok) return;
     }
     if (k === "hsts" && v) {
@@ -654,6 +676,7 @@ function AgentsCard({ data, onChanged }: { data: HttpsStatus; onChanged: (st: Ht
             )}
           </>
         )}
+        <RemoteKeyLine remote={r} address={data.address.current} />
       </div>
       <div className="mt-2 divide-y divide-ink-100 border-t border-ink-100">
         <SettingRow stack label="HTTPS only" help="Refuse plain http for agents, the API, and remote sessions too, not only browsers.">
@@ -664,6 +687,28 @@ function AgentsCard({ data, onChanged }: { data: HttpsStatus; onChanged: (st: Ht
         </SettingRow>
       </div>
     </Card>
+  );
+}
+
+/** How ITKJ Remote's rendezvous server fetches the key that checks session tokens; nothing when none fetched it lately. */
+function RemoteKeyLine({ remote: r, address }: { remote?: RemoteKey; address: string }) {
+  if (!r?.state) return null;
+  const code = (t: string) => <code className="rounded bg-ink-100 px-1 font-mono text-[12px]">{t}</code>;
+  const text: Record<Exclude<RemoteKey["state"], "">, ReactNode> = {
+    https: "ITKJ Remote's rendezvous server fetches its session key over https.",
+    moving: "ITKJ Remote's rendezvous server still fetches its session key over plain http and moves to https at its next fetch, within 5 minutes.",
+    stuck: <>ITKJ Remote's rendezvous server could not move to https and still fetches its session key over plain http. Its log says why: {code("docker compose logs hbbs")} in its folder.</>,
+    old: <>ITKJ Remote's rendezvous server fetches its session key over plain http and cannot move on its own. Rebuild it with the current patches, or set {code("ITKJ_SERVER_URL")} to {address} in its {code(".env")}.</>,
+  };
+  const refused = r.refused && r.recent && (r.no_key
+    ? " HTTPS only refuses it and it has no key, so every remote session fails."
+    : " HTTPS only refuses it: it keeps the key it has, but after a restart every remote session fails.");
+  const tone = r.refused && r.no_key ? "text-red-700" : r.state === "stuck" || r.state === "old" ? "text-amber-800" : "";
+  return (
+    <p className={tone}>
+      {text[r.state]}{refused}
+      {r.at && <span className="text-ink-500"> Last fetch {timeAgo(r.at)}{r.from && <> from {r.from}</>}.</span>}
+    </p>
   );
 }
 

@@ -535,7 +535,7 @@ still uses another address, and to every connected agent at once when the addres
 
 Agents older than 0.1.26 do not report `server_url` and stay on the address they were installed with. Plain http
 keeps serving them until the administrator turns on HTTPS only, which refuses `/agent/` over plain http with `403`
-and `{ "code": "https_only" }`.
+and `{ "code": "https_only" }` (the body also names the address as `server_url`).
 
 A plain http session is as trustworthy as the network path: someone who can change its frames can also send
 `server_address`. Step 3 needs a certificate this machine trusts, but a name the attacker controls has one. Plain http
