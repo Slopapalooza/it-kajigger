@@ -169,7 +169,7 @@ type PolicyConfig struct {
 		Enabled         bool              `json:"enabled"`
 		ScanSchedule    Schedule          `json:"scan_schedule"`
 		InstallSchedule Schedule          `json:"install_schedule"`
-		Approvals       map[string]string `json:"approvals"` // critical|important|moderate|low|unspecified|drivers|feature_packs|definitions -> approve|manual|reject
+		Approvals       map[string]string `json:"approvals"` // approval by category and severity: patch_categories.go
 		DeferDays       int               `json:"defer_days"`
 		Reboot          map[string]any    `json:"reboot"`
 	} `json:"patching"`

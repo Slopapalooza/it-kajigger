@@ -390,10 +390,8 @@ func (m *module) validatePolicyConfig(cfg map[string]any) error {
 	if err := pc.DesktopPreview.validate(); err != nil {
 		return err
 	}
-	for k, v := range pc.Patching.Approvals {
-		if v != "approve" && v != "manual" && v != "reject" {
-			return httpx.BadRequest("patch approval for " + k + " must be approve, manual, or reject")
-		}
+	if err := validApprovals(pc.Patching.Approvals); err != nil {
+		return err
 	}
 	if err := validReboot(pc.Patching.Reboot); err != nil {
 		return err

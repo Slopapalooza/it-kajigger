@@ -141,16 +141,29 @@ function describeValue(v: unknown): string {
  * `fallback` is what the server uses when the policy does not set the value; it is shown in its place.
  * As with Field, `help` is a "?" tip that explains what the setting changes on the device, and `hint` a line that is
  * always visible, for warnings, consequences and facts needed while editing.
+ * `keys` limits an object setting to some of its keys, for two settings that share one object: only those keys are
+ * compared with the parent's and taken back from it.
  */
-export function Setting<T = unknown>({ path, label, help, hint, stack, children, describe, fallback }: {
+export function Setting<T = unknown>({ path, label, help, hint, stack, children, describe, fallback, keys }: {
   path: string; label: ReactNode; help?: ReactNode; hint?: ReactNode; stack?: boolean; describe?: (v: T) => string; fallback?: T;
+  keys?: readonly string[];
   children: (value: T | undefined, set: (v: T | undefined) => void, disabled: boolean) => ReactNode;
 }) {
   const s = useSection();
   const parts = path.split(".");
   const value = (getPath(s.value, parts) as T | undefined) ?? fallback;
   const inheritedValue = s.inherited ? ((getPath(s.inherited, parts) as T | undefined) ?? fallback) : undefined;
-  const differs = s.overridden && !isJsonEqual(value ?? null, inheritedValue ?? null);
+  const pick = (v: unknown) => (keys && isObj(v) ? Object.fromEntries(keys.filter((k) => k in v).map((k) => [k, v[k]])) : v);
+  const differs = s.overridden && !isJsonEqual(pick(value) ?? null, pick(inheritedValue) ?? null);
+  const inheritedOnly = (): unknown => {
+    if (!keys) return clone(inheritedValue);
+    const out: Obj = isObj(value) ? { ...value } : {};
+    for (const k of keys) {
+      if (isObj(inheritedValue) && k in inheritedValue) out[k] = clone(inheritedValue[k]);
+      else delete out[k];
+    }
+    return out;
+  };
   const shown = inheritedValue === undefined || inheritedValue === null ? "not set" : describe ? describe(inheritedValue) : describeValue(inheritedValue);
   const marker = differs ? (
     <span className="inline-flex items-center gap-1">
@@ -161,7 +174,7 @@ export function Setting<T = unknown>({ path, label, help, hint, stack, children,
       </Tooltip>
       {s.editable && (
         <Tooltip content={`Use the value from ${s.parentName}`}>
-          <button type="button" aria-label="Use the inherited value" className="rounded p-0.5 text-ink-400 hover:bg-ink-100 hover:text-ink-800" onClick={() => s.set(parts, clone(inheritedValue))}>
+          <button type="button" aria-label="Use the inherited value" className="rounded p-0.5 text-ink-400 hover:bg-ink-100 hover:text-ink-800" onClick={() => s.set(parts, inheritedOnly())}>
             <CornerUpLeft className="size-3.5" />
           </button>
         </Tooltip>

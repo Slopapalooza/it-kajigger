@@ -9,7 +9,7 @@ import { useCan, useScope } from "@/lib/scope";
 import { describeSchedule } from "@/pages/automation/ScheduleEditor";
 import { decidePatches, errorMessage } from "../actions";
 import { useAll, useLocalList, useParam } from "../lists";
-import { Ago, Chips, dash, LabelBadge, patchSeverityTone, patchStatusLabel, patchStatusTone } from "../parts";
+import { Ago, Chips, dash, LabelBadge, patchCategoryLabel, patchSeverityTone, patchStatusLabel, patchStatusTone } from "../parts";
 import type { DevicePatch } from "../types";
 import { useDevice } from "./context";
 import { policySection, sectionPolicy, useDevicePolicy } from "./policy";
@@ -56,7 +56,7 @@ export default function PatchesTab() {
         <div className="max-w-xl min-w-56">
           <div className="font-medium text-ink-900">{p.title}</div>
           <div className="text-[12px] text-ink-500">
-            {[p.kb, p.category, p.reboot_required ? "Restart required" : null].filter(Boolean).join(" · ")}
+            {[p.kb, patchCategoryLabel(p.category), p.optional ? "Optional" : null, p.reboot_required ? "Restart required" : null].filter(Boolean).join(" · ")}
           </div>
           {p.status === "failed" && <div className="mt-1 rounded bg-red-50 px-2 py-1 text-[12.5px] text-red-800">{p.error || "The installer did not report a reason."}</div>}
         </div>

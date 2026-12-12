@@ -12,7 +12,7 @@ import { fmtDate, plural } from "@/lib/format";
 import { useCan, useInvalidate, useScope } from "@/lib/scope";
 import { decidePatches, deviceAction } from "./actions";
 import { putParam, useAll, usePatchParams } from "./lists";
-import { Ago, dash, DeviceLink, LabelBadge, patchSeverityTone, patchStatusLabel, patchStatusTone, TabBar } from "./parts";
+import { Ago, dash, DeviceLink, LabelBadge, patchCategoryLabel, patchSeverityTone, patchStatusLabel, patchStatusTone, TabBar } from "./parts";
 import { PatchRules, ScopePicker, scopeReady, type RuleScope } from "./PatchRules";
 import type { DevicePatch, UpdateRow } from "./types";
 
@@ -168,7 +168,8 @@ function UpdateDrawer({ update, onClose }: { update: UpdateRow | null; onClose: 
           {update.kb && <span className="tabular-nums">{update.kb}</span>}
           {update.new_version && <span className="tabular-nums">Version {update.new_version}</span>}
           <LabelBadge value={update.severity} tones={patchSeverityTone} />
-          {update.category && <span>{update.category}</span>}
+          {update.category && <span>{patchCategoryLabel(update.category)}</span>}
+          {update.optional && <Badge tone="gray">Optional</Badge>}
           {update.released_at && <span>Released {fmtDate(update.released_at)}</span>}
         </span>
       )}
@@ -251,7 +252,9 @@ function Updates({ kind }: { kind: "os" | "software" }) {
           ) : (
             <>
               <div className="font-medium text-ink-900">{u.title}</div>
-              {u.category && <div className="text-[12px] text-ink-500">{u.category}</div>}
+              {(u.category || u.optional) && (
+                <div className="text-[12px] text-ink-500">{[patchCategoryLabel(u.category), u.optional && "Optional"].filter(Boolean).join(" · ")}</div>
+              )}
             </>
           )}
         </div>

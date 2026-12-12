@@ -2,12 +2,14 @@ package rmm
 
 // Patch approval rules (Patching > Auto approve and Blocked). A rule approves (Auto approve) or rejects
 // (Blocked) one update, named by KB number, Windows update ID, or Chocolatey package ID, or approves every
-// Windows update of one severity. It applies everywhere (global) or to chosen policies and their child policies.
+// Windows update of one severity or of one category (optionally of one severity in it). It applies everywhere
+// (global) or to chosen policies and their child policies.
 //
 // Rules come before a policy's own approval settings. Rules for one update come first, ranked by the device's
 // policy stack (its strongest policy, that policy's parents, the next policy, and so on), then global rules; at
-// the same place Blocked beats Auto approve. Severity rules come next; they only approve, follow the policy's deferral, apply only
-// where the policy manages Windows updates, and never cover drivers, feature updates, or definitions.
+// the same place Blocked beats Auto approve. Severity and category rules come next; they only approve, follow the
+// policy's deferral, apply only where the policy manages Windows updates, and leave alone optional updates the policy
+// holds back. Severity rules never cover drivers, feature packs, upgrades, or definitions (broadRuleCovers).
 
 import (
 	"context"
@@ -45,7 +47,7 @@ const (
 type patchRule struct {
 	ID        int64
 	Action    string // approve | reject
-	MatchType string // update | severity
+	MatchType string // update | severity | category
 	Match     string // lower case
 	Rank      int    // place in the device's policy stack (0 = its strongest policy), globalRuleRank = global
 }
@@ -94,13 +96,11 @@ func updateRuleFor(p *missingPatch, rules []patchRule) *patchRule {
 	return nil
 }
 
-// severityRuleFor reports whether a severity rule approves Windows updates under this approval key.
-func severityRuleFor(key string, rules []patchRule) bool {
-	if !patchSeverities[key] {
-		return false // drivers, feature updates, and definitions stay with the policy
-	}
-	for _, r := range rules {
-		if r.MatchType == "severity" && r.Match == key {
+// broadRuleFor reports whether a severity or category rule approves this Windows update. approvals are the policy's,
+// for the optional updates it holds back.
+func broadRuleFor(p *missingPatch, rules []patchRule, approvals map[string]string) bool {
+	for i := range rules {
+		if broadRuleCovers(&rules[i], p, approvals) {
 			return true
 		}
 	}
@@ -134,6 +134,8 @@ func cleanRuleMatch(matchType, match string) (string, error) {
 			return "", httpx.BadRequest("severity must be critical, important, moderate, low, or unspecified")
 		}
 		return match, nil
+	case "category":
+		return cleanCategoryMatch(match)
 	case "update":
 		if mm := kbNumber.FindStringSubmatch(match); mm != nil {
 			return "KB" + mm[1], nil
@@ -143,7 +145,7 @@ func cleanRuleMatch(matchType, match string) (string, error) {
 		}
 		return match, nil
 	}
-	return "", httpx.BadRequest("match_type must be update or severity")
+	return "", httpx.BadRequest("match_type must be update, severity, or category")
 }
 
 // cleanRuleScope checks a rule's scope: global, or one or more existing policies.
@@ -230,7 +232,7 @@ func savePatchRule(ctx context.Context, tx pgx.Tx, s *ruleSpec, userID int64) (i
 // takeOutOpposite removes the opposite decision for the same update from the scope a rule now covers.
 func takeOutOpposite(ctx context.Context, tx pgx.Tx, s ruleSpec) error {
 	if s.MatchType != "update" {
-		return nil // severity rules only approve
+		return nil // severity and category rules only approve
 	}
 	opposite := map[string]string{"approve": "reject", "reject": "approve"}[s.Action]
 	if s.Global {
@@ -255,10 +257,10 @@ func takeOutOpposite(ctx context.Context, tx pgx.Tx, s ruleSpec) error {
 // It returns the number of device patches changed.
 func (m *module) applyPatchRule(ctx context.Context, matchType, match string) (int64, error) {
 	rows, err := m.a.DB.Query(ctx, `select p.id, p.device_id, p.kind, p.update_id, coalesce(p.kb, ''), p.severity, coalesce(p.category, ''),
-			to_char(p.released_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'), p.status, coalesce(p.decided_by, '')
+			to_char(p.released_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'), p.status, coalesce(p.decided_by, ''), p.optional
 		from device_patches p join devices d on d.id = p.device_id
 		where d.approval = 'approved' and p.status in ('pending', 'approved', 'failed', 'rejected')
-			and (($1 = 'update' and (lower(p.update_id) = lower($2) or lower(p.kb) = lower($2))) or ($1 = 'severity' and p.kind = 'os' and p.status = 'pending'))
+			and (($1 = 'update' and (lower(p.update_id) = lower($2) or lower(p.kb) = lower($2))) or ($1 <> 'update' and p.kind = 'os' and p.status = 'pending'))
 		order by p.device_id, p.id`, matchType, match)
 	if err != nil {
 		return 0, err
@@ -272,7 +274,7 @@ func (m *module) applyPatchRule(ctx context.Context, matchType, match string) (i
 	for rows.Next() {
 		var x row
 		var released *string
-		if err := rows.Scan(&x.id, &x.device, &x.p.Kind, &x.p.UpdateID, &x.p.KB, &x.p.Severity, &x.p.Category, &released, &x.status, &x.decided); err != nil {
+		if err := rows.Scan(&x.id, &x.device, &x.p.Kind, &x.p.UpdateID, &x.p.KB, &x.p.Severity, &x.p.Category, &released, &x.status, &x.decided, &x.p.Optional); err != nil {
 			rows.Close()
 			return 0, err
 		}
@@ -286,8 +288,10 @@ func (m *module) applyPatchRule(ctx context.Context, matchType, match string) (i
 	rulesByPolicy := map[string][]patchRule{}
 	var changed int64
 	var devices []int64
+	broad := patchRule{MatchType: matchType, Match: strings.ToLower(match)}
 	for _, x := range found {
-		if matchType == "severity" && approvalKey(&x.p) != match {
+		// The policy's own settings (the optional updates it holds back) are checked by decidePatch below.
+		if matchType != "update" && !broadRuleCovers(&broad, &x.p, nil) {
 			continue
 		}
 		ep, err := m.cachedPolicy(ctx, x.device)
@@ -342,7 +346,7 @@ func managedPackages(ep *effectivePolicy) map[string]bool {
 
 // ---------------------------------------------------------------- REST
 
-// GET /rmm/patch-rules?action=approve|reject: rules, severity rules first.
+// GET /rmm/patch-rules?action=approve|reject: rules, severity rules first, then category rules.
 func (m *module) listPatchRules(w http.ResponseWriter, r *http.Request) error {
 	action := r.URL.Query().Get("action")
 	if action != "" && action != "approve" && action != "reject" {
@@ -353,8 +357,8 @@ func (m *module) listPatchRules(w http.ResponseWriter, r *http.Request) error {
 			coalesce((select jsonb_agg(jsonb_build_object('id', p.id, 'name', p.name) order by p.name)
 				from patch_rule_policies rp join policies p on p.id = rp.policy_id where rp.rule_id = r.id), '[]'::jsonb) as policies
 		from patch_rules r where ($1 = '' or r.action = $1)
-		order by r.match_type = 'update', case r.match when 'critical' then 0 when 'important' then 1 when 'moderate' then 2 when 'low' then 3 when 'unspecified' then 4 else 5 end,
-			r.created_at desc`, action)
+		order by case r.match_type when 'severity' then 0 when 'category' then 1 else 2 end, case r.match when 'critical' then 0 when 'important' then 1 when 'moderate' then 2 when 'low' then 3 when 'unspecified' then 4 else 5 end,
+			r.match, r.created_at desc`, action)
 	if err != nil {
 		return err
 	}
@@ -491,8 +495,8 @@ func (m *module) ruleSpecFrom(ctx context.Context, action, matchType, match stri
 	if s.Match, err = cleanRuleMatch(matchType, match); err != nil {
 		return s, err
 	}
-	if matchType == "severity" && action != "approve" {
-		return s, httpx.BadRequest("severity rules can only approve; block updates one at a time, or set the severity to Reject in a policy")
+	if (matchType == "severity" || matchType == "category") && action != "approve" {
+		return s, httpx.BadRequest(matchType + " rules can only approve; block updates one at a time, or set the " + matchType + " to Reject in a policy")
 	}
 	if s.PolicyIDs, err = m.cleanRuleScope(ctx, global, policyIDs); err != nil {
 		return s, err
@@ -524,8 +528,8 @@ func (m *module) savePatchRuleNow(ctx context.Context, s *ruleSpec, userID int64
 func (m *module) describeRule(ctx context.Context, s ruleSpec) string {
 	what := s.Match
 	switch {
-	case s.MatchType == "severity":
-		what = "every " + s.Match + " Windows update"
+	case s.MatchType == "severity", s.MatchType == "category":
+		what = describeBroadRule(s.MatchType, s.Match)
 	case s.Kind == "software":
 		// The package ID is what people type for software.
 	case s.KB != "":
@@ -550,10 +554,10 @@ func derefOr(p *string, def string) string {
 	return *p
 }
 
-// deferred reports whether an approved Windows update still waits out the policy's deferral. Definitions are
-// never deferred: stale definitions are the larger risk.
-func deferred(p *missingPatch, days int, key string) bool {
-	if days <= 0 || p.ReleasedAt == nil || key == "definitions" {
+// deferred reports whether an approved Windows update still waits out the policy's deferral, whatever approved it.
+// Definition updates are never deferred: stale definitions are the larger risk.
+func deferred(p *missingPatch, days int) bool {
+	if days <= 0 || p.ReleasedAt == nil || patchCategory(p) == "definitions" {
 		return false
 	}
 	t, err := time.Parse(time.RFC3339, *p.ReleasedAt)

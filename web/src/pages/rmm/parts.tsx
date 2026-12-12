@@ -33,6 +33,16 @@ export const alertStatusTone: Record<string, Tone> = { open: "red", acknowledged
 export const threatStatusTone: Record<string, Tone> = { active: "red", failed: "red", quarantined: "yellow", removed: "green", allowed: "gray" };
 export const patchSeverityTone: Record<string, Tone> = { critical: "red", important: "yellow", moderate: "blue", low: "gray", unspecified: "gray" };
 
+const patchCategoryNames: Record<string, string> = {
+  security: "Security update", critical: "Critical update", definition: "Definition update", rollup: "Update rollup", service_pack: "Service pack",
+  feature_pack: "Feature pack", upgrade: "Upgrade", driver: "Driver", tool: "Tool", update: "Update", other: "Other", software: "Software",
+};
+
+/** The category an agent reports for an update ("security", "rollup"), as people know it; anything else as it came. */
+export function patchCategoryLabel(category: string | null | undefined): string | null {
+  return category ? patchCategoryNames[category] ?? category : null;
+}
+
 export function LabelBadge({ value, tones, labels }: { value: string | null | undefined; tones: Record<string, Tone>; labels?: Record<string, string> }) {
   if (!value) return dash;
   return <Badge tone={tones[value] ?? "gray"} dot>{labels?.[value] ?? sentence(value)}</Badge>;

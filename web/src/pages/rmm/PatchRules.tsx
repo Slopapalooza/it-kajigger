@@ -17,7 +17,7 @@ import type { Policy } from "./types";
 export type RuleAction = "approve" | "reject";
 
 export type PatchRule = {
-  id: number; action: RuleAction; match_type: "update" | "severity"; match: string; kind: "os" | "software" | null; kb: string | null; title: string | null;
+  id: number; action: RuleAction; match_type: "update" | "severity" | "category"; match: string; kind: "os" | "software" | null; kb: string | null; title: string | null;
   global: boolean; note: string | null; policies: { id: number; name: string }[]; created_at: string; updated_at: string; created_by_name: string | null;
 };
 
@@ -32,6 +32,27 @@ const SEVERITIES = [
 ];
 
 const severityLabel: Record<string, string> = { critical: "Critical", important: "Important", moderate: "Moderate", low: "Low", unspecified: "Unspecified" };
+
+/** The categories a rule can name, as patching.approvals keys them (server/internal/rmm/patch_categories.go). */
+const CATEGORIES = [
+  { value: "security", label: "Security updates" },
+  { value: "critical_updates", label: "Critical updates" },
+  { value: "rollups", label: "Update rollups" },
+  { value: "updates", label: "Updates" },
+  { value: "service_packs", label: "Service packs" },
+  { value: "feature_packs", label: "Feature packs" },
+  { value: "upgrades", label: "Upgrades" },
+  { value: "drivers", label: "Drivers" },
+  { value: "definitions", label: "Definition updates" },
+  { value: "tools", label: "Tools" },
+];
+const categoryLabel = Object.fromEntries(CATEGORIES.map((c) => [c.value, c.label]));
+
+/** A category rule's match: "rollups", or "security:important" for one severity in the category. */
+const splitCategory = (match: string) => {
+  const [category = "", severity = ""] = match.split(":");
+  return { category, severity };
+};
 
 const classLabel = Object.fromEntries(DEVICE_CLASSES.map((c) => [c.value, c.label]));
 
@@ -95,13 +116,14 @@ export function ScopePicker({ value, onChange }: { value: RuleScope; onChange: (
   );
 }
 
-/** What a rule covers: a severity of Windows updates, or one update by title with its KB or package ID. */
+/** What a rule covers: a severity or category of Windows updates, or one update by title with its KB or package ID. */
 function RuleTarget({ rule }: { rule: PatchRule }) {
-  if (rule.match_type === "severity") {
+  if (rule.match_type === "severity" || rule.match_type === "category") {
+    const { category, severity } = rule.match_type === "severity" ? { category: "", severity: rule.match } : splitCategory(rule.match);
     return (
       <span className="inline-flex items-center gap-2 whitespace-nowrap">
-        <LabelBadge value={rule.match} tones={patchSeverityTone} />
-        <span className="font-medium text-ink-900">Windows updates</span>
+        {severity && <LabelBadge value={severity} tones={patchSeverityTone} />}
+        <span className="font-medium text-ink-900">{category ? categoryLabel[category] ?? category : "Windows updates"}</span>
       </span>
     );
   }
@@ -151,6 +173,7 @@ function RuleDialog({ action, rule, open, onClose }: { action: RuleAction; rule:
   const { toast } = useFeedback();
   const approve = action === "approve";
   const [matchType, setMatchType] = useState<"severity" | "update">("severity");
+  const [category, setCategory] = useState("");
   const [severity, setSeverity] = useState("critical");
   const [match, setMatch] = useState("");
   const [scope, setScope] = useState<RuleScope>({ global: true, policy_ids: [] });
@@ -159,14 +182,22 @@ function RuleDialog({ action, rule, open, onClose }: { action: RuleAction; rule:
   const [error, setError] = useState<unknown>(null);
   useEffect(() => {
     if (!open) return;
-    setMatchType(approve ? rule?.match_type ?? "severity" : "update");
-    setSeverity(rule?.match_type === "severity" ? rule.match : "critical");
+    setMatchType(approve && rule?.match_type !== "update" ? "severity" : "update");
+    setCategory("");
+    setSeverity("critical");
     setMatch("");
     setScope(rule ? { global: rule.global, policy_ids: rule.policies.map((p) => p.id) } : { global: true, policy_ids: [] });
     setNote(rule?.note ?? "");
     setError(null);
   }, [open, rule, approve]);
 
+  // By severity alone, by category (any severity), or by category and severity.
+  const target = () =>
+    matchType === "update"
+      ? { match_type: "update", match: match.trim() }
+      : category
+        ? { match_type: "category", match: severity ? `${category}:${severity}` : category }
+        : { match_type: "severity", match: severity };
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     setBusy(true);
@@ -175,7 +206,7 @@ function RuleDialog({ action, rule, open, onClose }: { action: RuleAction; rule:
       const body = { global: scope.global, policy_ids: scope.global ? [] : scope.policy_ids, note: note.trim() };
       const res = rule
         ? await api.patch<{ updated: number }>(`/rmm/patch-rules/${rule.id}`, body)
-        : await api.post<{ updated: number }>("/rmm/patch-rules", { ...body, action, match_type: matchType, match: matchType === "severity" ? severity : match.trim() });
+        : await api.post<{ updated: number }>("/rmm/patch-rules", { ...body, action, ...target() });
       const now = res.updated ? `; ${approve ? "approved" : "blocked"} on ${plural(res.updated, "device")} now` : "";
       toast(`${rule ? "Rule saved" : approve ? "Rule added" : "Update blocked"}${now}`);
       invalidate("rmm-patch-rules", "list", "rmm-", "nav-counts");
@@ -214,16 +245,40 @@ function RuleDialog({ action, rule, open, onClose }: { action: RuleAction; rule:
                   label="Approve"
                   value={matchType}
                   onChange={setMatchType}
-                  options={[{ value: "severity", label: "Windows updates by severity" }, { value: "update", label: "One update" }]}
+                  options={[{ value: "severity", label: "Windows updates by severity or category" }, { value: "update", label: "One update" }]}
                 />
               </Group>
             )}
             {matchType === "severity" ? (
-              <Field label="Severity" help="Approved updates still wait out each policy's deferral. Drivers, feature updates, and definitions keep following each policy's own settings.">
-                <Select value={severity} onChange={(e) => setSeverity(e.target.value)}>
-                  {SEVERITIES.map((s) => <option key={s.value} value={s.value}>{s.label}</option>)}
-                </Select>
-              </Field>
+              <>
+                <Field
+                  label="Category"
+                  help="Without a category the rule covers every category but drivers, feature packs, upgrades, and definition updates, which keep following each policy's own settings."
+                >
+                  <Select
+                    value={category}
+                    onChange={(e) => {
+                      const next = e.target.value;
+                      setCategory(next);
+                      // Most updates outside security updates carry no severity, so those start at Any severity.
+                      if (!next && !severity) setSeverity("critical");
+                      else if (next && next !== "security") setSeverity("");
+                    }}
+                  >
+                    <option value="">Any category</option>
+                    {CATEGORIES.map((c) => <option key={c.value} value={c.value}>{c.label}</option>)}
+                  </Select>
+                </Field>
+                <Field
+                  label="Severity"
+                  help="The severity Microsoft gave the update; most updates other than security updates have none (Unspecified). Approved updates still wait out each policy's deferral, except definition updates, and optional updates a policy holds for a technician stay held."
+                >
+                  <Select value={severity} onChange={(e) => setSeverity(e.target.value)}>
+                    {category && <option value="">Any severity</option>}
+                    {SEVERITIES.map((s) => <option key={s.value} value={s.value}>{s.label}</option>)}
+                  </Select>
+                </Field>
+              </>
             ) : (
               <Field label="KB number or package ID" required hint="For a Windows update, the KB number (KB5046617). For software, the Chocolatey package ID (googlechrome).">
                 <Input required autoFocus className="font-mono" value={match} onChange={(e) => setMatch(e.target.value)} />
@@ -248,8 +303,8 @@ export function RuleOrder() {
       Which rule wins
       <HelpTip>
         For each update, a rule for that exact update decides first: the one on the device's strongest policy, then its parent policies, then
-        the next policy, then global. At the same place, Blocked wins over Auto approve. Severity rules come next, then the policy's own approval
-        settings. A technician's rejection always stands.
+        the next policy, then global. At the same place, Blocked wins over Auto approve. Severity and category rules come next, then the policy's
+        own approval settings. A technician's rejection always stands.
       </HelpTip>
     </span>
   );
@@ -263,12 +318,19 @@ export function PatchRules({ action }: { action: RuleAction }) {
   const approve = action === "approve";
   const all = useAll<PatchRule>("rmm-patch-rules", "/rmm/patch-rules", { action });
   const list = useLocalList(all, {
-    text: (r) => `${r.match} ${r.kb ?? ""} ${r.title ?? ""} ${r.note ?? ""} ${r.global ? "global" : r.policies.map((p) => p.name).join(" ")}`,
+    text: (r) => `${r.match} ${r.match_type === "category" ? categoryLabel[splitCategory(r.match).category] ?? "" : ""} ${r.kb ?? ""} ${r.title ?? ""} ${r.note ?? ""} ${r.global ? "global" : r.policies.map((p) => p.name).join(" ")}`,
   });
   const [dialog, setDialog] = useState<{ rule: PatchRule | null } | null>(null);
 
-  const describe = (r: PatchRule) =>
-    r.match_type === "severity" ? `${severityLabel[r.match] ?? r.match} Windows updates` : r.kb || r.title || r.match;
+  const describe = (r: PatchRule) => {
+    if (r.match_type === "severity") return `${severityLabel[r.match] ?? r.match} Windows updates`;
+    if (r.match_type === "category") {
+      const { category, severity } = splitCategory(r.match);
+      const what = categoryLabel[category] ?? category;
+      return severity ? `${severityLabel[severity] ?? severity} ${what.toLowerCase()}` : what;
+    }
+    return r.kb || r.title || r.match;
+  };
   const remove = async (r: PatchRule) => {
     const ok = await confirm({
       title: approve ? `Delete the rule for ${describe(r)}?` : `Unblock ${describe(r)}?`,
@@ -318,7 +380,7 @@ export function PatchRules({ action }: { action: RuleAction }) {
             {list.q
               ? null
               : approve
-                ? "Approve every Windows update of a severity, or one update, on all devices or on chosen policies. Rules come before each policy's approval settings."
+                ? "Approve every Windows update of a severity or category, or one update, on all devices or on chosen policies. Rules come before each policy's approval settings."
                 : "A blocked update is never installed on devices in the rule's scope, whatever their policy says."}
           </EmptyState>
         }

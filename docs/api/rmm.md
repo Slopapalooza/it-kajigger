@@ -270,8 +270,16 @@ Policy `config` (every key optional):
   "third_party": { "enabled": false, "mode": "all | managed | manual", "schedule": { /* Schedule */ }, "exclude": ["packageid"] },
   "patching": {
     "enabled": true, "scan_schedule": { /* Schedule */ }, "install_schedule": { /* Schedule */ },
-    "approvals": { "critical": "approve", "important": "approve", "moderate": "approve", "low": "manual", "unspecified": "manual",
-                   "definitions": "approve", "drivers": "reject", "feature_packs": "manual" },   // approve | manual | reject
+    "approvals": {                       // approval by category; see "Patching" below
+      "security_critical": "approve", "security_important": "approve", "security_moderate": "approve", "security_low": "manual",
+      "security_unspecified": "approve",  // approve | manual | reject | severity (Follow severity)
+      "critical_updates": "approve", "rollups": "manual", "updates": "manual", "service_packs": "manual", "tools": "manual",
+                                          // approve | manual | reject | severity
+      "feature_packs": "manual", "upgrades": "manual", "drivers": "reject", "definitions": "approve",   // approve | manual | reject
+      "optional": "manual",               // category | manual | reject
+      "critical": "approve", "important": "approve", "moderate": "approve", "low": "manual", "unspecified": "manual"
+                                          // the severity settings: approve | manual | reject
+    },
     "defer_days": 3,
     "reboot": { "mode": "none | if_required | force", "delay_minutes": 30, "message": "" }
   },
@@ -547,16 +555,37 @@ status, data, ticket_id, ticket_number, triggered_at, acknowledged_at, acknowled
 
 `GET /rmm/patches` filters `client_id, kind (os|software), status (comma list of pending,approved,rejected,installed,failed), severity, q`.
 
-- Without `device_id`: one row per update: `kind, update_id, kb, title, severity (critical|important|moderate|low|unspecified), category, new_version, released_at, devices, pending, approved, rejected, installed, failed`.
-- With `device_id` (or `update_id` to list the devices needing one update): `id, device_id, device_name, device_online, client_id, client_name, update_id, kind, kb, title, severity, category, current_version, new_version, size_bytes, released_at, status, decided_by, reboot_required, error, detected_at, installed_at`.
+- Without `device_id`: one row per update: `kind, update_id, kb, title, severity (critical|important|moderate|low|unspecified), category, optional, new_version, released_at, devices, pending, approved, rejected, installed, failed`.
+- With `device_id` (or `update_id` to list the devices needing one update): `id, device_id, device_name, device_online, client_id, client_name, update_id, kind, kb, title, severity, category, optional, current_version, new_version, size_bytes, released_at, status, decided_by, reboot_required, error, detected_at, installed_at`.
+
+`category` is what the agent reported (`security`, `critical`, `definition`, `rollup`, `service_pack`, `feature_pack`, `upgrade`,
+`driver`, `tool`, `update`, `other`, or `software`). `optional` is true for an update Windows Update offers only on request, such as a
+preview of the next cumulative update; agent 0.1.31 and older do not report it, so their updates are never optional.
 
 `POST /rmm/patches/decide`: `{action: approve|reject|reset, ids: [device patch ids]}` or `{action, update_id, kind, client_id?, rule?: {global, policy_ids, note?}}`
 (every device needing that update, at one client when `client_id` is set) -> `{updated, rule_id?, rule_updated?}`. `pending` means "awaiting a technician's approval".
 `rule` also saves an approval rule for that exact update (Auto approve for `approve`, Blocked for `reject`; not allowed with `reset`) and applies it
 at once; `rule_updated` counts the other device patches it changed. `decided_by` is `policy`, `rule`, or the technician's name.
-Policy approval settings are keyed by MSRC severity; when Microsoft leaves the severity blank, Critical Updates count as `critical` and
-Security Updates as `important`. Drivers, feature packs/upgrades, and definitions use their own keys, and definitions ignore `defer_days`.
-Approved patches install in the policy's install window, or now via the device action `patch_install`.
+A policy decides each Windows update by its category, in `patching.approvals`:
+
+- Security updates by severity: `security_critical`, `security_important`, `security_moderate`, `security_low`, and
+  `security_unspecified` (unrated, which includes most monthly cumulative updates).
+- One setting for each other category: `critical_updates` (Critical updates: fixes that are not security fixes), `rollups`,
+  `updates`, `service_packs`, `feature_packs`, `upgrades`, `drivers`, `definitions`, `tools`.
+- The severity settings `critical`, `important`, `moderate`, `low`, `unspecified` (MSRC severity) decide updates of no known
+  category, and every security severity or category set to `severity` (Follow severity) or not set at all. There, when Microsoft
+  leaves the severity blank, Critical updates count as `critical` and Security updates as `important`. A policy saved before
+  categories had settings sets none of them, so it decides every update as it did. `drivers`, `definitions`, and `feature_packs`
+  never follow severity (they had settings of their own before), and `upgrades` not set follows `feature_packs`, which covered
+  upgrades before.
+- `optional`: `manual` holds optional updates for a technician even where their category approves them, `reject` rejects them, and
+  `category` (or not set) lets their category decide. It never approves an update its category rejects.
+
+Each value is `approve` (install in the next install window), `manual` (wait on the Patching page for a technician), or `reject`;
+a setting that is not set, and has nothing to follow, waits for a technician. Saving a policy refuses unknown settings and values.
+The built-in policies set every category explicitly. Every approval waits out `defer_days` after the update's release, whatever
+approved it, except definition updates. Approved patches install in the policy's install window, or now via the device action
+`patch_install`.
 
 ### Approval rules
 
@@ -564,22 +593,29 @@ Patching > Auto approve and Blocked. A rule has `action` `approve` (Auto approve
 
 - `update`: `match` is a KB number (a bare number or `kb 1234567` is stored as `KB1234567`), a Windows update ID, or a Chocolatey
   package ID. A KB rule covers every update with that KB.
-- `severity` (Auto approve only): `match` is `critical|important|moderate|low|unspecified`, the severity the update list shows. It approves
-  Windows updates of that severity only where the policy manages Windows updates, after the policy's `defer_days`, and never drivers,
-  feature packs/upgrades, or definitions.
+- `severity` (Auto approve only): `match` is `critical|important|moderate|low|unspecified`. It approves the Windows updates that
+  severity setting decides when they follow severity (an unrated security update counts as `important`), and never drivers,
+  feature packs, upgrades, or definitions.
+- `category` (Auto approve only): `match` is a category key (`security`, `critical_updates`, `rollups`, `updates`, `service_packs`,
+  `feature_packs`, `upgrades`, `drivers`, `definitions`, `tools`), alone or with the severity Microsoft gave the update
+  (`security:important`; `unspecified` for unrated).
+
+Severity and category rules apply only where the policy manages Windows updates, after the policy's `defer_days` (not for
+definition updates), and leave alone optional updates whose policy sets `optional` to `manual` or `reject`; a rule for the update
+itself approves those.
 
 Scope: `global: true`, or `global: false` with `policy_ids` (devices those policies apply to, directly or through a policy that inherits from them). There is one
 rule per action and match; saving another merges the scopes. Saving an update rule also takes the opposite decision for the same `match` out of
 its scope: a global rule deletes the opposite rule, a policy rule removes its policies from the opposite policy rule.
 
 Order for each detected update: update rules (by the device's policy stack: its strongest policy, then that policy's parents, then the next
-policy and its parents, and so on, then global; at the same place Blocked wins), then severity rules, then the policy's approval settings. Creating or changing a rule applies it at once: waiting patches take
+policy and its parents, and so on, then global; at the same place Blocked wins), then severity and category rules, then the policy's approval settings. Creating or changing a rule applies it at once: waiting patches take
 its verdict, a block also stops approved and failed patches that have not installed, and an approval lifts an earlier rule's block. A
 technician's rejection stands, and deleting a rule changes no decision already made.
 
 | Method | Path | Notes |
 |---|---|---|
-| GET | `/rmm/patch-rules?action=approve\|reject` | `id, action, match_type, match, kind (os\|software\|null), kb, title, global, note, policies [{id, name}], created_at, updated_at, created_by_name`. `kind`, `kb`, and `title` describe the update from what devices reported, for display. Severity rules first. |
+| GET | `/rmm/patch-rules?action=approve\|reject` | `id, action, match_type, match, kind (os\|software\|null), kb, title, global, note, policies [{id, name}], created_at, updated_at, created_by_name`. `kind`, `kb`, and `title` describe the update from what devices reported, for display. Severity rules first, then category rules. |
 | POST | `/rmm/patch-rules` | `{action, match_type (default update), match, global (default true), policy_ids?, note?}` -> `{id, updated}` (device patches changed now) |
 | PATCH | `/rmm/patch-rules/{id}` | `{global?, policy_ids?, note?}` -> `{updated}`. What a rule matches cannot change. |
 | DELETE | `/rmm/patch-rules/{id}` | |

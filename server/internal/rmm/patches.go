@@ -29,37 +29,12 @@ type missingPatch struct {
 	CurrentVersion string  `json:"current_version"`
 	NewVersion     string  `json:"new_version"`
 	RebootRequired bool    `json:"reboot_required"`
+	// Optional is set when Windows Update offers the update only on request (a preview of the next cumulative
+	// update, say). Agents older than the field leave it out.
+	Optional bool `json:"optional"`
 }
 
-// approvalKey maps a patch to the policy approval rule that governs it.
-func approvalKey(p *missingPatch) string {
-	// Agents send short category keys (driver, feature_pack, upgrade, definition, security, ...); Windows
-	// Update's own names ("Feature Packs", "Definition Updates") are accepted too.
-	cat := strings.ReplaceAll(strings.ToLower(p.Category), "_", " ")
-	switch {
-	case strings.Contains(cat, "driver"):
-		return "drivers"
-	case strings.Contains(cat, "feature pack"), strings.Contains(cat, "upgrade"):
-		return "feature_packs"
-	case strings.Contains(cat, "definition"):
-		return "definitions"
-	}
-	switch p.Severity {
-	case "critical", "important", "moderate", "low":
-		return p.Severity
-	}
-	// Microsoft leaves the MSRC severity blank on many updates (cumulative updates in particular), so fall
-	// back to the update classification: Critical Updates count as critical, Security Updates as important.
-	switch {
-	case strings.Contains(cat, "critical"):
-		return "critical"
-	case strings.Contains(cat, "security"):
-		return "important"
-	}
-	return "unspecified"
-}
-
-// decidePatch applies the approval rules (patch_rules.go), then the policy's settings, to a pending patch.
+// decidePatch applies the approval rules (patch_rules.go), then the policy's settings (patch_categories.go), to a pending patch.
 // rules are the rules for the device's policy, strongest first. It returns the new status ("pending" when a
 // technician must decide) and who decided ("rule", "policy", or "").
 func decidePatch(p *missingPatch, ep *effectivePolicy, rules []patchRule, managed map[string]bool) (string, string) {
@@ -97,14 +72,14 @@ func decidePatch(p *missingPatch, ep *effectivePolicy, rules []patchRule, manage
 	if !pc.Enabled {
 		return "pending", ""
 	}
-	key := approvalKey(p)
-	decision, by := pc.Approvals[key], "policy"
-	if severityRuleFor(key, rules) {
+	decision, _ := policyApproval(p, pc.Approvals)
+	by := "policy"
+	if broadRuleFor(p, rules, pc.Approvals) {
 		decision, by = "approve", "rule"
 	}
 	switch decision {
 	case "approve":
-		if deferred(p, pc.DeferDays, key) {
+		if deferred(p, pc.DeferDays) {
 			return "pending", "" // still inside the deferral window; re-evaluated on the next scan
 		}
 		return "approved", by
@@ -193,17 +168,18 @@ func (m *module) ingestPatches(ctx context.Context, deviceID int64, data json.Ra
 				osIDs = append(osIDs, p.UpdateID)
 			} else {
 				swIDs = append(swIDs, p.UpdateID)
+				p.Optional = false // only Windows Update has optional updates
 			}
 			status, by := decidePatch(p, ep, rules, managed)
 			// Keep a technician's or earlier decision; only undecided (pending) rows take the new verdict. A block
 			// rule is the exception: like applyPatchRule, it overrides an approval that has not installed yet.
 			// A failed patch stays failed until someone approves it again.
 			if _, err := tx.Exec(ctx, `insert into device_patches(device_id, update_id, kind, kb, title, severity, category, current_version, new_version,
-					size_bytes, released_at, status, decided_by, reboot_required)
-				values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::text::timestamptz,$12,nullif($13,''),$14)
+					size_bytes, released_at, status, decided_by, reboot_required, optional)
+				values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::text::timestamptz,$12,nullif($13,''),$14,$15)
 				on conflict (device_id, kind, update_id) do update set title = excluded.title, severity = excluded.severity,
 					category = excluded.category, current_version = excluded.current_version, new_version = excluded.new_version,
-					size_bytes = excluded.size_bytes, reboot_required = excluded.reboot_required, updated_at = now(),
+					size_bytes = excluded.size_bytes, reboot_required = excluded.reboot_required, optional = excluded.optional, updated_at = now(),
 					status = case when device_patches.status in ('pending','installed') then excluded.status
 						when excluded.decided_by = 'rule' and excluded.status = 'rejected' and device_patches.status in ('approved','failed') then 'rejected'
 						else device_patches.status end,
@@ -212,7 +188,7 @@ func (m *module) ingestPatches(ctx context.Context, deviceID int64, data json.Ra
 						else device_patches.decided_by end,
 					installed_at = null`,
 				deviceID, p.UpdateID, p.Kind, nz(p.KB), p.Title, p.Severity, nz(p.Category), nz(p.CurrentVersion), nz(p.NewVersion),
-				p.SizeBytes, p.ReleasedAt, status, by, p.RebootRequired); err != nil {
+				p.SizeBytes, p.ReleasedAt, status, by, p.RebootRequired, p.Optional); err != nil {
 				return err
 			}
 		}
@@ -462,7 +438,7 @@ func (m *module) listPatches(w http.ResponseWriter, r *http.Request) error {
 		items, err = m.a.QueryMaps(r.Context(), `select p.kind, p.update_id, max(p.kb) as kb, max(p.title) as title,
 				-- The highest severity any device reports (max() on the text would rank "unspecified" above "critical").
 				(array['unspecified','low','moderate','important','critical'])[max(array_position(array['unspecified','low','moderate','important','critical'], p.severity))] as severity,
-				max(p.category) as category, max(p.new_version) as new_version, max(p.released_at) as released_at,
+				max(p.category) as category, bool_or(p.optional) as optional, max(p.new_version) as new_version, max(p.released_at) as released_at,
 				count(*) as devices,
 				count(*) filter (where p.status = 'pending') as pending, count(*) filter (where p.status = 'approved') as approved,
 				count(*) filter (where p.status = 'rejected') as rejected, count(*) filter (where p.status = 'installed') as installed,

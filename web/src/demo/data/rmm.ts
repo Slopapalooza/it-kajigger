@@ -185,7 +185,12 @@ const policyDefs: PolicyDef[] = [
       ],
       patching: {
         enabled: true, scan_schedule: { type: "daily", time: "11:00" }, install_schedule: { type: "weekly", days: [2, 4], time: "12:30" },
-        approvals: { critical: "approve", important: "manual", moderate: "manual", low: "manual", unspecified: "manual", definitions: "approve", drivers: "reject", feature_packs: "manual" },
+        approvals: {
+          security_critical: "approve", security_important: "manual", security_moderate: "manual", security_low: "manual", security_unspecified: "severity",
+          critical_updates: "approve", rollups: "approve", updates: "manual", service_packs: "manual", feature_packs: "manual", upgrades: "reject",
+          drivers: "reject", definitions: "approve", tools: "manual", optional: "manual",
+          critical: "approve", important: "manual", moderate: "manual", low: "manual", unspecified: "manual",
+        },
         defer_days: 0, reboot: { mode: "if_required", delay_minutes: 30, message: "Your computer will restart in 30 minutes to finish installing updates." },
       },
       third_party: { enabled: true, mode: "managed", schedule: { type: "weekly", days: [3], time: "12:00" }, exclude: [] },
@@ -517,7 +522,7 @@ for (const d of devices) {
 export type PatchRow = {
   id: number; device_id: number; update_id: string; kind: "os" | "software"; kb: string | null; title: string; severity: string; category: string | null;
   current_version: string | null; new_version: string | null; size_bytes: number | null; released_at: string | null; status: string; decided_by: string | null;
-  reboot_required: boolean; error: string | null; detected_at: string | null; installed_at: string | null;
+  reboot_required: boolean; error: string | null; detected_at: string | null; installed_at: string | null; optional?: boolean;
 };
 export const patches: PatchRow[] = [];
 let patchId = 1000;
@@ -536,6 +541,8 @@ const KB = {
   prev: { w11: "KB5068861", w10: "KB5068781", s2022: "KB5068787", s2025: "KB5068861" },
   net: { w11: "KB5070962", w10: "KB5070963", s2022: "KB5070964", s2025: "KB5070962" },
 };
+// Agents report Windows Update's classification by these short keys.
+const agentCategory: Record<string, string> = { "Security Updates": "security", "Update Rollups": "rollup", "Definition Updates": "definition", Drivers: "driver", Updates: "update" };
 const osPatchFailures: Record<number, string> = {
   [SRA_WS103.id]: "0x800f0922: The update could not be installed. The system reserved partition may be too small for this update.",
   [HVD_WS101.id]: "0x80073712: A file Windows Update needs is missing or damaged. Run DISM /Online /Cleanup-Image /RestoreHealth, then scan again.",
@@ -548,7 +555,7 @@ for (const d of devices) {
   const scanned = d.patch_summary.last_scan_at;
   const osRow = (title: string, kb: string | null, severity: string, category: string, sizeMb: number, released: string, status: string, extra: Partial<PatchRow> = {}) =>
     addPatch(d, {
-      update_id: guid(`update:${title}`), kind: "os", kb, title, severity, category, current_version: null, new_version: null, size_bytes: Math.round(sizeMb * MB),
+      update_id: guid(`update:${title}`), kind: "os", kb, title, severity, category: agentCategory[category] ?? category, current_version: null, new_version: null, size_bytes: Math.round(sizeMb * MB),
       released_at: released, status, decided_by: null, reboot_required: category !== "Definition Updates" && category !== "Update Rollups",
       error: null, detected_at: status === "installed" ? null : scanned, installed_at: null, ...extra,
     });
@@ -573,6 +580,12 @@ for (const d of devices) {
   if (isServer(d)) osRow(netTitle, KB.net[fam], "important", "Security Updates", 74, daysAgo(3), "approved", { decided_by: "rule" });
   else if (d.id % 3 === 0) osRow(netTitle, KB.net[fam], "important", "Security Updates", 74, daysAgo(3), "approved", { decided_by: PRIYA.name });
   else osRow(netTitle, KB.net[fam], "important", "Security Updates", 74, daysAgo(3), "pending");
+
+  // The optional preview of next month's cumulative update: the workstation policy holds optional updates for a technician.
+  if (!isServer(d) && d.online) {
+    const previewKb = `KB${Number(KB.cur[fam].slice(2)) + 7}`;
+    osRow(`${ymCur} Cumulative Update Preview for ${os} for x64-based Systems (${previewKb})`, previewKb, "unspecified", "Updates", 910, daysAgo(1), "pending", { optional: true });
+  }
 
   // Malicious Software Removal Tool and the Defender platform.
   osRow("Windows Malicious Software Removal Tool x64 - v5.137 (KB890830)", "KB890830", "unspecified", "Update Rollups", 78, daysAgo(3),
@@ -615,7 +628,8 @@ function patchUpdates(rows: PatchRow[]) {
     const f = g[0]!;
     const count = (s: string) => g.filter((p) => p.status === s).length;
     return {
-      kind: f.kind, update_id: f.update_id, kb: f.kb, title: f.title, severity: f.severity, category: f.category, new_version: f.new_version, released_at: f.released_at,
+      kind: f.kind, update_id: f.update_id, kb: f.kb, title: f.title, severity: f.severity, category: f.category, optional: g.some((p) => !!p.optional),
+      new_version: f.new_version, released_at: f.released_at,
       devices: g.length, pending: count("pending"), approved: count("approved"), rejected: count("rejected"), installed: count("installed"), failed: count("failed"),
     };
   }).sort((a, b) => sevRank.indexOf(a.severity) - sevRank.indexOf(b.severity) || a.title.localeCompare(b.title));
@@ -633,6 +647,10 @@ const patchRules: PatchRuleRow[] = [
   {
     id: 4, action: "reject", match_type: "update", match: guid("update:Intel Corporation - Display - 32.0.101.6979"), kind: "os", kb: null, title: "Intel Corporation - Display - 32.0.101.6979",
     global: false, note: "The imaging bridge is certified on the current display driver only.", policies: [{ id: 4, name: "Clinical workstations" }], created_by: MARCUS.id, created_at: daysAgo(12),
+  },
+  {
+    id: 5, action: "approve", match_type: "category", match: "security:important", kind: "os", kb: null, title: null, global: false,
+    note: "Servers take important security fixes in the Sunday window.", policies: [{ id: 3, name: "Windows servers" }], created_by: ALEX.id, created_at: daysAgo(6),
   },
 ].map((r) => ({ ...r, updated_at: r.created_at, created_by_name: userById(r.created_by)?.name ?? null }));
 
@@ -1496,7 +1514,7 @@ export function register() {
     const b = c.body ?? {};
     const id = newId();
     patchRules.unshift({
-      id, action: b.action, match_type: b.match_type, match: String(b.match ?? "").toLowerCase(), kind: b.match_type === "severity" ? "os" : null, kb: /^kb\d+$/i.test(b.match ?? "") ? String(b.match).toUpperCase() : null,
+      id, action: b.action, match_type: b.match_type, match: String(b.match ?? "").toLowerCase(), kind: b.match_type === "update" ? null : "os", kb: /^kb\d+$/i.test(b.match ?? "") ? String(b.match).toUpperCase() : null,
       title: null, global: !!b.global, note: b.note || null, policies: (b.policy_ids ?? []).map((pid: number) => ({ id: pid, name: policyDef(pid)?.name ?? `Policy ${pid}` })),
       created_by: ALEX.id, created_at: nowIso(), updated_at: nowIso(), created_by_name: ALEX.name,
     });

@@ -139,10 +139,14 @@ heartbeat to the next. The agent leaves out volumes Windows reports as removable
   `icon` is the lowercase hex SHA-256 of the program's icon as a PNG, or null (section 2.4).
   This is the full list; the server replaces what it had.
 - `patches`: `{ scanned_at, missing: [{update_id, kind ("os"|"software"), kb, title, severity ("critical"|"important"|"moderate"|"low"|"unspecified"),
-  category, size_bytes, released_at, current_version, new_version, reboot_required}], recently_installed: [{update_id, kind, kb, title, installed_at}] }`.
+  category, size_bytes, released_at, current_version, new_version, reboot_required, optional}], recently_installed: [{update_id, kind, kb, title, installed_at}] }`.
   `category` is one of `security`, `critical`, `definition`, `rollup`, `service_pack`, `feature_pack`, `upgrade`, `driver`,
   `tool`, `update`, `other`, or `software`. `missing` is the full list of updates not yet installed. OS updates come from the Windows Update Agent
   (`update_id` = `Identity.UpdateID`); software updates come from `choco outdated` (`update_id` = package id).
+  `optional` is true for an update Windows Update offers only on request (its `BrowseOnly` flag), such as a preview of the
+  next cumulative update; the server keeps these apart from their category (policy setting `patching.approvals.optional`).
+  It is false for software updates and when the Windows Update Agent lacks the flag. Agents older than this field leave it
+  out, which the server reads as false.
 - `antivirus`: `{ product: "Microsoft Defender", status: { am_service_enabled, antivirus_enabled, antispyware_enabled,
   realtime_enabled, behavior_monitor_enabled, ioav_enabled, nis_enabled, tamper_protected, running_mode,
   engine_version, product_version, signature_version, signature_updated_at, signature_age_days,

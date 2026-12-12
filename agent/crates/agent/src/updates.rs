@@ -30,6 +30,10 @@ foreach ($u in $result.Updates) {
     $categoryIds = @()
     $categoryNames = @()
     foreach ($c in $u.Categories) { $categoryIds += [string]$c.CategoryID; $categoryNames += [string]$c.Name }
+    # BrowseOnly (IUpdate3): Windows Update offers the update only on request, such as a preview of the next
+    # cumulative update. Older Windows Update Agents lack the property; their updates count as not optional.
+    $browseOnly = $false
+    try { $browseOnly = [bool]$u.BrowseOnly } catch { }
     $missing += @{
         update_id = [string]$u.Identity.UpdateID
         kb = $kb
@@ -41,6 +45,7 @@ foreach ($u in $result.Updates) {
         released_at = (KjUtc $u.LastDeploymentChangeTime)
         reboot_behavior = [int]$u.InstallationBehavior.RebootBehavior
         update_type = [int]$u.Type
+        browse_only = $browseOnly
     }
 }
 $installed = @()
@@ -132,6 +137,7 @@ struct RawUpdate {
     released_at: Option<String>,
     reboot_behavior: i64,
     update_type: i64,
+    browse_only: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -231,6 +237,9 @@ fn os_update_json(u: RawUpdate) -> Option<Value> {
         // RebootBehavior: 0 never, 1 always, 2 "may ask". Nearly every update
         // reports 2, so only "always" is stated as a requirement up front.
         "reboot_required": u.reboot_behavior == 1,
+        // Offered only on request (BrowseOnly): the server holds these apart
+        // from their category, so a preview does not install with the rest.
+        "optional": u.browse_only,
     }))
 }
 
@@ -250,6 +259,7 @@ fn build_inventory(scan: RawScan, outdated: Vec<crate::choco::Outdated>) -> Valu
             "current_version": p.current,
             "new_version": p.available,
             "reboot_required": false,
+            "optional": false,
         }));
     }
     let recently_installed: Vec<Value> = scan
@@ -409,6 +419,10 @@ mod tests {
                 "msrc_severity": "Critical", "category_ids": ["0fa1201d-4330-4fa8-8ae9-b877473b6441"],
                 "category_names": ["Security Updates"], "size_bytes": 123456.0, "released_at": "2024-10-08T00:00:00Z",
                 "reboot_behavior": 1, "update_type": 1
+            }, {
+                "update_id": "1F8FAD5B-D9CB-469F-A165-70867728950E", "kb": "KB5070001", "title": "Cumulative Update Preview",
+                "msrc_severity": "", "category_ids": ["cd5ffd1e-e932-4e3a-bf74-18bf0b1bbd83"], "category_names": ["Updates"],
+                "update_type": 1, "browse_only": true
             }, { "update_id": "garbage", "title": "dropped" }],
             "recently_installed": [{ "update_id": "0f8fad5b-d9cb-469f-a165-70867728950f", "title": "Update (KB5000001)", "installed_at": "2024-10-01T00:00:00Z" }]
         }))
@@ -430,17 +444,22 @@ mod tests {
         let v = build_inventory(scan, outdated);
         assert!(v["scanned_at"].is_string());
         let missing = v["missing"].as_array().expect("missing");
-        assert_eq!(missing.len(), 2, "invalid ids and pinned packages are left out");
+        assert_eq!(missing.len(), 3, "invalid ids and pinned packages are left out");
         assert_eq!(missing[0]["update_id"], "0f8fad5b-d9cb-469f-a165-70867728950e");
         assert_eq!(missing[0]["kind"], "os");
         assert_eq!(missing[0]["severity"], "critical");
         assert_eq!(missing[0]["category"], "security");
         assert_eq!(missing[0]["size_bytes"], 123456);
         assert_eq!(missing[0]["reboot_required"], true);
-        assert_eq!(missing[1]["kind"], "software");
-        assert_eq!(missing[1]["update_id"], "git");
-        assert_eq!(missing[1]["current_version"], "2.45.1");
-        assert_eq!(missing[1]["new_version"], "2.46.0");
+        assert_eq!(missing[0]["optional"], false);
+        assert_eq!(missing[1]["category"], "update");
+        assert_eq!(missing[1]["optional"], true, "a browse-only update is optional");
+        let sw = &missing[2];
+        assert_eq!(sw["kind"], "software");
+        assert_eq!(sw["update_id"], "git");
+        assert_eq!(sw["current_version"], "2.45.1");
+        assert_eq!(sw["new_version"], "2.46.0");
+        assert_eq!(sw["optional"], false);
         for key in [
             "update_id",
             "kind",
@@ -453,12 +472,25 @@ mod tests {
             "current_version",
             "new_version",
             "reboot_required",
+            "optional",
         ] {
-            assert!(missing[0].get(key).is_some() && missing[1].get(key).is_some(), "{key}");
+            assert!(missing.iter().all(|m| m.get(key).is_some()), "{key}");
         }
         let recent = v["recently_installed"].as_array().expect("recent");
         assert_eq!(recent[0]["kb"], "KB5000001");
         assert_eq!(recent[0]["installed_at"], "2024-10-01T00:00:00Z");
+    }
+
+    #[test]
+    fn optional_defaults_to_false() {
+        // A scan without the BrowseOnly property (an older Windows Update
+        // Agent) reports its updates as not optional.
+        let scan: RawScan = serde_json::from_value(json!({
+            "missing": [{ "update_id": "0F8FAD5B-D9CB-469F-A165-70867728950E", "title": "Update", "category_names": ["Updates"] }]
+        }))
+        .expect("raw");
+        let v = build_inventory(scan, Vec::new());
+        assert_eq!(v["missing"][0]["optional"], false);
     }
 
     #[test]
