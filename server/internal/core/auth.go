@@ -1,6 +1,7 @@
 package core
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strconv"
@@ -97,6 +98,13 @@ func (l *loginLimiter) reset(key string) {
 
 var limiter = &loginLimiter{fails: map[string][]time.Time{}}
 
+// newUserPreferences are a new account's UI preferences: What's new counts as seen for the version that is running,
+// so a new technician is not shown notes of releases from before they joined.
+func newUserPreferences() string {
+	b, _ := json.Marshal(map[string]string{"whats_new_seen": version.Version})
+	return string(b)
+}
+
 // GET /auth/status: tells the UI whether first-run setup is needed and who is signed in.
 func (m *module) authStatus(w http.ResponseWriter, r *http.Request) error {
 	var users int
@@ -167,8 +175,9 @@ func (m *module) setup(w http.ResponseWriter, r *http.Request) error {
 	}
 	var id int64
 	// The where-clause makes this a no-op if another request already created a user.
-	err = m.a.DB.QueryRow(r.Context(), `insert into users(email, name, password_hash, role_id)
-		select $1, $2, $3, (select id from roles where builtin = 'admin') where not exists (select 1 from users) returning id`, in.Email, in.Name, hash).Scan(&id)
+	err = m.a.DB.QueryRow(r.Context(), `insert into users(email, name, password_hash, role_id, preferences)
+		select $1, $2, $3, (select id from roles where builtin = 'admin'), $4::text::jsonb where not exists (select 1 from users) returning id`,
+		in.Email, in.Name, hash, newUserPreferences()).Scan(&id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return httpx.Conflict("setup has already been completed")
 	}

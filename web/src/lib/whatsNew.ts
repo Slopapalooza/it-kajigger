@@ -1,0 +1,90 @@
+// What's new: the notes each technician sees once after the server is updated to a release with new features.
+//
+// Add an entry for every release that brings something technicians or administrators will notice, newest first,
+// with the release's exact version. A release without an entry shows nothing. Keep it short: a title and one or two
+// sentences per feature, and only the features someone would act on.
+
+export type WhatsNewItem = {
+  title: string;
+  body: string;
+  /** A page in the app to open, and its link text. */
+  to?: string;
+  link?: string;
+  /** Only administrators see it (instance settings, policies, rollouts). */
+  admin?: boolean;
+};
+
+export type WhatsNewRelease = { version: string; items: WhatsNewItem[] };
+
+export const WHATS_NEW: WhatsNewRelease[] = [
+  {
+    version: "0.1.6",
+    items: [
+      {
+        title: "New Ghost Shell panels come on by themselves",
+        body: "Registry and Files are now on in your existing policies, and panels in later releases come on the same way. To keep a panel off, untick it in the policy's Ghost Shell section.",
+        to: "/policies",
+        link: "Open policies",
+        admin: true,
+      },
+    ],
+  },
+  {
+    version: "0.1.5",
+    items: [
+      {
+        title: "Approve Windows updates by category",
+        body: "A policy can approve or hold each kind of Windows update: security updates by severity, rollups, drivers, feature updates, previews, and more. Patch rules can match a category too.",
+        to: "/patching",
+        link: "Open patching",
+      },
+      {
+        title: "Registry in Ghost Shell",
+        body: "Browse, search, and change a device's registry. Every change is recorded with its before and after, and can be undone.",
+      },
+      {
+        title: "Files in Ghost Shell",
+        body: "Browse a device's drives, download and upload files, rename, and delete. Every transfer is recorded with its SHA-256.",
+      },
+      {
+        title: "Each signed-in user's printers",
+        body: "The Ghost Shell Printers panel now shows the printers a user connected for themselves, with their queues and jobs.",
+      },
+      {
+        title: "Agent 0.1.32",
+        body: "The Registry, Files, and user printers features need agent 0.1.32. Start a rollout to move your devices to it.",
+        to: "/admin/agent-updates",
+        link: "Open agent updates",
+        admin: true,
+      },
+    ],
+  },
+];
+
+/** "0.1.6" as numbers; null for a version that is not a release ("dev", "demo"). A suffix such as "-rc.1" is ignored. */
+export function parseVersion(v: string | undefined | null): number[] | null {
+  const m = /^v?(\d+)\.(\d+)\.(\d+)/.exec(v ?? "");
+  return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+}
+
+export function compareVersions(a: number[], b: number[]): number {
+  for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i]! - b[i]!;
+  return 0;
+}
+
+/** The releases a technician has not seen: newer than `seen` (all of them when unset) and up to the running version.
+ * Each release keeps only the items the technician may see; a release left with none is dropped. */
+export function unseenReleases(running: string | undefined, seen: string | undefined, isAdmin: boolean): WhatsNewRelease[] {
+  const now = parseVersion(running);
+  if (!now) return [];
+  const last = parseVersion(seen);
+  return visibleReleases(isAdmin).filter((r) => {
+    const v = parseVersion(r.version)!;
+    return compareVersions(v, now) <= 0 && (!last || compareVersions(v, last) > 0);
+  });
+}
+
+/** Every release with the items the technician may see, newest first. */
+export function visibleReleases(isAdmin: boolean): WhatsNewRelease[] {
+  return WHATS_NEW.map((r) => ({ ...r, items: r.items.filter((i) => isAdmin || !i.admin) })).filter((r) => r.items.length > 0);
+}

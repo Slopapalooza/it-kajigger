@@ -1,6 +1,6 @@
 import * as Popover from "@radix-ui/react-popover";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { BookOpen, Building2, Check, ChevronDown, ChevronRight, Contact, Globe, KeyRound, LogOut, type LucideIcon, Menu as MenuIcon, Monitor, PanelLeftClose, PanelLeftOpen, Plus, Search, SlidersHorizontal, SquareTerminal, Ticket, UserCog, X } from "lucide-react";
+import { BookOpen, Building2, Check, ChevronDown, ChevronRight, Contact, Globe, KeyRound, LogOut, type LucideIcon, Menu as MenuIcon, Monitor, PanelLeftClose, PanelLeftOpen, Plus, Search, SlidersHorizontal, Sparkles, SquareTerminal, Ticket, UserCog, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Link, NavLink, Outlet, useLocation, useNavigate } from "react-router";
 import { PageBoundary } from "@/components/ErrorPage";
@@ -13,6 +13,7 @@ import { WaitingToasts } from "@/pages/jit/WaitingToasts";
 import { TimerChip } from "@/pages/psa/time";
 import { NAV, navFor, type Counts, type NavLeaf, type NavNode, type NavSection } from "./nav";
 import SystemBanners from "./SystemBanners";
+import WhatsNew from "./WhatsNew";
 
 function useStored<T>(key: string, initial: T): [T, (v: T) => void] {
   const [v, setV] = useState<T>(() => {
@@ -77,6 +78,7 @@ export default function AppShell() {
   const [collapsed, setCollapsed] = useStored("kj.sidebar.collapsed", false);
   const wide = useMediaQuery("(min-width: 1024px)");
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [whatsNew, setWhatsNew] = useState(false);
   const location = useLocation();
   useEffect(() => setMobileOpen(false), [location.pathname]);
   useEffect(() => {
@@ -90,7 +92,7 @@ export default function AppShell() {
     <div className="flex h-screen overflow-hidden">
       <Sidebar rail={collapsed && wide} onToggleRail={() => setCollapsed(!collapsed)} mobileOpen={mobileOpen} onCloseMobile={() => setMobileOpen(false)} />
       <div className="flex min-w-0 flex-1 flex-col">
-        <TopBar onOpenMobile={() => setMobileOpen(true)} />
+        <TopBar onOpenMobile={() => setMobileOpen(true)} onWhatsNew={() => setWhatsNew(true)} />
         <SystemBanners />
         <WaitingToasts />
         <main className="min-h-0 flex-1 overflow-y-auto">
@@ -101,6 +103,7 @@ export default function AppShell() {
           </div>
         </main>
         <AddDeviceDialog />
+        <WhatsNew open={whatsNew} onClose={() => setWhatsNew(false)} />
       </div>
     </div>
   );
@@ -621,7 +624,7 @@ function SideNode({ node, base, isActive, counts, open, toggle }: {
 
 // ---------------------------------------------------------------- top bar
 
-function TopBar({ onOpenMobile }: { onOpenMobile: () => void }) {
+function TopBar({ onOpenMobile, onWhatsNew }: { onOpenMobile: () => void; onWhatsNew: () => void }) {
   const user = useUser();
   const navigate = useNavigate();
   const qc = useQueryClient();
@@ -676,6 +679,7 @@ function TopBar({ onOpenMobile }: { onOpenMobile: () => void }) {
           }
           items={[
             { label: "My account", icon: UserCog, onSelect: () => navigate(scope.to("/account")) },
+            { label: "What's new", icon: Sparkles, onSelect: onWhatsNew },
             "separator",
             { label: "Sign out", icon: LogOut, onSelect: () => void signOut() },
           ]}

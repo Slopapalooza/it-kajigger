@@ -151,8 +151,8 @@ func (m *module) createUser(w http.ResponseWriter, r *http.Request) error {
 	}
 	defer tx.Rollback(r.Context())
 	var id int64
-	if err := tx.QueryRow(r.Context(), `insert into users(email, name, password_hash, role_id) values($1,$2,$3,$4) returning id`,
-		email, name, hash, roleID).Scan(&id); err != nil {
+	if err := tx.QueryRow(r.Context(), `insert into users(email, name, password_hash, role_id, preferences) values($1,$2,$3,$4,$5::text::jsonb) returning id`,
+		email, name, hash, roleID, newUserPreferences()).Scan(&id); err != nil {
 		return err
 	}
 	if err := m.saveClientAccess(r.Context(), tx, id, &in); err != nil {

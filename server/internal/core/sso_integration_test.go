@@ -29,6 +29,7 @@ import (
 	"kajigger/internal/config"
 	"kajigger/internal/db"
 	"kajigger/internal/vault"
+	"kajigger/internal/version"
 )
 
 type fakeIdP struct {
@@ -226,6 +227,11 @@ func TestSSO(t *testing.T) {
 		var subject string
 		if err := a.DB.QueryRow(ctx, `select sso_subject from users where email = $1`, email).Scan(&subject); err != nil || subject != "sub-auto" {
 			t.Fatalf("subject %q, %v", subject, err)
+		}
+		// A new account has seen What's new up to the running version.
+		var seen string
+		if err := a.DB.QueryRow(ctx, `select preferences ->> 'whats_new_seen' from users where email = $1`, email).Scan(&seen); err != nil || seen != version.Version {
+			t.Fatalf("whats_new_seen %q, %v", seen, err)
 		}
 	})
 

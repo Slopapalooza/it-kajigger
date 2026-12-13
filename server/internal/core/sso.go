@@ -390,9 +390,9 @@ func (m *module) ssoUser(ctx context.Context, s ssoSettings, issuer string, cl s
 	if name == "" {
 		name = email
 	}
-	err = m.a.DB.QueryRow(ctx, `insert into users (email, name, role_id, sso_issuer, sso_subject)
-		values ($1, $2, coalesce((select id from roles where id = $3), (select id from roles where builtin = 'readonly')), $4, $5) returning id`,
-		email, name, s.DefaultRoleID, issuer, cl.Subject).Scan(&id)
+	err = m.a.DB.QueryRow(ctx, `insert into users (email, name, role_id, sso_issuer, sso_subject, preferences)
+		values ($1, $2, coalesce((select id from roles where id = $3), (select id from roles where builtin = 'readonly')), $4, $5, $6::text::jsonb) returning id`,
+		email, name, s.DefaultRoleID, issuer, cl.Subject, newUserPreferences()).Scan(&id)
 	if err != nil {
 		return 0, "", err
 	}

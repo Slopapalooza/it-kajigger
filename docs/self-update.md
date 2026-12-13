@@ -49,6 +49,11 @@ Release 0.1.0 also lists its agent and tray builds under `agent_builds` (section
   a new key; keep an offline copy.
 - Publishing: `git tag -a v1.4.0 -m "release notes"` and push the tag. The annotation becomes the release notes,
   followed by the two pinned image lines for manual installs.
+- What's new: a release with features technicians or administrators will notice adds an entry to
+  `web/src/lib/whatsNew.ts` under its exact version before it is tagged. After an update, each technician sees the
+  entries newer than the last version they saw, once (the preference `whats_new_seen`); new accounts start at the
+  running version. The account menu's What's new opens the recent entries again. A release without an entry shows
+  nothing.
 - While the repository is private, the server needs a GitHub token (Administration > Server updates > Settings)
   that can read the repository's releases and packages (a classic token with `repo` and `read:packages`). The
   server uses it for the check, and hands it to the updater for the image download from ghcr.io only. Once the
