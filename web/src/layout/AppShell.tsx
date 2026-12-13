@@ -653,11 +653,11 @@ function TopBar({ onOpenMobile, onWhatsNew }: { onOpenMobile: () => void; onWhat
     navigate("/login");
   };
   return (
-    <header className="relative flex h-14 shrink-0 items-center gap-2 border-b border-ink-200 bg-white px-3 sm:px-4 print:hidden">
+    <header className="relative flex h-14 shrink-0 items-center gap-1.5 border-b border-ink-200 bg-white px-3 sm:gap-2 sm:px-4 print:hidden">
       <Button variant="ghost" icon={MenuIcon} aria-label="Open navigation" className="lg:hidden" onClick={onOpenMobile} />
       {!single && <ClientSwitcher />}
       <GlobalSearch mobileOpen={searching} onMobileClose={() => setSearching(false)} />
-      <div className="ml-auto flex items-center gap-1.5">
+      <div className="ml-auto flex shrink-0 items-center gap-1 sm:gap-1.5">
         <Button variant="ghost" icon={Search} aria-label="Search" className="sm:hidden" onClick={() => setSearching(true)} />
         <TimerChip />
         {newMenu.length > 0 && (
@@ -668,7 +668,7 @@ function TopBar({ onOpenMobile, onWhatsNew }: { onOpenMobile: () => void; onWhat
         )}
         <Menu
           trigger={
-            <button className="flex items-center gap-2 rounded-md py-1 pr-1.5 pl-1 hover:bg-ink-100" aria-label="Account menu">
+            <button className="flex items-center gap-2 rounded-full hover:bg-ink-100 md:rounded-md md:py-1 md:pr-1.5 md:pl-1" aria-label="Account menu">
               <span className="flex size-8 items-center justify-center rounded-full bg-ink-800 text-xs font-semibold text-white">{initials(user.name)}</span>
               <span className="hidden text-left leading-tight md:block">
                 <span className="block text-[13px] font-medium text-ink-900">{user.name}</span>
@@ -712,18 +712,18 @@ function ClientSwitcher() {
     navigate((id ? `/c/${id}` : "") + (keep === "/" ? "" : keep) || "/");
   };
   return (
-    <div className="flex items-center gap-1">
+    <div className="flex min-w-0 items-center gap-1">
       <Popover.Root open={open} onOpenChange={setOpen}>
         <Popover.Trigger asChild>
           <button
             className={cx(
-              "flex h-9 max-w-[38vw] items-center gap-2 rounded-lg border px-2.5 text-sm font-medium transition-colors sm:max-w-72 sm:px-3",
+              "flex h-9 max-w-[38vw] min-w-0 items-center gap-2 rounded-lg border px-2.5 text-sm font-medium transition-colors sm:max-w-72 sm:px-3",
               scope.clientId ? "border-brand-300 bg-brand-50 text-brand-800 hover:bg-brand-100" : "border-ink-200 bg-white text-ink-700 hover:bg-ink-50",
             )}
           >
             <Building2 className="size-4 shrink-0" />
             <span className="truncate">{scope.clientId ? (scope.client?.name ?? "…") : "All clients"}</span>
-            <ChevronDown className="size-4 shrink-0 opacity-60" />
+            <ChevronDown className="size-4 shrink-0 opacity-60 max-sm:hidden" />
           </button>
         </Popover.Trigger>
         <Popover.Portal>
@@ -760,7 +760,7 @@ function ClientSwitcher() {
       </Popover.Root>
       {scope.clientId && (
         <Tooltip content="Show all clients">
-          <button onClick={() => go()} aria-label="Clear client filter" className="flex size-8 items-center justify-center rounded-full bg-ink-100 text-ink-500 hover:bg-ink-200 hover:text-ink-800">
+          <button onClick={() => go()} aria-label="Clear client filter" className="flex size-8 shrink-0 items-center max-sm:hidden justify-center rounded-full bg-ink-100 text-ink-500 hover:bg-ink-200 hover:text-ink-800">
             <X className="size-4" />
           </button>
         </Tooltip>

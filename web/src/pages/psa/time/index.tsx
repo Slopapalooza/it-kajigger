@@ -83,7 +83,7 @@ export function TimerChip() {
     <>
       <Tooltip content={`Timer: ${what}. Click to stop and log the time.`}>
         <button type="button" onClick={() => setStopping(true)}
-          className="inline-flex h-8 items-center gap-1.5 rounded-md border border-emerald-200 bg-emerald-50 px-2.5 text-[13px] font-medium text-emerald-800 tabular-nums hover:bg-emerald-100">
+          className="inline-flex h-8 items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50 px-2 text-[13px] font-medium text-emerald-800 tabular-nums hover:bg-emerald-100 sm:gap-1.5 sm:px-2.5">
           <span className="size-2 animate-pulse rounded-full bg-emerald-500" />{clock(seconds)}
         </button>
       </Tooltip>
