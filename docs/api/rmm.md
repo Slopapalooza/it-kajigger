@@ -803,7 +803,8 @@ The Files panel of a Ghost Shell workspace (`docs/ghost-shell.md`; the agent sid
 open. Every route answers 409 `AgentTooOld` when the device's agent is older than 0.1.32 (the workspace's
 `files_supported` is then false), and 403 `PolicyDenied` when the workspace does not include the `files` panel, or
 holds it read-only and the route changes something. The policy section `ghost` lists `files` in `read` and `write`
-by default; a policy that names its panels gains it only when an administrator adds it.
+by default, and a policy that names its panels gained it when its server first started on 0.1.6 (see "New panels"
+in `docs/ghost-shell.md`).
 
 Browsing and changes go through `POST /rmm/ghost/{wid}/call` like every panel: `files.drives`, `files.list`,
 `files.properties`, `files.hash`, `files.rename`, and `files.delete`, with the parameters and results of protocol
@@ -828,8 +829,8 @@ in the path is checked like every record.
 The Registry panel of a Ghost Shell workspace (`docs/ghost-shell.md`; the agent side is section 11.5 of
 `docs/agent-protocol.md`). The routes below, like `/call`, are for the technician who opened the workspace while it is
 open, and answer 403 `PolicyDenied` when the workspace does not include the `registry` panel, or holds it read-only and
-the route changes something. The policy section `ghost` lists `registry` in `read` and `write` by default; a policy
-that names its panels gains it only when an administrator adds it.
+the route changes something. The policy section `ghost` lists `registry` in `read` and `write` by default, and a policy
+that names its panels gained it when its server first started on 0.1.6 (see "New panels" in `docs/ghost-shell.md`).
 
 Browsing and changes go through `POST /rmm/ghost/{wid}/call` like every panel: `registry.list`, `registry.value`,
 `registry.search`, `registry.search_cancel`, `registry.create_key`, `registry.set_value`, `registry.rename_value`,

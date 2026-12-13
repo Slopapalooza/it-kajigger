@@ -16,6 +16,12 @@ gates in "Order of work", F9 included.
   checked calls, change records written before sending, Check now, the terminal relay with long polls, resume after
   a reconnect, expiry on both sides, revoke, the kill switches, the policy section `ghost` (on by default since
   2026-11-29), audit log and device activity entries.
+- **New panels**: a policy that names its panels (`read`, `write`) would keep a panel added by a later release off.
+  Instead, the server adds each new panel to those lists once, when it first starts on that release: to `read`, and
+  to `write` when the panel can change things by default (`ghostPanels` and `ghostDefaultWrite` in
+  `server/internal/rmm/ghost.go`). The setting `ghost_panels_added` records which panels were added, so a policy that
+  turns one off afterwards keeps it off, and the audit log names the policies that changed. Registry and Files (0.1.5)
+  were the first: they came on in existing policies with 0.1.6.
 - **Web UI**: the Ghost Shell button and dialog on the device page, the workspace page with the Events, Services,
   Printers, Processes, Terminal, and Changes and results panels, RMM › Ghost Shell workspaces, and the Ghost Shell
   policy section. The device page's Terminal and Services tabs are gone: the Ghost Shell terminal and Services panel

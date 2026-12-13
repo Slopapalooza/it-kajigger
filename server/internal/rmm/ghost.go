@@ -84,7 +84,12 @@ var ghostOps = map[string]struct {
 	"files.upload":             {"files", true},
 }
 
+// ghostPanels are the Ghost Shell panels. A panel added here comes on in existing policies by itself
+// (addNewGhostPanels); list it in ghostDefaultWrite too when it can change things by default.
 var ghostPanels = []string{"events", "services", "printers", "processes", "registry", "files"}
+
+// ghostDefaultWrite are the panels that can change things where a policy does not say.
+var ghostDefaultWrite = []string{"services", "printers", "processes", "registry", "files"}
 
 // GhostPolicy is the policy section "ghost". Read it through resolved(), which fills in the defaults.
 type GhostPolicy struct {
@@ -118,7 +123,7 @@ func (g GhostPolicy) resolved() GhostPolicy {
 	}
 	g.Read = known(g.Read)
 	if g.Write == nil {
-		g.Write = []string{"services", "printers", "processes", "registry", "files"}
+		g.Write = slices.Clone(ghostDefaultWrite)
 	}
 	write := []string{}
 	for _, p := range known(g.Write) {
