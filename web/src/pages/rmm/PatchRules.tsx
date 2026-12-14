@@ -3,12 +3,13 @@
 import { useQuery } from "@tanstack/react-query";
 import { Ban, CheckCheck, Pencil, Plus, Trash2 } from "lucide-react";
 import { useEffect, useState, type FormEvent, type ReactNode } from "react";
+import { LevelSlider, PATCH_LEVELS } from "@/components/LevelSlider";
 import { DataTable, type Column } from "@/components/table";
 import { Badge, Button, Checkbox, EmptyState, ErrorNote, Field, HelpTip, Input, Loading, Modal, Select, Tooltip, useFeedback } from "@/components/ui";
 import { api, errorMessage, type List } from "@/lib/api";
 import { plural } from "@/lib/format";
 import { useCan, useInvalidate } from "@/lib/scope";
-import { Segmented } from "../automation/shared";
+import { NumberInput, Segmented } from "../automation/shared";
 import { DEVICE_CLASSES } from "../automation/policy/types";
 import { useAll, useLocalList } from "./lists";
 import { Ago, dash, LabelBadge, patchSeverityTone } from "./parts";
@@ -19,17 +20,13 @@ export type RuleAction = "approve" | "reject";
 export type PatchRule = {
   id: number; action: RuleAction; match_type: "update" | "severity" | "category"; match: string; kind: "os" | "software" | null; kb: string | null; title: string | null;
   global: boolean; note: string | null; policies: { id: number; name: string }[]; created_at: string; updated_at: string; created_by_name: string | null;
+  /** Severity and category rules: also approves optional and preview updates a policy holds back. */
+  optional: boolean;
+  /** Severity and category rules: days after release before the approval takes effect; null waits each policy's deferral. */
+  defer_days: number | null;
 };
 
 export type RuleScope = { global: boolean; policy_ids: number[] };
-
-const SEVERITIES = [
-  { value: "critical", label: "Critical" },
-  { value: "important", label: "Important" },
-  { value: "moderate", label: "Moderate" },
-  { value: "low", label: "Low" },
-  { value: "unspecified", label: "Unspecified (no rating)" },
-];
 
 const severityLabel: Record<string, string> = { critical: "Critical", important: "Important", moderate: "Moderate", low: "Low", unspecified: "Unspecified" };
 
@@ -48,11 +45,29 @@ const CATEGORIES = [
 ];
 const categoryLabel = Object.fromEntries(CATEGORIES.map((c) => [c.value, c.label]));
 
-/** A category rule's match: "rollups", or "security:important" for one severity in the category. */
+/** A category rule's match: "rollups", "security:important+" for Important and above in the category, or
+ * "security:important" for that one severity (rules saved before 0.1.7). */
 const splitCategory = (match: string) => {
   const [category = "", severity = ""] = match.split(":");
   return { category, severity };
 };
+
+/** What a rule's severity covers: "important+" is Important and above; "important" alone, saved before 0.1.7, is that
+ * one severity. Critical is the same either way. `every` is set for every severity. */
+function ruleSeverity(sev: string) {
+  const andAbove = sev.endsWith("+");
+  const key = andAbove ? sev.slice(0, -1) : sev;
+  const label = severityLabel[key] ?? key;
+  return { key, label, every: !sev || (andAbove && key === "unspecified"), qualifier: key === "critical" ? "" : andAbove ? "and above" : "only" };
+}
+
+/** A broad rule's options in words, or "" for the defaults (each policy's deferral, optional updates left to it). */
+function ruleOptions(rule: Pick<PatchRule, "optional" | "defer_days">): string {
+  return [
+    rule.defer_days === null ? "" : rule.defer_days === 0 ? "No deferral" : `${plural(rule.defer_days, "day")} after release`,
+    rule.optional ? "Optional and preview updates too" : "",
+  ].filter(Boolean).join(" · ");
+}
 
 const classLabel = Object.fromEntries(DEVICE_CLASSES.map((c) => [c.value, c.label]));
 
@@ -117,14 +132,26 @@ export function ScopePicker({ value, onChange }: { value: RuleScope; onChange: (
 }
 
 /** What a rule covers: a severity or category of Windows updates, or one update by title with its KB or package ID. */
-function RuleTarget({ rule }: { rule: PatchRule }) {
+function RuleTarget({ rule, options = true }: { rule: PatchRule; options?: boolean }) {
   if (rule.match_type === "severity" || rule.match_type === "category") {
     const { category, severity } = rule.match_type === "severity" ? { category: "", severity: rule.match } : splitCategory(rule.match);
+    const sev = ruleSeverity(severity);
+    const extra = options ? ruleOptions(rule) : "";
     return (
-      <span className="inline-flex items-center gap-2 whitespace-nowrap">
-        {severity && <LabelBadge value={severity} tones={patchSeverityTone} />}
-        <span className="font-medium text-ink-900">{category ? categoryLabel[category] ?? category : "Windows updates"}</span>
-      </span>
+      <div>
+        <span className="inline-flex items-center gap-2 whitespace-nowrap">
+          <span className="font-medium text-ink-900">{category ? categoryLabel[category] ?? category : "Windows updates"}</span>
+          {sev.every ? (
+            <span className="text-[12.5px] text-ink-500">any severity</span>
+          ) : (
+            <span className="inline-flex items-center gap-1.5">
+              <LabelBadge value={sev.key} tones={patchSeverityTone} />
+              {sev.qualifier && <span className="text-[12.5px] text-ink-600">{sev.qualifier}</span>}
+            </span>
+          )}
+        </span>
+        {extra && <div className="text-[12px] text-ink-500">{extra}</div>}
+      </div>
     );
   }
   if (!rule.title) {
@@ -174,7 +201,9 @@ function RuleDialog({ action, rule, open, onClose }: { action: RuleAction; rule:
   const approve = action === "approve";
   const [matchType, setMatchType] = useState<"severity" | "update">("severity");
   const [category, setCategory] = useState("");
-  const [severity, setSeverity] = useState("critical");
+  const [level, setLevel] = useState(TOP);
+  const [optional, setOptional] = useState(false);
+  const [deferDays, setDeferDays] = useState<number | null>(null);
   const [match, setMatch] = useState("");
   const [scope, setScope] = useState<RuleScope>({ global: true, policy_ids: [] });
   const [note, setNote] = useState("");
@@ -184,26 +213,34 @@ function RuleDialog({ action, rule, open, onClose }: { action: RuleAction; rule:
     if (!open) return;
     setMatchType(approve && rule?.match_type !== "update" ? "severity" : "update");
     setCategory("");
-    setSeverity("critical");
+    setLevel(TOP);
+    setOptional(rule?.optional ?? false);
+    setDeferDays(rule?.defer_days ?? null);
     setMatch("");
     setScope(rule ? { global: rule.global, policy_ids: rule.policies.map((p) => p.id) } : { global: true, policy_ids: [] });
     setNote(rule?.note ?? "");
     setError(null);
   }, [open, rule, approve]);
 
-  // By severity alone, by category (any severity), or by category and severity.
+  // By severity alone, by category (every severity), or by category and a severity and above. Critical and above is
+  // Critical; Unspecified and above in a category is the category alone.
+  const sev = PATCH_LEVELS[level]!.key;
   const target = () =>
     matchType === "update"
       ? { match_type: "update", match: match.trim() }
       : category
-        ? { match_type: "category", match: severity ? `${category}:${severity}` : category }
-        : { match_type: "severity", match: severity };
+        ? { match_type: "category", match: level === 0 ? category : `${category}:${sev}+` }
+        : { match_type: "severity", match: level === TOP ? sev : `${sev}+` };
+  const broad = rule ? rule.match_type !== "update" : approve && matchType === "severity";
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     setBusy(true);
     setError(null);
     try {
-      const body = { global: scope.global, policy_ids: scope.global ? [] : scope.policy_ids, note: note.trim() };
+      const body = {
+        global: scope.global, policy_ids: scope.global ? [] : scope.policy_ids, note: note.trim(),
+        ...(broad ? { optional, defer_days: deferDays } : {}),
+      };
       const res = rule
         ? await api.patch<{ updated: number }>(`/rmm/patch-rules/${rule.id}`, body)
         : await api.post<{ updated: number }>("/rmm/patch-rules", { ...body, action, ...target() });
@@ -218,7 +255,7 @@ function RuleDialog({ action, rule, open, onClose }: { action: RuleAction; rule:
     }
   };
 
-  const ready = scopeReady(scope) && (rule || matchType === "severity" || match.trim());
+  const ready = scopeReady(scope) && (rule || matchType === "severity" || match.trim()) && (!broad || deferDays === null || Number.isInteger(deferDays));
   return (
     <Modal
       open={open}
@@ -236,7 +273,7 @@ function RuleDialog({ action, rule, open, onClose }: { action: RuleAction; rule:
     >
       <form id="patch-rule-form" onSubmit={submit} className="space-y-4">
         {rule ? (
-          <Group label={approve ? "Approves" : "Blocks"}><RuleTarget rule={rule} /></Group>
+          <Group label={approve ? "Approves" : "Blocks"}><RuleTarget rule={rule} options={false} /></Group>
         ) : (
           <>
             {approve && (
@@ -260,24 +297,30 @@ function RuleDialog({ action, rule, open, onClose }: { action: RuleAction; rule:
                     onChange={(e) => {
                       const next = e.target.value;
                       setCategory(next);
-                      // Most updates outside security updates carry no severity, so those start at Any severity.
-                      if (!next && !severity) setSeverity("critical");
-                      else if (next && next !== "security") setSeverity("");
+                      // Most updates outside security and critical updates carry no severity, so those start at every
+                      // severity; the rest start at Critical.
+                      setLevel(next && next !== "security" && next !== "critical_updates" ? 0 : TOP);
                     }}
                   >
                     <option value="">Any category</option>
                     {CATEGORIES.map((c) => <option key={c.value} value={c.value}>{c.label}</option>)}
                   </Select>
                 </Field>
-                <Field
-                  label="Severity"
-                  help="The severity Microsoft gave the update; most updates other than security updates have none (Unspecified). Approved updates still wait out each policy's deferral, except definition updates, and optional updates a policy holds for a technician stay held."
+                <Group
+                  label={
+                    <span className="inline-flex items-center gap-1">
+                      Severity
+                      <HelpTip>
+                        The rule approves the chosen severity and every one above it. Microsoft rates security updates; most other updates have no
+                        rating (Unspecified). As in a policy&apos;s Approval by severity, an unrated security update counts as Important and an
+                        unrated critical update as Critical.
+                      </HelpTip>
+                    </span>
+                  }
                 >
-                  <Select value={severity} onChange={(e) => setSeverity(e.target.value)}>
-                    {category && <option value="">Any severity</option>}
-                    {SEVERITIES.map((s) => <option key={s.value} value={s.value}>{s.label}</option>)}
-                  </Select>
-                </Field>
+                  <LevelSlider label="Approve updates at or above this severity" labels={PATCH_LEVELS.map((l) => l.label)} level={level} onChoose={setLevel} />
+                  <p className="mt-2 text-[12.5px] text-ink-600">{levelSentence(category, level)}</p>
+                </Group>
               </>
             ) : (
               <Field label="KB number or package ID" required hint="For a Windows update, the KB number (KB5046617). For software, the Chocolatey package ID (googlechrome).">
@@ -286,6 +329,7 @@ function RuleDialog({ action, rule, open, onClose }: { action: RuleAction; rule:
             )}
           </>
         )}
+        {broad && <RuleOptions optional={optional} onOptional={setOptional} deferDays={deferDays} onDeferDays={setDeferDays} />}
         <ScopePicker value={scope} onChange={setScope} />
         <Field label="Note">
           <Input value={note} maxLength={500} onChange={(e) => setNote(e.target.value)} placeholder={approve ? "Optional" : "Optional, for example: breaks the label printers"} />
@@ -293,6 +337,82 @@ function RuleDialog({ action, rule, open, onClose }: { action: RuleAction; rule:
         <ErrorNote error={error} />
       </form>
     </Modal>
+  );
+}
+
+/** The slider's top stop, Critical. */
+const TOP = PATCH_LEVELS.length - 1;
+
+/** What a new rule at this level approves, in a sentence. */
+function levelSentence(category: string, level: number): string {
+  const what = category ? (categoryLabel[category] ?? category).toLowerCase() : "Windows updates";
+  if (level === 0) {
+    return category
+      ? `Approves every ${what.replace(/s$/, "")}, whatever its severity.`
+      : "Approves Windows updates of every severity, except drivers, feature packs, upgrades, and definition updates; each policy decides those.";
+  }
+  const names = PATCH_LEVELS.slice(level).map((l) => l.label).reverse();
+  const list = names.length <= 2 ? names.join(" and ") : `${names.slice(0, -1).join(", ")}, and ${names.at(-1)}`;
+  return `Approves ${list} ${what}.`;
+}
+
+/** A broad rule's options, as a policy offers them: optional and preview updates, and the deferral. */
+function RuleOptions({ optional, onOptional, deferDays, onDeferDays }: {
+  optional: boolean; onOptional: (v: boolean) => void; deferDays: number | null; onDeferDays: (v: number | null) => void;
+}) {
+  return (
+    <>
+      <Group
+        label={
+          <span className="inline-flex items-center gap-1">
+            Optional and preview updates
+            <HelpTip>
+              Updates Windows Update offers only on request, such as the preview of next month&apos;s cumulative update. A policy can hold them
+              for a technician or reject them (its Optional and preview updates setting). Approve them too approves them anyway.
+            </HelpTip>
+          </span>
+        }
+      >
+        <Segmented<"policy" | "approve">
+          label="Optional and preview updates"
+          value={optional ? "approve" : "policy"}
+          onChange={(v) => onOptional(v === "approve")}
+          options={[{ value: "policy", label: "Each policy decides" }, { value: "approve", label: "Approve them too" }]}
+        />
+      </Group>
+      <Group
+        label={
+          <span className="inline-flex items-center gap-1">
+            Deferral
+            <HelpTip>
+              Approved updates wait this many days after their release before they install, so problems other people run into surface first.
+              Definition updates never wait. When several rules approve an update, the shortest wait applies.
+            </HelpTip>
+          </span>
+        }
+        hint={deferDays === null ? "Waits out the deferral of each device's policy." : deferDays === 0 ? "Installs at the first install window after release." : undefined}
+      >
+        <div className="flex flex-wrap items-center gap-2">
+          <Segmented<"policy" | "own">
+            label="Deferral"
+            value={deferDays === null ? "policy" : "own"}
+            onChange={(v) => onDeferDays(v === "policy" ? null : 0)}
+            options={[{ value: "policy", label: "Each policy's" }, { value: "own", label: "Its own" }]}
+          />
+          {deferDays !== null && (
+            <NumberInput
+              ariaLabel="Days after release"
+              value={deferDays}
+              min={0}
+              max={365}
+              suffix="days after release"
+              keepWhenEmpty
+              onChange={(n) => onDeferDays(n === undefined ? 0 : Math.round(n))}
+            />
+          )}
+        </div>
+      </Group>
+    </>
   );
 }
 
@@ -323,11 +443,11 @@ export function PatchRules({ action }: { action: RuleAction }) {
   const [dialog, setDialog] = useState<{ rule: PatchRule | null } | null>(null);
 
   const describe = (r: PatchRule) => {
-    if (r.match_type === "severity") return `${severityLabel[r.match] ?? r.match} Windows updates`;
-    if (r.match_type === "category") {
-      const { category, severity } = splitCategory(r.match);
-      const what = categoryLabel[category] ?? category;
-      return severity ? `${severityLabel[severity] ?? severity} ${what.toLowerCase()}` : what;
+    if (r.match_type === "severity" || r.match_type === "category") {
+      const { category, severity } = r.match_type === "severity" ? { category: "", severity: r.match } : splitCategory(r.match);
+      const what = category ? categoryLabel[category] ?? category : "Windows updates";
+      const sev = ruleSeverity(severity);
+      return sev.every ? `${what}, any severity` : `${what}, ${[sev.label, sev.qualifier].filter(Boolean).join(" ")}`;
     }
     return r.kb || r.title || r.match;
   };
@@ -380,7 +500,7 @@ export function PatchRules({ action }: { action: RuleAction }) {
             {list.q
               ? null
               : approve
-                ? "Approve every Windows update of a severity or category, or one update, on all devices or on chosen policies. Rules come before each policy's approval settings."
+                ? "Approve Windows updates from a severity up, of a category, or both, or one update, on all devices or on chosen policies. Rules come before each policy's approval settings."
                 : "A blocked update is never installed on devices in the rule's scope, whatever their policy says."}
           </EmptyState>
         }

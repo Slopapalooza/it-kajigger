@@ -1,5 +1,6 @@
-import { useRef, type KeyboardEvent, type PointerEvent, type ReactNode } from "react";
-import { cx, HelpTip } from "@/components/ui";
+import { type ReactNode } from "react";
+import { LevelSlider } from "@/components/LevelSlider";
+import { HelpTip } from "@/components/ui";
 import { Segmented, type SegOption } from "../../shared";
 import { BoolSetting, ChoiceSetting, NumberSetting, PanelHeader, ScheduleSetting, Section, Setting, TextSetting, useSectionValue, WindowsOnlyNote } from "../frame";
 
@@ -94,7 +95,7 @@ function CategoryApprovals({ value, set, disabled }: { value: Approvals | undefi
       {row({
         key: "optional",
         label: "Optional and preview updates",
-        help: "Updates Windows Update offers only on request, such as the preview of next month's cumulative update. Manual holds them for a technician even where their category approves them; Reject never installs them. Follow category decides them like any other update. Agent 0.1.31 and older do not report which updates are optional.",
+        help: "Updates Windows Update offers only on request, such as the preview of next month's cumulative update. Manual holds them for a technician even where their category approves them; Reject never installs them. Follow category decides them like any other update. An auto approve rule set to approve optional updates too approves them anyway. Agent 0.1.31 and older do not report which updates are optional.",
       }, OPTIONAL)}
     </div>
   );
@@ -126,107 +127,6 @@ function stopOf(decisions: (string | undefined)[]): number | null {
   return null;
 }
 
-/** A slider over severities (lowest first) and a last stop, None. `decisions` color each stop; `level` is null for a
- * mix the slider cannot show, which hides the handle. */
-function LevelSlider({ labels, decisions, level, onChoose, disabled, label: aria }: {
-  labels: string[]; decisions: (string | undefined)[]; level: number | null; onChoose: (t: number) => void; disabled: boolean; label: string;
-}) {
-  const none = labels.length;
-  const track = useRef<HTMLDivElement>(null);
-  const choose = (t: number) => {
-    if (!disabled && t !== level) onChoose(t);
-  };
-  const stopAt = (clientX: number) => {
-    const r = track.current!.getBoundingClientRect();
-    return Math.round(Math.min(1, Math.max(0, (clientX - r.left) / r.width)) * none);
-  };
-  const onPointer = (e: PointerEvent<HTMLDivElement>) => {
-    if (disabled || (e.type === "pointermove" && !e.currentTarget.hasPointerCapture(e.pointerId))) return;
-    if (e.type === "pointerdown") {
-      e.currentTarget.setPointerCapture(e.pointerId);
-      e.currentTarget.focus();
-    }
-    choose(stopAt(e.clientX));
-  };
-  const onKey = (e: KeyboardEvent<HTMLDivElement>) => {
-    const cur = level ?? none;
-    const next = ({ ArrowLeft: cur - 1, ArrowDown: cur - 1, ArrowRight: cur + 1, ArrowUp: cur + 1, Home: 0, End: none } as Record<string, number>)[e.key];
-    if (next === undefined) return;
-    e.preventDefault();
-    choose(Math.min(none, Math.max(0, next)));
-  };
-  const at = (t: number) => `${(t / none) * 100}%`;
-  const stopLabel = (t: number) => (t === none ? "None" : labels[t]!);
-  const decision = (t: number) => (t === none ? null : decisions[t]);
-  return (
-    <div className="max-w-xl">
-      <div
-        role="slider"
-        tabIndex={disabled ? -1 : 0}
-        aria-label={aria}
-        aria-valuemin={0}
-        aria-valuemax={none}
-        aria-valuenow={level ?? undefined}
-        aria-valuetext={level === null ? "A custom mix" : level === none ? "None" : `${stopLabel(level)} ${level === none - 1 ? "only" : "and above"}`}
-        aria-disabled={disabled || undefined}
-        onPointerDown={onPointer}
-        onPointerMove={onPointer}
-        onKeyDown={onKey}
-        style={{ marginInline: `calc(100% / ${2 * (none + 1)})` }}
-        className={cx(
-          "relative h-7 touch-none rounded outline-none select-none",
-          disabled ? "opacity-70" : "cursor-pointer focus-visible:ring-2 focus-visible:ring-brand-500 focus-visible:ring-offset-4",
-        )}
-      >
-        <div ref={track} className="absolute inset-x-0 top-1/2 h-1.5 -translate-y-1/2 rounded-full bg-ink-200" />
-        {level !== null && level < none && (
-          <div className="absolute top-1/2 h-1.5 -translate-y-1/2 rounded-full bg-emerald-500" style={{ left: at(level), right: `calc(100% - ${at(none - 1)})` }} />
-        )}
-        {Array.from({ length: none + 1 }, (_, t) => {
-          const d = decision(t);
-          return (
-            <span
-              key={t}
-              className={cx(
-                "absolute top-1/2 size-2.5 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-white",
-                d === "approve" ? "bg-emerald-500" : d === "reject" ? "bg-red-500" : "bg-ink-300",
-              )}
-              style={{ left: at(t) }}
-            />
-          );
-        })}
-        {level !== null && (
-          <span
-            className="absolute top-1/2 size-5 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-white bg-brand-600 shadow-[0_1px_3px_rgb(0_0_0/0.3)] transition-[left] duration-100"
-            style={{ left: at(level) }}
-          />
-        )}
-      </div>
-      <div className="mt-1 grid text-center text-[10.5px] leading-tight sm:text-[11.5px]" style={{ gridTemplateColumns: `repeat(${none + 1}, minmax(0, 1fr))` }}>
-        {Array.from({ length: none + 1 }, (_, t) => {
-          const d = decision(t);
-          return (
-            <button
-              key={t}
-              type="button"
-              tabIndex={-1}
-              disabled={disabled}
-              onClick={() => choose(t)}
-              className={cx(
-                "whitespace-nowrap",
-                t === level ? "font-semibold text-ink-900" : d === "approve" ? "text-emerald-700" : d === "reject" ? "text-red-700" : "text-ink-500",
-                !disabled && "enabled:hover:text-ink-900",
-              )}
-            >
-              {stopLabel(t)}
-            </button>
-          );
-        })}
-      </div>
-    </div>
-  );
-}
-
 // Approval by severity: the severities from Unspecified up to Critical. A severity without a setting waits for a
 // technician, as the server treats it.
 const LEVELS = ["unspecified", "low", "moderate", "important", "critical"];
@@ -252,6 +152,7 @@ function SeverityLevel({ value, set, disabled }: { value: Approvals | undefined;
       <LevelSlider
         label="Approve updates at or above this severity"
         labels={LEVELS.map(label)}
+        none
         decisions={LEVELS.map((k) => value?.[k] ?? "manual")}
         level={level}
         disabled={disabled}
@@ -329,6 +230,7 @@ function SecurityApprovals({ value, set, disabled }: { value: Approvals | undefi
           <LevelSlider
             label="Approve security updates at or above this severity"
             labels={SEC_LEVELS.map(label)}
+            none
             decisions={SEC_LEVELS.map((k) => value?.[`security_${k}`])}
             level={level}
             disabled={disabled}

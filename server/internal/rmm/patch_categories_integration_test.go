@@ -194,3 +194,179 @@ func TestPatchCategoriesIngest(t *testing.T) {
 		t.Error("a rejected update no longer reported was kept")
 	}
 }
+
+// TestPatchRuleLevels: rules from a severity up, with optional updates, and with their own deferral, through the API.
+// They approve at once what they cover; the same match with other options is another rule; an edit that would make
+// two rules alike is refused; and the database refuses the options on a rule for one update.
+func TestPatchRuleLevels(t *testing.T) {
+	ctx, m, stamp := reviewDB(t)
+	a := m.a
+	var clientID, root, policyID, deviceID int64
+	mustDo(t, a.DB.QueryRow(ctx, `insert into clients(name) values('Patch levels '||$1) returning id`, stamp).Scan(&clientID))
+	mustDo(t, a.DB.QueryRow(ctx, `select id from device_folders where client_id = $1 and kind = 'client'`, clientID).Scan(&root))
+	approvals := map[string]string{"optional": "manual"}
+	for _, k := range []string{"security_critical", "security_important", "security_moderate", "security_low", "security_unspecified", "critical_updates",
+		"rollups", "updates", "service_packs", "feature_packs", "upgrades", "drivers", "definitions", "tools", "critical", "important", "moderate", "low", "unspecified"} {
+		approvals[k] = "manual"
+	}
+	cfg := map[string]any{"patching": map[string]any{"enabled": true, "defer_days": 7, "approvals": approvals}}
+	mustDo(t, m.validatePolicyConfig(cfg))
+	raw, _ := json.Marshal(cfg)
+	mustDo(t, a.DB.QueryRow(ctx, `insert into policies(name, device_class, config) values('Patch levels '||$1, 'windows_workstation', $2::text::jsonb) returning id`,
+		stamp, string(raw)).Scan(&policyID))
+	mustExec(t, ctx, a.DB, `insert into folder_policies(folder_id, policy_id, position) values($1, $2, 0)`, root, policyID)
+	mustDo(t, a.DB.QueryRow(ctx, `insert into devices(client_id, machine_id, agent_key_hash, hostname, role, os_family, approval)
+		values($1, 'plvl-'||$2, 'x', 'PLVL-'||$2, 'workstation', 'windows', 'approved') returning id`, clientID, stamp).Scan(&deviceID))
+	var ruleIDs []int64
+	t.Cleanup(func() {
+		bg := context.Background()
+		_, _ = a.DB.Exec(bg, `delete from patch_rules where id = any($1)`, ruleIDs)
+		_, _ = a.DB.Exec(bg, `delete from devices where id = $1`, deviceID)
+		_, _ = a.DB.Exec(bg, `delete from folder_policies where policy_id = $1`, policyID)
+		_, _ = a.DB.Exec(bg, `delete from policies where id = $1`, policyID)
+		_, _ = a.DB.Exec(bg, `delete from clients where id = $1`, clientID)
+	})
+
+	old := time.Now().Add(-20 * 24 * time.Hour).UTC().Format(time.RFC3339)
+	fresh := time.Now().Add(-24 * time.Hour).UTC().Format(time.RFC3339)
+	id := func(n string) string { return "plvl-" + stamp + "-" + n }
+	update := func(n, category, severity, released string, optional bool) map[string]any {
+		return map[string]any{"update_id": id(n), "kind": "os", "kb": nil, "title": "Test " + n, "severity": severity, "category": category,
+			"size_bytes": 1000, "released_at": released, "current_version": nil, "new_version": nil, "reboot_required": false, "optional": optional}
+	}
+	b, _ := json.Marshal(map[string]any{"scanned_at": time.Now().UTC().Format(time.RFC3339), "recently_installed": []any{}, "missing": []any{
+		update("sec-moderate", "security", "moderate", old, false), update("sec-low", "security", "low", old, false),
+		update("sec-unrated", "security", "unspecified", old, false), update("preview", "rollup", "unspecified", old, true),
+		update("sec-critical-new", "security", "critical", fresh, false),
+	}})
+	mustDo(t, m.ingestPatches(ctx, deviceID, b))
+	status := func() map[string]string {
+		t.Helper()
+		rows, err := a.DB.Query(ctx, `select update_id, status from device_patches where device_id = $1`, deviceID)
+		mustDo(t, err)
+		defer rows.Close()
+		out := map[string]string{}
+		for rows.Next() {
+			var uid, s string
+			mustDo(t, rows.Scan(&uid, &s))
+			out[uid] = s
+		}
+		return out
+	}
+	expect := func(step string, want map[string]string) {
+		t.Helper()
+		got := status()
+		for n, w := range want {
+			if got[id(n)] != w {
+				t.Errorf("%s: %s is %s, want %s", step, n, got[id(n)], w)
+			}
+		}
+	}
+	expect("before any rule", map[string]string{"sec-moderate": "pending", "sec-unrated": "pending", "preview": "pending", "sec-critical-new": "pending"})
+
+	create := func(body string) (int, int64, int64) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		if err := m.createPatchRule(w, adminRequest("POST", "/", body)); err != nil {
+			return statusOf(err), 0, 0
+		}
+		var res struct {
+			ID      int64 `json:"id"`
+			Updated int64 `json:"updated"`
+		}
+		mustDo(t, json.Unmarshal(w.Body.Bytes(), &res))
+		ruleIDs = append(ruleIDs, res.ID)
+		return w.Code, res.ID, res.Updated
+	}
+	scope := `"global":false,"policy_ids":[` + itoa64(policyID) + `]`
+
+	// Moderate and above: the unrated security update counts as important; Low waits; the preview stays held; the
+	// new critical update waits out the policy's 7 days.
+	code, moderate, n := create(`{"action":"approve","match_type":"severity","match":"Moderate+",` + scope + `}`)
+	if code != http.StatusCreated || n != 2 {
+		t.Fatalf("moderate+ rule: %d with %d updated, want 201 with 2", code, n)
+	}
+	expect("moderate+", map[string]string{"sec-moderate": "approved", "sec-unrated": "approved", "sec-low": "pending", "preview": "pending", "sec-critical-new": "pending"})
+	var match string
+	mustDo(t, a.DB.QueryRow(ctx, `select match from patch_rules where id = $1`, moderate).Scan(&match))
+	if match != "moderate+" {
+		t.Errorf("stored match %q, want moderate+", match)
+	}
+	// Optional updates too.
+	if code, _, n := create(`{"action":"approve","match_type":"category","match":"rollups","optional":true,` + scope + `}`); code != http.StatusCreated || n != 1 {
+		t.Errorf("rollups with optional updates: %d with %d updated, want 201 with 1", code, n)
+	}
+	expect("rollups with optional", map[string]string{"preview": "approved"})
+	// Critical and above with no deferral: stored as critical, approves the new update now.
+	code, critical, n := create(`{"action":"approve","match_type":"severity","match":"critical+","defer_days":0,` + scope + `}`)
+	if code != http.StatusCreated || n != 1 {
+		t.Errorf("critical with no deferral: %d with %d updated, want 201 with 1", code, n)
+	}
+	expect("critical right away", map[string]string{"sec-critical-new": "approved"})
+	mustDo(t, a.DB.QueryRow(ctx, `select match from patch_rules where id = $1`, critical).Scan(&match))
+	if match != "critical" {
+		t.Errorf("critical+ stored as %q, want critical", match)
+	}
+	// The same match with other options is another rule; with the same options it joins the rule.
+	_, moderate3, _ := create(`{"action":"approve","match_type":"severity","match":"moderate+","defer_days":3,` + scope + `}`)
+	if moderate3 == moderate || moderate3 == 0 {
+		t.Errorf("moderate+ with 3 days: rule %d, want a new rule beside %d", moderate3, moderate)
+	}
+	if _, again, _ := create(`{"action":"approve","match_type":"severity","match":"moderate+","defer_days":3,"global":true}`); again != moderate3 {
+		t.Errorf("the same rule again: rule %d, want %d", again, moderate3)
+	}
+
+	// The list returns the options.
+	w := httptest.NewRecorder()
+	mustDo(t, m.listPatchRules(w, adminRequest("GET", "/?action=approve", "")))
+	var list struct {
+		Items []struct {
+			ID        int64 `json:"id"`
+			Optional  bool  `json:"optional"`
+			DeferDays *int  `json:"defer_days"`
+		} `json:"items"`
+	}
+	mustDo(t, json.Unmarshal(w.Body.Bytes(), &list))
+	for _, it := range list.Items {
+		if it.ID == moderate3 && (it.DeferDays == nil || *it.DeferDays != 3 || it.Optional) {
+			t.Errorf("listed moderate+ with 3 days: optional %v, defer_days %v", it.Optional, it.DeferDays)
+		}
+	}
+
+	// Edits: back to the policy's deferral would make it the first rule's twin, so it is refused; options on a rule
+	// for one update are refused.
+	patch := func(rule int64, body string) int {
+		w := httptest.NewRecorder()
+		if err := m.updatePatchRule(w, withID(adminRequest("PATCH", "/", body), itoa64(rule))); err != nil {
+			return statusOf(err)
+		}
+		return w.Code
+	}
+	if code := patch(moderate3, `{"defer_days":null}`); code != http.StatusConflict {
+		t.Errorf("an edit that makes two rules alike: %d, want 409", code)
+	}
+	if code := patch(moderate3, `{"defer_days":10,"optional":true}`); code != http.StatusOK {
+		t.Errorf("changing the options: %d, want 200", code)
+	}
+	var optional bool
+	var days *int
+	mustDo(t, a.DB.QueryRow(ctx, `select optional, defer_days from patch_rules where id = $1`, moderate3).Scan(&optional, &days))
+	if !optional || days == nil || *days != 10 {
+		t.Errorf("after the edit: optional %v, defer_days %v; want true, 10", optional, days)
+	}
+	if code, _, _ := create(`{"action":"approve","match_type":"update","match":"KB5099999","optional":true,"global":true}`); code != http.StatusBadRequest {
+		t.Errorf("optional on a rule for one update: %d, want 400", code)
+	}
+	if code, _, _ := create(`{"action":"approve","match_type":"severity","match":"moderate+","defer_days":400,"global":true}`); code != http.StatusBadRequest {
+		t.Errorf("400 days: %d, want 400", code)
+	}
+	for _, bad := range []string{
+		`insert into patch_rules(action, match_type, match, global, defer_days) values('approve', 'update', 'KB5099998', true, 2)`,
+		`insert into patch_rules(action, match_type, match, global) values('approve', 'severity', 'important++', true)`,
+		`insert into patch_rules(action, match_type, match, global) values('approve', 'category', 'security+', true)`,
+	} {
+		if _, err := a.DB.Exec(ctx, bad); err == nil {
+			t.Errorf("the database accepted: %s", bad)
+		}
+	}
+}

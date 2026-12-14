@@ -357,3 +357,130 @@ func TestDefaultPoliciesSetEveryCategory(t *testing.T) {
 }
 
 func mustDecision(decision, _ string) string { return decision }
+
+// Rules from a severity up ("important+"), with optional updates, and with their own deferral: the choices a policy's
+// approval settings offer.
+func TestRuleLevelsAndOptions(t *testing.T) {
+	ep := &effectivePolicy{}
+	ep.Cfg.Patching.Enabled = true
+	ep.Cfg.Patching.DeferDays = 7
+	ep.Cfg.Patching.Approvals = map[string]string{"optional": "manual", "rollups": "manual", "critical_updates": "manual",
+		"security_critical": "manual", "security_important": "manual", "security_moderate": "manual", "security_low": "manual", "security_unspecified": "manual",
+		"critical": "manual", "important": "manual", "moderate": "manual", "low": "manual", "unspecified": "manual"}
+	old := time.Now().Add(-10 * 24 * time.Hour).Format(time.RFC3339)
+	fresh := time.Now().Add(-2 * 24 * time.Hour).Format(time.RFC3339)
+	zero, three := 0, 3
+	decide := func(rules []patchRule, p missingPatch) string {
+		got, _ := decidePatch(&p, ep, rules, nil)
+		return got
+	}
+	sec := func(sev, released string) missingPatch {
+		return missingPatch{UpdateID: "s-" + sev, Kind: "os", Category: "security", Severity: sev, ReleasedAt: &released}
+	}
+
+	important := []patchRule{{Action: "approve", MatchType: "severity", Match: "important+", Rank: globalRuleRank}}
+	for sev, want := range map[string]string{"critical": "approved", "important": "approved", "moderate": "pending", "low": "pending",
+		"": "approved"} { // an unrated security update counts as important
+		if got := decide(important, sec(sev, old)); got != want {
+			t.Errorf("important+ and a %q security update: got %s, want %s", sev, got, want)
+		}
+	}
+	if got := decide(important, missingPatch{UpdateID: "c1", Kind: "os", Category: "critical", ReleasedAt: &old}); got != "approved" {
+		t.Errorf("important+ and an unrated critical update (counts as critical): got %s, want approved", got)
+	}
+	if got := decide(important, missingPatch{UpdateID: "r1", Kind: "os", Category: "rollup", ReleasedAt: &old}); got != "pending" {
+		t.Errorf("important+ and an unrated rollup: got %s, want pending", got)
+	}
+	every := []patchRule{{Action: "approve", MatchType: "severity", Match: "unspecified+", Rank: globalRuleRank}}
+	for _, p := range []missingPatch{sec("low", old), {UpdateID: "r2", Kind: "os", Category: "rollup", ReleasedAt: &old}} {
+		if got := decide(every, p); got != "approved" {
+			t.Errorf("unspecified+ and %s %s: got %s, want approved", p.Category, p.Severity, got)
+		}
+	}
+	if got := decide(every, missingPatch{UpdateID: "d1", Kind: "os", Category: "driver", ReleasedAt: &old}); got != "pending" {
+		t.Errorf("a severity rule never covers drivers: got %s", got)
+	}
+
+	// A category rule from a level up rates updates as a policy does; one saved before names the rating Microsoft gave.
+	secModerate := []patchRule{{Action: "approve", MatchType: "category", Match: "security:moderate+", Rank: globalRuleRank}}
+	for sev, want := range map[string]string{"critical": "approved", "moderate": "approved", "low": "pending", "": "approved"} {
+		if got := decide(secModerate, sec(sev, old)); got != want {
+			t.Errorf("security:moderate+ and a %q security update: got %s, want %s", sev, got, want)
+		}
+	}
+	legacy := []patchRule{{Action: "approve", MatchType: "category", Match: "security:important", Rank: globalRuleRank}}
+	if got := decide(legacy, sec("", old)); got != "pending" {
+		t.Errorf("a saved security:important rule still leaves unrated updates: got %s", got)
+	}
+	if got := decide([]patchRule{{Action: "approve", MatchType: "severity", Match: "important", Rank: globalRuleRank}}, sec("critical", old)); got != "pending" {
+		t.Errorf("a saved important rule still names one severity: got %s", got)
+	}
+
+	// Optional updates the policy holds back: only a rule that includes them approves them.
+	opt := missingPatch{UpdateID: "o1", Kind: "os", Category: "rollup", Optional: true, ReleasedAt: &old}
+	if got := decide([]patchRule{{Action: "approve", MatchType: "category", Match: "rollups", Rank: globalRuleRank}}, opt); got != "pending" {
+		t.Errorf("a rule without optional updates: got %s, want pending", got)
+	}
+	if got := decide([]patchRule{{Action: "approve", MatchType: "category", Match: "rollups", Rank: globalRuleRank, Optional: true}}, opt); got != "approved" {
+		t.Errorf("a rule with optional updates: got %s, want approved", got)
+	}
+
+	// Deferral: the rule's own, or the policy's; the shortest wait of the rules that cover an update wins.
+	ownZero := []patchRule{{Action: "approve", MatchType: "severity", Match: "critical", Rank: globalRuleRank, DeferDays: &zero}}
+	if got := decide(ownZero, sec("critical", fresh)); got != "approved" {
+		t.Errorf("a rule with no deferral and a 2-day-old update: got %s, want approved", got)
+	}
+	if got := decide(important, sec("critical", fresh)); got != "pending" {
+		t.Errorf("a rule on the policy's 7 days and a 2-day-old update: got %s, want pending", got)
+	}
+	both := append(append([]patchRule{}, important...), patchRule{Action: "approve", MatchType: "severity", Match: "critical", Rank: globalRuleRank, DeferDays: &three})
+	if got := decide(both, sec("critical", fresh)); got != "pending" {
+		t.Errorf("3 days and a 2-day-old update: got %s, want pending", got)
+	}
+	if ok, days := broadRuleFor(ptr(sec("critical", old)), both, ep.Cfg.Patching.Approvals, 7); !ok || days != 3 {
+		t.Errorf("broadRuleFor: got %v, %d days; want true, 3", ok, days)
+	}
+}
+
+func ptr[T any](v T) *T { return &v }
+
+func TestRuleMatchAndAbove(t *testing.T) {
+	for in, want := range map[[2]string]string{
+		{"severity", "Important+"}: "important+", {"severity", "critical+"}: "critical", {"severity", "unspecified+"}: "unspecified+",
+		{"severity", "low"}: "low", {"category", "security:moderate+"}: "security:moderate+", {"category", "rollups:unspecified+"}: "rollups",
+		{"category", "critical_updates:critical+"}: "critical_updates:critical+",
+	} {
+		if got, err := cleanRuleMatch(in[0], in[1]); err != nil || got != want {
+			t.Errorf("cleanRuleMatch(%q, %q) = %q, %v; want %q", in[0], in[1], got, err, want)
+		}
+	}
+	for _, in := range [][2]string{{"severity", "+"}, {"severity", "urgent+"}, {"severity", "important++"}, {"category", "security:+"}, {"category", "security+"}} {
+		if _, err := cleanRuleMatch(in[0], in[1]); err == nil {
+			t.Errorf("cleanRuleMatch(%q, %q) accepted it", in[0], in[1])
+		}
+	}
+	for in, want := range map[[2]string]string{
+		{"severity", "important+"}: "every important or higher Windows update", {"severity", "unspecified+"}: "every Windows update",
+		{"severity", "critical"}: "every critical Windows update", {"severity", "unspecified"}: "every unspecified Windows update",
+		{"category", "security:moderate+"}: "every moderate or higher security update", {"category", "security:unspecified"}: "every unrated security update",
+	} {
+		if got := describeBroadRule(in[0], in[1]); got != want {
+			t.Errorf("describeBroadRule(%q, %q) = %q, want %q", in[0], in[1], got, want)
+		}
+	}
+	five, neg, big := 5, -1, 366
+	if _, _, err := cleanRuleOptions("update", true, nil); err == nil {
+		t.Error("optional accepted on a rule for one update")
+	}
+	if _, _, err := cleanRuleOptions("update", false, &five); err == nil {
+		t.Error("defer_days accepted on a rule for one update")
+	}
+	for _, d := range []*int{&neg, &big} {
+		if _, _, err := cleanRuleOptions("severity", false, d); err == nil {
+			t.Errorf("defer_days %d accepted", *d)
+		}
+	}
+	if o, d, err := cleanRuleOptions("category", true, &five); err != nil || !o || d == nil || *d != 5 {
+		t.Errorf("cleanRuleOptions(category, true, 5) = %v, %v, %v", o, d, err)
+	}
+}

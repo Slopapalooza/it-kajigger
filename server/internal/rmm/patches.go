@@ -73,13 +73,13 @@ func decidePatch(p *missingPatch, ep *effectivePolicy, rules []patchRule, manage
 		return "pending", ""
 	}
 	decision, _ := policyApproval(p, pc.Approvals)
-	by := "policy"
-	if broadRuleFor(p, rules, pc.Approvals) {
-		decision, by = "approve", "rule"
+	by, days := "policy", pc.DeferDays
+	if ok, d := broadRuleFor(p, rules, pc.Approvals, pc.DeferDays); ok {
+		decision, by, days = "approve", "rule", d
 	}
 	switch decision {
 	case "approve":
-		if deferred(p, pc.DeferDays) {
+		if deferred(p, days) {
 			return "pending", "" // still inside the deferral window; re-evaluated on the next scan
 		}
 		return "approved", by

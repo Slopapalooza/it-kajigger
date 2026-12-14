@@ -593,19 +593,27 @@ Patching > Auto approve and Blocked. A rule has `action` `approve` (Auto approve
 
 - `update`: `match` is a KB number (a bare number or `kb 1234567` is stored as `KB1234567`), a Windows update ID, or a Chocolatey
   package ID. A KB rule covers every update with that KB.
-- `severity` (Auto approve only): `match` is `critical|important|moderate|low|unspecified`. It approves the Windows updates that
-  severity setting decides when they follow severity (an unrated security update counts as `important`), and never drivers,
-  feature packs, upgrades, or definitions.
+- `severity` (Auto approve only): `match` is a severity and everything above it: `important+` approves Important and Critical,
+  `unspecified+` every severity. Severities run `unspecified`, `low`, `moderate`, `important`, `critical`, and updates are rated
+  as a policy's Approval by severity rates them (an unrated security update counts as `important`, an unrated critical update as
+  `critical`). `critical+` is saved as `critical`. A severity rule never covers drivers, feature packs, upgrades, or definitions.
 - `category` (Auto approve only): `match` is a category key (`security`, `critical_updates`, `rollups`, `updates`, `service_packs`,
-  `feature_packs`, `upgrades`, `drivers`, `definitions`, `tools`), alone or with the severity Microsoft gave the update
-  (`security:important`; `unspecified` for unrated).
+  `feature_packs`, `upgrades`, `drivers`, `definitions`, `tools`), alone (every severity) or with a severity and everything above
+  it, rated the same way (`security:moderate+`). `rollups:unspecified+` is saved as `rollups`.
+- A severity without `+` (`important`, `security:important`) is the form rules had before 0.1.7 and is still accepted: it approves
+  that one severity, and in a category rule the severity Microsoft gave the update (`unspecified` for unrated).
 
-Severity and category rules apply only where the policy manages Windows updates, after the policy's `defer_days` (not for
-definition updates), and leave alone optional updates whose policy sets `optional` to `manual` or `reject`; a rule for the update
-itself approves those.
+Severity and category rules apply only where the policy manages Windows updates, and have two options:
+
+- `optional` (default false): also approve optional and preview updates whose policy sets `optional` to `manual` or `reject`.
+  Without it they leave those alone; a rule for the update itself approves them either way.
+- `defer_days` (0 to 365, default null): days after release before the approval takes effect. Null waits out the policy's
+  `defer_days`. Definition updates never wait. When several rules cover an update, the shortest wait applies.
+
+Rules for one update take neither option: they decide the update at once.
 
 Scope: `global: true`, or `global: false` with `policy_ids` (devices those policies apply to, directly or through a policy that inherits from them). There is one
-rule per action and match; saving another merges the scopes. Saving an update rule also takes the opposite decision for the same `match` out of
+rule per action, match, and options; saving another with the same ones merges the scopes, and an edit that would make two rules alike is refused (409). Saving an update rule also takes the opposite decision for the same `match` out of
 its scope: a global rule deletes the opposite rule, a policy rule removes its policies from the opposite policy rule.
 
 Order for each detected update: update rules (by the device's policy stack: its strongest policy, then that policy's parents, then the next
@@ -615,9 +623,9 @@ technician's rejection stands, and deleting a rule changes no decision already m
 
 | Method | Path | Notes |
 |---|---|---|
-| GET | `/rmm/patch-rules?action=approve\|reject` | `id, action, match_type, match, kind (os\|software\|null), kb, title, global, note, policies [{id, name}], created_at, updated_at, created_by_name`. `kind`, `kb`, and `title` describe the update from what devices reported, for display. Severity rules first, then category rules. |
-| POST | `/rmm/patch-rules` | `{action, match_type (default update), match, global (default true), policy_ids?, note?}` -> `{id, updated}` (device patches changed now) |
-| PATCH | `/rmm/patch-rules/{id}` | `{global?, policy_ids?, note?}` -> `{updated}`. What a rule matches cannot change. |
+| GET | `/rmm/patch-rules?action=approve\|reject` | `id, action, match_type, match, kind (os\|software\|null), kb, title, global, note, optional, defer_days, policies [{id, name}], created_at, updated_at, created_by_name`. `kind`, `kb`, and `title` describe the update from what devices reported, for display. Severity rules first, then category rules. |
+| POST | `/rmm/patch-rules` | `{action, match_type (default update), match, global (default true), policy_ids?, note?, optional?, defer_days?}` -> `{id, updated}` (device patches changed now) |
+| PATCH | `/rmm/patch-rules/{id}` | `{global?, policy_ids?, note?, optional?, defer_days?}` -> `{updated}`. What a rule matches cannot change; `defer_days: null` goes back to each policy's deferral. |
 | DELETE | `/rmm/patch-rules/{id}` | |
 
 ## Antivirus and threats

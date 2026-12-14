@@ -18,6 +18,17 @@ export type WhatsNewRelease = { version: string; items: WhatsNewItem[] };
 
 export const WHATS_NEW: WhatsNewRelease[] = [
   {
+    version: "0.1.7",
+    items: [
+      {
+        title: "Auto approve rules from a severity up",
+        body: "A rule's severity is now a slider, as in a policy: Important approves Important and Critical updates. Rules can also approve optional and preview updates, and wait their own number of days after release. Rules saved before keep naming one severity.",
+        to: "/patching?tab=auto-approve",
+        link: "Open auto approve rules",
+      },
+    ],
+  },
+  {
     version: "0.1.6",
     items: [
       {

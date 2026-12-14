@@ -639,6 +639,7 @@ function patchUpdates(rows: PatchRow[]) {
 type PatchRuleRow = {
   id: number; action: string; match_type: string; match: string; kind: string | null; kb: string | null; title: string | null; global: boolean; note: string | null;
   policies: { id: number; name: string }[]; created_by: number; created_at: string; updated_at: string; created_by_name: string | null;
+  optional: boolean; defer_days: number | null;
 };
 const patchRules: PatchRuleRow[] = [
   { id: 1, action: "approve", match_type: "severity", match: "critical", kind: "os", kb: null, title: null, global: true, note: "Security fixes go out with the next install window.", policies: [], created_by: ALEX.id, created_at: daysAgo(160) },
@@ -649,10 +650,14 @@ const patchRules: PatchRuleRow[] = [
     global: false, note: "The imaging bridge is certified on the current display driver only.", policies: [{ id: 4, name: "Clinical workstations" }], created_by: MARCUS.id, created_at: daysAgo(12),
   },
   {
-    id: 5, action: "approve", match_type: "category", match: "security:important", kind: "os", kb: null, title: null, global: false,
-    note: "Servers take important security fixes in the Sunday window.", policies: [{ id: 3, name: "Windows servers" }], created_by: ALEX.id, created_at: daysAgo(6),
+    id: 5, action: "approve", match_type: "category", match: "security:important+", kind: "os", kb: null, title: null, global: false, defer_days: 0,
+    note: "Servers take important and critical security fixes in the next Sunday window.", policies: [{ id: 3, name: "Windows servers" }], created_by: ALEX.id, created_at: daysAgo(6),
   },
-].map((r) => ({ ...r, updated_at: r.created_at, created_by_name: userById(r.created_by)?.name ?? null }));
+  {
+    id: 6, action: "approve", match_type: "category", match: "updates", kind: "os", kb: null, title: null, global: false, optional: true, defer_days: 3,
+    note: "The front desk PCs try next month's fixes early.", policies: [{ id: 2, name: "Windows workstations" }], created_by: PRIYA.id, created_at: daysAgo(3),
+  },
+].map((r) => ({ optional: false, defer_days: null, ...r, updated_at: r.created_at, created_by_name: userById(r.created_by)?.name ?? null }));
 
 // ---------------------------------------------------------------- threats
 
@@ -1499,6 +1504,7 @@ export function register() {
       ruleId = newId();
       patchRules.unshift({
         id: ruleId, action, match_type: "update", match: String(body.update_id).toLowerCase(), kind: first?.kind ?? body.kind ?? "os", kb: first?.kb ?? null, title: first?.title ?? null,
+        optional: false, defer_days: null,
         global: !!body.rule.global, note: body.rule.note || null, policies: (body.rule.policy_ids ?? []).map((id: number) => ({ id, name: policyDef(id)?.name ?? `Policy ${id}` })),
         created_by: ALEX.id, created_at: nowIso(), updated_at: nowIso(), created_by_name: ALEX.name,
       });
@@ -1517,6 +1523,7 @@ export function register() {
       id, action: b.action, match_type: b.match_type, match: String(b.match ?? "").toLowerCase(), kind: b.match_type === "update" ? null : "os", kb: /^kb\d+$/i.test(b.match ?? "") ? String(b.match).toUpperCase() : null,
       title: null, global: !!b.global, note: b.note || null, policies: (b.policy_ids ?? []).map((pid: number) => ({ id: pid, name: policyDef(pid)?.name ?? `Policy ${pid}` })),
       created_by: ALEX.id, created_at: nowIso(), updated_at: nowIso(), created_by_name: ALEX.name,
+      optional: b.match_type !== "update" && !!b.optional, defer_days: b.match_type !== "update" && typeof b.defer_days === "number" ? b.defer_days : null,
     });
     return { id, updated: 0 };
   });
@@ -1525,6 +1532,8 @@ export function register() {
     const b = c.body ?? {};
     Object.assign(r, {
       ...(b.global !== undefined ? { global: !!b.global } : {}), ...(b.note !== undefined ? { note: b.note || null } : {}),
+      ...(r.match_type !== "update" && b.optional !== undefined ? { optional: !!b.optional } : {}),
+      ...(r.match_type !== "update" && b.defer_days !== undefined ? { defer_days: typeof b.defer_days === "number" ? b.defer_days : null } : {}),
       ...(b.policy_ids ? { policies: b.policy_ids.map((pid: number) => ({ id: pid, name: policyDef(pid)?.name ?? `Policy ${pid}` })) } : {}), updated_at: nowIso(),
     });
     return { updated: 0 };

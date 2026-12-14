@@ -196,18 +196,39 @@ func cleanCategoryMatch(match string) (string, error) {
 	if !known {
 		return "", httpx.BadRequest("category must be one of " + orList(patchCategories) + ", optionally followed by :severity")
 	}
-	if withSeverity && !patchSeverities[sev] {
-		return "", httpx.BadRequest("the severity after the category must be critical, important, moderate, low, or unspecified")
+	if !withSeverity {
+		return match, nil
+	}
+	base, andAbove := strings.CutSuffix(sev, "+")
+	if !patchSeverities[base] {
+		return "", httpx.BadRequest("the severity after the category must be critical, important, moderate, low, or unspecified, optionally followed by + for that severity and above")
+	}
+	if andAbove && base == "unspecified" {
+		return cat, nil // Unspecified and above is every severity: the category alone
 	}
 	return match, nil
 }
 
+// patchSeverityRank orders the severities from unspecified (no rating) up to critical.
+var patchSeverityRank = map[string]int{"unspecified": 0, "low": 1, "moderate": 2, "important": 3, "critical": 4}
+
+// ruleSeverityCovers reports whether a rule's severity covers an update. "important+" is Important and above, rated as
+// a policy rates it (severityKey: an unrated security update counts as important, an unrated critical update as
+// critical). A severity without the + is the form rules were saved in before; it names one severity: `exact`.
+func ruleSeverityCovers(want, exact string, p *missingPatch) bool {
+	if base, andAbove := strings.CutSuffix(want, "+"); andAbove {
+		return patchSeverityRank[severityKey(p)] >= patchSeverityRank[base]
+	}
+	return want == exact
+}
+
 // broadRuleCovers reports whether a severity or category rule approves this Windows update. A severity rule names the
 // severity setting the update follows (severityKey) and never covers drivers, definitions, feature packs, or upgrades,
-// as before categories had settings; a category rule names the update's category and, optionally, the severity
-// Microsoft gave it ("unspecified" for none). Neither covers an optional update the policy holds back.
+// as before categories had settings; a category rule names the update's category and, optionally, a severity (one
+// that Microsoft gave it, "unspecified" for none, or a level and above). An optional update the policy holds back is
+// covered only by a rule that includes optional updates.
 func broadRuleCovers(r *patchRule, p *missingPatch, approvals map[string]string) bool {
-	if p.Kind == "software" || heldOptional(p, approvals) {
+	if p.Kind == "software" || (!r.Optional && heldOptional(p, approvals)) {
 		return false
 	}
 	cat := patchCategory(p)
@@ -217,27 +238,38 @@ func broadRuleCovers(r *patchRule, p *missingPatch, approvals map[string]string)
 		case "drivers", "definitions", "feature_packs", "upgrades":
 			return false
 		}
-		return r.Match == severityKey(p)
+		return ruleSeverityCovers(r.Match, severityKey(p), p)
 	case "category":
 		want, sev, withSeverity := strings.Cut(r.Match, ":")
-		return want == cat && (!withSeverity || sev == ratedSeverity(p))
+		return want == cat && (!withSeverity || ruleSeverityCovers(sev, ratedSeverity(p), p))
 	}
 	return false
+}
+
+// severityPhrase names a rule's severity in a sentence: "important", "important or higher", or "" for every severity.
+func severityPhrase(sev string) string {
+	base, andAbove := strings.CutSuffix(sev, "+")
+	switch {
+	case !andAbove && base == "unspecified":
+		return "unrated"
+	case !andAbove, base == "critical":
+		return base
+	case base == "unspecified":
+		return ""
+	}
+	return base + " or higher"
 }
 
 // describeBroadRule names what a severity or category rule covers, for the audit log: "every important security
 // update", "every update rollup".
 func describeBroadRule(matchType, match string) string {
 	if matchType == "severity" {
-		return "every " + match + " Windows update"
-	}
-	cat, sev, withSeverity := strings.Cut(match, ":")
-	what := nonEmpty(patchCategoryLabels[cat], cat)
-	if withSeverity {
-		if sev == "unspecified" {
-			return "every unrated " + what
+		if match == "unspecified" {
+			return "every unspecified Windows update"
 		}
-		return "every " + sev + " " + what
+		return strings.Join(strings.Fields("every "+severityPhrase(match)+" Windows update"), " ")
 	}
-	return "every " + what
+	cat, sev, _ := strings.Cut(match, ":")
+	what := nonEmpty(patchCategoryLabels[cat], cat)
+	return strings.Join(strings.Fields("every "+severityPhrase(sev)+" "+what), " ")
 }

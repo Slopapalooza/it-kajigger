@@ -5,14 +5,20 @@ package rmm
 // Windows update of one severity or of one category (optionally of one severity in it). It applies everywhere
 // (global) or to chosen policies and their child policies.
 //
+// A severity or category rule can name a level and everything above it ("important+"), approve the optional and
+// preview updates a policy holds back (optional), and wait its own number of days after release (defer_days) instead
+// of each policy's deferral: the same choices a policy's approval settings offer.
+//
 // Rules come before a policy's own approval settings. Rules for one update come first, ranked by the device's
 // policy stack (its strongest policy, that policy's parents, the next policy, and so on), then global rules; at
-// the same place Blocked beats Auto approve. Severity and category rules come next; they only approve, follow the
-// policy's deferral, apply only where the policy manages Windows updates, and leave alone optional updates the policy
-// holds back. Severity rules never cover drivers, feature packs, upgrades, or definitions (broadRuleCovers).
+// the same place Blocked beats Auto approve. Severity and category rules come next; they only approve, apply only
+// where the policy manages Windows updates, and wait out the policy's deferral unless they set their own; when several
+// cover an update, the shortest wait wins. Severity rules never cover drivers, feature packs, upgrades, or
+// definitions (broadRuleCovers).
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -33,7 +39,8 @@ type dbtx interface {
 	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
 }
 
-// patchSeverities are the severities a severity rule can name; "unspecified" is an update with no rating.
+// patchSeverities are the severities a severity rule can name; "unspecified" is an update with no rating. A rule can
+// add + for that severity and above.
 var patchSeverities = map[string]bool{"critical": true, "important": true, "moderate": true, "low": true, "unspecified": true}
 
 // globalRuleRank ranks global rules below any policy's rules.
@@ -42,6 +49,7 @@ const globalRuleRank = 1 << 20
 const (
 	maxRulePolicies = 200
 	maxRuleNote     = 500
+	maxRuleDefer    = 365
 )
 
 type patchRule struct {
@@ -50,6 +58,8 @@ type patchRule struct {
 	MatchType string // update | severity | category
 	Match     string // lower case
 	Rank      int    // place in the device's policy stack (0 = its strongest policy), globalRuleRank = global
+	Optional  bool   // also approves optional updates a policy holds back
+	DeferDays *int   // days after release; nil = the policy's deferral
 }
 
 // loadPatchRules returns the rules that apply to devices with these policies (strongest first, as
@@ -65,7 +75,8 @@ func (m *module) loadPatchRules(ctx context.Context, policyIDs []int64) ([]patch
 			select p.id, p.parent_id, c.ord, c.depth + 1 from policies p join chain c on p.id = c.parent_id where c.depth < 10),
 		ranked as (select id, row_number() over (order by ord, depth) - 1 as rank from chain)
 		select r.id, r.action, r.match_type, lower(r.match),
-			case when r.global then $2 else (select min(k.rank) from patch_rule_policies rp join ranked k on k.id = rp.policy_id where rp.rule_id = r.id) end as rank
+			case when r.global then $2 else (select min(k.rank) from patch_rule_policies rp join ranked k on k.id = rp.policy_id where rp.rule_id = r.id) end as rank,
+			r.optional, r.defer_days
 		from patch_rules r
 		where r.global or exists (select 1 from patch_rule_policies rp join ranked k on k.id = rp.policy_id where rp.rule_id = r.id)
 		order by rank, r.action = 'approve', r.id`, policyIDs, globalRuleRank)
@@ -76,7 +87,7 @@ func (m *module) loadPatchRules(ctx context.Context, policyIDs []int64) ([]patch
 	var out []patchRule
 	for rows.Next() {
 		var r patchRule
-		if err := rows.Scan(&r.ID, &r.Action, &r.MatchType, &r.Match, &r.Rank); err != nil {
+		if err := rows.Scan(&r.ID, &r.Action, &r.MatchType, &r.Match, &r.Rank, &r.Optional, &r.DeferDays); err != nil {
 			return nil, err
 		}
 		out = append(out, r)
@@ -96,15 +107,26 @@ func updateRuleFor(p *missingPatch, rules []patchRule) *patchRule {
 	return nil
 }
 
-// broadRuleFor reports whether a severity or category rule approves this Windows update. approvals are the policy's,
-// for the optional updates it holds back.
-func broadRuleFor(p *missingPatch, rules []patchRule, approvals map[string]string) bool {
+// broadRuleFor reports whether a severity or category rule approves this Windows update, and how many days after its
+// release: the shortest wait of the rules that cover it, where a rule without its own waits policyDays. approvals are
+// the policy's, for the optional updates it holds back.
+func broadRuleFor(p *missingPatch, rules []patchRule, approvals map[string]string, policyDays int) (bool, int) {
+	found, days := false, 0
 	for i := range rules {
-		if broadRuleCovers(&rules[i], p, approvals) {
-			return true
+		r := &rules[i]
+		if !broadRuleCovers(r, p, approvals) {
+			continue
 		}
+		d := policyDays
+		if r.DeferDays != nil {
+			d = *r.DeferDays
+		}
+		if !found || d < days {
+			days = d
+		}
+		found = true
 	}
-	return false
+	return found, days
 }
 
 // ---------------------------------------------------------------- validation
@@ -122,6 +144,8 @@ type ruleSpec struct {
 	Global    bool
 	PolicyIDs []int64
 	Note      string
+	Optional  bool
+	DeferDays *int
 }
 
 // cleanRuleMatch checks and normalizes what a rule matches. A bare number or "kb 1234567" becomes KB1234567.
@@ -130,8 +154,12 @@ func cleanRuleMatch(matchType, match string) (string, error) {
 	switch matchType {
 	case "severity":
 		match = strings.ToLower(match)
-		if !patchSeverities[match] {
-			return "", httpx.BadRequest("severity must be critical, important, moderate, low, or unspecified")
+		base, andAbove := strings.CutSuffix(match, "+")
+		if !patchSeverities[base] {
+			return "", httpx.BadRequest("severity must be critical, important, moderate, low, or unspecified, optionally followed by + for that severity and above")
+		}
+		if andAbove && base == "critical" {
+			return base, nil // nothing is above critical
 		}
 		return match, nil
 	case "category":
@@ -171,6 +199,21 @@ func (m *module) cleanRuleScope(ctx context.Context, global bool, ids []int64) (
 	return ids, nil
 }
 
+// cleanRuleOptions checks a rule's options. They are for severity and category rules: a rule for one update decides
+// it right away, optional or not.
+func cleanRuleOptions(matchType string, optional bool, deferDays *int) (bool, *int, error) {
+	if matchType == "update" {
+		if optional || deferDays != nil {
+			return false, nil, httpx.BadRequest("a rule for one update decides it right away; optional and defer_days are for severity and category rules")
+		}
+		return false, nil, nil
+	}
+	if deferDays != nil && (*deferDays < 0 || *deferDays > maxRuleDefer) {
+		return false, nil, httpx.BadRequest(fmt.Sprintf("defer_days must be from 0 to %d", maxRuleDefer))
+	}
+	return optional, deferDays, nil
+}
+
 func cleanRuleNote(note string) (string, error) {
 	note = strings.TrimSpace(note)
 	if len([]rune(note)) > maxRuleNote {
@@ -182,7 +225,7 @@ func cleanRuleNote(note string) (string, error) {
 // ---------------------------------------------------------------- saving
 
 // savePatchRule creates a rule, or merges it into the rule that already has the same decision for the same
-// match (the scopes join; a note given replaces the old one). For one update it also takes the opposite
+// match with the same options (the scopes join; a note given replaces the old one). For one update it also takes the opposite
 // decision out of the same scope: a global rule replaces the opposite rule everywhere, and a policy rule
 // takes its policies out of the opposite policy rule. It returns the rule's id.
 // What the devices reported about the update fills in s.Kind, s.KB, and s.Title when they are empty.
@@ -199,13 +242,14 @@ func savePatchRule(ctx context.Context, tx pgx.Tx, s *ruleSpec, userID int64) (i
 	}
 	var id int64
 	var global bool
-	err := tx.QueryRow(ctx, `select id, global from patch_rules where action = $1 and match_type = $2 and lower(match) = lower($3) for update`,
-		s.Action, s.MatchType, s.Match).Scan(&id, &global)
+	err := tx.QueryRow(ctx, `select id, global from patch_rules where action = $1 and match_type = $2 and lower(match) = lower($3)
+			and optional = $4 and defer_days is not distinct from $5 for update`,
+		s.Action, s.MatchType, s.Match, s.Optional, s.DeferDays).Scan(&id, &global)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
-		if err := tx.QueryRow(ctx, `insert into patch_rules(action, match_type, match, kind, kb, title, global, note, created_by)
-			values($1,$2,$3,nullif($4,''),nullif($5,''),nullif($6,''),$7,nullif($8,''),$9) returning id`,
-			s.Action, s.MatchType, s.Match, s.Kind, s.KB, s.Title, s.Global, s.Note, userID).Scan(&id); err != nil {
+		if err := tx.QueryRow(ctx, `insert into patch_rules(action, match_type, match, kind, kb, title, global, note, created_by, optional, defer_days)
+			values($1,$2,$3,nullif($4,''),nullif($5,''),nullif($6,''),$7,nullif($8,''),$9,$10,$11) returning id`,
+			s.Action, s.MatchType, s.Match, s.Kind, s.KB, s.Title, s.Global, s.Note, userID, s.Optional, s.DeferDays).Scan(&id); err != nil {
 			return 0, err
 		}
 		global = s.Global
@@ -352,13 +396,13 @@ func (m *module) listPatchRules(w http.ResponseWriter, r *http.Request) error {
 	if action != "" && action != "approve" && action != "reject" {
 		return httpx.BadRequest("action must be approve or reject")
 	}
-	items, err := m.a.QueryMaps(r.Context(), `select r.id, r.action, r.match_type, r.match, r.kind, r.kb, r.title, r.global, r.note,
+	items, err := m.a.QueryMaps(r.Context(), `select r.id, r.action, r.match_type, r.match, r.kind, r.kb, r.title, r.global, r.note, r.optional, r.defer_days,
 			r.created_at, r.updated_at, (select u.name from users u where u.id = r.created_by) as created_by_name,
 			coalesce((select jsonb_agg(jsonb_build_object('id', p.id, 'name', p.name) order by p.name)
 				from patch_rule_policies rp join policies p on p.id = rp.policy_id where rp.rule_id = r.id), '[]'::jsonb) as policies
 		from patch_rules r where ($1 = '' or r.action = $1)
-		order by case r.match_type when 'severity' then 0 when 'category' then 1 else 2 end, case r.match when 'critical' then 0 when 'important' then 1 when 'moderate' then 2 when 'low' then 3 when 'unspecified' then 4 else 5 end,
-			r.match, r.created_at desc`, action)
+		order by case r.match_type when 'severity' then 0 when 'category' then 1 else 2 end, case rtrim(r.match, '+') when 'critical' then 0 when 'important' then 1 when 'moderate' then 2 when 'low' then 3 when 'unspecified' then 4 else 5 end,
+			r.match, r.defer_days nulls first, r.optional, r.created_at desc`, action)
 	if err != nil {
 		return err
 	}
@@ -366,7 +410,7 @@ func (m *module) listPatchRules(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
-// POST /rmm/patch-rules: {action, match_type, match, global, policy_ids, note} -> {id, updated}.
+// POST /rmm/patch-rules: {action, match_type, match, global, policy_ids, note, optional, defer_days} -> {id, updated}.
 func (m *module) createPatchRule(w http.ResponseWriter, r *http.Request) error {
 	var in struct {
 		Action    string  `json:"action"`
@@ -375,6 +419,8 @@ func (m *module) createPatchRule(w http.ResponseWriter, r *http.Request) error {
 		Global    *bool   `json:"global"`
 		PolicyIDs []int64 `json:"policy_ids"`
 		Note      string  `json:"note"`
+		Optional  bool    `json:"optional"`
+		DeferDays *int    `json:"defer_days"`
 	}
 	if err := httpx.Decode(r, &in); err != nil {
 		return err
@@ -386,6 +432,9 @@ func (m *module) createPatchRule(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	if s.Optional, s.DeferDays, err = cleanRuleOptions(s.MatchType, in.Optional, in.DeferDays); err != nil {
+		return err
+	}
 	id, updated, err := m.savePatchRuleNow(r.Context(), &s, auth.From(r.Context()).ID)
 	if err != nil {
 		return err
@@ -395,16 +444,19 @@ func (m *module) createPatchRule(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
-// PATCH /rmm/patch-rules/{id}: {global, policy_ids, note} -> {updated}. What a rule matches is fixed.
+// PATCH /rmm/patch-rules/{id}: {global, policy_ids, note, optional, defer_days} -> {updated}. What a rule matches is
+// fixed. defer_days null goes back to each policy's deferral; left out, it stays.
 func (m *module) updatePatchRule(w http.ResponseWriter, r *http.Request) error {
 	id, err := httpx.ID(r, "id")
 	if err != nil {
 		return err
 	}
 	var in struct {
-		Global    *bool   `json:"global"`
-		PolicyIDs []int64 `json:"policy_ids"`
-		Note      *string `json:"note"`
+		Global    *bool           `json:"global"`
+		PolicyIDs []int64         `json:"policy_ids"`
+		Note      *string         `json:"note"`
+		Optional  *bool           `json:"optional"`
+		DeferDays json.RawMessage `json:"defer_days"`
 	}
 	if err := httpx.Decode(r, &in); err != nil {
 		return err
@@ -413,8 +465,9 @@ func (m *module) updatePatchRule(w http.ResponseWriter, r *http.Request) error {
 	var s ruleSpec
 	var note *string
 	if err := m.a.DB.QueryRow(ctx, `select action, match_type, match, global, note, coalesce(kind, ''), coalesce(kb, ''), coalesce(title, ''),
-			coalesce((select array_agg(policy_id) from patch_rule_policies where rule_id = $1), '{}')
-		from patch_rules where id = $1`, id).Scan(&s.Action, &s.MatchType, &s.Match, &s.Global, &note, &s.Kind, &s.KB, &s.Title, &s.PolicyIDs); err != nil {
+			coalesce((select array_agg(policy_id) from patch_rule_policies where rule_id = $1), '{}'), optional, defer_days
+		from patch_rules where id = $1`, id).Scan(&s.Action, &s.MatchType, &s.Match, &s.Global, &note, &s.Kind, &s.KB, &s.Title, &s.PolicyIDs,
+		&s.Optional, &s.DeferDays); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return httpx.NotFound("patch rule")
 		}
@@ -433,11 +486,33 @@ func (m *module) updatePatchRule(w http.ResponseWriter, r *http.Request) error {
 			return err
 		}
 	}
+	optional, deferDays := s.Optional, s.DeferDays
+	if in.Optional != nil {
+		optional = *in.Optional
+	}
+	if len(in.DeferDays) > 0 {
+		deferDays = nil
+		if string(in.DeferDays) != "null" {
+			var d int
+			if err := json.Unmarshal(in.DeferDays, &d); err != nil {
+				return httpx.BadRequest("defer_days must be a whole number of days, or null for each policy's deferral")
+			}
+			deferDays = &d
+		}
+	}
+	if s.Optional, s.DeferDays, err = cleanRuleOptions(s.MatchType, optional, deferDays); err != nil {
+		return err
+	}
 	err = pgx.BeginFunc(ctx, m.a.DB, func(tx pgx.Tx) error {
 		if err := lockPatchRules(ctx, tx, true); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `update patch_rules set global = $2, note = nullif($3, ''), updated_at = now() where id = $1`, id, s.Global, s.Note); err != nil {
+		if _, err := tx.Exec(ctx, `update patch_rules set global = $2, note = nullif($3, ''), optional = $4, defer_days = $5, updated_at = now() where id = $1`,
+			id, s.Global, s.Note, s.Optional, s.DeferDays); err != nil {
+			var pg *pgconn.PgError
+			if errors.As(err, &pg) && pg.Code == "23505" {
+				return httpx.Conflict("another rule already approves these updates with the same options; add the policies to that rule, or delete one of them")
+			}
 			return err
 		}
 		if _, err := tx.Exec(ctx, `delete from patch_rule_policies where rule_id = $1`, id); err != nil {
@@ -530,6 +605,16 @@ func (m *module) describeRule(ctx context.Context, s ruleSpec) string {
 	switch {
 	case s.MatchType == "severity", s.MatchType == "category":
 		what = describeBroadRule(s.MatchType, s.Match)
+		var with []string
+		if s.Optional {
+			with = append(with, "optional and preview updates too")
+		}
+		if s.DeferDays != nil {
+			with = append(with, plural(*s.DeferDays, "day")+" after release")
+		}
+		if len(with) > 0 {
+			what += " (" + strings.Join(with, ", ") + ")"
+		}
 	case s.Kind == "software":
 		// The package ID is what people type for software.
 	case s.KB != "":
@@ -554,7 +639,8 @@ func derefOr(p *string, def string) string {
 	return *p
 }
 
-// deferred reports whether an approved Windows update still waits out the policy's deferral, whatever approved it.
+// deferred reports whether an approved Windows update still waits out its deferral (the policy's, or the rules' that
+// approved it).
 // Definition updates are never deferred: stale definitions are the larger risk.
 func deferred(p *missingPatch, days int) bool {
 	if days <= 0 || p.ReleasedAt == nil || patchCategory(p) == "definitions" {
