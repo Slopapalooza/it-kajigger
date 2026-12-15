@@ -216,6 +216,7 @@ async fn execute(ctx: &JobCtx, permit: &JobPermit) -> JobResult {
             "software_install" => software::install(ctx, need_permit(permit)?).await,
             "software_uninstall" => software::uninstall(ctx, need_permit(permit)?).await,
             "software_upgrade" => software::upgrade(ctx, need_permit(permit)?).await,
+            "software_replace" => software::replace(ctx, need_permit(permit)?).await,
             "patch_scan" => patch::scan(ctx).await,
             "patch_install" => patch::install(ctx, need_permit(permit)?).await,
             "av_scan" => av::scan(ctx).await,
@@ -421,6 +422,9 @@ mod tests {
             let payload = match *kind {
                 "software_install" | "software_uninstall" => json!({"package": "git"}),
                 "software_upgrade" => json!({"all": true}),
+                "software_replace" => {
+                    json!({"package": "7zip", "remove": [{"name": "7-Zip 19.00 (x64 edition)", "version": "19.00.00.0"}]})
+                }
                 "patch_install" => {
                     json!({"update_ids": ["0f8fad5b-d9cb-469f-a165-70867728950e"], "reboot": {"mode": "force"}})
                 }

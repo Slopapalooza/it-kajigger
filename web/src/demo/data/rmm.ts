@@ -503,7 +503,7 @@ function softwareUpdateState(d: DemoDevice, key: string): { status: string; deci
   return null;
 }
 
-const softwareByDevice = new Map<number, { name: string; version: string | null; publisher: string | null; install_date: string | null; source: string; package_id: string | null; size_bytes: number | null; icon_hash: null }[]>();
+export const softwareByDevice = new Map<number, { name: string; version: string | null; publisher: string | null; install_date: string | null; source: string; package_id: string | null; size_bytes: number | null; icon_hash: null }[]>();
 for (const d of devices) {
   const rows = installedKeys(d).map((key) => {
     const s = catalog[key]!;

@@ -30,6 +30,12 @@ export const WHATS_NEW: WhatsNewRelease[] = [
         title: "Devices keeps your place",
         body: "Folders start expanded, and the Devices link on a device page takes you back to the folder and filters you came from.",
       },
+      {
+        title: "Each app once, and Replace with Chocolatey",
+        body: "A device's Software tab shows each app once, with the Chocolatey package that installed it. An app installed twice is flagged, and Replace removes the other install and installs the package again. Software inventory lists every device with an app installed twice. Replace needs agent 0.1.34.",
+        to: "/software-inventory",
+        link: "Open Software inventory",
+      },
     ],
   },
   {

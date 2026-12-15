@@ -6,9 +6,10 @@ import { DataTable, useList, type Column } from "@/components/table";
 import { Badge, Drawer, EmptyState, ErrorNote, HelpTip, Loading, PageHeader } from "@/components/ui";
 import { ScopeNote } from "@/layout/AppShell";
 import { fmtDate, plural } from "@/lib/format";
-import { useScope } from "@/lib/scope";
+import { useCan, useScope } from "@/lib/scope";
 import { useAll } from "./lists";
 import { dash, DeviceLink } from "./parts";
+import { DuplicateInstalls } from "./ReplaceSoftware";
 import { PACKAGE_ID, SOFTWARE_SOURCE_HELP, softwareSourceLabel as sourceLabel } from "./patchTerms";
 
 type Title = { name: string; publisher: string | null; devices: number; versions: number; latest_version: string | null; package_id: string | null; icon_hash: string | null };
@@ -74,6 +75,8 @@ function TitleDrawer({ title, onClose }: { title: Title | null; onClose: () => v
 
 export default function SoftwareInventory() {
   const scope = useScope();
+  // Replacing other installs with the Chocolatey package is a device action, which needs devices.run.
+  const canRun = useCan("devices.run");
   const list = useList<Title>("/rmm/software", { ...scope.query });
   const [open, setOpen] = useState<Title | null>(null);
 
@@ -92,6 +95,7 @@ export default function SoftwareInventory() {
   return (
     <>
       <PageHeader icon={PackageSearch} title="Software inventory" subtitle={<><span className="tabular-nums">{plural(list.total, "title")}</span><ScopeNote /></>} />
+      {canRun && <DuplicateInstalls />}
       <DataTable
         columns={columns}
         list={list}

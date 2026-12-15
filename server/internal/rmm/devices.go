@@ -908,17 +908,22 @@ func (m *module) bulkDevices(w http.ResponseWriter, r *http.Request) error {
 
 // ---------------------------------------------------------------- device tabs
 
-// GET /rmm/devices/{id}/software
+// GET /rmm/devices/{id}/software: one row per app (software_apps.go).
 func (m *module) deviceSoftware(w http.ResponseWriter, r *http.Request) error {
 	id, err := httpx.ID(r, "id")
 	if err != nil {
 		return err
 	}
-	items, err := m.a.QueryMaps(r.Context(), `select name, version, publisher, install_date, source, package_id, size_bytes, icon_hash from device_software
-		where device_id = $1 and ($2 = '' or name ilike '%' || $2 || '%' or publisher ilike '%' || $2 || '%') order by lower(name) limit 5000`,
-		id, strings.TrimSpace(r.URL.Query().Get("q")))
+	apps, err := m.deviceApps(r.Context(), id)
 	if err != nil {
 		return err
+	}
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	items := []swApp{}
+	for _, a := range apps {
+		if a.matches(q) {
+			items = append(items, a)
+		}
 	}
 	httpx.OK(w, httpx.List{Items: items, Total: int64(len(items))})
 	return nil

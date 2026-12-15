@@ -195,6 +195,7 @@ var rules = compile([]struct {
 	{write, "/rmm/devices/{}/isolate", p("devices.isolate"), false},
 	{write, "/rmm/devices/{}/release", p("devices.isolate"), false},
 	{write, "/rmm/devices/{}/actions", p("devices.run"), false},
+	{write, "/rmm/devices/{}/software/replace", p("devices.run"), false},
 	{write, "/rmm/devices/{}/run", p("devices.run"), false},
 	{write, "/rmm/devices/{}/remote", p("remote.control"), false},
 	{write, "/rmm/devices/{}/bitlocker", p("devices.encrypt"), false},

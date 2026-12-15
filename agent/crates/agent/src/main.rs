@@ -40,6 +40,7 @@ mod spool;
 mod status;
 mod tasks;
 mod traylink;
+mod uninstall;
 mod updates;
 
 use std::process::ExitCode;

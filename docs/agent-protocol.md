@@ -82,7 +82,7 @@ The agent reconnects with exponential backoff (2 s doubling to 5 min, with jitte
   "policy_version": 7, "isolation_actual": false, "safe_mode": false, "server_url": "https://rmm.example.com",
   "capabilities": ["script", "choco", "windows_update", "defender", "lockdown", "tray", "run_as_user", "remote", "ghost",
                    "ghost_user_context", "snmp_relay", "bitlocker_enable", "software_icons",
-                   "desktop_preview", "server_address"] }
+                   "desktop_preview", "server_address", "software_replace"] }
 ```
 
 The server only sends a message that depends on a capability to an agent that announced it. `ghost` (section 11)
@@ -101,6 +101,9 @@ is linked to the broker or the module is installed at the time of `hello`. When 
 (section 2.5); `server_url` (also 0.1.26) is the address the agent uses, which the server keeps per device.
 `ghost_files` (agent 0.1.32 and later) means the agent has the Ghost Shell Files panel: the `files.*` operations and
 the `ghost_file` transfers (section 11.4). The server offers the panel only on agents that announced it.
+`software_replace` (agent 0.1.34 and later) means the agent runs the `software_replace` job (section 3); the server
+creates that job only for an agent that announced it, or, while the device is offline, whose last reported version is
+0.1.34 or later.
 
 `safe_mode` is true when the agent runs with `--safe` (development): it reports inventory and runs scripts but
 refuses anything that changes system protection or installs software (see section 5).
@@ -555,6 +558,7 @@ is for test setups (`install --allow-http`, section 8).
 | `software_install` | `{ package, version?, params? }` | Chocolatey. The agent installs Chocolatey first if it is missing. Followed by `software` inventory. |
 | `software_uninstall` | `{ package }` | Chocolatey. Followed by `software` inventory. |
 | `software_upgrade` | `{ packages: ["id"], all: false }` | `choco upgrade`. Followed by `software` and `patches` inventory. |
+| `software_replace` | `{ package, remove: [{ name, version? }], force: false }` | Removes other installs of an app, then installs its Chocolatey package. `remove` names at most 20 programs by the `name` and `version` the `software` inventory reported. The agent finds each in this machine's uninstall registry keys (system components and updates of other products, which the inventory leaves out, are not matched) and runs the command from there, never one from the server: `msiexec /x {product code} /qn /norestart` for a Windows Installer product, else its `QuietUninstallString`, whose program must pass the same trust check as any program the agent runs as SYSTEM. A program installed for one user only, or without a silent uninstall command, is not removed. Exit codes 1641 and 3010 count as removed (restart needed); 1605 (Windows Installer no longer knows the product) as already gone. After an uninstaller returns, the agent waits up to five minutes for the program to leave the machine's list, since some uninstallers hand over to a copy of themselves and return at once; one still listed then counts as not removed. Chocolatey is installed first if missing, before anything is removed. Then `choco install <package>`, or with `force: true` (the package is installed already) `choco install <package> --force --force-dependencies`, which puts back files a removed program shared with it; the install runs even after a removal failed. Fails when the install fails or any program was not removed. Result: `{ removed: ["name version"], not_installed: [...], failed: ["name version: why"], reboot_required }`. Followed by `software` and `patches` inventory. |
 | `patch_scan` | `{ }` | Scan Windows Update and `choco outdated`, then send `patches` inventory. |
 | `patch_install` | `{ update_ids: ["..."], reboot: { mode: "none"\|"if_required"\|"force", delay_minutes: 15, message } }` | Windows Update Agent download + install. Final `result`: `{ updates: [{update_id, result: "installed"\|"failed"\|"not_found", hresult, reboot_required}] }`. Followed by `patches` inventory. |
 | `av_scan` | `{ scan_type: "quick"\|"full"\|"custom", path? }` | `Start-MpScan`. A `custom` `path` must be an absolute path on a drive of the device (`C:\Users`); network, device, and relative paths are refused. Followed by `antivirus` and `threats` inventory. |
@@ -914,7 +918,7 @@ The agent checks these once a minute and sends an `event` with `kind: "condition
 ## 5. Safe mode
 
 `itkj-agent run --safe` is for development on a machine you care about. In safe mode the agent refuses the
-job kinds `software_install`, `software_uninstall`, `software_upgrade`, `patch_install`, `av_threat_action`,
+job kinds `software_install`, `software_uninstall`, `software_upgrade`, `software_replace`, `patch_install`, `av_threat_action`,
 `av_enable`, `reboot`, `shutdown`, `process_kill`, `uninstall_agent`, and `bitlocker_enable` with
 `status: "failed", error: "refused: agent is in safe mode"`, never changes Defender preferences, and never
 touches the firewall. Scripts still run, as the user who started the agent.

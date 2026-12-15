@@ -98,6 +98,7 @@ pub const CAPABILITIES: &[&str] = &[
     "software_icons",
     "desktop_preview",
     "server_address",
+    "software_replace",
 ];
 
 /// Announced in `hello` besides [`CAPABILITIES`] when the agent can relay to the JIT module's broker
@@ -1244,6 +1245,7 @@ pub const SAFE_MODE_REFUSED_KINDS: &[&str] = &[
     "software_install",
     "software_uninstall",
     "software_upgrade",
+    "software_replace",
     "patch_install",
     "av_threat_action",
     "av_enable",
@@ -1260,6 +1262,7 @@ pub const JOB_KINDS: &[&str] = &[
     "software_install",
     "software_uninstall",
     "software_upgrade",
+    "software_replace",
     "patch_scan",
     "patch_install",
     "av_scan",
@@ -1317,6 +1320,30 @@ impl std::fmt::Debug for SoftwareInstallPayload {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SoftwareUninstallPayload {
     pub package: String,
+}
+
+/// Most programs one `software_replace` job removes.
+pub const MAX_REPLACE_PROGRAMS: usize = 20;
+
+/// `software_replace`: remove other installs of an app, then install its Chocolatey package (section 3).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SoftwareReplacePayload {
+    pub package: String,
+    /// Installed programs to remove first, as the `software` inventory names them.
+    #[serde(default)]
+    pub remove: Vec<ProgramRef>,
+    /// The package is already installed: reinstall it and its dependencies, to put back files a removed program
+    /// shared with it.
+    #[serde(default)]
+    pub force: bool,
+}
+
+/// An installed program by its uninstall entry's `DisplayName` and `DisplayVersion`, as the inventory reports them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProgramRef {
+    pub name: String,
+    #[serde(default)]
+    pub version: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -2027,7 +2054,8 @@ mod tests {
         assert_eq!(v["safe_mode"], true);
         assert_eq!(v["server_url"], "https://rmm.example.com");
         assert_eq!(v["capabilities"][0], "script");
-        assert_eq!(v["capabilities"].as_array().map(|a| a.len()), Some(16));
+        assert_eq!(v["capabilities"].as_array().map(|a| a.len()), Some(17));
+        assert!(CAPABILITIES.contains(&"software_replace"));
         assert!(CAPABILITIES.contains(&"server_address"));
         assert!(CAPABILITIES.contains(&"ghost_files"));
         assert!(CAPABILITIES.contains(&"ghost"));
@@ -3030,8 +3058,8 @@ mod tests {
         for kind in SAFE_MODE_REFUSED_KINDS {
             assert!(JOB_KINDS.contains(kind), "{kind}");
         }
-        assert_eq!(SAFE_MODE_REFUSED_KINDS.len(), 11);
-        assert_eq!(JOB_KINDS.len(), 17);
+        assert_eq!(SAFE_MODE_REFUSED_KINDS.len(), 12);
+        assert_eq!(JOB_KINDS.len(), 18);
     }
 
     #[test]

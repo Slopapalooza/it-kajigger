@@ -101,7 +101,8 @@ volume_exclusions: [{volume, label, reason, excluded_at, excluded_by_name}]` (th
 | GET | `/rmm/recovery-keys` | Stored BitLocker recovery keys. Filters: `q` (start of the key ID in any case, device name, serial, client), `client_id`, `device_id`, `active` (`1` \| `0`), `orphaned=1` (device record deleted), `limit`, `offset`. Row: `id, device_id, client_id, client_name, device_name, serial, mount_point, volume_label, volume_type, protector_id, active, first_seen_at, last_seen_at, device_exists, device_online`. No passwords |
 | POST | `/rmm/recovery-keys/{id}/reveal` | -> `{id, protector_id, mount_point, device_name, recovery_password}`. Not for read-only users. Each call is written to the audit log (`view_secret`, `recovery_key`) and to the device's activity |
 | DELETE | `/rmm/recovery-keys/{id}` | Admin. Forget a key that no longer protects a volume (or whose device is gone); 409 while it is in use |
-| GET | `/rmm/devices/{id}/software?q=` | `name, version, publisher, install_date, source (registry|choco|appx), package_id, size_bytes` |
+| GET | `/rmm/devices/{id}/software?q=` | One row per app (see Software inventory): `name, version, publisher, install_date, source (registry|choco|appx), package_id, size_bytes, icon_hash, managed, package_version, includes[], duplicates[{name, version}], also[{name, version}], replace` |
+| POST | `/rmm/devices/{id}/software/replace` | Needs `devices.run`. `{package, remove: [{name, version}]}` -> `{job_id, online}`: a `software_replace` job that removes the programs, then installs the package (again, when it is installed). See Software inventory |
 | GET | `/rmm/devices/{id}/metrics?hours=24` | points `{ts, cpu, mem, disk, rx, tx}` (percentages; rx/tx in bits per second) |
 | GET | `/rmm/devices/{id}/threats` | see Threats |
 | GET | `/rmm/devices/{id}/policy` | `{policy_id, policy_name, config, policy_config, overrides, layers, sources, antivirus_turns_off, resolved}`: the merged effective policy (see Device folders); `policy_id`/`policy_name` name the strongest policy that applies (null when none does); `antivirus_turns_off` see below |
@@ -674,6 +675,33 @@ passive mode, tamper protection, the cmdlet's error). The job's `result.features
 
 `GET /rmm/software?client_id=&q=`: one row per title: `name, publisher, devices, versions, latest_version, package_id`.
 `GET /rmm/software/devices?name=&client_id=`: `device_id, device_name, client_id, client_name, online, version, install_date, source, package_id`.
+
+A device's software (`GET /rmm/devices/{id}/software`) is one row per app. An installed program belongs to a Chocolatey
+package by the package list's names, an earlier repository lookup, or a package installed on the device whose ID the
+program's name spells or starts ("Google Chrome" is googlechrome, "LibreOffice 26.8.3.1" is libreoffice-fresh).
+
+- A program a package on the device installed is one row: the program's name, version, and details, with
+  `managed: true`, `source: "choco"`, `package_id`, and `package_version` (what Chocolatey last installed; a program
+  that updates itself can be ahead of it). The package's `.install` or `.portable` variant is in `includes`, as are
+  Chocolatey's extensions and the Windows updates it installs for itself, under the `chocolatey` row.
+- When a package has several programs, the one at the package's version (else the newest) is the row. Others whose
+  names state the same architecture, or none, are `duplicates`: another install of the same app, such as an old
+  7-Zip from a different installer left next to the package's. Others for another architecture (both Visual C++
+  redistributables) are in `also`.
+- `replace` is the plan for Replace with Chocolatey: `{package, remove: [{name, version}], force}`. For a managed row
+  with duplicates it removes the duplicates and installs the package again (`force`); for a program that matches a
+  package installed some other way it removes the program (and its duplicates) and installs the package. `null` when
+  there is nothing to replace.
+
+`POST /rmm/devices/{id}/software/replace` takes `remove` from that row's program and duplicates only (at most 20),
+needs agent 0.1.34 or later (the `software_replace` capability), and queues the `software_replace` job
+(docs/agent-protocol.md section 3). The agent finds each program in the device's own uninstall registry keys and runs
+its uninstaller: `msiexec /x` for a Windows Installer product, else its quiet uninstall command. A program installed
+for one user only, or without a silent uninstaller, is left in place and named in the job's error.
+
+`GET /rmm/software/duplicates?client_id=`: apps installed more than once on a device, by package, most devices first:
+`{items: [{package, name, icon_hash, devices: [{device_id, name, client_id, client_name, online, keep: {name, version},
+managed, replace}]}]}`. `replace` is the device's plan, as above.
 
 ## Chocolatey packages
 

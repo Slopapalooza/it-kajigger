@@ -254,7 +254,7 @@ func (a *agent) session(ctx context.Context, beat time.Duration) error {
 	a.ws = ws
 	if err := a.send(ctx, map[string]any{"type": "hello", "agent_version": a.ver(), "os_family": "windows", "hostname": a.p.name,
 		"policy_version": a.policyVer, "isolation_actual": a.isolated, "safe_mode": false,
-		"capabilities": []string{"script", "choco", "windows_update", "defender", "lockdown", "tray", "run_as_user", "remote"}}); err != nil {
+		"capabilities": []string{"script", "choco", "windows_update", "defender", "lockdown", "tray", "run_as_user", "remote", "software_replace"}}); err != nil {
 		return err
 	}
 	log.Printf("%s: connected as device %d", a.p.name, a.id)
@@ -670,6 +670,35 @@ func (a *agent) runJob(ctx context.Context, drop context.CancelFunc, id int64, k
 		}
 		a.software = kept
 		update("success", "Chocolatey uninstalled 1/1 packages.\n", true, map[string]any{"exit_code": 0})
+		a.sendInventory(ctx)
+	case "software_replace":
+		pkg, _ := p["package"].(string)
+		remove, _ := p["remove"].([]any)
+		gone := map[string]bool{}
+		var removed []string
+		for _, v := range remove {
+			r, _ := v.(map[string]any)
+			name, _ := r["name"].(string)
+			version, _ := r["version"].(string)
+			gone[name+"|"+version] = true
+			removed = append(removed, strings.TrimSpace(name+" "+version))
+		}
+		kept := a.software[:0]
+		has := false
+		for _, s := range a.software {
+			v, _ := s["version"].(string)
+			if n, _ := s["name"].(string); s["source"] == "registry" && gone[n+"|"+v] {
+				continue
+			}
+			has = has || s["package_id"] == pkg
+			kept = append(kept, s)
+		}
+		a.software = kept
+		if !has {
+			a.software = append(a.software, sw(pkg, "1.0.0", "Chocolatey package", "choco", pkg))
+		}
+		update("success", fmt.Sprintf("Removed %d program(s); Chocolatey installed %s.\n", len(removed), pkg), true,
+			map[string]any{"exit_code": 0, "result": map[string]any{"removed": removed, "not_installed": []string{}, "failed": []string{}, "reboot_required": false}})
 		a.sendInventory(ctx)
 	case "list_processes":
 		update("success", "", true, map[string]any{"exit_code": 0, "result": map[string]any{"processes": []map[string]any{

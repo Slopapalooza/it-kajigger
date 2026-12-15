@@ -11,11 +11,13 @@ import { register as registerBilling } from "./data/billing";
 import { register as registerNetbox } from "./data/netbox";
 import { register as registerJit } from "./data/jit";
 import { register as registerMisc } from "./data/misc";
+import { register as registerSoftware } from "./data/software";
 
 export function installDemo() {
   // Order matters only where patterns overlap: the first registered route that matches answers.
   registerCore();
   registerGhost();
+  registerSoftware();
   registerRmm();
   registerPsa();
   registerBilling();

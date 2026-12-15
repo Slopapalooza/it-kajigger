@@ -226,6 +226,20 @@ pub fn install_command(
     Ok(cmd.merged())
 }
 
+/// `choco install <package> --force --force-dependencies`: installs an installed package again, with its
+/// dependencies, so files another program's removal took are back (`software_replace`).
+pub fn reinstall_command(_permit: &SystemChange, choco: &std::path::Path, package: &str) -> Result<Command> {
+    if !is_valid_package_id(package) {
+        bail!("invalid package id");
+    }
+    Ok(Command::new(choco)
+        .arg("install")
+        .arg(package)
+        .args(COMMON_FLAGS)
+        .args(["--force", "--force-dependencies"])
+        .merged())
+}
+
 /// `choco uninstall <package>`.
 pub fn uninstall_command(_permit: &SystemChange, choco: &std::path::Path, package: &str) -> Result<Command> {
     if !is_valid_package_id(package) {
