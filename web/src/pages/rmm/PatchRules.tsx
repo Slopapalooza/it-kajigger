@@ -12,7 +12,8 @@ import { useCan, useInvalidate } from "@/lib/scope";
 import { NumberInput, Segmented } from "../automation/shared";
 import { DEVICE_CLASSES } from "../automation/policy/types";
 import { useAll, useLocalList } from "./lists";
-import { Ago, dash, LabelBadge, patchSeverityTone } from "./parts";
+import { Ago, dash, LabelBadge } from "./parts";
+import { PATCH_CATEGORIES, patchCategoryName, patchSeverityLabel, patchSeverityTone, RULE_ORDER_HELP } from "./patchTerms";
 import type { Policy } from "./types";
 
 export type RuleAction = "approve" | "reject";
@@ -28,22 +29,7 @@ export type PatchRule = {
 
 export type RuleScope = { global: boolean; policy_ids: number[] };
 
-const severityLabel: Record<string, string> = { critical: "Critical", important: "Important", moderate: "Moderate", low: "Low", unspecified: "Unspecified" };
-
-/** The categories a rule can name, as patching.approvals keys them (server/internal/rmm/patch_categories.go). */
-const CATEGORIES = [
-  { value: "security", label: "Security updates" },
-  { value: "critical_updates", label: "Critical updates" },
-  { value: "rollups", label: "Update rollups" },
-  { value: "updates", label: "Updates" },
-  { value: "service_packs", label: "Service packs" },
-  { value: "feature_packs", label: "Feature packs" },
-  { value: "upgrades", label: "Upgrades" },
-  { value: "drivers", label: "Drivers" },
-  { value: "definitions", label: "Definition updates" },
-  { value: "tools", label: "Tools" },
-];
-const categoryLabel = Object.fromEntries(CATEGORIES.map((c) => [c.value, c.label]));
+const categoryLabel = patchCategoryName;
 
 /** A category rule's match: "rollups", "security:important+" for Important and above in the category, or
  * "security:important" for that one severity (rules saved before 0.1.7). */
@@ -57,7 +43,7 @@ const splitCategory = (match: string) => {
 function ruleSeverity(sev: string) {
   const andAbove = sev.endsWith("+");
   const key = andAbove ? sev.slice(0, -1) : sev;
-  const label = severityLabel[key] ?? key;
+  const label = patchSeverityLabel[key] ?? key;
   return { key, label, every: !sev || (andAbove && key === "unspecified"), qualifier: key === "critical" ? "" : andAbove ? "and above" : "only" };
 }
 
@@ -303,7 +289,7 @@ function RuleDialog({ action, rule, open, onClose }: { action: RuleAction; rule:
                     }}
                   >
                     <option value="">Any category</option>
-                    {CATEGORIES.map((c) => <option key={c.value} value={c.value}>{c.label}</option>)}
+                    {PATCH_CATEGORIES.map((c) => <option key={c.key} value={c.key}>{c.label}</option>)}
                   </Select>
                 </Field>
                 <Group
@@ -421,11 +407,7 @@ export function RuleOrder() {
   return (
     <span className="inline-flex items-center gap-1 text-[12.5px] text-ink-500">
       Which rule wins
-      <HelpTip>
-        For each update, a rule for that exact update decides first: the one on the device's strongest policy, then its parent policies, then
-        the next policy, then global. At the same place, Blocked wins over Auto approve. Severity and category rules come next, then the policy's
-        own approval settings. A technician's rejection always stands.
-      </HelpTip>
+      <HelpTip>{RULE_ORDER_HELP}</HelpTip>
     </span>
   );
 }

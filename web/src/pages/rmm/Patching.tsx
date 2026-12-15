@@ -12,7 +12,8 @@ import { fmtDate, plural } from "@/lib/format";
 import { useCan, useInvalidate, useScope } from "@/lib/scope";
 import { decidePatches, deviceAction } from "./actions";
 import { putParam, useAll, usePatchParams } from "./lists";
-import { Ago, dash, DeviceLink, LabelBadge, patchCategoryLabel, patchSeverityTone, patchStatusLabel, patchStatusTone, TabBar } from "./parts";
+import { Ago, dash, DeviceLink, LabelBadge, TabBar } from "./parts";
+import { patchCategoryLabel, patchSeverityTone, patchStatusLabel, patchStatusTone, ruleTabLabel, updateKindLabel } from "./patchTerms";
 import { PatchRules, ScopePicker, scopeReady, type RuleScope } from "./PatchRules";
 import type { DevicePatch, UpdateRow } from "./types";
 
@@ -337,7 +338,7 @@ export default function Patching() {
       <TabBar
         value={tab}
         onChange={setTab}
-        tabs={[{ id: "os", label: "OS updates" }, { id: "software", label: "Software updates" }, { id: "auto-approve", label: "Auto approve" }, { id: "blocked", label: "Blocked" }]}
+        tabs={[{ id: "os", label: updateKindLabel.os }, { id: "software", label: updateKindLabel.software }, { id: "auto-approve", label: ruleTabLabel.approve }, { id: "blocked", label: ruleTabLabel.reject }]}
       />
       {tab === "os" && <Updates key="os" kind="os" />}
       {tab === "software" && <Updates key="software" kind="software" />}
