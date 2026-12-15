@@ -8,29 +8,29 @@ export default function ThirdPartySection() {
     <>
       <PanelHeader title="Third-party updates" help="Updates for applications installed with Chocolatey, from the Chocolatey community repository." />
       <WindowsOnlyNote what="Third-party updating through Chocolatey" />
-      <Section sectionKey="third_party" title="Application updates">
+      <Section sectionKey="third_party" title="Third-party updates">
         <BoolSetting
           path="enabled"
           label="Manage third-party updates"
-          help="When off, the policy approves and installs no application updates. They are still listed on the Patching page, where technicians can approve and install them by hand."
+          help="When off, the policy approves and installs no third-party updates. They are still listed on the Patching page, where technicians can approve and install them by hand."
         />
         <SettingGroup title="Approval" />
         <ChoiceSetting
           path="mode"
           label="Approval by package"
           as="select"
-          help="Packages this policy keeps installed at a fixed version under Software deployment always wait for a technician. Auto approve and Blocked rules on the Patching page take precedence."
+          help="Packages this policy keeps installed at a fixed version under Software deployment always stay Pending for a technician. Auto approve and Blocked rules on the Patching page take precedence."
           options={[
             { value: "all", label: "Approve all", help: "Every outdated Chocolatey package on the device is approved." },
-            { value: "managed", label: "Approve managed packages", help: "Packages this policy keeps installed under Software deployment are approved. Other updates wait for a technician." },
-            { value: "manual", label: "Manual", help: "Every application update waits for a technician to approve it." },
+            { value: "managed", label: "Approve managed packages", help: "Packages this policy keeps installed under Software deployment are approved. Other updates stay Pending for a technician." },
+            { value: "manual", label: "Manual", help: "Every third-party update stays Pending until a technician approves it." },
           ]}
         />
         <SettingGroup title="Schedule" />
         <ScheduleSetting
           path="schedule"
           label="Install window"
-          help="When approved application updates are installed. Chocolatey upgrades never restart the device; one that needs a restart leaves the device waiting for one."
+          help="When approved third-party updates are installed. Chocolatey upgrades never restart the device; one that needs a restart leaves the device waiting for one."
           types={["daily", "weekly", "monthly", "interval", "manual"]}
         />
         <SettingGroup title="Exclusions" />

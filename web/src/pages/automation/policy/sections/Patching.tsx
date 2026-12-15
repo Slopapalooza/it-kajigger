@@ -64,7 +64,9 @@ function shown(a: Approvals | undefined, key: string): string | undefined {
 function followNote(a: Approvals | undefined, key: string): string | null {
   if (shown(a, key) !== "severity") return null;
   const severity = (k: string) => decisionLabel[a?.[k] ?? ""] ?? "not set";
-  return key === "critical_updates" ? `By severity; unspecified ones as Critical: ${severity("critical")}` : `By severity; unspecified ones: ${severity("unspecified")}`;
+  return key === "critical_updates"
+    ? `Decided by Approval by severity. Those without a severity count as Critical: ${severity("critical")}.`
+    : `Decided by Approval by severity. Those without a severity: ${severity("unspecified")}.`;
 }
 
 function ApprovalRow({ row, value, options, note, disabled, onChange }: {
@@ -98,7 +100,7 @@ function CategoryApprovals({ value, set, disabled }: { value: Approvals | undefi
       {row({
         key: "optional",
         label: "Optional and preview updates",
-        help: "Updates Windows Update offers only on request, such as the preview of next month's cumulative update. Manual holds them for a technician even where their category approves them; Reject never installs them. Follow category decides them like any other update. An auto approve rule set to approve optional updates too approves them anyway. Agent 0.1.31 and older do not report which updates are optional.",
+        help: "Updates Windows Update offers only on request, such as the preview of next month's cumulative update. Manual leaves them Pending for a technician even where their category approves them; Reject never installs them. Follow category decides them like any other update. An auto approve rule set to approve optional updates too approves them anyway. Agent 0.1.31 and older do not report which updates are optional.",
       }, OPTIONAL)}
     </div>
   );
@@ -119,7 +121,7 @@ function decisionSummary(rows: [string, string][], noun: string): string {
   const approve = by("approve"), manual = by("manual"), reject = by("reject");
   return [
     approve.length ? `Approves ${joinLabels(approve)} ${noun}.` : `Approves no ${noun.replace(/s$/, "")} by severity.`,
-    manual.length && approve.length ? `${joinLabels(manual)} ${manual.length === 1 ? "waits" : "wait"} for a technician.` : "",
+    manual.length && approve.length ? `${joinLabels(manual)} ${manual.length === 1 ? "stays" : "stay"} Pending for a technician.` : "",
     reject.length ? `${joinLabels(reject)} ${reject.length === 1 ? "is" : "are"} rejected.` : "",
   ].filter(Boolean).join(" ");
 }
@@ -222,8 +224,7 @@ function SecurityApprovals({ value, set, disabled }: { value: Approvals | undefi
         <span className="inline-flex items-center gap-1 font-medium text-ink-900">
           Security updates
           <HelpTip>
-            Fixes for security problems, by the severity Microsoft gave each one. Security updates Microsoft did not rate, which include most monthly
-            cumulative updates, count as Important.
+            Fixes for security problems, rated by severity. Unrated ones, which include most monthly cumulative updates, count as Important.
           </HelpTip>
         </span>
         <Segmented<string> label="Security updates" value={mode} disabled={disabled} options={SEC_MODES} onChange={changeMode} />
@@ -294,8 +295,8 @@ function Exclusions() {
 export default function PatchingSection() {
   return (
     <>
-      <PanelHeader title="Windows patching" />
-      <WindowsOnlyNote what="Windows patching" />
+      <PanelHeader title="Windows updates" />
+      <WindowsOnlyNote what="Windows updating" />
       <Section sectionKey="patching" title="Windows updates">
         <BoolSetting
           path="enabled"
@@ -308,7 +309,7 @@ export default function PatchingSection() {
           keys={SEVERITY_KEYS}
           label="Approval by severity"
           stack
-          help="Updates at or above the chosen severity are approved and install in the next install window; lower ones wait on the Patching page for a technician. Decides every category set to Follow severity below, and updates Windows Update puts in no category."
+          help="Updates at or above the chosen severity are approved and install in the next install window; lower ones stay Pending until a technician approves them. Decides every category set to Follow severity below, and updates Windows Update puts in no category."
           describe={(v) => levelText(levelOf(v), LEVELS)}
         >
           {(value, set, disabled) => <SeverityLevel value={value} set={(v) => set(v)} disabled={disabled} />}
@@ -318,7 +319,7 @@ export default function PatchingSection() {
           keys={CATEGORY_KEYS}
           label="Approval by category"
           stack
-          help="Approve installs the update in the next install window. Manual waits on the Patching page until a technician approves it. Reject never installs it. Follow severity decides by Approval by severity above. Auto approve and Blocked rules on the Patching page take precedence over both."
+          help="Approve installs the update in the next install window. Manual leaves it Pending until a technician approves it. Reject never installs it. Follow severity decides by Approval by severity above. Auto approve and Blocked rules on the Patching page take precedence over both."
           describe={() => "different approvals"}
         >
           {(value, set, disabled) => <CategoryApprovals value={value} set={(v) => set(v)} disabled={disabled} />}

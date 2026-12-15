@@ -73,7 +73,7 @@ function PackageDialog({ open, onClose, initial, isNew, asOverride, parentName, 
           <Field
             label="Version"
             className="max-w-xs"
-            hint="Empty installs the latest version. With a version, the package stays on it and its updates always wait for a technician."
+            hint="Empty installs the latest version. With a version, the package stays on it and its updates stay Pending for a technician."
           >
             <Input className="font-mono" value={p.version ?? ""} placeholder="Latest" onChange={(e) => setP({ ...p, version: e.target.value })} />
           </Field>
