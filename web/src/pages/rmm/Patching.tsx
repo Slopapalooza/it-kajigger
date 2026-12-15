@@ -55,6 +55,8 @@ function DecideDialog({ decision, onClose }: { decision: Decision | null; onClos
   const approve = decision?.action === "approve";
   // Devices the decision changes: approving skips devices already approved, rejecting skips those already rejected.
   const open = u ? (approve ? toApprove(u) : toReject(u)) : 0;
+  // "at <client>" only when the page shows one client of several (never in single company mode).
+  const at = scope.client && scope.query.client_id ? ` at ${scope.client.name}` : "";
 
   const submit = async () => {
     if (!decision || !u) return;
@@ -97,8 +99,8 @@ function DecideDialog({ decision, onClose }: { decision: Decision | null; onClos
           </div>
           <p>
             {approve
-              ? `The update is approved on ${plural(open, "device")} that still ${open === 1 ? "needs" : "need"} it${scope.client ? ` at ${scope.client.name}` : ""}. It installs in each device's install window.`
-              : `The update is rejected on ${plural(open, "device")}${scope.client ? ` at ${scope.client.name}` : ""} and will not be installed there.`}
+              ? `The update is approved on ${plural(open, "device")} that still ${open === 1 ? "needs" : "need"} it${at}. It installs in each device's install window.`
+              : `The update is rejected on ${plural(open, "device")}${at} and will not be installed there.`}
           </p>
           {canRule && (
             <Checkbox

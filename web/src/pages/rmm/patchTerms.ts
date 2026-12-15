@@ -80,11 +80,25 @@ export const patchCategoryName: Record<string, string> = Object.fromEntries(PATC
 
 const agentCategoryName: Record<string, string> = { ...Object.fromEntries(PATCH_CATEGORIES.map((c) => [c.agent, c.one])), other: "Other" };
 
-/** The category the agent reported for one update ("rollup" -> "Update rollup"). Null for third-party updates, whose
- * category ("software") only repeats their kind. */
+/** The category key for what a device reported: the agent's short key ("rollup") or Windows Update's own name
+ * ("Update Rollups"), matched as the server does (patchCategory in server/internal/rmm/patch_categories.go). */
+function categoryKey(reported: string): string | null {
+  const c = reported.toLowerCase().replaceAll("_", " ").trim();
+  const order: [string, string][] = [
+    ["driver", "drivers"], ["definition", "definitions"], ["feature pack", "feature_packs"], ["upgrade", "upgrades"], ["security", "security"],
+    ["critical", "critical_updates"], ["rollup", "rollups"], ["service pack", "service_packs"], ["tool", "tools"],
+  ];
+  for (const [part, key] of order) if (c.includes(part)) return key;
+  return c === "update" || c === "updates" ? "updates" : null;
+}
+
+/** The category the agent reported for one update ("rollup" or "Update Rollups" -> "Update rollup"). Null for
+ * third-party updates, whose category ("software") only repeats their kind. */
 export function patchCategoryLabel(category: string | null | undefined): string | null {
   if (!category || category === "software") return null;
-  return agentCategoryName[category] ?? category;
+  if (agentCategoryName[category]) return agentCategoryName[category]!;
+  const key = categoryKey(category);
+  return PATCH_CATEGORIES.find((c) => c.key === key)?.one ?? category;
 }
 
 export const CATEGORY_HELP = "The classification Windows Update gives the update.";
