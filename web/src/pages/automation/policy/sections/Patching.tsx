@@ -4,8 +4,8 @@ import { LevelSlider } from "@/components/LevelSlider";
 import { HelpTip } from "@/components/ui";
 import { useScope } from "@/lib/scope";
 import {
-  APPROVAL_CHOICE_HELP, approvalChoiceLabel, DEFERRAL, INSTALL_WINDOW, OPTIONAL_HELP, OPTIONAL_LABEL, PATCH_CATEGORIES, PATCH_SEVERITIES, ruleTabLabel, updateKindLabel,
-  UNSPECIFIED_HELP,
+  APPROVAL_CHOICE_HELP, approvalChoiceLabel, DEFERRAL, DEFERRAL_HELP, INSTALL_WINDOW, OPTIONAL_HELP, OPTIONAL_LABEL, PATCH_CATEGORIES, PATCH_SEVERITIES, ruleTabLabel, updateKindLabel,
+  UNRATED_COUNTS_AS, UNSPECIFIED_HELP,
 } from "@/pages/rmm/patchTerms";
 import { Segmented, type SegOption } from "../../shared";
 import { BoolSetting, ChoiceSetting, NumberSetting, PanelHeader, ScheduleSetting, Section, Setting, SettingGroup, TextSetting, useSectionValue, WindowsOnlyNote } from "../frame";
@@ -299,7 +299,7 @@ export default function PatchingSection() {
           keys={SEVERITY_KEYS}
           label="Approval by severity"
           stack
-          help="Updates at or above the chosen severity are approved and install in the next install window; lower ones stay Pending until a technician approves them. Decides every category set to Follow severity below, and updates Windows Update puts in no category."
+          help={`Updates at or above the chosen severity are approved and install in the next install window; lower ones stay Pending until a technician approves them. Decides every category set to Follow severity below, and updates Windows Update puts in no category. ${UNRATED_COUNTS_AS}`}
           describe={(v) => levelText(levelOf(v), LEVELS)}
         >
           {(value, set, disabled) => <SeverityLevel value={value} set={(v) => set(v)} disabled={disabled} />}
@@ -320,7 +320,7 @@ export default function PatchingSection() {
         <NumberSetting
           path="defer_days"
           label={DEFERRAL}
-          help="Updates this policy approves wait this many days after their release, so problems others run into surface first. Definition updates and updates a technician approves are never deferred; an Auto approve rule can set its own deferral."
+          help={DEFERRAL_HELP}
           hint="0 installs in the next install window."
           min={0}
           max={365}

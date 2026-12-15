@@ -38,7 +38,7 @@ export default function ThirdPartySection() {
         <ListSetting
           path="exclude"
           label="Never update"
-          help="Updates to these Chocolatey packages are always rejected, for example an application its vendor supports on one version only."
+          help={`Updates to these Chocolatey packages are Rejected by policy, for example an application its vendor supports on one version only. ${ruleTabLabel.reject} rules on the Patching page do the same across policies.`}
           placeholder="Package ID, for example nodejs-lts"
           emptyText="No packages are excluded."
           validate={(v) => (PACKAGE_ID.test(v) ? null : "A package ID can contain only letters, digits, dots, dashes, and underscores.")}
