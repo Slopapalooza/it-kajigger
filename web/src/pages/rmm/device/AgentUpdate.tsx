@@ -20,7 +20,8 @@ type Summary = { icon: LucideIcon; color: string; title: string; detail: string 
 const SOURCE_PHRASE: Record<string, string> = { rollout: "from a rollout", pin: "pinned by policy", manual: "from Update now" };
 
 /** The server's state and reason in plain words. */
-function summarize(au: DeviceAgentUpdate): Summary {
+/** `offHere`: automatic updates are turned off in this device's own settings, not by its policy. */
+function summarize(au: DeviceAgentUpdate, offHere: boolean): Summary {
   const { current_version: current, newest_version: newest, target_version: target } = au;
   const reason = reasonSentence(au.reason);
   switch (au.state) {
@@ -31,7 +32,7 @@ function summarize(au: DeviceAgentUpdate): Summary {
     case "off":
       return {
         icon: Ban, color: "bg-ink-100 text-ink-500", title: "Automatic updates are off",
-        detail: `Turned off by the device's policy. Only Update now changes the agent version.${newest && current && cmpVersion(current, newest) < 0 ? ` ${newest} is published.` : ""}`,
+        detail: `Turned off ${offHere ? "in this device's settings" : "by the device's policy"}. Only Update now changes the agent version.${newest && current && cmpVersion(current, newest) < 0 ? ` ${newest} is published.` : ""}`,
       };
     case "blocked":
       return { icon: AlertTriangle, color: "bg-red-50 text-red-600", title: "Update blocked", detail: reason || "The update needs a person to look at it." };
@@ -195,7 +196,7 @@ export default function AgentUpdateCard() {
   const au = device.agent_update;
   if (!au) return null;
 
-  const s = summarize(au);
+  const s = summarize(au, device.policy_overrides?.agent_update?.auto === false);
   const pol = au.policy;
   const last = au.last_attempt;
   const overridden = !!device.policy_overrides?.agent_update && Object.keys(device.policy_overrides.agent_update).length > 0;

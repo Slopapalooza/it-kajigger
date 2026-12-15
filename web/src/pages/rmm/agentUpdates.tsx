@@ -300,7 +300,7 @@ export function UpdateNowDialog({ open, onClose, targets, initialVersion, onDone
     >
       <form id="update-agent-form" onSubmit={submit} className="space-y-3.5">
         <p className="text-[13px] text-ink-600">
-          Update now ignores the policy: automatic updates off, the update window, and a pinned version.
+          Update now ignores the policy's agent update settings: automatic updates, the update window, and a pinned version.
           {single ? " An offline device gets the update when it reconnects." : " Offline devices get the update when they reconnect."}
         </p>
         {overview.error ? <ErrorNote error={overview.error} /> : overview.isLoading ? <p className="text-[13px] text-ink-500">Loading published builds…</p> : !newest ? (
