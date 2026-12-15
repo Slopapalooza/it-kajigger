@@ -113,12 +113,13 @@ function VersionSpread({ versions, releases, devices }: { versions: VersionCount
 function RolloutState({ rollout }: { rollout: Rollout | null }) {
   if (!rollout) return <Badge tone="gray">Not rolling out</Badge>;
   const stage = rollout.stage === "all" ? "Everyone" : `Pilot (${pilotRing(rollout)})`;
+  const during = rollout.stage === "all" ? "the rollout to everyone" : `the pilot (${pilotRing(rollout)})`;
   const sub = (children: ReactNode, className = "text-ink-500") => <div className={cx("mt-1 max-w-56 text-[12px] leading-snug whitespace-normal", className)}>{children}</div>;
   if (rollout.state === "halted") {
     return (
       <div>
         <Badge tone="red" dot>Halted</Badge>
-        {sub(<>{haltReason(rollout.halted_reason) || "The rollout stopped itself."} Stage: {stage.toLowerCase()}.</>, "font-medium text-red-700")}
+        {sub(<>{haltReason(rollout.halted_reason) || "The failure limit was reached."} Stopped during {during}.</>, "font-medium text-red-700")}
       </div>
     );
   }
@@ -126,7 +127,7 @@ function RolloutState({ rollout }: { rollout: Rollout | null }) {
     return (
       <div>
         <Badge tone="yellow" dot>Paused</Badge>
-        {sub(<>Nobody is offered it while paused. Stage: {stage.toLowerCase()}.</>)}
+        {sub(<>Paused during {during}. Nobody is offered it until you resume.</>)}
       </div>
     );
   }
