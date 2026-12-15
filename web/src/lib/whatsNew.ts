@@ -18,6 +18,17 @@ export type WhatsNewRelease = { version: string; items: WhatsNewItem[] };
 
 export const WHATS_NEW: WhatsNewRelease[] = [
   {
+    version: "0.1.10",
+    items: [
+      {
+        title: "Auto approve rules reach every device",
+        body: "Severity and category rules now approve updates on devices whose policy doesn't manage Windows updates too. Those devices still don't scan or install on a schedule: install their approved updates from the device, or turn on Manage Windows updates in the policy.",
+        to: "/patching?tab=auto-approve",
+        link: "Open Auto approve",
+      },
+    ],
+  },
+  {
     version: "0.1.9",
     items: [
       {

@@ -291,7 +291,7 @@ export default function PatchingSection() {
         <BoolSetting
           path="enabled"
           label="Manage Windows updates"
-          help="When off, devices are not scanned on a schedule and the policy approves and installs nothing. Technicians can still scan, approve and install by hand."
+          help="When off, devices are not scanned or updated on a schedule and this policy's approval settings approve nothing. Auto approve rules still approve updates, and technicians can scan, approve, and install by hand."
         />
         <SettingGroup title="Approval" />
         <Setting<Approvals>

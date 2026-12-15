@@ -25,7 +25,8 @@ export const patchStatusTone: Record<string, Tone> = { pending: "yellow", approv
 
 /** For a Status column's "?" tip. */
 export const PATCH_STATUS_HELP =
-  "Pending: not approved yet, waiting for a technician or for its deferral to pass. Approved: installs in the next install window. " +
+  "Pending: not approved yet, waiting for a technician or for its deferral to pass. Approved: installs in the next install window, or when a technician installs it " +
+  "where the policy doesn't manage Windows updates. " +
   "Rejected: never installs. Failed: the last install did not succeed; approve it again to retry.";
 
 /** Who decided an update, under its status: a technician's name, "policy", or "rule" (an Auto approve or Blocked rule). */

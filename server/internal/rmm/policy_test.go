@@ -161,9 +161,21 @@ func TestDecidePatch(t *testing.T) {
 	if got, _ := decidePatch(&missingPatch{UpdateID: "a", Kind: "os", Severity: "critical"}, ep, nil, nil); got != "pending" {
 		t.Errorf("patching disabled: got %s, want pending", got)
 	}
-	if got, _ := decidePatch(&missingPatch{UpdateID: "m", Kind: "os", Severity: "moderate", ReleasedAt: &old}, ep, rules, managed); got != "pending" {
-		t.Errorf("patching disabled with a severity rule: got %s, want pending", got)
+	// Rules still approve where the policy does not manage Windows updates, after its deferral.
+	if got, by := decidePatch(&missingPatch{UpdateID: "m", Kind: "os", Severity: "moderate", ReleasedAt: &old}, ep, rules, managed); got != "approved" || by != "rule" {
+		t.Errorf("patching disabled with a severity rule: got %s by %q, want approved by rule", got, by)
 	}
+	if got, _ := decidePatch(&missingPatch{UpdateID: "m2", Kind: "os", Severity: "moderate", ReleasedAt: &fresh}, ep, rules, managed); got != "pending" {
+		t.Errorf("patching disabled with a severity rule inside the deferral: got %s, want pending", got)
+	}
+	if got, _ := decidePatch(&missingPatch{UpdateID: "c4", Kind: "os", Category: "driver", ReleasedAt: &old}, ep, rules, managed); got != "pending" {
+		t.Errorf("patching disabled: the policy's own driver setting decides nothing: got %s, want pending", got)
+	}
+	ep.Cfg.Patching.Approvals["optional"] = "manual"
+	if got, _ := decidePatch(&missingPatch{UpdateID: "m3", Kind: "os", Severity: "moderate", Optional: true, ReleasedAt: &old}, ep, rules, managed); got != "pending" {
+		t.Errorf("patching disabled: an optional update the policy holds back: got %s, want pending", got)
+	}
+	delete(ep.Cfg.Patching.Approvals, "optional")
 	if got, _ := decidePatch(&missingPatch{UpdateID: "e", Kind: "os", KB: "KB5000001"}, ep, rules, managed); got != "rejected" {
 		t.Errorf("patching disabled with a block: got %s, want rejected", got)
 	}

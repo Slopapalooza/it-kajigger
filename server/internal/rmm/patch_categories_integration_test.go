@@ -370,3 +370,78 @@ func TestPatchRuleLevels(t *testing.T) {
 		}
 	}
 }
+
+// TestPatchRulesUnmanagedPolicy: where the policy does not manage Windows updates, its own approval settings approve
+// nothing, but a category rule still approves its devices' updates, on saving and on the next report, after the
+// policy's deferral and without the optional updates the policy holds back.
+func TestPatchRulesUnmanagedPolicy(t *testing.T) {
+	ctx, m, stamp := reviewDB(t)
+	a := m.a
+	var clientID, root, policyID, deviceID int64
+	mustDo(t, a.DB.QueryRow(ctx, `insert into clients(name) values('Unmanaged updates '||$1) returning id`, stamp).Scan(&clientID))
+	mustDo(t, a.DB.QueryRow(ctx, `select id from device_folders where client_id = $1 and kind = 'client'`, clientID).Scan(&root))
+	cfg := map[string]any{"patching": map[string]any{"enabled": false, "defer_days": 3,
+		"approvals": map[string]string{"drivers": "reject", "definitions": "approve", "optional": "manual"}}}
+	mustDo(t, m.validatePolicyConfig(cfg))
+	raw, _ := json.Marshal(cfg)
+	mustDo(t, a.DB.QueryRow(ctx, `insert into policies(name, device_class, config) values('Unmanaged updates '||$1, 'windows_workstation', $2::text::jsonb) returning id`,
+		stamp, string(raw)).Scan(&policyID))
+	mustExec(t, ctx, a.DB, `insert into folder_policies(folder_id, policy_id, position) values($1, $2, 0)`, root, policyID)
+	mustDo(t, a.DB.QueryRow(ctx, `insert into devices(client_id, machine_id, agent_key_hash, hostname, role, os_family, approval)
+		values($1, 'punm-'||$2, 'x', 'PUNM-'||$2, 'workstation', 'windows', 'approved') returning id`, clientID, stamp).Scan(&deviceID))
+	var ruleIDs []int64
+	t.Cleanup(func() {
+		bg := context.Background()
+		_, _ = a.DB.Exec(bg, `delete from patch_rules where id = any($1)`, ruleIDs)
+		_, _ = a.DB.Exec(bg, `delete from devices where id = $1`, deviceID)
+		_, _ = a.DB.Exec(bg, `delete from folder_policies where policy_id = $1`, policyID)
+		_, _ = a.DB.Exec(bg, `delete from policies where id = $1`, policyID)
+		_, _ = a.DB.Exec(bg, `delete from clients where id = $1`, clientID)
+	})
+
+	old := time.Now().Add(-20 * 24 * time.Hour).UTC().Format(time.RFC3339)
+	fresh := time.Now().Add(-24 * time.Hour).UTC().Format(time.RFC3339)
+	id := func(n string) string { return "punm-" + stamp + "-" + n }
+	update := func(n, category, released string, optional bool) map[string]any {
+		return map[string]any{"update_id": id(n), "kind": "os", "kb": nil, "title": "Test " + n, "severity": "unspecified", "category": category,
+			"size_bytes": 1000, "released_at": released, "current_version": nil, "new_version": nil, "reboot_required": false, "optional": optional}
+	}
+	report := func(missing ...map[string]any) {
+		t.Helper()
+		b, _ := json.Marshal(map[string]any{"scanned_at": time.Now().UTC().Format(time.RFC3339), "missing": missing, "recently_installed": []any{}})
+		mustDo(t, m.ingestPatches(ctx, deviceID, b))
+	}
+	expect := func(when string, want map[string]string) {
+		t.Helper()
+		for n, w := range want {
+			var status, by string
+			mustDo(t, a.DB.QueryRow(ctx, `select status, coalesce(decided_by, '') from device_patches where device_id = $1 and update_id = $2`,
+				deviceID, id(n)).Scan(&status, &by))
+			if status != w || (w == "approved" && by != "rule") {
+				t.Errorf("%s: %s is %s (decided by %q), want %s", when, n, status, by, w)
+			}
+		}
+	}
+	report(update("driver", "driver", old, false), update("driver-fresh", "driver", fresh, false),
+		update("driver-preview", "driver", old, true), update("definition", "definition", old, false))
+	// The policy's own settings approve nothing, not even the definitions it would approve.
+	expect("before the rule", map[string]string{"driver": "pending", "driver-fresh": "pending", "driver-preview": "pending", "definition": "pending"})
+
+	w := httptest.NewRecorder()
+	mustDo(t, m.createPatchRule(w, adminRequest("POST", "/", `{"action":"approve","match_type":"category","match":"drivers","global":false,"policy_ids":[`+itoa64(policyID)+`]}`)))
+	var res struct {
+		ID      int64 `json:"id"`
+		Updated int64 `json:"updated"`
+	}
+	mustDo(t, json.Unmarshal(w.Body.Bytes(), &res))
+	ruleIDs = append(ruleIDs, res.ID)
+	if res.Updated != 1 {
+		t.Errorf("drivers rule updated %d device patches, want 1", res.Updated)
+	}
+	expect("after saving the rule", map[string]string{"driver": "approved", "driver-fresh": "pending", "driver-preview": "pending", "definition": "pending"})
+
+	// The next report decides again: the fresh driver, now past the deferral, is approved.
+	report(update("driver", "driver", old, false), update("driver-fresh", "driver", old, false),
+		update("driver-preview", "driver", old, true), update("definition", "definition", old, false))
+	expect("on the next report", map[string]string{"driver": "approved", "driver-fresh": "approved", "driver-preview": "pending", "definition": "pending"})
+}

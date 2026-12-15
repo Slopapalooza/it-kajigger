@@ -590,7 +590,8 @@ Each value is `approve` (install in the next install window), `manual` (wait on 
 a setting that is not set, and has nothing to follow, waits for a technician. Saving a policy refuses unknown settings and values.
 The built-in policies set every category explicitly. Every approval waits out `defer_days` after the update's release, whatever
 approved it, except definition updates. Approved patches install in the policy's install window, or now via the device action
-`patch_install`.
+`patch_install`. A policy with `patching.enabled` false approves nothing itself and neither scans nor installs on a schedule, but
+approval rules still decide its devices' updates; what they approve installs when a technician runs `patch_install`.
 
 ### Approval rules
 
@@ -608,7 +609,8 @@ Patching > Auto approve and Blocked. A rule has `action` `approve` (Auto approve
 - A severity without `+` (`important`, `security:important`) is the form rules had before 0.1.7 and is still accepted: it approves
   that one severity, and in a category rule the severity Microsoft gave the update (`unspecified` for unrated).
 
-Severity and category rules apply only where the policy manages Windows updates, and have two options:
+Severity and category rules apply on every device in their scope, including where the policy does not manage Windows updates,
+and have two options:
 
 - `optional` (default false): also approve optional and preview updates whose policy sets `optional` to `manual` or `reject`.
   Without it they leave those alone; a rule for the update itself approves them either way.
@@ -624,7 +626,8 @@ its scope: a global rule deletes the opposite rule, a policy rule removes its po
 Order for each detected update: update rules (by the device's policy stack: its strongest policy, then that policy's parents, then the next
 policy and its parents, and so on, then global; at the same place Blocked wins), then severity and category rules, then the policy's approval settings. Creating or changing a rule applies it at once: waiting patches take
 its verdict, a block also stops approved and failed patches that have not installed, and an approval lifts an earlier rule's block. A
-technician's rejection stands, and deleting a rule changes no decision already made.
+technician's rejection stands, and deleting a rule changes no decision already made. Waiting patches are decided again each time the
+device reports its updates (a scan, or its full inventory every `agent.inventory_minutes`), so a deferral runs out without a scan.
 
 | Method | Path | Notes |
 |---|---|---|

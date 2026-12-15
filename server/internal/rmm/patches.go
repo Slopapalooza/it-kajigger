@@ -68,12 +68,14 @@ func decidePatch(p *missingPatch, ep *effectivePolicy, rules []patchRule, manage
 		}
 		return "pending", ""
 	}
+	// A policy that does not manage Windows updates approves nothing itself, but severity and category rules still
+	// approve on its devices; only scheduled scans and installs stop. The rules still follow its deferral and the
+	// optional updates it holds back.
 	pc := ep.Cfg.Patching
-	if !pc.Enabled {
-		return "pending", ""
+	decision, by, days := "", "policy", pc.DeferDays
+	if pc.Enabled {
+		decision, _ = policyApproval(p, pc.Approvals)
 	}
-	decision, _ := policyApproval(p, pc.Approvals)
-	by, days := "policy", pc.DeferDays
 	if ok, d := broadRuleFor(p, rules, pc.Approvals, pc.DeferDays); ok {
 		decision, by, days = "approve", "rule", d
 	}
