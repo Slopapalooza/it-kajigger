@@ -8,11 +8,10 @@ import { fmtBytes, fmtDate } from "@/lib/format";
 import { useCan } from "@/lib/scope";
 import { ChocoPackageInput } from "../ChocoPackageInput";
 import { dash } from "../parts";
+import { softwareSourceLabel as sourceLabel } from "../patchTerms";
 import { useDevice } from "./context";
 
 type Software = { name: string; version: string | null; publisher: string | null; install_date: string | null; source: string | null; package_id: string | null; size_bytes: number | null; icon_hash: string | null };
-
-const sourceLabel: Record<string, string> = { registry: "Installed program", choco: "Chocolatey", appx: "Store app" };
 
 function InstallDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
   const { device, act } = useDevice();

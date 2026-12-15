@@ -27,21 +27,8 @@ export function Ago({ ts, className, empty }: { ts: string | null | undefined; c
   );
 }
 
-export const patchStatusTone: Record<string, Tone> = { pending: "yellow", approved: "blue", installed: "green", failed: "red", rejected: "gray" };
-export const patchStatusLabel: Record<string, string> = { pending: "Pending approval", approved: "Approved", installed: "Installed", failed: "Failed", rejected: "Rejected" };
 export const alertStatusTone: Record<string, Tone> = { open: "red", acknowledged: "yellow", resolved: "green" };
 export const threatStatusTone: Record<string, Tone> = { active: "red", failed: "red", quarantined: "yellow", removed: "green", allowed: "gray" };
-export const patchSeverityTone: Record<string, Tone> = { critical: "red", important: "yellow", moderate: "blue", low: "gray", unspecified: "gray" };
-
-const patchCategoryNames: Record<string, string> = {
-  security: "Security update", critical: "Critical update", definition: "Definition update", rollup: "Update rollup", service_pack: "Service pack",
-  feature_pack: "Feature pack", upgrade: "Upgrade", driver: "Driver", tool: "Tool", update: "Update", other: "Other", software: "Software",
-};
-
-/** The category an agent reports for an update ("security", "rollup"), as people know it; anything else as it came. */
-export function patchCategoryLabel(category: string | null | undefined): string | null {
-  return category ? patchCategoryNames[category] ?? category : null;
-}
 
 export function LabelBadge({ value, tones, labels }: { value: string | null | undefined; tones: Record<string, Tone>; labels?: Record<string, string> }) {
   if (!value) return dash;

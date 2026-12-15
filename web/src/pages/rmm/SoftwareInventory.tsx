@@ -9,11 +9,10 @@ import { fmtDate, plural } from "@/lib/format";
 import { useScope } from "@/lib/scope";
 import { useAll } from "./lists";
 import { dash, DeviceLink } from "./parts";
+import { softwareSourceLabel as sourceLabel } from "./patchTerms";
 
 type Title = { name: string; publisher: string | null; devices: number; versions: number; latest_version: string | null; package_id: string | null; icon_hash: string | null };
 type Install = { device_id: number; device_name: string; client_id: number; client_name: string; online: boolean; version: string | null; install_date: string | null; source: string | null; package_id: string | null };
-
-const sourceLabel: Record<string, string> = { registry: "Installed program", choco: "Chocolatey", appx: "Store app" };
 
 function TitleDrawer({ title, onClose }: { title: Title | null; onClose: () => void }) {
   const scope = useScope();
