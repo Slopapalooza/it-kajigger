@@ -179,7 +179,7 @@ function ReleaseActions({ r, tray, run, onRollout }: { r: AgentRelease; tray: Bu
   } : undefined);
   const stop = () => void run(() => api.del(`/rmm/agent-rollouts/${ro!.id}`), `Rollout of ${name} stopped`, {
     title: `Stop rolling out ${name}?`,
-    message: `No more devices are offered ${r.version} automatically. Devices that already updated stay on ${r.version}; nothing is rolled back. The build stays published for new installs, pinned policies, and Update now.`,
+    message: `No more devices are offered ${r.version} automatically. Devices that already updated stay on ${r.version}; nothing is rolled back. The build stays published for new installs, pinned versions, and Update now.`,
     confirmLabel: "Stop rolling out", danger: true,
   });
   const removeBuild = () => void run(() => api.del(`/rmm/agent-releases/${r.id}`), `Agent build ${r.version} deleted`, {
@@ -261,7 +261,8 @@ function ReleasesTable({ releases, builds, isAdmin, run, onOpen, onRollout }: {
               className="cursor-pointer border-b border-ink-100 align-top last:border-0 hover:bg-ink-50/70"
             >
               <td className="px-3 py-3 pl-4 whitespace-nowrap">
-                <span className="font-mono text-[13px] font-semibold text-ink-900">{r.version}</span>
+                {/* Brand-colored like a link: the row opens what happened on each device. */}
+                <span className="font-mono text-[13px] font-semibold text-brand-700">{r.version}</span>
                 {newest.get(`${r.os}/${r.arch}`) === r.version && <Badge tone="green" className="ml-2">Newest</Badge>}
                 {!r.active && <Badge className="ml-2">Inactive</Badge>}
                 <div className="mt-0.5 text-[12px] text-ink-500 min-[1700px]:hidden">{platformLabel(r.os, r.arch)} · <Ago ts={r.created_at} /></div>
@@ -345,7 +346,7 @@ function HowItWorks() {
       <p className="mb-3 text-[13px] text-ink-600">Installed devices change version only in these ways. New installs get the newest build.</p>
       <ul className="grid gap-5 md:grid-cols-3">
         {way(Rocket, "A rollout", "Offers a build to a pilot ring, then to everyone. Halts itself when too many devices fail.")}
-        {way(Pin, "A version pinned in a policy", "Keeps a policy's devices on one version. Set under Policies, Agent updates.")}
+        {way(Pin, "A pinned version", "Keeps a policy's devices on one version. Set under Policies, Agent updates.")}
         {way(AgentUpdateIcon, "Update now", "Moves chosen devices to a build right away, ignoring the policy and update window.")}
       </ul>
     </div>
@@ -393,7 +394,7 @@ function AttemptsDrawer({ release, onClose, onRetry }: { release: AgentRelease |
       </div>
       {error ? <ErrorNote error={error} /> : isLoading ? <Loading /> : rows.length === 0 ? (
         <EmptyState icon={AgentUpdateIcon} title={status === "all" ? "No device has been offered this version yet" : "No attempts in this state"}>
-          {status === "all" ? "Attempts appear when a rollout, a pinned policy, or Update now offers this version to a device." : "Choose another state to see the other attempts."}
+          {status === "all" ? "Attempts appear when a rollout, a pinned version, or Update now offers this version to a device." : "Choose another state to see the other attempts."}
         </EmptyState>
       ) : (
         <div className="overflow-x-auto rounded-lg border border-ink-200">
@@ -576,7 +577,7 @@ export default function AgentUpdates() {
                 <ReleasesTable releases={releases} builds={builds} isAdmin={isAdmin} run={run} onOpen={(r) => setOpenId(r.id)} onRollout={setRolloutFor} />
                 <WaitingTrayBuilds trays={waitingTrays} isAdmin={isAdmin} run={run} />
                 <p className="border-t border-ink-100 bg-ink-50/50 px-4 py-2 text-[12px] text-ink-500">
-                  Select a build to see what happened on each device. A build that is not rolling out is still used for new installs, pinned policies, and Update now.
+                  A build that is not rolling out is still used for new installs, pinned versions, and Update now.
                 </p>
               </>
             )}

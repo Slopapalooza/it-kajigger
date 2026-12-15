@@ -23,7 +23,7 @@ function PackageDialog({ open, onClose, initial, isNew, asOverride, parentName, 
   const submit = () => {
     const pkg = p.package.trim();
     if (!pkg) return setError("Enter the Chocolatey package ID.");
-    if (!PACKAGE_ID.test(pkg)) return setError("A package id can contain only letters, digits, dots, dashes, and underscores.");
+    if (!PACKAGE_ID.test(pkg)) return setError("A package ID can contain only letters, digits, dots, dashes, and underscores.");
     if (others.some((o) => o.id !== p.id && o.package.toLowerCase() === pkg.toLowerCase())) return setError(`${pkg} is already in this policy's list.`);
     const out: ManagedPackage = { ...p, package: pkg, name: p.name?.trim() || undefined, version: p.action === "install" ? p.version?.trim() || undefined : undefined };
     if (!out.name) delete out.name;
@@ -70,7 +70,11 @@ function PackageDialog({ open, onClose, initial, isNew, asOverride, parentName, 
           </p>
         </div>
         {p.action === "install" && (
-          <Field label="Version" className="max-w-xs" hint="Optional. Leave empty to install the latest version.">
+          <Field
+            label="Version"
+            className="max-w-xs"
+            hint="Empty installs the latest version. With a version, the package stays on it and its updates always wait for a technician."
+          >
             <Input className="font-mono" value={p.version ?? ""} placeholder="Latest" onChange={(e) => setP({ ...p, version: e.target.value })} />
           </Field>
         )}
@@ -90,10 +94,7 @@ export default function SoftwareSection() {
   };
   return (
     <>
-      <PanelHeader
-        title="Software deployment"
-        description="Chocolatey packages the agent keeps installed or removed."
-      />
+      <PanelHeader title="Software deployment" help="Chocolatey packages the agent keeps installed or removed on every device under this policy." />
       <WindowsOnlyNote what="Software deployment through Chocolatey" />
       {list.hasParent && <ListInheritanceNote parentName={list.parentName} noun="packages" />}
       <IdListView<ManagedPackage>
@@ -106,7 +107,7 @@ export default function SoftwareSection() {
         render={(p) => ({
           title: <SoftwareName name={p.name || p.package} packageId={p.package} />,
           meta: <Badge tone={p.action === "install" ? "green" : "red"}>{p.action === "install" ? "Keep installed" : "Keep removed"}</Badge>,
-          summary: <><code className="font-mono text-[12px]">{p.package}</code>{p.action === "install" && <> · {p.version ? `version ${p.version}` : "latest version"}</>}</>,
+          summary: <><code className="font-mono text-[12px]">{p.package}</code>{p.action === "install" && <> · {p.version ? `stays on ${p.version}` : "latest version"}</>}</>,
         })}
       />
       <PackageDialog

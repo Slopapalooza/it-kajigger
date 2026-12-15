@@ -1,8 +1,10 @@
 import { type ReactNode } from "react";
+import { Link } from "react-router";
 import { LevelSlider } from "@/components/LevelSlider";
 import { HelpTip } from "@/components/ui";
+import { useScope } from "@/lib/scope";
 import { Segmented, type SegOption } from "../../shared";
-import { BoolSetting, ChoiceSetting, NumberSetting, PanelHeader, ScheduleSetting, Section, Setting, TextSetting, useSectionValue, WindowsOnlyNote } from "../frame";
+import { BoolSetting, ChoiceSetting, NumberSetting, PanelHeader, ScheduleSetting, Section, Setting, SettingGroup, TextSetting, useSectionValue, WindowsOnlyNote } from "../frame";
 
 // patching.approvals, as the server reads it (server/internal/rmm/patch_categories.go). A security severity or a
 // category on "severity" (Follow severity), or not set at all, is decided by the severity settings; that is how every
@@ -16,7 +18,8 @@ const DECIDE: SegOption<string>[] = [
   { value: "manual", label: "Manual", tone: "gray" },
   { value: "reject", label: "Reject", tone: "red" },
 ];
-const FOLLOW: SegOption<string>[] = [...DECIDE, { value: "severity", label: "Follow severity", tone: "gray" }];
+// The "follow" choice comes first in every row, as in Security updates and Optional and preview updates.
+const FOLLOW: SegOption<string>[] = [{ value: "severity", label: "Follow severity", tone: "gray" }, ...DECIDE];
 const OPTIONAL: SegOption<string>[] = [{ value: "category", label: "Follow category", tone: "gray" }, DECIDE[1]!, DECIDE[2]!];
 const decisionLabel: Record<string, string> = { approve: "Approve", manual: "Manual", reject: "Reject" };
 
@@ -68,7 +71,7 @@ function ApprovalRow({ row, value, options, note, disabled, onChange }: {
   row: Row; value: string | undefined; options: SegOption<string>[]; note?: string | null; disabled: boolean; onChange: (v: string) => void;
 }) {
   return (
-    <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5 bg-white px-3 py-2">
+    <div className="flex flex-col items-start gap-x-4 gap-y-1.5 bg-white px-3 py-2 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
       <div className="min-w-0">
         <span className="inline-flex items-center gap-1 font-medium text-ink-900">{row.label}{row.help && <HelpTip>{row.help}</HelpTip>}</span>
         {note && <div className="text-[12px] text-ink-500">{note}</div>}
@@ -215,7 +218,7 @@ function SecurityApprovals({ value, set, disabled }: { value: Approvals | undefi
   const rows = securityRows(value, mode);
   return (
     <div className="bg-white px-3 py-2.5">
-      <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5">
+      <div className="flex flex-col items-start gap-x-4 gap-y-1.5 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
         <span className="inline-flex items-center gap-1 font-medium text-ink-900">
           Security updates
           <HelpTip>
@@ -242,7 +245,7 @@ function SecurityApprovals({ value, set, disabled }: { value: Approvals | undefi
           </p>
         </div>
       ) : (
-        <p className="mt-0.5 text-[12px] text-ink-500">By Approval by severity below. {decisionSummary(rows, "security updates")}</p>
+        <p className="mt-0.5 text-[12px] text-ink-500">{decisionSummary(rows, "security updates")}</p>
       )}
     </div>
   );
@@ -257,8 +260,8 @@ function RebootSettings() {
         label="Restart after installing"
         options={[
           { value: "none", label: "Never", help: "Devices are left waiting for a restart. Pair this with a restart-pending condition." },
-          { value: "if_required", label: "If required", help: "Restart only when an installed update asks for it." },
-          { value: "force", label: "Always", help: "Restart after every install run, whether or not an update asks for it." },
+          { value: "if_required", label: "If required", help: "Restarts only when an installed update asks for it." },
+          { value: "force", label: "Always", help: "Restarts after every install run, whether or not an update asks for it." },
         ]}
       />
       {mode !== "none" && (
@@ -271,45 +274,70 @@ function RebootSettings() {
   );
 }
 
+/** Where updates are excluded: Blocked rules on the Patching page, for one policy or all of them. */
+function Exclusions() {
+  const scope = useScope();
+  return (
+    <SettingGroup
+      title="Exclusions"
+      description={
+        <>
+          To keep an update off these devices, add a{" "}
+          <Link to={scope.to("/patching?tab=blocked")} className="font-medium text-brand-700 hover:underline">Blocked rule</Link>{" "}
+          on the Patching page for this policy. Blocked rules win over every setting here.
+        </>
+      }
+    />
+  );
+}
+
 export default function PatchingSection() {
   return (
     <>
       <PanelHeader title="Windows patching" />
       <WindowsOnlyNote what="Windows patching" />
       <Section sectionKey="patching" title="Windows updates">
-        <BoolSetting path="enabled" label="Manage Windows updates" help="When off, devices are not scanned on a schedule and the policy approves and installs nothing." />
-        <ScheduleSetting path="scan_schedule" label="Scan for updates" help="When the agent asks Windows Update what is missing." types={["daily", "weekly", "interval"]} />
-        <ScheduleSetting path="install_schedule" label="Install window" help="When approved updates are installed. For servers, choose a time outside working hours." types={["daily", "weekly", "monthly", "manual"]} />
-        <Setting<Approvals>
-          path="approvals"
-          keys={CATEGORY_KEYS}
-          label="Approval by category"
-          stack
-          help="Approve installs the update in the next install window. Manual waits on the Patching page until a technician approves it. Reject never installs it. Follow severity decides by the update's severity, with Approval by severity below. Auto approve and Blocked rules on the Patching page take precedence."
-          describe={() => "different approvals"}
-        >
-          {(value, set, disabled) => <CategoryApprovals value={value} set={(v) => set(v)} disabled={disabled} />}
-        </Setting>
+        <BoolSetting
+          path="enabled"
+          label="Manage Windows updates"
+          help="When off, devices are not scanned on a schedule and the policy approves and installs nothing. Technicians can still scan, approve and install by hand."
+        />
+        <SettingGroup title="Approval" />
         <Setting<Approvals>
           path="approvals"
           keys={SEVERITY_KEYS}
           label="Approval by severity"
           stack
-          help="Updates at or above the chosen severity install in the next install window; lower ones wait on the Patching page for a technician. Decides the updates set to Follow severity above, and updates Windows Update puts in no category. An unspecified security update counts as Important here, an unspecified critical update as Critical."
+          help="Updates at or above the chosen severity are approved and install in the next install window; lower ones wait on the Patching page for a technician. Decides every category set to Follow severity below, and updates Windows Update puts in no category."
           describe={(v) => levelText(levelOf(v), LEVELS)}
         >
           {(value, set, disabled) => <SeverityLevel value={value} set={(v) => set(v)} disabled={disabled} />}
         </Setting>
+        <Setting<Approvals>
+          path="approvals"
+          keys={CATEGORY_KEYS}
+          label="Approval by category"
+          stack
+          help="Approve installs the update in the next install window. Manual waits on the Patching page until a technician approves it. Reject never installs it. Follow severity decides by Approval by severity above. Auto approve and Blocked rules on the Patching page take precedence over both."
+          describe={() => "different approvals"}
+        >
+          {(value, set, disabled) => <CategoryApprovals value={value} set={(v) => set(v)} disabled={disabled} />}
+        </Setting>
+        <SettingGroup title="Schedule" />
+        <ScheduleSetting path="scan_schedule" label="Scan for updates" help="When the agent asks Windows Update which updates are missing." types={["daily", "weekly", "interval"]} />
+        <ScheduleSetting path="install_schedule" label="Install window" help="When approved updates are installed. For servers, choose a time outside working hours." types={["daily", "weekly", "monthly", "manual"]} />
         <NumberSetting
           path="defer_days"
           label="Deferral"
-          help="Approved updates wait this many days after their release before they install, so problems other people run into surface first."
-          hint="0 installs at the first window."
+          help="Updates this policy approves wait this many days after their release, so problems others run into surface first. Definition updates and updates a technician approves are never deferred; an auto approve rule can set its own deferral."
+          hint="0 installs in the next install window."
           min={0}
           max={365}
           suffix="days after release"
         />
+        <SettingGroup title="Restart" />
         <RebootSettings />
+        <Exclusions />
       </Section>
     </>
   );

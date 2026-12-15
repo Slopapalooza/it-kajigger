@@ -1684,7 +1684,7 @@ export function register() {
   get("/rmm/agent-updates/overview", () => ({
     releases: [AGENT_VERSION, AGENT_PREVIOUS].map((version, i) => ({
       id: 30 - i, version, os: "windows", arch: "x86_64", sha256: hex(`build${version}`, 64), size: 9_830_000 - i * 41_000, active: true, created_at: daysAgo(12 + i * 21), has_tray: true,
-      devices_on: devices.filter((d) => d.agent_version === version).length, offered: i ? 22 : 22, started: i ? 22 : 21, succeeded: i ? 22 : 21, failed: 0, rolled_back: 0,
+      devices_on: devices.filter((d) => d.agent_version === version).length, offered: i ? 0 : 1, started: 0, succeeded: i ? 22 : 21, failed: 0, rolled_back: 0,
       rollout: {
         id: 30 - i, version, os: "windows", arch: "x86_64", stage: "all", state: "active", pilot_group_id: null, pilot_group_name: null, pilot_percent: 10, max_failures: 2,
         auto_promote_hours: 48, halted_reason: null, started_at: daysAgo(11 + i * 21), promoted_at: daysAgo(9 + i * 21), created_by_name: ALEX.name,

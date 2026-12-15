@@ -1,47 +1,56 @@
 import { Link } from "react-router";
 import { Select, Switch } from "@/components/ui";
 import { useScope } from "@/lib/scope";
-import { AgentUpdateIcon, DayPicker, DEFAULT_WINDOW, describeWindow, haltedVersions, publishedVersions, useUpdatesOverview, type UpdateWindow } from "@/pages/rmm/agentUpdates";
+import { AgentUpdateIcon, DayPicker, DEFAULT_WINDOW, describeWindow, haltedVersions, platformLabel, publishedVersions, useUpdatesOverview, type UpdateWindow } from "@/pages/rmm/agentUpdates";
 import { TimeInput } from "../../shared";
 import { PanelHeader, Section, Setting, usePolicy, useSectionValue } from "../frame";
 import { getPath } from "../inherit";
 
 export { AgentUpdateIcon };
 
-/** The platform whose builds a policy of this device class can pin. */
-const classOs = (deviceClass: string) => (deviceClass.startsWith("windows") ? "windows" : deviceClass);
+/** The platform whose builds a policy of this device class can pin, or null for an all-devices policy (any build). */
+const classOs = (deviceClass: string) => (deviceClass === "all" ? null : deviceClass.startsWith("windows") ? "windows" : deviceClass);
 
 function PinSetting() {
   const p = usePolicy();
   const overview = useUpdatesOverview();
   const os = classOs(p.deviceClass);
-  const published = publishedVersions((overview.data?.releases ?? []).filter((r) => r.os === os));
-  const halted = haltedVersions((overview.data?.releases ?? []).filter((r) => r.os === os));
+  const releases = (overview.data?.releases ?? []).filter((r) => os === null || r.os === os);
+  const published = publishedVersions(releases);
+  const halted = haltedVersions(releases);
+  const platform = os === null ? "" : " for this platform";
   const parentPin = p.parentEffective ? (getPath(p.parentEffective, ["agent_update", "pin_version"]) as string | undefined) : undefined;
   return (
     <Setting<string>
       path="pin_version"
-      label="Keep on version"
+      label="Pinned version"
       describe={(v) => v || "not pinned"}
-      help="Keeps every device on this policy on exactly one agent version, whatever rollouts offer. Devices on a newer version are moved back to it."
+      help="Keeps every device under this policy on one agent version, whatever rollouts offer. Update now on a device still moves it to another version."
     >
       {(v, set, disabled) => {
         const pinned = v ?? "";
         const missing = pinned !== "" && !overview.isLoading && !published.includes(pinned);
+        // On an all-devices policy: the platforms with published builds but none of the pinned version.
+        const without = os === null && pinned
+          ? [...new Set(releases.filter((r) => r.active).map((r) => r.os))].filter((o) => !releases.some((r) => r.active && r.os === o && r.version === pinned)).map((o) => platformLabel(o))
+          : [];
         return (
-          <div className="w-full md:max-w-xs">
+          <div className="w-full md:max-w-md">
             {/* "Not pinned" is stored only where it has to override a pin inherited from the parent. */}
-            <Select aria-label="Keep on version" value={pinned} disabled={disabled} onChange={(e) => set(e.target.value || (parentPin ? "" : undefined))}>
+            <Select aria-label="Pinned version" value={pinned} disabled={disabled} onChange={(e) => set(e.target.value || (parentPin ? "" : undefined))}>
               <option value="">Not pinned</option>
               {missing && <option value={pinned}>{pinned} (not published)</option>}
               {published.map((ver) => <option key={ver} value={ver}>{ver}{halted.has(ver) ? " (rollout halted)" : ""}</option>)}
             </Select>
             {missing ? (
-              <p className="mt-1 text-xs font-medium text-amber-700">No {pinned} build is published for this platform. Devices stay on their version, marked as blocked, until it is uploaded.</p>
+              <p className="mt-1 text-xs font-medium text-amber-700">No {pinned} build is published{platform}. Devices stay on their version, marked as blocked, until it is uploaded.</p>
             ) : published.length === 0 && !overview.isLoading ? (
-              <p className="mt-1 text-xs text-ink-500">No agent build is published for this platform yet, so there is nothing to pin.</p>
+              <p className="mt-1 text-xs text-ink-500">No agent build is published{platform} yet, so there is nothing to pin.</p>
             ) : pinned ? (
-              <p className="mt-1 text-xs text-ink-500">Devices on a newer version are moved back to {pinned}.</p>
+              <p className="mt-1 text-xs text-ink-500">
+                Devices on a newer version are moved back to {pinned}.
+                {without.length > 0 && ` ${without.join(" and ")} devices have no ${pinned} build: they stay on their version, marked as blocked.`}
+              </p>
             ) : null}
           </div>
         );
