@@ -128,12 +128,33 @@ function useReorderFolder(folders: FolderIndex) {
 
 export const FOLDER_TEMPLATE_PATH = "/admin/settings?tab=device-folders";
 
+// Folders start expanded; the ones a technician collapses stay collapsed for the browser session, so the tree looks
+// the same when they come back from a device.
+const COLLAPSED_KEY = "kj.folders.collapsed";
+
+function loadCollapsed(): Set<number> {
+  try {
+    const ids: unknown = JSON.parse(sessionStorage.getItem(COLLAPSED_KEY) ?? "[]");
+    return new Set(Array.isArray(ids) ? ids.filter((id): id is number => typeof id === "number") : []);
+  } catch {
+    return new Set();
+  }
+}
+
+function saveCollapsed(ids: Set<number>) {
+  try {
+    sessionStorage.setItem(COLLAPSED_KEY, JSON.stringify([...ids]));
+  } catch {
+    // Storage is off: collapsing still works until the page is left.
+  }
+}
+
 export function FolderTree({ folders, selected, onSelect, onDropDevices, onOpen, onNewFolder, clientId }: {
   folders: FolderIndex; selected: number | null; onSelect: (id: number | null) => void;
   onDropDevices?: (folder: Folder, drag: DeviceDrag) => void; onOpen: (folder: Folder) => void; onNewFolder?: (parent: Folder) => void;
   /** One client's tree only. */ clientId?: number | null;
 }) {
-  const [open, setOpen] = useState<Set<number>>(() => new Set());
+  const [collapsed, setCollapsed] = useState<Set<number>>(loadCollapsed);
   const [over, setOver] = useState<number | null>(null);
   const reorder = useReorderFolder(folders);
   const isAdmin = useIsAdmin();
@@ -142,17 +163,20 @@ export function FolderTree({ folders, selected, onSelect, onDropDevices, onOpen,
   useEffect(() => {
     if (selected === null) return;
     const chain = folders.chain(selected);
-    setOpen((o) => {
-      const next = new Set(o);
-      for (const f of chain) next.add(f.id);
+    setCollapsed((c) => {
+      if (!chain.some((f) => c.has(f.id))) return c;
+      const next = new Set(c);
+      for (const f of chain) next.delete(f.id);
+      saveCollapsed(next);
       return next;
     });
   }, [selected, folders]);
 
-  const toggle = (id: number) => setOpen((o) => {
-    const next = new Set(o);
+  const toggle = (id: number) => setCollapsed((c) => {
+    const next = new Set(c);
     if (next.has(id)) next.delete(id);
     else next.add(id);
+    saveCollapsed(next);
     return next;
   });
 
@@ -176,7 +200,7 @@ export function FolderTree({ folders, selected, onSelect, onDropDevices, onOpen,
   const node = (f: Folder, depth: number): ReactNode => {
     const kids = folders.children(f.id);
     const expandable = f.kind === "client" ? true : kids.length > 0;
-    const isOpen = open.has(f.id) || (f.kind === "client" && !!clientId);
+    const isOpen = !collapsed.has(f.id) || (f.kind === "client" && !!clientId);
     const Icon = levelIcon(f);
     // With one client in scope and no folder chosen, the list shows that client's devices, so its root is the active level.
     const active = selected === null ? (clientId ? f.kind === "client" : f.kind === "global") : selected === f.id;

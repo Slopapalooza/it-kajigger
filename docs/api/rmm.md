@@ -64,7 +64,7 @@ who sign in this way skip IT-Kajigger's own two-factor prompt (the identity prov
 `GET /rmm/devices` filters: `client_id`, `q`, `role` (workstation|server), `health` (comma list of healthy,attention,unhealthy,unknown),
 `approval` (default approved; `pending`, `rejected`, `all`), `os` (contains), `policy_id` (devices the policy applies to), `folder_id` (the folder and its subfolders; the global level: every device), `tag`, `software` (has title containing),
 `missing_software`, `patch` (update id still needed), `group_id`, and booleans (`true`/`false`): `online`, `reboot_pending`, `isolated`,
-`maintenance`, `virtual`, `threats`, `alerts`, `patches_pending`, `patches_failed`. `sort`: `hostname, client, os, last_seen_at, health, last_user, role, created_at` (prefix `-` for descending).
+`maintenance`, `virtual`, `threats`, `alerts`, `patches_pending`, `patches_failed`. `sort`: `hostname, client, os, last_seen_at, health, last_user, role, created_at, cpu, mem, disk, patches` (prefix `-` for descending). `cpu`, `mem`, and `disk` sort by the last heartbeat's CPU, memory, and fullest monitored volume; `patches` by pending plus failed updates. Devices without a value sort last either way.
 
 Device row: `id, client_id, client_name, hostname, display_name, description, role, os_family, os_name, os_version, os_build, arch, domain,
 manufacturer, model, serial, is_virtual, cpu_model, cpu_cores, ram_bytes, last_user, public_ip, local_ips[], agent_version, last_boot_at,

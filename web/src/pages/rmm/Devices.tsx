@@ -20,7 +20,7 @@ import { useBulkUpdateAgent } from "./agentUpdates";
 import { BulkResultDialog, LockdownDialog, MaintenanceDialog, type BulkOutcome } from "./dialogs";
 import { DEVICE_DRAG, FolderDrawer, FolderIndex, FolderTree, MoveIcon, MoveToFolderDialog, NewFolderDialog, useDropDevices, useFolders, type Folder } from "./folders";
 import { BOOLEAN_FILTERS, DEVICE_FILTER_KEYS, filterLabel, groupFilters, type DeviceGroup } from "./deviceFilters";
-import { useUrlList } from "./lists";
+import { useRememberDevicesList, useUrlList } from "./lists";
 import { Ago, Banner, ClientLink, dash, DeviceBadges, FilterChip, MiniMeter, Pop } from "./parts";
 import { RemoteControlDialog } from "./RemoteControlDialog";
 import { deviceName, memPercent, worstDisk, type BulkResult, type Device, type Policy } from "./types";
@@ -104,6 +104,7 @@ export default function Devices() {
   const invalidate = useInvalidate();
   const { toast, confirm } = useFeedback();
   const list = useUrlList<Device>("/rmm/devices", scope.query, { keys: DEVICE_FILTER_KEYS, refetchInterval: 15_000 });
+  useRememberDevicesList();
   const f = list.filters;
   const [selected, setSelected] = useState<Set<string | number>>(new Set());
   const [dialog, setDialog] = useState<null | "run" | "lockdown" | "maintenance" | "move" | "save-group">(null);
@@ -253,11 +254,11 @@ export default function Devices() {
       key: "os", header: "OS version", sort: true, className: "hidden min-[2000px]:table-cell",
       cell: (d) => (d.os_version || d.os_build ? <span className="whitespace-nowrap text-ink-700 tabular-nums">{[d.os_version, d.os_build].filter(Boolean).join(" · ")}</span> : dash),
     },
-    { key: "cpu", header: "CPU", className: "w-14", cell: (d) => <MiniMeter value={d.metrics?.cpu_percent} dim={offline(d)} /> },
-    { key: "mem", header: "Memory", className: "w-14", cell: (d) => <MiniMeter value={memPercent(d.metrics)} dim={offline(d)} /> },
-    { key: "disk", header: "Disk", className: "w-14", cell: (d) => <MiniMeter value={worstDisk(d.metrics, d.unmonitored_volumes)} dim={offline(d)} /> },
+    { key: "cpu", header: "CPU", sort: true, className: "w-14", cell: (d) => <MiniMeter value={d.metrics?.cpu_percent} dim={offline(d)} /> },
+    { key: "mem", header: "Memory", sort: true, className: "w-14", cell: (d) => <MiniMeter value={memPercent(d.metrics)} dim={offline(d)} /> },
+    { key: "disk", header: "Disk", sort: true, className: "w-14", cell: (d) => <MiniMeter value={worstDisk(d.metrics, d.unmonitored_volumes)} dim={offline(d)} /> },
     {
-      key: "patches", header: "Updates", className: "hidden whitespace-nowrap min-[1440px]:table-cell",
+      key: "patches", header: "Updates", sort: true, className: "hidden whitespace-nowrap min-[1440px]:table-cell",
       cell: (d) => {
         const p = d.patch_summary;
         if (!p?.pending && !p?.failed) return <span className="text-ink-300 tabular-nums">0</span>;

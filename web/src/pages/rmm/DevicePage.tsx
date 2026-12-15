@@ -25,6 +25,7 @@ import SettingsTab from "./device/Settings";
 import SoftwareTab from "./device/Software";
 import { LockdownDialog, MaintenanceDialog } from "./dialogs";
 import { GhostButton } from "./ghost/OpenGhost";
+import { devicesListBack } from "./lists";
 import { RemoteControlButton, RemoteControlDialog } from "./RemoteControlDialog";
 import { Ago, Banner, ClientLink, DeviceBadges, TabBar } from "./parts";
 import { deviceName, type DeviceDetail } from "./types";
@@ -232,7 +233,7 @@ export default function DevicePage() {
   const patchCount = device.patches_pending + device.patches_failed;
   return (
     <DeviceContext.Provider value={ops}>
-      <Link to={scope.to("/devices")} className="mb-2 inline-flex items-center gap-1 text-[13px] font-medium text-ink-500 hover:text-ink-800">
+      <Link to={devicesListBack(scope.to("/devices"))} className="mb-2 inline-flex items-center gap-1 text-[13px] font-medium text-ink-500 hover:text-ink-800">
         <ChevronLeft className="size-3.5" />Devices
       </Link>
       <PageHeader

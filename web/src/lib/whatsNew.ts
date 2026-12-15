@@ -18,6 +18,21 @@ export type WhatsNewRelease = { version: string; items: WhatsNewItem[] };
 
 export const WHATS_NEW: WhatsNewRelease[] = [
   {
+    version: "0.1.11",
+    items: [
+      {
+        title: "Sort devices by CPU, memory, disk, or updates",
+        body: "Click a column on the Devices page to find the busiest, fullest, or least updated devices. Disk sorts by each device's fullest monitored volume, and Updates by pending plus failed updates.",
+        to: "/devices",
+        link: "Open Devices",
+      },
+      {
+        title: "Devices keeps your place",
+        body: "Folders start expanded, and the Devices link on a device page takes you back to the folder and filters you came from.",
+      },
+    ],
+  },
+  {
     version: "0.1.10",
     items: [
       {

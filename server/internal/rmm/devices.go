@@ -149,6 +149,19 @@ var deviceSorts = map[string]string{
 	"hostname": "coalesce(d.display_name, d.hostname)", "client": "client_name", "os": "d.os_name", "last_seen_at": "d.last_seen_at",
 	"health": "case d.health when 'unhealthy' then 0 when 'attention' then 1 when 'unknown' then 2 else 3 end", "last_user": "d.last_user",
 	"role": "d.role", "created_at": "d.created_at",
+	// The list's meters and Updates column, computed as the list shows them from the last heartbeat and the patch summary.
+	"cpu": jsonNumber("d.metrics", "cpu_percent"),
+	"mem": "coalesce(" + jsonNumber("d.metrics", "mem_used") + ", 0) / nullif(" + jsonNumber("d.metrics", "mem_total") + ", 0)",
+	"disk": `(select max((` + jsonNumber("v", "total") + ` - ` + jsonNumber("v", "free") + `) / nullif(` + jsonNumber("v", "total") + `, 0))
+		from jsonb_array_elements(case when jsonb_typeof(d.metrics->'volumes') = 'array' then d.metrics->'volumes' else '[]' end) v
+		where jsonb_typeof(v) = 'object' and not exists (select 1 from device_volume_exclusions x where x.device_id = d.id
+			and lower(x.volume) = lower(coalesce(nullif(rtrim(btrim(v->>'name'), '\/'), ''), btrim(v->>'name')))))`,
+	"patches": "coalesce(" + jsonNumber("d.patch_summary", "pending") + ", 0) + coalesce(" + jsonNumber("d.patch_summary", "failed") + ", 0)",
+}
+
+// jsonNumber is a number in a jsonb object as float8, or null when it is missing or not a number.
+func jsonNumber(object, key string) string {
+	return "(case when jsonb_typeof(" + object + "->'" + key + "') = 'number' then (" + object + "->>'" + key + "')::float8 end)"
 }
 
 // GET /rmm/devices

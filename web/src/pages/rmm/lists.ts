@@ -1,7 +1,7 @@
 // List helpers that complement components/table.tsx: URL-synced filters and client-side lists for small endpoints.
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useSearchParams } from "react-router";
+import { useLocation, useSearchParams } from "react-router";
 import type { ListState } from "@/components/table";
 import { useDebounced } from "@/components/ui";
 import { api, type List, type Query } from "@/lib/api";
@@ -152,4 +152,34 @@ export function useAll<T>(key: string, path: string, query: Query = {}, opts: { 
     enabled: opts.enabled ?? true,
     placeholderData: keepPreviousData,
   });
+}
+
+// The Devices list a device page's back link returns to: the folder, filters, search, and page last shown.
+const DEVICES_LIST_KEY = "kj.devices.list";
+
+/** Remembers the Devices list's address for the browser session (the Devices page calls it). */
+export function useRememberDevicesList() {
+  const { pathname, search } = useLocation();
+  useEffect(() => {
+    try {
+      sessionStorage.setItem(DEVICES_LIST_KEY, pathname + search);
+    } catch {
+      // Storage is off: the back link goes to the plain list.
+    }
+  }, [pathname, search]);
+}
+
+/**
+ * Where "Devices" on a device page goes: the last Devices list shown, when it was the all-clients list or this scope's
+ * (`devicesPath`), else the plain list. A device opened from the all-clients list has its client's address, so both count.
+ */
+export function devicesListBack(devicesPath: string): string {
+  const shows = (last: string, path: string) => last === path || last.startsWith(path + "?");
+  try {
+    const last = sessionStorage.getItem(DEVICES_LIST_KEY);
+    if (last && (shows(last, devicesPath) || shows(last, "/devices"))) return last;
+  } catch {
+    // Storage is off.
+  }
+  return devicesPath;
 }

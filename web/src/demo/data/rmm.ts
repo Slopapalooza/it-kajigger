@@ -1290,8 +1290,18 @@ function deviceList(ctx: Ctx) {
   const sort = q.get("sort") || "";
   const desc = sort.startsWith("-");
   const key = sort.replace(/^-/, "");
-  const value = (d: DemoDevice): string | number => {
+  // The meters and Updates column, as the list shows them; a device without a value sorts last either way.
+  const value = (d: DemoDevice): string | number | null => {
+    const m = d.metrics;
     switch (key) {
+      case "cpu": return m?.cpu_percent ?? null;
+      case "mem": return m?.mem_total ? (m.mem_used ?? 0) / m.mem_total : null;
+      case "disk": {
+        const off = unmonitoredVolumes(d) ?? [];
+        const used = (m?.volumes ?? []).filter((v) => v.total > 0 && !off.some((o) => sameVolume(o, v.name))).map((v) => (v.total - v.free) / v.total);
+        return used.length ? Math.max(...used) : null;
+      }
+      case "patches": return (d.patch_summary?.pending ?? 0) + (d.patch_summary?.failed ?? 0);
       case "client": return d.client_name;
       case "os": return d.os_name;
       case "last_seen_at": return d.last_seen_at;
@@ -1305,6 +1315,7 @@ function deviceList(ctx: Ctx) {
   rows = [...rows].sort((a, b) => {
     const x = value(a);
     const y = value(b);
+    if (x === null || y === null) return (x === null ? 1 : 0) - (y === null ? 1 : 0) || a.hostname.localeCompare(b.hostname);
     const c = typeof x === "number" && typeof y === "number" ? x - y : String(x).localeCompare(String(y), undefined, { numeric: true });
     return (desc ? -c : c) || a.hostname.localeCompare(b.hostname);
   });
