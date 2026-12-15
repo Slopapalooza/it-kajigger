@@ -18,15 +18,16 @@
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
 use kajigger_common::protocol::{AgentMessage, GhostTermOut, GhostTermState};
 use tokio::sync::mpsc;
+use windows_sys::core::HRESULT;
 use windows_sys::Win32::Foundation::{HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM};
 use windows_sys::Win32::Storage::FileSystem::{ReadFile, WriteFile};
-use windows_sys::Win32::System::Console::{ClosePseudoConsole, CreatePseudoConsole, ResizePseudoConsole, COORD, HPCON};
+use windows_sys::Win32::System::Console::{COORD, HPCON};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicProcessIdList, JobObjectBasicUIRestrictions,
     JobObjectCpuRateControlInformation, JobObjectExtendedLimitInformation, QueryInformationJobObject,
@@ -36,6 +37,7 @@ use windows_sys::Win32::System::JobObjects::{
     JOB_OBJECT_UILIMIT_DESKTOP, JOB_OBJECT_UILIMIT_DISPLAYSETTINGS, JOB_OBJECT_UILIMIT_READCLIPBOARD,
     JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS, JOB_OBJECT_UILIMIT_WRITECLIPBOARD,
 };
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
     CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess, InitializeProcThreadAttributeList, OpenProcess,
@@ -266,6 +268,67 @@ fn set_job_limits(job: &Handle) {
     }
 }
 
+/// The pseudoconsole functions. Windows has them from Windows 10 1809 and Windows Server 2019, so they are looked up
+/// when a terminal first opens: imported directly, they kept the whole agent from starting on older Windows.
+struct ConPty {
+    create: CreateFn,
+    resize: ResizeFn,
+    close: CloseFn,
+}
+
+type CreateFn = unsafe extern "system" fn(COORD, HANDLE, HANDLE, u32, *mut HPCON) -> HRESULT;
+type ResizeFn = unsafe extern "system" fn(HPCON, COORD) -> HRESULT;
+type CloseFn = unsafe extern "system" fn(HPCON);
+type AnyFn = unsafe extern "system" fn() -> isize;
+
+const NEEDS_CONPTY: &str = "the terminal needs Windows 10 1809 or Windows Server 2019 or later";
+
+fn conpty() -> Option<&'static ConPty> {
+    static API: OnceLock<Option<ConPty>> = OnceLock::new();
+    API.get_or_init(|| {
+        let name = wide("kernel32.dll");
+        // SAFETY: kernel32 is loaded in every process and never unloaded; each symbol is cast to the signature
+        // Windows documents for it.
+        unsafe {
+            let kernel32 = GetModuleHandleW(name.as_ptr());
+            if kernel32.is_null() {
+                return None;
+            }
+            let create = GetProcAddress(kernel32, c"CreatePseudoConsole".as_ptr().cast())?;
+            let resize = GetProcAddress(kernel32, c"ResizePseudoConsole".as_ptr().cast())?;
+            let close = GetProcAddress(kernel32, c"ClosePseudoConsole".as_ptr().cast())?;
+            Some(ConPty {
+                create: std::mem::transmute::<AnyFn, CreateFn>(create),
+                resize: std::mem::transmute::<AnyFn, ResizeFn>(resize),
+                close: std::mem::transmute::<AnyFn, CloseFn>(close),
+            })
+        }
+    })
+    .as_ref()
+}
+
+/// Closes a pseudoconsole that `spawn` created (so the functions were found).
+///
+/// # Safety
+/// `hpc` must be an open pseudoconsole, closed only this once.
+unsafe fn close_pty(hpc: HPCON) {
+    if let Some(api) = conpty() {
+        // SAFETY: as the caller promises.
+        unsafe { (api.close)(hpc) }
+    }
+}
+
+/// Resizes a pseudoconsole that `spawn` created.
+///
+/// # Safety
+/// `hpc` must be an open pseudoconsole.
+unsafe fn resize_pty(hpc: HPCON, size: COORD) {
+    if let Some(api) = conpty() {
+        // SAFETY: as the caller promises.
+        unsafe { (api.resize)(hpc, size) };
+    }
+}
+
 /// Starts the shell in a new pseudoconsole, with the signed-in user's context when one is given. Returns the
 /// process, its job, the pseudoconsole, and our pipe ends.
 fn spawn(
@@ -284,16 +347,14 @@ fn spawn(
         ),
         None => None,
     };
+    let api = conpty().ok_or(NEEDS_CONPTY)?;
     let (in_read, in_write) = pipe().map_err(|e| format!("could not create the input pipe: {e}"))?;
     let (out_read, out_write) = pipe().map_err(|e| format!("could not create the output pipe: {e}"))?;
     let mut hpc: HPCON = 0;
     // SAFETY: the pipe ends are valid; the pseudoconsole duplicates them.
-    let hr = unsafe { CreatePseudoConsole(size, in_read.raw(), out_write.raw(), 0, &mut hpc) };
+    let hr = unsafe { (api.create)(size, in_read.raw(), out_write.raw(), 0, &mut hpc) };
     if hr != 0 {
-        return Err(format!(
-            "could not create a pseudoconsole (Windows 10 1809 or later is needed): 0x{:08x}",
-            hr as u32
-        ));
+        return Err(format!("could not create a pseudoconsole: 0x{:08x}", hr as u32));
     }
     // The pseudoconsole holds its own copies.
     drop(in_read);
@@ -301,7 +362,7 @@ fn spawn(
 
     let close_hpc = |hpc: HPCON| {
         // SAFETY: the pseudoconsole was created above and is closed once on this path.
-        unsafe { ClosePseudoConsole(hpc) }
+        unsafe { close_pty(hpc) }
     };
 
     // SAFETY: zero is a valid STARTUPINFOEXW; the attribute list is filled in below.
@@ -709,7 +770,7 @@ impl Terminal {
         if *hpc != 0 {
             // SAFETY: the pseudoconsole is open while the stored handle is not zero, and it cannot be closed while
             // the lock is held.
-            unsafe { ResizePseudoConsole(*hpc, clamp_size(cols, rows)) };
+            unsafe { resize_pty(*hpc, clamp_size(cols, rows)) };
         }
     }
 
@@ -719,7 +780,7 @@ impl Terminal {
         let hpc = std::mem::replace(&mut *self.hpc.lock().unwrap_or_else(|e| e.into_inner()), 0);
         if hpc != 0 {
             // SAFETY: the stored handle is taken once, so it is closed once.
-            unsafe { ClosePseudoConsole(hpc) };
+            unsafe { close_pty(hpc) };
         }
     }
 
@@ -860,7 +921,7 @@ mod tests {
         unsafe {
             TerminateJobObject(job.raw(), 1);
             assert_eq!(WaitForSingleObject(process.raw(), 5000), 0);
-            ClosePseudoConsole(hpc);
+            close_pty(hpc);
         }
     }
 
@@ -1105,7 +1166,7 @@ mod tests {
             if !exited {
                 TerminateJobObject(job.raw(), 1);
             }
-            ClosePseudoConsole(hpc);
+            close_pty(hpc);
             assert!(exited, "the shell did not finish the probe");
         }
         let _ = reader.join();

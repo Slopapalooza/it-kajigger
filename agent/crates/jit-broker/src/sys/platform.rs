@@ -2,14 +2,17 @@
 //!
 //! OWNER: platform subagent C.
 
+use windows_sys::core::BOOL;
+use windows_sys::Win32::Foundation::HANDLE;
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::SystemInformation::{
     ComputerNameNetBIOS, GetComputerNameExW, GetNativeSystemInfo, OSVERSIONINFOEXW, SYSTEM_INFO,
 };
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, IsWow64Process2};
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_READ, KEY_WOW64_64KEY};
 use winreg::RegKey;
 
-use super::from_wide;
+use super::{from_wide, wide};
 use crate::wire::v2::UacFacts;
 
 /// `os.product_type` in the `register` envelope.
@@ -90,15 +93,32 @@ pub(crate) fn arch_from_processor(arch: u16) -> &'static str {
     }
 }
 
+/// The real machine from `IsWow64Process2`, which Windows has from Windows 10 1709 and Windows Server 2019. It is
+/// looked up when needed: imported directly, it kept the broker from starting on older Windows (Server 2016).
+fn wow64_native_machine() -> Option<u16> {
+    type IsWow64Process2Fn = unsafe extern "system" fn(HANDLE, *mut u16, *mut u16) -> BOOL;
+    type AnyFn = unsafe extern "system" fn() -> isize;
+    let name = wide("kernel32.dll");
+    // SAFETY: kernel32 is loaded in every process and never unloaded; the symbol is cast to its documented
+    // signature; both out pointers are valid and the pseudo handle needs no closing.
+    unsafe {
+        let kernel32 = GetModuleHandleW(name.as_ptr());
+        if kernel32.is_null() {
+            return None;
+        }
+        let symbol = GetProcAddress(kernel32, c"IsWow64Process2".as_ptr().cast())?;
+        let is_wow64_process2 = std::mem::transmute::<AnyFn, IsWow64Process2Fn>(symbol);
+        let mut process_machine = 0u16;
+        let mut native_machine = 0u16;
+        (is_wow64_process2(GetCurrentProcess(), &mut process_machine, &mut native_machine) != 0)
+            .then_some(native_machine)
+    }
+}
+
 fn native_arch() -> &'static str {
     // An x64 program emulated on ARM64 is told "x64" by GetNativeSystemInfo; IsWow64Process2 names the real machine.
-    let mut process_machine = 0u16;
-    let mut native_machine = 0u16;
-    // SAFETY: both out pointers are valid; the pseudo handle needs no closing.
-    if unsafe { IsWow64Process2(GetCurrentProcess(), &mut process_machine, &mut native_machine) } != 0 {
-        if let Some(arch) = arch_from_machine(native_machine) {
-            return arch;
-        }
+    if let Some(arch) = wow64_native_machine().and_then(arch_from_machine) {
+        return arch;
     }
     // SAFETY: zero is a valid bit pattern for SYSTEM_INFO, which the call fills in.
     let info = unsafe {

@@ -26,6 +26,10 @@ export const WHATS_NEW: WhatsNewRelease[] = [
         to: "/patching?tab=auto-approve",
         link: "Open Auto approve",
       },
+      {
+        title: "The agent installs on Windows Server 2016",
+        body: "Agent 0.1.33 starts on Windows Server 2016 and on Windows 10 before version 1809, where 0.1.32 failed to install. Ghost Shell's terminal still needs Windows 10 1809 or Windows Server 2019, and says so.",
+      },
     ],
   },
   {
