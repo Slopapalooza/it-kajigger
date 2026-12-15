@@ -18,6 +18,24 @@ export type WhatsNewRelease = { version: string; items: WhatsNewItem[] };
 
 export const WHATS_NEW: WhatsNewRelease[] = [
   {
+    version: "0.1.8",
+    items: [
+      {
+        title: "Updates read the same everywhere",
+        body: "Windows updates and third-party updates now have the same names, columns, and status badges on a device's Patching tab, the Patching page, and in policies. A device's Patching tab can install, approve, or reject an update in its row.",
+        to: "/patching",
+        link: "Open patching",
+      },
+      {
+        title: "Policy update settings in one order",
+        body: "A policy's Windows updates and Third-party updates sections now read the same way: approval, schedule, restart, exclusions. An All devices policy can pin an agent version.",
+        to: "/policies",
+        link: "Open policies",
+        admin: true,
+      },
+    ],
+  },
+  {
     version: "0.1.7",
     items: [
       {
