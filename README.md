@@ -62,7 +62,7 @@ Teams, Slack, or webhook.
 by severity (after a deferral period), by KB, by update, or by package, and Blocked rules that stop an update
 everywhere, can be global or limited to chosen policies; anything left over waits for a technician.
 
-![Patching: OS updates with severity, device counts, and approval status](docs/images/patching.webp)
+![Patching: Windows updates with severity, device counts, and status](docs/images/patching.webp)
 
 **Device folders and layered policies.** Policies hold conditions, scheduled scripts, software deployment, patching,
 antivirus, lockdown, remote access, Ghost Shell, desktop previews, and agent settings. Assign them globally, to a
