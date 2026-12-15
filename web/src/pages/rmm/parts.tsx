@@ -27,21 +27,8 @@ export function Ago({ ts, className, empty }: { ts: string | null | undefined; c
   );
 }
 
-export const patchStatusTone: Record<string, Tone> = { pending: "yellow", approved: "blue", installed: "green", failed: "red", rejected: "gray" };
-export const patchStatusLabel: Record<string, string> = { pending: "Pending approval", approved: "Approved", installed: "Installed", failed: "Failed", rejected: "Rejected" };
 export const alertStatusTone: Record<string, Tone> = { open: "red", acknowledged: "yellow", resolved: "green" };
 export const threatStatusTone: Record<string, Tone> = { active: "red", failed: "red", quarantined: "yellow", removed: "green", allowed: "gray" };
-export const patchSeverityTone: Record<string, Tone> = { critical: "red", important: "yellow", moderate: "blue", low: "gray", unspecified: "gray" };
-
-const patchCategoryNames: Record<string, string> = {
-  security: "Security update", critical: "Critical update", definition: "Definition update", rollup: "Update rollup", service_pack: "Service pack",
-  feature_pack: "Feature pack", upgrade: "Upgrade", driver: "Driver", tool: "Tool", update: "Update", other: "Other", software: "Software",
-};
-
-/** The category an agent reports for an update ("security", "rollup"), as people know it; anything else as it came. */
-export function patchCategoryLabel(category: string | null | undefined): string | null {
-  return category ? patchCategoryNames[category] ?? category : null;
-}
 
 export function LabelBadge({ value, tones, labels }: { value: string | null | undefined; tones: Record<string, Tone>; labels?: Record<string, string> }) {
   if (!value) return dash;
@@ -75,7 +62,7 @@ export function DeviceBadges({ d, compact }: { d: Device; compact?: boolean }) {
       {d.active_threats > 0 && <IconBadge tone="red" icon={ShieldAlert} tip="Active threats reported by antivirus">{d.active_threats} {d.active_threats === 1 ? "threat" : "threats"}</IconBadge>}
       {d.approval === "pending" && <IconBadge tone="purple" icon={UserCheck} tip="The agent stays dormant until a technician approves this device">Pending approval</IconBadge>}
       {d.approval === "rejected" && <IconBadge tone="gray" icon={XCircle}>Rejected</IconBadge>}
-      {d.reboot_pending && <IconBadge tone="yellow" icon={RotateCw} tip="Windows is waiting for a restart">{compact ? "Reboot" : "Reboot pending"}</IconBadge>}
+      {d.reboot_pending && <IconBadge tone="yellow" icon={RotateCw} tip="Windows is waiting for a restart">{compact ? "Restart" : "Restart pending"}</IconBadge>}
       {d.in_maintenance && (
         <IconBadge tone="blue" icon={Wrench} tip={<>No alerts and no scheduled work{d.maintenance_until ? ` until ${fmtDateTime(d.maintenance_until)}` : ""}{d.maintenance_reason ? `: ${d.maintenance_reason}` : ""}</>}>
           Maintenance

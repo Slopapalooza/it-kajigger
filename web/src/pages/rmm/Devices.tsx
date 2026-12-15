@@ -257,7 +257,7 @@ export default function Devices() {
     { key: "mem", header: "Memory", className: "w-14", cell: (d) => <MiniMeter value={memPercent(d.metrics)} dim={offline(d)} /> },
     { key: "disk", header: "Disk", className: "w-14", cell: (d) => <MiniMeter value={worstDisk(d.metrics, d.unmonitored_volumes)} dim={offline(d)} /> },
     {
-      key: "patches", header: "Patches", className: "hidden whitespace-nowrap min-[1440px]:table-cell",
+      key: "patches", header: "Updates", className: "hidden whitespace-nowrap min-[1440px]:table-cell",
       cell: (d) => {
         const p = d.patch_summary;
         if (!p?.pending && !p?.failed) return <span className="text-ink-300 tabular-nums">0</span>;

@@ -201,10 +201,10 @@ export default function DevicePage() {
     canRun ? [
       { label: "Scan for updates", icon: ScanSearch, onSelect: () => void ops.act("patch_scan") },
       {
-        label: "Install approved patches", icon: Download,
+        label: "Install approved updates", icon: Download,
         onSelect: () => void ops.act("patch_install", {}, {
-          ask: { title: `Install approved patches on ${name}?`, message: "Approved patches start installing now instead of waiting for the policy's install window. The device may restart if its policy allows it.", confirmLabel: "Install now" },
-          done: "Installing approved patches",
+          ask: { title: `Install approved updates on ${name}?`, message: "Approved updates start installing now instead of waiting for the policy's install window. The device may restart if its policy allows it.", confirmLabel: "Install now" },
+          done: "Installing approved updates",
         }),
       },
     ] : [],
@@ -302,7 +302,7 @@ export default function DevicePage() {
           { id: "overview", label: "Overview", count: device.open_alerts, alert: true },
           { id: "details", label: "Details" },
           { id: "software", label: "Software", count: device.software_count },
-          { id: "patches", label: "Patches", count: patchCount, alert: device.patches_failed > 0 },
+          { id: "patches", label: "Patching", count: patchCount, alert: device.patches_failed > 0 },
           { id: "antivirus", label: "Antivirus", count: device.active_threats, alert: true },
           { id: "encryption", label: "Encryption" },
           ...(canJit ? [{ id: "admin-access", label: "Admin access" }] : []),

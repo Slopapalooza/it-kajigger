@@ -82,7 +82,7 @@ function HealthIssues() {
     rows.push(<IssueRow key="threats" icon={ShieldAlert} tone="red" title={plural(device.active_threats, "active threat")} detail="Antivirus found threats that have not been remediated." action={view("antivirus")} />);
   }
   if (device.patches_failed > 0 && !covered.has("patch_failed")) {
-    rows.push(<IssueRow key="patches" icon={AlertOctagon} tone="red" title={`${plural(device.patches_failed, "patch", "patches")} failed to install`} detail="Open the patch list to see the reason for each failure." action={view("patches", { status: "failed" })} />);
+    rows.push(<IssueRow key="patches" icon={AlertOctagon} tone="red" title={`${plural(device.patches_failed, "update")} failed to install`} detail="The Patching tab shows the reason for each failure." action={view("patches", { status: "failed" })} />);
   }
   if (device.reboot_pending && !covered.has("reboot_pending")) {
     rows.push(<IssueRow key="reboot" icon={RotateCw} tone="yellow" title="Restart pending" detail="Windows needs a restart to finish installing updates." action={restart} />);

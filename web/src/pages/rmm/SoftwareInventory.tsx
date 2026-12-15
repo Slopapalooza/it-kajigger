@@ -9,11 +9,10 @@ import { fmtDate, plural } from "@/lib/format";
 import { useScope } from "@/lib/scope";
 import { useAll } from "./lists";
 import { dash, DeviceLink } from "./parts";
+import { PACKAGE_ID, SOFTWARE_SOURCE_HELP, softwareSourceLabel as sourceLabel } from "./patchTerms";
 
 type Title = { name: string; publisher: string | null; devices: number; versions: number; latest_version: string | null; package_id: string | null; icon_hash: string | null };
 type Install = { device_id: number; device_name: string; client_id: number; client_name: string; online: boolean; version: string | null; install_date: string | null; source: string | null; package_id: string | null };
-
-const sourceLabel: Record<string, string> = { registry: "Installed program", choco: "Chocolatey", appx: "Store app" };
 
 function TitleDrawer({ title, onClose }: { title: Title | null; onClose: () => void }) {
   const scope = useScope();
@@ -28,10 +27,10 @@ function TitleDrawer({ title, onClose }: { title: Title | null; onClose: () => v
       open={!!title}
       onClose={onClose}
       title={title ? <span className="flex items-center gap-2.5"><SoftwareIcon name={title.name} publisher={title.publisher} packageId={title.package_id} iconHash={title.icon_hash} className="size-5" />{title.name}</span> : ""}
-      subtitle={title && <span>{[title.publisher, title.package_id && `Chocolatey package ${title.package_id}`].filter(Boolean).join(" · ") || "Publisher not reported"}</span>}
+      subtitle={title && <span>{[title.publisher, title.package_id && `${PACKAGE_ID} ${title.package_id}`].filter(Boolean).join(" · ") || "Publisher not reported"}</span>}
     >
       {installs.error ? <ErrorNote error={installs.error} /> : installs.isLoading ? <Loading /> : rows.length === 0 ? (
-        <EmptyState icon={PackageSearch} title="No devices have this title any more" />
+        <EmptyState icon={PackageSearch} title="No device has this title anymore" />
       ) : (
         <div className="space-y-4">
           <div>
@@ -49,7 +48,7 @@ function TitleDrawer({ title, onClose }: { title: Title | null; onClose: () => v
                   <th className="px-3 py-2">Device</th>
                   <th className="px-3 py-2">Version</th>
                   <th className="px-3 py-2">Installed</th>
-                  <th className="px-3 py-2">Source</th>
+                  <th className="px-3 py-2">Source<HelpTip className="ml-1">{SOFTWARE_SOURCE_HELP}</HelpTip></th>
                 </tr>
               </thead>
               <tbody>
@@ -79,15 +78,15 @@ export default function SoftwareInventory() {
   const [open, setOpen] = useState<Title | null>(null);
 
   const columns: Column<Title>[] = [
-    { key: "name", header: "Title", sort: true, cell: (t) => <SoftwareName name={t.name} publisher={t.publisher} packageId={t.package_id} iconHash={t.icon_hash} className="font-medium text-ink-900" /> },
+    { key: "name", header: "Name", sort: true, cell: (t) => <SoftwareName name={t.name} publisher={t.publisher} packageId={t.package_id} iconHash={t.icon_hash} className="font-medium text-ink-900" /> },
     { key: "publisher", header: "Publisher", sort: true, cell: (t) => t.publisher ?? dash },
     { key: "devices", header: "Devices", sort: true, className: "text-right", cell: (t) => <span className="font-medium tabular-nums">{t.devices}</span> },
     {
       key: "versions", header: "Versions",
       cell: (t) => (t.versions > 1 ? <Badge tone="yellow">{t.versions} versions</Badge> : <span className="text-ink-500 tabular-nums">1 version</span>),
     },
-    { key: "latest_version", header: <span className="inline-flex items-center gap-1">Latest installed<HelpTip>The highest version on any device, not the newest version available.</HelpTip></span>, cell: (t) => (t.latest_version ? <span className="tabular-nums">{t.latest_version}</span> : dash) },
-    { key: "package_id", header: "Chocolatey package", className: "hidden xl:table-cell", cell: (t) => (t.package_id ? <code className="text-[12.5px] text-ink-700">{t.package_id}</code> : dash) },
+    { key: "latest_version", header: "Latest installed", help: "The highest version on any device, not the newest version available.", cell: (t) => (t.latest_version ? <span className="tabular-nums">{t.latest_version}</span> : dash) },
+    { key: "package_id", header: PACKAGE_ID, className: "hidden xl:table-cell", cell: (t) => (t.package_id ? <code className="text-[12.5px] text-ink-700">{t.package_id}</code> : dash) },
   ];
 
   return (

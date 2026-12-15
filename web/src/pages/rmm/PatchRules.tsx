@@ -12,7 +12,11 @@ import { useCan, useInvalidate } from "@/lib/scope";
 import { NumberInput, Segmented } from "../automation/shared";
 import { DEVICE_CLASSES } from "../automation/policy/types";
 import { useAll, useLocalList } from "./lists";
-import { Ago, dash, LabelBadge, patchSeverityTone } from "./parts";
+import { Ago, dash, LabelBadge } from "./parts";
+import {
+  DEFERRAL, OPTIONAL_HELP, OPTIONAL_LABEL, PACKAGE_ID, PATCH_CATEGORIES, patchCategoryName, patchSeverityLabel, patchSeverityTone, RULE_ORDER_HELP, ruleTabLabel,
+  UNRATED_COUNTS_AS, updateKindLabel,
+} from "./patchTerms";
 import type { Policy } from "./types";
 
 export type RuleAction = "approve" | "reject";
@@ -28,22 +32,7 @@ export type PatchRule = {
 
 export type RuleScope = { global: boolean; policy_ids: number[] };
 
-const severityLabel: Record<string, string> = { critical: "Critical", important: "Important", moderate: "Moderate", low: "Low", unspecified: "Unspecified" };
-
-/** The categories a rule can name, as patching.approvals keys them (server/internal/rmm/patch_categories.go). */
-const CATEGORIES = [
-  { value: "security", label: "Security updates" },
-  { value: "critical_updates", label: "Critical updates" },
-  { value: "rollups", label: "Update rollups" },
-  { value: "updates", label: "Updates" },
-  { value: "service_packs", label: "Service packs" },
-  { value: "feature_packs", label: "Feature packs" },
-  { value: "upgrades", label: "Upgrades" },
-  { value: "drivers", label: "Drivers" },
-  { value: "definitions", label: "Definition updates" },
-  { value: "tools", label: "Tools" },
-];
-const categoryLabel = Object.fromEntries(CATEGORIES.map((c) => [c.value, c.label]));
+const categoryLabel = patchCategoryName;
 
 /** A category rule's match: "rollups", "security:important+" for Important and above in the category, or
  * "security:important" for that one severity (rules saved before 0.1.7). */
@@ -57,7 +46,7 @@ const splitCategory = (match: string) => {
 function ruleSeverity(sev: string) {
   const andAbove = sev.endsWith("+");
   const key = andAbove ? sev.slice(0, -1) : sev;
-  const label = severityLabel[key] ?? key;
+  const label = patchSeverityLabel[key] ?? key;
   return { key, label, every: !sev || (andAbove && key === "unspecified"), qualifier: key === "critical" ? "" : andAbove ? "and above" : "only" };
 }
 
@@ -98,11 +87,11 @@ export function ScopePicker({ value, onChange }: { value: RuleScope; onChange: (
     onChange({ ...value, policy_ids: on ? [...value.policy_ids, id] : value.policy_ids.filter((p) => p !== id) });
   return (
     <Group
-      label="Scope"
+      label="Applies to"
       hint={value.global ? "Every device, whatever its policy." : "Devices on the chosen policies and on policies that inherit from them."}
     >
       <Segmented<"global" | "policies">
-        label="Scope"
+        label="Applies to"
         value={value.global ? "global" : "policies"}
         onChange={(v) => onChange({ ...value, global: v === "global" })}
         options={[{ value: "global", label: "Global" }, { value: "policies", label: "Specific policies" }]}
@@ -164,7 +153,7 @@ function RuleTarget({ rule, options = true }: { rule: PatchRule; options?: boole
   }
   // A Windows update without a KB (a driver, say) is known by its title alone; its update ID means nothing to people.
   const id = rule.kb || (rule.kind === "software" ? rule.match : null);
-  const kind = rule.kind === "os" ? "Windows update" : rule.kind === "software" ? "Software" : null;
+  const kind = rule.kind ? updateKindLabel[rule.kind].replace(/s$/, "") : null;
   return (
     <div className="max-w-xl min-w-56">
       <div className="font-medium text-ink-900">{rule.title}</div>
@@ -261,7 +250,7 @@ function RuleDialog({ action, rule, open, onClose }: { action: RuleAction; rule:
       open={open}
       onClose={onClose}
       size="sm"
-      title={rule ? (approve ? "Edit auto approve rule" : "Edit blocked update") : approve ? "Add auto approve rule" : "Block an update"}
+      title={rule ? (approve ? `Edit ${ruleTabLabel.approve} rule` : "Edit blocked update") : approve ? `Add ${ruleTabLabel.approve} rule` : "Block an update"}
       footer={
         <>
           <Button onClick={onClose}>Cancel</Button>
@@ -303,18 +292,14 @@ function RuleDialog({ action, rule, open, onClose }: { action: RuleAction; rule:
                     }}
                   >
                     <option value="">Any category</option>
-                    {CATEGORIES.map((c) => <option key={c.value} value={c.value}>{c.label}</option>)}
+                    {PATCH_CATEGORIES.map((c) => <option key={c.key} value={c.key}>{c.label}</option>)}
                   </Select>
                 </Field>
                 <Group
                   label={
                     <span className="inline-flex items-center gap-1">
                       Severity
-                      <HelpTip>
-                        The rule approves the chosen severity and every one above it. Microsoft rates security updates; most other updates have no
-                        rating (Unspecified). As in a policy&apos;s Approval by severity, an unrated security update counts as Important and an
-                        unrated critical update as Critical.
-                      </HelpTip>
+                      <HelpTip>The rule approves the chosen severity and every one above it. {UNRATED_COUNTS_AS}</HelpTip>
                     </span>
                   }
                 >
@@ -323,7 +308,7 @@ function RuleDialog({ action, rule, open, onClose }: { action: RuleAction; rule:
                 </Group>
               </>
             ) : (
-              <Field label="KB number or package ID" required hint="For a Windows update, the KB number (KB5046617). For software, the Chocolatey package ID (googlechrome).">
+              <Field label="KB number or package ID" required hint={`For a Windows update, the KB number (KB5046617). For a third-party update, the ${PACKAGE_ID} (googlechrome).`}>
                 <Input required autoFocus className="font-mono" value={match} onChange={(e) => setMatch(e.target.value)} />
               </Field>
             )}
@@ -365,16 +350,13 @@ function RuleOptions({ optional, onOptional, deferDays, onDeferDays }: {
       <Group
         label={
           <span className="inline-flex items-center gap-1">
-            Optional and preview updates
-            <HelpTip>
-              Updates Windows Update offers only on request, such as the preview of next month&apos;s cumulative update. A policy can hold them
-              for a technician or reject them (its Optional and preview updates setting). Approve them too approves them anyway.
-            </HelpTip>
+            {OPTIONAL_LABEL}
+            <HelpTip>{OPTIONAL_HELP} A policy can hold them for a technician or reject them; Approve them too approves them anyway.</HelpTip>
           </span>
         }
       >
         <Segmented<"policy" | "approve">
-          label="Optional and preview updates"
+          label={OPTIONAL_LABEL}
           value={optional ? "approve" : "policy"}
           onChange={(v) => onOptional(v === "approve")}
           options={[{ value: "policy", label: "Each policy decides" }, { value: "approve", label: "Approve them too" }]}
@@ -383,18 +365,15 @@ function RuleOptions({ optional, onOptional, deferDays, onDeferDays }: {
       <Group
         label={
           <span className="inline-flex items-center gap-1">
-            Deferral
-            <HelpTip>
-              Approved updates wait this many days after their release before they install, so problems other people run into surface first.
-              Definition updates never wait. When several rules approve an update, the shortest wait applies.
-            </HelpTip>
+            {DEFERRAL}
+            <HelpTip>Updates this rule approves wait this many days after their release; definition updates never wait. When several rules approve an update, the shortest wait applies.</HelpTip>
           </span>
         }
         hint={deferDays === null ? "Waits out the deferral of each device's policy." : deferDays === 0 ? "Installs at the first install window after release." : undefined}
       >
         <div className="flex flex-wrap items-center gap-2">
           <Segmented<"policy" | "own">
-            label="Deferral"
+            label={DEFERRAL}
             value={deferDays === null ? "policy" : "own"}
             onChange={(v) => onDeferDays(v === "policy" ? null : 0)}
             options={[{ value: "policy", label: "Each policy's" }, { value: "own", label: "Its own" }]}
@@ -421,11 +400,7 @@ export function RuleOrder() {
   return (
     <span className="inline-flex items-center gap-1 text-[12.5px] text-ink-500">
       Which rule wins
-      <HelpTip>
-        For each update, a rule for that exact update decides first: the one on the device's strongest policy, then its parent policies, then
-        the next policy, then global. At the same place, Blocked wins over Auto approve. Severity and category rules come next, then the policy's
-        own approval settings. A technician's rejection always stands.
-      </HelpTip>
+      <HelpTip>{RULE_ORDER_HELP}</HelpTip>
     </span>
   );
 }
@@ -471,8 +446,16 @@ export function PatchRules({ action }: { action: RuleAction }) {
   const columns: Column<PatchRule>[] = [
     { key: "match", header: approve ? "Approves" : "Update", cell: (r) => <RuleTarget rule={r} /> },
     { key: "scope", header: "Applies to", cell: (r) => <RuleScopeCell rule={r} /> },
-    { key: "note", header: "Note", wide: true, cell: (r) => (r.note ? <span className="text-ink-700">{r.note}</span> : dash) },
-    { key: "created_at", header: "Added", sort: true, cell: (r) => <span className="whitespace-nowrap text-ink-600"><Ago ts={r.created_at} />{r.created_by_name ? ` by ${r.created_by_name}` : ""}</span> },
+    { key: "note", header: "Note", wide: true, className: "min-w-48", cell: (r) => (r.note ? <span className="text-ink-700">{r.note}</span> : dash) },
+    {
+      key: "created_at", header: "Added", sort: true,
+      cell: (r) => (
+        <div className="whitespace-nowrap text-ink-600">
+          <Ago ts={r.created_at} />
+          {r.created_by_name && <div className="text-[12px] text-ink-500">by {r.created_by_name}</div>}
+        </div>
+      ),
+    },
     ...(canWrite ? [{
       key: "actions", header: "", className: "w-20 text-right",
       cell: (r: PatchRule) => (
@@ -496,12 +479,12 @@ export function PatchRules({ action }: { action: RuleAction }) {
         toolbar={<RuleOrder />}
         actions={add}
         empty={
-          <EmptyState icon={approve ? CheckCheck : Ban} title={list.q ? "Nothing matches" : approve ? "No auto approve rules" : "No blocked updates"} action={!list.q ? add : undefined}>
+          <EmptyState icon={approve ? CheckCheck : Ban} title={list.q ? "Nothing matches" : approve ? `No ${ruleTabLabel.approve} rules` : "No blocked updates"} action={!list.q ? add : undefined}>
             {list.q
               ? null
               : approve
-                ? "Approve Windows updates from a severity up, of a category, or both, or one update, on all devices or on chosen policies. Rules come before each policy's approval settings."
-                : "A blocked update is never installed on devices in the rule's scope, whatever their policy says."}
+                ? "Approve Windows updates by severity, category, or both, or one update, everywhere or on chosen policies, before each policy decides."
+                : "A blocked update is never installed where the rule applies, whatever the policy says."}
           </EmptyState>
         }
       />

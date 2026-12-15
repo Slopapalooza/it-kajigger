@@ -126,7 +126,7 @@ session, or a maintenance window. The alternatives section below lists what else
 
 What Host tools built on (the device page's Services tab and its one-job-per-line Terminal tab were removed once
 Host tools replaced them):
-- `list_processes` and `process_kill`, the Software and Patches tabs, and job streaming.
+- `list_processes` and `process_kill`, the Software and Patching tabs, and job streaming.
 - Final job frames buffered on disk and replayed after a reconnect.
 
 ## Host tools

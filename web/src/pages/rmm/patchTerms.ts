@@ -1,0 +1,159 @@
+// The words for patching, in one place: the device's Patching tab, the Patching page (all clients or one), its
+// Auto approve and Blocked rules, and the policy sections (Windows updates, Third-party updates, Software deployment).
+// Import these instead of retyping a label. Code values (status, kind, category and decision keys) stay as the server
+// and agent send them; only what people read is here.
+import type { Tone } from "@/components/ui";
+
+// ---- What is being updated -------------------------------------------------------------------------------------
+
+export type UpdateKind = "os" | "software";
+
+/** The two kinds of update: Windows Update's own, and Chocolatey package upgrades. Tab, section, and filter names. */
+export const updateKindLabel: Record<UpdateKind, string> = { os: "Windows updates", software: "Third-party updates" };
+/** The same, one word, for a badge on a row that can be either. */
+export const updateKindShort: Record<UpdateKind, string> = { os: "Windows", software: "Third-party" };
+export const updateKindTone: Record<UpdateKind, Tone> = { os: "gray", software: "blue" };
+
+// ---- Status of an update on a device ---------------------------------------------------------------------------
+
+/** Every place lists statuses in this order: the order an update moves through them, then the dead ends. */
+export const PATCH_STATUSES = ["pending", "approved", "installed", "failed", "rejected"] as const;
+export type PatchStatus = (typeof PATCH_STATUSES)[number];
+
+export const patchStatusLabel: Record<string, string> = { pending: "Pending", approved: "Approved", installed: "Installed", failed: "Failed", rejected: "Rejected" };
+export const patchStatusTone: Record<string, Tone> = { pending: "yellow", approved: "blue", installed: "green", failed: "red", rejected: "gray" };
+
+/** For a Status column's "?" tip. */
+export const PATCH_STATUS_HELP =
+  "Pending: not approved yet, waiting for a technician or for its deferral to pass. Approved: installs in the next install window. " +
+  "Rejected: never installs. Failed: the last install did not succeed; approve it again to retry.";
+
+/** Who decided an update, under its status: a technician's name, "policy", or "rule" (an Auto approve or Blocked rule). */
+export function decidedBy(status: string, by: string | null | undefined): string | null {
+  if (!by || status === "pending" || status === "installed") return null;
+  if (by === "policy") return "by policy";
+  if (by === "rule") return status === "rejected" ? "by a Blocked rule" : "by an Auto approve rule";
+  return `by ${by}`;
+}
+
+// ---- Severity --------------------------------------------------------------------------------------------------
+
+/** Microsoft's severity ratings, highest first. Third-party updates have none (always unspecified). */
+export const PATCH_SEVERITIES = [
+  { key: "critical", label: "Critical" },
+  { key: "important", label: "Important" },
+  { key: "moderate", label: "Moderate" },
+  { key: "low", label: "Low" },
+  { key: "unspecified", label: "Unspecified" },
+] as const;
+
+export const patchSeverityLabel: Record<string, string> = Object.fromEntries(PATCH_SEVERITIES.map((s) => [s.key, s.label]));
+export const patchSeverityTone: Record<string, Tone> = { critical: "red", important: "yellow", moderate: "blue", low: "gray", unspecified: "gray" };
+
+export const SEVERITY_HELP = "The rating Microsoft gives a Windows update. Unspecified means no rating, which includes most updates that are not security updates.";
+export const UNSPECIFIED_HELP = "Updates Microsoft gave no severity rating, which includes most updates that are not security updates.";
+/** How an unrated update in the two rated categories counts, wherever severity decides. */
+export const UNRATED_COUNTS_AS = "An unrated security update counts as Important, an unrated critical update as Critical.";
+
+// ---- Windows Update category -----------------------------------------------------------------------------------
+
+/**
+ * Windows Update categories. `key` is how a policy's patching.approvals and a rule name the category
+ * (server/internal/rmm/patch_categories.go); `agent` is what the agent reports on an update. `label` names the
+ * category (a policy row, a rule, a filter); `one` names a single update of it (under an update's title).
+ */
+export const PATCH_CATEGORIES = [
+  { key: "security", agent: "security", label: "Security updates", one: "Security update", help: "Fixes for security problems, rated by severity. Unrated ones, which include most monthly cumulative updates, count as Important." },
+  { key: "critical_updates", agent: "critical", label: "Critical updates", one: "Critical update", help: "Fixes for critical problems that are not security fixes." },
+  { key: "rollups", agent: "rollup", label: "Update rollups", one: "Update rollup", help: "Rollups of earlier fixes, and the monthly Malicious Software Removal Tool." },
+  { key: "updates", agent: "update", label: "Updates", one: "Update", help: "Fixes that are neither security nor critical fixes." },
+  { key: "service_packs", agent: "service_pack", label: "Service packs", one: "Service pack", help: "Collections of fixes for an older product, installed as one package." },
+  { key: "feature_packs", agent: "feature_pack", label: "Feature packs", one: "Feature pack", help: "New features released outside a Windows version upgrade." },
+  { key: "upgrades", agent: "upgrade", label: "Upgrades", one: "Upgrade", help: "Windows version upgrades, such as the yearly feature update." },
+  { key: "drivers", agent: "driver", label: "Drivers", one: "Driver", help: "Hardware drivers offered through Windows Update." },
+  { key: "definitions", agent: "definition", label: "Definition updates", one: "Definition update", help: "Defender security intelligence and similar definition packages. They are never deferred." },
+  { key: "tools", agent: "tool", label: "Tools", one: "Tool", help: "Utilities Microsoft offers through Windows Update to help with a task." },
+] as const;
+
+/** A category as a policy or rule names it ("rollups" -> "Update rollups"). */
+export const patchCategoryName: Record<string, string> = Object.fromEntries(PATCH_CATEGORIES.map((c) => [c.key, c.label]));
+
+const agentCategoryName: Record<string, string> = { ...Object.fromEntries(PATCH_CATEGORIES.map((c) => [c.agent, c.one])), other: "Other" };
+
+/** The category key for what a device reported: the agent's short key ("rollup") or Windows Update's own name
+ * ("Update Rollups"), matched as the server does (patchCategory in server/internal/rmm/patch_categories.go). */
+function categoryKey(reported: string): string | null {
+  const c = reported.toLowerCase().replaceAll("_", " ").trim();
+  const order: [string, string][] = [
+    ["driver", "drivers"], ["definition", "definitions"], ["feature pack", "feature_packs"], ["upgrade", "upgrades"], ["security", "security"],
+    ["critical", "critical_updates"], ["rollup", "rollups"], ["service pack", "service_packs"], ["tool", "tools"],
+  ];
+  for (const [part, key] of order) if (c.includes(part)) return key;
+  return c === "update" || c === "updates" ? "updates" : null;
+}
+
+/** The category the agent reported for one update ("rollup" or "Update Rollups" -> "Update rollup"). Null for
+ * third-party updates, whose category ("software") only repeats their kind. */
+export function patchCategoryLabel(category: string | null | undefined): string | null {
+  if (!category || category === "software") return null;
+  if (agentCategoryName[category]) return agentCategoryName[category]!;
+  const key = categoryKey(category);
+  return PATCH_CATEGORIES.find((c) => c.key === key)?.one ?? category;
+}
+
+export const CATEGORY_HELP = "The classification Windows Update gives the update.";
+
+// ---- Optional and preview --------------------------------------------------------------------------------------
+
+export const OPTIONAL_LABEL = "Optional and preview updates";
+/** The badge or note on one such update. */
+export const OPTIONAL_ONE = "Optional";
+export const OPTIONAL_HELP = "Updates Windows Update offers only on request, such as the preview of next month's cumulative update.";
+
+// ---- Deciding --------------------------------------------------------------------------------------------------
+
+/** A policy's choice for a category or severity. Manual leaves the update Pending for a technician. */
+export const approvalChoiceLabel: Record<string, string> = {
+  approve: "Approve", manual: "Manual", reject: "Reject", severity: "Follow severity", category: "Follow category",
+};
+export const APPROVAL_CHOICE_HELP =
+  "Approve installs the update in the next install window. Manual leaves it Pending until a technician approves it. Reject never installs it.";
+
+/** The two kinds of approval rule, by the Patching tab that lists them. */
+export const ruleTabLabel: Record<"approve" | "reject", string> = { approve: "Auto approve", reject: "Blocked" };
+/** All of them together. */
+export const APPROVAL_RULES = "Approval rules";
+
+/** Which decision wins, for the one "?" tip on the Auto approve and Blocked tabs and wherever a policy mentions rules. */
+export const RULE_ORDER_HELP =
+  "A rule for one update decides first: the one nearest the device's policy wins (its policy, then parent policies, then global), and at the same " +
+  "place Blocked beats Auto approve. Severity and category rules come next, then the policy's own settings. A technician's rejection always stands.";
+
+/** What a technician's actions are called, on a device and on the Patching page. */
+export const patchActionLabel = {
+  approve: "Approve",
+  approveAgain: "Approve again",
+  reject: "Reject",
+  reset: "Reset to pending",
+  installNow: "Install now",
+  installApproved: "Install approved updates",
+  scan: "Scan for updates",
+} as const;
+
+// ---- Timing ----------------------------------------------------------------------------------------------------
+
+export const INSTALL_WINDOW = "Install window";
+export const DEFERRAL = "Deferral";
+/** How the server defers (decidePatch in server/internal/rmm/patches.go): only what a policy or a broad Auto approve rule
+ * approves waits; a technician's approval never does. */
+export const DEFERRAL_HELP =
+  "Updates the policy approves wait this many days after their release, so problems others run into surface first. " +
+  "Definition updates and updates a technician approves are never deferred; an Auto approve rule can set its own deferral.";
+export const RESTART_REQUIRED = "Restart required";
+
+// ---- Third-party software ----------------------------------------------------------------------------------------
+
+export const PACKAGE_ID = "Chocolatey package ID";
+/** Where the agent found an installed title. */
+export const softwareSourceLabel: Record<string, string> = { registry: "Installed program", choco: "Chocolatey", appx: "Store app" };
+export const SOFTWARE_SOURCE_HELP = "Where the agent found it: the Windows list of installed programs, Chocolatey, or the Microsoft Store. Only Chocolatey packages can be updated or uninstalled from here.";

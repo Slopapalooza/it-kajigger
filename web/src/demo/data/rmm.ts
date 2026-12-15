@@ -423,15 +423,17 @@ type SoftwareDef = { name: string; publisher: string; version: string; source: "
 const sw = (name: string, publisher: string, version: string, size_mb: number, source: SoftwareDef["source"] = "registry", package_id: string | null = null): SoftwareDef =>
   ({ name, publisher, version, source, package_id, size_mb });
 
-/** Chocolatey packages with a newer version out. `key` matches the catalog below. */
+/** Chocolatey packages with a newer version out. `key` matches the catalog below. As from a real agent, a third-party
+ * update has no severity or release date and the category "software"; `category` here is the package catalog's, and
+ * `released` only dates when the device found the update. */
 const softwareUpdates = [
-  { key: "chrome", id: "googlechrome", title: "Google Chrome", old: "143.0.7499.41", new: "143.0.7499.110", severity: "important", category: "Web browsers", released: 2 },
-  { key: "acrobat", id: "adobereader", title: "Adobe Acrobat Reader", old: "25.001.20937", new: "25.001.20982", severity: "important", category: "Documents", released: 6 },
-  { key: "firefox", id: "firefox", title: "Mozilla Firefox", old: "145.0.1", new: "146.0", severity: "important", category: "Web browsers", released: 3 },
-  { key: "zoom", id: "zoom", title: "Zoom Workplace", old: "6.6.11", new: "6.7.0", severity: "low", category: "Communication", released: 5 },
-  { key: "sevenzip", id: "7zip", title: "7-Zip", old: "25.00", new: "25.01", severity: "moderate", category: "Utilities", released: 9 },
-  { key: "vlc", id: "vlc", title: "VLC media player", old: "3.0.21", new: "3.0.22", severity: "moderate", category: "Media", released: 12 },
-  { key: "npp", id: "notepadplusplus", title: "Notepad++", old: "8.8.7", new: "8.8.8", severity: "low", category: "Developer tools", released: 4 },
+  { key: "chrome", id: "googlechrome", title: "Google Chrome", old: "143.0.7499.41", new: "143.0.7499.110", category: "Web browsers", released: 2 },
+  { key: "acrobat", id: "adobereader", title: "Adobe Acrobat Reader", old: "25.001.20937", new: "25.001.20982", category: "Documents", released: 6 },
+  { key: "firefox", id: "firefox", title: "Mozilla Firefox", old: "145.0.1", new: "146.0", category: "Web browsers", released: 3 },
+  { key: "zoom", id: "zoom", title: "Zoom Workplace", old: "6.6.11", new: "6.7.0", category: "Communication", released: 5 },
+  { key: "sevenzip", id: "7zip", title: "7-Zip", old: "25.00", new: "25.01", category: "Utilities", released: 9 },
+  { key: "vlc", id: "vlc", title: "VLC media player", old: "3.0.21", new: "3.0.22", category: "Media", released: 12 },
+  { key: "npp", id: "notepadplusplus", title: "Notepad++", old: "8.8.7", new: "8.8.8", category: "Developer tools", released: 4 },
 ];
 
 const catalog: Record<string, SoftwareDef> = {
@@ -606,8 +608,8 @@ for (const d of devices) {
     const state = softwareUpdateState(d, u.key);
     if (!state) continue;
     addPatch(d, {
-      update_id: u.id, kind: "software", kb: null, title: u.title, severity: u.severity, category: u.category,
-      current_version: u.old, new_version: u.new, size_bytes: null, released_at: daysAgo(u.released),
+      update_id: u.id, kind: "software", kb: null, title: u.title, severity: "unspecified", category: "software",
+      current_version: u.old, new_version: u.new, size_bytes: null, released_at: null,
       status: state.status, decided_by: state.decided_by, reboot_required: false, error: null,
       detected_at: daysAgo(Math.max(0, u.released - 1)), installed_at: state.status === "installed" ? hoursAgo(18 + (hash(d.id, u.key) % 40)) : null,
     });
@@ -1302,7 +1304,7 @@ function deviceList(ctx: Ctx) {
 
 const actionNames: Record<string, string> = {
   reboot: "Restarting devices", shutdown: "Shutting down devices", inventory: "Refreshing inventory", patch_scan: "Scanning for updates",
-  patch_install: "Installing patches", av_scan: "Antivirus scans", av_update: "Updating definitions", av_threat_action: "Acting on threats",
+  patch_install: "Installing updates", av_scan: "Antivirus scans", av_update: "Updating definitions", av_threat_action: "Acting on threats",
   av_enable: "Turning on Defender protections", software_install: "Installing software", software_uninstall: "Uninstalling software",
   software_upgrade: "Upgrading software", process_kill: "Ending processes", list_processes: "Listing processes", run: "Running scripts",
   isolate: "Lockdown", release: "Lockdown", update_agent: "Agent updates",
