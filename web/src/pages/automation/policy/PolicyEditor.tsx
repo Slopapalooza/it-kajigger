@@ -44,7 +44,7 @@ const SECTIONS: SectionDef[] = [
   { id: "scripts", label: "Scheduled scripts", icon: CalendarClock, component: ScheduledScriptsSection, list: ["scripts"] },
   { id: "software", label: "Software deployment", icon: PackagePlus, component: SoftwareSection, list: ["software", "packages"] },
   { id: "third-party", label: "Third-party updates", icon: AppWindow, component: ThirdPartySection, keys: ["third_party"] },
-  { id: "patching", label: "Windows patching", icon: RefreshCcw, component: PatchingSection, keys: ["patching"] },
+  { id: "patching", label: "Windows updates", icon: RefreshCcw, component: PatchingSection, keys: ["patching"] },
   { id: "antivirus", label: "Antivirus", icon: ShieldAlert, component: AntivirusSection, keys: ["antivirus"] },
   { id: "lockdown", label: "Lockdown", icon: Lock, component: LockdownSection, keys: ["lockdown"] },
   { id: "remote", label: "Remote access", icon: ScreenShare, component: RemoteSection, keys: ["remote"] },
@@ -62,8 +62,8 @@ const headerOf = (p: PolicyDetail): Header => ({ name: p.name, description: p.de
 /** Client-side checks that mirror the server's, so the message can name the section. The server remains the authority. */
 function validateConfig(config: Obj): string | null {
   const schedules: [string, string[]][] = [
-    ["Windows patching, scan schedule", ["patching", "scan_schedule"]],
-    ["Windows patching, install window", ["patching", "install_schedule"]],
+    ["Windows updates, scan schedule", ["patching", "scan_schedule"]],
+    ["Windows updates, install window", ["patching", "install_schedule"]],
     ["Third-party updates, install window", ["third_party", "schedule"]],
   ];
   for (const [what, path] of schedules) {

@@ -206,9 +206,10 @@ export function ChoiceSetting<T extends string>({ path, label, help, hint, optio
   return (
     <Setting<T> path={path} label={label} help={help} hint={shown} describe={describe} fallback={fallback}>
       {(v, set, disabled) => (
-        <div className="@xl:text-right">
+        // A dropdown starts at the control column's left edge, like schedule and list controls; segmented choices sit right.
+        <div className={as === "select" ? "w-full" : "@xl:text-right"}>
           {as === "select" ? (
-            <Select className="w-full max-w-72 @xl:ml-auto" value={v ?? ""} disabled={disabled} onChange={(e) => set(e.target.value as T)}>
+            <Select className="w-full max-w-72" value={v ?? ""} disabled={disabled} onChange={(e) => set(e.target.value as T)}>
               {v === undefined && <option value="">Not set</option>}
               {options.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
             </Select>

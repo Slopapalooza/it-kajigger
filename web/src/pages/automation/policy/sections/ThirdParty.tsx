@@ -2,7 +2,7 @@ import { BoolSetting, ChoiceSetting, ListSetting, PanelHeader, ScheduleSetting, 
 import { approvalChoiceLabel, INSTALL_WINDOW, ruleTabLabel, updateKindLabel } from "@/pages/rmm/patchTerms";
 import { PACKAGE_ID } from "../types";
 
-// The same order as Windows patching: on or off, approval, schedule, then exclusions. Third-party updates have no
+// The same order as Windows updates: on or off, approval, schedule, then exclusions. Third-party updates have no
 // restart settings because Chocolatey upgrades never restart the device.
 export default function ThirdPartySection() {
   return (

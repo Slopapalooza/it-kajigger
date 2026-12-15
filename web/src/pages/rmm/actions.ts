@@ -6,7 +6,7 @@ import type { BulkResult } from "./types";
 export type ActionResult = { job_id: number; online: boolean; warnings?: string[] };
 
 export const actionLabel: Record<string, string> = {
-  reboot: "Restart", shutdown: "Shut down", inventory: "Refresh inventory", patch_scan: "Scan for updates", patch_install: "Install approved patches",
+  reboot: "Restart", shutdown: "Shut down", inventory: "Refresh inventory", patch_scan: "Scan for updates", patch_install: "Install approved updates",
   av_scan: "Antivirus scan", av_update: "Update definitions", av_enable: "Turn on protections", approve: "Approve", reject: "Reject", isolate: "Lockdown", release: "Release lockdown",
   maintenance: "Maintenance mode", end_maintenance: "End maintenance", move_folder: "Move to folder",
 };

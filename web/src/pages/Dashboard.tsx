@@ -168,7 +168,7 @@ export function GlobalDashboard() {
               <IssueRow icon={ShieldAlert} label="Active threats" count={c.active_threats ?? 0} to="/antivirus" />
               <IssueRow icon={Lock} label="Devices in lockdown" count={c.isolated ?? 0} to="/devices?isolated=true" />
               <IssueRow icon={AlertOctagon} label="Failed patches" count={c.patches_failed ?? 0} to="/patching?status=failed" tone="yellow" />
-              <IssueRow icon={RotateCw} label="Pending reboot" count={c.reboot_pending ?? 0} to="/devices?reboot_pending=true" tone="yellow" />
+              <IssueRow icon={RotateCw} label="Restart pending" count={c.reboot_pending ?? 0} to="/devices?reboot_pending=true" tone="yellow" />
               <IssueRow icon={UserCheck} label="Awaiting approval" count={c.devices_pending ?? 0} to="/devices?approval=pending" tone="blue" />
               <IssueRow icon={Wrench} label="In maintenance mode" count={c.in_maintenance ?? 0} to="/devices?maintenance=true" tone="blue" />
               <IssueRow icon={CalendarClock} label="Jobs running" count={c.jobs_running ?? 0} to="/jobs?status=active" tone="blue" />

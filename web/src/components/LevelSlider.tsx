@@ -90,7 +90,7 @@ export function LevelSlider({ labels, decisions, level, onChoose, disabled = fal
           />
         )}
       </div>
-      <div className="mt-1 grid text-center text-[10.5px] leading-tight sm:text-[11.5px]" style={{ gridTemplateColumns: `repeat(${none + 1}, minmax(0, 1fr))` }}>
+      <div className="mt-1 grid gap-x-1 text-center text-[10px] leading-tight tracking-tight sm:text-[11.5px] sm:tracking-normal" style={{ gridTemplateColumns: `repeat(${none + 1}, minmax(0, 1fr))` }}>
         {Array.from({ length: none + 1 }, (_, t) => {
           const d = decision(t);
           return (

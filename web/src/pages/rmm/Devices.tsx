@@ -82,7 +82,7 @@ function SaveGroupDialog({ open, onClose, filters, onSaved }: { open: boolean; o
       }
     >
       <form id="group-form" onSubmit={submit} className="space-y-3.5">
-        <Field label="Name" required><Input required autoFocus value={name} onChange={(e) => setName(e.target.value)} placeholder="Servers needing a reboot" /></Field>
+        <Field label="Name" required><Input required autoFocus value={name} onChange={(e) => setName(e.target.value)} placeholder="Servers needing a restart" /></Field>
         <Field label="Description"><Textarea rows={2} value={description} onChange={(e) => setDescription(e.target.value)} /></Field>
         <Checkbox checked={shared} onChange={setShared} label="Share with all technicians" />
         <p className="rounded-md bg-ink-50 px-3 py-2 text-[12.5px] text-ink-600"><span className="font-medium text-ink-800">Filters:</span> {summary}</p>
@@ -219,7 +219,7 @@ export default function Devices() {
           <Button size="sm" variant={approving ? "secondary" : "primary"} icon={Play} onClick={() => setDialog("run")}>Run script</Button>
           <Button size="sm" icon={RotateCw} disabled={busy} onClick={() => void bulk("Restart", "reboot", {}, { message: "The devices restart right away. Anyone signed in will lose unsaved work.", confirmLabel: "Restart", danger: true })}>Restart</Button>
           <Button size="sm" icon={ScanSearch} disabled={busy} onClick={() => void bulk("Scan for updates", "patch_scan")}>Scan for updates</Button>
-          <Button size="sm" icon={Download} disabled={busy} onClick={() => void bulk("Install approved patches", "patch_install", {}, { message: "Approved patches start installing now instead of waiting for the policy's install window. Devices may restart if their policy allows it.", confirmLabel: "Install now" })}>Install approved patches</Button>
+          <Button size="sm" icon={Download} disabled={busy} onClick={() => void bulk("Install approved updates", "patch_install", {}, { message: "Approved updates start installing now instead of waiting for the policy's install window. Devices may restart if their policy allows it.", confirmLabel: "Install now" })}>Install approved updates</Button>
           <Button size="sm" icon={ShieldCheck} disabled={busy} onClick={() => void bulk("Antivirus scan", "av_scan", { scan_type: "quick" })}>Antivirus scan</Button>
         </>
       )}
