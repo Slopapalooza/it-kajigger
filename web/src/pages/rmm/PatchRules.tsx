@@ -14,7 +14,7 @@ import { DEVICE_CLASSES } from "../automation/policy/types";
 import { useAll, useLocalList } from "./lists";
 import { Ago, dash, LabelBadge } from "./parts";
 import {
-  DEFERRAL, DEFERRAL_HELP, OPTIONAL_HELP, OPTIONAL_LABEL, PACKAGE_ID, PATCH_CATEGORIES, patchCategoryName, patchSeverityLabel, patchSeverityTone, RULE_ORDER_HELP, ruleTabLabel,
+  DEFERRAL, OPTIONAL_HELP, OPTIONAL_LABEL, PACKAGE_ID, PATCH_CATEGORIES, patchCategoryName, patchSeverityLabel, patchSeverityTone, RULE_ORDER_HELP, ruleTabLabel,
   UNRATED_COUNTS_AS, updateKindLabel,
 } from "./patchTerms";
 import type { Policy } from "./types";
@@ -366,7 +366,7 @@ function RuleOptions({ optional, onOptional, deferDays, onDeferDays }: {
         label={
           <span className="inline-flex items-center gap-1">
             {DEFERRAL}
-            <HelpTip>{DEFERRAL_HELP} When several rules approve an update, the shortest wait applies.</HelpTip>
+            <HelpTip>Updates this rule approves wait this many days after their release; definition updates never wait. When several rules approve an update, the shortest wait applies.</HelpTip>
           </span>
         }
         hint={deferDays === null ? "Waits out the deferral of each device's policy." : deferDays === 0 ? "Installs at the first install window after release." : undefined}

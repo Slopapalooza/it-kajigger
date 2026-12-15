@@ -119,7 +119,7 @@ export function MaintenanceDialog({ open, onClose, targets, onDone }: { open: bo
       }
     >
       <form id="maintenance-form" onSubmit={submit} className="space-y-3.5">
-        <p className="text-[13px] text-ink-600">While on, the device raises no alerts, and nothing scheduled runs on it: policy and scheduled scripts, patch scans and installs, third-party updates, and policy software installs. Actions started by hand still run.</p>
+        <p className="text-[13px] text-ink-600">While on, the device raises no alerts, and nothing scheduled runs on it: policy and scheduled scripts, update scans and installs, and policy software installs. Actions started by hand still run.</p>
         <Field label="Duration">
           <Select value={hours} onChange={(e) => setHours(e.target.value)}>
             {durations.map(([v, l]) => <option key={v} value={v}>{l}</option>)}

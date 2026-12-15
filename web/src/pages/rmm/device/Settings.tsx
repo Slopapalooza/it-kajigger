@@ -11,6 +11,7 @@ import { fmtDateTime, plural } from "@/lib/format";
 import { useCan, useScope } from "@/lib/scope";
 import { describeSchedule } from "@/pages/automation/ScheduleEditor";
 import { describeWindow } from "../agentUpdates";
+import { updateKindLabel } from "../patchTerms";
 import { DeviceSettingsDialog } from "./AgentUpdate";
 import { useDevice } from "./context";
 import { devicePolicyKey, policySection, sectionPolicy, sourcesOf, useDevicePolicy } from "./policy";
@@ -19,7 +20,8 @@ import { FolderIndex, FolderSelect, useFolders } from "../folders";
 type Form = { display_name: string; description: string; role: string; tags: string[]; notes: string };
 
 const netboxTypeLabel: Record<string, string> = { "dcim.device": "Device", "virtualization.virtualmachine": "Virtual machine" };
-const thirdPartyMode: Record<string, string> = { all: "Every application", managed: "Managed packages only", manual: "Approved by hand" };
+// The policy's Third-party updates approval options, as the policy section names them.
+const thirdPartyMode: Record<string, string> = { all: "Approve all", managed: "Approve managed packages", manual: "Manual" };
 const remoteAccess: Record<string, string> = { unattended: "Unattended", prompt: "Asks the signed-in user", prompt_if_signed_in: "Asks if someone is signed in" };
 
 function NetBoxCard() {
@@ -98,7 +100,7 @@ function MaintenanceCard() {
   return (
     <Card
       title="Maintenance mode"
-      help="While on, the device raises no alerts, and nothing scheduled runs on it: policy and scheduled scripts, patch scans and installs, third-party updates, and policy software installs. Actions started by hand still run."
+      help="While on, the device raises no alerts, and nothing scheduled runs on it: policy and scheduled scripts, update scans and installs, and policy software installs. Actions started by hand still run."
       actions={<Badge tone={on ? "blue" : "gray"} dot>{on ? "On" : "Off"}</Badge>}
     >
       {on ? (
@@ -173,8 +175,8 @@ function PolicyCard() {
     { section: "scripts", keys: ["scripts"], label: "Scheduled scripts", value: count((cfg.scripts ?? []).filter((s: any) => !s.disabled).length, "script") },
     { section: "software", keys: ["software"], label: "Software deployment", value: count((cfg.software?.packages ?? []).length, "package") },
     ...(windows ? [
-      { section: "third-party", keys: ["third_party"], label: "Third-party updates", value: cfg.third_party?.enabled ? `${thirdPartyMode[cfg.third_party.mode] ?? cfg.third_party.mode}: ${describeSchedule(cfg.third_party.schedule)}` : off },
-      { section: "patching", keys: ["patching"], label: "Windows patching", value: cfg.patching?.enabled ? `Installs approved updates: ${describeSchedule(cfg.patching.install_schedule)}` : off },
+      { section: "patching", keys: ["patching"], label: updateKindLabel.os, value: cfg.patching?.enabled ? `Install window: ${describeSchedule(cfg.patching.install_schedule)}` : off },
+      { section: "third-party", keys: ["third_party"], label: updateKindLabel.software, value: cfg.third_party?.enabled ? `${thirdPartyMode[cfg.third_party.mode] ?? cfg.third_party.mode}; install window: ${describeSchedule(cfg.third_party.schedule)}` : off },
       {
         section: "antivirus", keys: ["antivirus"], label: "Antivirus", value: cfg.antivirus?.manage ? "Manages Microsoft Defender" : <span className="text-ink-500">Defender not managed</span>,
         own: ownAsr > 0 && <button type="button" onClick={() => goToTab("antivirus")} className="hover:underline"><Badge tone="brand" dot>{plural(ownAsr, "rule")} set on this device</Badge></button>,

@@ -144,8 +144,11 @@ export const patchActionLabel = {
 
 export const INSTALL_WINDOW = "Install window";
 export const DEFERRAL = "Deferral";
+/** How the server defers (decidePatch in server/internal/rmm/patches.go): only what a policy or a broad Auto approve rule
+ * approves waits; a technician's approval never does. */
 export const DEFERRAL_HELP =
-  "Approved Windows updates wait this many days after their release before they install, so problems other people run into surface first. Definition updates never wait.";
+  "Updates the policy approves wait this many days after their release, so problems others run into surface first. " +
+  "Definition updates and updates a technician approves are never deferred; an Auto approve rule can set its own deferral.";
 export const RESTART_REQUIRED = "Restart required";
 
 // ---- Third-party software ----------------------------------------------------------------------------------------
