@@ -8,7 +8,7 @@ import { Badge, Button, Card, cx, DL, ErrorNote, Field, HelpTip, Input, Loading,
 import { api, errorMessage } from "@/lib/api";
 import { useCan, useScope } from "@/lib/scope";
 import {
-  AgentUpdateIcon, AttemptStatusBadge, cmpVersion, DayPicker, DEFAULT_WINDOW, describeWindow, haltedVersions, NextTry, publishedVersions, reasonSentence, UpdateNowDialog, useUpdatesOverview,
+  AgentUpdateIcon, AttemptStatusBadge, cmpVersion, DayPicker, DEFAULT_WINDOW, describeUpdateSettings, describeWindow, haltedVersions, NextTry, publishedVersions, reasonSentence, UpdateNowDialog, useUpdatesOverview,
   type DeviceAgentUpdate, type UpdateWindow,
 } from "../agentUpdates";
 import { Ago } from "../parts";
@@ -17,10 +17,11 @@ import { useDevice } from "./context";
 
 type Summary = { icon: LucideIcon; color: string; title: string; detail: string };
 
-const SOURCE_PHRASE: Record<string, string> = { rollout: "from a rollout", pin: "pinned by policy", manual: "requested with Update now" };
+const SOURCE_PHRASE: Record<string, string> = { rollout: "from a rollout", pin: "pinned by policy", manual: "from Update now" };
 
 /** The server's state and reason in plain words. */
-function summarize(au: DeviceAgentUpdate): Summary {
+/** `offHere`: automatic updates are turned off in this device's own settings, not by its policy. */
+function summarize(au: DeviceAgentUpdate, offHere: boolean): Summary {
   const { current_version: current, newest_version: newest, target_version: target } = au;
   const reason = reasonSentence(au.reason);
   switch (au.state) {
@@ -31,7 +32,7 @@ function summarize(au: DeviceAgentUpdate): Summary {
     case "off":
       return {
         icon: Ban, color: "bg-ink-100 text-ink-500", title: "Automatic updates are off",
-        detail: `Turned off by the device's policy. Only Update now changes the agent version.${newest && current && cmpVersion(current, newest) < 0 ? ` ${newest} is published.` : ""}`,
+        detail: `Turned off ${offHere ? "in this device's settings" : "by the device's policy"}. Only Update now changes the agent version.${newest && current && cmpVersion(current, newest) < 0 ? ` ${newest} is published.` : ""}`,
       };
     case "blocked":
       return { icon: AlertTriangle, color: "bg-red-50 text-red-600", title: "Update blocked", detail: reason || "The update needs a person to look at it." };
@@ -43,7 +44,7 @@ function summarize(au: DeviceAgentUpdate): Summary {
   if (order < 0) {
     return {
       icon: Clock, color: "bg-ink-100 text-ink-500", title: `Staying on ${current} for now`,
-      detail: reason || `${newest} is published but is not rolling out to this device. A rollout, a pinned policy, or Update now moves it.`,
+      detail: reason || `${newest} is published but is not rolling out to this device. A rollout, a pinned version, or Update now moves it.`,
     };
   }
   return {
@@ -146,9 +147,9 @@ export function DeviceSettingsDialog({ open, onClose }: { open: boolean; onClose
           {effectiveAuto && (
             <>
               <Field
-                label="Keep on version"
+                label="Pinned version"
                 error={pinMissing ? `No ${pin} build is published for this device's platform. The device stays on its version, marked as blocked, until it is uploaded.` : undefined}
-                help="Keeps this device on exactly one version and ignores rollouts."
+                help="Keeps this device on one agent version, whatever rollouts offer."
                 hint="Pinning can move the device to an older version than it runs now."
               >
                 <Select value={pin} onChange={(e) => setPin(e.target.value)}>
@@ -160,7 +161,7 @@ export function DeviceSettingsDialog({ open, onClose }: { open: boolean; onClose
               </Field>
               <Field label="Update window" help="When rollouts and a pinned version may start an update. Update now ignores the window." hint="In the device's local time.">
                 <Select value={win} onChange={(e) => setWin(e.target.value)}>
-                  <option value={FOLLOW}>Follow the policy ({describeWindow(fromPolicy.window).toLowerCase()})</option>
+                  <option value={FOLLOW}>Follow the policy ({fromPolicy.window?.enabled ? describeWindow(fromPolicy.window) : "any time"})</option>
                   <option value="any">Any time</option>
                   <option value="custom">Only inside a window for this device</option>
                 </Select>
@@ -195,7 +196,7 @@ export default function AgentUpdateCard() {
   const au = device.agent_update;
   if (!au) return null;
 
-  const s = summarize(au);
+  const s = summarize(au, device.policy_overrides?.agent_update?.auto === false);
   const pol = au.policy;
   const last = au.last_attempt;
   const overridden = !!device.policy_overrides?.agent_update && Object.keys(device.policy_overrides.agent_update).length > 0;
@@ -216,13 +217,13 @@ export default function AgentUpdateCard() {
         <DL items={[
           ["Installed", au.current_version ? mono(au.current_version) : <span className="text-ink-500">Not reported</span>],
           ["Newest published", au.newest_version ? <span className="inline-flex flex-wrap items-center gap-1.5">{mono(au.newest_version)}{behind && <Badge tone="yellow">Newer than installed</Badge>}</span> : <span className="text-ink-500">None for this platform</span>],
-          [<span className="inline-flex items-center gap-1">Planned<HelpTip>The version the server offers this device next, and what decided it.</HelpTip></span>, au.target_version
+          [<span className="inline-flex items-center gap-1">Next version<HelpTip>The version the server offers this device next, and what decided it.</HelpTip></span>, au.target_version
             ? <>{mono(au.target_version)} <span className="text-ink-500">({SOURCE_PHRASE[au.source ?? ""] ?? au.source})</span></>
             : <span className="text-ink-500">No change</span>],
           ...(au.requested ? [["Update now", <>Requested: {au.requested === "latest" ? "the newest build" : mono(au.requested)}</>] as [ReactNode, ReactNode]] : []),
           [<span className="inline-flex items-center gap-1">Settings<HelpTip>The agent update settings that apply: from the device's policies, with anything set on this device on top.</HelpTip></span>, pol ? (
             <span className="inline-flex flex-wrap items-center gap-x-1.5 gap-y-1">
-              <span>{pol.auto ? "Automatic" : "Automatic updates off"}{pol.auto && pol.pin_version ? <>, pinned to {mono(pol.pin_version)}</> : null}{pol.auto ? `, ${pol.window?.enabled ? describeWindow(pol.window) : "any time"}` : ""}</span>
+              <span>{describeUpdateSettings(pol)}</span>
               {overridden && <Badge tone="brand" dot>Set on this device</Badge>}
             </span>
           ) : null],
@@ -245,7 +246,7 @@ export default function AgentUpdateCard() {
       {canManage && (
         <div className="mt-4 flex flex-wrap items-center gap-2">
           <Button icon={AgentUpdateIcon} onClick={() => setDialog("update")}>Update now</Button>
-          <Button variant="ghost" icon={SlidersHorizontal} onClick={() => setDialog("settings")}>Settings for this device</Button>
+          <Button variant="ghost" icon={SlidersHorizontal} onClick={() => setDialog("settings")}>Change settings</Button>
         </div>
       )}
       <UpdateNowDialog

@@ -360,7 +360,7 @@ export function UploadBuildDialog({ open, onClose, builds, devices, onDone }: { 
               label="Roll out"
               value={rollout}
               onChange={setRollout}
-              options={[{ value: "none", title: "Do not roll out yet", help: "Used for new installs, pinned policies, and Update now. Start a rollout later." }, ...STAGES]}
+              options={[{ value: "none", title: "Do not roll out yet", help: "Used for new installs, pinned versions, and Update now. Start a rollout later." }, ...STAGES]}
             />
             {rollout !== "none" && (
               <div className="mt-3.5">

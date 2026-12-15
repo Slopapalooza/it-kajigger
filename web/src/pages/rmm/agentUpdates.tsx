@@ -60,7 +60,7 @@ export const platformLabel = (os: string | null | undefined, arch?: string | nul
 
 export const attemptStatusTone: Record<AttemptStatus, Tone> = { offered: "blue", started: "blue", succeeded: "green", failed: "red", rolled_back: "red" };
 export const attemptStatusLabel: Record<AttemptStatus, string> = { offered: "Offered", started: "Updating", succeeded: "Succeeded", failed: "Failed", rolled_back: "Rolled back" };
-export const sourceLabel: Record<UpdateSource, string> = { rollout: "Rollout", pin: "Pinned by policy", manual: "Requested" };
+export const sourceLabel: Record<UpdateSource, string> = { rollout: "Rollout", pin: "Pinned by policy", manual: "Update now" };
 
 export function AttemptStatusBadge({ status }: { status: AttemptStatus }) {
   return <Badge tone={attemptStatusTone[status] ?? "gray"} dot>{attemptStatusLabel[status] ?? status}</Badge>;
@@ -122,6 +122,12 @@ export function describeWindow(w: UpdateWindow | null | undefined): string {
   else if (days.length > 2 && days[days.length - 1]! - days[0]! === days.length - 1) when = `${DAY_SHORT[days[0]!]} to ${DAY_SHORT[days[days.length - 1]!]}`;
   else when = days.map((d) => DAY_SHORT[d]).join(", ");
   return `${when}, ${start} to ${end}${start > end ? " the next day" : ""}`;
+}
+
+/** A device's agent update settings in one line: "Automatic, pinned to 0.1.30, update window Mon to Fri, 01:00 to 05:00". */
+export function describeUpdateSettings(p: { auto: boolean; pin_version?: string | null; window?: UpdateWindow | null }): string {
+  if (!p.auto) return "Automatic updates off";
+  return ["Automatic", p.pin_version ? `pinned to ${p.pin_version}` : null, p.window?.enabled ? `update window ${describeWindow(p.window)}` : "any time"].filter(Boolean).join(", ");
 }
 
 /** Day-of-week toggles (0 = Sunday). An empty selection means every day, so it is shown as all seven switched on. */
@@ -294,8 +300,8 @@ export function UpdateNowDialog({ open, onClose, targets, initialVersion, onDone
     >
       <form id="update-agent-form" onSubmit={submit} className="space-y-3.5">
         <p className="text-[13px] text-ink-600">
-          Update now is not held back by the policy: it works when automatic updates are off, outside the update window, and for a version other than the pinned one.
-          {single ? " If the device is offline, it gets the update when it reconnects." : " Devices that are offline get the update when they reconnect."}
+          Update now ignores the policy's agent update settings: automatic updates, the update window, and a pinned version.
+          {single ? " An offline device gets the update when it reconnects." : " Offline devices get the update when they reconnect."}
         </p>
         {overview.error ? <ErrorNote error={overview.error} /> : overview.isLoading ? <p className="text-[13px] text-ink-500">Loading published builds…</p> : !newest ? (
           <InfoNote tone="yellow">No agent build is published{single && targets.os ? ` for ${platformLabel(targets.os, targets.arch || "x86_64")}` : ""} yet. An administrator uploads builds under Administration, Agent updates.</InfoNote>

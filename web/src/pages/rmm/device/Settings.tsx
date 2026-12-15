@@ -10,7 +10,7 @@ import { api, ApiError, errorMessage } from "@/lib/api";
 import { fmtDateTime, plural } from "@/lib/format";
 import { useCan, useScope } from "@/lib/scope";
 import { describeSchedule } from "@/pages/automation/ScheduleEditor";
-import { describeWindow } from "../agentUpdates";
+import { describeUpdateSettings } from "../agentUpdates";
 import { updateKindLabel } from "../patchTerms";
 import { DeviceSettingsDialog } from "./AgentUpdate";
 import { useDevice } from "./context";
@@ -194,7 +194,7 @@ function PolicyCard() {
     },
     {
       section: "agent-update", keys: ["agent_update"], label: "Agent updates",
-      value: au ? (au.auto ? `Automatic${au.pin_version ? `, pinned to ${au.pin_version}` : ""}, ${au.window?.enabled ? describeWindow(au.window).toLowerCase() : "any time"}` : off) : null,
+      value: au ? (au.auto ? describeUpdateSettings(au) : off) : null,
       own: (ownUpdate || canManage) && (
         <span className="inline-flex items-center gap-1.5">
           {ownUpdate && <Badge tone="brand" dot>Set on this device</Badge>}

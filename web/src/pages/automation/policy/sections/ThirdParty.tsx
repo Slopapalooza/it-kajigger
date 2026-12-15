@@ -1,39 +1,47 @@
-import { BoolSetting, ChoiceSetting, ListSetting, PanelHeader, ScheduleSetting, Section, WindowsOnlyNote } from "../frame";
+import { BoolSetting, ChoiceSetting, ListSetting, PanelHeader, ScheduleSetting, Section, SettingGroup, WindowsOnlyNote } from "../frame";
+import { approvalChoiceLabel, INSTALL_WINDOW, ruleTabLabel, updateKindLabel } from "@/pages/rmm/patchTerms";
 import { PACKAGE_ID } from "../types";
 
+// The same order as Windows patching: on or off, approval, schedule, then exclusions. Third-party updates have no
+// restart settings because Chocolatey upgrades never restart the device.
 export default function ThirdPartySection() {
   return (
     <>
-      <PanelHeader
-        title="Third-party updates"
-        description="Updates for applications that Chocolatey manages."
-      />
+      <PanelHeader title={updateKindLabel.software} help="Updates for applications installed with Chocolatey, from the Chocolatey community repository." />
       <WindowsOnlyNote what="Third-party updating through Chocolatey" />
-      <Section sectionKey="third_party" title="Application updates">
-        <BoolSetting path="enabled" label="Update third-party software" help="When off, application updates are still listed on the Patching page but the policy approves and installs nothing." />
+      <Section sectionKey="third_party" title="Update settings">
+        <BoolSetting
+          path="enabled"
+          label="Manage third-party updates"
+          help="When off, the policy approves and installs no third-party updates. They are still listed on the Patching page, where technicians can approve and install them by hand."
+        />
+        <SettingGroup title="Approval" />
         <ChoiceSetting
           path="mode"
-          label="Which updates are approved"
+          label="Approval by package"
           as="select"
+          help={`Packages this policy keeps installed at a fixed version under Software deployment always stay Pending for a technician. ${ruleTabLabel.approve} and ${ruleTabLabel.reject} rules on the Patching page take precedence.`}
           options={[
-            { value: "all", label: "Every application", help: "Any outdated Chocolatey package on the device is approved." },
-            { value: "managed", label: "Managed packages only", help: "Only packages this policy keeps installed under Software deployment are approved. Others wait for a technician." },
-            { value: "manual", label: "None automatically", help: "Every application update waits for a technician to approve it." },
+            { value: "all", label: "Approve all", help: "Every outdated Chocolatey package on the device is approved." },
+            { value: "managed", label: "Approve managed packages", help: "Packages this policy keeps installed under Software deployment are approved. Other updates stay Pending for a technician." },
+            { value: "manual", label: approvalChoiceLabel.manual!, help: "Every third-party update stays Pending until a technician approves it." },
           ]}
         />
+        <SettingGroup title="Schedule" />
         <ScheduleSetting
           path="schedule"
-          label="Install window"
-          help="When approved application updates are installed."
+          label={INSTALL_WINDOW}
+          help="When approved third-party updates are installed. Chocolatey upgrades never restart the device; one that needs a restart leaves the device waiting for one."
           types={["daily", "weekly", "monthly", "interval", "manual"]}
         />
+        <SettingGroup title="Exclusions" />
         <ListSetting
           path="exclude"
           label="Never update"
-          help="Chocolatey packages whose updates are always rejected, for example an application its vendor supports on one version only."
-          placeholder="Package id, for example nodejs-lts"
+          help={`Updates to these Chocolatey packages are Rejected by policy, for example an application its vendor supports on one version only. ${ruleTabLabel.reject} rules on the Patching page do the same across policies.`}
+          placeholder="Package ID, for example nodejs-lts"
           emptyText="No packages are excluded."
-          validate={(v) => (PACKAGE_ID.test(v) ? null : "A package id can contain only letters, digits, dots, dashes, and underscores.")}
+          validate={(v) => (PACKAGE_ID.test(v) ? null : "A package ID can contain only letters, digits, dots, dashes, and underscores.")}
         />
       </Section>
     </>
