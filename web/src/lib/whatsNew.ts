@@ -18,6 +18,30 @@ export type WhatsNewRelease = { version: string; items: WhatsNewItem[] };
 
 export const WHATS_NEW: WhatsNewRelease[] = [
   {
+    version: "0.1.9",
+    items: [
+      {
+        title: "Fewer, clearer alerts for failed updates",
+        body: "The Patch failed condition now alerts only for failed updates at or above a severity, Important by default; set it with the slider in each policy. The alert lists each failed update and why it failed. Third-party updates that fail now show as failed on the device, and no longer raise an alert per update run.",
+        to: "/policies",
+        link: "Open policies",
+        admin: true,
+      },
+      {
+        title: "Approve or reject several updates at once",
+        body: "Tick updates on the Patching page to approve or reject them together. Status and Severity take several values, and installed and rejected updates stay hidden until you pick them under Status.",
+        to: "/patching",
+        link: "Open patching",
+      },
+      {
+        title: "Auto approve rules for third-party updates",
+        body: "Add a rule for an app from your package list or a search, or for a single KB. The rule lists filter by type, sort by what they approve, and delete several rules at a time.",
+        to: "/patching?tab=auto-approve",
+        link: "Open Auto approve",
+      },
+    ],
+  },
+  {
     version: "0.1.8",
     items: [
       {

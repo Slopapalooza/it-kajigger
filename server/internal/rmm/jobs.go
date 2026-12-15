@@ -190,7 +190,7 @@ func (m *module) onJobUpdate(ctx context.Context, c *agentConn, raw []byte) erro
 	if kind == "script" {
 		m.afterScript(ctx, c.deviceID, u.JobID, source, sourceRef, u.Status, u.ExitCode)
 	}
-	m.afterJob(ctx, c.deviceID, u.JobID, kind, name, source, u.Status, u.Error, u.Result)
+	m.afterJob(ctx, c.deviceID, u.JobID, kind, name, source, u.Status, u.Error, u.Result, payload)
 	// dispatch sends at most 25 jobs at a time; a finished job makes room for the next queued one. Without this,
 	// jobs past the first 25 (a bulk run, for example) waited for the next reconnect or new job.
 	m.dispatch(ctx, c.deviceID)
@@ -198,7 +198,7 @@ func (m *module) onJobUpdate(ctx context.Context, c *agentConn, raw []byte) erro
 }
 
 // afterJob records the outcome and applies kind-specific follow-up.
-func (m *module) afterJob(ctx context.Context, deviceID, jobID int64, kind, name, source, status string, jobErr *string, result json.RawMessage) {
+func (m *module) afterJob(ctx context.Context, deviceID, jobID int64, kind, name, source, status string, jobErr *string, result, payload json.RawMessage) {
 	label := nonEmpty(name, kind)
 	sev, verb := "success", "completed"
 	if status != "success" {
@@ -221,7 +221,10 @@ func (m *module) afterJob(ctx context.Context, deviceID, jobID int64, kind, name
 	switch kind {
 	case "patch_install":
 		m.applyPatchResults(ctx, deviceID, status, jobErr, result)
-	case "software_install", "software_uninstall", "software_upgrade":
+	case "software_upgrade":
+		// Updates that fail are marked failed on the device, and alert through the policy's Patch failed condition.
+		m.applySoftwareResults(ctx, deviceID, jobID, status, jobErr, payload)
+	case "software_install", "software_uninstall":
 		if status != "success" && source != "manual" {
 			// Keyed by the job's name (one package for policy installs): a package that keeps failing on every retry
 			// keeps one open alert instead of raising a new one each time.

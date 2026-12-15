@@ -353,6 +353,9 @@ func (m *module) validatePolicyConfig(cfg map[string]any) error {
 		if err := validateFieldConditions(c); err != nil {
 			return err
 		}
+		if c.Type == "patch_failed" && !validFailedSeverity(c) {
+			return httpx.BadRequest("condition " + nonEmpty(c.Name, c.ID) + ": min_severity must be critical, important, moderate, low, or unspecified")
+		}
 		if _, ok := severityRank[c.Severity]; !ok {
 			return httpx.BadRequest("condition " + nonEmpty(c.Name, c.ID) + ": invalid severity")
 		}

@@ -83,7 +83,7 @@ export type Alert = {
   kind: string; severity: string; title: string; message: string | null; status: "open" | "acknowledged" | "resolved"; ticket_id: number | null;
   ticket_number: number | null; triggered_at: string; acknowledged_at: string | null; acknowledged_by_name: string | null; resolved_at: string | null;
   /** volume: the volume a low disk space alert is about. */
-  data?: { backup_monitor_id?: number; volume?: string } | null;
+  data?: { backup_monitor_id?: number; volume?: string; updates?: FailedUpdate[] } | null;
 };
 
 export type DevicePatch = {
@@ -98,6 +98,8 @@ export type DevicePatch = {
 export type UpdateRow = {
   kind: "os" | "software"; update_id: string; kb: string | null; title: string; severity: string; category: string | null; optional?: boolean; new_version: string | null;
   released_at: string | null; devices: number; pending: number; approved: number; rejected: number; installed: number; failed: number;
+  /** Third-party updates: the program's own icon, as the devices that need the update report it. */
+  icon_hash?: string | null;
 };
 
 export type Threat = {
@@ -144,3 +146,6 @@ export function memPercent(m: Metrics | null | undefined): number | null {
   if (!m?.mem_total) return null;
   return ((m.mem_used ?? 0) / m.mem_total) * 100;
 }
+
+/** A failed update as a Patch failed alert lists it. Severity is as a policy rates it (third-party updates are unspecified). */
+export type FailedUpdate = { id: number; kind: "os" | "software"; update_id: string; kb?: string; title: string; severity: string; error?: string };

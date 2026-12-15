@@ -445,11 +445,58 @@ func (m *module) listPatches(w http.ResponseWriter, r *http.Request) error {
 				count(*) filter (where p.status = 'failed') as failed
 			from device_patches p join devices d on d.id = p.device_id where `+cond+`
 			group by p.kind, p.update_id order by min(`+sevOrder+`), max(p.title)`+limit, args...)
+		if err == nil {
+			err = m.softwareUpdateIcons(r.Context(), cond, args, items)
+		}
 	}
 	if err != nil {
 		return err
 	}
 	httpx.OK(w, httpx.List{Items: items, Total: total})
+	return nil
+}
+
+// softwareUpdateIcons adds icon_hash to the third-party updates of a fleet list: the icon of the installed program
+// the update is for, as the devices that need it report it. Chocolatey's own package entries carry no icon, so the
+// program is the one whose name starts with the update's title ("Zoom" for "Zoom Workplace (64-bit)"). cond and args
+// are the list's filter, so only icons of devices the technician can see are used.
+func (m *module) softwareUpdateIcons(ctx context.Context, cond string, args []any, items []map[string]any) error {
+	var ids []string
+	for _, it := range items {
+		if it["kind"] == "software" {
+			if id, ok := it["update_id"].(string); ok {
+				ids = append(ids, id)
+			}
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	rows, err := m.a.DB.Query(ctx, `select p.update_id, mode() within group (order by s.icon_hash)
+		from device_patches p join devices d on d.id = p.device_id join device_software s on s.device_id = p.device_id
+		where `+cond+` and p.kind = 'software' and p.update_id = any($`+strconv.Itoa(len(args)+1)+`::text[]) and s.icon_hash is not null and s.source <> 'choco'
+			and lower(s.name) like replace(replace(replace(lower(p.title), '\', '\\'), '%', '\%'), '_', '\_') || '%'
+		group by p.update_id`, append(append([]any{}, args...), ids)...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	icons := map[string]string{}
+	for rows.Next() {
+		var id, hash string
+		if err := rows.Scan(&id, &hash); err != nil {
+			return err
+		}
+		icons[id] = hash
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, it := range items {
+		if id, ok := it["update_id"].(string); ok && it["kind"] == "software" && icons[id] != "" {
+			it["icon_hash"] = icons[id]
+		}
+	}
 	return nil
 }
 

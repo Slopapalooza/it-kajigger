@@ -2,8 +2,10 @@
 // "Create approval rule" in the approve/reject dialog shares.
 import { useQuery } from "@tanstack/react-query";
 import { Ban, CheckCheck, Pencil, Plus, Trash2 } from "lucide-react";
-import { useEffect, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from "react";
 import { LevelSlider, PATCH_LEVELS } from "@/components/LevelSlider";
+import { MultiFilter } from "@/components/MultiFilter";
+import { SoftwareIcon, WindowsLogo } from "@/components/SoftwareIcon";
 import { DataTable, type Column } from "@/components/table";
 import { Badge, Button, Checkbox, EmptyState, ErrorNote, Field, HelpTip, Input, Loading, Modal, Select, Tooltip, useFeedback } from "@/components/ui";
 import { api, errorMessage, type List } from "@/lib/api";
@@ -11,6 +13,7 @@ import { plural } from "@/lib/format";
 import { useCan, useInvalidate } from "@/lib/scope";
 import { NumberInput, Segmented } from "../automation/shared";
 import { DEVICE_CLASSES } from "../automation/policy/types";
+import { ChocoPackageInput } from "./ChocoPackageInput";
 import { useAll, useLocalList } from "./lists";
 import { Ago, dash, LabelBadge } from "./parts";
 import {
@@ -56,6 +59,35 @@ function ruleOptions(rule: Pick<PatchRule, "optional" | "defer_days">): string {
     rule.defer_days === null ? "" : rule.defer_days === 0 ? "No deferral" : `${plural(rule.defer_days, "day")} after release`,
     rule.optional ? "Optional and preview updates too" : "",
   ].filter(Boolean).join(" · ");
+}
+
+/** The kind of updates a rule is about, for the list's Type filter. */
+type RuleType = "os" | "drivers" | "definitions" | "software";
+const RULE_TYPES: { value: RuleType; label: string }[] = [
+  { value: "os", label: updateKindLabel.os }, { value: "drivers", label: patchCategoryName.drivers! },
+  { value: "definitions", label: patchCategoryName.definitions! }, { value: "software", label: updateKindLabel.software },
+];
+
+function ruleType(r: PatchRule): RuleType {
+  if (r.match_type === "category") {
+    const { category } = splitCategory(r.match);
+    return category === "drivers" ? "drivers" : category === "definitions" ? "definitions" : "os";
+  }
+  if (r.match_type === "severity" || r.kind === "os") return "os";
+  if (r.kind === "software") return "software";
+  // Not seen on a device yet: a KB number or a Windows update ID (a GUID) is a Windows update, anything else a package.
+  return /^KB\d+$/i.test(r.match) || /^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(r.match) ? "os" : "software";
+}
+
+/** Orders the Approves column: Windows updates by severity, then by category, then single updates, then drivers,
+ * definitions, and third-party updates; within each by name, highest severity first. */
+function approvesSortKey(r: PatchRule): string {
+  const type = RULE_TYPES.findIndex((t) => t.value === ruleType(r));
+  const shape = r.match_type === "severity" ? 0 : r.match_type === "category" ? 1 : 2;
+  const { category, severity } = r.match_type === "severity" ? { category: "", severity: r.match } : r.match_type === "category" ? splitCategory(r.match) : { category: "", severity: "" };
+  const name = r.match_type === "update" ? (r.title || r.kb || r.match) : categoryLabel[category] ?? category;
+  const rank = severity ? PATCH_LEVELS.findIndex((l) => l.key === severity.replace(/\+$/, "")) : -1;
+  return `${type}${shape}|${name.toLowerCase()}|${9 - rank}`;
 }
 
 const classLabel = Object.fromEntries(DEVICE_CLASSES.map((c) => [c.value, c.label]));
@@ -127,27 +159,34 @@ function RuleTarget({ rule, options = true }: { rule: PatchRule; options?: boole
     const sev = ruleSeverity(severity);
     const extra = options ? ruleOptions(rule) : "";
     return (
-      <div>
-        <span className="inline-flex items-center gap-2 whitespace-nowrap">
-          <span className="font-medium text-ink-900">{category ? categoryLabel[category] ?? category : "Windows updates"}</span>
-          {sev.every ? (
-            <span className="text-[12.5px] text-ink-500">any severity</span>
-          ) : (
-            <span className="inline-flex items-center gap-1.5">
-              <LabelBadge value={sev.key} tones={patchSeverityTone} />
-              {sev.qualifier && <span className="text-[12.5px] text-ink-600">{sev.qualifier}</span>}
-            </span>
-          )}
-        </span>
-        {extra && <div className="text-[12px] text-ink-500">{extra}</div>}
+      <div className="flex gap-2">
+        <WindowsLogo className="mt-0.5" />
+        <div>
+          <span className="inline-flex items-center gap-2 whitespace-nowrap">
+            <span className="font-medium text-ink-900">{category ? categoryLabel[category] ?? category : "Windows updates"}</span>
+            {sev.every ? (
+              <span className="text-[12.5px] text-ink-500">any severity</span>
+            ) : (
+              <span className="inline-flex items-center gap-1.5">
+                <LabelBadge value={sev.key} tones={patchSeverityTone} />
+                {sev.qualifier && <span className="text-[12.5px] text-ink-600">{sev.qualifier}</span>}
+              </span>
+            )}
+          </span>
+          {extra && <div className="text-[12px] text-ink-500">{extra}</div>}
+        </div>
       </div>
     );
   }
+  const icon = ruleType(rule) === "software" ? <SoftwareIcon name={rule.title ?? rule.match} packageId={rule.match} className="mt-0.5" /> : <WindowsLogo className="mt-0.5" />;
   if (!rule.title) {
     return (
-      <div className="max-w-xl min-w-56">
-        <code className="text-[13px] font-medium text-ink-900">{rule.match}</code>
-        <div className="text-[12px] text-ink-500">Not seen on any device yet</div>
+      <div className="flex max-w-xl min-w-56 gap-2">
+        {icon}
+        <div>
+          <code className="text-[13px] font-medium text-ink-900">{rule.match}</code>
+          <div className="text-[12px] text-ink-500">Not seen on any device yet</div>
+        </div>
       </div>
     );
   }
@@ -155,15 +194,18 @@ function RuleTarget({ rule, options = true }: { rule: PatchRule; options?: boole
   const id = rule.kb || (rule.kind === "software" ? rule.match : null);
   const kind = rule.kind ? updateKindLabel[rule.kind].replace(/s$/, "") : null;
   return (
-    <div className="max-w-xl min-w-56">
-      <div className="font-medium text-ink-900">{rule.title}</div>
-      {(id || kind) && (
-        <div className="text-[12px] text-ink-500">
-          {id && <code className="text-[12px]">{id}</code>}
-          {id && kind && ", "}
-          {kind}
-        </div>
-      )}
+    <div className="flex max-w-xl min-w-56 gap-2">
+      {icon}
+      <div>
+        <div className="font-medium text-ink-900">{rule.title}</div>
+        {(id || kind) && (
+          <div className="text-[12px] text-ink-500">
+            {id && <code className="text-[12px]">{id}</code>}
+            {id && kind && ", "}
+            {kind}
+          </div>
+        )}
+      </div>
     </div>
   );
 }
@@ -184,11 +226,17 @@ function RuleScopeCell({ rule }: { rule: PatchRule }) {
   );
 }
 
+/** What a new rule names: Windows updates by category and severity, one Windows update by KB, or one third-party package. */
+type RuleMode = "category" | "kb" | "software";
+const kbPattern = /^(?:kb)?\s*(\d{4,8})$/i;
+
 function RuleDialog({ action, rule, open, onClose }: { action: RuleAction; rule: PatchRule | null; open: boolean; onClose: () => void }) {
   const invalidate = useInvalidate();
   const { toast } = useFeedback();
   const approve = action === "approve";
-  const [matchType, setMatchType] = useState<"severity" | "update">("severity");
+  const [mode, setMode] = useState<RuleMode>("category");
+  const [pkg, setPkg] = useState("");
+  const [pkgName, setPkgName] = useState<{ id: string; name: string } | null>(null);
   const [category, setCategory] = useState("");
   const [level, setLevel] = useState(TOP);
   const [optional, setOptional] = useState(false);
@@ -200,7 +248,9 @@ function RuleDialog({ action, rule, open, onClose }: { action: RuleAction; rule:
   const [error, setError] = useState<unknown>(null);
   useEffect(() => {
     if (!open) return;
-    setMatchType(approve && rule?.match_type !== "update" ? "severity" : "update");
+    setMode(approve ? "category" : "kb");
+    setPkg("");
+    setPkgName(null);
     setCategory("");
     setLevel(TOP);
     setOptional(rule?.optional ?? false);
@@ -214,13 +264,16 @@ function RuleDialog({ action, rule, open, onClose }: { action: RuleAction; rule:
   // By severity alone, by category (every severity), or by category and a severity and above. Critical and above is
   // Critical; Unspecified and above in a category is the category alone.
   const sev = PATCH_LEVELS[level]!.key;
+  const kb = kbPattern.exec(match.trim())?.[1];
   const target = () =>
-    matchType === "update"
-      ? { match_type: "update", match: match.trim() }
-      : category
-        ? { match_type: "category", match: level === 0 ? category : `${category}:${sev}+` }
-        : { match_type: "severity", match: level === TOP ? sev : `${sev}+` };
-  const broad = rule ? rule.match_type !== "update" : approve && matchType === "severity";
+    mode === "kb"
+      ? { match_type: "update", match: `KB${kb}`, kind: "os" }
+      : mode === "software"
+        ? { match_type: "update", match: pkg.trim(), kind: "software", title: pkgName?.id === pkg.trim() ? pkgName.name : "" }
+        : category
+          ? { match_type: "category", match: level === 0 ? category : `${category}:${sev}+` }
+          : { match_type: "severity", match: level === TOP ? sev : `${sev}+` };
+  const broad = rule ? rule.match_type !== "update" : mode === "category";
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     setBusy(true);
@@ -244,7 +297,8 @@ function RuleDialog({ action, rule, open, onClose }: { action: RuleAction; rule:
     }
   };
 
-  const ready = scopeReady(scope) && (rule || matchType === "severity" || match.trim()) && (!broad || deferDays === null || Number.isInteger(deferDays));
+  const named = rule || mode === "category" || (mode === "kb" ? !!kb : !!pkg.trim());
+  const ready = scopeReady(scope) && named && (!broad || deferDays === null || Number.isInteger(deferDays));
   return (
     <Modal
       open={open}
@@ -265,17 +319,19 @@ function RuleDialog({ action, rule, open, onClose }: { action: RuleAction; rule:
           <Group label={approve ? "Approves" : "Blocks"}><RuleTarget rule={rule} options={false} /></Group>
         ) : (
           <>
-            {approve && (
-              <Group label="Approve">
-                <Segmented<"severity" | "update">
-                  label="Approve"
-                  value={matchType}
-                  onChange={setMatchType}
-                  options={[{ value: "severity", label: "Windows updates by severity or category" }, { value: "update", label: "One update" }]}
-                />
-              </Group>
-            )}
-            {matchType === "severity" ? (
+            <Group label={approve ? "Approve" : "Block"}>
+              <Segmented<RuleMode>
+                label={approve ? "Approve" : "Block"}
+                value={mode}
+                onChange={setMode}
+                options={[
+                  ...(approve ? [{ value: "category" as const, label: "Update category" }] : []),
+                  { value: "kb", label: "Single KB" },
+                  { value: "software", label: "Third party" },
+                ]}
+              />
+            </Group>
+            {mode === "category" ? (
               <>
                 <Field
                   label="Category"
@@ -307,9 +363,18 @@ function RuleDialog({ action, rule, open, onClose }: { action: RuleAction; rule:
                   <p className="mt-2 text-[12.5px] text-ink-600">{levelSentence(category, level)}</p>
                 </Group>
               </>
+            ) : mode === "kb" ? (
+              <Field
+                label="KB number"
+                required
+                hint="The Windows update's KB number, such as KB5046617."
+                error={match.trim() && !kb ? "Enter KB and 4 to 8 digits, or the digits alone." : undefined}
+              >
+                <Input required autoFocus className="font-mono" placeholder="KB5046617" value={match} onChange={(e) => setMatch(e.target.value)} />
+              </Field>
             ) : (
-              <Field label="KB number or package ID" required hint={`For a Windows update, the KB number (KB5046617). For a third-party update, the ${PACKAGE_ID} (googlechrome).`}>
-                <Input required autoFocus className="font-mono" value={match} onChange={(e) => setMatch(e.target.value)} />
+              <Field label="Software" required hint={`Pick from your package list or the software on devices, or search the Chocolatey community repository. Or type its ${PACKAGE_ID}.`}>
+                <ChocoPackageInput required autoFocus value={pkg} onChange={setPkg} onPick={(p) => setPkgName(p)} placeholder="Type a name or package ID" />
               </Field>
             )}
           </>
@@ -411,10 +476,16 @@ export function PatchRules({ action }: { action: RuleAction }) {
   const invalidate = useInvalidate();
   const { toast, confirm } = useFeedback();
   const approve = action === "approve";
-  const all = useAll<PatchRule>("rmm-patch-rules", "/rmm/patch-rules", { action });
-  const list = useLocalList(all, {
+  const fetched = useAll<PatchRule>("rmm-patch-rules", "/rmm/patch-rules", { action });
+  const rows = useMemo(() => fetched.data?.map((r) => ({ ...r, type: ruleType(r), approves_sort: approvesSortKey(r) })), [fetched.data]);
+  const [types, setTypes] = useState<string[]>([]);
+  const list = useLocalList({ ...fetched, data: rows }, {
     text: (r) => `${r.match} ${r.match_type === "category" ? categoryLabel[splitCategory(r.match).category] ?? "" : ""} ${r.kb ?? ""} ${r.title ?? ""} ${r.note ?? ""} ${r.global ? "global" : r.policies.map((p) => p.name).join(" ")}`,
+    filter: types.length ? (r) => types.includes(r.type) : undefined,
+    sort: "approves_sort",
   });
+  const [selected, setSelected] = useState<Set<string | number>>(new Set());
+  const picked = (rows ?? []).filter((r) => selected.has(r.id));
   const [dialog, setDialog] = useState<{ rule: PatchRule | null } | null>(null);
 
   const describe = (r: PatchRule) => {
@@ -443,8 +514,31 @@ export function PatchRules({ action }: { action: RuleAction }) {
     }
   };
 
+  const removeMany = async (rules: PatchRule[]) => {
+    const ok = await confirm({
+      title: approve ? `Delete ${plural(rules.length, "rule")}?` : `Unblock ${plural(rules.length, "update")}?`,
+      message: "Future scans go back to the policies' approval settings for these updates. Decisions already made on devices stay as they are.",
+      confirmLabel: approve ? "Delete rules" : "Unblock",
+      danger: approve,
+    });
+    if (!ok) return;
+    let done = 0;
+    try {
+      for (const r of rules) {
+        await api.del(`/rmm/patch-rules/${r.id}`);
+        done++;
+      }
+      toast(approve ? `${plural(done, "rule")} deleted` : `${plural(done, "update")} unblocked`);
+      setSelected(new Set());
+    } catch (e) {
+      toast(done ? `${errorMessage(e)} (${done} of ${rules.length} done before this)` : errorMessage(e), "error");
+    } finally {
+      invalidate("rmm-patch-rules");
+    }
+  };
+
   const columns: Column<PatchRule>[] = [
-    { key: "match", header: approve ? "Approves" : "Update", cell: (r) => <RuleTarget rule={r} /> },
+    { key: "match", header: approve ? "Approves" : "Update", sort: "approves_sort", cell: (r) => <RuleTarget rule={r} /> },
     { key: "scope", header: "Applies to", cell: (r) => <RuleScopeCell rule={r} /> },
     { key: "note", header: "Note", wide: true, className: "min-w-48", cell: (r) => (r.note ? <span className="text-ink-700">{r.note}</span> : dash) },
     {
@@ -476,14 +570,22 @@ export function PatchRules({ action }: { action: RuleAction }) {
         list={list}
         onRowClick={canWrite ? (r) => setDialog({ rule: r }) : undefined}
         searchPlaceholder={approve ? "Search rules…" : "Search blocked updates…"}
-        toolbar={<RuleOrder />}
+        selected={canWrite ? selected : undefined}
+        onSelect={canWrite ? setSelected : undefined}
+        bulk={<Button size="sm" icon={Trash2} variant={approve ? "danger" : undefined} onClick={() => void removeMany(picked)}>{approve ? "Delete" : "Unblock"}</Button>}
+        toolbar={
+          <>
+            <MultiFilter className="w-48" label="Type" anyLabel="Any type" options={RULE_TYPES} value={types} onChange={(v) => { setTypes(v); setSelected(new Set()); }} />
+            <RuleOrder />
+          </>
+        }
         actions={add}
         empty={
-          <EmptyState icon={approve ? CheckCheck : Ban} title={list.q ? "Nothing matches" : approve ? `No ${ruleTabLabel.approve} rules` : "No blocked updates"} action={!list.q ? add : undefined}>
-            {list.q
+          <EmptyState icon={approve ? CheckCheck : Ban} title={list.q || types.length ? "Nothing matches" : approve ? `No ${ruleTabLabel.approve} rules` : "No blocked updates"} action={!list.q && !types.length ? add : undefined}>
+            {list.q || types.length
               ? null
               : approve
-                ? "Approve Windows updates by severity, category, or both, or one update, everywhere or on chosen policies, before each policy decides."
+                ? "Approve Windows updates by severity, category, or both, a single KB, or a third-party update, everywhere or on chosen policies, before each policy decides."
                 : "A blocked update is never installed where the rule applies, whatever the policy says."}
           </EmptyState>
         }

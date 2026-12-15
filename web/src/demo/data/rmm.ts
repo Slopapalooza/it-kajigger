@@ -181,7 +181,7 @@ const policyDefs: PolicyDef[] = [
     config: {
       conditions: [
         cond("reboot-pending", "Restart pending", "reboot_pending", { days: 1 }, "minor", { notify: false }),
-        cond("patch-failed", "Patch installation failed", "patch_failed", {}, "minor"),
+        cond("patch-failed", "Patch installation failed", "patch_failed", { min_severity: "important" }, "minor"),
       ],
       patching: {
         enabled: true, scan_schedule: { type: "daily", time: "11:00" }, install_schedule: { type: "weekly", days: [2, 4], time: "12:30" },
@@ -208,7 +208,7 @@ const policyDefs: PolicyDef[] = [
     config: {
       conditions: [
         cond("offline", "Server offline", "offline", { minutes: 10 }, "critical", { create_ticket: true }),
-        cond("patch-failed", "Patch installation failed", "patch_failed", {}, "major"),
+        cond("patch-failed", "Patch installation failed", "patch_failed", { min_severity: "important" }, "major"),
         cond("uptime", "Up for more than 45 days", "uptime", { days: 45 }, "minor", { notify: false }),
       ],
       patching: {
@@ -602,15 +602,17 @@ for (const d of devices) {
       { decided_by: clinical ? "rule" : null, reboot_required: false });
   }
 
-  // Chocolatey updates for what the device has installed.
+  // Chocolatey updates for what the device has installed. The first device with Notepad++ failed to update it.
   for (const u of softwareUpdates) {
     if (!installedKeys(d).includes(u.key)) continue;
     const state = softwareUpdateState(d, u.key);
     if (!state) continue;
+    const failed = u.key === "npp" && !patches.some((p) => p.update_id === u.id);
     addPatch(d, {
       update_id: u.id, kind: "software", kb: null, title: u.title, severity: "unspecified", category: "software",
       current_version: u.old, new_version: u.new, size_bytes: null, released_at: null,
-      status: state.status, decided_by: state.decided_by, reboot_required: false, error: null,
+      status: failed ? "failed" : state.status, decided_by: state.decided_by, reboot_required: false,
+      error: failed ? "Exit code 1: The process cannot access the file 'C:\\Program Files\\Notepad++\\notepad++.exe' because it is being used by another process." : null,
       detected_at: daysAgo(Math.max(0, u.released - 1)), installed_at: state.status === "installed" ? hoursAgo(18 + (hash(d.id, u.key) % 40)) : null,
     });
   }
@@ -716,6 +718,15 @@ function alert(d: DemoDevice | null, kind: string, key: string, severity: string
     acknowledged_at: state.acked?.[1] ?? null, acknowledged_by: state.acked?.[0] ?? null, resolved_at: state.resolved ?? null,
   };
 }
+/** A Patch failed alert at Important and above, listing the device's failed Windows updates as the server does. */
+function patchFailedAlert(d: DemoDevice, severity: string, triggered: string, state: { acked?: [number, string] } = {}): AlertRow {
+  const failed = patches.filter((p) => p.device_id === d.id && p.status === "failed" && p.kind === "os");
+  const updates = failed.map((p) => ({ id: p.id, kind: p.kind, update_id: p.update_id, kb: p.kb ?? undefined, title: p.title, severity: p.severity, error: p.error ?? undefined }));
+  const lines = updates.map((u) => `\n- ${u.title}${u.error ? `: ${u.error}` : ""}`).join("");
+  const message = `${updates.length === 1 ? "1 update" : `${updates.length} updates`} failed to install:${lines}`;
+  return alert(d, "patch_failed", "cond:patch-failed", severity, "Patch installation failed", message, triggered, { ...state, data: { updates } });
+}
+
 const fsVolume = SRA_FS01.metrics!.volumes[0]!;
 const fsFree = `Volume C: has ${(fsVolume.free / GB).toFixed(1)} GB free (${Math.round((fsVolume.free / fsVolume.total) * 100)}%)`;
 
@@ -728,8 +739,8 @@ export const alerts: AlertRow[] = [
   alert(HVD_WS102, "threat", "threat", "critical", "Active threat: PUA:Win32/OfferCore", "Microsoft Defender reports threats that have not been remediated.", daysAgo(2.1), { resolved: daysAgo(2.09) }),
   alert(SRA_DC01, "cpu", "cond:cpu-high", "moderate", "CPU above 85%", "CPU usage is 93% (threshold 85%) for 15m0s", hoursAgo(31), { resolved: hoursAgo(30) }),
   // Open and acknowledged.
-  alert(SRA_WS103, "patch_failed", "cond:patch-failed", "minor", "Patch installation failed", "1 patch(es) failed to install", hoursAgo(12.8), { acked: [PRIYA.id, hoursAgo(11)] }),
-  alert(HVD_WS101, "patch_failed", "cond:patch-failed", "minor", "Patch installation failed", "1 patch(es) failed to install", hoursAgo(13.8)),
+  patchFailedAlert(SRA_WS103, "minor", hoursAgo(12.8), { acked: [PRIYA.id, hoursAgo(11)] }),
+  patchFailedAlert(HVD_WS101, "minor", hoursAgo(13.8)),
   alert(SRA_WS102, "reboot_pending", "cond:reboot-pending", "minor", "Restart pending", "A restart is pending for 24h0m0s", hoursAgo(22 + SRA_WS102.id - 24)),
   alert(BWL_LT202, "reboot_pending", "cond:reboot-pending", "minor", "Restart pending", "A restart is pending for 24h0m0s", hoursAgo(22 + BWL_LT202.id - 24)),
   alert(SRA_FS01, "disk_free", "cond:disk-low", "major", "Low disk space", fsFree, hoursAgo(5), { acked: [MARCUS.id, hoursAgo(4)], data: { volume: "C:" } }),
@@ -1522,8 +1533,9 @@ export function register() {
     const b = c.body ?? {};
     const id = newId();
     patchRules.unshift({
-      id, action: b.action, match_type: b.match_type, match: String(b.match ?? "").toLowerCase(), kind: b.match_type === "update" ? null : "os", kb: /^kb\d+$/i.test(b.match ?? "") ? String(b.match).toUpperCase() : null,
-      title: null, global: !!b.global, note: b.note || null, policies: (b.policy_ids ?? []).map((pid: number) => ({ id: pid, name: policyDef(pid)?.name ?? `Policy ${pid}` })),
+      id, action: b.action, match_type: b.match_type, match: /^kb\d+$/i.test(b.match ?? "") ? String(b.match).toUpperCase() : String(b.match ?? "").toLowerCase(),
+      kind: b.match_type === "update" ? (b.kind === "os" || b.kind === "software" ? b.kind : null) : "os", kb: /^kb\d+$/i.test(b.match ?? "") ? String(b.match).toUpperCase() : null,
+      title: b.match_type === "update" && b.title ? String(b.title) : null, global: !!b.global, note: b.note || null, policies: (b.policy_ids ?? []).map((pid: number) => ({ id: pid, name: policyDef(pid)?.name ?? `Policy ${pid}` })),
       created_by: ALEX.id, created_at: nowIso(), updated_at: nowIso(), created_by_name: ALEX.name,
       optional: b.match_type !== "update" && !!b.optional, defer_days: b.match_type !== "update" && typeof b.defer_days === "number" ? b.defer_days : null,
     });

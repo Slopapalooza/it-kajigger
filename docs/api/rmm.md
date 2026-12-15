@@ -325,7 +325,7 @@ Condition types and `params`:
 | `reboot_pending` | `duration_hours` | |
 | `uptime` | `threshold_days` | |
 | `av_health` | `max_signature_age_days` | Defender disabled, in passive mode, real-time protection off, or definitions too old, while Windows reports no other active antivirus; never when the policy sets `antivirus.defender_alerts` to false |
-| `patch_failed` | | a patch failed to install |
+| `patch_failed` | `min_severity` (`unspecified`, `low`, `moderate`, `important` default, `critical`) | an update rated `min_severity` or higher failed to install, rated as a policy's Approval by severity rates updates (an unrated security update counts as `important`, an unrated critical update as `critical`; third-party updates are `unspecified`). The message lists the failed updates with their reasons, and `data.updates` holds them (`id, kind, update_id, kb, title, severity, error`, up to 25). An open alert follows the list as it changes, and resolves when none is left. |
 | `service` | `name`, `state` (`stopped`), `duration_minutes` | Windows service not running (checked by the agent) |
 | `process` | `name`, `state` (`running`|`not_running`), `duration_minutes` | (checked by the agent) |
 | `event_log` | `log`, `source`, `event_ids[]`, `count`, `window_minutes` | (checked by the agent) |
@@ -553,9 +553,9 @@ status, data, ticket_id, ticket_number, triggered_at, acknowledged_at, acknowled
 
 ## Patching
 
-`GET /rmm/patches` filters `client_id, kind (os|software), status (comma list of pending,approved,rejected,installed,failed), severity, q`.
+`GET /rmm/patches` filters `client_id, kind (os|software), status (comma list of pending,approved,rejected,installed,failed), severity (comma list), q`.
 
-- Without `device_id`: one row per update: `kind, update_id, kb, title, severity (critical|important|moderate|low|unspecified), category, optional, new_version, released_at, devices, pending, approved, rejected, installed, failed`.
+- Without `device_id`: one row per update: `kind, update_id, kb, title, severity (critical|important|moderate|low|unspecified), category, optional, new_version, released_at, devices, pending, approved, rejected, installed, failed`, and for third-party updates `icon_hash` (the icon of the installed program whose name starts with the update's title, on the devices listed) when a device reported one.
 - With `device_id` (or `update_id` to list the devices needing one update): `id, device_id, device_name, device_online, client_id, client_name, update_id, kind, kb, title, severity, category, optional, current_version, new_version, size_bytes, released_at, status, decided_by, reboot_required, error, detected_at, installed_at`.
 
 `category` is what the agent reported (`security`, `critical`, `definition`, `rollup`, `service_pack`, `feature_pack`, `upgrade`,
@@ -566,6 +566,11 @@ preview of the next cumulative update; agent 0.1.31 and older do not report it, 
 (every device needing that update, at one client when `client_id` is set) -> `{updated, rule_id?, rule_updated?}`. `pending` means "awaiting a technician's approval".
 `rule` also saves an approval rule for that exact update (Auto approve for `approve`, Blocked for `reject`; not allowed with `reset`) and applies it
 at once; `rule_updated` counts the other device patches it changed. `decided_by` is `policy`, `rule`, or the technician's name.
+
+Third-party updates install in one Chocolatey run per device (`software_upgrade`). When the run fails, the packages Chocolatey lists
+under Failures are marked `failed` with its reason (`Exit code 1603: ...`); when it lists none (a timeout, or output cut short), every
+package of the run still `approved` is. The inventory the agent sends after the run marks the packages that did update as installed.
+Failed updates alert through the policy's `patch_failed` condition, not one alert per run.
 A policy decides each Windows update by its category, in `patching.approvals`:
 
 - Security updates by severity: `security_critical`, `security_important`, `security_moderate`, `security_low`, and
@@ -624,7 +629,7 @@ technician's rejection stands, and deleting a rule changes no decision already m
 | Method | Path | Notes |
 |---|---|---|
 | GET | `/rmm/patch-rules?action=approve\|reject` | `id, action, match_type, match, kind (os\|software\|null), kb, title, global, note, optional, defer_days, policies [{id, name}], created_at, updated_at, created_by_name`. `kind`, `kb`, and `title` describe the update from what devices reported, for display. Severity rules first, then category rules. |
-| POST | `/rmm/patch-rules` | `{action, match_type (default update), match, global (default true), policy_ids?, note?, optional?, defer_days?}` -> `{id, updated}` (device patches changed now) |
+| POST | `/rmm/patch-rules` | `{action, match_type (default update), match, global (default true), policy_ids?, note?, optional?, defer_days?, kind?, title?}` -> `{id, updated}` (device patches changed now). For an update rule, `kind` (`os` or `software`) and `title` name the update before any device reports it, such as a package picked from the catalog; a KB number with `kind: software` is refused. |
 | PATCH | `/rmm/patch-rules/{id}` | `{global?, policy_ids?, note?, optional?, defer_days?}` -> `{updated}`. What a rule matches cannot change; `defer_days: null` goes back to each policy's deferral. |
 | DELETE | `/rmm/patch-rules/{id}` | |
 

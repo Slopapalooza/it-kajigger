@@ -38,6 +38,9 @@ type alertInput struct {
 	// opened in one transaction, which carries its ticket link over (the JIT admin module's alerts, review
 	// W1T3d2-L2). Without it an open alert for the key is left as it is.
 	Escalate bool
+	// Refresh updates the message and data of an open alert for the key when they changed (the Patch failed alert
+	// lists the failed updates, which change while it is open).
+	Refresh bool
 }
 
 // severityOrder is severityRank as a list, for comparing severities in SQL.
@@ -115,6 +118,11 @@ func (m *module) raiseAlert(ctx context.Context, in alertInput) bool {
 		}
 	}
 	if errors.Is(err, pgx.ErrNoRows) {
+		if in.Refresh {
+			_, _ = m.a.DB.Exec(ctx, `update alerts set message = $3, data = $4::text::jsonb
+				where device_id = $1 and condition_key = $2 and status <> 'resolved' and (message is distinct from $3 or data is distinct from $4::text::jsonb)`,
+				in.DeviceID, in.Key, in.Message, string(data))
+		}
 		return false
 	}
 	if err != nil {
@@ -342,7 +350,20 @@ func (m *module) evalConditions(ctx context.Context, deviceID int64, mt *metrics
 				breached = msg != ""
 			}
 		case "patch_failed":
-			breached, msg = failedPatches > 0, fmt.Sprintf("%d patch(es) failed to install", failedPatches)
+			if failedPatches > 0 {
+				list, err := m.failedUpdatesAtOrAbove(ctx, deviceID, c.str("min_severity", defaultFailedSeverity))
+				if err != nil {
+					slog.Warn("patch failed condition", "device", deviceID, "err", err)
+					continue
+				}
+				if breached = len(list) > 0; breached {
+					msg = failedUpdatesMessage(list)
+					if len(list) > maxListedFailures {
+						list = list[:maxListedFailures]
+					}
+					data = map[string]any{"updates": list}
+				}
+			}
 		case "custom_field":
 			if current == nil {
 				if current, err = fields.CurrentValues(ctx, m.a, deviceID); err != nil {
@@ -372,7 +393,7 @@ func (m *module) evalConditions(ctx context.Context, deviceID int64, mt *metrics
 			msg += fmt.Sprintf(" for %s", duration.Round(time.Minute))
 		}
 		m.raiseAlert(ctx, alertInput{DeviceID: deviceID, Key: key, Kind: c.Type, Severity: c.Severity, Title: nonEmpty(c.Name, msg),
-			Message: msg, Data: data, Notify: c.notify(), CreateTicket: c.CreateTicket, RunScriptID: c.RunScriptID})
+			Message: msg, Data: data, Notify: c.notify(), CreateTicket: c.CreateTicket, RunScriptID: c.RunScriptID, Refresh: c.Type == "patch_failed"})
 	}
 }
 

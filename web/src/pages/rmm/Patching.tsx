@@ -3,9 +3,10 @@
 import { Check, Download, RefreshCcw, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useSearchParams } from "react-router";
-import { SoftwareName } from "@/components/SoftwareIcon";
+import { MultiFilter } from "@/components/MultiFilter";
+import { SoftwareName, WindowsLogo } from "@/components/SoftwareIcon";
 import { DataTable, useList, type Column } from "@/components/table";
-import { Badge, Button, Checkbox, Drawer, EmptyState, ErrorNote, Field, HelpTip, Input, Loading, Modal, PageHeader, Select, useFeedback, type Tone } from "@/components/ui";
+import { Badge, Button, Checkbox, Drawer, EmptyState, ErrorNote, Field, HelpTip, Input, Loading, Modal, PageHeader, useFeedback, type Tone } from "@/components/ui";
 import { ScopeNote } from "@/layout/AppShell";
 import { errorMessage } from "@/lib/api";
 import { fmtDate, plural } from "@/lib/format";
@@ -35,9 +36,9 @@ function StatusCounts({ u }: { u: UpdateRow }) {
 const toApprove = (u: UpdateRow) => u.pending + u.rejected + u.failed;
 const toReject = (u: UpdateRow) => u.pending + u.approved + u.failed;
 
-type Decision = { update: UpdateRow; action: "approve" | "reject" };
+type Decision = { updates: UpdateRow[]; action: "approve" | "reject" };
 
-function DecideDialog({ decision, onClose }: { decision: Decision | null; onClose: () => void }) {
+function DecideDialog({ decision, onClose, onDone }: { decision: Decision | null; onClose: () => void; onDone?: () => void }) {
   const scope = useScope();
   const invalidate = useInvalidate();
   const { toast } = useFeedback();
@@ -51,26 +52,39 @@ function DecideDialog({ decision, onClose }: { decision: Decision | null; onClos
   useEffect(() => {
     if (decision) { setMakeRule(false); setRuleScope({ global: true, policy_ids: [] }); setNote(""); setError(null); }
   }, [decision]);
-  const u = decision?.update;
+  const updates = decision?.updates ?? [];
+  const u = updates.length === 1 ? updates[0] : undefined;
   const approve = decision?.action === "approve";
   // Devices the decision changes: approving skips devices already approved, rejecting skips those already rejected.
-  const open = u ? (approve ? toApprove(u) : toReject(u)) : 0;
+  const open = updates.reduce((n, x) => n + (approve ? toApprove(x) : toReject(x)), 0);
+  const ruleTab = approve ? ruleTabLabel.approve : ruleTabLabel.reject;
   // "at <client>" only when the page shows one client of several (never in single company mode).
   const at = scope.client && scope.query.client_id ? ` at ${scope.client.name}` : "";
 
   const submit = async () => {
-    if (!decision || !u) return;
+    if (!decision || !updates.length) return;
     setBusy(true);
     setError(null);
+    const rule = makeRule ? { global: ruleScope.global, policy_ids: ruleScope.global ? [] : ruleScope.policy_ids, note: note.trim() } : undefined;
+    let updated = 0, byRule = 0, done = 0;
     try {
-      const rule = makeRule ? { global: ruleScope.global, policy_ids: ruleScope.global ? [] : ruleScope.policy_ids, note: note.trim() } : undefined;
-      const res = await decidePatches({ action: decision.action, update_id: u.update_id, kind: u.kind, client_id: scope.clientId, rule });
-      const more = res.rule_updated ? ` and ${plural(res.rule_updated, "more device")} by the rule` : "";
-      toast(`${approve ? "Approved" : "Rejected"} on ${plural(res.updated, "device")}${more}${rule ? `; added to ${approve ? ruleTabLabel.approve : ruleTabLabel.reject}` : ""}`);
+      // One request per update, as the row buttons send; each also adds its own rule when asked.
+      for (const x of updates) {
+        const res = await decidePatches({ action: decision.action, update_id: x.update_id, kind: x.kind, client_id: scope.clientId, rule });
+        updated += res.updated;
+        byRule += res.rule_updated ?? 0;
+        done++;
+      }
+      const more = byRule ? ` and ${plural(byRule, "more device")} by the ${updates.length === 1 ? "rule" : "rules"}` : "";
+      const what = updates.length === 1 ? "" : `${plural(updates.length, "update")} `;
+      toast(`${approve ? "Approved" : "Rejected"} ${what}on ${plural(updated, "device")}${more}${rule ? `; added to ${ruleTab}` : ""}`);
       invalidate("list", "rmm-", "nav-counts", "dashboard");
+      onDone?.();
       onClose();
     } catch (e) {
-      setError(new Error(errorMessage(e)));
+      // Stop at the first failure; the updates before it are decided.
+      setError(new Error(done ? `${errorMessage(e)} (${plural(done, "update")} of ${updates.length} ${approve ? "approved" : "rejected"} before this)` : errorMessage(e)));
+      if (done) invalidate("list", "rmm-", "nav-counts", "dashboard");
     } finally {
       setBusy(false);
     }
@@ -81,7 +95,7 @@ function DecideDialog({ decision, onClose }: { decision: Decision | null; onClos
       open={!!decision}
       onClose={onClose}
       size="sm"
-      title={approve ? "Approve this update?" : "Reject this update?"}
+      title={updates.length > 1 ? `${approve ? "Approve" : "Reject"} ${updates.length} updates?` : approve ? "Approve this update?" : "Reject this update?"}
       footer={
         <>
           <Button onClick={onClose}>Cancel</Button>
@@ -91,22 +105,32 @@ function DecideDialog({ decision, onClose }: { decision: Decision | null; onClos
         </>
       }
     >
-      {u && (
+      {updates.length > 0 && (
         <div className="space-y-3.5 text-sm text-ink-700">
-          <div>
-            <p className="font-medium text-ink-900">{u.title}</p>
-            {(u.kb || u.kind === "software") && <p className="text-[12.5px] text-ink-500 tabular-nums">{u.kb || u.update_id}</p>}
-          </div>
+          {u ? (
+            <div>
+              <p className="font-medium text-ink-900">{u.title}</p>
+              {(u.kb || u.kind === "software") && <p className="text-[12.5px] text-ink-500 tabular-nums">{u.kb || u.update_id}</p>}
+            </div>
+          ) : (
+            <ul className="max-h-40 space-y-1 overflow-y-auto rounded-md border border-ink-200 px-3 py-2 text-[13px]">
+              {updates.map((x) => <li key={`${x.kind}:${x.update_id}`} className="truncate text-ink-900">{x.title}</li>)}
+            </ul>
+          )}
           <p>
-            {approve
-              ? `The update is approved on ${plural(open, "device")} that still ${open === 1 ? "needs" : "need"} it${at}. It installs in each device's install window.`
-              : `The update is rejected on ${plural(open, "device")}${at} and will not be installed there.`}
+            {u
+              ? approve
+                ? `The update is approved on ${plural(open, "device")} that still ${open === 1 ? "needs" : "need"} it${at}. It installs in each device's install window.`
+                : `The update is rejected on ${plural(open, "device")}${at} and will not be installed there.`
+              : approve
+                ? `Each update is approved on the devices that still need it${at} (${plural(open, "device")} in all). They install in each device's install window.`
+                : `Each update is rejected on ${plural(open, "device")} in all${at}, and will not be installed there.`}
           </p>
           {canRule && (
             <Checkbox
               checked={makeRule}
               onChange={setMakeRule}
-              label={`Add to ${approve ? ruleTabLabel.approve : ruleTabLabel.reject}`}
+              label={u ? `Add to ${ruleTab}` : `Add each to ${ruleTab}`}
               help={approve
                 ? "Devices that need the update later are approved automatically."
                 : "Devices that need the update later never install it."}
@@ -231,16 +255,47 @@ function UpdateDrawer({ update, onClose }: { update: UpdateRow | null; onClose: 
   );
 }
 
+const STATUS_OPTIONS = PATCH_STATUSES.map((s) => ({ value: s, label: patchStatusLabel[s]! }));
+/** Without a status in the URL the lists show the updates still to install: installed and rejected ones are hidden. */
+const DEFAULT_STATUSES = ["pending", "approved", "failed"];
+const SEVERITY_OPTIONS = PATCH_SEVERITIES.map((s) => ({ value: s.key, label: s.label }));
+
+/** Values picked in a multi-value URL parameter, in the options' order. */
+const pickedFrom = (raw: string, options: { value: string }[]) => options.map((o) => o.value).filter((v) => raw.split(",").includes(v));
+/** "a, b, or c". */
+const orList = (xs: string[]) => (xs.length < 3 ? xs.join(" or ") : `${xs.slice(0, -1).join(", ")}, or ${xs.at(-1)}`);
+const sameSet = (a: string[], b: string[]) => a.length === b.length && a.every((x) => b.includes(x));
+
+/** The status filter: no parameter is the default (still to install), status=all is every status. */
+function useStatuses(): [string[], (v: string[]) => void] {
+  const [sp] = useSearchParams();
+  const patch = usePatchParams();
+  const raw = sp.get("status");
+  const all = STATUS_OPTIONS.map((o) => o.value);
+  const value = raw === null ? DEFAULT_STATUSES : raw === "all" ? all : pickedFrom(raw, STATUS_OPTIONS);
+  const set = (v: string[]) => patch((p) => {
+    if (sameSet(v, DEFAULT_STATUSES)) p.delete("status");
+    else p.set("status", v.length === 0 || v.length === all.length ? "all" : v.join(","));
+  });
+  return [value.length ? value : all, set];
+}
+
 function Updates({ kind }: { kind: "os" | "software" }) {
   const scope = useScope();
   const canWrite = useCan("devices.manage");
   const [sp] = useSearchParams();
   const patch = usePatchParams();
-  const status = sp.get("status") ?? "";
+  const [statuses, setStatuses] = useStatuses();
+  const anyStatus = statuses.length === STATUS_OPTIONS.length;
+  const defaultStatus = sameSet(statuses, DEFAULT_STATUSES);
+  const status = anyStatus ? "" : statuses.join(",");
   // Third-party updates have no severity, so the filter (kept in the URL for the Windows tab) does not apply to them.
-  const severity = kind === "os" ? sp.get("severity") ?? "" : "";
-  const setParam = (key: string, value: string) => patch((p) => putParam(p, key, value));
+  const severities = kind === "os" ? pickedFrom(sp.get("severity") ?? "", SEVERITY_OPTIONS) : [];
+  const severity = severities.length === SEVERITY_OPTIONS.length ? "" : severities.join(",");
   const list = useList<UpdateRow>("/rmm/patches", { ...scope.query, kind, status, severity }, { refetchInterval: 30_000 });
+  const rowKey = (u: UpdateRow) => `${u.kind}:${u.update_id}`;
+  const [selected, setSelected] = useState<Set<string | number>>(new Set());
+  const picked = list.rows.filter((u) => selected.has(rowKey(u)));
   const [decision, setDecision] = useState<Decision | null>(null);
   const [openKey, setOpenKey] = useState<string | null>(null);
   // Keep the drawer on the live row so its header follows count changes; fall back to nothing when the row leaves the list.
@@ -257,17 +312,20 @@ function Updates({ kind }: { kind: "os" | "software" }) {
       cell: (u) => (
         <div className="max-w-xl min-w-56">
           {kind === "software" ? (
-            <SoftwareName name={u.title} packageId={u.update_id}>
+            <SoftwareName name={u.title} packageId={u.update_id} iconHash={u.icon_hash}>
               <span className="min-w-0">
                 <span className="block font-medium text-ink-900">{u.title}</span>
                 {u.update_id.toLowerCase() !== u.title.toLowerCase() && <code className="block text-[12px] text-ink-500">{u.update_id}</code>}
               </span>
             </SoftwareName>
           ) : (
-            <>
-              <div className="font-medium text-ink-900">{u.title}</div>
-              <div className="text-[12px] text-ink-500">{[u.kb, patchCategoryLabel(u.category), u.optional && OPTIONAL_ONE].filter(Boolean).join(" · ")}</div>
-            </>
+            <span className="flex min-w-0 gap-2">
+              <WindowsLogo className="mt-0.5" />
+              <span className="min-w-0">
+                <span className="block font-medium text-ink-900">{u.title}</span>
+                <span className="block text-[12px] text-ink-500">{[u.kb, patchCategoryLabel(u.category), u.optional && OPTIONAL_ONE].filter(Boolean).join(" · ")}</span>
+              </span>
+            </span>
           )}
         </div>
       ),
@@ -288,8 +346,8 @@ function Updates({ kind }: { kind: "os" | "software" }) {
       cell: (u: UpdateRow) => u.devices > u.installed && (
         <div className="flex justify-end gap-1.5">
           {/* Icon-only below 1280px, so the row's actions stay in view beside the sidebar. */}
-          {toApprove(u) > 0 && <Button size="sm" icon={Check} aria-label={patchActionLabel.approve} onClick={() => setDecision({ update: u, action: "approve" })}><span className="max-xl:hidden">{patchActionLabel.approve}</span></Button>}
-          {toReject(u) > 0 && <Button size="sm" icon={X} aria-label={patchActionLabel.reject} onClick={() => setDecision({ update: u, action: "reject" })}><span className="max-xl:hidden">{patchActionLabel.reject}</span></Button>}
+          {toApprove(u) > 0 && <Button size="sm" icon={Check} aria-label={patchActionLabel.approve} onClick={() => setDecision({ updates: [u], action: "approve" })}><span className="max-xl:hidden">{patchActionLabel.approve}</span></Button>}
+          {toReject(u) > 0 && <Button size="sm" icon={X} aria-label={patchActionLabel.reject} onClick={() => setDecision({ updates: [u], action: "reject" })}><span className="max-xl:hidden">{patchActionLabel.reject}</span></Button>}
         </div>
       ),
     } satisfies Column<UpdateRow>] : []),
@@ -300,31 +358,52 @@ function Updates({ kind }: { kind: "os" | "software" }) {
       <DataTable
         columns={columns}
         list={list}
-        rowKey={(u) => `${u.kind}:${u.update_id}`}
+        rowKey={rowKey}
         onRowClick={(u) => setOpenKey(u.update_id)}
+        selected={canWrite ? selected : undefined}
+        onSelect={canWrite ? setSelected : undefined}
+        bulk={
+          <>
+            <Button size="sm" icon={Check} disabled={!picked.some((u) => toApprove(u) > 0)} onClick={() => setDecision({ updates: picked.filter((u) => toApprove(u) > 0), action: "approve" })}>{patchActionLabel.approve}</Button>
+            <Button size="sm" icon={X} disabled={!picked.some((u) => toReject(u) > 0)} onClick={() => setDecision({ updates: picked.filter((u) => toReject(u) > 0), action: "reject" })}>{patchActionLabel.reject}</Button>
+          </>
+        }
         searchPlaceholder={kind === "os" ? "Search title or KB…" : "Search title or package…"}
         toolbar={
           <>
-            <Select className="w-40" aria-label="Status" value={status} onChange={(e) => setParam("status", e.target.value)}>
-              <option value="">Any status</option>
-              {PATCH_STATUSES.map((s) => <option key={s} value={s}>{patchStatusLabel[s]}</option>)}
-            </Select>
+            <MultiFilter
+              className="w-44"
+              label="Status"
+              anyLabel="Any status"
+              options={STATUS_OPTIONS}
+              value={anyStatus ? [] : statuses}
+              onChange={(v) => { setStatuses(v); setSelected(new Set()); }}
+              presets={[{ label: "Still to install", value: DEFAULT_STATUSES }]}
+            />
             {kind === "os" && (
-              <Select className="w-40" aria-label="Severity" value={severity} onChange={(e) => setParam("severity", e.target.value)}>
-                <option value="">Any severity</option>
-                {PATCH_SEVERITIES.map((s) => <option key={s.key} value={s.key}>{s.label}</option>)}
-              </Select>
+              <MultiFilter
+                className="w-44"
+                label="Severity"
+                anyLabel="Any severity"
+                options={SEVERITY_OPTIONS}
+                value={severities}
+                onChange={(v) => { patch((p) => putParam(p, "severity", v.length === SEVERITY_OPTIONS.length ? "" : v.join(","))); setSelected(new Set()); }}
+              />
             )}
-            {status && <span className="text-[12.5px] text-ink-500">Counts show only devices where the update is {patchStatusLabel[status]?.toLowerCase() ?? status}.</span>}
+            {!anyStatus && !defaultStatus && (
+              <span className="text-[12.5px] text-ink-500">Counts show only devices where the update is {orList(statuses.map((s) => patchStatusLabel[s]?.toLowerCase() ?? s))}.</span>
+            )}
           </>
         }
         empty={
-          <EmptyState icon={RefreshCcw} title={list.q || status || severity ? "No updates match" : kind === "os" ? "No Windows updates" : "No third-party updates"}>
-            {list.q || status || severity ? null : kind === "os" ? "Devices report the Windows updates they need after each scan." : "Devices report newer versions of their Chocolatey packages after each scan."}
+          <EmptyState icon={RefreshCcw} title={list.q || severity || !(anyStatus || defaultStatus) ? "No updates match" : defaultStatus ? (kind === "os" ? "No Windows updates to install" : "No third-party updates to install") : kind === "os" ? "No Windows updates" : "No third-party updates"}>
+            {list.q || severity || !(anyStatus || defaultStatus) ? null
+              : defaultStatus ? "Installed and rejected updates are hidden. Pick them under Status to see them."
+              : kind === "os" ? "Devices report the Windows updates they need after each scan." : "Devices report newer versions of their Chocolatey packages after each scan."}
           </EmptyState>
         }
       />
-      <DecideDialog decision={decision} onClose={() => setDecision(null)} />
+      <DecideDialog decision={decision} onClose={() => setDecision(null)} onDone={() => setSelected(new Set())} />
       <UpdateDrawer update={opened} onClose={() => setOpenKey(null)} />
     </>
   );

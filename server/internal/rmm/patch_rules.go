@@ -410,7 +410,7 @@ func (m *module) listPatchRules(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
-// POST /rmm/patch-rules: {action, match_type, match, global, policy_ids, note, optional, defer_days} -> {id, updated}.
+// POST /rmm/patch-rules: {action, match_type, match, global, policy_ids, note, optional, defer_days, kind, title} -> {id, updated}.
 func (m *module) createPatchRule(w http.ResponseWriter, r *http.Request) error {
 	var in struct {
 		Action    string  `json:"action"`
@@ -421,6 +421,10 @@ func (m *module) createPatchRule(w http.ResponseWriter, r *http.Request) error {
 		Note      string  `json:"note"`
 		Optional  bool    `json:"optional"`
 		DeferDays *int    `json:"defer_days"`
+		// One-update rules: what the technician picked, so the rule is named before any device reports the update
+		// (a package from the catalog). What devices report fills in the rest.
+		Kind  string `json:"kind"`
+		Title string `json:"title"`
 	}
 	if err := httpx.Decode(r, &in); err != nil {
 		return err
@@ -431,6 +435,18 @@ func (m *module) createPatchRule(w http.ResponseWriter, r *http.Request) error {
 	s, err := m.ruleSpecFrom(r.Context(), in.Action, in.MatchType, in.Match, in.Global == nil || *in.Global, in.PolicyIDs, in.Note)
 	if err != nil {
 		return err
+	}
+	if s.MatchType == "update" {
+		switch in.Kind {
+		case "", "os", "software":
+			s.Kind = in.Kind
+		default:
+			return httpx.BadRequest("kind must be os or software")
+		}
+		if s.Kind == "software" && kbNumber.MatchString(s.Match) {
+			return httpx.BadRequest("a KB number is a Windows update, not third-party software")
+		}
+		s.Title = clipText(strings.TrimSpace(in.Title), 300)
 	}
 	if s.Optional, s.DeferDays, err = cleanRuleOptions(s.MatchType, in.Optional, in.DeferDays); err != nil {
 		return err

@@ -57,3 +57,20 @@ export function SoftwareName({ name, publisher, packageId, iconHash, className, 
     </span>
   );
 }
+
+/** The four-pane window mark, for Windows (OS) updates beside third-party software. */
+export function WindowsLogo({ className }: { className?: string }) {
+  return (
+    <svg aria-hidden viewBox="0 0 16 16" className={cx("size-4 shrink-0", className)}>
+      <rect x="1" y="1" width="6.6" height="6.6" fill="#0078d4" />
+      <rect x="8.4" y="1" width="6.6" height="6.6" fill="#0078d4" />
+      <rect x="1" y="8.4" width="6.6" height="6.6" fill="#0078d4" />
+      <rect x="8.4" y="8.4" width="6.6" height="6.6" fill="#0078d4" />
+    </svg>
+  );
+}
+
+/** An update's icon: the Windows mark for an OS update, the program's icon for a third-party one. */
+export function UpdateIcon({ kind, title, packageId, iconHash, className }: { kind: string; title: string; packageId?: string | null; iconHash?: string | null; className?: string }) {
+  return kind === "os" ? <WindowsLogo className={className} /> : <SoftwareIcon name={title} packageId={packageId} iconHash={iconHash} className={className} />;
+}

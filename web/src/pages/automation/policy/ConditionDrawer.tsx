@@ -4,6 +4,7 @@ import {
 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Link } from "react-router";
+import { LevelSlider, PATCH_LEVELS } from "@/components/LevelSlider";
 import { Button, cx, Drawer, ErrorNote, Field, HelpTip, Input, Select, Switch } from "@/components/ui";
 import { useCustomFieldDefs } from "../CustomFields";
 import { ScriptSelect } from "../ScriptPicker";
@@ -11,7 +12,7 @@ import { NumberInput, Segmented } from "../shared";
 import type { Condition, ConditionType, Severity } from "./types";
 
 type ParamField = {
-  key: string; label: string; kind: "number" | "text" | "select" | "ids" | "script" | "field" | "bool"; suffix?: string; min?: number; max?: number; optional?: boolean;
+  key: string; label: string; kind: "number" | "text" | "select" | "ids" | "script" | "field" | "bool" | "level"; suffix?: string; min?: number; max?: number; optional?: boolean;
   /** A "?" tip with what the field means; `hint` is a visible line for the format to type. */
   help?: string; hint?: string; placeholder?: string; options?: { value: string; label: string }[]; suggestions?: string[];
   /** Only shown (and checked) when this returns true for the current parameters. */
@@ -38,6 +39,18 @@ type TypeInfo = {
   label: string; description: string; icon: LucideIcon; defaultName: string; defaultSeverity: Severity; defaults: Record<string, unknown>;
   fields: ParamField[]; /** Checked by the agent on the device rather than by the server. */ agent?: boolean;
 };
+
+/** The Patch failed condition alerts for failed updates from this severity up when it does not say (as the server does). */
+const FAILED_DEFAULT = "important";
+const levelIndex = (v: unknown) => Math.max(0, PATCH_LEVELS.findIndex((l) => l.key === (typeof v === "string" ? v : FAILED_DEFAULT)));
+
+/** What a severity from Unspecified up covers, for the Patch failed condition. */
+function failedLevelText(v: unknown): string {
+  const t = levelIndex(v);
+  if (t === 0) return "Any update fails to install, third-party software included";
+  const names = PATCH_LEVELS.slice(t).map((l) => l.label).reverse();
+  return `${names.length === 1 ? `A ${names[0]} update` : `An update rated ${names.at(-1)} or higher`} fails to install`;
+}
 
 const minutes = (label = "For at least"): ParamField => ({ key: "duration_minutes", label, kind: "number", suffix: "minutes", min: 1, max: 10080 });
 
@@ -82,8 +95,12 @@ export const CONDITION_TYPES: Record<ConditionType, TypeInfo> = {
     fields: [{ key: "max_signature_age_days", label: "Definitions older than", kind: "number", suffix: "days", min: 1, max: 365 }],
   },
   patch_failed: {
-    label: "Patch failed", description: "An update failed to install.", icon: RefreshCcw, defaultName: "Patch installation failed", defaultSeverity: "moderate",
-    defaults: {}, fields: [],
+    label: "Patch failed", description: "An update failed to install. The alert lists the failed updates.", icon: RefreshCcw, defaultName: "Patch installation failed", defaultSeverity: "moderate",
+    defaults: { min_severity: FAILED_DEFAULT },
+    fields: [{
+      key: "min_severity", label: "Alert for failed updates", kind: "level",
+      help: "Severities are rated as in a policy's Approval by severity: an unrated security update counts as Important, an unrated critical update as Critical. Third-party software updates have no rating (Unspecified). Without a setting, Important and above.",
+    }],
   },
   service: {
     label: "Windows service", description: "A service is not running.", icon: Activity, defaultName: "Service stopped", defaultSeverity: "major", agent: true,
@@ -155,7 +172,7 @@ export function conditionSummary(c: Condition): string {
     case "reboot_pending": return `Restart pending for ${hoursText(p.duration_hours)}`;
     case "uptime": return `Running for more than ${count(p.threshold_days, "day")} without a restart`;
     case "av_health": return `Defender disabled, real-time protection off, or definitions older than ${count(p.max_signature_age_days, "day")}`;
-    case "patch_failed": return "An update failed to install";
+    case "patch_failed": return failedLevelText(p.min_severity);
     case "service": return `Service ${p.name || "?"} not running for ${count(p.duration_minutes, "minute")}`;
     case "process": return `Process ${p.name || "?"} ${p.state === "running" ? "running" : "not running"} for ${count(p.duration_minutes, "minute")}`;
     case "event_log": {
@@ -370,7 +387,19 @@ export function ConditionDrawer({ open, onClose, initial, isNew, asOverride, par
               <div>
                 <div className="mb-2 border-b border-ink-100 pb-1 text-[11px] font-semibold tracking-wider text-ink-400 uppercase">Trigger</div>
                 <div className="space-y-3">
-                  {info.fields.filter((f) => !f.show || f.show(c.params)).map((f) => (
+                  {info.fields.filter((f) => !f.show || f.show(c.params)).map((f) => f.kind === "level" ? (
+                    // Not in a Field: its <label> would send clicks on the slider's track to its first stop.
+                    <div key={f.key}>
+                      <div className="mb-1.5 flex items-center gap-1 text-[13px] font-medium text-ink-700">{f.label}{f.help && <HelpTip>{f.help}</HelpTip>}</div>
+                      <LevelSlider
+                        label={f.label}
+                        labels={PATCH_LEVELS.map((l) => l.label)}
+                        level={levelIndex(c.params[f.key])}
+                        onChoose={(t) => setParam(f.key, PATCH_LEVELS[t]!.key)}
+                      />
+                      <p className="mt-2 text-[12.5px] text-ink-600">Alerts when {failedLevelText(c.params[f.key]).replace(/^A/, "a")}.</p>
+                    </div>
+                  ) : (
                     <Field key={f.key} label={<>{f.label}{f.optional && <span className="ml-1 font-normal text-ink-400">(optional)</span>}</>} help={f.help} hint={f.hint}>
                       {f.kind === "bool" ? (
                         <Switch checked={c.params[f.key] === true} onChange={(v) => setParam(f.key, v)} />
