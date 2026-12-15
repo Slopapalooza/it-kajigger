@@ -8,7 +8,7 @@ export const DEVICE_FILTER_KEYS = [
 ] as const;
 
 export const BOOLEAN_FILTERS: [string, string][] = [
-  ["reboot_pending", "Reboot pending"], ["isolated", "In lockdown"], ["maintenance", "In maintenance"], ["threats", "Active threats"],
+  ["reboot_pending", "Restart pending"], ["isolated", "In lockdown"], ["maintenance", "In maintenance"], ["threats", "Active threats"],
   ["alerts", "Open alerts"], ["patches_pending", "Patches awaiting approval"], ["patches_failed", "Failed patches"], ["virtual", "Virtual machine"],
 ];
 export const TEXT_FILTERS: Record<string, string> = {
@@ -25,7 +25,7 @@ export type DeviceGroup = {
   created_by: number | null; created_by_name: string | null; created_at: string; updated_at: string;
 };
 
-/** One filter as a short phrase, for example "Reboot pending: yes" or "Policy: Servers". */
+/** One filter as a short phrase, for example "Restart pending: yes" or "Policy: Servers". */
 export function filterLabel(key: string, value: string, names: { policies?: Policy[]; groups?: DeviceGroup[]; folder?: (id: number) => string } = {}): string {
   const b = BOOLEAN_FILTERS.find(([k]) => k === key);
   if (b) return `${b[1]}: ${value === "true" ? "yes" : "no"}`;

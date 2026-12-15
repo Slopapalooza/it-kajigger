@@ -619,7 +619,7 @@ func (m *module) deviceAction(ctx context.Context, deviceID, userID int64, actio
 			return 0, err
 		}
 		if n == 0 {
-			return 0, httpx.BadRequest("there are no approved patches to install on this device")
+			return 0, httpx.BadRequest("there are no approved updates to install on this device")
 		}
 		return 0, nil
 	case "av_scan":

@@ -1304,7 +1304,7 @@ function deviceList(ctx: Ctx) {
 
 const actionNames: Record<string, string> = {
   reboot: "Restarting devices", shutdown: "Shutting down devices", inventory: "Refreshing inventory", patch_scan: "Scanning for updates",
-  patch_install: "Installing patches", av_scan: "Antivirus scans", av_update: "Updating definitions", av_threat_action: "Acting on threats",
+  patch_install: "Installing updates", av_scan: "Antivirus scans", av_update: "Updating definitions", av_threat_action: "Acting on threats",
   av_enable: "Turning on Defender protections", software_install: "Installing software", software_uninstall: "Uninstalling software",
   software_upgrade: "Upgrading software", process_kill: "Ending processes", list_processes: "Listing processes", run: "Running scripts",
   isolate: "Lockdown", release: "Lockdown", update_agent: "Agent updates",

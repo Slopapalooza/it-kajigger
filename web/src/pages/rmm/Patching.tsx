@@ -5,7 +5,7 @@ import { useEffect, useState } from "react";
 import { useSearchParams } from "react-router";
 import { SoftwareName } from "@/components/SoftwareIcon";
 import { DataTable, useList, type Column } from "@/components/table";
-import { Badge, Button, Checkbox, Drawer, EmptyState, ErrorNote, Field, Input, Loading, Modal, PageHeader, Select, useFeedback, type Tone } from "@/components/ui";
+import { Badge, Button, Checkbox, Drawer, EmptyState, ErrorNote, Field, HelpTip, Input, Loading, Modal, PageHeader, Select, useFeedback, type Tone } from "@/components/ui";
 import { ScopeNote } from "@/layout/AppShell";
 import { errorMessage } from "@/lib/api";
 import { fmtDate, plural } from "@/lib/format";
@@ -13,18 +13,19 @@ import { useCan, useInvalidate, useScope } from "@/lib/scope";
 import { decidePatches, deviceAction } from "./actions";
 import { putParam, useAll, usePatchParams } from "./lists";
 import { Ago, dash, DeviceLink, LabelBadge, TabBar } from "./parts";
-import { patchCategoryLabel, patchSeverityTone, patchStatusLabel, patchStatusTone, ruleTabLabel, updateKindLabel } from "./patchTerms";
+import {
+  decidedBy, OPTIONAL_ONE, PATCH_SEVERITIES, PATCH_STATUS_HELP, PATCH_STATUSES, patchActionLabel, patchCategoryLabel, patchSeverityTone, patchStatusLabel, patchStatusTone,
+  ruleTabLabel, SEVERITY_HELP, updateKindLabel,
+} from "./patchTerms";
 import { PatchRules, ScopePicker, scopeReady, type RuleScope } from "./PatchRules";
 import type { DevicePatch, UpdateRow } from "./types";
 
-const COUNT_KEYS = ["failed", "pending", "approved", "installed", "rejected"] as const;
-const countLabel: Record<string, string> = { failed: "failed", pending: "pending", approved: "approved", installed: "installed", rejected: "rejected" };
-
+/** How many devices are at each status, in the status order used everywhere. */
 function StatusCounts({ u }: { u: UpdateRow }) {
   return (
     <span className="inline-flex flex-wrap gap-1">
-      {COUNT_KEYS.filter((k) => u[k] > 0).map((k) => (
-        <Badge key={k} tone={patchStatusTone[k] as Tone}><span className="tabular-nums">{u[k]}</span> {countLabel[k]}</Badge>
+      {PATCH_STATUSES.filter((k) => u[k] > 0).map((k) => (
+        <Badge key={k} tone={patchStatusTone[k] as Tone}><span className="tabular-nums">{u[k]}</span> {patchStatusLabel[k]!.toLowerCase()}</Badge>
       ))}
     </span>
   );
@@ -63,7 +64,7 @@ function DecideDialog({ decision, onClose }: { decision: Decision | null; onClos
       const rule = makeRule ? { global: ruleScope.global, policy_ids: ruleScope.global ? [] : ruleScope.policy_ids, note: note.trim() } : undefined;
       const res = await decidePatches({ action: decision.action, update_id: u.update_id, kind: u.kind, client_id: scope.clientId, rule });
       const more = res.rule_updated ? ` and ${plural(res.rule_updated, "more device")} by the rule` : "";
-      toast(`${approve ? "Approved" : "Rejected"} on ${plural(res.updated, "device")}${more}${rule ? `; ${approve ? "auto approve" : "blocked"} rule created` : ""}`);
+      toast(`${approve ? "Approved" : "Rejected"} on ${plural(res.updated, "device")}${more}${rule ? `; added to ${approve ? ruleTabLabel.approve : ruleTabLabel.reject}` : ""}`);
       invalidate("list", "rmm-", "nav-counts", "dashboard");
       onClose();
     } catch (e) {
@@ -96,17 +97,17 @@ function DecideDialog({ decision, onClose }: { decision: Decision | null; onClos
           </div>
           <p>
             {approve
-              ? `The update is approved on ${plural(open, "device")} that still ${open === 1 ? "needs" : "need"} it${scope.client ? ` at ${scope.client.name}` : ""}. It installs in each device's policy install window.`
+              ? `The update is approved on ${plural(open, "device")} that still ${open === 1 ? "needs" : "need"} it${scope.client ? ` at ${scope.client.name}` : ""}. It installs in each device's install window.`
               : `The update is rejected on ${plural(open, "device")}${scope.client ? ` at ${scope.client.name}` : ""} and will not be installed there.`}
           </p>
           {canRule && (
             <Checkbox
               checked={makeRule}
               onChange={setMakeRule}
-              label="Create approval rule"
+              label={`Add to ${approve ? ruleTabLabel.approve : ruleTabLabel.reject}`}
               help={approve
-                ? "Adds the update to Auto approve, so devices that need it later are approved automatically."
-                : "Adds the update to Blocked, so devices that need it later never install it."}
+                ? "Devices that need the update later are approved automatically."
+                : "Devices that need the update later never install it."}
             />
           )}
           {canRule && makeRule && (
@@ -166,12 +167,20 @@ function UpdateDrawer({ update, onClose }: { update: UpdateRow | null; onClose: 
       title={update?.title ?? ""}
       subtitle={update && (
         <span className="flex flex-wrap items-center gap-2">
-          {update.kb && <span className="tabular-nums">{update.kb}</span>}
-          {update.new_version && <span className="tabular-nums">Version {update.new_version}</span>}
-          <LabelBadge value={update.severity} tones={patchSeverityTone} />
-          {update.category && <span>{patchCategoryLabel(update.category)}</span>}
-          {update.optional && <Badge tone="gray">Optional</Badge>}
-          {update.released_at && <span>Released {fmtDate(update.released_at)}</span>}
+          {update.kind === "os" ? (
+            <>
+              {update.kb && <span className="tabular-nums">{update.kb}</span>}
+              <LabelBadge value={update.severity} tones={patchSeverityTone} />
+              {patchCategoryLabel(update.category) && <span>{patchCategoryLabel(update.category)}</span>}
+              {update.optional && <Badge tone="gray">{OPTIONAL_ONE}</Badge>}
+              {update.released_at && <span>Released {fmtDate(update.released_at)}</span>}
+            </>
+          ) : (
+            <>
+              {update.update_id.toLowerCase() !== update.title.toLowerCase() && <code className="text-[12.5px]">{update.update_id}</code>}
+              {update.new_version && <span className="tabular-nums">Version {update.new_version}</span>}
+            </>
+          )}
         </span>
       )}
     >
@@ -183,7 +192,7 @@ function UpdateDrawer({ update, onClose }: { update: UpdateRow | null; onClose: 
             <thead>
               <tr className="border-b border-ink-100 bg-ink-50/60 text-[11px] font-semibold tracking-wider text-ink-500 uppercase">
                 <th className="px-3 py-2">Device</th>
-                <th className="px-3 py-2">Status</th>
+                <th className="px-3 py-2">Status<HelpTip className="ml-1">{PATCH_STATUS_HELP}</HelpTip></th>
                 {(canWrite || canRun) && <th className="px-3 py-2" />}
               </tr>
             </thead>
@@ -197,15 +206,16 @@ function UpdateDrawer({ update, onClose }: { update: UpdateRow | null; onClose: 
                   </td>
                   <td className="px-3 py-2.5">
                     <LabelBadge value={p.status} tones={patchStatusTone} labels={patchStatusLabel} />
-                    {p.status === "installed" && p.installed_at && <div className="mt-0.5 text-[12px] text-ink-500"><Ago ts={p.installed_at} /></div>}
+                    {p.status === "installed" ? (p.installed_at && <div className="mt-0.5 text-[12px] text-ink-500"><Ago ts={p.installed_at} /></div>)
+                      : decidedBy(p.status, p.decided_by) && <div className="mt-0.5 text-[12px] text-ink-500">{decidedBy(p.status, p.decided_by)}</div>}
                     {p.status === "failed" && <div className="mt-1 max-w-xs rounded bg-red-50 px-2 py-1 text-[12.5px] text-red-800">{p.error || "The installer did not report a reason."}</div>}
                   </td>
                   {(canWrite || canRun) && (
                     <td className="px-3 py-2.5">
                       <div className="flex justify-end gap-1.5">
-                        {canRun && p.status === "approved" && <Button size="sm" variant="primary" icon={Download} loading={busy === p.id} onClick={() => void install(p)}>Install now</Button>}
-                        {canWrite && p.status !== "approved" && p.status !== "installed" && <Button size="sm" icon={Check} disabled={busy === p.id} onClick={() => void decide(p, "approve")}>{p.status === "failed" ? "Approve again" : "Approve"}</Button>}
-                        {canWrite && p.status !== "rejected" && p.status !== "installed" && <Button size="sm" icon={X} disabled={busy === p.id} onClick={() => void decide(p, "reject")}>Reject</Button>}
+                        {canRun && p.status === "approved" && <Button size="sm" variant="primary" icon={Download} loading={busy === p.id} onClick={() => void install(p)}>{patchActionLabel.installNow}</Button>}
+                        {canWrite && p.status !== "approved" && p.status !== "installed" && <Button size="sm" icon={Check} disabled={busy === p.id} onClick={() => void decide(p, "approve")}>{p.status === "failed" ? patchActionLabel.approveAgain : patchActionLabel.approve}</Button>}
+                        {canWrite && p.status !== "rejected" && p.status !== "installed" && <Button size="sm" icon={X} disabled={busy === p.id} onClick={() => void decide(p, "reject")}>{patchActionLabel.reject}</Button>}
                       </div>
                     </td>
                   )}
@@ -225,7 +235,8 @@ function Updates({ kind }: { kind: "os" | "software" }) {
   const [sp] = useSearchParams();
   const patch = usePatchParams();
   const status = sp.get("status") ?? "";
-  const severity = sp.get("severity") ?? "";
+  // Third-party updates have no severity, so the filter (kept in the URL for the Windows tab) does not apply to them.
+  const severity = kind === "os" ? sp.get("severity") ?? "" : "";
   const setParam = (key: string, value: string) => patch((p) => putParam(p, key, value));
   const list = useList<UpdateRow>("/rmm/patches", { ...scope.query, kind, status, severity }, { refetchInterval: 30_000 });
   const [decision, setDecision] = useState<Decision | null>(null);
@@ -247,27 +258,27 @@ function Updates({ kind }: { kind: "os" | "software" }) {
             <SoftwareName name={u.title} packageId={u.update_id}>
               <span className="min-w-0">
                 <span className="block font-medium text-ink-900">{u.title}</span>
-                {u.category && <span className="block text-[12px] text-ink-500">{u.category}</span>}
+                {u.update_id.toLowerCase() !== u.title.toLowerCase() && <code className="block text-[12px] text-ink-500">{u.update_id}</code>}
               </span>
             </SoftwareName>
           ) : (
             <>
               <div className="font-medium text-ink-900">{u.title}</div>
-              {(u.category || u.optional) && (
-                <div className="text-[12px] text-ink-500">{[patchCategoryLabel(u.category), u.optional && "Optional"].filter(Boolean).join(" · ")}</div>
-              )}
+              <div className="text-[12px] text-ink-500">{[u.kb, patchCategoryLabel(u.category), u.optional && OPTIONAL_ONE].filter(Boolean).join(" · ")}</div>
             </>
           )}
         </div>
       ),
     },
-    kind === "os"
-      ? { key: "kb", header: "KB", className: "hidden xl:table-cell", cell: (u) => (u.kb ? <span className="whitespace-nowrap tabular-nums">{u.kb}</span> : dash) }
-      : { key: "new_version", header: "New version", className: "hidden xl:table-cell", cell: (u) => (u.new_version ? <span className="whitespace-nowrap tabular-nums">{u.new_version}</span> : dash) },
-    { key: "severity", header: "Severity", cell: (u) => <LabelBadge value={u.severity} tones={patchSeverityTone} /> },
-    { key: "released_at", header: "Released", className: "hidden min-[1400px]:table-cell", cell: (u) => (u.released_at ? <span className="whitespace-nowrap tabular-nums">{fmtDate(u.released_at)}</span> : dash) },
-    { key: "devices", header: "Devices", className: "text-right", cell: (u) => <span className="font-medium tabular-nums">{u.devices}</span> },
-    { key: "counts", header: "By status", className: "min-w-44", cell: (u) => <StatusCounts u={u} /> },
+    // The same order as a device's Patching tab: severity (Windows) or version (third-party), release date, status.
+    ...(kind === "os" ? [
+      { key: "severity", header: "Severity", help: SEVERITY_HELP, cell: (u: UpdateRow) => <LabelBadge value={u.severity} tones={patchSeverityTone} /> },
+      { key: "released_at", header: "Released", className: "hidden min-[1400px]:table-cell", cell: (u: UpdateRow) => (u.released_at ? <span className="whitespace-nowrap tabular-nums">{fmtDate(u.released_at)}</span> : dash) },
+    ] : [
+      { key: "new_version", header: "New version", cell: (u: UpdateRow) => (u.new_version ? <span className="whitespace-nowrap tabular-nums">{u.new_version}</span> : dash) },
+    ]) satisfies Column<UpdateRow>[],
+    { key: "devices", header: "Devices", className: "text-right", help: "Devices that reported the update, including those where it is installed.", cell: (u) => <span className="font-medium tabular-nums">{u.devices}</span> },
+    { key: "counts", header: "Status", className: "min-w-44", help: PATCH_STATUS_HELP, cell: (u) => <StatusCounts u={u} /> },
     ...(canWrite ? [{
       key: "actions", header: "", className: "text-right",
       // Only the decisions that would change something: no Approve once every device is approved (by hand, a
@@ -275,8 +286,8 @@ function Updates({ kind }: { kind: "os" | "software" }) {
       cell: (u: UpdateRow) => u.devices > u.installed && (
         <div className="flex justify-end gap-1.5">
           {/* Icon-only below 1280px, so the row's actions stay in view beside the sidebar. */}
-          {toApprove(u) > 0 && <Button size="sm" icon={Check} aria-label="Approve" onClick={() => setDecision({ update: u, action: "approve" })}><span className="max-xl:hidden">Approve</span></Button>}
-          {toReject(u) > 0 && <Button size="sm" icon={X} aria-label="Reject" onClick={() => setDecision({ update: u, action: "reject" })}><span className="max-xl:hidden">Reject</span></Button>}
+          {toApprove(u) > 0 && <Button size="sm" icon={Check} aria-label={patchActionLabel.approve} onClick={() => setDecision({ update: u, action: "approve" })}><span className="max-xl:hidden">{patchActionLabel.approve}</span></Button>}
+          {toReject(u) > 0 && <Button size="sm" icon={X} aria-label={patchActionLabel.reject} onClick={() => setDecision({ update: u, action: "reject" })}><span className="max-xl:hidden">{patchActionLabel.reject}</span></Button>}
         </div>
       ),
     } satisfies Column<UpdateRow>] : []),
@@ -289,31 +300,25 @@ function Updates({ kind }: { kind: "os" | "software" }) {
         list={list}
         rowKey={(u) => `${u.kind}:${u.update_id}`}
         onRowClick={(u) => setOpenKey(u.update_id)}
-        searchPlaceholder={kind === "os" ? "Search title or KB…" : "Search software…"}
+        searchPlaceholder={kind === "os" ? "Search title or KB…" : "Search title or package…"}
         toolbar={
           <>
-            <Select className="w-44" aria-label="Status" value={status} onChange={(e) => setParam("status", e.target.value)}>
+            <Select className="w-40" aria-label="Status" value={status} onChange={(e) => setParam("status", e.target.value)}>
               <option value="">Any status</option>
-              <option value="pending">Pending approval</option>
-              <option value="approved">Approved</option>
-              <option value="failed">Failed</option>
-              <option value="installed">Installed</option>
-              <option value="rejected">Rejected</option>
+              {PATCH_STATUSES.map((s) => <option key={s} value={s}>{patchStatusLabel[s]}</option>)}
             </Select>
-            <Select className="w-40" aria-label="Severity" value={severity} onChange={(e) => setParam("severity", e.target.value)}>
-              <option value="">Any severity</option>
-              <option value="critical">Critical</option>
-              <option value="important">Important</option>
-              <option value="moderate">Moderate</option>
-              <option value="low">Low</option>
-              <option value="unspecified">Unspecified</option>
-            </Select>
+            {kind === "os" && (
+              <Select className="w-40" aria-label="Severity" value={severity} onChange={(e) => setParam("severity", e.target.value)}>
+                <option value="">Any severity</option>
+                {PATCH_SEVERITIES.map((s) => <option key={s.key} value={s.key}>{s.label}</option>)}
+              </Select>
+            )}
             {status && <span className="text-[12.5px] text-ink-500">Counts show only devices where the update is {patchStatusLabel[status]?.toLowerCase() ?? status}.</span>}
           </>
         }
         empty={
-          <EmptyState icon={RefreshCcw} title={list.q || status || severity ? "No updates match" : kind === "os" ? "No OS updates found" : "No software updates found"}>
-            {list.q || status || severity ? null : kind === "os" ? "Devices report the Windows updates they need after each scan." : "Devices report newer versions of software that can be updated with Chocolatey."}
+          <EmptyState icon={RefreshCcw} title={list.q || status || severity ? "No updates match" : kind === "os" ? "No Windows updates" : "No third-party updates"}>
+            {list.q || status || severity ? null : kind === "os" ? "Devices report the Windows updates they need after each scan." : "Devices report newer versions of their Chocolatey packages after each scan."}
           </EmptyState>
         }
       />
