@@ -3,6 +3,10 @@ import { Link } from "react-router";
 import { LevelSlider } from "@/components/LevelSlider";
 import { HelpTip } from "@/components/ui";
 import { useScope } from "@/lib/scope";
+import {
+  APPROVAL_CHOICE_HELP, approvalChoiceLabel, DEFERRAL, INSTALL_WINDOW, OPTIONAL_HELP, OPTIONAL_LABEL, PATCH_CATEGORIES, PATCH_SEVERITIES, ruleTabLabel, updateKindLabel,
+  UNSPECIFIED_HELP,
+} from "@/pages/rmm/patchTerms";
 import { Segmented, type SegOption } from "../../shared";
 import { BoolSetting, ChoiceSetting, NumberSetting, PanelHeader, ScheduleSetting, Section, Setting, SettingGroup, TextSetting, useSectionValue, WindowsOnlyNote } from "../frame";
 
@@ -14,38 +18,26 @@ type Approvals = Record<string, string>;
 type Row = { key: string; label: string; help?: ReactNode };
 
 const DECIDE: SegOption<string>[] = [
-  { value: "approve", label: "Approve", tone: "green" },
-  { value: "manual", label: "Manual", tone: "gray" },
-  { value: "reject", label: "Reject", tone: "red" },
+  { value: "approve", label: approvalChoiceLabel.approve!, tone: "green" },
+  { value: "manual", label: approvalChoiceLabel.manual!, tone: "gray" },
+  { value: "reject", label: approvalChoiceLabel.reject!, tone: "red" },
 ];
 // The "follow" choice comes first in every row, as in Security updates and Optional and preview updates.
-const FOLLOW: SegOption<string>[] = [{ value: "severity", label: "Follow severity", tone: "gray" }, ...DECIDE];
-const OPTIONAL: SegOption<string>[] = [{ value: "category", label: "Follow category", tone: "gray" }, DECIDE[1]!, DECIDE[2]!];
-const decisionLabel: Record<string, string> = { approve: "Approve", manual: "Manual", reject: "Reject" };
+const FOLLOW: SegOption<string>[] = [{ value: "severity", label: approvalChoiceLabel.severity!, tone: "gray" }, ...DECIDE];
+const OPTIONAL: SegOption<string>[] = [{ value: "category", label: approvalChoiceLabel.category!, tone: "gray" }, DECIDE[1]!, DECIDE[2]!];
+const decisionLabel: Record<string, string> = { approve: approvalChoiceLabel.approve!, manual: approvalChoiceLabel.manual!, reject: approvalChoiceLabel.reject! };
 
-const SEVERITIES: Row[] = [
-  { key: "critical", label: "Critical" },
-  { key: "important", label: "Important" },
-  { key: "moderate", label: "Moderate" },
-  { key: "low", label: "Low" },
-  { key: "unspecified", label: "Unspecified", help: "Updates Microsoft gave no severity rating, which includes most updates that are not security updates." },
-];
+const SEVERITIES: Row[] = PATCH_SEVERITIES.map((s) => ({ key: s.key, label: s.label, help: s.key === "unspecified" ? UNSPECIFIED_HELP : undefined }));
 
 /** The security update settings, one per severity. */
 const SEC_KEYS = SEVERITIES.map((s) => `security_${s.key}`);
 
 /** Categories with one setting each. `follows`: the setting can be Follow severity, and is when not set. */
-const CATEGORIES: (Row & { follows: boolean })[] = [
-  { key: "critical_updates", label: "Critical updates", help: "Fixes for critical problems that are not security fixes.", follows: true },
-  { key: "rollups", label: "Update rollups", help: "Rollups of earlier fixes, and the monthly Malicious Software Removal Tool.", follows: true },
-  { key: "updates", label: "Updates", help: "Fixes that are neither security nor critical fixes.", follows: true },
-  { key: "service_packs", label: "Service packs", help: "Collections of fixes for an older product, installed as one package.", follows: true },
-  { key: "feature_packs", label: "Feature packs", help: "New features released outside a Windows version upgrade.", follows: false },
-  { key: "upgrades", label: "Upgrades", help: "Windows version upgrades, such as the yearly feature update.", follows: false },
-  { key: "drivers", label: "Drivers", help: "Hardware drivers offered through Windows Update.", follows: false },
-  { key: "definitions", label: "Definition updates", help: "Defender security intelligence and similar definition packages. They are never deferred.", follows: false },
-  { key: "tools", label: "Tools", help: "Utilities Microsoft offers through Windows Update to help with a task.", follows: true },
-];
+const NEVER_FOLLOW = new Set(["feature_packs", "upgrades", "drivers", "definitions"]);
+const CATEGORIES: (Row & { follows: boolean })[] = PATCH_CATEGORIES.filter((c) => c.key !== "security").map((c) => ({
+  key: c.key, label: c.label, help: c.help, follows: !NEVER_FOLLOW.has(c.key),
+}));
+const SECURITY = PATCH_CATEGORIES.find((c) => c.key === "security")!;
 
 const SEVERITY_KEYS = SEVERITIES.map((s) => s.key);
 const CATEGORY_KEYS = [...SEC_KEYS, ...CATEGORIES.map((c) => c.key), "optional"];
@@ -99,8 +91,8 @@ function CategoryApprovals({ value, set, disabled }: { value: Approvals | undefi
       {CATEGORIES.map((c) => row(c, c.follows ? FOLLOW : DECIDE))}
       {row({
         key: "optional",
-        label: "Optional and preview updates",
-        help: "Updates Windows Update offers only on request, such as the preview of next month's cumulative update. Manual leaves them Pending for a technician even where their category approves them; Reject never installs them. Follow category decides them like any other update. An auto approve rule set to approve optional updates too approves them anyway. Agent 0.1.31 and older do not report which updates are optional.",
+        label: OPTIONAL_LABEL,
+        help: `${OPTIONAL_HELP} Manual leaves them Pending for a technician even where their category approves them; Reject never installs them. Follow category decides them like any other update. An Auto approve rule set to approve optional updates too approves them anyway. Agent 0.1.31 and older do not report which updates are optional.`,
       }, OPTIONAL)}
     </div>
   );
@@ -222,12 +214,10 @@ function SecurityApprovals({ value, set, disabled }: { value: Approvals | undefi
     <div className="bg-white px-3 py-2.5">
       <div className="flex flex-col items-start gap-x-4 gap-y-1.5 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
         <span className="inline-flex items-center gap-1 font-medium text-ink-900">
-          Security updates
-          <HelpTip>
-            Fixes for security problems, rated by severity. Unrated ones, which include most monthly cumulative updates, count as Important.
-          </HelpTip>
+          {SECURITY.label}
+          <HelpTip>{SECURITY.help}</HelpTip>
         </span>
-        <Segmented<string> label="Security updates" value={mode} disabled={disabled} options={SEC_MODES} onChange={changeMode} />
+        <Segmented<string> label={SECURITY.label} value={mode} disabled={disabled} options={SEC_MODES} onChange={changeMode} />
       </div>
       {mode === "own" ? (
         <div className="mt-2">
@@ -284,8 +274,8 @@ function Exclusions() {
       description={
         <>
           To keep an update off these devices, add a{" "}
-          <Link to={scope.to("/patching?tab=blocked")} className="font-medium text-brand-700 hover:underline">Blocked rule</Link>{" "}
-          on the Patching page for this policy. Blocked rules win over every setting here.
+          <Link to={scope.to("/patching?tab=blocked")} className="font-medium text-brand-700 hover:underline">{ruleTabLabel.reject} rule</Link>{" "}
+          on the Patching page for this policy. {ruleTabLabel.reject} rules win over every setting here.
         </>
       }
     />
@@ -295,9 +285,9 @@ function Exclusions() {
 export default function PatchingSection() {
   return (
     <>
-      <PanelHeader title="Windows updates" />
+      <PanelHeader title={updateKindLabel.os} />
       <WindowsOnlyNote what="Windows updating" />
-      <Section sectionKey="patching" title="Windows updates">
+      <Section sectionKey="patching" title="Update settings">
         <BoolSetting
           path="enabled"
           label="Manage Windows updates"
@@ -319,18 +309,18 @@ export default function PatchingSection() {
           keys={CATEGORY_KEYS}
           label="Approval by category"
           stack
-          help="Approve installs the update in the next install window. Manual leaves it Pending until a technician approves it. Reject never installs it. Follow severity decides by Approval by severity above. Auto approve and Blocked rules on the Patching page take precedence over both."
+          help={`${APPROVAL_CHOICE_HELP} Follow severity decides by Approval by severity above. ${ruleTabLabel.approve} and ${ruleTabLabel.reject} rules on the Patching page take precedence over both.`}
           describe={() => "different approvals"}
         >
           {(value, set, disabled) => <CategoryApprovals value={value} set={(v) => set(v)} disabled={disabled} />}
         </Setting>
         <SettingGroup title="Schedule" />
         <ScheduleSetting path="scan_schedule" label="Scan for updates" help="When the agent asks Windows Update which updates are missing." types={["daily", "weekly", "interval"]} />
-        <ScheduleSetting path="install_schedule" label="Install window" help="When approved updates are installed. For servers, choose a time outside working hours." types={["daily", "weekly", "monthly", "manual"]} />
+        <ScheduleSetting path="install_schedule" label={INSTALL_WINDOW} help="When approved updates are installed. For servers, choose a time outside working hours." types={["daily", "weekly", "monthly", "manual"]} />
         <NumberSetting
           path="defer_days"
-          label="Deferral"
-          help="Updates this policy approves wait this many days after their release, so problems others run into surface first. Definition updates and updates a technician approves are never deferred; an auto approve rule can set its own deferral."
+          label={DEFERRAL}
+          help="Updates this policy approves wait this many days after their release, so problems others run into surface first. Definition updates and updates a technician approves are never deferred; an Auto approve rule can set its own deferral."
           hint="0 installs in the next install window."
           min={0}
           max={365}

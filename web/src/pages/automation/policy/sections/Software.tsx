@@ -5,6 +5,7 @@ import { ChocoPackageInput } from "@/pages/rmm/ChocoPackageInput";
 import { randomId, Segmented } from "../../shared";
 import { IdListView, ListInheritanceNote, PanelHeader, useIdList, WindowsOnlyNote } from "../frame";
 import { clone } from "../inherit";
+import { PACKAGE_ID as PACKAGE_ID_LABEL } from "@/pages/rmm/patchTerms";
 import { PACKAGE_ID, type ManagedPackage } from "../types";
 
 function PackageDialog({ open, onClose, initial, isNew, asOverride, parentName, others, onSave }: {
@@ -22,7 +23,7 @@ function PackageDialog({ open, onClose, initial, isNew, asOverride, parentName, 
   if (!p) return null;
   const submit = () => {
     const pkg = p.package.trim();
-    if (!pkg) return setError("Enter the Chocolatey package ID.");
+    if (!pkg) return setError(`Enter the ${PACKAGE_ID_LABEL}.`);
     if (!PACKAGE_ID.test(pkg)) return setError("A package ID can contain only letters, digits, dots, dashes, and underscores.");
     if (others.some((o) => o.id !== p.id && o.package.toLowerCase() === pkg.toLowerCase())) return setError(`${pkg} is already in this policy's list.`);
     const out: ManagedPackage = { ...p, package: pkg, name: p.name?.trim() || undefined, version: p.action === "install" ? p.version?.trim() || undefined : undefined };
@@ -46,7 +47,7 @@ function PackageDialog({ open, onClose, initial, isNew, asOverride, parentName, 
     >
       <form className="space-y-4" onSubmit={(e) => { e.preventDefault(); submit(); }}>
         <div className="grid gap-4 sm:grid-cols-2">
-          <Field label="Chocolatey package ID" required hint="Pick a common package or type to search the Chocolatey community repository.">
+          <Field label={PACKAGE_ID_LABEL} required hint="Pick a common package or type to search the Chocolatey community repository.">
             <ChocoPackageInput
               autoFocus
               value={p.package}
