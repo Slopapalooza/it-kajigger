@@ -361,7 +361,7 @@ func (m *module) applyPatchRule(ctx context.Context, matchType, match string) (i
 		if !apply {
 			continue
 		}
-		tag, err := m.a.DB.Exec(ctx, `update device_patches set status = $2, decided_by = 'rule', error = null, updated_at = now() where id = $1 and status = $3`,
+		tag, err := m.a.DB.Exec(ctx, `update device_patches set status = $2, decided_by = 'rule', error = null, failed_tries = 0, updated_at = now() where id = $1 and status = $3`,
 			x.id, verdict, x.status)
 		if err != nil {
 			return changed, err

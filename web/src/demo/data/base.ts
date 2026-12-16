@@ -87,8 +87,10 @@ function makeDevice(clientId: number, code: string, p: Profile, index: number, i
   const diskFree = trait === "lowdisk" ? 0.06 : 0.35 + ((id * 7) % 30) / 100;
   const memUsed = trait === "busy" ? 0.91 : 0.38 + ((id * 11) % 30) / 100;
   const lan = `10.${lanOctet[code]}.${p.role === "server" ? 20 : 40}.${10 + index * 3}`;
+  const detected = detectedType(!!p.virtual, p.role, p.model);
   return {
-    id, client_id: clientId, client_name: clientName(clientId)!, hostname: `${code}-${p.name}`, display_name: null,
+    id, client_id: clientId, client_name: clientName(clientId)!, hostname: `${code}-${p.name}`, display_name: null as string | null,
+    device_type: detected, device_type_detected: detected, type_override: null as DemoDeviceType | null,
     description: p.role === "server" ? { DC01: "Domain controller, DNS, DHCP", FS01: "File and print server", APP01: "Line-of-business application server" }[p.name] ?? null : null,
     role: p.role, os_family: "windows", os_name: p.os, os_version: p.ver, os_build: p.build, arch: "x86_64", domain: `${code.toLowerCase()}.local`,
     manufacturer: p.maker, model: p.model, serial: p.virtual ? `${String(4127 + id * 131).padStart(4, "0")}-${String((id * 389) % 10000).padStart(4, "0")}-6052-8436-1180-7731-${String(10 + id).padStart(2, "0")}` : `${p.maker.slice(0, 2).toUpperCase()}${code}${(4100 + id * 13).toString(36).toUpperCase()}`,
@@ -118,6 +120,15 @@ function makeDevice(clientId: number, code: string, p: Profile, index: number, i
     /** Demo only: what the other fixture modules key their data on. Not part of the server's shape. */
     trait: trait ?? null,
   };
+}
+
+export type DemoDeviceType = "laptop" | "desktop" | "server" | "vm";
+/** What a device looks like, as the server works it out (deviceDetectedTypeSQL in server/internal/rmm/devices.go). The
+ * demo has no agent chassis, so laptops are found by their model name, as for agents before 0.1.37. */
+export function detectedType(isVirtual: boolean, role: string, model: string | null): DemoDeviceType {
+  if (isVirtual) return "vm";
+  if (role === "server") return "server";
+  return /laptop|notebook|book|thinkpad|latitude|surface (pro|go)|yoga|ideapad|xps 1[3-7]/i.test(model ?? "") ? "laptop" : "desktop";
 }
 
 let nextDevice = 1;

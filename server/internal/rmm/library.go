@@ -646,11 +646,15 @@ func (m *module) createToken(w http.ResponseWriter, r *http.Request) error {
 // flag ("Deploy"/"deploy" for a deployment ID, "Token"/"token" for an enrollment token) with its value.
 func (m *module) installCommands(r *http.Request, scriptParam, flag, value string) map[string]any {
 	base := m.a.PublicURL()
+	install := fmt.Sprintf(`& ([scriptblock]::Create((irm '%s/agent/v1/install.ps1'))) -%s '%s'`, base, scriptParam, value)
 	return map[string]any{
-		"install_command": fmt.Sprintf(`& ([scriptblock]::Create((irm '%s/agent/v1/install.ps1'))) -%s '%s'`, base, scriptParam, value),
-		"manual_command":  fmt.Sprintf(`.\itkj-agent.exe install --server %s --%s %s`, base, flag, value),
-		"download_url":    base + "/agent/v1/download/agent?os=windows&arch=x86_64",
-		"agent_published": m.agentPublished(r),
+		// The install command changes nothing where the agent is already installed; the reinstall command replaces it
+		// there and enrolls it again with this server and ID.
+		"install_command":   install,
+		"reinstall_command": install + " -Force",
+		"manual_command":    fmt.Sprintf(`.\itkj-agent.exe install --server %s --%s %s`, base, flag, value),
+		"download_url":      base + "/agent/v1/download/agent?os=windows&arch=x86_64",
+		"agent_published":   m.agentPublished(r),
 		// The agent refuses an http:// server unless the install command says --allow-http (-AllowHttp for
 		// the script); the commands above leave that to the person installing, on purpose.
 		"plain_http": strings.HasPrefix(strings.ToLower(base), "http://"),

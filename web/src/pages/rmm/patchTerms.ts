@@ -23,11 +23,24 @@ export type PatchStatus = (typeof PATCH_STATUSES)[number];
 export const patchStatusLabel: Record<string, string> = { pending: "Pending", approved: "Approved", installed: "Installed", failed: "Failed", rejected: "Rejected" };
 export const patchStatusTone: Record<string, Tone> = { pending: "yellow", approved: "blue", installed: "green", failed: "red", rejected: "gray" };
 
+/** How many installs of an update may fail in a row before the install windows stop trying it (maxFailedTries in
+ * server/internal/rmm/patch_failures.go). */
+export const MAX_FAILED_TRIES = 3;
+
 /** For a Status column's "?" tip. */
 export const PATCH_STATUS_HELP =
   "Pending: not approved yet, waiting for a technician or for its deferral to pass. Approved: installs in the next install window, or when a technician installs it " +
   "where the policy doesn't manage Windows updates. " +
-  "Rejected: never installs. Failed: the last install did not succeed; approve it again to retry.";
+  `Rejected: never installs. Failed: the last install did not succeed. The install windows try it again until it has failed ${MAX_FAILED_TRIES} times ` +
+  "in a row; then it waits until a technician approves it again.";
+
+/** Under a failed update's reason: whether the install windows try it again. Null for any other status. */
+export function failedTriesNote(p: { status: string; failed_tries?: number }): string | null {
+  if (p.status !== "failed" || p.failed_tries === undefined) return null;
+  const left = MAX_FAILED_TRIES - p.failed_tries;
+  if (left <= 0) return `Failed ${MAX_FAILED_TRIES} times in a row, so the install windows stopped trying it. Approve it again to retry.`;
+  return `Tries again in the next install window (${left === 1 ? "last try" : `${left} tries left`}).`;
+}
 
 /** Who decided an update, under its status: a technician's name, "policy", or "rule" (an Auto approve or Blocked rule). */
 export function decidedBy(status: string, by: string | null | undefined): string | null {

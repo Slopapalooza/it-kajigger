@@ -66,13 +66,17 @@ who sign in this way skip IT-Kajigger's own two-factor prompt (the identity prov
 `missing_software`, `patch` (update id still needed), `group_id`, and booleans (`true`/`false`): `online`, `reboot_pending`, `isolated`,
 `maintenance`, `virtual`, `threats`, `alerts`, `patches_pending`, `patches_failed`. `sort`: `hostname, client, os, last_seen_at, health, last_user, role, created_at, cpu, mem, disk, patches` (prefix `-` for descending). `cpu`, `mem`, and `disk` sort by the last heartbeat's CPU, memory, and fullest monitored volume; `patches` by pending plus failed updates. Devices without a value sort last either way.
 
-Device row: `id, client_id, client_name, hostname, display_name, description, role, os_family, os_name, os_version, os_build, arch, domain,
-manufacturer, model, serial, is_virtual, cpu_model, cpu_cores, ram_bytes, last_user, public_ip, local_ips[], agent_version, last_boot_at,
+Device row: `id, client_id, client_name, hostname, display_name, description, role, device_type, device_type_detected, type_override,
+os_family, os_name, os_version, os_build, arch, domain, manufacturer, model, serial, is_virtual, cpu_model, cpu_cores, ram_bytes, last_user, public_ip, local_ips[], agent_version, last_boot_at,
 last_seen_at, online, approval, folder_id (its folder; the client root when it sits there), reboot_pending, health, maintenance_until, maintenance_reason,
 in_maintenance, isolation_desired, isolation_actual, isolation_reason, metrics, patch_summary, netbox_object_type, netbox_object_id, tags[],
 created_at, open_alerts, active_threats, av_realtime, av_product, unmonitored_volumes[]` (`unmonitored_volumes`: the names of the
 volumes taken out of disk space monitoring on this device, or null; see "Volumes not monitored").
 
+- `device_type` (`laptop`, `desktop`, `server`, or `vm`) is what the device is, for its icon: `type_override` when a technician
+  chose one, else `device_type_detected`. Detected, in order: `vm` when `is_virtual`, `server` for the server role, `laptop` when
+  the agent reports a laptop chassis (agent 0.1.37 and later) or, when it reports none or cannot tell, when the model's name is a laptop line
+  (Latitude, EliteBook, ThinkPad, MacBook, and the like), else `desktop`. The type never changes which policies apply; the role does.
 - `metrics`: `{cpu_percent, mem_total, mem_used, uptime_seconds, volumes: [{name,label,fs,total,free}], net_rx_bps, net_tx_bps, logged_in_users[], last_user, reboot_pending}`
 - `patch_summary`: `{last_scan_at, last_install_at, pending, approved, failed, rejected}`
 
@@ -86,7 +90,7 @@ volume_exclusions: [{volume, label, reason, excluded_at, excluded_by_name}]` (th
 
 | Method | Path | Body / notes |
 |---|---|---|
-| PATCH | `/rmm/devices/{id}` | any of `display_name, description, notes, role, folder_id (a folder of the device's client), client_id, tags[], netbox_object_type, netbox_object_id`. Changing `client_id` without `folder_id` puts the device where a new device of its class would land in the new client |
+| PATCH | `/rmm/devices/{id}` | any of `display_name, description, notes, role, type_override (laptop, desktop, server, vm, or null to follow the detected type), folder_id (a folder of the device's client), client_id, tags[], netbox_object_type, netbox_object_id`. Changing `client_id` without `folder_id` puts the device where a new device of its class would land in the new client |
 | DELETE | `/rmm/devices/{id}?uninstall=1` | removes the record; `uninstall=1` also tells a connected agent to uninstall |
 | POST | `/rmm/devices/{id}/approve`, `/reject` | pending devices |
 | POST | `/rmm/devices/{id}/isolate` | `{reason}` engage lockdown (network isolation). `POST .../release` lifts it. `isolation_actual` follows once the agent applies it |
@@ -261,7 +265,7 @@ command passes to the agent (docs/agent-protocol.md section 1).
 | POST | `/rmm/device-folders` | `{parent_id* (a client root or folder), name*, replace_inherited?, auto_classes?, policy_ids?, position?}` -> `{id}`. Names are unique among siblings; at most 8 levels below a client root |
 | PATCH | `/rmm/device-folders/{id}` | any of `name, parent_id (within the same client), position (among siblings), replace_inherited, auto_classes, policy_ids (the whole ordered list, at most 20)`. The global level has only `policy_ids` (technicians limited to some clients cannot change it); a client root has `policy_ids` and `replace_inherited` |
 | DELETE | `/rmm/device-folders/{id}` | Its devices (and enrollment tokens) move to the parent folder. 409 while it has subfolders; roots cannot be deleted. Its deployment ID stops working; agents keep their client's |
-| GET | `/rmm/device-folders/{id}/install` | `devices.manage`. For a client root or folder (404 for the global level): `{folder_id, kind (client|folder), name, deploy_id, client_id, client_name, device_approval, install_command, manual_command, download_url, agent_published, plain_http}`. The Add device dialog |
+| GET | `/rmm/device-folders/{id}/install` | `devices.manage`. For a client root or folder (404 for the global level): `{folder_id, kind (client|folder), name, deploy_id, client_id, client_name, device_approval, install_command, reinstall_command, manual_command, download_url, agent_published, plain_http}`. `install_command` changes nothing on a computer where the agent is already installed; `reinstall_command` (the same with `-Force`) replaces it there and enrolls it again with this server and ID. `manual_command` always installs. The Add device dialog |
 | POST | `/rmm/device-folders/{id}/devices` | `{device_ids[]}` (1-1000, all of the folder's client) -> `{moved}`. `devices.manage` |
 | GET / PUT | `/rmm/folder-template` | The default structure every new client gets (administrators): `{folders: [{id?, name, replace_inherited, auto_classes[], policy_ids[], policies?, children: [...]}]}`; PUT replaces it (at most 100 folders) |
 | POST | `/rmm/folder-template/apply` | `{client_ids? (empty: every active client), place_devices?}` -> `{clients, folders_created, devices_placed}`. Adds the template folders a client does not have yet (matched by name under the same parent; existing folders are left alone). `place_devices` also moves devices sitting in a client's root to where a new device of their class would land |
@@ -586,7 +590,7 @@ status, data, ticket_id, ticket_number, triggered_at, acknowledged_at, acknowled
 `GET /rmm/patches` filters `client_id, kind (os|software), status (comma list of pending,approved,rejected,installed,failed), severity (comma list), q`.
 
 - Without `device_id`: one row per update: `kind, update_id, kb, title, severity (critical|important|moderate|low|unspecified), category, optional, new_version, released_at, devices, pending, approved, rejected, installed, failed`, and for third-party updates `icon_hash` (the icon of the installed program whose name starts with the update's title, on the devices listed) when a device reported one.
-- With `device_id` (or `update_id` to list the devices needing one update): `id, device_id, device_name, device_online, client_id, client_name, update_id, kind, kb, title, severity, category, optional, current_version, new_version, size_bytes, released_at, status, decided_by, reboot_required, error, detected_at, installed_at`.
+- With `device_id` (or `update_id` to list the devices needing one update): `id, device_id, device_name, device_online, client_id, client_name, update_id, kind, kb, title, severity, category, optional, current_version, new_version, size_bytes, released_at, status, decided_by, reboot_required, error, failed_tries, detected_at, installed_at`.
 
 `category` is what the agent reported (`security`, `critical`, `definition`, `rollup`, `service_pack`, `feature_pack`, `upgrade`,
 `driver`, `tool`, `update`, `other`, or `software`). `optional` is true for an update Windows Update offers only on request, such as a
@@ -597,10 +601,16 @@ preview of the next cumulative update; agent 0.1.31 and older do not report it, 
 `rule` also saves an approval rule for that exact update (Auto approve for `approve`, Blocked for `reject`; not allowed with `reset`) and applies it
 at once; `rule_updated` counts the other device patches it changed. `decided_by` is `policy`, `rule`, or the technician's name.
 
-Third-party updates install in one Chocolatey run per device (`software_upgrade`). When the run fails, the packages Chocolatey lists
-under Failures are marked `failed` with its reason (`Exit code 1603: ...`); when it lists none (a timeout, or output cut short), every
-package of the run still `approved` is. The inventory the agent sends after the run marks the packages that did update as installed.
-Failed updates alert through the policy's `patch_failed` condition, not one alert per run.
+Third-party updates install in one Chocolatey run per device (`software_upgrade`). When the run fails, only the packages Chocolatey
+says failed are marked `failed` with its reason (`Exit code 1603: ...`, or plain words for a download the community repository
+turned away and for packages that are out of step), from its Failures list or from what it printed for each package as it went.
+The others updated, or were never reached and go in the next run. When it names none of the run's packages (a timeout, or output
+cut short), every package of the run is marked `failed`. The inventory the agent sends after the run marks the packages that did
+update as installed. Failed updates alert through the policy's `patch_failed` condition, not one alert per run.
+
+A failed update, Windows or third-party, tries again: the scheduled install runs include it until it has failed 3 times in a row
+(`failed_tries`), and then it waits for a technician to approve it again or reject it. Install now and Install approved updates
+install only what is approved. A decision, an install, or a newer version of a third-party update sets `failed_tries` back to 0.
 A policy decides each Windows update by its category, in `patching.approvals`:
 
 - Security updates by severity: `security_critical`, `security_important`, `security_moderate`, `security_low`, and
@@ -830,7 +840,7 @@ revokes them, from the client's settings.
 | Method | Path | Notes |
 |---|---|---|
 | GET | `/rmm/enrollment-tokens?client_id=` | `id, name, token_prefix, client_id, client_name, device_role (auto|workstation|server), folder_id, folder_name, expires_at, max_uses, uses, revoked_at, active, created_at, created_by_name` |
-| POST | `/rmm/enrollment-tokens` | `{name, client_id*, device_role?, folder_id? (a folder of that client; new devices enroll into it), netbox_site_id?, expires_in_days?, max_uses?}` -> `{id, token, install_command, manual_command, download_url, agent_published, plain_http}`. The token and commands are shown once. `plain_http` is true when the server's address is `http://`: the agent then refuses to install unless `-AllowHttp` (script) or `--allow-http` (manual) is added, which the commands leave to the person installing |
+| POST | `/rmm/enrollment-tokens` | `{name, client_id*, device_role?, folder_id? (a folder of that client; new devices enroll into it), netbox_site_id?, expires_in_days?, max_uses?}` -> `{id, token, install_command, reinstall_command, manual_command, download_url, agent_published, plain_http}`. The token and commands are shown once. `plain_http` is true when the server's address is `http://`: the agent then refuses to install unless `-AllowHttp` (script) or `--allow-http` (manual) is added, which the commands leave to the person installing |
 | DELETE | `/rmm/enrollment-tokens/{id}` | revoke |
 | GET | `/rmm/agent-releases` | `id, version, os, arch, component (agent|tray|remote|viewer|jit_broker|jit_ui|jit_credprov|jit_elevprov), sha256, size, active, created_at, signature` (see Code signing) |
 | POST | `/rmm/agent-releases` | admin, multipart: `file`, `version` (e.g. 0.1.0), `component`, `os`, `arch`. For the agent component, `rollout` = `pilot` or `all` also starts a rollout (with `pilot_group_id`, `pilot_percent`, `max_failures`, `auto_promote_hours` as for `POST /rmm/agent-rollouts`; `1` is accepted for `all`). -> `{id, sha256, size, signature, signing_note?, rollout?}`. A Windows build is signed when it is published (see Code signing). Publish the tray build of a version before its agent build, so agents can take both together. The JIT admin module's programs (`jit_broker`, `jit_ui`, `jit_credprov`; Windows only; `jit_credprov` must be a DLL and the others programs, built for `arch`, with a `ProductVersion` equal to `version`) are offered to devices whose policy turns on `jit.enabled` once all three of one version are published (docs/agent-protocol.md section 14.1). Agent 0.1.26 adds a fourth program, `jit_elevprov` (the elevation provider, a DLL checked like `jit_credprov`): from the module version that first ships it, a build is complete only with all four, and it is offered only to agents at 0.1.26 or later (docs/agent-protocol.md section 14.5). |

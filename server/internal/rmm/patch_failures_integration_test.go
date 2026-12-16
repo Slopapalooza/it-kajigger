@@ -108,8 +108,8 @@ func TestPatchFailures(t *testing.T) {
 	if n != 0 {
 		t.Errorf("the run raised %d alert(s) of its own", n)
 	}
-	// No list (cut short): every package of the run still waiting is marked failed with the run's exit code.
-	run("Upgrading 7zip...", 1, "7zip", "zoom")
+	// No list (cut short): every package of the run is marked failed with the run's exit code.
+	run("Upgrading 7zip...", 1, "7zip")
 	if got := status(); got["7zip"] != "failed: The update run failed (exit code 1)" {
 		t.Errorf("after a run without a list: %v", got)
 	}
@@ -170,4 +170,142 @@ func TestPatchFailures(t *testing.T) {
 	if n != 0 {
 		t.Errorf("%d old upgrade alert(s) still open", n)
 	}
+}
+
+// TestPatchRetries: a run that stopped part way marks only the packages choco named; a failed update goes into the
+// scheduled install runs again until it has failed maxFailedTries times in a row, while Install now leaves it out; a
+// newer version and Approve again start the count over; a Windows update counts its tries the same way.
+func TestPatchRetries(t *testing.T) {
+	ctx, m, stamp := reviewDB(t)
+	a := m.a
+	var clientID, deviceID int64
+	mustDo(t, a.DB.QueryRow(ctx, `insert into clients(name) values('Patch retries '||$1) returning id`, stamp).Scan(&clientID))
+	mustDo(t, a.DB.QueryRow(ctx, `insert into devices(client_id, machine_id, agent_key_hash, hostname, role, os_family, approval)
+		values($1, 'pretry-'||$2, 'x', 'PRETRY-'||$2, 'workstation', 'windows', 'approved') returning id`, clientID, stamp).Scan(&deviceID))
+	t.Cleanup(func() {
+		bg := context.Background()
+		_, _ = a.DB.Exec(bg, `delete from alerts where device_id = $1`, deviceID)
+		_, _ = a.DB.Exec(bg, `delete from jobs where device_id = $1`, deviceID)
+		_, _ = a.DB.Exec(bg, `delete from devices where id = $1`, deviceID)
+		_, _ = a.DB.Exec(bg, `delete from clients where id = $1`, clientID)
+	})
+	for _, p := range [][3]string{{"software", "chocolatey", "2.8.0"}, {"software", "firefox", "162.0.1"}, {"software", "googlechrome", "160.0"}, {"os", "kb-retry", ""}} {
+		mustExec(t, ctx, a.DB, `insert into device_patches(device_id, kind, update_id, title, severity, status, new_version, decided_by)
+			values($1, $2, $3, $3, 'unspecified', 'approved', nullif($4, ''), 'rule')`, deviceID, p[0], p[1], p[2])
+	}
+	state := func() map[string]string {
+		t.Helper()
+		rows, err := a.DB.Query(ctx, `select update_id, status || ' ' || failed_tries from device_patches where device_id = $1`, deviceID)
+		mustDo(t, err)
+		defer rows.Close()
+		out := map[string]string{}
+		for rows.Next() {
+			var id, s string
+			mustDo(t, rows.Scan(&id, &s))
+			out[id] = s
+		}
+		return out
+	}
+	expect := func(when string, want map[string]string) {
+		t.Helper()
+		got := state()
+		for id, w := range want {
+			if got[id] != w {
+				t.Errorf("%s: %s is %q, want %q", when, id, got[id], w)
+			}
+		}
+	}
+	run := func(output string, packages ...string) {
+		t.Helper()
+		payload, _ := json.Marshal(map[string]any{"packages": packages, "all": false})
+		var jobID int64
+		mustDo(t, a.DB.QueryRow(ctx, `insert into jobs(device_id, kind, name, payload, source, status, output, exit_code, finished_at)
+			values($1, 'software_upgrade', 'Update applications', $2::text::jsonb, 'policy', 'failed', $3, 1, now()) returning id`,
+			deviceID, string(payload), output).Scan(&jobID))
+		m.afterJob(ctx, deviceID, jobID, "software_upgrade", "Update applications", "policy", "failed", nil, nil, payload)
+	}
+	// queued installs what installApproved queues for source, then clears the jobs so the next call is not refused.
+	queued := func(source string, osPatches, software bool) string {
+		t.Helper()
+		_, err := m.installApproved(ctx, deviceID, nil, source, 0, osPatches, software, []int64{})
+		mustDo(t, err)
+		var list string
+		mustDo(t, a.DB.QueryRow(ctx, `select coalesce(string_agg(e.x, ',' order by j.id, e.n), '') from jobs j,
+				jsonb_array_elements_text(coalesce(j.payload->'packages', j.payload->'update_ids')) with ordinality as e(x, n)
+			where j.device_id = $1 and j.status = 'queued'`, deviceID).Scan(&list))
+		mustExec(t, ctx, a.DB, `delete from jobs where device_id = $1 and status = 'queued'`, deviceID)
+		return list
+	}
+
+	// The run stopped after chocolatey's download was turned away: Firefox and Chrome were never tried.
+	run(strings.Join([]string{
+		"You have chocolatey v2.4.1 installed. Version 2.8.0 is available based on your source(s).",
+		"[NuGet] Response status code does not indicate success: 429 (Too Many Requests).",
+		"chocolatey not upgraded. An error occurred during installation:",
+		" Error downloading 'chocolatey.2.8.0'.",
+		"Chocolatey upgraded 0/0 packages. ",
+		"Value cannot be null or an empty string.",
+	}, "\r\n"), "chocolatey", "firefox", "googlechrome")
+	expect("after a stopped run", map[string]string{"chocolatey": "failed 1", "firefox": "approved 0", "googlechrome": "approved 0"})
+	var reason string
+	mustDo(t, a.DB.QueryRow(ctx, `select error from device_patches where device_id = $1 and update_id = 'chocolatey'`, deviceID).Scan(&reason))
+	if reason != chocoTooManyReason {
+		t.Errorf("chocolatey's reason: %q", reason)
+	}
+
+	// The install window tries it again with the approved ones; Install now installs only what is approved.
+	if got := queued("policy", false, true); got != "chocolatey,firefox,googlechrome" {
+		t.Errorf("the install window queued %q", got)
+	}
+	if got := queued("manual", false, true); got != "firefox,googlechrome" {
+		t.Errorf("Install now queued %q", got)
+	}
+	// Two more failures in a row: the install windows stop trying it.
+	run("Upgrading chocolatey...", "chocolatey")
+	run("Upgrading chocolatey...", "chocolatey")
+	expect("after three failures", map[string]string{"chocolatey": "failed 3"})
+	if got := queued("policy", false, true); got != "firefox,googlechrome" {
+		t.Errorf("the install window after three failures queued %q", got)
+	}
+
+	// A scan that still offers the same version keeps the count; a newer version starts it over.
+	scan := func(chocoVersion string) {
+		t.Helper()
+		missing := []map[string]any{
+			{"update_id": "chocolatey", "kind": "software", "title": "chocolatey", "new_version": chocoVersion},
+			{"update_id": "firefox", "kind": "software", "title": "firefox", "new_version": "162.0.1"},
+			{"update_id": "googlechrome", "kind": "software", "title": "googlechrome", "new_version": "160.0"},
+			{"update_id": "kb-retry", "kind": "os", "title": "kb-retry"},
+		}
+		b, _ := json.Marshal(map[string]any{"scanned_at": time.Now().UTC().Format(time.RFC3339), "missing": missing, "recently_installed": []any{}})
+		mustDo(t, m.ingestPatches(ctx, deviceID, b))
+	}
+	scan("2.8.0")
+	expect("after a scan with the same version", map[string]string{"chocolatey": "failed 3"})
+	scan("2.8.1")
+	expect("after a scan with a newer version", map[string]string{"chocolatey": "failed 0"})
+	if got := queued("policy", false, true); got != "chocolatey,firefox,googlechrome" {
+		t.Errorf("the install window after a newer version queued %q", got)
+	}
+
+	// Approve again: approved, with every try back.
+	run("Upgrading chocolatey...", "chocolatey")
+	var id int64
+	mustDo(t, a.DB.QueryRow(ctx, `select id from device_patches where device_id = $1 and update_id = 'chocolatey'`, deviceID).Scan(&id))
+	mustDo(t, m.decidePatches(httptest.NewRecorder(), adminRequest("POST", "/", `{"action":"approve","ids":[`+strconv.FormatInt(id, 10)+`]}`)))
+	expect("after Approve again", map[string]string{"chocolatey": "approved 0"})
+
+	// A Windows update counts its tries the same way, and installing it clears them.
+	result := func(r string) json.RawMessage {
+		b, _ := json.Marshal(map[string]any{"updates": []map[string]any{{"update_id": "kb-retry", "result": r, "hresult": "0x80070643"}}})
+		return b
+	}
+	m.applyPatchResults(ctx, deviceID, "success", nil, result("failed"))
+	if got := queued("policy", true, false); got != "kb-retry" {
+		t.Errorf("the Windows install window queued %q", got)
+	}
+	m.applyPatchResults(ctx, deviceID, "success", nil, result("failed"))
+	expect("after two Windows failures", map[string]string{"kb-retry": "failed 2"})
+	m.applyPatchResults(ctx, deviceID, "success", nil, result("installed"))
+	expect("after the Windows update installed", map[string]string{"kb-retry": "installed 0"})
 }

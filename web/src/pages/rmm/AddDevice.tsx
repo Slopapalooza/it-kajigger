@@ -6,7 +6,7 @@ import { AlertTriangle, Building2, Check, Folder as FolderIcon, type LucideIcon 
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { Link, useSearchParams } from "react-router";
 import { SearchInput } from "@/components/table";
-import { Button, cx, ErrorNote, Field, Loading, Modal, useDebounced } from "@/components/ui";
+import { Button, Checkbox, cx, ErrorNote, Field, Loading, Modal, useDebounced } from "@/components/ui";
 import { api, type List } from "@/lib/api";
 import { useMode, useScope, type Client } from "@/lib/scope";
 import { CopyField } from "@/pages/automation/shared";
@@ -15,6 +15,8 @@ import { FolderIndex, useFolders, type Folder } from "./folders";
 type Install = {
   folder_id: number; kind: "client" | "folder"; name: string; deploy_id: string; client_id: number; client_name: string;
   device_approval: "automatic" | "manual"; install_command: string; manual_command: string; download_url: string;
+  /** The install command with -Force: it reinstalls where the agent is already installed. Servers before 0.1.16 leave it out. */
+  reinstall_command?: string;
   agent_published: boolean; plain_http: boolean;
 };
 
@@ -126,10 +128,12 @@ export function AddDeviceDialog() {
   const [client, setClient] = useState<{ id: number; name: string } | null>(null);
   const [folder, setFolder] = useState("");
   const [pickingFolder, setPickingFolder] = useState(false);
+  const [force, setForce] = useState(false);
   const pickClient = (c: { id: number; name: string } | null) => { setClient(c); setFolder(""); setPickingFolder(false); };
   useEffect(() => {
     if (!open) return;
     pickClient(scope.clientId ? { id: scope.clientId, name: scope.client?.name ?? "" } : null);
+    setForce(false);
   }, [open, scope.clientId]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const list = useFolders(client?.id ?? null, open && !!client);
@@ -180,10 +184,16 @@ export function AddDeviceDialog() {
                 agent receives. The agent refuses to install unless you add <code className="font-mono">-AllowHttp</code> to the command (<code className="font-mono">--allow-http</code> for the manual one). Use this for test setups only.
               </Warning>
             )}
-            <CopyField label="Install command" value={res.install_command}
-              hint="On the computer, open PowerShell as administrator, paste this line, and press Enter." />
+            <div className="space-y-2">
+              <CopyField label="Install command" value={force ? res.reinstall_command ?? `${res.install_command} -Force` : res.install_command}
+                hint={force
+                  ? "On the computer, open PowerShell as administrator, paste this line, and press Enter. It installs the agent, or replaces the one already there and enrolls it again here."
+                  : "On the computer, open PowerShell as administrator, paste this line, and press Enter. Where the agent is already installed, it changes nothing, so the same line can run on every computer."} />
+              <Checkbox checked={force} onChange={setForce} label="Reinstall where the agent is already installed"
+                help={`Adds -Force to the command. Use it to repair an agent, or to move a computer to this server${res.kind === "folder" ? "" : ` or to ${clientName}`}. A computer already in ${clientName} keeps its device record, folder, and settings; one from another client or server is added here as a new device, and its old record stays where it was.`} />
+            </div>
             <CopyField label="Manual command" value={res.manual_command}
-              hint={<>If you copied <code className="font-mono">itkj-agent.exe</code> to the computer yourself, run this from its folder in an elevated prompt. <a className="text-brand-700 underline" href={res.download_url}>Download the agent</a>.</>} />
+              hint={<>If you copied <code className="font-mono">itkj-agent.exe</code> to the computer yourself, run this from its folder in an elevated prompt. It installs the agent even where it is already installed. <a className="text-brand-700 underline" href={res.download_url}>Download the agent</a>.</>} />
             <CopyField label="Deployment ID" value={res.deploy_id}
               hint={`It never changes, so the same command works for every computer of ${res.kind === "folder" ? `this folder` : clientName}. Anyone who has it can add computers here.`} />
             {res.device_approval === "manual" ? (

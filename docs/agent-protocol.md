@@ -139,12 +139,15 @@ heartbeat to the next. The agent leaves out volumes Windows reports as removable
 
 `data` per section:
 
-- `system`: `{ hostname, domain, os_name, os_version, os_build, arch, manufacturer, model, serial, is_virtual,
+- `system`: `{ hostname, domain, os_name, os_version, os_build, arch, manufacturer, model, serial, is_virtual, chassis,
   cpu_model, cpu_cores, ram_bytes, timezone (IANA name such as "America/New_York" when it can be determined, otherwise the OS name),
   utc_offset_minutes (current offset from UTC, for example -300), last_boot_at, local_ips[], mac_addresses[],
   bios: {vendor, version, date}, disks: [{model, size, media_type, serial, health}],
   nics: [{name, description, mac, ips[], gateway, dns[], dhcp, speed_bps}], gpus: [{name, driver_version}],
-  bitlocker: [{volume, protection_status}], tpm: {present, version}, secure_boot }`
+  bitlocker: [{volume, protection_status}], tpm: {present, version}, secure_boot }`.
+  `chassis` (from agent 0.1.37) is `"laptop"`, `"desktop"`, or `""` when the firmware does not say (rack servers, most
+  virtual machines), read from `Win32_ComputerSystem.PCSystemType` and `Win32_SystemEnclosure.ChassisTypes`. The server
+  shows it as the device's type, after a virtual machine and the server role; older agents leave it out.
 - `software`: `{ items: [{name, version, publisher, install_date ("YYYY-MM-DD" or null), source ("registry"|"choco"|"appx"), package_id, size_bytes, icon}] }`.
   `icon` is the lowercase hex SHA-256 of the program's icon as a PNG, or null (section 2.4).
   This is the full list; the server replaces what it had.
@@ -944,7 +947,7 @@ touches the firewall. Scripts still run, as the user who started the agent.
 | `GET /agent/v1/whoami` | device key | `{ "device_id": 42 }`: the device the key belongs to. Agents call it at a new server address before they move there (section 2.5). `401` as for the WebSocket. |
 | `POST /agent/v1/tickets` | device key | Help request from the tray. `multipart/form-data` with fields `subject`, `description`, `user_name`, `user_email` (optional), `phone` (optional) and an optional file part `screenshot` (PNG or JPEG, at most 10 MiB). Response: `{ "ticket_id": 7, "number": 1007 }`. The server keeps at most 300 bytes of `subject`, 20,000 of `description`, 200 of `user_name` and of `user_email`, and 60 of `phone`; text outside ASCII takes more than one byte a character, so it can end up shorter than the agent's limits (section 7). |
 | `GET /agent/v1/download/{component}?os=&arch=&version=` | none | A build file: `agent`, `tray`, `remote` (the ITKJ Remote installer for devices), `viewer` (ITKJ Remote Viewer for technicians), or one of the JIT admin module's programs `jit_broker`, `jit_ui`, `jit_credprov` (the last is a DLL, served as `itkj_jit_credprov.dll`), with `X-Kajigger-Version` and `X-Kajigger-SHA256` headers. Without `version`, the newest published build, skipping an agent build whose rollout has halted (what the install script uses); with it, exactly that version (what updates use) or `404`. `404` too when no build is published. |
-| `GET /agent/v1/install.ps1` | none | Bootstrap script: downloads the agent and runs `itkj-agent.exe install --server <url> --deploy <deployment ID>`. Takes `-Deploy` (or `-Token` for an enrollment token) and `-AllowHttp`. |
+| `GET /agent/v1/install.ps1` | none | Bootstrap script: downloads the agent and runs `itkj-agent.exe install --server <url> --deploy <deployment ID>`. Takes `-Deploy` (or `-Token` for an enrollment token), `-AllowHttp`, and `-Force`. Where the agent's service (`ITKJEndpointAgent`, or `KajiggerAgent` from before the rename) already exists, the script says so and returns without downloading or changing anything; `-Force` installs anyway, which replaces the agent and enrolls it again. |
 
 ## 7. Tray helper and help requests
 

@@ -1,7 +1,7 @@
 // Device dashboard: header with state and actions, then one tab per area. The active tab lives in the URL (?tab=).
 import { useQuery } from "@tanstack/react-query";
 import {
-  ChevronDown, ChevronLeft, Download, Lock, LockOpen, Monitor, Play, Power, RefreshCcw, RotateCw, ScanSearch, Server, ShieldAlert, ShieldCheck, Ticket,
+  ChevronDown, ChevronLeft, Download, Lock, LockOpen, Monitor, Play, Power, RefreshCcw, RotateCw, ScanSearch, ShieldAlert, ShieldCheck, Ticket,
   Trash2, UserCheck, UserX, Wrench,
 } from "lucide-react";
 import { useMemo, useState } from "react";
@@ -27,7 +27,7 @@ import { LockdownDialog, MaintenanceDialog } from "./dialogs";
 import { GhostButton } from "./ghost/OpenGhost";
 import { devicesListBack } from "./lists";
 import { RemoteControlButton, RemoteControlDialog } from "./RemoteControlDialog";
-import { Ago, Banner, ClientLink, DeviceBadges, TabBar } from "./parts";
+import { Ago, Banner, ClientLink, DeviceBadges, deviceTypeIcon, deviceTypeOf, TabBar } from "./parts";
 import { deviceName, type DeviceDetail } from "./types";
 
 const HEALTH_HELP = (
@@ -237,7 +237,7 @@ export default function DevicePage() {
         <ChevronLeft className="size-3.5" />Devices
       </Link>
       <PageHeader
-        icon={device.role === "server" ? Server : Monitor}
+        icon={deviceTypeIcon(deviceTypeOf(device))}
         title={
           <span className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
             <span className="truncate">{name}</span>

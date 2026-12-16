@@ -17,11 +17,17 @@ export type Metrics = {
   net_rx_bps?: number; net_tx_bps?: number; logged_in_users?: string[] | null; last_user?: string | null; reboot_pending?: boolean;
 };
 
+export type DeviceType = "laptop" | "desktop" | "server" | "vm";
+
 export type PatchSummary = { last_scan_at?: string | null; last_install_at?: string | null; pending?: number; approved?: number; failed?: number; rejected?: number };
 
 export type Device = {
   id: number; client_id: number; client_name: string; hostname: string; display_name: string | null; description: string | null;
-  role: "workstation" | "server"; os_family: string | null; os_name: string | null; os_version: string | null; os_build: string | null; arch: string | null;
+  role: "workstation" | "server";
+  /** What the device is, for its icon: a technician's choice (type_override), else device_type_detected. Servers before
+   * 0.1.16 leave these out. */
+  device_type?: DeviceType; device_type_detected?: DeviceType; type_override?: DeviceType | null;
+  os_family: string | null; os_name: string | null; os_version: string | null; os_build: string | null; arch: string | null;
   domain: string | null; manufacturer: string | null; model: string | null; serial: string | null; is_virtual: boolean; cpu_model: string | null;
   cpu_cores: number | null; ram_bytes: number | null; last_user: string | null; public_ip: string | null; local_ips: string[] | null;
   agent_version: string | null; last_boot_at: string | null; last_seen_at: string | null; online: boolean; approval: "approved" | "pending" | "rejected";
@@ -93,6 +99,8 @@ export type DevicePatch = {
   optional?: boolean;
   new_version: string | null; size_bytes: number | null; released_at: string | null; status: string; decided_by: string | null;
   reboot_required: boolean; error: string | null; detected_at: string | null; installed_at: string | null;
+  /** How many installs failed in a row (failedTriesNote). Servers before 0.1.16 leave it out. */
+  failed_tries?: number;
 };
 
 export type UpdateRow = {

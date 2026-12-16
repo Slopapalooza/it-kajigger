@@ -175,6 +175,7 @@ func (m *module) ingestSystem(ctx context.Context, deviceID int64, data json.Raw
 		Model        string   `json:"model"`
 		Serial       string   `json:"serial"`
 		IsVirtual    *bool    `json:"is_virtual"`
+		Chassis      *string  `json:"chassis"` // laptop | desktop | "" (agents before 0.1.37 leave it out)
 		CPUModel     string   `json:"cpu_model"`
 		CPUCores     *int     `json:"cpu_cores"`
 		RAMBytes     *int64   `json:"ram_bytes"`
@@ -193,6 +194,17 @@ func (m *module) ingestSystem(ctx context.Context, deviceID int64, data json.Raw
 		s.MACs = []string{}
 	}
 	s.LastBootAt = validTimestamp(s.LastBootAt)
+	// The chassis the agent reported: laptop, desktop, or other (a rack server, a virtual machine, or a type it could not
+	// tell). Left alone when the agent does not report it. Without laptop or desktop, the type falls back to the model's
+	// name (deviceDetectedTypeSQL).
+	var chassis *string
+	if s.Chassis != nil {
+		c := "other"
+		if *s.Chassis == "laptop" || *s.Chassis == "desktop" {
+			c = *s.Chassis
+		}
+		chassis = &c
+	}
 	// is_virtual shapes which admin access rules work offline on the device, so a change marks its policy for rebuilding
 	// in the same transaction (review W1T3d4-N4).
 	virtualChanged := false
@@ -212,11 +224,11 @@ func (m *module) ingestSystem(ctx context.Context, deviceID int64, data json.Raw
 			is_virtual = coalesce($11, is_virtual), cpu_model = coalesce($12, cpu_model), cpu_cores = coalesce($13, cpu_cores),
 			ram_bytes = coalesce($14, ram_bytes), timezone = coalesce($15, timezone),
 			last_boot_at = coalesce($16::text::timestamptz, last_boot_at), local_ips = $17, mac_addresses = $18,
-			inventory = inventory || jsonb_build_object('system', $19::text::jsonb), updated_at = now()
+			inventory = inventory || jsonb_build_object('system', $19::text::jsonb), chassis = coalesce($20, chassis), updated_at = now()
 		where id = $1`,
 			deviceID, nz(s.Hostname), nz(s.Domain), nz(s.OSName), nz(s.OSVersion), nz(s.OSBuild), nz(s.Arch), nz(s.Manufacturer),
 			nz(s.Model), nz(s.Serial), s.IsVirtual, nz(s.CPUModel), s.CPUCores, s.RAMBytes, nz(s.Timezone), s.LastBootAt,
-			s.LocalIPs, s.MACs, string(data))
+			s.LocalIPs, s.MACs, string(data), chassis)
 		if err != nil || s.IsVirtual == nil || *s.IsVirtual == was {
 			return err
 		}

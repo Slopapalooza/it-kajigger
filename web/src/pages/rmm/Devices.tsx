@@ -18,10 +18,12 @@ import { useCan, useInvalidate, useMode, useScope } from "@/lib/scope";
 import { bulkAction } from "./actions";
 import { useBulkUpdateAgent } from "./agentUpdates";
 import { BulkResultDialog, LockdownDialog, MaintenanceDialog, type BulkOutcome } from "./dialogs";
-import { DEVICE_DRAG, FolderDrawer, FolderIndex, FolderTree, MoveIcon, MoveToFolderDialog, NewFolderDialog, useDropDevices, useFolders, type Folder } from "./folders";
+import {
+  FolderDrawer, FolderIndex, FolderTree, MoveIcon, MoveToFolderDialog, NewFolderDialog, startDeviceDrag, useDropDevices, useFolders, useMoveFolder, type Folder,
+} from "./folders";
 import { BOOLEAN_FILTERS, DEVICE_FILTER_KEYS, filterLabel, groupFilters, type DeviceGroup } from "./deviceFilters";
 import { useRememberDevicesList, useUrlList } from "./lists";
-import { Ago, Banner, ClientLink, dash, DeviceBadges, FilterChip, MiniMeter, Pop } from "./parts";
+import { Ago, Banner, ClientLink, dash, DeviceBadges, DeviceTypeIcon, FilterChip, MiniMeter, Pop } from "./parts";
 import { RemoteControlDialog } from "./RemoteControlDialog";
 import { deviceName, memPercent, worstDisk, type BulkResult, type Device, type Policy } from "./types";
 
@@ -109,7 +111,8 @@ export default function Devices() {
   const [selected, setSelected] = useState<Set<string | number>>(new Set());
   const [dialog, setDialog] = useState<null | "run" | "lockdown" | "maintenance" | "move" | "save-group">(null);
   const canEditFolders = useCan("automation.edit");
-  const folderList = useFolders(scope.clientId);
+  // Polled with the device list, so the counts follow devices that enroll, are approved, or are removed.
+  const folderList = useFolders(scope.clientId, true, 15_000);
   const { single } = useMode();
   const folders = useMemo(() => new FolderIndex(folderList.data?.items ?? [], single), [folderList.data, single]);
   const [openFolder, setOpenFolder] = useState<number | null>(null);
@@ -178,6 +181,7 @@ export default function Devices() {
   };
 
   const dropDevices = useDropDevices((title, r) => report(title, r));
+  const moveFolder = useMoveFolder(folders);
   const updateAgent = useBulkUpdateAgent(targets, (r) => report("Update agent", r));
   const viewingPending = f.approval === "pending";
   const manageItems: MenuItem[] = canManage ? [
@@ -237,7 +241,10 @@ export default function Devices() {
         <div className="flex min-w-0 items-center gap-2.5">
           <OnlineDot online={d.online} />
           <div className="min-w-0">
-            <Link to={scope.forClient(d.client_id, `/devices/${d.id}`)} className="block max-w-56 truncate font-medium text-ink-900 hover:text-brand-700">{deviceName(d)}</Link>
+            <div className="flex max-w-56 items-center gap-1.5">
+              <DeviceTypeIcon device={d} />
+              <Link to={scope.forClient(d.client_id, `/devices/${d.id}`)} className="min-w-0 truncate font-medium text-ink-900 hover:text-brand-700">{deviceName(d)}</Link>
+            </div>
             <div className="max-w-56 truncate text-[12px] text-ink-500">{d.os_name ?? "Unknown OS"}</div>
             {/* Below 1600px the Client column is hidden so the list fits beside the folders; the client shows here. */}
             {!scope.clientId && <div className="max-w-56 truncate text-[12px] text-ink-500 min-[1600px]:hidden">{d.client_name}</div>}
@@ -404,7 +411,9 @@ export default function Devices() {
             Folders
             <HelpTip side="right">
               Each device sits in one folder{single ? "" : " of its client"}. A folder's policies apply to the devices in it and in its subfolders, and the deeper
-              level wins. Groups are different: saved searches that apply nothing.{canManage ? " Drag devices onto a folder to move them." : ""}
+              level wins. Groups are different: saved searches that apply nothing.
+              {canManage ? " Drag a device onto a folder to move it, or select several and drag them together." : ""}
+              {canEditFolders ? " Drag a folder onto another to move it there." : ""}
             </HelpTip>
           </h2>
           {canEditFolders && (scope.clientId || selectedFolder) && (
@@ -416,7 +425,7 @@ export default function Devices() {
             folders={folders} clientId={scope.clientId} selected={folderFilter}
             onSelect={(id) => list.setFilter("folder_id", id === null ? null : String(id))}
             onOpen={(fo) => setOpenFolder(fo.id)} onNewFolder={canEditFolders ? setNewIn : undefined}
-            onDropDevices={dropDevices}
+            onDropDevices={dropDevices} onMoveFolder={moveFolder}
           />
         )}
       </aside>
@@ -432,11 +441,7 @@ export default function Devices() {
       <DataTable
         columns={columns}
         list={list}
-        onRowDragStart={dropDevices ? (d, e) => {
-          const ids = selected.has(d.id) ? [...selected].map(Number) : [d.id];
-          e.dataTransfer.setData(DEVICE_DRAG, JSON.stringify({ ids, clients: ids.map((id) => clientsOf.current.get(id) ?? 0) }));
-          e.dataTransfer.effectAllowed = "move";
-        } : undefined}
+        onRowDragStart={dropDevices ? (d, e) => startDeviceDrag(e, selected.has(d.id) ? [...selected].map(Number) : [d.id], clientsOf.current) : undefined}
         rowHref={(d) => scope.forClient(d.client_id, `/devices/${d.id}`)}
         searchPlaceholder="Search devices…"
         toolbar={toolbar}

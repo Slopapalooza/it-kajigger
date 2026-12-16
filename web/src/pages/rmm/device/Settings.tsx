@@ -16,8 +16,14 @@ import { DeviceSettingsDialog } from "./AgentUpdate";
 import { useDevice } from "./context";
 import { devicePolicyKey, policySection, sectionPolicy, sourcesOf, useDevicePolicy } from "./policy";
 import { FolderIndex, FolderSelect, useFolders } from "../folders";
+import { DEVICE_TYPES, deviceTypeLabel } from "../parts";
 
-type Form = { display_name: string; description: string; role: string; tags: string[]; notes: string };
+/** type_override: "" follows what the agent detects. */
+type Form = { display_name: string; description: string; role: string; type_override: string; tags: string[]; notes: string };
+
+const TYPE_HELP =
+  "The icon shown for this device. Automatic follows what the agent detects: a virtual machine, a server by its role, " +
+  "else a laptop or desktop by the computer's chassis. Choose a type when that is wrong. The role, not the type, decides which policies apply.";
 
 const netboxTypeLabel: Record<string, string> = { "dcim.device": "Device", "virtualization.virtualmachine": "Virtual machine" };
 // The policy's Third-party updates approval options, as the policy section names them.
@@ -281,8 +287,9 @@ export default function SettingsTab() {
   const canManage = useCan("devices.manage");
   const { toast } = useFeedback();
   const initial = useMemo<Form>(() => ({
-    display_name: device.display_name ?? "", description: device.description ?? "", role: device.role, tags: device.tags ?? [], notes: device.notes ?? "",
-  }), [device.display_name, device.description, device.role, device.tags, device.notes]);
+    display_name: device.display_name ?? "", description: device.description ?? "", role: device.role, type_override: device.type_override ?? "",
+    tags: device.tags ?? [], notes: device.notes ?? "",
+  }), [device.display_name, device.description, device.role, device.type_override, device.tags, device.notes]);
   const [form, setForm] = useState<Form>(initial);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>(null);
@@ -300,7 +307,7 @@ export default function SettingsTab() {
     try {
       await api.patch(`/rmm/devices/${device.id}`, {
         display_name: form.display_name.trim() || null, description: form.description.trim() || null, role: form.role, tags: form.tags,
-        notes: form.notes.trim() || null,
+        notes: form.notes.trim() || null, type_override: form.type_override || null,
       });
       toast("Device settings saved");
       setTouched(false);
@@ -318,13 +325,19 @@ export default function SettingsTab() {
         <Card title="General">
           <form onSubmit={save} className="space-y-3.5">
             <div className="grid gap-x-4 gap-y-3.5 sm:grid-cols-2">
-              <Field label="Display name">
+              <Field label="Display name" className="sm:col-span-2">
                 <Input value={form.display_name} disabled={!canManage} onChange={(e) => set("display_name", e.target.value)} placeholder={device.hostname} />
               </Field>
               <Field label="Role" help="Policies are written for workstations or for servers, so the role decides which ones apply. A server that goes offline counts as unhealthy.">
                 <Select value={form.role} disabled={!canManage} onChange={(e) => set("role", e.target.value)}>
                   <option value="workstation">Workstation</option>
                   <option value="server">Server</option>
+                </Select>
+              </Field>
+              <Field label="Type" help={TYPE_HELP}>
+                <Select value={form.type_override} disabled={!canManage} onChange={(e) => set("type_override", e.target.value)}>
+                  <option value="">Automatic{device.device_type_detected ? ` (${deviceTypeLabel(device.device_type_detected)})` : ""}</option>
+                  {DEVICE_TYPES.map((t) => <option key={t.value} value={t.value}>{t.label}</option>)}
                 </Select>
               </Field>
               <Field label="Description" className="sm:col-span-2">

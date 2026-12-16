@@ -6,7 +6,7 @@
 // trait in base.ts or the per-device rules below (search for the hostname). Random-looking values come from `hash()`,
 // so they are the same on every visit.
 
-import { AGENT_PREVIOUS, AGENT_VERSION, clients, devices, users, type DemoDevice } from "./base";
+import { AGENT_PREVIOUS, AGENT_VERSION, clients, detectedType, devices, users, type DemoDevice, type DemoDeviceType } from "./base";
 import { DemoError, day, daysAgo, find, get, hoursAgo, iso, list, minutesAgo, newId, notSaved, on, unavailable, type Ctx } from "../server";
 
 // ---------------------------------------------------------------- helpers
@@ -525,10 +525,13 @@ export type PatchRow = {
   id: number; device_id: number; update_id: string; kind: "os" | "software"; kb: string | null; title: string; severity: string; category: string | null;
   current_version: string | null; new_version: string | null; size_bytes: number | null; released_at: string | null; status: string; decided_by: string | null;
   reboot_required: boolean; error: string | null; detected_at: string | null; installed_at: string | null; optional?: boolean;
+  /** Installs that failed in a row; a failed update tries again until 3. */
+  failed_tries?: number;
 };
 export const patches: PatchRow[] = [];
 let patchId = 1000;
-const addPatch = (d: DemoDevice, p: Omit<PatchRow, "id" | "device_id">) => patches.push({ id: ++patchId, device_id: d.id, ...p });
+const addPatch = (d: DemoDevice, p: Omit<PatchRow, "id" | "device_id">) =>
+  patches.push({ id: ++patchId, device_id: d.id, ...p, failed_tries: p.status === "failed" ? (p.failed_tries ?? 1) : 0 });
 
 const ymCur = day(-3).slice(0, 7);
 const ymPrev = day(-33).slice(0, 7);
@@ -568,7 +571,10 @@ for (const d of devices) {
 
   // This month's cumulative update.
   const cu = `${ymCur} Cumulative Update for ${os} for x64-based Systems (${KB.cur[fam]})`;
-  if (osPatchFailures[d.id]) osRow(cu, KB.cur[fam], "critical", "Security Updates", 880, daysAgo(3), "failed", { decided_by: "rule", error: osPatchFailures[d.id]! });
+  // The damaged component store fails every night until someone repairs it: the install windows stopped trying.
+  if (osPatchFailures[d.id]) {
+    osRow(cu, KB.cur[fam], "critical", "Security Updates", 880, daysAgo(3), "failed", { decided_by: "rule", error: osPatchFailures[d.id]!, failed_tries: d === HVD_WS101 ? 3 : 1 });
+  }
   else if (t === "reboot") osRow(cu, KB.cur[fam], "critical", "Security Updates", 880, daysAgo(3), "installed", { decided_by: "rule", installed_at: hoursAgo(21 + d.id) });
   else if (isServer(d) || !d.online || d.id % 2) osRow(cu, KB.cur[fam], "critical", "Security Updates", 880, daysAgo(3), "approved", { decided_by: "rule" });
   else osRow(cu, KB.cur[fam], "critical", "Security Updates", 880, daysAgo(3), "installed", { decided_by: "rule", installed_at: hoursAgo(26 + d.id) });
@@ -1386,6 +1392,35 @@ export function register() {
   // Devices
   get("/rmm/devices", deviceList);
   get("/rmm/devices/:id", (c) => detail(find(devices, c.params.id!, "device")));
+  // The device Settings tab's General card, kept until the page reloads. Anything else (folder, client, overrides) is not saved.
+  on("PATCH", "/rmm/devices/:id", (c) => {
+    const d = find(devices, c.params.id!, "device");
+    const b = (c.body ?? {}) as Record<string, unknown>;
+    if (Object.keys(b).some((k) => !["display_name", "description", "role", "tags", "notes", "type_override"].includes(k))) throw notSaved();
+    const text = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : null);
+    if ("role" in b) {
+      if (b.role !== "workstation" && b.role !== "server") throw new DemoError(400, "role must be workstation or server", "bad_request");
+      d.role = b.role;
+    }
+    if ("type_override" in b) {
+      const t = b.type_override === "" ? null : b.type_override;
+      if (t !== null && !["laptop", "desktop", "server", "vm"].includes(String(t))) {
+        throw new DemoError(400, "type_override must be laptop, desktop, server, vm, or null", "bad_request");
+      }
+      d.type_override = t as DemoDeviceType | null;
+    }
+    if ("display_name" in b) d.display_name = text(b.display_name);
+    if ("description" in b) d.description = text(b.description);
+    if ("tags" in b && Array.isArray(b.tags)) d.tags = b.tags.map(String);
+    if ("notes" in b) {
+      const n = text(b.notes);
+      if (n) deviceNotes[d.id] = n;
+      else delete deviceNotes[d.id];
+    }
+    d.device_type_detected = detectedType(d.is_virtual, d.role, d.model);
+    d.device_type = d.type_override ?? d.device_type_detected;
+    return detail(d);
+  });
   get("/rmm/devices/:id/metrics", (c) => metricSeries(find(devices, c.params.id!, "device"), Math.min(168, Math.max(1, Number(c.query.get("hours") || 24)))));
   get("/rmm/devices/:id/software", (c) => {
     const rows = softwareByDevice.get(find(devices, c.params.id!, "device").id)!;
@@ -1553,7 +1588,8 @@ export function register() {
       if (p.status === "installed") continue;
       p.status = action === "approve" ? "approved" : action === "reject" ? "rejected" : "pending";
       p.decided_by = action === "reset" ? null : ALEX.name;
-      if (action === "approve") p.error = null;
+      p.error = null;
+      p.failed_tries = 0;
       updated++;
     }
     new Set(targets.map((p) => p.device_id)).forEach((id) => syncDevice(devById(id)!));

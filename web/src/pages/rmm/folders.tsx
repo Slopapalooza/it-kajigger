@@ -5,7 +5,7 @@ import {
   ArrowDown, ArrowUp, ChevronDown, ChevronRight, Folder as FolderIcon, FolderInput, FolderPlus, FolderTree as FolderTreeIcon, Globe2, Building2, Layers,
   MoreHorizontal, Plus, Settings2, Trash2, X,
 } from "lucide-react";
-import { useEffect, useMemo, useState, type DragEvent, type FormEvent, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type DragEvent, type FormEvent, type ReactNode } from "react";
 import { Link, useNavigate } from "react-router";
 import { Badge, Button, Checkbox, cx, Drawer, ErrorNote, Field, HelpTip, IconButton, Input, Menu, Modal, Select, Switch, useFeedback, type MenuItem } from "@/components/ui";
 import { api, errorMessage, type List } from "@/lib/api";
@@ -23,12 +23,13 @@ export type Folder = {
 
 export const foldersKey = ["rmm-folders"];
 
-/** The global level and the folders of every client (or one client). */
-export function useFolders(clientId?: number | null, enabled = true) {
+/** The global level and the folders of every client (or one client). `refetchInterval` keeps the device counts
+ * current where the tree stays on screen, as new devices enroll and others are approved or removed. */
+export function useFolders(clientId?: number | null, enabled = true, refetchInterval?: number) {
   return useQuery({
     queryKey: [...foldersKey, clientId ?? "all"],
     queryFn: () => api.get<List<Folder>>("/rmm/device-folders", clientId ? { client_id: clientId } : {}),
-    enabled, staleTime: 15_000,
+    enabled, staleTime: 15_000, refetchInterval,
   });
 }
 
@@ -107,6 +108,23 @@ const levelIcon = (f: Folder) => (f.kind === "global" ? Globe2 : f.kind === "cli
 /** Drag data of devices dragged from the device list. */
 export const DEVICE_DRAG = "application/x-kajigger-devices";
 export type DeviceDrag = { ids: number[]; clients: number[] };
+/** Drag data of a folder dragged within the tree (its id). */
+const FOLDER_DRAG = "application/x-kajigger-folder";
+
+/** Starts dragging devices: the selected ones when the row dragged is selected, else that one. With more than one,
+ * the drag shows "N devices" instead of the one row, so it is clear they all move. */
+export function startDeviceDrag(e: DragEvent, ids: number[], clientsOf: Map<number, number>) {
+  e.dataTransfer.setData(DEVICE_DRAG, JSON.stringify({ ids, clients: ids.map((id) => clientsOf.get(id) ?? 0) } satisfies DeviceDrag));
+  e.dataTransfer.effectAllowed = "move";
+  if (ids.length > 1) {
+    const ghost = document.createElement("div");
+    ghost.textContent = plural(ids.length, "device");
+    ghost.className = "fixed -top-96 left-0 rounded-md bg-brand-600 px-2.5 py-1 text-[13px] font-medium text-white shadow-card";
+    document.body.appendChild(ghost);
+    e.dataTransfer.setDragImage(ghost, 12, 12);
+    setTimeout(() => ghost.remove(), 0);
+  }
+}
 
 // ---------------------------------------------------------------- tree
 
@@ -149,13 +167,17 @@ function saveCollapsed(ids: Set<number>) {
   }
 }
 
-export function FolderTree({ folders, selected, onSelect, onDropDevices, onOpen, onNewFolder, clientId }: {
+export function FolderTree({ folders, selected, onSelect, onDropDevices, onMoveFolder, onOpen, onNewFolder, clientId }: {
   folders: FolderIndex; selected: number | null; onSelect: (id: number | null) => void;
   onDropDevices?: (folder: Folder, drag: DeviceDrag) => void; onOpen: (folder: Folder) => void; onNewFolder?: (parent: Folder) => void;
+  /** Moves a folder into another one when it is dropped there; without it folders cannot be dragged. */
+  onMoveFolder?: (folder: Folder, into: Folder) => void;
   /** One client's tree only. */ clientId?: number | null;
 }) {
   const [collapsed, setCollapsed] = useState<Set<number>>(loadCollapsed);
   const [over, setOver] = useState<number | null>(null);
+  const [dragging, setDragging] = useState<Folder | null>(null);
+  const opening = useRef<{ id: number; timer: number } | null>(null);
   const reorder = useReorderFolder(folders);
   const isAdmin = useIsAdmin();
   const navigate = useNavigate();
@@ -180,22 +202,82 @@ export function FolderTree({ folders, selected, onSelect, onDropDevices, onOpen,
     return next;
   });
 
+  // Something dragged over a collapsed folder opens it after a moment, so a subfolder can take the drop.
+  const stopOpening = () => {
+    if (opening.current) window.clearTimeout(opening.current.timer);
+    opening.current = null;
+  };
+  useEffect(() => stopOpening, []);
+  const openSoon = (f: Folder) => {
+    if (!collapsed.has(f.id) || folders.children(f.id).length === 0 || opening.current?.id === f.id) return;
+    stopOpening();
+    opening.current = {
+      id: f.id,
+      timer: window.setTimeout(() => {
+        opening.current = null;
+        setCollapsed((c) => {
+          const next = new Set(c);
+          next.delete(f.id);
+          saveCollapsed(next);
+          return next;
+        });
+      }, 700),
+    };
+  };
+
+  // A folder moves within its client, and not into itself, a subfolder of its own, or where it already is. Devices go
+  // into any folder or client root; the global level holds none.
+  const accepts = (f: Folder, types: readonly string[]) => {
+    if (f.kind === "global") return false;
+    if (types.includes(FOLDER_DRAG)) {
+      return !!onMoveFolder && !!dragging && f.client_id === dragging.client_id && f.id !== dragging.parent_id && !folders.subtree(dragging.id).has(f.id);
+    }
+    return !!onDropDevices && types.includes(DEVICE_DRAG);
+  };
   const drop = (f: Folder) => ({
     onDragOver: (e: DragEvent) => {
-      if (!onDropDevices || f.kind === "global" || !e.dataTransfer.types.includes(DEVICE_DRAG)) return;
+      const types = [...e.dataTransfer.types];
+      if (!types.includes(DEVICE_DRAG) && !types.includes(FOLDER_DRAG)) return;
+      openSoon(f);
+      if (!accepts(f, types)) return;
       e.preventDefault();
       e.dataTransfer.dropEffect = "move";
       setOver(f.id);
     },
-    onDragLeave: () => setOver((o) => (o === f.id ? null : o)),
+    onDragLeave: (e: DragEvent) => {
+      if (e.currentTarget.contains(e.relatedTarget as Node | null)) return; // onto a part of the same row
+      setOver((o) => (o === f.id ? null : o));
+      if (opening.current?.id === f.id) stopOpening();
+    },
     onDrop: (e: DragEvent) => {
       setOver(null);
+      stopOpening();
+      if (e.dataTransfer.types.includes(FOLDER_DRAG)) {
+        e.preventDefault();
+        const moving = dragging;
+        setDragging(null);
+        if (moving && onMoveFolder && accepts(f, [FOLDER_DRAG])) onMoveFolder(moving, f);
+        return;
+      }
       const raw = e.dataTransfer.getData(DEVICE_DRAG);
       if (!raw || !onDropDevices) return;
       e.preventDefault();
       onDropDevices(f, JSON.parse(raw) as DeviceDrag);
     },
   });
+  const drag = (f: Folder) => (onMoveFolder && f.kind === "folder" ? {
+    draggable: true,
+    onDragStart: (e: DragEvent) => {
+      e.dataTransfer.setData(FOLDER_DRAG, String(f.id));
+      e.dataTransfer.effectAllowed = "move";
+      setDragging(f);
+    },
+    onDragEnd: () => {
+      setDragging(null);
+      setOver(null);
+      stopOpening();
+    },
+  } : {});
 
   const node = (f: Folder, depth: number): ReactNode => {
     const kids = folders.children(f.id);
@@ -220,10 +302,12 @@ export function FolderTree({ folders, selected, onSelect, onDropDevices, onOpen,
       <li key={f.id}>
         <div
           {...drop(f)}
+          {...drag(f)}
           className={cx(
             "group flex items-center gap-1 rounded-md pr-1 text-[13px]",
             active ? "bg-brand-50 text-brand-800" : "text-ink-700 hover:bg-ink-50",
             over === f.id && "ring-2 ring-brand-400 ring-inset",
+            dragging?.id === f.id && "opacity-50",
           )}
           style={{ paddingLeft: 4 + depth * 14 }}
         >
@@ -576,6 +660,31 @@ export function MoveToFolderDialog({ open, onClose, targets, clientsOf, onDone }
       </div>
     </Modal>
   );
+}
+
+/** Moves a dragged folder into another one once the technician confirms: its devices then get the policies of the
+ * new place. Undefined without automation.edit, so the tree does not offer dragging folders. */
+export function useMoveFolder(folders: FolderIndex) {
+  const invalidate = useInvalidate();
+  const { toast, confirm } = useFeedback();
+  const canEdit = useCan("automation.edit");
+  if (!canEdit) return undefined;
+  return async (f: Folder, into: Folder) => {
+    const where = folders.path(into.id);
+    const n = folders.total(f.id);
+    const subs = folders.subtree(f.id).size - 1;
+    const what = [n ? plural(n, "device") : "", subs ? plural(subs, "subfolder") : ""].filter(Boolean).join(" and ");
+    const message = !what ? "The folder is empty."
+      : `It takes its ${what} along.${n ? ` ${n === 1 ? "The device then gets" : "The devices then get"} the policies of ${where} and the levels above it.` : ""}`;
+    if (!(await confirm({ title: `Move ${f.name} into ${where}?`, message, confirmLabel: "Move folder" }))) return;
+    try {
+      await api.patch(`/rmm/device-folders/${f.id}`, { parent_id: into.id });
+      toast(`${f.name} moved into ${where}`);
+      invalidate("rmm-", "list");
+    } catch (err) {
+      toast(errorMessage(err), "error");
+    }
+  };
 }
 
 /** Moves dragged devices into a folder through the bulk action. */

@@ -15,8 +15,8 @@ import { decidePatches, deviceAction } from "./actions";
 import { putParam, useAll, usePatchParams } from "./lists";
 import { Ago, dash, DeviceLink, LabelBadge, TabBar } from "./parts";
 import {
-  decidedBy, OPTIONAL_ONE, PATCH_SEVERITIES, PATCH_STATUS_HELP, PATCH_STATUSES, patchActionLabel, patchCategoryLabel, patchSeverityTone, patchStatusLabel, patchStatusTone,
-  ruleTabLabel, SEVERITY_HELP, updateKindLabel,
+  decidedBy, failedTriesNote, OPTIONAL_ONE, PATCH_SEVERITIES, PATCH_STATUS_HELP, PATCH_STATUSES, patchActionLabel, patchCategoryLabel, patchSeverityTone, patchStatusLabel,
+  patchStatusTone, ruleTabLabel, SEVERITY_HELP, updateKindLabel,
 } from "./patchTerms";
 import { PatchRules, ScopePicker, scopeReady, type RuleScope } from "./PatchRules";
 import type { DevicePatch, UpdateRow } from "./types";
@@ -235,6 +235,7 @@ function UpdateDrawer({ update, onClose }: { update: UpdateRow | null; onClose: 
                     {p.status === "installed" ? (p.installed_at && <div className="mt-0.5 text-[12px] text-ink-500"><Ago ts={p.installed_at} /></div>)
                       : decidedBy(p.status, p.decided_by) && <div className="mt-0.5 text-[12px] text-ink-500">{decidedBy(p.status, p.decided_by)}</div>}
                     {p.status === "failed" && <div className="mt-1 max-w-xs rounded bg-red-50 px-2 py-1 text-[12.5px] text-red-800">{p.error || "The installer did not report a reason."}</div>}
+                    {failedTriesNote(p) && <div className="mt-1 max-w-xs text-[12px] text-ink-500">{failedTriesNote(p)}</div>}
                   </td>
                   {(canWrite || canRun) && (
                     <td className="px-3 py-2.5">

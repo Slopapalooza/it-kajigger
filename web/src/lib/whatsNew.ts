@@ -18,6 +18,33 @@ export type WhatsNewRelease = { version: string; items: WhatsNewItem[] };
 
 export const WHATS_NEW: WhatsNewRelease[] = [
   {
+    version: "0.1.16",
+    items: [
+      {
+        title: "Failed updates try again",
+        body: "A failed update no longer waits for Approve again: the next install window tries it again, up to 3 failures in a row. Only the apps Chocolatey says failed are marked failed, not every app in the run, and updates that failed before this release get their tries too.",
+        to: "/patching",
+        link: "Open Patching",
+      },
+      {
+        title: "Drag folders into folders",
+        body: "On the Devices page, drag a folder onto another folder to move it there, after a confirmation. Dragging selected devices onto a folder now shows how many are moving, and folder counts update on their own as devices enroll.",
+        to: "/devices",
+        link: "Open Devices",
+      },
+      {
+        title: "Install command skips computers that have the agent",
+        body: "The install command from Add a device now leaves a computer that already has the agent alone, so you can run it on every computer, from a logon script for example. To reinstall, tick Reinstall where the agent is already installed: the command then replaces the agent and enrolls it again with this server and deployment ID.",
+      },
+      {
+        title: "Device type icons",
+        body: "Each device shows whether it is a laptop, desktop, server, or virtual machine. Agent 0.1.37 tells laptops from desktops by the computer's chassis. Where the type is wrong, choose the right one under Type on the device's Settings tab.",
+        to: "/devices",
+        link: "Open Devices",
+      },
+    ],
+  },
+  {
     version: "0.1.15",
     items: [
       {

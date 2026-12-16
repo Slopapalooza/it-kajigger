@@ -1,15 +1,42 @@
 // Small display pieces shared by the RMM pages.
 import { TabStrip, type StripTab } from "@/components/tabstrip";
 import * as Popover from "@radix-ui/react-popover";
-import { CheckCircle2, Lock, LockOpen, RotateCw, ShieldAlert, UserCheck, Wrench, X, XCircle, type LucideIcon } from "lucide-react";
+import {
+  Box, CheckCircle2, Laptop, Lock, LockOpen, Monitor, RotateCw, Server, ShieldAlert, UserCheck, Wrench, X, XCircle, type LucideIcon,
+} from "lucide-react";
 import type { ReactNode } from "react";
 import { Link } from "react-router";
 import { OnlineDot } from "@/components/bits";
 import { Badge, cx, Meter, Tooltip, type Tone } from "@/components/ui";
 import { fmtDateTime, timeAgo } from "@/lib/format";
-import type { Device } from "./types";
+import type { Device, DeviceType } from "./types";
 
 export const dash = <span className="text-ink-300">—</span>;
+
+/** What each device type is called, in the order a picker lists them. */
+export const DEVICE_TYPES: { value: DeviceType; label: string; icon: LucideIcon }[] = [
+  { value: "laptop", label: "Laptop", icon: Laptop },
+  { value: "desktop", label: "Desktop", icon: Monitor },
+  { value: "server", label: "Server", icon: Server },
+  { value: "vm", label: "Virtual machine", icon: Box },
+];
+export const deviceTypeLabel = (t: DeviceType) => DEVICE_TYPES.find((x) => x.value === t)?.label ?? "Desktop";
+
+/** The type a device shows; older servers send none, so the role decides. */
+export function deviceTypeOf(d: Pick<Device, "device_type" | "role" | "is_virtual">): DeviceType {
+  return d.device_type ?? (d.is_virtual ? "vm" : d.role === "server" ? "server" : "desktop");
+}
+
+export function deviceTypeIcon(t: DeviceType): LucideIcon {
+  return DEVICE_TYPES.find((x) => x.value === t)?.icon ?? Monitor;
+}
+
+/** A small icon for what the device is (laptop, desktop, server, or virtual machine), named on hover. */
+export function DeviceTypeIcon({ device, className }: { device: Pick<Device, "device_type" | "role" | "is_virtual">; className?: string }) {
+  const t = deviceTypeOf(device);
+  const Icon = deviceTypeIcon(t);
+  return <Icon role="img" aria-label={deviceTypeLabel(t)} className={cx("size-3.5 shrink-0 text-ink-400", className)}><title>{deviceTypeLabel(t)}</title></Icon>;
+}
 
 /** "start_pending" or "device.enrolled" as a sentence-case label: "Start pending", "Device enrolled". */
 export function sentence(v: unknown): string {

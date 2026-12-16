@@ -24,8 +24,25 @@ import (
 	"kajigger/internal/netbox"
 )
 
+// laptopModels finds laptops by their model name, for devices whose agent reports no chassis (agents before 0.1.37) or
+// could not tell: MacBook, EliteBook, ProBook, ZBook, ThinkBook, Surface Laptop, and the like. Lenovo reports a machine
+// type instead of a name, so its laptops wait for the agent's chassis (or a technician's choice).
+const laptopModels = `(laptop|notebook|book|thinkpad|latitude|surface (pro|go)|yoga|ideapad|xps 1[3-7])`
+
+// deviceDetectedTypeSQL is what the device d looks like, for its icon: a virtual machine, a server (by its role), a
+// laptop (by the chassis its agent reports, else by its model's name), or a desktop.
+const deviceDetectedTypeSQL = `(case when d.is_virtual then 'vm' when d.role = 'server' then 'server' when d.chassis = 'laptop' then 'laptop'
+	when coalesce(d.chassis, 'other') = 'other' and coalesce(d.model, '') ~* '` + laptopModels + `' then 'laptop' else 'desktop' end)`
+
+// deviceTypeSQL is the type a device shows: a technician's choice (type_override), else the detected one.
+const deviceTypeSQL = `coalesce(d.type_override, ` + deviceDetectedTypeSQL + `)`
+
+// deviceTypes are the types a technician can choose for a device.
+var deviceTypes = map[string]bool{"laptop": true, "desktop": true, "server": true, "vm": true}
+
 // Columns returned in device lists (the heavy inventory/av documents are left out).
 const deviceListCols = `d.id, d.client_id, d.hostname, d.display_name, d.description, d.role, d.os_family, d.os_name, d.os_version, d.os_build, d.arch,
+	d.type_override, ` + deviceTypeSQL + ` as device_type, ` + deviceDetectedTypeSQL + ` as device_type_detected,
 	d.domain, d.manufacturer, d.model, d.serial, d.is_virtual, d.cpu_model, d.cpu_cores, d.ram_bytes, d.last_user, d.public_ip, d.local_ips,
 	d.agent_version, d.last_boot_at, d.last_seen_at, d.online, d.approval, ` + deviceFolderSQL + ` as folder_id, d.reboot_pending, d.health,
 	d.maintenance_until, d.maintenance_reason, d.isolation_desired, d.isolation_actual, d.isolation_reason, d.metrics, d.patch_summary,
@@ -261,7 +278,7 @@ func (m *module) updateDevice(w http.ResponseWriter, r *http.Request) error {
 	allowed := map[string]col{"display_name": {"display_name", ""}, "description": {"description", ""}, "notes": {"notes", ""},
 		"role": {"role", ""}, "folder_id": {"folder_id", "::bigint"}, "client_id": {"client_id", "::bigint"}, "tags": {"tags", "::text[]"},
 		"netbox_object_type": {"netbox_object_type", ""}, "netbox_object_id": {"netbox_object_id", "::bigint"},
-		"policy_overrides": {"policy_overrides", "::text::jsonb"}}
+		"policy_overrides": {"policy_overrides", "::text::jsonb"}, "type_override": {"type_override", ""}}
 	var sets []string
 	var args []any
 	for k, raw := range in {
@@ -283,6 +300,14 @@ func (m *module) updateDevice(w http.ResponseWriter, r *http.Request) error {
 		case "role":
 			if v != "workstation" && v != "server" {
 				return httpx.BadRequest("role must be workstation or server")
+			}
+		case "type_override":
+			// Only the icon: the role decides which policies apply. Null (or "") goes back to the detected type.
+			if v == "" {
+				v = nil
+			}
+			if s, _ := v.(string); v != nil && !deviceTypes[s] {
+				return httpx.BadRequest("type_override must be laptop, desktop, server, vm, or null")
 			}
 		case "client_id":
 			if v == nil {

@@ -86,7 +86,7 @@ const chocoOwnCopyAgent = "0.1.36"
 func softwareFailureReason(pkg, status, jobErr, output, agentVersion string) string {
 	switch {
 	case chocoTooMany.MatchString(output):
-		return "Chocolatey's community repository turned the download away: too many downloads from this network in a short time (HTTP 429)."
+		return chocoTooManyReason
 	case strings.Contains(output, "An existing Chocolatey installation was detected") || strings.HasPrefix(jobErr, chocoNotFoundE):
 		where := ""
 		if m := chocoFoundAt.FindStringSubmatch(output); m != nil {

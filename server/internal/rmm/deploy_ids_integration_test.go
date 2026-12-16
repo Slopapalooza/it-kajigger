@@ -137,13 +137,15 @@ func TestDeployIDs(t *testing.T) {
 	w := httptest.NewRecorder()
 	mustDo(t, m.folderInstall(w, r))
 	var inst struct {
-		DeployID       string `json:"deploy_id"`
-		Kind           string `json:"kind"`
-		InstallCommand string `json:"install_command"`
-		ManualCommand  string `json:"manual_command"`
+		DeployID         string `json:"deploy_id"`
+		Kind             string `json:"kind"`
+		InstallCommand   string `json:"install_command"`
+		ReinstallCommand string `json:"reinstall_command"`
+		ManualCommand    string `json:"manual_command"`
 	}
 	mustDo(t, json.Unmarshal(w.Body.Bytes(), &inst))
 	if inst.DeployID != folderDeploy || inst.Kind != "folder" || !strings.Contains(inst.InstallCommand, "-Deploy '"+folderDeploy+"'") ||
+		strings.Contains(inst.InstallCommand, "-Force") || inst.ReinstallCommand != inst.InstallCommand+" -Force" ||
 		!strings.Contains(inst.ManualCommand, "--deploy "+folderDeploy) {
 		t.Errorf("folder install commands: %+v", inst)
 	}

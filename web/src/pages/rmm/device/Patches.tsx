@@ -13,7 +13,7 @@ import { decidePatches, errorMessage } from "../actions";
 import { useAll, useLocalList, useParam } from "../lists";
 import { Ago, Chips, dash, LabelBadge } from "../parts";
 import {
-  decidedBy, OPTIONAL_ONE, PATCH_STATUS_HELP, PATCH_STATUSES, patchActionLabel, patchCategoryLabel, patchSeverityTone, patchStatusLabel, patchStatusTone,
+  decidedBy, failedTriesNote, OPTIONAL_ONE, PATCH_STATUS_HELP, PATCH_STATUSES, patchActionLabel, patchCategoryLabel, patchSeverityTone, patchStatusLabel, patchStatusTone,
   RESTART_REQUIRED, SEVERITY_HELP, updateKindLabel, updateKindShort, updateKindTone,
 } from "../patchTerms";
 import type { DevicePatch } from "../types";
@@ -80,6 +80,7 @@ export default function PatchesTab() {
         <div className="max-w-xl min-w-56">
           <UpdateTitle p={p} />
           {p.status === "failed" && <div className="mt-1 rounded bg-red-50 px-2 py-1 text-[12.5px] text-red-800">{p.error || "The installer did not report a reason."}</div>}
+          {failedTriesNote(p) && <div className="mt-1 text-[12px] text-ink-500">{failedTriesNote(p)}</div>}
         </div>
       ),
     },

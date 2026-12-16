@@ -1,8 +1,13 @@
 package rmm
 
-// Failed updates: which third-party packages an upgrade run failed to update, and what the Patch failed condition
-// reports. The condition alerts for failed updates at or above the severity it names (params.min_severity, rated as a
-// policy rates updates; third-party updates are unspecified), and its alert lists them.
+// Failed updates: which third-party packages an upgrade run failed to update, how often a failed update tries again,
+// and what the Patch failed condition reports. The condition alerts for failed updates at or above the severity it
+// names (params.min_severity, rated as a policy rates updates; third-party updates are unspecified), and its alert
+// lists them.
+//
+// A failed update stays Failed, with its reason, until it installs, and the scheduled install runs try it again
+// (installApproved) until it has failed maxFailedTries times in a row. Then it waits for a technician to approve it
+// again or reject it. A decision, an install, or a newer version of a third-party update starts the count over.
 
 import (
 	"context"
@@ -16,6 +21,23 @@ import (
 // defaultFailedSeverity is the lowest severity of a failed update that the Patch failed condition alerts for when the
 // condition does not say: Important and Critical. Every failure was too much noise.
 const defaultFailedSeverity = "important"
+
+// maxFailedTries is how many installs of an update may fail in a row before the install windows stop trying it.
+// Most failures clear on their own (the program was open, the download was turned away, a restart was pending); an
+// installer that always fails stops after this many nights instead of running every night.
+const maxFailedTries = 3
+
+// chocoTooManyReason is the reason for a download Chocolatey's community repository turned away (choco_pacing.go).
+const chocoTooManyReason = "Chocolatey's community repository turned the download away: too many downloads from this network in a short time (HTTP 429)."
+
+var (
+	// What choco prints for a package as it works through a run: "chocolatey not upgraded. An error occurred during
+	// installation:" with the reason on the next, indented line.
+	chocoNotUpgraded   = regexp.MustCompile(`^([A-Za-z0-9][A-Za-z0-9._-]*) not upgraded\. (.*)$`)
+	chocoNotUpgradedIn = regexp.MustCompile(`([A-Za-z0-9][A-Za-z0-9._-]*) not upgraded\. An error occurred`)
+	chocoNotSuccessful = regexp.MustCompile(`^The upgrade of ([A-Za-z0-9][A-Za-z0-9._-]*) was NOT successful\.`)
+	chocoDepFailed     = regexp.MustCompile(`^Failed to install ([A-Za-z0-9][A-Za-z0-9._-]*) because a previous dependency failed\.`)
+)
 
 // chocoFailureLine is one entry of the Failures list choco prints at the end of a run:
 // " - zoom (exited 1603) - Error while running 'C:\ProgramData\chocolatey\lib\zoom\tools\chocolateyInstall.ps1'."
@@ -55,10 +77,79 @@ func chocoFailures(output string) map[string]string {
 	return out
 }
 
+// chocoUpgradeFailures reads the packages a choco upgrade run failed, and why, keyed in lower case. It reads both the
+// Failures list at the end and what choco says for each package as it goes: choco sometimes stops in the middle of a
+// run (it once ended "Value cannot be null" after two failed downloads) and prints no list. A package choco said
+// failed without a reason has an empty one. The reason is put in plain words where the output shows a common cause.
+func chocoUpgradeFailures(output string) map[string]string {
+	lines := strings.Split(strings.ReplaceAll(output, "\r\n", "\n"), "\n")
+	plain := func(msg string) string {
+		if reason, _ := chocoOutOfStep(msg); reason != "" {
+			return reason
+		}
+		return clipText(msg, 500)
+	}
+	said := map[string]string{}
+	start := 0 // where the part of the output about the current package starts
+	for i, l := range lines {
+		if strings.HasPrefix(l, "You have ") {
+			start = i
+		}
+		if mm := chocoNotUpgraded.FindStringSubmatch(l); mm != nil {
+			pkg := strings.ToLower(mm[1])
+			if _, seen := said[pkg]; !seen {
+				msg := strings.TrimSpace(mm[2])
+				if strings.HasSuffix(msg, ":") && i+1 < len(lines) && strings.HasPrefix(lines[i+1], " ") {
+					if next := strings.TrimSpace(lines[i+1]); next != "" {
+						msg = next
+					}
+				}
+				if chocoTooMany.MatchString(strings.Join(lines[start:i], "\n")) {
+					msg = chocoTooManyReason
+				}
+				said[pkg] = plain(msg)
+			}
+			start = i + 1
+			continue
+		}
+		if mm := chocoDepFailed.FindStringSubmatch(l); mm != nil {
+			if pkg := strings.ToLower(mm[1]); said[pkg] == "" {
+				said[pkg] = strings.TrimSpace(l)
+			}
+			continue
+		}
+		if mm := chocoNotSuccessful.FindStringSubmatch(l); mm != nil {
+			if pkg := strings.ToLower(mm[1]); !hasKey(said, pkg) {
+				said[pkg] = ""
+			}
+		}
+	}
+	out := make(map[string]string, len(said))
+	for pkg, msg := range said {
+		out[pkg] = msg
+	}
+	for pkg, msg := range chocoFailures(output) {
+		// The list repeats the first line ("Exit code 1: x not upgraded. An error occurred during installation:");
+		// what choco said for that package as it went has the reason.
+		if mm := chocoNotUpgradedIn.FindStringSubmatch(msg); mm != nil && said[strings.ToLower(mm[1])] != "" {
+			out[pkg] = said[strings.ToLower(mm[1])]
+			continue
+		}
+		out[pkg] = plain(msg)
+	}
+	return out
+}
+
+func hasKey(m map[string]string, k string) bool {
+	_, ok := m[k]
+	return ok
+}
+
 // applySoftwareResults records a failed third-party upgrade run on the device's updates. choco updates every package of
-// the run in one go and fails the run when any one fails, so the packages it lists under Failures are marked failed
-// with its reason. When the output names none (a timeout, or output cut short), every package of the run that still
-// waits is marked failed; the inventory the agent sends after the run marks the ones that did update as installed.
+// the run in one go and fails the run when any one fails, so only the packages it says failed are marked failed, with
+// its reason; the others updated (the inventory the agent sends after the run marks them installed) or were never
+// reached and go in the next run. When it names none of the run's packages (a timeout, or output cut short), every
+// package of the run is marked failed. Each failure counts one of the update's tries (maxFailedTries).
 func (m *module) applySoftwareResults(ctx context.Context, deviceID, jobID int64, status string, jobErr *string, payload json.RawMessage) {
 	if status == "success" || status == "canceled" {
 		return
@@ -75,7 +166,7 @@ func (m *module) applySoftwareResults(ctx context.Context, deviceID, jobID int64
 		slog.Warn("software results", "job", jobID, "err", err)
 		return
 	}
-	failures := chocoFailures(output)
+	failures := chocoUpgradeFailures(output)
 	fallback := "The update run failed"
 	switch {
 	case status == "timeout":
@@ -85,17 +176,22 @@ func (m *module) applySoftwareResults(ctx context.Context, deviceID, jobID int64
 	case exit != nil:
 		fallback += fmt.Sprintf(" (exit code %d)", *exit)
 	}
+	namesAny := false
+	for _, pkg := range p.Packages {
+		namesAny = namesAny || hasKey(failures, strings.ToLower(pkg))
+	}
 	marked := 0
 	for _, pkg := range p.Packages {
 		msg, named := failures[strings.ToLower(pkg)]
-		if len(failures) > 0 && !named {
-			continue // choco names its failures; this one updated
+		if namesAny && !named {
+			continue // choco names its failures; this one updated, or waits for the next run
 		}
-		if !named {
+		if msg == "" {
 			msg = fallback
 		}
-		tag, err := m.a.DB.Exec(ctx, `update device_patches set status = 'failed', error = $3, updated_at = now()
-			where device_id = $1 and kind = 'software' and lower(update_id) = lower($2) and status = 'approved'`, deviceID, pkg, msg)
+		// An approved update, or a failed one a scheduled run tried again.
+		tag, err := m.a.DB.Exec(ctx, `update device_patches set status = 'failed', error = $3, failed_tries = failed_tries + 1, updated_at = now()
+			where device_id = $1 and kind = 'software' and lower(update_id) = lower($2) and status in ('approved','failed')`, deviceID, pkg, msg)
 		if err != nil {
 			slog.Warn("software results", "job", jobID, "err", err)
 			return

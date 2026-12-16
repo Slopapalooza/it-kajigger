@@ -686,11 +686,20 @@ func (m *module) agentDownload(w http.ResponseWriter, r *http.Request) error {
 const installScript = `# ITKJ Endpoint Agent installer. Run in an elevated PowerShell:
 #   & ([scriptblock]::Create((irm '{{SERVER}}/agent/v1/install.ps1'))) -Deploy '<deployment ID>'
 # -Deploy takes the deployment ID of a client or folder (Add device); -Token an older enrollment token.
+# Where the agent is already installed, the script changes nothing, so the same command can run on every computer (from
+# a logon script, say). -Force reinstalls it there and enrolls it again with this server and deployment ID.
 # Against an http:// server the agent refuses to install unless -AllowHttp is added: anyone on the network path
 # could then read and change what the agent receives.
-param([string]$Deploy, [string]$Token, [switch]$AllowHttp)
+param([string]$Deploy, [string]$Token, [switch]$AllowHttp, [switch]$Force)
 $ErrorActionPreference = 'Stop'
 if ([string]::IsNullOrWhiteSpace($Deploy) -eq [string]::IsNullOrWhiteSpace($Token)) { throw 'Give -Deploy with a deployment ID (or -Token with an enrollment token).' }
+# The agent's service, under its name or the one agents had before they were renamed (they keep it until reinstalled).
+$installed = Get-Service -Name '{{SERVICE}}', '{{LEGACY_SERVICE}}' -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($installed -and -not $Force) {
+    Write-Host "ITKJ Endpoint Agent is already installed on this computer (service $($installed.Name), $($installed.Status)). Nothing was changed."
+    Write-Host 'To reinstall it and enroll it again with this server and deployment ID, add -Force to the command.'
+    return
+}
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 $server = '{{SERVER}}'
 $dir = Join-Path $env:TEMP ('itkj-' + [guid]::NewGuid().ToString('N'))
@@ -719,8 +728,20 @@ try {
 }
 `
 
+// The Windows service names of the agent (SERVICE_NAME and legacy::SERVICE_NAME in agent/crates/common/src/paths.rs),
+// which tell the install script that the agent is already installed.
+const (
+	agentServiceName       = "ITKJEndpointAgent"
+	legacyAgentServiceName = "KajiggerAgent"
+)
+
 // GET /agent/v1/install.ps1
 func (m *module) installPS1(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	_, _ = w.Write([]byte(strings.ReplaceAll(installScript, "{{SERVER}}", m.a.PublicURL())))
+	_, _ = w.Write([]byte(installScriptFor(m.a.PublicURL())))
+}
+
+// installScriptFor is the install script for the server at base.
+func installScriptFor(base string) string {
+	return strings.NewReplacer("{{SERVER}}", base, "{{SERVICE}}", agentServiceName, "{{LEGACY_SERVICE}}", legacyAgentServiceName).Replace(installScript)
 }
