@@ -213,7 +213,7 @@ function MapRowView({ row, value, lists, provider, accountName, focused, onChang
         {row.target === "vendor" ? (
           <PartyField kind="vendor" value={value} onChange={onChange} system={system} />
         ) : (
-          <EntrySelect options={options} value={value} onChange={onChange} groups={row.groups} placeholder={row.fallback ? `Not set: ${row.fallback}` : "Not set"} />
+          <EntrySelect options={options} value={value} onChange={onChange} groups={row.groups} placeholder={row.fallback ? `Not set (uses ${row.fallback})` : "Not set"} />
         )}
         {item && (provider === "qbo" || provider === "qbd") && (
           <p className="mt-0.5 text-[12px] text-ink-500">

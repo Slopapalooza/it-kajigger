@@ -373,7 +373,7 @@ export default function RecurringInvoices() {
         columns={columns}
         list={list}
         onRowClick={(r) => setOpenId(r.id)}
-        searchPlaceholder="Search name or client…"
+        searchPlaceholder={scope.clientId ? "Search recurring invoices…" : "Search name or client…"}
         empty={
           <EmptyState icon={Repeat} title={list.q ? "No recurring invoices match" : "No recurring invoices yet"} action={!list.q ? newButton || undefined : undefined}>
             {list.q ? "Try a different search." : "The same lines invoiced on a schedule, such as a monthly backup or license subscription."}

@@ -140,7 +140,7 @@ function AgreementEditor({ open, onClose, agreement, clientId, onSaved }: { open
                 ) : it.kind === "fixed" ? (
                   <Input inputMode="decimal" value={it.quantity} onChange={(e) => setItem(i, { quantity: e.target.value })} aria-label="Quantity" placeholder="Qty" />
                 ) : <span className="px-1 text-[13px] text-ink-500">Active contacts</span>}
-                <Input inputMode="decimal" value={it.unit_price} onChange={(e) => setItem(i, { unit_price: e.target.value })} placeholder="0.00" aria-label="Unit price" className="text-right tabular-nums" />
+                <Input inputMode="decimal" value={it.unit_price} onChange={(e) => setItem(i, { unit_price: e.target.value })} placeholder="Price" aria-label="Unit price" className="text-right tabular-nums" />
                 <Button variant="ghost" size="sm" icon={Trash2} aria-label="Remove line" onClick={() => set({ items: form.items.filter((_, j) => j !== i) })} />
               </div>
             ))}
@@ -342,7 +342,7 @@ export default function Agreements() {
         columns={columns}
         list={list}
         onRowClick={(a) => setViewing(a.id)}
-        searchPlaceholder="Search agreements or clients…"
+        searchPlaceholder={scope.clientId ? "Search agreements…" : "Search agreements or clients…"}
         empty={
           <EmptyState icon={FileSignature} title={list.q ? "No agreements match" : "No agreements yet"} action={!list.q ? newButton || undefined : undefined}>
             {list.q ? "Try a different search." : "Agreements bill a client every period: a flat fee, a price per managed device or per contact, and the labor they cover."}
