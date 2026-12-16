@@ -4,14 +4,14 @@ import { Link } from "react-router";
 import { Expiry } from "@/components/bits";
 import { LookupSelect, RecordForm, type FieldDef } from "@/components/form";
 import { DataTable, useList, type Column } from "@/components/table";
-import { Button, DL, Drawer, EmptyState, ErrorNote, Field, Input, Loading, Modal, PageHeader, Tooltip, useFeedback } from "@/components/ui";
+import { Button, cx, DL, Drawer, EmptyState, ErrorNote, Field, Input, Loading, Modal, PageHeader, Tooltip, useFeedback } from "@/components/ui";
 import { ScopeNote } from "@/layout/AppShell";
 import { api, errorMessage } from "@/lib/api";
 import { fmtDateTime, plural } from "@/lib/format";
 import { useCanEdit, useInvalidate, useScope } from "@/lib/scope";
 import {
   Ago, ArchivedNote, ArchivedToggle, clientColumn, Collapsible, CopyButton, dash, Pre, type Row, RowMenu, Section, useArchiveActions, useNewParam,
-  useParamState, useRecord, withClient, hideBelowXl, phoneHidden } from "./common";
+  useParamState, useRecord, withClient, hideBelow1536, hideBelowXl, phoneHidden } from "./common";
 import { ClientSelect } from "./pickers";
 
 const domainLookup: FieldDef = {
@@ -241,21 +241,22 @@ export default function Certificates() {
       cell: (c) => (
         <div className="min-w-0">
           <div className="font-medium text-ink-900">{c.name}</div>
-          {c.subject && <div className="max-w-xs truncate text-[12px] text-ink-500">{commonName(c.subject)}</div>}
+          {/* The subject's name, unless it only repeats the Host column (hidden on phones). */}
+          {c.subject && <div className={cx("max-w-xs truncate text-[12px] text-ink-500", commonName(c.subject).toLowerCase() === String(c.domain ?? "").toLowerCase() && "sm:hidden")}>{commonName(c.subject)}</div>}
         </div>
       ),
     },
     ...clientColumn<Row>(scope),
     { key: "domain", header: "Host", sort: true, className: phoneHidden, cell: (c) => (c.domain ? <span className="font-mono text-[12.5px] whitespace-nowrap text-ink-800">{c.domain}:{c.port ?? 443}</span> : dash) },
     {
-      key: "issued_by", header: "Issuer", sort: true, className: hideBelowXl,
+      key: "issued_by", header: "Issuer", sort: true, className: scope.clientId ? hideBelowXl : hideBelow1536,
       cell: (c) => (c.issued_by ? (
         <Tooltip content={c.issued_by}>
-          <span className="block max-w-64 truncate">{organization(c.issued_by) || commonName(c.issued_by)}{organization(c.issued_by) && <span className="text-ink-400"> {commonName(c.issued_by)}</span>}</span>
+          <span className="block max-w-48 truncate">{organization(c.issued_by) || commonName(c.issued_by)}</span>
         </Tooltip>
       ) : dash),
     },
-    { key: "expires_at", header: "Expires", sort: true, cell: (c) => <Expiry date={c.expires_at} /> },
+    { key: "expires_at", header: "Expires", sort: true, cell: (c) => <div className="[&>span]:flex-wrap [&>span]:gap-y-0.5"><Expiry date={c.expires_at} /></div> },
     {
       key: "last_checked_at", header: "Last check", className: hideBelowXl,
       cell: (c) => (c.last_error ? (

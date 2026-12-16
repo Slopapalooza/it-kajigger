@@ -201,11 +201,11 @@ export default function Contacts() {
 
   const columns: Column<Row>[] = [
     {
-      key: "name", header: "Name", sort: true,
+      key: "name", header: "Name", sort: true, className: "min-w-56 max-sm:min-w-0",
       cell: (c) => (
         <div className="min-w-0">
-          <div className="flex items-center gap-1.5 whitespace-nowrap">
-            <span className="font-medium text-ink-900">{c.name}</span>
+          <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+            <span className="font-medium whitespace-nowrap text-ink-900">{c.name}</span>
             <ContactBadges c={c} />
           </div>
           {c.title && <div className="truncate text-[12px] text-ink-500">{c.title}</div>}
@@ -215,7 +215,7 @@ export default function Contacts() {
     ...clientColumn<Row>(scope),
     { key: "department", header: "Department", sort: true, className: `whitespace-nowrap ${scope.clientId ? hideBelowXl : hideBelow1400}` },
     { key: "email", header: "Email", sort: true, className: phoneHidden, cell: (c) => (c.email ? <a href={`mailto:${c.email}`} title={c.email} className="block truncate text-ink-700 hover:text-brand-700 hover:underline max-xl:max-w-36">{c.email}</a> : dash) },
-    { key: "phone", header: "Phone", cell: (c) => (c.phone ? <span className="whitespace-nowrap">{c.phone}{c.extension ? <span className="text-ink-400 max-sm:block"> ext. {c.extension}</span> : null}</span> : dash) },
+    { key: "phone", header: "Phone", cell: (c) => (c.phone ? <span className="whitespace-nowrap">{c.phone}{c.extension ? <span className="text-ink-400 max-xl:block"> ext. {c.extension}</span> : null}</span> : dash) },
     { key: "mobile", header: "Mobile", className: hideBelow1400, cell: (c) => (c.mobile ? <span className="whitespace-nowrap">{c.mobile}</span> : dash) },
     {
       key: "actions", header: "", className: "w-10 text-right",

@@ -2,7 +2,7 @@
 // import) and stays in the browser in between; the preview never carries a secret.
 import { AlertTriangle, ArrowLeft, CopyX, Search, ShieldAlert, Upload } from "lucide-react";
 import { useEffect, useMemo, useState, type FormEvent } from "react";
-import { Badge, Button, Checkbox, cx, ErrorNote, Field, Input, Modal, Select, Tooltip, useFeedback } from "@/components/ui";
+import { Badge, Button, Checkbox, cx, ErrorNote, Field, HelpTip, Input, Modal, Select, Tooltip, useFeedback } from "@/components/ui";
 import { api, ApiError, errorMessage } from "@/lib/api";
 import { fmtBytes, plural } from "@/lib/format";
 import { useScope } from "@/lib/scope";
@@ -48,7 +48,7 @@ type Preview = {
 };
 type Result = { imported: number; skipped_duplicates: number; not_selected: number };
 
-const KIND_LABEL: Record<ImportRow["kind"], string> = { login: "Login", note: "Note", payment: "Payment", identity: "Identity", other: "Other" };
+const KIND_LABEL: Record<ImportRow["kind"], string> = { login: "Login", note: "Secure note", payment: "Payment", identity: "Identity", other: "Other" };
 
 export function CredentialImport({ open, onClose, onImported }: { open: boolean; onClose: () => void; onImported: () => void }) {
   const scope = useScope();
@@ -150,10 +150,12 @@ export function CredentialImport({ open, onClose, onImported }: { open: boolean;
 
   const footer = preview ? (
     <>
-      <Button icon={ArrowLeft} className="mr-auto" onClick={() => { setPreview(null); setError(null); }} disabled={busy}>Choose another file</Button>
+      <Button icon={ArrowLeft} className="mr-auto" aria-label="Choose another file" onClick={() => { setPreview(null); setError(null); }} disabled={busy}>
+        <span className="max-sm:hidden">Choose another file</span><span className="sm:hidden">Back</span>
+      </Button>
       <Button onClick={onClose}>Cancel</Button>
       <Button variant="primary" icon={Upload} loading={busy} disabled={!toImport} onClick={() => void runImport()}>
-        Import {plural(toImport, "credential")}
+        Import <span className="max-sm:hidden">{plural(toImport, "credential")}</span><span className="sm:hidden">{toImport}</span>
       </Button>
     </>
   ) : (
@@ -195,17 +197,11 @@ export function CredentialImport({ open, onClose, onImported }: { open: boolean;
               </Select>
             </Field>
           </div>
-          <div className="space-y-2 rounded-lg border border-ink-200 bg-ink-50 px-3.5 py-3 text-[13px] text-ink-700">
-            <p>
-              Reads exports from Bitwarden, 1Password, LastPass, KeePass, KeePassXC, Dashlane, Keeper, NordPass, Proton Pass, RoboForm,
-              Zoho Vault, and Enpass, and saved passwords from Chrome, Edge, Firefox, and Safari. Export without a password: an encrypted
-              export cannot be read.
-            </p>
-            <p>
-              The preview shows names, usernames, and URLs only. Folders become the description; custom fields and extra URLs go into the
-              encrypted notes.
-            </p>
-          </div>
+          <ul className="list-disc space-y-1 pl-5 text-[13px] text-ink-700 marker:text-ink-300">
+            <li>Export without a password: an encrypted export cannot be read.</li>
+            <li>The preview shows no passwords: names, usernames, and URLs only.</li>
+            <li>Folders become the description; custom fields and extra URLs go into the encrypted notes.</li>
+          </ul>
           <p className="flex items-start gap-1.5 text-[12.5px] text-amber-800">
             <ShieldAlert className="mt-px size-4 shrink-0" />
             <span>The export holds every password in plain text. The server reads it in memory and keeps no copy; delete it from your computer when you're done.</span>
@@ -230,13 +226,16 @@ export function CredentialImport({ open, onClose, onImported }: { open: boolean;
               <Input value={q} onChange={(e) => { setQ(e.target.value); setShown(PAGE); }} placeholder="Filter by name, username, URL, or folder" className="pl-8" aria-label="Filter records" />
             </div>
             {preview.duplicates > 0 && (
-              <label className="flex items-center gap-2 text-[13px] text-ink-700">
-                Likely duplicates
-                <Select value={duplicates} onChange={(e) => setDuplicates(e.target.value as "skip" | "import")} className="w-auto">
+              <div className="flex items-center gap-2 text-[13px] text-ink-700">
+                <span className="inline-flex items-center gap-1">
+                  Likely duplicates
+                  <HelpTip>Records with the same name, or the same website, as one of the client's credentials, and the same username.</HelpTip>
+                </span>
+                <Select value={duplicates} onChange={(e) => setDuplicates(e.target.value as "skip" | "import")} className="w-auto" aria-label="Likely duplicates">
                   <option value="skip">Skip them</option>
                   <option value="import">Import them anyway</option>
                 </Select>
-              </label>
+              </div>
             )}
           </div>
 
@@ -249,14 +248,19 @@ export function CredentialImport({ open, onClose, onImported }: { open: boolean;
                   </th>
                   <th className="px-2 py-2">Name</th>
                   <th className="px-2 py-2">Username</th>
-                  <th className="px-2 py-2">URL</th>
-                  <th className="px-2 py-2">Folder</th>
-                  <th className="px-2 py-2">Note</th>
+                  <th className="px-2 py-2 max-sm:hidden">URL</th>
+                  <th className="px-2 py-2 max-sm:hidden">Folder</th>
+                  <th className="px-2 py-2 max-sm:hidden">Status</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-ink-100">
                 {filtered.slice(0, shown).map((r) => {
                   const skip = skipped(r);
+                  const status = r.duplicate ? (
+                    <Tooltip content={`Looks like the existing credential "${r.duplicate.name}": same ${r.duplicate.name.toLowerCase() === r.name.toLowerCase() ? "name" : "website"}.`}>
+                      <span className="inline-flex items-center gap-1 text-ink-600"><CopyX className="size-3.5" />{skip ? "Skipped: duplicate" : "Likely duplicate"}</span>
+                    </Tooltip>
+                  ) : r.reason ? <span className="text-ink-500">{r.reason}</span> : !r.has_password && r.kind === "login" ? <span className="text-ink-400">No password</span> : null;
                   return (
                     <tr key={r.index} className={cx(skip && "bg-ink-50 text-ink-400", !skip && !selected.has(r.index) && "text-ink-500")}>
                       <td className="px-3 py-1.5 align-top">
@@ -273,17 +277,12 @@ export function CredentialImport({ open, onClose, onImported }: { open: boolean;
                             </Tooltip>
                           )}
                         </div>
+                        {status && <div className="text-[12px] sm:hidden">{status}</div>}
                       </td>
                       <td className="max-w-44 truncate px-2 py-1.5 align-top">{r.username || <span className="text-ink-300">None</span>}</td>
-                      <td className="max-w-52 truncate px-2 py-1.5 align-top">{r.uri || <span className="text-ink-300">None</span>}</td>
-                      <td className="max-w-40 truncate px-2 py-1.5 align-top">{r.folder}</td>
-                      <td className="px-2 py-1.5 align-top text-[12px] whitespace-nowrap">
-                        {r.duplicate ? (
-                          <Tooltip content={`Looks like the existing credential "${r.duplicate.name}": same ${r.duplicate.name.toLowerCase() === r.name.toLowerCase() ? "name" : "website"}.`}>
-                            <span className="inline-flex items-center gap-1 text-ink-600"><CopyX className="size-3.5" />{skip ? "Skipped: duplicate" : "Likely duplicate"}</span>
-                          </Tooltip>
-                        ) : r.reason ? <span className="text-ink-500">{r.reason}</span> : !r.has_password && r.kind === "login" ? <span className="text-ink-400">No password</span> : null}
-                      </td>
+                      <td className="max-w-52 truncate px-2 py-1.5 align-top max-sm:hidden">{r.uri || <span className="text-ink-300">None</span>}</td>
+                      <td className="max-w-40 truncate px-2 py-1.5 align-top max-sm:hidden">{r.folder}</td>
+                      <td className="px-2 py-1.5 align-top text-[12px] whitespace-nowrap max-sm:hidden">{status}</td>
                     </tr>
                   );
                 })}
@@ -298,7 +297,7 @@ export function CredentialImport({ open, onClose, onImported }: { open: boolean;
               <Button size="sm" onClick={() => setShown(filtered.length)}>Show all {filtered.length.toLocaleString()} records</Button>
             </div>
           )}
-          <AuditNote>The import is recorded in the audit log with counts only. Payment details, personal information, and records in a trash or archive start unselected.</AuditNote>
+          <AuditNote>The import is recorded in the audit log with counts only.</AuditNote>
           <ErrorNote error={error} />
         </div>
       )}

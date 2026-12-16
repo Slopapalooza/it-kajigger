@@ -7,7 +7,7 @@ import { Badge, Button, Checkbox, DL, Drawer, EmptyState, ErrorNote, Field, Inpu
 import { ScopeNote } from "@/layout/AppShell";
 import { api, errorMessage } from "@/lib/api";
 import { fmtDate, plural } from "@/lib/format";
-import { useCanEdit, useInvalidate, useScope } from "@/lib/scope";
+import { useCanEdit, useInvalidate, useScope, useUser } from "@/lib/scope";
 import {
   Ago, ArchivedBadge, ArchivedNote, ArchivedToggle, clientColumn, CopyButton, dash, ExternalUrl, hideBelow1400, type Row, RowMenu, Section,
   useArchiveActions, useNewParam, useParamState, useRecord, hideBelowXl, hideBelow1536, phoneHidden } from "./common";
@@ -24,8 +24,8 @@ export function PasswordAge({ changedAt, hasPassword }: { changedAt: string | nu
   const days = Math.max(0, Math.floor((Date.now() - new Date(changedAt).getTime()) / 86400000));
   const text = days === 0 ? "Today" : days < 60 ? `${days}d` : days < 365 ? `${Math.floor(days / 30)} mo` : `${(days / 365).toFixed(1).replace(/\.0$/, "")} y`;
   const tip = `Password last changed ${fmtDate(changedAt)}`;
-  if (days > 365) return <Tooltip content={`${tip}. Over a year old: rotate it.`}><span><Badge tone="red">{text} old</Badge></span></Tooltip>;
-  if (days > 90) return <Tooltip content={`${tip}. Over 90 days old.`}><span><Badge tone="yellow">{text} old</Badge></span></Tooltip>;
+  if (days > 365) return <Tooltip content={`${tip}. Over a year old: rotate it.`}><span><Badge tone="red">{text}</Badge></span></Tooltip>;
+  if (days > 90) return <Tooltip content={`${tip}. Over 90 days old.`}><span><Badge tone="yellow">{text}</Badge></span></Tooltip>;
   return <Tooltip content={tip}><span className="whitespace-nowrap text-ink-700">{text}</span></Tooltip>;
 }
 
@@ -45,6 +45,7 @@ function Links({ c, to }: { c: Row; to: (path: string) => string }) {
 
 function Secrets({ cred, autoReveal }: { cred: Row; autoReveal: boolean }) {
   const canWrite = useCanEdit("credentials.reveal");
+  const readOnly = useUser().role === "readonly";
   const { secret, left, busy, error, reveal, hide } = useReveal<Revealed>(`/credentials/${cred.id}/reveal`);
   const hasAny = cred.has_username || cred.has_password || cred.has_otp_secret || cred.has_notes;
   const started = useRef(false); // survives the development double-effect, so one click is one audited reveal
@@ -86,7 +87,7 @@ function Secrets({ cred, autoReveal }: { cred: Row; autoReveal: boolean }) {
       <ErrorNote error={error} />
       {cred.archived_at ? <AuditNote>Restore this credential to reveal its secrets.</AuditNote>
         : canWrite ? <AuditNote>Revealing is recorded in the audit log. Secrets hide again after 60 seconds or when this panel closes.</AuditNote>
-          : <AuditNote>Read-only accounts cannot reveal secrets.</AuditNote>}
+          : <AuditNote>{readOnly ? "Read-only accounts cannot reveal secrets." : "Your role cannot reveal secrets."}</AuditNote>}
     </div>
   );
 }
@@ -113,7 +114,7 @@ function CredentialDrawer({ id, autoReveal, onClose, onEdit }: { id: string | nu
           <Section title="Secrets"><Secrets key={`${c.id}-${c.updated_at}-${c.archived_at}`} cred={c} autoReveal={autoReveal} /></Section>
           <Section title="Details">
             <DL items={[
-              ["URI", c.uri && <span className="flex items-center gap-1"><ExternalUrl url={c.uri} /><CopyButton text={c.uri} label="Copy URI" iconOnly /></span>],
+              ["URL", c.uri && <span className="flex items-center gap-1"><ExternalUrl url={c.uri} /><CopyButton text={c.uri} label="Copy URL" iconOnly /></span>],
               ["Contact", c.contact_id && <Link to={to(`/contacts?open=${c.contact_id}`)} className="text-brand-700 hover:underline">{c.contact_name}</Link>],
               ["Device", c.device_id && <Link to={to(`/devices/${c.device_id}`)} className="text-brand-700 hover:underline">{c.device_name}</Link>],
               ["Vendor", c.vendor_id && <Link to={to(`/vendors?open=${c.vendor_id}`)} className="text-brand-700 hover:underline">{c.vendor_name}</Link>],
@@ -213,7 +214,7 @@ function CredentialForm({ open, record, onClose, onSaved }: { open: boolean; rec
           )}
           <Field label="Name" required><Input value={d.name} required maxLength={200} onChange={(e) => set("name", e.target.value)} placeholder="Firewall admin" /></Field>
           <Field label="Description"><Input value={d.description} onChange={(e) => set("description", e.target.value)} placeholder="What this login is for" /></Field>
-          <Field label="URI" className="sm:col-span-2"><Input value={d.uri} onChange={(e) => set("uri", e.target.value)} placeholder="https://portal.example.com or ssh://host" /></Field>
+          <Field label="URL" className="sm:col-span-2"><Input value={d.uri} onChange={(e) => set("uri", e.target.value)} placeholder="https://portal.example.com or ssh://host" /></Field>
         </div>
 
         <div className="border-b border-ink-100 pb-1 text-[11px] font-semibold tracking-wider text-ink-400 uppercase">Secrets</div>
@@ -258,6 +259,7 @@ function CredentialForm({ open, record, onClose, onSaved }: { open: boolean; rec
 export default function Credentials() {
   const scope = useScope();
   const canWrite = useCanEdit("credentials.edit");
+  const canReveal = useCanEdit("credentials.reveal");
   const invalidate = useInvalidate();
   const [archived, setArchived] = useState(false);
   const [importantOnly, setImportantOnly] = useState(false);
@@ -299,14 +301,14 @@ export default function Credentials() {
         ? <span className="inline-flex items-center gap-1 whitespace-nowrap text-ink-700"><Check className="size-3.5 text-emerald-600" />Stored</span>
         : <span className="text-ink-400">None</span>),
     },
-    { key: "uri", header: "URI", className: scope.clientId ? hideBelowXl : hideBelow1536, cell: (c) => <ExternalUrl url={c.uri} className="max-w-40" /> },
+    { key: "uri", header: "URL", className: scope.clientId ? hideBelowXl : hideBelow1536, cell: (c) => <ExternalUrl url={c.uri} className="max-w-40" /> },
     { key: "links", header: "Linked to", className: scope.clientId ? hideBelowXl : hideBelow1400, cell: (c) => <Links c={c} to={(p) => scope.forClient(c.client_id, p)} /> },
-    { key: "password_changed_at", header: "Password age", sort: true, className: phoneHidden, cell: (c) => <PasswordAge changedAt={c.password_changed_at} hasPassword={c.has_password} /> },
+    { key: "password_changed_at", header: "Password age", sort: true, className: phoneHidden, help: "Time since the password last changed. Yellow after 90 days, red after a year.", cell: (c) => <PasswordAge changedAt={c.password_changed_at} hasPassword={c.has_password} /> },
     {
       key: "actions", header: "", className: "w-32 text-right",
       cell: (c) => (
         <div className="flex items-center justify-end gap-1">
-          {canWrite && !c.archived_at && <Button size="sm" icon={Eye} onClick={() => open(c, true)}>Reveal</Button>}
+          {canReveal && !c.archived_at && (c.has_username || c.has_password || c.has_otp_secret || c.has_notes) && <Button size="sm" icon={Eye} onClick={() => open(c, true)}>Reveal</Button>}
           {canWrite && <RowMenu label={c.name} items={actions.menu(c, () => setEditing(c))} />}
         </div>
       ),

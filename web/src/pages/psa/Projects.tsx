@@ -1,6 +1,6 @@
 // Projects: work made of tickets, with a manager, a due date, and a budget.
 import { useQuery } from "@tanstack/react-query";
-import { FolderKanban, Pencil, Plus, Trash2 } from "lucide-react";
+import { ArrowLeft, FolderKanban, Pencil, Plus, Trash2 } from "lucide-react";
 import { useState } from "react";
 import { Link, useNavigate, useParams } from "react-router";
 import { priorityTone, StatusBadge, ticketStatusTone } from "@/components/bits";
@@ -10,7 +10,7 @@ import { Badge, Button, Card, EmptyState, ErrorNote, Loading, Meter, PageHeader,
 import { api, errorMessage } from "@/lib/api";
 import { fmtMinutes } from "@/lib/format";
 import { ScopeNote } from "@/layout/AppShell";
-import { useCan, useInvalidate, useScope } from "@/lib/scope";
+import { useCanEdit, useInvalidate, useScope } from "@/lib/scope";
 import { fmtMoney } from "@/pages/billing/money";
 import { clientColumn, dash, fmtDay, hideBelowXl, phoneHidden } from "./common";
 
@@ -56,7 +56,7 @@ export function ProjectsPage() {
   const scope = useScope();
   const navigate = useNavigate();
   const invalidate = useInvalidate();
-  const canEdit = useCan("tickets.edit");
+  const canEdit = useCanEdit("tickets.edit");
   const [status, setStatus] = useState("open");
   const [creating, setCreating] = useState(false);
   const list = useList<Project>("/projects", { ...scope.query, status });
@@ -113,7 +113,7 @@ export function ProjectPage() {
   const navigate = useNavigate();
   const invalidate = useInvalidate();
   const { toast, confirm } = useFeedback();
-  const canEdit = useCan("tickets.edit");
+  const canEdit = useCanEdit("tickets.edit");
   const { data: p, error, isLoading, refetch } = useQuery({ queryKey: ["project", id], queryFn: () => api.get<ProjectDetail>(`/projects/${id}`) });
   const [editing, setEditing] = useState(false);
   if (error) return <ErrorNote error={error} />;
@@ -130,26 +130,27 @@ export function ProjectPage() {
   };
   return (
     <>
-      <PageHeader icon={FolderKanban} title={<span className="flex items-center gap-2">{p.name}<Badge tone={statusTone[p.status] ?? "gray"}>{statusLabel[p.status]}</Badge></span>}
+      <Link to={scope.to("/projects")} className="mb-3 inline-flex items-center gap-1 text-[13px] font-medium text-ink-500 hover:text-ink-800"><ArrowLeft className="size-3.5" />Projects</Link>
+      <PageHeader icon={FolderKanban} title={<span className="flex flex-wrap items-center gap-x-2">{p.name}<Badge tone={statusTone[p.status] ?? "gray"}>{statusLabel[p.status]}</Badge></span>}
         subtitle={<Link to={`/c/${p.client_id}`} className="hover:text-brand-700">{p.client_name}</Link>}
         actions={canEdit && <>
           <Link to={scope.forClient(p.client_id, `/tickets?new=1&project_id=${p.id}`)}><Button variant="primary" icon={Plus}>Add ticket</Button></Link>
           <Button icon={Pencil} onClick={() => setEditing(true)}>Edit</Button>
           <Button variant="ghost" icon={Trash2} aria-label="Delete project" onClick={() => void remove()} />
         </>} />
-      <div className="grid items-start gap-4 xl:grid-cols-[minmax(0,1fr)_300px]">
+      <div className="grid grid-cols-1 items-start gap-4 xl:grid-cols-[minmax(0,1fr)_300px]">
         <Card title={`Tickets (${p.ticket_list.length})`} pad={false}>
           {p.ticket_list.length === 0 ? <p className="py-8 text-center text-[13px] text-ink-500">No tickets yet. Add the project's tasks as tickets.</p> : (
             <table className="w-full text-left text-[13.5px]">
               <tbody>
                 {p.ticket_list.map((t) => (
                   <tr key={t.id} className="border-b border-ink-100 last:border-0">
-                    <td className="w-16 px-4 py-2.5"><Link to={scope.forClient(p.client_id, `/tickets/${t.id}`)} className="font-medium text-ink-600 tabular-nums hover:text-brand-700">#{t.number}</Link></td>
-                    <td className="px-3 py-2.5"><Link to={scope.forClient(p.client_id, `/tickets/${t.id}`)} className="text-ink-900 hover:text-brand-700">{t.subject}</Link></td>
-                    <td className="px-3 py-2.5"><StatusBadge value={t.status} tones={ticketStatusTone} /></td>
-                    <td className="px-3 py-2.5"><StatusBadge value={t.priority} tones={priorityTone} dot={false} /></td>
-                    <td className="px-3 py-2.5 text-ink-600">{t.assigned_name ?? "Unassigned"}</td>
-                    <td className="px-4 py-2.5 text-right tabular-nums">{t.minutes_total ? fmtMinutes(t.minutes_total) : ""}</td>
+                    <td className="w-16 px-4 py-2.5 align-top"><Link to={scope.forClient(p.client_id, `/tickets/${t.id}`)} className="font-medium text-ink-600 tabular-nums hover:text-brand-700">#{t.number}</Link></td>
+                    <td className="px-3 py-2.5 align-top"><Link to={scope.forClient(p.client_id, `/tickets/${t.id}`)} className="text-ink-900 hover:text-brand-700">{t.subject}</Link></td>
+                    <td className="px-3 py-2.5 align-top"><StatusBadge value={t.status} tones={ticketStatusTone} /></td>
+                    <td className="px-3 py-2.5 align-top max-sm:hidden"><StatusBadge value={t.priority} tones={priorityTone} dot={false} /></td>
+                    <td className="px-3 py-2.5 align-top whitespace-nowrap text-ink-600 max-md:hidden">{t.assigned_name ?? "Unassigned"}</td>
+                    <td className="px-4 py-2.5 align-top text-right whitespace-nowrap tabular-nums max-sm:hidden">{t.minutes_total ? fmtMinutes(t.minutes_total) : ""}</td>
                   </tr>
                 ))}
               </tbody>

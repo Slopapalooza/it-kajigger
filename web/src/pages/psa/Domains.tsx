@@ -11,7 +11,7 @@ import { api, errorMessage, type List } from "@/lib/api";
 import { plural } from "@/lib/format";
 import { useCanEdit, useInvalidate, useScope } from "@/lib/scope";
 import {
-  Ago, ArchivedNote, ArchivedToggle, clientColumn, Collapsible, CopyButton, ExpiryDay, fmtDay, Lines, Pre, type Row, RowMenu, Section,
+  Ago, ArchivedNote, ArchivedToggle, clientColumn, Collapsible, CopyButton, dash, ExpiryDay, fmtDay, Lines, Pre, type Row, RowMenu, Section,
   useArchiveActions, useNewParam, useParamState, useRecord, withClient, hideBelowXl, phoneHidden } from "./common";
 import { vendorField } from "./pickers";
 
@@ -209,10 +209,10 @@ export default function Domains() {
       ),
     },
     ...clientColumn<Row>(scope, true),
-    { key: "registrar_name", header: "Registrar", sort: true, className: phoneHidden },
+    { key: "registrar_name", header: "Registrar", sort: true, className: phoneHidden, cell: (d) => (d.registrar_name ? <span className="block max-w-44 truncate" title={d.registrar_name}>{d.registrar_name}</span> : dash) },
     { key: "expires_at", header: "Expires", sort: true, cell: (d) => <ExpiryDay date={d.expires_at} /> },
-    { key: "dns_host_name", header: "DNS host", className: hideBelowXl },
-    { key: "last_checked_at", header: "Last checked", sort: true, className: hideBelowXl, cell: (d) => (d.last_checked_at ? <Ago ts={d.last_checked_at} className="text-[12.5px] text-ink-700" /> : <span className="text-[12.5px] text-ink-400">Never</span>) },
+    { key: "dns_host_name", header: "DNS host", className: hideBelowXl, cell: (d) => (d.dns_host_name ? <span className="block max-w-44 truncate" title={d.dns_host_name}>{d.dns_host_name}</span> : dash) },
+    { key: "last_checked_at", header: "Last checked", sort: true, className: hideBelowXl, help: "The server looks up DNS and registration data for every domain once a week.", cell: (d) => (d.last_checked_at ? <Ago ts={d.last_checked_at} className="text-[12.5px] text-ink-700" /> : <span className="text-[12.5px] text-ink-400">Never</span>) },
     {
       key: "actions", header: "", className: "w-20 text-right",
       cell: (d) => canWrite && (
