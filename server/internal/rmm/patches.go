@@ -331,7 +331,7 @@ func (m *module) installApproved(ctx context.Context, deviceID int64, ep *effect
 		} else {
 			reboot = rebootPayload(nil)
 		}
-		if _, err := m.createJob(ctx, jobSpec{DeviceID: deviceID, Kind: "patch_install", Name: fmt.Sprintf("Install %d Windows update(s)", len(osIDs)),
+		if _, err := m.createJob(ctx, jobSpec{DeviceID: deviceID, Kind: "patch_install", Name: "Install " + plural(len(osIDs), "Windows update"),
 			Source: source, SourceRef: "patch_install", CreatedBy: userID, Timeout: 4 * 3600,
 			Payload: map[string]any{"update_ids": osIDs, "reboot": reboot}}); err != nil {
 			return jobs, err
@@ -339,7 +339,7 @@ func (m *module) installApproved(ctx context.Context, deviceID int64, ep *effect
 		jobs++
 	}
 	if len(pkgs) > 0 {
-		if _, err := m.createJob(ctx, jobSpec{DeviceID: deviceID, Kind: "software_upgrade", Name: fmt.Sprintf("Update %d application(s)", len(pkgs)),
+		if _, err := m.createJob(ctx, jobSpec{DeviceID: deviceID, Kind: "software_upgrade", Name: "Install " + plural(len(pkgs), "third-party update"),
 			Source: source, SourceRef: "software_upgrade", CreatedBy: userID, Timeout: 2 * 3600,
 			Payload: map[string]any{"packages": pkgs, "all": false}}); err != nil {
 			return jobs, err

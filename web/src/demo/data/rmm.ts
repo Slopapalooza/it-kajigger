@@ -844,7 +844,7 @@ job(HVD_LT202, "av_scan", "Antivirus quick scan", "success", "manual", hoursAgo(
 job(SRA_WS102, "script", "Reset Outlook profile cache", "success", "manual", hoursAgo(5.3), 14, {
   by: PRIYA.id, script_id: 10, run_as: "user", output: "Closed Outlook.\nRenamed the offline cache to Outlook.ost.bak.\nOutlook rebuilds the cache when it opens.",
 });
-job(BWL_LT201, "software_upgrade", "Upgrade firefox", "success", "manual", hoursAgo(20), 96, {
+job(BWL_LT201, "software_upgrade", "Install third-party updates", "success", "manual", hoursAgo(20), 96, {
   by: JORDAN.id, payload: { packages: ["firefox"] }, output: "Chocolatey v2.5.1\nUpgrading the following packages:\nfirefox\nfirefox v146.0 [Approved]\nThe upgrade of firefox was successful.",
 });
 job(SRA_APP01, "reboot", "Restart", "success", "manual", daysAgo(5.11), 4, { by: MARCUS.id, output: "Restart scheduled in 0 seconds." });
