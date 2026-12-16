@@ -195,7 +195,7 @@ const MAX_BODY = 20000;
 const REPLY_MARKER = "##- Reply above this line -##";
 
 const companyPlaceholders = [
-  ph("company_name", "Your company name (Administration > Settings > Company)", COMPANY_VALUES.company_name),
+  ph("company_name", "Your company name (Administration › Settings › Company)", COMPANY_VALUES.company_name),
   ph("company_phone", "Your support phone number", COMPANY_VALUES.company_phone),
   ph("company_email", "Your support email address", COMPANY_VALUES.company_email),
   ph("company_website", "Your website", COMPANY_VALUES.company_website),
@@ -222,7 +222,7 @@ function templates(): Template[] {
   const fs = deviceNamed("SRA-FS01");
   const fsAlert = fs && alerts.find((a) => a.device_id === fs.id && a.kind === "disk_free" && a.status !== "resolved");
   const severity = fsAlert?.severity ?? "major";
-  const signature = ph("signature", "Ticket email signature (Administration > Ticket email)", emailSettings.signature);
+  const signature = ph("signature", "Ticket email signature (Administration › Ticket email)", emailSettings.signature);
   const link = ph("ticket_link", "Link to the ticket in IT-Kajigger (technicians only)", `${PUBLIC_URL}/tickets/${t.id}`);
   const details = ph("details", "Ticket description (shortened to 4,000 characters)", t.details.slice(0, 4000));
   const requesterNamePh = ph("requester_name", "Requester's full name", requesterName);
@@ -239,7 +239,7 @@ function templates(): Template[] {
     ph("first_name", "Contact's first name", "Megan"),
     ph("contact_name", "Contact's full name", "Megan Foster"),
     ph("client_name", "Client name", clientName(3) ?? "Bluewater Logistics"),
-    ph("portal_title", 'Portal title (Administration > Client portal), else "our support portal"', `${COMPANY} support`),
+    ph("portal_title", 'Portal title (Administration › Client portal), else "our support portal"', `${COMPANY} support`),
     ph("link", "One-time sign-in link", link),
   ];
   const ackBody = "Hello{{#requester_first_name}} {{requester_first_name}}{{/requester_first_name}},\n\n" +
@@ -364,7 +364,7 @@ function templates(): Template[] {
     },
     {
       key: "alert", name: "Alert notification", group: "Alerts",
-      description: "Sent by email notification channels (Administration > Alert notifications) for alerts at or above the channel's severity.",
+      description: "Sent by email notification channels (Administration › Alert notifications) for alerts at or above the channel's severity.",
       subject: "[{{severity_upper}}] {{title}}{{#device}} on {{device}}{{/device}}",
       body: "{{message}}\n\n{{link}}",
       placeholders: [

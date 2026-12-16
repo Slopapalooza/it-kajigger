@@ -65,7 +65,7 @@ function NewKeyDialog({ open, onClose, onCreated }: { open: boolean; onClose: ()
             <AlertTriangle className="mt-0.5 size-4 shrink-0" />
             <span><span className="font-semibold">Copy the key now.</span> Only a fingerprint is stored, so it cannot be shown again.</span>
           </div>
-          <CopyField label="API key" value={key} onCopied={() => { copied.current = true; }} hint={<>Send it as <code className="font-mono">Authorization: Bearer &lt;key&gt;</code>. It acts as {user.name}, with the same role.</>} />
+          <CopyField label="API key" value={key} onCopied={() => { copied.current = true; }} hint={<>Send it as <code className="font-mono">Authorization: Bearer &lt;key&gt;</code>.</>} />
         </div>
       </Modal>
     );
@@ -126,7 +126,7 @@ export function ApiKeysPanel({ title = "API keys" }: { title?: string }) {
           <table className="w-full border-collapse text-left text-[13.5px]">
             <thead>
               <tr className="border-b border-ink-100 bg-ink-50/60 text-[11px] font-semibold tracking-wider whitespace-nowrap text-ink-500 uppercase">
-                <th className="px-4 py-2">Name</th><th className="px-3 py-2 max-sm:hidden">Key</th>{isAdmin && <th className="px-3 py-2 max-sm:hidden">Technician</th>}<th className="px-3 py-2 max-sm:hidden">Created</th>
+                <th className="px-4 py-2">Name</th><th className="px-3 py-2 max-sm:hidden">Key</th>{isAdmin && <th className="px-3 py-2 max-sm:hidden">Technician</th>}<th className="px-3 py-2 max-xl:hidden">Created</th>
                 <th className="px-3 py-2 max-sm:hidden">Last used</th><th className="px-3 py-2">Expires</th><th className="w-24 px-3 py-2" />
               </tr>
             </thead>
@@ -136,7 +136,7 @@ export function ApiKeysPanel({ title = "API keys" }: { title?: string }) {
                   <td className="px-4 py-2.5 font-medium text-ink-900">{k.name}</td>
                   <td className="px-3 py-2.5 max-sm:hidden"><code className="font-mono text-[12px] text-ink-600">{k.key_prefix}…</code></td>
                   {isAdmin && <td className="px-3 py-2.5 max-sm:hidden">{k.user_name}</td>}
-                  <td className="px-3 py-2.5 whitespace-nowrap text-ink-600 max-sm:hidden"><Tooltip content={fmtDateTime(k.created_at)}><span>{timeAgo(k.created_at)}</span></Tooltip></td>
+                  <td className="px-3 py-2.5 whitespace-nowrap text-ink-600 max-xl:hidden"><Tooltip content={fmtDateTime(k.created_at)}><span>{timeAgo(k.created_at)}</span></Tooltip></td>
                   <td className="px-3 py-2.5 whitespace-nowrap text-ink-600 max-sm:hidden">{k.last_used_at ? <Tooltip content={fmtDateTime(k.last_used_at)}><span>{timeAgo(k.last_used_at)}</span></Tooltip> : <span className="text-ink-300">Never</span>}</td>
                   <td className="px-3 py-2.5 whitespace-nowrap">{k.expires_at ? <Expiry date={k.expires_at} /> : <span className="text-ink-400">Never</span>}</td>
                   <td className="px-3 py-2.5 text-right">{canWrite && <Button size="sm" icon={Trash2} onClick={() => void revoke(k)}>Revoke</Button>}</td>

@@ -205,7 +205,7 @@ const slaPolicies: { id: number; name: string; description: string; response: Ta
     response: { low: 480, medium: 240, high: 60, critical: 30 }, resolve: { low: 4320, medium: 2880, high: 1440, critical: 480 },
   },
   {
-    id: 2, name: "Extended hours", description: "Around-the-clock targets for clients with after-hours coverage.", pause_on_hold: true, is_default: false, escalate_to: [],
+    id: 2, name: "Extended hours", description: "Faster targets for clients on the premium agreement.", pause_on_hold: true, is_default: false, escalate_to: [],
     response: { low: 240, medium: 120, high: 30, critical: 15 }, resolve: { low: 2880, medium: 1440, high: 480, critical: 240 },
   },
 ];

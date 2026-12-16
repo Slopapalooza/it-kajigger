@@ -8,7 +8,7 @@ import { Badge, Button, Card, Checkbox, cx, DL, ErrorNote, Field, IconButton, In
 import { api, ApiError, errorMessage } from "@/lib/api";
 import { daysUntil, fmtDate, fmtDateTime, httpUrl, plural, timeAgo } from "@/lib/format";
 import { useScope } from "@/lib/scope";
-import { AdminOnly, CopyButton, SettingRow } from "../shared";
+import { AdminOnly, CopyButton } from "../shared";
 
 type Challenge = "http-01" | "tls-alpn-01" | "dns-01";
 type HttpsConfig = {
@@ -125,18 +125,17 @@ function HttpsPage() {
       <PageHeader
         icon={Lock}
         title="HTTPS"
-        subtitle={<>Browsers and agents reach this server at <strong>{data.address.current || "an address that is not set"}</strong></>}
       />
       <StatusCard data={data} />
       {shown && <OrderCard key={shown} id={shown} onClose={() => setShown(null)} onFinished={refresh} />}
       <div className={cx("grid items-start gap-4", (switched || data.orders.length > 0) && "xl:grid-cols-[minmax(0,1fr)_380px]")}>
-        <div className="space-y-4">
+        <div className="min-w-0 space-y-4">
           {readyToSwitch && <SwitchCard data={data} onChanged={update} />}
           <SetupCard data={data} onSaved={update} onStarted={(id) => { setShown(id); refresh(); }} />
           <CertificatesCard data={data} onChanged={update} />
           {switched && <SwitchCard data={data} onChanged={update} />}
         </div>
-        <div className="space-y-4">
+        <div className="min-w-0 space-y-4">
           {switched && <AgentsCard data={data} onChanged={update} />}
           <OrdersCard orders={data.orders} shown={shown} onShow={setShown} />
         </div>
@@ -153,7 +152,7 @@ function StatusCard({ data }: { data: HttpsStatus }) {
   const switched = data.address.overridden && data.address.https;
   const proxied = data.address.https && !data.address.overridden;
   let icon = <Info className="size-5 shrink-0 text-ink-400" />;
-  let headline: ReactNode = <>This server is reached over plain http. Get a certificate below, then switch to https.</>;
+  let headline: ReactNode = <>This server is reached over plain http{data.address.current ? <> at <strong>{data.address.current}</strong></> : null}. Get a certificate below, then switch to https.</>;
   if (switched) {
     icon = <ShieldCheck className="size-5 shrink-0 text-emerald-600" />;
     headline = <>Browsers and agents connect over https at <strong>{data.address.current}</strong>.</>;
@@ -679,12 +678,15 @@ function AgentsCard({ data, onChanged }: { data: HttpsStatus; onChanged: (st: Ht
         <RemoteKeyLine remote={r} address={data.address.current} />
       </div>
       <div className="mt-2 divide-y divide-ink-100 border-t border-ink-100">
-        <SettingRow stack label="HTTPS only" help="Refuse plain http for agents, the API, and remote sessions too, not only browsers.">
-          <Switch checked={cfg.https_only} disabled={!!busy} onChange={(v) => void toggle("https_only", v)} />
-        </SettingRow>
-        <SettingRow stack label="HSTS" help="Browsers remember for a year to use only https for this name. Turn it on once https works well.">
-          <Switch checked={cfg.hsts} disabled={!!busy} onChange={(v) => void toggle("hsts", v)} />
-        </SettingRow>
+        {([
+          ["https_only", "HTTPS only", "Refuse plain http for agents, the API, and remote sessions too, not only browsers."],
+          ["hsts", "HSTS", "Browsers remember for a year to use only https for this name. Turn it on once https works well."],
+        ] as const).map(([k, label, text]) => (
+          <div key={k} className="py-3">
+            <Switch checked={cfg[k]} disabled={!!busy} onChange={(v) => void toggle(k, v)} label={<span className="font-medium text-ink-900">{label}</span>} />
+            <p className="mt-0.5 ml-[46px] text-[12.5px] leading-snug text-ink-500">{text}</p>
+          </div>
+        ))}
       </div>
     </Card>
   );

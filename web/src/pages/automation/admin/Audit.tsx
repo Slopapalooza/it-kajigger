@@ -70,15 +70,24 @@ const ENTITY_TYPES: { value: string; label: string; href?: (id: string, clientId
 const typeInfo = (t: string) => ENTITY_TYPES.find((x) => x.value === t);
 /** A record type the list above does not name: "jit_catalog_item" reads "Admin access catalog item". */
 const typeLabel = (t: string) => typeInfo(t)?.label ?? sentence(t.replace(/^jit[._]/, "admin access "));
-/** "desktop_preview.view" reads "Desktop preview view", "jit.qr_approve" reads "Admin access: qr approve". */
-const actionLabel = (a: string) => (a.startsWith("jit.") ? `Admin access: ${sentence(a.slice(4)).toLowerCase()}` : sentence(a));
+/** Actions whose key does not read well as a sentence. */
+const ACTION_LABEL: Record<string, string> = {
+  login: "Sign-in", logout: "Sign-out", ack: "Acknowledge", view_secret: "Reveal secret", update_agent: "Update agent",
+  ghost_open: "Open Ghost Shell", ghost_terminal: "Ghost Shell terminal", ghost_renew: "Renew Ghost Shell", ghost_change: "Change in Ghost Shell",
+  remote_request: "Remote: request", remote_launch: "Remote: launch", remote_connect: "Remote: connect", remote_disconnect: "Remote: disconnect",
+  remote_end: "Remote: end", remote_refused: "Remote: refused", remote_transfer: "Remote: file transfer",
+  bitlocker_enable: "Turn on BitLocker", "desktop_preview.view": "View desktop preview", "desktop_preview.capture": "Capture desktop preview",
+  accounting_link: "Link in accounting", maintenance: "Maintenance mode",
+};
+/** "stop_monitoring" reads "Stop monitoring", "jit.qr_approve" reads "Admin access: qr approve". */
+const actionLabel = (a: string) => ACTION_LABEL[a] ?? (a.startsWith("jit.") ? `Admin access: ${sentence(a.slice(4)).toLowerCase()}` : sentence(a));
 function sentence(s: string): string {
   const words = s.replace(/[._]+/g, " ").trim().toLowerCase();
   return words.charAt(0).toUpperCase() + words.slice(1);
 }
 
 const ACTION_TONE: Record<string, Tone> = {
-  create: "green", update: "blue", delete: "red", archive: "yellow", restore: "green", login: "gray", run: "purple", revoke: "red", reveal: "yellow",
+  create: "green", update: "blue", delete: "red", archive: "yellow", restore: "green", login: "gray", run: "purple", revoke: "red", reveal: "yellow", view_secret: "yellow",
   approve: "green", reject: "red", isolate: "red", release: "green", stop_monitoring: "yellow", resume_monitoring: "green",
 };
 

@@ -224,7 +224,7 @@ function NotificationsPage() {
             <table className="w-full border-collapse text-left text-[13.5px]">
               <thead>
                 <tr className="border-b border-ink-100 bg-ink-50/60 text-[11px] font-semibold tracking-wider whitespace-nowrap text-ink-500 uppercase">
-                  <th className="px-4 py-2">Channel</th><th className="px-3 py-2">Type</th><th className="px-3 py-2">Sends to</th><th className="px-3 py-2">Minimum severity</th>
+                  <th className="px-4 py-2">Channel</th><th className="px-3 py-2 max-md:hidden">Type</th><th className="px-3 py-2 max-sm:hidden">Sends to</th><th className="px-3 py-2 max-sm:hidden">Minimum severity</th>
                   <th className="w-24 px-3 py-2">Enabled</th><th className="w-44 px-3 py-2" />
                 </tr>
               </thead>
@@ -236,9 +236,9 @@ function NotificationsPage() {
                     <Fragment key={c.id}>
                       <tr className={result ? "" : "border-b border-ink-100 last:border-0"}>
                         <td className="px-4 py-2.5 font-medium text-ink-900">{c.name}</td>
-                        <td className="px-3 py-2.5"><span className="inline-flex items-center gap-1.5 whitespace-nowrap"><t.icon className="size-4 text-ink-400" />{t.label}</span></td>
-                        <td className="max-w-xs truncate px-3 py-2.5">{destination(c)}</td>
-                        <td className="px-3 py-2.5"><StatusBadge value={c.min_severity} tones={severityTone} /></td>
+                        <td className="px-3 py-2.5 max-md:hidden"><span className="inline-flex items-center gap-1.5 whitespace-nowrap"><t.icon className="size-4 text-ink-400" />{t.label}</span></td>
+                        <td className="max-w-40 truncate px-3 py-2.5 max-sm:hidden xl:max-w-xs">{destination(c)}</td>
+                        <td className="px-3 py-2.5 max-sm:hidden"><StatusBadge value={c.min_severity} tones={severityTone} /></td>
                         <td className="px-3 py-2.5"><Switch checked={c.enabled} onChange={(v) => void toggle(c, v)} /></td>
                         <td className="px-3 py-2.5">
                           <div className="flex items-center justify-end gap-1">

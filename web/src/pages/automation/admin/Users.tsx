@@ -273,7 +273,7 @@ function UsersPage() {
                 <tr className="border-b border-ink-100 bg-ink-50/60 text-[11px] font-semibold tracking-wider whitespace-nowrap text-ink-500 uppercase">
                   <th className="px-4 py-2">Technician</th><th className="px-3 py-2">Role</th>{!single && <th className="px-3 py-2 max-sm:hidden">Clients</th>}
                   <th className="px-3 py-2 max-sm:hidden">Sign-in</th><th className="px-3 py-2 max-sm:hidden">Status</th>
-                  <th className="px-3 py-2 max-sm:hidden">Last sign-in</th><th className="w-12 px-3 py-2" />
+                  <th className="px-3 py-2 max-xl:hidden">Last sign-in</th><th className="w-12 px-3 py-2" />
                 </tr>
               </thead>
               <tbody>
@@ -313,7 +313,7 @@ function UsersPage() {
                         </span>
                       </td>
                       <td className="px-3 py-2.5 max-sm:hidden"><Badge tone={u.disabled ? "gray" : "green"} dot>{u.disabled ? "Disabled" : "Active"}</Badge></td>
-                      <td className="px-3 py-2.5 whitespace-nowrap text-ink-600 max-sm:hidden">
+                      <td className="px-3 py-2.5 whitespace-nowrap text-ink-600 max-xl:hidden">
                         {u.last_login_at ? <Tooltip content={fmtDateTime(u.last_login_at)}><span>{timeAgo(u.last_login_at)}</span></Tooltip> : <span className="text-ink-300">Never</span>}
                       </td>
                       <td className="px-3 py-2.5 text-right"><RowMenu label={`Actions for ${u.name}`} items={menu} /></td>

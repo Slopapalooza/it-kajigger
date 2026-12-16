@@ -164,10 +164,55 @@ function search(ctx: Ctx) {
   return { results: results.slice(0, 25) };
 }
 
+/** The server's permission catalog (server/internal/auth/perms.go), in the role editor's order. */
+const permissions = [
+  {"key": "tickets.view", "group": "Service desk", "label": "View tickets", "help": "Tickets, replies, time, and attachments.", "write": false},
+  {"key": "tickets.edit", "group": "Service desk", "label": "Work on tickets", "help": "Create, reply, log time, assign, change status, and merge.", "write": true},
+  {"key": "tickets.delete", "group": "Service desk", "label": "Delete tickets", "help": "Remove a ticket with its replies and attachments.", "write": true},
+  {"key": "canned_replies.manage", "group": "Service desk", "label": "Manage shared canned replies", "help": "Create, change, and archive the canned replies every technician can insert. Anyone who works on tickets keeps personal ones.", "write": true},
+  {"key": "billing.view", "group": "Billing", "label": "View billing", "help": "Invoices, payments, quotes, agreements, unbilled work, and purchases.", "write": false},
+  {"key": "billing.edit", "group": "Billing", "label": "Manage billing", "help": "Create and send invoices and quotes, record payments and refunds, manage agreements and purchases.", "write": true},
+  {"key": "clients.edit", "group": "Clients", "label": "Manage clients", "help": "Create, edit, and archive clients. Creating clients needs access to all clients.", "write": true},
+  {"key": "docs.view", "group": "Documentation", "label": "View documentation", "help": "Contacts, vendors, knowledge base, files, domains, certificates, and licenses.", "write": false},
+  {"key": "docs.edit", "group": "Documentation", "label": "Edit documentation", "help": "Change those records.", "write": true},
+  {"key": "credentials.view", "group": "Documentation", "label": "See credentials", "help": "The list of stored credentials, without their secrets.", "write": false},
+  {"key": "credentials.reveal", "group": "Documentation", "label": "Reveal secrets", "help": "Show passwords, two-factor codes, notes, and license keys. Every reveal is in the audit log.", "write": true},
+  {"key": "credentials.edit", "group": "Documentation", "label": "Edit credentials", "help": "Create, change, and archive stored credentials.", "write": true},
+  {"key": "devices.view", "group": "Devices", "label": "View devices", "help": "Devices, alerts, patches, antivirus, software, jobs, backups, and activity.", "write": false},
+  {"key": "devices.manage", "group": "Devices", "label": "Manage devices", "help": "Device settings, approval, maintenance mode, alerts, patch approvals, enrollment, and agent updates.", "write": true},
+  {"key": "devices.run", "group": "Devices", "label": "Run on devices", "help": "Run scripts and device actions: reboot, scans, software installs.", "write": true},
+  {"key": "devices.isolate", "group": "Devices", "label": "Isolate devices", "help": "Lock a device down to IT-Kajigger and its allow list, and release it.", "write": true},
+  {"key": "remote.control", "group": "Devices", "label": "Remote control", "help": "Start ITKJ Remote sessions to see and control a device's screen.", "write": true},
+  {"key": "ghost.use", "group": "Devices", "label": "Use Ghost Shell", "help": "Open Ghost Shell workspaces: host tools and the terminal.", "write": true},
+  {"key": "desktop_preview.view", "group": "Devices", "label": "See desktop previews", "help": "Pictures of the signed-in user's screen on devices whose policy takes them, and Capture now. Viewing is in the audit log.", "write": false},
+  {"key": "recovery_keys.reveal", "group": "Devices", "label": "Reveal recovery keys", "help": "Show BitLocker recovery keys.", "write": true},
+  {"key": "devices.encrypt", "group": "Devices", "label": "Turn on BitLocker", "help": "Turn on BitLocker drive encryption. The recovery key is stored here before encryption starts.", "write": true},
+  {"key": "automation.edit", "group": "Devices", "label": "Edit automation", "help": "Scripts, policies, scheduled tasks, patch rules, and custom fields. These apply across clients.", "write": true, "all_clients": true},
+  {"key": "netbox.view", "group": "Infrastructure", "label": "View infrastructure", "help": "Sites, racks, devices, IPAM, and the rest in NetBox.", "write": false},
+  {"key": "netbox.edit", "group": "Infrastructure", "label": "Edit infrastructure", "help": "Create, change, and delete NetBox records.", "write": true},
+  {"key": "reports.view", "group": "Reports", "label": "Run reports", "help": "Run and export reports for the clients the technician can see.", "write": false},
+  {"key": "jit.view", "group": "Admin access", "label": "View admin access", "help": "Requests, leases, rules, the catalog, the blocklist, and the admin access audit trail.", "write": false},
+  {"key": "jit.approve", "group": "Admin access", "label": "Approve admin access", "help": "Approve, deny, renew, and revoke administrator access on devices.", "write": true},
+  {"key": "jit.technician", "group": "Admin access", "label": "Use Technician Mode and QR sign-in", "help": "Start Technician Mode on a device and approve temporary technician sign-ins.", "write": true},
+  {"key": "jit.policy", "group": "Admin access", "label": "Author admin access rules", "help": "Draft and simulate rules and manage the task and application catalog.", "write": true},
+  {"key": "jit.publish", "group": "Admin access", "label": "Publish admin access rules", "help": "Review and publish rules. Automatic approval for a whole client or every client needs a second person.", "write": true},
+  {"key": "jit.security", "group": "Admin access", "label": "Manage admin access security", "help": "Blocklist, exceptions, guardrails, emergency controls, and accepting a changed device key.", "write": true},
+  {"key": "admin", "group": "Administration", "label": "Administrator", "help": "Everything, including technicians, roles, settings, and integrations, on every client.", "write": true, "all_clients": true},
+];
+
 const roles = [
-  { id: 1, name: "Administrator", description: "Everything, including administration.", permissions: ["admin"], builtin: "admin", level: "admin", users: 1 },
-  { id: 2, name: "Technician", description: "Everything except administration and deleting tickets.", permissions: [], builtin: "technician", level: "technician", users: 3 },
-  { id: 3, name: "Read-only", description: "Sees everything, changes nothing.", permissions: [], builtin: "readonly", level: "readonly", users: 0 },
+  { id: 1, name: "Administrator", description: "Everything, including technicians, roles, settings, and integrations.", permissions: ["admin"], builtin: "admin", level: "admin", users: 1 },
+  // The built-in roles as migration 0077_access.sql seeds them, with the permissions added since.
+  {
+    id: 2, name: "Technician", description: "Works with clients, tickets, documentation, billing, and devices. Cannot change administration settings or delete tickets.",
+    permissions: ["tickets.view", "tickets.edit", "canned_replies.manage", "billing.view", "billing.edit", "clients.edit", "docs.view", "docs.edit", "credentials.view", "credentials.reveal", "credentials.edit",
+      "devices.view", "devices.manage", "devices.run", "devices.isolate", "remote.control", "ghost.use", "recovery_keys.reveal", "devices.encrypt", "automation.edit", "netbox.view", "netbox.edit", "reports.view"],
+    builtin: "technician", level: "technician", users: 3,
+  },
+  {
+    id: 3, name: "Read-only", description: "Sees what a technician sees but cannot change anything, reveal secrets, or run anything on devices.",
+    permissions: ["tickets.view", "billing.view", "docs.view", "credentials.view", "devices.view", "netbox.view", "reports.view"], builtin: "readonly", level: "readonly", users: 0,
+  },
 ];
 
 /** Server updates: this server runs the newest release, whose notes are its What's new entry. */
@@ -279,7 +324,7 @@ export function register() {
 
   get("/users", (c) => list(users, c, { search: ["name", "email"], defaultSort: "name" }));
   get("/users/:id", (c) => find(users, c.params.id!, "user"));
-  get("/roles", () => ({ items: roles, total: roles.length, permissions: [] }));
+  get("/roles", () => ({ items: roles, total: roles.length, permissions }));
 
   get("/clients", (c) => list(clientRows(), c, { search: ["name", "abbreviation", "city"], defaultSort: "name" }));
   on("POST", "/clients", (c) => {

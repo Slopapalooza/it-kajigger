@@ -250,14 +250,14 @@ function IdentityCard({ signing, onChanged }: { signing: Signing; onChanged: (s:
             ))}
             {row("Key", cert.key)}
             {row("Fingerprint", (
-              <span className="flex items-start gap-1.5">
-                <code className="font-mono text-[12px] leading-relaxed break-all text-ink-800">{grouped(cert.sha256)}</code>
+              <span className="flex items-start justify-between gap-1.5">
+                <code className="min-w-0 font-mono text-[12px] leading-relaxed break-all text-ink-800">{grouped(cert.sha256)}</code>
                 <CopyButton text={cert.sha256} variant="ghost" />
               </span>
             ))}
             {row("Thumbprint", (
-              <span className="flex items-start gap-1.5">
-                <Tooltip content="SHA-1, the value Windows shows as the certificate's thumbprint"><code className="font-mono text-[12px] leading-relaxed break-all text-ink-800">{grouped(cert.sha1)}</code></Tooltip>
+              <span className="flex items-start justify-between gap-1.5">
+                <Tooltip content="SHA-1, the value Windows shows as the certificate's thumbprint"><code className="min-w-0 font-mono text-[12px] leading-relaxed break-all text-ink-800">{grouped(cert.sha1)}</code></Tooltip>
                 <CopyButton text={cert.sha1} variant="ghost" />
               </span>
             ))}
@@ -548,7 +548,7 @@ function ModeCard({ signing, onChanged }: { signing: Signing; onChanged: (s: Sig
 
         <ModeOption mode="azure" selected={choice === "azure"} active={signing.mode === "azure"} onSelect={() => { setChoice("azure"); setError(null); }}>
           The server sends each file's digest to your Azure Artifact Signing account and gets back a publicly trusted signature in your organization's name.
-          For organizations and individual developers that pass Microsoft's identity validation; see who is eligible below.
+          For organizations and individual developers that pass Microsoft's identity validation.
         </ModeOption>
         {choice === "azure" && <AzureForm signing={signing} onChanged={onChanged} />}
         <ErrorNote error={error} />
@@ -560,7 +560,7 @@ function ModeCard({ signing, onChanged }: { signing: Signing; onChanged: (s: Sig
           so they cannot be uploaded here. Use "{MODE_TITLE.azure}", or sign with your token on your own computer and choose "{MODE_TITLE.presigned}".
         </p>
       </div>
-      <div className="mt-3 flex items-start gap-2.5 text-[12.5px] leading-relaxed text-ink-600">
+      {(choice === "azure" || signing.mode === "azure") && <div className="mt-3 flex items-start gap-2.5 text-[12.5px] leading-relaxed text-ink-600">
         <Cloud className="mt-0.5 size-4 shrink-0 text-ink-400" />
         <p>
           <span className="font-medium text-ink-800">Who can use Artifact Signing.</span> Microsoft validates the identity before it issues certificates.
@@ -568,7 +568,7 @@ function ModeCard({ signing, onChanged }: { signing: Signing; onChanged: (s: Sig
           New Zealand, Japan, South Korea, Singapore, Switzerland, Norway, and Israel, and to individual developers in the United States and Canada.
           It needs a paid Azure subscription (not a free, trial, or sponsored one). Microsoft sets the terms and prices and may change them; check Microsoft Learn before you sign up.
         </p>
-      </div>
+      </div>}
     </Card>
   );
 }

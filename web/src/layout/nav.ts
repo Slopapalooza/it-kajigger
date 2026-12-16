@@ -258,15 +258,18 @@ export const NAV: NavSection[] = [
     id: "admin", label: "Administration", icon: Settings,
     children: [
       { heading: "Access" },
-      { label: "Technicians", path: "/admin/users", icon: Users, admin: true, keywords: "users staff client access" },
-      { label: "Roles", path: "/admin/roles", icon: ShieldCheck, admin: true, keywords: "permissions" },
+      { label: "Technicians", path: "/admin/users", icon: Users, admin: true, keywords: "users staff accounts client access password two-factor 2fa totp reset disable sign-in" },
+      { label: "Roles", path: "/admin/roles", icon: ShieldCheck, admin: true, keywords: "permissions read-only access rights" },
       { label: "Single sign-on", path: "/admin/sso", icon: KeyRound, admin: true, keywords: "sso oidc entra okta login" },
       { label: "API keys", path: "/admin/api-keys", icon: KeySquare, admin: true, keywords: "api tokens integrations automation rest" },
       { heading: "Devices" },
       { label: "Remote access", path: "/admin/remote-access", icon: ScreenShare, admin: true, keywords: "itkj remote control relay rendezvous server key" },
       { label: "Code signing", path: "/admin/code-signing", icon: Signature, admin: true, keywords: "certificates authenticode timestamp azure artifact signing trusted signing publishers" },
-      { label: "Agent updates", path: "/admin/agent-updates", icon: CircleFadingArrowUp, perm: "devices.view", keywords: "rollout pilot version" },
-      { label: "Chocolatey packages", path: "/admin/packages", icon: PackageCheck, admin: true, keywords: "software catalog choco install" },
+      { label: "Agent updates", path: "/admin/agent-updates", icon: CircleFadingArrowUp, perm: "devices.view",
+        keywords: "rollout pilot version agent builds tray upload update automatically old builds cleanup keep delete superseded failed updates" },
+      // Retiring: install commands use deployment IDs now. Reached from client settings, and here to revoke old tokens.
+      { label: "Enrollment tokens", path: "/admin/installers", icon: KeySquare, admin: true, searchOnly: true, keywords: "enrollment tokens install commands revoke installers old" },
+      { label: "Chocolatey packages", path: "/admin/packages", icon: PackageCheck, admin: true, keywords: "software catalog choco install chocolatey for business license package sources repository feed internal community" },
       { label: "Backup monitoring", path: "/admin/backups", icon: DatabaseBackup, admin: true, keywords: "backups snmp traps trap receiver email address monitor defaults alert severity tickets" },
       // The kill switches live on the workspaces page (one place to change them); this is the Administration way in.
       { label: "Ghost Shell", path: "/ghost-workspaces", icon: Ghost, admin: true, keywords: "kill switch host tools terminal ghost shell settings" },

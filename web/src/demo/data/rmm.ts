@@ -1938,7 +1938,11 @@ export function register() {
     // A made-up public key, read from the rendezvous server's key file.
     effective_key: btoa(String.fromCharCode(...Array.from({ length: 32 }, (_, i) => hash(i, "remote-key") % 256))),
     key_source: "file", api_url: "https://kajigger.brightline-it.example", token_public_key: null, ready: true, not_ready_reason: null, devices_pending: 0,
-    devices_pending_offline: 0, config_changed_at: daysAgo(40), packages: null,
+    devices_pending_offline: 0, config_changed_at: daysAgo(40),
+    packages: {
+      remote: { version: REMOTE_VERSION, sha256: hash("remote-pkg").toString(16).padStart(8, "0").repeat(8), size: 6_291_456, created_at: daysAgo(14) },
+      viewer: { version: REMOTE_VERSION, sha256: hash("viewer-pkg").toString(16).padStart(8, "0").repeat(8), size: 7_340_032, created_at: daysAgo(14) },
+    },
   }));
   get("/rmm/remote/sessions", (c) => {
     const status = c.query.get("status");
