@@ -44,7 +44,7 @@ function ProfileCard({ canEdit }: { canEdit: boolean }) {
           ["Clients", user.role === "admin" || user.all_clients ? "All clients" : `${user.client_ids.length} selected`],
           ["Sign-in", user.has_password && user.sso_linked ? "Password or single sign-on" : user.has_password ? "Password" : "Single sign-on"],
         ]} />
-        <p className="text-xs text-ink-500">An administrator changes your email, role, and clients under Technicians.</p>
+        <p className="text-xs text-ink-500">An administrator changes your email, role, and clients under Administration › Technicians.</p>
         <ErrorNote error={error} />
         {canEdit && (
           <div className="flex justify-end border-t border-ink-100 pt-3.5">
@@ -83,7 +83,7 @@ function PasswordCard() {
   if (!user.has_password) {
     return (
       <Card title="Password">
-        <p className="text-[13px] text-ink-600">You sign in with single sign-on, so this account has no password. An administrator can set one under Technicians.</p>
+        <p className="text-[13px] text-ink-600">You sign in with single sign-on, so this account has no password. An administrator can set one under Administration › Technicians.</p>
       </Card>
     );
   }
@@ -320,12 +320,12 @@ export default function Account() {
         <ProfileCard canEdit />
         <PasswordCard />
         <div className="lg:col-span-2"><TwoFactorCard canEdit /></div>
-        {/* Administrators manage every key under Administration, API keys. */}
+        {/* Administrators manage every key under Administration › API keys. */}
         {!isAdmin && canWrite && <div className="lg:col-span-2"><ApiKeysPanel /></div>}
         {isAdmin && (
           <div className="lg:col-span-2">
             <Card title="API keys" actions={<Link to="/admin/api-keys"><Button size="sm" icon={KeyRound}>Manage API keys</Button></Link>}>
-              <p className="text-[13px] text-ink-600">Your keys and every technician's are under Administration, API keys.</p>
+              <p className="text-[13px] text-ink-600">Your keys and every technician's are under Administration › API keys.</p>
             </Card>
           </div>
         )}

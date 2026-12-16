@@ -7,7 +7,7 @@ import { PACKAGE_ID } from "../types";
 export default function ThirdPartySection() {
   return (
     <>
-      <PanelHeader title={updateKindLabel.software} help="Updates for applications installed with Chocolatey, from the Chocolatey community repository." />
+      <PanelHeader title={updateKindLabel.software} help="Newer versions of the Chocolatey packages installed on the device, from the package sources set under Administration › Chocolatey packages (the Chocolatey community repository by default)." />
       <WindowsOnlyNote what="Third-party updating through Chocolatey" />
       <Section sectionKey="third_party" title="Update settings">
         <BoolSetting
@@ -31,7 +31,7 @@ export default function ThirdPartySection() {
         <ScheduleSetting
           path="schedule"
           label={INSTALL_WINDOW}
-          help="When approved third-party updates are installed. Chocolatey upgrades never restart the device; one that needs a restart leaves the device waiting for one."
+          help="When approved third-party updates are installed. Devices that share an internet address start about 30 seconds apart, so the package source does not turn them away. Chocolatey upgrades never restart the device; one that needs a restart leaves the device waiting for one."
           types={["daily", "weekly", "monthly", "interval", "manual"]}
         />
         <SettingGroup title="Exclusions" />

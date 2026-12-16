@@ -117,7 +117,7 @@ function InstanceNote() {
         {data.enabled
           ? `Remote access is not set up for this server yet${data.not_ready_reason ? `: ${data.not_ready_reason.trim().replace(/[.\s]+$/, "")}` : ""}. These settings are saved, and take effect once the setup is finished.`
           : "Remote access is turned off for this server. These settings are saved, and take effect once it is switched on."}{" "}
-        {isAdmin ? <Link to={REMOTE_SETTINGS_PATH} className="font-semibold underline">Open the remote access settings</Link> : "An administrator does that under Administration, Remote access."}
+        {isAdmin ? <Link to={REMOTE_SETTINGS_PATH} className="font-semibold underline">Open the remote access settings</Link> : "An administrator does that under Administration › Remote access."}
       </span>
     </div>
   );

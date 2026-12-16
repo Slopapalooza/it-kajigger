@@ -36,7 +36,12 @@ type SectionContext = {
   overridden: boolean;
   parentName: string;
   set: (path: string[], v: unknown) => void;
+  /** The policy (with its parents) sets nothing in this section. */
+  empty: boolean;
 };
+
+const NOT_SET_SECTION = "This policy sets nothing here. Devices take these settings from the other policies of their folders, or the defaults shown.";
+const NOT_SET_ROW = "This policy does not set it. Devices take it from the other policies of their folders, or the default shown. Changing it sets it here.";
 const SectionCtx = createContext<SectionContext | null>(null);
 function useSection(): SectionContext {
   const v = useContext(SectionCtx);
@@ -87,6 +92,8 @@ export function Section({ sectionKey, title, description, children }: { sectionK
   };
   const set = (path: string[], v: unknown) =>
     p.setConfig((c) => (v === undefined ? deletePath(c, [sectionKey, ...path]) : setPath(isObj(c[sectionKey]) ? c : { ...c, [sectionKey]: {} }, [sectionKey, ...path], v)));
+  // Policies of a device's folders combine setting by setting, so one this policy leaves out comes from the others.
+  const empty = Object.keys(value).length === 0;
 
   return (
     <section className="rounded-xl border border-ink-200 bg-white shadow-card">
@@ -120,7 +127,8 @@ export function Section({ sectionKey, title, description, children }: { sectionK
         </div>
       </header>
       <div className={cx("divide-y divide-ink-100 px-4 py-1", hasParent && !overridden && "bg-ink-50/40")}>
-        <SectionCtx.Provider value={{ value, inherited, editable, overridden, parentName: p.parentName, set }}>{children}</SectionCtx.Provider>
+        {empty && <p className="py-2.5 text-[12.5px] text-ink-500">{NOT_SET_SECTION}</p>}
+        <SectionCtx.Provider value={{ value, inherited, editable, overridden, parentName: p.parentName, set, empty }}>{children}</SectionCtx.Provider>
       </div>
     </section>
   );
@@ -151,7 +159,8 @@ export function Setting<T = unknown>({ path, label, help, hint, stack, children,
 }) {
   const s = useSection();
   const parts = path.split(".");
-  const value = (getPath(s.value, parts) as T | undefined) ?? fallback;
+  const own = getPath(s.value, parts) as T | undefined;
+  const value = own ?? fallback;
   const inheritedValue = s.inherited ? ((getPath(s.inherited, parts) as T | undefined) ?? fallback) : undefined;
   const pick = (v: unknown) => (keys && isObj(v) ? Object.fromEntries(keys.filter((k) => k in v).map((k) => [k, v[k]])) : v);
   const differs = s.overridden && !isJsonEqual(pick(value) ?? null, pick(inheritedValue) ?? null);
@@ -180,9 +189,13 @@ export function Setting<T = unknown>({ path, label, help, hint, stack, children,
         </Tooltip>
       )}
     </span>
+  ) : own === undefined && !s.empty ? (
+    <Tooltip content={NOT_SET_ROW}>
+      <span className="rounded-full bg-ink-100 px-1.5 py-0.5 text-[11px] font-medium text-ink-500">Not set</span>
+    </Tooltip>
   ) : null;
   return (
-    <SettingRow label={label} tip={help} help={hint} marker={marker} stack={stack}>
+    <SettingRow label={label} tip={help} help={hint} marker={marker} stack={stack} alignStart>
       {children(value, (v) => s.set(parts, v), !s.editable)}
     </SettingRow>
   );
@@ -206,8 +219,7 @@ export function ChoiceSetting<T extends string>({ path, label, help, hint, optio
   return (
     <Setting<T> path={path} label={label} help={help} hint={shown} describe={describe} fallback={fallback}>
       {(v, set, disabled) => (
-        // A dropdown starts at the control column's left edge, like schedule and list controls; segmented choices sit right.
-        <div className={as === "select" ? "w-full" : "@xl:text-right"}>
+        <div className={as === "select" ? "w-full" : undefined}>
           {as === "select" ? (
             <Select className="w-full max-w-72" value={v ?? ""} disabled={disabled} onChange={(e) => set(e.target.value as T)}>
               {v === undefined && <option value="">Not set</option>}
@@ -303,6 +315,8 @@ export function SettingGroup({ title, help, description }: { title: string; help
 export function WindowsOnlyNote({ what }: { what: string }) {
   const { deviceClass } = usePolicy();
   if (deviceClass.startsWith("windows")) return null;
+  // An all-devices policy covers Windows devices too, so this is a fact rather than a warning.
+  if (deviceClass === "all") return <p className="mb-3 text-[12.5px] text-ink-500">Only Windows devices act on these settings.</p>;
   return (
     <div className="mb-3 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[13px] text-amber-900">
       {what} is carried out by the Windows agent. Devices on this policy's platform keep these settings but do not act on them.

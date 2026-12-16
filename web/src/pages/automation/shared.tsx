@@ -303,12 +303,14 @@ export function AdminOnly({ children }: { children: ReactNode }) {
 
 /**
  * A labeled setting: the name on the left, the control on the right. The row goes side by side only when it is itself
- * wide enough (a container query), so it also works in narrow panels such as the policy editor at 1024px.
+ * wide enough (a container query), so it also works in narrow panels such as the policy editor at 1024px. Controls sit at
+ * the right of their column; `alignStart` puts every control at the column's left edge instead, so switches, choices,
+ * numbers and dropdowns of different widths line up down a page (the policy editor).
  * `help` is a line under the name that is always visible (for warnings, units, limits and consequences); `tip` puts a
  * "?" after the name with an explanation of what the setting means (see HelpTip).
  */
-export function SettingRow({ label, help, tip, children, marker, stack }: {
-  label: ReactNode; help?: ReactNode; tip?: ReactNode; children: ReactNode; marker?: ReactNode; stack?: boolean;
+export function SettingRow({ label, help, tip, children, marker, stack, alignStart }: {
+  label: ReactNode; help?: ReactNode; tip?: ReactNode; children: ReactNode; marker?: ReactNode; stack?: boolean; alignStart?: boolean;
 }) {
   return (
     <div className="@container">
@@ -320,7 +322,7 @@ export function SettingRow({ label, help, tip, children, marker, stack }: {
           </div>
           {help && <p className="mt-0.5 text-[12.5px] leading-snug text-ink-500">{help}</p>}
         </div>
-        <div className={cx("min-w-0", !stack && "@xl:flex @xl:items-start @xl:justify-end")}>{children}</div>
+        <div className={cx("min-w-0", !stack && "@xl:flex @xl:items-start", !stack && !alignStart && "@xl:justify-end")}>{children}</div>
       </div>
     </div>
   );

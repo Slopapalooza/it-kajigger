@@ -40,11 +40,11 @@ type TypeInfo = {
   fields: ParamField[]; /** Checked by the agent on the device rather than by the server. */ agent?: boolean;
 };
 
-/** The Patch failed condition alerts for failed updates from this severity up when it does not say (as the server does). */
+/** The Update failed condition alerts for failed updates from this severity up when it does not say (as the server does). */
 const FAILED_DEFAULT = "important";
 const levelIndex = (v: unknown) => Math.max(0, PATCH_LEVELS.findIndex((l) => l.key === (typeof v === "string" ? v : FAILED_DEFAULT)));
 
-/** What a severity from Unspecified up covers, for the Patch failed condition. */
+/** What a severity from Unspecified up covers, for the Update failed condition. */
 function failedLevelText(v: unknown): string {
   const t = levelIndex(v);
   if (t === 0) return "Any update fails to install, third-party software included";
@@ -95,11 +95,11 @@ export const CONDITION_TYPES: Record<ConditionType, TypeInfo> = {
     fields: [{ key: "max_signature_age_days", label: "Definitions older than", kind: "number", suffix: "days", min: 1, max: 365 }],
   },
   patch_failed: {
-    label: "Patch failed", description: "An update failed to install. The alert lists the failed updates.", icon: RefreshCcw, defaultName: "Patch installation failed", defaultSeverity: "moderate",
+    label: "Update failed", description: "An update failed to install. The alert lists the failed updates.", icon: RefreshCcw, defaultName: "Update failed to install", defaultSeverity: "moderate",
     defaults: { min_severity: FAILED_DEFAULT },
     fields: [{
       key: "min_severity", label: "Alert for failed updates", kind: "level",
-      help: "Severities are rated as in a policy's Approval by severity: an unrated security update counts as Important, an unrated critical update as Critical. Third-party software updates have no rating (Unspecified). Without a setting, Important and above.",
+      help: "Severities are rated as in a policy's Approval by severity: an unrated security update counts as Important, an unrated critical update as Critical. Third-party updates have no rating (Unspecified). Without a setting, Important and above.",
     }],
   },
   service: {

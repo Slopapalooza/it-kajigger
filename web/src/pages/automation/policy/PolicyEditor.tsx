@@ -185,7 +185,10 @@ function Editor({ id }: { id: number }) {
     setSaveError(null);
   };
 
-  /** Short status for the section list: what a child policy changes, or how many items a list has. */
+  /**
+   * Short status for the section list: how many items a list has, and whether a child policy changes the section.
+   * Sections a child inherits unchanged show nothing; the note under the list says the rest follow the parent.
+   */
   const status = (s: SectionDef): { text: string; changed: boolean } | null => {
     if (s.list) {
       const own = getPath(config, s.list);
@@ -195,8 +198,7 @@ function Editor({ id }: { id: number }) {
       return { text: String(entries.length), changed: parentEffective !== null && mine > 0 };
     }
     if (!parentEffective) return null;
-    const overridden = (s.keys ?? []).some((k) => k in config);
-    return { text: overridden ? "Overridden" : "Inherited", changed: overridden };
+    return (s.keys ?? []).some((k) => k in config) ? { text: "Overridden", changed: true } : null;
   };
 
   const active = SECTIONS.find((s) => s.id === sectionId)!;
@@ -281,7 +283,7 @@ function Editor({ id }: { id: number }) {
 
       {tab === "settings" ? (
         waitingForParent ? (newParent.error ? <ErrorNote error={newParent.error} /> : <Loading label="Loading inherited settings" />) : (
-          <div className="grid items-start gap-4 lg:grid-cols-[264px_minmax(0,1fr)]">
+          <div className="grid items-start gap-4 lg:grid-cols-[280px_minmax(0,1fr)]">
             {/* On narrow screens the section list would push the settings far down, so it becomes a select. */}
             <Select aria-label="Policy section" className="lg:hidden" value={sectionId} onChange={(e) => setParam({ section: e.target.value })}>
               {SECTIONS.map((s) => {

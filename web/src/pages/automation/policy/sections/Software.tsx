@@ -95,7 +95,7 @@ export default function SoftwareSection() {
   };
   return (
     <>
-      <PanelHeader title="Software deployment" help="Chocolatey packages the agent keeps installed or removed on every device under this policy." />
+      <PanelHeader title="Software deployment" help="Chocolatey packages the agent keeps installed or removed on every device under this policy. Devices that share an internet address start their downloads about 30 seconds apart, so at a large office the last ones start later." />
       <WindowsOnlyNote what="Software deployment through Chocolatey" />
       {list.hasParent && <ListInheritanceNote parentName={list.parentName} noun="packages" />}
       <IdListView<ManagedPackage>

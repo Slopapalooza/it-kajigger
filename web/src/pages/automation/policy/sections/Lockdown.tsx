@@ -43,7 +43,7 @@ export default function LockdownSection() {
     <>
       <PanelHeader
         title="Lockdown"
-        description="Isolates a device from the network. Started from the device page, or automatically by the Antivirus section when a threat is found."
+        help="Isolates a device from the network. A technician starts it from the device page, or the Antivirus section starts it when a threat is found."
       />
       <WindowsOnlyNote what="Network lockdown (it uses Windows Firewall)" />
       <div className="mb-4 flex items-start gap-3 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3">
@@ -66,8 +66,8 @@ export default function LockdownSection() {
           emptyText="Nothing else is allowed. Only the IT-Kajigger server is reachable."
           validate={validateAllowEntry}
         />
-        <BoolSetting path="allow_dns" label="Allow DNS" help="Keeps name lookups working, which the device needs to reach this server or anything in the list by name." />
-        <BoolSetting path="allow_dhcp" label="Allow DHCP" help="Lets the device renew its IP address, so it stays on the network during a long lockdown." />
+        <BoolSetting path="allow_dns" fallback label="Allow DNS" help="Keeps name lookups working, which the device needs to reach this server or anything in the list by name." />
+        <BoolSetting path="allow_dhcp" fallback label="Allow DHCP" help="Lets the device renew its IP address, so it stays on the network during a long lockdown." />
         <TextSetting
           path="message"
           label="Message to the user"
