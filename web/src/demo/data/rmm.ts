@@ -748,8 +748,8 @@ export const alerts: AlertRow[] = [
   // Open and acknowledged.
   patchFailedAlert(SRA_WS103, "minor", hoursAgo(12.8), { acked: [PRIYA.id, hoursAgo(11)] }),
   patchFailedAlert(HVD_WS101, "minor", hoursAgo(13.8)),
-  alert(SRA_WS102, "reboot_pending", "cond:reboot-pending", "minor", "Restart pending", "A restart is pending for 1 day", hoursAgo(22 + SRA_WS102.id - 24)),
-  alert(BWL_LT202, "reboot_pending", "cond:reboot-pending", "minor", "Restart pending", "A restart is pending for 1 day", hoursAgo(22 + BWL_LT202.id - 24)),
+  alert(SRA_WS102, "reboot_pending", "cond:reboot-pending", "minor", "Restart pending", "A restart is pending", hoursAgo(22 + SRA_WS102.id - 24)),
+  alert(BWL_LT202, "reboot_pending", "cond:reboot-pending", "minor", "Restart pending", "A restart is pending", hoursAgo(22 + BWL_LT202.id - 24)),
   alert(SRA_FS01, "disk_free", "cond:disk-low", "major", "Low disk space", fsFree, hoursAgo(5), { acked: [MARCUS.id, hoursAgo(4)], data: { volume: "C:" } }),
   alert(null, "backup", "backup:3", "major", "Backup failed: Offsite copy of BWL-FS01", "Job finished with errors: 2 files could not be read because they were in use.", hoursAgo(7),
     { clientId: BWL_FS01.client_id, data: { backup_monitor_id: 3 } }),

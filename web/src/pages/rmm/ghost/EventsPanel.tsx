@@ -172,7 +172,7 @@ export default function EventsPanel({ ws }: { ws: Workspace }) {
               <div className="max-h-[420px] overflow-y-auto">
                 <table className="w-full text-[13px]">
                   <thead className="sticky top-0 bg-ink-50 text-left text-xs font-semibold whitespace-nowrap text-ink-600">
-                    <tr><th className="px-3 py-2">Level</th><th className="px-3 py-2">Date and time</th><th className="px-3 py-2">Source</th><th className="px-3 py-2">Event ID</th><th className="hidden px-3 py-2 lg:table-cell">Task category</th></tr>
+                    <tr><th className="px-3 py-2">Level</th><th className="px-3 py-2">Date and time</th><th className="px-3 py-2">Source</th><th className="px-3 py-2">Event ID</th><th className="hidden px-3 py-2 2xl:table-cell">Task category</th></tr>
                   </thead>
                   <tbody>
                     {rows.map((e) => {
@@ -183,7 +183,7 @@ export default function EventsPanel({ ws }: { ws: Workspace }) {
                           <td className="px-3 py-1.5 whitespace-nowrap tabular-nums text-ink-700">{fmtDateTime(e.time)}</td>
                           <td className="max-w-64 truncate px-3 py-1.5">{e.provider}</td>
                           <td className="px-3 py-1.5 font-mono text-[12.5px]">{e.event_id}</td>
-                          <td className="hidden px-3 py-1.5 text-ink-500 lg:table-cell">{e.task}</td>
+                          <td className="hidden px-3 py-1.5 text-ink-500 2xl:table-cell">{e.task}</td>
                         </tr>
                       );
                     })}

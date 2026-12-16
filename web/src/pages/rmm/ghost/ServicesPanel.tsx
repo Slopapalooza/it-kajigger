@@ -4,6 +4,7 @@ import { useMemo, useState } from "react";
 import { Badge, Button, Card, EmptyState, ErrorNote, Loading, Menu, type MenuItem } from "@/components/ui";
 import { SearchInput } from "@/components/table";
 import { useGhostRead, type Workspace } from "./api";
+import { ReadOnlyBadge } from "./parts";
 import { ChangeDialog, type ChangeRequest } from "./ChangeDialog";
 
 export type Service = {
@@ -62,7 +63,7 @@ export default function ServicesPanel({ ws }: { ws: Workspace }) {
   return (
     <div>
       <div className="mb-3.5 flex flex-wrap items-start justify-between gap-3">
-        <h2 className="flex items-center gap-2 text-xl font-semibold">Services{!canChange && <Badge>Read only</Badge>}</h2>
+        <h2 className="flex items-center gap-2 text-xl font-semibold">Services{!canChange && <ReadOnlyBadge />}</h2>
         <Button icon={RefreshCcw} loading={q.isFetching} onClick={() => void q.refetch()}>Refresh</Button>
       </div>
       <Card pad={false} className="overflow-hidden">

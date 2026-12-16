@@ -142,6 +142,43 @@ export default function SoftwareTab() {
   const updates = new Map((patches.data ?? []).filter((p) => p.kind === "software" && p.status !== "installed").map((p) => [p.update_id.toLowerCase(), p]));
   const updateFor = (s: Software) => (s.package_id ? updates.get(s.package_id.toLowerCase()) : undefined);
 
+  /** What can be done about a failed install, uninstall, or replace: fix Chocolatey, try again, see the job, or clear it. */
+  const failureActions = (f: SoftwareFailure) => (
+    <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+      {canRun && f.fix_package && (
+        <Button
+          size="sm" icon={ArrowUpCircle} loading={busy === `fix:${f.job_id}`}
+          title={`Updates ${f.fix_package}, which puts Chocolatey's packages on this device back in step`}
+          onClick={() => void onFailure(`fix:${f.job_id}`, async () => started(await fixFailure(f)))}
+        >
+          Update {f.fix_package}
+        </Button>
+      )}
+      {canRun && (
+        <Button
+          size="sm" icon={RotateCw} loading={busy === `retry:${f.job_id}`}
+          variant={f.fix_package ? "ghost" : undefined}
+          onClick={() => void onFailure(`retry:${f.job_id}`, async () => started(await retryFailure(f)))}
+        >
+          {f.action === "uninstall" ? "Try again" : "Install again"}
+        </Button>
+      )}
+      <Button size="sm" variant="ghost" onClick={() => openJob(f.job_id)}>View job</Button>
+      {canClear && (
+        <Button
+          size="sm" variant="ghost" icon={Eraser} loading={busy === `clear:${f.job_id}`}
+          title="Takes it off this list; the job stays in the job history"
+          onClick={() => void onFailure(`clear:${f.job_id}`, async () => {
+            await clearFailure(f);
+            toast(`${f.name}: failure cleared from the list`);
+          })}
+        >
+          Clear
+        </Button>
+      )}
+    </div>
+  );
+
   const columns: Column<Software>[] = [
     {
       key: "name", header: "Name",
@@ -156,15 +193,19 @@ export default function SoftwareTab() {
           )}
           {!!s.also?.length && <div className="mt-0.5 pl-6 text-[12px] text-ink-500">With {s.also.map((p) => p.name).join(", ")}</div>}
           {s.failure && (
-            <div className="mt-1 max-w-2xl min-w-72 pl-6 text-[12.5px] leading-snug text-red-800">
-              <span className="font-medium">{failureHeadline(s.failure)}</span> <Ago ts={s.failure.failed_at} />. {s.failure.reason}
-              {s.failure.source === "policy" && <span className="text-red-700/80"> {POLICY_RETRY}</span>}
+            <div className="mt-1 max-w-2xl min-w-72 pl-6">
+              <p className="text-[12.5px] leading-snug text-red-800">
+                <span className="font-medium">{failureHeadline(s.failure)}</span> <Ago ts={s.failure.failed_at} />. {s.failure.reason}
+                {s.failure.source === "policy" && <span className="text-red-700/80"> {POLICY_RETRY}</span>}
+              </p>
+              {/* The fix sits under the failure, so the row's own action column keeps its width. */}
+              {failureActions(s.failure)}
             </div>
           )}
         </div>
       ),
     },
-    { key: "publisher", header: "Publisher", wide: true, cell: (s) => s.publisher ?? dash },
+    { key: "publisher", header: "Publisher", className: "hidden xl:table-cell", cell: (s) => s.publisher ?? dash },
     {
       key: "version", header: "Version",
       cell: (s) => {
@@ -194,8 +235,9 @@ export default function SoftwareTab() {
         );
       },
     },
-    { key: "install_date", header: "Installed", wide: true, cell: (s) => (s.install_date ? <span className="whitespace-nowrap tabular-nums">{fmtDate(s.install_date)}</span> : dash) },
-    { key: "size_bytes", header: "Size", wide: true, cell: (s) => (s.size_bytes ? <span className="whitespace-nowrap tabular-nums">{fmtBytes(s.size_bytes)}</span> : dash) },
+    // The device page leaves the table less room than the Software inventory page: these two show only on wide screens.
+    { key: "install_date", header: "Installed", className: "hidden 2xl:table-cell", cell: (s) => (s.install_date ? <span className="whitespace-nowrap tabular-nums">{fmtDate(s.install_date)}</span> : dash) },
+    { key: "size_bytes", header: "Size", className: "hidden 2xl:table-cell", cell: (s) => (s.size_bytes ? <span className="whitespace-nowrap tabular-nums">{fmtBytes(s.size_bytes)}</span> : dash) },
     {
       key: "source", header: "Source", help: SOFTWARE_SOURCE_HELP,
       cell: (s) => (!s.source && s.failure ? (
@@ -211,44 +253,11 @@ export default function SoftwareTab() {
         </span>
       ) : dash),
     },
-    ...(canRun || (canClear && failed > 0) ? [{
-      key: "actions", header: "", className: "w-56 text-right",
-      cell: (s: Software) => s.failure ? (
-        <span className="inline-flex flex-wrap justify-end gap-1.5">
-          {canRun && s.failure.fix_package && (
-            <Button
-              size="sm" icon={ArrowUpCircle} loading={busy === `fix:${s.failure.job_id}`}
-              title={`Updates ${s.failure.fix_package}, which puts Chocolatey's packages on this device back in step`}
-              onClick={() => void onFailure(`fix:${s.failure!.job_id}`, async () => started(await fixFailure(s.failure!)))}
-            >
-              Update {s.failure.fix_package}
-            </Button>
-          )}
-          {canRun && (
-            <Button
-              size="sm" icon={RotateCw} loading={busy === `retry:${s.failure.job_id}`}
-              variant={s.failure.fix_package ? "ghost" : undefined}
-              onClick={() => void onFailure(`retry:${s.failure!.job_id}`, async () => started(await retryFailure(s.failure!)))}
-            >
-              {s.failure.action === "uninstall" ? "Try again" : "Install again"}
-            </Button>
-          )}
-          <Button size="sm" variant="ghost" onClick={() => openJob(s.failure!.job_id)}>Job</Button>
-          {canClear && (
-            <Button
-              size="sm" variant="ghost" icon={Eraser} loading={busy === `clear:${s.failure.job_id}`}
-              title="Takes it off this list; the job stays in the job history"
-              onClick={() => void onFailure(`clear:${s.failure!.job_id}`, async () => {
-                await clearFailure(s.failure!);
-                toast(`${s.failure!.name}: failure cleared from the list`);
-              })}
-            >
-              Clear
-            </Button>
-          )}
-        </span>
-      ) : !canRun ? null : (
-        <span className="inline-flex justify-end gap-1.5">
+    ...(canRun ? [{
+      key: "actions", header: "", className: "text-right",
+      // A row with a failure has its buttons under the failure; Uninstall is icon-only below 2xl.
+      cell: (s: Software) => (s.failure && !s.source ? null : (
+        <span className="inline-flex justify-end gap-1.5 whitespace-nowrap">
           {s.replace && (
             <Button size="sm" icon={Replace} variant={s.duplicates?.length ? undefined : "ghost"} onClick={() => setReplacing(s)} title={REPLACE_HELP}>
               Replace
@@ -257,14 +266,14 @@ export default function SoftwareTab() {
           {/* Uninstall goes through Chocolatey, so only Chocolatey packages offer it (a Store app has a package ID of its own). */}
           {s.source === "choco" && s.package_id && (
             <Button
-              size="sm" icon={Trash2}
+              size="sm" icon={Trash2} title="Uninstall" aria-label="Uninstall"
               onClick={() => void act("software_uninstall", { package: s.package_id }, { ask: { title: `Uninstall ${s.name}?`, message: <>The Chocolatey package <code>{s.package_id}</code> is removed from this device.</>, confirmLabel: "Uninstall", danger: true } })}
             >
-              Uninstall
+              <span className="max-2xl:hidden">Uninstall</span>
             </Button>
           )}
         </span>
-      ),
+      )),
     } satisfies Column<Software>] : []),
   ];
 
