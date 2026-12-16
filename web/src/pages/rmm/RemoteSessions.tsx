@@ -6,7 +6,7 @@ import { ScopeNote } from "@/layout/AppShell";
 import { useIsAdmin, useScope } from "@/lib/scope";
 import { useUrlList } from "./lists";
 import { FilterChip } from "./parts";
-import { isSessionOpen, OPEN_STATUSES, REMOTE_SETTINGS_PATH, SESSION_STATUSES, sessionStatusLabel, type RemoteSession } from "./remote";
+import { isSessionLive, OPEN_STATUSES, REMOTE_SETTINGS_PATH, SESSION_STATUSES, sessionStatusLabel, type RemoteSession } from "./remote";
 import { RemoteSessionsTable } from "./RemoteSessionsTable";
 
 const FILTER_KEYS = ["status", "device_id"] as const;
@@ -16,7 +16,7 @@ export default function RemoteSessions() {
   const isAdmin = useIsAdmin();
   const list = useUrlList<RemoteSession>("/rmm/remote/sessions", scope.query, { keys: FILTER_KEYS, refetchInterval: 10_000 });
   const f = list.filters;
-  const anyOpen = list.rows.some((s) => isSessionOpen(s.status));
+  const anyOpen = list.rows.some((s) => isSessionLive(s));
   const deviceLabel = f.device_id ? list.rows.find((s) => String(s.device_id) === f.device_id)?.device_name ?? `#${f.device_id}` : "";
   return (
     <>

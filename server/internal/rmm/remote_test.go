@@ -160,21 +160,21 @@ func TestRemoteSessionPerm(t *testing.T) {
 
 func TestLaunchURL(t *testing.T) {
 	const key = "OeVuKk5nlHiXp+APNn0Y3pC1Iwpwn44JGqrQCsWqmBw="
-	got := launchURL("123 456 789", "rmm.example.com:21116", key, "Abc123xyz", "eyJ2IjoxfQ.c2ln-_w")
+	got := launchURL("123 456 789", "rmm.example.com:21116", key, "Abc123xyz", "eyJ2IjoxfQ.c2ln-_w", "")
 	want := "itkj-remote-viewer://connect/123456789@rmm.example.com:21116?key=OeVuKk5nlHiXp%2BAPNn0Y3pC1Iwpwn44JGqrQCsWqmBw%3D&password=Abc123xyz&token=eyJ2IjoxfQ.c2ln-_w"
 	if got != want {
 		t.Fatalf("launchURL = %s, want %s", got, want)
 	}
 	// Prompt mode has no password.
-	if got := launchURL("123456789", "10.0.0.5:21116", "a2V5", "", "tok.sig"); got != "itkj-remote-viewer://connect/123456789@10.0.0.5:21116?key=a2V5&token=tok.sig" {
+	if got := launchURL("123456789", "10.0.0.5:21116", "a2V5", "", "tok.sig", ""); got != "itkj-remote-viewer://connect/123456789@10.0.0.5:21116?key=a2V5&token=tok.sig" {
 		t.Fatalf("prompt mode link = %s", got)
 	}
 	// An IPv6 rendezvous address keeps its brackets.
-	if got := launchURL("123456789", "[2001:db8::1]:21116", "", "", "tok.sig"); got != "itkj-remote-viewer://connect/123456789@[2001:db8::1]:21116?token=tok.sig" {
+	if got := launchURL("123456789", "[2001:db8::1]:21116", "", "", "tok.sig", ""); got != "itkj-remote-viewer://connect/123456789@[2001:db8::1]:21116?token=tok.sig" {
 		t.Fatalf("IPv6 link = %s", got)
 	}
 	// Whatever ends up in the key, password, or token survives a URL parser unchanged.
-	u, err := url.Parse(launchURL("123456789", "rmm.example.com:21116", key, "a b&c=d/é+", "t&k=1 2"))
+	u, err := url.Parse(launchURL("123456789", "rmm.example.com:21116", key, "a b&c=d/é+", "t&k=1 2", ""))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -183,6 +183,25 @@ func TestLaunchURL(t *testing.T) {
 	}
 	if q := u.Query(); q.Get("key") != key || q.Get("password") != "a b&c=d/é+" || q.Get("token") != "t&k=1 2" {
 		t.Fatalf("query values were not escaped correctly: %v", q)
+	}
+
+	// The device's name goes last, for the viewer's title (client patch 0105).
+	if got := launchURL("123456789", "10.0.0.5:21116", "a2V5", "", "tok.sig", "KJ-WIN11-TEST"); got != "itkj-remote-viewer://connect/123456789@10.0.0.5:21116?key=a2V5&token=tok.sig&name=KJ-WIN11-TEST" {
+		t.Fatalf("link with a name = %s", got)
+	}
+	for in, want := range map[string]string{
+		"Front desk & lobby":                     "Front desk & lobby",
+		" PC\u202e1\u0007\n ":                    "PC1",
+		strings.Repeat("é", remoteLinkNameMax+5): strings.Repeat("é", remoteLinkNameMax),
+		"\u2066\t": "",
+	} {
+		u, err := url.Parse(launchURL("123456789", "10.0.0.5:21116", "", "", "tok.sig", in))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, has := u.Query()["name"]; (want == "") != !has || (has && got[0] != want) {
+			t.Errorf("name %q in the link: %v, want %q", in, got, want)
+		}
 	}
 }
 

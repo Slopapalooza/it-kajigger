@@ -1,7 +1,8 @@
 // Banners across the top of every page: the demo notice (demo build only), maintenance mode (everyone), and for
-// administrators a new server release and a problem with the HTTPS certificate.
+// administrators a new server release, a newer agent build no rollout offers yet, and a problem with the HTTPS
+// certificate.
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { CloudDownload, FlaskConical, Lock, Wrench, X } from "lucide-react";
+import { CloudDownload, FlaskConical, Lock, Rocket, Wrench, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Link, useLocation } from "react-router";
 import { fmtDateTime, httpUrl } from "@/lib/format";
@@ -9,6 +10,8 @@ import { useAuthStatus, useIsAdmin, useScope } from "@/lib/scope";
 import { api } from "@/lib/api";
 import { PROBLEM_KEY } from "@/pages/automation/admin/Https";
 import { useUpdateStatus } from "@/pages/automation/admin/Updates";
+import { rolloutNeeded, useUpdatesOverview } from "@/pages/rmm/agentUpdates";
+import { plural } from "@/lib/format";
 
 export default function SystemBanners() {
   const isAdmin = useIsAdmin();
@@ -18,6 +21,7 @@ export default function SystemBanners() {
       <MaintenanceBanner />
       {isAdmin && <HttpsBanner />}
       {isAdmin && <UpdateBanner />}
+      {isAdmin && <RolloutBanner />}
     </>
   );
 }
@@ -95,6 +99,43 @@ function UpdateBanner() {
       </span>
       <Link to={scope.to("/admin/updates")} className="shrink-0 rounded-md bg-brand-600 px-2.5 py-1 font-semibold text-white hover:bg-brand-700">Update now</Link>
       <button type="button" onClick={hide} aria-label="Hide until the next release" title="Hide until the next release" className="shrink-0 rounded p-1 text-brand-700 hover:bg-brand-100">
+        <X className="size-4" />
+      </button>
+    </div>
+  );
+}
+
+const ROLLOUT_HIDE_KEY = "kj.rollout.hidden";
+
+/** After a server update brings a newer agent build: devices still run an older agent, and no rollout offers the new
+ * one yet. It can be hidden until the next agent version. */
+function RolloutBanner() {
+  const { data } = useUpdatesOverview({ refetchInterval: 10 * 60_000 });
+  const scope = useScope();
+  const onPage = useLocation().pathname.endsWith("/admin/agent-updates");
+  const [hidden, setHidden] = useState<string | null>(() => {
+    try {
+      return localStorage.getItem(ROLLOUT_HIDE_KEY);
+    } catch {
+      return null;
+    }
+  });
+  const need = rolloutNeeded(data);
+  if (!need || onPage || hidden === need.version) return null;
+  const hide = () => {
+    try {
+      localStorage.setItem(ROLLOUT_HIDE_KEY, need.version);
+    } catch { /* storage unavailable */ }
+    setHidden(need.version);
+  };
+  return (
+    <div role="status" className="flex shrink-0 items-center gap-3 border-b border-amber-200 bg-amber-50 px-4 py-2 text-[13px] text-amber-900 print:hidden">
+      <Rocket className="size-4 shrink-0" />
+      <span className="min-w-0 flex-1">
+        Agent <strong className="font-semibold">{need.version}</strong> is available, and {plural(need.behind, "device runs", "devices run")} an older agent. Start a rollout to update {need.behind === 1 ? "it" : "them"}, or have agents update automatically.
+      </span>
+      <Link to={scope.to("/admin/agent-updates")} className="shrink-0 rounded-md bg-amber-600 px-2.5 py-1 font-semibold text-white hover:bg-amber-700">Start a rollout</Link>
+      <button type="button" onClick={hide} aria-label="Hide until the next agent version" title="Hide until the next agent version" className="shrink-0 rounded p-1 text-amber-700 hover:bg-amber-100">
         <X className="size-4" />
       </button>
     </div>

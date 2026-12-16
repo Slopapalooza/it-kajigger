@@ -910,6 +910,8 @@ func (m *module) uploadRelease(w http.ResponseWriter, r *http.Request) error {
 		}
 		if ro != nil {
 			out["rollout"] = ro
+		} else if started := m.autoRollout(r.Context()); len(started) > 0 {
+			out["auto_rollout"] = started
 		}
 	}
 	if component == "agent" || component == "tray" {

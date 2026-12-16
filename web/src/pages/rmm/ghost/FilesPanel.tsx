@@ -1,26 +1,29 @@
 // Files panel: the device's local drives as SYSTEM sees them (agent protocol 11.4), so it works with nobody signed in.
 // A link shows its target and is opened only on a click; credential stores are listed, never read; every change
-// carries the size and time the technician saw, and the file moves only if they still hold.
+// carries what the technician saw, and the agent changes an item only if that still holds. Items can be selected
+// together, copied or cut and pasted elsewhere on the device, and text files open in an editor.
 import { useQueryClient } from "@tanstack/react-query";
 import {
-  ArrowDown, ArrowUp, ChevronDown, ChevronRight, Cloud, Copy, Download, File as FileIcon, Fingerprint, Folder, FolderUp, HardDrive, Info, Link2, Lock,
-  Pencil, RefreshCcw, ShieldCheck, Trash2, TriangleAlert, Upload, X,
+  ArrowDown, ArrowUp, ChevronDown, ChevronRight, ClipboardPaste, Cloud, Copy, Download, File as FileIcon, FileText, Fingerprint, Folder, FolderUp,
+  HardDrive, Info, Link2, Lock, Pencil, RefreshCcw, Ruler, Scissors, ShieldCheck, Trash2, TriangleAlert, Upload, X,
 } from "lucide-react";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { useSearchParams } from "react-router";
 import { Badge, Button, Card, cx, DL, Drawer, EmptyState, ErrorNote, Input, Loading, Menu, Meter, Modal, Tooltip, useDebounced, useFeedback, type MenuItem, type Tone } from "@/components/ui";
 import { SearchInput } from "@/components/table";
-import { api, ApiError, errorMessage } from "@/lib/api";
+import { ApiError, errorMessage } from "@/lib/api";
 import { copyText } from "@/lib/clipboard";
 import { fmtBytes, fmtDateTime } from "@/lib/format";
-import { ghostCall, useGhostRead, type CallResult, type Workspace } from "./api";
+import { ghostCall, useGhostRead, type Workspace } from "./api";
 import { ChangeDialog, outcomeMessage, type ChangeRequest } from "./ChangeDialog";
+import { setClip, useClip, type Clip } from "./files/clipboard";
+import { counted, downloadFile, expectOf, linkWords, MAX_BYTES, seen, uploadFile, type FileItem, type FileLink, type Summary } from "./files/common";
+import { DeleteDialog } from "./files/DeleteDialog";
+import { JobsStrip, useFileJobs } from "./files/jobs";
+import { PasteDialog } from "./files/PasteDialog";
+import { isTextName } from "./files/text";
+import { MAX_TEXT_BYTES, TextEditor } from "./files/TextEditor";
 
-export type FileLink = { type: "junction" | "symlink" | "mount" | "other"; target: string | null; follow: string | null; why_not: string | null };
-export type FileItem = {
-  name: string; path: string; kind: "file" | "folder" | "link"; folder: boolean; size: number | null; modified: string | null; created: string | null;
-  attributes: string[]; cloud_only: boolean; protected: string | null; link: FileLink | null;
-};
 type Listing = { path: string; parent: string | null; protected: string | null; items: FileItem[]; total: number; offset: number; truncated: boolean };
 type Drive = { name: string; path: string; kind: string; ready: boolean; label?: string | null; file_system?: string | null; size?: number | null; free?: number | null; error?: string };
 type Drives = { drives: Drive[]; refused: { name: string; why: string }[] };
@@ -38,41 +41,45 @@ type Properties = {
   version: Version | null; signature: Signature | null; content: string | null;
 };
 type Sort = "name" | "size" | "modified" | "type";
+type Selection = Map<string, FileItem>;
 
-/** The agent's limit, both ways. */
-const MAX_BYTES = 256 * 1024 * 1024;
 const PAGE = 200;
 
 const signatureWords: Record<Signature["state"], [string, Tone]> = {
   valid: ["Signed", "green"], unsigned: ["Not signed", "gray"], untrusted: ["Signed by an untrusted publisher", "red"], modified: ["Changed since it was signed", "red"],
   distrusted: ["Publisher is distrusted", "red"], expired: ["Signature expired", "yellow"], invalid: ["Signature is not valid", "red"], not_checked: ["Not checked", "gray"],
 };
-const linkWords: Record<FileLink["type"], string> = { junction: "Junction", symlink: "Symbolic link", mount: "Mount point", other: "Link" };
-
-/** What the technician saw of an item: the agent changes it only if this still holds. */
-export function expectOf(it: { kind: FileItem["kind"]; size: number | null; modified: string | null }) {
-  return { kind: it.kind, ...(it.kind === "file" ? { size: it.size ?? 0 } : {}), modified: it.modified };
-}
-
-function seen(it: { name: string; kind: FileItem["kind"]; size: number | null; modified: string | null }) {
-  const what = it.kind === "file" ? `a file of ${fmtBytes(it.size ?? 0)}` : it.kind === "folder" ? "a folder" : "a link";
-  return `${it.name} is still ${what}, modified ${fmtDateTime(it.modified) || "at an unknown time"}.`;
-}
 
 const typeOf = (it: FileItem) =>
   it.link ? linkWords[it.link.type] : it.folder ? "Folder" : it.name.includes(".") ? `${it.name.split(".").pop()!.toUpperCase()} file` : "File";
+
+/** A file whose content may be read: not a credential store, not only in the cloud. */
+const readable = (it: FileItem) => it.kind === "file" && !it.protected && !it.cloud_only;
+/** What can go on the clipboard to copy: not links (never copied), not credential stores, not cloud-only files. */
+const copyable = (it: FileItem) => !it.protected && !it.link && !(it.kind === "file" && it.cloud_only);
 
 export default function FilesPanel({ ws }: { ws: Workspace }) {
   const [sp, setSp] = useSearchParams();
   const path = sp.get("path") || null;
   const go = (p: string | null) => setSp(p ? { panel: "files", path: p } : { panel: "files" });
   const canChange = ws.write.includes("files");
+  // Copies, moves, whole-folder deletes, and folder sizes need an agent with them (ghost_files_tree).
+  const tree = ws.files_tree_supported !== false;
+  const newer = " (needs a newer agent)";
   const [transfers, setTransfers] = useState<Transfer[]>([]);
   const [shown, setShown] = useState<FileItem | null>(null);
   const [change, setChange] = useState<ChangeRequest | null>(null);
   const [renaming, setRenaming] = useState<FileItem | null>(null);
   const [uploading, setUploading] = useState(false);
+  const [editing, setEditing] = useState<FileItem | null>(null);
+  const [deleting, setDeleting] = useState<FileItem[] | null>(null);
+  const [pasting, setPasting] = useState(false);
+  const [working, setWorking] = useState(0);
+  const [selected, setSelected] = useState<Selection>(new Map());
+  const clip = useClip(ws.id);
+  const jobs = useFileJobs(ws.id, working > 0, tree);
   const { toast } = useFeedback();
+  useEffect(() => setSelected(new Map()), [path]);
 
   if (ws.files_supported === false) {
     return (
@@ -83,6 +90,7 @@ export default function FilesPanel({ ws }: { ws: Workspace }) {
     );
   }
 
+  const onWorking = (on: boolean) => setWorking((n) => Math.max(0, n + (on ? 1 : -1)));
   const download = (it: FileItem) => {
     const id = `${Date.now()}-${Math.random()}`;
     const update = (t: Partial<Transfer>) => setTransfers((all) => all.map((x) => (x.id === id ? { ...x, ...t } : x)));
@@ -100,53 +108,94 @@ export default function FilesPanel({ ws }: { ws: Workspace }) {
       if (it.link.follow) go(it.link.follow);
       else toast(`This link is not followed: ${it.link.why_not ?? "its target cannot be opened here"}`, "info");
     } else if (it.folder) go(it.path);
+    else if (readable(it) && isTextName(it.name) && (it.size ?? 0) <= MAX_TEXT_BYTES) setEditing(it);
     else setShown(it);
   };
-  const actions = (it: FileItem): MenuItem[] => {
-    const readable = it.kind === "file" && !it.protected && !it.cloud_only;
-    return [
-      ...(it.link ? [{ label: it.link.follow ? "Open the target" : "Target cannot be opened", icon: Link2, disabled: !it.link.follow, onSelect: () => open(it) }] : []),
-      { label: "Properties", icon: Info, onSelect: () => setShown(it) },
-      ...(it.kind === "file" ? [{ label: "Download", icon: Download, disabled: !readable, onSelect: () => download(it) }] : []),
-      ...(canChange ? [
-        "separator" as const,
-        { label: "Rename", icon: Pencil, disabled: !!it.protected, onSelect: () => setRenaming(it) },
-        { label: it.link ? "Delete the link" : "Delete", icon: Trash2, danger: true, disabled: !!it.protected, onSelect: () => setChange(deleteChange(it)) },
-      ] : []),
-    ];
+  const toClipboard = (mode: Clip["mode"], items: FileItem[]) => {
+    if (!tree) return;
+    const fit = items.filter((it) => (mode === "copy" ? copyable(it) : !it.protected));
+    if (!fit.length || !path) return;
+    setClip(ws.id, { mode, from: path, items: fit });
+    const left = items.length - fit.length;
+    toast(`${counted(fit.length, "item")} ${mode === "copy" ? "copied" : "cut"}. Open a folder and paste.${left ? ` ${counted(left, "item")} left out (links, protected or cloud-only items).` : ""}`, "info");
+  };
+  const remove = (items: FileItem[]) => {
+    const only = items[0];
+    if (items.length === 1 && only && (only.kind !== "folder" || !tree)) setChange(deleteChange(only));
+    else if (tree) setDeleting(items);
+  };
+  const actions = (it: FileItem): MenuItem[] => [
+    ...(it.link ? [{ label: it.link.follow ? "Open the target" : "Target cannot be opened", icon: Link2, disabled: !it.link.follow, onSelect: () => open(it) }] : []),
+    ...(it.kind === "file" ? [{ label: canChange ? "Open in the text editor" : "View as text", icon: FileText, disabled: !readable(it), onSelect: () => setEditing(it) }] : []),
+    { label: "Properties", icon: Info, onSelect: () => setShown(it) },
+    ...(it.kind === "file" ? [{ label: "Download", icon: Download, disabled: !readable(it), onSelect: () => download(it) }] : []),
+    "separator" as const,
+    { label: tree ? "Copy" : `Copy${newer}`, icon: Copy, disabled: !tree || !copyable(it), onSelect: () => toClipboard("copy", [it]) },
+    ...(canChange ? [
+      { label: tree ? "Cut" : `Cut${newer}`, icon: Scissors, disabled: !tree || !!it.protected, onSelect: () => toClipboard("cut", [it]) },
+      { label: "Rename", icon: Pencil, disabled: !!it.protected, onSelect: () => setRenaming(it) },
+      { label: it.link ? "Delete the link" : it.folder ? (tree ? "Delete the folder…" : "Delete the empty folder") : "Delete", icon: Trash2, danger: true, disabled: !!it.protected, onSelect: () => remove([it]) },
+    ] : []),
+  ];
+  const items = [...selected.values()];
+  const keys = (e: KeyboardEvent<HTMLDivElement>) => {
+    const t = e.target as HTMLElement;
+    if (t.closest("input:not([type=checkbox]), textarea, select, .cm-editor, [role=dialog], [role=menu]")) return;
+    const mod = e.ctrlKey || e.metaKey;
+    if (mod && e.key.toLowerCase() === "c" && items.length) { e.preventDefault(); toClipboard("copy", items); }
+    else if (mod && e.key.toLowerCase() === "x" && items.length && canChange) { e.preventDefault(); toClipboard("cut", items); }
+    else if (mod && e.key.toLowerCase() === "v" && clip && canChange && path && tree) { e.preventDefault(); setPasting(true); }
+    else if (e.key === "Delete" && items.length && canChange && (tree || items.length === 1)) { e.preventDefault(); remove(items); }
+    else if (e.key === "Escape" && items.length) setSelected(new Map());
   };
 
   return (
-    <div>
+    <div onKeyDown={keys}>
       <div className="mb-3.5 flex flex-wrap items-start justify-between gap-3">
         <h2 className="flex items-center gap-2 text-xl font-semibold">Files{!canChange && <Badge>Read only</Badge>}</h2>
       </div>
       <Card pad={false} className="overflow-hidden">
         <PathBar path={path} onGo={go} />
         {path ? (
-          <FolderView ws={ws} path={path} onGo={go} onOpen={open} actions={actions} onUpload={canChange ? () => setUploading(true) : undefined} />
+          <FolderView ws={ws} path={path} onGo={go} onOpen={open} actions={actions} onUpload={canChange ? () => setUploading(true) : undefined}
+            selected={selected} onSelected={setSelected} clip={tree ? clip : null} canChange={canChange} onPaste={() => setPasting(true)}
+            selectionBar={items.length > 0 && (
+              <div className="flex min-h-[53px] flex-wrap items-center gap-2 border-b border-brand-100 bg-brand-50/60 px-3 py-2.5 text-[13px]">
+                <span className="font-medium text-ink-800">{counted(items.length, "item")} selected</span>
+                {!tree && <span className="text-xs text-ink-500">Copy, cut, and deleting several items or whole folders need a newer agent on this device.</span>}
+                <Button size="sm" icon={Copy} disabled={!tree || !items.some(copyable)} onClick={() => toClipboard("copy", items)}>Copy</Button>
+                {canChange && <Button size="sm" icon={Scissors} disabled={!tree || items.every((it) => it.protected)} onClick={() => toClipboard("cut", items)}>Cut</Button>}
+                <Button size="sm" icon={Download} disabled={!items.some(readable)} onClick={() => items.filter(readable).forEach(download)}>Download files</Button>
+                {canChange && <Button size="sm" variant="danger" icon={Trash2} disabled={!tree && items.length > 1} onClick={() => remove(items)}>Delete…</Button>}
+                <Button size="sm" variant="ghost" icon={X} className="ml-auto" onClick={() => setSelected(new Map())}>Clear</Button>
+              </div>
+            )} />
         ) : (
           <DrivesView ws={ws} onGo={go} />
         )}
+        <JobsStrip workspaceId={ws.id} jobs={jobs.data ?? []} />
         {transfers.length > 0 && <Transfers list={transfers} onClear={() => setTransfers((all) => all.filter((t) => t.state === "running"))} />}
       </Card>
-      {shown && <PropertiesDrawer ws={ws} item={shown} onClose={() => setShown(null)} onDownload={download} />}
+      {shown && <PropertiesDrawer ws={ws} item={shown} canSize={tree} onClose={() => setShown(null)} onDownload={download} onEdit={(it) => { setShown(null); setEditing(it); }} />}
       {renaming && <RenameDialog ws={ws} item={renaming} onClose={() => setRenaming(null)} />}
       {uploading && path && <UploadDialog ws={ws} folder={path} onClose={() => setUploading(false)} />}
-      <ChangeDialog workspace={ws} request={change} onClose={() => setChange(null)} />
+      {editing && <TextEditor ws={ws} item={editing} canEdit={canChange} onClose={() => setEditing(null)} onDownload={download} />}
+      {deleting && <DeleteDialog ws={ws} items={deleting} jobs={jobs.data ?? []} onWorking={onWorking} onClose={() => { setDeleting(null); setSelected(new Map()); }} />}
+      {pasting && clip && path && <PasteDialog ws={ws} clip={clip} folder={path} jobs={jobs.data ?? []} onWorking={onWorking} onClose={() => setPasting(false)} />}
+      <ChangeDialog workspace={ws} request={change} onClose={() => setChange(null)} onDone={() => setSelected(new Map())} />
     </div>
   );
 }
 
 function deleteChange(it: FileItem): ChangeRequest {
-  const what = it.link ? `the ${linkWords[it.link.type].toLowerCase()} ${it.name}` : it.folder ? `the folder ${it.name}` : it.name;
+  const what = it.link ? `the ${linkWords[it.link.type].toLowerCase()} ${it.name}` : it.name;
   return {
     title: `Delete ${it.name}?`, danger: true, confirmLabel: "Delete", operation: "files.delete", params: { path: it.path }, expect: expectOf(it),
     impact: it.link
       ? <>Deletes {what} itself. What it points to ({it.link.target ?? "its target"}) is not touched.</>
       : it.folder
-        ? <>Deletes {what} from <span className="font-mono text-[12.5px]">{it.path}</span>. Only an empty folder is deleted; one with anything in it is left as it is.</>
-        : <><b className="font-semibold">There is no recycle bin here.</b> Deletes <span className="font-mono text-[12.5px]">{it.path}</span> for good. Programs that need it stop finding it.</>,
+        ? <>Deletes the folder <span className="font-mono text-[12.5px]">{it.path}</span> if it is empty; one with anything in it is left as it is. This device's agent deletes only empty folders.</>
+        : <><b className="font-semibold">There is no recycle bin here.</b> Deletes <span className="font-mono text-[12.5px]">{it.path}</span> for good. Programs that need it stop finding it.{it.cloud_only ? " It is only in the cloud, so it is deleted from the user's cloud storage too." : ""}</>,
     check: seen(it), done: `${it.name} deleted`,
   };
 }
@@ -231,21 +280,53 @@ function DrivesView({ ws, onGo }: { ws: Workspace; onGo: (p: string) => void }) 
   );
 }
 
-function FolderView({ ws, path, onGo, onOpen, actions, onUpload }: {
+function FolderView({ ws, path, onGo, onOpen, actions, onUpload, selected, onSelected, clip, canChange, onPaste, selectionBar }: {
   ws: Workspace; path: string; onGo: (p: string | null) => void; onOpen: (it: FileItem) => void; actions: (it: FileItem) => MenuItem[]; onUpload?: () => void;
+  selected: Selection; onSelected: (s: Selection) => void; clip: Clip | null; canChange: boolean; onPaste: () => void; selectionBar: ReactNode;
 }) {
   const [sort, setSort] = useState<Sort>("name");
   const [desc, setDesc] = useState(false);
   const [offset, setOffset] = useState(0);
   const [filter, setFilter] = useState("");
+  const [anchor, setAnchor] = useState<number | null>(null);
   const q = useDebounced(filter.trim(), 300);
-  useEffect(() => { setOffset(0); setFilter(""); }, [path]);
-  useEffect(() => setOffset(0), [q, sort, desc]);
+  useEffect(() => { setOffset(0); setFilter(""); setAnchor(null); }, [path]);
+  useEffect(() => { setOffset(0); setAnchor(null); }, [q, sort, desc]);
   const list = useGhostRead<Listing>(ws.id, "files.list", { path, offset, limit: PAGE, sort, desc, ...(q ? { q } : {}) });
   const data = list.data;
+  const page = data?.items ?? [];
+  const allOn = page.length > 0 && page.every((it) => selected.has(it.path));
+  const someOn = page.some((it) => selected.has(it.path));
+  const cut = clip?.mode === "cut" ? new Set(clip.items.map((it) => it.path.toLowerCase())) : null;
   const by = (s: Sort) => {
     if (sort === s) setDesc(!desc);
     else { setSort(s); setDesc(s === "modified" || s === "size"); }
+  };
+  const toggle = (i: number, shift: boolean) => {
+    const it = page[i];
+    if (!it) return;
+    const next = new Map(selected);
+    const on = !selected.has(it.path);
+    if (shift && anchor != null) {
+      for (let k = Math.min(anchor, i); k <= Math.max(anchor, i); k++) {
+        const x = page[k]!;
+        if (on) next.set(x.path, x);
+        else next.delete(x.path);
+      }
+    } else {
+      if (on) next.set(it.path, it);
+      else next.delete(it.path);
+    }
+    setAnchor(i);
+    onSelected(next);
+  };
+  const togglePage = () => {
+    const next = new Map(selected);
+    for (const it of page) {
+      if (allOn) next.delete(it.path);
+      else next.set(it.path, it);
+    }
+    onSelected(next);
   };
   const Head = ({ s, children, className }: { s: Sort; children: ReactNode; className?: string }) => (
     <th className={cx("px-3 py-2", className)}>
@@ -256,12 +337,19 @@ function FolderView({ ws, path, onGo, onOpen, actions, onUpload }: {
   );
   return (
     <div>
-      <div className="flex flex-wrap items-center gap-2 border-b border-ink-100 px-3 py-2.5">
+      {/* While items are selected, their actions take the toolbar's place, so the rows below do not move. */}
+      {selectionBar || <div className="flex min-h-[53px] flex-wrap items-center gap-2 border-b border-ink-100 px-3 py-2.5">
         <SearchInput value={filter} onChange={setFilter} placeholder="Find in this folder" />
         <Button size="sm" icon={RefreshCcw} loading={list.isFetching} onClick={() => void list.refetch()}>Refresh</Button>
         {onUpload && <Button size="sm" icon={Upload} disabled={!data || !!data.protected} onClick={onUpload}>Upload</Button>}
+        {clip && canChange && (
+          <Tooltip content={`${counted(clip.items.length, "item")} ${clip.mode === "copy" ? "copied" : "cut"} from ${clip.from}`}>
+            <Button size="sm" icon={ClipboardPaste} disabled={!data || !!data.protected} onClick={onPaste}>Paste {clip.items.length > 1 ? `${clip.items.length} items` : clip.items[0]?.name}</Button>
+          </Tooltip>
+        )}
+        {clip && <Button size="sm" variant="ghost" icon={X} aria-label="Empty the clipboard" onClick={() => setClip(ws.id, null)} />}
         {data && <span className="ml-auto text-[12.5px] text-ink-500">{data.total.toLocaleString()} {data.total === 1 ? "item" : "items"}{data.truncated ? ", the first 100,000 only" : ""}</span>}
-      </div>
+      </div>}
       {data?.protected && (
         <div className="flex items-center gap-2 border-b border-amber-100 bg-amber-50 px-4 py-2 text-[13px] text-amber-900">
           <Lock className="size-4 shrink-0" />This folder holds {data.protected}. Its files are listed here, never read or changed.
@@ -279,6 +367,9 @@ function FolderView({ ws, path, onGo, onOpen, actions, onUpload }: {
           <table className="w-full text-[13px]">
             <thead className="sticky top-0 z-10 bg-ink-50 text-left text-xs font-semibold text-ink-600">
               <tr>
+                <th className="w-8 py-2 pl-3">
+                  <input ref={(el) => { if (el) el.indeterminate = someOn && !allOn; }} type="checkbox" className="size-4 cursor-pointer accent-brand-600 align-middle" checked={allOn} onChange={togglePage} aria-label="Select everything on this page" />
+                </th>
                 <Head s="name">Name</Head>
                 <Head s="modified" className="hidden md:table-cell">Modified</Head>
                 <Head s="type" className="hidden lg:table-cell">Type</Head>
@@ -287,7 +378,10 @@ function FolderView({ ws, path, onGo, onOpen, actions, onUpload }: {
               </tr>
             </thead>
             <tbody>
-              {data.items.map((it) => <Row key={it.path} it={it} onOpen={onOpen} actions={actions(it)} />)}
+              {page.map((it, i) => (
+                <Row key={it.path} it={it} onOpen={onOpen} actions={actions(it)} selected={selected.has(it.path)} dim={!!cut?.has(it.path.toLowerCase())}
+                  onToggle={(shift) => toggle(i, shift)} />
+              ))}
             </tbody>
           </table>
         </div>
@@ -303,11 +397,17 @@ function FolderView({ ws, path, onGo, onOpen, actions, onUpload }: {
   );
 }
 
-function Row({ it, onOpen, actions }: { it: FileItem; onOpen: (it: FileItem) => void; actions: MenuItem[] }) {
-  const Icon = it.link ? Link2 : it.folder ? Folder : FileIcon;
+function Row({ it, onOpen, actions, selected, dim: cutAway, onToggle }: {
+  it: FileItem; onOpen: (it: FileItem) => void; actions: MenuItem[]; selected: boolean; dim: boolean; onToggle: (shift: boolean) => void;
+}) {
+  const Icon = it.link ? Link2 : it.folder ? Folder : isTextName(it.name) ? FileText : FileIcon;
   const dim = it.attributes.includes("hidden") || it.attributes.includes("system");
   return (
-    <tr className="group border-t border-ink-100 align-top hover:bg-ink-50">
+    <tr className={cx("group border-t border-ink-100 align-top", selected ? "bg-brand-50/70" : "hover:bg-ink-50", cutAway && "opacity-50")}>
+      <td className="w-8 py-1.5 pl-3">
+        <input type="checkbox" className="mt-0.5 size-4 cursor-pointer accent-brand-600" checked={selected} aria-label={`Select ${it.name}`}
+          onChange={(e) => onToggle((e.nativeEvent as MouseEvent).shiftKey === true)} />
+      </td>
       <td className="px-3 py-1.5">
         <button type="button" className="flex min-w-0 items-start gap-2 text-left" onClick={() => onOpen(it)}>
           <Icon className={cx("mt-0.5 size-4 shrink-0", it.folder || it.link ? "text-brand-600" : "text-ink-400")} />
@@ -335,14 +435,19 @@ function Row({ it, onOpen, actions }: { it: FileItem; onOpen: (it: FileItem) => 
 
 // ---------------------------------------------------------------- properties
 
-function PropertiesDrawer({ ws, item, onClose, onDownload }: { ws: Workspace; item: FileItem; onClose: () => void; onDownload: (it: FileItem) => void }) {
+function PropertiesDrawer({ ws, item, canSize, onClose, onDownload, onEdit }: {
+  ws: Workspace; item: FileItem; canSize: boolean; onClose: () => void; onDownload: (it: FileItem) => void; onEdit: (it: FileItem) => void;
+}) {
   const props = useGhostRead<Properties>(ws.id, "files.properties", { path: item.path });
   const [hash, setHash] = useState<{ sha256: string; size: number } | null>(null);
   const [hashing, setHashing] = useState(false);
   const [hashError, setHashError] = useState<unknown>(null);
+  const [size, setSize] = useState<Summary | null>(null);
+  const [sizing, setSizing] = useState(false);
+  const [sizeError, setSizeError] = useState<unknown>(null);
   const { toast } = useFeedback();
   const p = props.data;
-  const readable = item.kind === "file" && !item.protected && !item.cloud_only;
+  const canRead = readable(item);
   const computeHash = async () => {
     setHashing(true);
     setHashError(null);
@@ -356,11 +461,29 @@ function PropertiesDrawer({ ws, item, onClose, onDownload }: { ws: Workspace; it
       setHashing(false);
     }
   };
+  const computeSize = async () => {
+    setSizing(true);
+    setSizeError(null);
+    try {
+      const res = await ghostCall<Summary>(ws.id, "files.summary", { path: item.path });
+      if (res.status !== "ok" || !res.result) throw new ApiError(409, res.error ?? `The device answered ${res.status}`, res.status);
+      setSize(res.result);
+    } catch (e) {
+      setSizeError(e);
+    } finally {
+      setSizing(false);
+    }
+  };
   const sig = p?.signature;
   const v = p?.version;
   return (
     <Drawer open onClose={onClose} title={item.name} subtitle={<span className="font-mono text-xs break-all">{item.path}</span>}
-      footer={item.kind === "file" ? <Button icon={Download} disabled={!readable} onClick={() => onDownload(item)}>Download</Button> : undefined}>
+      footer={item.kind === "file" ? (
+        <>
+          <Button icon={FileText} disabled={!canRead} onClick={() => onEdit(item)}>Open in the text editor</Button>
+          <Button icon={Download} disabled={!canRead} onClick={() => onDownload(item)}>Download</Button>
+        </>
+      ) : undefined}>
       {props.isLoading ? <Loading label="Reading the file's properties" /> : props.error ? <ErrorNote error={props.error} /> : p ? (
         <div className="space-y-5">
           {(p.protected || p.cloud_only || p.content) && (
@@ -380,6 +503,26 @@ function PropertiesDrawer({ ws, item, onClose, onDownload }: { ws: Workspace; it
             ["Attributes", p.attributes.length ? p.attributes.map((a) => a.replace(/_/g, " ")).join(", ") : "none"],
             ...(p.links > 1 ? [["Hard links", `${p.links} names for the same file`] as [ReactNode, ReactNode]] : []),
           ]} />
+          {p.kind === "folder" && !p.link && canSize && (
+            <section>
+              <h3 className="mb-2 text-[13px] font-semibold tracking-wide text-ink-700 uppercase">What it holds</h3>
+              {size ? (
+                <DL items={[
+                  ["Size", `${fmtBytes(size.bytes)} (${size.bytes.toLocaleString()} bytes)`],
+                  ["Files", size.files.toLocaleString()],
+                  ["Folders", size.folders.toLocaleString()],
+                  ...(size.links ? [["Links", `${size.links.toLocaleString()} (not entered)`] as [ReactNode, ReactNode]] : []),
+                  ...(size.cloud_only ? [["Only in the cloud", counted(size.cloud_only, "file")] as [ReactNode, ReactNode]] : []),
+                  ...(size.protected_count ? [["Protected", counted(size.protected_count, "item")] as [ReactNode, ReactNode]] : []),
+                  ...(size.truncated ? [["Counted", `in part: ${size.truncated}`] as [ReactNode, ReactNode]] : []),
+                ]} />
+              ) : (
+                <Button size="sm" icon={Ruler} loading={sizing} onClick={() => void computeSize()}>Compute size</Button>
+              )}
+              {sizing && <p className="mt-1.5 text-xs text-ink-500">The device counts every file in it, without entering links; a large folder takes a while.</p>}
+              <ErrorNote error={sizeError} className="mt-2" />
+            </section>
+          )}
           {v && (
             <section>
               <h3 className="mb-2 text-[13px] font-semibold tracking-wide text-ink-700 uppercase">Version</h3>
@@ -413,7 +556,7 @@ function PropertiesDrawer({ ws, item, onClose, onDownload }: { ws: Workspace; it
                   <Button size="sm" variant="ghost" icon={Copy} aria-label="Copy the hash" onClick={() => void copyText(hash.sha256).then((ok) => toast(ok ? "Hash copied" : "The browser did not copy it", ok ? "success" : "error"))} />
                 </div>
               ) : (
-                <Button size="sm" icon={Fingerprint} loading={hashing} disabled={!readable} onClick={() => void computeHash()}>Compute SHA-256</Button>
+                <Button size="sm" icon={Fingerprint} loading={hashing} disabled={!canRead} onClick={() => void computeHash()}>Compute SHA-256</Button>
               )}
               {hashing && <p className="mt-1.5 text-xs text-ink-500">The device reads the whole file; a large one takes a while.</p>}
               <ErrorNote error={hashError} className="mt-2" />
@@ -569,76 +712,4 @@ function Transfers({ list, onClear }: { list: Transfer[]; onClear: () => void })
       </ul>
     </div>
   );
-}
-
-type DownloadStart = { status: string; error: string | null; transfer_id?: string; name?: string; size?: number; href?: string };
-
-/** Errors from a transfer route that answered with JSON. */
-async function transferError(res: Response): Promise<ApiError> {
-  let data: { error?: string; code?: string } | null = null;
-  try {
-    data = await res.json();
-  } catch {
-    data = null;
-  }
-  return new ApiError(res.status, data?.error ?? `The transfer failed (${res.status})`, data?.code);
-}
-
-function checkedHref(href: string | undefined, ws: Workspace) {
-  if (!href || !href.startsWith(`/api/v1/rmm/ghost/${ws.id}/files/`)) throw new ApiError(500, "The server's answer was not understood.");
-  return href;
-}
-
-/** Streams a file from the device through the server, then saves it in the browser. */
-export async function downloadFile(ws: Workspace, path: string, progress: (done: number, size: number) => void) {
-  const start = await api.post<DownloadStart>(`/rmm/ghost/${ws.id}/files/downloads`, { path });
-  if (start.status !== "ok") throw new ApiError(409, start.error ?? `The device answered ${start.status}`, start.status);
-  const size = start.size ?? 0;
-  progress(0, size);
-  const res = await fetch(checkedHref(start.href, ws), { credentials: "same-origin" });
-  if (!res.ok) throw await transferError(res);
-  const parts: BlobPart[] = [];
-  let done = 0;
-  if (res.body) {
-    const reader = res.body.getReader();
-    for (;;) {
-      const { done: end, value } = await reader.read();
-      if (end) break;
-      parts.push(value);
-      done += value.byteLength;
-      progress(done, size);
-    }
-  } else {
-    const b = await res.arrayBuffer();
-    parts.push(b);
-    done = b.byteLength;
-  }
-  if (done !== size) throw new ApiError(502, `The download stopped after ${fmtBytes(done)} of ${fmtBytes(size)}.`);
-  const url = URL.createObjectURL(new Blob(parts, { type: "application/octet-stream" }));
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = start.name ?? "download";
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 60_000);
-}
-
-type UploadStart = { status: string; error: string | null; transfer_id?: string; href?: string };
-
-/** Sends a file to the device's staging folder, then has it moved into place as a recorded change. */
-export async function uploadFile(ws: Workspace, path: string, file: File, expect: Record<string, unknown>): Promise<CallResult> {
-  if (file.size > MAX_BYTES) throw new ApiError(413, "Files larger than 256 MiB cannot be uploaded through Ghost Shell.");
-  const start = await api.post<UploadStart>(`/rmm/ghost/${ws.id}/files/uploads`, { path, size: file.size, expect });
-  if (start.status !== "ok") throw new ApiError(409, start.error ?? `The device answered ${start.status}`, start.status);
-  let res: Response;
-  try {
-    res = await fetch(checkedHref(start.href, ws), {
-      method: "PUT", body: file, credentials: "same-origin", headers: { "X-Requested-With": "kajigger", "Content-Type": "application/octet-stream" },
-    });
-  } catch {
-    throw new ApiError(0, "The upload was cut off. Nothing was changed on the device.");
-  }
-  if (!res.ok) throw await transferError(res);
-  return (await res.json()) as CallResult;
 }

@@ -174,7 +174,7 @@ function DuplicatesDialog({ open, onClose, items, loading, error }: { open: bool
       const reasons = [...failed].map(([why, names]) => `${names.join(", ")}: ${why}`).join(" ");
       toast(`${started ? `Replace started on ${plural(started, "device")}. ` : ""}Not started on ${reasons}`, "error");
     } else {
-      toast(`Replace started on ${plural(started, "device")}. Devices that are offline start when they reconnect.`);
+      toast(`Replace started on ${plural(started, "device")}. Devices on the same network take turns, so the Chocolatey repository does not turn them away; offline devices start when they reconnect.`);
     }
     if (started) onClose();
   };

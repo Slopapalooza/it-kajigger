@@ -22,8 +22,8 @@ import (
 )
 
 // The session flow. A session's password, token, and launch link are never logged and never written to the
-// audit log or the activity feed: the password exists only sealed in remote_sessions.password_enc until the
-// link is handed out, and the token and link exist only in the launch response.
+// audit log or the activity feed: the password exists only sealed in remote_sessions.password_enc, kept while the
+// session may still take a connection (remote_reconnect.go), and the token and link exist only in the launch response.
 
 const (
 	// remoteArmTimeout is how long the agent has to answer an arm request.
@@ -50,13 +50,15 @@ const (
 
 // The session as the API returns it. password_enc and module_id stay in the database. no_answer is true while a
 // launched session has had no connection reach the device for remoteNoAnswerSeconds (see that constant).
+// reconnecting is true while an ended session waits for its viewer to reconnect (remote_reconnect.go).
 var remoteSessionSelect = `select s.id::text as id, s.device_id, coalesce(d.display_name, d.hostname) as device_name, s.client_id,
 		(select c.name from clients c where c.id = s.client_id) as client_name, s.user_id,
 		coalesce((select u.name from users u where u.id = s.user_id), s.user_name) as user_name,
 		s.mode, s.reason, s.status, s.error, s.created_at, s.armed_at, s.launched_at, s.connected_at, s.ended_at, s.peer_ip, s.peer_name,
 		(select count(*) from remote_session_messages cm where cm.session_id = s.id) as chat_count,
 		(s.status = 'launched' and s.peer_ip is null and cardinality(s.conn_ids) = 0
-			and s.launched_at < now() - interval '` + strconv.Itoa(remoteNoAnswerSeconds) + ` seconds') as no_answer
+			and s.launched_at < now() - interval '` + strconv.Itoa(remoteNoAnswerSeconds) + ` seconds') as no_answer,
+		coalesce(s.status = 'ended' and s.reconnect_until > now() and s.password_enc is not null, false) as reconnecting
 	from remote_sessions s join devices d on d.id = s.device_id`
 
 func remoteConflict(code, msg string) *httpx.Error {
@@ -215,6 +217,11 @@ func (m *module) createRemoteSession(w http.ResponseWriter, r *http.Request) err
 			return err
 		}
 		replaced = tag.RowsAffected()
+		// The same goes for a session that lost its connection and was waiting for the viewer to reconnect.
+		if _, err := tx.Exec(ctx, `update remote_sessions set password_enc = null, reconnect_until = now()
+			where device_id = $1 and status = 'ended' and reconnect_until > now()`, deviceID); err != nil {
+			return err
+		}
 		return tx.QueryRow(ctx, `insert into remote_sessions(device_id, client_id, user_id, user_name, mode, reason, password_enc, ttl_seconds)
 			values($1,$2,$3,$4,$5,nullif($6,''),$7,$8) returning id::text`,
 			deviceID, clientID, u.ID, u.Name, mode, in.Reason, sealed, ttl).Scan(&sid)
@@ -418,9 +425,11 @@ func (m *module) launchRemoteSession(w http.ResponseWriter, r *http.Request) err
 			clientID = *client
 		}
 		deviceName = device
-		token := signRemoteToken(key, id, *moduleID, time.Now().Add(time.Duration(ttl)*time.Second), perm(deviceID), u.Name)
-		link = launchURL(*moduleID, ri.Rendezvous, ri.Key, password, token)
-		_, err = tx.Exec(ctx, `update remote_sessions set status = 'launched', launched_at = now(), password_enc = null where id = $1::text::uuid`, id)
+		// The token lasts as long as a session may, so the viewer can reconnect with it (remote_reconnect.go); the
+		// device takes it only while it is armed with this session's password, which is kept, sealed, until then.
+		token := signRemoteToken(key, id, *moduleID, time.Now().Add(remoteMaxConnected), perm(deviceID), u.Name)
+		link = launchURL(*moduleID, ri.Rendezvous, ri.Key, password, token, device)
+		_, err = tx.Exec(ctx, `update remote_sessions set status = 'launched', launched_at = now() where id = $1::text::uuid`, id)
 		return err
 	})
 	if err != nil {
@@ -451,9 +460,12 @@ func (m *module) endRemoteSession(w http.ResponseWriter, r *http.Request) error 
 	var deviceID int64
 	var clientID *int64
 	var deviceName string
-	err = m.a.DB.QueryRow(ctx, `update remote_sessions s set status = 'ended', ended_at = now(), password_enc = null,
+	// Also a session that lost its connection and is waiting for the viewer to reconnect (remote_reconnect.go).
+	err = m.a.DB.QueryRow(ctx, `update remote_sessions s set status = 'ended', ended_at = case when s.status = 'ended' then s.ended_at else now() end,
+			password_enc = null, reconnect_until = case when s.reconnect_until > now() then now() else s.reconnect_until end,
 			disconnect_until = now() + make_interval(secs => $2::int)
-		from devices d where d.id = s.device_id and s.id = $1::text::uuid and s.status in ('arming', 'armed', 'launched', 'connected')
+		from devices d where d.id = s.device_id and s.id = $1::text::uuid
+			and (s.status in ('arming', 'armed', 'launched', 'connected') or (s.status = 'ended' and s.reconnect_until > now() and s.password_enc is not null))
 		returning s.device_id, s.client_id, coalesce(d.display_name, d.hostname)`, id, remoteDisconnectSeconds).Scan(&deviceID, &clientID, &deviceName)
 	if errors.Is(err, pgx.ErrNoRows) {
 		// Already over, or it never existed (then the read below is a 404). A session can be marked ended
@@ -545,14 +557,19 @@ func (m *module) onRemoteState(ctx context.Context, c *agentConn, raw []byte) er
 		case others > 0 && own != moduleID:
 			slog.Warn("remote access: an arm answer named another device's remote ID", "device", c.deviceID, "session", sid)
 			return refuse("The device answered with the remote ID of another device. Check the device, then start a new session.")
-		case others > 0:
+		case others > 0 && m.sessionArming(ctx, sid):
 			m.a.LogActivity(ctx, app.Activity{DeviceID: c.deviceID, Kind: "remote.duplicate_id", Severity: "warning",
 				Message: fmt.Sprintf("Another device (%d in all) reports the same ITKJ Remote ID as this one, so a viewer may reach either. A cloned machine needs a new ID.", others),
 				Data:    map[string]any{"session_id": sid}})
 		}
-		// A session that is no longer arming (it timed out, was ended, or was replaced) stays as it is.
-		_, err := m.a.DB.Exec(ctx, `update remote_sessions set status = 'armed', armed_at = now(), module_id = $3
-			where id = $1::text::uuid and device_id = $2 and status = 'arming'`, sid, c.deviceID, moduleID)
+		// A session that is no longer arming (it timed out, was ended, or was replaced) stays as it is. A connected
+		// one was armed again so its viewer can reconnect (remote_reconnect.go).
+		_, err := m.a.DB.Exec(ctx, `update remote_sessions set
+				status = case when status = 'arming' then 'armed' else status end,
+				armed_at = case when status = 'arming' then now() else armed_at end,
+				module_id = case when status = 'arming' then $3 else module_id end,
+				rearmed_at = case when status = 'connected' then now() else rearmed_at end
+			where id = $1::text::uuid and device_id = $2 and status in ('arming', 'connected')`, sid, c.deviceID, moduleID)
 		return err
 	case "failed":
 		if m.transferAnswer(c.deviceID, sid, msg.Status, "", msg.Error) {
@@ -632,9 +649,12 @@ func (m *module) sweepRemoteSessions(ctx context.Context) {
 	for _, s := range run(`update remote_sessions set status = 'ended', ended_at = now(), password_enc = null, conn_ids = '{}'
 		where status = 'connected' and coalesce(connected_at, created_at) < now() - make_interval(secs => $1::int)
 		returning id::text, device_id`, int(remoteMaxConnected.Seconds())) {
+		// It was kept armed while connected (remote_reconnect.go).
+		m.hub.sendTo(s.deviceID, map[string]any{"type": "remote", "action": "disarm", "session_id": s.id})
 		m.a.LogActivity(ctx, app.Activity{DeviceID: s.deviceID, Kind: "remote.ended",
 			Message: "Remote control session closed after 12 hours without an end report", Data: map[string]any{"session_id": s.id}})
 	}
+	m.sweepReconnects(ctx)
 }
 
 // ---------------------------------------------------------------- inventory

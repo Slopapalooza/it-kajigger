@@ -13,6 +13,17 @@ use crate::safety::SystemChange;
 
 /// Scans Windows Update and Chocolatey, then sends `patches` inventory.
 pub async fn scan(ctx: &JobCtx) -> JobResult {
+    // `choco outdated` asks the package sources, so the Chocolatey for Business settings come first (not in safe
+    // mode, and only where Chocolatey is installed). The scan goes on without them when they fail.
+    if let Some(settings) = crate::choco_setup::from_payload(&ctx.job.payload) {
+        if let (Ok(permit), Ok(Some(choco))) = (ctx.core.safe.authorize("chocolatey settings"), crate::choco::locate())
+        {
+            if let Err(e) = crate::choco_setup::apply(ctx, &permit, &choco, &settings).await {
+                ctx.reporter
+                    .line(&format!("The Chocolatey settings could not be applied: {e}."));
+            }
+        }
+    }
     ctx.reporter.line("Scanning for missing updates...");
     match ctx.core.collect_and_send(Section::Patches).await {
         Ok(data) => {

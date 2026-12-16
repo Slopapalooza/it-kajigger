@@ -44,7 +44,7 @@ const (
 	// just before the connection was accepted must not end the session it belongs to.
 	remoteLostGraceSeconds = 20
 	// remoteLostText is recorded on a session whose connection the module no longer has.
-	remoteLostText = "The device no longer has this connection (ITKJ Remote restarted or the connection dropped)."
+	remoteLostText = "The device no longer has this connection (its user signed out or switched users, ITKJ Remote restarted, or the connection dropped)."
 )
 
 // GET /remote/v1/token-key. Over plain http, while the server address is https, the answer also names that address
@@ -330,7 +330,7 @@ type reportedSession struct {
 	id, status, deviceName string
 	deviceID               int64
 	clientID               *int64
-	serverEnded            bool // ended by a technician or replaced by a newer request (not by its own close report)
+	serverEnded            bool // ended by a technician, replaced by a newer request, or its reconnect window closed
 }
 
 func (s *reportedSession) client() int64 {
@@ -382,7 +382,8 @@ var remoteActiveStatuses = []string{"armed", "launched", "connected"}
 // use $3 and up for args), preferring a connected one, then one that is still open. nil when there is none.
 func (m *module) findReportedSession(ctx context.Context, src reportSource, cond string, args ...any) (*reportedSession, error) {
 	s := &reportedSession{}
-	err := m.a.DB.QueryRow(ctx, `select s.id::text, s.status, s.device_id, s.client_id, coalesce(d.display_name, d.hostname), s.disconnect_until is not null
+	err := m.a.DB.QueryRow(ctx, `select s.id::text, s.status, s.device_id, s.client_id, coalesce(d.display_name, d.hostname),
+			s.disconnect_until is not null or coalesce(s.reconnect_until <= now(), false)
 		from remote_sessions s join devices d on d.id = s.device_id
 		where `+remoteModuleMatch("$1", "$2")+` and (`+cond+`)
 		order by (s.status = 'connected') desc, (s.status in ('armed', 'launched')) desc, s.created_at desc limit 1`, append([]any{src.moduleID, src.deviceID}, args...)...).
@@ -565,8 +566,9 @@ func (m *module) dropLostConns(r *http.Request, src reportSource, exceptID strin
 			}
 			continue
 		}
-		tag, err := m.a.DB.Exec(ctx, `update remote_sessions set status = 'ended', ended_at = now(), password_enc = null, conn_ids = '{}', error = $2
-			where id = $1::text::uuid and status = 'connected'`, s.id, remoteLostText)
+		tag, err := m.a.DB.Exec(ctx, `update remote_sessions set status = 'ended', ended_at = now(), conn_ids = '{}', error = $2,
+				reconnect_until = now() + make_interval(secs => $3::int)
+			where id = $1::text::uuid and status = 'connected'`, s.id, remoteLostText, int(remoteReconnectWindow.Seconds()))
 		if err != nil {
 			return err
 		}
@@ -579,7 +581,7 @@ func (m *module) dropLostConns(r *http.Request, src reportSource, exceptID strin
 		}
 		m.a.Audit(r, "remote_disconnect", "remote_session", s.id, client, "The remote control connection to "+s.deviceName+" was lost: the device no longer reports it")
 		m.a.LogActivity(ctx, app.Activity{ClientID: client, DeviceID: s.deviceID, Kind: "remote.ended", Severity: "warning",
-			Message: "Remote control ended: the device no longer has the connection", Data: map[string]any{"session_id": s.id}})
+			Message: "Remote control lost its connection (the device's user may have signed out or switched users); the viewer may reconnect for 3 minutes", Data: map[string]any{"session_id": s.id}})
 	}
 	return nil
 }
@@ -634,7 +636,7 @@ func (m *module) remoteOpened(r *http.Request, src reportSource, rep remoteConnR
 			}
 		}
 		_, err = m.a.DB.Exec(ctx, `update remote_sessions set peer_ip = coalesce(peer_ip, nullif($4, '')), `+rememberConn+`
-			where id = $1::text::uuid and status = $5 and (status <> 'ended' or ended_at > now() - interval '1 hour')`,
+			where id = $1::text::uuid and status = $5 and (status <> 'ended' or coalesce(reconnect_until, ended_at + interval '1 hour') > now())`,
 			s.id, rep.ConnID, remoteMaxConns, rep.IP, s.status)
 	case connKick:
 		err = m.kickRemoteConn(ctx, s, rep, "A remote control connection arrived for a session that was already over; the device is being told to close it")
@@ -669,9 +671,11 @@ func (m *module) remotePeer(r *http.Request, src reportSource, rep remoteConnRep
 		return nil
 	}
 	var peerIP string
+	// The password stays (sealed): the device is kept armed with it while the session is connected, so a dropped
+	// connection can come back (remote_reconnect.go).
 	err = m.a.DB.QueryRow(ctx, `update remote_sessions set status = 'connected', connected_at = coalesce(connected_at, now()), ended_at = null,
-			peer_name = coalesce(nullif($2, ''), peer_name), password_enc = null, `+strings.ReplaceAll(strings.ReplaceAll(rememberConn, "$2", "$4"), "$3", "$5")+`
-		where id = $1::text::uuid and status = $3 and (status <> 'ended' or ended_at > now() - interval '1 hour')
+			reconnect_until = null, error = null, peer_name = coalesce(nullif($2, ''), peer_name), `+strings.ReplaceAll(strings.ReplaceAll(rememberConn, "$2", "$4"), "$3", "$5")+`
+		where id = $1::text::uuid and status = $3 and (status <> 'ended' or coalesce(reconnect_until, ended_at + interval '1 hour') > now())
 		returning coalesce(peer_ip, '')`, s.id, peerName, s.status, rep.ConnID, remoteMaxConns).Scan(&peerIP)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil // another report got there first
@@ -690,6 +694,7 @@ func (m *module) remotePeer(r *http.Request, src reportSource, rep remoteConnRep
 	m.a.Audit(r, "remote_connect", "remote_session", s.id, s.client(), "The device reported a remote control connection to "+s.deviceName+from)
 	m.a.LogActivity(ctx, app.Activity{ClientID: s.client(), DeviceID: s.deviceID, Kind: "remote.connected", Severity: "success",
 		Message: "Remote control " + verb + from, Data: map[string]any{"session_id": s.id, "peer_ip": peerIP, "peer_name": peerName}})
+	m.keepArmed(ctx, s.id)
 	return nil
 }
 
@@ -714,14 +719,15 @@ func (m *module) remoteClosed(r *http.Request, src reportSource, rep remoteConnR
 	if remoteConnEffect("close", s.status, s.serverEnded, left) != connEnd {
 		return nil
 	}
-	tag, err := m.a.DB.Exec(ctx, `update remote_sessions set status = 'ended', ended_at = now(), password_enc = null
-		where id = $1::text::uuid and status = 'connected'`, s.id)
+	// The viewer may reconnect for a while (remote_reconnect.go): the password stays until the window closes.
+	tag, err := m.a.DB.Exec(ctx, `update remote_sessions set status = 'ended', ended_at = now(), reconnect_until = now() + make_interval(secs => $2::int)
+		where id = $1::text::uuid and status = 'connected'`, s.id, int(remoteReconnectWindow.Seconds()))
 	if err != nil || tag.RowsAffected() == 0 {
 		return err
 	}
 	m.a.Audit(r, "remote_disconnect", "remote_session", s.id, s.client(), "The device reported the remote control connection to "+s.deviceName+" closed")
 	m.a.LogActivity(ctx, app.Activity{ClientID: s.client(), DeviceID: s.deviceID, Kind: "remote.ended",
-		Message: "Remote control disconnected", Data: map[string]any{"session_id": s.id}})
+		Message: "Remote control disconnected; the viewer may reconnect for 3 minutes", Data: map[string]any{"session_id": s.id}})
 	return nil
 }
 

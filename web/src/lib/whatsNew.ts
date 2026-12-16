@@ -18,6 +18,51 @@ export type WhatsNewRelease = { version: string; items: WhatsNewItem[] };
 
 export const WHATS_NEW: WhatsNewRelease[] = [
   {
+    version: "0.1.12",
+    items: [
+      {
+        title: "Patching shows what needs you",
+        body: "The Patching page lists pending and failed updates by default. Approved updates, which install in their window, are a click away under Status.",
+        to: "/patching",
+        link: "Open Patching",
+      },
+      {
+        title: "Failed software installs, without the alerts",
+        body: "A Chocolatey install that fails no longer opens an alert on each device. Failed installs are listed with the reason on the device's Software tab and in Software inventory, where you can try them again on several devices at once. Alerts already open for them are resolved.",
+        to: "/software-inventory",
+        link: "Open Software inventory",
+      },
+      {
+        title: "Chocolatey jobs take turns",
+        body: "Installs, updates, and scans that reach Chocolatey's repository now start a little apart for devices on the same network, and further apart after the repository turns one away, so it stops refusing downloads when many devices ask at once. A job waiting its turn says when it starts.",
+      },
+      {
+        title: "Chocolatey for Business",
+        body: "Upload a Chocolatey for Business license and add your own package sources under Chocolatey packages, with the community repository on or off. Devices put the license in place and use the sources before each Chocolatey job, from agent 0.1.35.",
+        to: "/admin/packages",
+        link: "Open Chocolatey packages",
+        admin: true,
+      },
+      {
+        title: "Copy, move, delete, and edit in the Files panel",
+        body: "Ghost Shell's Files panel selects several items at once and copies, cuts, pastes, and deletes them, with progress and Cancel; nothing is ever overwritten. Deleting a folder counts it first and asks you to hold Delete, and folders Windows depends on are never deleted or moved. Text files up to 5 MiB open in an editor with highlighting, which saves only if the file hasn't changed since you opened it. Folder sizes are in Properties. Needs agent 0.1.35; the editor works with earlier agents too.",
+      },
+      {
+        title: "Remote control comes back after a sign-out",
+        body: "When the device's user signs out or switches users during a session, ITKJ Remote Viewer reconnects by itself instead of losing the session; the session shows Reconnecting for up to 3 minutes. Sessions are also titled with the device's name instead of its ID. Both need ITKJ Remote 1.5.3-itkj.11.",
+        to: "/remote-sessions",
+        link: "Open Remote sessions",
+      },
+      {
+        title: "Agents can update themselves",
+        body: "Under Agent updates, Update agents automatically starts each new agent's rollout as soon as a server update brings it: a pilot on 10% of devices for a day, or every device at once. It's off until you turn it on; meanwhile a banner says when devices run an older agent and no rollout has started.",
+        to: "/admin/agent-updates",
+        link: "Open Agent updates",
+        admin: true,
+      },
+    ],
+  },
+  {
     version: "0.1.11",
     items: [
       {

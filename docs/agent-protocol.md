@@ -101,9 +101,14 @@ is linked to the broker or the module is installed at the time of `hello`. When 
 (section 2.5); `server_url` (also 0.1.26) is the address the agent uses, which the server keeps per device.
 `ghost_files` (agent 0.1.32 and later) means the agent has the Ghost Shell Files panel: the `files.*` operations and
 the `ghost_file` transfers (section 11.4). The server offers the panel only on agents that announced it.
+`ghost_files_tree` (the release after 0.1.34) adds whole folders, copies, and moves to it: `files.summary`,
+`files.delete` with `recursive`, `files.copy`, `files.move`, `files.jobs`, and `files.cancel`. The server refuses
+those (409 `AgentTooOld`) for an agent that did not announce it: an older one would refuse them, and would read a
+recursive delete as a plain one.
 `software_replace` (agent 0.1.34 and later) means the agent runs the `software_replace` job (section 3); the server
 creates that job only for an agent that announced it, or, while the device is offline, whose last reported version is
-0.1.34 or later.
+0.1.34 or later. `choco_business` (agent 0.1.35 and later) means the agent applies the `chocolatey` settings that
+Chocolatey jobs carry (section 3); older agents ignore them.
 
 `safe_mode` is true when the agent runs with `--safe` (development): it reports inventory and runs scripts but
 refuses anything that changes system protection or installs software (see section 5).
@@ -558,6 +563,7 @@ is for test setups (`install --allow-http`, section 8).
 | `software_install` | `{ package, version?, params? }` | Chocolatey. The agent installs Chocolatey first if it is missing. Followed by `software` inventory. |
 | `software_uninstall` | `{ package }` | Chocolatey. Followed by `software` inventory. |
 | `software_upgrade` | `{ packages: ["id"], all: false }` | `choco upgrade`. Followed by `software` and `patches` inventory. |
+| (any Chocolatey job) | `chocolatey: { license, sources: [{ name, url, priority, username, password }], community }` | Chocolatey for Business settings, added by the server to every `software_install`, `software_uninstall`, `software_upgrade`, `software_replace`, and `patch_scan` once they are set up (never before). The agent applies them before it runs Chocolatey: `license` (the license file's text) is written to `<Chocolatey root>\license\chocolatey.license.xml` after the same folder checks as installing Chocolatey, and `chocolatey.extension` is installed when missing; an empty `license` removes a license the agent placed earlier. Each source is set with `choco source add` (which updates one of that name); sources the agent added earlier and no longer named are removed, and the community source `chocolatey` is enabled or disabled by `community`. The agent remembers a digest of what it applied (in its data folder, with the sources it added and whether it placed the license), so unchanged settings run nothing. For the install, uninstall, upgrade, and replace jobs a failure to apply them fails the job; a `patch_scan` notes it and scans anyway, and in safe mode applies nothing. |
 | `software_replace` | `{ package, remove: [{ name, version? }], force: false }` | Removes other installs of an app, then installs its Chocolatey package. `remove` names at most 20 programs by the `name` and `version` the `software` inventory reported. The agent finds each in this machine's uninstall registry keys (system components and updates of other products, which the inventory leaves out, are not matched) and runs the command from there, never one from the server: `msiexec /x {product code} /qn /norestart` for a Windows Installer product, else its `QuietUninstallString`, whose program must pass the same trust check as any program the agent runs as SYSTEM. A program installed for one user only, or without a silent uninstall command, is not removed. Exit codes 1641 and 3010 count as removed (restart needed); 1605 (Windows Installer no longer knows the product) as already gone. After an uninstaller returns, the agent waits up to five minutes for the program to leave the machine's list, since some uninstallers hand over to a copy of themselves and return at once; one still listed then counts as not removed. Chocolatey is installed first if missing, before anything is removed. Then `choco install <package>`, or with `force: true` (the package is installed already) `choco install <package> --force --force-dependencies`, which puts back files a removed program shared with it; the install runs even after a removal failed. Fails when the install fails or any program was not removed. Result: `{ removed: ["name version"], not_installed: [...], failed: ["name version: why"], reboot_required }`. Followed by `software` and `patches` inventory. |
 | `patch_scan` | `{ }` | Scan Windows Update and `choco outdated`, then send `patches` inventory. |
 | `patch_install` | `{ update_ids: ["..."], reboot: { mode: "none"\|"if_required"\|"force", delay_minutes: 15, message } }` | Windows Update Agent download + install. Final `result`: `{ updates: [{update_id, result: "installed"\|"failed"\|"not_found", hresult, reboot_required}] }`. Followed by `patches` inventory. |
@@ -1252,6 +1258,13 @@ Agent to server:
   are already open are not touched. An `arm` for the session that is armed right now is answered `armed` alone,
   without a `disarmed` before it. The agent keeps no record of past session IDs, so this needed no agent change
   (checked with 0.1.23).
+- The server also arms a connected session again with its own password and `ttl_seconds: 3600`, as soon as the
+  session connects and then every 40 minutes, so the device stays open to that session while it is connected: when
+  the device's user signs out or switches users, the module starts again in the new Windows session and the viewer
+  reconnects. When the session is over (ended by a technician, after 12 hours, or 3 minutes after its connection was
+  lost without the viewer coming back), the server sends `disarm` for it. A device that was offline for that `disarm`
+  disarms at the end of its time limit, at most an hour later. These are ordinary `arm` and `disarm` messages, so
+  this needed no agent change either.
 - The agent also disarms at startup, when it stops while a session is armed (waiting up to 15 seconds for whatever
   the module is busy with), after an arm that failed halfway, and when the policy reconfigures or disables remote
   access. A disarm that fails is reported as `failed` with
@@ -1504,8 +1517,13 @@ Changes carry an operation ID and are journaled.
 | `files.hash` | | `{ path }` | | `{ path, sha256, size, modified }`. The server waits up to five minutes; the agent stops hashing after four. |
 | `files.download` | | `{ path, transfer_id }` | | `{ transfer_id, path, name, size, modified }`: the file is open and waits for `start` (section 11.4). Sent only by the server's download endpoint. |
 | `files.rename` | yes | `{ path, new_name }` | `{ kind, size, modified, sha256? }` | `{ path, old_path, kind }`. A new name in the same folder; an item that already has that name is never replaced (`failed`). |
-| `files.delete` | yes | `{ path }` | `{ kind, size, modified, sha256? }` | `{ path, kind }`. A file, an empty folder, or a link itself (never what it points to). A folder with anything in it is `failed`. |
+| `files.delete` | yes | `{ path, recursive? }` | `{ kind, size, modified, sha256? }`; with `recursive`, `{ kind: "folder", files, folders, links, bytes }` from `files.summary` | `{ path, kind }`. A file, an empty folder, or a link itself (never what it points to). A folder with anything in it is `failed` unless `recursive` is true; then the folder goes with everything in it, if it still holds exactly the counts in `expect` (section 11.4). |
 | `files.upload` | yes | `{ transfer_id, path, size, sha256 }` | `{ exists: false }`, or `{ kind, size, modified, sha256? }` of the file it replaces | `{ path, size, sha256, replaced, kept_old }`. Moves a staged upload into place (section 11.4). Sent only by the server's upload endpoint. |
+| `files.summary` | | `{ path }` | | `{ path, kind, modified, files, folders, links, bytes, cloud_only, protected[], protected_count, kept_inside[], kept_inside_count, kept, system, truncated }`: what a folder holds, counted without entering links. The server waits up to five minutes; the agent stops counting after four or at 1,000,000 items (`truncated` says why). |
+| `files.copy` | yes | `{ path, to, name }` | `{ kind, size, modified }` of the source (`{ kind: "folder" }` for a folder) | `{ path, from, kind, copied: { files, folders, links, bytes }, skipped[], skipped_count, failed[], failed_count, complete }`. A file or a folder with what it holds, copied into the folder `to` as `name`; never over an existing item. |
+| `files.move` | yes | `{ path, to, name }` | as `files.copy` | `{ path, from, kind, across_drives, complete, left_behind?, ... }`. Within a drive a rename into `to`; across drives a copy, then the original is deleted item by item where unchanged. |
+| `files.jobs` | | `{}` | | `{ jobs: [{ op_id, operation, path, phase, current, total_items, done_items, total_bytes, done_bytes, seconds, canceling }] }`: the workspace's copies, moves, and whole-folder deletes that are running. |
+| `files.cancel` | | `{ op_id }` | | `{ op_id, canceled }`. Asks one of the workspace's jobs to stop after the current item. |
 | `registry.list` | | `{ root ("HKLM"\|"HKU"\|"HKCR"\|"HKCC"), path, view? ("64"\|"32"), offset?, limit? }` | | `{ root, path, view, real, key: { subkeys, values, stamp, modified }, subkeys: [{ name, subkeys?, denied?, blocked?, link?, user?, classes?, signed_in? }], subkeys_total, more, values: [value], values_more }`, or `{ root, path, exists: false }` or `{ root, path, denied: true }` when the key is missing or Windows will not open it. Subkeys are sorted by name, `limit` (default 1,000, at most 5,000) from `offset`; at most 2,000 values (section 11.5). |
 | `registry.value` | | `{ root, path, view?, name }` | | One `value` with `exists: true`, its data read up to 256 KiB of text or 64 KiB of bytes, or `{ exists: false }`. |
 | `registry.search` | | `{ root, path, view?, query, keys?, values?, data?, max_results?, max_seconds?, search_id }` | | `{ matches: [{ path, kind ("key"\|"value"\|"data"), value?, type?, data? }], keys_scanned, denied, stopped (null\|"limit"\|"time"\|"canceled"), seconds }` |
@@ -1670,6 +1688,40 @@ stored on the server. Files larger than 256 MiB are refused both ways.
   against the grant. `failed` frames carry the reason in `error`; `start` or `data` for a transfer the agent does not
   hold is answered `failed`. An agent restart ends every transfer and deletes staged uploads.
 - `ghost_file_out` frames are not stored, and the agent ignores `ghost_file` while approval is pending.
+
+**Whole folders, copies, and moves.** Every item is opened as above (one component at a time, never through a
+link), and the walks check for cancellation between items.
+
+- **Kept folders** are never deleted, moved, or renamed, by any change: a drive's root, the Windows folder (from
+  `SystemRoot`) and its `Temp` folder, `Program Files`, `Program Files (x86)`, `ProgramData`, `Users` and every
+  folder directly in it (the user profiles, `Public`, `Default`), `System Volume Information`, `$Recycle.Bin`,
+  `Recovery`, `Boot`, `EFI`, and the folder of the agent's own program. `files.summary` names them in `kept`.
+- **System trees:** whole folders inside the Windows folder (except inside its `Temp` folder) and inside the agent's
+  program folder are never deleted with what they hold, or moved. Single files and empty folders there are left to
+  Windows' own permissions. `files.summary` names this in `system`.
+- **Deleting a folder** (`files.delete` with `recursive`) counts what it holds first. It is `refused` when the folder
+  holds a credential store or a kept folder, or more than 1,000,000 items, and `stale` (with `actual` counts) when
+  the counts are not those in `expect`. Then it deletes the deepest items first: a link is deleted as a link (what it
+  points to is left alone), and a file that cannot be deleted (in use, access denied) is noted and left. When anything
+  is left, or the job is canceled, the answer is `failed` with the details in `result`: `deleted` counts, `failed[]`,
+  `left[]`, `complete: false`, `canceled`. Files only in the cloud are deleted like any other, which deletes them from
+  the cloud too; `files.summary` counts them in `cloud_only`.
+- **Copying** never reads a credential store (a folder holding one is `refused` before anything is copied), never
+  copies a link (it is `skipped`), and skips files only in the cloud. It checks for room first (what it copies plus
+  one percent plus 64 MiB on the target drive). A file is copied into `~itkj-<op_id>.tmp` and a folder into
+  `~itkj-<op_id>.partial` in the target folder, and takes `name` only when complete, never over an existing item
+  (`failed`). A canceled copy is removed again. A copy keeps the original's last-write time and its read-only,
+  hidden, system, and archive attributes; its permissions come from the folder it lands in, as when copying in
+  Windows. Alternate data streams are not copied.
+- **Moving** within a drive renames the item into `to` (the same handle that was checked against `expect`). Across
+  drives a link is `refused`; anything else is copied as above, and then only what was copied and is still as it was
+  copied is deleted from the original. Anything else stays, and the answer is `failed` with `left_behind`. A move
+  whose copy skipped or failed anything leaves the original in place.
+- **Jobs.** Copies, moves, and whole-folder deletes are listed by `files.jobs` while they run, keyed by the change's
+  `op_id`, with `phase` (`counting`, `copying`, `moving`, `deleting`, `deleting the original`, `cleaning up`) and
+  counters. `files.cancel` stops one after the current item. The close, replacement, or expiry of the workspace
+  cancels its jobs. A change runs as long as it needs: the server answers the browser `running` after its wait and
+  stores the outcome when it arrives (section 11.2).
 
 ### 11.5 Registry
 

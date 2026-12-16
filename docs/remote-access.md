@@ -306,6 +306,9 @@ computer.
 | Under lockdown, 12 sessions in a row | Each connects through the relay | Passed (added 2026-12-07) |
 | Past the session time limit, Transfer files on the connected session, unattended and then with the user asked | The device is armed again for the same session; the viewer's file transfer window opens beside the session (in prompt mode after the user accepts); files cross both ways; the session stays connected and its remote desktop tab stays open | Not run yet (added 2026-12-07) |
 | Release the isolation | Device back to normal | Passed |
+| During an unattended session, sign the device's user out, then sign in as another user | The viewer reconnects by itself within a minute each time; the session shows Reconnecting, then Connected | Not run yet (added 2026-12-15) |
+| Close the viewer, then end the session in IT-Kajigger while it shows Reconnecting | The device is disarmed; the old link no longer connects | Not run yet (added 2026-12-15) |
+| Open a session with viewer 1.5.3-itkj.11 | The tab and the window title show the device's name from IT-Kajigger, not its ID | Not run yet (added 2026-12-15) |
 
 To repeat it from the UI: open the device, choose Remote control, and follow the dialog; watch Remote sessions for
 the status. The same steps can be driven through the API (`docs/api/rmm.md`, "Remote access").
@@ -332,12 +335,12 @@ the status. The same steps can be driven through the API (`docs/api/rmm.md`, "Re
   anything; only Windows asks for an administrator's approval (client patches 0077-0080, released in 1.5.3-itkj.8).
   Typing a device ID into the box connects only while a session started in IT-Kajigger is still valid, and the
   window shows no list of recent devices.
-- File transfer opens its own connection, which the device accepts only within the session time limit (120 seconds
-  by default), so the viewer's own "Transfer file" works only that long, and Transfer files below does not extend it.
-  After that the rendezvous server refuses it as expired, and once the session's token is more than 30 seconds past
-  its expiry by the viewer's clock, viewer 1.5.3-itkj.10 says instead to use Transfer files in IT-Kajigger. Later in a
-  session, use **Transfer files** on the connected session in IT-Kajigger (the Remote control dialog, the session
-  lists): it arms the device again for the same session and opens the viewer's file transfer window for it. That needs
+- File transfer opens its own connection. Until 2026-12-15 the device accepted it only within the session time limit
+  (120 seconds by default), so the viewer's own "Transfer file" worked only that long; since then the device stays
+  armed for a connected session and the token lasts 12 hours (see "Reconnecting after a sign-out" below), so it works
+  for the whole session. **Transfer files** on the connected session in IT-Kajigger (the Remote control dialog, the
+  session lists) still works too: it arms the device again for the same session and opens the viewer's file transfer
+  window for it. That needs
   ITKJ Remote Viewer 1.5.3-itkj.10 or later (an older viewer ignores the link, and no file transfer window opens), and
   in prompt mode the device's user accepts the file transfer connection too (found in the lab run of review pass 3,
   finding 2).
@@ -593,8 +596,9 @@ Looked at and left as they are:
   inventory can still send the technician's viewer there. With the device token check on, that token reaches only the
   device with that ID, which then asks for a session password that only the compromised device was given. A device
   field in the token would close it; not built.
-- **Session tokens are not revoked when a session ends.** A token stays valid for its life (the session time limit);
-  ending a session disarms the device and clears its password, which is what stops a token from being used again.
+- **Session tokens are not revoked when a session ends.** A token stays valid for its life (the session time limit
+  until 2026-12-15, 12 hours since); ending a session disarms the device and clears its password, which is what stops
+  a token from being used again.
 - **The token key cannot be rotated** from IT-Kajigger, and hbbs keeps the first key it obtained until it restarts.
   A leaked key lets someone make tokens, which still need a session password. A key changed by hand in the database
   needs an hbbs restart right after it: until then hbbs refuses the new key, every new token fails as a bad signature,
@@ -715,6 +719,37 @@ record; each was fixed, and the last check found nothing above low.
 Not tested with a real device and viewer: Transfer files, the paste marking, the messages for files left out, and the
 per-session share. The acceptance row for Transfer files stays "Not run yet".
 
+## Reconnecting after a sign-out, and device names in titles (2026-12-15)
+
+When the device's user signed out or switched users during a session, the viewer lost the session for good: ITKJ
+Remote starts again in the new Windows session, which drops the connection, and by then the device had removed the
+session's password (two minutes after the launch) and the launch token had expired. A new session started right away
+often failed too, apparently because the old session's tab was still open in the viewer, which asks before replacing
+it. And a session's tab and window were titled with the device's nine-digit ID.
+
+- **The device stays open to a connected session.** IT-Kajigger arms the device again for the session, with the
+  session's own password, as soon as it connects and every 40 minutes after (an hour at a time). Launch tokens last
+  12 hours, the longest a session may stay connected. When the connection drops, the session shows Reconnecting for
+  3 minutes and is Connected again once the viewer gets back in; after that the device is disarmed and the password
+  forgotten. Ending the session in IT-Kajigger disarms the device at once, as before.
+- **The viewer keeps trying** (client patch 0106): after a connection error ends a session that had been connected,
+  viewer 1.5.3-itkj.11 tries again for about 3 minutes, at most 30 seconds apart, instead of giving up after 30
+  seconds or at once. Refusals stay final.
+- **Device names in titles** (client patch 0105): launch links carry the device's name, and the viewer shows it on the
+  tab and the window instead of the ID.
+
+What this costs: a launch link (password and token) now opens the device for as long as the session is connected or
+reconnecting, not only for its first two minutes, so whoever copies a link from the technician's computer during a
+session can open a second connection to it. The token alone still needs the password, which only the link carries,
+and the rendezvous server limits the requests one token can make the device answer (server patch 0027) for its life,
+now 12 hours instead of the session time limit.
+
+Checked: the server's reconnect flow against a database (connect, the connection lost, reconnect, the window closing,
+the periodic re-arm, a newer session of the device, End while reconnecting), the links' name parameter, and the web
+build. The two client patches apply to the pinned upstream with the other 104, and the module and viewer built in
+CI with all 106; the viewer's new retry rule passes its unit test. None of it has been tried with a real device and
+viewer yet: see the acceptance test rows added on this date.
+
 ## Rolling back
 
 Roll back in the reverse order of the upgrade (rendezvous and relay, then the module and viewer release, then
@@ -722,8 +757,9 @@ IT-Kajigger and the agent, then **Devices check session tokens**, then the stric
 needed. Rendezvous images: **0028** (server patches 0001-0028: hbbs follows the server to https; going back to
 0001-0027 is an image swap, but then set `ITKJ_SERVER_URL` to the https address yourself if the server has HTTPS
 only on), **P3** (0001-0027; going back to 0001-0026 is an image swap with no setting change), **P2** (0001-0023), **P1** (0001-0014), **0005** (0001-0005). Client releases: **itkj.6** (client patches
-0001-0027), **itkj.7** (0001-0076), **itkj.8** (0001-0099, review pass 3), **itkj.9** (0001-0100), and **itkj.10**
-(0001-0104, the lab run's fixes). What works together:
+0001-0027), **itkj.7** (0001-0076), **itkj.8** (0001-0099, review pass 3), **itkj.9** (0001-0100), **itkj.10**
+(0001-0104, the lab run's fixes), and **itkj.11** (0001-0106: reconnecting after a drop, device names in titles;
+going back to itkj.10 needs no server change, its viewer just gives up sooner and shows IDs). What works together:
 
 | Client | 0005 | P1 | P2, P3 | `ITKJ_REQUIRE_KEY_EXCHANGE=1` | `ITKJ_RELAY_REQUIRE_TICKET=1` |
 |---|---|---|---|---|---|

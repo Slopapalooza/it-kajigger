@@ -30,6 +30,8 @@ import (
 
 const (
 	ghostFilesCap     = "ghost_files" // agents 0.1.32 and later
+	// ghostFilesTreeCap: whole folders (files.summary, recursive files.delete), copies, moves, and their jobs.
+	ghostFilesTreeCap = "ghost_files_tree"
 	fileTransferMax   = 256 << 20     // the agent's limit, both ways
 	fileChunkBytes    = 192 << 10     // the most a ghost_file data frame carries
 	fileWindow        = 8             // chunks in flight beyond the last acknowledgment
@@ -64,6 +66,8 @@ type fileTransfer struct {
 	path, name  string
 	size        int64
 	expect      json.RawMessage // an upload's expectation of its target
+	purpose     string          // "view" (a download for the text editor) or "edit" (an upload that saves it)
+	replaces    string          // for "edit": the SHA-256 of the content the edit replaces
 	created     time.Time
 	frames      chan fileOut
 	ended       chan struct{} // closed when the workspace closes, or frames were lost
@@ -265,10 +269,42 @@ func (m *module) filesCall(ctx context.Context, ws *ghostWorkspace, operation st
 	var p struct {
 		Path    *string `json:"path"`
 		NewName *string `json:"new_name"`
+		To      *string `json:"to"`
+		Name    *string `json:"name"`
+		OpID    *string `json:"op_id"`
 	}
 	if len(params) > 0 {
 		if err := json.Unmarshal(params, &p); err != nil {
 			return 0, httpx.BadRequest("parameters must be a JSON object")
+		}
+	}
+	var recursive struct {
+		Recursive bool `json:"recursive"`
+	}
+	_ = json.Unmarshal(params, &recursive)
+	if needsFilesTree(operation, recursive.Recursive) {
+		if c := m.hub.get(ws.DeviceID); c == nil || !c.caps[ghostFilesTreeCap] {
+			return 0, &httpx.Error{Status: http.StatusConflict, Code: "AgentTooOld",
+				Message: "copying, moving, and deleting whole folders need a newer agent on this device (0.1.35 or later)"}
+		}
+	}
+	switch operation {
+	case "files.jobs":
+		return 0, nil
+	case "files.cancel":
+		if p.OpID == nil || !validOpID(*p.OpID) {
+			return 0, httpx.BadRequest("say which change to cancel (op_id)")
+		}
+		return 0, nil
+	case "files.copy", "files.move":
+		if p.To == nil {
+			return 0, httpx.BadRequest("say which folder it goes to (to)")
+		}
+		if err := checkLocalPath(*p.To); err != nil {
+			return 0, err
+		}
+		if p.Name == nil || !validFileName(*p.Name) {
+			return 0, httpx.BadRequest(`a name is needed, without \, /, or :`)
 		}
 	}
 	if operation != "files.drives" {
@@ -280,14 +316,44 @@ func (m *module) filesCall(ctx context.Context, ws *ghostWorkspace, operation st
 		}
 	}
 	if operation == "files.rename" {
-		if p.NewName == nil || strings.TrimSpace(*p.NewName) == "" || strings.ContainsAny(*p.NewName, `\/:`) {
+		if p.NewName == nil || !validFileName(*p.NewName) {
 			return 0, httpx.BadRequest(`a new name is needed, without \, /, or :`)
 		}
 	}
-	if operation == "files.hash" || operation == "files.properties" {
+	if operation == "files.hash" || operation == "files.properties" || operation == "files.summary" {
 		return fileHashWait, nil
 	}
 	return 0, nil
+}
+
+// needsFilesTree reports whether an operation needs an agent with ghost_files_tree: older agents with the Files panel
+// would refuse it, or (a recursive delete) read it as a plain delete.
+func needsFilesTree(operation string, recursive bool) bool {
+	switch operation {
+	case "files.summary", "files.copy", "files.move", "files.jobs", "files.cancel":
+		return true
+	case "files.delete":
+		return recursive
+	}
+	return false
+}
+
+// validFileName is a name the agent checks in full: not empty and without a path separator or a stream colon.
+func validFileName(s string) bool {
+	return strings.TrimSpace(s) != "" && !strings.ContainsAny(s, `\/:`) && len(s) <= 1024
+}
+
+// validOpID is a change's id as the server makes them.
+func validOpID(s string) bool {
+	if s == "" || len(s) > 64 {
+		return false
+	}
+	for _, r := range s {
+		if !(r == '-' || r == '_' || (r >= '0' && r <= '9') || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z')) {
+			return false
+		}
+	}
+	return true
 }
 
 // describeFileChange is a files.* change's line in the record.
@@ -298,10 +364,24 @@ func describeFileChange(op string, params, expect map[string]any) string {
 	case "files.rename":
 		return fmt.Sprintf("Rename %s to %s", path, str(params, "new_name"))
 	case "files.delete":
+		if recursive, _ := params["recursive"].(bool); recursive {
+			return fmt.Sprintf("Delete folder %s and everything in it (%s files, %s folders, %s links, %s bytes)", path,
+				number(expect, "files"), number(expect, "folders"), number(expect, "links"), number(expect, "bytes"))
+		}
 		if k := str(expect, "kind"); k == "folder" || k == "link" {
 			return "Delete " + k + " " + path
 		}
 		return "Delete " + path
+	case "files.copy", "files.move":
+		verb := "Copy"
+		if op == "files.move" {
+			verb = "Move"
+		}
+		dest := strings.TrimRight(str(params, "to"), `\`) + `\` + str(params, "name")
+		if k := str(expect, "kind"); k == "folder" {
+			return fmt.Sprintf("%s folder %s to %s", verb, path, dest)
+		}
+		return fmt.Sprintf("%s %s to %s", verb, path, dest)
 	case "files.upload":
 		size := "?"
 		if f, ok := params["size"].(float64); ok {
@@ -310,6 +390,14 @@ func describeFileChange(op string, params, expect map[string]any) string {
 		return fmt.Sprintf("Upload %s to %s (%s bytes, SHA-256 %s)", baseName(path), parentOf(path), size, str(params, "sha256"))
 	}
 	return op
+}
+
+// number is a count from a change's parameters or expectation, as text ("?" when it is missing).
+func number(m map[string]any, k string) string {
+	if f, ok := m[k].(float64); ok {
+		return strconv.FormatInt(int64(f), 10)
+	}
+	return "?"
 }
 
 // ---------------------------------------------------------------- talking to the agent
@@ -402,10 +490,14 @@ func (m *module) auditTransfer(r *http.Request, ws *ghostWorkspace, kind string,
 // names the one-time link the browser then opens.
 func (m *module) startFileDownload(w http.ResponseWriter, r *http.Request) error {
 	var in struct {
-		Path string `json:"path"`
+		Path    string `json:"path"`
+		Purpose string `json:"purpose"` // "view": for the text editor (audited as opened, not downloaded)
 	}
 	if err := httpx.Decode(r, &in); err != nil {
 		return err
+	}
+	if in.Purpose != "" && in.Purpose != "view" && in.Purpose != "download" {
+		return httpx.BadRequest(`purpose is "download" or "view"`)
 	}
 	ws, u, err := m.ownWorkspace(r)
 	if err != nil {
@@ -426,7 +518,7 @@ func (m *module) startFileDownload(w http.ResponseWriter, r *http.Request) error
 	if err != nil {
 		return err
 	}
-	t := &fileTransfer{id: tid, workspaceID: ws.ID, deviceID: ws.DeviceID, userID: u.ID}
+	t := &fileTransfer{id: tid, workspaceID: ws.ID, deviceID: ws.DeviceID, userID: u.ID, purpose: in.Purpose}
 	if err := ghostTransfers.add(t); err != nil {
 		return err
 	}
@@ -555,7 +647,12 @@ func (m *module) fileDownload(w http.ResponseWriter, r *http.Request) error {
 				begin() // an empty file
 			}
 			data["sha256"] = sum
-			m.auditTransfer(r, ws, "download", fmt.Sprintf("Downloaded %s (%d bytes, SHA-256 %s)", t.path, got, sum), true, data)
+			text := fmt.Sprintf("Downloaded %s (%d bytes, SHA-256 %s)", t.path, got, sum)
+			if t.purpose == "view" {
+				data["purpose"] = "view"
+				text = fmt.Sprintf("Opened %s in the text editor (%d bytes, SHA-256 %s)", t.path, got, sum)
+			}
+			m.auditTransfer(r, ws, "download", text, true, data)
 			return nil
 		}
 	}
@@ -568,9 +665,10 @@ func (m *module) fileDownload(w http.ResponseWriter, r *http.Request) error {
 // kind, size, modified, and sha256 the technician saw of the file it replaces.
 func (m *module) startFileUpload(w http.ResponseWriter, r *http.Request) error {
 	var in struct {
-		Path   string          `json:"path"`
-		Size   *int64          `json:"size"`
-		Expect json.RawMessage `json:"expect"`
+		Path    string          `json:"path"`
+		Size    *int64          `json:"size"`
+		Expect  json.RawMessage `json:"expect"`
+		Purpose string          `json:"purpose"` // "edit": saves the text editor's content over the file it opened
 	}
 	if err := httpx.Decode(r, &in); err != nil {
 		return err
@@ -602,6 +700,18 @@ func (m *module) startFileUpload(w http.ResponseWriter, r *http.Request) error {
 	if len(in.Expect) > ghostMaxParams {
 		return httpx.BadRequest("parameters are limited to 64 KiB")
 	}
+	var replaces string
+	switch in.Purpose {
+	case "", "upload":
+	case "edit":
+		// A save names the content it replaces, so an edit never overwrites a change made meanwhile.
+		replaces, _ = expect["sha256"].(string)
+		if len(replaces) != 64 {
+			return httpx.BadRequest("saving an edit needs the SHA-256 of the content it replaces (expect.sha256)")
+		}
+	default:
+		return httpx.BadRequest(`purpose is "upload" or "edit"`)
+	}
 	ctx := r.Context()
 	c, err := m.filesConn(ctx, ws)
 	if err != nil {
@@ -611,7 +721,8 @@ func (m *module) startFileUpload(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	t := &fileTransfer{id: tid, upload: true, workspaceID: ws.ID, deviceID: ws.DeviceID, userID: u.ID, expect: in.Expect}
+	t := &fileTransfer{id: tid, upload: true, workspaceID: ws.ID, deviceID: ws.DeviceID, userID: u.ID, expect: in.Expect,
+		purpose: in.Purpose, replaces: replaces}
 	if err := ghostTransfers.add(t); err != nil {
 		return err
 	}
@@ -719,6 +830,9 @@ func (m *module) fileUpload(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	return m.sendGhost(w, r, ws, u, ghostSend{operation: "files.upload", params: params, expect: t.expect,
-		summary: fmt.Sprintf("Upload %s to %s (%d bytes, SHA-256 %s)", t.name, parentOf(t.path), t.size, sum)})
+	summary := fmt.Sprintf("Upload %s to %s (%d bytes, SHA-256 %s)", t.name, parentOf(t.path), t.size, sum)
+	if t.purpose == "edit" {
+		summary = fmt.Sprintf("Save edits to %s (%d bytes, SHA-256 %s; was %s)", t.path, t.size, sum, t.replaces)
+	}
+	return m.sendGhost(w, r, ws, u, ghostSend{operation: "files.upload", params: params, expect: t.expect, summary: summary})
 }

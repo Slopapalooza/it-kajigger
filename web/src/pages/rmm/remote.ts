@@ -16,6 +16,8 @@ export type RemoteSession = {
   chat_count: number;
   /** Launched more than 30 seconds ago and no connection has reached the device (the viewer never asked, or the device dropped the request). */
   no_answer?: boolean;
+  /** Ended because its connection dropped, and the viewer may still reconnect (for 3 minutes after the drop). */
+  reconnecting?: boolean;
 };
 
 /** Why a launched session gets no answer from the device, most likely first (docs/api/rmm.md, `no_answer`). */
@@ -53,9 +55,19 @@ export function useRemoteSettings(enabled = true) {
 }
 
 export const sessionStatusLabel: Record<string, string> = {
-  arming: "Preparing", armed: "Ready", launched: "Waiting for the connection", connected: "Connected", ended: "Ended", failed: "Failed", expired: "Expired",
+  arming: "Preparing", armed: "Ready", launched: "Waiting for the connection", connected: "Connected", reconnecting: "Reconnecting", ended: "Ended",
+  failed: "Failed", expired: "Expired",
 };
-export const sessionStatusTone: Record<string, Tone> = { arming: "blue", armed: "blue", launched: "blue", connected: "green", ended: "gray", failed: "red", expired: "yellow" };
+export const sessionStatusTone: Record<string, Tone> = {
+  arming: "blue", armed: "blue", launched: "blue", connected: "green", reconnecting: "yellow", ended: "gray", failed: "red", expired: "yellow",
+};
+
+/** The status a session shows: "reconnecting" for an ended session its viewer may still get back into. */
+export const shownStatus = (s: Pick<RemoteSession, "status" | "reconnecting">): string => (s.reconnecting ? "reconnecting" : s.status);
+
+/** What a reconnecting session's status explains. */
+export const RECONNECTING_TEXT =
+  "The connection dropped, often because the device's user signed out or switched users. ITKJ Remote Viewer keeps trying to reconnect for 3 minutes.";
 export const SESSION_STATUSES = ["arming", "armed", "launched", "connected", "ended", "failed", "expired"] as const;
 /** Value of the status filter that matches every session that has not finished. */
 export const OPEN_STATUSES = "arming,armed,launched,connected";
@@ -64,6 +76,9 @@ export const modeLabel: Record<string, string> = { unattended: "Unattended", pro
 
 /** A session that has not finished: the device is being prepared, is waiting for the viewer, or is connected. */
 export const isSessionOpen = (status?: string | null) => status === "arming" || status === "armed" || status === "launched" || status === "connected";
+
+/** An open session, or one whose viewer may still reconnect: worth watching, and worth an End button. */
+export const isSessionLive = (s?: Pick<RemoteSession, "status" | "reconnecting"> | null) => !!s && (isSessionOpen(s.status) || !!s.reconnecting);
 
 /** How long the viewer was (or has been) connected, or null when it never connected. */
 export function sessionDuration(s: Pick<RemoteSession, "connected_at" | "ended_at" | "status">): string | null {

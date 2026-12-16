@@ -85,6 +85,17 @@ fn installed_choco() -> Result<PathBuf, JobResult> {
     }
 }
 
+/// Applies the Chocolatey for Business settings the job carries, if any (`choco_setup`). A failure fails the job: the
+/// settings may turn the community repository off, and Chocolatey must not run without them.
+async fn apply_settings(ctx: &JobCtx, permit: &SystemChange, choco: &std::path::Path) -> Result<(), JobResult> {
+    let Some(settings) = crate::choco_setup::from_payload(&ctx.job.payload) else {
+        return Ok(());
+    };
+    crate::choco_setup::apply(ctx, permit, choco, &settings)
+        .await
+        .map_err(|e| JobResult::failed(format!("the Chocolatey settings could not be applied: {e}")))
+}
+
 async fn run_choco(ctx: &JobCtx, cmd: anyhow::Result<Command>) -> JobResult {
     let cmd = match cmd {
         Ok(c) => c,
@@ -116,6 +127,9 @@ pub async fn install(ctx: &JobCtx, permit: &SystemChange) -> JobResult {
         Ok(p) => p,
         Err(r) => return r,
     };
+    if let Err(r) = apply_settings(ctx, permit, &choco).await {
+        return r;
+    }
     let cmd = choco::install_command(
         permit,
         &choco,
@@ -135,6 +149,9 @@ pub async fn uninstall(ctx: &JobCtx, permit: &SystemChange) -> JobResult {
         Ok(p) => p,
         Err(r) => return r,
     };
+    if let Err(r) = apply_settings(ctx, permit, &choco).await {
+        return r;
+    }
     run_choco(ctx, choco::uninstall_command(permit, &choco, &payload.package))
         .await
         .refresh(&[Section::Software])
@@ -149,6 +166,9 @@ pub async fn upgrade(ctx: &JobCtx, permit: &SystemChange) -> JobResult {
         Ok(p) => p,
         Err(r) => return r,
     };
+    if let Err(r) = apply_settings(ctx, permit, &choco).await {
+        return r;
+    }
     run_choco(
         ctx,
         choco::upgrade_command(permit, &choco, &payload.packages, payload.all),
@@ -228,6 +248,9 @@ pub async fn replace(ctx: &JobCtx, permit: &SystemChange) -> JobResult {
         Ok(p) => p,
         Err(r) => return r,
     };
+    if let Err(r) = apply_settings(ctx, permit, &choco).await {
+        return r;
+    }
     #[cfg(windows)]
     let system_dir = crate::platform::win::system_dir();
     #[cfg(not(windows))]

@@ -143,8 +143,9 @@ func TestRemoteReviewTransfer(t *testing.T) {
 	if p.SID != f.sidB || p.Perm == nil || !p.Perm.FileTransfer || !p.Perm.Keyboard || p.Perm.Terminal || p.Name != "Review tech" {
 		t.Fatalf("token payload %+v", p)
 	}
-	if left := time.Until(time.Unix(p.Exp, 0)); left < 110*time.Second || left > 121*time.Second {
-		t.Fatalf("token lives %s, want about 120 s from now", left)
+	// As long as a session may last, so the viewer can reconnect with it (remote_reconnect.go).
+	if left := time.Until(time.Unix(p.Exp, 0)); left < remoteMaxConnected-time.Minute || left > remoteMaxConnected+time.Second {
+		t.Fatalf("token lives %s, want about %s from now", left, remoteMaxConnected)
 	}
 	if body["mode"] != "unattended" {
 		t.Errorf("mode %v", body["mode"])

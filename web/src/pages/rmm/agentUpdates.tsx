@@ -179,6 +179,29 @@ export function useUpdatesOverview(opts: { enabled?: boolean; refetchInterval?: 
 }
 
 /**
+ * The newest published agent build that devices should get but no rollout offers yet: devices run an older agent of
+ * its platform, and no rollout of it exists (a paused one counts). Builds whose rollout stopped itself are left out.
+ * `behind` counts those devices. Null when there is nothing to start.
+ */
+export function rolloutNeeded(o: UpdatesOverview | undefined): { version: string; behind: number } | null {
+  if (!o?.releases?.length || !o.versions?.length) return null;
+  const newest = new Map<string, string>();
+  for (const r of o.releases) {
+    if (r.active && r.rollout?.state !== "halted" && (!newest.has(r.os) || cmpVersion(r.version, newest.get(r.os)!) > 0)) newest.set(r.os, r.version);
+  }
+  let behind = 0;
+  let version: string | null = null;
+  for (const v of o.versions) {
+    const top = newest.get(v.os ?? "");
+    if (!top || v.version === "unknown" || cmpVersion(v.version, top) >= 0) continue;
+    if (o.releases.some((r) => r.os === v.os && r.version === top && r.rollout)) continue;
+    behind += v.devices;
+    if (!version || cmpVersion(top, version) > 0) version = top;
+  }
+  return behind && version ? { version, behind } : null;
+}
+
+/**
  * Published agent versions, newest first, optionally for one platform. With `skipHalted`, builds whose rollout
  * stopped itself are left out: they are never what "the newest build" means.
  */

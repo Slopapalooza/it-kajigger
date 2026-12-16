@@ -43,6 +43,10 @@ gates in "Order of work", F9 included.
   network paths and mapped drives are refused; credential stores are listed but never read. Every change carries the
   size, time, or hash the technician saw. Unit tests on both sides and Windows tests of the agent's file code; not yet
   tested end to end on a device.
+  Since 2026-12-15: select several items; copy or cut them and paste them into another folder on the same device;
+  delete a folder with everything in it after holding the Delete button for two seconds; folder sizes on request; a
+  text editor with highlighting for scripts, XML, JSON, INI, and other common types, which saves back only over the
+  content it opened. Long copies, moves, and deletes show their progress and can be canceled.
 - **Registry** (2026-12-12): HKLM, HKU, HKCR, and HKCC as SYSTEM sees them, in the 64-bit or the 32-bit view. HKU
   names each loaded profile's user and marks who is signed in. Values show their type, numbers in decimal and hex.
   A search under a key matches key names, value names, and data, stops at a time and result limit, and can be
@@ -184,6 +188,16 @@ never pretend to be the Windows tool.
 - **Transfers** stream through the agent's own connection and are never stored on the server, up to 256 MiB each
   way. An upload lands in a staging file only SYSTEM can open, and moves into place only if the target is still what
   the technician saw. The audit log keeps the full SHA-256 of every file that moves.
+- **Whole folders** are counted before they are deleted, and deleted only if they still hold exactly what the
+  technician confirmed. The folders Windows, installed programs, and signed-in users depend on (the Windows folder,
+  Program Files, ProgramData, Users and each profile, a drive's root, the agent's own folder) are never deleted, moved,
+  or renamed, and whole folders inside the Windows folder are never deleted or moved. A folder holding a credential
+  store is never copied or deleted. Links inside are deleted as links and never copied, so a delete or a copy never
+  reaches through one.
+- **Copies and moves** never replace anything: a copy takes its name only when it is complete, a canceled one is
+  removed, and a move to another drive deletes only what it copied and found unchanged.
+- **The text editor** saves through the same staged upload, expecting the SHA-256 of what it opened, so a file
+  someone changed meanwhile is never overwritten. Opening a file in it is audited like a download.
 - **Disruptive actions** (restarting a shared service, a driver change, a reboot, logging a user off) show an
   impact notice and need the change authorization the policy asks for (NI-03).
 

@@ -93,12 +93,14 @@ pub const CAPABILITIES: &[&str] = &[
     "ghost",
     "ghost_user_context",
     "ghost_files",
+    "ghost_files_tree",
     "snmp_relay",
     "bitlocker_enable",
     "software_icons",
     "desktop_preview",
     "server_address",
     "software_replace",
+    "choco_business",
 ];
 
 /// Announced in `hello` besides [`CAPABILITIES`] when the agent can relay to the JIT module's broker
@@ -1322,6 +1324,54 @@ pub struct SoftwareUninstallPayload {
     pub package: String,
 }
 
+/// Chocolatey for Business settings, in the payload of every job that runs Chocolatey (`chocolatey`; section 3). A
+/// job without them leaves Chocolatey as it is. `Debug` shows neither the license nor a password.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChocoSettings {
+    /// The license file's text; empty: no license (one the agent put in place earlier is removed).
+    #[serde(default)]
+    pub license: String,
+    #[serde(default)]
+    pub sources: Vec<ChocoSourceSetting>,
+    /// Keep Chocolatey's community repository (the `chocolatey` source) enabled.
+    #[serde(default = "default_true")]
+    pub community: bool,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChocoSourceSetting {
+    pub name: String,
+    pub url: String,
+    #[serde(default)]
+    pub priority: u32,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub password: String,
+}
+
+impl std::fmt::Debug for ChocoSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChocoSettings")
+            .field("license", &format!("<{} bytes>", self.license.len()))
+            .field("sources", &self.sources)
+            .field("community", &self.community)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for ChocoSourceSetting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChocoSourceSetting")
+            .field("name", &self.name)
+            .field("url", &self.url)
+            .field("priority", &self.priority)
+            .field("username", &self.username)
+            .field("password", &if self.password.is_empty() { "" } else { "<set>" })
+            .finish()
+    }
+}
+
 /// Most programs one `software_replace` job removes.
 pub const MAX_REPLACE_PROGRAMS: usize = 20;
 
@@ -2054,10 +2104,12 @@ mod tests {
         assert_eq!(v["safe_mode"], true);
         assert_eq!(v["server_url"], "https://rmm.example.com");
         assert_eq!(v["capabilities"][0], "script");
-        assert_eq!(v["capabilities"].as_array().map(|a| a.len()), Some(17));
+        assert_eq!(v["capabilities"].as_array().map(|a| a.len()), Some(19));
         assert!(CAPABILITIES.contains(&"software_replace"));
+        assert!(CAPABILITIES.contains(&"choco_business"));
         assert!(CAPABILITIES.contains(&"server_address"));
         assert!(CAPABILITIES.contains(&"ghost_files"));
+        assert!(CAPABILITIES.contains(&"ghost_files_tree"));
         assert!(CAPABILITIES.contains(&"ghost"));
         assert!(CAPABILITIES.contains(&"remote"));
         assert!(CAPABILITIES.contains(&"snmp_relay"));

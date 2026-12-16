@@ -57,6 +57,9 @@ func Mount(pub, priv chi.Router, a *app.App) {
 	h := httpx.H
 
 	admin.Delete("/rmm/recovery-keys/{id}", h(m.deleteRecoveryKey))
+	admin.Put("/rmm/choco/business", h(m.putChocoBusiness))
+	admin.Put("/rmm/choco/business/license", h(m.putChocoLicense))
+	admin.Delete("/rmm/choco/business/license", h(m.deleteChocoLicense))
 	admin.Route("/rmm/choco/catalog", func(c chi.Router) {
 		c.Post("/bulk", h(m.chocoCatalogBulk))
 		chocoCatalog.Mount(c, a)
@@ -131,10 +134,12 @@ func Mount(pub, priv chi.Router, a *app.App) {
 		r.Get("/threats", h(m.listThreats))
 		r.Get("/software", h(m.listSoftwareInventory))
 		r.Get("/software/duplicates", h(m.softwareDuplicates))
+		r.Get("/software/failures", h(m.listSoftwareFailures))
 		r.Get("/software/devices", h(m.softwareDevices))
 		r.Get("/software-icons/{hash}", h(m.getSoftwareIcon))
 		r.Get("/choco/packages", h(m.chocoPackages))
 		r.Get("/choco/search", h(m.chocoSearch))
+		r.Get("/choco/business", h(m.getChocoBusiness))
 
 		// Enrollment
 		r.Get("/enrollment-tokens", h(m.listTokens))
@@ -257,7 +262,11 @@ func MountRemote(r chi.Router, a *app.App) {
 func StartWorkers(ctx context.Context, a *app.App) {
 	m := get(a)
 	go m.runWorkers(ctx)
-	go m.registerBundle(ctx)
+	go func() {
+		m.registerBundle(ctx)
+		// A build the update brought starts its rollout now when agents update automatically (agent_autoupdate.go).
+		m.autoRollout(ctx)
+	}()
 	if a.Cfg.SNMPListen != "" {
 		go m.runTrapReceiver(ctx, a.Cfg.SNMPListen)
 	}

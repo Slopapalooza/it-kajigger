@@ -536,6 +536,71 @@ function resolve(h: Host, name: string): { ip: string; fqdn: string; up: boolean
   return null;
 }
 
+// Text files the pretend disk holds (`C:\Scripts`, an app's settings).
+const SCRIPT_PS1 = `<#
+.SYNOPSIS
+    Clears temporary files older than a number of days.
+.NOTES
+    Runs nightly from Task Scheduler as SYSTEM.
+#>
+param(
+    [int]$Days = 7,
+    [string[]]$Paths = @("$env:SystemRoot\\Temp", "C:\\Users\\*\\AppData\\Local\\Temp")
+)
+
+$cutoff = (Get-Date).AddDays(-$Days)
+$removed = 0
+foreach ($path in $Paths) {
+    Get-ChildItem -Path $path -Recurse -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.LastWriteTime -lt $cutoff } |
+        ForEach-Object {
+            try {
+                Remove-Item -LiteralPath $_.FullName -Force -ErrorAction Stop
+                $removed++
+            } catch {
+                Write-Verbose "Skipped $($_.FullName): $_"
+            }
+        }
+}
+"{0:u} removed {1} files older than {2} days" -f (Get-Date), $removed, $Days |
+    Add-Content -Path "C:\\Scripts\\Logs\\cleanup.log"
+`;
+const SPOOLER_CMD = `@echo off
+:: Clears stuck print jobs and restarts the print spooler.
+net stop spooler /y
+del /q /f "%SystemRoot%\\System32\\spool\\PRINTERS\\*.*"
+net start spooler
+echo %DATE% %TIME% spooler restarted >> C:\\Scripts\\Logs\\spooler.log
+`;
+const mapDrives = (code: string) => `@echo off
+rem Maps the shared drives for whoever signs in. Runs from the logon script.
+setlocal
+set SERVER=\\\\${code}-FS01
+if not exist S:\\ net use S: %SERVER%\\Shared /persistent:no
+if not exist P:\\ net use P: %SERVER%\\Public /persistent:no
+if errorlevel 1 (
+    echo Could not reach %SERVER%. >> "%TEMP%\\map-drives.log"
+    exit /b 1
+)
+endlocal
+`;
+const appConfig = (code: string, db: string) => `<?xml version="1.0" encoding="utf-8"?>
+<configuration>
+  <appSettings>
+    <add key="Server" value="${code}-APP01" />
+    <add key="Database" value="${db}" />
+    <add key="LogLevel" value="Warning" />
+    <add key="AutoUpdate" value="true" />
+  </appSettings>
+  <connectionStrings>
+    <add name="Main" connectionString="Server=${code}-APP01;Database=${db};Integrated Security=true" providerName="System.Data.SqlClient" />
+  </connectionStrings>
+  <startup>
+    <supportedRuntime version="v4.0" sku=".NETFramework,Version=v4.8" />
+  </startup>
+</configuration>
+`;
+
 // A small pretend disk, the same one the Files panel shows and changes (ghost-files.ts).
 export type Entry = {
   name: string; dir?: boolean; size?: number; at?: number;
@@ -567,12 +632,6 @@ function fsOf(t: Term): Disk {
   const out: Disk = new Map();
   for (const [k, v] of diskOf(t.h)) out.set(k, { path: v.path, entries: v.entries.filter((e) => !e.attrs?.includes("hidden")) });
   return out;
-}
-
-/** The text of the few files the terminal can show (`type`, `Get-Content`), for the Files panel's downloads. */
-export function knownText(h: Host, path: string): string | null {
-  const f = FILES[path.toLowerCase()];
-  return f ? f({ h } as Term) : null;
 }
 
 function seedDisk(h: Host): Disk {
@@ -613,6 +672,36 @@ function seedDisk(h: Host): Disk {
   }));
   add("C:\\Windows\\Temp", [{ name: "MpCmdRun.log", size: 41_210, at: old(0.4) }, { name: "itkj-update.log", size: 1_877, at: old(9) }]);
   add("C:\\WINDOWS\\system32\\config\\systemprofile", dirs("AppData", "Desktop"));
+
+  // Scripts, settings, and notes in text, for the Files panel's editor.
+  const crlf = (body: string) => new TextEncoder().encode(body.replace(/\r?\n/g, "\r\n"));
+  const txt = (name: string, body: string, days: number): Entry => {
+    const data = crlf(body);
+    return { name, size: data.length, at: old(days), data, attrs: ["archive"] };
+  };
+  const stamp = (daysAgo: number) => new Date(old(daysAgo)).toISOString().replace("T", " ").slice(0, 19) + "Z";
+  map.get("c:\\")!.entries.push({ name: "Scripts", dir: true, at: old(120) });
+  add("C:\\Scripts", [
+    ...dirs("Logs"),
+    txt("Clear-TempFiles.ps1", SCRIPT_PS1, 21),
+    d.role === "workstation" ? txt("Map-Drives.cmd", mapDrives(h.code), 40) : txt("Restart-Spooler.cmd", SPOOLER_CMD, 40),
+    txt("settings.json", `{\n  "client": "${h.code}",\n  "cleanup": { "days": 7, "includeUserTemp": true },\n  "notify": { "email": "help@brightline-it.example", "onFailureOnly": true },\n  "maintenanceWindow": { "start": "01:00", "end": "05:00" }\n}\n`, 12),
+  ]);
+  add("C:\\Scripts\\Logs", [txt("cleanup.log", [6, 5, 4, 3, 2, 1].map((n) => `${stamp(n)} removed ${180 + ((n * 97 + h.code.length * 13) % 260)} files older than 7 days`).join("\n") + "\n", 0.6)]);
+  if (map.get("c:\\program files")!.entries.some((e) => e.name === L.appTitle)) {
+    add(`C:\\Program Files\\${L.appTitle}`, [{ name: L.app, size: 18_874_368, at: old(30) }, txt(`${L.app}.config`, appConfig(h.code, L.svc), 30)]);
+  }
+  const notes = map.get(`${home}\\Documents`.toLowerCase())?.entries.find((e) => e.name === "Notes.txt");
+  if (notes) Object.assign(notes, txt("Notes.txt", "Printer on 2nd floor needs toner by Friday.\nAsk IT about the new laptop for the intern.\nVPN: use the Brightline app, not the old client.\n", 3));
+  // The few files the terminal can show (`type`, `Get-Content`) hold that text, so the Files panel reads the same.
+  for (const [key, text] of Object.entries(FILES)) {
+    const at = key.lastIndexOf("\\");
+    const e = map.get(key.slice(0, at))?.entries.find((x) => x.name.toLowerCase() === key.slice(at + 1));
+    if (e && !e.dir) {
+      e.data = crlf(text({ h } as Term));
+      e.size = e.data.length;
+    }
+  }
 
   // Hidden and system items, links, and files that are listed but never read: what the Files panel shows besides.
   const hs = ["hidden", "system"];
@@ -1032,7 +1121,10 @@ const commands: Record<string, Cmd> = {
       const f = FILES[path];
       if (f) return quick(f(c.t), 60);
       const dir = lookupDir(c.t, path.slice(0, path.lastIndexOf("\\")) || "C:\\");
-      if (dir?.entries.some((e) => e.name.toLowerCase() === path.slice(path.lastIndexOf("\\") + 1))) return quick(gray("[demo] This file's contents are not part of the demo.") + "\n");
+      const found = dir?.entries.find((e) => e.name.toLowerCase() === path.slice(path.lastIndexOf("\\") + 1));
+      // A file with text of its own (seeded, uploaded, or saved in the Files panel's editor).
+      if (found?.data && !found.data.subarray(0, 4096).includes(0)) return quick(new TextDecoder().decode(found.data).replace(/\r\n/g, "\n"), 60);
+      if (found) return quick(gray("[demo] This file's contents are not part of the demo.") + "\n");
       if (!c.ps) return quick("The system cannot find the file specified.\n");
       return psError(c, `Cannot find path '${resolvePath(c.t, target)}' because it does not exist.`, `ObjectNotFound: (${target}:String) [Get-Content], ItemNotFoundException`, "PathNotFound,Microsoft.PowerShell.Commands.GetContentCommand");
     },

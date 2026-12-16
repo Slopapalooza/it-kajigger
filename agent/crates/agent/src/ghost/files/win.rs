@@ -40,10 +40,14 @@ use windows_sys::Win32::System::IO::DeviceIoControl;
 use super::path::{self, LocalPath};
 use super::pe::{self, ReadAt};
 use super::{
-    actual_json, attribute_names, cloud_only, exact_time, local_path, not_protected, protected, Entry, Expect, Facts,
-    ListParams, Problem, MAX_ENTRIES, MAX_TRANSFER_BYTES,
+    actual_json, attribute_names, cloud_only, exact_time, local_path, not_kept, not_protected, protected, Entry, Expect,
+    Facts, ListParams, Problem, MAX_ENTRIES, MAX_TRANSFER_BYTES,
 };
 use crate::ghost::winutil::{sid_to_account, wide};
+
+#[path = "tree.rs"]
+mod tree;
+pub use tree::{copy, delete_tree, move_item, summary};
 
 // ------------------------------------------------------------------- native opens
 
@@ -525,7 +529,7 @@ fn drive_json(letter: char) -> Value {
     };
     let root = match open_root(letter, 0) {
         Ok(r) => r,
-        Err(Problem::Failed(e) | Problem::Refused(e)) => {
+        Err(Problem::Failed(e) | Problem::Refused(e) | Problem::Partial(e, _)) => {
             return json!({ "name": name, "path": name, "kind": kind, "ready": false, "error": e })
         }
         Err(Problem::Stale(_)) => return json!({ "name": name, "path": name, "kind": kind, "ready": false }),
@@ -943,7 +947,7 @@ fn entry_json(dir: &File, folder: &LocalPath, e: &Entry) -> Value {
     if e.link {
         v["link"] = match open_item_in(dir, &e.name, &path, 0) {
             Ok(f) => link_of(&f, &path),
-            Err(Problem::Failed(why) | Problem::Refused(why)) => {
+            Err(Problem::Failed(why) | Problem::Refused(why) | Problem::Partial(why, _)) => {
                 json!({ "type": "other", "target": null, "follow": null, "why_not": why })
             }
             Err(Problem::Stale(_)) => Value::Null,
@@ -1081,7 +1085,7 @@ pub fn properties(path: &LocalPath) -> Result<Value, Problem> {
                 };
             }
         }
-        Err(Problem::Failed(e) | Problem::Refused(e)) => v["content"] = json!(e),
+        Err(Problem::Failed(e) | Problem::Refused(e) | Problem::Partial(e, _)) => v["content"] = json!(e),
         Err(Problem::Stale(_)) => {}
     }
     Ok(v)
@@ -1179,6 +1183,12 @@ fn require_expectation(expect: &Expect) -> Result<(), Problem> {
 /// call on purpose: given a bare name, it renames within the file's own folder, where the Windows API call of the same
 /// name would read the name against the agent's current folder and move the file there.
 fn rename_handle(f: &File, new_name: &str) -> io::Result<()> {
+    rename_handle_in(f, None, new_name)
+}
+
+/// Renames the file of a handle to `new_name` in the folder `into` (its own folder when `None`), never over an
+/// existing item. Across drives this fails with `ERROR_NOT_SAME_DEVICE`.
+fn rename_handle_in(f: &File, into: Option<&File>, new_name: &str) -> io::Result<()> {
     let name = utf16(new_name);
     let name_at = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
     let size = (name_at + name.len() * 2).max(std::mem::size_of::<FILE_RENAME_INFO>());
@@ -1188,7 +1198,7 @@ fn rename_handle(f: &File, new_name: &str) -> io::Result<()> {
     unsafe {
         let info = base as *mut FILE_RENAME_INFO;
         (*info).Anonymous.Flags = 0;
-        (*info).RootDirectory = null_mut();
+        (*info).RootDirectory = into.map_or(null_mut(), |d| d.as_raw_handle() as HANDLE);
         (*info).FileNameLength = (name.len() * 2) as u32;
         std::ptr::copy_nonoverlapping(name.as_ptr(), base.add(name_at) as *mut u16, name.len());
     }
@@ -1267,6 +1277,7 @@ pub fn rename(path: &LocalPath, new_name: &str, expect: &Expect) -> Result<Value
     let dest = path.parent().unwrap_or_else(|| path.clone()).child(new_name);
     not_protected(path)?;
     not_protected(&dest)?;
+    not_kept(path)?;
     require_expectation(expect)?;
     let parent = open_parent(path)?;
     let Some((item, info)) = open_for_change(&parent, name, path)? else {
@@ -1290,6 +1301,7 @@ pub fn delete(path: &LocalPath, expect: &Expect) -> Result<Value, Problem> {
         .name()
         .ok_or_else(|| Problem::Failed("a drive cannot be deleted".into()))?;
     not_protected(path)?;
+    not_kept(path)?;
     require_expectation(expect)?;
     let parent = open_parent(path)?;
     let Some((item, info)) = open_for_change(&parent, name, path)? else {

@@ -11,7 +11,7 @@ import { api, errorMessage } from "@/lib/api";
 import { fmtBytes } from "@/lib/format";
 import { useInvalidate, useIsAdmin } from "@/lib/scope";
 import {
-  asSentence, clockTime, endRemoteSession, isSessionOpen, modeChoice, NO_ANSWER_REASONS, NO_ANSWER_TITLE, openLaunchLink, REMOTE_SETTINGS_PATH, remoteBlocker, safeDownload, sessionDuration,
+  asSentence, clockTime, endRemoteSession, isSessionLive, modeChoice, NO_ANSWER_REASONS, NO_ANSWER_TITLE, openLaunchLink, RECONNECTING_TEXT, REMOTE_SETTINGS_PATH, remoteBlocker, safeDownload, sessionDuration,
   startRemoteSession, useRemoteSettings, viewerPlatform, type RemoteMode, type RemoteSession, type RemoteTarget, type RemoteViewer,
 } from "./remote";
 import { TransferFilesFooterButton, TransferFilesNote, useCanTransferFiles, useFileTransfer } from "./RemoteTransfer";
@@ -182,9 +182,10 @@ export function RemoteControlDialog({ device, onClose }: { device: RemoteTarget;
     queryFn: ({ signal }) => api.get<RemoteSession>(`/rmm/remote/sessions/${sessionId}`, undefined, signal),
     enabled: !!sessionId,
     // About once a second while the device is being prepared, a little slower while waiting for the viewer or connected.
+    // A session whose viewer may still reconnect is followed too.
     refetchInterval: (q) => {
       const st = q.state.data?.status;
-      return !st || st === "arming" || st === "armed" ? 1000 : isSessionOpen(st) ? 2000 : false;
+      return !st || st === "arming" || st === "armed" ? 1000 : isSessionLive(q.state.data) ? 2000 : false;
     },
   });
   const status = session?.status;
@@ -260,7 +261,7 @@ export function RemoteControlDialog({ device, onClose }: { device: RemoteTarget;
 
   /** Ends a session that is still open. Failures are ignored where the session is being abandoned anyway. */
   const endQuietly = async (s: RemoteSession | undefined) => {
-    if (!s || !isSessionOpen(s.status)) return;
+    if (!s || !isSessionLive(s)) return;
     try {
       await endRemoteSession(s.id);
     } catch {
@@ -362,17 +363,19 @@ export function RemoteControlDialog({ device, onClose }: { device: RemoteTarget;
   const pastArming = !!status && status !== "arming" && !failed;
   const pastLaunch = launch.state === "done" || status === "launched" || status === "connected" || status === "ended" || status === "expired";
   const wasConnected = !!session?.connected_at;
+  const reconnecting = !!session?.reconnecting;
   const duration = session ? sessionDuration(session) : null;
 
   const prepare: StepState = failed ? "error" : pastArming ? "done" : "active";
   // Whether the app really opened is only known once the device reports the connection, so this step keeps spinning until then.
   const opening: StepState = failed ? "todo" : launchFailed ? "error" : pastLaunch && !waiting ? "done" : pastArming ? "active" : "todo";
   const connect: StepState = failed || launchFailed ? "todo"
+    : reconnecting ? "active"
     : status === "connected" || (status === "ended" && wasConnected) ? "done"
     : status === "expired" || status === "ended" ? "error"
     : pastLaunch ? "active" : "todo";
 
-  const footer = status === "connected" ? (
+  const footer = status === "connected" || reconnecting ? (
     <>
       <Button icon={CircleStop} loading={ending} onClick={() => void end()}>End session</Button>
       {canTransfer && session && (
@@ -422,6 +425,7 @@ export function RemoteControlDialog({ device, onClose }: { device: RemoteTarget;
             state={connect}
             title={
               status === "connected" ? `Connected since ${clockTime(session?.connected_at)}`
+                : reconnecting ? "Connection lost: reconnecting"
                 : status === "ended" ? (wasConnected ? "Session ended" : "The request was ended before anyone connected")
                 : status === "expired" ? "Nobody connected in time"
                 : "Waiting for the connection"
@@ -436,8 +440,9 @@ export function RemoteControlDialog({ device, onClose }: { device: RemoteTarget;
                 Closing this window does not end the session: end it here, or later from Remote sessions.
               </>
             )}
-            {status === "ended" && wasConnected && <>Ended at {clockTime(session?.ended_at, session?.connected_at)}{duration ? `, after ${duration}` : ""}.</>}
-            {status === "ended" && !wasConnected && asSentence(session?.error)}
+            {reconnecting && <>{RECONNECTING_TEXT} End the session here if you are done.</>}
+            {status === "ended" && !reconnecting && wasConnected && <>Ended at {clockTime(session?.ended_at, session?.connected_at)}{duration ? `, after ${duration}` : ""}.</>}
+            {status === "ended" && !reconnecting && !wasConnected && asSentence(session?.error)}
             {status === "expired" && (
               <>
                 {asSentence(session?.error) || "No connection was reported within the time limit."}{" "}
@@ -457,7 +462,7 @@ export function RemoteControlDialog({ device, onClose }: { device: RemoteTarget;
           </p>
         )}
         {needsViewer && <ViewerHelp viewer={viewer} retrying={starting} onRetry={() => void retry()} title={status === "expired" ? "Is ITKJ Remote Viewer installed on this computer?" : undefined} />}
-        {pollError && isSessionOpen(status) ? <ErrorNote error={new Error(`The session's status could not be refreshed: ${errorMessage(pollError)}`)} /> : null}
+        {pollError && isSessionLive(session) ? <ErrorNote error={new Error(`The session's status could not be refreshed: ${errorMessage(pollError)}`)} /> : null}
         <ErrorNote error={startError} />
       </div>
       {/* The launch link is opened here: a custom-protocol address never loads a page, so the frame stays empty. */}

@@ -1240,6 +1240,8 @@ func (m *module) mountUpdates(r, admin chi.Router) {
 	h := httpx.H
 	r.Get("/agent-updates/overview", h(m.updatesOverview))
 	r.Get("/agent-updates", h(m.listUpdateAttempts))
+	r.Get("/agent-updates/settings", h(m.getAgentUpdateSettings))
+	admin.Put("/rmm/agent-updates/settings", h(m.putAgentUpdateSettings))
 	r.Post("/devices/{id}/update-agent", h(m.updateAgentNow))
 	admin.Post("/rmm/agent-rollouts", h(m.createRollout))
 	admin.Delete("/rmm/agent-rollouts/{id}", h(m.deleteRollout))

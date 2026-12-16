@@ -23,7 +23,9 @@ that run, and all 100 patches were released as 1.5.3-itkj.9, which passed the ru
 `docs/remote-access.md`). Patches 0101-0104 fix findings 1, 2, and 5 of that run, and changed after an independent
 review; they build in both flavors and pass their unit tests and the paste tests on the build machine. All 104 were
 released as 1.5.3-itkj.10 on 2026-12-07 without a lab run, so 0101-0104 have not been tried with a real device and
-viewer. The patches apply cleanly to the pinned commit (also on a CRLF checkout, where the result is identical to branch `itkj`).
+viewer. Patches 0105 (the device's name from the launch link as the session's title) and 0106 (keep trying for three
+minutes after a connected session drops) were added on 2026-12-15 for 1.5.3-itkj.11; they build in both flavors in
+CI and the new retry rule passes its unit test, but they have not been tried with a real device and viewer yet. The patches apply cleanly to the pinned commit (also on a CRLF checkout, where the result is identical to branch `itkj`).
 
 Upstream's license and copyright notices are untouched. The product never calls itself RustDesk; the About page
 credits it.

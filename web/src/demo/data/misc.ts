@@ -2,7 +2,7 @@
 
 import { COMPANY, devices, userName } from "./base";
 import { tickets } from "./psa";
-import { daysAgo, find, get, hoursAgo, list, on, unavailable, type Ctx } from "../server";
+import { daysAgo, DemoError, find, get, hoursAgo, list, on, unavailable, type Ctx } from "../server";
 
 // ---------------------------------------------------------------- scripts
 
@@ -90,7 +90,44 @@ function ticketsReport(ctx: Ctx) {
   };
 }
 
+/** Update agents automatically (Agent updates); kept for the visit. Every demo build has its rollout already. */
+let autoRollout = "off";
+
+/** Chocolatey for Business (Chocolatey packages); kept for the visit. A license file is read for what it says. */
+const chocoBusiness: { license: { id: string; name: string; type: string; expires: string | null } | null; sources: { name: string; url: string; priority: number; username: string; has_password: boolean }[]; community: boolean } = {
+  license: null, sources: [], community: true,
+};
+
 export function register() {
+  get("/rmm/choco/business", () => chocoBusiness);
+  on("PUT", "/rmm/choco/business", (c) => {
+    const body = (c.body ?? {}) as { sources?: { name: string; url: string; priority?: number; username?: string; password?: string }[]; community?: boolean };
+    const had = new Map(chocoBusiness.sources.map((s) => [s.name.toLowerCase(), s.has_password]));
+    chocoBusiness.sources = (body.sources ?? []).map((s) => ({
+      name: s.name, url: s.url, priority: s.priority ?? 0, username: s.username ?? "",
+      has_password: s.password === undefined ? !!had.get(s.name.toLowerCase()) : s.password !== "",
+    }));
+    chocoBusiness.community = body.community !== false;
+    return { sources: chocoBusiness.sources, community: chocoBusiness.community };
+  });
+  on("PUT", "/rmm/choco/business/license", (c) => {
+    const text = String((c.body as { license?: string } | null)?.license ?? "");
+    if (!/<license[\s>]/.test(text) || !/<Signature[\s>]/.test(text)) throw new DemoError(400, "that is not a Chocolatey license file (chocolatey.license.xml): it has no signature", "bad_request");
+    const attr = (n: string) => text.match(new RegExp(`${n}="([^"]*)"`))?.[1] ?? "";
+    chocoBusiness.license = { id: attr("id"), name: text.match(/<name>([^<]*)<\/name>/)?.[1]?.trim() ?? "", type: attr("type"), expires: attr("expiration") ? `${attr("expiration").slice(0, 10)}T00:00:00Z` : null };
+    return chocoBusiness.license;
+  });
+  on("DELETE", "/rmm/choco/business/license", () => {
+    chocoBusiness.license = null;
+    return { ok: true };
+  });
+  get("/rmm/agent-updates/settings", () => ({ auto_rollout: autoRollout }));
+  on("PUT", "/rmm/agent-updates/settings", (c) => {
+    const v = (c.body as { auto_rollout?: string } | null)?.auto_rollout ?? "";
+    if (!["off", "pilot", "all"].includes(v)) throw new DemoError(400, "auto_rollout must be off, pilot, or all", "bad_request");
+    autoRollout = v;
+    return { auto_rollout: v, started: [] };
+  });
   get("/rmm/scripts", (c) => {
     const lang = c.query.get("language");
     return list(scripts.filter((s) => (!lang || s.language === lang) && (c.query.get("archived") === "1") === !!s.archived_at), c, { search: ["name", "description", "category"], filters: ["category"], defaultSort: "name" });

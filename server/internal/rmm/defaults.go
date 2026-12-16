@@ -337,7 +337,7 @@ func (m *module) seedDefaults(ctx context.Context) error {
 			}
 		}
 	}
-	m.resolveOldUpgradeAlerts(ctx)
+	m.resolveOldSoftwareAlerts(ctx)
 	if err := m.addNewGhostPanels(ctx, policies == 0); err != nil {
 		return err
 	}

@@ -10,13 +10,15 @@ import { clientColumn, ClientLink, dash, DeviceWithClient } from "./parts";
 import { RemoteChatButton } from "./RemoteChat";
 import { TransferFilesButton } from "./RemoteTransfer";
 import {
-  asSentence, clockTime, endRemoteSession, isSessionOpen, modeLabel, NO_ANSWER_REASONS, NO_ANSWER_TITLE, sessionDuration, sessionStatusLabel, sessionStatusTone, shortDateTime,
-  type RemoteSession,
+  asSentence, clockTime, endRemoteSession, isSessionLive, modeLabel, NO_ANSWER_REASONS, NO_ANSWER_TITLE, RECONNECTING_TEXT, sessionDuration, sessionStatusLabel,
+  sessionStatusTone, shortDateTime, shownStatus, type RemoteSession,
 } from "./remote";
 
-export function SessionStatus({ session }: { session: Pick<RemoteSession, "status" | "error"> }) {
-  const badge = <Badge tone={sessionStatusTone[session.status] ?? "gray"} dot>{sessionStatusLabel[session.status] ?? session.status}</Badge>;
-  return session.error ? <Tooltip content={asSentence(session.error)}><span>{badge}</span></Tooltip> : badge;
+export function SessionStatus({ session }: { session: Pick<RemoteSession, "status" | "error" | "reconnecting"> }) {
+  const status = shownStatus(session);
+  const badge = <Badge tone={sessionStatusTone[status] ?? "gray"} dot>{sessionStatusLabel[status] ?? status}</Badge>;
+  const why = session.reconnecting ? RECONNECTING_TEXT : asSentence(session.error);
+  return why ? <Tooltip content={<span className="block max-w-80 py-0.5 leading-snug">{why}</span>}><span>{badge}</span></Tooltip> : badge;
 }
 
 /** A launched session the device has not answered for 30 seconds: one line, with the likely reasons in its tooltip. */
@@ -109,10 +111,10 @@ export function RemoteSessionsTable({ list, showDevice, showClient, toolbar, fil
     { key: "chat_count", header: "Chat", className: "w-px", cell: (s) => (s.chat_count ? <RemoteChatButton session={s} /> : dash) },
     ...(canWrite ? [{
       key: "actions", header: "", className: "w-px pl-0 text-right",
-      cell: (s: RemoteSession) => (isSessionOpen(s.status) ? (
+      cell: (s: RemoteSession) => (isSessionLive(s) ? (
         <div className="flex items-center justify-end gap-1.5">
           <TransferFilesButton session={s} />
-          <Button size="sm" icon={CircleStop} onClick={() => void end(s)}>{s.status === "connected" ? "End" : "Cancel"}</Button>
+          <Button size="sm" icon={CircleStop} onClick={() => void end(s)}>{s.status === "connected" || s.reconnecting ? "End" : "Cancel"}</Button>
         </div>
       ) : null),
     } satisfies Column<RemoteSession>] : []),

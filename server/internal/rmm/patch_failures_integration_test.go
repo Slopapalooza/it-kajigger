@@ -165,7 +165,7 @@ func TestPatchFailures(t *testing.T) {
 	// An alert an upgrade run raised for itself before is resolved at startup.
 	m.raiseAlert(ctx, alertInput{DeviceID: deviceID, Key: "software:software_upgrade:Update 6 application(s)", Kind: "software_failed",
 		Severity: "minor", Title: "Update 6 application(s) failed", Message: "exit code 1"})
-	m.resolveOldUpgradeAlerts(ctx)
+	m.resolveOldSoftwareAlerts(ctx)
 	mustDo(t, a.DB.QueryRow(ctx, `select count(*) from alerts where device_id = $1 and kind = 'software_failed' and status <> 'resolved'`, deviceID).Scan(&n))
 	if n != 0 {
 		t.Errorf("%d old upgrade alert(s) still open", n)

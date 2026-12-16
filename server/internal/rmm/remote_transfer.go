@@ -232,9 +232,18 @@ func (m *module) transferRemoteSession(w http.ResponseWriter, r *http.Request) e
 		return remoteConflict("remote_busy", "Another remote control request for this device is waiting for its connection. Try again once it has connected or ended.")
 	}
 
-	password, err := newRemotePassword()
-	if err != nil {
-		return err
+	// The session's own password when it is kept: arming replaces the device's password, and the remote control
+	// viewer reconnects with the session's (remote_reconnect.go).
+	var sealed []byte
+	_ = m.a.DB.QueryRow(ctx, `select password_enc from remote_sessions where id = $1::text::uuid`, id).Scan(&sealed)
+	var password string
+	if len(sealed) > 0 {
+		password, err = m.a.Vault.Open(sealed)
+	}
+	if password == "" || err != nil {
+		if password, err = newRemotePassword(); err != nil {
+			return err
+		}
 	}
 	ttl := ri.Settings.SessionTTLSeconds
 	wait := m.transfers.start(deviceID, id)
@@ -274,8 +283,11 @@ func (m *module) transferRemoteSession(w http.ResponseWriter, r *http.Request) e
 	}
 
 	// The same permissions a launch gets from the policy as it is now; file transfer is on, as checked above.
-	token := signRemoteToken(key, id, moduleID, time.Now().Add(time.Duration(ttl)*time.Second), remoteSessionPerm(&rp), u.Name)
-	link := transferURL(moduleID, ri.Rendezvous, ri.Key, password, token)
+	token := signRemoteToken(key, id, moduleID, time.Now().Add(remoteMaxConnected), remoteSessionPerm(&rp), u.Name)
+	link := transferURL(moduleID, ri.Rendezvous, ri.Key, password, token, name)
+
+	// That arm lasts session_ttl_seconds; the connected session's own lasts an hour (remote_reconnect.go).
+	m.keepArmed(bg, id)
 
 	what := map[string]string{"unattended": "unattended", "prompt": "the signed-in user is asked to accept"}[mode]
 	m.a.Audit(r, "remote_transfer", "remote_session", id, clientID, fmt.Sprintf("File transfer with %s opened in the viewer (%s)", name, what))

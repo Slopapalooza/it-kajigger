@@ -12,6 +12,7 @@ import { ChocoPackageInput } from "../ChocoPackageInput";
 import { dash } from "../parts";
 import { PACKAGE_ID, patchStatusLabel, SOFTWARE_SOURCE_HELP, softwareSourceLabel as sourceLabel } from "../patchTerms";
 import { programLabel, REPLACE_HELP, ReplaceDialog, sameVersion, type Program, type ReplacePlan } from "../ReplaceSoftware";
+import { DeviceSoftwareFailures } from "../SoftwareFailures";
 import type { DevicePatch } from "../types";
 import { useDevice } from "./context";
 
@@ -173,6 +174,16 @@ export default function SoftwareTab() {
 
   return (
     <>
+      <DeviceSoftwareFailures
+        deviceId={device.id}
+        canRun={canRun}
+        openJob={openJob}
+        onStarted={(r) => {
+          openJob(r.job_id);
+          if (!r.online) toast(`${name} is offline. The job starts when it reconnects.`, "info");
+          refresh();
+        }}
+      />
       <DataTable
         columns={columns}
         list={list}

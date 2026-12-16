@@ -50,7 +50,7 @@ export type Workspace = {
   /** The device's agent can start a terminal with the signed-in user's context (agent 0.1.17 and later). */
   user_context: boolean;
   /** The device's agent has the Files panel (agent 0.1.32 and later). Missing from servers older than this UI. */
-  files_supported?: boolean;
+  files_supported?: boolean; files_tree_supported?: boolean;
   is_mine?: boolean;
 };
 

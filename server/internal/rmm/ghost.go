@@ -82,6 +82,11 @@ var ghostOps = map[string]struct {
 	"files.rename":             {"files", true},
 	"files.delete":             {"files", true},
 	"files.upload":             {"files", true},
+	"files.summary":            {"files", false},
+	"files.jobs":               {"files", false},
+	"files.cancel":             {"files", false},
+	"files.copy":               {"files", true},
+	"files.move":               {"files", true},
 }
 
 // ghostPanels are the Ghost Shell panels. A panel added here comes on in existing policies by itself
@@ -430,6 +435,7 @@ func (m *module) decorateWorkspace(row map[string]any, viewer *auth.User) {
 	row["user_context"] = c != nil && c.caps[ghostUserContextCap]
 	// Whether the device's agent has the Files panel (0.1.32 and later).
 	row["files_supported"] = c != nil && c.caps[ghostFilesCap]
+	row["files_tree_supported"] = c != nil && c.caps[ghostFilesTreeCap]
 	if uid, ok := row["user_id"].(int64); ok && viewer != nil {
 		row["is_mine"] = uid == viewer.ID
 	}

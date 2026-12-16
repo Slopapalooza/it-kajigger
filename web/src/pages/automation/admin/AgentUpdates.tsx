@@ -12,7 +12,7 @@ import {
   useUpdatesOverview, type AgentRelease, type Attempt, type AttemptStatus, type Rollout, type VersionCount,
 } from "@/pages/rmm/agentUpdates";
 import { Ago, Chips, dash, DeviceWithClient } from "@/pages/rmm/parts";
-import { RowMenu } from "../shared";
+import { RowMenu, Segmented } from "../shared";
 import { RolloutDialog, UploadBuildDialog, type BuildFile } from "./AgentUpdateDialogs";
 import { bundledVersion, useBuildBundle } from "./buildBundle";
 
@@ -499,6 +499,50 @@ function Attention({ items: all, onRetry }: { items: Attempt[]; onRetry?: (a: At
 
 // ---------------------------------------------------------------- page
 
+// ---------------------------------------------------------------- updating automatically
+
+type AutoRollout = "off" | "pilot" | "all";
+const AUTO_OPTIONS: { value: AutoRollout; label: string }[] = [{ value: "off", label: "Off" }, { value: "pilot", label: "Pilot first" }, { value: "all", label: "Every device" }];
+const AUTO_HELP: Record<AutoRollout, string> = {
+  off: "A new agent build waits until you start its rollout. A banner says when one is waiting.",
+  pilot: "A new agent build goes to 10% of devices first, then to every device after 24 hours. Updates that fail stop it.",
+  all: "A new agent build goes to every device at once. Updates that fail stop it.",
+};
+
+/** The "agent_updates" setting: start each new agent build's rollout without waiting for a technician. */
+function AutoUpdateCard({ isAdmin, onChanged }: { isAdmin: boolean; onChanged: () => void }) {
+  const setting = useQuery({ queryKey: [UPDATES_KEY, "settings"], queryFn: () => api.get<{ auto_rollout: AutoRollout }>("/rmm/agent-updates/settings") });
+  const { toast } = useFeedback();
+  const [busy, setBusy] = useState(false);
+  const value = setting.data?.auto_rollout ?? "off";
+  const change = async (next: AutoRollout) => {
+    setBusy(true);
+    try {
+      const res = await api.put<{ auto_rollout: AutoRollout; started: string[] }>("/rmm/agent-updates/settings", { auto_rollout: next });
+      toast(res.started.length
+        ? `Agents now update automatically. The rollout of agent ${res.started.join(" and ")} started.`
+        : next === "off" ? "Agents now update when you start a rollout" : "Agents now update automatically");
+      onChanged();
+    } catch (e) {
+      toast(errorMessage(e), "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Card title="Update agents automatically" className="mb-4">
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+        <Segmented<AutoRollout> label="Update agents automatically" value={value} options={AUTO_OPTIONS} onChange={(v) => void change(v)} disabled={!isAdmin || busy || setting.isLoading} />
+        <p className="min-w-0 flex-1 text-[13px] text-ink-600">{AUTO_HELP[value]}</p>
+      </div>
+      <p className="mt-2 text-[12px] text-ink-500">
+        A new build comes with a server update or an upload. Each policy's update window and pinned version still apply, and a policy can turn agent updates off.
+        {!isAdmin && " Only administrators can change this."}
+      </p>
+    </Card>
+  );
+}
+
 export default function AgentUpdates() {
   const scope = useScope();
   const isAdmin = useIsAdmin();
@@ -559,6 +603,7 @@ export default function AgentUpdates() {
       {overview.error ? <ErrorNote error={overview.error} /> : overview.isLoading || !d ? <Loading /> : (
         <>
           <VersionSpread versions={versions} releases={releases} devices={d.devices} />
+          <AutoUpdateCard isAdmin={isAdmin} onChanged={refresh} />
           <Card title="Agent builds" pad={false} className="mb-4">
             {releases.length === 0 ? (
               <>

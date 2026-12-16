@@ -101,7 +101,7 @@ func TestGhostFileTransfers(t *testing.T) {
 	asJSON := func(v any) io.Reader { raw, _ := json.Marshal(v); return bytes.NewReader(raw) }
 
 	c := &agentConn{deviceID: deviceID, clientID: clientID, approved: true, version: "0.1.32",
-		caps: map[string]bool{"ghost": true, ghostFilesCap: true}, send: make(chan []byte, 256), done: make(chan struct{})}
+		caps: map[string]bool{"ghost": true, ghostFilesCap: true, ghostFilesTreeCap: true}, send: make(chan []byte, 256), done: make(chan struct{})}
 	m.hub.add(c)
 	// next waits for the next frame of a type pushed to the agent.
 	next := func(kind string) map[string]any {
@@ -411,6 +411,95 @@ func TestGhostFileTransfers(t *testing.T) {
 		t.Errorf("an empty upload: %d %s", rec.Code, rec.Body)
 	}
 
+	// Copies, moves, and cancels are checked like every path before they reach the agent.
+	for _, bad := range []map[string]any{
+		{"operation": "files.copy", "params": map[string]any{"path": `C:\a.txt`, "to": `\\server\share`, "name": "a.txt"}},
+		{"operation": "files.move", "params": map[string]any{"path": `C:\a.txt`, "to": `D:\`, "name": `x\y`}},
+		{"operation": "files.copy", "params": map[string]any{"path": `C:\a.txt`, "name": "a.txt"}},
+		{"operation": "files.cancel", "params": map[string]any{"op_id": "../x"}},
+	} {
+		if st, res := call("POST", base+"/call", bad); st != 400 {
+			t.Errorf("%v: %d %v", bad, st, res)
+		}
+	}
+	if !quiet("ghost_call") {
+		t.Fatal("a refused copy reached the agent")
+	}
+	// A folder deleted with what it holds is recorded with the counts that were confirmed.
+	done = async("POST", base+"/call", asJSON(map[string]any{"operation": "files.delete",
+		"params": map[string]any{"path": `C:\Old`, "recursive": true},
+		"expect": map[string]any{"kind": "folder", "files": 3, "folders": 1, "links": 0, "bytes": 12}}))
+	f = next("ghost_call")
+	if p, _ := f["params"].(map[string]any); f["op_id"] == nil || p["recursive"] != true {
+		t.Fatalf("recursive delete frame: %v", f)
+	}
+	answer(f, "ok", map[string]any{"path": `C:\Old`, "complete": true})
+	<-done
+	if !audited("ghost_change", `Delete folder C:\Old and everything in it (3 files, 1 folders, 0 links, 12 bytes)`) {
+		t.Error("a recursive delete must be audited with its counts")
+	}
+	// Job progress and cancels are reads; a copy is a change.
+	done = async("POST", base+"/call", asJSON(map[string]any{"operation": "files.jobs"}))
+	if f = next("ghost_call"); f["operation"] != "files.jobs" || f["op_id"] != nil {
+		t.Fatalf("jobs frame: %v", f)
+	}
+	answer(f, "ok", map[string]any{"jobs": []any{}})
+	<-done
+	done = async("POST", base+"/call", asJSON(map[string]any{"operation": "files.copy",
+		"params": map[string]any{"path": `C:\Data\a.txt`, "to": `C:\Backup`, "name": "a.txt"}, "expect": map[string]any{"kind": "file"}}))
+	f = next("ghost_call")
+	answer(f, "ok", map[string]any{"path": `C:\Backup\a.txt`})
+	<-done
+	if !audited("ghost_change", `Copy C:\Data\a.txt to C:\Backup\a.txt`) {
+		t.Error("a copy must be audited")
+	}
+
+	// The text editor: opening is audited as such, and a save must name the content it replaces.
+	text := []byte("hello")
+	done = async("POST", base+"/files/downloads", asJSON(map[string]any{"path": `C:\Tools\notes.txt`, "purpose": "view"}))
+	f = next("ghost_call")
+	params, _ = f["params"].(map[string]any)
+	tid, _ = params["transfer_id"].(string)
+	answer(f, "ok", map[string]any{"transfer_id": tid, "path": `C:\Tools\notes.txt`, "name": "notes.txt", "size": len(text)})
+	<-done
+	got = async("GET", fmt.Sprintf("%s/files/downloads/%s", base, tid), nil)
+	next("ghost_file") // start
+	out(tid, map[string]any{"seq": 0, "data": base64.StdEncoding.EncodeToString(text)})
+	next("ghost_file") // ack
+	out(tid, map[string]any{"state": "done", "size": len(text), "sha256": sum(text)})
+	if rec := <-got; rec.Code != 200 {
+		t.Fatalf("view: %d %s", rec.Code, rec.Body)
+	}
+	if !audited("ghost_download", `Opened C:\Tools\notes.txt in the text editor (5 bytes`) {
+		t.Error("opening in the editor must be audited as such")
+	}
+	if st, res := call("POST", base+"/files/uploads", map[string]any{"path": `C:\Tools\notes.txt`, "size": 6, "purpose": "edit",
+		"expect": map[string]any{"kind": "file", "size": 5}}); st != 400 {
+		t.Errorf("a save without the hash it replaces: %d %v", st, res)
+	}
+	edited := []byte("hello!")
+	done = async("POST", base+"/files/uploads", asJSON(map[string]any{"path": `C:\Tools\notes.txt`, "size": len(edited), "purpose": "edit",
+		"expect": map[string]any{"kind": "file", "size": len(text), "sha256": sum(text)}}))
+	f = next("ghost_file")
+	tid, _ = f["transfer_id"].(string)
+	out(tid, map[string]any{"state": "ready"})
+	<-done
+	put = async("PUT", fmt.Sprintf("%s/files/uploads/%s", base, tid), bytes.NewReader(edited))
+	next("ghost_file") // the data
+	out(tid, map[string]any{"ack": 0})
+	out(tid, map[string]any{"state": "staged", "size": len(edited), "sha256": sum(edited)})
+	f = next("ghost_call")
+	if !strings.Contains(fmt.Sprint(f["expect"]), sum(text)) {
+		t.Fatalf("a save must expect the content it replaces: %v", f)
+	}
+	answer(f, "ok", map[string]any{"path": `C:\Tools\notes.txt`, "size": len(edited), "sha256": sum(edited), "replaced": true})
+	if rec := <-put; rec.Code != 200 {
+		t.Fatalf("save: %d %s", rec.Code, rec.Body)
+	}
+	if !audited("ghost_change", fmt.Sprintf(`Save edits to C:\Tools\notes.txt (6 bytes, SHA-256 %s; was %s)`, sum(edited), sum(text))) {
+		t.Error("a save must be recorded with both hashes")
+	}
+
 	// Closing the workspace ends a transfer in progress.
 	done = async("POST", base+"/files/uploads", asJSON(map[string]any{"path": `C:\Tools\c.txt`, "size": 5,
 		"expect": map[string]any{"exists": false}}))
@@ -425,6 +514,18 @@ func TestGhostFileTransfers(t *testing.T) {
 	}
 	if rec := <-put; rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "workspace closed") {
 		t.Errorf("an upload when the workspace closes: %d %s", rec.Code, rec.Body)
+	}
+
+	// An agent with the Files panel but without whole-folder operations is told so before anything is sent.
+	c.caps = map[string]bool{"ghost": true, ghostFilesCap: true}
+	if _, err := m.filesCall(ctx, &ghostWorkspace{ID: wid, DeviceID: deviceID}, "files.copy", json.RawMessage(`{"path":"C:\\a","to":"C:\\b","name":"a"}`)); err == nil || !strings.Contains(err.Error(), "newer agent") {
+		t.Errorf("an agent without ghost_files_tree: %v", err)
+	}
+	if _, err := m.filesCall(ctx, &ghostWorkspace{ID: wid, DeviceID: deviceID}, "files.delete", json.RawMessage(`{"path":"C:\\a","recursive":true}`)); err == nil {
+		t.Error("a recursive delete must not reach an agent that would read it as a plain delete")
+	}
+	if _, err := m.filesCall(ctx, &ghostWorkspace{ID: wid, DeviceID: deviceID}, "files.delete", json.RawMessage(`{"path":"C:\\a"}`)); err != nil {
+		t.Errorf("a plain delete works on that agent: %v", err)
 	}
 
 	// An agent without the Files panel is told so.

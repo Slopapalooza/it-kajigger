@@ -6,7 +6,7 @@ import { Button, Card, ErrorNote, Loading, Tooltip } from "@/components/ui";
 import { api, type List } from "@/lib/api";
 import { fmtDateTime } from "@/lib/format";
 import { useCan, useScope } from "@/lib/scope";
-import { asSentence, clockTime, isSessionOpen, modeLabel, sessionDuration, shortDateTime, type RemoteSession } from "../remote";
+import { asSentence, clockTime, isSessionLive, modeLabel, sessionDuration, shortDateTime, type RemoteSession } from "../remote";
 import { RemoteBlockerNote } from "../RemoteControlDialog";
 import { RemoteChatButton } from "../RemoteChat";
 import { TransferFilesButton } from "../RemoteTransfer";
@@ -23,7 +23,7 @@ export function RemoteSessionsCard() {
   const { data, error, isLoading, refetch } = useQuery({
     queryKey: ["rmm-device-remote-sessions", device.id],
     queryFn: () => api.get<List<RemoteSession>>("/rmm/remote/sessions", { device_id: device.id, limit: SHOWN }),
-    refetchInterval: (q) => (q.state.data?.items?.some((s) => isSessionOpen(s.status)) ? 3000 : 30_000),
+    refetchInterval: (q) => (q.state.data?.items?.some((s) => isSessionLive(s)) ? 3000 : 30_000),
   });
   const end = useEndSession(() => void refetch());
   const rows = data?.items ?? [];
@@ -58,7 +58,7 @@ export function RemoteSessionsCard() {
                   <SessionStatus session={s} />
                   <RemoteChatButton session={s} />
                   <TransferFilesButton session={s} />
-                  {canEnd && isSessionOpen(s.status) && <Button size="sm" icon={CircleStop} onClick={() => void end(s)}>{s.status === "connected" ? "End" : "Cancel"}</Button>}
+                  {canEnd && isSessionLive(s) && <Button size="sm" icon={CircleStop} onClick={() => void end(s)}>{s.status === "connected" || s.reconnecting ? "End" : "Cancel"}</Button>}
                 </div>
                 <p className="mt-0.5 text-[12px] text-ink-500">
                   {modeLabel[s.mode] ?? s.mode} · <Tooltip content={fmtDateTime(s.created_at)}><span className="whitespace-nowrap">Started {shortDateTime(s.created_at)}</span></Tooltip>
@@ -66,7 +66,7 @@ export function RemoteSessionsCard() {
                 {(s.connected_at || s.ended_at) && (
                   <p className="flex flex-wrap gap-x-3 text-[12px] text-ink-500 tabular-nums">
                     {stamp("Connected", s.connected_at, s.created_at)}
-                    {stamp("Ended", s.ended_at, s.created_at)}
+                    {stamp(s.reconnecting ? "Dropped" : "Ended", s.ended_at, s.created_at)}
                     {duration && <span className="whitespace-nowrap">Lasted {duration}</span>}
                   </p>
                 )}

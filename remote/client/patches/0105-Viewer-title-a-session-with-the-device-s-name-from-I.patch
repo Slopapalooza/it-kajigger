@@ -1,0 +1,259 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 18:55:17 -0500
+Subject: [PATCH 105/106] Viewer: title a session with the device's name from
+ IT-Kajigger
+
+A session's tab and window were titled with the device's ITKJ Remote ID
+(a nine-digit number), and the host name the device reports was added
+only from a saved peer, in lower case. A technician with several
+sessions open could not tell them apart.
+
+IT-Kajigger now puts the device's name in its launch links
+("name=KJ-WIN11-TEST"). The viewer takes it from a link as --itkj-name,
+hands it to the session window with the session ("itkj_name"), and the
+tab, the window title, and the "New session to ..." question show it
+instead of the ID. A file transfer opened with "Transfer file" takes
+the name of its remote control session. Control and direction-changing
+characters are dropped and the name is cut to 64 characters. The name
+is shown only; it decides nothing about the connection, and each
+window keeps its own (nothing is stored). Links without a name, and
+other viewers, keep the ID as before.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ flutter/lib/common.dart                       | 54 +++++++++++++++++--
+ .../desktop/pages/file_manager_tab_page.dart  |  2 +
+ .../lib/desktop/pages/remote_tab_page.dart    |  4 +-
+ flutter/lib/utils/multi_window_manager.dart   | 12 +++++
+ src/core_main.rs                              |  6 +++
+ 5 files changed, 74 insertions(+), 4 deletions(-)
+
+diff --git a/flutter/lib/common.dart b/flutter/lib/common.dart
+index 6cae7f597..b65053cd1 100644
+--- a/flutter/lib/common.dart
++++ b/flutter/lib/common.dart
+@@ -2301,6 +2301,7 @@ bool handleUriLink({List<String>? cmdArgs, Uri? uri, String? uriString}) {
+   String? id;
+   String? password;
+   String? token;
++  String? itkjName;
+   String? switchUuid;
+   bool? forceRelay;
+   var loginMethod = '';
+@@ -2352,6 +2353,12 @@ bool handleUriLink({List<String>? cmdArgs, Uri? uri, String? uriString}) {
+         token = args[i + 1];
+         i++;
+         break;
++      // ITKJ Remote: the device's name in IT-Kajigger, for the tab and window
++      // title (itkjNoteDeviceName).
++      case '--itkj-name':
++        itkjName = args[i + 1];
++        i++;
++        break;
+       case '--request-approval':
+         loginMethod = 'request-approval';
+         break;
+@@ -2384,7 +2391,8 @@ bool handleUriLink({List<String>? cmdArgs, Uri? uri, String? uriString}) {
+               switchUuid: switchUuid,
+               forceRelay: forceRelay,
+               fromLink: isItkjViewer,
+-              itkjToken: launchToken);
++              itkjToken: launchToken,
++              itkjName: itkjName);
+         });
+         break;
+       case UriLinkType.fileTransfer:
+@@ -2394,7 +2402,8 @@ bool handleUriLink({List<String>? cmdArgs, Uri? uri, String? uriString}) {
+               password: password,
+               forceRelay: forceRelay,
+               fromLink: isItkjViewer,
+-              itkjToken: launchToken);
++              itkjToken: launchToken,
++              itkjName: itkjName);
+         });
+         break;
+       case UriLinkType.viewCamera:
+@@ -2588,6 +2597,11 @@ List<String>? urlLinkToCmdArgs(Uri uri) {
+     // ITKJ Remote: per-launch token for the rendezvous server.
+     String? token = param["token"];
+     if (token != null) args.addAll(['--token', token]);
++    // ITKJ Remote: the device's name in IT-Kajigger, for the title only.
++    String? itkjName = param["name"];
++    if (itkjName != null && isItkjViewer) {
++      args.addAll(['--itkj-name', itkjName]);
++    }
+     if (requestApproval) args.add('--request-approval');
+     // ITKJ Remote: "switch_uuid" (switching sides) is not taken from a link.
+     if (param["relay"] != null) args.add("--relay");
+@@ -3433,8 +3447,42 @@ void itkjForgetTransferFileFor(String peerId) {
+   bind.mainSetEnv(key: 'ITKJ_FT_PARENT_$bareId', value: '');
+ }
+ 
++/// ITKJ Remote: device ID (itkjBarePeerId) -> the device's name in
++/// IT-Kajigger, from the launch link. Each window keeps its own: a session
++/// window is given the name with the session (newSession's "itkj_name").
++final Map<String, String> _itkjDeviceNames = {};
++
++/// ITKJ Remote: the most characters of a device name a title shows.
++const int _itkjDeviceNameMax = 64;
++
++/// ITKJ Remote: control and direction-changing characters, never shown in a
++/// title.
++final _itkjUnsafeTitleChars = RegExp(r'[\u0000-\u001f\u007f-\u009f'
++    r'\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]');
++
++/// ITKJ Remote: notes the device name a launch link gave for `peerId`, so its
++/// tab and window are titled with the name instead of the bare ID. The name is
++/// shown only: it decides nothing about the connection. Control and
++/// direction-changing characters are dropped, and it is cut to 64 characters.
++void itkjNoteDeviceName(String peerId, dynamic name) {
++  final bareId = itkjBarePeerId(peerId);
++  if (name is! String || bareId.isEmpty) return;
++  var clean = name.replaceAll(_itkjUnsafeTitleChars, '').trim();
++  if (clean.isEmpty) return;
++  if (clean.runes.length > _itkjDeviceNameMax) {
++    clean = String.fromCharCodes(clean.runes.take(_itkjDeviceNameMax)).trim();
++  }
++  _itkjDeviceNames[bareId] = clean;
++}
++
++/// ITKJ Remote: the device name noted for `peerId`, or null.
++String? itkjDeviceName(String peerId) =>
++    _itkjDeviceNames[itkjBarePeerId(peerId)];
++
+ String getDesktopTabLabel(String peerId, String alias) {
+-  String label = alias.isEmpty ? itkjPeerLabel(peerId) : alias;
++  String label = alias.isEmpty
++      ? (itkjDeviceName(peerId) ?? itkjPeerLabel(peerId))
++      : alias;
+   try {
+     String peer = bind.mainGetPeerSync(id: peerId);
+     Map<String, dynamic> config = jsonDecode(peer);
+diff --git a/flutter/lib/desktop/pages/file_manager_tab_page.dart b/flutter/lib/desktop/pages/file_manager_tab_page.dart
+index 6dba91431..7f6a28b55 100644
+--- a/flutter/lib/desktop/pages/file_manager_tab_page.dart
++++ b/flutter/lib/desktop/pages/file_manager_tab_page.dart
+@@ -32,6 +32,7 @@ class _FileManagerTabPageState extends State<FileManagerTabPage> {
+ 
+   _FileManagerTabPageState(Map<String, dynamic> params) {
+     Get.put(DesktopTabController(tabType: DesktopTabType.fileTransfer));
++    itkjNoteDeviceName(params['id'], params['itkj_name']);
+     tabController.onSelected = (id) {
+       WindowController.fromWindowId(windowId())
+           .setTitle(getWindowNameWithId(id));
+@@ -74,6 +75,7 @@ class _FileManagerTabPageState extends State<FileManagerTabPage> {
+       if (call.method == kWindowEventNewFileTransfer) {
+         final args = jsonDecode(call.arguments);
+         final id = args['id'];
++        itkjNoteDeviceName(id, args['itkj_name']);
+         windowOnTop(windowId());
+         tabController.add(TabInfo(
+             key: id,
+diff --git a/flutter/lib/desktop/pages/remote_tab_page.dart b/flutter/lib/desktop/pages/remote_tab_page.dart
+index 1e7703950..2ed500acd 100644
+--- a/flutter/lib/desktop/pages/remote_tab_page.dart
++++ b/flutter/lib/desktop/pages/remote_tab_page.dart
+@@ -65,6 +65,7 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
+     _display = display as int?;
+     tryMoveToScreenAndSetFullscreen(screenRect);
+     if (peerId != null) {
++      itkjNoteDeviceName(peerId!, params['itkj_name']);
+       ConnectionTypeState.init(peerId!);
+       tabController.onSelected = (id) {
+         final remotePage = tabController.widget(id);
+@@ -402,7 +403,7 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
+     if (!_hasTab(id)) return 'none';
+     tabController.jumpToByKey(id);
+     await windowOnTop(windowId());
+-    final label = itkjPeerLabel(id);
++    final label = itkjDeviceName(id) ?? itkjPeerLabel(id);
+     final replace = await gFFI.dialogManager.show<bool>((setState, close, context) {
+       submit() => close(true);
+       return CustomAlertDialog(
+@@ -486,6 +487,7 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
+       final displays = args['displays'];
+       final screenRect = parseParamScreenRect(args);
+       final prePeerCount = tabController.length;
++      itkjNoteDeviceName(id, args['itkj_name']);
+       Future.delayed(Duration.zero, () async {
+         if (stateGlobal.fullscreen.isTrue) {
+           await WindowController.fromWindowId(windowId()).setFullscreen(false);
+diff --git a/flutter/lib/utils/multi_window_manager.dart b/flutter/lib/utils/multi_window_manager.dart
+index 5c3512b4a..ddde147da 100644
+--- a/flutter/lib/utils/multi_window_manager.dart
++++ b/flutter/lib/utils/multi_window_manager.dart
+@@ -235,6 +235,10 @@ class RustDeskMultiWindowManager {
+     // ITKJ Remote: the launch link's rendezvous token, stored for the device
+     // only once the link's session is going to open (itkjStoreLinkToken).
+     String? itkjToken,
++    // ITKJ Remote: the device's name in IT-Kajigger, for the session window's
++    // titles. A session opened from this window ("Transfer file") takes the
++    // name this window has for the device.
++    String? itkjName,
+   }) async {
+     var params = {
+       "type": type.index,
+@@ -242,6 +246,10 @@ class RustDeskMultiWindowManager {
+       "password": password,
+       "forceRelay": forceRelay
+     };
++    final deviceName = itkjName ?? itkjDeviceName(remoteId);
++    if (deviceName != null && deviceName.isNotEmpty) {
++      params['itkj_name'] = deviceName;
++    }
+     if (switchUuid != null) {
+       params['switch_uuid'] = switchUuid;
+     }
+@@ -354,6 +362,7 @@ class RustDeskMultiWindowManager {
+     bool? forceRelay,
+     bool fromLink = false,
+     String? itkjToken,
++    String? itkjName,
+   }) async {
+     return await newSession(
+       WindowType.RemoteDesktop,
+@@ -367,6 +376,7 @@ class RustDeskMultiWindowManager {
+       isSharedPassword: isSharedPassword,
+       fromLink: fromLink,
+       itkjToken: itkjToken,
++      itkjName: itkjName,
+     );
+   }
+ 
+@@ -382,6 +392,7 @@ class RustDeskMultiWindowManager {
+     // tabs of the same device are left as they are.
+     bool fromLink = false,
+     String? itkjToken,
++    String? itkjName,
+   }) async {
+     return await newSession(
+       WindowType.FileTransfer,
+@@ -395,6 +406,7 @@ class RustDeskMultiWindowManager {
+       connToken: connToken,
+       fromLink: fromLink,
+       itkjToken: itkjToken,
++      itkjName: itkjName,
+     );
+   }
+ 
+diff --git a/src/core_main.rs b/src/core_main.rs
+index 3732be80e..dbf29ccef 100644
+--- a/src/core_main.rs
++++ b/src/core_main.rs
+@@ -887,6 +887,12 @@ fn core_main_invoke_new_connection(mut args: std::env::Args) -> Option<Vec<Strin
+                     param_array.push(format!("token={}", encode_link_value(&token)));
+                 }
+             }
++            // ITKJ Remote: the device's name in IT-Kajigger, for the title.
++            "--itkj-name" => {
++                if let Some(name) = args.next() {
++                    param_array.push(format!("name={}", encode_link_value(&name)));
++                }
++            }
+             "--relay" => {
+                 param_array.push(format!("relay=true"));
+             }
+-- 
+2.53.0.windows.1
+

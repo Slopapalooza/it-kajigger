@@ -67,7 +67,7 @@ function view(w: WsRow) {
     ticket_id: w.ticket_id, ticket_number: t?.number ?? null, ticket_subject: t?.subject ?? null, purpose: w.purpose, read: w.read, write: w.write,
     terminal: switches.terminal ? w.terminal : null, state: w.state, error: null, generation: w.generation, expires_at: iso(w.expires)!,
     seconds_left: Math.max(0, Math.floor((w.expires - Date.now()) / 1000)), created_at: iso(w.created)!, ready_at: iso(w.created + 1200), closed_at: iso(w.closed),
-    close_reason: w.close_reason, closed_by_name: w.closed_by ? userName(w.closed_by) : null, online: d.online, user_context: true, files_supported: true, is_mine: w.user_id === ME,
+    close_reason: w.close_reason, closed_by_name: w.closed_by ? userName(w.closed_by) : null, online: d.online, user_context: true, files_supported: true, files_tree_supported: true, is_mine: w.user_id === ME,
   };
 }
 
@@ -121,9 +121,9 @@ const panelOf = (op: string) => op.split(".")[0] as Panel;
 const isChange = (op: string) => ["services.control", "printers.job_control", "printers.restart_spooler", "processes.kill"].includes(op) || REGISTRY_CHANGES.includes(op) || FILES_CHANGES.includes(op);
 
 /** The change itself, after the check that the state is still what the technician saw. */
-function change(d: DemoDevice, op: string, p: Record<string, any>, expect: Record<string, any> | null): Outcome {
+function change(d: DemoDevice, op: string, p: Record<string, any>, expect: Record<string, any> | null, run?: { wsId: number; opId: string }): Outcome | Promise<Outcome> {
   if (op.startsWith("registry.")) return registryChange(d, op, p, expect);
-  if (op.startsWith("files.")) return filesChange(d, op, p, expect);
+  if (op.startsWith("files.")) return filesChange(d, op, p, expect, run);
   const h = hostFor(d);
   if (op === "services.control") {
     const s = findService(h, String(p.name ?? ""));
@@ -199,7 +199,7 @@ async function call(c: Ctx) {
     // Reading the event log takes the agent a moment; the rest is quick.
     await wait(op.startsWith("events.") ? 250 + Math.random() * 350 : 120 + Math.random() * 200);
     if (panel === "registry") return { ...(await registryRead(d, w.id, op, params)), op_id: null };
-    if (panel === "files") return { ...(await filesRead(d, op, params)), op_id: null };
+    if (panel === "files") return { ...(await filesRead(d, op, params, w.id)), op_id: null };
     return { ...read(d, op, params), op_id: null };
   }
   if (!w.write.includes(panel)) throw new DemoError(403, `the ${panel} panel is read-only in this workspace`, "PolicyDenied");
@@ -217,7 +217,7 @@ async function record(w: WsRow, d: DemoDevice, op: string, params: Record<string
   };
   operations.unshift(row);
   await wait(op === "printers.restart_spooler" || params.action === "restart" ? 1600 : 700);
-  const res = change(d, op, params, expect);
+  const res = await change(d, op, params, expect, { wsId: w.id, opId: row.op_id });
   Object.assign(row, { status: res.status, error: res.error, result: res.result, finished_at: new Date().toISOString() });
   const words: Record<string, string> = { ok: "done", stale: "not changed: the state had moved on", refused: "refused", failed: "failed" };
   const severity: Record<string, string> = { ok: "success", stale: "warning", refused: "warning", failed: "error" };
@@ -384,13 +384,13 @@ export function register() {
   on("POST", "/rmm/ghost/:id/files/downloads", async (c) => {
     const w = filesWs(c, false);
     await wait(150);
-    return startDownload(find(devices, w.device_id, "device"), w.id, c.body?.path);
+    return startDownload(find(devices, w.device_id, "device"), w.id, c.body?.path, c.body?.purpose);
   });
   get("/rmm/ghost/:id/files/downloads/:tid", async (c) => {
     const w = filesWs(c, false);
     const d = find(devices, w.device_id, "device");
     const t = await takeDownload(w.id, c.params.tid!);
-    logActivity(d, "ghost.download", "info", `Ghost Shell: Downloaded ${t.path} (${t.size} bytes, SHA-256 ${t.sha256}) (${userName(ME)})`);
+    logActivity(d, "ghost.download", "info", `Ghost Shell: ${t.text} (${userName(ME)})`);
     return t.response;
   });
   on("POST", "/rmm/ghost/:id/files/uploads", async (c) => {
@@ -401,9 +401,9 @@ export function register() {
   on("PUT", "/rmm/ghost/:id/files/uploads/:tid", async (c) => {
     const w = filesWs(c, true);
     const d = find(devices, w.device_id, "device");
-    const { params, expect } = await stageUpload(w.id, c.params.tid!, c.body);
+    const { params, expect, summary } = await stageUpload(w.id, c.params.tid!, c.body);
     await wait(Math.min(2500, 300 + params.size / 40_000));
-    return record(w, d, "files.upload", params, expect, describeFiles("files.upload", params, expect));
+    return record(w, d, "files.upload", params, expect, summary);
   });
   on("POST", "/rmm/ghost/:id/terminals", async (c) => {
     const w = mine(wsById(c.params.id!));

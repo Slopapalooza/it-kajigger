@@ -53,6 +53,13 @@ func TestDescribeFileChange(t *testing.T) {
 		{"files.delete", map[string]any{"path": `C:\Old`}, map[string]any{"kind": "folder"}, `Delete folder C:\Old`},
 		{"files.upload", map[string]any{"path": `C:\Tools\x.exe`, "size": float64(12), "sha256": "ab"}, nil,
 			`Upload x.exe to C:\Tools (12 bytes, SHA-256 ab)`},
+		{"files.delete", map[string]any{"path": `C:\Old`, "recursive": true},
+			map[string]any{"kind": "folder", "files": float64(3), "folders": float64(1), "links": float64(0), "bytes": float64(12)},
+			`Delete folder C:\Old and everything in it (3 files, 1 folders, 0 links, 12 bytes)`},
+		{"files.copy", map[string]any{"path": `C:\a.txt`, "to": `D:\Backup\`, "name": "a.txt"}, map[string]any{"kind": "file"},
+			`Copy C:\a.txt to D:\Backup\a.txt`},
+		{"files.move", map[string]any{"path": `C:\Old`, "to": `C:\Archive`, "name": "Old (2)"}, map[string]any{"kind": "folder"},
+			`Move folder C:\Old to C:\Archive\Old (2)`},
 	}
 	for _, c := range cases {
 		if got := describeChange(c.op, c.params, c.expect); got != c.want {
@@ -62,12 +69,13 @@ func TestDescribeFileChange(t *testing.T) {
 }
 
 func TestFilesOpsAreFiled(t *testing.T) {
-	for _, name := range []string{"files.drives", "files.list", "files.properties", "files.hash", "files.download"} {
+	for _, name := range []string{"files.drives", "files.list", "files.properties", "files.hash", "files.download",
+		"files.summary", "files.jobs", "files.cancel"} {
 		if op, ok := ghostOps[name]; !ok || op.change || op.panel != "files" {
 			t.Errorf("%s must be a read of the files panel", name)
 		}
 	}
-	for _, name := range []string{"files.rename", "files.delete", "files.upload"} {
+	for _, name := range []string{"files.rename", "files.delete", "files.upload", "files.copy", "files.move"} {
 		if op, ok := ghostOps[name]; !ok || !op.change || op.panel != "files" {
 			t.Errorf("%s must be a change of the files panel", name)
 		}
@@ -192,5 +200,32 @@ func TestAttachmentNames(t *testing.T) {
 	}
 	if got := attachment(`Überblick "Q4".xlsx`); !strings.Contains(got, "filename*=utf-8''") || strings.Contains(got, `"Q4"`) {
 		t.Errorf("non-ASCII: %q", got)
+	}
+}
+
+func TestWholeFolderOperationsNeedTheirCapability(t *testing.T) {
+	for _, op := range []string{"files.summary", "files.copy", "files.move", "files.jobs", "files.cancel"} {
+		if !needsFilesTree(op, false) {
+			t.Errorf("%s needs ghost_files_tree", op)
+		}
+	}
+	if !needsFilesTree("files.delete", true) || needsFilesTree("files.delete", false) || needsFilesTree("files.list", false) {
+		t.Error("only a recursive delete needs it among the older operations")
+	}
+}
+
+func TestFileNamesAndOpIDs(t *testing.T) {
+	for _, ok := range []string{"a.txt", "Report (2).xlsx", "ünïcode"} {
+		if !validFileName(ok) {
+			t.Errorf("%q should be a valid name", ok)
+		}
+	}
+	for _, bad := range []string{"", "  ", `a\b`, "a/b", "a:b"} {
+		if validFileName(bad) {
+			t.Errorf("%q should be refused", bad)
+		}
+	}
+	if !validOpID("op-abc_123") || validOpID("") || validOpID("op 1") || validOpID("op/../x") {
+		t.Error("op ids are letters, digits, - and _")
 	}
 }

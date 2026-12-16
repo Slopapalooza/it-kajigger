@@ -413,3 +413,222 @@ fn transfers_have_a_size_limit() {
     let (_, facts, name) = win::open_for_download(&s.local("small.bin")).unwrap();
     assert_eq!((facts.size, name.as_str()), (3, "small.bin"));
 }
+
+// ------------------------------------------------------------------ whole folders, copies, and moves
+
+fn tree_expect(summary: &Value) -> Expect {
+    Expect {
+        kind: Some("folder".into()),
+        files: summary["files"].as_u64(),
+        folders: summary["folders"].as_u64(),
+        links: summary["links"].as_u64(),
+        bytes: summary["bytes"].as_u64(),
+        ..Expect::default()
+    }
+}
+
+/// `a` holds two files (3 and 5 bytes), the folders `b` and `empty`, and a junction `j` to a folder outside it.
+fn sample_tree(s: &Scratch) {
+    std::fs::create_dir_all(s.path(r"a\b")).unwrap();
+    std::fs::create_dir_all(s.path(r"a\empty")).unwrap();
+    std::fs::create_dir_all(s.path("outside")).unwrap();
+    std::fs::write(s.path(r"a\f1.txt"), b"one").unwrap();
+    std::fs::write(s.path(r"a\b\f2.txt"), b"two!!").unwrap();
+    std::fs::write(s.path(r"outside\keep.txt"), b"must stay").unwrap();
+    junction(&s.path(r"a\j"), &s.path("outside"));
+}
+
+#[test]
+fn folders_are_counted_without_following_links() {
+    let s = Scratch::new("summary");
+    sample_tree(&s);
+    let v = win::summary(&s.local("a")).unwrap();
+    assert_eq!((v["files"].as_u64(), v["folders"].as_u64(), v["links"].as_u64(), v["bytes"].as_u64()), (Some(2), Some(2), Some(1), Some(8)), "{v}");
+    assert_eq!(v["protected_count"], 0);
+    assert!(v["kept"].is_null() && v["system"].is_null() && v["truncated"].is_null(), "{v}");
+    // A credential store inside is named.
+    std::fs::create_dir_all(s.path(r"a\Microsoft\Credentials")).unwrap();
+    std::fs::write(s.path(r"a\Microsoft\Credentials\blob"), b"secret").unwrap();
+    let v = win::summary(&s.local("a")).unwrap();
+    assert_eq!(v["protected_count"], 2, "the folder and the file in it: {v}");
+    assert!(v["protected"][0]["why"].as_str().unwrap().contains("credentials"), "{v}");
+    // A file is not a folder.
+    assert!(win::summary(&s.local(r"a\f1.txt")).is_err());
+}
+
+#[test]
+fn a_folder_is_deleted_only_as_confirmed_and_links_only_as_links() {
+    let s = Scratch::new("deltree");
+    sample_tree(&s);
+    let seen = win::summary(&s.local("a")).unwrap();
+    let job = super::jobs::Job::detached("files.delete", "a");
+
+    // Something was added after the technician looked: nothing is deleted, and the answer says what is there now.
+    std::fs::write(s.path(r"a\b\late.txt"), b"late").unwrap();
+    match win::delete_tree(&s.local("a"), &tree_expect(&seen), &job) {
+        Err(Problem::Stale(now)) => assert_eq!((now["files"].as_u64(), now["bytes"].as_u64()), (Some(3), Some(12)), "{now}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(s.path(r"a\b\late.txt").exists());
+    // Without the counts nothing is deleted either.
+    let bare = Expect { kind: Some("folder".into()), ..Expect::default() };
+    assert!(matches!(win::delete_tree(&s.local("a"), &bare, &job), Err(Problem::Failed(_))));
+
+    let now = win::summary(&s.local("a")).unwrap();
+    let v = win::delete_tree(&s.local("a"), &tree_expect(&now), &job).unwrap();
+    assert_eq!(v["complete"], true, "{v}");
+    assert_eq!(v["deleted"], json!({ "files": 3, "folders": 3, "links": 1, "bytes": 12 }), "{v}");
+    assert!(!s.path("a").exists());
+    // The junction went, what it pointed to stayed.
+    assert_eq!(std::fs::read(s.path(r"outside\keep.txt")).unwrap(), b"must stay");
+    assert_eq!(job.done_items.load(std::sync::atomic::Ordering::Relaxed), 7);
+}
+
+#[test]
+fn a_folder_with_protected_or_busy_items_is_not_deleted_whole() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let s = Scratch::new("delbusy");
+    std::fs::create_dir_all(s.path(r"p\Microsoft\Protect")).unwrap();
+    std::fs::write(s.path(r"p\Microsoft\Protect\key"), b"k").unwrap();
+    let seen = win::summary(&s.local("p")).unwrap();
+    let job = super::jobs::Job::detached("files.delete", "p");
+    match win::delete_tree(&s.local("p"), &tree_expect(&seen), &job) {
+        Err(Problem::Refused(e)) => assert!(e.contains("protected") && e.contains("nothing was deleted"), "{e}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(s.path(r"p\Microsoft\Protect\key").exists());
+
+    // A file another program holds without sharing delete stays; the rest goes, and the answer says what stayed.
+    std::fs::create_dir_all(s.path(r"busy\sub")).unwrap();
+    std::fs::write(s.path(r"busy\free.txt"), b"free").unwrap();
+    std::fs::write(s.path(r"busy\sub\held.txt"), b"held").unwrap();
+    let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(s.path(r"busy\sub\held.txt")).unwrap();
+    let seen = win::summary(&s.local("busy")).unwrap();
+    match win::delete_tree(&s.local("busy"), &tree_expect(&seen), &job) {
+        Err(Problem::Partial(e, details)) => {
+            assert!(e.contains("could not be"), "{e}");
+            assert_eq!(details["failed_count"], 1, "{details}");
+            assert_eq!(details["complete"], false);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(!s.path(r"busy\free.txt").exists());
+    assert!(s.path(r"busy\sub\held.txt").exists());
+    drop(held);
+
+    // Canceled before it starts: nothing is deleted.
+    let seen = win::summary(&s.local("busy")).unwrap();
+    let stopped = super::jobs::Job::detached("files.delete", "busy");
+    stopped.cancel();
+    assert!(matches!(win::delete_tree(&s.local("busy"), &tree_expect(&seen), &stopped), Err(Problem::Failed(e)) if e.contains("canceled")));
+    assert!(s.path(r"busy\sub\held.txt").exists());
+}
+
+#[test]
+fn kept_and_system_folders_are_refused_before_anything_is_opened() {
+    let none = Expect::default();
+    let job = super::jobs::Job::detached("files.delete", "x");
+    for (path, word) in [(r"C:\Program Files", "never deleted"), (r"C:\Users", "never deleted"), (r"C:\Windows", "never deleted")] {
+        match win::rename(&LocalPath::parse(path).unwrap(), "x", &none) {
+            Err(Problem::Refused(e)) => assert!(e.contains(word), "{path}: {e}"),
+            other => panic!("{path}: {other:?}"),
+        }
+    }
+    match win::delete_tree(&LocalPath::parse(r"C:\Windows\System32\drivers").unwrap(), &none, &job) {
+        Err(Problem::Refused(e)) => assert!(e.contains("Windows folder"), "{e}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(win::delete(&LocalPath::parse(r"C:\ProgramData").unwrap(), &none), Err(Problem::Refused(_))));
+}
+
+#[test]
+fn copies_take_their_name_only_when_complete() {
+    let s = Scratch::new("copy");
+    sample_tree(&s);
+    std::fs::create_dir_all(s.path("dest")).unwrap();
+    let job = super::jobs::Job::detached("files.copy", "a");
+    let f1 = win::facts_of(&s.local(r"a\f1.txt")).unwrap();
+
+    // A file, under another name.
+    let v = win::copy(&s.local(r"a\f1.txt"), &s.local("dest"), "copy.txt", &expect_of(&f1), "t1", &job).unwrap();
+    assert_eq!(v["path"], s.text(r"dest\copy.txt"));
+    assert_eq!(std::fs::read(s.path(r"dest\copy.txt")).unwrap(), b"one");
+    assert_eq!(win::facts_of(&s.local(r"dest\copy.txt")).unwrap().modified, f1.modified, "the time is kept");
+    // Never over an existing item, and nothing temporary is left.
+    match win::copy(&s.local(r"a\f1.txt"), &s.local("dest"), "copy.txt", &expect_of(&f1), "t2", &job) {
+        Err(Problem::Failed(e)) => assert!(e.contains("already exists"), "{e}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(!s.path(r"dest\~itkj-t2.tmp").exists());
+    // A source that changed is not copied.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::write(s.path(r"a\f1.txt"), b"one, changed").unwrap();
+    assert!(matches!(
+        win::copy(&s.local(r"a\f1.txt"), &s.local("dest"), "c2.txt", &expect_of(&f1), "t3", &job),
+        Err(Problem::Stale(_))
+    ));
+    std::fs::write(s.path(r"a\f1.txt"), b"one").unwrap();
+
+    // A folder: its files and folders, not its link.
+    let folder = Expect { kind: Some("folder".into()), ..Expect::default() };
+    let v = win::copy(&s.local("a"), &s.local("dest"), "a", &folder, "t4", &job).unwrap();
+    assert_eq!(v["copied"], json!({ "files": 2, "folders": 3, "links": 0, "bytes": 8 }), "{v}");
+    assert_eq!(v["skipped_count"], 1, "{v}");
+    assert_eq!(std::fs::read(s.path(r"dest\a\b\f2.txt")).unwrap(), b"two!!");
+    assert!(s.path(r"dest\a\empty").is_dir());
+    assert!(!s.path(r"dest\a\j").exists(), "links are not copied");
+    assert!(!s.path(r"dest\~itkj-t4.partial").exists());
+    // Not into itself.
+    match win::copy(&s.local("a"), &s.local(r"a\b"), "a", &folder, "t5", &job) {
+        Err(Problem::Refused(e)) => assert!(e.contains("into itself"), "{e}"),
+        other => panic!("{other:?}"),
+    }
+    // A link itself is not copied.
+    let j = win::facts_of(&s.local(r"a\j")).unwrap();
+    assert!(matches!(win::copy(&s.local(r"a\j"), &s.local("dest"), "j", &expect_of(&j), "t6", &job), Err(Problem::Refused(_))));
+    // A folder with a credential store in it is not copied at all.
+    std::fs::create_dir_all(s.path(r"a\Microsoft\Vault")).unwrap();
+    match win::copy(&s.local("a"), &s.local("dest"), "a2", &folder, "t7", &job) {
+        Err(Problem::Refused(e)) => assert!(e.contains("protected"), "{e}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(!s.path(r"dest\a2").exists() && !s.path(r"dest\~itkj-t7.partial").exists());
+}
+
+#[test]
+fn a_canceled_folder_copy_leaves_nothing_behind() {
+    let s = Scratch::new("copycancel");
+    sample_tree(&s);
+    std::fs::create_dir_all(s.path("dest")).unwrap();
+    let job = super::jobs::Job::detached("files.copy", "a");
+    job.cancel();
+    let folder = Expect { kind: Some("folder".into()), ..Expect::default() };
+    assert!(matches!(win::copy(&s.local("a"), &s.local("dest"), "a", &folder, "c1", &job), Err(Problem::Failed(e)) if e.contains("canceled")));
+    assert_eq!(std::fs::read_dir(s.path("dest")).unwrap().count(), 0);
+}
+
+#[test]
+fn moves_within_a_drive_are_renames_into_the_other_folder() {
+    let s = Scratch::new("move");
+    sample_tree(&s);
+    std::fs::create_dir_all(s.path("dest")).unwrap();
+    let job = super::jobs::Job::detached("files.move", "a");
+    let f1 = win::facts_of(&s.local(r"a\f1.txt")).unwrap();
+    let v = win::move_item(&s.local(r"a\f1.txt"), &s.local("dest"), "moved.txt", &expect_of(&f1), "m1", &job).unwrap();
+    assert_eq!((v["across_drives"].as_bool(), v["complete"].as_bool()), (Some(false), Some(true)), "{v}");
+    assert!(!s.path(r"a\f1.txt").exists());
+    assert_eq!(std::fs::read(s.path(r"dest\moved.txt")).unwrap(), b"one");
+    // A folder with what it holds, link included (it stays a link).
+    let folder = win::facts_of(&s.local("a")).unwrap();
+    win::move_item(&s.local("a"), &s.local("dest"), "a", &expect_of(&folder), "m2", &job).unwrap();
+    assert!(!s.path("a").exists());
+    assert_eq!(std::fs::read(s.path(r"dest\a\b\f2.txt")).unwrap(), b"two!!");
+    assert_eq!(win::facts_of(&s.local(r"dest\a\j")).unwrap().kind, "link");
+    // Never over an existing item, and never into itself.
+    std::fs::write(s.path("x.txt"), b"x").unwrap();
+    let x = win::facts_of(&s.local("x.txt")).unwrap();
+    assert!(matches!(win::move_item(&s.local("x.txt"), &s.local("dest"), "moved.txt", &expect_of(&x), "m3", &job), Err(Problem::Failed(e)) if e.contains("already exists")));
+    assert!(s.path("x.txt").exists());
+    let dest = win::facts_of(&s.local("dest")).unwrap();
+    assert!(matches!(win::move_item(&s.local("dest"), &s.local(r"dest\a"), "dest", &expect_of(&dest), "m4", &job), Err(Problem::Refused(_))));
+}

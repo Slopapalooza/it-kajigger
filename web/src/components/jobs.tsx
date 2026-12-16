@@ -13,6 +13,8 @@ export type Job = {
   id: number; device_id: number; device_name: string; client_id: number; client_name: string; kind: string; name: string;
   status: "queued" | "sent" | "running" | "success" | "failed" | "timeout" | "canceled" | "expired";
   source: string; run_as: string; created_at: string; started_at: string | null; finished_at: string | null;
+  /** A Chocolatey job waiting its turn behind others from the same network: it is not sent before this. */
+  not_before?: string | null;
   exit_code: number | null; error: string | null; output?: string; result?: any; created_by_name: string | null; device_online?: boolean;
 };
 
@@ -36,9 +38,13 @@ export function JobOutput({ job, className }: { job: Job; className?: string }) 
     if (el && isJobActive(job.status)) el.scrollTop = el.scrollHeight;
   }, [job.output, job.status]);
   const waiting = job.status === "queued" || job.status === "sent";
+  const held = job.status === "queued" && !!job.not_before && new Date(job.not_before).getTime() > Date.now();
+  const waitingText = held
+    ? `Waiting its turn until ${fmtDateTime(job.not_before)}: Chocolatey jobs of devices on the same network start a little apart, so the Chocolatey repository does not turn them away.`
+    : job.device_online === false ? "Waiting for the device to come online…" : "Waiting for the agent to start the job…";
   return (
     <pre ref={ref} className={cx("term min-h-40", className)}>
-      {job.output || (waiting ? (job.device_online === false ? "Waiting for the device to come online…" : "Waiting for the agent to start the job…") : isJobActive(job.status) ? "Running…" : "(no output)")}
+      {job.output || (waiting ? waitingText : isJobActive(job.status) ? "Running…" : "(no output)")}
       {job.error && <span className="text-red-400">{"\n"}{job.error}</span>}
     </pre>
   );

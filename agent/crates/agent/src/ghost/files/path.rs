@@ -231,6 +231,91 @@ pub fn protected(path: &LocalPath, agent_data: Option<&LocalPath>) -> Option<&'s
     None
 }
 
+/// Where Windows and the agent are installed, for [`kept`] and [`system_tree`].
+#[derive(Debug, Clone, Default)]
+pub struct SystemFolders {
+    /// The Windows folder (`C:\Windows`).
+    pub windows: Option<LocalPath>,
+    /// The folder of the agent's own program.
+    pub agent_program: Option<LocalPath>,
+}
+
+impl LocalPath {
+    /// Whether this path is `other` or inside it.
+    pub fn within(&self, other: &LocalPath) -> bool {
+        self.drive == other.drive
+            && self.parts.len() >= other.parts.len()
+            && other.lower().iter().zip(self.lower()).all(|(a, b)| *a == b)
+    }
+}
+
+/// Folders whose own name is kept: they are never deleted, moved, or renamed, because Windows, installed programs, or
+/// signed-in users depend on finding them where they are. What is inside them may still change (one item at a time,
+/// and never one of these). The answer says what the folder is.
+pub fn kept(path: &LocalPath, sys: &SystemFolders) -> Option<&'static str> {
+    let parts = path.lower();
+    if parts.is_empty() {
+        return Some("a drive's root folder");
+    }
+    let windows = sys.windows.clone().unwrap_or_else(|| LocalPath {
+        drive: 'C',
+        parts: vec!["Windows".into()],
+    });
+    if path == &windows || (path.drive == windows.drive && path.lower() == windows.lower()) {
+        return Some("the Windows folder");
+    }
+    if path.parent().is_some_and(|parent| parent.lower() == windows.lower() && parent.drive == windows.drive)
+        && parts.last().is_some_and(|n| n == "temp")
+    {
+        return Some("Windows' temporary folder");
+    }
+    if let Some(program) = &sys.agent_program {
+        if path.lower() == program.lower() && path.drive == program.drive {
+            return Some("the agent's own program folder");
+        }
+    }
+    if parts.len() == 1 {
+        let why = match parts[0].as_str() {
+            "program files" | "program files (x86)" => Some("where programs are installed"),
+            "programdata" => Some("programs' shared data"),
+            "users" => Some("the folder of the user profiles"),
+            "system volume information" => Some("Windows' restore points and volume data"),
+            "$recycle.bin" => Some("the recycle bin"),
+            "recovery" | "boot" | "efi" => Some("what Windows starts and recovers from"),
+            "windows" => Some("a Windows folder"),
+            _ => None,
+        };
+        if why.is_some() {
+            return why;
+        }
+    }
+    if parts.len() == 2 && parts[0] == "users" {
+        return Some("a user profile folder");
+    }
+    None
+}
+
+/// Trees in which whole folders are never deleted or moved: the Windows folder (except what is inside its temporary
+/// folder) and the agent's own program folder. Single files and empty folders there are left to Windows' own
+/// permissions, as before.
+pub fn system_tree(path: &LocalPath, sys: &SystemFolders) -> Option<&'static str> {
+    let windows = sys.windows.clone().unwrap_or_else(|| LocalPath {
+        drive: 'C',
+        parts: vec!["Windows".into()],
+    });
+    if path.within(&windows) {
+        let temp = windows.child("Temp");
+        if path.within(&temp) && path.parts.len() > temp.parts.len() {
+            return None;
+        }
+        return Some("inside the Windows folder");
+    }
+    if sys.agent_program.as_ref().is_some_and(|program| path.within(program)) {
+        return Some("inside the agent's own program folder");
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -351,5 +436,64 @@ mod tests {
             assert_eq!(protected(&p(s), Some(&data)).is_some(), want, "{s}");
         }
         assert_eq!(protected(&p(r"C:\Windows\System32\config\SAM"), None), Some("registry hives and their backups"));
+    }
+
+    #[test]
+    fn kept_folders_stay_where_they_are() {
+        let sys = SystemFolders {
+            windows: Some(p(r"C:\WINDOWS")),
+            agent_program: Some(p(r"C:\Program Files\ITKJ\Endpoint Agent")),
+        };
+        for (s, kept_too) in [
+            (r"C:\", true),
+            (r"D:\", true),
+            (r"C:\Windows", true),
+            (r"C:\Windows\Temp", true),
+            (r"C:\Program Files", true),
+            (r"C:\Program Files (x86)", true),
+            (r"C:\ProgramData", true),
+            (r"C:\Users", true),
+            (r"C:\Users\sam", true),
+            (r"C:\Users\Public", true),
+            (r"D:\System Volume Information", true),
+            (r"C:\$Recycle.Bin", true),
+            (r"C:\Program Files\ITKJ\Endpoint Agent", true),
+            (r"C:\Windows\Temp\setup", false),
+            (r"C:\Users\sam\Documents", false),
+            (r"C:\Program Files\Old App", false),
+            (r"C:\ProgramData\Old App", false),
+            (r"D:\Data", false),
+            (r"C:\Program Files\ITKJ", false),
+        ] {
+            assert_eq!(kept(&p(s), &sys).is_some(), kept_too, "{s}");
+        }
+        assert_eq!(kept(&p(r"C:\Users\sam"), &sys), Some("a user profile folder"));
+        // Without a known Windows folder, C:\Windows is assumed.
+        assert!(kept(&p(r"C:\Windows"), &SystemFolders::default()).is_some());
+    }
+
+    #[test]
+    fn whole_folders_inside_windows_are_left_alone() {
+        let sys = SystemFolders {
+            windows: Some(p(r"C:\Windows")),
+            agent_program: Some(p(r"C:\Program Files\ITKJ\Endpoint Agent")),
+        };
+        for (s, inside) in [
+            (r"C:\Windows", true),
+            (r"C:\WINDOWS\System32\drivers", true),
+            (r"C:\Windows\SoftwareDistribution\Download", true),
+            (r"C:\Windows\Temp", true),
+            (r"C:\Windows\Temp\setup", false),
+            (r"C:\Windows\Temp\a\b", false),
+            (r"C:\Windows2\x", false),
+            (r"D:\Windows\x", false),
+            (r"C:\Program Files\ITKJ\Endpoint Agent\logs", true),
+            (r"C:\Program Files\Old App", false),
+        ] {
+            assert_eq!(system_tree(&p(s), &sys).is_some(), inside, "{s}");
+        }
+        assert!(p(r"C:\a\b").within(&p(r"c:\A")));
+        assert!(!p(r"C:\ab").within(&p(r"C:\a")));
+        assert!(p(r"C:\a").within(&p(r"C:\")));
     }
 }

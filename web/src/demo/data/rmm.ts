@@ -887,7 +887,7 @@ const sessionRow = (s: SessionRow) => {
   const d = devById(s.device_id)!;
   return {
     ...s, device_name: d.hostname, client_id: d.client_id, client_name: d.client_name, user_name: userById(s.user_id)?.name ?? null,
-    chat_count: chats[s.id]?.length ?? 0, no_answer: false,
+    chat_count: chats[s.id]?.length ?? 0, no_answer: false, reconnecting: false,
   };
 };
 

@@ -33,6 +33,7 @@ func (m *module) runWorkers(ctx context.Context) {
 		n++
 		m.safely("housekeeping", func() { m.housekeeping(ctx) })
 		m.safely("offline check", func() { m.checkOffline(ctx) })
+		m.safely("held jobs", func() { m.dispatchHeld(ctx) })
 		m.safely("remote sessions", func() { m.sweepRemoteSessions(ctx) })
 		m.safely("ghost shell", func() { m.sweepGhost(ctx) })
 		if n%2 == 0 {

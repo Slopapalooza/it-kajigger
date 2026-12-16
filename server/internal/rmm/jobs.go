@@ -37,7 +37,8 @@ type jobSpec struct {
 	ExpiresIn time.Duration // how long the job may wait for an offline device; 0 = 7 days
 }
 
-// createJob queues a job and sends it right away when the agent is connected.
+// createJob queues a job and sends it right away when the agent is connected; a Chocolatey job may first wait its
+// turn behind others from the same public address (choco_pacing.go).
 func (m *module) createJob(ctx context.Context, s jobSpec) (int64, error) {
 	if s.Source == "" {
 		s.Source = "manual"
@@ -59,10 +60,26 @@ func (m *module) createJob(ctx context.Context, s jobSpec) (int64, error) {
 		payload = []byte("{}")
 	}
 	var id int64
-	err = m.a.DB.QueryRow(ctx, `insert into jobs(device_id, kind, name, payload, source, source_ref, script_id, run_as, created_by, timeout_seconds, expires_at)
-		values($1,$2,$3,$4::text::jsonb,$5,nullif($6,''),nullif($7,0),$8,nullif($9,0),$10, now() + make_interval(secs => $11))
-		returning id`, s.DeviceID, s.Kind, s.Name, string(payload), s.Source, s.SourceRef, s.ScriptID, s.RunAs, s.CreatedBy, s.Timeout,
-		s.ExpiresIn.Seconds()).Scan(&id)
+	insert := func(q interface {
+		QueryRow(context.Context, string, ...any) pgx.Row
+	}, notBefore *time.Time) error {
+		return q.QueryRow(ctx, `insert into jobs(device_id, kind, name, payload, source, source_ref, script_id, run_as, created_by, timeout_seconds, expires_at,
+				not_before)
+			values($1,$2,$3,$4::text::jsonb,$5,nullif($6,''),nullif($7,0),$8,nullif($9,0),$10, now() + make_interval(secs => $11), $12)
+			returning id`, s.DeviceID, s.Kind, s.Name, string(payload), s.Source, s.SourceRef, s.ScriptID, s.RunAs, s.CreatedBy, s.Timeout,
+			s.ExpiresIn.Seconds(), notBefore).Scan(&id)
+	}
+	if chocoPaced(s.Kind) {
+		err = pgx.BeginFunc(ctx, m.a.DB, func(tx pgx.Tx) error {
+			at, err := chocoSlot(ctx, tx, s.DeviceID)
+			if err != nil {
+				return err
+			}
+			return insert(tx, at)
+		})
+	} else {
+		err = insert(m.a.DB, nil)
+	}
 	if err != nil {
 		return 0, err
 	}
@@ -82,6 +99,7 @@ func (m *module) dispatch(ctx context.Context, deviceID int64) {
 	}
 	rows, err := m.a.DB.Query(ctx, `update jobs set status = 'sent', sent_at = now()
 		where id in (select id from jobs where device_id = $1 and status = 'queued' and (expires_at is null or expires_at > now())
+			and (not_before is null or not_before <= now())
 			order by id limit 25 for update skip locked)
 		returning id, kind, name, run_as, timeout_seconds, payload`, deviceID)
 	if err != nil {
@@ -107,6 +125,26 @@ func (m *module) dispatch(ctx context.Context, deviceID int64) {
 		batch = append(batch, o)
 	}
 	rows.Close()
+	// Chocolatey jobs carry the Chocolatey for Business settings (choco_business.go), opened here, so the license and
+	// source passwords exist only in the frame sent to the agent.
+	var choco map[string]any
+	chocoLoaded := false
+	for i := range batch {
+		if !chocoSettingKinds[batch[i].kind] {
+			continue
+		}
+		if !chocoLoaded {
+			chocoLoaded = true
+			if choco, err = m.chocoSettingsPayload(ctx); err != nil {
+				slog.Warn("chocolatey settings", "device", deviceID, "err", err)
+				choco = nil
+			}
+		}
+		if choco != nil {
+			batch[i].payload = withChocoSettings(batch[i].payload, choco)
+			batch[i].frame["payload"] = batch[i].payload
+		}
+	}
 	// Scripts read the device's custom fields as environment variables. Sealed secret variables are opened here,
 	// so their plain values exist only in the frame sent to the agent.
 	var env map[string]string
@@ -224,14 +262,9 @@ func (m *module) afterJob(ctx context.Context, deviceID, jobID int64, kind, name
 	case "software_upgrade":
 		// Updates that fail are marked failed on the device, and alert through the policy's Patch failed condition.
 		m.applySoftwareResults(ctx, deviceID, jobID, status, jobErr, payload)
-	case "software_install", "software_uninstall":
-		if status != "success" && source != "manual" {
-			// Keyed by the job's name (one package for policy installs): a package that keeps failing on every retry
-			// keeps one open alert instead of raising a new one each time.
-			m.raiseAlert(ctx, alertInput{DeviceID: deviceID, Key: "software:" + kind + ":" + label, Kind: "software_failed",
-				Severity: "minor", Title: label + " failed", Message: deref(jobErr), Notify: false})
-		}
 	}
+	// A failed software_install or software_uninstall raises no alert: it is listed on the device's Software tab and
+	// in Software inventory until the package is installed (or removed) after all (software_failures.go).
 	m.recomputeHealth(ctx, deviceID)
 }
 
@@ -330,7 +363,7 @@ func validEnvName(n string) bool {
 
 // ---------------------------------------------------------------- REST
 
-const jobListCols = `j.id, j.device_id, j.kind, j.name, j.status, j.source, j.source_ref, j.script_id, j.run_as, j.created_at, j.sent_at,
+const jobListCols = `j.id, j.device_id, j.kind, j.name, j.status, j.source, j.source_ref, j.script_id, j.run_as, j.created_at, j.not_before, j.sent_at,
 	j.started_at, j.finished_at, j.exit_code, j.error, j.timeout_seconds,
 	coalesce(d.display_name, d.hostname) as device_name, d.client_id,
 	(select c.name from clients c where c.id = d.client_id) as client_name,

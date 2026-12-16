@@ -4,7 +4,7 @@
 
 import { devices } from "./base";
 import { softwareByDevice } from "./rmm";
-import { day, find, get, list, on, unavailable, type Ctx } from "../server";
+import { day, find, get, hoursAgo, list, minutesAgo, on, unavailable, type Ctx } from "../server";
 
 const OLD_SEVEN_ZIP = { name: "7-Zip 19.00 (x64 edition)", version: "19.00.00.0" };
 const hasOldSevenZip = (id: number) => id % 4 === 1 && (softwareByDevice.get(id) ?? []).some((s) => s.package_id === "7zip");
@@ -44,9 +44,33 @@ function duplicates(c: Ctx) {
   return { items, total: items.length };
 }
 
+// Failed installs: a policy's Zoom install turned away by the community repository on a few workstations, and one
+// device where another product's copy of Chocolatey stopped Chocolatey's installer.
+const TOO_MANY = "Chocolatey's community repository turned the download away: too many downloads from this network in a short time (HTTP 429).";
+const OTHER_CHOCO = "Chocolatey could not be installed: its installer found another product's copy of Chocolatey on this device (C:\\Program Files\\Fieldkit\\bin\\choco.exe) and stopped.";
+const failures = (() => {
+  const noZoom = devices.filter((d) => !(softwareByDevice.get(d.id) ?? []).some((s) => s.package_id === "zoom") && (softwareByDevice.get(d.id) ?? []).some((s) => s.package_id === "googlechrome"));
+  const rows = noZoom.slice(0, 3).map((d, i) => ({ d, pkg: "zoom", name: "Zoom Workplace", reason: TOO_MANY, at: hoursAgo(1 + i) }));
+  const other = devices.find((d) => !noZoom.slice(0, 3).includes(d) && !(softwareByDevice.get(d.id) ?? []).some((s) => s.package_id === "vlc") && d.role !== "server");
+  if (other) rows.push({ d: other, pkg: "vlc", name: "VLC media player", reason: OTHER_CHOCO, at: minutesAgo(40) });
+  return rows.map((r, i) => ({
+    device_id: r.d.id, device_name: r.d.display_name || r.d.hostname, client_id: r.d.client_id, client_name: r.d.client_name, online: r.d.online,
+    action: "install", package: r.pkg, version: null, name: r.name, reason: r.reason, failed_at: r.at, job_id: 7100 + i, source: "policy",
+  }));
+})();
+
+function failureList(c: Ctx) {
+  const clientId = c.query.get("client_id");
+  const deviceId = c.query.get("device_id");
+  const items = failures.filter((f) => (!clientId || String(f.client_id) === clientId) && (!deviceId || String(f.device_id) === deviceId))
+    .sort((a, b) => a.name.localeCompare(b.name) || a.device_name.localeCompare(b.device_name));
+  return { items, total: items.length };
+}
+
 /** Registered before the RMM fixtures, so these answer first. */
 export function register() {
   get("/rmm/devices/:id/software", (c) => list(appRows(find(devices, c.params.id!, "device").id), c, { search: ["name", "publisher", "package_id"] }));
   get("/rmm/software/duplicates", duplicates);
+  get("/rmm/software/failures", failureList);
   on("POST", "/rmm/devices/:id/software/replace", () => { throw unavailable("Replacing software"); });
 }

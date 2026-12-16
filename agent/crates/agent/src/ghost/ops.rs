@@ -48,6 +48,11 @@ pub const OPS: &[Op] = &[
     op("files.rename", "files", true),
     op("files.delete", "files", true),
     op("files.upload", "files", true),
+    op("files.summary", "files", false),
+    op("files.jobs", "files", false),
+    op("files.cancel", "files", false),
+    op("files.copy", "files", true),
+    op("files.move", "files", true),
 ];
 
 /// Panels a grant may name. Anything else in a grant is ignored.
@@ -160,6 +165,10 @@ mod tests {
         assert!(!lookup("registry.search_cancel").unwrap().change);
         assert!(lookup("files.upload").unwrap().change);
         assert!(!lookup("files.download").unwrap().change);
+        assert!(lookup("files.copy").unwrap().change);
+        assert!(lookup("files.move").unwrap().change);
+        assert!(!lookup("files.summary").unwrap().change);
+        assert!(!lookup("files.cancel").unwrap().change);
     }
 
     #[test]

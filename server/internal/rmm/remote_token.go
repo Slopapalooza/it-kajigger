@@ -170,23 +170,45 @@ func verifyRemoteToken(pub ed25519.PublicKey, token, moduleID string, now time.T
 // in this function and transferURL; the viewer's parser is the other half of that contract. The link names the
 // rendezvous server and its public key, so the viewer needs no configuration of its own. Both modes carry a
 // password (in prompt mode the module asks the viewer for it before it shows the Accept prompt); an empty one is
-// left out.
+// left out. name is the device's name in IT-Kajigger, which the viewer (client patch 0105) shows as the session's
+// title instead of the module ID; it decides nothing about the connection.
 //
-//	itkj-remote-viewer://connect/<module id>@<rendezvous host:port>?key=<server key>&password=<password>&token=<token>
-func launchURL(moduleID, rendezvous, serverKey, password, token string) string {
-	return viewerLink("connect", moduleID, rendezvous, serverKey, password, token)
+//	itkj-remote-viewer://connect/<module id>@<rendezvous host:port>?key=<server key>&password=<password>&token=<token>&name=<device name>
+func launchURL(moduleID, rendezvous, serverKey, password, token, name string) string {
+	return viewerLink("connect", moduleID, rendezvous, serverKey, password, token, name)
 }
 
 // transferURL builds the link that opens the viewer's file transfer window for a session that is already connected
 // (remote_transfer.go). Same parameters and escaping as launchURL; the viewer opens it beside the session's remote
 // desktop window and never in its place (fixes contract of the pass 3 lab run, finding 2).
 //
-//	itkj-remote-viewer://file-transfer/<module id>@<rendezvous host:port>?key=<server key>&password=<password>&token=<token>
-func transferURL(moduleID, rendezvous, serverKey, password, token string) string {
-	return viewerLink("file-transfer", moduleID, rendezvous, serverKey, password, token)
+//	itkj-remote-viewer://file-transfer/<module id>@<rendezvous host:port>?key=<server key>&password=<password>&token=<token>&name=<device name>
+func transferURL(moduleID, rendezvous, serverKey, password, token, name string) string {
+	return viewerLink("file-transfer", moduleID, rendezvous, serverKey, password, token, name)
 }
 
-func viewerLink(action, moduleID, rendezvous, serverKey, password, token string) string {
+// remoteLinkNameMax is the most characters of a device name a launch link carries (the viewer shows as many).
+const remoteLinkNameMax = 64
+
+// linkDeviceName is a device name as a launch link carries it: without control or direction-changing characters,
+// at most remoteLinkNameMax characters.
+func linkDeviceName(name string) string {
+	var b strings.Builder
+	n := 0
+	for _, r := range name {
+		if unicode.IsControl(r) || r == 0x061c || r == 0x200e || r == 0x200f || (r >= 0x202a && r <= 0x202e) || (r >= 0x2066 && r <= 0x2069) {
+			continue
+		}
+		if n == remoteLinkNameMax {
+			break
+		}
+		b.WriteRune(r)
+		n++
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func viewerLink(action, moduleID, rendezvous, serverKey, password, token, name string) string {
 	// The address is a validated host:port (an IPv6 host in brackets) and goes in as it is.
 	u := remoteScheme + "://" + action + "/" + digitsOnly(moduleID) + "@" + rendezvous
 	var q []string
@@ -198,6 +220,9 @@ func viewerLink(action, moduleID, rendezvous, serverKey, password, token string)
 	}
 	if token != "" {
 		q = append(q, "token="+url.QueryEscape(token))
+	}
+	if name = linkDeviceName(name); name != "" {
+		q = append(q, "name="+url.QueryEscape(name))
 	}
 	if len(q) > 0 {
 		u += "?" + strings.Join(q, "&")

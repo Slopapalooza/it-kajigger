@@ -8,7 +8,10 @@
 //! - Credential stores are listed and never read ([`path::protected`]).
 //! - Changes (rename, delete, upload) carry the state the technician saw; a file that changed since is left alone.
 //! - Uploads are staged in the agent's data folder and moved into place by a journaled change ([`transfer`]).
+//! - Whole folders are counted, copied, moved, and deleted item by item, never through a link, with progress and a
+//!   way to cancel ([`jobs`]). Folders Windows depends on are kept where they are ([`path::kept`]).
 
+pub mod jobs;
 mod path;
 mod pe;
 
@@ -31,7 +34,9 @@ pub mod transfer {
         }
     }
 
-    pub fn end_workspace(_workspace_id: i64) {}
+    pub fn end_workspace(workspace_id: i64) {
+        super::jobs::end_workspace(workspace_id);
+    }
 
     pub fn purge() {}
 }
@@ -67,16 +72,19 @@ const DEFAULT_LIMIT: usize = 200;
 /// Most entries a folder listing reads; a larger folder is cut off (`truncated`).
 pub const MAX_ENTRIES: usize = 100_000;
 
-/// Where uploads are staged and which folder is the agent's own (never listed as readable).
+/// Where uploads are staged, which folder is the agent's own (never listed as readable), and where Windows and the
+/// agent's program are (their folders are kept where they are).
 #[derive(Default)]
 struct Setup {
     staging: Option<std::path::PathBuf>,
     agent_data: Option<LocalPath>,
+    system: Option<path::SystemFolders>,
 }
 
 static SETUP: Mutex<Setup> = Mutex::new(Setup {
     staging: None,
     agent_data: None,
+    system: None,
 });
 
 fn setup() -> std::sync::MutexGuard<'static, Setup> {
@@ -98,6 +106,42 @@ pub fn init(data_dir: &Path) {
     let mut s = setup();
     s.staging = Some(staging);
     s.agent_data = agent_data;
+    s.system = Some(system_folders());
+}
+
+/// Where Windows is (`SystemRoot`) and the folder of the agent's own program.
+fn system_folders() -> path::SystemFolders {
+    let windows = std::env::var("SystemRoot")
+        .or_else(|_| std::env::var("windir"))
+        .ok()
+        .and_then(|t| LocalPath::parse(&t).ok());
+    let agent_program = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().and_then(|d| d.to_str()).and_then(|t| LocalPath::parse(t).ok()));
+    path::SystemFolders { windows, agent_program }
+}
+
+fn system() -> path::SystemFolders {
+    let mut s = setup();
+    s.system.get_or_insert_with(system_folders).clone()
+}
+
+/// Why a folder is never deleted, moved, or renamed, if it is one of those ([`path::kept`]).
+pub fn kept_why(p: &LocalPath) -> Option<&'static str> {
+    path::kept(p, &system())
+}
+
+/// Why a whole folder at `p` is not deleted or moved, if it is in such a tree ([`path::system_tree`]).
+pub fn system_why(p: &LocalPath) -> Option<&'static str> {
+    path::system_tree(p, &system())
+}
+
+/// Refuses deleting, moving, or renaming a folder that is kept where it is.
+pub fn not_kept(p: &LocalPath) -> Result<(), Problem> {
+    match kept_why(p) {
+        Some(why) => Err(Problem::Refused(format!("{} is {why}: it is never deleted, moved, or renamed", p.display()))),
+        None => Ok(()),
+    }
 }
 
 pub fn staging_dir() -> Option<std::path::PathBuf> {
@@ -118,13 +162,16 @@ pub enum Problem {
     Failed(String),
     /// The item is not what the technician saw: nothing was changed. Carries what is there now.
     Stale(Value),
+    /// A change on many items that did part of its work (some items could not be changed, or it was canceled):
+    /// what happened, and the details.
+    Partial(String, Value),
 }
 
 impl Problem {
     /// The text a technician reads.
     pub fn text(&self) -> String {
         match self {
-            Problem::Refused(e) | Problem::Failed(e) => e.clone(),
+            Problem::Refused(e) | Problem::Failed(e) | Problem::Partial(e, _) => e.clone(),
             Problem::Stale(_) => "the item changed since it was shown; nothing was changed".into(),
         }
     }
@@ -136,6 +183,10 @@ impl From<Problem> for Outcome {
             Problem::Refused(e) => Outcome::refused(e),
             Problem::Failed(e) => Outcome::failed(e),
             Problem::Stale(actual) => Outcome::stale(actual),
+            Problem::Partial(e, details) => Outcome {
+                result: details,
+                ..Outcome::failed(e)
+            },
         }
     }
 }
@@ -186,6 +237,11 @@ pub struct Expect {
     pub size: Option<u64>,
     pub modified: Option<String>,
     pub sha256: Option<String>,
+    /// For deleting a folder with what it holds: the counts the technician confirmed (`files.summary`).
+    pub files: Option<u64>,
+    pub folders: Option<u64>,
+    pub links: Option<u64>,
+    pub bytes: Option<u64>,
 }
 
 impl Expect {
@@ -393,6 +449,27 @@ struct RenameParams {
 }
 
 #[derive(Deserialize)]
+struct DeleteParams {
+    path: String,
+    /// The folder and everything in it (`files.summary` counts confirmed in `expect`).
+    #[serde(default)]
+    recursive: bool,
+}
+
+/// `files.copy` and `files.move`: the item, the folder it goes to, and its name there.
+#[derive(Deserialize)]
+struct CopyParams {
+    path: String,
+    to: String,
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct CancelParams {
+    op_id: String,
+}
+
+#[derive(Deserialize)]
 struct UploadParams {
     transfer_id: String,
     path: String,
@@ -420,6 +497,12 @@ fn dispatch(name: &str, call: &GhostCall, permit: Option<&SystemChange>) -> Resu
         "files.list" => win::list(&params::<ListParams>(call)?),
         "files.properties" => win::properties(&local_path(&params::<PathParams>(call)?.path)?),
         "files.hash" => win::hash(&local_path(&params::<PathParams>(call)?.path)?),
+        "files.summary" => win::summary(&local_path(&params::<PathParams>(call)?.path)?),
+        "files.jobs" => Ok(jobs::list(call.workspace_id)),
+        "files.cancel" => {
+            let p: CancelParams = params(call)?;
+            Ok(json!({ "op_id": p.op_id, "canceled": jobs::cancel(call.workspace_id, &p.op_id) }))
+        }
         "files.download" => {
             let p: DownloadParams = params(call)?;
             if !super::valid_id(&p.transfer_id) {
@@ -436,17 +519,42 @@ fn dispatch(name: &str, call: &GhostCall, permit: Option<&SystemChange>) -> Resu
                 "modified": facts.modified,
             }))
         }
-        "files.rename" | "files.delete" | "files.upload" => {
+        "files.rename" | "files.delete" | "files.upload" | "files.copy" | "files.move" => {
             if permit.is_none() {
                 return Err(Problem::Refused("refused: agent is in safe mode".into()));
             }
             let expect = Expect::from_call(call)?;
+            // Names the change's own temporary items (`~itkj-<tag>.tmp`).
+            let tag = call
+                .op_id
+                .clone()
+                .filter(|id| super::valid_id(id))
+                .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
             match name {
                 "files.rename" => {
                     let p: RenameParams = params(call)?;
                     win::rename(&local_path(&p.path)?, &p.new_name, &expect)
                 }
-                "files.delete" => win::delete(&local_path(&params::<PathParams>(call)?.path)?, &expect),
+                "files.delete" => {
+                    let p: DeleteParams = params(call)?;
+                    let target = local_path(&p.path)?;
+                    if p.recursive {
+                        let job = jobs::start(call.workspace_id, call.op_id.as_deref(), name, &target.display());
+                        win::delete_tree(&target, &expect, &job.0)
+                    } else {
+                        win::delete(&target, &expect)
+                    }
+                }
+                "files.copy" | "files.move" => {
+                    let p: CopyParams = params(call)?;
+                    let (from, to) = (local_path(&p.path)?, local_path(&p.to)?);
+                    let job = jobs::start(call.workspace_id, call.op_id.as_deref(), name, &from.display());
+                    if name == "files.copy" {
+                        win::copy(&from, &to, &p.name, &expect, &tag, &job.0)
+                    } else {
+                        win::move_item(&from, &to, &p.name, &expect, &tag, &job.0)
+                    }
+                }
                 _ => {
                     let p: UploadParams = params(call)?;
                     let target = local_path(&p.path)?;

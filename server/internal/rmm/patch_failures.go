@@ -196,29 +196,3 @@ func validFailedSeverity(c Condition) bool {
 	s, isText := v.(string)
 	return isText && patchSeverities[s]
 }
-
-// resolveOldUpgradeAlerts resolves the alerts third-party upgrade runs used to raise for themselves ("Update 6
-// application(s) failed"). Failed updates now alert through the Patch failed condition, which names them.
-func (m *module) resolveOldUpgradeAlerts(ctx context.Context) {
-	rows, err := m.a.DB.Query(ctx, `select device_id, condition_key from alerts
-		where status <> 'resolved' and kind = 'software_failed' and condition_key like 'software:software_upgrade:%' and device_id is not null`)
-	if err != nil {
-		slog.Warn("old upgrade alerts", "err", err)
-		return
-	}
-	type key struct {
-		device int64
-		key    string
-	}
-	var open []key
-	for rows.Next() {
-		var k key
-		if rows.Scan(&k.device, &k.key) == nil {
-			open = append(open, k)
-		}
-	}
-	rows.Close()
-	for _, k := range open {
-		m.resolveAlert(ctx, k.device, k.key, "Failed updates now alert through the policy's Patch failed condition, which lists them; this device's failed updates are on its Patches tab.")
-	}
-}

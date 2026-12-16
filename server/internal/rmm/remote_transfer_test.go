@@ -13,15 +13,15 @@ import (
 // lab run, finding 2): same parameters, same escaping.
 func TestTransferURL(t *testing.T) {
 	const key = "OeVuKk5nlHiXp+APNn0Y3pC1Iwpwn44JGqrQCsWqmBw="
-	got := transferURL("123 456 789", "rmm.example.com:21116", key, "Abc123xyz", "eyJ2IjoxfQ.c2ln-_w")
+	got := transferURL("123 456 789", "rmm.example.com:21116", key, "Abc123xyz", "eyJ2IjoxfQ.c2ln-_w", "")
 	want := "itkj-remote-viewer://file-transfer/123456789@rmm.example.com:21116?key=OeVuKk5nlHiXp%2BAPNn0Y3pC1Iwpwn44JGqrQCsWqmBw%3D&password=Abc123xyz&token=eyJ2IjoxfQ.c2ln-_w"
 	if got != want {
 		t.Fatalf("transferURL = %s, want %s", got, want)
 	}
-	if launch := launchURL("123 456 789", "rmm.example.com:21116", key, "Abc123xyz", "eyJ2IjoxfQ.c2ln-_w"); strings.Replace(launch, "://connect/", "://file-transfer/", 1) != got {
+	if launch := launchURL("123 456 789", "rmm.example.com:21116", key, "Abc123xyz", "eyJ2IjoxfQ.c2ln-_w", ""); strings.Replace(launch, "://connect/", "://file-transfer/", 1) != got {
 		t.Fatalf("the two links differ in more than the action: %s and %s", launch, got)
 	}
-	u, err := url.Parse(transferURL("123456789", "[2001:db8::1]:21116", key, "a b&c=d/é+", "t&k=1 2"))
+	u, err := url.Parse(transferURL("123456789", "[2001:db8::1]:21116", key, "a b&c=d/é+", "t&k=1 2", ""))
 	if err != nil {
 		t.Fatal(err)
 	}

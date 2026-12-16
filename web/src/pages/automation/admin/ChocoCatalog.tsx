@@ -10,6 +10,7 @@ import { plural } from "@/lib/format";
 import { useInvalidate } from "@/lib/scope";
 import { ChocoPackageInput } from "@/pages/rmm/ChocoPackageInput";
 import { AdminOnly, RowMenu } from "../shared";
+import { ChocoBusinessCard } from "./ChocoBusiness";
 
 type Entry = { id: number; package_id: string; name: string; category: string | null; installed_as: string[]; hidden: boolean };
 type Known = { id: string; name: string; category: string | null; listed: boolean; devices: number; seen_as: string | null };
@@ -372,6 +373,7 @@ export default function ChocoCatalog() {
   return (
     <AdminOnly>
       <PageHeader icon={PackageCheck} title="Chocolatey packages" subtitle="Offered to technicians when they install a package or add one to a policy." />
+      <ChocoBusinessCard />
       <ChocoPackagesTab />
     </AdminOnly>
   );

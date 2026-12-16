@@ -171,9 +171,16 @@ reports the `encryption` section every two minutes.
 
 `GET /rmm/jobs` filters `device_id, client_id, script_id, status` (`active` = queued/sent/running, or a comma list), `kind`, `source`, `q`.
 Row: `id, device_id, device_name, client_id, client_name, kind, name, status (queued|sent|running|success|failed|timeout|canceled|expired),
-source (manual|policy|schedule|condition|system), script_id, run_as, created_at, sent_at, started_at, finished_at, exit_code, error, timeout_seconds, created_by_name`.
+source (manual|policy|schedule|condition|system), script_id, run_as, created_at, not_before, sent_at, started_at, finished_at, exit_code, error, timeout_seconds, created_by_name`.
 `GET /rmm/jobs/{id}` adds `output` (text, grows while running; poll every 1-2 s until the status is final), `result` (object), `payload`, `device_online`.
 `POST /rmm/jobs/{id}/cancel`.
+
+Jobs that reach Chocolatey's community repository (`software_install`, `software_upgrade`, `software_replace`, and
+`patch_scan`, whose `choco outdated` asks it about every installed package) take turns per public address, since the
+repository turns downloads away (HTTP 429) when many come from one address at once. The first runs at once; each later
+one gets `not_before` 30 seconds after the one before (2 minutes once a job from that address failed with a 429 in the
+last 2 hours), plus up to 10 random seconds, and stays `queued` until then. The more devices share an address, the
+longer the line. Devices without a known public address, and other jobs, are not held.
 
 ## Scripts
 
@@ -703,6 +710,31 @@ for one user only, or without a silent uninstaller, is left in place and named i
 `{items: [{package, name, icon_hash, devices: [{device_id, name, client_id, client_name, online, keep: {name, version},
 managed, replace}]}]}`. `replace` is the device's plan, as above.
 
+`GET /rmm/software/failures?client_id=&device_id=`: failed Chocolatey installs and uninstalls. Per device and package,
+the last `software_install` or `software_uninstall` job of the last 14 days counts when it failed (or timed out) and
+the package is still missing (or still installed). Row: `device_id, device_name, client_id, client_name, online,
+action (install|uninstall), package, version, name, reason, failed_at, job_id, source (policy|manual)`. `reason` says
+why in words where the output shows a known cause (the community repository refusing downloads with HTTP 429, or
+another product's copy of Chocolatey stopping Chocolatey's installer), else Chocolatey's line for the package under
+"Failures", else the job's error. A failed install or uninstall raises no alert: the device's Software tab and
+Software inventory list it, and a policy tries its packages again every 6 hours. Alerts such failures raised before
+are resolved when the server starts.
+
+## Chocolatey for Business
+
+One Chocolatey license for every client, and the package sources Chocolatey uses. Nothing changes on devices until
+something here is set; from then on every Chocolatey job (`software_install`, `software_uninstall`,
+`software_upgrade`, `software_replace`, `patch_scan`) carries the settings, added as the job is sent, so the license
+and passwords are never stored with a job. Agents from 0.1.35 put the license in place, install Chocolatey's licensed
+extension, and set the sources before they run Chocolatey (docs/agent-protocol.md section 3, `chocolatey`).
+
+| Method | Path | Notes |
+|---|---|---|
+| GET | `/rmm/choco/business` | `{license: null or {id, name, type, expires}, sources: [{name, url, priority, username, has_password}], community}`. Never the license file or a password |
+| PUT | `/rmm/choco/business` | admin. `{sources: [{name, url, priority, username, password?}], community}` (at most 10 sources). A name is letters, digits, dots, dashes, and underscores (not `chocolatey` or `chocolatey.licensed`); the address is http or https; priority 0 to 100 (1 first, 0 none). `password` left out keeps the saved one, `""` clears it. `community: false` turns Chocolatey's community repository off on devices. Passwords are sealed |
+| PUT | `/rmm/choco/business/license` | admin. `{license: "<license ...>"}`: the text of `chocolatey.license.xml` (a signed `<license>` document, at most 64 KiB) -> what it says. Sealed |
+| DELETE | `/rmm/choco/business/license` | admin. Devices remove the license they were given with their next Chocolatey job |
+
 ## Chocolatey packages
 
 For the package ID field of the Install package and managed package dialogs.
@@ -804,6 +836,16 @@ with at least one success and no failure.
 | POST | `/rmm/agent-rollouts/{id}/resume` | admin. paused or halted -> active; devices that failed are offered the version again without waiting out their backoff |
 | POST | `/rmm/agent-rollouts/{id}/promote` | admin. pilot -> all |
 | DELETE | `/rmm/agent-rollouts/{id}` | admin. Stop offering the version |
+| GET | `/rmm/agent-updates/settings` | `{auto_rollout: off|pilot|all}` |
+| PUT | `/rmm/agent-updates/settings` | admin. `{auto_rollout}` -> `{auto_rollout, started: ["version"]}`. See Updating agents automatically |
+
+**Updating agents automatically** (the `agent_updates` setting, off by default): with `auto_rollout` `pilot` or `all`,
+each platform's newest active agent build that has no rollout gets one, started by the server: when a server update
+registers its bundled builds, when an agent build is uploaded without a rollout (the upload's answer then lists it
+under `auto_rollout`), and when the setting is turned on (`started` lists it). `pilot` is 10% of devices with
+`auto_promote_hours` 24, `all` every device at once; the failure limit is the default 2. A build is started this way
+once, so a rollout someone stopped stays stopped. The audit log and activity feed say it was started automatically.
+While the setting is off, administrators see a banner when devices run an older agent than a build no rollout offers.
 
 Overview:
 
@@ -851,16 +893,22 @@ by default, and a policy that names its panels gained it when its server first s
 in `docs/ghost-shell.md`).
 
 Browsing and changes go through `POST /rmm/ghost/{wid}/call` like every panel: `files.drives`, `files.list`,
-`files.properties`, `files.hash`, `files.rename`, and `files.delete`, with the parameters and results of protocol
-section 11.2. The server refuses a path that is not on a drive letter (`\\server\share`, `\\?\`, a relative
-path) with 400 `PathRefused` or 400 before anything reaches the device, and waits up to five minutes for
-`files.hash` and `files.properties`. `files.download` and `files.upload` are refused there: they use the routes below.
+`files.properties`, `files.hash`, `files.summary`, `files.rename`, `files.delete` (with `recursive` for a folder and
+everything in it), `files.copy`, `files.move`, and, for copies, moves, and whole-folder deletes that are still
+running, `files.jobs` and `files.cancel`, with the parameters and results of protocol section 11.2. The server refuses
+a `path` or `to` that is not on a drive letter (`\\server\share`, `\\?\`, a relative path) with 400
+`PathRefused` or 400 before anything reaches the device, as well as a `name` or `new_name` with `\`, `/`, or `:`, and
+a `files.cancel` without a valid `op_id`. It waits up to five minutes for `files.hash`, `files.properties`, and
+`files.summary`. A copy, move, or whole-folder delete runs as long as it needs: after about a minute `/call` answers
+`running`, and the outcome appears in `GET /rmm/ghost/{wid}/operations` when the device sends it. A recursive delete is
+recorded with the counts it was confirmed with (`Delete folder C:\Old and everything in it (3 files, 1 folders, 0
+links, 12 bytes)`). `files.download` and `files.upload` are refused there: they use the routes below.
 
 | Method | Path | Body / notes |
 |---|---|---|
-| POST | `/rmm/ghost/{wid}/files/downloads` | `{path}`. The agent opens the file, with every check of a content read, and holds it for a minute. -> `{status: "ok", transfer_id, path, name, size, modified, href, expires_in}`, or the agent's answer `{status: "refused" \| "failed", error}`. |
+| POST | `/rmm/ghost/{wid}/files/downloads` | `{path, purpose?}`. `purpose: "view"` opens the file for the text editor: the same transfer, audited as `Opened <path> in the text editor (...)` rather than `Downloaded`. The agent opens the file, with every check of a content read, and holds it for a minute. -> `{status: "ok", transfer_id, path, name, size, modified, href, expires_in}`, or the agent's answer `{status: "refused" \| "failed", error}`. |
 | GET | `/rmm/ghost/{wid}/files/downloads/{tid}` | The `href` above, once, within a minute, by the same technician: the file as an attachment (`Content-Length`, `Cache-Control: no-store`). 410 `TransferGone` for a link that was used, expired, or is someone else's. An agent that cannot send the file answers 409 `TransferFailed` before any byte; a failure after the first byte cuts the connection, so the browser marks the file failed. Audited as `ghost_download` with the full SHA-256, or with how far it got. |
-| POST | `/rmm/ghost/{wid}/files/uploads` | `{path, size, expect}`. `expect` is required: `{"exists": false}` for a new file, or `{kind, size, modified, sha256?}` of the file it replaces (protocol 11.4). 413 `TooLarge` over 256 MiB. The agent creates the staging file -> `{status: "ok", transfer_id, href, chunk_bytes}`, or `{status: "failed", error}`. |
+| POST | `/rmm/ghost/{wid}/files/uploads` | `{path, size, expect, purpose?}`. `expect` is required: `{"exists": false}` for a new file, or `{kind, size, modified, sha256?}` of the file it replaces (protocol 11.4). `purpose: "edit"` saves the text editor's content over the file it opened: `expect.sha256` (the content it replaces) is then required (400 without it), and the change is recorded as `Save edits to <path> (<size> bytes, SHA-256 <new>; was <old>)`, so a file that changed on the device meanwhile is never overwritten (`stale`). 413 `TooLarge` over 256 MiB. The agent creates the staging file -> `{status: "ok", transfer_id, href, chunk_bytes}`, or `{status: "failed", error}`. |
 | PUT | `/rmm/ghost/{wid}/files/uploads/{tid}` | The file's bytes as the body, exactly `size` of them, within a minute of the POST. Streamed to the agent; the server and the agent each hash it, and the file moves into place only when both agree and the target is still as `expect` says. -> the change's answer as `/call` gives it: `{status, error, result, op_id}`, with `result` `{path, size, sha256, replaced, kept_old}`. Recorded in the workspace's changes and audited as `ghost_change` with the SHA-256 before it is sent. A body shorter or longer than `size`, or a stage that does not match, answers 409 `TransferFailed` and is audited as `ghost_upload`. |
 
 A technician has at most eight transfers open at once (409 `TooManyTransfers`). Closing, revoking, or the expiry
@@ -963,7 +1011,10 @@ before the request reaches the handler and in the handler, for every spelling of
 
 Session: `id` (UUID), `device_id`, `device_name`, `client_id`, `client_name`, `user_id`, `user_name`, `mode`, `reason`,
 `status`, `error`, `created_at`, `armed_at`, `launched_at`, `connected_at`, `ended_at`, `peer_ip`, `peer_name`,
-`chat_count` (messages in its chat), `no_answer`.
+`chat_count` (messages in its chat), `no_answer`, `reconnecting`.
+
+`reconnecting` is true while a session whose connection dropped may still take its viewer back (see "Reconnecting"
+below). Its `status` is then `ended`; `end` closes it at once.
 
 `no_answer` is true while a session is `launched`, no connection has reached the device, and the link was handed out
 more than 30 seconds ago. The module reports a connection as soon as one arrives (before sign-in and before the Accept
@@ -979,8 +1030,10 @@ not answer within 30 seconds, with `error`), `expired` (armed or launched but no
 session becomes connected when the module reports that the viewer signed in or was accepted, so while a device's
 user is still looking at the Accept prompt the session is `launched` with `peer_ip` already set. A prompt that is
 declined cannot be told from other closes and ends as `expired`. `ended`
-comes from the module's close report, from a technician ending the session, or after 12 hours without a close
-report. `error` is a complete sentence the UI can show as it is.
+comes from the module's close report, from the module no longer listing the connection, from a technician ending
+the session, or after 12 hours without a close report. A session whose connection closed or was lost stays open to its
+viewer for 3 minutes (`reconnecting`), and is `connected` again if the viewer gets back in. `error` is a complete
+sentence the UI can show as it is.
 
 Rules worth knowing:
 
@@ -991,11 +1044,22 @@ Rules worth knowing:
   request."); a connected session is left alone.
 - A session can hold several connections (the viewer opens more for file transfer); it ends when the last one
   closes, and ending it closes all of them.
-- File transfer later in a session: the viewer opens file transfer as a new connection, which needs an armed device
-  and an unexpired token, and both last only `session_ttl_seconds`. The viewer's own "Transfer file" in the remote
-  desktop window always uses the token of the session's launch link, so after that time only `transfer` opens file
-  transfer (viewer 1.5.3-itkj.10 says so once that token is more than 30 seconds past its `exp` by the viewer's clock;
-  before that the rendezvous server's expiry refusal shows). `transfer` arms the device again for the same
+- Reconnecting: when the device's user signs out or switches users, ITKJ Remote starts again in the new Windows
+  session and the connection drops (the module never sends a close report for it; the session is `ended` once its
+  heartbeat no longer lists the connection). The viewer tries again with its launch link (viewer 1.5.3-itkj.11 and
+  later keep trying for about 3 minutes). For that to work, the device stays armed with the session's password while
+  the session is `connected`: the server arms it again for the same session as soon as it connects, with
+  `ttl_seconds` 3600, and again every 40 minutes (agent protocol 9.3), and the session's sealed password is kept until
+  the session is over. A session whose connection closed or was lost takes a new connection for 3 minutes; a
+  reconnect makes it `connected` again ("Remote control reconnected" in the activity feed). When the 3 minutes pass,
+  the server sends `disarm` and forgets the password, and a later connection naming the session is told to close.
+  A newer request for the device takes the device's arming over: the older session is never armed again over it,
+  and its reconnect window closes at once. `end` on a reconnecting session closes it and disarms the device.
+- File transfer later in a session: the viewer opens file transfer as a new connection, which needs the device
+  armed with the session's password and an unexpired token. While the session is `connected` the device is kept
+  armed and the launch link's token lasts as long as a session may (12 hours), so the viewer's own "Transfer file" in
+  the remote desktop window works for the whole session (viewer 1.5.3-itkj.10 says to use `transfer` once that token
+  is more than 30 seconds past its `exp` by the viewer's clock). `transfer` arms the device again for the same
   session ID (agent protocol 9.3) and signs a token with the same `sid` and a new `exp`, so the new connection's
   reports are filed under the session, which stays `connected` throughout. The token's `perm` is read from the
   device's policy at that moment, as for a launch. The device is armed in the session's mode, or in `prompt` when its
@@ -1009,7 +1073,8 @@ Rules worth knowing:
   (the device takes the newest password).
 - Error codes: 409 `device_not_approved`, `device_offline`, `remote_not_ready`, `mode_not_allowed`; 400
   `nobody_signed_in`; launch 409 `not_armed`, `already_launched`, `session_over`, 403 for another technician; 404 for
-  an unknown session. `end` may be called by any technician who can write and is harmless on a finished session.
+  an unknown session. `end` may be called by any technician who can write and is harmless on a finished session; on a
+  `reconnecting` session it closes the reconnect window and disarms the device.
 - `transfer` error codes: 403 for another technician; 409 `not_connected` (the session has not connected yet),
   `session_over` (it is over, or ended while the device was being armed), `file_transfer_off` (the device's policy
   does not allow file transfer), `device_offline`, `device_not_approved`, `remote_not_ready` (remote access is off on
@@ -1035,9 +1100,13 @@ and the launch link never appear in either.
 payload is the JSON `{"v":1,"sid":"<session id>","id":"<module id>","exp":<unix seconds>,"perm":{...},"name":"..."}`
 and the signature is Ed25519 over the first part's ASCII bytes with the instance's token key. The rendezvous server refuses a
 connection request whose token is missing, expired, signed by another key, or issued for a different ID. Tokens live
-for `session_ttl_seconds`; `transfer` signs another one for the same session, with the same `sid` and `id`. A token is
-not single-use: the viewer repeats its request several times while it connects, so the protection is the short life
-and the binding to one ID.
+12 hours, the longest a session may stay connected, so the viewer can reconnect with its link (see "Reconnecting"
+above); `transfer` signs another one for the same session, with the same `sid` and `id`. A token is not single-use:
+the viewer repeats its request several times while it connects, and again when it reconnects. What limits a token is
+the binding to one ID, and that the device takes its connection only while it is armed with the session's password:
+from the launch until the session is over (connected, or within 3 minutes of losing its connection), or until
+`session_ttl_seconds` pass without a connection. A token's holder can still make the rendezvous server forward
+requests to the device for the token's life, within the session's share of the forward limit (server patch 0027).
 
 While `device_token_check` is on, the device checks the token too: the rendezvous server forwards the token it verified
 with every request it sends the device, and the module refuses a request whose token is missing, not signed with
@@ -1069,11 +1138,13 @@ know about the name, `conn_audit_ref` holds that whole value; the server reads t
 
 The viewer is a separate program from the device module (`ITKJ-Remote-Viewer`, link scheme `itkj-remote-viewer`), so a
 technician's computer that is itself a managed device can have both. The launch link has the form
-`itkj-remote-viewer://connect/<module id>@<rendezvous address>?key=<server key>&password=<one-session password>&token=<token>`,
-so the viewer needs no configuration of its own. Both modes carry a password: in prompt mode the device asks the
+`itkj-remote-viewer://connect/<module id>@<rendezvous address>?key=<server key>&password=<one-session password>&token=<token>&name=<device name>`,
+so the viewer needs no configuration of its own. `name` is the device's name in IT-Kajigger (without control or
+direction-changing characters, at most 64 characters), which viewer 1.5.3-itkj.11 and later show as the session's tab
+and window title instead of the module ID; it decides nothing about the connection, and older viewers ignore it. Both modes carry a password: in prompt mode the device asks the
 viewer for it before it shows the Accept prompt. `transfer` hands out the same link with `file-transfer` in place of
 `connect`, with the same parameters and escaping:
-`itkj-remote-viewer://file-transfer/<module id>@<rendezvous address>?key=<server key>&password=<one-session password>&token=<token>`.
+`itkj-remote-viewer://file-transfer/<module id>@<rendezvous address>?key=<server key>&password=<one-session password>&token=<token>&name=<device name>`.
 The viewer (1.5.3-itkj.10 and later) opens the file transfer window for that device beside the session's remote
 desktop window, never in its place, and checks the link exactly like a `connect` link; when a file transfer window
 for that device is already open, it asks whether to keep that one or open the new one (keeping it leaves the link
@@ -1092,7 +1163,7 @@ set by a first session).
 | Method | Path | Notes |
 |---|---|---|
 | GET | `/remote/v1/token-key` | `{public_key, algorithm: "ed25519"}`: the rendezvous server fetches this at startup and every few minutes. Over plain http while the server address is https, also `server_url` (that address) and `https_ports` (the https port Docker publishes, then the listener's own), and the rendezvous server moves there. HTTPS only refuses it over plain http with `403` `{code: "https_only", server_url, https_ports}`. |
-| POST | `/remote/v1/d/{credential}/api/heartbeat` | Sent by the module every few seconds while a connection is open. The reply `{"disconnect": [conn ids]}` makes the module close those connections, which is how "End session" ends a session that is already connected. The request lists the module's open connections (`conns`; absent when there are none, and then it is sent every 15 seconds or more). A session that has been connected for 20 seconds and has none of its connections in that list is ended with the error "The device no longer has this connection (ITKJ Remote restarted or the connection dropped).": a module that restarts never sends the closing report. |
+| POST | `/remote/v1/d/{credential}/api/heartbeat` | Sent by the module every few seconds while a connection is open. The reply `{"disconnect": [conn ids]}` makes the module close those connections, which is how "End session" ends a session that is already connected. The request lists the module's open connections (`conns`; absent when there are none, and then it is sent every 15 seconds or more). A session that has been connected for 20 seconds and has none of its connections in that list is ended with the error "The device no longer has this connection (its user signed out or switched users, ITKJ Remote restarted, or the connection dropped).", and may take its viewer back for 3 minutes: a module that restarts never sends the closing report. |
 | POST | `/remote/v1/d/{credential}/api/sysinfo` | Acknowledged with the text `SYSINFO_UPDATED` and otherwise ignored. |
 | POST | `/remote/v1/d/{credential}/api/audit/conn` | The module reports a connection opening (`action: "new"`, with `conn_audit_ref` = the session ID when the rendezvous server stamped it), the peer after login (`peer: [id, name]`), and closing (`action: "close"`); every report carries `id`, `uuid`, and `conn_id`. Matched by `conn_audit_ref`, then by the `conn_id` remembered from the opening report, then by the device's most recent open session; always among the sessions of the device the credential names. Unknown IDs are ignored. |
 | POST | `/remote/v1/d/{credential}/api/audit/file` | File transfers during a session; recorded in the device's activity feed (`remote.file`). |

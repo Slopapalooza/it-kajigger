@@ -256,8 +256,9 @@ function UpdateDrawer({ update, onClose }: { update: UpdateRow | null; onClose: 
 }
 
 const STATUS_OPTIONS = PATCH_STATUSES.map((s) => ({ value: s, label: patchStatusLabel[s]! }));
-/** Without a status in the URL the lists show the updates still to install: installed and rejected ones are hidden. */
-const DEFAULT_STATUSES = ["pending", "approved", "failed"];
+/** Without a status in the URL the lists show the updates that need someone: pending a decision, or failed. Approved,
+ * installed, and rejected ones are hidden. */
+const DEFAULT_STATUSES = ["pending", "failed"];
 const SEVERITY_OPTIONS = PATCH_SEVERITIES.map((s) => ({ value: s.key, label: s.label }));
 
 /** Values picked in a multi-value URL parameter, in the options' order. */
@@ -266,7 +267,7 @@ const pickedFrom = (raw: string, options: { value: string }[]) => options.map((o
 const orList = (xs: string[]) => (xs.length < 3 ? xs.join(" or ") : `${xs.slice(0, -1).join(", ")}, or ${xs.at(-1)}`);
 const sameSet = (a: string[], b: string[]) => a.length === b.length && a.every((x) => b.includes(x));
 
-/** The status filter: no parameter is the default (still to install), status=all is every status. */
+/** The status filter: no parameter is the default (pending and failed), status=all is every status. */
 function useStatuses(): [string[], (v: string[]) => void] {
   const [sp] = useSearchParams();
   const patch = usePatchParams();
@@ -378,7 +379,7 @@ function Updates({ kind }: { kind: "os" | "software" }) {
               options={STATUS_OPTIONS}
               value={anyStatus ? [] : statuses}
               onChange={(v) => { setStatuses(v); setSelected(new Set()); }}
-              presets={[{ label: "Still to install", value: DEFAULT_STATUSES }]}
+              presets={[{ label: "Pending and failed", value: DEFAULT_STATUSES }]}
             />
             {kind === "os" && (
               <MultiFilter
@@ -396,9 +397,9 @@ function Updates({ kind }: { kind: "os" | "software" }) {
           </>
         }
         empty={
-          <EmptyState icon={RefreshCcw} title={list.q || severity || !(anyStatus || defaultStatus) ? "No updates match" : defaultStatus ? (kind === "os" ? "No Windows updates to install" : "No third-party updates to install") : kind === "os" ? "No Windows updates" : "No third-party updates"}>
+          <EmptyState icon={RefreshCcw} title={list.q || severity || !(anyStatus || defaultStatus) ? "No updates match" : defaultStatus ? (kind === "os" ? "No Windows updates pending or failed" : "No third-party updates pending or failed") : kind === "os" ? "No Windows updates" : "No third-party updates"}>
             {list.q || severity || !(anyStatus || defaultStatus) ? null
-              : defaultStatus ? "Installed and rejected updates are hidden. Pick them under Status to see them."
+              : defaultStatus ? "Approved, installed, and rejected updates are hidden. Pick them under Status to see them."
               : kind === "os" ? "Devices report the Windows updates they need after each scan." : "Devices report newer versions of their Chocolatey packages after each scan."}
           </EmptyState>
         }

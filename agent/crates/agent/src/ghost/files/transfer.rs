@@ -105,8 +105,9 @@ pub fn purge() {
     }
 }
 
-/// Ends every transfer of a workspace (it closed, expired, or was replaced).
+/// Ends every transfer of a workspace (it closed, expired, or was replaced), and cancels its running jobs.
 pub fn end_workspace(workspace_id: i64) {
+    super::jobs::end_workspace(workspace_id);
     let ended: Vec<Transfer> = {
         let mut map = transfers();
         let ids: Vec<String> = map

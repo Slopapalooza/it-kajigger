@@ -1,0 +1,209 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 18:56:48 -0500
+Subject: [PATCH 106/106] Viewer: keep trying for three minutes after a
+ connected session drops
+
+When the device's user signs out or switches users, ITKJ Remote starts
+again in the new Windows session, and the session's connection drops.
+Until the module is running and registered again, the viewer's tries
+end in "Remote desktop is offline" (tried for 30 seconds only) or
+"Failed to connect via rendezvous server" (never tried again), so the
+session stayed closed, and the technician had to start a new one.
+
+IT-Kajigger now keeps the device open to a session for three minutes
+after its connection drops, with the session's password and a token
+that lasts as long as the session may. The viewer keeps trying for
+170 seconds from the drop, at most 30 seconds apart, after a
+connection error that ended a session that had been connected.
+Refusals stay final: the ones itkj::is_final_error knows, a session
+ended from IT-Kajigger, a refused password or token, and anything else
+the rendezvous server does not allow, except its limit on requests
+(a later try is within it). itkj::retry_after_drop decides, asked
+through main_get_common_sync, so the generated bridge does not change.
+
+At most two tries a minute after the first half minute keep a dropped
+session within its share of the rendezvous server's forward limit
+(server patch 0027).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ flutter/lib/models/model.dart | 25 ++++++++++++
+ src/flutter_ffi.rs            |  5 +++
+ src/itkj.rs                   | 72 +++++++++++++++++++++++++++++++++++
+ 3 files changed, 102 insertions(+)
+
+diff --git a/flutter/lib/models/model.dart b/flutter/lib/models/model.dart
+index 6a9b3dc50..c1ca0dbb5 100644
+--- a/flutter/lib/models/model.dart
++++ b/flutter/lib/models/model.dart
+@@ -122,6 +122,8 @@ class FfiModel with ChangeNotifier {
+   Timer? _restartReconnectDelayTimer;
+   var _reconnects = 1;
+   DateTime? _offlineReconnectStartTime;
++  // ITKJ Remote: when a connected session dropped (itkjRetryAfterDrop).
++  DateTime? _itkjDropStart;
+   bool _androidDocumentPickerActive = false;
+   bool _androidDocumentPickerInterruptedConnection = false;
+   bool _viewOnly = false;
+@@ -975,6 +977,9 @@ class FfiModel with ChangeNotifier {
+       if (!hasRetry) {
+         hasRetry = shouldAutoRetryOnOffline(type, title, text);
+       }
++      if (itkjRetryAfterDrop(type, title, text)) {
++        hasRetry = true;
++      }
+       showMsgBox(sessionId, type, title, text, link, hasRetry, dialogManager);
+     }
+   }
+@@ -1001,6 +1006,20 @@ class FfiModel with ChangeNotifier {
+     reconnect(parent.target!.dialogManager, sessionId, false);
+   }
+ 
++  /// ITKJ Remote: whether to try again after an error ended a session that
++  /// had been connected. When the device's user signs out or switches users,
++  /// ITKJ Remote starts again on the device and the connection drops;
++  /// IT-Kajigger keeps the device open to the session for three minutes after
++  /// that, so the viewer tries for 170 seconds from the drop, at most 30
++  /// seconds apart (showMsgBox). Which errors: itkj::retry_after_drop.
++  bool itkjRetryAfterDrop(String type, String title, String text) {
++    if (!isItkjViewer || type != 'error' || !_pi.isSet.isTrue) return false;
++    final key = 'itkj-retry-after-drop:$title\n$text';
++    if (bind.mainGetCommonSync(key: key) != 'true') return false;
++    final start = _itkjDropStart ??= DateTime.now();
++    return DateTime.now().difference(start) < const Duration(seconds: 170);
++  }
++
+   /// Auto-retry check for "Remote desktop is offline" error.
+   /// returns true to auto-retry, false otherwise.
+   bool shouldAutoRetryOnOffline(
+@@ -1100,9 +1119,14 @@ class FfiModel with ChangeNotifier {
+         reconnect(dialogManager, sessionId, false);
+       });
+       _reconnects *= 2;
++      // ITKJ Remote: after a drop, tries are at most 30 seconds apart.
++      if (_itkjDropStart != null && _reconnects > 30) {
++        _reconnects = 30;
++      }
+     } else {
+       _reconnects = 1;
+       _offlineReconnectStartTime = null;
++      _itkjDropStart = null;
+     }
+   }
+ 
+@@ -1457,6 +1481,7 @@ class FfiModel with ChangeNotifier {
+       if (displays.isNotEmpty) {
+         _reconnects = 1;
+         _offlineReconnectStartTime = null;
++        _itkjDropStart = null;
+         resetRestartReconnectState();
+         waitForFirstImage.value = true;
+         isRefreshing = false;
+diff --git a/src/flutter_ffi.rs b/src/flutter_ffi.rs
+index f81ba2da1..c4dfa85ee 100644
+--- a/src/flutter_ffi.rs
++++ b/src/flutter_ffi.rs
+@@ -2844,6 +2844,11 @@ pub fn main_get_common(key: String) -> String {
+ }
+ 
+ pub fn main_get_common_sync(key: String) -> SyncReturn<String> {
++    // ITKJ Remote: whether to try again after a connected session dropped.
++    if let Some(args) = key.strip_prefix(crate::itkj::RETRY_AFTER_DROP_KEY_PREFIX) {
++        let (title, text) = args.split_once('\n').unwrap_or((args, ""));
++        return SyncReturn(crate::itkj::retry_after_drop(title, text).to_string());
++    }
+     if let Some(args) = key.strip_prefix("resolve-api-server:") {
+         let response = match serde_json::from_str::<(String, String)>(args) {
+             Ok((api, custom)) => serde_json::json!({"url": crate::get_api_server(api, custom)}),
+diff --git a/src/itkj.rs b/src/itkj.rs
+index 0b67d4d1c..0fbb51088 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -1869,6 +1869,44 @@ pub fn is_from_rendezvous_server(
+ /// word "manually" matters: `client::check_if_retry` does not reconnect after a text with it.
+ pub const CLOSED_BY_SERVER: &str = "The session was ended manually from IT-Kajigger.";
+ 
++/// `main_get_common_sync` key the viewer asks `retry_after_drop` with:
++/// `itkj-retry-after-drop:<title>\n<text>`, answered "true" or "false".
++pub const RETRY_AFTER_DROP_KEY_PREFIX: &str = "itkj-retry-after-drop:";
++
++/// Whether the viewer tries again after `text` ended a session that had been connected.
++/// IT-Kajigger keeps the device open to a session for three minutes after its connection drops:
++/// when the device's user signs out or switches users, ITKJ Remote starts again in the new
++/// Windows session, and until it has, the device is offline or still registered at its old
++/// address. Upstream gives up on most of those errors ("Failed to connect via rendezvous
++/// server") and tries "offline" for 30 seconds only. The viewer's side (how long, how often)
++/// is `itkjRetryAfterDrop` in flutter/lib/models/model.dart.
++///
++/// Refusals stay final: the ones in `is_final_error`, a session ended from IT-Kajigger, a
++/// refused password or token, and anything else the rendezvous server does not allow, except
++/// its limit on requests, which a later try is within.
++pub fn retry_after_drop(title: &str, text: &str) -> bool {
++    if title != "Connection Error" || is_final_error(text) {
++        return false;
++    }
++    let text = text.to_lowercase();
++    if text.contains("too many connection requests") {
++        return true;
++    }
++    ![
++        "not allowed",
++        "password",
++        "manually",
++        "mismatch",
++        "restricted",
++        "incoming only",
++        "not exist",
++        "resolve",
++        "expired",
++    ]
++    .iter()
++    .any(|word| text.contains(word))
++}
++
+ /// True for a refusal that a retry cannot cure.
+ pub fn is_final_error(text: &str) -> bool {
+     [
+@@ -2695,4 +2733,38 @@ pub(crate) mod tests {
+         assert!(refused_download_text("C:\\x\\a\u{2066}b", RefusedName::Direction('\u{2066}'))
+             .starts_with("C:\\x\\a<U+2066>b was not downloaded: its name contains a character"));
+     }
++
++    #[test]
++    fn retry_after_drop_tries_again_until_refused() {
++        const E: &str = "Connection Error";
++        // While ITKJ Remote starts again on the device.
++        for text in [
++            "Remote desktop is offline",
++            "Failed to connect via rendezvous server: Connection timed out",
++            "Failed to connect via relay server",
++            "Reset by the peer",
++            "Connection reset without closing handshake",
++            "Connection not allowed: too many connection requests for this device. Try again in a minute.",
++        ] {
++            assert!(retry_after_drop(E, text), "{text}");
++        }
++        // Refusals.
++        for text in [
++            CLOSED_BY_SERVER,
++            ERR_DEVICE_REFUSED_PASSWORD,
++            ERR_DEVICE_ASKED_2FA,
++            ERR_NOT_VERIFIED,
++            ERR_SERVER_KEY_MISMATCH,
++            "Connection not allowed: this session has expired. Start it again from IT-Kajigger.",
++            "Connection not allowed: the session token is not valid",
++            "Wrong Password",
++            "ID does not exist",
++            "Failed to resolve the rendezvous server",
++        ] {
++            assert!(!retry_after_drop(E, text), "{text}");
++        }
++        // Only connection errors.
++        assert!(!retry_after_drop("Privacy mode", "Remote desktop is offline"));
++        assert!(!retry_after_drop("", "Reset by the peer"));
++    }
+ }
+-- 
+2.53.0.windows.1
+
