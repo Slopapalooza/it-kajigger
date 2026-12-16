@@ -237,17 +237,17 @@ export default function Certificates() {
 
   const columns: Column<Row>[] = [
     {
-      key: "name", header: "Name", sort: true,
+      key: "name", header: "Name", sort: true, className: "w-full max-w-0 min-w-[160px] max-sm:min-w-0",
       cell: (c) => (
         <div className="min-w-0">
-          <div className="font-medium text-ink-900">{c.name}</div>
+          <div className="truncate font-medium text-ink-900">{c.name}</div>
           {/* The subject's name, unless it only repeats the Host column (hidden on phones). */}
-          {c.subject && <div className={cx("max-w-xs truncate text-[12px] text-ink-500", commonName(c.subject).toLowerCase() === String(c.domain ?? "").toLowerCase() && "sm:hidden")}>{commonName(c.subject)}</div>}
+          {c.subject && <div className={cx("truncate text-[12px] text-ink-500", commonName(c.subject).toLowerCase() === String(c.domain ?? "").toLowerCase() && "sm:hidden")}>{commonName(c.subject)}</div>}
         </div>
       ),
     },
     ...clientColumn<Row>(scope),
-    { key: "domain", header: "Host", sort: true, className: phoneHidden, cell: (c) => (c.domain ? <span className="font-mono text-[12.5px] whitespace-nowrap text-ink-800">{c.domain}:{c.port ?? 443}</span> : dash) },
+    { key: "domain", header: "Host", sort: true, className: phoneHidden, cell: (c) => (c.domain ? <span className="block truncate font-mono text-[12.5px] whitespace-nowrap text-ink-800 max-xl:max-w-48" title={`${c.domain}:${c.port ?? 443}`}>{c.domain}:{c.port ?? 443}</span> : dash) },
     {
       key: "issued_by", header: "Issuer", sort: true, className: scope.clientId ? hideBelowXl : hideBelow1536,
       cell: (c) => (c.issued_by ? (

@@ -944,7 +944,8 @@ const docVersions: Row[] = [
   { id: 3, document_id: 6, title: "Scan to folder (reception)", content: "# Scan to folder\n\nScans go to `\\\\SRA-FS01\\Scans\\Old\\<username>`.", size: 70, created_by: 2, created_at: iso(-60 * 86400) },
 ];
 
-const excerpt = (content: string) => content.replace(/\s+/g, " ").trim().slice(0, 200);
+// As the server: a heading on the first line is left out.
+const excerpt = (content: string) => content.replace(/^\s*#[^\n]*\n/, "").replace(/\s+/g, " ").trim().slice(0, 200);
 function docView(d: Row, full: boolean) {
   const { content, ...rest } = d;
   return {

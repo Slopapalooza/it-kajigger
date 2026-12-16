@@ -124,8 +124,6 @@ function ContactDrawer({ id, onClose, onEdit }: { id: string | null; onClose: ()
                 [<span className="inline-flex items-center gap-1.5"><Mail className="size-3.5" />Email</span>, c.email && <a href={`mailto:${c.email}`} className="text-brand-700 hover:underline">{c.email}</a>],
                 [<span className="inline-flex items-center gap-1.5"><Phone className="size-3.5" />Phone</span>, c.phone && <a href={`tel:${c.phone}`} className="hover:underline">{c.phone}{c.extension ? ` ext. ${c.extension}` : ""}</a>],
                 [<span className="inline-flex items-center gap-1.5"><Smartphone className="size-3.5" />Mobile</span>, c.mobile && <a href={`tel:${c.mobile}`} className="hover:underline">{c.mobile}</a>],
-                ["Job title", c.title],
-                ["Department", c.department],
                 ["Client", c.client_id && <Link to={`/c/${c.client_id}`} className="text-brand-700 hover:underline">{c.client_name}</Link>],
                 ["Added", <Ago ts={c.created_at} />],
                 ["Updated", <Ago ts={c.updated_at} />],
@@ -249,7 +247,7 @@ export default function Contacts() {
         toolbar={<ArchivedToggle value={archived} onChange={setArchived} />}
         empty={
           <EmptyState icon={ContactIcon} title={list.q ? "No contacts match" : archived ? "No archived contacts" : "No contacts yet"} action={!list.q && !archived ? newButton || undefined : undefined}>
-            {list.q ? "Try a different search." : archived ? undefined : "Contacts are the people at a client: who to call, who approves, and who reports tickets."}
+            {list.q ? "Try a different search." : undefined}
           </EmptyState>
         }
       />

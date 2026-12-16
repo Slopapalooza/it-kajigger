@@ -10,7 +10,7 @@ import { ScopeNote } from "@/layout/AppShell";
 import { api, errorMessage, type Query } from "@/lib/api";
 import { fmtDate, fmtDateTime, fmtMinutes, plural } from "@/lib/format";
 import { useCanEdit, useInvalidate, useIsAdmin, useMode, useScope } from "@/lib/scope";
-import { dash, hideBelow1400, hideBelowXl, ShortAgo, phoneHidden } from "./common";
+import { dash, hideBelow1400, hideBelow1536, hideBelowXl, ShortAgo, phoneHidden } from "./common";
 import { NewTicketDialog, type NewTicketPrefill } from "./NewTicket";
 import { useTechnicians } from "./pickers";
 import { isOverdue, PRIORITIES, priorityLabel, statusLabel, type Ticket, type TicketSummary } from "./ticket/types";
@@ -144,7 +144,7 @@ export default function Tickets() {
       ) : dash),
     },
     {
-      key: "reply_count", header: "Replies", className: `text-right ${hideBelow1400}`,
+      key: "reply_count", header: "Replies", className: `text-right ${hideBelow1536}`,
       cell: (t) => (t.reply_count ? <span className="inline-flex items-center gap-1 text-ink-600 tabular-nums"><MessageSquare className="size-3.5 text-ink-400" />{t.reply_count}</span> : dash),
     },
     { key: "minutes_total", header: "Time", className: `text-right ${hideBelow1400}`, cell: (t) => (t.minutes_total ? <span className="whitespace-nowrap tabular-nums">{fmtMinutes(t.minutes_total)}</span> : dash) },
@@ -227,7 +227,7 @@ export default function Tickets() {
         }
         empty={
           <EmptyState icon={TicketIcon} title={list.q || priority || assignee ? "No tickets match" : view.empty} action={!list.q && view.id === "all" ? newButton || undefined : undefined}>
-            {list.q || priority || assignee ? "Try a different search or clear the filters." : view.id === "all" ? "Tickets track requests, incidents, and the time spent on them." : undefined}
+            {list.q || priority || assignee ? "Try a different search or clear the filters." : undefined}
           </EmptyState>
         }
       />
