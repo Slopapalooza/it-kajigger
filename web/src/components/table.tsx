@@ -106,10 +106,12 @@ type TableProps<T> = {
   dense?: boolean;
   /** Makes rows draggable: called when a row starts being dragged. */
   onRowDragStart?: (row: T, e: DragEvent<HTMLTableRowElement>) => void;
+  /** Extra classes for a row, such as a tint for a row that needs attention. */
+  rowClassName?: (row: T) => string | undefined;
 };
 
 export function DataTable<T extends Record<string, any>>({
-  columns, list, rowKey = (r) => r.id, rowHref, onRowClick, toolbar, actions, searchPlaceholder, hideSearch, empty, selected, onSelect, bulk, dense, onRowDragStart,
+  columns, list, rowKey = (r) => r.id, rowHref, onRowClick, toolbar, actions, searchPlaceholder, hideSearch, empty, selected, onSelect, bulk, dense, onRowDragStart, rowClassName,
 }: TableProps<T>) {
   const navigate = useNavigate();
   const sortField = list.sort.replace(/^-/, "");
@@ -189,7 +191,7 @@ export function DataTable<T extends Record<string, any>>({
                       if (href) navigate(href);
                       else onRowClick?.(row);
                     } : undefined}
-                    className={cx("border-b border-ink-100 last:border-0", clickable && "cursor-pointer hover:bg-ink-50", isSel && "bg-brand-50/50")}
+                    className={cx("border-b border-ink-100 last:border-0", clickable && "cursor-pointer hover:bg-ink-50", isSel && "bg-brand-50/50", rowClassName?.(row))}
                   >
                     {onSelect && (
                       <td className="py-2 pl-3">

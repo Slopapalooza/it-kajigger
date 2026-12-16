@@ -1,10 +1,11 @@
-// Failed Chocolatey installs and uninstalls: a package's last try on a device that failed, with the reason. Listed on a
-// device's Software tab and in Software inventory (one client or all), instead of an alert per device.
-import { PackageX, RotateCw } from "lucide-react";
+// Failed Chocolatey installs, uninstalls, and replacements: a package's last try on a device that failed, with the
+// reason. On a device's Software tab each one is a red row in the list (SoftwareTab); Software inventory (one client
+// or all) has a banner and a review dialog, instead of an alert per device.
+import { Eraser, PackageX, RotateCw } from "lucide-react";
 import { useEffect, useState } from "react";
 import { SoftwareIcon } from "@/components/SoftwareIcon";
 import { Button, Checkbox, Modal, useFeedback } from "@/components/ui";
-import { errorMessage } from "@/lib/api";
+import { api, errorMessage } from "@/lib/api";
 import { plural } from "@/lib/format";
 import { useInvalidate, useScope } from "@/lib/scope";
 import { deviceAction, type ActionResult } from "./actions";
@@ -13,58 +14,49 @@ import { Ago, Banner, DeviceLink } from "./parts";
 
 export type SoftwareFailure = {
   device_id: number; device_name: string; client_id: number; client_name: string; online: boolean;
-  action: "install" | "uninstall"; package: string; version: string | null; name: string; reason: string;
+  action: "install" | "uninstall" | "replace"; package: string; version: string | null; name: string; reason: string;
   failed_at: string; job_id: number; source: string;
+  /** A replace: the programs it removed before the install failed. */
+  removed?: string[] | null;
+  /** Chocolatey's packages on the device are out of step: updating this one fixes it. */
+  fix_package?: string | null;
 };
 
-const FAILURES_KEY = "rmm-software-failures";
+export const FAILURES_KEY = "rmm-software-failures";
 export const POLICY_RETRY = "A policy tries its packages again every 6 hours on its own.";
 
-const failedVerb = (f: SoftwareFailure) => (f.action === "install" ? "failed to install" : "failed to uninstall");
-
-/** Tries a failed install or uninstall again on its device. */
-function retry(f: SoftwareFailure): Promise<ActionResult> {
-  return deviceAction(f.device_id, f.action === "install" ? "software_install" : "software_uninstall", { package: f.package, ...(f.version ? { version: f.version } : {}) });
+/** What failed, as the start of a sentence: "Replace failed: WinSCP 5.11.1 was removed, then installing winscp failed". */
+export function failureHeadline(f: SoftwareFailure): string {
+  if (f.action === "replace") {
+    const removed = f.removed ?? [];
+    return removed.length
+      ? `Replace failed: ${removed.join(", ")} ${removed.length === 1 ? "was" : "were"} removed, then installing ${f.package} failed`
+      : `Replace failed: installing ${f.package} failed`;
+  }
+  return f.action === "install" ? "Install failed" : "Uninstall failed";
 }
 
-/** One device's failures, above its Software tab's list. */
-export function DeviceSoftwareFailures({ deviceId, canRun, onStarted, openJob }: {
-  deviceId: number; canRun: boolean; onStarted: (r: ActionResult) => void; openJob: (jobId: number) => void;
-}) {
-  const { toast } = useFeedback();
-  const invalidate = useInvalidate();
-  const failures = useAll<SoftwareFailure>(FAILURES_KEY, "/rmm/software/failures", { device_id: deviceId }, { refetchInterval: 30_000 });
-  const [busy, setBusy] = useState<string | null>(null);
-  const items = failures.data ?? [];
-  if (!items.length) return null;
-  const again = async (f: SoftwareFailure) => {
-    setBusy(f.package + f.action);
-    try {
-      onStarted(await retry(f));
-      invalidate(FAILURES_KEY);
-    } catch (e) {
-      toast(errorMessage(e), "error");
-    } finally {
-      setBusy(null);
-    }
-  };
-  return (
-    <Banner tone="yellow" icon={PackageX}>
-      <div className="space-y-1.5">
-        {items.map((f) => (
-          <div key={f.package + f.action} className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
-            <span><span className="font-medium">{f.name}</span> {failedVerb(f)} <Ago ts={f.failed_at} />: {f.reason}</span>
-            <span className="inline-flex gap-1.5">
-              <Button size="sm" variant="ghost" onClick={() => openJob(f.job_id)}>Job</Button>
-              {canRun && <Button size="sm" icon={RotateCw} loading={busy === f.package + f.action} onClick={() => void again(f)}>Try again</Button>}
-            </span>
-          </div>
-        ))}
-        {items.some((f) => f.source === "policy") && <div className="text-[12px] text-amber-800">{POLICY_RETRY}</div>}
-      </div>
-    </Banner>
-  );
+/** Tries a failed install, uninstall, or replace again on its device. A replace already removed the old copy, so it installs the package. */
+export function retryFailure(f: SoftwareFailure): Promise<ActionResult> {
+  return deviceAction(f.device_id, f.action === "uninstall" ? "software_uninstall" : "software_install", { package: f.package, ...(f.version ? { version: f.version } : {}) });
 }
+
+/** Updates the package that puts Chocolatey's packages on the device back in step. */
+export function fixFailure(f: SoftwareFailure): Promise<ActionResult> {
+  return deviceAction(f.device_id, "software_upgrade", { packages: [f.fix_package], all: false });
+}
+
+/** Takes a failure off the Software tab and Software inventory; the job stays in the device's job history. */
+export function clearFailure(f: SoftwareFailure): Promise<unknown> {
+  return api.post(`/rmm/devices/${f.device_id}/software/failures/clear`, { job_id: f.job_id });
+}
+
+/** One device's failures, for its Software tab. */
+export function useDeviceSoftwareFailures(deviceId: number) {
+  return useAll<SoftwareFailure>(FAILURES_KEY, "/rmm/software/failures", { device_id: deviceId }, { refetchInterval: 30_000 });
+}
+
+const actionNote = (a: SoftwareFailure["action"]) => (a === "uninstall" ? " (uninstall)" : a === "replace" ? " (replace)" : "");
 
 type Group = { key: string; name: string; package: string; action: SoftwareFailure["action"]; items: SoftwareFailure[] };
 
@@ -80,7 +72,7 @@ function groups(items: SoftwareFailure[]): Group[] {
 }
 
 /** Failures across the devices in scope, as a banner above Software inventory, with Try again on several devices. */
-export function SoftwareFailures({ canRun }: { canRun: boolean }) {
+export function SoftwareFailures({ canRun, canClear }: { canRun: boolean; canClear: boolean }) {
   const scope = useScope();
   const failures = useAll<SoftwareFailure>(FAILURES_KEY, "/rmm/software/failures", { ...scope.query }, { refetchInterval: 60_000 });
   const [open, setOpen] = useState(false);
@@ -91,22 +83,23 @@ export function SoftwareFailures({ canRun }: { canRun: boolean }) {
     <>
       <Banner tone="yellow" icon={PackageX} action={<Button size="sm" onClick={() => setOpen(true)}>Review</Button>}>
         <span className="font-medium">Failed software installs:</span>{" "}
-        {all.slice(0, 4).map((g) => `${g.name}${g.action === "uninstall" ? " (uninstall)" : ""} on ${plural(g.items.length, "device")}`).join(", ")}
+        {all.slice(0, 4).map((g) => `${g.name}${actionNote(g.action)} on ${plural(g.items.length, "device")}`).join(", ")}
         {all.length > 4 ? `, and ${plural(all.length - 4, "more package")}` : ""}
         {all.length > 1 && <span className="text-amber-800"> ({plural(devices, "device")} in all)</span>}
       </Banner>
-      <FailuresDialog open={open} onClose={() => setOpen(false)} groups={all} canRun={canRun} />
+      <FailuresDialog open={open} onClose={() => setOpen(false)} groups={all} canRun={canRun} canClear={canClear} />
     </>
   );
 }
 
-function FailuresDialog({ open, onClose, groups, canRun }: { open: boolean; onClose: () => void; groups: Group[]; canRun: boolean }) {
+function FailuresDialog({ open, onClose, groups, canRun, canClear }: { open: boolean; onClose: () => void; groups: Group[]; canRun: boolean; canClear: boolean }) {
   const scope = useScope();
   const { toast } = useFeedback();
   const invalidate = useInvalidate();
   const key = (f: SoftwareFailure) => `${f.action}:${f.package}:${f.device_id}`;
   const [off, setOff] = useState<Set<string>>(new Set());
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState<"retry" | "clear" | null>(null);
+  const pickable = canRun || canClear;
   useEffect(() => {
     if (open) setOff(new Set());
   }, [open]);
@@ -117,20 +110,38 @@ function FailuresDialog({ open, onClose, groups, canRun }: { open: boolean; onCl
     else next.add(k);
     return next;
   });
+  const clear = async () => {
+    setBusy("clear");
+    let cleared = 0;
+    const failed: string[] = [];
+    for (const f of picked) {
+      try {
+        await clearFailure(f);
+        cleared++;
+      } catch (e) {
+        failed.push(`${f.device_name}: ${errorMessage(e)}`);
+      }
+    }
+    setBusy(null);
+    invalidate(FAILURES_KEY);
+    if (failed.length) toast(`${cleared ? `Cleared ${plural(cleared, "failure")}. ` : ""}Not cleared: ${failed.join(" ")}`, "error");
+    else toast(`Cleared ${plural(cleared, "failure")} from the list. The jobs stay in each device's job history.`);
+    if (cleared) onClose();
+  };
   const submit = async () => {
-    setBusy(true);
+    setBusy("retry");
     let started = 0;
     const failed = new Map<string, string[]>();
     for (const f of picked) {
       try {
-        await retry(f);
+        await retryFailure(f);
         started++;
       } catch (e) {
         const why = errorMessage(e);
         failed.set(why, [...(failed.get(why) ?? []), f.device_name]);
       }
     }
-    setBusy(false);
+    setBusy(null);
     invalidate(FAILURES_KEY);
     if (failed.size) {
       const reasons = [...failed].map(([why, names]) => `${names.join(", ")}: ${why}`).join(" ");
@@ -146,12 +157,17 @@ function FailuresDialog({ open, onClose, groups, canRun }: { open: boolean; onCl
       onClose={onClose}
       size="lg"
       title="Failed software installs"
-      description={`Each package's last try on these devices failed. ${POLICY_RETRY}`}
+      description={`Each package's last try on these devices failed. Trying a replace again installs the package; the old copy is already removed. ${POLICY_RETRY}`}
       footer={
         <>
-          <Button onClick={onClose}>{canRun ? "Cancel" : "Close"}</Button>
+          <Button onClick={onClose}>{pickable ? "Cancel" : "Close"}</Button>
+          {canClear && (
+            <Button icon={Eraser} loading={busy === "clear"} disabled={!picked.length || !!busy} onClick={() => void clear()} title="Takes them off the list; the jobs stay in each device's job history">
+              Clear from the list
+            </Button>
+          )}
           {canRun && (
-            <Button variant="primary" icon={RotateCw} loading={busy} disabled={!picked.length} onClick={() => void submit()}>
+            <Button variant="primary" icon={RotateCw} loading={busy === "retry"} disabled={!picked.length || !!busy} onClick={() => void submit()}>
               Try again on {plural(picked.length, "device")}
             </Button>
           )}
@@ -163,14 +179,14 @@ function FailuresDialog({ open, onClose, groups, canRun }: { open: boolean; onCl
           <div key={g.key}>
             <h4 className="mb-1.5 flex items-center gap-2 text-[13.5px] font-medium text-ink-900">
               <SoftwareIcon name={g.name} packageId={g.package} className="size-4" />
-              {g.name}{g.action === "uninstall" && <span className="font-normal text-ink-500">(uninstall)</span>}
+              {g.name}{g.action !== "install" && <span className="font-normal text-ink-500">({g.action})</span>}
               <code className="text-[12px] font-normal text-ink-500">{g.package}</code>
             </h4>
             <div className="overflow-hidden rounded-lg border border-ink-200">
               <table className="w-full text-left text-[13px]">
                 <thead>
                   <tr className="border-b border-ink-100 bg-ink-50/60 text-[11px] font-semibold tracking-wider text-ink-500 uppercase">
-                    {canRun && <th className="w-8 px-3 py-2" />}
+                    {pickable && <th className="w-8 px-3 py-2" />}
                     <th className="px-3 py-2">Device</th>
                     <th className="px-3 py-2">Failed</th>
                     <th className="px-3 py-2">Why</th>
@@ -179,7 +195,7 @@ function FailuresDialog({ open, onClose, groups, canRun }: { open: boolean; onCl
                 <tbody>
                   {g.items.map((f) => (
                     <tr key={key(f)} className="border-b border-ink-100 align-top last:border-0">
-                      {canRun && (
+                      {pickable && (
                         <td className="px-3 py-2">
                           <Checkbox checked={!off.has(key(f))} onChange={(on) => toggle(key(f), on)} />
                         </td>
@@ -189,7 +205,10 @@ function FailuresDialog({ open, onClose, groups, canRun }: { open: boolean; onCl
                         {!scope.clientId && <div className="pl-[18px] text-[12px] text-ink-500">{f.client_name}</div>}
                       </td>
                       <td className="px-3 py-2 text-ink-600"><Ago ts={f.failed_at} /></td>
-                      <td className="px-3 py-2 text-ink-700">{f.reason}</td>
+                      <td className="px-3 py-2 text-ink-700">
+                        {f.action === "replace" && <div className="font-medium text-red-700">{failureHeadline(f)}.</div>}
+                        {f.reason}
+                      </td>
                     </tr>
                   ))}
                 </tbody>

@@ -27,6 +27,10 @@ export const WHATS_NEW: WhatsNewRelease[] = [
         link: "Open Agent updates",
       },
       {
+        title: "A failed Replace stays on the Software list",
+        body: "When Replace with Chocolatey removes the old copy and then can't install the package, the app stays on the device's Software tab as a red row with the reason, Install again, and Clear. Failed installs and uninstalls show the same way. When Chocolatey refuses because two of its packages are out of step, the row says which one to update and offers it.",
+      },
+      {
         title: "Old agent builds are cleaned up",
         body: "The server keeps the newest 3 agent builds per platform and deletes older ones with their tray builds, unless a policy pins one or its rollout is still in use. Builds a newer rollout replaced show as Superseded instead of rolling out. Change the number under Agent updates.",
         to: "/admin/agent-updates",

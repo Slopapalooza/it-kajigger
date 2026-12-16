@@ -5,6 +5,24 @@ import (
 	"testing"
 )
 
+func TestReplacedAppName(t *testing.T) {
+	v := func(s string) *string { return &s }
+	for _, c := range []struct {
+		programs []swProgram
+		want     string
+	}{
+		{[]swProgram{{Name: "WinSCP 5.11.1", Version: v("5.11.1")}}, "WinSCP"},
+		{[]swProgram{{Name: "PuTTY release 0.76 (64-bit)", Version: v("0.76.0.0")}}, "PuTTY release 0.76 (64-bit)"},
+		{[]swProgram{{Name: "7-Zip", Version: nil}}, "7-Zip"},
+		{[]swProgram{{Name: "5.11.1", Version: v("5.11.1")}}, "5.11.1"},
+		{nil, "winscp"},
+	} {
+		if got := replacedAppName(c.programs, "winscp"); got != c.want {
+			t.Errorf("%v: %q, want %q", c.programs, got, c.want)
+		}
+	}
+}
+
 func TestSoftwareFailureReason(t *testing.T) {
 	tooMany := "[NuGet] Error downloading 'notepadplusplus.8.9.9.1'.\r\n[NuGet] Response status code does not indicate success: 429 (Too Many Requests).\r\n" +
 		"Failures\r\n - notepadplusplus (exited 1) - notepadplusplus not installed. An error occurred during installation:\r\n"
@@ -27,6 +45,26 @@ func TestSoftwareFailureReason(t *testing.T) {
 		if got := softwareFailureReason(c.pkg, c.status, c.err, c.output, c.agent); !strings.Contains(got, c.want) {
 			t.Errorf("%s %s (agent %q): %q, want %q", c.pkg, c.err, c.agent, got, c.want)
 		}
+	}
+	// Two of Chocolatey's packages out of step (a failed Replace with Chocolatey on PTI's BS2, 2026-12-16).
+	outOfStep := "Installing winscp with Chocolatey...\n[NuGet] One or more unresolved package dependency constraints detected in the Chocolatey lib folder.\n" +
+		"Unable to resolve dependency: Unable to resolve dependencies. 'notepadplusplus.install 8.9.7' is not compatible with 'notepadplusplus 8.8.9 constraint: notepadplusplus.install (= 8.8.9)'.\n\n" +
+		"Failures\n - winscp - Unable to resolve dependency: Unable to resolve dependencies. 'notepadplusplus.install 8.9.7' is not compatible with 'notepadplusplus 8.8.9 constraint: notepadplusplus.install (= 8.8.9)'.\n\n" +
+		"installing winscp failed (exit code 1); removed before that: WinSCP 5.11.1 5.11.1\n"
+	want := "Chocolatey's packages on this device are out of step: notepadplusplus 8.8.9 requires notepadplusplus.install 8.8.9, but notepadplusplus.install 8.9.7 is installed, " +
+		"and Chocolatey installs nothing until that is fixed. Updating notepadplusplus usually fixes it; then try again."
+	if got := softwareFailureReason("winscp", "failed", "exit code 1", outOfStep, "0.1.36"); got != want {
+		t.Errorf("out of step: %q", got)
+	}
+	if _, fix := chocoOutOfStep(outOfStep); fix != "notepadplusplus" {
+		t.Errorf("fix package: %q", fix)
+	}
+	ranged := "'foo.install 2.0' is not compatible with 'foo 1.0 constraint: foo.install (>= 1.0 && < 2.0)'"
+	if got, fix := chocoOutOfStep(ranged); !strings.Contains(got, "foo 1.0 requires foo.install (>= 1.0 && < 2.0), but foo.install 2.0 is installed") || fix != "foo" {
+		t.Errorf("range constraint: %q %q", got, fix)
+	}
+	if got, fix := chocoOutOfStep(failures); got != "" || fix != "" {
+		t.Errorf("not out of step: %q %q", got, fix)
 	}
 	for _, agent := range []string{"0.1.36", "0.1.40", "0.2.0"} {
 		if got := softwareFailureReason("7zip", "failed", notFound, other, agent); strings.Contains(got, "update this device's agent") ||

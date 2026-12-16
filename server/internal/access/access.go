@@ -196,6 +196,8 @@ var rules = compile([]struct {
 	{write, "/rmm/devices/{}/release", p("devices.isolate"), false},
 	{write, "/rmm/devices/{}/actions", p("devices.run"), false},
 	{write, "/rmm/devices/{}/software/replace", p("devices.run"), false},
+	// Taking a failed install off the Software list goes with trying it again (devices.run) or managing the device.
+	{write, "/rmm/devices/{}/software/failures/clear", p("devices.run", "devices.manage"), false},
 	{write, "/rmm/devices/{}/run", p("devices.run"), false},
 	{write, "/rmm/devices/{}/remote", p("remote.control"), false},
 	{write, "/rmm/devices/{}/bitlocker", p("devices.encrypt"), false},

@@ -103,6 +103,7 @@ volume_exclusions: [{volume, label, reason, excluded_at, excluded_by_name}]` (th
 | DELETE | `/rmm/recovery-keys/{id}` | Admin. Forget a key that no longer protects a volume (or whose device is gone); 409 while it is in use |
 | GET | `/rmm/devices/{id}/software?q=` | One row per app (see Software inventory): `name, version, publisher, install_date, source (registry|choco|appx), package_id, size_bytes, icon_hash, managed, package_version, includes[], duplicates[{name, version}], also[{name, version}], replace` |
 | POST | `/rmm/devices/{id}/software/replace` | Needs `devices.run`. `{package, remove: [{name, version}]}` -> `{job_id, online}`: a `software_replace` job that removes the programs, then installs the package (again, when it is installed). See Software inventory |
+| POST | `/rmm/devices/{id}/software/failures/clear` | Needs `devices.run` or `devices.manage`. `{job_id}`: takes a failed install, uninstall, or replace off the Software tab and Software inventory. See Software inventory |
 | GET | `/rmm/devices/{id}/metrics?hours=24` | points `{ts, cpu, mem, disk, rx, tx}` (percentages; rx/tx in bits per second) |
 | GET | `/rmm/devices/{id}/threats` | see Threats |
 | GET | `/rmm/devices/{id}/policy` | `{policy_id, policy_name, config, policy_config, overrides, layers, sources, antivirus_turns_off, resolved}`: the merged effective policy (see Device folders); `policy_id`/`policy_name` name the strongest policy that applies (null when none does); `antivirus_turns_off` see below |
@@ -725,16 +726,32 @@ for one user only, or without a silent uninstaller, is left in place and named i
 `{items: [{package, name, icon_hash, devices: [{device_id, name, client_id, client_name, online, keep: {name, version},
 managed, replace}]}]}`. `replace` is the device's plan, as above.
 
-`GET /rmm/software/failures?client_id=&device_id=`: failed Chocolatey installs and uninstalls. Per device and package,
-the last `software_install` or `software_uninstall` job of the last 14 days counts when it failed (or timed out) and
-the package is still missing (or still installed). Row: `device_id, device_name, client_id, client_name, online,
-action (install|uninstall), package, version, name, reason, failed_at, job_id, source (policy|manual)`. `reason` says
-why in words where the output shows a known cause (the community repository refusing downloads with HTTP 429, or
-another product's copy of Chocolatey stopping Chocolatey's installer; on a device whose agent is older than 0.1.36,
-which installs its own copy next to the other one, that reason ends by saying to update the agent), else Chocolatey's line for the package under
-"Failures", else the job's error. A failed install or uninstall raises no alert: the device's Software tab and
-Software inventory list it, and a policy tries its packages again every 6 hours. Alerts such failures raised before
-are resolved when the server starts.
+`GET /rmm/software/failures?client_id=&device_id=`: failed Chocolatey installs, uninstalls, and replacements. Per
+device and package, the last `software_install` or `software_replace` job (the later of the two decides), and
+separately the last `software_uninstall` job, of the last 14 days counts when it failed (or timed out), nobody cleared
+it, and the package is still missing (or, for an uninstall, still installed). Row: `device_id, device_name,
+client_id, client_name, online, action (install|uninstall|replace), package, version, name, reason, failed_at, job_id,
+source (policy|manual), removed, fix_package`. For a replace, `name` is the app (the first removed program's name
+without its version) and `removed` lists the programs the job removed before the install failed: they are gone from
+the device, so the failure is the only trace of the app. `reason` says why in words where the output shows a known
+cause, else Chocolatey's line for the package under "Failures", else the job's error. The known causes:
+- the community repository refusing downloads with HTTP 429;
+- another product's copy of Chocolatey stopping Chocolatey's installer (on a device whose agent is older than 0.1.36,
+  which installs its own copy next to the other one, the reason ends by saying to update the agent);
+- two of Chocolatey's packages out of step (an installed package requires an exact version of another, and a
+  different version is installed), which makes Chocolatey refuse every install on the device. `fix_package` then
+  names the package whose update puts them back in step (otherwise null).
+
+A failed install, uninstall, or replace raises no alert: the device's Software tab shows it as a red row (a failed
+uninstall marks the app's own row) with Install again (`software_install`; after a replace the old copy is already
+removed), Update `fix_package` when there is one (`software_upgrade`), and Clear; Software inventory lists them in a
+banner with a review dialog. A policy tries its packages again every 6 hours. Alerts such failures raised before are
+resolved when the server starts.
+
+`POST /rmm/devices/{id}/software/failures/clear {job_id}`: needs `devices.run` or `devices.manage`. Takes a failure
+off the Software tab and Software inventory (`jobs.failure_cleared_at`, audited). The job stays in the device's job
+history, and a later try that fails is listed again. 404 for a job that is not a failed (or timed out) software job
+of that device, or was cleared already.
 
 ## Chocolatey for Business
 

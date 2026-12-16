@@ -78,6 +78,7 @@ export default function SoftwareInventory() {
   const scope = useScope();
   // Replacing other installs with the Chocolatey package is a device action, which needs devices.run.
   const canRun = useCan("devices.run");
+  const canClear = useCan(["devices.run", "devices.manage"]);
   const list = useList<Title>("/rmm/software", { ...scope.query });
   const [open, setOpen] = useState<Title | null>(null);
 
@@ -96,7 +97,7 @@ export default function SoftwareInventory() {
   return (
     <>
       <PageHeader icon={PackageSearch} title="Software inventory" subtitle={<><span className="tabular-nums">{plural(list.total, "title")}</span><ScopeNote /></>} />
-      <SoftwareFailures canRun={canRun} />
+      <SoftwareFailures canRun={canRun} canClear={canClear} />
       {canRun && <DuplicateInstalls />}
       <DataTable
         columns={columns}

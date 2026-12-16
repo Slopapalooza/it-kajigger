@@ -1,18 +1,24 @@
 // Software tab: installed software, one row per app (a Chocolatey package and the program it installed are one row),
-// with Chocolatey install, uninstall, and replace, and which titles have a third-party update.
-import { ArrowUpCircle, Copy, PackagePlus, PackageSearch, Replace, Trash2 } from "lucide-react";
+// with Chocolatey install, uninstall, and replace, and which titles have a third-party update. A failed install or
+// replace stays on the list as a red row (the app is missing, and after a replace its old copy is gone too), with
+// Install again and Clear; a failed uninstall turns the app's own row red.
+import { ArrowUpCircle, Copy, Eraser, PackagePlus, PackageSearch, Replace, RotateCw, Trash2 } from "lucide-react";
 import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { DataTable, type Column } from "@/components/table";
 import { SoftwareName } from "@/components/SoftwareIcon";
 import { Badge, Button, cx, EmptyState, Field, Input, Modal, useFeedback } from "@/components/ui";
+import { errorMessage } from "@/lib/api";
 import { fmtBytes, fmtDate, plural } from "@/lib/format";
-import { useCan } from "@/lib/scope";
+import { useCan, useInvalidate } from "@/lib/scope";
+import type { ActionResult } from "../actions";
 import { useAll, useLocalList } from "../lists";
 import { ChocoPackageInput } from "../ChocoPackageInput";
-import { dash } from "../parts";
+import { Ago, dash } from "../parts";
 import { PACKAGE_ID, patchStatusLabel, SOFTWARE_SOURCE_HELP, softwareSourceLabel as sourceLabel } from "../patchTerms";
 import { programLabel, REPLACE_HELP, ReplaceDialog, sameVersion, type Program, type ReplacePlan } from "../ReplaceSoftware";
-import { DeviceSoftwareFailures } from "../SoftwareFailures";
+import {
+  clearFailure, failureHeadline, FAILURES_KEY, fixFailure, POLICY_RETRY, retryFailure, useDeviceSoftwareFailures, type SoftwareFailure,
+} from "../SoftwareFailures";
 import type { DevicePatch } from "../types";
 import { useDevice } from "./context";
 
@@ -28,7 +34,29 @@ type Software = {
   /** The same package's program for another architecture. */
   also?: Program[];
   replace?: ReplacePlan | null;
+  /** The last install, uninstall, or replace of this app's package failed (added here from the failures list). */
+  failure?: SoftwareFailure;
 };
+
+/**
+ * The inventory with the device's failures in it: a failed uninstall marks the app's row; a failed install or replace
+ * (the package is missing) is a row of its own, first.
+ */
+function withFailures(items: Software[] | undefined, failures: SoftwareFailure[] | undefined): Software[] | undefined {
+  if (!items || !failures?.length) return items;
+  const rows = [...items];
+  const missing: Software[] = [];
+  for (const f of failures) {
+    const i = f.action === "uninstall" ? rows.findIndex((s) => s.package_id?.toLowerCase() === f.package || s.includes?.includes(f.package)) : -1;
+    if (i >= 0) rows[i] = { ...rows[i]!, failure: f };
+    else {
+      missing.push({
+        name: f.name, version: null, publisher: null, install_date: null, source: null, package_id: f.package, size_bytes: null, icon_hash: null, failure: f,
+      });
+    }
+  }
+  return [...missing, ...rows];
+}
 
 function InstallDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
   const { device, act } = useDevice();
@@ -75,10 +103,14 @@ export default function SoftwareTab() {
   const { device, act, goToTab, openJob, refresh } = useDevice();
   // Installing, uninstalling, and replacing are device actions, which need devices.run.
   const canRun = useCan("devices.run");
+  const canClear = useCan(["devices.run", "devices.manage"]);
   const fetched = useAll<Software>("rmm-device-software", `/rmm/devices/${device.id}/software`, {}, { refetchInterval: 30_000, limit: 5000 });
+  const failures = useDeviceSoftwareFailures(device.id);
+  const data = useMemo(() => withFailures(fetched.data, failures.data), [fetched.data, failures.data]);
+  const failed = failures.data?.length ?? 0;
   const [twiceOnly, setTwiceOnly] = useState(false);
   const twice = useMemo(() => (fetched.data ?? []).filter((s) => s.duplicates?.length).length, [fetched.data]);
-  const list = useLocalList(fetched, {
+  const list = useLocalList({ ...fetched, data }, {
     text: (s) => [s.name, s.publisher, s.package_id, ...(s.includes ?? []), ...(s.duplicates ?? []).map((p) => p.name), ...(s.also ?? []).map((p) => p.name)].join(" "),
     filter: twiceOnly && twice ? (s) => !!s.duplicates?.length : undefined,
   });
@@ -86,6 +118,25 @@ export default function SoftwareTab() {
   const [replacing, setReplacing] = useState<Software | null>(null);
   const name = device.display_name || device.hostname;
   const { toast } = useFeedback();
+  const invalidate = useInvalidate();
+  const [busy, setBusy] = useState<string | null>(null);
+  const started = (r: ActionResult) => {
+    openJob(r.job_id);
+    if (!r.online) toast(`${name} is offline. The job starts when it reconnects.`, "info");
+    refresh();
+  };
+  /** Runs a failure's button: busy while it runs, then the failures list is fetched again. */
+  const onFailure = async (key: string, fn: () => Promise<void>) => {
+    setBusy(key);
+    try {
+      await fn();
+    } catch (e) {
+      toast(errorMessage(e), "error");
+    } finally {
+      setBusy(null);
+      invalidate(FAILURES_KEY);
+    }
+  };
   // Third-party updates the device still needs, by package ID; the same list (and cache) as the Patching tab.
   const patches = useAll<DevicePatch>("rmm-device-patches", "/rmm/patches", { device_id: device.id }, { refetchInterval: 15_000 });
   const updates = new Map((patches.data ?? []).filter((p) => p.kind === "software" && p.status !== "installed").map((p) => [p.update_id.toLowerCase(), p]));
@@ -104,6 +155,12 @@ export default function SoftwareTab() {
             </div>
           )}
           {!!s.also?.length && <div className="mt-0.5 pl-6 text-[12px] text-ink-500">With {s.also.map((p) => p.name).join(", ")}</div>}
+          {s.failure && (
+            <div className="mt-1 max-w-2xl min-w-72 pl-6 text-[12.5px] leading-snug text-red-800">
+              <span className="font-medium">{failureHeadline(s.failure)}</span> <Ago ts={s.failure.failed_at} />. {s.failure.reason}
+              {s.failure.source === "policy" && <span className="text-red-700/80"> {POLICY_RETRY}</span>}
+            </div>
+          )}
         </div>
       ),
     },
@@ -141,7 +198,12 @@ export default function SoftwareTab() {
     { key: "size_bytes", header: "Size", wide: true, cell: (s) => (s.size_bytes ? <span className="whitespace-nowrap tabular-nums">{fmtBytes(s.size_bytes)}</span> : dash) },
     {
       key: "source", header: "Source", help: SOFTWARE_SOURCE_HELP,
-      cell: (s) => (s.source ? (
+      cell: (s) => (!s.source && s.failure ? (
+        <span className="inline-flex flex-wrap items-center gap-1.5">
+          <Badge tone="red">Not installed</Badge>
+          <code className="text-[12px] text-ink-500">{s.package_id}</code>
+        </span>
+      ) : s.source ? (
         <span className="inline-flex flex-wrap items-center gap-1.5">
           <Badge tone={s.source === "choco" ? "blue" : "gray"}>{sourceLabel[s.source] ?? s.source}</Badge>
           {s.package_id && s.package_id.toLowerCase() !== s.name.toLowerCase() && <code className="text-[12px] text-ink-500">{s.package_id}</code>}
@@ -149,9 +211,43 @@ export default function SoftwareTab() {
         </span>
       ) : dash),
     },
-    ...(canRun ? [{
+    ...(canRun || (canClear && failed > 0) ? [{
       key: "actions", header: "", className: "w-56 text-right",
-      cell: (s: Software) => (
+      cell: (s: Software) => s.failure ? (
+        <span className="inline-flex flex-wrap justify-end gap-1.5">
+          {canRun && s.failure.fix_package && (
+            <Button
+              size="sm" icon={ArrowUpCircle} loading={busy === `fix:${s.failure.job_id}`}
+              title={`Updates ${s.failure.fix_package}, which puts Chocolatey's packages on this device back in step`}
+              onClick={() => void onFailure(`fix:${s.failure!.job_id}`, async () => started(await fixFailure(s.failure!)))}
+            >
+              Update {s.failure.fix_package}
+            </Button>
+          )}
+          {canRun && (
+            <Button
+              size="sm" icon={RotateCw} loading={busy === `retry:${s.failure.job_id}`}
+              variant={s.failure.fix_package ? "ghost" : undefined}
+              onClick={() => void onFailure(`retry:${s.failure!.job_id}`, async () => started(await retryFailure(s.failure!)))}
+            >
+              {s.failure.action === "uninstall" ? "Try again" : "Install again"}
+            </Button>
+          )}
+          <Button size="sm" variant="ghost" onClick={() => openJob(s.failure!.job_id)}>Job</Button>
+          {canClear && (
+            <Button
+              size="sm" variant="ghost" icon={Eraser} loading={busy === `clear:${s.failure.job_id}`}
+              title="Takes it off this list; the job stays in the job history"
+              onClick={() => void onFailure(`clear:${s.failure!.job_id}`, async () => {
+                await clearFailure(s.failure!);
+                toast(`${s.failure!.name}: failure cleared from the list`);
+              })}
+            >
+              Clear
+            </Button>
+          )}
+        </span>
+      ) : !canRun ? null : (
         <span className="inline-flex justify-end gap-1.5">
           {s.replace && (
             <Button size="sm" icon={Replace} variant={s.duplicates?.length ? undefined : "ghost"} onClick={() => setReplacing(s)} title={REPLACE_HELP}>
@@ -174,25 +270,17 @@ export default function SoftwareTab() {
 
   return (
     <>
-      <DeviceSoftwareFailures
-        deviceId={device.id}
-        canRun={canRun}
-        openJob={openJob}
-        onStarted={(r) => {
-          openJob(r.job_id);
-          if (!r.online) toast(`${name} is offline. The job starts when it reconnects.`, "info");
-          refresh();
-        }}
-      />
       <DataTable
         columns={columns}
         list={list}
-        rowKey={(s) => `${s.name}|${s.version}|${s.source}`}
+        rowKey={(s) => (!s.source && s.failure ? `failed:${s.failure.job_id}` : `${s.name}|${s.version}|${s.source}`)}
+        rowClassName={(s) => (s.failure ? "bg-red-50/70" : undefined)}
         dense
         searchPlaceholder="Search installed software…"
         toolbar={
           <span className="inline-flex items-center gap-2">
             <span className="text-[13px] text-ink-500 tabular-nums">{list.total} {list.total === 1 ? "title" : "titles"}</span>
+            {failed > 0 && <Badge tone="red">{plural(failed, "failed change", "failed changes")}</Badge>}
             {twice > 0 && (
               <button
                 type="button"
@@ -215,11 +303,7 @@ export default function SoftwareTab() {
         deviceName={name}
         plan={replacing?.replace ?? null}
         onClose={() => setReplacing(null)}
-        onStarted={(r) => {
-          openJob(r.job_id);
-          if (!r.online) toast(`${name} is offline. The job starts when it reconnects.`, "info");
-          refresh();
-        }}
+        onStarted={started}
       />
     </>
   );

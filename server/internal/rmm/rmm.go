@@ -78,6 +78,7 @@ func Mount(pub, priv chi.Router, a *app.App) {
 		r.Post("/devices/{id}/run", h(m.runOnDevice))
 		r.Get("/devices/{id}/software", h(m.deviceSoftware))
 		r.Post("/devices/{id}/software/replace", h(m.replaceSoftware))
+		r.Post("/devices/{id}/software/failures/clear", h(m.clearSoftwareFailure))
 		r.Get("/devices/{id}/encryption", h(m.deviceEncryption))
 		r.Post("/devices/{id}/bitlocker", h(m.enableBitLocker))
 		r.Get("/recovery-keys", h(m.listRecoveryKeys))
