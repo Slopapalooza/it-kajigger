@@ -146,7 +146,8 @@ export const NAV: NavSection[] = [
     id: "docs", label: "Documentation", icon: BookOpen, badge: "expiring", perm: ["docs.view", "credentials.view"],
     children: [
       { label: "Knowledge base", path: "/documents", icon: BookOpen, perm: "docs.view" },
-      { label: "Credentials", path: "/credentials", icon: KeyRound, perm: "credentials.view" },
+      { label: "Credentials", path: "/credentials", icon: KeyRound, perm: "credentials.view",
+        keywords: "passwords logins usernames secrets vault totp otp 2fa one-time codes password manager import" },
       { label: "Domains", path: "/domains", icon: Globe, perm: "docs.view" },
       { label: "Certificates", path: "/certificates", icon: ShieldCheck, perm: "docs.view" },
       { label: "Software and licenses", path: "/licenses", icon: Disc3, perm: "docs.view" },
