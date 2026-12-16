@@ -109,7 +109,7 @@ export function Expiry({ date }: { date: string | null | undefined }) {
   const tone: Tone = days < 0 ? "red" : days <= 14 ? "red" : days <= 45 ? "yellow" : "gray";
   const text = days < 0 ? `Expired ${-days}d ago` : days === 0 ? "Expires today" : `${days}d left`;
   return (
-    <span className="inline-flex items-center gap-2">
+    <span className="inline-flex flex-wrap items-center gap-x-2 gap-y-1">
       {/* Date-only values arrive as midnight UTC; show them in UTC so they do not slip a day west of Greenwich. */}
       <span className="whitespace-nowrap text-ink-800">{new Date(date).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric", timeZone: /T00:00:00(\.0+)?Z$/.test(date) ? "UTC" : undefined })}</span>
       {tone !== "gray" && <Badge tone={tone}>{text}</Badge>}

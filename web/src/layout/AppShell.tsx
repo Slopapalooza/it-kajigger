@@ -215,6 +215,10 @@ function MenuSearch({ onGo, autoFocus, children }: { onGo: (path: string) => voi
   );
 }
 
+/** Every page path in the menu, so a page under one entry's path ("/jit/rules" under "/jit") marks only its own entry. */
+const PAGE_PATHS = NAV.flatMap((s) => [s.path, ...(s.children ?? []).flatMap((n) => ("children" in n ? n.children.map((c) => c.path) : "path" in n ? [n.path] : []))])
+  .filter((p): p is string => !!p && !p.includes("?"));
+
 /** Visible menu entries that open one tab of a page. */
 const TAB_ENTRIES = NAV.flatMap((s) => s.children ?? []).filter((n): n is NavLeaf => "path" in n && n.path.includes("?") && !n.searchOnly).map((n) => n.path);
 
@@ -227,6 +231,9 @@ function Sidebar({ rail, onToggleRail, mobileOpen, onCloseMobile }: { rail: bool
   const navigate = useNavigate();
   const rel = (location.pathname.slice(base.length) || "/").replace(/\/$/, "") || "/";
   const [open, setOpen] = useStored<Record<string, boolean>>("kj.sidebar.open", { desk: true, rmm: true });
+  const navRef = useRef<HTMLElement>(null);
+  /** Set when the page changes: the next render brings the current page's entry into view. */
+  const reveal = useRef(true);
 
   // A menu entry for one tab of a page ("/products?tab=tax-rates") is the active one on that tab, instead of the page's own entry.
   const onTab = (path: string) => {
@@ -236,7 +243,9 @@ function Sidebar({ rail, onToggleRail, mobileOpen, onCloseMobile }: { rail: bool
   const isActive = (path: string) => {
     if (path.includes("?")) return onTab(path);
     if (TAB_ENTRIES.some((t) => t.startsWith(path + "?") && onTab(t))) return false;
-    return path === "/" ? rel === "/" : rel === path || rel.startsWith(path + "/");
+    if (path === "/") return rel === "/";
+    if (rel === path) return true;
+    return rel.startsWith(path + "/") && !PAGE_PATHS.some((p) => p.length > path.length && (rel === p || rel.startsWith(p + "/")));
   };
   const sectionActive = (s: NavSection) =>
     !!s.children?.some((n) => ("path" in n && isActive(n.path)) || ("children" in n && n.children.some((c) => isActive(c.path))));
@@ -253,9 +262,28 @@ function Sidebar({ rail, onToggleRail, mobileOpen, onCloseMobile }: { rail: bool
       }
     }
     if (changed) setOpen(next);
+    reveal.current = true;
   }, [rel]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const toggle = (id: string) => setOpen({ ...open, [id]: !open[id] });
+  // A section opened lower down (Admin access, Administration) can sit below the sidebar's edge, so it looks closed:
+  // scroll the menu to the current page's entry. Only after a change of page, never when a section is toggled.
+  useEffect(() => {
+    if (!reveal.current) return;
+    const nav = navRef.current;
+    // Not there yet while the section is opening: the render that opens it tries again.
+    const item = nav?.querySelector<HTMLElement>("[data-active]");
+    if (!nav || !item) return;
+    reveal.current = false;
+    const top = item.getBoundingClientRect().top - nav.getBoundingClientRect().top + nav.scrollTop;
+    if (top < nav.scrollTop || top + item.offsetHeight > nav.scrollTop + nav.clientHeight) {
+      nav.scrollTop = top - (nav.clientHeight - item.offsetHeight) / 2;
+    }
+  });
+
+  const toggle = (id: string) => {
+    reveal.current = false;
+    setOpen({ ...open, [id]: !open[id] });
+  };
   /** A section's visible items, without headings that have nothing under them. */
   const shown = (children: NavNode[]) => {
     const out = children.filter((n) => "heading" in n || !("path" in n) || (visible(n) && !n.searchOnly));
@@ -317,7 +345,7 @@ function Sidebar({ rail, onToggleRail, mobileOpen, onCloseMobile }: { rail: bool
           </>
         ) : (
           <MenuSearch onGo={go}>
-            <nav className="sidebar-scroll min-h-0 flex-1 overflow-y-auto py-2" aria-label="Main">
+            <nav ref={navRef} className="sidebar-scroll min-h-0 flex-1 overflow-y-auto py-2" aria-label="Main">
               {sections.map((s) => {
                 const badge = s.badge ? counts[s.badge] : 0;
                 if (s.path) {
@@ -578,6 +606,7 @@ function SideLink({ to, icon: Icon, label, active, top, badge, depth = 0 }: {
     <NavLink
       to={to}
       end
+      data-active={active || undefined}
       className={cx(
         "group relative flex items-center gap-3 transition-colors",
         top ? "px-4 py-2.5 text-[14px] font-medium" : "py-[7px] pr-4 text-[13.5px]",
@@ -912,9 +941,12 @@ export function ScopeNote() {
   if (!scope.clientId || single) return null;
   const rel = location.pathname.slice(scope.base.length) || "/";
   return (
-    <span className="inline-flex items-center gap-1 rounded-full bg-brand-50 px-2.5 py-0.5 text-brand-800">
-      Showing <strong className="font-semibold">{scope.client?.name ?? "this client"}</strong> only ·
-      <Link to={rel} className="font-semibold underline-offset-2 hover:underline">show all</Link>
+    // No pill padding: in a page header the note starts in line with the title above it. The icon sets it apart from
+    // the facts before it ("8 devices"). Plain text, not a flex row, so a long name wraps like a sentence on a phone.
+    <span className="min-w-0 text-brand-800">
+      <Building2 className="mr-1 inline size-3.5 align-[-2px]" aria-hidden />
+      Showing <strong className="font-semibold">{scope.client?.name ?? "this client"}</strong> only ·{" "}
+      <Link to={rel} className="font-semibold whitespace-nowrap underline-offset-2 hover:underline">show all</Link>
     </span>
   );
 }

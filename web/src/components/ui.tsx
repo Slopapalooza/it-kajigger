@@ -445,14 +445,24 @@ export function Tabs({ value, onChange, tabs, children }: {
   const listRef = useRef<HTMLDivElement>(null);
   // On a phone the row scrolls sideways: keep the selected tab in view, also when a link opens a later tab. Only the
   // row scrolls (scrollIntoView would also move the page).
+  // Checked again when the row changes size or the web font arrives: either moves the tab after the first check.
   useEffect(() => {
     const list = listRef.current;
-    const tab = list?.querySelector<HTMLElement>("[data-state=active]");
-    if (!list || !tab) return;
-    const left = tab.getBoundingClientRect().left - list.getBoundingClientRect().left + list.scrollLeft;
-    if (left < list.scrollLeft || left + tab.offsetWidth > list.scrollLeft + list.clientWidth) {
-      list.scrollLeft = left - (list.clientWidth - tab.offsetWidth) / 2;
-    }
+    if (!list) return;
+    const reveal = () => {
+      const tab = list.querySelector<HTMLElement>("[data-state=active]");
+      if (!tab) return;
+      const left = tab.getBoundingClientRect().left - list.getBoundingClientRect().left + list.scrollLeft;
+      if (left < list.scrollLeft || left + tab.offsetWidth > list.scrollLeft + list.clientWidth) {
+        list.scrollLeft = left - (list.clientWidth - tab.offsetWidth) / 2;
+      }
+    };
+    reveal();
+    let live = true;
+    void document.fonts?.ready.then(() => { if (live) reveal(); });
+    const ro = new ResizeObserver(reveal);
+    ro.observe(list);
+    return () => { live = false; ro.disconnect(); };
   }, [value, tabs.length]);
   return (
     <RTabs.Root value={value} onValueChange={onChange}>
