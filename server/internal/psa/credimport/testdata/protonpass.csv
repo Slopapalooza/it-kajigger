@@ -1,0 +1,3 @@
+type,name,url,email,username,password,note,totp,createTime,modifyTime,vault
+login,Help desk,"https://help.example.test,https://help2.example.test",pat@example.test,pat,not-a-real-pass-18,Ticket system,otpauth://totp/HD?secret=JBSWY3DPEHPK3PXP,2024-01-01T00:00:00Z,2024-01-01T00:00:00Z,Work
+alias,Shopping alias,,alias@example.test,,,,,2024-01-01T00:00:00Z,2024-01-01T00:00:00Z,Personal

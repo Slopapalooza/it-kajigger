@@ -1,0 +1,4 @@
+Password Name,Password URL,Description,SecretData,Notes,CustomData,Tags,Classification,Favorite,login_totp,ChamberName
+Firewall,https://fw.example.test,,"SecretType:Web Account
+User Name:fwadmin
+Password:not-a-real-pass-23","Edge","Support PIN:9999",,E,0,JBSWY3DPEHPK3PXP,Network

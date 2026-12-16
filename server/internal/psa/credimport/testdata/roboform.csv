@@ -1,0 +1,2 @@
+Name,Url,MatchUrl,Login,Pwd,Note,Folder,RfFieldsV2
+Vendor portal,https://vendor.example.test,https://vendor.example.test/login,pat,not-a-real-pass-22,Support contracts,/Business/Vendors,"user$,,,txt,pat"

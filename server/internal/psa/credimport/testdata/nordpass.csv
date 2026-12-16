@@ -1,0 +1,4 @@
+name,url,additional_urls,username,password,note,cardholdername,cardnumber,cvc,pin,expirydate,zipcode,folder,full_name,phone_number,email,address1,address2,city,country,state,type,custom_fields
+Office,,,,,,,,,,,,,,,,,,,,,folder,
+Billing portal,https://billing.example.test,"[""https://billing2.example.test""]",pat,not-a-real-pass-17,Invoices,,,,,,,Office,,,,,,,,,password,"[{""label"":""Account ID"",""type"":""text"",""value"":""A-42""}]"
+Spare card,,,,,,Pat Example,4111111111111111,123,,01/30,,,,,,,,,,,credit_card,

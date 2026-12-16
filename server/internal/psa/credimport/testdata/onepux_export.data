@@ -1,0 +1,33 @@
+{
+  "accounts": [ { "attrs": { "accountName": "Example", "name": "Pat" }, "vaults": [
+    { "attrs": { "uuid": "v1", "name": "Shared IT", "type": "U" }, "items": [
+      { "uuid": "a", "favIndex": 0, "createdAt": 1700000000, "updatedAt": 1700000000, "state": "active", "categoryUuid": "001",
+        "details": {
+          "loginFields": [
+            { "value": "itadmin", "id": "", "name": "username", "fieldType": "T", "designation": "username" },
+            { "value": "not-a-real-pass-33", "id": "", "name": "password", "fieldType": "P", "designation": "password" },
+            { "value": "✓", "id": "", "name": "remember", "fieldType": "C", "designation": "" }
+          ],
+          "notesPlain": "Main tenant",
+          "sections": [ { "title": "", "name": "add more", "fields": [
+            { "title": "one-time password", "id": "TOTP_1", "value": { "totp": "otpauth://totp/M365?secret=JBSWY3DPEHPK3PXP" } },
+            { "title": "tenant id", "id": "t1", "value": { "string": "contoso-test" } },
+            { "title": "recovery code", "id": "r1", "value": { "concealed": "not-a-real-code" } }
+          ] } ],
+          "passwordHistory": []
+        },
+        "overview": { "subtitle": "itadmin", "urls": [ { "label": "", "url": "https://admin.example.test" }, { "label": "", "url": "https://portal2.example.test" } ], "title": "Admin center", "url": "https://admin.example.test", "tags": ["clients"] } },
+      { "uuid": "b", "favIndex": 0, "createdAt": 1700000000, "updatedAt": 1700000000, "state": "archived", "categoryUuid": "110",
+        "details": { "loginFields": [], "notesPlain": "",
+          "sections": [ { "title": "", "name": "", "fields": [
+            { "title": "URL", "id": "url", "value": { "string": "ssh://old.example.test" } },
+            { "title": "username", "id": "username", "value": { "string": "root" } },
+            { "title": "password", "id": "password", "value": { "concealed": "not-a-real-pass-34" } }
+          ] } ] },
+        "overview": { "title": "Old server", "url": "" } },
+      { "item": { "uuid": "c", "state": "active", "categoryUuid": "106",
+        "details": { "loginFields": [], "notesPlain": "", "sections": [ { "title": "", "fields": [ { "title": "number", "id": "number", "value": { "string": "X1234567" } } ] } ] },
+        "overview": { "title": "Passport" } } }
+    ] }
+  ] } ]
+}

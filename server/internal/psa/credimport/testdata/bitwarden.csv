@@ -1,0 +1,5 @@
+folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp
+Servers,1,login,File server,"Line one
+Line two","Rack: B2
+Asset: 1001",0,"https://fs.example.test,https://fs2.example.test",svc-backup,not-a-real-pass-2,otpauth://totp/FS?secret=JBSWY3DPEHPK3PXP&issuer=FS
+,,note,Door codes,Front door changes in May,,,,,,

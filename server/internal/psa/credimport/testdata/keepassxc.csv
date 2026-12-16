@@ -1,0 +1,4 @@
+"Group","Title","Username","Password","URL","Notes","TOTP","Icon","Last Modified","Created"
+"Root","Top entry","top","not-a-real-pass-9","","","","0","2025-01-01T00:00:00Z","2025-01-01T00:00:00Z"
+"Root/Clients/Acme","Acme RDP","acme\admin","not-a-real-pass-10","rdp://acme.example.test","Jump host","otpauth://totp/Acme?secret=JBSWY3DPEHPK3PXP","0","2025-01-01T00:00:00Z","2025-01-01T00:00:00Z"
+"Root/Recycle Bin","Deleted thing","x","not-a-real-pass-11","","","","0","2025-01-01T00:00:00Z","2025-01-01T00:00:00Z"

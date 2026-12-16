@@ -10,6 +10,8 @@ a fictional MSP, Brightline IT, and its clients Summit Ridge Accounting, Harborv
 - Pages read from fixtures. Some changes stay until the page is reloaded (ticket replies, status changes and time,
   acknowledging and resolving alerts, approving patches, approving Admin access requests, invoices made from unbilled
   work); other changes answer "Changes are not saved in the demo."
+- Importing credentials never reads the chosen file: any file previews as the same sample export, and the records the
+  visitor imports appear in the list (without secrets) until the page is reloaded.
 - Ghost Shell works on a pretend computer behind each online device: services, processes, printers, and event logs
   change as the visitor works, and the terminal is a simulated PowerShell and Command Prompt that knows the common
   commands (`help` lists them). The front desk PC SRA-WS-102 has a print job stuck at the reception copier to fix.

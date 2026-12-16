@@ -1,5 +1,5 @@
 // Credentials vault. Secrets are never in the list: they are fetched on demand, shown briefly, and forgotten.
-import { Check, Contact as ContactIcon, Eye, KeyRound, Monitor, Pencil, Plus, Star, Truck, Wand2 } from "lucide-react";
+import { Check, Contact as ContactIcon, Eye, FileUp, KeyRound, Monitor, Pencil, Plus, Star, Truck, Wand2 } from "lucide-react";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Link } from "react-router";
 import { DataTable, useList, type Column } from "@/components/table";
@@ -11,6 +11,7 @@ import { useCanEdit, useInvalidate, useScope } from "@/lib/scope";
 import {
   Ago, ArchivedBadge, ArchivedNote, ArchivedToggle, clientColumn, CopyButton, dash, ExternalUrl, hideBelow1400, type Row, RowMenu, Section,
   useArchiveActions, useNewParam, useParamState, useRecord, hideBelowXl, hideBelow1536, phoneHidden } from "./common";
+import { CredentialImport } from "./CredentialImport";
 import { ClientSelect, ContactSelect, DeviceSelect, VendorSelect } from "./pickers";
 import { AuditNote, emptySecret, OtpCode, PasswordGenerator, putSecret, RevealTimer, SecretField, SecretInput, useReveal, type SecretDraft } from "./SecretField";
 
@@ -263,6 +264,7 @@ export default function Credentials() {
   const [editing, setEditing] = useState<Row | null | undefined>(undefined); // undefined = closed, null = new
   const [openId, setOpenId] = useParamState("open");
   const [autoReveal, setAutoReveal] = useState(false);
+  const [importing, setImporting] = useState(false);
   const list = useList<Row>("/credentials", { ...scope.query, archived: archived ? "1" : undefined, important: importantOnly ? 1 : undefined }, { sort: "name" });
   const actions = useArchiveActions("/credentials", "credential");
   useNewParam(() => canWrite && setEditing(null));
@@ -312,10 +314,16 @@ export default function Credentials() {
   ];
 
   const newButton = canWrite && <Button variant="primary" icon={Plus} onClick={() => setEditing(null)}>New credential</Button>;
+  const headerActions = canWrite && (
+    <>
+      <Button icon={FileUp} onClick={() => setImporting(true)}>Import</Button>
+      {newButton}
+    </>
+  );
 
   return (
     <>
-      <PageHeader icon={KeyRound} title="Credentials" subtitle={<><ScopeNote /><span>{plural(list.total, archived ? "archived credential" : "credential")}</span></>} actions={newButton} />
+      <PageHeader icon={KeyRound} title="Credentials" subtitle={<><ScopeNote /><span>{plural(list.total, archived ? "archived credential" : "credential")}</span></>} actions={headerActions} />
       <DataTable
         columns={columns}
         list={list}
@@ -336,6 +344,7 @@ export default function Credentials() {
       <div className="mt-2 px-1"><AuditNote>Revealing a secret is recorded in the audit log.</AuditNote></div>
       <CredentialDrawer id={openId} autoReveal={autoReveal} onClose={() => { setOpenId(null); setAutoReveal(false); }} onEdit={(c) => { setAutoReveal(false); setEditing(c); }} />
       <CredentialForm open={editing !== undefined} record={editing ?? null} onClose={() => setEditing(undefined)} onSaved={refresh} />
+      <CredentialImport open={importing} onClose={() => setImporting(false)} onImported={refresh} />
     </>
   );
 }

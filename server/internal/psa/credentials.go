@@ -3,7 +3,6 @@ package psa
 import (
 	"context"
 	"net/http"
-	"net/url"
 	"regexp"
 	"strings"
 	"time"
@@ -13,6 +12,7 @@ import (
 
 	"kajigger/internal/auth"
 	"kajigger/internal/httpx"
+	"kajigger/internal/psa/credimport"
 )
 
 // Stored credentials. The four secret fields are sealed with the vault and never leave the server except
@@ -27,6 +27,8 @@ func (m *module) credentialRoutes(r chi.Router) {
 	r.Post("/{id}/restore", httpx.H(m.restoreCredential))
 	r.Post("/{id}/reveal", httpx.H(m.revealCredential))
 	r.Get("/{id}/otp", httpx.H(m.credentialOTP))
+	r.Post("/import/preview", httpx.H(m.previewCredentialImport))
+	r.Post("/import", httpx.H(m.importCredentials))
 }
 
 // The sealed columns are deliberately not selected at all; only whether each one is set.
@@ -122,25 +124,7 @@ func readSecrets(in *fields) map[string]string {
 }
 
 // normalizeOTPSecret accepts a base32 secret (spaces and dashes allowed) or an otpauth:// URI.
-func normalizeOTPSecret(s string) (string, bool) {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return "", true
-	}
-	if strings.HasPrefix(strings.ToLower(s), "otpauth://") {
-		u, err := url.Parse(s)
-		if err != nil {
-			return "", false
-		}
-		s = u.Query().Get("secret")
-	}
-	s = strings.TrimRight(strings.ToUpper(strings.NewReplacer(" ", "", "-", "").Replace(s)), "=")
-	if s == "" {
-		return "", false
-	}
-	_, err := totp.GenerateCode(s, time.Now())
-	return s, err == nil
-}
+func normalizeOTPSecret(s string) (string, bool) { return credimport.NormalizeOTP(s) }
 
 // readNetboxLink reads the optional NetBox object reference, which is a pair.
 func readNetboxLink(in *fields) (objType *string, objID *int64) {

@@ -54,6 +54,12 @@ export const WHATS_NEW: WhatsNewRelease[] = [
         link: "Open Remote sessions",
       },
       {
+        title: "Import credentials from a password manager",
+        body: "Bring a client's passwords over from a Bitwarden, 1Password, LastPass, KeePass, Dashlane, Keeper, NordPass, Proton Pass, RoboForm, Zoho Vault, or Enpass export, or from Chrome, Edge, Firefox, or Safari. The preview flags likely duplicates and lets you leave records out before anything is saved.",
+        to: "/credentials",
+        link: "Open Credentials",
+      },
+      {
         title: "Agents can update themselves",
         body: "Under Agent updates, Update agents automatically starts each new agent's rollout as soon as a server update brings it: a pilot on 10% of devices for a day, or every device at once. It's off until you turn it on; meanwhile a banner says when devices run an older agent and no rollout has started.",
         to: "/admin/agent-updates",

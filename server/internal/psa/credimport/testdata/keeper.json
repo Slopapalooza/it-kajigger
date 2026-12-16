@@ -1,0 +1,12 @@
+{
+  "shared_folders": [],
+  "records": [
+    {
+      "uid": "r1", "title": "Core DB", "$type": "databaseCredentials", "login": "dbadmin", "password": "not-a-real-pass-16", "login_url": "",
+      "notes": "Primary",
+      "custom_fields": { "$host": { "hostName": "db.example.test", "port": "5432" }, "$oneTimeCode": "otpauth://totp/DB?secret=JBSWY3DPEHPK3PXP", "$text:Database": "billing", "$pinCode": "0000" },
+      "folders": [ { "shared_folder": "Clients", "folder": "Acme" } ]
+    },
+    { "uid": "r2", "title": "Corporate card", "$type": "bankCard", "custom_fields": { "$paymentCard": { "cardNumber": "4111111111111111", "cardExpirationDate": "01/2030" } } }
+  ]
+}

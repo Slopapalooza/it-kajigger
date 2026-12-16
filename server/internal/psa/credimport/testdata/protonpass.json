@@ -1,0 +1,20 @@
+{
+  "version": "1.21.0", "userId": "u", "encrypted": false,
+  "vaults": {
+    "s2": { "name": "Work", "description": "", "items": [
+      { "itemId": "a", "shareId": "s2", "state": 1, "aliasEmail": null,
+        "data": { "metadata": { "name": "NAS", "note": "Backup target", "itemUuid": "x" },
+          "extraFields": [ { "fieldName": "Recovery", "type": "hidden", "data": { "content": "not-a-real-code" } } ],
+          "type": "login",
+          "content": { "itemEmail": "it@example.test", "itemUsername": "nasadmin", "password": "not-a-real-pass-19", "urls": ["https://nas.example.test"], "totpUri": "", "passkeys": [] } } },
+      { "itemId": "b", "shareId": "s2", "state": 2, "aliasEmail": null,
+        "data": { "metadata": { "name": "Old router", "note": "", "itemUuid": "y" }, "extraFields": [], "type": "login",
+          "content": { "itemEmail": "", "itemUsername": "admin", "password": "not-a-real-pass-20", "urls": [], "totpUri": "", "passkeys": [] } } }
+    ] },
+    "s1": { "name": "Personal", "description": "", "items": [
+      { "itemId": "c", "shareId": "s1", "state": 1, "aliasEmail": null,
+        "data": { "metadata": { "name": "Home Wi-Fi", "note": "", "itemUuid": "z" }, "extraFields": [], "type": "wifi",
+          "content": { "ssid": "HomeNet", "password": "not-a-real-pass-21", "security": 2 } } }
+    ] }
+  }
+}

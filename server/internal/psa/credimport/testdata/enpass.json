@@ -1,0 +1,16 @@
+{
+  "folders": [ { "uuid": "fd1", "title": "Infrastructure", "icon": "", "parent_uuid": "" } ],
+  "items": [
+    { "title": "Hypervisor", "category": "login", "note": "Cluster A", "folders": ["fd1"], "archived": 0, "trashed": 0,
+      "fields": [
+        { "label": "Username", "type": "username", "value": "root", "deleted": 0, "sensitive": 0 },
+        { "label": "E-mail", "type": "email", "value": "it@example.test", "deleted": 0, "sensitive": 0 },
+        { "label": "Password", "type": "password", "value": "not-a-real-pass-24", "deleted": 0, "sensitive": 1 },
+        { "label": "Website", "type": "url", "value": "https://hv.example.test", "deleted": 0, "sensitive": 0 },
+        { "label": "TOTP", "type": "totp", "value": "JBSWY3DPEHPK3PXP", "deleted": 0, "sensitive": 1 },
+        { "label": "Old field", "type": "text", "value": "gone", "deleted": 1, "sensitive": 0 }
+      ] },
+    { "title": "Trashed", "category": "login", "note": "", "folders": [], "archived": 0, "trashed": 1,
+      "fields": [ { "label": "Password", "type": "password", "value": "not-a-real-pass-25", "deleted": 0, "sensitive": 1 } ] }
+  ]
+}

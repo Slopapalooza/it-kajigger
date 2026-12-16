@@ -1005,6 +1005,74 @@ export const credentials: Row[] = credSeeds.map(([clientId, name, description, u
   has_username: !!o.user, has_password: true, has_otp_secret: !!o.otp, has_notes: !!o.notes,
   archived_at: null, created_at: iso(-(330 - i * 7) * 86400), updated_at: iso(-((o.changed ?? 30) - 1) * 86400),
 }));
+// The credential import. The demo never reads the uploaded file: any file previews as this sample export, and the
+// import adds the chosen sample records (with their has_* flags, no secrets) until the page is reloaded.
+type ImportSeed = [name: string, kind: string, username: string, uri: string, folder: string,
+  o: { otp?: boolean; notes?: boolean; fields?: number; noPassword?: boolean; reason?: string; warning?: string }];
+const importSeeds: ImportSeed[] = [
+  ["Domain administrator", "login", "administrator", "", "Servers", { notes: true }],
+  ["Backup appliance", "login", "backupadmin", "https://10.0.0.20", "Servers", { otp: true }],
+  ["Accounting software", "login", "owner@clientmail.example", "https://books.cloud-ledger.example", "Finance", {}],
+  ["Domain registrar", "login", "it@clientmail.example", "https://registrar.example", "Web", { otp: true, notes: true, fields: 1 }],
+  ["Website hosting panel", "login", "webadmin", "https://panel.hosting.example", "Web", { notes: true, fields: 2 }],
+  ["Payroll portal", "login", "owner@clientmail.example", "https://payroll.example", "Finance", { warning: "The passkey is not imported; only the password is." }],
+  ["Shared front desk mailbox", "login", "frontdesk@clientmail.example", "https://mail.cloud-mail.example", "Email", {}],
+  ["Guest Wi-Fi", "note", "", "", "Office", { notes: true, noPassword: true }],
+  ["Alarm panel codes", "note", "", "", "Office", { notes: true, noPassword: true }],
+  ["Company card", "payment", "", "", "Finance", { notes: true, fields: 4, noPassword: true }],
+  ["Old VPN", "login", "vpnuser", "https://vpn.old-provider.example", "Archive", { reason: "In the trash" }],
+];
+
+function importRows(clientId: number) {
+  return importSeeds.map(([name, kind, username, uri, folder, o], index) => {
+    const dup = credentials.find((c) => c.client_id === clientId && !c.archived_at && c.name.toLowerCase() === name.toLowerCase());
+    const reason = o.reason ?? (kind === "payment" ? "Payment details" : null);
+    return {
+      index, kind, name, username, uri, folder, has_password: !o.noPassword, has_otp_secret: !!o.otp, has_notes: !!o.notes || !!o.fields,
+      fields: o.fields ?? 0, suggested: !reason, reason, warnings: o.warning ? [o.warning] : [], duplicate: dup ? { id: dup.id, name: dup.name } : null,
+    };
+  });
+}
+
+function importClient(c: Ctx): number {
+  const id = Number(c.body instanceof FormData ? c.body.get("client_id") : NaN);
+  if (!clients.some((x) => x.id === id)) throw new DemoError(400, "client_id is required");
+  return id;
+}
+
+function importPreview(c: Ctx) {
+  const rows = importRows(importClient(c));
+  return {
+    format: "bitwarden_json", format_label: "Sample export", items: rows, total: rows.length, duplicates: rows.filter((r) => r.duplicate).length,
+    ignored: 0, warnings: ["The demo shows this sample instead of reading your file. Nothing you choose is uploaded."], fingerprint: "demo",
+  };
+}
+
+function importCredentials(c: Ctx) {
+  const clientId = importClient(c);
+  const form = c.body as FormData;
+  const chosen: number[] = JSON.parse(String(form.get("rows") ?? "[]"));
+  const skipDuplicates = form.get("duplicates") !== "import";
+  const rows = importRows(clientId);
+  let imported = 0, skipped = 0;
+  for (const i of chosen) {
+    const r = rows[i];
+    if (!r) continue;
+    if (r.duplicate && skipDuplicates) {
+      skipped++;
+      continue;
+    }
+    credentials.push({
+      id: newId(), client_id: clientId, name: r.name, description: r.folder || null, uri: r.uri || null, contact_id: null, vendor_id: null, device_id: null,
+      netbox_object_type: null, netbox_object_id: null, important: false, password_changed_at: r.has_password ? nowIso() : null,
+      has_username: !!r.username, has_password: r.has_password, has_otp_secret: r.has_otp_secret, has_notes: r.has_notes,
+      archived_at: null, created_at: nowIso(), updated_at: nowIso(),
+    });
+    imported++;
+  }
+  return { imported, skipped_duplicates: skipped, not_selected: rows.length - chosen.length };
+}
+
 const credentialView = (c: Row) => ({ ...c, client_name: clientName(c.client_id), contact_name: contactName(c.contact_id), vendor_name: vendorName(c.vendor_id), device_name: deviceName(c.device_id) });
 
 /** Secrets sent to the demo are dropped; only the `has_*` flags remember that something was entered. */
@@ -1422,6 +1490,8 @@ export function register() {
   });
 
   // Credentials: the demo has no secrets to show.
+  on("POST", "/credentials/import/preview", (c) => importPreview(c));
+  on("POST", "/credentials/import", (c) => importCredentials(c));
   resource("/credentials", credentials, {
     what: "credential", archivable: true, defaultSort: "name", search: ["name", "description", "uri"], filters: ["device_id", "contact_id", "vendor_id"],
     requiredFields: ["client_id", "name"], view: credentialView, accept: acceptCredential,

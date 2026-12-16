@@ -383,6 +383,56 @@ get, create, or update. Archivable.
 `important` (`1` / `0`), `q` (name, description, uri), `archived`. Sort: `name`, `created_at`, `updated_at`,
 `password_changed_at`, `client_name`, `important`, `id`.
 
+### Import
+
+Imports a password manager's or web browser's export into one client's credentials, in two requests with the same
+file: a preview, then the import of the rows the technician kept. Both are `multipart/form-data` and need
+`credentials.edit` and access to the client.
+
+| Method | Path | Notes |
+| --- | --- | --- |
+| POST | `/credentials/import/preview` | Parts: `file`, `client_id`, optional `format`. Answers the preview below |
+| POST | `/credentials/import` | Parts: `file`, `client_id`, `format` (the preview's), `fingerprint` (the preview's), `rows`, optional `duplicates` |
+
+- `file`: one export, 20 MiB at most, at most 5,000 records. It is parsed in memory and never written to disk, stored,
+  or logged.
+- `format`: omit (or `auto`) to detect it from the content. One of `bitwarden_json`, `bitwarden_csv`, `1password_1pux`,
+  `1password_csv`, `lastpass_csv`, `keepass_xml` (KeePass 2.x and 1.x XML, KeePassXC XML), `keepassxc_csv`,
+  `keepass_csv`, `dashlane_csv` (a CSV or Dashlane's ZIP of CSVs), `keeper_csv`, `keeper_json`, `nordpass_csv`,
+  `protonpass_json` (the JSON or Proton Pass's ZIP), `protonpass_csv`, `roboform_csv`, `zohovault_csv`, `enpass_json`,
+  `chrome_csv` (Chrome, Edge, and other Chromium browsers), `firefox_csv`, `safari_csv` (Safari and Apple Passwords),
+  `generic_csv` (columns matched by common names). Keeper's CSV has no header row, so it is never detected: send
+  `keeper_csv`. A ZIP is always recognized by its contents.
+- Encrypted exports (Bitwarden encrypted JSON, Proton Pass PGP, a KeePass `.kdbx`) are refused with a 400 that says
+  what to export instead.
+- `rows`: a JSON array of preview `index` values to import (`[0, 2, 5]`).
+- `duplicates`: `skip` (default) leaves out selected rows that are likely duplicates; `import` imports them as new
+  credentials.
+
+**Preview answer:** `{ format, format_label, items, total, duplicates, ignored, warnings, fingerprint }`. `ignored`
+counts empty records and folder records left out; `warnings` are about the file as a whole. Each item:
+
+| Field | Notes |
+| --- | --- |
+| `index` | The row number to send in `rows` |
+| `kind` | `login`, `note`, `payment` (cards, bank accounts), `identity` (identities, personal documents), or `other` (SSH keys, Wi-Fi, servers, ...) |
+| `name`, `username`, `uri`, `folder` | As they will be stored. A record without a name is named after its URL's host, then its username |
+| `has_password`, `has_otp_secret`, `has_notes` | Whether the record has one. The values themselves are never in the answer |
+| `fields` | Custom fields that go into the notes |
+| `suggested`, `reason` | `false` with a reason for payment details, personal information, and records in a trash, recycle bin, or archive |
+| `warnings` | What could not be imported as it was (a passkey, an attachment, a one-time code IT-Kajigger cannot generate) |
+| `duplicate` | `{ id, name }` of an active credential of the client with the same username (compared without case, both may be empty) and the same name or the same URL host; else null. Usernames are sealed, so they are compared only for technicians with `credentials.reveal`; for others the same name or host is enough |
+
+**Import answer:** `{ imported, skipped_duplicates, not_selected }`. 409 when `fingerprint` does not match the file
+(a different or changed file): preview again. The rows are written in one transaction, and one audit entry (action
+`import`, entity type `credential`) records the format and the counts, never names or secrets.
+
+**How records map:** the first URL is `uri`; other URLs and every custom field are listed in the encrypted `notes`
+after the record's own notes ("Other URLs:", "Fields:"). The folder, group, vault, or collection path becomes the
+`description`, with `/` between levels. A TOTP secret becomes `otp_secret` when it is 6 digits, 30 seconds, and SHA-1;
+any other one-time code (8 digits, HOTP, Steam) is kept in the notes with a warning. `password_changed_at` is the
+export's password date where it has one (Bitwarden JSON, Firefox) and the import time otherwise.
+
 ---
 
 ## Domains `/domains`

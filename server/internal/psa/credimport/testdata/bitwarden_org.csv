@@ -1,0 +1,2 @@
+collections,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp
+"Client A,Shared",login,Router,,,0,http://192.168.1.1,admin,not-a-real-pass-3,

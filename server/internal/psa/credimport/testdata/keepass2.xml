@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="utf-8" standalone="yes"?>
+<KeePassFile>
+  <Meta>
+    <DatabaseName>Test</DatabaseName>
+    <RecycleBinEnabled>True</RecycleBinEnabled>
+    <RecycleBinUUID>QklO</RecycleBinUUID>
+  </Meta>
+  <Root>
+    <Group>
+      <UUID>Uk9PVA==</UUID>
+      <Name>Database</Name>
+      <Entry>
+        <UUID>RTE=</UUID>
+        <String><Key>Title</Key><Value>Root entry</Value></String>
+        <String><Key>UserName</Key><Value>rootuser</Value></String>
+        <String><Key>Password</Key><Value ProtectInMemory="True">not-a-real-pass-29</Value></String>
+        <String><Key>URL</Key><Value>https://root.example.test</Value></String>
+        <String><Key>Notes</Key><Value>Line A
+Line B</Value></String>
+        <String><Key>TimeOtp-Secret-Base32</Key><Value ProtectInMemory="True">JBSWY3DPEHPK3PXP</Value></String>
+        <String><Key>Department</Key><Value>IT</Value></String>
+        <Binary><Key>readme.txt</Key><Value Ref="0" /></Binary>
+        <History>
+          <Entry>
+            <String><Key>Title</Key><Value>Old version</Value></String>
+          </Entry>
+        </History>
+      </Entry>
+      <Group>
+        <UUID>R1JQ</UUID>
+        <Name>Clients</Name>
+        <Group>
+          <UUID>QUNNRQ==</UUID>
+          <Name>Acme</Name>
+          <Entry>
+            <String><Key>Title</Key><Value>Acme firewall</Value></String>
+            <String><Key>UserName</Key><Value>admin</Value></String>
+            <String><Key>Password</Key><Value>not-a-real-pass-30</Value></String>
+            <String><Key>otp</Key><Value>otpauth://totp/Acme?secret=JBSWY3DPEHPK3PXP&amp;period=30&amp;digits=6</Value></String>
+            <String><Key>KP2A_URL_1</Key><Value>https://alt.example.test</Value></String>
+          </Entry>
+        </Group>
+      </Group>
+      <Group>
+        <UUID>QklO</UUID>
+        <Name>Recycle Bin</Name>
+        <Entry>
+          <String><Key>Title</Key><Value>Binned</Value></String>
+          <String><Key>Password</Key><Value>not-a-real-pass-31</Value></String>
+        </Entry>
+      </Group>
+    </Group>
+  </Root>
+</KeePassFile>

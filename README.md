@@ -226,9 +226,10 @@ Online, Xero, or QuickBooks Desktop, mapped to the accounts and items that alrea
 **Client portal.** Contacts sign in with a one-time email link or a password, open and follow tickets, view and pay
 invoices, answer quotes, and read the knowledge base articles shared with them.
 
-**Documentation.** A knowledge base with version history, an encrypted credential vault (each reveal is audited, and
-stored authenticator seeds show live codes), domains and TLS certificates with expiry tracking, software licenses,
-files, and vendors, per client.
+**Documentation.** A knowledge base with version history, an encrypted credential vault (each reveal is audited,
+stored authenticator seeds show live codes, and a client's passwords import from the exports of the common password
+managers and browsers), domains and TLS certificates with expiry tracking, software licenses, files, and vendors, per
+client.
 
 **Reports.** Time and utilization, tickets and SLAs, revenue, receivables aging, recurring revenue, device health, and
 a per-client summary.

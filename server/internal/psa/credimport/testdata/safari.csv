@@ -1,0 +1,2 @@
+Title,URL,Username,Password,Notes,OTPAuth
+example.test (pat),https://example.test/,pat,not-a-real-pass-8,,otpauth://totp/x?secret=JBSWY3DPEHPK3PXP&digits=8

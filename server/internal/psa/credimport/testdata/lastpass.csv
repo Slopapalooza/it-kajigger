@@ -1,0 +1,14 @@
+url,username,password,totp,extra,name,grouping,fav
+https://mail.example.test/,pat@example.test,not-a-real-pass-4,,Shared mailbox,Webmail,Email\Shared,0
+http://sn,,,,"NoteType:Server
+Language:en-US
+Hostname:db01.example.test
+Username:sa
+Password:not-a-real-pass-5
+Notes:Rotate quarterly
+second line",DB server,Servers,0
+http://sn,,,,Just a plain note,Plain note,(none),0
+http://sn,,,,"NoteType:Credit Card
+Name on Card:Pat Example
+Number:4111111111111111
+Notes:",Travel card,,0

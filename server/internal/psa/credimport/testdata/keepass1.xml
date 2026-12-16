@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<pwlist>
+<pwentry>
+	<group tree="Internet">Mail</group>
+	<title>Old mail</title>
+	<username>pat</username>
+	<url>https://oldmail.example.test</url>
+	<password>not-a-real-pass-32</password>
+	<notes>Legacy</notes>
+	<uuid>abc</uuid>
+</pwentry>
+</pwlist>

@@ -40,6 +40,8 @@ export function installDemo() {
       }
     } else if (init?.body instanceof Blob) {
       body = init.body; // a Ghost Shell upload's file
+    } else if (init?.body instanceof FormData) {
+      body = init.body; // an upload form (the credential import reads only its text fields)
     }
     const answer = async () => {
       // A short wait, so loading states look the way they do against a real server.
