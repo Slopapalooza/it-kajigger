@@ -4,7 +4,7 @@ import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { CheckCircle2, ChevronDown, ChevronRight, CircleHelp, ScrollText, ShieldAlert, ShieldCheck } from "lucide-react";
 import { Fragment, useEffect, useState } from "react";
 import { Link } from "react-router";
-import { Button, Card, EmptyState, ErrorNote, HelpTip, Input, Loading, PageHeader, Select, useDebounced, useFeedback } from "@/components/ui";
+import { Button, Card, EmptyState, ErrorNote, Input, Loading, PageHeader, Select, useDebounced, useFeedback } from "@/components/ui";
 import { errorMessage } from "@/lib/api";
 import { ScopeNote } from "@/layout/AppShell";
 
@@ -168,7 +168,7 @@ export default function Audit() {
                           <td />
                           <td colSpan={4} className="px-3 py-2">
                             <p className="mb-1 flex flex-wrap items-center gap-x-3 text-[12.5px] text-ink-600">
-                              <span className="inline-flex items-center gap-1">Event {e.seq} in this device's chain<HelpTip>The event's number in its device's chain.</HelpTip></span>
+                              <span>Event {e.seq} in this device's chain</span>
                               <ChainStatus ok={e.chain_ok} />
                             </p>
                             {/* The raw record below keeps the field's name; this line says what it is (contract item 92). */}

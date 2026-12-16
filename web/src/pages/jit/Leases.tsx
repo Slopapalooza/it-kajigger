@@ -7,7 +7,7 @@ import { AlertTriangle, Ban, Clock, KeyRound, TimerReset } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Link } from "react-router";
 import { DataTable, useList, type Column } from "@/components/table";
-import { Button, Checkbox, DL, Drawer, EmptyState, ErrorNote, Field, HelpTip, Loading, Modal, PageHeader, Select, Textarea, useFeedback } from "@/components/ui";
+import { Button, Checkbox, DL, Drawer, EmptyState, ErrorNote, Field, Loading, Modal, PageHeader, Select, Textarea, useFeedback } from "@/components/ui";
 import { ScopeNote } from "@/layout/AppShell";
 import { ApiError, errorMessage } from "@/lib/api";
 import { fmtDateTime } from "@/lib/format";
@@ -32,9 +32,6 @@ const TABS = [
   { id: "all", label: "All", states: "" },
 ];
 
-/** What "End not confirmed" means and what to do (the tile's tip and the tab's banner). */
-export const END_NOT_CONFIRMED_HELP =
-  "The admin session ended, but the device could not confirm that admin rights are gone: that the temporary account has no program running, is not signed in, is disabled, and is out of Administrators. Treat the account as possibly usable. Choose End again; if it stays unconfirmed, check the device.";
 /** What to do about an end that is not confirmed, under the device's own lines (which already say what happened). */
 export const END_NOT_CONFIRMED_TODO =
   "What to do: choose End again. If it stays unconfirmed, check the device: the temporary account should be disabled, signed out, and out of Administrators.";
@@ -325,37 +322,6 @@ function LeaseDrawer({ id, onClose }: { id: string | null; onClose: () => void }
   );
 }
 
-/** The page at a glance: what is running, and what needs a technician. Zero needs no tile, except "running now". */
-function AtAGlance({ running, incidents, cleanup, onTab }: { running: number | null; incidents: number; cleanup: number; onTab: (t: string) => void }) {
-  const tile = "flex min-w-0 items-center gap-3 rounded-xl border bg-white px-4 py-3 text-left shadow-card hover:bg-ink-50/60";
-  return (
-    <div className="mb-4 grid gap-3 sm:grid-cols-3">
-      <button className={`${tile} border-ink-200`} onClick={() => onTab("active")}>
-        <span className="text-2xl font-semibold text-ink-900 tabular-nums">{running ?? "–"}</span>
-        <span className="text-[13px] text-ink-600">running now</span>
-      </button>
-      {incidents > 0 && (
-        <div className={`${tile} border-red-200 bg-red-50/60`}>
-          <button className="flex min-w-0 flex-1 items-center gap-3 text-left" onClick={() => onTab("incidents")}>
-            <span className="text-2xl font-semibold text-red-700 tabular-nums">{incidents}</span>
-            <span className="text-[13px] font-medium text-red-800">end not confirmed</span>
-          </button>
-          <HelpTip>{END_NOT_CONFIRMED_HELP}</HelpTip>
-        </div>
-      )}
-      {cleanup > 0 && (
-        <div className={`${tile} border-amber-200 bg-amber-50/60`}>
-          <button className="flex min-w-0 flex-1 items-center gap-3 text-left" onClick={() => onTab("disposal")}>
-            <span className="text-2xl font-semibold text-amber-800 tabular-nums">{cleanup}</span>
-            <span className="text-[13px] font-medium text-amber-900">cleanup unfinished</span>
-          </button>
-          <HelpTip>{CLEANUP_HELP}</HelpTip>
-        </div>
-      )}
-    </div>
-  );
-}
-
 export default function Leases() {
   const scope = useScope();
   const [tabParam, setTab] = useParam("tab", "active");
@@ -371,11 +337,12 @@ export default function Leases() {
 
   const columns: Column<Lease>[] = [
     {
-      key: "display_name", header: <span className="inline-flex items-center gap-1">Admin session<HelpTip>Administrator rights in use on a device, with an end time: one program, a catalog task, Technician Mode, or a technician sign-in.</HelpTip></span>,
+      key: "display_name", header: "Admin session",
+      help: "Administrator rights in use on a device, with an end time: one program, a catalog task, Technician Mode, or a technician sign-in.",
       cell: (l) => (
         <div className="max-w-sm min-w-44">
           <div className="font-medium text-ink-900"><PlainText value={l.display_name} empty={kindLabel(l.kind)} /></div>
-          <div className="text-[12px] text-ink-500">{kindLabel(l.kind)}{l.account?.name ? ` · ${l.account.name}` : ""}</div>
+          <div className="text-[12px] text-ink-500">{[l.display_name && l.display_name !== kindLabel(l.kind) ? kindLabel(l.kind) : null, l.account?.name].filter(Boolean).join(" · ")}</div>
         </div>
       ),
     },
@@ -385,7 +352,7 @@ export default function Leases() {
       key: "who", header: "Who",
       cell: (l) => <div className="text-[13px]"><PlainText value={l.requester_name} empty="" />{l.technician_name && <div className="text-[12px] text-ink-500">Technician {l.technician_name}</div>}</div>,
     },
-    { key: "state", header: <span className="inline-flex items-center gap-1">State<HelpTip>An admin session counts as ended only when the device confirms that the temporary account and its programs are gone. Running out of time is not proof.</HelpTip></span>, cell: (l) => <StateCell l={l} /> },
+    { key: "state", header: "State", help: "An admin session counts as ended only when the device confirms that the temporary account and its programs are gone. Running out of time is not proof.", cell: (l) => <StateCell l={l} /> },
     {
       key: "deadline", header: tab.id === "active" ? "Time left" : tab.id === "closed" ? "Ended" : "Time", sort: true,
       cell: (l) => (live(l) ? <Countdown to={l.deadline} /> : l.closed_at ? <span>Ended <When ts={l.closed_at} /></span> : <span>Started <When ts={l.started_at} /></span>),
@@ -395,9 +362,8 @@ export default function Leases() {
 
   return (
     <>
-      <PageHeader icon={KeyRound} title="Admin sessions" subtitle={<ScopeNote />} actions={<EmergencyButton />} />
+      <PageHeader icon={KeyRound} title="Admin access sessions" subtitle={<ScopeNote />} actions={<EmergencyButton />} />
       <JitNav />
-      <AtAGlance running={summary.data?.active_leases ?? null} incidents={incidents} cleanup={disposalOpen} onTab={setTab} />
       {incidents > 0 && (
         <Banner tone="red" icon={AlertTriangle} action={tab.id !== "incidents" ? <Button size="sm" onClick={() => setTab("incidents")}>Show them</Button> : undefined}>
           <strong className="font-semibold">{incidents} admin session{incidents === 1 ? "" : "s"} ended, but the device did not confirm that admin rights are gone.</strong>{" "}

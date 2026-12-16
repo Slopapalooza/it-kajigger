@@ -48,22 +48,8 @@ export default function CapabilitiesPage() {
   const inactive = q.data?.inactive_rules ?? [];
   return (
     <>
-      <PageHeader icon={Gauge} title="Device support" subtitle={<><ScopeNote /><span>What each device supports, method by method. The server sends no work to a device for a method it does not support.</span></>} />
+      <PageHeader icon={Gauge} title="Admin access device support" subtitle={<><ScopeNote /><span>The server sends no work to a device for a method it does not support.</span></>} />
       <JitNav />
-      <div className="mb-3 flex flex-wrap items-center gap-2">
-        <Select aria-label="Method" className="w-64" value={route || "all"} onChange={(e) => setRoute(e.target.value)}>
-          <option value="all">Every method</option>
-          {ROUTES.map((r) => <option key={r} value={r}>{routeLabel(r)}</option>)}
-        </Select>
-        <Select aria-label="State" className="w-48" value={state} onChange={(e) => setState(e.target.value)}>
-          <option value="">Any state</option>
-          {Object.entries(ROUTE_STATES).map(([k, v]) => <option key={k} value={k}>{v.label}</option>)}
-        </Select>
-        <Select aria-label="Reason" className="w-80" value={reason} onChange={(e) => setReason(e.target.value)}>
-          <option value="">Any reason</option>
-          {Object.entries(ROUTE_REASONS).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
-        </Select>
-      </div>
       {/* Automatic rules never apply to the native route (rerun ruling of 2026-12-08), whatever a device reports. */}
       {(route === "native_uac" || !route) && (
         <p className="mb-3 flex items-start gap-1.5 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[13px] text-amber-950">
@@ -90,16 +76,30 @@ export default function CapabilitiesPage() {
             </Card>
           )}
           <Card pad={false}>
+            <div className="flex flex-wrap items-center gap-2 border-b border-ink-100 px-3 py-2.5">
+              <Select aria-label="Method" className="w-64 max-w-full" value={route || "all"} onChange={(e) => setRoute(e.target.value)}>
+                <option value="all">Every method</option>
+                {ROUTES.map((r) => <option key={r} value={r}>{routeLabel(r)}</option>)}
+              </Select>
+              <Select aria-label="State" className="w-48" value={state} onChange={(e) => setState(e.target.value)}>
+                <option value="">Any state</option>
+                {Object.entries(ROUTE_STATES).map(([k, v]) => <option key={k} value={k}>{v.label}</option>)}
+              </Select>
+              <Select aria-label="Reason" className="w-80 max-w-full" value={reason} onChange={(e) => setReason(e.target.value)}>
+                <option value="">Any reason</option>
+                {Object.entries(ROUTE_REASONS).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
+              </Select>
+            </div>
             {items.length === 0 ? (
               <p className="px-4 py-6 text-center text-[13px] text-ink-500">No device matches.</p>
             ) : (
               <div className="overflow-x-auto">
                 <table className="w-full text-[13px]">
-                  <thead className="border-b border-ink-200 bg-ink-50/70 text-left text-[12px] text-ink-500">
+                  <thead className="border-b border-ink-100 bg-ink-50/60 text-left text-[11px] font-semibold tracking-wider text-ink-500 uppercase">
                     <tr>
-                      <th className="px-4 py-2 font-medium">Device</th>
-                      {shownRoutes.map((r) => <th key={r} className="px-3 py-2 font-medium">{routeLabel(r)}</th>)}
-                      <th className="px-3 py-2 font-medium">Reported</th>
+                      <th className="px-4 py-2">Device</th>
+                      {shownRoutes.map((r) => <th key={r} className="px-3 py-2">{routeLabel(r)}</th>)}
+                      <th className="px-3 py-2">Reported</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-ink-100">

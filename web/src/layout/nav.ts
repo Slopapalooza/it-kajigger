@@ -129,7 +129,7 @@ export const NAV: NavSection[] = [
       { label: "Rules", path: "/jit/rules", icon: ListChecks, keywords: "jit policy automatic approval simulation publish review" },
       { label: "Catalog", path: "/jit/catalog", icon: Package, keywords: "jit tasks approved applications installers software dns diagnostics technician mode palette" },
       { label: "Blocklist", path: "/jit/blocklist", icon: Ban, keywords: "jit deny elevation block execution lolbins profiles exceptions waivers waive guardrail" },
-      { label: "Device support", path: "/jit/capabilities", icon: Monitor, keywords: "jit capabilities windows build agent version methods supported devices credential provider" },
+      { label: "Device support", path: "/jit/capabilities", icon: Gauge, keywords: "jit capabilities windows build agent version methods supported devices credential provider not uac prompt technician sign-in needs an update" },
       { label: "Audit", path: "/jit/audit", icon: ScrollText, keywords: "jit events hash chain" },
       { label: "Settings", path: "/jit/settings", icon: SlidersHorizontal, keywords: "jit defaults guardrails safety limits branding time limits admin session length technician mode qr sign-in hotkey texts messages users see uac prompts windows elevation offline rules windows build virustotal" },
       { label: "Admin access signing keys", path: "/jit/settings?tab=keys", icon: KeySquare, admin: true, searchOnly: true, keywords: "jit signing keys policy grant approval key rotate replace retire key rotation" },

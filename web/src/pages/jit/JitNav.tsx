@@ -26,7 +26,7 @@ export function JitNav() {
   const scope = useScope();
   const { data } = useSummary();
   return (
-    <nav aria-label="Admin access" className="mb-4 flex flex-wrap gap-1">
+    <nav aria-label="Admin access" className="mb-4 flex flex-wrap gap-1 max-md:flex-nowrap max-md:overflow-x-auto max-md:py-px">
       {LINKS.map((l) => {
         const n = l.badge ? data?.[l.badge] ?? 0 : 0;
         return (

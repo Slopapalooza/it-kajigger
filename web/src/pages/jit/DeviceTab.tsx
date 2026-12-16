@@ -245,7 +245,7 @@ export default function AdminAccessTab() {
               <>
                 {running.length > 0 && <span>{running.length} running</span>}
                 {unconfirmed.length > 0 && <span className={cx("font-medium text-red-700", running.length > 0 && "ml-2")}><AlertTriangle className="mr-1 inline size-3.5" aria-hidden />{unconfirmed.length} end not confirmed</span>}
-                <span className="text-ink-500"> (listed below)</span>
+                
               </>
             )}
           </Row>
@@ -318,7 +318,7 @@ export default function AdminAccessTab() {
         title="Technician Mode"
         help="The person at the device presses the Technician Mode hotkey to ask; you start a time-limited session here for that Windows session and launch catalog items in it. Launches chosen on the device wait for your confirmation unless you allow the shared-desktop option."
         actions={canTech && d.settings.techmode && !removed && (
-          <Button size="sm" variant="primary" icon={Wrench} disabled={!!techmodeBlocked} onClick={() => setDialog("techmode")}>Start Technician Mode</Button>
+          <Button size="sm" variant={techmodeRequests.length ? "primary" : "secondary"} icon={Wrench} disabled={!!techmodeBlocked} onClick={() => setDialog("techmode")}>Start Technician Mode</Button>
         )}
       >
         {!d.settings.techmode && <p className="mb-2 text-[13px] text-ink-600">Technician Mode is turned off in this client's admin access settings.</p>}
@@ -680,11 +680,11 @@ function TechmodeDialog({ d, catalog, onClose }: { d: DeviceJit; catalog: Catalo
           </Select>
         </Field>
         <fieldset className="min-w-0">
-          <legend className="mb-1.5 text-[13px] font-medium text-ink-700">Items offered in the palette</legend>
+          <legend className="mb-1.5 text-[13px] font-medium text-ink-700">Items offered in the Technician Mode launcher</legend>
           {items.length === 0 ? <p className="text-ink-500">No catalog items are available for this device.</p> : (
             <div className="grid gap-1.5 sm:grid-cols-2">
               {items.map((it) => (
-                <Checkbox key={it.item_id} checked={chosen.has(it.item_id)} label={<span>{it.title} <span className="text-ink-500">({it.kind === "app" ? "application" : "task"})</span></span>}
+                <Checkbox key={it.item_id} checked={chosen.has(it.item_id)} label={<span>{it.title} <span className="text-ink-500">({it.kind === "app" ? "program" : "task"})</span></span>}
                   onChange={(v) => {
                     const next = new Set(chosen);
                     if (v) next.add(it.item_id);

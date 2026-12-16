@@ -42,7 +42,7 @@ const SCAN_TEXT: Record<string, string> = {
 const HEX64 = /^[0-9a-f]{64}$/;
 
 const CHILD_POLICY: Record<string, string> = {
-  none: "Allowed, and they end with the admin session", each_needs_rule: "Each needs its own rule", manifest: "Only those in the package manifest",
+  none: "Allowed, and they end with the admin session", each_needs_rule: "Each needs its own rule", manifest: "Only those the package lists",
 };
 const ZONES: Record<number, string> = { 0: "This computer", 1: "Local intranet", 2: "Trusted sites", 3: "Internet", 4: "Restricted sites" };
 
