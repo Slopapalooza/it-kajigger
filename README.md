@@ -1,5 +1,7 @@
 # IT-Kajigger
 
+<img src="docs/images/hattie-whatchacallit.webp" width="468" alt="Hattie McDoogal asks: What does this whatchacallit do?">
+
 **Open-source RMM and PSA for managed service providers and internal IT teams.** Monitor and patch Windows endpoints,
 give users administrator rights one approved task at a time, run the service desk, bill for the work, and keep the
 network documented in NetBox, all in one self-hosted application.
