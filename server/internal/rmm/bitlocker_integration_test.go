@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -467,5 +468,65 @@ func TestBitLockerFleet(t *testing.T) {
 	}
 	if st, _ := get("/bitlocker/devices?view=protected"); st != 400 {
 		t.Errorf("unknown view: %d", st)
+	}
+
+	// Filters: a server stopped by Secure Boot, and a laptop among the ready drives.
+	srv := device("BLF-SRV", true, "fully_decrypted", "blocked", false)
+	if _, err := a.DB.Exec(ctx, `update devices set role = 'server', encryption = jsonb_set(encryption, '{readiness,checks}',
+		(encryption->'readiness'->'checks') || '[{"id":"secure_boot","label":"Secure Boot","status":"fail","detail":"Secure Boot is off."}]'::jsonb)
+		where id = $1`, srv); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.DB.Exec(ctx, `update devices set chassis = 'laptop' where id = $1`, readyOffline); err != nil {
+		t.Fatal(err)
+	}
+	listed := func(query string) []int64 {
+		t.Helper()
+		st, res := get(fmt.Sprintf("/bitlocker/devices?client_id=%d&%s", clientID, query))
+		if st != 200 {
+			t.Fatalf("%s: %d %v", query, st, res)
+		}
+		var out []int64
+		for _, it := range res["items"].([]any) {
+			out = append(out, int64(it.(map[string]any)["id"].(float64)))
+		}
+		slices.Sort(out)
+		return out
+	}
+	notpm := int64(0)
+	for id := range blocked {
+		notpm = id
+	}
+	both := []int64{min(notpm, srv), max(notpm, srv)}
+	for query, want := range map[string][]int64{
+		"view=blocked":                          both,
+		"view=blocked&role=workstation":         {notpm},
+		"view=blocked&role=server":              {srv},
+		"view=blocked&reason=secure_boot":       {srv},
+		"view=blocked&reason=tpm":               {notpm},
+		"view=blocked&reason=tpm,secure_boot":   both,
+		"view=ready&online=false":               {readyOffline},
+		"view=ready&device_type=laptop":         {readyOffline},
+		"view=blocked&role=workstation&online=": {notpm},
+	} {
+		if got := listed(query); !slices.Equal(got, want) {
+			t.Errorf("%s: got %v, want %v", query, got, want)
+		}
+	}
+	// The summary with servers hidden still counts them, and lists the reasons of the drives it shows.
+	st, sum = get(fmt.Sprintf("/bitlocker/summary?client_id=%d&role=workstation", clientID))
+	servers, _ := sum["servers"].(map[string]any)
+	if st != 200 || sum["blocked"] != float64(1) || servers["blocked"] != float64(1) || servers["ready"] != float64(0) ||
+		fmt.Sprint(sum["reasons"]) != "[map[devices:1 id:tpm label:TPM]]" {
+		t.Errorf("summary without servers: %d %v", st, sum)
+	}
+	st, sum = get(fmt.Sprintf("/bitlocker/summary?client_id=%d", clientID))
+	if st != 200 || sum["blocked"] != float64(2) || len(sum["reasons"].([]any)) != 2 {
+		t.Errorf("summary with servers: %d %v", st, sum)
+	}
+	for _, bad := range []string{"role=admin", "device_type=tablet", "online=maybe", "reason=TPM!"} {
+		if st, _ := get("/bitlocker/devices?view=blocked&" + bad); st != 400 {
+			t.Errorf("%s: got %d, want 400", bad, st)
+		}
 	}
 }

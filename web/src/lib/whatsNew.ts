@@ -18,6 +18,17 @@ export type WhatsNewRelease = { version: string; items: WhatsNewItem[] };
 
 export const WHATS_NEW: WhatsNewRelease[] = [
   {
+    version: "0.1.17",
+    items: [
+      {
+        title: "Filter the BitLocker ready list",
+        body: "The BitLocker ready list now shows workstations unless you choose Servers or All roles, and says how many servers it leaves out. Filter it by device type and online state, and the Not ready view by what stops BitLocker, such as no TPM or Secure Boot off, with a count for each.",
+        to: "/bitlocker?tab=ready",
+        link: "Open BitLocker",
+      },
+    ],
+  },
+  {
     version: "0.1.16",
     items: [
       {

@@ -910,9 +910,11 @@ const sessionRow = (s: SessionRow) => {
  * ready to turn on), HVD-LT-201 (Windows encrypted it but has not protected it yet, also ready), and BWL-LT-201 (being
  * encrypted). Servers are virtual machines without a TPM, so BitLocker cannot be turned on there.
  */
-type BitLockerState = "protected" | "ready" | "waiting" | "encrypting" | "no_tpm";
+type BitLockerState = "protected" | "ready" | "waiting" | "encrypting" | "no_tpm" | "tpm_off" | "secure_boot_off";
+// The servers have no TPM; two workstations wait on a firmware setting, so the Not ready view has workstations too.
 const bitlockerState = (d: DemoDevice): BitLockerState =>
-  isServer(d) ? "no_tpm" : d === SRA_WS103 || d === BWL_WS102 ? "ready" : d === HVD_LT201 ? "waiting" : d === BWL_LT201 ? "encrypting" : "protected";
+  isServer(d) ? "no_tpm" : d === SRA_WS103 || d === BWL_WS102 ? "ready" : d === HVD_LT201 ? "waiting" : d === BWL_LT201 ? "encrypting"
+    : d === SRA_WS101 ? "tpm_off" : d === HVD_WS102 ? "secure_boot_off" : "protected";
 const encrypted = (d: DemoDevice) => bitlockerState(d) === "protected";
 type KeyRow = {
   id: number; device_id: number | null; client_id: number; device_name: string; serial: string | null; mount_point: string; volume_label: string | null;
@@ -978,18 +980,27 @@ function encryption(d: DemoDevice) {
       : check("agent", "Agent", "fail", "The device is offline.", "Turn BitLocker on while the device is online, so its recovery key can be stored here right away."),
     check("escrow", "Recovery key storage", "pass", "The device's policy stores recovery keys here."),
   ];
-  if (state === "no_tpm") {
+  if (state === "no_tpm" || state === "tpm_off" || state === "secure_boot_off") {
+    const tpm = state === "no_tpm"
+      ? check("tpm", "TPM", "fail", "No TPM was found.", "Add a virtual TPM to the virtual machine (it needs to be a generation 2 machine with Secure Boot), then refresh the inventory.")
+      : state === "tpm_off"
+        ? check("tpm", "TPM", "fail", "The TPM is turned off in the firmware.", "Turn the TPM (Intel PTT or AMD fTPM) on in the firmware setup, then refresh the inventory.")
+        : check("tpm", "TPM", "pass", "TPM 2.0 is ready.");
     return {
       ...base, volumes: [volume],
       readiness: {
         mount_point: "C:", state: "blocked", ready: false, checks: [
           check("edition", "Windows edition", "pass", `${d.os_name} supports BitLocker.`),
           check("os_volume", "Windows drive", "pass", "C: is not encrypted."),
-          check("tpm", "TPM", "fail", "No TPM was found.", "Add a virtual TPM to the virtual machine (it needs to be a generation 2 machine with Secure Boot), then refresh the inventory."),
+          tpm,
           check("firmware", "Firmware", "pass", "UEFI."),
-          check("secure_boot", "Secure Boot", "pass", "Secure Boot is on."),
+          state === "secure_boot_off"
+            ? check("secure_boot", "Secure Boot", "fail", "Secure Boot is off, so the TPM cannot protect the key on its own.", "Turn Secure Boot on in the firmware setup, then refresh the inventory.")
+            : check("secure_boot", "Secure Boot", "pass", "Secure Boot is on."),
           check("system_partition", "System partition", "pass", "A separate 100 MB system partition exists."),
-          check("winre", "Windows Recovery Environment", "warn", "The Windows Recovery Environment is turned off.", "Run reagentc /enable on the server."),
+          isServer(d)
+            ? check("winre", "Windows Recovery Environment", "warn", "The Windows Recovery Environment is turned off.", "Run reagentc /enable on the server.")
+            : check("winre", "Windows Recovery Environment", "pass", "The Windows Recovery Environment is enabled."),
           check("pending_restart", "Pending restart", "pass", "None."),
         ],
       },
@@ -1975,15 +1986,41 @@ export function register() {
     return paged(rows, c);
   });
   on("POST", "/rmm/recovery-keys/:id/reveal", () => { throw unavailable("Showing recovery keys"); });
-  get("/rmm/bitlocker/summary", (c) => {
+  // The list's filters, as bitlockerFilters in server/internal/rmm/bitlocker_fleet.go reads them; skip leaves some out.
+  const bitlockerMatch = (c: Ctx, d: DemoDevice, skip: string[] = []) => {
+    const want = (k: string) => (skip.includes(k) ? "" : c.query.get(k) ?? "");
+    const reason = want("reason").split(",").filter(Boolean);
+    return d.os_family === "windows" && inClient(c, d.client_id) && (!want("role") || d.role === want("role"))
+      && (!want("device_type") || d.device_type === want("device_type")) && (!want("online") || String(d.online) === want("online"))
+      && (!reason.length || encryption(d).readiness.checks.some((ch) => ch.status === "fail" && reason.includes(ch.id)));
+  };
+  const bitlockerCounts = (ds: DemoDevice[]) => {
     const out: Record<string, number> = { ready: 0, blocked: 0, protected: 0, in_progress: 0, pending_restart: 0 };
-    for (const d of devices) if (d.os_family === "windows" && inClient(c, d.client_id)) out[encryption(d).readiness.state]! += 1;
+    for (const d of ds) out[encryption(d).readiness.state]! += 1;
     return out;
+  };
+  get("/rmm/bitlocker/summary", (c) => {
+    const shown = devices.filter((d) => bitlockerMatch(c, d, ["reason"]));
+    const reasons = new Map<string, { id: string; label: string; devices: number }>();
+    for (const d of shown) {
+      const r = encryption(d).readiness;
+      if (r.state !== "blocked") continue;
+      for (const ch of r.checks.filter((x) => x.status === "fail")) {
+        const e = reasons.get(ch.id) ?? { id: ch.id, label: ch.label, devices: 0 };
+        e.devices += 1;
+        reasons.set(ch.id, e);
+      }
+    }
+    return {
+      ...bitlockerCounts(shown),
+      servers: bitlockerCounts(devices.filter((d) => isServer(d) && bitlockerMatch(c, d, ["reason", "role"]))),
+      reasons: [...reasons.values()].sort((a, b) => b.devices - a.devices || a.label.localeCompare(b.label)),
+    };
   });
   get("/rmm/bitlocker/devices", (c) => {
     const text = qText(c);
     const states = bitlockerViews[c.query.get("view") || "ready"] ?? ["ready"];
-    const rows = devices.filter((d) => d.os_family === "windows" && inClient(c, d.client_id)).map(bitlockerRow)
+    const rows = devices.filter((d) => bitlockerMatch(c, d)).map(bitlockerRow)
       .filter((r) => states.includes(r.readiness.state) && (!text || `${r.name} ${r.client_name ?? ""}`.toLowerCase().includes(text)))
       .sort((a, b) => Number(b.online) - Number(a.online) || a.name.localeCompare(b.name));
     return paged(rows, c);

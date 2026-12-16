@@ -1,18 +1,40 @@
 // BitLocker page, BitLocker ready tab: Windows drives that meet every prerequisite but BitLocker does not protect yet,
 // each with Turn on BitLocker. The other views show the drives that cannot be turned on yet (and why) and the ones
 // being encrypted.
+import { useQuery } from "@tanstack/react-query";
 import { Lock, ShieldCheck } from "lucide-react";
 import { useState } from "react";
 import { JobDrawer, isJobActive } from "@/components/jobs";
 import { DataTable, useList, type Column } from "@/components/table";
-import { Badge, Button, EmptyState, HelpTip } from "@/components/ui";
-import { timeAgo } from "@/lib/format";
+import { Badge, Button, EmptyState, HelpTip, Select } from "@/components/ui";
+import { api } from "@/lib/api";
+import { plural, timeAgo } from "@/lib/format";
 import { useCan, useScope } from "@/lib/scope";
 import { methodLabel, TurnOnBitLockerDialog, type Check, type Readiness } from "./device/BitLockerEnable";
 import { useParam } from "./lists";
 import { Chips, ClientLink, dash, DeviceLink } from "./parts";
 
-export type BitLockerSummary = { ready: number; blocked: number; protected: number; in_progress: number; pending_restart: number };
+type BitLockerCounts = { ready: number; blocked: number; protected: number; in_progress: number; pending_restart: number };
+/** An agent check that fails on drives that are not ready, and how many drives it stops. */
+type BitLockerReason = { id: string; label: string; devices: number };
+export type BitLockerSummary = BitLockerCounts & {
+  /** The servers' drives in each state, whatever the role filter says. Servers before 0.1.17 leave it out. */
+  servers?: BitLockerCounts;
+  /** Why drives are not ready, most drives first. */
+  reasons?: BitLockerReason[];
+};
+
+/** The role the list shows when the address names none: Windows Server stays out unless asked for. "all" shows both. */
+export const DEFAULT_ROLE = "workstation";
+
+/** Ready drives for a role filter, from a summary without one (the BitLocker ready tab's count). */
+export function readyFor(s: BitLockerSummary, role: string): number {
+  const servers = s.servers?.ready ?? 0;
+  return role === "all" ? s.ready : role === "server" ? servers : s.ready - servers;
+}
+
+/** The readiness states each view lists (bitlockerViews in server/internal/rmm/bitlocker_fleet.go). */
+const viewStates: Record<string, (keyof BitLockerCounts)[]> = { ready: ["ready"], blocked: ["blocked"], in_progress: ["in_progress", "pending_restart"] };
 
 type Row = {
   id: number; name: string; client_id: number; client_name: string | null; online: boolean; os_name: string | null; agent_version: string | null;
@@ -111,11 +133,24 @@ function Progress({ r }: { r: Row }) {
   return <Badge tone={v.status.endsWith("_paused") ? "yellow" : "blue"} dot>{label}</Badge>;
 }
 
-export default function BitLockerReady({ summary }: { summary: BitLockerSummary | undefined }) {
+export default function BitLockerReady() {
   const scope = useScope();
   const allowed = useCan("devices.encrypt");
   const [view, setView] = useParam("view", "ready");
-  const list = useList<Row>("/rmm/bitlocker/devices", { ...scope.query, view }, { pageSize: 25, refetchInterval: 60_000 });
+  const [role, setRole] = useParam("role", DEFAULT_ROLE);
+  const [type, setType] = useParam("device_type");
+  const [online, setOnline] = useParam("online");
+  const [reason, setReason] = useParam("reason");
+  // The reason narrows the Not ready view only; the chips count each view with the other filters.
+  const filters = { role: role === "all" ? "" : role, device_type: type, online };
+  const summaryQuery = useQuery({
+    queryKey: ["rmm-bitlocker-summary", scope.clientId ?? 0, filters],
+    queryFn: ({ signal }) => api.get<BitLockerSummary>("/rmm/bitlocker/summary", { ...scope.query, ...filters }, signal),
+    refetchInterval: 60_000,
+  });
+  const summary = summaryQuery.data;
+  const list = useList<Row>("/rmm/bitlocker/devices", { ...scope.query, ...filters, view, reason: view === "blocked" ? reason : "" },
+    { pageSize: 25, refetchInterval: 60_000 });
   const [turnOn, setTurnOn] = useState<Row | null>(null);
   const [jobId, setJobId] = useState<number | null>(null);
 
@@ -162,6 +197,11 @@ export default function BitLockerReady({ summary }: { summary: BitLockerSummary 
   }
 
   const busy = summary ? summary.in_progress + summary.pending_restart : null;
+  const reasonFilter = view === "blocked" ? reason : "";
+  const reasons = summary?.reasons ?? [];
+  // With Windows Server hidden by default, say how many of its drives this view leaves out.
+  const hiddenServers = role === DEFAULT_ROLE && summary?.servers ? viewStates[view]!.reduce((n, s) => n + summary.servers![s], 0) : 0;
+  const narrowed = !!(list.q || type || online || reasonFilter);
   return (
     <>
       <DataTable
@@ -169,22 +209,58 @@ export default function BitLockerReady({ summary }: { summary: BitLockerSummary 
         list={list}
         searchPlaceholder="Device, serial, or client…"
         toolbar={
-          <Chips
-            value={view}
-            onChange={setView}
-            options={[
-              { id: "ready", label: "Ready", count: summary?.ready },
-              { id: "blocked", label: "Not ready", count: summary?.blocked },
-              { id: "in_progress", label: "Being encrypted", count: busy },
-            ]}
-          />
+          <>
+            <Chips
+              value={view}
+              onChange={setView}
+              options={[
+                { id: "ready", label: "Ready", count: summary?.ready },
+                { id: "blocked", label: "Not ready", count: summary?.blocked },
+                { id: "in_progress", label: "Being encrypted", count: busy },
+              ]}
+            />
+            <Select className="w-36" aria-label="Role" value={role} onChange={(e) => setRole(e.target.value)}>
+              <option value="workstation">Workstations</option>
+              <option value="server">Servers</option>
+              <option value="all">All roles</option>
+            </Select>
+            <Select className="w-40" aria-label="Device type" value={type} onChange={(e) => setType(e.target.value)}>
+              <option value="">Any type</option>
+              <option value="laptop">Laptops</option>
+              <option value="desktop">Desktops</option>
+              <option value="vm">Virtual machines</option>
+            </Select>
+            <Select className="w-32" aria-label="Online state" value={online} onChange={(e) => setOnline(e.target.value)}>
+              <option value="">Any state</option>
+              <option value="true">Online</option>
+              <option value="false">Offline</option>
+            </Select>
+            {view === "blocked" && (
+              <Select className="w-56" aria-label="What stops it" value={reason} onChange={(e) => setReason(e.target.value)}>
+                <option value="">Any reason</option>
+                {reasons.map((r) => <option key={r.id} value={r.id}>{r.label} ({r.devices})</option>)}
+                {reason && !reasons.some((r) => r.id === reason) && <option value={reason}>{reason} (0)</option>}
+              </Select>
+            )}
+          </>
         }
-        actions={!allowed && view === "ready" ? <span className="text-[12.5px] text-ink-500">Your role cannot turn BitLocker on.</span> : undefined}
+        actions={
+          <>
+            {hiddenServers > 0 && (
+              <span className="text-[12.5px] whitespace-nowrap text-ink-500">
+                {plural(hiddenServers, "server")} hidden{" "}
+                <button className="font-medium text-brand-700 hover:underline" onClick={() => setRole("all")}>Show</button>
+              </span>
+            )}
+            {!allowed && view === "ready" && <span className="text-[12.5px] text-ink-500">Your role cannot turn BitLocker on.</span>}
+          </>
+        }
         empty={
-          <EmptyState icon={ShieldCheck} title={list.q ? "No device matches" : view === "ready" ? "No Windows drive is waiting for BitLocker" : view === "blocked" ? "Nothing stops BitLocker anywhere" : "No drive is being encrypted"}>
-            {list.q ? null : view === "ready"
+          <EmptyState icon={ShieldCheck} title={narrowed ? "No device matches" : view === "ready" ? "No Windows drive is waiting for BitLocker" : view === "blocked" ? "Nothing stops BitLocker anywhere" : "No drive is being encrypted"}>
+            {narrowed ? null : view === "ready"
               ? "Drives that meet every prerequisite but BitLocker does not protect yet show here. Agents check with each inventory."
               : view === "blocked" ? "Drives that BitLocker does not protect and that fail a prerequisite show here, with what to fix." : null}
+            {hiddenServers > 0 && <> {plural(hiddenServers, "server")} {hiddenServers === 1 ? "is" : "are"} hidden: choose All roles to see {hiddenServers === 1 ? "it" : "them"}.</>}
           </EmptyState>
         }
       />

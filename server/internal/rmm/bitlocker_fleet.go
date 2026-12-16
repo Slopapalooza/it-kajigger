@@ -3,9 +3,13 @@ package rmm
 import (
 	"encoding/json"
 	"net/http"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 
 	"kajigger/internal/access"
 	"kajigger/internal/httpx"
@@ -35,28 +39,119 @@ func bitlockerScope(r *http.Request) ([]string, []any) {
 	return where, args
 }
 
-// GET /rmm/bitlocker/summary?client_id=: how many Windows drives are in each readiness state.
+// bitlockerReasonID is what a readiness check's id looks like (tpm, secure_boot, group_policy).
+var bitlockerReasonID = regexp.MustCompile(`^[a-z][a-z0-9_]{0,39}$`)
+
+// bitlockerFilters adds the list's filters to where: role (workstation | server), device_type (laptop | desktop |
+// server | vm, as the device's icon shows it), online (true | false), and, unless skip names it, reason (the id of an
+// agent check that fails; a comma list matches any of them). skip leaves out the filters a count must ignore.
+func bitlockerFilters(r *http.Request, where []string, args []any, skip ...string) ([]string, []any, error) {
+	q := r.URL.Query()
+	add := func(expr string, v any) {
+		args = append(args, v)
+		where = append(where, strings.ReplaceAll(expr, "?", "$"+strconv.Itoa(len(args))))
+	}
+	skipped := func(k string) bool { return slices.Contains(skip, k) }
+	if v := q.Get("role"); v != "" && !skipped("role") {
+		if v != "workstation" && v != "server" {
+			return nil, nil, httpx.BadRequest("role must be workstation or server")
+		}
+		add("d.role = ?", v)
+	}
+	if v := q.Get("device_type"); v != "" && !skipped("device_type") {
+		if !deviceTypes[v] {
+			return nil, nil, httpx.BadRequest("device_type must be laptop, desktop, server, or vm")
+		}
+		add(deviceTypeSQL+" = ?", v)
+	}
+	if v := q.Get("online"); v != "" && !skipped("online") {
+		on, err := strconv.ParseBool(v)
+		if err != nil {
+			return nil, nil, httpx.BadRequest("online must be true or false")
+		}
+		add("d.online = ?", on)
+	}
+	if v := q.Get("reason"); v != "" && !skipped("reason") {
+		ids := strings.Split(v, ",")
+		for _, id := range ids {
+			if !bitlockerReasonID.MatchString(id) {
+				return nil, nil, httpx.BadRequest("reason must be the id of a readiness check, such as tpm")
+			}
+		}
+		add(`exists (select 1 from jsonb_array_elements(case when jsonb_typeof(d.encryption->'readiness'->'checks') = 'array'
+			then d.encryption->'readiness'->'checks' else '[]' end) c where c->>'status' = 'fail' and c->>'id' = any(?))`, ids)
+	}
+	return where, args, nil
+}
+
+// bitlockerReason is one reason drives are not ready: an agent check that fails, with how many drives it stops.
+type bitlockerReason struct {
+	ID      string `json:"id"`
+	Label   string `json:"label"`
+	Devices int64  `json:"devices"`
+}
+
+// GET /rmm/bitlocker/summary?client_id=&role=&device_type=&online=: how many Windows drives are in each readiness
+// state, with the list's filters (reason aside: it narrows the Not ready view only). servers counts the servers'
+// drives in each state whatever the role filter says, so a list that hides servers can say how many it hides.
+// reasons are the agent checks that fail on the drives that are not ready, most drives first.
 func (m *module) bitlockerSummary(w http.ResponseWriter, r *http.Request) error {
-	where, args := bitlockerScope(r)
-	rows, err := m.a.DB.Query(r.Context(), `select d.encryption->'readiness'->>'state', count(*) from devices d
-		where `+strings.Join(where, " and ")+` group by 1`, args...)
+	ctx := r.Context()
+	counts := func(skip ...string) (map[string]int64, error) {
+		where, args := bitlockerScope(r)
+		where, args, err := bitlockerFilters(r, where, args, append(skip, "reason")...)
+		if err != nil {
+			return nil, err
+		}
+		if slices.Contains(skip, "role") {
+			where = append(where, "d.role = 'server'")
+		}
+		rows, err := m.a.DB.Query(ctx, `select d.encryption->'readiness'->>'state', count(*) from devices d
+			where `+strings.Join(where, " and ")+` group by 1`, args...)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		out := map[string]int64{"ready": 0, "blocked": 0, "protected": 0, "in_progress": 0, "pending_restart": 0}
+		for rows.Next() {
+			var state string
+			var n int64
+			if err := rows.Scan(&state, &n); err != nil {
+				return nil, err
+			}
+			if _, ok := out[state]; ok {
+				out[state] = n
+			}
+		}
+		return out, rows.Err()
+	}
+	all, err := counts()
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
-	out := map[string]int64{"ready": 0, "blocked": 0, "protected": 0, "in_progress": 0, "pending_restart": 0}
-	for rows.Next() {
-		var state string
-		var n int64
-		if err := rows.Scan(&state, &n); err != nil {
-			return err
-		}
-		if _, ok := out[state]; ok {
-			out[state] = n
-		}
-	}
-	if err := rows.Err(); err != nil {
+	servers, err := counts("role")
+	if err != nil {
 		return err
+	}
+	where, args := bitlockerScope(r)
+	if where, args, err = bitlockerFilters(r, where, args, "reason"); err != nil {
+		return err
+	}
+	rows, err := m.a.DB.Query(ctx, `select c->>'id', coalesce(max(nullif(c->>'label', '')), c->>'id'), count(distinct d.id) from devices d
+			cross join lateral jsonb_array_elements(case when jsonb_typeof(d.encryption->'readiness'->'checks') = 'array'
+				then d.encryption->'readiness'->'checks' else '[]' end) c
+		where `+strings.Join(where, " and ")+` and d.encryption->'readiness'->>'state' = 'blocked' and c->>'status' = 'fail' and c->>'id' <> ''
+		group by 1 order by 3 desc, 2`, args...)
+	if err != nil {
+		return err
+	}
+	reasons, err := pgx.CollectRows(rows, pgx.RowToStructByPos[bitlockerReason])
+	if err != nil {
+		return err
+	}
+	out := map[string]any{"servers": servers, "reasons": reasons}
+	for k, v := range all {
+		out[k] = v
 	}
 	httpx.OK(w, out)
 	return nil
@@ -70,9 +165,10 @@ type bitlockerJobBrief struct {
 	FinishedAt *time.Time `json:"finished_at"`
 }
 
-// GET /rmm/bitlocker/devices?view=ready|blocked|in_progress&q=&client_id=&limit=&offset=: Windows drives in one
-// readiness state, online devices first. Each row carries the agent's readiness, this server's failed checks, whether
-// BitLocker can be turned on now, and the newest attempt.
+// GET /rmm/bitlocker/devices?view=ready|blocked|in_progress&q=&client_id=&role=&device_type=&online=&reason=&limit=&offset=:
+// Windows drives in one readiness state, online devices first (filters as bitlockerFilters reads them). Each row
+// carries the agent's readiness, this server's failed checks, whether BitLocker can be turned on now, and the newest
+// attempt.
 func (m *module) listBitLockerDevices(w http.ResponseWriter, r *http.Request) error {
 	view := r.URL.Query().Get("view")
 	if view == "" {
@@ -83,6 +179,10 @@ func (m *module) listBitLockerDevices(w http.ResponseWriter, r *http.Request) er
 		return httpx.BadRequest("view must be ready, blocked, or in_progress")
 	}
 	where, args := bitlockerScope(r)
+	where, args, err := bitlockerFilters(r, where, args)
+	if err != nil {
+		return err
+	}
 	args = append(args, states)
 	where = append(where, "d.encryption->'readiness'->>'state' = any($"+strconv.Itoa(len(args))+")")
 	if v := strings.TrimSpace(r.URL.Query().Get("q")); v != "" {
