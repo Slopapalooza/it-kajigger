@@ -218,13 +218,13 @@ func (s *Service) expiryNotice(ctx context.Context, c *certRow) {
 	}
 	names := strings.Join(c.Names, ", ")
 	if stage == "expired" {
-		notify("critical", "HTTPS certificate expired", fmt.Sprintf("The HTTPS certificate for %s expired on %s. Browsers and agents refuse the server until it is replaced: open Administration > HTTPS.",
+		notify("critical", "HTTPS certificate expired", fmt.Sprintf("The HTTPS certificate for %s expired on %s. Browsers and agents refuse the server until it is replaced: open Administration › HTTPS.",
 			names, c.NotAfter.UTC().Format("Jan 2, 2006")))
 		return
 	}
-	what := "Replace it under Administration > HTTPS."
+	what := "Replace it under Administration › HTTPS."
 	if c.Source == "acme" {
-		what = "Automatic renewal has not succeeded: open Administration > HTTPS to see why."
+		what = "Automatic renewal has not succeeded: open Administration › HTTPS to see why."
 	}
 	notify("major", "HTTPS certificate expires soon", fmt.Sprintf("The HTTPS certificate for %s expires on %s. %s", names,
 		c.NotAfter.UTC().Format("Jan 2, 2006 15:04 UTC"), what))
@@ -239,7 +239,7 @@ func (s *Service) renewalFailed(msg string) {
 	}
 	s.notified = time.Now()
 	s.mu.Unlock()
-	notify("major", "HTTPS certificate renewal failed", msg+" The server keeps the current certificate and tries again; open Administration > HTTPS for details.")
+	notify("major", "HTTPS certificate renewal failed", msg+" The server keeps the current certificate and tries again; open Administration › HTTPS for details.")
 }
 
 func (s *Service) clearNotice() {

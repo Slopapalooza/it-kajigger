@@ -400,7 +400,7 @@ func (m *module) vtError(ctx context.Context, call vtCall) {
 		m.a.LogActivity(ctx, app.Activity{Kind: "jit.virustotal_key_invalid", Severity: "error",
 			Message: "VirusTotal refused the API key. Admin access reputation lookups are off until it is replaced."})
 		m.notify(Notice{Severity: "major", Title: "VirusTotal API key refused",
-			Message: "VirusTotal refused the API key used for admin access reputation lookups. Replace it under Administration > Settings > VirusTotal.",
+			Message: "VirusTotal refused the API key used for admin access reputation lookups. Replace it under Administration › Settings › VirusTotal.",
 			Link:    "/settings/virustotal"})
 	}
 }

@@ -127,7 +127,7 @@ func (m *module) registerBundle(ctx context.Context) {
 	if s.Mode == "presigned" {
 		// Every bundled program is unsigned, and this mode refuses unsigned files.
 		m.a.LogActivity(ctx, app.Activity{Kind: "server.bundle", Severity: "warning",
-			Message: fmt.Sprintf("This server accepts only builds you sign yourself, so it did not register the %d Windows builds that come with it. Sign them (the GitHub release attaches them) and upload them under Administration > Agent updates and Remote access.", len(todo))})
+			Message: fmt.Sprintf("This server accepts only builds you sign yourself, so it did not register the %d Windows builds that come with it. Sign them (the GitHub release attaches them) and upload them under Administration › Agent updates and Remote access.", len(todo))})
 		return
 	}
 	by := &auth.User{ID: 0, Name: "System", Role: "admin", Perms: map[string]bool{auth.Admin: true}, AllClients: true}
