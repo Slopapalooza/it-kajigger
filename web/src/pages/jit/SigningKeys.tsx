@@ -10,7 +10,7 @@ import { secondFactorProblem, When } from "./shared";
 
 const PURPOSES: { id: SigningKey["purpose"]; label: string; hint: string }[] = [
   { id: "policy", label: "Policy key", hint: "Signs the settings and rules each device receives." },
-  { id: "grant", label: "Approval key", hint: "Signs every approval a device carries out (the grant key)." },
+  { id: "grant", label: "Approval key", hint: "Signs every approval a device carries out." },
 ];
 
 const STATE: Record<SigningKey["state"], { label: string; tone: Tone }> = {

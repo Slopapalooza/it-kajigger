@@ -1,4 +1,5 @@
 import { KeyRound } from "lucide-react";
+import { Link } from "react-router";
 import { BoolSetting, PanelHeader, Section, useSectionValue, WindowsOnlyNote } from "../frame";
 
 /**
@@ -16,14 +17,14 @@ function Details() {
       path="qr_login"
       label="QR sign-in"
       help={'Adds a "Temporary technician access" tile to the Windows sign-in and unlock screens. A technician scans its QR code with a phone, approves it in this portal with the code the screen shows, and the device signs in with a temporary administrator account.'}
-      hint="Admin access settings must also allow QR sign-in. Scanning the code does not prove the technician is at the computer."
+      hint={<><Link to="/jit/settings?tab=qr" className="font-medium text-brand-700 hover:underline">Admin access settings</Link> must also allow QR sign-in. Scanning the code does not prove the technician is at the computer.</>}
       fallback={false}
     />
     <BoolSetting
       path="native_uac"
       label="Request access from the UAC prompt"
       help={'When a program asks Windows for administrator rights, the UAC prompt offers "Request access from IT" under More choices. A technician sees what the prompt showed and what Admin Access could check about the file; on approval, Windows starts the program as a temporary administrator.'}
-      hint="Needs agent 0.1.26 or later, and works only on Windows builds where it is supported; other devices say why under Admin access > Device support. A technician decides every such request: automatic rules do not apply to it yet."
+      hint={<>Needs agent 0.1.26 or later, and works only on Windows builds where it is supported; other devices say why under <Link to="/jit/capabilities" className="font-medium text-brand-700 hover:underline">Admin access › Device support</Link>. A technician decides every such request: automatic rules do not apply to it yet.</>}
       fallback={false}
     />
     </>

@@ -65,7 +65,7 @@ const categoryOf = (c: { kind: string; adapter?: string | null }) =>
 type CatalogSeed = [itemId: string, clientId: number | null, kind: "task" | "app", title: string, adapter: string | null, allowed: R, auto: boolean, techmodeOnly: boolean, createdBy: number, daysOld: number];
 const catalogSeeds: CatalogSeed[] = [
   ["c-101", null, "task", "Restart the print spooler", "print.restart_spooler", {}, true, false, 1, 120],
-  ["c-102", null, "task", "Flush the DNS cache", "network.flush_dns", {}, true, false, 1, 120],
+  ["c-102", null, "task", "Clear the DNS cache", "network.flush_dns", {}, true, false, 1, 120],
   ["c-103", null, "task", "Renew the network address", "network.renew_dhcp", { adapters: ["*"] }, true, false, 1, 120],
   ["c-104", null, "task", "Collect diagnostics for IT", "diagnostics.collect", {}, false, false, 2, 90],
   ["c-105", null, "task", "Restart a Windows service", "service.restart", { services: ["Spooler", "W32Time", "BITS", "Dnscache"] }, false, true, 1, 90],
@@ -363,7 +363,7 @@ const imagingRequest = addRequest({
 const imagingGrant = decide(imagingRequest, { actor: tech(2), action: "approve", agoS: DAY + 5 * HOUR + 50 * MIN, minutes: 30, userNote: "Approved. Restart the PC after the update finishes.", internalNote: "Checked with the imaging vendor's support line." });
 
 const dnsRequest = addRequest({
-  id: 1045, device: "HVD-WS-101", kind: "task", title: "Flush the DNS cache", state: "awaiting_approval", createdAgo: 2 * DAY + 4 * HOUR, evaluation: "auto_approve", itemId: "c-102",
+  id: 1045, device: "HVD-WS-101", kind: "task", title: "Clear the DNS cache", state: "awaiting_approval", createdAgo: 2 * DAY + 4 * HOUR, evaluation: "auto_approve", itemId: "c-102",
   source: "catalog", maxSeconds: 300, trace: trace({ rule: [61, 2, "match", "Catalog item c-102 is in the rule."], result: "auto_approve" }),
 });
 const dnsGrant = decide(dnsRequest, { actor: { type: "rule" }, ruleId: 61, ruleRevision: 2, action: "approve", agoS: 2 * DAY + 4 * HOUR - 2, minutes: 5 });
@@ -436,7 +436,7 @@ addLease({ id: 7011, device: "HVD-WS-101", kind: "techmode", title: "Technician 
 addLease({ id: 7009, device: "SRA-WS-101", kind: "task", request: spoolerRequest, grantId: spoolerGrant, title: "Restart the print spooler", startedAgo: 2 * HOUR + 14 * MIN - 25, minutes: 5, closedAgo: 2 * HOUR + 13 * MIN });
 addLease({ id: 7008, device: "HVD-WS-102", kind: "app", request: imagingRequest, grantId: imagingGrant, title: "Imaging bridge 8.4 update", startedAgo: DAY + 5 * HOUR + 49 * MIN, minutes: 30,
   closedAgo: DAY + 5 * HOUR + 31 * MIN, image: "C:\\Users\\sbrooks\\Downloads\\ImagingBridge-8.4-Update.exe" });
-addLease({ id: 7007, device: "HVD-WS-101", kind: "task", request: dnsRequest, grantId: dnsGrant, title: "Flush the DNS cache", startedAgo: 2 * DAY + 4 * HOUR - 25, minutes: 5, closedAgo: 2 * DAY + 4 * HOUR - 31 });
+addLease({ id: 7007, device: "HVD-WS-101", kind: "task", request: dnsRequest, grantId: dnsGrant, title: "Clear the DNS cache", startedAgo: 2 * DAY + 4 * HOUR - 25, minutes: 5, closedAgo: 2 * DAY + 4 * HOUR - 31 });
 addLease({ id: 7006, device: "SRA-WS-102", kind: "task", request: dhcpRequest, grantId: dhcpGrant, title: "Renew the network address", startedAgo: 3 * DAY + 2 * HOUR - 25, minutes: 5, closedAgo: 3 * DAY + 2 * HOUR - 40 });
 addLease({ id: 7005, device: "BWL-WS-102", kind: "techmode", title: "Technician Mode", startedAgo: 4 * DAY + 3 * HOUR, minutes: 30, closedAgo: 4 * DAY + 2 * HOUR + 41 * MIN, technician: 3, techmodeId: 29 });
 for (const r of [spoolerRequest, imagingRequest, dnsRequest, dhcpRequest]) r.next_action = "none";

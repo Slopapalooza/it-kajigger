@@ -5,7 +5,7 @@ import { Link } from "react-router";
 import { Stat } from "@/components/bits";
 import { LookupSelect } from "@/components/form";
 import { DataTable, useList, type Column } from "@/components/table";
-import { Badge, Checkbox, cx, EmptyState, HelpTip, PageHeader, Select } from "@/components/ui";
+import { Badge, Checkbox, cx, EmptyState, PageHeader, Select } from "@/components/ui";
 import { ScopeNote } from "@/layout/AppShell";
 import { useMode, useScope } from "@/lib/scope";
 import { Banner, DeviceWithClient, TabBar } from "@/pages/rmm/parts";
@@ -139,8 +139,8 @@ export default function Queue() {
       ),
     },
     {
-      key: "claimed_by", wide: true,
-      header: <span className="inline-flex items-center gap-1">Claimed by<HelpTip>Claiming only tells other technicians you are looking at it; anyone who can approve can still decide.</HelpTip></span>,
+      key: "claimed_by", wide: true, header: "Claimed by",
+      help: "Claiming only tells other technicians you are looking at it; anyone who can approve can still decide.",
       cell: (r) => r.claimed_by ? <span className="whitespace-nowrap">{r.claimed_by}</span> : <span className="text-ink-400">—</span>,
     },
   ];
