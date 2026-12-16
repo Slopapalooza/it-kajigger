@@ -12,7 +12,7 @@ import { plural, timeAgo } from "@/lib/format";
 import { useCan, useScope } from "@/lib/scope";
 import { methodLabel, TurnOnBitLockerDialog, type Check, type Readiness } from "./device/BitLockerEnable";
 import { useParam } from "./lists";
-import { Chips, ClientLink, dash, DeviceLink } from "./parts";
+import { Chips, clientColumn, ClientLink, dash, DeviceLink } from "./parts";
 
 type BitLockerCounts = { ready: number; blocked: number; protected: number; in_progress: number; pending_restart: number };
 /** An agent check that fails on drives that are not ready, and how many drives it stops. */
@@ -161,12 +161,15 @@ export default function BitLockerReady() {
         <DeviceLink id={r.id} clientId={r.client_id} name={r.name} online={r.online} tab="encryption" />
         {/* The Windows drive is C: almost everywhere; it is worth a mention only when it is not. */}
         <div className="pl-[18px] text-[12px] whitespace-nowrap text-ink-500">{[r.os_name, r.readiness.mount_point !== "C:" && `Windows on ${r.readiness.mount_point}`].filter(Boolean).join(" · ")}</div>
+        {/* Below 1600px the Client column is hidden, as on the other lists; the client shows here. */}
+        {!scope.clientId && <div className="pl-[18px] text-[12px] whitespace-nowrap text-ink-500 min-[1600px]:hidden">{r.client_name}</div>}
       </div>
     ),
   };
-  const client: Column<Row> = { key: "client_name", header: "Client", wide: true, cell: (r) => <ClientLink id={r.client_id} name={r.client_name} /> };
+  const client: Column<Row> = { key: "client_name", header: "Client", className: clientColumn, cell: (r) => <ClientLink id={r.client_id} name={r.client_name} /> };
+  // From 1280px, so Turn on BitLocker stays in view at 1024px.
   const reported: Column<Row> = {
-    key: "reported_at", header: "Checked", className: "hidden md:table-cell",
+    key: "reported_at", header: "Checked", className: "hidden xl:table-cell",
     help: "When the agent last checked the device. It checks with each inventory, every hour.",
     cell: (r) => (r.reported_at ? <span className="whitespace-nowrap text-ink-600">{timeAgo(r.reported_at)}</span> : dash),
   };
@@ -176,15 +179,16 @@ export default function BitLockerReady() {
       { key: "status", header: "Status", cell: (r) => <ReadyStatus r={r} onJob={setJobId} /> },
       { key: "warnings", header: "Warnings", className: "hidden lg:table-cell", help: "Checks worth fixing that do not stop BitLocker.", cell: (r) => <Warnings r={r} /> },
       reported,
-      {
+      // Without devices.encrypt there is no button at all; the note above the list says why.
+      ...(allowed ? [{
         key: "action", header: "", className: "text-right",
-        cell: (r) => (r.enable_job && isJobActive(r.enable_job.status) ? null : (
-          <Button size="sm" variant={r.can_enable && allowed ? "primary" : "secondary"} icon={Lock} disabled={!allowed || !r.can_enable} onClick={() => setTurnOn(r)}
-            title={!allowed ? "Your role cannot turn BitLocker on." : !r.can_enable ? "Fix what stops it first." : undefined}>
+        cell: (r: Row) => (r.enable_job && isJobActive(r.enable_job.status) ? null : (
+          <Button size="sm" variant={r.can_enable ? "primary" : "secondary"} icon={Lock} disabled={!r.can_enable} onClick={() => setTurnOn(r)}
+            title={!r.can_enable ? "Fix what stops it first." : undefined}>
             Turn on BitLocker
           </Button>
         )),
-      },
+      } satisfies Column<Row>] : []),
     );
   } else if (view === "blocked") {
     columns.push({ key: "why", header: "What stops it", cell: (r) => <WhyNot r={r} /> }, reported);
@@ -207,7 +211,7 @@ export default function BitLockerReady() {
       <DataTable
         columns={columns}
         list={list}
-        searchPlaceholder="Device, serial, or client…"
+        searchPlaceholder={scope.clientId ? "Device or serial…" : "Device, serial, or client…"}
         toolbar={
           <>
             <Chips
