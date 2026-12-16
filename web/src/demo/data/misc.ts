@@ -15,7 +15,7 @@ const script = (id: number, name: string, category: string, description: string,
 const scripts = [
   script(1, "Clear temporary files", "Maintenance", "Deletes files older than a number of days from the Windows and user temp folders.",
     `param([int]$Days = $env:DAYS)\nif (-not $Days) { $Days = 7 }\n$cutoff = (Get-Date).AddDays(-$Days)\n$paths = @("$env:windir\\Temp", "C:\\Users\\*\\AppData\\Local\\Temp")\n$freed = 0\nforeach ($p in $paths) {\n  Get-ChildItem -Path $p -Recurse -Force -ErrorAction SilentlyContinue |\n    Where-Object { -not $_.PSIsContainer -and $_.LastWriteTime -lt $cutoff } |\n    ForEach-Object { $freed += $_.Length; Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue }\n}\n"Freed {0:N1} MB" -f ($freed / 1MB)\n`,
-    { variables: [{ name: "DAYS", label: "Older than (days)", type: "number", default: "7", required: false }] }),
+    { variables: [{ name: "DAYS", label: "Older than (days)", type: "integer", default: "7", required: false }] }),
   script(2, "Restart the print spooler", "Printing", "Stops the spooler, clears stuck jobs, and starts it again.",
     `Stop-Service -Name Spooler -Force\nRemove-Item "$env:windir\\System32\\spool\\PRINTERS\\*" -Force -ErrorAction SilentlyContinue\nStart-Service -Name Spooler\nGet-Service Spooler | Select-Object Status, Name\n`),
   script(3, "Flush DNS and renew the address", "Network", "Clears the DNS cache and renews DHCP leases on every adapter.",

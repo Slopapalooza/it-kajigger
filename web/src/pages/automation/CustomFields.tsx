@@ -85,13 +85,14 @@ function FieldTable({ entity, items, canEdit, onEdit, onDelete }: {
           <table className="w-full text-left text-[13.5px]">
             <thead><tr className="border-b border-ink-100 text-[11px] font-semibold tracking-wider text-ink-500 uppercase">
               <th className="px-4 py-2">Field</th><th className="px-3 py-2">Type</th>
-              <th className="px-3 py-2"><span className="inline-flex items-center gap-1">Technicians<HelpTip>Whether technicians see the field on the {noun} and can edit it. A field they only see is set by scripts or the API.</HelpTip></span></th>
-              <th className="px-3 py-2">
+              <th className="px-3 py-2 max-sm:hidden"><span className="inline-flex items-center gap-1">Technicians<HelpTip>Whether technicians see the field on the {noun} and can edit it. A field they only see is set by scripts or the API.</HelpTip></span></th>
+              {/* On phones the table keeps the field, its type and the menu; the rest is in the edit form. */}
+              <th className="px-3 py-2 max-sm:hidden">
                 {scripts
                   ? <span className="inline-flex items-center gap-1">Scripts<HelpTip>The environment variable a script reads the value from, and whether a script can also set it.</HelpTip></span>
                   : "Required"}
               </th>
-              <th className="px-3 py-2 text-right"><span className="inline-flex items-center gap-1">Values<HelpTip>How many {noun}s have a value in this field.</HelpTip></span></th><th className="w-12" />
+              <th className="px-3 py-2 text-right max-sm:hidden"><span className="inline-flex items-center gap-1">Values<HelpTip>How many {noun}s have a value in this field.</HelpTip></span></th><th className="w-12" />
             </tr></thead>
             <tbody>
               {items.map((f) => (
@@ -101,16 +102,16 @@ function FieldTable({ entity, items, canEdit, onEdit, onDelete }: {
                     <span className="block font-mono text-[12px] text-ink-500">{f.key}</span>
                     {f.description && <span className="block text-[12.5px] text-ink-500">{f.description}</span>}
                   </td>
-                  <td className="px-3 py-2.5">{typeLabel(f.type)}{f.type === "select" && <span className="block text-[12px] text-ink-500">{f.options.join(", ")}</span>}</td>
-                  <td className="px-3 py-2.5">{f.technicians === "edit" ? "Edit" : f.technicians === "read" ? <Badge>See only</Badge> : <Badge tone="yellow">Hidden</Badge>}</td>
-                  <td className="px-3 py-2.5">
+                  <td className="px-3 py-2.5 whitespace-nowrap">{typeLabel(f.type)}{f.type === "select" && <span className="block text-[12px] text-ink-500">{f.options.join(", ")}</span>}</td>
+                  <td className="px-3 py-2.5 max-sm:hidden">{f.technicians === "edit" ? "Edit" : f.technicians === "read" ? <Badge>See only</Badge> : <Badge tone="yellow">Hidden</Badge>}</td>
+                  <td className="px-3 py-2.5 max-sm:hidden">
                     {!scripts ? (f.required ? <Badge tone="brand">Required</Badge> : <span className="text-ink-400">Optional</span>)
                       : f.scripts === "none" ? <Badge>No access</Badge> : <>
                         <span className="font-mono text-[12px] text-ink-700">{f.env_name}</span>
                         <span className="block text-[12px] text-ink-500">{f.scripts === "read_write" ? "Read and set" : "Read only"}</span>
                       </>}
                   </td>
-                  <td className="px-3 py-2.5 text-right tabular-nums">{f.value_count}</td>
+                  <td className="px-3 py-2.5 text-right tabular-nums max-sm:hidden">{f.value_count}</td>
                   <td className="px-3 py-2.5 text-right">
                     {canEdit && <RowMenu label={f.label} items={[{ label: "Edit", icon: Pencil, onSelect: () => onEdit(f) }, "separator",
                       { label: "Delete", icon: Trash2, danger: true, onSelect: () => onDelete(f) }]} />}

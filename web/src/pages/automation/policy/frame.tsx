@@ -416,16 +416,17 @@ export function IdListView<T extends IdItem>({ list, noun, addLabel, onAdd, onEd
                   </div>
                   {view.summary && <p className="mt-0.5 text-[12.5px] text-ink-500">{view.summary}</p>}
                 </div>
+                {/* On phones the buttons show only their icons, so the item keeps the width. */}
                 {canWrite && (
                   <div className="flex shrink-0 items-center gap-1">
                     {origin === "inherited" ? (
-                      <Button size="sm" icon={PenLine} onClick={() => onEdit(entry, true)}>Override</Button>
+                      <Button size="sm" icon={PenLine} onClick={() => onEdit(entry, true)}><span className="max-sm:sr-only">Override</span></Button>
                     ) : (
-                      <Button size="sm" icon={Pencil} onClick={() => onEdit(entry, false)}>Edit</Button>
+                      <Button size="sm" icon={Pencil} onClick={() => onEdit(entry, false)}><span className="max-sm:sr-only">Edit</span></Button>
                     )}
                     {origin === "overridden" && (
                       <Tooltip content={`Remove this policy's version and follow ${parentName} again`}>
-                        <Button size="sm" icon={Undo2} onClick={() => list.remove(item.id)}>Revert</Button>
+                        <Button size="sm" icon={Undo2} onClick={() => list.remove(item.id)}><span className="max-sm:sr-only">Revert</span></Button>
                       </Tooltip>
                     )}
                     {origin === "own" && (

@@ -227,13 +227,13 @@ function Editor({ id }: { id: number }) {
       />
 
       <Card className="mb-4">
-        <fieldset disabled={!canWrite} className="grid gap-x-4 gap-y-3.5 md:grid-cols-12">
-          <Field label="Name" required className="md:col-span-4">
+        <fieldset disabled={!canWrite} className="grid gap-x-4 gap-y-3.5 md:grid-cols-2 xl:grid-cols-12">
+          <Field label="Name" required className="xl:col-span-4">
             <Input value={header.name} maxLength={120} onChange={(e) => set("name", e.target.value)} />
           </Field>
           <Field
             label="Device class"
-            className="md:col-span-3"
+            className="xl:col-span-3"
             help="The devices this policy applies to. On a folder, it applies only to that folder's devices of this class; All devices applies to every device."
             hint={header.parent_id !== null ? "Set by the parent policy." : hasChildren ? "Fixed while other policies inherit from this one." : undefined}
           >
@@ -243,7 +243,7 @@ function Editor({ id }: { id: number }) {
           </Field>
           <Field
             label="Inherits from"
-            className="md:col-span-3"
+            className="xl:col-span-3"
             help="The parent policy. This policy follows the parent's settings except the sections and items it overrides, and picks up the parent's later changes."
           >
             <Select value={header.parent_id ?? ""} disabled={!canWrite} onChange={(e) => set("parent_id", e.target.value ? Number(e.target.value) : null)}>
@@ -251,13 +251,13 @@ function Editor({ id }: { id: number }) {
               {parentOptions.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
             </Select>
           </Field>
-          <div className="md:col-span-2">
+          <div className="xl:col-span-2">
             <span className="mb-1 flex items-center gap-1 text-[13px] font-medium text-ink-700">Status<HelpTip>A disabled policy applies to no device, but keeps its settings and its place in the device folders.</HelpTip></span>
             <div className="flex h-9 items-center">
               <Switch checked={header.enabled} disabled={!canWrite} onChange={(v) => set("enabled", v)} label={header.enabled ? "Enabled" : "Disabled"} />
             </div>
           </div>
-          <Field label="Description" className="md:col-span-12">
+          <Field label="Description" className="md:col-span-2 xl:col-span-12">
             <Textarea rows={2} value={header.description} placeholder="Who this policy is for and how it differs from the others." onChange={(e) => set("description", e.target.value)} />
           </Field>
         </fieldset>
