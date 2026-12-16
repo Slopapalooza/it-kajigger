@@ -48,7 +48,7 @@ function duplicates(c: Ctx) {
 // where another product's copy of Chocolatey stopped Chocolatey's installer, and a Replace with Chocolatey that removed
 // WinSCP and then could not install the package, because two of Chocolatey's packages on the device were out of step.
 const TOO_MANY = "Chocolatey's community repository turned the download away: too many downloads from this network in a short time (HTTP 429).";
-const OTHER_CHOCO = "Chocolatey could not be installed: its installer found another product's copy of Chocolatey on this device (C:\\Program Files\\Fieldkit\\bin\\choco.exe) and stopped. Agent 0.1.36 and later installs IT-Kajigger's own Chocolatey next to it: update this device's agent.";
+const OTHER_CHOCO = "Chocolatey could not be installed: its installer found another product's copy of Chocolatey on this device (C:\\Program Files\\Fieldkit\\bin\\choco.exe) and stopped. Update this device's agent: from 0.1.36 it installs IT-Kajigger's own Chocolatey beside the other copy.";
 const OUT_OF_STEP = "Chocolatey's packages on this device are out of step: notepadplusplus 8.8.9 requires notepadplusplus.install 8.8.9, but notepadplusplus.install 8.9.7 is installed, and Chocolatey installs nothing until that is fixed. Updating notepadplusplus usually fixes it; then try again.";
 type DemoFailure = {
   device_id: number; device_name: string; client_id: number; client_name: string; online: boolean; action: string; package: string; version: null;

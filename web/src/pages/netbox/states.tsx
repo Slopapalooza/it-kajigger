@@ -33,7 +33,7 @@ export function NotConfigured() {
     >
       Sites, racks, devices, IP addresses, and circuits are read live from your NetBox. Add the NetBox address and an API token to start
       working with them here.
-      {!isAdmin && <span className="mt-2 block text-ink-500">Ask an administrator to set this up under Administration, NetBox integration.</span>}
+      {!isAdmin && <span className="mt-2 block text-ink-500">Ask an administrator to set this up under Administration › NetBox integration.</span>}
     </StateCard>
   );
 }

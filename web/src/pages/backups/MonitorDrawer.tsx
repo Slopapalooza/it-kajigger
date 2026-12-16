@@ -8,7 +8,7 @@ import { Link } from "react-router";
 import { Badge, Button, Card, cx, DL, Drawer, ErrorNote, HelpTip, Input, Loading, MetaList, Select, Tabs, Textarea, useFeedback } from "@/components/ui";
 import { api, errorMessage, type List } from "@/lib/api";
 import { fmtBytes, fmtDateTime, fmtDuration, plural } from "@/lib/format";
-import { useCan, useInvalidate, useScope } from "@/lib/scope";
+import { useCan, useInvalidate, useMode, useScope } from "@/lib/scope";
 import { CopyField } from "@/pages/automation/shared";
 import { alertHref } from "@/pages/rmm/AlertDrawer";
 import { Ago, dash } from "@/pages/rmm/parts";
@@ -77,6 +77,8 @@ function MonitorActions({ m, onEdit, onDeleted }: { m: BackupMonitor; onEdit: (m
 
 function Overview({ m }: { m: BackupMonitor }) {
   const scope = useScope();
+  // Single company mode has one client, the company: naming it adds nothing.
+  const { single } = useMode();
   const canWrite = useCan("devices.manage");
   const { toast } = useFeedback();
   const invalidate = useInvalidate();
@@ -110,10 +112,15 @@ function Overview({ m }: { m: BackupMonitor }) {
         </div>
       </div>
       <DL items={[
-        ["Client", <Link to={`/c/${m.client_id}/backups`} className="text-brand-700 hover:underline">{m.client_name}</Link>],
+        ["Client", single ? null : <Link to={`/c/${m.client_id}/backups`} className="text-brand-700 hover:underline">{m.client_name}</Link>],
         ["Source", m.source_name],
         ["Job", m.job_match || <span className="text-ink-500">Every job</span>],
-        ["Last result", m.last_result_at ? <span className="flex items-center gap-2"><StatusBadge status={m.last_status} /><Ago ts={m.last_result_at} /></span> : dash],
+        ["Last result", m.last_result_at ? (
+          <span className="flex flex-wrap items-center gap-2">
+            <StatusBadge status={m.last_status} /><Ago ts={m.last_result_at} />
+            {/* A monitor that watches more than one job: which one the result came from. */}
+            {m.last_job && m.last_job.toLowerCase() !== m.job_match.trim().toLowerCase() && <span className="text-ink-600">· {m.last_job}</span>}
+          </span>) : dash],
         ["Last successful backup", m.last_success_at ? <span title={fmtDateTime(m.last_success_at)}><Ago ts={m.last_success_at} /></span> : <span className="text-red-700">Never</span>],
         ["Last message", m.last_message || dash],
         ["Last size", m.last_size_bytes != null ? fmtBytes(m.last_size_bytes) : dash],
@@ -122,7 +129,7 @@ function Overview({ m }: { m: BackupMonitor }) {
         ["Collected by", m.agent_enabled ? (
           <span className="flex flex-wrap items-center gap-2">
             {m.agent_device_id ? <Link to={scope.to(`/devices/${m.agent_device_id}`)} className="text-brand-700 hover:underline">{m.agent_device_name}</Link> : dash}
-            <span className="text-ink-500">every {m.agent_every_minutes} minutes{m.agent_last_run_at && <>, last <Ago ts={m.agent_last_run_at} /></>}</span>
+            <span className="text-ink-500">every {m.agent_every_minutes % 60 === 0 ? plural(m.agent_every_minutes / 60, "hour") : `${m.agent_every_minutes} minutes`}{m.agent_last_run_at && <>, last <Ago ts={m.agent_last_run_at} /></>}</span>
             {canWrite && <Button size="sm" variant="secondary" icon={RefreshCcw} onClick={() => void collect()}>Collect now</Button>}
           </span>) : null],
         ["SNMP traps relayed by", m.snmp_enabled && m.snmp_relay_device_id ? (
@@ -133,12 +140,20 @@ function Overview({ m }: { m: BackupMonitor }) {
         ["Protected devices", m.devices.length ? (
           <span className="flex flex-wrap gap-1.5">{m.devices.map((d) => <Link key={d.id} to={scope.to(`/devices/${d.id}`)} className="rounded bg-ink-100 px-1.5 text-[12.5px] text-ink-800 hover:bg-ink-200">{d.name}</Link>)}</span>
         ) : dash],
-        ["Alerts", [m.alert_failure && (m.failures_to_alert > 1 ? `after ${m.failures_to_alert} failures in a row` : "on failure"), m.alert_missed && "when missed",
-          m.alert_warning && "on warnings"].filter(Boolean).join(", ") + ` · ${m.severity}${m.create_ticket ? " · opens a ticket" : ""}${m.notify ? "" : " · no notifications"}`],
+        ["Alerts", alertsText(m)],
         ["Notes", m.notes ? <span className="whitespace-pre-wrap">{m.notes}</span> : null],
       ].filter(([, v]) => v !== null) as [ReactNode, ReactNode][]} />
     </div>
   );
+}
+
+/** "On failure, when missed · Major severity · opens a ticket", or "None" when every alert is off. */
+function alertsText(m: BackupMonitor) {
+  const when = [m.alert_failure && (m.failures_to_alert > 1 ? `after ${m.failures_to_alert} failures in a row` : "on failure"), m.alert_missed && "when missed",
+    m.alert_warning && "on warnings"].filter(Boolean).join(", ");
+  if (!when) return "None";
+  return [when[0]!.toUpperCase() + when.slice(1), `${m.severity[0]!.toUpperCase()}${m.severity.slice(1)} severity`, m.create_ticket && "opens a ticket",
+    !m.notify && "no notifications"].filter(Boolean).join(" · ");
 }
 
 function History({ m }: { m: BackupMonitor }) {
@@ -257,15 +272,20 @@ function SetupTab({ m }: { m: BackupMonitor }) {
   if (isLoading || !data) return <Loading />;
   const s = revealed ?? data;
   const order: Channel[] = [...s.channels].sort((a, b) => Number(!!s[b]?.enabled) - Number(!!s[a]?.enabled));
+  const secrets = [s.channels.includes("webhook") && "webhook URL", s.channels.includes("snmp") && "community string"].filter(Boolean) as string[];
+  // Only worth saying when a channel in use has a script that names the job.
+  const namesJob = order.some((c) => s[c]?.enabled && s[c]!.steps.some((st) => `${st.text}${st.code ?? ""}`.includes("YOUR JOB NAME")));
   return (
     <div className="space-y-4">
-      {!s.revealed && canWrite && (s.channels.includes("webhook") || s.channels.includes("snmp")) && (
+      {!s.revealed && canWrite && secrets.length > 0 && (
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-ink-200 bg-ink-50 px-3 py-2">
-          <p className="text-[13px] text-ink-700">The webhook URL and community string are hidden. Showing them fills them into the scripts below (and is recorded in the audit log).</p>
-          <Button size="sm" variant="primary" icon={Eye} onClick={() => void reveal()}>Show URL and scripts</Button>
+          <p className="text-[13px] text-ink-700">
+            The {secrets.join(" and ")} {secrets.length > 1 ? "are" : "is"} hidden. Showing {secrets.length > 1 ? "them fills them" : "it fills it"} into the scripts below, and is recorded in the audit log.
+          </p>
+          <Button size="sm" variant="primary" icon={Eye} onClick={() => void reveal()}>Show {s.channels.includes("webhook") ? "URL" : "community"} and scripts</Button>
         </div>
       )}
-      {s.job_missing && (
+      {s.job_missing && namesJob && (
         <p className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[13px] text-amber-900">
           <AlertTriangle className="mt-0.5 size-4 shrink-0" />This monitor takes every job, so scripts that name a job say YOUR JOB NAME: set the job on the monitor to fill it in, or edit the scripts.
         </p>

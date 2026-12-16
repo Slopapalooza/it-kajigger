@@ -107,7 +107,7 @@ export const NAV: NavSection[] = [
       { label: "Patching", path: "/patching", icon: RefreshCcw, badge: "patches_failed", keywords: "updates patches windows update third-party chocolatey kb" },
       { label: "Approval rules", path: "/patching?tab=auto-approve", icon: RefreshCcw, searchOnly: true, keywords: "patch auto approve blocked updates rules" },
       { label: "Antivirus", path: "/antivirus", icon: ShieldAlert, badge: "active_threats" },
-      { label: "Backups", path: "/backups", icon: DatabaseBackup, keywords: "backup monitors settings email snmp" },
+      { label: "Backups", path: "/backups", icon: DatabaseBackup, keywords: "backup monitors email webhook snmp traps unmatched results sql server veeam jobs missed" },
       { label: "BitLocker", path: "/bitlocker", icon: Lock, perm: "devices.view", keywords: "bitlocker keys recovery keys key id recovery screen drive encryption disk encryption tpm" },
       { label: "BitLocker ready", path: "/bitlocker?tab=ready", icon: Lock, perm: "devices.view", searchOnly: true,
         keywords: "turn on enable bitlocker encrypt drives prerequisites not encrypted unprotected" },
@@ -267,7 +267,7 @@ export const NAV: NavSection[] = [
       { label: "Code signing", path: "/admin/code-signing", icon: Signature, admin: true, keywords: "certificates authenticode timestamp azure artifact signing trusted signing publishers" },
       { label: "Agent updates", path: "/admin/agent-updates", icon: CircleFadingArrowUp, perm: "devices.view", keywords: "rollout pilot version" },
       { label: "Chocolatey packages", path: "/admin/packages", icon: PackageCheck, admin: true, keywords: "software catalog choco install" },
-      { label: "Backup monitoring", path: "/admin/backups", icon: DatabaseBackup, admin: true, keywords: "backups snmp traps trap receiver email address monitor defaults alert severity tickets" },
+      { label: "Backup monitoring", path: "/admin/backups", icon: DatabaseBackup, admin: true, keywords: "backups snmp traps trap receiver shared backup email address new monitor defaults alert severity tickets time zone" },
       // The kill switches live on the workspaces page (one place to change them); this is the Administration way in.
       { label: "Ghost Shell", path: "/ghost-workspaces", icon: Ghost, admin: true, keywords: "kill switch host tools terminal ghost shell settings" },
       { heading: "Service desk" },

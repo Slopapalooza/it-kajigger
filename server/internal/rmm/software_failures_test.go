@@ -35,8 +35,8 @@ func TestSoftwareFailureReason(t *testing.T) {
 		{"7zip", "failed", notFound, other, "0.1.35", `another product's copy of Chocolatey on this device (C:\Program Files\Other\bin\choco.exe)`},
 		{"7zip", "failed", notFound, "", "0.1.35", "another product's copy of Chocolatey on this device and stopped"},
 		// Older agents are told to update; from 0.1.36 the agent installs its own copy, so that advice would be wrong.
-		{"7zip", "failed", notFound, other, "0.1.35", "and stopped. Agent 0.1.36 and later installs IT-Kajigger's own Chocolatey next to it: update this device's agent."},
-		{"7zip", "failed", notFound, other, "", "update this device's agent"},
+		{"7zip", "failed", notFound, other, "0.1.35", "and stopped. Update this device's agent: from 0.1.36 it installs IT-Kajigger's own Chocolatey beside the other copy."},
+		{"7zip", "failed", notFound, other, "", "Update this device's agent"},
 		{"zoom", "timeout", "timed out", "", "0.1.35", "ran longer than its time limit"},
 		{"zoom", "failed", "exit code 1603", failures, "0.1.35", "Exit code 1603: Error while running"},
 		{"vlc", "failed", "exit code 1", failures, "0.1.35", "exit code 1"},

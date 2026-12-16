@@ -94,7 +94,7 @@ func softwareFailureReason(pkg, status, jobErr, output, agentVersion string) str
 		}
 		reason := "Chocolatey could not be installed: its installer found another product's copy of Chocolatey on this device" + where + " and stopped."
 		if cmpVersion(agentVersion, chocoOwnCopyAgent) < 0 {
-			reason += " Agent " + chocoOwnCopyAgent + " and later installs IT-Kajigger's own Chocolatey next to it: update this device's agent."
+			reason += " Update this device's agent: from " + chocoOwnCopyAgent + " it installs IT-Kajigger's own Chocolatey beside the other copy."
 		}
 		return reason
 	case status == "timeout":
