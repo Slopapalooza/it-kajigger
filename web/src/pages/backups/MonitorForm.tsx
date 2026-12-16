@@ -5,7 +5,7 @@ import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from "re
 import { LookupSelect } from "@/components/form";
 import { Badge, Button, Checkbox, cx, ErrorNote, Field, HelpTip, Input, Modal, Select, Spinner, Switch, Textarea, useFeedback } from "@/components/ui";
 import { api, errorMessage } from "@/lib/api";
-import { useCan, useInvalidate, useScope } from "@/lib/scope";
+import { useCan, useInvalidate, useMode, useScope } from "@/lib/scope";
 import { DevicePickerDialog, deviceLabel, type PickedDevice } from "@/pages/automation/DevicePicker";
 import { Ago } from "@/pages/rmm/parts";
 import { BUILT_IN_DEFAULTS, useBackupSettings, type BackupSettings } from "./Settings";
@@ -52,6 +52,7 @@ export function MonitorForm({ open, onClose, monitor, prefill, unmatchedId, onSa
   onSaved?: (m: BackupMonitor) => void;
 }) {
   const scope = useScope();
+  const { single } = useMode();
   const { toast } = useFeedback();
   const invalidate = useInvalidate();
   const { data: sources } = useSources();
@@ -218,7 +219,8 @@ export function MonitorForm({ open, onClose, monitor, prefill, unmatchedId, onSa
             <Field label="Monitor name" required>
               <Input value={form.name} maxLength={200} required onChange={(e) => set({ name: e.target.value })} placeholder="File server nightly" />
             </Field>
-            <Field label={src?.job_label ?? "Job"} hint={src?.job_hint ?? "The job as the product names it. Leave it empty for every job. * is a wildcard."}>
+            <Field label={src?.job_label ?? "Job"} hint={src?.job_hint ?? "The job as the product names it."}
+              help="Empty watches every job. * stands for any text, as in Nightly*. Case does not matter.">
               <Input value={form.job_match} maxLength={200} onChange={(e) => set({ job_match: e.target.value })} placeholder="Every job" />
             </Field>
           </div>
@@ -229,7 +231,8 @@ export function MonitorForm({ open, onClose, monitor, prefill, unmatchedId, onSa
             <div className="space-y-3">
               {supports("email") && (
                 <ChannelBox channel="email" on={form.email_enabled} onChange={(v) => set({ email_enabled: v })}
-                  text={monitor?.email_address ? <>Email sent to <span className="font-mono">{monitor.email_address}</span> belongs to this monitor.</> : "Email to this monitor's own address (shown once it is created) belongs to it."}>
+                  text={monitor?.email_address ? <>Email sent to <span className="font-mono">{monitor.email_address}</span> belongs to this monitor.</>
+                    : monitor ? "This monitor gets its own address once ticket email is set up." : "Email to this monitor's own address (shown once it is created) belongs to it."}>
                   <Field label="Also take email from" hint="Optional: a sender address or @domain." help={src.key === "generic"
                     ? "Email from this sender to the shared backup address also counts for this monitor, when the rules recognize it and its job matches."
                     : "Email from this sender to any ticket mailbox address also counts for this monitor, when the rules recognize it and its job matches."}>
@@ -298,6 +301,11 @@ export function MonitorForm({ open, onClose, monitor, prefill, unmatchedId, onSa
                       </div>
                     </Field>
                   </div>
+                  {src.key === "sql_server" && (
+                    <p className="mt-2 text-[12.5px] text-amber-800">
+                      SQL Server does not let the agent (SYSTEM) read job and backup history until you run the script on this monitor's Setup tab, once on each instance.
+                    </p>
+                  )}
                   {src.lists_jobs && agentDevice && (
                     <DeviceJobPicker deviceId={agentDevice.id} deviceName={agentDevice.name} source={src.key} value={form.job_match}
                       onPick={(job) => setForm((f) => ({
@@ -354,7 +362,7 @@ export function MonitorForm({ open, onClose, monitor, prefill, unmatchedId, onSa
           )}
         </Section>
 
-        <Section title="Alerts" help="Alerts are raised for the monitor's client and resolve themselves when the backup is healthy again.">
+        <Section title="Alerts" help="An alert resolves itself when the backup is healthy again.">
           <div className="grid gap-2">
             <div className="flex flex-wrap items-center gap-2">
               <Checkbox label="Alert when a backup fails" checked={form.alert_failure} onChange={(v) => set({ alert_failure: v })} />
@@ -366,17 +374,18 @@ export function MonitorForm({ open, onClose, monitor, prefill, unmatchedId, onSa
                 </span>
               )}
             </div>
-            <Checkbox label="Alert when a due result is missed, or results cannot arrive (a relay problem)" checked={form.alert_missed} onChange={(v) => set({ alert_missed: v })} />
+            <Checkbox label="Alert when a due result is missed or cannot arrive" checked={form.alert_missed} onChange={(v) => set({ alert_missed: v })}
+              help="Cannot arrive: the agent that relays the monitor's SNMP traps is offline or cannot listen." />
             <Checkbox label="Alert on warnings" checked={form.alert_warning} onChange={(v) => set({ alert_warning: v })} />
           </div>
           <div className="flex flex-wrap items-end gap-x-6 gap-y-3">
-            <Field label="Severity" className="w-48">
+            <Field label="Alert severity" className="w-48">
               <Select value={form.severity} onChange={(e) => set({ severity: e.target.value })}>
                 {SEVERITIES.map((s) => <option key={s} value={s}>{s[0]!.toUpperCase() + s.slice(1)}</option>)}
               </Select>
             </Field>
             <div className="flex h-9 items-center"><Switch checked={form.notify} onChange={(v) => set({ notify: v })} label="Send notifications" help="Alerts go to the alert notification channels whose minimum severity they meet." /></div>
-            <div className="flex h-9 items-center"><Switch checked={form.create_ticket} onChange={(v) => set({ create_ticket: v })} label="Open a ticket" help="Each new alert opens a ticket for the client." /></div>
+            <div className="flex h-9 items-center"><Switch checked={form.create_ticket} onChange={(v) => set({ create_ticket: v })} label="Open a ticket" help={`Each new alert opens a ticket for the ${single ? "company" : "client"}.`} /></div>
           </div>
         </Section>
 
@@ -461,13 +470,17 @@ function DeviceJobPicker({ deviceId, deviceName, source, value, onPick }: {
   return (
     <div className="mt-3 rounded-md border border-ink-200 bg-white px-3 py-2.5">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="text-[12.5px] font-medium text-ink-700">
-          Choose from {deviceName}
+        <div className="flex items-center gap-1 text-[12.5px] font-medium text-ink-700">
+          Jobs on {deviceName}
           {data?.collected_at && <span className="font-normal text-ink-500"> · listed <Ago ts={data.collected_at} /></span>}
+          <HelpTip>
+            As the device's report script last listed them. Choosing one fills in the job above.
+            {source === "sql_server" && " A \"Database\" entry watches that database's full and differential backups instead of a SQL Server Agent job."}
+          </HelpTip>
         </div>
         {canWrite && data && (
           <Button size="sm" variant="ghost" icon={RefreshCcw} disabled={data.pending || asking} onClick={() => void ask()}>
-            {data.collected_at ? "List again" : `Ask ${deviceName}`}
+            {data.collected_at ? "List again" : "List jobs"}
           </Button>
         )}
       </div>
@@ -483,9 +496,7 @@ function DeviceJobPicker({ deviceId, deviceName, source, value, onPick }: {
           )}
           {!data.pending && data.problem && <p className="mt-1 text-[12.5px] text-amber-800">{data.problem}</p>}
           {!data.pending && !data.collected_at && !data.problem && (
-            <p className="mt-1 text-[12.5px] text-ink-500">
-              {canWrite ? `IT-Kajigger has not seen this device's jobs yet. Ask ${deviceName} to list them.` : "IT-Kajigger has not seen this device's jobs yet."}
-            </p>
+            <p className="mt-1 text-[12.5px] text-ink-500">No job list from {deviceName} yet.</p>
           )}
           {data.collected_at && jobs.length === 0 && !data.pending && <p className="mt-1 text-[12.5px] text-ink-500">{deviceName} listed no jobs.</p>}
           {jobs.length > 0 && (
@@ -493,22 +504,39 @@ function DeviceJobPicker({ deviceId, deviceName, source, value, onPick }: {
               {jobs.length > 12 && <Input value={filter} onChange={(e) => setFilter(e.target.value)} placeholder={`Find among ${jobs.length}`} className="max-w-xs" />}
               <div className="flex flex-wrap gap-1.5">
                 <button type="button" aria-pressed={!current} className={chip(!current)} onClick={() => onPick("")}>Every job</button>
-                {shown.map((j) => (
-                  <button key={j.name} type="button" aria-pressed={current === j.name.toLowerCase()} className={chip(current === j.name.toLowerCase())}
-                    onClick={() => onPick(j.name)}>
-                    {j.name}
-                    {(j.type || j.scheduled === false) && (
-                      <span className="ml-1 text-ink-500">{[j.type, j.scheduled === false ? "not scheduled" : ""].filter(Boolean).join(" · ")}</span>
-                    )}
-                  </button>
-                ))}
               </div>
+              {/* One row per job type (SQL Server: agent jobs, then databases), so the type is not repeated on every chip. */}
+              {groupByType(shown).map(([type, list]) => (
+                <div key={type} className="space-y-1">
+                  {type && <div className="text-[11.5px] font-medium text-ink-500">{type}</div>}
+                  <div className="flex flex-wrap gap-1.5">
+                    {list.map((j) => (
+                      <button key={j.name} type="button" aria-pressed={current === j.name.toLowerCase()} className={chip(current === j.name.toLowerCase())}
+                        onClick={() => onPick(j.name)}>
+                        {j.name}
+                        {j.scheduled === false && <span className="ml-1 text-ink-500">· not scheduled</span>}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ))}
             </div>
           )}
         </>
       )}
     </div>
   );
+}
+
+type DeviceJob = DeviceBackupJobs["jobs"][number];
+
+/** Jobs by type, headed by the plural type ("SQL Server Agent jobs"), in the order each type first appears; SQL
+ * Server's databases (type "Database") come after its jobs. Jobs without a type come under "". */
+function groupByType(jobs: DeviceJob[]): [string, DeviceJob[]][] {
+  const groups = new Map<string, DeviceJob[]>();
+  for (const j of jobs) groups.set(j.type ?? "", [...(groups.get(j.type ?? "") ?? []), j]);
+  const plural = (t: string) => (!t || /s$/i.test(t) ? t : /[^aeiou]y$/i.test(t) ? `${t.slice(0, -1)}ies` : `${t}s`);
+  return [...groups.entries()].sort(([a], [b]) => Number(a === "Database") - Number(b === "Database")).map(([t, list]) => [plural(t), list]);
 }
 
 /** The device picker, limited to the monitor's client. */

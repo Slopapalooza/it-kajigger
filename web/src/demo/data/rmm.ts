@@ -1050,6 +1050,8 @@ type Day = { date: string; status: "success" | "warning" | "failed" | "missed" |
 type MonitorSeed = {
   id: number; client: number; name: string; source: string; source_name: string; job_match: string; channel: "email" | "webhook" | "agent"; device: DemoDevice;
   health: string; health_reason: string; sizeGb: number; minutes: number; days: Day["status"][]; message: string;
+  /** For a monitor that watches every job: the jobs its results come from, in turn. */
+  jobs?: string[];
 };
 const okDays = (n: number): Day["status"][] => Array.from({ length: n }, () => "success" as const);
 const monitorSeeds: MonitorSeed[] = [
@@ -1060,8 +1062,9 @@ const monitorSeeds: MonitorSeed[] = [
   { id: 3, client: 3, name: "Offsite copy of BWL-FS01", source: "generic", source_name: "Generic (your own rules)", job_match: "FS01 offsite", channel: "email", device: BWL_FS01,
     health: "failed", health_reason: "The last result failed.", sizeGb: 846, minutes: 141, days: [...okDays(11), "warning", "success", "failed"],
     message: "Job finished with errors: 2 files could not be read because they were in use." },
-  { id: 4, client: 2, name: "DentaChart database", source: "sql_server", source_name: "Microsoft SQL Server", job_match: "DentaChart full backup", channel: "webhook", device: HVD_APP01,
-    health: "ok", health_reason: "", sizeGb: 22, minutes: 5, days: [...okDays(6), "warning", ...okDays(7)], message: "The job succeeded." },
+  { id: 4, client: 2, name: "DentaChart SQL Server", source: "sql_server", source_name: "Microsoft SQL Server", job_match: "", channel: "agent", device: HVD_APP01,
+    health: "ok", health_reason: "", sizeGb: 22, minutes: 5, days: [...okDays(6), "warning", ...okDays(7)], message: "The job succeeded.",
+    jobs: ["DentaChart full backup", "Database DentaChart"] },
 ];
 type Run = { id: number; status: string; channel: string; job: string; started_at: string | null; finished_at: string | null; received_at: string; size_bytes: number | null; duration_seconds: number | null; message: string; has_raw: boolean };
 const runsByMonitor = new Map<number, Run[]>();
@@ -1072,7 +1075,7 @@ for (const m of monitorSeeds) {
     const started = iso(-ago * 86400 - 9 * 3600 - m.id * 600);
     const finished = after(started, m.minutes * 60);
     runs.push({
-      id: m.id * 100 + i, status: status === "none" || status === "missed" ? "failed" : status, channel: m.channel, job: m.job_match || "Daily backup",
+      id: m.id * 100 + i, status: status === "none" || status === "missed" ? "failed" : status, channel: m.channel, job: m.jobs ? m.jobs[i % m.jobs.length]! : m.job_match || "Daily backup",
       started_at: started, finished_at: finished, received_at: after(finished, 20), size_bytes: Math.round((m.sizeGb + i * 0.7) * GB), duration_seconds: m.minutes * 60,
       message: status === "success" ? m.message : status === "warning" ? "Completed with warnings: 1 file was skipped because it was locked." : m.message, has_raw: false,
     });
@@ -1099,9 +1102,41 @@ function monitorRow(m: MonitorSeed) {
   };
 }
 const emptyRules = { failure: [], warning: [], success: [], otherwise: "warning" };
+/** The line-of-business database on each client's SQL Server, for the job list a device reports. */
+const sqlApp: Record<string, string> = { HVD: "DentaChart", SRA: "Ledgerline" };
+const SQL_GRANT = `-- Lets the IT-Kajigger agent (running as SYSTEM) read SQL Server Agent job history and backup history.
+USE [master];
+IF NOT EXISTS (SELECT 1 FROM sys.server_principals WHERE name = N'NT AUTHORITY\\SYSTEM')
+    CREATE LOGIN [NT AUTHORITY\\SYSTEM] FROM WINDOWS;
+USE [msdb];
+IF NOT EXISTS (SELECT 1 FROM sys.database_principals WHERE name = N'NT AUTHORITY\\SYSTEM')
+    CREATE USER [NT AUTHORITY\\SYSTEM] FOR LOGIN [NT AUTHORITY\\SYSTEM];
+ALTER ROLE SQLAgentReaderRole ADD MEMBER [NT AUTHORITY\\SYSTEM];
+GRANT SELECT ON dbo.backupset TO [NT AUTHORITY\\SYSTEM];`;
+/** A shortened Setup tab: the address or URL, and the steps that matter for the demo's monitors. */
+function backupSetup(m: MonitorSeed) {
+  const src = backupSources.find((s) => s.key === m.source)!;
+  const row = monitorRow(m);
+  const url = "https://kajigger.brightline-it.example/api/v1/public/backup-hooks/••••••••";
+  const job = m.job_match || "YOUR JOB NAME";
+  const out: Record<string, unknown> = { source: src.key, source_name: src.name, channels: src.channels, revealed: false, job_missing: !m.job_match };
+  for (const ch of src.channels) {
+    const enabled = ch === m.channel;
+    if (ch === "email") out.email = { enabled, address: row.email_address, shared: "backups@kajigger.brightline-it.example", sender: row.email_from, steps: [{ text: "Send the backup product's job notifications to this address, successes too, so a missing success shows as missed." }] };
+    if (ch === "webhook") out.webhook = { enabled, url, steps: [{ title: "Test it", text: "Run this in PowerShell on the backup server to send a test success.", lang: "powershell", code: `Invoke-RestMethod -Method Post -Uri '${url}' -Body @{ status = 'success'; job = '${job}'; message = 'Test from ' + $env:COMPUTERNAME }` }] };
+    if (ch === "agent") out.agent = {
+      enabled, script: (src as { agent_script?: string }).agent_script ?? "", device_id: row.agent_device_id, every_minutes: 240,
+      steps: src.key === "sql_server"
+        ? [{ text: 'Choose the SQL Server as the device that collects. The agent runs "Report backup status: SQL Server", which reports each SQL Server Agent job\'s last run and each database\'s last full or differential backup ("Database <name>").' },
+          { title: "Let the agent read msdb", text: "The agent runs as SYSTEM, which cannot read job history by default. Run this once on each SQL Server instance.", lang: "sql", code: SQL_GRANT }]
+        : [{ text: "Choose the backup server as the device that collects. The agent reads its backup event log." }],
+    };
+  }
+  return out;
+}
 const backupSources = [
   { key: "windows_server_backup", name: "Windows Server Backup", platform: "Windows", summary: "The agent reads the backup event log on the server.", channels: ["agent", "webhook"], job_label: "Backup", job_hint: "Leave empty for every backup on the server.", schedule: { type: "interval", hours: 26 }, webhook: emptyRules },
-  { key: "sql_server", name: "Microsoft SQL Server", platform: "Windows", summary: "A report step added to each backup job posts the result.", channels: ["webhook", "agent", "email"], job_label: "Agent job", job_hint: "The SQL Server Agent job name.", agent_script: "Report backup status: SQL Server", agent_product: "SQL Server", lists_jobs: true, schedule: { type: "interval", hours: 26 }, webhook: emptyRules, email: emptyRules },
+  { key: "sql_server", name: "Microsoft SQL Server", platform: "Windows", summary: "SQL Server Agent backup jobs and database backups: by job steps that call a webhook, the job's notification email, or the agent reading msdb.", channels: ["webhook", "agent", "email"], job_label: "Job or database", job_hint: 'The SQL Server Agent job name (for example "DatabaseBackup - USER_DATABASES - FULL"). With the agent you can also watch one database\'s backups: "Database Sales".', agent_script: "Report backup status: SQL Server", agent_product: "SQL Server", lists_jobs: true, schedule: { type: "interval", hours: 26 }, webhook: emptyRules, email: emptyRules },
   { key: "generic", name: "Generic (your own rules)", platform: "Any", summary: "Anything that can send an email, a webhook, or an SNMP trap, with your own rules.", channels: ["email", "webhook"], job_label: "Job", job_hint: "Text that identifies the job in the message.", schedule: { type: "interval", hours: 26 }, email: emptyRules, webhook: emptyRules },
 ];
 
@@ -2121,17 +2156,20 @@ export function register() {
     const runs = runsByMonitor.get(find(monitorSeeds, c.params.id!, "backup monitor").id)!;
     return { ...find(runs, c.params.run!, "result"), raw: "" };
   });
-  get("/rmm/backups/:id/setup", () => { throw unavailable("Backup setup instructions"); });
+  get("/rmm/backups/:id/setup", (c) => backupSetup(find(monitorSeeds, c.params.id!, "backup monitor")));
+  on("POST", "/rmm/backups/:id/setup/reveal", () => { throw unavailable("Showing the webhook URL"); });
   on("POST", "/rmm/backups/:id/collect", () => { throw unavailable("Collecting backup results"); });
   // The jobs a device's SQL Server has, as its last collection listed them.
   get("/rmm/devices/:id/backup-jobs", (c) => {
     const d = find(devices, c.params.id!, "device");
     const host = d.hostname;
+    const app = sqlApp[host.split("-")[0]!] ?? host.split("-")[0]!;
     return {
       device_id: d.id, device_name: host, online: d.online, source: c.query.get("source") ?? "", collected_at: hoursAgo(1.5), pending: false, problem: "",
       jobs: [
-        { name: "Database master", type: "Database" }, { name: "Database msdb", type: "Database" }, { name: `Database ${host.split("-")[0]}`, type: "Database" },
-        { name: "Nightly full backup", type: "SQL Server Agent job", scheduled: true }, { name: "Transaction log backup", type: "SQL Server Agent job", scheduled: true },
+        { name: `${app} full backup`, type: "SQL Server Agent job", scheduled: true }, { name: "Database master", type: "Database" },
+        { name: "Database msdb", type: "Database" }, { name: `Database ${app}`, type: "Database" },
+        { name: "Index maintenance", type: "SQL Server Agent job", scheduled: false }, { name: "Transaction log backup", type: "SQL Server Agent job", scheduled: true },
       ],
     };
   });

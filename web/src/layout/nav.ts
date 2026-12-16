@@ -108,7 +108,7 @@ export const NAV: NavSection[] = [
       { label: "Auto approve rules", path: "/patching?tab=auto-approve", icon: RefreshCcw, searchOnly: true, keywords: "approval rules patch auto approve automatic updates" },
       { label: "Blocked updates", path: "/patching?tab=blocked", icon: RefreshCcw, searchOnly: true, keywords: "approval rules patch block reject never install updates" },
       { label: "Antivirus", path: "/antivirus", icon: ShieldAlert, badge: "active_threats" },
-      { label: "Backups", path: "/backups", icon: DatabaseBackup, keywords: "backup monitors settings email snmp sql server agent jobs" },
+      { label: "Backups", path: "/backups", icon: DatabaseBackup, keywords: "backup monitors settings email snmp sql server agent jobs webhook traps unmatched results veeam missed" },
       { label: "BitLocker", path: "/bitlocker", icon: Lock, perm: "devices.view", keywords: "bitlocker keys recovery keys key id recovery screen drive encryption disk encryption tpm" },
       { label: "BitLocker ready", path: "/bitlocker?tab=ready", icon: Lock, perm: "devices.view", searchOnly: true,
         keywords: "turn on enable bitlocker encrypt drives prerequisites not encrypted unprotected" },
@@ -274,7 +274,7 @@ export const NAV: NavSection[] = [
         keywords: "agent installers install tokens revoke old installer deployment" },
       { label: "Chocolatey packages", path: "/admin/packages", icon: PackageCheck, admin: true,
         keywords: "software catalog choco install chocolatey for business c4b license package sources repository feed community" },
-      { label: "Backup monitoring", path: "/admin/backups", icon: DatabaseBackup, admin: true, keywords: "backups snmp traps trap receiver email address monitor defaults alert severity tickets" },
+      { label: "Backup monitoring", path: "/admin/backups", icon: DatabaseBackup, admin: true, keywords: "backups snmp traps trap receiver email address monitor defaults alert severity tickets shared backup new time zone" },
       // The kill switches live on the workspaces page (one place to change them); this is the Administration way in.
       { label: "Ghost Shell", path: "/ghost-workspaces", icon: Ghost, admin: true, keywords: "kill switch host tools terminal ghost shell settings" },
       { heading: "Service desk" },

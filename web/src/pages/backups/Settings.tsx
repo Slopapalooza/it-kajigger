@@ -6,7 +6,7 @@ import { useEffect, useState, type FormEvent } from "react";
 import { Link } from "react-router";
 import { Badge, Button, Card, EmptyState, ErrorNote, Field, Input, Loading, PageHeader, Select, Switch, useFeedback } from "@/components/ui";
 import { api, errorMessage } from "@/lib/api";
-import { useInvalidate, useIsAdmin } from "@/lib/scope";
+import { useInvalidate, useIsAdmin, useMode } from "@/lib/scope";
 import { SEVERITIES, TimeZoneSelect } from "./shared";
 
 export type MonitorDefaults = {
@@ -88,6 +88,7 @@ function EmailCard({ data }: { data: BackupSettings }) {
 
 function DefaultsCard({ data }: { data: BackupSettings }) {
   const { save, saving, error } = useSave();
+  const { single } = useMode();
   const saved = data.defaults ?? BUILT_IN_DEFAULTS;
   const [d, setD] = useState<MonitorDefaults>(saved);
   useEffect(() => setD(data.defaults ?? BUILT_IN_DEFAULTS), [data.defaults]);
@@ -124,7 +125,7 @@ function DefaultsCard({ data }: { data: BackupSettings }) {
           <Switch checked={d.alert_warning} onChange={(v) => set({ alert_warning: v })} label="Alert on warnings" />
           <Switch checked={d.notify} onChange={(v) => set({ notify: v })} label="Send notifications"
             help={<>Alerts go to the <Link to="/admin/notifications" className="underline">alert notification</Link> channels whose minimum severity they meet.</>} />
-          <Switch checked={d.create_ticket} onChange={(v) => set({ create_ticket: v })} label="Open a ticket" help="Each new backup alert opens a ticket for the monitor's client." />
+          <Switch checked={d.create_ticket} onChange={(v) => set({ create_ticket: v })} label="Open a ticket" help={`Each new backup alert opens a ticket for the ${single ? "company" : "monitor's client"}.`} />
         </div>
         <ErrorNote error={error} />
         <div className="flex items-center gap-2">
@@ -170,7 +171,7 @@ export default function BackupSettingsPage() {
   if (!isAdmin) return <EmptyState icon={ShieldAlert} title="Administrators only">Backup monitoring settings are managed by administrators.</EmptyState>;
   return (
     <>
-      <PageHeader icon={DatabaseBackup} title="Backup monitoring" actions={<Link to="/backups"><Button icon={DatabaseBackup}>Backup monitors</Button></Link>} />
+      <PageHeader icon={DatabaseBackup} title="Backup monitoring" actions={<Link to="/backups"><Button icon={DatabaseBackup}>Backups</Button></Link>} />
       {error ? <ErrorNote error={error} /> : isLoading || !data ? <Loading /> : (
         <div className="grid max-w-3xl gap-4">
           <EmailCard data={data} />
