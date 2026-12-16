@@ -14,6 +14,8 @@ type Business = { license: License | null; sources: Source[]; community: boolean
 type SourceIn = { name: string; url: string; priority: number; username: string; password?: string };
 
 const KEY = ["rmm-choco-business"];
+/** The license and the package sources: own sources work without a license too. */
+const TITLE = "License and package sources";
 const toIn = (s: Source): SourceIn => ({ name: s.name, url: s.url, priority: s.priority, username: s.username });
 
 function SourceDialog({ open, source, others, onClose, onSave }: {
@@ -125,15 +127,35 @@ export function ChocoBusinessCard() {
     }
   };
 
-  if (data.error) return <Card title="Chocolatey for Business"><ErrorNote error={data.error} /></Card>;
-  if (!b) return <Card title="Chocolatey for Business"><Loading /></Card>;
+  const removeSource = async (s: Source) => {
+    if (!b || !(await confirm({
+      title: `Remove the package source ${s.name}?`,
+      message: `Devices stop using it with their next Chocolatey job, and packages only it offers can no longer be installed or updated.${s.has_password ? " Its saved password is deleted." : ""}`,
+      confirmLabel: "Remove source", danger: true,
+    }))) return;
+    await save(b.sources.filter((x) => x !== s).map(toIn), b.community, `${s.name} removed. Devices remove it with their next Chocolatey job.`);
+  };
+  const setCommunity = async (on: boolean) => {
+    if (!b) return;
+    if (!on && !(await confirm({
+      title: "Stop using the community repository?",
+      message: b.sources.length
+        ? "Devices then install and update packages only from your own sources. Packages that are not in them can no longer be installed or updated."
+        : "You have no package sources of your own, so devices can no longer install or update any package.",
+      confirmLabel: "Stop using it", danger: true,
+    }))) return;
+    await save(b.sources.map(toIn), on, on ? "The community repository is on" : "The community repository is off");
+  };
+
+  if (data.error) return <Card title={TITLE}><ErrorNote error={data.error} /></Card>;
+  if (!b) return <Card title={TITLE}><Loading /></Card>;
   // The license runs to a calendar day: compare days, and show that day wherever the browser is.
   const expiresDay = b.license?.expires?.slice(0, 10) ?? null;
   const expired = !!expiresDay && expiresDay < new Date().toLocaleDateString("sv-SE");
   const others = (s: Source | null) => b.sources.filter((x) => x !== s);
   return (
     <Card
-      title="Chocolatey for Business"
+      title={TITLE}
       className="mb-4"
       help="For organizations with a Chocolatey for Business license, or their own package repository. Before each Chocolatey job, devices (agent 0.1.35 and later) put the license in place, install Chocolatey's licensed extension, and use these package sources. Nothing changes on devices until something here is set."
     >
@@ -148,7 +170,7 @@ export function ChocoBusinessCard() {
               {expired && <Badge tone="red" className="ml-2">Expired</Badge>}
             </span>
           ) : (
-            <span className="text-ink-600">No license. Devices use Chocolatey's free edition.</span>
+            <span className="text-ink-600">No Chocolatey for Business license. Devices use Chocolatey's free edition.</span>
           )}
           <input ref={file} type="file" accept=".xml,text/xml,application/xml" className="hidden" onChange={(e) => void upload(e.target.files?.[0])} />
           <span className="ml-auto inline-flex gap-1.5">
@@ -183,7 +205,7 @@ export function ChocoBusinessCard() {
                         <Button size="sm" variant="ghost" icon={Pencil} aria-label={`Edit ${s.name}`} onClick={() => setEditing({ source: s })} />
                         <Button
                           size="sm" variant="ghost" icon={Trash2} aria-label={`Remove ${s.name}`}
-                          onClick={() => void save(b.sources.filter((x) => x !== s).map(toIn), b.community, `${s.name} removed. Devices remove it with their next Chocolatey job.`)}
+                          onClick={() => void removeSource(s)}
                         />
                       </td>
                     </tr>
@@ -197,7 +219,7 @@ export function ChocoBusinessCard() {
         <Switch
           checked={b.community}
           disabled={busy}
-          onChange={(v) => void save(b.sources.map(toIn), v, v ? "The community repository is on" : "The community repository is off")}
+          onChange={(v) => void setCommunity(v)}
           label="Use Chocolatey's community repository"
           help={b.community ? "Packages come from the community repository and your own sources." : "Packages come only from your own sources."}
         />

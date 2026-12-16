@@ -741,7 +741,7 @@ func (m *module) portalInvite(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	if !loadPortalSettings(r.Context(), m).Enabled {
-		return httpx.Conflict("turn the portal on first (Administration > Client portal)")
+		return httpx.Conflict("turn the portal on first (Administration › Client portal)")
 	}
 	var email *string
 	if err := m.a.DB.QueryRow(r.Context(), `update contacts set portal_access = true, updated_at = now() where id = $1 and archived_at is null returning email::text`, id).Scan(&email); err != nil {

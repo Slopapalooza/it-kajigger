@@ -56,13 +56,13 @@ const (
 
 // CompanyPlaceholders are available in every template.
 var CompanyPlaceholders = []Placeholder{
-	{"company_name", "Your company name (Administration > Settings > Company)", "Northwind IT"},
+	{"company_name", "Your company name (Administration › Settings › Company)", "Northwind IT"},
 	{"company_phone", "Your support phone number", "+1 555 010 0199"},
 	{"company_email", "Your support email address", "support@northwind.example"},
 	{"company_website", "Your website", "northwind.example"},
 }
 
-const signatureNote = "Ticket email signature (Administration > Ticket email)"
+const signatureNote = "Ticket email signature (Administration › Ticket email)"
 
 var ticketPlaceholders = []Placeholder{
 	{"ticket_number", "Ticket number", "1042"},
@@ -197,7 +197,7 @@ var Templates = []Template{
 			{"first_name", "Contact's first name", "Dana"},
 			{"contact_name", "Contact's full name", "Dana Whitfield"},
 			{"client_name", "Client name", "Contoso Dental"},
-			{"portal_title", "Portal title (Administration > Client portal), else \"our support portal\"", "Northwind IT support"},
+			{"portal_title", "Portal title (Administration › Client portal), else \"our support portal\"", "Northwind IT support"},
 			{"link", "One-time sign-in link", "https://rmm.northwind.example/portal/login?token=kjp_sample"},
 		},
 		Required: []string{"link"},
@@ -212,14 +212,14 @@ var Templates = []Template{
 			{"first_name", "Contact's first name", "Dana"},
 			{"contact_name", "Contact's full name", "Dana Whitfield"},
 			{"client_name", "Client name", "Contoso Dental"},
-			{"portal_title", "Portal title (Administration > Client portal), else \"our support portal\"", "Northwind IT support"},
+			{"portal_title", "Portal title (Administration › Client portal), else \"our support portal\"", "Northwind IT support"},
 			{"link", "One-time sign-in link", "https://rmm.northwind.example/portal/login?token=kjp_sample"},
 		},
 		Required: []string{"link"},
 	},
 	{
 		Key: "alert", Name: "Alert notification", Group: "Alerts",
-		Description: "Sent by email notification channels (Administration > Alert notifications) for alerts at or above the channel's severity.",
+		Description: "Sent by email notification channels (Administration › Alert notifications) for alerts at or above the channel's severity.",
 		Subject:     "[{{severity_upper}}] {{title}}{{#device}} on {{device}}{{/device}}",
 		Body:        "{{message}}\n\n{{link}}",
 		Placeholders: []Placeholder{

@@ -13,6 +13,8 @@ import { AdminOnly, CopyField, isJsonEqual, useUnsavedGuard } from "../shared";
 type Settings = { enabled: boolean; title: string; welcome: string; new_tickets: boolean; show_invoices: boolean; payment_methods: boolean; show_quotes: boolean; show_articles: boolean };
 const defaults: Settings = { enabled: false, title: "", welcome: "", new_tickets: true, show_invoices: true, payment_methods: true, show_quotes: true, show_articles: true };
 
+const MANAGER_HELP = "Portal managers are contacts whose \"Sees in the portal\" is set to all of the client's requests, invoices, and quotes.";
+
 function Page() {
   const qc = useQueryClient();
   const { toast } = useFeedback();
@@ -57,16 +59,16 @@ function Page() {
             <div className="grid justify-items-start gap-2.5 rounded-lg border border-ink-200 p-3.5">
               <Switch checked={form.new_tickets} onChange={(new_tickets) => set({ new_tickets })} label={single ? "People can open new requests" : "Contacts can open new requests"} />
               {!single && <>
-              <Switch checked={form.show_invoices} onChange={(show_invoices) => set({ show_invoices })} label="Show invoices to portal managers and billing contacts" />
+              <Switch checked={form.show_invoices} onChange={(show_invoices) => set({ show_invoices })} label="Show invoices to portal managers and billing contacts" help={MANAGER_HELP} />
               <Switch checked={form.payment_methods && form.show_invoices} disabled={!form.show_invoices} onChange={(payment_methods) => set({ payment_methods })}
-                label="Let them save a card or bank account (ACH) to pay invoices" />
+                label="Let those contacts save a card or bank account (ACH) to pay invoices" />
               {form.payment_methods && form.show_invoices && billing.data && (!billing.data.stripe_configured || (!billing.data.card_enabled && !billing.data.ach_enabled)) && (
                 <p className="ml-12 rounded-md bg-amber-50 px-2.5 py-1.5 text-[12.5px] text-amber-900">
                   {billing.data.stripe_configured ? "Cards and bank payments are both turned off" : "Stripe is not set up"}, so clients don't see the Payment method page yet.{" "}
                   <Link to="/admin/billing/receivables" className="font-medium underline">Set up online payments under Administration › Receivables settings</Link>.
                 </p>
               )}
-              <Switch checked={form.show_quotes} onChange={(show_quotes) => set({ show_quotes })} label="Show quotes to portal managers and billing contacts" />
+              <Switch checked={form.show_quotes} onChange={(show_quotes) => set({ show_quotes })} label="Show quotes to portal managers and billing contacts" help={MANAGER_HELP} />
               </>}
               <Switch checked={form.show_articles} onChange={(show_articles) => set({ show_articles })} label="Show the knowledge base articles shared in the portal" />
             </div>

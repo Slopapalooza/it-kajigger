@@ -2,7 +2,7 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowDown, ArrowUp, Folder as FolderIcon, FolderPlus, Layers, Plus, Settings2, Sparkles, X } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
-import { Badge, Button, Card, Checkbox, ErrorNote, IconButton, Input, Loading, Modal, Switch, useFeedback } from "@/components/ui";
+import { Badge, Button, Card, Checkbox, ErrorNote, IconButton, Input, Loading, Modal, Switch, Tooltip, useFeedback } from "@/components/ui";
 import { api, errorMessage } from "@/lib/api";
 import { plural } from "@/lib/format";
 import { useInvalidate, useMode } from "@/lib/scope";
@@ -92,7 +92,7 @@ export function FolderTemplateTab() {
         <Input aria-label="Folder name" value={n.name} maxLength={100} placeholder="Folder name" className="h-8 max-w-56"
           onChange={(e) => setTree((t) => update(t, n.key, { name: e.target.value }))} />
         <span className="hidden min-w-0 flex-1 flex-wrap items-center gap-1 md:flex">
-          {n.auto_classes.map((c) => <Badge key={c} tone="blue">{classPlural(c)}</Badge>)}
+          {n.auto_classes.map((c) => <Tooltip key={c} content={`New ${classPlural(c)} enroll into this folder`}><span><Badge tone="blue">{classPlural(c)}</Badge></span></Tooltip>)}
           {n.policy_ids.length > 0 && <Badge><Layers className="size-3" />{plural(n.policy_ids.length, "policy", "policies")}</Badge>}
           {n.replace_inherited && <Badge>Replaces inherited</Badge>}
         </span>

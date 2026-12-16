@@ -1,6 +1,6 @@
 // Automation (scripts and scheduled tasks), reports, and company settings. Policies live in rmm.ts with the device folders.
 
-import { COMPANY, devices, userName } from "./base";
+import { COMPANY, clients, devices, userName } from "./base";
 import { tickets } from "./psa";
 import { daysAgo, DemoError, find, get, hoursAgo, list, on, unavailable, type Ctx } from "../server";
 
@@ -211,6 +211,8 @@ export function register() {
 
   // The client portal is closed (Administration > Client portal), so /portal says so.
   get("/portal/status", () => ({ enabled: false, title: `${COMPANY} support`, welcome: "", logo_url: "", user: null }));
-  get("/settings/company", () => ({ name: COMPANY, phone: "(720) 555-0100", email: "help@brightline-it.example", website: "https://brightline-it.example", address: "1450 Wynkoop St, Suite 200, Denver, CO 80202" }));
+  get("/settings/company", () => ({ name: COMPANY, phone: "(720) 555-0100", email: "help@brightline-it.example", website: "https://brightline-it.example", address: "1450 Wynkoop St, Suite 200, Denver, CO 80202", timezone: "America/Denver" }));
+  // MSP mode with several clients, so switching to single company mode is blocked until the others are archived.
+  get("/settings/mode", () => ({ mode: "msp", company_client_id: 0, company_name: null, active_clients: clients.length, billing_records: 61 }));
   get("/settings/:key", () => ({}));
 }

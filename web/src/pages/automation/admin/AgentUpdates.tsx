@@ -62,7 +62,7 @@ function VersionSpread({ versions, releases, devices }: { versions: VersionCount
   return (
     <Card title="Versions in use" className="mb-4">
       {total === 0 ? (
-        <p className="text-[13px] text-ink-500">No approved device has reported in yet. Once agents are installed, this shows which versions they run.</p>
+        <p className="text-[13px] text-ink-500">No approved device has reported a version yet.</p>
       ) : (
         <>
           <div className="mb-3 flex flex-wrap items-center gap-x-2 gap-y-1 text-[13px]">
@@ -619,11 +619,22 @@ const keepLabel = (n: number) => (n === 0 ? "Keep every build" : `Keep the newes
  */
 function AutoUpdateCard({ isAdmin, onChanged }: { isAdmin: boolean; onChanged: () => void }) {
   const setting = useQuery({ queryKey: [UPDATES_KEY, "settings"], queryFn: () => api.get<{ auto_rollout: AutoRollout; keep_builds: number }>("/rmm/agent-updates/settings") });
-  const { toast } = useFeedback();
+  const { toast, confirm } = useFeedback();
   const [busy, setBusy] = useState(false);
   const value = setting.data?.auto_rollout ?? "off";
   const keep = setting.data?.keep_builds ?? 3;
   const save = async (body: { auto_rollout?: AutoRollout; keep_builds?: number }) => {
+    // Both take effect at once: a waiting build starts rolling out, and builds beyond the new limit are deleted.
+    if (body.auto_rollout && body.auto_rollout !== "off" && value === "off" && !(await confirm({
+      title: "Update agents automatically?",
+      message: `${AUTO_HELP[body.auto_rollout]} A build that is waiting now starts rolling out right away.`,
+      confirmLabel: "Update automatically",
+    }))) return;
+    if (body.keep_builds !== undefined && body.keep_builds !== 0 && (keep === 0 || body.keep_builds < keep) && !(await confirm({
+      title: `Keep only the newest ${body.keep_builds} agent builds?`,
+      message: "Older agent builds of each platform are deleted now, with their tray builds, unless a policy pins one, Update now asks for it, or its rollout is still in use. Devices that run a deleted build keep running it.",
+      confirmLabel: "Delete older builds", danger: true,
+    }))) return;
     setBusy(true);
     try {
       const res = await api.put<{ auto_rollout: AutoRollout; keep_builds: number; started: string[]; deleted: string[] }>("/rmm/agent-updates/settings", body);
@@ -644,27 +655,28 @@ function AutoUpdateCard({ isAdmin, onChanged }: { isAdmin: boolean; onChanged: (
     }
   };
   const disabled = !isAdmin || busy || setting.isLoading;
+  const label = "text-sm font-medium text-ink-900";
   return (
-    <Card title="Update agents automatically" className="mb-4">
-      <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
-        <Segmented<AutoRollout> label="Update agents automatically" value={value} options={AUTO_OPTIONS} onChange={(v) => void save({ auto_rollout: v })} disabled={disabled} />
-        <p className="min-w-0 flex-1 text-[13px] text-ink-600">{AUTO_HELP[value]}</p>
-      </div>
-      <p className="mt-2 text-[12px] text-ink-500">
-        A new build comes with a server update or an upload. Each policy's update window and pinned version still apply, and a policy can turn agent updates off.
-        {!isAdmin && " Only administrators can change this."}
-      </p>
-      <div className="mt-4 flex flex-wrap items-center gap-x-4 gap-y-2 border-t border-ink-100 pt-4">
-        <label htmlFor="keep-builds" className="text-sm font-medium text-ink-900">Old builds</label>
+    <Card
+      title="Update settings"
+      className="mb-4"
+      help="A new agent build comes with a server update or an upload. Each policy's update window and pinned version still apply, and a policy can turn agent updates off."
+    >
+      <div className="grid items-center gap-x-4 gap-y-3 sm:grid-cols-[9.5rem_auto_minmax(0,1fr)]">
+        <span className={label}>Update automatically</span>
+        <div className="justify-self-start"><Segmented<AutoRollout> label="Update agents automatically" value={value} options={AUTO_OPTIONS} onChange={(v) => void save({ auto_rollout: v })} disabled={disabled} /></div>
+        <p className="min-w-0 text-[13px] text-ink-600">{AUTO_HELP[value]}</p>
+        <label htmlFor="keep-builds" className={cx(label, "border-ink-100 max-sm:border-t max-sm:pt-3")}>Old builds</label>
         <Select id="keep-builds" className="w-48" value={String(keep)} onChange={(e) => void save({ keep_builds: Number(e.target.value) })} disabled={disabled}>
           {KEEP_OPTIONS.map((n) => <option key={n} value={n}>{keepLabel(n)}</option>)}
         </Select>
-        <p className="min-w-0 flex-1 text-[13px] text-ink-600">
+        <p className="min-w-0 text-[13px] text-ink-600">
           {keep === 0
             ? "Every agent and tray build stays on the server."
-            : `Older agent builds are deleted with their tray builds, unless a policy pins one, Update now asks for it, or its rollout is still in use. Devices that run a deleted build keep running it.`}
+            : "Per platform. Older agent builds are deleted with their tray builds, unless a policy pins one, Update now asks for it, or its rollout is still in use."}
         </p>
       </div>
+      {!isAdmin && <p className="mt-3 text-[12px] text-ink-500">Only administrators can change these.</p>}
     </Card>
   );
 }

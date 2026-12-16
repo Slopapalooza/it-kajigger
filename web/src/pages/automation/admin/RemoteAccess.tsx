@@ -95,7 +95,7 @@ function ConnectionCard({ settings }: { settings: RemoteSettings }) {
     const ttl = form.session_ttl_seconds;
     if (rendezvousProblem || relayProblem) return setError(new Error("Check the server addresses."));
     if (key && !/^[A-Za-z0-9+/_-]{20,}={0,2}$/.test(key)) return setError(new Error("The server key should be the base64 text of the rendezvous server's public key, without spaces."));
-    if (ttl === undefined || !Number.isInteger(ttl) || ttl < TTL_MIN || ttl > TTL_MAX) return setError(new Error(`The session time limit must be a whole number of seconds between ${TTL_MIN} and ${TTL_MAX}.`));
+    if (ttl === undefined || !Number.isInteger(ttl) || ttl < TTL_MIN || ttl > TTL_MAX) return setError(new Error(`The time to connect must be a whole number of seconds between ${TTL_MIN} and ${TTL_MAX}.`));
     const next: Form = { enabled: form.enabled, rendezvous_address: rendezvous, relay_address: relay, server_key: key, session_ttl_seconds: ttl, device_token_check: form.device_token_check };
     const changed = Object.fromEntries(Object.entries(next).filter(([k, v]) => v !== saved[k as keyof Form]));
     setBusy(true);
@@ -175,7 +175,7 @@ function ConnectionCard({ settings }: { settings: RemoteSettings }) {
         </div>
 
         <div className="border-t border-ink-100 pt-4">
-          <Field label="Session time limit" hint={`How long a device waits for the viewer to connect, ${TTL_MIN} to ${TTL_MAX} seconds. Connected sessions are not cut off.`}>
+          <Field label="Time to connect" help="How long a device keeps a new session open for the viewer to connect. Once connected, a session is never cut off." hint={`${TTL_MIN} to ${TTL_MAX} seconds.`}>
             <div><NumberInput value={form.session_ttl_seconds} min={TTL_MIN} max={TTL_MAX} suffix="seconds" onChange={(v) => set("session_ttl_seconds", v)} /></div>
           </Field>
         </div>

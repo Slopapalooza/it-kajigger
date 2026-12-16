@@ -141,11 +141,11 @@ func (m *module) singleCompanyClients(next http.Handler) http.Handler {
 		refused := ""
 		switch {
 		case r.Method == http.MethodPost && path == "":
-			refused = "single company mode has one company; switch to MSP mode in Administration > Settings to add clients"
+			refused = "single company mode has one company; switch to MSP mode in Administration › Settings › Operating mode to add clients"
 		case r.Method == http.MethodDelete && isClientRoot(path):
 			refused = "the company cannot be archived or deleted in single company mode"
 		case r.Method == http.MethodPost && strings.HasSuffix(path, "/restore") && isClientRoot(strings.TrimSuffix(path, "/restore")):
-			refused = "single company mode has one company; switch to MSP mode in Administration > Settings to restore other clients"
+			refused = "single company mode has one company; switch to MSP mode in Administration › Settings › Operating mode to restore other clients"
 		}
 		if refused != "" {
 			httpx.Fail(w, r, &httpx.Error{Status: http.StatusConflict, Code: "single_company", Message: refused})

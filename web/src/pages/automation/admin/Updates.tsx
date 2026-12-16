@@ -169,11 +169,11 @@ function UpdatesPage() {
       )}
 
       <div className="grid items-start gap-4 xl:grid-cols-[minmax(0,1fr)_360px]">
-        <div className="space-y-4">
+        <div className="min-w-0 space-y-4">
           <ReleaseCard data={data} busy={busy === "start"} onStart={() => void start()} active={active} />
           <HistoryCard />
         </div>
-        <div className="space-y-4">
+        <div className="min-w-0 space-y-4">
           <MaintenanceCard maintenance={data.maintenance} updating={active} onChanged={() => { void refetch(); invalidate("auth-status"); }} />
           <UpdaterCard data={data} />
           <SettingsCard data={data} onSaved={() => void refetch()} />
@@ -490,9 +490,11 @@ function HistoryCard() {
   return (
     <Card title={<span className="flex items-center gap-2"><History className="size-4 text-ink-500" />History</span>} pad={items.length === 0}>
       {items.length === 0 ? <EmptyState title="No updates yet" /> : (
-        <table className="w-full text-sm">
-          <thead className="border-b border-ink-100 text-left text-[12px] text-ink-500">
-            <tr><th className="px-4 py-2 font-medium">Started</th><th className="px-2 py-2 font-medium">Update</th><th className="px-2 py-2 font-medium">Result</th><th className="px-4 py-2 font-medium">By</th></tr>
+        <div className="overflow-x-auto"><table className="w-full text-sm">
+          <thead>
+            <tr className="border-b border-ink-100 bg-ink-50/60 text-left text-[11px] font-semibold tracking-wider whitespace-nowrap text-ink-500 uppercase">
+              <th className="px-4 py-2">Started</th><th className="px-2 py-2">Update</th><th className="px-2 py-2">Result</th><th className="px-4 py-2 max-sm:hidden">By</th>
+            </tr>
           </thead>
           <tbody>
             {items.map((r) => {
@@ -506,12 +508,12 @@ function HistoryCard() {
                     </button>
                   </td>
                   <td className="px-2 py-2"><Badge tone={tone}>{label}</Badge>{r.error && <span className="mt-0.5 block text-[12px] text-ink-500">{r.error}</span>}</td>
-                  <td className="px-4 py-2 text-ink-700">{r.requested_by_name}</td>
+                  <td className="px-4 py-2 text-ink-700 max-sm:hidden">{r.requested_by_name}</td>
                 </tr>
               );
             })}
           </tbody>
-        </table>
+        </table></div>
       )}
       <Pager page={page} pageSize={HISTORY_PAGE} total={data?.total ?? 0} setPage={setPage} />
       <RunDrawer id={opened} onClose={() => setOpened(null)} />
