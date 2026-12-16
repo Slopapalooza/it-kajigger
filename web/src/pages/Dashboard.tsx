@@ -10,8 +10,9 @@ import { ActivityFeed, Expiry, HealthBar, priorityTone, severityTone, Stat, Stat
 import { Badge, Button, Card, cx, DL, EmptyState, ErrorNote, Loading, PageHeader } from "@/components/ui";
 import { api } from "@/lib/api";
 import { timeAgo, titleCase } from "@/lib/format";
-import { can, useAuthStatus, useCan, useMode, useScope, useUser } from "@/lib/scope";
+import { can, useAuthStatus, useCan, useCanEdit, useMode, useScope, useUser } from "@/lib/scope";
 import { CustomFieldsCard } from "@/components/CustomFieldsCard";
+import { useNbConfig } from "@/pages/netbox/registry";
 
 type Counts = Record<string, number>;
 
@@ -45,7 +46,7 @@ function IssueRow({ icon: Icon, label, count, to, tone = "red" }: { icon: Lucide
 const HEALTH_HELP = (
   <>
     <b>Unhealthy:</b> an active threat, lockdown, a major or critical alert, or a server offline. <b>Needs attention:</b> a
-    minor or moderate alert, a pending reboot, a failed patch, or real-time antivirus off. <b>Unknown:</b> a workstation
+    minor or moderate alert, a pending restart, a failed patch, or real-time antivirus off. <b>Unknown:</b> a workstation
     that is offline.
   </>
 );
@@ -78,6 +79,7 @@ export function GlobalDashboard() {
   const { data, error, isLoading } = useQuery({ queryKey: ["dashboard"], queryFn: () => api.get<DashboardData>("/dashboard"), refetchInterval: 30_000 });
   const dev = useCan("devices.view");
   const tix = useCan("tickets.view");
+  const addClient = useCanEdit("clients.edit");
   // Single company mode: one company, so no client list and no client names on alerts and activity.
   const { single } = useMode();
   const { client } = useScope();
@@ -91,10 +93,10 @@ export function GlobalDashboard() {
       <PageHeader icon={LayoutDashboard} title="Dashboard" subtitle={<span>{who}{who && dev && " · "}{dev && <>{c.devices} managed devices</>}</span>} />
       <div className={statGrid((dev ? 4 : 0) + (tix ? (dev ? 1 : 4) : 0))}>
         {dev && <>
-        <Stat label="Devices online" value={<>{c.devices_online}<span className="text-lg font-medium text-ink-400"> / {c.devices}</span></>} icon={Monitor} to="/devices" sub={c.devices_pending ? `${c.devices_pending} awaiting approval` : "All approved"} />
-        <Stat label="Open alerts" value={c.open_alerts} tone={c.open_alerts ? "red" : "green"} icon={BellRing} to="/alerts" sub={c.open_alerts ? undefined : "All clear"} />
-        <Stat label="Active threats" value={c.active_threats} tone={c.active_threats ? "red" : "green"} icon={ShieldAlert} to="/antivirus" sub={c.isolated ? `${c.isolated} in lockdown` : "No devices isolated"} />
-        <Stat label="Pending patches" value={(c.os_patches_pending ?? 0) + (c.software_patches_pending ?? 0)} icon={RefreshCcw} to="/patching" sub={`${c.os_patches_pending} OS · ${c.software_patches_pending} software`} />
+        <Stat label="Devices online" value={<>{c.devices_online}<span className="text-lg font-medium text-ink-400"> / {c.devices}</span></>} icon={Monitor} to="/devices" sub={c.devices_pending ? `${c.devices_pending} awaiting approval` : undefined} />
+        <Stat label="Open alerts" value={c.open_alerts} tone={c.open_alerts ? "red" : "green"} icon={BellRing} to="/alerts" />
+        <Stat label="Active threats" value={c.active_threats} tone={c.active_threats ? "red" : "green"} icon={ShieldAlert} to="/antivirus" sub={c.isolated ? `${c.isolated} in lockdown` : undefined} />
+        <Stat label="Pending updates" value={(c.os_patches_pending ?? 0) + (c.software_patches_pending ?? 0)} icon={RefreshCcw} to="/patching" sub={`${c.os_patches_pending} Windows · ${c.software_patches_pending} third-party`} />
         </>}
         {tix && !dev && <>
           <Stat label="New tickets" value={c.new_tickets} icon={Ticket} to="/tickets?view=new" tone={c.new_tickets ? "blue" : "gray"} />
@@ -107,7 +109,7 @@ export function GlobalDashboard() {
         <div className={dev ? "min-w-0 space-y-4 xl:col-span-2" : "min-w-0 space-y-4 xl:col-span-3"}>
           {!single && <Card title="Clients" pad={false} actions={<Link to="/clients" className="text-[13px] font-medium text-brand-700 hover:underline">View all</Link>}>
             {data.clients.length === 0 ? (
-              <EmptyState icon={Building2} title="No clients yet" action={<Link to="/clients?new=1"><Button variant="primary">Add your first client</Button></Link>} />
+              <EmptyState icon={Building2} title="No clients yet" action={addClient && <Link to="/clients?new=1"><Button variant="primary">Add your first client</Button></Link>} />
             ) : (
               <div className="overflow-x-auto">
               <table className="w-full text-left text-[13.5px]">
@@ -167,7 +169,7 @@ export function GlobalDashboard() {
               <IssueRow icon={PowerOff} label="Servers offline" count={c.servers_offline ?? 0} to="/devices?role=server&online=false" />
               <IssueRow icon={ShieldAlert} label="Active threats" count={c.active_threats ?? 0} to="/antivirus" />
               <IssueRow icon={Lock} label="Devices in lockdown" count={c.isolated ?? 0} to="/devices?isolated=true" />
-              <IssueRow icon={AlertOctagon} label="Failed patches" count={c.patches_failed ?? 0} to="/patching?status=failed" tone="yellow" />
+              <IssueRow icon={AlertOctagon} label="Failed updates" count={c.patches_failed ?? 0} to="/patching?status=failed" tone="yellow" />
               <IssueRow icon={RotateCw} label="Restart pending" count={c.reboot_pending ?? 0} to="/devices?reboot_pending=true" tone="yellow" />
               <IssueRow icon={UserCheck} label="Awaiting approval" count={c.devices_pending ?? 0} to="/devices?approval=pending" tone="blue" />
               <IssueRow icon={Wrench} label="In maintenance mode" count={c.in_maintenance ?? 0} to="/devices?maintenance=true" tone="blue" />
@@ -198,6 +200,10 @@ export function ClientDashboard() {
   const tix = can(user, "tickets.view");
   const docs = can(user, ["docs.view", "credentials.view"]);
   const renewals = can(user, "docs.view"); // domains, certificates, and software licenses
+  // Read-only technicians see no buttons that would be refused.
+  const edit = (perm: string) => user.role !== "readonly" && can(user, perm);
+  // "Not linked to NetBox" only means something once a NetBox server is set up.
+  const netbox = useNbConfig().data?.configured ?? false;
 
   const id = scope.clientId!;
   const { data, error, isLoading } = useQuery({ queryKey: ["client-overview", id], queryFn: () => api.get<Overview>(`/clients/${id}/overview`), refetchInterval: 30_000 });
@@ -217,13 +223,13 @@ export function ClientDashboard() {
           <>
             {client.type && <span>{client.type}</span>}
             {client.tags.map((t) => <Badge key={t}>{t}</Badge>)}
-            {client.netbox_tenant_id ? <Badge tone="blue" dot>NetBox tenant: {client.netbox_tenant_name ?? client.netbox_tenant_slug}</Badge> : <Badge tone="yellow" dot>Not linked to NetBox</Badge>}
+            {client.netbox_tenant_id ? <Badge tone="blue" dot>NetBox tenant: {client.netbox_tenant_name ?? client.netbox_tenant_slug}</Badge> : netbox && <Badge tone="yellow" dot>Not linked to NetBox</Badge>}
           </>
         }
         actions={
           <>
-            {can(user, "tickets.edit") && <Link to={scope.to("/tickets?new=1")}><Button variant="primary" icon={Ticket}>New ticket</Button></Link>}
-            {can(user, "devices.manage") && <Button icon={Monitor} onClick={addDevice}>Add device</Button>}
+            {edit("tickets.edit") && <Link to={scope.to("/tickets?new=1")}><Button variant="primary" icon={Ticket}>New ticket</Button></Link>}
+            {edit("devices.manage") && <Button icon={Monitor} onClick={addDevice}>Add device</Button>}
             <Link to={scope.to("/settings")}><Button icon={SlidersHorizontal}>Client settings</Button></Link>
           </>
         }
@@ -233,7 +239,7 @@ export function ClientDashboard() {
         <Stat label="Devices online" value={<>{c.devices_online}<span className="text-lg font-medium text-ink-400"> / {c.devices}</span></>} icon={Monitor} to={scope.to("/devices")} sub={c.devices_pending ? `${c.devices_pending} awaiting approval` : undefined} />
         <Stat label="Open alerts" value={c.open_alerts} tone={c.open_alerts ? "red" : "green"} icon={BellRing} to={scope.to("/alerts")} />
         <Stat label="Active threats" value={c.active_threats} tone={c.active_threats ? "red" : "green"} icon={ShieldAlert} to={scope.to("/antivirus")} sub={c.devices_isolated ? `${c.devices_isolated} in lockdown` : undefined} />
-        <Stat label="Pending patches" value={c.patches_pending} icon={RefreshCcw} to={scope.to("/patching")} sub={c.patches_failed ? `${c.patches_failed} failed` : undefined} tone={c.patches_failed ? "yellow" : "gray"} />
+        <Stat label="Pending updates" value={c.patches_pending} icon={RefreshCcw} to={scope.to("/patching")} sub={c.patches_failed ? `${c.patches_failed} failed` : undefined} tone={c.patches_failed ? "yellow" : "gray"} />
         </>}
         {tix && <Stat label="Open tickets" value={c.open_tickets} icon={Ticket} to={scope.to("/tickets")} sub={c.unassigned_tickets ? `${c.unassigned_tickets} unassigned` : undefined} />}
       </div>}
@@ -262,7 +268,7 @@ export function ClientDashboard() {
             {dev && <Card title="Device health" help={HEALTH_HELP} className="min-w-0">
               <HealthSummary healthy={healthy} attention={c.devices_attention} unhealthy={c.devices_unhealthy} unknown={c.devices_unknown}>
                 <div className="mt-2 flex items-center gap-2 border-t border-ink-100 pt-2 text-[13px]">
-                  <RotateCw className="size-3.5 text-ink-400" /><span className="flex-1 text-ink-600">Pending reboot</span>
+                  <RotateCw className="size-3.5 text-ink-400" /><span className="flex-1 text-ink-600">Restart pending</span>
                   <span className="font-semibold text-ink-900 tabular-nums">{c.devices_reboot_pending ?? 0}</span>
                 </div>
               </HealthSummary>
@@ -308,8 +314,8 @@ export function ClientDashboard() {
             ]} />
             {client.notes && <p className="mt-3 border-t border-ink-100 pt-3 text-[13px] whitespace-pre-wrap text-ink-600">{client.notes}</p>}
           </Card>
-          <CustomFieldsCard path={`/clients/${id}/custom-fields`} canEdit={can(user, "clients.edit")} canReveal={can(user, "credentials.reveal")}
-            manageLink={can(user, "automation.edit") ? "/custom-fields" : undefined} />
+          <CustomFieldsCard path={`/clients/${id}/custom-fields`} canEdit={edit("clients.edit")} canReveal={can(user, "credentials.reveal")}
+            manageLink={edit("automation.edit") ? "/custom-fields" : undefined} />
           <Card title="Recent activity" actions={<Link to={scope.to("/activity")} className="text-[13px] font-medium text-brand-700 hover:underline">View all</Link>}>
             <ActivityFeed items={data.activity.slice(0, 10)} />
           </Card>
