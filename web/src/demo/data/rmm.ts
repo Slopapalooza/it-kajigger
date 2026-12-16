@@ -1028,10 +1028,10 @@ function monitorRow(m: MonitorSeed) {
     enabled: true, email_enabled: m.channel === "email", email_address: `backup+${hex(`mon${m.id}`, 10)}@kajigger.brightline-it.example`, email_from: m.channel === "email" ? "@bluewater-logistics.example" : "",
     webhook_enabled: m.channel === "webhook", snmp_enabled: false, snmp_source: "", has_snmp_community: false, snmp_relay_device_id: null, snmp_relay_device_name: null,
     snmp_relay_port: 162, agent_enabled: m.channel === "agent", agent_device_id: m.channel === "agent" ? m.device.id : null, agent_device_name: m.channel === "agent" ? m.device.hostname : null,
-    agent_every_minutes: 240, agent_last_run_at: m.channel === "agent" ? hoursAgo(1.5) : null, rules: null, schedule: { type: "interval", hours: 26 }, timezone: "America/Denver",
+    agent_every_minutes: 240, agent_last_run_at: m.channel === "agent" ? hoursAgo(1.5) : null, agent_problem: "", rules: null, schedule: { type: "interval", hours: 26 }, timezone: "America/Denver",
     alert_failure: true, alert_warning: false, alert_missed: true, failures_to_alert: 1, severity: "major", notify: true, create_ticket: false,
     health: m.health, health_reason: m.health_reason, last_status: last.status, last_result_at: last.received_at, last_success_at: lastOk?.received_at ?? null,
-    last_message: last.message, last_size_bytes: last.size_bytes, consecutive_failures: last.status === "failed" ? 1 : 0, created_at: daysAgo(150 - m.id * 20),
+    last_message: last.message, last_job: last.job, last_size_bytes: last.size_bytes, consecutive_failures: last.status === "failed" ? 1 : 0, created_at: daysAgo(150 - m.id * 20),
     devices: [{ id: m.device.id, name: m.device.hostname, online: m.device.online }], open_alert_id: alerts.find((a) => a.condition_key === `backup:${m.id}` && a.status !== "resolved")?.id ?? null,
     days,
   };
@@ -1039,7 +1039,7 @@ function monitorRow(m: MonitorSeed) {
 const emptyRules = { failure: [], warning: [], success: [], otherwise: "warning" };
 const backupSources = [
   { key: "windows_server_backup", name: "Windows Server Backup", platform: "Windows", summary: "The agent reads the backup event log on the server.", channels: ["agent", "webhook"], job_label: "Backup", job_hint: "Leave empty for every backup on the server.", schedule: { type: "interval", hours: 26 }, webhook: emptyRules },
-  { key: "sql_server", name: "Microsoft SQL Server", platform: "Windows", summary: "A report step added to each backup job posts the result.", channels: ["webhook", "agent", "email"], job_label: "Agent job", job_hint: "The SQL Server Agent job name.", schedule: { type: "interval", hours: 26 }, webhook: emptyRules, email: emptyRules },
+  { key: "sql_server", name: "Microsoft SQL Server", platform: "Windows", summary: "A report step added to each backup job posts the result.", channels: ["webhook", "agent", "email"], job_label: "Agent job", job_hint: "The SQL Server Agent job name.", agent_script: "Report backup status: SQL Server", agent_product: "SQL Server", lists_jobs: true, schedule: { type: "interval", hours: 26 }, webhook: emptyRules, email: emptyRules },
   { key: "generic", name: "Generic (your own rules)", platform: "Any", summary: "Anything that can send an email, a webhook, or an SNMP trap, with your own rules.", channels: ["email", "webhook"], job_label: "Job", job_hint: "Text that identifies the job in the message.", schedule: { type: "interval", hours: 26 }, email: emptyRules, webhook: emptyRules },
 ];
 
@@ -1744,6 +1744,19 @@ export function register() {
   });
   get("/rmm/backups/:id/setup", () => { throw unavailable("Backup setup instructions"); });
   on("POST", "/rmm/backups/:id/collect", () => { throw unavailable("Collecting backup results"); });
+  // The jobs a device's SQL Server has, as its last collection listed them.
+  get("/rmm/devices/:id/backup-jobs", (c) => {
+    const d = find(devices, c.params.id!, "device");
+    const host = d.hostname;
+    return {
+      device_id: d.id, device_name: host, online: d.online, source: c.query.get("source") ?? "", collected_at: hoursAgo(1.5), pending: false, problem: "",
+      jobs: [
+        { name: "Database master", type: "Database" }, { name: "Database msdb", type: "Database" }, { name: `Database ${host.split("-")[0]}`, type: "Database" },
+        { name: "Nightly full backup", type: "SQL Server Agent job", scheduled: true }, { name: "Transaction log backup", type: "SQL Server Agent job", scheduled: true },
+      ],
+    };
+  });
+  on("POST", "/rmm/devices/:id/backup-jobs", () => { throw unavailable("Asking a device for its backup jobs"); });
   on("POST", "/rmm/backups/:id/test", () => { throw unavailable("Testing backup rules"); });
   get("/rmm/backup-sources", () => ({ items: backupSources, total: backupSources.length }));
   get("/rmm/backup-unmatched", () => ({ items: [], total: 0, kept_days: 30 }));

@@ -321,6 +321,101 @@ func TestBackupMonitors(t *testing.T) {
 	if n != 1 {
 		t.Errorf("collection jobs: %d", n)
 	}
+	// A collection that stores nothing leaves what it printed on the monitor; one that stores a result clears it.
+	var collectJob int64
+	if err := a.DB.QueryRow(ctx, `select id from jobs where device_id = $1 and source_ref = 'backup:veeam_br'`, deviceID).Scan(&collectJob); err != nil {
+		t.Fatal(err)
+	}
+	finish := func(output string) map[string]any {
+		t.Helper()
+		if _, err := a.DB.Exec(ctx, `update jobs set output = $2, status = 'success' where id = $1`, collectJob, output); err != nil {
+			t.Fatal(err)
+		}
+		ref, zero := "backup:veeam_br", 0
+		m.afterScript(ctx, deviceID, collectJob, "system", &ref, "success", &zero)
+		_, mon := call("GET", fmt.Sprintf("/backups/%d", mon1ID), nil)
+		return mon
+	}
+	denied := `.: cannot read backup history (The SELECT permission was denied). The agent needs SELECT on msdb.dbo.backupset.`
+	if mon := finish("\r\n" + denied + "\r\n"); mon["agent_problem"] != denied {
+		t.Errorf("collection problem: %q", mon["agent_problem"])
+	}
+	later := time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)
+	if mon := finish("Daily Backup: success\n" + `KJ-BACKUP {"product":"Veeam Backup & Replication","job":"Daily Backup","status":"success","finished_at":"` + later + `"}`); mon["agent_problem"] != "" {
+		t.Errorf("collection problem after a result: %q", mon["agent_problem"])
+	}
+	// Changing the collecting device clears it too.
+	sqlDevice := newDevice(clientID, "BK-SQL-"+stamp)
+	t.Cleanup(func() { _, _ = a.DB.Exec(context.Background(), `delete from devices where id = $1`, sqlDevice) })
+	if _, err := a.DB.Exec(ctx, `update backup_monitors set agent_problem = 'x' where id = $1`, mon1ID); err != nil {
+		t.Fatal(err)
+	}
+	if st, res := call("PUT", fmt.Sprintf("/backups/%d", mon1ID), with(map[string]any{"agent_device_id": sqlDevice})); st != 200 {
+		t.Errorf("move collection: %d %v", st, res)
+	} else if res["agent_problem"] != "" {
+		t.Errorf("collection problem after moving: %q", res["agent_problem"])
+	}
+	if st, res := call("PUT", fmt.Sprintf("/backups/%d", mon1ID), base); st != 200 {
+		t.Errorf("move collection back: %d %v", st, res)
+	}
+
+	// The device's job list: kept from a collection run, asked for with a list run whose results are set aside.
+	jobsPath := fmt.Sprintf("/devices/%d/backup-jobs", deviceID)
+	jobNames := func(res map[string]any) []string {
+		var names []string
+		list, _ := res["jobs"].([]any)
+		for _, j := range list {
+			names = append(names, j.(map[string]any)["name"].(string))
+		}
+		return names
+	}
+	if st, res := call("GET", jobsPath+"?source=veeam_br", nil); st != 200 || len(jobNames(res)) != 0 || res["collected_at"] != nil || res["pending"] != false {
+		t.Errorf("no job list yet: %d %v", st, res)
+	}
+	if st, _ := call("GET", jobsPath+"?source=generic", nil); st != 400 {
+		t.Errorf("a source without a job list: %d", st)
+	}
+	finish(`KJ-BACKUP-JOBS {"product":"Veeam Backup & Replication","jobs":[{"name":"Daily Backup","type":"Hyper-V Backup","scheduled":true},{"name":"Copy","type":"Backup Copy"}]}`)
+	if st, res := call("GET", jobsPath+"?source=veeam_br", nil); st != 200 || strings.Join(jobNames(res), ",") != "Copy,Daily Backup" || res["collected_at"] == nil {
+		t.Errorf("job list from a collection: %d %v", st, res)
+	}
+	runsBefore := count(`select count(*) from backup_runs where monitor_id = $1`, mon1ID)
+	st, asked := call("POST", jobsPath, map[string]any{"source": "veeam_br"})
+	if st != 200 || asked["pending"] != true {
+		t.Fatalf("ask for jobs: %d %v", st, asked)
+	}
+	call("POST", jobsPath, map[string]any{"source": "veeam_br"})
+	if n := count(`select count(*) from jobs where device_id = $1 and source_ref = 'backup-list:veeam_br'`, deviceID); n != 1 {
+		t.Errorf("list runs: %d", n)
+	}
+	finishList := func(output, status string) map[string]any {
+		t.Helper()
+		var listJob int64
+		if err := a.DB.QueryRow(ctx, `update jobs set output = $2, status = $3, finished_at = now()
+			where id = (select max(id) from jobs where device_id = $1 and source_ref = 'backup-list:veeam_br') returning id`,
+			deviceID, output, status).Scan(&listJob); err != nil {
+			t.Fatal(err)
+		}
+		ref, zero := "backup-list:veeam_br", 0
+		m.afterScript(ctx, deviceID, listJob, "system", &ref, status, &zero)
+		_, res := call("GET", jobsPath+"?source=veeam_br", nil)
+		return res
+	}
+	fresh := time.Now().Add(-10 * time.Minute).UTC().Format(time.RFC3339)
+	res = finishList(`KJ-BACKUP {"product":"Veeam Backup & Replication","job":"Daily Backup","status":"failed","finished_at":"`+fresh+`"}`+"\n"+
+		`KJ-BACKUP-JOBS {"product":"Veeam Backup & Replication","jobs":[{"name":"Daily Backup"},{"name":"Copy"},{"name":"Replica"}]}`, "success")
+	if res["pending"] != false || len(jobNames(res)) != 3 || res["problem"] != "" {
+		t.Errorf("job list from a list run: %v", res)
+	}
+	if n := count(`select count(*) from backup_runs where monitor_id = $1`, mon1ID); n != runsBefore {
+		t.Errorf("a list run stored results: %d, was %d", n, runsBefore)
+	}
+	// A list run that brings no list says why; the list from before stays.
+	call("POST", jobsPath, map[string]any{"source": "veeam_br"})
+	res = finishList("The Veeam Backup & Replication PowerShell module is not installed on this device.", "success")
+	if res["problem"] != "The Veeam Backup & Replication PowerShell module is not installed on this device." || len(jobNames(res)) != 3 {
+		t.Errorf("failed list run: %v", res)
+	}
 
 	// Create a monitor from the unmatched agent result: the result becomes its first.
 	st, mon3 := call("POST", fmt.Sprintf("/backup-unmatched/%d/monitor", unmatchedAgent), map[string]any{"client_id": clientID, "name": "Archive " + stamp,

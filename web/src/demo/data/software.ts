@@ -47,7 +47,7 @@ function duplicates(c: Ctx) {
 // Failed installs: a policy's Zoom install turned away by the community repository on a few workstations, and one
 // device where another product's copy of Chocolatey stopped Chocolatey's installer.
 const TOO_MANY = "Chocolatey's community repository turned the download away: too many downloads from this network in a short time (HTTP 429).";
-const OTHER_CHOCO = "Chocolatey could not be installed: its installer found another product's copy of Chocolatey on this device (C:\\Program Files\\Fieldkit\\bin\\choco.exe) and stopped.";
+const OTHER_CHOCO = "Chocolatey could not be installed: its installer found another product's copy of Chocolatey on this device (C:\\Program Files\\Fieldkit\\bin\\choco.exe) and stopped. Agent 0.1.36 and later installs IT-Kajigger's own Chocolatey next to it: update this device's agent.";
 const failures = (() => {
   const noZoom = devices.filter((d) => !(softwareByDevice.get(d.id) ?? []).some((s) => s.package_id === "zoom") && (softwareByDevice.get(d.id) ?? []).some((s) => s.package_id === "googlechrome"));
   const rows = noZoom.slice(0, 3).map((d, i) => ({ d, pkg: "zoom", name: "Zoom Workplace", reason: TOO_MANY, at: hoursAgo(1 + i) }));

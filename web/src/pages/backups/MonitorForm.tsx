@@ -1,13 +1,18 @@
 // Create or edit a backup monitor: what makes the backup, how results arrive, when one is due, and how it alerts.
-import { Monitor, Plus, X } from "lucide-react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { Monitor, Plus, RefreshCcw, X } from "lucide-react";
 import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from "react";
 import { LookupSelect } from "@/components/form";
-import { Badge, Button, Checkbox, cx, ErrorNote, Field, HelpTip, Input, Modal, Select, Switch, Textarea, useFeedback } from "@/components/ui";
-import { api } from "@/lib/api";
-import { useInvalidate, useScope } from "@/lib/scope";
+import { Badge, Button, Checkbox, cx, ErrorNote, Field, HelpTip, Input, Modal, Select, Spinner, Switch, Textarea, useFeedback } from "@/components/ui";
+import { api, errorMessage } from "@/lib/api";
+import { useCan, useInvalidate, useScope } from "@/lib/scope";
 import { DevicePickerDialog, deviceLabel, type PickedDevice } from "@/pages/automation/DevicePicker";
+import { Ago } from "@/pages/rmm/parts";
 import { BUILT_IN_DEFAULTS, useBackupSettings, type BackupSettings } from "./Settings";
-import { browserZone, CHANNEL, monitorInput, SEVERITIES, TimeZoneSelect, useSources, type BackupMonitor, type BackupSource, type Channel, type Schedule } from "./shared";
+import {
+  browserZone, CHANNEL, monitorInput, SEVERITIES, TimeZoneSelect, useSources, type BackupMonitor, type BackupSource, type Channel, type DeviceBackupJobs,
+  type Schedule,
+} from "./shared";
 
 type Form = ReturnType<typeof monitorInput> & { client_id: number | null; snmp_community?: string };
 type DeviceRef = { id: number; name: string };
@@ -293,6 +298,14 @@ export function MonitorForm({ open, onClose, monitor, prefill, unmatchedId, onSa
                       </div>
                     </Field>
                   </div>
+                  {src.lists_jobs && agentDevice && (
+                    <DeviceJobPicker deviceId={agentDevice.id} deviceName={agentDevice.name} source={src.key} value={form.job_match}
+                      onPick={(job) => setForm((f) => ({
+                        ...f, job_match: job,
+                        // A name still at its default follows the job.
+                        name: !f.name.trim() || f.name === src.name || f.name === f.job_match ? job || src.name : f.name,
+                      }))} />
+                  )}
                 </ChannelBox>
               )}
             </div>
@@ -409,6 +422,91 @@ function ChannelBox({ channel, on, onChange, text, children }: { channel: Channe
           {on && children && <div className="mt-2.5">{children}</div>}
         </div>
       </div>
+    </div>
+  );
+}
+
+/** The jobs the collecting device's backup product has, to choose the one this monitor watches. The server keeps the
+ * list from the device's last collection; a device it has none for is asked (a run of the report script). */
+function DeviceJobPicker({ deviceId, deviceName, source, value, onPick }: {
+  deviceId: number; deviceName: string; source: string; value: string; onPick: (job: string) => void;
+}) {
+  const canWrite = useCan("devices.manage");
+  const { toast } = useFeedback();
+  const qc = useQueryClient();
+  const key = ["backup-device-jobs", deviceId, source];
+  const { data, error } = useQuery({
+    queryKey: key,
+    queryFn: () => api.get<DeviceBackupJobs>(`/rmm/devices/${deviceId}/backup-jobs`, { source }),
+    refetchInterval: (q) => (q.state.data?.pending ? 3000 : false),
+  });
+  const [asking, setAsking] = useState(false);
+  const [filter, setFilter] = useState("");
+  const ask = async () => {
+    setAsking(true);
+    try {
+      qc.setQueryData(key, await api.post<DeviceBackupJobs>(`/rmm/devices/${deviceId}/backup-jobs`, { source }));
+    } catch (e) {
+      toast(errorMessage(e), "error");
+    } finally {
+      setAsking(false);
+    }
+  };
+  const jobs = data?.jobs ?? [];
+  const f = filter.trim().toLowerCase();
+  const shown = f ? jobs.filter((j) => j.name.toLowerCase().includes(f) || (j.type ?? "").toLowerCase().includes(f)) : jobs;
+  const current = value.trim().toLowerCase();
+  const chip = (on: boolean) => cx("rounded-md border px-2 py-1 text-left text-[12.5px] transition-colors",
+    on ? "border-brand-600 bg-brand-50 text-ink-900 ring-1 ring-brand-600" : "border-ink-200 bg-white text-ink-800 hover:border-ink-300 hover:bg-ink-50");
+  return (
+    <div className="mt-3 rounded-md border border-ink-200 bg-white px-3 py-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="text-[12.5px] font-medium text-ink-700">
+          Choose from {deviceName}
+          {data?.collected_at && <span className="font-normal text-ink-500"> · listed <Ago ts={data.collected_at} /></span>}
+        </div>
+        {canWrite && data && (
+          <Button size="sm" variant="ghost" icon={RefreshCcw} disabled={data.pending || asking} onClick={() => void ask()}>
+            {data.collected_at ? "List again" : `Ask ${deviceName}`}
+          </Button>
+        )}
+      </div>
+      {error ? <p className="mt-1 text-[12.5px] text-red-700">{errorMessage(error)}</p> : !data ? (
+        <p className="mt-1 flex items-center gap-2 text-[12.5px] text-ink-500"><Spinner className="size-4" /> Loading…</p>
+      ) : (
+        <>
+          {data.pending && (
+            <p className="mt-1 flex items-center gap-2 text-[12.5px] text-ink-600">
+              <Spinner className="size-4" />
+              {data.online ? `Asking ${deviceName} for its jobs…` : `${deviceName} is offline. It answers when it is back, within 15 minutes.`}
+            </p>
+          )}
+          {!data.pending && data.problem && <p className="mt-1 text-[12.5px] text-amber-800">{data.problem}</p>}
+          {!data.pending && !data.collected_at && !data.problem && (
+            <p className="mt-1 text-[12.5px] text-ink-500">
+              {canWrite ? `IT-Kajigger has not seen this device's jobs yet. Ask ${deviceName} to list them.` : "IT-Kajigger has not seen this device's jobs yet."}
+            </p>
+          )}
+          {data.collected_at && jobs.length === 0 && !data.pending && <p className="mt-1 text-[12.5px] text-ink-500">{deviceName} listed no jobs.</p>}
+          {jobs.length > 0 && (
+            <div className="mt-2 space-y-2">
+              {jobs.length > 12 && <Input value={filter} onChange={(e) => setFilter(e.target.value)} placeholder={`Find among ${jobs.length}`} className="max-w-xs" />}
+              <div className="flex flex-wrap gap-1.5">
+                <button type="button" aria-pressed={!current} className={chip(!current)} onClick={() => onPick("")}>Every job</button>
+                {shown.map((j) => (
+                  <button key={j.name} type="button" aria-pressed={current === j.name.toLowerCase()} className={chip(current === j.name.toLowerCase())}
+                    onClick={() => onPick(j.name)}>
+                    {j.name}
+                    {(j.type || j.scheduled === false) && (
+                      <span className="ml-1 text-ink-500">{[j.type, j.scheduled === false ? "not scheduled" : ""].filter(Boolean).join(" · ")}</span>
+                    )}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+        </>
+      )}
     </div>
   );
 }

@@ -43,9 +43,14 @@ var (
 	chocoNotFoundE = "Chocolatey was installed but its executable was not found"
 )
 
+// chocoOwnCopyAgent is the first agent that installs its own Chocolatey when another product's copy is in PATH (the
+// installer then no longer sees that copy; docs/agent-protocol.md, section 3).
+const chocoOwnCopyAgent = "0.1.36"
+
 // softwareFailureReason says why a Chocolatey install or uninstall failed, in words where the output shows a cause
-// people meet often, else the package's line under Chocolatey's "Failures", else the job's error.
-func softwareFailureReason(pkg, status, jobErr, output string) string {
+// people meet often, else the package's line under Chocolatey's "Failures", else the job's error. agentVersion is
+// the device's agent, which decides what to do about another product's copy of Chocolatey.
+func softwareFailureReason(pkg, status, jobErr, output, agentVersion string) string {
 	switch {
 	case chocoTooMany.MatchString(output):
 		return "Chocolatey's community repository turned the download away: too many downloads from this network in a short time (HTTP 429)."
@@ -54,7 +59,11 @@ func softwareFailureReason(pkg, status, jobErr, output string) string {
 		if m := chocoFoundAt.FindStringSubmatch(output); m != nil {
 			where = " (" + m[1] + ")"
 		}
-		return "Chocolatey could not be installed: its installer found another product's copy of Chocolatey on this device" + where + " and stopped."
+		reason := "Chocolatey could not be installed: its installer found another product's copy of Chocolatey on this device" + where + " and stopped."
+		if cmpVersion(agentVersion, chocoOwnCopyAgent) < 0 {
+			reason += " Agent " + chocoOwnCopyAgent + " and later installs IT-Kajigger's own Chocolatey next to it: update this device's agent."
+		}
+		return reason
 	case status == "timeout":
 		return "It ran longer than its time limit and was stopped."
 	}
@@ -81,7 +90,7 @@ func (m *module) softwareFailures(ctx context.Context, clientID, deviceID int64,
 				and ($3::bigint[] is null or d.client_id = any($3))
 			order by j.device_id, lower(j.payload->>'package'), j.kind, j.id desc)
 		select l.id, l.device_id, coalesce(d.display_name, d.hostname), d.client_id, coalesce(c.name, ''), l.kind, l.package, l.version,
-			l.name, l.status, l.error, l.at, l.source, l.output
+			l.name, l.status, l.error, l.at, l.source, l.output, coalesce(d.agent_version, '')
 		from last l join devices d on d.id = l.device_id left join clients c on c.id = d.client_id
 		where l.status <> 'success'
 			and exists (select 1 from device_software s where s.device_id = l.device_id and s.source = 'choco' and lower(s.package_id) = l.package)
@@ -94,14 +103,14 @@ func (m *module) softwareFailures(ctx context.Context, clientID, deviceID int64,
 	out := []swFailure{}
 	for rows.Next() {
 		var f swFailure
-		var kind, status, jobErr, output string
+		var kind, status, jobErr, output, agentVersion string
 		if err := rows.Scan(&f.JobID, &f.DeviceID, &f.DeviceName, &f.ClientID, &f.ClientName, &kind, &f.Package, &f.Version,
-			&f.Name, &status, &jobErr, &f.FailedAt, &f.Source, &output); err != nil {
+			&f.Name, &status, &jobErr, &f.FailedAt, &f.Source, &output, &agentVersion); err != nil {
 			return nil, err
 		}
 		f.Action = strings.TrimPrefix(kind, "software_")
 		f.Name = jobVerbPrefix.ReplaceAllString(f.Name, "")
-		f.Reason = softwareFailureReason(f.Package, status, jobErr, output)
+		f.Reason = softwareFailureReason(f.Package, status, jobErr, output, agentVersion)
 		f.Online = m.hub.online(f.DeviceID)
 		out = append(out, f)
 	}

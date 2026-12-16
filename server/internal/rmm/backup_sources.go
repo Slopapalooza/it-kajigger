@@ -38,6 +38,9 @@ type backupSource struct {
 	// AgentScript is the built-in report script the agent runs; AgentProduct is the product its KJ-BACKUP lines name.
 	AgentScript  string `json:"agent_script,omitempty"`
 	AgentProduct string `json:"agent_product,omitempty"`
+	// ListsJobs: the report script also lists the product's jobs (a KJ-BACKUP-JOBS line), so the monitor form can
+	// offer them. See backup_jobs.go.
+	ListsJobs bool `json:"lists_jobs,omitempty"`
 
 	Setup map[string][]backupStep `json:"-"`
 }
@@ -147,7 +150,7 @@ var backupSources = []*backupSource{
 			MessageField: "1.3.6.1.4.1.31023.1.1.104|1.3.6.1.4.1.31023.1.1.103",
 		},
 		SNMPDetect:  []backupRule{bkRule("1.3.6.1.4.1.31023.1.1.102", "present", "")},
-		AgentScript: "Report backup status: Veeam Backup & Replication", AgentProduct: "Veeam Backup & Replication",
+		AgentScript: "Report backup status: Veeam Backup & Replication", AgentProduct: "Veeam Backup & Replication", ListsJobs: true,
 		Setup: map[string][]backupStep{
 			"email": {
 				{Text: `In the Veeam console, edit the job "{{JOB}}" > Storage > Advanced > Notifications. Turn on "Send email notifications to the following recipients" and enter {{EMAIL}}. Keep the default subject ([%JobResult%] %JobName% ...): these rules read the result and job name from it.`},
@@ -259,7 +262,7 @@ Register-ScheduledTask -TaskName 'IT-Kajigger backup report {{CODE}}' -Action $a
 		},
 		EmailDetect: []backupRule{bkRule("subject", "matches", `^SQL Server Job System:`)},
 		Webhook:     webhookStandard(),
-		AgentScript: "Report backup status: SQL Server", AgentProduct: "SQL Server",
+		AgentScript: "Report backup status: SQL Server", AgentProduct: "SQL Server", ListsJobs: true,
 		Setup: map[string][]backupStep{
 			"webhook": {
 				{Title: "Add report steps to the job", Text: `Run this once in SQL Server Management Studio on the server that runs the job "{{JOB}}". It adds two steps: one reports success after the last step, the other reports a failure when a step fails. Both run powershell.exe as CmdExec steps; if the job's owner is not a sysadmin, give the steps a proxy that may run CmdExec.`, Lang: "sql", File: "{{FILE}}.sql", Code: sqlStepsScript},

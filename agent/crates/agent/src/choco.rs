@@ -4,7 +4,7 @@
 //! Package ids and versions are validated against narrow patterns and then
 //! passed as separate arguments; they are never part of a shell string.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -70,6 +70,53 @@ pub fn find() -> Option<PathBuf> {
             None
         }
     }
+}
+
+/// The folder Chocolatey's installer puts Chocolatey in, which is where [`locate`] looks first:
+/// `%ChocolateyInstall%` when set, else `%ProgramData%\chocolatey`.
+pub fn install_folder() -> Option<PathBuf> {
+    roots().into_iter().next()
+}
+
+/// Windows' list of program extensions, used when `PATHEXT` is not set.
+const DEFAULT_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC";
+
+/// The extensions that make a file a program for PowerShell's `Get-Command -CommandType Application`, from `PATHEXT`.
+pub fn program_extensions(pathext: Option<&str>) -> Vec<String> {
+    let list = pathext.filter(|v| !v.trim().is_empty()).unwrap_or(DEFAULT_PATHEXT);
+    list.split(';')
+        .map(str::trim)
+        .filter(|e| e.len() > 1 && e.starts_with('.') && !e.contains(['\\', '/', ':']))
+        .map(str::to_string)
+        .collect()
+}
+
+/// The `PATH` for Chocolatey's installer, and the folders left out because they hold a `choco` program.
+///
+/// The installer stops when `Get-Command choco` finds any `choco` program in `PATH` ("An existing Chocolatey
+/// installation was detected"), and another product may put its own copy of Chocolatey there. The agent never runs a
+/// `choco` from `PATH` ([`locate`] takes only its own folders), so for the installer those folders are left out and
+/// the copy in them stays as it is. Folders that are not on a fixed local drive (`local` says which) are left out
+/// without being opened, so SYSTEM does not sign in to another computer to look in them; the installer runs nothing
+/// from them. The other entries keep their text and order.
+pub fn installer_path(path: &str, extensions: &[String], local: impl Fn(&Path) -> bool) -> (String, Vec<String>) {
+    let mut kept: Vec<&str> = Vec::new();
+    let mut other_copies = Vec::new();
+    for raw in path.split(';') {
+        let dir = raw.trim().trim_matches('"');
+        if dir.is_empty() || !local(Path::new(dir)) {
+            continue;
+        }
+        if extensions
+            .iter()
+            .any(|ext| Path::new(dir).join(format!("choco{ext}")).is_file())
+        {
+            other_copies.push(dir.to_string());
+            continue;
+        }
+        kept.push(raw);
+    }
+    (kept.join(";"), other_copies)
 }
 
 /// Before Chocolatey is installed by the agent: a Chocolatey folder that already exists must not be one an
@@ -329,14 +376,24 @@ pub fn signature_is_trusted(status: &str, subject: &str) -> bool {
         })
 }
 
+/// The installer that [`bootstrap_command`] prepared.
+pub struct Bootstrap {
+    pub command: Command,
+    /// The downloaded script, deleted when this is dropped.
+    pub script: crate::jobs::script::TempFile,
+    /// Folders in `PATH` with another product's `choco` program, which the installer does not get to see
+    /// ([`installer_path`]).
+    pub other_copies: Vec<String>,
+}
+
 /// Downloads the official install script over HTTPS (TLS 1.2 or newer; the
 /// TLS library supports nothing older) into the agent's private directory,
-/// verifies its signature, and returns the command that runs it.
+/// verifies its signature, and returns the command that runs it, with the `PATH` of [`installer_path`].
 pub async fn bootstrap_command(
     _permit: &SystemChange,
     http: &reqwest::Client,
     tmp_dir: &std::path::Path,
-) -> Result<(Command, crate::jobs::script::TempFile)> {
+) -> Result<Bootstrap> {
     let response = http
         .get(INSTALL_SCRIPT_URL)
         .send()
@@ -384,12 +441,22 @@ pub async fn bootstrap_command(
             Err(e) => e.context("the Chocolatey installer signature could not be checked"),
         });
     }
-    let cmd = Command::new(crate::platform::powershell_path())
+    let extensions = program_extensions(std::env::var("PATHEXT").ok().as_deref());
+    let current = std::env::var_os("PATH")
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let (search_path, other_copies) = installer_path(&current, &extensions, crate::platform::on_fixed_drive);
+    let command = Command::new(crate::platform::powershell_path())
         .args(crate::ps::BASE_ARGS)
         .arg("-File")
         .arg(path.to_string_lossy().into_owned())
+        .env("PATH", search_path)
         .merged();
-    Ok((cmd, file))
+    Ok(Bootstrap {
+        command,
+        script: file,
+        other_copies,
+    })
 }
 
 #[cfg(test)]
@@ -524,6 +591,66 @@ mod tests {
             "Valid",
             "CN=Evil, OU=\"Chocolatey Software, Inc\", C=US"
         ));
+    }
+
+    #[test]
+    fn program_extensions_come_from_pathext() {
+        assert_eq!(program_extensions(None)[..2], [".COM", ".EXE"]);
+        assert_eq!(program_extensions(Some("  ")).len(), 11);
+        assert_eq!(
+            program_extensions(Some(".EXE; .cmd;;exe;.;.\\x;.PS1")),
+            [".EXE", ".cmd", ".PS1"]
+        );
+    }
+
+    #[test]
+    fn the_installer_does_not_see_other_copies_or_network_folders() {
+        let dir = std::env::temp_dir().join(format!("kajigger-choco-{}", uuid::Uuid::new_v4().as_simple()));
+        let other = dir.join(r"Other Product\bin");
+        let script_copy = dir.join("scripts");
+        let tools = dir.join("tools");
+        let network = dir.join("share");
+        for d in [&other, &script_copy, &tools, &network] {
+            std::fs::create_dir_all(d).expect("mkdir");
+        }
+        std::fs::write(other.join("choco.exe"), b"MZ").expect("write");
+        std::fs::write(script_copy.join("CHOCO.cmd"), b"@echo").expect("write");
+        std::fs::write(network.join("choco.exe"), b"MZ").expect("write");
+        // A folder named like the program does not count, nor a program with another name.
+        std::fs::create_dir_all(tools.join("choco.exe")).expect("mkdir");
+        std::fs::write(tools.join("chocolatey.exe"), b"MZ").expect("write");
+
+        let path = format!(
+            "{};\"{}\";;{};{};{}",
+            tools.display(),
+            other.display(),
+            script_copy.display(),
+            network.display(),
+            dir.join("missing").display()
+        );
+        let opened = std::cell::RefCell::new(Vec::new());
+        let local = |p: &Path| {
+            opened.borrow_mut().push(p.to_path_buf());
+            p != network.as_path()
+        };
+        let extensions = program_extensions(Some(".EXE;.CMD"));
+        let (kept, others) = installer_path(&path, &extensions, local);
+        assert_eq!(kept, format!("{};{}", tools.display(), dir.join("missing").display()));
+        assert_eq!(others, [other.display().to_string(), script_copy.display().to_string()]);
+        // The network folder was asked about but left out, the quotes were not part of the folder.
+        assert!(opened.borrow().contains(&network) && opened.borrow().contains(&other));
+        assert_eq!(installer_path("", &extensions, |_| true), (String::new(), vec![]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_installer_path_keeps_local_folders_and_drops_network_ones() {
+        let system = crate::platform::win::system_dir();
+        let path = format!(r"{};\\server\share\bin", system.display());
+        let (kept, others) = installer_path(&path, &program_extensions(None), crate::platform::on_fixed_drive);
+        assert_eq!(kept, system.display().to_string());
+        assert!(others.is_empty());
     }
 
     #[test]

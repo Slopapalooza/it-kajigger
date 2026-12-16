@@ -97,6 +97,11 @@ function Overview({ m }: { m: BackupMonitor }) {
           <div className="min-w-0">
             <div className="flex items-center gap-2"><HealthBadge health={m.health} />{m.open_alert_id && <Link to={alertHref(m.open_alert_id, m.client_id)} className="text-[12.5px] text-red-700 hover:underline">Alert open</Link>}</div>
             <p className="mt-1 text-[13px] text-ink-800">{m.health_reason}</p>
+            {m.agent_enabled && m.agent_problem && (
+              <p className="mt-1 text-[13px] text-amber-800">
+                The last collection{m.agent_device_name ? <> on {m.agent_device_name}</> : null} stored no result: {m.agent_problem}
+              </p>
+            )}
           </div>
           <div>
             <div className="mb-1 text-[11px] font-semibold tracking-wider text-ink-500 uppercase">Last 14 days</div>

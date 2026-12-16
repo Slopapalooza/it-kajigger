@@ -518,29 +518,77 @@ func (m *module) backupTick(ctx context.Context) {
 	}
 }
 
-// collectBackups queues the source's report script on a device and records the run on every monitor it serves.
-func (m *module) collectBackups(ctx context.Context, deviceID int64, src *backupSource) error {
+// backupScriptJob is a run of the source's report script on a device.
+func (m *module) backupScriptJob(ctx context.Context, deviceID int64, src *backupSource) (jobSpec, error) {
 	var scriptID int64
 	err := m.a.DB.QueryRow(ctx, `select id from scripts where lower(name) = lower($1) and archived_at is null`, src.AgentScript).Scan(&scriptID)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return httpx.BadRequest("the script \"" + src.AgentScript + "\" is missing or archived")
+		return jobSpec{}, httpx.BadRequest("the script \"" + src.AgentScript + "\" is missing or archived")
 	}
 	if err != nil {
-		return err
+		return jobSpec{}, err
 	}
 	s, err := m.loadScript(ctx, scriptID)
 	if err != nil {
-		return err
+		return jobSpec{}, err
 	}
-	spec, err := m.scriptJob(s, deviceID, nil, "", false)
+	return m.scriptJob(s, deviceID, nil, "", false)
+}
+
+// collectBackups queues the source's report script on a device and records the run on every monitor it serves.
+func (m *module) collectBackups(ctx context.Context, deviceID int64, src *backupSource) error {
+	spec, err := m.backupScriptJob(ctx, deviceID, src)
 	if err != nil {
 		return err
 	}
-	spec.Source, spec.SourceRef, spec.ExpiresIn, spec.Name = "system", "backup:"+src.Key, time.Hour, "Collect backups: "+src.Name
+	spec.Source, spec.SourceRef, spec.ExpiresIn, spec.Name = "system", collectionRefPrefix+src.Key, time.Hour, "Collect backups: "+src.Name
 	if _, err := m.createJob(ctx, spec); err != nil {
 		return err
 	}
 	_, err = m.a.DB.Exec(ctx, `update backup_monitors set agent_last_run_at = now() where agent_enabled and agent_device_id = $1 and source = $2`,
 		deviceID, src.Key)
 	return err
+}
+
+// collectionRefPrefix starts the source_ref of a collection run: "backup:<source key>" (collectBackups).
+const collectionRefPrefix = "backup:"
+
+// afterBackupCollection notes on the monitors a collection run serves what the run said when it stored no result, so
+// a monitor that keeps waiting says why (the report script could not read the product's history, found nothing, or
+// failed). A run that stored a result clears the note.
+func (m *module) afterBackupCollection(ctx context.Context, deviceID int64, sourceKey string, stored int, lineProblems []string,
+	status, output string) {
+	problem := ""
+	if stored == 0 {
+		problem = collectionProblem(status, output, lineProblems)
+	}
+	if _, err := m.a.DB.Exec(ctx, `update backup_monitors set agent_problem = $3
+		where agent_enabled and agent_device_id = $1 and source = $2 and agent_problem <> $3`, deviceID, sourceKey, problem); err != nil {
+		slog.Warn("backup collection problem", "device", deviceID, "source", sourceKey, "err", err)
+	}
+}
+
+// collectionProblem says why a collection run stored no result: its report lines that could not be stored, the
+// script's own words (its KJ-BACKUP and KJ-BACKUP-JOBS lines aside), else how the run ended.
+func collectionProblem(status, output string, lineProblems []string) string {
+	if len(lineProblems) > 0 {
+		return clipText("Its report lines were not stored: "+strings.Join(lineProblems, "; "), 500)
+	}
+	var lines []string
+	for _, l := range strings.Split(output, "\n") {
+		if l = strings.TrimSpace(l); l != "" && !backupLine.MatchString(l) && !backupJobsLine.MatchString(l) {
+			lines = append(lines, l)
+		}
+	}
+	switch text := strings.Join(lines, " "); {
+	case text != "":
+		return clipText(text, 500)
+	case status == "timeout":
+		return "The collection ran longer than its time limit and was stopped."
+	case status == "canceled":
+		return "The collection was canceled."
+	case status == "failed":
+		return "The collection failed without saying why."
+	}
+	return "The collection found no backups to report."
 }

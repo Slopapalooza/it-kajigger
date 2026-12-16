@@ -18,6 +18,29 @@ export type WhatsNewRelease = { version: string; items: WhatsNewItem[] };
 
 export const WHATS_NEW: WhatsNewRelease[] = [
   {
+    version: "0.1.13",
+    items: [
+      {
+        title: "Pick the backup job from the server",
+        body: "A backup monitor that collects with the agent lists the jobs on the chosen device: Veeam Backup & Replication jobs with their type, or SQL Server jobs and databases. Choose the one to watch instead of typing its name.",
+        to: "/backups",
+        link: "Open Backups",
+      },
+      {
+        title: "Why a backup warned or failed",
+        body: "Veeam results say which VM warned or failed and why, and a monitor that watches every job names the job in its status. A collection that reports nothing now says why on the monitor.",
+      },
+      {
+        title: "SQL Server monitoring with read access",
+        body: "The SQL Server report script works with the read access its setup grants. Monitors that waited for a first result get it at their next collection.",
+      },
+      {
+        title: "Chocolatey next to another product's copy",
+        body: "Agent 0.1.36 installs IT-Kajigger's own Chocolatey on devices where another product's copy of Chocolatey is in the PATH, instead of failing. Update those devices' agent, then try the failed installs again.",
+      },
+    ],
+  },
+  {
     version: "0.1.12",
     items: [
       {

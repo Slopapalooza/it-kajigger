@@ -43,6 +43,8 @@ func (m *module) mountBackups(r, pub chi.Router) {
 	r.Post("/backups/{id}/webhook/rotate", h(m.rotateBackupWebhook))
 	r.Post("/backups/{id}/email/rotate", h(m.rotateBackupEmail))
 	r.Post("/backups/{id}/collect", h(m.collectBackupNow))
+	r.Get("/devices/{id}/backup-jobs", h(m.deviceBackupJobs))
+	r.Post("/devices/{id}/backup-jobs", h(m.askDeviceBackupJobs))
 	r.Post("/backups/{id}/test", h(m.testBackupMonitor))
 	r.Get("/backup-unmatched", h(m.listBackupUnmatched))
 	r.Delete("/backup-unmatched/{id}", h(m.dismissBackupUnmatched))
@@ -144,9 +146,9 @@ const backupMonitorSelect = `select b.id, b.client_id, c.name as client_name, b.
 	b.email_enabled, b.email_code, b.email_from, b.webhook_enabled, b.snmp_enabled, b.snmp_source, (b.snmp_community_enc is not null) as has_snmp_community,
 	b.snmp_relay_device_id, b.snmp_relay_port, (select coalesce(d.display_name, d.hostname) from devices d where d.id = b.snmp_relay_device_id) as snmp_relay_device_name,
 	b.agent_enabled, b.agent_device_id, (select coalesce(d.display_name, d.hostname) from devices d where d.id = b.agent_device_id) as agent_device_name,
-	b.agent_every_minutes, b.agent_last_run_at, b.rules, b.schedule, b.timezone, b.alert_failure, b.alert_warning, b.alert_missed,
+	b.agent_every_minutes, b.agent_last_run_at, b.agent_problem, b.rules, b.schedule, b.timezone, b.alert_failure, b.alert_warning, b.alert_missed,
 	b.failures_to_alert, b.severity, b.notify, b.create_ticket, b.health, b.health_reason, b.last_status, b.last_result_at,
-	b.last_success_at, b.last_message, b.last_size_bytes, b.consecutive_failures, b.created_at, b.updated_at,
+	b.last_success_at, b.last_message, b.last_job, b.last_size_bytes, b.consecutive_failures, b.created_at, b.updated_at,
 	coalesce((select json_agg(json_build_object('id', d.id, 'name', coalesce(d.display_name, d.hostname), 'online', d.online)
 		order by coalesce(d.display_name, d.hostname)) from backup_monitor_devices x join devices d on d.id = x.device_id where x.monitor_id = b.id), '[]') as devices,
 	(select a.id from alerts a where a.client_id = b.client_id and a.device_id is null and a.condition_key = 'backup:' || b.id
@@ -719,7 +721,8 @@ func (m *module) updateBackupMonitor(w http.ResponseWriter, r *http.Request) err
 			agent_device_id = $14, agent_every_minutes = $15, rules = $16, schedule = $17, timezone = $18, alert_failure = $19, alert_warning = $20,
 			alert_missed = $21, failures_to_alert = $22, severity = $23, notify = $24, create_ticket = $25, snmp_relay_device_id = $26,
 			snmp_relay_port = $27, updated_at = now(),
-			agent_last_run_at = case when agent_device_id is distinct from $14 or source <> $3 then null else agent_last_run_at end
+			agent_last_run_at = case when agent_device_id is distinct from $14 or source <> $3 then null else agent_last_run_at end,
+			agent_problem = case when agent_device_id is distinct from $14 or source <> $3 then '' else agent_problem end
 		where id = $1`,
 		id, in.Name, in.Source, in.JobMatch, in.Notes, boolOr(in.Enabled, cur.Enabled), in.EmailEnabled, in.EmailFrom, in.WebhookEnabled,
 		in.SNMPEnabled, in.SNMPSource, community, in.AgentEnabled, in.AgentDeviceID, in.AgentEveryMinutes, rulesJSON(in.Rules), in.Schedule,

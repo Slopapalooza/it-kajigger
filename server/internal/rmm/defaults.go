@@ -108,6 +108,20 @@ type builtinScript struct {
 	name, description, category, runAs, variables, content string
 }
 
+// builtinScriptsBefore lists, by script name, the SHA-256 (hex, of the UTF-8 text) of contents that earlier releases
+// shipped. An install whose copy is still exactly one of them gets the current content when the server starts, and the
+// old one stays in the script's history; a copy someone edited is left as it is.
+var builtinScriptsBefore = map[string][]string{
+	// Until 0.1.12 it read job history with msdb.dbo.agent_datetime, which SQLAgentReaderRole may not run ("The EXECUTE
+	// permission was denied on the object 'agent_datetime'"), so it reported nothing.
+	"Report backup status: SQL Server": {"ad2e32455e439bbc965da6a96029ef406dc7a081d6900f70300ff110c88cdfd0"},
+	// Until 0.1.12 it sent no job list, no reasons for warnings and failures, and a status the server refuses
+	// ("unknown") for a scheduled job without a run in 30 days.
+	"Report backup status: Veeam Backup & Replication": {"d60a4ad9f2fbeb5c4b340a1b314c6a7cd1c96676889b7a37bdefc1b22ab3b2c6"},
+	// Until 0.1.12 it sent the status "unknown", which the server refuses, for a job whose last event has no result.
+	"Report backup status: Veeam Agent": {"841e57e8fb25c57ad1c936c6e6ceaced590aba65de3768da840146c5643b456c"},
+}
+
 var builtinScripts = []builtinScript{
 	{"Clear temporary files", "Deletes files older than a number of days from the Windows and user temp folders and reports the space recovered.",
 		"Maintenance", "system", `[{"name":"DAYS","label":"Older than (days)","type":"integer","default":"7","required":true}]`,
@@ -192,7 +206,8 @@ $groups = $events | Group-Object { if ($_.Message -match "'([^']+)'") { $Matches
 foreach ($g in $groups) {
     $runs = @($g.Group | Sort-Object TimeCreated -Descending)
     $last = $runs[0]
-    $status = switch ($last.Level) { 4 { 'success' } 3 { 'warning' } 2 { 'failed' } 1 { 'failed' } default { 'unknown' } }
+    $status = switch ($last.Level) { 4 { 'success' } 3 { 'warning' } 2 { 'failed' } 1 { 'failed' } default { '' } }
+    if (-not $status) { Write-Output ('{0}: the event log gives no result for the last run (level {1})' -f $g.Name, $last.Level); continue }
     $ok = $runs | Where-Object { $_.Level -eq 4 -or $_.Level -eq 3 } | Select-Object -First 1
     $text = ("$($last.Message)" -split "[\r\n]+")[0]
     $report = [ordered]@{
@@ -203,11 +218,48 @@ foreach ($g in $groups) {
     Write-Output ('KJ-BACKUP ' + ($report | ConvertTo-Json -Compress))
     Write-Output ('{0}: {1} at {2}' -f $g.Name, $status, $last.TimeCreated)
 }`},
-	{"Report backup status: Veeam Backup & Replication", "Reports the scheduled jobs of a Veeam Backup & Replication server for backup monitoring. Backup monitors that collect with the agent run it on the backup server.",
+	{"Report backup status: Veeam Backup & Replication", "Reports the jobs of a Veeam Backup & Replication server for backup monitoring, with the reasons Veeam gives for warnings and failures. Backup monitors that collect with the agent run it on the backup server.",
 		"Backup", "system", `[]`,
-		`# Reports the scheduled jobs of a Veeam Backup & Replication server to IT-Kajigger with KJ-BACKUP lines. Run it on
-# the backup server.
+		`# Reports a Veeam Backup & Replication server's jobs to IT-Kajigger: the list of jobs (a KJ-BACKUP-JOBS line, which
+# the backup monitor form offers as the job to watch) and each job's last run in the last 30 days (KJ-BACKUP lines),
+# with the reasons Veeam gives for warnings and failures. Run it on the backup server.
 function Get-Iso($d) { if ($d -and $d -gt [datetime]'2000-01-02') { $d.ToUniversalTime().ToString('o') } else { $null } }
+function Get-Clean($text) { (("$text" -replace '<[^>]+>', ' ') -replace '\s+', ' ').Trim() }
+function Get-JobType($job) {
+    $type = ''
+    try { $type = "$($job.TypeToString)" } catch { }
+    if (-not $type) { try { $type = "$($job.JobType)" } catch { } }
+    $type
+}
+# Why a run warned or failed: the session's details and each VM or computer that warned or failed with its reason;
+# else the warnings and errors in the session's log; else its description.
+function Get-Reasons($session) {
+    $parts = New-Object System.Collections.Generic.List[string]
+    try {
+        foreach ($task in @(Get-VBRTaskSession -Session $session -ErrorAction Stop -WarningAction SilentlyContinue)) {
+            $taskStatus = "$($task.Status)"
+            if ($taskStatus -ne 'Warning' -and $taskStatus -ne 'Failed') { continue }
+            $why = ''
+            try { $why = Get-Clean $task.Info.Reason } catch { }
+            $parts.Add(('{0}: {1}{2}' -f $task.Name, $taskStatus.ToLower(), $(if ($why) { ', ' + $why } else { '' })))
+        }
+    } catch { }
+    try {
+        $details = Get-Clean $session.GetDetails()
+        if ($details -and @($parts | Where-Object { $_.Contains($details) }).Count -eq 0) { $parts.Insert(0, $details) }
+    } catch { }
+    if ($parts.Count -eq 0) {
+        try {
+            foreach ($record in @($session.Logger.GetLog().UpdatedRecords)) {
+                if ("$($record.Status)" -match 'Warning|Failed') { $title = Get-Clean $record.Title; if ($title) { $parts.Add($title) } }
+            }
+        } catch { }
+    }
+    if ($parts.Count -eq 0) { $description = Get-Clean $session.Description; if ($description) { $parts.Add($description) } }
+    $text = @($parts | Select-Object -Unique) -join '; '
+    if ($text.Length -gt 900) { $text = $text.Substring(0, 897) + '...' }
+    $text
+}
 try {
     Import-Module Veeam.Backup.PowerShell -ErrorAction Stop -WarningAction SilentlyContinue
 } catch {
@@ -216,24 +268,31 @@ try {
         exit 0
     }
 }
-$jobs = @(Get-VBRJob -WarningAction SilentlyContinue | Where-Object { $_.IsScheduleEnabled })
-if ($jobs.Count -eq 0) { Write-Output 'No scheduled Veeam jobs were found.'; exit 0 }
+$jobs = @(Get-VBRJob -WarningAction SilentlyContinue | Sort-Object Name)
+$list = @(foreach ($job in $jobs) { [pscustomobject]@{ name = "$($job.Name)"; type = (Get-JobType $job); scheduled = [bool]$job.IsScheduleEnabled } })
+Write-Output ('KJ-BACKUP-JOBS ' + (@{ product = 'Veeam Backup & Replication'; jobs = $list } | ConvertTo-Json -Compress -Depth 4))
+if ($jobs.Count -eq 0) { Write-Output 'No Veeam jobs were found.'; exit 0 }
 $since = (Get-Date).AddDays(-30)
 $sessions = @(Get-VBRBackupSession | Where-Object { $_.CreationTime -gt $since })
 foreach ($job in $jobs) {
     $mine = @($sessions | Where-Object { $_.JobId -eq $job.Id } | Sort-Object CreationTime -Descending)
-    $last = $mine | Select-Object -First 1
+    if ($mine.Count -eq 0) {
+        if ($job.IsScheduleEnabled) { Write-Output ('{0}: no run in the last 30 days' -f $job.Name) }
+        continue
+    }
+    $last = $mine[0]
     $ok = $mine | Where-Object { "$($_.Result)" -eq 'Success' -or "$($_.Result)" -eq 'Warning' } | Select-Object -First 1
-    $result = if ($last) { "$($last.Result)" } else { 'None' }
-    $state = if ($last) { "$($last.State)" } else { '' }
-    $status = switch ($result) { 'Success' { 'success' } 'Warning' { 'warning' } 'Failed' { 'failed' } default { if ($state -eq 'Working') { 'running' } else { 'unknown' } } }
+    $state = "$($last.State)"
+    $status = switch ("$($last.Result)") { 'Success' { 'success' } 'Warning' { 'warning' } 'Failed' { 'failed' } default { if ($state -eq 'Working') { 'running' } else { '' } } }
+    if (-not $status) { Write-Output ('{0}: the last run ended without a result ({1})' -f $job.Name, $state); continue }
+    $message = if ($status -eq 'warning' -or $status -eq 'failed') { Get-Reasons $last } else { Get-Clean $last.Description }
     $report = [ordered]@{
-        product = 'Veeam Backup & Replication'; job = $job.Name; status = $status
-        started_at = if ($last) { Get-Iso $last.CreationTime } else { $null }
-        finished_at = if ($last -and $state -ne 'Working') { Get-Iso $last.EndTime } else { $null }
+        product = 'Veeam Backup & Replication'; job = "$($job.Name)"; status = $status
+        started_at = Get-Iso $last.CreationTime
+        finished_at = if ($status -ne 'running') { Get-Iso $last.EndTime } else { $null }
         last_success_at = if ($ok) { Get-Iso $ok.EndTime } else { $null }
-        duration_seconds = if ($last -and $state -ne 'Working') { [int]($last.EndTime - $last.CreationTime).TotalSeconds } else { $null }
-        message = if ($last) { "$($last.Description)".Trim() } else { 'No run in the last 30 days.' }
+        duration_seconds = if ($status -ne 'running' -and $last.EndTime -gt $last.CreationTime) { [int]($last.EndTime - $last.CreationTime).TotalSeconds } else { $null }
+        message = $message
     }
     Write-Output ('KJ-BACKUP ' + ($report | ConvertTo-Json -Compress))
     Write-Output ('{0}: {1}' -f $job.Name, $status)
@@ -241,47 +300,66 @@ foreach ($job in $jobs) {
 	{"Report backup status: SQL Server", "Reports SQL Server Agent jobs and each database's last full or differential backup for backup monitoring. Run it on the SQL Server.",
 		"Backup", "system", `[]`,
 		`# Reports SQL Server backups to IT-Kajigger with KJ-BACKUP lines: the last run of each enabled SQL Server Agent job,
-# and each database's last full or differential backup (job "Database <name>"). The agent runs as SYSTEM, which
-# needs read access to msdb: add it to SQLAgentReaderRole and grant SELECT on msdb.dbo.backupset.
+# and each database's last full or differential backup (job "Database <name>"), then lists them on a KJ-BACKUP-JOBS
+# line, which the backup monitor form offers as the job to watch. The agent runs as SYSTEM, which
+# needs read access to msdb: membership in SQLAgentReaderRole, which may run sp_help_job and sp_help_jobhistory for
+# every job, and SELECT on msdb.dbo.backupset (the backup monitor's setup has the script that grants both).
 function Get-Iso($d) { if ($d -is [datetime] -and $d -gt [datetime]'2000-01-02') { $d.ToUniversalTime().ToString('o') } }
 function Send-Line($report) { Write-Output ('KJ-BACKUP ' + ($report | ConvertTo-Json -Compress)) }
+# SQL Server Agent keeps times of day and durations as HHmmss numbers and dates as yyyyMMdd, in the server's time zone.
+function Get-Seconds($hms) { $n = [int]$hms; [int][math]::Floor($n / 10000) * 3600 + ([int][math]::Floor($n / 100) % 100) * 60 + ($n % 100) }
+function Get-AgentTime($date, $time) {
+    $d = [int]$date
+    if ($d -lt 19000101) { return $null }
+    try {
+        $day = New-Object DateTime -ArgumentList ([int][math]::Floor($d / 10000)), ([int][math]::Floor($d / 100) % 100), ($d % 100), 0, 0, 0, ([DateTimeKind]::Local)
+        return $day.AddSeconds((Get-Seconds $time))
+    } catch { return $null }
+}
 $services = @(Get-Service -Name 'MSSQLSERVER', 'MSSQL$*' -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Running' })
 if ($services.Count -eq 0) { Write-Output 'No running SQL Server instance was found on this device.'; exit 0 }
+# The jobs and databases, for the KJ-BACKUP-JOBS line (sent when at least one instance could be read).
+$list = New-Object System.Collections.Generic.List[object]
+$readAny = $false
 foreach ($svc in $services) {
     $instance = if ($svc.Name -eq 'MSSQLSERVER') { '' } else { $svc.Name.Substring(6) }
     $server = if ($instance) { '.\' + $instance } else { '.' }
     $suffix = if ($instance) { ' (' + $instance + ')' } else { '' }
     $conn = New-Object System.Data.SqlClient.SqlConnection ('Server={0};Database=msdb;Integrated Security=True;Connect Timeout=15;Application Name=IT-Kajigger' -f $server)
-    try { $conn.Open() } catch { Write-Output ('{0}: cannot connect: {1}' -f $server, $_.Exception.Message); continue }
-    function Get-Rows([string]$sql) {
+    try { $conn.Open(); $readAny = $true } catch { Write-Output ('{0}: cannot connect: {1}' -f $server, $_.Exception.Message); continue }
+    function Get-Rows([string]$sql, [hashtable]$params = @{}) {
         $cmd = $conn.CreateCommand(); $cmd.CommandText = $sql; $cmd.CommandTimeout = 120
+        foreach ($k in $params.Keys) { [void]$cmd.Parameters.AddWithValue($k, $params[$k]) }
         $table = New-Object System.Data.DataTable
         $table.Load($cmd.ExecuteReader())
         return ,$table
     }
     try {
-        $jobs = Get-Rows @'
-select j.name, h.run_status, msdb.dbo.agent_datetime(h.run_date, h.run_time) as started, h.run_duration, h.message,
-    (select max(msdb.dbo.agent_datetime(x.run_date, x.run_time)) from msdb.dbo.sysjobhistory x
-     where x.job_id = j.job_id and x.step_id = 0 and x.run_status = 1) as last_ok
-from msdb.dbo.sysjobs j
-cross apply (select top 1 * from msdb.dbo.sysjobhistory x where x.job_id = j.job_id and x.step_id = 0 order by x.instance_id desc) h
-where j.enabled = 1
-'@
-        foreach ($row in $jobs.Rows) {
-            $d = [int]$row.run_duration
-            $seconds = [int][math]::Floor($d / 10000) * 3600 + ([int][math]::Floor($d / 100) % 100) * 60 + ($d % 100)
-            $status = switch ([int]$row.run_status) { 1 { 'success' } 0 { 'failed' } 3 { 'warning' } default { 'running' } }
-            $started = [datetime]$row.started
-            $msg = ("$($row.message)" -replace '\s+', ' ').Trim()
+        # Each job's outcome rows (step 0), newest first: the last run, and the last one that succeeded.
+        foreach ($job in (Get-Rows 'exec msdb.dbo.sp_help_job @enabled = 1').Rows) {
+            $list.Add([pscustomobject]@{ name = "$($job.name)$suffix"; type = 'SQL Server Agent job'; scheduled = ([int]$job.has_schedule -gt 0) })
+            $runs = @((Get-Rows "exec msdb.dbo.sp_help_jobhistory @job_id = @id, @mode = N'FULL'" @{ '@id' = $job.job_id }).Rows |
+                Where-Object { [int]$_.step_id -eq 0 } | Sort-Object { [int]$_.instance_id } -Descending)
+            if ($runs.Count -eq 0) { continue }
+            $last = $runs[0]
+            $ok = @($runs | Where-Object { [int]$_.run_status -eq 1 }) | Select-Object -First 1
+            $seconds = Get-Seconds $last.run_duration
+            $status = switch ([int]$last.run_status) { 1 { 'success' } 0 { 'failed' } 3 { 'warning' } default { 'running' } }
+            $started = Get-AgentTime $last.run_date $last.run_time
+            $okAt = if ($ok) { Get-AgentTime $ok.run_date $ok.run_time } else { $null }
+            $msg = ("$($last.message)" -replace '\s+', ' ').Trim()
             if ($msg.Length -gt 400) { $msg = $msg.Substring(0, 400) }
-            $report = [ordered]@{ product = 'SQL Server'; job = "$($row.name)$suffix"; status = $status; started_at = Get-Iso $started
-                finished_at = if ($status -ne 'running') { Get-Iso $started.AddSeconds($seconds) } else { $null }
-                last_success_at = if ($row.last_ok -is [datetime]) { Get-Iso $row.last_ok } else { $null }
+            $report = [ordered]@{ product = 'SQL Server'; job = "$($job.name)$suffix"; status = $status; started_at = Get-Iso $started
+                finished_at = if ($status -ne 'running' -and $started) { Get-Iso $started.AddSeconds($seconds) } else { $null }
+                last_success_at = if ($okAt) { Get-Iso $okAt.AddSeconds((Get-Seconds $ok.run_duration)) } else { $null }
                 duration_seconds = $seconds; message = $msg }
             Send-Line $report
             Write-Output ('{0}: {1}' -f $report.job, $status)
         }
+    } catch {
+        Write-Output ('{0}: cannot read SQL Server Agent jobs ({1}). The agent needs SQLAgentReaderRole in msdb; see the backup monitor setup.' -f $server, $_.Exception.Message)
+    }
+    try {
         $dbs = Get-Rows @'
 select d.name, max(case when b.type in ('D', 'I') then b.backup_finish_date end) as last_backup,
     max(case when b.type = 'D' then b.backup_finish_date end) as last_full
@@ -291,6 +369,7 @@ group by d.name
 '@
         foreach ($row in $dbs.Rows) {
             $job = "Database $($row.name)$suffix"
+            $list.Add([pscustomobject]@{ name = $job; type = 'Database' })
             if ($row.last_backup -is [datetime]) {
                 $full = if ($row.last_full -is [datetime]) { 'last full backup {0:yyyy-MM-dd HH:mm}' -f $row.last_full } else { 'no full backup on record' }
                 Send-Line ([ordered]@{ product = 'SQL Server'; job = $job; status = 'success'; finished_at = Get-Iso $row.last_backup; message = "Backed up; $full" })
@@ -300,9 +379,10 @@ group by d.name
             Write-Output ('{0}: last backup {1}' -f $job, $row.last_backup)
         }
     } catch {
-        Write-Output ('{0}: cannot read msdb ({1}). Give the agent read access; see the backup monitor setup.' -f $server, $_.Exception.Message)
+        Write-Output ('{0}: cannot read backup history ({1}). The agent needs SELECT on msdb.dbo.backupset; see the backup monitor setup.' -f $server, $_.Exception.Message)
     } finally { $conn.Close() }
-}`},
+}
+if ($readAny) { Write-Output ('KJ-BACKUP-JOBS ' + (@{ product = 'SQL Server'; jobs = $list.ToArray() } | ConvertTo-Json -Compress -Depth 4)) }`},
 }
 
 // seedDefaults creates the default policies and built-in scripts on a fresh install.
@@ -345,13 +425,31 @@ func (m *module) seedDefaults(ctx context.Context) error {
 		return err
 	}
 	// Built-in scripts are added once each, by name: a release that adds one adds it to existing installs too, and
-	// one that was archived or edited is left alone.
+	// one that was archived or edited is left alone. A release that fixes one updates the copies nobody changed
+	// (builtinScriptsBefore).
 	for _, s := range builtinScripts {
 		if _, err := m.a.DB.Exec(ctx, `insert into scripts(name, description, category, language, os, content, default_run_as, variables, builtin)
 			select $1,$2,$3,'powershell','windows',$4,$5,$6::text::jsonb,true where not exists (select 1 from scripts where name = $1)`,
 			s.name, s.description, s.category, s.content, s.runAs, s.variables); err != nil {
 			return err
 		}
+		if err := m.updateBuiltinScript(ctx, s.name, s.content, builtinScriptsBefore[s.name]); err != nil {
+			return err
+		}
 	}
 	return nil
+}
+
+// updateBuiltinScript gives the built-in script name the current content when its copy is still one that an earlier
+// release shipped (before: SHA-256 of those contents), keeping the old content in its history.
+func (m *module) updateBuiltinScript(ctx context.Context, name, content string, before []string) error {
+	if len(before) == 0 {
+		return nil
+	}
+	_, err := m.a.DB.Exec(ctx, `with old as (select id, content from scripts
+			where lower(name) = lower($1) and builtin and archived_at is null
+				and encode(sha256(convert_to(content, 'UTF8')), 'hex') = any($3::text[])),
+		kept as (insert into script_versions(script_id, content) select id, content from old)
+		update scripts s set content = $2, updated_at = now() from old where s.id = old.id`, name, content, before)
+	return err
 }

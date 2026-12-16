@@ -619,7 +619,13 @@ program that fails this is never run: the next candidate is tried, and when none
 `<path> is not used: <reason>` (for example `... can be changed by Users (S-1-5-32-545), who is not an
 administrator`). A `choco.exe` that fails it also leaves the `software` inventory without Chocolatey packages, and
 the agent does not install Chocolatey into an existing Chocolatey folder that fails it
-(`Chocolatey will not be installed into <folder>: <reason>`). The agent's own PowerShell scripts (inventory,
+(`Chocolatey will not be installed into <folder>: <reason>`). Chocolatey's own installer stops when any `choco`
+program is in `PATH` ("An existing Chocolatey installation was detected"), and another product may put its own copy of
+Chocolatey there. From agent 0.1.36 the installer runs with a `PATH` that leaves out the folders holding a `choco`
+program (any `PATHEXT` extension) and every folder not on a fixed local drive (not opened, as above); the job's output
+names the folders left out. The other copy and its `PATH` entry stay as they are, the agent's own Chocolatey goes into
+`%ChocolateyInstall%` or `%ProgramData%\chocolatey`, and the agent runs only that one, by full path. Earlier agents fail
+with `Chocolatey was installed but its executable was not found`. The agent's own PowerShell scripts (inventory,
 Defender, firewall, BitLocker) load modules only from `%ProgramFiles%\WindowsPowerShell\Modules` and Windows' own
 module folder, and find Windows' programs before anything else in `PATH`; technician scripts run with the machine's
 settings. A program that another program holds open in a way that would make starting it wait (any user can do this

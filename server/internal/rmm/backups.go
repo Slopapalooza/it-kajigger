@@ -168,6 +168,7 @@ type backupMonitor struct {
 	LastResultAt        *time.Time
 	LastSuccessAt       *time.Time
 	LastMessage         string
+	LastJob             string // the job of the latest result
 	ConsecutiveFailures int
 	CreatedAt           time.Time
 }
@@ -175,7 +176,7 @@ type backupMonitor struct {
 const backupMonitorCols = `id, client_id, name, source, job_match, enabled, email_enabled, email_code, email_from, webhook_enabled,
 	snmp_enabled, snmp_source, snmp_community_enc, snmp_relay_device_id, snmp_relay_port, agent_enabled, agent_device_id,
 	agent_every_minutes, rules, schedule, timezone, alert_failure, alert_warning, alert_missed, failures_to_alert, severity, notify, create_ticket, health, health_reason,
-	last_status, last_result_at, last_success_at, last_message, consecutive_failures, created_at,
+	last_status, last_result_at, last_success_at, last_message, last_job, consecutive_failures, created_at,
 	(select row_to_json(x) from (select coalesce(d.display_name, d.hostname) as name, d.online, d.last_seen_at, r.unsupported_version, r.state
 		from devices d left join snmp_relays r on r.device_id = d.id where d.id = backup_monitors.snmp_relay_device_id) x) as relay_info`
 
@@ -187,7 +188,7 @@ func scanBackupMonitor(row pgx.Row) (*backupMonitor, error) {
 		&mon.SNMPRelayPort, &mon.AgentEnabled,
 		&mon.AgentDeviceID, &mon.AgentEvery, &rules, &sched, &mon.Timezone, &mon.AlertFailure, &mon.AlertWarning, &mon.AlertMissed,
 		&mon.FailuresToAlert, &mon.Severity, &mon.Notify, &mon.CreateTicket, &mon.Health, &mon.HealthReason, &mon.LastStatus,
-		&mon.LastResultAt, &mon.LastSuccessAt, &mon.LastMessage, &mon.ConsecutiveFailures, &mon.CreatedAt, &relay)
+		&mon.LastResultAt, &mon.LastSuccessAt, &mon.LastMessage, &mon.LastJob, &mon.ConsecutiveFailures, &mon.CreatedAt, &relay)
 	if err != nil {
 		return nil, err
 	}
@@ -295,16 +296,29 @@ func (mon *backupMonitor) evaluate(now time.Time) (health, reason string, alert 
 	last, msg := mon.last(), strings.TrimSpace(mon.LastMessage)
 	with := func(s string) string {
 		if msg != "" {
-			return s + ": " + trimRunes(msg, 300)
+			return s + ": " + trimRunes(msg, 600)
 		}
 		return s
 	}
+	// A monitor that watches more than one job names the job its latest result came from.
+	subject, job := "The last backup", strings.TrimSpace(mon.LastJob)
+	if job != "" && !strings.EqualFold(job, strings.TrimSpace(mon.JobMatch)) {
+		subject = job
+	}
 	failedText := func() string {
-		s := "The last backup failed"
+		s := subject + " failed"
 		if mon.ConsecutiveFailures > 1 {
-			s = fmt.Sprintf("The last %d backups failed", mon.ConsecutiveFailures)
+			if subject == job {
+				s = fmt.Sprintf("%s failed (%d failed results in a row)", job, mon.ConsecutiveFailures)
+			} else {
+				s = fmt.Sprintf("The last %d backups failed", mon.ConsecutiveFailures)
+			}
 		}
 		return with(s)
+	}
+	runningText := "A backup is running"
+	if subject == job {
+		runningText = job + " is running"
 	}
 	// Results that cannot arrive count as a problem before they are missed (a known failure still comes first).
 	blocked := mon.relayProblem(now)
@@ -320,9 +334,9 @@ func (mon *backupMonitor) evaluate(now time.Time) (health, reason string, alert 
 		case blocked != "":
 			return "blocked", blocked, mon.AlertMissed
 		case recent && last == "warning":
-			return "warning", with("The last backup finished with warnings"), mon.AlertWarning
+			return "warning", with(subject + " finished with warnings"), mon.AlertWarning
 		case recent && last == "running":
-			return "running", "A backup is running", false
+			return "running", runningText, false
 		}
 		return "ok", "No problem reported in the last " + hoursText(h), false
 	}
@@ -335,11 +349,11 @@ func (mon *backupMonitor) evaluate(now time.Time) (health, reason string, alert 
 	case missed:
 		return "missed", why, mon.AlertMissed
 	case last == "warning":
-		return "warning", with("The last backup finished with warnings"), mon.AlertWarning
+		return "warning", with(subject + " finished with warnings"), mon.AlertWarning
 	case last == "running":
-		return "running", "A backup is running", false
+		return "running", runningText, false
 	case last == "success":
-		return "ok", "The last backup succeeded", false
+		return "ok", subject + " succeeded", false
 	}
 	return "pending", "Waiting for the first result", false
 }
@@ -403,14 +417,14 @@ func (m *module) recordBackupResult(ctx context.Context, mon *backupMonitor, res
 		return false, err
 	}
 	var (
-		lastStatus     *string
-		lastAt, lastOK *time.Time
-		lastMessage    string
-		lastSize       *int64
-		consecutive    int
+		lastStatus           *string
+		lastAt, lastOK       *time.Time
+		lastMessage, lastJob string
+		lastSize             *int64
+		consecutive          int
 	)
-	if err := tx.QueryRow(ctx, `select last_status, last_result_at, last_success_at, last_message, last_size_bytes, consecutive_failures
-		from backup_monitors where id = $1 for update`, mon.ID).Scan(&lastStatus, &lastAt, &lastOK, &lastMessage, &lastSize, &consecutive); err != nil {
+	if err := tx.QueryRow(ctx, `select last_status, last_result_at, last_success_at, last_message, last_job, last_size_bytes, consecutive_failures
+		from backup_monitors where id = $1 for update`, mon.ID).Scan(&lastStatus, &lastAt, &lastOK, &lastMessage, &lastJob, &lastSize, &consecutive); err != nil {
 		return false, err
 	}
 	newest := lastAt == nil || !at.Before(*lastAt)
@@ -419,11 +433,11 @@ func (m *module) recordBackupResult(ctx context.Context, mon *backupMonitor, res
 		// replaces a failure: the failed health and its alert stay until a finished result says otherwise.
 		if newest && (lastStatus == nil || *lastStatus != "failed") {
 			s := "running"
-			lastStatus, lastMessage = &s, res.Message
+			lastStatus, lastMessage, lastJob = &s, res.Message, res.Job
 		}
 	} else if newest {
 		s := res.Status
-		lastStatus, lastAt, lastMessage = &s, &at, res.Message
+		lastStatus, lastAt, lastMessage, lastJob = &s, &at, res.Message, res.Job
 		if res.SizeBytes != nil {
 			lastSize = res.SizeBytes
 		}
@@ -444,8 +458,8 @@ func (m *module) recordBackupResult(ctx context.Context, mon *backupMonitor, res
 	}
 	lastOK = later(lastOK, res.LastSuccessAt)
 	if _, err := tx.Exec(ctx, `update backup_monitors set last_status = $2, last_result_at = $3, last_success_at = $4, last_message = $5,
-			last_size_bytes = $6, consecutive_failures = $7 where id = $1`,
-		mon.ID, lastStatus, lastAt, lastOK, lastMessage, lastSize, consecutive); err != nil {
+			last_size_bytes = $6, consecutive_failures = $7, last_job = $8 where id = $1`,
+		mon.ID, lastStatus, lastAt, lastOK, lastMessage, lastSize, consecutive, lastJob); err != nil {
 		return false, err
 	}
 	if err := tx.Commit(ctx); err != nil {

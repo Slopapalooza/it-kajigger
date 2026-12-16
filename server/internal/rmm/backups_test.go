@@ -1,11 +1,15 @@
 package rmm
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/url"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gosnmp/gosnmp"
 
@@ -559,4 +563,146 @@ func decodeLoose(t *testing.T, s string) any {
 		t.Fatal(err)
 	}
 	return v
+}
+
+// A collection that stored no result says why: the lines that could not be stored, the script's own words without its
+// report lines, or how the run ended.
+func TestCollectionProblem(t *testing.T) {
+	denied := `.: cannot read SQL Server Agent jobs (Exception calling "ExecuteReader" with "0" argument(s): "The EXECUTE permission was denied").`
+	for _, c := range []struct {
+		status, output string
+		lines          []string
+		want           string
+	}{
+		{"success", "\r\n" + denied + "\r\n\r\n", nil, denied},
+		{"success", "first\n  KJ-BACKUP {\"product\":\"x\"}\nsecond\n", nil, "first second"},
+		{"success", "", nil, "The collection found no backups to report."},
+		{"timeout", "", nil, "The collection ran longer than its time limit and was stopped."},
+		{"canceled", "", nil, "The collection was canceled."},
+		{"failed", "  \n", nil, "The collection failed without saying why."},
+		{"success", "words", []string{"a KJ-BACKUP line is not valid: x"}, "Its report lines were not stored: a KJ-BACKUP line is not valid: x"},
+	} {
+		if got := collectionProblem(c.status, c.output, c.lines); got != c.want {
+			t.Errorf("%s %q: %q, want %q", c.status, c.output, got, c.want)
+		}
+	}
+	if got := collectionProblem("success", strings.Repeat("é", 400), nil); len(got) > 500 || !utf8.ValidString(got) {
+		t.Errorf("long output: %d bytes, valid %v", len(got), utf8.ValidString(got))
+	}
+}
+
+// A built-in script that an earlier release shipped is replaced only when the install's copy is that content, so the
+// current content must not be one of its own earlier versions (it would be saved to the history at every start).
+func TestBuiltinScriptsBefore(t *testing.T) {
+	current := map[string]string{}
+	for _, s := range builtinScripts {
+		current[s.name] = s.content
+	}
+	for name, hashes := range builtinScriptsBefore {
+		content, ok := current[name]
+		if !ok {
+			t.Errorf("%s: not a built-in script", name)
+			continue
+		}
+		sum := sha256.Sum256([]byte(content))
+		for _, h := range hashes {
+			if len(h) != 64 || strings.ToLower(h) != h {
+				t.Errorf("%s: %q is not a lowercase SHA-256", name, h)
+			}
+			if h == hex.EncodeToString(sum[:]) {
+				t.Errorf("%s: the current content is listed as an earlier version", name)
+			}
+		}
+	}
+	if strings.Contains(current["Report backup status: SQL Server"], "agent_datetime") {
+		t.Error("the SQL Server script calls msdb.dbo.agent_datetime, which SQLAgentReaderRole may not run")
+	}
+	// Every source that lists its jobs has a script that sends the list, and no script sends a status the server
+	// refuses.
+	for _, src := range backupSources {
+		if src.ListsJobs && !strings.Contains(current[src.AgentScript], "KJ-BACKUP-JOBS") {
+			t.Errorf("%s: lists its jobs, but %q sends no KJ-BACKUP-JOBS line", src.Key, src.AgentScript)
+		}
+	}
+	for name, content := range current {
+		if strings.Contains(content, "'unknown'") {
+			t.Errorf("%s: sends the status unknown, which the server refuses", name)
+		}
+	}
+}
+
+// A monitor that watches more than one job names the job of its latest result; one that watches a single job does not
+// repeat it.
+func TestBackupHealthNamesTheJob(t *testing.T) {
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	status := func(s string) *string { return &s }
+	mon := &backupMonitor{Name: "Veeam", Enabled: true, Schedule: backupSchedule{Type: "interval", Hours: 26}, Timezone: "UTC",
+		AlertFailure: true, AlertMissed: true, FailuresToAlert: 1, CreatedAt: now.Add(-30 * 24 * time.Hour),
+		LastStatus: status("warning"), LastResultAt: ts("2026-12-02T04:10:00Z"), LastJob: "Host-01 Nightly Backup",
+		LastMessage: "SQL-2012: warning, Changed block tracking is disabled for this VM."}
+	for _, c := range []struct {
+		match, status string
+		failures      int
+		want          string
+	}{
+		{"", "warning", 0, "Host-01 Nightly Backup finished with warnings: SQL-2012: warning, Changed block tracking is disabled for this VM."},
+		{"Host-01*", "warning", 0, "Host-01 Nightly Backup finished with warnings: SQL-2012"},
+		{"host-01 nightly backup", "warning", 0, "The last backup finished with warnings: SQL-2012"},
+		{"", "failed", 1, "Host-01 Nightly Backup failed: SQL-2012"},
+		{"", "failed", 3, "Host-01 Nightly Backup failed (3 failed results in a row): SQL-2012"},
+		{"Host-01 Nightly Backup", "failed", 3, "The last 3 backups failed: SQL-2012"},
+		{"", "success", 0, "Host-01 Nightly Backup succeeded"},
+		{"", "running", 0, "Host-01 Nightly Backup is running"},
+	} {
+		mon.JobMatch, mon.LastStatus, mon.ConsecutiveFailures = c.match, status(c.status), c.failures
+		if _, r, _ := mon.evaluate(now); !strings.HasPrefix(r, c.want) {
+			t.Errorf("%q %s %d: %q, want %q…", c.match, c.status, c.failures, r, c.want)
+		}
+	}
+	mon.JobMatch, mon.LastJob, mon.LastStatus = "", "", status("warning")
+	if _, r, _ := mon.evaluate(now); !strings.HasPrefix(r, "The last backup finished with warnings") {
+		t.Errorf("no job: %q", r)
+	}
+}
+
+// KJ-BACKUP-JOBS lines: one list per product (the last wins), named as the source names it, jobs sorted without
+// blanks or repeats; a bad line is reported and skipped.
+func TestParseBackupJobLists(t *testing.T) {
+	out := "Host-01: warning\r\n" +
+		`KJ-BACKUP-JOBS {"product":"veeam backup & replication","jobs":[{"name":"b","type":"Backup Copy","scheduled":false},{"name":" A "},{"name":""},{"name":"a"}]}` + "\r\n" +
+		`KJ-BACKUP-JOBS {"product":"SQL Server","jobs":[{"name":"old"}]}` + "\n" +
+		`  KJ-BACKUP-JOBS {"product":"SQL Server","jobs":[{"name":"Database PTI","type":"Database"}]}` + "\n" +
+		`KJ-BACKUP-JOBS {"product":"","jobs":[]}` + "\n" +
+		`KJ-BACKUP-JOBS {not json}` + "\n" +
+		`KJ-BACKUP {"product":"SQL Server","job":"x","status":"success"}` + "\n"
+	lists, problems := parseBackupJobLists(out)
+	if len(problems) != 2 {
+		t.Errorf("problems: %v", problems)
+	}
+	if len(lists) != 2 {
+		t.Fatalf("lists: %+v", lists)
+	}
+	veeam, sql := lists[0], lists[1]
+	if veeam.Product != "Veeam Backup & Replication" || len(veeam.Jobs) != 2 || veeam.Jobs[0].Name != "A" || veeam.Jobs[1].Name != "b" ||
+		veeam.Jobs[1].Type != "Backup Copy" || veeam.Jobs[1].Scheduled == nil || *veeam.Jobs[1].Scheduled {
+		t.Errorf("veeam: %+v", veeam)
+	}
+	if sql.Product != "SQL Server" || len(sql.Jobs) != 1 || sql.Jobs[0].Name != "Database PTI" {
+		t.Errorf("sql: %+v", sql)
+	}
+	var many strings.Builder
+	many.WriteString(`KJ-BACKUP-JOBS {"product":"Other","jobs":[`)
+	for i := 0; i < 600; i++ {
+		if i > 0 {
+			many.WriteString(",")
+		}
+		fmt.Fprintf(&many, `{"name":"job %03d"}`, i)
+	}
+	many.WriteString("]}")
+	if lists, _ := parseBackupJobLists(many.String()); len(lists) != 1 || len(lists[0].Jobs) != maxBackupJobs {
+		t.Errorf("many jobs: %d lists", len(lists))
+	}
+	if got := collectionProblem("success", out, nil); strings.Contains(got, "KJ-BACKUP") || !strings.HasPrefix(got, "Host-01: warning") {
+		t.Errorf("collection problem keeps report lines: %q", got)
+	}
 }

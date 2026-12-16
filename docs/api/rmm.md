@@ -412,7 +412,8 @@ itself when the backup is healthy again, with an optional ticket and notificatio
 ### Sources
 
 `GET /rmm/backup-sources` lists the presets: `key, name, platform, summary, channels, job_label, job_hint, schedule`,
-the rule sets per channel (`email`, `webhook`, `snmp`), and `agent_script`/`agent_product`:
+the rule sets per channel (`email`, `webhook`, `snmp`), `agent_script`/`agent_product`, and `lists_jobs` (the agent's
+script also lists the product's jobs; Veeam Backup & Replication and SQL Server):
 
 | Key | Product | Channels |
 |---|---|---|
@@ -440,8 +441,8 @@ Every monitor can replace its source's rules, and the rule tester shows what a r
 `GET /rmm/backups` filters `client_id, device_id` (linked, collecting, or relaying), `q, state` (`problem`: failed, blocked, missed,
 or warning; or one health), `limit, offset`; returns `{items, total, unmatched}` (the unmatched count in scope). Problems
 sort first. Row: the settings below plus `client_name, source_name, email_address` (the monitor's own address),
-`has_snmp_community, snmp_relay_device_name, agent_device_name, agent_last_run_at, health, health_reason, last_status, last_result_at,
-last_success_at, last_message, last_size_bytes, consecutive_failures, devices[] {id, name, online}, open_alert_id`, and
+`has_snmp_community, snmp_relay_device_name, agent_device_name, agent_last_run_at, agent_problem, health, health_reason, last_status, last_result_at,
+last_success_at, last_message, last_job, last_size_bytes, consecutive_failures, devices[] {id, name, online}, open_alert_id`, and
 `days[]` (the last 14 days in the monitor's time zone: `{date, status, count}`, status
 `success|warning|failed|missed|none` from the day's latest result; `missed` when a `days` schedule's result never
 came). `GET /rmm/backups/{id}` is one row.
@@ -469,7 +470,15 @@ Datto and Cove do; a problem clears after `hours` without another), or `{"type":
 `GET /rmm/backups/{id}/runs?status=&limit=&offset=` lists results newest first (`id, status, channel, job, started_at,
 finished_at, received_at, size_bytes, duration_seconds, message, has_raw`); `GET /rmm/backups/{id}/runs/{run}` adds
 `raw`, what arrived (the email, payload, or trap variables). `POST /rmm/backups/{id}/collect` runs the agent's
-collection now. `POST /rmm/backups/{id}/webhook/rotate` replaces the webhook URL (the old one stops working). `POST /rmm/backups/{id}/email/rotate` replaces the monitor's email address (mail to the old one goes to Unmatched).
+collection now. `health_reason` names the job of the latest result (`last_job`) when the monitor watches more than
+one job, and ends with the result's message (for Veeam, each VM that warned or failed and why).
+
+`GET /rmm/devices/{id}/backup-jobs?source=` ("View devices") returns the jobs a device's backup product has, for a
+source with `lists_jobs`: `device_id, device_name, online, source, jobs[] {name, type, scheduled}, collected_at`
+(when the device last listed them; null if never), `pending` (the device is being asked), and `problem` (why the last
+time it was asked brought no list). `POST /rmm/devices/{id}/backup-jobs {source}` ("Manage devices") asks the device
+now: it runs the source's script with its results set aside (job source `system`, `source_ref` `backup-list:<source>`;
+one at a time; it waits up to 15 minutes for an offline device) and returns the same. `POST /rmm/backups/{id}/webhook/rotate` replaces the webhook URL (the old one stops working). `POST /rmm/backups/{id}/email/rotate` replaces the monitor's email address (mail to the old one goes to Unmatched).
 
 `GET /rmm/backups/{id}/setup` returns, per channel the source supports, `enabled` and `steps[] {title, text, code,
 lang, file}` with this monitor's address, URL, job, and file names filled into the sample scripts, plus `email
@@ -538,8 +547,14 @@ Replication", "Veeam Agent", "Windows Server Backup", or "SQL Server") on `agent
 report with lines `KJ-BACKUP {json}`: `product*`, `job`, `status*` (`success|warning|failed|running`), `started_at`,
 `finished_at`, `last_success_at`, `size_bytes`, `duration_seconds`, `message`. A line goes to the client's monitor
 that collects on that device (or, without a collecting device, is linked to it) for the same product and job; else to
-Unmatched with the client and device. The same run reported again is stored once. The SQL Server script needs the
-agent's account (SYSTEM) in msdb's `SQLAgentReaderRole` with `SELECT` on `dbo.backupset`; the setup shows the T-SQL.
+Unmatched with the client and device. The same run reported again is stored once. A collection run that stores no
+result leaves what it printed in `agent_problem` on the monitors it serves (for example that it cannot read the
+product's history), or how the run ended; the next run that stores one clears it. The SQL Server script reads job
+history through `sp_help_job` and `sp_help_jobhistory` and needs the agent's account (SYSTEM) in msdb's
+`SQLAgentReaderRole` with `SELECT` on `dbo.backupset`; the setup shows the T-SQL. A script can also list the
+product's jobs with one line `KJ-BACKUP-JOBS {"product": ..., "jobs": [{"name", "type", "scheduled"}]}` (at most 500
+jobs); the latest list for a device and product replaces the one before. Built-in scripts that a release
+fixes are updated on existing installs unless someone edited them; the old content stays in the script's history.
 
 **API.** `POST /rmm/backup-reports` ("Manage devices"; for integrations with an API key) takes the `KJ-BACKUP` object
 plus `monitor_id` (stored on that monitor) or `device_id` (routed like an agent report).
@@ -715,7 +730,8 @@ the last `software_install` or `software_uninstall` job of the last 14 days coun
 the package is still missing (or still installed). Row: `device_id, device_name, client_id, client_name, online,
 action (install|uninstall), package, version, name, reason, failed_at, job_id, source (policy|manual)`. `reason` says
 why in words where the output shows a known cause (the community repository refusing downloads with HTTP 429, or
-another product's copy of Chocolatey stopping Chocolatey's installer), else Chocolatey's line for the package under
+another product's copy of Chocolatey stopping Chocolatey's installer; on a device whose agent is older than 0.1.36,
+which installs its own copy next to the other one, that reason ends by saying to update the agent), else Chocolatey's line for the package under
 "Failures", else the job's error. A failed install or uninstall raises no alert: the device's Software tab and
 Software inventory list it, and a policy tries its packages again every 6 hours. Alerts such failures raised before
 are resolved when the server starts.

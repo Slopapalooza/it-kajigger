@@ -19,6 +19,14 @@ export type Schedule = { type: "interval" | "days" | "failures" | "none"; hours?
 export type BackupSource = {
   key: string; name: string; platform: string; summary: string; channels: Channel[]; job_label: string; job_hint: string; schedule: Schedule;
   email?: RuleSet; webhook?: RuleSet; snmp?: RuleSet; agent_script?: string; agent_product?: string;
+  /** The agent's report script lists the product's jobs, so the form can offer them. */
+  lists_jobs?: boolean;
+};
+
+/** The jobs a device's backup product has, as its report script last listed them (GET /rmm/devices/{id}/backup-jobs). */
+export type DeviceBackupJobs = {
+  device_id: number; device_name: string; online: boolean; source: string; jobs: { name: string; type?: string; scheduled?: boolean }[];
+  collected_at: string | null; pending: boolean; problem: string;
 };
 
 export type Day = { date: string; status: "success" | "warning" | "failed" | "missed" | "none"; count: number };
@@ -28,10 +36,10 @@ export type BackupMonitor = {
   enabled: boolean; email_enabled: boolean; email_address: string; email_from: string; webhook_enabled: boolean; snmp_enabled: boolean;
   snmp_source: string; has_snmp_community: boolean; snmp_relay_device_id: number | null; snmp_relay_device_name: string | null;
   snmp_relay_port: number; agent_enabled: boolean; agent_device_id: number | null; agent_device_name: string | null;
-  agent_every_minutes: number; agent_last_run_at: string | null; rules: Partial<Record<"email" | "webhook" | "snmp", RuleSet>> | null;
+  agent_every_minutes: number; agent_last_run_at: string | null; agent_problem: string; rules: Partial<Record<"email" | "webhook" | "snmp", RuleSet>> | null;
   schedule: Schedule; timezone: string; alert_failure: boolean; alert_warning: boolean; alert_missed: boolean; failures_to_alert: number;
   severity: string; notify: boolean; create_ticket: boolean; health: Health; health_reason: string; last_status: RunStatus | null;
-  last_result_at: string | null; last_success_at: string | null; last_message: string; last_size_bytes: number | null;
+  last_result_at: string | null; last_success_at: string | null; last_message: string; last_job: string; last_size_bytes: number | null;
   consecutive_failures: number; created_at: string; devices: { id: number; name: string; online: boolean }[]; open_alert_id: number | null;
   days: Day[];
 };

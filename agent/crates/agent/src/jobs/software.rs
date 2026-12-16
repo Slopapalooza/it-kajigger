@@ -46,11 +46,18 @@ async fn ensure_choco(ctx: &JobCtx, permit: &SystemChange) -> Result<PathBuf, Jo
         return Err(JobResult::failed(format!("{e:#}")));
     }
     ctx.reporter.line("Chocolatey is not installed. Installing it first...");
-    let (cmd, script) = choco::bootstrap_command(permit, &ctx.core.http, &ctx.core.paths.tmp_dir())
+    let bootstrap = choco::bootstrap_command(permit, &ctx.core.http, &ctx.core.paths.tmp_dir())
         .await
         .map_err(|e| JobResult::failed(format!("could not prepare the Chocolatey installer: {e:#}")))?;
-    let ended = ctx.run_process(cmd).await;
-    drop(script);
+    if !bootstrap.other_copies.is_empty() {
+        let ours = choco::install_folder().map_or_else(|| "its own folder".to_string(), |p| p.display().to_string());
+        ctx.reporter.line(&format!(
+            "Another copy of Chocolatey is in this device's PATH ({}). It stays as it is: IT-Kajigger installs its own in {ours} and uses only that one.",
+            bootstrap.other_copies.join(", ")
+        ));
+    }
+    let ended = ctx.run_process(bootstrap.command).await;
+    drop(bootstrap.script);
     match ended {
         Ok(Ended::Exited(0)) => {}
         Ok(other) => {

@@ -78,9 +78,18 @@ func (m *module) afterScript(ctx context.Context, deviceID, jobID int64, source 
 	if res.Masked {
 		_, _ = m.a.DB.Exec(ctx, `update jobs set output = $2 where id = $1`, jobID, res.Output)
 	}
-	if _, backupProblems := m.applyBackupLines(ctx, deviceID, res.Output); len(backupProblems) > 0 {
+	// A list run only lists the product's jobs: its results are set aside (backup_jobs.go).
+	listRun := source == "system" && sourceRef != nil && strings.HasPrefix(*sourceRef, listRefPrefix)
+	stored, backupProblems := 0, []string(nil)
+	if !listRun {
+		stored, backupProblems = m.applyBackupLines(ctx, deviceID, res.Output)
+	}
+	if problems := append(backupProblems, m.storeBackupJobLists(ctx, deviceID, res.Output)...); len(problems) > 0 {
 		m.a.LogActivity(ctx, app.Activity{DeviceID: deviceID, Kind: "backup.report_problem", Severity: "warning",
-			Message: "Backup report lines were not stored (" + strings.Join(backupProblems, "; ") + ")", Data: map[string]any{"job_id": jobID}})
+			Message: "Backup report lines were not stored (" + strings.Join(problems, "; ") + ")", Data: map[string]any{"job_id": jobID}})
+	}
+	if source == "system" && sourceRef != nil && strings.HasPrefix(*sourceRef, collectionRefPrefix) {
+		m.afterBackupCollection(ctx, deviceID, strings.TrimPrefix(*sourceRef, collectionRefPrefix), stored, backupProblems, status, res.Output)
 	}
 	if len(res.Changed) > 0 || len(res.Problems) > 0 {
 		sev, msg := "info", "Script set custom fields: "+strings.Join(res.Changed, ", ")
