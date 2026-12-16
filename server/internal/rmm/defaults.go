@@ -14,7 +14,7 @@ const workstationPolicy = `{
     {"id": "disk-low", "name": "Low disk space", "type": "disk_free", "params": {"threshold_percent": 10}, "severity": "major"},
     {"id": "av-health", "name": "Antivirus needs attention", "type": "av_health", "params": {"max_signature_age_days": 7}, "severity": "major"},
     {"id": "reboot-pending", "name": "Restart pending for 3 days", "type": "reboot_pending", "params": {"duration_hours": 72}, "severity": "minor"},
-    {"id": "patch-failed", "name": "Patch installation failed", "type": "patch_failed", "params": {"min_severity": "important"}, "severity": "moderate"}
+    {"id": "patch-failed", "name": "Update failed to install", "type": "patch_failed", "params": {"min_severity": "important"}, "severity": "moderate"}
   ],
   "scripts": [],
   "software": {"packages": []},
@@ -65,7 +65,7 @@ const serverPolicy = `{
     {"id": "disk-low", "name": "Low disk space", "type": "disk_free", "params": {"threshold_percent": 10}, "severity": "major", "create_ticket": true},
     {"id": "av-health", "name": "Antivirus needs attention", "type": "av_health", "params": {"max_signature_age_days": 7}, "severity": "major"},
     {"id": "reboot-pending", "name": "Restart pending for 7 days", "type": "reboot_pending", "params": {"duration_hours": 168}, "severity": "minor"},
-    {"id": "patch-failed", "name": "Patch installation failed", "type": "patch_failed", "params": {"min_severity": "important"}, "severity": "moderate"}
+    {"id": "patch-failed", "name": "Update failed to install", "type": "patch_failed", "params": {"min_severity": "important"}, "severity": "moderate"}
   ],
   "scripts": [],
   "software": {"packages": []},

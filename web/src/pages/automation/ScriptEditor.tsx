@@ -151,6 +151,7 @@ function VariablesBuilder({ form, setForm, problems, disabled }: { form: Form; s
   return (
     <Card
       title="Variables"
+      help={vars.length > 0 ? <>Asked for when the script runs, and passed to it as environment variables, for example <code className="font-mono">{envReference(form.language, "DAYS")}</code>. A secret value saved with a task or policy is stored encrypted and never shown again.</> : undefined}
       actions={!disabled && <Button size="sm" icon={Plus} onClick={add}>Add variable</Button>}
     >
       {vars.length === 0 ? (
@@ -165,7 +166,7 @@ function VariablesBuilder({ form, setForm, problems, disabled }: { form: Form; s
                 <Field label="Name" hint={<code className="font-mono text-[11px]">{envReference(form.language, v.name.trim())}</code>}>
                   <Input className="font-mono" placeholder="DAYS" value={v.name} disabled={disabled} aria-invalid={!!problems[v.key]} onChange={(e) => update(v.key, { name: e.target.value })} />
                 </Field>
-                <Field label="Label">
+                <Field label="Label" help="What the run dialog asks for. Empty uses the name.">
                   <Input placeholder={v.name || "Older than (days)"} value={v.label} disabled={disabled} onChange={(e) => update(v.key, { label: e.target.value })} />
                 </Field>
                 <Field label="Type">

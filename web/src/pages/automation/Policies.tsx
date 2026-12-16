@@ -230,7 +230,7 @@ export default function Policies() {
                     <tr className="border-b border-ink-100 bg-ink-50/60 text-[11px] font-semibold tracking-wider whitespace-nowrap text-ink-500 uppercase">
                       <th className="px-4 py-2">Policy</th>
                       <th className="w-24 px-3 py-2 text-right"><span className="inline-flex items-center gap-1">Devices<HelpTip>Approved devices this policy applies to now.</HelpTip></span></th>
-                      <th className="w-36 px-3 py-2 text-right max-md:hidden"><span className="inline-flex items-center gap-1">Assigned to<HelpTip>Folder levels that list this policy: {single ? "all devices or a folder" : "all clients, a client, or a folder"} on the Devices page.</HelpTip></span></th>
+                      <th className="w-44 px-3 py-2 text-right max-md:hidden"><span className="inline-flex items-center gap-1">Assigned to<HelpTip>Folder levels that list this policy: {single ? "all devices or a folder" : "all clients, a client, or a folder"} on the Devices page.</HelpTip></span></th>
                       <th className="hidden w-36 px-3 py-2 xl:table-cell">Updated</th>
                       <th className="w-20 px-3 py-2 md:w-28">Enabled</th>
                       <th className="w-12 px-3 py-2" />
@@ -263,7 +263,8 @@ export default function Policies() {
                               <div className="min-w-0">
                                 <div className="flex flex-wrap items-center gap-2">
                                   <Link to={href} className={p.enabled ? "font-medium text-ink-900 hover:text-brand-700" : "font-medium text-ink-500 hover:text-brand-700"}>{p.name}</Link>
-                                  {p.global && <Badge tone="brand"><Globe2 className="size-3" />{single ? "All devices" : "All clients"}</Badge>}
+                                  {/* On phones the Assigned to column is hidden, so the global level shows as a badge instead. */}
+                                  {p.global && <Badge tone="brand" className="md:hidden"><Globe2 className="size-3" />{single ? "All devices" : "All clients"}</Badge>}
                                   {p.children > 0 && <Badge>{plural(p.children, "child policy", "child policies")}</Badge>}
                                 </div>
                                 <p className="mt-0.5 max-w-xl truncate text-[12.5px] text-ink-500">
@@ -276,7 +277,13 @@ export default function Policies() {
                           <td className="px-3 py-2.5 text-right tabular-nums">
                             {p.devices ? <Link to={scope.to(`/devices?policy_id=${p.id}`)} className="text-brand-700 hover:underline">{p.devices}</Link> : <span className="text-ink-300">0</span>}
                           </td>
-                          <td className="px-3 py-2.5 text-right tabular-nums max-md:hidden">{p.assignments ? plural(p.assignments, "folder") : <span className="text-amber-700">Not assigned</span>}</td>
+                          <td className="px-3 py-2.5 text-right tabular-nums max-md:hidden">
+                            {p.global ? (
+                              <span className="inline-flex items-center gap-1 font-medium text-brand-700">
+                                <Globe2 className="size-3.5" />{single ? "All devices" : "All clients"}{p.assignments > 1 && <span className="font-normal text-ink-700"> + {plural(p.assignments - 1, "folder")}</span>}
+                              </span>
+                            ) : p.assignments ? plural(p.assignments, "folder") : <span className="text-amber-700">Not assigned</span>}
+                          </td>
                           <td className="hidden px-3 py-2.5 whitespace-nowrap text-ink-600 xl:table-cell"><Tooltip content={fmtDateTime(p.updated_at)}><span>{timeAgo(p.updated_at)}</span></Tooltip></td>
                           <td className="px-3 py-2.5">
                             {canWrite
@@ -295,7 +302,7 @@ export default function Policies() {
             </section>
           ))}
           <p className="px-1 text-[12.5px] text-ink-500">
-            Policies apply through device folders: a device gets the policies of its folder and of every level above it{single ? "" : " (its client and all clients)"}.
+            Policies apply through device folders: a device gets the policies of its folder and of every level above it{single ? "" : " (its client and all clients)"}. They combine setting by setting; where two set the same one, the deeper folder's wins.
             To assign one, open the folder tree on the <Link to="/devices" className="font-medium text-brand-700 hover:underline">Devices</Link> page and
             choose <span className="font-medium text-ink-700">Policies and settings…</span> in a folder&apos;s menu, or in the menu of{" "}
             {single ? "the top level" : <span className="font-medium text-ink-700">All clients</span>} for every device.

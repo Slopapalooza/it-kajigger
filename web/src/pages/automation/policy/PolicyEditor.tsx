@@ -185,7 +185,10 @@ function Editor({ id }: { id: number }) {
     setSaveError(null);
   };
 
-  /** Short status for the section list: what a child policy changes, or how many items a list has. */
+  /**
+   * Short status for the section list: how many items a list has, and whether a child policy changes the section.
+   * Sections a child inherits unchanged show nothing; the note under the list says the rest follow the parent.
+   */
   const status = (s: SectionDef): { text: string; changed: boolean } | null => {
     if (s.list) {
       const own = getPath(config, s.list);
@@ -195,8 +198,7 @@ function Editor({ id }: { id: number }) {
       return { text: String(entries.length), changed: parentEffective !== null && mine > 0 };
     }
     if (!parentEffective) return null;
-    const overridden = (s.keys ?? []).some((k) => k in config);
-    return { text: overridden ? "Overridden" : "Inherited", changed: overridden };
+    return (s.keys ?? []).some((k) => k in config) ? { text: "Overridden", changed: true } : null;
   };
 
   const active = SECTIONS.find((s) => s.id === sectionId)!;
@@ -225,13 +227,13 @@ function Editor({ id }: { id: number }) {
       />
 
       <Card className="mb-4">
-        <fieldset disabled={!canWrite} className="grid gap-x-4 gap-y-3.5 md:grid-cols-12">
-          <Field label="Name" required className="md:col-span-4">
+        <fieldset disabled={!canWrite} className="grid gap-x-4 gap-y-3.5 md:grid-cols-2 xl:grid-cols-12">
+          <Field label="Name" required className="xl:col-span-4">
             <Input value={header.name} maxLength={120} onChange={(e) => set("name", e.target.value)} />
           </Field>
           <Field
             label="Device class"
-            className="md:col-span-3"
+            className="xl:col-span-3"
             help="The devices this policy applies to. On a folder, it applies only to that folder's devices of this class; All devices applies to every device."
             hint={header.parent_id !== null ? "Set by the parent policy." : hasChildren ? "Fixed while other policies inherit from this one." : undefined}
           >
@@ -241,7 +243,7 @@ function Editor({ id }: { id: number }) {
           </Field>
           <Field
             label="Inherits from"
-            className="md:col-span-3"
+            className="xl:col-span-3"
             help="The parent policy. This policy follows the parent's settings except the sections and items it overrides, and picks up the parent's later changes."
           >
             <Select value={header.parent_id ?? ""} disabled={!canWrite} onChange={(e) => set("parent_id", e.target.value ? Number(e.target.value) : null)}>
@@ -249,13 +251,13 @@ function Editor({ id }: { id: number }) {
               {parentOptions.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
             </Select>
           </Field>
-          <div className="md:col-span-2">
+          <div className="xl:col-span-2">
             <span className="mb-1 flex items-center gap-1 text-[13px] font-medium text-ink-700">Status<HelpTip>A disabled policy applies to no device, but keeps its settings and its place in the device folders.</HelpTip></span>
             <div className="flex h-9 items-center">
               <Switch checked={header.enabled} disabled={!canWrite} onChange={(v) => set("enabled", v)} label={header.enabled ? "Enabled" : "Disabled"} />
             </div>
           </div>
-          <Field label="Description" className="md:col-span-12">
+          <Field label="Description" className="md:col-span-2 xl:col-span-12">
             <Textarea rows={2} value={header.description} placeholder="Who this policy is for and how it differs from the others." onChange={(e) => set("description", e.target.value)} />
           </Field>
         </fieldset>
@@ -281,7 +283,7 @@ function Editor({ id }: { id: number }) {
 
       {tab === "settings" ? (
         waitingForParent ? (newParent.error ? <ErrorNote error={newParent.error} /> : <Loading label="Loading inherited settings" />) : (
-          <div className="grid items-start gap-4 lg:grid-cols-[264px_minmax(0,1fr)]">
+          <div className="grid items-start gap-4 lg:grid-cols-[280px_minmax(0,1fr)]">
             {/* On narrow screens the section list would push the settings far down, so it becomes a select. */}
             <Select aria-label="Policy section" className="lg:hidden" value={sectionId} onChange={(e) => setParam({ section: e.target.value })}>
               {SECTIONS.map((s) => {

@@ -153,7 +153,7 @@ const policyDefs: PolicyDef[] = [
       conditions: [
         cond("cpu-high", "CPU above 85%", "cpu", { threshold: 85, duration_minutes: 15 }, "moderate"),
         cond("memory-high", "Memory above 90%", "memory", { threshold: 90, duration_minutes: 15 }, "moderate"),
-        cond("disk-low", "Low disk space", "disk_free", { percent: 10 }, "major", { create_ticket: true }),
+        cond("disk-low", "Low disk space", "disk_free", { threshold_percent: 10 }, "major", { create_ticket: true }),
         cond("av-health", "Antivirus protection is off", "av_health", { max_signature_age_days: 3 }, "major", { create_ticket: true }),
       ],
       antivirus: {
@@ -161,7 +161,7 @@ const policyDefs: PolicyDef[] = [
         network_protection: "enabled", controlled_folder_access: "audit", scan_archives: true, scan_removable_drives: true, scan_network_files: false, scan_email: false,
         quick_scan: { enabled: true, time: "12:00" }, full_scan: { enabled: true, day: "sunday", time: "02:00" }, signature_update_hours: 4, cpu_load_percent: 50,
         exclusions: { paths: [], extensions: [], processes: [] }, threat_actions: { low: "quarantine", moderate: "quarantine", high: "quarantine", severe: "remove" },
-        asr_allow_own_programs: true, defender_alerts: true, on_threat: { severity: "critical", create_ticket: true },
+        asr_allow_own_programs: true, defender_alerts: true, on_threat: { lockdown: "severe", alert_severity: "critical", create_ticket: true },
         asr_rules: {
           [ASR.vulnerableDrivers]: "block", [ASR.lsass]: "block", [ASR.wmiPersistence]: "block", [ASR.officeChild]: "audit", [ASR.emailExecutable]: "block",
           [ASR.obfuscatedScripts]: "block", [ASR.officeExecutable]: "block", [ASR.usb]: "block", [ASR.ransomware]: "block",
@@ -181,8 +181,8 @@ const policyDefs: PolicyDef[] = [
     enabled: true, version: 22, updated_at: daysAgo(4),
     config: {
       conditions: [
-        cond("reboot-pending", "Restart pending", "reboot_pending", { days: 1 }, "minor", { notify: false }),
-        cond("patch-failed", "Patch installation failed", "patch_failed", { min_severity: "important" }, "minor"),
+        cond("reboot-pending", "Restart pending", "reboot_pending", { duration_hours: 24 }, "minor", { notify: false }),
+        cond("patch-failed", "Update failed to install", "patch_failed", { min_severity: "important" }, "minor"),
       ],
       patching: {
         enabled: true, scan_schedule: { type: "daily", time: "11:00" }, install_schedule: { type: "weekly", days: [2, 4], time: "12:30" },
@@ -208,9 +208,9 @@ const policyDefs: PolicyDef[] = [
     enabled: true, version: 9, updated_at: daysAgo(21),
     config: {
       conditions: [
-        cond("offline", "Server offline", "offline", { minutes: 10 }, "critical", { create_ticket: true }),
-        cond("patch-failed", "Patch installation failed", "patch_failed", { min_severity: "important" }, "major"),
-        cond("uptime", "Up for more than 45 days", "uptime", { days: 45 }, "minor", { notify: false }),
+        cond("offline", "Server offline", "offline", { duration_minutes: 10 }, "critical", { create_ticket: true }),
+        cond("patch-failed", "Update failed to install", "patch_failed", { min_severity: "important" }, "major"),
+        cond("uptime", "Up for more than 45 days", "uptime", { threshold_days: 45 }, "minor", { notify: false }),
       ],
       patching: {
         enabled: true, scan_schedule: { type: "daily", time: "06:00" }, install_schedule: { type: "weekly", days: [0], time: "02:00" },
@@ -228,6 +228,16 @@ const policyDefs: PolicyDef[] = [
     id: 4, name: "Clinical workstations", description: "Harborview Dental chairside and imaging PCs: updates after clinic hours, no desktop previews.", device_class: "windows_workstation",
     parent_id: 2, enabled: true, version: 5, updated_at: daysAgo(33),
     config: {
+      // An overridden item (the parent's restart condition, now notifying), an own condition, an own package, and an
+      // inherited package switched off: the list inheritance states of the policy editor.
+      conditions: [
+        cond("reboot-pending", "Restart pending", "reboot_pending", { duration_hours: 24 }, "moderate"),
+        cond("imaging-service", "Imaging service stopped", "service", { name: "ImagingBridge", state: "stopped", duration_minutes: 5 }, "major", { create_ticket: true }),
+      ],
+      software: { packages: [
+        { id: "7zip", package: "7zip", name: "7-Zip", action: "install", version: "", disabled: true },
+        { id: "dotnet-desktopruntime", package: "dotnet-desktopruntime", name: ".NET Desktop Runtime", action: "install", version: "8.0.11", disabled: false },
+      ] },
       patching: { install_schedule: { type: "daily", time: "19:30" } },
       third_party: { schedule: { type: "weekly", days: [6], time: "08:00" } },
       remote: { access: "prompt" },
@@ -366,7 +376,7 @@ export const policies = () => policyDefs.map((p) => ({
   id: p.id, name: p.name, description: p.description, device_class: p.device_class, parent_id: p.parent_id,
   parent_name: p.parent_id ? policyDef(p.parent_id).name : null, enabled: p.enabled, version: p.version, updated_at: p.updated_at,
   devices: devices.filter((d) => appliedPolicies(d).some((l) => l.policy_id === p.id)).length,
-  assignments: folderRows.filter((f) => f.kind !== "global" && f.policyIds.includes(p.id)).length,
+  assignments: folderRows.filter((f) => f.policyIds.includes(p.id)).length,
   global: folderRows[0]!.policyIds.includes(p.id), children: policyDefs.filter((c) => c.parent_id === p.id).length,
 }));
 /** GET /rmm/policies/{id}: the policy, what it sets, what it inherits, and the folder levels that list it. */
@@ -725,13 +735,13 @@ function alert(d: DemoDevice | null, kind: string, key: string, severity: string
     acknowledged_at: state.acked?.[1] ?? null, acknowledged_by: state.acked?.[0] ?? null, resolved_at: state.resolved ?? null,
   };
 }
-/** A Patch failed alert at Important and above, listing the device's failed Windows updates as the server does. */
+/** An Update failed alert at Important and above, listing the device's failed Windows updates as the server does. */
 function patchFailedAlert(d: DemoDevice, severity: string, triggered: string, state: { acked?: [number, string] } = {}): AlertRow {
   const failed = patches.filter((p) => p.device_id === d.id && p.status === "failed" && p.kind === "os");
   const updates = failed.map((p) => ({ id: p.id, kind: p.kind, update_id: p.update_id, kb: p.kb ?? undefined, title: p.title, severity: p.severity, error: p.error ?? undefined }));
   const lines = updates.map((u) => `\n- ${u.title}${u.error ? `: ${u.error}` : ""}`).join("");
   const message = `${updates.length === 1 ? "1 update" : `${updates.length} updates`} failed to install:${lines}`;
-  return alert(d, "patch_failed", "cond:patch-failed", severity, "Patch installation failed", message, triggered, { ...state, data: { updates } });
+  return alert(d, "patch_failed", "cond:patch-failed", severity, "Update failed to install", message, triggered, { ...state, data: { updates } });
 }
 
 const fsVolume = SRA_FS01.metrics!.volumes[0]!;

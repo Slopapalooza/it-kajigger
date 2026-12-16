@@ -118,7 +118,7 @@ export default function AgentUpdateSection() {
         description={
           <>
             Builds and rollouts are managed under{" "}
-            <Link to={scope.to("/admin/agent-updates")} className="font-medium text-brand-700 hover:underline">Administration, Agent updates</Link>.
+            <Link to={scope.to("/admin/agent-updates")} className="font-medium text-brand-700 hover:underline">Administration › Agent updates</Link>.
           </>
         }
       />

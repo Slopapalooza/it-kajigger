@@ -3,20 +3,24 @@ import { Link } from "react-router";
 import { Checkbox } from "@/components/ui";
 import { useIsAdmin, useScope } from "@/lib/scope";
 import { PANEL_LABEL, PANELS, type Panel } from "@/pages/rmm/ghost/api";
-import { BoolSetting, ChoiceSetting, NumberSetting, PanelHeader, Section, Setting, WindowsOnlyNote } from "../frame";
+import { BoolSetting, ChoiceSetting, NumberSetting, PanelHeader, Section, Setting, useSectionValue, WindowsOnlyNote } from "../frame";
 
-function PanelChoice({ path, label, help, fallback }: { path: string; label: string; help: string; fallback: Panel[] }) {
+/** The panels that have actions that change something; the Events panel only reads. */
+const CHANGE_PANELS = PANELS.filter((p) => p !== "events");
+
+/** `panels` are the choices; with `within`, a panel missing from that list cannot be chosen (it is closed anyway). */
+function PanelChoice({ path, label, help, fallback, panels = PANELS, within }: { path: string; label: string; help: string; fallback: Panel[]; panels?: Panel[]; within?: Panel[] }) {
   return (
     <Setting<Panel[]> path={path} label={label} help={help} stack fallback={fallback} describe={(v) => (v.length ? v.map((p) => PANEL_LABEL[p] ?? p).join(", ") : "none")}>
       {(value, set, disabled) => {
         const list = value ?? [];
         return (
           <div className="flex flex-wrap gap-x-5 gap-y-2">
-            {PANELS.map((p) => (
+            {panels.map((p) => (
               <Checkbox
                 key={p}
                 label={PANEL_LABEL[p]}
-                disabled={disabled}
+                disabled={disabled || (within !== undefined && !within.includes(p))}
                 checked={list.includes(p)}
                 onChange={(on) => set(on ? [...list, p] : list.filter((x) => x !== p))}
               />
@@ -28,6 +32,20 @@ function PanelChoice({ path, label, help, fallback }: { path: string; label: str
   );
 }
 
+function WritePanels() {
+  const read = useSectionValue<Panel[]>("read") ?? PANELS;
+  return (
+    <PanelChoice
+      path="write"
+      label="Panels that can change things"
+      help="Starting and stopping services, canceling print jobs and restarting the spooler, ending processes, changing registry values and keys (each registry change is exported first, so it can be undone), and uploading, renaming, and deleting files. Elsewhere the panels only show what is there. A panel that cannot be opened cannot change anything either."
+      fallback={CHANGE_PANELS}
+      panels={CHANGE_PANELS}
+      within={read}
+    />
+  );
+}
+
 export default function GhostShellSection() {
   const scope = useScope();
   const isAdmin = useIsAdmin();
@@ -35,7 +53,7 @@ export default function GhostShellSection() {
     <>
       <PanelHeader
         title="Ghost Shell"
-        description="Background work on the device through IT-Kajigger's panels and a SYSTEM terminal. The signed-in user's session is never touched."
+        help="Background work on the device through IT-Kajigger's panels and a SYSTEM terminal. The signed-in user's session is never touched."
       />
       <WindowsOnlyNote what="Ghost Shell" />
       <div className="mb-4 flex items-start gap-3 rounded-xl border border-violet-200 bg-violet-50 px-4 py-3">
@@ -54,12 +72,7 @@ export default function GhostShellSection() {
       >
         <BoolSetting path="enabled" label="Ghost Shell" help="Technicians can open a workspace on devices under this policy: panels and a terminal that work in the background, without the user's screen." fallback />
         <PanelChoice path="read" label="Panels" help="The panels a technician can open in a workspace." fallback={PANELS} />
-        <PanelChoice
-          path="write"
-          label="Panels that can change things"
-          help="Starting and stopping services, canceling print jobs and restarting the spooler, ending processes, changing registry values and keys (each registry change is exported first, so it can be undone), and uploading, renaming, and deleting files. A panel that is not in the list above stays closed."
-          fallback={["services", "printers", "processes", "registry", "files"]}
-        />
+        <WritePanels />
         <ChoiceSetting
           path="terminal"
           label="Terminal"

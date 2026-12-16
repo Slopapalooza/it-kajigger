@@ -99,8 +99,8 @@ function ManagedSettings() {
         </div>
       )}
       <SettingGroup title="Protection" />
-      <BoolSetting path="realtime_protection" label="Real-time protection" help="Scans files and programs the moment they are opened, saved or run. This is the core of Defender; leave it on." />
-      <BoolSetting path="behavior_monitoring" label="Behavior monitoring" help="Watches running programs for suspicious activity, such as a process rapidly encrypting files." />
+      <BoolSetting path="realtime_protection" fallback label="Real-time protection" help="Scans files and programs the moment they are opened, saved or run. This is the core of Defender; leave it on." />
+      <BoolSetting path="behavior_monitoring" fallback label="Behavior monitoring" help="Watches running programs for suspicious activity, such as a process rapidly encrypting files." />
       <ChoiceSetting
         path="cloud_protection"
         label="Cloud-delivered protection"
@@ -162,11 +162,11 @@ function ManagedSettings() {
       </Setting>
 
       <SettingGroup title="Scanning" />
-      <BoolSetting path="scan_archives" label="Scan inside archives" help="Looks inside .zip, .cab, and other compressed files." />
+      <BoolSetting path="scan_archives" fallback label="Scan inside archives" help="Looks inside .zip, .cab, and other compressed files." />
       <BoolSetting path="scan_removable_drives" label="Scan removable drives" help="Includes USB drives and other removable media in full scans." />
       <BoolSetting path="scan_network_files" label="Scan network files" help="Scans files opened from network shares." hint="Can slow file access on busy file servers." />
       <BoolSetting path="scan_email" label="Scan email" help="Scans mailbox files and attachments stored on the device, such as .pst and .mbox files." />
-      <Setting<QuickScan> path="quick_scan" label="Daily quick scan" help="Checks the places malware usually hides. Takes a few minutes." describe={(v) => (v.enabled ? `daily at ${fmtTimeOfDay(v.time)}` : "off")}>
+      <Setting<QuickScan> path="quick_scan" fallback={{ enabled: true, time: "12:00" }} label="Daily quick scan" help="Checks the places malware usually hides. Takes a few minutes." describe={(v) => (v.enabled ? `daily at ${fmtTimeOfDay(v.time)}` : "off")}>
         {(v, set, disabled) => (
           <div className="flex items-center gap-3">
             <Switch checked={!!v?.enabled} disabled={disabled} onChange={(enabled) => set({ time: "12:00", ...v, enabled })} />
@@ -178,7 +178,7 @@ function ManagedSettings() {
           </div>
         )}
       </Setting>
-      <Setting<FullScan> path="full_scan" label="Weekly full scan" help="Checks every file on every fixed drive." hint="Can take hours, so pick a quiet time." describe={(v) => (v.enabled ? `${cap(v.day ?? "")} at ${fmtTimeOfDay(v.time)}` : "off")}>
+      <Setting<FullScan> path="full_scan" fallback={{ enabled: true, day: "sunday", time: "02:00" }} label="Weekly full scan" help="Checks every file on every fixed drive." hint="Can take hours, so pick a quiet time." describe={(v) => (v.enabled ? `${cap(v.day ?? "")} at ${fmtTimeOfDay(v.time)}` : "off")}>
         {(v, set, disabled) => (
           <div className="flex flex-wrap items-center gap-3">
             <Switch checked={!!v?.enabled} disabled={disabled} onChange={(enabled) => set({ day: "sunday", time: "02:00", ...v, enabled })} />
@@ -195,8 +195,8 @@ function ManagedSettings() {
           </div>
         )}
       </Setting>
-      <NumberSetting path="signature_update_hours" label="Check for definition updates" help="How often Defender looks for new security intelligence." min={1} max={24} suffix="hours between checks" />
-      <NumberSetting path="cpu_load_percent" label="CPU limit for scans" help="The most processor time a scheduled scan may use. Lower values keep devices responsive but make scans take longer." min={5} max={100} suffix="%" />
+      <NumberSetting path="signature_update_hours" label="Check for definition updates" help="How often Defender looks for new security intelligence." min={1} max={24} suffix="hours between checks" fallback={4} />
+      <NumberSetting path="cpu_load_percent" label="CPU limit for scans" help="The most processor time a scheduled scan may use. Lower values keep devices responsive but make scans take longer." min={5} max={100} suffix="%" fallback={50} />
 
       <SettingGroup title="Exclusions" description="These lists replace the exclusions on the device. Keep them short." />
       <ListSetting path="exclusions.paths" label="Excluded paths" placeholder="C:\ProgramData\Vendor\Database" emptyText="No paths are excluded." validate={(v) => (v.length < 3 ? "Enter a full path." : null)} />
@@ -210,7 +210,7 @@ function ManagedSettings() {
       <ListSetting path="exclusions.processes" label="Excluded processes" help="Files opened by these programs are not scanned. The programs themselves still are." placeholder="sqlservr.exe" emptyText="No processes are excluded." />
 
       <SettingGroup title="When a threat is found" />
-      <Setting<Record<string, Action>> path="threat_actions" label="Action by threat level" stack help="Quarantine moves the file where it cannot run and can be restored. Remove deletes it. Allow leaves it in place." describe={() => "different actions"}>
+      <Setting<Record<string, Action>> path="threat_actions" fallback={{ low: "quarantine", moderate: "quarantine", high: "quarantine", severe: "remove" }} label="Action by threat level" stack help="Quarantine moves the file where it cannot run and can be restored. Remove deletes it. Allow leaves it in place." describe={() => "different actions"}>
         {(value, set, disabled) => (
           <div className="overflow-hidden rounded-lg border border-ink-200">
             <table className="w-full text-left text-[13px]">
@@ -255,6 +255,7 @@ export default function AntivirusSection() {
         />
         <ChoiceSetting
           path="on_threat.lockdown"
+          fallback="never"
           label="Lock down the device automatically"
           help="The agent cuts the device off from the network the moment a matching threat is detected, without waiting for the server. The Lockdown section sets what stays reachable, and the device stays locked down until a technician releases it."
           as="select"
@@ -268,6 +269,7 @@ export default function AntivirusSection() {
         <BoolSetting path="on_threat.create_ticket" label="Create a ticket" help="Opens a service desk ticket for the client when a threat is detected." />
         <ChoiceSetting
           path="on_threat.alert_severity"
+          fallback="critical"
           label="Alert severity"
           help="The severity of the alert raised for a detected threat, which decides which notification channels receive it."
           as="select"

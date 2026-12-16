@@ -60,7 +60,7 @@ export default function DesktopPreviewSection() {
     <>
       <PanelHeader
         title="Desktop previews"
-        description="A small picture of the signed-in user's screen, taken every few minutes and shown on the device page."
+        help="A small picture of the signed-in user's screen, taken every few minutes and shown on the device page."
       />
       <WindowsOnlyNote what="Taking desktop previews" />
       <div className="mb-4 flex items-start gap-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3">

@@ -288,7 +288,7 @@ export default function Tasks() {
       cell: (t) => (t.script_name ? <Link to={scope.to(`/scripts/${t.script_id}`)} className="text-brand-700 hover:underline">{t.script_name}</Link> : <Badge tone="red">Script missing</Badge>),
     },
     { key: "targets", header: "Targets", className: "max-md:hidden", cell: targetSummary },
-    { key: "schedule", header: "Schedule", cell: (t) => <span className="text-ink-700">{describeSchedule(t.schedule)}</span> },
+    { key: "schedule", header: "Schedule", help: "Times are each device's own clock and time zone. A device that is offline then runs the task when it reconnects.", cell: (t) => <span className="text-ink-700">{describeSchedule(t.schedule)}</span> },
     {
       key: "last_run_at", header: "Last run", wide: true,
       cell: (t) => (t.last_run_at ? <Tooltip content={fmtDateTime(t.last_run_at)}><span className="text-ink-600">{timeAgo(t.last_run_at)}</span></Tooltip> : <span className="text-ink-300">Never</span>),
