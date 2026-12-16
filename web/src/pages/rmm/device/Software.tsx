@@ -255,12 +255,12 @@ export default function SoftwareTab() {
     },
     ...(canRun ? [{
       key: "actions", header: "", className: "text-right",
-      // A row with a failure has its buttons under the failure; Replace and Uninstall are icon-only below 2xl.
+      // A row with a failure has its buttons under the failure; Uninstall is icon-only below 2xl.
       cell: (s: Software) => (s.failure && !s.source ? null : (
         <span className="inline-flex justify-end gap-1.5 whitespace-nowrap">
           {s.replace && (
-            <Button size="sm" icon={Replace} variant={s.duplicates?.length ? undefined : "ghost"} onClick={() => setReplacing(s)} title={REPLACE_HELP} aria-label="Replace">
-              <span className="max-2xl:hidden">Replace</span>
+            <Button size="sm" icon={Replace} variant={s.duplicates?.length ? undefined : "ghost"} onClick={() => setReplacing(s)} title={REPLACE_HELP}>
+              Replace
             </Button>
           )}
           {/* Uninstall goes through Chocolatey, so only Chocolatey packages offer it (a Store app has a package ID of its own). */}
