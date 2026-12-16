@@ -61,7 +61,7 @@ export default function CannedRepliesPage() {
       cell: (r: CannedReply) => r.client_name ?? <span className="text-ink-400">All clients</span>,
     }]),
     {
-      key: "use_count", header: "Used", sort: true, className: cx("whitespace-nowrap tabular-nums", hideBelowXl),
+      key: "use_count", header: "Used", sort: true, className: cx("whitespace-nowrap tabular-nums", hideBelowXl), help: "Times it was inserted into a ticket, and when it was last used.",
       cell: (r) => (r.use_count ? <span>{r.use_count} <span className="text-ink-400">· <ShortAgo ts={r.last_used_at} /></span></span> : dash),
     },
     {

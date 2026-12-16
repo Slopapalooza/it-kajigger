@@ -31,8 +31,9 @@ const documentMeta = `t.id, t.client_id, t.folder_id, t.title, t.is_template, t.
 	t.created_at, t.updated_at, c.name as client_name, fo.name as folder_name, cu.name as created_by_name,
 	uu.name as updated_by_name, (select count(*) from document_versions v where v.document_id = t.id) as version_count`
 
-// Lists carry a short plain excerpt instead of the content.
-const documentListCols = `select ` + documentMeta + `, left(regexp_replace(t.content, '\s+', ' ', 'g'), 200) as excerpt`
+// Lists carry a short plain excerpt instead of the content. A heading on the first line is left out: it usually
+// repeats the title, and with the line breaks gone it would run into the first sentence.
+const documentListCols = `select ` + documentMeta + `, left(regexp_replace(regexp_replace(t.content, '^\s*#[^\n]*\n', ''), '\s+', ' ', 'g'), 200) as excerpt`
 
 const documentFrom = ` from documents t
 	left join clients c on c.id = t.client_id

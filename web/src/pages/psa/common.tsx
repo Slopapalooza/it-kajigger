@@ -103,8 +103,8 @@ export function ExpiryDay({ date }: { date: string | null | undefined }) {
   const tone: Tone = days <= 14 ? "red" : days <= 45 ? "yellow" : "gray";
   const text = days < 0 ? `Expired ${-days}d ago` : days === 0 ? "Expires today" : `${days}d left`;
   return (
-    <span className="inline-flex items-center gap-2 whitespace-nowrap">
-      <span className="text-ink-800">{fmtDay(date)}</span>
+    <span className="inline-flex flex-wrap items-center gap-x-2 gap-y-0.5">
+      <span className="whitespace-nowrap text-ink-800">{fmtDay(date)}</span>
       {tone !== "gray" && <Badge tone={tone}>{text}</Badge>}
     </span>
   );
@@ -271,7 +271,7 @@ export function clientColumn<T extends Row>(scope: Scope, sortable = false): Col
   if (scope.clientId) return [];
   return [{
     key: "client_name", header: "Client", sort: sortable, className: `whitespace-nowrap ${phoneHidden}`,
-    cell: (r) => (r.client_id ? <Link to={`/c/${r.client_id}`} className="text-ink-700 hover:text-brand-700 hover:underline">{r.client_name}</Link> : <span className="text-ink-400">All clients</span>),
+    cell: (r) => (r.client_id ? <Link to={`/c/${r.client_id}`} title={r.client_name} className="block truncate text-ink-700 hover:text-brand-700 hover:underline max-xl:max-w-36">{r.client_name}</Link> : <span className="text-ink-400">All clients</span>),
   }];
 }
 

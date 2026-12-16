@@ -11,6 +11,7 @@ import { ScopeNote } from "@/layout/AppShell";
 import { can, useCanWrite, useInvalidate, useMode, useScope, useUser } from "@/lib/scope";
 import { AdminOnly, RowMenu } from "@/pages/automation/shared";
 import { RecordForm, type FieldDef } from "@/components/form";
+import { ClientSelect } from "../pickers";
 
 export type WorkType = { id: number; name: string; description: string | null; rate: number | null; rate_multiplier: number; billable: boolean; is_default: boolean; archived_at: string | null };
 export type TimeEntry = {
@@ -136,7 +137,9 @@ export function LogTimeDialog({ open, onClose, ticketId, clientId, entry, onSave
   const invalidate = useInvalidate();
   const { single } = useMode();
   const today = () => { const d = new Date(); d.setMinutes(d.getMinutes() - d.getTimezoneOffset()); return d.toISOString().slice(0, 16); };
-  const [form, setForm] = useState({ started: today(), hours: "", minutes: "", work_type_id: null as number | null, notes: "", billable: true });
+  const [form, setForm] = useState({ started: today(), hours: "", minutes: "", work_type_id: null as number | null, notes: "", billable: true, client_id: null as number | null });
+  // Time logged from the timesheet (no ticket) is for a client or internal; say which, and let it be changed.
+  const pickClient = !entry && !ticketId && !single;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>(null);
   useEffect(() => {
@@ -144,8 +147,8 @@ export function LogTimeDialog({ open, onClose, ticketId, clientId, entry, onSave
     setError(null);
     if (entry) {
       const d = new Date(entry.started_at); d.setMinutes(d.getMinutes() - d.getTimezoneOffset());
-      setForm({ started: d.toISOString().slice(0, 16), hours: String(Math.floor(entry.minutes / 60) || ""), minutes: String(entry.minutes % 60 || ""), work_type_id: entry.work_type_id, notes: entry.notes ?? "", billable: entry.entry_billable });
-    } else setForm({ started: today(), hours: "", minutes: "", work_type_id: null, notes: "", billable });
+      setForm({ started: d.toISOString().slice(0, 16), hours: String(Math.floor(entry.minutes / 60) || ""), minutes: String(entry.minutes % 60 || ""), work_type_id: entry.work_type_id, notes: entry.notes ?? "", billable: entry.entry_billable, client_id: entry.client_id });
+    } else setForm({ started: today(), hours: "", minutes: "", work_type_id: null, notes: "", billable, client_id: clientId ?? null });
   }, [open]); // eslint-disable-line react-hooks/exhaustive-deps
   const submit = async (e: FormEvent) => {
     e.preventDefault();
@@ -155,10 +158,11 @@ export function LogTimeDialog({ open, onClose, ticketId, clientId, entry, onSave
     const minutes = Math.round(h * 60 + m);
     if (minutes < 1) return setError(new Error("Enter the time worked."));
     setBusy(true);
-    const body = { started_at: new Date(form.started).toISOString(), minutes, work_type_id: form.work_type_id, notes: form.notes, billable: form.billable };
+    const internal = pickClient && !form.client_id; // no client: nothing to bill
+    const body = { started_at: new Date(form.started).toISOString(), minutes, work_type_id: form.work_type_id, notes: form.notes, billable: form.billable && !internal };
     try {
       if (entry) await api.patch(`/time/${entry.id}`, body);
-      else await api.post("/time", { ...body, ticket_id: ticketId ?? null, client_id: ticketId ? null : clientId ?? null });
+      else await api.post("/time", { ...body, ticket_id: ticketId ?? null, client_id: ticketId ? null : pickClient ? form.client_id : clientId ?? null });
       toast(entry ? "Time saved" : `Logged ${fmtMinutes(minutes)}`);
       invalidate("time", "ticket", "list", "unbilled");
       onSaved?.();
@@ -173,6 +177,11 @@ export function LogTimeDialog({ open, onClose, ticketId, clientId, entry, onSave
     <Modal open={open} onClose={onClose} title={entry ? "Edit time" : "Log time"}
       footer={<><Button onClick={onClose}>Cancel</Button><Button variant="primary" type="submit" form="log-time" loading={busy}>{entry ? "Save" : "Log time"}</Button></>}>
       <form id="log-time" onSubmit={submit} className="space-y-3.5">
+        {pickClient && (
+          <Field label="Client" help="Time for no client is internal time: it is never billed.">
+            <ClientSelect value={form.client_id} onChange={(v) => setForm({ ...form, client_id: v })} placeholder="None (internal time)" />
+          </Field>
+        )}
         <div className="grid gap-3.5 sm:grid-cols-2">
           <Field label="Started"><Input type="datetime-local" value={form.started} onChange={(e) => setForm({ ...form, started: e.target.value })} /></Field>
           <Field label="Time worked">
@@ -184,7 +193,7 @@ export function LogTimeDialog({ open, onClose, ticketId, clientId, entry, onSave
         </div>
         <Field label="Work type"><WorkTypeSelect value={form.work_type_id} onChange={(v) => setForm({ ...form, work_type_id: v })} /></Field>
         <Field label="Notes"><Textarea rows={3} value={form.notes} onChange={(e) => setForm({ ...form, notes: e.target.value })} placeholder="What was done" /></Field>
-        {!single && <Checkbox checked={form.billable} onChange={(v) => setForm({ ...form, billable: v })} label="Billable" help="The time is billed only when its ticket and its work type are billable too." />}
+        {!single && !(pickClient && !form.client_id) && <Checkbox checked={form.billable} onChange={(v) => setForm({ ...form, billable: v })} label="Billable" help="The time is billed only when its ticket and its work type are billable too." />}
         <ErrorNote error={error} />
       </form>
     </Modal>
@@ -304,7 +313,7 @@ export function TimesheetPage() {
                         title={e.invoice_id ? "Invoiced: it can no longer be changed" : e.reply_id ? "Added with a reply: change it on the ticket" : undefined}
                         className={cx("w-full rounded-md border px-2 py-1 text-left text-[12px]", e.billable || single ? "border-ink-200 bg-ink-50" : "border-dashed border-ink-200 bg-white", locked(e) ? "cursor-default" : "hover:border-brand-300")}>
                         <span className="flex justify-between gap-1"><span className="font-medium tabular-nums text-ink-900">{fmtMinutes(e.minutes)}</span>{e.invoice_number && <Badge tone="green">{e.invoice_number}</Badge>}</span>
-                        <span className="block truncate text-ink-600">{e.ticket_number ? `#${e.ticket_number} ${e.ticket_subject}` : e.client_name ?? "Internal"}</span>
+                        <span className="line-clamp-2 break-words text-ink-600">{e.ticket_number ? `#${e.ticket_number} ${e.ticket_subject}` : e.client_name ?? "Internal time"}</span>
                         {e.work_type_name && <span className="block truncate text-ink-400">{e.work_type_name}</span>}
                       </button>
                     </li>

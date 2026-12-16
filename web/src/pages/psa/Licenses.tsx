@@ -314,7 +314,7 @@ export default function Licenses() {
     { key: "license_type", header: "License type", sort: true, className: `whitespace-nowrap ${hideBelowXl}` },
     { key: "seats", header: "Seats used", sort: true, className: phoneHidden, cell: (s) => <Seats used={s.seats_used} seats={s.seats} /> },
     { key: "expires_at", header: "Expires", sort: true, cell: (s) => <ExpiryDay date={s.expires_at} /> },
-    { key: "vendor_name", header: "Vendor", className: `whitespace-nowrap ${hideBelow1400}` },
+    { key: "vendor_name", header: "Vendor", className: hideBelow1400, cell: (s) => (s.vendor_name ? <span className="block max-w-44 truncate" title={s.vendor_name}>{s.vendor_name}</span> : dash) },
     {
       key: "actions", header: "", className: "w-10 text-right",
       cell: (s) => canWrite && <RowMenu label={s.name} items={actions.menu(s, () => setEditing(s))} />,
