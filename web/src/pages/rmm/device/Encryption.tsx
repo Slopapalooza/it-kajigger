@@ -106,7 +106,16 @@ export default function EncryptionTab() {
               <thead>
                 <tr className="border-b border-ink-100 bg-ink-50/60 text-[11px] font-semibold tracking-wider text-ink-500 uppercase">
                   <th className="px-4 py-2">Volume</th>
-                  <th className="px-4 py-2">Protection</th>
+                  <th className="px-4 py-2 whitespace-nowrap">
+                    <span className="inline-flex items-center gap-1">
+                      Protection
+                      <HelpTip>
+                        Encrypted: BitLocker protects the volume. Not protected yet: Windows encrypted the drive, but its key stays readable on it
+                        until BitLocker is turned on. Protection suspended: the key stays readable until protection resumes, usually after the next
+                        restart.
+                      </HelpTip>
+                    </span>
+                  </th>
                   <th className="hidden px-4 py-2 md:table-cell">Method</th>
                   <th className="px-4 py-2 whitespace-nowrap"><span className="inline-flex items-center gap-1">Unlocks with<HelpTip>The key protectors BitLocker accepts to unlock the volume.</HelpTip></span></th>
                   <th className="px-4 py-2 whitespace-nowrap"><span className="inline-flex items-center gap-1">Recovery key<HelpTip>Whether IT-Kajigger holds the volume's recovery key. Keys are stored only when the device's policy turns on storing them.</HelpTip></span></th>

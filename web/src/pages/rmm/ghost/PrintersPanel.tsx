@@ -1,11 +1,12 @@
 // Printers panel: printers, queues, and the spooler, through the print spooler API. The computer's printers come from
 // the agent; each signed-in user's own printers (connections they made, like \\printserver\printer) come from their
 // tray helper, or from their profile in the registry when no tray answers (protocol section 7.1).
-import { CircleUserRound, RefreshCcw, RotateCw, TriangleAlert } from "lucide-react";
+import { ChevronDown, CircleUserRound, Pause, Play, RefreshCcw, RotateCw, TriangleAlert, X } from "lucide-react";
 import { useState } from "react";
-import { Badge, Button, Card, EmptyState, ErrorNote, Loading } from "@/components/ui";
+import { Badge, Button, Card, EmptyState, ErrorNote, Loading, Menu } from "@/components/ui";
 import { fmtBytes, fmtDateTime } from "@/lib/format";
 import { useGhostRead, type Workspace } from "./api";
+import { ReadOnlyBadge } from "./parts";
 import { ChangeDialog, type ChangeRequest } from "./ChangeDialog";
 
 type Printer = {
@@ -75,7 +76,7 @@ export default function PrintersPanel({ ws }: { ws: Workspace }) {
     <div>
       <div className="mb-3.5 flex flex-wrap items-start justify-between gap-3">
         <div>
-          <h2 className="flex items-center gap-2 text-xl font-semibold">Printers{!canChange && <Badge>Read only</Badge>}</h2>
+          <h2 className="flex items-center gap-2 text-xl font-semibold">Printers{!canChange && <ReadOnlyBadge />}</h2>
           <p className="text-[13px] text-ink-500">
             {users ? "Installed for this computer, and each signed-in user's own printers." : "Printers a user connected only for themselves are not listed. Update the agent to see them."}
           </p>
@@ -196,26 +197,31 @@ function Jobs({ ws, printer, canChange, onChange }: { ws: Workspace; printer: Pr
       ) : (
         <table className="w-full text-[13px]">
           <thead className="bg-ink-50 text-left text-xs font-semibold text-ink-600">
-            <tr><th className="px-3 py-2">ID</th><th className="px-3 py-2">Document</th><th className="px-3 py-2">Owner</th><th className="px-3 py-2">Pages</th><th className="px-3 py-2">Size</th><th className="px-3 py-2">Submitted</th><th className="px-3 py-2">Status</th><th /></tr>
+            <tr><th className="hidden px-3 py-2 2xl:table-cell">ID</th><th className="px-3 py-2">Document</th><th className="px-3 py-2">Owner</th><th className="hidden px-3 py-2 2xl:table-cell">Pages</th><th className="px-3 py-2">Size</th><th className="px-3 py-2">Submitted</th><th className="px-3 py-2">Status</th><th /></tr>
           </thead>
           <tbody>
             {jobs.map((j) => {
               const paused = j.status.includes("paused");
               return (
                 <tr key={j.id} className="border-t border-ink-100">
-                  <td className="px-3 py-2 font-mono text-xs">{j.id}</td>
-                  <td className="max-w-72 truncate px-3 py-2">{j.document}</td>
+                  <td className="hidden px-3 py-2 font-mono text-xs 2xl:table-cell">{j.id}</td>
+                  <td className="max-w-64 truncate px-3 py-2" title={j.document}>{j.document}</td>
                   <td className="px-3 py-2">{user(j.owner)}</td>
-                  <td className="px-3 py-2 tabular-nums">{j.pages_printed ? `${j.pages_printed} of ${j.pages}` : j.pages}</td>
-                  <td className="px-3 py-2 tabular-nums">{fmtBytes(j.size)}</td>
+                  <td className="hidden px-3 py-2 tabular-nums 2xl:table-cell">{j.pages_printed ? `${j.pages_printed} of ${j.pages}` : j.pages}</td>
+                  <td className="px-3 py-2 whitespace-nowrap tabular-nums">{fmtBytes(j.size)}</td>
                   <td className="px-3 py-2 whitespace-nowrap">{fmtDateTime(j.submitted)}</td>
-                  <td className="px-3 py-2"><Badge tone={jobTone(j.status)}>{j.status_text ?? sentence(j.status)}</Badge></td>
+                  <td className="px-3 py-2 whitespace-nowrap"><Badge tone={jobTone(j.status)}>{j.status_text ?? sentence(j.status)}</Badge></td>
                   <td className="px-3 py-2 text-right whitespace-nowrap">
                     {canChange && (
                       <span className="inline-flex gap-1.5">
-                        <Button size="sm" onClick={() => act(j, "cancel")}>Cancel</Button>
-                        <Button size="sm" onClick={() => act(j, paused ? "resume" : "pause")}>{paused ? "Resume" : "Pause"}</Button>
-                        <Button size="sm" onClick={() => act(j, "restart")}>Restart</Button>
+                        <Button size="sm" icon={X} onClick={() => act(j, "cancel")}>Cancel</Button>
+                        <Menu
+                          trigger={<Button size="sm" variant="ghost" aria-label={`More for job ${j.id}`}><ChevronDown className="size-3.5 text-ink-400" /></Button>}
+                          items={[
+                            { label: paused ? "Resume" : "Pause", icon: paused ? Play : Pause, onSelect: () => act(j, paused ? "resume" : "pause") },
+                            { label: "Print again from the first page", icon: RotateCw, onSelect: () => act(j, "restart") },
+                          ]}
+                        />
                       </span>
                     )}
                   </td>

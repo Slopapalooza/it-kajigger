@@ -33,7 +33,7 @@ import { deviceName, type DeviceDetail } from "./types";
 const HEALTH_HELP = (
   <>
     Unhealthy: an active threat, lockdown, an open major or critical alert, or a server that is offline. Needs attention: an open
-    minor or moderate alert, a pending restart, a failed patch, or real-time protection off.
+    minor or moderate alert, a pending restart, a failed update, or real-time protection off.
   </>
 );
 

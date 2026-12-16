@@ -15,6 +15,7 @@ import { ApiError, errorMessage } from "@/lib/api";
 import { copyText } from "@/lib/clipboard";
 import { fmtBytes, fmtDateTime } from "@/lib/format";
 import { ghostCall, useGhostRead, type Workspace } from "./api";
+import { ReadOnlyBadge } from "./parts";
 import { ChangeDialog, outcomeMessage, type ChangeRequest } from "./ChangeDialog";
 import { setClip, useClip, type Clip } from "./files/clipboard";
 import { counted, downloadFile, expectOf, linkWords, MAX_BYTES, seen, uploadFile, type FileItem, type FileLink, type Summary } from "./files/common";
@@ -152,7 +153,7 @@ export default function FilesPanel({ ws }: { ws: Workspace }) {
   return (
     <div onKeyDown={keys}>
       <div className="mb-3.5 flex flex-wrap items-start justify-between gap-3">
-        <h2 className="flex items-center gap-2 text-xl font-semibold">Files{!canChange && <Badge>Read only</Badge>}</h2>
+        <h2 className="flex items-center gap-2 text-xl font-semibold">Files{!canChange && <ReadOnlyBadge />}</h2>
       </div>
       <Card pad={false} className="overflow-hidden">
         <PathBar path={path} onGo={go} />
@@ -373,7 +374,7 @@ function FolderView({ ws, path, onGo, onOpen, actions, onUpload, selected, onSel
                 <Head s="name">Name</Head>
                 <Head s="modified" className="hidden md:table-cell">Modified</Head>
                 <Head s="type" className="hidden lg:table-cell">Type</Head>
-                <Head s="size" className="text-right">Size</Head>
+                <Head s="size" className="hidden text-right sm:table-cell">Size</Head>
                 <th />
               </tr>
             </thead>
@@ -425,7 +426,7 @@ function Row({ it, onOpen, actions, selected, dim: cutAway, onToggle }: {
       </td>
       <td className="hidden px-3 py-1.5 whitespace-nowrap text-ink-600 md:table-cell">{fmtDateTime(it.modified)}</td>
       <td className="hidden px-3 py-1.5 text-ink-600 lg:table-cell">{typeOf(it)}</td>
-      <td className="px-3 py-1.5 text-right whitespace-nowrap text-ink-700 tabular-nums">{it.kind === "file" ? fmtBytes(it.size) : ""}</td>
+      <td className="hidden px-3 py-1.5 text-right whitespace-nowrap text-ink-700 tabular-nums sm:table-cell">{it.kind === "file" ? fmtBytes(it.size) : ""}</td>
       <td className="px-2 py-1 text-right">
         <Menu trigger={<Button size="sm" variant="ghost" aria-label={`Actions for ${it.name}`}><ChevronDown className="size-3.5 text-ink-400" /></Button>} items={actions} />
       </td>

@@ -8,12 +8,13 @@ import {
 } from "lucide-react";
 import { useMemo, useRef, useState, type ReactNode } from "react";
 import { useSearchParams } from "react-router";
-import { Badge, Button, Card, Checkbox, cx, EmptyState, ErrorNote, Field, Input, Loading, Menu, Modal, Select, Textarea, useFeedback, type MenuItem } from "@/components/ui";
+import { Badge, Button, Card, Checkbox, cx, EmptyState, ErrorNote, Field, HelpTip, Input, Loading, Menu, Modal, Select, Textarea, Tooltip, useFeedback, type MenuItem } from "@/components/ui";
 import { SearchInput } from "@/components/table";
 import { api, errorMessage, type List } from "@/lib/api";
 import { fmtBytes, fmtDateTime } from "@/lib/format";
 import { useInvalidate } from "@/lib/scope";
 import { ghostCall, statusLabel, statusTone, useGhostRead, type CallResult, type Operation, type Workspace } from "./api";
+import { ReadOnlyBadge } from "./parts";
 import { ChangeDialog, outcomeMessage, type ChangeRequest } from "./ChangeDialog";
 
 // ---------------------------------------------------------------- shapes (agent protocol 11.2)
@@ -318,7 +319,7 @@ export default function RegistryPanel({ ws }: { ws: Workspace }) {
   return (
     <div>
       <div className="mb-3.5 flex flex-wrap items-start justify-between gap-3">
-        <h2 className="flex items-center gap-2 text-xl font-semibold">Registry{!canChange && <Badge>Read only</Badge>}</h2>
+        <h2 className="flex items-center gap-2 text-xl font-semibold">Registry{!canChange && <ReadOnlyBadge />}</h2>
         <Button icon={RefreshCcw} loading={list.isFetching} onClick={() => void list.refetch()}>Refresh</Button>
       </div>
 
@@ -332,14 +333,20 @@ export default function RegistryPanel({ ws }: { ws: Workspace }) {
               </button>
             ))}
           </div>
-          <div role="group" aria-label="Registry view" className="inline-flex rounded-lg border border-ink-200 p-0.5">
-            {(["64", "32"] as const).map((v) => (
-              <button key={v} type="button" onClick={() => go({ view: v })}
-                title={v === "64" ? "What 64-bit programs see" : "What 32-bit programs see: HKLM\\SOFTWARE and HKCR through WOW6432Node"}
-                className={cx("rounded-md px-2.5 py-1 text-[12.5px] font-medium", view === v ? "bg-ink-800 text-white" : "text-ink-700 hover:bg-ink-50")}>
-                {v}-bit
-              </button>
-            ))}
+          <div className="inline-flex items-center gap-1">
+            <div role="group" aria-label="Registry view" className="inline-flex rounded-lg border border-ink-200 p-0.5">
+              {(["64", "32"] as const).map((v) => (
+                <button key={v} type="button" onClick={() => go({ view: v })}
+                  title={v === "64" ? "What 64-bit programs see" : "What 32-bit programs see: HKLM\\SOFTWARE and HKCR through WOW6432Node"}
+                  className={cx("rounded-md px-2.5 py-1 text-[12.5px] font-medium", view === v ? "bg-ink-800 text-white" : "text-ink-700 hover:bg-ink-50")}>
+                  {v}-bit
+                </button>
+              ))}
+            </div>
+            <HelpTip label="What do 64-bit and 32-bit change?">
+              Which copy of the registry to show. 32-bit programs on 64-bit Windows read their own copy of HKLM\SOFTWARE and HKCR
+              (under WOW6432Node), so a setting can differ between the two.
+            </HelpTip>
           </div>
           <form className="flex min-w-[260px] flex-1 items-center gap-1.5" onSubmit={(e) => { e.preventDefault(); submitAddress(); }}>
             <Input aria-label="Key address" className="font-mono text-[12.5px]" value={address ?? keyText(root, path)} onChange={(e) => { setAddress(e.target.value); setAddressError(null); }} />
@@ -470,8 +477,9 @@ export default function RegistryPanel({ ws }: { ws: Workspace }) {
 function SubkeyRow({ s, hku, onOpen }: { s: RegSubkey; hku: boolean; onOpen: () => void }) {
   if (s.blocked) {
     return (
-      <div className="flex items-center gap-2 px-3 py-1.5 text-[13px] text-ink-500" title="Password hashes and stored secrets: Ghost Shell never reads this hive">
-        <Lock className="size-4" />{s.name}<Badge className="ml-auto">never read</Badge>
+      <div className="flex items-center gap-2 px-3 py-1.5 text-[13px] text-ink-500">
+        <Lock className="size-4" />{s.name}
+        <Tooltip content="Password hashes and stored secrets: Ghost Shell never reads this hive"><span className="ml-auto"><Badge>never read</Badge></span></Tooltip>
       </div>
     );
   }
