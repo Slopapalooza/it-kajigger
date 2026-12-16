@@ -13,7 +13,7 @@ import { CopyButton, useUnsavedGuard } from "@/pages/automation/shared";
 import { fmtDay } from "@/pages/psa/common";
 import { ClientSelect } from "@/pages/psa/pickers";
 import {
-  addDays, InvoiceStatusBadge, isOpenInvoice, Money, Note, PaymentMethod, paymentStatusLabel, paymentTone, sourceLabel, todayInput,
+  addDays, InvoiceStatusBadge, isOpenInvoice, Money, PaymentMethod, paymentStatusLabel, paymentTone, sourceLabel, todayInput,
   useBillingSettings, useClientBilling, useTaxRates, describeMethod,
   type BillingSettings, type InvoiceDetail, type Payment,
 } from "./common";
@@ -54,7 +54,7 @@ function Header({ title, badges, subtitle, actions }: { title: ReactNode; badges
           </span>
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2.5">
-              <h1 className="text-[22px] leading-tight font-semibold text-ink-900 tabular-nums">{title}</h1>
+              <h1 className="text-[22px] leading-tight font-semibold text-ink-900">{title}</h1>
               {badges}
             </div>
             {subtitle && <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[13px] text-ink-500">{subtitle}</div>}
@@ -191,7 +191,7 @@ function NewInvoice() {
       <Header
         title="New invoice"
         badges={<Badge tone="gray" dot>Draft</Badge>}
-        subtitle={<span>{scope.client ? scope.client.name : client.data ? client.data.name : "Nothing is sent until you send it."}</span>}
+        subtitle={scope.client || client.data ? <span>{scope.client ? scope.client.name : client.data!.name}</span> : undefined}
         actions={
           <>
             <Button onClick={() => navigate(scope.to("/invoices"))}>Cancel</Button>
@@ -217,7 +217,6 @@ function NewInvoice() {
                   ? <div className="flex h-9 items-center text-sm font-medium text-ink-900">{scope.client?.name ?? "This client"}</div>
                   : <ClientSelect value={clientId} onChange={(v) => { setClientId(v); setError(null); }} required />}
               </Field>
-              {client.data?.tax_exempt && <Note tone="blue">This client is tax exempt, so no tax is added to the lines.</Note>}
               <Field label="Issue date" required>
                 <Input type="date" required value={form.issue_date} onChange={(e) => set({ issue_date: e.target.value })} />
               </Field>
@@ -509,7 +508,7 @@ function ExistingInvoice({ id }: { id: string }) {
       {canWrite && open && inv.has_autopay && !hasPending && <Button icon={CreditCard} onClick={() => setDialog("charge")}>Charge saved method</Button>}
       {!isDraft && !isVoid && (
         <>
-          <CopyButton text={inv.public_url} label="Copy payment link" size="md" />
+          <CopyButton text={inv.public_url} label={open ? "Copy payment link" : "Copy link"} size="md" />
           <Tooltip content="Open client view">
             <a href={inv.public_url} target="_blank" rel="noreferrer" aria-label="Open client view" className="inline-flex size-9 shrink-0 items-center justify-center rounded-md border border-ink-200 bg-white text-ink-700 shadow-sm hover:bg-ink-50">
               <ExternalLink className="size-4" />
@@ -608,7 +607,6 @@ function ExistingInvoice({ id }: { id: string }) {
                   </div>
                 ))}
               </dl>
-              {inv.tax_exempt && <Note tone="blue">This client is tax exempt, so no tax is added to the lines.</Note>}
             </div>
           </Card>
         </div>

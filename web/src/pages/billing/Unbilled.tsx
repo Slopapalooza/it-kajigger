@@ -67,7 +67,7 @@ export function SweepDialog({ clientId, clientName, defaultResolvedOnly, open, o
       <div className="space-y-3 text-sm text-ink-700">
         <p>Puts all of this client's unbilled ticket time, and the materials that are ready to bill, on one invoice.</p>
         <div className="space-y-2">
-          <Checkbox checked={resolvedOnly} onChange={(v) => { setResolvedOnly(v); setNothing(false); }} label="Resolved and closed tickets only" />
+          <Checkbox checked={resolvedOnly} onChange={(v) => { setResolvedOnly(v); setNothing(false); }} label="Resolved tickets only" help="Only time and materials on tickets that are resolved or closed. Time logged without a ticket is always included." />
           <div>
             <Checkbox checked={send} onChange={setSend} label="Send now instead of leaving a draft to review" />
             {send && settings.data && !settings.data.mail_configured && <p className="mt-1 ml-6 text-[12.5px] text-amber-700">Outgoing email is not set up, so the invoice is marked as sent without an email.</p>}
@@ -142,8 +142,8 @@ function ClientSection({ rollup, tickets, materials, currency, canWrite, resolve
 
   return (
     <section className="overflow-hidden rounded-xl border border-ink-200 bg-white shadow-card">
-      <header className="flex flex-wrap items-center gap-x-5 gap-y-2 border-b border-ink-100 px-4 py-3">
-        <div className="min-w-0 flex-1">
+      <header className="flex flex-wrap items-center gap-x-5 gap-y-3 border-b border-ink-100 px-4 py-3">
+        <div className="min-w-0 basis-full lg:basis-0 lg:flex-1">
           <h2 className="truncate text-[15px] font-semibold text-ink-900"><Link to={clientHref} className="hover:text-brand-700 hover:underline">{rollup.client_name}</Link></h2>
           <p className="mt-0.5 flex flex-wrap items-center gap-x-2 text-[12.5px] text-ink-500">
             <span>{[rollup.tickets ? plural(rollup.tickets, "ticket") : null, rollup.materials ? plural(rollup.materials, "material") : null].filter(Boolean).join(", ")}</span>
@@ -154,11 +154,13 @@ function ClientSection({ rollup, tickets, materials, currency, canWrite, resolve
             )}
           </p>
         </div>
-        {stat("Time", Number(rollup.hours) ? `${fmtQty(rollup.hours)} h · ${fmtMoney(rollup.time_amount, currency)}` : "—")}
-        {stat("Materials", fmtMoney(rollup.materials_amount, currency))}
-        {stat("Total", fmtMoney(rollup.amount, currency), true)}
+        <div className="flex items-center gap-5">
+          {stat("Time", Number(rollup.hours) ? `${fmtQty(rollup.hours)} h · ${fmtMoney(rollup.time_amount, currency)}` : "—")}
+          {stat("Materials", fmtMoney(rollup.materials_amount, currency))}
+          {stat("Total", fmtMoney(rollup.amount, currency), true)}
+        </div>
         {canWrite && (
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2 max-sm:w-full">
             <Button icon={Zap} onClick={() => setSweeping(true)}>Bill everything</Button>
             <Button variant="primary" icon={FilePlus2} loading={busy} disabled={count === 0} onClick={() => void invoiceSelected()}>
               Invoice selected{count > 0 ? ` (${fmtCents(selectedCents, currency)})` : ""}

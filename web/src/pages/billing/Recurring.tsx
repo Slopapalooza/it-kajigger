@@ -1,6 +1,6 @@
 // Recurring invoices: templates that generate an invoice on a schedule, optionally sent and charged automatically.
 import { useQuery } from "@tanstack/react-query";
-import { Check, FileText, Pencil, Play, Plus, Repeat, Trash2 } from "lucide-react";
+import { FileText, Pencil, Play, Plus, Repeat, Trash2 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { Link, useNavigate } from "react-router";
 import { DataTable, useList, type Column } from "@/components/table";
@@ -10,7 +10,7 @@ import { api, errorMessage } from "@/lib/api";
 import { dateInput, plural } from "@/lib/format";
 import { useCanEdit, useInvalidate, useScope } from "@/lib/scope";
 import { NumberInput } from "@/pages/automation/shared";
-import { clientColumn, dash, fmtDay, RowMenu, useParamState } from "@/pages/psa/common";
+import { clientColumn, fmtDay, RowMenu, useParamState } from "@/pages/psa/common";
 import { ClientSelect } from "@/pages/psa/pickers";
 import {
   describeMethod, frequencyLabel, invoiceLabel, Money, Note, todayInput, useBillingSettings, useClientBilling, useTaxRates,
@@ -125,7 +125,6 @@ function Editor({ record, isNew, onClose, onSaved }: { record: Recurring | null;
 
   const autopayBlocked = !form.client_id ? "Choose a client first."
     : !hasMethod ? `${client.data?.name ?? record?.client_name ?? "This client"} has no saved payment method. A client saves one by choosing to keep their card or bank account on file when paying an invoice online.`
-    : !form.auto_send ? "Turn on \"Send automatically\" first. Only invoices that are sent can be charged."
     : null;
 
   return (
@@ -160,7 +159,8 @@ function Editor({ record, isNew, onClose, onSaved }: { record: Recurring | null;
           </Field>
           <Field
             label="Next invoice date" required
-            hint={pastDue && form.enabled ? "This date is today or earlier, so the invoice is generated within about 15 minutes of saving." : "The invoice is created on this date, then the date moves forward by the frequency."}
+            help="The invoice is created on this date, then the date moves forward by the frequency."
+            hint={pastDue && form.enabled ? "This date is today or earlier, so the invoice is generated within about 15 minutes of saving." : undefined}
           >
             <Input type="date" required value={form.next_run} onChange={(e) => set({ next_run: e.target.value })} />
           </Field>
@@ -192,38 +192,22 @@ function Editor({ record, isNew, onClose, onSaved }: { record: Recurring | null;
           <Textarea rows={2} value={form.notes} maxLength={4000} onChange={(e) => set({ notes: e.target.value })} />
         </Field>
 
-        <section className="divide-y divide-ink-100 rounded-lg border border-ink-200">
-          <div className="flex items-start justify-between gap-6 px-4 py-3">
-            <div>
-              <div className="text-sm font-medium text-ink-900">Send automatically</div>
-              <p className="mt-0.5 text-[12.5px] leading-snug text-ink-500">
-                The invoice is created as sent and its link is emailed to the client. When this is off, the invoice is created as a draft for you to review and send.
-              </p>
-              {form.auto_send && settings.data && !settings.data.mail_configured && (
-                <p className="mt-1 text-[12.5px] text-amber-700">Outgoing email is not set up yet, so invoices will be marked as sent without an email.</p>
-              )}
-            </div>
-            <Switch checked={form.auto_send} disabled={!canWrite} onChange={(v) => set({ auto_send: v, autopay: v ? form.autopay : false })} />
+        <section className="space-y-2.5">
+          <div>
+            <Switch checked={form.auto_send} disabled={!canWrite} onChange={(v) => set({ auto_send: v, autopay: v ? form.autopay : false })} label="Send automatically"
+              help="Each invoice is created as sent and emailed to the client. When off, it waits as a draft for you to review and send." />
+            {form.auto_send && settings.data && !settings.data.mail_configured && <p className="mt-1 pl-[46px] text-[12.5px] text-amber-700">Outgoing email is not set up yet, so invoices are marked as sent without an email.</p>}
           </div>
-          <div className="flex items-start justify-between gap-6 px-4 py-3">
+          {form.auto_send && (
             <div>
-              <div className="text-sm font-medium text-ink-900">Charge the saved payment method automatically</div>
-              <p className="mt-0.5 text-[12.5px] leading-snug text-ink-500">
-                {hasMethod && savedMethod
-                  ? <>Each invoice is charged to <span className="font-medium text-ink-700">{describeMethod(savedMethod)}</span> as soon as it is generated. A failed charge is reported in the activity feed and the invoice stays open.</>
-                  : "Each invoice is charged to the client's saved card or bank account as soon as it is generated."}
-              </p>
-              {autopayBlocked && <p className="mt-1 text-[12.5px] text-amber-700">{autopayBlocked}</p>}
+              <Switch checked={form.autopay && !autopayBlocked} disabled={!canWrite || !!autopayBlocked} onChange={(v) => set({ autopay: v })} label="Charge the saved payment method automatically"
+                help={hasMethod && savedMethod
+                  ? `Each invoice is charged to ${describeMethod(savedMethod)} as soon as it is created. A failed charge shows in the activity feed and the invoice stays open.`
+                  : "Each invoice is charged to the client's saved card or bank account as soon as it is created."} />
+              {autopayBlocked && <p className="mt-1 pl-[46px] text-[12.5px] text-amber-700">{autopayBlocked}</p>}
             </div>
-            <Switch checked={form.autopay && !autopayBlocked} disabled={!canWrite || !!autopayBlocked} onChange={(v) => set({ autopay: v })} />
-          </div>
-          <div className="flex items-start justify-between gap-6 px-4 py-3">
-            <div>
-              <div className="text-sm font-medium text-ink-900">Enabled</div>
-              <p className="mt-0.5 text-[12.5px] leading-snug text-ink-500">Off pauses the schedule; the template is kept.</p>
-            </div>
-            <Switch checked={form.enabled} disabled={!canWrite} onChange={(v) => set({ enabled: v })} />
-          </div>
+          )}
+          <Switch checked={form.enabled} disabled={!canWrite} onChange={(v) => set({ enabled: v })} label="Enabled" help="Off pauses the schedule; the template is kept." />
         </section>
         {!canWrite && <Note>Your account is read-only, so this recurring invoice cannot be changed.</Note>}
       </fieldset>
@@ -317,7 +301,6 @@ export default function RecurringInvoices() {
     }
   };
 
-  const yes = (label: string) => <Tooltip content={label}><span className="inline-flex text-emerald-600"><Check className="size-4" aria-label={label} /></span></Tooltip>;
   const columns: Column<Recurring>[] = [
     {
       key: "name", header: "Name", className: "w-full max-w-0 min-w-[180px]",
@@ -337,15 +320,22 @@ export default function RecurringInvoices() {
         ? <span className="whitespace-nowrap text-ink-800">{fmtDay(r.next_run)}</span>
         : <Badge tone="gray">Paused</Badge>),
     },
-    { key: "last_run", header: "Last run", className: "hidden min-[1400px]:table-cell", cell: (r) => (r.last_run ? <span className="whitespace-nowrap text-ink-600">{fmtDay(r.last_run)}</span> : <span className="text-ink-400">Never</span>) },
+    { key: "last_run", header: "Last run", className: "hidden min-[1600px]:table-cell", cell: (r) => (r.last_run ? <span className="whitespace-nowrap text-ink-600">{fmtDay(r.last_run)}</span> : <span className="text-ink-400">Never</span>) },
     {
       key: "invoice_count", header: "Invoices", className: "text-right max-xl:hidden",
       cell: (r) => (Number(r.invoice_count) > 0
         ? <Link to={scope.to(`/invoices?recurring_id=${r.id}`)} className="font-medium text-brand-700 tabular-nums hover:underline">{Number(r.invoice_count).toLocaleString()}</Link>
         : <span className="text-ink-300">0</span>),
     },
-    { key: "auto_send", header: "Auto-send", className: "text-center hidden min-[1400px]:table-cell", cell: (r) => (r.auto_send ? yes("Sent automatically") : dash) },
-    { key: "autopay", header: "Autopay", help: "Each invoice is charged to the client's saved card or bank account as soon as it is created.", className: "text-center max-xl:hidden", cell: (r) => (r.autopay ? yes(`Charges ${describeMethod(r.autopay_method, "the saved payment method")}`) : dash) },
+    {
+      key: "auto_send", header: "Created as", help: "Draft: waits for you to review and send. Sent: emailed to the client. Sent and charged: also charged to the client's saved card or bank account.",
+      className: "max-xl:hidden",
+      cell: (r) => (r.auto_send
+        ? (r.autopay
+          ? <Tooltip content={`Charges ${describeMethod(r.autopay_method, "the saved payment method")}`}><span className="whitespace-nowrap text-ink-800">Sent and charged</span></Tooltip>
+          : <span className="whitespace-nowrap text-ink-800">Sent</span>)
+        : <span className="text-ink-500">Draft</span>),
+    },
     {
       key: "enabled", header: "Enabled",
       cell: (r) => (canWrite
@@ -386,7 +376,7 @@ export default function RecurringInvoices() {
         searchPlaceholder="Search name or client…"
         empty={
           <EmptyState icon={Repeat} title={list.q ? "No recurring invoices match" : "No recurring invoices yet"} action={!list.q ? newButton || undefined : undefined}>
-            {list.q ? "Try a different search." : "Set up a recurring invoice for work you bill on a schedule, such as a monthly managed services agreement."}
+            {list.q ? "Try a different search." : "The same lines invoiced on a schedule, such as a monthly backup or license subscription."}
           </EmptyState>
         }
       />

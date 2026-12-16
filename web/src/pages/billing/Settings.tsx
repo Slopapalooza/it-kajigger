@@ -383,7 +383,7 @@ function BillingSettingsPage({ side }: { side: "ar" | "ap" }) {
             </div>
             <div className="flex flex-wrap items-center gap-3 border-t border-ink-100 pt-3.5">
               <Button icon={PlugZap} loading={testing} disabled={keysDirty} onClick={() => void runTest()}>Test connection</Button>
-              {keysDirty ? <span className="text-[13px] text-ink-500">Save your changes to test the new keys.</span> : !test && <span className="text-[13px] text-ink-500">Checks the saved keys against Stripe.</span>}
+              {keysDirty ? <span className="text-[13px] text-ink-500">Save your changes to test the new keys.</span> : null}
               {test && !keysDirty && (
                 test.ok ? (
                   <span role="status" className="inline-flex items-center gap-1.5 text-[13px] font-medium text-emerald-700"><CheckCircle2 className="size-4" />Connected to Stripe in {test.livemode ? "live" : "test"} mode.</span>
@@ -489,6 +489,7 @@ function methodPayload(v: Record<string, any>): Record<string, any> {
 
 /** How the business pays its vendors (the "Paid with" choices on a purchase). Saves on its own, apart from the settings form. */
 function PaymentMethodsCard() {
+  const { single } = useMode();
   const invalidate = useInvalidate();
   const [archived, setArchived] = useState(false);
   const [editing, setEditing] = useState<PurchaseMethod | null | undefined>(undefined);
@@ -502,7 +503,7 @@ function PaymentMethodsCard() {
   ];
   return (
     <section>
-      <SectionHeading title="How you pay vendors" help={<>Your company cards and bank accounts: the "Paid with" choices on purchases. Changes save right away.</>} />
+      <SectionHeading title={single ? "How you pay suppliers" : "How you pay vendors"} help={<>Your company cards and bank accounts: the "Paid with" choices on purchases. Changes save right away.</>} />
       <DataTable
         columns={columns}
         list={list}

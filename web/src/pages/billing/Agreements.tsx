@@ -12,7 +12,7 @@ import { useCanEdit, useInvalidate, useScope } from "@/lib/scope";
 import { clientColumn, fmtDay, RowMenu } from "@/pages/psa/common";
 import { ClientSelect } from "@/pages/psa/pickers";
 import { useWorkTypes } from "@/pages/psa/time";
-import { describeMethod, invoiceLabel, Note, todayInput, useBillingSettings, useClientBilling, type InvoiceStatus } from "./common";
+import { describeMethod, invoiceLabel, todayInput, useBillingSettings, useClientBilling, type InvoiceStatus } from "./common";
 import { fmtMoney } from "./money";
 
 type Item = { kind: "fixed" | "per_device" | "per_contact"; description: string; quantity: string; unit_price: string; device_role: "any" | "workstation" | "server" };
@@ -64,6 +64,7 @@ function AgreementEditor({ open, onClose, agreement, clientId, onSaved }: { open
   useEffect(() => { if (open) { setError(null); setForm(formFrom(agreement, clientId)); } }, [open]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => setClientForMethod(form.client_id), [form.client_id]);
   const savedMethod = client.data?.autopay_method ?? null;
+  const mailReady = useBillingSettings().data?.mail_configured;
   const set = (p: Partial<Form>) => setForm({ ...form, ...p });
   const setItem = (i: number, p: Partial<Item>) => set({ items: form.items.map((it, j) => (j === i ? { ...it, ...p } : it)) });
   const submit = async (e: FormEvent) => {
@@ -178,12 +179,13 @@ function AgreementEditor({ open, onClose, agreement, clientId, onSaved }: { open
         <div className="space-y-2">
           <Switch checked={form.auto_send} onChange={(v) => set({ auto_send: v, autopay: v ? form.autopay : false })} label="Send automatically"
             help="Each period's invoice is created as sent and emailed to the client. When off, it waits as a draft for you to review and send." />
+          {form.auto_send && mailReady === false && <p className="pl-[46px] text-[12.5px] text-amber-700">Outgoing email is not set up yet, so invoices are marked as sent without an email.</p>}
           {form.auto_send && (
             <Switch checked={form.autopay} disabled={!savedMethod && !form.autopay} onChange={(v) => set({ autopay: v })} label="Charge the saved payment method automatically"
               help={savedMethod ? `Each invoice is charged to ${describeMethod(savedMethod)} as soon as it is created.` : "Each invoice is charged to the client's saved card or bank account as soon as it is created."} />
           )}
           {form.auto_send && form.client_id && client.data && !savedMethod && (
-            <Note>{client.data.name} has no saved payment method. A client saves one by choosing to keep their card or bank account on file when paying an invoice online.</Note>
+            <p className="pl-[46px] text-[12.5px] text-amber-700">{client.data.name} has no saved payment method. A client saves one by choosing to keep their card or bank account on file when paying an invoice online.</p>
           )}
         </div>
         <Field label="Notes"><Textarea rows={2} value={form.notes} onChange={(e) => set({ notes: e.target.value })} /></Field>
@@ -219,6 +221,9 @@ function AgreementDetail({ id, onEdit, onClose }: { id: number; onEdit: (a: Agre
       setBusy(false);
     }
   };
+  const previewItems = preview.data?.items ?? [];
+  // Whole cents per line, as on the invoice.
+  const previewTotal = previewItems.reduce((n, it) => n + Math.round(Number(it.quantity) * Number(it.unit_price) * 100), 0) / 100;
   const u = a.usage;
   const pct = u && u.included_minutes ? Math.min(100, Math.round((u.covered_minutes / u.included_minutes) * 100)) : null;
   return (
@@ -230,18 +235,26 @@ function AgreementDetail({ id, onEdit, onClose }: { id: number; onEdit: (a: Agre
           <span>{freqLabel[a.frequency]} from {fmtDay(a.starts_on)}{a.ends_on ? ` to ${fmtDay(a.ends_on)}` : ""}</span>
           {a.next_bill_on && a.status === "active" && <span>· next invoice {fmtDay(a.next_bill_on)}</span>}
         </div>
-        <Card title={`Next invoice${preview.data ? `: ${preview.data.period}` : ""}`} pad={false}>
-          <table className="w-full text-[13px]">
-            <tbody>
-              {(preview.data?.items ?? []).map((it, i) => (
-                <tr key={i} className="border-b border-ink-100 last:border-0">
-                  <td className="px-4 py-2">{it.description}</td>
-                  <td className="px-3 py-2 text-right tabular-nums">{Number(it.quantity)} × {fmtMoney(Number(it.unit_price), currency)}</td>
-                  <td className="px-4 py-2 text-right font-medium tabular-nums">{fmtMoney(Number(it.quantity) * Number(it.unit_price), currency)}</td>
+        <Card title={`Next invoice${preview.data ? `: ${preview.data.period}` : ""}`} help="Before tax, at today's device and contact counts. Time beyond the included hours is not on it: it stays in Unbilled work and is billed by the hour." pad={false}>
+          {preview.error ? <div className="p-4"><ErrorNote error={preview.error} /></div> : preview.isLoading ? <Loading /> : previewItems.length === 0 ? (
+            <p className="px-4 py-5 text-center text-[13px] text-ink-500">No lines. Edit the agreement to add them.</p>
+          ) : (
+            <table className="w-full text-[13px]">
+              <tbody>
+                {previewItems.map((it, i) => (
+                  <tr key={i} className="border-b border-ink-100">
+                    <td className="px-4 py-2">{it.description}</td>
+                    <td className="px-3 py-2 text-right whitespace-nowrap tabular-nums">{Number(it.quantity)} × {fmtMoney(Number(it.unit_price), currency)}</td>
+                    <td className="px-4 py-2 text-right font-medium whitespace-nowrap tabular-nums">{fmtMoney(Number(it.quantity) * Number(it.unit_price), currency)}</td>
+                  </tr>
+                ))}
+                <tr>
+                  <td className="px-4 py-2 font-semibold text-ink-900" colSpan={2}>Subtotal</td>
+                  <td className="px-4 py-2 text-right font-semibold whitespace-nowrap text-ink-900 tabular-nums">{fmtMoney(previewTotal, currency)}</td>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </tbody>
+            </table>
+          )}
         </Card>
         {a.covers_time && u && (
           <Card title={`Labor this period (${fmtDay(u.period_start)} to ${fmtDay(u.period_end)})`}>
@@ -265,7 +278,7 @@ function AgreementDetail({ id, onEdit, onClose }: { id: number; onEdit: (a: Agre
             </ul>
           </Card>
         )}
-        {a.notes && <p className="text-[13px] whitespace-pre-wrap text-ink-600">{a.notes}</p>}
+        {a.notes && <Card title="Notes"><p className="text-[13px] whitespace-pre-wrap text-ink-700">{a.notes}</p></Card>}
       </div>
     </Drawer>
   );
@@ -285,7 +298,7 @@ export default function Agreements() {
   const [viewing, setViewing] = useState<number | null>(null);
   const [editing, setEditing] = useState<Agreement | null | undefined>(undefined);
   const remove = async (a: Agreement) => {
-    if (!(await confirm({ title: `Delete ${a.name}?`, message: "Only an agreement that was never billed can be deleted; end it otherwise.", confirmLabel: "Delete", danger: true }))) return;
+    if (!(await confirm({ title: `Delete ${a.name}?`, message: "The agreement is removed permanently.", confirmLabel: "Delete", danger: true }))) return;
     try {
       await api.del(`/billing/agreements/${a.id}`);
       toast("Agreement deleted");
@@ -299,17 +312,22 @@ export default function Agreements() {
   const columns: Column<Agreement>[] = [
     {
       key: "name", header: "Agreement", sort: true, className: "w-full max-w-0 min-w-[200px]",
-      cell: (a) => <span className="flex min-w-0 items-center gap-2"><span className="truncate font-medium text-ink-900">{a.name}</span>{a.status !== "active" && <Badge tone={statusTone[a.status]}>{statusLabel[a.status]}</Badge>}</span>,
+      cell: (a) => (
+        <div className="min-w-0">
+          <span className="flex min-w-0 items-center gap-2"><span className="truncate font-medium text-ink-900">{a.name}</span>{a.status !== "active" && <Badge tone={statusTone[a.status]}>{statusLabel[a.status]}</Badge>}</span>
+          <span className="block text-[12px] text-ink-500 xl:hidden">{freqLabel[a.frequency]}</span>
+        </div>
+      ),
     },
     ...clientColumn<Agreement>(scope).map((c) => ({ ...c, sort: "client" })),
-    { key: "frequency", header: "Billed", help: "Each period's invoice is created at the start of the period, for the period ahead.", sort: true, cell: (a) => <span className="whitespace-nowrap text-ink-700">{freqLabel[a.frequency]}</span> },
+    { key: "frequency", header: "Billed", help: "Each period's invoice is created at the start of the period, for the period ahead.", sort: true, className: "max-xl:hidden", cell: (a) => <span className="whitespace-nowrap text-ink-700">{freqLabel[a.frequency]}</span> },
     { key: "covers_time", header: "Covers labor", help: "Whether the agreement includes ticket time, and how many hours each period. Time beyond the included hours is billed by the hour.", className: "max-xl:hidden", cell: (a) => <span className="whitespace-nowrap text-ink-700">{a.covers_time ? (a.included_minutes != null ? `${a.included_minutes / 60} h per period` : "Unlimited") : "No"}</span> },
     { key: "period_amount", header: "Each period", help: "The next invoice before tax, at today's device and contact counts.", className: "text-right", cell: (a) => <span className="font-medium whitespace-nowrap text-ink-900 tabular-nums">{fmtMoney(a.period_amount, currency)}</span> },
     { key: "next_bill_on", header: "Next invoice", sort: true, cell: (a) => <span className="whitespace-nowrap text-ink-700">{a.status === "active" && a.next_bill_on ? fmtDay(a.next_bill_on) : "—"}</span> },
     {
       key: "actions", header: "", className: "w-10 text-right",
       cell: (a) => {
-        const menu: MenuItem[] = [{ label: "Open", icon: FileSignature, onSelect: () => setViewing(a.id) }, ...(canEdit ? [{ label: "Edit", icon: Pencil, onSelect: async () => setEditing(await api.get<Agreement>(`/billing/agreements/${a.id}`)) }, "separator" as const, { label: "Delete", icon: Trash2, danger: true, disabled: a.invoice_count > 0, onSelect: () => void remove(a) }] : [])];
+        const menu: MenuItem[] = [{ label: "Open", icon: FileSignature, onSelect: () => setViewing(a.id) }, ...(canEdit ? [{ label: "Edit", icon: Pencil, onSelect: async () => setEditing(await api.get<Agreement>(`/billing/agreements/${a.id}`)) }, "separator" as const, { label: a.invoice_count > 0 ? <span>Delete<span className="block text-[12px] text-ink-500">It has invoices; end it instead</span></span> : "Delete", icon: Trash2, danger: true, disabled: a.invoice_count > 0, onSelect: () => void remove(a) }] : [])];
         return <RowMenu label={a.name} items={menu} />;
       },
     },

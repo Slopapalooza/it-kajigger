@@ -197,7 +197,7 @@ export function ProductPicker({ onPick, currency, label = "Add from catalog", ki
             ) : error ? (
               <p className="px-3 py-5 text-center text-[13px] text-red-700">Could not load the catalog.</p>
             ) : items.length === 0 ? (
-              <p className="px-3 py-5 text-center text-[13px] text-ink-500">{dq ? "No products match." : stockedOnly ? "No stocked parts in the catalog. Mark a part as a stocked item under Billing, Products." : "The catalog is empty. Add products under Billing, Products."}</p>
+              <p className="px-3 py-5 text-center text-[13px] text-ink-500">{dq ? "No products match." : stockedOnly ? "No stocked parts in the catalog. Mark a part as a stocked item under Billing › Products." : "The catalog is empty. Add products under Billing › Products."}</p>
             ) : items.map((p, i) => (
               <button
                 key={p.id}
@@ -377,7 +377,7 @@ export function ItemsEditor({ lines, onChange, rates, taxExempt, currency, showE
 
 /** Read-only lines with the server's amounts. */
 export function ItemsTable({ items, currency, ticketHref }: { items: InvoiceItem[]; currency: string; ticketHref?: (ticketId: number) => string }) {
-  if (!items.length) return <p className="px-4 py-8 text-center text-[13px] text-ink-500">This invoice has no lines.</p>;
+  if (!items.length) return <p className="px-4 py-8 text-center text-[13px] text-ink-500">No lines.</p>;
   return (
     <div className="relative overflow-x-auto">
       <table className="w-full border-collapse text-left text-[13.5px]">
