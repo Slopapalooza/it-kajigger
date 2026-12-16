@@ -357,7 +357,7 @@ export function UpdateNowDialog({ open, onClose, targets, initialVersion, onDone
           {single ? " An offline device gets the update when it reconnects." : " Offline devices get the update when they reconnect."}
         </p>
         {overview.error ? <ErrorNote error={overview.error} /> : overview.isLoading ? <p className="text-[13px] text-ink-500">Loading published builds…</p> : !newest ? (
-          <InfoNote tone="yellow">No agent build is published{single && targets.os ? ` for ${platformLabel(targets.os, targets.arch || "x86_64")}` : ""} yet. An administrator uploads builds under Administration, Agent updates.</InfoNote>
+          <InfoNote tone="yellow">No agent build is published{single && targets.os ? ` for ${platformLabel(targets.os, targets.arch || "x86_64")}` : ""} yet. An administrator uploads builds under Administration › Agent updates.</InfoNote>
         ) : (
           <Field label="Version" hint={single && targets.current ? `This device runs ${targets.current}.` : undefined}>
             <Select value={version} onChange={(e) => setPicked(e.target.value)}>

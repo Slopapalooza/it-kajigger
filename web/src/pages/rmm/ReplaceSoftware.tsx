@@ -203,13 +203,13 @@ function DuplicatesDialog({ open, onClose, items, loading, error }: { open: bool
                 <SoftwareIcon name={d.name} packageId={d.package} iconHash={d.icon_hash} className="size-4" />
                 {d.name}<code className="text-[12px] font-normal text-ink-500">{d.package}</code>
               </h4>
-              <div className="overflow-hidden rounded-lg border border-ink-200">
-                {/* Fixed column widths, so the columns line up from one app's table to the next. */}
-                <table className="w-full table-fixed text-left text-[13px]">
+              <div className="overflow-x-auto rounded-lg border border-ink-200">
+                {/* Fixed column widths, so the columns line up from one app's table to the next; on a phone it scrolls sideways. */}
+                <table className="w-full min-w-[34rem] table-fixed text-left text-[13px]">
                   <thead>
                     <tr className="border-b border-ink-100 bg-ink-50/60 text-[11px] font-semibold tracking-wider text-ink-500 uppercase">
                       <th className="w-10 px-3 py-2" />
-                      <th className="w-44 px-3 py-2 max-sm:w-32">Device</th>
+                      <th className="w-44 px-3 py-2">Device</th>
                       <th className="px-3 py-2">Removed</th>
                       <th className="px-3 py-2">Then</th>
                     </tr>

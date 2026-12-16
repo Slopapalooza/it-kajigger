@@ -175,12 +175,12 @@ function FailuresDialog({ open, onClose, groups, canRun, canClear }: { open: boo
           <Button onClick={onClose}>{pickable ? "Cancel" : "Close"}</Button>
           {canClear && (
             <Button icon={Eraser} loading={busy === "clear"} disabled={!picked.length || !!busy} onClick={() => void clear()} title="Takes them off the list; the jobs stay in each device's job history">
-              Clear from the list
+              <span className="max-sm:hidden">Clear from the list</span><span className="sm:hidden">Clear</span>
             </Button>
           )}
           {canRun && (
             <Button variant="primary" icon={RotateCw} loading={busy === "retry"} disabled={!picked.length || !!busy} onClick={() => void submit()}>
-              Try again on {plural(picked.length, "device")}
+              Try again<span className="max-sm:hidden"> on {plural(picked.length, "device")}</span>
             </Button>
           )}
         </>
@@ -194,14 +194,14 @@ function FailuresDialog({ open, onClose, groups, canRun, canClear }: { open: boo
               {g.name}{g.action !== "install" && <span className="font-normal text-ink-500">({g.action})</span>}
               <code className="text-[12px] font-normal text-ink-500">{g.package}</code>
             </h4>
-            <div className="overflow-hidden rounded-lg border border-ink-200">
-              {/* Fixed column widths, so the columns line up from one package's table to the next. */}
-              <table className="w-full table-fixed text-left text-[13px]">
+            <div className="overflow-x-auto rounded-lg border border-ink-200">
+              {/* Fixed column widths, so the columns line up from one package's table to the next; on a phone it scrolls sideways. */}
+              <table className="w-full min-w-[34rem] table-fixed text-left text-[13px]">
                 <thead>
                   <tr className="border-b border-ink-100 bg-ink-50/60 text-[11px] font-semibold tracking-wider text-ink-500 uppercase">
                     {pickable && <th className="w-10 px-3 py-2" />}
-                    <th className="w-44 px-3 py-2 max-sm:w-32">Device</th>
-                    <th className="w-32 px-3 py-2 max-sm:w-24">Failed</th>
+                    <th className="w-44 px-3 py-2">Device</th>
+                    <th className="w-32 px-3 py-2">Failed</th>
                     <th className="px-3 py-2">Why</th>
                   </tr>
                 </thead>
@@ -218,7 +218,7 @@ function FailuresDialog({ open, onClose, groups, canRun, canClear }: { open: boo
                         {!scope.clientId && <div className="pl-[18px] text-[12px] text-ink-500">{f.client_name}</div>}
                       </td>
                       <td className="px-3 py-2 text-ink-600"><Ago ts={f.failed_at} /></td>
-                      <td className="px-3 py-2 break-words text-ink-700">
+                      <td className="px-3 py-2 text-ink-700">
                         {f.action === "replace" && <div className="font-medium text-red-700">{failureHeadline(f)}.</div>}
                         {f.reason}
                         {/* Chocolatey refuses everything until its packages are back in step, so trying again alone would fail the same way. */}

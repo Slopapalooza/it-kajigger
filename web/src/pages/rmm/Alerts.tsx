@@ -61,7 +61,7 @@ export default function Alerts() {
     {
       key: "device_name", header: "Device",
       cell: (a) => (a.kind === "backup" && !a.device_id && a.data?.backup_monitor_id
-        ? <Link to={`/c/${a.client_id}/backups?open=${a.data.backup_monitor_id}`} className="inline-flex items-center gap-1.5 font-medium whitespace-nowrap text-ink-900 hover:text-brand-700"><DatabaseBackup className="size-3.5 text-ink-400" />Backup monitor</Link>
+        ? <Link to={scope.forClient(a.client_id, `/backups?open=${a.data.backup_monitor_id}`)} className="inline-flex items-center gap-1.5 font-medium whitespace-nowrap text-ink-900 hover:text-brand-700"><DatabaseBackup className="size-3.5 text-ink-400" />Backup monitor</Link>
         : <DeviceWithClient id={a.device_id} clientId={a.client_id} name={a.device_name} online={a.device_online} clientName={scope.clientId ? null : a.client_name} />),
     },
     ...(scope.clientId ? [] : [{ key: "client_name", header: "Client", className: clientColumn, cell: (a: Alert) => <ClientLink id={a.client_id} name={a.client_name} /> } satisfies Column<Alert>]),
@@ -90,8 +90,8 @@ export default function Alerts() {
         subtitle={<ScopeNote />}
         actions={
           <>
-            {/* Alert conditions live in each policy; where alerts are sent is set under Administration > Notifications. */}
-            <Link to="/policies"><Button icon={SlidersHorizontal}>Alert conditions</Button></Link>
+            {/* Alert conditions live in each policy; where alerts are sent is set under Administration › Alert notifications. */}
+            <Link to={scope.to("/policies")}><Button icon={SlidersHorizontal}>Alert conditions</Button></Link>
             {isAdmin && <Link to="/admin/notifications"><Button icon={Send}>Alert notifications</Button></Link>}
           </>
         }

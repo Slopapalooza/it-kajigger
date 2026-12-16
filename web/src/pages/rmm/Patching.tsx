@@ -349,7 +349,11 @@ function Updates({ kind }: { kind: "os" | "software" }) {
       cell: (u: UpdateRow) => u.devices > u.installed && (
         <div className="flex justify-end gap-1.5">
           {/* Icon-only below 1280px, so the row's actions stay in view beside the sidebar. */}
-          {toApprove(u) > 0 && <Button size="sm" icon={Check} aria-label={patchActionLabel.approve} onClick={() => setDecision({ updates: [u], action: "approve" })}><span className="max-xl:hidden">{patchActionLabel.approve}</span></Button>}
+          {/* "Approve again" when only failed installs are left to approve, as on a device. */}
+          {toApprove(u) > 0 && (() => {
+            const label = u.failed > 0 && u.pending + u.rejected === 0 ? patchActionLabel.approveAgain : patchActionLabel.approve;
+            return <Button size="sm" icon={Check} aria-label={label} title={label} onClick={() => setDecision({ updates: [u], action: "approve" })}><span className="max-xl:hidden">{label}</span></Button>;
+          })()}
           {toReject(u) > 0 && <Button size="sm" icon={X} aria-label={patchActionLabel.reject} onClick={() => setDecision({ updates: [u], action: "reject" })}><span className="max-xl:hidden">{patchActionLabel.reject}</span></Button>}
         </div>
       ),

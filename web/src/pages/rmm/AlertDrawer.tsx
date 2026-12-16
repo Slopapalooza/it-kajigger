@@ -97,7 +97,7 @@ export function AlertDrawer({ id, onClose }: { id: number | null; onClose: () =>
           <dl className="divide-y divide-ink-100">
             <Row label={backupMonitor ? "Source" : "Device"}>
               {backupMonitor
-                ? <Link to={`/c/${a.client_id}/backups?open=${backupMonitor}`} className="inline-flex items-center gap-1.5 font-medium hover:text-brand-700"><DatabaseBackup className="size-3.5 text-ink-400" />Backup monitor</Link>
+                ? <Link to={scope.forClient(a.client_id, `/backups?open=${backupMonitor}`)} className="inline-flex items-center gap-1.5 font-medium hover:text-brand-700"><DatabaseBackup className="size-3.5 text-ink-400" />Backup monitor</Link>
                 : <DeviceLink id={a.device_id} clientId={a.client_id} name={a.device_name} online={a.device_online} />}
             </Row>
             {!scope.clientId && <Row label="Client"><ClientLink id={a.client_id} name={a.client_name} /></Row>}
