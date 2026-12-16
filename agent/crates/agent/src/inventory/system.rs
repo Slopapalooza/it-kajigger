@@ -158,6 +158,10 @@ $b = KjTry { Get-CimInstance Win32_BIOS }
 const HARDWARE_SCRIPT: &str = r#"
 $cs = KjTry { Get-CimInstance Win32_ComputerSystem }
 $bios = KjTry { Get-CimInstance Win32_BIOS }
+$chassis = @()
+foreach ($e in @(KjTry { Get-CimInstance Win32_SystemEnclosure })) {
+    if ($e) { foreach ($t in @($e.ChassisTypes)) { if ($null -ne $t) { $chassis += [int]$t } } }
+}
 
 $disks = @()
 $pd = KjTry { Get-PhysicalDisk }
@@ -215,6 +219,8 @@ if ($t) {
     part_of_domain = if ($cs) { [bool]$cs.PartOfDomain } else { $false }
     domain = if ($cs) { [string]$cs.Domain } else { '' }
     serial = if ($bios) { ([string]$bios.SerialNumber).Trim() } else { '' }
+    pc_system_type = if ($cs -and $null -ne $cs.PCSystemType) { [int]$cs.PCSystemType } else { 0 }
+    chassis_types = $chassis
     disks = $disks
     nics = $nics
     gpus = $gpus
@@ -229,6 +235,8 @@ struct Hardware {
     part_of_domain: bool,
     domain: String,
     serial: String,
+    pc_system_type: i64,
+    chassis_types: Vec<i64>,
     disks: Vec<Value>,
     nics: Vec<Value>,
     gpus: Vec<Value>,
@@ -249,6 +257,25 @@ pub fn bitlocker_status(code: i64) -> &'static str {
         0 => "off",
         1 => "on",
         _ => "unknown",
+    }
+}
+
+/// What the computer is built as, for its icon: "laptop", "desktop", or "" when the firmware does not say (rack
+/// servers, most virtual machines). `pc_system_type` is `Win32_ComputerSystem.PCSystemType`, which Windows takes from
+/// the firmware's power profile (2 is Mobile); `chassis_types` are the SMBIOS enclosure types of
+/// `Win32_SystemEnclosure.ChassisTypes`.
+pub fn chassis(pc_system_type: i64, chassis_types: &[i64]) -> &'static str {
+    // Portable, Laptop, Notebook, Hand Held, Sub Notebook, Tablet, Convertible, Detachable.
+    const PORTABLE: &[i64] = &[8, 9, 10, 11, 14, 30, 31, 32];
+    // Desktop, Low Profile Desktop, Pizza Box, Mini Tower, Tower, All in One, Space-saving, Lunch Box, Sealed-case PC,
+    // Embedded PC, Mini PC, Stick PC.
+    const DESK: &[i64] = &[3, 4, 5, 6, 7, 13, 15, 16, 24, 34, 35, 36];
+    if pc_system_type == 2 || chassis_types.iter().any(|t| PORTABLE.contains(t)) {
+        "laptop"
+    } else if pc_system_type == 1 || pc_system_type == 3 || chassis_types.iter().any(|t| DESK.contains(t)) {
+        "desktop"
+    } else {
+        ""
     }
 }
 
@@ -375,6 +402,7 @@ pub async fn collect() -> Result<Value> {
         "model": b.model,
         "serial": clean_serial(&hw.serial),
         "is_virtual": b.is_virtual,
+        "chassis": chassis(hw.pc_system_type, &hw.chassis_types),
         "cpu_model": cpu_model,
         "cpu_cores": cpu_cores,
         "ram_bytes": ram_bytes,
@@ -422,6 +450,21 @@ mod tests {
             fix_windows_name("Windows Server 2025 Standard", 26100),
             "Windows Server 2025 Standard"
         );
+    }
+
+    #[test]
+    fn chassis_kinds() {
+        // A laptop's power profile says Mobile even when its enclosure reads oddly; tablets and convertibles count.
+        assert_eq!(chassis(2, &[3]), "laptop");
+        assert_eq!(chassis(0, &[10]), "laptop");
+        assert_eq!(chassis(1, &[31]), "laptop");
+        assert_eq!(chassis(1, &[3]), "desktop");
+        assert_eq!(chassis(3, &[]), "desktop");
+        assert_eq!(chassis(0, &[35]), "desktop");
+        // A rack server, a virtual machine ("Other"), or nothing read: not said.
+        assert_eq!(chassis(4, &[23]), "");
+        assert_eq!(chassis(0, &[1]), "");
+        assert_eq!(chassis(0, &[]), "");
     }
 
     #[test]
