@@ -1,8 +1,9 @@
-import { Route } from "react-router";
+import { Navigate, Route } from "react-router";
 import Activity from "./Activity";
 import Alerts from "./Alerts";
 import Antivirus from "./Antivirus";
 import Backups from "@/pages/backups";
+import BitLocker from "./BitLocker";
 import BackupSettings from "@/pages/backups/Settings";
 import DeviceGroups from "./DeviceGroups";
 import DevicePage from "./DevicePage";
@@ -12,7 +13,6 @@ import Devices from "./Devices";
 import Jobs from "./Jobs";
 import Patching from "./Patching";
 import RemoteSessions from "./RemoteSessions";
-import RecoveryKeys from "./RecoveryKeys";
 import SoftwareInventory from "./SoftwareInventory";
 
 /** Routes for this area, mounted both at "/" (all clients) and "/c/:clientId" (one client). Paths are relative. */
@@ -27,7 +27,9 @@ export function rmmRoutes() {
       <Route path="alerts" element={<Alerts />} />
       <Route path="patching" element={<Patching />} />
       <Route path="antivirus" element={<Antivirus />} />
-      <Route path="recovery-keys" element={<RecoveryKeys />} />
+      <Route path="bitlocker" element={<BitLocker />} />
+      {/* The page was "BitLocker keys" at /recovery-keys before 0.1.15. */}
+      <Route path="recovery-keys" element={<Navigate to="../bitlocker" replace />} />
       <Route path="backups" element={<Backups />} />
       <Route path="admin/backups" element={<BackupSettings />} />
       <Route path="software-inventory" element={<SoftwareInventory />} />

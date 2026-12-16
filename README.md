@@ -75,7 +75,8 @@ land in the right folder for their type.
 **Microsoft Defender, ASR, and BitLocker.** Policies set Defender's protections and attack surface reduction rules
 (each rule on its own, with per-device overrides), and turning protections back on, scans, and threat actions are a
 click away. When a threat is found, a device can be isolated from the network except for IT-Kajigger and an allow
-list. BitLocker status is collected from every device; turning BitLocker on escrows the recovery key first.
+list. BitLocker status is collected from every device, and one list shows every Windows drive that is ready for
+BitLocker but not protected yet. Turning BitLocker on escrows the recovery key first.
 
 ![Antivirus: Defender status, protections turned off, definition age, and active threats](docs/images/antivirus.webp)
 

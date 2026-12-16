@@ -18,6 +18,17 @@ export type WhatsNewRelease = { version: string; items: WhatsNewItem[] };
 
 export const WHATS_NEW: WhatsNewRelease[] = [
   {
+    version: "0.1.15",
+    items: [
+      {
+        title: "BitLocker ready",
+        body: "BitLocker keys is now BitLocker. Its new BitLocker ready tab lists the Windows drives that meet every prerequisite but aren't protected yet, with Turn on BitLocker on each. It also shows which drives can't be turned on yet and why, and which are being encrypted.",
+        to: "/bitlocker?tab=ready",
+        link: "Open BitLocker",
+      },
+    ],
+  },
+  {
     version: "0.1.14",
     items: [
       {

@@ -1,0 +1,203 @@
+// BitLocker page, BitLocker ready tab: Windows drives that meet every prerequisite but BitLocker does not protect yet,
+// each with Turn on BitLocker. The other views show the drives that cannot be turned on yet (and why) and the ones
+// being encrypted.
+import { Lock, ShieldCheck } from "lucide-react";
+import { useState } from "react";
+import { JobDrawer, isJobActive } from "@/components/jobs";
+import { DataTable, useList, type Column } from "@/components/table";
+import { Badge, Button, EmptyState, HelpTip } from "@/components/ui";
+import { timeAgo } from "@/lib/format";
+import { useCan, useScope } from "@/lib/scope";
+import { methodLabel, TurnOnBitLockerDialog, type Check, type Readiness } from "./device/BitLockerEnable";
+import { useParam } from "./lists";
+import { Chips, ClientLink, dash, DeviceLink } from "./parts";
+
+export type BitLockerSummary = { ready: number; blocked: number; protected: number; in_progress: number; pending_restart: number };
+
+type Row = {
+  id: number; name: string; client_id: number; client_name: string | null; online: boolean; os_name: string | null; agent_version: string | null;
+  reported_at: string | null; readiness: Readiness;
+  volume: { status: string; percent: number; method: string; protection: string; protectors: string[] } | null;
+  /** The drive's method when Windows encrypted it already but nothing protects it yet. */
+  encrypted_by_windows: string | null;
+  /** This server's failed checks (offline, agent, recovery key storage, a job running). */
+  server_checks: Check[];
+  can_enable: boolean;
+  enable_job: { id: number; status: string; error: string | null; finished_at: string | null } | null;
+};
+
+const failedJob = (j: Row["enable_job"]) => (j && ["failed", "timeout", "canceled"].includes(j.status) ? j : null);
+
+/** Why BitLocker cannot be turned on right now: the first failed check, the agent's before this server's. */
+function blocker(r: Row): Check | null {
+  return [...r.readiness.checks, ...r.server_checks].find((c) => c.status === "fail") ?? null;
+}
+
+function ReadyStatus({ r, onJob }: { r: Row; onJob: (id: number) => void }) {
+  const job = r.enable_job;
+  if (job && isJobActive(job.status)) {
+    return (
+      <div className="flex flex-wrap items-center gap-2">
+        <Badge tone="blue" dot>Being turned on</Badge>
+        <button className="text-[12.5px] font-medium text-brand-700 hover:underline" onClick={() => onJob(job.id)}>View job</button>
+      </div>
+    );
+  }
+  const b = blocker(r);
+  const failed = failedJob(job);
+  return (
+    <div className="max-w-md min-w-56 space-y-0.5">
+      {b ? (
+        <>
+          <Badge tone="gray">{b.id === "agent" && !r.online ? "Offline" : b.label}</Badge>
+          <div className="text-[12.5px] text-ink-600">{b.detail}{b.fix ? ` ${b.fix}` : ""}</div>
+        </>
+      ) : (
+        <>
+          <Badge tone="green" dot>Can be turned on</Badge>
+          {r.encrypted_by_windows !== null && (
+            <div className="text-[12.5px] text-ink-600">Windows encrypted {r.readiness.mount_point} already but has not protected it; turning BitLocker on protects it.</div>
+          )}
+        </>
+      )}
+      {failed && (
+        <div className="text-[12.5px] text-red-700">
+          The last attempt{failed.finished_at ? ` ${timeAgo(failed.finished_at)}` : ""} failed{failed.error ? `: ${failed.error}` : "."}{" "}
+          <button className="font-medium underline" onClick={() => onJob(failed.id)}>View job</button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function Warnings({ r }: { r: Row }) {
+  const warns = r.readiness.checks.filter((c) => c.status === "warn");
+  if (warns.length === 0) return <span className="text-ink-400">None</span>;
+  return (
+    <span className="inline-flex items-center gap-1">
+      <Badge tone="yellow">{warns.length}</Badge>
+      <HelpTip label="Warnings">
+        <ul className="space-y-1">
+          {warns.map((w) => <li key={w.id}><span className="font-medium">{w.label}:</span> {w.detail}{w.fix ? ` ${w.fix}` : ""}</li>)}
+        </ul>
+      </HelpTip>
+    </span>
+  );
+}
+
+function WhyNot({ r }: { r: Row }) {
+  const fails = [...r.readiness.checks, ...r.server_checks].filter((c) => c.status === "fail");
+  if (fails.length === 0) return dash;
+  return (
+    <ul className="max-w-xl min-w-64 space-y-1">
+      {fails.map((c) => (
+        <li key={`${c.id}-${c.label}`} className="text-[13px]">
+          <span className="font-medium text-ink-900">{c.label}:</span> <span className="text-ink-700">{c.detail}</span>
+          {c.fix && <div className="text-[12.5px] text-ink-500">{c.fix}</div>}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function Progress({ r }: { r: Row }) {
+  const v = r.volume;
+  if (r.readiness.state === "pending_restart") return <Badge tone="yellow" dot>Starts after a restart</Badge>;
+  if (!v) return dash;
+  const label = v.status === "encryption_in_progress" ? `Encrypting, ${v.percent}%`
+    : v.status === "decryption_in_progress" ? `Decrypting, ${v.percent}%`
+      : v.status === "encryption_paused" ? `Encryption paused at ${v.percent}%`
+        : v.status === "decryption_paused" ? `Decryption paused at ${v.percent}%` : v.status.replaceAll("_", " ");
+  return <Badge tone={v.status.endsWith("_paused") ? "yellow" : "blue"} dot>{label}</Badge>;
+}
+
+export default function BitLockerReady({ summary }: { summary: BitLockerSummary | undefined }) {
+  const scope = useScope();
+  const allowed = useCan("devices.encrypt");
+  const [view, setView] = useParam("view", "ready");
+  const list = useList<Row>("/rmm/bitlocker/devices", { ...scope.query, view }, { pageSize: 25, refetchInterval: 60_000 });
+  const [turnOn, setTurnOn] = useState<Row | null>(null);
+  const [jobId, setJobId] = useState<number | null>(null);
+
+  const device: Column<Row> = {
+    key: "name", header: "Device",
+    cell: (r) => (
+      <div className="min-w-0">
+        <DeviceLink id={r.id} clientId={r.client_id} name={r.name} online={r.online} tab="encryption" />
+        {/* The Windows drive is C: almost everywhere; it is worth a mention only when it is not. */}
+        <div className="pl-[18px] text-[12px] whitespace-nowrap text-ink-500">{[r.os_name, r.readiness.mount_point !== "C:" && `Windows on ${r.readiness.mount_point}`].filter(Boolean).join(" · ")}</div>
+      </div>
+    ),
+  };
+  const client: Column<Row> = { key: "client_name", header: "Client", wide: true, cell: (r) => <ClientLink id={r.client_id} name={r.client_name} /> };
+  const reported: Column<Row> = {
+    key: "reported_at", header: "Checked", className: "hidden md:table-cell",
+    help: "When the agent last checked the device. It checks with each inventory, every hour.",
+    cell: (r) => (r.reported_at ? <span className="whitespace-nowrap text-ink-600">{timeAgo(r.reported_at)}</span> : dash),
+  };
+  const columns: Column<Row>[] = [device, ...(scope.clientId ? [] : [client])];
+  if (view === "ready") {
+    columns.push(
+      { key: "status", header: "Status", cell: (r) => <ReadyStatus r={r} onJob={setJobId} /> },
+      { key: "warnings", header: "Warnings", className: "hidden lg:table-cell", help: "Checks worth fixing that do not stop BitLocker.", cell: (r) => <Warnings r={r} /> },
+      reported,
+      {
+        key: "action", header: "", className: "text-right",
+        cell: (r) => (r.enable_job && isJobActive(r.enable_job.status) ? null : (
+          <Button size="sm" variant={r.can_enable && allowed ? "primary" : "secondary"} icon={Lock} disabled={!allowed || !r.can_enable} onClick={() => setTurnOn(r)}
+            title={!allowed ? "Your role cannot turn BitLocker on." : !r.can_enable ? "Fix what stops it first." : undefined}>
+            Turn on BitLocker
+          </Button>
+        )),
+      },
+    );
+  } else if (view === "blocked") {
+    columns.push({ key: "why", header: "What stops it", cell: (r) => <WhyNot r={r} /> }, reported);
+  } else {
+    columns.push(
+      { key: "progress", header: "Status", cell: (r) => <Progress r={r} /> },
+      { key: "method", header: "Method", className: "hidden md:table-cell", cell: (r) => (r.volume && methodLabel[r.volume.method]) || dash },
+      reported,
+    );
+  }
+
+  const busy = summary ? summary.in_progress + summary.pending_restart : null;
+  return (
+    <>
+      <DataTable
+        columns={columns}
+        list={list}
+        searchPlaceholder="Device, serial, or client…"
+        toolbar={
+          <Chips
+            value={view}
+            onChange={setView}
+            options={[
+              { id: "ready", label: "Ready", count: summary?.ready },
+              { id: "blocked", label: "Not ready", count: summary?.blocked },
+              { id: "in_progress", label: "Being encrypted", count: busy },
+            ]}
+          />
+        }
+        actions={!allowed && view === "ready" ? <span className="text-[12.5px] text-ink-500">Your role cannot turn BitLocker on.</span> : undefined}
+        empty={
+          <EmptyState icon={ShieldCheck} title={list.q ? "No device matches" : view === "ready" ? "No Windows drive is waiting for BitLocker" : view === "blocked" ? "Nothing stops BitLocker anywhere" : "No drive is being encrypted"}>
+            {list.q ? null : view === "ready"
+              ? "Drives that meet every prerequisite but BitLocker does not protect yet show here. Agents check with each inventory."
+              : view === "blocked" ? "Drives that BitLocker does not protect and that fail a prerequisite show here, with what to fix." : null}
+          </EmptyState>
+        }
+      />
+      {turnOn && (
+        <TurnOnBitLockerDialog
+          device={{ id: turnOn.id, name: turnOn.name }}
+          readiness={turnOn.readiness}
+          encryptedByWindows={turnOn.encrypted_by_windows}
+          onClose={() => setTurnOn(null)}
+          onStarted={setJobId}
+        />
+      )}
+      <JobDrawer jobId={jobId} onClose={() => setJobId(null)} />
+    </>
+  );
+}

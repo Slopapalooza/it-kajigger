@@ -893,15 +893,23 @@ const sessionRow = (s: SessionRow) => {
 
 // ---------------------------------------------------------------- BitLocker
 
-/** Desktops and laptops have BitLocker on, except the old Windows 10 desktop (ready to turn on). Servers are virtual machines without a TPM. */
-const encrypted = (d: DemoDevice) => !isServer(d) && d !== SRA_WS103;
+/**
+ * Desktops and laptops have BitLocker on, except: the old Windows 10 desktop SRA-WS-103 and the offline BWL-WS-102 (both
+ * ready to turn on), HVD-LT-201 (Windows encrypted it but has not protected it yet, also ready), and BWL-LT-201 (being
+ * encrypted). Servers are virtual machines without a TPM, so BitLocker cannot be turned on there.
+ */
+type BitLockerState = "protected" | "ready" | "waiting" | "encrypting" | "no_tpm";
+const bitlockerState = (d: DemoDevice): BitLockerState =>
+  isServer(d) ? "no_tpm" : d === SRA_WS103 || d === BWL_WS102 ? "ready" : d === HVD_LT201 ? "waiting" : d === BWL_LT201 ? "encrypting" : "protected";
+const encrypted = (d: DemoDevice) => bitlockerState(d) === "protected";
 type KeyRow = {
   id: number; device_id: number | null; client_id: number; device_name: string; serial: string | null; mount_point: string; volume_label: string | null;
   volume_type: string; protector_id: string; active: boolean; first_seen_at: string; last_seen_at: string;
 };
 const keyId = (seed: string) => guid(`protector:${seed}`).toUpperCase();
 const recoveryKeys: KeyRow[] = [];
-for (const d of devices.filter(encrypted)) {
+// The drive being encrypted has its key stored already: the agent sends it before encryption starts.
+for (const d of devices.filter((x) => encrypted(x) || bitlockerState(x) === "encrypting")) {
   recoveryKeys.push({
     id: 700 + d.id, device_id: d.id, client_id: d.client_id, device_name: d.hostname, serial: d.serial, mount_point: "C:", volume_label: "Windows", volume_type: "os",
     protector_id: keyId(`${d.id}:C`), active: true, first_seen_at: daysAgo(100 - d.id), last_seen_at: d.online ? hoursAgo(2 + (d.id % 5)) : daysAgo(1),
@@ -935,52 +943,83 @@ function encryption(d: DemoDevice) {
       readiness: { mount_point: "C:", state: "protected", ready: false, checks: [] }, server_checks: [], can_enable: false, enable_job: null,
     };
   }
+  const state = bitlockerState(d);
   const volume = {
     mount_point: "C:", label: isServer(d) ? "System" : "Windows", volume_type: "os", protection: "off", status: "fully_decrypted", percent: 0, method: "None",
     locked: false, auto_unlock: false, capacity_gb: capacity, protectors: [] as string[], recovery_key_ids: [] as string[],
   };
+  if (state === "encrypting") {
+    return {
+      ...base,
+      volumes: [{ ...volume, status: "encryption_in_progress", percent: 64, method: "XtsAes128", protectors: ["tpm", "recovery_password"], recovery_key_ids: active.map((k) => k.protector_id) }],
+      readiness: {
+        mount_point: "C:", state: "in_progress", ready: false,
+        checks: [check("os_volume", "Windows drive", "fail", "C: is being encrypted (64%).", "Wait until it finishes.")],
+      },
+      server_checks: [], can_enable: false, enable_job: null,
+    };
+  }
+  // As this server answers: the agent line, recovery key storage, and a job line only while one runs.
   const serverChecks = [
-    check("approved", "Approved", "pass", "The device is approved."),
-    check("online", "Online", d.online ? "pass" : "fail", d.online ? "The device is connected." : "The device is offline."),
-    check("agent", "Agent", "pass", `Agent ${d.agent_version} can turn BitLocker on.`),
+    d.online
+      ? check("agent", "Agent", "pass", "Online, and able to turn BitLocker on.")
+      : check("agent", "Agent", "fail", "The device is offline.", "Turn BitLocker on while the device is online, so its recovery key can be stored here right away."),
     check("escrow", "Recovery key storage", "pass", "The device's policy stores recovery keys here."),
-    check("job", "No job running", "pass", "No BitLocker job is running on this device."),
   ];
-  if (isServer(d)) {
+  if (state === "no_tpm") {
     return {
       ...base, volumes: [volume],
       readiness: {
         mount_point: "C:", state: "blocked", ready: false, checks: [
           check("edition", "Windows edition", "pass", `${d.os_name} supports BitLocker.`),
+          check("os_volume", "Windows drive", "pass", "C: is not encrypted."),
           check("tpm", "TPM", "fail", "No TPM was found.", "Add a virtual TPM to the virtual machine (it needs to be a generation 2 machine with Secure Boot), then refresh the inventory."),
           check("firmware", "Firmware", "pass", "UEFI."),
           check("secure_boot", "Secure Boot", "pass", "Secure Boot is on."),
-          check("partition", "System partition", "pass", "A separate 100 MB system partition exists."),
+          check("system_partition", "System partition", "pass", "A separate 100 MB system partition exists."),
           check("winre", "Windows Recovery Environment", "warn", "The Windows Recovery Environment is turned off.", "Run reagentc /enable on the server."),
-          check("restart", "Pending restart", "pass", "No restart is pending."),
+          check("pending_restart", "Pending restart", "pass", "None."),
         ],
       },
       server_checks: serverChecks, can_enable: false, enable_job: null,
     };
   }
+  const waiting = state === "waiting";
   return {
-    ...base, volumes: [volume],
+    ...base, volumes: [waiting ? { ...volume, status: "fully_encrypted", percent: 100, method: "XtsAes128" } : volume],
     readiness: {
       mount_point: "C:", state: "ready", ready: true, policy_method: undefined, checks: [
-        check("edition", "Windows edition", "pass", "Windows 10 Pro supports BitLocker."),
+        check("edition", "Windows edition", "pass", `${d.os_name} supports BitLocker.`),
+        check("os_volume", "Windows drive", "pass", waiting
+          ? "Windows encrypted C: but has not protected it yet (waiting for activation). Turning BitLocker on protects it."
+          : "C: is not encrypted."),
         check("tpm", "TPM", "pass", "TPM 2.0 is ready."),
         check("firmware", "Firmware", "pass", "UEFI."),
         check("secure_boot", "Secure Boot", "pass", "Secure Boot is on."),
-        check("partition", "System partition", "pass", "A separate 100 MB system partition exists."),
+        check("system_partition", "System partition", "pass", "A separate 100 MB system partition exists."),
         check("winre", "Windows Recovery Environment", "pass", "The Windows Recovery Environment is enabled."),
         check("group_policy", "BitLocker group policy", "info", "No group policy sets BitLocker options on this device."),
-        check("disc", "Bootable disc", "pass", "No disc is in an optical drive."),
-        check("restart", "Pending restart", "pass", "No restart is pending."),
+        check("boot_media", "Bootable disc", "pass", "No disc is in an optical drive."),
+        d === BWL_WS102
+          ? check("pending_restart", "Pending restart", "warn", "A restart is pending.", "Restart the device first, so the TPM test at the next restart is not mixed up with the pending changes.")
+          : check("pending_restart", "Pending restart", "pass", "None."),
       ],
     },
     server_checks: serverChecks, can_enable: d.online, enable_job: null,
   };
 }
+
+/** A row of GET /rmm/bitlocker/devices. */
+function bitlockerRow(d: DemoDevice) {
+  const e = encryption(d);
+  return {
+    id: d.id, name: d.hostname, client_id: d.client_id, client_name: clients.find((c) => c.id === d.client_id)?.name ?? null, online: d.online,
+    os_name: d.os_name, agent_version: d.agent_version, reported_at: e.reported_at, readiness: e.readiness, volume: e.volumes[0] ?? null,
+    encrypted_by_windows: bitlockerState(d) === "waiting" ? "XtsAes128" : null, server_checks: e.server_checks.filter((c) => c.status === "fail"),
+    can_enable: e.can_enable, enable_job: null,
+  };
+}
+const bitlockerViews: Record<string, string[]> = { ready: ["ready"], blocked: ["blocked"], in_progress: ["in_progress", "pending_restart"] };
 
 // ---------------------------------------------------------------- backups
 
@@ -1695,6 +1734,19 @@ export function register() {
     return paged(rows, c);
   });
   on("POST", "/rmm/recovery-keys/:id/reveal", () => { throw unavailable("Showing recovery keys"); });
+  get("/rmm/bitlocker/summary", (c) => {
+    const out: Record<string, number> = { ready: 0, blocked: 0, protected: 0, in_progress: 0, pending_restart: 0 };
+    for (const d of devices) if (d.os_family === "windows" && inClient(c, d.client_id)) out[encryption(d).readiness.state]! += 1;
+    return out;
+  });
+  get("/rmm/bitlocker/devices", (c) => {
+    const text = qText(c);
+    const states = bitlockerViews[c.query.get("view") || "ready"] ?? ["ready"];
+    const rows = devices.filter((d) => d.os_family === "windows" && inClient(c, d.client_id)).map(bitlockerRow)
+      .filter((r) => states.includes(r.readiness.state) && (!text || `${r.name} ${r.client_name ?? ""}`.toLowerCase().includes(text)))
+      .sort((a, b) => Number(b.online) - Number(a.online) || a.name.localeCompare(b.name));
+    return paged(rows, c);
+  });
 
   // The Windows builds that come with the server, as GET /rmm/build-bundle lists them. Uploads are off, as on a
   // production server.

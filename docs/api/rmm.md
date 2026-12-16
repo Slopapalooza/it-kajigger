@@ -98,6 +98,8 @@ volume_exclusions: [{volume, label, reason, excluded_at, excluded_by_name}]` (th
 | POST | `/rmm/devices/{id}/run` | `{script_id, variables?: {NAME: value}, run_as?: system|user, timeout_seconds?}` or ad hoc `{language: powershell|cmd|bash|python, content, name?, run_as?, variables?, timeout_seconds?}` -> `{job_id, online}` |
 | GET | `/rmm/devices/{id}/encryption` | Disk encryption as last reported: `{reported, reported_at, supported, escrow, reason, volumes: [{mount_point, label, volume_type, protection, status, percent, method, locked, auto_unlock, capacity_gb, protectors[], recovery_key_ids[]}], keys: [recovery key rows], readiness, server_checks, can_enable, enable_job}`. Never contains a recovery password. The last four are about turning BitLocker on (see below) |
 | POST | `/rmm/devices/{id}/bitlocker` | Needs `devices.encrypt`. Turn BitLocker on for the Windows drive: `{mount_point?: "C:" (default: the Windows drive), encryption_method?: XtsAes128 (default) \| XtsAes256 \| Aes128 \| Aes256, used_space_only?: true, hardware_test?: false}` -> `201 {job_id, online}`. See "Turning BitLocker on" below |
+| GET | `/rmm/bitlocker/summary` | Windows drives per readiness state, for approved devices whose agent reports readiness: `{ready, blocked, protected, in_progress, pending_restart}`. Filter: `client_id` |
+| GET | `/rmm/bitlocker/devices` | Windows drives in one readiness state, online devices first. `view`: `ready` (default; every prerequisite met, BitLocker off), `blocked` (a prerequisite failed), `in_progress` (being encrypted, or waiting for a restart). Filters: `q` (device name, serial, client), `client_id`, `limit` (default 25, max 100), `offset`. Row: `id, name, client_id, client_name, online, os_name, agent_version, reported_at, readiness, volume` (the Windows drive from the inventory), `encrypted_by_windows` (the drive's method when Windows encrypted it but nothing protects it yet, else null), `server_checks` (failed ones only; empty for `in_progress`), `can_enable, enable_job: {id, status, error, finished_at} \| null`. See "Turning BitLocker on" below |
 | GET | `/rmm/recovery-keys` | Stored BitLocker recovery keys. Filters: `q` (start of the key ID in any case, device name, serial, client), `client_id`, `device_id`, `active` (`1` \| `0`), `orphaned=1` (device record deleted), `limit`, `offset`. Row: `id, device_id, client_id, client_name, device_name, serial, mount_point, volume_label, volume_type, protector_id, active, first_seen_at, last_seen_at, device_exists, device_online`. No passwords |
 | POST | `/rmm/recovery-keys/{id}/reveal` | -> `{id, protector_id, mount_point, device_name, recovery_password}`. Not for read-only users. Each call is written to the audit log (`view_secret`, `recovery_key`) and to the device's activity |
 | DELETE | `/rmm/recovery-keys/{id}` | Admin. Forget a key that no longer protects a volume (or whose device is gone); 409 while it is in use |
@@ -151,6 +153,10 @@ BitLocker on and is not in safe mode, its policy stores recovery keys here (`age
 `bitlocker_enable` job is already running. `can_enable` is true when `readiness.ready` is true and no server check
 failed. `enable_job` is the newest `bitlocker_enable` job (`id, status, error, result, payload, created_at, started_at,
 finished_at, created_by_name`) or null.
+
+The BitLocker page lists the same rows across devices (`GET /rmm/bitlocker/devices`): `view=ready` is every Windows
+drive whose agent reports `state: "ready"`, with this server's failed checks per row, so a drive can be started from
+the list with the same request as from the device.
 
 `POST /rmm/devices/{id}/bitlocker` repeats every check and answers `409` with the first failure, or `400` for a drive
 that is not the Windows drive, an unknown method, or a method or encryption type that differs from group policy. It

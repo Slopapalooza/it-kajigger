@@ -312,3 +312,160 @@ func TestBitLockerEnable(t *testing.T) {
 		t.Errorf("audit entries for the encrypted drive: %d", audited)
 	}
 }
+
+// TestBitLockerFleet covers the BitLocker page: the summary counts drives per readiness state, and the list shows one
+// state at a time with this server's failed checks, so only an online, able agent with key storage can be started.
+func TestBitLockerFleet(t *testing.T) {
+	requireTestDB(t)
+	ctx := context.Background()
+	a := testApp
+	if err := db.Migrate(ctx, a.DB); err != nil {
+		t.Fatal(err)
+	}
+	m := &module{a: a, hub: newHub(), policies: &policyCache{m: map[int64]cachedPolicy{}}, ghost: newGhostState()}
+	stamp := strings.ReplaceAll(time.Now().Format("150405.000"), ".", "")
+
+	var clientID, userID int64
+	if err := a.DB.QueryRow(ctx, `insert into clients(name) values('BitLocker fleet '||$1) returning id`, stamp).Scan(&clientID); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.DB.QueryRow(ctx, `select id from users order by id limit 1`).Scan(&userID); err != nil {
+		t.Fatal(err)
+	}
+	var ids []int64
+	t.Cleanup(func() {
+		ctx := context.Background()
+		_, _ = a.DB.Exec(ctx, `delete from jobs where device_id = any($1)`, ids)
+		_, _ = a.DB.Exec(ctx, `delete from activities where device_id = any($1)`, ids)
+		_, _ = a.DB.Exec(ctx, `delete from devices where id = any($1)`, ids)
+		_, _ = a.DB.Exec(ctx, `delete from clients where id = $1`, clientID)
+	})
+	// One device per case: its name, whether it is online, the volume's status, and the readiness state.
+	device := func(name string, online bool, status, state string, failed bool) int64 {
+		t.Helper()
+		var id int64
+		if err := a.DB.QueryRow(ctx, `insert into devices(client_id, machine_id, agent_key_hash, hostname, approval, online, agent_version)
+			values($1, 'blf-'||$2, 'x', $2, 'approved', $3, '0.1.36') returning id`, clientID, name+"-"+stamp, online).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, id)
+		tpm := map[string]any{"id": "tpm", "label": "TPM", "status": "pass", "detail": "TPM 2.0 is ready."}
+		if failed {
+			tpm = map[string]any{"id": "tpm", "label": "TPM", "status": "fail", "detail": "No TPM was found.", "fix": "Add a TPM."}
+		}
+		doc := map[string]any{"supported": true, "escrow": true,
+			"volumes": []map[string]any{{"mount_point": "C:", "label": "Windows", "volume_type": "os", "protection": "off", "status": status,
+				"percent": 40, "method": "XtsAes128", "protectors": []string{}, "recovery_keys": []any{}}},
+			"readiness": map[string]any{"mount_point": "C:", "state": state, "ready": state == "ready", "checks": []map[string]any{tpm,
+				{"id": "winre", "label": "Windows Recovery Environment", "status": "warn", "detail": "It is turned off."}}}}
+		raw, _ := json.Marshal(doc)
+		if err := m.ingestEncryption(ctx, id, raw); err != nil {
+			t.Fatal(err)
+		}
+		if online {
+			m.hub.add(&agentConn{deviceID: id, clientID: clientID, approved: true, version: "0.1.36", caps: map[string]bool{bitlockerJobKind: true},
+				send: make(chan []byte, 64), done: make(chan struct{})})
+		}
+		return id
+	}
+	readyOnline := device("BLF-READY", true, "fully_decrypted", "ready", false)
+	readyOffline := device("BLF-OFFLINE", false, "fully_decrypted", "ready", false)
+	waiting := device("BLF-WAITING", true, "fully_encrypted", "ready", false)
+	device("BLF-NOTPM", true, "fully_decrypted", "blocked", true)
+	device("BLF-ENCRYPTING", true, "encryption_in_progress", "in_progress", false)
+	// A device without a readiness report (an older agent) is in no list.
+	var old int64
+	if err := a.DB.QueryRow(ctx, `insert into devices(client_id, machine_id, agent_key_hash, hostname, approval, online, encryption)
+		values($1, 'blf-old-'||$2, 'x', 'BLF-OLD-'||$2, 'approved', true, '{"supported":true,"volumes":[]}') returning id`, clientID, stamp).Scan(&old); err != nil {
+		t.Fatal(err)
+	}
+	ids = append(ids, old)
+
+	user := &auth.User{ID: userID, Name: "BitLocker test", Perms: map[string]bool{auth.Admin: true}, AllClients: true}
+	r := chi.NewRouter()
+	r.Use(func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			next.ServeHTTP(w, req.WithContext(auth.WithUser(req.Context(), user)))
+		})
+	})
+	r.Get("/bitlocker/summary", httpx.H(m.bitlockerSummary))
+	r.Get("/bitlocker/devices", httpx.H(m.listBitLockerDevices))
+	get := func(path string) (int, map[string]any) {
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, httptest.NewRequest("GET", path, nil))
+		var res map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &res)
+		return rec.Code, res
+	}
+
+	st, sum := get(fmt.Sprintf("/bitlocker/summary?client_id=%d", clientID))
+	if st != 200 || sum["ready"] != float64(3) || sum["blocked"] != float64(1) || sum["in_progress"] != float64(1) || sum["protected"] != float64(0) {
+		t.Fatalf("summary: %d %v", st, sum)
+	}
+
+	rows := func(view string) map[int64]map[string]any {
+		t.Helper()
+		st, res := get(fmt.Sprintf("/bitlocker/devices?client_id=%d&view=%s", clientID, view))
+		if st != 200 {
+			t.Fatalf("%s: %d %v", view, st, res)
+		}
+		out := map[int64]map[string]any{}
+		items, _ := res["items"].([]any)
+		for _, it := range items {
+			row := it.(map[string]any)
+			out[int64(row["id"].(float64))] = row
+		}
+		if res["total"] != float64(len(out)) {
+			t.Errorf("%s: total %v for %d rows", view, res["total"], len(out))
+		}
+		return out
+	}
+	ready := rows("ready")
+	if len(ready) != 3 {
+		t.Fatalf("ready view: %v", ready)
+	}
+	if ready[readyOnline]["can_enable"] != true || len(ready[readyOnline]["server_checks"].([]any)) != 0 || ready[readyOnline]["encrypted_by_windows"] != nil {
+		t.Errorf("online ready device: %v", ready[readyOnline])
+	}
+	if ready[readyOffline]["can_enable"] != false || !strings.Contains(fmt.Sprint(ready[readyOffline]["server_checks"]), "The device is offline.") {
+		t.Errorf("offline ready device: %v", ready[readyOffline])
+	}
+	if ready[waiting]["can_enable"] != true || ready[waiting]["encrypted_by_windows"] != "XtsAes128" {
+		t.Errorf("drive Windows encrypted already: %v", ready[waiting])
+	}
+	if ready[readyOnline]["online"] != true || ready[readyOffline]["online"] != false {
+		t.Errorf("online flags: %v / %v", ready[readyOnline]["online"], ready[readyOffline]["online"])
+	}
+
+	// A running job is a failed server check: the row cannot be started again, and shows the job.
+	var jobID int64
+	if err := a.DB.QueryRow(ctx, `insert into jobs(device_id, kind, name, payload, status) values($1, $2, 'Turn on BitLocker (C:)', '{"mount_point":"C:"}', 'running')
+		returning id`, readyOnline, bitlockerJobKind).Scan(&jobID); err != nil {
+		t.Fatal(err)
+	}
+	ready = rows("ready")
+	job, _ := ready[readyOnline]["enable_job"].(map[string]any)
+	if ready[readyOnline]["can_enable"] != false || job == nil || job["id"] != float64(jobID) || job["status"] != "running" {
+		t.Errorf("device with a running job: %v", ready[readyOnline])
+	}
+
+	blocked := rows("blocked")
+	if len(blocked) != 1 || !strings.Contains(fmt.Sprint(blocked), "No TPM was found.") {
+		t.Errorf("blocked view: %v", blocked)
+	}
+	for _, row := range blocked {
+		if row["can_enable"] != false {
+			t.Errorf("a blocked drive can be started: %v", row)
+		}
+	}
+	busy := rows("in_progress")
+	if len(busy) != 1 || !strings.Contains(fmt.Sprint(busy), "encryption_in_progress") {
+		t.Errorf("in progress view: %v", busy)
+	}
+	if st, res := get(fmt.Sprintf("/bitlocker/devices?client_id=%d&q=BLF-OFF", clientID)); st != 200 || res["total"] != float64(1) {
+		t.Errorf("search: %d %v", st, res)
+	}
+	if st, _ := get("/bitlocker/devices?view=protected"); st != 400 {
+		t.Errorf("unknown view: %d", st)
+	}
+}

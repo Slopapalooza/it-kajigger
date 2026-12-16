@@ -1,5 +1,5 @@
 // Turning BitLocker on for the Windows drive: the prerequisite checks (from the agent and the server), the
-// "Turn on BitLocker" dialog, and the state of the last attempt.
+// "Turn on BitLocker" dialog (also used by the BitLocker ready list), and the state of the last attempt.
 import { useQueryClient } from "@tanstack/react-query";
 import { AlertTriangle, CheckCircle2, Info, Loader2, Lock, ShieldCheck, XCircle, type LucideIcon } from "lucide-react";
 import { useState, type FormEvent } from "react";
@@ -138,15 +138,31 @@ export function BitLockerReadiness({ readiness, serverChecks, canEnable, job, os
           </div>
         )}
       </Card>
-      <EnableDialog open={open} onClose={() => setOpen(false)} readiness={readiness} encryptedByWindows={encryptedByWindows} />
+      <TurnOnBitLockerDialog
+        device={open ? { id: device.id, name: device.display_name || device.hostname } : null}
+        onClose={() => setOpen(false)}
+        readiness={readiness}
+        encryptedByWindows={encryptedByWindows}
+        onStarted={openJob}
+      />
     </>
   );
 }
 
-function EnableDialog({ open, onClose, readiness, encryptedByWindows }: {
-  open: boolean; onClose: () => void; readiness: Readiness; encryptedByWindows: string | null;
+/** The "Turn on BitLocker" dialog, from a device's Encryption tab or the BitLocker ready list. Open while `device` is set. */
+export function TurnOnBitLockerDialog({ device, onClose, readiness, encryptedByWindows, onStarted }: {
+  device: { id: number; name: string } | null; onClose: () => void; readiness: Readiness; encryptedByWindows: string | null;
+  onStarted: (jobId: number) => void;
 }) {
-  const { device, openJob } = useDevice();
+  // Mounted only while open, so every opening starts from the device's own defaults.
+  if (!device) return null;
+  return <EnableForm device={device} onClose={onClose} readiness={readiness} encryptedByWindows={encryptedByWindows} onStarted={onStarted} />;
+}
+
+function EnableForm({ device, onClose, readiness, encryptedByWindows, onStarted }: {
+  device: { id: number; name: string }; onClose: () => void; readiness: Readiness; encryptedByWindows: string | null;
+  onStarted: (jobId: number) => void;
+}) {
   const { toast } = useFeedback();
   const qc = useQueryClient();
   const policyMethod = readiness.policy_method;
@@ -169,10 +185,14 @@ function EnableDialog({ open, onClose, readiness, encryptedByWindows }: {
         ? { mount_point: readiness.mount_point }
         : { mount_point: readiness.mount_point, encryption_method: method, used_space_only: usedSpaceOnly, hardware_test: hardwareTest };
       const res = await api.post<{ job_id: number }>(`/rmm/devices/${device.id}/bitlocker`, body);
-      toast(`Turning BitLocker on for ${readiness.mount_point}`);
-      await qc.invalidateQueries({ queryKey: ["rmm-device-encryption", device.id] });
+      toast(`Turning BitLocker on for ${readiness.mount_point} on ${device.name}`);
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ["rmm-device-encryption", device.id] }),
+        qc.invalidateQueries({ queryKey: ["list", "/rmm/bitlocker/devices"] }),
+        qc.invalidateQueries({ queryKey: ["rmm-bitlocker-summary"] }),
+      ]);
       onClose();
-      openJob(res.job_id);
+      onStarted(res.job_id);
     } catch (err) {
       setError(new Error(errorMessage(err)));
     } finally {
@@ -182,10 +202,10 @@ function EnableDialog({ open, onClose, readiness, encryptedByWindows }: {
 
   return (
     <Modal
-      open={open}
+      open
       onClose={onClose}
       title={`Turn on BitLocker for ${readiness.mount_point}`}
-      description={`${device.display_name || device.hostname}: the Windows drive, protected by the TPM.`}
+      description={`${device.name}: the Windows drive, protected by the TPM.`}
       footer={
         <>
           <Button onClick={onClose}>Cancel</Button>
