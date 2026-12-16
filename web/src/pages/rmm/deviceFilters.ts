@@ -9,7 +9,7 @@ export const DEVICE_FILTER_KEYS = [
 
 export const BOOLEAN_FILTERS: [string, string][] = [
   ["reboot_pending", "Restart pending"], ["isolated", "In lockdown"], ["maintenance", "In maintenance"], ["threats", "Active threats"],
-  ["alerts", "Open alerts"], ["patches_pending", "Patches awaiting approval"], ["patches_failed", "Failed patches"], ["virtual", "Virtual machine"],
+  ["alerts", "Open alerts"], ["patches_pending", "Pending updates"], ["patches_failed", "Failed updates"], ["virtual", "Virtual machine"],
 ];
 export const TEXT_FILTERS: Record<string, string> = {
   os: "OS", software: "Has software", missing_software: "Missing software", tag: "Tag", patch: "Needs update", group_id: "Group", q: "Search",

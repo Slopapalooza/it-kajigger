@@ -390,11 +390,35 @@ func (m *module) evalConditions(ctx context.Context, deviceID int64, mt *metrics
 			continue
 		}
 		if duration > 0 {
-			msg += fmt.Sprintf(" for %s", duration.Round(time.Minute))
+			msg += " for " + plainDuration(duration)
 		}
 		m.raiseAlert(ctx, alertInput{DeviceID: deviceID, Key: key, Kind: c.Type, Severity: c.Severity, Title: nonEmpty(c.Name, msg),
 			Message: msg, Data: data, Notify: c.notify(), CreateTicket: c.CreateTicket, RunScriptID: c.RunScriptID, Refresh: c.Type == "patch_failed"})
 	}
+}
+
+// plainDuration says how long a condition held in words: "15 minutes", "3 hours", "1 day", "1 day 6 hours" (instead of
+// Go's "24h0m0s").
+func plainDuration(d time.Duration) string {
+	d = d.Round(time.Minute)
+	unit := func(n int64, one string) string {
+		if n == 1 {
+			return "1 " + one
+		}
+		return fmt.Sprintf("%d %ss", n, one)
+	}
+	days, hours, minutes := int64(d/(24*time.Hour)), int64(d%(24*time.Hour)/time.Hour), int64(d%time.Hour/time.Minute)
+	var parts []string
+	if days > 0 {
+		parts = append(parts, unit(days, "day"))
+	}
+	if hours > 0 {
+		parts = append(parts, unit(hours, "hour"))
+	}
+	if minutes > 0 || len(parts) == 0 {
+		parts = append(parts, unit(minutes, "minute"))
+	}
+	return strings.Join(parts, " ")
 }
 
 // avInventory is the part of a device's antivirus inventory (devices.av) that health and alerts read.

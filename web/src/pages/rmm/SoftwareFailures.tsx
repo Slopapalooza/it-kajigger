@@ -1,7 +1,7 @@
 // Failed Chocolatey installs, uninstalls, and replacements: a package's last try on a device that failed, with the
 // reason. On a device's Software tab each one is a red row in the list (SoftwareTab); Software inventory (one client
 // or all) has a banner and a review dialog, instead of an alert per device.
-import { Eraser, PackageX, RotateCw } from "lucide-react";
+import { ArrowUpCircle, Eraser, PackageX, RotateCw } from "lucide-react";
 import { useEffect, useState } from "react";
 import { SoftwareIcon } from "@/components/SoftwareIcon";
 import { Button, Checkbox, Modal, useFeedback } from "@/components/ui";
@@ -99,6 +99,18 @@ function FailuresDialog({ open, onClose, groups, canRun, canClear }: { open: boo
   const key = (f: SoftwareFailure) => `${f.action}:${f.package}:${f.device_id}`;
   const [off, setOff] = useState<Set<string>>(new Set());
   const [busy, setBusy] = useState<"retry" | "clear" | null>(null);
+  const [fixing, setFixing] = useState<string | null>(null);
+  const fix = async (f: SoftwareFailure) => {
+    setFixing(key(f));
+    try {
+      const res = await fixFailure(f);
+      toast(res.online ? `Updating ${f.fix_package} on ${f.device_name}. Then try again.` : `${f.device_name} is offline; ${f.fix_package} updates when it reconnects.`);
+    } catch (e) {
+      toast(errorMessage(e), "error");
+    } finally {
+      setFixing(null);
+    }
+  };
   const pickable = canRun || canClear;
   useEffect(() => {
     if (open) setOff(new Set());
@@ -147,7 +159,7 @@ function FailuresDialog({ open, onClose, groups, canRun, canClear }: { open: boo
       const reasons = [...failed].map(([why, names]) => `${names.join(", ")}: ${why}`).join(" ");
       toast(`${started ? `Started again on ${plural(started, "device")}. ` : ""}Not started on ${reasons}`, "error");
     } else {
-      toast(`Started again on ${plural(started, "device")}. Devices on the same network take turns, so the Chocolatey repository does not turn them away; offline devices start when they reconnect.`);
+      toast(`Started again on ${plural(started, "device")}. Devices on one network take turns, so the Chocolatey repository does not turn them away; offline devices start when they reconnect.`);
     }
     if (started) onClose();
   };
@@ -157,7 +169,7 @@ function FailuresDialog({ open, onClose, groups, canRun, canClear }: { open: boo
       onClose={onClose}
       size="lg"
       title="Failed software installs"
-      description={`Each package's last try on these devices failed. Trying a replace again installs the package; the old copy is already removed. ${POLICY_RETRY}`}
+      description={`Trying a replace again only installs the package: the old copy is already removed. ${POLICY_RETRY}`}
       footer={
         <>
           <Button onClick={onClose}>{pickable ? "Cancel" : "Close"}</Button>
@@ -183,12 +195,13 @@ function FailuresDialog({ open, onClose, groups, canRun, canClear }: { open: boo
               <code className="text-[12px] font-normal text-ink-500">{g.package}</code>
             </h4>
             <div className="overflow-hidden rounded-lg border border-ink-200">
-              <table className="w-full text-left text-[13px]">
+              {/* Fixed column widths, so the columns line up from one package's table to the next. */}
+              <table className="w-full table-fixed text-left text-[13px]">
                 <thead>
                   <tr className="border-b border-ink-100 bg-ink-50/60 text-[11px] font-semibold tracking-wider text-ink-500 uppercase">
-                    {pickable && <th className="w-8 px-3 py-2" />}
-                    <th className="px-3 py-2">Device</th>
-                    <th className="px-3 py-2">Failed</th>
+                    {pickable && <th className="w-10 px-3 py-2" />}
+                    <th className="w-44 px-3 py-2 max-sm:w-32">Device</th>
+                    <th className="w-32 px-3 py-2 max-sm:w-24">Failed</th>
                     <th className="px-3 py-2">Why</th>
                   </tr>
                 </thead>
@@ -200,14 +213,23 @@ function FailuresDialog({ open, onClose, groups, canRun, canClear }: { open: boo
                           <Checkbox checked={!off.has(key(f))} onChange={(on) => toggle(key(f), on)} />
                         </td>
                       )}
-                      <td className="px-3 py-2">
+                      <td className="px-3 py-2 break-words">
                         <DeviceLink id={f.device_id} clientId={f.client_id} name={f.device_name} online={f.online} tab="software" />
                         {!scope.clientId && <div className="pl-[18px] text-[12px] text-ink-500">{f.client_name}</div>}
                       </td>
                       <td className="px-3 py-2 text-ink-600"><Ago ts={f.failed_at} /></td>
-                      <td className="px-3 py-2 text-ink-700">
+                      <td className="px-3 py-2 break-words text-ink-700">
                         {f.action === "replace" && <div className="font-medium text-red-700">{failureHeadline(f)}.</div>}
                         {f.reason}
+                        {/* Chocolatey refuses everything until its packages are back in step, so trying again alone would fail the same way. */}
+                        {canRun && f.fix_package && (
+                          <div className="mt-1.5">
+                            <Button size="sm" icon={ArrowUpCircle} loading={fixing === key(f)} disabled={!!fixing} onClick={() => void fix(f)}
+                              title={`Updates ${f.fix_package}, which puts Chocolatey's packages on this device back in step`}>
+                              Update {f.fix_package}
+                            </Button>
+                          </div>
+                        )}
                       </td>
                     </tr>
                   ))}

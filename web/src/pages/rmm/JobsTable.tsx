@@ -58,7 +58,7 @@ export function JobsTable({ list, showDevice, showClient, toolbar, onOpen, filte
       toolbar={toolbar}
       onRowClick={(j) => onOpen(j.id)}
       searchPlaceholder="Search jobs…"
-      empty={<EmptyState icon={ListChecks} title={list.q || filtered ? "No jobs match" : "No jobs yet"}>{list.q || filtered ? "Try a different filter or search." : "Scripts, scans, patch installs, and other actions sent to devices are listed here with their output."}</EmptyState>}
+      empty={<EmptyState icon={ListChecks} title={list.q || filtered ? "No jobs match" : "No jobs yet"}>{list.q || filtered ? null : "Scripts, scans, update installs, and other actions sent to devices show here with their output."}</EmptyState>}
     />
   );
 }

@@ -9,7 +9,7 @@ import { UpdateIcon } from "@/components/SoftwareIcon";
 import { Drawer, EmptyState, ErrorNote, Loading } from "@/components/ui";
 import { api, type List } from "@/lib/api";
 import { fmtDateTime } from "@/lib/format";
-import { useScope } from "@/lib/scope";
+import { useMode, useScope } from "@/lib/scope";
 import { AlertActions, AlertTicket } from "./AlertActions";
 import { alertStatusTone, ClientLink, DeviceLink, LabelBadge, sentence } from "./parts";
 import { patchSeverityTone } from "./patchTerms";
@@ -58,6 +58,7 @@ function FailedUpdates({ alert: a, updates }: { alert: Alert; updates: FailedUpd
 
 export function AlertDrawer({ id, onClose }: { id: number | null; onClose: () => void }) {
   const scope = useScope();
+  const { single } = useMode();
   const q = useQuery({
     queryKey: ["list", "/rmm/alerts", "one", id],
     queryFn: () => api.get<List<Alert>>("/rmm/alerts", { id: id!, status: "all", limit: 1 }),
@@ -87,7 +88,7 @@ export function AlertDrawer({ id, onClose }: { id: number | null; onClose: () =>
       )}
     >
       {q.error ? <ErrorNote error={q.error} /> : q.isLoading ? <Loading /> : !a ? (
-        <EmptyState icon={BellRing} title="Alert not found">It was deleted with its device, or it belongs to a client you do not have access to.</EmptyState>
+        <EmptyState icon={BellRing} title="Alert not found">{single ? "It was deleted with its device." : "It was deleted with its device, or it belongs to a client you do not have access to."}</EmptyState>
       ) : (
         <div className="space-y-4">
           {a.kind === "patch_failed" && a.data?.updates?.length ? <FailedUpdates alert={a} updates={a.data.updates} /> : a.message && (

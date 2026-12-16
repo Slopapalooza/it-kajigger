@@ -45,9 +45,11 @@ export function failedTriesNote(p: { status: string; failed_tries?: number }): s
 /** Who decided an update, under its status: a technician's name, "policy", or "rule" (an Auto approve or Blocked rule). */
 export function decidedBy(status: string, by: string | null | undefined): string | null {
   if (!by || status === "pending" || status === "installed") return null;
-  if (by === "policy") return "by policy";
-  if (by === "rule") return status === "rejected" ? "by a Blocked rule" : "by an Auto approve rule";
-  return `by ${by}`;
+  // A failed update was approved first; "Failed, by policy" would read as if the policy made it fail.
+  const pre = status === "failed" ? "approved " : "";
+  if (by === "policy") return `${pre}by policy`;
+  if (by === "rule") return status === "rejected" ? "by a Blocked rule" : `${pre}by an Auto approve rule`;
+  return `${pre}by ${by}`;
 }
 
 // ---- Severity --------------------------------------------------------------------------------------------------

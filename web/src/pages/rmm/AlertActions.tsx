@@ -65,7 +65,10 @@ export function AlertActions({ alert, wrap }: { alert: Alert; wrap?: boolean }) 
         </Button>
       )}
       {alert.status !== "resolved" && (
-        <Button size="sm" icon={CheckCheck} loading={busy === "resolve"} disabled={!!busy} onClick={() => void run("resolve", () => alertResolve(alert.id), "Alert resolved")}>Resolve</Button>
+        <Button size="sm" icon={CheckCheck} title="Resolve" aria-label="Resolve" loading={busy === "resolve"} disabled={!!busy} onClick={() => void run("resolve", () => alertResolve(alert.id), "Alert resolved")}>
+          {/* Below 1280px it is an icon too, so it stays in view at 1024px. */}
+          <span className={wrap ? undefined : "max-xl:hidden"}>Resolve</span>
+        </Button>
       )}
     </div>
   );

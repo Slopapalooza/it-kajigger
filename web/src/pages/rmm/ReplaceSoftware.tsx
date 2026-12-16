@@ -3,7 +3,7 @@
 import { Copy, Replace } from "lucide-react";
 import { useEffect, useState } from "react";
 import { SoftwareIcon } from "@/components/SoftwareIcon";
-import { Button, Checkbox, ErrorNote, Loading, Modal, useFeedback } from "@/components/ui";
+import { Button, Checkbox, ErrorNote, HelpTip, Loading, Modal, useFeedback } from "@/components/ui";
 import { api, errorMessage } from "@/lib/api";
 import { plural } from "@/lib/format";
 import { useInvalidate, useScope } from "@/lib/scope";
@@ -127,7 +127,8 @@ export function DuplicateInstalls() {
         icon={Copy}
         action={<Button size="sm" onClick={() => setOpen(true)}>Review</Button>}
       >
-        <span className="font-medium">Installed more than once:</span>{" "}
+        <span className="font-medium">Installed more than once:</span>
+        <HelpTip className="mx-1">Several copies of one app on a device, such as an old version left next to a new one. Replace with Chocolatey removes them and installs the app once, as a Chocolatey package that stays up to date.</HelpTip>
         {items.slice(0, 4).map((d) => `${d.name} on ${plural(d.devices.length, "device")}`).join(", ")}
         {items.length > 4 ? `, and ${plural(items.length - 4, "more app")}` : ""}
         {items.length > 1 && <span className="text-amber-800"> ({plural(devices, "device")} in all)</span>}
@@ -174,7 +175,7 @@ function DuplicatesDialog({ open, onClose, items, loading, error }: { open: bool
       const reasons = [...failed].map(([why, names]) => `${names.join(", ")}: ${why}`).join(" ");
       toast(`${started ? `Replace started on ${plural(started, "device")}. ` : ""}Not started on ${reasons}`, "error");
     } else {
-      toast(`Replace started on ${plural(started, "device")}. Devices on the same network take turns, so the Chocolatey repository does not turn them away; offline devices start when they reconnect.`);
+      toast(`Replace started on ${plural(started, "device")}. Devices on one network take turns, so the Chocolatey repository does not turn them away; offline devices start when they reconnect.`);
     }
     if (started) onClose();
   };
@@ -203,11 +204,12 @@ function DuplicatesDialog({ open, onClose, items, loading, error }: { open: bool
                 {d.name}<code className="text-[12px] font-normal text-ink-500">{d.package}</code>
               </h4>
               <div className="overflow-hidden rounded-lg border border-ink-200">
-                <table className="w-full text-left text-[13px]">
+                {/* Fixed column widths, so the columns line up from one app's table to the next. */}
+                <table className="w-full table-fixed text-left text-[13px]">
                   <thead>
                     <tr className="border-b border-ink-100 bg-ink-50/60 text-[11px] font-semibold tracking-wider text-ink-500 uppercase">
-                      <th className="w-8 px-3 py-2" />
-                      <th className="px-3 py-2">Device</th>
+                      <th className="w-10 px-3 py-2" />
+                      <th className="w-44 px-3 py-2 max-sm:w-32">Device</th>
                       <th className="px-3 py-2">Removed</th>
                       <th className="px-3 py-2">Then</th>
                     </tr>
@@ -232,9 +234,8 @@ function DuplicatesDialog({ open, onClose, items, loading, error }: { open: bool
             </div>
           ))}
           <p className="text-[13px] text-ink-600">
-            Each device removes the programs listed with their own uninstallers, then installs the package, or installs it again with its
-            dependencies where it is installed already, so files a removed program shared with it are back. A program installed for one user
-            only, or without a silent uninstaller, stays, and the job says which.
+            Where the package is installed already, it is installed again with its dependencies, so files a removed program shared with it are
+            back. A program installed for one user only, or without a silent uninstaller, stays, and the job says which.
           </p>
         </div>
       )}

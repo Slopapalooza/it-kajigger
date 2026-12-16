@@ -542,7 +542,7 @@ export function PatchRules({ action }: { action: RuleAction }) {
     { key: "scope", header: "Applies to", cell: (r) => <RuleScopeCell rule={r} /> },
     { key: "note", header: "Note", wide: true, className: "min-w-48", cell: (r) => (r.note ? <span className="text-ink-700">{r.note}</span> : dash) },
     {
-      key: "created_at", header: "Added", sort: true,
+      key: "created_at", header: "Added", sort: true, className: "hidden xl:table-cell",
       cell: (r) => (
         <div className="whitespace-nowrap text-ink-600">
           <Ago ts={r.created_at} />

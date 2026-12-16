@@ -744,18 +744,18 @@ export const alerts: AlertRow[] = [
   alert(BWL_LT201, "threat", "threat", "critical", "Active threat: TrojanDownloader:O97M/Donoff.SBR!MTB", "Microsoft Defender reports threats that have not been remediated.", daysAgo(4.3), { resolved: daysAgo(4.29) }),
   alert(named("BWL-FS01"), "disk_free", "cond:disk-low", "major", "Low disk space", "Volume C: has 152.4 GB free (8%)", daysAgo(3.6), { acked: [JORDAN.id, daysAgo(3.5)], resolved: daysAgo(3), data: { volume: "C:" } }),
   alert(HVD_WS102, "threat", "threat", "critical", "Active threat: PUA:Win32/OfferCore", "Microsoft Defender reports threats that have not been remediated.", daysAgo(2.1), { resolved: daysAgo(2.09) }),
-  alert(SRA_DC01, "cpu", "cond:cpu-high", "moderate", "CPU above 85%", "CPU usage is 93% (threshold 85%) for 15m0s", hoursAgo(31), { resolved: hoursAgo(30) }),
+  alert(SRA_DC01, "cpu", "cond:cpu-high", "moderate", "CPU above 85%", "CPU usage is 93% (threshold 85%) for 15 minutes", hoursAgo(31), { resolved: hoursAgo(30) }),
   // Open and acknowledged.
   patchFailedAlert(SRA_WS103, "minor", hoursAgo(12.8), { acked: [PRIYA.id, hoursAgo(11)] }),
   patchFailedAlert(HVD_WS101, "minor", hoursAgo(13.8)),
-  alert(SRA_WS102, "reboot_pending", "cond:reboot-pending", "minor", "Restart pending", "A restart is pending for 24h0m0s", hoursAgo(22 + SRA_WS102.id - 24)),
-  alert(BWL_LT202, "reboot_pending", "cond:reboot-pending", "minor", "Restart pending", "A restart is pending for 24h0m0s", hoursAgo(22 + BWL_LT202.id - 24)),
+  alert(SRA_WS102, "reboot_pending", "cond:reboot-pending", "minor", "Restart pending", "A restart is pending for 1 day", hoursAgo(22 + SRA_WS102.id - 24)),
+  alert(BWL_LT202, "reboot_pending", "cond:reboot-pending", "minor", "Restart pending", "A restart is pending for 1 day", hoursAgo(22 + BWL_LT202.id - 24)),
   alert(SRA_FS01, "disk_free", "cond:disk-low", "major", "Low disk space", fsFree, hoursAgo(5), { acked: [MARCUS.id, hoursAgo(4)], data: { volume: "C:" } }),
   alert(null, "backup", "backup:3", "major", "Backup failed: Offsite copy of BWL-FS01", "Job finished with errors: 2 files could not be read because they were in use.", hoursAgo(7),
     { clientId: BWL_FS01.client_id, data: { backup_monitor_id: 3 } }),
   alert(HVD_LT202, "av_health", "cond:av-health", "major", "Antivirus protection is off", "Real-time protection is turned off", hoursAgo(3)),
-  alert(HVD_APP01, "memory", "cond:memory-high", "moderate", "Memory above 90%", "Memory usage is 91% (threshold 90%) for 15m0s", minutesAgo(95)),
-  alert(HVD_APP01, "cpu", "cond:cpu-high", "moderate", "CPU above 85%", "CPU usage is 87% (threshold 85%) for 15m0s", minutesAgo(70)),
+  alert(HVD_APP01, "memory", "cond:memory-high", "moderate", "Memory above 90%", "Memory usage is 91% (threshold 90%) for 15 minutes", minutesAgo(95)),
+  alert(HVD_APP01, "cpu", "cond:cpu-high", "moderate", "CPU above 85%", "CPU usage is 87% (threshold 85%) for 15 minutes", minutesAgo(70)),
   alert(SRA_LT201, "threat", "threat", "critical", "Active threat: Trojan:Win32/Wacatac.H!ml", "Microsoft Defender reports threats that have not been remediated.", minutesAgo(40)),
 ];
 

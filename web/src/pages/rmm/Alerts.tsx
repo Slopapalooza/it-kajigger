@@ -4,7 +4,7 @@ import { BellRing, CheckCircle2, DatabaseBackup, Send, SlidersHorizontal } from 
 import { Link } from "react-router";
 import { severityTone, StatusBadge } from "@/components/bits";
 import { DataTable, useList, type Column } from "@/components/table";
-import { Button, EmptyState, HelpTip, PageHeader, Select } from "@/components/ui";
+import { Button, EmptyState, PageHeader, Select } from "@/components/ui";
 import { ScopeNote } from "@/layout/AppShell";
 import { api, type List } from "@/lib/api";
 import { useCan, useIsAdmin, useScope } from "@/lib/scope";
@@ -37,8 +37,8 @@ export default function Alerts() {
 
   const columns: Column<Alert>[] = [
     {
-      key: "severity",
-      header: <span className="inline-flex items-center gap-1">Severity<HelpTip>Set by the policy condition that raised the alert. Each notification channel can skip alerts below a minimum severity.</HelpTip></span>,
+      key: "severity", header: "Severity",
+      help: "Set by the policy condition that raised the alert. Each notification channel can skip alerts below a minimum severity.",
       cell: (a) => (
         <div>
           <StatusBadge value={a.severity} tones={severityTone} />
@@ -48,16 +48,9 @@ export default function Alerts() {
       ),
     },
     {
-      key: "title",
-      header: (
-        <span className="inline-flex items-center gap-1">
-          Alert
-          <HelpTip>
-            One alert per device and condition. If the condition has Resolve automatically on, the alert resolves itself once the condition clears;
-            otherwise it stays until someone resolves it. Acknowledged means someone is on it.
-          </HelpTip>
-        </span>
-      ),
+      key: "title", header: "Alert",
+      help: "One alert per device and condition. If the condition has Resolve automatically on, the alert resolves itself once the condition clears; " +
+        "otherwise it stays until someone resolves it. Acknowledged means someone is on it.",
       cell: (a) => (
         <div className="max-w-lg min-w-44">
           <div className="font-medium text-ink-900">{a.title}</div>
