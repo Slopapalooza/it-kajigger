@@ -106,6 +106,15 @@
   to { opacity: 1; transform: none; }
 }
 .animate-in { animation: kj-fade-in 0.14s ease-out; }
+
+/* The easter egg in the logo (layout/GizmoEasterEgg.tsx): Hattie pops out with a little bounce. */
+@keyframes kj-hattie-pop {
+  0% { opacity: 0; transform: scale(0.6) rotate(-8deg); }
+  70% { opacity: 1; transform: scale(1.06) rotate(2deg); }
+  100% { opacity: 1; transform: none; }
+}
+.animate-hattie { animation: kj-hattie-pop 0.35s ease-out; transform-origin: top left; }
+
 @media (prefers-reduced-motion: reduce) {
-  .animate-in { animation: none; }
+  .animate-in, .animate-hattie { animation: none; }
 }

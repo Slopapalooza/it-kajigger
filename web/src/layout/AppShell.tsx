@@ -11,6 +11,7 @@ import { initials, titleCase } from "@/lib/format";
 import { can, useAuthStatus, useCan, useMode, useScope, useUser, type Client } from "@/lib/scope";
 import { WaitingToasts } from "@/pages/jit/WaitingToasts";
 import { TimerChip } from "@/pages/psa/time";
+import { HattiePopup, onGizmo, useGizmoClicks } from "./GizmoEasterEgg";
 import { NAV, navFor, type Counts, type NavLeaf, type NavNode, type NavSection } from "./nav";
 import SystemBanners from "./SystemBanners";
 import WhatsNew from "./WhatsNew";
@@ -267,6 +268,7 @@ function Sidebar({ rail, onToggleRail, mobileOpen, onCloseMobile }: { rail: bool
     onCloseMobile();
   };
   const sections = nav.filter((s) => visible(s) && !s.searchOnly && (!s.clientOnly || !!clientId));
+  const gizmo = useGizmoClicks();
 
   return (
     <>
@@ -279,9 +281,10 @@ function Sidebar({ rail, onToggleRail, mobileOpen, onCloseMobile }: { rail: bool
         )}
       >
         <div className={cx("flex h-14 shrink-0 items-center border-b border-white/5", rail ? "justify-center" : "px-4")}>
-          <Link to={base || "/"} aria-label="IT-Kajigger home" className="flex items-center gap-2.5">
+          <Link to={base || "/"} aria-label="IT-Kajigger home" className="flex items-center gap-2.5" onClick={(e) => { if (onGizmo(e, rail)) gizmo.click(); }}>
             {rail ? <img src={`${import.meta.env.BASE_URL}favicon.svg`} alt="" className="size-7" /> : <img src={`${import.meta.env.BASE_URL}logo-on-dark.svg`} alt="" className="h-[26px] w-auto" />}
           </Link>
+          <HattiePopup open={gizmo.shown} onClose={gizmo.hide} />
           <button type="button" onClick={onCloseMobile} aria-label="Close menu" className="-mr-1.5 ml-auto rounded-md p-1.5 text-ink-400 hover:bg-white/5 hover:text-white lg:hidden">
             <X className="size-5" />
           </button>
