@@ -48,7 +48,7 @@ var manualMethods = []struct{ method, label string }{
 	{"card", "Cards recorded by hand"}, {"other", "Other payments"},
 }
 
-const mapHint = "under Administration > Accounting > Mapping"
+const mapHint = "under Administration › Accounting › Mapping"
 
 // missingError is a sync failure the administrator fixes with a mapping or a link. Its key is kept on the record
 // (accounting_sync.missing) so the record is tried again as soon as something changes.
@@ -497,7 +497,7 @@ func (c *checklist) blocking() []string {
 type errSetupIncomplete struct{ left []string }
 
 func (e *errSetupIncomplete) Error() string {
-	return "Syncing waits for the setup checklist under Administration > Accounting: " + strings.Join(e.left, "; ")
+	return "Syncing waits for the setup checklist under Administration › Accounting: " + strings.Join(e.left, "; ")
 }
 
 // buildChecklist works out what is left before syncing may run.
@@ -575,7 +575,7 @@ func buildChecklist(cfg *Settings, connected bool, conn *Connection, cat *catalo
 		}
 	}
 	if cfg.SyncPayouts && !f.Billing.StripeKey {
-		add(checkItem{Key: "stripe_key", Label: "Save the Stripe keys", Detail: "Payouts are read from Stripe with its secret key, saved under Billing > Receivables (AR).", Required: true, Tab: "/admin/billing/receivables"})
+		add(checkItem{Key: "stripe_key", Label: "Save the Stripe keys", Detail: "Payouts are read from Stripe with its secret key, saved under Administration › Receivables settings.", Required: true, Tab: "/admin/billing/receivables"})
 	}
 	if customers != nil {
 		add(reviewItem("customers", "clients", "customer", name, customers))

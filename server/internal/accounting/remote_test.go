@@ -71,7 +71,7 @@ func TestIncomeKeys(t *testing.T) {
 	}
 	delete(cfg.Map, "income.default")
 	_, err := cfg.incomeRef("qbo", inv, line{Kind: "item", Description: "Widget"})
-	if missingKey(err) != "income.default" || !strings.Contains(err.Error(), `"Widget"`) || !strings.Contains(err.Error(), "Administration > Accounting > Mapping") {
+	if missingKey(err) != "income.default" || !strings.Contains(err.Error(), `"Widget"`) || !strings.Contains(err.Error(), "Administration › Accounting › Mapping") {
 		t.Errorf("missing mapping error: %v", err)
 	}
 	// Payments go to the account for their method, else the default.
