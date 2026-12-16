@@ -4,7 +4,7 @@ import { BellRing, CheckCircle2, DatabaseBackup, Send, SlidersHorizontal } from 
 import { Link } from "react-router";
 import { severityTone, StatusBadge } from "@/components/bits";
 import { DataTable, useList, type Column } from "@/components/table";
-import { Button, EmptyState, HelpTip, PageHeader, Select } from "@/components/ui";
+import { Button, EmptyState, PageHeader, Select } from "@/components/ui";
 import { ScopeNote } from "@/layout/AppShell";
 import { api, type List } from "@/lib/api";
 import { useCan, useIsAdmin, useScope } from "@/lib/scope";
@@ -37,8 +37,8 @@ export default function Alerts() {
 
   const columns: Column<Alert>[] = [
     {
-      key: "severity",
-      header: <span className="inline-flex items-center gap-1">Severity<HelpTip>Set by the policy condition that raised the alert. Each notification channel can skip alerts below a minimum severity.</HelpTip></span>,
+      key: "severity", header: "Severity",
+      help: "Set by the policy condition that raised the alert. Each notification channel can skip alerts below a minimum severity.",
       cell: (a) => (
         <div>
           <StatusBadge value={a.severity} tones={severityTone} />
@@ -48,16 +48,9 @@ export default function Alerts() {
       ),
     },
     {
-      key: "title",
-      header: (
-        <span className="inline-flex items-center gap-1">
-          Alert
-          <HelpTip>
-            One alert per device and condition. If the condition has Resolve automatically on, the alert resolves itself once the condition clears;
-            otherwise it stays until someone resolves it. Acknowledged means someone is on it.
-          </HelpTip>
-        </span>
-      ),
+      key: "title", header: "Alert",
+      help: "One alert per device and condition. If the condition has Resolve automatically on, the alert resolves itself once the condition clears; " +
+        "otherwise it stays until someone resolves it. Acknowledged means someone is on it.",
       cell: (a) => (
         <div className="max-w-lg min-w-44">
           <div className="font-medium text-ink-900">{a.title}</div>
@@ -68,7 +61,7 @@ export default function Alerts() {
     {
       key: "device_name", header: "Device",
       cell: (a) => (a.kind === "backup" && !a.device_id && a.data?.backup_monitor_id
-        ? <Link to={`/c/${a.client_id}/backups?open=${a.data.backup_monitor_id}`} className="inline-flex items-center gap-1.5 font-medium whitespace-nowrap text-ink-900 hover:text-brand-700"><DatabaseBackup className="size-3.5 text-ink-400" />Backup monitor</Link>
+        ? <Link to={scope.forClient(a.client_id, `/backups?open=${a.data.backup_monitor_id}`)} className="inline-flex items-center gap-1.5 font-medium whitespace-nowrap text-ink-900 hover:text-brand-700"><DatabaseBackup className="size-3.5 text-ink-400" />Backup monitor</Link>
         : <DeviceWithClient id={a.device_id} clientId={a.client_id} name={a.device_name} online={a.device_online} clientName={scope.clientId ? null : a.client_name} />),
     },
     ...(scope.clientId ? [] : [{ key: "client_name", header: "Client", className: clientColumn, cell: (a: Alert) => <ClientLink id={a.client_id} name={a.client_name} /> } satisfies Column<Alert>]),
@@ -97,8 +90,8 @@ export default function Alerts() {
         subtitle={<ScopeNote />}
         actions={
           <>
-            {/* Alert conditions live in each policy; where alerts are sent is set under Administration > Notifications. */}
-            <Link to="/policies"><Button icon={SlidersHorizontal}>Alert conditions</Button></Link>
+            {/* Alert conditions live in each policy; where alerts are sent is set under Administration › Alert notifications. */}
+            <Link to={scope.to("/policies")}><Button icon={SlidersHorizontal}>Alert conditions</Button></Link>
             {isAdmin && <Link to="/admin/notifications"><Button icon={Send}>Alert notifications</Button></Link>}
           </>
         }

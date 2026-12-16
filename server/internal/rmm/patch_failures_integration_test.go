@@ -94,7 +94,7 @@ func TestPatchFailures(t *testing.T) {
 		mustDo(t, a.DB.QueryRow(ctx, `insert into jobs(device_id, kind, name, payload, source, status, output, exit_code, finished_at)
 			values($1, 'software_upgrade', 'Update applications', $2::text::jsonb, 'policy', 'failed', $3, $4, now()) returning id`,
 			deviceID, string(payload), output, exit).Scan(&jobID))
-		m.afterJob(ctx, deviceID, jobID, "software_upgrade", "Update applications", "policy", "failed", nil, nil, payload)
+		m.afterJob(ctx, deviceID, jobID, "software_upgrade", "Install third-party updates", "policy", "failed", nil, nil, payload)
 	}
 
 	// choco names its failure: only Zoom is marked failed, and the run raises no alert of its own.
@@ -222,7 +222,7 @@ func TestPatchRetries(t *testing.T) {
 		mustDo(t, a.DB.QueryRow(ctx, `insert into jobs(device_id, kind, name, payload, source, status, output, exit_code, finished_at)
 			values($1, 'software_upgrade', 'Update applications', $2::text::jsonb, 'policy', 'failed', $3, 1, now()) returning id`,
 			deviceID, string(payload), output).Scan(&jobID))
-		m.afterJob(ctx, deviceID, jobID, "software_upgrade", "Update applications", "policy", "failed", nil, nil, payload)
+		m.afterJob(ctx, deviceID, jobID, "software_upgrade", "Install third-party updates", "policy", "failed", nil, nil, payload)
 	}
 	// queued installs what installApproved queues for source, then clears the jobs so the next call is not refused.
 	queued := func(source string, osPatches, software bool) string {

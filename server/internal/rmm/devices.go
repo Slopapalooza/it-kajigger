@@ -708,7 +708,7 @@ func (m *module) deviceAction(ctx context.Context, deviceID, userID int64, actio
 		if len(pkgs) == 0 && !all {
 			return 0, httpx.BadRequest("packages or all is required")
 		}
-		spec.Name, spec.Timeout = "Update applications", 2*3600
+		spec.Name, spec.Timeout = "Install third-party updates", 2*3600
 		spec.Payload = map[string]any{"packages": pkgs, "all": all}
 	case "process_kill":
 		spec.Name, spec.Payload, spec.ExpiresIn = fmt.Sprintf("End process %d", num("pid", 0)), map[string]any{"pid": num("pid", 0)}, 5*time.Minute

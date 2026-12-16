@@ -206,7 +206,7 @@ export default function DeviceGroups() {
               title={list.q ? "No groups match" : "No device groups yet"}
               action={!list.q && <Link to={scope.to("/devices")}><Button variant="primary" icon={Monitor}>Open devices</Button></Link>}
             >
-              {list.q ? null : "Filter the device list, then choose Groups › Save current filters as group."}
+              {list.q || !canManage ? null : "Filter the device list, then choose Groups › Save current filters as group."}
             </EmptyState>
           }
         />

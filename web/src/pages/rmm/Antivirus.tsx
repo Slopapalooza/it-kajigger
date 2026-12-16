@@ -1,11 +1,13 @@
 // Antivirus: protection status of every device (with "Turn on" for protections that are off), and the threats antivirus
 // has found across the fleet.
+import { useQuery } from "@tanstack/react-query";
 import { Info, Lock, Power, ShieldAlert, ShieldCheck, ShieldQuestion } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { JobDrawer } from "@/components/jobs";
 import { DataTable, useList, type Column } from "@/components/table";
-import { Badge, Button, EmptyState, HelpTip, PageHeader, Tooltip, useFeedback } from "@/components/ui";
+import { Badge, Button, EmptyState, PageHeader, Tooltip, useFeedback } from "@/components/ui";
 import { ScopeNote } from "@/layout/AppShell";
+import { api, type List } from "@/lib/api";
 import { defenderInactive, lockSource, otherProductProblems, protectionStates, showDefender, TAMPER_GUIDANCE, type AvFeature } from "@/lib/antivirus";
 import { fmtDateTime, plural } from "@/lib/format";
 import { useCan, useInvalidate, useScope } from "@/lib/scope";
@@ -162,18 +164,13 @@ function Protection() {
       cell: (r) => [...(usesDefender(r) && r.product ? [r.product] : []), ...activeOthers(r).map((o) => o.name)].join(", ") || dash,
     },
     {
-      key: "off",
-      header: (
-        <span className="inline-flex items-center gap-1">
-          Turned off
-          <HelpTip>Microsoft Defender protections that are off. A lock means Group Policy or MDM turns it off, so turning it on here will not stick.</HelpTip>
-        </span>
-      ),
+      key: "off", header: "Turned off",
+      help: "Microsoft Defender protections that are off. A lock means Group Policy or MDM turns it off, so turning it on here will not stick.",
       cell: (r) => <OffProtections row={r} onTurnOn={canRun ? (f) => void turnOn(r, f) : null} />,
     },
     {
-      key: "definitions",
-      header: <span className="inline-flex items-center gap-1">Definitions<HelpTip>For Microsoft Defender, the age of the definitions: yellow after 3 days, red after 7. Other products report only whether they are up to date.</HelpTip></span>,
+      key: "definitions", header: "Definitions",
+      help: "For Microsoft Defender, the age of the definitions: yellow after 3 days, red after 7. Other products report only whether they are up to date.",
       cell: (r) => {
         const s = r.status;
         if (!usesDefender(r)) {
@@ -243,11 +240,22 @@ function Threats() {
 }
 
 export default function Antivirus() {
+  const scope = useScope();
   const [tab, setTab] = useParam("tab", "protection");
+  // Active threats, on the tab as on the menu entry, so they are not missed from the Protection status tab.
+  const active = useQuery({
+    queryKey: ["list", "/rmm/threats", "active-count", scope.query],
+    queryFn: () => api.get<List<Threat>>("/rmm/threats", { ...scope.query, status: "active", limit: 1 }),
+    refetchInterval: 15_000,
+  });
   return (
     <>
       <PageHeader icon={ShieldAlert} title="Antivirus" subtitle={<ScopeNote />} />
-      <TabBar value={tab === "threats" ? "threats" : "protection"} onChange={setTab} tabs={[{ id: "protection", label: "Protection status" }, { id: "threats", label: "Threats" }]} />
+      <TabBar
+        value={tab === "threats" ? "threats" : "protection"}
+        onChange={setTab}
+        tabs={[{ id: "protection", label: "Protection status" }, { id: "threats", label: "Threats", count: active.data?.total || undefined, alert: true }]}
+      />
       {tab === "threats" ? <Threats /> : <Protection />}
     </>
   );

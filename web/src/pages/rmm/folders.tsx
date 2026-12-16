@@ -281,7 +281,8 @@ export function FolderTree({ folders, selected, onSelect, onDropDevices, onMoveF
 
   const node = (f: Folder, depth: number): ReactNode => {
     const kids = folders.children(f.id);
-    const expandable = f.kind === "client" ? true : kids.length > 0;
+    // A client without subfolders gets no arrow, like an empty folder.
+    const expandable = kids.length > 0;
     const isOpen = !collapsed.has(f.id) || (f.kind === "client" && !!clientId);
     const Icon = levelIcon(f);
     // With one client in scope and no folder chosen, the list shows that client's devices, so its root is the active level.

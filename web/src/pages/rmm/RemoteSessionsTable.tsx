@@ -2,7 +2,7 @@
 import { CircleStop, ScreenShare } from "lucide-react";
 import type { ReactNode } from "react";
 import { DataTable, type Column, type ListState } from "@/components/table";
-import { Badge, Button, EmptyState, HelpTip, Tooltip, useFeedback } from "@/components/ui";
+import { Badge, Button, EmptyState, Tooltip, useFeedback } from "@/components/ui";
 import { errorMessage } from "@/lib/api";
 import { fmtDateTime } from "@/lib/format";
 import { useCan, useInvalidate } from "@/lib/scope";
@@ -69,13 +69,8 @@ export function RemoteSessionsTable({ list, showDevice, showClient, toolbar, fil
     ...(showDevice && showClient ? [{ key: "client_name", header: "Client", className: clientColumn, cell: (s: RemoteSession) => <ClientLink id={s.client_id} name={s.client_name} /> } satisfies Column<RemoteSession>] : []),
     { key: "user_name", header: "Technician", className: "hidden xl:table-cell", cell: (s) => (s.user_name ? <span className="whitespace-nowrap text-ink-900">{s.user_name}</span> : dash) },
     {
-      key: "mode",
-      header: (
-        <span className="inline-flex items-center gap-1">
-          Mode
-          <HelpTip>Unattended connects without asking anyone. Asked the user means the signed-in user had to accept the session on the device first. The device's policy decides which are allowed.</HelpTip>
-        </span>
-      ),
+      key: "mode", header: "Mode",
+      help: "Unattended connects without asking anyone. Asked the user means the signed-in user had to accept the session on the device first. The device's policy decides which are allowed.",
       cell: (s) => (
         <div className="max-w-40 xl:max-w-56">
           <div className="truncate text-ink-800">{modeLabel[s.mode] ?? s.mode}</div>
@@ -88,7 +83,7 @@ export function RemoteSessionsTable({ list, showDevice, showClient, toolbar, fil
       cell: (s) => (
         <div className="max-w-32 xl:max-w-40">
           <SessionStatus session={s} />
-          {s.error && (s.status === "failed" || s.status === "expired") && <div className="mt-0.5 truncate text-[12px] text-ink-500">{asSentence(s.error)}</div>}
+          {s.error && (s.status === "failed" || s.status === "expired") && <div className="mt-0.5 truncate text-[12px] text-ink-500" title={asSentence(s.error)}>{asSentence(s.error)}</div>}
           <NoAnswerNote session={s} />
         </div>
       ),
@@ -97,10 +92,11 @@ export function RemoteSessionsTable({ list, showDevice, showClient, toolbar, fil
     // Started and Duration tell the story, so the connect and end times give way first on narrower screens.
     { key: "connected_at", header: "Connected", className: "hidden min-[1600px]:table-cell", cell: (s) => time(s.connected_at, s.created_at) },
     { key: "ended_at", header: "Ended", className: "hidden min-[1536px]:table-cell", cell: (s) => time(s.ended_at, s.created_at) },
-    { key: "duration", header: "Duration", cell: (s) => { const d = sessionDuration(s); return d ? <span className="tabular-nums">{d}</span> : dash; } },
+    { key: "duration", header: "Duration", className: "hidden xl:table-cell", cell: (s) => { const d = sessionDuration(s); return d ? <span className="tabular-nums">{d}</span> : dash; } },
     {
-      key: "peer_ip", className: "hidden xl:table-cell",
-      header: <span className="inline-flex items-center gap-1">Peer address<HelpTip>Where ITKJ Remote Viewer connected from, as the device saw it.</HelpTip></span>,
+      // From 1600px only: below that it pushed End and Cancel off the right of the list.
+      key: "peer_ip", header: "Peer address", className: "hidden min-[1600px]:table-cell",
+      help: "Where ITKJ Remote Viewer connected from, as the device saw it.",
       cell: (s) => (s.peer_ip || s.peer_name ? (
         <div className="whitespace-nowrap">
           <div className="font-mono text-[12.5px] text-ink-800">{s.peer_ip ?? dash}</div>
@@ -108,16 +104,21 @@ export function RemoteSessionsTable({ list, showDevice, showClient, toolbar, fil
         </div>
       ) : dash),
     },
-    { key: "chat_count", header: "Chat", className: "w-px", cell: (s) => (s.chat_count ? <RemoteChatButton session={s} /> : dash) },
-    ...(canWrite ? [{
+    // The chat button shares the last column with Transfer files and End, so every action fits at 1024px.
+    {
       key: "actions", header: "", className: "w-px pl-0 text-right",
-      cell: (s: RemoteSession) => (isSessionLive(s) ? (
+      cell: (s: RemoteSession) => (
         <div className="flex items-center justify-end gap-1.5">
-          <TransferFilesButton session={s} />
-          <Button size="sm" icon={CircleStop} onClick={() => void end(s)}>{s.status === "connected" || s.reconnecting ? "End" : "Cancel"}</Button>
+          {!!s.chat_count && <RemoteChatButton session={s} />}
+          {canWrite && isSessionLive(s) && (
+            <>
+              <TransferFilesButton session={s} />
+              <Button size="sm" icon={CircleStop} onClick={() => void end(s)}>{s.status === "connected" || s.reconnecting ? "End" : "Cancel"}</Button>
+            </>
+          )}
         </div>
-      ) : null),
-    } satisfies Column<RemoteSession>] : []),
+      ),
+    },
   ];
   return (
     <DataTable

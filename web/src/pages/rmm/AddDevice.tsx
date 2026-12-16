@@ -152,7 +152,7 @@ export function AddDeviceDialog() {
 
   return (
     <Modal open={open} onClose={close} size="lg" title="Add a device"
-      description="Run one command on the computer. It installs the agent and puts the device in the client and folder you pick here."
+      description={`Run one command on the computer. It installs the agent and puts the device in the ${single ? "" : "client and "}folder you pick here.`}
       footer={<Button variant="primary" onClick={close}>Done</Button>}>
       <div className="space-y-4">
         {!single && (
@@ -164,7 +164,9 @@ export function AddDeviceDialog() {
         {client && (
           <Field label="Folder" hint={pickingFolder ? undefined : res?.kind === "folder"
             ? `Devices join ${res.name} and get its policies.`
-            : "Devices join the client and land in the folder that takes their class (workstations, servers), else the client root."}>
+            : single
+              ? "Devices land in the folder that takes their class (workstations, servers), else the top level."
+              : "Devices join the client and land in the folder that takes their class (workstations, servers), else the client root."}>
             {list.isLoading ? <Loading /> : list.error ? <ErrorNote error={list.error} /> : pickingFolder || !chosenFolder ? (
               <FolderSearch folders={folders} clientId={client.id} value={chosenFolder?.id}
                 onPick={(id) => { setFolder(String(id)); setPickingFolder(false); }} />
@@ -177,7 +179,7 @@ export function AddDeviceDialog() {
         )}
         {client && chosen && !pickingFolder && (install.error ? <ErrorNote error={install.error} /> : !res ? <Loading /> : (
           <div className="space-y-4 border-t border-ink-100 pt-4">
-            {!res.agent_published && <Warning>No agent build is published on this server yet, so the install command has nothing to download. Administration, Agent updates shows why.</Warning>}
+            {!res.agent_published && <Warning>No agent build is published on this server yet, so the install command has nothing to download. Administration › Agent updates shows why.</Warning>}
             {res.plain_http && (
               <Warning>
                 This server's address starts with <code className="font-mono">http://</code>, so anyone on the network path between a device and the server can read and change what the
@@ -190,7 +192,9 @@ export function AddDeviceDialog() {
                   ? "On the computer, open PowerShell as administrator, paste this line, and press Enter. It installs the agent, or replaces the one already there and enrolls it again here."
                   : "On the computer, open PowerShell as administrator, paste this line, and press Enter. Where the agent is already installed, it changes nothing, so the same line can run on every computer."} />
               <Checkbox checked={force} onChange={setForce} label="Reinstall where the agent is already installed"
-                help={`Adds -Force to the command. Use it to repair an agent, or to move a computer to this server${res.kind === "folder" ? "" : ` or to ${clientName}`}. A computer already in ${clientName} keeps its device record, folder, and settings; one from another client or server is added here as a new device, and its old record stays where it was.`} />
+                help={single
+                  ? "Adds -Force to the command. Use it to repair an agent, or to move a computer to this server. A computer already here keeps its device record, folder, and settings; one from another server is added here as a new device."
+                  : `Adds -Force to the command. Use it to repair an agent, or to move a computer to this server${res.kind === "folder" ? "" : ` or to ${clientName}`}. A computer already in ${clientName} keeps its device record, folder, and settings; one from another client or server is added here as a new device, and its old record stays where it was.`} />
             </div>
             <CopyField label="Manual command" value={res.manual_command}
               hint={<>If you copied <code className="font-mono">itkj-agent.exe</code> to the computer yourself, run this from its folder in an elevated prompt. It installs the agent even where it is already installed. <a className="text-brand-700 underline" href={res.download_url}>Download the agent</a>.</>} />

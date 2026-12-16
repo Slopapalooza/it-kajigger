@@ -540,9 +540,10 @@ export function PatchRules({ action }: { action: RuleAction }) {
   const columns: Column<PatchRule>[] = [
     { key: "match", header: approve ? "Approves" : "Update", sort: "approves_sort", cell: (r) => <RuleTarget rule={r} /> },
     { key: "scope", header: "Applies to", cell: (r) => <RuleScopeCell rule={r} /> },
-    { key: "note", header: "Note", wide: true, className: "min-w-48", cell: (r) => (r.note ? <span className="text-ink-700">{r.note}</span> : dash) },
+    // From 1280px, so Edit and Delete stay in view at 1024px; the note is in the rule's dialog too.
+    { key: "note", header: "Note", className: "hidden min-w-48 xl:table-cell", cell: (r) => (r.note ? <span className="text-ink-700">{r.note}</span> : dash) },
     {
-      key: "created_at", header: "Added", sort: true,
+      key: "created_at", header: "Added", sort: true, className: "hidden xl:table-cell",
       cell: (r) => (
         <div className="whitespace-nowrap text-ink-600">
           <Ago ts={r.created_at} />

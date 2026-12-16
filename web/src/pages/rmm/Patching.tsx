@@ -195,7 +195,7 @@ function UpdateDrawer({ update, onClose }: { update: UpdateRow | null; onClose: 
         <span className="flex flex-wrap items-center gap-2">
           {update.kind === "os" ? (
             <>
-              {update.kb && <span className="tabular-nums">{update.kb}</span>}
+              {update.kb && !update.title.includes(update.kb) && <span className="tabular-nums">{update.kb}</span>}
               <LabelBadge value={update.severity} tones={patchSeverityTone} />
               {patchCategoryLabel(update.category) && <span>{patchCategoryLabel(update.category)}</span>}
               {update.optional && <Badge tone="gray">{OPTIONAL_ONE}</Badge>}
@@ -325,7 +325,8 @@ function Updates({ kind }: { kind: "os" | "software" }) {
               <WindowsLogo className="mt-0.5" />
               <span className="min-w-0">
                 <span className="block font-medium text-ink-900">{u.title}</span>
-                <span className="block text-[12px] text-ink-500">{[u.kb, patchCategoryLabel(u.category), u.optional && OPTIONAL_ONE].filter(Boolean).join(" · ")}</span>
+                {/* The KB only when the title does not end with it already, as most Windows update titles do. */}
+                <span className="block text-[12px] text-ink-500">{[u.kb && !u.title.includes(u.kb) && u.kb, patchCategoryLabel(u.category), u.optional && OPTIONAL_ONE].filter(Boolean).join(" · ")}</span>
               </span>
             </span>
           )}
@@ -340,7 +341,7 @@ function Updates({ kind }: { kind: "os" | "software" }) {
       { key: "new_version", header: "New version", cell: (u: UpdateRow) => (u.new_version ? <span className="whitespace-nowrap tabular-nums">{u.new_version}</span> : dash) },
     ]) satisfies Column<UpdateRow>[],
     { key: "devices", header: "Devices", className: "text-right", help: "Devices that reported the update, including those where it is installed.", cell: (u) => <span className="font-medium tabular-nums">{u.devices}</span> },
-    { key: "counts", header: "Status", className: "min-w-44", help: PATCH_STATUS_HELP, cell: (u) => <StatusCounts u={u} /> },
+    { key: "counts", header: "Status", className: "min-w-28", help: PATCH_STATUS_HELP, cell: (u) => <StatusCounts u={u} /> },
     ...(canWrite ? [{
       key: "actions", header: "", className: "text-right",
       // Only the decisions that would change something: no Approve once every device is approved (by hand, a
@@ -348,7 +349,11 @@ function Updates({ kind }: { kind: "os" | "software" }) {
       cell: (u: UpdateRow) => u.devices > u.installed && (
         <div className="flex justify-end gap-1.5">
           {/* Icon-only below 1280px, so the row's actions stay in view beside the sidebar. */}
-          {toApprove(u) > 0 && <Button size="sm" icon={Check} aria-label={patchActionLabel.approve} onClick={() => setDecision({ updates: [u], action: "approve" })}><span className="max-xl:hidden">{patchActionLabel.approve}</span></Button>}
+          {/* "Approve again" when only failed installs are left to approve, as on a device. */}
+          {toApprove(u) > 0 && (() => {
+            const label = u.failed > 0 && u.pending + u.rejected === 0 ? patchActionLabel.approveAgain : patchActionLabel.approve;
+            return <Button size="sm" icon={Check} aria-label={label} title={label} onClick={() => setDecision({ updates: [u], action: "approve" })}><span className="max-xl:hidden">{label}</span></Button>;
+          })()}
           {toReject(u) > 0 && <Button size="sm" icon={X} aria-label={patchActionLabel.reject} onClick={() => setDecision({ updates: [u], action: "reject" })}><span className="max-xl:hidden">{patchActionLabel.reject}</span></Button>}
         </div>
       ),

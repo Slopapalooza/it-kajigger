@@ -116,7 +116,7 @@ function ViewerHelp({ viewer, onRetry, retrying, title = "Nothing happened? Inst
       {viewer && !published && (
         <p className="mt-2 text-[13px] leading-snug text-sky-900">
           ITKJ Remote Viewer has not been published on this server yet.{" "}
-          {isAdmin ? <Link to={REMOTE_SETTINGS_PATH} className="font-semibold underline">Upload it in the remote access settings</Link> : "Ask an administrator to upload it under Administration, Remote access."}
+          {isAdmin ? <Link to={REMOTE_SETTINGS_PATH} className="font-semibold underline">Upload it in the remote access settings</Link> : "Ask an administrator to upload it under Administration › Remote access."}
         </p>
       )}
       <div className="mt-2.5 flex flex-wrap items-center gap-2">

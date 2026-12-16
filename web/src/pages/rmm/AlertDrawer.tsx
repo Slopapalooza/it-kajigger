@@ -9,7 +9,7 @@ import { UpdateIcon } from "@/components/SoftwareIcon";
 import { Drawer, EmptyState, ErrorNote, Loading } from "@/components/ui";
 import { api, type List } from "@/lib/api";
 import { fmtDateTime } from "@/lib/format";
-import { useScope } from "@/lib/scope";
+import { useMode, useScope } from "@/lib/scope";
 import { AlertActions, AlertTicket } from "./AlertActions";
 import { alertStatusTone, ClientLink, DeviceLink, LabelBadge, sentence } from "./parts";
 import { patchSeverityTone } from "./patchTerms";
@@ -58,6 +58,7 @@ function FailedUpdates({ alert: a, updates }: { alert: Alert; updates: FailedUpd
 
 export function AlertDrawer({ id, onClose }: { id: number | null; onClose: () => void }) {
   const scope = useScope();
+  const { single } = useMode();
   const q = useQuery({
     queryKey: ["list", "/rmm/alerts", "one", id],
     queryFn: () => api.get<List<Alert>>("/rmm/alerts", { id: id!, status: "all", limit: 1 }),
@@ -87,7 +88,7 @@ export function AlertDrawer({ id, onClose }: { id: number | null; onClose: () =>
       )}
     >
       {q.error ? <ErrorNote error={q.error} /> : q.isLoading ? <Loading /> : !a ? (
-        <EmptyState icon={BellRing} title="Alert not found">It was deleted with its device, or it belongs to a client you do not have access to.</EmptyState>
+        <EmptyState icon={BellRing} title="Alert not found">{single ? "It was deleted with its device." : "It was deleted with its device, or it belongs to a client you do not have access to."}</EmptyState>
       ) : (
         <div className="space-y-4">
           {a.kind === "patch_failed" && a.data?.updates?.length ? <FailedUpdates alert={a} updates={a.data.updates} /> : a.message && (
@@ -96,7 +97,7 @@ export function AlertDrawer({ id, onClose }: { id: number | null; onClose: () =>
           <dl className="divide-y divide-ink-100">
             <Row label={backupMonitor ? "Source" : "Device"}>
               {backupMonitor
-                ? <Link to={`/c/${a.client_id}/backups?open=${backupMonitor}`} className="inline-flex items-center gap-1.5 font-medium hover:text-brand-700"><DatabaseBackup className="size-3.5 text-ink-400" />Backup monitor</Link>
+                ? <Link to={scope.forClient(a.client_id, `/backups?open=${backupMonitor}`)} className="inline-flex items-center gap-1.5 font-medium hover:text-brand-700"><DatabaseBackup className="size-3.5 text-ink-400" />Backup monitor</Link>
                 : <DeviceLink id={a.device_id} clientId={a.client_id} name={a.device_name} online={a.device_online} />}
             </Row>
             {!scope.clientId && <Row label="Client"><ClientLink id={a.client_id} name={a.client_name} /></Row>}
