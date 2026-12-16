@@ -9,7 +9,7 @@ import { useAuthStatus, useInvalidate } from "@/lib/scope";
 
 function AuthFrame({ title, subtitle, children }: { title: string; subtitle: string; children: React.ReactNode }) {
   const status = useAuthStatus();
-  // The company logo (Administration > Settings > Company), when one is uploaded.
+  // The company logo (Administration › Settings › Company), when one is uploaded.
   const brand = status.data;
   // The pitch on the left follows the mode (single company mode is one organization's own IT).
   const single = status.data?.mode === "single";
@@ -168,8 +168,10 @@ export function Setup() {
   return (
     <AuthFrame title="Welcome to IT-Kajigger" subtitle="Create the first administrator account to get started.">
       <form onSubmit={submit} className="space-y-4">
-        <Field label="How will you use IT-Kajigger?" hint="You can change this later under Administration › Settings › Mode.">
-          <div className="grid gap-2 sm:grid-cols-2" role="radiogroup">
+        {/* Not a Field: a <label> around these buttons would turn a click on its text into a click on the first one. */}
+        <div>
+          <span id="setup-mode" className="mb-1 block text-[13px] font-medium text-ink-700">How will you use IT-Kajigger?</span>
+          <div className="grid gap-2 sm:grid-cols-2" role="radiogroup" aria-labelledby="setup-mode">
             {([
               ["single", "My own organization", "Internal IT for one company"],
               ["msp", "Client companies", "A managed service provider (MSP)"],
@@ -183,7 +185,8 @@ export function Setup() {
               </button>
             ))}
           </div>
-        </Field>
+          <span className="mt-1 block text-xs text-ink-500">You can change this later under Administration › Settings › Operating mode.</span>
+        </div>
         <Field label={form.mode === "single" ? "Your company" : "Your company (the MSP)"}>
           <Input value={form.company} onChange={set("company")} placeholder={form.mode === "single" ? "Acme Manufacturing" : "Acme IT Services"} />
         </Field>

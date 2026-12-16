@@ -10,7 +10,7 @@ import { Ago, ClientLink, dash, DeviceLink, sentence } from "./parts";
 
 export const jobKinds: [string, string][] = [
   ["script", "Script"], ["reboot", "Restart"], ["shutdown", "Shut down"], ["inventory", "Inventory"], ["patch_scan", "Update scan"],
-  ["patch_install", "Patch install"], ["av_scan", "Antivirus scan"], ["av_update", "Definition update"], ["av_threat_action", "Threat action"], ["av_enable", "Turn on protections"],
+  ["patch_install", "Update install"], ["av_scan", "Antivirus scan"], ["av_update", "Definition update"], ["av_threat_action", "Threat action"], ["av_enable", "Turn on protections"],
   ["software_install", "Software install"], ["software_uninstall", "Software uninstall"], ["software_upgrade", "Software upgrade"],
 ];
 const kindLabel = Object.fromEntries(jobKinds);
@@ -58,7 +58,7 @@ export function JobsTable({ list, showDevice, showClient, toolbar, onOpen, filte
       toolbar={toolbar}
       onRowClick={(j) => onOpen(j.id)}
       searchPlaceholder="Search jobs…"
-      empty={<EmptyState icon={ListChecks} title={list.q || filtered ? "No jobs match" : "No jobs yet"}>{list.q || filtered ? "Try a different filter or search." : "Scripts, scans, patch installs, and other actions sent to devices are listed here with their output."}</EmptyState>}
+      empty={<EmptyState icon={ListChecks} title={list.q || filtered ? "No jobs match" : "No jobs yet"}>{list.q || filtered ? "Try a different filter or search." : "Scripts, scans, update installs, and other actions sent to devices are listed here with their output."}</EmptyState>}
     />
   );
 }

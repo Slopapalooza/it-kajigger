@@ -32,8 +32,8 @@ function DemoBanner() {
     <div role="note" className="flex shrink-0 items-center gap-2 border-b border-brand-200 bg-brand-50 px-4 py-1.5 text-[13px] text-brand-900 print:hidden">
       <FlaskConical className="size-4 shrink-0" />
       <span className="min-w-0 flex-1">
-        <strong className="font-semibold">Demo:</strong> every company, person, and device here is fictional. It runs in your browser with no server, so
-        changes last until you reload, and remote control, scripts, payments, and email are not available.
+        <strong className="font-semibold">Demo:</strong> all data is fictional and runs in your browser.
+        <span className="max-sm:hidden"> Changes last until you reload; remote control, scripts, payments, and email don't work here.</span>
       </span>
       <a href="https://github.com/Slopapalooza/it-kajigger" target="_blank" rel="noreferrer" className="shrink-0 font-semibold underline-offset-2 hover:underline">Get IT-Kajigger</a>
     </div>

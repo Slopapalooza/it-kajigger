@@ -228,7 +228,7 @@ function ReportView() {
       ) : error ? <ErrorNote error={error} /> : !data ? <Loading /> : data.sections ? <Summary result={data} /> : (
         <Card pad={false}>
           {data.rows.length === 0
-            ? <p className="px-4 py-10 text-center text-[13px] text-ink-500">Nothing to report for this period.</p>
+            ? <p className="px-4 py-10 text-center text-[13px] text-ink-500">{def?.dated ? "Nothing to report for this period." : "Nothing to report."}</p>
             : <Table columns={data.columns ?? []} rows={data.rows} totals={data.totals} bar={firstNumeric} />}
         </Card>
       )}
