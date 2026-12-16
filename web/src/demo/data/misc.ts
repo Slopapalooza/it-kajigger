@@ -90,6 +90,42 @@ function ticketsReport(ctx: Ctx) {
   };
 }
 
+/** Chocolatey packages (Administration): part of the server's built-in list, the packages the demo's devices use among
+ * them, and one an administrator removed from the list. Changes are kept for the visit. */
+type ChocoEntry = { id: number; package_id: string; name: string; category: string | null; installed_as: string[]; hidden: boolean };
+const chocoCatalog: ChocoEntry[] = ([
+  ["googlechrome", "Google Chrome", "Browsers"], ["firefox", "Mozilla Firefox", "Browsers"], ["microsoft-edge", "Microsoft Edge", "Browsers"],
+  ["adobereader", "Adobe Acrobat Reader DC", "Documents", ["Adobe Acrobat Reader*"]], ["sumatrapdf", "Sumatra PDF", "Documents", ["SumatraPDF"]],
+  ["libreoffice-fresh", "LibreOffice Fresh", "Documents"],
+  ["office365business", "Microsoft 365 Apps for business", "Office and collaboration"],
+  ["microsoft-teams-new-bootstrapper", "Microsoft Teams (new, machine-wide)", "Office and collaboration", ["Microsoft Teams", "MSTeams"]],
+  ["zoom", "Zoom Workplace", "Office and collaboration", ["Zoom"]], ["onedrive", "Microsoft OneDrive", "Office and collaboration"],
+  ["7zip", "7-Zip", "Utilities"], ["winrar", "WinRAR", "Utilities"], ["notepadplusplus", "Notepad++", "Utilities"], ["treesizefree", "TreeSize Free", "Utilities"],
+  ["vlc", "VLC media player", "Media and graphics"], ["paint.net", "Paint.NET", "Media and graphics"],
+  ["vcredist140", "Microsoft Visual C++ Redistributable 2015 and later", "Runtimes", ["Microsoft Visual C++ 2015*"]],
+  ["dotnet-8.0-desktopruntime", "Microsoft .NET 8.0 Desktop Runtime", "Runtimes"],
+  ["powershell-core", "PowerShell 7", "IT tools", ["PowerShell 7*"]], ["putty", "PuTTY", "IT tools"], ["winscp", "WinSCP", "IT tools"],
+  ["sysinternals", "Sysinternals Suite", "IT tools"],
+  ["dellcommandupdate", "Dell Command | Update", "Hardware vendors", ["Dell Command | Update*"]],
+  ["lenovo-thinkvantage-system-update", "Lenovo System Update", "Hardware vendors"],
+] as [string, string, string, string[]?][]).map(([package_id, name, category, installed_as], i) => ({
+  id: i + 1, package_id, name, category, installed_as: installed_as ?? [], hidden: package_id === "winrar",
+}));
+let nextChoco = chocoCatalog.length + 1;
+function chocoEntry(body: Record<string, unknown>, target?: ChocoEntry): ChocoEntry {
+  const pkg = String(body.package_id ?? target?.package_id ?? "").trim();
+  const name = String(body.name ?? target?.name ?? "").trim();
+  if (!pkg) throw new DemoError(400, "package_id is required", "bad_request");
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(pkg)) throw new DemoError(400, "package_id is a Chocolatey package ID: letters, digits, dots, dashes, and underscores", "bad_request");
+  if (!name) throw new DemoError(400, "name is required", "bad_request");
+  if (chocoCatalog.some((e) => e !== target && e.package_id.toLowerCase() === pkg.toLowerCase())) throw new DemoError(409, "that package is already in the list", "conflict");
+  return {
+    id: target?.id ?? nextChoco++, package_id: pkg, name, category: body.category !== undefined ? (String(body.category ?? "").trim() || null) : target?.category ?? null,
+    installed_as: Array.isArray(body.installed_as) ? body.installed_as.map(String).filter(Boolean) : target?.installed_as ?? [],
+    hidden: body.hidden !== undefined ? body.hidden === true : target?.hidden ?? false,
+  };
+}
+
 /** Update agents automatically (Agent updates); kept for the visit. Every demo build has its rollout already. */
 let autoRollout = "off";
 let keepBuilds = 3;
@@ -100,6 +136,28 @@ const chocoBusiness: { license: { id: string; name: string; type: string; expire
 };
 
 export function register() {
+  get("/rmm/choco/catalog", (c) => list(chocoCatalog, c, { search: ["package_id", "name", "category"] }));
+  on("POST", "/rmm/choco/catalog", (c) => {
+    const e = chocoEntry((c.body ?? {}) as Record<string, unknown>);
+    chocoCatalog.push(e);
+    return e;
+  });
+  on("POST", "/rmm/choco/catalog/bulk", (c) => {
+    const ids = ((c.body?.ids ?? []) as unknown[]).map(Number);
+    const hidden = c.body?.hidden === true;
+    const changing = chocoCatalog.filter((e) => ids.includes(e.id) && e.hidden !== hidden);
+    for (const e of changing) e.hidden = hidden;
+    return { changed: changing.length };
+  });
+  on("PATCH", "/rmm/choco/catalog/:id", (c) => {
+    const e = find(chocoCatalog, c.params.id!, "Chocolatey package");
+    return Object.assign(e, chocoEntry((c.body ?? {}) as Record<string, unknown>, e));
+  });
+  on("DELETE", "/rmm/choco/catalog/:id", (c) => {
+    const e = find(chocoCatalog, c.params.id!, "Chocolatey package");
+    chocoCatalog.splice(chocoCatalog.indexOf(e), 1);
+    return { ok: true };
+  });
   get("/rmm/choco/business", () => chocoBusiness);
   on("PUT", "/rmm/choco/business", (c) => {
     const body = (c.body ?? {}) as { sources?: { name: string; url: string; priority?: number; username?: string; password?: string }[]; community?: boolean };
@@ -151,6 +209,8 @@ export function register() {
   get("/reports/devices", devicesReport);
   get("/reports/tickets", ticketsReport);
 
+  // The client portal is closed (Administration > Client portal), so /portal says so.
+  get("/portal/status", () => ({ enabled: false, title: `${COMPANY} support`, welcome: "", logo_url: "", user: null }));
   get("/settings/company", () => ({ name: COMPANY, phone: "(720) 555-0100", email: "help@brightline-it.example", website: "https://brightline-it.example", address: "1450 Wynkoop St, Suite 200, Denver, CO 80202" }));
   get("/settings/:key", () => ({}));
 }

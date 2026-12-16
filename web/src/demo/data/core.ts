@@ -1,9 +1,10 @@
 // Core: sign-in, the signed-in technician, users and roles, clients, the dashboards, and search.
 
-import { COMPANY, clients, devices, me, users } from "./base";
+import { COMPANY, SERVER_VERSION, clients, devices, me, users } from "./base";
 import { activities, alerts, jobs, patches, threats } from "./rmm";
 import { certificates, contacts, credentials, documents, domains, software, tickets } from "./psa";
-import { DemoError, daysAgo, find, get, list, minutesAgo, newId, notSaved, on, type Ctx } from "../server";
+import { DemoError, daysAgo, find, get, hoursAgo, list, minutesAgo, newId, notSaved, on, type Ctx } from "../server";
+import { WHATS_NEW } from "../../lib/whatsNew";
 
 let signedIn = true;
 
@@ -61,15 +62,17 @@ function updateRun(id: string, from: string, to: string, started: string, by: st
   };
 }
 
-// Enough updates for the History card to need a second page.
-const updateRuns = [
-  ...[[11, 1], [10, 3], [9, 5], [8, 6], [7, 7], [6, 8], [5, 10], [4, 11], [3, 12]].map(([from, days], i) =>
-    updateRun(`6c1f0e2d-4b3a-4c5d-9e6f-${String(i + 1).padStart(12, "0")}`, `0.1.${from}`, `0.1.${from! + 1}`, daysAgo(days!), users[i % 2]!.name)),
-  updateRun("5b0d3c8e-6a52-4f0e-9d0e-3f1c2a7b9e41", "0.1.2", "0.1.3", daysAgo(14), users[0]!.name),
-  updateRun("0f6e2a91-3c4d-4b7a-8e15-9a2d6c0b7f33", "0.1.1", "0.1.2", new Date(new Date(daysAgo(21)).getTime() + 3600_000).toISOString(), users[0]!.name),
-  updateRun("a3c71e5f-2b08-4d96-b4c3-7e5f1a9d2c60", "0.1.1", "0.1.2", daysAgo(21), users[1]!.name, true),
-  updateRun("d94b6f20-8e17-4a3c-9f5b-2c6e0d1a8b74", "0.1.0", "0.1.1", daysAgo(28), users[0]!.name),
-];
+// Every update from 0.1.0 to the demo's release (SERVER_VERSION), newest first: enough for the History card to need a
+// second page. The first try at 0.1.2 was rolled back, and the next try an hour later went through.
+const releasePatch = Number(SERVER_VERSION.split(".")[2]);
+const updateRuns = Array.from({ length: releasePatch }, (_, i) => i).flatMap((i) => {
+  const from = releasePatch - 1 - i;
+  const days = i < 3 ? [0.12, 0.9, 1.4][i]! : i <= 12 ? i - 1 : 14 + (i - 13) * 7;
+  const id = (n: number) => `6c1f0e2d-4b3a-4c5d-9e6f-${String(n).padStart(12, "0")}`;
+  if (from !== 1) return [updateRun(id(i + 1), `0.1.${from}`, `0.1.${from + 1}`, daysAgo(days), users[i % 2]!.name)];
+  const retried = new Date(new Date(daysAgo(days)).getTime() + 3600_000).toISOString();
+  return [updateRun(id(i + 1), "0.1.1", "0.1.2", retried, users[0]!.name), updateRun(id(900), "0.1.1", "0.1.2", daysAgo(days), users[1]!.name, true)];
+});
 
 function forClients(ids: number[] | null) {
   const inScope = (r: { client_id?: number | null }) => !ids || (r.client_id != null && ids.includes(r.client_id));
@@ -167,9 +170,45 @@ const roles = [
   { id: 3, name: "Read-only", description: "Sees everything, changes nothing.", permissions: [], builtin: "readonly", level: "readonly", users: 0 },
 ];
 
+/** Server updates: this server runs the newest release, whose notes are its What's new entry. */
+let checkedAt = minutesAgo(40);
+function updateStatus() {
+  const notes = WHATS_NEW.find((r) => r.version === SERVER_VERSION)?.items.map((i) => `### ${i.title}\n\n${i.body}`).join("\n\n") ?? "";
+  return {
+    version: SERVER_VERSION, commit: "demo", release_build: true, key_configured: true,
+    config: { enabled: true, channel: "stable", repo: "Slopapalooza/it-kajigger", keep_backups: 3 }, has_token: false, checked_at: checkedAt, check_error: "",
+    latest: {
+      version: SERVER_VERSION, name: `IT-Kajigger ${SERVER_VERSION}`, notes_url: `https://github.com/Slopapalooza/it-kajigger/releases/tag/v${SERVER_VERSION}`,
+      notes, published_at: hoursAgo(4), prerelease: false, agent_builds: 0,
+    },
+    available: false, can_update: false, blocked_reason: "Updates are not available in the demo.",
+    updater: { ok: false, problem: "The demo has no updater." }, run: null, maintenance: null,
+  };
+}
+
+/** Administration > HTTPS: the first order and a renewal, each with the steps the server logged. */
+const HTTPS_NAME = "kajigger.brightline-it.example";
+const httpsOrders = ([[2, "renew", 20, "Automatic renewal"], [1, "order", 80, users[0]!.name]] as const).map(([id, kind, days, by]) => {
+  const at = (sec: number) => new Date(Date.parse(daysAgo(days)) + sec * 1000).toISOString();
+  const validUntil = new Date(Date.parse(daysAgo(days - 90))).toUTCString().replace(/^\w+, (\d+) (\w+) (\d+) (\d+:\d+).*$/, "$2 $1, $3 $4 UTC");
+  const fqdn = `_acme-challenge.${HTTPS_NAME}`;
+  const log = [
+    ...(kind === "order" ? [{ at: at(1), level: "info", text: "Created an ACME account at Let's Encrypt." }] : []),
+    { at: at(1), level: "info", text: `Requesting a certificate for ${HTTPS_NAME} from Let's Encrypt (checked with a DNS record).` },
+    { at: at(3), level: "info", text: `Added the TXT record ${fqdn} in the zone brightline-it.example` },
+    { at: at(21), level: "info", text: "The zone's name servers give out the TXT record." },
+    { at: at(27), level: "success", text: `Let's Encrypt issued the certificate (valid until ${validUntil}).` },
+    { at: at(28), level: "success", text: "The certificate is saved and the server uses it now." },
+  ];
+  return {
+    id, kind, status: "succeeded", names: [HTTPS_NAME], challenge: "dns-01", ca: "Let's Encrypt", error: "", certificate_id: id,
+    started_by: by, created_at: at(0), finished_at: at(28), log,
+  };
+});
+
 export function register() {
   get("/auth/status", () => ({
-    needs_setup: false, user: signedIn ? me : null, company_name: COMPANY, logo_url: "", mode: "msp", version: "demo",
+    needs_setup: false, user: signedIn ? me : null, company_name: COMPANY, logo_url: "", mode: "msp", version: SERVER_VERSION,
     sso: { enabled: false, label: "", password_login: "all" }, maintenance: null,
   }));
   // Any email and password sign in again as the demo administrator.
@@ -189,19 +228,16 @@ export function register() {
   on("POST", "/me/password", () => { throw notSaved(); });
   on("POST", "/me/totp/:step", () => { throw notSaved(); });
   get("/system/https/problem", () => ({ problem: null }));
+  get("/system/https/orders/:id", (c) => find(httpsOrders, c.params.id!, "order"));
   // Administration > HTTPS: switched to https two and a half months ago, renewed since, and everything moved over:
   // the agents and ITKJ Remote's rendezvous server.
   get("/system/https", () => {
-    const name = "kajigger.brightline-it.example";
+    const name = HTTPS_NAME;
     const approved = devices.filter((d) => d.approval === "approved").length;
     const cert = (id: number, issued: number, active: boolean) => ({
       id, source: "acme", names: [name], issuer: "R11", ca: "Let's Encrypt", serial: `04${(id * 0x5b3e9d1).toString(16)}a7c2`,
       not_before: daysAgo(issued), not_after: daysAgo(issued - 90), active, created_at: daysAgo(issued),
       retired_at: active ? null : daysAgo(20), ...(active ? { renew_at: daysAgo(-40) } : {}),
-    });
-    const order = (id: number, kind: "order" | "renew", days: number, certificate_id: number, started_by: string) => ({
-      id, kind, status: "succeeded", names: [name], challenge: "dns-01", ca: "Let's Encrypt", error: "", certificate_id,
-      started_by, created_at: daysAgo(days), finished_at: daysAgo(days),
     });
     return {
       config: {
@@ -214,7 +250,7 @@ export function register() {
       listener: { tls_listen: ":8443", published_http_port: 80, published_https_port: 443 },
       request: { https: true, direct_tls: true, host: name },
       certificate: cert(2, 20, true), certificates: [cert(2, 20, true), cert(1, 80, false)],
-      orders: [order(2, "renew", 20, 2, "Automatic renewal"), order(1, "order", 80, 1, users[0].name)], running_order: null,
+      orders: httpsOrders.map(({ log: _log, ...o }) => o), running_order: null,
       agents: { total: approved, current: approved, other: 0, other_offline: 0, old: 0 },
       remote: { state: "https", at: minutesAgo(3), from: "172.18.0.4", client: "itkj-hbbs/1.1.17", refused: false, recent: true, no_key: false },
       problem: null, integrations: [],
@@ -225,12 +261,11 @@ export function register() {
       ready: "",
     };
   });
-  get("/system/update", () => ({
-    version: "demo", commit: "demo", release_build: true, key_configured: true,
-    config: { enabled: true, channel: "stable", repo: "Slopapalooza/it-kajigger", keep_backups: 3 }, has_token: false, checked_at: daysAgo(0), check_error: "",
-    available: false, can_update: false, blocked_reason: "Updates are not available in the demo.",
-    updater: { ok: false, problem: "The demo has no updater." }, run: null, maintenance: null,
-  }));
+  get("/system/update", updateStatus);
+  on("POST", "/system/update/check", () => {
+    checkedAt = new Date().toISOString();
+    return updateStatus();
+  });
   get("/system/update/runs", (c) => {
     const items = updateRuns.map(({ status: _s, agent_import: _a, ...r }) => r);
     const offset = Number(c.query.get("offset") ?? 0);

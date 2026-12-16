@@ -6,8 +6,12 @@ import { daysAgo, hoursAgo, minutesAgo } from "../server";
 
 export const COMPANY = "Brightline IT";
 
+/** The release the demo shows: what the server runs, the newest release, and What's new up to it. */
+export const SERVER_VERSION = "0.1.16";
 /** The newest agent, matching the latest release. The offline device is one version behind. */
-export const AGENT_VERSION = "0.1.31";
+export const AGENT_VERSION = "0.1.37";
+/** ITKJ Remote (the module on devices and the viewer), as the latest release ships it. */
+export const REMOTE_VERSION = "1.5.3-itkj.11";
 /** The version before `v` (same major and minor, patch minus one). */
 export const previousVersion = (v: string) => v.replace(/(\d+)$/, (n) => String(Math.max(0, Number(n) - 1)));
 export const AGENT_PREVIOUS = previousVersion(AGENT_VERSION);
@@ -26,7 +30,9 @@ export const userName = (id: number | null | undefined) => users.find((u) => u.i
 /** The signed-in demo user, as `/auth/status` returns it. */
 export const me = {
   id: 1, email: users[0]!.email, name: "Alex Morgan", role: "admin" as const, role_name: "Administrator", permissions: [], all_clients: true, client_ids: [],
-  totp_enabled: true, has_password: true, sso_linked: false, preferences: {},
+  totp_enabled: true, has_password: true, sso_linked: false,
+  // Seen up to the release before the demo's, so What's new shows the demo's release once (until the visitor closes it).
+  preferences: { whats_new_seen: previousVersion(SERVER_VERSION) } as Record<string, unknown>,
 };
 
 type ClientSeed = { id: number; name: string; abbreviation: string; type: string; website: string; phone: string; email: string; address: string; city: string; state: string; postal_code: string; tenant: string; rate: string };
@@ -44,19 +50,21 @@ export const clientName = (id: number | null | undefined) => clientSeeds.find((c
 
 type Profile = {
   name: string; role: "workstation" | "server"; os: string; ver: string; build: string; maker: string; model: string; virtual?: boolean;
+  /** What the agent reports from the computer's chassis (agent 0.1.37 and later). */
+  chassis: "laptop" | "desktop" | "other";
   cores: number; ramGB: number; diskGB: number; cpu: string;
   /** What is wrong with it in the demo, if anything. */
   trait?: "lowdisk" | "busy" | "reboot" | "threat" | "avoff" | "offline" | "patchfail";
 };
 const fleet: Profile[] = [
-  { name: "DC01", role: "server", os: "Windows Server 2022 Standard", ver: "21H2", build: "20348.3207", maker: "Microsoft Corporation", model: "Virtual Machine", virtual: true, cores: 4, ramGB: 16, diskGB: 200, cpu: "Intel(R) Xeon(R) Silver 4314 CPU @ 2.40GHz" },
-  { name: "FS01", role: "server", os: "Windows Server 2022 Standard", ver: "21H2", build: "20348.3207", maker: "Microsoft Corporation", model: "Virtual Machine", virtual: true, cores: 4, ramGB: 16, diskGB: 2000, cpu: "Intel(R) Xeon(R) Silver 4314 CPU @ 2.40GHz" },
-  { name: "APP01", role: "server", os: "Windows Server 2025 Standard", ver: "24H2", build: "26100.4061", maker: "Microsoft Corporation", model: "Virtual Machine", virtual: true, cores: 8, ramGB: 32, diskGB: 400, cpu: "Intel(R) Xeon(R) Silver 4314 CPU @ 2.40GHz" },
-  { name: "WS-101", role: "workstation", os: "Windows 11 Pro", ver: "25H2", build: "26200.6584", maker: "Dell Inc.", model: "OptiPlex 7020", cores: 8, ramGB: 16, diskGB: 512, cpu: "Intel(R) Core(TM) i5-14500" },
-  { name: "WS-102", role: "workstation", os: "Windows 11 Pro", ver: "25H2", build: "26200.6584", maker: "Dell Inc.", model: "OptiPlex 7020", cores: 8, ramGB: 16, diskGB: 512, cpu: "Intel(R) Core(TM) i5-14500" },
-  { name: "LT-201", role: "workstation", os: "Windows 11 Pro", ver: "24H2", build: "26100.4061", maker: "LENOVO", model: "ThinkPad T14 Gen 5", cores: 12, ramGB: 32, diskGB: 1000, cpu: "Intel(R) Core(TM) Ultra 7 155U" },
-  { name: "LT-202", role: "workstation", os: "Windows 11 Pro", ver: "25H2", build: "26200.6584", maker: "HP", model: "EliteBook 840 G11", cores: 12, ramGB: 16, diskGB: 512, cpu: "Intel(R) Core(TM) Ultra 5 125U" },
-  { name: "WS-103", role: "workstation", os: "Windows 10 Pro", ver: "22H2", build: "19045.5371", maker: "Dell Inc.", model: "OptiPlex 5090", cores: 6, ramGB: 8, diskGB: 256, cpu: "Intel(R) Core(TM) i5-10500" },
+  { name: "DC01", role: "server", os: "Windows Server 2022 Standard", ver: "21H2", build: "20348.3207", chassis: "other", maker: "Microsoft Corporation", model: "Virtual Machine", virtual: true, cores: 4, ramGB: 16, diskGB: 200, cpu: "Intel(R) Xeon(R) Silver 4314 CPU @ 2.40GHz" },
+  { name: "FS01", role: "server", os: "Windows Server 2022 Standard", ver: "21H2", build: "20348.3207", chassis: "other", maker: "Microsoft Corporation", model: "Virtual Machine", virtual: true, cores: 4, ramGB: 16, diskGB: 2000, cpu: "Intel(R) Xeon(R) Silver 4314 CPU @ 2.40GHz" },
+  { name: "APP01", role: "server", os: "Windows Server 2025 Standard", ver: "24H2", build: "26100.4061", chassis: "other", maker: "Microsoft Corporation", model: "Virtual Machine", virtual: true, cores: 8, ramGB: 32, diskGB: 400, cpu: "Intel(R) Xeon(R) Silver 4314 CPU @ 2.40GHz" },
+  { name: "WS-101", role: "workstation", os: "Windows 11 Pro", ver: "25H2", build: "26200.6584", chassis: "desktop", maker: "Dell Inc.", model: "OptiPlex 7020", cores: 8, ramGB: 16, diskGB: 512, cpu: "Intel(R) Core(TM) i5-14500" },
+  { name: "WS-102", role: "workstation", os: "Windows 11 Pro", ver: "25H2", build: "26200.6584", chassis: "desktop", maker: "Dell Inc.", model: "OptiPlex 7020", cores: 8, ramGB: 16, diskGB: 512, cpu: "Intel(R) Core(TM) i5-14500" },
+  { name: "LT-201", role: "workstation", os: "Windows 11 Pro", ver: "24H2", build: "26100.4061", chassis: "laptop", maker: "LENOVO", model: "ThinkPad T14 Gen 5", cores: 12, ramGB: 32, diskGB: 1000, cpu: "Intel(R) Core(TM) Ultra 7 155U" },
+  { name: "LT-202", role: "workstation", os: "Windows 11 Pro", ver: "25H2", build: "26200.6584", chassis: "laptop", maker: "HP", model: "EliteBook 840 G11", cores: 12, ramGB: 16, diskGB: 512, cpu: "Intel(R) Core(TM) Ultra 5 125U" },
+  { name: "WS-103", role: "workstation", os: "Windows 10 Pro", ver: "22H2", build: "19045.5371", chassis: "desktop", maker: "Dell Inc.", model: "OptiPlex 5090", cores: 6, ramGB: 8, diskGB: 256, cpu: "Intel(R) Core(TM) i5-10500" },
 ];
 const people: Record<string, string[]> = {
   SRA: ["dwarren", "kokafor", "lbennett", "mhayes", "tross"],
@@ -79,6 +87,10 @@ const wanBase: Record<string, string> = { SRA: "192.0.2", HVD: "198.51.100", BWL
 const lanOctet: Record<string, number> = { SRA: 30, HVD: 20, BWL: 10 };
 const GB = 1024 ** 3;
 
+/** The chassis each device's agent reported. The server keeps it for the device type and does not return it. */
+const chassisById = new Map<number, string | null>();
+export const deviceChassis = (id: number) => chassisById.get(id) ?? null;
+
 function makeDevice(clientId: number, code: string, p: Profile, index: number, id: number) {
   const trait = traits[code]?.[index] ?? p.trait;
   const online = trait !== "offline";
@@ -87,7 +99,10 @@ function makeDevice(clientId: number, code: string, p: Profile, index: number, i
   const diskFree = trait === "lowdisk" ? 0.06 : 0.35 + ((id * 7) % 30) / 100;
   const memUsed = trait === "busy" ? 0.91 : 0.38 + ((id * 11) % 30) / 100;
   const lan = `10.${lanOctet[code]}.${p.role === "server" ? 20 : 40}.${10 + index * 3}`;
-  const detected = detectedType(!!p.virtual, p.role, p.model);
+  // An agent before 0.1.37 reports no chassis.
+  const chassis = trait === "offline" ? null : p.chassis;
+  chassisById.set(id, chassis);
+  const detected = detectedType(!!p.virtual, p.role, p.model, chassis);
   return {
     id, client_id: clientId, client_name: clientName(clientId)!, hostname: `${code}-${p.name}`, display_name: null as string | null,
     device_type: detected, device_type_detected: detected, type_override: null as DemoDeviceType | null,
@@ -115,7 +130,7 @@ function makeDevice(clientId: number, code: string, p: Profile, index: number, i
     netbox_object_type: p.virtual ? "virtualization.virtualmachine" : null, netbox_object_id: null, tags: p.role === "server" ? ["server"] : [],
     created_at: daysAgo(120 - id), open_alerts: 0, active_threats: trait === "threat" ? 1 : 0,
     av_realtime: trait === "avoff" ? false : true, av_product: "Microsoft Defender Antivirus",
-    remote: { policy_enabled: true, access: "prompt_if_signed_in", installed: true, version: "1.5.3-itkj.10", id: String(812_000_000 + id * 7919), service: "running", configured: true, error: null, reported_at: minutesAgo(10) },
+    remote: { policy_enabled: true, access: "prompt_if_signed_in", installed: true, version: REMOTE_VERSION, id: String(812_000_000 + id * 7919), service: "running", configured: true, error: null, reported_at: minutesAgo(10) },
     remote_ready: online,
     /** Demo only: what the other fixture modules key their data on. Not part of the server's shape. */
     trait: trait ?? null,
@@ -123,11 +138,13 @@ function makeDevice(clientId: number, code: string, p: Profile, index: number, i
 }
 
 export type DemoDeviceType = "laptop" | "desktop" | "server" | "vm";
-/** What a device looks like, as the server works it out (deviceDetectedTypeSQL in server/internal/rmm/devices.go). The
- * demo has no agent chassis, so laptops are found by their model name, as for agents before 0.1.37. */
-export function detectedType(isVirtual: boolean, role: string, model: string | null): DemoDeviceType {
+/** What a device looks like, as the server works it out (deviceDetectedTypeSQL in server/internal/rmm/devices.go): a
+ * laptop by the chassis its agent reports, else (agents before 0.1.37) by its model's name. */
+export function detectedType(isVirtual: boolean, role: string, model: string | null, chassis: string | null): DemoDeviceType {
   if (isVirtual) return "vm";
   if (role === "server") return "server";
+  if (chassis === "laptop") return "laptop";
+  if (chassis && chassis !== "other") return "desktop";
   return /laptop|notebook|book|thinkpad|latitude|surface (pro|go)|yoga|ideapad|xps 1[3-7]/i.test(model ?? "") ? "laptop" : "desktop";
 }
 

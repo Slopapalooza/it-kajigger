@@ -12,10 +12,13 @@ import { register as registerNetbox } from "./data/netbox";
 import { register as registerJit } from "./data/jit";
 import { register as registerMisc } from "./data/misc";
 import { register as registerSoftware } from "./data/software";
+import { register as registerFields } from "./data/fields";
+import { register as registerAdmin } from "./data/admin";
 
 export function installDemo() {
   // Order matters only where patterns overlap: the first registered route that matches answers.
   registerCore();
+  registerFields();
   registerGhost();
   registerSoftware();
   registerRmm();
@@ -24,6 +27,7 @@ export function installDemo() {
   registerNetbox();
   registerJit();
   registerMisc();
+  registerAdmin();
 
   const real = window.fetch.bind(window);
   window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {

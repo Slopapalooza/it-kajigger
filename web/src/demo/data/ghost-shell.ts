@@ -529,7 +529,7 @@ function resolve(h: Host, name: string): { ip: string; fqdn: string; up: boolean
   if (dev) return { ip: dev.local_ips[0]!, fqdn: `${dev.hostname}.${dev.domain}`, up: dev.online, ms: 0 };
   const known: Record<string, string> = {
     "example.com": "93.184.215.14", "example.net": "93.184.215.14", "example.org": "93.184.215.14", "itkajigger.com": "185.199.108.153",
-    "time.windows.com": "168.61.215.74", "rmm.brightline-it.example": "192.0.2.250",
+    "time.windows.com": "168.61.215.74", "kajigger.brightline-it.example": "192.0.2.250",
   };
   if (known[n]) return { ip: known[n], fqdn: n, up: true, ms: 14 + Math.floor(h.rand() * 12) };
   if (n === h.d.domain) return { ip: h.dc, fqdn: n, up: true, ms: 0 };

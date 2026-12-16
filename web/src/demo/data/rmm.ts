@@ -6,7 +6,8 @@
 // trait in base.ts or the per-device rules below (search for the hostname). Random-looking values come from `hash()`,
 // so they are the same on every visit.
 
-import { AGENT_PREVIOUS, AGENT_VERSION, clients, detectedType, devices, users, type DemoDevice, type DemoDeviceType } from "./base";
+import { AGENT_PREVIOUS, AGENT_VERSION, REMOTE_VERSION, clients, detectedType, deviceChassis, devices, users, type DemoDevice, type DemoDeviceType } from "./base";
+import { saveValues, savedDeviceValues } from "./fields";
 import { DemoError, day, daysAgo, find, get, hoursAgo, iso, list, minutesAgo, newId, notSaved, on, unavailable, type Ctx } from "../server";
 
 // ---------------------------------------------------------------- helpers
@@ -427,13 +428,13 @@ const sw = (name: string, publisher: string, version: string, size_mb: number, s
  * update has no severity or release date and the category "software"; `category` here is the package catalog's, and
  * `released` only dates when the device found the update. */
 const softwareUpdates = [
-  { key: "chrome", id: "googlechrome", title: "Google Chrome", old: "143.0.7499.41", new: "143.0.7499.110", category: "Web browsers", released: 2 },
+  { key: "chrome", id: "googlechrome", title: "Google Chrome", old: "143.0.7499.41", new: "143.0.7499.110", category: "Browsers", released: 2 },
   { key: "acrobat", id: "adobereader", title: "Adobe Acrobat Reader", old: "25.001.20937", new: "25.001.20982", category: "Documents", released: 6 },
-  { key: "firefox", id: "firefox", title: "Mozilla Firefox", old: "145.0.1", new: "146.0", category: "Web browsers", released: 3 },
-  { key: "zoom", id: "zoom", title: "Zoom Workplace", old: "6.6.11", new: "6.7.0", category: "Communication", released: 5 },
+  { key: "firefox", id: "firefox", title: "Mozilla Firefox", old: "145.0.1", new: "146.0", category: "Browsers", released: 3 },
+  { key: "zoom", id: "zoom", title: "Zoom Workplace", old: "6.6.11", new: "6.7.0", category: "Office and collaboration", released: 5 },
   { key: "sevenzip", id: "7zip", title: "7-Zip", old: "25.00", new: "25.01", category: "Utilities", released: 9 },
-  { key: "vlc", id: "vlc", title: "VLC media player", old: "3.0.21", new: "3.0.22", category: "Media", released: 12 },
-  { key: "npp", id: "notepadplusplus", title: "Notepad++", old: "8.8.7", new: "8.8.8", category: "Developer tools", released: 4 },
+  { key: "vlc", id: "vlc", title: "VLC media player", old: "3.0.21", new: "3.0.22", category: "Media and graphics", released: 12 },
+  { key: "npp", id: "notepadplusplus", title: "Notepad++", old: "8.8.7", new: "8.8.8", category: "Utilities", released: 4 },
 ];
 
 const catalog: Record<string, SoftwareDef> = {
@@ -441,7 +442,7 @@ const catalog: Record<string, SoftwareDef> = {
   webview: sw("Microsoft Edge WebView2 Runtime", "Microsoft Corporation", "143.0.3650.66", 598),
   vcredist: sw("Microsoft Visual C++ 2015-2022 Redistributable (x64) - 14.44.35211", "Microsoft Corporation", "14.44.35211.0", 21),
   agent: sw("IT-Kajigger Agent", "IT-Kajigger", AGENT_VERSION, 14),
-  remote: sw("ITKJ Remote", "IT-Kajigger", "1.5.3-itkj.10", 31),
+  remote: sw("ITKJ Remote", "IT-Kajigger", REMOTE_VERSION, 31),
   m365: sw("Microsoft 365 Apps for business - en-us", "Microsoft Corporation", "16.0.19328.20190", 2870),
   teams: sw("Microsoft Teams", "Microsoft Corporation", "25306.804.4102.7193", 410, "appx", "MSTeams"),
   onedrive: sw("Microsoft OneDrive", "Microsoft Corporation", "25.214.1104.0003", 320),
@@ -873,8 +874,12 @@ function session(d: DemoDevice, user: { id: number }, mode: SessionRow["mode"], 
     peer_ip: connected ? `192.0.2.${200 + user.id}` : null, peer_name: connected ? `BRIGHTLINE-${user.id === 1 ? "AM" : user.id === 2 ? "PS" : user.id === 3 ? "ML" : "JE"}01` : null,
   };
 }
+// Its connection dropped a minute before the demo loaded: Reconnecting for the 3 minutes the viewer keeps trying.
+const dropped = session(BWL_WS101, MARCUS, "unattended", "Scanner software update", "ended", minutesAgo(17.6), 16);
+const outlookHelp = session(SRA_WS102, PRIYA, "prompt", "Outlook keeps asking for the password", "ended", hoursAgo(5.4), 22);
 const sessions: SessionRow[] = [
-  session(SRA_WS102, PRIYA, "prompt", "Outlook keeps asking for the password", "ended", hoursAgo(5.4), 22),
+  dropped,
+  outlookHelp,
   session(HVD_WS101, MARCUS, "unattended", "Imaging bridge does not detect the sensor", "ended", hoursAgo(19), 41),
   session(BWL_LT202, JORDAN, "prompt", "Printer mapping for the new dispatch office", "failed", hoursAgo(26), 0, "The signed-in user declined the request."),
   session(SRA_DC01, ALEX, "unattended", "Check replication after the update", "ended", daysAgo(2.2), 12),
@@ -883,7 +888,7 @@ const sessions: SessionRow[] = [
   session(SRA_LT201, PRIYA, "prompt", "VPN does not connect from home", "ended", daysAgo(6.2), 27),
 ];
 const chats: Record<string, { sender: "technician" | "user"; sender_name: string; body: string; offset: number }[]> = {
-  [sessions[0]!.id]: [
+  [outlookHelp.id]: [
     { sender: "technician", sender_name: PRIYA.name, body: "Hi, this is Priya from Brightline IT. I'm connected now and will look at Outlook.", offset: 40 },
     { sender: "user", sender_name: SRA_WS102.last_user!, body: "Thanks! It pops up every few minutes.", offset: 75 },
     { sender: "technician", sender_name: PRIYA.name, body: "All set. I reset the cached profile, so Outlook may take a minute to open the first time.", offset: 1260 },
@@ -893,7 +898,8 @@ const sessionRow = (s: SessionRow) => {
   const d = devById(s.device_id)!;
   return {
     ...s, device_name: d.hostname, client_id: d.client_id, client_name: d.client_name, user_name: userById(s.user_id)?.name ?? null,
-    chat_count: chats[s.id]?.length ?? 0, no_answer: false, reconnecting: false,
+    chat_count: chats[s.id]?.length ?? 0, no_answer: false,
+    reconnecting: s === dropped && !!s.ended_at && Date.now() - Date.parse(s.ended_at) < 3 * 60_000,
   };
 };
 
@@ -1218,11 +1224,19 @@ function desktopPreview(d: DemoDevice) {
   };
 }
 
+/** A device's custom field values (definitions in fields.ts), with what the visitor saved over them. */
 function customFields(d: DemoDevice) {
-  const field = (id: number, key: string, label: string, type: string, value: string | boolean | null, by: string | null, description = "") => ({
-    id, key, label, type, options: [], description, required: false, technicians: "edit", scripts: "read", value, has_value: value !== null && value !== "",
-    source: by ? "technician" : value !== null ? "script" : null, updated_at: value !== null ? daysAgo(30 + (d.id % 40)) : null, updated_by_name: by,
-  });
+  const own = savedDeviceValues(d.id);
+  const field = (id: number, key: string, label: string, type: string, start: string | boolean | null, startBy: string | null, description = "") => {
+    const s = own[key];
+    const value = s ? s.value : start;
+    const by = s ? s.by : startBy;
+    const has = value !== null && value !== "";
+    return {
+      id, key, label, type, options: [], description, required: false, technicians: "edit", scripts: key === "warranty_expires" ? "read_write" : "read", value, has_value: has,
+      source: !has ? null : by ? "technician" : "script", updated_at: !has ? null : s ? s.at : daysAgo(30 + (d.id % 40)), updated_by_name: has ? by : null,
+    };
+  };
   const location = isServer(d) ? "Server closet, rack 1" : clientCode(d) === "HVD" && d.folder_id === 8 ? `Operatory ${(d.id % 4) + 1}` : isLaptop(d) ? "Mobile" : "Main office";
   return [
     field(1, "asset_tag", "Asset tag", "text", `BL-${clientCode(d)}-${String(1040 + d.id * 7).padStart(5, "0")}`, PRIYA.name),
@@ -1386,17 +1400,183 @@ function remember(kind: string, severity: string, message: string, d: DemoDevice
   });
 }
 
+// ---------------------------------------------------------------- folder changes, kept for the visit
+
+const MAX_FOLDER_DEPTH = 8; // folders below a client root
+const AUTO_CLASSES = ["windows_workstation", "windows_server", "linux", "macos"];
+/** Folders between a folder and its client root, the folder included (a client root is 0). */
+const folderDepth = (id: number) => folderChain(id).filter((f) => f.kind === "folder").length;
+function folderName(v: unknown): string {
+  const name = String(v ?? "").trim();
+  if (!name) throw new DemoError(400, "name is required", "bad_request");
+  if (name.length > 100) throw new DemoError(400, "a folder name can be at most 100 characters", "bad_request");
+  return name;
+}
+const nameTaken = (parentId: number, name: string, except?: number) =>
+  folderRows.some((f) => f.parent_id === parentId && f.id !== except && f.name.toLowerCase() === name.toLowerCase());
+function autoClasses(v: unknown): string[] {
+  const list = Array.isArray(v) ? v.map(String) : [];
+  if (list.some((c) => !AUTO_CLASSES.includes(c))) throw new DemoError(400, "auto_classes can hold windows_workstation, windows_server, linux, and macos", "bad_request");
+  return [...new Set(list)];
+}
+function levelPolicies(v: unknown): number[] {
+  const ids = Array.isArray(v) ? v.map(Number) : [];
+  if (ids.length > 20) throw new DemoError(400, "a folder can have at most 20 policies", "bad_request");
+  if (new Set(ids).size !== ids.length) throw new DemoError(400, "a policy can be listed only once per folder", "bad_request");
+  if (ids.some((id) => !policyDefs.some((p) => p.id === id))) throw new DemoError(400, "one of the policies does not exist", "bad_request");
+  return ids;
+}
+const nextPosition = (parentId: number) => Math.max(-1, ...folderRows.filter((f) => f.parent_id === parentId).map((f) => f.position)) + 1;
+
+/** POST /rmm/device-folders {parent_id, name, auto_classes?, policy_ids?}: a folder under a client root or another folder. */
+function createFolder(c: Ctx) {
+  const b = (c.body ?? {}) as Record<string, unknown>;
+  if (b.parent_id == null) throw new DemoError(400, "parent_id is required (the client root or another folder)", "bad_request");
+  const name = folderName(b.name);
+  const parent = folderById(Number(b.parent_id));
+  if (!parent) throw new DemoError(404, "folder not found", "not_found");
+  if (parent.kind === "global") throw new DemoError(400, "folders belong to a client: create it under a client", "bad_request");
+  if (folderDepth(parent.id) + 1 > MAX_FOLDER_DEPTH) throw new DemoError(400, `folders can be at most ${MAX_FOLDER_DEPTH} levels deep`, "bad_request");
+  if (nameTaken(parent.id, name)) throw new DemoError(409, "a folder with that name already exists here", "conflict");
+  const row: FolderRow = {
+    id: newId(), client_id: parent.client_id, client_name: parent.client_name, parent_id: parent.id, kind: "folder", name, position: nextPosition(parent.id),
+    replace_inherited: b.replace_inherited === true, auto_classes: autoClasses(b.auto_classes), policyIds: b.policy_ids === undefined ? [] : levelPolicies(b.policy_ids),
+  };
+  folderRows.push(row);
+  return { id: row.id };
+}
+
+/** PATCH /rmm/device-folders/{id} {name?, parent_id?, position?, replace_inherited?, auto_classes?, policy_ids?}, with the server's rules. */
+function updateFolder(c: Ctx) {
+  const f = folderById(Number(c.params.id));
+  if (!f) throw new DemoError(404, "folder not found", "not_found");
+  const b = (c.body ?? {}) as Record<string, unknown>;
+  const has = (k: string) => b[k] !== undefined;
+  if (f.kind === "global" && ["name", "parent_id", "position", "replace_inherited", "auto_classes"].some(has)) {
+    throw new DemoError(400, "the global level has only a policy list", "bad_request");
+  }
+  if (f.kind === "client" && ["name", "parent_id", "position", "auto_classes"].some(has)) {
+    throw new DemoError(400, "a client's root folder has only a policy list and the replace-inherited setting", "bad_request");
+  }
+  // Check everything first, so a refused change leaves the folder as it was.
+  const name = has("name") ? folderName(b.name) : f.name;
+  if (has("name") && nameTaken(f.parent_id!, name, f.id)) throw new DemoError(409, "a folder with that name already exists here", "conflict");
+  let into: FolderRow | undefined;
+  if (has("parent_id") && Number(b.parent_id) !== f.parent_id) {
+    into = folderById(Number(b.parent_id));
+    if (!into) throw new DemoError(404, "folder not found", "not_found");
+    if (into.client_id == null || into.client_id !== f.client_id) throw new DemoError(400, "a folder can move only within its client", "bad_request");
+    if (subtree(f.id).has(into.id)) throw new DemoError(400, "a folder cannot move into itself or one of its subfolders", "bad_request");
+    const below = Math.max(...[...subtree(f.id)].map((id) => folderDepth(id) - folderDepth(f.id)));
+    if (folderDepth(into.id) + 1 + below > MAX_FOLDER_DEPTH) throw new DemoError(400, `folders can be at most ${MAX_FOLDER_DEPTH} levels deep`, "bad_request");
+    if (nameTaken(into.id, name, f.id)) throw new DemoError(409, "a folder with that name already exists there", "conflict");
+  }
+  const classes = has("auto_classes") ? autoClasses(b.auto_classes) : f.auto_classes;
+  const policyIds = has("policy_ids") ? levelPolicies(b.policy_ids) : f.policyIds;
+
+  f.name = name;
+  if (into) {
+    f.position = nextPosition(into.id);
+    f.parent_id = into.id;
+  }
+  if (has("position")) {
+    // Move to that place among its siblings; the others keep their order.
+    const at = Math.max(0, Number(b.position) || 0);
+    const siblings = folderRows.filter((x) => x.parent_id === f.parent_id && x.id !== f.id)
+      .sort((x, y) => x.position - y.position || x.name.toLowerCase().localeCompare(y.name.toLowerCase()) || x.id - y.id);
+    siblings.forEach((x, i) => (x.position = i >= at ? i + 1 : i));
+    f.position = Math.min(at, siblings.length);
+  }
+  if (has("replace_inherited")) f.replace_inherited = b.replace_inherited === true;
+  f.auto_classes = classes;
+  f.policyIds = policyIds;
+  return { id: f.id };
+}
+
+/** DELETE /rmm/device-folders/{id}: its devices move up to the parent folder; a folder with subfolders is refused. */
+function deleteFolder(c: Ctx) {
+  const f = folderById(Number(c.params.id));
+  if (!f) throw new DemoError(404, "folder not found", "not_found");
+  if (f.kind !== "folder") throw new DemoError(400, "the global level and client roots cannot be deleted", "bad_request");
+  if (folderRows.some((x) => x.parent_id === f.id)) throw new DemoError(409, "this folder has subfolders; move or delete them first", "conflict");
+  const moving = devices.filter((d) => d.folder_id === f.id);
+  for (const d of moving) d.folder_id = f.parent_id;
+  folderRows.splice(folderRows.indexOf(f), 1);
+  return { ok: true, devices_moved: moving.length };
+}
+
+/** The bulk "move_folder" action: each device into a folder of its own client. */
+function moveDevices(ids: number[], folderId: number) {
+  const folder = folderById(folderId);
+  let done = 0;
+  const failed: { device_id: number; error: string }[] = [];
+  for (const id of ids) {
+    const d = devices.find((x) => x.id === id);
+    if (!d) failed.push({ device_id: id, error: "device not found" });
+    else if (!folder || folder.client_id !== d.client_id) failed.push({ device_id: id, error: "that folder belongs to another client" });
+    else {
+      d.folder_id = folder.id;
+      done++;
+    }
+  }
+  return { done, failed, warnings: [] };
+}
+
+/** Settings > Device folders: the structure a new client starts with, kept for the visit. */
+type TemplateNode = { id?: number; name: string; replace_inherited: boolean; auto_classes: string[]; policy_ids: number[]; children: TemplateNode[] };
+let folderTemplate: TemplateNode[] = [
+  { name: "Servers", replace_inherited: false, auto_classes: ["windows_server"], policy_ids: [], children: [] },
+  { name: "Workstations", replace_inherited: false, auto_classes: ["windows_workstation"], policy_ids: [], children: [] },
+  { name: "Laptops", replace_inherited: false, auto_classes: [], policy_ids: [], children: [] },
+];
+function templateJson(list: TemplateNode[], next = { id: 1 }): unknown[] {
+  return list.map((n) => {
+    const id = next.id++;
+    return {
+      id, name: n.name, replace_inherited: n.replace_inherited, auto_classes: n.auto_classes, policy_ids: n.policy_ids,
+      policies: n.policy_ids.map((pid) => {
+        const p = policyDef(pid);
+        return { id: p.id, name: p.name, device_class: p.device_class, enabled: p.enabled };
+      }),
+      children: templateJson(n.children, next),
+    };
+  });
+}
+function putFolderTemplate(c: Ctx) {
+  const read = (v: unknown, depth: number): TemplateNode[] => {
+    const list = Array.isArray(v) ? v : [];
+    if (depth > MAX_FOLDER_DEPTH && list.length) throw new DemoError(400, `folders can be at most ${MAX_FOLDER_DEPTH} levels deep`, "bad_request");
+    const seen = new Set<string>();
+    return list.map((raw: Record<string, unknown>) => {
+      const name = folderName(raw?.name);
+      if (seen.has(name.toLowerCase())) throw new DemoError(400, `two folders named "${name}" sit side by side`, "bad_request");
+      seen.add(name.toLowerCase());
+      return {
+        name, replace_inherited: raw.replace_inherited === true, auto_classes: autoClasses(raw.auto_classes), policy_ids: levelPolicies(raw.policy_ids),
+        children: read(raw.children, depth + 1),
+      };
+    });
+  };
+  folderTemplate = read((c.body as { folders?: unknown } | null)?.folders, 1);
+  return { folders: templateJson(folderTemplate) };
+}
+
 // ---------------------------------------------------------------- routes
 
 export function register() {
   // Devices
   get("/rmm/devices", deviceList);
   get("/rmm/devices/:id", (c) => detail(find(devices, c.params.id!, "device")));
-  // The device Settings tab's General card, kept until the page reloads. Anything else (folder, client, overrides) is not saved.
+  // The device Settings tab's General card and folder, kept until the page reloads. Anything else (client, overrides) is not saved.
   on("PATCH", "/rmm/devices/:id", (c) => {
     const d = find(devices, c.params.id!, "device");
     const b = (c.body ?? {}) as Record<string, unknown>;
-    if (Object.keys(b).some((k) => !["display_name", "description", "role", "tags", "notes", "type_override"].includes(k))) throw notSaved();
+    if (Object.keys(b).some((k) => !["display_name", "description", "role", "tags", "notes", "type_override", "folder_id"].includes(k))) throw notSaved();
+    if ("folder_id" in b) {
+      const f = folderById(Number(b.folder_id));
+      if (!f || f.client_id !== d.client_id) throw new DemoError(400, "that folder does not belong to the device's client", "bad_request");
+      d.folder_id = f.id;
+    }
     const text = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : null);
     if ("role" in b) {
       if (b.role !== "workstation" && b.role !== "server") throw new DemoError(400, "role must be workstation or server", "bad_request");
@@ -1417,7 +1597,7 @@ export function register() {
       if (n) deviceNotes[d.id] = n;
       else delete deviceNotes[d.id];
     }
-    d.device_type_detected = detectedType(d.is_virtual, d.role, d.model);
+    d.device_type_detected = detectedType(d.is_virtual, d.role, d.model, deviceChassis(d.id));
     d.device_type = d.type_override ?? d.device_type_detected;
     return detail(d);
   });
@@ -1477,6 +1657,12 @@ export function register() {
     const items = customFields(find(devices, c.params.id!, "device"));
     return { items, total: items.length };
   });
+  on("PUT", "/rmm/devices/:id/custom-fields", (c) => {
+    const d = find(devices, c.params.id!, "device");
+    saveValues("device", d.id, c, ALEX.name);
+    const items = customFields(d);
+    return { items, total: items.length };
+  });
   on("POST", "/rmm/devices/:id/custom-fields/:key/reveal", () => { throw unavailable("Showing secret fields"); });
   // Ghost Shell (eligibility, workspaces, panels, and the terminal) lives in ghost.ts.
   on("POST", "/rmm/devices/:id/actions", (c) => { throw actionUnavailable(String(c.body?.action ?? "")); });
@@ -1489,7 +1675,12 @@ export function register() {
   on("POST", "/rmm/devices/:id/netbox-sync", () => { throw unavailable("NetBox sync"); });
   on("POST", "/rmm/devices/bulk", (c) => {
     const action = String(c.body?.action ?? "");
-    if (["approve", "reject", "maintenance", "end_maintenance", "move_folder"].includes(action)) throw notSaved();
+    if (action === "move_folder") {
+      const folderId = Number(c.body?.params?.folder_id);
+      if (!(folderId > 0)) throw new DemoError(400, "params.folder_id is required", "bad_request");
+      return moveDevices(((c.body?.device_ids ?? []) as unknown[]).map(Number), folderId);
+    }
+    if (["approve", "reject", "maintenance", "end_maintenance"].includes(action)) throw notSaved();
     throw actionUnavailable(action);
   });
 
@@ -1498,17 +1689,26 @@ export function register() {
     const items = folderList(qNum(c, "client_id"));
     return { items, total: items.length };
   });
+  on("POST", "/rmm/device-folders", createFolder);
+  on("PATCH", "/rmm/device-folders/:id", updateFolder);
+  on("DELETE", "/rmm/device-folders/:id", deleteFolder);
+  get("/rmm/folder-template", () => ({ folders: templateJson(folderTemplate) }));
+  on("PUT", "/rmm/folder-template", putFolderTemplate);
+  on("POST", "/rmm/folder-template/apply", () => { throw notSaved(); });
   // Add device: a made-up deployment ID per folder, and the commands built from it as the server does.
   get("/rmm/device-folders/:id/install", (c) => {
     const f = folderRows.find((x) => x.id === Number(c.params.id));
     if (!f || f.kind === "global") throw new DemoError(404, "folder not found", "not_found");
     const client = clients.find((x) => x.id === f.client_id)!;
     const deployId = demoDeployId(f.id);
-    const server = "https://rmm.example.com";
+    // The address the HTTPS page shows (core.ts).
+    const server = "https://kajigger.brightline-it.example";
+    const install = `& ([scriptblock]::Create((irm '${server}/agent/v1/install.ps1'))) -Deploy '${deployId}'`;
     return {
       folder_id: f.id, kind: f.kind, name: f.kind === "client" ? client.name : f.name, deploy_id: deployId,
       client_id: client.id, client_name: client.name, device_approval: client.device_approval,
-      install_command: `& ([scriptblock]::Create((irm '${server}/agent/v1/install.ps1'))) -Deploy '${deployId}'`,
+      // The install command leaves a computer that has the agent alone; the reinstall command replaces it there.
+      install_command: install, reinstall_command: `${install} -Force`,
       manual_command: `.\\itkj-agent.exe install --server ${server} --deploy ${deployId}`,
       download_url: "https://github.com/Slopapalooza/it-kajigger/releases/latest", agent_published: true, plain_http: false,
     };
@@ -1734,7 +1934,9 @@ export function register() {
   // Remote sessions
   get("/rmm/remote/settings", () => ({
     enabled: true, rendezvous_address: "remote.brightline-it.example", relay_address: "remote.brightline-it.example", server_key: null, session_ttl_seconds: 600,
-    device_token_check: true, effective_rendezvous: "remote.brightline-it.example:21116", effective_relay: "remote.brightline-it.example:21117", effective_key: null,
+    device_token_check: true, effective_rendezvous: "remote.brightline-it.example:21116", effective_relay: "remote.brightline-it.example:21117",
+    // A made-up public key, read from the rendezvous server's key file.
+    effective_key: btoa(String.fromCharCode(...Array.from({ length: 32 }, (_, i) => hash(i, "remote-key") % 256))),
     key_source: "file", api_url: "https://kajigger.brightline-it.example", token_public_key: null, ready: true, not_ready_reason: null, devices_pending: 0,
     devices_pending_offline: 0, config_changed_at: daysAgo(40), packages: null,
   }));
@@ -1756,7 +1958,10 @@ export function register() {
   on("POST", "/rmm/remote/sessions/:id/end", () => { throw unavailable("Remote control"); });
   on("POST", "/rmm/remote/sessions/:id/launch", () => { throw unavailable("Remote control"); });
   on("POST", "/rmm/remote/sessions/:id/transfer", () => { throw unavailable("File transfer"); });
-  get("/rmm/remote/viewer", () => ({ published: false, version: null, size: null, download_url: null, scheme: null }));
+  // The viewer that comes with the server. Its download is a file a real server serves, so it does not load here.
+  get("/rmm/remote/viewer", () => ({
+    published: true, version: REMOTE_VERSION, size: 19_800_000, download_url: "/agent/v1/download/viewer?os=windows&arch=x86_64", scheme: "itkj-remote-viewer",
+  }));
 
   // BitLocker keys
   get("/rmm/recovery-keys", (c) => {
@@ -1790,9 +1995,29 @@ export function register() {
     uploads_allowed: false,
     builds: [
       ...["tray", "agent", "jit_broker", "jit_ui", "jit_credprov", "jit_elevprov"].map((component) => ({ component, version: AGENT_VERSION })),
-      ...["remote", "viewer"].map((component) => ({ component, version: "1.5.3-itkj.10" })),
+      ...["remote", "viewer"].map((component) => ({ component, version: REMOTE_VERSION })),
     ].map((b) => ({ ...b, os: "windows", arch: "x86_64" })),
   }));
+
+  // Every published build file and its signature (Agent updates and Code signing): this release's builds and the ones
+  // before it, signed by this server when they were imported. The agent rows' ids are the overview's release ids.
+  get("/rmm/agent-releases", () => {
+    const signer = { signed: true, source: "server", subject: "CN=Brightline IT Code Signing,O=Brightline IT,C=US", sha256: hex("brightline-codesign", 64), timestamped: true };
+    const build = (id: number, version: string, component: string, size: number, at: string, programs?: string[]) => ({
+      id, version, os: "windows", arch: "x86_64", component, sha256: hex(`${component}${version}`, 64), size, active: true, created_at: at,
+      signature: { ...signer, signed_at: at, ...(programs ? { programs, programs_kept: [] } : {}) },
+    });
+    const sizes: Record<string, number> = { agent: 9_830_000, tray: 2_410_000, jit_broker: 3_120_000, jit_ui: 4_870_000, jit_credprov: 612_000, jit_elevprov: 488_000 };
+    const rows = [AGENT_VERSION, AGENT_PREVIOUS].flatMap((version, i) => Object.entries(sizes).map(([component, size], j) =>
+      build(component === "agent" ? 30 - i : 200 - i * 10 - j, version, component, size - i * 41_000, daysAgo(12 + i * 21))));
+    rows.push(
+      build(120, REMOTE_VERSION, "remote", 21_400_000, daysAgo(40), ["itkj-remote.exe", "itkj-remote-service.exe"]),
+      build(121, REMOTE_VERSION, "viewer", 19_800_000, daysAgo(40), ["itkj-remote-viewer.exe"]),
+    );
+    rows.sort((a, b) => b.created_at.localeCompare(a.created_at) || b.id - a.id);
+    return { items: rows, total: rows.length };
+  });
+  on("POST", "/rmm/agent-releases/:id/sign", () => { throw unavailable("Signing builds"); });
 
   // Agent updates (the device card and the Update now dialog)
   get("/rmm/agent-updates/overview", () => ({

@@ -7,9 +7,12 @@ a fictional MSP, Brightline IT, and its clients Summit Ridge Accounting, Harborv
 ## What visitors can and cannot do
 
 - They are signed in as the administrator Alex Morgan. Signing out and back in with any email and password works.
+- The demo runs the latest release. Its What's new opens once per browser; the account menu shows it again.
 - Pages read from fixtures. Some changes stay until the page is reloaded (ticket replies, status changes and time,
-  acknowledging and resolving alerts, approving patches, approving Admin access requests, invoices made from unbilled
-  work); other changes answer "Changes are not saved in the demo."
+  acknowledging and resolving alerts, approving patches and Auto approve rules, approving Admin access requests,
+  invoices made from unbilled work, device folders and moving devices between them, custom field values, a device's
+  name, type, and folder, which volumes are monitored, the Chocolatey package list); other changes answer "Changes are
+  not saved in the demo."
 - Importing credentials never reads the chosen file: any file previews as the same sample export, and the records the
   visitor imports appear in the list (without secrets) until the page is reloaded.
 - Ghost Shell works on a pretend computer behind each online device: services, processes, printers, and event logs
@@ -56,17 +59,25 @@ The fake API lives in `web/src/demo/`:
 |---|---|
 | `server.ts` | The route table (`on`, `get`), list paging and filtering like the server's, error answers, and time helpers |
 | `install.ts` | Replaces `fetch` and registers every fixture module |
-| `data/base.ts` | The cast: technicians, clients, and the 22 devices, each with a `trait` (threat, low disk, ...) the other modules follow |
-| `data/core.ts` | Sign-in, users, clients, the dashboards (counted from the other modules' tables), search, the HTTPS page, and the Server updates history |
-| `data/rmm.ts` | Devices and their tabs, alerts, patching, antivirus, jobs, and the activity feed |
+| `data/base.ts` | The release the demo shows (`SERVER_VERSION`, `AGENT_VERSION`, `REMOTE_VERSION`), and the cast: technicians, clients, and the 22 devices, each with a `trait` (threat, low disk, ...) the other modules follow |
+| `data/core.ts` | Sign-in, users, clients, the dashboards (counted from the other modules' tables), search, the HTTPS page, and Server updates with its history |
+| `data/rmm.ts` | Devices and their tabs, device folders and policies, alerts, patching, antivirus, BitLocker, backups, remote sessions, agent builds and updates, jobs, and the activity feed |
+| `data/software.ts` | Software inventory: one row per app, duplicate installs, Replace with Chocolatey, and failed installs |
+| `data/fields.ts` | Custom field definitions, and the values on clients, tickets, and contacts (device values are in `rmm.ts`) |
 | `data/ghost.ts` | Ghost Shell: who may open a workspace, the workspaces, panel calls, and the record of changes |
 | `data/ghost-host.ts` | The pretend computer behind each device: services, processes, printers and queues, event logs |
 | `data/ghost-shell.ts` | The simulated terminal: line editing, the commands it knows, and their output, and the pretend disk it shares with the Files panel |
-| `data/ghost-files.ts` | Ghost Shell Files panel: browsing that disk, properties and hashes, and downloads, uploads, renames, and deletes |
+| `data/ghost-registry.ts` | Ghost Shell Registry panel: the pretend registry, search, and changes to keys and values |
+| `data/ghost-files.ts` | Ghost Shell Files panel: browsing that disk, properties and hashes, downloads and uploads, and copy, move, rename, edit, and delete |
 | `data/psa.ts`, `data/billing.ts` | Tickets and replies, contacts, documentation, time, invoices, quotes, and agreements |
 | `data/netbox.ts` | NetBox objects per client, the same sites, racks, and networks `server/cmd/devseed` creates |
 | `data/jit.ts` | Admin access requests, sessions, rules, catalog, blocklist, audit, and settings |
-| `data/misc.ts` | Scripts, scheduled tasks, policies, reports, and company settings |
+| `data/admin.ts` | Administration: API keys, the audit log, code signing, email templates and their previews, notification channels, single sign-on, ticket email, data retention, and the company logo. The audit log and the ticket email logs are built from the other modules' tickets, devices, and alerts |
+| `data/misc.ts` | Scripts, scheduled tasks, reports, the Chocolatey package list and Chocolatey for Business, agent update settings, and company settings |
+
+With each release, set `SERVER_VERSION` (and `AGENT_VERSION` or `REMOTE_VERSION` when the release ships a new agent or
+ITKJ Remote) in `data/base.ts`. The Server updates page, its history, What's new, the agent builds, and the devices'
+versions follow from them.
 
 Fixtures use the server's response shapes: `snake_case` keys, lists as `{ "items": [...], "total": n }`. When a
 page changes what it reads, check the handler under `server/internal/...` or `docs/api/` and change the fixture to
