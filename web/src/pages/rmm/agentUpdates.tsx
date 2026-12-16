@@ -22,6 +22,8 @@ export type Rollout = {
 export type AgentRelease = {
   id: number; version: string; os: string; arch: string; sha256: string; size: number; active: boolean; created_at: string; has_tray: boolean;
   devices_on: number; offered: number; started: number; succeeded: number; failed: number; rolled_back: number; rollout: Rollout | null;
+  /** A newer version of this platform whose rollout reaches every device: this build's own rollout offers nothing any more. */
+  superseded_by: string | null;
 };
 
 export type AttemptStatus = "offered" | "started" | "succeeded" | "failed" | "rolled_back";
@@ -47,6 +49,34 @@ export type DeviceAgentUpdate = {
   policy?: { auto: boolean; pin_version: string | null; window: UpdateWindow | null } | null;
   last_attempt?: Pick<Attempt, "version" | "from_version" | "source" | "status" | "reason" | "offers" | "failures" | "offered_at" | "started_at" | "finished_at" | "next_offer_at"> | null;
 };
+
+/** A device on one agent version (GET /rmm/agent-updates/devices), with what the server intends for it. */
+export type DeviceOnVersion = {
+  id: number; name: string; client_id: number; client_name: string | null; online: boolean; last_seen_at: string | null; agent_version: string;
+  agent_update: DeviceAgentUpdate | null;
+};
+
+/** Why a device is on the version it runs, or what happens next, in a few words and a sentence. */
+export function deviceUpdateStatus(au: DeviceAgentUpdate | null): { label: string; tone: Tone; detail: string } {
+  if (!au) return { label: "Unknown", tone: "gray", detail: "" };
+  const { current_version: current, newest_version: newest, target_version: target } = au;
+  const reason = reasonSentence(au.reason);
+  switch (au.state) {
+    case "pending":
+      return { label: `Update to ${target} pending`, tone: "blue", detail: reason || "Offered at the device's next check, within about five minutes." };
+    case "waiting":
+      return { label: `Waiting for ${target}`, tone: "yellow", detail: reason || "The update starts later." };
+    case "off":
+      return { label: "Automatic updates off", tone: "gray", detail: "Its policy or its own settings turn them off. Only Update now changes its version." };
+    case "blocked":
+      return { label: "Blocked", tone: "red", detail: reason || "The update needs a person to look at it." };
+  }
+  if (au.source === "pin") return { label: "Pinned", tone: "gray", detail: `Its policy keeps it on ${current}.` };
+  if (current && newest && cmpVersion(current, newest) < 0) {
+    return { label: "Not offered a newer build", tone: "gray", detail: reason || `No rollout of ${newest} includes it yet. A rollout, a pinned version, or Update now moves it.` };
+  }
+  return { label: "Newest build", tone: "green", detail: "" };
+}
 
 export type UpdateNowResult = { requested: string | null; target_version?: string; offered: boolean; reason?: string };
 

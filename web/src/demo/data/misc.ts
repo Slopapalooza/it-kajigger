@@ -92,6 +92,7 @@ function ticketsReport(ctx: Ctx) {
 
 /** Update agents automatically (Agent updates); kept for the visit. Every demo build has its rollout already. */
 let autoRollout = "off";
+let keepBuilds = 3;
 
 /** Chocolatey for Business (Chocolatey packages); kept for the visit. A license file is read for what it says. */
 const chocoBusiness: { license: { id: string; name: string; type: string; expires: string | null } | null; sources: { name: string; url: string; priority: number; username: string; has_password: boolean }[]; community: boolean } = {
@@ -121,12 +122,18 @@ export function register() {
     chocoBusiness.license = null;
     return { ok: true };
   });
-  get("/rmm/agent-updates/settings", () => ({ auto_rollout: autoRollout }));
+  get("/rmm/agent-updates/settings", () => ({ auto_rollout: autoRollout, keep_builds: keepBuilds }));
   on("PUT", "/rmm/agent-updates/settings", (c) => {
-    const v = (c.body as { auto_rollout?: string } | null)?.auto_rollout ?? "";
-    if (!["off", "pilot", "all"].includes(v)) throw new DemoError(400, "auto_rollout must be off, pilot, or all", "bad_request");
-    autoRollout = v;
-    return { auto_rollout: v, started: [] };
+    const body = (c.body ?? {}) as { auto_rollout?: string; keep_builds?: number };
+    if (body.auto_rollout === undefined && body.keep_builds === undefined) throw new DemoError(400, "nothing to change: send auto_rollout or keep_builds", "bad_request");
+    if (body.auto_rollout !== undefined && !["off", "pilot", "all"].includes(body.auto_rollout)) throw new DemoError(400, "auto_rollout must be off, pilot, or all", "bad_request");
+    if (body.keep_builds !== undefined && !(Number.isInteger(body.keep_builds) && body.keep_builds >= 0 && body.keep_builds <= 100)) {
+      throw new DemoError(400, "keep_builds must be 0 (keep every build) or 1 to 100", "bad_request");
+    }
+    if (body.auto_rollout !== undefined) autoRollout = body.auto_rollout;
+    if (body.keep_builds !== undefined) keepBuilds = body.keep_builds;
+    // The demo has two builds, so a lower number deletes nothing.
+    return { auto_rollout: autoRollout, keep_builds: keepBuilds, started: [], deleted: [] };
   });
   get("/rmm/scripts", (c) => {
     const lang = c.query.get("language");

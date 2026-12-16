@@ -112,7 +112,6 @@ export function DataTable<T extends Record<string, any>>({
   columns, list, rowKey = (r) => r.id, rowHref, onRowClick, toolbar, actions, searchPlaceholder, hideSearch, empty, selected, onSelect, bulk, dense, onRowDragStart,
 }: TableProps<T>) {
   const navigate = useNavigate();
-  const pages = Math.max(1, Math.ceil(list.total / list.pageSize));
   const sortField = list.sort.replace(/^-/, "");
   const sortDesc = list.sort.startsWith("-");
   const allKeys = useMemo(() => list.rows.map(rowKey), [list.rows]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -219,18 +218,25 @@ export function DataTable<T extends Record<string, any>>({
           {!list.loading && list.rows.length === 0 && (empty ?? <EmptyState title={list.q ? "No matches" : "Nothing here yet"}>{list.q ? "Try a different search." : undefined}</EmptyState>)}
         </div>
       )}
-      {list.total > list.pageSize && (
-        <div className="flex items-center justify-between border-t border-ink-100 px-3 py-2 text-[13px] text-ink-500">
-          <span>
-            {(list.page * list.pageSize + 1).toLocaleString()}–{Math.min(list.total, (list.page + 1) * list.pageSize).toLocaleString()} of {list.total.toLocaleString()}
-          </span>
-          <div className="flex items-center gap-1">
-            <Button size="sm" variant="ghost" icon={ChevronLeft} disabled={list.page === 0} onClick={() => list.setPage(list.page - 1)} aria-label="Previous page" />
-            <span className="px-1">Page {list.page + 1} of {pages}</span>
-            <Button size="sm" variant="ghost" icon={ChevronRight} disabled={list.page >= pages - 1} onClick={() => list.setPage(list.page + 1)} aria-label="Next page" />
-          </div>
-        </div>
-      )}
+      <Pager page={list.page} pageSize={list.pageSize} total={list.total} setPage={list.setPage} />
+    </div>
+  );
+}
+
+/** "1–10 of 34 · Page 1 of 4" with previous and next buttons, under a list. Renders nothing when one page holds it all. */
+export function Pager({ page, pageSize, total, setPage }: { page: number; pageSize: number; total: number; setPage: (p: number) => void }) {
+  if (total <= pageSize) return null;
+  const pages = Math.max(1, Math.ceil(total / pageSize));
+  return (
+    <div className="flex items-center justify-between border-t border-ink-100 px-3 py-2 text-[13px] text-ink-500">
+      <span>
+        {(page * pageSize + 1).toLocaleString()}–{Math.min(total, (page + 1) * pageSize).toLocaleString()} of {total.toLocaleString()}
+      </span>
+      <div className="flex items-center gap-1">
+        <Button size="sm" variant="ghost" icon={ChevronLeft} disabled={page === 0} onClick={() => setPage(page - 1)} aria-label="Previous page" />
+        <span className="px-1">Page {page + 1} of {pages}</span>
+        <Button size="sm" variant="ghost" icon={ChevronRight} disabled={page >= pages - 1} onClick={() => setPage(page + 1)} aria-label="Next page" />
+      </div>
     </div>
   );
 }

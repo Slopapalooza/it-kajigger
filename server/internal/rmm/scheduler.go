@@ -94,6 +94,7 @@ func (m *module) prune(ctx context.Context) {
 	_, _ = m.a.DB.Exec(ctx, `delete from sessions where expires_at < now()`)
 	m.pruneSoftwareIcons(ctx)
 	m.sweepPreviews(ctx)
+	m.pruneOldBuilds(ctx) // agent_builds.go
 }
 
 type scheduledTask struct {

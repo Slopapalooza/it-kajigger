@@ -18,6 +18,24 @@ export type WhatsNewRelease = { version: string; items: WhatsNewItem[] };
 
 export const WHATS_NEW: WhatsNewRelease[] = [
   {
+    version: "0.1.14",
+    items: [
+      {
+        title: "See which devices are still on a build",
+        body: "Click an agent build under Agent updates to list the devices that still run it, and why each one hasn't moved yet, with Update now next to each.",
+        to: "/admin/agent-updates",
+        link: "Open Agent updates",
+      },
+      {
+        title: "Old agent builds are cleaned up",
+        body: "The server keeps the newest 3 agent builds per platform and deletes older ones with their tray builds, unless a policy pins one or its rollout is still in use. Builds a newer rollout replaced show as Superseded instead of rolling out. Change the number under Agent updates.",
+        to: "/admin/agent-updates",
+        link: "Open Agent updates",
+        admin: true,
+      },
+    ],
+  },
+  {
     version: "0.1.13",
     items: [
       {

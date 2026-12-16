@@ -846,14 +846,15 @@ with at least one success and no failure.
 |---|---|---|
 | GET | `/rmm/agent-updates/overview` | `{releases, versions, attention, devices, requested}`, see below |
 | GET | `/rmm/agent-updates` | Attempts: filters `version`, `status` (comma list), `device_id`, `client_id`, `limit`, `offset` |
+| GET | `/rmm/agent-updates/devices` | The approved devices that run a version: `version*`, `os`, `arch`, `client_id`, `limit` (default 25, at most 100), `offset`. Online devices first. Rows: `id, name, client_id, client_name, online, last_seen_at, agent_version, agent_update` (as on `GET /rmm/devices/{id}`). 400 without `version`. |
 | POST | `/rmm/devices/{id}/update-agent` | "Update now": `{version?}` (left out = the newest published build, not counting a build whose rollout has halted) -> `{requested, target_version, offered, reason?}`. `offered` is false when the device is not connected (it is offered at the next connect) or already runs that version. 409 when that version is not published for the device's platform. Also the bulk action `update_agent` with `params.version`. |
 | POST | `/rmm/agent-rollouts` | admin. `{version*, os?, arch?, stage: pilot|all, pilot_group_id?, pilot_percent?, max_failures?, auto_promote_hours?}` -> the rollout. Creates it, or restarts an existing one for that release with the new settings. 400 when the build is not published, or a pilot has neither a group nor a percentage. |
 | POST | `/rmm/agent-rollouts/{id}/pause` | admin. active -> paused |
 | POST | `/rmm/agent-rollouts/{id}/resume` | admin. paused or halted -> active; devices that failed are offered the version again without waiting out their backoff |
 | POST | `/rmm/agent-rollouts/{id}/promote` | admin. pilot -> all |
 | DELETE | `/rmm/agent-rollouts/{id}` | admin. Stop offering the version |
-| GET | `/rmm/agent-updates/settings` | `{auto_rollout: off|pilot|all}` |
-| PUT | `/rmm/agent-updates/settings` | admin. `{auto_rollout}` -> `{auto_rollout, started: ["version"]}`. See Updating agents automatically |
+| GET | `/rmm/agent-updates/settings` | `{auto_rollout: off|pilot|all, keep_builds}` |
+| PUT | `/rmm/agent-updates/settings` | admin. `{auto_rollout?, keep_builds?}` (at least one) -> `{auto_rollout, keep_builds, started: ["version"], deleted: ["version"]}`. See Updating agents automatically and Old builds |
 
 **Updating agents automatically** (the `agent_updates` setting, off by default): with `auto_rollout` `pilot` or `all`,
 each platform's newest active agent build that has no rollout gets one, started by the server: when a server update
@@ -863,12 +864,29 @@ under `auto_rollout`), and when the setting is turned on (`started` lists it). `
 once, so a rollout someone stopped stays stopped. The audit log and activity feed say it was started automatically.
 While the setting is off, administrators see a banner when devices run an older agent than a build no rollout offers.
 
+**Superseded builds**: once a newer build of a platform has an active rollout at stage `all`, older builds of that
+platform are superseded. Their rollouts stay but offer nothing, because a device always gets the newest rollout that
+includes it. The overview names the newer version in `superseded_by`.
+
+**Old builds** (the `agent_updates` setting's `keep_builds`, 3 unless changed, 0 = keep every build, at most 100): the
+server keeps the newest `keep_builds` agent builds of each platform, by version. It deletes older agent builds, their
+tray builds of the same version, their files, and their rollouts, unless something still needs one:
+- a policy or a device's own settings pin its version;
+- an "update now" request asks for it;
+- a device is offered it or is installing it (attempt `offered` or `started`);
+- its rollout is not superseded.
+
+Devices that run a deleted build keep running it, and a deleted bundled build is not published again. This runs when
+the server starts (after it publishes its bundled builds), every hour, and when the setting is saved (`deleted` lists
+the versions). The audit log and the activity feed (`agent.builds_pruned`) name the deleted versions.
+
 Overview:
 
 - `releases` (agent builds, newest version first): `id, version, os, arch, sha256, size, active, created_at, has_tray,
   devices_on` (approved devices running it), `offered, started, succeeded, failed, rolled_back` (attempt counts), and
   `rollout` (null or `{id, version, os, arch, stage, state, pilot_group_id, pilot_group_name, pilot_percent,
-  max_failures, auto_promote_hours, halted_reason, started_at, promoted_at, created_by_name}`).
+  max_failures, auto_promote_hours, halted_reason, started_at, promoted_at, created_by_name}`), and `superseded_by`
+  (null, or the newer version every device is offered instead; see Superseded builds).
 - `versions`: the version spread, `[{version, os, devices, online}]` (`unknown` when a device never reported one).
 - `attention`: the latest failed or rolled-back attempts (attempt rows, at most 50).
 - `devices`: approved devices in total; `requested`: devices with an "update now" request still open.
@@ -885,7 +903,8 @@ why a newer build is not for this device yet), `pending` (will be offered at the
 (needs a person: the pinned or requested version is not published, or the update failed five times).
 
 Activity kinds: `agent.update_offered`, `agent.update_requested`, `agent.update_succeeded`, `agent.update_failed`,
-`agent.update_rolled_back`, `agent.rollout_halted`, `agent.rollout_promoted`, `agent.rollout_pause|resume|promote`.
+`agent.update_rolled_back`, `agent.rollout_halted`, `agent.rollout_promoted`, `agent.rollout_pause|resume|promote`,
+`agent.builds_pruned`.
 Alerts use kind `agent_update`: one per device when an update is rolled back or has failed three times (severity
 `moderate`; its message and failure count follow later failures, and it rises to `major` with a second notification
 at the fifth failure, when the server stops trying by itself; resolved when an update of that device next

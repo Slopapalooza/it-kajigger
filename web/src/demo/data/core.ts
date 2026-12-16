@@ -61,11 +61,14 @@ function updateRun(id: string, from: string, to: string, started: string, by: st
   };
 }
 
+// Enough updates for the History card to need a second page.
 const updateRuns = [
-  updateRun("5b0d3c8e-6a52-4f0e-9d0e-3f1c2a7b9e41", "0.1.2", "0.1.3", daysAgo(2), users[0]!.name),
-  updateRun("0f6e2a91-3c4d-4b7a-8e15-9a2d6c0b7f33", "0.1.1", "0.1.2", new Date(new Date(daysAgo(9)).getTime() + 3600_000).toISOString(), users[0]!.name),
-  updateRun("a3c71e5f-2b08-4d96-b4c3-7e5f1a9d2c60", "0.1.1", "0.1.2", daysAgo(9), users[1]!.name, true),
-  updateRun("d94b6f20-8e17-4a3c-9f5b-2c6e0d1a8b74", "0.1.0", "0.1.1", daysAgo(16), users[0]!.name),
+  ...[[11, 1], [10, 3], [9, 5], [8, 6], [7, 7], [6, 8], [5, 10], [4, 11], [3, 12]].map(([from, days], i) =>
+    updateRun(`6c1f0e2d-4b3a-4c5d-9e6f-${String(i + 1).padStart(12, "0")}`, `0.1.${from}`, `0.1.${from! + 1}`, daysAgo(days!), users[i % 2]!.name)),
+  updateRun("5b0d3c8e-6a52-4f0e-9d0e-3f1c2a7b9e41", "0.1.2", "0.1.3", daysAgo(14), users[0]!.name),
+  updateRun("0f6e2a91-3c4d-4b7a-8e15-9a2d6c0b7f33", "0.1.1", "0.1.2", new Date(new Date(daysAgo(21)).getTime() + 3600_000).toISOString(), users[0]!.name),
+  updateRun("a3c71e5f-2b08-4d96-b4c3-7e5f1a9d2c60", "0.1.1", "0.1.2", daysAgo(21), users[1]!.name, true),
+  updateRun("d94b6f20-8e17-4a3c-9f5b-2c6e0d1a8b74", "0.1.0", "0.1.1", daysAgo(28), users[0]!.name),
 ];
 
 function forClients(ids: number[] | null) {
@@ -228,9 +231,10 @@ export function register() {
     available: false, can_update: false, blocked_reason: "Updates are not available in the demo.",
     updater: { ok: false, problem: "The demo has no updater." }, run: null, maintenance: null,
   }));
-  get("/system/update/runs", () => {
+  get("/system/update/runs", (c) => {
     const items = updateRuns.map(({ status: _s, agent_import: _a, ...r }) => r);
-    return { items, total: items.length };
+    const offset = Number(c.query.get("offset") ?? 0);
+    return { items: items.slice(offset, offset + Number(c.query.get("limit") ?? 50)), total: items.length };
   });
   get("/system/update/runs/:id", (c) => {
     const run = updateRuns.find((r) => r.id === c.params.id);

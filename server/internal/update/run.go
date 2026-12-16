@@ -92,13 +92,18 @@ func (m *module) latestRun(ctx context.Context) (map[string]any, error) {
 	return rows[0], nil
 }
 
-// GET /system/update/runs
+// GET /system/update/runs?limit=&offset=: newest first, a page at a time.
 func (m *module) listRuns(w http.ResponseWriter, r *http.Request) error {
-	rows, err := m.a.QueryMaps(r.Context(), `select `+runSummaryColumns+` from update_runs order by started_at desc limit 50`)
+	var total int64
+	if err := m.a.DB.QueryRow(r.Context(), `select count(*) from update_runs`).Scan(&total); err != nil {
+		return err
+	}
+	rows, err := m.a.QueryMaps(r.Context(), `select `+runSummaryColumns+` from update_runs order by started_at desc limit $1 offset $2`,
+		httpx.QInt(r, "limit", 50, 1, 200), httpx.QInt(r, "offset", 0, 0, 1<<30))
 	if err != nil {
 		return err
 	}
-	httpx.OK(w, httpx.List{Items: rows, Total: int64(len(rows))})
+	httpx.OK(w, httpx.List{Items: rows, Total: total})
 	return nil
 }
 

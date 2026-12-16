@@ -1095,7 +1095,8 @@ function agentUpdate(d: DemoDevice) {
   const behind = d.agent_version !== AGENT_VERSION;
   return {
     current_version: d.agent_version, newest_version: AGENT_VERSION, target_version: behind ? AGENT_VERSION : null, source: behind ? "rollout" : null,
-    state: behind ? "pending" : "current", reason: behind ? "the device is offline; it updates when it reconnects" : null, requested: null,
+    state: behind ? (d.online ? "waiting" : "pending") : "current",
+    reason: behind ? (d.online ? "waiting for the update window (01:00 to 05:00, device time)" : "the device is offline; the update is offered when it reconnects") : null, requested: null,
     policy: { auto: true, pin_version: null, window: { enabled: true, days: [1, 2, 3, 4, 5], start: "01:00", end: "05:00" } },
     last_attempt: behind
       ? { version: AGENT_VERSION, from_version: AGENT_PREVIOUS, source: "rollout", status: "offered", reason: null, offers: 1, failures: 0, offered_at: daysAgo(1.1), started_at: null, finished_at: null, next_offer_at: null }
@@ -1714,10 +1715,38 @@ export function register() {
         id: 30 - i, version, os: "windows", arch: "x86_64", stage: "all", state: "active", pilot_group_id: null, pilot_group_name: null, pilot_percent: 10, max_failures: 2,
         auto_promote_hours: 48, halted_reason: null, started_at: daysAgo(11 + i * 21), promoted_at: daysAgo(9 + i * 21), created_by_name: ALEX.name,
       },
+      // The previous build's rollout offers nothing once the current one reaches every device.
+      superseded_by: i ? AGENT_VERSION : null,
     })),
     versions: [AGENT_VERSION, AGENT_PREVIOUS].map((version) => ({ version, os: "windows", devices: devices.filter((d) => d.agent_version === version).length, online: devices.filter((d) => d.agent_version === version && d.online).length })),
     attention: [], devices: devices.length, requested: 0,
   }));
+  // Update attempts: every device updated to the previous build a month ago, and to the current one since (one is
+  // still offered it), matching the overview's counts.
+  get("/rmm/agent-updates", (c) => {
+    const version = c.query.get("version");
+    const status = qList(c, "status");
+    const rows = devices.filter((d) => inClient(c, d.client_id)).flatMap((d) => {
+      const who = { device_id: d.id, device_name: d.display_name ?? d.hostname, client_id: d.client_id, client_name: d.client_name, online: d.online, agent_version: d.agent_version };
+      const earlier = daysAgo(32 - (d.id % 3) * 0.5);
+      return [
+        { id: d.id * 10 + 1, ...who, version: AGENT_PREVIOUS, from_version: null, source: "rollout", status: "succeeded", reason: null, offers: 1, failures: 0, offered_at: earlier, started_at: earlier, finished_at: earlier, next_offer_at: null },
+        { id: d.id * 10 + 2, ...who, ...agentUpdate(d).last_attempt },
+      ];
+    }).filter((a) => (!version || a.version === version) && (!status || status.includes(a.status)))
+      .sort((a, b) => String(b.finished_at ?? b.offered_at).localeCompare(String(a.finished_at ?? a.offered_at)));
+    return paged(rows, c);
+  });
+  // The devices on one build, online first, as on the server.
+  get("/rmm/agent-updates/devices", (c) => {
+    const version = c.query.get("version");
+    if (!version) throw new DemoError(400, "version is required", "bad_request");
+    const rows = devices
+      .filter((d) => d.agent_version === version && inClient(c, d.client_id))
+      .sort((a, b) => Number(b.online) - Number(a.online) || (a.display_name ?? a.hostname).localeCompare(b.display_name ?? b.hostname))
+      .map((d) => ({ id: d.id, name: d.display_name ?? d.hostname, client_id: d.client_id, client_name: d.client_name, online: d.online, last_seen_at: d.last_seen_at, agent_version: d.agent_version, agent_update: agentUpdate(d) }));
+    return paged(rows, c);
+  });
 
   // Backups
   get("/rmm/backups", (c) => {

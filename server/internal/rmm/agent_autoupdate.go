@@ -29,6 +29,9 @@ type agentUpdateSettings struct {
 	AutoRollout string `json:"auto_rollout"` // off (or "") | pilot | all
 	// Builds (version/os/arch) whose rollout was started automatically, so none is started twice.
 	AutoStarted []string `json:"auto_started,omitempty"`
+	// How many agent builds to keep per platform; older ones are deleted when nothing needs them
+	// (agent_builds.go). Unset means defaultKeepBuilds; 0 keeps every build.
+	KeepBuilds *int `json:"keep_builds,omitempty"`
 }
 
 func (s agentUpdateSettings) on() bool { return s.AutoRollout == "pilot" || s.AutoRollout == "all" }
@@ -117,40 +120,62 @@ func (m *module) getAgentUpdateSettings(w http.ResponseWriter, r *http.Request) 
 	if err != nil {
 		return err
 	}
-	httpx.OK(w, map[string]any{"auto_rollout": nonEmpty(s.AutoRollout, "off")})
+	httpx.OK(w, map[string]any{"auto_rollout": nonEmpty(s.AutoRollout, "off"), "keep_builds": s.keepBuilds()})
 	return nil
 }
 
-// PUT /rmm/agent-updates/settings {auto_rollout: off | pilot | all}: admin. Turning it on starts the rollouts it
-// would have started already.
+// PUT /rmm/agent-updates/settings {auto_rollout?: off | pilot | all, keep_builds?: 0 | 1-100}: admin. Turning
+// automatic updates on starts the rollouts they would have started already; a lower keep_builds deletes the builds
+// it no longer keeps right away.
 func (m *module) putAgentUpdateSettings(w http.ResponseWriter, r *http.Request) error {
 	var in struct {
-		AutoRollout string `json:"auto_rollout"`
+		AutoRollout *string `json:"auto_rollout"`
+		KeepBuilds  *int    `json:"keep_builds"`
 	}
 	if err := httpx.Decode(r, &in); err != nil {
 		return err
 	}
-	if in.AutoRollout != "off" && in.AutoRollout != "pilot" && in.AutoRollout != "all" {
+	if in.AutoRollout == nil && in.KeepBuilds == nil {
+		return httpx.BadRequest("nothing to change: send auto_rollout or keep_builds")
+	}
+	if in.AutoRollout != nil && *in.AutoRollout != "off" && *in.AutoRollout != "pilot" && *in.AutoRollout != "all" {
 		return httpx.BadRequest("auto_rollout must be off, pilot, or all")
+	}
+	if in.KeepBuilds != nil && (*in.KeepBuilds < 0 || *in.KeepBuilds > maxKeepBuilds) {
+		return httpx.BadRequest(fmt.Sprintf("keep_builds must be 0 (keep every build) or 1 to %d", maxKeepBuilds))
 	}
 	ctx := r.Context()
 	s, err := m.loadAgentUpdateSettings(ctx)
 	if err != nil {
 		return err
 	}
-	s.AutoRollout = in.AutoRollout
+	if in.AutoRollout != nil {
+		s.AutoRollout = *in.AutoRollout
+	}
+	if in.KeepBuilds != nil {
+		s.KeepBuilds = in.KeepBuilds
+	}
 	if err := m.a.SetSetting(ctx, agentUpdateSettingKey, s); err != nil {
 		return err
 	}
-	summary := "Update agents automatically: off"
-	if s.on() {
-		summary = "Update agents automatically: " + describeAutoRollout(s.AutoRollout)
+	if in.AutoRollout != nil {
+		summary := "Update agents automatically: off"
+		if s.on() {
+			summary = "Update agents automatically: " + describeAutoRollout(s.AutoRollout)
+		}
+		m.a.Audit(r, "update", "setting", agentUpdateSettingKey, 0, summary)
 	}
-	m.a.Audit(r, "update", "setting", agentUpdateSettingKey, 0, summary)
+	if in.KeepBuilds != nil {
+		m.a.Audit(r, "update", "setting", agentUpdateSettingKey, 0, "Old agent builds: "+describeKeepBuilds(s.keepBuilds()))
+	}
 	started := m.autoRollout(ctx)
 	if started == nil {
 		started = []string{}
 	}
-	httpx.OK(w, map[string]any{"auto_rollout": s.AutoRollout, "started": started})
+	deleted := m.pruneOldBuilds(ctx)
+	if deleted == nil {
+		deleted = []string{}
+	}
+	httpx.OK(w, map[string]any{"auto_rollout": nonEmpty(s.AutoRollout, "off"), "keep_builds": s.keepBuilds(), "started": started, "deleted": deleted})
 	return nil
 }

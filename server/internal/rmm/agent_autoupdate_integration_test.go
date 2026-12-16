@@ -65,8 +65,10 @@ func TestAgentAutoRollout(t *testing.T) {
 		return stage, percent, hours, createdBy == nil, true
 	}
 
-	// Off: nothing starts.
-	mustDo(t, a.SetSetting(ctx, agentUpdateSettingKey, agentUpdateSettings{AutoRollout: "off"}))
+	// Off: nothing starts. Keeping every build stops the settings changes below from deleting the database's own
+	// old builds (agent_builds.go).
+	keepAll := 0
+	mustDo(t, a.SetSetting(ctx, agentUpdateSettingKey, agentUpdateSettings{AutoRollout: "off", KeepBuilds: &keepAll}))
 	m.autoRollout(ctx)
 	if _, _, _, _, found := rolloutOf("1.2.0"); found {
 		t.Fatal("a rollout started with the setting off")

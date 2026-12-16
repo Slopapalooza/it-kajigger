@@ -1173,6 +1173,7 @@ func (m *module) updatesOverview(w http.ResponseWriter, r *http.Request) error {
 			releases[j], releases[j-1] = releases[j-1], releases[j]
 		}
 	}
+	markSuperseded(releases)
 	// Device counts and failures cover only the clients the technician works with.
 	clients := access.Clients(r)
 	versions, err := m.a.QueryMaps(ctx, `select coalesce(nullif(d.agent_version, ''), 'unknown') as version, d.os_family as os, count(*) as devices,
@@ -1240,6 +1241,7 @@ func (m *module) mountUpdates(r, admin chi.Router) {
 	h := httpx.H
 	r.Get("/agent-updates/overview", h(m.updatesOverview))
 	r.Get("/agent-updates", h(m.listUpdateAttempts))
+	r.Get("/agent-updates/devices", h(m.listDevicesOnVersion))
 	r.Get("/agent-updates/settings", h(m.getAgentUpdateSettings))
 	admin.Put("/rmm/agent-updates/settings", h(m.putAgentUpdateSettings))
 	r.Post("/devices/{id}/update-agent", h(m.updateAgentNow))

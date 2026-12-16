@@ -1,15 +1,16 @@
 // Agent updates: which versions the fleet runs, the published builds with their rollouts, and the devices whose update failed.
-import { useQuery } from "@tanstack/react-query";
+import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { AlertTriangle, CheckCircle2, ChevronsUp, CirclePause, CirclePlay, CircleStop, PackageOpen, Pin, Rocket, Settings2, Trash2, Upload, type LucideIcon } from "lucide-react";
 import { useMemo, useState, type ReactNode } from "react";
 import { Link } from "react-router";
-import { Badge, Button, Card, cx, Drawer, EmptyState, ErrorNote, HelpTip, Loading, PageHeader, Tooltip, useFeedback, type MenuItem } from "@/components/ui";
+import { Pager } from "@/components/table";
+import { Badge, Button, Card, cx, Drawer, EmptyState, ErrorNote, HelpTip, Loading, PageHeader, Select, Tabs, Tooltip, useFeedback, type MenuItem } from "@/components/ui";
 import { api, errorMessage, type List } from "@/lib/api";
 import { plural } from "@/lib/format";
 import { useCan, useInvalidate, useIsAdmin, useScope } from "@/lib/scope";
 import {
-  AgentUpdateIcon, attemptStatusLabel, AttemptStatusBadge, cmpVersion, InfoNote, NextTry, pilotRing, platformLabel, reasonSentence, retryIsDue, sourceLabel, UpdateNowDialog, UPDATES_KEY,
-  useUpdatesOverview, type AgentRelease, type Attempt, type AttemptStatus, type Rollout, type VersionCount,
+  AgentUpdateIcon, attemptStatusLabel, AttemptStatusBadge, cmpVersion, deviceUpdateStatus, InfoNote, NextTry, pilotRing, platformLabel, reasonSentence, retryIsDue, sourceLabel, UpdateNowDialog,
+  UPDATES_KEY, useUpdatesOverview, type AgentRelease, type Attempt, type AttemptStatus, type DeviceOnVersion, type Rollout, type VersionCount,
 } from "@/pages/rmm/agentUpdates";
 import { Ago, Chips, dash, DeviceWithClient } from "@/pages/rmm/parts";
 import { RowMenu, Segmented } from "../shared";
@@ -110,11 +111,20 @@ function VersionSpread({ versions, releases, devices }: { versions: VersionCount
 
 // ---------------------------------------------------------------- releases
 
-function RolloutState({ rollout }: { rollout: Rollout | null }) {
+function RolloutState({ rollout, supersededBy }: { rollout: Rollout | null; supersededBy: string | null }) {
+  const sub = (children: ReactNode, className = "text-ink-500") => <div className={cx("mt-1 max-w-56 text-[12px] leading-snug whitespace-normal", className)}>{children}</div>;
+  if (supersededBy) {
+    // A newer build reaches every device: this one's rollout, if any, offers nothing any more.
+    return (
+      <div>
+        <Badge tone="gray">Superseded</Badge>
+        {sub(<>Every device is offered <span className="font-mono">{supersededBy}</span> instead.</>)}
+      </div>
+    );
+  }
   if (!rollout) return <Badge tone="gray">Not rolling out</Badge>;
   const stage = rollout.stage === "all" ? "Everyone" : `Pilot (${pilotRing(rollout)})`;
   const during = rollout.stage === "all" ? "the rollout to everyone" : `the pilot (${pilotRing(rollout)})`;
-  const sub = (children: ReactNode, className = "text-ink-500") => <div className={cx("mt-1 max-w-56 text-[12px] leading-snug whitespace-normal", className)}>{children}</div>;
   if (rollout.state === "halted") {
     return (
       <div>
@@ -199,9 +209,11 @@ function ReleaseActions({ r, tray, run, onRollout }: { r: AgentRelease; tray: Bu
     confirmLabel: "Delete tray build", danger: true,
   });
 
-  let primary: { label: string; icon: LucideIcon; onClick: () => void };
+  let primary: { label: string; icon: LucideIcon; onClick: () => void } | null = null;
   const items: MenuItem[] = [];
-  if (!ro) {
+  if (r.superseded_by) {
+    // Nothing to start, pause, or promote: a newer build already reaches every device.
+  } else if (!ro) {
     primary = { label: "Start rollout", icon: Rocket, onClick: onRollout };
   } else if (ro.state !== "active") {
     primary = { label: "Resume", icon: CirclePlay, onClick: resume };
@@ -213,7 +225,7 @@ function ReleaseActions({ r, tray, run, onRollout }: { r: AgentRelease; tray: Bu
     primary = { label: "Pause", icon: CirclePause, onClick: pause };
   }
   if (ro) {
-    items.push({ label: "Change rollout settings…", icon: Settings2, onSelect: onRollout });
+    if (!r.superseded_by) items.push({ label: "Change rollout settings…", icon: Settings2, onSelect: onRollout });
     items.push({ label: "Stop rolling out", icon: CircleStop, danger: true, onSelect: stop });
   }
   if (items.length) items.push("separator");
@@ -222,7 +234,7 @@ function ReleaseActions({ r, tray, run, onRollout }: { r: AgentRelease; tray: Bu
 
   return (
     <span className="inline-flex items-center justify-end gap-1" onClick={(e) => e.stopPropagation()} onKeyDown={(e) => e.stopPropagation()}>
-      <Button size="sm" icon={primary.icon} title={primary.label === "Promote" ? "Promote to everyone" : undefined} onClick={primary.onClick}>{primary.label}</Button>
+      {primary && <Button size="sm" icon={primary.icon} title={primary.label === "Promote" ? "Promote to everyone" : undefined} onClick={primary.onClick}>{primary.label}</Button>}
       <RowMenu label={`More actions for ${name}`} items={items} />
     </span>
   );
@@ -236,9 +248,9 @@ function ReleasesTable({ releases, builds, isAdmin, run, onOpen, onRollout }: {
     const key = `${r.os}/${r.arch}`;
     if (r.active && r.rollout?.state !== "halted" && (!newest.has(key) || cmpVersion(r.version, newest.get(key)!) > 0)) newest.set(key, r.version);
   }
-  // Older builds that no device runs and no rollout uses wait behind "Show older builds".
+  // Older builds that no device runs and no rollout still offers wait behind "Show older builds".
   const [all, setAll] = useState(false);
-  const relevant = (r: AgentRelease, i: number) => i < 5 || r.devices_on > 0 || !!r.rollout;
+  const relevant = (r: AgentRelease, i: number) => i < 3 || r.devices_on > 0 || (!!r.rollout && !r.superseded_by);
   const recent = releases.filter(relevant);
   const shown = all ? releases : recent;
   const hidden = releases.length - recent.length;
@@ -256,7 +268,7 @@ function ReleasesTable({ releases, builds, isAdmin, run, onOpen, onRollout }: {
             <tr
               key={r.id}
               tabIndex={0}
-              aria-label={`Show update attempts for agent ${r.version}`}
+              aria-label={`Show the devices on agent ${r.version}`}
               onClick={() => onOpen(r)}
               onKeyDown={(e) => { if (e.key === "Enter") onOpen(r); }}
               className="cursor-pointer border-b border-ink-100 align-top last:border-0 hover:bg-ink-50/70"
@@ -280,7 +292,7 @@ function ReleasesTable({ releases, builds, isAdmin, run, onOpen, onRollout }: {
                 )}
               </td>
               <td className="hidden px-3 py-3 text-right tabular-nums xl:table-cell">{r.devices_on ? r.devices_on.toLocaleString() : <span className="text-ink-300">0</span>}</td>
-              <td className="px-3 py-3 whitespace-nowrap"><RolloutState rollout={r.rollout} /></td>
+              <td className="px-3 py-3 whitespace-nowrap"><RolloutState rollout={r.rollout} supersededBy={r.superseded_by} /></td>
               <td className="px-3 py-3 max-sm:hidden"><Progress r={r} /></td>
               {isAdmin && (
                 <td className="px-3 py-3 text-right whitespace-nowrap">
@@ -358,31 +370,88 @@ function HowItWorks() {
 
 const STATUS_FILTERS: AttemptStatus[] = ["offered", "started", "succeeded", "failed", "rolled_back"];
 
-function AttemptsDrawer({ release, onClose, onRetry }: { release: AgentRelease | null; onClose: () => void; onRetry?: (a: Attempt) => void }) {
+/** A device to move with Update now: from a failed attempt or from the devices on a build. */
+type UpdateTarget = { id: number; name: string; current: string | null; version?: string };
+
+/** The devices that still run a build, online first, with what the server intends for each. */
+function DevicesOnBuild({ release, onUpdate }: { release: AgentRelease; onUpdate?: (t: UpdateTarget) => void }) {
+  const scope = useScope();
+  const [page, setPage] = useState(0);
+  const query = { version: release.version, os: release.os, arch: release.arch, limit: DEVICES_PAGE, offset: page * DEVICES_PAGE, ...scope.query };
+  const { data, error, isLoading } = useQuery({
+    queryKey: [UPDATES_KEY, "devices", query],
+    queryFn: () => api.get<List<DeviceOnVersion>>("/rmm/agent-updates/devices", query),
+    placeholderData: keepPreviousData,
+    refetchInterval: 60_000,
+  });
+  const rows = data?.items ?? [];
+  if (error) return <ErrorNote error={error} />;
+  if (isLoading) return <Loading />;
+  if (rows.length === 0) {
+    return (
+      <EmptyState icon={CheckCircle2} title={`No device runs ${release.version}`}>
+        {scope.client ? `No device of ${scope.client.name} reported this version.` : "Devices appear here while they report this version."}
+      </EmptyState>
+    );
+  }
+  return (
+    <div className="overflow-x-auto rounded-lg border border-ink-200">
+      <table className="w-full border-collapse text-[13px]">
+        <thead>
+          <tr className={headRow}>
+            <th className={th}>Device</th><th className={th}>Client</th><th className={th}>Last seen</th><th className={th}>Agent update</th>{onUpdate && <th className={th} />}
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((d) => {
+            const st = deviceUpdateStatus(d.agent_update);
+            // Update now only where there is a newer build to move to.
+            const newest = d.agent_update?.newest_version;
+            const behind = !!newest && cmpVersion(d.agent_version, newest) < 0;
+            return (
+              <tr key={d.id} className="border-b border-ink-100 align-top last:border-0">
+                <td className="max-w-56 px-3 py-2.5"><DeviceWithClient id={d.id} clientId={d.client_id} name={d.name} online={d.online} /></td>
+                <td className="px-3 py-2.5 whitespace-nowrap text-ink-700">{d.client_name ?? dash}</td>
+                <td className="px-3 py-2.5 whitespace-nowrap text-ink-700">{d.online ? "Online now" : d.last_seen_at ? <Ago ts={d.last_seen_at} /> : dash}</td>
+                <td className="max-w-96 min-w-48 px-3 py-2.5">
+                  <Badge tone={st.tone}>{st.label}</Badge>
+                  {st.detail && <p className={cx("mt-1 text-[12.5px] leading-snug", st.tone === "red" ? "text-red-700" : "text-ink-600")}>{st.detail}</p>}
+                </td>
+                {onUpdate && (
+                  <td className="px-3 py-2.5 text-right">
+                    {behind && <Button size="sm" icon={AgentUpdateIcon} onClick={() => onUpdate({ id: d.id, name: d.name, current: d.agent_version })}>Update now</Button>}
+                  </td>
+                )}
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+      <Pager page={page} pageSize={DEVICES_PAGE} total={data?.total ?? 0} setPage={setPage} />
+    </div>
+  );
+}
+
+const DEVICES_PAGE = 25;
+
+/** What happened on each device this build was offered to. */
+function AttemptsOfBuild({ release, onUpdate }: { release: AgentRelease; onUpdate?: (t: UpdateTarget) => void }) {
   const scope = useScope();
   const [status, setStatus] = useState("all");
-  const version = release?.version;
-  const query = { version, status: status === "all" ? undefined : status, limit: 500, ...scope.query };
+  const query = { version: release.version, status: status === "all" ? undefined : status, limit: 500, ...scope.query };
   const { data, error, isLoading } = useQuery({
     queryKey: [UPDATES_KEY, "attempts", query],
     queryFn: () => api.get<List<Attempt>>("/rmm/agent-updates", query),
-    enabled: !!version,
     refetchInterval: 15_000,
   });
   const rows = data?.items ?? [];
-  const counts: Record<string, number | null> = release && !scope.clientId
+  const counts: Record<string, number | null> = !scope.clientId
     ? { all: release.offered + release.started + release.succeeded + release.failed + release.rolled_back, offered: release.offered, started: release.started, succeeded: release.succeeded, failed: release.failed, rolled_back: release.rolled_back }
     : {};
   const when = (label: string, ts: string | null) => ts && <div className="whitespace-nowrap"><span className="text-ink-500">{label}</span> <Ago ts={ts} /></div>;
 
   return (
-    <Drawer
-      open={!!release}
-      onClose={() => { onClose(); setStatus("all"); }}
-      width="max-w-6xl"
-      title={release ? `Update attempts for agent ${release.version}` : ""}
-      subtitle={scope.client ? `Devices of ${scope.client.name} only.` : undefined}
-    >
+    <>
       <div className="mb-3">
         <Chips
           value={status}
@@ -403,7 +472,7 @@ function AttemptsDrawer({ release, onClose, onRetry }: { release: AgentRelease |
             <thead>
               <tr className={headRow}>
                 <th className={th}>Device</th><th className={th}>Client</th><th className={th}>From</th><th className={th}>Source</th><th className={th}>Status</th>
-                <th className={th}>Reason</th><th className={cx(th, "text-right")}>Offers</th><th className={cx(th, "text-right")}>Failures</th><th className={th}>Times</th>{onRetry && <th className={th} />}
+                <th className={th}>Reason</th><th className={cx(th, "text-right")}>Offers</th><th className={cx(th, "text-right")}>Failures</th><th className={th}>Times</th>{onUpdate && <th className={th} />}
               </tr>
             </thead>
             <tbody>
@@ -421,9 +490,11 @@ function AttemptsDrawer({ release, onClose, onRetry }: { release: AgentRelease |
                     {when("Offered", a.offered_at)}{when("Started", a.started_at)}{when("Finished", a.finished_at)}
                     {a.status !== "succeeded" && a.next_offer_at && when(retryIsDue(a.next_offer_at) ? "Retry was due" : "Next try", a.next_offer_at)}
                   </td>
-                  {onRetry && (
+                  {onUpdate && (
                     <td className="px-3 py-2.5 text-right">
-                      {(a.status === "failed" || a.status === "rolled_back") && <Button size="sm" icon={AgentUpdateIcon} onClick={() => onRetry(a)}>Update now</Button>}
+                      {(a.status === "failed" || a.status === "rolled_back") && (
+                        <Button size="sm" icon={AgentUpdateIcon} onClick={() => onUpdate({ id: a.device_id, name: a.device_name, current: a.agent_version, version: a.version })}>Update now</Button>
+                      )}
                     </td>
                   )}
                 </tr>
@@ -433,11 +504,41 @@ function AttemptsDrawer({ release, onClose, onRetry }: { release: AgentRelease |
           {data && data.total > rows.length && <p className="border-t border-ink-100 px-3 py-2 text-[12.5px] text-ink-500">Showing the latest {rows.length} of {data.total.toLocaleString()} attempts.</p>}
         </div>
       )}
+    </>
+  );
+}
+
+/** One build, opened from its row: the devices still on it, and what happened where it was offered. */
+function BuildDrawer({ release, onClose, onUpdate }: { release: AgentRelease | null; onClose: () => void; onUpdate?: (t: UpdateTarget) => void }) {
+  const scope = useScope();
+  const [tab, setTab] = useState("devices");
+  const attempts = release ? release.offered + release.started + release.succeeded + release.failed + release.rolled_back : 0;
+  return (
+    <Drawer
+      open={!!release}
+      onClose={() => { onClose(); setTab("devices"); }}
+      width="max-w-6xl"
+      title={release ? `Agent ${release.version}` : ""}
+      subtitle={release ? <>{platformLabel(release.os, release.arch)}{scope.client ? ` · devices of ${scope.client.name} only` : ""}</> : undefined}
+    >
+      {release && (
+        <>
+          <Tabs
+            value={tab}
+            onChange={setTab}
+            tabs={[
+              { id: "devices", label: "Devices on this version", count: scope.clientId ? null : release.devices_on },
+              { id: "attempts", label: "Update attempts", count: scope.clientId ? null : attempts },
+            ]}
+          />
+          {tab === "devices" ? <DevicesOnBuild key={release.id} release={release} onUpdate={onUpdate} /> : <AttemptsOfBuild key={release.id} release={release} onUpdate={onUpdate} />}
+        </>
+      )}
     </Drawer>
   );
 }
 
-function Attention({ items: all, onRetry }: { items: Attempt[]; onRetry?: (a: Attempt) => void }) {
+function Attention({ items: all, onRetry }: { items: Attempt[]; onRetry?: (t: UpdateTarget) => void }) {
   // One row per device: its newest failed attempt, with the versions that failed before it.
   const { items, older } = useMemo(() => {
     const byDevice = new Map<number, Attempt[]>();
@@ -487,7 +588,7 @@ function Attention({ items: all, onRetry }: { items: Attempt[]; onRetry?: (a: At
                     {older.has(a.id) && <> · also failed to update to <span className="font-mono">{older.get(a.id)!.join(", ")}</span></>}
                   </p>
                 </div>
-                {onRetry && <Button size="sm" icon={AgentUpdateIcon} onClick={() => onRetry(a)}>Update now</Button>}
+                {onRetry && <Button size="sm" icon={AgentUpdateIcon} onClick={() => onRetry({ id: a.device_id, name: a.device_name, current: a.agent_version, version: a.version })}>Update now</Button>}
               </li>
             );
           })}
@@ -509,19 +610,32 @@ const AUTO_HELP: Record<AutoRollout, string> = {
   all: "A new agent build goes to every device at once. Updates that fail stop it.",
 };
 
-/** The "agent_updates" setting: start each new agent build's rollout without waiting for a technician. */
+const KEEP_OPTIONS = [2, 3, 5, 10, 0];
+const keepLabel = (n: number) => (n === 0 ? "Keep every build" : `Keep the newest ${n}`);
+
+/**
+ * The "agent_updates" setting: start each new agent build's rollout without waiting for a technician, and how many
+ * builds to keep per platform before older ones are deleted.
+ */
 function AutoUpdateCard({ isAdmin, onChanged }: { isAdmin: boolean; onChanged: () => void }) {
-  const setting = useQuery({ queryKey: [UPDATES_KEY, "settings"], queryFn: () => api.get<{ auto_rollout: AutoRollout }>("/rmm/agent-updates/settings") });
+  const setting = useQuery({ queryKey: [UPDATES_KEY, "settings"], queryFn: () => api.get<{ auto_rollout: AutoRollout; keep_builds: number }>("/rmm/agent-updates/settings") });
   const { toast } = useFeedback();
   const [busy, setBusy] = useState(false);
   const value = setting.data?.auto_rollout ?? "off";
-  const change = async (next: AutoRollout) => {
+  const keep = setting.data?.keep_builds ?? 3;
+  const save = async (body: { auto_rollout?: AutoRollout; keep_builds?: number }) => {
     setBusy(true);
     try {
-      const res = await api.put<{ auto_rollout: AutoRollout; started: string[] }>("/rmm/agent-updates/settings", { auto_rollout: next });
-      toast(res.started.length
-        ? `Agents now update automatically. The rollout of agent ${res.started.join(" and ")} started.`
-        : next === "off" ? "Agents now update when you start a rollout" : "Agents now update automatically");
+      const res = await api.put<{ auto_rollout: AutoRollout; keep_builds: number; started: string[]; deleted: string[] }>("/rmm/agent-updates/settings", body);
+      if (body.auto_rollout) {
+        toast(res.started.length
+          ? `Agents now update automatically. The rollout of agent ${res.started.join(" and ")} started.`
+          : body.auto_rollout === "off" ? "Agents now update when you start a rollout" : "Agents now update automatically");
+      } else {
+        toast(res.deleted.length
+          ? `Deleted old agent ${res.deleted.length === 1 ? "build" : "builds"} ${res.deleted.join(", ")}`
+          : res.keep_builds === 0 ? "Every agent build is kept" : `The newest ${res.keep_builds} agent builds per platform are kept`);
+      }
       onChanged();
     } catch (e) {
       toast(errorMessage(e), "error");
@@ -529,16 +643,28 @@ function AutoUpdateCard({ isAdmin, onChanged }: { isAdmin: boolean; onChanged: (
       setBusy(false);
     }
   };
+  const disabled = !isAdmin || busy || setting.isLoading;
   return (
     <Card title="Update agents automatically" className="mb-4">
       <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
-        <Segmented<AutoRollout> label="Update agents automatically" value={value} options={AUTO_OPTIONS} onChange={(v) => void change(v)} disabled={!isAdmin || busy || setting.isLoading} />
+        <Segmented<AutoRollout> label="Update agents automatically" value={value} options={AUTO_OPTIONS} onChange={(v) => void save({ auto_rollout: v })} disabled={disabled} />
         <p className="min-w-0 flex-1 text-[13px] text-ink-600">{AUTO_HELP[value]}</p>
       </div>
       <p className="mt-2 text-[12px] text-ink-500">
         A new build comes with a server update or an upload. Each policy's update window and pinned version still apply, and a policy can turn agent updates off.
         {!isAdmin && " Only administrators can change this."}
       </p>
+      <div className="mt-4 flex flex-wrap items-center gap-x-4 gap-y-2 border-t border-ink-100 pt-4">
+        <label htmlFor="keep-builds" className="text-sm font-medium text-ink-900">Old builds</label>
+        <Select id="keep-builds" className="w-48" value={String(keep)} onChange={(e) => void save({ keep_builds: Number(e.target.value) })} disabled={disabled}>
+          {KEEP_OPTIONS.map((n) => <option key={n} value={n}>{keepLabel(n)}</option>)}
+        </Select>
+        <p className="min-w-0 flex-1 text-[13px] text-ink-600">
+          {keep === 0
+            ? "Every agent and tray build stays on the server."
+            : `Older agent builds are deleted with their tray builds, unless a policy pins one, Update now asks for it, or its rollout is still in use. Devices that run a deleted build keep running it.`}
+        </p>
+      </div>
     </Card>
   );
 }
@@ -557,7 +683,7 @@ export default function AgentUpdates() {
   const [uploading, setUploading] = useState(false);
   const [rolloutFor, setRolloutFor] = useState<AgentRelease | null>(null);
   const [openId, setOpenId] = useState<number | null>(null);
-  const [retry, setRetry] = useState<Attempt | null>(null);
+  const [retry, setRetry] = useState<UpdateTarget | null>(null);
 
   const releases = overview.data?.releases ?? [];
   const versions = overview.data?.versions ?? [];
@@ -632,13 +758,13 @@ export default function AgentUpdates() {
         </>
       )}
 
-      <AttemptsDrawer release={opened} onClose={() => setOpenId(null)} onRetry={canWrite ? setRetry : undefined} />
+      <BuildDrawer release={opened} onClose={() => setOpenId(null)} onUpdate={canWrite ? setRetry : undefined} />
       <RolloutDialog release={rolloutFor} devices={d?.devices} onClose={() => setRolloutFor(null)} onDone={refresh} />
       <UploadBuildDialog open={uploading} onClose={() => setUploading(false)} builds={builds} devices={d?.devices} onDone={refresh} />
       <UpdateNowDialog
         open={!!retry}
         onClose={() => setRetry(null)}
-        targets={{ ids: retry ? [retry.device_id] : [], label: retry?.device_name ?? "", current: retry?.agent_version }}
+        targets={{ ids: retry ? [retry.id] : [], label: retry?.name ?? "", current: retry?.current }}
         initialVersion={retry?.version}
         onDone={refresh}
       />

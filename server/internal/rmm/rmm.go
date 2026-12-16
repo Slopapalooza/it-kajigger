@@ -264,8 +264,10 @@ func StartWorkers(ctx context.Context, a *app.App) {
 	go m.runWorkers(ctx)
 	go func() {
 		m.registerBundle(ctx)
-		// A build the update brought starts its rollout now when agents update automatically (agent_autoupdate.go).
+		// A build the update brought starts its rollout now when agents update automatically (agent_autoupdate.go),
+		// and the builds it replaces are cleaned up (agent_builds.go).
 		m.autoRollout(ctx)
+		m.pruneOldBuilds(ctx)
 	}()
 	if a.Cfg.SNMPListen != "" {
 		go m.runTrapReceiver(ctx, a.Cfg.SNMPListen)

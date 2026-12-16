@@ -1,10 +1,11 @@
 // Administration > Server updates: the running version, new releases, one-click update with live progress,
 // maintenance mode, the updater and its backups, and the update history, where each update opens with its steps and
 // log (docs/self-update.md). Administrators only.
-import { useQuery } from "@tanstack/react-query";
+import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { CheckCircle2, Circle, CloudDownload, ExternalLink, History, Loader2, RefreshCw, Wrench, XCircle } from "lucide-react";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Markdown } from "@/components/markdown";
+import { Pager } from "@/components/table";
 import { Badge, Button, Card, cx, DL, Drawer, EmptyState, ErrorNote, Field, Input, Loading, PageHeader, Select, Switch, useFeedback, type Tone } from "@/components/ui";
 import { api, errorMessage, type List } from "@/lib/api";
 import { fmtBytes, fmtDateTime, httpUrl, timeAgo } from "@/lib/format";
@@ -474,8 +475,16 @@ function SettingsCard({ data, onSaved }: { data: UpdateStatus; onSaved: () => vo
   );
 }
 
+const HISTORY_PAGE = 10;
+
 function HistoryCard() {
-  const { data } = useQuery({ queryKey: ["system-update-runs"], queryFn: () => api.get<List<UpdateRun>>("/system/update/runs"), refetchInterval: 30_000 });
+  const [page, setPage] = useState(0);
+  const { data } = useQuery({
+    queryKey: ["system-update-runs", page],
+    queryFn: () => api.get<List<UpdateRun>>("/system/update/runs", { limit: HISTORY_PAGE, offset: page * HISTORY_PAGE }),
+    placeholderData: keepPreviousData,
+    refetchInterval: 30_000,
+  });
   const items = data?.items ?? [];
   const [opened, setOpened] = useState<string | null>(null);
   return (
@@ -504,6 +513,7 @@ function HistoryCard() {
           </tbody>
         </table>
       )}
+      <Pager page={page} pageSize={HISTORY_PAGE} total={data?.total ?? 0} setPage={setPage} />
       <RunDrawer id={opened} onClose={() => setOpened(null)} />
     </Card>
   );
