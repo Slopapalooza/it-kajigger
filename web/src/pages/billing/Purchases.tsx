@@ -132,15 +132,15 @@ export default function Purchases() {
   const columns: Column<PurchaseRow>[] = [
     { key: "po_number", header: "PO number", sort: true, cell: (p) => <Link to={scope.to(`/purchases/${p.id}`)} className="font-medium whitespace-nowrap text-ink-900 tabular-nums hover:text-brand-700">{p.po_number}</Link> },
     {
-      key: "vendor", header: "Vendor", sort: true, className: "w-full max-w-0 min-w-[160px]",
+      key: "vendor", header: single ? "Supplier" : "Vendor", sort: true, className: "w-full max-w-0 min-w-[140px]",
       cell: (p) => (
         <div className="min-w-0">
-          <div className="truncate text-ink-900">{p.vendor || <span className="text-ink-400">No vendor</span>}</div>
+          <div className="truncate text-ink-900">{p.vendor || <span className="text-ink-400">{single ? "No supplier" : "No vendor"}</span>}</div>
           <div className="truncate text-[12px] text-ink-500">{[plural(Number(p.item_count) || 0, "line"), p.reference ? `Ref ${p.reference}` : null, p.ticket_number ? `Ticket #${p.ticket_number}` : null].filter(Boolean).join(" · ")}</div>
         </div>
       ),
     },
-    ...clientColumn<PurchaseRow>(scope).map((c) => ({ ...c, sort: "client", cell: (p: PurchaseRow) => (p.client_id ? <Link to={`/c/${p.client_id}`} className="whitespace-nowrap text-ink-700 hover:text-brand-700 hover:underline">{p.client_name}</Link> : <span className="text-ink-400">Internal</span>) })),
+    ...clientColumn<PurchaseRow>(scope).map((c) => ({ ...c, sort: "client", className: `${c.className} max-xl:max-w-40 max-xl:truncate`, cell: (p: PurchaseRow) => (p.client_id ? <Link to={`/c/${p.client_id}`} className="whitespace-nowrap text-ink-700 hover:text-brand-700 hover:underline">{p.client_name}</Link> : <span className="text-ink-400">Internal</span>) })),
     { key: "status", header: "Status", sort: true, cell: (p) => <Badge tone={purchaseTone[p.status] ?? "gray"} dot={p.status !== "canceled"}>{purchaseLabel[p.status] ?? p.status}</Badge> },
     { key: "order_date", header: "Ordered", sort: true, className: "hidden min-[1400px]:table-cell", cell: (p) => (p.order_date ? <span className="whitespace-nowrap text-ink-700">{fmtDay(p.order_date)}</span> : dash) },
     { key: "total", header: "Total", sort: true, className: "text-right", cell: (p) => <Money value={p.total} currency={cur} className={p.status === "canceled" ? "text-ink-400 line-through" : "font-medium text-ink-900"} /> },
@@ -149,7 +149,7 @@ export default function Purchases() {
       cell: (p) => (p.status === "canceled" ? dash : (
         <div className="whitespace-nowrap">
           {p.paid ? <Badge tone="green">Paid</Badge> : <Badge tone="yellow">Unpaid</Badge>}
-          {p.payment_method_name && <div className="mt-0.5 text-[12px] text-ink-500">{p.payment_method_name}{p.payment_method_last4 ? ` ··${p.payment_method_last4}` : ""}</div>}
+          {p.payment_method_name && <div className="mt-0.5 max-w-28 truncate text-[12px] text-ink-500 xl:max-w-44">{p.payment_method_name}{p.payment_method_last4 ? ` ··${p.payment_method_last4}` : ""}</div>}
         </div>
       )),
     },
@@ -191,7 +191,7 @@ export default function Purchases() {
             toolbar={<Checkbox checked={unpaid} onChange={setUnpaid} label="Unpaid only" />}
             empty={
               <EmptyState icon={ShoppingCart} title={list.q || unpaid ? "No purchases match" : tab.empty} action={!list.q && !unpaid && tab.id === "all" ? newButton || undefined : undefined}>
-                {list.q || unpaid ? "Try a different search or clear the filter." : tab.id === "all" ? "Record what you order from vendors, link it to ticket parts, and keep the receipts with it." : undefined}
+                {list.q || unpaid ? "Try a different search or clear the filter." : tab.id === "all" ? (single ? "Record what you order from suppliers and keep the receipts with it." : "Record what you order from vendors, link it to ticket parts, and keep the receipts with it.") : undefined}
               </EmptyState>
             }
           />

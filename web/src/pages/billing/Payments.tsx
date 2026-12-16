@@ -24,12 +24,12 @@ export default function Payments() {
       key: "paid_at", header: "Date",
       cell: (p) => <Tooltip content={fmtDateTime(p.paid_at)}><span className="whitespace-nowrap text-ink-800">{new Date(p.paid_at).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" })}</span></Tooltip>,
     },
-    ...clientColumn<Payment>(scope),
+    ...clientColumn<Payment>(scope).map((c) => ({ ...c, className: `${c.className} max-xl:max-w-40 max-xl:truncate` })),
     {
       key: "invoice_number", header: "Invoice",
       cell: (p) => <Link to={scope.to(`/invoices/${p.invoice_id}`)} className="font-medium whitespace-nowrap text-ink-900 tabular-nums hover:text-brand-700 hover:underline">{p.invoice_number ?? `Invoice ${p.invoice_id}`}</Link>,
     },
-    { key: "method", header: "Method", className: "max-w-44 xl:max-w-52", cell: (p) => <PaymentMethod payment={p} /> },
+    { key: "method", header: "Method", className: "max-w-36 xl:max-w-52", cell: (p) => <PaymentMethod payment={p} /> },
     { key: "amount", header: "Amount", className: "text-right", cell: (p) => <Money value={p.amount} currency={cur} className={p.status === "succeeded" ? "font-medium text-ink-900" : "text-ink-500"} /> },
     { key: "fee_amount", header: "Card fee", help: "The processing fee the client paid on top of the amount, when the card fee is on in Receivables settings.", className: "text-right max-xl:hidden", cell: (p) => <Money value={p.fee_amount} currency={cur} dashZero /> },
     { key: "refunded_amount", header: "Refunded", className: "text-right max-xl:hidden", cell: (p) => <Money value={p.refunded_amount} currency={cur} dashZero negative /> },
@@ -38,7 +38,7 @@ export default function Payments() {
       cell: (p) => (
         <div>
           <Badge tone={paymentTone[p.status] ?? "gray"} dot>{paymentStatusLabel[p.status] ?? p.status}</Badge>
-          {p.failure_message && <div className="mt-1 max-w-60 text-[12px] text-red-700">{p.failure_message}</div>}
+          {p.failure_message && <div className="mt-1 max-w-44 text-[12px] text-red-700 xl:max-w-60">{p.failure_message}</div>}
         </div>
       ),
     },

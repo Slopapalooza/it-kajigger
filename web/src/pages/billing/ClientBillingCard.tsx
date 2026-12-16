@@ -80,7 +80,7 @@ function TermsForm({ profile, canWrite, currency, onChanged }: { profile: Client
           <Field label="Net days" help="How many days after the issue date this client's invoices are due.">
             <Input type="number" min={0} max={365} step={1} aria-label="Net days" placeholder={`Default: Net ${profile.default_net_days}`} value={form.net_days ?? ""} onChange={(e) => set({ net_days: e.target.value === "" ? undefined : Number(e.target.value) })} />
           </Field>
-          <Field label="Hourly rate">
+          <Field label="Hourly rate" help="This client's rate for ticket time, times each work type's multiplier. Work types with a rate of their own keep it. Empty uses the default rate.">
             <DecimalInput value={form.hourly_rate} prefix={currencySymbol(currency)} placeholder={`Default: ${defaultRate}`} ariaLabel="Hourly rate" onChange={(v) => set({ hourly_rate: v })} />
           </Field>
         </div>
@@ -157,7 +157,7 @@ function AutoBilling({ profile, canWrite, currency, onChanged }: { profile: Clie
           <div className="flex flex-wrap gap-x-5 gap-y-2">
             <Checkbox checked={form.time} disabled={!canWrite} onChange={(v) => set({ time: v })} label="Include time" />
             <Checkbox checked={form.materials} disabled={!canWrite} onChange={(v) => set({ materials: v })} label="Include materials" />
-            <Checkbox checked={form.resolved_only} disabled={!canWrite} onChange={(v) => set({ resolved_only: v })} label="Resolved tickets only" />
+            <Checkbox checked={form.resolved_only} disabled={!canWrite} onChange={(v) => set({ resolved_only: v })} label="Resolved tickets only" help="Only time and materials on tickets that are resolved or closed. Time logged without a ticket is always included." />
           </div>
           <div>
             <Segmented<"draft" | "send"> label="What happens to the invoice" disabled={!canWrite} value={form.send ? "send" : "draft"} onChange={(v) => set({ send: v === "send", autopay: v === "send" ? form.autopay : false })}
@@ -264,9 +264,7 @@ export function ClientBillingCard({ client, canWrite, onSaved }: Props) {
         <div className="flex items-start justify-between gap-4 py-3">
           <div>
             <div className="text-sm font-medium text-ink-900">Exempt from the card fee</div>
-            <p className="mt-0.5 text-[12.5px] leading-snug text-ink-500">
-              This client pays no card processing fee when paying by card.{settings.data && !settings.data.card_fee_enabled ? " The card fee is currently off for everyone." : ""}
-            </p>
+            {settings.data && !settings.data.card_fee_enabled && <p className="mt-0.5 text-[12.5px] leading-snug text-ink-500">The card fee is off for every client in Receivables settings.</p>}
           </div>
           <Switch checked={!!profile.card_fee_exempt} disabled={!canWrite || busy !== null} onChange={(v) => void toggle("fee", { card_fee_exempt: v }, v ? "Client exempted from the card fee" : "Client pays the card fee again")} />
         </div>

@@ -310,7 +310,7 @@ function ChecklistCard({ checklist, onOpen }: { checklist: Checklist; onOpen: (t
           </li>
         ))}
       </ul>
-      {!checklist.ready && <p className="mt-3 border-t border-ink-100 pt-2.5 text-[12px] text-ink-500">Nothing is sent until every step that is not marked recommended is done. Records that need a link or mapping later wait on their own and say what is missing.</p>}
+      {!checklist.ready && <p className="mt-3 border-t border-ink-100 pt-2.5 text-[12px] text-ink-500">Syncing starts once every step not marked recommended is done.</p>}
     </Card>
   );
 }

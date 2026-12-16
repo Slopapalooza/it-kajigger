@@ -704,7 +704,7 @@ func (rv *resolver) target(ctx context.Context, entity string, localID int64) (i
 	key := fmt.Sprintf("link:%s:%d", entity, localID)
 	sys := providerName(rv.provider)
 	if rule == "wait" {
-		return "", false, missingf(key, "%s is not linked to a %s %s yet: link it, or choose Create new, under Administration > Accounting > %s", p.Name, sys, word, tab)
+		return "", false, missingf(key, "%s is not linked to a %s %s yet: link it, or choose Create new, under Administration › Accounting › %s", p.Name, sys, word, tab)
 	}
 	mt := rv.matchers[entity]
 	if mt == nil {
@@ -722,7 +722,7 @@ func (rv *resolver) target(ctx context.Context, entity string, localID int64) (i
 		return c.ID, false, nil
 	}
 	if len(cs) > 0 && cs[0].Score >= scoreLikely {
-		return "", false, missingf(key, "%s may already be in %s as %q (%s): link it, or choose Create new, under Administration > Accounting > %s",
+		return "", false, missingf(key, "%s may already be in %s as %q (%s): link it, or choose Create new, under Administration › Accounting › %s",
 			p.Name, sys, cs[0].Name, cs[0].Reason, tab)
 	}
 	return "", true, nil

@@ -1,4 +1,4 @@
-// "Email" tab for Administration > Settings: the SMTP server used for outgoing mail such as invoices.
+// "Outgoing email" tab for Administration › Settings: the SMTP server used for outgoing mail such as invoices.
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { CheckCircle2, Send, XCircle } from "lucide-react";
 import { useEffect, useState, type FormEvent } from "react";
@@ -92,7 +92,7 @@ export function MailSettingsTab() {
             <Field label="SMTP server">
               <Input value={form.host} maxLength={253} autoComplete="off" spellCheck={false} placeholder="smtp.example.com" onChange={(e) => set({ host: e.target.value })} />
             </Field>
-            <Field label="Port" hint={`Leave empty for 587. Usual port for the security below: ${DEFAULT_PORT[form.tls]}.`}>
+            <Field label="Port" hint={form.tls === "starttls" ? "Empty uses 587, the usual port for STARTTLS." : `Empty uses 587; ${form.tls === "tls" ? "TLS" : "a server without encryption"} usually needs ${DEFAULT_PORT[form.tls]}.`}>
               <div><NumberInput value={form.port} min={1} max={65535} step={1} placeholder="587" ariaLabel="Port" onChange={(v) => set({ port: v })} /></div>
             </Field>
             <div className="sm:col-span-2">

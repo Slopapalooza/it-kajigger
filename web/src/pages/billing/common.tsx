@@ -133,7 +133,7 @@ export const isOpenInvoice = (s: InvoiceStatus) => s === "sent" || s === "viewed
 
 export function InvoiceStatusBadge({ invoice }: { invoice: Pick<Invoice, "status" | "overdue"> }) {
   return (
-    <span className="inline-flex items-center gap-1.5">
+    <span className="inline-flex flex-wrap items-center gap-x-1.5 gap-y-1">
       <Badge tone={invoiceTone[invoice.status] ?? "gray"} dot={invoice.status !== "void"}>{invoiceLabel[invoice.status] ?? titleCase(invoice.status)}</Badge>
       {invoice.overdue && <Badge tone="red">Overdue</Badge>}
     </span>

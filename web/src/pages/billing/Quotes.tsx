@@ -1,6 +1,6 @@
 // Quotes: estimates clients accept or decline online, that become invoices and can start a project.
 import { useQuery } from "@tanstack/react-query";
-import { ArrowLeft, CheckCircle2, Copy, ExternalLink, FileText, FolderKanban, Plus, Receipt, RotateCcw, Send, Trash2, XCircle } from "lucide-react";
+import { ArrowLeft, CheckCircle2, Copy, ExternalLink, FileText, FolderKanban, Plus, Receipt, RotateCcw, Save, Send, Trash2, XCircle } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router";
 import { DataTable, useList, type Column } from "@/components/table";
@@ -51,11 +51,19 @@ export function Quotes() {
       key: "number", header: "Quote", sort: true, className: "w-24",
       cell: (q) => <Link to={scope.to(`/quotes/${q.id}`)} className="font-medium whitespace-nowrap text-ink-900 tabular-nums hover:text-brand-700">{q.display_number}</Link>,
     },
-    { key: "title", header: "Title", sort: true, className: "w-full max-w-0 min-w-[200px]", cell: (q) => <span className="block truncate text-ink-900">{q.title}</span> },
-    ...clientColumn<QuoteRow>(scope).map((c) => ({ ...c, sort: "client" })),
-    { key: "expires_on", header: "Valid until", sort: true, className: "max-sm:hidden", cell: (q) => <span className={q.expired ? "whitespace-nowrap text-amber-700" : "whitespace-nowrap text-ink-700"}>{q.expires_on ? fmtDay(q.expires_on) : "—"}</span> },
+    {
+      key: "title", header: "Title", sort: true, className: "w-full max-w-0 min-w-[180px]",
+      cell: (q) => (
+        <div className="min-w-0">
+          <span className="block truncate text-ink-900">{q.title}</span>
+          {q.expires_on && <span className={`block truncate text-[12px] xl:hidden ${q.expired ? "text-amber-700" : "text-ink-500"}`}>Valid until {fmtDay(q.expires_on)}</span>}
+        </div>
+      ),
+    },
+    ...clientColumn<QuoteRow>(scope).map((c) => ({ ...c, sort: "client", className: `${c.className} max-xl:max-w-40 max-xl:truncate` })),
+    { key: "expires_on", header: "Valid until", sort: true, className: "max-xl:hidden", cell: (q) => <span className={q.expired ? "whitespace-nowrap text-amber-700" : "whitespace-nowrap text-ink-700"}>{q.expires_on ? fmtDay(q.expires_on) : "—"}</span> },
     { key: "total", header: "Total", sort: true, className: "text-right", cell: (q) => <span className="font-medium whitespace-nowrap text-ink-900 tabular-nums">{fmtMoney(q.total, q.currency || currency)}</span> },
-    { key: "status", header: "Status", sort: true, cell: (q) => <Badge tone={q.expired ? "yellow" : quoteTone[q.status]}>{q.expired ? "Expired" : quoteLabel[q.status]}</Badge> },
+    { key: "status", header: "Status", sort: true, cell: (q) => <Badge tone={q.expired ? "yellow" : quoteTone[q.status]} dot>{q.expired ? "Expired" : quoteLabel[q.status]}</Badge> },
   ];
   return (
     <>
@@ -122,8 +130,9 @@ export function QuotePage() {
   const [busy, setBusy] = useState<string | null>(null);
   const [accepting, setAccepting] = useState(false);
   const [declining, setDeclining] = useState(false);
+  const reset = (d: QuoteDetail) => setForm({ title: d.title, contact_id: d.contact_id, expires_on: d.expires_on ? dateInput(d.expires_on) : "", intro: d.intro ?? "", terms: d.terms ?? "", internal_note: d.internal_note ?? "", lines: linesFromItems(d.items) });
   useEffect(() => {
-    if (q) setForm({ title: q.title, contact_id: q.contact_id, expires_on: q.expires_on ? dateInput(q.expires_on) : "", intro: q.intro ?? "", terms: q.terms ?? "", internal_note: q.internal_note ?? "", lines: linesFromItems(q.items) });
+    if (q) reset(q);
   }, [q?.updated_at]); // eslint-disable-line react-hooks/exhaustive-deps
   const back = <Link to={scope.to("/quotes")} className="mb-2 inline-flex items-center gap-1 text-[13px] font-medium text-ink-500 hover:text-ink-800"><ArrowLeft className="size-3.5" /> Quotes</Link>;
   if (error) {
@@ -198,10 +207,11 @@ export function QuotePage() {
     <>
       <QuoteGuard dirty={editable && dirty} />
       {back}
-      <PageHeader icon={FileText} title={<span className="flex items-center gap-2">{q.display_number}<Badge tone={q.expired ? "yellow" : quoteTone[q.status]}>{q.expired ? "Expired" : quoteLabel[q.status]}</Badge></span>}
+      <PageHeader icon={FileText} title={<span className="flex items-center gap-2">{q.display_number}<Badge tone={q.expired ? "yellow" : quoteTone[q.status]} dot>{q.expired ? "Expired" : quoteLabel[q.status]}</Badge></span>}
         subtitle={<Link to={`/c/${q.client_id}`} className="hover:text-brand-700">{q.client_name}</Link>}
         actions={canEdit && <div className="flex flex-wrap gap-2">
-          {editable && dirty && <Button variant="primary" loading={busy === "save"} onClick={() => void save()}>Save</Button>}
+          {editable && dirty && <Button disabled={busy !== null} onClick={() => { reset(q); setShowErrors(false); }}>Discard</Button>}
+          {editable && dirty && <Button variant="primary" icon={Save} loading={busy === "save"} onClick={() => void save()}>Save</Button>}
           {editable && <Button icon={Send} loading={busy === "send"} onClick={() => void act("send")}>{q.status === "sent" ? "Send again" : "Send"}</Button>}
           {editable && <Button icon={CheckCircle2} onClick={() => (form.lines.length ? setAccepting(true) : toast("Add at least one line before marking the quote accepted.", "error"))}>Mark accepted</Button>}
           {editable && <Button icon={XCircle} onClick={() => setDeclining(true)}>Mark declined</Button>}

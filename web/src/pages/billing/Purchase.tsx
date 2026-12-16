@@ -129,7 +129,7 @@ function Receipts({ purchase, canWrite, onChanged }: { purchase: PurchaseDetail;
       ) : undefined}
     >
       {purchase.receipts.length === 0 ? (
-        <p className="flex items-center gap-2 text-[13px] text-ink-500"><Paperclip className="size-4 text-ink-300" />No receipts attached. Add the vendor's invoice or order confirmation for your records.</p>
+        <p className="flex items-center gap-2 text-[13px] text-ink-500"><Paperclip className="size-4 text-ink-300" />No receipts attached.</p>
       ) : (
         <AttachmentList files={purchase.receipts as unknown as FileRecord[]} onDelete={canWrite ? (f) => void remove(f) : undefined} />
       )}
@@ -140,6 +140,7 @@ function Receipts({ purchase, canWrite, onChanged }: { purchase: PurchaseDetail;
 function PurchaseEditor({ purchase, initialLines }: { purchase: PurchaseDetail | null; initialLines?: Line[] }) {
   const scope = useScope();
   const { single } = useMode(); // one company: no client to choose
+  const vendorWord = single ? "Supplier" : "Vendor"; // the menu calls them suppliers in single company mode
   const navigate = useNavigate();
   const canWrite = useCanEdit("billing.edit");
   const invalidate = useInvalidate();
@@ -294,13 +295,13 @@ function PurchaseEditor({ purchase, initialLines }: { purchase: PurchaseDetail |
             <span className="flex size-10 shrink-0 items-center justify-center rounded-lg bg-white text-brand-600 shadow-card ring-1 ring-ink-200"><ShoppingCart className="size-5" /></span>
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2.5">
-                <h1 className="text-[22px] leading-tight font-semibold text-ink-900 tabular-nums">{isNew ? "New purchase" : purchase!.po_number}</h1>
+                <h1 className="text-[22px] leading-tight font-semibold text-ink-900">{isNew ? "New purchase" : purchase!.po_number}</h1>
                 <Badge tone={purchaseTone[status]} dot={status !== "canceled"}>{purchaseLabel[status]}</Badge>
                 {!isNew && status !== "canceled" && (purchase!.paid ? <Badge tone="green">Paid</Badge> : <Badge tone="yellow">Unpaid</Badge>)}
               </div>
-              <div className="mt-0.5 text-[13px] text-ink-500">
-                {isNew ? "Saved as a draft. Mark it ordered once the order is placed." : <>{purchase!.vendor || "No vendor"}{purchase!.created_by_name ? ` · created ${fmtDateTime(purchase!.created_at)} by ${purchase!.created_by_name}` : ""}</>}
-              </div>
+              {!isNew && <div className="mt-0.5 text-[13px] text-ink-500">
+                {purchase!.vendor || `No ${vendorWord.toLowerCase()}`}{purchase!.created_by_name ? ` · created ${fmtDateTime(purchase!.created_at)} by ${purchase!.created_by_name}` : ""}
+              </div>}
             </div>
           </div>
           <div className="flex flex-wrap items-center justify-end gap-2">{actions}</div>
@@ -393,16 +394,16 @@ function PurchaseEditor({ purchase, initialLines }: { purchase: PurchaseDetail |
         <div className="grid items-start gap-4 md:grid-cols-2 min-[1400px]:flex min-[1400px]:flex-col min-[1400px]:items-stretch">
           <Card title="Order">
             <fieldset disabled={fieldsOff} className="space-y-3.5">
-              <Field label="Vendor">
+              <Field label={vendorWord}>
                 <Select value={form.vendor_id ?? ""} onChange={(e) => set({ vendor_id: e.target.value ? Number(e.target.value) : null })}>
-                  <option value="">Not in the vendor list</option>
+                  <option value="">Not in the {vendorWord.toLowerCase()} list</option>
                   {(vendors.data?.items ?? []).map((v) => <option key={v.id} value={v.id}>{v.name}</option>)}
                 </Select>
               </Field>
-              {!form.vendor_id && <Field label="Vendor name" hint={<>For a one-time seller. Add regular vendors under <Link to="/admin/vendors" className="font-medium text-brand-700 hover:underline">Vendors</Link>.</>}><Input value={form.vendor_name} maxLength={200} placeholder="Amazon" onChange={(e) => set({ vendor_name: e.target.value })} /></Field>}
+              {!form.vendor_id && <Field label={`${vendorWord} name`} hint={<>For a one-time seller. Add regular {single ? "suppliers" : "vendors"} under <Link to="/admin/vendors" className="font-medium text-brand-700 hover:underline">{single ? "Suppliers" : "Vendors"}</Link>.</>}><Input value={form.vendor_name} maxLength={200} placeholder="Amazon" onChange={(e) => set({ vendor_name: e.target.value })} /></Field>}
               <div className="grid grid-cols-2 gap-3">
                 <Field label="PO number" help={isNew ? `Leave empty to take the next number automatically. The prefix is set in ${single ? "Purchase" : "Payables"} settings.` : undefined}><Input value={form.po_number} maxLength={40} placeholder={isNew ? `${settings.data?.purchase_prefix ?? "PO-"}…` : ""} onChange={(e) => set({ po_number: e.target.value })} /></Field>
-                <Field label="Vendor reference" help="The vendor's order or invoice number."><Input value={form.reference} maxLength={120} onChange={(e) => set({ reference: e.target.value })} /></Field>
+                <Field label={`${vendorWord} reference`} help={`The ${vendorWord.toLowerCase()}'s order or invoice number.`}><Input value={form.reference} maxLength={120} onChange={(e) => set({ reference: e.target.value })} /></Field>
               </div>
               {!single && <Field label="Client" help="The client this is bought for. Leave empty for stock or internal purchases.">
                 <ClientSelect value={form.client_id} placeholder="No client" onChange={(id) => set({ client_id: id, ticket_id: null })} />

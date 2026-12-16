@@ -105,14 +105,15 @@ export default function Invoices() {
       {s && (Number(s.unbilled_materials) > 0 || Number(s.parts_to_order) > 0 || Number(s.purchases_on_order) > 0 || Number(s.purchases_unpaid) > 0 || Number(s.unbilled_tickets) > 0) && (
         <div className="mb-4 flex flex-wrap items-center gap-2 text-[13px]">
           {([
-            [Number(s.unbilled_tickets), "ticket", "with unbilled time", "/unbilled"],
-            [Number(s.unbilled_materials), "material", "to bill", "/unbilled"],
-            [Number(s.parts_to_order), "part", "to order", "/purchases?view=parts"],
-            [Number(s.purchases_on_order), "purchase", "on order", "/purchases"],
-            [Number(s.purchases_unpaid), "purchase", "unpaid", "/purchases?view=all"],
-          ] as [number, string, string, string][]).filter(([n]) => n > 0).map(([n, noun, rest, path]) => (
-            <Link key={noun + rest} to={scope.to(path)} className="inline-flex items-center gap-1.5 rounded-full border border-ink-200 bg-white px-3 py-1 text-ink-700 shadow-sm hover:border-ink-300 hover:text-ink-900">
-              <span className="font-semibold text-ink-900 tabular-nums">{n.toLocaleString()}</span>{n === 1 ? noun : noun + "s"} {rest}
+            [Number(s.unbilled_tickets), (n: number) => `${n === 1 ? "ticket" : "tickets"} with unbilled time`, "/unbilled"],
+            [Number(s.unbilled_materials), (n: number) => `${n === 1 ? "material" : "materials"} to bill`, "/unbilled"],
+            [Number(s.parts_to_order), (n: number) => `${n === 1 ? "part" : "parts"} to order`, "/purchases?view=parts"],
+            [Number(s.purchases_on_order), (n: number) => `${n === 1 ? "purchase" : "purchases"} on order`, "/purchases"],
+            // A sum of money, not a count: what is still to be paid to vendors.
+            [Number(s.purchases_unpaid), () => "of purchases unpaid", "/purchases?view=all", true],
+          ] as [number, (n: number) => string, string, boolean?][]).filter(([n]) => n > 0).map(([n, text, path, money]) => (
+            <Link key={text(n)} to={scope.to(path)} className="inline-flex items-center gap-1.5 rounded-full border border-ink-200 bg-white px-3 py-1 text-ink-700 shadow-sm hover:border-ink-300 hover:text-ink-900">
+              <span className="font-semibold text-ink-900 tabular-nums">{money ? fmtMoney(n, cur) : n.toLocaleString()}</span>{text(n)}
             </Link>
           ))}
         </div>
