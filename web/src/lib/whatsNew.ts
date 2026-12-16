@@ -26,6 +26,26 @@ export const WHATS_NEW: WhatsNewRelease[] = [
         to: "/bitlocker?tab=ready",
         link: "Open BitLocker",
       },
+      {
+        title: "Policies show what they leave unset",
+        body: "A setting a policy does not set now reads Not set, with the value the device actually gets, instead of Off. Devices combine the policies of their folders setting by setting, and the Policies page says how.",
+        to: "/policies",
+        link: "Open policies",
+        admin: true,
+      },
+      {
+        title: "Log time for a client from the Time page",
+        body: "Log time on the Time page now asks which client the time is for. Time logged for no client is internal and never billed.",
+        to: "/time",
+        link: "Open time",
+      },
+      {
+        title: "Asked first: old builds, rollouts, and package sources",
+        body: "Keeping fewer agent builds, turning on automatic agent updates, removing a Chocolatey package source, and turning off the community repository now ask before they delete builds, start a rollout, or change what devices can install.",
+        to: "/admin/agent-updates",
+        link: "Open agent updates",
+        admin: true,
+      },
     ],
   },
   {
