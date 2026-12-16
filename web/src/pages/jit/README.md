@@ -25,14 +25,14 @@ rank, and the request page shows the three worst risks above the buttons, with e
 - The QR page never shows the match code; its length comes from `match_code_length`.
 - Guardrails (`guardrails.tsx`): the value for all clients is the baseline; a client, device folder, or device can only add
   restrictions (the server ignores "off" below the global level), so those levels offer "inherit" or "on". Folder and
-  device overrides are on Settings > Guardrails and the device tab.
+  device overrides are on Settings › Safety limits and the device tab.
 - Starting Technician Mode needs a waiting Technician Mode request (the user pressed the hotkey), because the lease is
   tied to that Windows session (D11).
 
 ## VirusTotal reputation (contract section 10)
 
 `reputation.tsx` shows the evidence field on its own (never merged with scan or signature); `VirusTotalTab.tsx` is the
-VirusTotal tab of both Administration > Settings and Admin access > Settings. The "View on VirusTotal" link is built from the validated hex digest, never
+VirusTotal tab of both Administration › Settings and Admin access › Settings. The "View on VirusTotal" link is built from the validated hex digest, never
 from the server's `link`. The queue shows the `reputation_flagged` flag.
 
 ## Development mock

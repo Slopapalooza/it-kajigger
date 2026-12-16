@@ -362,7 +362,7 @@ export default function Leases() {
 
   return (
     <>
-      <PageHeader icon={KeyRound} title="Admin sessions" subtitle={<ScopeNote />} actions={<EmergencyButton />} />
+      <PageHeader icon={KeyRound} title="Admin access sessions" subtitle={<ScopeNote />} actions={<EmergencyButton />} />
       <JitNav />
       {incidents > 0 && (
         <Banner tone="red" icon={AlertTriangle} action={tab.id !== "incidents" ? <Button size="sm" onClick={() => setTab("incidents")}>Show them</Button> : undefined}>

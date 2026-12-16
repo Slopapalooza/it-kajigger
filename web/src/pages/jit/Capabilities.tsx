@@ -48,7 +48,7 @@ export default function CapabilitiesPage() {
   const inactive = q.data?.inactive_rules ?? [];
   return (
     <>
-      <PageHeader icon={Gauge} title="Device support" subtitle={<><ScopeNote /><span>The server sends no work to a device for a method it does not support.</span></>} />
+      <PageHeader icon={Gauge} title="Admin access device support" subtitle={<><ScopeNote /><span>The server sends no work to a device for a method it does not support.</span></>} />
       <JitNav />
       {/* Automatic rules never apply to the native route (rerun ruling of 2026-12-08), whatever a device reports. */}
       {(route === "native_uac" || !route) && (
