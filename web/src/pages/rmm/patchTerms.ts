@@ -29,7 +29,8 @@ export const MAX_FAILED_TRIES = 3;
 
 /** For a Status column's "?" tip. */
 export const PATCH_STATUS_HELP =
-  "Pending: not approved yet, waiting for a technician or for its deferral to pass. Approved: installs in the next install window, or when a technician installs it " +
+  "Pending: not approved yet. One that shows an Auto-approves date waits out its deferral and approves itself then; one without waits for a technician. " +
+  "Approved: installs in the next install window, or when a technician installs it " +
   "where the policy doesn't manage Windows updates. " +
   `Rejected: never installs. Failed: the last install did not succeed. The install windows try it again until it has failed ${MAX_FAILED_TRIES} times ` +
   "in a row; then it waits until a technician approves it again.";
@@ -40,6 +41,44 @@ export function failedTriesNote(p: { status: string; failed_tries?: number }): s
   const left = MAX_FAILED_TRIES - p.failed_tries;
   if (left <= 0) return `Failed ${MAX_FAILED_TRIES} times in a row, so the install windows stopped trying it. Approve it again to retry.`;
   return `Tries again in the next install window (${left === 1 ? "last try" : `${left} tries left`}).`;
+}
+
+/** "Dec 18", or with the time "Dec 18, 2:05 PM"; the year only when it is not this year. Its spaces do not break, so a
+ * note that wraps keeps the date on one line. */
+function shortWhen(v: string, withTime: boolean): string {
+  const d = new Date(v);
+  if (isNaN(d.getTime())) return "";
+  const opts: Intl.DateTimeFormatOptions = { month: "short", day: "numeric" };
+  if (d.getFullYear() !== new Date().getFullYear()) opts.year = "numeric";
+  if (withTime) Object.assign(opts, { hour: "numeric", minute: "2-digit" });
+  return d.toLocaleString(undefined, opts).replace(/\s/g, "\u00a0");
+}
+
+/** Under a pending update's status: when it approves itself, as its deferral ends. Null when it waits for a
+ * technician instead, and on servers before 0.1.18, which leave the date out. */
+export function autoApproveNote(p: { status: string; auto_approve_at?: string | null }): string | null {
+  if (p.status !== "pending" || !p.auto_approve_at) return null;
+  return `Auto-approves ${shortWhen(p.auto_approve_at, true)}`;
+}
+
+/** The note's tip: why the update waits, and what happens then. */
+export function autoApproveTip(p: { released_at: string | null; auto_approve_at?: string | null }): string {
+  const days = p.released_at && p.auto_approve_at ? Math.round((Date.parse(p.auto_approve_at) - Date.parse(p.released_at)) / 86_400_000) : NaN;
+  const wait = Number.isFinite(days) && days > 0
+    ? `Its policy or an Auto approve rule waits ${days === 1 ? "1 day" : `${days} days`} after an update's release (${shortWhen(p.released_at!, false)}) before approving it.`
+    : "Its policy or an Auto approve rule waits a number of days after an update's release before approving it.";
+  return `${wait} Then it installs in the next install window. Approve it now to install it sooner.`;
+}
+
+/** Under an update's status counts on the Patching page: when it approves itself on the devices where it is pending.
+ * Null when every pending device waits for a technician. */
+export function waitingNote(u: { pending: number; waiting?: number; auto_approve_from?: string | null; auto_approve_until?: string | null }): string | null {
+  if (!u.waiting || !u.auto_approve_from) return null;
+  const from = shortWhen(u.auto_approve_from, false);
+  const until = shortWhen(u.auto_approve_until || u.auto_approve_from, false);
+  const when = from === until ? from : `${from} – ${until}`;
+  if (u.waiting >= u.pending) return `Auto-approves ${when}`;
+  return `${u.waiting} of ${u.pending} pending ${u.waiting === 1 ? "auto-approves" : "auto-approve"} ${when}`;
 }
 
 /** Who decided an update, under its status: a technician's name, "policy", or "rule" (an Auto approve or Blocked rule). */

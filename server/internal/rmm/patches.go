@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
@@ -36,37 +37,44 @@ type missingPatch struct {
 
 // decidePatch applies the approval rules (patch_rules.go), then the policy's settings (patch_categories.go), to a pending patch.
 // rules are the rules for the device's policy, strongest first. It returns the new status ("pending" when a
-// technician must decide) and who decided ("rule", "policy", or "").
+// technician must decide or the update waits out its deferral) and who decided ("rule", "policy", or "").
 func decidePatch(p *missingPatch, ep *effectivePolicy, rules []patchRule, managed map[string]bool) (string, string) {
+	status, by, _ := decidePatchAt(p, ep, rules, managed, time.Now())
+	return status, by
+}
+
+// decidePatchAt is decidePatch at the time now, and also returns, for an update that stays pending only because it
+// waits out its deferral, when the deferral ends: from then on the policy or a rule approves it. Nil otherwise.
+func decidePatchAt(p *missingPatch, ep *effectivePolicy, rules []patchRule, managed map[string]bool, now time.Time) (string, string, *time.Time) {
 	if r := updateRuleFor(p, rules); r != nil {
 		if r.Action == "approve" {
-			return "approved", "rule"
+			return "approved", "rule", nil
 		}
-		return "rejected", "rule"
+		return "rejected", "rule", nil
 	}
 	if p.Kind == "software" {
 		tp := ep.Cfg.ThirdParty
 		if !tp.Enabled {
-			return "pending", ""
+			return "pending", "", nil
 		}
 		for _, ex := range tp.Exclude {
 			if strings.EqualFold(ex, p.UpdateID) {
-				return "rejected", "policy"
+				return "rejected", "policy", nil
 			}
 		}
 		// A package the policy pins to a version stays there: its upgrade waits for a technician in every mode.
 		if follows, ok := managed[strings.ToLower(p.UpdateID)]; ok && !follows {
-			return "pending", ""
+			return "pending", "", nil
 		}
 		switch tp.Mode {
 		case "all":
-			return "approved", "policy"
+			return "approved", "policy", nil
 		case "managed":
 			if managed[strings.ToLower(p.UpdateID)] {
-				return "approved", "policy"
+				return "approved", "policy", nil
 			}
 		}
-		return "pending", ""
+		return "pending", "", nil
 	}
 	// A policy that does not manage Windows updates approves nothing itself, but severity and category rules still
 	// approve on its devices; only scheduled scans and installs stop. The rules still follow its deferral and the
@@ -81,14 +89,15 @@ func decidePatch(p *missingPatch, ep *effectivePolicy, rules []patchRule, manage
 	}
 	switch decision {
 	case "approve":
-		if deferred(p, days) {
-			return "pending", "" // still inside the deferral window; re-evaluated on the next scan
+		// Still inside the deferral window: approved when it ends (approveWaitingPatches), or at a scan after that.
+		if until := deferralEnd(p, days, now); until != nil {
+			return "pending", "", until
 		}
-		return "approved", by
+		return "approved", by, nil
 	case "reject":
-		return "rejected", "policy"
+		return "rejected", "policy", nil
 	}
-	return "pending", ""
+	return "pending", "", nil
 }
 
 // refreshPatchSummary recounts the devices' patches by status into devices.patch_summary.
@@ -172,14 +181,15 @@ func (m *module) ingestPatches(ctx context.Context, deviceID int64, data json.Ra
 				swIDs = append(swIDs, p.UpdateID)
 				p.Optional = false // only Windows Update has optional updates
 			}
-			status, by := decidePatch(p, ep, rules, managed)
-			// Keep a technician's or earlier decision; only undecided (pending) rows take the new verdict. A block
+			status, by, waitUntil := decidePatchAt(p, ep, rules, managed, time.Now())
+			// Keep a technician's or earlier decision; only undecided (pending) rows take the new verdict, and with it
+			// when the update approves itself (auto_approve_at, set only while it is pending). A block
 			// rule is the exception: like applyPatchRule, it overrides an approval that has not installed yet.
 			// A failed patch stays failed, and tries again in the install windows until it has failed maxFailedTries
 			// times in a row; a newer version of a third-party update starts the count over.
 			if _, err := tx.Exec(ctx, `insert into device_patches(device_id, update_id, kind, kb, title, severity, category, current_version, new_version,
-					size_bytes, released_at, status, decided_by, reboot_required, optional)
-				values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::text::timestamptz,$12,nullif($13,''),$14,$15)
+					size_bytes, released_at, status, decided_by, reboot_required, optional, auto_approve_at)
+				values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::text::timestamptz,$12,nullif($13,''),$14,$15,$16)
 				on conflict (device_id, kind, update_id) do update set title = excluded.title, severity = excluded.severity,
 					category = excluded.category, current_version = excluded.current_version, new_version = excluded.new_version,
 					size_bytes = excluded.size_bytes, reboot_required = excluded.reboot_required, optional = excluded.optional, updated_at = now(),
@@ -192,9 +202,10 @@ func (m *module) ingestPatches(ctx context.Context, deviceID int64, data json.Ra
 					failed_tries = case when device_patches.status = 'failed' and device_patches.new_version is not distinct from excluded.new_version
 							and not (excluded.decided_by = 'rule' and excluded.status = 'rejected') then device_patches.failed_tries
 						else 0 end,
+					auto_approve_at = case when device_patches.status in ('pending','installed') then excluded.auto_approve_at end,
 					installed_at = null`,
 				deviceID, p.UpdateID, p.Kind, nz(p.KB), p.Title, p.Severity, nz(p.Category), nz(p.CurrentVersion), nz(p.NewVersion),
-				p.SizeBytes, p.ReleasedAt, status, by, p.RebootRequired, p.Optional); err != nil {
+				p.SizeBytes, p.ReleasedAt, status, by, p.RebootRequired, p.Optional, waitUntil); err != nil {
 				return err
 			}
 		}
@@ -452,7 +463,11 @@ func (m *module) listPatches(w http.ResponseWriter, r *http.Request) error {
 				count(*) as devices,
 				count(*) filter (where p.status = 'pending') as pending, count(*) filter (where p.status = 'approved') as approved,
 				count(*) filter (where p.status = 'rejected') as rejected, count(*) filter (where p.status = 'installed') as installed,
-				count(*) filter (where p.status = 'failed') as failed
+				count(*) filter (where p.status = 'failed') as failed,
+				-- Pending devices where the update approves itself when its deferral ends, and when that is.
+				count(*) filter (where p.status = 'pending' and p.auto_approve_at is not null) as waiting,
+				min(p.auto_approve_at) filter (where p.status = 'pending') as auto_approve_from,
+				max(p.auto_approve_at) filter (where p.status = 'pending') as auto_approve_until
 			from device_patches p join devices d on d.id = p.device_id where `+cond+`
 			group by p.kind, p.update_id order by min(`+sevOrder+`), max(p.title)`+limit, args...)
 		if err == nil {
@@ -567,11 +582,11 @@ func (m *module) decidePatches(w http.ResponseWriter, r *http.Request) error {
 	switch {
 	case len(in.IDs) > 0:
 		// A decision starts the failed tries over: Approve again on a failed update gives it maxFailedTries more.
-		rows, err = m.a.DB.Query(ctx, `update device_patches set status = $1, decided_by = $2, error = null, failed_tries = 0, updated_at = now()
+		rows, err = m.a.DB.Query(ctx, `update device_patches set status = $1, decided_by = $2, error = null, failed_tries = 0, auto_approve_at = null, updated_at = now()
 			where id = any($3) and status <> 'installed'
 				and device_id in (select id from devices where $4::bigint[] is null or client_id = any($4)) returning device_id`, status, u.Name, in.IDs, allowed)
 	case in.UpdateID != "":
-		rows, err = m.a.DB.Query(ctx, `update device_patches p set status = $1, decided_by = $2, error = null, failed_tries = 0, updated_at = now()
+		rows, err = m.a.DB.Query(ctx, `update device_patches p set status = $1, decided_by = $2, error = null, failed_tries = 0, auto_approve_at = null, updated_at = now()
 			from devices d where d.id = p.device_id and p.update_id = $3 and p.kind = $4 and p.status <> 'installed' and ($5 = 0 or d.client_id = $5)
 				and ($6::bigint[] is null or d.client_id = any($6))
 			returning p.device_id`, status, u.Name, in.UpdateID, in.Kind, in.ClientID, allowed)

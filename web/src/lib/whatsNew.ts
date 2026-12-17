@@ -18,6 +18,17 @@ export type WhatsNewRelease = { version: string; items: WhatsNewItem[] };
 
 export const WHATS_NEW: WhatsNewRelease[] = [
   {
+    version: "0.1.18",
+    items: [
+      {
+        title: "See when a pending update approves itself",
+        body: "An update that waits out its deferral now shows when it auto-approves, on the Patching page and on a device's Patching tab. It approves at that time, so it makes the next install window, even if the device is offline then.",
+        to: "/patching",
+        link: "Open Patching",
+      },
+    ],
+  },
+  {
     version: "0.1.17",
     items: [
       {

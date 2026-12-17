@@ -295,63 +295,117 @@ func takeOutOpposite(ctx context.Context, tx pgx.Tx, s ruleSpec) error {
 
 // ---------------------------------------------------------------- applying now
 
+// storedPatch is a device patch as deciding it again reads it.
+type storedPatch struct {
+	id, device      int64
+	p               missingPatch
+	status, decided string
+	waitUntil       *time.Time // auto_approve_at
+}
+
+// dbquery is satisfied by both the connection pool and a transaction.
+type dbquery interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+}
+
+// loadStoredPatches reads the patches of approved devices that match cond, a condition on device_patches p, in order.
+func loadStoredPatches(ctx context.Context, db dbquery, cond, order string, args ...any) ([]storedPatch, error) {
+	rows, err := db.Query(ctx, `select p.id, p.device_id, p.kind, p.update_id, coalesce(p.kb, ''), p.severity, coalesce(p.category, ''),
+			to_char(p.released_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'), p.status, coalesce(p.decided_by, ''), p.optional, p.auto_approve_at
+		from device_patches p join devices d on d.id = p.device_id
+		where d.approval = 'approved' and (`+cond+`) order by `+order, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var found []storedPatch
+	for rows.Next() {
+		var x storedPatch
+		if err := rows.Scan(&x.id, &x.device, &x.p.Kind, &x.p.UpdateID, &x.p.KB, &x.p.Severity, &x.p.Category, &x.p.ReleasedAt,
+			&x.status, &x.decided, &x.p.Optional, &x.waitUntil); err != nil {
+			return nil, err
+		}
+		found = append(found, x)
+	}
+	return found, rows.Err()
+}
+
+// patchDecider decides stored patches again with each device's current policy and rules, loading the rules of each
+// policy stack once.
+type patchDecider struct {
+	m     *module
+	rules map[string][]patchRule
+}
+
+func (m *module) newPatchDecider() *patchDecider {
+	return &patchDecider{m: m, rules: map[string][]patchRule{}}
+}
+
+// decide returns decidePatchAt's verdict, or "" when the device's policy cannot be read (it was removed meanwhile).
+func (d *patchDecider) decide(ctx context.Context, x *storedPatch, now time.Time) (string, string, *time.Time, error) {
+	ep, err := d.m.cachedPolicy(ctx, x.device)
+	if err != nil {
+		return "", "", nil, nil
+	}
+	ids := ep.policyIDs()
+	key := fmt.Sprint(ids)
+	rules, ok := d.rules[key]
+	if !ok {
+		if rules, err = d.m.loadPatchRules(ctx, ids); err != nil {
+			return "", "", nil, err
+		}
+		d.rules[key] = rules
+	}
+	verdict, by, waitUntil := decidePatchAt(&x.p, ep, rules, managedPackages(ep), now)
+	return verdict, by, waitUntil, nil
+}
+
+// sameMoment compares two optional times to the second (released_at is read back to the second).
+func sameMoment(a, b *time.Time) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return a.Sub(*b).Abs() < time.Second
+}
+
 // applyPatchRule re-decides, right away, the patches a new or changed rule covers instead of waiting for each
 // device's next scan. Waiting patches take the rules' verdict, a block also stops approved patches that have
-// not installed yet, and an approval lifts an earlier rule's block. A technician's rejection stands.
+// not installed yet, and an approval lifts an earlier rule's block. A technician's rejection stands. A pending patch
+// that still waits out a deferral takes the rules' date (a rule's own deferral can move it).
 // It returns the number of device patches changed.
 func (m *module) applyPatchRule(ctx context.Context, matchType, match string) (int64, error) {
-	rows, err := m.a.DB.Query(ctx, `select p.id, p.device_id, p.kind, p.update_id, coalesce(p.kb, ''), p.severity, coalesce(p.category, ''),
-			to_char(p.released_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'), p.status, coalesce(p.decided_by, ''), p.optional
-		from device_patches p join devices d on d.id = p.device_id
-		where d.approval = 'approved' and p.status in ('pending', 'approved', 'failed', 'rejected')
-			and (($1 = 'update' and (lower(p.update_id) = lower($2) or lower(p.kb) = lower($2))) or ($1 <> 'update' and p.kind = 'os' and p.status = 'pending'))
-		order by p.device_id, p.id`, matchType, match)
+	found, err := loadStoredPatches(ctx, m.a.DB, `p.status in ('pending', 'approved', 'failed', 'rejected')
+			and (($1 = 'update' and (lower(p.update_id) = lower($2) or lower(p.kb) = lower($2))) or ($1 <> 'update' and p.kind = 'os' and p.status = 'pending'))`,
+		`p.device_id, p.id`, matchType, match)
 	if err != nil {
 		return 0, err
 	}
-	type row struct {
-		id, device      int64
-		p               missingPatch
-		status, decided string
-	}
-	var found []row
-	for rows.Next() {
-		var x row
-		var released *string
-		if err := rows.Scan(&x.id, &x.device, &x.p.Kind, &x.p.UpdateID, &x.p.KB, &x.p.Severity, &x.p.Category, &released, &x.status, &x.decided, &x.p.Optional); err != nil {
-			rows.Close()
-			return 0, err
-		}
-		x.p.ReleasedAt = released
-		found = append(found, x)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return 0, err
-	}
-	rulesByPolicy := map[string][]patchRule{}
+	dec := m.newPatchDecider()
+	now := time.Now()
 	var changed int64
 	var devices []int64
 	broad := patchRule{MatchType: matchType, Match: strings.ToLower(match)}
-	for _, x := range found {
+	for i := range found {
+		x := &found[i]
 		// The policy's own settings (the optional updates it holds back) are checked by decidePatch below.
 		if matchType != "update" && !broadRuleCovers(&broad, &x.p, nil) {
 			continue
 		}
-		ep, err := m.cachedPolicy(ctx, x.device)
+		verdict, by, waitUntil, err := dec.decide(ctx, x, now)
 		if err != nil {
-			continue // the device was removed meanwhile
+			return changed, err
 		}
-		ids := ep.policyIDs()
-		key := fmt.Sprint(ids)
-		rules, ok := rulesByPolicy[key]
-		if !ok {
-			if rules, err = m.loadPatchRules(ctx, ids); err != nil {
-				return changed, err
+		if verdict == "" {
+			continue
+		}
+		if x.status == "pending" && verdict == "pending" {
+			if !sameMoment(waitUntil, x.waitUntil) {
+				if _, err := m.a.DB.Exec(ctx, `update device_patches set auto_approve_at = $2 where id = $1 and status = 'pending'`, x.id, waitUntil); err != nil {
+					return changed, err
+				}
 			}
-			rulesByPolicy[key] = rules
+			continue
 		}
-		verdict, by := decidePatch(&x.p, ep, rules, managedPackages(ep))
 		if by != "rule" {
 			continue
 		}
@@ -361,8 +415,8 @@ func (m *module) applyPatchRule(ctx context.Context, matchType, match string) (i
 		if !apply {
 			continue
 		}
-		tag, err := m.a.DB.Exec(ctx, `update device_patches set status = $2, decided_by = 'rule', error = null, failed_tries = 0, updated_at = now() where id = $1 and status = $3`,
-			x.id, verdict, x.status)
+		tag, err := m.a.DB.Exec(ctx, `update device_patches set status = $2, decided_by = 'rule', error = null, failed_tries = 0, auto_approve_at = null, updated_at = now()
+			where id = $1 and status = $3`, x.id, verdict, x.status)
 		if err != nil {
 			return changed, err
 		}
@@ -374,6 +428,62 @@ func (m *module) applyPatchRule(ctx context.Context, matchType, match string) (i
 		}
 	}
 	return changed, refreshPatchSummary(ctx, m.a.DB, devices)
+}
+
+// maxWaitingBatch is how many waiting updates one pass of approveWaitingPatches decides.
+const maxWaitingBatch = 1000
+
+// approveWaitingPatches approves the updates whose deferral has ended (auto_approve_at), when it ends instead of at
+// each device's next scan, so an update approves itself at the time the Patching pages show and makes the next
+// install window. Each is decided again with its device's current policy and rules: one they no longer approve
+// stays pending, with a new date or waiting for a technician. It holds the rules lock as a scan report does, so a
+// rule saved meanwhile waits and then applies to these decisions. It returns the number of updates decided.
+func (m *module) approveWaitingPatches(ctx context.Context) (int64, error) {
+	var decided int64
+	err := pgx.BeginFunc(ctx, m.a.DB, func(tx pgx.Tx) error {
+		if err := lockPatchRules(ctx, tx, false); err != nil {
+			return err
+		}
+		found, err := loadStoredPatches(ctx, tx, `p.status = 'pending' and p.auto_approve_at <= now()`,
+			`p.auto_approve_at, p.id limit `+fmt.Sprint(maxWaitingBatch))
+		if err != nil || len(found) == 0 {
+			return err
+		}
+		dec := m.newPatchDecider()
+		now := time.Now()
+		seen := map[int64]bool{}
+		var devices []int64
+		for i := range found {
+			x := &found[i]
+			verdict, by, waitUntil, err := dec.decide(ctx, x, now)
+			if err != nil {
+				return err
+			}
+			switch verdict {
+			case "":
+				continue
+			case "pending":
+				if _, err := tx.Exec(ctx, `update device_patches set auto_approve_at = $2 where id = $1 and status = 'pending'`, x.id, waitUntil); err != nil {
+					return err
+				}
+				continue
+			}
+			tag, err := tx.Exec(ctx, `update device_patches set status = $2, decided_by = nullif($3, ''), auto_approve_at = null, error = null, failed_tries = 0, updated_at = now()
+				where id = $1 and status = 'pending'`, x.id, verdict, by)
+			if err != nil {
+				return err
+			}
+			if tag.RowsAffected() > 0 {
+				decided++
+				if !seen[x.device] {
+					seen[x.device] = true
+					devices = append(devices, x.device)
+				}
+			}
+		}
+		return refreshPatchSummary(ctx, tx, devices)
+	})
+	return decided, err
 }
 
 // managedPackages is the set of Chocolatey packages a policy installs (lower case). The value is false for a package
@@ -655,13 +765,20 @@ func derefOr(p *string, def string) string {
 	return *p
 }
 
-// deferred reports whether an approved Windows update still waits out its deferral (the policy's, or the rules' that
-// approved it).
-// Definition updates are never deferred: stale definitions are the larger risk.
-func deferred(p *missingPatch, days int) bool {
+// deferralEnd is when an approved Windows update's deferral (the policy's, or the rules' that approved it) ends, days
+// after its release, or nil when it does not wait (any more) at the time now. Definition updates are never deferred:
+// stale definitions are the larger risk.
+func deferralEnd(p *missingPatch, days int, now time.Time) *time.Time {
 	if days <= 0 || p.ReleasedAt == nil || patchCategory(p) == "definitions" {
-		return false
+		return nil
 	}
 	t, err := time.Parse(time.RFC3339, *p.ReleasedAt)
-	return err == nil && time.Since(t) < time.Duration(days)*24*time.Hour
+	if err != nil {
+		return nil
+	}
+	end := t.Add(time.Duration(days) * 24 * time.Hour).UTC()
+	if !now.Before(end) {
+		return nil
+	}
+	return &end
 }

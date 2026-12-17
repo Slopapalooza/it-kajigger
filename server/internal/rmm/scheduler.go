@@ -37,6 +37,12 @@ func (m *module) runWorkers(ctx context.Context) {
 		m.safely("remote sessions", func() { m.sweepRemoteSessions(ctx) })
 		m.safely("ghost shell", func() { m.sweepGhost(ctx) })
 		if n%2 == 0 {
+			// Before the schedules, so an install window that opens now includes the updates approved now.
+			m.safely("waiting updates", func() {
+				if _, err := m.approveWaitingPatches(ctx); err != nil {
+					slog.Warn("approve waiting updates", "err", err)
+				}
+			})
 			m.safely("schedules", func() { m.runSchedules(ctx) })
 			m.safely("agent updates", func() { m.sweepUpdates(ctx) })
 			m.safely("backups", func() { m.backupTick(ctx) })

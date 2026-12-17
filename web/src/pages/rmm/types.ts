@@ -101,6 +101,8 @@ export type DevicePatch = {
   reboot_required: boolean; error: string | null; detected_at: string | null; installed_at: string | null;
   /** How many installs failed in a row (failedTriesNote). Servers before 0.1.16 leave it out. */
   failed_tries?: number;
+  /** A pending update that waits out its deferral: when it approves itself (autoApproveNote). Servers before 0.1.18 leave it out. */
+  auto_approve_at?: string | null;
 };
 
 export type UpdateRow = {
@@ -108,6 +110,9 @@ export type UpdateRow = {
   released_at: string | null; devices: number; pending: number; approved: number; rejected: number; installed: number; failed: number;
   /** Third-party updates: the program's own icon, as the devices that need the update report it. */
   icon_hash?: string | null;
+  /** Pending devices where the update approves itself when its deferral ends, and the first and last of those dates
+   * (waitingNote). Servers before 0.1.18 leave them out. */
+  waiting?: number; auto_approve_from?: string | null; auto_approve_until?: string | null;
 };
 
 export type Threat = {

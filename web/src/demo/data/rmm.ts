@@ -538,6 +538,8 @@ export type PatchRow = {
   reboot_required: boolean; error: string | null; detected_at: string | null; installed_at: string | null; optional?: boolean;
   /** Installs that failed in a row; a failed update tries again until 3. */
   failed_tries?: number;
+  /** A pending update that waits out its deferral: when it approves itself. */
+  auto_approve_at?: string | null;
 };
 export const patches: PatchRow[] = [];
 let patchId = 1000;
@@ -600,10 +602,12 @@ for (const d of devices) {
   else if (d.id % 3 === 0) osRow(netTitle, KB.net[fam], "important", "Security Updates", 74, daysAgo(3), "approved", { decided_by: PRIYA.name });
   else osRow(netTitle, KB.net[fam], "important", "Security Updates", 74, daysAgo(3), "pending");
 
-  // The optional preview of next month's cumulative update: the workstation policy holds optional updates for a technician.
+  // The optional preview of next month's cumulative update: the workstation policy holds optional updates for a
+  // technician, but the front desk's Auto approve rule takes them 3 days after release, so it approves itself then.
   if (!isServer(d) && d.online) {
     const previewKb = `KB${Number(KB.cur[fam].slice(2)) + 7}`;
-    osRow(`${ymCur} Cumulative Update Preview for ${os} for x64-based Systems (${previewKb})`, previewKb, "unspecified", "Updates", 910, daysAgo(1), "pending", { optional: true });
+    osRow(`${ymCur} Cumulative Update Preview for ${os} for x64-based Systems (${previewKb})`, previewKb, "unspecified", "Updates", 910, daysAgo(1), "pending",
+      { optional: true, auto_approve_at: daysAgo(1 - 3) });
   }
 
   // Malicious Software Removal Tool and the Defender platform.
@@ -648,10 +652,12 @@ function patchUpdates(rows: PatchRow[]) {
   return [...groupsByKey.values()].map((g) => {
     const f = g[0]!;
     const count = (s: string) => g.filter((p) => p.status === s).length;
+    const waiting = g.filter((p) => p.status === "pending" && p.auto_approve_at).map((p) => p.auto_approve_at!).sort();
     return {
       kind: f.kind, update_id: f.update_id, kb: f.kb, title: f.title, severity: f.severity, category: f.category, optional: g.some((p) => !!p.optional),
       new_version: f.new_version, released_at: f.released_at,
       devices: g.length, pending: count("pending"), approved: count("approved"), rejected: count("rejected"), installed: count("installed"), failed: count("failed"),
+      waiting: waiting.length, auto_approve_from: waiting[0] ?? null, auto_approve_until: waiting[waiting.length - 1] ?? null,
     };
   }).sort((a, b) => sevRank.indexOf(a.severity) - sevRank.indexOf(b.severity) || a.title.localeCompare(b.title));
 }
@@ -1846,6 +1852,7 @@ export function register() {
       p.decided_by = action === "reset" ? null : ALEX.name;
       p.error = null;
       p.failed_tries = 0;
+      p.auto_approve_at = null;
       updated++;
     }
     new Set(targets.map((p) => p.device_id)).forEach((id) => syncDevice(devById(id)!));

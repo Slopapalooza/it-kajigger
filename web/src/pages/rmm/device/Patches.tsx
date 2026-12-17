@@ -13,7 +13,7 @@ import { decidePatches, errorMessage } from "../actions";
 import { useAll, useLocalList, useParam } from "../lists";
 import { Ago, Chips, dash, LabelBadge } from "../parts";
 import {
-  decidedBy, failedTriesNote, OPTIONAL_ONE, PATCH_STATUS_HELP, PATCH_STATUSES, patchActionLabel, patchCategoryLabel, patchSeverityTone, patchStatusLabel, patchStatusTone,
+  autoApproveNote, autoApproveTip, decidedBy, failedTriesNote, OPTIONAL_ONE, PATCH_STATUS_HELP, PATCH_STATUSES, patchActionLabel, patchCategoryLabel, patchSeverityTone, patchStatusLabel, patchStatusTone,
   RESTART_REQUIRED, SEVERITY_HELP, updateKindLabel, updateKindShort, updateKindTone,
 } from "../patchTerms";
 import type { DevicePatch } from "../types";
@@ -81,6 +81,8 @@ export default function PatchesTab() {
           <UpdateTitle p={p} />
           {p.status === "failed" && <div className="mt-1 rounded bg-red-50 px-2 py-1 text-[12.5px] text-red-800">{p.error || "The installer did not report a reason."}</div>}
           {failedTriesNote(p) && <div className="mt-1 text-[12px] text-ink-500">{failedTriesNote(p)}</div>}
+          {/* Here rather than under the status, as the failed tries are: the status column stays narrow enough at 1024. */}
+          {autoApproveNote(p) && <div className="mt-1 text-[12px] text-ink-500" title={autoApproveTip(p)}>{autoApproveNote(p)}</div>}
         </div>
       ),
     },

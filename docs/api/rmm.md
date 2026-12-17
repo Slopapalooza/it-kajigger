@@ -589,8 +589,12 @@ status, data, ticket_id, ticket_number, triggered_at, acknowledged_at, acknowled
 
 `GET /rmm/patches` filters `client_id, kind (os|software), status (comma list of pending,approved,rejected,installed,failed), severity (comma list), q`.
 
-- Without `device_id`: one row per update: `kind, update_id, kb, title, severity (critical|important|moderate|low|unspecified), category, optional, new_version, released_at, devices, pending, approved, rejected, installed, failed`, and for third-party updates `icon_hash` (the icon of the installed program whose name starts with the update's title, on the devices listed) when a device reported one.
-- With `device_id` (or `update_id` to list the devices needing one update): `id, device_id, device_name, device_online, client_id, client_name, update_id, kind, kb, title, severity, category, optional, current_version, new_version, size_bytes, released_at, status, decided_by, reboot_required, error, failed_tries, detected_at, installed_at`.
+- Without `device_id`: one row per update: `kind, update_id, kb, title, severity (critical|important|moderate|low|unspecified), category, optional, new_version, released_at, devices, pending, approved, rejected, installed, failed, waiting, auto_approve_from, auto_approve_until`, and for third-party updates `icon_hash` (the icon of the installed program whose name starts with the update's title, on the devices listed) when a device reported one.
+- With `device_id` (or `update_id` to list the devices needing one update): `id, device_id, device_name, device_online, client_id, client_name, update_id, kind, kb, title, severity, category, optional, current_version, new_version, size_bytes, released_at, status, decided_by, reboot_required, error, failed_tries, detected_at, installed_at, auto_approve_at`.
+
+`auto_approve_at` is set on a `pending` update that waits out its deferral: the time the deferral ends, when the policy or a rule
+approves it. It is null for an update that waits for a technician, and for every other status. On the rows per update, `waiting`
+counts the pending devices that have one, and `auto_approve_from` and `auto_approve_until` are the earliest and latest.
 
 `category` is what the agent reported (`security`, `critical`, `definition`, `rollup`, `service_pack`, `feature_pack`, `upgrade`,
 `driver`, `tool`, `update`, `other`, or `software`). `optional` is true for an update Windows Update offers only on request, such as a
@@ -629,7 +633,8 @@ A policy decides each Windows update by its category, in `patching.approvals`:
 Each value is `approve` (install in the next install window), `manual` (wait on the Patching page for a technician), or `reject`;
 a setting that is not set, and has nothing to follow, waits for a technician. Saving a policy refuses unknown settings and values.
 The built-in policies set every category explicitly. Every approval waits out `defer_days` after the update's release, whatever
-approved it, except definition updates. Approved patches install in the policy's install window, or now via the device action
+approved it, except definition updates: until then the update is `pending` with `auto_approve_at`, and the server approves it at
+that time (deciding it again with the device's current policy and rules), so it makes the next install window after it. Approved patches install in the policy's install window, or now via the device action
 `patch_install`. A policy with `patching.enabled` false approves nothing itself and neither scans nor installs on a schedule, but
 approval rules still decide its devices' updates; what they approve installs when a technician runs `patch_install`.
 
@@ -666,8 +671,10 @@ its scope: a global rule deletes the opposite rule, a policy rule removes its po
 Order for each detected update: update rules (by the device's policy stack: its strongest policy, then that policy's parents, then the next
 policy and its parents, and so on, then global; at the same place Blocked wins), then severity and category rules, then the policy's approval settings. Creating or changing a rule applies it at once: waiting patches take
 its verdict, a block also stops approved and failed patches that have not installed, and an approval lifts an earlier rule's block. A
-technician's rejection stands, and deleting a rule changes no decision already made. Waiting patches are decided again each time the
-device reports its updates (a scan, or its full inventory every `agent.inventory_minutes`), so a deferral runs out without a scan.
+technician's rejection stands, and deleting a rule changes no decision already made. A rule's own `defer_days` moves the
+`auto_approve_at` of the waiting patches it covers. Waiting patches are decided again each time the device reports its updates (a
+scan, or its full inventory every `agent.inventory_minutes`), and when their `auto_approve_at` passes, so a deferral runs out
+without a scan, on time, even while the device is offline.
 
 | Method | Path | Notes |
 |---|---|---|
