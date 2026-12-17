@@ -848,14 +848,31 @@ runs it, and enters their name and the code. Their request shows under **Waiting
 a technician connects; the person accepts on their screen. The plan, with the reasoning and the stages, is
 `docs/plans/remote-support-code.md`; the API is "Remote support" in `docs/api/rmm.md`.
 
-ITKJ Remote Support is a third flavor of the ITKJ Remote client: portable, it runs as the signed-in user, installs
-nothing, and takes a new ID and key pair each run that it deletes on exit. It is built in stage 2 of the plan; until it
-is published, the support page says the app is not available yet.
+ITKJ Remote Support is a third flavor of the ITKJ Remote client (client patch 0107, from release 1.5.3-itkj.12):
+portable, it runs as the signed-in user, installs nothing, and takes a new ID and key pair each run that it deletes on
+exit. Until a build of it is published on the server, the support page says the app is not available yet.
 
 The app learns its server only from `support.json` inside its own signed file. Each server writes its support address
 there before it signs the app, and signs it again when the address changes, so a copy of a company's signed app can
 only ever connect people to that company. That is also why the server always signs it itself: a server that accepts
 only builds its operator signs cannot offer remote support.
+
+### The app
+
+- **Start**: the company's name, "Your name", "Code from your technician", and **Start**, with a warning to enter
+  only a code from that company. Wrong or used codes get the server's reason under the fields.
+- **Waiting**: "Waiting for <technician>", and how the request shows in IT-Kajigger ("They see you as Pat Smith on
+  REC-PC"). **Cancel** ends the request and gives the code back.
+- **Accept**: the connection window ITKJ Remote already has, with "<technician> at <company>", the permissions, and
+  Accept or Decline. The viewer must present the request's one-session password before the person is asked at all.
+- **Connected**: when the session ends at the latest, and **End session**. The connection window has the chat and the permission switches.
+- **Over**: the reason, then **Close** or **Enter a code again**. Closing the window while connected asks first.
+
+It refuses every connection whose session token does not verify, and has no command line except its connection
+window's. It cannot elevate: User Account Control prompts and windows that run as administrator stay out of the
+technician's reach. Closing its window ends the request and deletes its settings,
+ID, keys, and logs (`%APPDATA%\ITKJ-Remote-Support`); the unpacked program stays in
+`%LOCALAPPDATA%\itkj-remote-support`, as any download would, and is replaced by the next download.
 
 ### Setting it up
 
@@ -928,14 +945,17 @@ machine as someone else who has the code.
 | A wrong code five times from one machine, then the right one | Refused for an hour from that address only | Not run yet |
 | More than 10 wrong codes from several addresses | Six-digit codes are refused; a new short code has nine digits; the alert channels are told once | Not run yet |
 | Change the support page address | The package is signed again with the new address; the page offers it only then | Not run yet |
-| After the app closes | No process, no folder of the run, no registry key, no firewall rule left on the person's computer | Not run yet |
+| After the app closes | No process, no `%APPDATA%\ITKJ-Remote-Support`, no registry key, no firewall rule left on the person's computer; only the unpacked program in `%LOCALAPPDATA%\itkj-remote-support` | Not run yet |
+| Start the app a second time while it is open; start the unpacked program with `--option`, `--config`, or `--elevate` | "Already open"; the others exit without doing anything | Not run yet |
+| From the viewer, ask to elevate during a session | Refused: "Elevation is not available in this build"; no User Account Control prompt on the person's computer | Not run yet |
 
 ### Limits of this release
 
-- Stage 1 is the server, the support page, and the technician side; stage 2 so far adds publishing the app and
-  sealing the support address into it. The app itself (client patches, release 1.5.3-itkj.12) and its build in CI are
-  still to come; until then nothing can enter a code.
-- Not tried end to end yet: the server side is covered by an integration test with a scripted app.
+- Not tried end to end yet. The server side is covered by an integration test with a scripted app; the app (client
+  patch 0107, release 1.5.3-itkj.12) builds and passes its unit tests, and the server seals and signs a real build of
+  it, but it has not run against a server. The lab test above comes first.
+- No administrator access: the technician cannot answer User Account Control prompts or work in windows that run as
+  administrator. That is stage 3 of the plan, with its own security review.
 
 ## Rolling back
 

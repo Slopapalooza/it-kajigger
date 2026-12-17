@@ -1,0 +1,1906 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 16:16:04 -0500
+Subject: [PATCH 107/107] Support: ITKJ Remote Support, a third flavor for
+ remote support with a code
+
+ITKJ_FLAVOR=support builds ITKJ-Remote-Support.exe. A person downloads it
+from their IT company's IT-Kajigger support page and runs it; it is
+never installed, and runs as that person, with the listening server in
+its window's process (upstream's portable mode). The person enters
+their name and the code a technician gave them. IT-Kajigger answers
+with the settings for that one request: the rendezvous server and its
+key, the session token key, a one-session password, the permissions,
+and where to report. The app registers under a new ten-digit ID, tells
+IT-Kajigger the ID, and waits; the technician connects from
+IT-Kajigger, presents the password, and the person accepts in the
+connection window. When the request ends, or the window closes, the
+app stops taking connections and deletes what the run left behind
+(ID, keys, settings, logs). See src/itkj_support.rs.
+
+- Its server comes only from support.json beside the program, which
+  the IT-Kajigger server writes into the setup's payload before it
+  signs the programs and the setup: never from the file name, the
+  command line, or the registry. Reports go only to that server.
+- It is a host (itkj::is_host): every protection of a device against
+  its viewer applies. The session token check cannot be off: until a
+  code gave it the token key, every rendezvous request is dropped
+  (itkj::token_check_missing). Approval is fixed to click, after the
+  session password.
+- No elevation: the technician's request for one is refused, and the
+  connection window offers none (itkj::offers_elevation). Upstream
+  would start the same program as SYSTEM after a UAC prompt.
+- Only two command lines: none (the window; --install counts as none)
+  and the connection window's --cm. A second instance does not start:
+  it would delete the first one's settings.
+- The window talks to the Rust side through main_get_common_sync with
+  "itkj-support:" keys, so the generated bridge is unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ build.py                                      |   14 +-
+ flutter/lib/common.dart                       |    5 +
+ .../lib/desktop/pages/itkj_support_page.dart  |  384 ++++++
+ flutter/lib/main.dart                         |    7 +
+ flutter/windows/runner/CMakeLists.txt         |   11 +-
+ flutter/windows/runner/Runner.rc              |    6 +-
+ src/core_main.rs                              |   20 +
+ src/flutter_ffi.rs                            |    5 +
+ src/itkj.rs                                   |  110 +-
+ src/itkj_support.rs                           | 1037 +++++++++++++++++
+ src/lib.rs                                    |    4 +
+ src/server/connection.rs                      |    6 +-
+ 12 files changed, 1583 insertions(+), 26 deletions(-)
+ create mode 100644 flutter/lib/desktop/pages/itkj_support_page.dart
+ create mode 100644 src/itkj_support.rs
+
+diff --git a/build.py b/build.py
+index 069d30f55..3f2d9ee2d 100755
+--- a/build.py
++++ b/build.py
+@@ -36,14 +36,16 @@ flutter_build_dir_2 = f'flutter/{flutter_build_dir}'
+ skip_cargo = False
+ 
+ # ITKJ Remote: the Windows executable is named after the app name of the flavor being built
+-# (ITKJ_FLAVOR: host by default, or viewer). flutter/windows/runner/CMakeLists.txt sets the name.
+-ITKJ_EXE_NAMES = {'host': 'ITKJ-Remote.exe', 'viewer': 'ITKJ-Remote-Viewer.exe'}
++# (ITKJ_FLAVOR: host by default, viewer, or support). flutter/windows/runner/CMakeLists.txt sets
++# the name.
++ITKJ_EXE_NAMES = {'host': 'ITKJ-Remote.exe', 'viewer': 'ITKJ-Remote-Viewer.exe',
++                  'support': 'ITKJ-Remote-Support.exe'}
+ 
+ 
+ def itkj_exe_name():
+     flavor = os.environ.get('ITKJ_FLAVOR') or 'host'
+     if flavor not in ITKJ_EXE_NAMES:
+-        print(f'ITKJ_FLAVOR must be host or viewer, not {flavor!r}')
++        print(f'ITKJ_FLAVOR must be host, viewer, or support, not {flavor!r}')
+         exit(-1)
+     return ITKJ_EXE_NAMES[flavor]
+ 
+@@ -916,8 +918,10 @@ def build_flutter_windows(version, features, skip_portable_pack):
+     print(
+         f'output location: {os.path.abspath(os.curdir)}/rustdesk_portable.exe')
+     # ITKJ Remote: the installer is named after the flavor. The name must keep ending in
+-    # "install.exe": that ending is what makes a double-click open the install page.
+-    installer = f'{itkj_exe_name()[:-len(".exe")]}-{version}-install.exe'
++    # "install.exe": that ending is what makes a double-click open the install page. ITKJ Remote
++    # Support is never installed, so its file is only the program's name and version.
++    suffix = '' if os.environ.get('ITKJ_FLAVOR') == 'support' else '-install'
++    installer = f'{itkj_exe_name()[:-len(".exe")]}-{version}{suffix}.exe'
+     os.replace('./rustdesk_portable.exe', f'./{installer}')
+     print(
+         f'output location: {os.path.abspath(os.curdir)}/{installer}')
+diff --git a/flutter/lib/common.dart b/flutter/lib/common.dart
+index b65053cd1..9ee5b682a 100644
+--- a/flutter/lib/common.dart
++++ b/flutter/lib/common.dart
+@@ -3410,6 +3410,11 @@ Widget buildErrorBanner(BuildContext context,
+ bool get isItkjViewer =>
+     bind.mainGetBuildinOption(key: 'itkj-flavor') == 'viewer';
+ 
++/// ITKJ Remote: whether this is ITKJ Remote Support, for remote support with a
++/// code (src/itkj_support.rs).
++bool get isItkjSupport =>
++    bind.mainGetBuildinOption(key: 'itkj-flavor') == 'support';
++
+ /// ITKJ Remote: a session started from a launch link has the peer
+ /// "<id>@<rendezvous server>?key=<server key>". Tab and window titles show the
+ /// ID alone: the server and its key say nothing to the technician, and a title
+diff --git a/flutter/lib/desktop/pages/itkj_support_page.dart b/flutter/lib/desktop/pages/itkj_support_page.dart
+new file mode 100644
+index 000000000..4e13dc2d0
+--- /dev/null
++++ b/flutter/lib/desktop/pages/itkj_support_page.dart
+@@ -0,0 +1,384 @@
++// ITKJ Remote Support: the app's own window (src/itkj_support.rs).
++//
++// Four states: the person's name and the code; waiting for the technician; the
++// session (the connection window does the Accept, chat, and permissions); and
++// the end. Everything comes from the Rust side through main_get_common_sync
++// with the "itkj-support:" keys, so the generated bridge stays as it is.
++
++import 'dart:async';
++import 'dart:convert';
++
++import 'package:flutter/material.dart';
++import 'package:flutter/services.dart';
++import 'package:get/get.dart';
++import 'package:window_manager/window_manager.dart';
++
++import '../../common.dart';
++import '../../models/platform_model.dart';
++
++const Color _kAccent = Color(0xFF2F7BF6);
++const Color _kGreen = Color(0xFF2EA66A);
++const Color _kAmber = Color(0xFFE0A100);
++const Color _kRed = Color(0xFFE5484D);
++const Size _kWindowSize = Size(440, 600);
++
++String _call(String command, [String args = '']) => bind.mainGetCommonSync(
++    key: args.isEmpty ? 'itkj-support:$command' : 'itkj-support:$command\n$args');
++
++/// Starts the ITKJ Remote Support window instead of the main window.
++void runItkjSupportApp() async {
++  runApp(GetMaterialApp(
++    debugShowCheckedModeBanner: false,
++    title: 'ITKJ Remote Support',
++    theme: MyTheme.lightTheme,
++    darkTheme: MyTheme.darkTheme,
++    themeMode: MyTheme.currentThemeMode(),
++    home: const ItkjSupportPage(),
++  ));
++  final options = WindowOptions(
++    size: _kWindowSize,
++    center: true,
++    skipTaskbar: false,
++    titleBarStyle: TitleBarStyle.normal,
++  );
++  windowManager.waitUntilReadyToShow(options, () async {
++    await windowManager.setTitle('ITKJ Remote Support');
++    await windowManager.setResizable(false);
++    await windowManager.show();
++    await windowManager.focus();
++    windowManager.setOpacity(1);
++  });
++}
++
++class ItkjSupportPage extends StatefulWidget {
++  const ItkjSupportPage({Key? key}) : super(key: key);
++
++  @override
++  State<ItkjSupportPage> createState() => _ItkjSupportPageState();
++}
++
++class _ItkjSupportPageState extends State<ItkjSupportPage>
++    with WindowListener {
++  final _name = TextEditingController();
++  final _code = TextEditingController();
++  Timer? _timer;
++  String _raw = '';
++  Map<String, dynamic> _s = const {};
++  bool _closing = false;
++
++  String _t(String key) => (_s[key] ?? '').toString();
++  String get _phase => _t('phase');
++  String get _company {
++    final c = _s['company'];
++    final name = c is Map ? (c['name'] ?? '').toString() : '';
++    return name.isEmpty ? 'your IT company' : name;
++  }
++
++  @override
++  void initState() {
++    super.initState();
++    windowManager.addListener(this);
++    windowManager.setPreventClose(true);
++    _refresh(_call('state'));
++    _timer = Timer.periodic(
++        const Duration(milliseconds: 400), (_) => _refresh(_call('state')));
++  }
++
++  @override
++  void dispose() {
++    _timer?.cancel();
++    windowManager.removeListener(this);
++    _name.dispose();
++    _code.dispose();
++    super.dispose();
++  }
++
++  void _refresh(String raw) {
++    if (raw.isEmpty || raw == _raw) return;
++    try {
++      final v = jsonDecode(raw);
++      if (v is Map<String, dynamic>) {
++        setState(() {
++          _raw = raw;
++          _s = v;
++        });
++      }
++    } catch (_) {}
++  }
++
++  void _start() {
++    _refresh(_call('start', jsonEncode({'name': _name.text, 'code': _code.text})));
++  }
++
++  void _end(String reason) => _refresh(_call('end', reason));
++
++  @override
++  void onWindowClose() async {
++    if (_closing) return;
++    if (_phase == 'connected' || _phase == 'connecting') {
++      final ok = await showDialog<bool>(
++        context: context,
++        builder: (context) => AlertDialog(
++          title: const Text('End the support session?'),
++          content: const Text(
++              'Closing ITKJ Remote Support ends the session, and the technician is disconnected.'),
++          actions: [
++            TextButton(
++                onPressed: () => Navigator.of(context).pop(false),
++                child: const Text('Keep it open')),
++            FilledButton(
++                style: FilledButton.styleFrom(backgroundColor: _kRed),
++                onPressed: () => Navigator.of(context).pop(true),
++                child: const Text('End and close')),
++          ],
++        ),
++      );
++      if (ok != true) return;
++    }
++    _closing = true;
++    // The Rust side ends the request, deletes what this run left, and exits.
++    _call('close');
++    await windowManager.hide();
++  }
++
++  @override
++  Widget build(BuildContext context) {
++    final muted = Theme.of(context).textTheme.bodySmall?.color;
++    return Scaffold(
++      body: Padding(
++        padding: const EdgeInsets.fromLTRB(28, 24, 28, 16),
++        child: Column(
++          crossAxisAlignment: CrossAxisAlignment.stretch,
++          children: [
++            Text(_company,
++                style: Theme.of(context)
++                    .textTheme
++                    .titleLarge
++                    ?.copyWith(fontWeight: FontWeight.w600)),
++            const SizedBox(height: 2),
++            Text('Remote support', style: TextStyle(color: muted)),
++            const SizedBox(height: 22),
++            Expanded(child: SingleChildScrollView(child: _body(context))),
++            if (_t('notice').isNotEmpty) _banner(_t('notice'), _kAmber),
++            const SizedBox(height: 8),
++            Text('ITKJ Remote Support ${_t('version')}',
++                textAlign: TextAlign.center,
++                style: TextStyle(fontSize: 11, color: muted)),
++          ],
++        ),
++      ),
++    );
++  }
++
++  Widget _body(BuildContext context) {
++    switch (_phase) {
++      case 'start':
++        return _startForm(context);
++      case 'unavailable':
++        return _column([
++          _banner(_t('error'), _kRed),
++          _contact(context),
++          const SizedBox(height: 16),
++          _buttons([
++            _button('Try again', () => _refresh(_call('again'))),
++            _button('Close', () => windowManager.close(), secondary: true),
++          ]),
++        ]);
++      case 'starting':
++        return _busy('Checking your code…');
++      case 'registering':
++        return _busy('Getting ready…');
++      case 'waiting':
++        return _column([
++          _status(Icons.hourglass_top_rounded, _kAccent,
++              'Waiting for ${_technician()}.'),
++          const Text(
++              'Keep this window open. When your technician connects, a window asks you to accept.'),
++          const SizedBox(height: 12),
++          _who(context),
++          const SizedBox(height: 20),
++          _buttons([
++            _button('Cancel', () => _end('canceled'), secondary: true),
++          ]),
++        ]);
++      case 'connecting':
++        return _column([
++          _status(Icons.link_rounded, _kAccent,
++              '${_technician(capital: true)} is connecting.'),
++          const Text(
++              'Accept in the window that asks you, if you want them to connect.'),
++          const SizedBox(height: 12),
++          _who(context),
++          const SizedBox(height: 20),
++          _buttons([
++            _button('Cancel', () => _end('canceled'), secondary: true),
++          ]),
++        ]);
++      case 'connected':
++        final until = _until();
++        return _column([
++          _status(Icons.check_circle_rounded, _kGreen,
++              '${_technician(capital: true)} is connected.'),
++          const Text(
++              'They can see your screen and use it within what you allowed. The connection window shows the chat and what they can do.'),
++          if (until.isNotEmpty) ...[
++            const SizedBox(height: 8),
++            Text('The session ends by $until at the latest.'),
++          ],
++          const SizedBox(height: 20),
++          _buttons([
++            _button('End session', () => _end('ended'), color: _kRed),
++          ]),
++        ]);
++      case 'ended':
++        return _column([
++          _status(Icons.info_outline_rounded, _kAccent, 'The session is over.'),
++          if (_t('message').isNotEmpty) Text(_t('message')),
++          const SizedBox(height: 20),
++          _buttons([
++            _button('Close', () => windowManager.close()),
++            _button('Enter a code again', () => _refresh(_call('again')),
++                secondary: true),
++          ]),
++        ]);
++      default:
++        return _busy('Starting…');
++    }
++  }
++
++  Widget _startForm(BuildContext context) {
++    final muted = Theme.of(context).textTheme.bodySmall?.color;
++    return _column([
++      const Text('Enter your name and the code your technician gave you.'),
++      const SizedBox(height: 16),
++      TextField(
++        controller: _name,
++        autofocus: true,
++        maxLength: 80,
++        decoration: const InputDecoration(
++            labelText: 'Your name', counterText: '', isDense: true),
++        textInputAction: TextInputAction.next,
++      ),
++      const SizedBox(height: 12),
++      TextField(
++        controller: _code,
++        maxLength: 11,
++        keyboardType: TextInputType.number,
++        inputFormatters: [FilteringTextInputFormatter.allow(RegExp(r'[0-9 \-]'))],
++        style: const TextStyle(fontSize: 20, letterSpacing: 3),
++        decoration: const InputDecoration(
++            labelText: 'Code from your technician',
++            hintText: '6 or 9 digits',
++            counterText: '',
++            isDense: true),
++        onSubmitted: (_) => _start(),
++      ),
++      if (_t('error').isNotEmpty) ...[
++        const SizedBox(height: 10),
++        Text(_t('error'), style: const TextStyle(color: _kRed)),
++      ],
++      const SizedBox(height: 18),
++      _buttons([_button('Start', _start)]),
++      const SizedBox(height: 18),
++      Text(
++          'Only enter a code a technician of $_company gave you. Anyone you let connect can see and use your computer. If someone called you unexpectedly and asked you to run this, close it.',
++          style: TextStyle(fontSize: 12, color: muted)),
++    ]);
++  }
++
++  String _technician({bool capital = false}) {
++    final name = _t('technician');
++    if (name.isNotEmpty) return '$name at $_company';
++    return capital ? 'Your technician' : 'your technician';
++  }
++
++  /// The session's end time, from the server's ISO time, as "4:30 PM".
++  String _until() {
++    final raw = _t('ends_at');
++    if (raw.isEmpty) return '';
++    final t = DateTime.tryParse(raw)?.toLocal();
++    if (t == null) return '';
++    final h = t.hour % 12 == 0 ? 12 : t.hour % 12;
++    final m = t.minute.toString().padLeft(2, '0');
++    return '$h:$m ${t.hour < 12 ? 'AM' : 'PM'}';
++  }
++
++  Widget _who(BuildContext context) {
++    if (_t('who').isEmpty) return const SizedBox.shrink();
++    return Text('They see you as ${_t('who')}.',
++        style: TextStyle(color: Theme.of(context).textTheme.bodySmall?.color));
++  }
++
++  Widget _contact(BuildContext context) {
++    final c = _s['company'];
++    if (c is! Map) return const SizedBox.shrink();
++    final lines = [
++      for (final k in ['phone', 'email', 'website'])
++        if ((c[k] ?? '').toString().isNotEmpty) (c[k] ?? '').toString()
++    ];
++    if (lines.isEmpty) return const SizedBox.shrink();
++    return Padding(
++      padding: const EdgeInsets.only(top: 12),
++      child: Column(
++        crossAxisAlignment: CrossAxisAlignment.start,
++        children: [
++          Text('To get help, contact $_company:'),
++          for (final l in lines) SelectableText(l),
++        ],
++      ),
++    );
++  }
++
++  Widget _column(List<Widget> children) => Column(
++      crossAxisAlignment: CrossAxisAlignment.stretch, children: children);
++
++  Widget _busy(String text) => Padding(
++        padding: const EdgeInsets.only(top: 40),
++        child: Column(children: [
++          const SizedBox(
++              width: 28,
++              height: 28,
++              child: CircularProgressIndicator(strokeWidth: 3)),
++          const SizedBox(height: 16),
++          Text(text),
++        ]),
++      );
++
++  Widget _status(IconData icon, Color color, String text) => Padding(
++        padding: const EdgeInsets.only(bottom: 10),
++        child: Row(children: [
++          Icon(icon, color: color, size: 22),
++          const SizedBox(width: 10),
++          Expanded(
++              child: Text(text,
++                  style: const TextStyle(
++                      fontSize: 16, fontWeight: FontWeight.w600))),
++        ]),
++      );
++
++  Widget _banner(String text, Color color) => Container(
++        margin: const EdgeInsets.only(top: 8),
++        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
++        decoration: BoxDecoration(
++          color: color.withOpacity(0.12),
++          borderRadius: BorderRadius.circular(6),
++          border: Border.all(color: color.withOpacity(0.5)),
++        ),
++        child: Text(text),
++      );
++
++  Widget _buttons(List<Widget> buttons) => Wrap(
++      spacing: 10, runSpacing: 10, alignment: WrapAlignment.end, children: buttons);
++
++  Widget _button(String label, VoidCallback onPressed,
++      {bool secondary = false, Color? color}) {
++    if (secondary) {
++      return OutlinedButton(onPressed: onPressed, child: Text(label));
++    }
++    return FilledButton(
++      style: FilledButton.styleFrom(backgroundColor: color ?? _kAccent),
++      onPressed: onPressed,
++      child: Text(label),
++    );
++  }
++}
+diff --git a/flutter/lib/main.dart b/flutter/lib/main.dart
+index d4f5818f2..335e2b3ca 100644
+--- a/flutter/lib/main.dart
++++ b/flutter/lib/main.dart
+@@ -9,6 +9,7 @@ import 'package:flutter/services.dart';
+ import 'package:flutter_hbb/common/widgets/overlay.dart';
+ import 'package:flutter_hbb/desktop/pages/desktop_tab_page.dart';
+ import 'package:flutter_hbb/desktop/pages/install_page.dart';
++import 'package:flutter_hbb/desktop/pages/itkj_support_page.dart';
+ import 'package:flutter_hbb/desktop/pages/server_page.dart';
+ import 'package:flutter_hbb/desktop/screen/desktop_file_transfer_screen.dart';
+ import 'package:flutter_hbb/desktop/screen/desktop_view_camera_screen.dart';
+@@ -135,6 +136,12 @@ Future<void> initEnv(String appType) async {
+ void runMainApp(bool startService) async {
+   // register uni links
+   await initEnv(kAppTypeMain);
++  // ITKJ Remote: ITKJ Remote Support has its own window, and its server is started by the
++  // Rust side once a code gave it a request (src/itkj_support.rs).
++  if (isItkjSupport) {
++    runItkjSupportApp();
++    return;
++  }
+   checkUpdate();
+   // trigger connection status updater
+   await bind.mainCheckConnectStatus();
+diff --git a/flutter/windows/runner/CMakeLists.txt b/flutter/windows/runner/CMakeLists.txt
+index af9645cd1..5c576d86d 100644
+--- a/flutter/windows/runner/CMakeLists.txt
++++ b/flutter/windows/runner/CMakeLists.txt
+@@ -18,13 +18,16 @@ add_executable(${BINARY_NAME} WIN32
+ )
+ 
+ # ITKJ Remote: the executable is named after the app name of the flavor being built, chosen
+-# with the ITKJ_FLAVOR environment variable (host by default, or viewer; the Rust side reads
+-# the same variable). BINARY_NAME, the CMake target, stays "rustdesk" so the Flutter tool finds
+-# what it expects; only the file name changes. ITKJ_VIEWER selects the viewer's strings in
+-# Runner.rc.
++# with the ITKJ_FLAVOR environment variable (host by default, viewer, or support; the Rust side
++# reads the same variable). BINARY_NAME, the CMake target, stays "rustdesk" so the Flutter tool
++# finds what it expects; only the file name changes. ITKJ_VIEWER and ITKJ_SUPPORT select the
++# flavor's strings in Runner.rc.
+ if("$ENV{ITKJ_FLAVOR}" STREQUAL "viewer")
+   set_target_properties(${BINARY_NAME} PROPERTIES OUTPUT_NAME "ITKJ-Remote-Viewer")
+   target_compile_definitions(${BINARY_NAME} PRIVATE "ITKJ_VIEWER")
++elseif("$ENV{ITKJ_FLAVOR}" STREQUAL "support")
++  set_target_properties(${BINARY_NAME} PROPERTIES OUTPUT_NAME "ITKJ-Remote-Support")
++  target_compile_definitions(${BINARY_NAME} PRIVATE "ITKJ_SUPPORT")
+ else()
+   set_target_properties(${BINARY_NAME} PROPERTIES OUTPUT_NAME "ITKJ-Remote")
+ endif()
+diff --git a/flutter/windows/runner/Runner.rc b/flutter/windows/runner/Runner.rc
+index f8005fa2a..1d377997c 100644
+--- a/flutter/windows/runner/Runner.rc
++++ b/flutter/windows/runner/Runner.rc
+@@ -72,11 +72,15 @@ IDI_APP_ICON            ICON                    "resources\\app_icon.ico"
+ #define VERSION_AS_STRING "1.0.0"
+ #endif
+ 
+-// ITKJ Remote: runner/CMakeLists.txt defines ITKJ_VIEWER when the viewer flavor is built.
++// ITKJ Remote: runner/CMakeLists.txt defines ITKJ_VIEWER or ITKJ_SUPPORT for those flavors.
+ #ifdef ITKJ_VIEWER
+ #define ITKJ_PRODUCT_NAME "ITKJ Remote Viewer"
+ #define ITKJ_INTERNAL_NAME "ITKJ-Remote-Viewer"
+ #define ITKJ_ORIGINAL_FILENAME "ITKJ-Remote-Viewer.exe"
++#elif defined(ITKJ_SUPPORT)
++#define ITKJ_PRODUCT_NAME "ITKJ Remote Support"
++#define ITKJ_INTERNAL_NAME "ITKJ-Remote-Support"
++#define ITKJ_ORIGINAL_FILENAME "ITKJ-Remote-Support.exe"
+ #else
+ #define ITKJ_PRODUCT_NAME "ITKJ Remote"
+ #define ITKJ_INTERNAL_NAME "ITKJ-Remote"
+diff --git a/src/core_main.rs b/src/core_main.rs
+index dbf29ccef..35f2926ef 100644
+--- a/src/core_main.rs
++++ b/src/core_main.rs
+@@ -113,6 +113,26 @@ pub fn core_main() -> Option<CoreMainAction> {
+         }
+         i += 1;
+     }
++    // ITKJ Remote: ITKJ Remote Support opens its own window and the connection window, nothing
++    // else. The window's process runs the listening server, which registers nowhere until a code
++    // gave it a request's settings (see `itkj_support`).
++    #[cfg(windows)]
++    if crate::itkj::is_support() {
++        if _is_elevate || _is_run_as_system || _is_quick_support || no_server {
++            return None;
++        }
++        match crate::itkj_support::startup(&args) {
++            crate::itkj_support::Startup::Window => {
++                // After `startup` deleted the previous run's folder, logs included.
++                hbb_common::init_log(false, "");
++                std::thread::spawn(|| crate::start_server(true, false));
++                crate::itkj_support::begin();
++                return Some(CoreMainAction::StartUi(Vec::new()));
++            }
++            crate::itkj_support::Startup::ConnectionWindow => {}
++            crate::itkj_support::Startup::Exit => return None,
++        }
++    }
+     #[cfg(any(target_os = "linux", target_os = "windows"))]
+     if args.is_empty() {
+         #[cfg(target_os = "linux")]
+diff --git a/src/flutter_ffi.rs b/src/flutter_ffi.rs
+index c4dfa85ee..26b743ad5 100644
+--- a/src/flutter_ffi.rs
++++ b/src/flutter_ffi.rs
+@@ -2844,6 +2844,11 @@ pub fn main_get_common(key: String) -> String {
+ }
+ 
+ pub fn main_get_common_sync(key: String) -> SyncReturn<String> {
++    // ITKJ Remote: the ITKJ Remote Support window (`itkj_support::common_sync`).
++    #[cfg(not(any(target_os = "android", target_os = "ios")))]
++    if let Some(answer) = crate::itkj_support::common_sync(&key) {
++        return SyncReturn(answer);
++    }
+     // ITKJ Remote: whether to try again after a connected session dropped.
+     if let Some(args) = key.strip_prefix(crate::itkj::RETRY_AFTER_DROP_KEY_PREFIX) {
+         let (title, text) = args.split_once('\n').unwrap_or((args, ""));
+diff --git a/src/itkj.rs b/src/itkj.rs
+index 0fbb51088..977d561a1 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -1,17 +1,21 @@
+ //! ITKJ Remote: what this fork adds to RustDesk lives here, so the changes to upstream files
+ //! stay short and a rebase on a newer upstream commit has little to merge.
+ //!
+-//! Two flavors are built from one source tree. The environment variable `ITKJ_FLAVOR` picks one
+-//! at compile time:
++//! Three flavors are built from one source tree. The environment variable `ITKJ_FLAVOR` picks
++//! one at compile time:
+ //!
+ //! - `host` (the default): the module on managed devices. Incoming connections only, no tray
+ //!   icon, settings locked. The RMM agent drives it from the command line (`--config`,
+ //!   `--option`, `--password`, `--get-id`).
+ //! - `viewer`: the technician's program. Outgoing connections only, so it installs no service
+ //!   and never registers with a rendezvous server.
++//! - `support`: ITKJ Remote Support, for remote support with a code (`itkj_support.rs`). A host
++//!   that is never installed: the person runs it from the download, as themselves, enters a
++//!   code, and gets its settings from IT-Kajigger for that one request.
+ //!
+-//! Neither flavor has servers or keys compiled in. The host gets them from the agent after
+-//! install, the viewer gets them from the link that launches it.
++//! No flavor has servers or keys compiled in. The host gets them from the agent after install,
++//! the viewer from the link that launches it, and ITKJ Remote Support from the IT-Kajigger
++//! server whose address is sealed into its signed setup file.
+ 
+ use std::{
+     collections::HashMap,
+@@ -43,11 +47,12 @@ const fn str_eq(a: &str, b: &str) -> bool {
+ }
+ 
+ const IS_VIEWER: bool = str_eq(FLAVOR, "viewer");
++const IS_SUPPORT: bool = str_eq(FLAVOR, "support");
+ 
+-// A misspelled flavor must not silently build the other one.
++// A misspelled flavor must not silently build another one.
+ const _: () = assert!(
+-    IS_VIEWER || str_eq(FLAVOR, "host") || str_eq(FLAVOR, ""),
+-    "ITKJ_FLAVOR must be host or viewer"
++    IS_VIEWER || IS_SUPPORT || str_eq(FLAVOR, "host") || str_eq(FLAVOR, ""),
++    "ITKJ_FLAVOR must be host, viewer, or support"
+ );
+ 
+ /// App name of the host flavor. Letters, digits, and hyphens only: the installer rejects
+@@ -57,6 +62,9 @@ pub const HOST_APP_NAME: &str = "ITKJ-Remote";
+ /// (`itkj-remote-viewer://`). It differs from the host's name on purpose, so one PC can have
+ /// both without them sharing pipes, configuration folders, or the scheme.
+ pub const VIEWER_APP_NAME: &str = "ITKJ-Remote-Viewer";
++/// App name of ITKJ Remote Support. Its own name again, so that it shares no pipe or
++/// configuration folder with a module installed on the same PC.
++pub const SUPPORT_APP_NAME: &str = "ITKJ-Remote-Support";
+ 
+ /// Where the source code of this build can be obtained, set at compile time with the
+ /// environment variable `ITKJ_SOURCE_URL`. Empty when the builder did not set it.
+@@ -66,8 +74,8 @@ pub const SOURCE_URL: &str = match option_env!("ITKJ_SOURCE_URL") {
+ };
+ /// Built-in option the About page reads `SOURCE_URL` from.
+ pub const OPTION_SOURCE_URL: &str = "itkj-source-url";
+-/// Built-in option the Flutter UI reads the flavor from ("host" or "viewer"), so that what it
+-/// shows can follow the flavor without a change to the generated bridge.
++/// Built-in option the Flutter UI reads the flavor from ("host", "viewer", or "support"), so
++/// that what it shows can follow the flavor without a change to the generated bridge.
+ pub const OPTION_FLAVOR: &str = "itkj-flavor";
+ 
+ /// The version of this ITKJ Remote build, set at compile time with the environment variable
+@@ -113,20 +121,41 @@ pub fn is_viewer() -> bool {
+     IS_VIEWER
+ }
+ 
++/// Whether this side takes incoming connections: the module, and ITKJ Remote Support, which is
++/// the module's code run by the person instead of installed by the agent. Everything that
++/// protects a device from its viewer applies to both.
+ #[inline]
+ pub fn is_host() -> bool {
+     !IS_VIEWER
+ }
+ 
++/// ITKJ Remote Support (see `itkj_support.rs`).
++#[inline]
++pub fn is_support() -> bool {
++    IS_SUPPORT
++}
++
+ #[inline]
+ pub fn app_name() -> &'static str {
+     if IS_VIEWER {
+         VIEWER_APP_NAME
++    } else if IS_SUPPORT {
++        SUPPORT_APP_NAME
+     } else {
+         HOST_APP_NAME
+     }
+ }
+ 
++fn flavor_name() -> &'static str {
++    if IS_VIEWER {
++        "viewer"
++    } else if IS_SUPPORT {
++        "support"
++    } else {
++        "host"
++    }
++}
++
+ /// The product name for text people read: "ITKJ Remote" or "ITKJ Remote Viewer".
+ pub fn display_name() -> String {
+     crate::get_app_name().replace('-', " ")
+@@ -398,11 +427,7 @@ pub fn apply_build_configuration() {
+     set(&config::BUILTIN_SETTINGS, keys::OPTION_HIDE_POWERED_BY_ME, "Y");
+     set(&config::BUILTIN_SETTINGS, keys::OPTION_HIDE_TRAY, "Y");
+     set(&config::BUILTIN_SETTINGS, OPTION_SOURCE_URL, SOURCE_URL);
+-    set(
+-        &config::BUILTIN_SETTINGS,
+-        OPTION_FLAVOR,
+-        if IS_VIEWER { "viewer" } else { "host" },
+-    );
++    set(&config::BUILTIN_SETTINGS, OPTION_FLAVOR, flavor_name());
+     set(
+         &config::OVERWRITE_LOCAL_SETTINGS,
+         keys::OPTION_ENABLE_CHECK_UPDATE,
+@@ -502,6 +527,37 @@ pub fn apply_build_configuration() {
+         "allow-remote-cm-modification",
+         "N",
+     );
++
++    if IS_SUPPORT {
++        // Never installed: it runs from the download for one request (`itkj_support.rs`).
++        set(
++            &config::HARD_SETTINGS,
++            "disable-installation",
++            "Y",
++        );
++        // The person always accepts the technician themselves, after the viewer presented the
++        // session password (`click_needs_password`). Fixed: nothing IT-Kajigger sends changes it.
++        set(&config::OVERWRITE_SETTINGS, keys::OPTION_APPROVE_MODE, "click");
++    }
++}
++
++/// Whether the technician can ask this side to elevate: upstream then starts its "portable
++/// service", the same program as SYSTEM, after a User Account Control prompt. Never in this
++/// build. The module runs as a service already; ITKJ Remote Support runs as the person, and a
++/// SYSTEM process started from a downloaded file is a step of its own, not part of this one.
++#[inline]
++pub fn offers_elevation() -> bool {
++    false
++}
++
++pub const ELEVATION_UNAVAILABLE: &str = "Elevation is not available in this build";
++
++/// Whether a rendezvous request must be dropped before anything else because the session token
++/// check is not set up. ITKJ Remote Support registers only after IT-Kajigger gave it the token
++/// key for the request (`itkj_support.rs`), and it never takes a connection without a token:
++/// the check is not something a setting can turn off there.
++pub fn token_check_missing(key_option: &str) -> bool {
++    is_support() && key_option.trim().is_empty()
+ }
+ 
+ /// The rendezvous servers this installation is configured with. Upstream falls back to its
+@@ -1457,7 +1513,7 @@ pub fn split_audit_ref(value: &str) -> (&str, &str) {
+ /// Characters that change how the text around them is shown rather than adding to it: the
+ /// bidirectional controls (an override can make a name read backwards or move text from the
+ /// end to the front), zero-width characters, line and paragraph separators, and the like.
+-fn is_layout_control(c: char) -> bool {
++pub(crate) fn is_layout_control(c: char) -> bool {
+     matches!(c,
+         '\u{00AD}' | '\u{061C}' | '\u{180E}'
+         | '\u{200B}'..='\u{200F}'
+@@ -1785,6 +1841,14 @@ pub fn accept_rendezvous_request(
+     if !is_host() {
+         return true;
+     }
++    if token_check_missing(&Config::get_option(OPTION_TOKEN_KEY)) {
++        hbb_common::throttled_log!(
++            std::time::Duration::from_secs(60),
++            warn,
++            "Dropped a {kind} request: no session token key is set for this support request"
++        );
++        return false;
++    }
+     match decide_rendezvous_request(
+         &Config::get_option(OPTION_TOKEN_KEY),
+         unknown_string_field(fields, FIELD_SESSION_TOKEN),
+@@ -2212,6 +2276,22 @@ pub(crate) mod tests {
+         assert_eq!(check_option_value("approve-mode", "AAAA"), Ok(()));
+     }
+ 
++    #[test]
++    fn support_never_takes_a_request_without_the_token_check() {
++        assert_eq!(token_check_missing(""), is_support());
++        assert_eq!(token_check_missing("  "), is_support());
++        assert!(!token_check_missing(GO_KEY));
++        assert!(!offers_elevation());
++        assert_eq!(is_host(), !is_viewer());
++        if is_support() {
++            assert_eq!(app_name(), SUPPORT_APP_NAME);
++            apply_build_configuration();
++            assert_eq!(Config::get_option(keys::OPTION_APPROVE_MODE), "click");
++            assert!(config::is_disable_installation());
++            assert!(click_needs_password(true, false));
++        }
++    }
++
+     #[test]
+     fn rendezvous_requests_need_a_token_once_the_key_is_set() {
+         let token = |t: &str| Ok(Some(t.to_owned()));
+diff --git a/src/itkj_support.rs b/src/itkj_support.rs
+new file mode 100644
+index 000000000..d2d34c361
+--- /dev/null
++++ b/src/itkj_support.rs
+@@ -0,0 +1,1037 @@
++//! ITKJ Remote Support (`ITKJ_FLAVOR=support`): remote support with a code.
++//!
++//! A person downloads the app from their IT company's IT-Kajigger support page and runs it. It is
++//! never installed and runs as that person: one process for its window and the listening server
++//! (upstream's portable mode), plus the connection window upstream starts for a session. The
++//! person enters their name and the code a technician gave them; IT-Kajigger answers with the
++//! settings for that one request (rendezvous server, session token key, a one-session password,
++//! where to report). The app registers under an ID of its own, says so, and waits. The
++//! technician connects from IT-Kajigger, presents the password, and the person accepts in the
++//! connection window. When the request ends, or the window closes, the app stops taking
++//! connections and deletes what the run left behind (ID, keys, settings, logs).
++//!
++//! **Where its server comes from.** Only from `support.json` beside the program, which the
++//! IT-Kajigger server writes into the setup file's payload before it signs the programs and the
++//! setup. Never from the file name, the command line, the registry, or anything a page could
++//! hand over: a signed copy can only ever connect people to the company that signed it. The app
++//! trusts the folder its setup unpacked, as it trusts its own libraries there.
++//!
++//! What it shares with the module: everything that protects a device from its viewer
++//! (`itkj::is_host` is true), the session token check, which cannot be off here
++//! (`itkj::token_check_missing`), and the session password before the Accept prompt
++//! (`itkj::click_needs_password`). What it does not do: install, elevate
++//! (`itkj::offers_elevation`), or take any command line except the connection window's.
++
++use std::{
++    path::{Path, PathBuf},
++    sync::Mutex,
++    time::{Duration, Instant},
++};
++
++use hbb_common::{
++    config::Config,
++    log,
++    serde_json::{self, json, Value},
++};
++
++/// The sealed file beside the program.
++pub const SEAL_FILE: &str = "support.json";
++const SEAL_MAX_BYTES: u64 = 4096;
++const ANSWER_MAX_BYTES: usize = 64 * 1024;
++const CALL_TIMEOUT: Duration = Duration::from_secs(20);
++const END_TIMEOUT: Duration = Duration::from_secs(5);
++/// How long registering with the rendezvous server may take before the request is given up.
++const REGISTER_LIMIT: Duration = Duration::from_secs(90);
++const NAME_MAX_CHARS: usize = 80;
++
++/// Where the window is.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Phase {
++    /// Reading the sealed file and asking IT-Kajigger who the company is.
++    Loading,
++    /// The app cannot be used (no sealed file, support turned off, server not reachable).
++    Unavailable,
++    /// Name and code.
++    Start,
++    /// The code is being checked.
++    Starting,
++    /// Registering with the rendezvous server.
++    Registering,
++    /// Waiting for the technician.
++    Waiting,
++    /// The technician clicked Connect.
++    Connecting,
++    /// A session is open.
++    Connected,
++    /// The request is over.
++    Ended,
++}
++
++impl Phase {
++    fn name(self) -> &'static str {
++        match self {
++            Phase::Loading => "loading",
++            Phase::Unavailable => "unavailable",
++            Phase::Start => "start",
++            Phase::Starting => "starting",
++            Phase::Registering => "registering",
++            Phase::Waiting => "waiting",
++            Phase::Connecting => "connecting",
++            Phase::Connected => "connected",
++            Phase::Ended => "ended",
++        }
++    }
++
++    /// Whether a request is open on the server.
++    fn has_request(self) -> bool {
++        matches!(
++            self,
++            Phase::Registering | Phase::Waiting | Phase::Connecting | Phase::Connected
++        )
++    }
++}
++
++#[derive(Clone, Default)]
++struct Company {
++    name: String,
++    phone: String,
++    email: String,
++    website: String,
++}
++
++struct Support {
++    phase: Phase,
++    /// The sealed server address, without a trailing slash.
++    server: String,
++    company: Company,
++    /// Why the code was not taken, or why the app cannot be used.
++    error: String,
++    /// A passing problem while a request is open ("Cannot reach ...").
++    notice: String,
++    /// The technician: the code's maker while waiting, then whoever connects.
++    technician: String,
++    /// What the technician sees in IT-Kajigger: "<name> on <computer>".
++    who: String,
++    /// Why the request ended.
++    message: String,
++    ends_at: String,
++    /// The app's credential for this request. Never shown, logged, or written to disk.
++    secret: String,
++    /// Bumped whenever a request starts or ends, so a thread of an earlier one stops.
++    generation: u64,
++}
++
++hbb_common::lazy_static::lazy_static! {
++    static ref STATE: Mutex<Support> = Mutex::new(Support {
++        phase: Phase::Loading,
++        server: String::new(),
++        company: Company::default(),
++        error: String::new(),
++        notice: String::new(),
++        technician: String::new(),
++        who: String::new(),
++        message: String::new(),
++        ends_at: String::new(),
++        secret: String::new(),
++        generation: 0,
++    });
++}
++
++fn state() -> std::sync::MutexGuard<'static, Support> {
++    STATE.lock().unwrap_or_else(|e| e.into_inner())
++}
++
++// ---------------------------------------------------------------- the sealed address
++
++/// The server address a sealed `support.json` names (`{"v":1,"server":"https://..."}`), without a
++/// trailing slash. `https`, or `http` where the IT-Kajigger server that sealed it allows plain
++/// http (a development server); no credentials, query, or fragment.
++pub fn parse_seal(text: &str) -> Result<String, &'static str> {
++    let doc: Value = serde_json::from_str(text).map_err(|_| "is not valid")?;
++    if doc.get("v").and_then(Value::as_u64) != Some(1) {
++        return Err("has a version this app does not know");
++    }
++    let server = doc
++        .get("server")
++        .and_then(Value::as_str)
++        .ok_or("names no server")?;
++    check_server(server)
++}
++
++fn check_server(server: &str) -> Result<String, &'static str> {
++    let server = server.trim().trim_end_matches('/');
++    if server.is_empty() || server.len() > 255 {
++        return Err("names no usable server");
++    }
++    let url = url::Url::parse(server).map_err(|_| "names an address that is not valid")?;
++    if !matches!(url.scheme(), "https" | "http") {
++        return Err("names an address that is not http or https");
++    }
++    if url.host_str().map_or(true, str::is_empty)
++        || !url.username().is_empty()
++        || url.password().is_some()
++        || url.query().is_some()
++        || url.fragment().is_some()
++    {
++        return Err("names an address that is not valid");
++    }
++    Ok(server.to_owned())
++}
++
++fn read_seal(dir: &Path) -> Result<String, &'static str> {
++    let path = dir.join(SEAL_FILE);
++    let meta = std::fs::metadata(&path).map_err(|_| "is missing")?;
++    if !meta.is_file() || meta.len() > SEAL_MAX_BYTES {
++        return Err("is not valid");
++    }
++    let text = std::fs::read_to_string(&path).map_err(|_| "cannot be read")?;
++    parse_seal(&text)
++}
++
++fn program_dir() -> Option<PathBuf> {
++    std::env::current_exe()
++        .ok()
++        .and_then(|exe| exe.parent().map(Path::to_path_buf))
++}
++
++/// `host[:port]` of an address, for text people read.
++fn host_of(server: &str) -> String {
++    url::Url::parse(server)
++        .ok()
++        .and_then(|u| {
++            u.host_str().map(|h| match u.port() {
++                Some(p) => format!("{h}:{p}"),
++                None => h.to_owned(),
++            })
++        })
++        .unwrap_or_else(|| server.to_owned())
++}
++
++// ---------------------------------------------------------------- what the person enters
++
++/// The code's digits, or why it is not one: six or nine digits, with any spaces or dashes the
++/// person typed between them.
++pub fn normalize_code(code: &str) -> Result<String, &'static str> {
++    let digits: String = code
++        .chars()
++        .filter(|c| !matches!(c, ' ' | '-' | '\u{a0}'))
++        .collect();
++    if !digits.chars().all(|c| c.is_ascii_digit()) || !(digits.len() == 6 || digits.len() == 9)
++    {
++        return Err("A code has 6 or 9 digits. Check the code your technician gave you.");
++    }
++    Ok(digits)
++}
++
++/// The person's name, trimmed, or why it cannot be used.
++pub fn normalize_name(name: &str) -> Result<String, &'static str> {
++    let name: String = name.chars().filter(|c| !c.is_control()).collect();
++    let name = name.trim();
++    if name.is_empty() {
++        return Err("Enter your name.");
++    }
++    Ok(name.chars().take(NAME_MAX_CHARS).collect())
++}
++
++// ---------------------------------------------------------------- calls to IT-Kajigger
++
++enum Answer {
++    /// A 2xx answer.
++    Ok(Value),
++    /// The server refused, with the text it gave.
++    Refused(u16, String),
++    /// No answer.
++    Unreachable,
++}
++
++fn call(server: &str, path: &str, body: &Value, timeout: Duration) -> Answer {
++    let url = format!("{server}/support/v1/app/{path}");
++    let client = crate::hbbs_http::create_http_client_with_url(&url);
++    let response = match client
++        .post(&url)
++        .header("Content-Type", "application/json")
++        .body(body.to_string())
++        .timeout(timeout)
++        .send()
++    {
++        Ok(r) => r,
++        Err(err) => {
++            log::warn!("Support: {path} did not reach the server: {err}");
++            return Answer::Unreachable;
++        }
++    };
++    let status = response.status().as_u16();
++    let bytes = match response.bytes() {
++        Ok(b) if b.len() <= ANSWER_MAX_BYTES => b,
++        _ => return Answer::Unreachable,
++    };
++    let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
++    if (200..300).contains(&status) {
++        Answer::Ok(value)
++    } else {
++        let text = value
++            .get("error")
++            .and_then(Value::as_str)
++            .map(clean_text)
++            .filter(|t| !t.is_empty())
++            .unwrap_or_else(|| "IT-Kajigger refused the request.".to_owned());
++        log::info!("Support: {path} was refused ({status})");
++        Answer::Refused(status, text)
++    }
++}
++
++/// Server text as one plain line of at most 300 characters.
++fn clean_text(text: &str) -> String {
++    let text: String = text
++        .chars()
++        .filter(|c| !c.is_control() && !crate::itkj::is_layout_control(*c))
++        .take(300)
++        .collect();
++    text.trim().to_owned()
++}
++
++fn text_field(v: &Value, key: &str) -> String {
++    v.get(key).and_then(Value::as_str).map(clean_text).unwrap_or_default()
++}
++
++fn company_from(v: &Value) -> Company {
++    let c = v.get("company").cloned().unwrap_or(Value::Null);
++    Company {
++        name: text_field(&c, "name"),
++        phone: text_field(&c, "phone"),
++        email: text_field(&c, "email"),
++        website: text_field(&c, "website"),
++    }
++}
++
++fn unreachable_text(server: &str) -> String {
++    format!(
++        "Cannot reach {}. Check your internet connection and try again.",
++        host_of(server)
++    )
++}
++
++// ---------------------------------------------------------------- start of the program
++
++/// What the program does for its command line.
++#[derive(Debug, PartialEq, Eq)]
++pub enum Startup {
++    /// Open the window (the first instance, started without arguments).
++    Window,
++    /// The connection window, which the listening server starts for a session.
++    ConnectionWindow,
++    /// Nothing: an instance is open already, or the command is not one this app takes.
++    Exit,
++}
++
++/// What a command line opens. Only no arguments (the setup starts the program so) and the
++/// connection window's `--cm`; `--install`, which upstream's setup adds when the file's name ends
++/// in "install.exe", counts as none, because the app never installs.
++pub fn startup_kind(args: &[String]) -> Startup {
++    let args: Vec<&str> = args.iter().map(String::as_str).collect();
++    match args.as_slice() {
++        [] | ["--install"] => Startup::Window,
++        ["--cm"] => Startup::ConnectionWindow,
++        _ => Startup::Exit,
++    }
++}
++
++/// Run before anything reads the settings. For the window: make sure no other instance runs
++/// (a second one would delete the first one's settings), delete what an earlier run left (it
++/// might have ended without cleaning up), and choose a new ID, so every run is a new identity.
++pub fn startup(args: &[String]) -> Startup {
++    let kind = startup_kind(args);
++    if kind != Startup::Window {
++        return kind;
++    }
++    if !first_instance() {
++        #[cfg(windows)]
++        crate::platform::message_box(
++            "ITKJ Remote Support is already open. Use the window that is open.",
++        );
++        return Startup::Exit;
++    }
++    wipe_run_folder();
++    Config::set_id(&new_id());
++    Startup::Window
++}
++
++#[cfg(windows)]
++fn first_instance() -> bool {
++    use std::os::windows::ffi::OsStrExt;
++    let name: Vec<u16> = std::ffi::OsStr::new("Local\\ITKJ-Remote-Support-window")
++        .encode_wide()
++        .chain(std::iter::once(0))
++        .collect();
++    // Held until the process ends.
++    let handle = unsafe { winapi::um::synchapi::CreateMutexW(std::ptr::null_mut(), 0, name.as_ptr()) };
++    const ERROR_ALREADY_EXISTS: i32 = 183;
++    if handle.is_null() {
++        return false;
++    }
++    std::io::Error::last_os_error().raw_os_error() != Some(ERROR_ALREADY_EXISTS)
++}
++
++#[cfg(not(windows))]
++fn first_instance() -> bool {
++    true
++}
++
++/// The folder this program keeps its settings and logs in (`%APPDATA%\ITKJ-Remote-Support`), only
++/// when it is named after this app.
++fn run_folder() -> Option<PathBuf> {
++    let config_dir = Config::path("");
++    let folder = config_dir.parent()?.to_path_buf();
++    let name = folder.file_name()?.to_str()?;
++    (name == crate::itkj::SUPPORT_APP_NAME && crate::get_app_name() == name).then_some(folder)
++}
++
++/// Deletes the run folder. A file still open (the log being written) stays until the next run.
++fn wipe_run_folder() {
++    if let Some(folder) = run_folder() {
++        if folder.exists() {
++            if let Err(err) = std::fs::remove_dir_all(&folder) {
++                log::info!("Support: the run folder was not deleted completely: {err}");
++            }
++        }
++    }
++}
++
++/// A new ID for this run: ten digits, so it never looks like a module's (those have nine at
++/// most).
++fn new_id() -> String {
++    use hbb_common::rand::Rng;
++    hbb_common::rand::thread_rng()
++        .gen_range(1_000_000_000u64..10_000_000_000u64)
++        .to_string()
++}
++
++/// Reads the sealed address and asks IT-Kajigger who the company is. Called once the window's
++/// server runs, and again for "Try again".
++pub fn begin() {
++    let server = match program_dir().ok_or("cannot be found").and_then(|d| read_seal(&d)) {
++        Ok(server) => server,
++        Err(reason) => {
++            log::error!("Support: {SEAL_FILE} {reason}");
++            let mut s = state();
++            s.phase = Phase::Unavailable;
++            s.error = format!(
++                "This copy of ITKJ Remote Support cannot be used: its file {SEAL_FILE} {reason}. Download it again from your IT company's support page."
++            );
++            return;
++        }
++    };
++    {
++        let mut s = state();
++        s.phase = Phase::Loading;
++        s.server = server.clone();
++        s.error.clear();
++    }
++    std::thread::spawn(move || {
++        let answer = call(&server, "hello", &json!({}), CALL_TIMEOUT);
++        let mut s = state();
++        if s.phase != Phase::Loading {
++            return;
++        }
++        match answer {
++            Answer::Ok(v) => {
++                s.company = company_from(&v);
++                if v.get("enabled").and_then(Value::as_bool) == Some(true) {
++                    s.phase = Phase::Start;
++                } else {
++                    s.phase = Phase::Unavailable;
++                    s.error = "Remote support is not available right now.".to_owned();
++                }
++            }
++            Answer::Refused(_, text) => {
++                s.phase = Phase::Unavailable;
++                s.error = text;
++            }
++            Answer::Unreachable => {
++                s.phase = Phase::Unavailable;
++                s.error = unreachable_text(&server);
++            }
++        }
++    });
++}
++
++// ---------------------------------------------------------------- one request
++
++/// What IT-Kajigger answered to a valid code.
++struct Grant {
++    secret: String,
++    password: String,
++    rendezvous: String,
++    relay: String,
++    server_key: String,
++    token_key: String,
++    report_url: String,
++    poll_seconds: u64,
++    technician: String,
++    keyboard: bool,
++    clipboard: bool,
++    file_transfer: bool,
++    audio: bool,
++}
++
++fn grant_from(server: &str, v: &Value) -> Result<Grant, &'static str> {
++    let s = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").trim().to_owned();
++    let perm = |k: &str| {
++        v.get("permissions")
++            .and_then(|p| p.get(k))
++            .and_then(Value::as_bool)
++            .unwrap_or(false)
++    };
++    let grant = Grant {
++        secret: s("secret"),
++        password: s("password"),
++        rendezvous: s("rendezvous"),
++        relay: s("relay"),
++        server_key: s("server_key"),
++        token_key: s("token_key"),
++        report_url: s("report_url").trim_end_matches('/').to_owned(),
++        poll_seconds: v
++            .get("poll_seconds")
++            .and_then(Value::as_u64)
++            .unwrap_or(5)
++            .clamp(2, 30),
++        technician: text_field(v, "technician"),
++        keyboard: perm("keyboard"),
++        clipboard: perm("clipboard"),
++        file_transfer: perm("file_transfer"),
++        audio: perm("audio"),
++    };
++    if grant.secret.len() != 43 || grant.password.is_empty() || grant.rendezvous.is_empty() {
++        return Err("incomplete");
++    }
++    if grant.server_key.is_empty() {
++        return Err("no server key");
++    }
++    if crate::itkj::parse_token_key(&grant.token_key).is_none() {
++        return Err("no valid token key");
++    }
++    // Reports go only to the sealed server.
++    if !grant
++        .report_url
++        .starts_with(&format!("{server}/support/v1/app/r/"))
++    {
++        return Err("a report address on another server");
++    }
++    for value in [&grant.rendezvous, &grant.relay, &grant.server_key] {
++        if value.chars().any(|c| c.is_whitespace() || c.is_control()) {
++            return Err("a setting that is not valid");
++        }
++    }
++    Ok(grant)
++}
++
++/// Enter a code (the window's Start button).
++pub fn start(name: &str, code: &str) {
++    let mut s = state();
++    if s.phase != Phase::Start && s.phase != Phase::Ended {
++        return;
++    }
++    let name = match normalize_name(name) {
++        Ok(n) => n,
++        Err(e) => {
++            s.phase = Phase::Start;
++            s.error = e.to_owned();
++            return;
++        }
++    };
++    let code = match normalize_code(code) {
++        Ok(c) => c,
++        Err(e) => {
++            s.phase = Phase::Start;
++            s.error = e.to_owned();
++            return;
++        }
++    };
++    s.generation += 1;
++    s.phase = Phase::Starting;
++    s.error.clear();
++    s.notice.clear();
++    s.message.clear();
++    s.ends_at.clear();
++    let generation = s.generation;
++    let server = s.server.clone();
++    drop(s);
++    std::thread::spawn(move || run(generation, server, name, code));
++}
++
++fn computer_name() -> String {
++    #[cfg(windows)]
++    if let Ok(name) = std::env::var("COMPUTERNAME") {
++        if !name.trim().is_empty() {
++            return name.trim().to_owned();
++        }
++    }
++    crate::common::hostname()
++}
++
++fn os_name() -> String {
++    let system = hbb_common::sysinfo::System::new();
++    system.long_os_version().unwrap_or_default()
++}
++
++/// Whether `generation` is still the current request.
++fn current(generation: u64) -> bool {
++    state().generation == generation
++}
++
++fn run(generation: u64, server: String, name: String, code: String) {
++    let computer = computer_name();
++    let body = json!({
++        "code": code,
++        "name": name,
++        "computer": computer,
++        "windows_user": crate::common::username(),
++        "os": os_name(),
++        "app_version": crate::itkj::version(),
++    });
++    let grant = match call(&server, "redeem", &body, CALL_TIMEOUT) {
++        Answer::Ok(v) => grant_from(&server, &v).map(|g| (g, v)),
++        Answer::Refused(_, text) => {
++            let mut s = state();
++            if s.generation == generation {
++                s.phase = Phase::Start;
++                s.error = text;
++            }
++            return;
++        }
++        Answer::Unreachable => {
++            let mut s = state();
++            if s.generation == generation {
++                s.phase = Phase::Start;
++                s.error = unreachable_text(&server);
++            }
++            return;
++        }
++    };
++    let (grant, answer) = match grant {
++        Ok(g) => g,
++        Err(reason) => {
++            log::error!("Support: the answer to the code has {reason}");
++            let mut s = state();
++            if s.generation == generation {
++                s.phase = Phase::Start;
++                s.error = "IT-Kajigger sent settings this app cannot use. Ask your technician for help.".to_owned();
++            }
++            return;
++        }
++    };
++    {
++        let mut s = state();
++        if s.generation != generation {
++            return;
++        }
++        s.secret = grant.secret.clone();
++        s.technician = grant.technician.clone();
++        s.who = format!("{name} on {computer}");
++        let company = company_from(&answer);
++        if !company.name.is_empty() {
++            s.company = company;
++        }
++        s.phase = Phase::Registering;
++    }
++    if let Err(err) = configure(&grant) {
++        log::error!("Support: the settings were not applied: {err}");
++        end_request(generation, "closed", "ITKJ Remote Support could not apply the settings for this request. Ask your technician for help.");
++        return;
++    }
++    watch(generation, &server, &grant);
++}
++
++/// Applies a request's settings and (re)starts registering.
++fn configure(grant: &Grant) -> hbb_common::ResultType<()> {
++    use crate::itkj::OPTION_TOKEN_KEY;
++    use base::config::keys;
++    let yes_no = |b: bool| if b { "Y" } else { "N" };
++    // The token key first: with it missing, every request is dropped.
++    Config::set_option(OPTION_TOKEN_KEY.to_owned(), grant.token_key.clone());
++    let set = |k: &str, v: &str| Config::set_option(k.to_owned(), v.to_owned());
++    set("custom-rendezvous-server", &grant.rendezvous);
++    set("relay-server", &grant.relay);
++    set("key", &grant.server_key);
++    set("api-server", &grant.report_url);
++    set(keys::OPTION_ENABLE_KEYBOARD, yes_no(grant.keyboard));
++    set(keys::OPTION_ENABLE_CLIPBOARD, yes_no(grant.clipboard));
++    set(keys::OPTION_ENABLE_FILE_TRANSFER, yes_no(grant.file_transfer));
++    set(keys::OPTION_ENABLE_AUDIO, yes_no(grant.audio));
++    if !crate::trusted_devices::config::set_password(&grant.password)? {
++        hbb_common::bail!("the session password was not stored");
++    }
++    set("stop-service", "N");
++    // Registered again before `ready`: a request after an earlier one in this run must not count
++    // that one's registration.
++    Config::set_key_confirmed(false);
++    crate::RendezvousMediator::restart();
++    Ok(())
++}
++
++/// Stops taking connections: closes every session, unregisters, and forgets the password and the
++/// token key. Reports keep their address, so the last ones (the session's end) still arrive.
++fn stop_serving() {
++    Config::set_option("stop-service".to_owned(), "Y".to_owned());
++    Config::set_option(crate::itkj::OPTION_TOKEN_KEY.to_owned(), String::new());
++    let unguessable = hbb_common::config::Config::get_auto_password(32);
++    if let Err(err) = crate::trusted_devices::config::set_password(&unguessable) {
++        log::warn!("Support: the session password was not replaced: {err}");
++    }
++    crate::RendezvousMediator::restart();
++}
++
++fn set_phase(generation: u64, f: impl FnOnce(&mut Support)) -> bool {
++    let mut s = state();
++    if s.generation != generation {
++        return false;
++    }
++    f(&mut s);
++    true
++}
++
++/// Registers, tells IT-Kajigger the ID, then follows the request until it ends.
++fn watch(generation: u64, server: &str, grant: &Grant) {
++    let poll = Duration::from_secs(grant.poll_seconds);
++    let started = Instant::now();
++    let mut ready_id = String::new();
++    let mut last_poll: Option<Instant> = None;
++    let mut last_ready: Option<Instant> = None;
++    loop {
++        if !current(generation) {
++            return;
++        }
++        let registered = Config::get_key_confirmed();
++        if !registered && ready_id.is_empty() && started.elapsed() > REGISTER_LIMIT {
++            log::error!("Support: did not register with the rendezvous server in time");
++            end_request(
++                generation,
++                "closed",
++                "ITKJ Remote Support could not reach the remote support server. Check your internet connection, then enter your code again.",
++            );
++            return;
++        }
++        let id = Config::get_id();
++        let ready_due = last_ready.map_or(true, |t| t.elapsed() >= poll);
++        let answer = if registered && id != ready_id && ready_due {
++            // Registered, or registered again under a new ID: say which (again after a failure,
++            // at the polling pace).
++            last_ready = Some(Instant::now());
++            let answer = call(server, "ready", &json!({"secret": grant.secret, "module_id": id}), CALL_TIMEOUT);
++            if matches!(answer, Answer::Ok(_)) {
++                ready_id = id;
++            }
++            Some(answer)
++        } else if last_poll.map_or(true, |t| t.elapsed() >= poll) {
++            Some(call(server, "poll", &json!({"secret": grant.secret}), CALL_TIMEOUT))
++        } else {
++            None
++        };
++        if let Some(answer) = answer {
++            last_poll = Some(Instant::now());
++            match answer {
++                Answer::Ok(v) => {
++                    if !follow(generation, &v, !ready_id.is_empty()) {
++                        return;
++                    }
++                }
++                Answer::Refused(404, text) | Answer::Refused(410, text) => {
++                    finish(generation, &text);
++                    return;
++                }
++                Answer::Refused(_, text) => {
++                    set_phase(generation, |s| s.notice = text);
++                }
++                Answer::Unreachable => {
++                    let text = format!("Cannot reach {}. Trying again.", host_of(server));
++                    set_phase(generation, |s| s.notice = text);
++                }
++            }
++        }
++        std::thread::sleep(Duration::from_millis(250));
++    }
++}
++
++/// Takes a poll answer. False when the request is over.
++fn follow(generation: u64, v: &Value, ready: bool) -> bool {
++    let state_name = v.get("state").and_then(Value::as_str).unwrap_or("");
++    let technician = text_field(v, "technician");
++    let ends_at = text_field(v, "ends_at");
++    match state_name {
++        "ended" => {
++            let text = text_field(v, "message");
++            finish(
++                generation,
++                if text.is_empty() { "The support session ended." } else { &text },
++            );
++            false
++        }
++        "connecting" | "connected" | "waiting" => {
++            set_phase(generation, |s| {
++                s.notice.clear();
++                if !technician.is_empty() {
++                    s.technician = technician;
++                }
++                s.ends_at = ends_at;
++                s.phase = match state_name {
++                    "connecting" => Phase::Connecting,
++                    "connected" => Phase::Connected,
++                    _ if ready => Phase::Waiting,
++                    _ => Phase::Registering,
++                };
++            })
++        }
++        _ => true,
++    }
++}
++
++/// The request is over: stop taking connections and say why.
++fn finish(generation: u64, message: &str) {
++    let mut s = state();
++    if s.generation != generation {
++        return;
++    }
++    s.generation += 1;
++    s.phase = Phase::Ended;
++    s.message = clean_text(message);
++    s.notice.clear();
++    s.secret.clear();
++    drop(s);
++    stop_serving();
++}
++
++/// Ends the request on the server (best effort), then locally.
++fn end_request(generation: u64, reason: &str, local_text: &str) {
++    let (server, secret) = {
++        let s = state();
++        if s.generation != generation {
++            return;
++        }
++        (s.server.clone(), s.secret.clone())
++    };
++    let mut text = local_text.to_owned();
++    if !secret.is_empty() {
++        if let Answer::Ok(v) = call(&server, "end", &json!({"secret": secret, "reason": reason}), END_TIMEOUT) {
++            let server_text = text_field(&v, "message");
++            if local_text.is_empty() && !server_text.is_empty() {
++                text = server_text;
++            }
++        }
++    }
++    if text.is_empty() {
++        text = "You ended the support session.".to_owned();
++    }
++    finish(generation, &text);
++}
++
++/// End session (connected) or Cancel (waiting), from the window.
++pub fn end(reason: &str) {
++    let reason = if reason == "canceled" { "canceled" } else { "ended" };
++    let generation = {
++        let s = state();
++        if !s.phase.has_request() && s.phase != Phase::Starting {
++            return;
++        }
++        s.generation
++    };
++    std::thread::spawn(move || end_request(generation, reason, ""));
++}
++
++/// Back to name and code after a request ended, or try reaching the server again.
++pub fn again() {
++    let phase = state().phase;
++    match phase {
++        Phase::Ended => {
++            let mut s = state();
++            s.phase = Phase::Start;
++            s.message.clear();
++            s.error.clear();
++        }
++        Phase::Unavailable => begin(),
++        _ => {}
++    }
++}
++
++/// The window closes: end the request, stop, delete the run folder, and exit.
++pub fn close() {
++    std::thread::spawn(|| {
++        let (generation, open) = {
++            let s = state();
++            (s.generation, s.phase.has_request() || s.phase == Phase::Starting)
++        };
++        if open {
++            end_request(generation, "closed", "");
++        } else {
++            stop_serving();
++        }
++        // Let the last reports and the connection window's close go out.
++        std::thread::sleep(Duration::from_millis(500));
++        wipe_run_folder();
++        std::process::exit(0);
++    });
++}
++
++/// What the window shows, as JSON.
++pub fn state_json() -> String {
++    let s = state();
++    json!({
++        "phase": s.phase.name(),
++        "server": host_of(&s.server),
++        "company": {
++            "name": s.company.name,
++            "phone": s.company.phone,
++            "email": s.company.email,
++            "website": s.company.website,
++        },
++        "error": s.error,
++        "notice": s.notice,
++        "technician": s.technician,
++        "who": s.who,
++        "message": s.message,
++        "ends_at": s.ends_at,
++        "version": crate::itkj::version(),
++    })
++    .to_string()
++}
++
++/// Prefix of the keys the window reads and sends through `main_get_common_sync`, so the generated
++/// bridge stays as it is.
++pub const COMMON_KEY_PREFIX: &str = "itkj-support:";
++
++/// Handles `itkj-support:<command>[\n<json>]` from the window. None for another key.
++pub fn common_sync(key: &str) -> Option<String> {
++    let rest = key.strip_prefix(COMMON_KEY_PREFIX)?;
++    if !crate::itkj::is_support() {
++        return Some(String::new());
++    }
++    let (command, args) = rest.split_once('\n').unwrap_or((rest, ""));
++    match command {
++        "state" => {}
++        "start" => {
++            let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
++            let get = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
++            start(&get("name"), &get("code"));
++        }
++        "end" => end(args),
++        "again" => again(),
++        "close" => close(),
++        _ => return Some(String::new()),
++    }
++    Some(state_json())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn a_seal_names_one_http_or_https_server() {
++        assert_eq!(
++            parse_seal(r#"{"v":1,"server":"https://support.example.com/"}"#),
++            Ok("https://support.example.com".to_owned())
++        );
++        assert_eq!(
++            parse_seal(r#"{"v":1,"server":"http://192.168.1.5:8080"}"#),
++            Ok("http://192.168.1.5:8080".to_owned())
++        );
++        assert_eq!(
++            parse_seal(r#"{"v":1,"server":"https://example.com/it"}"#),
++            Ok("https://example.com/it".to_owned())
++        );
++        for bad in [
++            r#"{"v":2,"server":"https://example.com"}"#,
++            r#"{"server":"https://example.com"}"#,
++            r#"{"v":1}"#,
++            r#"{"v":1,"server":"ftp://example.com"}"#,
++            r#"{"v":1,"server":"https://user:pw@example.com"}"#,
++            r#"{"v":1,"server":"https://example.com/?a=b"}"#,
++            r#"{"v":1,"server":"https://example.com/#x"}"#,
++            r#"{"v":1,"server":"example.com"}"#,
++            r#"{"v":1,"server":""}"#,
++            "not json",
++        ] {
++            assert!(parse_seal(bad).is_err(), "{bad}");
++        }
++    }
++
++    #[test]
++    fn a_seal_is_read_from_the_program_folder_only_when_small() {
++        let dir = std::env::temp_dir().join(format!("itkj-support-seal-{}", std::process::id()));
++        std::fs::create_dir_all(&dir).unwrap();
++        assert_eq!(read_seal(&dir), Err("is missing"));
++        std::fs::write(dir.join(SEAL_FILE), r#"{"v":1,"server":"https://s.example.com"}"#).unwrap();
++        assert_eq!(read_seal(&dir), Ok("https://s.example.com".to_owned()));
++        std::fs::write(dir.join(SEAL_FILE), vec![b' '; 5000]).unwrap();
++        assert_eq!(read_seal(&dir), Err("is not valid"));
++        std::fs::remove_dir_all(&dir).ok();
++    }
++
++    #[test]
++    fn codes_have_six_or_nine_digits() {
++        assert_eq!(normalize_code("123 456"), Ok("123456".to_owned()));
++        assert_eq!(normalize_code("123-456-789"), Ok("123456789".to_owned()));
++        assert_eq!(normalize_code(" 123456789 "), Ok("123456789".to_owned()));
++        for bad in ["", "12345", "1234567", "12345678", "1234567890", "12a456", "١٢٣٤٥٦"] {
++            assert!(normalize_code(bad).is_err(), "{bad}");
++        }
++    }
++
++    #[test]
++    fn names_are_one_trimmed_line() {
++        assert_eq!(normalize_name("  Pat Smith \n"), Ok("Pat Smith".to_owned()));
++        assert!(normalize_name(" \t ").is_err());
++        assert_eq!(normalize_name(&"x".repeat(200)).unwrap().len(), NAME_MAX_CHARS);
++    }
++
++    #[test]
++    fn only_the_window_and_the_connection_window_start() {
++        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
++        assert_eq!(startup_kind(&args(&[])), Startup::Window);
++        assert_eq!(startup_kind(&args(&["--install"])), Startup::Window);
++        assert_eq!(startup_kind(&args(&["--cm"])), Startup::ConnectionWindow);
++        for other in [
++            &["--server"][..],
++            &["--service"],
++            &["--silent-install"],
++            &["--elevate"],
++            &["--portable-service"],
++            &["--config", "x"],
++            &["--option", "custom-rendezvous-server", "evil.example.com"],
++            &["--password", "x"],
++            &["--cm", "--install"],
++            &["itkj-remote-support://connect/1"],
++        ] {
++            assert_eq!(startup_kind(&args(other)), Startup::Exit, "{other:?}");
++        }
++    }
++
++    const KEY: &str = "6kpsY+KcUgq+9VB7Ey7F+ZVHdq6+vnuSQh7qaRRG0iw=";
++
++    fn answer(report_url: &str, token_key: &str) -> Value {
++        json!({
++            "request_id": "r", "secret": "s".repeat(43), "password": "pw", "rendezvous": "rdv.example.com:21116",
++            "relay": "rdv.example.com:21117", "server_key": "k", "token_key": token_key,
++            "report_url": report_url, "poll_seconds": 1, "technician": "Alex\u{202e}",
++            "permissions": {"keyboard": true, "clipboard": false, "file_transfer": true}
++        })
++    }
++
++    #[test]
++    fn a_grant_reports_only_to_the_sealed_server() {
++        let server = "https://s.example.com";
++        let key = KEY;
++        let ok = grant_from(server, &answer("https://s.example.com/support/v1/app/r/abc.def", key)).unwrap();
++        assert_eq!(ok.poll_seconds, 2);
++        assert_eq!(ok.technician, "Alex");
++        assert!(ok.keyboard && !ok.clipboard && ok.file_transfer && !ok.audio);
++        assert!(grant_from(server, &answer("https://evil.example.com/support/v1/app/r/x", key)).is_err());
++        assert!(grant_from(server, &answer("https://s.example.com.evil.example/support/v1/app/r/x", key)).is_err());
++        assert!(grant_from(server, &answer("https://s.example.com/support/v1/app/r/x", "")).is_err());
++    }
++
++    #[test]
++    fn commands_from_the_window_need_the_prefix() {
++        assert_eq!(common_sync("other"), None);
++        assert!(common_sync("itkj-support:state").is_some());
++    }
++}
+diff --git a/src/lib.rs b/src/lib.rs
+index 089f5a7ef..c81c50f91 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -23,6 +23,10 @@ pub use self::rendezvous_mediator::*;
+ pub mod common;
+ /// cbindgen:ignore
+ pub mod itkj;
++/// cbindgen:ignore
++// ITKJ Remote Support (ITKJ_FLAVOR=support).
++#[cfg(not(any(target_os = "android", target_os = "ios")))]
++pub mod itkj_support;
+ #[cfg(not(any(target_os = "ios")))]
+ pub mod ipc;
+ #[cfg(not(any(
+diff --git a/src/server/connection.rs b/src/server/connection.rs
+index 5a634c804..7ce30e0ff 100644
+--- a/src/server/connection.rs
++++ b/src/server/connection.rs
+@@ -4964,6 +4964,9 @@ impl Connection {
+         let mut err;
+         if !self.keyboard {
+             err = "No permission".to_string();
++        } else if !crate::itkj::offers_elevation() {
++            // ITKJ Remote: see `itkj::offers_elevation`.
++            err = crate::itkj::ELEVATION_UNAVAILABLE.to_string();
+         } else {
+             err = "No need to elevate".to_string();
+             if !crate::platform::is_installed() && !portable_client::running() {
+@@ -6025,7 +6028,8 @@ impl Connection {
+             return;
+         }
+         let running = portable_client::running();
+-        let show_elevation = !running;
++        // ITKJ Remote: the connection window offers no elevation (see `itkj::offers_elevation`).
++        let show_elevation = !running && crate::itkj::offers_elevation();
+         self.send_to_cm(ipc::Data::DataPortableService(
+             ipc::DataPortableService::CmShowElevation(show_elevation),
+         ));

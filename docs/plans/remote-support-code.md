@@ -1,7 +1,8 @@
 # Remote support with a code: one-off sessions for computers without the agent
 
 Date: 2026-12-17. Status: **approved by the maintainer on 2026-12-17 with the recommended answers, except that
-codes last 24 hours by default** (section 13 records the answers). Stage 1 is being built.
+codes last 24 hours by default** (section 13 records the answers). Stage 1 and stage 2 are built on the branch (the
+app is client patch 0107, release 1.5.3-itkj.12); stage 2's lab run has not been done.
 Written against `main` at 952ec5cd (server 0.1.20, agent 0.1.40, ITKJ Remote 1.5.3-itkj.11) on branch
 `claude/remote-support-code-0d74db`.
 

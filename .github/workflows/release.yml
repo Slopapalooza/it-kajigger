@@ -2,8 +2,9 @@
 # Container Registry, and a signed release.json that servers verify before updating (docs/self-update.md).
 #
 # The server image carries every Windows build that goes with it (deploy/bundle): the agent, the tray, the admin
-# access module (broker, user interface, Credential Provider, elevation provider), and the ITKJ Remote module and
-# viewer. The release attaches the same files. A server registers and signs them itself when it starts.
+# access module (broker, user interface, Credential Provider, elevation provider), the ITKJ Remote module and
+# viewer, and ITKJ Remote Support. The release attaches the same files. A server registers and signs them itself when
+# it starts.
 #
 # Setup, once:
 #   - Repository variable KAJIGGER_RELEASE_PUBLIC_KEY and secret KAJIGGER_RELEASE_KEY: run
@@ -144,6 +145,7 @@ jobs:
           add jit_elevprov "$AV" dist-agent/itkj_jit_elevprov.dll  "itkj-jit-elevprov-${AV}-windows-x86_64.dll"
           add remote       "$RV" "dist-remote/ITKJ-Remote-${RV}-install.exe"        "ITKJ-Remote-${RV}-install.exe"
           add viewer       "$RV" "dist-remote/ITKJ-Remote-Viewer-${RV}-install.exe" "ITKJ-Remote-Viewer-${RV}-install.exe"
+          add support      "$RV" "dist-remote/ITKJ-Remote-Support-${RV}.exe"         "ITKJ-Remote-Support-${RV}.exe"
           printf '%s\n' "${entries[@]}" | jq -s '{builds: .}' > deploy/bundle/bundle.json
           cat deploy/bundle/bundle.json
 
@@ -236,7 +238,7 @@ jobs:
             jq -r '.builds[] | "| \(.component) | \(.version) | `\(.file)` |"' deploy/bundle/bundle.json \
               | sed -e 's/^| tray /| Tray /; s/^| agent /| Agent /; s/^| jit_broker /| Admin access broker /; s/^| jit_ui /| Admin access user interface /' \
                     -e 's/^| jit_credprov /| Admin access Credential Provider /; s/^| jit_elevprov /| Admin access elevation provider /' \
-                    -e 's/^| remote /| ITKJ Remote module /; s/^| viewer /| ITKJ Remote Viewer /'
+                    -e 's/^| remote /| ITKJ Remote module /; s/^| viewer /| ITKJ Remote Viewer /; s/^| support /| ITKJ Remote Support /'
             echo
             echo "### Install or update by hand"
             echo

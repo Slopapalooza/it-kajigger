@@ -1,7 +1,7 @@
 # ITKJ Remote client patches
 
 Source patches that turn RustDesk (AGPL-3.0) into **ITKJ Remote**, the remote-control module and viewer of
-IT-Kajigger. Background: `docs/remote-access.md`, `docs/agent-protocol.md` section 9, `docs/api/rmm.md`
+IT-Kajigger, and ITKJ Remote Support, the app for remote support with a code. Background: `docs/remote-access.md`, `docs/agent-protocol.md` section 9, `docs/api/rmm.md`
 ("Remote access").
 
 | | |
@@ -25,29 +25,32 @@ review; they build in both flavors and pass their unit tests and the paste tests
 released as 1.5.3-itkj.10 on 2026-12-07 without a lab run, so 0101-0104 have not been tried with a real device and
 viewer. Patches 0105 (the device's name from the launch link as the session's title) and 0106 (keep trying for three
 minutes after a connected session drops) were added on 2026-12-15 for 1.5.3-itkj.11; they build in both flavors in
-CI and the new retry rule passes its unit test, but they have not been tried with a real device and viewer yet. The patches apply cleanly to the pinned commit (also on a CRLF checkout, where the result is identical to branch `itkj`).
+CI and the new retry rule passes its unit test, but they have not been tried with a real device and viewer yet.
+Patch 0107 (ITKJ Remote Support, the third flavor) was added on 2026-12-17 for 1.5.3-itkj.12: it builds as
+`support` on the build machine, and the `itkj` unit tests pass in the `support` and `host` flavors, but the app has
+not run yet. The patches apply cleanly to the pinned commit (also on a CRLF checkout, where the result is identical to branch `itkj`).
 
 Upstream's license and copyright notices are untouched. The product never calls itself RustDesk; the About page
 credits it.
 
-## Two flavors from one tree
+## Three flavors from one tree
 
-| | host | viewer |
-|---|---|---|
-| Purpose | Module on managed devices | Technician's program |
-| App name | `ITKJ-Remote` | `ITKJ-Remote-Viewer` |
-| Display name | ITKJ Remote | ITKJ Remote Viewer |
-| Executable | `ITKJ-Remote.exe` | `ITKJ-Remote-Viewer.exe` |
-| Install folder, service | `%ProgramFiles%\ITKJ-Remote`, service `ITKJ-Remote` | `%ProgramFiles%\ITKJ-Remote-Viewer`, no service |
-| Link scheme | none registered | `itkj-remote-viewer://` |
-| Connections | incoming only | outgoing only (never registers with a rendezvous server) |
-| Started without arguments | exits (patch 0037) | installs itself when needed, then opens the connection box (patches 0077, 0079) |
-| Settings | locked; command-line settings allowed | viewing settings only (patch 0080) |
-| Shortcuts on `--silent-install` | none, no toast | Start menu only |
+| | host | viewer | support |
+|---|---|---|---|
+| Purpose | Module on managed devices | Technician's program | ITKJ Remote Support: remote support with a code, for computers without the agent |
+| App name | `ITKJ-Remote` | `ITKJ-Remote-Viewer` | `ITKJ-Remote-Support` |
+| Display name | ITKJ Remote | ITKJ Remote Viewer | ITKJ Remote Support |
+| Executable | `ITKJ-Remote.exe` | `ITKJ-Remote-Viewer.exe` | `ITKJ-Remote-Support.exe` |
+| Install folder, service | `%ProgramFiles%\ITKJ-Remote`, service `ITKJ-Remote` | `%ProgramFiles%\ITKJ-Remote-Viewer`, no service | never installed: runs from its download's unpack folder (`%LOCALAPPDATA%\itkj-remote-support`), as the person who started it |
+| Link scheme | none registered | `itkj-remote-viewer://` | none |
+| Connections | incoming only | outgoing only (never registers with a rendezvous server) | incoming only, after a code, for that one request |
+| Started without arguments | exits (patch 0037) | installs itself when needed, then opens the connection box (patches 0077, 0079) | opens its window (name and code); a second instance does not start |
+| Settings | locked; command-line settings allowed | viewing settings only (patch 0080) | locked; no command line at all; the request's settings come from IT-Kajigger after the code |
+| Shortcuts on `--silent-install` | none, no toast | Start menu only | (does not install) |
 
-Both: no tray icon, no address book, no account or login, no update check, no auto-update, no direct IP access,
-no "powered by" text, no compiled-in servers or keys. The different app names are deliberate: one PC can have both
-without them sharing pipes, configuration folders, or the scheme. App names cannot contain spaces (the installer
+All three: no tray icon, no address book, no account or login, no update check, no auto-update, no direct IP access,
+no "powered by" text, no compiled-in servers or keys. The different app names are deliberate: one PC can have all
+three without them sharing pipes, configuration folders, or the scheme. App names cannot contain spaces (the installer
 rejects them and the link scheme would be invalid), which is why the names are hyphenated.
 
 The host's fixed settings (see `src/itkj.rs`): hard `conn-type=incoming`, `disable-settings`, `disable-ab`,
@@ -70,6 +73,14 @@ built-in `hide-tray` and `hide-powered-by-me`, overrides `direct-server=N`, `all
 must not keep deciding by a stored "on". Patch 0080 hides the settings that have no use in viewing sessions; hiding a
 setting leaves its stored or fixed value as it was, so nothing fixed above becomes changeable.
 
+ITKJ Remote Support's fixed settings: everything the host has (it is a host: `itkj::is_host` is true, so every
+protection of a device against its viewer applies), plus hard `disable-installation` and override
+`approve-mode=click` (the person always accepts, after the viewer presented the request's one-session password). The
+session token check cannot be off: until a code gave it the token key, every rendezvous request is dropped. It offers
+no elevation: the technician's request for one is refused and the connection window shows none. Its only server is
+the one in `support.json` beside the program, which the IT-Kajigger server writes into the setup's payload before it
+signs it. See patch 0107 and `docs/remote-access.md` ("Remote support").
+
 ## Build-time variables
 
 Environment variables, read when the build runs. Set them for the whole build (cargo, CMake, and `build.py` all
@@ -77,7 +88,7 @@ read `ITKJ_FLAVOR`).
 
 | Variable | Values | Read by |
 |---|---|---|
-| `ITKJ_FLAVOR` | `host` (default when unset or empty) or `viewer`. Anything else fails the build | `option_env!` in `src/itkj.rs`; `flutter/windows/runner/CMakeLists.txt` (file name, version resource); `build.py` (output check, installer name) |
+| `ITKJ_FLAVOR` | `host` (default when unset or empty), `viewer`, or `support`. Anything else fails the build | `option_env!` in `src/itkj.rs`; `flutter/windows/runner/CMakeLists.txt` (file name, version resource); `build.py` (output check, installer name) |
 | `ITKJ_SOURCE_URL` | URL where the source of this build can be obtained. Default empty | `option_env!` in `src/itkj.rs`; shown as a link on the About page, which hides the link when empty |
 | `ITKJ_VERSION` | The release label, for example `1.5.3-itkj.2`. Letters, digits, `.`, `-`, `+`, `_`; anything else fails the build. Default empty, which shows upstream's version | `option_env!` in `src/itkj.rs`; shown by `--version`, the About page, and `DisplayVersion` in the uninstall entry. `build.ps1 -Version` sets it |
 
@@ -201,6 +212,7 @@ What changes for the build scripts:
 | 0102 | Left-out file names are named | A device file name a download refuses (direction-changing or control characters, line separators, Windows device names, names Windows does not allow) is left out of the file pane, of folder downloads, and of pastes, and the technician is told which and why; the job line says how many were left out. Names are shown with such characters spelled out (`invoice<U+202E>fdp.exe`). Before, the file was silently missing ("Finished, 0/0 files") | viewer |
 | 0103 | File-transfer links | `itkj-remote-viewer://file-transfer/<id>@<server>?key=...&password=...&token=...` (IT-Kajigger's Transfer files on a connected session) opens file transfer for that device with every check a connect link gets; it never touches the remote control tab, and asks before replacing an open file transfer tab of that device. A link's token is stored only once its session opens (not after "Keep") | viewer |
 | 0104 | Expired token sends to IT-Kajigger | "Transfer file" in the session toolbar uses that session's token (also in prompt mode); once the token is more than 30 s past its expiry, the viewer does not ask the rendezvous server and says "File transfer for this session has to be opened from IT-Kajigger now. Use Transfer files on the session in IT-Kajigger." A launch link for the device opened meanwhile, with or without a token, is not taken for the toolbar's file transfer | viewer |
+| 0107 | ITKJ Remote Support | A third flavor (`ITKJ_FLAVOR=support`, `src/itkj_support.rs`, `flutter/lib/desktop/pages/itkj_support_page.dart`). Runs from its download as the person, with the listening server in its window's process (upstream's portable mode). Its window takes the person's name and a code; IT-Kajigger answers with the request's settings (rendezvous server and key, session token key, one-session password, permissions, report address), the app registers under a new ten-digit ID, says which, and follows the request (`/support/v1/app/{hello,redeem,ready,poll,end}`). The server comes only from `support.json` beside the program, sealed into the signed setup by IT-Kajigger; reports go only there. Requests without the token check are dropped; approval is fixed to click after the password; no elevation in any flavor (the technician's request is refused, the connection window offers none; the module runs as a service and the viewer offers elevation only to a device that is not installed, so neither needed it). Only two command lines: none (`--install` counts as none) and `--cm`; a second instance does not start. When the request ends it stops taking connections; when the window closes it ends the request and deletes its settings, ID, keys, and logs. The window talks to Rust through `main_get_common_sync` with `itkj-support:` keys, so the bridge does not change | support |
 
 Each patch file starts with the full explanation as its commit message.
 

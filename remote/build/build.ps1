@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
     Builds ITKJ Remote (RustDesk plus our patches) for Windows x64 from a pinned upstream commit.
-    One run builds one flavor: host, viewer, or unmodified upstream.
+    One run builds one flavor: host, viewer, support, or unmodified upstream.
 
 .DESCRIPTION
     Follows the Windows x64 Flutter job in upstream's .github/workflows/flutter-build.yml:
@@ -19,8 +19,10 @@
     upstream (default): unpatched RustDesk, output rustdesk.exe.
     host: the module for managed devices, output ITKJ-Remote.exe. Needs -PatchesDir.
     viewer: the technician's program, output ITKJ-Remote-Viewer.exe. Needs -PatchesDir.
+    support: ITKJ Remote Support, for remote support with a code, output ITKJ-Remote-Support.exe.
+    Needs -PatchesDir.
     The patched tree reads the flavor from the ITKJ_FLAVOR environment variable, which this
-    script sets. Both flavors share one source tree; switching flavor removes flutter\build.
+    script sets. All flavors share one source tree; switching flavor removes flutter\build.
 
 .PARAMETER PatchesDir
     Folder with *.patch files. Patches directly in the folder apply to the repository root, in name
@@ -29,11 +31,11 @@
 .PARAMETER Version
     The release label, for example 1.5.3-itkj.2: the upstream version the build is based on and
     our own release number. Used in the installer's file name and in build-info.json, and, for
-    host and viewer, compiled in as the version the program shows (ITKJ_VERSION). Defaults to
+    the patched flavors, compiled in as the version the program shows (ITKJ_VERSION). Defaults to
     the version in Cargo.toml. The version the two sides of a session exchange stays upstream's.
 
 .PARAMETER SourceUrl
-    Required for host and viewer. Where the source of this build can be had: the address of the
+    Required for the patched flavors. Where the source of this build can be had: the address of the
     repository that holds this folder and the patch series (or of your copy of it). An operator who
     installs ITKJ Remote on a client's device conveys AGPL-3.0 software and must be able to point
     to the source. It is shown on the viewer's About page and written to NOTICE.txt.
@@ -51,11 +53,12 @@
     .\build.ps1
     .\build.ps1 -Flavor host -PatchesDir C:\itkj\patches -Version 1.5.3-itkj.1 -SourceUrl https://example.com/it-kajigger
     .\build.ps1 -Flavor viewer -PatchesDir C:\itkj\patches -Version 1.5.3-itkj.1 -SourceUrl https://example.com/it-kajigger
+    .\build.ps1 -Flavor support -PatchesDir C:\itkj\patches -Version 1.5.3-itkj.1 -SourceUrl https://example.com/it-kajigger
 #>
 [CmdletBinding()]
 param(
     [string]$Commit = '104ef2a86505ba4988dd7dca040aa92de49ab139',
-    [ValidateSet('upstream', 'host', 'viewer')]
+    [ValidateSet('upstream', 'host', 'viewer', 'support')]
     [string]$Flavor = 'upstream',
     [string]$PatchesDir = '',
     # Shown as the source link on the About page of a patched build (ITKJ_SOURCE_URL).
@@ -198,11 +201,11 @@ if (-not $env:VCPKG_ROOT -or -not (Test-Path (Join-Path $env:VCPKG_ROOT 'vcpkg.e
 
 # The flavor decides the executable name. The patched tree reads ITKJ_FLAVOR in cargo (option_env!),
 # in CMake, and in build.py; SourceUrl is compiled in the same way.
-$ExeNames = @{ upstream = 'rustdesk.exe'; host = 'ITKJ-Remote.exe'; viewer = 'ITKJ-Remote-Viewer.exe' }
+$ExeNames = @{ upstream = 'rustdesk.exe'; host = 'ITKJ-Remote.exe'; viewer = 'ITKJ-Remote-Viewer.exe'; support = 'ITKJ-Remote-Support.exe' }
 $ExeName = $ExeNames[$Flavor]
 $AppName = [IO.Path]::GetFileNameWithoutExtension($ExeName)
 if ($Flavor -eq 'upstream') {
-    if ($PatchesDir) { throw 'Flavor upstream is the unpatched build; pass -Flavor host or -Flavor viewer together with -PatchesDir.' }
+    if ($PatchesDir) { throw 'Flavor upstream is the unpatched build; pass -Flavor host, viewer, or support together with -PatchesDir.' }
     Remove-Item Env:ITKJ_FLAVOR, Env:ITKJ_SOURCE_URL, Env:ITKJ_VERSION, Env:ITKJ_PIN_RENDEZVOUS, Env:ITKJ_PIN_KEY -ErrorAction SilentlyContinue
 } else {
     if (-not $PatchesDir) { throw "Flavor $Flavor needs -PatchesDir (the ITKJ Remote patch series)." }
@@ -229,7 +232,9 @@ if ($Flavor -eq 'upstream') {
 }
 if (-not $OutputDir) { $OutputDir = Join-Path 'C:\itkj\out' $AppName }
 $OutputRoot = Split-Path $OutputDir
-if ($Flavor -eq 'viewer') { $SkipDrivers = $true }
+# The viewer and ITKJ Remote Support never get the drivers: the viewer is not the controlled side,
+# and ITKJ Remote Support runs as the person, unpacked from its download, and installs nothing.
+if ($Flavor -in 'viewer', 'support') { $SkipDrivers = $true }
 
 $FlutterRoot = Split-Path (Split-Path (Get-Command flutter).Source)
 $FlutterVersion = (Get-Content (Join-Path $FlutterRoot 'version') -Raw).Trim()
@@ -457,7 +462,7 @@ Invoke-Stage 'package' {
         if (-not $licence) { throw "The source tree has no LICENCE or LICENSE file to ship." }
         Copy-Item -Force $licence (Join-Path $OutputDir 'LICENSE.txt')
         $lines = New-Object System.Collections.ArrayList
-        $productName = @{ host = 'ITKJ Remote'; viewer = 'ITKJ Remote Viewer' }[$Flavor]
+        $productName = @{ host = 'ITKJ Remote'; viewer = 'ITKJ Remote Viewer'; support = 'ITKJ Remote Support' }[$Flavor]
         $label = if ($Version) { $Version } else { '(no release label)' }
         [void]$lines.Add("$productName $label")
         [void]$lines.Add('')
@@ -539,7 +544,9 @@ Invoke-Stage 'installer' {
     }
     if (-not (Test-Path $packer)) { throw "The packer build did not produce $packer" }
     # The name must keep ending in "install.exe": that ending makes a double-click open the install page.
+    # ITKJ Remote Support is never installed, so its file is only the program's name and version.
     $installer = Join-Path $OutputRoot "$AppName-$label-install.exe"
+    if ($Flavor -eq 'support') { $installer = Join-Path $OutputRoot "$AppName-$label.exe" }
     if ($Flavor -eq 'upstream') {
         Copy-Item -Force $packer $installer
     } else {

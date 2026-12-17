@@ -27,8 +27,9 @@ is described in `remote/client/README.md`.
 | `upstream` (default) | Unpatched RustDesk, `rustdesk.exe` | `C:\itkj\out\rustdesk` | `rustdesk-<version>-install.exe` |
 | `host` | Module for managed devices, `ITKJ-Remote.exe` | `C:\itkj\out\ITKJ-Remote` | `ITKJ-Remote-<version>-install.exe` |
 | `viewer` | Technician's program, `ITKJ-Remote-Viewer.exe` | `C:\itkj\out\ITKJ-Remote-Viewer` | `ITKJ-Remote-Viewer-<version>-install.exe` |
+| `support` | ITKJ Remote Support, for remote support with a code, `ITKJ-Remote-Support.exe` | `C:\itkj\out\ITKJ-Remote-Support` | `ITKJ-Remote-Support-<version>.exe` (it never installs, so no `-install`) |
 
-`host` and `viewer` need `-PatchesDir`. The patched tree reads the flavor from the `ITKJ_FLAVOR` environment
+`host`, `viewer`, and `support` need `-PatchesDir`. The patched tree reads the flavor from the `ITKJ_FLAVOR` environment
 variable in three places (cargo through `option_env!`, CMake, and `build.py`); `build.ps1` sets it, and sets
 `ITKJ_SOURCE_URL` from `-SourceUrl`. One source tree serves all flavors, built one after the other:
 
@@ -47,6 +48,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\setup-toolchain.ps1      #
 # copy remote/client/patches/*.patch to C:\itkj\patches (byte for byte, for example with scp), then:
 powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -Flavor host -PatchesDir C:\itkj\patches -Version 1.5.3-itkj.1
 powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -Flavor viewer -PatchesDir C:\itkj\patches -Version 1.5.3-itkj.1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -Flavor support -PatchesDir C:\itkj\patches -Version 1.5.3-itkj.1
 powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1                # unmodified upstream, for comparison
 ```
 
@@ -57,7 +59,7 @@ flavor takes 9 to 12 minutes.
 
 | Parameter | Default | Meaning |
 |---|---|---|
-| `-Flavor` | `upstream` | `upstream`, `host`, or `viewer` (see above) |
+| `-Flavor` | `upstream` | `upstream`, `host`, `viewer`, or `support` (see above) |
 | `-Commit` | the pinned commit above | Upstream commit to build |
 | `-PatchesDir` | none | Folder of `*.patch` files, applied in name order with `git apply --whitespace=nowarn`. A subfolder `hbb_common` would hold patches for the `libs/hbb_common` submodule (there are none) |
 | `-Version` | version in `Cargo.toml` | The release label, for example `1.5.3-itkj.2`: names the installer file and `build-info.json` and, for `host` and `viewer`, is compiled in as the version the program shows (`ITKJ_VERSION`; see "Version number"). Letters, digits, `.`, `-`, `+`, `_` only |
@@ -68,7 +70,7 @@ flavor takes 9 to 12 minutes.
 | `-Stages` | all | Any of `source`, `flutterpatch`, `vcpkg`, `bridge`, `build`, `package`, `installer`. With `powershell -File`, give several as one comma-separated value: `-Stages source,vcpkg` |
 | `-Clean` | off | Delete `target` and `flutter\build` first, and reset the source tree. Use it for a release build |
 | `-ForceSource`, `-ForceBridge` | off | Reset and patch the tree again, or regenerate the bridge files, even if nothing changed |
-| `-SkipDrivers` | off | Leave out the virtual display and printer drivers that upstream downloads into the output. Always on for `viewer`: both drivers serve the controlled side |
+| `-SkipDrivers` | off | Leave out the virtual display and printer drivers that upstream downloads into the output. Always on for `viewer` (both drivers serve the controlled side) and `support` (it runs as the person and installs nothing) |
 
 The source tree is reset (`git reset --hard`, `git clean -fd`) and patched only when the commit or the patch set
 changes, so do not keep hand edits in it. Ignored build output (`target`, `flutter\build`) survives the reset. Take a
@@ -165,8 +167,8 @@ Keeping the Rust, pub, and vcpkg caches under `C:\tools` makes the build indepen
 | `vcpkg` | `vcpkg install --triplet x64-windows-static --x-install-root=%VCPKG_ROOT%\installed` in the source tree, with `VCPKG_DEFAULT_HOST_TRIPLET=x64-windows-static` | "Install vcpkg dependencies" |
 | `bridge` | With Flutter 3.22.3 and `extended_text` pinned to 13.0.0: `flutter pub get`, then `flutter_rust_bridge_codegen --rust-input ./src/flutter_ffi.rs --dart-output ./flutter/lib/generated_bridge.dart --c-output ./flutter/macos/Runner/bridge_generated.h`. `pubspec.yaml` and `pubspec.lock` are put back afterwards | job `generate_bridge` in `bridge.yml` ("Restore bridge files" in the Windows job) |
 | `build` | `python build.py --portable --flutter --skip-portable-pack --hwcodec --vram`, which runs `cargo build --locked --release` for the virtual display library, `cargo build --locked --features hwcodec,vram,flutter --lib --release`, and `flutter build windows --release` | "Build rustdesk" |
-| `package` | Copy `flutter\build\windows\x64\runner\Release` to the output folder. For `upstream` and `host`, add the `usbmmidd_v2` virtual display driver and the printer driver (both checked against pinned SHA-256 values). For `host` and `viewer`, write `LICENSE.txt` (the source tree's license, AGPL-3.0) and `NOTICE.txt` (product and release label, the upstream commit, each patch file with its date and subject, the build date, and `-SourceUrl`); the installer carries both and installs them next to the program. Fail if `WindowInjection.dll` or `RuntimeBroker_rustdesk.exe` is in a patched build | rest of "Build rustdesk" |
-| `installer` | Remove the `dpiAware` line from `res/manifest.xml` (put back afterwards), then in `libs/portable`: `pip install -r requirements.txt` and `python generate.py -f <output folder> -o . -e <output folder>\<program>.exe`. For `host` and `viewer` with `--appended <output root>\<program name>.payload.bin` (client patch 0024): the packer is built with an empty payload, and `<program name>-<version>-install.exe` is the packer followed by that file. For `upstream`, `target\release\rustdesk-portable-packer.exe` is copied to that name as it is | "Build self-extracted executable" |
+| `package` | Copy `flutter\build\windows\x64\runner\Release` to the output folder. For `upstream` and `host`, add the `usbmmidd_v2` virtual display driver and the printer driver (both checked against pinned SHA-256 values). For the patched flavors, write `LICENSE.txt` (the source tree's license, AGPL-3.0) and `NOTICE.txt` (product and release label, the upstream commit, each patch file with its date and subject, the build date, and `-SourceUrl`); the installer carries both and installs them next to the program. Fail if `WindowInjection.dll` or `RuntimeBroker_rustdesk.exe` is in a patched build | rest of "Build rustdesk" |
+| `installer` | Remove the `dpiAware` line from `res/manifest.xml` (put back afterwards), then in `libs/portable`: `pip install -r requirements.txt` and `python generate.py -f <output folder> -o . -e <output folder>\<program>.exe`. For the patched flavors with `--appended <output root>\<program name>.payload.bin` (client patch 0024): the packer is built with an empty payload, and `<program name>-<version>-install.exe` (`<program name>-<version>.exe` for `support`) is the packer followed by that file. For `upstream`, `target\release\rustdesk-portable-packer.exe` is copied to that name as it is | "Build self-extracted executable" |
 
 The installer is upstream's portable packer: one executable that carries the program folder compressed with brotli
 (for `host` and `viewer`, after the packer rather than compiled into it, so the server can sign what is inside).
@@ -201,8 +203,8 @@ These only matter to upstream's release process, or are not wanted in ITKJ Remot
 
 `.github/workflows/remote.yml` runs these scripts on a GitHub-hosted Windows runner: `setup-toolchain.ps1 -LlvmRoot
 C:\tools\llvm` (the runner has an LLVM of its own in the default folder, so the pinned one goes beside it and first on
-PATH), then `build.ps1` for both flavors with `-Version` from `remote/VERSION` and `-SourceUrl` set to the repository.
-The release workflow calls it and puts both installers in the server image. A build of the same sources (patches,
+PATH), then `build.ps1` for each flavor (host, viewer, support) with `-Version` from `remote/VERSION` and `-SourceUrl` set to the repository.
+The release workflow calls it and puts all three setup files in the server image. A build of the same sources (patches,
 assets, scripts, `remote/VERSION`) comes from the Actions cache, and a push to `main` that changes them builds ahead
 of the next release. Bump `remote/VERSION` with every patch change, so a new build never shares a version with an
 old one.
