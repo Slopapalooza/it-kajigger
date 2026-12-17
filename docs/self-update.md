@@ -384,8 +384,8 @@ It is a restore run (`source` `first_run` in its status) with one more step and 
 | 2. Unpack the archive into `backups/` with every check of `kajigger archive unpack`, and pin the backup so retention keeps it; an upload is deleted once read. Then the checks of a restore, against the image the deployment runs. | updater | up |
 | 3. Maintenance mode, a backup of the empty server, then stop the server and restore the database and data folder. | both | read-only |
 | 4. Put the backup's master key into `.env` (the previous `.env` kept as `.env.before-restore`), recreate the server with it, and check its health. | updater | restarting |
-| 5a. Success: the backup of the empty server and `.env.before-restore` are deleted. The restored server records the run and audits it, with the address the page was used from. | both | up |
-| 5b. Failure: the empty server's database, files, and `.env` are put back. | updater | restarting, then up |
+| 5a. Success: the backup of the empty server and `.env.before-restore` are deleted. The restored server records the run and audits it, with the address the page was used from. An archive in `backups/incoming` stays until someone deletes it. | both | up |
+| 5b. Failure: the empty server's database, files, and `.env` are put back, and the first-run page opens again. The unpacked backup stays, so trying again skips the unpacking; the empty server's backup stays until retention removes it. | updater | restarting, then up |
 
 The page follows the run by its ID through the restart, then asks for a sign-in with an account from the backup.
 Agents reach the new server when it answers at the old address, so move the DNS name to the new host; "Agents" above
@@ -508,7 +508,29 @@ address; the ECDSA host key pinned where administrators check the ED25519 one; a
 the SFTP server; a backups folder made by `archive unpack` on a new host owned by root; and Copy off-host or Test
 restore refused for up to 30 seconds after a backup ended.
 
-Not exercised end to end: a restore on the first-run page (only its unit tests and the page in the demo), hosted
+First-run restore end to end (2026-12-17, dev VM, two Compose projects `kj-frlab-a` and `kj-frlab-b` on ports 8096
+and 8097, each with its own Postgres and master key, and one commit built with the lab version numbers 0.1.21 and
+0.1.22):
+
+- An old server at 0.1.21 with clients, a ticket, a stored credential, and a large file in its data folder, backed up
+  and downloaded as an archive.
+- A new server at 0.1.22 set up from that archive in the browser: uploaded in pieces, refused with a wrong key, then
+  restored with the old key through the restart, signed in with the old administrator. The credential opened with the
+  old key now in `.env`, the large file's checksum matched, the server still ran 0.1.22, the run and audit entry named
+  the first-run page and the address, and `.env.before-restore`, the empty server's backup, and the upload were gone.
+- Refused through the API: a piece over the size limit, a piece at the wrong offset, a request without the CSRF
+  header, a file that is not an archive (deleted), an upload too large for the disk, a second restore and the
+  administrator setup while one ran, a backup from the newer 0.1.22 on a 0.1.21 server, a missing or wrong key, and
+  names outside `backups/incoming`.
+- An archive copied into `backups/incoming` of an empty 0.1.21 server with another master key: the server was stopped
+  during the health watch, and the empty server, its `.env` byte for byte, and the first-run page came back; tried
+  again, the restore used the backup unpacked the first time and succeeded.
+- A new server given the old master key before its first start: the upload opened without asking for a key.
+
+It found, and the same day fixed and checked: a backup unpacked on a new server owned by root, a History entry that
+read "Restore 0.1.22 → 0.1.22", and a not-an-archive message that said it twice.
+
+Not exercised end to end: hosted
 S3-compatible storage (the lab's servers ran locally), a private ghcr.io pull with the token, the GitHub Actions workflow, the real Windows
 agent's on-disk job result buffer (the simulated agents do not keep one), and offline alerts after a maintenance
 window longer than the offline threshold.

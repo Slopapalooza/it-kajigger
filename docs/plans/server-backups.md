@@ -222,8 +222,8 @@ checked in the demo preview, `docs/self-update.md`, `docs/api`, demo fixtures an
      restore an off-host copy by hand before stage 4.
 4. **Restore on the first-run page:** section 3.8. Changes 3.8's first sketch, which started the backup's image:
    section 5 rules that out for an imported archive.
-   Built 2026-12-17, with unit tests and the page checked in the demo; not yet tested on the dev VM. Where the build
-   differs from 3.8:
+   Built 2026-12-17, with unit tests and the page checked in the demo; the dev VM test passed the same day, after the
+   fixes it found (docs/self-update.md, section 10). Where the build differs from 3.8:
    - The unpacked backup is pinned (it may be months old, and retention would delete it), and an earlier attempt's
      unpacked backup is used again, so a failed restore from `backups/incoming` can be tried again at once.
    - The backup's master key stays in the updater's memory between prepare and install; an updater restart in
