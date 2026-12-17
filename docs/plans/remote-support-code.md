@@ -1,6 +1,7 @@
 # Remote support with a code: one-off sessions for computers without the agent
 
-Date: 2026-12-17. Status: **proposed, waiting for the maintainer's decisions** (section 13). Nothing is built yet.
+Date: 2026-12-17. Status: **proposed, waiting for the maintainer's decisions** (section 13). The maintainer set codes
+to last 24 hours by default; the code's length and the other decisions are still open. Nothing is built yet.
 Written against `main` at 952ec5cd (server 0.1.20, agent 0.1.40, ITKJ Remote 1.5.3-itkj.11) on branch
 `claude/remote-support-code-0d74db`.
 
@@ -8,7 +9,8 @@ Written against `main` at 952ec5cd (server 0.1.20, agent 0.1.40, ITKJ Remote 1.5
 
 Someone who needs help, on a computer IT-Kajigger does not manage, gets help in a minute:
 
-1. A technician makes a **support code**: six digits, valid for a few minutes, optionally for a client and a ticket.
+1. A technician makes a **support code**, reads it out or sends it, optionally for a client and a ticket. It works
+   for 24 hours unless the technician picks otherwise.
 2. The person opens the company's **support page** (for example `https://support.example.com/support`), downloads
    **ITKJ Remote Support**, and runs it. Nothing is installed and no administrator rights are needed.
 3. The app asks for their name and the code. Their request appears in IT-Kajigger, in the technician's code dialog and
@@ -67,7 +69,7 @@ managed device. Here the person being helped is outside, and the technician reac
 
 The app's window, in four states:
 
-1. **Start**: the company's logo and name, "Your name", "Code from your technician" (six digits), **Start**. Under
+1. **Start**: the company's logo and name, "Your name", "Code from your technician" (six or nine digits), **Start**. Under
    the fields: "Only enter a code a technician of <company> gave you."
 2. **Waiting**: "Waiting for <technician> at <company>. Keep this window open." It shows what the technician sees
    ("Pat Smith on REC-PC") and has **Cancel**.
@@ -145,18 +147,28 @@ does the request show as waiting.
 - Optional client and ticket. A technician who works with selected clients only must pick one of their clients, so the
   request stays in their scope; a code without a client is visible to technicians with every client.
 - An optional note ("Pat at reception, printer"). It is for technicians and the audit log; the app never shows it.
-- **Six digits** from `crypto/rand`, shown as `482 913`. Never the same as another live code, and not reused within a
+- Digits from `crypto/rand`, shown in groups of three. Never the same as another live code, and not reused within a
   day.
-- **Valid for 10 minutes** unless the technician picks 5, 20, 30, or 60. Long enough to read out, download, and run
-  the app; short enough that a code on a sticky note is useless by lunch.
-- Shown once, in the code dialog, which then turns into the request (section 5.1). The server keeps an HMAC of the
-  digits under a sealed server key, so nobody can read a live code out of the database or a backup.
-- At most **5 live codes per technician** and **30 per server**. Few live codes keep the odds of a guess down.
+- **Valid for 24 hours** unless the technician picks 1 hour, 4 hours, or 3 days (the maintainer's answer of
+  2026-12-17: codes are often sent to clients, who use them when they get home or the next day). Never past the
+  server's longest (3 days unless an administrator changes it, at most 7).
+- **Length by lifetime** (proposed, section 13, decision 3): a code valid for an hour or less, the kind read out on the
+  phone, has **six digits** (`482 913`); a longer one, the kind sent ahead, has **nine** (`482 913 507`). Section 4.3
+  says why.
+- **Who it is for** (optional): the person's name. The request then shows it beside the name typed in the app, in red
+  when the two differ, and the code's email or text can greet them by it.
+- Shown once, in the code dialog, which then turns into the request (section 5.1), with **Copy** and **Email** for
+  sending it. The server keeps an HMAC of the digits under a sealed server key, so nobody can read a live code out of
+  the database or a backup.
+- At most **5 live six-digit codes per technician** and **30 per server**, and 50 nine-digit codes per technician.
+  Few short codes keep the odds of a guess down.
 
 ### 4.2 Using it
 
 - **Single use.** The first valid entry turns the code into a request, bound to the app's own secret. The code is then
-  dead; the request lives on until it ends (section 5.4).
+  dead; the request lives on until it ends (section 5.4). One exception: a request that ends before any technician
+  connected (nobody was there, or the person closed the app too soon) gives the code back until it expires, so someone
+  who ran the app at nine in the evening can try again in the morning.
 - **Entered twice.** If the same code is entered again while its request lives, from another address or another
   computer name, the request is flagged **Code entered twice** in red, the code's maker sees it in the dialog and the
   list, and the activity feed records it. That is what someone who guessed a code first looks like from the real
@@ -173,20 +185,27 @@ Six digits are a million codes, so the limits carry the weight:
 | Per address | 5 wrong codes in 15 minutes block that address for an hour | Plenty for typing mistakes; stops one computer from trying more than 120 a day. |
 | Across all addresses | More than 10 wrong codes in an hour **pause six-digit codes for an hour** | Stops guessing from many addresses. While paused, the code dialog makes **nine-digit codes** instead, which keep working, so an attacker cannot switch off remote support by guessing. |
 | Alert | The pause raises a moderate alert to the alert channels, at most once an hour | Someone is guessing; administrators should know. |
-| Short life, few codes | 10 minutes; at most 30 live | Each guess has at most a 30-in-a-million chance, usually 1 or 2 in a million. |
+| Short codes live briefly, and few of them | Six digits only up to an hour; at most 30 live | Each guess at a six-digit code has at most a 30-in-a-million chance, usually 1 or 2 in a million. |
 | Per request | The app's secret, not the code, for everything after the first call | Guessing a code once gets one request, nothing more. |
 
-The worst case, an attacker spreading guesses to stay just under the global limit all day: 240 guesses a day against
-six-digit codes, so with two live codes at a time about one chance in 2,000 per day, and with the maximum of 30 live
-codes about one in 140. What a lucky guess gets is **not** access to anyone's computer: it puts the attacker's own
+The worst case is an attacker spreading guesses from many addresses to stay just under the global limit all day: 240
+guesses a day. Against six-digit codes that live an hour, with two live at a time, that is about one chance in 2,000
+per day (one in 140 at the maximum of 30). A code that lives a day is out there 24 times as long, and more of them are
+out at once: with ten six-digit day-long codes out, it would be about **one chance in 400 per day**, a near certainty
+over a year of patient guessing. Nine digits make the same ten day-long codes about one chance in 400,000 per day.
+That is why the length follows the lifetime: people on the phone get six digits to type, and the codes that wait in an
+inbox overnight get nine.
+
+What a lucky guess gets is **not** access to anyone's computer: it puts the attacker's own
 computer in the technician's list under a name the attacker typed, ahead of the real person, who is then told the code
-was used. The flag above, the request's computer name and address, and the technician's own look at whose name is on
-it are what stop a technician from connecting to the wrong computer. The viewer is already hardened against a hostile
+was used. The "entered twice" flag, the name the code was for shown in red when it differs, the request's computer
+name and address, and the technician's own look at whose name is on it are what stop a technician from connecting to
+the wrong computer. The viewer is already hardened against a hostile
 computer on the other end (review passes 1 to 3: no file deletes, clipboard reads, or password dialogs from the
 device).
 
 **A code never works unless a technician just made it**: codes exist only through the signed-in API with the
-permission, die after minutes or one use, and nothing works while remote support is turned off.
+permission, die at their expiry or after one session, and nothing works while remote support is turned off.
 
 ## 5. The connection list and Connect
 
@@ -197,6 +216,9 @@ permission, die after minutes or one use, and nothing works while remote support
   waiting time, and **Connect**. This is the few-clicks path for a technician on the phone.
 - **Remote sessions** gets a **Waiting for support** section at the top while any request waits, with the same
   details and Connect, refreshed every 5 seconds. The sidebar's Remote sessions entry shows how many wait.
+- **The code's maker gets an email** when the person enters it ("Pat Smith is waiting for remote support on
+  DESKTOP-4KQ2"), since a code sent ahead is used when nobody is watching the dialog. The alert channels are told too
+  when the remote support settings say so (off by default).
 - What the app reports (computer name, Windows user, Windows version, app version) is the app's word and is labeled
   "reported by the app". The address is the server's own observation.
 
@@ -231,7 +253,7 @@ permission, die after minutes or one use, and nothing works while remote support
 | The technician ends the session | The request ends. The connection closes within seconds; the app reads "<technician> ended the session" and can be closed. |
 | The person clicks End session, Cancel, or closes the app | The request ends ("The person ended the session" / "closed the app"). |
 | The app stops answering (computer off, network gone) for 60 seconds | The request ends ("The support app stopped answering"). |
-| Nobody connects within 30 minutes of the code being entered | The request ends; the app says no technician connected and offers to enter a new code. |
+| Nobody connects within 30 minutes of the code being entered | The request ends, and the code works again until it expires; the app says no technician connected and to try again later with the same code. |
 | The session reaches the longest support session (4 hours unless changed) | It ends, and so does the request. The token expires at that moment, so nothing reconnects. |
 | A technician cancels a code or a waiting request | It ends; the app shows that it was canceled. |
 | Remote support is turned off | Every code and request ends. |
@@ -334,7 +356,9 @@ A **Remote support** card under Administration › Remote access, beside Guest a
 |---|---|---|
 | Remote support | **Off**, also in existing installs | It publishes a download and a page that need no sign-in and let people outside the company start sessions. An administrator turns it on knowingly, after the card's checks. |
 | Support page address | Empty (the guest page address, then the server address) | The address sealed into the app and read out to people. Must be https (a development server may allow http with `KAJIGGER_ALLOW_HTTP_GUEST=1`). |
-| Code valid for | 10 minutes (5 to 60) | Section 4.1. |
+| Code valid for | 24 hours (choices 1 hour, 4 hours, 24 hours, 3 days) | Section 4.1. |
+| Longest a code may last | 3 days (1 to 7) | A code in an inbox is the main leak risk. |
+| Tell the alert channels when someone waits | Off | The code's maker gets an email either way. |
 | A request waits for a technician | 30 minutes (10 to 120) | Section 5.4. |
 | Longest support session | 4 hours (1 to 12) | Long enough for a reinstall; a forgotten app does not stay open overnight. |
 | Clipboard, file transfer, audio | On, on, off | The person sees everything and can switch each off. |
@@ -355,7 +379,7 @@ a rendezvous address people outside can reach, the signing certificate, and whet
 
 | Threat | How it is handled |
 |---|---|
-| **Guessing a code** | Section 4.3: per-address blocks, a global pause that switches to nine-digit codes, an alert, 10-minute codes, at most 30 live. A lucky guess gets a decoy request, flagged when the real person enters the code. |
+| **Guessing a code** | Section 4.3: per-address blocks, a global pause that switches to nine-digit codes, an alert, six digits only for codes that live an hour or less, at most 30 of those live. A lucky guess gets a decoy request, flagged when the real person enters the code. |
 | **The signed app used against the company's own name** (pointed at an attacker's server and sent to victims) | The address is sealed inside the signed file; the app reads it nowhere else. The app connects people only to the company that signed it. |
 | **A look-alike support page** serving malware | The page lives on the company's own https address, the app is signed by the instance, and the page shows the SHA-256. A publicly trusted signature is recommended. Technicians read the address out themselves. |
 | **A tech-support scam** using the company's app | The app does nothing without a code, and only the company's technicians, with the permission, make codes, each audited. |
@@ -437,11 +461,16 @@ Each has a recommendation first.
 2. **How it is signed and shipped.** (A, recommended) Built in CI with the module and viewer, bundled in the server
    image, published and signed by each instance, with the instance's support address sealed into the signed file and
    signed again when that address changes. (B) The same, but the app asks the person for the server address too.
-3. **The code.** (A, recommended) Six digits, made by a technician (optionally for a client and a ticket; limited
-   technicians must pick a client), valid 10 minutes by default (5 to 60), single use, dead once entered; at most 5
-   live per technician and 30 per server; 5 wrong codes in 15 minutes block an address for an hour; more than 10 wrong
-   codes in an hour across all addresses pause six-digit codes for an hour, switch new codes to nine digits, and alert;
-   "entered twice" flagged. (B) The same without the nine-digit fallback: the pause stops all code entry.
+3. **The code.** **Answered in part (2026-12-17): valid 24 hours by default**, because codes are often sent to clients
+   who use them later that day or the next. Made by a technician (optionally for a client, a ticket, and a person;
+   limited technicians must pick a client), single use, given back when nobody connected; 5 wrong codes in 15 minutes
+   block an address for an hour; more than 10 wrong codes in an hour across all addresses pause six-digit codes for an
+   hour and alert; "entered twice" flagged; the maker is emailed when someone waits. Still open, the length:
+   - (A, recommended) **Six digits for codes valid up to an hour** (read out on the phone), **nine digits for longer
+     ones** (sent ahead). About one chance in 400,000 per day that a patient guesser hits one of ten day-long codes.
+   - (B) Six digits always; the name the code is for is shown in red when the typed name differs (it helps a technician
+     notice a decoy, it does not stop the guess). About one chance in 400 per day with ten day-long codes out.
+   - (C) Six digits always, as (B) but without the name.
 4. **The connection list and the session.** (A, recommended) Requests show in the code dialog and in a Waiting for
    support section on Remote sessions; any technician with the permission and the client can Connect; the person
    always accepts; View only is a choice at Connect; chat always; one viewer at a time; End on either side ends the
