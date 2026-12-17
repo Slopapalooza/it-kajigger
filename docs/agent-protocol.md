@@ -48,10 +48,10 @@ Response `200`:
 
 - Errors use `{ "error": "...", "code": "..." }` with status 401/403: `invalid_deploy_id`, `device_removed`,
   `invalid_token`, `token_expired`, `token_exhausted`. The agent does not retry any of them with the same value, with
-  one exception: `invalid_deploy_id` in answer to its own re-enrollment (`reenroll: true`, with a deployment ID). The
-  server may have been restored from a backup taken before the client was created (below), so the agent keeps the ID
-  and tries again every 6 hours for 30 days from the first such refusal (`reenroll_refused_since` in `state.json`),
-  then gives the ID up.
+  one exception (agent 0.1.41 and later): `invalid_deploy_id` in answer to its own re-enrollment (`reenroll: true`,
+  with a deployment ID). The server may have been restored from a backup taken before the client was created (below),
+  so the agent keeps the ID and tries again every 6 hours for 30 days from the first such refusal
+  (`reenroll_refused_since` in `state.json`), then gives the ID up.
 - **After a server restore** (docs/self-update.md, section 7) the database is back at the backup's time. Agents enrolled
   or given a new key after it get `unknown_device` and enroll again by themselves. For the two cases that would refuse
   them, the server relaxes its rules for a while after the restore (`settings` key `restore.last`) and lists the
