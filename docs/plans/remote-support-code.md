@@ -1,7 +1,7 @@
 # Remote support with a code: one-off sessions for computers without the agent
 
-Date: 2026-12-17. Status: **proposed, waiting for the maintainer's decisions** (section 13). The maintainer set codes
-to last 24 hours by default; the code's length and the other decisions are still open. Nothing is built yet.
+Date: 2026-12-17. Status: **approved by the maintainer on 2026-12-17 with the recommended answers, except that
+codes last 24 hours by default** (section 13 records the answers). Stage 1 is being built.
 Written against `main` at 952ec5cd (server 0.1.20, agent 0.1.40, ITKJ Remote 1.5.3-itkj.11) on branch
 `claude/remote-support-code-0d74db`.
 
@@ -152,7 +152,7 @@ does the request show as waiting.
 - **Valid for 24 hours** unless the technician picks 1 hour, 4 hours, or 3 days (the maintainer's answer of
   2026-12-17: codes are often sent to clients, who use them when they get home or the next day). Never past the
   server's longest (3 days unless an administrator changes it, at most 7).
-- **Length by lifetime** (proposed, section 13, decision 3): a code valid for an hour or less, the kind read out on the
+- **Length by lifetime** (section 13, decision 3): a code valid for an hour or less, the kind read out on the
   phone, has **six digits** (`482 913`); a longer one, the kind sent ahead, has **nine** (`482 913 507`). Section 4.3
   says why.
 - **Who it is for** (optional): the person's name. The request then shows it beside the name typed in the app, in red
@@ -450,9 +450,10 @@ asked for first, with a written lab plan.
 - A self-signed instance's app triggers Windows' unknown-publisher warning; that is the main reason to use a
   publicly trusted signature with this feature.
 
-## 13. Decisions to make
+## 13. Decisions (2026-12-17)
 
-Each has a recommendation first.
+The maintainer changed the code's default life to 24 hours and took the recommended answer to everything else,
+including the code's length (3A). The recommendation is listed first in each.
 
 1. **What the support app is.** (A, recommended) A third ITKJ Remote flavor: portable, runs as the signed-in user, no
    install, no service, no administrator rights, its own small window for name and code, a new identity for every run,
@@ -465,7 +466,7 @@ Each has a recommendation first.
    who use them later that day or the next. Made by a technician (optionally for a client, a ticket, and a person;
    limited technicians must pick a client), single use, given back when nobody connected; 5 wrong codes in 15 minutes
    block an address for an hour; more than 10 wrong codes in an hour across all addresses pause six-digit codes for an
-   hour and alert; "entered twice" flagged; the maker is emailed when someone waits. Still open, the length:
+   hour and alert; "entered twice" flagged; the maker is emailed when someone waits. The length (answer: A):
    - (A, recommended) **Six digits for codes valid up to an hour** (read out on the phone), **nine digits for longer
      ones** (sent ahead). About one chance in 400,000 per day that a patient guesser hits one of ten day-long codes.
    - (B) Six digits always; the name the code is for is shown in red when the typed name differs (it helps a technician
