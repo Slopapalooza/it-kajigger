@@ -18,6 +18,18 @@ export type WhatsNewRelease = { version: string; items: WhatsNewItem[] };
 
 export const WHATS_NEW: WhatsNewRelease[] = [
   {
+    version: "0.1.21",
+    items: [
+      {
+        title: "Restore a server backup, or roll an update back",
+        body: "Restore any server backup from Server backups: you see what is lost and which version comes back, and a fresh backup is taken first so it can be undone. The newest update in Server updates > History can be rolled back the same way. Agents come back by themselves; the few that need a look are listed on Server backups.",
+        to: "/admin/server-backups",
+        link: "Open Server backups",
+        admin: true,
+      },
+    ],
+  },
+  {
     version: "0.1.20",
     items: [
       {

@@ -2,8 +2,8 @@
 
 How the IT-Kajigger server (the Docker Compose deployment in `deploy/`) finds new releases, tells administrators,
 and updates itself with one click: maintenance mode, backup, new version, database migrations, health check, and
-automatic rollback. The same updater backs the server up every night (section 6). Each server release carries the
-Windows builds made for it (section 8).
+automatic rollback. The same updater backs the server up every night (section 6) and restores a backup from the
+interface (section 7). Each server release carries the Windows builds made for it (section 8).
 
 Decisions (maintainer, 2026-12-01): releases are GitHub Releases with prebuilt images on GitHub Container Registry and
 a signed `release.json`; the container is replaced by an updater sidecar in the same Compose project; a server
@@ -102,6 +102,7 @@ Files in the update volume:
 | `backup-config.json` | server | the backup schedule and retention (section 6) |
 | `backup-request.json` | server | one backup job: back up, pin, unpin, delete, test restore; taken and removed by the updater |
 | `backup-status.json` | updater | backup jobs with their logs (the last 10), the last scheduled backup, the last test restore, the next time |
+| `restored.json` | updater | written while a restore starts the restored server, removed when the restore ends: which run and backup, when it was taken (section 7) |
 
 The server can write anything in the update volume, so the updater never takes decisions from what it reads back
 there: it keeps its own record of the current run in `deploy/.updater-run.json` (mode 0600, outside the server's
@@ -195,7 +196,8 @@ hands it over; the outcome and log show on the page. API: [docs/api/system.md](a
 
 ### Restore by hand
 
-When an update's rollback failed, or to go back later. From the deployment folder on the host:
+When a restore's or an update's rollback failed, when the updater is not running, or for a backup without a recorded
+image. From the deployment folder on the host:
 
 ```sh
 B=backups/<folder>                                      # the backup to restore
@@ -237,6 +239,49 @@ commands.
 - A run that has not started installing can be canceled from the Updates page.
 - Audit log entries: update started, maintenance on, outcome (succeeded, failed, rolled back, canceled), maintenance
   off, agent builds imported, settings changes, checks.
+
+### Restore and roll back
+
+Administration > Server backups restores any backup that records its server image (every backup since restores
+existed, and update backups before): Restore in the backup's panel shows what goes (rows created since, counted), the
+version that comes back, and asks for the server's host name to be typed. Server updates > History offers **Roll back
+to <version>** on the newest update while the server still runs its version and its backup is kept; that is a restore
+of the update's backup. Administrators only.
+
+A restore is a run in `update_runs` (`kind` `restore` or `rollback`, `backup_name`) with the same progress card, steps,
+log, and history as an update, and the same steps in the updater (`restore.go`):
+
+| Step | Who | Site |
+|---|---|---|
+| 1. The server checks the updater (it must report `restores`), records the run, audits it, and writes `request.json` (phase `restore`) with the backup's name and how the run the backup was taken during ended (`closes`). | server | up |
+| 2. Check the backup: a name in the updater's own folder, `backup.json` with an image, every file against its SHA-256. Free space for a fresh backup. The backup's image on the host, downloaded by its recorded reference if not. | updater | up |
+| 3. Seeing `prepared`, the server turns maintenance mode on and writes `request.json` (install). | server | read-only |
+| 4. A fresh backup of the server as it is (kind `restore`, kept like update backups), so the restore can be undone. | updater | read-only |
+| 5. Stop the server, drop and restore the database, restore the data folder, write `restored.json`, set `KAJIGGER_IMAGE` to the backup's image, start it. | updater | restarting |
+| 6. Health check as for an update, for the backup's version. | updater | read-only or up |
+| 7a. Success: `restored.json` removed, run `succeeded`. | updater | up |
+| 7b. Failure in 5 or 6: the fresh backup is put back and the previous image started, as an update rolls back. | both | restarting, then up |
+
+The server that asked never sees a successful restore end: its database is the one replaced. So:
+
+- **History.** The restored database does not know the restore run, and a backup taken during a run (an update's,
+  or a restore's fresh backup) still shows that run installing. After a successful restore the updater's status
+  reports the run the backup was taken during, ended as the request said (so even a restored server older than
+  restores closes it and ends its maintenance mode), and carries the restore run along in `restore`. A server with
+  restores records that run in its history and audits it (`server_backup`, in the name of the administrator who
+  asked).
+- **Agents.** At startup, before it serves agents, the restored server reads `restored.json` and, once per restore,
+  moves past what agents may have been sent after the backup (`app.OnRestore`): the signed publisher list is renumbered
+  from the current time (agents refuse a lower number), pending agent updates are dropped (offered again, they could
+  move devices back to an older build), open Ghost Shell workspaces are closed and new workspace numbers start far
+  above the old ones, and each Admin access broker gets a new policy revision when it connects. Devices removed before
+  the backup and clients created after it are handled at enrollment (docs/agent-protocol.md, section 1) and listed on
+  Server backups. What a restore cannot undo: agent builds and module builds uploaded after the backup are gone, so
+  agents keep the newer build they run; signing or Admin access keys replaced after the backup are lost with it, and
+  agents that took the new keys refuse what the restored keys sign until they are installed again.
+- **Versions.** The server runs the backup's version afterwards, even an older one; the next release check offers
+  the newer release again. The master key stays in `.env` as it is: credentials stored after a change of master key
+  need the key they were sealed with.
 
 ## 8. Windows builds
 
@@ -285,7 +330,10 @@ Docker CLI: updates (prepare, install, failed migration with rollback, refused d
 recovery after a restart) and backups (a scheduled backup once when due and its weekly test restore; waiting for
 maintenance mode, a stopped server, and an update; a failure tried again hourly; no catch-up for times before the
 schedule began; Back up now with a note, pin, unpin, and refused deletes of a pinned backup, the newest one, and a
-path; retention by days, weeks, and months; old-format backups; a damaged archive).
+path; retention by days, weeks, and months; old-format backups; a damaged archive), and restores (rolling an update
+back, with the server's copy closing the update and carrying the restore; a restore whose version fails put back;
+refused names, missing and damaged backups; a missing image downloaded). The integration test
+`internal/rmm/restore_agents_integration_test.go` covers enrollment after a restore and the fix-ups.
 
 End to end (2026-12-01, dev VM, separate Compose project `kj-selfupdate` on port 8097 with its own Postgres, a local
 registry on 127.0.0.1:5097, a release feed standing in for GitHub, releases signed with a throwaway key, and three

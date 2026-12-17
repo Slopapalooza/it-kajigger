@@ -149,6 +149,7 @@ func get(a *app.App) *module {
 func Mount(pub, priv chi.Router, a *app.App) {
 	m := get(a)
 	m.mountRoutes(priv)
+	a.OnRestore("jit_policy", restorePolicies)
 }
 
 // StartWorkers runs expiry, presence, and policy distribution in the background.

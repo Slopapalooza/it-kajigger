@@ -3,7 +3,7 @@
 // test restored every week (docs/self-update.md, section 6). Administrators only.
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-  AlertTriangle, Archive, CheckCircle2, Circle, Clock, KeyRound, Loader2, MoreHorizontal, Pin, PinOff, Play, ShieldCheck, Trash2, XCircle,
+  AlertTriangle, Archive, CheckCircle2, Circle, Clock, KeyRound, Loader2, MoreHorizontal, Pin, PinOff, Play, RotateCcw, ShieldCheck, Trash2, XCircle,
 } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Link } from "react-router";
@@ -16,12 +16,14 @@ import { copyText } from "@/lib/clipboard";
 import { fmtBytes, fmtDateTime, plural, timeAgo } from "@/lib/format";
 import { useScope } from "@/lib/scope";
 import { AdminOnly } from "../shared";
+import { AfterRestoreCard, RestoreModal } from "./restore";
+import { RunCard, type UpdateRun } from "./Updates";
 
 type TestResult = { at: string; ok: boolean; seconds: number; error?: string; tables?: number };
 export type ServerBackup = {
   name: string; path: string; created_at: string; from: string; to: string; size: number;
   kind: "update" | "scheduled" | "manual" | string; note?: string; pinned?: boolean; verified_at?: string; warnings?: number;
-  test_restore?: TestResult; image?: string;
+  test_restore?: TestResult; image?: string; run_id?: string; schema?: string;
 };
 type Job = {
   id: string; action: "backup" | "scheduled" | "pin" | "unpin" | "delete" | "test_restore" | string;
@@ -39,6 +41,8 @@ export type BackupsData = {
   } | null;
   updater: { ok: boolean; problem: string; version?: string; updated_at?: string; host_dir?: string; busy?: string; backups_free?: number };
   problem: BackupProblem | null; request_waiting: boolean; updating: boolean; next_at?: string;
+  // Restores: why one cannot start now ("" when it can), the name typed to confirm, and the restore running.
+  restore_blocked: string; confirm_name: string; current_version: string; restore_run?: UpdateRun;
 };
 
 export const BACKUP_PROBLEM_KEY = ["server-backup-problem"];
@@ -47,6 +51,7 @@ const KIND: Record<string, [string, Tone]> = {
   scheduled: ["Scheduled", "blue"],
   manual: ["By hand", "purple"],
   update: ["Before update", "gray"],
+  restore: ["Before restore", "yellow"],
 };
 
 const ACTION: Record<string, string> = {
@@ -57,6 +62,8 @@ const ACTION: Record<string, string> = {
   unpin: "Unpin",
   delete: "Delete",
 };
+
+const ENDED = new Set(["succeeded", "failed", "rolled_back", "rollback_failed", "canceled"]);
 
 const busyJob = (j?: Job) => !!j && (j.state === "running" || j.state === "waiting");
 
@@ -72,8 +79,11 @@ function ServerBackupsPage() {
     refetchInterval: (q) => {
       const d = q.state.data;
       if (!d) return false;
-      return d.request_waiting || !!d.updater.busy || busyJob(d.status?.jobs[0]) ? 2000 : 30_000;
+      return d.request_waiting || !!d.updater.busy || busyJob(d.status?.jobs[0]) || d.restore_run ? 2000 : 30_000;
     },
+    // A restore restarts the server: keep asking until it answers again.
+    retry: true,
+    retryDelay: 2000,
   });
   // The banner on every page reads the same problem; refresh it when this page sees it change.
   const qc = useQueryClient();
@@ -85,6 +95,21 @@ function ServerBackupsPage() {
   const [askNote, setAskNote] = useState(false);
   const [openJob, setOpenJob] = useState<string | null>(null);
   const [actionError, setActionError] = useState<unknown>(null);
+  const [restoring, setRestoring] = useState<string | null>(null);
+  // A restore this page started stays shown until the page is left, so its end is seen (also from the restored
+  // server, which records it).
+  const [watched, setWatched] = useState<UpdateRun | null>(null);
+  useEffect(() => {
+    if (data?.restore_run) setWatched(data.restore_run);
+  }, [data?.restore_run]);
+  const { data: watchedNow } = useQuery({
+    queryKey: ["system-update-run", watched?.id],
+    queryFn: () => api.get<UpdateRun>(`/system/update/runs/${watched!.id}`),
+    enabled: !!watched && !data?.restore_run,
+    retry: true,
+    retryDelay: 3000,
+    refetchInterval: (q) => (q.state.data && ENDED.has(q.state.data.state) ? false : 3000),
+  });
 
   if (isLoading) return <Loading />;
   if (!data) return <ErrorNote error={error} />;
@@ -129,10 +154,20 @@ function ServerBackupsPage() {
       {data.problem && <ProblemNote problem={data.problem} cannot={cannot} onBackup={() => setAskNote(true)} />}
       {!data.updater.ok && !data.problem && <UpdaterNote problem={data.updater.problem} />}
       {(current || data.request_waiting) && <JobCard job={current} waitingForPickup={data.request_waiting && !current} />}
+      {data.restore_run ? <RunCard run={data.restore_run} onChanged={() => void refetch()} />
+        : watched && <RunCard run={watchedNow ?? watched} onChanged={() => void refetch()} />}
+      {watchedNow?.state === "succeeded" && (
+        <div className="flex items-center gap-3 rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900">
+          <CheckCircle2 className="size-5 shrink-0" />
+          <span className="flex-1">The server was restored and runs {data.current_version}. Reload to use its interface.</span>
+          <Button variant="primary" onClick={() => window.location.reload()}>Reload</Button>
+        </div>
+      )}
+      <AfterRestoreCard />
 
       <div className="grid items-start gap-4 xl:grid-cols-[minmax(0,1fr)_360px]">
         <div className="min-w-0 space-y-4">
-          <BackupsCard data={data} cannot={cannot} onAsk={ask} />
+          <BackupsCard data={data} cannot={cannot} onAsk={ask} onRestore={setRestoring} />
           <JobsCard jobs={jobs} onOpen={setOpenJob} />
         </div>
         <div className="min-w-0 space-y-4">
@@ -147,6 +182,7 @@ function ServerBackupsPage() {
         setAskNote(false);
       }} />
       <JobDrawer job={jobs.find((j) => j.id === openJob) ?? null} onClose={() => setOpenJob(null)} />
+      <RestoreModal name={restoring} onClose={() => setRestoring(null)} onStarted={() => { setRestoring(null); void refetch(); }} />
     </div>
   );
 }
@@ -262,7 +298,7 @@ function useBackupActions(data: BackupsData, cannot: string, onAsk: Ask) {
   };
 }
 
-function BackupsCard({ data, cannot, onAsk }: { data: BackupsData; cannot: string; onAsk: Ask }) {
+function BackupsCard({ data, cannot, onAsk, onRestore }: { data: BackupsData; cannot: string; onAsk: Ask; onRestore: (name: string) => void }) {
   const list = data.backups;
   const total = list.reduce((n, b) => n + b.size, 0);
   const actions = useBackupActions(data, cannot, onAsk);
@@ -317,14 +353,16 @@ function BackupsCard({ data, cannot, onAsk }: { data: BackupsData; cannot: strin
           </tbody>
         </table></div>
       )}
-      <BackupDrawer backup={list.find((b) => b.name === opened) ?? null} actions={actions} onClose={() => setOpened(null)} />
+      <BackupDrawer backup={list.find((b) => b.name === opened) ?? null} actions={actions} onClose={() => setOpened(null)}
+        restoreBlocked={data.restore_blocked} onRestore={(name) => { setOpened(null); onRestore(name); }} />
     </Card>
   );
 }
 
 /** One backup: where it is, what it holds, and its checks. */
-function BackupDrawer({ backup: b, actions, onClose }: {
+function BackupDrawer({ backup: b, actions, onClose, restoreBlocked, onRestore }: {
   backup: ServerBackup | null; actions: ReturnType<typeof useBackupActions>; onClose: () => void;
+  restoreBlocked: string; onRestore: (name: string) => void;
 }) {
   const { toast } = useFeedback();
   const a = b ? actions(b) : null;
@@ -332,7 +370,10 @@ function BackupDrawer({ backup: b, actions, onClose }: {
   return (
     <Drawer open={!!b} onClose={onClose} title={b ? `Backup from ${fmtDateTime(b.created_at)}` : "Backup"}
       subtitle={b && <span className="flex items-center gap-2">{kindLabel(b)}{b.pinned && <Badge tone="brand"><Pin className="mr-1 inline size-3" />Pinned</Badge>}</span>}
-      footer={a && <div className="flex flex-wrap justify-end gap-2">
+      footer={a && b && <div className="flex flex-wrap justify-end gap-2">
+        <Tooltip content={restoreBlocked || (!b.image ? "This backup does not record its server image; restore it by hand" : "Puts this backup back: the database, the files, and its version")}>
+          <span className="mr-auto"><Button variant="danger" icon={RotateCcw} disabled={!!restoreBlocked || !b.image} onClick={() => onRestore(b.name)}>Restore…</Button></span>
+        </Tooltip>
         <Button variant="ghost" icon={a.del.icon} disabled={a.del.disabled} onClick={a.del.run}>{a.del.label}</Button>
         <Button icon={a.test.icon} disabled={a.test.disabled} onClick={a.test.run}>{a.test.label}</Button>
         <Button icon={a.pin.icon} disabled={a.pin.disabled} onClick={a.pin.run}>{a.pin.label}</Button>

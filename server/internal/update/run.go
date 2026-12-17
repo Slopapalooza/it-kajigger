@@ -46,16 +46,18 @@ type run struct {
 	StartedAt       time.Time
 	InstallAt       *time.Time
 	BackupDir       string
+	Kind            string // release.RunUpdate, RunRestore, or RunRollback
+	BackupName      string // the backup a restore restores
 }
 
 const runColumns = `id::text, from_version, to_version, state, manifest, signature, assets, coalesce(requested_by, 0),
-	requested_by_name, started_at, install_at, backup_dir`
+	requested_by_name, started_at, install_at, backup_dir, kind, backup_name`
 
 func scanRun(row pgx.Row) (*run, error) {
 	var r run
 	var assets []byte
 	err := row.Scan(&r.ID, &r.From, &r.To, &r.State, &r.Manifest, &r.Signature, &assets, &r.RequestedBy,
-		&r.RequestedByName, &r.StartedAt, &r.InstallAt, &r.BackupDir)
+		&r.RequestedByName, &r.StartedAt, &r.InstallAt, &r.BackupDir, &r.Kind, &r.BackupName)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, errNoRun
 	}
@@ -79,8 +81,8 @@ func (m *module) activeRun(ctx context.Context) (*run, error) {
 	return r, err
 }
 
-const runSummaryColumns = `id::text as id, from_version, to_version, state, notes_url, requested_by_name, started_at,
-	install_at, finished_at, error, backup_dir`
+const runSummaryColumns = `id::text as id, kind, backup_name, from_version, to_version, state, notes_url, requested_by_name,
+	started_at, install_at, finished_at, error, backup_dir`
 
 // latestRun is the run in progress, or else the most recent one (for the Updates page), or nil.
 func (m *module) latestRun(ctx context.Context) (map[string]any, error) {
@@ -233,7 +235,11 @@ func (m *module) cancel(w http.ResponseWriter, r *http.Request) error {
 			return err
 		}
 	}
-	m.a.Audit(r, "cancel", "server_update", rn.ID, 0, "Canceled the update to "+rn.To)
+	if rn.Kind == release.RunUpdate {
+		m.a.Audit(r, "cancel", "server_update", rn.ID, 0, "Canceled the update to "+rn.To)
+	} else {
+		m.a.Audit(r, "cancel", "server_backup", rn.BackupName, 0, "Canceled the restore of the server backup "+rn.BackupName)
+	}
 	httpx.OK(w, map[string]any{"canceled": true})
 	return nil
 }
@@ -261,11 +267,17 @@ func (m *module) watchLoop(ctx context.Context) {
 
 // tick copies the updater's status into the run, moves the run from prepare to install, and finishes it.
 func (m *module) tick(ctx context.Context) {
+	dir := m.a.Cfg.UpdateDir
+	if dir != "" {
+		var st release.Status
+		if found, err := release.ReadJSON(dir, release.StatusFile, &st); err == nil && found {
+			m.recordRestore(ctx, &st) // a restore that replaced this database (restore.go)
+		}
+	}
 	rn, err := m.activeRun(ctx)
 	if err != nil || rn == nil {
 		return
 	}
-	dir := m.a.Cfg.UpdateDir
 	if dir == "" {
 		m.finish(ctx, rn, release.StateFailed, "This server has no updater folder (KAJIGGER_UPDATE_DIR).", nil)
 		return
@@ -315,10 +327,17 @@ func touchedSystem(st *release.Status) bool {
 	return false
 }
 
-// beginInstall turns maintenance mode on and tells the updater to install.
+// beginInstall turns maintenance mode on and tells the updater to install (an update) or restore (a restore).
 func (m *module) beginInstall(ctx context.Context, rn *run) {
 	now := time.Now()
-	info := app.MaintenanceInfo{Reason: "Updating IT-Kajigger from " + rn.From + " to " + rn.To, StartedAt: now,
+	reason := "Updating IT-Kajigger from " + rn.From + " to " + rn.To
+	switch rn.Kind {
+	case release.RunRestore:
+		reason = "Restoring the server backup " + rn.BackupName
+	case release.RunRollback:
+		reason = "Rolling IT-Kajigger back from " + rn.From + " to " + rn.To
+	}
+	info := app.MaintenanceInfo{Reason: reason, StartedAt: now,
 		StartedBy: rn.RequestedByName, StartedByID: rn.RequestedBy, EndsAt: now.Add(updateMaintenance), RunID: rn.ID}
 	if err := m.a.Maint.Start(ctx, info); err != nil {
 		slog.Error("start maintenance for update", "err", err)
@@ -326,17 +345,24 @@ func (m *module) beginInstall(ctx context.Context, rn *run) {
 	}
 	// Give requests in flight and agent sessions a moment to finish before the backup starts.
 	time.Sleep(3 * time.Second)
-	mf, err := release.Verify([]byte(rn.Manifest), rn.Signature, version.PublicKey())
-	if err != nil {
-		_, _ = m.a.Maint.End(ctx, rn.ID)
-		m.finish(ctx, rn, release.StateFailed, err.Error(), nil)
-		return
-	}
 	req := release.Request{RunID: rn.ID, Phase: release.PhaseInstall, Manifest: rn.Manifest, Signature: rn.Signature,
 		RequestedBy: rn.RequestedByName, RequestedAt: time.Now()}
+	var err error
+	if rn.Kind == release.RunUpdate {
+		var mf *release.Manifest
+		mf, err = release.Verify([]byte(rn.Manifest), rn.Signature, version.PublicKey())
+		if err != nil {
+			_, _ = m.a.Maint.End(ctx, rn.ID)
+			m.finish(ctx, rn, release.StateFailed, err.Error(), nil)
+			return
+		}
+		err = m.fillRequest(ctx, &req, mf)
+	} else {
+		err = m.fillRestoreRequest(ctx, &req, "")
+	}
 	// A failure here ends the run and maintenance mode: returning with maintenance on would have the next tick
 	// start it again (pushing its end time out each time) for as long as the failure lasts.
-	if err := m.fillRequest(ctx, &req, mf); err != nil {
+	if err != nil {
 		slog.Error("update install request", "err", err)
 		_, _ = m.a.Maint.End(ctx, rn.ID)
 		m.finish(ctx, rn, release.StateFailed, "The install request could not be prepared: "+err.Error(), nil)
@@ -354,7 +380,7 @@ func (m *module) beginInstall(ctx context.Context, rn *run) {
 		m.finish(ctx, rn, release.StateFailed, "The install request could not be handed to the updater: "+err.Error(), nil)
 		return
 	}
-	m.a.AuditAs(ctx, rn.RequestedBy, rn.RequestedByName, "start", "maintenance", rn.ID, "Maintenance mode on while IT-Kajigger is updated to "+rn.To)
+	m.a.AuditAs(ctx, rn.RequestedBy, rn.RequestedByName, "start", "maintenance", rn.ID, "Maintenance mode on: "+reason)
 }
 
 // finish records the outcome, ends maintenance mode (except after a failed rollback, where an administrator has
@@ -385,8 +411,17 @@ func (m *module) finish(ctx context.Context, rn *run, state, reason string, st *
 		if ended, err := m.a.Maint.End(ctx, rn.ID); err != nil {
 			slog.Error("end maintenance after update", "err", err)
 		} else if ended {
-			m.a.AuditAs(ctx, 0, "", "end", "maintenance", rn.ID, "Maintenance mode off: the update to "+rn.To+" "+outcome(state))
+			what := "the update to " + rn.To
+			if rn.Kind != release.RunUpdate {
+				what = "the " + runNoun(rn.Kind) + " of the server backup " + rn.BackupName
+			}
+			m.a.AuditAs(ctx, 0, "", "end", "maintenance", rn.ID, "Maintenance mode off: "+what+" "+outcome(state))
 		}
+	}
+	if rn.Kind != release.RunUpdate {
+		m.a.AuditAs(ctx, 0, "", state, "server_backup", rn.BackupName, restoreSummary(rn.Kind, state, rn.BackupName, rn.From, rn.To, reason, backup))
+		slog.Info("server restore finished", "run", rn.ID, "state", state, "reason", reason)
+		return
 	}
 	var summary string
 	switch state {

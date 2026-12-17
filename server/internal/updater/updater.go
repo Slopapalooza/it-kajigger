@@ -241,7 +241,7 @@ func (u *Updater) heartbeat(ctx context.Context) {
 	busy := u.busy
 	u.mu.Unlock()
 	hb := release.Updater{Version: version.Version, StartedAt: u.started, UpdatedAt: now, Now: now, HostDir: u.hostDir,
-		Image: img, Problem: p, Backups: u.listBackups(), Busy: busy}
+		Image: img, Problem: p, Backups: u.listBackups(), Busy: busy, Restores: true}
 	if free, err := u.free(u.backupRoot()); err == nil {
 		hb.BackupsFree = free
 	} else if free, err := u.free(u.deployDir); err == nil {
@@ -289,13 +289,26 @@ func (u *Updater) poll(ctx context.Context) {
 			return
 		}
 		u.prepare(ctx, req)
+	case release.PhaseRestore:
+		if st.RunID == req.RunID {
+			return // already seen
+		}
+		if st.RunID != "" && !release.Terminal(st.State) {
+			slog.Warn("refusing a restore while another run is unfinished", "run", req.RunID, "busy_with", st.RunID)
+			return
+		}
+		u.prepareRestore(ctx, req)
 	case release.PhaseInstall:
 		if st.RunID != req.RunID || st.State != release.StatePrepared {
 			slog.Warn("ignoring install request", "run", req.RunID, "status_run", st.RunID, "state", st.State)
 			return
 		}
 		u.adopt(&st)
-		u.install(ctx, req, &st)
+		if st.Kind != "" {
+			u.installRestore(ctx, req, &st)
+		} else {
+			u.install(ctx, req, &st)
+		}
 	case release.PhaseCancel:
 		if st.RunID == req.RunID && (st.State == release.StateReceived || st.State == release.StatePreparing || st.State == release.StatePrepared) {
 			u.adopt(&st)
@@ -336,7 +349,7 @@ func (u *Updater) save() {
 	if err := release.WriteJSON(u.deployDir, runFile, u.cur, 0o600); err != nil {
 		slog.Error("write run record", "err", err)
 	}
-	if err := release.WriteJSON(u.updateDir, release.StatusFile, u.cur, 0o644); err != nil {
+	if err := release.WriteJSON(u.updateDir, release.StatusFile, serverCopy(u.cur), 0o644); err != nil {
 		slog.Error("write status", "err", err)
 	}
 }
@@ -763,6 +776,7 @@ func (u *Updater) rollback(ctx context.Context, st *release.Status, reason, back
 		if err := u.restore(rctx, st, backupName); err != nil {
 			return err
 		}
+		u.clearRestored()
 		since := time.Now()
 		if err := u.switchTo(ctx, st, st.FromImage); err != nil {
 			return err

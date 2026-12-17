@@ -265,7 +265,8 @@ NetBox (as devices or virtual machines) and kept up to date. NetBox is never mod
 - Data retention settings, and one-click server updates with maintenance mode, a database backup, health checks,
   and automatic rollback ([docs/self-update.md](docs/self-update.md)).
 - Nightly server backups of the database and files, kept by days, weeks, and months, checked when taken and test
-  restored every week, with an alert when one fails or does not run.
+  restored every week, with an alert when one fails or does not run. Restore one, or roll an update back, from the
+  interface; agents come back by themselves.
 
 ## Architecture
 

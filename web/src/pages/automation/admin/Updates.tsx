@@ -2,7 +2,7 @@
 // maintenance mode, the updater and its backups, and the update history, where each update opens with its steps and
 // log (docs/self-update.md). Administrators only.
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
-import { CheckCircle2, Circle, CloudDownload, ExternalLink, History, Loader2, RefreshCw, Wrench, XCircle } from "lucide-react";
+import { CheckCircle2, Circle, CloudDownload, ExternalLink, History, Loader2, RefreshCw, Undo2, Wrench, XCircle } from "lucide-react";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Markdown } from "@/components/markdown";
 import { Pager } from "@/components/table";
@@ -12,15 +12,17 @@ import { fmtBytes, fmtDateTime, httpUrl, timeAgo } from "@/lib/format";
 import { useInvalidate, useScope } from "@/lib/scope";
 import { Link } from "react-router";
 import { AdminOnly } from "../shared";
+import { RestoreModal } from "./restore";
 
 type Step = { step: string; state: "running" | "done" | "failed" | "skipped"; started_at: string; finished_at?: string; message?: string };
 type RunStatus = { state: string; error?: string; steps: Step[]; log: { at: string; text: string }[]; backup_dir?: string; backup_size?: number };
 export type UpdateRun = {
-  id: string; from_version: string; to_version: string; state: string; notes_url: string; requested_by_name: string;
+  id: string; kind?: "update" | "restore" | "rollback"; backup_name?: string;
+  from_version: string; to_version: string; state: string; notes_url: string; requested_by_name: string;
   started_at: string; install_at: string | null; finished_at: string | null; error: string; backup_dir: string;
   status?: RunStatus | null; agent_import?: { component: string; version: string; error?: string; skipped?: string; release_id?: number }[] | null;
 };
-type Backup = { name: string; path: string; created_at: string; from: string; to: string; size: number; kind?: string };
+type Backup = { name: string; path: string; created_at: string; from: string; to: string; size: number; kind?: string; run_id?: string };
 export type Maintenance = { reason: string; started_at: string; started_by: string; ends_at: string; run_id?: string };
 export type UpdateStatus = {
   version: string; commit: string; release_build: boolean; key_configured: boolean;
@@ -59,6 +61,42 @@ const STEPS: [string, string][] = [
   ["rollback", "Roll back"],
   ["cleanup", "Clean up"],
 ];
+
+// A restore (or a roll back, which restores an update's backup) runs the same steps for other ends.
+const RESTORE_STEPS: [string, string][] = [
+  ["verify", "Check the backup"],
+  ["space", "Check free space"],
+  ["download", "Get the server image"],
+  ["backup", "Back up the server as it is"],
+  ["install", "Restore"],
+  ["health", "Check the restored server"],
+  ["rollback", "Put the server back"],
+  ["cleanup", "Clean up"],
+];
+
+const RESTORE_STATE: Record<string, [string, Tone]> = {
+  prepared: ["Ready to restore", "blue"],
+  installing: ["Restoring", "yellow"],
+  verifying: ["Checking the restored server", "yellow"],
+  rolling_back: ["Putting the server back", "red"],
+  succeeded: ["Restored", "green"],
+  rolled_back: ["Failed, put back", "red"],
+  rollback_failed: ["Putting back failed", "red"],
+};
+
+const isRestore = (run: UpdateRun) => !!run.kind && run.kind !== "update";
+
+/** A run's state as a label and tone. */
+function runState(run: UpdateRun): [string, Tone] {
+  return (isRestore(run) && RESTORE_STATE[run.state]) || STATE[run.state] || [run.state, "gray"];
+}
+
+/** What a run did, in a few words: "Update 0.1.18 → 0.1.19", "Roll back 0.1.19 → 0.1.18", "Restore of …". */
+export function runTitle(run: UpdateRun): string {
+  if (run.kind === "rollback") return `Roll back ${run.from_version} → ${run.to_version}`;
+  if (run.kind === "restore") return `Restore of the backup ${run.backup_name ?? ""}`.trim();
+  return `Update ${run.from_version} → ${run.to_version}`;
+}
 
 export function useUpdateStatus(poll: boolean) {
   return useQuery({
@@ -229,17 +267,18 @@ function stepIcon(s?: Step) {
   return <CheckCircle2 className="size-4 text-emerald-600" />;
 }
 
-function RunCard({ run, onChanged }: { run: UpdateRun; onChanged: () => void }) {
+export function RunCard({ run, onChanged }: { run: UpdateRun; onChanged: () => void }) {
   const { confirm, toast } = useFeedback();
   const [canceling, setCanceling] = useState(false);
   const active = !TERMINAL.has(run.state);
-  const [label, tone] = STATE[run.state] ?? [run.state, "gray"];
+  const [label, tone] = runState(run);
+  const noun = run.kind === "rollback" ? "roll back" : isRestore(run) ? "restore" : "update";
   const cancel = async () => {
-    if (!(await confirm({ title: "Cancel this update?", message: "Nothing has been changed yet.", confirmLabel: "Cancel update", danger: true }))) return;
+    if (!(await confirm({ title: `Cancel this ${noun}?`, message: "Nothing has been changed yet.", confirmLabel: `Cancel ${noun}`, danger: true }))) return;
     setCanceling(true);
     try {
       await api.post(`/system/update/runs/${run.id}/cancel`);
-      toast("Update canceled");
+      toast(isRestore(run) ? "Canceled" : "Update canceled");
       onChanged();
     } catch (e) {
       toast(errorMessage(e), "error");
@@ -249,7 +288,7 @@ function RunCard({ run, onChanged }: { run: UpdateRun; onChanged: () => void }) 
   };
   return (
     <Card
-      title={<span className="flex items-center gap-2">Update {run.from_version} → {run.to_version} <Badge tone={tone} dot>{label}</Badge></span>}
+      title={<span className="flex items-center gap-2">{runTitle(run)} <Badge tone={tone} dot>{label}</Badge></span>}
       actions={active && !run.install_at ? <Button size="sm" loading={canceling} onClick={() => void cancel()}>Cancel</Button> : undefined}
     >
       <RunDetails run={run} />
@@ -261,7 +300,7 @@ function RunCard({ run, onChanged }: { run: UpdateRun; onChanged: () => void }) 
 function RunDetails({ run, stacked = false }: { run: UpdateRun; stacked?: boolean }) {
   const st = run.status;
   const byStep = new Map((st?.steps ?? []).map((s) => [s.step, s]));
-  const shown = STEPS.filter(([k]) => (k === "rollback" ? byStep.has(k) : true));
+  const shown = (isRestore(run) ? RESTORE_STEPS : STEPS).filter(([k]) => (k === "rollback" ? byStep.has(k) : true));
   const logRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     logRef.current?.scrollTo({ top: logRef.current.scrollHeight });
@@ -288,7 +327,10 @@ function RunDetails({ run, stacked = false }: { run: UpdateRun; stacked?: boolea
           <p className="rounded-md bg-amber-50 px-3 py-2 text-[13px] text-amber-900">Maintenance mode is on. The server restarts during this step; this page keeps checking and catches up when it is back.</p>
         )}
         {run.error && <p className={cx("rounded-md px-3 py-2 text-[13px]", run.state === "canceled" ? "bg-ink-50 text-ink-700" : "bg-red-50 text-red-800")}>{run.error}</p>}
-        {run.backup_dir && <p className="text-[13px] text-ink-600">Backup on the Docker host: <code className="rounded bg-ink-100 px-1">{run.backup_dir}</code>{st?.backup_size ? ` (${fmtBytes(st.backup_size)})` : ""}</p>}
+        {isRestore(run) && run.state === "succeeded" && (
+          <p className="text-[13px] text-ink-600">The server now runs the backup {run.backup_name} (version {run.to_version}). The backup taken first, below, undoes it.</p>
+        )}
+        {run.backup_dir && <p className="text-[13px] text-ink-600">{isRestore(run) ? "Backup of the server as it was" : "Backup"} on the Docker host: <code className="rounded bg-ink-100 px-1">{run.backup_dir}</code>{st?.backup_size ? ` (${fmtBytes(st.backup_size)})` : ""}</p>}
         {run.agent_import && run.agent_import.length > 0 && (
           <p className="text-[13px] text-ink-600">Agent builds: {run.agent_import.map((a) => `${a.component} ${a.version} ${a.error ? `failed (${a.error})` : a.skipped ? "already here" : "imported, not rolled out"}`).join("; ")}</p>
         )}
@@ -311,16 +353,30 @@ function RunDrawer({ id, onClose }: { id: string | null; onClose: () => void }) 
     enabled: !!id,
     refetchInterval: (q) => (q.state.data && !TERMINAL.has(q.state.data.state) ? 2000 : false),
   });
-  const [label, tone] = run ? STATE[run.state] ?? [run.state, "gray"] : ["", "gray" as Tone];
+  const { data: status, refetch } = useUpdateStatus(false);
+  const invalidate = useInvalidate();
+  const [rolling, setRolling] = useState(false);
+  const [label, tone] = run ? runState(run) : ["", "gray" as Tone];
+  // An update that succeeded can be rolled back while the server still runs its version and its backup is kept.
+  const backup = run && run.state === "succeeded" && !isRestore(run) && status?.version === run.to_version
+    ? status.updater.backups?.find((b) => b.run_id === run.id) : undefined;
+  const busy = !!status?.run && !TERMINAL.has(status.run.state);
   return (
     <Drawer
       open={!!id}
       onClose={onClose}
       width="max-w-3xl"
-      title={run ? `Update ${run.from_version} → ${run.to_version}` : "Update"}
+      title={run ? runTitle(run) : "Update"}
       subtitle={run && <span className="flex items-center gap-2"><Badge tone={tone} dot>{label}</Badge>{fmtDateTime(run.started_at)}</span>}
+      footer={backup && run ? (
+        <Button variant="danger" icon={Undo2} disabled={busy} onClick={() => setRolling(true)}>Roll back to {run.from_version}…</Button>
+      ) : undefined}
     >
       {isLoading ? <Loading /> : run ? <RunDetails run={run} stacked /> : <ErrorNote error={error} />}
+      {backup && run && (
+        <RestoreModal name={rolling ? backup.name : null} rollbackOf={run.id} onClose={() => setRolling(false)}
+          onStarted={() => { setRolling(false); onClose(); void refetch(); invalidate("system-update-runs"); invalidate("auth-status"); }} />
+      )}
     </Drawer>
   );
 }
@@ -493,22 +549,22 @@ function HistoryCard() {
   const [opened, setOpened] = useState<string | null>(null);
   return (
     <Card title={<span className="flex items-center gap-2"><History className="size-4 text-ink-500" />History</span>} pad={items.length === 0}>
-      {items.length === 0 ? <EmptyState title="No updates yet" /> : (
+      {items.length === 0 ? <EmptyState title="No updates or restores yet" /> : (
         <div className="overflow-x-auto"><table className="w-full text-sm">
           <thead>
             <tr className="border-b border-ink-100 bg-ink-50/60 text-left text-[11px] font-semibold tracking-wider whitespace-nowrap text-ink-500 uppercase">
-              <th className="px-4 py-2">Started</th><th className="px-2 py-2">Update</th><th className="px-2 py-2">Result</th><th className="px-4 py-2 max-sm:hidden">By</th>
+              <th className="px-4 py-2">Started</th><th className="px-2 py-2">What</th><th className="px-2 py-2">Result</th><th className="px-4 py-2 max-sm:hidden">By</th>
             </tr>
           </thead>
           <tbody>
             {items.map((r) => {
-              const [label, tone] = STATE[r.state] ?? [r.state, "gray"];
+              const [label, tone] = runState(r);
               return (
                 <tr key={r.id} onClick={() => setOpened(r.id)} className="cursor-pointer border-b border-ink-50 align-top last:border-0 hover:bg-ink-50">
                   <td className="px-4 py-2 whitespace-nowrap text-ink-700">{fmtDateTime(r.started_at)}</td>
                   <td className="px-2 py-2 whitespace-nowrap">
                     <button type="button" className="font-medium text-brand-700 hover:underline" onClick={(e) => { e.stopPropagation(); setOpened(r.id); }}>
-                      {r.from_version} → {r.to_version}
+                      {r.kind === "restore" ? `Restore ${r.from_version} → ${r.to_version}` : r.kind === "rollback" ? `Roll back ${r.from_version} → ${r.to_version}` : `${r.from_version} → ${r.to_version}`}
                     </button>
                   </td>
                   <td className="px-2 py-2"><Badge tone={tone}>{label}</Badge>{r.error && <span className="mt-0.5 block text-[12px] text-ink-500">{r.error}</span>}</td>

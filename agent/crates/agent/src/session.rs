@@ -160,6 +160,29 @@ fn adopt_deploy_id(core: &Core, sent: Option<&str>) {
     }
 }
 
+/// After a server is restored from a backup, it may not know the deployment ID of a client created after the
+/// backup (protocol section 1). An agent enrolling again on its own keeps its deployment ID through that refusal
+/// and tries again every 6 hours for 30 days (an administrator can give the lost ID to the client meanwhile)
+/// before it gives the ID up.
+const REENROLL_RETRY: Duration = Duration::from_secs(6 * 3600);
+const REENROLL_GIVE_UP_SECS: u64 = 30 * 24 * 3600;
+
+/// Whether a refused enrollment keeps its deployment ID and is tried again (see `REENROLL_RETRY`). `since` is when
+/// the first such refusal came (Unix seconds), `now` the time now.
+fn keep_trying(code: &str, with: &Enrollment, reenroll: bool, since: Option<u64>, now: u64) -> bool {
+    reenroll
+        && matches!(with, Enrollment::Deploy(_))
+        && code == "invalid_deploy_id"
+        && since.is_none_or(|s| now.saturating_sub(s) < REENROLL_GIVE_UP_SECS)
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 /// Waits, but returns early (true) when the agent is stopping.
 async fn pause(core: &Core, duration: Duration) -> bool {
     tokio::select! {
@@ -202,20 +225,41 @@ pub async fn run(core: Arc<Core>) {
         }
         let config = core.config();
         let Some(key) = config.device_key.clone() else {
+            let reenroll = config.device_id.is_some();
             match config.enrollment() {
-                Some(with) => match try_enroll(&core, &with, config.device_id.is_some()).await {
+                Some(with) => match try_enroll(&core, &with, reenroll).await {
                     Ok(()) => {
                         backoff.reset();
+                        if core.with_state(|s| s.reenroll_refused_since.is_some()) {
+                            core.with_state(|s| s.reenroll_refused_since = None);
+                        }
                         continue;
                     }
                     Err(EnrollError::Rejected { code, message }) => {
-                        log::error!(target: "enroll", "enrollment was refused ({code}): {message}");
                         core.update_runtime_status(|s| s.last_error = Some(format!("enrollment refused ({code})")));
+                        let now = unix_now();
+                        let since = core.with_state(|s| s.reenroll_refused_since);
+                        if keep_trying(&code, &with, reenroll, since, now) {
+                            if since.is_none() {
+                                core.with_state(|s| s.reenroll_refused_since = Some(now));
+                            }
+                            log::warn!(
+                                target: "enroll",
+                                "enrollment was refused ({code}): {message}; the server may have been restored from a backup, \
+                                 so the agent keeps its deployment ID and tries again in 6 hours"
+                            );
+                            if pause(&core, REENROLL_RETRY).await {
+                                return;
+                            }
+                            continue;
+                        }
+                        log::error!(target: "enroll", "enrollment was refused ({code}): {message}");
                         // What was refused is dead; stop using it.
                         core.update_config(|c| match with {
                             Enrollment::Deploy(_) => c.deploy_id = None,
                             Enrollment::Token(_) => c.enrollment_token = None,
                         });
+                        core.with_state(|s| s.reenroll_refused_since = None);
                     }
                     Err(EnrollError::Transient(message)) => {
                         let delay = backoff.next_delay();
@@ -680,6 +724,21 @@ mod tests {
     use kajigger_common::protocol::{Event, EventKind, Severity};
     use serde_json::{json, Value};
     use tokio::net::TcpListener;
+
+    #[test]
+    fn a_restored_server_gets_thirty_days_to_know_the_deployment_id_again() {
+        let deploy = Enrollment::Deploy("0b6f2c1e-8d1a-4f43-9d0e-2a7c5b9e4f10".to_string());
+        let token = Enrollment::Token(Secret::new("kje_x".to_string()));
+        let day = 24 * 3600;
+        // The agent's own re-enrollment keeps its deployment ID through an unknown-ID refusal, for 30 days.
+        assert!(keep_trying("invalid_deploy_id", &deploy, true, None, 1_000 * day));
+        assert!(keep_trying("invalid_deploy_id", &deploy, true, Some(1_000 * day), 1_029 * day));
+        assert!(!keep_trying("invalid_deploy_id", &deploy, true, Some(1_000 * day), 1_030 * day));
+        // An installation, a token, and a removal give up at once, as before.
+        assert!(!keep_trying("invalid_deploy_id", &deploy, false, None, 0));
+        assert!(!keep_trying("invalid_token", &token, true, None, 0));
+        assert!(!keep_trying("device_removed", &deploy, true, None, 0));
+    }
 
     #[test]
     fn handshake_failures() {

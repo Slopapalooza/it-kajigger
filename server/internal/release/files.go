@@ -17,13 +17,36 @@ const (
 	StatusFile  = "status.json"
 	UpdaterFile = "updater.json"
 	ServerFile  = "server.json"
+	// RestoredFile is written by the updater while a restore starts the restored server, which reads it at startup
+	// (before it serves agents) and moves past what agents may have seen after the backup (docs/self-update.md).
+	RestoredFile = "restored.json"
 )
+
+// Restored says the database was just restored from a backup.
+type Restored struct {
+	RunID         string    `json:"run_id"`
+	Backup        string    `json:"backup"`
+	BackupTakenAt time.Time `json:"backup_taken_at"`
+	RestoredAt    time.Time `json:"restored_at"`
+	From          string    `json:"from"` // the version that ran before the restore
+	To            string    `json:"to"`   // the version the backup was taken with
+}
 
 // Request phases.
 const (
 	PhasePrepare = "prepare" // verify, check space, download; the site stays up
 	PhaseInstall = "install" // maintenance is on: back up, replace, check, roll back on failure
 	PhaseCancel  = "cancel"  // stop a run that has not started installing
+	// PhaseRestore prepares a restore of one of the updater's backups: check the backup and get its server image; the
+	// site stays up. The go-ahead is a PhaseInstall request for the same run, as for an update.
+	PhaseRestore = "restore"
+)
+
+// Run kinds (Status.Kind, and the kind column of update_runs). An update's status has no kind.
+const (
+	RunUpdate   = "update"
+	RunRestore  = "restore"  // a backup restored from Server backups
+	RunRollback = "rollback" // the backup of an update restored from that update in History
 )
 
 // Request is what the server asks the updater to do. Apart from the run id and phase, the updater trusts only the
@@ -41,6 +64,17 @@ type Request struct {
 	RegistryToken string `json:"registry_token,omitempty"`
 	// KeepBackups is how many update backups to keep.
 	KeepBackups int `json:"keep_backups,omitempty"`
+
+	// A restore (PhaseRestore): what kind of run it is and the backup to restore, by name. The updater restores only
+	// backups in its own folder and starts only the server image recorded in that backup.
+	Kind   string `json:"kind,omitempty"`
+	Backup string `json:"backup,omitempty"`
+	// RequestedByID is the administrator's user id, so the restored server can name them in its history.
+	RequestedByID int64 `json:"requested_by_id,omitempty"`
+	// Closes is how the server recorded the end of the run the backup was taken during (update and restore backups
+	// are taken while a run is installing). The restored database still shows that run in progress; the updater
+	// reports this outcome for it when the restore succeeds, so the restored server closes it.
+	Closes *Status `json:"closes,omitempty"`
 }
 
 // Run states written by the updater.
@@ -96,7 +130,9 @@ type LogLine struct {
 
 // Status is the updater's report on the current (or last) run.
 type Status struct {
-	RunID     string `json:"run_id"`
+	RunID string `json:"run_id"`
+	// Kind is RunRestore or RunRollback for a restore; "" for an update.
+	Kind      string `json:"kind,omitempty"`
 	State     string `json:"state"`
 	Error     string `json:"error,omitempty"`
 	From      string `json:"from"`
@@ -109,6 +145,19 @@ type Status struct {
 	Steps      []StepLog `json:"steps"`
 	Log        []LogLine `json:"log"`
 	UpdatedAt  time.Time `json:"updated_at"`
+
+	// A restore: the backup restored and when it was taken, who asked, and when.
+	Backup        string     `json:"backup,omitempty"`
+	BackupTakenAt *time.Time `json:"backup_taken_at,omitempty"`
+	RequestedBy   string     `json:"requested_by,omitempty"`
+	RequestedByID int64      `json:"requested_by_id,omitempty"`
+	StartedAt     *time.Time `json:"started_at,omitempty"`
+	// Closes is the run the backup was taken during, as the request gave it (kept in the updater's own record).
+	Closes *Status `json:"closes,omitempty"`
+	// Restore is set only in the server's copy (status.json) after a restore whose backup was taken during a run:
+	// the copy then reports that run, ended as Closes says, so the restored server closes it even if its version is
+	// older than restores; Restore carries the restore run itself, for servers that record it.
+	Restore *Status `json:"restore,omitempty"`
 }
 
 // Updater is the updater's heartbeat.
@@ -128,6 +177,8 @@ type Updater struct {
 	Busy string `json:"busy,omitempty"`
 	// BackupsFree is the free space where backups are kept, in bytes (0 when unknown).
 	BackupsFree int64 `json:"backups_free,omitempty"`
+	// Restores says the updater can restore backups (PhaseRestore); older updaters ignore the request.
+	Restores bool `json:"restores,omitempty"`
 }
 
 // Backup is one backup folder kept by the updater.
@@ -147,6 +198,10 @@ type Backup struct {
 	Test       *TestResult `json:"test_restore,omitempty"`
 	// Image is the server image that ran when it was taken: what a restore goes back to.
 	Image string `json:"image,omitempty"`
+	// RunID is the run the backup was taken during (update and restore backups).
+	RunID string `json:"run_id,omitempty"`
+	// Schema is the newest database migration in the backup.
+	Schema string `json:"schema,omitempty"`
 }
 
 // Backup kinds.
@@ -154,6 +209,7 @@ const (
 	BackupUpdate    = "update"    // taken by an update before it changes anything
 	BackupScheduled = "scheduled" // taken on the schedule
 	BackupManual    = "manual"    // Back up now
+	BackupRestore   = "restore"   // taken by a restore before it replaces anything
 )
 
 // The backup files in the update folder (docs/self-update.md, section 6).

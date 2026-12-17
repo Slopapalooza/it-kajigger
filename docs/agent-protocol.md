@@ -47,7 +47,20 @@ Response `200`:
   not come back by itself; an installation enrolls it again and clears the removal.
 
 - Errors use `{ "error": "...", "code": "..." }` with status 401/403: `invalid_deploy_id`, `device_removed`,
-  `invalid_token`, `token_expired`, `token_exhausted`. The agent does not retry any of them with the same value.
+  `invalid_token`, `token_expired`, `token_exhausted`. The agent does not retry any of them with the same value, with
+  one exception: `invalid_deploy_id` in answer to its own re-enrollment (`reenroll: true`, with a deployment ID). The
+  server may have been restored from a backup taken before the client was created (below), so the agent keeps the ID
+  and tries again every 6 hours for 30 days from the first such refusal (`reenroll_refused_since` in `state.json`),
+  then gives the ID up.
+- **After a server restore** (docs/self-update.md, section 7) the database is back at the backup's time. Agents enrolled
+  or given a new key after it get `unknown_device` and enroll again by themselves. For the two cases that would refuse
+  them, the server relaxes its rules for a while after the restore (`settings` key `restore.last`) and lists the
+  agents on Administration > Server backups:
+  - A device removed before the backup (possibly installed again since): for 14 days its own re-enrollment is accepted
+    despite the removal, if the removal is older than the backup. A removal made after the restore holds.
+  - A deployment ID the server does not know (a client created after the backup): for 30 days the server lists the
+    agents' re-enrollments with it. An administrator can give the ID to a client (`deploy_id_aliases`); its agents
+    then enroll into that client's root on their next try and take the client's own ID from the `welcome`.
 - Enrolling a `machine_id` that already exists under the same client keeps the same `device_id` and rotates the key,
   unless the request evidently comes from another computer: both have serial numbers and they differ, or that device's
   agent is connected (or was in the last two minutes) under another host name. Computers installed from one disk image

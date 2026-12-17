@@ -25,6 +25,7 @@ import (
 	"kajigger/internal/httpx"
 	"kajigger/internal/release"
 	"kajigger/internal/rmm"
+	"kajigger/internal/version"
 )
 
 const (
@@ -282,6 +283,17 @@ func (m *module) getBackups(w http.ResponseWriter, r *http.Request) error {
 		"problem":         problemFor(cfg, st, ok, problem, time.Now()),
 		"request_waiting": m.requestWaiting(),
 		"updating":        run != nil && !release.Terminal(run["state"].(string)),
+		"confirm_name":    m.confirmName(),
+		"current_version": version.Version,
+	}
+	// A restore: whether one can start, and the run in progress (shown on this page too).
+	blocked, err := m.restoreBlocked(ctx, hb, ok, problem)
+	if err != nil {
+		return err
+	}
+	out["restore_blocked"] = blocked
+	if run != nil && !release.Terminal(run["state"].(string)) && run["kind"] != release.RunUpdate {
+		out["restore_run"] = run
 	}
 	if cfg.Enabled {
 		next := cfg.NextDue(time.Now())

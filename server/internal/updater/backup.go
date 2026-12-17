@@ -14,6 +14,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -75,7 +76,7 @@ type logFn func(format string, args ...any)
 // backupOpts says what a backup is for.
 type backupOpts struct {
 	Kind  string
-	RunID string // the update run, for update backups
+	RunID string // the run it is taken during (update and restore backups)
 	From  string // the version that runs
 	To    string // the version an update installs
 	Image string // the image that runs
@@ -346,7 +347,8 @@ func (u *Updater) listBackups() []release.Backup {
 		}
 		out = append(out, release.Backup{Name: e.Name(), Path: path.Join(u.hostDir, "backups", e.Name()), CreatedAt: info.CreatedAt,
 			From: info.From, To: info.To, Size: size, Kind: info.kind(), Note: info.Note, Pinned: info.Pinned,
-			VerifiedAt: info.VerifiedAt, Warnings: len(info.Warnings), Test: info.Test, Image: info.FromImage})
+			VerifiedAt: info.VerifiedAt, Warnings: len(info.Warnings), Test: info.Test, Image: info.FromImage,
+			RunID: info.RunID, Schema: info.Schema})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) })
 	return out
@@ -355,7 +357,7 @@ func (u *Updater) listBackups() []release.Backup {
 // keepSet decides which backups retention keeps: the newest one; every pinned and manual backup; the newest
 // KeepUpdate update backups; and of the scheduled ones, the newest of each of the last KeepDaily days, KeepWeekly
 // ISO weeks, and KeepMonthly months that have one (in the schedule's time zone). list is newest first.
-func keepSet(list []release.Backup, cfg release.BackupConfig, protect string) map[string]bool {
+func keepSet(list []release.Backup, cfg release.BackupConfig, protect ...string) map[string]bool {
 	cfg = cfg.Normalize()
 	loc, err := time.LoadLocation(cfg.TimeZone)
 	if err != nil {
@@ -365,10 +367,12 @@ func keepSet(list []release.Backup, cfg release.BackupConfig, protect string) ma
 	if len(list) > 0 {
 		keep[list[0].Name] = true
 	}
-	if protect != "" {
-		keep[protect] = true
+	for _, p := range protect {
+		if p != "" {
+			keep[p] = true
+		}
 	}
-	updates := 0
+	updates, restores := 0, 0
 	periods := []struct {
 		n    int
 		key  func(time.Time) string
@@ -397,6 +401,12 @@ func keepSet(list []release.Backup, cfg release.BackupConfig, protect string) ma
 				keep[b.Name] = true
 			}
 			updates++
+		case b.Kind == release.BackupRestore:
+			// Taken before a restore replaced the server: as many as update backups, counted on their own.
+			if restores < cfg.KeepUpdate {
+				keep[b.Name] = true
+			}
+			restores++
 		default:
 			keep[b.Name] = true // a kind this updater does not know: a newer one made it
 		}
@@ -409,7 +419,7 @@ func (u *Updater) prune(logf logFn, cfg release.BackupConfig) {
 	u.fsmu.Lock()
 	defer u.fsmu.Unlock()
 	list := u.listBackups()
-	keep := keepSet(list, cfg, u.protectedBackup())
+	keep := keepSet(list, cfg, u.protectedBackups()...)
 	for _, b := range list {
 		if keep[b.Name] {
 			continue
@@ -437,13 +447,21 @@ func (u *Updater) prune(logf logFn, cfg release.BackupConfig) {
 	}
 }
 
-// protectedBackup is the backup of an update run that is not finished: its rollback needs it.
-func (u *Updater) protectedBackup() string {
+// protectedBackups are the backups a run that is not finished needs: the backup it took (its rollback restores
+// it) and, for a restore, the backup it restores.
+func (u *Updater) protectedBackups() []string {
 	st, found := u.lastRun()
-	if !found || release.Terminal(st.State) || st.BackupDir == "" {
-		return ""
+	if !found || release.Terminal(st.State) {
+		return nil
 	}
-	return path.Base(st.BackupDir)
+	var out []string
+	if st.BackupDir != "" {
+		out = append(out, path.Base(st.BackupDir))
+	}
+	if st.Backup != "" {
+		out = append(out, st.Backup)
+	}
+	return out
 }
 
 // setPinned keeps a backup past retention, or lets retention have it again.
@@ -479,8 +497,8 @@ func (u *Updater) deleteBackup(name string) error {
 		return errors.New("this backup is pinned; unpin it first")
 	case len(list) > 0 && list[0].Name == name:
 		return errors.New("this is the newest backup; it is kept until there is a newer one")
-	case name == u.protectedBackup():
-		return errors.New("an update that is not finished needs this backup")
+	case slices.Contains(u.protectedBackups(), name):
+		return errors.New("an update or restore that is not finished needs this backup")
 	}
 	return os.RemoveAll(dir)
 }

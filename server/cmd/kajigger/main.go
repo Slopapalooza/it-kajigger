@@ -160,6 +160,9 @@ func run() error {
 	})
 	r.NotFound(ui.ServeHTTP)
 
+	// After a restore from a backup, move what agents check against replays past the backup before serving them.
+	update.AfterRestore(ctx, a)
+
 	// Background workers (scheduler, offline detection, expiry checks) stop when ctx is canceled.
 	if cfg.Workers {
 		rmm.StartWorkers(ctx, a)

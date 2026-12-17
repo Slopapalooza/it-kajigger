@@ -168,6 +168,20 @@ checked in the demo preview, `docs/self-update.md`, `docs/api`, demo fixtures an
    schedule's as System), so every backup is in the audit log, not only the requested ones.
 2. **Restore, roll back, and agents after a restore:** sections 3.5 and 3.6, with `docs/agent-protocol.md` and the
    agent change. Needs the dev VM restore test.
+   Built 2026-12-17 (the dev VM restore test and the integration test are still to run). Where the build differs
+   from 3.5 and 3.6, after reading the agent code:
+   - A lost deployment ID is given to a client through `deploy_id_aliases`, not by changing the client's own ID, so
+     installers that already use the client's ID keep working.
+   - Only `invalid_deploy_id` keeps the agent trying; `device_removed` is handled by the server alone (a removal
+     older than the backup lets the device in for 14 days), so a removed device does not keep calling for a month.
+   - The fix-ups (`app.OnRestore`) run in the restored server at startup, before it serves agents, from
+     `restored.json`: the publisher list renumbered (its number already starts from the current time, but the stored
+     list was sent again unchanged), pending agent updates dropped, open Ghost Shell workspaces closed and new numbers
+     started far above, Admin access policies reissued. Policy versions are hashes, and module builds are checked by
+     hash, so neither needed a change. Keys replaced after the backup cannot be brought back.
+   - A successful restore reports the run its backup was taken during as that run ended, so a restored server older
+     than restores still closes it and ends its maintenance mode; the restore itself is recorded only by servers
+     that have restores.
 3. **Off-host copies and download:** section 3.7.
 4. **Restore on the first-run page:** section 3.8.
 

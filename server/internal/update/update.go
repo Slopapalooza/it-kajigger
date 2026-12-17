@@ -68,6 +68,7 @@ func Mount(priv chi.Router, a *app.App) {
 	admin.Get("/system/update/runs", h(m.listRuns))
 	admin.Get("/system/update/runs/{id}", h(m.getRun))
 	admin.Post("/system/update/runs/{id}/cancel", h(m.cancel))
+	admin.Post("/system/update/runs/{id}/rollback", h(m.rollbackUpdate))
 	admin.Post("/system/maintenance", h(m.startMaintenance))
 	admin.Delete("/system/maintenance", h(m.endMaintenance))
 	admin.Get("/system/backups", h(m.getBackups))
@@ -77,6 +78,8 @@ func Mount(priv chi.Router, a *app.App) {
 	admin.Post("/system/backups/test-restore", h(m.testRestoreBackup))
 	admin.Post("/system/backups/{name}/pin", h(m.pinBackup))
 	admin.Delete("/system/backups/{name}", h(m.deleteBackup))
+	admin.Get("/system/backups/{name}/restore", h(m.restorePreview))
+	admin.Post("/system/backups/{name}/restore", h(m.restoreBackup))
 }
 
 // StartWorkers runs the daily release check, the update run watcher, and the backup watcher.

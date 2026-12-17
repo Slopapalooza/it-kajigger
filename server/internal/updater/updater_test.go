@@ -32,6 +32,8 @@ type fakeDocker struct {
 	maint    string
 	failDump bool
 	server   string // the server container's state ("running" unless set)
+	// noImage makes docker image inspect fail (the image is not on the host).
+	noImage bool
 }
 
 func (f *fakeDocker) record(s string) {
@@ -129,6 +131,13 @@ func (f *fakeDocker) Run(_ context.Context, _ []string, stdin io.Reader, stdout 
 		state := nonEmpty(f.server, "running")
 		f.mu.Unlock()
 		fmt.Fprintln(stdout, state+" 0")
+	case "image":
+		f.mu.Lock()
+		missing := f.noImage
+		f.mu.Unlock()
+		if missing {
+			return errors.New("No such image")
+		}
 	case "pull":
 		f.record("pull " + args[len(args)-1])
 	case "version":

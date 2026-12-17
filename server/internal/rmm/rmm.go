@@ -59,6 +59,7 @@ func Mount(pub, priv chi.Router, a *app.App) {
 	h := httpx.H
 
 	admin.Delete("/rmm/recovery-keys/{id}", h(m.deleteRecoveryKey))
+	m.mountRestoreRoutes(admin)
 	admin.Put("/rmm/choco/business", h(m.putChocoBusiness))
 	admin.Put("/rmm/choco/business/license", h(m.putChocoLicense))
 	admin.Delete("/rmm/choco/business/license", h(m.deleteChocoLicense))
@@ -237,6 +238,7 @@ func MountAgent(r chi.Router, a *app.App) {
 	m := get(a)
 	m.installJITHooks()
 	m.installHTTPSHooks()
+	m.installRestoreHooks()
 	// Maintenance mode holds agents off (the server answers 503 to new sessions): close the open ones. Agents keep
 	// final job results on disk and send them after reconnecting.
 	a.Maint.OnChange(func(on bool) {

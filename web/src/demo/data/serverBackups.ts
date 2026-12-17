@@ -5,6 +5,7 @@ import { SERVER_VERSION, me } from "./base";
 import { DemoError, get, on } from "../server";
 
 const HOST_DIR = "/opt/it-kajigger";
+const CONFIRM = "kajigger.brightline-it.example";
 const TZ = "America/Denver";
 const MB = 1 << 20;
 
@@ -103,7 +104,17 @@ function status() {
     updater: { ok: true, problem: "", version: SERVER_VERSION, updated_at: new Date().toISOString(), host_dir: HOST_DIR, busy: "", backups_free: 61 * 1024 * MB },
     problem: null, request_waiting: false, updating: false,
     next_at: settings.enabled ? new Date(lastDue + 86400_000).toISOString() : undefined,
+    restore_blocked: "", confirm_name: CONFIRM, current_version: SERVER_VERSION,
   };
+}
+
+// What a restore would take away: rows created since the backup, roughly as the demo data grows.
+function preview(b: Backup) {
+  const days = Math.max(0, (Date.now() - Date.parse(b.created_at)) / 86400_000);
+  const n = (perDay: number) => Math.round(days * perDay);
+  const lost = ([["tickets", 9], ["ticket replies", 31], ["time entries", 22], ["invoices", 1.2], ["documents", 0.6],
+    ["devices", 0.4], ["audit log entries", 140]] as const).map(([label, per]) => ({ label, count: n(per) })).filter((l) => l.count > 0);
+  return { backup: b, running: SERVER_VERSION, confirm: CONFIRM, blocked: "", older: b.from !== SERVER_VERSION, lost };
 }
 
 function byName(name: string) {
@@ -151,6 +162,13 @@ export function register() {
     b.pinned = !!c.body?.pinned;
     return { id: job(b.pinned ? "pin" : "unpin", b.name).id };
   });
+  get("/system/backups/:name/restore", (c) => preview(byName(c.params.name!)));
+  on("POST", "/system/backups/:name/restore", (c) => {
+    byName(c.params.name!);
+    if (String(c.body?.confirm ?? "").trim().toLowerCase() !== CONFIRM) throw new DemoError(400, `Type ${CONFIRM} to confirm the restore.`, "bad_request");
+    throw new DemoError(409, "The demo does not restore backups. On your server, the restore starts here and its progress shows on this page.", "conflict");
+  });
+  get("/system/restore-agents", () => ({ restore: null, items: [], readmit_days: 14, unknown_days: 30 }));
   on("DELETE", "/system/backups/:name", (c) => {
     const b = byName(c.params.name!);
     if (b.pinned) throw new DemoError(409, "This backup is pinned. Unpin it first.", "conflict");

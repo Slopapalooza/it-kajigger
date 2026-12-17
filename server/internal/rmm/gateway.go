@@ -96,6 +96,15 @@ func (m *module) enroll(w http.ResponseWriter, r *http.Request) error {
 		err = m.a.DB.QueryRow(ctx, `select f.id, f.kind, f.client_id, c.device_approval from device_folders f join clients c on c.id = f.client_id
 			where f.deploy_id = $1::text::uuid and f.kind in ('client', 'folder') and c.archived_at is null`, id.String()).Scan(&folderID, &kind, &clientID, &approvalMode)
 		if errors.Is(err, pgx.ErrNoRows) {
+			// An ID lost in a restore and given back to a client (restore.go) enrolls into that client's root.
+			err = m.a.DB.QueryRow(ctx, `select f.id, f.kind, f.client_id, c.device_approval from deploy_id_aliases d
+				join device_folders f on f.client_id = d.client_id and f.kind = 'client' join clients c on c.id = f.client_id
+				where d.deploy_id = $1::text::uuid and c.archived_at is null`, id.String()).Scan(&folderID, &kind, &clientID, &approvalMode)
+		}
+		if errors.Is(err, pgx.ErrNoRows) {
+			if in.Reenroll {
+				m.noteUnknownDeployID(ctx, id.String(), in.MachineID, in.Hostname, httpx.ClientIP(r))
+			}
 			return agentErr(http.StatusUnauthorized, "invalid_deploy_id", "deployment ID is not valid")
 		}
 		if err != nil {
@@ -145,21 +154,31 @@ func (m *module) enroll(w http.ResponseWriter, r *http.Request) error {
 	var deviceID int64
 	var inserted bool
 	var key, copyOf string
+	var readmitted *app.Restore // a removal from before a restored backup that this enrollment got past
+	var storedMachine string
 	err = pgx.BeginFunc(ctx, m.a.DB, func(tx pgx.Tx) error {
 		machineID, other, err := m.enrollIdentity(ctx, tx, clientID, in.MachineID, in.Hostname, in.Serial)
 		if err != nil {
 			return err
 		}
-		copyOf = other
+		copyOf, storedMachine = other, machineID
 		// A technician removed this device: its agent's own re-enrollment is refused, an explicit install clears it.
 		if in.Reenroll {
-			var removed bool
-			if err := tx.QueryRow(ctx, `select exists(select 1 from removed_devices where client_id = $1 and machine_id = $2)`,
-				clientID, machineID).Scan(&removed); err != nil {
+			var removedAt time.Time
+			err := tx.QueryRow(ctx, `select removed_at from removed_devices where client_id = $1 and machine_id = $2`,
+				clientID, machineID).Scan(&removedAt)
+			switch {
+			case errors.Is(err, pgx.ErrNoRows):
+			case err != nil:
 				return err
-			}
-			if removed {
-				return errRemoved
+			default:
+				// After a restore, the removal may be one an installation cleared after the backup (restore.go).
+				if readmitted = m.readmitAfterRestore(ctx, removedAt); readmitted == nil {
+					return errRemoved
+				}
+				if _, err := tx.Exec(ctx, `delete from removed_devices where client_id = $1 and machine_id = $2`, clientID, machineID); err != nil {
+					return err
+				}
 			}
 		} else if _, err := tx.Exec(ctx, `delete from removed_devices where client_id = $1 and machine_id = $2`, clientID, machineID); err != nil {
 			return err
@@ -206,6 +225,11 @@ func (m *module) enroll(w http.ResponseWriter, r *http.Request) error {
 			in.Hostname, copyOf), "warning"
 	case !inserted:
 		msg = "Agent re-enrolled: " + in.Hostname
+	}
+	if readmitted != nil {
+		msg, severity = "Agent re-enrolled after the server was restored from a backup, although it was removed before that backup: "+in.Hostname+
+			". Remove it again if it should stay removed (Administration > Server backups).", "warning"
+		m.noteReadmitted(ctx, readmitted, in.DeployID, clientID, deviceID, storedMachine, in.Hostname, httpx.ClientIP(r))
 	}
 	m.a.LogActivity(ctx, app.Activity{ClientID: clientID, DeviceID: deviceID, Kind: "device.enrolled", Severity: severity, Message: msg})
 	if old := m.hub.get(deviceID); old != nil {
