@@ -46,9 +46,9 @@ export default function RemoteSessions() {
               {SESSION_STATUSES.map((s) => <option key={s} value={s}>{sessionStatusLabel[s]}</option>)}
             </Select>
             <Select className="w-44" aria-label="Who" value={f.guest ?? ""} onChange={(e) => list.setFilter("guest", e.target.value)}>
-              <option value="">Technicians and guests</option>
-              <option value="false">Technicians</option>
-              <option value="true">Guests</option>
+              <option value="">Everyone</option>
+              <option value="false">Technicians only</option>
+              <option value="true">Guests only</option>
             </Select>
             {f.device_id && <FilterChip label={`Device: ${deviceLabel}`} onRemove={() => list.setFilter("device_id", null)} />}
           </>

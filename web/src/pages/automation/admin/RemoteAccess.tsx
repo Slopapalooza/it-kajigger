@@ -256,7 +256,7 @@ function GuestAccessCard({ settings }: { settings: RemoteSettings }) {
         <p className="text-[13px] text-ink-600">
           Turning it off withdraws nothing, but every guest session ends at once and no link works until it is on again.
         </p>
-        <Field label="Guest page address" hint={`Links point here. Empty: the server's address (${guest.effective_url}). Use an https address guests can reach, such as one only /guest/ is published on.`}>
+        <Field label="Guest page address" hint={`Links point here. Empty: the server's address (${guest.effective_url}). Use an https address guests can reach from the internet; it may publish only /guest/.`}>
           <Input value={form.guest_url} onChange={(e) => set("guest_url", e.target.value)} placeholder={guest.effective_url} />
         </Field>
         <Field label="Longest a link may last" hint="Technicians pick less when they make a link. A link can be withdrawn at any time.">

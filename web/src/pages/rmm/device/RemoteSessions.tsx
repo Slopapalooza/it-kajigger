@@ -2,7 +2,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { CheckCircle2, CircleStop } from "lucide-react";
 import { Link } from "react-router";
-import { Button, Card, ErrorNote, Loading, Tooltip } from "@/components/ui";
+import { Badge, Button, Card, ErrorNote, Loading, Tooltip } from "@/components/ui";
 import { api, type List } from "@/lib/api";
 import { fmtDateTime } from "@/lib/format";
 import { useCan, useScope } from "@/lib/scope";
@@ -54,14 +54,18 @@ export function RemoteSessionsCard() {
             return (
               <li key={s.id} className="px-4 py-2.5">
                 <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                  <span className="min-w-0 flex-1 truncate text-sm font-medium text-ink-900">{s.user_name ?? "Unknown technician"}</span>
+                  <span className="min-w-0 flex-1 truncate text-sm font-medium text-ink-900">
+                    {s.guest ? <><Badge tone="purple">Guest</Badge> {s.guest.org ? `${s.guest.name} (${s.guest.org})` : s.guest.name}</> : s.user_name ?? "Unknown technician"}
+                  </span>
                   <SessionStatus session={s} />
                   <RemoteChatButton session={s} />
-                  <TransferFilesButton session={s} />
+                  {!s.guest_link_id && <TransferFilesButton session={s} />}
                   {canEnd && isSessionLive(s) && <Button size="sm" icon={CircleStop} onClick={() => void end(s)}>{s.status === "connected" || s.reconnecting ? "End" : "Cancel"}</Button>}
                 </div>
                 <p className="mt-0.5 text-[12px] text-ink-500">
                   {modeLabel[s.mode] ?? s.mode} · <Tooltip content={fmtDateTime(s.created_at)}><span className="whitespace-nowrap">Started {shortDateTime(s.created_at)}</span></Tooltip>
+                  {s.guest && <> · Invited by {s.guest.invited_by}</>}
+                  {s.guest && s.ends_at && isSessionLive(s) && <> · <Tooltip content={fmtDateTime(s.ends_at)}><span className="whitespace-nowrap">Ends {clockTime(s.ends_at)}</span></Tooltip></>}
                 </p>
                 {(s.connected_at || s.ended_at) && (
                   <p className="flex flex-wrap gap-x-3 text-[12px] text-ink-500 tabular-nums">

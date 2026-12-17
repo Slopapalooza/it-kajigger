@@ -70,7 +70,11 @@ export function RemoteSessionsTable({ list, showDevice, showClient, toolbar, fil
     {
       key: "user_name", header: "Technician", className: "hidden xl:table-cell",
       cell: (s) => (s.guest
-        ? <Tooltip content={`Guest, invited by ${s.guest.invited_by}`}><span className="whitespace-nowrap text-ink-900"><Badge tone="purple">Guest</Badge> {s.guest.org ? `${s.guest.name} (${s.guest.org})` : s.guest.name}</span></Tooltip>
+        ? (
+          <Tooltip content={`Guest ${s.guest.org ? `${s.guest.name} (${s.guest.org})` : s.guest.name}, invited by ${s.guest.invited_by}`}>
+            <span className="inline-flex max-w-48 items-center gap-1.5 text-ink-900"><Badge tone="purple">Guest</Badge><span className="truncate">{s.guest.name}</span></span>
+          </Tooltip>
+        )
         : s.user_name ? <span className="whitespace-nowrap text-ink-900">{s.user_name}</span> : dash),
     },
     {

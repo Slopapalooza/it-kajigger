@@ -513,8 +513,11 @@ Checked: `go vet` and `go build`, the Go unit tests, the rmm integration tests a
 `TestRemoteGuest` covers making a link, the guest API, the mode table's signed-in case, launch and the token, the
 first connection, a second viewer, re-arming near the end, the time limit, withdrawal, nobody signed in, isolation,
 the policy switch, expiry and extension, the list, and the bad-secret block), the web typecheck, and `npm run build`.
-Not checked: the technician pages in the demo preview and the guest page in a browser (the preview could not be
-started from this branch's folder), and a lab run with a real device and a guest's viewer, which is asked for first.
+In the browser: the technician pages in the demo (Guest links, the device page's banner, card, and Invite a guest
+dialog, guests in Remote sessions and its filter, the Guest access settings card, the policy switch), and the built
+guest page under its Content-Security-Policy against canned answers (an invitation, the 15-minute warning with the
+countdown and tab title, an expired link, an unknown link, a missing link, phone width), with no policy violations.
+Not checked: a lab run with a real device and a guest's viewer, which is asked for first.
 
 ### Stage 2: a viewer for guests
 

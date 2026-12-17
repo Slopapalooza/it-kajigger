@@ -1397,6 +1397,15 @@ for (const j of jobs) {
 }
 for (const s of sessions) {
   const d = devById(s.device_id)!;
+  const guest = s.guest_link_id ? guestLinks.find((l) => l.id === s.guest_link_id) : undefined;
+  if (guest) {
+    const who = guest.guest_org ? `${guest.guest_name} (${guest.guest_org})` : guest.guest_name;
+    const maker = userById(guest.created_by)!.name;
+    activity(guest.created_at, "remote.guest_link", "info", `${maker} invited ${who} to remote control: ${guest.reason}`, d, { user: maker, data: { guest_link_id: guest.id } });
+    activity(s.created_at, "remote.requested", "info", `Remote control requested by guest ${who} (the signed-in user is asked to accept), invited by ${maker}`, d, { data: { session_id: s.id, guest_link_id: guest.id } });
+    if (s.connected_at) activity(s.connected_at, "remote.connected", "success", `Remote control connected from ${s.peer_ip} (${s.peer_name})`, d, { data: { session_id: s.id } });
+    continue;
+  }
   const by = userById(s.user_id)!.name;
   activity(s.created_at, "remote.requested", "info", `Remote control requested by ${by}${s.reason ? `: ${s.reason}` : ""}`, d, { user: by, data: { session_id: s.id } });
   if (s.status === "ended") activity(s.ended_at!, "remote.ended", "info", `Remote control ended by ${by}`, d, { user: by, data: { session_id: s.id } });

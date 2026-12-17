@@ -1,11 +1,11 @@
 // Guest links: every link that lets someone outside the company see or control a device, for all clients or one client
 // (`?device_id=` narrows it to one device), with what each guest is doing now. Also the device page's card.
 import { useQueryClient } from "@tanstack/react-query";
-import { CalendarClock, CircleStop, ScreenShare, Settings2, UserPlus, XCircle } from "lucide-react";
+import { CalendarClock, CircleStop, MoreHorizontal, ScreenShare, Settings2, UserPlus, XCircle } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import { Link } from "react-router";
 import { DataTable, type Column } from "@/components/table";
-import { Badge, Button, Card, EmptyState, Field, Modal, PageHeader, Select, Tooltip, useFeedback } from "@/components/ui";
+import { Badge, Button, Card, EmptyState, Field, Menu, Modal, PageHeader, Select, Tooltip, useFeedback, type MenuItem } from "@/components/ui";
 import { ScopeNote } from "@/layout/AppShell";
 import { errorMessage } from "@/lib/api";
 import { fmtDateTime } from "@/lib/format";
@@ -16,7 +16,7 @@ import {
 } from "./guest";
 import { useUrlList } from "./lists";
 import { ClientLink, clientColumn, dash, DeviceWithClient, FilterChip } from "./parts";
-import { endRemoteSession, REMOTE_SETTINGS_PATH, sessionStatusLabel, shortDateTime, useRemoteSettings } from "./remote";
+import { clockTime, endRemoteSession, REMOTE_SETTINGS_PATH, sessionStatusLabel, shortDateTime, useRemoteSettings } from "./remote";
 
 const FILTER_KEYS = ["state", "device_id"] as const;
 
@@ -33,17 +33,17 @@ export default function GuestLinks() {
     {
       key: "guest_name", header: "Guest",
       cell: (l) => (
-        <div className="min-w-0">
+        <div className="max-w-64 min-w-0">
           <div className="truncate font-medium text-ink-900">{guestWho(l)}</div>
-          <div className="truncate text-[12px] text-ink-500">{l.reason}</div>
+          <Tooltip content={l.reason}><div className="truncate text-[12px] text-ink-500">{l.reason}</div></Tooltip>
         </div>
       ),
     },
     { key: "device_name", header: "Device", cell: (l) => <DeviceWithClient id={l.device_id} name={l.device_name} clientId={l.client_id} clientName={scope.clientId ? null : l.client_name} /> },
     ...(!scope.clientId ? [{ key: "client_name", header: "Client", className: clientColumn, cell: (l: GuestLink) => <ClientLink id={l.client_id} name={l.client_name} /> } satisfies Column<GuestLink>] : []),
     { key: "state", header: "Status", cell: (l) => <LinkStatus link={l} /> },
-    { key: "access", header: "Access", className: "hidden xl:table-cell", cell: (l) => <span className="whitespace-nowrap text-ink-700">{accessText(l)}</span> },
-    { key: "created_by_name", header: "Made by", className: "hidden xl:table-cell", cell: (l) => <Tooltip content={fmtDateTime(l.created_at)}><span className="whitespace-nowrap">{l.created_by_name}</span></Tooltip> },
+    { key: "access", header: "Access", className: "hidden min-[1536px]:table-cell", cell: (l) => <span className="whitespace-nowrap text-ink-700">{accessText(l)}</span> },
+    { key: "created_by_name", header: "Made by", className: "hidden min-[1600px]:table-cell", cell: (l) => <Tooltip content={fmtDateTime(l.created_at)}><span className="whitespace-nowrap">{l.created_by_name}</span></Tooltip> },
     { key: "expires_at", header: "Expires", cell: (l) => <Tooltip content={fmtDateTime(l.expires_at)}><span className="whitespace-nowrap tabular-nums text-ink-700">{shortDateTime(l.expires_at)}</span></Tooltip> },
     {
       key: "opened", header: "Opened", className: "hidden min-[1536px]:table-cell",
@@ -101,10 +101,10 @@ export function LinkStatus({ link: l }: { link: GuestLink }) {
     const left = secondsLeft(s.ends_at);
     const label = s.reconnecting ? "Reconnecting" : s.status === "connected" ? "Connected" : sessionStatusLabel[s.status] ?? s.status;
     return (
-      <Tooltip content={`${label}${s.peer_ip ? ` from ${s.peer_ip}` : ""}${left !== null ? `. Ends in ${Math.ceil(left / 60)} minutes, at ${fmtDateTime(s.ends_at)}.` : "."}`}>
+      <Tooltip content={`${label}${s.peer_ip ? ` from ${s.peer_ip}` : ""}${left !== null ? `. Ends in ${leftText(left)}, at ${fmtDateTime(s.ends_at)}.` : "."}`}>
         <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
           <Badge tone={s.status === "connected" && !s.reconnecting ? "green" : "blue"} dot>{label}</Badge>
-          {left !== null && <span className="text-[12px] tabular-nums text-ink-500">{Math.ceil(left / 60)} min left</span>}
+          {left !== null && <span className="text-[12px] whitespace-nowrap tabular-nums text-ink-500">{leftText(left)} left</span>}
         </span>
       </Tooltip>
     );
@@ -116,14 +116,24 @@ export function LinkStatus({ link: l }: { link: GuestLink }) {
 
 type LinkActions = { withdraw: (l: GuestLink) => Promise<void>; extend: (l: GuestLink) => void; endSession: (l: GuestLink) => Promise<void>; dialog: ReactNode };
 
+/** "2 h 34 min", or "12 min" under an hour. */
+function leftText(seconds: number): string {
+  const m = Math.ceil(seconds / 60);
+  return m >= 60 ? `${Math.floor(m / 60)} h ${m % 60} min` : `${m} min`;
+}
+
+/** End, while the guest's session is going; Extend and Withdraw in the row's menu. */
 function LinkButtons({ link: l, actions }: { link: GuestLink; actions: LinkActions }) {
   const canGuest = useCan("remote.guest");
   if (!canGuest) return null;
+  const items: MenuItem[] = [
+    ...(l.state === "active" || l.state === "paused" || l.state === "expired" ? [{ label: "Extend…", icon: CalendarClock, onSelect: () => actions.extend(l) }] : []),
+    ...(l.state !== "withdrawn" && (l.state !== "expired" || l.live_session) ? [{ label: "Withdraw…", icon: XCircle, danger: true, onSelect: () => void actions.withdraw(l) }] : []),
+  ];
   return (
     <div className="flex items-center justify-end gap-1.5">
       {l.live_session && <Button size="sm" icon={CircleStop} onClick={() => void actions.endSession(l)}>End</Button>}
-      {(l.state === "active" || l.state === "paused" || l.state === "expired") && <Button size="sm" icon={CalendarClock} onClick={() => actions.extend(l)}>Extend</Button>}
-      {l.state !== "withdrawn" && (l.state !== "expired" || l.live_session) && <Button size="sm" icon={XCircle} onClick={() => void actions.withdraw(l)}>Withdraw</Button>}
+      {items.length > 0 && <Menu trigger={<Button size="sm" variant="ghost" icon={MoreHorizontal} aria-label={`More for ${l.guest_name}'s link`} />} items={items} />}
     </div>
   );
 }
@@ -247,24 +257,31 @@ export function GuestLinksCard({ deviceId, clientId, onInvite }: { deviceId: num
   );
 }
 
-/** A line for the device page's header area while a guest is connected: who, and until when. */
+/** A line for the device page's header area while a guest is connected: who, until when, and End. */
 export function GuestLiveBanner({ deviceId }: { deviceId: number }) {
   const canSee = useCan(["remote.control", "remote.guest"]);
-  const { data } = useGuestLinks({ device_id: deviceId, state: "live", limit: 5 }, canSee);
+  const canEnd = useCan("remote.control");
+  const { data, refetch } = useGuestLinks({ device_id: deviceId, state: "live", limit: 5 }, canSee);
+  const actions = useLinkActions(() => void refetch());
   const live = (data?.items ?? []).filter((l) => l.live_session);
   if (!live.length) return null;
   return (
-    <div className="mb-3 flex flex-wrap items-center gap-2 rounded-lg border border-violet-200 bg-violet-50 px-3 py-2 text-[13px] text-violet-900">
-      <ScreenShare className="size-4 shrink-0" />
+    <div className="mb-3 space-y-1.5 rounded-lg border border-violet-200 bg-violet-50 px-3 py-2 text-[13px] text-violet-900">
       {live.map((l) => {
-        const left = secondsLeft(l.live_session?.ends_at);
+        const s = l.live_session!;
+        const doing = s.reconnecting ? "is reconnecting" : s.status === "connected" ? "is connected" : "is starting a session";
         return (
-          <span key={l.id}>
-            Guest {guestWho(l)} {l.live_session?.status === "connected" ? "is connected" : "is starting a session"}
-            {left !== null ? `, until ${fmtDateTime(l.live_session?.ends_at)}` : ""} (invited by {l.created_by_name}).
-          </span>
+          <div key={l.id} className="flex flex-wrap items-center gap-2">
+            <ScreenShare className="size-4 shrink-0" />
+            <span className="min-w-0 flex-1">
+              Guest {guestWho(l)} {doing}
+              {s.ends_at ? <>, until <Tooltip content={fmtDateTime(s.ends_at)}><span>{clockTime(s.ends_at)}</span></Tooltip></> : null} (invited by {l.created_by_name}).
+            </span>
+            {canEnd && <Button size="sm" icon={CircleStop} onClick={() => void actions.endSession(l)}>End</Button>}
+          </div>
         );
       })}
+      {actions.dialog}
     </div>
   );
 }

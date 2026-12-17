@@ -27,6 +27,13 @@ export default function GuestPage() {
     void refresh();
   }, [refresh]);
 
+  // A corrected link pasted into this tab changes only what follows #, which does not load the page again.
+  useEffect(() => {
+    const reload = () => window.location.reload();
+    window.addEventListener("hashchange", reload);
+    return () => window.removeEventListener("hashchange", reload);
+  }, []);
+
   // The company's logo, when there is one, stands for the page in the browser's tab.
   useEffect(() => {
     if (!view?.company.logo_url) return;
@@ -51,7 +58,9 @@ export default function GuestPage() {
     return (
       <Shell>
         <Notice title={loadError.code === "invalid_link" ? "This link is not valid" : "The page could not be loaded"}>
-          {loadError.message}
+          {loadError.code === "invalid_link"
+            ? "Check that you copied all of it. If it still does not work, ask whoever sent it for a new one."
+            : loadError.message}
         </Notice>
         {loadError.code !== "invalid_link" && (
           <button type="button" onClick={() => void refresh()} className={secondaryButton + " mt-4"}>
@@ -286,7 +295,7 @@ function Invitation({ view, link, token, onChange }: { view: LinkView; link: Lin
 
       <p className="mt-8 border-t border-ink-100 pt-4 text-xs text-ink-500">
         If you were not expecting this invitation, close this page and tell {company}
-        {view.company.phone ? ` (${view.company.phone})` : ""}. Closing this page does not end a session: end it here, or close ITKJ Remote Viewer.
+        {view.company.phone ? ` at ${view.company.phone}` : ""}. Closing this page does not end a session: end it here, or close ITKJ Remote Viewer.
       </p>
       <iframe ref={frame} title="ITKJ Remote Viewer launcher" aria-hidden tabIndex={-1} className="hidden" />
     </>

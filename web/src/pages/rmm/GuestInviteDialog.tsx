@@ -125,8 +125,8 @@ export function GuestInviteDialog({ device, onClose }: { device: RemoteTarget; o
         </Field>
         <Field label="The guest can">
           <Select value={f.control ? "control" : "view"} onChange={(e) => set("control", e.target.value === "control")}>
-            <option value="control">See the screen and use the keyboard and mouse</option>
-            <option value="view">See the screen only</option>
+            <option value="control">See and control</option>
+            <option value="view">Only see the screen</option>
           </Select>
         </Field>
         <div className="flex flex-col gap-1.5 pt-6">
