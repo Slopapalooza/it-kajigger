@@ -2,8 +2,9 @@
 
 Date: 2026-12-17. Status: **approved by the maintainer on 2026-12-17 with the recommended answers, except decision 4:
 guest sessions last 3 hours by default, with a warning 15 minutes before the end** (section 4.3). Section 13 records
-the answers. Nothing is built yet. Written against `main` at 44775724 (server 0.1.19, agent 0.1.39, ITKJ Remote
-1.5.3-itkj.11) on branch `claude/guest-remote-plan`.
+the answers. **Stage 1 is built** on the same branch (see "Built" under section 11); stages 2 and 3 are not. Written
+against `main` at 44775724 (server 0.1.19, agent 0.1.39, ITKJ Remote 1.5.3-itkj.11) on branch
+`claude/guest-remote-plan`.
 
 ## 1. What it is
 
@@ -496,6 +497,24 @@ Works with today's viewer (1.5.3-itkj.11) and module; the guest needs administra
 - **Docs.** `docs/remote-access.md` "Guest access" (what it is, setting it up, the outside checklist, limits),
   `docs/api/rmm.md` "Guest links", the policy section in protocol 9.1 (server-only key, noted as not sent to agents),
   README feature line.
+
+**Built (2026-12-17).** As above, with these differences:
+
+- No `POST .../{id}/email`: only the hash of a link's secret is stored, so a link can be emailed only when it is made
+  (`send_email`). A lost link is withdrawn and made again.
+- "Invite a guest" is in the device page's menu, not in the remote control dialog. The Guest links page is at
+  `/guest-links` (and `/c/:clientId/guest-links`), linked from Remote sessions and the sidebar.
+- The guest page is its own build (`web/vite.guest.config.ts`, `npm run build` runs it after the main build), sharing
+  only the theme (`web/src/theme.css`) with the technician app.
+- The guest page counts an open only after a half-hour gap or from a new address, since it asks again every 20
+  seconds while open.
+
+Checked: `go vet` and `go build`, the Go unit tests, the rmm integration tests against a throwaway database (the new
+`TestRemoteGuest` covers making a link, the guest API, the mode table's signed-in case, launch and the token, the
+first connection, a second viewer, re-arming near the end, the time limit, withdrawal, nobody signed in, isolation,
+the policy switch, expiry and extension, the list, and the bad-secret block), the web typecheck, and `npm run build`.
+Not checked: the technician pages in the demo preview and the guest page in a browser (the preview could not be
+started from this branch's folder), and a lab run with a real device and a guest's viewer, which is asked for first.
 
 ### Stage 2: a viewer for guests
 

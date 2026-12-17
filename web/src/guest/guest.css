@@ -1,0 +1,5 @@
+/* The guest page's styles: Tailwind over this folder only, and the technician app's theme. */
+@import "tailwindcss" source("./");
+@import "@fontsource-variable/inter";
+
+@import "../theme.css";

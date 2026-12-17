@@ -101,6 +101,11 @@ function SessionSettings() {
       <AllowSetting path="clipboard" label="Clipboard" help="Copy and paste between the technician's computer and the device during a session." />
       <AllowSetting path="file_transfer" label="File transfer" help="Send files to the device and fetch files from it during a session. Every transfer is recorded in the device's activity." />
       <AllowSetting path="audio" label="Audio" help="Play the device's sound on the technician's computer." />
+      <AllowSetting
+        path="guest.links"
+        label="Guest links"
+        help="Technicians with the permission can make links that let someone outside the company, such as a software vendor's support, see or control a device until the link expires. Guests get no more than this policy allows. Needs guest access to be on for the server (Administration › Remote access)."
+      />
     </>
   );
 }

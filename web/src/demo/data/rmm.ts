@@ -885,6 +885,7 @@ const ACTIVE_JOB = ["queued", "sent", "running"];
 type SessionRow = {
   id: string; device_id: number; user_id: number; mode: "unattended" | "prompt"; reason: string | null; status: string; error: string | null; created_at: string;
   armed_at: string | null; launched_at: string | null; connected_at: string | null; ended_at: string | null; peer_ip: string | null; peer_name: string | null;
+  guest_link_id?: string; ends_at?: string;
 };
 function session(d: DemoDevice, user: { id: number }, mode: SessionRow["mode"], reason: string | null, status: string, created: string, minutes: number, error: string | null = null): SessionRow {
   const connected = status === "ended" ? after(created, 35) : null;
@@ -907,6 +908,53 @@ const sessions: SessionRow[] = [
   session(BWL_WS101, JORDAN, "unattended", "Label printer driver", "ended", daysAgo(3.3), 18),
   session(SRA_LT201, PRIYA, "prompt", "VPN does not connect from home", "ended", daysAgo(6.2), 27),
 ];
+// Guest links (docs/remote-access.md "Guest access"): a vendor's support connected to the imaging PC now, a payroll
+// vendor's link not used yet, and one that was used two days ago. Fictional vendors.
+type GuestLinkRow = {
+  id: string; device_id: number; created_by: number; guest_name: string; guest_org: string | null; guest_email: string | null; reason: string;
+  message: string | null; device_label: string; access: "prompt" | "unattended"; control: boolean; clipboard: boolean; file_transfer: boolean; audio: boolean;
+  session_minutes: number; max_sessions: number | null; sessions_used: number; expires_at: string; withdrawn_at: string | null; opened_count: number;
+  first_opened_at: string | null; last_opened_at: string | null; last_opened_ip: string | null; created_at: string;
+};
+const imagingGuest: GuestLinkRow = {
+  id: guid("guest:imaging"), device_id: HVD_WS101.id, created_by: MARCUS.id, guest_name: "Sam Ortiz", guest_org: "Clearview Imaging", guest_email: "support@clearview-imaging.example",
+  reason: "Sensor driver update after the imaging bridge upgrade", message: "Thanks for looking at this. Dr. Hale's office is expecting you around 2 PM.",
+  device_label: "Operatory 1 PC", access: "prompt", control: true, clipboard: true, file_transfer: true, audio: false, session_minutes: 180, max_sessions: null,
+  sessions_used: 1, expires_at: hoursAgo(-20), withdrawn_at: null, opened_count: 2, first_opened_at: hoursAgo(1.2), last_opened_at: minutesAgo(27),
+  last_opened_ip: "198.51.100.23", created_at: hoursAgo(4),
+};
+const guestLinks: GuestLinkRow[] = [
+  imagingGuest,
+  {
+    id: guid("guest:payroll"), device_id: SRA_WS102.id, created_by: PRIYA.id, guest_name: "Dana Kim", guest_org: "Ledgerline Payroll", guest_email: null,
+    reason: "Payroll export fails after the year-end update", message: null, device_label: "SRA-WS-102", access: "unattended", control: true, clipboard: false,
+    file_transfer: false, audio: false, session_minutes: 60, max_sessions: 1, sessions_used: 0, expires_at: hoursAgo(-18), withdrawn_at: null, opened_count: 0,
+    first_opened_at: null, last_opened_at: null, last_opened_ip: null, created_at: hoursAgo(6),
+  },
+  {
+    id: guid("guest:dispatch"), device_id: BWL_LT202.id, created_by: JORDAN.id, guest_name: "Chris Patel", guest_org: "Routewise Dispatch", guest_email: null,
+    reason: "Dispatch board training", message: null, device_label: "BWL-LT-202", access: "prompt", control: false, clipboard: false, file_transfer: false, audio: true,
+    session_minutes: 180, max_sessions: 1, sessions_used: 1, expires_at: daysAgo(1.5), withdrawn_at: null, opened_count: 1, first_opened_at: daysAgo(2.1),
+    last_opened_at: daysAgo(2.1), last_opened_ip: "203.0.113.88", created_at: daysAgo(2.4),
+  },
+];
+// The imaging vendor's session: connected 25 minutes ago, 3 hours long.
+const guestSession: SessionRow = {
+  id: guid("session:guest:imaging"), device_id: HVD_WS101.id, user_id: 0, mode: "prompt", reason: imagingGuest.reason, status: "connected", error: null,
+  created_at: minutesAgo(26), armed_at: minutesAgo(25.9), launched_at: minutesAgo(25.8), connected_at: minutesAgo(25), ended_at: null,
+  peer_ip: "198.51.100.23", peer_name: "CLEARVIEW-SUP7", guest_link_id: imagingGuest.id, ends_at: after(minutesAgo(26), 180 * 60),
+};
+sessions.unshift(guestSession);
+const guestLinkRow = (l: GuestLinkRow) => {
+  const d = devById(l.device_id)!;
+  const live = sessions.find((s) => s.guest_link_id === l.id && ["arming", "armed", "launched", "connected"].includes(s.status));
+  const state = l.withdrawn_at ? "withdrawn" : Date.parse(l.expires_at) <= Date.now() ? "expired" : l.max_sessions !== null && l.sessions_used >= l.max_sessions ? "used" : "active";
+  return {
+    ...l, device_name: d.hostname, client_id: d.client_id, client_name: d.client_name, created_by_name: userById(l.created_by)?.name ?? "", created_via: "technician",
+    withdrawn_by_name: null, withdrawn_reason: null, state,
+    live_session: live ? { id: live.id, status: live.status, mode: live.mode, connected_at: live.connected_at, ends_at: live.ends_at, peer_ip: live.peer_ip, reconnecting: false } : null,
+  };
+};
 const chats: Record<string, { sender: "technician" | "user"; sender_name: string; body: string; offset: number }[]> = {
   [outlookHelp.id]: [
     { sender: "technician", sender_name: PRIYA.name, body: "Hi, this is Priya from Brightline IT. I'm connected now and will look at Outlook.", offset: 40 },
@@ -918,6 +966,7 @@ const sessionRow = (s: SessionRow) => {
   const d = devById(s.device_id)!;
   return {
     ...s, device_name: d.hostname, client_id: d.client_id, client_name: d.client_name, user_name: userById(s.user_id)?.name ?? null,
+    guest: s.guest_link_id ? (({ guest_name, guest_org, created_by }) => ({ name: guest_name, org: guest_org, invited_by: userById(created_by)?.name ?? "" }))(guestLinks.find((l) => l.id === s.guest_link_id)!) : null,
     chat_count: chats[s.id]?.length ?? 0, no_answer: false,
     reconnecting: s === dropped && !!s.ended_at && Date.now() - Date.parse(s.ended_at) < 3 * 60_000,
   };
@@ -2006,6 +2055,10 @@ export function register() {
     effective_key: btoa(String.fromCharCode(...Array.from({ length: 32 }, (_, i) => hash(i, "remote-key") % 256))),
     key_source: "file", api_url: "https://kajigger.brightline-it.example", token_public_key: null, ready: true, not_ready_reason: null, devices_pending: 0,
     devices_pending_offline: 0, config_changed_at: daysAgo(40),
+    guest: {
+      enabled: true, url: "", effective_url: "https://kajigger.brightline-it.example", max_link_days: 7, notify_channels: true, ready: true, not_ready_reason: null,
+      warnings: [], default_session_minutes: 180, max_session_minutes: 720, warn_minutes: 15,
+    },
     packages: {
       remote: { version: REMOTE_VERSION, sha256: hash("remote-pkg").toString(16).padStart(8, "0").repeat(8), size: 6_291_456, created_at: daysAgo(14) },
       viewer: { version: REMOTE_VERSION, sha256: hash("viewer-pkg").toString(16).padStart(8, "0").repeat(8), size: 7_340_032, created_at: daysAgo(14) },
@@ -2014,7 +2067,9 @@ export function register() {
   get("/rmm/remote/sessions", (c) => {
     const status = c.query.get("status");
     const statuses = status === "open" ? ["arming", "armed", "launched", "connected"] : status ? status.split(",") : null;
-    const rows = sessions.map(sessionRow).filter((s) => inClient(c, s.client_id) && (!qNum(c, "device_id") || s.device_id === qNum(c, "device_id")) && (!statuses || statuses.includes(s.status)))
+    const guest = c.query.get("guest");
+    const rows = sessions.map(sessionRow).filter((s) => inClient(c, s.client_id) && (!qNum(c, "device_id") || s.device_id === qNum(c, "device_id")) && (!statuses || statuses.includes(s.status))
+      && (!guest || (guest === "true") === !!s.guest_link_id))
       .sort(byNewest("created_at"));
     return paged(rows, c);
   });
@@ -2026,6 +2081,20 @@ export function register() {
     }));
     return { items, total: items.length };
   });
+  // Guest links
+  get("/rmm/remote/guest-links", (c) => {
+    const state = c.query.get("state");
+    const text = qText(c);
+    const rows = guestLinks.map(guestLinkRow).filter((l) => inClient(c, l.client_id) && (!qNum(c, "device_id") || l.device_id === qNum(c, "device_id"))
+      && (!state || (state === "live" ? !!l.live_session : l.state === state))
+      && (!text || `${l.guest_name} ${l.guest_org ?? ""} ${l.reason} ${l.device_name}`.toLowerCase().includes(text)))
+      .sort(byNewest("created_at"));
+    return paged(rows, c);
+  });
+  get("/rmm/remote/guest-links/:id", (c) => guestLinkRow(find(guestLinks, c.params.id!, "guest link")));
+  on("POST", "/rmm/devices/:id/guest-links", () => { throw unavailable("Guest links"); });
+  on("POST", "/rmm/remote/guest-links/:id/withdraw", () => { throw unavailable("Guest links"); });
+  on("POST", "/rmm/remote/guest-links/:id/extend", () => { throw unavailable("Guest links"); });
   on("POST", "/rmm/remote/sessions/:id/end", () => { throw unavailable("Remote control"); });
   on("POST", "/rmm/remote/sessions/:id/launch", () => { throw unavailable("Remote control"); });
   on("POST", "/rmm/remote/sessions/:id/transfer", () => { throw unavailable("File transfer"); });

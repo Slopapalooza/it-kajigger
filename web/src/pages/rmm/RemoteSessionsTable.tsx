@@ -67,7 +67,12 @@ export function RemoteSessionsTable({ list, showDevice, showClient, toolbar, fil
       cell: (s: RemoteSession) => <DeviceWithClient id={s.device_id} clientId={s.client_id} name={s.device_name} clientName={showClient ? s.client_name : undefined} />,
     } satisfies Column<RemoteSession>] : []),
     ...(showDevice && showClient ? [{ key: "client_name", header: "Client", className: clientColumn, cell: (s: RemoteSession) => <ClientLink id={s.client_id} name={s.client_name} /> } satisfies Column<RemoteSession>] : []),
-    { key: "user_name", header: "Technician", className: "hidden xl:table-cell", cell: (s) => (s.user_name ? <span className="whitespace-nowrap text-ink-900">{s.user_name}</span> : dash) },
+    {
+      key: "user_name", header: "Technician", className: "hidden xl:table-cell",
+      cell: (s) => (s.guest
+        ? <Tooltip content={`Guest, invited by ${s.guest.invited_by}`}><span className="whitespace-nowrap text-ink-900"><Badge tone="purple">Guest</Badge> {s.guest.org ? `${s.guest.name} (${s.guest.org})` : s.guest.name}</span></Tooltip>
+        : s.user_name ? <span className="whitespace-nowrap text-ink-900">{s.user_name}</span> : dash),
+    },
     {
       key: "mode", header: "Mode",
       help: "Unattended connects without asking anyone. Asked the user means the signed-in user had to accept the session on the device first. The device's policy decides which are allowed.",
@@ -112,7 +117,7 @@ export function RemoteSessionsTable({ list, showDevice, showClient, toolbar, fil
           {!!s.chat_count && <RemoteChatButton session={s} />}
           {canWrite && isSessionLive(s) && (
             <>
-              <TransferFilesButton session={s} />
+              {!s.guest_link_id && <TransferFilesButton session={s} />}
               <Button size="sm" icon={CircleStop} onClick={() => void end(s)}>{s.status === "connected" || s.reconnecting ? "End" : "Cancel"}</Button>
             </>
           )}

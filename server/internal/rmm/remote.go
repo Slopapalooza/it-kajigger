@@ -51,7 +51,18 @@ type remoteSettings struct {
 	// ConfigChangedAt is when something devices write into the module last changed here (turned on or off, an address,
 	// the server key, the device token check). Devices whose last report is older have not confirmed it yet.
 	ConfigChangedAt *time.Time `json:"config_changed_at,omitempty"`
+
+	// Guest access (remote_guest.go). GuestEnabled lets technicians make guest links; it is off until an administrator
+	// turns it on, and only while DeviceTokenCheck is on. GuestURL is the https address guest links use when it is not
+	// the server address. Nothing here is written into the module.
+	GuestEnabled        bool   `json:"guest_enabled"`
+	GuestURL            string `json:"guest_url"`
+	GuestMaxLinkDays    int    `json:"guest_max_link_days"`
+	GuestNotifyChannels *bool  `json:"guest_notify_channels,omitempty"`
 }
+
+// guestNotifyChannels says whether the alert channels hear about guest sessions (default on).
+func (s remoteSettings) guestNotifyChannels() bool { return s.GuestNotifyChannels == nil || *s.GuestNotifyChannels }
 
 // remotePackage is a published build of the module ("remote") or the technician viewer ("viewer").
 type remotePackage struct {
@@ -185,6 +196,9 @@ func (m *module) loadRemoteSettings(ctx context.Context) (remoteSettings, error)
 	}
 	if s.SessionTTLSeconds < 30 || s.SessionTTLSeconds > 600 {
 		s.SessionTTLSeconds = remoteDefaultTTL
+	}
+	if s.GuestMaxLinkDays < 1 || s.GuestMaxLinkDays > guestMaxLinkDaysLimit {
+		s.GuestMaxLinkDays = guestDefaultMaxLinkDays
 	}
 	return s, nil
 }
@@ -383,7 +397,8 @@ func (m *module) remoteSettingsView(ctx context.Context) (map[string]any, error)
 		return nil, err
 	}
 	s := ri.Settings
-	return map[string]any{
+	guest := m.guestSettingsView(ctx, ri)
+	return map[string]any{"guest": guest,
 		"devices_pending": pending, "devices_pending_offline": pendingOffline, "config_changed_at": s.ConfigChangedAt,
 		"enabled": s.Enabled, "rendezvous_address": s.RendezvousAddress, "relay_address": s.RelayAddress,
 		"server_key": s.ServerKey, "session_ttl_seconds": s.SessionTTLSeconds, "device_token_check": s.DeviceTokenCheck,
@@ -444,6 +459,11 @@ func (m *module) putRemoteSettings(w http.ResponseWriter, r *http.Request) error
 		ServerKey         *string `json:"server_key"`
 		SessionTTLSeconds *int    `json:"session_ttl_seconds"`
 		DeviceTokenCheck  *bool   `json:"device_token_check"`
+
+		GuestEnabled        *bool   `json:"guest_enabled"`
+		GuestURL            *string `json:"guest_url"`
+		GuestMaxLinkDays    *int    `json:"guest_max_link_days"`
+		GuestNotifyChannels *bool   `json:"guest_notify_channels"`
 	}
 	if err := httpx.Decode(r, &in); err != nil {
 		return err
@@ -505,10 +525,24 @@ func (m *module) putRemoteSettings(w http.ResponseWriter, r *http.Request) error
 		s.Enabled = *in.Enabled
 		changed = append(changed, map[bool]string{true: "turned on", false: "turned off"}[s.Enabled])
 	}
+	guestWasOn := s.GuestEnabled
+	guestChanged, err := applyGuestSettings(&s, in.GuestEnabled, in.GuestURL, in.GuestMaxLinkDays, in.GuestNotifyChannels)
+	if err != nil {
+		return err
+	}
+	if s.GuestEnabled && !s.DeviceTokenCheck {
+		// The device itself must verify every guest's session token (docs/plans/guest-remote-access.md, 6.2).
+		if guestWasOn {
+			return httpx.BadRequest("Guest access needs \"Devices check session tokens\". Turn guest access off first.")
+		}
+		return httpx.BadRequest("Guest access needs \"Devices check session tokens\" to be on, so each device checks a guest's session token itself.")
+	}
+	changed = append(changed, guestChanged...)
 	if len(changed) > 0 {
-		// Everything but the session time limit is written into the module (the agent's configuration hash).
+		// Everything but the session time limit and the guest settings is written into the module (the agent's
+		// configuration hash).
 		for _, c := range changed {
-			if c != "session_ttl_seconds" {
+			if c != "session_ttl_seconds" && !strings.HasPrefix(c, "guest ") {
 				now := time.Now()
 				s.ConfigChangedAt = &now
 				break
@@ -519,6 +553,10 @@ func (m *module) putRemoteSettings(w http.ResponseWriter, r *http.Request) error
 		}
 		m.a.Audit(r, "update", "settings", remoteSettingKey, 0, "Remote access settings changed: "+strings.Join(changed, ", "))
 		m.remoteSettingsChanged()
+		if guestWasOn && !s.GuestEnabled {
+			// Links stop working at once, and so do the sessions they started.
+			m.endGuestSessions(context.WithoutCancel(ctx), guestEndFilter{}, "Guest access was turned off for this server.")
+		}
 	} else {
 		m.invalidateRemote()
 	}
@@ -570,6 +608,9 @@ type remotePolicy struct {
 	Clipboard    bool
 	FileTransfer bool
 	Audio        bool
+	// GuestLinks lets technicians invite guests to devices under the policy (remote_guest.go). Default on: the
+	// instance setting is the opt-in.
+	GuestLinks bool
 }
 
 var remoteAccessModes = map[string]bool{"unattended": true, "prompt": true, "prompt_if_signed_in": true}
@@ -579,7 +620,7 @@ var remoteAccessModes = map[string]bool{"unattended": true, "prompt": true, "pro
 func (pc *PolicyConfig) remote() remotePolicy {
 	orTrue := func(b *bool) bool { return b == nil || *b }
 	rp := remotePolicy{Enabled: pc.Remote.Enabled, Access: pc.Remote.Access, Clipboard: orTrue(pc.Remote.Clipboard),
-		FileTransfer: orTrue(pc.Remote.FileTransfer), Audio: orTrue(pc.Remote.Audio)}
+		FileTransfer: orTrue(pc.Remote.FileTransfer), Audio: orTrue(pc.Remote.Audio), GuestLinks: orTrue(pc.Remote.Guest.Links)}
 	if !remoteAccessModes[rp.Access] {
 		rp.Access = "prompt_if_signed_in"
 	}

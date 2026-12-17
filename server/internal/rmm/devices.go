@@ -617,6 +617,9 @@ func (m *module) setIsolation(ctx context.Context, r *http.Request, id int64, is
 	m.a.LogActivity(ctx, app.Activity{DeviceID: id, UserID: u.ID, Kind: "lockdown.requested", Severity: "warning",
 		Message: fmt.Sprintf("%s by %s%s", verb, u.Name, map[bool]string{true: ": " + reason, false: ""}[reason != ""])})
 	m.hub.sendTo(id, map[string]any{"type": "state", "isolation_desired": isolate, "isolation_reason": reason})
+	if isolate {
+		m.endGuestSessions(context.WithoutCancel(ctx), guestEndFilter{deviceID: id}, "The device was isolated, which ends guest sessions.")
+	}
 	return nil
 }
 

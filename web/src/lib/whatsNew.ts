@@ -18,6 +18,24 @@ export type WhatsNewRelease = { version: string; items: WhatsNewItem[] };
 
 export const WHATS_NEW: WhatsNewRelease[] = [
   {
+    version: "0.1.20",
+    items: [
+      {
+        title: "Invite a guest to remote control",
+        body: "Let someone outside the company, such as a software vendor's support, see or control one device: Invite a guest on the device's page makes a link that works until it expires. You choose whether the person at the computer has to accept. Sessions last up to 3 hours unless you pick otherwise, and the guest is warned 15 minutes before the end.",
+        to: "/guest-links",
+        link: "Open Guest links",
+      },
+      {
+        title: "Turn on guest access",
+        body: "Guest links stay off until an administrator turns them on under Remote access, which also says what guests outside your network need to reach the guest page. Each policy can still turn guest links off for its devices.",
+        to: "/admin/remote-access",
+        link: "Open Remote access",
+        admin: true,
+      },
+    ],
+  },
+  {
     version: "0.1.19",
     items: [
       {

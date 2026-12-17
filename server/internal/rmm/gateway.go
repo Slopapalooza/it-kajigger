@@ -644,6 +644,12 @@ func (m *module) agentDownload(w http.ResponseWriter, r *http.Request) error {
 	if !releaseComponents[component] {
 		return httpx.NotFound("agent build")
 	}
+	return m.serveRelease(w, r, component)
+}
+
+// serveRelease sends the newest active build of a component for the os and arch in the query (default windows,
+// x86_64), or the version the query names.
+func (m *module) serveRelease(w http.ResponseWriter, r *http.Request, component string) error {
 	osName, arch := r.URL.Query().Get("os"), r.URL.Query().Get("arch")
 	if osName == "" {
 		osName = "windows"

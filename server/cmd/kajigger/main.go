@@ -144,6 +144,12 @@ func run() error {
 	r.Route("/agent/v1", func(ag chi.Router) { rmm.MountAgent(ag, a) })
 	// What the ITKJ Remote module and the rendezvous server call (no sign-in; see docs/api/rmm.md).
 	r.Route("/remote/v1", func(rm chi.Router) { rmm.MountRemote(rm, a) })
+	// The guest page and its API (guest remote access, docs/api/rmm.md "Guest links"): public, no sign-in, and nothing of
+	// the technician app, so a reverse proxy can publish /guest/ on its own.
+	r.Route("/guest", func(g chi.Router) {
+		g.Route("/v1", func(gv chi.Router) { rmm.MountGuest(gv, a) })
+		g.Get("/*", ui.serveGuest)
+	})
 
 	r.Get("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		if err := pool.Ping(r.Context()); err != nil {
@@ -217,7 +223,10 @@ func securityHeaders(next http.Handler) http.Handler {
 		// The UI loads only its own code plus Stripe.js on the public invoice page. frame-src also names the
 		// ITKJ Remote Viewer's link scheme: the Remote control dialog opens the viewer by pointing a hidden frame
 		// at the launch link, and without the scheme here the browser drops that navigation without a word.
-		if !strings.HasPrefix(r.URL.Path, "/api/") && !strings.HasPrefix(r.URL.Path, "/agent/") {
+		if r.URL.Path == "/guest" || strings.HasPrefix(r.URL.Path, "/guest/") {
+			// The guest page has a stricter policy of its own (rmm.GuestPageCSP).
+			rmm.GuestHeaders(h)
+		} else if !strings.HasPrefix(r.URL.Path, "/api/") && !strings.HasPrefix(r.URL.Path, "/agent/") {
 			h.Set("Content-Security-Policy", "default-src 'self'; script-src 'self' https://js.stripe.com; "+
 				"frame-src https://js.stripe.com https://hooks.stripe.com https://*.stripe.com "+rmm.RemoteViewerScheme+":; connect-src 'self' https://api.stripe.com https://*.stripe.com; "+
 				"img-src 'self' data: blob: https://*.stripe.com; style-src 'self' 'unsafe-inline'; font-src 'self' data:; "+

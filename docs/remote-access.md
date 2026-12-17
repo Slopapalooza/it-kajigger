@@ -750,6 +750,72 @@ build. The two client patches apply to the pinned upstream with the other 104, a
 CI with all 106; the viewer's new retry rule passes its unit test. None of it has been tried with a real device and
 viewer yet: see the acceptance test rows added on this date.
 
+## Guest access (2026-12-17)
+
+Someone outside the company, such as a software vendor's support or a trainer, can see or control one device for a
+while, without an account: a technician makes a link, the guest opens it, downloads ITKJ Remote Viewer from its page,
+and starts a session. The plan, with the reasoning and the later stages, is `docs/plans/guest-remote-access.md`; the
+API is "Guest links" in `docs/api/rmm.md`.
+
+### Setting it up
+
+1. **Administration › Remote access › Guest access**: turn it on. It needs **Devices check session tokens**, because a
+   guest's token is what limits them to one device and one session. Guest access is off until an administrator turns
+   it on.
+2. **Guest page address**: where links point. Empty means the server's address. Guests need an https address they
+   can reach from the internet; a reverse proxy can publish `/guest/` alone, since the page, its files, and its API
+   all live under it. The card lists what would stop guests outside the network: an http address, a private host
+   name, a rendezvous address guests cannot reach, a viewer signed with the server's own certificate.
+3. **The rendezvous and relay servers** must be reachable from the guest's network (TCP 21115-21117, UDP 21116) under
+   the rendezvous address devices are given.
+4. **Longest a link may last**: 7 days unless you change it (1 to 30).
+5. Technicians need the permission **Invite guests to remote control**. Every role that had Remote control got it
+   when the server was updated; take it away where guests should not be invited.
+6. Each policy can turn **Guest links** off for its devices (Policies › Remote access). It is on by default.
+
+### Making a link
+
+**Invite a guest** in a device's menu asks for the guest's name, organization, and email, the reason (in the audit
+log), a message for the guest, and:
+
+- **When the guest connects**: the person at the computer accepts each session, or the guest connects without asking
+  where the device's policy allows that. A link never allows more than the policy: under a policy that asks, every
+  guest session asks; under one that asks only while someone is signed in, an "unattended" link still asks while
+  someone is.
+- **What the guest can do**: see and control, or see only; clipboard, file transfer, and audio where the policy allows
+  them (off unless chosen).
+- **How long a session lasts**: 3 hours unless you pick otherwise (30 minutes to 12 hours). The guest's page warns 15
+  minutes before the end.
+- **How long the link works**: 1 day unless you pick otherwise, up to the server's longest.
+- **One session only**: on by default for links that connect without asking.
+
+The link is shown once, with Copy, and can be emailed to the guest right away. Only a hash of its secret is kept, so
+nobody can read it again: if it gets lost, withdraw it and make another. The secret is after the `#`, which browsers
+never send to a server.
+
+### While a guest is connected
+
+- The device's page shows who is connected and until when, the session list marks the session as a guest's, and
+  **Guest links** (under Remote sessions) lists every link with its state and session. End the session, or withdraw
+  or extend the link, from either.
+- The link's maker gets an email when the guest connects, and the alert channels are told unless an administrator
+  turned that off.
+- The session ends by itself at its time limit, and when the link is withdrawn or expires, guest access is turned off,
+  the policy stops allowing guest links, or the device is isolated.
+- A guest never replaces another session: while a technician is connected (or reconnecting), the guest is asked to try
+  later. A second viewer that connects with the guest's launch link from another address is closed.
+- The audit log has every link made, withdrawn, extended, or emailed, and every guest session under the guest's name,
+  with the address it came from. The device's activity shows when the link's page was first opened from each address.
+
+### Limits of this release
+
+- The guest installs today's viewer (1.5.3-itkj.11), which needs administrator rights on their computer. A per-user
+  install, and the warning and end time inside the viewer and on the device, are stage 2 of the plan.
+- The device's Accept prompt and connection window show the guest's name ("Guest: Pat Smith, Acme Payroll"), from the
+  session token, but no Guest badge yet (stage 2).
+- The guest page's rate limits are kept in memory per server process.
+- Not tried with a real device and a guest's viewer yet.
+
 ## Rolling back
 
 Roll back in the reverse order of the upgrade (rendezvous and relay, then the module and viewer release, then

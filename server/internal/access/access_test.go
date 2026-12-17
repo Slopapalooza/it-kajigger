@@ -154,15 +154,17 @@ func TestCheckRoute(t *testing.T) {
 }
 
 func TestRecordID(t *testing.T) {
-	var tickets, devices, sessions recordRoute
+	var tickets, devices, sessions, guestLinks recordRoute
 	for _, rr := range recordRoutes {
-		switch rr.pattern[0] + "/" + rr.pattern[1] {
-		case "tickets/{id}":
+		switch strings.Join(rr.pattern[:min(3, len(rr.pattern))], "/") {
+		case "tickets/{id}", "tickets/{id}/**":
 			tickets = rr
-		case "rmm/devices":
+		case "rmm/devices/{id}":
 			devices = rr
-		case "rmm/remote":
+		case "rmm/remote/sessions":
 			sessions = rr
+		case "rmm/remote/guest-links":
+			guestLinks = rr
 		}
 	}
 	for _, c := range []struct {
@@ -179,6 +181,8 @@ func TestRecordID(t *testing.T) {
 		{devices, "/rmm/devices", "", false},
 		{sessions, "/rmm/remote/sessions/ab-12/chat", "ab-12", true},
 		{sessions, "/rmm/remote/settings", "", false},
+		{guestLinks, "/rmm/remote/guest-links/0b9c/withdraw", "0b9c", true},
+		{guestLinks, "/rmm/remote/guest-links", "", false},
 	} {
 		id, ok := c.rr.recordID(split(c.path))
 		if id != c.id || ok != c.ok {

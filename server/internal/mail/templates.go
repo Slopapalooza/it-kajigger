@@ -218,6 +218,26 @@ var Templates = []Template{
 		Required: []string{"link"},
 	},
 	{
+		Key: "remote_guest_invite", Name: "Guest remote access invitation", Group: "Remote access",
+		Description: "Sent when a technician makes a guest link for remote access and chooses to email it to the guest. The link works until it expires.",
+		Subject:     "{{company_name}}: remote access to {{computer}}",
+		Body: "Hello {{guest_name}},\n\n{{invited_by}} at {{company_name}} invited you to connect to {{computer}} with ITKJ Remote.\n" +
+			"{{#message}}\n{{message}}\n{{/message}}\n" +
+			"Open this link to get ITKJ Remote Viewer and start the session. It works until {{expires}}:\n\n{{link}}\n\n" +
+			"The page is on {{host}}. If a link that claims to come from us points anywhere else, do not open it, and contact " +
+			"{{company_name}}{{#company_phone}} at {{company_phone}}{{/company_phone}}.\n",
+		Placeholders: []Placeholder{
+			{"guest_name", "The guest's name", "Pat Smith"},
+			{"invited_by", "The technician who made the link", "Dana Whitfield"},
+			{"computer", "The computer's name as the guest sees it", "Front desk PC"},
+			{"message", "The technician's message to the guest (may be empty)", "Please look at the label printer settings."},
+			{"expires", "When the link expires", "December 18, 2026 at 3:00 PM UTC"},
+			{"link", "The guest link", "https://rmm.northwind.example/guest/#sample"},
+			{"host", "The host name the link points to", "rmm.northwind.example"},
+		},
+		Required: []string{"link"},
+	},
+	{
 		Key: "alert", Name: "Alert notification", Group: "Alerts",
 		Description: "Sent by email notification channels (Administration › Alert notifications) for alerts at or above the channel's severity.",
 		Subject:     "[{{severity_upper}}] {{title}}{{#device}} on {{device}}{{/device}}",

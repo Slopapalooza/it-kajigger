@@ -26,6 +26,8 @@ type module struct {
 	signing    signingState
 	reportAuth remoteReportAuthState
 	ghost      *ghostState
+	// guestLimits are the guest API's rate limits (remote_guest_public.go).
+	guestLimits guestLimiter
 }
 
 var (
@@ -168,6 +170,12 @@ func Mount(pub, priv chi.Router, a *app.App) {
 		r.Post("/remote/sessions/{id}/launch", h(m.launchRemoteSession))
 		r.Post("/remote/sessions/{id}/transfer", h(m.transferRemoteSession))
 		r.Post("/remote/sessions/{id}/end", h(m.endRemoteSession))
+		// Guest links (remote_guest.go)
+		r.Post("/devices/{id}/guest-links", h(m.createGuestLink))
+		r.Get("/remote/guest-links", h(m.listGuestLinks))
+		r.Get("/remote/guest-links/{id}", h(m.getGuestLink))
+		r.Post("/remote/guest-links/{id}/withdraw", h(m.withdrawGuestLink))
+		r.Post("/remote/guest-links/{id}/extend", h(m.extendGuestLink))
 
 		// Ghost Shell (docs/ghost-shell.md)
 		r.Get("/devices/{id}/ghost", h(m.ghostEligibility))

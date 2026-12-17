@@ -6,7 +6,8 @@
   "license": "AGPL-3.0-only",
   "scripts": {
     "dev": "vite",
-    "build": "tsc -b && vite build",
+    "build": "tsc -b && vite build && vite build --config vite.guest.config.ts",
+    "dev:guest": "vite --config vite.guest.config.ts",
     "dev:demo": "vite --mode demo",
     "build:demo": "tsc -b && vite build --mode demo",
     "preview:demo": "vite preview --mode demo",

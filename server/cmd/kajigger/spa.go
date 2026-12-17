@@ -12,6 +12,7 @@ import (
 	"sync"
 
 	"kajigger/internal/config"
+	"kajigger/internal/rmm"
 	"kajigger/web"
 )
 
@@ -116,4 +117,35 @@ func (u *webUI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Check with the server every time, so an upgrade shows on the next load instead of after a hard refresh.
 	w.Header().Set("Cache-Control", "no-cache")
 	_, _ = w.Write(page)
+}
+
+// serveGuest serves the guest page (web/src/guest, built into dist/guest): its page for /guest/ and its own files under
+// /guest/assets/. Nothing of the technician app is served under /guest/, and nothing else falls back to the page.
+func (u *webUI) serveGuest(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.NotFound(w, r)
+		return
+	}
+	rmm.GuestHeaders(w.Header())
+	p := strings.TrimPrefix(strings.TrimPrefix(path.Clean(r.URL.Path), "/guest"), "/")
+	switch {
+	case p == "" || p == "index.html":
+		page, err := fs.ReadFile(u.root, "guest/index.html")
+		if err != nil {
+			http.Error(w, "The guest page has not been built. Run `npm run build` in web/ (see README).", http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache")
+		_, _ = w.Write(page)
+	case strings.HasPrefix(p, "assets/"):
+		if st, err := fs.Stat(u.root, "guest/"+p); err != nil || st.IsDir() {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		http.ServeFileFS(w, r, u.root, "guest/"+p)
+	default:
+		http.NotFound(w, r)
+	}
 }

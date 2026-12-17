@@ -58,7 +58,10 @@ var remoteSessionSelect = `select s.id::text as id, s.device_id, coalesce(d.disp
 		(select count(*) from remote_session_messages cm where cm.session_id = s.id) as chat_count,
 		(s.status = 'launched' and s.peer_ip is null and cardinality(s.conn_ids) = 0
 			and s.launched_at < now() - interval '` + strconv.Itoa(remoteNoAnswerSeconds) + ` seconds') as no_answer,
-		coalesce(s.status = 'ended' and s.reconnect_until > now() and s.password_enc is not null, false) as reconnecting
+		coalesce(s.status = 'ended' and s.reconnect_until > now() and s.password_enc is not null, false) as reconnecting,
+		s.guest_link_id::text as guest_link_id, s.ends_at,
+		(select row_to_json(g) from (select l.guest_name as name, l.guest_org as org, l.created_by_name as invited_by
+			from remote_guest_links l where l.id = s.guest_link_id) g) as guest
 	from remote_sessions s join devices d on d.id = s.device_id`
 
 func remoteConflict(code, msg string) *httpx.Error {
@@ -321,6 +324,12 @@ func (m *module) listRemoteSessions(w http.ResponseWriter, r *http.Request) erro
 	}
 	if v := r.URL.Query().Get("status"); v != "" {
 		add("s.status = any(string_to_array(?, ','))", v)
+	}
+	switch r.URL.Query().Get("guest") {
+	case "true":
+		where = append(where, "s.guest_link_id is not null")
+	case "false":
+		where = append(where, "s.guest_link_id is null")
 	}
 	if v := strings.TrimSpace(r.URL.Query().Get("q")); v != "" {
 		add(`(coalesce(d.display_name, d.hostname) ilike '%' || ? || '%' or d.hostname ilike '%' || ? || '%'
@@ -654,6 +663,7 @@ func (m *module) sweepRemoteSessions(ctx context.Context) {
 		m.a.LogActivity(ctx, app.Activity{DeviceID: s.deviceID, Kind: "remote.ended",
 			Message: "Remote control session closed after 12 hours without an end report", Data: map[string]any{"session_id": s.id}})
 	}
+	m.sweepGuestSessions(ctx)
 	m.sweepReconnects(ctx)
 }
 

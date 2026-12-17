@@ -191,6 +191,97 @@ function ConnectionCard({ settings }: { settings: RemoteSettings }) {
 }
 
 /** How many devices have not confirmed the current remote access settings yet: what to wait for before a rollback. */
+type GuestForm = { guest_enabled: boolean; guest_url: string; guest_max_link_days: number | undefined; guest_notify_channels: boolean };
+
+const guestFormOf = (s: RemoteSettings): GuestForm => ({
+  guest_enabled: !!s.guest?.enabled, guest_url: s.guest?.url ?? "", guest_max_link_days: s.guest?.max_link_days ?? 7,
+  guest_notify_channels: s.guest?.notify_channels ?? true,
+});
+
+/**
+ * Guest access: technicians with the permission make links that let someone outside the company see or control one
+ * device until the link expires (docs/remote-access.md "Guest access"). Off until an administrator turns it on.
+ */
+function GuestAccessCard({ settings }: { settings: RemoteSettings }) {
+  const qc = useQueryClient();
+  const { toast } = useFeedback();
+  const guest = settings.guest;
+  const saved = guestFormOf(settings);
+  const [form, setForm] = useState<GuestForm>(saved);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<unknown>(null);
+  const dirty = !isJsonEqual(form, saved);
+  useUnsavedGuard(dirty);
+  const savedJson = JSON.stringify(saved);
+  const lastSaved = useRef(saved);
+  useEffect(() => {
+    const before = lastSaved.current;
+    lastSaved.current = saved;
+    setForm((f) => (isJsonEqual(f, before) ? saved : f));
+  }, [savedJson]); // eslint-disable-line react-hooks/exhaustive-deps
+  if (!guest) return null;
+  const set = <K extends keyof GuestForm>(k: K, v: GuestForm[K]) => setForm((f) => ({ ...f, [k]: v }));
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    const days = form.guest_max_link_days;
+    if (days === undefined || !Number.isInteger(days) || days < 1 || days > 30) return setError(new Error("The longest a link may last must be between 1 and 30 days."));
+    const next: GuestForm = { ...form, guest_url: form.guest_url.trim() };
+    const changed = Object.fromEntries(Object.entries(next).filter(([k, v]) => v !== saved[k as keyof GuestForm]));
+    setBusy(true);
+    setError(null);
+    try {
+      await api.put("/rmm/remote/settings", changed);
+      await qc.invalidateQueries({ queryKey: KEY });
+      void qc.invalidateQueries({ queryKey: ["rmm-guest-links"] });
+      setForm(next);
+      toast(next.guest_enabled === saved.guest_enabled ? "Guest access settings saved" : next.guest_enabled ? "Guest access turned on" : "Guest access turned off; guest sessions were ended");
+    } catch (err) {
+      setError(new Error(errorMessage(err)));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Card title="Guest access" help="Links that let someone outside the company, such as a software vendor's support, see or control one device until the link expires. Technicians need the permission Invite guests to remote control, and the device's policy has to allow guest links.">
+      <form onSubmit={submit} className="space-y-4">
+        <Switch
+          checked={form.guest_enabled}
+          onChange={(v) => set("guest_enabled", v)}
+          disabled={!settings.device_token_check && !form.guest_enabled}
+          label={form.guest_enabled ? "Guest links are allowed" : "Guest links are off"}
+        />
+        {!settings.device_token_check && <p className="text-[13px] text-ink-500">Guest access needs "Devices check session tokens" (Connection) to be on: a guest's token is what limits them to one device, for one session.</p>}
+        <p className="text-[13px] text-ink-600">
+          Turning it off withdraws nothing, but every guest session ends at once and no link works until it is on again.
+        </p>
+        <Field label="Guest page address" hint={`Links point here. Empty: the server's address (${guest.effective_url}). Use an https address guests can reach, such as one only /guest/ is published on.`}>
+          <Input value={form.guest_url} onChange={(e) => set("guest_url", e.target.value)} placeholder={guest.effective_url} />
+        </Field>
+        <Field label="Longest a link may last" hint="Technicians pick less when they make a link. A link can be withdrawn at any time.">
+          <NumberInput value={form.guest_max_link_days} onChange={(v) => set("guest_max_link_days", v)} min={1} max={30} suffix="days" className="w-32" />
+        </Field>
+        <Switch
+          checked={form.guest_notify_channels}
+          onChange={(v) => set("guest_notify_channels", v)}
+          label="Tell the alert channels when a guest connects"
+          help="The technician who made the link always gets an email when the guest connects."
+        />
+        {guest.warnings.length > 0 && (
+          <ul className="space-y-1.5 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[13px] text-amber-900">
+            {guest.warnings.map((w) => <li key={w} className="flex gap-2"><AlertTriangle className="mt-0.5 size-3.5 shrink-0" />{w}</li>)}
+          </ul>
+        )}
+        {error != null && <ErrorNote error={error} />}
+        <div className="flex justify-end">
+          <Button variant="primary" type="submit" disabled={!dirty || busy}>Save</Button>
+        </div>
+      </form>
+    </Card>
+  );
+}
+
 function PendingDevices({ settings }: { settings: RemoteSettings }) {
   const pending = settings.devices_pending ?? 0;
   const offline = settings.devices_pending_offline ?? 0;
@@ -429,7 +520,10 @@ function RemoteAccessPage() {
         <>
           <StatusBanner settings={data} />
           <div className="mb-4 grid items-start gap-4 lg:grid-cols-[minmax(0,1fr)_360px]">
-            <ConnectionCard settings={data} />
+            <div className="space-y-4">
+              <ConnectionCard settings={data} />
+              <GuestAccessCard settings={data} />
+            </div>
             <div className="space-y-4">
               <TokenKeyCard settings={data} />
               <PortsCard />

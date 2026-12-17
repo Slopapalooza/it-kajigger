@@ -200,6 +200,7 @@ var rules = compile([]struct {
 	{write, "/rmm/devices/{}/software/failures/clear", p("devices.run", "devices.manage"), false},
 	{write, "/rmm/devices/{}/run", p("devices.run"), false},
 	{write, "/rmm/devices/{}/remote", p("remote.control"), false},
+	{write, "/rmm/devices/{}/guest-links", p("remote.guest"), false},
 	{write, "/rmm/devices/{}/bitlocker", p("devices.encrypt"), false},
 	{get, "/rmm/devices/{}/ghost", p("devices.view"), false},
 	{write, "/rmm/devices/{}/custom-fields/{}/reveal", p("credentials.reveal"), false},
@@ -245,6 +246,7 @@ var rules = compile([]struct {
 	{write, "/rmm/agent-updates/settings", p("admin"), false},
 	{write, "/rmm/remote/settings", p("admin"), false},
 	{get, "/rmm/remote/**", p("devices.view"), false},
+	{write, "/rmm/remote/guest-links/**", p("remote.guest"), false},
 	{write, "/rmm/remote/**", p("remote.control"), false},
 	{write, "/rmm/ghost/settings", p("admin"), false},
 	{write, "/rmm/ghost/{}/revoke", p("admin"), false},
@@ -458,6 +460,7 @@ var recordRoutes = compileRecords([]struct {
 	// UUID, "007" for a number) finds the same record here. A text comparison would miss those spellings, and a
 	// record that is not found is left to the handler, which would then serve it unchecked.
 	{"/rmm/remote/sessions/{id}/**", `select d.client_id from remote_sessions s join devices d on d.id = s.device_id where s.id = $1::text::uuid`, false},
+	{"/rmm/remote/guest-links/{id}/**", `select d.client_id from remote_guest_links l join devices d on d.id = l.device_id where l.id = $1::text::uuid`, false},
 	{"/rmm/ghost/{id}/**", `select client_id from ghost_workspaces where id = $1::text::bigint`, false},
 	{"/rmm/enrollment-tokens/{id}/**", `select client_id from enrollment_tokens where id = $1`, false},
 	{"/rmm/device-folders/{id}/**", `select client_id from device_folders where id = $1`, false},

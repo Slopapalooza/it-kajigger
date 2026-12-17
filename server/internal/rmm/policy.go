@@ -187,6 +187,10 @@ type PolicyConfig struct {
 		Clipboard    *bool  `json:"clipboard"`
 		FileTransfer *bool  `json:"file_transfer"`
 		Audio        *bool  `json:"audio"`
+		// Guest is guest access (remote_guest.go). Server-side only: applyRemote does not send it to agents.
+		Guest struct {
+			Links *bool `json:"links"`
+		} `json:"guest"`
 	} `json:"remote"`
 	AgentUpdate UpdatePolicy `json:"agent_update"`
 	// Ghost is Ghost Shell (acted on by the server; not sent to agents). Read it through resolved().

@@ -1166,6 +1166,8 @@ with `ITKJ Remote's program is not used: <reason>`, which the `remote_state` ans
   (prompt when someone is signed in, unattended otherwise).
 - `clipboard`, `file_transfer`, `audio` (default true): what a session may use. The agent writes them to the
   module's settings; the rendezvous server also enforces them per connection from the session token.
+- A policy's `remote` section may also hold `guest.links` (guest links, `docs/api/rmm.md`). Only the server reads
+  it; it is never sent to the agent, and nothing changes on the device for guests.
 - Whatever the policy says, the agent also writes `N` for `enable-terminal`, `enable-tunnel`, `enable-camera`,
   `enable-remote-printer`, `enable-remote-restart`, `enable-record-session`, and `enable-block-input`, and reads
   each one back: no session may use the module's terminal, open a TCP tunnel through the device, use its camera or

@@ -12,6 +12,7 @@ import GhostWorkspaces from "./ghost/GhostWorkspaces";
 import Devices from "./Devices";
 import Jobs from "./Jobs";
 import Patching from "./Patching";
+import GuestLinks from "./GuestLinks";
 import RemoteSessions from "./RemoteSessions";
 import SoftwareInventory from "./SoftwareInventory";
 
@@ -34,6 +35,7 @@ export function rmmRoutes() {
       <Route path="admin/backups" element={<BackupSettings />} />
       <Route path="software-inventory" element={<SoftwareInventory />} />
       <Route path="remote-sessions" element={<RemoteSessions />} />
+      <Route path="guest-links" element={<GuestLinks />} />
       <Route path="activity" element={<Activity />} />
       <Route path="jobs" element={<Jobs />} />
     </>

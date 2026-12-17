@@ -3,6 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import type { Tone } from "@/components/ui";
 import { api, type List } from "@/lib/api";
 import { fmtDateTime, fmtDuration, parseDate } from "@/lib/format";
+import type { GuestSettings } from "./guest";
 import type { Device, DeviceDetail, RemoteAccess } from "./types";
 
 export type RemoteMode = "unattended" | "prompt";
@@ -18,6 +19,10 @@ export type RemoteSession = {
   no_answer?: boolean;
   /** Ended because its connection dropped, and the viewer may still reconnect (for 3 minutes after the drop). */
   reconnecting?: boolean;
+  /** A guest session (guest.ts): who, through which link, and when it reaches its time limit. */
+  guest_link_id?: string | null;
+  guest?: { name: string; org: string | null; invited_by: string } | null;
+  ends_at?: string | null;
 };
 
 /** Why a launched session gets no answer from the device, most likely first (docs/api/rmm.md, `no_answer`). */
@@ -45,6 +50,7 @@ export type RemoteSettings = {
   /** Approved devices with ITKJ Remote that have not confirmed the current settings, and how many of them are offline. */
   devices_pending?: number; devices_pending_offline?: number; config_changed_at?: string | null;
   packages: { remote: RemotePackage | null; viewer: RemotePackage | null } | null;
+  guest?: GuestSettings;
 };
 
 export const REMOTE_SETTINGS_PATH = "/admin/remote-access";

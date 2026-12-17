@@ -628,6 +628,18 @@ func (m *module) remoteOpened(r *http.Request, src reportSource, rep remoteConnR
 	}
 	switch remoteConnEffect("open", s.status, s.serverEnded, 0) {
 	case connRemember:
+		// A guest session takes one viewer at a time: a connection from another address while it has one is someone
+		// else using the guest's launch link (remote_guest.go).
+		var isGuest bool
+		var conns int
+		var peerIP string
+		if err := m.a.DB.QueryRow(ctx, `select guest_link_id is not null, cardinality(conn_ids), coalesce(peer_ip, '') from remote_sessions
+			where id = $1::text::uuid`, s.id).Scan(&isGuest, &conns, &peerIP); err != nil {
+			return err
+		}
+		if guestSecondViewer(isGuest, conns, peerIP, rep.IP) {
+			return m.kickGuestConn(ctx, s, rep)
+		}
 		// A connection number belongs to one connection at a time. If another session of this module still
 		// holds this one, the module has restarted since and that connection is gone.
 		if rep.ConnID != "" {
@@ -635,7 +647,9 @@ func (m *module) remoteOpened(r *http.Request, src reportSource, rep remoteConnR
 				return err
 			}
 		}
-		_, err = m.a.DB.Exec(ctx, `update remote_sessions set peer_ip = coalesce(peer_ip, nullif($4, '')), `+rememberConn+`
+		// A guest session's viewer may come back from a new address while it has no connection (a reconnect).
+		_, err = m.a.DB.Exec(ctx, `update remote_sessions set peer_ip = case when guest_link_id is not null and cardinality(conn_ids) = 0
+				then coalesce(nullif($4, ''), peer_ip) else coalesce(peer_ip, nullif($4, '')) end, `+rememberConn+`
 			where id = $1::text::uuid and status = $5 and (status <> 'ended' or coalesce(reconnect_until, ended_at + interval '1 hour') > now())`,
 			s.id, rep.ConnID, remoteMaxConns, rep.IP, s.status)
 	case connKick:
@@ -651,12 +665,20 @@ func (m *module) remoteOpened(r *http.Request, src reportSource, rep remoteConnR
 func (m *module) remotePeer(r *http.Request, src reportSource, rep remoteConnReport) error {
 	ctx := r.Context()
 	s, err := m.sessionByConn(ctx, src, rep.ConnID)
+	byConn := s != nil
 	if s == nil && err == nil {
 		// Not "armed": see remoteOpened.
 		s, err = m.sessionWithoutConn(ctx, src, "launched", "connected")
 	}
 	if err != nil || s == nil {
 		return err
+	}
+	if !byConn {
+		// A second viewer of a guest session, which the device is being told to close (remote_guest.go), names nobody.
+		var kicked bool
+		if m.a.DB.QueryRow(ctx, `select $2 = any(kick_conns) from remote_sessions where id = $1::text::uuid`, s.id, rep.ConnID).Scan(&kicked) == nil && kicked {
+			return nil
+		}
 	}
 	peerName := nonEmpty(rep.PeerName, rep.PeerID)
 	effect := remoteConnEffect("peer", s.status, s.serverEnded, 0)
@@ -670,13 +692,13 @@ func (m *module) remotePeer(r *http.Request, src reportSource, rep remoteConnRep
 	default:
 		return nil
 	}
-	var peerIP string
+	var peerIP, guestLinkID string
 	// The password stays (sealed): the device is kept armed with it while the session is connected, so a dropped
 	// connection can come back (remote_reconnect.go).
 	err = m.a.DB.QueryRow(ctx, `update remote_sessions set status = 'connected', connected_at = coalesce(connected_at, now()), ended_at = null,
 			reconnect_until = null, error = null, peer_name = coalesce(nullif($2, ''), peer_name), `+strings.ReplaceAll(strings.ReplaceAll(rememberConn, "$2", "$4"), "$3", "$5")+`
 		where id = $1::text::uuid and status = $3 and (status <> 'ended' or coalesce(reconnect_until, ended_at + interval '1 hour') > now())
-		returning coalesce(peer_ip, '')`, s.id, peerName, s.status, rep.ConnID, remoteMaxConns).Scan(&peerIP)
+		returning coalesce(peer_ip, ''), coalesce(guest_link_id::text, '')`, s.id, peerName, s.status, rep.ConnID, remoteMaxConns).Scan(&peerIP, &guestLinkID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil // another report got there first
 	}
@@ -694,6 +716,9 @@ func (m *module) remotePeer(r *http.Request, src reportSource, rep remoteConnRep
 	m.a.Audit(r, "remote_connect", "remote_session", s.id, s.client(), "The device reported a remote control connection to "+s.deviceName+from)
 	m.a.LogActivity(ctx, app.Activity{ClientID: s.client(), DeviceID: s.deviceID, Kind: "remote.connected", Severity: "success",
 		Message: "Remote control " + verb + from, Data: map[string]any{"session_id": s.id, "peer_ip": peerIP, "peer_name": peerName}})
+	if effect == connConnect && guestLinkID != "" {
+		m.guestConnected(context.WithoutCancel(ctx), guestLinkID, s.id, peerIP)
+	}
 	m.keepArmed(ctx, s.id)
 	return nil
 }
@@ -751,8 +776,11 @@ func (m *module) remoteHeartbeat(w http.ResponseWriter, r *http.Request) error {
 			if err := m.dropLostConns(r, src, "", remoteLostGraceSeconds, func(c string) bool { return alive[c] }); err != nil {
 				return err
 			}
+			// A session the server ended closes all its connections; a guest session also closes a second viewer's (kick_conns).
 			rows, err := m.a.DB.Query(r.Context(), `select distinct c from remote_sessions s join devices d on d.id = s.device_id,
-				unnest(s.conn_ids) as c where s.disconnect_until > now() and `+remoteModuleMatch("$1", "$2"), src.moduleID, src.deviceID)
+				unnest(case when s.disconnect_until > now() then s.conn_ids else '{}' end
+					|| case when s.kick_until > now() then s.kick_conns else '{}' end) as c
+				where (s.disconnect_until > now() or s.kick_until > now()) and `+remoteModuleMatch("$1", "$2"), src.moduleID, src.deviceID)
 			if err != nil {
 				return err
 			}

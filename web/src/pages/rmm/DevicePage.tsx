@@ -3,6 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import {
   ChevronDown, ChevronLeft, Download, Lock, LockOpen, Monitor, Play, Power, RefreshCcw, RotateCw, ScanSearch, ShieldAlert, ShieldCheck, Ticket,
   Trash2, UserCheck, UserX, Wrench,
+  UserPlus,
 } from "lucide-react";
 import { useMemo, useState } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router";
@@ -26,6 +27,8 @@ import SoftwareTab from "./device/Software";
 import { LockdownDialog, MaintenanceDialog } from "./dialogs";
 import { GhostButton } from "./ghost/OpenGhost";
 import { devicesListBack } from "./lists";
+import { GuestInviteDialog } from "./GuestInviteDialog";
+import { GuestLiveBanner } from "./GuestLinks";
 import { RemoteControlButton, RemoteControlDialog } from "./RemoteControlDialog";
 import { Ago, Banner, ClientLink, DeviceBadges, deviceTypeIcon, deviceTypeOf, TabBar } from "./parts";
 import { deviceName, type DeviceDetail } from "./types";
@@ -96,6 +99,7 @@ export default function DevicePage() {
   const canRun = useCan("devices.run");
   const canIsolate = useCan("devices.isolate");
   const canRemote = useCan("remote.control");
+  const canGuest = useCan("remote.guest");
   const canGhost = useCan("ghost.use");
   const canTicket = useCan("tickets.edit");
   const canJit = useCan("jit.view");
@@ -105,7 +109,7 @@ export default function DevicePage() {
   const [sp, setSp] = useSearchParams();
   const tab = (TABS as readonly string[]).includes(sp.get("tab") ?? "") ? sp.get("tab")! : "overview";
   const [jobId, setJobId] = useState<number | null>(null);
-  const [dialog, setDialog] = useState<null | "run" | "lockdown" | "maintenance" | "delete" | "remote">(null);
+  const [dialog, setDialog] = useState<null | "run" | "lockdown" | "maintenance" | "delete" | "remote" | "guest">(null);
 
   const { data: device, error, isLoading } = useQuery({
     queryKey: ["rmm-device", id],
@@ -222,6 +226,7 @@ export default function DevicePage() {
         ? { label: "Release lockdown", icon: LockOpen, onSelect: ops.releaseLockdown }
         : { label: "Lockdown…", icon: Lock, danger: true, onSelect: ops.engageLockdown }] : []),
     ],
+    canGuest && device.remote?.policy_enabled ? [{ label: "Invite a guest…", icon: UserPlus, onSelect: () => setDialog("guest") }] : [],
     canTicket ? [{ label: "New ticket", icon: Ticket, onSelect: () => navigate(scope.forClient(device.client_id, `/tickets?new=1&device_id=${device.id}`)) }] : [],
     canManage ? [{ label: "Delete device…", icon: Trash2, danger: true, onSelect: ops.deleteDevice }] : [],
   ];
@@ -312,6 +317,7 @@ export default function DevicePage() {
           { id: "settings", label: "Settings" },
         ]}
       />
+      <GuestLiveBanner deviceId={device.id} />
       {tab === "overview" && <OverviewTab />}
       {tab === "details" && <DetailsTab />}
       {tab === "encryption" && <EncryptionTab />}
@@ -329,6 +335,7 @@ export default function DevicePage() {
       <MaintenanceDialog open={dialog === "maintenance"} onClose={() => setDialog(null)} targets={{ ids: [device.id], label: name }} />
       <DeleteDeviceDialog device={device} open={dialog === "delete"} onClose={() => setDialog(null)} />
       {dialog === "remote" && canRemote && <RemoteControlDialog device={device} onClose={() => { setDialog(null); ops.refresh(); }} />}
+      {dialog === "guest" && canGuest && <GuestInviteDialog device={device} onClose={() => setDialog(null)} />}
     </DeviceContext.Provider>
   );
 }

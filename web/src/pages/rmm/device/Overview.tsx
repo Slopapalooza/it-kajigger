@@ -18,6 +18,7 @@ import type { Alert } from "../types";
 import AgentUpdateCard from "./AgentUpdate";
 import { useDevice } from "./context";
 import { DesktopPreviewCard } from "./DesktopPreview";
+import { GuestLinksCard } from "../GuestLinks";
 import { RemoteSessionsCard } from "./RemoteSessions";
 import VolumesCard, { StopMonitoringDialog } from "./Volumes";
 import { DeviceBackupsCard } from "@/pages/backups";
@@ -217,6 +218,7 @@ export default function OverviewTab() {
         <VolumesCard />
         <DeviceBackupsCard deviceId={device.id} />
         <RemoteSessionsCard />
+        <GuestLinksCard deviceId={device.id} clientId={device.client_id} />
         <RecentActivity />
       </div>
       <div className="min-w-0 space-y-4">

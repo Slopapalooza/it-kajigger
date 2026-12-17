@@ -72,3 +72,9 @@ func (a *App) insertAuditMeta(ctx context.Context, uid *int64, uname *string, cl
 		slog.Warn("audit insert failed", "err", err)
 	}
 }
+
+// AuditGuest records an action by someone who is not a user (a guest using a remote access link): no user ID, the
+// guest's name as the actor, and the address the request came from.
+func (a *App) AuditGuest(r *http.Request, actor string, clientID int64, action, entityType string, entityID any, summary string, meta any) {
+	a.insertAuditMeta(context.WithoutCancel(r.Context()), nil, &actor, clientID, action, entityType, entityID, summary, httpx.ClientIP(r), meta)
+}

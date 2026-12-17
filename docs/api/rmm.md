@@ -1162,6 +1162,15 @@ installed whose last report says the module is not configured, or is older than 
 those are offline). An online device confirms a change within seconds; wait for `devices_pending` to equal
 `devices_pending_offline` after turning `device_token_check` off and before rolling the rendezvous server back.
 
+Guest access (see "Guest links"): `guest_enabled` (default false; needs `device_token_check`, and `device_token_check`
+cannot be turned off while it is on; turning it off ends every guest session), `guest_url` (the address links point
+to, https, no path; empty = the server's address), `guest_max_link_days` (the longest a link may last, 1 to 30, default
+7), `guest_notify_channels` (default true: tell the alert channels when a guest connects). None of them change the
+module's configuration. Read-only: `guest` = `{enabled, url, effective_url, max_link_days, notify_channels, ready,
+not_ready_reason, warnings, default_session_minutes, max_session_minutes, warn_minutes}`; `warnings` lists what keeps
+guests outside the network from connecting (an http address, a private host name, a private rendezvous address, a
+viewer signed with the server's own certificate).
+
 Packages are published like agent builds: `POST /rmm/agent-releases` with `component` = `remote` (the installer the
 agent runs on devices) or `viewer` (what technicians install), and are downloaded from
 `/agent/v1/download/{component}`.
@@ -1172,6 +1181,9 @@ Policy section `remote`: `{ enabled, access: "unattended" | "prompt" | "prompt_i
 audio }`. The server adds `server` and `package` when it sends the policy to an agent, and sends `enabled: false`
 while the instance is not `ready`. `server.token_key` is `token_public_key` while `device_token_check` is on and `""`
 otherwise (protocol section 9.1).
+
+`guest.links` (default true) allows guest links on the policy's devices. The server reads it and never sends it to
+the agent. While it is false, the devices' links read `paused` and their guest sessions end.
 
 ### Devices
 
@@ -1188,7 +1200,7 @@ the module is installed and running, and the device is online).
 | POST | `/rmm/remote/sessions/{id}/launch` | Only the technician who started it, only while `armed`, only once -> `{launch_url, viewer: {published, version, download_url}}`. The browser navigates to `launch_url`, which opens the viewer. The link carries the one-session password and a signed token for the rendezvous server, and is never stored or logged; a second call returns 409. |
 | POST | `/rmm/remote/sessions/{id}/transfer` | File transfer for a connected session. Only the technician who started it, only while it is `connected`, only when the device's policy allows file transfer, and only while the device is online. Arms the device again for the same session with a new one-session password, waits for the agent's answer (up to 30 seconds; usually about one), then -> `{launch_url, mode, viewer: {published, version, download_url}}`. `launch_url` is a `file-transfer` link (see "Session tokens") with a fresh token for the session; `mode` is the mode the device was armed in. Call it again whenever file transfer is needed again. Needs ITKJ Remote Viewer 1.5.3-itkj.10 or later. |
 | POST | `/rmm/remote/sessions/{id}/end` | Disarms the device and marks the session ended. |
-| GET | `/rmm/remote/sessions` | Filters `device_id`, `client_id`, `user_id`, `status`, `limit`, `offset`; newest first. |
+| GET | `/rmm/remote/sessions` | Filters `device_id`, `client_id`, `user_id`, `status`, `guest` (`true` or `false`), `limit`, `offset`; newest first. |
 | GET | `/rmm/remote/sessions/{id}/chat` | The session's chat, oldest first: `{items: [{id, sender, sender_name, body, sent_at, received_at}], total}`. `sender` is `technician` (sent from the viewer) or `user` (typed at the device); `sender_name` is the session's technician for a technician's message and the signed-in Windows user for a reply; `sent_at` is when the device saw the message (its clock, when that is within minutes of the server's). |
 | GET | `/rmm/remote/viewer` | `{published, version, size, download_url, scheme}` for the "Install the viewer" prompt. |
 
@@ -1280,6 +1292,66 @@ feed (kinds `remote.requested`, `remote.launched`, `remote.transfer`, `remote.co
 `remote_disconnect`, `remote_end` on entity type `remote_session`). A `transfer` the device could not be armed for is
 a `remote.failed` entry with `data.file_transfer = true`; the session itself is not changed. The password, the token,
 and the launch link never appear in either.
+
+### Guest links
+
+A guest link lets someone outside the company, such as a software vendor's support, see or control one device
+through ITKJ Remote until the link expires. The guest opens the link in a browser, downloads ITKJ Remote Viewer from
+the page, and starts sessions: each is an ordinary session (above), armed with its own one-session password, whose
+token names the guest, allows only what the link and the device's policy allow, and expires when the session reaches
+its time limit. Needs `guest_enabled` (settings) and the policy's `guest.links`; making, withdrawing, and extending
+links needs the permission `remote.guest`.
+
+| Method | Path | Body / notes |
+|---|---|---|
+| POST | `/rmm/devices/{id}/guest-links` | `{guest_name, guest_org?, guest_email?, reason, message?, device_label?, access?: "prompt" \| "unattended", control? (default true), clipboard?, file_transfer?, audio?, session_minutes? (15-720, default 180), expires_in_minutes? (15 up to guest_max_link_days, default 1440), single_use?, send_email?}` -> 201 the link with `url`, which is shown this once and cannot be read again. `single_use` defaults to true for `unattended` links. 409 `guest_not_ready`, `guest_not_allowed` (policy), `mode_not_allowed` (`unattended` under a `prompt` policy), `not_allowed_by_policy` (clipboard, file transfer, or audio the policy denies). With `send_email` the link is emailed to `guest_email` (template `remote_guest_invite`); the answer carries `email_sent`, or `email_error`. |
+| GET | `/rmm/remote/guest-links` | Filters `device_id`, `client_id`, `state` (`active`, `paused`, `withdrawn`, `expired`, `used`, or `live` for links with a session going), `q`, `limit`, `offset`; newest first. |
+| GET | `/rmm/remote/guest-links/{id}` | The link. |
+| POST | `/rmm/remote/guest-links/{id}/withdraw` | `{reason?}`. The link stops working, and its session ends at once. |
+| POST | `/rmm/remote/guest-links/{id}/extend` | `{expires_in_minutes}`: the link works that long from now. Also for an expired link; 409 for a withdrawn one. |
+
+A link: `id`, `device_id`, `device_name`, `client_id`, `client_name`, `created_by`, `created_by_name`, `guest_name`,
+`guest_org`, `guest_email`, `reason`, `message`, `device_label` (the computer's name on the guest's page), `access`,
+`control`, `clipboard`, `file_transfer`, `audio`, `session_minutes`, `max_sessions` (1 or null for any number),
+`sessions_used` (sessions that connected), `expires_at`, `withdrawn_at`, `withdrawn_by_name`, `withdrawn_reason`,
+`opened_count`, `first_opened_at`, `last_opened_at`, `last_opened_ip`, `created_at`, `state`, and `live_session`
+(`{id, status, mode, connected_at, ends_at, peer_ip, reconnecting}` or null). `state` is `withdrawn`, `expired`,
+`used` (its one session has connected), `paused` (guest access is off for the server or the policy, or the device is
+not approved), or `active`.
+
+Only the SHA-256 of the link's secret is stored. The secret is 32 random bytes in the URL's fragment
+(`https://<guest_url>/guest/#<secret>`), which browsers never send to a server, so it reaches no log, proxy, or
+Referer.
+
+Guest sessions appear in `/rmm/remote/sessions` with `guest_link_id`, `guest` (`{name, org, invited_by}`), and
+`ends_at`; the list takes `guest=true` or `guest=false`. `/rmm/remote/sessions/{id}/end` ends one. A guest session is
+armed only while the device has no other session going or reconnecting; it never replaces one. It is `prompt` when the
+link asks, or when the policy asks while someone is signed in; with nobody signed in to accept, it is refused. The
+server ends it at its time limit (`ends_at`, the session length or the link's expiry, whichever is first), and when
+the link is withdrawn or expires, guest access is turned off, the policy stops allowing guest links, or the device is
+isolated. A connection from a second address while the guest's viewer is connected is closed through the heartbeat
+answer (`disconnect`). The first connection of each session counts against the link, emails the link's maker, and
+notifies the alert channels when `guest_notify_channels` is on.
+
+**The guest page and its API** (no sign-in) are under `/guest/`: the page at `/guest/`, its files under
+`/guest/assets/`, and its API under `/guest/v1/`, so a reverse proxy can publish them alone. Every response there
+carries a Content-Security-Policy that allows only this server's own scripts, styles, and requests, and frames of
+`itkj-remote-viewer:` links. Every API call but the last two is a POST with a JSON body `{token}` (the secret), at
+most 4 KiB.
+
+| Method | Path | Notes |
+|---|---|---|
+| POST | `/guest/v1/link` | What the page shows: `{state, expires_at, company: {name, phone, email, website, logo_url}, source_url}`, and while the link works (or its one session is still going) also `link` (`{guest_name, guest_org, invited_by, message, computer, computer_online, asks: "always" \| "never" \| "when_signed_in", control, clipboard, file_transfer, audio, session_minutes, sessions_left, warn_minutes}`), `viewer`, `server_host`, `live_session`. Records the page being opened. |
+| POST | `/guest/v1/sessions` | Starts a session -> 201 `{id, status, mode, error, created_at, launched_at, connected_at, ended_at, ends_at, no_answer, reconnecting, seconds_left}`. 409 `busy`, `device_offline`, `not_ready`, `nobody_signed_in`, `isolated`, `paused`; 410 `withdrawn`, `expired`, `used`; 429 `too_many_starts` (5 an hour per link). |
+| POST | `/guest/v1/sessions/{sid}` | The session, for polling. |
+| POST | `/guest/v1/sessions/{sid}/launch` | Once, while `armed` -> `{launch_url}` (as for technicians; never stored or logged). |
+| POST | `/guest/v1/sessions/{sid}/end` | The guest ends the session. |
+| GET | `/guest/v1/viewer?os=windows&arch=x86_64` | The published viewer (10 downloads an hour per address). |
+| GET | `/guest/v1/logo` | The company logo. |
+
+An unknown secret answers 404 `invalid_link`. Ten unknown secrets from one address in 10 minutes block it for 30
+minutes (429 `rate_limited`), every address is held to 60 calls a minute, and more than 200 unknown secrets from all
+addresses in 10 minutes alert the alert channels, at most once an hour. The limits are kept in memory.
 
 ### Session tokens
 

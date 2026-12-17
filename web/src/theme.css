@@ -1,0 +1,59 @@
+/* The theme the technician app (app.css) and the guest page (src/guest/guest.css) share: brand colors, ink, type. */
+@theme {
+  --font-sans: "Inter Variable", ui-sans-serif, system-ui, "Segoe UI", Roboto, sans-serif;
+  --font-mono: ui-monospace, "Cascadia Code", "SF Mono", Consolas, monospace;
+
+  /* Brand: the violet of the gizmo (design/brand). It is never used as a status color. */
+  --color-brand-50: #f3f1ff;
+  --color-brand-100: #e9e5ff;
+  --color-brand-200: #d5ceff;
+  --color-brand-300: #b7a9ff;
+  --color-brand-400: #9480ff;
+  --color-brand-500: #7c63ff;
+  --color-brand-600: #6b4eff;
+  --color-brand-700: #5637e0;
+  --color-brand-800: #452db4;
+  --color-brand-900: #38278f;
+
+  /* Ink: the navy family used for the sidebar and text. */
+  --color-ink-50: #f5f6f9;
+  --color-ink-100: #e9ecf2;
+  --color-ink-200: #d3d8e3;
+  --color-ink-300: #b0b9cb;
+  --color-ink-400: #8792aa;
+  --color-ink-500: #5f6b85;
+  --color-ink-600: #434e68;
+  --color-ink-700: #2b3449;
+  --color-ink-800: #1e2638;
+  --color-ink-900: #161c2c;
+  --color-ink-950: #0f1420;
+
+  --shadow-card: 0 1px 2px rgb(16 24 40 / 0.05), 0 1px 3px rgb(16 24 40 / 0.06);
+  --shadow-pop: 0 10px 30px -8px rgb(16 24 40 / 0.25), 0 2px 6px rgb(16 24 40 / 0.08);
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    font-feature-settings: "cv11", "ss01";
+    -webkit-font-smoothing: antialiased;
+  }
+  body {
+    @apply bg-ink-50 text-ink-900;
+    font-size: 14px;
+    line-height: 1.45;
+  }
+  :focus-visible {
+    outline: 2px solid var(--color-brand-500);
+    outline-offset: 1px;
+  }
+  ::selection {
+    background: var(--color-brand-200);
+  }
+  button {
+    cursor: pointer;
+  }
+  button:disabled {
+    cursor: not-allowed;
+  }
+}

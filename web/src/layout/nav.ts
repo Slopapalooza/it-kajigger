@@ -7,7 +7,7 @@ import {
 } from "lucide-react";
 import { FileSignature, FileText, FolderKanban, Gauge, Ghost, KeySquare, Mail, Mails, PackageCheck, ScreenShare, Signature } from "lucide-react";
 import { BarChart3, BookOpenCheck, CircleFadingArrowUp, CloudDownload, DatabaseBackup, History, MessageSquareText } from "lucide-react";
-import { Archive, Ban, Hourglass, ShieldUser } from "lucide-react";
+import { Archive, Ban, Hourglass, ShieldUser, UserPlus } from "lucide-react";
 import { FileStack, Folder, FolderLock } from "lucide-react";
 
 export type Counts = Record<string, number>;
@@ -114,6 +114,7 @@ export const NAV: NavSection[] = [
         keywords: "turn on enable bitlocker encrypt drives prerequisites not encrypted unprotected" },
       { label: "Software inventory", path: "/software-inventory", icon: PackageSearch, keywords: "installed applications apps programs duplicates replace with chocolatey failures uninstall more than once failed installs" },
       { label: "Remote sessions", path: "/remote-sessions", icon: ScreenShare, keywords: "remote control itkj remote chat file transfer" },
+      { label: "Guest links", path: "/guest-links", icon: UserPlus, perm: "remote.guest", keywords: "guest remote access vendor support invite link outside company" },
       { label: "Ghost Shell workspaces", path: "/ghost-workspaces", icon: Ghost, perm: "ghost.use", keywords: "ghost shell settings terminal host tools" },
       { label: "Activity", path: "/activity", icon: Activity },
     ],

@@ -116,6 +116,9 @@ that runs next to IT-Kajigger in Docker, or on its own host).
   the audit log and the device's activity.
 - **Managed by the agent.** The agent installs, configures, updates, and removes the module where a policy allows
   remote control. Installers are signed by your server. A device in network isolation can still be reached.
+- **Guests, for a while.** A link lets a software vendor's support see or control one device until it expires: they
+  download the viewer from the link's page, and each session ends at its time limit, 3 hours unless you choose
+  otherwise. Off until an administrator turns it on.
 
 We've refreshed RustDesk's viewer and device window, for example a labeled toolbar, chat docked beside the remote
 screen, and permissions the user can see before accepting.

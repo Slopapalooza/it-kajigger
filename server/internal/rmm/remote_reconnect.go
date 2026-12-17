@@ -40,11 +40,21 @@ func (m *module) keepArmed(ctx context.Context, sessionID string) {
 	var deviceID int64
 	var mode string
 	var sealed []byte
-	err := m.a.DB.QueryRow(ctx, `select s.device_id, s.mode, s.password_enc from remote_sessions s
+	var endsAt *time.Time
+	err := m.a.DB.QueryRow(ctx, `select s.device_id, s.mode, s.password_enc, s.ends_at from remote_sessions s
 		where s.id = $1::text::uuid and s.status = 'connected' and s.password_enc is not null and not `+remoteNewerActive,
-		sessionID).Scan(&deviceID, &mode, &sealed)
+		sessionID).Scan(&deviceID, &mode, &sealed, &endsAt)
 	if err != nil {
 		return // not connected any more, nothing kept, a newer session, or gone
+	}
+	ttl := remoteKeepArmedSeconds
+	if endsAt != nil {
+		// A guest session is never armed past its time limit (remote_guest.go). The agent takes 10 seconds at least.
+		left := int(time.Until(*endsAt).Seconds())
+		if left < 10 {
+			return
+		}
+		ttl = min(ttl, left)
 	}
 	password, err := m.a.Vault.Open(sealed)
 	if err != nil {
@@ -52,7 +62,7 @@ func (m *module) keepArmed(ctx context.Context, sessionID string) {
 		return
 	}
 	frame := map[string]any{"type": "remote", "action": "arm", "session_id": sessionID, "mode": mode,
-		"ttl_seconds": remoteKeepArmedSeconds, "password": password}
+		"ttl_seconds": ttl, "password": password}
 	// The agent's "armed" answer sets rearmed_at (onRemoteState); until then the sweep sends this again.
 	m.hub.sendTo(deviceID, frame)
 }
