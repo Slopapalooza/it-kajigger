@@ -204,7 +204,82 @@ function job(action: string, name?: string, note?: string): Job {
   return j;
 }
 
+// The first-run page's Restore from a backup (/setup in the demo): an archive waits in backups/incoming and opens with
+// the server's own key; an upload takes any file as an archive from another server, so it asks for a key (any 64
+// hexadecimal characters). The restore runs through its steps in about 25 seconds, with the restart in the middle.
+const FR_STEPS: [string, number, string][] = [
+  ["unpack", 0, "Unpacking the backup from the archive"],
+  ["verify", 4, "Checking the files of the backup"],
+  ["space", 6, "Database 412 MiB, data folder 96 MiB; 61.4 GiB free where backups go, 1.5 GiB needed"],
+  ["backup", 9, "Backing up the empty server"],
+  ["install", 11, "Stopping the server; restoring the database and the data folder"],
+  ["health", 16, `Starting ${SERVER_VERSION} with the backup's master key`],
+  ["cleanup", 22, "Deleted the backup of the empty server, and the previous .env"],
+];
+const FR_END = 24;
+let frUpload: { id: string; size: number; received: number } | null = null;
+let frRun: { id: string; started: number; backup: string; taken: string; incoming: boolean } | null = null;
+const frIncoming = {
+  file: `${stamp(at(1))}-scheduled.itkj-backup`, size: 409 * MB, modified_at: at(1, 70),
+  archive: { name: `${stamp(at(1))}-scheduled`, created_at: at(1), version: SERVER_VERSION, kind: "scheduled", opens: true, newer: false },
+};
+const hex = (n: number) => Array.from({ length: n }, () => Math.floor(Math.random() * 16).toString(16)).join("");
+
+function frProgress() {
+  const r = frRun!;
+  const t = (Date.now() - r.started) / 1000;
+  // The server restarts while the restored database starts: the page has to wait it out.
+  if (t > 13 && t < 16) throw new DemoError(502, "Bad gateway", "unavailable");
+  const steps = FR_STEPS.filter(([, from]) => t >= from).map(([step, from], i, all) => {
+    const next = FR_STEPS[i + 1]?.[1] ?? FR_END;
+    const finished = t >= next || (i === all.length - 1 && t >= FR_END);
+    return { step, state: finished ? "done" : "running", started_at: new Date(r.started + from * 1000).toISOString(),
+      message: step === "unpack" && finished ? `Backup ${r.backup}` : undefined };
+  });
+  const log = FR_STEPS.filter(([, from]) => t >= from).map(([, from, text]) => ({ at: new Date(r.started + from * 1000).toISOString(), text }));
+  log.unshift({ at: new Date(r.started).toISOString(), text: `Restore of ${r.incoming ? `the archive ${HOST_DIR}/backups/incoming/${frIncoming.file}` : "an uploaded archive"} requested on the first-run page from 192.0.2.10` });
+  const state = t >= FR_END ? "succeeded" : t >= 16 ? "verifying" : t >= 9 ? "installing" : t >= 8 ? "prepared" : "preparing";
+  if (state === "succeeded") log.push({ at: new Date(r.started + FR_END * 1000).toISOString(), text: "succeeded" });
+  return { id: r.id, state, error: "", steps, log, backup: r.backup, backup_version: SERVER_VERSION, backup_taken_at: r.taken,
+    version: SERVER_VERSION, updated_at: new Date().toISOString() };
+}
+
 export function register() {
+  get("/setup/restore", () => ({ blocked: "", incoming: [frIncoming], host_dir: HOST_DIR, chunk_size: 4 * MB }));
+  on("POST", "/setup/restore/uploads", (c) => {
+    frUpload = { id: hex(32), size: Number(c.body?.size) || 0, received: 0 };
+    return { id: frUpload.id, chunk_size: 4 * MB };
+  });
+  on("PUT", "/setup/restore/uploads/:id", (c) => {
+    if (!frUpload || frUpload.id !== c.params.id) throw new DemoError(404, "This upload is gone: another upload replaced it, or it was not finished within a day. Upload the archive again.", "not_found");
+    if (Number(c.query.get("offset")) === frUpload.received) frUpload.received += c.body instanceof Blob ? c.body.size : 0;
+    if (frUpload.received < frUpload.size) return { received: frUpload.received, size: frUpload.size };
+    return { received: frUpload.size, size: frUpload.size, done: true,
+      archive: { name: `${stamp(at(0))}-scheduled`, created_at: at(0), version: SERVER_VERSION, kind: "scheduled", opens: false, newer: false } };
+  });
+  on("DELETE", "/setup/restore/uploads/:id", () => {
+    frUpload = null;
+    return null;
+  });
+  on("POST", "/setup/restore", (c) => {
+    const incoming = !!c.body?.incoming;
+    if (!incoming && (!frUpload || frUpload.id !== c.body?.upload || frUpload.received < frUpload.size)) {
+      throw new DemoError(404, "This upload is gone: another upload replaced it, or it was not finished within a day. Upload the archive again.", "not_found");
+    }
+    const key = String(c.body?.master_key ?? "").trim().replace(/^KAJIGGER_MASTER_KEY=/, "").replace(/^["']|["']$/g, "");
+    if (!incoming && !key) throw new DemoError(400, "This server's master key does not open the archive. Enter the master key of the server the backup came from: KAJIGGER_MASTER_KEY in its .env.", "key_required");
+    if (!incoming && !/^[0-9a-fA-F]{64}$/.test(key)) {
+      throw new DemoError(400, "A master key is 64 hexadecimal characters (0-9 and a-f): KAJIGGER_MASTER_KEY in the .env of the server the backup came from.", "bad_key");
+    }
+    const id = `${hex(8)}-${hex(4)}-4${hex(3)}-a${hex(3)}-${hex(12)}`;
+    frRun = { id, started: Date.now(), backup: incoming ? frIncoming.archive.name : `${stamp(at(0))}-scheduled`, taken: incoming ? frIncoming.archive.created_at : at(0), incoming };
+    frUpload = null;
+    return { run_id: id };
+  });
+  get("/setup/restore/runs/:id", (c) => {
+    if (!frRun || frRun.id !== c.params.id) throw new DemoError(404, "restore not found", "not_found");
+    return frProgress();
+  });
   get("/system/backups", status);
   // Off-host routes first: "offsite" would otherwise be taken for a backup's name.
   on("POST", "/system/backups/offsite/test", (c) => {

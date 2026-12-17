@@ -114,6 +114,7 @@ func (m *module) backupLoop(ctx context.Context) {
 			}
 			m.auditJobs(ctx, m.readBackupStatus())
 			m.backupAlert(ctx)
+			m.expireUploads(ctx)
 		}()
 		select {
 		case <-ctx.Done():

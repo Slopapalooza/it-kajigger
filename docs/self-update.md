@@ -274,8 +274,9 @@ now runs the older version), and ends maintenance mode by itself; otherwise end 
 manual backup starts normally. Scheduled backups wait while the server is stopped, so none runs halfway through these
 commands.
 
-**From an archive** (an off-host copy or a download), on a server with the same `KAJIGGER_MASTER_KEY` in `.env`: for
-instance a new host set up after the old one was lost. Put the archive in the deployment folder, then:
+**From an archive** (an off-host copy or a download). On a new server, the first-run page does this (section 7, "A new
+server from a backup"). By hand, on a server with the same `KAJIGGER_MASTER_KEY` in `.env`, put the archive in the
+deployment folder, then:
 
 ```sh
 docker compose run --rm --no-deps --entrypoint kajigger updater archive unpack /deploy/<backup>.itkj-backup
@@ -355,6 +356,47 @@ The server that asked never sees a successful restore end: its database is the o
   the newer release again. The master key stays in `.env` as it is: credentials stored after a change of master key
   need the key they were sealed with.
 
+### A new server from a backup
+
+When the old host is lost, install IT-Kajigger on a new host (README, "Installing"), open its address, and choose
+**Restore a backup** on the first-run page instead of creating an administrator. The page is open only while the
+server has no users and holds no clients, devices, or tickets.
+
+- **The archive** is an off-host copy or a download from Server backups (`.itkj-backup`). Upload it from the page, or
+  copy it into `backups/incoming/` in the new deployment folder (`mkdir -p backups/incoming` first), which is quicker
+  for a large one; the page lists the archives there. Uploads go in 4 MiB pieces, so a proxy that limits a request's
+  size does not stop them, and a dropped connection carries on where it stopped. The page shows the backup's date and
+  version before anything starts.
+- **The master key.** The archive is encrypted with the old server's master key. If the old `.env`'s
+  `KAJIGGER_MASTER_KEY` was put in the new `.env` before the first start, nothing more is needed; otherwise the page
+  asks for it (pasting the whole `.env` line works). The key travels to the server, so use its https address if it has
+  one. It is checked against the archive before anything starts, and handed to the updater sealed with the new
+  server's own key.
+- **Versions.** The restored database runs on the version the new server was installed with, which must be the
+  backup's version or later: an older backup is brought forward by the new version's migrations, as an update would
+  be, and a backup from a newer version is refused.
+
+It is a restore run (`source` `first_run` in its status) with one more step and no download:
+
+| Step | Who | Site |
+|---|---|---|
+| 1. The server checks that it has no users or data, reads the archive's header, checks the key against it, records the run (requested by "First-run page"), and writes `request.json` (phase `restore`) with the archive and the sealed key. | server | first-run page |
+| 2. Unpack the archive into `backups/` with every check of `kajigger archive unpack`, and pin the backup so retention keeps it; an upload is deleted once read. Then the checks of a restore, against the image the deployment runs. | updater | up |
+| 3. Maintenance mode, a backup of the empty server, then stop the server and restore the database and data folder. | both | read-only |
+| 4. Put the backup's master key into `.env` (the previous `.env` kept as `.env.before-restore`), recreate the server with it, and check its health. | updater | restarting |
+| 5a. Success: the backup of the empty server and `.env.before-restore` are deleted. The restored server records the run and audits it, with the address the page was used from. | both | up |
+| 5b. Failure: the empty server's database, files, and `.env` are put back. | updater | restarting, then up |
+
+The page follows the run by its ID through the restart, then asks for a sign-in with an account from the backup.
+Agents reach the new server when it answers at the old address, so move the DNS name to the new host; "Agents" above
+says what a restore changes for them. Off-host copies go on with the restored settings.
+
+The archive's recorded image is never started, because an archive is authenticated only by its master key, which
+whoever made it has. That matters because whoever reaches a new server's first-run page first can restore their own
+archive, as they could create the first administrator: finish the first-run page right after installing, or keep the
+new server off the internet until then. An upload is bounded by the free space (with 1 GiB to spare where uploads and
+backups go), replaced by the next one, and deleted after a day.
+
 ## 8. Windows builds
 
 The server image carries every Windows build made for its version in `/app/bundle` (`KAJIGGER_BUNDLE_DIR`): the agent
@@ -407,7 +449,13 @@ back, with the server's copy closing the update and carrying the restore; a rest
 refused names, missing and damaged backups; a missing image downloaded), and off-host copies (a scheduled backup
 copied, checked, and the target pruned to its retention without touching other files; a failed copy reported while
 the backup stands; a copy on request; an unreachable target; a download prepared and unpacked with `kajigger archive`,
-a bad id refused, an old download deleted; no master key). `internal/backuparchive` tests the archive (every chunk
+a bad id refused, an old download deleted; no master key), and restores on the first-run page (an uploaded archive
+restored on the deployment's own image with the old master key, never the archive's image; an archive in
+`backups/incoming` whose restore fails, put back with the empty server's key, and tried again with the backup it had
+unpacked; refused newer backups, wrong keys, damaged archives, paths, and an install after the updater lost the key
+by restarting; the incoming list in the heartbeat). `internal/update` tests the upload pieces (a piece sent twice,
+one too many bytes, one over the size limit, a file that is not an archive, a replaced and an expired upload) and
+the master key as typed. `internal/backuparchive` tests the archive (every chunk
 boundary, wrong key, cut-short, changed, and extra bytes, files that do not match `backup.json`), and
 `internal/offsite` the targets against an in-process S3-compatible bucket that checks every signature (path and host
 addressing, multipart with a retried part and an aborted upload, paging, refusals) and an in-process SSH server
@@ -460,7 +508,7 @@ address; the ECDSA host key pinned where administrators check the ED25519 one; a
 the SFTP server; a backups folder made by `archive unpack` on a new host owned by root; and Copy off-host or Test
 restore refused for up to 30 seconds after a backup ended.
 
-Not exercised end to end: hosted S3-compatible storage (the lab's servers ran locally), a private ghcr.io pull with
-the token, the GitHub Actions workflow, the real Windows
+Not exercised end to end: a restore on the first-run page (only its unit tests and the page in the demo), hosted
+S3-compatible storage (the lab's servers ran locally), a private ghcr.io pull with the token, the GitHub Actions workflow, the real Windows
 agent's on-disk job result buffer (the simulated agents do not keep one), and offline alerts after a maintenance
 window longer than the offline threshold.

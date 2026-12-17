@@ -29,11 +29,23 @@ func (u *Updater) prepareRestore(ctx context.Context, req *release.Request) {
 	if req.Kind == release.RunRollback {
 		kind = release.RunRollback
 	}
+	firstRun := req.Source == release.SourceFirstRun
 	st := &release.Status{RunID: req.RunID, Kind: kind, Backup: req.Backup, State: release.StateReceived,
 		RequestedBy: req.RequestedBy, RequestedByID: req.RequestedByID, StartedAt: &now, Closes: closesFrom(req.Closes),
-		Steps: []release.StepLog{}, Log: []release.LogLine{}}
+		Source: req.Source, RequestedFrom: req.RequestedFrom, Steps: []release.StepLog{}, Log: []release.LogLine{}}
+	if firstRun {
+		st.Kind, st.Closes, st.Backup = release.RunRestore, nil, ""
+	}
 	u.adopt(st)
-	u.logf(st, "Restore of the backup %s requested by %s", req.Backup, nonEmpty(req.RequestedBy, "an administrator"))
+	if firstRun {
+		from := ""
+		if req.RequestedFrom != "" {
+			from = " from " + req.RequestedFrom
+		}
+		u.logf(st, "Restore of %s requested on the first-run page%s", u.archiveLabel(req.Archive), from)
+	} else {
+		u.logf(st, "Restore of the backup %s requested by %s", req.Backup, nonEmpty(req.RequestedBy, "an administrator"))
+	}
 	defer u.keepAlive(ctx)()
 	if u.jobRunning.Load() {
 		u.logf(st, "Waiting for the backup job that is running to finish")
@@ -42,6 +54,19 @@ func (u *Updater) prepareRestore(ctx context.Context, req *release.Request) {
 	defer u.work.Unlock()
 
 	u.setState(st, release.StatePreparing)
+	if firstRun {
+		u.beginStep(st, release.StepUnpack)
+		name, key, err := u.unpackArchive(st, req)
+		if err != nil {
+			u.finish(st, release.StateFailed, err.Error())
+			return
+		}
+		u.mu.Lock()
+		st.Backup = name
+		u.mu.Unlock()
+		u.keepArchiveKey(st.RunID, key)
+		u.endStep(st, "done", "Backup "+name)
+	}
 	u.beginStep(st, release.StepVerify)
 	info, err := u.checkRestore(st, true)
 	if err != nil {
@@ -65,15 +90,18 @@ func (u *Updater) prepareRestore(ctx context.Context, req *release.Request) {
 		return
 	}
 
-	u.beginStep(st, release.StepDownload)
-	if err := u.ensureImage(ctx, st, req, info.FromImage); err != nil {
-		u.finish(st, release.StateFailed, err.Error())
-		return
-	}
-	u.endStep(st, "done", "")
-	if u.cancelRequested(st.RunID) {
-		u.finish(st, release.StateCanceled, "Canceled.")
-		return
+	// A first-run restore runs on the image the deployment runs, which is on the host.
+	if !firstRun {
+		u.beginStep(st, release.StepDownload)
+		if err := u.ensureImage(ctx, st, req, info.FromImage); err != nil {
+			u.finish(st, release.StateFailed, err.Error())
+			return
+		}
+		u.endStep(st, "done", "")
+		if u.cancelRequested(st.RunID) {
+			u.finish(st, release.StateCanceled, "Canceled.")
+			return
+		}
 	}
 	u.setState(st, release.StatePrepared)
 	u.logf(st, "Ready to restore; waiting for the server to turn maintenance mode on")
@@ -105,25 +133,17 @@ func (u *Updater) checkRestore(st *release.Status, full bool) (backupInfo, error
 	if err != nil {
 		return info, err
 	}
-	if info.FromImage == "" {
-		return info, fmt.Errorf("backup %s does not record the server image it was taken with; restore it by hand (docs/self-update.md, Restore by hand)", st.Backup)
-	}
 	cur, err := readEnv(filepath.Join(u.deployDir, ".env"), imageKey)
 	if err != nil {
 		return info, err
 	}
-	u.mu.Lock()
-	if st.FromImage != "" && st.FromImage != cur {
-		u.mu.Unlock()
-		return info, fmt.Errorf("the deployment changed since the restore was prepared (it runs %s now)", cur)
+	if st.Source == release.SourceFirstRun {
+		if err := u.checkFirstRun(st, info, cur); err != nil {
+			return info, err
+		}
+	} else if err := u.checkImages(st, info, cur); err != nil {
+		return info, err
 	}
-	if st.ToImage != "" && st.ToImage != info.FromImage {
-		u.mu.Unlock()
-		return info, fmt.Errorf("backup %s changed since the restore was prepared", st.Backup)
-	}
-	at := info.CreatedAt
-	st.From, st.FromImage, st.To, st.ToImage, st.BackupTakenAt = imageVersion(cur), cur, info.From, info.FromImage, &at
-	u.mu.Unlock()
 	if full {
 		u.logf(st, "Checking the files of %s", st.Backup)
 		if err := checkFiles(dir, st.Backup, info); err != nil {
@@ -131,6 +151,25 @@ func (u *Updater) checkRestore(st *release.Status, full bool) (backupInfo, error
 		}
 	}
 	return info, nil
+}
+
+// checkImages fills in a restore's versions and images: it starts the image the backup was taken with, which the
+// updater itself ran.
+func (u *Updater) checkImages(st *release.Status, info backupInfo, cur string) error {
+	if info.FromImage == "" {
+		return fmt.Errorf("backup %s does not record the server image it was taken with; restore it by hand (docs/self-update.md, Restore by hand)", st.Backup)
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if st.FromImage != "" && st.FromImage != cur {
+		return fmt.Errorf("the deployment changed since the restore was prepared (it runs %s now)", cur)
+	}
+	if st.ToImage != "" && st.ToImage != info.FromImage {
+		return fmt.Errorf("backup %s changed since the restore was prepared", st.Backup)
+	}
+	at := info.CreatedAt
+	st.From, st.FromImage, st.To, st.ToImage, st.BackupTakenAt = imageVersion(cur), cur, info.From, info.FromImage, &at
+	return nil
 }
 
 // ensureImage makes sure the image is on the host, downloading it by its recorded reference if not.
@@ -167,13 +206,22 @@ func (u *Updater) installRestore(ctx context.Context, req *release.Request, st *
 		u.finish(st, release.StateFailed, err.Error())
 		return
 	}
+	firstRun := st.Source == release.SourceFirstRun
+	if firstRun && u.archiveKey(st.RunID) == nil {
+		u.finish(st, release.StateFailed, "The updater restarted after the restore was prepared and no longer has the backup's master key, so nothing was changed. Start the restore again.")
+		return
+	}
 	u.setState(st, release.StateInstalling)
 	u.logf(st, "Maintenance mode is on; restoring %s", st.Backup)
 
 	u.beginStep(st, release.StepBackup)
 	bctx, cancel := context.WithTimeout(ctx, backupTimeout)
+	note := "Before restoring " + st.Backup
+	if firstRun {
+		note = "The new server before restoring " + st.Backup
+	}
 	name, total, err := u.backup(bctx, logf, backupOpts{Kind: release.BackupRestore, RunID: st.RunID, From: st.From,
-		Image: st.FromImage, Note: "Before restoring " + st.Backup})
+		Image: st.FromImage, Note: note})
 	cancel()
 	if err != nil {
 		u.finish(st, release.StateFailed, "Backup failed, so nothing was changed: "+err.Error())
@@ -197,7 +245,11 @@ func (u *Updater) installRestore(ctx context.Context, req *release.Request, st *
 
 	u.setState(st, release.StateVerifying)
 	u.beginStep(st, release.StepHealth)
-	if err := u.waitHealthy(ctx, st, info.From, since); err != nil {
+	want := info.From
+	if firstRun {
+		want = st.To // the version the deployment runs
+	}
+	if err := u.waitHealthy(ctx, st, want, since); err != nil {
 		if u.stopping(ctx, st) {
 			return
 		}
@@ -210,6 +262,10 @@ func (u *Updater) installRestore(ctx context.Context, req *release.Request, st *
 	cfg := u.backupConfig()
 	if req.KeepBackups > 0 {
 		cfg.KeepUpdate = req.KeepBackups
+	}
+	if firstRun {
+		u.endFirstRun(st, name)
+		logf("Deleted the backup of the empty server, and the previous .env")
 	}
 	u.prune(logf, cfg)
 	u.endStep(st, "done", "")
@@ -238,6 +294,12 @@ func (u *Updater) replaceWith(ctx context.Context, st *release.Status, info back
 		From: st.From, To: info.From}
 	if err := release.WriteJSON(u.updateDir, release.RestoredFile, mark, 0o644); err != nil {
 		return fmt.Errorf("write %s: %w", release.RestoredFile, err)
+	}
+	if st.Source == release.SourceFirstRun {
+		if err := u.useArchiveKey(st); err != nil {
+			return err
+		}
+		return u.switchTo(ctx, st, st.ToImage)
 	}
 	return u.switchTo(ctx, st, info.FromImage)
 }

@@ -34,6 +34,11 @@ export const WHATS_NEW: WhatsNewRelease[] = [
         link: "Set up off-host copies",
         admin: true,
       },
+      {
+        title: "Rebuild a lost server from a backup",
+        body: "A new IT-Kajigger server can be set up from an off-host copy or a downloaded backup on its first-run page: upload the archive or copy it to the server, enter the old master key, and the data and accounts come back. Keep the master key somewhere other than the server.",
+        admin: true,
+      },
     ],
   },
   {

@@ -15,7 +15,10 @@ import { AdminOnly } from "../shared";
 import { RestoreModal } from "./restore";
 
 type Step = { step: string; state: "running" | "done" | "failed" | "skipped"; started_at: string; finished_at?: string; message?: string };
-type RunStatus = { state: string; error?: string; steps: Step[]; log: { at: string; text: string }[]; backup_dir?: string; backup_size?: number };
+type RunStatus = {
+  state: string; error?: string; steps: Step[]; log: { at: string; text: string }[]; backup_dir?: string; backup_size?: number;
+  source?: string; backup_version?: string; requested_from?: string;
+};
 export type UpdateRun = {
   id: string; kind?: "update" | "restore" | "rollback"; backup_name?: string;
   from_version: string; to_version: string; state: string; notes_url: string; requested_by_name: string;
@@ -64,6 +67,7 @@ const STEPS: [string, string][] = [
 
 // A restore (or a roll back, which restores an update's backup) runs the same steps for other ends.
 const RESTORE_STEPS: [string, string][] = [
+  ["unpack", "Unpack the archive"],
   ["verify", "Check the backup"],
   ["space", "Check free space"],
   ["download", "Get the server image"],
@@ -300,7 +304,10 @@ export function RunCard({ run, onChanged }: { run: UpdateRun; onChanged: () => v
 function RunDetails({ run, stacked = false }: { run: UpdateRun; stacked?: boolean }) {
   const st = run.status;
   const byStep = new Map((st?.steps ?? []).map((s) => [s.step, s]));
-  const shown = (isRestore(run) ? RESTORE_STEPS : STEPS).filter(([k]) => (k === "rollback" ? byStep.has(k) : true));
+  // A restore on the first-run page unpacks an archive and runs on the image the server has: no download.
+  const firstRun = st?.source === "first_run";
+  const shown = (isRestore(run) ? RESTORE_STEPS : STEPS).filter(([k]) =>
+    k === "rollback" || k === "unpack" ? byStep.has(k) : k === "download" ? !firstRun : true);
   const logRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     logRef.current?.scrollTo({ top: logRef.current.scrollHeight });
@@ -327,9 +334,11 @@ function RunDetails({ run, stacked = false }: { run: UpdateRun; stacked?: boolea
           <p className="rounded-md bg-amber-50 px-3 py-2 text-[13px] text-amber-900">Maintenance mode is on. The server restarts during this step; this page keeps checking and catches up when it is back.</p>
         )}
         {run.error && <p className={cx("rounded-md px-3 py-2 text-[13px]", run.state === "canceled" ? "bg-ink-50 text-ink-700" : "bg-red-50 text-red-800")}>{run.error}</p>}
-        {isRestore(run) && run.state === "succeeded" && (
+        {isRestore(run) && run.state === "succeeded" && (firstRun ? (
+          <p className="text-[13px] text-ink-600">This server was set up from the backup {run.backup_name} (version {st?.backup_version || "unknown"}) on its first-run page{st?.requested_from ? `, used from ${st.requested_from}` : ""}.</p>
+        ) : (
           <p className="text-[13px] text-ink-600">The server now runs the backup {run.backup_name} (version {run.to_version}). The backup taken first, below, undoes it.</p>
-        )}
+        ))}
         {run.backup_dir && <p className="text-[13px] text-ink-600">{isRestore(run) ? "Backup of the server as it was" : "Backup"} on the Docker host: <code className="rounded bg-ink-100 px-1">{run.backup_dir}</code>{st?.backup_size ? ` (${fmtBytes(st.backup_size)})` : ""}</p>}
         {run.agent_import && run.agent_import.length > 0 && (
           <p className="text-[13px] text-ink-600">Agent builds: {run.agent_import.map((a) => `${a.component} ${a.version} ${a.error ? `failed (${a.error})` : a.skipped ? "already here" : "imported, not rolled out"}`).join("; ")}</p>

@@ -6,6 +6,7 @@ import { BrandLogo } from "@/components/BrandLogo";
 import { Button, cx, ErrorNote, Field, Input, Loading } from "@/components/ui";
 import { api, ApiError } from "@/lib/api";
 import { useAuthStatus, useInvalidate } from "@/lib/scope";
+import { followedRestore, SetupRestore } from "./SetupRestore";
 
 function AuthFrame({ title, subtitle, children }: { title: string; subtitle: string; children: React.ReactNode }) {
   const status = useAuthStatus();
@@ -145,9 +146,13 @@ export function Setup() {
   const [form, setForm] = useState({ company: "", name: "", email: "", password: "", mode: "msp" as "single" | "msp" });
   const [error, setError] = useState<unknown>(null);
   const [busy, setBusy] = useState(false);
+  const [path, setPath] = useState<"new" | "restore">(() => (followedRestore() ? "restore" : "new"));
+  const [restoring, setRestoring] = useState(() => !!followedRestore());
 
   if (status.isLoading) return <Loading />;
-  if (status.data && !status.data.needs_setup) return <Navigate to="/login" replace />;
+  // A restore started here carries on through the switch to the restored server, which has users. The demo shows
+  // the page on its own address.
+  if (status.data && !status.data.needs_setup && !restoring && import.meta.env.MODE !== "demo") return <Navigate to="/login" replace />;
 
   const set = (k: keyof typeof form) => (e: React.ChangeEvent<HTMLInputElement>) => setForm({ ...form, [k]: e.target.value });
   const submit = async (e: FormEvent) => {
@@ -165,8 +170,31 @@ export function Setup() {
     }
   };
 
+  const choose = !restoring && (
+    <div className="mb-5 grid grid-cols-2 gap-1 rounded-lg bg-ink-100 p-1" role="tablist" aria-label="How to set up this server">
+      {([["new", "New server"], ["restore", "Restore a backup"]] as const).map(([value, text]) => (
+        <button
+          key={value} type="button" role="tab" aria-selected={path === value} onClick={() => setPath(value)}
+          className={cx("rounded-md px-2 py-1.5 text-[13px] font-medium transition-colors", path === value ? "bg-white text-ink-900 shadow-sm" : "text-ink-600 hover:text-ink-900")}
+        >
+          {text}
+        </button>
+      ))}
+    </div>
+  );
+
+  if (path === "restore") {
+    return (
+      <AuthFrame title="Restore from a backup" subtitle="Set this server up from a backup of another IT-Kajigger server, with its data and accounts.">
+        {choose}
+        <SetupRestore onRun={(id) => setRestoring(!!id)} />
+      </AuthFrame>
+    );
+  }
+
   return (
     <AuthFrame title="Welcome to IT-Kajigger" subtitle="Create the first administrator account to get started.">
+      {choose}
       <form onSubmit={submit} className="space-y-4">
         {/* Not a Field: a <label> around these buttons would turn a click on its text into a click on the first one. */}
         <div>

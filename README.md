@@ -311,7 +311,9 @@ instead, leave `COMPOSE_PROFILES` empty and run `docker compose -f docker-compos
 --build`; a source build never offers updates and carries no Windows builds, so set `KAJIGGER_ALLOW_BUILD_UPLOADS=1`
 and upload them.
 
-Open the public URL, create the first administrator, choose MSP or single company mode, then:
+Open the public URL, create the first administrator, choose MSP or single company mode, then (to set up a new server
+from a backup of a lost one instead, choose **Restore a backup** on that page: [docs/self-update.md](docs/self-update.md),
+"A new server from a backup"):
 
 1. **Administration > NetBox integration**: enter the NetBox URL and token, and link clients to tenants (or import
    tenants as clients).

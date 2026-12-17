@@ -57,8 +57,9 @@ type module struct {
 }
 
 // Mount registers the administrators' API under /system. Everything here is administrators only.
-func Mount(priv chi.Router, a *app.App) {
+func Mount(pub, priv chi.Router, a *app.App) {
 	m := &module{a: a}
+	mountFirstRun(pub, m) // the first-run page, before anyone can sign in (firstrun.go)
 	admin := priv.With(auth.RequireAdmin)
 	h := httpx.H
 	admin.Get("/system/update", h(m.getStatus))

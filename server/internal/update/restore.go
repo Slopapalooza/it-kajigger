@@ -326,6 +326,9 @@ func (m *module) recordRestore(ctx context.Context, st *release.Status) {
 			taken = " (taken " + rs.BackupTakenAt.UTC().Format("2006-01-02 15:04 UTC") + ", version " + rs.To + ")"
 		}
 		summary := restoreSummary(kind, rs.State, rs.Backup+taken, rs.From, rs.To, rs.Error, rs.BackupDir)
+		if rs.Source == release.SourceFirstRun {
+			summary = firstRunSummary(rs)
+		}
 		m.a.AuditAs(ctx, rs.RequestedByID, rs.RequestedBy, rs.State, "server_backup", rs.Backup, summary)
 		slog.Info("server restored from a backup", "run", rs.RunID, "backup", rs.Backup, "state", rs.State)
 		if rn, err := m.activeRun(ctx); err == nil && rn != nil && rn.ID != st.RunID {
@@ -357,6 +360,23 @@ func restoreSummary(kind, state, backup, from, to, reason, freshBackup string) s
 		return what + " was canceled"
 	}
 	return what + " failed before anything was changed: " + reason
+}
+
+// firstRunSummary is the audit log's line for a restore from the first-run page, which the restored server writes
+// (only one that worked replaces the database).
+func firstRunSummary(rs *release.Status) string {
+	what := "Restored the server backup " + rs.Backup
+	if rs.BackupTakenAt != nil {
+		what += " (taken " + rs.BackupTakenAt.UTC().Format("2006-01-02 15:04 UTC") + ", version " + rs.BackupVersion + ")"
+	}
+	what += " on a new server, from its first-run page"
+	if rs.RequestedFrom != "" {
+		what += " used from " + rs.RequestedFrom
+	}
+	if rs.To != "" && rs.To != rs.BackupVersion {
+		what += "; the server runs " + rs.To
+	}
+	return what
 }
 
 func runNoun(kind string) string {

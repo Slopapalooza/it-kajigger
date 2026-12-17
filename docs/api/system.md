@@ -64,6 +64,22 @@ log (`server_backup`, settings changes as `backup_settings`), and so is each com
 A restore or roll back is a run of `GET /system/update/runs` (`kind` `restore` or `rollback`, `backup_name`); it is
 followed and canceled like an update (docs/self-update.md, section 7).
 
+## A new server from a backup
+
+The first-run page's restore (docs/self-update.md, section 7). No sign-in: these answer only while the server has no
+users (`409` code `set_up` afterwards), and the writes need the `X-Requested-With: kajigger` header. Archives are
+described as `{name, created_at, version, kind, opens, newer}`: `opens` when this server's own master key opens it,
+`newer` when it was taken with a newer version than this server runs.
+
+| Method | Path | Body | Answer |
+|---|---|---|---|
+| GET | `/setup/restore` | | `{blocked, incoming[] ({file, size, modified_at, archive \| error}), host_dir, chunk_size}`; `blocked` says why a restore cannot start now ("" when it can) |
+| POST | `/setup/restore/uploads` | `{name, size}` | Start an upload, replacing any other: `201 {id, chunk_size}`. `409` when the archive would not fit with 1 GiB to spare |
+| PUT | `/setup/restore/uploads/{id}?offset=` | the piece's bytes (`application/octet-stream`, at most 8 MiB) | `{received, size}`; a piece that does not start at `received` is not written. The last one answers `{received, size, done: true, archive}`; a file that is not an archive is refused and deleted |
+| DELETE | `/setup/restore/uploads/{id}` | | Drop the upload |
+| POST | `/setup/restore` | `{upload: id}` or `{incoming: file}`, with `master_key` (64 hex characters, or the `.env` line) when this server's key does not open it | `201 {run_id}`. `400` code `key_required`, `wrong_key`, or `bad_key`; `409` for a newer backup |
+| GET | `/setup/restore/runs/{id}` | | `{id, state, error, steps[], log[] (the last 40 lines), backup, backup_version, backup_taken_at, version, updated_at}` for a restore started on the first-run page, also after the restart |
+
 ## Agents after a restore
 
 `GET /system/restore-agents`: `{restore, items[], readmit_days, unknown_days}`. `restore` is the last restore of this

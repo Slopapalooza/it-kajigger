@@ -135,7 +135,7 @@ func run() error {
 		reports.Mount(priv, a)
 		accounting.Mount(api, priv, a)
 		branding.Mount(api, priv, a)
-		update.Mount(priv, a)
+		update.Mount(api, priv, a)
 		serverhealth.Mount(priv, a)
 		tlscert.Mount(priv, certs)
 		api.NotFound(func(w http.ResponseWriter, r *http.Request) {

@@ -57,7 +57,7 @@ func modeRouter(mode string) http.Handler {
 		fields.Mount(priv, a)
 		reports.Mount(priv, a)
 		accounting.Mount(api, priv, a)
-		update.Mount(priv, a)
+		update.Mount(api, priv, a)
 		branding.Mount(api, priv, a)
 	})
 	return r

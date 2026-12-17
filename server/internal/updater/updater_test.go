@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -34,6 +35,8 @@ type fakeDocker struct {
 	server   string // the server container's state ("running" unless set)
 	// noImage makes docker image inspect fail (the image is not on the host).
 	noImage bool
+	// failNextUp makes the next server start fail its migrations (once).
+	failNextUp bool
 }
 
 func (f *fakeDocker) record(s string) {
@@ -109,8 +112,18 @@ func (f *fakeDocker) Run(_ context.Context, _ []string, stdin io.Reader, stdout 
 			img, _ := readEnv(filepath.Join(f.deployDir, ".env"), imageKey)
 			v := imageVersion(img)
 			f.record("up " + v)
+			if slices.Contains(rest, "--force-recreate") {
+				f.record("recreated " + v)
+			}
+			if key, _ := readEnv(filepath.Join(f.deployDir, ".env"), masterKeyName); key != "" {
+				f.record("started with key " + key[:4])
+			}
+			f.mu.Lock()
+			failOnce := f.failNextUp
+			f.failNextUp = false
+			f.mu.Unlock()
 			info := release.Server{Version: v, StartedAt: time.Now(), Migrations: "ok"}
-			if f.bad[v] {
+			if f.bad[v] || failOnce {
 				info.Migrations, info.Error = "failed", "relation already exists"
 				// A failed new version also changes files, which the rollback must undo.
 				_ = os.WriteFile(filepath.Join(f.dataDir, "note.txt"), []byte("changed by "+v), 0o600)

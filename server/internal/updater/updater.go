@@ -54,6 +54,8 @@ type Updater struct {
 	mu   sync.Mutex
 	cur  *release.Status // the run being worked on, saved to status.json
 	busy string          // the backup job running now, for the heartbeat; guarded by mu
+	// restoreKeys holds a first-run restore's archive key from prepare to install, in memory only; guarded by mu.
+	restoreKeys map[string][]byte
 
 	// Backups (jobs.go). work lets one heavy job run at a time: an update's preparation or install, a backup, or a
 	// test restore. fsmu guards changes to backup folders (pin, delete, retention); bmu guards bs and waiting.
@@ -247,7 +249,7 @@ func (u *Updater) heartbeat(ctx context.Context) {
 	busy := u.busy
 	u.mu.Unlock()
 	hb := release.Updater{Version: version.Version, StartedAt: u.started, UpdatedAt: now, Now: now, HostDir: u.hostDir,
-		Image: img, Problem: p, Backups: u.listBackups(), Busy: busy, Restores: true}
+		Image: img, Problem: p, Backups: u.listBackups(), Busy: busy, Restores: true, FirstRun: true, Incoming: u.listIncoming()}
 	if free, err := u.free(u.backupRoot()); err == nil {
 		hb.BackupsFree = free
 	} else if free, err := u.free(u.deployDir); err == nil {
@@ -436,6 +438,9 @@ func (u *Updater) finish(st *release.Status, state, reason string) {
 	st.State = state
 	if reason != "" {
 		st.Error = reason
+	}
+	if release.Terminal(state) {
+		delete(u.restoreKeys, st.RunID)
 	}
 	u.mu.Unlock()
 	if reason != "" {
@@ -673,6 +678,10 @@ func (u *Updater) switchTo(ctx context.Context, st *release.Status, image string
 	u.logf(st, "Starting %s", image)
 	cctx, cancel := context.WithTimeout(ctx, composeTimeout)
 	defer cancel()
+	if st.Source == release.SourceFirstRun {
+		// The image stays the same and .env's master key changes: make sure the container is made again with it.
+		return u.d.compose(cctx, nil, nil, "up", "-d", "--no-deps", "--force-recreate", serverService)
+	}
 	return u.d.compose(cctx, nil, nil, "up", "-d", "--no-deps", serverService)
 }
 
@@ -783,6 +792,11 @@ func (u *Updater) rollback(ctx context.Context, st *release.Status, reason, back
 			return err
 		}
 		u.clearRestored()
+		if st.Source == release.SourceFirstRun {
+			if err := u.putBackEnv(st); err != nil {
+				return err
+			}
+		}
 		since := time.Now()
 		if err := u.switchTo(ctx, st, st.FromImage); err != nil {
 			return err

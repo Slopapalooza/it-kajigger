@@ -173,6 +173,15 @@ func (m *module) setup(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	// A restore from a backup started on this page replaces the database, administrators included.
+	var restoring bool
+	if err := m.a.DB.QueryRow(r.Context(), `select exists(select 1 from update_runs
+		where state not in ('succeeded', 'failed', 'rolled_back', 'rollback_failed', 'canceled'))`).Scan(&restoring); err != nil {
+		return err
+	}
+	if restoring {
+		return httpx.Conflict("A backup is being restored on this server. Wait for it to finish, then sign in with an account from the backup.")
+	}
 	var id int64
 	// The where-clause makes this a no-op if another request already created a user.
 	err = m.a.DB.QueryRow(r.Context(), `insert into users(email, name, password_hash, role_id, preferences)

@@ -145,10 +145,31 @@ What happens today when the database goes back in time:
 
 ### 3.8 A new server from a backup (stage 4)
 
-The first-run page offers "Restore from a backup": an uploaded archive (in chunks, into the update volume) or a file
-copied into the deployment folder's `backups/incoming/`, plus the master key. The updater decrypts and checks the
-archive, writes the master key into `.env`, restores, and starts the backup's image. Like the first-run page itself,
-this is open only while the server has no users.
+The first-run page offers "Restore from a backup" beside creating the first administrator. It is open only while
+the server has no users and holds no clients, devices, or tickets; creating the first administrator is refused while
+a restore runs, and a restore is refused once an administrator exists.
+
+- **The archive** comes from an upload or from the deployment folder's `backups/incoming/`. An upload goes in 4 MiB
+  pieces (small enough for proxies that limit a request's size) into the update volume, one upload at a time: a new
+  one replaces the last, and an upload is deleted after a day, so the page cannot be used to fill the disk. Its
+  declared size is checked against the free space first. The updater lists `backups/incoming/` in its heartbeat with
+  each archive's header (read without the key), which suits large archives copied to the host with `scp`.
+- **The master key.** The server checks the key against the archive's header before anything starts, and the page
+  asks for it only when the server's own key does not open the archive (the administrator may have put the old
+  `.env` in place before the first start). The key goes to the updater sealed under the server's own master key,
+  which the updater reads from `.env`, never in plain text on disk.
+- **The run** is a restore (kind `restore`, source `first_run`) with the usual progress, log, and history. Prepare
+  unpacks and checks the archive into `backups/` (the checks of `kajigger archive unpack`), then the free space.
+  Install backs up the empty server, restores, writes the backup's master key into `.env` (the previous `.env` kept
+  as `.env.before-restore` until the run ends), recreates the server, and checks its health. A failure puts the empty
+  server and its `.env` back.
+- **The image.** An archive is authenticated only by the master key, so the image it names is never started: the
+  restored database runs on the image the deployment already runs, whose migrations bring an older backup forward as
+  an update would. A backup from a newer version is refused: install that version or later first.
+- **Progress** is read by run ID (only the page that started the run knows it) from the updater's status file, so
+  it carries on through the switch to the restored server, whose users make the first-run page close.
+- The restored server records the run and audits it, with the address the page was used from. The page then asks
+  for a sign-in with an account from the backup.
 
 ### 3.9 Access and audit
 
@@ -199,7 +220,17 @@ checked in the demo preview, `docs/self-update.md`, `docs/api`, demo fixtures an
      and the updater does not reload the target every 30 seconds.
    - `kajigger archive info|unpack` reads an archive on the host, so a new server with the same master key can
      restore an off-host copy by hand before stage 4.
-4. **Restore on the first-run page:** section 3.8.
+4. **Restore on the first-run page:** section 3.8. Changes 3.8's first sketch, which started the backup's image:
+   section 5 rules that out for an imported archive.
+   Built 2026-12-17, with unit tests and the page checked in the demo; not yet tested on the dev VM. Where the build
+   differs from 3.8:
+   - The unpacked backup is pinned (it may be months old, and retention would delete it), and an earlier attempt's
+     unpacked backup is used again, so a failed restore from `backups/incoming` can be tried again at once.
+   - The backup's master key stays in the updater's memory between prepare and install; an updater restart in
+     between ends the run with nothing changed. `.env.before-restore` is the durable copy a rollback, also after a
+     restart, puts back.
+   - The backup of the empty server is deleted after a restore that worked.
+   - A server built from source (version `dev`) does not refuse newer backups: it has no version to compare with.
 
 ## 5. Risks
 
@@ -210,5 +241,7 @@ checked in the demo preview, `docs/self-update.md`, `docs/api`, demo fixtures an
 - Same-host backups do not survive losing the host. Off-host copies (stage 3) are the answer, and the page says so
   until one is configured.
 - An archive is authenticated only by the master key, which a compromised server can read. Stage 4 must not trust an
-  imported archive's recorded image for that reason: it starts only an image whose release signature checks, as an
-  update does.
+  imported archive's recorded image for that reason: it starts only the image the deployment already runs.
+- Whoever reaches a new server's first-run page first can restore their own archive, as they could already create
+  the first administrator. They get no more: the image is not theirs, the upload is bounded by the free space and
+  replaced by the next one, and nothing opens once an administrator exists.

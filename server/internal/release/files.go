@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	"kajigger/internal/backuparchive"
 )
 
 // The server and the updater talk only through files in the shared update folder (/update in both containers).
@@ -75,6 +77,37 @@ type Request struct {
 	// are taken while a run is installing). The restored database still shows that run in progress; the updater
 	// reports this outcome for it when the restore succeeds, so the restored server closes it.
 	Closes *Status `json:"closes,omitempty"`
+
+	// A restore on a new server's first-run page (Source SourceFirstRun): the archive to unpack first (Archive), and
+	// the master key it was made with, sealed with backuparchive.SealKey under this server's master key. The archive's
+	// recorded image is not trusted: the restored database runs on the image the deployment runs now.
+	Source    string `json:"source,omitempty"`
+	Archive   string `json:"archive,omitempty"`
+	SealedKey string `json:"sealed_key,omitempty"`
+	// RequestedFrom is the address the first-run page was used from, for the restored server's audit log.
+	RequestedFrom string `json:"requested_from,omitempty"`
+}
+
+// SourceFirstRun marks a restore started on a new server's first-run page.
+const SourceFirstRun = "first_run"
+
+// Where an archive for a first-run restore is (Request.Archive): an upload in the update folder's UploadDir, or a file
+// in the deployment folder's backups/incoming, by file name.
+const (
+	ArchiveUpload   = "upload/"
+	ArchiveIncoming = "incoming/"
+	// UploadDir holds archives uploaded on the first-run page (<id>.itkj-backup, <id>.partial while it arrives).
+	UploadDir = "uploads"
+)
+
+// Incoming is an archive in the deployment folder's backups/incoming, as the updater lists it for the first-run page.
+type Incoming struct {
+	File       string    `json:"file"`
+	Size       int64     `json:"size"`
+	ModifiedAt time.Time `json:"modified_at"`
+	// Header is the archive's header (readable without the key); Error says why it could not be read.
+	Header *backuparchive.Header `json:"header,omitempty"`
+	Error  string                `json:"error,omitempty"`
 }
 
 // Run states written by the updater.
@@ -103,6 +136,7 @@ func Terminal(s string) bool {
 
 // Steps of a run, in order.
 const (
+	StepUnpack   = "unpack" // a first-run restore: decrypt and check the archive
 	StepVerify   = "verify"
 	StepSpace    = "space"
 	StepDownload = "download"
@@ -154,6 +188,11 @@ type Status struct {
 	StartedAt     *time.Time `json:"started_at,omitempty"`
 	// Closes is the run the backup was taken during, as the request gave it (kept in the updater's own record).
 	Closes *Status `json:"closes,omitempty"`
+	// A restore from the first-run page: its Source, the version the backup was taken with (To is the version that
+	// runs it), and the address the page was used from.
+	Source        string `json:"source,omitempty"`
+	BackupVersion string `json:"backup_version,omitempty"`
+	RequestedFrom string `json:"requested_from,omitempty"`
 	// Restore is set only in the server's copy (status.json) after a restore whose backup was taken during a run:
 	// the copy then reports that run, ended as Closes says, so the restored server closes it even if its version is
 	// older than restores; Restore carries the restore run itself, for servers that record it.
@@ -179,6 +218,10 @@ type Updater struct {
 	BackupsFree int64 `json:"backups_free,omitempty"`
 	// Restores says the updater can restore backups (PhaseRestore); older updaters ignore the request.
 	Restores bool `json:"restores,omitempty"`
+	// FirstRun says the updater can restore an archive on the first-run page; Incoming lists the archives in the
+	// deployment folder's backups/incoming.
+	FirstRun bool       `json:"first_run,omitempty"`
+	Incoming []Incoming `json:"incoming,omitempty"`
 }
 
 // Backup is one backup folder kept by the updater.

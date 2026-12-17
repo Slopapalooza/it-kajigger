@@ -26,7 +26,7 @@ import (
 )
 
 // Routes that are not behind the signed-in middleware (or are only for one's own account).
-var publicRoute = regexp.MustCompile(`^/(auth/|public/|stripe/webhook$|me$|me/|portal/)`)
+var publicRoute = regexp.MustCompile(`^/(auth/|public/|setup/|stripe/webhook$|me$|me/|portal/)`)
 
 // Every write route a technician can reach must be in the access route table (mount every module main mounts). A route that is not falls back
 // to "administrators only", which locks technicians out of a new feature without anyone noticing.
@@ -44,7 +44,7 @@ func TestEveryWriteRouteHasAPermission(t *testing.T) {
 		fields.Mount(priv, a)
 		reports.Mount(priv, a)
 		accounting.Mount(api, priv, a)
-		update.Mount(priv, a)
+		update.Mount(api, priv, a)
 		branding.Mount(api, priv, a)
 	})
 	param := regexp.MustCompile(`\{[^}]+\}`)
