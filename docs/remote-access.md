@@ -904,6 +904,32 @@ told. The limits are kept in memory per server process.
   **Remote support only**. The audit log has every code made, emailed, canceled, entered, and every session, under
   the technician's name or "Support: <person>".
 
+### Lab test
+
+Planned for stage 2, against a development server with the new image (plain http on a private network, with
+`KAJIGGER_ALLOW_HTTP_GUEST=1` for the test only), a freshly installed Windows 11 machine without the agent as the
+person's computer (signed in as a standard user), the technician's machine with ITKJ Remote Viewer, and a third
+machine as someone else who has the code.
+
+| Step | Expected | Result |
+|---|---|---|
+| Turn remote support on; open the settings card | The card warns about the http address and the private addresses; the package shows the version and its sealed address | Not run yet |
+| Open the support page on the person's computer; download the app | The page carries the support Content-Security-Policy and `no-store`; the file's SHA-256 matches the page; its signature and the program inside it are this server's; `support.json` in it names the support address | Not run yet |
+| Run it as a standard user | No elevation prompt; nothing is installed; the window shows the company and asks for a name and a code | Not run yet |
+| Make a 24-hour code with a ticket; enter it with a name | Nine digits; the app waits; the request shows under Waiting for support with the computer, Windows version, and address; the sidebar count goes up; the maker gets an email | Not run yet |
+| Connect | The viewer opens; the app shows the Accept prompt with the technician's name; after Accept the session shows Connected and the request Connected | Not run yet |
+| Control, chat, file transfer, clipboard; then View only; then clipboard and file transfer off in the settings | Each works or is refused as set | Not run yet |
+| End from the technician's side; then a new code and End from the app | Each closes the viewer within seconds; the app shows the reason; the ticket gets a system note | Not run yet |
+| Close the app while connected | The session ends; the request ends | Not run yet |
+| Pull the person's network for a minute while connected | The viewer reconnects within 3 minutes, as for devices | Not run yet |
+| A session limit of 60 minutes, and a session left running | The viewer is disconnected at the limit; the request reads "reached its time limit" | Not run yet |
+| Close the app before anyone connects; enter the code again | The code works again; a new request waits | Not run yet |
+| Enter the used code on the third machine | Refused as used; the request is flagged "entered again from" that address | Not run yet |
+| A wrong code five times from one machine, then the right one | Refused for an hour from that address only | Not run yet |
+| More than 10 wrong codes from several addresses | Six-digit codes are refused; a new short code has nine digits; the alert channels are told once | Not run yet |
+| Change the support page address | The package is signed again with the new address; the page offers it only then | Not run yet |
+| After the app closes | No process, no folder of the run, no registry key, no firewall rule left on the person's computer | Not run yet |
+
 ### Limits of this release
 
 - Stage 1 is the server, the support page, and the technician side; stage 2 so far adds publishing the app and
