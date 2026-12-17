@@ -1,0 +1,178 @@
+# Server backups: scheduled, managed, and restored from the interface
+
+Date: 2026-12-17. Status: **draft, waiting for the maintainer's answers to section 2.** Written against `main` at
+40af041 (server 0.1.18, agent 0.1.38) on branch `claude/server-backups`.
+
+## 1. What exists
+
+- The updater (`server/internal/updater`) backs up before every update: `pg_dump -Fc` in the Postgres container,
+  read back with `pg_restore -l`, a gzipped tar of the data volume, and `backup.json` with versions, the running
+  image, and each file's size and SHA-256. Folders go in `deploy/backups/<UTC time>-<from>-to-<to>/` (0700), the
+  newest N are kept (`update.config.keep_backups`, default 5), and the heartbeat lists them on Server updates.
+- When an update fails its health check, the updater restores that backup and starts the previous image by itself
+  (`rollback`). Restoring any other backup is done by hand ("Restore by hand" in `docs/self-update.md`).
+- The server and the updater talk only through files in the shared update volume. The updater trusts nothing there
+  except a manifest signed with its own key, and keeps its own record of a run in `deploy/.updater-run.json`.
+- Agents already enroll again by themselves after `unknown_device` (`reenroll: true`, protocol section 1). The
+  server refuses that with `device_removed` for a machine a technician removed, and an agent that is refused
+  (`device_removed`, `invalid_deploy_id`) forgets what it enrolled with and stays idle until it is installed again.
+- `/admin/backups` is Backup monitoring (client backups). This page is **Server backups**, at
+  `/admin/server-backups`, next to Server updates.
+
+## 2. Decisions for the maintainer
+
+1. **Off-host targets first** (stage 3): S3-compatible object storage, SFTP, or both in one stage.
+   Recommended: both in one stage. They share the encrypted archive and retention; each target is small.
+2. **Default schedule and retention** for scheduled backups, on by default in new and existing installs.
+   Recommended: daily at 02:00 in the server's time zone; keep 7 daily, 4 weekly, 3 monthly (at most 14 scheduled
+   backups on the host). Update backups keep their own count (5). The free-space check stops a backup that would
+   fill the disk, and raises an alert instead.
+3. **Ship stage 1 on its own** before restore is built. Recommended: yes. Scheduled backups and the page are useful
+   alone and change nothing on the running system; restore is the risky part and needs a dev VM test.
+4. **Full restore test on the dev VM (VM 160)** for stage 2. Asked for when stage 2 is ready.
+
+## 3. Design
+
+### 3.1 Backups
+
+- **Kinds:** `update` (before an update, as today), `scheduled`, `manual` (Back up now, with an optional note), and
+  `restore` (taken before a restore, so the restore can be undone). `backup.json` gains `kind`, `version` (what ran),
+  `note`, `pinned`, `verified_at`, and `test_restore` (when, how long, result). New folders use the format
+  `it-kajigger-backup/2`; the updater still reads `it-kajigger-update-backup/1` folders as kind `update`. An older
+  updater ignores the new format, so a downgraded updater never prunes scheduled backups.
+- **Without maintenance mode:** `pg_dump` runs in one snapshot, so the database copy is consistent while the server
+  keeps working. The data folder is archived after it, so it can hold files newer than the dump; a file that
+  disappears while the archive is written is skipped, and one that changes size is read again once, then skipped
+  with a line in the log. The documentation says so.
+- **Verified when taken:** SHA-256 of each file and `pg_restore -l`, as today; `verified_at` records it.
+- **Weekly test restore:** after the first scheduled backup of each week, the updater restores the newest backup
+  into a scratch database (`<db>_restore_test`) in the same Postgres container, checks that `schema_migrations`
+  matches `backup.json`, and drops it. It checks the Postgres volume's free space first (`df` in that container).
+  The result goes in that backup's `backup.json`; a failure raises the alert below.
+- **Free space** (database plus data folder plus 1 GiB, as today) is checked after expired backups are pruned and
+  before the dump.
+- **Retention:** scheduled backups by days, weeks, and months (the newest of each day, ISO week, and month, for the
+  configured number of each); update and restore backups by count (the existing setting); manual backups until they
+  are deleted. A pinned backup is never deleted by retention. Unfinished folders (no `backup.json`) are removed after
+  a day, as today.
+- **One job at a time:** update runs and backup jobs share the updater's one worker. A scheduled backup due during
+  an update waits for it; Update now is refused while a backup runs, and the server does not time out an update
+  request while the updater reports that it is busy with a backup. A scheduled backup waits while maintenance mode is
+  on or the server container is stopped (someone may be restoring by hand).
+
+### 3.2 Server and updater files (stage 1)
+
+| File | Written by | Holds |
+|---|---|---|
+| `backup-config.json` | server | schedule (on, time, time zone), retention counts |
+| `backup-request.json` | server | one job: `backup` (note), `pin`, `unpin`, `delete`, `test_restore`; id, who asked |
+| `backup-status.json` | updater | the current or last job (state, log, error), next scheduled time, last scheduled result, last test restore |
+| `updater.json` | updater | the heartbeat, whose `backups` list gains the new fields |
+
+The updater copies the configuration into `deploy/.updater-backups.json` and works from that copy, so backups keep
+running on schedule while the server is down. It applies floors (at least one of each kind is kept) so a compromised
+server cannot set retention to delete everything at once; pinned backups and the newest backup are never deleted by a
+request. Backup names in requests must match an existing folder with a valid `backup.json`.
+
+### 3.3 Alerts
+
+The server checks the updater's report every minute. A failed scheduled backup, a failed test restore, or a missed
+backup (the schedule is on, and no scheduled backup succeeded within 3 hours after it was due, which also covers an
+updater that is not running) sends a notification through the alert channels (as HTTPS certificate problems do,
+severity major) once per problem, and shows an administrators' banner until a backup succeeds.
+
+### 3.4 API (stage 1, administrators only)
+
+- `GET /system/backups`: backups (all kinds), schedule, last results, next time, the updater's state, and the host
+  folder.
+- `PUT /system/backups/config`: schedule and retention (the update backup count stays in `update.config` and is shown
+  on both pages).
+- `POST /system/backups` `{note}`: back up now. `POST /system/backups/{name}/pin` `{pinned}`.
+  `DELETE /system/backups/{name}`. `POST /system/backups/test-restore`.
+- Each call is audited when the server hands it to the updater; the outcome shows in the job status.
+
+### 3.5 Restore and roll back (stage 2)
+
+- A restore is a run in `update_runs` (new columns `kind`: `update`, `restore`, `rollback`; `backup_name`), with
+  the same progress card, steps, log, and History entry as an update. Steps: verify the backup (checksums), check
+  free space, make sure the backup's image is on the host (pulled by digest if not), then, in maintenance mode: a
+  fresh `restore` backup, stop the server, restore the database and the data folder, start the backup's image, check
+  its health. If that fails, the updater puts the fresh backup back (today's rollback path).
+- The updater starts only the image recorded in its own `backup.json` (in the deployment folder, which the server
+  cannot write). This is the one case where it runs an older version than `.env` has.
+- **Preview:** the server shows the backup's time and version and counts what was created since (tickets, devices,
+  clients, invoices, documents, credentials). The administrator types the server's name to confirm.
+- **History after a restore:** the restored database does not know the restore run, and an update backup holds its
+  own update as still installing. The restore request carries the run and the outcome of the update the backup was
+  taken for; the updater keeps them in its run record, and the restored server records the restore from the
+  updater's report, closes that update with its real outcome, and audits the restore (as rollbacks are recorded
+  today).
+- **Roll back an update:** a succeeded update in History offers "Roll back to <version>" while its backup exists,
+  warning that changes made since are lost. It is a restore of that backup. The newer release is offered again by the
+  next release check.
+
+### 3.6 Agents after a restore (stage 2)
+
+What happens today when the database goes back in time:
+
+- A device enrolled after the backup, or whose key was rotated after it: `unknown_device`, then it enrolls again with
+  its deployment ID and gets a device (the same machine keeps its device when one exists). This works.
+- A device a technician removed before the backup and installed again after it: the restored `removed_devices` row
+  refuses it, and the agent forgets its deployment ID. For 14 days after a restore the server accepts these
+  re-enrollments and lists them on Server backups, so a technician can remove them again.
+- A device of a client created after the backup: its deployment ID is unknown (`invalid_deploy_id`) and the agent
+  forgets it. Agent change: after a refusal during automatic re-enrollment (not an installation), keep the ID and try
+  again every 6 hours for 30 days. The server records refused attempts after a restore (host name, deployment ID,
+  when) and lists them; creating the client again can take over the lost deployment ID, and its agents come back.
+- Numbers agents check against replays: the signed publisher list number (a lower one is refused), agent build
+  versions (an older build is refused), Admin access policy bundles, and Ghost Shell generations. After a restore the
+  server moves each past anything it may have issued, and resends rollouts and Admin access policies as agents
+  reconnect. Stage 2 checks each against the agent code and the protocol before changing anything.
+
+### 3.7 Off-host copies and download (stage 3)
+
+- A portable archive: the backup folder as one tar, encrypted on the host with AES-256-GCM in chunks under a key
+  derived (HKDF) from the master key, which the updater reads from `.env`. The header names the format and a key
+  check, so a wrong master key is reported as such. The master key is never in a backup or an archive.
+- Each scheduled backup is copied to the configured target (S3-compatible or SFTP) with its own retention. Target
+  credentials are sealed in the server's vault and handed to the updater encrypted under the derived key, so the
+  update volume never holds them in plain text. SFTP pins the server's host key on first use.
+- Download prepares the same archive in the update volume for the server to stream once, then deletes it (1 hour at
+  most). It needs free space for one archive.
+- The page says where the master key must be kept: somewhere other than this host, since no backup can be read
+  without it.
+
+### 3.8 A new server from a backup (stage 4)
+
+The first-run page offers "Restore from a backup": an uploaded archive (in chunks, into the update volume) or a file
+copied into the deployment folder's `backups/incoming/`, plus the master key. The updater decrypts and checks the
+archive, writes the master key into `.env`, restores, and starts the backup's image. Like the first-run page itself,
+this is open only while the server has no users.
+
+### 3.9 Access and audit
+
+Everything here is for administrators. Back up now, pin, delete, download, settings, restore, and roll back are
+audited. A restore's audit entry is written after it, from the updater's report, so the restore does not erase it.
+
+## 4. Stages
+
+Each stage ships on its own. Done means: `go vet ./... && go build ./...`, Go unit tests (the updater against the
+fake Docker CLI), web typecheck and a web build into a scratch folder, cargo tests when the agent changed, the page
+checked in the demo preview, `docs/self-update.md`, `docs/api`, demo fixtures and a What's new entry, committed on
+`claude/server-backups`.
+
+1. **Scheduled backups and the Server backups page:** sections 3.1 to 3.4. The updater's backup jobs, schedule,
+   retention, test restore; the server API, alerts, and banner; the page; the Server updates page links to it.
+2. **Restore, roll back, and agents after a restore:** sections 3.5 and 3.6, with `docs/agent-protocol.md` and the
+   agent change. Needs the dev VM restore test.
+3. **Off-host copies and download:** section 3.7.
+4. **Restore on the first-run page:** section 3.8.
+
+## 5. Risks
+
+- A restore loses everything since the backup, and a backup holds every client's data. Hence administrators only,
+  audit, and typing the server's name.
+- A compromised server could ask for a restore of an old backup, which starts an older (genuine, once-running) image.
+  It could already destroy its own database; the updater still never installs an image it did not run itself.
+- Same-host backups do not survive losing the host. Off-host copies (stage 3) are the answer, and the page says so
+  until one is configured.
