@@ -73,8 +73,12 @@ func (m *module) backupConfig(ctx context.Context) (release.BackupConfig, error)
 	if err != nil {
 		return release.BackupConfig{}, err
 	}
+	off, err := m.offsiteConfig(ctx)
+	if err != nil {
+		return release.BackupConfig{}, err
+	}
 	return release.BackupConfig{Enabled: s.Enabled, Time: s.Time, TimeZone: tz, KeepDaily: s.KeepDaily, KeepWeekly: s.KeepWeekly,
-		KeepMonthly: s.KeepMonthly, KeepUpdate: uc.KeepBackups}.Normalize(), nil
+		KeepMonthly: s.KeepMonthly, KeepUpdate: uc.KeepBackups, Offsite: off}.Normalize(), nil
 }
 
 // syncBackupConfig hands the configuration to the updater when it differs from what the updater was last given.
@@ -177,6 +181,12 @@ func problemFor(cfg release.BackupConfig, st *release.BackupStatus, updaterOK bo
 		return &backupProblem{Kind: "test_failed", Title: "Server backup does not restore", key: "test:" + t.At.UTC().Format(time.RFC3339),
 			Message: fmt.Sprintf("The test restore of the backup %s failed: %s. Take a new backup and test it on the Server backups page.", st.LastTestOf, t.Error)}
 	}
+	if o := st.Offsite; cfg.Offsite.Kind != "" && o != nil && o.LastCopy != nil && !o.LastCopy.OK &&
+		(o.LastSuccess == nil || o.LastSuccess.Before(o.LastCopy.At)) {
+		return &backupProblem{Kind: "offsite_failed", Title: "Off-host backup copy failed", key: "offsite:" + o.LastCopy.At.UTC().Format(time.RFC3339),
+			Message: fmt.Sprintf("Copying the server backup %s to %s failed: %s. The backup is still on the host; copy it again from the "+
+				"Server backups page once the target works.", o.LastCopy.Name, o.Target, o.LastCopy.Error)}
+	}
 	return nil
 }
 
@@ -228,17 +238,24 @@ func (m *module) auditJobs(ctx context.Context, st *release.BackupStatus) {
 			continue
 		}
 		now = append(now, j.ID)
-		if seen[j.ID] || (j.Action != release.ActionBackup && j.Action != release.ActionScheduled && j.Action != release.ActionTestRestore) {
+		if seen[j.ID] || (j.Action != release.ActionBackup && j.Action != release.ActionScheduled && j.Action != release.ActionTestRestore &&
+			j.Action != release.ActionCopy) {
 			continue
 		}
 		what := map[string]string{release.ActionBackup: "Server backup", release.ActionScheduled: "Scheduled server backup",
-			release.ActionTestRestore: "Test restore"}[j.Action]
+			release.ActionTestRestore: "Test restore", release.ActionCopy: "Off-host copy of " + j.Name}[j.Action]
 		var summary string
 		switch {
 		case j.State == release.JobFailed:
 			summary = what + " failed: " + j.Error
 		case j.Action == release.ActionTestRestore:
 			summary = "Test restore of the server backup " + j.Name + " passed"
+		case j.Action == release.ActionCopy:
+			target := ""
+			if st.Offsite != nil {
+				target = " to " + st.Offsite.Target
+			}
+			summary = "Copied the server backup " + j.Name + target + " (" + sizeText(j.Size) + ")"
 		default:
 			summary = what + " " + j.Name + " taken"
 		}
@@ -301,6 +318,9 @@ func (m *module) getBackups(w http.ResponseWriter, r *http.Request) error {
 			next = *st.NextAt
 		}
 		out["next_at"] = next
+	}
+	if out["offsite"], err = m.offsiteView(ctx, st); err != nil {
+		return err
 	}
 	httpx.OK(w, out)
 	return nil
@@ -428,7 +448,7 @@ func (m *module) askUpdater(r *http.Request, action, name, note string) (string,
 	if !ok {
 		return "", httpx.Conflict(problem)
 	}
-	if action == release.ActionBackup || action == release.ActionTestRestore {
+	if action == release.ActionBackup || action == release.ActionTestRestore || action == release.ActionCopy || action == release.ActionDownload {
 		if hb.Busy != "" {
 			return "", httpx.Conflict("A backup job is running. Try again when it has finished.")
 		}

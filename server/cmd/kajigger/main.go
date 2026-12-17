@@ -47,6 +47,8 @@ func main() {
 		switch os.Args[1] {
 		case "updater": // the updater service (docs/self-update.md)
 			os.Exit(updater.Main(os.Args[2:]))
+		case "archive": // read a backup archive: a download or an off-host copy (docs/self-update.md)
+			os.Exit(updater.ArchiveCommand(os.Args[2:]))
 		case "release": // release signing tools for the release pipeline
 			os.Exit(releaseCommand(os.Args[2:]))
 		case "https": // "kajigger https off": undo a switch to https that locked administrators out (docs/https.md)

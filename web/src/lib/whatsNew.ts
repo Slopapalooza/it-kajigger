@@ -27,6 +27,13 @@ export const WHATS_NEW: WhatsNewRelease[] = [
         link: "Open Server backups",
         admin: true,
       },
+      {
+        title: "Off-host copies of server backups",
+        body: "Each nightly backup can now be copied to S3-compatible storage or an SFTP server, encrypted with the master key, with its own retention, so losing the host no longer loses the backups. Any backup can also be downloaded as the same encrypted archive.",
+        to: "/admin/server-backups",
+        link: "Set up off-host copies",
+        admin: true,
+      },
     ],
   },
   {

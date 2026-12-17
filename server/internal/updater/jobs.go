@@ -11,6 +11,7 @@ import (
 	"time"
 	"unicode"
 
+	"kajigger/internal/offsite"
 	"kajigger/internal/release"
 	"kajigger/internal/version"
 )
@@ -32,6 +33,7 @@ type backupState struct {
 	LastTest     *release.TestResult     `json:"last_test,omitempty"`
 	LastTestOf   string                  `json:"last_test_of,omitempty"`
 	Jobs         []release.BackupJob     `json:"jobs"`
+	Offsite      *release.OffsiteStatus  `json:"offsite,omitempty"`
 }
 
 const (
@@ -70,7 +72,9 @@ func (u *Updater) loadBackupState() {
 	}
 	u.bmu.Lock()
 	u.bs = bs
+	u.offsiteFor(bs.Config.Offsite)
 	u.bmu.Unlock()
+	u.offsiteCheck.Store(bs.Config.Offsite.Kind != "")
 	u.saveBackups()
 }
 
@@ -86,7 +90,8 @@ func (u *Updater) saveBackupsLocked() {
 		slog.Error("write backup record", "err", err)
 	}
 	st := release.BackupStatus{UpdatedAt: u.clock().UTC(), Config: u.bs.Config, Waiting: u.waiting, LastSchedule: u.bs.LastSchedule,
-		LastSuccess: u.bs.LastSuccess, LastTest: u.bs.LastTest, LastTestOf: u.bs.LastTestOf, Jobs: u.bs.Jobs, Since: u.bs.Since}
+		LastSuccess: u.bs.LastSuccess, LastTest: u.bs.LastTest, LastTestOf: u.bs.LastTestOf, Jobs: u.bs.Jobs, Since: u.bs.Since, Offsite: u.bs.Offsite}
+	st.Config.Offsite.Credentials = "" // sealed, but the report has no use for them
 	if u.bs.Config.Enabled {
 		next := u.bs.Config.NextDue(u.clock())
 		if due := u.bs.Config.LastDue(u.clock()); u.pending(due) {
@@ -126,6 +131,8 @@ func (u *Updater) backupTick(ctx context.Context) {
 		u.handleBackupRequest(ctx, req)
 	}
 	u.scheduleTick(ctx)
+	u.checkOffsite(ctx)
+	u.pruneDownloads()
 }
 
 // takeBackupConfig copies a changed configuration from the server. It is normalized first: at least one backup of
@@ -144,13 +151,19 @@ func (u *Updater) takeBackupConfig() {
 			// Turned on: the next scheduled time counts, not one that passed while it was off.
 			u.bs.Since = u.clock().UTC()
 		}
+		offsiteChanged := c.Offsite != u.bs.Config.Offsite
 		u.bs.Config = c
+		u.offsiteFor(c.Offsite)
 		u.saveBackupsLocked()
+		if offsiteChanged {
+			u.offsiteCheck.Store(c.Offsite.Kind != "")
+		}
 	}
 	u.bmu.Unlock()
 	if changed {
 		slog.Info("backup settings changed", "enabled", c.Enabled, "time", c.Time, "time_zone", c.TimeZone,
-			"keep", fmt.Sprintf("%d daily, %d weekly, %d monthly, %d update", c.KeepDaily, c.KeepWeekly, c.KeepMonthly, c.KeepUpdate))
+			"keep", fmt.Sprintf("%d daily, %d weekly, %d monthly, %d update", c.KeepDaily, c.KeepWeekly, c.KeepMonthly, c.KeepUpdate),
+			"off_host", nonEmpty(offsite.Label(c.Offsite), "none"))
 	}
 }
 
@@ -223,7 +236,7 @@ func (u *Updater) handleBackupRequest(ctx context.Context, req *release.BackupRe
 		}
 		u.jobLog(job, "Deleted %s", req.Name)
 		u.endJob(job, nil)
-	case release.ActionBackup, release.ActionTestRestore:
+	case release.ActionBackup, release.ActionTestRestore, release.ActionCopy, release.ActionDownload:
 		if !u.jobRunning.CompareAndSwap(false, true) {
 			u.startJob(job)
 			u.endJob(job, errors.New("another backup job is running; try again when it has finished"))
@@ -232,10 +245,15 @@ func (u *Updater) handleBackupRequest(ctx context.Context, req *release.BackupRe
 		u.startJob(job)
 		go func() {
 			defer u.jobRunning.Store(false)
-			if req.Action == release.ActionBackup {
+			switch req.Action {
+			case release.ActionBackup:
 				u.runBackup(ctx, job, time.Time{})
-			} else {
+			case release.ActionTestRestore:
 				u.runTest(ctx, job, req.Name)
+			case release.ActionCopy:
+				u.runCopy(ctx, job, req.Name)
+			case release.ActionDownload:
+				u.runDownload(ctx, job, req.Name)
 			}
 		}()
 	default:
@@ -382,6 +400,13 @@ func (u *Updater) runBackup(ctx context.Context, job *release.BackupJob, due tim
 			test.Name = name
 			u.startJob(test)
 			u.runTestLocked(ctx, test, name)
+		}
+		// Then off-host, so a copy of each scheduled backup leaves the host.
+		if err == nil && u.backupConfig().Offsite.Kind != "" {
+			cp := u.newJob(fmt.Sprintf("copy-%d", u.clock().Unix()), release.ActionCopy, "")
+			cp.Name = name
+			u.startJob(cp)
+			u.runCopyLocked(ctx, cp, name, true)
 		}
 	}
 	u.heartbeat(ctx)

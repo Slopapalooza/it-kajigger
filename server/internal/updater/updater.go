@@ -21,6 +21,7 @@ import (
 	"syscall"
 	"time"
 
+	"kajigger/internal/offsite"
 	"kajigger/internal/release"
 	"kajigger/internal/version"
 )
@@ -65,6 +66,11 @@ type Updater struct {
 	nextScheduleCheck time.Time   // backup loop only
 	clock             func() time.Time
 
+	// Off-host copies (offsite.go). openTarget connects to the target (offsite.Open; tests replace it).
+	openTarget   func(ctx context.Context, cfg release.Offsite, sec offsite.Secret) (offsite.Target, error)
+	offsiteCheck atomic.Bool // the target is to be listed again (its settings changed, or the updater started)
+	checking     atomic.Bool // a listing runs
+
 	// Timing, shortened in tests.
 	pickupEvery   time.Duration
 	healthTimeout time.Duration
@@ -95,7 +101,7 @@ func Main(args []string) int {
 		started:   time.Now(),
 
 		pickupEvery: 2 * time.Second, healthTimeout: 10 * time.Minute, stableFor: 30 * time.Second, prepareWait: 15 * time.Minute,
-		httpGet: httpStatus, free: freeSpace, clock: time.Now,
+		httpGet: httpStatus, free: freeSpace, clock: time.Now, openTarget: offsite.Open,
 	}
 	slog.Info("IT-Kajigger updater starting", "version", version.Version)
 	if err := u.init(ctx); err != nil {

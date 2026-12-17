@@ -16,14 +16,22 @@ and the job's progress and outcome appear in `GET /system/backups` (`status.jobs
   folder files that changed while it was copied), test_restore ({at, ok, seconds, tables, error}), image`.
 - `status`: the updater's report, or `null` before it has made one: `next_at, waiting (why a due backup has not
   started), last_scheduled ({due, at, ok, error, name, tries}), last_success, last_test, last_test_of, since, jobs[]`.
-  A job is `{id, action (backup | scheduled | test_restore | pin | unpin | delete), state (waiting | running | done |
-  failed), name, note, requested_by, started_at, finished_at, error, log[] ({at, text})}`; the last 10 are kept.
+  A job is `{id, action (backup | scheduled | test_restore | pin | unpin | delete | copy | download), state (waiting |
+  running | done | failed), name, note, requested_by, started_at, finished_at, error, log[] ({at, text}), file (a
+  prepared download), size (of a copy or a download)}`; the last 10 are kept. `status.offsite` is the off-host report,
+  absent when copies are off: `{target, checked_at, error (the target could not be listed), last_copy ({name, at, ok,
+  error, size, seconds, scheduled}), last_success, archives[] ({backup, size, modified})}`.
 - `updater`: `{ok, problem, version, updated_at, host_dir, busy (the backup job running, if any), backups_free (bytes)}`.
-- `problem`: `{kind (failed | missed | test_failed), title, message}` or `null`; `next_at`; `request_waiting` (the
+- `problem`: `{kind (failed | missed | test_failed | offsite_failed), title, message}` or `null`; `next_at`; `request_waiting` (the
   updater has not taken the last request yet); `updating` (an update is in progress).
 - Restores: `restore_blocked` (why a restore cannot start now, `""` when it can), `confirm_name` (the server's host
   name, typed to confirm), `current_version`, and `restore_run` (the restore or roll back in progress, as in
   `GET /system/update/runs/{id}`).
+- `offsite`: the off-host settings, never their credentials: `settings` (`null` when off, else `{kind (s3 | sftp),
+  endpoint, region, bucket, path_style, host, port, user, auth (key | password), host_key, folder, keep_daily,
+  keep_weekly, keep_monthly, saved_at, saved_by}`), `label` (where copies go, in words), `has_secret`,
+  `access_key_hint` (the access key's last 4 characters), `host_key_fingerprint`, `public_key` (the key this server
+  made for SFTP, once made), and `updater_has_settings` (the updater has taken them).
 
 | Method | Path | Body | |
 |---|---|---|---|
@@ -36,11 +44,21 @@ and the job's progress and outcome appear in `GET /system/backups` (`status.jobs
 | GET | `/system/backups/{name}/restore` | | What a restore would do: `{backup, running, confirm, blocked, older, lost[] ({label, count}: rows created since the backup)}` |
 | POST | `/system/backups/{name}/restore` | `{confirm}` (the server's host name) | Restore the backup; `201` with the run |
 | POST | `/system/update/runs/{id}/rollback` | `{confirm}` | Roll a succeeded update back with its backup, while the server still runs its version; `201` with the run |
+| POST | `/system/backups/offsite/test` | the settings, as for `PUT` | Connect, write, read back, list, and delete a test file: `{ok: true, label, probe: {archives, host_key, fingerprint, warning}}` or `{ok: false, failure: {error, host_key_changed, fingerprint}}` (both `200`) |
+| PUT | `/system/backups/offsite` | `{kind, endpoint, region, bucket, path_style, access_key, secret_key}` or `{kind, host, port, user, auth, password, accept_host_key}`, with `folder, keep_daily (1-60), keep_weekly (1-52), keep_monthly (1-36)` | Test, then save; credentials left empty keep the stored ones. Answers like `GET /system/backups` |
+| DELETE | `/system/backups/offsite` | | Stop copying; the copies already there stay |
+| POST | `/system/backups/offsite/key` | `{replace}` | Make the SFTP key pair (or a new one with `replace`): `{public_key}` |
+| POST | `/system/backups/{name}/copy` | | Copy the backup off-host now |
+| POST | `/system/backups/{name}/download` | | Pack the backup into an encrypted archive for download; when the job is done, its `file` is ready |
+| GET | `/system/backups/downloads/{file}` | | The archive (`application/octet-stream`), once: it is deleted after it is sent |
 
 Errors: `409` when the updater is not running or not ready (the message says why), when it has not taken the previous
-request yet, and for Back up now, test restores, and restores while a backup job, an update, or a restore runs (or
-maintenance mode is on, for a restore); `400` for a restore whose confirmation does not match; `404` for a backup the
-updater does not list. Every request is in the audit log (`server_backup`, settings changes as `backup_settings`).
+request yet, and for Back up now, test restores, restores, copies, and downloads while a backup job, an update, or a
+restore runs (or maintenance mode is on, for a restore); `400` for a restore whose confirmation does not match and for
+off-host settings that fail their test; `409` when an SFTP server's host key differs from the pinned one (the test
+endpoint gives the new `fingerprint`; save again with `accept_host_key` set to it); `404` for a backup
+the updater does not list and for a download that is not ready or was already fetched. Every request is in the audit
+log (`server_backup`, settings changes as `backup_settings`), and so is each completed download.
 
 A restore or roll back is a run of `GET /system/update/runs` (`kind` `restore` or `rollback`, `backup_name`); it is
 followed and canceled like an update (docs/self-update.md, section 7).

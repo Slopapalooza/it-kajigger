@@ -2,16 +2,17 @@
 
 How the IT-Kajigger server (the Docker Compose deployment in `deploy/`) finds new releases, tells administrators,
 and updates itself with one click: maintenance mode, backup, new version, database migrations, health check, and
-automatic rollback. The same updater backs the server up every night (section 6) and restores a backup from the
-interface (section 7). Each server release carries the Windows builds made for it (section 8).
+automatic rollback. The same updater backs the server up every night, copies each backup off the host, encrypted
+(section 6), and restores a backup from the interface (section 7). Each server release carries the Windows builds
+made for it (section 8).
 
 Decisions (maintainer, 2026-12-01): releases are GitHub Releases with prebuilt images on GitHub Container Registry and
 a signed `release.json`; the container is replaced by an updater sidecar in the same Compose project; a server
 release may carry agent builds, which are imported after a successful update but never rolled out by it. From 0.1.1
 (maintainer, 2026-12-10) the server image carries every Windows build instead, published when the server starts, and
 uploads are off by default. Scheduled backups (maintainer, 2026-12-17): on by default, daily at 02:00 in the server's
-time zone, keeping 7 daily, 4 weekly, and 3 monthly backups; restore from the interface and off-host copies follow
-(`docs/plans/server-backups.md`).
+time zone, keeping 7 daily, 4 weekly, and 3 monthly backups; then restore from the interface, and off-host copies to
+S3-compatible storage or SFTP (`docs/plans/server-backups.md`).
 
 ## 1. Pieces
 
@@ -100,8 +101,9 @@ Files in the update volume:
 | `updater.json` | updater | heartbeat every 30 s: version, host folder, running image, backups, what blocks updates, the backup job running, free space where backups go |
 | `server.json` | server | written at startup: version, migrations `ok` or `failed` with the error |
 | `backup-config.json` | server | the backup schedule and retention (section 6) |
-| `backup-request.json` | server | one backup job: back up, pin, unpin, delete, test restore; taken and removed by the updater |
-| `backup-status.json` | updater | backup jobs with their logs (the last 10), the last scheduled backup, the last test restore, the next time |
+| `backup-request.json` | server | one backup job: back up, pin, unpin, delete, test restore, copy off-host, prepare a download; taken and removed by the updater |
+| `backup-status.json` | updater | backup jobs with their logs (the last 10), the last scheduled backup, the last test restore, the next time, off-host copies (without credentials) |
+| `downloads/` | updater | a prepared download, `<id>.itkj-backup`, owned by the server's user; deleted by the server once sent, or by the updater after an hour |
 | `restored.json` | updater | written while a restore starts the restored server, removed when the restore ends: which run and backup, when it was taken (section 7) |
 
 The server can write anything in the update volume, so the updater never takes decisions from what it reads back
@@ -148,8 +150,8 @@ and owned like the deployment folder, with:
 
 The master key is never in a backup; it stays in `.env`. Without it a restored server cannot read stored credentials,
 two-factor seeds, or integration tokens, so keep a copy away from the host, as `.env.example` says. Backups on the
-host do not survive losing the host: copy the `backups` folder to other storage too, as carefully as the server itself
-(a backup holds every client's tickets and documents).
+host do not survive losing the host: set up off-host copies (below), or copy the `backups` folder to other storage, as
+carefully as the server itself (a backup holds every client's tickets and documents).
 
 | Kind | Taken | Kept |
 |---|---|---|
@@ -194,6 +196,57 @@ the newest one, or the one an unfinished update needs, and keeps at least one ba
 settings say, so a compromised server cannot leave the site without a backup. The server audits each request when it
 hands it over; the outcome and log show on the page. API: [docs/api/system.md](api/system.md).
 
+### Off-host copies and downloads
+
+Off-host copies send each scheduled backup to S3-compatible object storage or an SFTP server (Server backups,
+Off-host copies), so losing the host does not lose the backups. Download hands one backup to an administrator's
+browser. Both are the same **archive**, `<backup>.itkj-backup`:
+
+- The backup folder (`backup.json` first, then the files it lists) as one tar, encrypted with AES-256-GCM in 1 MiB
+  chunks under a key derived from the master key (HKDF-SHA256, with a random salt per archive).
+- A header, readable without the key, that names the backup, its version, and when it was taken, with a key check:
+  an archive made with another master key is reported as such. Every chunk is bound to the header and numbered, and
+  the last one is marked, so a changed, reordered, or cut-short archive is refused.
+- The updater reads the master key from `KAJIGGER_MASTER_KEY` in the deployment's `.env`. No archive can be opened
+  without it, so keep the key away from the copies too: a copy of `.env` beside them would undo the encryption.
+
+**Settings.** Saving tests them first: the server connects, writes a small file, reads it back, lists the folder, and
+deletes the file. A file that can be written but not deleted is a warning: copies work, but retention cannot delete
+old ones (which may be what storage that keeps every object is for).
+
+- S3-compatible storage: the endpoint, the bucket, the region (default `us-east-1`), an access key and secret key, and
+  whether the bucket is addressed in the path (`https://host/bucket`, which most self-hosted storage needs) or in the
+  host name. Requests are signed with Signature Version 4.
+- SFTP: the server, port, and user, signing in with a key the server makes (the page shows its public key, for the
+  account's `authorized_keys`) or a password. The server's host key is pinned when the settings are saved, and its
+  fingerprint is shown. If the key changes, copies stop and the settings show the new fingerprint, which an
+  administrator must confirm to pin it. The new key is read without signing in, so neither the password nor a key
+  signature reaches a server whose key changed.
+- The folder (an S3 key prefix) the archives go in, `it-kajigger` unless changed, and the retention.
+
+**Credentials** are sealed in the vault (settings `backup.offsite.secret`, and `backup.offsite.ssh_key` for the key
+made here). The server hands them to the updater in `backup-config.json`, sealed under a second key derived from the
+master key, so the update volume never holds them in plain text; the updater's status leaves them out.
+
+**Copies.** After each scheduled backup (and its weekly test restore), the updater streams the archive to the target,
+then lists the folder and checks that the archive arrived with every byte it sent. On S3-compatible storage a large
+archive goes up in parts of at least 16 MiB, each retried, and an upload that fails is aborted; on SFTP it is written
+as `<name>.partial` and renamed when complete. Copy off-host, on a backup, copies it on request. Then the target's own
+retention runs: the newest archive of each of the last 7 days, 4 weeks, and 12 months (settings), plus the newest and
+the one just copied, are kept; older archives are deleted. Only archives are deleted (names `<UTC time>-….itkj-backup`);
+anything else in the folder is left alone. A copy that fails leaves the backup on the host, alerts like a failed backup
+(`Off-host backup copy failed`), and shows on the page until a copy succeeds. When the settings change, the updater
+lists the target again, and the page shows whether it can reach it. Turning copies off leaves the archives where they
+are. Copies, downloads, and backups share the updater's one worker: a scheduled backup waits for a long copy.
+
+**Download.** The updater writes the archive into the update volume (`downloads/<id>.itkj-backup`, after checking
+there is room for all of it), and the page fetches it from the server, which sends it once and deletes it. One not
+fetched within an hour is deleted by the updater. The request and each completed download are audited.
+
+**Reading an archive.** `kajigger archive info <file>` shows which backup an archive holds, without the key.
+`kajigger archive unpack <file>` decrypts it, checks every file against `backup.json`, and puts the backup folder in
+`backups/`, where Server backups lists it and can restore it. See "From an archive" below.
+
 ### Restore by hand
 
 When a restore's or an update's rollback failed, when the updater is not running, or for a backup without a recorded
@@ -215,6 +268,17 @@ still shows that update in progress, the server reads the updater's last status,
 now runs the older version), and ends maintenance mode by itself; otherwise end it on the Updates page. A scheduled or
 manual backup starts normally. Scheduled backups wait while the server is stopped, so none runs halfway through these
 commands.
+
+**From an archive** (an off-host copy or a download), on a server with the same `KAJIGGER_MASTER_KEY` in `.env`: for
+instance a new host set up after the old one was lost. Put the archive in the deployment folder, then:
+
+```sh
+docker compose run --rm --no-deps --entrypoint kajigger updater archive unpack /deploy/<backup>.itkj-backup
+```
+
+This reads the master key from `/deploy/.env`, refuses an archive made with another key or damaged on the way, and
+adds the backup to `backups/`. Restore it on Server backups (on a new server, after creating the first administrator:
+the restored database brings its own accounts back), or with the commands above and `B=backups/<backup>`.
 
 ## 7. An update run
 
@@ -335,8 +399,15 @@ maintenance mode, a stopped server, and an update; a failure tried again hourly;
 schedule began; Back up now with a note, pin, unpin, and refused deletes of a pinned backup, the newest one, and a
 path; retention by days, weeks, and months; old-format backups; a damaged archive), and restores (rolling an update
 back, with the server's copy closing the update and carrying the restore; a restore whose version fails put back;
-refused names, missing and damaged backups; a missing image downloaded). The integration test
-`internal/rmm/restore_agents_integration_test.go` covers enrollment after a restore and the fix-ups.
+refused names, missing and damaged backups; a missing image downloaded), and off-host copies (a scheduled backup
+copied, checked, and the target pruned to its retention without touching other files; a failed copy reported while
+the backup stands; a copy on request; an unreachable target; a download prepared and unpacked with `kajigger archive`,
+a bad id refused, an old download deleted; no master key). `internal/backuparchive` tests the archive (every chunk
+boundary, wrong key, cut-short, changed, and extra bytes, files that do not match `backup.json`), and
+`internal/offsite` the targets against an in-process S3-compatible bucket that checks every signature (path and host
+addressing, multipart with a retried part and an aborted upload, paging, refusals) and an in-process SSH server
+(host key pinning and a changed key, key and password sign-in), with the reference Signature Version 4 vector. The
+integration test `internal/rmm/restore_agents_integration_test.go` covers enrollment after a restore and the fix-ups.
 
 End to end (2026-12-01, dev VM, separate Compose project `kj-selfupdate` on port 8097 with its own Postgres, a local
 registry on 127.0.0.1:5097, a release feed standing in for GitHub, releases signed with a throwaway key, and three
@@ -354,6 +425,14 @@ simulated agents):
   0.1.0 mechanism; later releases bundle them, section 8).
 - Backup retention (oldest pruned) and the "Restore by hand" commands above, run as written.
 
-Not exercised end to end: a private ghcr.io pull with the token, the GitHub Actions workflow, the real Windows
+Restore end to end (2026-12-17, dev VM, separate Compose project `kj-restorelab` on port 8096 with its own Postgres,
+a local registry, and stage 1 and stage 2 built as 0.1.19 and 0.1.20): a restore at the same version; a restore that
+put back the older 0.1.19 server; a restore of a backup taken during an update, which closed that update and ended its
+maintenance mode; a restore whose version failed, put back with the data written after the backup intact; Roll back
+from the history, including its refusals; and an agent whose deployment ID was lost, given to a client recreated
+after the restore. It found that unfinished jobs and reused job numbers needed a fix-up, added and checked the same day.
+
+Not exercised end to end: off-host copies against real S3-compatible storage and SFTP servers (the tests use
+in-process ones), a private ghcr.io pull with the token, the GitHub Actions workflow, the real Windows
 agent's on-disk job result buffer (the simulated agents do not keep one), and offline alerts after a maintenance
 window longer than the offline threshold.

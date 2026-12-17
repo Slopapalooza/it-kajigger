@@ -3,7 +3,8 @@
 // test restored every week (docs/self-update.md, section 6). Administrators only.
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-  AlertTriangle, Archive, CheckCircle2, Circle, Clock, KeyRound, Loader2, MoreHorizontal, Pin, PinOff, Play, RotateCcw, ShieldCheck, Trash2, XCircle,
+  AlertTriangle, Archive, CheckCircle2, Circle, Clock, CloudUpload, Download, KeyRound, Loader2, MoreHorizontal, Pin, PinOff, Play, RotateCcw, ShieldCheck,
+  Trash2, XCircle,
 } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Link } from "react-router";
@@ -16,6 +17,7 @@ import { copyText } from "@/lib/clipboard";
 import { fmtBytes, fmtDateTime, plural, timeAgo } from "@/lib/format";
 import { useScope } from "@/lib/scope";
 import { AdminOnly } from "../shared";
+import { OffsiteCard, offsiteCopy, OffsiteMark, type OffsiteStatus, type OffsiteView } from "./offsite";
 import { AfterRestoreCard, RestoreModal } from "./restore";
 import { RunCard, type UpdateRun } from "./Updates";
 
@@ -29,20 +31,22 @@ type Job = {
   id: string; action: "backup" | "scheduled" | "pin" | "unpin" | "delete" | "test_restore" | string;
   state: "waiting" | "running" | "done" | "failed"; name?: string; note?: string; requested_by?: string;
   started_at: string; finished_at?: string; error?: string; log: { at: string; text: string }[];
+  file?: string; size?: number; // a prepared download, and its size (copies record the size too)
 };
 type Settings = { enabled: boolean; time: string; keep_daily: number; keep_weekly: number; keep_monthly: number };
-export type BackupProblem = { kind: "failed" | "missed" | "test_failed"; title: string; message: string };
+export type BackupProblem = { kind: "failed" | "missed" | "test_failed" | "offsite_failed"; title: string; message: string };
 export type BackupsData = {
   settings: Settings; keep_update: number; time_zone: string; backups: ServerBackup[];
   status: {
     updated_at: string; since: string; next_at?: string; waiting?: string;
     last_scheduled?: { due: string; at?: string; ok: boolean; error?: string; name?: string; tries?: number };
-    last_success?: string; last_test?: TestResult; last_test_of?: string; jobs: Job[];
+    last_success?: string; last_test?: TestResult; last_test_of?: string; jobs: Job[]; offsite?: OffsiteStatus;
   } | null;
   updater: { ok: boolean; problem: string; version?: string; updated_at?: string; host_dir?: string; busy?: string; backups_free?: number };
   problem: BackupProblem | null; request_waiting: boolean; updating: boolean; next_at?: string;
   // Restores: why one cannot start now ("" when it can), the name typed to confirm, and the restore running.
   restore_blocked: string; confirm_name: string; current_version: string; restore_run?: UpdateRun;
+  offsite: OffsiteView;
 };
 
 export const BACKUP_PROBLEM_KEY = ["server-backup-problem"];
@@ -61,6 +65,8 @@ const ACTION: Record<string, string> = {
   pin: "Pin",
   unpin: "Unpin",
   delete: "Delete",
+  copy: "Copy off-host",
+  download: "Prepare a download",
 };
 
 const ENDED = new Set(["succeeded", "failed", "rolled_back", "rollback_failed", "canceled"]);
@@ -96,6 +102,24 @@ function ServerBackupsPage() {
   const [openJob, setOpenJob] = useState<string | null>(null);
   const [actionError, setActionError] = useState<unknown>(null);
   const [restoring, setRestoring] = useState<string | null>(null);
+  // A download this page asked for: once the updater has prepared it, the browser fetches it (once).
+  const [downloadJob, setDownloadJob] = useState<string | null>(null);
+  const preparedJob = data?.status?.jobs.find((j) => j.id === downloadJob);
+  useEffect(() => {
+    if (!preparedJob || busyJob(preparedJob)) return;
+    setDownloadJob(null);
+    if (preparedJob.state === "done" && preparedJob.file) {
+      const a = document.createElement("a");
+      a.href = `/api/v1/system/backups/downloads/${preparedJob.file}`;
+      a.download = "";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      toast("Download started");
+    } else {
+      setActionError(new Error(preparedJob.error || "The download could not be prepared."));
+    }
+  }, [preparedJob, toast]);
   // A restore this page started stays shown until the page is left, so its end is seen (also from the restored
   // server, which records it).
   const [watched, setWatched] = useState<UpdateRun | null>(null);
@@ -125,6 +149,18 @@ function ServerBackupsPage() {
       if (method === "del") await api.del(path);
       else await api.post(path, body);
       toast(done);
+      await refetch();
+    } catch (e) {
+      setActionError(e);
+    }
+  };
+
+  const download = async (b: ServerBackup) => {
+    setActionError(null);
+    try {
+      const r = await api.post<{ id: string }>(`/system/backups/${encodeURIComponent(b.name)}/download`, {});
+      setDownloadJob(r.id);
+      toast("Preparing the download: it starts by itself when ready");
       await refetch();
     } catch (e) {
       setActionError(e);
@@ -167,13 +203,14 @@ function ServerBackupsPage() {
 
       <div className="grid items-start gap-4 xl:grid-cols-[minmax(0,1fr)_360px]">
         <div className="min-w-0 space-y-4">
-          <BackupsCard data={data} cannot={cannot} onAsk={ask} onRestore={setRestoring} />
+          <BackupsCard data={data} cannot={cannot} onAsk={ask} onRestore={setRestoring} onDownload={download} />
           <JobsCard jobs={jobs} onOpen={setOpenJob} />
         </div>
         <div className="min-w-0 space-y-4">
           <StatusCard data={data} />
           <SettingsCard data={data} onSaved={() => void refetch()} />
-          <MasterKeyCard hostDir={data.updater.host_dir} />
+          <OffsiteCard view={data.offsite} status={data.status?.offsite} onChanged={() => void refetch()} />
+          <MasterKeyCard hostDir={data.updater.host_dir} offsite={!!data.offsite.settings} />
         </div>
       </div>
 
@@ -192,7 +229,7 @@ function ProblemNote({ problem, cannot, onBackup }: { problem: BackupProblem; ca
     <div role="alert" className="flex flex-wrap items-center gap-3 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-900">
       <AlertTriangle className="size-5 shrink-0" />
       <span className="min-w-0 flex-1"><strong className="font-semibold">{problem.title}.</strong> {problem.message}</span>
-      {!cannot && <Button variant="primary" icon={Play} onClick={onBackup}>Back up now</Button>}
+      {!cannot && problem.kind !== "offsite_failed" && <Button variant="primary" icon={Play} onClick={onBackup}>Back up now</Button>}
     </div>
   );
 }
@@ -239,7 +276,7 @@ function kindLabel(b: ServerBackup) {
   return <Badge tone={tone}>{b.kind === "update" && b.to ? `${label} to ${b.to}` : label}</Badge>;
 }
 
-function Checks({ b }: { b: ServerBackup }) {
+function Checks({ b, offsite }: { b: ServerBackup; offsite?: OffsiteStatus }) {
   const t = b.test_restore;
   return (
     <span className="flex flex-wrap items-center gap-1.5">
@@ -261,6 +298,7 @@ function Checks({ b }: { b: ServerBackup }) {
           <span className="inline-flex items-center gap-1 text-[12.5px] text-red-700"><XCircle className="size-3.5" />Restore failed</span>
         </Tooltip>
       ))}
+      <OffsiteMark status={offsite} name={b.name} />
       {!!b.warnings && (
         <Tooltip content="Files in the data folder changed or were removed while this backup copied them; its log names them. The database is not affected.">
           <span className="inline-flex items-center gap-1 text-[12.5px] text-amber-700"><AlertTriangle className="size-3.5" />{plural(b.warnings, "file changed", "files changed")}</span>
@@ -273,7 +311,7 @@ function Checks({ b }: { b: ServerBackup }) {
 type Ask = (path: string, body: unknown, done: string, method?: "post" | "del") => Promise<void>;
 
 /** What can be done with a backup, for its menu in the list and the buttons in its panel. */
-function useBackupActions(data: BackupsData, cannot: string, onAsk: Ask) {
+function useBackupActions(data: BackupsData, cannot: string, onAsk: Ask, onDownload: (b: ServerBackup) => Promise<void>) {
   const { confirm } = useFeedback();
   const path = (b: ServerBackup) => `/system/backups/${encodeURIComponent(b.name)}`;
   return (b: ServerBackup) => {
@@ -285,11 +323,27 @@ function useBackupActions(data: BackupsData, cannot: string, onAsk: Ask) {
       });
       if (ok) await onAsk(path(b), undefined, "Backup deleted", "del");
     };
+    const download = async () => {
+      const ok = await confirm({
+        title: "Download this backup?", confirmLabel: "Prepare the download",
+        message: <div className="space-y-2">
+          <p>The backup from <strong>{fmtDateTime(b.created_at)}</strong> is packed into one archive of about {fmtBytes(b.size)}, encrypted with this server's master key, and your browser downloads it.</p>
+          <p>Only the master key opens it, so keep the key too. Anyone with both can read every client's data.</p>
+        </div>,
+      });
+      if (ok) await onDownload(b);
+    };
     return {
       pin: b.pinned
         ? { label: "Unpin", icon: PinOff, disabled: !data.updater.ok, run: () => void onAsk(`${path(b)}/pin`, { pinned: false }, "Unpinned: retention applies to it again") }
         : { label: "Pin (keep it)", icon: Pin, disabled: !data.updater.ok, run: () => void onAsk(`${path(b)}/pin`, { pinned: true }, "Pinned: kept until you unpin it") },
       test: { label: "Test restore", icon: ShieldCheck, disabled: !!cannot, run: () => void onAsk("/system/backups/test-restore", { name: b.name }, "Test restore requested") },
+      download: { label: "Download…", icon: Download, disabled: !!cannot, run: () => void download() },
+      copy: {
+        label: offsiteCopy(data.status?.offsite, b.name) ? "Copy off-host again" : "Copy off-host", icon: CloudUpload,
+        disabled: !!cannot || !data.offsite.settings, hidden: !data.offsite.settings,
+        run: () => void onAsk(`${path(b)}/copy`, {}, "Copy requested: it runs while everyone keeps working"),
+      },
       del: {
         label: b.pinned ? "Delete (unpin it first)" : newest ? "Delete (the newest is kept)" : "Delete…", icon: Trash2,
         disabled: !data.updater.ok || !!b.pinned || newest, run: () => void remove(),
@@ -298,10 +352,12 @@ function useBackupActions(data: BackupsData, cannot: string, onAsk: Ask) {
   };
 }
 
-function BackupsCard({ data, cannot, onAsk, onRestore }: { data: BackupsData; cannot: string; onAsk: Ask; onRestore: (name: string) => void }) {
+function BackupsCard({ data, cannot, onAsk, onRestore, onDownload }: {
+  data: BackupsData; cannot: string; onAsk: Ask; onRestore: (name: string) => void; onDownload: (b: ServerBackup) => Promise<void>;
+}) {
   const list = data.backups;
   const total = list.reduce((n, b) => n + b.size, 0);
-  const actions = useBackupActions(data, cannot, onAsk);
+  const actions = useBackupActions(data, cannot, onAsk, onDownload);
   const [opened, setOpened] = useState<string | null>(null);
   return (
     <Card title={<span className="flex items-center gap-2"><Archive className="size-4 text-ink-500" />Backups</span>} pad={list.length === 0}
@@ -338,11 +394,13 @@ function BackupsCard({ data, cannot, onAsk, onRestore }: { data: BackupsData; ca
                   </td>
                   <td className="px-2 py-2 whitespace-nowrap text-ink-700">{b.from}</td>
                   <td className="px-2 py-2 text-right whitespace-nowrap text-ink-700 tabular-nums">{fmtBytes(b.size)}</td>
-                  <td className="px-2 py-2"><Checks b={b} /></td>
+                  <td className="px-2 py-2"><Checks b={b} offsite={data.status?.offsite} /></td>
                   <td className="px-2 py-1.5" onClick={(e) => e.stopPropagation()}>
                     <Menu trigger={<Button variant="ghost" size="sm" icon={MoreHorizontal} aria-label={`Actions for the backup from ${fmtDateTime(b.created_at)}`} />} items={[
                       { label: a.pin.label, icon: a.pin.icon, disabled: a.pin.disabled, onSelect: a.pin.run },
                       { label: a.test.label, icon: a.test.icon, disabled: a.test.disabled, onSelect: a.test.run },
+                      ...(a.copy.hidden ? [] : [{ label: a.copy.label, icon: a.copy.icon, disabled: a.copy.disabled, onSelect: a.copy.run }]),
+                      { label: a.download.label, icon: a.download.icon, disabled: a.download.disabled, onSelect: a.download.run },
                       "separator",
                       { label: a.del.label, icon: a.del.icon, danger: true, disabled: a.del.disabled, onSelect: a.del.run },
                     ]} />
@@ -353,20 +411,21 @@ function BackupsCard({ data, cannot, onAsk, onRestore }: { data: BackupsData; ca
           </tbody>
         </table></div>
       )}
-      <BackupDrawer backup={list.find((b) => b.name === opened) ?? null} actions={actions} onClose={() => setOpened(null)}
+      <BackupDrawer backup={list.find((b) => b.name === opened) ?? null} actions={actions} onClose={() => setOpened(null)} offsite={data.status?.offsite}
         restoreBlocked={data.restore_blocked} onRestore={(name) => { setOpened(null); onRestore(name); }} />
     </Card>
   );
 }
 
 /** One backup: where it is, what it holds, and its checks. */
-function BackupDrawer({ backup: b, actions, onClose, restoreBlocked, onRestore }: {
+function BackupDrawer({ backup: b, actions, onClose, restoreBlocked, onRestore, offsite }: {
   backup: ServerBackup | null; actions: ReturnType<typeof useBackupActions>; onClose: () => void;
-  restoreBlocked: string; onRestore: (name: string) => void;
+  restoreBlocked: string; onRestore: (name: string) => void; offsite?: OffsiteStatus;
 }) {
   const { toast } = useFeedback();
   const a = b ? actions(b) : null;
   const t = b?.test_restore;
+  const copy = b ? offsiteCopy(offsite, b.name) : undefined;
   return (
     <Drawer open={!!b} onClose={onClose} title={b ? `Backup from ${fmtDateTime(b.created_at)}` : "Backup"}
       subtitle={b && <span className="flex items-center gap-2">{kindLabel(b)}{b.pinned && <Badge tone="brand"><Pin className="mr-1 inline size-3" />Pinned</Badge>}</span>}
@@ -376,6 +435,8 @@ function BackupDrawer({ backup: b, actions, onClose, restoreBlocked, onRestore }
         </Tooltip>
         <Button variant="ghost" icon={a.del.icon} disabled={a.del.disabled} onClick={a.del.run}>{a.del.label}</Button>
         <Button icon={a.test.icon} disabled={a.test.disabled} onClick={a.test.run}>{a.test.label}</Button>
+        {!a.copy.hidden && <Button icon={a.copy.icon} disabled={a.copy.disabled} onClick={a.copy.run}>{a.copy.label}</Button>}
+        <Button icon={a.download.icon} disabled={a.download.disabled} onClick={a.download.run}>Download…</Button>
         <Button icon={a.pin.icon} disabled={a.pin.disabled} onClick={a.pin.run}>{a.pin.label}</Button>
       </div>}>
       {b && (
@@ -392,13 +453,14 @@ function BackupDrawer({ backup: b, actions, onClose, restoreBlocked, onRestore }
             ...(b.image ? [["Server image", <code key="i" className="text-[12px] break-all">{b.image}</code>] as [string, ReactNode]] : []),
             ["Checked when taken", b.verified_at ? `${fmtDateTime(b.verified_at)}: checksums recorded, the database dump and the file archive read back` : "Yes (by an earlier updater)"],
             ["Test restore", t ? (t.ok ? `Restored ${fmtDateTime(t.at)}: ${t.tables ?? "?"} tables in ${t.seconds} s` : <span key="t" className="text-red-700">Failed {fmtDateTime(t.at)}: {t.error}</span>) : "Not tested"],
+            ["Off-host copy", copy ? `Copied ${fmtDateTime(copy.modified)} to ${offsite!.target} (${fmtBytes(copy.size)})` : "None"],
           ]} />
           {!!b.warnings && (
             <p className="rounded-md bg-amber-50 px-3 py-2 text-[13px] text-amber-900">
               {plural(b.warnings, "file", "files")} in the data folder changed or disappeared while this backup copied them (the server kept working). The job's log names them. The database copy is not affected.
             </p>
           )}
-          <p className="text-[12px] text-ink-500">It holds the database and the data folder (uploads, agent builds, file library), but not the master key.</p>
+          <p className="text-[12px] text-ink-500">It holds the database and the data folder (uploads, agent builds, file library), but not the master key. A download or an off-host copy is the same, as one archive encrypted with the master key.</p>
         </div>
       )}
     </Drawer>
@@ -540,19 +602,22 @@ function SettingsCard({ data, onSaved }: { data: BackupsData; onSaved: () => voi
   );
 }
 
-function MasterKeyCard({ hostDir }: { hostDir?: string }) {
+function MasterKeyCard({ hostDir, offsite }: { hostDir?: string; offsite: boolean }) {
   return (
     <Card title={<span className="flex items-center gap-2"><KeyRound className="size-4 text-ink-500" />Keep these safe elsewhere</span>}>
       <div className="space-y-2.5 text-[13px] text-ink-700">
         <p>
           <strong className="font-semibold text-ink-900">The master key</strong> (<code className="text-[12px]">KAJIGGER_MASTER_KEY</code> in{" "}
           <code className="text-[12px] break-all">{hostDir ? `${hostDir}/.env` : ".env"}</code>) is never in a backup. Without it, a restored server cannot read
-          stored credentials, two-factor seeds, or integration tokens. Keep a copy in a password manager or safe, away from this host.
+          stored credentials, two-factor seeds, or integration tokens, and no off-host copy or download can be opened. Keep a copy in a password manager or
+          safe, away from this host and away from the off-host copies.
         </p>
-        <p>
-          <strong className="font-semibold text-ink-900">These backups are on this host.</strong> They do not survive losing it. Copy the backups folder to
-          other storage too. Anyone with a backup can read every client's tickets and documents, so store copies as carefully as the server.
-        </p>
+        {!offsite && (
+          <p>
+            <strong className="font-semibold text-ink-900">These backups are on this host.</strong> They do not survive losing it: set up off-host copies, or
+            copy the backups folder to other storage. Anyone with a backup can read every client's tickets and documents, so store copies as carefully as the server.
+          </p>
+        )}
       </div>
     </Card>
   );

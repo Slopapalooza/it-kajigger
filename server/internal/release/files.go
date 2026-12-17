@@ -230,6 +230,58 @@ type BackupConfig struct {
 	KeepMonthly int    `json:"keep_monthly"`
 	// KeepUpdate is how many update backups to keep (Server updates > Update backups to keep).
 	KeepUpdate int `json:"keep_update"`
+	// Offsite is where each scheduled backup is copied (Kind "" when nowhere).
+	Offsite Offsite `json:"offsite"`
+}
+
+// Off-host target kinds.
+const (
+	OffsiteS3   = "s3"   // S3-compatible object storage
+	OffsiteSFTP = "sftp" // an SFTP server
+)
+
+// Offsite is the off-host target scheduled backups are copied to, as encrypted archives (internal/backuparchive),
+// with retention of its own.
+type Offsite struct {
+	Kind string `json:"kind,omitempty"`
+	// S3-compatible object storage: the endpoint (https://host[:port]), region, and bucket. PathStyle addresses the
+	// bucket as https://host/bucket rather than https://bucket.host.
+	Endpoint  string `json:"endpoint,omitempty"`
+	Region    string `json:"region,omitempty"`
+	Bucket    string `json:"bucket,omitempty"`
+	PathStyle bool   `json:"path_style,omitempty"`
+	// SFTP: the server, the account, and the server's host key (authorized_keys format), pinned when an
+	// administrator saved the settings.
+	Host    string `json:"host,omitempty"`
+	Port    int    `json:"port,omitempty"`
+	User    string `json:"user,omitempty"`
+	HostKey string `json:"host_key,omitempty"`
+	// Folder is the key prefix (S3) or folder (SFTP) the archives go in.
+	Folder      string `json:"folder,omitempty"`
+	KeepDaily   int    `json:"keep_daily,omitempty"`
+	KeepWeekly  int    `json:"keep_weekly,omitempty"`
+	KeepMonthly int    `json:"keep_monthly,omitempty"`
+	// Credentials are the access key and secret, or the SFTP password or private key, sealed for the updater with
+	// backuparchive.SealCredentials (never in plain text in the update volume).
+	Credentials string `json:"credentials,omitempty"`
+}
+
+// DefaultOffsiteKeep is how many archives an off-host target keeps unless the administrator says otherwise: longer
+// than the host does, since storage there is cheap and the host's own copies go with the host.
+var DefaultOffsiteKeep = struct{ Daily, Weekly, Monthly int }{7, 4, 12}
+
+// Normalize clears an unknown kind and puts the retention counts in range (at least one of each).
+func (o Offsite) Normalize() Offsite {
+	if o.Kind != OffsiteS3 && o.Kind != OffsiteSFTP {
+		return Offsite{}
+	}
+	o.KeepDaily = clamp(o.KeepDaily, 1, MaxKeepDaily)
+	o.KeepWeekly = clamp(o.KeepWeekly, 1, MaxKeepWeekly)
+	o.KeepMonthly = clamp(o.KeepMonthly, 1, MaxKeepMonthly)
+	if o.Kind == OffsiteSFTP && o.Port == 0 {
+		o.Port = 22
+	}
+	return o
 }
 
 // DefaultBackupConfig is the schedule a new or updated server starts with.
@@ -261,6 +313,7 @@ func (c BackupConfig) Normalize() BackupConfig {
 	c.KeepWeekly = clamp(c.KeepWeekly, 1, MaxKeepWeekly)
 	c.KeepMonthly = clamp(c.KeepMonthly, 1, MaxKeepMonthly)
 	c.KeepUpdate = clamp(c.KeepUpdate, 1, MaxKeepUpdate)
+	c.Offsite = c.Offsite.Normalize()
 	return c
 }
 
@@ -309,13 +362,22 @@ const (
 	ActionDelete      = "delete"       //
 	ActionTestRestore = "test_restore" // restore the newest backup into a scratch database
 	ActionScheduled   = "scheduled"    // a scheduled backup (never requested; the updater starts it)
+	ActionCopy        = "copy"         // copy a backup off-host (after each scheduled backup, or asked for)
+	ActionDownload    = "download"     // make a backup's archive for the server to hand out once
 )
+
+// DownloadDir is the folder in the update volume where the updater puts an archive to download, as
+// <job id>.itkj-backup. The server deletes it once sent; the updater deletes any left after DownloadKeep.
+const DownloadDir = "downloads"
+
+// DownloadKeep is how long a prepared download waits to be fetched.
+const DownloadKeep = time.Hour
 
 // BackupRequest is one job the server asks the updater for.
 type BackupRequest struct {
 	ID          string    `json:"id"`
 	Action      string    `json:"action"`
-	Name        string    `json:"name,omitempty"` // the backup folder for pin, unpin, and delete
+	Name        string    `json:"name,omitempty"` // the backup folder for pin, unpin, delete, copy, and download
 	Note        string    `json:"note,omitempty"` // for a backup
 	RequestedBy string    `json:"requested_by"`
 	RequestedAt time.Time `json:"requested_at"`
@@ -342,6 +404,9 @@ type BackupJob struct {
 	FinishedAt  *time.Time `json:"finished_at,omitempty"`
 	Error       string     `json:"error,omitempty"`
 	Log         []LogLine  `json:"log"`
+	// File is a finished download's archive in DownloadDir, and Size its size (copies record the size too).
+	File string `json:"file,omitempty"`
+	Size int64  `json:"size,omitempty"`
 }
 
 // Backup job states.
@@ -378,6 +443,40 @@ type BackupStatus struct {
 	LastTestOf  string      `json:"last_test_of,omitempty"` // the backup the last test restored
 	// Jobs are the current job and the ones before it, newest first (at most 10).
 	Jobs []BackupJob `json:"jobs"`
+	// Offsite reports on off-host copies (nil while none are set up).
+	Offsite *OffsiteStatus `json:"offsite,omitempty"`
+}
+
+// OffsiteStatus is the updater's report on the off-host target.
+type OffsiteStatus struct {
+	// Target names the target these results are for (offsite.Label): after a change, older results are gone.
+	Target string `json:"target"`
+	// CheckedAt is when the updater last listed the target, and Error why that failed ("" when it worked).
+	CheckedAt *time.Time  `json:"checked_at,omitempty"`
+	Error     string      `json:"error,omitempty"`
+	LastCopy  *CopyResult `json:"last_copy,omitempty"`
+	// LastSuccess is when a copy last succeeded.
+	LastSuccess *time.Time       `json:"last_success,omitempty"`
+	Archives    []OffsiteArchive `json:"archives"` // newest first
+}
+
+// CopyResult is the outcome of copying a backup off-host.
+type CopyResult struct {
+	Name    string    `json:"name"` // the backup
+	At      time.Time `json:"at"`
+	OK      bool      `json:"ok"`
+	Error   string    `json:"error,omitempty"`
+	Size    int64     `json:"size,omitempty"`
+	Seconds int       `json:"seconds"`
+	// Scheduled is set for the copy that follows a scheduled backup (a failure of one raises an alert).
+	Scheduled bool `json:"scheduled,omitempty"`
+}
+
+// OffsiteArchive is one archive on the off-host target.
+type OffsiteArchive struct {
+	Backup   string    `json:"backup"` // the backup it holds
+	Size     int64     `json:"size"`
+	Modified time.Time `json:"modified"`
 }
 
 // Server is what the server reports about itself at startup, so the updater can tell whether the new version came

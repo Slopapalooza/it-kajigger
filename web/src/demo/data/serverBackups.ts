@@ -1,6 +1,7 @@
 // Administration > Server backups in the demo: three months of nightly backups at 02:00 Mountain time kept by
-// retention, backups from before the last updates, one by hand with a note, and the weekly test restore. Back up now,
-// pin, delete, and the settings work in memory until the page is reloaded.
+// retention, backups from before the last updates, one by hand with a note, the weekly test restore, and off-host
+// copies to S3-compatible storage. Back up now, pin, delete, copy off-host, and the settings work in memory until the
+// page is reloaded.
 import { SERVER_VERSION, me } from "./base";
 import { DemoError, get, on } from "../server";
 
@@ -56,9 +57,38 @@ const newest = backups[0]!;
 
 type Job = {
   id: string; action: string; state: string; name?: string; note?: string; requested_by?: string; started_at: string; finished_at?: string;
-  error?: string; log: { at: string; text: string }[];
+  error?: string; log: { at: string; text: string }[]; size?: number;
 };
+
+// Off-host copies: every scheduled backup still kept, a little larger once packed and encrypted.
+type Offsite = {
+  kind: "s3" | "sftp"; endpoint?: string; region?: string; bucket?: string; path_style?: boolean; host?: string; port?: number; user?: string;
+  auth?: "key" | "password"; host_key?: string; folder?: string; keep_daily: number; keep_weekly: number; keep_monthly: number; saved_at: string; saved_by: string;
+};
+let offsite: Offsite | null = {
+  kind: "s3", endpoint: "https://storage.brightline-it.example", bucket: "brightline-itkj", folder: "it-kajigger",
+  keep_daily: 7, keep_weekly: 4, keep_monthly: 12, saved_at: at(120), saved_by: me.name,
+};
+const packed = (b: Backup) => Math.round(b.size * 1.0004) + 4096;
+let archives = backups.filter((b) => b.kind === "scheduled").map((b) => ({ backup: b.name, size: packed(b), modified: new Date(Date.parse(b.created_at) + 6 * 60_000).toISOString() }));
+let lastCopy: { name: string; at: string; ok: boolean; error?: string; size?: number; seconds: number; scheduled?: boolean } | undefined = {
+  name: newest.name, at: new Date(Date.parse(newest.created_at) + 6 * 60_000).toISOString(), ok: true, size: packed(newest), seconds: 214, scheduled: true,
+};
+const offsiteLabel = (o: Offsite) => o.kind === "s3"
+  ? `${o.bucket}${o.folder ? `/${o.folder}` : ""} at ${(o.endpoint ?? "").replace(/^https?:\/\//, "")}`
+  : `${o.user}@${o.host}:${o.folder || "."}${o.port && o.port !== 22 ? ` (port ${o.port})` : ""}`;
+const DEMO_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDemoKeyOnlyForTheDemoItSignsInNowhere0000000 it-kajigger-backups";
+let publicKey = "";
+
 const jobs: Job[] = [
+  {
+    id: "copy-1", action: "copy", state: "done", name: newest.name, started_at: at(0, 1), finished_at: lastCopy.at, size: lastCopy.size,
+    log: log(at(0, 1), [
+      `Copying ${newest.name} to brightline-itkj/it-kajigger at storage.brightline-it.example`,
+      `Copied ${newest.name} (${(newest.size / (1 << 30)).toFixed(1)} GiB in 3m34s)`,
+      `Deleted the older copy ${stamp(at(7))}-0.1.16-scheduled.itkj-backup (retention)`,
+    ]),
+  },
   {
     id: "scheduled-1", action: "scheduled", state: "done", name: newest.name, started_at: at(0, 0), finished_at: newest.created_at,
     log: log(at(0, 0), [
@@ -92,6 +122,25 @@ const settings = { enabled: true, time: "02:00", keep_daily: 7, keep_weekly: 4, 
 let keepUpdate = 5;
 let seq = 1;
 
+function offsiteStatus() {
+  if (!offsite) return undefined;
+  const kept = new Set(backups.map((b) => b.name));
+  return {
+    target: offsiteLabel(offsite), checked_at: lastCopy?.at ?? new Date().toISOString(), last_copy: lastCopy, last_success: lastCopy?.ok ? lastCopy.at : undefined,
+    archives: archives.filter((a) => kept.has(a.backup)).sort((a, b) => (a.backup < b.backup ? 1 : -1)),
+  };
+}
+
+function offsiteView() {
+  if (!offsite) return { settings: null, ...(publicKey ? { public_key: publicKey } : {}) };
+  return {
+    settings: offsite, label: offsiteLabel(offsite), has_secret: true, updater_has_settings: true,
+    ...(offsite.kind === "s3" ? { access_key_hint: "…7QKD" } : {}),
+    ...(offsite.host_key ? { host_key_fingerprint: "SHA256:k3Vt0d6nqv1o0pDemo2mQm8bV0cY5bJm2y1JtqKk9Xw" } : {}),
+    ...(publicKey ? { public_key: publicKey } : {}),
+  };
+}
+
 function status() {
   const last = backups.find((b) => b.kind === "scheduled");
   return {
@@ -99,13 +148,37 @@ function status() {
     status: {
       updated_at: newest.created_at, since: at(120), next_at: settings.enabled ? new Date(lastDue + 86400_000).toISOString() : undefined,
       last_scheduled: last ? { due: new Date(lastDue).toISOString(), at: last.created_at, ok: true, name: last.name, tries: 1 } : undefined,
-      last_success: last?.created_at, last_test: testOk, last_test_of: jobs[1]!.name, jobs,
+      last_success: last?.created_at, last_test: testOk, last_test_of: jobs.find((j) => j.action === "test_restore")!.name, jobs, offsite: offsiteStatus(),
     },
     updater: { ok: true, problem: "", version: SERVER_VERSION, updated_at: new Date().toISOString(), host_dir: HOST_DIR, busy: "", backups_free: 61 * 1024 * MB },
     problem: null, request_waiting: false, updating: false,
     next_at: settings.enabled ? new Date(lastDue + 86400_000).toISOString() : undefined,
-    restore_blocked: "", confirm_name: CONFIRM, current_version: SERVER_VERSION,
+    restore_blocked: "", confirm_name: CONFIRM, current_version: SERVER_VERSION, offsite: offsiteView(),
   };
+}
+
+// The settings form as the server reads it: the target, then the credentials (kept when left empty).
+function offsiteFrom(b: Record<string, unknown>): Offsite {
+  const str = (k: string) => String(b[k] ?? "").trim();
+  const kind = str("kind") === "sftp" ? "sftp" : "s3";
+  const keep = (k: string, def: number) => (Number(b[k]) >= 1 ? Number(b[k]) : def);
+  const o: Offsite = { kind, folder: str("folder").replace(/^\/+|\/+$/g, ""), keep_daily: keep("keep_daily", 7), keep_weekly: keep("keep_weekly", 4),
+    keep_monthly: keep("keep_monthly", 12), saved_at: new Date().toISOString(), saved_by: me.name };
+  const kept = offsite?.kind === kind;
+  if (kind === "s3") {
+    Object.assign(o, { endpoint: str("endpoint").replace(/\/+$/, ""), region: str("region"), bucket: str("bucket"), path_style: !!b.path_style });
+    if (!o.endpoint) throw new DemoError(400, "the endpoint is needed", "bad_request");
+    if (!o.bucket) throw new DemoError(400, "the bucket is needed", "bad_request");
+    if (!kept && (!str("access_key") || !str("secret_key"))) throw new DemoError(400, "enter the access key and the secret key", "bad_request");
+  } else {
+    Object.assign(o, { host: str("host"), port: Number(b.port) || 22, user: str("user"), auth: str("auth") === "password" ? "password" : "key",
+      host_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDemoHostKeyOfTheSftpServer00000000000000000" });
+    if (!o.host) throw new DemoError(400, "the SFTP server's host name is needed", "bad_request");
+    if (!o.user) throw new DemoError(400, "the SFTP user is needed", "bad_request");
+    if (o.auth === "key" && !publicKey) throw new DemoError(400, "make a key first, and add its public key to the SFTP account", "bad_request");
+    if (o.auth === "password" && !str("password") && !(kept && offsite?.auth === "password")) throw new DemoError(400, "enter the SFTP password", "bad_request");
+  }
+  return o;
 }
 
 // What a restore would take away: rows created since the backup, roughly as the demo data grows.
@@ -133,6 +206,33 @@ function job(action: string, name?: string, note?: string): Job {
 
 export function register() {
   get("/system/backups", status);
+  // Off-host routes first: "offsite" would otherwise be taken for a backup's name.
+  on("POST", "/system/backups/offsite/test", (c) => {
+    const o = offsiteFrom(c.body ?? {});
+    const same = !!offsite && offsiteLabel(offsite) === offsiteLabel(o);
+    return {
+      ok: true, label: offsiteLabel(o),
+      probe: { archives: same ? offsiteStatus()!.archives.length : 0, ...(o.kind === "sftp" ? { host_key: o.host_key, fingerprint: "SHA256:k3Vt0d6nqv1o0pDemo2mQm8bV0cY5bJm2y1JtqKk9Xw" } : {}) },
+    };
+  });
+  on("PUT", "/system/backups/offsite", (c) => {
+    const o = offsiteFrom(c.body ?? {});
+    if (!offsite || offsiteLabel(offsite) !== offsiteLabel(o)) {
+      // A new target holds none of the old copies.
+      archives = [];
+      lastCopy = undefined;
+    }
+    offsite = o;
+    return status();
+  });
+  on("DELETE", "/system/backups/offsite", () => {
+    offsite = null;
+    return status();
+  });
+  on("POST", "/system/backups/offsite/key", () => {
+    publicKey = DEMO_KEY;
+    return { public_key: publicKey };
+  });
   get("/system/backups/problem", () => ({ problem: null }));
   on("PUT", "/system/backups/config", (c) => {
     const b = c.body ?? {};
@@ -169,6 +269,21 @@ export function register() {
     throw new DemoError(409, "The demo does not restore backups. On your server, the restore starts here and its progress shows on this page.", "conflict");
   });
   get("/system/restore-agents", () => ({ restore: null, items: [], readmit_days: 14, unknown_days: 30 }));
+  on("POST", "/system/backups/:name/copy", (c) => {
+    const b = byName(c.params.name!);
+    if (!offsite) throw new DemoError(409, "Off-host copies are not set up.", "conflict");
+    const now = new Date().toISOString();
+    archives = archives.filter((a) => a.backup !== b.name).concat({ backup: b.name, size: packed(b), modified: now });
+    lastCopy = { name: b.name, at: now, ok: true, size: packed(b), seconds: 190 };
+    const j = job("copy", b.name);
+    j.size = packed(b);
+    j.log = log(now, [`Copying ${b.name} to ${offsiteLabel(offsite)}`, `Copied ${b.name} (${(b.size / (1 << 30)).toFixed(1)} GiB in 3m10s)`]);
+    return { id: j.id };
+  });
+  on("POST", "/system/backups/:name/download", (c) => {
+    byName(c.params.name!);
+    throw new DemoError(409, "The demo does not prepare downloads. On your server, the backup is packed into one archive encrypted with the master key, and your browser downloads it.", "conflict");
+  });
   on("DELETE", "/system/backups/:name", (c) => {
     const b = byName(c.params.name!);
     if (b.pinned) throw new DemoError(409, "This backup is pinned. Unpin it first.", "conflict");

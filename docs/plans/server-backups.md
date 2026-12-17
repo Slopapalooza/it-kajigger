@@ -168,8 +168,8 @@ checked in the demo preview, `docs/self-update.md`, `docs/api`, demo fixtures an
    schedule's as System), so every backup is in the audit log, not only the requested ones.
 2. **Restore, roll back, and agents after a restore:** sections 3.5 and 3.6, with `docs/agent-protocol.md` and the
    agent change. Needs the dev VM restore test.
-   Built 2026-12-17 (the dev VM restore test and the integration test are still to run). Where the build differs
-   from 3.5 and 3.6, after reading the agent code:
+   Built 2026-12-17; the dev VM restore test and the integration test passed the same day (docs/self-update.md,
+   section 10). Where the build differs from 3.5 and 3.6, after reading the agent code:
    - A lost deployment ID is given to a client through `deploy_id_aliases`, not by changing the client's own ID, so
      installers that already use the client's ID keep working.
    - Only `invalid_deploy_id` keeps the agent trying; `device_removed` is handled by the server alone (a removal
@@ -186,6 +186,18 @@ checked in the demo preview, `docs/self-update.md`, `docs/api`, demo fixtures an
      than restores still closes it and ends its maintenance mode; the restore itself is recorded only by servers
      that have restores.
 3. **Off-host copies and download:** section 3.7.
+   Built 2026-12-17, tested against an in-process S3-compatible bucket and SSH server, not yet against real ones.
+   Where the build differs from 3.7:
+   - The SFTP host key is pinned when the settings are saved, by the server's test, not on the updater's first
+     copy, so the administrator sees the fingerprint. A changed key stops copies until an administrator pins the new
+     fingerprint, which is read without signing in.
+   - Saving tests the settings by writing, reading back, listing, and deleting a small file. A target that takes
+     writes but refuses deletes is saved with a warning (retention cannot delete there).
+   - Off-host retention is its own (7 daily, 4 weekly, 12 monthly by default) and deletes only archive names.
+   - The sealed credentials in `backup-config.json` use a deterministic nonce, so an unchanged config compares equal
+     and the updater does not reload the target every 30 seconds.
+   - `kajigger archive info|unpack` reads an archive on the host, so a new server with the same master key can
+     restore an off-host copy by hand before stage 4.
 4. **Restore on the first-run page:** section 3.8.
 
 ## 5. Risks
@@ -196,3 +208,6 @@ checked in the demo preview, `docs/self-update.md`, `docs/api`, demo fixtures an
   It could already destroy its own database; the updater still never installs an image it did not run itself.
 - Same-host backups do not survive losing the host. Off-host copies (stage 3) are the answer, and the page says so
   until one is configured.
+- An archive is authenticated only by the master key, which a compromised server can read. Stage 4 must not trust an
+  imported archive's recorded image for that reason: it starts only an image whose release signature checks, as an
+  update does.

@@ -74,3 +74,43 @@ func TestBackupProblems(t *testing.T) {
 		t.Error("different problems share a notification key")
 	}
 }
+
+func TestOffHostCopyProblems(t *testing.T) {
+	cfg := release.DefaultBackupConfig()
+	cfg.Offsite = release.Offsite{Kind: release.OffsiteS3, Endpoint: "https://storage.example.com", Bucket: "b"}.Normalize()
+	now := time.Date(2026, 12, 17, 6, 0, 0, 0, time.UTC)
+	ok := time.Date(2026, 12, 17, 2, 10, 0, 0, time.UTC)
+	st := &release.BackupStatus{Since: ok.Add(-30 * 24 * time.Hour), LastSuccess: &ok,
+		LastSchedule: &release.ScheduleResult{Due: ok.Add(-10 * time.Minute), At: &ok, OK: true},
+		Offsite: &release.OffsiteStatus{Target: "b at storage.example.com",
+			LastCopy: &release.CopyResult{Name: "20261217-020000-0.1.20-scheduled", At: ok.Add(time.Minute), OK: false, Error: "the bucket is full", Scheduled: true}}}
+	p := problemFor(cfg, st, true, "", now)
+	if p == nil || p.Kind != "offsite_failed" || !strings.Contains(p.Message, "the bucket is full") || !strings.Contains(p.Message, "b at storage.example.com") {
+		t.Fatalf("failed copy: %+v", p)
+	}
+	// A later copy that worked clears it; so does turning copies off.
+	later := ok.Add(time.Hour)
+	st.Offsite.LastSuccess = &later
+	if p := problemFor(cfg, st, true, "", now); p != nil {
+		t.Errorf("after a successful copy: %+v", p)
+	}
+	st.Offsite.LastSuccess = nil
+	cfg.Offsite = release.Offsite{}
+	if p := problemFor(cfg, st, true, "", now); p != nil {
+		t.Errorf("with copies turned off: %+v", p)
+	}
+}
+
+func TestDownloadFileNames(t *testing.T) {
+	for name, want := range map[string]bool{
+		"0123456789abcdef01234567.itkj-backup":       true,
+		"0123456789abcdef01234567.partial":           false,
+		"../0123456789abcdef0123456.itkj-backup":     false,
+		"0123456789ABCDEF01234567.itkj-backup":       false,
+		"0123456789abcdef01234567.itkj-backup/extra": false,
+	} {
+		if got := downloadFileRe.MatchString(name); got != want {
+			t.Errorf("%s: %v", name, got)
+		}
+	}
+}

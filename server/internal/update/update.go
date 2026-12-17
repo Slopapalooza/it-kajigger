@@ -80,6 +80,13 @@ func Mount(priv chi.Router, a *app.App) {
 	admin.Delete("/system/backups/{name}", h(m.deleteBackup))
 	admin.Get("/system/backups/{name}/restore", h(m.restorePreview))
 	admin.Post("/system/backups/{name}/restore", h(m.restoreBackup))
+	admin.Put("/system/backups/offsite", h(m.putOffsite))
+	admin.Delete("/system/backups/offsite", h(m.deleteOffsite))
+	admin.Post("/system/backups/offsite/test", h(m.testOffsiteSettings))
+	admin.Post("/system/backups/offsite/key", h(m.offsiteKey))
+	admin.Post("/system/backups/{name}/copy", h(m.copyBackup))
+	admin.Post("/system/backups/{name}/download", h(m.prepareDownload))
+	admin.Get("/system/backups/downloads/{file}", h(m.fetchDownload))
 }
 
 // StartWorkers runs the daily release check, the update run watcher, and the backup watcher.
