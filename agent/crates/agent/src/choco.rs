@@ -207,6 +207,126 @@ pub fn parse_major_version(output: &str) -> Option<u32> {
         .ok()
 }
 
+/// Two installed packages out of step: one requires a version of the other that is not the one installed (or not the
+/// one being installed). Chocolatey 2 then refuses to install or update anything else on the device until they are back
+/// in step, and names them in NuGet's words: `'crystaldiskinfo.portable 9.7.2' is not compatible with 'crystaldiskinfo
+/// 9.9.2 constraint: crystaldiskinfo.portable (= 9.9.2)'`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutOfStep {
+    /// The package that requires the other: `crystaldiskinfo` `9.9.2`.
+    pub package: String,
+    pub version: String,
+    /// The package it requires, the versions it accepts (`= 9.9.2`), and the version that is not one of them.
+    pub dependency: String,
+    pub requirement: String,
+    pub found: String,
+}
+
+impl OutOfStep {
+    /// "crystaldiskinfo 9.9.2 requires crystaldiskinfo.portable (= 9.9.2), which 9.7.2 does not meet".
+    pub fn describe(&self) -> String {
+        format!(
+            "{} {} requires {} ({}), which {} does not meet",
+            self.package, self.version, self.dependency, self.requirement, self.found
+        )
+    }
+}
+
+const NOT_COMPATIBLE: &str = "' is not compatible with '";
+
+/// Whether a version requirement as NuGet prints it (`= 9.9.2`, `>= 8.0.0 && < 9.0.0`) is one to repeat in the job's
+/// output and error.
+fn is_requirement(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 60
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b" .,=<>&|-+".contains(&b))
+}
+
+/// The packages out of step that Chocolatey's output names, each pair once.
+pub fn parse_out_of_step(output: &str) -> Vec<OutOfStep> {
+    let mut found: Vec<OutOfStep> = Vec::new();
+    for line in output.lines() {
+        let mut rest = line;
+        while let Some(at) = rest.find(NOT_COMPATIBLE) {
+            let (before, after) = (&rest[..at], &rest[at + NOT_COMPATIBLE.len()..]);
+            rest = after;
+            let parsed = (|| {
+                let (dependency, version_found) = before[before.rfind('\'')? + 1..].split_once(' ')?;
+                let (head, constraint) = after[..after.find('\'')?].split_once(" constraint: ")?;
+                let (package, version) = head.split_once(' ')?;
+                let (named, requirement) = constraint.split_once(" (")?;
+                let requirement = requirement.strip_suffix(')')?.trim();
+                let valid = is_valid_package_id(dependency)
+                    && is_valid_package_id(package)
+                    && named.eq_ignore_ascii_case(dependency)
+                    && is_valid_package_version(version_found)
+                    && is_valid_package_version(version)
+                    && is_requirement(requirement);
+                valid.then(|| OutOfStep {
+                    package: package.to_string(),
+                    version: version.to_string(),
+                    dependency: dependency.to_string(),
+                    requirement: requirement.to_string(),
+                    found: version_found.to_string(),
+                })
+            })();
+            if let Some(pair) = parsed {
+                let same = |p: &OutOfStep| {
+                    p.package.eq_ignore_ascii_case(&pair.package) && p.dependency.eq_ignore_ascii_case(&pair.dependency)
+                };
+                if !found.iter().any(same) {
+                    found.push(pair);
+                }
+            }
+        }
+    }
+    found
+}
+
+/// One entry of the list Chocolatey prints under "Failures" at the end of a run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failure {
+    pub package: String,
+    /// Chocolatey refused it because two packages are out of step ([`OutOfStep`]), not because of the package itself.
+    pub out_of_step: bool,
+}
+
+/// The packages a Chocolatey run lists under "Failures": ` - zoom (exited 1603) - Error while running ...` or
+/// ` - 7zip - Unable to resolve dependency: ...`. Indented lines continue an entry; anything else ends the list.
+pub fn parse_failures(output: &str) -> Vec<Failure> {
+    let mut out: Vec<Failure> = Vec::new();
+    let mut in_list = false;
+    for line in output.lines() {
+        if line.trim() == "Failures" {
+            in_list = true;
+            continue;
+        }
+        if !in_list || line.trim().is_empty() {
+            continue;
+        }
+        let Some(entry) = line.trim_start().strip_prefix("- ") else {
+            if !line.starts_with([' ', '\t']) {
+                in_list = false;
+            }
+            continue;
+        };
+        let Some((package, rest)) = entry.split_once(' ') else { continue };
+        if !is_valid_package_id(package) {
+            continue;
+        }
+        let out_of_step = rest.contains(NOT_COMPATIBLE);
+        match out.iter_mut().find(|f| f.package.eq_ignore_ascii_case(package)) {
+            Some(f) => f.out_of_step = out_of_step,
+            None => out.push(Failure {
+                package: package.to_string(),
+                out_of_step,
+            }),
+        }
+    }
+    out
+}
+
 async fn major_version(choco: &std::path::Path) -> Option<u32> {
     let out = proc::capture(Command::new(choco).arg("--version"), Duration::from_secs(60), 4096)
         .await
@@ -508,6 +628,83 @@ mod tests {
         assert_eq!(parse_major_version("2.3.0\r\n"), Some(2));
         assert_eq!(parse_major_version("\r\n1.4.0\r\n"), Some(1));
         assert_eq!(parse_major_version("Chocolatey"), None);
+    }
+
+    /// A run Chocolatey 2.8 refused on a device where crystaldiskinfo 9.9.2 requires crystaldiskinfo.portable 9.9.2
+    /// and 9.7.2 is installed (from a real job), with a package that failed on its own beside it.
+    const REFUSED: &str = concat!(
+        "Chocolatey v2.8.0\r\n",
+        "Upgrading the following packages:\r\n",
+        "7zip;GoogleChrome;notepadplusplus.install\r\n",
+        "\r\n",
+        "You have 7zip v24.9.0 installed. Version 26.6.0 is available based on your source(s).\r\n",
+        "[NuGet] One or more unresolved package dependency constraints detected in the Chocolatey lib folder. All dependency constraints must be resolved to add or update packages. If these packages are being updated this message may be ignored, if not the following error(s) may be blocking the current package operation: 'crystaldiskinfo 9.9.2 constraint: crystaldiskinfo.portable (= 9.9.2)'\r\n",
+        "Unable to resolve dependency: Unable to resolve dependencies. 'crystaldiskinfo.portable 9.7.2' is not compatible with 'crystaldiskinfo 9.9.2 constraint: crystaldiskinfo.portable (= 9.9.2)'.\r\n",
+        "\r\n",
+        "Chocolatey upgraded 0/3 packages. 3 packages failed.\r\n",
+        " See the log for details (C:\\ProgramData\\chocolatey\\logs\\chocolatey.log).\r\n",
+        "\r\n",
+        "Warnings:\r\n",
+        " - A pending system reboot request has been detected, however, this is\r\n",
+        "   being ignored due to the current command being used 'upgrade'.\r\n",
+        "\r\n",
+        "Failures\r\n",
+        " - 7zip - Unable to resolve dependency: Unable to resolve dependencies. 'crystaldiskinfo.portable 9.7.2' is not compatible with 'crystaldiskinfo 9.9.2 constraint: crystaldiskinfo.portable (= 9.9.2)'.\r\n",
+        " - GoogleChrome (exited -1) - Error while running 'C:\\ProgramData\\chocolatey\\lib\\GoogleChrome\\tools\\chocolateyInstall.ps1'.\r\n",
+        " See log for details.\r\n",
+        " - notepadplusplus.install - Unable to resolve dependency: Unable to resolve dependencies. 'notepadplusplus.install 8.9.0' is not compatible with 'notepadplusplus 8.8.9 constraint: notepadplusplus.install (= 8.8.9)'.\r\n",
+        "\r\n",
+        "Did you know Pro / Business automatically syncs with Programs and\r\n",
+        " - not a failure - this list ended at the line above\r\n",
+    );
+
+    #[test]
+    fn out_of_step_packages() {
+        let pairs = parse_out_of_step(REFUSED);
+        assert_eq!(pairs.len(), 2, "{pairs:?}");
+        assert_eq!(
+            pairs[0],
+            OutOfStep {
+                package: "crystaldiskinfo".into(),
+                version: "9.9.2".into(),
+                dependency: "crystaldiskinfo.portable".into(),
+                requirement: "= 9.9.2".into(),
+                found: "9.7.2".into(),
+            }
+        );
+        assert_eq!(
+            pairs[0].describe(),
+            "crystaldiskinfo 9.9.2 requires crystaldiskinfo.portable (= 9.9.2), which 9.7.2 does not meet"
+        );
+        assert_eq!(pairs[1].package, "notepadplusplus");
+        assert_eq!(pairs[1].found, "8.9.0");
+
+        let lower = "'dotnet 6.0.36' is not compatible with 'imageglass 9.6.1.807 constraint: dotnet (>= 8.0.0)'";
+        assert_eq!(parse_out_of_step(lower)[0].requirement, ">= 8.0.0");
+        // Names that are not package ids, a requirement for another package, or no requirement: not taken.
+        for bad in [
+            "'crystal disk 9.7.2' is not compatible with 'crystaldiskinfo 9.9.2 constraint: crystaldiskinfo.portable (= 9.9.2)'",
+            "'a.portable 1.0' is not compatible with 'a 1.1 constraint: b.portable (= 1.1)'",
+            "'a.portable 1.0' is not compatible with 'a 1.1 constraint: a.portable'",
+            "'a.portable 1.0' is not compatible with 'a 1.1 constraint: a.portable (= 1.1; rm -rf)'",
+            "'a.portable 1.0' is not compatible with",
+        ] {
+            assert!(parse_out_of_step(bad).is_empty(), "{bad}");
+        }
+        assert!(parse_out_of_step("Chocolatey upgraded 1/1 packages.").is_empty());
+    }
+
+    #[test]
+    fn failures_list() {
+        let failures = parse_failures(REFUSED);
+        let names: Vec<(&str, bool)> = failures.iter().map(|f| (f.package.as_str(), f.out_of_step)).collect();
+        assert_eq!(
+            names,
+            [("7zip", true), ("GoogleChrome", false), ("notepadplusplus.install", true)]
+        );
+        assert!(parse_failures("Chocolatey upgraded 1/1 packages.\r\n").is_empty());
+        // The pending-restart warning above the list is not a failure.
+        assert!(parse_failures(" - A pending system reboot request has been detected").is_empty());
     }
 
     #[test]

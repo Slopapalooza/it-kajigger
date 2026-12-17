@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"maps"
 	"regexp"
 	"strings"
 )
@@ -43,28 +44,24 @@ var (
 // " - zoom (exited 1603) - Error while running 'C:\ProgramData\chocolatey\lib\zoom\tools\chocolateyInstall.ps1'."
 var chocoFailureLine = regexp.MustCompile(`^\s+-\s+([A-Za-z0-9][A-Za-z0-9._-]*)\s+(?:\(exited (-?\d+)\)\s+)?-\s+(.*)$`)
 
-// chocoFailures reads the packages a choco run failed, and why, from the lines under the last "Failures" heading of
-// its output. Keys are lower case.
+// chocoFailures reads the packages choco failed, and why, from the lines under each "Failures" heading of its output
+// (a job may run choco more than once: the agent first puts out-of-step packages back in step); a later list's entry
+// for a package replaces an earlier one's. Keys are lower case.
 func chocoFailures(output string) map[string]string {
-	lines := strings.Split(strings.ReplaceAll(output, "\r\n", "\n"), "\n")
-	start := -1
-	for i, l := range lines {
-		if strings.TrimSpace(l) == "Failures" {
-			start = i + 1
-		}
-	}
 	out := map[string]string{}
-	if start < 0 {
-		return out
-	}
-	for _, l := range lines[start:] {
-		if strings.TrimSpace(l) == "" {
+	inList := false
+	for _, l := range strings.Split(strings.ReplaceAll(output, "\r\n", "\n"), "\n") {
+		if strings.TrimSpace(l) == "Failures" {
+			inList = true
+			continue
+		}
+		if !inList || strings.TrimSpace(l) == "" {
 			continue
 		}
 		mm := chocoFailureLine.FindStringSubmatch(l)
 		if mm == nil {
 			if l[0] != ' ' && l[0] != '\t' {
-				break // the next part of the output; indented lines continue an entry ("See log for details.")
+				inList = false // the next part of the output; indented lines continue an entry ("See log for details.")
 			}
 			continue
 		}
@@ -77,11 +74,71 @@ func chocoFailures(output string) map[string]string {
 	return out
 }
 
-// chocoUpgradeFailures reads the packages a choco upgrade run failed, and why, keyed in lower case. It reads both the
+// The lines agent 0.1.39 and later write in a Chocolatey job (docs/agent-protocol.md, section 3). Chocolatey refuses
+// to change anything while two installed packages are out of step; the agent then updates those two and runs choco
+// again for the packages it refused, after chocoAgainLine and their names. When updating them fails, the job's error
+// says so with chocoBlockedError and the pair (a replace's error has it after "installing <package> failed (").
+const (
+	chocoAgainLine    = "Running Chocolatey again for the packages it refused: "
+	chocoBlockedError = "Chocolatey is blocked on this device: "
+)
+
+// chocoRun is the part of a Chocolatey job's output from one of the agent's chocoAgainLine lines to the next, and the
+// packages that line names (none for the part before the first).
+type chocoRun struct {
+	again []string
+	text  string
+}
+
+// chocoRuns splits a Chocolatey job's output at the agent's chocoAgainLine lines.
+func chocoRuns(output string) []chocoRun {
+	runs := []chocoRun{{}}
+	var text strings.Builder
+	for _, l := range strings.SplitAfter(output, "\n") {
+		if names, ok := strings.CutPrefix(strings.TrimRight(l, "\r\n"), chocoAgainLine); ok {
+			runs[len(runs)-1].text = text.String()
+			text.Reset()
+			var again []string
+			for _, n := range strings.Split(names, ",") {
+				if n = strings.TrimSpace(n); n != "" {
+					again = append(again, strings.ToLower(n))
+				}
+			}
+			runs = append(runs, chocoRun{again: again})
+			continue
+		}
+		text.WriteString(l)
+	}
+	runs[len(runs)-1].text = text.String()
+	return runs
+}
+
+// chocoLastRun is the output of the last time the agent ran choco for a job's packages (all of it, unless the agent
+// ran choco again for packages it refused).
+func chocoLastRun(output string) string {
+	runs := chocoRuns(output)
+	return runs[len(runs)-1].text
+}
+
+// chocoUpgradeFailures reads the packages a software_upgrade job failed, and why, keyed in lower case: what each choco
+// run of it says (chocoRunFailures), where a package the agent ran choco again for counts by what the later run says.
+func chocoUpgradeFailures(output string) map[string]string {
+	runs := chocoRuns(output)
+	out := chocoRunFailures(runs[0].text)
+	for _, run := range runs[1:] {
+		for _, pkg := range run.again {
+			delete(out, pkg)
+		}
+		maps.Copy(out, chocoRunFailures(run.text))
+	}
+	return out
+}
+
+// chocoRunFailures reads the packages a choco upgrade run failed, and why, keyed in lower case. It reads both the
 // Failures list at the end and what choco says for each package as it goes: choco sometimes stops in the middle of a
 // run (it once ended "Value cannot be null" after two failed downloads) and prints no list. A package choco said
 // failed without a reason has an empty one. The reason is put in plain words where the output shows a common cause.
-func chocoUpgradeFailures(output string) map[string]string {
+func chocoRunFailures(output string) map[string]string {
 	lines := strings.Split(strings.ReplaceAll(output, "\r\n", "\n"), "\n")
 	plain := func(msg string) string {
 		if reason, _ := chocoOutOfStep(msg); reason != "" {
@@ -167,6 +224,14 @@ func (m *module) applySoftwareResults(ctx context.Context, deviceID, jobID int64
 		return
 	}
 	failures := chocoUpgradeFailures(output)
+	if jobErr != nil && strings.Contains(*jobErr, chocoBlockedError) {
+		// The agent tried what the out-of-step reason advises (updating the package) and it failed: its error says so.
+		for pkg, msg := range failures {
+			if strings.HasPrefix(msg, chocoOutOfStepPrefix) {
+				failures[pkg] = clipText(*jobErr, 500)
+			}
+		}
+	}
 	fallback := "The update run failed"
 	switch {
 	case status == "timeout":

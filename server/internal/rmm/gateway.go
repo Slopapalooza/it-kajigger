@@ -367,8 +367,11 @@ func (m *module) agentSocket(w http.ResponseWriter, r *http.Request) {
 	}
 	c.policyVer.Store(int64(hello.PolicyVersion))
 	m.hub.add(c)
+	// The public address the agent connects from: the internet line the device is behind, which Chocolatey jobs take
+	// turns on (choco_pacing.go). A private address clears it: the device is now on the server's own network.
 	_, _ = m.a.DB.Exec(ctx, `update devices set online = true, last_seen_at = now(), agent_version = coalesce(nullif($2,''), agent_version),
-		isolation_actual = $3, agent_server_url = $4 where id = $1`, dev.ID, hello.AgentVersion, hello.IsolationActual, c.serverURL)
+		isolation_actual = $3, agent_server_url = $4, public_ip = nullif($5, '') where id = $1`,
+		dev.ID, hello.AgentVersion, hello.IsolationActual, c.serverURL, publicAddress(httpx.ClientIP(r)))
 	slog.Info("agent connected", "device", dev.ID, "host", dev.Hostname, "version", hello.AgentVersion)
 
 	welcome := map[string]any{"type": "welcome", "server_time": time.Now().UTC(), "device_id": dev.ID, "approval": dev.Approval,

@@ -27,6 +27,16 @@ export const WHATS_NEW: WhatsNewRelease[] = [
         link: "Open Server health",
         admin: true,
       },
+      {
+        title: "One stuck Chocolatey package no longer blocks the rest",
+        body: "When two of a device's Chocolatey packages are out of step, Chocolatey refuses every other install and update there. From agent 0.1.39 the agent updates that pair itself and then installs the rest. When it can't, the failure names the pair to fix or uninstall.",
+        to: "/patching",
+        link: "Open Patching",
+      },
+      {
+        title: "Fewer Chocolatey downloads turned away",
+        body: "Devices behind one internet line now take turns reaching Chocolatey's repository, so the nightly updates no longer all start at once and get turned away (HTTP 429). Devices on the server's own network take turns per client.",
+      },
     ],
   },
   {

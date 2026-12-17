@@ -66,6 +66,19 @@ func TestSoftwareFailureReason(t *testing.T) {
 	if got, fix := chocoOutOfStep(failures); got != "" || fix != "" {
 		t.Errorf("not out of step: %q %q", got, fix)
 	}
+	// Agent 0.1.39 puts them back in step itself: when that fails, its error is the reason; when it worked and the
+	// install still failed, the reason is the second run's.
+	blocked := chocoBlockedError + "notepadplusplus 8.8.9 requires notepadplusplus.install (= 8.8.9), which 8.9.7 does not meet, and updating notepadplusplus and notepadplusplus.install failed (exit code 1)."
+	if got := softwareFailureReason("winscp", "failed", blocked, outOfStep, "0.1.39"); got != blocked {
+		t.Errorf("blocked: %q", got)
+	}
+	if got := softwareFailureReason("winscp", "failed", "installing winscp failed ("+blocked+")", outOfStep, "0.1.39"); !strings.Contains(got, blocked) {
+		t.Errorf("blocked replace: %q", got)
+	}
+	retried := outOfStep + chocoAgainLine + "winscp\n" + failures
+	if got := softwareFailureReason("zoom", "failed", "exit code 1603", retried, "0.1.39"); !strings.Contains(got, "Exit code 1603: Error while running") {
+		t.Errorf("after a repair: %q", got)
+	}
 	for _, agent := range []string{"0.1.36", "0.1.40", "0.2.0"} {
 		if got := softwareFailureReason("7zip", "failed", notFound, other, agent); strings.Contains(got, "update this device's agent") ||
 			!strings.HasSuffix(got, "and stopped.") {

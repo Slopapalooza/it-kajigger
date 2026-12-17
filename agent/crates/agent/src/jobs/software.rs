@@ -114,6 +114,137 @@ async fn run_choco(ctx: &JobCtx, cmd: anyhow::Result<Command>) -> JobResult {
     }
 }
 
+/// How much of a Chocolatey run's output is kept to read: its Failures list is at the end.
+const KEEP_OUTPUT: usize = 1024 * 1024;
+/// How many times one job puts packages back in step: each repair can bring the next pair to light.
+const MAX_REPAIRS: usize = 3;
+/// The line the agent writes before it runs Chocolatey again for the packages it refused. The server reads the
+/// packages a run failed from the output, and a package named here counts by what the run after this line says
+/// (docs/agent-protocol.md, section 3).
+pub const AGAIN_LINE: &str = "Running Chocolatey again for the packages it refused: ";
+/// The start of a job's error when the packages that block Chocolatey could not be put back in step.
+pub const BLOCKED_ERROR: &str = "Chocolatey is blocked on this device: ";
+
+/// Runs a Chocolatey command and keeps the end of its output.
+async fn run_choco_kept(ctx: &JobCtx, cmd: anyhow::Result<Command>) -> Result<(Outcome, String), JobResult> {
+    let cmd = cmd.map_err(|e| JobResult::failed(format!("{e:#}")))?;
+    match ctx.run_process_kept(cmd, KEEP_OUTPUT).await {
+        Ok((ended, text)) => Ok((choco_outcome(ended), text)),
+        Err(e) => Err(JobResult::failed(format!("could not start Chocolatey: {e}"))),
+    }
+}
+
+fn reboot_required(outcome: &Outcome) -> bool {
+    outcome
+        .result
+        .as_ref()
+        .and_then(|r| r.get("reboot_required"))
+        .and_then(|v| v.as_bool())
+        == Some(true)
+}
+
+/// The packages a repair updates: each out-of-step pair, both packages, once, leaving out ones updated before.
+fn repair_packages(pairs: &[choco::OutOfStep], done: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for pair in pairs {
+        for id in [&pair.package, &pair.dependency] {
+            let seen = |p: &String| p.eq_ignore_ascii_case(id);
+            if !out.iter().any(seen) && !done.iter().any(seen) {
+                out.push(id.clone());
+            }
+        }
+    }
+    out
+}
+
+/// Runs a Chocolatey install or upgrade (`first`), putting packages back in step when they block it.
+///
+/// Chocolatey 2 refuses to install or update anything on a device while two installed packages are out of step
+/// ([`choco::OutOfStep`]), whichever packages the job is about. The way out it names is updating those packages: so
+/// the agent updates both packages of each pair Chocolatey names, then runs `again` for the packages it refused
+/// (those it listed as failed because of the pair). A run's other failures still fail the job. When updating the pair
+/// fails, the job fails with an error that names it ([`BLOCKED_ERROR`]).
+async fn run_choco_in_step(
+    ctx: &JobCtx,
+    permit: &SystemChange,
+    choco: &std::path::Path,
+    first: anyhow::Result<Command>,
+    again: impl Fn(&[String]) -> anyhow::Result<Command>,
+) -> JobResult {
+    let mut cmd = first;
+    let mut updated: Vec<String> = Vec::new();
+    let mut reboot = false;
+    // The first run's outcome when it also failed for reasons of its own: the job fails with it in the end.
+    let mut failed_besides: Option<Outcome> = None;
+    let finish = |mut outcome: Outcome, failed_besides: Option<Outcome>, reboot: bool| {
+        if outcome.status == JobStatus::Success {
+            if let Some(earlier) = failed_besides {
+                outcome = earlier;
+            }
+        }
+        if reboot || reboot_required(&outcome) {
+            outcome.result = Some(json!({ "reboot_required": true }));
+        }
+        JobResult::done(outcome)
+    };
+    for round in 0..=MAX_REPAIRS {
+        let (outcome, text) = match run_choco_kept(ctx, cmd).await {
+            Ok(r) => r,
+            Err(r) => return r,
+        };
+        if outcome.status != JobStatus::Failed || round == MAX_REPAIRS {
+            return finish(outcome, failed_besides, reboot);
+        }
+        let failures = choco::parse_failures(&text);
+        let refused: Vec<String> = failures.iter().filter(|f| f.out_of_step).map(|f| f.package.clone()).collect();
+        let pairs = choco::parse_out_of_step(&text);
+        let fix = repair_packages(&pairs, &updated);
+        if refused.is_empty() || fix.is_empty() {
+            return finish(outcome, failed_besides, reboot);
+        }
+        if failures.iter().any(|f| !f.out_of_step) && failed_besides.is_none() {
+            failed_besides = Some(outcome.clone());
+        }
+        let why = pairs.iter().map(choco::OutOfStep::describe).collect::<Vec<_>>().join("; ");
+        ctx.reporter.line("");
+        ctx.reporter.line(&format!(
+            "Chocolatey's packages on this device are out of step: {why}. Chocolatey installs and updates nothing else \
+             here until they are back in step, so the agent updates {} first.",
+            fix.join(" and ")
+        ));
+        let (repair, _) = match run_choco_kept(ctx, choco::upgrade_command(permit, choco, &fix, false)).await {
+            Ok(r) => r,
+            Err(r) => return r,
+        };
+        reboot |= reboot_required(&repair);
+        if repair.status != JobStatus::Success {
+            let mut outcome = repair;
+            if outcome.status == JobStatus::Failed {
+                outcome.error = Some(format!(
+                    "{BLOCKED_ERROR}{why}, and updating {} failed ({}). Chocolatey installs and updates nothing else \
+                     here until they are back in step: fix or uninstall {}.",
+                    fix.join(" and "),
+                    outcome.error.as_deref().unwrap_or("Chocolatey failed"),
+                    pairs.first().map_or("them", |p| p.package.as_str())
+                ));
+            }
+            return finish(outcome, None, reboot);
+        }
+        updated.extend(fix);
+        let retry: Vec<String> = refused
+            .into_iter()
+            .filter(|p| !updated.iter().any(|u| u.eq_ignore_ascii_case(p)))
+            .collect();
+        if retry.is_empty() {
+            return finish(Outcome::success(), failed_besides, reboot);
+        }
+        ctx.reporter.line("");
+        ctx.reporter.line(&format!("{AGAIN_LINE}{}", retry.join(", ")));
+        cmd = again(&retry);
+    }
+    unreachable!("the last round returns")
+}
+
 pub async fn install(ctx: &JobCtx, permit: &SystemChange) -> JobResult {
     let payload: SoftwareInstallPayload = match ctx.payload() {
         Ok(p) => p,
@@ -137,14 +268,18 @@ pub async fn install(ctx: &JobCtx, permit: &SystemChange) -> JobResult {
     if let Err(r) = apply_settings(ctx, permit, &choco).await {
         return r;
     }
-    let cmd = choco::install_command(
-        permit,
-        &choco,
-        &payload.package,
-        payload.version.as_deref(),
-        payload.params.as_deref(),
-    );
-    run_choco(ctx, cmd).await.refresh(&[Section::Software])
+    let install = |_: &[String]| {
+        choco::install_command(
+            permit,
+            &choco,
+            &payload.package,
+            payload.version.as_deref(),
+            payload.params.as_deref(),
+        )
+    };
+    run_choco_in_step(ctx, permit, &choco, install(&[]), install)
+        .await
+        .refresh(&[Section::Software])
 }
 
 pub async fn uninstall(ctx: &JobCtx, permit: &SystemChange) -> JobResult {
@@ -176,9 +311,12 @@ pub async fn upgrade(ctx: &JobCtx, permit: &SystemChange) -> JobResult {
     if let Err(r) = apply_settings(ctx, permit, &choco).await {
         return r;
     }
-    run_choco(
+    run_choco_in_step(
         ctx,
+        permit,
+        &choco,
         choco::upgrade_command(permit, &choco, &payload.packages, payload.all),
+        |refused| choco::upgrade_command(permit, &choco, refused, false),
     )
     .await
     .refresh(&[Section::Software, Section::Patches])
@@ -344,12 +482,14 @@ pub async fn replace(ctx: &JobCtx, permit: &SystemChange) -> JobResult {
         },
         payload.package
     ));
-    let cmd = if payload.force {
-        choco::reinstall_command(permit, &choco, &payload.package)
-    } else {
-        choco::install_command(permit, &choco, &payload.package, None, None)
+    let install = |_: &[String]| {
+        if payload.force {
+            choco::reinstall_command(permit, &choco, &payload.package)
+        } else {
+            choco::install_command(permit, &choco, &payload.package, None, None)
+        }
     };
-    let installed = run_choco(ctx, cmd).await;
+    let installed = run_choco_in_step(ctx, permit, &choco, install(&[]), install).await;
     let mut outcome = installed.outcome;
     let reboot = done.reboot
         || outcome
@@ -395,6 +535,31 @@ mod tests {
         assert_eq!(choco_outcome(Ended::Exited(0)).status, JobStatus::Success);
         assert_eq!(choco_outcome(Ended::Exited(1)).status, JobStatus::Failed);
         assert_eq!(choco_outcome(Ended::TimedOut).status, JobStatus::Timeout);
+    }
+
+    #[test]
+    fn repairs_update_both_packages_of_each_pair_once() {
+        let pair = |package: &str, dependency: &str| choco::OutOfStep {
+            package: package.into(),
+            version: "1.0".into(),
+            dependency: dependency.into(),
+            requirement: "= 1.0".into(),
+            found: "0.9".into(),
+        };
+        let pairs = [
+            pair("crystaldiskinfo", "crystaldiskinfo.portable"),
+            pair("imageglass", "dotnet"),
+            pair("dotnetapp", "DotNet"),
+        ];
+        assert_eq!(
+            repair_packages(&pairs, &[]),
+            ["crystaldiskinfo", "crystaldiskinfo.portable", "imageglass", "dotnet", "dotnetapp"]
+        );
+        // Packages a repair of this job already updated are not updated again.
+        assert_eq!(
+            repair_packages(&pairs, &["CrystalDiskInfo".into(), "crystaldiskinfo.portable".into()]),
+            ["imageglass", "dotnet", "dotnetapp"]
+        );
     }
 
     #[test]

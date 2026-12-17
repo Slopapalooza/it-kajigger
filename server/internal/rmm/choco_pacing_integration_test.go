@@ -12,8 +12,8 @@ import (
 )
 
 // TestChocoPacing: Chocolatey jobs of devices behind one public address start 30 seconds apart (plus up to 10 random
-// seconds), 2 minutes apart once the repository turned that address away; other jobs, and devices without a known
-// address, start at once.
+// seconds), 2 minutes apart once the repository turned that address away; other jobs start at once. Devices without a
+// known address take turns with their client's other such devices.
 func TestChocoPacing(t *testing.T) {
 	ctx, m, stamp := reviewDB(t)
 	a := m.a
@@ -27,11 +27,11 @@ func TestChocoPacing(t *testing.T) {
 			values($1, 'pace-'||$2||$3, 'x', $3||'-'||$2, 'approved', $4) returning id`, clientID, stamp, name, ip).Scan(&id))
 		return id
 	}
-	da, db, dn := device("A", &ip), device("B", &ip), device("N", nil)
+	da, db := device("A", &ip), device("B", &ip)
 	t.Cleanup(func() {
 		bg := context.Background()
-		_, _ = a.DB.Exec(bg, `delete from jobs where device_id = any($1)`, []int64{da, db, dn})
-		_, _ = a.DB.Exec(bg, `delete from devices where id = any($1)`, []int64{da, db, dn})
+		_, _ = a.DB.Exec(bg, `delete from jobs where device_id = any($1)`, []int64{da, db})
+		_, _ = a.DB.Exec(bg, `delete from devices where id = any($1)`, []int64{da, db})
 	})
 	held := func(device int64, kind string) *time.Time {
 		t.Helper()
@@ -62,8 +62,32 @@ func TestChocoPacing(t *testing.T) {
 	if at := held(da, "software_uninstall"); at != nil {
 		t.Errorf("an uninstall waits until %v", at)
 	}
-	if at := held(dn, "software_install"); at != nil {
-		t.Errorf("a device without an address waits until %v", at)
+	// Devices without a known public address: one line per client.
+	var otherClient, thirdClient int64
+	mustDo(t, a.DB.QueryRow(ctx, `insert into clients(name) values('Pacing '||$1) returning id`, stamp).Scan(&otherClient))
+	mustDo(t, a.DB.QueryRow(ctx, `insert into clients(name) values('Pacing other '||$1) returning id`, stamp).Scan(&thirdClient))
+	lan := func(client int64, name string) int64 {
+		t.Helper()
+		var id int64
+		mustDo(t, a.DB.QueryRow(ctx, `insert into devices(client_id, machine_id, agent_key_hash, hostname, approval)
+			values($1, 'pace-'||$2||$3, 'x', $3||'-'||$2, 'approved') returning id`, client, stamp, name).Scan(&id))
+		return id
+	}
+	l1, l2, l3 := lan(otherClient, "L1"), lan(otherClient, "L2"), lan(thirdClient, "L3")
+	t.Cleanup(func() {
+		bg := context.Background()
+		_, _ = a.DB.Exec(bg, `delete from jobs where device_id = any($1)`, []int64{l1, l2, l3})
+		_, _ = a.DB.Exec(bg, `delete from devices where id = any($1)`, []int64{l1, l2, l3})
+		_, _ = a.DB.Exec(bg, `delete from clients where id = any($1)`, []int64{otherClient, thirdClient})
+	})
+	if at := held(l1, "software_upgrade"); at != nil {
+		t.Errorf("the client's first job waits until %v", at)
+	}
+	if at := held(l2, "software_upgrade"); !within(at, 30*time.Second, 40*time.Second) {
+		t.Errorf("the client's second device: %v", at)
+	}
+	if at := held(l3, "software_upgrade"); at != nil {
+		t.Errorf("another client's device waits until %v", at)
 	}
 
 	// Turned away by the repository: 2 minutes apart.

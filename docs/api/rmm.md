@@ -187,11 +187,14 @@ source (manual|policy|schedule|condition|system), script_id, run_as, created_at,
 `POST /rmm/jobs/{id}/cancel`.
 
 Jobs that reach Chocolatey's community repository (`software_install`, `software_upgrade`, `software_replace`, and
-`patch_scan`, whose `choco outdated` asks it about every installed package) take turns per public address, since the
-repository turns downloads away (HTTP 429) when many come from one address at once. The first runs at once; each later
-one gets `not_before` 30 seconds after the one before (2 minutes once a job from that address failed with a 429 in the
-last 2 hours), plus up to 10 random seconds, and stays `queued` until then. The more devices share an address, the
-longer the line. Devices without a known public address, and other jobs, are not held.
+`patch_scan`, whose `choco outdated` asks it about every installed package) take turns per internet line, since the
+repository turns downloads away (HTTP 429) when many come from one address at once. A device's line is its
+`public_ip`, the public address its agent last connected from (behind a trusted proxy, the address the proxy names).
+A device whose agent connects from a private address (on the server's own network, or through a proxy the server does
+not trust) has no `public_ip` and shares one line with its client's other devices without one. The first job on a line
+runs at once; each later one gets `not_before` 30 seconds after the one before (2 minutes once a job on that line
+failed with a 429 in the last 2 hours), plus up to 10 random seconds, and stays `queued` until then. The more devices
+share a line, the longer it is. Other jobs are not held.
 
 ## Scripts
 
@@ -869,8 +872,10 @@ cause, else Chocolatey's line for the package under "Failures", else the job's e
 - another product's copy of Chocolatey stopping Chocolatey's installer (on a device whose agent is older than 0.1.36,
   which installs its own copy next to the other one, the reason ends by saying to update the agent);
 - two of Chocolatey's packages out of step (an installed package requires an exact version of another, and a
-  different version is installed), which makes Chocolatey refuse every install on the device. `fix_package` then
-  names the package whose update puts them back in step (otherwise null).
+  different version is installed), which makes Chocolatey refuse every install on the device. From agent 0.1.39 the
+  agent updates both packages itself and installs again (docs/agent-protocol.md, section 3); when that update fails,
+  the reason is the agent's error (`Chocolatey is blocked on this device: ...`, naming the pair). For older agents
+  `fix_package` names the package whose update puts them back in step (otherwise null).
 
 A failed install, uninstall, or replace raises no alert: the device's Software tab shows it as a red row (a failed
 uninstall marks the app's own row) with Install again (`software_install`; after a replace the old copy is already

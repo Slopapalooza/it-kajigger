@@ -59,6 +59,9 @@ var (
 	chocoOutOfStepRe = regexp.MustCompile(`'([A-Za-z0-9._-]+) ([^'\s]+)' is not compatible with '([A-Za-z0-9._-]+) ([^'\s]+) constraint: ([A-Za-z0-9._-]+) \(([^)]{1,60})\)'`)
 )
 
+// chocoOutOfStepPrefix starts the reason chocoOutOfStep gives.
+const chocoOutOfStepPrefix = "Chocolatey's packages on this device are out of step: "
+
 // chocoOutOfStep finds Chocolatey refusing to change anything because two installed packages are out of step, and
 // says so with the package whose update fixes it (the one whose constraint the other no longer meets).
 func chocoOutOfStep(output string) (reason, fix string) {
@@ -71,7 +74,7 @@ func chocoOutOfStep(output string) (reason, fix string) {
 	if v, ok := strings.CutPrefix(constraint, "= "); ok {
 		needs = dep + " " + v
 	}
-	return fmt.Sprintf("Chocolatey's packages on this device are out of step: %s %s requires %s, but %s %s is installed, "+
+	return fmt.Sprintf(chocoOutOfStepPrefix+"%s %s requires %s, but %s %s is installed, "+
 		"and Chocolatey installs nothing until that is fixed. Updating %s usually fixes it; then try again.",
 		parent, parentVersion, needs, dep, depVersion, parent), parent
 }
@@ -84,6 +87,7 @@ const chocoOwnCopyAgent = "0.1.36"
 // people meet often, else the package's line under Chocolatey's "Failures", else the job's error. agentVersion is
 // the device's agent, which decides what to do about another product's copy of Chocolatey.
 func softwareFailureReason(pkg, status, jobErr, output, agentVersion string) string {
+	output = chocoLastRun(output)
 	switch {
 	case chocoTooMany.MatchString(output):
 		return chocoTooManyReason
@@ -99,6 +103,8 @@ func softwareFailureReason(pkg, status, jobErr, output, agentVersion string) str
 		return reason
 	case status == "timeout":
 		return "It ran longer than its time limit and was stopped."
+	case strings.Contains(jobErr, chocoBlockedError):
+		return clipText(jobErr, 500) // the agent could not put out-of-step packages back in step: it says which
 	}
 	if reason, _ := chocoOutOfStep(output); reason != "" {
 		return reason
@@ -164,7 +170,8 @@ func (m *module) softwareFailures(ctx context.Context, clientID, deviceID int64,
 			f.Name = replacedAppName(programs, f.Package)
 		}
 		f.Reason = softwareFailureReason(f.Package, status, jobErr, output, agentVersion)
-		if _, fix := chocoOutOfStep(output); fix != "" {
+		// Offered where updating that package was not tried: agents from 0.1.39 try it themselves.
+		if _, fix := chocoOutOfStep(chocoLastRun(output)); fix != "" && !strings.Contains(jobErr, chocoBlockedError) {
 			f.FixPackage = &fix
 		}
 		f.Online = m.hub.online(f.DeviceID)

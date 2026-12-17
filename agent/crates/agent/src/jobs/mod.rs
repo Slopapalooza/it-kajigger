@@ -137,6 +137,23 @@ impl JobCtx {
         proc::run(cmd, self.timeout, &self.cancel, &mut sink).await
     }
 
+    /// [`run_process`](Self::run_process), also keeping the last `keep` bytes of the output (stdout and stderr as
+    /// they came, decoded leniently) for the handler to read afterwards.
+    pub async fn run_process_kept(&self, cmd: Command, keep: usize) -> std::io::Result<(Ended, String)> {
+        let reporter = self.reporter.clone();
+        let mut kept: Vec<u8> = Vec::new();
+        let mut sink = |stream: proc::Stream, bytes: &[u8]| {
+            reporter.push_bytes(stream, bytes);
+            kept.extend_from_slice(bytes);
+            if kept.len() > keep.saturating_mul(2) {
+                kept.drain(..kept.len() - keep);
+            }
+        };
+        let ended = proc::run(cmd, self.timeout, &self.cancel, &mut sink).await?;
+        let from = kept.len().saturating_sub(keep);
+        Ok((ended, String::from_utf8_lossy(&kept[from..]).into_owned()))
+    }
+
     /// Runs a process and converts the way it ended into an outcome.
     pub async fn run_to_outcome(&self, cmd: Command) -> Outcome {
         match self.run_process(cmd).await {

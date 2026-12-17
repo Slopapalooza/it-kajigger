@@ -110,6 +110,57 @@ func TestChocoUpgradeFailures(t *testing.T) {
 	}
 }
 
+// TestChocoUpgradeFailuresAfterRepair: the agent put two out-of-step packages back in step and ran choco again for the
+// packages it had refused. Those count by the second run (7zip updated, firefox failed on its own); a package that
+// failed for its own reason in the first run (googlechrome) stays failed, and the repair run's failures count.
+func TestChocoUpgradeFailuresAfterRepair(t *testing.T) {
+	refused := "Unable to resolve dependencies. 'crystaldiskinfo.portable 9.7.2' is not compatible with 'crystaldiskinfo 9.9.2 constraint: crystaldiskinfo.portable (= 9.9.2)'."
+	out := strings.Join([]string{
+		"Chocolatey upgraded 0/3 packages. 3 packages failed.",
+		"",
+		"Failures",
+		" - 7zip - Unable to resolve dependency: " + refused,
+		" - Firefox - Unable to resolve dependency: " + refused,
+		" - GoogleChrome (exited -1) - Error while running 'C:\\ProgramData\\chocolatey\\lib\\GoogleChrome\\tools\\chocolateyInstall.ps1'.",
+		"",
+		"Chocolatey's packages on this device are out of step: crystaldiskinfo 9.9.2 requires crystaldiskinfo.portable (= 9.9.2), which 9.7.2 does not meet. ...",
+		"Chocolatey upgraded 2/2 packages.",
+		"",
+		chocoAgainLine + "7zip, Firefox",
+		"Chocolatey upgraded 1/2 packages. 1 packages failed.",
+		"",
+		"Failures",
+		" - Firefox (exited 1603) - Error while running 'C:\\ProgramData\\chocolatey\\lib\\Firefox\\tools\\chocolateyInstall.ps1'.",
+	}, "\r\n")
+	got := chocoUpgradeFailures(out)
+	if _, named := got["7zip"]; named || len(got) != 2 {
+		t.Fatalf("failures: %q", got)
+	}
+	if !strings.HasPrefix(got["firefox"], "Exit code 1603:") || !strings.HasPrefix(got["googlechrome"], "Exit code -1:") {
+		t.Errorf("reasons: %q", got)
+	}
+	if last := chocoLastRun(out); !strings.HasPrefix(last, "Chocolatey upgraded 1/2") {
+		t.Errorf("last run: %q", last)
+	}
+	if runs := chocoRuns("no retry"); len(runs) != 1 || runs[0].text != "no retry" {
+		t.Errorf("runs: %+v", runs)
+	}
+
+	// Putting them back in step failed: every package choco listed counts, the refused ones as well.
+	failedRepair := strings.Join([]string{
+		"Failures",
+		" - 7zip - Unable to resolve dependency: " + refused,
+		"",
+		"Chocolatey upgraded 0/2 packages. 2 packages failed.",
+		"Failures",
+		" - crystaldiskinfo - Failed to install crystaldiskinfo because a previous dependency failed.",
+	}, "\n")
+	got = chocoUpgradeFailures(failedRepair)
+	if !strings.HasPrefix(got["7zip"], chocoOutOfStepPrefix) || got["crystaldiskinfo"] == "" {
+		t.Errorf("after a failed repair: %q", got)
+	}
+}
+
 func TestFailedUpdatesMessage(t *testing.T) {
 	one := failedUpdatesMessage([]failedUpdate{{Kind: "software", Title: "Zoom", Error: "Exit code 1603: setup failed"}})
 	if one != "1 update failed to install:\n- Zoom: Exit code 1603: setup failed" {
