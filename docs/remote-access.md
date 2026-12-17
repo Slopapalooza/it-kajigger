@@ -807,6 +807,30 @@ never send to a server.
 - The audit log has every link made, withdrawn, extended, or emailed, and every guest session under the guest's name,
   with the address it came from. The device's activity shows when the link's page was first opened from each address.
 
+### Lab test
+
+Planned against a development server (plain http on a private network, with `KAJIGGER_ALLOW_HTTP_GUEST=1` for the
+test only), a Windows 11 device with ITKJ Remote, a freshly installed Windows 11 machine as the guest's computer, and a
+second machine with the viewer as someone else holding the guest's launch link.
+
+| Step | Expected | Result |
+|---|---|---|
+| Turn guest access on with "Devices check session tokens" on | The Guest access card warns about the http address and the private addresses | Not run yet |
+| Make a link that asks; open it on the guest's computer | The guest page shows the invitation; its responses carry the guest Content-Security-Policy, `no-store`, and `no-referrer`; the device's activity shows the page opened from the guest's address | Not run yet |
+| Download the viewer from the guest page and install it | The file's SHA-256 matches the published viewer; it installs with administrator rights | Not run yet |
+| Start session while the device's user is signed in | The device's Accept prompt names "Guest: Pat Smith, Acme Payroll"; after Accept the guest's viewer shows the desktop; the session shows Connected with the guest's address; the link counts one session; the device page shows the guest banner | Not run yet |
+| A view-only link, clipboard off | The mouse and keyboard do nothing on the device; copied text does not cross | Not run yet |
+| An unattended link, on a device whose policy connects unattended | The viewer connects without a prompt; the link reads Used after the session connects, and a second Start is refused | Not run yet |
+| Open the same launch link on a second machine while the guest is connected | The second connection is closed within seconds; the guest's stays; the session keeps the guest's address and name | Not run yet |
+| End the guest session from the device page | The guest's viewer is disconnected within seconds; the guest page shows the session ended | Not run yet |
+| Withdraw the link during a session | The session ends within seconds; the guest page reads "This link was withdrawn"; Start is refused | Not run yet |
+| Turn the policy's Guest links off during a session | The session ends within a minute; the guest page reads paused | Not run yet |
+| Start a guest session while a technician is connected | Refused: someone is already working on this computer; the technician's session is untouched | Not run yet |
+| Sign the device's user out during a guest session, then back in | The session shows Reconnecting, then Connected, as for technicians | Not run yet |
+| Let a 15-minute session run out | The guest page warns from the start (banner, countdown, tab title); at the end the viewer is disconnected, the session reads "The guest session reached its time limit.", and the same launch link no longer connects | Not run yet |
+| Turn guest access off during a session | Every guest session ends; links read paused | Not run yet |
+| Ten unknown links from one address | That address is refused for 30 minutes; the guest's computer is not | Not run yet |
+
 ### Limits of this release
 
 - The guest installs today's viewer (1.5.3-itkj.11), which needs administrator rights on their computer. A per-user
