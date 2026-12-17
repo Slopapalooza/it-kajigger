@@ -1,7 +1,8 @@
 # Guest remote access: expiring links for someone outside the company
 
-Date: 2026-12-17. Status: **draft for the maintainer's review; nothing is built.** Section 13 lists the decisions,
-each with a recommendation. Written against `main` at 44775724 (server 0.1.19, agent 0.1.39, ITKJ Remote
+Date: 2026-12-17. Status: **approved by the maintainer on 2026-12-17 with the recommended answers, except decision 4:
+guest sessions last 3 hours by default, with a warning 15 minutes before the end** (section 4.3). Section 13 records
+the answers. Nothing is built yet. Written against `main` at 44775724 (server 0.1.19, agent 0.1.39, ITKJ Remote
 1.5.3-itkj.11) on branch `claude/guest-remote-plan`.
 
 ## 1. What it is
@@ -164,13 +165,26 @@ longer allows what the link says, the session follows the table; an unattended l
 
 ### 4.3 Session time limit
 
-- **One session may last:** 30 minutes, 1 hour (default), 2, 4, or 8 hours; never past the link's expiry. The maximum
-  is 12 hours, the longest any session may stay connected.
+- **One session may last:** 30 minutes, 1, 2, 3 (default), 4, or 8 hours; never past the link's expiry. The default
+  leaves room for a training session. The maximum is 12 hours, the longest any session may stay connected.
 - The server ends the session at that moment (disarm, close its connections), and the token's `exp` is set to the
   same moment, so neither the rendezvous server nor the device takes a new connection for it afterward. Keeping the
-  device armed while connected (`keepArmed`) arms only up to that moment.
-- The guest page counts down while it is open. The 3-minute reconnect window after a sign-out applies within the
-  limit.
+  device armed while connected (`keepArmed`) arms only up to that moment. The 3-minute reconnect window after a
+  sign-out applies within the limit.
+- **Warning 15 minutes before the end.** Nothing can send a message into a running session from the server today (the
+  module's heartbeat answer only lists connections to close), so the warning comes from what each side already knows:
+  - **The guest page** (stage 1), while it is open: a countdown, then at 15 minutes a banner and "15 min left" in the
+    tab's title, and a desktop notification when the guest allowed one ("Tell me before the session ends", asked
+    when they start the session). It says what comes next: start a new session from the link while it allows one, or
+    ask <company> for a new link.
+  - **The viewer** (stage 2): the session window shows the end time, and a banner 15 minutes before it ("This
+    session ends at 4:30 PM"). The viewer reads the end from its session token's `exp`, only for guest tokens. A
+    session that closes at its limit then reads "The session reached its time limit" instead of "ended manually".
+  - **The device** (stage 2): the connection window shows the same end time and warning, from the token the module
+    verified, so the person at the computer (a trainee, say) knows too.
+  - **Technicians:** Remote sessions and the device banner show a guest session's time left.
+- A session that ends early, because the link was withdrawn or expired or guest access was turned off, gets no
+  warning.
 
 ### 4.4 Other sessions on the same device
 
@@ -255,7 +269,8 @@ The steps:
    launch link to the browser (section 5.6). The browser asks to open ITKJ Remote Viewer. The first time, the viewer
    asks to confirm the server: the page names the host it should show, so the guest can compare.
 3. While connecting and connected, the page shows "Waiting for the person at the computer to accept" (ask mode),
-   "Connected", the time left, and **End session**. Closing the page does not end the session.
+   "Connected", the time left (with the 15-minute warning of section 4.3), and **End session**. Closing the page does
+   not end the session.
 
 ### 5.5 Viewer download
 
@@ -330,6 +345,8 @@ device's password, which is what makes a token useless).
 - **Guest shown on the device.** With the device token check on, the module reads `guest` and `by` from the token it
   verified and shows a "Guest" badge and "Invited by <name>" in the Accept prompt and the connection window. Without
   the fields it shows the name as today.
+- **The session's end, and a warning.** For a guest token, the viewer and the module's connection window show when the
+  session ends (the token's `exp`) and a warning 15 minutes before it (section 4.3).
 
 ## 7. Visibility and audit
 
@@ -425,7 +442,7 @@ with Approve and Deny; the guest page says it is waiting. An invitation not appr
 | Permission "Invite guests to remote control" | role permission `remote.guest` (write) | Administrators; added by the migration to every role that has Remote control | Guests get no more than the inviter could do; the instance switch already gates the feature. |
 
 Link defaults in the dialog: ask the person at the computer, control, no clipboard, file transfer, or audio,
-sessions up to 1 hour, expires in 1 day, any number of sessions (one for unattended links).
+sessions up to 3 hours, expires in 1 day, any number of sessions (one for unattended links).
 
 ## 10. Security review
 
@@ -468,7 +485,8 @@ Works with today's viewer (1.5.3-itkj.11) and module; the guest needs administra
   session flow: start (section 4), launch, end, `ends_at` in the sweep and in `keepArmed`, ending on withdraw, pause,
   isolation, and device removal, one address per session. Audit and activity (section 7.2), the maker's email, and
   the alert. An email template "Guest remote access invitation".
-- **Web.** The guest page entry point (`web/src/guest/`, built to `dist/guest/`). "Invite a guest" in the device
+- **Web.** The guest page entry point (`web/src/guest/`, built to `dist/guest/`), with the countdown and the
+  15-minute warning (banner, tab title, desktop notification when allowed). "Invite a guest" in the device
   page's remote menu and `RemoteControlDialog.tsx`, with the link shown once (Copy, Email). The Guest links card and
   banner on `DevicePage.tsx`; the Guest links page with `useScope()` routes; guest columns and filter in
   `RemoteSessionsTable.tsx`; the policy editor's guest switch; the Remote access settings section with its checks;
@@ -482,8 +500,10 @@ Works with today's viewer (1.5.3-itkj.11) and module; the guest needs administra
 ### Stage 2: a viewer for guests
 
 - **ITKJ Remote patches** (release 1.5.3-itkj.12): viewer, install for this user (section 6.3); viewer, several
-  confirmed servers; module, the Guest badge and "Invited by" from the verified token. Built and unit-tested in CI;
-  the per-user install, the server list, and the badge checked on lab machines, including a standard user.
+  confirmed servers; module, the Guest badge and "Invited by" from the verified token; viewer and module, the
+  session's end time and the 15-minute warning for guest tokens, and "The session reached its time limit" in the
+  viewer. Built and unit-tested in CI; the per-user install, the server list, the badge, and the warning (with a
+  short session) checked on lab machines, including a standard user.
 - **Server.** Tokens of guest sessions gain `guest` and `by`. The guest page's install text depends on the published
   viewer's version (administrator approval before itkj.12, none after).
 - **Web.** The guest page's step 1 text; the Remote access page names the viewer version that guests need.
@@ -517,24 +537,28 @@ Works with today's viewer (1.5.3-itkj.11) and module; the guest needs administra
   (section 4.4); a module that holds more than one session password would fix it.
 - **Several server processes:** the rate limits are per process, like the sign-in limits.
 
-## 13. Decisions for the maintainer
+## 13. Decisions (2026-12-17)
+
+The maintainer took the recommended answer to each question, except question 4.
 
 1. **Default.** Guest access is off until an administrator turns it on, in new and existing installs, unlike most new
-   features. Recommended: yes, for the reasons in section 9.
+   features (section 9). Answer: as recommended.
 2. **Unattended links.** Allowed wherever the device's policy lets a technician connect unattended; under
-   `prompt_if_signed_in` with someone signed in, the person is asked instead (section 4.1). Recommended: yes.
-   Alternatives: refuse the session instead of asking, or require a separate permission for unattended links.
+   `prompt_if_signed_in` with someone signed in, the person is asked instead (section 4.1). Answer: as recommended
+   (the alternatives were refusing the session, or a separate permission for unattended links).
 3. **Uses.** Any number of sessions until expiry for "ask" links, one session for unattended links, changeable per
-   link. Recommended: yes. Alternative: one session by default for every link.
+   link. Answer: as recommended.
 4. **Expiry and session length.** Link: 1 hour to 7 days, default 1 day, instance maximum 7 days (an administrator may
-   raise it to 30). Session: 30 minutes to 8 hours, default 1 hour, hard stop. Recommended: yes.
+   raise it to 30). Session: 30 minutes to 8 hours, hard stop. Recommended was a 1-hour default. **Answer: 3 hours by
+   default, because guests are sometimes training, with a warning 15 minutes before the end** (section 4.3: the guest
+   page in stage 1, the viewer and the device in stage 2).
 5. **Who may invite.** New permission `remote.guest`, which the migration adds to every role that has Remote control.
-   Recommended: yes. Alternative: Administrators only until an administrator adds it to roles.
-6. **The guest page** is its own small page under `/guest/` that can be published without the technician app, rather
-   than a route of the technician app. Recommended: yes.
-7. **Device token check required** for guest access (section 6.2). Recommended: yes.
+   Answer: as recommended.
+6. **The guest page** is its own small page under `/guest/` that can be published without the technician app. Answer:
+   as recommended.
+7. **Device token check required** for guest access (section 6.2). Answer: as recommended.
 8. **Tray invitations** (stage 3): off by default per policy; approval by a technician on by default; always ask; at
-   most 4 hours by default. Recommended: yes.
-9. **Recording** stays out of these stages and gets its own plan. Recommended: yes.
-10. **Stage order:** stage 1 includes the launch button, because the viewer's existing scheme is all it needs; stage 2
-    (per-user install, several servers, Guest badge) follows. Recommended: yes.
+   most 4 hours by default. Answer: as recommended.
+9. **Recording** stays out of these stages and gets its own plan. Answer: as recommended.
+10. **Stage order:** stage 1 includes the launch button; stage 2 (per-user install, several servers, Guest badge, the
+    warning inside the viewer and on the device) follows. Answer: as recommended.
