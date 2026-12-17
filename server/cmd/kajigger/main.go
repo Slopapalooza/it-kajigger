@@ -33,6 +33,7 @@ import (
 	"kajigger/internal/psa"
 	"kajigger/internal/reports"
 	"kajigger/internal/rmm"
+	"kajigger/internal/serverhealth"
 	"kajigger/internal/tlscert"
 	"kajigger/internal/update"
 	"kajigger/internal/updater"
@@ -133,6 +134,7 @@ func run() error {
 		accounting.Mount(api, priv, a)
 		branding.Mount(api, priv, a)
 		update.Mount(priv, a)
+		serverhealth.Mount(priv, a)
 		tlscert.Mount(priv, certs)
 		api.NotFound(func(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, `{"error":"not found","code":"not_found"}`, http.StatusNotFound)

@@ -302,6 +302,8 @@ export const NAV: NavSection[] = [
         single: { label: "Suppliers", keywords: "vendors suppliers distributors registrars purchasing" } },
       { label: "Accounting", path: "/admin/accounting", icon: BookOpenCheck, admin: true, keywords: "quickbooks desktop online xero qbo qbd web connector sync mapping chart of accounts income items tax codes customers bookkeeping", msp: true },
       { heading: "System" },
+      { label: "Server health", path: "/admin/server-health", icon: Server, admin: true,
+        keywords: "health status cpu load memory ram disk space free disk full storage volume uptime database size postgres connections data folder docker container performance slow" },
       { label: "NetBox integration", path: "/admin/netbox", icon: Plug, admin: true, keywords: "ipam dcim tenants tenant mapping link sync import export api token infrastructure" },
       { label: "Alert notifications", path: "/admin/notifications", icon: BellRing, admin: true, keywords: "alerts email teams slack webhook channels" },
       { label: "Settings", path: "/admin/settings", icon: Settings, admin: true,

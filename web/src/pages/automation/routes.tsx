@@ -20,6 +20,7 @@ import ClientPortal from "./admin/ClientPortal";
 import Accounting from "./admin/Accounting";
 import Updates from "./admin/Updates";
 import Https from "./admin/Https";
+import ServerHealth from "./admin/ServerHealth";
 import ClientSettings from "./ClientSettings";
 import CustomFields from "./CustomFields";
 import FileLibrary from "./library/FileLibrary";
@@ -62,6 +63,7 @@ export function automationRoutes() {
       <Route path="admin/remote-access" element={<RemoteAccess />} />
       <Route path="admin/code-signing" element={<CodeSigning />} />
       <Route path="admin/settings" element={<Settings />} />
+      <Route path="admin/server-health" element={<ServerHealth />} />
       <Route path="admin/https" element={<Https />} />
       <Route path="admin/updates" element={<Updates />} />
       <Route path="admin/audit" element={<Audit />} />

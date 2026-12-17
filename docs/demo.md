@@ -61,6 +61,7 @@ The fake API lives in `web/src/demo/`:
 | `install.ts` | Replaces `fetch` and registers every fixture module |
 | `data/base.ts` | The release the demo shows (`SERVER_VERSION`, `AGENT_VERSION`, `REMOTE_VERSION`), and the cast: technicians, clients, and the 22 devices, each with a `trait` (threat, low disk, ...) the other modules follow |
 | `data/core.ts` | Sign-in, users, clients, the dashboards (counted from the other modules' tables), search, the HTTPS page, and Server updates with its history |
+| `data/health.ts` | Server health: a Docker install whose disk is getting full, with an hour of CPU and memory that moves with the clock |
 | `data/rmm.ts` | Devices and their tabs, device folders and policies, alerts, patching, antivirus, BitLocker, backups, remote sessions, agent builds and updates, jobs, and the activity feed |
 | `data/software.ts` | Software inventory: one row per app, duplicate installs, Replace with Chocolatey, and failed installs |
 | `data/library.ts` | The file library and the IT folder: four sample files with their versions, signatures, and VirusTotal answers, which devices have them, uploads that take chunks and add files or versions, and each device's IT folder |

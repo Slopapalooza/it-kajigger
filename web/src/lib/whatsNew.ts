@@ -18,6 +18,18 @@ export type WhatsNewRelease = { version: string; items: WhatsNewItem[] };
 
 export const WHATS_NEW: WhatsNewRelease[] = [
   {
+    version: "0.1.19",
+    items: [
+      {
+        title: "Server health",
+        body: "See at a glance whether the IT-Kajigger server itself is short of disk space, memory, or CPU, with the fix next to each problem. It also shows what fills the data folder and the database, and whether an update's backup will fit.",
+        to: "/admin/server-health",
+        link: "Open Server health",
+        admin: true,
+      },
+    ],
+  },
+  {
     version: "0.1.18",
     items: [
       {
