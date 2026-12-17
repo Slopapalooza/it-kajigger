@@ -136,6 +136,7 @@ func (m *module) offsiteView(ctx context.Context, st *release.BackupStatus) (map
 	if s.HostKey != "" {
 		if fp, err := offsite.Fingerprint(s.HostKey); err == nil {
 			out["host_key_fingerprint"] = fp
+			out["host_key_type"] = offsite.KeyType(s.HostKey)
 		}
 	}
 	// Whether the updater works with these settings yet (an older updater ignores them).
@@ -171,6 +172,7 @@ type offsiteFailure struct {
 	Error          string `json:"error"`
 	HostKeyChanged bool   `json:"host_key_changed,omitempty"`
 	Fingerprint    string `json:"fingerprint,omitempty"` // the key the SFTP server shows now
+	KeyType        string `json:"key_type,omitempty"`    // and its type
 }
 
 // buildOffsite turns the form into settings and credentials, keeping stored credentials the form left empty and
@@ -266,8 +268,10 @@ func (m *module) testOffsite(ctx context.Context, s *offsiteSettings, sec offsit
 			return p, &offsiteFailure{Error: kerr.Error()}
 		}
 		if accept == "" || accept != fp {
+			kt := offsite.KeyType(key)
 			return p, &offsiteFailure{Error: "The SFTP server's host key changed since the settings were saved. If the server was replaced or " +
-				"reinstalled on purpose, check that its key is " + fp + " and pin it; otherwise someone may be in the way.", HostKeyChanged: true, Fingerprint: fp}
+				"reinstalled on purpose, check that its " + kt + " key is " + fp + " and pin it; otherwise someone may be in the way.",
+				HostKeyChanged: true, Fingerprint: fp, KeyType: kt}
 		}
 		s.HostKey = key
 		p, err = offsite.Test(ctx, s.release(), sec)
@@ -335,7 +339,7 @@ func (m *module) putOffsite(w http.ResponseWriter, r *http.Request) error {
 	summary := fmt.Sprintf("Off-host copies to %s (%s), keeping %d daily, %d weekly, %d monthly", offsite.Label(cfg),
 		map[string]string{release.OffsiteS3: "S3-compatible storage", release.OffsiteSFTP: "SFTP"}[s.Kind], s.KeepDaily, s.KeepWeekly, s.KeepMonthly)
 	if p.Fingerprint != "" {
-		summary += "; host key " + p.Fingerprint + " pinned"
+		summary += "; " + p.KeyType + " host key " + p.Fingerprint + " pinned"
 	}
 	m.a.Audit(r, "update", "backup_settings", "", 0, summary)
 	if err := m.syncBackupConfig(ctx); err != nil {
@@ -477,7 +481,8 @@ func (m *module) fetchDownload(w http.ResponseWriter, r *http.Request) error {
 		if f != nil {
 			f.Close()
 		}
-		return httpx.NotFound("download (it is deleted once downloaded, or after an hour: prepare it again)")
+		return &httpx.Error{Status: http.StatusNotFound, Code: "not_found",
+			Message: "This download is gone: a download is deleted once it is fetched, or after an hour. Prepare it again."}
 	}
 	defer f.Close()
 	info, err := f.Stat()

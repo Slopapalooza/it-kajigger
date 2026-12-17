@@ -409,6 +409,9 @@ func (u *Updater) runBackup(ctx context.Context, job *release.BackupJob, due tim
 			u.runCopyLocked(ctx, cp, name, true)
 		}
 	}
+	// The heartbeat lists the new backup at once; the job is over, so it no longer names one as running (the
+	// server would refuse the next request until the heartbeat after).
+	u.setBusy("")
 	u.heartbeat(ctx)
 }
 

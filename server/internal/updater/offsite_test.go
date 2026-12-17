@@ -255,9 +255,10 @@ func TestDownloadPreparesAnArchiveForTheServer(t *testing.T) {
 		t.Fatalf("the download does not unpack: %+v %v", h, err)
 	}
 
-	// `kajigger archive unpack` reads it with the master key from the environment.
+	// `kajigger archive unpack` reads it with the master key from the environment, into a backups folder that a new
+	// host does not have yet.
 	t.Setenv(masterKeyName, hex.EncodeToString(testMaster))
-	out := t.TempDir()
+	out := filepath.Join(t.TempDir(), "backups")
 	if code := ArchiveCommand([]string{"unpack", filepath.Join(u.updateDir, release.DownloadDir, job.File), out}); code != 0 {
 		t.Errorf("archive unpack exited %d", code)
 	}

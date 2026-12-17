@@ -219,9 +219,13 @@ old ones (which may be what storage that keeps every object is for).
   host name. Requests are signed with Signature Version 4.
 - SFTP: the server, port, and user, signing in with a key the server makes (the page shows its public key, for the
   account's `authorized_keys`) or a password. The server's host key is pinned when the settings are saved, and its
-  fingerprint is shown. If the key changes, copies stop and the settings show the new fingerprint, which an
+  type and fingerprint are shown: the ED25519 key when the server has one, as OpenSSH prefers, so it is the one to
+  check (`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` on the server). Once a key is pinned only its type is
+  asked for, so a server that adds a key type later is not taken for a changed one, and a server without a key of
+  that type has changed its key. If the key changes, copies stop and the settings show the new fingerprint, which an
   administrator must confirm to pin it. The new key is read without signing in, so neither the password nor a key
-  signature reaches a server whose key changed.
+  signature reaches a server whose key changed. Archives are written readable by the SFTP account alone (mode 600)
+  where the server allows it.
 - The folder (an S3 key prefix) the archives go in, `it-kajigger` unless changed, and the retention.
 
 **Credentials** are sealed in the vault (settings `backup.offsite.secret`, and `backup.offsite.ssh_key` for the key
@@ -233,7 +237,8 @@ then lists the folder and checks that the archive arrived with every byte it sen
 archive goes up in parts of at least 16 MiB, each retried, and an upload that fails is aborted; on SFTP it is written
 as `<name>.partial` and renamed when complete. Copy off-host, on a backup, copies it on request. Then the target's own
 retention runs: the newest archive of each of the last 7 days, 4 weeks, and 12 months (settings), plus the newest and
-the one just copied, are kept; older archives are deleted. Only archives are deleted (names `<UTC time>-….itkj-backup`);
+the one just copied, are kept; older archives are deleted. A copy made on request counts like a scheduled one: the
+newest copy of a day is the one that day keeps. Only archives are deleted (names `<UTC time>-….itkj-backup`);
 anything else in the folder is left alone. A copy that fails leaves the backup on the host, alerts like a failed backup
 (`Off-host backup copy failed`), and shows on the page until a copy succeeds. When the settings change, the updater
 lists the target again, and the page shows whether it can reach it. Turning copies off leaves the archives where they
@@ -426,13 +431,36 @@ simulated agents):
 - Backup retention (oldest pruned) and the "Restore by hand" commands above, run as written.
 
 Restore end to end (2026-12-17, dev VM, separate Compose project `kj-restorelab` on port 8096 with its own Postgres,
-a local registry, and stage 1 and stage 2 built as 0.1.19 and 0.1.20): a restore at the same version; a restore that
+a local registry, and stage 1 and stage 2 built with the lab version numbers 0.1.19 and 0.1.20): a restore at the same version; a restore that
 put back the older 0.1.19 server; a restore of a backup taken during an update, which closed that update and ended its
 maintenance mode; a restore whose version failed, put back with the data written after the backup intact; Roll back
 from the history, including its refusals; and an agent whose deployment ID was lost, given to a client recreated
 after the restore. It found that unfinished jobs and reused job numbers needed a fix-up, added and checked the same day.
 
-Not exercised end to end: off-host copies against real S3-compatible storage and SFTP servers (the tests use
-in-process ones), a private ghcr.io pull with the token, the GitHub Actions workflow, the real Windows
+Off-host end to end (2026-12-17, dev VM, Compose project `kj-offsitelab` on port 8096, with two open-source
+S3-compatible servers, one of them strict about signatures and with a region of its own, and an OpenSSH SFTP server
+in containers on its network):
+
+- Settings tested, and refused with a clear reason for a wrong secret or access key, a region the storage does not
+  use, a missing bucket, an address that cannot be reached, and an endpoint with a path; nothing secret in plain text
+  in the update volume, and the change audited.
+- A 40 MiB archive sent in parts to both S3-compatible servers, with the bucket in the path and in the host name,
+  then fetched back from the storage and unpacked with every file checked against `backup.json`.
+- SFTP with a password and with the key made here; the ED25519 host key pinned; a replaced server refused before any
+  sign-in, the copy alerted, saving refused until its new fingerprint was confirmed, then pinned and copying again.
+- A scheduled backup, its test restore, and its copy, with the target pruned to 1 daily, 2 weekly, and 2 monthly
+  copies and someone else's file in the folder left alone; a target that was down, alerted, then cleared by a copy.
+- A download fetched once by the page, then refused; archives with another master key, a changed byte, or cut short
+  refused by `kajigger archive`, leaving nothing behind.
+- A host wiped down to its `.env`, set up again with a new administrator, the SFTP copy unpacked with the command in
+  section 6 and restored from the page: data and accounts back, and copies going on with the restored settings.
+
+It found, and the same day fixed and checked: unclear messages for a wrong region, wrong keys, and an unreachable
+address; the ECDSA host key pinned where administrators check the ED25519 one; archives readable by every account on
+the SFTP server; a backups folder made by `archive unpack` on a new host owned by root; and Copy off-host or Test
+restore refused for up to 30 seconds after a backup ended.
+
+Not exercised end to end: hosted S3-compatible storage (the lab's servers ran locally), a private ghcr.io pull with
+the token, the GitHub Actions workflow, the real Windows
 agent's on-disk job result buffer (the simulated agents do not keep one), and offline alerts after a maintenance
 window longer than the offline threshold.

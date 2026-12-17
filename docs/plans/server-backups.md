@@ -186,11 +186,12 @@ checked in the demo preview, `docs/self-update.md`, `docs/api`, demo fixtures an
      than restores still closes it and ends its maintenance mode; the restore itself is recorded only by servers
      that have restores.
 3. **Off-host copies and download:** section 3.7.
-   Built 2026-12-17, tested against an in-process S3-compatible bucket and SSH server, not yet against real ones.
-   Where the build differs from 3.7:
+   Built 2026-12-17; the dev VM off-host test passed the same day, after the fixes it found (docs/self-update.md,
+   section 10). Where the build differs from 3.7:
    - The SFTP host key is pinned when the settings are saved, by the server's test, not on the updater's first
      copy, so the administrator sees the fingerprint. A changed key stops copies until an administrator pins the new
-     fingerprint, which is read without signing in.
+     fingerprint, which is read without signing in. The ED25519 key is pinned when the server has one (the one
+     administrators check), and only the pinned key's type is asked for afterwards.
    - Saving tests the settings by writing, reading back, listing, and deleting a small file. A target that takes
      writes but refuses deletes is saved with a warning (retention cannot delete there).
    - Off-host retention is its own (7 daily, 4 weekly, 12 monthly by default) and deletes only archive names.

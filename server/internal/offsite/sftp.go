@@ -32,6 +32,24 @@ type sftpTarget struct {
 var ErrHostKeyChanged = errors.New("the SFTP server's host key is not the one pinned when the off-host settings were saved " +
 	"(if the server was replaced on purpose, save the settings again to pin its new key)")
 
+// preferredHostKeyAlgorithms is the order host key types are asked for when none is pinned: OpenSSH's, so the key
+// pinned is the one an administrator most likely knows (ED25519 on most servers). SHA-1 RSA signatures are left
+// out, as OpenSSH does.
+var preferredHostKeyAlgorithms = []string{ssh.KeyAlgoED25519, ssh.KeyAlgoECDSA256, ssh.KeyAlgoECDSA384, ssh.KeyAlgoECDSA521,
+	ssh.KeyAlgoRSASHA512, ssh.KeyAlgoRSASHA256}
+
+// hostKeyAlgorithms asks only for the pinned key's type, so a server that adds a key type later is not taken for a
+// changed one.
+func hostKeyAlgorithms(pinned ssh.PublicKey) []string {
+	switch {
+	case pinned == nil:
+		return preferredHostKeyAlgorithms
+	case pinned.Type() == ssh.KeyAlgoRSA:
+		return []string{ssh.KeyAlgoRSASHA512, ssh.KeyAlgoRSASHA256}
+	}
+	return []string{pinned.Type()}
+}
+
 // dialSFTP connects. With a pinned host key only that key is accepted; without one (testing new settings) any key
 // is, and seen receives it.
 func dialSFTP(ctx context.Context, cfg release.Offsite, sec Secret, seen *ssh.PublicKey) (*sftpTarget, error) {
@@ -59,8 +77,10 @@ func dialSFTP(ctx context.Context, cfg release.Offsite, sec Secret, seen *ssh.Pu
 		return nil, errors.New("a password or a key is needed for the SFTP server")
 	}
 	var hostKey ssh.HostKeyCallback
+	var pinned ssh.PublicKey
 	if cfg.HostKey != "" {
-		pinned, _, _, _, err := ssh.ParseAuthorizedKey([]byte(cfg.HostKey))
+		var err error
+		pinned, _, _, _, err = ssh.ParseAuthorizedKey([]byte(cfg.HostKey))
 		if err != nil {
 			return nil, errors.New("the pinned SFTP host key is unreadable; save the off-host settings again")
 		}
@@ -91,10 +111,11 @@ func dialSFTP(ctx context.Context, cfg release.Offsite, sec Secret, seen *ssh.Pu
 	}
 	_ = raw.SetDeadline(time.Now().Add(time.Minute)) // for the handshake
 	c, chans, reqs, err := ssh.NewClientConn(raw, addr, &ssh.ClientConfig{User: cfg.User, Auth: auth, HostKeyCallback: hostKey,
-		Timeout: 30 * time.Second, ClientVersion: "SSH-2.0-IT-Kajigger"})
+		HostKeyAlgorithms: hostKeyAlgorithms(pinned), Timeout: 30 * time.Second, ClientVersion: "SSH-2.0-IT-Kajigger"})
 	if err != nil {
 		raw.Close()
-		if errors.Is(err, ErrHostKeyChanged) {
+		// A server without a key of the pinned type has changed its key too.
+		if errors.Is(err, ErrHostKeyChanged) || (pinned != nil && strings.Contains(err.Error(), "no common algorithm for host key")) {
 			return nil, ErrHostKeyChanged
 		}
 		if strings.Contains(err.Error(), "unable to authenticate") {
@@ -143,7 +164,8 @@ func HostKeyOf(ctx context.Context, cfg release.Offsite) (key, fingerprint strin
 	_ = raw.SetDeadline(time.Now().Add(time.Minute))
 	var seen ssh.PublicKey
 	_, _, _, err = ssh.NewClientConn(raw, addr, &ssh.ClientConfig{User: cfg.User, ClientVersion: "SSH-2.0-IT-Kajigger",
-		HostKeyCallback: func(_ string, _ net.Addr, k ssh.PublicKey) error { seen = k; return errGotKey }})
+		HostKeyAlgorithms: preferredHostKeyAlgorithms,
+		HostKeyCallback:   func(_ string, _ net.Addr, k ssh.PublicKey) error { seen = k; return errGotKey }})
 	if seen == nil {
 		return "", "", fmt.Errorf("SSH to %s: %w", addr, err)
 	}
@@ -158,6 +180,9 @@ func (t *sftpTarget) Put(_ context.Context, name string, _ int64, r io.Reader) e
 	if err != nil {
 		return fmt.Errorf("create %s: %w", partial, err)
 	}
+	// Readable by the SFTP account alone, not by every account on that server (the archive is encrypted anyway).
+	// Some servers do not let a client change modes; the copy goes on.
+	_ = f.Chmod(0o600)
 	_, err = f.ReadFrom(r)
 	if cerr := f.Close(); err == nil {
 		err = cerr

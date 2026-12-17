@@ -229,6 +229,12 @@ func TestBackupRequestsPinAndDelete(t *testing.T) {
 	if j := backupStatus(t, u).Jobs[0]; j.ID != "req-1" || j.State != release.JobDone || j.Name != first || j.RequestedBy != "Test Admin" {
 		t.Fatalf("job: %+v", j)
 	}
+	// The heartbeat written as the backup ends lists it and no longer names a job as running, or the server would
+	// refuse Copy off-host and Test restore until the next one (found in the lab).
+	var hb release.Updater
+	if found, err := release.ReadJSON(u.updateDir, release.UpdaterFile, &hb); !found || err != nil || hb.Busy != "" || len(hb.Backups) != 1 {
+		t.Fatalf("heartbeat after the backup: busy %q, %d backups, %v", hb.Busy, len(hb.Backups), err)
+	}
 	// The same request again is not run twice.
 	backupRequest(t, u, "req-1", release.ActionBackup, "", "")
 	tick(t, u)

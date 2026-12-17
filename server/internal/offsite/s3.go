@@ -97,6 +97,8 @@ type s3Error struct {
 	XMLName xml.Name `xml:"Error"`
 	Code    string   `xml:"Code"`
 	Message string   `xml:"Message"`
+	// Region is the region the storage expects, which some send with AuthorizationHeaderMalformed.
+	Region string `xml:"Region"`
 }
 
 func (s *s3Target) do(ctx context.Context, method, key string, q url.Values, body []byte, header http.Header) (*http.Response, error) {
@@ -120,7 +122,12 @@ func (s *s3Target) do(ctx context.Context, method, key string, q url.Values, bod
 	signV4(req, hash, s.region, "s3", s.accessKey, s.secretKey, s.now())
 	resp, err := s.client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", s.base.Host, err)
+		// The request's URL names the object (or the test file): the address and the cause say enough.
+		var ue *url.Error
+		if errors.As(err, &ue) {
+			err = ue.Err
+		}
+		return nil, fmt.Errorf("cannot reach %s: %w", s.base.Host, err)
 	}
 	if resp.StatusCode >= 300 {
 		defer resp.Body.Close()
@@ -141,7 +148,20 @@ func (s *s3Target) refused(status int, raw []byte) error {
 		case "SignatureDoesNotMatch":
 			return errors.New("the secret key does not match the access key (or the region is wrong)")
 		case "AccessDenied":
-			return fmt.Errorf("access denied: these credentials may not do this in the bucket %q", s.bucket)
+			// Some storage answers this for wrong keys too, so say both, with its own words.
+			msg := fmt.Sprintf("access denied: the access key or secret key is wrong, or the key may not use the bucket %q", s.bucket)
+			if e.Message != "" && !strings.EqualFold(strings.TrimSuffix(e.Message, "."), "Access Denied") {
+				msg += " (the storage said: " + e.Message + ")"
+			}
+			return errors.New(msg)
+		case "AuthorizationHeaderMalformed":
+			// The usual cause: the request is signed for another region than the storage's.
+			if e.Region != "" {
+				return fmt.Errorf("the storage uses the region %q, not %q: enter %q as the region", e.Region, s.region, e.Region)
+			}
+			if l := strings.ToLower(e.Message); strings.Contains(l, "region") || strings.Contains(l, "scope") {
+				return fmt.Errorf("the storage does not use the region %q: enter the region its settings name", s.region)
+			}
 		}
 		msg := e.Message
 		if msg == "" {

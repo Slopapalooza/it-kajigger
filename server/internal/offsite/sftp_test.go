@@ -2,13 +2,16 @@ package offsite
 
 import (
 	"context"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
 	"errors"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -27,11 +30,15 @@ type sftpServer struct {
 	authorized ssh.PublicKey
 }
 
-func newSFTPServer(t *testing.T, dir string) *sftpServer {
+// newSFTPServer starts the server with the given host keys, or a new ED25519 one; hostKey is the first.
+func newSFTPServer(t *testing.T, dir string, hostKeys ...ssh.Signer) *sftpServer {
 	t.Helper()
-	_, priv, _ := ed25519.GenerateKey(rand.Reader)
-	signer, _ := ssh.NewSignerFromKey(priv)
-	s := &sftpServer{hostKey: signer.PublicKey()}
+	if len(hostKeys) == 0 {
+		_, priv, _ := ed25519.GenerateKey(rand.Reader)
+		signer, _ := ssh.NewSignerFromKey(priv)
+		hostKeys = []ssh.Signer{signer}
+	}
+	s := &sftpServer{hostKey: hostKeys[0].PublicKey()}
 	cfg := &ssh.ServerConfig{
 		PasswordCallback: func(c ssh.ConnMetadata, pw []byte) (*ssh.Permissions, error) {
 			if c.User() == "backup" && string(pw) == "secret" {
@@ -46,7 +53,9 @@ func newSFTPServer(t *testing.T, dir string) *sftpServer {
 			return nil, errors.New("no")
 		},
 	}
-	cfg.AddHostKey(signer)
+	for _, k := range hostKeys {
+		cfg.AddHostKey(k)
+	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -137,6 +146,12 @@ func TestSFTPPinsTheHostKeyAndCopies(t *testing.T) {
 	if err != nil || len(list) != 1 || list[0].Name != name || list[0].Size != 11 {
 		t.Fatalf("list %+v %v", list, err)
 	}
+	// Only the SFTP account may read it (Windows has no such modes).
+	if runtime.GOOS != "windows" {
+		if fi, err := os.Stat(filepath.Join(dir, "itkj", "backups", name)); err != nil || fi.Mode().Perm() != 0o600 {
+			t.Errorf("archive mode: %v %v", fi, err)
+		}
+	}
 	r, err := tg.Get(ctx, name)
 	if err != nil {
 		t.Fatal(err)
@@ -163,6 +178,44 @@ func TestSFTPPinsTheHostKeyAndCopies(t *testing.T) {
 	// The key it does show can be read without signing in.
 	if key, fp, err := HostKeyOf(ctx, cfg); err != nil || fp != ssh.FingerprintSHA256(srv.hostKey) || key != p.HostKey {
 		t.Errorf("host key of: %q %q %v", key, fp, err)
+	}
+}
+
+// A server has a key of each type. The ED25519 one is pinned, as OpenSSH prefers it (so it is the one an
+// administrator checks); once pinned, only that type is asked for, so a key type added later changes nothing, and a
+// server without a key of that type has changed its key.
+func TestSFTPPinsTheED25519KeyAndAsksOnlyForItsType(t *testing.T) {
+	ctx := context.Background()
+	sec := Secret{Password: "secret"}
+	_, edPriv, _ := ed25519.GenerateKey(rand.Reader)
+	ed, _ := ssh.NewSignerFromKey(edPriv)
+	ecPriv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	ec, _ := ssh.NewSignerFromKey(ecPriv)
+	authorized := func(k ssh.PublicKey) string { return strings.TrimSpace(string(ssh.MarshalAuthorizedKey(k))) }
+
+	both := newSFTPServer(t, t.TempDir(), ec, ed)
+	p, err := Test(ctx, both.cfg(), sec)
+	if err != nil || p.Fingerprint != ssh.FingerprintSHA256(ed.PublicKey()) || p.KeyType != "ED25519" {
+		t.Fatalf("pinned %+v %v", p, err)
+	}
+	if key, fp, err := HostKeyOf(ctx, both.cfg()); err != nil || fp != p.Fingerprint || KeyType(key) != "ED25519" {
+		t.Errorf("host key of: %s %v", fp, err)
+	}
+	cfg := both.cfg()
+	cfg.HostKey = authorized(ec.PublicKey())
+	if tg, err := Open(ctx, cfg, sec); err != nil {
+		t.Errorf("pinned to its ECDSA key: %v", err)
+	} else {
+		tg.Close()
+	}
+	only := newSFTPServer(t, t.TempDir(), ec)
+	cfg = only.cfg()
+	cfg.HostKey = authorized(ed.PublicKey())
+	if _, err := Open(ctx, cfg, sec); !errors.Is(err, ErrHostKeyChanged) {
+		t.Errorf("no key of the pinned type: %v", err)
+	}
+	if KeyType(authorized(ec.PublicKey())) != "ECDSA" || KeyType("nonsense") != "" {
+		t.Error("key type names")
 	}
 }
 

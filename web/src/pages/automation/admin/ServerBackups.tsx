@@ -17,7 +17,7 @@ import { copyText } from "@/lib/clipboard";
 import { fmtBytes, fmtDateTime, plural, timeAgo } from "@/lib/format";
 import { useScope } from "@/lib/scope";
 import { AdminOnly } from "../shared";
-import { OffsiteCard, offsiteCopy, OffsiteMark, type OffsiteStatus, type OffsiteView } from "./offsite";
+import { OffsiteCard, offsiteCopy, OffsiteMark, offsiteStatusOf, type OffsiteStatus, type OffsiteView } from "./offsite";
 import { AfterRestoreCard, RestoreModal } from "./restore";
 import { RunCard, type UpdateRun } from "./Updates";
 
@@ -209,7 +209,7 @@ function ServerBackupsPage() {
         <div className="min-w-0 space-y-4">
           <StatusCard data={data} />
           <SettingsCard data={data} onSaved={() => void refetch()} />
-          <OffsiteCard view={data.offsite} status={data.status?.offsite} onChanged={() => void refetch()} />
+          <OffsiteCard view={data.offsite} status={offsiteStatusOf(data)} onChanged={() => void refetch()} />
           <MasterKeyCard hostDir={data.updater.host_dir} offsite={!!data.offsite.settings} />
         </div>
       </div>
@@ -340,7 +340,7 @@ function useBackupActions(data: BackupsData, cannot: string, onAsk: Ask, onDownl
       test: { label: "Test restore", icon: ShieldCheck, disabled: !!cannot, run: () => void onAsk("/system/backups/test-restore", { name: b.name }, "Test restore requested") },
       download: { label: "Download…", icon: Download, disabled: !!cannot, run: () => void download() },
       copy: {
-        label: offsiteCopy(data.status?.offsite, b.name) ? "Copy off-host again" : "Copy off-host", icon: CloudUpload,
+        label: offsiteCopy(offsiteStatusOf(data), b.name) ? "Copy off-host again" : "Copy off-host", icon: CloudUpload,
         disabled: !!cannot || !data.offsite.settings, hidden: !data.offsite.settings,
         run: () => void onAsk(`${path(b)}/copy`, {}, "Copy requested: it runs while everyone keeps working"),
       },
@@ -394,7 +394,7 @@ function BackupsCard({ data, cannot, onAsk, onRestore, onDownload }: {
                   </td>
                   <td className="px-2 py-2 whitespace-nowrap text-ink-700">{b.from}</td>
                   <td className="px-2 py-2 text-right whitespace-nowrap text-ink-700 tabular-nums">{fmtBytes(b.size)}</td>
-                  <td className="px-2 py-2"><Checks b={b} offsite={data.status?.offsite} /></td>
+                  <td className="px-2 py-2"><Checks b={b} offsite={offsiteStatusOf(data)} /></td>
                   <td className="px-2 py-1.5" onClick={(e) => e.stopPropagation()}>
                     <Menu trigger={<Button variant="ghost" size="sm" icon={MoreHorizontal} aria-label={`Actions for the backup from ${fmtDateTime(b.created_at)}`} />} items={[
                       { label: a.pin.label, icon: a.pin.icon, disabled: a.pin.disabled, onSelect: a.pin.run },
@@ -411,7 +411,7 @@ function BackupsCard({ data, cannot, onAsk, onRestore, onDownload }: {
           </tbody>
         </table></div>
       )}
-      <BackupDrawer backup={list.find((b) => b.name === opened) ?? null} actions={actions} onClose={() => setOpened(null)} offsite={data.status?.offsite}
+      <BackupDrawer backup={list.find((b) => b.name === opened) ?? null} actions={actions} onClose={() => setOpened(null)} offsite={offsiteStatusOf(data)}
         restoreBlocked={data.restore_blocked} onRestore={(name) => { setOpened(null); onRestore(name); }} />
     </Card>
   );

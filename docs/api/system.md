@@ -30,7 +30,8 @@ and the job's progress and outcome appear in `GET /system/backups` (`status.jobs
 - `offsite`: the off-host settings, never their credentials: `settings` (`null` when off, else `{kind (s3 | sftp),
   endpoint, region, bucket, path_style, host, port, user, auth (key | password), host_key, folder, keep_daily,
   keep_weekly, keep_monthly, saved_at, saved_by}`), `label` (where copies go, in words), `has_secret`,
-  `access_key_hint` (the access key's last 4 characters), `host_key_fingerprint`, `public_key` (the key this server
+  `access_key_hint` (the access key's last 4 characters), `host_key_fingerprint` and `host_key_type` (ED25519,
+  ECDSA, or RSA), `public_key` (the key this server
   made for SFTP, once made), and `updater_has_settings` (the updater has taken them).
 
 | Method | Path | Body | |
@@ -44,7 +45,7 @@ and the job's progress and outcome appear in `GET /system/backups` (`status.jobs
 | GET | `/system/backups/{name}/restore` | | What a restore would do: `{backup, running, confirm, blocked, older, lost[] ({label, count}: rows created since the backup)}` |
 | POST | `/system/backups/{name}/restore` | `{confirm}` (the server's host name) | Restore the backup; `201` with the run |
 | POST | `/system/update/runs/{id}/rollback` | `{confirm}` | Roll a succeeded update back with its backup, while the server still runs its version; `201` with the run |
-| POST | `/system/backups/offsite/test` | the settings, as for `PUT` | Connect, write, read back, list, and delete a test file: `{ok: true, label, probe: {archives, host_key, fingerprint, warning}}` or `{ok: false, failure: {error, host_key_changed, fingerprint}}` (both `200`) |
+| POST | `/system/backups/offsite/test` | the settings, as for `PUT` | Connect, write, read back, list, and delete a test file: `{ok: true, label, probe: {archives, host_key, fingerprint, key_type, warning}}` or `{ok: false, failure: {error, host_key_changed, fingerprint, key_type}}` (both `200`) |
 | PUT | `/system/backups/offsite` | `{kind, endpoint, region, bucket, path_style, access_key, secret_key}` or `{kind, host, port, user, auth, password, accept_host_key}`, with `folder, keep_daily (1-60), keep_weekly (1-52), keep_monthly (1-36)` | Test, then save; credentials left empty keep the stored ones. Answers like `GET /system/backups` |
 | DELETE | `/system/backups/offsite` | | Stop copying; the copies already there stay |
 | POST | `/system/backups/offsite/key` | `{replace}` | Make the SFTP key pair (or a new one with `replace`): `{public_key}` |

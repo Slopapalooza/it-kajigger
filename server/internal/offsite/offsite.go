@@ -147,7 +147,8 @@ type Probe struct {
 	// HostKey is the SFTP server's host key (authorized_keys format), to pin, and Fingerprint its SHA-256.
 	HostKey     string `json:"host_key,omitempty"`
 	Fingerprint string `json:"fingerprint,omitempty"`
-	Archives    int    `json:"archives"` // archives already in the folder
+	KeyType     string `json:"key_type,omitempty"` // ED25519, ECDSA, or RSA, to check the fingerprint against the right key
+	Archives    int    `json:"archives"`           // archives already in the folder
 	// Warning is set when the test file could be written but not deleted: copies work, retention will not.
 	Warning string `json:"warning,omitempty"`
 }
@@ -181,6 +182,7 @@ func Test(ctx context.Context, cfg release.Offsite, sec Secret) (Probe, error) {
 			if key != nil {
 				p.HostKey = strings.TrimSpace(string(ssh.MarshalAuthorizedKey(key)))
 				p.Fingerprint = ssh.FingerprintSHA256(key)
+				p.KeyType = keyTypeName(key.Type())
 			}
 		}
 	}
@@ -223,6 +225,28 @@ func Test(ctx context.Context, cfg release.Offsite, sec Secret) (Probe, error) {
 		p.Warning = "The test file " + probe + " could not be deleted (" + err.Error() + "). Copies will work, but old ones will not be deleted: retention needs permission to delete."
 	}
 	return p, nil
+}
+
+// KeyType names the type of a key in authorized_keys format as ssh-keygen -l does (ED25519, ECDSA, RSA): a server
+// has a key of each type, so the fingerprint is checked against the key of this type.
+func KeyType(authorized string) string {
+	k, _, _, _, err := ssh.ParseAuthorizedKey([]byte(authorized))
+	if err != nil {
+		return ""
+	}
+	return keyTypeName(k.Type())
+}
+
+func keyTypeName(t string) string {
+	switch {
+	case t == ssh.KeyAlgoED25519:
+		return "ED25519"
+	case strings.HasPrefix(t, "ecdsa-sha2-"):
+		return "ECDSA"
+	case t == ssh.KeyAlgoRSA:
+		return "RSA"
+	}
+	return t
 }
 
 // Fingerprint returns the SHA-256 fingerprint of a key in authorized_keys format.

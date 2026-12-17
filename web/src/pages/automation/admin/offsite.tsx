@@ -20,7 +20,7 @@ type OffsiteSettings = {
 };
 export type OffsiteView = {
   settings: OffsiteSettings | null; label?: string; has_secret?: boolean; access_key_hint?: string; host_key_fingerprint?: string;
-  public_key?: string; updater_has_settings?: boolean;
+  host_key_type?: string; public_key?: string; updater_has_settings?: boolean;
 };
 
 const KIND_LABEL = { s3: "S3-compatible storage", sftp: "SFTP server" };
@@ -83,7 +83,7 @@ export function OffsiteCard({ view, status, onChanged }: { view: OffsiteView; st
                 ["Copies there", !status ? "Unknown" : status.archives.length === 0 ? "None yet"
                   : `${plural(status.archives.length, "backup")} · ${fmtBytes(total)}`],
                 ["Keeps", `${s.keep_daily} daily, ${s.keep_weekly} weekly, ${s.keep_monthly} monthly`],
-                ...(view.host_key_fingerprint ? [["Host key", <code key="h" className="text-[12px] break-all">{view.host_key_fingerprint}</code>] as [string, ReactNode]] : []),
+                ...(view.host_key_fingerprint ? [["Host key", <span key="h">{view.host_key_type} <code className="text-[12px] break-all">{view.host_key_fingerprint}</code></span>] as [string, ReactNode]] : []),
               ]} />
               <div className="flex flex-wrap gap-2">
                 <Button onClick={() => setEditing(true)}>Change…</Button>
@@ -117,8 +117,8 @@ function formFrom(s: OffsiteSettings | null): Form {
 }
 
 type TestResult =
-  | { ok: true; label: string; probe: { host_key?: string; fingerprint?: string; archives: number; warning?: string } }
-  | { ok: false; failure: { error: string; host_key_changed?: boolean; fingerprint?: string } };
+  | { ok: true; label: string; probe: { host_key?: string; fingerprint?: string; key_type?: string; archives: number; warning?: string } }
+  | { ok: false; failure: { error: string; host_key_changed?: boolean; fingerprint?: string; key_type?: string } };
 
 /** The settings: where to, how to sign in, how many to keep. Tested before they are saved. */
 function OffsiteModal({ open, view, onClose, onSaved }: { open: boolean; view: OffsiteView; onClose: () => void; onSaved: () => void }) {
@@ -275,7 +275,7 @@ function TestNote({ test, accept, setAccept }: { test: TestResult; accept: strin
         <p className="flex items-start gap-2"><CheckCircle2 className="mt-0.5 size-4 shrink-0" />
           <span>It works: a test file was written, read back, listed, and deleted at {test.label}. {p.archives > 0 && <>{plural(p.archives, "copy is", "copies are")} already there.</>}</span>
         </p>
-        {p.fingerprint && <p className="pl-6">The server's host key is <code className="text-[12px] break-all">{p.fingerprint}</code>. Saving pins it: copies go only to a server with this key. Check it against the server if you can.</p>}
+        {p.fingerprint && <p className="pl-6">The server's {p.key_type} host key is <code className="text-[12px] break-all">{p.fingerprint}</code>. Saving pins it: copies go only to a server with this key. Check it against the server if you can.</p>}
         {p.warning && <p className="flex items-start gap-2 text-amber-900"><AlertTriangle className="mt-0.5 size-4 shrink-0" />{p.warning}</p>}
       </div>
     );
@@ -287,12 +287,19 @@ function TestNote({ test, accept, setAccept }: { test: TestResult; accept: strin
         <p className="flex items-start gap-2"><AlertTriangle className="mt-0.5 size-4 shrink-0" />{fl.error}</p>
         <div className="pl-6">
           <Checkbox checked={accept === fl.fingerprint} onChange={(v) => setAccept(v ? fl.fingerprint! : "")}
-            label={<>The server was replaced on purpose: pin its new key <code className="text-[12px] break-all">{fl.fingerprint}</code></>} />
+            label={<>The server was replaced on purpose: pin its new {fl.key_type} key <code className="text-[12px] break-all">{fl.fingerprint}</code></>} />
         </div>
       </div>
     );
   }
   return <p className="flex items-start gap-2 rounded-md border border-red-200 bg-red-50 px-3 py-2.5 text-[13px] text-red-800"><XCircle className="mt-0.5 size-4 shrink-0" />{fl.error}</p>;
+}
+
+/** The updater's off-host report, if it is about the current settings: right after a change it still describes the
+ * previous target until the updater lists the new one. */
+export function offsiteStatusOf(d: { status?: { offsite?: OffsiteStatus } | null; offsite: OffsiteView }) {
+  const st = d.status?.offsite;
+  return st && d.offsite.settings && st.target === d.offsite.label ? st : undefined;
 }
 
 /** Whether a backup has a copy off-host, for its row and panel. */

@@ -438,6 +438,21 @@ func findBackup(hb *release.Updater, name string) *release.Backup {
 	return nil
 }
 
+// jobEndedSince reports whether the backup report, written as soon as a job starts or ends, is newer than the
+// heartbeat (every 30 s) and shows no job running: the job the heartbeat names as busy has ended since. Without it,
+// Copy off-host or Test restore right after a backup would be refused for up to 30 seconds.
+func jobEndedSince(st *release.BackupStatus, heartbeat time.Time) bool {
+	if st == nil || !st.UpdatedAt.After(heartbeat) {
+		return false
+	}
+	for _, j := range st.Jobs {
+		if j.State == release.JobRunning || j.State == release.JobWaiting {
+			return false
+		}
+	}
+	return true
+}
+
 // askUpdater hands a backup job to the updater. Only one request waits at a time.
 func (m *module) askUpdater(r *http.Request, action, name, note string) (string, error) {
 	ctx := r.Context()
@@ -449,7 +464,7 @@ func (m *module) askUpdater(r *http.Request, action, name, note string) (string,
 		return "", httpx.Conflict(problem)
 	}
 	if action == release.ActionBackup || action == release.ActionTestRestore || action == release.ActionCopy || action == release.ActionDownload {
-		if hb.Busy != "" {
+		if hb.Busy != "" && !jobEndedSince(m.readBackupStatus(), hb.UpdatedAt) {
 			return "", httpx.Conflict("A backup job is running. Try again when it has finished.")
 		}
 		run, err := m.latestRun(ctx)

@@ -114,3 +114,19 @@ func TestDownloadFileNames(t *testing.T) {
 		}
 	}
 }
+
+// The heartbeat says a job runs for up to 30 s after it ended; a newer backup report that shows none running wins.
+func TestAJobEndedSinceTheHeartbeat(t *testing.T) {
+	hb := time.Date(2026, 12, 17, 17, 20, 30, 0, time.UTC)
+	ended := &release.BackupStatus{UpdatedAt: hb.Add(10 * time.Second), Jobs: []release.BackupJob{{State: release.JobDone}, {State: release.JobFailed}}}
+	if !jobEndedSince(ended, hb) {
+		t.Error("a newer report with no job running")
+	}
+	running := &release.BackupStatus{UpdatedAt: hb.Add(10 * time.Second), Jobs: []release.BackupJob{{State: release.JobRunning}, {State: release.JobDone}}}
+	older := &release.BackupStatus{UpdatedAt: hb.Add(-time.Second), Jobs: []release.BackupJob{{State: release.JobDone}}}
+	for name, st := range map[string]*release.BackupStatus{"a job running": running, "an older report": older, "no report": nil} {
+		if jobEndedSince(st, hb) {
+			t.Errorf("%s: taken for ended", name)
+		}
+	}
+}

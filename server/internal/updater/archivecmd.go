@@ -90,8 +90,15 @@ func archiveUnpack(args []string) error {
 	if fs.NArg() == 2 {
 		dest = fs.Arg(1)
 	}
-	if err := os.MkdirAll(dest, 0o700); err != nil {
-		return err
+	if _, err := os.Stat(dest); os.IsNotExist(err) {
+		if err := os.MkdirAll(dest, 0o700); err != nil {
+			return err
+		}
+		// On a new host there is no backups folder yet: it belongs to whoever owns the deployment folder, like the
+		// one the updater makes, or the administrator could not read the backup it holds.
+		if parent, err := os.Stat(filepath.Dir(dest)); err == nil {
+			chownLike(dest, parent)
+		}
 	}
 	f, err := os.Open(fs.Arg(0))
 	if err != nil {

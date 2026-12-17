@@ -270,6 +270,49 @@ func TestS3ExplainsRefusals(t *testing.T) {
 	}
 }
 
+// The refusals as other S3-compatible storage words them (seen in the lab): a region it does not use, with and
+// without the region it expects, and access denied for keys it does not know.
+func TestS3ExplainsOtherStoragesRefusals(t *testing.T) {
+	s := &s3Target{bucket: "itkj-lab", region: "us-east-1", base: &url.URL{Host: "garage:3900"}}
+	cases := []struct{ body, want string }{
+		{`<Error><Code>AuthorizationHeaderMalformed</Code><Message>Authorization header malformed, unexpected scope: 20261217/us-east-1/s3/aws4_request</Message></Error>`,
+			`does not use the region "us-east-1": enter the region its settings name`},
+		{`<Error><Code>AuthorizationHeaderMalformed</Code><Message>the region 'us-east-1' is wrong; expecting 'eu-central-1'</Message><Region>eu-central-1</Region></Error>`,
+			`uses the region "eu-central-1", not "us-east-1"`},
+		{`<Error><Code>AccessDenied</Code><Message>Forbidden: No such key: GK00</Message></Error>`,
+			`the access key or secret key is wrong, or the key may not use the bucket "itkj-lab" (the storage said: Forbidden: No such key: GK00)`},
+		{`<Error><Code>AccessDenied</Code><Message>Access Denied.</Message></Error>`,
+			`may not use the bucket "itkj-lab"`},
+		{`<Error><Code>AuthorizationHeaderMalformed</Code><Message>missing SignedHeaders</Message></Error>`,
+			`the storage refused the request: missing SignedHeaders (AuthorizationHeaderMalformed, HTTP 400)`},
+	}
+	for _, c := range cases {
+		if err := s.refused(400, []byte(c.body)); !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s:\n got %v\nwant %s", c.body, err, c.want)
+		}
+	}
+	if err := s.refused(403, []byte(`<Error><Code>AccessDenied</Code><Message>Access Denied.</Message></Error>`)); strings.Contains(err.Error(), "storage said") {
+		t.Errorf("a bare Access Denied is not repeated: %v", err)
+	}
+}
+
+func TestS3SaysWhichAddressItCannotReach(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	ln.Close()
+	s, err := newS3(release.Offsite{Kind: release.OffsiteS3, Endpoint: "http://" + addr, Bucket: "b", PathStyle: true}, Secret{AccessKey: "a", SecretKey: "s"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = s.List(context.Background())
+	if err == nil || !strings.HasPrefix(err.Error(), "cannot reach "+addr+": ") || strings.Contains(err.Error(), "http://") {
+		t.Errorf("unreachable: %v", err)
+	}
+}
+
 func TestTestWritesReadsAndDeletesAProbe(t *testing.T) {
 	f, srv := newFakeS3(t)
 	f.objects["servers/one/"+ArchiveName(backupA)] = []byte("an archive")

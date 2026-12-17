@@ -136,7 +136,7 @@ function offsiteView() {
   return {
     settings: offsite, label: offsiteLabel(offsite), has_secret: true, updater_has_settings: true,
     ...(offsite.kind === "s3" ? { access_key_hint: "…7QKD" } : {}),
-    ...(offsite.host_key ? { host_key_fingerprint: "SHA256:k3Vt0d6nqv1o0pDemo2mQm8bV0cY5bJm2y1JtqKk9Xw" } : {}),
+    ...(offsite.host_key ? { host_key_fingerprint: "SHA256:k3Vt0d6nqv1o0pDemo2mQm8bV0cY5bJm2y1JtqKk9Xw", host_key_type: "ED25519" } : {}),
     ...(publicKey ? { public_key: publicKey } : {}),
   };
 }
@@ -212,7 +212,7 @@ export function register() {
     const same = !!offsite && offsiteLabel(offsite) === offsiteLabel(o);
     return {
       ok: true, label: offsiteLabel(o),
-      probe: { archives: same ? offsiteStatus()!.archives.length : 0, ...(o.kind === "sftp" ? { host_key: o.host_key, fingerprint: "SHA256:k3Vt0d6nqv1o0pDemo2mQm8bV0cY5bJm2y1JtqKk9Xw" } : {}) },
+      probe: { archives: same ? offsiteStatus()!.archives.length : 0, ...(o.kind === "sftp" ? { host_key: o.host_key, fingerprint: "SHA256:k3Vt0d6nqv1o0pDemo2mQm8bV0cY5bJm2y1JtqKk9Xw", key_type: "ED25519" } : {}) },
     };
   });
   on("PUT", "/system/backups/offsite", (c) => {
