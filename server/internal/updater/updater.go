@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -49,8 +50,20 @@ type Updater struct {
 	initProblem string // why init failed (fixed for the life of the process)
 	problem     string // what stops updates right now (heartbeat); guarded by mu
 
-	mu  sync.Mutex
-	cur *release.Status // the run being worked on, saved to status.json
+	mu   sync.Mutex
+	cur  *release.Status // the run being worked on, saved to status.json
+	busy string          // the backup job running now, for the heartbeat; guarded by mu
+
+	// Backups (jobs.go). work lets one heavy job run at a time: an update's preparation or install, a backup, or a
+	// test restore. fsmu guards changes to backup folders (pin, delete, retention); bmu guards bs and waiting.
+	work              sync.Mutex
+	fsmu              sync.Mutex
+	bmu               sync.Mutex
+	bs                backupState
+	waiting           string      // why a due scheduled backup has not started
+	jobRunning        atomic.Bool // a backup or test restore job is running
+	nextScheduleCheck time.Time   // backup loop only
+	clock             func() time.Time
 
 	// Timing, shortened in tests.
 	pickupEvery   time.Duration
@@ -82,13 +95,14 @@ func Main(args []string) int {
 		started:   time.Now(),
 
 		pickupEvery: 2 * time.Second, healthTimeout: 10 * time.Minute, stableFor: 30 * time.Second, prepareWait: 15 * time.Minute,
-		httpGet: httpStatus, free: freeSpace,
+		httpGet: httpStatus, free: freeSpace, clock: time.Now,
 	}
 	slog.Info("IT-Kajigger updater starting", "version", version.Version)
 	if err := u.init(ctx); err != nil {
 		u.initProblem = err.Error()
 		slog.Error("updater cannot run updates", "problem", u.initProblem)
 	}
+	u.loadBackupState()
 	u.loop(ctx)
 	return 0
 }
@@ -189,6 +203,7 @@ func (u *Updater) loop(ctx context.Context) {
 		}
 	}()
 	u.recoverRun(ctx)
+	go u.backupLoop(ctx)
 	poll := time.NewTicker(u.pickupEvery)
 	defer poll.Stop()
 	for {
@@ -222,8 +237,16 @@ func (u *Updater) heartbeat(ctx context.Context) {
 		img, _ = readEnv(filepath.Join(u.deployDir, ".env"), imageKey)
 	}
 	now := time.Now()
+	u.mu.Lock()
+	busy := u.busy
+	u.mu.Unlock()
 	hb := release.Updater{Version: version.Version, StartedAt: u.started, UpdatedAt: now, Now: now, HostDir: u.hostDir,
-		Image: img, Problem: p, Backups: u.listBackups()}
+		Image: img, Problem: p, Backups: u.listBackups(), Busy: busy}
+	if free, err := u.free(u.backupRoot()); err == nil {
+		hb.BackupsFree = free
+	} else if free, err := u.free(u.deployDir); err == nil {
+		hb.BackupsFree = free
+	}
 	if err := release.WriteJSON(u.updateDir, release.UpdaterFile, hb, 0o644); err != nil {
 		slog.Error("write heartbeat", "err", err)
 	}
@@ -412,6 +435,11 @@ func (u *Updater) prepare(ctx context.Context, req *release.Request) {
 	u.adopt(st)
 	u.logf(st, "Update requested by %s", nonEmpty(req.RequestedBy, "an administrator"))
 	defer u.keepAlive(ctx)()
+	if u.jobRunning.Load() {
+		u.logf(st, "Waiting for the backup job that is running to finish")
+	}
+	u.work.Lock()
+	defer u.work.Unlock()
 
 	u.setState(st, release.StatePreparing)
 	u.beginStep(st, release.StepVerify)
@@ -427,7 +455,7 @@ func (u *Updater) prepare(ctx context.Context, req *release.Request) {
 	}
 
 	u.beginStep(st, release.StepSpace)
-	if err := u.checkSpace(ctx, st); err != nil {
+	if err := u.checkSpace(ctx, func(f string, a ...any) { u.logf(st, f, a...) }); err != nil {
 		u.finish(st, release.StateFailed, err.Error())
 		return
 	}
@@ -492,7 +520,7 @@ func (u *Updater) cancelRequested(runID string) bool {
 }
 
 // checkSpace makes sure the backup fits, with a gigabyte to spare.
-func (u *Updater) checkSpace(ctx context.Context, st *release.Status) error {
+func (u *Updater) checkSpace(ctx context.Context, logf logFn) error {
 	dbSize, err := u.databaseSize(ctx)
 	if err != nil {
 		return fmt.Errorf("database size: %w", err)
@@ -509,7 +537,7 @@ func (u *Updater) checkSpace(ctx context.Context, st *release.Status) error {
 		return fmt.Errorf("free space: %w", err)
 	}
 	need := dbSize + dataSize + 1<<30
-	u.logf(st, "Database %s, data folder %s; %s free where backups go, %s needed", size(dbSize), size(dataSize), size(free), size(need))
+	logf("Database %s, data folder %s; %s free where backups go, %s needed", size(dbSize), size(dataSize), size(free), size(need))
 	if free < need {
 		return fmt.Errorf("not enough free space for the backup: %s free in %s, %s needed. Free some space (old backups are in %s) and try again",
 			size(free), path.Join(u.hostDir, "backups"), size(need), path.Join(u.hostDir, "backups"))
@@ -553,6 +581,9 @@ func (u *Updater) pull(ctx context.Context, st *release.Status, req *release.Req
 // install backs up, replaces the server, and checks the new version. On failure it rolls back.
 func (u *Updater) install(ctx context.Context, req *release.Request, st *release.Status) {
 	defer u.keepAlive(ctx)()
+	u.work.Lock()
+	defer u.work.Unlock()
+	logf := func(format string, args ...any) { u.logf(st, format, args...) }
 	mf, err := release.Verify([]byte(req.Manifest), req.Signature, u.pubKey)
 	if err != nil || mf.Version != st.To {
 		u.finish(st, release.StateFailed, "The install request does not match the prepared release.")
@@ -569,7 +600,7 @@ func (u *Updater) install(ctx context.Context, req *release.Request, st *release
 
 	u.beginStep(st, release.StepBackup)
 	bctx, cancel := context.WithTimeout(ctx, backupTimeout)
-	name, total, err := u.backup(bctx, st, st.FromImage)
+	name, total, err := u.backup(bctx, logf, backupOpts{Kind: release.BackupUpdate, RunID: st.RunID, From: st.From, To: st.To, Image: st.FromImage})
 	cancel()
 	if err != nil {
 		u.finish(st, release.StateFailed, "Backup failed, so nothing was changed: "+err.Error())
@@ -603,7 +634,11 @@ func (u *Updater) install(ctx context.Context, req *release.Request, st *release
 	u.endStep(st, "done", "")
 
 	u.beginStep(st, release.StepCleanup)
-	u.prune(st, req.KeepBackups)
+	cfg := u.backupConfig()
+	if req.KeepBackups > 0 {
+		cfg.KeepUpdate = req.KeepBackups
+	}
+	u.prune(logf, cfg)
 	u.endStep(st, "done", "")
 	u.finish(st, release.StateSucceeded, "")
 	u.heartbeat(ctx)
@@ -752,6 +787,8 @@ func (u *Updater) recoverRun(ctx context.Context) {
 	if !found || st.RunID == "" || release.Terminal(st.State) {
 		return
 	}
+	u.work.Lock()
+	defer u.work.Unlock()
 	u.adopt(&st)
 	if st.State == release.StatePrepared {
 		u.logf(&st, "The updater restarted; the prepared update still waits for the server")

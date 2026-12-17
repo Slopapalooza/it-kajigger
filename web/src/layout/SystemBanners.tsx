@@ -2,13 +2,14 @@
 // administrators a new server release, a newer agent build no rollout offers yet, and a problem with the HTTPS
 // certificate.
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { CloudDownload, FlaskConical, Lock, Rocket, Wrench, X } from "lucide-react";
+import { Archive, CloudDownload, FlaskConical, Lock, Rocket, Wrench, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Link, useLocation } from "react-router";
 import { fmtDateTime, httpUrl } from "@/lib/format";
 import { useAuthStatus, useIsAdmin, useScope } from "@/lib/scope";
 import { api } from "@/lib/api";
 import { PROBLEM_KEY } from "@/pages/automation/admin/Https";
+import { BACKUP_PROBLEM_KEY, type BackupProblem } from "@/pages/automation/admin/ServerBackups";
 import { useUpdateStatus } from "@/pages/automation/admin/Updates";
 import { rolloutNeeded, useUpdatesOverview } from "@/pages/rmm/agentUpdates";
 import { plural } from "@/lib/format";
@@ -20,6 +21,7 @@ export default function SystemBanners() {
       {import.meta.env.MODE === "demo" && <DemoBanner />}
       <MaintenanceBanner />
       {isAdmin && <HttpsBanner />}
+      {isAdmin && <BackupBanner />}
       {isAdmin && <UpdateBanner />}
       {isAdmin && <RolloutBanner />}
     </>
@@ -181,6 +183,47 @@ function HttpsBanner() {
       <span className="min-w-0 flex-1"><strong className="font-semibold">HTTPS:</strong> {p.message}</span>
       <Link to={scope.to("/admin/https")} className="shrink-0 font-semibold underline-offset-2 hover:underline">Fix it</Link>
       <button type="button" onClick={hide} aria-label="Hide" title="Hide" className={`shrink-0 rounded p-1 ${error ? "text-red-700 hover:bg-red-100" : "text-amber-700 hover:bg-amber-100"}`}>
+        <X className="size-4" />
+      </button>
+    </div>
+  );
+}
+
+const BACKUP_HIDE_KEY = "kj.backup.hidden";
+
+/** A scheduled server backup that failed or did not run, or a backup that does not restore. It can be hidden for this
+ * browser session only: it comes back until a backup succeeds. */
+function BackupBanner() {
+  const { data } = useQuery({
+    queryKey: BACKUP_PROBLEM_KEY,
+    queryFn: () => api.get<{ problem: BackupProblem | null }>("/system/backups/problem"),
+    refetchInterval: 10 * 60_000,
+    staleTime: 60_000,
+    retry: false,
+  });
+  const scope = useScope();
+  const onPage = useLocation().pathname.endsWith("/admin/server-backups");
+  const [hidden, setHidden] = useState<string | null>(() => {
+    try {
+      return sessionStorage.getItem(BACKUP_HIDE_KEY);
+    } catch {
+      return null;
+    }
+  });
+  const p = data?.problem;
+  if (!p || onPage || hidden === p.message) return null;
+  const hide = () => {
+    try {
+      sessionStorage.setItem(BACKUP_HIDE_KEY, p.message);
+    } catch { /* storage unavailable */ }
+    setHidden(p.message);
+  };
+  return (
+    <div role="status" className="flex shrink-0 items-center gap-3 border-b border-red-200 bg-red-50 px-4 py-2 text-[13px] text-red-900 print:hidden">
+      <Archive className="size-4 shrink-0" />
+      <span className="min-w-0 flex-1"><strong className="font-semibold">{p.title}:</strong> {p.message}</span>
+      <Link to={scope.to("/admin/server-backups")} className="shrink-0 font-semibold underline-offset-2 hover:underline">Open Server backups</Link>
+      <button type="button" onClick={hide} aria-label="Hide" title="Hide for this session" className="shrink-0 rounded p-1 text-red-700 hover:bg-red-100">
         <X className="size-4" />
       </button>
     </div>

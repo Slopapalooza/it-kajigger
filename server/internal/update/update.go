@@ -70,13 +70,21 @@ func Mount(priv chi.Router, a *app.App) {
 	admin.Post("/system/update/runs/{id}/cancel", h(m.cancel))
 	admin.Post("/system/maintenance", h(m.startMaintenance))
 	admin.Delete("/system/maintenance", h(m.endMaintenance))
+	admin.Get("/system/backups", h(m.getBackups))
+	admin.Get("/system/backups/problem", h(m.getBackupProblem))
+	admin.Put("/system/backups/config", h(m.putBackupConfig))
+	admin.Post("/system/backups", h(m.backupNow))
+	admin.Post("/system/backups/test-restore", h(m.testRestoreBackup))
+	admin.Post("/system/backups/{name}/pin", h(m.pinBackup))
+	admin.Delete("/system/backups/{name}", h(m.deleteBackup))
 }
 
-// StartWorkers runs the daily release check and the update run watcher.
+// StartWorkers runs the daily release check, the update run watcher, and the backup watcher.
 func StartWorkers(ctx context.Context, a *app.App) {
 	m := &module{a: a}
 	go m.checkLoop(ctx)
 	go m.watchLoop(ctx)
+	go m.backupLoop(ctx)
 }
 
 func (m *module) loadConfig(ctx context.Context) (Config, error) {
@@ -182,7 +190,7 @@ func (m *module) getStatus(w http.ResponseWriter, r *http.Request) error {
 	}
 	out["run"] = run
 	out["maintenance"] = m.a.Maint.Info()
-	if reason := m.blockedReason(ctx, &st, ok, problem, run); reason != "" {
+	if reason := m.blockedReason(ctx, &st, ok, problem, run, hb); reason != "" {
 		out["blocked_reason"] = reason
 	} else {
 		out["can_update"] = out["available"]
@@ -192,7 +200,7 @@ func (m *module) getStatus(w http.ResponseWriter, r *http.Request) error {
 }
 
 // blockedReason says why "Update now" cannot run, or "".
-func (m *module) blockedReason(ctx context.Context, st *checkStatus, updaterOK bool, problem string, run map[string]any) string {
+func (m *module) blockedReason(ctx context.Context, st *checkStatus, updaterOK bool, problem string, run map[string]any, hb *release.Updater) string {
 	switch {
 	case !version.IsRelease(version.Version):
 		return "This is a development build (version " + version.Version + "), which is not updated automatically."
@@ -204,6 +212,8 @@ func (m *module) blockedReason(ctx context.Context, st *checkStatus, updaterOK b
 		return "Maintenance mode is on. End it before updating."
 	case !updaterOK:
 		return problem
+	case hb != nil && hb.Busy != "":
+		return "A server backup is running. Update when it has finished (Administration > Server backups)."
 	case st.Latest != nil && st.Latest.MinFrom != "" && version.Compare(version.Version, st.Latest.MinFrom) < 0:
 		return "Version " + st.Latest.Version + " cannot be installed straight from " + version.Version + ": update to " + st.Latest.MinFrom + " or later first (see the release notes)."
 	}

@@ -19,6 +19,7 @@ import SLAs from "./admin/SLAs";
 import ClientPortal from "./admin/ClientPortal";
 import Accounting from "./admin/Accounting";
 import Updates from "./admin/Updates";
+import ServerBackups from "./admin/ServerBackups";
 import Https from "./admin/Https";
 import ServerHealth from "./admin/ServerHealth";
 import ClientSettings from "./ClientSettings";
@@ -66,6 +67,7 @@ export function automationRoutes() {
       <Route path="admin/server-health" element={<ServerHealth />} />
       <Route path="admin/https" element={<Https />} />
       <Route path="admin/updates" element={<Updates />} />
+      <Route path="admin/server-backups" element={<ServerBackups />} />
       <Route path="admin/audit" element={<Audit />} />
       <Route path="account" element={<Account />} />
       <Route path="settings" element={<ClientSettings />} />

@@ -261,6 +261,8 @@ NetBox (as devices or virtual machines) and kept up to date. NetBox is never mod
 - Your logo and company details on invoices, quotes, emails, and the portal, with editable email templates.
 - Data retention settings, and one-click server updates with maintenance mode, a database backup, health checks,
   and automatic rollback ([docs/self-update.md](docs/self-update.md)).
+- Nightly server backups of the database and files, kept by days, weeks, and months, checked when taken and test
+  restored every week, with an alert when one fails or does not run.
 
 ## Architecture
 
@@ -352,14 +354,14 @@ software, or power state; use it on a machine you care about. More in [agent/REA
 | Document | What it covers |
 |---|---|
 | [docs/agent-protocol.md](docs/agent-protocol.md) | Enrollment, the WebSocket protocol, job kinds, policy format, self-update, signing, Ghost Shell, SNMP relay |
-| [docs/api](docs/api) | REST API reference for PSA, billing, RMM, NetBox, and reports |
+| [docs/api](docs/api) | REST API reference for PSA, billing, RMM, NetBox, reports, and server backups |
 | [docs/remote-access.md](docs/remote-access.md) | ITKJ Remote design, setup, code signing, and test results |
 | [docs/jit-admin.md](docs/jit-admin.md) | Just-in-time admin access: design, agent and server contract, and limits |
 | [docs/jit-capability-matrix.md](docs/jit-capability-matrix.md) | Which Windows configurations support which admin access route |
 | [docs/https.md](docs/https.md) | HTTPS handled by the server itself, with Let's Encrypt |
 | [docs/ghost-shell.md](docs/ghost-shell.md) | Ghost Shell design and safety rules |
 | [docs/single-company-mode.md](docs/single-company-mode.md) | What single company mode hides and keeps, and switching between modes |
-| [docs/self-update.md](docs/self-update.md) | Releases, one-click server updates, and updating by hand |
+| [docs/self-update.md](docs/self-update.md) | Releases, one-click server updates, server backups, and updating by hand |
 | [docs/accounting-setup.md](docs/accounting-setup.md) | Connecting QuickBooks Online, Xero, or QuickBooks Desktop |
 | [docs/demo.md](docs/demo.md) | The browser-only demo: how it is built and how to update its data |
 | [agent/README.md](agent/README.md) | Building, installing, and how the agent is put together |

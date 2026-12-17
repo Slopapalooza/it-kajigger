@@ -28,6 +28,13 @@ export const WHATS_NEW: WhatsNewRelease[] = [
         admin: true,
       },
       {
+        title: "Server backups every night",
+        body: "IT-Kajigger now backs up its own database and files every night at 02:00 server time, keeps 7 daily, 4 weekly, and 3 monthly backups, and test restores the newest one each week. A failed or missed backup alerts you. Back up by hand with a note, pin the backups to keep, and keep the master key somewhere other than the server.",
+        to: "/admin/server-backups",
+        link: "Open Server backups",
+        admin: true,
+      },
+      {
         title: "One stuck Chocolatey package no longer blocks the rest",
         body: "When two of a device's Chocolatey packages are out of step, Chocolatey refuses every other install and update there. From agent 0.1.39 the agent updates that pair itself and then installs the rest. When it can't, the failure names the pair to fix or uninstall.",
         to: "/patching",

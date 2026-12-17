@@ -9,7 +9,8 @@ import { Pager } from "@/components/table";
 import { Badge, Button, Card, cx, DL, Drawer, EmptyState, ErrorNote, Field, Input, Loading, PageHeader, Select, Switch, useFeedback, type Tone } from "@/components/ui";
 import { api, errorMessage, type List } from "@/lib/api";
 import { fmtBytes, fmtDateTime, httpUrl, timeAgo } from "@/lib/format";
-import { useInvalidate } from "@/lib/scope";
+import { useInvalidate, useScope } from "@/lib/scope";
+import { Link } from "react-router";
 import { AdminOnly } from "../shared";
 
 type Step = { step: string; state: "running" | "done" | "failed" | "skipped"; started_at: string; finished_at?: string; message?: string };
@@ -19,7 +20,7 @@ export type UpdateRun = {
   started_at: string; install_at: string | null; finished_at: string | null; error: string; backup_dir: string;
   status?: RunStatus | null; agent_import?: { component: string; version: string; error?: string; skipped?: string; release_id?: number }[] | null;
 };
-type Backup = { name: string; path: string; created_at: string; from: string; to: string; size: number };
+type Backup = { name: string; path: string; created_at: string; from: string; to: string; size: number; kind?: string };
 export type Maintenance = { reason: string; started_at: string; started_by: string; ends_at: string; run_id?: string };
 export type UpdateStatus = {
   version: string; commit: string; release_build: boolean; key_configured: boolean;
@@ -403,22 +404,25 @@ function UpdaterCard({ data }: { data: UpdateStatus }) {
             ["Server image", <code key="i" className="text-[12px] break-all">{u.image || "not set"}</code>],
           ]} />
         )}
-        <div>
-          <p className="mb-1.5 text-[13px] font-medium text-ink-800">Update backups</p>
-          {(u.backups ?? []).length === 0 ? <p className="text-[13px] text-ink-500">None yet. A backup is taken before every update.</p> : (
-            <ul className="space-y-1.5">
-              {u.backups!.map((b) => (
-                <li key={b.name} className="rounded-md bg-ink-50 px-2.5 py-1.5 text-[12.5px]">
-                  <span className="font-medium text-ink-800">{fmtDateTime(b.created_at)}</span> · {b.from} → {b.to} · {fmtBytes(b.size)}
-                  <code className="mt-0.5 block text-[11.5px] break-all text-ink-500">{b.path}</code>
-                </li>
-              ))}
-            </ul>
-          )}
-          <p className="mt-2 text-[12px] text-ink-500">To restore one by hand, see “Restore by hand” in docs/self-update.md.</p>
-        </div>
+        <BackupsSummary backups={u.backups ?? []} />
       </div>
     </Card>
+  );
+}
+
+/** The update backups, in short: every backup is listed and managed on the Server backups page. */
+function BackupsSummary({ backups }: { backups: Backup[] }) {
+  const scope = useScope();
+  const updates = backups.filter((b) => (b.kind ?? "update") === "update");
+  const last = updates[0];
+  return (
+    <div>
+      <p className="mb-1 text-[13px] font-medium text-ink-800">Backups</p>
+      <p className="text-[13px] text-ink-600">
+        {last ? <>The last update backup is from {fmtDateTime(last.created_at)} ({last.from} → {last.to}, {fmtBytes(last.size)}). </> : <>A backup is taken before every update. </>}
+        Every backup is on the <Link to={scope.to("/admin/server-backups")} className="font-medium text-brand-700 hover:underline">Server backups</Link> page.
+      </p>
+    </div>
   );
 }
 

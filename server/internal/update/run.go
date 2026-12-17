@@ -139,12 +139,12 @@ func (m *module) start(w http.ResponseWriter, r *http.Request) error {
 	if version.Compare(st.Latest.Version, version.Version) <= 0 {
 		return httpx.Conflict("This server already runs " + version.Version + ".")
 	}
-	_, updaterOK, problem := m.updaterState()
+	hb, updaterOK, problem := m.updaterState()
 	active, err := m.latestRun(ctx)
 	if err != nil {
 		return err
 	}
-	if reason := m.blockedReason(ctx, &st, updaterOK, problem, active); reason != "" {
+	if reason := m.blockedReason(ctx, &st, updaterOK, problem, active, hb); reason != "" {
 		return httpx.Conflict(reason)
 	}
 	// Verify again: the stored copy came from the database, which is not where trust comes from.

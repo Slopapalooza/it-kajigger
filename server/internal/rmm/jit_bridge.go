@@ -2,6 +2,7 @@ package rmm
 
 import (
 	"context"
+	"sync/atomic"
 
 	"kajigger/internal/jit"
 	"kajigger/internal/tlscert"
@@ -43,4 +44,16 @@ func (m *module) installHTTPSHooks() {
 		},
 		AddressChanged: m.offerAddressToAll,
 	})
+	systemNotify.Store(m)
+}
+
+// systemNotify is the module whose alert channels NotifySystem uses (set when the agent API is mounted).
+var systemNotify atomic.Pointer[module]
+
+// NotifySystem sends a notification about the server itself (not a device or client) through the alert channels,
+// such as a failed server backup. link is the page to open. It returns at once; delivery runs in the background.
+func NotifySystem(severity, title, message, link string) {
+	if m := systemNotify.Load(); m != nil {
+		go m.notify(notification{Severity: severity, Title: title, Message: message, Link: link})
+	}
 }

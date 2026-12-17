@@ -2,13 +2,16 @@
 
 How the IT-Kajigger server (the Docker Compose deployment in `deploy/`) finds new releases, tells administrators,
 and updates itself with one click: maintenance mode, backup, new version, database migrations, health check, and
-automatic rollback. Each server release carries the Windows builds made for it (section 8).
+automatic rollback. The same updater backs the server up every night (section 6). Each server release carries the
+Windows builds made for it (section 8).
 
 Decisions (maintainer, 2026-12-01): releases are GitHub Releases with prebuilt images on GitHub Container Registry and
 a signed `release.json`; the container is replaced by an updater sidecar in the same Compose project; a server
 release may carry agent builds, which are imported after a successful update but never rolled out by it. From 0.1.1
 (maintainer, 2026-12-10) the server image carries every Windows build instead, published when the server starts, and
-uploads are off by default.
+uploads are off by default. Scheduled backups (maintainer, 2026-12-17): on by default, daily at 02:00 in the server's
+time zone, keeping 7 daily, 4 weekly, and 3 monthly backups; restore from the interface and off-host copies follow
+(`docs/plans/server-backups.md`).
 
 ## 1. Pieces
 
@@ -17,9 +20,9 @@ uploads are off by default.
 | Release pipeline | `.github/workflows/release.yml` | On tag `vX.Y.Z`: builds the agent, tray, and admin access module, and ITKJ Remote (`remote.yml`), puts them in the server image, builds the server and updater images, pushes them to ghcr.io, writes and signs `release.json`, creates the GitHub Release with the Windows builds attached. |
 | Server | `server/internal/update` | Daily release check and "Check now", the Updates page API, maintenance mode endpoints, the run watcher, the agent build import. |
 | Maintenance mode | `server/internal/app/maintenance.go`, `update/guard.go` | Refuses changes, pauses background work, holds agents off. |
-| Updater | `server/internal/updater` (`kajigger updater`) | The only part with Docker access. Verifies, downloads, backs up, replaces the server, checks it, rolls back. |
+| Updater | `server/internal/updater` (`kajigger updater`) | The only part with Docker access. Verifies, downloads, backs up, replaces the server, checks it, rolls back. Takes the scheduled and requested backups (`jobs.go`). |
 | Shared format | `server/internal/release` | The manifest, its signature check, and the files server and updater exchange. |
-| UI | Administration > Server updates; banners in `web/src/layout/SystemBanners.tsx` | Status, release notes, Update now with live progress (shown while an update runs), maintenance mode, backups, settings, and the history, where each update opens with its steps and log. |
+| UI | Administration > Server updates and Server backups; banners in `web/src/layout/SystemBanners.tsx` | Status, release notes, Update now with live progress (shown while an update runs), maintenance mode, settings, and the history, where each update opens with its steps and log. Server backups lists every backup and runs Back up now, pin, delete, and test restores. |
 
 Nothing downloaded is trusted without the signature: the server only reads release metadata and the agent builds
 the signed manifest lists by hash, and the updater only runs images the signed manifest pins by digest.
@@ -66,8 +69,8 @@ Release 0.1.0 also lists its agent and tray builds under `agent_builds` (section
   `release.json.sig`, and verifies them. Only that metadata is fetched; the result is stored in settings
   (`update.status`).
 - Settings (`update.config`, administrators only): daily check on or off (default on; off means no outbound calls
-  at all except "Check now"), channel (stable or beta), repository, backups to keep (default 5), and the token
-  (`update.token`, sealed).
+  at all except "Check now"), channel (stable or beta), repository, update backups to keep (default 5, also set on
+  Server backups), and the token (`update.token`, sealed).
 - `KAJIGGER_UPDATE_API` points the check at a test feed instead of `https://api.github.com`.
 - Banner for administrators on every page: "IT-Kajigger 1.4.0 is available (this server runs 1.3.2). Release
   notes · Update now", hidden per browser until the next release.
@@ -94,8 +97,11 @@ Files in the update volume:
 |---|---|---|
 | `request.json` | server | run id, phase (`prepare`, `install`, `cancel`), signed manifest and signature, who asked |
 | `status.json` | updater | state, steps with times, log, backup path, error; refreshed at least every 20 s while working |
-| `updater.json` | updater | heartbeat every 30 s: version, host folder, running image, backups, what blocks updates |
+| `updater.json` | updater | heartbeat every 30 s: version, host folder, running image, backups, what blocks updates, the backup job running, free space where backups go |
 | `server.json` | server | written at startup: version, migrations `ok` or `failed` with the error |
+| `backup-config.json` | server | the backup schedule and retention (section 6) |
+| `backup-request.json` | server | one backup job: back up, pin, unpin, delete, test restore; taken and removed by the updater |
+| `backup-status.json` | updater | backup jobs with their logs (the last 10), the last scheduled backup, the last test restore, the next time |
 
 The server can write anything in the update volume, so the updater never takes decisions from what it reads back
 there: it keeps its own record of the current run in `deploy/.updater-run.json` (mode 0600, outside the server's
@@ -126,18 +132,66 @@ Update button; update by hand (section 9).
   fails before changing anything, or is rolled back; or when the updater goes quiet for 10 minutes before it
   touched the server. Only a failed rollback keeps it on (until its end time) so an administrator looks first.
 
-## 6. Backup
+## 6. Backups
 
-Taken by the updater after maintenance mode starts and before anything changes:
+The updater backs up the server's database and data folder on the Docker host: every night on a schedule, by hand
+(Administration > Server backups, Back up now), and before every update.
 
-- `pg_dump -Fc` run inside the Postgres container (same major version as the server's database), checked by
-  reading it back with `pg_restore -l`; a gzipped tar of the server's data volume; `backup.json` with versions,
-  the image that was running, and the size and SHA-256 of each file.
-- On the Docker host in `deploy/backups/<UTC time>-<from>-to-<to>/`, mode 0700, owned like the deployment folder.
-  The Updates page lists them with their host paths.
-- Free space is checked before maintenance mode starts: database size plus data volume plus 1 GiB.
-- The master key is not in the backup (it stays in `.env`); keep it safe separately, as `.env.example` says.
-- Retention: the newest N update backups (setting, default 5); older ones are deleted after a successful update.
+**A backup** is a folder `deploy/backups/<UTC time>-<version>-<kind>/` (update backups: `-<from>-to-<to>`), mode 0700
+and owned like the deployment folder, with:
+
+- `db.dump`: `pg_dump -Fc` run inside the Postgres container (same major version as the server's database).
+- `data.tar.gz`: the server's data volume (uploads, agent builds, the file library).
+- `backup.json`: the kind, the version that ran and the image it ran as, the newest migration, each file's size and
+  SHA-256, when it was checked, the note, whether it is pinned, and the last test restore.
+
+The master key is never in a backup; it stays in `.env`. Without it a restored server cannot read stored credentials,
+two-factor seeds, or integration tokens, so keep a copy away from the host, as `.env.example` says. Backups on the
+host do not survive losing the host: copy the `backups` folder to other storage too, as carefully as the server itself
+(a backup holds every client's tickets and documents).
+
+| Kind | Taken | Kept |
+|---|---|---|
+| `scheduled` | every day at the set time (default 02:00 in the server's time zone, Administration > Settings) | the newest of each of the last 7 days, 4 weeks, and 3 months (Server backups settings) |
+| `manual` | Back up now, with an optional note | until it is deleted |
+| `update` | by an update, in maintenance mode, before anything changes (section 7) | the newest 5 (setting) |
+
+A pinned backup is never deleted by retention, and neither is the newest backup. A folder without `backup.json` (a
+backup that never finished) is removed after a day. Backups made by updaters before scheduled backups existed (format
+`it-kajigger-update-backup/1`) are listed as update backups; new ones are `it-kajigger-backup/2`, which older updaters
+do not list, so a downgraded updater never prunes them.
+
+**Without maintenance mode.** Scheduled and manual backups run while everyone keeps working. `pg_dump` reads the
+database in one snapshot, so the dump is consistent. The data folder is archived after the dump, so it can hold files
+newer than the dump; a file removed while it is archived is left out, and one changed while it is copied is noted.
+The backup's warnings and its job log name them. Update backups run in maintenance mode and fail on any change instead.
+
+**Checks.** Before a backup, the space where backups go must hold the database plus the data folder plus 1 GiB,
+counted after expired backups are deleted. After it, the dump is read back with `pg_restore -l`, the archive is read
+to the end, and both files' SHA-256 are recorded (`verified_at`). Every week, after the first scheduled backup, the
+updater restores the newest backup into a scratch database (`<database>_restore_test`, in the same Postgres container,
+after checking that its volume has room), checks its tables and that its newest migration matches `backup.json`, and
+drops it. Test restore on the page does the same on request.
+
+**Schedule.** The server hands the settings to the updater in `backup-config.json`. The updater keeps its own copy in
+`deploy/.updater-backups.json` and runs the schedule from it, also while the server is down. A due backup waits while
+an update is in progress, while maintenance mode is on, and while the server container is stopped (someone may be
+restoring by hand), and starts as soon as that is over. A scheduled time missed while the updater was not running is
+made up for once when it starts; times before the schedule was turned on are not. A failed scheduled backup is tried
+again an hour later, three times in all. Update now waits while a backup runs, and a scheduled backup never starts
+between an update's preparation and its install.
+
+**Alerts.** The server checks every 30 seconds. A failed scheduled backup, a missed one (none succeeded within 3 hours
+of its time, which includes an updater that is not running), and a failed test restore each go out once through the
+alert channels (Administration > Alert notifications, severity major) and show administrators a banner until a
+scheduled backup succeeds or the next test restore passes. A server without an updater takes no backups, and the page
+says so instead.
+
+**Requests.** The server writes one job at a time to `backup-request.json`: back up (with a note), pin, unpin, delete,
+or test restore. The updater checks every name against its own backup folders. It refuses to delete a pinned backup,
+the newest one, or the one an unfinished update needs, and keeps at least one backup of each kind whatever the
+settings say, so a compromised server cannot leave the site without a backup. The server audits each request when it
+hands it over; the outcome and log show on the page. API: [docs/api/system.md](api/system.md).
 
 ### Restore by hand
 
@@ -154,9 +208,11 @@ grep from_image $B/backup.json                          # put this value in KAJI
 docker compose up -d kajigger
 ```
 
-The backup was taken during maintenance mode, so the restored server starts in it. If the restored database still
-shows that update in progress, the server reads the updater's last status, records the outcome (noting that it now
-runs the older version), and ends maintenance mode by itself; otherwise end it on the Updates page.
+An update backup was taken during maintenance mode, so the restored server starts in it. If the restored database
+still shows that update in progress, the server reads the updater's last status, records the outcome (noting that it
+now runs the older version), and ends maintenance mode by itself; otherwise end it on the Updates page. A scheduled or
+manual backup starts normally. Scheduled backups wait while the server is stopped, so none runs halfway through these
+commands.
 
 ## 7. An update run
 
@@ -168,7 +224,7 @@ runs the older version), and ends maintenance mode by itself; otherwise end it o
 | 4. Backup (section 6). A failed backup ends the run with nothing changed. | updater | read-only |
 | 5. `KAJIGGER_IMAGE` in `.env` set to the new image, `docker compose up -d --no-deps kajigger`. The new server starts in maintenance mode, runs its migrations, writes `server.json`. | updater | restarting |
 | 6. Health: `server.json` shows the new version with migrations done, `/healthz` answers, and the container stays up for 30 s without restarting. Timeout 10 min. | updater | read-only |
-| 7a. Success: old backups pruned, run `succeeded`. The new server ends maintenance mode, audits it, and imports the agent builds its manifest lists, if any (section 8). The updater hands over to the new updater image (a one-off helper container recreates it). | both | up |
+| 7a. Success: backups retention no longer keeps are deleted, run `succeeded`. The new server ends maintenance mode, audits it, and imports the agent builds its manifest lists, if any (section 8). The updater hands over to the new updater image (a one-off helper container recreates it). | both | up |
 | 7b. Failure in 5 or 6: stop the new server, drop and restore the database, restore the data volume, set `KAJIGGER_IMAGE` back, start the previous image (still on disk), check its health. Run `rolled_back` with the reason; the old server ends maintenance mode and audits it. | both | restarting, then up |
 | 7c. The rollback fails too: run `rollback_failed`; maintenance mode stays on; restore by hand. | updater | down or read-only |
 
@@ -224,8 +280,12 @@ Without the updater, or for a source build:
 ## 10. Testing
 
 Unit tests: manifest signing and validation (`internal/release`), version order (`internal/version`), maintenance
-state and the write guard, and the updater's state machine against a fake Docker CLI (prepare, install, failed
-migration with rollback, refused downgrade and foreign signature, cancel, recovery after a restart).
+state and the write guard, the backup alerts (`internal/update`), and the updater's state machine against a fake
+Docker CLI: updates (prepare, install, failed migration with rollback, refused downgrade and foreign signature, cancel,
+recovery after a restart) and backups (a scheduled backup once when due and its weekly test restore; waiting for
+maintenance mode, a stopped server, and an update; a failure tried again hourly; no catch-up for times before the
+schedule began; Back up now with a note, pin, unpin, and refused deletes of a pinned backup, the newest one, and a
+path; retention by days, weeks, and months; old-format backups; a damaged archive).
 
 End to end (2026-12-01, dev VM, separate Compose project `kj-selfupdate` on port 8097 with its own Postgres, a local
 registry on 127.0.0.1:5097, a release feed standing in for GitHub, releases signed with a throwaway key, and three

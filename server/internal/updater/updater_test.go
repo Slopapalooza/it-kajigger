@@ -28,6 +28,10 @@ type fakeDocker struct {
 	bad       map[string]bool
 	mu        sync.Mutex
 	log       []string
+	// maint is what the maintenance query answers ("0" off, "1" on); failDump makes pg_dump fail.
+	maint    string
+	failDump bool
+	server   string // the server container's state ("running" unless set)
 }
 
 func (f *fakeDocker) record(s string) {
@@ -62,10 +66,34 @@ func (f *fakeDocker) Run(_ context.Context, _ []string, stdin io.Reader, stdout 
 		switch {
 		case rest[0] == "exec":
 			script := rest[len(rest)-1]
+			f.mu.Lock()
+			maint, failDump := f.maint, f.failDump
+			f.mu.Unlock()
 			switch {
+			case strings.Contains(script, testDBSuffix):
+				switch {
+				case strings.Contains(script, "pg_restore"):
+					f.record("test restore")
+				case strings.Contains(script, "select"):
+					fmt.Fprintln(stdout, "250|0190_file_library.sql")
+				case strings.Contains(script, "create database"):
+					f.record("scratch created")
+				case strings.Contains(script, "drop database"):
+					f.record("scratch dropped")
+				}
+			case strings.Contains(script, "key = 'maintenance'"):
+				fmt.Fprintln(stdout, nonEmpty(maint, "0"))
+			case strings.Contains(script, "df -Pk"):
+				fmt.Fprintln(stdout, "104857600")
+			case strings.Contains(script, "schema_migrations"):
+				fmt.Fprintln(stdout, "123456|0190_file_library.sql")
 			case strings.Contains(script, "pg_database_size"):
 				fmt.Fprintln(stdout, "123456")
 			case strings.Contains(script, "pg_dump"):
+				if failDump {
+					return errors.New("pg_dump: connection refused")
+				}
+				f.record("dump")
 				fmt.Fprint(stdout, "PGDMP-fake-dump")
 			case strings.Contains(script, "pg_restore -l"):
 			case strings.Contains(script, "drop database"):
@@ -97,7 +125,10 @@ func (f *fakeDocker) Run(_ context.Context, _ []string, stdin io.Reader, stdout 
 	}
 	switch args[0] {
 	case "inspect":
-		fmt.Fprintln(stdout, "running 0")
+		f.mu.Lock()
+		state := nonEmpty(f.server, "running")
+		f.mu.Unlock()
+		fmt.Fprintln(stdout, state+" 0")
 	case "pull":
 		f.record("pull " + args[len(args)-1])
 	case "version":
@@ -138,8 +169,9 @@ func setup(t *testing.T) (*Updater, *fakeDocker, string) {
 	u := &Updater{run: f, updateDir: dirs["update"], deployDir: dirs["deploy"], dataDir: dirs["data"], hostDir: "/srv/it-kajigger/deploy",
 		pubKey: pub, started: time.Now(), pickupEvery: 5 * time.Millisecond, healthTimeout: 5 * time.Second, stableFor: 5 * time.Millisecond,
 		prepareWait: time.Minute, httpGet: func(context.Context, string) (int, error) { return 200, nil },
-		free: func(string) (int64, error) { return 100 << 30, nil }}
+		free: func(string) (int64, error) { return 100 << 30, nil }, clock: time.Now}
 	u.d = &docker{run: f, project: "it-kajigger", deployDir: dirs["deploy"], hostDir: u.hostDir}
+	u.loadBackupState()
 	return u, f, seed
 }
 
@@ -207,7 +239,7 @@ func TestUpdateSucceeds(t *testing.T) {
 		t.Errorf("backup dir %q is not a host path", st.BackupDir)
 	}
 	backups := u.listBackups()
-	if len(backups) != 1 || backups[0].From != "1.3.0" || backups[0].To != "1.4.0" {
+	if len(backups) != 1 || backups[0].From != "1.3.0" || backups[0].To != "1.4.0" || backups[0].Kind != release.BackupUpdate || backups[0].VerifiedAt == nil {
 		t.Fatalf("backups = %+v", backups)
 	}
 	for _, n := range []string{dumpFile, dataFile, backupMeta} {
@@ -351,7 +383,9 @@ func TestTarRoundTripAndEscapes(t *testing.T) {
 	must(t, os.MkdirAll(filepath.Join(src, "sub"), 0o750))
 	must(t, os.WriteFile(filepath.Join(src, "sub", "ok.txt"), []byte("ok"), 0o600))
 	arch := filepath.Join(t.TempDir(), "a.tar.gz")
-	must(t, tarDir(src, arch))
+	if _, err := tarDir(src, arch, false); err != nil {
+		t.Fatal(err)
+	}
 	dst := t.TempDir()
 	must(t, untar(arch, dst))
 	if b, _ := os.ReadFile(filepath.Join(dst, "sub", "ok.txt")); string(b) != "ok" {

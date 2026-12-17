@@ -7,7 +7,7 @@ import {
 } from "lucide-react";
 import { FileSignature, FileText, FolderKanban, Gauge, Ghost, KeySquare, Mail, Mails, PackageCheck, ScreenShare, Signature } from "lucide-react";
 import { BarChart3, BookOpenCheck, CircleFadingArrowUp, CloudDownload, DatabaseBackup, History, MessageSquareText } from "lucide-react";
-import { Ban, Hourglass, ShieldUser } from "lucide-react";
+import { Archive, Ban, Hourglass, ShieldUser } from "lucide-react";
 import { FileStack, Folder, FolderLock } from "lucide-react";
 
 export type Counts = Record<string, number>;
@@ -326,6 +326,8 @@ export const NAV: NavSection[] = [
       { label: "HTTPS", path: "/admin/https", icon: Lock, admin: true,
         keywords: "https ssl tls certificate lets encrypt acme cloudflare dns domain host name server address hsts secure padlock" },
       { label: "Server updates", path: "/admin/updates", icon: CloudDownload, admin: true, keywords: "upgrade version release maintenance mode backup github channel beta" },
+      { label: "Server backups", path: "/admin/server-backups", icon: Archive, admin: true,
+        keywords: "backup back up now database pg_dump schedule daily weekly monthly retention pin test restore master key disaster recovery" },
       { label: "Audit log", path: "/admin/audit", icon: ScrollText },
     ],
   },

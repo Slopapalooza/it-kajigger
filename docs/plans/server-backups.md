@@ -1,7 +1,8 @@
 # Server backups: scheduled, managed, and restored from the interface
 
-Date: 2026-12-17. Status: **draft, waiting for the maintainer's answers to section 2.** Written against `main` at
-40af041 (server 0.1.18, agent 0.1.38) on branch `claude/server-backups`.
+Date: 2026-12-17. Status: **approved by the maintainer on 2026-12-17 with the recommended answers to section 2**
+(both off-host targets in stage 3; daily at 02:00, keep 7 daily, 4 weekly, 3 monthly, on by default; stage 1 ships on
+its own). Written against `main` at 40af041 (server 0.1.18, agent 0.1.38) on branch `claude/server-backups`.
 
 ## 1. What exists
 
@@ -163,6 +164,8 @@ checked in the demo preview, `docs/self-update.md`, `docs/api`, demo fixtures an
 
 1. **Scheduled backups and the Server backups page:** sections 3.1 to 3.4. The updater's backup jobs, schedule,
    retention, test restore; the server API, alerts, and banner; the page; the Server updates page links to it.
+   Built 2026-12-17. The server also audits each finished backup and test restore from the updater's report (the
+   schedule's as System), so every backup is in the audit log, not only the requested ones.
 2. **Restore, roll back, and agents after a restore:** sections 3.5 and 3.6, with `docs/agent-protocol.md` and the
    agent change. Needs the dev VM restore test.
 3. **Off-host copies and download:** section 3.7.
