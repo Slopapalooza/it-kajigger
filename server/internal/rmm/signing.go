@@ -57,6 +57,7 @@ var signingModes = map[string]bool{"self_signed": true, "uploaded": true, "presi
 // signingDescriptions is the program name put into each component's signature (Windows shows it in the
 // elevation prompt).
 var signingDescriptions = map[string]string{"agent": "ITKJ Endpoint Agent", "tray": "ITKJ Tray Helper", "remote": "ITKJ Remote", "viewer": "ITKJ Remote Viewer",
+	"support": "ITKJ Remote Support",
 	"jit_broker": "ITKJ JIT Broker", "jit_ui": "ITKJ Admin Access", "jit_credprov": "ITKJ Temporary Technician Access",
 	"jit_elevprov": "ITKJ Admin Access Request"}
 
@@ -639,11 +640,21 @@ func (m *module) signBuild(r *http.Request, src, dst, component string, replace 
 	// ITKJ Remote's setup files carry the program folder as a payload (client patch 0024): the programs
 	// in it are signed first, so what ends up installed is signed too, and then the setup file itself.
 	var programs *signing.PayloadResult
-	if component == "remote" || component == "viewer" {
+	// ITKJ Remote Support also gets this server's support address sealed into its payload (remote_support_seal.go).
+	var sealed map[string][]byte
+	var sealedURL string
+	if component == "support" {
+		if sealed, sealedURL, err = m.supportSeal(ctx); err != nil {
+			return nil, "", err
+		}
+	}
+	if component == "remote" || component == "viewer" || component == "support" {
 		inner := dst + ".programs"
 		defer os.Remove(inner)
-		programs, err = signing.SignAppended(ctx, src, inner, signer, opts, resign)
+		programs, err = signing.SignAppendedSealed(ctx, src, inner, signer, opts, resign, sealed)
 		switch {
+		case errors.Is(err, signing.ErrNoPayload) && component == "support":
+			return nil, "", httpx.BadRequest("This file is not an ITKJ Remote Support setup file: it carries no program folder for the server to write its address into.")
 		case errors.Is(err, signing.ErrNoPayload):
 			programs = nil // a build without the patch: only the setup file is signed
 		case err != nil:
@@ -692,6 +703,9 @@ func (m *module) signBuild(r *http.Request, src, dst, component string, replace 
 		// ones that arrived signed by their own publisher.
 		sig["programs"] = nonNil(programs.Signed)
 		sig["programs_kept"] = nonNil(programs.Kept)
+	}
+	if sealedURL != "" {
+		sig["sealed"] = map[string]any{"support_url": sealedURL}
 	}
 	return sig, strings.Join(notes, " "), nil
 }
@@ -828,6 +842,9 @@ func (m *module) signRelease(w http.ResponseWriter, r *http.Request) error {
 	m.pruneSigningCertificates(ctx)
 	if component == "remote" || component == "viewer" {
 		m.remoteSettingsChanged() // the package's checksum is part of the policy agents are sent
+	}
+	if component == "support" {
+		m.invalidateRemote() // the support page offers the newly sealed file
 	}
 	if isJitComponent(component) {
 		m.jitBuildsChanged() // so are the JIT module's checksums

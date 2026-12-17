@@ -88,6 +88,8 @@ type remotePackage struct {
 	OS        string    `json:"os"`
 	Arch      string    `json:"arch"`
 	Signed    bool      `json:"signed"` // the file carries an Authenticode signature
+	// SealedURL is the support address sealed into an ITKJ Remote Support build (remote_support_seal.go).
+	SealedURL string `json:"-"`
 	// Withdrawn is true when another build of the same component and platform has a newer version: a newer build
 	// was withdrawn (deleted while this one remained, so it is kept inactive), or this older one was uploaded after it.
 	// Either way the published build is a deliberate step back, and agents are told they may downgrade to it.
@@ -270,6 +272,7 @@ func (m *module) readRemoteInstance(ctx context.Context) (*remoteInstance, error
 		}
 	}
 	rows, err := m.a.DB.Query(ctx, `select component, os, arch, version, sha256, size, created_at, coalesce(signature->>'signed' = 'true', false),
+			coalesce(signature->'sealed'->>'support_url', ''),
 			coalesce((select array_agg(o.version) from agent_releases o where o.component = r.component and o.os = r.os and o.arch = r.arch
 				and o.id <> r.id), '{}')
 		from agent_releases r where component in ('remote', 'viewer', 'support') and active order by created_at desc`)
@@ -281,7 +284,7 @@ func (m *module) readRemoteInstance(ctx context.Context) (*remoteInstance, error
 		var component string
 		var p remotePackage
 		var inactive []string
-		if err := rows.Scan(&component, &p.OS, &p.Arch, &p.Version, &p.SHA256, &p.Size, &p.CreatedAt, &p.Signed, &inactive); err != nil {
+		if err := rows.Scan(&component, &p.OS, &p.Arch, &p.Version, &p.SHA256, &p.Size, &p.CreatedAt, &p.Signed, &p.SealedURL, &inactive); err != nil {
 			return nil, err
 		}
 		for _, v := range inactive {
@@ -593,6 +596,8 @@ func (m *module) putRemoteSettings(w http.ResponseWriter, r *http.Request) error
 			// Codes stop working at once, and every request ends.
 			m.endAllSupport(context.WithoutCancel(ctx), "Remote support was turned off for this server.")
 		}
+		// A new support (or guest page) address is sealed into ITKJ Remote Support: its builds are signed again.
+		m.resealSupport()
 	} else {
 		m.invalidateRemote()
 	}

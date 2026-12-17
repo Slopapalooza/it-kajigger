@@ -230,8 +230,13 @@ func (m *module) supportSettingsView(ctx context.Context, ri *remoteInstance) ma
 	if sig, err := m.loadSigningSettings(ctx); err == nil && sig.Mode != "azure" && sig.Mode != "presigned" {
 		warnings = append(warnings, "ITKJ Remote Support is signed with this server's own certificate, so Windows tells people the publisher is unknown, and some computers refuse it. A publicly trusted signature (Code signing) avoids that.")
 	}
-	if _, ok := ri.packageFor("support", "windows", "x86_64"); !ok {
+	if sig, err := m.loadSigningSettings(ctx); err == nil && sig.Mode == "presigned" {
+		warnings = append(warnings, supportSignedHereText)
+	}
+	if p, ok := ri.packageFor("support", "windows", "x86_64"); !ok {
 		warnings = append(warnings, "No ITKJ Remote Support build is published on this server yet, so the support page has nothing to download.")
+	} else if !m.supportPackageCurrent(ri, p) {
+		warnings = append(warnings, "ITKJ Remote Support is being signed again with the support address "+base+". The support page offers it when that is done; the activity feed says if it fails.")
 	}
 	var reason any
 	if r := m.supportNotReady(ri); r != "" {

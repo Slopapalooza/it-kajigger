@@ -45,7 +45,8 @@ func (b bundleBuild) key() string { return b.Component + "/" + b.Version + "/" +
 
 // bundleOrder: the tray before the agent, so agents that update take both together (as an import always did); the
 // admin access module's programs one after another, so it is complete once; ITKJ Remote last.
-var bundleOrder = map[string]int{"tray": 0, "agent": 1, "jit_broker": 2, "jit_ui": 3, "jit_credprov": 4, "jit_elevprov": 5, "remote": 6, "viewer": 7}
+var bundleOrder = map[string]int{"tray": 0, "agent": 1, "jit_broker": 2, "jit_ui": 3, "jit_credprov": 4, "jit_elevprov": 5, "remote": 6, "viewer": 7,
+	"support": 8}
 
 var sha256Re = regexp.MustCompile(`^[0-9a-f]{64}$`)
 

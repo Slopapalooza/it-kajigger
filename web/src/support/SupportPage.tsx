@@ -8,7 +8,8 @@ type PageView = {
   company: Company;
   enabled: boolean;
   source_url: string;
-  app: { published: boolean; version?: string; size?: number; sha256?: string; signed?: boolean; download_url?: string };
+  /** preparing: the app is being signed again for this server's support address; offered in a minute. */
+  app: { published: boolean; preparing?: boolean; version?: string; size?: number; sha256?: string; signed?: boolean; download_url?: string };
 };
 
 async function getPage(): Promise<PageView> {
@@ -96,6 +97,11 @@ export default function SupportPage() {
                 ITKJ Remote Support runs on Windows. On this computer, ask your technician how else they can help.
               </p>
             )}
+          </>
+        ) : view.app.preparing ? (
+          <>
+            <p className="text-ink-700">The app is being prepared for download. Try again in a minute.</p>
+            <button type="button" onClick={load} className={secondaryButton + " mt-3"}>Try again</button>
           </>
         ) : (
           <p className="text-ink-700">

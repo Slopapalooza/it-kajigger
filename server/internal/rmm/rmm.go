@@ -30,6 +30,8 @@ type module struct {
 	guestLimits guestLimiter
 	// supportLimits are remote support's limits on wrong codes (remote_support_public.go).
 	supportLimits supportLimiter
+	// sealer signs ITKJ Remote Support again when the support address changes (remote_support_seal.go).
+	sealer supportSealer
 }
 
 var (
@@ -294,6 +296,8 @@ func StartWorkers(ctx context.Context, a *app.App) {
 	go m.runWorkers(ctx)
 	go func() {
 		m.registerBundle(ctx)
+		// ITKJ Remote Support carries the support address; a build sealed with another one is signed again.
+		m.resealSupport()
 		// A build the update brought starts its rollout now when agents update automatically (agent_autoupdate.go),
 		// and the builds it replaces are cleaned up (agent_builds.go).
 		m.autoRollout(ctx)

@@ -14,7 +14,7 @@ import { AdminOnly, CopyButton, isJsonEqual, NumberInput, useUnsavedGuard } from
 import { useBuildBundle } from "./buildBundle";
 
 type Form = { enabled: boolean; rendezvous_address: string; relay_address: string; server_key: string; session_ttl_seconds: number | undefined; device_token_check: boolean };
-type Component = "remote" | "viewer";
+type Component = "remote" | "viewer" | "support";
 
 const KEY = ["rmm-remote-settings"];
 const TTL_MIN = 30;
@@ -485,6 +485,11 @@ const COMPONENTS: Record<Component, { title: string; kind: string; about: string
     about: "Installed once on each technician's computer, from the Remote control dialog.",
     missing: "Not published. Technicians have nothing to open sessions with until ITKJ Remote Viewer is uploaded.",
   },
+  support: {
+    title: "ITKJ Remote Support", kind: "For remote support with a code",
+    about: "Downloaded from the support page by people who need help. The server writes its support address into it and signs it.",
+    missing: "Not published. The support page has nothing to download until ITKJ Remote Support is uploaded.",
+  },
 };
 
 function UploadDialog({ component, onClose, onUploaded }: { component: Component | null; onClose: () => void; onUploaded: () => void }) {
@@ -545,7 +550,7 @@ function UploadDialog({ component, onClose, onUploaded }: { component: Component
       }
     >
       <form id="upload-remote" onSubmit={upload} className="space-y-3.5">
-        <Field label="Package file" required hint={file ? `${file.name} · ${fmtBytes(file.size)}` : component === "remote" ? "The installer the agent runs on devices, up to 200 MB." : "The installer technicians download, up to 200 MB."}>
+        <Field label="Package file" required hint={file ? `${file.name} · ${fmtBytes(file.size)}` : component === "remote" ? "The installer the agent runs on devices, up to 200 MB." : component === "support" ? "The ITKJ Remote Support setup file, unsigned (this server signs it), for Windows x64, up to 200 MB." : "The installer technicians download, up to 200 MB."}>
           <input
             type="file"
             className="block w-full rounded-md border border-ink-200 bg-white text-sm text-ink-700 shadow-sm file:mr-3 file:border-0 file:border-r file:border-ink-200 file:bg-ink-50 file:px-3 file:py-2 file:text-sm file:font-medium file:text-ink-800"
@@ -624,12 +629,13 @@ function PackagesCard({ settings }: { settings: RemoteSettings }) {
 
   return (
     <Card title="Packages" pad={false} className="mb-4">
-      <div className="grid divide-y divide-ink-100 md:grid-cols-2 md:divide-x md:divide-y-0">
+      <div className="grid divide-y divide-ink-100 md:grid-cols-2 md:divide-x md:divide-y-0 xl:grid-cols-3">
         {block("remote", settings.packages?.remote)}
         {block("viewer", settings.packages?.viewer)}
+        {block("support", settings.packages?.support)}
       </div>
       <p className="border-t border-ink-100 bg-ink-50/50 px-4 py-2 text-[12px] text-ink-500">
-        {canUpload ? "The newest upload of each is published." : "Both come with this server and move to a new version when the server is updated."} Earlier builds are under Published files on the{" "}
+        {canUpload ? "The newest upload of each is published." : "They come with this server and move to a new version when the server is updated."} Earlier builds are under Published files on the{" "}
         <Link to={scope.to("/admin/code-signing")} className="font-medium text-brand-700 hover:underline">Code signing</Link> page.
       </p>
       <UploadDialog

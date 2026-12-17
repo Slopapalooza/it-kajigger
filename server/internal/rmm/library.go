@@ -768,9 +768,10 @@ func (m *module) listReleases(w http.ResponseWriter, r *http.Request) error {
 }
 
 // releaseComponents are the builds that can be published: the agent and its tray helper, the ITKJ Remote
-// module the agent installs ("remote"), the viewer technicians install ("viewer"), and the programs of the JIT
-// admin module the agent installs (jit_module.go).
-var releaseComponents = map[string]bool{"agent": true, "tray": true, "remote": true, "viewer": true,
+// module the agent installs ("remote"), the viewer technicians install ("viewer"), ITKJ Remote Support for remote
+// support with a code ("support", remote_support_seal.go), and the programs of the JIT admin module the agent
+// installs (jit_module.go).
+var releaseComponents = map[string]bool{"agent": true, "tray": true, "remote": true, "viewer": true, "support": true,
 	"jit_broker": true, "jit_ui": true, "jit_credprov": true, "jit_elevprov": true}
 
 // releaseFileNames is the download file name of each component (".exe" is added on Windows, ".dll" for the
@@ -810,7 +811,10 @@ func (m *module) uploadRelease(w http.ResponseWriter, r *http.Request) error {
 	version, component := r.FormValue("version"), r.FormValue("component")
 	osName, arch := nonEmpty(r.FormValue("os"), "windows"), nonEmpty(r.FormValue("arch"), "x86_64")
 	if !versionRe.MatchString(version) || !releaseComponents[component] {
-		return httpx.BadRequest("version (for example 0.1.0) and component (agent, tray, remote, viewer, jit_broker, jit_ui, jit_credprov, or jit_elevprov) are required")
+		return httpx.BadRequest("version (for example 0.1.0) and component (agent, tray, remote, viewer, support, jit_broker, jit_ui, jit_credprov, or jit_elevprov) are required")
+	}
+	if component == "support" && osName != "windows" {
+		return httpx.BadRequest("ITKJ Remote Support is for Windows only")
 	}
 	if !map[string]bool{"windows": true, "linux": true, "macos": true}[osName] || !map[string]bool{"x86_64": true, "aarch64": true}[arch] {
 		return httpx.BadRequest("invalid os or arch")
@@ -877,6 +881,12 @@ func (m *module) uploadRelease(w http.ResponseWriter, r *http.Request) error {
 			}
 		}
 		switch {
+		case component == "support" && !info.PE:
+			return httpx.BadRequest("This file is not a Windows program. Upload ITKJ Remote Support's setup file (" + releaseFileName(component, osName) + ").")
+		case component == "support" && info.Signed:
+			// The server writes its support address into the app before it signs it (remote_support_seal.go), so a
+			// build signed elsewhere could only ever talk to whatever address it was given there.
+			return httpx.BadRequest(supportSignedHereText)
 		case !info.PE: // not a program (an archive, an installer package): stored as it is
 		case info.Signed && !info.DigestOK:
 			return httpx.BadRequest("This file is signed, but it was changed after it was signed, so Windows and the agents would refuse it. Upload the file exactly as it was signed.")
@@ -886,6 +896,9 @@ func (m *module) uploadRelease(w http.ResponseWriter, r *http.Request) error {
 			s, err := m.loadSigningSettings(r.Context())
 			if err != nil {
 				return err
+			}
+			if s.Mode == "presigned" && component == "support" {
+				return httpx.BadRequest(supportSignedHereText)
 			}
 			if s.Mode == "presigned" {
 				return httpx.BadRequest("This file is not signed, and this server is set to accept only builds you sign yourself. Sign the file on your own computer (for example with SignTool) and upload the signed file, or choose another way to sign under Administration, Code signing.")
@@ -925,6 +938,9 @@ func (m *module) uploadRelease(w http.ResponseWriter, r *http.Request) error {
 		// The module package is part of the policy agents are sent; they install it from there. It never
 		// goes through the agent update rollout below.
 		m.remoteSettingsChanged()
+	}
+	if component == "support" {
+		m.invalidateRemote() // the support page offers it at once
 	}
 	if isJitComponent(component) {
 		// Remembered once complete, so deleting it later makes an older build a deliberate downgrade.

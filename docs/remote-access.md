@@ -852,6 +852,11 @@ ITKJ Remote Support is a third flavor of the ITKJ Remote client: portable, it ru
 nothing, and takes a new ID and key pair each run that it deletes on exit. It is built in stage 2 of the plan; until it
 is published, the support page says the app is not available yet.
 
+The app learns its server only from `support.json` inside its own signed file. Each server writes its support address
+there before it signs the app, and signs it again when the address changes, so a copy of a company's signed app can
+only ever connect people to that company. That is also why the server always signs it itself: a server that accepts
+only builds its operator signs cannot offer remote support.
+
 ### Setting it up
 
 1. **Administration › Remote access › Remote support**: turn it on. It needs **Devices check session tokens**, because
@@ -901,9 +906,9 @@ told. The limits are kept in memory per server process.
 
 ### Limits of this release
 
-- Stage 1 is the server, the support page, and the technician side. The app (client patches, release
-  1.5.3-itkj.12), its build in CI, and sealing the support address into its payload are stage 2; until then nothing
-  can enter a code.
+- Stage 1 is the server, the support page, and the technician side; stage 2 so far adds publishing the app and
+  sealing the support address into it. The app itself (client patches, release 1.5.3-itkj.12) and its build in CI are
+  still to come; until then nothing can enter a code.
 - Not tried end to end yet: the server side is covered by an integration test with a scripted app.
 
 ## Rolling back

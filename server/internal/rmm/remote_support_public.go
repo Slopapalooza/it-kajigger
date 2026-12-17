@@ -233,8 +233,12 @@ func (m *module) supportPage(w http.ResponseWriter, r *http.Request) error {
 	out := map[string]any{"company": m.supportCompany(ctx), "enabled": enabled, "source_url": guestSourceURL}
 	appInfo := map[string]any{"published": false}
 	if p, ok := ri.packageFor("support", "windows", "x86_64"); ok && enabled {
-		appInfo = map[string]any{"published": true, "version": p.Version, "size": p.Size, "sha256": p.SHA256, "signed": p.Signed,
-			"download_url": "/support/v1/download?os=windows&arch=x86_64"}
+		if m.supportPackageCurrent(ri, p) {
+			appInfo = map[string]any{"published": true, "version": p.Version, "size": p.Size, "sha256": p.SHA256, "signed": p.Signed,
+				"download_url": "/support/v1/download?os=windows&arch=x86_64"}
+		} else {
+			appInfo = map[string]any{"published": false, "preparing": true}
+		}
 	}
 	out["app"] = appInfo
 	httpx.OK(w, out)
@@ -252,6 +256,10 @@ func (m *module) supportDownload(w http.ResponseWriter, r *http.Request) error {
 	}
 	if !m.supportLimits.allowDownload(httpx.ClientIP(r), time.Now()) {
 		return guestError(http.StatusTooManyRequests, "rate_limited", "Too many downloads from your network. Try again in an hour.")
+	}
+	// Only a build that carries the current support address is handed out (remote_support_seal.go).
+	if p, ok := ri.packageFor("support", "windows", "x86_64"); ok && !m.supportPackageCurrent(ri, p) {
+		return guestError(http.StatusServiceUnavailable, "preparing", "ITKJ Remote Support is being prepared for download. Try again in a minute.")
 	}
 	return m.serveRelease(w, r, "support")
 }

@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"unicode/utf8"
@@ -314,7 +315,12 @@ type PayloadResult struct {
 	Skipped []string
 	// TimestampProblem is set when no timestamp service answered for at least one program.
 	TimestampProblem string
+	// Sealed are the files SignAppendedSealed wrote into the payload.
+	Sealed []string
 }
+
+// maxSealedFile bounds one file SignAppendedSealed writes into a payload: they are small settings files.
+const maxSealedFile = 64 << 10
 
 // SignAppended signs every Windows program (.exe, .dll, any PE image) in src's appended payload with s and
 // writes the setup file, with the payload packed again and without a signature of its own, to dst. A
@@ -322,6 +328,14 @@ type PayloadResult struct {
 // before, from the earlier result). Returns ErrNoPayload when src has no appended payload; dst is then not
 // written.
 func SignAppended(ctx context.Context, src, dst string, s Signer, opts SignOptions, resign []string) (*PayloadResult, error) {
+	return SignAppendedSealed(ctx, src, dst, s, opts, resign, nil)
+}
+
+// SignAppendedSealed is SignAppended that first writes the files in sealed (path in the payload -> content) into the
+// payload, replacing a file of the same path, so the setup file's signature covers them. ITKJ Remote Support reads
+// the address of its server only from such a file (docs/plans/remote-support-code.md, section 3.2). A sealed file
+// must not be a program, and must stay inside the program folder.
+func SignAppendedSealed(ctx context.Context, src, dst string, s Signer, opts SignOptions, resign []string, sealed map[string][]byte) (*PayloadResult, error) {
 	file, err := os.ReadFile(src)
 	if err != nil {
 		return nil, err
@@ -338,12 +352,15 @@ func SignAppended(ctx context.Context, src, dst string, s Signer, opts SignOptio
 	for _, r := range resign {
 		again[normalPayloadPath(r)] = true
 	}
+	res := &PayloadResult{}
+	if err := p.seal(sealed, res); err != nil {
+		return nil, err
+	}
 	work, err := os.MkdirTemp(filepath.Dir(dst), "payload-*")
 	if err != nil {
 		return nil, err
 	}
 	defer os.RemoveAll(work)
-	res := &PayloadResult{}
 	var budget unpackBudget
 	for i := range p.files {
 		if err := ctx.Err(); err != nil {
@@ -405,6 +422,78 @@ func SignAppended(ctx context.Context, src, dst string, s Signer, opts SignOptio
 		return nil, err
 	}
 	return res, nil
+}
+
+// seal writes the sealed files into the payload, in name order: a file of the same path is replaced in place, a new
+// one goes before the others (the setup program unpacks every file before it starts the program).
+func (p *payload) seal(sealed map[string][]byte, res *PayloadResult) error {
+	names := make([]string, 0, len(sealed))
+	for name := range sealed {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		data := sealed[name]
+		if !safePayloadPath(name) || strings.HasSuffix(name, "/") || strings.HasSuffix(name, `\`) {
+			return fmt.Errorf("signing: cannot seal %q into a payload", name)
+		}
+		if len(data) > maxSealedFile {
+			return fmt.Errorf("signing: the sealed file %s is too large", name)
+		}
+		if _, err := readLayout(bytes.NewReader(data)); err == nil {
+			return fmt.Errorf("signing: the sealed file %s is a program", name)
+		}
+		var c bytes.Buffer
+		w := brotli.NewWriterOptions(&c, brotli.WriterOptions{Quality: payloadQuality, LGWin: payloadWindow})
+		if _, err := w.Write(data); err != nil {
+			return err
+		}
+		if err := w.Close(); err != nil {
+			return err
+		}
+		sum := md5.Sum(data)
+		f := payloadFile{path: name, compressed: c.Bytes(), sum: []byte(hex.EncodeToString(sum[:]))}
+		replaced := false
+		for i := range p.files {
+			if normalPayloadPath(p.files[i].path) == normalPayloadPath(name) {
+				f.path = p.files[i].path // the packer's own spelling of the path
+				p.files[i], replaced = f, true
+			}
+		}
+		if !replaced {
+			if len(p.files) == maxPayloadFiles {
+				return problem("The setup file's payload has more than %d files.", maxPayloadFiles)
+			}
+			p.files = append([]payloadFile{f}, p.files...)
+		}
+		res.Sealed = append(res.Sealed, strings.TrimPrefix(strings.ReplaceAll(f.path, `\`, "/"), "./"))
+	}
+	return nil
+}
+
+// PayloadFile returns the content of one file of src's appended payload (path as the payload names it, compared
+// without case and the leading "./"), for tests and diagnostics. Returns ErrNoPayload when there is no payload, and
+// os.ErrNotExist when the payload has no such file.
+func PayloadFile(src, path string) ([]byte, error) {
+	file, err := os.ReadFile(src)
+	if err != nil {
+		return nil, err
+	}
+	_, body, err := splitPayload(file)
+	if err != nil {
+		return nil, err
+	}
+	p, err := parsePayload(body)
+	if err != nil {
+		return nil, err
+	}
+	for _, f := range p.files {
+		if normalPayloadPath(f.path) == normalPayloadPath(path) {
+			var budget unpackBudget
+			return budget.decompress(f.compressed)
+		}
+	}
+	return nil, os.ErrNotExist
 }
 
 // PayloadPrograms lists the programs in src's appended payload and whether each carries a signature, for

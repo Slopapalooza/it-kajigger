@@ -1409,8 +1409,8 @@ a Content-Security-Policy that allows only this server's own scripts, styles, an
 
 | Method | Path | Notes |
 |---|---|---|
-| GET | `/support/v1/page` | `{company: {name, phone, email, website, logo_url}, enabled, source_url, app: {published, version, size, sha256, signed, download_url}}`. |
-| GET | `/support/v1/download?os=windows&arch=x86_64` | The published ITKJ Remote Support (10 downloads an hour per address). |
+| GET | `/support/v1/page` | `{company: {name, phone, email, website, logo_url}, enabled, source_url, app: {published, preparing?, version, size, sha256, signed, download_url}}`. `preparing` while the app is being signed again for a new support address. |
+| GET | `/support/v1/download?os=windows&arch=x86_64` | The published ITKJ Remote Support (10 downloads an hour per address); 503 `preparing` while it is being signed again. |
 | GET | `/support/v1/logo` | The company logo. |
 | POST | `/support/v1/app/hello` | `{}` -> `{company, enabled}`. |
 | POST | `/support/v1/app/redeem` | `{code, name, computer, windows_user, os, app_version}` -> 201 `{request_id, secret, password, rendezvous, relay, server_key, token_key, report_url, poll_seconds, technician, company, wait_minutes, permissions}`. The code may contain spaces or dashes. 400 `name_required`, `bad_code`; 404 `wrong_code` (also a canceled code); 409 `used` (the request is flagged); 410 `expired`, `used`; 429 `rate_limited`; 503 `unavailable`, `paused` (six-digit codes). The same computer from the same address may enter its code again while nobody is connected; it gets a new secret and password. |
@@ -1418,6 +1418,15 @@ a Content-Security-Policy that allows only this server's own scripts, styles, an
 | POST | `/support/v1/app/poll` | `{secret}` every `poll_seconds` -> `{state: "waiting" \| "connecting" \| "connected" \| "ended", technician?, ends_at?, wait_until, message?}`. |
 | POST | `/support/v1/app/end` | `{secret, reason?: "ended" \| "canceled" \| "closed"}`: the person ended the request. |
 | POST | `/support/v1/app/r/{credential}/api/heartbeat`, `.../sysinfo`, `.../audit/conn`, `.../audit/file`, `.../audit/chat` | The module's reports, as for devices; `{credential}` is `<request id>.<MAC>` (HMAC-SHA256 under the server's report key with its own prefix), `report_url` from redeem. A report acts only on the request's sessions, and only when it names the module ID the app registered. |
+
+**The app's build** is component `support` of `/rmm/agent-releases` (file `itkj-remote-support.exe`, Windows only),
+bundled with the server like the module and the viewer. The server always signs it itself: before signing, it writes
+`support.json` (`{"v": 1, "server": "<support address>"}`) into the setup file's payload, so the signature covers it,
+and records the address in the build's signature record (`sealed.support_url`). An upload that arrives signed, or that
+has no payload, is refused, and a server in `presigned` signing mode cannot offer it. When the support address
+changes (`support_url`, else `guest_url`, else the server's address), every published build is signed again in the
+background with the new one (as with Sign again, in the System's name; the activity feed says when it is done or why
+it failed), and the page and the download do not offer it until then.
 
 Calls with an unknown or old `secret` answer 404 `request_over`. Every address is held to 60 calls a minute. Five
 wrong codes from one address in 15 minutes block it for an hour (429 `rate_limited`, even with a right code); more

@@ -307,3 +307,78 @@ func TestPayloadPacksSignedFilesFromDisk(t *testing.T) {
 		}
 	}
 }
+
+// A sealed file is written into the payload before the programs are signed, so the setup file's signature covers
+// it; sealing again replaces it, and sealing refuses programs and paths outside the program folder.
+func TestSealAFileIntoAPayload(t *testing.T) {
+	hello, err := os.ReadFile(helloExe(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	id := testIdentity(t, "Test Signer")
+	files := map[string][]byte{`.\ITKJ-Remote-Support.exe`: hello, `.\data\readme.txt`: []byte("readme\n")}
+	order := []string{`.\ITKJ-Remote-Support.exe`, `.\data\readme.txt`}
+	setup := filepath.Join(dir, "setup.exe")
+	if err := os.WriteFile(setup, packed(t, hello, files, order, `.\ITKJ-Remote-Support.exe`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	sealOnce := func(src, content string) string {
+		t.Helper()
+		n++
+		inner, final := filepath.Join(dir, fmt.Sprintf("inner%d.exe", n)), filepath.Join(dir, fmt.Sprintf("final%d.exe", n))
+		res, err := SignAppendedSealed(context.Background(), src, inner, id, SignOptions{}, []string{"ITKJ-Remote-Support.exe"},
+			map[string][]byte{`.\support.json`: []byte(content)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(res.Sealed, []string{"support.json"}) || !slices.Equal(res.Signed, []string{"ITKJ-Remote-Support.exe"}) {
+			t.Fatalf("sealed %v, signed %v", res.Sealed, res.Signed)
+		}
+		if _, err := SignPE(context.Background(), inner, final, id, SignOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		return final
+	}
+	first := sealOnce(setup, `{"server":"https://a.example.com"}`)
+	if got, err := PayloadFile(first, "support.json"); err != nil || string(got) != `{"server":"https://a.example.com"}` {
+		t.Fatalf("sealed file: %q %v", got, err)
+	}
+	// Sealed again (a new address): replaced, not added; the program is signed again and the rest is unchanged.
+	second := sealOnce(first, `{"server":"https://b.example.com"}`)
+	f, _ := os.ReadFile(second)
+	_, body, err := splitPayload(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := parsePayload(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, pf := range p.files {
+		names = append(names, pf.path)
+	}
+	if !slices.Equal(names, []string{`.\support.json`, `.\ITKJ-Remote-Support.exe`, `.\data\readme.txt`}) {
+		t.Errorf("payload files %v", names)
+	}
+	if got, _ := PayloadFile(second, `./SUPPORT.json`); string(got) != `{"server":"https://b.example.com"}` {
+		t.Errorf("sealed again: %q", got)
+	}
+	if info := inspectFile(t, second); !info.Signed || !info.DigestOK {
+		t.Errorf("outer signature after sealing again: %+v", info)
+	}
+	programs, err := PayloadPrograms(second)
+	if err != nil || programs["ITKJ-Remote-Support.exe"] == nil || !programs["ITKJ-Remote-Support.exe"].DigestOK {
+		t.Errorf("programs after sealing again: %v %v", programs, err)
+	}
+	// Refused: a path outside the folder, a program, a large file.
+	for name, data := range map[string][]byte{`..\support.json`: []byte("{}"), `C:\support.json`: []byte("{}"), `.\x.exe`: hello,
+		`.\big.json`: bytes.Repeat([]byte("x"), maxSealedFile+1)} {
+		if _, err := SignAppendedSealed(context.Background(), setup, filepath.Join(dir, "refused.exe"), id, SignOptions{}, nil,
+			map[string][]byte{name: data}); err == nil {
+			t.Errorf("sealing %s was not refused", name)
+		}
+	}
+}
