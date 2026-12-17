@@ -840,6 +840,72 @@ second machine with the viewer as someone else holding the guest's launch link.
 - The guest page's rate limits are kept in memory per server process.
 - Not tried with a real device and a guest's viewer yet.
 
+## Remote support (2026-12-17)
+
+Someone whose computer IT-Kajigger does not manage, such as a client's home PC, can get help without an agent, an
+account, or an install: a technician makes a code, the person downloads ITKJ Remote Support from the support page,
+runs it, and enters their name and the code. Their request shows under **Waiting for support** on Remote sessions, and
+a technician connects; the person accepts on their screen. The plan, with the reasoning and the stages, is
+`docs/plans/remote-support-code.md`; the API is "Remote support" in `docs/api/rmm.md`.
+
+ITKJ Remote Support is a third flavor of the ITKJ Remote client: portable, it runs as the signed-in user, installs
+nothing, and takes a new ID and key pair each run that it deletes on exit. It is built in stage 2 of the plan; until it
+is published, the support page says the app is not available yet.
+
+### Setting it up
+
+1. **Administration › Remote access › Remote support**: turn it on. It needs **Devices check session tokens**, because
+   the session's token is what limits a technician to the computer that entered the code. It is off until an
+   administrator turns it on, and turning it off ends every code and support session at once.
+2. **Support page address**: where people download the app, and the address the app talks to. Empty means the guest
+   page address, else the server's. People need an https address they can reach from the internet; a reverse proxy
+   can publish `/support/` alone. The card lists what would stop people outside the network.
+3. **The rendezvous and relay servers** must be reachable from the person's network (TCP 21115-21117, UDP 21116).
+4. **Codes**: a new code works for 24 hours unless you change it, and for at most 3 days (settable from 1 to 7).
+   A request waits 30 minutes for a technician; a session lasts at most 4 hours. Clipboard and file transfer are on,
+   audio off.
+5. Technicians need the permission **Give remote support with a code**. Every role that had Remote control got it
+   when the server was updated.
+
+### Codes
+
+- **Support code** on Remote sessions, or **Remote support code** on a ticket, makes one. It asks who it is for, an
+  optional email to send it to, a note, and how long it works: 1 hour, 4 hours, 24 hours, or 3 days.
+- A code that works for an hour or less has **6 digits**, easy to read out on the phone; a longer one has **9 digits**,
+  because a code that waits in an inbox for a day is easier to guess with 6. At most 5 short codes per technician and
+  30 per server can be waiting at once.
+- The code is shown once. Only an HMAC of it is stored, so nobody can read it again; cancel a lost code and make
+  another.
+- A request nobody connected to (the person closed the app, it stopped answering, or nobody connected in time) gives
+  the code back: it works again until it expires. Once a technician has connected, the code is used up.
+- Someone entering a used code is told so, and the request is flagged ("entered again from ...") in case they entered
+  it first. A name that does not match the one the code was made for is flagged too.
+
+### Guessing codes
+
+Five wrong codes from one address in 15 minutes block it for an hour. More than 10 wrong codes from all addresses in
+an hour pause six-digit codes for an hour: they are refused, new codes get nine digits, and the alert channels are
+told. The limits are kept in memory per server process.
+
+### Connecting
+
+- **Connect** on a waiting request starts the session and opens ITKJ Remote Viewer; **View only** keeps the keyboard
+  and mouse off. Any technician with the permission and access to the request's client can connect, one at a time.
+- The person always accepts: the app has no unattended mode.
+- The code's maker gets an email when someone is waiting, and the alert channels are told if the setting is on.
+- Either side's **End** ends the request. When a request on a ticket ends after someone connected, the ticket gets a
+  system note with who connected to which computer, when, and for how long.
+- Support sessions show in the session list with the person and their computer in place of a device; filter them with
+  **Remote support only**. The audit log has every code made, emailed, canceled, entered, and every session, under
+  the technician's name or "Support: <person>".
+
+### Limits of this release
+
+- Stage 1 is the server, the support page, and the technician side. The app (client patches, release
+  1.5.3-itkj.12), its build in CI, and sealing the support address into its payload are stage 2; until then nothing
+  can enter a code.
+- Not tried end to end yet: the server side is covered by an integration test with a scripted app.
+
 ## Rolling back
 
 Roll back in the reverse order of the upgrade (rendezvous and relay, then the module and viewer release, then

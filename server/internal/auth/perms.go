@@ -41,6 +41,7 @@ var Permissions = []Permission{
 	{Key: "devices.isolate", Group: "Devices", Label: "Isolate devices", Help: "Lock a device down to IT-Kajigger and its allow list, and release it.", Write: true},
 	{Key: "remote.control", Group: "Devices", Label: "Remote control", Help: "Start ITKJ Remote sessions to see and control a device's screen.", Write: true},
 	{Key: "remote.guest", Group: "Devices", Label: "Invite guests to remote control", Help: "Make links that let someone outside the company see or control one device through ITKJ Remote until the link expires. Every link and every session is in the audit log.", Write: true},
+	{Key: "remote.support", Group: "Devices", Label: "Give remote support with a code", Help: "Make support codes that let someone run ITKJ Remote Support on a computer IT-Kajigger does not manage, see who is waiting, and connect to them. Every code and every session is in the audit log.", Write: true},
 	{Key: "ghost.use", Group: "Devices", Label: "Use Ghost Shell", Help: "Open Ghost Shell workspaces: host tools and the terminal.", Write: true},
 	{Key: "desktop_preview.view", Group: "Devices", Label: "See desktop previews", Help: "Pictures of the signed-in user's screen on devices whose policy takes them, and Capture now. Viewing is in the audit log."},
 	{Key: "recovery_keys.reveal", Group: "Devices", Label: "Reveal recovery keys", Help: "Show BitLocker recovery keys.", Write: true},

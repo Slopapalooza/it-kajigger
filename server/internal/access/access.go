@@ -245,6 +245,7 @@ var rules = compile([]struct {
 	{write, "/rmm/agent-rollouts/**", p("admin"), false},
 	{write, "/rmm/agent-updates/settings", p("admin"), false},
 	{write, "/rmm/remote/settings", p("admin"), false},
+	{any_, "/rmm/remote/support/**", p("remote.support"), false},
 	{get, "/rmm/remote/**", p("devices.view"), false},
 	{write, "/rmm/remote/guest-links/**", p("remote.guest"), false},
 	{write, "/rmm/remote/**", p("remote.control"), false},
@@ -459,7 +460,8 @@ var recordRoutes = compileRecords([]struct {
 	// The id is compared as the type the handler parses it to, so every spelling the handler accepts ("ABCD..." for a
 	// UUID, "007" for a number) finds the same record here. A text comparison would miss those spellings, and a
 	// record that is not found is left to the handler, which would then serve it unchecked.
-	{"/rmm/remote/sessions/{id}/**", `select d.client_id from remote_sessions s join devices d on d.id = s.device_id where s.id = $1::text::uuid`, false},
+	{"/rmm/remote/sessions/{id}/**", `select case when s.device_id is null then s.client_id else d.client_id end from remote_sessions s left join devices d on d.id = s.device_id where s.id = $1::text::uuid`, false},
+	{"/rmm/remote/support/{id}/**", `select client_id from remote_support_requests where id = $1::text::uuid`, false},
 	{"/rmm/remote/guest-links/{id}/**", `select d.client_id from remote_guest_links l join devices d on d.id = l.device_id where l.id = $1::text::uuid`, false},
 	{"/rmm/ghost/{id}/**", `select client_id from ghost_workspaces where id = $1::text::bigint`, false},
 	{"/rmm/enrollment-tokens/{id}/**", `select client_id from enrollment_tokens where id = $1`, false},

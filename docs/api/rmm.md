@@ -1171,6 +1171,18 @@ not_ready_reason, warnings, default_session_minutes, max_session_minutes, warn_m
 guests outside the network from connecting (an http address, a private host name, a private rendezvous address, a
 viewer signed with the server's own certificate).
 
+Remote support (see "Remote support"): `support_enabled` (default false; needs `device_token_check`, and
+`device_token_check` cannot be turned off while it is on; turning it off ends every code and support session),
+`support_url` (the address of the support page and of the app's calls, https, no path; empty = `guest_url`, else the
+server's address), `support_code_minutes` (how long a new code works, 15 minutes up to the maximum, default 1440),
+`support_max_code_days` (1 to 7, default 3), `support_wait_minutes` (how long a request waits for a technician, 10 to
+120, default 30), `support_session_minutes` (60 to 720, default 240), `support_clipboard` and `support_file_transfer`
+(default true), `support_audio` (default false), `support_notify_channels` (default false: tell the alert channels when
+someone is waiting). None of them change the module's configuration. Read-only: `support` = `{enabled, url,
+effective_url, page_url, code_minutes, max_code_days, wait_minutes, session_minutes, clipboard, file_transfer, audio,
+notify_channels, ready, not_ready_reason, warnings, short_code_minutes, six_digit_paused_until}`, and
+`packages.support`.
+
 Packages are published like agent builds: `POST /rmm/agent-releases` with `component` = `remote` (the installer the
 agent runs on devices) or `viewer` (what technicians install), and are downloaded from
 `/agent/v1/download/{component}`.
@@ -1352,6 +1364,67 @@ most 4 KiB.
 An unknown secret answers 404 `invalid_link`. Ten unknown secrets from one address in 10 minutes block it for 30
 minutes (429 `rate_limited`), every address is held to 60 calls a minute, and more than 200 unknown secrets from all
 addresses in 10 minutes alert the alert channels, at most once an hour. The limits are kept in memory.
+
+### Remote support
+
+Remote support with a code lets someone whose computer IT-Kajigger does not manage get help: a technician makes a
+code, the person runs ITKJ Remote Support (a portable flavor of the client) and enters it, and a technician connects
+to the waiting request. Each connection is an ordinary session (above) with `device_id` null and
+`support_request_id` set, armed with the password the app holds for the request. Needs `support_enabled` and
+`device_token_check` (settings); everything below needs the permission `remote.support`, and access to the request's
+client.
+
+| Method | Path | Body / notes |
+|---|---|---|
+| POST | `/rmm/remote/support` | `{client_id?, ticket_id?, note?, for_name?, email?, send_email?, code_minutes? (15 up to support_max_code_days, default support_code_minutes)}` -> 201 the request with `code` and `code_display`, shown this once, and `page_url`. A code valid 60 minutes or less has 6 digits, a longer one 9 (also while six-digit codes are paused; `code_note` says so). A ticket names the client when none is given; a technician limited to some clients must give one. 409 `support_not_ready`, `too_many_codes` (5 live six-digit codes per technician, 30 per server; 50 nine-digit per technician). With `send_email` the code is emailed (template `remote_support_code`); the answer carries `email_sent`, or `email_error`. |
+| GET | `/rmm/remote/support` | Filters `state` (`live` = code, waiting, or connected; `entered` = waiting or connected; or one state), `client_id`, `ticket_id`, `mine=true`, `q`, `limit`, `offset`; entered requests first, then newest. |
+| GET | `/rmm/remote/support/{id}` | The request. |
+| POST | `/rmm/remote/support/{id}/cancel` | `{reason?}`. A code stops working; a request ends with its session. |
+| POST | `/rmm/remote/support/{id}/connect` | `{view_only?, reason?, client_id?}` -> 201 the new session, `armed`. Replaces a session of the request that is still opening. 409 `not_entered`, `support_over`, `busy` (someone is connected), `not_ready` (the app has not registered yet), `app_gone`. |
+| POST | `/rmm/remote/support/{id}/launch` | The launch link of the request's newest session, for the technician who clicked Connect, once -> `{launch_url, session_id, viewer}`. `/rmm/remote/sessions/{sid}/launch` does the same. |
+
+A request: `id`, `state` (`code`, `waiting`, `connected`, `ended`, `expired`, `canceled`), `code_digits`,
+`code_expires_at`, `created_by`, `created_by_name`, `created_at`, `client_id`, `client_name`, `ticket_id`,
+`ticket_number`, `ticket_subject`, `note`, `for_name`, and once entered `person_name`, `computer_name`,
+`windows_user`, `os`, `app_version`, `entered_at`, `entered_ip`, `entered_count`, `app_ready`, `last_seen_at`,
+`wait_until`, `connected_at`; then `ended_at`, `ended_by_name`, `end_reason`; `reused_at`, `reused_ip`, `reused_name`
+(someone entered the code after it was used); `name_differs` (the typed name is not the one the code was for);
+`code_expired`; and `live_session` (`{id, status, user_id, user_name, connected_at, ends_at, peer_ip, no_answer,
+reconnecting}` or null).
+
+A support session's token expires with the request's time limit (`support_session_minutes` from the first Connect),
+names the technician, and carries `perm` from the settings (`keyboard` false for View only). End on the session
+(`/rmm/remote/sessions/{sid}/end`) ends the request. Support sessions appear in `/rmm/remote/sessions` with
+`support_request_id` and `support` (`{person_name, computer_name, os, entered_ip, code_by, state, ticket_id}`); the list
+takes `support=true` or `support=false`.
+
+The server sweeps requests: a code past its expiry expires; a request whose app has not polled for 60 seconds, or that
+nobody connected to within `support_wait_minutes`, ends and gives its code back while it has not expired; a request
+past its time limit ends; a connected request whose session dropped and did not reconnect waits again. A request on a
+ticket that a technician connected to adds a system note to the ticket when it ends.
+
+**The support page and the app's API** (no sign-in) are under `/support/`: the page at `/support/`, its files under
+`/support/assets/`, and the API under `/support/v1/`, so a reverse proxy can publish them alone. Every response carries
+a Content-Security-Policy that allows only this server's own scripts, styles, and requests, and `no-store`.
+
+| Method | Path | Notes |
+|---|---|---|
+| GET | `/support/v1/page` | `{company: {name, phone, email, website, logo_url}, enabled, source_url, app: {published, version, size, sha256, signed, download_url}}`. |
+| GET | `/support/v1/download?os=windows&arch=x86_64` | The published ITKJ Remote Support (10 downloads an hour per address). |
+| GET | `/support/v1/logo` | The company logo. |
+| POST | `/support/v1/app/hello` | `{}` -> `{company, enabled}`. |
+| POST | `/support/v1/app/redeem` | `{code, name, computer, windows_user, os, app_version}` -> 201 `{request_id, secret, password, rendezvous, relay, server_key, token_key, report_url, poll_seconds, technician, company, wait_minutes, permissions}`. The code may contain spaces or dashes. 400 `name_required`, `bad_code`; 404 `wrong_code` (also a canceled code); 409 `used` (the request is flagged); 410 `expired`, `used`; 429 `rate_limited`; 503 `unavailable`, `paused` (six-digit codes). The same computer from the same address may enter its code again while nobody is connected; it gets a new secret and password. |
+| POST | `/support/v1/app/ready` | `{secret, module_id}`: the app registered with the rendezvous server. The request now accepts Connect, and the code's maker is emailed. |
+| POST | `/support/v1/app/poll` | `{secret}` every `poll_seconds` -> `{state: "waiting" \| "connecting" \| "connected" \| "ended", technician?, ends_at?, wait_until, message?}`. |
+| POST | `/support/v1/app/end` | `{secret, reason?: "ended" \| "canceled" \| "closed"}`: the person ended the request. |
+| POST | `/support/v1/app/r/{credential}/api/heartbeat`, `.../sysinfo`, `.../audit/conn`, `.../audit/file`, `.../audit/chat` | The module's reports, as for devices; `{credential}` is `<request id>.<MAC>` (HMAC-SHA256 under the server's report key with its own prefix), `report_url` from redeem. A report acts only on the request's sessions, and only when it names the module ID the app registered. |
+
+Calls with an unknown or old `secret` answer 404 `request_over`. Every address is held to 60 calls a minute. Five
+wrong codes from one address in 15 minutes block it for an hour (429 `rate_limited`, even with a right code); more
+than 10 wrong codes from all addresses in an hour pause six-digit codes for an hour and alert the alert channels, at
+most once an hour. The limits are kept in memory. Only an HMAC of the code (under the server's report key), the
+SHA-256 of the secret, and the sealed password are stored; none is logged or audited, and the password is dropped
+when the request ends.
 
 ### Session tokens
 

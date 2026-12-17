@@ -183,6 +183,7 @@ const permissions = [
   {"key": "devices.run", "group": "Devices", "label": "Run on devices", "help": "Run scripts and device actions: reboot, scans, software installs.", "write": true},
   {"key": "devices.isolate", "group": "Devices", "label": "Isolate devices", "help": "Lock a device down to IT-Kajigger and its allow list, and release it.", "write": true},
   {"key": "remote.control", "group": "Devices", "label": "Remote control", "help": "Start ITKJ Remote sessions to see and control a device's screen.", "write": true},
+  {"key": "remote.support", "group": "Devices", "label": "Give remote support with a code", "help": "Make support codes that let someone run ITKJ Remote Support on a computer IT-Kajigger does not manage, see who is waiting, and connect to them. Every code and every session is in the audit log.", "write": true},
   {"key": "remote.guest", "group": "Devices", "label": "Invite guests to remote control", "help": "Make links that let someone outside the company see or control one device through ITKJ Remote until the link expires. Every link and every session is in the audit log.", "write": true},
   {"key": "ghost.use", "group": "Devices", "label": "Use Ghost Shell", "help": "Open Ghost Shell workspaces: host tools and the terminal.", "write": true},
   {"key": "desktop_preview.view", "group": "Devices", "label": "See desktop previews", "help": "Pictures of the signed-in user's screen on devices whose policy takes them, and Capture now. Viewing is in the audit log.", "write": false},
@@ -208,7 +209,7 @@ const roles = [
   {
     id: 2, name: "Technician", description: "Works with clients, tickets, documentation, billing, and devices. Cannot change administration settings or delete tickets.",
     permissions: ["tickets.view", "tickets.edit", "canned_replies.manage", "billing.view", "billing.edit", "clients.edit", "docs.view", "docs.edit", "credentials.view", "credentials.reveal", "credentials.edit",
-      "devices.view", "devices.manage", "devices.run", "devices.isolate", "remote.control", "remote.guest", "ghost.use", "recovery_keys.reveal", "devices.encrypt", "automation.edit", "netbox.view", "netbox.edit", "reports.view"],
+      "devices.view", "devices.manage", "devices.run", "devices.isolate", "remote.control", "remote.guest", "remote.support", "ghost.use", "recovery_keys.reveal", "devices.encrypt", "automation.edit", "netbox.view", "netbox.edit", "reports.view"],
     builtin: "technician", level: "technician", users: 3,
   },
   {

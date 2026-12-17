@@ -776,6 +776,7 @@ var releaseComponents = map[string]bool{"agent": true, "tray": true, "remote": t
 // releaseFileNames is the download file name of each component (".exe" is added on Windows, ".dll" for the
 // Credential Provider and the elevation provider; see releaseFileName).
 var releaseFileNames = map[string]string{"agent": "itkj-agent", "tray": "itkj-tray", "remote": "itkj-remote-host", "viewer": "itkj-remote-viewer",
+	"support": "itkj-remote-support",
 	"jit_broker": "itkj-jit-broker", "jit_ui": "itkj-jit-ui", "jit_credprov": "itkj_jit_credprov", "jit_elevprov": "itkj_jit_elevprov"}
 
 // releaseFileName is the download file name of a component's build for an operating system.

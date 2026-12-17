@@ -18,6 +18,24 @@ export type WhatsNewRelease = { version: string; items: WhatsNewItem[] };
 
 export const WHATS_NEW: WhatsNewRelease[] = [
   {
+    version: "0.1.22",
+    items: [
+      {
+        title: "Remote support with a code",
+        body: "Help someone on a computer IT-Kajigger does not manage, such as a home PC. Support code on Remote sessions, or Remote support code on a ticket, makes a code that works for 24 hours. The person downloads ITKJ Remote Support from your support page, enters their name and the code, and shows up under Waiting for support; click Connect and they accept on their screen.",
+        to: "/remote-sessions",
+        link: "Open Remote sessions",
+      },
+      {
+        title: "Turn on remote support",
+        body: "Support codes stay off until an administrator turns them on under Remote access, which also says what people outside your network need to reach the support page. Technicians need the permission Give remote support with a code.",
+        to: "/admin/remote-access",
+        link: "Open Remote access",
+        admin: true,
+      },
+    ],
+  },
+  {
     version: "0.1.21",
     items: [
       {

@@ -1,6 +1,6 @@
 // Ticket workspace: conversation on the left, everything about the ticket on the right.
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowLeft, Check, CheckCircle2, GitMerge, Lock, MoreHorizontal, Pencil, RotateCcw, Ticket as TicketIcon, Trash2, XCircle } from "lucide-react";
+import { ArrowLeft, Check, CheckCircle2, GitMerge, Headset, Lock, MoreHorizontal, Pencil, RotateCcw, Ticket as TicketIcon, Trash2, XCircle } from "lucide-react";
 import { useState, type FormEvent } from "react";
 import { Link, useNavigate, useParams } from "react-router";
 import { priorityTone, StatusBadge, ticketStatusTone } from "@/components/bits";
@@ -10,6 +10,7 @@ import { api, ApiError, errorMessage } from "@/lib/api";
 import { fmtDateTime, titleCase } from "@/lib/format";
 import { useCanEdit, useInvalidate, useIsAdmin, useMode, useScope } from "@/lib/scope";
 import { TicketMaterials } from "@/pages/billing/Materials";
+import { SupportCodeDialog } from "@/pages/rmm/SupportCodeDialog";
 import { Ago } from "./common";
 import { TicketPicker, type TicketHit } from "./pickers";
 import { Composer } from "./ticket/Composer";
@@ -155,6 +156,9 @@ export default function TicketPage() {
   const qc = useQueryClient();
   const { toast, confirm } = useFeedback();
   const [merging, setMerging] = useState(false);
+  // Remote support with a code, for a ticket from someone whose computer IT-Kajigger does not manage.
+  const canSupport = useCanEdit("remote.support");
+  const [supportOpen, setSupportOpen] = useState(false);
 
   const key = ["ticket", String(id)];
   const { data: ticket, error, isLoading, refetch } = useQuery({
@@ -245,6 +249,7 @@ export default function TicketPage() {
         <div className="flex flex-wrap items-center gap-2">
           {canWrite && !closed && !resolved && <Button variant="primary" icon={CheckCircle2} onClick={() => void patch({ status: "resolved" }, "Ticket resolved")}>Resolve</Button>}
           {canWrite && resolved && <Button icon={RotateCcw} onClick={() => void patch({ status: "open" }, "Ticket reopened")}>Reopen</Button>}
+          {canSupport && !closed && <Button icon={Headset} onClick={() => setSupportOpen(true)}>Remote support code</Button>}
           {canWrite && !closed && <Button icon={XCircle} onClick={() => void close()}>Close</Button>}
           {closed && isAdmin && <Button icon={RotateCcw} onClick={() => void patch({ status: "open" }, "Ticket reopened")}>Reopen</Button>}
           {more.length > 0 && <Menu trigger={<Button icon={MoreHorizontal} aria-label="More ticket actions" />} items={more} />}
@@ -272,6 +277,13 @@ export default function TicketPage() {
         <TicketSidebar ctx={ctx} />
       </div>
       {merging && <MergeDialog ctx={ctx} open onClose={() => setMerging(false)} />}
+      {supportOpen && (
+        <SupportCodeDialog
+          target={{ ticketId: ticket.id, ticketLabel: `#${ticket.number} ${ticket.subject}`, forName: ticket.contact_name ?? ticket.requester_name ?? undefined,
+            email: ticket.requester_email ?? undefined }}
+          onClose={() => setSupportOpen(false)}
+        />
+      )}
     </>
   );
 }

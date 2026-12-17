@@ -238,6 +238,25 @@ var Templates = []Template{
 		Required: []string{"link"},
 	},
 	{
+		Key: "remote_support_code", Name: "Remote support code", Group: "Remote access",
+		Description: "Sent when a technician makes a remote support code and chooses to email it. The code works until it expires.",
+		Subject:     "{{company_name}}: your remote support code",
+		Body: "Hello {{person_name}},\n\n{{technician}} at {{company_name}} set up remote support for you. When you are at your " +
+			"computer:\n\n1. Open {{page}} and download ITKJ Remote Support (Windows).\n2. Run it, and enter your name and this " +
+			"code: {{code}}\n3. When {{technician}} connects, choose Accept.\n\nThe code works until {{expires}}.\n\n" +
+			"The page is on {{host}}. If a message that claims to come from us points anywhere else, do not open it, and contact " +
+			"{{company_name}}{{#company_phone}} at {{company_phone}}{{/company_phone}}.\n",
+		Placeholders: []Placeholder{
+			{"person_name", "Who the code is for (\"there\" when no name was given)", "Pat"},
+			{"technician", "The technician who made the code", "Dana Whitfield"},
+			{"code", "The support code, in groups of three digits", "482 913 507"},
+			{"page", "The support page's address", "https://support.northwind.example/support/"},
+			{"host", "The host name of the support page", "support.northwind.example"},
+			{"expires", "When the code expires", "December 18, 2026 at 3:00 PM UTC"},
+		},
+		Required: []string{"code", "page"},
+	},
+	{
 		Key: "alert", Name: "Alert notification", Group: "Alerts",
 		Description: "Sent by email notification channels (Administration › Alert notifications) for alerts at or above the channel's severity.",
 		Subject:     "[{{severity_upper}}] {{title}}{{#device}} on {{device}}{{/device}}",

@@ -28,6 +28,8 @@ type module struct {
 	ghost      *ghostState
 	// guestLimits are the guest API's rate limits (remote_guest_public.go).
 	guestLimits guestLimiter
+	// supportLimits are remote support's limits on wrong codes (remote_support_public.go).
+	supportLimits supportLimiter
 }
 
 var (
@@ -177,6 +179,13 @@ func Mount(pub, priv chi.Router, a *app.App) {
 		r.Get("/remote/guest-links/{id}", h(m.getGuestLink))
 		r.Post("/remote/guest-links/{id}/withdraw", h(m.withdrawGuestLink))
 		r.Post("/remote/guest-links/{id}/extend", h(m.extendGuestLink))
+		// Remote support with a code (remote_support.go)
+		r.Post("/remote/support", h(m.createSupportCode))
+		r.Get("/remote/support", h(m.listSupport))
+		r.Get("/remote/support/{id}", h(m.getSupport))
+		r.Post("/remote/support/{id}/cancel", h(m.cancelSupport))
+		r.Post("/remote/support/{id}/connect", h(m.connectSupport))
+		r.Post("/remote/support/{id}/launch", h(m.launchSupportRequest))
 
 		// Ghost Shell (docs/ghost-shell.md)
 		r.Get("/devices/{id}/ghost", h(m.ghostEligibility))

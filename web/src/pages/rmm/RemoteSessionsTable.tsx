@@ -1,5 +1,5 @@
 // Remote session history as a table, and the pieces the device page's compact list shares with it.
-import { CircleStop, ScreenShare } from "lucide-react";
+import { CircleStop, Headset, ScreenShare } from "lucide-react";
 import type { ReactNode } from "react";
 import { DataTable, type Column, type ListState } from "@/components/table";
 import { Badge, Button, EmptyState, Tooltip, useFeedback } from "@/components/ui";
@@ -35,8 +35,24 @@ export function NoAnswerNote({ session }: { session: Pick<RemoteSession, "status
 export function useEndSession(onEnded?: () => void) {
   const { toast, confirm } = useFeedback();
   const invalidate = useInvalidate();
-  return async (s: Pick<RemoteSession, "id" | "status" | "device_name">) => {
+  return async (s: Pick<RemoteSession, "id" | "status" | "device_name" | "support_request_id">) => {
     const connected = s.status === "connected";
+    if (s.support_request_id) {
+      if (!(await confirm({
+        title: `End remote support for ${s.device_name ?? "this computer"}?`,
+        message: "ITKJ Remote Viewer is disconnected within a few seconds, and the person's support code stops working. To help them again, make a new code.",
+        confirmLabel: "End", danger: true,
+      }))) return;
+      try {
+        await endRemoteSession(s.id);
+        toast("Remote support ended. The connection closes within a few seconds.");
+        invalidate("list", "rmm-support", "rmm-remote-session");
+        onEnded?.();
+      } catch (e) {
+        toast(errorMessage(e), "error");
+      }
+      return;
+    }
     if (!(await confirm({
       title: connected ? `End the remote session on ${s.device_name ?? "this device"}?` : `Cancel the remote control request for ${s.device_name ?? "this device"}?`,
       message: connected
@@ -55,6 +71,24 @@ export function useEndSession(onEnded?: () => void) {
   };
 }
 
+/** The computer of a remote support session: not a device, so no link; who entered the code, and where. */
+function SupportComputer({ session: s }: { session: RemoteSession }) {
+  const who = s.support?.person_name;
+  const detail = [who && s.support?.computer_name ? s.support.computer_name : null, s.support?.os, s.support?.entered_ip && `from ${s.support.entered_ip}`]
+    .filter(Boolean).join(", ");
+  return (
+    <Tooltip content={`Remote support with a code${s.support?.code_by ? ` made by ${s.support.code_by}` : ""}. ${detail}`}>
+      <div className="max-w-56">
+        <div className="flex items-center gap-1.5 text-ink-900">
+          <Headset className="size-3.5 shrink-0 text-ink-500" aria-hidden />
+          <span className="truncate">{who || s.device_name || "Support computer"}</span>
+        </div>
+        {detail && <div className="truncate text-[12px] text-ink-500">{detail}</div>}
+      </div>
+    </Tooltip>
+  );
+}
+
 export function RemoteSessionsTable({ list, showDevice, showClient, toolbar, filtered }: {
   list: ListState<RemoteSession>; showDevice?: boolean; showClient?: boolean; toolbar?: ReactNode; filtered?: boolean;
 }) {
@@ -64,7 +98,9 @@ export function RemoteSessionsTable({ list, showDevice, showClient, toolbar, fil
   const columns: Column<RemoteSession>[] = [
     ...(showDevice ? [{
       key: "device_name", header: "Device",
-      cell: (s: RemoteSession) => <DeviceWithClient id={s.device_id} clientId={s.client_id} name={s.device_name} clientName={showClient ? s.client_name : undefined} />,
+      cell: (s: RemoteSession) => (s.support || s.device_id == null
+        ? <SupportComputer session={s} />
+        : <DeviceWithClient id={s.device_id} clientId={s.client_id} name={s.device_name} clientName={showClient ? s.client_name : undefined} />),
     } satisfies Column<RemoteSession>] : []),
     ...(showDevice && showClient ? [{ key: "client_name", header: "Client", className: clientColumn, cell: (s: RemoteSession) => <ClientLink id={s.client_id} name={s.client_name} /> } satisfies Column<RemoteSession>] : []),
     {
@@ -121,7 +157,7 @@ export function RemoteSessionsTable({ list, showDevice, showClient, toolbar, fil
           {!!s.chat_count && <RemoteChatButton session={s} />}
           {canWrite && isSessionLive(s) && (
             <>
-              {!s.guest_link_id && <TransferFilesButton session={s} />}
+              {!s.guest_link_id && !s.support_request_id && <TransferFilesButton session={s} />}
               <Button size="sm" icon={CircleStop} onClick={() => void end(s)}>{s.status === "connected" || s.reconnecting ? "End" : "Cancel"}</Button>
             </>
           )}

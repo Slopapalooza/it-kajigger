@@ -122,29 +122,41 @@ func (u *webUI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // serveGuest serves the guest page (web/src/guest, built into dist/guest): its page for /guest/ and its own files under
 // /guest/assets/. Nothing of the technician app is served under /guest/, and nothing else falls back to the page.
 func (u *webUI) serveGuest(w http.ResponseWriter, r *http.Request) {
+	u.servePublicPage(w, r, "guest", "The guest page", rmm.GuestHeaders)
+}
+
+// serveSupport serves the support page of remote support with a code (web/src/support, built into dist/support) the
+// same way under /support/.
+func (u *webUI) serveSupport(w http.ResponseWriter, r *http.Request) {
+	u.servePublicPage(w, r, "support", "The support page", rmm.SupportHeaders)
+}
+
+// servePublicPage serves a public page built into dist/<dir>: its page for /<dir>/ and its own files under
+// /<dir>/assets/, with the page's own headers.
+func (u *webUI) servePublicPage(w http.ResponseWriter, r *http.Request, dir, label string, headers func(http.Header)) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		http.NotFound(w, r)
 		return
 	}
-	rmm.GuestHeaders(w.Header())
-	p := strings.TrimPrefix(strings.TrimPrefix(path.Clean(r.URL.Path), "/guest"), "/")
+	headers(w.Header())
+	p := strings.TrimPrefix(strings.TrimPrefix(path.Clean(r.URL.Path), "/"+dir), "/")
 	switch {
 	case p == "" || p == "index.html":
-		page, err := fs.ReadFile(u.root, "guest/index.html")
+		page, err := fs.ReadFile(u.root, dir+"/index.html")
 		if err != nil {
-			http.Error(w, "The guest page has not been built. Run `npm run build` in web/ (see README).", http.StatusNotFound)
+			http.Error(w, label+" has not been built. Run `npm run build` in web/ (see README).", http.StatusNotFound)
 			return
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-cache")
 		_, _ = w.Write(page)
 	case strings.HasPrefix(p, "assets/"):
-		if st, err := fs.Stat(u.root, "guest/"+p); err != nil || st.IsDir() {
+		if st, err := fs.Stat(u.root, dir+"/"+p); err != nil || st.IsDir() {
 			http.NotFound(w, r)
 			return
 		}
 		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-		http.ServeFileFS(w, r, u.root, "guest/"+p)
+		http.ServeFileFS(w, r, u.root, dir+"/"+p)
 	default:
 		http.NotFound(w, r)
 	}

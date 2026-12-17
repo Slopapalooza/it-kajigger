@@ -972,6 +972,52 @@ const sessionRow = (s: SessionRow) => {
   };
 };
 
+// Remote support with a code (docs/remote-access.md "Remote support"): someone at Harborview Dental waiting on her home
+// computer, a code sent ahead that nobody has entered yet, and yesterday's session on a Brightwell laptop. Fictional people.
+type SupportRow = {
+  id: string; state: string; code_digits: 6 | 9; code_expires_at: string; created_by: number; created_at: string; client_id: number; note: string | null;
+  for_name: string | null; person_name: string | null; computer_name: string | null; windows_user: string | null; os: string | null; entered_at: string | null;
+  entered_ip: string | null; connected_at: string | null; ended_at: string | null; end_reason: string | null; tech: number | null;
+};
+const supportRequests: SupportRow[] = [
+  {
+    id: guid("support:waiting"), state: "waiting", code_digits: 9, code_expires_at: hoursAgo(-21), created_by: PRIYA.id, created_at: hoursAgo(3), client_id: HVD_WS101.client_id,
+    note: "Home computer cannot open the patient portal", for_name: "Linda Osei", person_name: "Linda Osei", computer_name: "LINDA-HOMEPC", windows_user: "linda",
+    os: "Windows 11 Home", entered_at: minutesAgo(3), entered_ip: "198.51.100.61", connected_at: null, ended_at: null, end_reason: null, tech: null,
+  },
+  {
+    id: guid("support:code"), state: "code", code_digits: 9, code_expires_at: hoursAgo(-22), created_by: MARCUS.id, created_at: hoursAgo(2), client_id: SRA_WS102.client_id,
+    note: "Scanner setup at home", for_name: "Ray Duncan", person_name: null, computer_name: null, windows_user: null, os: null, entered_at: null, entered_ip: null,
+    connected_at: null, ended_at: null, end_reason: null, tech: null,
+  },
+  {
+    id: guid("support:ended"), state: "ended", code_digits: 6, code_expires_at: hoursAgo(25), created_by: JORDAN.id, created_at: hoursAgo(26.5), client_id: BWL_LT202.client_id,
+    note: "Personal laptop for the dispatch board", for_name: "Tom Becker", person_name: "Tom Becker", computer_name: "TBECKER-LAPTOP", windows_user: "tom",
+    os: "Windows 11 Pro", entered_at: hoursAgo(26.2), entered_ip: "203.0.113.140", connected_at: hoursAgo(26.1), ended_at: hoursAgo(25.8),
+    end_reason: `${JORDAN.name} ended the support session.`, tech: JORDAN.id,
+  },
+];
+const supportSessions = supportRequests.filter((r) => r.connected_at).map((r) => ({
+  id: guid(`session:${r.id}`), device_id: null, user_id: r.tech!, mode: "prompt" as const, reason: r.note, status: "ended", error: r.end_reason, created_at: after(r.connected_at!, -40),
+  armed_at: after(r.connected_at!, -39), launched_at: after(r.connected_at!, -38), connected_at: r.connected_at, ended_at: r.ended_at, peer_ip: "192.0.2.204",
+  peer_name: "BRIGHTLINE-JE01", support_request_id: r.id, ends_at: after(r.connected_at!, 240 * 60), request: r,
+}));
+const supportRow = (r: SupportRow) => ({
+  ...r, created_by_name: userById(r.created_by)?.name ?? "", client_name: clients.find((c) => c.id === r.client_id)?.name ?? null, ticket_id: null, ticket_number: null,
+  ticket_subject: null, app_version: r.person_name ? REMOTE_VERSION : null, entered_count: r.person_name ? 1 : 0, app_ready: r.state === "waiting",
+  last_seen_at: r.state === "waiting" ? minutesAgo(0.05) : null, wait_until: r.state === "waiting" ? after(r.entered_at!, 30 * 60) : null,
+  ended_by_name: r.tech ? userById(r.tech)?.name ?? null : null, reused_at: null, reused_ip: null, reused_name: null, name_differs: false, code_expired: false,
+  live_session: null,
+});
+const supportSessionRow = (s: (typeof supportSessions)[number]) => {
+  const { request: r, ...rest } = s;
+  return {
+    ...rest, device_name: r.computer_name, client_id: r.client_id, client_name: clients.find((c) => c.id === r.client_id)?.name ?? null,
+    user_name: userById(s.user_id)?.name ?? null, guest: null, chat_count: 0, no_answer: false, reconnecting: false,
+    support: { person_name: r.person_name, computer_name: r.computer_name, os: r.os, entered_ip: r.entered_ip, code_by: userById(r.created_by)?.name ?? null, state: r.state, ticket_id: null },
+  };
+};
+
 // ---------------------------------------------------------------- BitLocker
 
 /**
@@ -2068,20 +2114,40 @@ export function register() {
       enabled: true, url: "", effective_url: "https://kajigger.brightline-it.example", max_link_days: 7, notify_channels: true, ready: true, not_ready_reason: null,
       warnings: [], default_session_minutes: 180, max_session_minutes: 720, warn_minutes: 15,
     },
+    support: {
+      enabled: true, url: "", effective_url: "https://kajigger.brightline-it.example", page_url: "https://kajigger.brightline-it.example/support/",
+      code_minutes: 1440, max_code_days: 3, wait_minutes: 30, session_minutes: 240, clipboard: true, file_transfer: true, audio: false, notify_channels: false,
+      ready: true, not_ready_reason: null, warnings: [], short_code_minutes: 60, six_digit_paused_until: null,
+    },
     packages: {
       remote: { version: REMOTE_VERSION, sha256: hash("remote-pkg").toString(16).padStart(8, "0").repeat(8), size: 6_291_456, created_at: daysAgo(14) },
       viewer: { version: REMOTE_VERSION, sha256: hash("viewer-pkg").toString(16).padStart(8, "0").repeat(8), size: 7_340_032, created_at: daysAgo(14) },
+      support: { version: REMOTE_VERSION, sha256: hash("support-pkg").toString(16).padStart(8, "0").repeat(8), size: 6_815_744, created_at: daysAgo(14) },
     },
   }));
   get("/rmm/remote/sessions", (c) => {
     const status = c.query.get("status");
     const statuses = status === "open" ? ["arming", "armed", "launched", "connected"] : status ? status.split(",") : null;
     const guest = c.query.get("guest");
-    const rows = sessions.map(sessionRow).filter((s) => inClient(c, s.client_id) && (!qNum(c, "device_id") || s.device_id === qNum(c, "device_id")) && (!statuses || statuses.includes(s.status))
-      && (!guest || (guest === "true") === !!s.guest_link_id))
+    const support = c.query.get("support");
+    const rows = [...sessions.map(sessionRow), ...supportSessions.map(supportSessionRow)]
+      .filter((s) => inClient(c, s.client_id) && (!qNum(c, "device_id") || s.device_id === qNum(c, "device_id")) && (!statuses || statuses.includes(s.status))
+        && (!guest || (guest === "true") === ("guest_link_id" in s && !!s.guest_link_id)) && (!support || (support === "true") === ("support_request_id" in s)))
       .sort(byNewest("created_at"));
     return paged(rows, c);
   });
+  // Remote support with a code
+  get("/rmm/remote/support", (c) => {
+    const state = c.query.get("state");
+    const states = state === "live" ? ["code", "waiting", "connected"] : state === "entered" ? ["waiting", "connected"] : state ? [state] : null;
+    const rows = supportRequests.map(supportRow).filter((r) => inClient(c, r.client_id) && (!states || states.includes(r.state))).sort(byNewest("created_at"));
+    return paged(rows, c);
+  });
+  get("/rmm/remote/support/:id", (c) => supportRow(find(supportRequests, c.params.id!, "support request")));
+  on("POST", "/rmm/remote/support", () => { throw unavailable("Remote support codes"); });
+  on("POST", "/rmm/remote/support/:id/cancel", () => { throw unavailable("Remote support"); });
+  on("POST", "/rmm/remote/support/:id/connect", () => { throw unavailable("Remote support"); });
+  on("POST", "/rmm/remote/support/:id/launch", () => { throw unavailable("Remote support"); });
   get("/rmm/remote/sessions/:id", (c) => sessionRow(find(sessions, c.params.id!, "session")));
   get("/rmm/remote/sessions/:id/chat", (c) => {
     const s = find(sessions, c.params.id!, "session");

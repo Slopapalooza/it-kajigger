@@ -152,6 +152,12 @@ func run() error {
 		g.Route("/v1", func(gv chi.Router) { rmm.MountGuest(gv, a) })
 		g.Get("/*", ui.serveGuest)
 	})
+	// The support page and the calls of ITKJ Remote Support (remote support with a code, docs/api/rmm.md "Remote
+	// support"): public, no sign-in, and nothing of the technician app, so a reverse proxy can publish /support/ alone.
+	r.Route("/support", func(sp chi.Router) {
+		sp.Route("/v1", func(sv chi.Router) { rmm.MountSupport(sv, a) })
+		sp.Get("/*", ui.serveSupport)
+	})
 
 	r.Get("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		if err := pool.Ping(r.Context()); err != nil {
@@ -231,6 +237,9 @@ func securityHeaders(next http.Handler) http.Handler {
 		if r.URL.Path == "/guest" || strings.HasPrefix(r.URL.Path, "/guest/") {
 			// The guest page has a stricter policy of its own (rmm.GuestPageCSP).
 			rmm.GuestHeaders(h)
+		} else if r.URL.Path == "/support" || strings.HasPrefix(r.URL.Path, "/support/") {
+			// So does the support page (rmm.SupportPageCSP).
+			rmm.SupportHeaders(h)
 		} else if !strings.HasPrefix(r.URL.Path, "/api/") && !strings.HasPrefix(r.URL.Path, "/agent/") {
 			h.Set("Content-Security-Policy", "default-src 'self'; script-src 'self' https://js.stripe.com; "+
 				"frame-src https://js.stripe.com https://hooks.stripe.com https://*.stripe.com "+rmm.RemoteViewerScheme+":; connect-src 'self' https://api.stripe.com https://*.stripe.com; "+

@@ -41,8 +41,10 @@ func (m *module) keepArmed(ctx context.Context, sessionID string) {
 	var mode string
 	var sealed []byte
 	var endsAt *time.Time
+	// A support session has no device to arm: its app keeps the password for the whole request (remote_support.go).
 	err := m.a.DB.QueryRow(ctx, `select s.device_id, s.mode, s.password_enc, s.ends_at from remote_sessions s
-		where s.id = $1::text::uuid and s.status = 'connected' and s.password_enc is not null and not `+remoteNewerActive,
+		where s.id = $1::text::uuid and s.status = 'connected' and s.password_enc is not null and s.device_id is not null
+			and not `+remoteNewerActive,
 		sessionID).Scan(&deviceID, &mode, &sealed, &endsAt)
 	if err != nil {
 		return // not connected any more, nothing kept, a newer session, or gone
@@ -79,7 +81,7 @@ func (m *module) sessionArming(ctx context.Context, sessionID string) bool {
 func (m *module) sweepReconnects(ctx context.Context) {
 	// Due: armed long enough ago, or never armed again since connecting (that arm failed or went unanswered).
 	rows, err := m.a.DB.Query(ctx, `select s.id::text from remote_sessions s
-		where s.status = 'connected' and s.password_enc is not null
+		where s.status = 'connected' and s.password_enc is not null and s.device_id is not null
 			and (s.rearmed_at < now() - make_interval(secs => $1::int)
 				or (s.rearmed_at is null and coalesce(s.connected_at, s.created_at) < now() - interval '1 minute'))`,
 		int(remoteRearmEvery.Seconds()))
@@ -104,6 +106,7 @@ func (m *module) sweepReconnects(ctx context.Context) {
 	}
 	rows, err = m.a.DB.Query(ctx, `update remote_sessions set password_enc = null
 		where status = 'ended' and reconnect_until is not null and reconnect_until <= now() and password_enc is not null
+			and device_id is not null
 		returning id::text, device_id, client_id`)
 	if err != nil {
 		return

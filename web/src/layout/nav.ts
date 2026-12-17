@@ -113,7 +113,7 @@ export const NAV: NavSection[] = [
       { label: "BitLocker ready", path: "/bitlocker?tab=ready", icon: Lock, perm: "devices.view", searchOnly: true,
         keywords: "turn on enable bitlocker encrypt drives prerequisites not encrypted unprotected" },
       { label: "Software inventory", path: "/software-inventory", icon: PackageSearch, keywords: "installed applications apps programs duplicates replace with chocolatey failures uninstall more than once failed installs" },
-      { label: "Remote sessions", path: "/remote-sessions", icon: ScreenShare, keywords: "remote control itkj remote chat file transfer" },
+      { label: "Remote sessions", path: "/remote-sessions", icon: ScreenShare, badge: "support_waiting", keywords: "remote control itkj remote chat file transfer support code waiting for support" },
       { label: "Guest links", path: "/guest-links", icon: UserPlus, perm: "remote.guest", keywords: "guest remote access vendor support invite link outside company" },
       { label: "Ghost Shell workspaces", path: "/ghost-workspaces", icon: Ghost, perm: "ghost.use", keywords: "ghost shell settings terminal host tools" },
       { label: "Activity", path: "/activity", icon: Activity },

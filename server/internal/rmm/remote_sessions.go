@@ -51,7 +51,10 @@ const (
 // The session as the API returns it. password_enc and module_id stay in the database. no_answer is true while a
 // launched session has had no connection reach the device for remoteNoAnswerSeconds (see that constant).
 // reconnecting is true while an ended session waits for its viewer to reconnect (remote_reconnect.go).
-var remoteSessionSelect = `select s.id::text as id, s.device_id, coalesce(d.display_name, d.hostname) as device_name, s.client_id,
+//
+// A support session (remote_support.go) has no device: device_id is null, device_name is the computer name its app
+// reported, and support names the person and the request.
+var remoteSessionSelect = `select s.id::text as id, s.device_id, coalesce(d.display_name, d.hostname, sr.computer_name) as device_name, s.client_id,
 		(select c.name from clients c where c.id = s.client_id) as client_name, s.user_id,
 		coalesce((select u.name from users u where u.id = s.user_id), s.user_name) as user_name,
 		s.mode, s.reason, s.status, s.error, s.created_at, s.armed_at, s.launched_at, s.connected_at, s.ended_at, s.peer_ip, s.peer_name,
@@ -61,8 +64,15 @@ var remoteSessionSelect = `select s.id::text as id, s.device_id, coalesce(d.disp
 		coalesce(s.status = 'ended' and s.reconnect_until > now() and s.password_enc is not null, false) as reconnecting,
 		s.guest_link_id::text as guest_link_id, s.ends_at,
 		(select row_to_json(g) from (select l.guest_name as name, l.guest_org as org, l.created_by_name as invited_by
-			from remote_guest_links l where l.id = s.guest_link_id) g) as guest
-	from remote_sessions s join devices d on d.id = s.device_id`
+			from remote_guest_links l where l.id = s.guest_link_id) g) as guest,
+		s.support_request_id::text as support_request_id,
+		case when sr.id is null then null else json_build_object('person_name', sr.person_name, 'computer_name', sr.computer_name,
+			'os', sr.os, 'entered_ip', sr.entered_ip, 'code_by', sr.created_by_name, 'state', sr.state, 'ticket_id', sr.ticket_id) end as support
+	from remote_sessions s left join devices d on d.id = s.device_id left join remote_support_requests sr on sr.id = s.support_request_id`
+
+// remoteSessionClient is the client a session belongs to for access checks: its device's, or a support session's
+// own (it has no device).
+const remoteSessionClient = `(case when s.device_id is null then s.client_id else d.client_id end)`
 
 func remoteConflict(code, msg string) *httpx.Error {
 	return &httpx.Error{Status: http.StatusConflict, Code: code, Message: msg}
@@ -96,7 +106,7 @@ func (m *module) sessionID(r *http.Request) (string, error) {
 	}
 	id = strings.ToLower(id)
 	var clientID *int64
-	err := m.a.DB.QueryRow(r.Context(), `select d.client_id from remote_sessions s join devices d on d.id = s.device_id
+	err := m.a.DB.QueryRow(r.Context(), `select `+remoteSessionClient+` from remote_sessions s left join devices d on d.id = s.device_id
 		where s.id = $1::text::uuid`, id).Scan(&clientID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", httpx.NotFound("remote session")
@@ -331,15 +341,23 @@ func (m *module) listRemoteSessions(w http.ResponseWriter, r *http.Request) erro
 	case "false":
 		where = append(where, "s.guest_link_id is null")
 	}
-	if v := strings.TrimSpace(r.URL.Query().Get("q")); v != "" {
-		add(`(coalesce(d.display_name, d.hostname) ilike '%' || ? || '%' or d.hostname ilike '%' || ? || '%'
-			or coalesce((select u.name from users u where u.id = s.user_id), s.user_name) ilike '%' || ? || '%'
-			or s.reason ilike '%' || ? || '%' or s.peer_name ilike '%' || ? || '%' or s.peer_ip ilike '%' || ? || '%')`, v)
+	switch r.URL.Query().Get("support") {
+	case "true":
+		where = append(where, "s.support_request_id is not null")
+	case "false":
+		where = append(where, "s.support_request_id is null")
 	}
-	where = append(where, access.FilterArgs(r, "d.client_id", &args, false))
+	if v := strings.TrimSpace(r.URL.Query().Get("q")); v != "" {
+		add(`(coalesce(d.display_name, d.hostname, sr.computer_name) ilike '%' || ? || '%' or d.hostname ilike '%' || ? || '%'
+			or coalesce((select u.name from users u where u.id = s.user_id), s.user_name) ilike '%' || ? || '%'
+			or s.reason ilike '%' || ? || '%' or s.peer_name ilike '%' || ? || '%' or s.peer_ip ilike '%' || ? || '%'
+			or sr.person_name ilike '%' || ? || '%')`, v)
+	}
+	where = append(where, access.FilterArgs(r, remoteSessionClient, &args, false))
 	cond := strings.Join(where, " and ")
 	var total int64
-	if err := m.a.DB.QueryRow(r.Context(), "select count(*) from remote_sessions s join devices d on d.id = s.device_id where "+cond, args...).Scan(&total); err != nil {
+	if err := m.a.DB.QueryRow(r.Context(), `select count(*) from remote_sessions s left join devices d on d.id = s.device_id
+		left join remote_support_requests sr on sr.id = s.support_request_id where `+cond, args...).Scan(&total); err != nil {
 		return err
 	}
 	items, err := m.a.QueryMaps(r.Context(), remoteSessionSelect+" where "+cond+" order by s.created_at desc, s.id limit "+
@@ -360,6 +378,9 @@ func (m *module) launchRemoteSession(w http.ResponseWriter, r *http.Request) err
 		return err
 	}
 	ctx := r.Context()
+	if reqID := m.sessionSupportRequest(ctx, id); reqID != "" {
+		return m.launchSupport(w, r, reqID, id)
+	}
 	u := auth.From(ctx)
 	m.sweepRemoteSessions(ctx)
 	key, err := m.remoteTokenKey(ctx)
@@ -465,6 +486,10 @@ func (m *module) endRemoteSession(w http.ResponseWriter, r *http.Request) error 
 		return err
 	}
 	ctx := r.Context()
+	if reqID := m.sessionSupportRequest(ctx, id); reqID != "" {
+		// Ending a support session ends its request: the person's app is told, and the code is spent.
+		return m.endSupportFromSession(w, r, reqID, id)
+	}
 	u := auth.From(ctx)
 	var deviceID int64
 	var clientID *int64
@@ -636,7 +661,7 @@ func (m *module) sweepRemoteSessions(ctx context.Context) {
 	// The agent never answered the arm request.
 	noAnswer := fmt.Sprintf("The device did not answer within %d seconds.", int(remoteArmTimeout.Seconds()))
 	for _, s := range run(`update remote_sessions set status = 'failed', error = $1, ended_at = now(), password_enc = null
-		where status = 'arming' and created_at < now() - make_interval(secs => $2::int) returning id::text, device_id`,
+		where status = 'arming' and created_at < now() - make_interval(secs => $2::int) returning id::text, coalesce(device_id, 0)`,
 		noAnswer, int(remoteArmTimeout.Seconds())) {
 		// In case the request did reach the device and it armed after all.
 		m.hub.sendTo(s.deviceID, map[string]any{"type": "remote", "action": "disarm", "session_id": s.id})
@@ -646,18 +671,25 @@ func (m *module) sweepRemoteSessions(ctx context.Context) {
 	// Armed (or opened in the viewer) but nobody ever signed in or was accepted. peer_ip is set when a
 	// connection did arrive: it was then declined, failed to sign in, or was still waiting (the module's
 	// reports do not say which), and one that is still waiting is closed through the heartbeat answer.
+	// A support session's password belongs to its request (the app keeps it), so the request's is not touched here.
 	for _, s := range run(`update remote_sessions set status = 'expired', ended_at = now(), password_enc = null,
 			error = case when peer_ip is null then $2 else $3 end,
 			disconnect_until = case when cardinality(conn_ids) > 0 then now() + make_interval(secs => $4::int) else disconnect_until end
 		where status in ('armed', 'launched') and coalesce(armed_at, created_at) < now() - make_interval(secs => ttl_seconds + $1::int)
-		returning id::text, device_id`, int(remoteConnectGrace.Seconds()), remoteExpiredNoViewer, remoteExpiredNotAccepted, remoteDisconnectSeconds) {
+		returning id::text, coalesce(device_id, 0)`, int(remoteConnectGrace.Seconds()), remoteExpiredNoViewer, remoteExpiredNotAccepted, remoteDisconnectSeconds) {
+		if s.deviceID == 0 {
+			continue // a support session: its request goes on waiting (remote_support.go)
+		}
 		m.a.LogActivity(ctx, app.Activity{DeviceID: s.deviceID, Kind: "remote.ended", Severity: "warning",
 			Message: "Remote control request expired without a connection being accepted.", Data: map[string]any{"session_id": s.id, "expired": true}})
 	}
 	// Connected, and the module never reported the connection closing.
 	for _, s := range run(`update remote_sessions set status = 'ended', ended_at = now(), password_enc = null, conn_ids = '{}'
 		where status = 'connected' and coalesce(connected_at, created_at) < now() - make_interval(secs => $1::int)
-		returning id::text, device_id`, int(remoteMaxConnected.Seconds())) {
+		returning id::text, coalesce(device_id, 0)`, int(remoteMaxConnected.Seconds())) {
+		if s.deviceID == 0 {
+			continue // a support session: its request's time limit ends it first (remote_support.go)
+		}
 		// It was kept armed while connected (remote_reconnect.go).
 		m.hub.sendTo(s.deviceID, map[string]any{"type": "remote", "action": "disarm", "session_id": s.id})
 		m.a.LogActivity(ctx, app.Activity{DeviceID: s.deviceID, Kind: "remote.ended",
@@ -665,6 +697,7 @@ func (m *module) sweepRemoteSessions(ctx context.Context) {
 	}
 	m.sweepGuestSessions(ctx)
 	m.sweepReconnects(ctx)
+	m.sweepSupport(ctx)
 }
 
 // ---------------------------------------------------------------- inventory

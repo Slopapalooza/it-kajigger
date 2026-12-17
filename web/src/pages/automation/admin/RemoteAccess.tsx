@@ -4,10 +4,11 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { AlertTriangle, CheckCircle2, Download, PackageOpen, ScreenShare, Upload } from "lucide-react";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Link } from "react-router";
-import { Button, Card, cx, ErrorNote, Field, Input, Loading, Modal, PageHeader, Select, Switch, Tooltip, useFeedback } from "@/components/ui";
+import { Button, Card, Checkbox, cx, ErrorNote, Field, Input, Loading, Modal, PageHeader, Select, Switch, Tooltip, useFeedback } from "@/components/ui";
 import { api, errorMessage } from "@/lib/api";
 import { fmtBytes, fmtDateTime, timeAgo } from "@/lib/format";
 import { useInvalidate, useScope } from "@/lib/scope";
+import { minutesLabel } from "@/pages/rmm/guest";
 import type { RemotePackage, RemoteSettings, RemoteViewer } from "@/pages/rmm/remote";
 import { AdminOnly, CopyButton, isJsonEqual, NumberInput, useUnsavedGuard } from "../shared";
 import { useBuildBundle } from "./buildBundle";
@@ -282,6 +283,140 @@ function GuestAccessCard({ settings }: { settings: RemoteSettings }) {
   );
 }
 
+type SupportForm = {
+  support_enabled: boolean; support_url: string; support_code_minutes: number; support_max_code_days: number | undefined;
+  support_wait_minutes: number | undefined; support_session_minutes: number; support_clipboard: boolean; support_file_transfer: boolean;
+  support_audio: boolean; support_notify_channels: boolean;
+};
+
+const supportFormOf = (s: RemoteSettings): SupportForm => ({
+  support_enabled: !!s.support?.enabled, support_url: s.support?.url ?? "", support_code_minutes: s.support?.code_minutes ?? 1440,
+  support_max_code_days: s.support?.max_code_days ?? 3, support_wait_minutes: s.support?.wait_minutes ?? 30,
+  support_session_minutes: s.support?.session_minutes ?? 240, support_clipboard: s.support?.clipboard ?? true,
+  support_file_transfer: s.support?.file_transfer ?? true, support_audio: !!s.support?.audio, support_notify_channels: !!s.support?.notify_channels,
+});
+
+const SUPPORT_CODE_CHOICES = [60, 240, 1440, 3 * 1440, 7 * 1440];
+const SUPPORT_SESSION_CHOICES = [60, 120, 240, 480, 720];
+
+/**
+ * Remote support with a code: technicians with the permission make codes that let someone run ITKJ Remote Support on a
+ * computer IT-Kajigger does not manage (docs/remote-access.md "Remote support"). Off until an administrator turns it on.
+ */
+function SupportCard({ settings }: { settings: RemoteSettings }) {
+  const qc = useQueryClient();
+  const { toast } = useFeedback();
+  const support = settings.support;
+  const saved = supportFormOf(settings);
+  const [form, setForm] = useState<SupportForm>(saved);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<unknown>(null);
+  const dirty = !isJsonEqual(form, saved);
+  useUnsavedGuard(dirty);
+  const savedJson = JSON.stringify(saved);
+  const lastSaved = useRef(saved);
+  useEffect(() => {
+    const before = lastSaved.current;
+    lastSaved.current = saved;
+    setForm((f) => (isJsonEqual(f, before) ? saved : f));
+  }, [savedJson]); // eslint-disable-line react-hooks/exhaustive-deps
+  if (!support) return null;
+  const set = <K extends keyof SupportForm>(k: K, v: SupportForm[K]) => setForm((f) => ({ ...f, [k]: v }));
+  const maxDays = form.support_max_code_days ?? 3;
+  const codeChoices = [...new Set([...SUPPORT_CODE_CHOICES.filter((m) => m <= maxDays * 1440), form.support_code_minutes])].sort((a, b) => a - b);
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    const days = form.support_max_code_days;
+    if (days === undefined || !Number.isInteger(days) || days < 1 || days > 7) return setError(new Error("The longest a code may last must be between 1 and 7 days."));
+    const wait = form.support_wait_minutes;
+    if (wait === undefined || !Number.isInteger(wait) || wait < 10 || wait > 120) return setError(new Error("How long a request waits must be between 10 and 120 minutes."));
+    const next: SupportForm = { ...form, support_url: form.support_url.trim(), support_code_minutes: Math.min(form.support_code_minutes, days * 1440) };
+    const changed = Object.fromEntries(Object.entries(next).filter(([k, v]) => v !== saved[k as keyof SupportForm]));
+    setBusy(true);
+    setError(null);
+    try {
+      await api.put("/rmm/remote/settings", changed);
+      await qc.invalidateQueries({ queryKey: KEY });
+      void qc.invalidateQueries({ queryKey: ["rmm-support"] });
+      setForm(next);
+      toast(next.support_enabled === saved.support_enabled ? "Remote support settings saved" : next.support_enabled ? "Remote support turned on" : "Remote support turned off; its codes and sessions were ended");
+    } catch (err) {
+      setError(new Error(errorMessage(err)));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const pkg = settings.packages?.support;
+  return (
+    <Card title="Remote support" help="Codes that let someone run ITKJ Remote Support on a computer IT-Kajigger does not manage, such as a home computer, and get help from a technician. Technicians need the permission Give remote support with a code.">
+      <form onSubmit={submit} className="space-y-4">
+        <Switch
+          checked={form.support_enabled}
+          onChange={(v) => set("support_enabled", v)}
+          disabled={!settings.device_token_check && !form.support_enabled}
+          label={form.support_enabled ? "Remote support codes are allowed" : "Remote support codes are off"}
+        />
+        {!settings.device_token_check && <p className="text-[13px] text-ink-500">Remote support needs "Devices check session tokens" (Connection) to be on: the session's token is what limits a technician to the computer that entered the code.</p>}
+        <p className="text-[13px] text-ink-600">
+          Turning it off ends every code and every support session at once.
+        </p>
+        <Field label="Support page address" hint={`People download ITKJ Remote Support from ${support.page_url}, and the app talks to this address. Empty: the guest page address, else the server's. Use an https address reachable from the internet; it may publish only /support/.`}>
+          <Input value={form.support_url} onChange={(e) => set("support_url", e.target.value)} placeholder={support.effective_url} />
+        </Field>
+        <div className="grid gap-4 sm:grid-cols-2">
+          <Field label="A new code works for" hint="Technicians can pick another lifetime. Codes up to an hour have 6 digits, longer ones 9.">
+            <Select value={form.support_code_minutes} onChange={(e) => set("support_code_minutes", Number(e.target.value))}>
+              {codeChoices.map((m) => <option key={m} value={m}>{minutesLabel(m)}</option>)}
+            </Select>
+          </Field>
+          <Field label="Longest a code may last">
+            <NumberInput value={form.support_max_code_days} onChange={(v) => set("support_max_code_days", v)} min={1} max={7} suffix="days" className="w-32" />
+          </Field>
+          <Field label="A request waits for a technician" hint="Then it ends, and the code works again until it expires.">
+            <NumberInput value={form.support_wait_minutes} onChange={(v) => set("support_wait_minutes", v)} min={10} max={120} suffix="minutes" className="w-36" />
+          </Field>
+          <Field label="Longest support session">
+            <Select value={form.support_session_minutes} onChange={(e) => set("support_session_minutes", Number(e.target.value))}>
+              {SUPPORT_SESSION_CHOICES.map((m) => <option key={m} value={m}>{minutesLabel(m)}</option>)}
+            </Select>
+          </Field>
+        </div>
+        <div className="flex flex-wrap gap-x-5 gap-y-2">
+          <Checkbox checked={form.support_clipboard} onChange={(v) => set("support_clipboard", v)} label="Clipboard" />
+          <Checkbox checked={form.support_file_transfer} onChange={(v) => set("support_file_transfer", v)} label="File transfer" />
+          <Checkbox checked={form.support_audio} onChange={(v) => set("support_audio", v)} label="Audio" />
+        </div>
+        <Switch
+          checked={form.support_notify_channels}
+          onChange={(v) => set("support_notify_channels", v)}
+          label="Tell the alert channels when someone is waiting"
+          help="The technician who made the code always gets an email when someone enters it."
+        />
+        <p className="text-[13px] text-ink-600">
+          ITKJ Remote Support:{" "}
+          {pkg ? <span className="font-mono">{pkg.version}</span> : "not published on this server yet."}
+        </p>
+        {support.six_digit_paused_until && (
+          <p className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-[13px] text-amber-900">
+            Many wrong codes were entered, so six-digit codes do not work until {fmtDateTime(support.six_digit_paused_until)}. New codes have nine digits meanwhile.
+          </p>
+        )}
+        {support.warnings.length > 0 && (
+          <ul className="space-y-1.5 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[13px] text-amber-900">
+            {support.warnings.map((w) => <li key={w} className="flex gap-2"><AlertTriangle className="mt-0.5 size-3.5 shrink-0" />{w}</li>)}
+          </ul>
+        )}
+        {error != null && <ErrorNote error={error} />}
+        <div className="flex justify-end">
+          <Button variant="primary" type="submit" disabled={!dirty || busy}>Save</Button>
+        </div>
+      </form>
+    </Card>
+  );
+}
+
 function PendingDevices({ settings }: { settings: RemoteSettings }) {
   const pending = settings.devices_pending ?? 0;
   const offline = settings.devices_pending_offline ?? 0;
@@ -523,6 +658,7 @@ function RemoteAccessPage() {
             <div className="space-y-4">
               <ConnectionCard settings={data} />
               <GuestAccessCard settings={data} />
+              <SupportCard settings={data} />
             </div>
             <div className="space-y-4">
               <TokenKeyCard settings={data} />

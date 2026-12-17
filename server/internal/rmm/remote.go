@@ -59,6 +59,21 @@ type remoteSettings struct {
 	GuestURL            string `json:"guest_url"`
 	GuestMaxLinkDays    int    `json:"guest_max_link_days"`
 	GuestNotifyChannels *bool  `json:"guest_notify_channels,omitempty"`
+
+	// Remote support with a code (remote_support.go). SupportEnabled lets technicians make support codes for computers
+	// without the agent; it is off until an administrator turns it on, and only while DeviceTokenCheck is on. SupportURL
+	// is the https address sealed into ITKJ Remote Support and announced to people when it is not the guest page
+	// address or the server address. Nothing here is written into the module.
+	SupportEnabled        bool   `json:"support_enabled"`
+	SupportURL            string `json:"support_url"`
+	SupportCodeMinutes    int    `json:"support_code_minutes"`
+	SupportMaxCodeDays    int    `json:"support_max_code_days"`
+	SupportWaitMinutes    int    `json:"support_wait_minutes"`
+	SupportSessionMinutes int    `json:"support_session_minutes"`
+	SupportClipboard      *bool  `json:"support_clipboard,omitempty"`
+	SupportFileTransfer   *bool  `json:"support_file_transfer,omitempty"`
+	SupportAudio          bool   `json:"support_audio"`
+	SupportNotifyChannels bool   `json:"support_notify_channels"`
 }
 
 // guestNotifyChannels says whether the alert channels hear about guest sessions (default on).
@@ -200,6 +215,7 @@ func (m *module) loadRemoteSettings(ctx context.Context) (remoteSettings, error)
 	if s.GuestMaxLinkDays < 1 || s.GuestMaxLinkDays > guestMaxLinkDaysLimit {
 		s.GuestMaxLinkDays = guestDefaultMaxLinkDays
 	}
+	s.normalizeSupport()
 	return s, nil
 }
 
@@ -256,7 +272,7 @@ func (m *module) readRemoteInstance(ctx context.Context) (*remoteInstance, error
 	rows, err := m.a.DB.Query(ctx, `select component, os, arch, version, sha256, size, created_at, coalesce(signature->>'signed' = 'true', false),
 			coalesce((select array_agg(o.version) from agent_releases o where o.component = r.component and o.os = r.os and o.arch = r.arch
 				and o.id <> r.id), '{}')
-		from agent_releases r where component in ('remote', 'viewer') and active order by created_at desc`)
+		from agent_releases r where component in ('remote', 'viewer', 'support') and active order by created_at desc`)
 	if err != nil {
 		return nil, err
 	}
@@ -398,13 +414,13 @@ func (m *module) remoteSettingsView(ctx context.Context) (map[string]any, error)
 	}
 	s := ri.Settings
 	guest := m.guestSettingsView(ctx, ri)
-	return map[string]any{"guest": guest,
+	return map[string]any{"guest": guest, "support": m.supportSettingsView(ctx, ri),
 		"devices_pending": pending, "devices_pending_offline": pendingOffline, "config_changed_at": s.ConfigChangedAt,
 		"enabled": s.Enabled, "rendezvous_address": s.RendezvousAddress, "relay_address": s.RelayAddress,
 		"server_key": s.ServerKey, "session_ttl_seconds": s.SessionTTLSeconds, "device_token_check": s.DeviceTokenCheck,
 		"effective_rendezvous": ri.Rendezvous, "effective_relay": ri.Relay, "effective_key": ri.Key, "key_source": ri.KeySource,
 		"api_url": ri.APIURL, "token_public_key": pub, "ready": ri.Ready, "not_ready_reason": reason,
-		"packages": map[string]any{"remote": pkg("remote"), "viewer": pkg("viewer")},
+		"packages": map[string]any{"remote": pkg("remote"), "viewer": pkg("viewer"), "support": pkg("support")},
 	}, nil
 }
 
@@ -464,6 +480,8 @@ func (m *module) putRemoteSettings(w http.ResponseWriter, r *http.Request) error
 		GuestURL            *string `json:"guest_url"`
 		GuestMaxLinkDays    *int    `json:"guest_max_link_days"`
 		GuestNotifyChannels *bool   `json:"guest_notify_channels"`
+
+		supportSettingsInput
 	}
 	if err := httpx.Decode(r, &in); err != nil {
 		return err
@@ -538,11 +556,25 @@ func (m *module) putRemoteSettings(w http.ResponseWriter, r *http.Request) error
 		return httpx.BadRequest("Guest access needs \"Devices check session tokens\" to be on, so each device checks a guest's session token itself.")
 	}
 	changed = append(changed, guestChanged...)
+	supportWasOn := s.SupportEnabled
+	supportChanged, err := applySupportSettings(&s, in.supportSettingsInput)
+	if err != nil {
+		return err
+	}
+	if s.SupportEnabled && !s.DeviceTokenCheck {
+		// ITKJ Remote Support checks every session token itself; the setting is what says the rendezvous server
+		// forwards tokens (docs/plans/remote-support-code.md, section 8).
+		if supportWasOn {
+			return httpx.BadRequest("Remote support needs \"Devices check session tokens\". Turn remote support off first.")
+		}
+		return httpx.BadRequest("Remote support needs \"Devices check session tokens\" to be on, so the rendezvous server passes each session token on to ITKJ Remote Support.")
+	}
+	changed = append(changed, supportChanged...)
 	if len(changed) > 0 {
-		// Everything but the session time limit and the guest settings is written into the module (the agent's
-		// configuration hash).
+		// Everything but the session time limit and the guest and support settings is written into the module (the
+		// agent's configuration hash).
 		for _, c := range changed {
-			if c != "session_ttl_seconds" && !strings.HasPrefix(c, "guest ") {
+			if c != "session_ttl_seconds" && !strings.HasPrefix(c, "guest ") && !strings.HasPrefix(c, "support ") {
 				now := time.Now()
 				s.ConfigChangedAt = &now
 				break
@@ -556,6 +588,10 @@ func (m *module) putRemoteSettings(w http.ResponseWriter, r *http.Request) error
 		if guestWasOn && !s.GuestEnabled {
 			// Links stop working at once, and so do the sessions they started.
 			m.endGuestSessions(context.WithoutCancel(ctx), guestEndFilter{}, "Guest access was turned off for this server.")
+		}
+		if supportWasOn && !s.SupportEnabled {
+			// Codes stop working at once, and every request ends.
+			m.endAllSupport(context.WithoutCancel(ctx), "Remote support was turned off for this server.")
 		}
 	} else {
 		m.invalidateRemote()

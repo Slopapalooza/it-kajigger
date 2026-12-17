@@ -4,13 +4,15 @@ import type { Tone } from "@/components/ui";
 import { api, type List } from "@/lib/api";
 import { fmtDateTime, fmtDuration, parseDate } from "@/lib/format";
 import type { GuestSettings } from "./guest";
+import type { SupportSettings, SupportState } from "./support";
 import type { Device, DeviceDetail, RemoteAccess } from "./types";
 
 export type RemoteMode = "unattended" | "prompt";
 export type RemoteSessionStatus = "arming" | "armed" | "launched" | "connected" | "ended" | "failed" | "expired";
 
 export type RemoteSession = {
-  id: string; device_id: number; device_name: string | null; client_id: number | null; client_name: string | null; user_id: number | null;
+  /** Null for a remote support session (support.ts): its computer is not a device. */
+  id: string; device_id: number | null; device_name: string | null; client_id: number | null; client_name: string | null; user_id: number | null;
   user_name: string | null; mode: RemoteMode; reason: string | null; status: RemoteSessionStatus; error: string | null; created_at: string;
   armed_at: string | null; launched_at: string | null; connected_at: string | null; ended_at: string | null; peer_ip: string | null; peer_name: string | null;
   /** Chat messages the device reported for this session. */
@@ -23,6 +25,12 @@ export type RemoteSession = {
   guest_link_id?: string | null;
   guest?: { name: string; org: string | null; invited_by: string } | null;
   ends_at?: string | null;
+  /** A remote support session (support.ts): the request, and who entered its code on which computer. */
+  support_request_id?: string | null;
+  support?: {
+    person_name: string | null; computer_name: string | null; os: string | null; entered_ip: string | null; code_by: string | null;
+    state: SupportState; ticket_id: number | null;
+  } | null;
 };
 
 /** Why a launched session gets no answer from the device, most likely first (docs/api/rmm.md, `no_answer`). */
@@ -49,8 +57,9 @@ export type RemoteSettings = {
   api_url: string | null; token_public_key: string | null; ready: boolean; not_ready_reason: string | null;
   /** Approved devices with ITKJ Remote that have not confirmed the current settings, and how many of them are offline. */
   devices_pending?: number; devices_pending_offline?: number; config_changed_at?: string | null;
-  packages: { remote: RemotePackage | null; viewer: RemotePackage | null } | null;
+  packages: { remote: RemotePackage | null; viewer: RemotePackage | null; support?: RemotePackage | null } | null;
   guest?: GuestSettings;
+  support?: SupportSettings;
 };
 
 export const REMOTE_SETTINGS_PATH = "/admin/remote-access";

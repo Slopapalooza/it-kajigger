@@ -56,9 +56,18 @@ function useCounts(): Counts {
     refetchInterval: 30_000,
     retry: false,
   });
+  // People waiting for remote support with a code (GET /rmm/remote/support), for technicians who may connect to them.
+  const canSupport = useCan("remote.support");
+  const support = useQuery({
+    queryKey: ["rmm-support", "nav-count", clientId ?? 0],
+    queryFn: () => api.get<{ total: number }>("/rmm/remote/support", { state: "waiting", limit: 1, ...(clientId ? { client_id: clientId } : {}) }),
+    enabled: canSupport,
+    refetchInterval: 20_000,
+    retry: false,
+  });
   return useMemo(
-    () => ({ ...(data ?? {}), jit_awaiting: jit.data?.awaiting_approval ?? 0, jit_cleanup: jit.data?.closure_unverified ?? 0 }),
-    [data, jit.data],
+    () => ({ ...(data ?? {}), jit_awaiting: jit.data?.awaiting_approval ?? 0, jit_cleanup: jit.data?.closure_unverified ?? 0, support_waiting: support.data?.total ?? 0 }),
+    [data, jit.data, support.data],
   );
 }
 

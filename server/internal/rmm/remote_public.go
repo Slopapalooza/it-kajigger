@@ -328,7 +328,8 @@ func parseRemoteChatReport(body []byte, now time.Time) (rep remoteChatReport, ok
 // reportedSession is the session a module report was matched to.
 type reportedSession struct {
 	id, status, deviceName string
-	deviceID               int64
+	deviceID               int64 // 0 for a support session (remote_support.go)
+	supportID              string
 	clientID               *int64
 	serverEnded            bool // ended by a technician, replaced by a newer request, or its reconnect window closed
 }
@@ -345,10 +346,20 @@ func (s *reportedSession) active() bool {
 }
 
 // reportSource is who sent a report: the device whose report address it came to (its credential was checked
-// in withRemoteReportCredential) and the module ID in its body.
+// in withRemoteReportCredential), or the support request whose address it came to (withSupportReportCredential), and
+// the module ID in its body.
 type reportSource struct {
-	deviceID int64
-	moduleID string // digits
+	deviceID  int64
+	supportID string // a support request's ID (remote_support.go); deviceID is then 0
+	moduleID  string // digits
+}
+
+// target is the value remoteSourceMatch's target placeholder takes.
+func (src reportSource) target() any {
+	if src.supportID != "" {
+		return src.supportID
+	}
+	return src.deviceID
 }
 
 // remoteModuleMatch is the condition that limits a query on remote_sessions s (joined with devices d on
@@ -365,14 +376,29 @@ func remoteModuleMatch(module, device string) string {
 		or regexp_replace(coalesce(d.remote ->> 'id', ''), '\D', '', 'g') = ` + module + `))`
 }
 
-// reportDeviceKey carries the device a report's credential belongs to, from withRemoteReportCredential to the
-// handlers.
-type reportDeviceKey struct{}
+// remoteSourceMatch is remoteModuleMatch for either kind of source. A support request's reports may touch only that
+// request's sessions, and only with the ID the app registered under. target is the placeholder holding
+// src.target().
+func remoteSourceMatch(src reportSource, module, target string) string {
+	if src.supportID != "" {
+		return `(s.support_request_id = ` + target + `::text::uuid and s.module_id = ` + module + `)`
+	}
+	return remoteModuleMatch(module, target)
+}
 
-// reportFrom is the source of a report: the module ID it names and the device its credential belongs to. ok
-// is false without either, and the report is then not acted on.
+// reportDeviceKey carries the device a report's credential belongs to, from withRemoteReportCredential to the
+// handlers; reportSupportKey carries the support request, from withSupportReportCredential.
+type reportDeviceKey struct{}
+type reportSupportKey struct{}
+
+// reportFrom is the source of a report: the module ID it names and the device or support request its credential
+// belongs to. ok is false without either, and the report is then not acted on.
 func reportFrom(r *http.Request, moduleID string) (reportSource, bool) {
 	deviceID, _ := r.Context().Value(reportDeviceKey{}).(int64)
+	supportID, _ := r.Context().Value(reportSupportKey{}).(string)
+	if supportID != "" {
+		return reportSource{supportID: supportID, moduleID: moduleID}, moduleID != ""
+	}
 	return reportSource{deviceID: deviceID, moduleID: moduleID}, deviceID > 0 && moduleID != ""
 }
 
@@ -382,12 +408,13 @@ var remoteActiveStatuses = []string{"armed", "launched", "connected"}
 // use $3 and up for args), preferring a connected one, then one that is still open. nil when there is none.
 func (m *module) findReportedSession(ctx context.Context, src reportSource, cond string, args ...any) (*reportedSession, error) {
 	s := &reportedSession{}
-	err := m.a.DB.QueryRow(ctx, `select s.id::text, s.status, s.device_id, s.client_id, coalesce(d.display_name, d.hostname),
+	err := m.a.DB.QueryRow(ctx, `select s.id::text, s.status, coalesce(s.device_id, 0), coalesce(s.support_request_id::text, ''), s.client_id,
+			coalesce(d.display_name, d.hostname, sr.computer_name, ''),
 			s.disconnect_until is not null or coalesce(s.reconnect_until <= now(), false)
-		from remote_sessions s join devices d on d.id = s.device_id
-		where `+remoteModuleMatch("$1", "$2")+` and (`+cond+`)
-		order by (s.status = 'connected') desc, (s.status in ('armed', 'launched')) desc, s.created_at desc limit 1`, append([]any{src.moduleID, src.deviceID}, args...)...).
-		Scan(&s.id, &s.status, &s.deviceID, &s.clientID, &s.deviceName, &s.serverEnded)
+		from remote_sessions s left join devices d on d.id = s.device_id left join remote_support_requests sr on sr.id = s.support_request_id
+		where `+remoteSourceMatch(src, "$1", "$2")+` and (`+cond+`)
+		order by (s.status = 'connected') desc, (s.status in ('armed', 'launched')) desc, s.created_at desc limit 1`, append([]any{src.moduleID, src.target()}, args...)...).
+		Scan(&s.id, &s.status, &s.deviceID, &s.supportID, &s.clientID, &s.deviceName, &s.serverEnded)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -534,11 +561,12 @@ func (m *module) dropLostConns(r *http.Request, src reportSource, exceptID strin
 		deviceID               int64
 		clientID               *int64
 	}
-	rows, err := m.a.DB.Query(ctx, `select s.id::text, s.status, s.conn_ids, s.device_id, s.client_id, coalesce(d.display_name, d.hostname)
-		from remote_sessions s join devices d on d.id = s.device_id
-		where `+remoteModuleMatch("$1", "$5")+` and s.status = any($2) and cardinality(s.conn_ids) > 0 and s.id::text <> $3
+	rows, err := m.a.DB.Query(ctx, `select s.id::text, s.status, s.conn_ids, coalesce(s.device_id, 0), s.client_id,
+			coalesce(d.display_name, d.hostname, sr.computer_name, '')
+		from remote_sessions s left join devices d on d.id = s.device_id left join remote_support_requests sr on sr.id = s.support_request_id
+		where `+remoteSourceMatch(src, "$1", "$5")+` and s.status = any($2) and cardinality(s.conn_ids) > 0 and s.id::text <> $3
 			and (s.status <> 'connected' or s.connected_at < now() - make_interval(secs => $4::int))`,
-		src.moduleID, remoteActiveStatuses, exceptID, graceSeconds, src.deviceID)
+		src.moduleID, remoteActiveStatuses, exceptID, graceSeconds, src.target())
 	if err != nil {
 		return err
 	}
@@ -630,14 +658,15 @@ func (m *module) remoteOpened(r *http.Request, src reportSource, rep remoteConnR
 	case connRemember:
 		// A guest session takes one viewer at a time: a connection from another address while it has one is someone
 		// else using the guest's launch link (remote_guest.go).
-		var isGuest bool
+		// A support session the same (remote_support.go).
+		var oneViewer bool
 		var conns int
 		var peerIP string
-		if err := m.a.DB.QueryRow(ctx, `select guest_link_id is not null, cardinality(conn_ids), coalesce(peer_ip, '') from remote_sessions
-			where id = $1::text::uuid`, s.id).Scan(&isGuest, &conns, &peerIP); err != nil {
+		if err := m.a.DB.QueryRow(ctx, `select guest_link_id is not null or support_request_id is not null, cardinality(conn_ids), coalesce(peer_ip, '')
+			from remote_sessions where id = $1::text::uuid`, s.id).Scan(&oneViewer, &conns, &peerIP); err != nil {
 			return err
 		}
-		if guestSecondViewer(isGuest, conns, peerIP, rep.IP) {
+		if guestSecondViewer(oneViewer, conns, peerIP, rep.IP) {
 			return m.kickGuestConn(ctx, s, rep)
 		}
 		// A connection number belongs to one connection at a time. If another session of this module still
@@ -647,8 +676,9 @@ func (m *module) remoteOpened(r *http.Request, src reportSource, rep remoteConnR
 				return err
 			}
 		}
-		// A guest session's viewer may come back from a new address while it has no connection (a reconnect).
-		_, err = m.a.DB.Exec(ctx, `update remote_sessions set peer_ip = case when guest_link_id is not null and cardinality(conn_ids) = 0
+		// A guest or support session's viewer may come back from a new address while it has no connection (a reconnect).
+		_, err = m.a.DB.Exec(ctx, `update remote_sessions set peer_ip = case when (guest_link_id is not null or support_request_id is not null)
+				and cardinality(conn_ids) = 0
 				then coalesce(nullif($4, ''), peer_ip) else coalesce(peer_ip, nullif($4, '')) end, `+rememberConn+`
 			where id = $1::text::uuid and status = $5 and (status <> 'ended' or coalesce(reconnect_until, ended_at + interval '1 hour') > now())`,
 			s.id, rep.ConnID, remoteMaxConns, rep.IP, s.status)
@@ -692,13 +722,14 @@ func (m *module) remotePeer(r *http.Request, src reportSource, rep remoteConnRep
 	default:
 		return nil
 	}
-	var peerIP, guestLinkID string
+	var peerIP, guestLinkID, supportID string
 	// The password stays (sealed): the device is kept armed with it while the session is connected, so a dropped
 	// connection can come back (remote_reconnect.go).
 	err = m.a.DB.QueryRow(ctx, `update remote_sessions set status = 'connected', connected_at = coalesce(connected_at, now()), ended_at = null,
 			reconnect_until = null, error = null, peer_name = coalesce(nullif($2, ''), peer_name), `+strings.ReplaceAll(strings.ReplaceAll(rememberConn, "$2", "$4"), "$3", "$5")+`
 		where id = $1::text::uuid and status = $3 and (status <> 'ended' or coalesce(reconnect_until, ended_at + interval '1 hour') > now())
-		returning coalesce(peer_ip, ''), coalesce(guest_link_id::text, '')`, s.id, peerName, s.status, rep.ConnID, remoteMaxConns).Scan(&peerIP, &guestLinkID)
+		returning coalesce(peer_ip, ''), coalesce(guest_link_id::text, ''), coalesce(support_request_id::text, '')`,
+		s.id, peerName, s.status, rep.ConnID, remoteMaxConns).Scan(&peerIP, &guestLinkID, &supportID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil // another report got there first
 	}
@@ -718,6 +749,11 @@ func (m *module) remotePeer(r *http.Request, src reportSource, rep remoteConnRep
 		Message: "Remote control " + verb + from, Data: map[string]any{"session_id": s.id, "peer_ip": peerIP, "peer_name": peerName}})
 	if effect == connConnect && guestLinkID != "" {
 		m.guestConnected(context.WithoutCancel(ctx), guestLinkID, s.id, peerIP)
+	}
+	if supportID != "" {
+		// The app keeps its password for the whole request: nothing to arm again.
+		m.supportConnected(context.WithoutCancel(ctx), supportID, s.id)
+		return nil
 	}
 	m.keepArmed(ctx, s.id)
 	return nil
@@ -777,10 +813,10 @@ func (m *module) remoteHeartbeat(w http.ResponseWriter, r *http.Request) error {
 				return err
 			}
 			// A session the server ended closes all its connections; a guest session also closes a second viewer's (kick_conns).
-			rows, err := m.a.DB.Query(r.Context(), `select distinct c from remote_sessions s join devices d on d.id = s.device_id,
+			rows, err := m.a.DB.Query(r.Context(), `select distinct c from remote_sessions s left join devices d on d.id = s.device_id,
 				unnest(case when s.disconnect_until > now() then s.conn_ids else '{}' end
 					|| case when s.kick_until > now() then s.kick_conns else '{}' end) as c
-				where (s.disconnect_until > now() or s.kick_until > now()) and `+remoteModuleMatch("$1", "$2"), src.moduleID, src.deviceID)
+				where (s.disconnect_until > now() or s.kick_until > now()) and `+remoteSourceMatch(src, "$1", "$2"), src.moduleID, src.target())
 			if err != nil {
 				return err
 			}
