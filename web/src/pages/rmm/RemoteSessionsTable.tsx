@@ -35,11 +35,13 @@ export function NoAnswerNote({ session }: { session: Pick<RemoteSession, "status
 export function useEndSession(onEnded?: () => void) {
   const { toast, confirm } = useFeedback();
   const invalidate = useInvalidate();
-  return async (s: Pick<RemoteSession, "id" | "status" | "device_name" | "support_request_id">) => {
+  return async (s: Pick<RemoteSession, "id" | "status" | "device_name" | "support_request_id" | "support">) => {
     const connected = s.status === "connected";
     if (s.support_request_id) {
+      const who = s.support?.person_name && s.support.computer_name ? `${s.support.person_name} on ${s.support.computer_name}`
+        : s.support?.person_name || s.device_name || "this computer";
       if (!(await confirm({
-        title: `End remote support for ${s.device_name ?? "this computer"}?`,
+        title: `End remote support for ${who}?`,
         message: "ITKJ Remote Viewer is disconnected within a few seconds, and the person's support code stops working. To help them again, make a new code.",
         confirmLabel: "End", danger: true,
       }))) return;
