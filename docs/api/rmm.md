@@ -99,7 +99,7 @@ volume_exclusions: [{volume, label, reason, excluded_at, excluded_by_name}]` (th
 | POST | `/rmm/devices/{id}/volume-exclusions` | Needs `devices.manage`. `{volume, reason}` takes a volume out of disk space monitoring -> `{ok, volume, resolved_alerts}`; again for a volume that is out already, it changes the reason. See "Volumes not monitored" |
 | DELETE | `/rmm/devices/{id}/volume-exclusions?volume=E:` | Needs `devices.manage`. Monitors the volume again from the device's next heartbeat -> `{ok, volume}`; 404 when it is monitored already |
 | POST | `/rmm/devices/{id}/actions` | `{action, params}` -> `{job_id, online}`. Actions: `reboot {delay_seconds,message}`, `shutdown`, `inventory`, `patch_scan`, `patch_install {ids?: device_patch ids}` (installs approved patches; `job_id` is 0), `av_scan {scan_type: quick|full|custom, path?}`, `av_update`, `av_threat_action {threat_key, action: remove|quarantine|allow}`, `av_enable {features?: [realtime_protection|behavior_monitoring|ioav_protection|cloud_protection|pua_protection|network_protection], all?: true}` (see below), `software_install {package, version?}`, `software_uninstall {package}`, `software_upgrade {packages[] | all: true}` (Chocolatey ids), `process_kill {pid}`, `list_processes` (job `result.processes: [{pid,name,user,cpu_percent,mem_bytes}]`) |
-| POST | `/rmm/devices/{id}/run` | `{script_id, variables?: {NAME: value}, run_as?: system|user, timeout_seconds?}` or ad hoc `{language: powershell|cmd|bash|python, content, name?, run_as?, variables?, timeout_seconds?}` -> `{job_id, online}` |
+| POST | `/rmm/devices/{id}/run` | `{script_id, variables?: {NAME: value}, run_as?: system|user, timeout_seconds?}` or ad hoc `{language: powershell|cmd|bash|python, content, name?, run_as?, variables?, files?: {NAME: "<library file ID>"}, timeout_seconds?}` -> `{job_id, online}`. `files` are library file variables (see "File library"), checked like a saved script's. |
 | GET | `/rmm/devices/{id}/encryption` | Disk encryption as last reported: `{reported, reported_at, supported, escrow, reason, volumes: [{mount_point, label, volume_type, protection, status, percent, method, locked, auto_unlock, capacity_gb, protectors[], recovery_key_ids[]}], keys: [recovery key rows], readiness, server_checks, can_enable, enable_job}`. Never contains a recovery password. The last four are about turning BitLocker on (see below) |
 | POST | `/rmm/devices/{id}/bitlocker` | Needs `devices.encrypt`. Turn BitLocker on for the Windows drive: `{mount_point?: "C:" (default: the Windows drive), encryption_method?: XtsAes128 (default) \| XtsAes256 \| Aes128 \| Aes256, used_space_only?: true, hardware_test?: false}` -> `201 {job_id, online}`. See "Turning BitLocker on" below |
 | GET | `/rmm/bitlocker/summary` | Windows drives per readiness state, for approved devices whose agent reports readiness: `{ready, blocked, protected, in_progress, pending_restart, servers, reasons}`. `servers` has the same counts for servers' drives whatever `role` says, so a list without servers can say how many it leaves out. `reasons` are the agent checks that fail on `blocked` drives, most drives first: `[{id, label, devices}]`. Filters: `client_id`, and `role`, `device_type`, `online` as for the list below (`reason` does not apply) |
@@ -378,6 +378,113 @@ permission ("See desktop previews"), which only administrators have until it is 
 | GET | `/rmm/devices/{id}/desktop-preview` | `{enabled, interval_minutes, notify_user, keep, online, supported (null while offline; false when the agent is too old), agent_version, state, items, pending_since}`. `state`: the agent's last report `{status: ok\|no_user\|locked\|disabled\|failed, message, user, reported_at}` or null. `items` (newest first, no pictures): `{id, captured_at, received_at, width, height, user, requested_by_name}`. `pending_since`: a Capture now still waiting for its answer. With previews off, deletes whatever was kept and returns `enabled: false` |
 | GET | `/rmm/devices/{id}/desktop-preview/{pid}/image` | The JPEG (`Cache-Control: private, no-store`). The first picture a technician opens for a device in each quarter hour is audited (`desktop_preview.view`) |
 | POST | `/rmm/devices/{id}/desktop-preview/capture` | Capture now -> `{request_id, requested_at}`. 400 when previews are off, 409 when the device is offline, waiting for approval, or its agent cannot take previews, 429 within 10 seconds of the last one. Audited (`desktop_preview.capture`) |
+
+## File library
+
+Files that devices receive: installers, tools, configuration files (design: `docs/plans/file-library.md`; the agent
+side is section 15 of `docs/agent-protocol.md`). Each file has numbered versions; one is current, and devices get the
+current one. Each file is available to all clients or to chosen clients; devices of other clients never get it.
+
+Permissions: reading the library and each file's devices needs **View devices** (`devices.view`). Uploading, adding
+versions, making a version current, changing a file, and deleting need **Manage the file library** (`library.edit`),
+which acts across clients, so technicians limited to selected clients never have it. Downloading a version's content
+needs `library.edit` or **Run on devices** (`devices.run`). Send now needs `devices.run`. Technicians limited to
+selected clients see files available to all clients or to one of their clients.
+
+File row (`GET /rmm/library`, and the top of `GET /rmm/library/{id}`):
+
+```json
+{ "id": 12, "name": "Acme installer", "file_name": "setup.exe", "description": "", "all_clients": false,
+  "clients": [{ "id": 3, "name": "Acme" }], "hidden": false, "is_zip": false, "unpack": "none", "unpack_path": null,
+  "current_version": { "id": 40, "version": 3, "size": 734003200, "sha256": "<hex>", "original_name": "AcmeSetup.exe",
+                       "note": "", "created_at": "...", "uploaded_by_name": "Pat", "current": true,
+                       "signature": null, "virustotal": null, "zip": null },
+  "version_count": 3, "used_by_count": 2, "devices": { "present": 40, "pending": 3, "failed": 1 },
+  "created_at": "...", "created_by_name": "Pat", "updated_at": "...", "updated_by_name": "Pat" }
+```
+
+- `file_name` is the name on the device: a file in `<IT folder>\Library`, or for an unpacked archive the folder name
+  there. Letters, digits, spaces, and `._-()+,` only (nothing a script interpreter would read as syntax), no leading or
+  trailing space, not ending in a dot,
+  not a reserved device name, at most 120 characters; unique across the library (case ignored).
+- `is_zip`: the current version is a zip archive (read from its content, not its name). `unpack` is `none` (keep the
+  file as it is), `library` (unpack into `<IT folder>\Library\<file_name>`), or `folder` (unpack into `unpack_path`).
+  Only a zip file may have `unpack` other than `none`; a file whose `unpack` is not `none` may only get zip versions.
+- `unpack_path` (`folder` only): a path with the IT folder's rules (see "IT folder" below), not inside `Library`;
+  unique across the library and not inside or around another file's `unpack_path` (case ignored).
+- `hidden`: only SYSTEM and Administrators can read it on devices (scripts that run as the signed-in user cannot).
+- `signature`: the Authenticode signature the first device that checked the version reported:
+  `{ status: "valid" | "unsigned" | "invalid" | "untrusted", signer, device_id, device_name, reported_at }`.
+- `virustotal`: null when no VirusTotal key is set (Administration › Settings › VirusTotal), otherwise
+  `{ state: "pending" | "found" | "not_found" | "unavailable", reason, malicious, suspicious, harmless, undetected,
+  fetched_at, link, flagged }`. Only the SHA-256 is sent to VirusTotal. `flagged` is true when `malicious` or
+  `suspicious` is at least 1. `not_found` (never seen) is not the same as clean.
+- `zip` (zip versions): `{ entries, unpacked_size, problem }`. `problem` names what makes the archive unsafe to unpack
+  (below); such a version can only be kept as a file.
+- `devices`: what agents reported: the file at the current version (`present`); waiting, downloading, or at an older
+  version (`pending`); and `failed`. Devices that should have it but have not reported it yet are not counted here; the
+  file's devices list shows them as `pending`.
+
+| Method | Path | Notes |
+|---|---|---|
+| GET | `/rmm/library` | `q` (name, file name, description, SHA-256 prefix), `client_id` (files available to that client), `limit`, `offset`, `sort` (`name`, `file_name`, `size`, `updated_at`, `-` for descending). |
+| GET | `/rmm/library/{id}` | The row plus `versions` (newest first, each shaped like `current_version`) and `used_by: [{ kind: "policy" \| "script" \| "task", id, name, detail }]`. |
+| POST | `/rmm/library/uploads` | Starts an upload: `{ name, size, expected_sha256? }` -> 201 `{ id, chunk_size, received: 0, size, expires_at }`. 413 `TooLarge` over 4 GiB; 507 `InsufficientStorage` when the server's disk would keep less than 2 GiB free. `expected_sha256` (a vendor's published hash) makes the upload fail when the content differs. |
+| GET | `/rmm/library/uploads/{uid}` | `{ id, received, size, expires_at }`, to resume. Only the technician who started it. |
+| PUT | `/rmm/library/uploads/{uid}?offset=n` | The next chunk as the raw body (`application/octet-stream`), at most `chunk_size` (8 MiB) bytes, `offset` equal to `received` (409 `WrongOffset` with `received` otherwise). -> `{ received }`. An upload not finished within 24 hours of its last chunk is deleted. |
+| DELETE | `/rmm/library/uploads/{uid}` | Cancels it. |
+| POST | `/rmm/library` | `{ upload_id*, name*, file_name?, description?, all_clients, client_ids[], hidden?, unpack?, unpack_path?, note?, confirm_flagged? }` -> 201 the file with its first version. `file_name` defaults to the uploaded name (cleaned). The server checks the whole upload: size, SHA-256 (and `expected_sha256`), and for a zip every entry (below). 422 `ZipRefused` names the first entry it refused and why; 409 `Flagged` with the `virustotal` result when VirusTotal flags it and `confirm_flagged` is not true. A refused setting, archive, or flag keeps the upload, so the same `upload_id` can be sent again; a SHA-256 other than `expected_sha256` discards it. |
+| PATCH | `/rmm/library/{id}` | `name, file_name, description, all_clients, client_ids, hidden, unpack, unpack_path`. Devices follow at their next policy refresh (a renamed file is placed under the new name and the old one removed). |
+| DELETE | `/rmm/library/{id}` | 409 `InUse` with `used_by` while a policy, script, or scheduled task names it. Devices delete it at their next sync. |
+| POST | `/rmm/library/{id}/versions` | `{ upload_id*, note?, make_current? (default true), confirm_flagged? }` -> 201 the version. 409 `Flagged` (the upload is kept) when it is to be made current, VirusTotal flags it, and `confirm_flagged` is not true; a version that is not made current is stored without that check, which making it current does later. |
+| POST | `/rmm/library/{id}/versions/{vid}/current` | `{ confirm_flagged? }`. Makes an older (or not yet current) version current -> the file. 409 `Flagged` with the `virustotal` result when VirusTotal flags it and `confirm_flagged` is not true. |
+| DELETE | `/rmm/library/{id}/versions/{vid}` | Deletes a version that is not current. |
+| GET | `/rmm/library/{id}/versions/{vid}/download` | The content as an attachment, with `X-Kajigger-SHA256`. Audited. |
+| GET | `/rmm/library/{id}/versions/{vid}/entries` | A zip version's entries: `{ items: [{ path, size }], total }` (`limit`, `offset`). |
+| POST | `/rmm/library/{id}/versions/{vid}/virustotal` | Looks the version up again (counts against the VirusTotal quota) -> the `virustotal` object. |
+| GET | `/rmm/library/{id}/devices` | `client_id`, `state` (`present`, `pending`, `failed`), `limit`, `offset`. Rows: `device_id, device_name, client_id, client_name, online, state, version_id, version, error, path, sources[], checked_at, last_used_at, agent_supported, kept_by_policy`. Lists devices whose policy keeps it and devices that reported it; one that has not reported it yet is `pending`. |
+| POST | `/rmm/library/{id}/send` | `{ device_ids[] }` (at most 500) -> `{ queued, skipped: [{ device_id, device_name, reason }] }`. Queues `library_fetch` for the current version; devices of clients outside the file's scope, agents older than 0.1.38, and unapproved devices are skipped with the reason. |
+| GET | `/rmm/devices/{id}/library` | The device's IT folder and library files as its agent last reported them: `{ supported, configured_folder, folder: { configured, path, state, detail, writable_by_others[] } \| null, files: [{ file_id, name, file_name, version_id, version, current, path, state, error, sources[], checked_at, last_used_at, updated_at }], foreign: [], reported_at }`. `configured_folder` is the folder the server gives the device's client. |
+
+**Versions.** A new version is current unless `make_current` is false. The newest five versions of each file are
+kept (the current one always, and any version a queued or running job names); older ones are deleted when a new one
+is added. Equal content is stored once.
+
+**Zip archives** (`is_zip`): the server refuses an archive with an entry that has an absolute path, a drive, a `..`
+segment, a `:`, a reserved device name, a segment ending in a dot or space, a control character, a link, encryption, a
+method other than stored or deflate, a name that differs from another only by case; with more than 20,000 entries,
+more than 16 GiB unpacked, or a relative path over 200 characters.
+
+**Uses.** Policies keep files on devices with the `files` section: `files: [{ id, file_id, disabled? }]` (merged by `id`
+like the other lists). Scripts name files with variables of type `file` (`Library file`), whose `default` and values
+are a library file's ID as text (`"12"`); on the device the variable holds the file's path (or an unpacked archive's
+folder). A run on a device whose client is outside the file's scope fails with 400 naming the file; a device whose
+agent is older than 0.1.38 answers 409 `AgentTooOld`. Scheduled and condition runs record such a job as failed with
+that reason.
+
+**Audit:** `library_file` records for create, update (what changed, including the client list before and after),
+delete, `upload_version` (with the SHA-256), `make_current`, `delete_version`, `download`, and `send`.
+
+### IT folder
+
+The folder devices keep library files in (`Library` inside it) and the MSP's own tools and logs, created and locked on
+every device. Default `%ProgramData%\ITKJ`.
+
+| Method | Path | Notes |
+|---|---|---|
+| GET | `/rmm/it-folder` | `{ path, default, clients: [{ client_id, client_name, path }] }` (clients with their own folder). |
+| PUT | `/rmm/it-folder` | Admin. `{ path }`; empty sets the default. |
+| PUT | `/rmm/clients/{id}/it-folder` | Admin. `{ path }`; empty or null removes the client's own folder. -> `{ client_id, path, effective }`. |
+
+A path is on a local drive (`C:\IT`) or starts with `%SystemDrive%`, `%ProgramData%`, or `%ProgramFiles%` (other
+variables are refused). The agent locks the folder and resets permissions below it, so system folders are refused
+(400 with the reason): network and device paths, a drive root, `%ProgramData%` and `%ProgramFiles%` themselves (and
+`C:\ProgramData`, `C:\Program Files`, `C:\Program Files (x86)`), `Windows`, `Users`, `Recovery`, `Boot`, `EFI`,
+`PerfLogs`, `System Volume Information`, and names starting with `$` at a drive root, and anything below them; the
+agent's program and data folders (`%ProgramFiles%\ITKJ`, `%ProgramFiles%\ITKJ-Remote`, `Endpoint Agent` in
+`%ProgramData%\ITKJ`) and below; relative paths, `..`, segments ending in a dot or space, reserved device names,
+`<>:"|?*%` and control characters, and paths over 200 characters. Every device's policy carries its folder, so changes
+reach devices at once.
 
 ## Custom fields
 

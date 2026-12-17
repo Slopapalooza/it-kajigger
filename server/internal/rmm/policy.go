@@ -196,6 +196,9 @@ type PolicyConfig struct {
 	// Jit is the JIT admin module (docs/jit-admin.md 4.1): whether devices get it, and whether it offers QR
 	// technician sign-in. The agent's "jit" key is built from it by applyJit.
 	Jit jitPolicy `json:"jit"`
+	// Files are library files devices under the policy keep (filelib.go). The agent's "library" key is built from
+	// them by applyLibrary.
+	Files []PolicyFile `json:"files"`
 }
 
 // effectivePolicy is a resolved policy for one device.
@@ -273,10 +276,12 @@ const deviceFolderSQL = `coalesce(d.folder_id, (select f.id from device_folders 
 // resolvePolicy merges the policies on the device's folder levels, then its overrides.
 func (m *module) resolvePolicy(ctx context.Context, deviceID int64) (*effectivePolicy, error) {
 	var folderID *int64
+	var clientID int64
 	var rawOverrides []byte
 	var class, osFamily, arch, agentVersion string
 	err := m.a.DB.QueryRow(ctx, `select `+deviceFolderSQL+`, `+deviceClassSQL+`, d.policy_overrides, d.os_family, coalesce(d.arch, ''),
-		coalesce(d.agent_version, '') from devices d where d.id = $1`, deviceID).Scan(&folderID, &class, &rawOverrides, &osFamily, &arch, &agentVersion)
+		coalesce(d.agent_version, ''), d.client_id from devices d where d.id = $1`, deviceID).Scan(&folderID, &class, &rawOverrides, &osFamily, &arch,
+		&agentVersion, &clientID)
 	if err != nil {
 		return nil, err
 	}
@@ -304,6 +309,8 @@ func (m *module) resolvePolicy(ctx context.Context, deviceID int64) (*effectiveP
 	m.applyRemote(ctx, ep, deviceID, osFamily, arch)
 	// So does the JIT module's build, and on the agent's version (which builds it can install).
 	m.applyJit(ctx, ep, osFamily, arch, agentVersion)
+	// And the file library: the client's IT folder and the files available to the client (section 15.2).
+	m.applyLibrary(ctx, ep, clientID)
 	return ep, nil
 }
 

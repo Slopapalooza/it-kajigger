@@ -173,7 +173,7 @@ func TestReview3ScriptSecrets(t *testing.T) {
 	// ---- job payload: sealed in the jobs table, opened for the agent
 	s, err := m.loadScript(ctx, scriptID)
 	mustDo(t, err)
-	spec, err := m.scriptJob(s, 1, map[string]string{"PASSWORD": first["PASSWORD"], "DOMAIN": "corp"}, "", false)
+	spec, err := m.scriptJob(context.Background(), s, 1, map[string]string{"PASSWORD": first["PASSWORD"], "DOMAIN": "corp"}, "", false)
 	mustDo(t, err)
 	payload, _ := json.Marshal(spec.Payload)
 	if strings.Contains(string(payload), "hunter2") {

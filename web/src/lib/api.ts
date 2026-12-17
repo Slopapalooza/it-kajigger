@@ -7,18 +7,22 @@ export class ApiError extends Error {
   status: number;
   code?: string;
   fields?: Record<string, unknown>;
-  constructor(status: number, message: string, code?: string, fields?: Record<string, unknown>) {
+  /** The whole error body, for answers that carry more than a message (a 409 that lists what still uses a record). */
+  body?: Record<string, unknown>;
+  constructor(status: number, message: string, code?: string, fields?: Record<string, unknown>, body?: Record<string, unknown>) {
     super(message);
     this.status = status;
     this.code = code;
     this.fields = fields;
+    this.body = body;
   }
 }
 
 export type List<T> = { items: T[]; total: number };
 export type Query = Record<string, string | number | boolean | null | undefined>;
 
-type Options = { method?: string; body?: unknown; query?: Query; signal?: AbortSignal; form?: FormData };
+/** `raw` sends bytes as they are (`application/octet-stream`), for chunked uploads. */
+type Options = { method?: string; body?: unknown; query?: Query; signal?: AbortSignal; form?: FormData; raw?: Blob };
 
 export function qs(query?: Query): string {
   if (!query) return "";
@@ -56,6 +60,9 @@ export async function api<T = unknown>(path: string, opts: Options = {}): Promis
   let body: BodyInit | undefined;
   if (opts.form) {
     body = opts.form;
+  } else if (opts.raw) {
+    headers["Content-Type"] = "application/octet-stream";
+    body = opts.raw;
   } else if (opts.body !== undefined) {
     headers["Content-Type"] = "application/json";
     body = JSON.stringify(opts.body);
@@ -92,7 +99,7 @@ export async function api<T = unknown>(path: string, opts: Options = {}): Promis
     if (res.status === 503 && data?.code === "maintenance") {
       window.dispatchEvent(new Event("kj:maintenance")); // the banner picks it up
     }
-    throw new ApiError(res.status, data?.error ?? `Request failed (${res.status})`, data?.code, data?.fields);
+    throw new ApiError(res.status, data?.error ?? `Request failed (${res.status})`, data?.code, data?.fields, data && typeof data === "object" ? data : undefined);
   }
   return data as T;
 }
@@ -103,6 +110,8 @@ api.patch = <T = unknown>(path: string, body: unknown) => api<T>(path, { method:
 api.put = <T = unknown>(path: string, body: unknown) => api<T>(path, { method: "PUT", body });
 api.del = <T = unknown>(path: string, query?: Query) => api<T>(path, { method: "DELETE", query });
 api.upload = <T = unknown>(path: string, form: FormData) => api<T>(path, { method: "POST", form });
+/** PUT of raw bytes (one chunk of an upload), with the CSRF header like every other write. */
+api.putRaw = <T = unknown>(path: string, data: Blob, query?: Query, signal?: AbortSignal) => api<T>(path, { method: "PUT", raw: data, query, signal });
 
 export function errorMessage(e: unknown): string {
   if (e instanceof ApiError) {

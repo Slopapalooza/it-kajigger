@@ -45,6 +45,7 @@ var Permissions = []Permission{
 	{Key: "recovery_keys.reveal", Group: "Devices", Label: "Reveal recovery keys", Help: "Show BitLocker recovery keys.", Write: true},
 	{Key: "devices.encrypt", Group: "Devices", Label: "Turn on BitLocker", Help: "Turn on BitLocker drive encryption. The recovery key is stored here before encryption starts.", Write: true},
 	{Key: "automation.edit", Group: "Devices", Label: "Edit automation", Help: "Scripts, policies, scheduled tasks, patch rules, and custom fields. These apply across clients.", Write: true, AllClients: true},
+	{Key: "library.edit", Group: "Devices", Label: "Manage the file library", Help: "Upload files and new versions, choose which clients get them, and delete them. Scripts may run these files as SYSTEM on devices.", Write: true, AllClients: true},
 
 	{Key: "netbox.view", Group: "Infrastructure", Label: "View infrastructure", Help: "Sites, racks, devices, IPAM, and the rest in NetBox."},
 	{Key: "netbox.edit", Group: "Infrastructure", Label: "Edit infrastructure", Help: "Create, change, and delete NetBox records.", Write: true},

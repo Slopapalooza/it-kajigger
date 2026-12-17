@@ -387,11 +387,24 @@ pub async fn run_script(ctx: &JobCtx) -> JobResult {
     let Some(language) = Language::parse(&payload.language) else {
         return JobResult::failed(format!("unsupported script language {:?}", payload.language));
     };
-    let env = match validate_variables(&payload.variables) {
+    let mut env = match validate_variables(&payload.variables) {
         Ok(e) => e,
         Err(e) => return JobResult::failed(e),
     };
-    run_file(ctx, language, &payload.content, env).await
+    // Library files (protocol section 15.3): placed and checked before the script starts, and held until it ends.
+    let files = match crate::library::for_script(ctx, &payload.files, &payload.variables).await {
+        Ok(f) => f,
+        Err(r) => return r,
+    };
+    if !ctx.core.safe.is_enabled() {
+        env.extend(ctx.core.library.script_env());
+    }
+    if let Some(files) = &files {
+        env.extend(files.env.iter().cloned());
+    }
+    let result = run_file(ctx, language, &payload.content, env).await;
+    drop(files);
+    result
 }
 
 #[cfg(test)]
@@ -704,6 +717,93 @@ mod tests {
             assert_eq!(frames.last().expect("final").status, JobStatus::Failed);
         }
         assert_eq!(leftover_scripts(&core), 0);
+        testing::cleanup(&core);
+    }
+
+    fn library_file(variable: &str, hidden: bool) -> serde_json::Value {
+        json!({ "variable": variable, "file_id": 12, "version_id": 40, "name": "setup.exe", "sha256": "ab".repeat(32),
+                "size": 10, "hidden": hidden, "unpack": "none" })
+    }
+
+    /// Scripts that name library files (protocol section 15.3): a broken `files` list fails as an invalid payload,
+    /// safe mode refuses them, and nothing runs.
+    #[tokio::test]
+    async fn scripts_naming_library_files_are_checked_before_anything_runs() {
+        let error = |frames: &[JobUpdate]| frames.last().and_then(|f| f.error.clone()).unwrap_or_default();
+        let core = testing::core(false);
+        for (files, variables, expected) in [
+            (
+                json!([library_file("Mode", false)]),
+                json!({"Mode": "x"}),
+                "both a variable and a library file",
+            ),
+            (
+                json!([library_file("mode", false)]),
+                json!({"MODE": "x"}),
+                "both a variable and a library file",
+            ),
+            (
+                json!([library_file("A", false), library_file("a", false)]),
+                json!({}),
+                "names two library files",
+            ),
+            (json!([library_file("ITKJ_LIBRARY", false)]), json!({}), "reserved"),
+            (json!([library_file("BAD-NAME", false)]), json!({}), "not valid"),
+            (
+                json!((0..21)
+                    .map(|i| library_file(&format!("F{i}"), false))
+                    .collect::<Vec<_>>()),
+                json!({}),
+                "at most 20",
+            ),
+        ] {
+            let payload = json!({ "language": "cmd", "content": "echo ran", "variables": variables, "files": files });
+            let (frames, output) = run(&core, job(10, "script", payload)).await;
+            assert_eq!(frames.last().expect("final").status, JobStatus::Failed);
+            let text = error(&frames);
+            assert!(
+                text.starts_with("invalid payload: ") && text.contains(expected),
+                "{text}"
+            );
+            assert!(!output.contains("ran"), "{output}");
+        }
+        // A file entry of the wrong shape is an invalid payload too, without repeating the value.
+        let payload =
+            json!({ "language": "cmd", "content": "echo ran", "files": [{ "variable": "A", "file_id": "x" }] });
+        let (frames, _) = run(&core, job(11, "script", payload)).await;
+        assert!(error(&frames).starts_with("invalid payload"), "{}", error(&frames));
+        // A hidden file cannot be given to a script that runs as the signed-in user.
+        let mut as_user = job(
+            12,
+            "script",
+            json!({ "language": "cmd", "content": "echo ran",
+                                                     "files": [library_file("Installer", true)] }),
+        );
+        as_user.run_as = WireRunAs::User;
+        let (frames, _) = run(&core, as_user).await;
+        assert!(error(&frames).contains("hidden from users"), "{}", error(&frames));
+        testing::cleanup(&core);
+
+        let safe = testing::core(true);
+        let payload = json!({ "language": "cmd", "content": "echo ran", "files": [library_file("Installer", false)] });
+        let (frames, output) = run(&safe, job(13, "script", payload)).await;
+        assert_eq!(error(&frames), kajigger_common::protocol::SAFE_MODE_REFUSAL);
+        assert!(!output.contains("ran"), "{output}");
+        assert_eq!(leftover_scripts(&safe), 0);
+        testing::cleanup(&safe);
+    }
+
+    /// Without the IT folder (no policy has named one yet) a script naming a file fails, naming the file.
+    #[tokio::test]
+    async fn a_library_file_without_an_it_folder_fails_the_job() {
+        let core = testing::core(false);
+        let payload = json!({ "language": "cmd", "content": "echo ran", "files": [library_file("Installer", false)] });
+        let (frames, output) = run(&core, job(14, "script", payload)).await;
+        let last = frames.last().expect("final");
+        assert_eq!(last.status, JobStatus::Failed);
+        let text = last.error.clone().unwrap_or_default();
+        assert!(text.starts_with("setup.exe could not be placed"), "{text}");
+        assert!(!output.contains("ran"), "{output}");
         testing::cleanup(&core);
     }
 }

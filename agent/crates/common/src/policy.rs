@@ -35,6 +35,22 @@ pub struct PolicyConfig {
     /// Parsed strictly like `remote`: a section that does not parse refuses the whole policy, so a damaged
     /// document can never read as "turned off" and remove the module.
     pub jit: JitPolicy,
+    /// The IT folder and the library files the device keeps (section 15.2). `None` when the section is absent (a
+    /// server from before the file library): the agent then changes nothing it placed and makes no IT folder.
+    /// Parsed strictly: a section that does not parse refuses the whole policy, so a damaged document can never
+    /// read as "no files" and delete them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub library: Option<LibraryPolicy>,
+}
+
+/// Policy section `library` (section 15.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct LibraryPolicy {
+    /// The IT folder as the setting reads (`%ProgramData%\\ITKJ`); the agent expands and checks it (section 15.1).
+    pub folder: String,
+    /// The files the device's policies keep on it, each at its current version.
+    pub files: Vec<crate::protocol::LibraryFileEntry>,
 }
 
 /// Desktop previews (section 13): a picture of the console session's screen every few minutes. Off unless the
@@ -752,6 +768,49 @@ mod tests {
         // null counts as absent.
         let p = PolicyConfig::from_value(&json!({"jit": {"enabled": true, "package": null}})).expect("null package");
         assert!(p.jit.enabled && p.jit.package.version.is_empty());
+    }
+
+    #[test]
+    fn library_section_is_absent_unless_sent_and_strict() {
+        let p = PolicyConfig::from_value(&json!({})).expect("empty");
+        assert_eq!(
+            p.library, None,
+            "an older server sends no section: nothing placed is touched"
+        );
+        let p = PolicyConfig::from_value(&json!({"library": null})).expect("null");
+        assert_eq!(p.library, None);
+
+        let p = PolicyConfig::from_value(&json!({"library": {
+            "folder": "%ProgramData%\\ITKJ",
+            "files": [
+                { "file_id": 12, "version_id": 40, "name": "setup.exe", "sha256": "ab", "size": 734003200,
+                  "hidden": false, "unpack": "none" },
+                null,
+                { "file_id": 14, "version_id": 44, "name": "Scanner", "sha256": "cd", "size": 5242880,
+                  "hidden": true, "unpack": "folder", "path": "%ProgramFiles%\\Acme Scanner" }
+            ]
+        }}))
+        .expect("library");
+        let library = p.library.expect("section");
+        assert_eq!(library.folder, "%ProgramData%\\ITKJ");
+        assert_eq!(library.files.len(), 2);
+        assert!(library.files[1].hidden && library.files[1].unpack == "folder");
+        // `files: []` keeps nothing by policy, which is not the same as no section.
+        let p = PolicyConfig::from_value(&json!({"library": {"folder": "C:\\IT", "files": []}})).expect("none kept");
+        assert!(p.library.is_some_and(|l| l.files.is_empty()));
+
+        // A damaged section refuses the whole policy: it must never read as "no files" and delete them.
+        assert!(PolicyConfig::from_value(&json!({"library": "on"})).is_err());
+        assert!(PolicyConfig::from_value(&json!({"library": {"files": "all"}})).is_err());
+        assert!(PolicyConfig::from_value(&json!({"library": {"files": [{"file_id": 1}]}})).is_err());
+        assert!(PolicyConfig::from_value(
+            &json!({"library": {"files": [{"file_id": 1, "version_id": 2, "name": "a", "sha256": "", "size": -1}]}})
+        )
+        .is_err());
+        // The document round-trips.
+        let p = PolicyConfig::from_value(&json!({"library": {"folder": "C:\\IT", "files": []}})).expect("again");
+        let again = PolicyConfig::from_value(&serde_json::to_value(&p).expect("to value")).expect("parse");
+        assert_eq!(again, p);
     }
 
     #[test]

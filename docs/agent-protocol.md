@@ -28,10 +28,12 @@ Response `200`:
 
 ```json
 { "device_id": 42, "device_key": "kjd_42_<43 url-safe chars>", "approval": "approved | pending", "server_time": "...",
-  "signing": { "install_trust": false, "publishers": [ ... ], "list": { ... } } }
+  "signing": { "install_trust": false, "publishers": [ ... ], "list": { ... } }, "it_folder": "%ProgramData%\\ITKJ" }
 ```
 
 - `signing` is the publisher list of section 10, so `itkj-agent install` pins it before the agent first connects.
+- `it_folder` is the IT folder for the device's client (section 15.1), which `itkj-agent install` creates and locks
+  before the service starts.
 - The request carries exactly one of `deploy_id` and `token`:
   - `deploy_id` is the deployment ID of a client root or a folder: a GUID that every client and folder has, which never
     changes and is not a secret. A client root's ID places a new device by its class (the deepest folder whose
@@ -108,7 +110,9 @@ recursive delete as a plain one.
 `software_replace` (agent 0.1.34 and later) means the agent runs the `software_replace` job (section 3); the server
 creates that job only for an agent that announced it, or, while the device is offline, whose last reported version is
 0.1.34 or later. `choco_business` (agent 0.1.35 and later) means the agent applies the `chocolatey` settings that
-Chocolatey jobs carry (section 3); older agents ignore them.
+Chocolatey jobs carry (section 3); older agents ignore them. `file_library` (agent 0.1.38 and later) means the agent
+keeps the IT folder and library files (section 15): it reads the policy's `library` section, the `files` of `script`
+jobs, and runs `library_fetch`. The server sends jobs that name library files only to agents that announced it.
 
 `safe_mode` is true when the agent runs with `--safe` (development): it reports inventory and runs scripts but
 refuses anything that changes system protection or installs software (see section 5).
@@ -134,7 +138,7 @@ heartbeat to the next. The agent leaves out volumes Windows reports as removable
 **`inventory`** (one frame per section; sent after `welcome`, then every `inventory_minutes`, and after any job that changes it)
 
 ```json
-{ "type": "inventory", "section": "system | remote | jit | software | patches | antivirus | threats | encryption", "data": { } }
+{ "type": "inventory", "section": "system | remote | jit | software | patches | antivirus | threats | encryption | library", "data": { } }
 ```
 
 `data` per section:
@@ -247,7 +251,7 @@ password only through an audited request (see `docs/api/rmm.md`).
 **`event`** (things the agent noticed on its own)
 
 ```json
-{ "type": "event", "kind": "threat_detected | condition | isolation_changed | user_logon | agent_updated | agent_update | reboot_initiated | server_address",
+{ "type": "event", "kind": "threat_detected | condition | isolation_changed | user_logon | agent_updated | agent_update | reboot_initiated | server_address | library",
   "severity": "info | success | warning | error", "message": "human-readable", "data": { } }
 ```
 
@@ -260,6 +264,7 @@ Required `data` by kind:
 - `threat_detected`: `{ "threat_key": "...", "name": "...", "severity": "..." }`
 - `server_address` (section 2.5): `{ "state": "moved" | "waiting" | "failed" | "reverted", "from": "<url>", "to": "<url>", "error": "..." }`
   (`error` only with `failed` and `reverted`).
+- `library` (section 15.7): `{ "action": "...", "file_id": 12, "version_id": 40, "name": "...", "path": "...", "detail": "..." }`.
 
 Heartbeats also carry `"policy_version": <int>` (the version the agent has applied).
 
@@ -562,7 +567,7 @@ is for test setups (`install --allow-http`, section 8).
 
 | kind | payload | notes |
 |---|---|---|
-| `script` | `{ language: "powershell"\|"cmd"\|"python"\|"bash", content, variables: {NAME: "value"} }` | Written to a temp file, run with the variables as environment variables, deleted afterward. PowerShell runs with `-NoProfile -NonInteractive -ExecutionPolicy Bypass`. Exit code 0 = success. |
+| `script` | `{ language: "powershell"\|"cmd"\|"python"\|"bash", content, variables: {NAME: "value"}, files: [...] }` | Written to a temp file, run with the variables as environment variables, deleted afterward. PowerShell runs with `-NoProfile -NonInteractive -ExecutionPolicy Bypass`. Exit code 0 = success. `files` (agents with `file_library`) names library files the script uses; each is placed and checked first and its path set as a variable (section 15.3). |
 | `software_install` | `{ package, version?, params? }` | Chocolatey. The agent installs Chocolatey first if it is missing. Followed by `software` inventory. |
 | `software_uninstall` | `{ package }` | Chocolatey. Followed by `software` inventory. |
 | `software_upgrade` | `{ packages: ["id"], all: false }` | `choco upgrade`. Followed by `software` and `patches` inventory. |
@@ -580,6 +585,7 @@ is for test setups (`install --allow-http`, section 8).
 | `process_kill` | `{ pid }` | |
 | `list_processes` | `{ }` | Final `result`: `{ processes: [{pid, name, user, cpu_percent, mem_bytes}] }`. |
 | `uninstall_agent` | `{ }` | Removes the service, tray, and data, after sending the final update. |
+| `library_fetch` | `{ files: [...] }` | Places library files ahead of time (section 15.3). At most 100 files. |
 | `bitlocker_enable` | `{ mount_point: "C:", encryption_method: "XtsAes128"\|"XtsAes256"\|"Aes128"\|"Aes256", used_space_only: true, hardware_test: false }` | Turns BitLocker on for the Windows drive, recovery key first (section 3.2). Final `result`: `{ mount_point, protector_id, status, protection, percent, method, used_space_only, restart_required }`. Followed by `encryption` inventory. |
 
 `run_as: "user"` runs the process in the active console session with the signed-in user's token
@@ -756,7 +762,8 @@ reporting the old `policy_version`. Keys the agent does not know are ignored; `a
   "lockdown": { ...4.1... },
   "conditions": [ ...4.3, agent-evaluated types only... ],
   "desktop_preview": { ...section 13, present only while previews are on... },
-  "jit": { ...section 14.1, present only while the JIT admin module is on... }
+  "jit": { ...section 14.1, present only while the JIT admin module is on... },
+  "library": { ...section 15.2... }
 }
 ```
 
@@ -934,9 +941,10 @@ The agent checks these once a minute and sends an `event` with `kind: "condition
 
 `itkj-agent run --safe` is for development on a machine you care about. In safe mode the agent refuses the
 job kinds `software_install`, `software_uninstall`, `software_upgrade`, `software_replace`, `patch_install`, `av_threat_action`,
-`av_enable`, `reboot`, `shutdown`, `process_kill`, `uninstall_agent`, and `bitlocker_enable` with
+`av_enable`, `reboot`, `shutdown`, `process_kill`, `uninstall_agent`, `bitlocker_enable`, and `library_fetch` with
 `status: "failed", error: "refused: agent is in safe mode"`, never changes Defender preferences, and never
-touches the firewall. Scripts still run, as the user who started the agent.
+touches the firewall. Scripts still run, as the user who started the agent, except scripts that name library files
+(section 15), which are refused the same way.
 
 ## 6. HTTP endpoints
 
@@ -947,6 +955,7 @@ touches the firewall. Scripts still run, as the user who started the agent.
 | `GET /agent/v1/whoami` | device key | `{ "device_id": 42 }`: the device the key belongs to. Agents call it at a new server address before they move there (section 2.5). `401` as for the WebSocket. |
 | `POST /agent/v1/tickets` | device key | Help request from the tray. `multipart/form-data` with fields `subject`, `description`, `user_name`, `user_email` (optional), `phone` (optional) and an optional file part `screenshot` (PNG or JPEG, at most 10 MiB). Response: `{ "ticket_id": 7, "number": 1007 }`. The server keeps at most 300 bytes of `subject`, 20,000 of `description`, 200 of `user_name` and of `user_email`, and 60 of `phone`; text outside ASCII takes more than one byte a character, so it can end up shorter than the agent's limits (section 7). |
 | `GET /agent/v1/download/{component}?os=&arch=&version=` | none | A build file: `agent`, `tray`, `remote` (the ITKJ Remote installer for devices), `viewer` (ITKJ Remote Viewer for technicians), or one of the JIT admin module's programs `jit_broker`, `jit_ui`, `jit_credprov` (the last is a DLL, served as `itkj_jit_credprov.dll`), with `X-Kajigger-Version` and `X-Kajigger-SHA256` headers. Without `version`, the newest published build, skipping an agent build whose rollout has halted (what the install script uses); with it, exactly that version (what updates use) or `404`. `404` too when no build is published. |
+| `GET /agent/v1/library/{version_id}` | device key | A library file's content, with `X-Kajigger-SHA256` and `Range` support (section 15.4). `403` `not_in_scope`, `404`. |
 | `GET /agent/v1/install.ps1` | none | Bootstrap script: downloads the agent and runs `itkj-agent.exe install --server <url> --deploy <deployment ID>`. Takes `-Deploy` (or `-Token` for an enrollment token), `-AllowHttp`, and `-Force`. Where the agent's service (`ITKJEndpointAgent`, or `KajiggerAgent` from before the rename) already exists, the script says so and returns without downloading or changing anything; `-Force` installs anyway, which replaces the agent and enrolls it again. |
 
 ## 7. Tray helper and help requests
@@ -2186,3 +2195,218 @@ not know either; what this section describes starts with 0.1.26 and is not relea
   because the server refuses work based on it and the agent is not trusted for authorization.
 - **Relay.** Unchanged. The module's frames are payloads like any other: the agent reads none of them, and the pipe and
   WebSocket limits are the same.
+
+## 15. File library and IT folder
+
+The file library delivers files that technicians upload to the server (installers, tools, configuration files) to the
+devices of the clients that should have them, into a folder that only SYSTEM and Administrators can change. A script
+names a file through a variable and gets its path; the agent checks the file against the SHA-256 the server recorded
+before the script starts and holds it so nothing can change it while the script runs. Agents that support it list
+`file_library` in `capabilities` (agent 0.1.38 and later). The server sends `script` jobs that name library files and
+`library_fetch` jobs only to agents that announced it (for an offline device: whose last reported version is 0.1.38 or
+later). Everything here applies only while the device is approved, and not in safe mode (section 5): there the agent
+creates no IT folder, places no file, and refuses jobs that name library files (`refused: agent is in safe mode`).
+
+### 15.1 The IT folder
+
+The IT folder is a folder the MSP chooses (Administration › Settings › IT folder, which a client can override), by
+default `%ProgramData%\ITKJ`. The agent keeps library files in its `Library` subfolder; the rest of the IT folder is the
+MSP's own (logs, tools) and gets the same rules.
+
+- **How the agent learns it.** The enrollment answer (section 1) carries `"it_folder": "%ProgramData%\\ITKJ"`, so
+  `itkj-agent install` creates it before the service starts. Every policy carries it as `library.folder` (15.2), so
+  installed agents create it when they first apply a policy after updating. The value is not expanded by the server.
+- **Allowed values.** A path on a local drive (`C:\IT`), or one that starts with `%SystemDrive%`, `%ProgramData%`, or
+  `%ProgramFiles%` (case ignored), which the agent expands from its own environment. After expansion it must be an
+  absolute path on a fixed local drive and must not be: a drive root, a network or device path (`\\server\share`,
+  `\\?\`, `\\.\`), under `%SystemRoot%`, under the profiles folder (`C:\Users`), `%ProgramData%`, `%ProgramFiles%`, or
+  `%ProgramFiles(x86)%` itself (a folder inside them is fine), a folder at the root of a drive that Windows uses
+  (`Windows`, `Users`, `Recovery`, `Boot`, `EFI`, `PerfLogs`, `System Volume Information`, any name starting with `$`)
+  or anything under one, the agent's program folders (`%ProgramFiles%\ITKJ`, `%ProgramFiles%\ITKJ-Remote`) or under
+  them, the agent's data folder (`%ProgramData%\ITKJ\Endpoint Agent`) or under it, over 200 characters, or a path with a
+  `..` segment, a segment that ends in a dot or a space, a reserved device name (`CON`, `NUL`, `COM1`...), or one of
+  `<>:"|?*%` and control characters (besides the drive's colon). The agent locks the folder it is given and resets the
+  permissions below it, so a folder Windows or other programs depend on must never be accepted. The server refuses such values when they are saved;
+  the agent checks again and, for a value it refuses, reports `folder.state: "problem"` (15.6) and places nothing.
+- **Rules.** The IT folder and `Library` have a protected DACL (inheritance from above is broken): SYSTEM and
+  Administrators full control, Users read and execute (`D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)`),
+  owner Administrators. A program run from them cannot be made to load a DLL a standard user put beside it, because
+  no standard user can write there. `%ProgramData%\ITKJ`, the default, is the agent's vendor folder: `install` and every
+  service start already give it these rules (section 8), and the service's start check looks only at that folder
+  itself and inside `Endpoint Agent`, so nothing the MSP keeps in the IT folder can stop the service.
+- **Creating it.** A missing folder (and missing parents) is created with these rules from the first moment. The whole
+  path must then pass the trust check of section 3 (no link or junction on the way, no folder above it that anyone but
+  SYSTEM, Administrators, and TrustedInstaller can rename or change); otherwise nothing is placed and the folder state
+  says why.
+- **A folder that is already there.** A link or junction is never used. A folder owned by anyone but SYSTEM,
+  Administrators, TrustedInstaller, or a member of the Administrators group (any user can create folders at the root
+  of a drive) is renamed to `<name>.untrusted-<random>` and a new one is made; an `event` (15.7) says so. A folder owned
+  by an administrator is adopted: the agent sets its rules and resets the inherited permissions of everything inside
+  it, so what an administrator made there inherits them. Items with explicit permissions of their own keep them; the
+  folder state lists up to 20 that still let accounts other than SYSTEM, Administrators, and TrustedInstaller write.
+- **Drift.** When it applies a policy and once an hour, the agent checks the owner and DACL of the IT folder and
+  `Library` and sets them back when they changed (`event`, severity `warning`).
+- **Changing it.** When `library.folder` changes, the agent creates the new folder, moves its library files there
+  (each checked again on arrival; a file that fails is downloaded again), and deletes the old `Library`. The rest of the
+  old folder stays as it is; the event says so.
+- **Uninstall** removes `Library`, the folders the library unpacked (15.4) and parents it created for them when they
+  are then empty, and the IT folder when it is then empty and is not `%ProgramData%\ITKJ`.
+
+### 15.2 Policy section `library`
+
+The server adds this section to the policy of every device (whatever the policy says), so it is present for an agent
+with the capability:
+
+```json
+"library": {
+  "folder": "%ProgramData%\\ITKJ",
+  "files": [
+    { "file_id": 12, "version_id": 40, "name": "setup.exe", "sha256": "<hex>", "size": 734003200,
+      "hidden": false, "unpack": "none" },
+    { "file_id": 13, "version_id": 41, "name": "AcmeTool", "sha256": "<hex>", "size": 18874368,
+      "hidden": false, "unpack": "library" },
+    { "file_id": 14, "version_id": 44, "name": "Scanner", "sha256": "<hex>", "size": 5242880,
+      "hidden": true, "unpack": "folder", "path": "%ProgramFiles%\\Acme Scanner" }
+  ]
+}
+```
+
+- `files` are the library files the device's policies keep on it, each at its current version. Only files available
+  to the device's client are listed. When a version or setting changes, the policy changes and the agent acts on it.
+- A file entry (the same shape in jobs, 15.3): `file_id` and `version_id` identify it; `sha256` (lowercase hex) and
+  `size` are what the download must be. `name` is the name on the device: a file name in `Library` for `unpack:
+  "none"`, the folder name in `Library` for `unpack: "library"`, and only a label for `unpack: "folder"`, where `path`
+  (the IT folder's rules, 15.1, plus: not inside `Library`) is the folder to unpack into. `name` follows the segment
+  rules of 15.1 and is at most 120 characters. `hidden: true` leaves out the Users entry: only SYSTEM and Administrators
+  can read the file or folder.
+- `unpack` other than `"none"` is sent only for a file whose name ends in `.zip` (15.4).
+- When `library` is absent (an older server), the agent changes nothing it already placed and creates no IT folder.
+  `files: []` means no file is kept by policy. A section the agent cannot read refuses the whole policy (section 4).
+- **Downloads after a policy change** start after a random delay of 0 to 10 minutes per device, so a new version does
+  not reach every device in the same second. A file that is already present at the right version is checked (15.5),
+  not downloaded.
+- **Removing.** A file the policy no longer lists is deleted, unless a job is using it (then after the job) or a job
+  or `library_fetch` used it in the last 30 days (then 30 days after that use).
+
+### 15.3 Jobs
+
+The `script` job payload (section 3) gains `files`: library files the script's variables name.
+
+```json
+{ "language": "powershell", "content": "Start-Process $env:Installer -ArgumentList '/quiet' -Wait",
+  "variables": { "Mode": "quiet" },
+  "files": [ { "variable": "Installer", "file_id": 12, "version_id": 40, "name": "setup.exe", "sha256": "<hex>",
+               "size": 734003200, "hidden": false, "unpack": "none" } ] }
+```
+
+- Before the script starts, for each entry the agent makes sure the file is in place at that version (downloading it
+  when it is missing or another version, at once, without the policy's delay), checks it (15.5), and sets the
+  environment variable `variable` to its full path: the file, or the folder of an unpacked archive. `variable` follows
+  the variable name rules of section 3 (reserved names refused) and must not also be a key of `variables`; a payload
+  that breaks this fails with `invalid payload`. At most 20 files per job.
+- Every script job also gets `ITKJ_IT_FOLDER` and `ITKJ_LIBRARY` (the expanded IT folder and its `Library`), while the
+  IT folder is usable. Technicians cannot define variables starting with `ITKJ_`, so scripts can trust them.
+- The job's output starts with one line per file: `Installer: C:\ProgramData\ITKJ\Library\setup.exe (version 40,
+  SHA-256 1a2b3c4d...) checked`. A file that cannot be placed or fails its check fails the job before the script
+  starts, with `error` naming the file and the reason (`setup.exe could not be checked: ...`).
+- A job with `run_as: "user"` that names a `hidden` file fails before it starts: the user cannot read it.
+- **`library_fetch`** `{ files: [ <file entries> ] }` places files ahead of time (Send now). Final `result`:
+  `{ files: [{ file_id, version_id, state: "present" | "failed", path, error }] }`; the job fails when any file
+  failed. Files placed by a job are kept 30 days after their last use by a job.
+
+### 15.4 Download, placement, and archives
+
+`GET /agent/v1/library/{version_id}` with the device key returns the version's content (`Content-Length`,
+`X-Kajigger-SHA256`) and supports `Range` requests (`206` with `Content-Range`), which the agent uses to resume after a
+dropped connection; a `200` to a `Range` request starts the download over. A `X-Kajigger-SHA256` that differs from the
+entry's `sha256` fails the file.
+`403` (`code: "not_in_scope"`) when the device is not approved or the file is not available to the device's client,
+`404` when the version does not exist (deleted, or a newer version replaced it and it was cleaned up). The agent runs
+at most two library downloads at a time and does not start one that would leave the drive with less than 2 GiB free
+(the file then fails with that reason).
+
+**A file** (`unpack: "none"`) is downloaded into `Library\.staging` (same rules, same drive; created hidden), checked
+for size and SHA-256 while it arrives and again once complete, and renamed into place. A previous version that is held
+open (a program from it is running) is renamed aside to `~itkj-<random>.old` and deleted when it is let go, at the
+latest at the next restart. A file a running job holds (15.5) is replaced only after that job ends. Its DACL is
+inherited from `Library`; a `hidden` file gets the protected DACL without the Users entry.
+
+**An archive** (`unpack: "library"` or `"folder"`) is downloaded and checked the same way, then unpacked into a new
+folder beside the destination (`.<name>.itkj-new-<random>`), whose rules are set when it is created (the IT folder's
+rules, without Users for `hidden`). Every entry is checked again while unpacking, whatever the server said: an entry
+with an absolute path, a drive, a `..` segment, a `:`, a reserved device name, a segment ending in a dot or space, a
+control character, a link (Unix mode), encryption, a method other than stored or deflate, a name that differs from
+another only by case, more bytes than it declares, or a path over 200 characters fails the whole archive, and so does
+more than 20,000 entries or 16 GiB unpacked. The agent records each unpacked file's relative path, size, and SHA-256
+in its data folder (closed to users), swaps the new folder in by rename (the old one is renamed aside and deleted),
+and deletes the zip.
+
+- The destination belongs to the library: the agent unpacks only into a folder that does not exist yet or that it made
+  itself (as recorded in its data folder). Any other existing folder is never touched, and the file fails with
+  `<path> already exists and was not made by the file library`. Missing parents are created with the IT folder's
+  rules; an existing parent must pass the trust check (15.1), or that file fails (the parent is never renamed). Two
+  library files may not unpack into the same folder, or one inside the other: the later one fails. An unpack folder
+  may not be the IT folder, contain it, or contain Windows, profile, program, or agent folders.
+- Each new version replaces the whole folder; files added to it are not kept.
+
+### 15.5 Check before use
+
+At the start of a job that names library files, for each file (and for each unpacked file of an archive):
+
+1. The path from the drive down to the IT folder, `Library`, and an archive's destination passes the trust check.
+2. The file is opened without following links. It must be a regular file (not a link or junction), owned by SYSTEM,
+   Administrators, or TrustedInstaller (a file owned by a member of Administrators is made SYSTEM's), whose DACL lets
+   nobody else write, delete, or change its permissions.
+3. It is opened for reading with sharing that allows others to read and run it but not to write, delete, or rename it,
+   and its SHA-256 and size are computed through that handle. For a file it is compared with the entry; for an
+   unpacked file, with the record made when it was unpacked. An unpacked file that is missing fails the check; files
+   added beside them are listed in the inventory (`foreign`) and do not fail it.
+4. The handle stays open until the job ends, so nothing can change the file between the check and the run, an
+   administrator included.
+
+When a check fails, the agent sets the file (or folder) aside, places the version again (downloading it), and checks
+once more; when that fails too, the job fails before the script starts. A replaced file is reported (`event`, 15.7).
+
+Besides checks before use, the agent compares each library file's size, last write time, and file ID with what it
+recorded once an hour, and its SHA-256 once a day; a changed file is placed again and reported. A file another program
+holds open for writing cannot be checked; after 10 seconds the job fails with `<path> is held open for writing by
+another program`.
+
+### 15.6 Inventory section `library`
+
+Sent after each change the library makes and with the hourly inventory:
+
+```json
+{ "folder": { "configured": "%ProgramData%\\ITKJ", "path": "C:\\ProgramData\\ITKJ", "state": "ok | problem",
+              "detail": "", "writable_by_others": [] },
+  "files": [ { "file_id": 12, "version_id": 40, "name": "setup.exe", "path": "C:\\ProgramData\\ITKJ\\Library\\setup.exe",
+               "state": "present | waiting | downloading | failed", "error": "", "sources": ["policy", "job"],
+               "checked_at": "...", "last_used_at": "...",
+               "signature": { "status": "valid | unsigned | invalid | untrusted", "signer": "CN=Example Corp, ..." } } ],
+  "foreign": ["Library\\notes.txt"] }
+```
+
+- `state`: `waiting` while the policy's random delay runs, `failed` with `error` when it could not be placed or failed
+  its check. `sources` says why the device keeps it (`policy`, `job`); it is empty for a file kept only until a
+  running job ends.
+- `signature` is the Authenticode signature of a kept file (not an archive), checked offline as in section 11.4, sent
+  the first time the agent reports a version and absent afterward, and absent for file types that cannot carry a
+  signature. A file that cannot be read at that moment is tried at the next report. The server keeps the first one it
+  receives per version.
+- `writable_by_others` lists up to 20 items in the IT folder whose own permissions let other accounts write.
+- `foreign` lists up to 50 items in `Library` (and in unpacked folders) that the library did not put there, relative to
+  the IT folder, or as full paths for unpack folders outside it. The agent leaves them alone.
+- In safe mode the section is still sent, with the folder's `state: "problem"` and a `detail` saying why.
+
+### 15.7 Events
+
+`event` with `kind: "library"` and `data: { action, file_id?, version_id?, name?, path?, detail }`:
+
+| action | severity | When |
+|---|---|---|
+| `replaced` | `warning` | A placed file or unpacked folder was changed, missing, or failed its check, and was placed again. |
+| `folder_fixed` | `warning` | The IT folder's or `Library`'s owner or permissions had changed and were set back. |
+| `folder_set_aside` | `warning` | An existing IT folder owned by a standard user was renamed to `<name>.untrusted-<random>`. The vendor folder `%ProgramData%\ITKJ` is never renamed: the service's start check covers it. |
+| `folder_problem` | `error` | The IT folder cannot be used (`detail` says why); nothing is placed until it can. |
+| `folder_moved` | `info` | The IT folder changed and the library files moved; the old folder's other content stayed. |
+| `failed` | `error` | A file kept by policy could not be placed (once per file and version, and again when the reason changes). |

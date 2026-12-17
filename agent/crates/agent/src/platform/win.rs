@@ -1267,6 +1267,305 @@ pub fn delete_on_reboot(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+// ------------------------------------------------------- the file library
+
+/// A file's identity as the file system has it (protocol section 15.5): volume, 128-bit file ID, size, and last
+/// write time, read from an open handle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileStamp {
+    pub volume: u64,
+    pub file_id: u128,
+    pub size: u64,
+    pub modified: i64,
+    pub links: u32,
+    pub directory: bool,
+    pub reparse_point: bool,
+}
+
+/// The stamp of an open file or folder.
+pub fn stamp_of(file: &std::fs::File) -> io::Result<FileStamp> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileBasicInfo, FileIdInfo, FileStandardInfo, GetFileInformationByHandleEx, FILE_BASIC_INFO, FILE_ID_INFO,
+        FILE_STANDARD_INFO,
+    };
+    let handle = std::os::windows::io::AsRawHandle::as_raw_handle(file) as HANDLE;
+    // SAFETY: zero is a valid bit pattern for these plain-data structs; each call is given its struct's size and the
+    // handle stays valid while `file` lives.
+    unsafe {
+        let mut id: FILE_ID_INFO = std::mem::zeroed();
+        let mut basic: FILE_BASIC_INFO = std::mem::zeroed();
+        let mut standard: FILE_STANDARD_INFO = std::mem::zeroed();
+        if GetFileInformationByHandleEx(
+            handle,
+            FileIdInfo,
+            &mut id as *mut _ as *mut c_void,
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        ) == 0
+            || GetFileInformationByHandleEx(
+                handle,
+                FileBasicInfo,
+                &mut basic as *mut _ as *mut c_void,
+                std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+            ) == 0
+            || GetFileInformationByHandleEx(
+                handle,
+                FileStandardInfo,
+                &mut standard as *mut _ as *mut c_void,
+                std::mem::size_of::<FILE_STANDARD_INFO>() as u32,
+            ) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(FileStamp {
+            volume: id.VolumeSerialNumber,
+            file_id: u128::from_le_bytes(id.FileId.Identifier),
+            size: standard.EndOfFile.max(0) as u64,
+            modified: basic.LastWriteTime,
+            links: standard.NumberOfLinks,
+            directory: standard.Directory,
+            reparse_point: basic.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0,
+        })
+    }
+}
+
+/// Opens a file or folder as itself (a link is opened, never followed) to read its attributes and access rules. It
+/// takes no part in sharing, so nobody can keep the agent from looking.
+pub fn open_as_itself(path: &Path) -> io::Result<std::fs::File> {
+    open_component(path).map(|(file, _)| file)
+}
+
+/// Who, other than SYSTEM, Administrators, TrustedInstaller, and an owner who is a member of Administrators, may
+/// change an open file (its content, its rules, or delete it) or, for a folder, add to it or remove from it. `None`
+/// when nobody may.
+pub fn who_else_can_change(file: &std::fs::File, folder: bool) -> io::Result<Option<String>> {
+    let rights = if folder { FOLDER_CHANGES } else { FILE_CHANGES };
+    let mut members: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+    untrusted_writer(file, rights, &mut |sid: &str| {
+        *members
+            .entry(sid.to_string())
+            .or_insert_with(|| is_administrators_member(sid))
+    })
+}
+
+/// The owner (`S-1-...`) and the access rules (SDDL, `D:PAI(...)`) of an open file or folder.
+pub fn owner_and_dacl(file: &std::fs::File) -> io::Result<(String, String)> {
+    use windows_sys::Win32::Security::Authorization::ConvertSecurityDescriptorToStringSecurityDescriptorW;
+    let handle = std::os::windows::io::AsRawHandle::as_raw_handle(file) as HANDLE;
+    let mut owner: PSID = null_mut();
+    let mut dacl: *mut ACL = null_mut();
+    let mut sd: PSECURITY_DESCRIPTOR = null_mut();
+    // SAFETY: `owner` and `dacl` point into `sd`, which is freed once both were turned into text.
+    unsafe {
+        let status = GetSecurityInfo(
+            handle,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            &mut dacl,
+            null_mut(),
+            &mut sd,
+        );
+        if status != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
+        let result = (|| {
+            let owner = if owner.is_null() {
+                String::new()
+            } else {
+                sid_to_string(owner)?
+            };
+            let mut text: *mut u16 = null_mut();
+            if ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                sd,
+                SDDL_REVISION_1,
+                DACL_SECURITY_INFORMATION,
+                &mut text,
+                null_mut(),
+            ) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            let sddl = from_wide_ptr(text);
+            LocalFree(text as *mut c_void);
+            Ok((owner, sddl))
+        })();
+        LocalFree(sd);
+        result
+    }
+}
+
+/// The SDDL `restrict_dir` gives a folder with these rules.
+pub fn dir_sddl(acl: DirAcl) -> &'static str {
+    match acl {
+        DirAcl::Private => SDDL_PRIVATE,
+        DirAcl::PublicRead => SDDL_PUBLIC,
+        DirAcl::UserDropbox => SDDL_DROPBOX,
+    }
+}
+
+/// Creates one folder with protected rules from the first moment (no instant inherits from the folder above). The
+/// owner is this process's default owner, as with `restrict_dir`. Fails with `AlreadyExists` when anything has the
+/// name, a link included.
+pub fn create_dir_with_rules(path: &Path, acl: DirAcl) -> io::Result<()> {
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
+    let sddl_w = wide(dir_sddl(acl));
+    let path_w = wide(path);
+    let mut sd: PSECURITY_DESCRIPTOR = null_mut();
+    // SAFETY: `sd` receives a LocalAlloc security descriptor that outlives the CreateDirectoryW call and is freed.
+    unsafe {
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl_w.as_ptr(), SDDL_REVISION_1, &mut sd, null_mut())
+            == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd,
+            bInheritHandle: 0,
+        };
+        let ok = CreateDirectoryW(path_w.as_ptr(), &attributes);
+        let result = if ok == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        };
+        LocalFree(sd);
+        result
+    }
+}
+
+/// Sets the rules of an open library file: for a hidden file only SYSTEM and Administrators (protected); otherwise it
+/// takes the rules of the folder it is in (inherited, nothing of its own).
+pub fn set_library_file_rules(file: &std::fs::File, hidden: bool) -> io::Result<()> {
+    if hidden {
+        return set_dacl(file, "D:P(A;;FA;;;SY)(A;;FA;;;BA)");
+    }
+    use windows_sys::Win32::Security::UNPROTECTED_DACL_SECURITY_INFORMATION;
+    // "D:" is an empty access list that is present (never a missing one, which would let everyone in); with
+    // UNPROTECTED, Windows adds what the folder passes down.
+    set_dacl_with(
+        file,
+        "D:",
+        DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION,
+    )
+}
+
+fn set_dacl_with(file: &std::fs::File, sddl: &str, information: u32) -> io::Result<()> {
+    let sddl_w = wide(sddl);
+    let handle = std::os::windows::io::AsRawHandle::as_raw_handle(file) as HANDLE;
+    let mut sd: PSECURITY_DESCRIPTOR = null_mut();
+    // SAFETY: as in `set_dacl`.
+    unsafe {
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl_w.as_ptr(), SDDL_REVISION_1, &mut sd, null_mut())
+            == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let mut present = 0i32;
+        let mut defaulted = 0i32;
+        let mut dacl: *mut ACL = null_mut();
+        let result = if GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted) == 0
+            || present == 0
+            || dacl.is_null()
+        {
+            Err(io::Error::other("the access list could not be built"))
+        } else {
+            let status = SetSecurityInfo(
+                handle,
+                SE_FILE_OBJECT,
+                information,
+                null_mut(),
+                null_mut(),
+                dacl,
+                null(),
+            );
+            if status == ERROR_SUCCESS {
+                Ok(())
+            } else {
+                Err(io::Error::from_raw_os_error(status as i32))
+            }
+        };
+        LocalFree(sd);
+        result
+    }
+}
+
+/// Opens a file as itself to change its rules (`WRITE_DAC`); a link or a file with more than one name is refused.
+pub fn open_file_for_rules(path: &Path) -> io::Result<std::fs::File> {
+    open_for_security(path, false)
+}
+
+/// Makes SYSTEM the owner of an open file or folder (opened with `WRITE_OWNER`).
+pub fn make_system_owner(file: &std::fs::File) -> io::Result<()> {
+    use windows_sys::Win32::Security::{CreateWellKnownSid, WinLocalSystemSid};
+    let handle = std::os::windows::io::AsRawHandle::as_raw_handle(file) as HANDLE;
+    let mut sid = [0u8; 68];
+    let mut size = sid.len() as u32;
+    // SAFETY: `sid` is a writable buffer of `size` bytes, used while it lives; the handle is valid.
+    let status = unsafe {
+        if CreateWellKnownSid(WinLocalSystemSid, null_mut(), sid.as_mut_ptr() as PSID, &mut size) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        SetSecurityInfo(
+            handle,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            sid.as_mut_ptr() as PSID,
+            null_mut(),
+            null(),
+            null(),
+        )
+    };
+    if status == ERROR_SUCCESS {
+        Ok(())
+    } else {
+        Err(io::Error::from_raw_os_error(status as i32))
+    }
+}
+
+/// Renames a file or folder, never over something that has the new name (`MoveFileExW` without replacing). A link
+/// is renamed itself, never what it points to.
+pub fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::MOVEFILE_WRITE_THROUGH;
+    let (from_w, to_w) = (wide(from), wide(to));
+    // SAFETY: plain MoveFileExW call with NUL-terminated paths.
+    if unsafe { MoveFileExW(from_w.as_ptr(), to_w.as_ptr(), MOVEFILE_WRITE_THROUGH) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Bytes free for this process on the drive of `path`.
+pub fn free_space(path: &Path) -> io::Result<u64> {
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let path_w = wide(path);
+    let mut free = 0u64;
+    // SAFETY: plain call with a NUL-terminated path; only the first output is asked for.
+    if unsafe { GetDiskFreeSpaceExW(path_w.as_ptr(), &mut free, null_mut(), null_mut()) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(free)
+}
+
+/// Gives a file or folder the hidden attribute.
+pub fn set_hidden(path: &Path) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::{GetFileAttributesW, SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN};
+    let path_w = wide(path);
+    // SAFETY: plain calls with a NUL-terminated path.
+    unsafe {
+        let current = GetFileAttributesW(path_w.as_ptr());
+        if current == u32::MAX {
+            return Err(io::Error::last_os_error());
+        }
+        if SetFileAttributesW(path_w.as_ptr(), current | FILE_ATTRIBUTE_HIDDEN) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 pub fn system_dir() -> PathBuf {
     let mut buffer = [0u16; 260];
     // SAFETY: the buffer length is passed to the call.

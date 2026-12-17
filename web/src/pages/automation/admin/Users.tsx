@@ -48,7 +48,7 @@ function PasswordField({ value, onChange, label, required, hint }: { value: stri
 }
 
 /** A searchable checklist of clients. */
-function ClientChecklist({ clients, value, onChange }: { clients: Client[]; value: number[]; onChange: (v: number[]) => void }) {
+export function ClientChecklist({ clients, value, onChange }: { clients: Client[]; value: number[]; onChange: (v: number[]) => void }) {
   const [q, setQ] = useState("");
   const shown = clients.filter((c) => !q || c.name.toLowerCase().includes(q.toLowerCase()));
   const set = new Set(value);

@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { ScriptVariables } from "@/components/jobs";
 import { Badge, Button, ErrorNote, Field, Input, Modal, Select } from "@/components/ui";
+import { useLibraryFiles } from "@/lib/library";
 import { describeSchedule, ScheduleEditor, validateSchedule } from "../../ScheduleEditor";
 import { ScriptSelect, useScriptLibrary } from "../../ScriptPicker";
 import { randomId } from "../../shared";
@@ -98,6 +99,10 @@ function ScheduledScriptDialog({ open, onClose, initial, isNew, asOverride, pare
 export default function ScheduledScriptsSection() {
   const list = useIdList<ScheduledScript>(["scripts"]);
   const scripts = useScriptLibrary();
+  const typeOf = (s: ScheduledScript, name: string) => scripts.data?.items.find((x) => x.id === s.script_id)?.variables?.find((v) => v.name === name)?.type;
+  // Library file values are file IDs: the summary shows the files' names.
+  const library = useLibraryFiles(list.entries.some((e) => Object.keys(e.item.variables ?? {}).some((k) => typeOf(e.item, k) === "file")));
+  const fileName = (id: string) => library.data?.items.find((f) => String(f.id) === id)?.name ?? `file #${id}`;
   const [editing, setEditing] = useState<{ item: ScheduledScript; isNew: boolean; asOverride: boolean } | null>(null);
   const [open, setOpen] = useState(false);
   const start = (item: ScheduledScript, isNew: boolean, asOverride: boolean) => {
@@ -128,7 +133,7 @@ export default function ScheduledScriptsSection() {
                 {script && script.name !== s.name && <> · runs {script.name}</>}
                 {s.run_as && <> · as {s.run_as === "user" ? "the signed-in user" : "system"}</>}
                 {vars.length > 0 && (
-                  <span className="text-ink-400"> · {vars.map(([k, v]) => `${k}=${script?.variables?.find((x) => x.name === k)?.type === "secret" ? "••••" : v}`).join(", ")}</span>
+                  <span className="text-ink-400"> · {vars.map(([k, v]) => `${k}=${typeOf(s, k) === "secret" ? "••••" : typeOf(s, k) === "file" ? fileName(v) : v}`).join(", ")}</span>
                 )}
               </>
             ),

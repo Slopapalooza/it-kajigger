@@ -77,3 +77,6 @@ export type ScheduledScript = {
 export const PACKAGE_ID = /^[A-Za-z0-9._-]{1,100}$/;
 
 export type ManagedPackage ={ id: string; package: string; name?: string; action: "install" | "uninstall"; version?: string; disabled?: boolean };
+
+/** A library file the policy keeps on its devices (`files` in the config). */
+export type PolicyFile = { id: string; file_id: number; disabled?: boolean };

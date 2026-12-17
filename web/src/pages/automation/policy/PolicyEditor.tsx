@@ -2,7 +2,7 @@
 // The policy's own `config` is edited here; inherited values come from the parent's merged settings.
 import { useQuery } from "@tanstack/react-query";
 import {
-  Activity, AppWindow, ArrowLeft, BellRing, CalendarClock, Folder, Ghost, GitBranch, Globe2, Lock, Monitor, PackagePlus, RefreshCcw, Save, ScreenShare, ShieldAlert, SlidersHorizontal,
+  Activity, AppWindow, ArrowLeft, BellRing, CalendarClock, FileDown, Folder, Ghost, GitBranch, Globe2, Lock, Monitor, PackagePlus, RefreshCcw, Save, ScreenShare, ShieldAlert, SlidersHorizontal,
   type LucideIcon,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
@@ -22,6 +22,7 @@ import AgentUpdateSection, { AgentUpdateIcon } from "./sections/AgentUpdate";
 import AntivirusSection from "./sections/Antivirus";
 import ConditionsSection from "./sections/Conditions";
 import DesktopPreviewSection, { DesktopPreviewIcon } from "./sections/DesktopPreview";
+import FilesSection from "./sections/Files";
 import GhostShellSection from "./sections/GhostShell";
 import LockdownSection from "./sections/Lockdown";
 import PatchingSection from "./sections/Patching";
@@ -43,6 +44,7 @@ const SECTIONS: SectionDef[] = [
   { id: "conditions", label: "Conditions", icon: BellRing, component: ConditionsSection, list: ["conditions"] },
   { id: "scripts", label: "Scheduled scripts", icon: CalendarClock, component: ScheduledScriptsSection, list: ["scripts"] },
   { id: "software", label: "Software deployment", icon: PackagePlus, component: SoftwareSection, list: ["software", "packages"] },
+  { id: "files", label: "Files", icon: FileDown, component: FilesSection, list: ["files"] },
   { id: "third-party", label: "Third-party updates", icon: AppWindow, component: ThirdPartySection, keys: ["third_party"] },
   { id: "patching", label: "Windows updates", icon: RefreshCcw, component: PatchingSection, keys: ["patching"] },
   { id: "antivirus", label: "Antivirus", icon: ShieldAlert, component: AntivirusSection, keys: ["antivirus"] },

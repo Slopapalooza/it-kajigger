@@ -100,8 +100,15 @@ func (in *scriptInput) validate() error {
 				return httpx.BadRequest("duplicate variable name " + v.Name)
 			}
 			seen[strings.ToUpper(v.Name)] = true
-			if !map[string]bool{"": true, "string": true, "integer": true, "decimal": true, "checkbox": true, "date": true, "dropdown": true, "ip": true, "secret": true}[v.Type] {
+			if !map[string]bool{"": true, "string": true, "integer": true, "decimal": true, "checkbox": true, "date": true, "dropdown": true, "ip": true, "secret": true, "file": true}[v.Type] {
 				return httpx.BadRequest("unknown variable type " + v.Type)
+			}
+			if v.Type == "file" {
+				if d := strings.TrimSpace(v.Default); d != "" {
+					if n, err := strconv.ParseInt(d, 10, 64); err != nil || n <= 0 {
+						return httpx.BadRequest("the default of " + v.Name + " must be a library file")
+					}
+				}
 			}
 		}
 	}
@@ -385,6 +392,34 @@ func (m *module) validatePolicyConfig(cfg map[string]any) error {
 		}
 		if p.Action != "install" && p.Action != "uninstall" {
 			return httpx.BadRequest("package " + p.Package + ": action must be install or uninstall")
+		}
+	}
+	var fileIDs []int64
+	for _, f := range pc.Files {
+		if f.ID == "" || ids["f:"+f.ID] {
+			return httpx.BadRequest("each library file in the Files section needs a unique id")
+		}
+		ids["f:"+f.ID] = true
+		if f.FileID < 0 || f.FileID == 0 && !f.Disabled {
+			return httpx.BadRequest("Files: choose a library file")
+		}
+		if f.FileID > 0 && !f.Disabled {
+			fileIDs = append(fileIDs, f.FileID)
+		}
+	}
+	if len(fileIDs) > 0 {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		var found int
+		if err := m.a.DB.QueryRow(ctx, `select count(distinct id) from library_files where id = any($1)`, fileIDs).Scan(&found); err != nil {
+			return err
+		}
+		distinct := map[int64]bool{}
+		for _, id := range fileIDs {
+			distinct[id] = true
+		}
+		if found != len(distinct) {
+			return httpx.BadRequest("Files names a library file that does not exist")
 		}
 	}
 	if err := validateASR(pc.Antivirus.ASRRules); err != nil {

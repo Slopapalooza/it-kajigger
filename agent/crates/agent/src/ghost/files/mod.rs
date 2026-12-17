@@ -42,7 +42,7 @@ pub mod transfer {
 }
 
 #[cfg(windows)]
-mod signature;
+pub(crate) mod signature;
 #[cfg(windows)]
 mod win;
 

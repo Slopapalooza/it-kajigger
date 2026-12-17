@@ -174,6 +174,8 @@ const policyDefs: PolicyDef[] = [
       ghost: { enabled: true, read: ["events", "services", "printers", "processes", "registry", "files"], write: ["services", "printers", "processes", "registry", "files"], terminal: "system", require_code: false, notice: "tray", hours: 4 },
       desktop_preview: { enabled: true, interval_minutes: 5, notify_user: true, keep: 6 },
       agent_update: { auto: true, window: { enabled: true, days: [1, 2, 3, 4, 5], start: "01:00", end: "05:00" } },
+      // The support toolkit from the file library (library.ts), on every device.
+      files: [{ id: "5b0d7c1e-3f4a-4e2b-9c8d-1a2b3c4d5e6f", file_id: 1 }],
     },
   },
   {
@@ -242,6 +244,8 @@ const policyDefs: PolicyDef[] = [
       third_party: { schedule: { type: "weekly", days: [6], time: "08:00" } },
       remote: { access: "prompt" },
       desktop_preview: { enabled: false },
+      // The imaging bridge (library.ts), available to Harborview Dental only.
+      files: [{ id: "8e6f2a90-7b1c-4d3e-a5f4-6c7d8e9f0a1b", file_id: 4 }],
     },
   },
 ];

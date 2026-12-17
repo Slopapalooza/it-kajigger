@@ -99,6 +99,7 @@ func (m *module) prune(ctx context.Context) {
 	retention.Purge(ctx, m.a)
 	_, _ = m.a.DB.Exec(ctx, `delete from sessions where expires_at < now()`)
 	m.pruneSoftwareIcons(ctx)
+	m.pruneLibraryUploads(ctx)
 	m.sweepPreviews(ctx)
 	m.pruneOldBuilds(ctx) // agent_builds.go
 }
@@ -218,7 +219,7 @@ func (m *module) runSchedules(ctx context.Context) {
 			if err != nil {
 				return
 			}
-			spec, err := m.scriptJob(s, d.id, vars, runAs, false)
+			spec, err := m.scriptJob(ctx, s, d.id, vars, runAs, false)
 			if err != nil {
 				return
 			}

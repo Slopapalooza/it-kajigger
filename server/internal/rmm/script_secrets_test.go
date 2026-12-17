@@ -1,6 +1,7 @@
 package rmm
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -110,7 +111,7 @@ func TestScriptJobSealsSecrets(t *testing.T) {
 	s := &scriptRow{ID: 4, Name: "Join domain", Language: "powershell", Variables: []scriptVar{
 		{Name: "PASSWORD", Type: "secret", Required: true}, {Name: "DOMAIN", Type: "string"},
 	}}
-	spec, err := m.scriptJob(s, 1, map[string]string{"PASSWORD": "hunter2", "DOMAIN": "corp"}, "", true)
+	spec, err := m.scriptJob(context.Background(), s, 1, map[string]string{"PASSWORD": "hunter2", "DOMAIN": "corp"}, "", true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,7 +120,7 @@ func TestScriptJobSealsSecrets(t *testing.T) {
 		t.Fatalf("job variables = %v; want the secret sealed", env)
 	}
 	// The placeholder never reaches a job as a value.
-	if _, err := m.scriptJob(s, 1, map[string]string{"PASSWORD": secretPlaceholder}, "", true); err == nil {
+	if _, err := m.scriptJob(context.Background(), s, 1, map[string]string{"PASSWORD": secretPlaceholder}, "", true); err == nil {
 		t.Fatal("a placeholder satisfied a required secret")
 	}
 }

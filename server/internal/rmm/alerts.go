@@ -149,7 +149,7 @@ func (m *module) raiseAlert(ctx context.Context, in alertInput) bool {
 	}
 	if in.RunScriptID > 0 {
 		if s, err := m.loadScript(ctx, in.RunScriptID); err == nil {
-			if spec, err := m.scriptJob(s, in.DeviceID, nil, "", false); err == nil {
+			if spec, err := m.scriptJob(ctx, s, in.DeviceID, nil, "", false); err == nil {
 				// The remediation's own result says nothing about the condition: a check script judges that on its
 				// next run, so the reference is kept apart from the check's ("cond:<id>").
 				spec.Source, spec.SourceRef = "condition", remediationRef+in.Key

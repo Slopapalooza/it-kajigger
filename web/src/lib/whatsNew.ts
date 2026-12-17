@@ -21,6 +21,19 @@ export const WHATS_NEW: WhatsNewRelease[] = [
     version: "0.1.18",
     items: [
       {
+        title: "File library",
+        body: "Upload an installer, tool, or configuration file once. Devices of the clients you choose keep it in a folder only SYSTEM and Administrators can change, and a script gets its path through a Library file variable after the agent has checked the file. Devices need agent 0.1.38.",
+        to: "/file-library",
+        link: "Open the file library",
+      },
+      {
+        title: "IT folder",
+        body: "Devices create and lock an IT folder once their agent updates to 0.1.38: %ProgramData%\\ITKJ unless you choose another. Library files go in its Library subfolder, and your own tools and logs can sit beside it.",
+        to: "/admin/settings?tab=it-folder",
+        link: "Open IT folder settings",
+        admin: true,
+      },
+      {
         title: "See when a pending update approves itself",
         body: "An update that waits out its deferral now shows when it auto-approves, on the Patching page and on a device's Patching tab. It approves at that time, so it makes the next install window, even if the device is offline then.",
         to: "/patching",

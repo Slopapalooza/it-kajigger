@@ -222,6 +222,14 @@ var rules = compile([]struct {
 	{write, "/rmm/groups/**", p("devices.manage"), false},
 	{write, "/rmm/enrollment-tokens/**", p("devices.manage"), false},
 	{write, "/rmm/scripts/**", p("automation.edit"), false},
+	// File library: Send now is running something on devices; downloading a version's content goes with managing the
+	// library or running scripts (which could copy the file off a device anyway). Everything else that changes it needs
+	// the library permission, which acts across clients.
+	{get, "/rmm/library/{}/versions/{}/download", p("library.edit", "devices.run"), false},
+	{write, "/rmm/library/{}/send", p("devices.run"), false},
+	{write, "/rmm/library/**", p("library.edit"), true},
+	{write, "/rmm/it-folder", p("admin"), false},
+	{write, "/rmm/clients/{}/it-folder", p("admin"), false},
 	{write, "/rmm/tasks/**", p("automation.edit"), false},
 	{write, "/rmm/policies/**", p("automation.edit"), false},
 	// Device folders: moving devices is device management; the folder trees and their policy lists are automation.
@@ -575,10 +583,13 @@ func checkClients(r *http.Request, db *pgxpool.Pool, u *auth.User, segs []string
 }
 
 // rawBody reports a route whose body is a file's bytes, which the handler streams and never reads as JSON: a Ghost
-// Shell upload (up to 256 MiB, more than is read here). The workspace in its path is checked above like any record.
+// Shell upload (up to 256 MiB, more than is read here; the workspace in its path is checked above like any record),
+// and a chunk of a file library upload.
 func rawBody(method string, segs []string) bool {
 	return method == http.MethodPut && len(segs) == 6 && segs[0] == "rmm" && segs[1] == "ghost" && segs[3] == "files" &&
-		segs[4] == "uploads"
+		segs[4] == "uploads" ||
+		// A file library upload's chunk (up to 8 MiB). The route needs an all-clients permission anyway.
+		method == http.MethodPut && len(segs) == 4 && segs[0] == "rmm" && segs[1] == "library" && segs[2] == "uploads"
 }
 
 // checkBodyClients refuses a JSON body whose top-level client_id, into_client_id, or client_ids names a client the

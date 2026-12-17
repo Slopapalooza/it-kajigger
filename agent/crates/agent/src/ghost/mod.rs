@@ -29,6 +29,10 @@ mod terminal;
 #[cfg(windows)]
 mod winutil;
 
+/// The offline Authenticode check, also used for library files (protocol section 15.6).
+#[cfg(windows)]
+pub(crate) use files::signature as signature_check;
+
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};

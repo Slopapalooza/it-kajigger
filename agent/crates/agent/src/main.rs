@@ -20,6 +20,7 @@ mod inventory;
 mod jit;
 mod jobs;
 mod legacy;
+mod library;
 mod lockdown;
 mod logging;
 mod net;

@@ -30,12 +30,20 @@ const scripts = [
   script(7, "Map the shared drives", "Users", "Maps the office file shares for the signed-in user.",
     `New-PSDrive -Name S -PSProvider FileSystem -Root "\\\\$env:USERDNSDOMAIN\\shared" -Persist -Scope Global\n`,
     { default_run_as: "user" }),
+  // Names a file from the file library (library.ts): the agent checks it and passes its path.
+  script(8, "Install a package from the library", "Software", "Installs an .msi or .exe from the file library, quietly.",
+    `$file = $env:INSTALLER\nif ($file -like "*.msi") {\n  $p = Start-Process msiexec.exe -ArgumentList "/i \`"$file\`" $env:ARGS" -Wait -PassThru\n} else {\n  $p = Start-Process $file -ArgumentList $env:ARGS -Wait -PassThru\n}\n"Exit code: $($p.ExitCode)"\nexit $p.ExitCode\n`,
+    { timeout_seconds: 1800, variables: [
+      { name: "INSTALLER", label: "Installer", type: "file", default: "2", required: true },
+      { name: "ARGS", label: "Arguments", type: "string", default: "/quiet /norestart", required: false },
+    ] }),
 ];
 
 const tasks = [
   { id: 1, name: "Weekly temp cleanup", script_id: 1, targets: { all: true }, schedule: { type: "weekly", days: [0], time: "03:00" }, run_as: "system", variables: { DAYS: "14" }, enabled: true, last_run_at: daysAgo(4) },
   { id: 2, name: "Monthly disk health check", script_id: 4, targets: { client_ids: [1, 3] }, schedule: { type: "monthly", day_of_month: 1, time: "06:00" }, run_as: "system", variables: null, enabled: true, last_run_at: daysAgo(10) },
   { id: 3, name: "Quarterly administrator review", script_id: 5, targets: { client_ids: [2] }, schedule: { type: "monthly", day_of_month: 15, time: "07:30" }, run_as: "system", variables: null, enabled: false, last_run_at: daysAgo(57) },
+  { id: 4, name: "Label printer driver for dispatch", script_id: 8, targets: { client_ids: [3] }, schedule: { type: "onboarding" }, run_as: "system", variables: { INSTALLER: "2" }, enabled: true, last_run_at: daysAgo(9) },
 ].map((t) => ({ ...t, script_name: scripts.find((s) => s.id === t.script_id)?.name ?? null }));
 
 // ---------------------------------------------------------------- reports

@@ -92,6 +92,8 @@ func TestCheckRoute(t *testing.T) {
 	admin.AllClients = true
 	revealer := user([]string{"credentials.reveal", "devices.view"}, true)
 	viewerRevealer := user([]string{"credentials.reveal", "credentials.view", "tickets.view"}, true)
+	librarian := user([]string{"devices.view", "library.edit"}, true)
+	limitedLibrarian := user([]string{"devices.view", "library.edit"}, false, 4)
 
 	cases := []struct {
 		name         string
@@ -123,6 +125,25 @@ func TestCheckRoute(t *testing.T) {
 		{"one-time code without credential view", revealer, "GET", "/credentials/1/otp", false},
 		{"one-time code with credential view", viewerRevealer, "GET", "/credentials/1/otp", true},
 		{"viewer and revealer, ticket field", viewerRevealer, "POST", "/tickets/1/custom-fields/pin/reveal", true},
+		// The file library: managing it needs its own permission (across clients); Send now and downloads go with
+		// running on devices; the IT folder is an administrator setting.
+		{"readonly reads the library", readonly, "GET", "/rmm/library/3", true},
+		{"tech cannot upload", tech, "POST", "/rmm/library/uploads", false},
+		{"tech cannot create files", tech, "POST", "/rmm/library", false},
+		{"tech cannot add versions", tech, "POST", "/rmm/library/3/versions", false},
+		{"librarian creates files", librarian, "POST", "/rmm/library", true},
+		{"librarian sends chunks", librarian, "PUT", "/rmm/library/uploads/4b0f2a6e-1c5d-4e8f-9a7b-3c2d1e0f9a8b", true},
+		{"librarian deletes files", librarian, "DELETE", "/rmm/library/3", true},
+		{"librarian cannot send", librarian, "POST", "/rmm/library/3/send", false},
+		{"limited librarian is refused", limitedLibrarian, "POST", "/rmm/library", false},
+		{"tech sends", tech, "POST", "/rmm/library/3/send", true},
+		{"tech downloads", tech, "GET", "/rmm/library/3/versions/4/download", true},
+		{"readonly cannot download", readonly, "GET", "/rmm/library/3/versions/4/download", false},
+		{"librarian downloads", librarian, "GET", "/rmm/library/3/versions/4/download", true},
+		{"tech cannot set the IT folder", tech, "PUT", "/rmm/it-folder", false},
+		{"tech cannot set a client's IT folder", tech, "PUT", "/rmm/clients/4/it-folder", false},
+		{"admin sets the IT folder", admin, "PUT", "/rmm/clients/4/it-folder", true},
+		{"readonly reads the IT folder", readonly, "GET", "/rmm/it-folder", true},
 	}
 	for _, c := range cases {
 		err := checkRoute(c.u, c.method, split(c.path))
@@ -230,6 +251,9 @@ func TestRawBodyRoutes(t *testing.T) {
 		{"PUT", "/rmm/ghost/17/files/downloads/tr-abc", false},
 		{"PUT", "/rmm/ghost/17/files/uploads/tr-abc/x", false},
 		{"PUT", "/rmm/devices/17/files/uploads/tr-abc", false},
+		{"PUT", "/rmm/library/uploads/4b0f2a6e-1c5d-4e8f-9a7b-3c2d1e0f9a8b", true},
+		{"POST", "/rmm/library/uploads", false},
+		{"PUT", "/rmm/library/12", false},
 	}
 	for _, c := range cases {
 		if got := rawBody(c.method, split(c.path)); got != c.raw {

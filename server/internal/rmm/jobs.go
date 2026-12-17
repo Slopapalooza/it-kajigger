@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -35,6 +36,9 @@ type jobSpec struct {
 	CreatedBy int64
 	Timeout   int           // seconds; 0 = 900
 	ExpiresIn time.Duration // how long the job may wait for an offline device; 0 = 7 days
+	// FailWith records the job as failed at once with this reason, without sending it: a scheduled run that cannot
+	// run on the device (a library file not available to its client, an agent too old for it), kept so it shows.
+	FailWith string
 }
 
 // createJob queues a job and sends it right away when the agent is connected; a Chocolatey job may first wait its
@@ -68,6 +72,13 @@ func (m *module) createJob(ctx context.Context, s jobSpec) (int64, error) {
 			values($1,$2,$3,$4::text::jsonb,$5,nullif($6,''),nullif($7,0),$8,nullif($9,0),$10, now() + make_interval(secs => $11), $12)
 			returning id`, s.DeviceID, s.Kind, s.Name, string(payload), s.Source, s.SourceRef, s.ScriptID, s.RunAs, s.CreatedBy, s.Timeout,
 			s.ExpiresIn.Seconds(), notBefore).Scan(&id)
+	}
+	if s.FailWith != "" {
+		err = m.a.DB.QueryRow(ctx, `insert into jobs(device_id, kind, name, payload, source, source_ref, script_id, run_as, created_by, timeout_seconds,
+				status, finished_at, error)
+			values($1,$2,$3,$4::text::jsonb,$5,nullif($6,''),nullif($7,0),$8,nullif($9,0),$10,'failed',now(),$11) returning id`,
+			s.DeviceID, s.Kind, s.Name, string(payload), s.Source, s.SourceRef, s.ScriptID, s.RunAs, s.CreatedBy, s.Timeout, s.FailWith).Scan(&id)
+		return id, err
 	}
 	if chocoPaced(s.Kind) {
 		err = pgx.BeginFunc(ctx, m.a.DB, func(tx pgx.Tx) error {
@@ -312,11 +323,35 @@ func (m *module) loadScript(ctx context.Context, id int64) (*scriptRow, error) {
 }
 
 // scriptJob builds the job for running a library script with the given variable values.
-// strict makes missing required variables an error (manual runs); scheduled runs fall back to defaults.
-func (m *module) scriptJob(s *scriptRow, deviceID int64, values map[string]string, runAs string, strict bool) (jobSpec, error) {
+// strict makes missing required variables an error (manual runs); scheduled runs fall back to defaults. Variables of
+// type file name library files: the job carries them as files (docs/agent-protocol.md 15.3), and a run that cannot
+// have them fails (strict) or is recorded as a failed job (FailWith).
+func (m *module) scriptJob(ctx context.Context, s *scriptRow, deviceID int64, values map[string]string, runAs string, strict bool) (jobSpec, error) {
 	env := map[string]string{}
+	var refs []libraryRef
+	if runAs == "" {
+		runAs = s.RunAs
+	}
 	for _, v := range s.Variables {
 		if !validEnvName(v.Name) {
+			continue
+		}
+		if v.Type == "file" {
+			val := strings.TrimSpace(values[v.Name])
+			if val == "" {
+				val = strings.TrimSpace(v.Default)
+			}
+			if val == "" {
+				if v.Required && strict {
+					return jobSpec{}, httpx.BadRequest("variable " + nonEmpty(v.Label, v.Name) + " is required: choose a library file")
+				}
+				continue
+			}
+			fid, err := strconv.ParseInt(val, 10, 64)
+			if err != nil || fid <= 0 {
+				return jobSpec{}, httpx.BadRequest("variable " + nonEmpty(v.Label, v.Name) + " must name a library file")
+			}
+			refs = append(refs, libraryRef{Variable: v.Name, FileID: fid})
 			continue
 		}
 		val, ok := values[v.Name]
@@ -342,11 +377,20 @@ func (m *module) scriptJob(s *scriptRow, deviceID int64, values map[string]strin
 		}
 		env[v.Name] = val
 	}
-	if runAs == "" {
-		runAs = s.RunAs
+	payload := map[string]any{"language": s.Language, "content": s.Content, "variables": env}
+	spec := jobSpec{DeviceID: deviceID, Kind: "script", Name: s.Name, ScriptID: s.ID, RunAs: runAs, Timeout: s.Timeout, Payload: payload}
+	if len(refs) > 0 {
+		files, ferr := m.libraryJobFiles(ctx, deviceID, refs, runAs)
+		if ferr != nil {
+			if strict {
+				return jobSpec{}, ferr
+			}
+			spec.FailWith = ferr.Message
+		} else {
+			payload["files"] = files
+		}
 	}
-	return jobSpec{DeviceID: deviceID, Kind: "script", Name: s.Name, ScriptID: s.ID, RunAs: runAs, Timeout: s.Timeout,
-		Payload: map[string]any{"language": s.Language, "content": s.Content, "variables": env}}, nil
+	return spec, nil
 }
 
 func validEnvName(n string) bool {
@@ -473,7 +517,9 @@ type runRequest struct {
 	Name      string            `json:"name"`
 	RunAs     string            `json:"run_as"`
 	Variables map[string]string `json:"variables"`
-	Timeout   int               `json:"timeout_seconds"`
+	// Files are an ad-hoc run's library file variables: name to library file ID as text (docs/api/rmm.md).
+	Files   map[string]string `json:"files"`
+	Timeout int               `json:"timeout_seconds"`
 }
 
 // buildRun turns a runRequest into a job for one device.
@@ -487,7 +533,7 @@ func (m *module) buildRun(ctx context.Context, in *runRequest, deviceID, userID 
 		if err != nil {
 			return jobSpec{}, err
 		}
-		if spec, err = m.scriptJob(s, deviceID, in.Variables, in.RunAs, true); err != nil {
+		if spec, err = m.scriptJob(ctx, s, deviceID, in.Variables, in.RunAs, true); err != nil {
 			return jobSpec{}, err
 		}
 	} else {
@@ -511,8 +557,32 @@ func (m *module) buildRun(ctx context.Context, in *runRequest, deviceID, userID 
 			}
 			env[k] = v
 		}
+		payload := map[string]any{"language": in.Language, "content": in.Content, "variables": env}
+		if len(in.Files) > 0 {
+			refs := make([]libraryRef, 0, len(in.Files))
+			for k, v := range in.Files {
+				fid, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+				if !validEnvName(k) || err != nil || fid <= 0 {
+					return jobSpec{}, httpx.BadRequest("files maps variable names to library file IDs")
+				}
+				if _, dup := env[k]; dup {
+					return jobSpec{}, httpx.BadRequest("variable " + k + " is both a value and a library file")
+				}
+				refs = append(refs, libraryRef{Variable: k, FileID: fid})
+			}
+			slices.SortFunc(refs, func(a, b libraryRef) int { return strings.Compare(a.Variable, b.Variable) })
+			runAs := in.RunAs
+			if runAs == "" {
+				runAs = "system"
+			}
+			files, ferr := m.libraryJobFiles(ctx, deviceID, refs, runAs)
+			if ferr != nil {
+				return jobSpec{}, ferr
+			}
+			payload["files"] = files
+		}
 		spec = jobSpec{DeviceID: deviceID, Kind: "script", Name: nonEmpty(in.Name, "Ad-hoc "+in.Language+" script"), RunAs: in.RunAs,
-			Payload: map[string]any{"language": in.Language, "content": in.Content, "variables": env}}
+			Payload: payload}
 	}
 	if in.Timeout >= 5 && in.Timeout <= 86400 {
 		spec.Timeout = in.Timeout

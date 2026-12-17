@@ -63,6 +63,7 @@ The fake API lives in `web/src/demo/`:
 | `data/core.ts` | Sign-in, users, clients, the dashboards (counted from the other modules' tables), search, the HTTPS page, and Server updates with its history |
 | `data/rmm.ts` | Devices and their tabs, device folders and policies, alerts, patching, antivirus, BitLocker, backups, remote sessions, agent builds and updates, jobs, and the activity feed |
 | `data/software.ts` | Software inventory: one row per app, duplicate installs, Replace with Chocolatey, and failed installs |
+| `data/library.ts` | The file library and the IT folder: four sample files with their versions, signatures, and VirusTotal answers, which devices have them, uploads that take chunks and add files or versions, and each device's IT folder |
 | `data/fields.ts` | Custom field definitions, and the values on clients, tickets, and contacts (device values are in `rmm.ts`) |
 | `data/ghost.ts` | Ghost Shell: who may open a workspace, the workspaces, panel calls, and the record of changes |
 | `data/ghost-host.ts` | The pretend computer behind each device: services, processes, printers and queues, event logs |

@@ -1,4 +1,4 @@
-// Client settings: details, device folders and policies, device approval, NetBox tenant, enrollment, and archiving.
+// Client settings: details, device folders and policies, device approval, the client's own IT folder, NetBox tenant, enrollment, and archiving.
 // In single company mode the same page is "Company settings", without billing and archiving.
 import { useQuery } from "@tanstack/react-query";
 import { Archive, Building2, Download, FolderTree, RotateCcw, Settings } from "lucide-react";
@@ -15,6 +15,7 @@ import { ClientNetBoxCard } from "@/pages/netbox/ClientNetBoxCard";
 import { FolderIndex, PolicyListEditor, REPLACE_HINT, useFolders } from "@/pages/rmm/folders";
 import { useAddDevice } from "@/pages/rmm/AddDevice";
 import { isJsonEqual, Segmented, useUnsavedGuard } from "./shared";
+import { ClientItFolderCard } from "./admin/ItFolder";
 
 // Device approval is on the Devices card, and the hourly rate is edited on the Billing card.
 const detailFields = clientFields.filter((f) => f.name !== "device_approval" && f.name !== "hourly_rate");
@@ -225,6 +226,7 @@ export default function ClientSettings() {
   const canWrite = useCan("clients.edit") && writable;
   const canPolicies = useCan("automation.edit") && writable;
   const canBilling = useCan("billing.edit") && canWrite;
+  const isAdmin = useIsAdmin();
   const invalidate = useInvalidate();
   const { toast, confirm } = useFeedback();
   const id = scope.clientId;
@@ -297,6 +299,8 @@ export default function ClientSettings() {
         <div className="min-w-0 space-y-4">
           {!single && <ClientBillingCard key={client.id} client={client} canWrite={canBilling} onSaved={refresh} />}
           <DevicesCard client={client} canWrite={canWrite} onSaved={refresh} />
+          {/* Single company mode has one folder setting, under Administration › Settings › IT folder. */}
+          {isAdmin && !single && <ClientItFolderCard key={`it-folder-${client.id}`} clientId={client.id} />}
           <ClientNetBoxCard clientId={client.id} />
         </div>
       </div>

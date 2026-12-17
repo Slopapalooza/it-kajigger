@@ -8,7 +8,7 @@ import {
 import { FileSignature, FileText, FolderKanban, Gauge, Ghost, KeySquare, Mail, Mails, PackageCheck, ScreenShare, Signature } from "lucide-react";
 import { BarChart3, BookOpenCheck, CircleFadingArrowUp, CloudDownload, DatabaseBackup, History, MessageSquareText } from "lucide-react";
 import { Ban, Hourglass, ShieldUser } from "lucide-react";
-import { Folder } from "lucide-react";
+import { FileStack, Folder, FolderLock } from "lucide-react";
 
 export type Counts = Record<string, number>;
 
@@ -139,8 +139,10 @@ export const NAV: NavSection[] = [
     id: "automation", label: "Automation", icon: Workflow, perm: "devices.view",
     children: [
       { label: "Scripts", path: "/scripts", icon: SquareTerminal },
+      { label: "File library", path: "/file-library", icon: FileStack,
+        keywords: "files installers tools configuration upload versions sha-256 virustotal send to devices library file variable msi exe zip" },
       { label: "Policies", path: "/policies", icon: SlidersHorizontal,
-        keywords: "monitoring conditions thresholds patching antivirus defender asr lockdown isolation remote access ghost shell admin access jit turn on tray agent desktop previews third-party updates software" },
+        keywords: "monitoring conditions thresholds patching antivirus defender asr lockdown isolation remote access ghost shell admin access jit turn on tray agent desktop previews third-party updates software files library" },
       { label: "Scheduled tasks", path: "/tasks", icon: CalendarClock },
       { label: "Custom fields", path: "/custom-fields", icon: ListPlus, keywords: "device client ticket contact fields required" },
       { label: "Jobs", path: "/jobs", icon: ListChecks },
@@ -308,6 +310,8 @@ export const NAV: NavSection[] = [
         keywords: "mode single company internal it msp managed service provider clients billing turn off hide operating" },
       { label: "Default device folders", path: "/admin/settings?tab=device-folders", icon: Folder, admin: true, searchOnly: true,
         keywords: "device folders template default folder structure new clients policies auto place enroll class workstations servers" },
+      { label: "IT folder", path: "/admin/settings?tab=it-folder", icon: FolderLock, admin: true, searchOnly: true,
+        keywords: "it folder library folder programdata itkj locked folder tools logs file library devices path" },
       { label: "VirusTotal", path: "/admin/settings?tab=virustotal", icon: ShieldUser, admin: true, searchOnly: true,
         keywords: "virustotal reputation hash lookup api key admin access jit malware" },
       { label: "Company logo", path: "/admin/settings?tab=company", icon: Settings, admin: true, searchOnly: true, keywords: "logo branding image brand company settings" },

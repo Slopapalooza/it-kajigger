@@ -169,6 +169,7 @@ mod tests {
             approval: Approval::Pending,
             server_time: None,
             signing: None,
+            it_folder: None,
         };
         assert!(validate_response(&ok).is_ok());
         let mut bad = ok.clone();

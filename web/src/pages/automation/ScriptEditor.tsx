@@ -6,6 +6,7 @@ import { Link, useNavigate, useParams } from "react-router";
 import { CodeEditor } from "@/components/code";
 import { TagsInput } from "@/components/form";
 import { JobDrawer, ScriptVariables } from "@/components/jobs";
+import { LibraryFileSelect } from "@/components/LibraryFileSelect";
 import { Badge, Button, Card, Checkbox, cx, Drawer, EmptyState, ErrorNote, Field, HelpTip, IconButton, Input, Loading, Modal, PageHeader, Select, Textarea, useFeedback } from "@/components/ui";
 import { api, errorMessage, type List } from "@/lib/api";
 import { fmtDateTime, fmtDuration, plural, timeAgo } from "@/lib/format";
@@ -24,7 +25,7 @@ type Form = {
 const VAR_TYPES: { value: string; label: string }[] = [
   { value: "string", label: "Text" }, { value: "integer", label: "Whole number" }, { value: "decimal", label: "Decimal number" },
   { value: "checkbox", label: "Checkbox" }, { value: "date", label: "Date" }, { value: "dropdown", label: "Dropdown" },
-  { value: "ip", label: "IP address" }, { value: "secret", label: "Secret (masked)" },
+  { value: "ip", label: "IP address" }, { value: "secret", label: "Secret (masked)" }, { value: "file", label: "Library file" },
 ];
 
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -175,7 +176,9 @@ function VariablesBuilder({ form, setForm, problems, disabled }: { form: Form; s
                     disabled={disabled}
                     onChange={(e) => {
                       const type = e.target.value;
-                      update(v.key, { type, default: type === "checkbox" ? (v.default === "true" ? "true" : "false") : v.type === "checkbox" ? "" : v.default });
+                      // A library file's default is a file's ID, so it does not carry over to or from another type.
+                      const fresh = v.type === "checkbox" || v.type === "file" || type === "file";
+                      update(v.key, { type, default: type === "checkbox" ? (v.default === "true" ? "true" : "false") : fresh ? "" : v.default });
                     }}
                   >
                     {VAR_TYPES.map((t) => <option key={t.value} value={t.value}>{t.label}</option>)}
@@ -195,8 +198,14 @@ function VariablesBuilder({ form, setForm, problems, disabled }: { form: Form; s
                 </Field>
               )}
               <div className="mt-3 flex flex-wrap items-end gap-x-5 gap-y-3">
-                <Field label="Default value" className="w-64">
-                  {v.type === "checkbox" ? (
+                <Field
+                  label="Default value"
+                  className={v.type === "file" ? "w-full max-w-md" : "w-64"}
+                  hint={v.type === "file" ? "On the device this variable holds the file's full path (an unpacked zip's folder)." : undefined}
+                >
+                  {v.type === "file" ? (
+                    <LibraryFileSelect value={v.default} disabled={disabled} emptyLabel="No default" onChange={(id) => update(v.key, { default: id })} />
+                  ) : v.type === "checkbox" ? (
                     <Select value={v.default === "true" ? "true" : "false"} disabled={disabled} onChange={(e) => update(v.key, { default: e.target.value })}>
                       <option value="false">Unchecked</option>
                       <option value="true">Checked</option>
@@ -248,11 +257,18 @@ function TestRunDialog({ open, onClose, device, onChangeDevice, form, onStarted 
   const run = async () => {
     if (!device) return;
     const resolved: Record<string, string> = {};
+    // Library file variables go apart: the server checks each file against the device and sends it with the job, and
+    // the variable holds its path on the device.
+    const files: Record<string, string> = {};
     for (const v of variables) {
       const val = values[v.name] ?? v.default ?? "";
       if (v.required && val === "" && v.type !== "checkbox") {
-        setError(new Error(`Enter a value for ${v.label || v.name}.`));
+        setError(new Error(`${v.type === "file" ? "Choose a library file" : "Enter a value"} for ${v.label || v.name}.`));
         return;
+      }
+      if (v.type === "file") {
+        if (val !== "") files[v.name] = val;
+        continue;
       }
       resolved[v.name] = v.type === "checkbox" ? (val === "true" ? "true" : "false") : val;
     }
@@ -263,6 +279,7 @@ function TestRunDialog({ open, onClose, device, onChangeDevice, form, onStarted 
         language: form.language,
         content: form.content,
         variables: resolved,
+        ...(Object.keys(files).length ? { files } : {}),
         name: `Test run: ${form.name.trim() || "untitled script"}`,
         run_as: runAs,
         timeout_seconds: form.timeout_seconds,

@@ -10,9 +10,9 @@ export type Ctx = {
 };
 export type Handler = (ctx: Ctx) => unknown;
 
-/** An error answer in the server's shape: `{ error, code }` with a status. */
+/** An error answer in the server's shape: `{ error, code, fields }` with a status. */
 export class DemoError {
-  constructor(public status: number, public error: string, public code?: string) {}
+  constructor(public status: number, public error: string, public code?: string, public fields?: Record<string, unknown>) {}
 }
 
 /** For anything that needs a live device, a live server, or money and mail: a plain note instead of a failure. */

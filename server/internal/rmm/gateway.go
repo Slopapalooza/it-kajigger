@@ -216,6 +216,8 @@ func (m *module) enroll(w http.ResponseWriter, r *http.Request) error {
 	if s := m.signingForEnrollment(ctx); s != nil {
 		answer["signing"] = s // the agent pins the signed publisher list from here (section 10)
 	}
+	// install creates and locks the client's IT folder before the service starts (section 15.1).
+	answer["it_folder"] = m.itFolderFor(ctx, clientID)
 	httpx.OK(w, answer)
 	return nil
 }

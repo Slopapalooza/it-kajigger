@@ -188,6 +188,7 @@ const permissions = [
   {"key": "recovery_keys.reveal", "group": "Devices", "label": "Reveal recovery keys", "help": "Show BitLocker recovery keys.", "write": true},
   {"key": "devices.encrypt", "group": "Devices", "label": "Turn on BitLocker", "help": "Turn on BitLocker drive encryption. The recovery key is stored here before encryption starts.", "write": true},
   {"key": "automation.edit", "group": "Devices", "label": "Edit automation", "help": "Scripts, policies, scheduled tasks, patch rules, and custom fields. These apply across clients.", "write": true, "all_clients": true},
+  {"key": "library.edit", "group": "Devices", "label": "Manage the file library", "help": "Upload files and new versions, choose which clients get them, and delete them. Scripts may run these files as SYSTEM on devices.", "write": true, "all_clients": true},
   {"key": "netbox.view", "group": "Infrastructure", "label": "View infrastructure", "help": "Sites, racks, devices, IPAM, and the rest in NetBox.", "write": false},
   {"key": "netbox.edit", "group": "Infrastructure", "label": "Edit infrastructure", "help": "Create, change, and delete NetBox records.", "write": true},
   {"key": "reports.view", "group": "Reports", "label": "Run reports", "help": "Run and export reports for the clients the technician can see.", "write": false},

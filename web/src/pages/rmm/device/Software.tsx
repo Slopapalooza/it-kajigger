@@ -1,7 +1,8 @@
 // Software tab: installed software, one row per app (a Chocolatey package and the program it installed are one row),
 // with Chocolatey install, uninstall, and replace, and which titles have a third-party update. A failed install or
 // replace stays on the list as a red row (the app is missing, and after a replace its old copy is gone too), with
-// Install again and Clear; a failed uninstall turns the app's own row red.
+// Install again and Clear; a failed uninstall turns the app's own row red. Below the list: the device's IT folder and
+// the library files it keeps.
 import { ArrowUpCircle, Copy, Eraser, PackagePlus, PackageSearch, Replace, RotateCw, Trash2 } from "lucide-react";
 import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { DataTable, type Column } from "@/components/table";
@@ -21,6 +22,7 @@ import {
 } from "../SoftwareFailures";
 import type { DevicePatch } from "../types";
 import { useDevice } from "./context";
+import { DeviceLibraryCard } from "./Library";
 
 type Software = {
   name: string; version: string | null; publisher: string | null; install_date: string | null; source: string | null; package_id: string | null;
@@ -306,6 +308,7 @@ export default function SoftwareTab() {
         actions={canRun && <Button variant="primary" icon={PackagePlus} onClick={() => setInstalling(true)}>Install package</Button>}
         empty={<EmptyState icon={PackageSearch} title={list.q ? "No software matches" : "No software reported yet"}>{list.q ? null : "The list fills in after the agent's next inventory."}</EmptyState>}
       />
+      <div className="mt-4"><DeviceLibraryCard /></div>
       <InstallDialog open={installing} onClose={() => setInstalling(false)} />
       <ReplaceDialog
         deviceId={device.id}

@@ -110,6 +110,11 @@ func Mount(pub, priv chi.Router, a *app.App) {
 		r.Get("/scripts/{id}/versions", h(m.scriptVersions))
 		r.Route("/tasks", func(t chi.Router) { m.scheduledTasks().Mount(t, a) })
 
+		// File library and IT folder (filelib.go, filelib_agent.go)
+		r.Route("/library", m.mountLibrary)
+		r.Get("/devices/{id}/library", h(m.deviceLibrary))
+		r.Get("/it-folder", h(m.getITFolder))
+
 		// Policies
 		r.Get("/policies", h(m.listPolicies))
 		r.Post("/policies", h(m.savePolicy))
@@ -199,6 +204,8 @@ func Mount(pub, priv chi.Router, a *app.App) {
 		r.Get("/signing/certificate", h(m.downloadSigningCertificate))
 	})
 	admin.Put("/rmm/remote/settings", h(m.putRemoteSettings))
+	admin.Put("/rmm/it-folder", h(m.putITFolder))
+	admin.Put("/rmm/clients/{id}/it-folder", h(m.putClientITFolder))
 	admin.Put("/rmm/ghost/settings", h(m.putGhostSettings))
 	admin.Post("/rmm/ghost/{wid}/revoke", h(func(w http.ResponseWriter, r *http.Request) error { return m.endGhost(w, r, true) }))
 	admin.Put("/rmm/signing", h(m.putSigning))
@@ -236,6 +243,7 @@ func MountAgent(r chi.Router, a *app.App) {
 	r.Get("/whoami", httpx.H(m.agentWhoami))
 	r.Post("/tickets", httpx.H(m.agentTicket))
 	r.Get("/download/{component}", httpx.H(m.agentDownload))
+	r.Get("/library/{version}", httpx.H(m.agentLibraryDownload))
 	r.Get("/install.ps1", m.installPS1)
 }
 

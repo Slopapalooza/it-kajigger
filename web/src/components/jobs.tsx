@@ -7,6 +7,7 @@ import { api, errorMessage, type List } from "@/lib/api";
 import { fmtDateTime, timeAgo } from "@/lib/format";
 import { useCan, useInvalidate } from "@/lib/scope";
 import { jobStatusTone, StatusBadge } from "./bits";
+import { LibraryFileSelect } from "./LibraryFileSelect";
 import { Badge, Button, Checkbox, cx, DL, Drawer, ErrorNote, Field, Input, Loading, Modal, Select, useFeedback } from "./ui";
 
 export type Job = {
@@ -153,6 +154,18 @@ export function ScriptVariables({ variables, values, onChange }: { variables: Sc
                 placeholder={isSet ? "Set (stored encrypted). Type to replace." : "Not set"}
                 onChange={(e) => set(v.name, e.target.value)}
               />
+            </Field>
+          );
+        }
+        if (v.type === "file") {
+          return (
+            <Field
+              key={v.name}
+              label={label}
+              required={v.required}
+              hint={<><code className="text-[11px]">$env:{v.name}</code> holds the file's full path on the device (an unpacked zip's folder).</>}
+            >
+              <LibraryFileSelect value={val} required={v.required} emptyLabel={v.required ? "Choose a file…" : "None"} onChange={(id) => set(v.name, id)} />
             </Field>
           );
         }

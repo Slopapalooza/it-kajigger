@@ -119,6 +119,8 @@ pub struct Core {
     pub bitlocker: crate::bitlocker::State,
     /// Desktop previews (section 13).
     pub previews: crate::desktop_preview::Previews,
+    /// The file library and the IT folder (section 15).
+    pub library: Arc<crate::library::Library>,
     /// Set when the agent is shutting down.
     pub stop: CancelFlag,
     pub exit_action: Mutex<ExitAction>,
@@ -300,6 +302,7 @@ impl Core {
             jit_manager.forbid_install();
         }
         let tray_writer = TrayStatusWriter::new(&paths);
+        let library = Arc::new(crate::library::Library::new(&paths));
         let core = Arc::new(Core {
             http,
             paths,
@@ -328,6 +331,7 @@ impl Core {
             relay,
             bitlocker: crate::bitlocker::State::default(),
             previews: crate::desktop_preview::Previews::system(),
+            library,
             stop,
             exit_action: Mutex::new(ExitAction::None),
             policy_changed: Notify::new(),
@@ -622,6 +626,9 @@ impl Core {
                     anyhow::anyhow!("the JIT admin module is busy; its state is reported when that is done")
                 })?;
                 serde_json::to_value(report)?
+            } else if section == Section::Library {
+                // The file library knows what it placed (section 15.6).
+                self.library.report(self).await
             } else {
                 let options = inventory::Options {
                     escrow_recovery_keys: self.policy().config.agent.escrow_recovery_keys,

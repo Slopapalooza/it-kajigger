@@ -152,6 +152,8 @@ func (m *module) onInventory(ctx context.Context, c *agentConn, raw []byte) erro
 		err = m.ingestJit(ctx, c.deviceID, inv.Data)
 	case "encryption":
 		err = m.ingestEncryption(ctx, c.deviceID, inv.Data)
+	case "library":
+		err = m.ingestLibrary(ctx, c, inv.Data)
 	default:
 		return nil
 	}
@@ -403,6 +405,8 @@ func (m *module) onEvent(ctx context.Context, c *agentConn, raw []byte) error {
 			m.noteAgentVersion(ctx, c.deviceID, to)
 		}
 		m.a.LogActivity(ctx, app.Activity{DeviceID: c.deviceID, Kind: "agent.agent_updated", Severity: ev.Severity, Message: nonEmpty(ev.Message, ev.Kind), Data: ev.Data})
+	case "library":
+		m.onLibraryEvent(ctx, c, ev.Severity, ev.Message, ev.Data)
 	case "condition":
 		id, _ := ev.Data["condition_id"].(string)
 		state, _ := ev.Data["state"].(string)

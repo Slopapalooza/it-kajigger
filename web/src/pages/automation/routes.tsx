@@ -22,6 +22,8 @@ import Updates from "./admin/Updates";
 import Https from "./admin/Https";
 import ClientSettings from "./ClientSettings";
 import CustomFields from "./CustomFields";
+import FileLibrary from "./library/FileLibrary";
+import FilePage from "./library/FilePage";
 import Policies from "./Policies";
 import PolicyEditor from "./policy/PolicyEditor";
 import ScriptEditor from "./ScriptEditor";
@@ -36,6 +38,8 @@ export function automationRoutes() {
       <Route path="scripts" element={<Scripts />} />
       <Route path="scripts/new" element={<ScriptEditor />} />
       <Route path="scripts/:id" element={<ScriptEditor />} />
+      <Route path="file-library" element={<FileLibrary />} />
+      <Route path="file-library/:id" element={<FilePage />} />
       <Route path="policies" element={<Policies />} />
       <Route path="policies/:id" element={<PolicyEditor />} />
       <Route path="tasks" element={<Tasks />} />

@@ -532,7 +532,7 @@ func (m *module) backupScriptJob(ctx context.Context, deviceID int64, src *backu
 	if err != nil {
 		return jobSpec{}, err
 	}
-	return m.scriptJob(s, deviceID, nil, "", false)
+	return m.scriptJob(ctx, s, deviceID, nil, "", false)
 }
 
 // collectBackups queues the source's report script on a device and records the run on every monitor it serves.

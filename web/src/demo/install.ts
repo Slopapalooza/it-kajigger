@@ -14,6 +14,7 @@ import { register as registerMisc } from "./data/misc";
 import { register as registerSoftware } from "./data/software";
 import { register as registerFields } from "./data/fields";
 import { register as registerAdmin } from "./data/admin";
+import { register as registerLibrary } from "./data/library";
 
 export function installDemo() {
   // Order matters only where patterns overlap: the first registered route that matches answers.
@@ -21,6 +22,7 @@ export function installDemo() {
   registerFields();
   registerGhost();
   registerSoftware();
+  registerLibrary();
   registerRmm();
   registerPsa();
   registerBilling();
@@ -43,7 +45,7 @@ export function installDemo() {
         body = null;
       }
     } else if (init?.body instanceof Blob) {
-      body = init.body; // a Ghost Shell upload's file
+      body = init.body; // a Ghost Shell upload's file, or a chunk of a file library upload
     } else if (init?.body instanceof FormData) {
       body = init.body; // an upload form (the credential import reads only its text fields)
     }
@@ -57,7 +59,7 @@ export function installDemo() {
         if (out instanceof Response) return out; // a file download
         return new Response(out === undefined ? "" : JSON.stringify(out), { status: 200, headers });
       } catch (e) {
-        if (e instanceof DemoError) return new Response(JSON.stringify({ error: e.error, code: e.code }), { status: e.status, headers });
+        if (e instanceof DemoError) return new Response(JSON.stringify({ error: e.error, code: e.code, fields: e.fields }), { status: e.status, headers });
         console.error(`[demo] ${method} ${path} failed`, e);
         return new Response(JSON.stringify({ error: "The demo could not answer this request." }), { status: 500, headers });
       }

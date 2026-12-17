@@ -1,4 +1,4 @@
-// Administration settings: company details, outgoing email, tickets and time, data retention, and the mode (MSP or single company). Administrators only.
+// Administration settings: company details, outgoing email, tickets and time, device folders, the IT folder, data retention, and the mode (MSP or single company). Administrators only.
 // API keys and the Chocolatey package list have their own pages; old links to those tabs are redirected.
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Settings as SettingsIcon } from "lucide-react";
@@ -12,6 +12,7 @@ import { TicketCategoriesCard } from "@/pages/psa/ticket/categories";
 import { AdminOnly, isJsonEqual, NumberInput, useUnsavedGuard } from "../shared";
 import { RetentionTab } from "./RetentionSettings";
 import { FolderTemplateTab } from "./FolderTemplate";
+import { ItFolderTab } from "./ItFolder";
 import { LogoCard } from "./Branding";
 import { ModeTab } from "./ModeSettings";
 import { VirusTotalTab } from "@/pages/jit/VirusTotalTab";
@@ -197,7 +198,7 @@ function TicketsTab() {
 // outside lookup service.
 const TABS = [
   { id: "company", label: "Company" }, { id: "mode", label: "Operating mode" }, { id: "email", label: "Outgoing email" },
-  { id: "tickets", label: "Tickets and time" }, { id: "device-folders", label: "Device folders" },
+  { id: "tickets", label: "Tickets and time" }, { id: "device-folders", label: "Device folders" }, { id: "it-folder", label: "IT folder" },
   { id: "retention", label: "Data retention" }, { id: "virustotal", label: "VirusTotal" },
 ];
 /** Tabs that moved to their own pages. */
@@ -218,6 +219,7 @@ function SettingsPage() {
       {tab === "tickets" && <div className="space-y-4"><TicketsTab /><TicketCategoriesCard /></div>}
       {tab === "retention" && <RetentionTab />}
       {tab === "device-folders" && <FolderTemplateTab />}
+      {tab === "it-folder" && <ItFolderTab />}
       {tab === "mode" && <ModeTab />}
       {tab === "virustotal" && <VirusTotalTab />}
     </>

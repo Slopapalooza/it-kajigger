@@ -101,6 +101,7 @@ pub const CAPABILITIES: &[&str] = &[
     "server_address",
     "software_replace",
     "choco_business",
+    "file_library",
 ];
 
 /// Announced in `hello` besides [`CAPABILITIES`] when the agent can relay to the JIT module's broker
@@ -190,6 +191,10 @@ pub struct EnrollResponse {
     /// The publisher list (section 10), so the agent pins it at enrollment.
     #[serde(default)]
     pub signing: Option<Signing>,
+    /// The IT folder of the device's client (section 15.1), as the setting reads (`%ProgramData%\\ITKJ`), not
+    /// expanded. `None` when absent or not text (an older server): `install` then makes no IT folder.
+    #[serde(default, deserialize_with = "lenient")]
+    pub it_folder: Option<String>,
 }
 
 impl std::fmt::Debug for EnrollResponse {
@@ -200,6 +205,7 @@ impl std::fmt::Debug for EnrollResponse {
             .field("approval", &self.approval)
             .field("server_time", &self.server_time)
             .field("signing", &self.signing)
+            .field("it_folder", &self.it_folder)
             .finish()
     }
 }
@@ -306,14 +312,18 @@ pub enum Section {
     Encryption,
     /// The JIT admin module (section 14). Reported by the JIT module manager, not by a collector.
     Jit,
+    /// The IT folder and the library files on the device (section 15.6). Reported by the file library, not by a
+    /// collector.
+    Library,
 }
 
 impl Section {
     /// In sending order. `remote` comes early so that it never waits behind a Windows Update scan.
-    pub const ALL: [Section; 8] = [
+    pub const ALL: [Section; 9] = [
         Section::System,
         Section::Remote,
         Section::Jit,
+        Section::Library,
         Section::Software,
         Section::Patches,
         Section::Antivirus,
@@ -331,6 +341,7 @@ impl Section {
             Section::Threats => "threats",
             Section::Encryption => "encryption",
             Section::Jit => "jit",
+            Section::Library => "library",
         }
     }
 
@@ -416,6 +427,8 @@ pub enum EventKind {
     /// The agent moved to the server's new address, could not, or went back (section 2.5): `data.state` is
     /// `moved`, `failed`, or `reverted`.
     ServerAddress,
+    /// The IT folder or a library file (section 15.7): `data.action` says what happened.
+    Library,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1256,6 +1269,7 @@ pub const SAFE_MODE_REFUSED_KINDS: &[&str] = &[
     "process_kill",
     "uninstall_agent",
     "bitlocker_enable",
+    "library_fetch",
 ];
 
 /// Every job kind in section 3.
@@ -1278,6 +1292,7 @@ pub const JOB_KINDS: &[&str] = &[
     "list_processes",
     "uninstall_agent",
     "bitlocker_enable",
+    "library_fetch",
 ];
 
 /// `Debug` names the variables but leaves out their values, which may be secrets.
@@ -1287,6 +1302,9 @@ pub struct ScriptPayload {
     pub content: String,
     #[serde(default, deserialize_with = "null_as_default")]
     pub variables: BTreeMap<String, String>,
+    /// Library files the script uses (section 15.3), each set as the environment variable it names.
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub files: Vec<ScriptLibraryFile>,
 }
 
 impl std::fmt::Debug for ScriptPayload {
@@ -1295,8 +1313,81 @@ impl std::fmt::Debug for ScriptPayload {
             .field("language", &self.language)
             .field("content", &format_args!("<{} bytes>", self.content.len()))
             .field("variables", &self.variables.keys().collect::<Vec<_>>())
+            .field("files", &self.files)
             .finish()
     }
+}
+
+/// A library file as the policy (section 15.2), a `script` job, and a `library_fetch` job name it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LibraryFileEntry {
+    pub file_id: i64,
+    pub version_id: i64,
+    /// The file name in `Library` (`unpack: "none"`), the folder name in `Library` (`"library"`), or only a label
+    /// (`"folder"`).
+    pub name: String,
+    /// Lowercase hex SHA-256 of the file as the server stored it.
+    pub sha256: String,
+    pub size: u64,
+    /// Only SYSTEM and Administrators may read it.
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub hidden: bool,
+    /// `none`, `library`, or `folder`. Kept as text: a value this agent does not know fails that one file, not
+    /// everything that carries it.
+    #[serde(default = "unpack_none", deserialize_with = "unpack_or_none")]
+    pub unpack: String,
+    /// The folder an archive is unpacked into (`unpack: "folder"`), as the setting reads (not expanded).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+fn unpack_none() -> String {
+    "none".to_string()
+}
+
+/// `unpack`, where `null` (a Go server's empty value) reads as `none`. A value that is not text is an error.
+fn unpack_or_none<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_else(unpack_none))
+}
+
+/// A library file of a `script` job: the entry and the variable that gets its path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptLibraryFile {
+    pub variable: String,
+    pub file_id: i64,
+    pub version_id: i64,
+    pub name: String,
+    pub sha256: String,
+    pub size: u64,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub hidden: bool,
+    #[serde(default = "unpack_none", deserialize_with = "unpack_or_none")]
+    pub unpack: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+impl ScriptLibraryFile {
+    /// The file entry without the variable.
+    pub fn entry(&self) -> LibraryFileEntry {
+        LibraryFileEntry {
+            file_id: self.file_id,
+            version_id: self.version_id,
+            name: self.name.clone(),
+            sha256: self.sha256.clone(),
+            size: self.size,
+            hidden: self.hidden,
+            unpack: self.unpack.clone(),
+            path: self.path.clone(),
+        }
+    }
+}
+
+/// `library_fetch` (section 15.3): places library files ahead of time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LibraryFetchPayload {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub files: Vec<LibraryFileEntry>,
 }
 
 /// `Debug` shows the size of `params` only: package parameters may hold a license key.
@@ -1958,6 +2049,55 @@ mod tests {
 
         let err: ErrorBody = serde_json::from_value(json!({"error": "nope", "code": "token_expired"})).expect("error");
         assert_eq!(err.code.as_deref(), Some("token_expired"));
+
+        // The IT folder (section 15.1): taken as sent, never expanded; absent or not text is none.
+        let with_folder: EnrollResponse =
+            serde_json::from_value(json!({"device_id": 1, "device_key": "k", "it_folder": "%ProgramData%\\ITKJ"}))
+                .expect("it folder");
+        assert_eq!(with_folder.it_folder.as_deref(), Some("%ProgramData%\\ITKJ"));
+        assert_eq!(approved.it_folder, None);
+        let odd: EnrollResponse =
+            serde_json::from_value(json!({"device_id": 1, "device_key": "k", "it_folder": 5})).expect("odd folder");
+        assert_eq!(odd.it_folder, None);
+    }
+
+    #[test]
+    fn library_file_entries_in_scripts_and_fetches() {
+        let p: ScriptPayload = serde_json::from_value(json!({
+            "language": "powershell", "content": "Start-Process $env:Installer", "variables": {"Mode": "quiet"},
+            "files": [{ "variable": "Installer", "file_id": 12, "version_id": 40, "name": "setup.exe",
+                        "sha256": "ab", "size": 734003200, "hidden": false, "unpack": "none" }]
+        }))
+        .expect("script with files");
+        assert_eq!(p.files.len(), 1);
+        let entry = p.files[0].entry();
+        assert_eq!((entry.file_id, entry.version_id, entry.size), (12, 40, 734003200));
+        assert_eq!((entry.unpack.as_str(), entry.path.as_deref()), ("none", None));
+        assert!(format!("{p:?}").contains("Installer"));
+        // Older payloads have no files; null is none.
+        let p: ScriptPayload =
+            serde_json::from_value(json!({"language": "cmd", "content": "ver", "files": null})).expect("null files");
+        assert!(p.files.is_empty());
+        // Defaults and a Go server's nulls.
+        let f: LibraryFetchPayload = serde_json::from_value(json!({"files": [
+            { "file_id": 14, "version_id": 44, "name": "Scanner", "sha256": "cd", "size": 5,
+              "hidden": null, "unpack": null },
+            { "file_id": 15, "version_id": 45, "name": "Tool", "sha256": "ef", "size": 6,
+              "unpack": "folder", "path": "%ProgramFiles%\\Acme" }
+        ]}))
+        .expect("fetch");
+        assert!(!f.files[0].hidden);
+        assert_eq!(f.files[0].unpack, "none");
+        assert_eq!(f.files[1].path.as_deref(), Some("%ProgramFiles%\\Acme"));
+        // Wrong types are refused.
+        assert!(serde_json::from_value::<LibraryFetchPayload>(
+            json!({"files": [{ "file_id": "12", "version_id": 1, "name": "a", "sha256": "", "size": 1 }]})
+        )
+        .is_err());
+        assert!(serde_json::from_value::<LibraryFetchPayload>(
+            json!({"files": [{ "file_id": 12, "version_id": 1, "name": "a", "sha256": "", "size": 1, "unpack": 3 }]})
+        )
+        .is_err());
     }
 
     #[test]
@@ -2104,7 +2244,8 @@ mod tests {
         assert_eq!(v["safe_mode"], true);
         assert_eq!(v["server_url"], "https://rmm.example.com");
         assert_eq!(v["capabilities"][0], "script");
-        assert_eq!(v["capabilities"].as_array().map(|a| a.len()), Some(19));
+        assert_eq!(v["capabilities"].as_array().map(|a| a.len()), Some(20));
+        assert!(CAPABILITIES.contains(&"file_library"));
         assert!(CAPABILITIES.contains(&"software_replace"));
         assert!(CAPABILITIES.contains(&"choco_business"));
         assert!(CAPABILITIES.contains(&"server_address"));
@@ -2347,10 +2488,17 @@ mod tests {
             other => panic!("{other:?}"),
         }
         // An action this agent does not know is kept as Unknown, so it is ignored rather than refused.
-        let m: ServerMessage =
-            serde_json::from_value(json!({"type": "ghost_file", "workspace_id": 1, "transfer_id": "x", "action": "rewind"}))
-                .unwrap();
-        assert!(matches!(m, ServerMessage::GhostFile(GhostFile { action: GhostFileAction::Unknown, .. })));
+        let m: ServerMessage = serde_json::from_value(
+            json!({"type": "ghost_file", "workspace_id": 1, "transfer_id": "x", "action": "rewind"}),
+        )
+        .unwrap();
+        assert!(matches!(
+            m,
+            ServerMessage::GhostFile(GhostFile {
+                action: GhostFileAction::Unknown,
+                ..
+            })
+        ));
 
         let v = round_trip_agent(&AgentMessage::GhostFileOut(GhostFileOut {
             workspace_id: 17,
@@ -2419,7 +2567,8 @@ mod tests {
             assert_eq!(Section::parse(section.as_str()), Some(section));
         }
         assert_eq!(Section::parse("metrics"), None);
-        assert_eq!(Section::ALL.len(), 8);
+        assert_eq!(Section::ALL.len(), 9);
+        assert_eq!(Section::parse("library"), Some(Section::Library));
         assert_eq!(Section::parse("services"), None);
         assert_eq!(Section::parse("remote"), Some(Section::Remote));
         assert_eq!(Section::parse("jit"), Some(Section::Jit));
@@ -2571,6 +2720,7 @@ mod tests {
             (EventKind::RebootInitiated, "reboot_initiated"),
             (EventKind::AgentUpdateFailed, "agent_update_failed"),
             (EventKind::ServerAddress, "server_address"),
+            (EventKind::Library, "library"),
         ] {
             assert_eq!(serde_json::to_value(kind).expect("kind"), json!(text));
         }
@@ -3110,8 +3260,9 @@ mod tests {
         for kind in SAFE_MODE_REFUSED_KINDS {
             assert!(JOB_KINDS.contains(kind), "{kind}");
         }
-        assert_eq!(SAFE_MODE_REFUSED_KINDS.len(), 12);
-        assert_eq!(JOB_KINDS.len(), 18);
+        assert_eq!(SAFE_MODE_REFUSED_KINDS.len(), 13);
+        assert_eq!(JOB_KINDS.len(), 19);
+        assert!(SAFE_MODE_REFUSED_KINDS.contains(&"library_fetch"));
     }
 
     #[test]

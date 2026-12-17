@@ -718,8 +718,10 @@ mod imp {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
         let http = crate::net::http_client()?;
         println!("Enrolling with {}", server.as_str());
+        let mut it_folder = None;
         match runtime.block_on(crate::enroll::enroll(&http, &server, &with, false)) {
             Ok(response) => {
+                it_folder = response.it_folder.clone();
                 config.device_id = Some(response.device_id);
                 config.device_key = Some(Secret::new(response.device_key));
                 println!("Enrolled as device {}.", response.device_id);
@@ -739,6 +741,14 @@ mod imp {
                 println!("Could not enroll yet ({message}). The service will keep trying.");
                 // The service pins the first signed publisher list it receives.
                 crate::signing::pin_at_install(&paths, None).map_err(|e| anyhow::anyhow!(e))?;
+            }
+        }
+        // The IT folder (protocol section 15.1), before the service starts, so a script that runs before the first
+        // policy finds it ready. A problem does not stop the install: the service reports it.
+        if let Some(folder) = it_folder.as_deref() {
+            match crate::library::install_it_folder(&paths, folder) {
+                Ok(line) => println!("{line}"),
+                Err(e) => println!("The IT folder {folder} could not be prepared yet ({e}). The service reports it."),
             }
         }
         config.save(&paths)?;
@@ -865,6 +875,14 @@ mod imp {
         // Certificates the agent added to the machine's trust stores go with it; its record of
         // them is in the data folder too.
         match crate::signing::on_agent_uninstall(&paths) {
+            Ok(Some(done)) => println!("{done}"),
+            Ok(None) => {}
+            Err(e) => problems.push(e),
+        }
+
+        // The file library's folders: `Library`, unpacked folders, and the folders it made when they are empty.
+        // Its record is in the data folder too.
+        match crate::library::on_agent_uninstall(&paths) {
             Ok(Some(done)) => println!("{done}"),
             Ok(None) => {}
             Err(e) => problems.push(e),
