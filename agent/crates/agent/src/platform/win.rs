@@ -33,6 +33,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, MOVEFILE_DELAY_UNTIL_REBOOT, OPEN_EXISTING, READ_CONTROL,
     WRITE_DAC, WRITE_OWNER,
 };
+use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::RemoteDesktop::{
     WTSActive, WTSDisconnected, WTSDomainName, WTSEnumerateSessionsW, WTSFreeMemory, WTSGetActiveConsoleSessionId,
     WTSQuerySessionInformationW, WTSQueryUserToken, WTSSessionInfoEx, WTSUserName, WTSINFOEXW, WTS_INFO_CLASS,
@@ -41,6 +42,10 @@ use windows_sys::Win32::System::RemoteDesktop::{
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, OpenProcessToken, TerminateProcess, PROCESS_TERMINATE,
+};
+use windows_sys::Win32::UI::Shell::{
+    FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Favorites, FOLDERID_Programs, FOLDERID_SendTo, FOLDERID_StartMenu,
+    FOLDERID_Startup, FOLDERID_Templates, SHGetKnownFolderPath, KF_FLAG_CREATE, KF_FLAG_DONT_VERIFY, KNOWN_FOLDER_FLAG,
 };
 
 use super::{DirAcl, SessionInfo};
@@ -1267,6 +1272,52 @@ pub fn delete_on_reboot(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// The folders of an account that install scripts put shortcuts and files in: `[Environment]::GetFolderPath` and
+/// Chocolatey's shortcut helpers read them.
+const ACCOUNT_FOLDERS: [windows_sys::core::GUID; 8] = [
+    FOLDERID_Desktop,
+    FOLDERID_Documents,
+    FOLDERID_Favorites,
+    FOLDERID_Programs,
+    FOLDERID_SendTo,
+    FOLDERID_StartMenu,
+    FOLDERID_Startup,
+    FOLDERID_Templates,
+];
+
+/// Creates the folders of the account the agent runs as (SYSTEM) that install scripts expect ([`ACCOUNT_FOLDERS`]),
+/// when missing, and returns the ones it created. Windows makes them only when something asks it to, so SYSTEM's
+/// can be missing; `[Environment]::GetFolderPath` then returns an empty path, and a script that puts a shortcut
+/// there fails ("Cannot bind argument to parameter 'Path' because it is an empty string"). A folder that is not on a
+/// fixed local drive is left alone, so SYSTEM does not connect to another computer.
+pub fn ensure_account_folders() -> Vec<PathBuf> {
+    let mut created = Vec::new();
+    for id in &ACCOUNT_FOLDERS {
+        let Some(path) = known_folder(id, KF_FLAG_DONT_VERIFY) else {
+            continue;
+        };
+        if !on_fixed_drive(&path) || path.is_dir() {
+            continue;
+        }
+        if known_folder(id, KF_FLAG_CREATE).is_some() && path.is_dir() {
+            created.push(path);
+        }
+    }
+    created
+}
+
+/// The path of a known folder of the account the agent runs as.
+fn known_folder(id: &windows_sys::core::GUID, flags: KNOWN_FOLDER_FLAG) -> Option<PathBuf> {
+    let mut p: *mut u16 = null_mut();
+    // SAFETY: `p` receives a CoTaskMemAlloc string that is copied and freed below (also on failure, per the API).
+    let hr = unsafe { SHGetKnownFolderPath(id, flags as u32, null_mut(), &mut p) };
+    // SAFETY: `p` is null or a NUL-terminated string from the call.
+    let path = unsafe { from_wide_ptr(p) };
+    // SAFETY: freeing null is allowed; otherwise the buffer came from the call.
+    unsafe { CoTaskMemFree(p as *const c_void) };
+    (hr >= 0 && Path::new(&path).is_absolute()).then(|| PathBuf::from(path))
+}
+
 // ------------------------------------------------------- the file library
 
 /// A file's identity as the file system has it (protocol section 15.5): volume, 128-bit file ID, size, and last
@@ -1859,6 +1910,16 @@ mod tests {
         assert!(first.packets > 0, "a machine that builds this has used its network");
         let second = network_totals().expect("interface table");
         assert!(second.packets >= first.packets && second.received >= first.received);
+    }
+
+    #[test]
+    fn account_folders_are_found_without_creating_them() {
+        for id in &ACCOUNT_FOLDERS {
+            let path = known_folder(id, KF_FLAG_DONT_VERIFY).expect("every account folder has a path");
+            assert!(path.is_absolute(), "{}", path.display());
+        }
+        let programs = known_folder(&FOLDERID_Programs, KF_FLAG_DONT_VERIFY).expect("Start menu programs");
+        assert!(programs.ends_with(r"Start Menu\Programs"), "{}", programs.display());
     }
 
     #[test]

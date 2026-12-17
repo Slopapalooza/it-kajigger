@@ -83,9 +83,9 @@ pub fn arch() -> &'static str {
 
 #[cfg(windows)]
 pub use win::{
-    check_trusted_folder, delete_on_reboot, file_owner_sid, grant_file_to_sid, is_elevated, is_system, kill_process,
-    last_user, machine_id, network_totals, on_fixed_drive, protect, read_untrusted_file, reboot_pending, restrict_dir,
-    time_zone, trusted_program_path, unprotect, user_sessions,
+    check_trusted_folder, delete_on_reboot, ensure_account_folders, file_owner_sid, grant_file_to_sid, is_elevated,
+    is_system, kill_process, last_user, machine_id, network_totals, on_fixed_drive, protect, read_untrusted_file,
+    reboot_pending, restrict_dir, time_zone, trusted_program_path, unprotect, user_sessions,
 };
 
 #[cfg(windows)]
@@ -199,6 +199,9 @@ mod other {
     }
     pub fn delete_on_reboot(_path: &Path) -> io::Result<()> {
         unsupported()
+    }
+    pub fn ensure_account_folders() -> Vec<PathBuf> {
+        Vec::new()
     }
     pub fn kill_process(_pid: u32) -> io::Result<()> {
         unsupported()

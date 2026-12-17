@@ -92,9 +92,27 @@ fn installed_choco() -> Result<PathBuf, JobResult> {
     }
 }
 
-/// Applies the Chocolatey for Business settings the job carries, if any (`choco_setup`). A failure fails the job: the
-/// settings may turn the community repository off, and Chocolatey must not run without them.
-async fn apply_settings(ctx: &JobCtx, permit: &SystemChange, choco: &std::path::Path) -> Result<(), JobResult> {
+/// Gets the device ready for a Chocolatey run that runs package scripts.
+///
+/// First the folders of the account the agent runs as that install scripts put shortcuts in
+/// ([`crate::platform::ensure_account_folders`]): a script fails when one is missing, and a failed package can block
+/// every other install and update ([`run_choco_in_step`]). Then the Chocolatey for Business settings the job carries,
+/// if any (`choco_setup`). A failure there fails the job: the settings may turn the community repository off, and
+/// Chocolatey must not run without them.
+async fn prepare(ctx: &JobCtx, permit: &SystemChange, choco: &std::path::Path) -> Result<(), JobResult> {
+    let created = tokio::task::spawn_blocking(crate::platform::ensure_account_folders)
+        .await
+        .unwrap_or_default();
+    if !created.is_empty() {
+        let list = created
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        ctx.reporter.line(&format!(
+            "Created folders that package scripts expect and this device was missing: {list}"
+        ));
+    }
     let Some(settings) = crate::choco_setup::from_payload(&ctx.job.payload) else {
         return Ok(());
     };
@@ -196,7 +214,11 @@ async fn run_choco_in_step(
             return finish(outcome, failed_besides, reboot);
         }
         let failures = choco::parse_failures(&text);
-        let refused: Vec<String> = failures.iter().filter(|f| f.out_of_step).map(|f| f.package.clone()).collect();
+        let refused: Vec<String> = failures
+            .iter()
+            .filter(|f| f.out_of_step)
+            .map(|f| f.package.clone())
+            .collect();
         let pairs = choco::parse_out_of_step(&text);
         let fix = repair_packages(&pairs, &updated);
         if refused.is_empty() || fix.is_empty() {
@@ -205,7 +227,11 @@ async fn run_choco_in_step(
         if failures.iter().any(|f| !f.out_of_step) && failed_besides.is_none() {
             failed_besides = Some(outcome.clone());
         }
-        let why = pairs.iter().map(choco::OutOfStep::describe).collect::<Vec<_>>().join("; ");
+        let why = pairs
+            .iter()
+            .map(choco::OutOfStep::describe)
+            .collect::<Vec<_>>()
+            .join("; ");
         ctx.reporter.line("");
         ctx.reporter.line(&format!(
             "Chocolatey's packages on this device are out of step: {why}. Chocolatey installs and updates nothing else \
@@ -265,7 +291,7 @@ pub async fn install(ctx: &JobCtx, permit: &SystemChange) -> JobResult {
         Ok(p) => p,
         Err(r) => return r,
     };
-    if let Err(r) = apply_settings(ctx, permit, &choco).await {
+    if let Err(r) = prepare(ctx, permit, &choco).await {
         return r;
     }
     let install = |_: &[String]| {
@@ -291,7 +317,7 @@ pub async fn uninstall(ctx: &JobCtx, permit: &SystemChange) -> JobResult {
         Ok(p) => p,
         Err(r) => return r,
     };
-    if let Err(r) = apply_settings(ctx, permit, &choco).await {
+    if let Err(r) = prepare(ctx, permit, &choco).await {
         return r;
     }
     run_choco(ctx, choco::uninstall_command(permit, &choco, &payload.package))
@@ -308,7 +334,7 @@ pub async fn upgrade(ctx: &JobCtx, permit: &SystemChange) -> JobResult {
         Ok(p) => p,
         Err(r) => return r,
     };
-    if let Err(r) = apply_settings(ctx, permit, &choco).await {
+    if let Err(r) = prepare(ctx, permit, &choco).await {
         return r;
     }
     run_choco_in_step(
@@ -393,7 +419,7 @@ pub async fn replace(ctx: &JobCtx, permit: &SystemChange) -> JobResult {
         Ok(p) => p,
         Err(r) => return r,
     };
-    if let Err(r) = apply_settings(ctx, permit, &choco).await {
+    if let Err(r) = prepare(ctx, permit, &choco).await {
         return r;
     }
     #[cfg(windows)]
@@ -553,7 +579,13 @@ mod tests {
         ];
         assert_eq!(
             repair_packages(&pairs, &[]),
-            ["crystaldiskinfo", "crystaldiskinfo.portable", "imageglass", "dotnet", "dotnetapp"]
+            [
+                "crystaldiskinfo",
+                "crystaldiskinfo.portable",
+                "imageglass",
+                "dotnet",
+                "dotnetapp"
+            ]
         );
         // Packages a repair of this job already updated are not updated again.
         assert_eq!(
