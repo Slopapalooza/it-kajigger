@@ -62,7 +62,8 @@ the updater does not list and for a download that is not ready or was already fe
 log (`server_backup`, settings changes as `backup_settings`), and so is each completed download.
 
 A restore or roll back is a run of `GET /system/update/runs` (`kind` `restore` or `rollback`, `backup_name`); it is
-followed and canceled like an update (docs/self-update.md, section 7).
+followed and canceled like an update (docs/self-update.md, section 7). A restore started on the first-run page has
+`source` `first_run` and `backup_version`, the version the backup was taken with.
 
 ## A new server from a backup
 

@@ -163,6 +163,15 @@ func (u *Updater) unpackArchive(st *release.Status, req *release.Request) (strin
 	if err := os.MkdirAll(u.backupRoot(), 0o700); err != nil {
 		return "", nil, err
 	}
+	// Owned like the deployment folder, as backups the updater takes are: on a new server the updater (root) has just
+	// made the backups folder, and the administrator who owns the deployment could not read the backup otherwise.
+	ref, _ := os.Stat(u.deployDir)
+	own := func(p string) {
+		if ref != nil {
+			chownLike(p, ref)
+		}
+	}
+	own(u.backupRoot())
 	// Unpacked, the backup takes about as much room as the archive; the free-space step checks the rest.
 	if free, err := u.free(u.backupRoot()); err == nil && free < fi.Size()+1<<30 {
 		return "", nil, fmt.Errorf("not enough free space to unpack the archive: %s free in %s, %s needed",
@@ -173,12 +182,6 @@ func (u *Updater) unpackArchive(st *release.Status, req *release.Request) (strin
 	}
 	u.logf(st, "Unpacking the backup %s (taken %s, version %s, %s) from the archive", h.Name,
 		h.CreatedAt.UTC().Format("2006-01-02 15:04 UTC"), h.Version, size(fi.Size()))
-	ref, _ := os.Stat(u.backupRoot())
-	own := func(p string) {
-		if ref != nil {
-			chownLike(p, ref)
-		}
-	}
 	u.fsmu.Lock()
 	h, err = backuparchive.Unpack(f, key, u.backupRoot(), own)
 	u.fsmu.Unlock()

@@ -82,7 +82,8 @@ func (m *module) activeRun(ctx context.Context) (*run, error) {
 }
 
 const runSummaryColumns = `id::text as id, kind, backup_name, from_version, to_version, state, notes_url, requested_by_name,
-	started_at, install_at, finished_at, error, backup_dir`
+	started_at, install_at, finished_at, error, backup_dir, coalesce(status->>'source', '') as source,
+	coalesce(status->>'backup_version', '') as backup_version`
 
 // latestRun is the run in progress, or else the most recent one (for the Updates page), or nil.
 func (m *module) latestRun(ctx context.Context) (map[string]any, error) {

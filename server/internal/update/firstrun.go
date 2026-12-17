@@ -378,9 +378,17 @@ func (s uploadStore) finished(meta *uploadMeta, p string) (uploadState, error) {
 	if err != nil {
 		_ = os.Remove(p)
 		_ = os.Remove(filepath.Join(s.dir, meta.ID+".json"))
-		return uploadState{}, httpx.BadRequest(fmt.Sprintf("%s is not a backup archive that this server can read: %v.", nonEmpty(meta.Name, "This file"), err))
+		return uploadState{}, notArchive(nonEmpty(meta.Name, "This file"), err.Error())
 	}
 	return uploadState{Received: meta.Size, Size: meta.Size, Done: true, Header: h}, nil
+}
+
+// notArchive refuses a file that cannot be read as a backup archive, with the reason.
+func notArchive(name, reason string) error {
+	if reason == backuparchive.ErrNotArchive.Error() {
+		return httpx.BadRequest(name + " is not an IT-Kajigger backup archive.")
+	}
+	return httpx.BadRequest(name + " cannot be read as a backup archive: " + reason + ".")
 }
 
 // archive is where a complete upload is.
@@ -398,7 +406,7 @@ func (s uploadStore) header(id string) (backuparchive.Header, error) {
 		return h, errUploadGone
 	}
 	if err != nil {
-		return h, httpx.BadRequest("The upload is not a backup archive that this server can read: " + err.Error())
+		return h, notArchive("The upload", err.Error())
 	}
 	return h, nil
 }
@@ -511,7 +519,7 @@ func (m *module) startFirstRun(w http.ResponseWriter, r *http.Request) error {
 			return httpx.NotFound("archive " + in.Incoming + " in backups/incoming")
 		}
 		if found.Header == nil {
-			return httpx.BadRequest(in.Incoming + " is not a backup archive that this server can read: " + found.Error)
+			return notArchive(in.Incoming, found.Error)
 		}
 		h, ref = *found.Header, release.ArchiveIncoming+in.Incoming
 	default:

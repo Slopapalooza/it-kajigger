@@ -117,7 +117,7 @@ func TestUploadRefusals(t *testing.T) {
 	}
 	// A whole file that is not an archive is refused and deleted.
 	_, err = s.put(meta.ID, 0, bytes.NewReader(bytes.Repeat([]byte("a"), 100)))
-	if httpStatus(err) != http.StatusBadRequest || !strings.Contains(err.Error(), "notes.txt is not a backup archive") {
+	if httpStatus(err) != http.StatusBadRequest || !strings.Contains(err.Error(), "notes.txt is not an IT-Kajigger backup archive.") {
 		t.Fatalf("not an archive: %v", err)
 	}
 	if s.any() {

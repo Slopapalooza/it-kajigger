@@ -20,7 +20,7 @@ type RunStatus = {
   source?: string; backup_version?: string; requested_from?: string;
 };
 export type UpdateRun = {
-  id: string; kind?: "update" | "restore" | "rollback"; backup_name?: string;
+  id: string; kind?: "update" | "restore" | "rollback"; backup_name?: string; source?: string; backup_version?: string;
   from_version: string; to_version: string; state: string; notes_url: string; requested_by_name: string;
   started_at: string; install_at: string | null; finished_at: string | null; error: string; backup_dir: string;
   status?: RunStatus | null; agent_import?: { component: string; version: string; error?: string; skipped?: string; release_id?: number }[] | null;
@@ -36,6 +36,15 @@ export type UpdateStatus = {
   updater: { ok: boolean; problem: string; version?: string; updated_at?: string; host_dir?: string; image?: string; backups?: Backup[] };
   run: UpdateRun | null; maintenance: Maintenance | null;
 };
+
+/** A History row's "What": the versions it moved between, or for a server set up from a backup on its first-run page,
+ * the backup's version (the server kept its own). */
+function historyLabel(r: UpdateRun) {
+  if (r.kind === "restore" && r.source === "first_run") return r.backup_version ? `New server from a ${r.backup_version} backup` : "New server from a backup";
+  if (r.kind === "restore") return `Restore ${r.from_version} → ${r.to_version}`;
+  if (r.kind === "rollback") return `Roll back ${r.from_version} → ${r.to_version}`;
+  return `${r.from_version} → ${r.to_version}`;
+}
 
 const TERMINAL = new Set(["succeeded", "failed", "rolled_back", "rollback_failed", "canceled"]);
 
@@ -573,7 +582,7 @@ function HistoryCard() {
                   <td className="px-4 py-2 whitespace-nowrap text-ink-700">{fmtDateTime(r.started_at)}</td>
                   <td className="px-2 py-2 whitespace-nowrap">
                     <button type="button" className="font-medium text-brand-700 hover:underline" onClick={(e) => { e.stopPropagation(); setOpened(r.id); }}>
-                      {r.kind === "restore" ? `Restore ${r.from_version} → ${r.to_version}` : r.kind === "rollback" ? `Roll back ${r.from_version} → ${r.to_version}` : `${r.from_version} → ${r.to_version}`}
+                      {historyLabel(r)}
                     </button>
                   </td>
                   <td className="px-2 py-2"><Badge tone={tone}>{label}</Badge>{r.error && <span className="mt-0.5 block text-[12px] text-ink-500">{r.error}</span>}</td>
