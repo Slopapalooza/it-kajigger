@@ -53,12 +53,33 @@ function ruleSeverity(sev: string) {
   return { key, label, every: !sev || (andAbove && key === "unspecified"), qualifier: key === "critical" ? "" : andAbove ? "and above" : "only" };
 }
 
-/** A broad rule's options in words, or "" for the defaults (each policy's deferral, optional updates left to it). */
-function ruleOptions(rule: Pick<PatchRule, "optional" | "defer_days">): string {
-  return [
-    rule.defer_days === null ? "" : rule.defer_days === 0 ? "No deferral" : `${plural(rule.defer_days, "day")} after release`,
-    rule.optional ? "Optional and preview updates too" : "",
-  ].filter(Boolean).join(" · ");
+/** A broad rule's options in words, or "" when it leaves optional updates to each policy. Its deferral has a column of its own. */
+function ruleOptions(rule: Pick<PatchRule, "optional">): string {
+  return rule.optional ? "Optional and preview updates too" : "";
+}
+
+/** How long a rule waits after an update's release before approving it: its own days, each policy's deferral (null),
+ * or no wait at all for a rule that names one update and for definition updates (decidePatchAt and deferralEnd in
+ * server/internal/rmm). `sort` orders the column: no wait, then by days, then the policies'. */
+function ruleDeferral(r: PatchRule): { days: number | null; why?: string; sort: number } {
+  if (r.match_type === "update") return { days: 0, why: "A rule for one update approves it right away.", sort: 0 };
+  if (r.match_type === "category" && splitCategory(r.match).category === "definitions") {
+    return { days: 0, why: "Definition updates never wait.", sort: 0 };
+  }
+  return r.defer_days === null ? { days: null, sort: 10_000 } : { days: r.defer_days, sort: r.defer_days };
+}
+
+function RuleDeferralCell({ rule }: { rule: PatchRule }) {
+  const { days, why } = ruleDeferral(rule);
+  if (days === null) {
+    return (
+      <Tooltip content="Waits out the deferral of each device's policy.">
+        <span className="whitespace-nowrap text-ink-500">Each policy's</span>
+      </Tooltip>
+    );
+  }
+  const text = <span className="whitespace-nowrap text-ink-700">{days === 0 ? "None" : plural(days, "day")}</span>;
+  return why ? <Tooltip content={why}>{text}</Tooltip> : text;
 }
 
 /** The kind of updates a rule is about, for the list's Type filter. */
@@ -477,7 +498,10 @@ export function PatchRules({ action }: { action: RuleAction }) {
   const { toast, confirm } = useFeedback();
   const approve = action === "approve";
   const fetched = useAll<PatchRule>("rmm-patch-rules", "/rmm/patch-rules", { action });
-  const rows = useMemo(() => fetched.data?.map((r) => ({ ...r, type: ruleType(r), approves_sort: approvesSortKey(r) })), [fetched.data]);
+  const rows = useMemo(
+    () => fetched.data?.map((r) => ({ ...r, type: ruleType(r), approves_sort: approvesSortKey(r), deferral_sort: ruleDeferral(r).sort })),
+    [fetched.data],
+  );
   const [types, setTypes] = useState<string[]>([]);
   const list = useLocalList({ ...fetched, data: rows }, {
     text: (r) => `${r.match} ${r.match_type === "category" ? categoryLabel[splitCategory(r.match).category] ?? "" : ""} ${r.kb ?? ""} ${r.title ?? ""} ${r.note ?? ""} ${r.global ? "global" : r.policies.map((p) => p.name).join(" ")}`,
@@ -539,6 +563,13 @@ export function PatchRules({ action }: { action: RuleAction }) {
 
   const columns: Column<PatchRule>[] = [
     { key: "match", header: approve ? "Approves" : "Update", sort: "approves_sort", cell: (r) => <RuleTarget rule={r} /> },
+    ...(approve ? [{
+      key: "deferral",
+      header: DEFERRAL,
+      help: "Days after an update's release before the rule approves it; Each policy's means the deferral of each device's policy. When several rules approve an update, the shortest wait applies.",
+      sort: "deferral_sort",
+      cell: (r: PatchRule) => <RuleDeferralCell rule={r} />,
+    } satisfies Column<PatchRule>] : []),
     { key: "scope", header: "Applies to", cell: (r) => <RuleScopeCell rule={r} /> },
     // From 1280px, so Edit and Delete stay in view at 1024px; the note is in the rule's dialog too.
     { key: "note", header: "Note", className: "hidden min-w-48 xl:table-cell", cell: (r) => (r.note ? <span className="text-ink-700">{r.note}</span> : dash) },
