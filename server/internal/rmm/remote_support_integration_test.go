@@ -26,6 +26,7 @@ import (
 	"kajigger/internal/app"
 	"kajigger/internal/auth"
 	"kajigger/internal/httpx"
+	kmail "kajigger/internal/mail"
 )
 
 func TestRemoteSupport(t *testing.T) {
@@ -321,7 +322,9 @@ func TestRemoteSupport(t *testing.T) {
 	if err != nil {
 		t.Fatalf("token: %v", err)
 	}
-	if p.Exp != endsAt.Unix() || p.Name != techName || !p.Perm.Keyboard || !p.Perm.Clipboard || !p.Perm.FileTransfer || p.Perm.Audio {
+	// The Accept prompt names the technician's company too (supportTokenName).
+	if p.Exp != endsAt.Unix() || p.Name != supportTokenName(techName, kmail.CompanyValues(ctx, m.a)["company_name"]) ||
+		!strings.HasPrefix(p.Name, techName) || !p.Perm.Keyboard || !p.Perm.Clipboard || !p.Perm.FileTransfer || p.Perm.Audio {
 		t.Errorf("token payload %+v perm %+v", p, p.Perm)
 	}
 	if status, out := techCall(m.launchSupportRequest, http.MethodPost, map[string]string{"id": idA}, nil); status != http.StatusConflict || out["code"] != "already_launched" {

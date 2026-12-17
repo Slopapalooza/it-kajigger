@@ -1393,7 +1393,8 @@ A request: `id`, `state` (`code`, `waiting`, `connected`, `ended`, `expired`, `c
 reconnecting}` or null).
 
 A support session's token expires with the request's time limit (`support_session_minutes` from the first Connect),
-names the technician, and carries `perm` from the settings (`keyboard` false for View only). End on the session
+names the technician and the company ("Alex Kim at Example IT", which ITKJ Remote Support's Accept prompt shows), and
+carries `perm` from the settings (`keyboard` false for View only). End on the session
 (`/rmm/remote/sessions/{sid}/end`) ends the request. Support sessions appear in `/rmm/remote/sessions` with
 `support_request_id` and `support` (`{person_name, computer_name, os, entered_ip, code_by, state, ticket_id}`); the list
 takes `support=true` or `support=false`.

@@ -179,3 +179,15 @@ func TestSupportLimiter(t *testing.T) {
 		t.Error("downloads stayed refused after an hour")
 	}
 }
+
+func TestSupportTokenNameNamesTheCompany(t *testing.T) {
+	if got := supportTokenName("Alex Kim", "Example IT"); got != "Alex Kim at Example IT" {
+		t.Fatalf("got %q", got)
+	}
+	if got := supportTokenName("Alex Kim", "  "); got != "Alex Kim" {
+		t.Fatalf("got %q", got)
+	}
+	if got := supportTokenName("Alex", "Evil\u202eCo"); got != "Alex at EvilCo" {
+		t.Fatalf("got %q", got)
+	}
+}

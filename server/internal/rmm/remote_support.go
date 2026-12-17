@@ -636,6 +636,15 @@ func (m *module) sendSupportCode(ctx context.Context, row map[string]any, to, co
 // supportSendMail sends remote support's emails; tests replace it to see what would be sent.
 var supportSendMail = kmail.Send
 
+// supportTokenName is the name ITKJ Remote Support's Accept prompt shows: the technician and their company, since the
+// person may not know the technician's name.
+func supportTokenName(technician, company string) string {
+	if company = strings.TrimSpace(company); company != "" {
+		return remoteTokenName(technician + " at " + company)
+	}
+	return remoteTokenName(technician)
+}
+
 // GET /rmm/remote/support?state=&client_id=&ticket_id=&mine=&q=&limit=&offset= (entered requests first, then newest
 // first). state is live (code, waiting, or connected), entered (waiting or connected), or one of code, waiting,
 // connected, ended, expired, canceled.
@@ -916,6 +925,7 @@ func (m *module) launchSupport(w http.ResponseWriter, r *http.Request, reqID, si
 	ctx := r.Context()
 	u := auth.From(ctx)
 	m.sweepRemoteSessions(context.WithoutCancel(ctx))
+	tokenName := supportTokenName(u.Name, kmail.CompanyValues(ctx, m.a)["company_name"])
 	key, err := m.remoteTokenKey(ctx)
 	if err != nil {
 		return err
@@ -974,7 +984,7 @@ func (m *module) launchSupport(w http.ResponseWriter, r *http.Request, reqID, si
 		}
 		who = supportWho(person, computer)
 		// The token ends with the request's time limit: nothing reconnects after it.
-		token := signRemoteToken(key, sid, *moduleID, *endsAt, &perm, u.Name)
+		token := signRemoteToken(key, sid, *moduleID, *endsAt, &perm, tokenName)
 		link = launchURL(*moduleID, ri.Rendezvous, ri.Key, password, token, linkDeviceName(who))
 		_, err = tx.Exec(ctx, `update remote_sessions set status = 'launched', launched_at = now() where id = $1::text::uuid`, sid)
 		return err
