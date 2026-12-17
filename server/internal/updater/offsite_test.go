@@ -287,6 +287,8 @@ func TestDownloadPreparesAnArchiveForTheServer(t *testing.T) {
 }
 
 func TestCopyNeedsTheMasterKey(t *testing.T) {
+	// The updater falls back to the key in its own environment, which a test run may have loaded from server/.env.
+	t.Setenv(masterKeyName, "")
 	u, _, _ := setupSchedule(t, time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC))
 	withOffsite(t, u)
 	backupRequest(t, u, "b1", release.ActionBackup, "", "")
