@@ -415,7 +415,11 @@ func (m *module) finish(ctx context.Context, rn *run, state, reason string, st *
 			if rn.Kind != release.RunUpdate {
 				what = "the " + runNoun(rn.Kind) + " of the server backup " + rn.BackupName
 			}
-			m.a.AuditAs(ctx, 0, "", "end", "maintenance", rn.ID, "Maintenance mode off: "+what+" "+outcome(state))
+			end := outcome(state)
+			if rn.Kind != release.RunUpdate && state == release.StateRolledBack {
+				end = "failed, and the server was put back as it was"
+			}
+			m.a.AuditAs(ctx, 0, "", "end", "maintenance", rn.ID, "Maintenance mode off: "+what+" "+end)
 		}
 	}
 	if rn.Kind != release.RunUpdate {

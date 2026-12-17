@@ -102,6 +102,8 @@ type RestoreAgents = {
 
 const FIXUP: Record<string, string> = {
   signing_list: "signed publisher list renumbered",
+  jobs: "unfinished jobs canceled",
+  library: "file library numbers moved on",
   agent_updates: "pending agent updates dropped",
   ghost_shell: "open Ghost Shell workspaces closed",
   jit_policy: "Admin access policies reissued",

@@ -56,6 +56,31 @@ func (m *module) installRestoreHooks() {
 		_, err := tx.Exec(ctx, `delete from agent_update_attempts where status in ('offered', 'started')`)
 		return err
 	})
+	// Jobs: one still open at the backup's time may have run since, and sent again it would run twice (a script, a
+	// restart); it is canceled, to be run again if still needed. Agents keep finished results on disk and send them
+	// after reconnecting, matched by job id: new job ids start far above any the lost database gave out, so such a
+	// result never lands on a new job.
+	m.a.OnRestore("jobs", func(ctx context.Context, tx pgx.Tx, _ app.Restore) error {
+		if _, err := tx.Exec(ctx, `update jobs set status = 'canceled', finished_at = now(),
+			error = 'The server was restored from a backup taken before this job finished. Run it again if it is still needed.'
+			where status in ('queued', 'sent', 'running')`); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `select setval(pg_get_serial_sequence('jobs', 'id'), coalesce((select max(id) from jobs), 0) + 1000000)`)
+		return err
+	})
+	// File library: agents keep what they placed by file and version number, and report a file's signature once per
+	// version number. New numbers start far above any the lost database gave out, so a file uploaded again after the
+	// restore is never taken for the one that had its number.
+	m.a.OnRestore("library", func(ctx context.Context, tx pgx.Tx, _ app.Restore) error {
+		for _, table := range []string{"library_files", "library_versions"} {
+			if _, err := tx.Exec(ctx, `select setval(pg_get_serial_sequence($1, 'id'), coalesce(max(id), 0) + 1000000)
+				from `+table, table); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 	// Ghost Shell: workspaces open at the backup's time are closed (they may have been closed since, and would be
 	// reopened), and new workspace ids start far above any the lost database may have given out, so an agent never
 	// sees a known id with an older generation.

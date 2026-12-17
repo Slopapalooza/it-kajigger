@@ -176,8 +176,11 @@ checked in the demo preview, `docs/self-update.md`, `docs/api`, demo fixtures an
      older than the backup lets the device in for 14 days), so a removed device does not keep calling for a month.
    - The fix-ups (`app.OnRestore`) run in the restored server at startup, before it serves agents, from
      `restored.json`: the publisher list renumbered (its number already starts from the current time, but the stored
-     list was sent again unchanged), pending agent updates dropped, open Ghost Shell workspaces closed and new numbers
-     started far above, Admin access policies reissued. Policy versions are hashes, and module builds are checked by
+     list was sent again unchanged), pending agent updates dropped, unfinished jobs canceled and new job numbers
+     started far above (found in the VM test: agents send a kept result by job number after reconnecting, and a
+     reused number would put it on the wrong job), file library numbers moved on the same way (agents report a
+     file's signature once per version number), open Ghost Shell workspaces closed and new numbers started far
+     above, Admin access policies reissued. Policy versions are hashes, and module builds are checked by
      hash, so neither needed a change. Keys replaced after the backup cannot be brought back.
    - A successful restore reports the run its backup was taken during as that run ended, so a restored server older
      than restores still closes it and ends its maintenance mode; the restore itself is recorded only by servers

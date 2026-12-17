@@ -273,8 +273,11 @@ The server that asked never sees a successful restore end: its database is the o
 - **Agents.** At startup, before it serves agents, the restored server reads `restored.json` and, once per restore,
   moves past what agents may have been sent after the backup (`app.OnRestore`): the signed publisher list is renumbered
   from the current time (agents refuse a lower number), pending agent updates are dropped (offered again, they could
-  move devices back to an older build), open Ghost Shell workspaces are closed and new workspace numbers start far
-  above the old ones, and each Admin access broker gets a new policy revision when it connects. Devices removed before
+  move devices back to an older build), jobs still open in the backup are canceled (they may have run since; run
+  them again if still needed) and new job numbers start far above the old ones, so a result an agent kept for a lost
+  job never lands on a new one, new file library numbers start far above the old ones too (agents keep placed files
+  by number), open Ghost Shell workspaces are closed and new workspace numbers start far above the
+  old ones, and each Admin access broker gets a new policy revision when it connects. Devices removed before
   the backup and clients created after it are handled at enrollment (docs/agent-protocol.md, section 1) and listed on
   Server backups. What a restore cannot undo: agent builds and module builds uploaded after the backup are gone, so
   agents keep the newer build they run; signing or Admin access keys replaced after the backup are lost with it, and

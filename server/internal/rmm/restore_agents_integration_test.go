@@ -135,7 +135,18 @@ func TestRestoreAgents(t *testing.T) {
 		t.Errorf("an installation's unknown ID was listed (%d rows)", n)
 	}
 
-	// The fix-ups run in a transaction that is rolled back, so the shared test database keeps its state.
+	// The fix-ups run in a transaction that is rolled back, so the shared test database keeps its state. Sequences
+	// are not rolled back with it: the numbers the fix-ups move are put back afterwards.
+	for _, seq := range []string{"jobs_id_seq", "library_files_id_seq", "library_versions_id_seq", "ghost_workspaces_id_seq"} {
+		var last int64
+		var called bool
+		mustDo(t, a.DB.QueryRow(ctx, `select last_value, is_called from `+seq).Scan(&last, &called))
+		t.Cleanup(func() {
+			if _, err := a.DB.Exec(context.Background(), `select setval($1::regclass, $2, $3)`, seq, last, called); err != nil {
+				t.Errorf("put %s back: %v", seq, err)
+			}
+		})
+	}
 	m.installRestoreHooks()
 	tx, err := a.DB.Begin(ctx)
 	mustDo(t, err)
@@ -145,11 +156,22 @@ func TestRestoreAgents(t *testing.T) {
 			t.Errorf("fix-up %s: %v", f.Name, err)
 		}
 	}
-	var lists, pending, open int
+	var lists, pending, open, jobs int
+	var nextJob, maxJob int64
 	mustDo(t, tx.QueryRow(ctx, `select (select count(*) from signing_lists), (select count(*) from agent_update_attempts where status in ('offered', 'started')),
-		(select count(*) from ghost_workspaces where state in ('requested', 'ready', 'reconnecting'))`).Scan(&lists, &pending, &open))
-	if lists != 0 || pending != 0 || open != 0 {
-		t.Errorf("after the fix-ups: %d lists, %d pending agent updates, %d open workspaces", lists, pending, open)
+		(select count(*) from ghost_workspaces where state in ('requested', 'ready', 'reconnecting')),
+		(select count(*) from jobs where status in ('queued', 'sent', 'running')), coalesce((select max(id) from jobs), 0)`).Scan(&lists, &pending, &open, &jobs, &maxJob))
+	if lists != 0 || pending != 0 || open != 0 || jobs != 0 {
+		t.Errorf("after the fix-ups: %d lists, %d pending agent updates, %d open workspaces, %d open jobs", lists, pending, open, jobs)
+	}
+	mustDo(t, tx.QueryRow(ctx, `insert into jobs(device_id, kind) values($1, 'script') returning id`, dev).Scan(&nextJob))
+	if nextJob < maxJob+1000000 {
+		t.Errorf("a new job after the fix-ups got id %d; the highest before was %d", nextJob, maxJob)
+	}
+	var lastVersion, maxVersion int64
+	mustDo(t, tx.QueryRow(ctx, `select (select last_value from library_versions_id_seq), coalesce((select max(id) from library_versions), 0)`).Scan(&lastVersion, &maxVersion))
+	if lastVersion < maxVersion+1000000 {
+		t.Errorf("the library version numbers after the fix-ups continue from %d; the highest before was %d", lastVersion, maxVersion)
 	}
 }
 
