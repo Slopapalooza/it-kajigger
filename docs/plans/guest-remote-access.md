@@ -2,7 +2,8 @@
 
 Date: 2026-12-17. Status: **approved by the maintainer on 2026-12-17 with the recommended answers, except decision 4:
 guest sessions last 3 hours by default, with a warning 15 minutes before the end** (section 4.3). Section 13 records
-the answers. **Stage 1 is built** on the same branch (see "Built" under section 11); stages 2 and 3 are not. Written
+the answers. **Stage 1 is built and merged into `main`**, without a lab run yet (see "Built" under section 11);
+stages 2 and 3 are not. Written
 against `main` at 44775724 (server 0.1.19, agent 0.1.39, ITKJ Remote 1.5.3-itkj.11) on branch
 `claude/guest-remote-plan`.
 
@@ -517,7 +518,8 @@ In the browser: the technician pages in the demo (Guest links, the device page's
 dialog, guests in Remote sessions and its filter, the Guest access settings card, the policy switch), and the built
 guest page under its Content-Security-Policy against canned answers (an invitation, the 15-minute warning with the
 countdown and tab title, an expired link, an unknown link, a missing link, phone width), with no policy violations.
-Not checked: a lab run with a real device and a guest's viewer, which is asked for first.
+Not checked: a lab run with a real device and a guest's viewer. Its steps are in `docs/remote-access.md`, "Guest
+access", "Lab test".
 
 ### Stage 2: a viewer for guests
 
