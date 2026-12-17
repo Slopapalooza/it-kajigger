@@ -31,8 +31,8 @@ export const userName = (id: number | null | undefined) => users.find((u) => u.i
 export const me = {
   id: 1, email: users[0]!.email, name: "Alex Morgan", role: "admin" as const, role_name: "Administrator", permissions: [], all_clients: true, client_ids: [],
   totp_enabled: true, has_password: true, sso_linked: false,
-  // Seen up to the release before the demo's, so What's new shows the demo's release once (until the visitor closes it).
-  preferences: { whats_new_seen: previousVersion(SERVER_VERSION) } as Record<string, unknown>,
+  // Seen up to the demo's release, so What's new does not open by itself; the account menu still shows it.
+  preferences: { whats_new_seen: SERVER_VERSION } as Record<string, unknown>,
 };
 
 type ClientSeed = { id: number; name: string; abbreviation: string; type: string; website: string; phone: string; email: string; address: string; city: string; state: string; postal_code: string; tenant: string; rate: string };

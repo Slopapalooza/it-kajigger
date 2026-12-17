@@ -7,7 +7,7 @@ a fictional MSP, Brightline IT, and its clients Summit Ridge Accounting, Harborv
 ## What visitors can and cannot do
 
 - They are signed in as the administrator Alex Morgan. Signing out and back in with any email and password works.
-- The demo runs the latest release. Its What's new opens once per browser; the account menu shows it again.
+- The demo runs the latest release. Its What's new does not open by itself; the account menu shows it.
 - Pages read from fixtures. Some changes stay until the page is reloaded (ticket replies, status changes and time,
   acknowledging and resolving alerts, approving patches and Auto approve rules, approving Admin access requests,
   invoices made from unbilled work, device folders and moving devices between them, custom field values, a device's
