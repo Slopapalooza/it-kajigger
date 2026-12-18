@@ -751,10 +751,13 @@ function ValueEditor({ ws, target, value, existing, onClose, onReview }: {
               <Input className="font-mono" value={body} onChange={(e) => setText(e.target.value)} inputMode={hexNumber ? "text" : "numeric"} autoFocus={!isNew} />
               <div role="group" aria-label="Base" className="inline-flex rounded-lg border border-ink-200 p-0.5">
                 {[false, true].map((h) => (
-                  <button key={String(h)} type="button" onClick={() => {
+                  <button key={String(h)} type="button" aria-pressed={hexNumber === h} onClick={() => {
+                    // Read the number in the base it is shown in now; picking that same base again changes nothing.
+                    if (h === hexNumber) return;
                     try {
                       const raw = body.trim();
-                      if (raw) setText(h ? BigInt(raw).toString(16) : BigInt(`0x${raw.replace(/^0x/i, "")}`).toString());
+                      const n = hexNumber ? BigInt(`0x${raw.replace(/^0x/i, "")}`) : BigInt(raw);
+                      if (raw) setText(h ? n.toString(16) : n.toString());
                     } catch { /* left as typed */ }
                     setHexNumber(h);
                   }} className={cx("rounded-md px-2 py-1 text-[12px] font-medium", hexNumber === h ? "bg-ink-800 text-white" : "text-ink-700 hover:bg-ink-50")}>
