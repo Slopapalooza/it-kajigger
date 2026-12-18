@@ -905,9 +905,12 @@ ID, keys, and logs (`%APPDATA%\ITKJ-Remote-Support`); the unpacked program stays
 
 ### Guessing codes
 
-Five wrong codes from one address in 15 minutes block it for an hour. More than 10 wrong codes from all addresses in
-an hour pause six-digit codes for an hour: they are refused, new codes get nine digits, and the alert channels are
-told. The limits are kept in memory per server process.
+Five wrong codes from one address in 15 minutes block it from entering codes for an hour; an app already serving
+someone behind that address goes on. Once 30 wrong codes from all addresses came within a minute, everyone waits a
+minute before a code is tried. More than 10 wrong codes in an hour from at least 3 addresses pause six-digit codes for
+an hour: they are refused, new codes get nine digits, and the alert channels are told. When only one or two addresses
+sent them, those addresses are blocked instead, so one address cannot keep six-digit codes paused. An IPv6 address
+counts as its /64 network. The limits are kept in memory per server process.
 
 ### Connecting
 
@@ -967,6 +970,10 @@ The review's file is `C-remote.md` (findings C-01 to C-22) in the review folder.
 | C-02: the heartbeat shared one limit of 120 reports a minute with every other report, and a session's connections were named for only a minute after it ended | Heartbeats (40 a minute), connection reports (120), and file transfer and chat reports (120) each have their own count per device, so a flood of one kind cannot crowd out another. A connection that outlives the first minute is named under the rule above. A support request's heartbeats are answered for an hour after it ends. |
 
 | A2-16 (technician API review): support sessions were visible, and could be ended, through the remote session routes without the remote support permission | A support session's routes under `/rmm/remote/sessions` need **Give remote support with a code** too, and the session list leaves support sessions out for technicians without it. |
+
+| C-04: nine-digit codes had no limit across addresses, and each IPv6 address had an allowance of its own | Once 30 wrong codes from all addresses came within a minute, every redeem waits, whatever the code's length, and an IPv6 address counts as its /64. That bounds guessing at 43,200 codes a day however many addresses an attacker has: with ten nine-digit codes out, about one chance in 2,300 a day. Twelve-digit codes for long-lived codes would bring that to about one in two million, but ITKJ Remote Support itkj.12 takes only 6 or 9 digits. |
+| C-05: a blocked or busy address cut off live support requests behind it | A call with a live request's secret is limited per request (60 a minute), not per address, and the block for wrong codes applies to entering a code only. |
+| C-07: one address could keep six-digit codes paused | The pause needs wrong codes from at least 3 addresses; one or two addresses that send more than 10 in an hour are blocked instead. |
 
 What administrators notice: a technician session still connected when the server closes it at 12 hours is now
 disconnected on the device as well, a minute later; before, the record ended but the connection could stay.

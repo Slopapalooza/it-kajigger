@@ -1436,7 +1436,7 @@ a Content-Security-Policy that allows only this server's own scripts, styles, an
 | GET | `/support/v1/download?os=windows&arch=x86_64` | The published ITKJ Remote Support (10 downloads an hour per address); 503 `preparing` while it is being signed again. |
 | GET | `/support/v1/logo` | The company logo. |
 | POST | `/support/v1/app/hello` | `{}` -> `{company, enabled}`. |
-| POST | `/support/v1/app/redeem` | `{code, name, computer, windows_user, os, app_version}` -> 201 `{request_id, secret, password, rendezvous, relay, server_key, token_key, report_url, poll_seconds, technician, company, wait_minutes, permissions}`. The code may contain spaces or dashes. 400 `name_required`, `bad_code`; 404 `wrong_code` (also a canceled code); 409 `used` (the request is flagged); 410 `expired`, `used`; 429 `rate_limited`; 503 `unavailable`, `paused` (six-digit codes). The same computer from the same address may enter its code again while nobody is connected; it gets a new secret and password. |
+| POST | `/support/v1/app/redeem` | `{code, name, computer, windows_user, os, app_version}` -> 201 `{request_id, secret, password, rendezvous, relay, server_key, token_key, report_url, poll_seconds, technician, company, wait_minutes, permissions}`. The code may contain spaces or dashes. 400 `name_required`, `bad_code`; 404 `wrong_code` (also a canceled code); 409 `used` (the request is flagged); 410 `expired`, `used`; 429 `rate_limited`, `busy`; 503 `unavailable`, `paused` (six-digit codes). The same computer from the same address may enter its code again while nobody is connected; it gets a new secret and password. |
 | POST | `/support/v1/app/ready` | `{secret, module_id}`: the app registered with the rendezvous server. The request now accepts Connect, and the code's maker is emailed. |
 | POST | `/support/v1/app/poll` | `{secret}` every `poll_seconds` -> `{state: "waiting" \| "connecting" \| "connected" \| "ended", technician?, ends_at?, wait_until, message?}`. |
 | POST | `/support/v1/app/end` | `{secret, reason?: "ended" \| "canceled" \| "closed"}`: the person ended the request. |
@@ -1451,10 +1451,14 @@ changes (`support_url`, else `guest_url`, else the server's address), every publ
 background with the new one (as with Sign again, in the System's name; the activity feed says when it is done or why
 it failed), and the page and the download do not offer it until then.
 
-Calls with an unknown or old `secret` answer 404 `request_over`. Every address is held to 60 calls a minute. Five
-wrong codes from one address in 15 minutes block it for an hour (429 `rate_limited`, even with a right code); more
-than 10 wrong codes from all addresses in an hour pause six-digit codes for an hour and alert the alert channels, at
-most once an hour. The limits are kept in memory. Only an HMAC of the code (under the server's report key), the
+Calls with an unknown or old `secret` answer 404 `request_over`. Calls with a known request's `secret` are held to 60 a
+minute per request; every other call to 60 a minute per address (429 `rate_limited`). An IPv6 address counts as its
+/64 network in every limit here. Five wrong codes from one address in 15 minutes block it from entering codes for an
+hour (429 `rate_limited`, even with a right code); its other calls go on, so a request already running behind the
+same address is not cut off. Once 30 wrong codes from all addresses came within a minute, every redeem waits (429
+`busy`, whatever the code's length) until the minute's count drops. More than 10 wrong codes from all addresses in an
+hour pause six-digit codes for an hour and alert the alert channels, at most once an hour, when they came from at least
+3 addresses; when fewer sent them all, those addresses are blocked instead. The limits are kept in memory. Only an HMAC of the code (under the server's report key), the
 SHA-256 of the secret, and the sealed password are stored; none is logged or audited, and the password is dropped
 when the request ends.
 
