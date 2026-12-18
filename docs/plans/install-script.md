@@ -1,7 +1,7 @@
 # Install script: one command for a new Linux host
 
-Date: 2026-12-18. Status: **built and tested in containers on branch `claude/install-script` (section 9); the
-maintainer has not reviewed it**. Section 10 lists the questions for the maintainer. Written against `main` at 09ca6a1f
+Date: 2026-12-18. Status: **built and tested on branch `claude/install-script`, in containers and on a Rocky Linux VM
+with SELinux and firewalld (section 9); the maintainer has not reviewed it**. Section 10 has two open questions. Written against `main` at 09ca6a1f
 (server 0.1.21); the tests installed 0.1.21 and 0.1.22.
 
 ## 1. What it does
@@ -211,9 +211,28 @@ with systemd on the workstation, Ubuntu 24.04, removed afterwards).
 - **Interactive** (Ubuntu 24.04, through a pseudo-terminal): folder, host name, HTTPS choice, the ITKJ Remote ports,
   and the confirmation; the master key shown once and the script waited for Enter.
 
-Not shown by containers, so not tested yet: SELinux enforcing (the test kernel has no SELinux), firewalld (it does not
-start in a nested container), and reaching the server from another machine through a host firewall. That needs one
-real VM (section 10).
+Containers cannot show SELinux (the test kernel has none), firewalld (it does not start in a nested container), or a
+host firewall between the server and another machine. A real VM covered those on 2026-12-18 (the maintainer approved
+one Rocky Linux VM): a fresh Rocky Linux 9.9 VM on the lab Proxmox from Rocky's cloud image (its SHA-256 checked),
+SELinux enforcing, firewalld installed and running with its stock public zone, 2 cores, 4 GiB, 20 GB. It was deleted
+afterwards with its disk and the image.
+
+- `--yes --https builtin --firewall no`: installed 0.1.22 in 56 seconds, Docker from the `centos` repository, no
+  SELinux denials. Docker's default runs the containers unlabeled (`spc_t`); the updater found its project and wrote
+  to `/opt/itkj`. From another machine on the network, with no firewalld rule for them, ports 80 and 443 answered:
+  Docker does publish past firewalld, as section 7 says.
+- A second run with `--firewall yes` added 80/tcp and 443/tcp to firewalld and reloaded it. The ports kept answering
+  from the other machine, and a third run said firewalld "already allows" them and changed nothing.
+- A reboot: the server answered again about 25 seconds after the reboot command, with SELinux enforcing, the
+  firewalld rules kept, and no denials. Its first-run page opened in a browser on another machine.
+- SELinux labels on in Docker (`"selinux-enabled": true` in `daemon.json`), containers recreated without the
+  override: the server and Postgres ran under `container_t`, but the updater was refused the Docker socket and could
+  not write `/opt/itkj` ("updates cannot run"). The script then wrote `docker-compose.override.yml`, recreated only
+  the updater with `label=disable`, and the updater was ready again with no denials, listed the override among its
+  Compose files, and wrote its file in `/opt/itkj`. The next run changed nothing.
+
+Not covered: ufw on a real host (only in a container, where the rule handling worked), and a real Let's Encrypt
+certificate (it needs a public DNS name; the server's own Administration > HTTPS does that part).
 
 ## 10. Questions for the maintainer
 
@@ -222,9 +241,6 @@ real VM (section 10).
    `remote/server/README.md` (recommended: it is a 12-minute build from source with its own settings, often on
    another host); (b) an opt-in `--remote` that downloads the release's source, builds the image, starts it, and mounts
    its key into the server (`KAJIGGER_REMOTE_KEY_FILE`), as on PTI's server.
-2. **A lab VM for what containers cannot show** (section 9). Choices: (a) one fresh Rocky Linux 9 VM on the lab
-   Proxmox with SELinux enforcing and firewalld on, about an hour, deleted afterwards (recommended: it is the only path
-   no container reached); (b) that VM and a fresh Ubuntu 24.04 one, for ufw on a real host, about two hours; (c) no VM
-   now, and the VM run noted as not done.
+2. **A lab VM for what containers cannot show.** Answered 2026-12-18: one Rocky Linux VM, run and deleted (section 9).
 3. **Attaching the script to releases** (section 3): the workflow change is on this branch. Merge it with the script,
    or keep fetching from the repository only.

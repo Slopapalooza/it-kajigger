@@ -1099,7 +1099,7 @@ start_stack() {
 	fi
 	run "Starting IT-Kajigger" dc up -d
 	after=$(container_ids)
-	if [[ $before != "$after" ]]; then CHANGES+=("started the containers"); fi
+	if [[ $before != "$after" ]]; then CHANGES+=("started or recreated containers"); fi
 
 	url=$(health_url)
 	if ((EXISTING)); then
