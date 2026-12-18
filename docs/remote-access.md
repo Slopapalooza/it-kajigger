@@ -973,6 +973,7 @@ The review's file is `C-remote.md` (findings C-01 to C-22) in the review folder.
 
 | C-04: nine-digit codes had no limit across addresses, and each IPv6 address had an allowance of its own | Once 30 wrong codes from all addresses came within a minute, every redeem waits, whatever the code's length, and an IPv6 address counts as its /64. That bounds guessing at 43,200 codes a day however many addresses an attacker has: with ten nine-digit codes out, about one chance in 2,300 a day. Twelve-digit codes for long-lived codes would bring that to about one in two million, but ITKJ Remote Support itkj.12 takes only 6 or 9 digits. |
 | C-05: a blocked or busy address cut off live support requests behind it | A call with a live request's secret is limited per request (60 a minute), not per address, and the block for wrong codes applies to entering a code only. |
+| C-06: ITKJ Remote Support could register under any remote ID, a managed device's included | `ready` refuses an ID that a managed device reports or that another live request uses (409 `id_taken`). The app picks ten random digits, which no module ID has. |
 | C-07: one address could keep six-digit codes paused | The pause needs wrong codes from at least 3 addresses; one or two addresses that send more than 10 in an hour are blocked instead. |
 
 What administrators notice: a technician session still connected when the server closes it at 12 hours is now

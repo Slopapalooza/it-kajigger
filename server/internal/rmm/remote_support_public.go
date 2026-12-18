@@ -613,6 +613,19 @@ func (m *module) supportReady(w http.ResponseWriter, r *http.Request, in support
 	if q.State != "waiting" && q.State != "connected" {
 		return m.supportPollAnswer(w, r, q)
 	}
+	// The ID is the app's word, and Connect sends a technician's viewer, with a token signed for that ID, to whatever has
+	// it. So it may not be a managed device's reported ID or another live request's (the app picks ten random digits; a
+	// module's ID has nine at most).
+	var taken bool
+	if err := m.a.DB.QueryRow(ctx, `select exists(select 1 from devices where regexp_replace(coalesce(remote ->> 'id', ''), '\D', '', 'g') = $1)
+			or exists(select 1 from remote_support_requests where module_id = $1 and id <> $2::text::uuid and state in ('waiting', 'connected'))`,
+		moduleID, q.ID).Scan(&taken); err != nil {
+		return err
+	}
+	if taken {
+		slog.Warn("remote support: an app registered under an ID that is already taken", "request", q.ID)
+		return guestError(http.StatusConflict, "id_taken", "This computer's ID is already in use. Close ITKJ Remote Support and enter your code again.")
+	}
 	if q.ModuleID != "" && q.ModuleID != moduleID {
 		// A new ID while a technician's session is opening or connected would send the viewer elsewhere.
 		var busy bool
