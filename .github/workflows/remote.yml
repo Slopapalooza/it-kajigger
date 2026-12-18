@@ -3,14 +3,21 @@
 # commit plus remote/client/patches, with remote/build's scripts. None is signed here: every IT-Kajigger server signs
 # them with its own identity when it registers them (and writes its support address into ITKJ Remote Support first).
 #
-# The release workflow calls this one. A build of the same sources (patches, assets, build scripts, remote/VERSION)
-# is reused from the cache, so a release only builds ITKJ Remote when it changed. Pushes to main that change those
-# sources build it ahead of the release, and keep the cache warm where tag builds can read it.
+# The release workflow calls this one with release: true, and then ITKJ Remote is built from scratch, without any
+# cache: a job of any workflow on main can write cache entries a tag run reads (a dependency of the demo build, for
+# example), and what a release ships goes into the server image the maintainer signs. Pushes to main that change the
+# sources build it too, as a check, reusing a build of the same sources (patches, assets, build scripts,
+# remote/VERSION) and the vcpkg binary cache to be quick.
 # Bump remote/VERSION whenever the patches change: devices install a module only when its version is new to them.
 name: remote
 
 on:
   workflow_call:
+    inputs:
+      release:
+        description: Build for a release, from scratch and without caches.
+        type: boolean
+        default: false
   workflow_dispatch:
   push:
     branches: [main]
@@ -43,18 +50,19 @@ jobs:
 
       - name: Reuse a build of the same sources
         id: cache
+        if: ${{ !inputs.release }}
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: C:\itkj\dist
           key: remote-${{ steps.v.outputs.version }}-${{ hashFiles('remote/client/**', 'remote/build/*.ps1', 'remote/VERSION') }}
 
+      # An exact key (the build scripts pin vcpkg and its ports), never the newest entry with a prefix.
       - name: vcpkg binary cache
-        if: steps.cache.outputs.cache-hit != 'true'
+        if: ${{ !inputs.release && steps.cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: C:\tools\vcpkg-cache
-          key: vcpkg-x64-windows-static-${{ github.run_id }}
-          restore-keys: vcpkg-x64-windows-static-
+          key: vcpkg-x64-windows-static-${{ hashFiles('remote/build/*.ps1') }}
 
       - name: Toolchain
         if: steps.cache.outputs.cache-hit != 'true'
@@ -80,14 +88,14 @@ jobs:
           Get-ChildItem C:\itkj\dist | ForEach-Object { "{0}  {1}  {2}" -f (Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLower(), $_.Length, $_.Name }
 
       - name: Keep the vcpkg binary cache
-        if: always() && steps.cache.outputs.cache-hit != 'true'
+        if: ${{ always() && !inputs.release && steps.cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: C:\tools\vcpkg-cache
-          key: vcpkg-x64-windows-static-${{ github.run_id }}
+          key: vcpkg-x64-windows-static-${{ hashFiles('remote/build/*.ps1') }}
 
-      - name: Keep this build for later releases
-        if: steps.cache.outputs.cache-hit != 'true'
+      - name: Keep this build for the next push of the same sources
+        if: ${{ !inputs.release && steps.cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: C:\itkj\dist

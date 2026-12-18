@@ -19,6 +19,7 @@ services:
       KAJIGGER_PUBLIC_URL: ${KAJIGGER_PUBLIC_URL}
       KAJIGGER_SNMP_LISTEN: ${KAJIGGER_SNMP_LISTEN:-}
       KAJIGGER_TRUSTED_PROXIES: ${KAJIGGER_TRUSTED_PROXIES:-}
+      KAJIGGER_CLIENT_IP_HEADER: ${KAJIGGER_CLIENT_IP_HEADER:-}
       KAJIGGER_REMOTE_KEY_FILE: ${KAJIGGER_REMOTE_KEY_FILE:-}
       KAJIGGER_ALLOW_BUILD_UPLOADS: ${KAJIGGER_ALLOW_BUILD_UPLOADS:-}
       KAJIGGER_UPDATE_DIR: /update
@@ -56,7 +57,9 @@ services:
       - update:/update
 
   postgres:
-    image: postgres:17-alpine
+    # Pinned by digest like the other images (Dependabot proposes new ones). The updater never recreates it: a new
+    # digest reaches an installed server only when an administrator pulls it (docker compose pull postgres).
+    image: postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
     restart: unless-stopped
     environment:
       POSTGRES_USER: kajigger

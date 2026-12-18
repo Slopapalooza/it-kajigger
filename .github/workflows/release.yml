@@ -86,9 +86,11 @@ jobs:
             agent/target/release/itkj_jit_elevprov.dll
           if-no-files-found: error
 
-  # ITKJ Remote, reused from the cache when its sources did not change (.github/workflows/remote.yml).
+  # ITKJ Remote, built from scratch without caches (.github/workflows/remote.yml).
   remote:
     uses: ./.github/workflows/remote.yml
+    with:
+      release: true
     permissions:
       contents: read
 
@@ -168,7 +170,10 @@ jobs:
           cp deploy/bundle/bundle.json dist/bundle.json
           cat deploy/bundle/bundle.json
 
+      # BuildKit, which builds both images the maintainer signs, pinned by digest like everything else.
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+        with:
+          driver-opts: image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
       - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ${{ env.REGISTRY }}
