@@ -103,8 +103,12 @@ func refreshCoverage(ctx context.Context, db interface {
 }
 
 // applyCoverage recomputes which unbilled time of a client the client's agreements cover, for the current and the
-// previous period of each agreement. Older time keeps what it had.
-func applyCoverage(ctx context.Context, db dbtx, clientID int64) error {
+// previous period of each agreement. Older time keeps what it had. It runs inside tx and holds the client's coverage
+// lock until tx ends, so two runs (two technicians, the worker, a sweep) never both hand out the same allowance.
+func applyCoverage(ctx context.Context, db pgx.Tx, clientID int64) error {
+	if _, err := db.Exec(ctx, `select pg_advisory_xact_lock($1::int4, ($2::bigint % 2147483647)::int4)`, coverageLockClass, clientID); err != nil {
+		return err
+	}
 	rows, err := db.Query(ctx, `select id from agreements where client_id = $1 and status <> 'draft' and covers_time order by starts_on, id`, clientID)
 	if err != nil {
 		return err
@@ -203,7 +207,8 @@ func applyCoverage(ctx context.Context, db dbtx, clientID int64) error {
 				covered = append(covered, x.id)
 			}
 			if len(covered) > 0 {
-				if _, err := db.Exec(ctx, `update time_entries set agreement_id = $1 where id = any($2)`, a.ID, covered); err != nil {
+				// Only time that is still unbilled and uncovered: an entry invoiced meanwhile is never marked covered.
+				if _, err := db.Exec(ctx, `update time_entries set agreement_id = $1 where id = any($2) and invoice_id is null and agreement_id is null`, a.ID, covered); err != nil {
 					return err
 				}
 			}
@@ -347,7 +352,7 @@ func (m *module) billDueAgreements(ctx context.Context) {
 	}
 	clients, _ := pgx.CollectRows(rows, pgx.RowTo[int64])
 	for _, c := range clients {
-		if err := applyCoverage(ctx, m.a.DB, c); err != nil {
+		if err := refreshCoverage(ctx, m.a.DB, c); err != nil {
 			slog.Warn("agreement coverage", "client", c, "err", err)
 		}
 	}
@@ -433,7 +438,7 @@ func (m *module) getAgreement(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	if a.CoversTime {
-		_ = applyCoverage(ctx, m.a.DB, a.ClientID)
+		_ = refreshCoverage(ctx, m.a.DB, a.ClientID)
 		from, to := a.periodOf(kdb.Today())
 		from, to = kdb.Midnight(from), kdb.Midnight(to)
 		var used, overage int
@@ -595,7 +600,7 @@ func (m *module) deleteAgreement(w http.ResponseWriter, r *http.Request) error {
 	if _, err := m.a.DB.Exec(r.Context(), `delete from agreements where id = $1`, id); err != nil {
 		return err
 	}
-	_ = applyCoverage(r.Context(), m.a.DB, clientID)
+	_ = refreshCoverage(r.Context(), m.a.DB, clientID)
 	m.a.Audit(r, "delete", "agreement", id, clientID, "Deleted an agreement")
 	httpx.OK(w, map[string]any{"ok": true})
 	return nil

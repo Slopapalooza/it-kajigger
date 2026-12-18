@@ -280,7 +280,8 @@ With `covers_time`, time of the covered work types (`covered_work_type_ids`; emp
 is covered: it carries `time_entries.agreement_id` and is left out of time and materials billing. With
 `included_minutes`, each period's allowance is used in the order the work was done, and time beyond it stays
 billable (overage). Coverage is recalculated for the current and previous period when an agreement is saved, before
-a sweep, when the unbilled list is read, and by the worker; older time keeps its coverage.
+a sweep, when the unbilled list is read, and by the worker; older time keeps its coverage. Recalculations for one
+client take turns, and time that has been invoiced is never marked covered.
 
 | Method | Path | Notes |
 |---|---|---|

@@ -68,7 +68,7 @@ func TestAgreements(t *testing.T) {
 	e2 := entry(remote, 50, base.Add(time.Hour))
 	e3 := entry(remote, 30, base.Add(2*time.Hour)) // 140 > 120: not covered
 	e4 := entry(onsite, 60, base.Add(3*time.Hour)) // not a covered type
-	must(applyCoverage(ctx, a.DB, clientID))
+	must(refreshCoverage(ctx, a.DB, clientID))
 	covered := map[int64]bool{}
 	rows, _ := a.DB.Query(ctx, `select id from time_entries where agreement_id = $1`, agreementID)
 	for rows.Next() {
@@ -91,7 +91,7 @@ func TestAgreements(t *testing.T) {
 	}
 	// Raising the allowance covers the rest of the remote time; nothing else changes.
 	_, _ = a.DB.Exec(ctx, `update agreements set included_minutes = null where id = $1`, agreementID)
-	must(applyCoverage(ctx, a.DB, clientID))
+	must(refreshCoverage(ctx, a.DB, clientID))
 	var n int
 	_ = a.DB.QueryRow(ctx, `select count(*) from time_entries where agreement_id = $1`, agreementID).Scan(&n)
 	if n != 3 {

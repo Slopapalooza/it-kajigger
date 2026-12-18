@@ -62,7 +62,7 @@ func (m *module) listUnbilled(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	for _, c := range covClients {
-		if err := applyCoverage(ctx, m.a.DB, c); err != nil {
+		if err := refreshCoverage(ctx, m.a.DB, c); err != nil {
 			return err
 		}
 	}
