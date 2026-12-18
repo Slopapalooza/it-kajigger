@@ -591,6 +591,12 @@ pub fn restrict_dir(path: &Path, acl: DirAcl) -> io::Result<()> {
     take_ownership(&dir)
 }
 
+/// Gives a file a DACL of SYSTEM and Administrators only (protected from inheritance). Refuses a link in its place.
+pub fn restrict_file_private(path: &Path) -> io::Result<()> {
+    let file = open_for_security(path, false)?;
+    set_dacl(&file, "D:P(A;;FA;;;SY)(A;;FA;;;BA)")
+}
+
 fn is_sid_string(s: &str) -> bool {
     s.starts_with("S-1-") && s.len() <= 184 && s[2..].bytes().all(|c| c.is_ascii_digit() || c == b'-')
 }

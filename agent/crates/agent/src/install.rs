@@ -893,6 +893,13 @@ mod imp {
                 problems.push(format!("could not remove {}: {e}", paths.data_dir.display()));
             }
         }
+        // The SYSTEM children's temporary folder (B-14). Not a problem when something still holds a file in it.
+        let system_temp = paths.system_temp_root();
+        if system_temp.exists() {
+            if let Err(e) = std::fs::remove_dir_all(&system_temp) {
+                log::warn!(target: "install", "could not remove {}: {e}", system_temp.display());
+            }
+        }
         if let (Some(vendor), Some(name)) = (vendor_folder(&paths), paths.data_dir.file_name()) {
             problems.extend(super::remove_set_aside_data_folders(&vendor, &name.to_string_lossy()));
         }

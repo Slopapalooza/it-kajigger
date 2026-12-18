@@ -699,7 +699,12 @@ mod imp {
             Some(t) => user_environment(t),
             None => own_environment(),
         };
-        let env = env_block(&merge_env(base_env, &cmd.env)?);
+        // A SYSTEM child gets the service's private temporary folder, never `C:\Windows\Temp` (B-14).
+        let mut overrides = cmd.env.clone();
+        if token.is_none() {
+            crate::systemp::add_to(&mut overrides);
+        }
+        let env = env_block(&merge_env(base_env, &overrides)?);
         let mut desktop = wide("winsta0\\default");
 
         // Outside the lock, so a program someone holds delays no other start; kept open until it has started.

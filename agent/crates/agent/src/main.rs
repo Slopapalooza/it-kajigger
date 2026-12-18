@@ -40,6 +40,7 @@ mod signing;
 mod snmp_relay;
 mod spool;
 mod status;
+mod systemp;
 mod tasks;
 mod traylink;
 mod uninstall;

@@ -377,7 +377,11 @@ pub fn install_command(
     if !is_valid_package_id(package) {
         bail!("invalid package id");
     }
-    let mut cmd = Command::new(choco).arg("install").arg(package).args(COMMON_FLAGS);
+    let mut cmd = Command::new(choco)
+        .arg("install")
+        .arg(package)
+        .args(COMMON_FLAGS)
+        .args(crate::systemp::choco_cache_arg());
     if let Some(v) = version.filter(|v| !v.is_empty()) {
         if !is_valid_package_version(v) {
             bail!("invalid package version");
@@ -403,6 +407,7 @@ pub fn reinstall_command(_permit: &SystemChange, choco: &std::path::Path, packag
         .arg("install")
         .arg(package)
         .args(COMMON_FLAGS)
+        .args(crate::systemp::choco_cache_arg())
         .args(["--force", "--force-dependencies"])
         .merged())
 }
@@ -416,6 +421,7 @@ pub fn uninstall_command(_permit: &SystemChange, choco: &std::path::Path, packag
         .arg("uninstall")
         .arg(package)
         .args(COMMON_FLAGS)
+        .args(crate::systemp::choco_cache_arg())
         .merged())
 }
 
@@ -443,7 +449,10 @@ pub fn upgrade_command(
             cmd = cmd.arg(p.as_str());
         }
     }
-    Ok(cmd.args(COMMON_FLAGS).merged())
+    Ok(cmd
+        .args(COMMON_FLAGS)
+        .args(crate::systemp::choco_cache_arg())
+        .merged())
 }
 
 /// Checks the downloaded installer before it runs: it must carry a valid

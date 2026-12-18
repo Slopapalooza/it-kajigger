@@ -251,6 +251,9 @@ fn note_version(core: &Core) {
 /// Runs the agent until `stop` fires. Returns what the process should do next.
 pub async fn run(options: RunOptions, stop: CancelFlag) -> Result<ExitAction> {
     Core::prepare_directories(&options.paths)?;
+    if options.mode == RunMode::Service && crate::platform::is_system() {
+        crate::systemp::install(&options.paths);
+    }
     let stored = AgentConfig::load(&options.paths)?;
     let config = resolve_config(
         stored,

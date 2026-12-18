@@ -253,6 +253,15 @@ impl Paths {
     pub fn tmp_dir(&self) -> PathBuf {
         self.data_dir.join("tmp")
     }
+    /// The folder of the `TEMP` folders the service gives the programs it starts as SYSTEM (SYSTEM and Administrators
+    /// only): `%ProgramData%\ITKJ\Temp` for the real data folder, a path without spaces, since package scripts
+    /// often use `$env:TEMP` unquoted; `systemp` in any other data folder.
+    pub fn system_temp_root(&self) -> PathBuf {
+        match self.data_dir.parent().filter(|_| self.is_default()) {
+            Some(vendor) => vendor.join("Temp"),
+            None => self.data_dir.join("systemp"),
+        }
+    }
     /// Durable frames waiting for the server (final job updates and events).
     pub fn outbox_dir(&self) -> PathBuf {
         self.data_dir.join("outbox")
