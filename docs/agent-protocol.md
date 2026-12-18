@@ -2420,7 +2420,8 @@ Sent after each change the library makes and with the hourly inventory:
 - `signature` is the Authenticode signature of a kept file (not an archive), checked offline as in section 11.4, sent
   the first time the agent reports a version and absent afterward, and absent for file types that cannot carry a
   signature. A file that cannot be read at that moment is tried at the next report. The server keeps the first one it
-  receives per version.
+  receives per version from a device whose client the file is available to, and shows which device reported it; a
+  report for a file outside the device's scope is ignored.
 - `writable_by_others` lists up to 20 items in the IT folder whose own permissions let other accounts write.
 - `foreign` lists up to 50 items in `Library` (and in unpacked folders) that the library did not put there, relative to
   the IT folder, or as full paths for unpack folders outside it. The agent leaves them alone.
