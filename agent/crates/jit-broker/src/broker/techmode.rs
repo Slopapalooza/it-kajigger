@@ -70,6 +70,24 @@ fn changed(shared: &Shared, core: &mut Core, session: u32) {
     });
 }
 
+/// How many Technician Mode requests one user may start in an hour (B-29). Each request and each cancel is a signed
+/// envelope in the ordered outbox, which the server takes at 6 Technician Mode requests a minute; without a limit, a
+/// program looping request and cancel would fill the outbox and stop every user's admin access and reports.
+pub const TECHMODE_PER_HOUR: usize = 6;
+
+/// Counts one Technician Mode request of `sid` at `now_wall` (pure, on the broker's rate table): false when the user
+/// already started [`TECHMODE_PER_HOUR`] in the last hour.
+pub fn techmode_admit(rate: &mut std::collections::HashMap<String, std::collections::VecDeque<i64>>, sid: &str, now_wall: i64) -> bool {
+    // Its own key, so app requests and Technician Mode do not share one budget.
+    let times = rate.entry(format!("techmode:{sid}")).or_default();
+    times.retain(|t| now_wall - *t < 3600);
+    if times.len() >= TECHMODE_PER_HOUR {
+        return false;
+    }
+    times.push_back(now_wall);
+    true
+}
+
 /// `techmode_request` (the hotkey).
 pub fn request(shared: &Arc<Shared>, caller: &Caller, id: u64, note: &str) -> UiResponse {
     let session = caller.process_session_id;
@@ -102,6 +120,13 @@ pub fn request(shared: &Arc<Shared>, caller: &Caller, id: u64, note: &str) -> Ui
         return resp;
     }
     let now = shared.now();
+    if !techmode_admit(&mut core.rate, &caller.user_sid, now.wall) {
+        return err(
+            id,
+            ReasonCode::RateLimited,
+            "Too many Technician Mode requests. Please wait before asking again.",
+        );
+    }
     let lifetime = core
         .policy
         .as_ref()
@@ -772,6 +797,18 @@ pub fn closed(shared: &Arc<Shared>, lease_id: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn technician_mode_requests_are_limited_per_user_and_hour() {
+        let mut rate = std::collections::HashMap::new();
+        for i in 0..TECHMODE_PER_HOUR as i64 {
+            assert!(techmode_admit(&mut rate, "S-1-5-21-1", 1000 + i));
+        }
+        assert!(!techmode_admit(&mut rate, "S-1-5-21-1", 1100), "a loop of request and cancel stops");
+        assert!(techmode_admit(&mut rate, "S-1-5-21-2", 1100), "another user is not affected");
+        assert!(techmode_admit(&mut rate, "S-1-5-21-1", 1000 + 3600), "an hour later it works again");
+        assert!(!rate.contains_key("S-1-5-21-1"), "the app request budget is separate");
+    }
 
     #[test]
     fn inactivity_needs_a_known_idle_time_counted_from_activation() {

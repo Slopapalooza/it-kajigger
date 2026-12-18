@@ -1126,7 +1126,7 @@ Every request is `{"id": <u64>, "op": "<name>", ...}` and gets exactly one answe
 | `end_access` | `lease_id` | `request` |
 | `catalog` | | `items` (section 6.3 catalog items the user may run) |
 | `run_task` | `item_id`, `params` (object, validated against the item) | `request` |
-| `techmode_request` | `note` (optional) | `techmode` |
+| `techmode_request` | `note` (optional); at most 6 new requests per user an hour (`rate_limited` beyond; a request already pending or active is answered as it is and not counted) | `techmode` |
 | `techmode_status` | | `techmode` |
 | `techmode_launch` | `item_id`, `params` (object, choices from the item, as for `run_task`) | `request` |
 | `wait_events` | `after_seq`, `timeout_ms` (at most 25,000) | `seq`, `events` |
