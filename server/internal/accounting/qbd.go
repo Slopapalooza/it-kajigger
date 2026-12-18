@@ -33,6 +33,8 @@ type qbdStep struct {
 	hash     string
 	updated  *time.Time
 	xml      string
+	ref      string // a lookup: the reference number and date of the transaction it looks for
+	date     string
 }
 
 type qbdSession struct {
@@ -213,7 +215,7 @@ func (m *module) qbdAuthenticate(ctx context.Context, user, pass string) (string
 		if ck, err := m.checklistFor(ctx, cfg, conn); err != nil || !ck.Ready {
 			return ticket, "none"
 		}
-		if w, err := pending(ctx, m.a, "qbd", cfg, 1); err != nil || w.count() == 0 {
+		if w, err := pending(ctx, m.a, "qbd", cfg, 1); (err != nil || w.count() == 0) && !m.qbdHasUnconfirmed(ctx) {
 			return ticket, "none"
 		}
 	}
@@ -251,6 +253,13 @@ func (m *module) qbdSend(ctx context.Context, ticket string, major int) string {
 	if step == nil {
 		return ""
 	}
+	// An add is marked in flight first, so a lost answer never leads to adding it twice (qbd_inflight.go).
+	if entity, ok := qbdAddKinds[step.kind]; ok {
+		if err := m.markSending(ctx, entity, step.localID); err != nil {
+			s.lastErr = err.Error()
+			return ""
+		}
+	}
 	s.pending = step
 	s.steps++
 	return qbxml(major, step.xml)
@@ -287,6 +296,10 @@ func (m *module) qbdNext(ctx context.Context, s *qbdSession) (*qbdStep, error) {
 		return nil, nil
 	}
 	s.rv.cfg = cfg
+	// Settle adds whose answer never arrived before sending anything new.
+	if step, err := m.qbdUnconfirmed(ctx, s, cfg); err != nil || step != nil {
+		return step, err
+	}
 	w, err := pending(ctx, m.a, "qbd", cfg, 200)
 	if err != nil {
 		return nil, err
@@ -620,6 +633,7 @@ type qbRet struct {
 	Name            string `xml:"Name"`
 	FullName        string `xml:"FullName"`
 	RefNumber       string `xml:"RefNumber"`
+	TxnDate         string `xml:"TxnDate"`
 	Subtotal        string `xml:"Subtotal"`      // InvoiceRet
 	SalesTaxTotal   string `xml:"SalesTaxTotal"` // InvoiceRet
 	AccountType     string `xml:"AccountType"`
@@ -681,7 +695,12 @@ func (m *module) qbdReceive(ctx context.Context, ticket, resp, hresult, message 
 	if hresult != "" {
 		err := fmt.Errorf("QuickBooks Desktop: %s (%s)", message, hresult)
 		s.lastErr = err.Error()
-		m.qbdFailed(ctx, s, step, err)
+		if _, add := qbdAddKinds[step.kind]; add {
+			// QuickBooks may have added it anyway: the record stays marked in flight and is looked up, not resent.
+			s.skip[fmt.Sprint(qbdStepRecords[step.kind][1], step.localID)] = true
+		} else {
+			m.qbdFailed(ctx, s, step, err)
+		}
 	} else if err := m.qbdApply(ctx, s, step, resp); err != nil {
 		s.lastErr = err.Error()
 		m.qbdFailed(ctx, s, step, err)
@@ -736,6 +755,15 @@ func (m *module) qbdApply(ctx context.Context, s *qbdSession, step *qbdStep, res
 		return m.qbdCatalog(ctx, rss)
 	}
 	rs := rss[0]
+	if _, check := qbdCheckKinds[step.kind]; check {
+		return m.qbdApplyCheck(ctx, step, rs)
+	}
+	if entity, add := qbdAddKinds[step.kind]; add && rs.err() != nil {
+		// A clear rejection: nothing was added, so the record may be sent again after the usual wait.
+		if err := m.clearSending(ctx, entity, step.localID); err != nil {
+			return err
+		}
+	}
 	if (step.kind == "customer_add" || step.kind == "vendor_add") && rs.StatusCode == "3100" {
 		// The name is already in use: look the record up instead. (QuickBooks names are unique across customers,
 		// vendors, employees, and other names, so a vendor named like a customer is not found and fails here.)
