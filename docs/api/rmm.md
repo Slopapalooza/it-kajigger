@@ -961,7 +961,7 @@ revokes them, from the client's settings.
 | GET | `/rmm/enrollment-tokens?client_id=` | `id, name, token_prefix, client_id, client_name, device_role (auto|workstation|server), folder_id, folder_name, expires_at, max_uses, uses, revoked_at, active, created_at, created_by_name` |
 | POST | `/rmm/enrollment-tokens` | `{name, client_id*, device_role?, folder_id? (a folder of that client; new devices enroll into it), netbox_site_id?, expires_in_days?, max_uses?}` -> `{id, token, install_command, reinstall_command, manual_command, download_url, agent_published, plain_http}`. The token and commands are shown once. `plain_http` is true when the server's address is `http://`: the agent then refuses to install unless `-AllowHttp` (script) or `--allow-http` (manual) is added, which the commands leave to the person installing |
 | DELETE | `/rmm/enrollment-tokens/{id}` | revoke |
-| GET | `/rmm/agent-releases` | `id, version, os, arch, component (agent|tray|remote|viewer|jit_broker|jit_ui|jit_credprov|jit_elevprov), sha256, size, active, created_at, signature` (see Code signing) |
+| GET | `/rmm/agent-releases` | `id, version, os, arch, component (agent|tray|remote|viewer|support|jit_broker|jit_ui|jit_credprov|jit_elevprov), sha256, size, active, created_at, signature` (see Code signing) |
 | POST | `/rmm/agent-releases` | admin, multipart: `file`, `version` (e.g. 0.1.0), `component`, `os`, `arch`. For the agent component, `rollout` = `pilot` or `all` also starts a rollout (with `pilot_group_id`, `pilot_percent`, `max_failures`, `auto_promote_hours` as for `POST /rmm/agent-rollouts`; `1` is accepted for `all`). -> `{id, sha256, size, signature, signing_note?, rollout?}`. A Windows build is signed when it is published (see Code signing). Publish the tray build of a version before its agent build, so agents can take both together. The JIT admin module's programs (`jit_broker`, `jit_ui`, `jit_credprov`; Windows only; `jit_credprov` must be a DLL and the others programs, built for `arch`, with a `ProductVersion` equal to `version`) are offered to devices whose policy turns on `jit.enabled` once all three of one version are published (docs/agent-protocol.md section 14.1). Agent 0.1.26 adds a fourth program, `jit_elevprov` (the elevation provider, a DLL checked like `jit_credprov`): from the module version that first ships it, a build is complete only with all four, and it is offered only to agents at 0.1.26 or later (docs/agent-protocol.md section 14.5). |
 | DELETE | `/rmm/agent-releases/{id}` | admin. Its rollout goes with it. |
 
@@ -1158,7 +1158,7 @@ the rendezvous server forwards each verified token to the device, and off again 
 device with the key refuses every request without a valid token; see "Session tokens"). Read-only: `effective_rendezvous`, `effective_relay`, `effective_key`, `key_source`
 (`setting` | `file` | `none`), `api_url` (what devices are told to report to), `token_public_key` (base64 Ed25519 key the
 rendezvous server, and devices while `device_token_check` is on, use to check session tokens; created on first use), `ready` (enabled, key known, and a `remote`
-package published), `not_ready_reason`, `packages` (`{remote: {version, sha256, size, created_at} | null, viewer: ... | null}`),
+package published), `not_ready_reason`, `packages` (`{remote: {version, sha256, size, created_at} | null, viewer: ... | null, support: ... | null}`),
 `config_changed_at` (when a setting devices write into the module last changed: anything but `session_ttl_seconds`;
 null before the first such change), `devices_pending` and `devices_pending_offline` (approved devices with ITKJ Remote
 installed whose last report says the module is not configured, or is older than `config_changed_at`, and how many of
@@ -1529,9 +1529,9 @@ device.
 
 ## Code signing
 
-Each instance signs the Windows programs it hands out: the agent, the tray helper, the ITKJ Remote module, and the
-viewer. `docs/remote-access.md` ("Code signing") explains the choices and what each does and does not achieve; the
-agent side is section 10 of `docs/agent-protocol.md`.
+Each instance signs the Windows programs it hands out: the agent, the tray helper, the admin access module, the ITKJ
+Remote module and viewer, and ITKJ Remote Support. `docs/remote-access.md` ("Code signing") explains the choices and
+what each does and does not achieve; the agent side is section 10 of `docs/agent-protocol.md`.
 
 | Method | Path | Notes |
 |---|---|---|

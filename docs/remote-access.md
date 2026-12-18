@@ -99,8 +99,8 @@ transfer, multi-monitor) has to be rebuilt. Worth it only if "no viewer install"
 Decision (2026-11-27): IT-Kajigger is open source, so there is no project-wide certificate that every operator's
 endpoints could trust. Each instance signs what it distributes. It starts with a self-signed certificate that the
 server creates, and the administration settings let the operator replace that with a certificate their endpoints
-(or the public) already trust. This covers the endpoint agent, its tray helper, the ITKJ Remote module, and the
-viewer.
+(or the public) already trust. This covers the endpoint agent, its tray helper, the admin access module, the ITKJ
+Remote module and viewer, and ITKJ Remote Support.
 
 ### How it works
 
@@ -273,10 +273,10 @@ arms the module for that one session, and the viewer opens connected.
 2. In IT-Kajigger, Administration > Remote access: enable it, enter the rendezvous address, and the server key (the
    content of the rendezvous server's `id_ed25519.pub`), or set `KAJIGGER_REMOTE_KEY_FILE` so it is read from that
    file. The relay address shown there must be the same one the rendezvous server announces.
-3. Nothing to build: the server image carries both installers ("ITKJ Remote" and "ITKJ Remote Viewer"), and the
-   server publishes them when it starts, signed with its own certificate (Administration > Code signing). A
-   development server with `KAJIGGER_ALLOW_BUILD_UPLOADS=1` can instead publish builds of its own on the same page
-   (`remote/build/README.md`).
+3. Nothing to build: the server image carries both installers ("ITKJ Remote" and "ITKJ Remote Viewer") and the
+   portable ITKJ Remote Support, and the server publishes them when it starts, signed with its own certificate
+   (Administration > Code signing). A development server with `KAJIGGER_ALLOW_BUILD_UPLOADS=1` can instead publish
+   builds of its own on the same page (`remote/build/README.md`).
 4. Devices whose policy allows remote control (Policies > Remote access; on by default) install the module within
    minutes. Technicians install the viewer once from the Remote control dialog: the download installs itself.
 

@@ -18,10 +18,10 @@ import (
 	"kajigger/internal/httpx"
 )
 
-// The Windows builds that come with this server version: the agent, the tray, the admin access module, and the
-// ITKJ Remote module and viewer. The release workflow puts them in deploy/bundle with bundle.json, and the image
-// carries them in KAJIGGER_BUNDLE_DIR. At startup the server registers each one it has not registered before,
-// through the same checks and code signing as an upload (ImportBuild), in the System's name.
+// The Windows builds that come with this server version: the agent, the tray, the admin access module, the ITKJ
+// Remote module and viewer, and ITKJ Remote Support. The release workflow puts them in deploy/bundle with
+// bundle.json, and the image carries them in KAJIGGER_BUNDLE_DIR. At startup the server registers each one it has
+// not registered before, through the same checks and code signing as an upload (ImportBuild), in the System's name.
 //
 // Registering never starts an agent rollout: a new agent build waits under Agent updates for a technician. The
 // admin access module and the ITKJ Remote module are offered as their newest published build, the same as after an
