@@ -1,0 +1,167 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 17:47:53 -0500
+Subject: [PATCH 111/120] Device: a budget per minute for chat and file reports
+ from the whole device
+
+Code review 2026-12-18, finding C-02 (the module's part). IT-Kajigger
+takes 120 reports a minute from one device, of every kind, and answers
+the rest 429, the heartbeat included. The heartbeat answer is what
+carries "End session" to the device. Chat reports were limited to 40 a
+minute per connection, so four connections of one session could still
+send 160; file reports had no limit at all, one per file request the
+viewer sends, each posted at once on its own task. A modified viewer
+could use up the device's minute in seconds and keep the heartbeat
+from being answered across the minute in which the session ended.
+
+- itkj::device_report_allowed: at most 50 chat and file reports a
+  minute from the device, all connections together, on top of the
+  per-connection chat limit. Over it a report is dropped (logged once a
+  minute). The heartbeat (at most 20 a minute) and the connection
+  reports keep the rest of the server's 120.
+- File reports go through the connection's ordered report queue, as
+  the connection and chat reports already do, instead of a task each.
+
+This works with every IT-Kajigger server, also one that counts the
+heartbeat with the other reports.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/itkj.rs              | 76 ++++++++++++++++++++++++++++++++++++++++
+ src/server/connection.rs | 15 ++++++--
+ 2 files changed, 88 insertions(+), 3 deletions(-)
+
+diff --git a/src/itkj.rs b/src/itkj.rs
+index c7e7f5fce..9b9b900b5 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -1949,6 +1949,68 @@ pub fn is_from_rendezvous_server(
+ /// word "manually" matters: `client::check_if_retry` does not reconnect after a text with it.
+ pub const CLOSED_BY_SERVER: &str = "The session was ended manually from IT-Kajigger.";
+ 
++/// Chat and file reports a minute from this device, all connections together. IT-Kajigger takes
++/// 120 reports a minute from one device, of every kind, and answers the rest 429; the heartbeat,
++/// which carries "End session", is among them. A viewer can make the device send a file report
++/// for each file request and a chat report for each message, so without this a modified viewer
++/// could use up the device's minute and keep the heartbeat from being answered (code review
++/// 2026-12-18, C-02). The heartbeat (at most 20 a minute) and the connection reports keep the rest.
++pub const MAX_DEVICE_CHAT_FILE_REPORTS_PER_MINUTE: u32 = 50;
++
++/// A count that starts again every minute.
++#[derive(Debug, Default)]
++pub struct MinuteBudget {
++    start: Option<std::time::Instant>,
++    used: u32,
++}
++
++impl MinuteBudget {
++    pub const fn new() -> Self {
++        Self { start: None, used: 0 }
++    }
++
++    /// Ok when one more fits this minute; Err(true) for the first one that does not (worth a
++    /// log line), Err(false) for the ones after it.
++    pub fn take(&mut self, limit: u32, now: std::time::Instant) -> Result<(), bool> {
++        if !self
++            .start
++            .is_some_and(|start| now.saturating_duration_since(start) < std::time::Duration::from_secs(60))
++        {
++            self.start = Some(now);
++            self.used = 0;
++        }
++        self.used = self.used.saturating_add(1);
++        if self.used <= limit {
++            Ok(())
++        } else {
++            Err(self.used == limit + 1)
++        }
++    }
++}
++
++static DEVICE_CHAT_FILE_REPORTS: Mutex<MinuteBudget> =
++    Mutex::new(MinuteBudget::new());
++
++/// Whether this device may send one more chat or file report this minute
++/// (`MAX_DEVICE_CHAT_FILE_REPORTS_PER_MINUTE`). A report over the limit is dropped, not delayed.
++pub fn device_report_allowed(kind: &str) -> bool {
++    match DEVICE_CHAT_FILE_REPORTS
++        .lock()
++        .unwrap()
++        .take(MAX_DEVICE_CHAT_FILE_REPORTS_PER_MINUTE, std::time::Instant::now())
++    {
++        Ok(()) => true,
++        Err(first) => {
++            if first {
++                hbb_common::log::warn!(
++                    "More than {MAX_DEVICE_CHAT_FILE_REPORTS_PER_MINUTE} chat and file reports in a minute (this one a {kind} report); the rest of this minute's are not sent"
++                );
++            }
++            false
++        }
++    }
++}
++
+ /// Shown in the viewer when the device closes a connection because the session token that
+ /// admitted it has expired. "not allowed" keeps every viewer, older ones included, from trying
+ /// again (`client::check_if_retry`, `retry_after_drop`): the token would be refused anyway.
+@@ -2354,6 +2416,20 @@ pub(crate) mod tests {
+         assert_eq!(decide_rendezvous_request("AAAA", token(GO_TOKEN), "123456789", GO_EXP), Err(TokenRefusal::BadKeyOption));
+     }
+ 
++    #[test]
++    fn chat_and_file_reports_have_a_budget_per_minute() {
++        let t0 = std::time::Instant::now();
++        let mut budget = MinuteBudget::new();
++        for _ in 0..3 {
++            assert_eq!(budget.take(3, t0), Ok(()));
++        }
++        assert_eq!(budget.take(3, t0), Err(true));
++        assert_eq!(budget.take(3, t0 + std::time::Duration::from_secs(59)), Err(false));
++        // A new minute starts the count again.
++        assert_eq!(budget.take(3, t0 + std::time::Duration::from_secs(60)), Ok(()));
++        assert!(MAX_DEVICE_CHAT_FILE_REPORTS_PER_MINUTE + 20 < 120);
++    }
++
+     #[test]
+     fn a_connection_ends_when_its_token_expires() {
+         use hbb_common::rendezvous_proto::ControlledContext;
+diff --git a/src/server/connection.rs b/src/server/connection.rs
+index e571a1fa8..4335f4ffd 100644
+--- a/src/server/connection.rs
++++ b/src/server/connection.rs
+@@ -1731,6 +1731,10 @@ impl Connection {
+             }
+             return;
+         }
++        // And a budget for the whole device: four connections at 40 each would still be too many.
++        if !crate::itkj::device_report_allowed("chat") {
++            return;
++        }
+         // The server takes reports of up to 64 KiB.
+         const MAX_CHARS: usize = 4000;
+         let text: String = text.chars().take(MAX_CHARS).collect();
+@@ -1788,6 +1792,11 @@ impl Connection {
+         if self.server_audit_file.is_empty() {
+             return;
+         }
++        // ITKJ Remote: a viewer decides how many of these there are (one per file request), so
++        // they count against the device's chat and file report budget.
++        if !crate::itkj::device_report_allowed("file") {
++            return;
++        }
+         let url = self.server_audit_file.clone();
+         let file_num = files.len();
+         let mut files = files;
+@@ -1810,9 +1819,9 @@ impl Connection {
+             "info":json!(info).to_string(),
+             "nonce": uuid::Uuid::new_v4().to_string(),
+         });
+-        tokio::spawn(async move {
+-            allow_err!(Self::post_audit_async(url, v).await);
+-        });
++        // ITKJ Remote: through the connection's ordered queue, as the connection and chat
++        // reports, rather than all at once: one post at a time from each connection.
++        allow_err!(self.tx_post_seq.send((url, v)));
+     }
+ 
+     fn post_alarm_audit(&self, typ: AlarmAuditType, info: Value) {

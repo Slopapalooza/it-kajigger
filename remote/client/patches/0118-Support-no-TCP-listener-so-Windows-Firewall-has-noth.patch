@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 18:34:17 -0500
+Subject: [PATCH 118/120] Support: no TCP listener, so Windows Firewall has
+ nothing to ask about
+
+Code review 2026-12-18, finding C-22. At the first technician
+connection ITKJ Remote Support listened on the network address: the
+local-network answer (handle_intranet_, through accept_connection) and
+the TCP punch (punch_tcp_until_connected) each wait for the technician
+to connect in. A program without a firewall rule that listens gets the
+Windows security alert, and whichever button the person presses leaves
+an allow or block rule for that path, under the person's temporary
+folder, where a later program could inherit an allow. The support page
+says nothing is installed and nothing is left behind.
+
+The support flavor now sets upstream's hard option disable-tcp-listen.
+With it the mediator answers a local-address request and a TCP punch
+through the relay instead (handle_intranet, handle_punch_hole), so the
+app makes outbound connections only. The direct server and discovery
+already listen in no host build, and UDP paths go through the relay
+since patch 0067. The module (host) is unchanged.
+
+Needs the lab check the finding names: a support session on a computer
+with Windows Firewall on, with no alert.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/itkj.rs | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/src/itkj.rs b/src/itkj.rs
+index 162aac946..d4a914b26 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -535,6 +535,13 @@ pub fn apply_build_configuration() {
+             "disable-installation",
+             "Y",
+         );
++        // No TCP listener: the local-network answer (`handle_intranet_`) and the TCP punch
++        // (`punch_tcp_until_connected`) each listen on the network address for the technician
++        // to come in, and Windows Firewall answers the first listen of a program without a rule
++        // with its alert, whose button leaves an allow or block rule for this download's path
++        // behind (code review 2026-12-18, C-22). Upstream's switch sends both through the relay.
++        // The direct server and discovery listen in no host build.
++        set(&config::HARD_SETTINGS, "disable-tcp-listen", "Y");
+         // The person always accepts the technician themselves, after the viewer presented the
+         // session password (`click_needs_password`). Fixed: nothing IT-Kajigger sends changes it.
+         set(&config::OVERWRITE_SETTINGS, keys::OPTION_APPROVE_MODE, "click");
+@@ -2465,6 +2472,7 @@ pub(crate) mod tests {
+             apply_build_configuration();
+             assert_eq!(Config::get_option(keys::OPTION_APPROVE_MODE), "click");
+             assert!(config::is_disable_installation());
++            assert!(config::is_disable_tcp_listen());
+             assert!(click_needs_password(true, false));
+         }
+     }

@@ -1,0 +1,66 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 18:20:49 -0500
+Subject: [PATCH 33/33] Keep the UDP socket when one datagram cannot be
+ answered
+
+Code review 2026-12-18, finding C-12. Any error from handle_udp ended
+the I/O loop as a UDP socket failure, and hbbs dropped its socket and
+opened a new one, losing what was queued on the old. A RegisterPeer is
+always answered, and sending to port 0 fails, so a stream of forged or
+raw datagrams from port 0 cost a socket each and dropped device
+registrations in between: devices showed as offline to viewers.
+
+- A datagram from port 0 is ignored (no answer can reach it).
+- An error while handling one datagram (an answer that cannot be sent,
+  for example) is logged, at most once a minute, and the loop goes on
+  with the same socket. Only an error reading from the socket itself
+  still reopens it, as before.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/rendezvous_server.rs | 16 ++++++++++++++--
+ 1 file changed, 14 insertions(+), 2 deletions(-)
+
+diff --git a/src/rendezvous_server.rs b/src/rendezvous_server.rs
+index 5317caf..56b8aac 100644
+--- a/src/rendezvous_server.rs
++++ b/src/rendezvous_server.rs
+@@ -129,6 +129,9 @@ fn validate_answer_relay(relay_server: &str) -> Result<(), &'static str> {
+     Ok(())
+ }
+ 
++/// ITKJ: datagrams that could not be answered, logged at most once a minute.
++static UDP_ANSWER_LOG: crate::itkj::LogEvery = crate::itkj::LogEvery::new(Duration::from_secs(60));
++
+ /// ITKJ: device answers dropped for their relay or local address, logged at most once a minute.
+ static BAD_ANSWER_LOG: crate::itkj::LogEvery = crate::itkj::LogEvery::new(Duration::from_secs(60));
+ 
+@@ -409,9 +412,14 @@ impl RendezvousServer {
+                 res = socket.next() => {
+                     match res {
+                         Some(Ok((bytes, addr))) => {
++                            // ITKJ: an answer that cannot be sent (to port 0, say) is that
++                            // datagram's problem, not the socket's. Before, any error here
++                            // dropped and reopened the socket, losing what was queued on it, so
++                            // a stream of such datagrams kept devices from registering.
+                             if let Err(err) = self.handle_udp(&bytes, addr.into(), socket, key).await {
+-                                log::error!("udp failure: {}", err);
+-                                return LoopFailure::UdpSocket;
++                                if let Some(held) = UDP_ANSWER_LOG.due() {
++                                    log::warn!("ITKJ could not answer a datagram: {err} ({held} more since the last line)");
++                                }
+                             }
+                         }
+                         Some(Err(err)) => {
+@@ -483,6 +491,10 @@ impl RendezvousServer {
+         socket: &mut FramedSocket,
+         key: &str,
+     ) -> ResultType<()> {
++        // ITKJ: no answer can reach port 0; such a datagram is forged or broken.
++        if addr.port() == 0 {
++            return Ok(());
++        }
+         if let Ok(msg_in) = RendezvousMessage::parse_from_bytes(bytes) {
+             match msg_in.union {
+                 Some(rendezvous_message::Union::RegisterPeer(rp)) => {

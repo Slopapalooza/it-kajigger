@@ -1,0 +1,173 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 17:58:37 -0500
+Subject: [PATCH 29/33] Answer UUID_MISMATCH only where it can be a real clone,
+ a few times an hour
+
+Code review 2026-12-18, finding C-08. UUID_MISMATCH makes the device
+that gets it pick a new random ID. hbbs sent it to the source address
+of a RegisterPk, and a datagram's source can be forged:
+
+- A RegisterPk with a 32-byte key, any uuid, and an ID shorter than 6
+  or longer than the maximum was answered UUID_MISMATCH before any
+  limit. Sent "from" a site's public address and each port in turn,
+  the real answer from hbbs passed the site's NAT and the module's
+  check of where answers come from, and the site's devices changed
+  their IDs: sessions being set up failed, and each new ID counted
+  against the daily limit of new IDs for that address.
+- A RegisterPk for a known ID with another uuid did the same (within
+  the per-source limit of 30 a minute, which counts the forged
+  source).
+
+Now:
+
+- An ID of the wrong length gets no answer (every module ID has 6 to
+  20 digits).
+- Another uuid for an ID from the very address that ID is registered
+  at gets no answer: a cloned device registers from its own address,
+  so this can only be a forged source aimed at the real device.
+- Every other UUID_MISMATCH answer counts against its destination: at
+  most 4 an hour per address (an IPv6 /64 is one address). Past that
+  nothing is sent, and a line is logged at most once a minute. A real
+  clone needs one answer.
+
+The module (client patch "Device: take UUID_MISMATCH only as the
+answer to a RegisterPk just sent") now also ignores an answer it did
+not ask for. The lasting fix is registration over the encrypted TCP
+channel.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/rendezvous_server.rs | 89 ++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 86 insertions(+), 3 deletions(-)
+
+diff --git a/src/rendezvous_server.rs b/src/rendezvous_server.rs
+index 15be338..6638a20 100644
+--- a/src/rendezvous_server.rs
++++ b/src/rendezvous_server.rs
+@@ -461,7 +461,10 @@ impl RendezvousServer {
+                     // token lockout and the connection limits do.
+                     let source = crate::itkj::FailureLimiter::source(addr.ip()).to_string();
+                     if id.len() < 6 || id.len() > MAX_PEER_ID_LEN {
+-                        return send_rk_res(socket, addr, UUID_MISMATCH).await;
++                        // ITKJ: no answer. UUID_MISMATCH here made whatever device sat at the
++                        // (forgeable) source address pick a new ID, before any limit applied.
++                        // Every module ID has 6 to 20 digits.
++                        return Ok(());
+                     } else if !self.check_ip_blocker(&source, &id).await {
+                         return send_rk_res(socket, addr, TOO_FREQUENT).await;
+                     }
+@@ -499,9 +502,22 @@ impl RendezvousServer {
+                                         peer.pk,
+                                     );
+                                     drop(peer);
+-                                    return send_rk_res(socket, addr, UUID_MISMATCH).await;
++                                    return send_uuid_mismatch(socket, addr).await;
+                                 }
+                             } else {
++                                // ITKJ: a cloned device registers from its own address. Another
++                                // uuid for this ID from the very address the ID is registered
++                                // at is not a clone but a forged source: the answer would make
++                                // the real device pick a new ID.
++                                if peer.socket_addr == addr {
++                                    if let Some(held) = FORGED_MISMATCH_LOG.due() {
++                                        log::warn!(
++                                            "ITKJ ignored a registration of {} with another uuid from the address it is registered at ({held} more since the last line)",
++                                            crate::itkj::printable_id(&id)
++                                        );
++                                    }
++                                    return Ok(());
++                                }
+                                 log::warn!(
+                                     "Peer {} uuid mismatch: {:?} vs {:?}",
+                                     id,
+@@ -509,7 +525,7 @@ impl RendezvousServer {
+                                     peer.uuid
+                                 );
+                                 drop(peer);
+-                                return send_rk_res(socket, addr, UUID_MISMATCH).await;
++                                return send_uuid_mismatch(socket, addr).await;
+                             }
+                             let ip_changed = peer.info.ip != ip;
+                             (
+@@ -1922,6 +1938,49 @@ fn signed_id_pk(id: String, pk: Bytes, sk: &sign::SecretKey) -> Bytes {
+     sign::sign(&message, sk).into()
+ }
+ 
++/// ITKJ: UUID_MISMATCH answers one address gets in an hour (an IPv6 /64 counts as one
++/// address). The answer makes the device at that address pick a new ID, and the address is
++/// the source of a datagram, which can be forged: without a limit, a stream of forged
++/// registrations kept every device at a site changing IDs. A real mismatch (a cloned device)
++/// needs one answer, and a site rarely has more than one clone an hour.
++const MAX_MISMATCH_ANSWERS_PER_HOUR: u32 = 4;
++static MISMATCH_ANSWERS: Lazy<std::sync::Mutex<crate::itkj::FailureLimiter>> = Lazy::new(|| {
++    std::sync::Mutex::new(crate::itkj::FailureLimiter::new(
++        MAX_MISMATCH_ANSWERS_PER_HOUR,
++        Duration::from_secs(3600),
++    ))
++});
++static MISMATCH_HELD_LOG: crate::itkj::LogEvery = crate::itkj::LogEvery::new(Duration::from_secs(60));
++static FORGED_MISMATCH_LOG: crate::itkj::LogEvery = crate::itkj::LogEvery::new(Duration::from_secs(60));
++
++/// ITKJ: whether `addr` may get one more UUID_MISMATCH answer now (and counts it if so).
++fn may_answer_mismatch(answers: &mut crate::itkj::FailureLimiter, addr: SocketAddr, now: Instant) -> bool {
++    if answers.is_locked_out(addr.ip(), now) {
++        return false;
++    }
++    answers.record_failure(addr.ip(), now);
++    true
++}
++
++/// ITKJ: answers UUID_MISMATCH within `MAX_MISMATCH_ANSWERS_PER_HOUR`; beyond it, nothing.
++async fn send_uuid_mismatch(socket: &mut FramedSocket, addr: SocketAddr) -> ResultType<()> {
++    let allowed = may_answer_mismatch(
++        &mut MISMATCH_ANSWERS.lock().unwrap_or_else(|e| e.into_inner()),
++        addr,
++        Instant::now(),
++    );
++    if !allowed {
++        if let Some(held) = MISMATCH_HELD_LOG.due() {
++            log::warn!(
++                "ITKJ held back a UUID_MISMATCH answer to {}: more than {MAX_MISMATCH_ANSWERS_PER_HOUR} this hour ({held} more since the last line)",
++                crate::itkj::FailureLimiter::source(addr.ip())
++            );
++        }
++        return Ok(());
++    }
++    send_rk_res(socket, addr, UUID_MISMATCH).await
++}
++
+ #[inline]
+ async fn send_rk_res(
+     socket: &mut FramedSocket,
+@@ -1967,6 +2026,30 @@ async fn create_tcp_listener(bind_addr: Option<IpAddr>, port: i32) -> ResultType
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn an_address_gets_few_uuid_mismatch_answers_an_hour() {
++        let mut answers =
++            crate::itkj::FailureLimiter::new(MAX_MISMATCH_ANSWERS_PER_HOUR, Duration::from_secs(3600));
++        let now = Instant::now();
++        let site: SocketAddr = "203.0.113.7:40000".parse().unwrap();
++        let same_site_other_port: SocketAddr = "203.0.113.7:40001".parse().unwrap();
++        let elsewhere: SocketAddr = "198.51.100.1:40000".parse().unwrap();
++        for _ in 0..MAX_MISMATCH_ANSWERS_PER_HOUR {
++            assert!(may_answer_mismatch(&mut answers, site, now));
++        }
++        assert!(!may_answer_mismatch(&mut answers, site, now));
++        assert!(!may_answer_mismatch(&mut answers, same_site_other_port, now));
++        assert!(may_answer_mismatch(&mut answers, elsewhere, now));
++        assert!(may_answer_mismatch(&mut answers, site, now + Duration::from_secs(3600)));
++        // An IPv6 /64 is one address.
++        let a: SocketAddr = "[2001:db8:1:2::1]:40000".parse().unwrap();
++        let b: SocketAddr = "[2001:db8:1:2::99]:40000".parse().unwrap();
++        for _ in 0..MAX_MISMATCH_ANSWERS_PER_HOUR {
++            assert!(may_answer_mismatch(&mut answers, a, now));
++        }
++        assert!(!may_answer_mismatch(&mut answers, b, now));
++    }
++
+     #[test]
+     fn max_message_kb_falls_back_to_default_and_is_capped() {
+         assert_eq!(max_message_kb(""), DEFAULT_MAX_MESSAGE_KB);

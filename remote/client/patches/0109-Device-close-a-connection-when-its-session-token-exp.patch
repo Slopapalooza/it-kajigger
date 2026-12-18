@@ -1,0 +1,232 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 17:39:11 -0500
+Subject: [PATCH 109/120] Device: close a connection when its session token
+ expires
+
+Code review 2026-12-18, findings C-01 (fix 3), C-02 and C-19 (the
+device's part). The module ended a live connection only when the
+IT-Kajigger server named its number in a heartbeat answer, for 60
+seconds after the session ended, from a list of at most 32 numbers.
+The token's exp was checked only when a connection started. A
+connection the server never recorded (a 33rd of one session), one
+whose close order was lost (the heartbeat refused for a minute), or one
+on ITKJ Remote Support while IT-Kajigger could not be reached kept its
+permissions until the module restarted.
+
+accept_rendezvous_request now keeps the verified token's exp with the
+connection (an unknown field of the ControlledContext it builds, which
+stays inside the process; a request that brings such a field has it
+removed), and the connection closes itself once exp plus the same
+60-second clock allowance has passed: checked every second in the
+connection loop and on the port-forward loop's timer. The viewer is
+told "Connection not allowed: the session's time is up. Start a new
+session from IT-Kajigger.", which no viewer retries.
+
+What this covers: guest and support tokens expire at the session's
+time limit, so that limit now holds on the device whatever the server
+can or cannot reach. A technician's token lasts 12 hours, the same as
+the server's own limit for a connected session, so a technician session
+now ends after 12 hours on the device too; End from IT-Kajigger still
+goes through the heartbeat answer. Connections without a token (the
+token check off) are unchanged. Works with every IT-Kajigger server:
+nothing new is asked of it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/itkj.rs              | 87 ++++++++++++++++++++++++++++++++++++++--
+ src/server/connection.rs | 20 +++++++++
+ 2 files changed, 103 insertions(+), 4 deletions(-)
+
+diff --git a/src/itkj.rs b/src/itkj.rs
+index 977d561a1..c7e7f5fce 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -1548,6 +1548,10 @@ pub const FIELD_SESSION_TOKEN: u32 = 1001;
+ /// Field of `RelayResponse` (rendezvous server to viewer) and `RequestRelay` (viewer to relay
+ /// server) that carries the relay server's pair ticket. Opaque to the viewer.
+ pub const FIELD_RELAY_TICKET: u32 = 1002;
++/// Field of the `ControlledContext` this module builds from a verified token: the token's `exp`.
++/// Only ever set and read inside this process (the context goes from the rendezvous request to
++/// the connection it starts, never onto the network); one that arrives in a request is removed.
++const FIELD_TOKEN_EXPIRES: u32 = 1003;
+ /// A token is taken this many seconds past its `exp`: device clocks drift more than the
+ /// rendezvous server's (which allows 30).
+ const TOKEN_CLOCK_SKEW_SECS: i64 = 60;
+@@ -1678,6 +1682,9 @@ pub struct TokenSession {
+     pub sid: String,
+     pub name: String,
+     pub permissions: u64,
++    /// The token's `exp` (Unix seconds). A connection the token admitted is closed once it has
++    /// passed (`token_time_up`).
++    pub exp: i64,
+ }
+ 
+ impl TokenSession {
+@@ -1758,6 +1765,7 @@ pub fn verify_session_token(
+             sid: payload.sid,
+             name: payload.name.as_deref().map(clean_controller_name).unwrap_or_default(),
+             permissions: payload.perm.unwrap_or_default().bitmap(),
++            exp: payload.exp,
+         }),
+         _ => Err(TokenRefusal::WrongId),
+     }
+@@ -1806,7 +1814,7 @@ pub fn decide_rendezvous_request(
+     verify_session_token(&token, own_id, &key, now).map(Some)
+ }
+ 
+-fn unix_now() -> i64 {
++pub(crate) fn unix_now() -> i64 {
+     std::time::SystemTime::now()
+         .duration_since(std::time::UNIX_EPOCH)
+         .map(|d| d.as_secs() as i64)
+@@ -1855,16 +1863,24 @@ pub fn accept_rendezvous_request(
+         &Config::get_id(),
+         unix_now(),
+     ) {
+-        Ok(None) => true,
++        Ok(None) => {
++            // Only this module sets the expiry: a request cannot choose when its connection ends.
++            if let Some(context) = controlled_context.as_mut() {
++                context.special_fields.mut_unknown_fields().remove(FIELD_TOKEN_EXPIRES);
++            }
++            true
++        }
+         Ok(Some(session)) => {
+             *control_permissions = MessageField::some(ControlPermissions {
+                 permissions: session.permissions,
+                 ..Default::default()
+             });
+-            *controlled_context = MessageField::some(ControlledContext {
++            let mut context = ControlledContext {
+                 conn_audit_ref: session.conn_audit_ref(),
+                 ..Default::default()
+-            });
++            };
++            set_connection_token_expiry(&mut context, session.exp);
++            *controlled_context = MessageField::some(context);
+             true
+         }
+         Err(refusal) => {
+@@ -1933,6 +1949,36 @@ pub fn is_from_rendezvous_server(
+ /// word "manually" matters: `client::check_if_retry` does not reconnect after a text with it.
+ pub const CLOSED_BY_SERVER: &str = "The session was ended manually from IT-Kajigger.";
+ 
++/// Shown in the viewer when the device closes a connection because the session token that
++/// admitted it has expired. "not allowed" keeps every viewer, older ones included, from trying
++/// again (`client::check_if_retry`, `retry_after_drop`): the token would be refused anyway.
++pub const SESSION_TIME_UP: &str =
++    "Connection not allowed: the session's time is up. Start a new session from IT-Kajigger.";
++
++fn set_connection_token_expiry(context: &mut hbb_common::rendezvous_proto::ControlledContext, exp: i64) {
++    let fields = context.special_fields.mut_unknown_fields();
++    fields.remove(FIELD_TOKEN_EXPIRES);
++    fields.add_varint(FIELD_TOKEN_EXPIRES, exp as u64);
++}
++
++/// The `exp` of the session token that admitted a connection, for a connection that came with
++/// one (`accept_rendezvous_request`).
++pub fn connection_token_expiry(context: &hbb_common::rendezvous_proto::ControlledContext) -> Option<i64> {
++    match context.special_fields.unknown_fields().get(FIELD_TOKEN_EXPIRES) {
++        Some(hbb_common::protobuf::UnknownValueRef::Varint(exp)) => Some(exp as i64),
++        _ => None,
++    }
++}
++
++/// Whether a connection admitted by a token that expires at `exp` must close now. The token is
++/// what IT-Kajigger gave the session: a guest's and a support request's expire at the session's
++/// time limit, a technician's after 12 hours. Checked on the device, the limit holds even when
++/// IT-Kajigger cannot reach it, and also for a connection IT-Kajigger does not know about. The
++/// same clock allowance as when the token was taken.
++pub fn token_time_up(exp: i64, now: i64) -> bool {
++    now > exp.saturating_add(TOKEN_CLOCK_SKEW_SECS)
++}
++
+ /// `main_get_common_sync` key the viewer asks `retry_after_drop` with:
+ /// `itkj-retry-after-drop:<title>\n<text>`, answered "true" or "false".
+ pub const RETRY_AFTER_DROP_KEY_PREFIX: &str = "itkj-retry-after-drop:";
+@@ -2308,6 +2354,39 @@ pub(crate) mod tests {
+         assert_eq!(decide_rendezvous_request("AAAA", token(GO_TOKEN), "123456789", GO_EXP), Err(TokenRefusal::BadKeyOption));
+     }
+ 
++    #[test]
++    fn a_connection_ends_when_its_token_expires() {
++        use hbb_common::rendezvous_proto::ControlledContext;
++        let session = decide_rendezvous_request(GO_KEY, Ok(Some(GO_TOKEN.to_owned())), "123456789", GO_EXP)
++            .unwrap()
++            .unwrap();
++        assert_eq!(session.exp, GO_EXP);
++        let mut context = ControlledContext::new();
++        assert_eq!(connection_token_expiry(&context), None);
++        set_connection_token_expiry(&mut context, session.exp);
++        set_connection_token_expiry(&mut context, session.exp);
++        assert_eq!(connection_token_expiry(&context), Some(GO_EXP));
++        assert_eq!(context.special_fields.unknown_fields().iter().count(), 1);
++        // The same allowance as when the token is taken: a token still accepted never ends a
++        // connection.
++        assert!(!token_time_up(GO_EXP, GO_EXP));
++        assert!(!token_time_up(GO_EXP, GO_EXP + 60));
++        assert!(token_time_up(GO_EXP, GO_EXP + 61));
++        assert!(verify_session_token(GO_TOKEN, "123456789", &parse_token_key(GO_KEY).unwrap(), GO_EXP + 61).is_err());
++        assert!(!token_time_up(i64::MAX, i64::MAX));
++        // An expiry that came with a request is removed (`accept_rendezvous_request`), and one
++        // that is not a number is not an expiry.
++        context.special_fields.mut_unknown_fields().remove(FIELD_TOKEN_EXPIRES);
++        assert_eq!(connection_token_expiry(&context), None);
++        context
++            .special_fields
++            .mut_unknown_fields()
++            .add_length_delimited(FIELD_TOKEN_EXPIRES, b"1".to_vec());
++        assert_eq!(connection_token_expiry(&context), None);
++        assert!(SESSION_TIME_UP.to_lowercase().contains("not allowed"));
++        assert!(!retry_after_drop("Connection Error", SESSION_TIME_UP));
++    }
++
+     #[test]
+     fn the_token_field_is_read_from_the_message_as_it_arrives() {
+         use hbb_common::{
+diff --git a/src/server/connection.rs b/src/server/connection.rs
+index 7ce30e0ff..e571a1fa8 100644
+--- a/src/server/connection.rs
++++ b/src/server/connection.rs
+@@ -1252,6 +1252,12 @@ impl Connection {
+                     }
+                 }
+                 _ = second_timer.tick() => {
++                    if conn.itkj_token_time_up() {
++                        log::info!("Closing connection {id}: its session token has expired");
++                        conn.send_close_reason_no_retry(crate::itkj::SESSION_TIME_UP).await;
++                        conn.on_close("session time is up", true).await;
++                        break;
++                    }
+                     #[cfg(windows)]
+                     conn.portable_check();
+                     #[cfg(windows)]
+@@ -1473,6 +1479,9 @@ impl Connection {
+                         if last_recv_time.elapsed() >= H1 {
+                             bail!("Timeout");
+                         }
++                        if self.itkj_token_time_up() {
++                            bail!(crate::itkj::SESSION_TIME_UP);
++                        }
+                     }
+                     Ok(conns) = hbbs_rx.recv() => {
+                         if conns.contains(&self.inner.id) {
+@@ -1637,6 +1646,17 @@ impl Connection {
+         );
+     }
+ 
++    /// ITKJ Remote: whether the session token that admitted this connection has expired. The
++    /// device ends the connection then, whatever IT-Kajigger's heartbeat answers say (code
++    /// review 2026-12-18, C-01): a connection the server lost track of, or one whose close order
++    /// never arrived, still ends at the session's time limit.
++    fn itkj_token_time_up(&self) -> bool {
++        self.controlled_context
++            .as_ref()
++            .and_then(crate::itkj::connection_token_expiry)
++            .is_some_and(|exp| crate::itkj::token_time_up(exp, crate::itkj::unix_now()))
++    }
++
+     fn conn_audit_ref(&self) -> Option<&str> {
+         // ITKJ Remote: the rendezvous server may append the technician's name to the
+         // reference (see `itkj::split_audit_ref`). Reports carry the reference alone.

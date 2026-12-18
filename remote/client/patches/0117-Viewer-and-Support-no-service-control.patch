@@ -1,0 +1,62 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 18:33:03 -0500
+Subject: [PATCH 117/120] Viewer and Support: no --service-control
+
+Code review 2026-12-18, finding C-20. The Windows runner handles
+--service-control before anything else (service_control::HandleCommand),
+in every flavor: `create-service <name> <any program>` created and
+started an automatic service running as SYSTEM, and `remove <name>`
+deleted any service. It needs administrator rights, so nothing is
+gained in privilege, but a program signed by the company did it, in
+two builds whose documentation says they take no command line except
+their own. The support setup file passes its arguments on, so the
+signed download took the command too.
+
+In the viewer and ITKJ Remote Support (ITKJ_VIEWER, ITKJ_SUPPORT, set
+by runner/CMakeLists.txt), RunCommand now refuses every operation
+except `remove`, which succeeds without doing anything: the viewer's
+uninstall script still asks to remove a service of its own name
+(get_before_uninstall) and stops on an error. Neither flavor ever
+installs a service. The module (host) is unchanged; its installer uses
+the command.
+
+Checked on this computer with MSVC (/W4 /WX, as the runner builds), in
+the viewer and the host configuration.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ flutter/windows/runner/service_control.h | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/flutter/windows/runner/service_control.h b/flutter/windows/runner/service_control.h
+index 902842571..d5dd8839e 100644
+--- a/flutter/windows/runner/service_control.h
++++ b/flutter/windows/runner/service_control.h
+@@ -139,6 +139,18 @@ inline DWORD RunCommand(int count, wchar_t** args) {
+     return ERROR_INVALID_PARAMETER;
+   }
+   const std::wstring_view operation(args[2]);
++#if defined(ITKJ_VIEWER) || defined(ITKJ_SUPPORT)
++  // ITKJ Remote: the viewer and ITKJ Remote Support run no service, and their documentation
++  // says they take no command line but their own. Here `create-service` would have made any
++  // program an automatic service running as SYSTEM and `remove` deleted any service, from a
++  // program signed by the company (code review 2026-12-18, C-20). The viewer's uninstall script
++  // still asks to remove a service of its own name (platform::windows::get_before_uninstall),
++  // which succeeds with nothing to do; anything else is refused.
++  (void)kInstallArgumentCount;
++  return operation == L"remove" && count == kRemoveArgumentCount
++             ? ERROR_SUCCESS
++             : ERROR_BAD_ARGUMENTS;
++#else
+   const bool rollback_on_failure = operation == L"create-service-with-rollback";
+   if ((operation == L"create-service" || rollback_on_failure) &&
+       count == kInstallArgumentCount) {
+@@ -148,6 +160,7 @@ inline DWORD RunCommand(int count, wchar_t** args) {
+     return RemoveService(args[3]);
+   }
+   return ERROR_BAD_ARGUMENTS;
++#endif
+ }
+ 
+ // Keep these commands in the existing runner so installation/removal can control

@@ -46,6 +46,13 @@ services:
       - "0.0.0.0:21116:21116/udp"
     volumes:
       - ./data:/data
+    # Anyone who can reach the ports can make the servers log (a refused request, a datagram that is not valid):
+    # the lines they cause are rate-limited (patch 0030), and the log files are capped here so the disk is not filled.
+    logging:
+      driver: json-file
+      options:
+        max-size: "${ITKJ_LOG_MAX_SIZE:-20m}"
+        max-file: "${ITKJ_LOG_MAX_FILES:-5}"
     healthcheck:
       test: ["CMD", "nc", "-z", "-w", "2", "127.0.0.1", "21116"]
       interval: 10s
@@ -76,6 +83,12 @@ services:
       - "0.0.0.0:21117:21117"
     volumes:
       - ./data/id_ed25519.pub:/keys/id_ed25519.pub:ro
+    # Capped as for hbbs.
+    logging:
+      driver: json-file
+      options:
+        max-size: "${ITKJ_LOG_MAX_SIZE:-20m}"
+        max-file: "${ITKJ_LOG_MAX_FILES:-5}"
     healthcheck:
       test: ["CMD", "nc", "-z", "-w", "2", "127.0.0.1", "21117"]
       interval: 10s

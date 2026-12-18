@@ -1,0 +1,137 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 17:45:23 -0500
+Subject: [PATCH 110/120] Support: end the request here at its time limit or
+ when IT-Kajigger stays silent
+
+Code review 2026-12-18, finding C-19. The time limit and the rule that
+a silent app's request ends were the IT-Kajigger server's alone: the
+app finished only when a poll answered 404 or 410, or said "ended". Any
+other refusal (429 from a busy shared address), or a server the
+person's network could not reach, only set a notice. The server then
+ended the request and showed it as over, while the app kept its
+registration and every live connection, with no limit.
+
+watch now finishes the request on its own, which stops serving and
+closes every connection (patch "Support: close every connection when
+the app stops serving"):
+
+- at the session's end time (ends_at from the poll answer) plus 60
+  seconds for this computer's clock, with "The support session reached
+  its time limit.";
+- when no call has been answered for 90 seconds (the server ends a
+  request whose app has been silent for 60), with a message that names
+  the server and asks for a new code.
+
+The session token, which expires at the same end time, now also closes
+the connections on its own (patch "Device: close a connection when its
+session token expires"), so the limit holds even if this loop were
+stuck.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/itkj_support.rs | 59 +++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 59 insertions(+)
+
+diff --git a/src/itkj_support.rs b/src/itkj_support.rs
+index 84a7ce09c..5a1a629c5 100644
+--- a/src/itkj_support.rs
++++ b/src/itkj_support.rs
+@@ -42,6 +42,12 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(20);
+ const END_TIMEOUT: Duration = Duration::from_secs(5);
+ /// How long registering with the rendezvous server may take before the request is given up.
+ const REGISTER_LIMIT: Duration = Duration::from_secs(90);
++/// How long the app goes on serving without a single answer from IT-Kajigger. The server ends a
++/// request whose app has not been heard from for 60 seconds, so by then the request is over there.
++const SILENT_LIMIT: Duration = Duration::from_secs(90);
++/// Allowance for this computer's clock when the session's end time passes: the same as the
++/// session token check's (`itkj::token_time_up`).
++const END_CLOCK_ALLOWANCE_SECS: i64 = 60;
+ const NAME_MAX_CHARS: usize = 80;
+ 
+ /// Where the window is.
+@@ -696,17 +702,52 @@ fn set_phase(generation: u64, f: impl FnOnce(&mut Support)) -> bool {
+     true
+ }
+ 
++/// The session's end time (`ends_at`, an RFC 3339 time from IT-Kajigger) as Unix seconds.
++fn ends_at_unix(text: &str) -> Option<i64> {
++    hbb_common::chrono::DateTime::parse_from_rfc3339(text.trim())
++        .ok()
++        .map(|t| t.timestamp())
++}
++
++/// Whether the session's end time has passed on this computer's clock.
++fn time_is_up(ends_at: &str, now: i64) -> bool {
++    ends_at_unix(ends_at).is_some_and(|end| now > end.saturating_add(END_CLOCK_ALLOWANCE_SECS))
++}
++
+ /// Registers, tells IT-Kajigger the ID, then follows the request until it ends.
++///
++/// The request also ends here without IT-Kajigger's word (code review 2026-12-18, C-19): at the
++/// session's end time, and when no call has been answered for `SILENT_LIMIT`. The server ends the
++/// request in both cases, but it cannot tell this app when the app cannot reach it, and the
++/// technician's connection may well still get through the relay.
+ fn watch(generation: u64, server: &str, grant: &Grant) {
+     let poll = Duration::from_secs(grant.poll_seconds);
+     let started = Instant::now();
+     let mut ready_id = String::new();
+     let mut last_poll: Option<Instant> = None;
+     let mut last_ready: Option<Instant> = None;
++    let mut last_answer = Instant::now();
+     loop {
+         if !current(generation) {
+             return;
+         }
++        if last_answer.elapsed() > SILENT_LIMIT {
++            log::warn!("Support: no answer from IT-Kajigger for {} seconds; ending the request here", SILENT_LIMIT.as_secs());
++            finish(
++                generation,
++                &format!(
++                    "ITKJ Remote Support could not reach {} for more than a minute, so the session was ended. To go on, enter a new code from your technician.",
++                    host_of(server)
++                ),
++            );
++            return;
++        }
++        let ends_at = state().ends_at.clone();
++        if time_is_up(&ends_at, crate::itkj::unix_now()) {
++            log::info!("Support: the session's end time has passed; ending the request here");
++            finish(generation, "The support session reached its time limit.");
++            return;
++        }
+         let registered = Config::get_key_confirmed();
+         if !registered && ready_id.is_empty() && started.elapsed() > REGISTER_LIMIT {
+             log::error!("Support: did not register with the rendezvous server in time");
+@@ -737,6 +778,7 @@ fn watch(generation: u64, server: &str, grant: &Grant) {
+             last_poll = Some(Instant::now());
+             match answer {
+                 Answer::Ok(v) => {
++                    last_answer = Instant::now();
+                     if !follow(generation, &v, !ready_id.is_empty()) {
+                         return;
+                     }
+@@ -930,6 +972,23 @@ pub fn common_sync(key: &str) -> Option<String> {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn the_request_ends_here_at_the_session_end_time() {
++        // As IT-Kajigger writes it (PostgreSQL's JSON form of a timestamptz).
++        let end = ends_at_unix("2026-12-18T17:00:00.123456+00:00").unwrap();
++        assert_eq!(end, 1_797_613_200);
++        assert_eq!(ends_at_unix("2026-12-18T12:00:00-05:00"), Some(end));
++        assert_eq!(ends_at_unix("2026-12-18T17:00:00Z"), Some(end));
++        assert!(!time_is_up("2026-12-18T17:00:00Z", end));
++        assert!(!time_is_up("2026-12-18T17:00:00Z", end + 60));
++        assert!(time_is_up("2026-12-18T17:00:00Z", end + 61));
++        // No end time (waiting for a technician), or one that cannot be read: the server decides.
++        for text in ["", "soon", "2026-12-18"] {
++            assert_eq!(ends_at_unix(text), None, "{text}");
++            assert!(!time_is_up(text, i64::MAX), "{text}");
++        }
++    }
++
+     #[test]
+     fn a_seal_names_one_http_or_https_server() {
+         assert_eq!(

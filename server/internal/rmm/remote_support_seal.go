@@ -2,9 +2,11 @@ package rmm
 
 // ITKJ Remote Support learns the address of its server only from support.json in its own signed payload
 // (docs/plans/remote-support-code.md, section 3.2): never from its file name, its command line, or the registry. The
-// server writes that file before it signs the app (signBuild), so a signed copy can only ever connect people to the
-// company that signed it. When the support address changes, every published build is signed again with the new one;
-// until then the support page does not offer it.
+// server writes that file before it signs the app (signBuild), so the signed setup file can only ever connect people to
+// the company that signed it. The folder it unpacks is not covered: someone who unpacks it can change support.json or
+// a library the program loads and hand the folder out, and the program still carries the company's signature (code
+// review 2026-12-18, C-21; see docs/remote-access.md, "Remote support"). When the support address changes, every
+// published build is signed again with the new one; until then the support page does not offer it.
 
 import (
 	"context"

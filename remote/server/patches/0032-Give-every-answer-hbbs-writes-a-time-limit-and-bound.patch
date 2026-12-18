@@ -1,0 +1,228 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 18:16:32 -0500
+Subject: [PATCH 32/33] Give every answer hbbs writes a time limit, and bound
+ the addresses in device answers
+
+Code review 2026-12-18, finding C-11. send_to_sink had no write
+deadline. A viewer with one valid token could send an authorized
+request, stop reading, and from a second connection send a device
+answer for the first (device answers are not authenticated, a known
+and accepted point) with a 64 KB relay_server. hbbs started a task to
+write it; the write blocked. The first connection's read loop timed
+out and gave back its place under ITKJ_MAX_CONNS_PER_IP, but the task
+still held the socket. At 15 forwards a minute per session that leaked
+about 15 sockets and tasks a minute until hbbs ran out of file
+descriptors.
+
+- send_to_sink finishes within 10 seconds, waiting for the
+  connection's lock included. When it does not, the connection's
+  sending half is dropped (Sink::Closed), so the task ends, nothing
+  more is sent there (a write cut off part way leaves the stream
+  unusable), and the socket closes once its read loop has ended. A
+  slow but live viewer takes an answer of a few hundred bytes in far
+  less.
+- The relay address in a device's RelayResponse, PunchHoleSent, and
+  LocalAddr must be empty or a host and port (at most 262 characters
+  of letters, digits, ".", "-", "_", ":", "[", "]"), and a LocalAddr's
+  local address at most 32 bytes; anything else is dropped. Devices
+  name their configured relay server there.
+- The lines for dropped RequestRelay and RelayResponse messages and
+  for these answers are written at most once a minute (finding C-09).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/rendezvous_server.rs | 123 ++++++++++++++++++++++++++++++++-------
+ 1 file changed, 103 insertions(+), 20 deletions(-)
+
+diff --git a/src/rendezvous_server.rs b/src/rendezvous_server.rs
+index 5c9c64a..5317caf 100644
+--- a/src/rendezvous_server.rs
++++ b/src/rendezvous_server.rs
+@@ -54,6 +54,9 @@ enum Sink {
+     // ITKJ: with the sending half of the key exchange's ciphers once the client took it.
+     TcpStream(TcpStreamSink, Option<crate::itkj_kx::SendCipher>),
+     Ws(WsSink),
++    // ITKJ: a write did not finish within SINK_WRITE_TIMEOUT_MS: the sending half is dropped,
++    // and nothing more is sent on this connection.
++    Closed,
+ }
+ /// ITKJ: the sending half of a TCP or WebSocket connection, shared between the task that reads
+ /// the connection and whoever answers on it. Sealing and sending happen under one lock, so the
+@@ -97,12 +100,51 @@ pub fn validate_relay_uuid(value: &str) -> Result<(), &'static str> {
+ 
+ // A peer acknowledging a RequestRelay leaves both fields empty.
+ fn validate_relay_response(uuid: &str, relay_server: &str) -> Result<(), &'static str> {
++    validate_answer_relay(relay_server)?;
+     if uuid.is_empty() && relay_server.is_empty() {
+         return Ok(());
+     }
+     validate_relay_uuid(uuid)
+ }
+ 
++/// ITKJ: the longest relay address a device's answer may name: a host name (253) or a bracketed
++/// IPv6 address, a colon, and a port.
++const MAX_ANSWER_RELAY_LEN: usize = 262;
++/// ITKJ: the longest local address a device's LocalAddr may carry (`AddrMangle` writes at most
++/// 18 bytes).
++const MAX_ANSWER_LOCAL_ADDR_LEN: usize = 32;
++
++/// ITKJ: the relay address in a device's answer (RelayResponse, PunchHoleSent, LocalAddr), which
++/// hbbs passes to the viewer: empty, or a host and port. Device answers are not authenticated;
++/// before this, one could carry 64 KB here for hbbs to write to a viewer that had stopped reading
++/// (code review 2026-12-18, C-11).
++fn validate_answer_relay(relay_server: &str) -> Result<(), &'static str> {
++    if relay_server.len() > MAX_ANSWER_RELAY_LEN
++        || !relay_server
++            .bytes()
++            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':' | b'[' | b']'))
++    {
++        return Err("Invalid relay server");
++    }
++    Ok(())
++}
++
++/// ITKJ: device answers dropped for their relay or local address, logged at most once a minute.
++static BAD_ANSWER_LOG: crate::itkj::LogEvery = crate::itkj::LogEvery::new(Duration::from_secs(60));
++
++fn log_bad_answer(kind: &str, from: SocketAddr, err: &str) {
++    if let Some(held) = BAD_ANSWER_LOG.due() {
++        log::warn!("ITKJ dropped a {kind} from {from}: {err} ({held} more since the last line)");
++    }
++}
++
++/// ITKJ: how long one answer may take to leave hbbs. A viewer that stops reading would
++/// otherwise keep the write waiting, and with it the task, the connection's sending half, and its
++/// socket, after its own read loop had ended and given back its place under
++/// ITKJ_MAX_CONNS_PER_IP (code review 2026-12-18, C-11). A slow but live viewer takes an answer
++/// of a few hundred bytes in far less.
++const SINK_WRITE_TIMEOUT_MS: u64 = 10_000;
++
+ // An online query for about 5000 ids is the largest message a client sends here.
+ const DEFAULT_MAX_MESSAGE_KB: usize = 64;
+ // A knob that can be turned to unbounded is not a bound.
+@@ -676,10 +718,7 @@ impl RendezvousServer {
+                 }
+                 Some(rendezvous_message::Union::RequestRelay(mut rf)) => {
+                     if let Err(err) = validate_relay_uuid(&rf.uuid) {
+-                        log::warn!(
+-                            "Drop RequestRelay from {addr}: {err} (length {})",
+-                            rf.uuid.len()
+-                        );
++                        log_bad_answer("RequestRelay", addr, err);
+                         return false;
+                     }
+                     // ITKJ: a relay request makes the target connect out to a relay for this
+@@ -739,10 +778,7 @@ impl RendezvousServer {
+                 }
+                 Some(rendezvous_message::Union::RelayResponse(mut rr)) => {
+                     if let Err(err) = validate_relay_response(&rr.uuid, &rr.relay_server) {
+-                        log::warn!(
+-                            "Drop RelayResponse from {addr}: {err} (length {})",
+-                            rr.uuid.len()
+-                        );
++                        log_bad_answer("RelayResponse", addr, err);
+                         return false;
+                     }
+                     let addr_b = AddrMangle::decode(&rr.socket_addr);
+@@ -886,6 +922,10 @@ impl RendezvousServer {
+         socket: Option<&'a mut FramedSocket>,
+     ) -> ResultType<()> {
+         // punch hole sent from B, tell A that B is ready to be connected
++        if let Err(err) = validate_answer_relay(&phs.relay_server) {
++            log_bad_answer("PunchHoleSent", addr, err);
++            return Ok(());
++        }
+         let addr_a = AddrMangle::decode(&phs.socket_addr);
+         log::debug!(
+             "{} punch hole response to {:?} from {:?}",
+@@ -922,6 +962,14 @@ impl RendezvousServer {
+         socket: Option<&'a mut FramedSocket>,
+     ) -> ResultType<()> {
+         // relay local addrs of B to A
++        if let Err(err) = validate_answer_relay(&la.relay_server) {
++            log_bad_answer("LocalAddr", addr, err);
++            return Ok(());
++        }
++        if la.local_addr.len() > MAX_ANSWER_LOCAL_ADDR_LEN {
++            log_bad_answer("LocalAddr", addr, "Invalid local address");
++            return Ok(());
++        }
+         let addr_a = AddrMangle::decode(&la.socket_addr);
+         log::debug!(
+             "{} local addrs response to {:?} from {:?}",
+@@ -1207,20 +1255,33 @@ impl RendezvousServer {
+         let Ok(bytes) = msg.write_to_bytes() else {
+             return;
+         };
+-        match &mut *sink.lock().await {
+-            Sink::TcpStream(s, cipher) => {
+-                let bytes = match cipher {
+-                    Some(cipher) => match cipher.seal(&bytes) {
+-                        Some(sealed) => sealed,
+-                        None => return,
+-                    },
+-                    None => bytes,
+-                };
+-                allow_err!(s.send(Bytes::from(bytes)).await);
++        // ITKJ: within SINK_WRITE_TIMEOUT_MS, waiting for the lock included.
++        let sent = timeout(SINK_WRITE_TIMEOUT_MS, async {
++            match &mut *sink.lock().await {
++                Sink::TcpStream(s, cipher) => {
++                    let bytes = match cipher {
++                        Some(cipher) => match cipher.seal(&bytes) {
++                            Some(sealed) => sealed,
++                            None => return,
++                        },
++                        None => bytes,
++                    };
++                    allow_err!(s.send(Bytes::from(bytes)).await);
++                }
++                Sink::Ws(ws) => {
++                    allow_err!(ws.send(tungstenite::Message::Binary(Bytes::from(bytes))).await);
++                }
++                Sink::Closed => {}
+             }
+-            Sink::Ws(ws) => {
+-                allow_err!(ws.send(tungstenite::Message::Binary(Bytes::from(bytes))).await);
++        })
++        .await;
++        if sent.is_err() {
++            // A write cut off part way leaves the stream unusable. Whoever holds the lock now is
++            // stuck on the same connection and will do the same.
++            if let Ok(mut held) = sink.try_lock() {
++                *held = Sink::Closed;
+             }
++            log::debug!("ITKJ stopped sending on a connection that took no answer within {SINK_WRITE_TIMEOUT_MS} ms");
+         }
+     }
+ 
+@@ -2102,6 +2163,28 @@ mod tests {
+         assert!(len <= DEFAULT_MAX_MESSAGE_KB << 10, "{len}");
+     }
+ 
++    #[test]
++    fn a_device_answer_names_a_relay_as_a_host_and_port_only() {
++        for value in [
++            "",
++            "relay.example.com",
++            "relay.example.com:21117",
++            "203.0.113.5:21117",
++            "[2001:db8::5]:21117",
++            "relay_1.example",
++        ] {
++            assert_eq!(validate_answer_relay(value), Ok(()), "{value}");
++        }
++        let long_host = format!("{}:21117", "a".repeat(MAX_ANSWER_RELAY_LEN));
++        for value in ["relay.example\nITKJ", "relay example", "relay/x", "é", long_host.as_str()] {
++            assert!(validate_answer_relay(value).is_err(), "{value}");
++        }
++        assert!(validate_answer_relay(&"a".repeat(65536)).is_err());
++        let uuid = "e4c181d0-41c7-4ae6-8ef0-36581b6b2b12";
++        assert!(validate_relay_response(uuid, &"a".repeat(MAX_ANSWER_RELAY_LEN + 1)).is_err());
++        assert!(validate_relay_response("", "relay.example\n").is_err());
++    }
++
+     #[test]
+     fn relay_uuid_validation() {
+         let uuid = "e4c181d0-41c7-4ae6-8ef0-36581b6b2b12";

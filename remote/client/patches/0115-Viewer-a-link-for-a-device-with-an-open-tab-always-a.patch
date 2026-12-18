@@ -1,0 +1,160 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 18:28:38 -0500
+Subject: [PATCH 115/120] Viewer: a link for a device with an open tab always
+ asks, however it is spelled
+
+Code review 2026-12-18, finding C-15. The "a tab for this device is
+open" check (patches 0087 and 0103) compared the whole peer text of a
+link, `<id>@<server>?key=...`, while the Rust side keeps one session per
+device and server. A link with the same ID and server but another
+spelling of the key part (key=<real key>%26x%3D1) was not seen as the
+same device: the "keep or replace" question was skipped, a second tab
+attached to the live connection, and the link's name replaced the
+title of the device's tabs. In the other order, a failed tab from such
+a link swallowed the next real launch for that device: the new tab
+never connected and the session stayed "launched".
+
+The remote control and file transfer windows now find an open tab by
+the bare device ID on the viewer (_openTabKey, itkjBarePeerId), and
+jump to, ask about, and close that tab by its own key. So every link
+for a device with an open tab asks first, and nothing about the open
+session, its title included, changes unless the technician chooses to
+open the new one. A crafted key part is then refused by the link check
+(patch "Viewer: check a link's server key before the first-server
+question").
+
+Not changed: the Rust side still lets several windows share one
+session of a device (a display opened in its own window does that), so
+session_add does not refuse a second one; and device names stay keyed
+by device ID, which only a session that passed the question can set.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../desktop/pages/file_manager_tab_page.dart  | 32 ++++++++++++++-----
+ .../lib/desktop/pages/remote_tab_page.dart    | 32 ++++++++++++++-----
+ 2 files changed, 48 insertions(+), 16 deletions(-)
+
+diff --git a/flutter/lib/desktop/pages/file_manager_tab_page.dart b/flutter/lib/desktop/pages/file_manager_tab_page.dart
+index 7f6a28b55..5d80a317b 100644
+--- a/flutter/lib/desktop/pages/file_manager_tab_page.dart
++++ b/flutter/lib/desktop/pages/file_manager_tab_page.dart
+@@ -154,8 +154,22 @@ class _FileManagerTabPageState extends State<FileManagerTabPage> {
+     return widget.params["windowId"];
+   }
+ 
+-  bool _hasTab(String id) =>
+-      tabController.state.value.tabs.any((tab) => tab.key == id);
++  /// ITKJ Remote: the key of this window's tab for the device `id`, if any.
++  /// A tab is keyed by its link's peer text (`<id>@<server>?key=...`), which a
++  /// link can spell in many ways for one device, while the Rust side keeps one
++  /// session per device and server: a second spelling skipped the question
++  /// below and its tab attached to the live connection (code review
++  /// 2026-12-18, C-15). The viewer matches the bare device ID.
++  String? _openTabKey(String id) {
++    final bareId = itkjBarePeerId(id);
++    for (final tab in tabController.state.value.tabs) {
++      if (tab.key == id ||
++          (isItkjViewer && itkjBarePeerId(tab.key) == bareId)) {
++        return tab.key;
++      }
++    }
++    return null;
++  }
+ 
+   /// ITKJ Remote: a file transfer launch link for the device `id` arrived while
+   /// this window has a file transfer tab for it, as remote control links do
+@@ -166,10 +180,11 @@ class _FileManagerTabPageState extends State<FileManagerTabPage> {
+   /// closed so that the new one can open. Remote control windows are never
+   /// asked: a file transfer link does not touch the session's remote control.
+   Future<String> _itkjLinkForOpenTab(String id) async {
+-    if (!_hasTab(id)) return 'none';
+-    tabController.jumpToByKey(id);
++    final openKey = _openTabKey(id);
++    if (openKey == null) return 'none';
++    tabController.jumpToByKey(openKey);
+     await windowOnTop(windowId());
+-    final label = itkjPeerLabel(id);
++    final label = itkjPeerLabel(openKey);
+     final replace =
+         await gFFI.dialogManager.show<bool>((setState, close, context) {
+       submit() => close(true);
+@@ -190,13 +205,14 @@ class _FileManagerTabPageState extends State<FileManagerTabPage> {
+       );
+     });
+     if (replace != true) return 'keep';
+-    if (!_hasTab(id)) return 'replaced';
++    final closeKey = _openTabKey(id);
++    if (closeKey == null) return 'replaced';
+     final last = tabController.length == 1;
+-    tabController.closeBy(id);
++    tabController.closeBy(closeKey);
+     // The closed page releases its session asynchronously; wait for it, and
+     // for this window to hide when that was its last tab, before the new
+     // file transfer is opened.
+-    for (var i = 0; i < 30 && Get.isRegistered<FFI>(tag: 'ft_$id'); i++) {
++    for (var i = 0; i < 30 && Get.isRegistered<FFI>(tag: 'ft_$closeKey'); i++) {
+       await Future.delayed(const Duration(milliseconds: 100));
+     }
+     if (last) {
+diff --git a/flutter/lib/desktop/pages/remote_tab_page.dart b/flutter/lib/desktop/pages/remote_tab_page.dart
+index 2ed500acd..ec22d42e6 100644
+--- a/flutter/lib/desktop/pages/remote_tab_page.dart
++++ b/flutter/lib/desktop/pages/remote_tab_page.dart
+@@ -392,18 +392,33 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
+     return widget.params["windowId"];
+   }
+ 
+-  bool _hasTab(String id) =>
+-      tabController.state.value.tabs.any((tab) => tab.key == id);
++  /// ITKJ Remote: the key of this window's tab for the device `id`, if any.
++  /// A tab is keyed by its link's peer text (`<id>@<server>?key=...`), which a
++  /// link can spell in many ways for one device, while the Rust side keeps one
++  /// session per device and server: a second spelling skipped the question
++  /// below and its tab attached to the live connection (code review
++  /// 2026-12-18, C-15). The viewer matches the bare device ID.
++  String? _openTabKey(String id) {
++    final bareId = itkjBarePeerId(id);
++    for (final tab in tabController.state.value.tabs) {
++      if (tab.key == id ||
++          (isItkjViewer && itkjBarePeerId(tab.key) == bareId)) {
++        return tab.key;
++      }
++    }
++    return null;
++  }
+ 
+   /// ITKJ Remote: a launch link for the device `id` arrived while this window
+   /// has a tab for it. Returns 'none' without such a tab, 'keep' when the
+   /// technician keeps the open session, and 'replaced' once the tab is closed
+   /// so that the main window can open the link's session.
+   Future<String> _itkjLinkForOpenTab(String id) async {
+-    if (!_hasTab(id)) return 'none';
+-    tabController.jumpToByKey(id);
++    final openKey = _openTabKey(id);
++    if (openKey == null) return 'none';
++    tabController.jumpToByKey(openKey);
+     await windowOnTop(windowId());
+-    final label = itkjDeviceName(id) ?? itkjPeerLabel(id);
++    final label = itkjDeviceName(openKey) ?? itkjPeerLabel(openKey);
+     final replace = await gFFI.dialogManager.show<bool>((setState, close, context) {
+       submit() => close(true);
+       return CustomAlertDialog(
+@@ -422,13 +437,14 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
+       );
+     });
+     if (replace != true) return 'keep';
+-    if (!_hasTab(id)) return 'replaced';
++    final closeKey = _openTabKey(id);
++    if (closeKey == null) return 'replaced';
+     final last = tabController.length == 1;
+-    tabController.closeBy(id);
++    tabController.closeBy(closeKey);
+     // The closed page releases its session asynchronously; wait for it, and
+     // for this window to hide when that was its last tab, before the new
+     // session is opened.
+-    for (var i = 0; i < 30 && Get.isRegistered<FFI>(tag: id); i++) {
++    for (var i = 0; i < 30 && Get.isRegistered<FFI>(tag: closeKey); i++) {
+       await Future.delayed(const Duration(milliseconds: 100));
+     }
+     if (last) {

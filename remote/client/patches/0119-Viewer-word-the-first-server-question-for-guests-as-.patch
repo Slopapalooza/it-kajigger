@@ -1,0 +1,89 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 18:35:04 -0500
+Subject: [PATCH 119/120] Viewer: word the first-server question for guests as
+ well as technicians
+
+Code review 2026-12-18, finding C-17 (a decision). Trust on first use
+was designed for technicians, who start sessions from their own
+server; guest links put the viewer on the computers of people outside
+the company. The question told them to choose Yes only for "your own
+IT-Kajigger server" and showed a key nobody could compare.
+
+The question (itkj::first_server_question) now says what Yes does
+(the viewer then refuses links from any other server), asks for Yes
+only from someone who opened the link just now (a technician from
+their company's IT-Kajigger, a guest from the link or email their IT
+company sent), and puts the key last, for technicians who want to
+compare it with IT-Kajigger's settings. The key is checked to be a key
+before the question is asked (finding C-13).
+
+The design itself is kept and documented: a viewer setup that carries
+the instance's server and key, and a way to undo the choice from the
+window, are larger changes left for the maintainer.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/itkj.rs | 35 ++++++++++++++++++++++++++++-------
+ 1 file changed, 28 insertions(+), 7 deletions(-)
+
+diff --git a/src/itkj.rs b/src/itkj.rs
+index d4a914b26..445d2f45a 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -1407,6 +1407,24 @@ fn pending_pin_proven(pending: Option<&(String, String)>, server: &str, key: &st
+     pending.is_some_and(|(s, k)| *s == normalized_server(server) && k.as_str() == key.trim())
+ }
+ 
++/// The first-server question. Guests answer it too (guest links put the viewer on the computers
++/// of people outside the company), so it does not assume a technician with a server of their
++/// own, and asks for the key to be compared only by someone who can (code review 2026-12-18,
++/// C-17). `key` has been checked to be a key (`decide_viewer_target`), so it adds no text of
++/// the link's choosing.
++#[cfg_attr(not(windows), allow(dead_code))]
++fn first_server_question(server: &str, key: &str) -> String {
++    format!(
++        "ITKJ Remote Viewer is not set up for an IT-Kajigger server yet.\n\n\
++         This link asks it to use the server {server}. From then on the viewer opens sessions \
++         through that server only, and refuses links from any other.\n\n\
++         Choose Yes only if you opened this link yourself just now: as a technician, from your \
++         company's IT-Kajigger; as a guest, from the link or email your IT company sent you. If \
++         you did not, or you do not recognize the server, choose No.\n\n\
++         Server key (technicians can compare it with IT-Kajigger's remote access settings): {key}"
++    )
++}
++
+ /// Asks the technician whether the viewer may be set up for `server` and its `key`, the first
+ /// rendezvous server a link names. A native dialog, so it shows whatever state the window is in.
+ #[cfg(windows)]
+@@ -1414,13 +1432,7 @@ fn confirm_first_server(server: &str, key: &str) -> bool {
+     use winapi::um::winuser::{
+         MessageBoxW, IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO,
+     };
+-    let text = format!(
+-        "ITKJ Remote Viewer is not set up for an IT-Kajigger server yet.\n\n\
+-         This link asks it to use the server {server}, with the server key {key}. From then \
+-         on the viewer opens sessions through that server only.\n\n\
+-         Choose Yes only if you just started this session from your own IT-Kajigger server. \
+-         If you did not, or you do not recognize the server, choose No."
+-    );
++    let text = first_server_question(server, key);
+     let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+     let (text, caption) = (wide(&text), wide("ITKJ Remote Viewer"));
+     let answer = unsafe {
+@@ -2928,6 +2940,15 @@ pub(crate) mod tests {
+         assert!(!retry_after_drop("Connection Error", ERR_NO_SESSION_TOKEN));
+     }
+ 
++    #[test]
++    fn the_first_server_question_speaks_to_guests_too() {
++        let key = "6kpsY+KcUgq+9VB7Ey7F+ZVHdq6+vnuSQh7qaRRG0iw=";
++        let text = first_server_question("rmm.example.com:21116", key);
++        assert!(text.contains("rmm.example.com:21116") && text.ends_with(key), "{text}");
++        assert!(text.contains("as a guest") && text.contains("choose No"), "{text}");
++        assert!(!text.contains("your own IT-Kajigger server"), "{text}");
++    }
++
+     #[test]
+     fn only_the_confirmed_server_proving_its_key_keeps_the_pin() {
+         let pending = ("rmm.example.com:21116".to_owned(), "KEY".to_owned());

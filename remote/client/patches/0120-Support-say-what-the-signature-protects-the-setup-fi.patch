@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 18:35:38 -0500
+Subject: [PATCH 120/120] Support: say what the signature protects: the setup
+ file, not the unpacked folder
+
+Code review 2026-12-18, finding C-21 (a decision). The comments said a
+signed copy can only ever connect people to the company that signed
+it. That holds for the signed setup file, which carries support.json
+inside it. Someone who unpacks the setup can replace support.json with
+another server's address, or replace the core library the program
+loads, and hand out the folder: the program that runs still shows the
+company's signature and connects people to the stranger's server.
+
+Comments only. Putting the address, and the digests of the libraries
+the program loads, into the signed program image is a larger change on
+both sides (the IT-Kajigger server's signing and the runner), left for
+the maintainer; the IT-Kajigger documents now say the same.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/itkj_support.rs | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/src/itkj_support.rs b/src/itkj_support.rs
+index 5a1a629c5..aa42fc191 100644
+--- a/src/itkj_support.rs
++++ b/src/itkj_support.rs
+@@ -13,8 +13,12 @@
+ //! **Where its server comes from.** Only from `support.json` beside the program, which the
+ //! IT-Kajigger server writes into the setup file's payload before it signs the programs and the
+ //! setup. Never from the file name, the command line, the registry, or anything a page could
+-//! hand over: a signed copy can only ever connect people to the company that signed it. The app
+-//! trusts the folder its setup unpacked, as it trusts its own libraries there.
++//! hand over: the signed setup file can only ever connect people to the company that signed it.
++//! The unpacked folder is not protected the same way (code review 2026-12-18, C-21): someone who
++//! unpacks the setup can replace `support.json`, or the core library the program loads, and hand
++//! out the folder, and the program that runs still carries the company's signature. The app
++//! trusts the folder its setup unpacked, as it trusts its own libraries there; people should be
++//! given the setup file from the company's support page, never a folder or a loose program.
+ //!
+ //! What it shares with the module: everything that protects a device from its viewer
+ //! (`itkj::is_host` is true), the session token check, which cannot be off here

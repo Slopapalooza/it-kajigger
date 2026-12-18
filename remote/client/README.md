@@ -28,7 +28,13 @@ minutes after a connected session drops) were added on 2026-12-15 for 1.5.3-itkj
 CI and the new retry rule passes its unit test, but they have not been tried with a real device and viewer yet.
 Patch 0107 (ITKJ Remote Support, the third flavor) was added on 2026-12-17 for 1.5.3-itkj.12: it builds as
 `support` on the build machine, and the `itkj` unit tests pass in the `support` and `host` flavors, but the app has
-not run yet. The patches apply cleanly to the pinned commit (also on a CRLF checkout, where the result is identical to branch `itkj`).
+not run yet. Patches 0108-0120 fix findings C-01, C-02, and C-08 (the device's part of each) and C-13 to C-22 of the
+code review of 2026-12-18 (see the patch table and "Code review of 2026-12-18: the forks" in `docs/remote-access.md`).
+They were written on 2026-12-18 on branch `review-fixes` without a build: the remote desktop toolchain is not on that
+computer, so only a syntax check of the Rust files and an MSVC build of the changed runner code (0116, 0117) were
+done there; CI (`.github/workflows/remote.yml`) must build them, and run their unit tests, in all three flavors before
+a release. The patches apply cleanly to the pinned commit, also on a CRLF checkout. The result is the fork's branch
+except for one code comment in `flutter/lib/models/chat_model.dart`, where the published patch uses an example name.
 
 Upstream's license and copyright notices are untouched. The product never calls itself RustDesk; the About page
 credits it.
@@ -74,12 +80,15 @@ must not keep deciding by a stored "on". Patch 0080 hides the settings that have
 setting leaves its stored or fixed value as it was, so nothing fixed above becomes changeable.
 
 ITKJ Remote Support's fixed settings: everything the host has (it is a host: `itkj::is_host` is true, so every
-protection of a device against its viewer applies), plus hard `disable-installation` and override
+protection of a device against its viewer applies), plus hard `disable-installation` and `disable-tcp-listen`
+(patch 0118: it opens no listener, so the local-address answer and the TCP punch go through the relay) and override
 `approve-mode=click` (the person always accepts, after the viewer presented the request's one-session password). The
 session token check cannot be off: until a code gave it the token key, every rendezvous request is dropped. It offers
 no elevation: the technician's request for one is refused and the connection window shows none. Its only server is
 the one in `support.json` beside the program, which the IT-Kajigger server writes into the setup's payload before it
-signs it. See patch 0107 and `docs/remote-access.md` ("Remote support").
+signs it. That ties the signed setup file to the company, not the folder it unpacks: someone who unpacks it can change
+`support.json` or a library and hand out the folder (patch 0120). People should get the setup file from the support
+page, never a folder or a loose program. See patch 0107 and `docs/remote-access.md` ("Remote support").
 
 ## Build-time variables
 
@@ -214,6 +223,20 @@ What changes for the build scripts:
 | 0104 | Expired token sends to IT-Kajigger | "Transfer file" in the session toolbar uses that session's token (also in prompt mode); once the token is more than 30 s past its expiry, the viewer does not ask the rendezvous server and says "File transfer for this session has to be opened from IT-Kajigger now. Use Transfer files on the session in IT-Kajigger." A launch link for the device opened meanwhile, with or without a token, is not taken for the toolbar's file transfer | viewer |
 | 0107 | ITKJ Remote Support | A third flavor (`ITKJ_FLAVOR=support`, `src/itkj_support.rs`, `flutter/lib/desktop/pages/itkj_support_page.dart`). Runs from its download as the person, with the listening server in its window's process (upstream's portable mode). Its window takes the person's name and a code; IT-Kajigger answers with the request's settings (rendezvous server and key, session token key, one-session password, permissions, report address), the app registers under a new ten-digit ID, says which, and follows the request (`/support/v1/app/{hello,redeem,ready,poll,end}`). The server comes only from `support.json` beside the program, sealed into the signed setup by IT-Kajigger; reports go only there. Requests without the token check are dropped; approval is fixed to click after the password; no elevation in any flavor (the technician's request is refused, the connection window offers none; the module runs as a service and the viewer offers elevation only to a device that is not installed, so neither needed it). Only two command lines: none (`--install` counts as none) and `--cm`; a second instance does not start. When the request ends it stops taking connections; when the window closes it ends the request and deletes its settings, ID, keys, and logs. The window talks to Rust through `main_get_common_sync` with `itkj-support:` keys, so the bridge does not change | support |
 
+| 0108 | Every connection closes when serving stops | ITKJ Remote Support's `stop_serving` closes every live connection (`Connection::alive_conns`, sign-ins still waiting for Accept included) on the channel the heartbeat's `disconnect` answer uses (`hbbs_http::sync::close_locally`), and the mediator repeats it on each pass while `stop-service` is on. Before, `close_connections` reached only remote control and camera, so a file transfer connection outlived the end of a support request, and an Accept clicked afterward started a session (review C-18) | host, support |
+| 0109 | A connection closes when its token expires | The verified token's `exp` goes with the connection (an unknown field of the `ControlledContext` the module builds; one that arrives in a request is removed), and the connection closes itself once `exp` plus the 60-second clock allowance has passed, with "Connection not allowed: the session's time is up." Guest and support tokens expire at the session's time limit, so the limit holds on the device whatever IT-Kajigger can reach; a technician's token lasts 12 hours, IT-Kajigger's own limit for a connected session (review C-01) | host, support |
+| 0110 | Support ends a request on its own | `watch` finishes the request at the session's `ends_at` plus 60 seconds, and after 90 seconds without an answered call (IT-Kajigger ends a silent app's request after 60), instead of serving on with only a notice (review C-19) | support |
+| 0111 | Report budget for the whole device | At most 50 chat and file reports a minute from the device, all connections together (`itkj::device_report_allowed`), so a viewer cannot use up IT-Kajigger's 120 reports a minute per device and keep the heartbeat, which carries "End session", from being answered. File reports go through the connection's ordered queue (review C-02) | host, support |
+| 0112 | UUID_MISMATCH only as an answer | The mediator takes UUID_MISMATCH, which makes it pick a new ID, only within 15 seconds of a RegisterPk it sent, once (`itkj::takes_uuid_mismatch`). A rendezvous server could be made to send one to a site's address by a datagram with a forged source (review C-08; server patch 0029 stops that at the source) | host, support |
+| 0113 | Link key checked; key exchange always | A link's key must be base64 of 32 bytes and its server no longer than a host name and port, or the link is refused before the first-server question ("This link does not carry a valid server key."). The viewer requires the signed key exchange before every punch and relay request, with or without a token, so a link's host and port get nothing unless they prove the key (review C-13) | viewer |
+| 0114 | No password field, no tokenless link | A session with no password ends with "This link has no session password." instead of the viewer's own password field; a launch link without a token clears the token stored for that device, and a session without a token is not started ("This link has no session token from IT-Kajigger"). A device ID typed into the connection box still uses the last link's token (0078). A development rendezvous server without the token check takes no sessions from this viewer (review C-14) | viewer |
+| 0115 | Open tabs matched by device ID | The remote control and file transfer windows find an open tab by the bare device ID, so a link for that device asks "keep or replace" however its key part is spelled; before, a second spelling attached a second tab to the live connection and renamed its tabs, or a failed tab swallowed the next real launch (review C-15) | viewer |
+| 0116 | Links only to this program's window | The runner hands a link to an open window only when that window's process runs this same program file (`IsWindowOfThisProgram`); otherwise it opens the link itself. A lower-rights program could create a window with the viewer's class and title and receive the session's password and token (review C-16) | viewer |
+| 0117 | No `--service-control` in viewer and support | In those two flavors the runner refuses `--service-control` (`create-service` made any program a SYSTEM service), except `remove`, which succeeds without doing anything because the viewer's uninstall script asks for it (review C-20) | viewer, support |
+| 0118 | Support listens for nothing | The support flavor sets upstream's hard `disable-tcp-listen`, so the local-address answer and the TCP punch go through the relay and the app opens no listener for Windows Firewall to ask about (review C-22; needs a lab check) | support |
+| 0119 | First-server question for guests | The question says what Yes does, asks for it only from someone who opened the link just now (a technician from their IT-Kajigger, a guest from their IT company's link), and shows the key last, for technicians to compare (review C-17) | viewer |
+| 0120 | What the support signature protects | Comments only: the signed setup file, not the unpacked folder, ties the app to the company's server (review C-21) | support |
+
 Each patch file starts with the full explanation as its commit message.
 
 ### Notes on single patches
@@ -329,9 +352,13 @@ itkj-remote-viewer://connect/123456789@rmm.example.com:21116?key=Zm9vYmFy%2BMTIz
 - Query values are decoded like form fields, so encode them that way (Go: `url.QueryEscape`). This matters for the
   base64 server key: a literal `+` would be read as a space, so it must be `%2B`. `/` and `=` may be encoded or not.
 - `key` is the rendezvous server's public key. It is required: a link without it is refused (patch 0015), and so is
-  a session in which the device's identity does not verify under it.
-- `password` is the one-session password. Leave it out when the device's user must click Accept.
-- `token` is the session token for the rendezvous server (base64url with a dot, so it needs no encoding).
+  a session in which the device's identity does not verify under it. Since patch 0113 it must be the base64 text of a 32-byte
+  key (the example's is shortened), and the server must prove it in the signed key exchange before the viewer sends
+  any request.
+- `password` is the one-session password. Leave it out only together with `request-approval=true`: since patch 0114
+  the viewer has no password field of its own, and a session without a password ends.
+- `token` is the session token for the rendezvous server (base64url with a dot, so it needs no encoding). Since patch
+  0114 it is required: a link without one is not opened, and clears any token stored for that device.
 - Parameter names are not case-sensitive. Optional extras that upstream already understands: `relay=1` forces a
   relayed connection, `request-approval=true` drops any password and asks the device's user.
 - The relay address is not part of the link: the device (its `relay-server` option) or the rendezvous server

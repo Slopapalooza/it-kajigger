@@ -1,0 +1,99 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 18:33:01 -0500
+Subject: [PATCH 116/120] Viewer: hand a link only to a window of this same
+ program
+
+Code review 2026-12-18, finding C-16. To pass a link to a viewer that
+is already open, the runner looks up a window by its class and title
+(FindWindowW), sends it the whole link with WM_COPYDATA, and exits.
+Patch 0021 added a check of the window's elevation only. Any program on
+the desktop can create a window with that class and title; one running
+with less than the user's rights (a low-integrity or sandboxed
+process) would then receive the session's password and token, good
+while the device stays armed.
+
+IsWindowOfThisProgram compares the window's process image
+(QueryFullProcessImageNameW) with this program's own path
+(GetModuleFileNameW), ignoring letter case. When they differ, or the
+window's program cannot be read, this process opens the link itself,
+as it already does for an elevated window and when no window is open.
+A program with the user's full rights gains nothing new from this
+path: it could read the link in other ways.
+
+Checked on this computer with MSVC (/W4 /WX, as the runner builds):
+the check passes for a window of its own process and fails for the
+shell's window.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ flutter/windows/runner/main.cpp | 42 +++++++++++++++++++++++++++++++++
+ 1 file changed, 42 insertions(+)
+
+diff --git a/flutter/windows/runner/main.cpp b/flutter/windows/runner/main.cpp
+index 66cbaf22a..a94284c25 100644
+--- a/flutter/windows/runner/main.cpp
++++ b/flutter/windows/runner/main.cpp
+@@ -6,6 +6,7 @@
+ 
+ #include <algorithm>
+ #include <iostream>
++#include <string>
+ 
+ #include "win32_desktop.h"
+ #include "flutter_window.h"
+@@ -67,6 +68,41 @@ bool CannotReceiveLinkFromThisProcess(HWND hwnd) {
+   return elevation == 1 || (elevation == -1 && error == ERROR_ACCESS_DENIED);
+ }
+ 
++// ITKJ Remote: whether `hwnd` belongs to a process that runs this same program file. Any
++// program on the desktop can create a window with this class and title, and the link handed to
++// it carries the session's password and token. A program with the user's full rights needs no
++// such trick, but one running with less (a low-integrity or sandboxed process) would gain them
++// (code review 2026-12-18, C-16). False when the window's program cannot be read: this process
++// then opens the link itself.
++bool IsWindowOfThisProgram(HWND hwnd) {
++  DWORD pid = 0;
++  ::GetWindowThreadProcessId(hwnd, &pid);
++  if (pid == 0) {
++    return false;
++  }
++  HANDLE process = ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
++  if (process == NULL) {
++    return false;
++  }
++  std::wstring theirs(32768, L'\0');
++  DWORD size = static_cast<DWORD>(theirs.size());
++  BOOL ok = ::QueryFullProcessImageNameW(process, 0, theirs.data(), &size);
++  ::CloseHandle(process);
++  if (!ok || size == 0) {
++    return false;
++  }
++  theirs.resize(size);
++  std::wstring mine(32768, L'\0');
++  DWORD length =
++      ::GetModuleFileNameW(NULL, mine.data(), static_cast<DWORD>(mine.size()));
++  if (length == 0 || length >= mine.size()) {
++    return false;
++  }
++  mine.resize(length);
++  return ::CompareStringOrdinal(theirs.c_str(), -1, mine.c_str(), -1, TRUE) ==
++         CSTR_EQUAL;
++}
++
+ }  // namespace
+ 
+ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
+@@ -151,6 +187,12 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
+       CannotReceiveLinkFromThisProcess(hwnd)) {
+     hwnd = NULL;
+   }
++  // ITKJ Remote: nor is a link handed to a window of another program (see
++  // IsWindowOfThisProgram).
++  if (hwnd != NULL && !command_line_arguments.empty() &&
++      !IsWindowOfThisProgram(hwnd)) {
++    hwnd = NULL;
++  }
+   if (hwnd != NULL) {
+     // Allow multiple flutter instances when being executed by parameters
+     // contained in whitelists.
