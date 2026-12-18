@@ -32,6 +32,9 @@ struct Spec {
     buttons: Vec<(i32, String)>,
     owner: HWND,
     built: Option<Built>,
+    /// The dialog window, from its WM_INITDIALOG on (D3-16: with two dialogs open, each message is handled with its
+    /// own dialog's spec, not the innermost one's).
+    hwnd: HWND,
 }
 
 thread_local! {
@@ -82,6 +85,7 @@ fn run(owner: HWND, title: &str, heading: &str, body: &str, buttons: Vec<(i32, S
             buttons,
             owner,
             built: None,
+            hwnd: std::ptr::null_mut(),
         })
     });
     // An empty template: the controls are made in WM_INITDIALOG. DLGTEMPLATE, then no menu, the default class and
@@ -104,6 +108,7 @@ fn run(owner: HWND, title: &str, heading: &str, body: &str, buttons: Vec<(i32, S
             0,
         )
     };
+    // This call's spec was pushed last and any dialog opened inside this one has ended, so it is the innermost again.
     OPEN.with(|o| o.borrow_mut().pop());
     if result == ID_YES as isize {
         ID_YES
@@ -162,12 +167,30 @@ fn center(hwnd: HWND, owner: HWND) {
     }
 }
 
-/// Runs `f` on the innermost dialog's spec, taken out for the call (moving windows sends messages back here).
-fn with_spec<T>(f: impl FnOnce(&mut Spec) -> T) -> Option<T> {
-    let mut spec = OPEN.with(|o| o.borrow_mut().pop())?;
+/// Runs `f` on the spec of dialog `hwnd`, taken out for the call (moving windows sends messages back here). In
+/// WM_INITDIALOG the dialog is not known yet: it is the innermost spec without a window, which it then gets.
+fn with_spec<T>(hwnd: HWND, init: bool, f: impl FnOnce(&mut Spec) -> T) -> Option<T> {
+    let (index, mut spec) = OPEN.with(|o| {
+        let mut open = o.borrow_mut();
+        let index = find_spec(&open, hwnd, init)?;
+        Some((index, open.remove(index)))
+    })?;
+    spec.hwnd = hwnd;
     let out = f(&mut spec);
-    OPEN.with(|o| o.borrow_mut().push(spec));
+    OPEN.with(|o| {
+        let mut open = o.borrow_mut();
+        let at = index.min(open.len());
+        open.insert(at, spec);
+    });
     Some(out)
+}
+
+/// The index of the spec of dialog `hwnd` (pure): the one with that window, else (only in its WM_INITDIALOG, `init`)
+/// the innermost without a window yet.
+fn find_spec(open: &[Spec], hwnd: HWND, init: bool) -> Option<usize> {
+    open.iter()
+        .position(|s| !s.hwnd.is_null() && s.hwnd == hwnd)
+        .or_else(|| if init { open.iter().rposition(|s| s.hwnd.is_null()) } else { None })
 }
 
 unsafe extern "system" fn dialog_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> isize {
@@ -178,7 +201,7 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
     };
     match message {
         WM_INITDIALOG => {
-            let ok = with_spec(|spec| {
+            let ok = with_spec(hwnd, true, |spec| {
                 SetWindowTextW(hwnd, wnd::wide(&spec.title).as_ptr());
                 let z = (0, 0, 0, 0);
                 let mut controls = vec![
@@ -226,7 +249,7 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
         }
         WM_DPICHANGED => {
             let suggested = &*(lparam as *const RECT);
-            with_spec(|spec| {
+            with_spec(hwnd, false, |spec| {
                 if let Some(built) = spec.built.as_mut() {
                     wnd::dpi_changed(built, (wparam & 0xFFFF) as u32, suggested);
                     arrange(built, &spec.heading, &spec.body, &spec.buttons);
@@ -244,7 +267,7 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             1
         }
         WM_DESTROY => {
-            with_spec(|spec| {
+            with_spec(hwnd, false, |spec| {
                 if let Some(built) = spec.built.take() {
                     wnd::release(&built);
                 }
@@ -258,6 +281,30 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn spec(hwnd: usize) -> Spec {
+        Spec {
+            title: String::new(),
+            heading: String::new(),
+            body: String::new(),
+            buttons: Vec::new(),
+            owner: std::ptr::null_mut(),
+            built: None,
+            hwnd: hwnd as HWND,
+        }
+    }
+
+    #[test]
+    fn each_dialog_finds_its_own_spec() {
+        // An `ask` dialog (window 10) is open when a `notice` opens over it (no window yet).
+        let open = vec![spec(10), spec(0)];
+        assert_eq!(find_spec(&open, 10 as HWND, false), Some(0), "the first dialog's DPI change or close");
+        assert_eq!(find_spec(&open, 20 as HWND, true), Some(1), "the new dialog's WM_INITDIALOG");
+        assert_eq!(find_spec(&open, 20 as HWND, false), None, "never another dialog's spec");
+        let open = vec![spec(10), spec(20)];
+        assert_eq!(find_spec(&open, 20 as HWND, false), Some(1));
+        assert_eq!(find_spec(&open, 30 as HWND, true), None);
+    }
 
     #[test]
     fn the_first_short_paragraph_is_the_heading() {
