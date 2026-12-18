@@ -20,7 +20,8 @@ umask 022
 # Settings
 
 REPO=Slopapalooza/it-kajigger
-# The release signing key (Ed25519, base64). Release builds carry the same key; it checks release.json.sig.
+# The release signing key (Ed25519, base64), the same as deploy/release-public-key.txt: the release workflow stops
+# when they differ. It checks release.json.sig.
 RELEASE_KEY=MB0blZy0nLXn/PFRPD555hQijTJdXUTFr4SQhY6JSXM=
 # Fingerprints of Docker's repository signing keys, checked before the key is trusted.
 readonly DOCKER_APT_FPR=9DC858229FC7DD38854AE2D88D81803C0EBFCD88

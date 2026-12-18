@@ -65,9 +65,11 @@ the updater needs the Docker socket.
 
 ## 3. Where the script comes from
 
-From the next release on, the release workflow attaches `install.sh` to each GitHub release and adds a short "Install
-on a new Linux host" section with its SHA-256 to the notes (the change to `.github/workflows/release.yml` is on this
-branch, and waits until 0.1.22 is out). The README says:
+From the next release on, the release workflow's `draft` job attaches `install.sh` to each draft release and adds a
+short "Install on a new Linux host" section with its SHA-256 to the notes; the maintainer signs `release.json` and
+publishes the draft as before (`deploy/sign-release.sh`). The `images` job stops the release before anything is
+pushed when the script's `RELEASE_KEY` differs from `deploy/release-public-key.txt`, so a key change cannot leave
+the script checking against the old key. The README says:
 
 ```sh
 curl -fsSLO https://github.com/Slopapalooza/it-kajigger/releases/latest/download/install.sh
