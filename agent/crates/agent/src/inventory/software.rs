@@ -26,6 +26,13 @@ pub struct SoftwareItem {
 }
 
 /// Registry `InstallDate` (`YYYYMMDD`) to `YYYY-MM-DD`.
+/// Whether a key under `HKEY_USERS` is the hive of a person's account (D3-06): a local or domain account
+/// (`S-1-5-21-...`) or a Microsoft Entra ID account (`S-1-12-1-...`), not its `_Classes` hive, `.DEFAULT`, or a
+/// service account (`S-1-5-18`, `-19`, `-20`).
+pub fn is_user_hive(sid: &str) -> bool {
+    (sid.starts_with("S-1-5-21-") || sid.starts_with("S-1-12-1-")) && !sid.ends_with("_Classes")
+}
+
 pub fn parse_install_date(raw: &str) -> Option<String> {
     let raw = raw.trim();
     if raw.len() != 8 || !raw.bytes().all(|c| c.is_ascii_digit()) {
@@ -134,7 +141,7 @@ fn registry_items() -> Vec<SoftwareItem> {
     // Per-user installs of every loaded profile.
     let users = RegKey::predef(HKEY_USERS);
     for sid in users.enum_keys().flatten() {
-        if !sid.starts_with("S-1-5-21-") || sid.ends_with("_Classes") {
+        if !is_user_hive(&sid) {
             continue;
         }
         if let Ok(parent) = users.open_subkey_with_flags(format!("{sid}\\{UNINSTALL}"), KEY_READ) {
@@ -211,6 +218,17 @@ pub async fn collect() -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn entra_id_users_are_read_like_local_and_domain_users() {
+        assert!(is_user_hive("S-1-5-21-1-2-3-1001"));
+        assert!(is_user_hive("S-1-12-1-1234567-2345678-3456789-4567890"));
+        assert!(!is_user_hive("S-1-12-1-1234567-2345678-3456789-4567890_Classes"));
+        assert!(!is_user_hive("S-1-5-21-1-2-3-1001_Classes"));
+        for other in [".DEFAULT", "S-1-5-18", "S-1-5-19", "S-1-5-20"] {
+            assert!(!is_user_hive(other), "{other}");
+        }
+    }
 
     fn item(name: &str, version: &str, source: &str) -> SoftwareItem {
         SoftwareItem {
