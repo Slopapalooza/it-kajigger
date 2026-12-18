@@ -100,8 +100,9 @@ connection started ends with it.
 { "type": "hello", "agent_version": "0.1.0", "os_family": "windows", "hostname": "BLUE-APP01",
   "policy_version": 7, "isolation_actual": false, "safe_mode": false, "server_url": "https://rmm.example.com",
   "capabilities": ["script", "choco", "windows_update", "defender", "lockdown", "tray", "run_as_user", "remote", "ghost",
-                   "ghost_user_context", "snmp_relay", "bitlocker_enable", "software_icons",
-                   "desktop_preview", "server_address", "software_replace"] }
+                   "ghost_user_context", "ghost_files", "ghost_files_tree", "snmp_relay", "bitlocker_enable",
+                   "software_icons", "desktop_preview", "server_address", "software_replace", "choco_business",
+                   "file_library", "jit"] }
 ```
 
 The server only sends a message that depends on a capability to an agent that announced it. `ghost` (section 11)
@@ -271,7 +272,7 @@ password only through an audited request (see `docs/api/rmm.md`).
 **`event`** (things the agent noticed on its own)
 
 ```json
-{ "type": "event", "kind": "threat_detected | condition | isolation_changed | user_logon | agent_updated | agent_update | reboot_initiated | server_address | library",
+{ "type": "event", "kind": "threat_detected | condition | isolation_changed | user_logon | agent_updated | agent_update | agent_update_failed | reboot_initiated | server_address | library",
   "severity": "info | success | warning | error", "message": "human-readable", "data": { } }
 ```
 
@@ -285,6 +286,9 @@ Required `data` by kind:
 - `server_address` (section 2.5): `{ "state": "moved" | "waiting" | "failed" | "reverted", "from": "<url>", "to": "<url>", "error": "..." }`
   (`error` only with `failed` and `reverted`).
 - `library` (section 15.7): `{ "action": "...", "file_id": 12, "version_id": 40, "name": "...", "path": "...", "detail": "..." }`.
+- `agent_update_failed` (severity `error`, section 10): `{ "component": "agent" | "tray", "version": "...", "reason": "..." }` for a
+  downloaded build that was refused, or `{ "component": "signing", "reason": "..." }` for a publisher list that was
+  refused (section 10.1).
 
 Heartbeats also carry `"policy_version": <int>` (the version the agent has applied).
 
