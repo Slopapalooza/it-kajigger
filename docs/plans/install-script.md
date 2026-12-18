@@ -1,19 +1,21 @@
 # Install script: one command for a new Linux host
 
-Date: 2026-12-17. Status: **built on branch `claude/install-script`; the maintainer has not reviewed it**. Section 10
-lists the questions for the maintainer. Written against `main` at 09ca6a1f (server 0.1.21; 0.1.22 is being released).
+Date: 2026-12-18. Status: **built and tested in containers on branch `claude/install-script` (section 9); the
+maintainer has not reviewed it**. Section 10 lists the questions for the maintainer. Written against `main` at 09ca6a1f
+(server 0.1.21); the tests installed 0.1.21 and 0.1.22.
 
 ## 1. What it does
 
 `deploy/install.sh`, run as root on a new Linux host, does every step of the README's manual install:
 
 1. Checks the host: root, x86-64 (the release images are built for x86-64 only), a supported distribution, systemd,
-   and free space.
+   memory, and free space. Asks its questions, checks the host name in DNS, and asks to go ahead.
 2. Installs curl, OpenSSL, CA certificates, and GnuPG (to check Docker's signing key) when they are missing.
-3. Installs Docker Engine and the Compose plugin from Docker's own repository, unless a working Docker with Compose v2
+3. Finds the release (the latest, or `--version`), downloads its `release.json` and `release.json.sig`, and checks
+   the signature with OpenSSL (section 4). The two image lines come from the verified manifest. This comes before
+   Docker, so a release that fails its check stops the script before it installs anything big.
+4. Installs Docker Engine and the Compose plugin from Docker's own repository, unless a working Docker with Compose v2
    is already there. Then starts Docker and enables it at boot.
-4. Finds the release (the latest, or `--version`), downloads its `release.json` and `release.json.sig`, and checks
-   the signature with OpenSSL (section 4). The two image lines come from the verified manifest.
 5. Creates the deployment folder (`/opt/itkj` unless `--dir` says otherwise) with the release's `docker-compose.yml`
    and a `.env` made from its `.env.example`: both image lines, a new `POSTGRES_PASSWORD` and `KAJIGGER_MASTER_KEY`,
    the public URL, and the ports for the HTTPS choice (section 6).
@@ -51,7 +53,7 @@ Docker's packages rather than the distribution's: the distributions ship Docker 
 repository gives the same current Engine and Compose on every family, which is what the updater is tested against.
 The script adds the repository with Docker's signing key and checks the key's fingerprint before trusting it
 (`9DC8 5822 9FC7 DD38 854A E2D8 8D81 803C 0EBF CD88` for apt, `060A 61C5 1B55 8A7F 742B 77AA C52F EB6B 621E 9F35`
-for dnf, as Docker's documentation gives them). It writes the dnf `.repo` file itself, with the major version in the
+for dnf; Docker's RPM install pages print the second; both were read from the keys Docker serves on 2026-12-17). It writes the dnf `.repo` file itself, with the major version in the
 path, instead of using `dnf config-manager`, whose syntax differs between dnf 4 and 5.
 
 A host that already runs a distribution Docker package (`docker.io`, `moby-engine`) keeps it when it works and has
@@ -77,6 +79,10 @@ script reads its questions from the terminal and does nothing until it has been 
 nobody read: the docs show it as the shortcut it is, after the download-and-read version.
 
 The script itself defaults to the latest release, whichever release it came from; `--version` pins one.
+
+The README's link works from the first release that attaches the script. Until then it finds nothing, so this branch
+should be merged shortly before a release is tagged. In the meantime the script can be fetched from the repository:
+`https://raw.githubusercontent.com/Slopapalooza/it-kajigger/main/deploy/install.sh`.
 
 ## 4. The release and its signature
 
@@ -173,17 +179,41 @@ as with `--yes`. Its own output, and that of the package managers and Docker, go
 
 ## 9. Tests
 
-- `shellcheck` on the script, no warnings.
-- **Containers** (a throwaway Docker host: a WSL2 instance on the workstation, removed afterwards). Each distribution
-  image above booted with systemd in a privileged container, with Docker installed and run inside it by the script:
-  an unattended install of the real release, end to end (repository and key check, Docker, signature, `.env`, pull,
-  start, `/healthz`), then a second run that must change nothing (same `.env` bytes, same container IDs), then the
-  refusals (a changed `release.json`, a wrong key, `--version` on an installed server, volumes without a `.env`, a
-  `.env` without its secrets). RHEL itself is the one image that cannot install Docker's packages without a
-  subscription; the RHEL path differs from Rocky's only in the repository folder.
-- **A real VM** (needs the maintainer's OK, section 10): what containers cannot show. SELinux enforcing and firewalld on
-  Rocky Linux or AlmaLinux, ufw on Ubuntu, Docker started at boot after a reboot, and the server reached from another
-  machine and through its first-run page.
+Run on 2026-12-17 and 18 against the real releases 0.1.21 and 0.1.22, on a throwaway Docker host (a WSL2 instance
+with systemd on the workstation, Ubuntu 24.04, removed afterwards).
+
+- `shellcheck` 0.12.0 on the script: no findings with the default checks.
+- **The test host itself**, as a VM stand-in: an unattended install (`--https http`) took 56 seconds from a host
+  without Docker. `.env` mode 600 with a 64-digit master key and a 48-digit password, neither in the log; the
+  first-run page answered in a browser. A second run changed nothing (same `.env` and Compose file bytes, same
+  container IDs). The host restarted while idle and the stack came back by itself. Refused, with nothing changed:
+  `--version 0.1.20` on the installed server, a second folder while the first runs, a database volume without a
+  `.env`, and a `.env` whose password was removed while the database exists. Refused as non-root, for unknown
+  options, and for `--https builtin` on an IP address.
+- **Each distribution** booted with systemd in a privileged container, the script installing Docker inside it, then
+  the full install, then a second run that must change nothing:
+
+| Host | HTTPS choice | Result |
+|---|---|---|
+| Ubuntu 22.04, curl and OpenSSL not installed | http | installed them; pass |
+| Ubuntu 24.04 with ufw active | builtin | allowed 80 and 443 once, "already allows" the second time; pass |
+| Ubuntu 26.04 | proxy | `KAJIGGER_HTTPS_PORT=127.0.0.1:8443`; pass |
+| Debian 12, 13 | builtin, http | pass |
+| Rocky Linux 9.9, 10.3 | builtin, proxy | pass |
+| AlmaLinux 9.9, 10.3 | http, builtin | pass |
+| RHEL 9.9 (the UBI image, Docker's `rhel` repository) | http | pass |
+| CentOS Stream 9 | proxy | pass |
+| Fedora 43, 45 | builtin, http | pass |
+
+- **Fresh-host refusals** (Debian 12): a release checked against another key, and a release that does not exist,
+  stop with a clear message and write nothing; `--master-key-file` with a whole `.env` line puts exactly that key in
+  `.env` and does not print it.
+- **Interactive** (Ubuntu 24.04, through a pseudo-terminal): folder, host name, HTTPS choice, the ITKJ Remote ports,
+  and the confirmation; the master key shown once and the script waited for Enter.
+
+Not shown by containers, so not tested yet: SELinux enforcing (the test kernel has no SELinux), firewalld (it does not
+start in a nested container), and reaching the server from another machine through a host firewall. That needs one
+real VM (section 10).
 
 ## 10. Questions for the maintainer
 
@@ -192,8 +222,9 @@ as with `--yes`. Its own output, and that of the package managers and Docker, go
    `remote/server/README.md` (recommended: it is a 12-minute build from source with its own settings, often on
    another host); (b) an opt-in `--remote` that downloads the release's source, builds the image, starts it, and mounts
    its key into the server (`KAJIGGER_REMOTE_KEY_FILE`), as on PTI's server.
-2. **Lab VMs for section 9.** Choices: (a) two fresh VMs on the lab Proxmox, Rocky Linux 9 and Ubuntu 24.04, about two
-   hours, deleted afterwards (recommended); (b) one VM, Rocky Linux 9 only (the SELinux and firewalld path); (c) no VM
-   now: the container results only, and the VM run noted as not done.
+2. **A lab VM for what containers cannot show** (section 9). Choices: (a) one fresh Rocky Linux 9 VM on the lab
+   Proxmox with SELinux enforcing and firewalld on, about an hour, deleted afterwards (recommended: it is the only path
+   no container reached); (b) that VM and a fresh Ubuntu 24.04 one, for ufw on a real host, about two hours; (c) no VM
+   now, and the VM run noted as not done.
 3. **Attaching the script to releases** (section 3): the workflow change is on this branch. Merge it with the script,
    or keep fetching from the repository only.

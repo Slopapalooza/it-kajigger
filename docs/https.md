@@ -21,7 +21,7 @@ Cloudflare only in the first release; agents move to the https address on their 
 
 - Port 443 on the host forwarded to the server. `deploy/docker-compose.yml` does this by default
   (`KAJIGGER_HTTPS_PORT` in `.env`, 443 when unset). For the web check, also publish port 80: set `KAJIGGER_PORT=80`
-  in `.env` and run `docker compose up -d`.
+  in `.env` and run `docker compose up -d`. The install script's `--https builtin` sets both up this way.
 - A `docker-compose.yml` copied from release 0.1.0 or earlier has the HTTPS line commented out. The updater never
   changes that file, so do it once by hand: remove the `#` in front of `- "${KAJIGGER_HTTPS_PORT:-443}:8443"`, set
   `KAJIGGER_HTTPS_PORT=443` in `.env`, and run `docker compose up -d`.

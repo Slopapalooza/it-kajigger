@@ -18,6 +18,7 @@ S3-compatible storage or SFTP (`docs/plans/server-backups.md`).
 
 | Piece | Where | Does |
 |---|---|---|
+| Install script | `deploy/install.sh` (attached to each release) | Sets up a new host: Docker, the release (its `release.json` signature checked with OpenSSL), the deployment folder with a new `.env`, and the first start. It never changes the version of an installed server. `docs/plans/install-script.md` gives the reasons. |
 | Release pipeline | `.github/workflows/release.yml` | On tag `vX.Y.Z`: builds the agent, tray, and admin access module, and ITKJ Remote (`remote.yml`), puts them in the server image, builds the server and updater images, pushes them to ghcr.io, writes `release.json`, and creates a draft GitHub Release with the Windows builds attached. The maintainer signs `release.json` offline and publishes the draft (`deploy/sign-release.sh`). |
 | Server | `server/internal/update` | Daily release check and "Check now", the Updates page API, maintenance mode endpoints, the run watcher, the agent build import. |
 | Maintenance mode | `server/internal/app/maintenance.go`, `update/guard.go` | Refuses changes, pauses background work, holds agents off. |
@@ -375,8 +376,10 @@ The server that asked never sees a successful restore end: its database is the o
 
 ### A new server from a backup
 
-When the old host is lost, install IT-Kajigger on a new host (README, "Installing"), open its address, and choose
-**Restore a backup** on the first-run page instead of creating an administrator. The page is open only while the
+When the old host is lost, install IT-Kajigger on a new host (README, "Install"), open its address, and choose
+**Restore a backup** on the first-run page instead of creating an administrator. With the install script, give it the
+old master key, `sudo bash install.sh --master-key-file old-key.txt` (the file holds the key or the old `.env` line),
+so the page does not have to ask for it. The page is open only while the
 server has no users and holds no clients, devices, or tickets.
 
 - **The archive** is an off-host copy or a download from Server backups (`.itkj-backup`). Upload it from the page, or

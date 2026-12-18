@@ -6,7 +6,8 @@
 # The server image carries every Windows build that goes with it (deploy/bundle): the agent, the tray, the admin
 # access module (broker, user interface, Credential Provider, elevation provider), the ITKJ Remote module and
 # viewer, and ITKJ Remote Support. The release attaches the same files. A server registers and signs them itself when
-# it starts.
+# it starts. The release also attaches deploy/install.sh, the installer for new Linux hosts, with its checksum in the
+# notes.
 #
 # The public half of the release key, which the images carry, is deploy/release-public-key.txt at the tagged commit.
 # The release notes come from the tag's annotation (git tag -a v1.4.0 -m "...").
@@ -124,6 +125,9 @@ jobs:
           case "$v" in *-*) echo "prerelease=true" >> "$GITHUB_OUTPUT";; *) echo "prerelease=false" >> "$GITHUB_OUTPUT";; esac
           key="$(tr -d '[:space:]' < deploy/release-public-key.txt)"
           [[ "$key" =~ ^[A-Za-z0-9+/]{43}=$ ]] || { echo "deploy/release-public-key.txt does not hold a base64 Ed25519 public key"; exit 1; }
+          # install.sh checks release.json with the key it carries: stop before anything is pushed if that one differs.
+          grep -qxF "RELEASE_KEY=$key" deploy/install.sh \
+            || { echo "The RELEASE_KEY= line in deploy/install.sh differs from deploy/release-public-key.txt"; exit 1; }
           echo "release_key=$key" >> "$GITHUB_OUTPUT"
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -253,7 +257,20 @@ jobs:
           # annotated tag itself so its annotation becomes the notes. The repository is public, so no credentials.
           git fetch --force origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
           git tag -l --format='%(contents)' "$GITHUB_REF_NAME" > notes.md
+          # The install script (README, "Install"), attached with its checksum in the notes.
+          cp deploy/install.sh dist/install.sh
+          INSTALL_SHA="$(sha256sum dist/install.sh | cut -d' ' -f1)"
           {
+            echo
+            echo "### Install on a new Linux host"
+            echo
+            echo "\`install.sh\` installs Docker if needed, checks this release's signature, writes \`/opt/itkj\` with new secrets, and starts the server. It also offers the first administrator, a Let's Encrypt certificate, ITKJ Remote's servers, and NetBox. It runs as root: read it first. The checksum catches a damaged download; it comes from this page, like the script."
+            echo
+            echo '```sh'
+            echo "curl -fsSLO https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/install.sh"
+            echo "echo '${INSTALL_SHA}  install.sh' | sha256sum -c"
+            echo "sudo bash install.sh --version ${V}"
+            echo '```'
             echo
             echo "### Included Windows builds"
             echo
@@ -278,5 +295,5 @@ jobs:
           flags=(--draft)
           [ "$PRE" = true ] && flags+=(--prerelease)
           gh release create "$GITHUB_REF_NAME" --title "IT-Kajigger $V" --notes-file notes.md "${flags[@]}" \
-            dist/release.json dist/*.exe dist/*.dll
+            dist/release.json dist/install.sh dist/*.exe dist/*.dll
           echo "Draft created. Sign and publish it on the maintainer's computer: deploy/sign-release.sh $GITHUB_REF_NAME"

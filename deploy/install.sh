@@ -74,11 +74,11 @@ info() {
 }
 
 warn() {
-	printf '%s    ! %s%s\n' "$YELLOW" "$1" "$RESET" >&2
+	printf '%s    ! %s%s\n' "$YELLOW" "$1" "$RESET"
 	log "WARNING: $*"
 	shift
 	local l
-	for l in "$@"; do printf '      %s\n' "$l" >&2; done
+	for l in "$@"; do printf '      %s\n' "$l"; done
 }
 
 die() {
@@ -96,7 +96,7 @@ run() {
 	local desc=$1
 	shift
 	log "\$ $*"
-	if ! "$@" >>"$LOG" 2>&1; then
+	if ! "$@" </dev/null >>"$LOG" 2>&1; then
 		printf '%s    Last lines of %s:%s\n' "$YELLOW" "$LOG" "$RESET" >&2
 		tail -n 25 "$LOG" | sed 's/^/      /' >&2 || true
 		die "$desc failed." "The whole output is in $LOG."
@@ -269,12 +269,18 @@ env_set() {
 	mv -f "$f.tmp" "$f"
 }
 
-download() { # download URL DEST
+download() { # download URL DEST [WHAT IT MEANS WHEN THE FILE IS NOT THERE]
+	local code
 	log "GET $1"
-	if ! curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 --connect-timeout 15 --max-time 300 \
-		-o "$2" "$1" 2>>"$LOG"; then
+	code=$(curl -sSL --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 --connect-timeout 15 --max-time 300 \
+		-o "$2" -w '%{http_code}' "$1" 2>>"$LOG" || true)
+	if [[ $code == 200 ]]; then return 0; fi
+	rm -f "$2"
+	if [[ $code == 404 && -n ${3-} ]]; then die "$3" "Not found: $1"; fi
+	if [[ -z $code || $code == 000 ]]; then
 		die "Could not download $1" "Check this host's internet access (and proxy settings), then run the script again."
 	fi
+	die "Could not download $1 (HTTP $code)." "Try again later."
 }
 
 dc() { (cd "$DIR" && docker compose "$@"); }
@@ -647,7 +653,7 @@ fetch_docker_key() { # fetch_docker_key DEST FINGERPRINT
 	fpr=$(awk -F: '$1 == "fpr" { print $10; exit }' <<<"$keys")
 	if [[ $fpr != "$2" ]]; then
 		die "Docker's repository key has the fingerprint ${fpr:-(none)}, not the expected $2." \
-			"Nothing was installed. A proxy that changes HTTPS traffic can cause this."
+			"Docker was not installed. A proxy that changes HTTPS traffic can cause this."
 	fi
 }
 
@@ -893,18 +899,18 @@ json_str() { # json_str KEY FILE: a string value from a flat JSON object
 verify_release() {
 	local base="https://github.com/$REPO/releases/download/$TAG" owner image updater
 	local m_version m_image m_digest m_updater m_udigest
-	download "$base/release.json" "$TMP/release.json"
-	download "$base/release.json.sig" "$TMP/release.json.sig"
+	download "$base/release.json" "$TMP/release.json" "There is no release $VERSION of $REPO with a signed release.json."
+	download "$base/release.json.sig" "$TMP/release.json.sig" "Release $VERSION has no signature (release.json.sig)."
 	printf -- '-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA%s\n-----END PUBLIC KEY-----\n' "$RELEASE_KEY" >"$TMP/release-key.pem"
 	# The signature is base64 of the 64 raw bytes. OpenSSL 3 verifies Ed25519 over the file as it is (-rawin).
 	if ! tr -d ' \r\n' <"$TMP/release.json.sig" | openssl base64 -d -A -out "$TMP/release.sig" 2>>"$LOG" ||
 		[[ $(wc -c <"$TMP/release.sig") -ne 64 ]]; then
-		die "The signature file of release $VERSION is damaged." "Nothing was installed."
+		die "The signature file of release $VERSION is damaged." "IT-Kajigger was not installed."
 	fi
 	if ! openssl pkeyutl -verify -pubin -inkey "$TMP/release-key.pem" -rawin -in "$TMP/release.json" \
 		-sigfile "$TMP/release.sig" >>"$LOG" 2>&1; then
 		die "The signature of release $VERSION does not verify: its release.json is not what the project signed." \
-			"Nothing was installed. Try again later, and report it if it persists."
+			"IT-Kajigger was not installed. Try again later, and report it if it persists."
 	fi
 	owner=${REPO%%/*}
 	image="ghcr.io/${owner,,}/${REPO##*/}"
@@ -915,13 +921,13 @@ verify_release() {
 	m_updater=$(json_str updater_image "$TMP/release.json")
 	m_udigest=$(json_str updater_digest "$TMP/release.json")
 	if [[ $m_version != "$VERSION" ]]; then
-		die "Release $VERSION carries the manifest of version ${m_version:-(none)}." "Nothing was installed."
+		die "Release $VERSION carries the manifest of version ${m_version:-(none)}." "IT-Kajigger was not installed."
 	fi
 	if [[ $m_image != "$image" || $m_updater != "$updater" ]]; then
-		die "Release $VERSION names unexpected images ($m_image, $m_updater)." "Nothing was installed."
+		die "Release $VERSION names unexpected images ($m_image, $m_updater)." "IT-Kajigger was not installed."
 	fi
 	if [[ ! $m_digest =~ ^sha256:[0-9a-f]{64}$ || ! $m_udigest =~ ^sha256:[0-9a-f]{64}$ ]]; then
-		die "Release $VERSION has malformed image digests." "Nothing was installed."
+		die "Release $VERSION has malformed image digests." "IT-Kajigger was not installed."
 	fi
 	IMAGE_LINE="$m_image:$VERSION@$m_digest"
 	UPDATER_LINE="$m_updater:$VERSION@$m_udigest"
@@ -932,12 +938,12 @@ fetch_deploy_files() {
 	local raw="https://raw.githubusercontent.com/$REPO/$TAG/deploy"
 	download "$raw/docker-compose.yml" "$TMP/docker-compose.yml"
 	if ! grep -q '^services:' "$TMP/docker-compose.yml" || ! grep -q 'KAJIGGER_IMAGE' "$TMP/docker-compose.yml"; then
-		die "The docker-compose.yml of release $VERSION does not look right." "Nothing was installed."
+		die "The docker-compose.yml of release $VERSION does not look right." "IT-Kajigger was not installed."
 	fi
 	if ((EXISTING == 0)); then
 		download "$raw/.env.example" "$TMP/env.example"
 		if ! grep -q 'KAJIGGER_MASTER_KEY' "$TMP/env.example"; then
-			die "The .env.example of release $VERSION does not look right." "Nothing was installed."
+			die "The .env.example of release $VERSION does not look right." "IT-Kajigger was not installed."
 		fi
 	fi
 }
@@ -1089,7 +1095,7 @@ start_stack() {
 	before=$(container_ids)
 	if ((EXISTING == 0)); then
 		info "Downloading the images (several hundred MB; a few minutes)."
-		run "Downloading the images" dc pull
+		run "Downloading the images" dc pull --quiet
 	fi
 	run "Starting IT-Kajigger" dc up -d
 	after=$(container_ids)
@@ -1185,7 +1191,7 @@ summary() {
 		;;
 	proxy)
 		printf '    %d. Point the reverse proxy at http://<this host>:8080. It must allow WebSocket upgrades on\n' "$n"
-		printf '       /agent/v1/ws, and pass /remote/v1/ to the server for remote access.\n'
+		printf '       /agent/v1/ws, and pass /remote/v1/ to the server for remote access (README, "Install").\n'
 		n=$((n + 1))
 		;;
 	http)
@@ -1224,12 +1230,23 @@ main() {
 
 	if ((EXISTING == 0)); then
 		gather_settings
+		check_dns
 		ask_firewall
 		confirm
 	fi
 
 	step "Prerequisites"
 	install_prerequisites
+
+	# A new install checks the release before it installs Docker, so a bad release changes as little as possible.
+	if ((EXISTING == 0)); then
+		step "Release"
+		resolve_release
+		verify_release
+		fetch_deploy_files
+	fi
+
+	step "Docker"
 	ensure_docker
 	check_other_installs
 
@@ -1239,11 +1256,6 @@ main() {
 		ask_firewall
 		if [[ ! -e $DIR/docker-compose.yml ]]; then fetch_deploy_files; fi
 	else
-		step "Release"
-		resolve_release
-		verify_release
-		fetch_deploy_files
-		check_dns
 		check_ports_free
 	fi
 

@@ -289,10 +289,35 @@ server contract is [docs/agent-protocol.md](docs/agent-protocol.md).
 
 ## Install
 
-Requirements: a Linux host with Docker and Docker Compose, and for production a host name for HTTPS. IT-Kajigger can
+Requirements: a Linux host (x86-64, 2 GB of memory or more), and for production a host name for HTTPS. IT-Kajigger can
 get and renew its own certificate from Let's Encrypt ([docs/https.md](docs/https.md)), or sit behind a
 TLS-terminating reverse proxy. For the infrastructure pages, a NetBox 4.5 or later instance with an API token that has
 write access.
+
+### With the install script
+
+On Ubuntu 22.04, 24.04, or 26.04, Debian 12 or 13, RHEL, Rocky Linux, or AlmaLinux 9 or 10, or Fedora:
+
+```sh
+curl -fsSLO https://github.com/Slopapalooza/it-kajigger/releases/latest/download/install.sh
+less install.sh                 # it runs as root: read it first
+sudo bash install.sh
+```
+
+It asks for the host name and how HTTPS is handled, installs Docker from Docker's repository if it is missing, checks
+the release's signature, writes `/opt/itkj` with a `.env` that holds a new database password and master key, and
+starts the server. At the end it shows the master key once: store it somewhere other than the server, because no
+backup can be read without it. `sudo bash install.sh --help` lists the options for an install without questions, such
+as `--yes --host rmm.example.com --https builtin`. Running it again keeps every setting and changes nothing that works.
+
+`curl -fsSL https://github.com/Slopapalooza/it-kajigger/releases/latest/download/install.sh | sudo bash` does the same
+in one line, without the chance to read it first. For a specific release, download `install.sh` from that release,
+compare `sha256sum install.sh` with the checksum in its notes (that catches a damaged download, not a forged release),
+and run it with `--version`.
+
+### By hand
+
+On a Linux host with Docker and the Docker Compose plugin:
 
 ```sh
 git clone https://github.com/Slopapalooza/it-kajigger.git
@@ -306,17 +331,22 @@ docker compose up -d
 The server answers HTTP on port 8080 (`KAJIGGER_PORT`) and HTTPS on port 443 (`KAJIGGER_HTTPS_PORT`). Port 443 shows a
 self-signed certificate until **Administration > HTTPS** gets a real one.
 
+To build from source instead, leave `COMPOSE_PROFILES` empty and run `docker compose -f docker-compose.yml -f
+docker-compose.build.yml up -d --build`; a source build never offers updates and carries no Windows builds, so set
+`KAJIGGER_ALLOW_BUILD_UPLOADS=1` and upload them.
+
+### After installing
+
 Each release image carries the Windows builds made for it: the agent and tray, the admin access module, the ITKJ
-Remote module and viewer, and ITKJ Remote Support. The server publishes them when it starts, signed with its own code-signing certificate, so
+Remote module and viewer, and ITKJ Remote Support. The server publishes them when it starts, signed with its own
+code-signing certificate, so
 there is nothing to upload. A new agent version reaches devices only when you roll it out under **Administration >
 Agent updates**. The GitHub release attaches the same files.
 
-The updater service then installs later releases from **Administration > Server updates**. To build from source
-instead, leave `COMPOSE_PROFILES` empty and run `docker compose -f docker-compose.yml -f docker-compose.build.yml up -d
---build`; a source build never offers updates and carries no Windows builds, so set `KAJIGGER_ALLOW_BUILD_UPLOADS=1`
-and upload them.
+The updater service installs later releases from **Administration > Server updates**, after a backup.
 
-Open the public URL, create the first administrator, choose MSP or single company mode, then (to set up a new server
+Open the public URL right away (until someone creates the first administrator, anyone who reaches the page can), create
+the first administrator, choose MSP or single company mode, then (to set up a new server
 from a backup of a lost one instead, choose **Restore a backup** on that page: [docs/self-update.md](docs/self-update.md),
 "A new server from a backup"):
 
