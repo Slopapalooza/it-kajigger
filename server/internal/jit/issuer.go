@@ -816,6 +816,14 @@ func (is *Issuer) buildRequest(ctx context.Context, dec *decisionRec, d *deviceC
 		if err := is.matchesLease(ctx, deref(dec.TechmodeID), r.sid, r.logon, r.session, derefS(r.item)); err != nil {
 			return err
 		}
+		// And it is confirmed by the technician who started Technician Mode, or by admin access security (review A2-17).
+		var owner *int64
+		if err := is.m.a.DB.QueryRow(ctx, `select technician_id from jit_techmode_leases where id = $1`, deref(dec.TechmodeID)).Scan(&owner); err != nil {
+			return err
+		}
+		if tech == nil || (owner == nil || *owner != tech.ID) && !tech.Can("jit.security") {
+			return refuse("outside_technician_scope", "only the technician who started this Technician Mode session, or admin access security, can launch in it")
+		}
 		exec = min(exec, remaining)
 		g.LeaseID = &lease
 	}

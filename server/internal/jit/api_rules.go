@@ -627,6 +627,10 @@ func (m *module) simulateRule(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	// The scope's client is echoed below: only for a scope the technician may write rules for (review A2-19).
+	if err := canScope(auth.From(ctx), cid); err != nil {
+		return err
+	}
 	rule.ClientID = cid
 	if rule.Revision == 0 {
 		rule.Revision = 1

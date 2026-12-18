@@ -5,11 +5,13 @@ package jit
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
 
 	"kajigger/internal/app"
+	"kajigger/internal/auth"
 	kjconfig "kajigger/internal/config"
 	"kajigger/internal/db"
 	"kajigger/internal/vault"
@@ -156,5 +158,48 @@ func TestDeviceDrivenEvents(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("no lease cap alert: %v", alerts)
+	}
+
+	// A2-17: launching in another technician's Technician Mode lease needs admin access security.
+	var ownerID, tmID int64
+	must(a.DB.QueryRow(ctx, `select id from users order by id limit 1`).Scan(&ownerID))
+	must(a.DB.QueryRow(ctx, `insert into jit_techmode_leases(lease_uid, client_id, device_id, technician_id, items, state, deadline, max_deadline)
+		values($1, $2, $3, $4, '{c-1}', 'active', now() + interval '30 minutes', now() + interval '1 hour') returning id`,
+		newUUID(), clientID, deviceID, ownerID).Scan(&tmID))
+	other := &auth.User{ID: ownerID + 100000, Name: "Other Tech", Role: "technician", AllClients: true, SecondFactor: "totp",
+		Perms: map[string]bool{"jit.view": true, "jit.technician": true, "jit.approve": true, "jit.policy": true}}
+	if st, res := call(t, m.techmodeLaunch, other, "POST", map[string]string{"lease_id": fmt.Sprint(tmID)}, map[string]any{"item_id": "c-1"}); st != 403 {
+		t.Fatalf("launch in another technician's Technician Mode: %d %v", st, res)
+	}
+
+	// A2-18: a linked ticket's number and subject need tickets.view, and linking one needs tickets.edit.
+	var ticketID int64
+	must(a.DB.QueryRow(ctx, `insert into tickets(client_id, subject, status, priority, source) values($1, 'Secret subject', 'new', 'medium', 'api')
+		returning id`, clientID).Scan(&ticketID))
+	t.Cleanup(func() { _, _ = a.DB.Exec(context.Background(), `delete from tickets where id = $1`, ticketID) })
+	must2(a.DB.Exec(ctx, `update jit_requests set ticket_id = $2 where id = $1`, otherRequest, ticketID))
+	st, res := call(t, m.getRequest, other, "GET", map[string]string{"id": fmt.Sprint(otherRequest)}, nil)
+	if st != 200 || res["ticket_number"] != nil || res["ticket_subject"] != nil {
+		t.Fatalf("request detail without tickets.view: %d ticket %v %v", st, res["ticket_number"], res["ticket_subject"])
+	}
+	var version int
+	must(a.DB.QueryRow(ctx, `select version from jit_requests where id = $1`, otherRequest).Scan(&version))
+	if st, res := call(t, m.decideRequest, other, "POST", map[string]string{"id": fmt.Sprint(otherRequest)},
+		map[string]any{"version": version, "action": "needs_info", "user_note": "x", "ticket_id": ticketID}); st != 403 {
+		t.Fatalf("linking a ticket without tickets.edit: %d %v", st, res)
+	}
+
+	// A2-19: a technician limited to some clients cannot simulate a rule for every client.
+	limited := *other
+	limited.AllClients, limited.ClientIDs = false, []int64{clientID}
+	if st, res := call(t, m.simulateRule, &limited, "POST", nil, map[string]any{"rule": map[string]any{"name": "x", "scope_type": "global",
+		"kind": "app", "action": "deny", "match": map[string]any{"sha256": []string{strings.Repeat("ab", 32)}}}}); st != 403 {
+		t.Fatalf("simulating a rule for every client as a limited technician: %d %v", st, res)
+	}
+}
+
+func must2(_ any, err error) {
+	if err != nil {
+		panic(err)
 	}
 }

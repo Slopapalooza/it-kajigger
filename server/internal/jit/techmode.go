@@ -321,12 +321,19 @@ func (m *module) techmodeLaunch(w http.ResponseWriter, r *http.Request) error {
 	var deviceID, clientID int64
 	var state string
 	var items []string
-	if err := m.a.DB.QueryRow(ctx, `select device_id, client_id, state, items from jit_techmode_leases where id = $1`, leaseID).
-		Scan(&deviceID, &clientID, &state, &items); err != nil {
+	var owner *int64
+	if err := m.a.DB.QueryRow(ctx, `select device_id, client_id, state, items, technician_id from jit_techmode_leases where id = $1`, leaseID).
+		Scan(&deviceID, &clientID, &state, &items, &owner); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return httpx.NotFound("Technician Mode lease")
 		}
 		return err
+	}
+	// Only the technician who started Technician Mode launches inside it; admin access security may take it over, and
+	// that is recorded as such (review A2-17). The issuer checks the same.
+	takeover := owner == nil || *owner != u.ID
+	if takeover && !u.Can("jit.security") {
+		return httpx.Forbidden("only the technician who started this Technician Mode session, or admin access security, can launch in it")
 	}
 	if adminAccessOff(ctx, deviceID) {
 		return errAdminAccessOff()
@@ -472,10 +479,14 @@ func (m *module) techmodeLaunch(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	m.a.Audit(r, "jit.techmode_launch", "jit_techmode_lease", leaseID, clientID, fmt.Sprintf("Confirmed a Technician Mode launch (%s)",
-		nonEmpty(in.ItemID, fmt.Sprintf("request %d", deref(requestID)))))
+	whose := ""
+	if takeover {
+		whose = " in another technician's Technician Mode session (admin access security)"
+	}
+	m.a.Audit(r, "jit.techmode_launch", "jit_techmode_lease", leaseID, clientID, fmt.Sprintf("Confirmed a Technician Mode launch (%s)%s",
+		nonEmpty(in.ItemID, fmt.Sprintf("request %d", deref(requestID))), whose))
 	m.event(ctx, deviceID, clientID, deref(requestID), "techmode.launch_confirmed", techActor(u), map[string]any{"techmode_id": leaseID,
-		"item_id": in.ItemID, "decision_id": decisionID, "portal": portal})
+		"item_id": in.ItemID, "decision_id": decisionID, "portal": portal, "takeover": takeover})
 	ref, err := m.afterApproval(ctx, deref(requestID), decisionID, techActor(u))
 	if err != nil {
 		return err

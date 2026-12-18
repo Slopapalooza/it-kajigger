@@ -15,6 +15,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"kajigger/internal/auth"
 	"kajigger/internal/httpx"
 	"kajigger/internal/jit/wire"
 )
@@ -676,6 +677,8 @@ func (m *module) inactiveRules(ctx context.Context, r *http.Request, devs []capD
 		}
 		return dc
 	}
+	u := auth.From(ctx)
+	allClients := u != nil && (u.AllClients || u.IsAdmin())
 	wh := &where{}
 	wh.scoped(r, "r.client_id", true)
 	rows, err = m.a.DB.Query(ctx, `select r.id, r.client_id, v.body, v.item_hashes, r.pilot_until from jit_rules r
@@ -742,7 +745,13 @@ func (m *module) inactiveRules(ctx context.Context, r *http.Request, devs []capD
 				reasons = append(reasons, k)
 			}
 			sort.Strings(reasons)
-			out = append(out, map[string]any{"rule_id": rl.ID, "name": rl.Name, "route": rt, "devices": count, "reasons": reasons})
+			// A rule for every client is evaluated for the technician's devices, but its name is shown only to technicians
+			// who may see such rules (review A2-19).
+			name := rl.Name
+			if rl.ClientID == nil && !allClients {
+				name = "A rule for all clients"
+			}
+			out = append(out, map[string]any{"rule_id": rl.ID, "name": name, "route": rt, "devices": count, "reasons": reasons})
 		}
 	}
 	return out, nil

@@ -371,6 +371,10 @@ func (m *module) getRequest(w http.ResponseWriter, r *http.Request) error {
 	if err := m.addApproveNeedsSecurity(ctx, []map[string]any{row}); err != nil {
 		return err
 	}
+	// The linked ticket's number and subject only for technicians who may see tickets (review A2-18).
+	if u := auth.From(ctx); u == nil || !u.Can("tickets.view") {
+		row["ticket_number"], row["ticket_subject"] = nil, nil
+	}
 	// The exact argument string may hold secrets: only jit.security sees it (section 5.1), from the file evidence and
 	// from what a native prompt showed alike.
 	if u := auth.From(ctx); u == nil || !u.Can("jit.security") {
@@ -696,6 +700,11 @@ func (m *module) decideRequest(w http.ResponseWriter, r *http.Request) error {
 			}
 		}
 		if in.TicketID != nil {
+			// Linking a ticket adds notes to it and shows its number and subject here: it takes the ticket permission
+			// (review A2-18).
+			if !u.Can("tickets.edit") {
+				return httpx.Forbidden("linking a ticket needs permission to edit tickets")
+			}
 			var tc *int64
 			if err := tx.QueryRow(ctx, `select client_id from tickets where id = $1`, *in.TicketID).Scan(&tc); err != nil || tc == nil || *tc != clientID {
 				return httpx.BadRequest("the ticket must belong to the request's client")
