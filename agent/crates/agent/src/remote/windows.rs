@@ -153,7 +153,8 @@ fn remove_unpacked(folder: &Path) -> Result<(), String> {
                     "ending a process the ITKJ Remote setup file left running ({})",
                     process.pid().as_u32()
                 );
-                let _ = platform::kill_process(process.pid().as_u32());
+                // Checked again on the handle that ends it: the PID may have been reused since the listing.
+                let _ = platform::kill_process_if(process.pid().as_u32(), |exe| is_inside(exe, folder));
             }
         }
         match std::fs::remove_dir_all(folder) {

@@ -408,6 +408,8 @@ mod imp {
     /// How long output is still collected after the main process has exited
     /// (a background child may keep the pipe open).
     const DRAIN_GRACE: Duration = Duration::from_secs(2);
+    /// How long a killed process may take to end before the run reports it stopped anyway (D3-12).
+    const KILL_WAIT: Duration = Duration::from_secs(60);
 
     struct Child {
         process: Arc<Handle>,
@@ -975,6 +977,11 @@ mod imp {
         let stdin_data = cmd.stdin.take();
         let has_stdin = stdin_data.is_some();
         let cmd_secret = cmd.secret_output;
+        let cmd_name = cmd
+            .program
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
         // `spawn` only looks at whether input is wanted; the bytes are moved to the writer thread.
         cmd.stdin = if has_stdin { Some(Vec::new()) } else { None };
         let mut child = tokio::task::spawn_blocking(move || spawn(&cmd))
@@ -1024,6 +1031,9 @@ mod imp {
         tokio::pin!(deadline);
         let grace = tokio::time::sleep(Duration::from_secs(365 * 24 * 3600));
         tokio::pin!(grace);
+        // After a kill, how long the process may take to end (D3-12).
+        let after_kill = tokio::time::sleep(Duration::from_secs(365 * 24 * 3600));
+        tokio::pin!(after_kill);
 
         let mut exit_code: Option<i32> = None;
         let mut stopped: Option<Ended> = None;
@@ -1051,12 +1061,25 @@ mod imp {
                 _ = &mut deadline, if exit_code.is_none() && stopped.is_none() => {
                     stopped = Some(Ended::TimedOut);
                     kill(&child);
+                    after_kill.as_mut().reset(tokio::time::Instant::now() + KILL_WAIT);
                 }
                 _ = cancel.canceled(), if exit_code.is_none() && stopped.is_none() => {
                     stopped = Some(Ended::Canceled);
                     kill(&child);
+                    after_kill.as_mut().reset(tokio::time::Instant::now() + KILL_WAIT);
                 }
                 _ = &mut grace, if exit_code.is_some() => break,
+                // A process stuck in kernel I/O that cannot be ended (D3-12): the job reports it stopped instead
+                // of holding its slot until the agent restarts. The wait for its exit is left behind.
+                _ = &mut after_kill, if exit_code.is_none() && stopped.is_some() => {
+                    log::warn!(
+                        target: "proc",
+                        "{} did not end within {} s after it was stopped; it is no longer waited for",
+                        cmd_name,
+                        KILL_WAIT.as_secs()
+                    );
+                    break;
+                }
             }
         }
 

@@ -1635,6 +1635,33 @@ pub fn system_dir() -> PathBuf {
 
 // -------------------------------------------------------------- processes
 
+/// Ends process `pid` only when its image path, read from the same handle that ends it, satisfies `matches` (D3-13: a
+/// PID listed earlier may have been reused by an unrelated process since). Returns whether it was ended.
+pub fn kill_process_if(pid: u32, matches: impl Fn(&Path) -> bool) -> io::Result<bool> {
+    use windows_sys::Win32::System::Threading::{QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION};
+    // SAFETY: the handle is wrapped and closed by `Handle`; the buffer length is passed in characters.
+    unsafe {
+        let handle = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let handle = Handle(handle);
+        let mut buffer = vec![0u16; 32_768];
+        let mut len = buffer.len() as u32;
+        if QueryFullProcessImageNameW(handle.raw(), 0, buffer.as_mut_ptr(), &mut len) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let path = PathBuf::from(String::from_utf16_lossy(&buffer[..len as usize]));
+        if !matches(&path) {
+            return Ok(false);
+        }
+        if TerminateProcess(handle.raw(), 1) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(true)
+    }
+}
+
 pub fn kill_process(pid: u32) -> io::Result<()> {
     // SAFETY: the handle is wrapped and closed by `Handle`.
     let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
@@ -1948,6 +1975,22 @@ pub(crate) mod test_oplock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_process_is_ended_only_when_its_image_still_matches() {
+        let mut child = std::process::Command::new(system_dir().join("ping.exe"))
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("start");
+        let pid = child.id();
+        let ping = |p: &Path| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("ping.exe"));
+        assert!(!kill_process_if(pid, |p| !ping(p)).expect("open"), "another image is left alone");
+        assert!(child.try_wait().expect("wait").is_none(), "still running");
+        assert!(kill_process_if(pid, ping).expect("open"));
+        let status = child.wait().expect("wait");
+        assert!(!status.success());
+    }
 
     #[test]
     fn network_counters_are_available() {
