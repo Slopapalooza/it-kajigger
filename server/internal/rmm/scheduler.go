@@ -54,6 +54,9 @@ func (m *module) runWorkers(ctx context.Context) {
 		if n%120 == 0 {
 			m.safely("prune", func() { m.prune(ctx) })
 		}
+		if n%120 == 2 {
+			m.safely("email certificates", func() { m.checkMailCertificates(ctx) })
+		}
 	}
 }
 

@@ -306,8 +306,8 @@ func (m *module) ownAddresses(ctx context.Context) (map[string]bool, error) {
 	for _, a := range list {
 		out[a] = true
 	}
-	if cfg, _, _, err := mail.Load(ctx, m.a); err == nil && cfg.From != "" {
-		out[strings.ToLower(cfg.From)] = true
+	for _, a := range mail.FromAddresses(ctx, m.a) {
+		out[strings.ToLower(a)] = true
 	}
 	return out, nil
 }

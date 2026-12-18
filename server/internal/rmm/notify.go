@@ -168,11 +168,20 @@ func redactURL(msg, rawURL string) string {
 	return strings.ReplaceAll(msg, rawURL, "<channel url>")
 }
 
-// sendMail delivers through the channel's SMTP settings: host, port, username, from, to (comma separated), tls (starttls|tls|none).
+// sendMail delivers an alert email. A channel sends through the outgoing email settings (send_via "outgoing") or its
+// own SMTP server: host, port, username, from, tls (starttls|tls|none), with the password as the channel's secret.
+// to is a comma-separated list either way. A channel saved before send_via existed has an SMTP host and keeps it.
 func (m *module) sendMail(ctx context.Context, c channel, subject, body string) error {
 	str := func(k string) string { s, _ := c.Config[k].(string); return strings.TrimSpace(s) }
 	host, from, to := str("host"), str("from"), str("to")
-	if host == "" || from == "" || to == "" {
+	if to == "" {
+		return errors.New("the email channel has no recipients")
+	}
+	msg := &mail.Message{To: strings.Split(to, ","), Subject: subject, Text: body}
+	if channelSendVia(c.Config) == "outgoing" {
+		return mail.SendMessage(ctx, m.a, msg)
+	}
+	if host == "" || from == "" {
 		return errors.New("email channel needs host, from, and to")
 	}
 	cfg := mail.Config{Host: host, Port: 587, Username: str("username"), From: from, TLS: str("tls")}
@@ -184,13 +193,24 @@ func (m *module) sendMail(ctx context.Context, c channel, subject, body string) 
 			cfg.Port = n
 		}
 	}
-	msg := &mail.Message{To: strings.Split(to, ","), Subject: subject, Text: body}
 	mail.Brand(ctx, m.a, msg)
 	raw, err := msg.Build(from, "")
 	if err != nil {
 		return err
 	}
 	return mail.SendRaw(ctx, cfg, c.Secret, msg.Recipients(), raw)
+}
+
+// channelSendVia is how an email channel sends: "outgoing" (the outgoing email settings) or "smtp" (its own server).
+func channelSendVia(cfg map[string]any) string {
+	switch v, _ := cfg["send_via"].(string); v {
+	case "outgoing", "smtp":
+		return v
+	}
+	if h, _ := cfg["host"].(string); strings.TrimSpace(h) != "" {
+		return "smtp"
+	}
+	return "outgoing"
 }
 
 // ---------------------------------------------------------------- REST (admin)
@@ -261,14 +281,25 @@ func (m *module) saveChannel(w http.ResponseWriter, r *http.Request) error {
 	} else {
 		// The secret means something different for each type (an SMTP password, a webhook URL), so a new type
 		// needs a new secret: the old webhook URL must never be sent to a mail server as a password.
+		clearSecret := false
 		if in.Type != nil && enc == nil {
 			var cur string
 			if err := m.a.DB.QueryRow(ctx, `select type from notification_channels where id = $1`, id).Scan(&cur); err != nil {
 				return err
 			}
 			if cur != *in.Type {
-				return httpx.BadRequest("enter the " + map[string]string{"email": "SMTP password", "webhook": "webhook URL",
-					"teams": "Teams webhook URL", "slack": "Slack webhook URL"}[*in.Type] + " for the new channel type")
+				// An email channel that sends through the outgoing email settings needs no secret of its own.
+				if *in.Type == "email" && in.Config != nil && channelSendVia(*in.Config) == "outgoing" {
+					clearSecret = true
+				} else {
+					return httpx.BadRequest("enter the " + map[string]string{"email": "SMTP password", "webhook": "webhook URL",
+						"teams": "Teams webhook URL", "slack": "Slack webhook URL"}[*in.Type] + " for the new channel type")
+				}
+			}
+		}
+		if clearSecret {
+			if _, err := m.a.DB.Exec(ctx, `update notification_channels set config_enc = null where id = $1`, id); err != nil {
+				return err
 			}
 		}
 		if _, err := m.a.DB.Exec(ctx, `update notification_channels set name = coalesce($2, name), type = coalesce($3, type),

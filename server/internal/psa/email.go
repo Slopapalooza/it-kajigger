@@ -157,9 +157,7 @@ func (m *module) enqueue(ctx context.Context, db dbtx, t *ticketMail, o outbound
 	mailboxID, replyTo := t.replyTo()
 	domainSource := replyTo
 	if domainSource == "" {
-		if cfg, _, _, err := mail.Load(ctx, m.a); err == nil {
-			domainSource = cfg.From
-		}
+		domainSource = mail.FromAddress(ctx, m.a)
 	}
 	var inReplyTo *string
 	if t.LastInboundID != nil {
@@ -354,43 +352,18 @@ func (m *module) notifySLABreach(ctx context.Context, ticketID int64, what strin
 
 // ---------------------------------------------------------------- sending
 
-// graphFor returns a (cached) Graph client for a mailbox, so its access token is reused.
+// graphFor returns the (cached, so its access token is reused) Graph client of a Microsoft 365 mailbox.
 func (m *module) graphFor(ctx context.Context, mailboxID int64) (*mail.Graph, error) {
-	m.graphMu.Lock()
-	defer m.graphMu.Unlock()
-	var tenant, client, address string
-	var secretEnc []byte
-	var updated time.Time
-	err := m.a.DB.QueryRow(ctx, `select coalesce(graph_tenant_id, ''), coalesce(graph_client_id, ''), graph_secret_enc, address::text, updated_at
-		from mailboxes where id = $1 and kind = 'graph'`, mailboxID).Scan(&tenant, &client, &secretEnc, &address, &updated)
-	if err != nil {
-		return nil, err
-	}
-	if c, ok := m.graphs[mailboxID]; ok && c.updated.Equal(updated) {
-		return c.g, nil
-	}
-	secret, err := m.a.Vault.Open(secretEnc)
-	if err != nil {
-		return nil, err
-	}
-	g := &mail.Graph{TenantID: tenant, ClientID: client, ClientSecret: secret, Mailbox: address,
-		TokenURL: m.graphTokenURL, BaseURL: m.graphBaseURL}
-	if m.graphs == nil {
-		m.graphs = map[int64]cachedGraph{}
-	}
-	m.graphs[mailboxID] = cachedGraph{g: g, updated: updated}
-	return g, nil
-}
-
-type cachedGraph struct {
-	g       *mail.Graph
-	updated time.Time
+	return mail.MailboxGraph(ctx, m.a, mailboxID, false)
 }
 
 var outboxMu sync.Mutex
 
-// sendOutbox sends queued ticket email. Failures retry after 1, 5, 15, 60, then 240 minutes; after six
-// attempts the message is marked failed.
+// sendOutbox sends queued ticket email: through the ticket's Microsoft 365 mailbox when it sends ticket email, else by
+// the outgoing email method. Failures retry after 1, 5, 15, 60, then 240 minutes; after six attempts the message is
+// marked failed. A provider that asks to slow down is not a failure: the message waits as long as asked (one minute
+// to an hour) without using up an attempt, the rest of the batch for that sender waits with it, and only a message
+// still held back a day after it was queued fails.
 func (m *module) sendOutbox(ctx context.Context) error {
 	outboxMu.Lock()
 	defer outboxMu.Unlock()
@@ -403,18 +376,20 @@ func (m *module) sendOutbox(ctx context.Context) error {
 		Attempts             int
 		ViaGraph             bool
 		MailboxAddress       *string
+		Created              time.Time
 	}
 	rows, err := m.a.DB.Query(ctx, `update email_outbox o set attempts = o.attempts + 1, next_attempt_at = now() + interval '10 minutes'
 		where o.id in (select id from email_outbox where status = 'queued' and next_attempt_at <= now() order by id limit 25 for update skip locked)
 		returning o.id, o.to_addrs, o.cc_addrs, o.refs, o.reply_to, o.in_reply_to, o.subject, o.body, o.message_id, o.mailbox_id, o.attempts,
 			coalesce((select mb.send_via_graph and mb.kind = 'graph' from mailboxes mb where mb.id = o.mailbox_id), false),
-			(select mb.address::text from mailboxes mb where mb.id = o.mailbox_id)`)
+			(select mb.address::text from mailboxes mb where mb.id = o.mailbox_id), o.created_at`)
 	if err != nil {
 		return err
 	}
 	batch, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (row, error) {
 		var x row
-		err := r.Scan(&x.ID, &x.To, &x.Cc, &x.Refs, &x.ReplyTo, &x.InReplyTo, &x.Subject, &x.Body, &x.MsgID, &x.MailboxID, &x.Attempts, &x.ViaGraph, &x.MailboxAddress)
+		err := r.Scan(&x.ID, &x.To, &x.Cc, &x.Refs, &x.ReplyTo, &x.InReplyTo, &x.Subject, &x.Body, &x.MsgID, &x.MailboxID, &x.Attempts,
+			&x.ViaGraph, &x.MailboxAddress, &x.Created)
 		return x, err
 	})
 	if err != nil {
@@ -427,45 +402,54 @@ func (m *module) sendOutbox(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	cfg, password, smtpOK, err := mail.Load(ctx, m.a)
-	if err != nil {
-		return err
-	}
+	outgoing, outgoingErr := mail.Outgoing(ctx, m.a)
+	held := map[string]*mail.ThrottledError{} // senders that asked to slow down in this run
 	for _, x := range batch {
 		msg := &mail.Message{To: x.To, Cc: x.Cc, Subject: x.Subject, Text: x.Body, MessageID: x.MsgID, References: x.Refs, Auto: true,
 			FromName: s.FromName}
-		mail.Brand(ctx, m.a, msg)
 		if x.ReplyTo != nil {
 			msg.ReplyTo = *x.ReplyTo
 		}
 		if x.InReplyTo != nil {
 			msg.InReplyTo = *x.InReplyTo
 		}
-		var sendErr error
+		senderKey := "outgoing"
 		if x.ViaGraph && x.MailboxID != nil && x.MailboxAddress != nil {
-			msg.From = *x.MailboxAddress
-			var g *mail.Graph
-			if g, sendErr = m.graphFor(ctx, *x.MailboxID); sendErr == nil {
-				var raw []byte
-				if raw, sendErr = msg.Build(*x.MailboxAddress, s.FromName); sendErr == nil {
-					sendErr = g.SendMIME(ctx, raw)
-				}
-			}
-		} else if !smtpOK {
-			sendErr = mail.ErrNotConfigured
+			senderKey = fmt.Sprintf("mailbox:%d", *x.MailboxID)
+		}
+		var sendErr error
+		if t := held[senderKey]; t != nil {
+			sendErr = t
 		} else {
-			if msg.FromName == "" {
-				msg.FromName = cfg.FromName
+			mail.Brand(ctx, m.a, msg)
+			if senderKey != "outgoing" {
+				msg.From = *x.MailboxAddress
+				var g *mail.Graph
+				if g, sendErr = m.graphFor(ctx, *x.MailboxID); sendErr == nil {
+					var raw []byte
+					if raw, sendErr = msg.Build(*x.MailboxAddress, s.FromName); sendErr == nil {
+						sendErr = g.SendMIME(ctx, raw)
+					}
+				}
+			} else if outgoingErr != nil {
+				sendErr = outgoingErr
+			} else {
+				sendErr = outgoing.Send(ctx, msg)
 			}
-			var raw []byte
-			if raw, sendErr = msg.Build(cfg.From, msg.FromName); sendErr == nil {
-				sendErr = mail.SendRaw(ctx, cfg, password, msg.Recipients(), raw)
+			if t, ok := mail.IsThrottled(sendErr); ok {
+				held[senderKey] = t
 			}
 		}
-		if sendErr == nil {
+		switch t, throttled := mail.IsThrottled(sendErr); {
+		case sendErr == nil:
 			_, err = m.a.DB.Exec(ctx, `update email_outbox set status = 'sent', sent_at = now(), last_error = null where id = $1`, x.ID)
-		} else {
-			final := x.Attempts >= 6 || errors.Is(sendErr, mail.ErrNotConfigured)
+		case throttled && time.Since(x.Created) < 24*time.Hour:
+			wait := min(max(t.RetryAfter, time.Minute), time.Hour)
+			_, err = m.a.DB.Exec(ctx, `update email_outbox set attempts = greatest(attempts - 1, 0), last_error = $2,
+				next_attempt_at = now() + make_interval(secs => $3) where id = $1`, x.ID, truncateText(sendErr.Error(), 500), wait.Seconds())
+			slog.Info("ticket email held back by the provider", "outbox_id", x.ID, "retry_in", wait)
+		default:
+			final := x.Attempts >= 6 || errors.Is(sendErr, mail.ErrNotConfigured) || throttled
 			delay := []int{1, 5, 15, 60, 240, 240}[min(x.Attempts, 6)-1]
 			_, err = m.a.DB.Exec(ctx, `update email_outbox set status = case when $2 then 'failed' else 'queued' end, last_error = $3,
 				next_attempt_at = now() + make_interval(mins => $4) where id = $1`, x.ID, final, truncateText(sendErr.Error(), 500), delay)

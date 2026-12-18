@@ -53,6 +53,8 @@ func (in *Inbound) Recipients() []string {
 	return out
 }
 
+// Attachment is a file in an inbound message, or one attached to an outgoing message (an empty ContentType sends as
+// application/octet-stream).
 type Attachment struct {
 	Name        string
 	ContentType string

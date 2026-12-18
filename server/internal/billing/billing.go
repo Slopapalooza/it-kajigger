@@ -165,6 +165,8 @@ func Mount(pub, priv chi.Router, a *app.App) {
 	admin.Get("/settings-mail", h(m.getMail))
 	admin.Put("/settings-mail", h(m.putMail))
 	admin.Post("/settings-mail/test", h(m.testMail))
+	admin.Post("/settings-mail/certificate", h(m.createMailCertificate))
+	admin.Delete("/settings-mail/certificate/next", h(m.discardMailCertificate))
 
 	m.mountPublicQuotes(pubMSP)
 	pubMSP.Get("/public/invoices/{key}", h(m.publicInvoice))
@@ -238,7 +240,7 @@ func (m *module) view(ctx context.Context) (*settingsView, error) {
 	if err != nil {
 		return nil, err
 	}
-	_, _, mailOK, _ := mail.Load(ctx, m.a)
+	mailOK := mail.Configured(ctx, m.a)
 	v := &settingsView{Settings: s, StripeConfigured: key != "" && s.StripePublishableKey != "", HasWebhookSecret: wh != "",
 		WebhookURL: m.a.PublicURL() + "/api/v1/stripe/webhook", MailConfigured: mailOK,
 		PublicURLIsLoopback: strings.Contains(m.a.PublicURL(), "://localhost") || strings.Contains(m.a.PublicURL(), "://127.")}
@@ -353,60 +355,3 @@ func (m *module) putSettings(w http.ResponseWriter, r *http.Request) error {
 	return m.getSettings(w, r)
 }
 
-// ---------------------------------------------------------------- outgoing mail settings
-
-func (m *module) getMail(w http.ResponseWriter, r *http.Request) error {
-	cfg, pw, ok, err := mail.Load(r.Context(), m.a)
-	if err != nil {
-		return err
-	}
-	httpx.OK(w, map[string]any{"config": cfg, "has_password": pw != "", "configured": ok})
-	return nil
-}
-
-func (m *module) putMail(w http.ResponseWriter, r *http.Request) error {
-	var in struct {
-		mail.Config
-		Password      *string `json:"password"`       // omit or "" to keep the stored password
-		ClearPassword bool    `json:"clear_password"` // remove the stored password (a server that needs none)
-	}
-	if err := httpx.Decode(r, &in); err != nil {
-		return err
-	}
-	in.Host, in.From = strings.TrimSpace(in.Host), strings.TrimSpace(in.From)
-	if in.Host != "" && !strings.Contains(in.From, "@") {
-		return httpx.BadRequest("a from address is required")
-	}
-	if in.TLS != "tls" && in.TLS != "none" {
-		in.TLS = "starttls"
-	}
-	if in.Port < 0 || in.Port > 65535 {
-		return httpx.BadRequest("invalid port")
-	}
-	if err := m.a.SetSetting(r.Context(), "mail", in.Config); err != nil {
-		return err
-	}
-	if in.ClearPassword {
-		if err := m.a.SetSecret(r.Context(), "mail.password", ""); err != nil {
-			return err
-		}
-	} else if in.Password != nil && *in.Password != "" {
-		if err := m.a.SetSecret(r.Context(), "mail.password", *in.Password); err != nil {
-			return err
-		}
-	}
-	m.a.Audit(r, "update", "setting", "mail", 0, "Updated outgoing email settings")
-	return m.getMail(w, r)
-}
-
-func (m *module) testMail(w http.ResponseWriter, r *http.Request) error {
-	u := auth.From(r.Context())
-	err := mail.Send(r.Context(), m.a, []string{u.Email}, "IT-Kajigger test email",
-		"This is a test from IT-Kajigger. If you can read it, outgoing email works.")
-	if err != nil {
-		httpx.OK(w, map[string]any{"ok": false, "error": err.Error(), "to": u.Email})
-		return nil
-	}
-	httpx.OK(w, map[string]any{"ok": true, "to": u.Email})
-	return nil
-}

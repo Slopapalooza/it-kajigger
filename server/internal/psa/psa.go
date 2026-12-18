@@ -5,7 +5,6 @@ package psa
 import (
 	"context"
 	"net/http"
-	"sync"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5"
@@ -25,11 +24,6 @@ type module struct {
 	certificates *crud.Resource
 	software     *crud.Resource
 
-	// Microsoft Graph clients per mailbox (their tokens are reused), and endpoints replaced in tests.
-	graphMu       sync.Mutex
-	graphs        map[int64]cachedGraph
-	graphTokenURL string
-	graphBaseURL  string
 }
 
 func newModule(a *app.App) *module {

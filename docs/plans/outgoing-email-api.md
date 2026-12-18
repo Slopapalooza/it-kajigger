@@ -1,7 +1,7 @@
 # Outgoing email through Microsoft 365 and Google Workspace, without SMTP
 
-Date: 2026-12-18. Status: **draft, waiting for the maintainer's approval.** Written against `main` at 82c52e6f
-(server 0.1.22) on branch `claude/mail-api-send`.
+Date: 2026-12-18. Status: **approved by the maintainer on 2026-12-18 with every recommended answer** (section 10).
+Written against `main` at 82c52e6f (server 0.1.22) on branch `claude/mail-api-send`.
 
 ## 1. What it is
 

@@ -1,5 +1,7 @@
-// Package mail sends email through the SMTP server configured under Administration > Settings: plain text, with an
-// HTML alternative carrying the company logo when one is uploaded (html.go). Templates are in templates.go.
+// Package mail sends email by the method chosen under Administration > Settings > Outgoing email (settings.go):
+// SMTP, Microsoft 365 through Microsoft Graph (graph.go), or Google Workspace through the Gmail API (gmail.go).
+// Messages are plain text, with an HTML alternative carrying the company logo when one is uploaded (html.go).
+// Templates are in templates.go.
 package mail
 
 import (
@@ -17,32 +19,9 @@ import (
 	"kajigger/internal/app"
 )
 
-// ErrNotConfigured means no SMTP server has been set up.
+// ErrNotConfigured means outgoing email has not been set up (or the chosen method is not complete).
 var ErrNotConfigured = errors.New("outgoing email is not configured")
 
-// Config is the "mail" setting. The password is stored separately as the sealed secret "mail.password".
-type Config struct {
-	Host     string `json:"host"`
-	Port     int    `json:"port"`
-	Username string `json:"username"`
-	From     string `json:"from"`      // address
-	FromName string `json:"from_name"` // display name
-	TLS      string `json:"tls"`       // starttls (default) | tls | none
-}
-
-// Load returns the saved configuration and password. ok is false when email is not set up.
-func Load(ctx context.Context, a *app.App) (cfg Config, password string, ok bool, err error) {
-	if _, err = a.GetSetting(ctx, "mail", &cfg); err != nil {
-		return
-	}
-	if password, err = a.GetSecret(ctx, "mail.password"); err != nil {
-		return
-	}
-	ok = strings.TrimSpace(cfg.Host) != "" && strings.Contains(cfg.From, "@")
-	return
-}
-
-// Send delivers one message (branded when a logo is uploaded).
 // MaxMessage is the largest inbound message that is read whole (50 MB, the attachment limit). A larger one is not
 // filed as a ticket: a cut copy would lose attachments without saying so.
 const MaxMessage = 50 << 20
@@ -50,13 +29,14 @@ const MaxMessage = 50 << 20
 // ErrTooLarge means an inbound message is larger than MaxMessage.
 var ErrTooLarge = errors.New("the message is larger than 50 MB")
 
+// Send delivers one plain message (branded when a logo is uploaded) by the method in use.
 func Send(ctx context.Context, a *app.App, to []string, subject, body string) error {
 	return SendMessage(ctx, a, &Message{To: to, Subject: subject, Text: body})
 }
 
 func oneLine(s string) string { return strings.NewReplacer("\r", " ", "\n", " ").Replace(s) }
 
-// SendRaw delivers an already built message over SMTP. The envelope sender is the configuration's From.
+// SendRaw delivers an already built message over SMTP with cfg's server and sign-in. The envelope sender is cfg.From.
 func SendRaw(ctx context.Context, cfg Config, password string, rcpts []string, raw []byte) error {
 	if len(rcpts) == 0 {
 		return errors.New("no valid recipient address")

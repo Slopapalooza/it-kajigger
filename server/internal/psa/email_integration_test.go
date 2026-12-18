@@ -366,7 +366,8 @@ The rear tray works, thanks!
 	// 6. A Microsoft 365 mailbox through Graph: unread mail becomes a ticket, is marked read, and the
 	//    acknowledgement goes out through the mailbox (sendMail), not SMTP.
 	g := newFakeGraph(t)
-	m.graphTokenURL, m.graphBaseURL = g.srv.URL+"/token", g.srv.URL+"/v1.0"
+	mail.SetTestEndpoints(&mail.TestEndpoints{GraphToken: g.srv.URL + "/token", GraphBase: g.srv.URL + "/v1.0"})
+	t.Cleanup(func() { mail.SetTestEndpoints(nil) })
 	secret, _ := a.Vault.Seal("graph-secret")
 	var gbID int64
 	if err := a.DB.QueryRow(ctx, `insert into mailboxes (name, kind, address, graph_tenant_id, graph_client_id, graph_secret_enc, send_via_graph, default_client_id)

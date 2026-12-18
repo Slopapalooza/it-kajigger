@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/url"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5"
@@ -30,11 +32,14 @@ func (m *module) mailboxRoutes(r chi.Router) {
 	r.Delete("/{id}", h(m.deleteMailbox))
 	r.Post("/{id}/test", h(m.testMailbox))
 	r.Post("/{id}/check", h(m.checkMailbox))
+	r.Post("/{id}/certificate", h(m.createMailboxCertificate))
+	r.Delete("/{id}/certificate/next", h(m.discardMailboxCertificate))
 }
 
 const mailboxListCols = `select id, name, kind, address::text as address, imap_host, imap_port, imap_security, imap_username, imap_folder,
 	imap_password_enc is not null as has_imap_password, graph_tenant_id, graph_client_id, graph_secret_enc is not null as has_graph_secret,
-	send_via_graph, default_client_id, (select c.name from clients c where c.id = default_client_id) as default_client_name,
+	graph_auth, case when graph_key_enc is not null then graph_cert end as graph_cert,
+	case when graph_next_key_enc is not null then graph_next_cert end as graph_next_cert, send_via_graph, default_client_id, (select c.name from clients c where c.id = default_client_id) as default_client_name,
 	default_priority, default_category, enabled, last_checked_at, last_error, created_at, updated_at,
 	(select count(*) from email_inbound ei where ei.mailbox_id = mailboxes.id and ei.created_at > now() - interval '7 days') as messages_7d
 	from mailboxes`
@@ -43,6 +48,9 @@ func (m *module) listMailboxes(w http.ResponseWriter, r *http.Request) error {
 	items, err := m.a.QueryMaps(r.Context(), mailboxListCols+` order by id`)
 	if err != nil {
 		return err
+	}
+	for _, it := range items {
+		mailboxView(it)
 	}
 	httpx.OK(w, httpx.List{Items: items, Total: int64(len(items))})
 	return nil
@@ -110,6 +118,9 @@ func (m *module) saveMailbox(w http.ResponseWriter, r *http.Request) error {
 		}
 		set.set("default_client_id", cid)
 	}
+	if in.has("graph_auth") {
+		set.set("graph_auth", in.enum("graph_auth", []string{"secret", "certificate"}))
+	}
 	for _, k := range []string{"send_via_graph", "enabled"} {
 		if in.has(k) {
 			set.set(k, in.flag(k))
@@ -169,10 +180,28 @@ func (m *module) saveMailbox(w http.ResponseWriter, r *http.Request) error {
 		}
 		m.a.Audit(r, "update", "mailbox", id, 0, "Changed a ticket mailbox")
 	}
-	row, err := m.a.QueryMap(ctx, mailboxListCols+` where id = $1`, id)
+	return m.mailboxAnswer(w, r, id)
+}
+
+// mailboxView replaces a mailbox row's certificates (PEM) with what the page shows about them.
+func mailboxView(row map[string]any) {
+	for col, key := range map[string]string{"graph_cert": "graph_certificate", "graph_next_cert": "graph_next_certificate"} {
+		pemText, _ := row[col].(string)
+		delete(row, col)
+		if v := mail.ViewCertificate(pemText); v != nil {
+			row[key] = v
+		} else {
+			row[key] = nil
+		}
+	}
+}
+
+func (m *module) mailboxAnswer(w http.ResponseWriter, r *http.Request, id int64) error {
+	row, err := m.a.QueryMap(r.Context(), mailboxListCols+` where id = $1`, id)
 	if err != nil {
 		return notFound(err, "mailbox")
 	}
+	mailboxView(row)
 	httpx.OK(w, row)
 	return nil
 }
@@ -182,12 +211,20 @@ func (m *module) deleteMailbox(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	if inUse, err := mail.MailboxInUse(r.Context(), m.a, id); err != nil {
+		return err
+	} else if inUse {
+		return httpx.Conflict("outgoing email is sent through this mailbox; choose another way to send under Settings › Outgoing email first")
+	}
 	tag, err := m.a.DB.Exec(r.Context(), `delete from mailboxes where id = $1`, id)
 	if err != nil {
 		return err
 	}
 	if tag.RowsAffected() == 0 {
 		return httpx.NotFound("mailbox")
+	}
+	if err := mail.ForgetMailbox(r.Context(), m.a, id); err != nil {
+		return err
 	}
 	m.a.Audit(r, "delete", "mailbox", id, 0, "Removed a ticket mailbox")
 	httpx.OK(w, map[string]any{"ok": true})
@@ -220,9 +257,27 @@ func (m *module) testMailbox(w http.ResponseWriter, r *http.Request) error {
 			testErr = c.Check(r.Context())
 		}
 	case "graph":
+		// A new certificate is what the test signs in with; when it works, it replaces the old one.
+		usesNext := false
+		if err := m.a.DB.QueryRow(r.Context(), `select graph_auth = 'certificate' and graph_next_cert is not null and graph_next_key_enc is not null
+			from mailboxes where id = $1`, mb.ID).Scan(&usesNext); err != nil {
+			return err
+		}
 		var g *mail.Graph
-		if g, testErr = m.graphFor(r.Context(), mb.ID); testErr == nil {
+		if g, testErr = mail.MailboxGraph(r.Context(), m.a, mb.ID, usesNext); testErr == nil {
 			testErr = g.Check(r.Context())
+		}
+		if testErr != nil && usesNext {
+			testErr = errors.New("The test used the new certificate, which Microsoft did not accept yet. Upload it to the app registration, or discard it. " + testErr.Error())
+		}
+		if testErr == nil && usesNext {
+			if _, err := m.a.DB.Exec(r.Context(), `update mailboxes set graph_cert = graph_next_cert, graph_key_enc = graph_next_key_enc,
+				graph_next_cert = null, graph_next_key_enc = null, updated_at = now() where id = $1`, mb.ID); err != nil {
+				return err
+			}
+			m.a.Audit(r, "update", "mailbox", mb.ID, 0, "The ticket mailbox now signs in to Microsoft 365 with its new certificate")
+			httpx.OK(w, map[string]any{"ok": true, "certificate_switched": true})
+			return nil
 		}
 	}
 	if testErr != nil {
@@ -231,6 +286,61 @@ func (m *module) testMailbox(w http.ResponseWriter, r *http.Request) error {
 	}
 	httpx.OK(w, map[string]any{"ok": true})
 	return nil
+}
+
+// POST /mailboxes/{id}/certificate: make a certificate for a Microsoft 365 mailbox. The first one is used at once; a
+// later one waits until a test with it succeeds, so a renewal never stops ticket mail.
+func (m *module) createMailboxCertificate(w http.ResponseWriter, r *http.Request) error {
+	id, err := httpx.ID(r, "id")
+	if err != nil {
+		return err
+	}
+	ctx := r.Context()
+	var hasCert bool
+	if err := m.a.DB.QueryRow(ctx, `select graph_cert is not null and graph_key_enc is not null from mailboxes where id = $1 and kind = 'graph'`, id).Scan(&hasCert); err != nil {
+		return notFound(err, "Microsoft 365 mailbox")
+	}
+	name := "IT-Kajigger"
+	if u, err := url.Parse(m.a.PublicURL()); err == nil && u.Hostname() != "" {
+		name += " " + u.Hostname()
+	}
+	certPEM, keyPEM, err := mail.NewCertificate(name, time.Now())
+	if err != nil {
+		return err
+	}
+	enc, err := m.a.Vault.Seal(keyPEM)
+	if err != nil {
+		return err
+	}
+	summary := "Created a certificate for the ticket mailbox"
+	q := `update mailboxes set graph_cert = $2, graph_key_enc = $3, updated_at = now() where id = $1`
+	if hasCert {
+		q = `update mailboxes set graph_next_cert = $2, graph_next_key_enc = $3, updated_at = now() where id = $1`
+		summary = "Created a new certificate for the ticket mailbox (used once a test with it succeeds)"
+	}
+	if _, err := m.a.DB.Exec(ctx, q, id, certPEM, enc); err != nil {
+		return err
+	}
+	m.a.Audit(r, "create", "mailbox", id, 0, summary)
+	return m.mailboxAnswer(w, r, id)
+}
+
+// DELETE /mailboxes/{id}/certificate/next: discard a new certificate that was never proved.
+func (m *module) discardMailboxCertificate(w http.ResponseWriter, r *http.Request) error {
+	id, err := httpx.ID(r, "id")
+	if err != nil {
+		return err
+	}
+	tag, err := m.a.DB.Exec(r.Context(), `update mailboxes set graph_next_cert = null, graph_next_key_enc = null, updated_at = now()
+		where id = $1 and graph_next_cert is not null`, id)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return httpx.NotFound("new certificate")
+	}
+	m.a.Audit(r, "delete", "mailbox", id, 0, "Discarded the ticket mailbox's new certificate")
+	return m.mailboxAnswer(w, r, id)
 }
 
 // POST /mailboxes/{id}/check: read new mail now instead of waiting for the next poll.
@@ -257,11 +367,9 @@ func (m *module) getEmailSettings(w http.ResponseWriter, r *http.Request) error 
 	if err != nil {
 		return err
 	}
-	_, _, smtpOK, err := mail.Load(r.Context(), m.a)
-	if err != nil {
-		return err
-	}
-	httpx.OK(w, map[string]any{"settings": s, "smtp_configured": smtpOK})
+	// outgoing_configured: some way of sending is set up (smtp_configured is its older name, kept for API users).
+	ok := mail.Configured(r.Context(), m.a)
+	httpx.OK(w, map[string]any{"settings": s, "outgoing_configured": ok, "smtp_configured": ok})
 	return nil
 }
 

@@ -2,7 +2,6 @@ package mail
 
 import (
 	"bytes"
-	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
@@ -16,8 +15,6 @@ import (
 	"net/textproto"
 	"strings"
 	"time"
-
-	"kajigger/internal/app"
 )
 
 // Message is one outgoing email. Text is the plain-text body. HTML is optional (only branded email has it).
@@ -38,6 +35,8 @@ type Message struct {
 	// Auto marks the message as automatically generated (RFC 3834), so well-behaved mail servers do not answer it
 	// with an out-of-office reply.
 	Auto bool
+	// Attachments are files sent with the message (multipart/mixed), such as an invoice PDF.
+	Attachments []Attachment
 }
 
 // NewMessageID returns a unique Message-ID (without angle brackets) in the domain of from.
@@ -154,19 +153,81 @@ func (m *Message) Build(cfgFrom, cfgName string) ([]byte, error) {
 		h("X-Auto-Response-Suppress", "All")
 	}
 	h("MIME-Version", "1.0")
-	if m.HTML == "" {
-		h("Content-Type", "text/plain; charset=utf-8")
-		h("Content-Transfer-Encoding", "quoted-printable")
-		b.WriteString("\r\n")
-		if err := writeQP(&b, m.Text); err != nil {
-			return nil, err
+	bodyHeader, body, err := m.bodyPart()
+	if err != nil {
+		return nil, err
+	}
+	if len(m.Attachments) == 0 {
+		for _, k := range []string{"Content-Type", "Content-Transfer-Encoding"} {
+			h(k, bodyHeader.Get(k))
 		}
+		b.WriteString("\r\n")
+		b.Write(body)
 		return b.Bytes(), nil
 	}
-	if err := m.writeMultipart(&b); err != nil {
+	mixed := multipart.NewWriter(&b)
+	b.WriteString("Content-Type: multipart/mixed; boundary=\"" + mixed.Boundary() + "\"\r\n\r\n")
+	bw, err := mixed.CreatePart(bodyHeader)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := bw.Write(body); err != nil {
+		return nil, err
+	}
+	for _, at := range m.Attachments {
+		ct := strings.TrimSpace(oneLine(at.ContentType))
+		if _, _, err := mime.ParseMediaType(ct); ct == "" || err != nil {
+			ct = "application/octet-stream"
+		}
+		name := strings.TrimSpace(oneLine(at.Name))
+		if name == "" {
+			name = "attachment"
+		}
+		aw, err := mixed.CreatePart(textproto.MIMEHeader{
+			"Content-Type":              {ct},
+			"Content-Transfer-Encoding": {"base64"},
+			"Content-Disposition":       {mime.FormatMediaType("attachment", map[string]string{"filename": name})},
+		})
+		if err != nil {
+			return nil, err
+		}
+		if err := writeBase64(aw, at.Data); err != nil {
+			return nil, err
+		}
+	}
+	if err := mixed.Close(); err != nil {
 		return nil, err
 	}
 	return b.Bytes(), nil
+}
+
+// bodyPart renders the message body: its content headers, and the content (plain text, or text + HTML).
+func (m *Message) bodyPart() (textproto.MIMEHeader, []byte, error) {
+	var b bytes.Buffer
+	if m.HTML == "" {
+		if err := writeQP(&b, m.Text); err != nil {
+			return nil, nil, err
+		}
+		return textproto.MIMEHeader{"Content-Type": {"text/plain; charset=utf-8"}, "Content-Transfer-Encoding": {"quoted-printable"}}, b.Bytes(), nil
+	}
+	boundary, err := m.writeAlternative(&b)
+	if err != nil {
+		return nil, nil, err
+	}
+	return textproto.MIMEHeader{"Content-Type": {`multipart/alternative; boundary="` + boundary + `"`}}, b.Bytes(), nil
+}
+
+// writeBase64 writes data base64-encoded in lines of 76 characters.
+func writeBase64(w io.Writer, data []byte) error {
+	enc := base64.StdEncoding.EncodeToString(data)
+	for len(enc) > 76 {
+		if _, err := io.WriteString(w, enc[:76]+"\r\n"); err != nil {
+			return err
+		}
+		enc = enc[76:]
+	}
+	_, err := io.WriteString(w, enc+"\r\n")
+	return err
 }
 
 func crlf(s string) string {
@@ -181,37 +242,36 @@ func writeQP(w io.Writer, text string) error {
 	return qp.Close()
 }
 
-// writeMultipart writes the Content-Type header, the blank line, and the body of a text + HTML message:
-// multipart/alternative (text/plain, then the HTML, wrapped in multipart/related with its inline images).
-func (m *Message) writeMultipart(b *bytes.Buffer) error {
+// writeAlternative writes the body of a text + HTML message and returns its boundary: multipart/alternative
+// (text/plain, then the HTML, wrapped in multipart/related with its inline images).
+func (m *Message) writeAlternative(b *bytes.Buffer) (string, error) {
 	alt := multipart.NewWriter(b)
-	b.WriteString("Content-Type: multipart/alternative; boundary=\"" + alt.Boundary() + "\"\r\n\r\n")
 	tw, err := alt.CreatePart(textproto.MIMEHeader{"Content-Type": {"text/plain; charset=utf-8"}, "Content-Transfer-Encoding": {"quoted-printable"}})
 	if err != nil {
-		return err
+		return "", err
 	}
 	if err := writeQP(tw, m.Text); err != nil {
-		return err
+		return "", err
 	}
 	htmlHeader := textproto.MIMEHeader{"Content-Type": {"text/html; charset=utf-8"}, "Content-Transfer-Encoding": {"quoted-printable"}}
 	if len(m.Inline) == 0 {
 		hw, err := alt.CreatePart(htmlHeader)
 		if err != nil {
-			return err
+			return "", err
 		}
 		if err := writeQP(hw, m.HTML); err != nil {
-			return err
+			return "", err
 		}
-		return alt.Close()
+		return alt.Boundary(), alt.Close()
 	}
 	var rel bytes.Buffer
 	rw := multipart.NewWriter(&rel)
 	hw, err := rw.CreatePart(htmlHeader)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if err := writeQP(hw, m.HTML); err != nil {
-		return err
+		return "", err
 	}
 	for _, in := range m.Inline {
 		iw, err := rw.CreatePart(textproto.MIMEHeader{
@@ -221,45 +281,21 @@ func (m *Message) writeMultipart(b *bytes.Buffer) error {
 			"Content-Disposition":       {mime.FormatMediaType("inline", map[string]string{"filename": in.Name})},
 		})
 		if err != nil {
-			return err
+			return "", err
 		}
-		enc := base64.StdEncoding.EncodeToString(in.Data)
-		for len(enc) > 76 {
-			if _, err := io.WriteString(iw, enc[:76]+"\r\n"); err != nil {
-				return err
-			}
-			enc = enc[76:]
-		}
-		if _, err := io.WriteString(iw, enc+"\r\n"); err != nil {
-			return err
+		if err := writeBase64(iw, in.Data); err != nil {
+			return "", err
 		}
 	}
 	if err := rw.Close(); err != nil {
-		return err
+		return "", err
 	}
 	pw, err := alt.CreatePart(textproto.MIMEHeader{"Content-Type": {`multipart/related; boundary="` + rw.Boundary() + `"; type="text/html"`}})
 	if err != nil {
-		return err
+		return "", err
 	}
 	if _, err := pw.Write(rel.Bytes()); err != nil {
-		return err
+		return "", err
 	}
-	return alt.Close()
-}
-
-// SendMessage delivers a message through the configured SMTP server.
-func SendMessage(ctx context.Context, a *app.App, m *Message) error {
-	cfg, password, ok, err := Load(ctx, a)
-	if err != nil {
-		return err
-	}
-	if !ok {
-		return ErrNotConfigured
-	}
-	Brand(ctx, a, m)
-	raw, err := m.Build(cfg.From, cfg.FromName)
-	if err != nil {
-		return err
-	}
-	return SendRaw(ctx, cfg, password, m.Recipients(), raw)
+	return alt.Boundary(), alt.Close()
 }

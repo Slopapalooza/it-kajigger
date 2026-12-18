@@ -274,26 +274,32 @@ func (m *module) sendPortalLink(ctx context.Context, contactID int64, invite boo
 	return m.sendDirect(ctx, []string{email}, subject, body)
 }
 
-// sendDirect sends a message that belongs to no ticket: through a Microsoft 365 mailbox that sends ticket email, else SMTP.
+// sendDirect sends a message that belongs to no ticket by the outgoing email method. While that method is SMTP, a
+// Microsoft 365 mailbox that sends ticket email is preferred, as it was before other methods existed.
 func (m *module) sendDirect(ctx context.Context, to []string, subject, body string) error {
+	msg := &mail.Message{To: to, Subject: subject, Text: body, Auto: true}
+	if s, err := mail.LoadSettings(ctx, m.a); err != nil {
+		return err
+	} else if s.ActiveMethod() != mail.MethodSMTP {
+		return mail.SendMessage(ctx, m.a, msg)
+	}
 	var mbID int64
 	var address string
 	err := m.a.DB.QueryRow(ctx, `select id, address::text from mailboxes where enabled and kind = 'graph' and send_via_graph order by id limit 1`).Scan(&mbID, &address)
-	msg := &mail.Message{To: to, Subject: subject, Text: body, Auto: true}
-	mail.Brand(ctx, m.a, msg)
-	if err == nil {
-		g, err := m.graphFor(ctx, mbID)
-		if err != nil {
-			return err
-		}
-		s, _ := loadEmailSettings(ctx, m.a)
-		raw, err := msg.Build(address, s.FromName)
-		if err != nil {
-			return err
-		}
-		return g.SendMIME(ctx, raw)
+	if err != nil {
+		return mail.SendMessage(ctx, m.a, msg)
 	}
-	return mail.SendMessage(ctx, m.a, msg)
+	mail.Brand(ctx, m.a, msg)
+	g, err := m.graphFor(ctx, mbID)
+	if err != nil {
+		return err
+	}
+	s, _ := loadEmailSettings(ctx, m.a)
+	raw, err := msg.Build(address, s.FromName)
+	if err != nil {
+		return err
+	}
+	return g.SendMIME(ctx, raw)
 }
 
 func (m *module) startPortalSession(w http.ResponseWriter, r *http.Request, contactID int64) error {
