@@ -1078,7 +1078,7 @@ service talk besides the files above.
 
 | Direction | `type` | Fields |
 |---|---|---|
-| tray to service, first | `hello` | `{ version, features: ["printers"] }`, within 10 seconds of connecting |
+| tray to service, first | `hello` | `{ version, features: ["printers"] }`, within 3 seconds of connecting (10 before agent 0.1.42) |
 | service to tray | `printers_request` | `{ id, request }`. `request` is `{ op: "list" }`, `{ op: "jobs", printer }`, or `{ op: "job_control", printer, job_id, action: "cancel"\|"pause"\|"resume"\|"restart", expect: { document?, submitted? } }` |
 | tray to service | `printers_answer` | `{ id, status: "ok"\|"stale"\|"failed", error, result }` |
 
@@ -1093,7 +1093,8 @@ expected job before it changes it. The service treats every answer as untrusted:
 words only, texts cut to one line, errors to 500 characters.
 
 Limits on the service side: 64 connections, 4 for each user (their newest is asked), and 16 that have not said hello
-yet. An answer counts only from the connection the request went to, and only while the service still waits for it
+yet; when those 16 are taken, the oldest of them is dropped to make room for a new one (agent 0.1.42 and later), so
+connections that say nothing cannot keep the trays out. An answer counts only from the connection the request went to, and only while the service still waits for it
 (list 8 seconds, jobs 15, job control 20); a connection holds at most 16 requests. A write that takes over 10 seconds
 ends the connection, and so do more than 20 frames that answer nothing asked.
 
