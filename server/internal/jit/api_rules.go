@@ -424,6 +424,10 @@ func (m *module) updateRule(w http.ResponseWriter, r *http.Request) error {
 }
 
 // POST /jit/rules/{id}/submit | approve | publish | archive
+// maxDeviceAutoRulesAlone is how many other devices of a client may already have the same automatic device rule,
+// published without a second person, before one more needs a second person (review A2-35).
+const maxDeviceAutoRulesAlone = 2
+
 func (m *module) ruleStep(step string) httpx.Handler {
 	return func(w http.ResponseWriter, r *http.Request) error {
 		id, err := httpx.ID(r, "id")
@@ -443,6 +447,11 @@ func (m *module) ruleStep(step string) httpx.Handler {
 			ContentHash string `json:"content_hash"`
 		}
 		if step == "approve" || step == "publish" {
+			// Approving or publishing a rule makes grants flow, automatically for an automatic rule: a person signed in to
+			// the portal does it, never an API key (D21, review A2-34).
+			if err := humanTech(u, false); err != nil {
+				return err
+			}
 			if err := httpx.Decode(r, &want); err != nil {
 				return err
 			}
@@ -545,9 +554,24 @@ func (m *module) ruleStep(step string) httpx.Handler {
 						}
 					}
 				}
-				if rule.needsSecondPerson() {
+				second := rule.needsSecondPerson()
+				// The same automatic rule published for one device after another reaches what a client-wide rule would,
+				// so past maxDeviceAutoRulesAlone devices of the client it needs the second person too (D17, review A2-35).
+				if !second && rule.ScopeType == "device" && (rule.Action == "auto_approve" || rule.Action == "user_confirm") {
+					var n int
+					if err := tx.QueryRow(ctx, `select count(*) from jit_rules o
+						join jit_rule_revisions ov on ov.rule_id = o.id and ov.revision = o.published_revision
+						where o.id <> $1 and o.state <> 'archived' and o.client_id is not distinct from $2::bigint and ov.approved_by is null
+							and ov.body->>'scope_type' = 'device' and ov.body->>'action' in ('auto_approve', 'user_confirm')
+							and ov.body->'match' = (select body->'match' from jit_rule_revisions where rule_id = $1 and revision = $3)`,
+						id, clientID, revision).Scan(&n); err != nil {
+						return err
+					}
+					second = n >= maxDeviceAutoRulesAlone
+				}
+				if second {
 					if revState != "approved" || approver == nil || slices.Contains(editors, *approver) || (author != nil && *approver == *author) {
-						return httpx.Forbidden("this rule needs approval by a second person with the publish permission first (automatic approval beyond one device, or a rule that overrides another)")
+						return httpx.Forbidden("this rule needs approval by a second person with the publish permission first (automatic approval beyond one device, the same automatic rule on several devices, or a rule that overrides another)")
 					}
 				}
 				// An approval covers the items as they were then: an item edited since needs a new review.

@@ -213,6 +213,59 @@ func TestDeviceDrivenEvents(t *testing.T) {
 	if done != 0 || refusedAudit != 1 {
 		t.Fatalf("renewal audit: done %d, refused %d", done, refusedAudit)
 	}
+
+	// A2-34: an API key cannot lift a stop, accept a changed key, create an exception, change guardrails or settings,
+	// or approve or publish a rule.
+	apiUser := &auth.User{ID: ownerID, Name: "API key", Role: "admin", AllClients: true, ViaAPIKey: true, Perms: map[string]bool{auth.Admin: true}}
+	for name, c := range map[string]func() (int, map[string]any){
+		"resume": func() (int, map[string]any) {
+			return call(t, m.emergency, apiUser, "POST", nil, map[string]any{"action": "resume", "device_id": deviceID})
+		},
+		"resume_technician": func() (int, map[string]any) {
+			return call(t, m.emergency, apiUser, "POST", nil, map[string]any{"action": "resume_technician", "technician_id": ownerID})
+		},
+		"approve-key": func() (int, map[string]any) {
+			return call(t, m.approveKey, apiUser, "POST", map[string]string{"id": fmt.Sprint(deviceID)}, map[string]any{"key_id": "x"})
+		},
+		"exception": func() (int, map[string]any) {
+			return call(t, m.createException, apiUser, "POST", nil, map[string]any{"scope_type": "device", "scope_id": deviceID,
+				"restriction": "require_scan", "sha256": []string{strings.Repeat("cd", 32)}, "justification": "x",
+				"expires_at": time.Now().Add(time.Hour)})
+		},
+		"guardrails": func() (int, map[string]any) {
+			return call(t, m.putGuardrails, apiUser, "PUT", nil, map[string]any{"scope_type": "global", "guardrails": map[string]any{}})
+		},
+		"settings": func() (int, map[string]any) {
+			return call(t, m.putSettings, apiUser, "PUT", nil, map[string]any{"client_id": clientID, "settings": map[string]any{}})
+		},
+		"publish": func() (int, map[string]any) {
+			return call(t, m.ruleStep("publish"), apiUser, "POST", map[string]string{"id": "1"}, map[string]any{"revision": 1, "content_hash": "x"})
+		},
+	} {
+		if st, res := c(); st != 403 || !strings.Contains(fmt.Sprint(res["error"]), "API keys") {
+			t.Fatalf("%s with an API key: %d %v", name, st, res)
+		}
+	}
+
+	// A2-35: the same automatic rule on a third device of the client needs a second person.
+	var thirdDevice int64
+	must(a.DB.QueryRow(ctx, `insert into devices(client_id, machine_id, agent_key_hash, hostname, approval) values($1, $2, '', 'JR-C', 'approved') returning id`,
+		clientID, "jr-c-"+stamp).Scan(&thirdDevice))
+	author := &auth.User{ID: ownerID, Name: "Author", Role: "admin", AllClients: true, SecondFactor: "totp", Perms: map[string]bool{auth.Admin: true}}
+	sum := strings.Repeat("7", 64)
+	for i, dev := range []int64{deviceID, otherDevice, thirdDevice} {
+		code, rule := call(t, m.createRule, author, "POST", nil, map[string]any{"name": fmt.Sprintf("Tool on device %d", i), "scope_type": "device",
+			"scope_id": dev, "kind": "app", "action": "auto_approve", "match": map[string]any{"sha256": []string{sum}, "arguments_exact": ""},
+			"max_seconds": 600})
+		if code != 200 {
+			t.Fatalf("create device rule %d: %d %v", i, code, rule)
+		}
+		code, out := call(t, m.ruleStep("publish"), author, "POST", map[string]string{"id": fmt.Sprint(int64(rule["id"].(float64)))},
+			map[string]any{"revision": rule["revision"], "content_hash": rule["content_hash"]})
+		if want := map[bool]int{true: 403, false: 200}[i == 2]; code != want {
+			t.Fatalf("publish the same automatic rule on device %d: %d %v", i+1, code, out)
+		}
+	}
 }
 
 func must2(_ any, err error) {

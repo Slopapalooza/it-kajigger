@@ -37,6 +37,12 @@ func (m *module) emergency(w http.ResponseWriter, r *http.Request) error {
 	if in.Action != "halt" && m.suspended(ctx, u.ID) {
 		return httpx.Forbidden("you are suspended from admin access; you can only halt")
 	}
+	// Lifting a stop is for a person signed in to the portal; stopping stays open to API keys (D21, review A2-34).
+	if in.Action == "resume" || in.Action == "resume_technician" {
+		if err := humanTech(u, false); err != nil {
+			return err
+		}
+	}
 	switch in.Action {
 	case "halt", "resume":
 		return m.haltAction(w, r, u, in.Action == "halt", in.ClientID, in.DeviceID, in.Reason)

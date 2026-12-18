@@ -65,6 +65,10 @@ func (m *module) putGuardrails(w http.ResponseWriter, r *http.Request) error {
 	if err := httpx.Decode(r, &in); err != nil {
 		return err
 	}
+	// Guardrails bound what rules may allow: changed by a person signed in to the portal (D21, review A2-34).
+	if err := humanTech(auth.From(r.Context()), false); err != nil {
+		return err
+	}
 	if in.ScopeType == "global" {
 		in.ScopeID = 0
 	}
@@ -200,6 +204,11 @@ func (m *module) putSettings(w http.ResponseWriter, r *http.Request) error {
 	}
 	ctx := r.Context()
 	u := auth.From(ctx)
+	// The settings include how long access lasts and what needs a second person: changed by a person signed in to the
+	// portal (D21, review A2-34).
+	if err := humanTech(u, false); err != nil {
+		return err
+	}
 	if err := canScope(u, in.ClientID); err != nil {
 		return err
 	}
@@ -930,6 +939,10 @@ func (m *module) createException(w http.ResponseWriter, r *http.Request) error {
 	if err := httpx.Decode(r, &in); err != nil {
 		return err
 	}
+	// An exception waives a restriction: a person signed in to the portal (D21, review A2-34).
+	if err := humanTech(auth.From(r.Context()), false); err != nil {
+		return err
+	}
 	if !slices.Contains([]string{"require_scan", "deny_unsigned_auto", "deny_on_scan_unavailable", "reputation_malicious"}, in.Restriction) {
 		return httpx.BadRequest("restriction must be require_scan, deny_unsigned_auto, deny_on_scan_unavailable, or reputation_malicious; scan detections, quarantine, and blocklist denies cannot be excepted")
 	}
@@ -1148,6 +1161,10 @@ func (m *module) approveKey(w http.ResponseWriter, r *http.Request) error {
 	}
 	ctx := r.Context()
 	u := auth.From(ctx)
+	// Accepting a changed module key lets grants flow to it: a person signed in to the portal (D21, review A2-34).
+	if err := humanTech(u, false); err != nil {
+		return err
+	}
 	var oldKey, newKey string
 	var clientID int64
 	var heldReport *string
