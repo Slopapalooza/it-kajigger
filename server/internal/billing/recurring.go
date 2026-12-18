@@ -307,6 +307,7 @@ func (m *module) runWorker(ctx context.Context) {
 				}
 			}()
 			rows, err := m.a.DB.Query(ctx, `select id from recurring_invoices where enabled and next_run <= current_date order by next_run limit 200`)
+			m.syncStalePending(ctx)
 			if err != nil {
 				return
 			}

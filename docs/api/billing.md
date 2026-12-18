@@ -88,12 +88,12 @@ payments_pending, unbilled_tickets, unbilled_materials, parts_to_order, purchase
 | POST | `/billing/invoices` | `{client_id*, issue_date?, due_date?, notes?, internal_note?, items: [...]}` -> the invoice (status `draft`). Due date defaults to issue date + the client's or default net days. |
 | PATCH | `/billing/invoices/{id}` | Same fields. Sending `items` replaces all lines; 409 once the invoice has payments. 409 when void. |
 | DELETE | `/billing/invoices/{id}` | Drafts without payments only (409 otherwise; void instead). |
-| POST | `/billing/invoices/{id}/send` | `{email?: bool}` (default true). Draft becomes `sent`. -> `{emailed?, to?, email_error?}`. Emails the link to the client's billing email (else billing/primary contacts) when outgoing email is configured. |
+| POST | `/billing/invoices/{id}/send` | `{email?: bool}` (default true). Draft becomes `sent` (or `paid` when it owes nothing). -> `{emailed?, to?, email_error?}`. Emails the link to the client's billing email (else billing/primary contacts) when outgoing email is configured. |
 | POST | `/billing/invoices/{id}/void` | 409 when it has payments (refund first) or a payment is processing. The time and materials it billed go back to the unbilled list. |
 | POST | `/billing/invoices/{id}/reopen` | Void back to draft, taking its time and materials back. 409 when some of that work has since been billed on another invoice. |
 | POST | `/billing/invoices/{id}/duplicate` | -> `{id}` of a new draft. |
 | POST | `/billing/invoices/{id}/charge` | Charge the client's saved payment method for the balance now. -> `{payment: {status, total_cents, fee_cents, method}}`; 409 when there is no saved method or the invoice is not open; 402 with Stripe's message when the charge fails. |
-| POST | `/billing/invoices/{id}/payments` | Record a payment received outside Stripe: `{amount*, method*: check|cash|bank_transfer|card|ach|other, reference?, note?, paid_at?}` -> the invoice. 400 when more than the balance; 409 for draft or void. |
+| POST | `/billing/invoices/{id}/payments` | Record a payment received outside Stripe: `{amount*, method*: check|cash|bank_transfer|card|ach|other, reference?, note?, paid_at?}` -> the invoice. An online payment that is still processing counts against the balance: 409 `payment_pending` when the amount is more than what remains besides it, 400 when more than the balance, 409 for draft or void. A payment the client is making online at that moment finishes first. |
 
 Item input: `{product_id?, description*, quantity (default 1), unit_price (may be negative for a discount), tax_rate_id?, kind?, ticket_id?, material_id?}`.
 When saving an edited invoice, send each existing line back with its `kind`, `ticket_id`, and `material_id` unchanged:
@@ -116,7 +116,11 @@ reference, note, paid_at, method_detail ({brand, last4, funding} or {bank_name, 
 - `POST /billing/payments/{id}/refund` `{amount?}`: refund all or part of the invoice amount (default: what remains). For an
   online payment this refunds through Stripe, including the matching share of the card fee. -> `{refunded_cents}`.
 
-ACH payments stay `pending` for a few business days and then become `succeeded` or `failed` (Stripe webhook).
+ACH payments stay `pending` for a few business days and then become `succeeded` or `failed` (Stripe webhook). The billing
+worker also asks Stripe about payments that have been pending for more than an hour, at most once an hour each, in
+case a webhook never arrived. A charge of the saved payment method that a technician starts (`charge`, a sweep, an
+agreement, or a recurring invoice run) records them in `created_by_name` and in the audit log; the worker's charges have
+no technician.
 
 ## Ticket materials (part orders)
 
@@ -253,7 +257,9 @@ The client opens `public_url` = `/pay/{key}`. Used by the page:
 - `POST /public/invoices/{key}/sync`: refresh in-flight payments for this invoice from Stripe (call it after the payer returns
   from card or bank verification, then reload the invoice). Attempts abandoned mid-verification are canceled after 15 minutes.
 - `POST /stripe/webhook`: Stripe's endpoint (signature verified). Register `payment_intent.succeeded`, `payment_intent.processing`,
-  `payment_intent.payment_failed`, `payment_intent.canceled`, `charge.refunded`, and `charge.dispute.created`.
+  `payment_intent.payment_failed`, `payment_intent.canceled`, `charge.refunded`, and `charge.dispute.created`. Each event
+  is recorded as processed only once it was handled: when handling fails or the server stops midway, Stripe's retry is
+  processed again.
 
 ## Agreements
 
