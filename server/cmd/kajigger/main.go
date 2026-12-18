@@ -115,6 +115,7 @@ func run() error {
 	if cfg.TrustedProxies != nil {
 		httpx.SetTrustedProxies(cfg.TrustedProxies)
 	}
+	httpx.SetClientIPHeader(cfg.ClientIPHeader)
 	ui := newWebUI(cfg)
 	r := chi.NewRouter()
 	r.Use(middleware.Recoverer, securityHeaders, certs.Middleware, ui.stampBuild, update.MaintenanceGuard(a))

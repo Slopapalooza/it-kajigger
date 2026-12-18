@@ -39,6 +39,7 @@ readonly LE_TERMS=https://letsencrypt.org/repository/
 DIR=""
 HOST_ARG=""
 HTTPS_MODE=""
+PROXY_FROM="" # with --https proxy: local (on this host) or the proxy's address; empty: ask (local without questions)
 VERSION=""
 FIREWALL="" # yes, no, or empty: ask (yes without questions)
 MASTER_KEY_FILE=""
@@ -192,6 +193,10 @@ Options:
                           proxy:   a reverse proxy in front of it handles HTTPS; the server listens on 8080.
                           http:    plain http on port 8080 for now: a test server, or no host name yet.
                           Default: builtin for a host name, http for an IP address.
+  --proxy-address local|ADDRESS
+                          With --https proxy: local when the proxy runs on this host (port 8080 then listens on
+                          127.0.0.1 only), or the IP address the proxy connects from (only it is believed about the
+                          client's address and https). Default: local.
   --dir DIR               The deployment folder. Default: /opt/itkj
   --version X.Y.Z         The release to install. Default: the latest.
   --firewall yes|no       Allow the server's ports in ufw or firewalld when one is active. Default: yes.
@@ -255,6 +260,11 @@ parse_args() {
 		--https)
 			need_value "$@"
 			HTTPS_MODE=${2,,}
+			shift 2
+			;;
+		--proxy-address)
+			need_value "$@"
+			PROXY_FROM=${2,,}
 			shift 2
 			;;
 		--dir)
@@ -374,6 +384,9 @@ parse_args() {
 	done
 	case $HTTPS_MODE in "" | builtin | proxy | http) ;; *) die "--https must be builtin, proxy, or http." ;; esac
 	case $FIREWALL in "" | yes | no) ;; *) die "--firewall must be yes or no." ;; esac
+	if [[ -n $PROXY_FROM ]] && ! valid_proxy "$PROXY_FROM"; then
+		die "--proxy-address must be local or an IP address (or range) such as 192.0.2.10."
+	fi
 	if [[ -n $VERSION && ! $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
 		die "--version must look like 0.1.22."
 	fi
@@ -416,6 +429,8 @@ check_unattended() {
 
 valid_email() { [[ $1 =~ ^[^[:space:]@]+@[^[:space:]@]+\.[^[:space:]@]+$ ]]; }
 
+valid_proxy() { [[ $1 == local || $1 =~ ^[0-9A-Fa-f:.]+(/[0-9]{1,3})?$ ]]; }
+
 valid_http_url() { [[ $1 =~ ^https?://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[^[:space:]]*)?$ ]]; }
 
 # first_line FILE: the file's first line without a trailing carriage return. For secrets: nothing else sees it.
@@ -442,10 +457,13 @@ env_get() {
 }
 
 # env_set FILE KEY VALUE: replaces the first "KEY=" or "# KEY=" line with KEY=VALUE, or appends it. The value goes to
-# awk through its environment, not its command line, so a secret never shows in the process list.
+# awk through its environment, not its command line, so a secret never shows in the process list. It fails, leaving
+# FILE as it was, when the new file cannot be written whole: callers in the optional steps run with errexit off (bash
+# turns it off inside a function called as a condition), and a .env cut short would lose the master key.
 env_set() {
-	local f=$1
-	(
+	local f=$1 lines
+	lines=$(wc -l <"$f") || return 1
+	if ! (
 		umask 077 # the file being replaced may hold secrets: the new one is readable by root only
 		K=$2 V=$3 awk '
 			BEGIN { k = ENVIRON["K"]; v = ENVIRON["V"]; done = 0 }
@@ -453,18 +471,38 @@ env_set() {
 			{ print }
 			END { if (!done) print k "=" v }
 		' "$f" >"$f.tmp"
-	)
-	mv -f "$f.tmp" "$f"
+	) || (($(wc -l <"$f.tmp") < lines)); then
+		rm -f "$f.tmp"
+		warn "Could not write $f (is the disk full?); it was left as it was."
+		return 1
+	fi
+	env_replace "$f"
 }
 
-# env_del FILE KEY: removes every KEY= line.
+# env_del FILE KEY: removes every KEY= line, or fails and leaves FILE as it was.
 env_del() {
-	local f=$1
-	(
+	local f=$1 lines
+	lines=$(K=$2 awk '$0 !~ ("^" ENVIRON["K"] "=")' "$f" | wc -l) || return 1
+	if ! (
 		umask 077
 		K=$2 awk '$0 !~ ("^" ENVIRON["K"] "=")' "$f" >"$f.tmp"
-	)
-	mv -f "$f.tmp" "$f"
+	) || (($(wc -l <"$f.tmp") != lines)); then
+		rm -f "$f.tmp"
+		warn "Could not write $f (is the disk full?); it was left as it was."
+		return 1
+	fi
+	env_replace "$f"
+}
+
+# env_replace FILE: puts FILE.tmp in FILE's place, on disk first, so a power loss leaves the old file or the new one.
+env_replace() {
+	local f=$1
+	sync "$f.tmp" 2>/dev/null || sync
+	if ! mv -f "$f.tmp" "$f"; then
+		rm -f "$f.tmp"
+		return 1
+	fi
+	sync "$(dirname "$f")" 2>/dev/null || sync
 }
 
 download() { # download URL DEST [WHAT IT MEANS WHEN THE FILE IS NOT THERE]
@@ -693,6 +731,24 @@ EOF
 		HTTP_PORT=8080 HTTPS_PORT=127.0.0.1:8443 PUBLIC_URL="https://$HOST${URL_PORT:+:$URL_PORT}"
 		if [[ $URL_PORT == 443 ]]; then PUBLIC_URL="https://$HOST"; fi
 		OPEN_PORTS=()
+		if [[ -z $PROXY_FROM ]]; then
+			PROXY_FROM=local
+			if ((INTERACTIVE)); then
+				cat >/dev/tty <<'EOF'
+
+Where does the reverse proxy run?
+  local    On this host. The server's plain http port 8080 then listens on 127.0.0.1 only, so nothing reaches
+           the server around the proxy.
+  ADDRESS  On another host: the IP address it connects from. Only that address is believed about the client's
+           address and https; port 8080 is open on this host for it.
+EOF
+				while :; do
+					ask "Proxy" local
+					PROXY_FROM=${REPLY,,}
+					if valid_proxy "$PROXY_FROM"; then break; fi
+				done
+			fi
+		fi
 		;;
 	http)
 		HTTP_PORT=${URL_PORT:-8080}
@@ -755,7 +811,7 @@ Ready to install:
   Release          ${VERSION:-the latest}
   Folder           $DIR
   Server address   $PUBLIC_URL
-  HTTPS            $HTTPS_MODE
+  HTTPS            $HTTPS_MODE${PROXY_FROM:+ (proxy: $PROXY_FROM)}
 EOF
 	if [[ -n $FW && ${#OPEN_PORTS[@]} -gt 0 ]]; then printf '  %-16s %s\n' "$FW" "$fw" >/dev/tty; fi
 	{
@@ -1529,6 +1585,17 @@ check_ports_free() {
 	done
 }
 
+# published_http_port: KAJIGGER_PORT for a new install. Behind a proxy on this host, plain http listens on 127.0.0.1
+# only: Docker publishes ports past ufw and firewalld, so otherwise it would be reachable around the proxy. Not when
+# ITKJ Remote's servers run here too, since they reach the server through the host's bridge address.
+published_http_port() {
+	if [[ $HTTPS_MODE == proxy && $PROXY_FROM == local && $REMOTE != yes ]]; then
+		printf '127.0.0.1:%s\n' "$HTTP_PORT"
+	else
+		printf '%s\n' "$HTTP_PORT"
+	fi
+}
+
 write_files() {
 	local env="$TMP/env" key
 	if [[ ! -d $DIR ]]; then
@@ -1563,8 +1630,14 @@ write_files() {
 	env_set "$env" KAJIGGER_MASTER_KEY "$key"
 	key=""
 	env_set "$env" KAJIGGER_PUBLIC_URL "$PUBLIC_URL"
-	env_set "$env" KAJIGGER_PORT "$HTTP_PORT"
+	env_set "$env" KAJIGGER_PORT "$(published_http_port)"
 	if [[ -n $HTTPS_PORT ]]; then env_set "$env" KAJIGGER_HTTPS_PORT "$HTTPS_PORT"; fi
+	# Whose forwarding headers (the client's address, https) the server believes: nobody's without a proxy, so a
+	# client Docker hands over from its bridge gateway cannot choose them; the proxy's when it runs on another host.
+	case $HTTPS_MODE in
+	builtin | http) env_set "$env" KAJIGGER_TRUSTED_PROXIES none ;;
+	proxy) if [[ $PROXY_FROM != local ]]; then env_set "$env" KAJIGGER_TRUSTED_PROXIES "$PROXY_FROM"; fi ;;
+	esac
 	(
 		umask 077
 		cp "$env" "$DIR/.env.new"
@@ -1875,6 +1948,13 @@ EOF
 
 install_remote() {
 	local rd=$DIR/remote port i logs
+	port=$(env_get "$DIR/.env" KAJIGGER_PORT)
+	if [[ $port == 127.0.0.1:* ]]; then
+		warn "ITKJ Remote's servers reach the server on port ${port##*:} of this host, which listens on 127.0.0.1 only" \
+			"(KAJIGGER_PORT in $DIR/.env). To run them here, set KAJIGGER_PORT=${port##*:} there, allow that port only from" \
+			"the proxy in a firewall in front of this host (Docker publishes past ufw and firewalld), and run the script again."
+		return 1
+	fi
 	if ! remote_source; then return 1; fi
 	install -d -m 0755 "$rd"
 	if [[ ! -f $rd/.env ]]; then
@@ -1893,7 +1973,7 @@ install_remote() {
 
 	# The server reads the rendezvous server's public key and hands it to devices and viewers.
 	if [[ $(env_get "$DIR/.env" KAJIGGER_REMOTE_KEY_FILE) != "$REMOTE_KEY_IN" ]]; then
-		env_set "$DIR/.env" KAJIGGER_REMOTE_KEY_FILE "$REMOTE_KEY_IN"
+		if ! env_set "$DIR/.env" KAJIGGER_REMOTE_KEY_FILE "$REMOTE_KEY_IN"; then return 1; fi
 	fi
 	write_override
 	if ! opt_run "Restarting the server with ITKJ Remote's key" dc up -d || ! refresh_updater || ! server_answers 120; then
@@ -2199,10 +2279,10 @@ install_netbox() {
 	NB_KEY="" NB_TOKEN="" NB_PASSWORD=""
 
 	# The first-start secrets are not needed again: NetBox keeps only a hash of the token, IT-Kajigger seals it.
-	env_del "$nd/itkj/netbox.env" SUPERUSER_PASSWORD
-	env_del "$nd/itkj/netbox.env" SUPERUSER_API_KEY
-	env_del "$nd/itkj/netbox.env" SUPERUSER_API_TOKEN
-	env_set "$nd/itkj/netbox.env" SKIP_SUPERUSER true
+	if ! env_del "$nd/itkj/netbox.env" SUPERUSER_PASSWORD || ! env_del "$nd/itkj/netbox.env" SUPERUSER_API_KEY ||
+		! env_del "$nd/itkj/netbox.env" SUPERUSER_API_TOKEN || ! env_set "$nd/itkj/netbox.env" SKIP_SUPERUSER true; then
+		return 1
+	fi
 	if ! opt_run "Restarting NetBox without its first-start settings" ndc up -d || ! netbox_healthy 600; then
 		warn "NetBox did not come back after its restart." "See: cd $nd && docker compose logs netbox"
 		return 1
@@ -2431,8 +2511,17 @@ summary() {
 		fi
 		;;
 	proxy)
-		next_item "Point the reverse proxy at http://<this host>:8080. It must allow WebSocket upgrades on" \
-			"/agent/v1/ws, and pass /remote/v1/ to the server for remote access (README, \"Install\")."
+		if [[ $(published_http_port) == 127.0.0.1:* ]]; then
+			next_item "Point the reverse proxy at http://127.0.0.1:8080. It must set or append X-Forwarded-For, set" \
+				"X-Forwarded-Proto, allow WebSocket upgrades on /agent/v1/ws, and pass /remote/v1/ to the server for" \
+				"remote access (README, \"Install\")."
+		else
+			next_item "Point the reverse proxy at http://<this host>:8080. It must set or append X-Forwarded-For, set" \
+				"X-Forwarded-Proto, allow WebSocket upgrades on /agent/v1/ws, and pass /remote/v1/ to the server for" \
+				"remote access (README, \"Install\")."
+			next_item "Port 8080 is plain http on every address of this host, and Docker publishes it past ufw and" \
+				"firewalld: allow it only from the proxy in a firewall in front of this host."
+		fi
 		;;
 	http)
 		next_item "This is plain http. For production, give the server a DNS name and get a certificate in" \

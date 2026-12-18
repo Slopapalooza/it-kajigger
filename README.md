@@ -376,6 +376,21 @@ A reverse proxy must allow WebSocket upgrades on `/agent/v1/ws`, pass `/remote/v
 access is used, and keep `itkj-remote-viewer:` in `frame-src` if it sets its own Content-Security-Policy. A proxy on
 the same host that uses port 443 needs `KAJIGGER_HTTPS_PORT=127.0.0.1:8443` in `.env`, or the server cannot start.
 
+The server takes the client's address (sign-in limits, the audit log) and whether the request came over https from
+the proxy's forwarding headers, and only from the addresses in `KAJIGGER_TRUSTED_PROXIES`:
+
+- The proxy must set or append `X-Forwarded-For` and set `X-Forwarded-Proto`. A proxy that sets only `X-Real-IP`
+  passes a client's own `X-Forwarded-For` along, which lets the client choose its address: for one like that, set
+  `KAJIGGER_CLIENT_IP_HEADER=x-real-ip`.
+- Without a proxy, set `KAJIGGER_TRUSTED_PROXIES=none`. With a proxy on another host, set its address. Left empty,
+  every private address is trusted, which suits a proxy on the same host but also believes clients that Docker hands
+  over from its bridge gateway (IPv6 clients of a host with an AAAA record, for example); the server logs a warning
+  the first time that happens. The install script sets it for new installs.
+- With a proxy on the same host, `KAJIGGER_PORT=127.0.0.1:8080` keeps plain http off the network. Docker publishes
+  ports past ufw and firewalld, so a host firewall does not close it. The install script does this for `--https proxy`
+  (`--proxy-address local`, the default) unless ITKJ Remote's servers run on the host too, which reach the server
+  through that port.
+
 ## Develop
 
 ```sh

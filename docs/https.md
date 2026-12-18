@@ -32,6 +32,15 @@ certificate exists it answers with a self-signed stand-in, so browsers warn but 
 With a reverse proxy on the same host that uses port 443 itself, set `KAJIGGER_HTTPS_PORT=127.0.0.1:8443` in `.env`.
 Otherwise Docker cannot give the port to both, and the server does not start.
 
+Without a reverse proxy, set `KAJIGGER_TRUSTED_PROXIES=none` in `.env` (the install script does for `--https builtin`
+and `http`). Left empty, the server believes `X-Forwarded-For` and `X-Forwarded-Proto` from every private address, and
+Docker hands some clients to the container from its bridge gateway, a private address: IPv6 clients of a host with an
+AAAA record when the container network has no IPv6, and connections from the host itself. Such a client could then
+choose the address the audit log and the sign-in limits see, and make a plain http request count as https. With
+`none` they cannot; they still all share the gateway's address, so a host with an AAAA record is better served by
+IPv6 on the Docker network, or no AAAA record. The server logs a warning the first time it believes a forwarding header
+while the setting is empty. Behind a proxy, see the README ("After installing") for the headers it must send.
+
 For the DNS check, create a Cloudflare API token from the "Edit zone DNS" template and limit it to the zone that
 holds the names. IT-Kajigger stores it encrypted, adds a TXT record for each name, and removes it when the CA is done.
 

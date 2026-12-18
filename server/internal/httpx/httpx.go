@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5"
@@ -160,8 +161,17 @@ func QInt64(r *http.Request, name string) (int64, bool) {
 
 // trustedProxies are the networks whose X-Forwarded-For and X-Real-IP headers ClientIP believes. Set once at
 // startup (SetTrustedProxies); by default the loopback, private and link-local ranges, where a reverse proxy on the
-// same host or Docker network connects from.
-var trustedProxies = DefaultTrustedProxies()
+// same host or Docker network connects from. proxiesDefault says the default is in use (KAJIGGER_TRUSTED_PROXIES
+// is not set): then the first forwarding header believed is logged, since without a proxy anyone reaching the
+// server through Docker's bridge gateway (IPv6 clients, for example) is believed too.
+var (
+	trustedProxies = DefaultTrustedProxies()
+	proxiesDefault = true
+	warnDefault    sync.Once
+	// realIPOnly (KAJIGGER_CLIENT_IP_HEADER=x-real-ip) believes X-Real-IP alone, for a proxy that sets it but passes a
+	// client's own X-Forwarded-For along.
+	realIPOnly bool
+)
 
 // DefaultTrustedProxies returns the loopback, private (RFC 1918, unique local) and link-local networks.
 func DefaultTrustedProxies() []*net.IPNet {
@@ -175,7 +185,25 @@ func DefaultTrustedProxies() []*net.IPNet {
 
 // SetTrustedProxies replaces the trusted proxy networks. An empty list trusts no forwarding headers at all.
 // Call it before serving.
-func SetTrustedProxies(nets []*net.IPNet) { trustedProxies = nets }
+func SetTrustedProxies(nets []*net.IPNet) {
+	trustedProxies = nets
+	proxiesDefault = false
+}
+
+// SetClientIPHeader names the header that carries the client's address behind a trusted proxy: "x-real-ip" for
+// X-Real-IP only; anything else for X-Forwarded-For, or X-Real-IP when there is none. Call it before serving.
+func SetClientIPHeader(h string) { realIPOnly = strings.EqualFold(strings.TrimSpace(h), "x-real-ip") }
+
+// believed notes that a forwarding header from peer was taken: logged once when the default trusted ranges are in use.
+func believed(peer net.IP, header string) {
+	if !proxiesDefault {
+		return
+	}
+	warnDefault.Do(func() {
+		slog.Warn("believing forwarding headers from a private address because KAJIGGER_TRUSTED_PROXIES is not set; "+
+			"set it to the reverse proxy's address, or to none when there is no proxy (docs/https.md)", "from", peer.String(), "header", header)
+	})
+}
 
 func trustedProxy(ip net.IP) bool {
 	for _, n := range trustedProxies {
@@ -210,13 +238,19 @@ func RequestIsHTTPS(r *http.Request) bool {
 	if i := strings.LastIndexByte(last, ','); i >= 0 {
 		last = last[i+1:]
 	}
-	return strings.EqualFold(strings.TrimSpace(last), "https")
+	https := strings.EqualFold(strings.TrimSpace(last), "https")
+	if https {
+		believed(peer, "X-Forwarded-Proto")
+	}
+	return https
 }
 
 // ClientIP returns the caller's address. Forwarding headers count only when the connection comes from a trusted
 // proxy; otherwise anyone could choose their own address and slip past the per-address sign-in limits. Behind
 // proxies, the client is the right-most X-Forwarded-For entry that is not itself a trusted proxy (entries further
-// left are whatever the client sent), or X-Real-IP when there is no X-Forwarded-For.
+// left are whatever the client sent), or X-Real-IP when there is no X-Forwarded-For. So the proxy must set or append
+// X-Forwarded-For; one that sets only X-Real-IP passes a client's own X-Forwarded-For along, and then
+// KAJIGGER_CLIENT_IP_HEADER=x-real-ip (SetClientIPHeader) makes X-Real-IP the only header believed.
 func ClientIP(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
@@ -226,7 +260,15 @@ func ClientIP(r *http.Request) string {
 	if peer == nil || !trustedProxy(peer) {
 		return host
 	}
+	if realIPOnly {
+		if ip := net.ParseIP(strings.TrimSpace(r.Header.Get("X-Real-IP"))); ip != nil {
+			believed(peer, "X-Real-IP")
+			return ip.String()
+		}
+		return host
+	}
 	if xff := r.Header.Values("X-Forwarded-For"); len(xff) > 0 {
+		believed(peer, "X-Forwarded-For")
 		hops := strings.Split(strings.Join(xff, ","), ",")
 		for i := len(hops) - 1; i >= 0; i-- {
 			ip := net.ParseIP(strings.TrimSpace(hops[i]))
@@ -239,6 +281,7 @@ func ClientIP(r *http.Request) string {
 		}
 	}
 	if ip := net.ParseIP(strings.TrimSpace(r.Header.Get("X-Real-IP"))); ip != nil {
+		believed(peer, "X-Real-IP")
 		return ip.String()
 	}
 	return host
