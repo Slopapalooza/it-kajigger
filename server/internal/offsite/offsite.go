@@ -14,7 +14,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"regexp"
 	"strings"
+	"syscall"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -80,6 +83,37 @@ type Target interface {
 	Close() error
 }
 
+// bucketName is the characters S3 and the S3-compatible stores allow in a bucket name. Holding to them also keeps
+// the name from changing a request's host or path: the default address style puts the bucket in front of the host.
+var bucketName = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$`)
+
+// bucketProblem says what is wrong with a bucket name, or "" when nothing is.
+func bucketProblem(b string) string {
+	if !bucketName.MatchString(b) {
+		return "the bucket name may contain only letters, digits, dots, hyphens, and underscores, and must start and end with a letter or digit"
+	}
+	return ""
+}
+
+// dialer connects to a target. Administrators choose the address, and it may be on the server's own network, so
+// private and loopback addresses are allowed. Link-local addresses (169.254.0.0/16 and fe80::/10) are refused: cloud
+// hosts answer metadata requests there, and no storage lives there. The check runs on the address actually dialed,
+// after the host name is looked up.
+func dialer() *net.Dialer {
+	return &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second, Control: refuseLinkLocal}
+}
+
+func refuseLinkLocal(_, address string, _ syscall.RawConn) error {
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		return err
+	}
+	if ip := net.ParseIP(host); ip != nil && (ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast()) {
+		return fmt.Errorf("%s is a link-local address, where no off-host storage lives", host)
+	}
+	return nil
+}
+
 // Check reports what is missing from settings before a connection is tried ("" when nothing).
 func Check(cfg release.Offsite) string {
 	switch cfg.Kind {
@@ -89,6 +123,8 @@ func Check(cfg release.Offsite) string {
 			return "the endpoint is needed"
 		case cfg.Bucket == "":
 			return "the bucket is needed"
+		case bucketProblem(cfg.Bucket) != "":
+			return bucketProblem(cfg.Bucket)
 		}
 	case release.OffsiteSFTP:
 		switch {

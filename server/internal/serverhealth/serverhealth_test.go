@@ -71,6 +71,26 @@ func TestParseCgroup(t *testing.T) {
 
 func ptr[T any](v T) *T { return &v }
 
+func TestCounterDuration(t *testing.T) {
+	const most = time.Duration(1<<63 - 1)
+	for _, c := range []struct {
+		n    uint64
+		unit time.Duration
+		want time.Duration
+	}{
+		{1500, time.Microsecond, 1500 * time.Microsecond},
+		{42, time.Nanosecond, 42},
+		{1 << 63, time.Nanosecond, most},          // above int64
+		{1<<63 - 1, time.Nanosecond, most},        // the largest that fits
+		{1 << 60, time.Microsecond, most},         // fits as a count, not in microseconds
+		{18446744073709551615, time.Second, most}, // the largest uint64
+	} {
+		if got := counterDuration(c.n, c.unit); got != c.want || got < 0 {
+			t.Errorf("counterDuration(%d, %v) = %v, want %v", c.n, c.unit, got, c.want)
+		}
+	}
+}
+
 func TestAverageNeedsHistory(t *testing.T) {
 	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
 	var pts []sample

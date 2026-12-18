@@ -131,7 +131,7 @@ func readCgroupV2(dir string) (*cgroupInfo, error) {
 	}
 	if s, err := readText(filepath.Join(dir, "cpu.stat")); err == nil {
 		if usec, ok := parseField(s, "usage_usec"); ok {
-			c.cpuUsage, c.hasCPU = time.Duration(usec)*time.Microsecond, true
+			c.cpuUsage, c.hasCPU = counterDuration(usec, time.Microsecond), true
 		}
 	}
 	return c, nil
@@ -167,7 +167,7 @@ func readCgroupV1() (*cgroupInfo, error) {
 	}
 	if s, err := readText("/sys/fs/cgroup/cpuacct/cpuacct.usage"); err == nil {
 		if ns, err := strconv.ParseUint(strings.TrimSpace(s), 10, 64); err == nil {
-			c.cpuUsage, c.hasCPU = time.Duration(ns), true
+			c.cpuUsage, c.hasCPU = counterDuration(ns, time.Nanosecond), true
 		}
 	}
 	return c, nil

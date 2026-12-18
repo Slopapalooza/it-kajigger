@@ -2,8 +2,10 @@ package serverhealth
 
 import (
 	"errors"
+	"math"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // The readers of Linux's /proc and cgroup files. They take the file's text, so they are tested on any system.
@@ -167,4 +169,17 @@ func parseField(s, key string) (uint64, bool) {
 		return n, err == nil
 	}
 	return 0, false
+}
+
+// counterDuration turns a CPU time counter in units into a Duration, stopping at the largest Duration instead of
+// wrapping around to a negative one.
+func counterDuration(n uint64, unit time.Duration) time.Duration {
+	if n > math.MaxInt64 {
+		return math.MaxInt64
+	}
+	d := time.Duration(n)
+	if unit > 1 && d > math.MaxInt64/unit {
+		return math.MaxInt64
+	}
+	return d * unit
 }

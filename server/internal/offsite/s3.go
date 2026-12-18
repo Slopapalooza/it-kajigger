@@ -44,6 +44,9 @@ func newS3(cfg release.Offsite, sec Secret) (*s3Target, error) {
 	if err != nil || (base.Scheme != "https" && base.Scheme != "http") || base.Host == "" || base.Path != "" || base.RawQuery != "" {
 		return nil, errors.New("the endpoint must be an address like https://storage.example.com")
 	}
+	if p := bucketProblem(cfg.Bucket); p != "" {
+		return nil, errors.New(p)
+	}
 	if sec.AccessKey == "" || sec.SecretKey == "" {
 		return nil, errors.New("the access key and secret key are needed")
 	}
@@ -52,7 +55,8 @@ func newS3(cfg release.Offsite, sec Secret) (*s3Target, error) {
 		region = "us-east-1"
 	}
 	return &s3Target{
-		client:    &http.Client{Transport: &http.Transport{Proxy: http.ProxyFromEnvironment, ResponseHeaderTimeout: 2 * time.Minute, TLSHandshakeTimeout: 30 * time.Second}},
+		client: &http.Client{Transport: &http.Transport{Proxy: http.ProxyFromEnvironment, DialContext: dialer().DialContext,
+			ResponseHeaderTimeout: 2 * time.Minute, TLSHandshakeTimeout: 30 * time.Second}},
 		base:      base,
 		region:    region,
 		bucket:    cfg.Bucket,

@@ -104,7 +104,7 @@ func dialSFTP(ctx context.Context, cfg release.Offsite, sec Secret, seen *ssh.Pu
 		port = 22
 	}
 	addr := net.JoinHostPort(cfg.Host, strconv.Itoa(port))
-	d := net.Dialer{Timeout: 30 * time.Second}
+	d := dialer()
 	raw, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return nil, fmt.Errorf("cannot reach %s: %w", addr, err)
@@ -155,7 +155,7 @@ func HostKeyOf(ctx context.Context, cfg release.Offsite) (key, fingerprint strin
 		port = 22
 	}
 	addr := net.JoinHostPort(cfg.Host, strconv.Itoa(port))
-	d := net.Dialer{Timeout: 30 * time.Second}
+	d := dialer()
 	raw, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return "", "", fmt.Errorf("cannot reach %s: %w", addr, err)

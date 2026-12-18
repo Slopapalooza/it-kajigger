@@ -95,7 +95,7 @@ function fnv(bytes: Uint8Array, seed: number) {
   }
   return a.toString(16).padStart(8, "0") + b.toString(16).padStart(8, "0");
 }
-const sessionKey = Math.floor(Math.random() * 0x7fffffff);
+const sessionKey = crypto.getRandomValues(new Uint32Array(1))[0]! & 0x7fffffff;
 function fingerprint(v: Val, masked: boolean) {
   const bytes = new Uint8Array([...dword(v.ty), ...v.data]);
   return masked ? `k1:${fnv(bytes, sessionKey)}` : `s1:${fnv(bytes, 0)}${fnv(bytes, 7)}`;

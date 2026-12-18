@@ -263,4 +263,39 @@ func TestLabelsAndChecks(t *testing.T) {
 	if Check(release.Offsite{Kind: release.OffsiteSFTP, Host: "h", User: "u", Port: 22, Folder: "../etc"}) == "" {
 		t.Error("a folder with .. was accepted")
 	}
+	for _, b := range []string{"b", "itkj", "itkj-backups.2026", "Legacy_Bucket"} {
+		if p := Check(release.Offsite{Kind: release.OffsiteS3, Endpoint: "https://s.example.com", Bucket: b}); p != "" {
+			t.Errorf("bucket %q refused: %s", b, p)
+		}
+	}
+	// Anything that could change the request's host or path in either address style.
+	for _, b := range []string{"evil.com/", "x@evil.com", "a:443", "a#b", "a?b", "a b", "-a", "a.", "a%2f"} {
+		if Check(release.Offsite{Kind: release.OffsiteS3, Endpoint: "https://s.example.com", Bucket: b}) == "" {
+			t.Errorf("bucket %q accepted", b)
+		}
+		if _, err := newS3(release.Offsite{Kind: release.OffsiteS3, Endpoint: "https://s.example.com", Bucket: b}, Secret{AccessKey: "a", SecretKey: "s"}); err == nil {
+			t.Errorf("newS3 took bucket %q", b)
+		}
+	}
+}
+
+func TestLinkLocalAddressesAreRefused(t *testing.T) {
+	for _, a := range []string{"169.254.169.254:80", "[fe80::1]:22", "[ff02::1]:22"} {
+		if err := refuseLinkLocal("tcp", a, nil); err == nil || !strings.Contains(err.Error(), "link-local") {
+			t.Errorf("%s: %v", a, err)
+		}
+	}
+	for _, a := range []string{"127.0.0.1:9000", "10.1.2.3:443", "192.168.1.20:22", "[::1]:443", "203.0.113.7:443"} {
+		if err := refuseLinkLocal("tcp", a, nil); err != nil {
+			t.Errorf("%s refused: %v", a, err)
+		}
+	}
+	// Through the S3 client: refused before anything is sent.
+	s, err := newS3(release.Offsite{Kind: release.OffsiteS3, Endpoint: "http://169.254.169.254", Bucket: "b", PathStyle: true}, Secret{AccessKey: "a", SecretKey: "s"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.List(context.Background()); err == nil || !strings.Contains(err.Error(), "link-local") {
+		t.Errorf("metadata address: %v", err)
+	}
 }
