@@ -957,6 +957,21 @@ machine as someone else who has the code.
 - No administrator access: the technician cannot answer User Account Control prompts or work in windows that run as
   administrator. That is stage 3 of the plan, with its own security review.
 
+## Code review of 2026-12-18: server fixes
+
+The review's file is `C-remote.md` (findings C-01 to C-22) in the review folder. What the server does now:
+
+| Finding | What changed |
+|---|---|
+| C-01, C-03: a session remembered at most 32 connections, and only those were closed when it ended; a guest session's list of second viewers to close filled up the same way | The heartbeat answer names every connection the module lists that has belonged to no live session for 60 seconds, for as long as the module lists it: a connection no report tied to a session, one left over after a session ended, one a full list left out. A connection of a live session is never named, even if an earlier session had the same number. A session that already has 32 connections closes the next one rather than leaving it out. A closed second viewer's number leaves the session's list once the module no longer lists it, so the list holds only connections that are still open. |
+| C-02: the heartbeat shared one limit of 120 reports a minute with every other report, and a session's connections were named for only a minute after it ended | Heartbeats (40 a minute), connection reports (120), and file transfer and chat reports (120) each have their own count per device, so a flood of one kind cannot crowd out another. A connection that outlives the first minute is named under the rule above. A support request's heartbeats are answered for an hour after it ends. |
+
+What administrators notice: a technician session still connected when the server closes it at 12 hours is now
+disconnected on the device as well, a minute later; before, the record ended but the connection could stay.
+
+The device-side fixes the review suggests (closing a connection when its token expires, ITKJ Remote Support closing
+every connection when it stops serving) belong to the ITKJ Remote client.
+
 ## Rolling back
 
 Roll back in the reverse order of the upgrade (rendezvous and relay, then the module and viewer release, then

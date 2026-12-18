@@ -686,7 +686,7 @@ func (m *module) withSupportReportCredential(next func(w http.ResponseWriter, r 
 			refuse()
 			return
 		}
-		if !m.reportAuth.devices.allow("support:"+id, remoteReportsPerMinute, now) {
+		if key, limit := reportLimitFor(r, "support:"+id); !m.reportAuth.devices.allow(key, limit, now) {
 			w.Header().Set("Retry-After", "60")
 			remoteReportRefused(w, http.StatusTooManyRequests, "Too many reports from this computer.")
 			return
@@ -698,10 +698,15 @@ func (m *module) withSupportReportCredential(next func(w http.ResponseWriter, r 
 		}
 		var moduleID string
 		var live bool
-		// A request that just ended still gets its heartbeats answered, so the module closes the session's connections.
+		// A request that ended still gets its heartbeats answered for an hour, so the module closes every connection it
+		// still has (remoteHeartbeat); its other reports are taken for 5 minutes.
+		window := "5 minutes"
+		if strings.HasSuffix(r.URL.Path, "/heartbeat") {
+			window = "1 hour"
+		}
 		err = m.a.DB.QueryRow(r.Context(), `select coalesce(module_id, ''),
-				state in ('waiting', 'connected') or (state = 'ended' and ended_at > now() - interval '5 minutes')
-			from remote_support_requests where id = $1::text::uuid`, id).Scan(&moduleID, &live)
+				state in ('waiting', 'connected') or (state = 'ended' and ended_at > now() - $2::text::interval)
+			from remote_support_requests where id = $1::text::uuid`, id, window).Scan(&moduleID, &live)
 		if errors.Is(err, pgx.ErrNoRows) {
 			refuse()
 			return

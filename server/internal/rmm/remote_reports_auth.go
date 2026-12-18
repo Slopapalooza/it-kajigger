@@ -41,9 +41,14 @@ const (
 	remoteReportKeySecret = "remote.report_key" // sealed HMAC key; never returned
 	remoteReportKeyLock   = 727277              // advisory lock: one server creates the key
 	remoteReportMACBytes  = 18                  // 24 characters of base64url
-	// remoteReportsPerMinute bounds what one device may post (heartbeats come every 3 seconds while a
-	// connection is open, plus a few reports per connection).
+	// remoteReportsPerMinute bounds the connection reports one device may post (a few per connection), and
+	// separately its file transfer and chat reports. Each kind has its own count, so a flood of file or chat
+	// reports cannot crowd out the connection reports.
 	remoteReportsPerMinute = 120
+	// remoteHeartbeatsPerMinute bounds one device's heartbeats, which have a count of their own: their answer is
+	// what closes the connections of a session that is over, so no other report may use up their allowance. The
+	// module sends one every 3 seconds while it has a connection (20 a minute).
+	remoteHeartbeatsPerMinute = 40
 	// remoteRefusalsPerMinute bounds answers to requests without a valid credential, per source address.
 	remoteRefusalsPerMinute = 30
 )
@@ -158,6 +163,20 @@ type remoteReportAuthState struct {
 	key      []byte
 	devices  minuteCounter
 	refusals minuteCounter
+	unknown  unknownConns // connections the module lists that belong to no live session (remoteHeartbeat)
+}
+
+// reportLimitFor is the count a report is limited by, and its limit: heartbeats, connection reports, and the
+// rest (file transfer and chat) each have their own, per device or support request (who).
+func reportLimitFor(r *http.Request, who string) (key string, limit int) {
+	switch path := r.URL.Path; {
+	case strings.HasSuffix(path, "/heartbeat"):
+		return "heartbeat:" + who, remoteHeartbeatsPerMinute
+	case strings.HasSuffix(path, "/audit/conn"):
+		return who, remoteReportsPerMinute
+	default:
+		return "other:" + who, remoteReportsPerMinute
+	}
 }
 
 // remoteReportRefused answers a report that is not acted on.
@@ -186,7 +205,7 @@ func (m *module) withRemoteReportCredential(next func(w http.ResponseWriter, r *
 			}
 			return
 		}
-		if !m.reportAuth.devices.allow(strconv.FormatInt(deviceID, 10), remoteReportsPerMinute, now) {
+		if key, limit := reportLimitFor(r, strconv.FormatInt(deviceID, 10)); !m.reportAuth.devices.allow(key, limit, now) {
 			w.Header().Set("Retry-After", "60")
 			remoteReportRefused(w, http.StatusTooManyRequests, "Too many reports from this device.")
 			return
