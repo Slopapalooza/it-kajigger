@@ -353,6 +353,9 @@ func (m *module) createInvoice(w http.ResponseWriter, r *http.Request) error {
 	if err := httpx.Decode(r, &in); err != nil {
 		return err
 	}
+	if err := access.Allowed(r, &in.ClientID, false); err != nil {
+		return err
+	}
 	s, err := m.settings(r.Context())
 	if err != nil {
 		return err

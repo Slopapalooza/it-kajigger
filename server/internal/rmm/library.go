@@ -646,6 +646,9 @@ func (m *module) createToken(w http.ResponseWriter, r *http.Request) error {
 	if in.ClientID <= 0 {
 		return httpx.BadRequest("client_id is required")
 	}
+	if err := access.Allowed(r, &in.ClientID, false); err != nil {
+		return err
+	}
 	if in.DeviceRole == "" {
 		in.DeviceRole = "auto"
 	}

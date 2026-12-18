@@ -358,6 +358,9 @@ func (m *module) updateDevice(w http.ResponseWriter, r *http.Request) error {
 	}
 	if rc, ok := in["client_id"]; ok {
 		_ = json.Unmarshal(rc, &newClient)
+		if err := access.Allowed(r, &newClient, false); err != nil {
+			return err
+		}
 	}
 	// A device that moves to another folder or client gets its admin access policy rebuilt: rules and guardrails are
 	// scoped by folder and client, so the device is marked in the update's own transaction (review W1T3d4-L1). A device

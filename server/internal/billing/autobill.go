@@ -290,6 +290,9 @@ func (m *module) invoiceUnbilled(w http.ResponseWriter, r *http.Request) error {
 	if in.ClientID <= 0 || len(in.TicketIDs)+len(in.TimeEntryIDs)+len(in.MaterialIDs) == 0 {
 		return httpx.BadRequest("choose a client and at least one ticket or material")
 	}
+	if err := access.Allowed(r, &in.ClientID, false); err != nil {
+		return err
+	}
 	ctx := r.Context()
 	s, err := m.settings(ctx)
 	if err != nil {

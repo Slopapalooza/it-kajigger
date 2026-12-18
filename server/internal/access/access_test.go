@@ -304,6 +304,36 @@ func TestBodyCheckIgnoresContentType(t *testing.T) {
 	if string(body) != `{"client_id": 9}` {
 		t.Fatalf("the body must be left for the handler, got %q", body)
 	}
+	// A JSON body that calls itself multipart is checked too: the skip is decided by route, not by header (A2-01).
+	for _, path := range []string{"/rmm/enrollment-tokens", "/billing/recurring", "/billing/invoices", "/billing/unbilled/invoice", "/credentials", "/documents"} {
+		r, _ = http.NewRequest("POST", "/api/v1"+path, strings.NewReader(`{"client_id": 9}`))
+		r.Header.Set("Content-Type", "multipart/form-data; boundary=x")
+		if err := checkClients(r, nil, limited, split(path)); err == nil {
+			t.Errorf("%s: a JSON body sent as multipart must still be checked", path)
+		}
+	}
+}
+
+func TestMultipartUploadRoutes(t *testing.T) {
+	for _, c := range []struct {
+		method, path string
+		multipart    bool
+	}{
+		{"POST", "/files", true},
+		{"POST", "/credentials/import", true},
+		{"POST", "/branding/logo", true},
+		{"POST", "/rmm/agent-releases", true},
+		{"POST", "/rmm/signing/upload", true},
+		{"PATCH", "/files", false},
+		{"POST", "/files/7", false},
+		{"POST", "/credentials", false},
+		{"POST", "/rmm/enrollment-tokens", false},
+		{"POST", "/billing/invoices", false},
+	} {
+		if got := multipartUpload(c.method, split(c.path)); got != c.multipart {
+			t.Errorf("%s %s: %v", c.method, c.path, got)
+		}
+	}
 }
 
 // A record lookup compares the id as the type the handler parses it to. A text comparison misses spellings the

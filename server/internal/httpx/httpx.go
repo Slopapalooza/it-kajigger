@@ -105,8 +105,13 @@ func H(h Handler) http.HandlerFunc {
 	}
 }
 
-// Decode reads a JSON body (max 8 MiB) into v.
+// Decode reads a JSON body (max 8 MiB) into v. A body sent as multipart is refused: the access middleware does not
+// inspect the client ids of a multipart upload route's body, so a JSON handler must never accept one dressed as
+// multipart. Any other Content-Type, or none (API clients that send none), is read as JSON.
 func Decode(r *http.Request, v any) error {
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type"))), "multipart/") {
+		return BadRequest("this request takes a JSON body, not a multipart form")
+	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, 8<<20))
 	if err != nil {
 		return BadRequest("could not read request body")

@@ -571,10 +571,12 @@ func checkClients(r *http.Request, db *pgxpool.Pool, u *auth.User, segs []string
 			return errClient
 		}
 	}
-	// client_id in a JSON body. httpx.Decode reads JSON whatever the Content-Type says, so every body that is not a
-	// multipart upload (those handlers check their own fields) or a file's raw bytes (rawBody) is inspected.
+	// client_id in a JSON body. httpx.Decode reads JSON whatever the Content-Type says (it refuses only multipart), so
+	// every body is inspected except on the routes that take a file: the multipart upload routes (those handlers
+	// check their own form fields) and the routes whose body is a file's raw bytes (rawBody). The decision is made by
+	// route, never by the request's Content-Type, which the caller chooses.
 	if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Body != nil && !rawBody(r.Method, segs) &&
-		!strings.HasPrefix(strings.ToLower(r.Header.Get("Content-Type")), "multipart/") {
+		!multipartUpload(r.Method, segs) {
 		body, err := io.ReadAll(io.LimitReader(r.Body, 8<<20))
 		if err != nil {
 			return httpx.BadRequest("could not read request body")
@@ -595,6 +597,20 @@ func rawBody(method string, segs []string) bool {
 		segs[4] == "uploads" ||
 		// A file library upload's chunk (up to 8 MiB). The route needs an all-clients permission anyway.
 		method == http.MethodPut && len(segs) == 4 && segs[0] == "rmm" && segs[1] == "library" && segs[2] == "uploads"
+}
+
+// multipartUpload reports a route whose handler reads a multipart form, not JSON: file uploads, credential import,
+// the logo, agent builds, and code-signing certificates. Every other route's body is checked whatever its
+// Content-Type.
+func multipartUpload(method string, segs []string) bool {
+	if method != http.MethodPost {
+		return false
+	}
+	switch strings.Join(segs, "/") {
+	case "files", "credentials/import", "branding/logo", "rmm/agent-releases", "rmm/signing/upload":
+		return true
+	}
+	return false
 }
 
 // checkBodyClients refuses a JSON body whose top-level client_id, into_client_id, or client_ids names a client the

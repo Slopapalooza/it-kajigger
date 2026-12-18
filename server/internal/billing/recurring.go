@@ -132,6 +132,9 @@ func (m *module) saveRecurring(w http.ResponseWriter, r *http.Request) error {
 		if in.ClientID == nil || in.Name == nil || strings.TrimSpace(*in.Name) == "" || in.NextRun == nil || items == nil {
 			return httpx.BadRequest("client, name, first invoice date, and at least one line are required")
 		}
+		if err := access.Allowed(r, in.ClientID, false); err != nil {
+			return err
+		}
 		if err := m.a.DB.QueryRow(ctx, `insert into recurring_invoices(client_id, name, frequency, next_run, net_days, items, notes, auto_send, autopay, enabled, created_by)
 			values($1,$2,coalesce($3,'monthly'),$4::text::date,$5,$6::text::jsonb,$7,coalesce($8,false),coalesce($9,false),coalesce($10,true),$11) returning id`,
 			*in.ClientID, strings.TrimSpace(*in.Name), in.Frequency, *in.NextRun, in.NetDays.Value, *items, in.Notes, in.AutoSend, in.Autopay, in.Enabled,
