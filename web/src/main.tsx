@@ -42,16 +42,26 @@ function RequireAuth({ children }: { children: ReactNode }) {
   useEffect(() => {
     const onUnauthorized = () => {
       // The session ended: cached data belongs to whoever was signed in, so none of it survives to the next sign-in.
-      navigate("/login", { state: { from: location.pathname } });
+      navigate("/login", { state: { from: location.pathname + location.search } });
       qc.clear();
     };
     window.addEventListener("kj:unauthorized", onUnauthorized);
     return () => window.removeEventListener("kj:unauthorized", onUnauthorized);
-  }, [location.pathname]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [location.pathname, location.search]); // eslint-disable-line react-hooks/exhaustive-deps
   if (status.isLoading) return <div className="pt-24"><Loading /></div>;
   if (status.data?.needs_setup) return <Navigate to="/setup" replace />;
-  if (!status.data?.user) return <Navigate to="/login" replace />;
+  if (!status.data?.user) return <SignedOut from={location.pathname + location.search} />;
   return <>{children}</>;
+}
+
+/** The session ended without a request failing (the status check found nobody signed in): drop what the previous
+ * technician's pages cached, so the next person to sign in on this tab never sees it, and come back here after. */
+function SignedOut({ from }: { from: string }) {
+  const qc = useQueryClient();
+  useEffect(() => {
+    qc.removeQueries({ predicate: (q) => q.queryKey[0] !== "auth-status" });
+  }, [qc]);
+  return <Navigate to="/login" replace state={{ from }} />;
 }
 
 /** After a server upgrade, loads the new UI on the next change of page (see lib/build.ts). The router has already

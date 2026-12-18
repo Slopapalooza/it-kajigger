@@ -88,6 +88,8 @@ export function Login() {
     setError(null);
     try {
       await api.post("/auth/login", { email, password, code });
+      // Nothing cached for an earlier session on this tab may show to the technician who just signed in.
+      qc.removeQueries({ predicate: (q) => q.queryKey[0] !== "auth-status" });
       // The next page reads the signed-in user from this query: wait for it, or that page sees the old "signed out"
       // answer and sends the technician back here.
       await qc.refetchQueries({ queryKey: ["auth-status"] });
