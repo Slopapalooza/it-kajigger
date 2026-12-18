@@ -1,7 +1,8 @@
 # Install script: one command for a new Linux host
 
 Date: 2026-12-18. Status: **built and tested on branch `claude/install-script`, in containers and on a Rocky Linux VM
-with SELinux and firewalld (section 9); the maintainer has not reviewed it**. Section 10 has two open questions. Written against `main` at 09ca6a1f
+with SELinux and firewalld (section 9). The maintainer answered the plan's questions on 2026-12-18 with the
+recommendations (section 10) and merges it to `main` shortly before a release.** Written against `main` at 09ca6a1f
 (server 0.1.21); the tests installed 0.1.21 and 0.1.22.
 
 ## 1. What it does
@@ -234,13 +235,17 @@ afterwards with its disk and the image.
 Not covered: ufw on a real host (only in a container, where the rule handling worked), and a real Let's Encrypt
 certificate (it needs a public DNS name; the server's own Administration > HTTPS does that part).
 
-## 10. Questions for the maintainer
+## 10. Decisions
 
-1. **ITKJ Remote servers.** Should the script also build and start the rendezvous and relay servers on the same host
-   (`remote/server`)? Choices: (a) not in this round: the script opens their ports when asked and points to
-   `remote/server/README.md` (recommended: it is a 12-minute build from source with its own settings, often on
-   another host); (b) an opt-in `--remote` that downloads the release's source, builds the image, starts it, and mounts
-   its key into the server (`KAJIGGER_REMOTE_KEY_FILE`), as on PTI's server.
-2. **A lab VM for what containers cannot show.** Answered 2026-12-18: one Rocky Linux VM, run and deleted (section 9).
-3. **Attaching the script to releases** (section 3): the workflow change is on this branch. Merge it with the script,
-   or keep fetching from the repository only.
+The maintainer answered all three questions on 2026-12-18 with the recommended choices.
+
+1. **ITKJ Remote servers: not in this round.** The script does not build or start the rendezvous and relay servers
+   (`remote/server`, a 12-minute build from source with settings of its own, often on another host). It opens their
+   ports when asked (`--remote-ports`, or the question) and the README points to `remote/server/README.md`. An opt-in
+   `--remote` that builds them, starts them, and mounts their key into the server (`KAJIGGER_REMOTE_KEY_FILE`) stays
+   possible later.
+2. **A lab VM for what containers cannot show: one Rocky Linux VM**, with SELinux enforcing and firewalld on, deleted
+   afterwards. Run the same day on a new VM ID (170), touching no other VM, and deleted with its disk and the image
+   (section 9).
+3. **Releases attach the script.** The `release.yml` change stays on this branch and merges together with the script
+   (section 3), shortly before a release, so the README's link works from that release on.
