@@ -1,7 +1,6 @@
 // BitLocker recovery keys: the table and the audited "show key" dialog, shared by the device page and the fleet-wide search.
-import { useQuery } from "@tanstack/react-query";
 import { Eye, KeyRound, ShieldAlert } from "lucide-react";
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Badge, Button, cx, EmptyState, ErrorNote, Modal, Spinner } from "@/components/ui";
 import { api } from "@/lib/api";
 import { fmtDateTime } from "@/lib/format";
@@ -32,15 +31,29 @@ export function KeyId({ id, short }: { id: string; short?: boolean }) {
 }
 
 export function RevealKeyDialog({ keyRow, onClose }: { keyRow: RecoveryKey | null; onClose: () => void }) {
-  // Asking for the key is what gets recorded, so it happens once per opening and the answer is not cached.
-  const reveal = useQuery({
-    queryKey: ["rmm-recovery-key-reveal", keyRow?.id],
-    queryFn: () => api.post<Revealed>(`/rmm/recovery-keys/${keyRow!.id}/reveal`, {}),
-    enabled: !!keyRow, gcTime: 0, staleTime: Infinity, retry: false, refetchOnWindowFocus: false,
-  });
+  // Asking for the key is what gets recorded, so it happens once per opening. It is not a query: a refresh of the
+  // device page (which invalidates every "rmm-" query) must not ask again, and the key stays out of the query cache.
+  const keyId = keyRow?.id ?? null;
+  const asked = useRef<number | null>(null);
+  const [answer, setAnswer] = useState<{ id: number; data?: Revealed; error?: unknown } | null>(null);
+  useEffect(() => {
+    if (keyId === null) {
+      asked.current = null;
+      setAnswer(null);
+      return;
+    }
+    if (asked.current === keyId) return;
+    asked.current = keyId;
+    setAnswer({ id: keyId });
+    api.post<Revealed>(`/rmm/recovery-keys/${keyId}/reveal`, {}).then(
+      (data) => { if (asked.current === keyId) setAnswer({ id: keyId, data }); },
+      (error: unknown) => { if (asked.current === keyId) setAnswer({ id: keyId, error }); },
+    );
+  }, [keyId]);
+  const reveal = answer?.id === keyId ? answer : null;
   const [shown, setShown] = useState(false);
-  useEffect(() => setShown(false), [keyRow?.id]);
-  const password = reveal.data?.recovery_password ?? "";
+  useEffect(() => setShown(false), [keyId]);
+  const password = reveal?.data?.recovery_password ?? "";
   return (
     <Modal
       open={!!keyRow}
@@ -58,7 +71,7 @@ export function RevealKeyDialog({ keyRow, onClose }: { keyRow: RecoveryKey | nul
           </div>
           <div>
             <div className="mb-1 text-[11px] font-semibold tracking-wider text-ink-500 uppercase">Recovery key</div>
-            {reveal.error ? <ErrorNote error={reveal.error} /> : reveal.isLoading ? (
+            {reveal?.error ? <ErrorNote error={reveal.error} /> : !reveal?.data ? (
               <div className="flex items-center gap-2 text-ink-500"><Spinner className="size-4" />Opening the key…</div>
             ) : (
               <div className="rounded-lg border border-ink-200 bg-ink-50/60 p-3">
