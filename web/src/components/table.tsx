@@ -108,10 +108,20 @@ type TableProps<T> = {
   onRowDragStart?: (row: T, e: DragEvent<HTMLTableRowElement>) => void;
   /** Extra classes for a row, such as a tint for a row that needs attention. */
   rowClassName?: (row: T) => string | undefined;
+  /** What a row is called, for its selection checkbox ("Select <name>"). Defaults to the row's name-like field. */
+  rowLabel?: (row: T) => string;
 };
+
+const labelFields = ["display_name", "hostname", "device_name", "subject", "title", "name", "kb", "match"];
+
+function defaultRowLabel(row: Record<string, any>): string {
+  for (const f of labelFields) if (typeof row[f] === "string" && row[f].trim()) return row[f];
+  return "row";
+}
 
 export function DataTable<T extends Record<string, any>>({
   columns, list, rowKey = (r) => r.id, rowHref, onRowClick, toolbar, actions, searchPlaceholder, hideSearch, empty, selected, onSelect, bulk, dense, onRowDragStart, rowClassName,
+  rowLabel = defaultRowLabel,
 }: TableProps<T>) {
   const navigate = useNavigate();
   const sortField = list.sort.replace(/^-/, "");
@@ -156,7 +166,7 @@ export function DataTable<T extends Record<string, any>>({
               <tr className="border-b border-ink-100 bg-ink-50/60 text-[11px] font-semibold tracking-wider text-ink-500 uppercase">
                 {onSelect && (
                   <th className="w-9 py-2 pl-3">
-                    <Checkbox checked={allSelected} onChange={(v) => onSelect(new Set(v ? allKeys : []))} />
+                    <Checkbox checked={allSelected} ariaLabel="Select all rows on this page" onChange={(v) => onSelect(new Set(v ? allKeys : []))} />
                   </th>
                 )}
                 {columns.map((c) => (
@@ -197,6 +207,7 @@ export function DataTable<T extends Record<string, any>>({
                       <td className="py-2 pl-3">
                         <Checkbox
                           checked={isSel}
+                          ariaLabel={`Select ${rowLabel(row)}`}
                           onChange={(v) => {
                             const next = new Set(selected);
                             if (v) next.add(k);

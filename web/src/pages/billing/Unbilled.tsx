@@ -182,7 +182,7 @@ function ClientSection({ rollup, tickets, materials, currency, canWrite, resolve
           <table className="w-full border-collapse text-left text-[13.5px]">
             <thead>
               <tr className="border-b border-ink-100 bg-ink-50/60">
-                {canWrite && <th className="w-9 py-2 pl-4"><Checkbox checked={allTickets} onChange={(v) => setPicked((p) => ({ ...p, ...Object.fromEntries(tickets.map((t) => [rowKey(t), v])) }))} /></th>}
+                {canWrite && <th className="w-9 py-2 pl-4"><Checkbox checked={allTickets} ariaLabel="Bill all tickets" onChange={(v) => setPicked((p) => ({ ...p, ...Object.fromEntries(tickets.map((t) => [rowKey(t), v])) }))} /></th>}
                 <th className={cx(th, !canWrite && "pl-4")}>Ticket</th>
                 <th className={cx(th, "w-full")}>Subject</th>
                 <th className={th}>Status</th>
@@ -199,7 +199,7 @@ function ClientSection({ rollup, tickets, materials, currency, canWrite, resolve
                 const types = t.work_types.filter((w) => w.name).map((w) => `${w.name}: ${fmtQty(Number(w.hours))} h at ${fmtMoney(Number(w.rate), currency)}`).join(" · ");
                 return (
                   <tr key={rowKey(t)} className={cx("border-b border-ink-100 last:border-0", !on && "text-ink-400")}>
-                    {canWrite && <td className="py-2.5 pl-4"><Checkbox checked={ticketOn(t)} onChange={(v) => set(rowKey(t), v)} /></td>}
+                    {canWrite && <td className="py-2.5 pl-4"><Checkbox checked={ticketOn(t)} ariaLabel={t.number ? `Bill ticket #${t.number}, ${t.subject}` : `Bill ${t.subject}`} onChange={(v) => set(rowKey(t), v)} /></td>}
                     <td className={cx("px-3 py-2.5", !canWrite && "pl-4")}>{t.number ? <Link to={href} className="font-medium whitespace-nowrap text-ink-600 tabular-nums hover:text-brand-700 hover:underline">#{t.number}</Link> : <span className="text-ink-400">—</span>}</td>
                     <td className="max-w-0 px-3 py-2.5">
                       <Link to={href} className={cx("block truncate hover:text-brand-700", on ? "text-ink-900" : "text-ink-400")}>{t.subject}</Link>
@@ -222,7 +222,7 @@ function ClientSection({ rollup, tickets, materials, currency, canWrite, resolve
           <table className="w-full border-collapse text-left text-[13.5px]">
             <thead>
               <tr className="border-b border-ink-100 bg-ink-50/60">
-                {canWrite && <th className="w-9 py-2 pl-4"><Checkbox checked={allMaterials} onChange={(v) => setPicked((p) => ({ ...p, ...Object.fromEntries(materials.map((m) => [`m${m.id}`, v])) }))} /></th>}
+                {canWrite && <th className="w-9 py-2 pl-4"><Checkbox checked={allMaterials} ariaLabel="Bill all materials" onChange={(v) => setPicked((p) => ({ ...p, ...Object.fromEntries(materials.map((m) => [`m${m.id}`, v])) }))} /></th>}
                 <th className={cx(th, "w-full", !canWrite && "pl-4")}>Material</th>
                 <th className={th}>Ticket</th>
                 <th className={th}>Status</th>
@@ -236,7 +236,7 @@ function ClientSection({ rollup, tickets, materials, currency, canWrite, resolve
                 const on = materialOn(m) || !canWrite;
                 return (
                   <tr key={m.id} className={cx("border-b border-ink-100 last:border-0", (!on || !m.ready) && "text-ink-400")}>
-                    {canWrite && <td className="py-2.5 pl-4"><Checkbox checked={materialOn(m)} onChange={(v) => set(`m${m.id}`, v)} /></td>}
+                    {canWrite && <td className="py-2.5 pl-4"><Checkbox checked={materialOn(m)} ariaLabel={`Bill ${m.description}`} onChange={(v) => set(`m${m.id}`, v)} /></td>}
                     <td className={cx("max-w-0 px-3 py-2.5", !canWrite && "pl-4")}>
                       <span className={cx("block truncate", on && m.ready ? "text-ink-900" : "text-ink-500")}>{m.description}</span>
                       {!m.ready && <span className="block text-[12px] text-ink-400">Not ready to bill yet ({(materialLabel[m.status] ?? m.status).toLowerCase()}); check it to bill it anyway.</span>}

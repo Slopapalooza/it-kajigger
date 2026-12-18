@@ -202,6 +202,7 @@ export default function Tickets() {
         searchPlaceholder="Search tickets…"
         selected={canWrite ? selected : undefined}
         onSelect={canWrite ? setSelected : undefined}
+        rowLabel={(t) => `ticket #${t.number}, ${t.subject}`}
         toolbar={
           <>
             <Select className="w-40" value={priority} onChange={(e) => setPriority(e.target.value)} aria-label="Priority filter">

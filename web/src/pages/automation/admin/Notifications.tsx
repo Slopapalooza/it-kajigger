@@ -265,7 +265,7 @@ function NotificationsPage() {
                         <td className="px-3 py-2.5 max-md:hidden"><span className="inline-flex items-center gap-1.5 whitespace-nowrap"><t.icon className="size-4 text-ink-400" />{t.label}</span></td>
                         <td className="max-w-40 truncate px-3 py-2.5 max-sm:hidden xl:max-w-xs">{destination(c)}</td>
                         <td className="px-3 py-2.5 max-sm:hidden"><StatusBadge value={c.min_severity} tones={severityTone} /></td>
-                        <td className="px-3 py-2.5"><Switch checked={c.enabled} onChange={(v) => void toggle(c, v)} /></td>
+                        <td className="px-3 py-2.5"><Switch checked={c.enabled} ariaLabel={`Channel ${c.name}`} onChange={(v) => void toggle(c, v)} /></td>
                         <td className="px-3 py-2.5">
                           <div className="flex items-center justify-end gap-1">
                             <Button size="sm" icon={Send} loading={testing === c.id} onClick={() => void test(c)}>Test</Button>

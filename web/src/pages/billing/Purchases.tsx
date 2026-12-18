@@ -68,7 +68,7 @@ function PartsToOrder({ canWrite }: { canWrite: boolean }) {
           <table className="w-full border-collapse text-left text-[13.5px]">
             <thead>
               <tr className="border-b border-ink-100 bg-ink-50/60">
-                {canWrite && <th className="w-9 py-2 pl-4"><Checkbox checked={chosen.length === items.length} onChange={(v) => setOff(v ? new Set() : new Set(items.map((m) => m.id)))} /></th>}
+                {canWrite && <th className="w-9 py-2 pl-4"><Checkbox checked={chosen.length === items.length} ariaLabel="Order all parts" onChange={(v) => setOff(v ? new Set() : new Set(items.map((m) => m.id)))} /></th>}
                 <th className={cx(th, "w-full", !canWrite && "pl-4")}>Part</th>
                 <th className={th}>Ticket</th>
                 {!scope.clientId && <th className={th}>Client</th>}
@@ -83,7 +83,7 @@ function PartsToOrder({ canWrite }: { canWrite: boolean }) {
                 <tr key={m.id} className="border-b border-ink-100 last:border-0">
                   {canWrite && (
                     <td className="py-2.5 pl-4">
-                      <Checkbox checked={!off.has(m.id)} onChange={(v) => { const next = new Set(off); if (v) next.delete(m.id); else next.add(m.id); setOff(next); }} />
+                      <Checkbox checked={!off.has(m.id)} ariaLabel={`Order ${m.description}`} onChange={(v) => { const next = new Set(off); if (v) next.delete(m.id); else next.add(m.id); setOff(next); }} />
                     </td>
                   )}
                   <td className={cx("max-w-0 px-3 py-2.5", !canWrite && "pl-4")}>
