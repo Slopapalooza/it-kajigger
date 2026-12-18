@@ -1912,6 +1912,8 @@ as `dropped`, not `forwarded`.
 `allow` and the firewall rule judge a packet by its UDP source address only. Anyone on the network who can send
 packets with a forged source address can therefore inject traps that the server records as coming from an allowed
 sender; the community string, which the server checks and SNMP v1/v2c sends in the clear, is the only other check.
+A trap is therefore only as trustworthy as its source address: name single hosts in `allow` rather than subnets,
+and above all not a subnet that holds the relay device itself, where any local program could send one.
 In `snmp_trap`, `source` is the source address as received and `received_at` is the agent's clock.
 
 **`snmp_trap`** (agent to server), one per trap:
@@ -1926,7 +1928,8 @@ connection; a time more than a minute ahead or a week behind is replaced by the 
 same trap from the same relay once. The server takes at most 600 traps a minute from one relay and decodes SNMP v1
 and v2c traps (v3 is ignored). A relayed trap goes only to the monitors that use that relay, matched like a trap at
 the server's own receiver (sender, community string, rules, job); one that no monitor claims is listed under
-Unmatched with the relay's client and device. A trap at the server's own receiver never goes to a monitor that
+Unmatched with the relay's client and device. The relay's client is read when the trap arrives, so a device moved
+to another client relays for its new client at once. A trap at the server's own receiver never goes to a monitor that
 uses a relay.
 
 **`snmp_relay_state`** (agent to server): sent after the relay starts listening with new settings, after a port

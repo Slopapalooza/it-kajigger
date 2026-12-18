@@ -704,17 +704,19 @@ func (m *module) addUnmatched(ctx context.Context, u backupUnmatched) {
 	if u.Status != "" {
 		status = &u.Status
 	}
-	// A new entry is kept only while the client (or the unassigned list) has fewer than maxUnmatched: senders choose
-	// the job names and source addresses the fingerprint is made of, so the table must not grow without bound.
+	// A new entry is kept only while the client (or the unassigned list) has fewer than maxUnmatched, and fewer than
+	// maxUnmatchedPerSender from this sender: senders choose the job names and source addresses the fingerprint is made
+	// of, so the table must not grow without bound, and one sender must not fill the list for the others (review B-25).
 	_, err := m.a.DB.Exec(ctx, `insert into backup_unmatched(fingerprint, channel, client_id, device_id, source, sender, job, status, summary, raw, result)
 		select $1,$2,nullif($3,0),nullif($4,0),$5,$6,$7,$8,$9,$10,$11::text::jsonb
 		where exists (select 1 from backup_unmatched where fingerprint = $1)
 			or (select count(*) from backup_unmatched where client_id is not distinct from nullif($3,0)::bigint) < $12
+				and (select count(*) from backup_unmatched where client_id is not distinct from nullif($3,0)::bigint and sender = $6) < $13
 		on conflict (fingerprint) do update set count = backup_unmatched.count + 1, last_seen_at = now(), status = excluded.status,
 			summary = excluded.summary, raw = excluded.raw, result = excluded.result,
 			device_id = coalesce(excluded.device_id, backup_unmatched.device_id)`,
 		hex.EncodeToString(h[:]), u.Channel, u.ClientID, u.DeviceID, u.Source, trimRunes(u.Sender, 300), trimRunes(u.Job, 200), status,
-		trimRunes(u.Summary, 500), trimRunes(u.Raw, 20000), string(res), maxUnmatched)
+		trimRunes(u.Summary, 500), trimRunes(u.Raw, 20000), string(res), maxUnmatched, maxUnmatchedPerSender)
 	if err != nil {
 		slog.Warn("store unmatched backup result", "err", err)
 	}
@@ -725,6 +727,8 @@ func (m *module) addUnmatched(ctx context.Context, u backupUnmatched) {
 const (
 	maxDuration  = 1<<31 - 1 // seconds; the runs column is an integer
 	maxUnmatched = 500       // unmatched entries per client, and for results with no client
+	// maxUnmatchedPerSender bounds the entries one sender (an address or a mail sender) adds to one list.
+	maxUnmatchedPerSender = 50
 )
 
 // backupReport is one job's state as a KJ-BACKUP line or the API reports it.

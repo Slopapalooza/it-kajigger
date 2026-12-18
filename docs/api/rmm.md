@@ -572,7 +572,10 @@ came). `GET /rmm/backups/{id}` is one row.
 `client_id*` (create), `name*`, `source*`, `job_match` (the job as the product names it; empty for any job; `*` is a
 wildcard; case is ignored), `notes`, `enabled`, `email_enabled`, `email_from` (addresses or `@domain`,
 comma-separated), `webhook_enabled`, `snmp_enabled`, `snmp_source` (IP addresses or CIDR ranges; empty for any),
-`snmp_community` (omitted keeps it, `""` clears it; sealed), `snmp_relay_device_id` (the client's device whose
+`snmp_community` (omitted keeps it, `""` clears it; sealed; for a monitor on the server's own receiver a new one must
+be at least 8 characters and not a well-known default such as `public` or `private`, since a direct trap is accepted
+on its sender address, which can be forged, and the community alone; a community saved earlier keeps working until it
+is changed), `snmp_relay_device_id` (the client's device whose
 agent receives the traps; `null`: the server's own receiver; with SNMP on, `snmp_source` is then required, no range
 broader than /8 for IPv4 or /32 for IPv6, and at most 200 entries across the relay's monitors), `snmp_relay_port`
 (1-65535, default 162), `agent_enabled`, `agent_device_id` (required with the
@@ -657,9 +660,12 @@ name at least one) and keeps a Windows Firewall rule limited to them; a monitor 
 of the relay and shows as `blocked`. A relayed trap goes only to the monitors that use that relay,
 and one they do not claim is listed under Unmatched with the relay's client and device. Or at the server's own
 receiver: off unless `KAJIGGER_SNMP_LISTEN` is set (for example `:162`; publish the UDP port in Docker), at most 200
-traps a second, for monitors without a relay. Traps are not encrypted, so the receiver needs a VPN or site-to-site
+traps a second and 50 a second from one address, for monitors without a relay. A trap is matched against every
+client's monitors without a relay, so two clients that use the same sender range would be told apart only by their
+community strings; prefer a relay on the client's own network. Traps are not encrypted, so the receiver needs a VPN or site-to-site
 link; the relay does not. Either way SNMP v1 and v2c, and a trap goes to the monitor whose `snmp_source`, community
-string, rules, and job match; otherwise to Unmatched (one row per sender and trap). Veeam's job trap carries the job
+string, rules, and job match; otherwise to Unmatched (one row per sender and trap, at most 500 a client, or without a
+client, and 50 from one sender). Veeam's job trap carries the job
 name in `1.3.6.1.4.1.31023.1.1.102` and the result in `.103`; per-machine traps (with `.107`) are skipped.
 
 **Agent.** A monitor with the agent on runs its source's built-in script ("Report backup status: Veeam Backup &
