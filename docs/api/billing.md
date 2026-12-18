@@ -225,7 +225,7 @@ moves the date forward one period. Nothing to bill means no invoice; the date st
 | `auto_bill_resolved_only` | Only tickets that are resolved or closed (default true). Applies to time and materials. |
 | `auto_bill_send` | Create the invoice as sent and email it; otherwise leave a draft to review (default false). |
 | `auto_bill_autopay` | Charge the saved payment method when the invoice is sent (default false; needs `auto_bill_send`). |
-| `auto_bill_next` | The next billing date (`YYYY-MM-DD`, not in the past). When a schedule is turned on or its frequency changes without a date, it starts at the next period boundary: tomorrow, next Monday, the first of next month, or the first day of next quarter. Later dates keep the same day of the week or month. |
+| `auto_bill_next` | The next billing date (`YYYY-MM-DD`, not in the past). When a schedule is turned on or its frequency changes without a date, it starts at the next period boundary: tomorrow, next Monday, the first of next month, or the first day of next quarter. Later dates keep the same day of the week or month (the last day of shorter months for a date on the 29th to 31st). |
 
 400 when the frequency is not `off` and both `auto_bill_time` and `auto_bill_materials` are false. `off` clears
 `auto_bill_next`. `POST /billing/auto-billing/run` (admin) runs everything that is due now instead of waiting for the
@@ -240,7 +240,12 @@ Fields: `client_id*`, `name*`, `frequency` (`weekly|monthly|quarterly|semiannual
 invoice), `net_days` (null = default), `items*` (same shape as invoice items, without `kind`/`ticket_id`), `notes`,
 `auto_send` (create the invoice as sent and email it; otherwise it is created as a draft), `autopay` (charge the client's saved
 payment method; needs `auto_send`), `enabled`. Rows add `client_name, client_has_autopay, autopay_method, invoice_count,
-amount` (pre-tax), `last_run`.
+amount` (pre-tax), `last_run`, and `anchor_day` (the day of the month the schedule keeps, taken from `next_run` when it is
+set: a schedule on the 31st runs on the last day of shorter months and returns to the 31st).
+
+When an automatically sent invoice (recurring, automatic billing, or agreement) cannot be emailed, it stays marked
+sent and a `billing.invoice_email_failed` error activity names it; send it again from the invoice. An invoice that owes
+nothing is not charged.
 
 ## Public invoice page (no sign-in; the key in the URL is the credential)
 
@@ -268,7 +273,8 @@ by the billing worker (every 15 minutes), or now with `POST /billing/agreements/
 invoice (`invoices.agreement_id`), a draft unless `auto_send` (then emailed, and charged to the saved method with
 `autopay`). Lines: `fixed` (quantity x price), `per_device` (approved devices, optionally only `workstation` or
 `server`, counted when the period is billed), and `per_contact` (contacts that are not archived). Line descriptions
-get the period ("Managed workstations (December 2026)").
+get the period ("Managed workstations (December 2026)"). Periods keep the day of the month of `starts_on`: an agreement
+starting January 31 bills January 31, February 28, March 31, and so on.
 
 With `covers_time`, time of the covered work types (`covered_work_type_ids`; empty means every billable work type)
 is covered: it carries `time_entries.agreement_id` and is left out of time and materials billing. With

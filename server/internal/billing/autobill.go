@@ -518,7 +518,9 @@ func (m *module) putAutoBilling(w http.ResponseWriter, r *http.Request) error {
 		_, err := tx.Exec(ctx, `update clients set auto_bill = $2, auto_bill_time = coalesce($3, auto_bill_time), auto_bill_materials = coalesce($4, auto_bill_materials),
 				auto_bill_resolved_only = coalesce($5, auto_bill_resolved_only), auto_bill_send = coalesce($6, auto_bill_send),
 				auto_bill_autopay = coalesce($7, auto_bill_autopay),
-				auto_bill_next = case when $2 = 'off' then null else coalesce($8::text::date, auto_bill_next) end, updated_at = now()
+				auto_bill_next = case when $2 = 'off' then null else coalesce($8::text::date, auto_bill_next) end,
+				auto_bill_anchor_day = case when $2 <> 'off' and $8::text::date is not null then extract(day from $8::text::date) else auto_bill_anchor_day end,
+				updated_at = now()
 			where id = $1`, id, frequency, in.Time, in.Materials, in.ResolvedOnly, in.Send, in.Autopay, next)
 		return err
 	})
@@ -544,10 +546,12 @@ func (m *module) autoBill(ctx context.Context, clientID int64) (sweepResult, err
 	err = pgx.BeginFunc(ctx, m.a.DB, func(tx pgx.Tx) error {
 		var frequency string
 		var due time.Time
+		var anchorDay *int
 		o := sweepOpts{}
-		if err := tx.QueryRow(ctx, `select name, auto_bill, auto_bill_time, auto_bill_materials, auto_bill_resolved_only, auto_bill_send, auto_bill_autopay, auto_bill_next
+		if err := tx.QueryRow(ctx, `select name, auto_bill, auto_bill_time, auto_bill_materials, auto_bill_resolved_only, auto_bill_send, auto_bill_autopay, auto_bill_next,
+				auto_bill_anchor_day
 			from clients where id = $1 and archived_at is null and auto_bill <> 'off' and auto_bill_next <= current_date for update`, clientID).
-			Scan(&name, &frequency, &o.Time, &o.Materials, &o.ResolvedOnly, &send, &autopay, &due); err != nil {
+			Scan(&name, &frequency, &o.Time, &o.Materials, &o.ResolvedOnly, &send, &autopay, &due, &anchorDay); err != nil {
 			return err
 		}
 		if send {
@@ -559,11 +563,7 @@ func (m *module) autoBill(ctx context.Context, clientID int64) (sweepResult, err
 		}
 		// Advance from the scheduled date so a late run does not shift the cycle; missed cycles are skipped
 		// (the sweep already picked up everything that was waiting).
-		today := kdb.Today()
-		next := due
-		for !next.After(today) {
-			next = advance(next, frequency)
-		}
+		next := nextAfter(due, kdb.Today(), frequency, derefInt(anchorDay))
 		_, e = tx.Exec(ctx, `update clients set auto_bill_last = current_date, auto_bill_next = $2 where id = $1`, clientID, next)
 		return e
 	})

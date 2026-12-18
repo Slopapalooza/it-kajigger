@@ -135,8 +135,8 @@ func (m *module) saveRecurring(w http.ResponseWriter, r *http.Request) error {
 		if err := access.Allowed(r, in.ClientID, false); err != nil {
 			return err
 		}
-		if err := m.a.DB.QueryRow(ctx, `insert into recurring_invoices(client_id, name, frequency, next_run, net_days, items, notes, auto_send, autopay, enabled, created_by)
-			values($1,$2,coalesce($3,'monthly'),$4::text::date,$5,$6::text::jsonb,$7,coalesce($8,false),coalesce($9,false),coalesce($10,true),$11) returning id`,
+		if err := m.a.DB.QueryRow(ctx, `insert into recurring_invoices(client_id, name, frequency, next_run, anchor_day, net_days, items, notes, auto_send, autopay, enabled, created_by)
+			values($1,$2,coalesce($3,'monthly'),$4::text::date,extract(day from $4::text::date),$5,$6::text::jsonb,$7,coalesce($8,false),coalesce($9,false),coalesce($10,true),$11) returning id`,
 			*in.ClientID, strings.TrimSpace(*in.Name), in.Frequency, *in.NextRun, in.NetDays.Value, *items, in.Notes, in.AutoSend, in.Autopay, in.Enabled,
 			auth.From(ctx).ID).Scan(&id); err != nil {
 			return err
@@ -145,7 +145,7 @@ func (m *module) saveRecurring(w http.ResponseWriter, r *http.Request) error {
 	} else {
 		var clientID int64
 		err := m.a.DB.QueryRow(ctx, `update recurring_invoices set name = coalesce($2, name), frequency = coalesce($3, frequency),
-				next_run = coalesce($4::text::date, next_run), net_days = case when $5::boolean then $6 else net_days end,
+				next_run = coalesce($4::text::date, next_run), anchor_day = coalesce(extract(day from $4::text::date), anchor_day), net_days = case when $5::boolean then $6 else net_days end,
 				items = coalesce($7::text::jsonb, items), notes = case when $8::boolean then $9 else notes end,
 				auto_send = coalesce($10, auto_send), autopay = coalesce($11, autopay), enabled = coalesce($12, enabled), updated_at = now()
 			where id = $1 returning client_id`, id, in.Name, in.Frequency, in.NextRun, in.NetDays.Set, in.NetDays.Value, items,
@@ -210,9 +210,10 @@ func (m *module) generate(ctx context.Context, recurringID int64, force bool, us
 		var notes *string
 		var net *int
 		var runDate time.Time
-		err := tx.QueryRow(ctx, `select client_id, name, frequency, items, notes, net_days, auto_send, autopay, next_run from recurring_invoices
+		var anchorDay *int
+		err := tx.QueryRow(ctx, `select client_id, name, frequency, items, notes, net_days, auto_send, autopay, next_run, anchor_day from recurring_invoices
 			where id = $1 and (enabled or $2) and (next_run <= current_date or $2) for update`, recurringID, force).
-			Scan(&clientID, &name, &frequency, &rawItems, &notes, &net, &autoSend, &autopay, &runDate)
+			Scan(&clientID, &name, &frequency, &rawItems, &notes, &net, &autoSend, &autopay, &runDate, &anchorDay)
 		if err != nil {
 			return err
 		}
@@ -237,10 +238,7 @@ func (m *module) generate(ctx context.Context, recurringID int64, force bool, us
 		// Advance from the scheduled date (not from today) so a late run does not shift the cycle, and skip
 		// past any cycles missed during downtime instead of invoicing them all at once. A manual run before
 		// the due date leaves the schedule alone.
-		next := runDate
-		for !next.After(today) {
-			next = advance(next, frequency)
-		}
+		next := nextAfter(runDate, today, frequency, derefInt(anchorDay))
 		_, err = tx.Exec(ctx, `update recurring_invoices set last_run = current_date, next_run = $2, updated_at = now() where id = $1`, recurringID, next)
 		return err
 	})
@@ -264,22 +262,6 @@ func (m *module) generate(ctx context.Context, recurringID int64, force bool, us
 		}
 	}
 	return invoiceID, nil
-}
-
-func advance(d time.Time, frequency string) time.Time {
-	switch frequency {
-	case "daily":
-		return d.AddDate(0, 0, 1)
-	case "weekly":
-		return d.AddDate(0, 0, 7)
-	case "quarterly":
-		return d.AddDate(0, 3, 0)
-	case "semiannual":
-		return d.AddDate(0, 6, 0)
-	case "annual":
-		return d.AddDate(1, 0, 0)
-	}
-	return d.AddDate(0, 1, 0)
 }
 
 // runWorker generates recurring invoices and runs automatic billing as they come due.
