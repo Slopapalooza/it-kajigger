@@ -450,7 +450,11 @@ The agent decides whether it is safe, in this order:
 
    Then it removes the task and the record. They are also removed by the restart helper when it is done, by an
    agent when the server welcomes it, when the update fails before the swap, and by `uninstall`. If the task
-   cannot be registered the update goes on without it and the agent logs a warning.
+   cannot be registered the update goes on without it and the agent logs a warning. None of these removes them
+   while the agent binary is missing (agent 0.1.42 and later): a swap whose undo failed, or a rollback that could
+   neither put the previous binary in place nor the failed one back, keeps the task, so the next system start puts
+   `<agent>.old` back. A rollback that cannot restore the previous binary puts the failed build back in place and
+   starts it instead of leaving no binary.
 
 Reporting, all as `event` frames (durable: they are delivered after a reconnect):
 
