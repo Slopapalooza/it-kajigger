@@ -642,7 +642,12 @@ func (m *module) chargeSavedLocked(ctx context.Context, invoiceID int64, source 
 	if err := m.applyIntent(ctx, pi); err != nil {
 		return nil, err
 	}
-	_ = userID
+	if userID != 0 {
+		// A charge a technician started is theirs; the billing worker's charges stay unattributed.
+		if _, err := m.a.DB.Exec(ctx, `update payments set created_by = $2 where stripe_payment_intent_id = $1 and created_by is null`, pi.ID, userID); err != nil {
+			return nil, err
+		}
+	}
 	return map[string]any{"status": string(pi.Status), "total_cents": c.Total, "fee_cents": c.Fee, "method": c.Method}, nil
 }
 

@@ -343,7 +343,7 @@ func (m *module) billDueAgreements(ctx context.Context) {
 			slog.Warn("agreement not billed", "agreement", id, "err", err)
 			continue
 		}
-		m.afterSweep(ctx, a.ClientID, invID, a.AutoSend, a.AutoSend && a.Autopay)
+		m.afterSweep(ctx, a.ClientID, invID, a.AutoSend, a.AutoSend && a.Autopay, "agreement "+a.Name, 0)
 	}
 	// Coverage follows new time even when nobody opens billing.
 	rows, err = m.a.DB.Query(ctx, `select distinct client_id from agreements where covers_time and status <> 'draft'`)
@@ -653,9 +653,10 @@ func (m *module) billAgreementNow(w http.ResponseWriter, r *http.Request) error 
 	}); err != nil {
 		return err
 	}
-	out := m.afterSweep(ctx, a.ClientID, invID, a.AutoSend, a.AutoSend && a.Autopay)
-	out["invoice_id"] = invID
 	m.a.Audit(r, "create", "invoice", invID, a.ClientID, "Billed agreement "+a.Name)
+	out := m.afterSweep(ctx, a.ClientID, invID, a.AutoSend, a.AutoSend && a.Autopay, "agreement "+a.Name, auth.From(ctx).ID)
+	out["invoice_id"] = invID
+	m.auditCharge(r, a.ClientID, invID, out)
 	httpx.JSON(w, http.StatusCreated, out)
 	return nil
 }

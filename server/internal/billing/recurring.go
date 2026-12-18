@@ -183,21 +183,32 @@ func (m *module) runRecurringNow(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	invoiceID, err := m.generate(r.Context(), id, true, auth.From(r.Context()).ID)
+	g, err := m.generate(r.Context(), id, true, auth.From(r.Context()).ID)
 	if err != nil {
 		return err
 	}
-	m.a.Audit(r, "run", "recurring_invoice", id, 0, "Generated an invoice from a recurring invoice")
-	httpx.OK(w, map[string]any{"invoice_id": invoiceID})
+	m.a.Audit(r, "run", "recurring_invoice", id, g.ClientID, "Generated an invoice from a recurring invoice")
+	m.auditCharge(r, g.ClientID, g.InvoiceID, g.Delivery)
+	out := map[string]any{"invoice_id": g.InvoiceID}
+	for k, v := range g.Delivery {
+		out[k] = v
+	}
+	httpx.OK(w, out)
 	return nil
+}
+
+// generated is what one run of a recurring invoice did.
+type generated struct {
+	InvoiceID, ClientID int64
+	Delivery            map[string]any // afterSweep's result: emailed, email_error, charged, autopay_error
 }
 
 // generate creates the next invoice from a recurring template and advances its schedule. Claiming the
 // schedule row first makes it safe if two servers run the worker. force ignores the due date.
-func (m *module) generate(ctx context.Context, recurringID int64, force bool, userID int64) (int64, error) {
+func (m *module) generate(ctx context.Context, recurringID int64, force bool, userID int64) (generated, error) {
 	s, err := m.settings(ctx)
 	if err != nil {
-		return 0, err
+		return generated{}, err
 	}
 	var (
 		invoiceID, clientID int64
@@ -243,25 +254,14 @@ func (m *module) generate(ctx context.Context, recurringID int64, force bool, us
 		return err
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
-		return 0, httpx.NotFound("recurring invoice that is due")
+		return generated{}, httpx.NotFound("recurring invoice that is due")
 	}
 	if err != nil {
-		return 0, err
+		return generated{}, err
 	}
 	m.a.LogActivity(ctx, app.Activity{ClientID: clientID, Kind: "billing.invoice", Message: "Recurring invoice generated: " + name, Data: map[string]any{"invoice_id": invoiceID}})
-	if autoSend {
-		if _, err := m.emailInvoice(ctx, invoiceID); err != nil {
-			slog.Warn("recurring invoice email not sent", "invoice", invoiceID, "err", err)
-		}
-	}
-	if autopay && autoSend {
-		if _, err := m.chargeSaved(ctx, invoiceID, "autopay", 0); err != nil {
-			slog.Warn("autopay failed", "invoice", invoiceID, "err", err)
-			m.a.LogActivity(ctx, app.Activity{ClientID: clientID, Kind: "billing.autopay_failed", Severity: "error",
-				Message: "Autopay failed for " + name + ": " + err.Error(), Data: map[string]any{"invoice_id": invoiceID}})
-		}
-	}
-	return invoiceID, nil
+	out := m.afterSweep(ctx, clientID, invoiceID, autoSend, autopay && autoSend, "recurring invoice "+name, userID)
+	return generated{InvoiceID: invoiceID, ClientID: clientID, Delivery: out}, nil
 }
 
 // runWorker generates recurring invoices and runs automatic billing as they come due.
@@ -289,7 +289,6 @@ func (m *module) runWorker(ctx context.Context) {
 				}
 			}()
 			rows, err := m.a.DB.Query(ctx, `select id from recurring_invoices where enabled and next_run <= current_date order by next_run limit 200`)
-			m.syncStalePending(ctx)
 			if err != nil {
 				return
 			}
@@ -308,6 +307,7 @@ func (m *module) runWorker(ctx context.Context) {
 			}
 			m.autoBillDue(ctx)
 			m.billDueAgreements(ctx)
+			m.syncStalePending(ctx)
 		}()
 	}
 }

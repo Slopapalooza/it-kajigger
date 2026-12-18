@@ -234,7 +234,8 @@ worker, which checks every 15 minutes.
 ## Recurring invoices
 
 `GET /billing/recurring?client_id=&q=`, `GET /billing/recurring/{id}`, `POST /billing/recurring`, `PATCH /billing/recurring/{id}`,
-`DELETE /billing/recurring/{id}`, `POST /billing/recurring/{id}/run` (generate an invoice now -> `{invoice_id}`).
+`DELETE /billing/recurring/{id}`, `POST /billing/recurring/{id}/run` (generate an invoice now -> `{invoice_id, emailed?, to?,
+email_error?, charged?, autopay_error?}`).
 
 Fields: `client_id*`, `name*`, `frequency` (`weekly|monthly|quarterly|semiannual|annual`), `next_run*` (date of the next
 invoice), `net_days` (null = default), `items*` (same shape as invoice items, without `kind`/`ticket_id`), `notes`,
