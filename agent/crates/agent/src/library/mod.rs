@@ -890,7 +890,13 @@ impl Library {
                     .hashed_at
                     .as_deref()
                     .and_then(kajigger_common::timefmt::parse_rfc3339)
-                    .is_none_or(|at| now - at >= time::Duration::seconds(FULL_EVERY.as_secs() as i64));
+                    .is_none_or(|at| {
+                        kajigger_common::timefmt::period_passed(
+                            at,
+                            now,
+                            time::Duration::seconds(FULL_EVERY.as_secs() as i64),
+                        )
+                    });
                 let target = targets
                     .iter()
                     .find(|t| t.entry.file_id == id)

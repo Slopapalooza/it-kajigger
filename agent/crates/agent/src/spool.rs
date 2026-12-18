@@ -281,9 +281,12 @@ impl RetryBook {
 ///
 /// Kept in `help-quota.json` in the private data folder as well: a user can restart a workstation, and with it
 /// the service, so a count in memory only would let them send ten more after every restart. In memory the times
-/// are monotonic; only the file holds wall-clock times.
+/// are monotonic; only the file holds wall-clock times. In memory each request is kept as the moment it stops
+/// counting (sent + one hour), which an `Instant` can always hold: the moment it was sent may lie before the machine
+/// started, which an `Instant` cannot hold, and such requests were dropped at every reboot (D3-09).
 #[derive(Default)]
 struct UserQuota {
+    /// When each request of an account stops counting.
     sent: HashMap<String, Vec<Instant>>,
     file: Option<PathBuf>,
 }
@@ -338,7 +341,7 @@ impl UserQuota {
                 .filter(|t| *t <= wall_secs)
                 .map(|t| Duration::from_secs(wall_secs - t))
                 .filter(|age| *age < QUOTA_WINDOW)
-                .filter_map(|age| now.checked_sub(age))
+                .map(|age| now + (QUOTA_WINDOW - age))
                 .collect();
             kept.sort();
             let excess = kept.len().saturating_sub(MAX_REQUESTS_PER_USER_PER_HOUR);
@@ -363,7 +366,10 @@ impl UserQuota {
                 .map(|(owner, times)| {
                     let secs = times
                         .iter()
-                        .map(|t| wall_secs.saturating_sub(now.saturating_duration_since(*t).as_secs()))
+                        .map(|expires| {
+                            let age = QUOTA_WINDOW.saturating_sub(expires.saturating_duration_since(now));
+                            wall_secs.saturating_sub(age.as_secs())
+                        })
                         .collect();
                     (owner.clone(), secs)
                 })
@@ -387,13 +393,13 @@ impl UserQuota {
 
     /// A request of `owner` reached the server at `now`.
     fn record(&mut self, owner: &str, now: Instant) {
-        self.sent.entry(owner.to_string()).or_default().push(now);
+        self.sent.entry(owner.to_string()).or_default().push(now + QUOTA_WINDOW);
         self.save(now);
     }
 
     fn forget_before(&mut self, now: Instant) {
         self.sent.retain(|_, times| {
-            times.retain(|t| now.saturating_duration_since(*t) < QUOTA_WINDOW);
+            times.retain(|expires| *expires > now);
             !times.is_empty()
         });
     }
@@ -903,6 +909,23 @@ mod tests {
         fresh.restore(stored, wall, Instant::now());
         assert_eq!(fresh.sent.len(), 1, "{:?}", fresh.sent.keys().collect::<Vec<_>>());
         assert_eq!(fresh.sent["many"].len(), MAX_REQUESTS_PER_USER_PER_HOUR);
+
+        // D3-09: requests sent before the machine started (older than its uptime, which an `Instant` cannot hold)
+        // still count after a reboot, until their hour is over.
+        let mut stored = StoredQuota::default();
+        stored.sent.insert(user.into(), vec![secs - 3000; MAX_REQUESTS_PER_USER_PER_HOUR]);
+        let mut rebooted = UserQuota::default();
+        let boot_now = Instant::now();
+        rebooted.restore(stored, wall, boot_now);
+        assert!(!rebooted.allows(user, boot_now), "still over the limit after a reboot");
+        assert!(rebooted.allows(user, boot_now + Duration::from_secs(601)), "free once the hour is over");
+        // Stored again, the times come back as they were.
+        let mut stored = StoredQuota::default();
+        stored.sent.insert(user.into(), vec![secs - 3000]);
+        let mut q = UserQuota::default();
+        q.restore(stored, wall, boot_now);
+        let back = q.stored(wall, boot_now);
+        assert_eq!(back.sent[user], vec![secs - 3000]);
 
         for junk in [&b"{ not json"[..], br#"{"sent": {"a": "b"}}"#, &vec![b' '; 300 * 1024]] {
             std::fs::write(&file, junk).expect("write");
