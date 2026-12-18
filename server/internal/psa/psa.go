@@ -23,7 +23,6 @@ type module struct {
 	domains      *crud.Resource
 	certificates *crud.Resource
 	software     *crud.Resource
-
 }
 
 func newModule(a *app.App) *module {

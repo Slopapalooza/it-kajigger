@@ -18,6 +18,25 @@ export type WhatsNewRelease = { version: string; items: WhatsNewItem[] };
 
 export const WHATS_NEW: WhatsNewRelease[] = [
   {
+    version: "0.1.23",
+    items: [
+      {
+        title: "Send email through Microsoft 365 or Google Workspace",
+        body: "Outgoing email can now go through Microsoft 365 or Google Workspace instead of SMTP, so it keeps working when a tenant turns off password sign-in for SMTP, as Exchange Online does by default from January 2027. Microsoft 365 signs in with a certificate IT-Kajigger makes and is limited to one mailbox; send a test before you switch. SMTP keeps working as before.",
+        to: "/admin/settings?tab=email",
+        link: "Open Outgoing email",
+        admin: true,
+      },
+      {
+        title: "Certificates for Microsoft 365 ticket mailboxes",
+        body: "A Microsoft 365 ticket mailbox can sign in with a certificate instead of a client secret. A new certificate is used only once a test with it works, and the alert channels hear 30 days before one expires. Email alert channels can now send through the outgoing email settings too.",
+        to: "/admin/ticket-email",
+        link: "Open Ticket email",
+        admin: true,
+      },
+    ],
+  },
+  {
     version: "0.1.22",
     items: [
       {

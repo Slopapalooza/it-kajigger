@@ -598,10 +598,12 @@ Administration (administrators only):
 
 | Method | Path | Notes |
 |---|---|---|
-| GET / PUT | `/mailboxes/settings` | `{settings: {requester_created, requester_reply, requester_resolved, tech_assigned, tech_client_reply, new_ticket_to[], from_name, signature, add_cc_watchers, create_contacts}, smtp_configured}` |
-| GET / POST | `/mailboxes` | Rows: `id, name, kind (imap|graph), address, imap_host, imap_port, imap_security (tls|starttls|none), imap_username, imap_folder, has_imap_password, graph_tenant_id, graph_client_id, has_graph_secret, send_via_graph, default_client_id, default_client_name, default_priority, default_category, enabled, last_checked_at, last_error, messages_7d`. POST/PATCH also take `imap_password` and `graph_secret` (write-only) |
-| PATCH / DELETE | `/mailboxes/{id}` | |
-| POST | `/mailboxes/{id}/test` | Sign in and open the folder: `{ok, error?}` |
+| GET / PUT | `/mailboxes/settings` | `{settings: {requester_created, requester_reply, requester_resolved, tech_assigned, tech_client_reply, new_ticket_to[], from_name, signature, add_cc_watchers, create_contacts}, outgoing_configured}`; `smtp_configured` is the same value, kept for older clients |
+| GET / POST | `/mailboxes` | Rows: `id, name, kind (imap|graph), address, imap_host, imap_port, imap_security (tls|starttls|none), imap_username, imap_folder, has_imap_password, graph_tenant_id, graph_client_id, graph_auth (secret|certificate), has_graph_secret, graph_certificate, graph_next_certificate, send_via_graph, default_client_id, default_client_name, default_priority, default_category, enabled, last_checked_at, last_error, messages_7d`. A certificate is `{thumbprint, subject, not_before, expires_at, pem}`. POST/PATCH also take `imap_password` and `graph_secret` (write-only) |
+| PATCH / DELETE | `/mailboxes/{id}` | DELETE is a 409 while outgoing email is sent through this mailbox (`/settings-mail`) |
+| POST | `/mailboxes/{id}/test` | Sign in and open the folder: `{ok, error?, certificate_switched?}`. A waiting new certificate is used for the test and becomes the current one when it works |
+| POST | `/mailboxes/{id}/certificate` | Creates a certificate for a Microsoft 365 mailbox: the first is used once `graph_auth` is `certificate`, a later one waits as `graph_next_certificate`. Returns the mailbox row |
+| DELETE | `/mailboxes/{id}/certificate/next` | Discards the waiting certificate. Returns the mailbox row |
 | POST | `/mailboxes/{id}/check` | Read new mail now: `{ok, processed, error?}` |
 | GET | `/mailboxes/log?mailbox_id=` | Incoming messages: `from_addr, subject, outcome (reply|new_ticket|backup|ignored|error; backup: a backup notification a backup monitor took, see rmm.md), note, ticket_id, ticket_number, created_at` |
 | GET | `/mailboxes/outbox?status=` | Outgoing messages; `POST /mailboxes/outbox/{id}/retry` sends a failed one again |

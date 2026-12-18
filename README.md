@@ -205,7 +205,8 @@ The design, the agent and server contract, and what the product does not claim a
 ![Ticket with public replies, an internal note, a reply by email, time worked, and SLA targets](docs/images/ticket.webp)
 
 **Service desk.** Tickets arrive by email (IMAP or Microsoft 365 through Graph, threaded by headers or ticket number),
-the client portal, the agent's tray icon, alerts, or the API. Public replies, internal notes, watchers, merging,
+the client portal, the agent's tray icon, alerts, or the API. Email goes out through SMTP, Microsoft 365, or Google
+Workspace, without passwords for the last two ([docs/outgoing-email.md](docs/outgoing-email.md)). Public replies, internal notes, watchers, merging,
 canned replies with placeholders, categories, custom ticket and contact fields, and automatic closing of resolved
 tickets.
 

@@ -43,6 +43,7 @@ func TestPortal(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	lockMailSettings(t)
 	// Settings restored afterwards.
 	var mailBefore, portalBefore []byte
 	_ = a.DB.QueryRow(ctx, `select value from settings where key = 'mail'`).Scan(&mailBefore)

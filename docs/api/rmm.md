@@ -1066,7 +1066,10 @@ succeeds, or by hand), and one (`major`) when a rollout halts (resolved when the
 
 `GET /rmm/notification-channels`: `id, name, type (email|webhook|teams|slack), config, min_severity, enabled, has_secret`.
 `POST` / `PATCH /{id}`: `{name, type, config, secret, min_severity, enabled}`. For `webhook`, `teams`, and `slack` the `secret` is the
-incoming-webhook URL. For `email`, `config` is `{host, port, username, from, to (comma separated), tls: starttls|tls|none}` and `secret` is the SMTP password.
+incoming-webhook URL. For `email`, `config` is `{send_via: outgoing, to (comma separated)}` to send through the
+outgoing email settings (no secret), or `{send_via: smtp, host, port, username, from, to, tls: starttls|tls|none}`
+with the SMTP password as `secret`. A channel saved without `send_via` uses its own SMTP server when it has a `host`,
+and the outgoing email settings otherwise.
 `DELETE /{id}`. `POST /{id}/test` -> `{ok, error?}`.
 
 ## Ghost Shell: Files

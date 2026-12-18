@@ -119,6 +119,7 @@ func TestTicketEmail(t *testing.T) {
 	a := testApp
 	m := newModule(a)
 
+	lockMailSettings(t)
 	// Settings to restore afterwards.
 	var mailBefore, ticketEmailBefore []byte
 	_ = a.DB.QueryRow(ctx, `select value from settings where key = 'mail'`).Scan(&mailBefore)

@@ -354,4 +354,3 @@ func (m *module) putSettings(w http.ResponseWriter, r *http.Request) error {
 	m.a.Audit(r, "update", "setting", "billing", 0, "Updated billing settings")
 	return m.getSettings(w, r)
 }
-

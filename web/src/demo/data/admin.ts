@@ -5,7 +5,8 @@
 import { AGENT_VERSION, COMPANY, SERVER_VERSION, deviceByName, clientName, previousVersion, users, type DemoDevice } from "./base";
 import { contacts, credentials, replies, ticketDetail, tickets, timeEntries, type Ticket } from "./psa";
 import { alerts, ghostPolicyOf, policies } from "./rmm";
-import { DemoError, daysAgo, get, iso, list, minutesAgo, on, unavailable } from "../server";
+import { DemoError, daysAgo, get, iso, list, minutesAgo, notSaved, on, unavailable } from "../server";
+import { DEMO_CERT } from "./billing";
 
 type Row = Record<string, any>;
 
@@ -65,11 +66,9 @@ const channels = [
   { id: 2, name: "After-hours paging", type: "webhook", config: {}, min_severity: "critical", enabled: false, has_secret: true, created_at: daysAgo(150) },
   { id: 3, name: "Help desk channel", type: "teams", config: {}, min_severity: "major", enabled: true, has_secret: true, created_at: daysAgo(120) },
   {
-    id: 1, name: "On-call email", type: "email", min_severity: "major", enabled: true, has_secret: true, created_at: daysAgo(290),
-    config: {
-      host: "smtp.brightline-it.example", port: 587, username: "alerts@brightline-it.example", from: "alerts@brightline-it.example",
-      to: "oncall@brightline-it.example, alex.morgan@brightline-it.example", tls: "starttls",
-    },
+    id: 1, name: "On-call email", type: "email", min_severity: "major", enabled: true, has_secret: false, created_at: daysAgo(290),
+    // Sends through the outgoing email settings (Microsoft 365 in the demo).
+    config: { send_via: "outgoing", to: "oncall@brightline-it.example, alex.morgan@brightline-it.example" },
   },
 ];
 
@@ -84,7 +83,9 @@ const emailSettings = {
 const mailbox = {
   id: 1, name: "Help desk", kind: "graph", address: "help@brightline-it.example", imap_host: null, imap_port: null, imap_security: "tls", imap_username: null,
   imap_folder: "INBOX", has_imap_password: false, graph_tenant_id: "5d2e7c40-91ab-4f3e-8c16-0a7b3d9e2f51", graph_client_id: "b81f4a6c-2d93-47e0-a5c8-6e1d0f3b7a29",
-  has_graph_secret: true, send_via_graph: true, default_client_id: null, default_client_name: null, default_priority: "medium", default_category: null,
+  has_graph_secret: true, graph_auth: "certificate",
+  graph_certificate: { thumbprint: "616601396AF41E59891D8A10AD09ECF7F8D1E3BF", subject: "IT-Kajigger kajigger.brightline-it.example", not_before: "2026-09-14T15:00:00Z", expires_at: "2028-09-13T15:00:00Z", pem: DEMO_CERT },
+  graph_next_certificate: null, send_via_graph: true, default_client_id: null, default_client_name: null, default_priority: "medium", default_category: null,
   enabled: true, last_checked_at: iso(-40), last_error: null, created_at: daysAgo(280), updated_at: daysAgo(30),
 };
 
@@ -634,7 +635,7 @@ export function register() {
   }));
   on("POST", "/sso/test", () => { throw unavailable("Testing an identity provider"); });
 
-  get("/mailboxes/settings", () => ({ settings: { ...emailSettings, new_ticket_to: [...emailSettings.new_ticket_to] }, smtp_configured: true }));
+  get("/mailboxes/settings", () => ({ settings: { ...emailSettings, new_ticket_to: [...emailSettings.new_ticket_to] }, outgoing_configured: true, smtp_configured: true }));
   get("/mailboxes", () => {
     const week = new Date(Date.now() - 7 * 86400_000).toISOString();
     const items = [{ ...mailbox, messages_7d: inboundLog().filter((r) => r.created_at > week).length }];
@@ -652,6 +653,8 @@ export function register() {
   on("POST", "/mailboxes/outbox/:id/retry", () => { throw unavailable("Sending email"); });
   on("POST", "/mailboxes/:id/test", () => { throw unavailable("Reading a mailbox"); });
   on("POST", "/mailboxes/:id/check", () => { throw unavailable("Reading a mailbox"); });
+  on("POST", "/mailboxes/:id/certificate", () => { throw notSaved(); });
+  on("DELETE", "/mailboxes/:id/certificate/next", () => { throw notSaved(); });
 
   get("/settings-retention", () => ({ categories: retention }));
   get("/branding", () => ({ logo: null, logo_url: null }));

@@ -11,6 +11,9 @@ import { clients, devices, me, userName } from "./base";
 import { contactOf, contacts, HVD_AGREEMENT, isUnbilled, projects, quoteNumbers, resource, ticketById, timeEntries, vendors, without, workTypes, type TimeEntry } from "./psa";
 import { DemoError, day, find, get, iso, list, newId, notSaved, on, unavailable, type Ctx } from "../server";
 
+// A real (self-signed, demo-only) certificate, so "Download certificate" gives a file that opens.
+export const DEMO_CERT = "-----BEGIN CERTIFICATE-----\nMIIDDDCCAfSgAwIBAgIIGPJcAYvQ63wwDQYJKoZIhvcNAQELBQAwNTEzMDEGA1UE\nAxMqSVQtS2FqaWdnZXIga2FqaWdnZXIuYnJpZ2h0bGluZS1pdC5leGFtcGxlMB4X\nDTI2MDkxNDE1MDAwMFoXDTI4MDkxMzE1MDAwMFowNTEzMDEGA1UEAxMqSVQtS2Fq\naWdnZXIga2FqaWdnZXIuYnJpZ2h0bGluZS1pdC5leGFtcGxlMIIBIjANBgkqhkiG\n9w0BAQEFAAOCAQ8AMIIBCgKCAQEAxcfkjeKlcgpN3pclWWc1KITxpR3smL0/Oj+n\nMw2/DF0v6Qn0kZcB/BrM5FpAc9dAXSXNQ1VMT4QOx8tC8OyLOkiVUMs2+qqsF5J4\njRgjpKSQVYeo/fc/7CUhxRsYWFFKi/Uk/NeVj6Q5pI/ujHZP0oqEuw82NQsyoqqS\n2ioC62OpkQGo08I32tPXDE09+oT2EDuokTgb9dZxX/qDXnFR2mZy6BFJp4XKL96w\n+8QK+8c6B3MXi15PDiVFqn87p4lfjbVrgU5AdkAcave/ouMRlp6QZK98wMAYzfky\n074B7QqAj+RFvt0s4b9Lauw4U4sW/D5zw8zD8lgaPekRfBlDxQIDAQABoyAwHjAO\nBgNVHQ8BAf8EBAMCB4AwDAYDVR0TAQH/BAIwADANBgkqhkiG9w0BAQsFAAOCAQEA\nO+QEEnaMKolYkjODeYXqgXonImXfcGDLqUbkRAdBUhmKQexQbUbEIAmWyV2cePO5\nGBpn+HKeFvnSIvQ1CwBQHJ22oe2ftlvM8TS+EpgiIM/vn7d3SI0thyyeAUt2Q2ON\nBpMT82muBXrHOQ6gMisAbQgvGHPQLhUfeKrwogrSAJUA2zK7JZH8o2qchR0CYi+l\n4VkG3OhknxHBXtHgNRHTZKUy8Vp0rhJSgJbPeK3NpmPDArLMNJhitQ/6ETqn2NcI\nVcGQrMpj6ecZLmL3vE5UNlgwAbIaxN6peVvO3s9jqFZaSweUqXvxEXU6SYysBQXg\ninuIW6CEsU/UlLYoN4Jyyw==\n-----END CERTIFICATE-----\n";
+
 type Row = Record<string, any>;
 
 // ---------------------------------------------------------------- money and dates
@@ -788,12 +791,25 @@ export function register() {
     return settings;
   });
   on("POST", "/billing/stripe/test", () => { throw unavailable("Stripe"); });
+  // Outgoing email through Microsoft 365, signing in with a certificate IT-Kajigger made. The SMTP fields from before the
+  // switch are still saved, as they would be on a real server.
   get("/settings-mail", () => ({
-    config: { host: "smtp.brightline-it.example", port: 587, username: "billing@brightline-it.example", from: "billing@brightline-it.example", from_name: "Brightline IT Billing", tls: "starttls" },
-    has_password: true, configured: true,
+    config: {
+      method: "microsoft365", host: "smtp.brightline-it.example", port: 587, username: "billing@brightline-it.example", from: "billing@brightline-it.example",
+      from_name: "Brightline IT", tls: "starttls", graph_tenant_id: "5d2e7c40-91ab-4f3e-8c16-0a7b3d9e2f51", graph_client_id: "c3e9a1d7-58b2-4f06-9e4a-71d2b8f05c13",
+      graph_auth: "certificate", graph_sender: "notices@brightline-it.example",
+    },
+    method: "microsoft365", configured: true, from: "notices@brightline-it.example",
+    problems: { smtp: "", microsoft365: "", google: "no Google service account key is uploaded" },
+    has_password: true, has_graph_secret: false, has_google_key: false,
+    graph_certificate: { thumbprint: "616601396AF41E59891D8A10AD09ECF7F8D1E3BF", subject: "IT-Kajigger kajigger.brightline-it.example", not_before: "2026-09-14T15:00:00Z", expires_at: "2028-09-13T15:00:00Z", pem: DEMO_CERT },
+    graph_next_certificate: null,
+    graph_mailboxes: [{ id: 1, name: "Help desk", address: "help@brightline-it.example", graph_auth: "certificate", send_via_graph: true, enabled: true }],
   }));
   on("PUT", "/settings-mail", () => { throw notSaved(); });
   on("POST", "/settings-mail/test", () => { throw unavailable("Sending email"); });
+  on("POST", "/settings-mail/certificate", () => { throw notSaved(); });
+  on("DELETE", "/settings-mail/certificate/next", () => { throw notSaved(); });
 
   resource("/billing/tax-rates", taxRates, { what: "tax rate", archivable: true, defaultSort: "name", requiredFields: ["name", "percent"] });
   resource("/billing/products", products, {

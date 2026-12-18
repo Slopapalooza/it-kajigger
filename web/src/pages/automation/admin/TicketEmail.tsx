@@ -8,6 +8,7 @@ import { api, errorMessage, type List } from "@/lib/api";
 import { fmtDateTime, timeAgo } from "@/lib/format";
 import { useInvalidate, type Client } from "@/lib/scope";
 import { Note } from "@/pages/billing/common";
+import { CertificatePanel, type CertView } from "@/pages/billing/MailCertificate";
 import { emailKindLabel } from "@/pages/psa/ticket/types";
 import { AdminOnly, isJsonEqual, RowMenu, Segmented, StringList, useUnsavedGuard } from "../shared";
 
@@ -15,11 +16,11 @@ type Settings = {
   requester_created: boolean; requester_reply: boolean; requester_resolved: boolean; tech_assigned: boolean; tech_client_reply: boolean;
   new_ticket_to: string[]; from_name: string; signature: string; add_cc_watchers: boolean; create_contacts: boolean;
 };
-type SettingsView = { settings: Settings; smtp_configured: boolean };
+type SettingsView = { settings: Settings; outgoing_configured?: boolean; smtp_configured: boolean };
 type Mailbox = {
   id: number; name: string; kind: "imap" | "graph"; address: string; imap_host: string | null; imap_port: number | null; imap_security: "tls" | "starttls" | "none";
   imap_username: string | null; imap_folder: string; has_imap_password: boolean; graph_tenant_id: string | null; graph_client_id: string | null; has_graph_secret: boolean;
-  send_via_graph: boolean; default_client_id: number | null; default_client_name: string | null; default_priority: string; default_category: string | null;
+  graph_auth: "secret" | "certificate"; graph_certificate: CertView | null; graph_next_certificate: CertView | null; send_via_graph: boolean; default_client_id: number | null; default_client_name: string | null; default_priority: string; default_category: string | null;
   enabled: boolean; last_checked_at: string | null; last_error: string | null; messages_7d: number;
 };
 type InboundRow = { id: number; mailbox_name: string | null; from_addr: string | null; subject: string | null; outcome: string; note: string | null; ticket_id: number | null; ticket_number: number | null; created_at: string };
@@ -67,9 +68,9 @@ function NotificationsTab({ hasGraphSend }: { hasGraphSend: boolean }) {
   };
   return (
     <form onSubmit={save} className="grid items-start gap-4 lg:grid-cols-2">
-      {!data.smtp_configured && !hasGraphSend && (
+      {!(data.outgoing_configured ?? data.smtp_configured) && !hasGraphSend && (
         <Note tone="yellow" className="lg:col-span-2">
-          <span className="flex items-start gap-2"><AlertTriangle className="mt-0.5 size-4 shrink-0" /><span>Outgoing email is not set up, so nothing is sent yet. Set up an SMTP server under <Link to="/admin/settings?tab=email" className="font-medium underline">Settings › Outgoing email</Link>, or a Microsoft 365 mailbox that sends through Graph.</span></span>
+          <span className="flex items-start gap-2"><AlertTriangle className="mt-0.5 size-4 shrink-0" /><span>Outgoing email is not set up, so nothing is sent yet. Set it up under <Link to="/admin/settings?tab=email" className="font-medium underline">Settings › Outgoing email</Link> (SMTP, Microsoft 365, or Google Workspace), or let a Microsoft 365 mailbox send its own ticket email.</span></span>
         </Note>
       )}
       <Card title="To the client">
@@ -127,24 +128,31 @@ function NotificationsTab({ hasGraphSend }: { hasGraphSend: boolean }) {
 
 type MailboxForm = {
   name: string; kind: "imap" | "graph"; address: string; imap_host: string; imap_port: string; imap_security: "tls" | "starttls" | "none"; imap_username: string;
-  imap_password: string; imap_folder: string; graph_tenant_id: string; graph_client_id: string; graph_secret: string; send_via_graph: boolean;
+  imap_password: string; imap_folder: string; graph_tenant_id: string; graph_client_id: string; graph_auth: "secret" | "certificate"; graph_secret: string; send_via_graph: boolean;
   default_client_id: string; default_priority: string; default_category: string; enabled: boolean;
 };
 
-function MailboxDialog({ open, onClose, mailbox, clients, onSaved }: { open: boolean; onClose: () => void; mailbox: Mailbox | null; clients: Client[]; onSaved: () => void }) {
+function MailboxDialog({ open, onClose, mailbox, clients, onSaved, onCreated }: {
+  open: boolean; onClose: () => void; mailbox: Mailbox | null; clients: Client[]; onSaved: () => void; onCreated: (mb: Mailbox) => void;
+}) {
   const { toast } = useFeedback();
   const blank: MailboxForm = { name: "", kind: "graph", address: "", imap_host: "", imap_port: "", imap_security: "tls", imap_username: "", imap_password: "", imap_folder: "INBOX",
-    graph_tenant_id: "", graph_client_id: "", graph_secret: "", send_via_graph: true, default_client_id: "", default_priority: "medium", default_category: "", enabled: true };
+    graph_tenant_id: "", graph_client_id: "", graph_auth: "certificate", graph_secret: "", send_via_graph: true, default_client_id: "", default_priority: "medium", default_category: "", enabled: true };
   const [form, setForm] = useState<MailboxForm>(blank);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>(null);
+  // The mailbox's certificates as the server last answered (they change without the form being saved).
+  const [certs, setCerts] = useState<{ current: CertView | null; next: CertView | null }>({ current: null, next: null });
+  const [certBusy, setCertBusy] = useState(false);
   useEffect(() => {
     if (!open) return;
     setError(null);
+    setCerts({ current: mailbox?.graph_certificate ?? null, next: mailbox?.graph_next_certificate ?? null });
     setForm(mailbox ? {
       name: mailbox.name, kind: mailbox.kind, address: mailbox.address, imap_host: mailbox.imap_host ?? "", imap_port: mailbox.imap_port ? String(mailbox.imap_port) : "",
       imap_security: mailbox.imap_security, imap_username: mailbox.imap_username ?? "", imap_password: "", imap_folder: mailbox.imap_folder,
-      graph_tenant_id: mailbox.graph_tenant_id ?? "", graph_client_id: mailbox.graph_client_id ?? "", graph_secret: "", send_via_graph: mailbox.send_via_graph,
+      graph_tenant_id: mailbox.graph_tenant_id ?? "", graph_client_id: mailbox.graph_client_id ?? "", graph_auth: mailbox.graph_auth ?? "secret", graph_secret: "",
+      send_via_graph: mailbox.send_via_graph,
       default_client_id: mailbox.default_client_id ? String(mailbox.default_client_id) : "", default_priority: mailbox.default_priority,
       default_category: mailbox.default_category ?? "", enabled: mailbox.enabled,
     } : blank);
@@ -156,7 +164,7 @@ function MailboxDialog({ open, onClose, mailbox, clients, onSaved }: { open: boo
     if (form.kind === "imap" && (!form.imap_host.trim() || !form.imap_username.trim())) return setError(new Error("Enter the IMAP server and user name."));
     if (form.kind === "imap" && !mailbox?.has_imap_password && !form.imap_password) return setError(new Error("Enter the password (an app password for most providers)."));
     if (form.kind === "graph" && (!form.graph_tenant_id.trim() || !form.graph_client_id.trim())) return setError(new Error("Enter the tenant ID and client ID."));
-    if (form.kind === "graph" && !mailbox?.has_graph_secret && !form.graph_secret) return setError(new Error("Enter the client secret."));
+    if (form.kind === "graph" && form.graph_auth === "secret" && !mailbox?.has_graph_secret && !form.graph_secret) return setError(new Error("Enter the client secret."));
     setBusy(true);
     setError(null);
     const body: Record<string, unknown> = {
@@ -165,12 +173,23 @@ function MailboxDialog({ open, onClose, mailbox, clients, onSaved }: { open: boo
       ...(form.kind === "imap"
         ? { imap_host: form.imap_host, imap_port: form.imap_port ? Number(form.imap_port) : null, imap_security: form.imap_security, imap_username: form.imap_username,
             imap_folder: form.imap_folder, ...(form.imap_password ? { imap_password: form.imap_password } : {}), send_via_graph: false }
-        : { graph_tenant_id: form.graph_tenant_id, graph_client_id: form.graph_client_id, send_via_graph: form.send_via_graph,
-            ...(form.graph_secret ? { graph_secret: form.graph_secret } : {}) }),
+        : { graph_tenant_id: form.graph_tenant_id, graph_client_id: form.graph_client_id, graph_auth: form.graph_auth, send_via_graph: form.send_via_graph,
+            ...(form.graph_secret && form.graph_auth === "secret" ? { graph_secret: form.graph_secret } : {}) }),
     };
     try {
-      if (mailbox) await api.patch(`/mailboxes/${mailbox.id}`, body);
-      else await api.post("/mailboxes", body);
+      if (mailbox) {
+        await api.patch(`/mailboxes/${mailbox.id}`, body);
+      } else {
+        let created = await api.post<Mailbox>("/mailboxes", body);
+        // A mailbox that signs in with a certificate gets one right away, and stays open so it can be downloaded.
+        if (created.kind === "graph" && created.graph_auth === "certificate") {
+          created = await api.post<Mailbox>(`/mailboxes/${created.id}/certificate`);
+          toast("Mailbox added. Download its certificate and upload it to the app registration.");
+          onSaved();
+          onCreated(created);
+          return;
+        }
+      }
       toast(mailbox ? "Mailbox saved" : "Mailbox added");
       onSaved();
       onClose();
@@ -178,6 +197,22 @@ function MailboxDialog({ open, onClose, mailbox, clients, onSaved }: { open: boo
       setError(new Error(errorMessage(err)));
     } finally {
       setBusy(false);
+    }
+  };
+  const certificate = async (action: "create" | "discard") => {
+    if (!mailbox) return;
+    setCertBusy(true);
+    try {
+      const row = action === "create"
+        ? await api.post<Mailbox>(`/mailboxes/${mailbox.id}/certificate`)
+        : await api.del<Mailbox>(`/mailboxes/${mailbox.id}/certificate/next`);
+      setCerts({ current: row.graph_certificate, next: row.graph_next_certificate });
+      onSaved();
+      toast(action === "create" ? "Certificate created. Download it and upload it to the app registration." : "New certificate discarded");
+    } catch (e) {
+      toast(errorMessage(e), "error");
+    } finally {
+      setCertBusy(false);
     }
   };
   return (
@@ -197,13 +232,28 @@ function MailboxDialog({ open, onClose, mailbox, clients, onSaved }: { open: boo
         </div>
         {form.kind === "graph" ? (
           <div className="space-y-3.5 rounded-lg border border-ink-200 p-3.5">
-            <p className="text-[12.5px] text-ink-600">Register an app in Entra ID with the <span className="font-mono text-[12px]">Mail.ReadWrite</span> application permission (and <span className="font-mono text-[12px]">Mail.Send</span> to send from this mailbox), grant admin consent, and limit it to this mailbox with an Exchange application access policy.</p>
+            <p className="text-[12.5px] text-ink-600">Register an app in Entra ID and give it this mailbox only, in Exchange Online: the <span className="font-mono text-[12px]">Application Mail.ReadWrite</span> role to read it (and <span className="font-mono text-[12px]">Application Mail.Send</span> to send from it) with RBAC for Applications, or the Entra permissions limited by an application access policy.</p>
             <div className="grid gap-3.5 sm:grid-cols-2">
               <Field label="Tenant ID"><Input value={form.graph_tenant_id} spellCheck={false} onChange={(e) => set({ graph_tenant_id: e.target.value })} /></Field>
               <Field label="Client ID"><Input value={form.graph_client_id} spellCheck={false} onChange={(e) => set({ graph_client_id: e.target.value })} /></Field>
-              <Field label="Client secret" hint={mailbox?.has_graph_secret ? "Saved. Enter a new one only to replace it." : "Stored encrypted."} className="sm:col-span-2">
-                <Input type="password" value={form.graph_secret} autoComplete="new-password" placeholder={mailbox?.has_graph_secret ? "Saved" : ""} onChange={(e) => set({ graph_secret: e.target.value })} />
-              </Field>
+              <div className="sm:col-span-2">
+                <span className="mb-1 block text-[13px] font-medium text-ink-700">Sign in with</span>
+                <Segmented value={form.graph_auth} label="Credential" onChange={(graph_auth) => set({ graph_auth })}
+                  options={[{ value: "certificate", label: "Certificate (recommended)" }, { value: "secret", label: "Client secret" }]} />
+              </div>
+              {form.graph_auth === "certificate" ? (
+                <div className="sm:col-span-2">
+                  {mailbox
+                    ? <CertificatePanel current={certs.current} next={certs.next} busy={certBusy} fileName={`it-kajigger-${mailbox.address.split("@")[0]}.cer`}
+                        onCreate={() => void certificate("create")} onDiscardNext={() => void certificate("discard")} />
+                    : <p className="text-[12.5px] text-ink-600">IT-Kajigger creates the certificate when you add the mailbox. Upload it to the app registration under Certificates & secrets, then test the connection.</p>}
+                  {mailbox && mailbox.graph_auth !== "certificate" && <p className="mt-1.5 text-xs text-ink-500">Save to sign in with the certificate instead of the client secret.</p>}
+                </div>
+              ) : (
+                <Field label="Client secret" hint={mailbox?.has_graph_secret ? "Saved. Enter a new one only to replace it." : "The secret's value, not its ID. Stored encrypted."} className="sm:col-span-2">
+                  <Input type="password" value={form.graph_secret} autoComplete="new-password" placeholder={mailbox?.has_graph_secret ? "Saved" : ""} onChange={(e) => set({ graph_secret: e.target.value })} />
+                </Field>
+              )}
             </div>
             <Switch checked={form.send_via_graph} onChange={(v) => set({ send_via_graph: v })} label="Send ticket email for these tickets from this mailbox" />
           </div>
@@ -251,8 +301,9 @@ function MailboxesTab({ mailboxes, refresh }: { mailboxes: Mailbox[]; refresh: (
   const run = async (mb: Mailbox, action: "test" | "check") => {
     setBusy(mb.id);
     try {
-      const res = await api.post<{ ok: boolean; error?: string; processed?: number }>(`/mailboxes/${mb.id}/${action}`);
+      const res = await api.post<{ ok: boolean; error?: string; processed?: number; certificate_switched?: boolean }>(`/mailboxes/${mb.id}/${action}`);
       if (!res.ok) toast(res.error ?? "Failed", "error");
+      else if (res.certificate_switched) toast(`${mb.name}: signed in with the new certificate, which is now in use`);
       else toast(action === "test" ? `${mb.name}: signed in and opened the mailbox` : `${mb.name}: ${res.processed ?? 0} new message(s)`);
       refresh();
     } catch (e) {
@@ -263,9 +314,13 @@ function MailboxesTab({ mailboxes, refresh }: { mailboxes: Mailbox[]; refresh: (
   };
   const remove = async (mb: Mailbox) => {
     if (!(await confirm({ title: `Remove ${mb.name}?`, message: "IT-Kajigger stops reading it. Tickets that came from it are kept.", confirmLabel: "Remove", danger: true }))) return;
-    await api.del(`/mailboxes/${mb.id}`);
-    toast("Mailbox removed");
-    refresh();
+    try {
+      await api.del(`/mailboxes/${mb.id}`);
+      toast("Mailbox removed");
+      refresh();
+    } catch (e) {
+      toast(errorMessage(e), "error");
+    }
   };
   return (
     <>
@@ -308,7 +363,8 @@ function MailboxesTab({ mailboxes, refresh }: { mailboxes: Mailbox[]; refresh: (
           })}
         </div>
       )}
-      <MailboxDialog open={editing !== undefined} onClose={() => setEditing(undefined)} mailbox={editing ?? null} clients={clients.data?.items ?? []} onSaved={refresh} />
+      <MailboxDialog key={editing ? editing.id : "new"} open={editing !== undefined} onClose={() => setEditing(undefined)} mailbox={editing ?? null}
+        clients={clients.data?.items ?? []} onSaved={refresh} onCreated={(mb) => setEditing(mb)} />
     </>
   );
 }

@@ -59,6 +59,25 @@ func requireTestDB(t *testing.T) {
 	}
 }
 
+// lockMailSettings makes tests that change the outgoing email settings wait for each other, also across packages
+// (go test runs packages at the same time, and they share the database). Call it before saving the settings to restore.
+func lockMailSettings(t *testing.T) {
+	t.Helper()
+	ctx := context.Background()
+	conn, err := testApp.DB.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Exec(ctx, `select pg_advisory_lock(7277011)`); err != nil {
+		conn.Release()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = conn.Exec(context.Background(), `select pg_advisory_unlock(7277011)`)
+		conn.Release()
+	})
+}
+
 // testClient returns any active client to attach test rows to.
 func testClient(t *testing.T) int64 {
 	t.Helper()

@@ -5,6 +5,7 @@ import { Fragment, useEffect, useState, type FormEvent } from "react";
 import { severityTone, StatusBadge } from "@/components/bits";
 import { Badge, Button, EmptyState, ErrorNote, Field, Input, Loading, Modal, PageHeader, Select, Switch, useFeedback } from "@/components/ui";
 import { api, errorMessage, type List } from "@/lib/api";
+import { Link } from "react-router";
 import { useInvalidate } from "@/lib/scope";
 import { AdminOnly, RowMenu } from "../shared";
 
@@ -13,7 +14,7 @@ type Channel = { id: number; name: string; type: ChannelType; config: Record<str
 type TestResult = { ok: boolean; error?: string; at: number };
 
 const TYPES: Record<ChannelType, { label: string; icon: LucideIcon; secretLabel: string; placeholder: string; help: string }> = {
-  email: { label: "Email", icon: Mail, secretLabel: "SMTP password", placeholder: "", help: "Sends each alert by email through its own SMTP server, set below (not the one under Settings › Outgoing email)." },
+  email: { label: "Email", icon: Mail, secretLabel: "SMTP password", placeholder: "", help: "Sends each alert by email, through the outgoing email settings or an SMTP server of its own." },
   webhook: { label: "Webhook", icon: Webhook, secretLabel: "Webhook URL", placeholder: "https://example.com/hooks/kajigger", help: "Posts each alert as JSON to a URL you choose." },
   slack: { label: "Slack", icon: MessageSquare, secretLabel: "Slack incoming webhook URL", placeholder: "https://hooks.slack.com/services/…", help: "Posts each alert to a Slack channel through an incoming webhook." },
   teams: { label: "Microsoft Teams", icon: MessageSquare, secretLabel: "Teams incoming webhook URL", placeholder: "https://…webhook.office.com/…", help: "Posts each alert to a Teams channel through an incoming webhook." },
@@ -24,8 +25,18 @@ const SEVERITY_OPTIONS = [
   { value: "major", label: "Major and above" }, { value: "critical", label: "Critical only" },
 ];
 
-type Form = { name: string; type: ChannelType; min_severity: string; enabled: boolean; secret: string; host: string; port: string; username: string; from: string; to: string; tls: string };
-const emptyForm: Form = { name: "", type: "webhook", min_severity: "moderate", enabled: true, secret: "", host: "", port: "587", username: "", from: "", to: "", tls: "starttls" };
+type SendVia = "outgoing" | "smtp";
+type Form = {
+  name: string; type: ChannelType; min_severity: string; enabled: boolean; secret: string; send_via: SendVia;
+  host: string; port: string; username: string; from: string; to: string; tls: string;
+};
+const emptyForm: Form = { name: "", type: "webhook", min_severity: "moderate", enabled: true, secret: "", send_via: "outgoing", host: "", port: "587", username: "", from: "", to: "", tls: "starttls" };
+
+/** How an email channel sends. One saved before the choice existed has an SMTP host and keeps using it. */
+function sendViaOf(c: Record<string, any>): SendVia {
+  if (c.send_via === "outgoing" || c.send_via === "smtp") return c.send_via;
+  return c.host ? "smtp" : "outgoing";
+}
 
 function ChannelDialog({ open, onClose, channel, onSaved }: { open: boolean; onClose: () => void; channel: Channel | null; onSaved: () => void }) {
   const { toast } = useFeedback();
@@ -37,13 +48,14 @@ function ChannelDialog({ open, onClose, channel, onSaved }: { open: boolean; onC
     setError(null);
     const c = channel?.config ?? {};
     setForm(channel ? {
-      name: channel.name, type: channel.type, min_severity: channel.min_severity, enabled: channel.enabled, secret: "",
+      name: channel.name, type: channel.type, min_severity: channel.min_severity, enabled: channel.enabled, secret: "", send_via: sendViaOf(c),
       host: c.host ?? "", port: String(c.port ?? "587"), username: c.username ?? "", from: c.from ?? "", to: c.to ?? "", tls: c.tls ?? "starttls",
     } : emptyForm);
   }, [open]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const info = TYPES[form.type];
   const isEmail = form.type === "email";
+  const ownSMTP = isEmail && form.send_via === "smtp";
   // A stored secret is never sent back. It can be kept only while the channel type stays the same.
   const savedSecret = !!channel?.has_secret && channel.type === form.type;
   const set = <K extends keyof Form>(k: K, v: Form[K]) => setForm((f) => ({ ...f, [k]: v }));
@@ -54,16 +66,20 @@ function ChannelDialog({ open, onClose, channel, onSaved }: { open: boolean; onC
     const secret = form.secret.trim();
     let config: Record<string, unknown> = {};
     if (isEmail) {
-      const port = Number(form.port);
-      if (!form.host.trim()) return setError(new Error("Enter the SMTP server's host name."));
-      if (!Number.isInteger(port) || port < 1 || port > 65535) return setError(new Error("Enter a port between 1 and 65535."));
-      if (!form.from.trim()) return setError(new Error("Enter the address the emails are sent from."));
       const recipients = form.to.split(",").map((x) => x.trim()).filter(Boolean);
       if (!recipients.length) return setError(new Error("Enter at least one recipient."));
       const bad = recipients.find((r) => !/^\S+@\S+\.\S+$/.test(r));
       if (bad) return setError(new Error(`${bad} is not a valid email address.`));
-      if (form.username.trim() && !secret && !savedSecret) return setError(new Error("Enter the SMTP password for that user name."));
-      config = { host: form.host.trim(), port, username: form.username.trim(), from: form.from.trim(), to: recipients.join(", "), tls: form.tls };
+      if (ownSMTP) {
+        const port = Number(form.port);
+        if (!form.host.trim()) return setError(new Error("Enter the SMTP server's host name."));
+        if (!Number.isInteger(port) || port < 1 || port > 65535) return setError(new Error("Enter a port between 1 and 65535."));
+        if (!form.from.trim()) return setError(new Error("Enter the address the emails are sent from."));
+        if (form.username.trim() && !secret && !savedSecret) return setError(new Error("Enter the SMTP password for that user name."));
+        config = { send_via: "smtp", host: form.host.trim(), port, username: form.username.trim(), from: form.from.trim(), to: recipients.join(", "), tls: form.tls };
+      } else {
+        config = { send_via: "outgoing", to: recipients.join(", ") };
+      }
     } else {
       if (!secret && !savedSecret) return setError(new Error(`Enter the ${info.secretLabel.charAt(0).toLowerCase()}${info.secretLabel.slice(1)}.`));
       if (secret && !/^https?:\/\/[^\s/]+/i.test(secret)) return setError(new Error("The URL must start with https:// or http://."));
@@ -107,7 +123,7 @@ function ChannelDialog({ open, onClose, channel, onSaved }: { open: boolean; onC
     <Modal
       open={open}
       onClose={onClose}
-      size={isEmail ? "lg" : "md"}
+      size={ownSMTP ? "lg" : "md"}
       title={channel ? `Edit ${channel.name}` : "New notification channel"}
       footer={
         <>
@@ -134,7 +150,18 @@ function ChannelDialog({ open, onClose, channel, onSaved }: { open: boolean; onC
             {SEVERITY_OPTIONS.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
           </Select>
         </Field>
-        {isEmail ? (
+        {isEmail && (
+          <>
+            <Field label="Recipients" required hint="Separate several addresses with commas."><Input value={form.to} placeholder="oncall@example.com" onChange={(e) => set("to", e.target.value)} /></Field>
+            <Field label="Send through" hint={ownSMTP ? "This channel's own server, set below." : <>The method under <Link to="/admin/settings?tab=email" className="font-medium text-brand-700 hover:underline">Settings › Outgoing email</Link>: SMTP, Microsoft 365, or Google Workspace.</>}>
+              <Select value={form.send_via} onChange={(e) => set("send_via", e.target.value as SendVia)}>
+                <option value="outgoing">Outgoing email settings</option>
+                <option value="smtp">Its own SMTP server</option>
+              </Select>
+            </Field>
+          </>
+        )}
+        {ownSMTP ? (
           <>
             <div className="border-b border-ink-100 pt-1 pb-1 text-[11px] font-semibold tracking-wider text-ink-400 uppercase">SMTP server</div>
             <div className="grid gap-3.5 sm:grid-cols-6">
@@ -149,12 +176,11 @@ function ChannelDialog({ open, onClose, channel, onSaved }: { open: boolean; onC
               </Field>
               <Field label="User name" className="sm:col-span-3" hint="Leave empty if the server needs no sign-in."><Input autoComplete="off" value={form.username} onChange={(e) => set("username", e.target.value)} /></Field>
               <div className="sm:col-span-3">{secretField}</div>
-              <Field label="From address" required className="sm:col-span-3"><Input type="email" value={form.from} placeholder="alerts@example.com" onChange={(e) => set("from", e.target.value)} /></Field>
-              <Field label="Recipients" required className="sm:col-span-3" hint="Separate several addresses with commas."><Input value={form.to} placeholder="oncall@example.com" onChange={(e) => set("to", e.target.value)} /></Field>
+              <Field label="From address" required className="sm:col-span-6"><Input type="email" value={form.from} placeholder="alerts@example.com" onChange={(e) => set("from", e.target.value)} /></Field>
             </div>
             {form.tls === "none" && <p className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-[13px] text-amber-900">Without encryption the SMTP password and alert contents cross the network in clear text.</p>}
           </>
-        ) : secretField}
+        ) : !isEmail && secretField}
         <ErrorNote error={error} />
       </form>
     </Modal>
