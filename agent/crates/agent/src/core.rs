@@ -110,6 +110,9 @@ pub struct Core {
     /// Holds back releases of a self-initiated isolation that may predate the server's knowledge of it.
     release_gate: Mutex<ReleaseGate>,
     safe_skip_reported: AtomicBool,
+    /// Volatile frames put in the send queue, and taken from it by the session (D3-04, [`Core::volatile_mark`]).
+    volatile_queued: std::sync::atomic::AtomicU64,
+    volatile_taken: std::sync::atomic::AtomicU64,
     pub jobs: crate::jobs::Registry,
     /// Ghost Shell workspace grants, the change journal, and terminals.
     pub ghost: crate::ghost::Ghost,
@@ -326,6 +329,8 @@ impl Core {
             isolation_gate: tokio::sync::Mutex::new(()),
             release_gate: Mutex::new(ReleaseGate::default()),
             safe_skip_reported: AtomicBool::new(false),
+            volatile_queued: std::sync::atomic::AtomicU64::new(0),
+            volatile_taken: std::sync::atomic::AtomicU64::new(0),
             jobs: crate::jobs::Registry::default(),
             ghost,
             relay,
@@ -529,7 +534,27 @@ impl Core {
         }
         if self.volatile_tx.try_send(message).is_err() {
             log::warn!(target: "core", "the send queue is full; a frame was dropped");
+        } else {
+            self.volatile_queued.fetch_add(1, Ordering::SeqCst);
         }
+    }
+
+    /// How many volatile frames were queued so far. Once [`Core::volatile_taken_up_to`] this mark, every frame queued
+    /// before it has left the queue, and the session sends whatever it took before anything it does next, the outbox
+    /// included (D3-04: a job's final frame, stored durably, must not overtake its last `running` frames).
+    pub fn volatile_mark(&self) -> u64 {
+        self.volatile_queued.load(Ordering::SeqCst)
+    }
+
+    /// Whether the session took every volatile frame up to `mark` from the queue (or there is no connection, which
+    /// drops them anyway).
+    pub fn volatile_taken_up_to(&self, mark: u64) -> bool {
+        !self.is_connected() || self.volatile_taken.load(Ordering::SeqCst) >= mark
+    }
+
+    /// The session took one frame from the send queue.
+    pub fn note_volatile_taken(&self) {
+        self.volatile_taken.fetch_add(1, Ordering::SeqCst);
     }
 
     /// Like [`Core::send_volatile`], but waits (up to five seconds) for room in the
@@ -550,6 +575,7 @@ impl Core {
             log::warn!(target: "core", "the send queue stayed full; a frame was dropped");
             return false;
         }
+        self.volatile_queued.fetch_add(1, Ordering::SeqCst);
         true
     }
 
@@ -1733,6 +1759,12 @@ pub mod ownership {
 pub struct CoreSink(pub Arc<Core>);
 
 impl JobSink for CoreSink {
+    fn mark(&self) -> Option<u64> {
+        Some(self.0.volatile_mark())
+    }
+    fn taken(&self, mark: u64) -> bool {
+        self.0.volatile_taken_up_to(mark)
+    }
     fn send(&self, update: JobUpdate) {
         if update.is_final {
             self.0.send_durable(AgentMessage::JobUpdate(update));

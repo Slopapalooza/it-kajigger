@@ -129,7 +129,19 @@ impl StreamDecoder {
 /// connection when there is one and stores final frames durably.
 pub trait JobSink: Send + Sync {
     fn send(&self, update: JobUpdate);
+    /// A mark of the frames sent so far that may still wait in a queue (`None`: nothing waits, frames leave in order).
+    fn mark(&self) -> Option<u64> {
+        None
+    }
+    /// Whether everything up to `mark` has left the queue.
+    fn taken(&self, _mark: u64) -> bool {
+        true
+    }
 }
+
+/// How long [`Reporter::finish`] waits for its last `running` frames to leave the send queue before it stores the final
+/// frame anyway.
+const SETTLE_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// How a job ended.
 #[derive(Debug, Clone, PartialEq)]
@@ -289,6 +301,15 @@ impl Reporter {
             };
             self.sink.send(JobUpdate::running(self.job_id, frame));
         }
+        // D3-04: the final frame is stored durably and the outbox can be flushed ahead of the send queue, so it waits
+        // until the `running` frames queued before it have left the queue; the server ignores `running` frames after
+        // the final one, and the tail of the output (often the error) would be lost.
+        if let Some(mark) = self.sink.mark() {
+            let until = Instant::now() + SETTLE_LIMIT;
+            while !self.sink.taken(mark) && Instant::now() < until {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }
         let output = self.state().buffer.take_frame();
         self.sink.send(JobUpdate {
             job_id: self.job_id,
@@ -443,6 +464,68 @@ mod tests {
         assert_eq!(frames[1].output, "one\n");
         assert_eq!(frames[2].output, "two\n");
         assert!(frames.iter().all(|f| f.status == JobStatus::Running && !f.is_final));
+    }
+
+    /// A sink whose frames wait in a queue that a slow session empties (D3-04).
+    struct QueuedSink {
+        queued: std::sync::atomic::AtomicU64,
+        taken: Arc<std::sync::atomic::AtomicU64>,
+        /// For each frame: whether it is final, and how many queued frames had been taken when it was sent.
+        sent: Mutex<Vec<(bool, u64)>>,
+    }
+
+    impl JobSink for QueuedSink {
+        fn send(&self, update: JobUpdate) {
+            use std::sync::atomic::Ordering::SeqCst;
+            if !update.is_final {
+                self.queued.fetch_add(1, SeqCst);
+            }
+            self.sent.lock().expect("lock").push((update.is_final, self.taken.load(SeqCst)));
+        }
+        fn mark(&self) -> Option<u64> {
+            Some(self.queued.load(std::sync::atomic::Ordering::SeqCst))
+        }
+        fn taken(&self, mark: u64) -> bool {
+            self.taken.load(std::sync::atomic::Ordering::SeqCst) >= mark
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_final_frame_waits_until_the_running_frames_left_the_queue() {
+        use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+        let taken = Arc::new(AtomicU64::new(0));
+        let sink = Arc::new(QueuedSink {
+            queued: AtomicU64::new(0),
+            taken: taken.clone(),
+            sent: Mutex::new(Vec::new()),
+        });
+        let reporter = Reporter::new(3, sink.clone());
+        reporter.started();
+        reporter.push_bytes(Stream::Stdout, "y".repeat(100_000).as_bytes());
+        // The session takes the queued frames only after a while (it is sending a large inventory frame).
+        let slow = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+            taken.store(u64::MAX, SeqCst);
+        });
+        reporter.finish(Outcome::success()).await;
+        slow.await.expect("join");
+        let sent = sink.sent.lock().expect("lock").clone();
+        let (is_final, taken_then) = *sent.last().expect("final");
+        assert!(is_final);
+        assert_eq!(taken_then, u64::MAX, "the final frame was stored only after the queue was emptied");
+
+        // A queue that is never emptied delays the final frame by at most the limit.
+        let stuck = Arc::new(QueuedSink {
+            queued: AtomicU64::new(0),
+            taken: Arc::new(AtomicU64::new(0)),
+            sent: Mutex::new(Vec::new()),
+        });
+        let reporter = Reporter::new(4, stuck.clone());
+        reporter.started();
+        let start = Instant::now();
+        reporter.finish(Outcome::success()).await;
+        assert!(Instant::now() - start <= SETTLE_LIMIT + std::time::Duration::from_secs(1));
+        assert!(stuck.sent.lock().expect("lock").last().expect("final").0);
     }
 
     #[tokio::test(start_paused = true)]

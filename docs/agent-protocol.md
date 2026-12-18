@@ -264,6 +264,9 @@ password only through an audited request (see `docs/api/rmm.md`).
   one frame with `final: true`. `exit_code`, `error`, and `result` are only meaningful on the final frame.
 - Total output is capped at 1 MiB per job; after that the agent appends `\n[output truncated]` once.
 - If the connection drops, the agent buffers final frames on disk and replays them after reconnecting.
+- The final frame is stored only once the job's last `running` frames have left the send queue (waiting at most
+  10 seconds), so it does not overtake them on a busy connection (agent 0.1.42 and later). A `running` frame lost
+  with a dropped connection is not sent again.
 
 **`event`** (things the agent noticed on its own)
 

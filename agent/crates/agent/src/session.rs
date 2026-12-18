@@ -470,7 +470,9 @@ async fn connection(core: &Arc<Core>, mut socket: Socket) -> SessionEnd {
 
     // Frames queued for an earlier connection are stale.
     let mut volatile = core.volatile_rx.lock().await;
-    while volatile.try_recv().is_ok() {}
+    while volatile.try_recv().is_ok() {
+        core.note_volatile_taken();
+    }
 
     // The address this session uses: when the configuration moves to another one, the session ends.
     let connected_to = core.config().server;
@@ -706,6 +708,7 @@ async fn connection(core: &Arc<Core>, mut socket: Socket) -> SessionEnd {
             }
             outgoing = volatile.recv() => {
                 let Some(message) = outgoing else { return end_with(welcomed_at, false, "the send queue closed".to_string()) };
+                core.note_volatile_taken();
                 // Durable frames stored before this one go first, whichever branch `select!` picked: the
                 // `ReleaseGate` relies on the isolation report leaving before a heartbeat queued after it.
                 if welcomed && core.is_approved() && core.outbox.has_unsent() {
