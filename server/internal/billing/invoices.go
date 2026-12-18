@@ -522,6 +522,10 @@ func (m *module) invoiceAction(action string) httpx.Handler {
 				sent_at = now(), updated_at = now() where id = $1`, id); err != nil {
 				return err
 			}
+			// An invoice that owes nothing (a zero or credit total) is paid as soon as it is sent.
+			if _, err := m.a.DB.Exec(ctx, `select recalc_invoice($1)`, id); err != nil {
+				return err
+			}
 			if in.Email == nil || *in.Email {
 				to, err := m.emailInvoice(ctx, id)
 				out["emailed"] = err == nil

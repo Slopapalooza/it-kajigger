@@ -103,7 +103,7 @@ endpoints, which mark the work as billed.
 Tax per line = amount x the tax rate's percent (0 when the client is tax exempt). Totals are computed by the server.
 
 Statuses: `draft` -> `sent` -> `viewed` (client opened the link) -> `partial` / `paid`; `void`. `overdue` is a flag
-(open and past due), not a status.
+(open and past due), not a status. An invoice with a zero or negative total (a $0 period, a credit) is `paid` once sent.
 
 ## Payments
 
