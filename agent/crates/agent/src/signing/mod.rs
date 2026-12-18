@@ -117,13 +117,40 @@ pub struct Service {
     /// One round of trust store changes at a time.
     trust_gate: Mutex<()>,
     skip_logged: AtomicBool,
+    /// Why the pin or the list on disk could not be read (B-19); `None` while both are fine.
+    unreadable: Mutex<Unreadable>,
 }
 
-fn load_list(path: &Path) -> Signing {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+/// Files of the signing state that exist but could not be read. Neither counts as missing: an unreadable pin refuses
+/// every list until it can be read, and an unreadable list refuses every build until the server's list is stored.
+#[derive(Default)]
+struct Unreadable {
+    pin: Option<String>,
+    list: Option<String>,
+}
+
+/// The list on disk: the default (no publishers) only when there is no file.
+fn read_list(path: &Path) -> Result<Signing, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Signing::default()),
+        Err(e) => return Err(format!("{} could not be read ({e})", path.display())),
+    };
+    serde_json::from_str(&text).map_err(|_| format!("{} is damaged", path.display()))
+}
+
+/// Writes a file of the signing state, trying twice more when a write fails for a moment (a scanner holding the
+/// file).
+fn write_with_retries(what: impl Fn() -> Result<(), String>) -> Result<(), String> {
+    let mut saved = what();
+    for _ in 0..2 {
+        if saved.is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        saved = what();
+    }
+    saved
 }
 
 impl Service {
@@ -132,13 +159,25 @@ impl Service {
     pub fn new(backends: Backends, safe: SafeMode, manage_trust: bool, paths: &Paths) -> Arc<Service> {
         let list_file = paths.signing_file();
         let pin_file = paths.signing_pin_file();
+        let mut unreadable = Unreadable::default();
+        let pin = Pin::read(&pin_file).unwrap_or_else(|e| {
+            log::error!(target: "signing", "the pinned list key: {e}; publisher lists are refused until it can be read");
+            unreadable.pin = Some(e);
+            None
+        });
+        let list = read_list(&list_file).unwrap_or_else(|e| {
+            log::error!(target: "signing", "the publisher list: {e}; builds are refused until the server's list is stored again");
+            unreadable.list = Some(e);
+            Signing::default()
+        });
         Arc::new(Service {
             inspector: backends.inspector,
             store: backends.store,
             safe,
             manage_trust,
-            current: RwLock::new(load_list(&list_file)),
-            pin: RwLock::new(Pin::load(&pin_file)),
+            current: RwLock::new(list),
+            pin: RwLock::new(pin),
+            unreadable: Mutex::new(unreadable),
             last_refusal: Mutex::new(None),
             list_file,
             pin_file,
@@ -165,8 +204,29 @@ impl Service {
     pub fn accept(&self, incoming: Signing) -> Result<bool, Refusal> {
         let mut current = self.current.write().unwrap_or_else(|e| e.into_inner());
         let mut pin = self.pin.write().unwrap_or_else(|e| e.into_inner());
+        let mut unreadable = self.unreadable.lock().unwrap_or_else(|e| e.into_inner());
+        // A pin that could not be read is read again; until it can be, every list is refused (B-19).
+        if unreadable.pin.is_some() {
+            match Pin::read(&self.pin_file) {
+                Ok(read) => {
+                    log::info!(target: "signing", "the pinned list key can be read again");
+                    *pin = read;
+                    unreadable.pin = None;
+                }
+                Err(e) => {
+                    let reason = format!("the pinned list key cannot be read ({e}); publisher lists are refused until it can");
+                    let mut last = self.last_refusal.lock().unwrap_or_else(|e| e.into_inner());
+                    let new = last.as_deref() != Some(reason.as_str());
+                    if new {
+                        log::warn!(target: "signing", "refused a publisher list: {reason}");
+                        *last = Some(reason.clone());
+                    }
+                    return Err(Refusal { reason, new });
+                }
+            }
+        }
         let held = current.publishers.clone();
-        let next = match pin::judge(pin.as_ref(), &held, &incoming) {
+        let next = match pin::judge(pin.as_ref(), &current, &incoming) {
             Err(reason) => {
                 let mut last = self.last_refusal.lock().unwrap_or_else(|e| e.into_inner());
                 let new = last.as_deref() != Some(reason.as_str());
@@ -200,15 +260,7 @@ impl Service {
                 // any key; so the list is refused and taken when the server sends it again. That can be days
                 // away on a connection that stays up, so a write that fails for a moment (a scanner holding the
                 // file) is tried twice more first.
-                let mut saved = next_pin.save(&self.pin_file);
-                for _ in 0..2 {
-                    if saved.is_ok() {
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(150));
-                    saved = next_pin.save(&self.pin_file);
-                }
-                if let Err(e) = saved {
+                if let Err(e) = write_with_retries(|| next_pin.save(&self.pin_file)) {
                     let reason = format!("the pinned list key could not be stored ({e})");
                     log::warn!(target: "signing", "refused a publisher list: {reason}");
                     return Err(Refusal { reason, new: true });
@@ -229,12 +281,20 @@ impl Service {
                 }
             }
         };
-        *self.last_refusal.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let changed = *current != next;
-        if changed {
-            if let Err(e) = write_json_atomic(&self.list_file, &next) {
-                log::warn!(target: "signing", "could not write {}: {e}", self.list_file.display());
+        if changed || unreadable.list.is_some() {
+            // The list on disk must be the one in use: one held only in memory would be gone at the next start, and
+            // the agent would then hold an older list than its pin (B-19). A list that cannot be stored is refused
+            // and taken when the server sends it again; a pin stored above stays, and the list under its number
+            // is then still taken (`pin::judge`).
+            if let Err(e) = write_with_retries(|| {
+                write_json_atomic(&self.list_file, &next).map_err(|e| format!("could not write {}: {e}", self.list_file.display()))
+            }) {
+                let reason = format!("the publisher list could not be stored ({e})");
+                log::warn!(target: "signing", "refused a publisher list: {reason}");
+                return Err(Refusal { reason, new: true });
             }
+            unreadable.list = None;
             if next.publishers != held {
                 log::info!(
                     target: "signing",
@@ -244,6 +304,7 @@ impl Service {
                 );
             }
         }
+        *self.last_refusal.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *current = next;
         Ok(changed)
     }
@@ -256,6 +317,11 @@ impl Service {
     /// by one of them. The error is the reason in plain words; the caller
     /// deletes the file and reports it.
     pub async fn check(self: &Arc<Self>, path: &Path, marked_signed: bool) -> Result<(), String> {
+        if let Some(e) = self.unreadable.lock().unwrap_or_else(|e| e.into_inner()).list.clone() {
+            return Err(format!(
+                "the agent's publisher list cannot be used ({e}); builds are refused until the server's list is stored again"
+            ));
+        }
         let publishers = self.current().publishers;
         if !publishers.is_empty() && !marked_signed {
             return Err(
@@ -575,10 +641,64 @@ mod tests {
         assert_eq!(again.service.accept(Signing::default()), Ok(true));
         let third = Rig::over(false, false, rig.paths.clone(), FakeStore::default());
         assert_eq!(third.service.current(), Signing::default());
-        // A damaged file is an empty list, not an error.
+        // A damaged file is no list, and builds are refused until the server's list is stored again (B-19).
         std::fs::write(rig.paths.signing_file(), b"{ nonsense").expect("write");
         let fourth = Rig::over(false, false, rig.paths.clone(), FakeStore::default());
         assert_eq!(fourth.service.current(), Signing::default());
+        let build = fourth.file("build.exe");
+        let rt = tokio::runtime::Builder::new_current_thread().build().expect("runtime");
+        let refused = rt.block_on(fourth.service.check(&build, false)).expect_err("refused");
+        assert!(refused.contains("is damaged"), "{refused}");
+        assert_eq!(fourth.service.accept(Signing::default()), Ok(false));
+        assert!(rt.block_on(fourth.service.check(&build, false)).is_ok());
+        assert_eq!(read_list(&rig.paths.signing_file()), Ok(Signing::default()));
+    }
+
+    /// B-19: a pin that cannot be read refuses every list (a list signed by any key would otherwise be taken), and
+    /// is read again when the next list comes.
+    #[test]
+    fn a_damaged_pin_refuses_lists_until_it_can_be_read() {
+        use crate::signing::pin::testing::ListKey;
+        let rig = Rig::new(false, false);
+        let key = ListKey::new();
+        let (ours, _) = certificate("ours", true, true);
+        assert_eq!(rig.service.accept(key.sign(3, std::slice::from_ref(&ours))), Ok(true));
+        let good = std::fs::read(rig.paths.signing_pin_file()).expect("pin");
+        std::fs::write(rig.paths.signing_pin_file(), b"{ nonsense").expect("damage");
+        let damaged = Rig::over(false, false, rig.paths.clone(), FakeStore::default());
+        let (theirs, _) = certificate("theirs", true, true);
+        let refused = damaged
+            .service
+            .accept(ListKey::new().sign(1, std::slice::from_ref(&theirs)))
+            .expect_err("refused");
+        assert!(refused.reason.contains("cannot be read"), "{}", refused.reason);
+        assert!(damaged.service.accept(list(false, vec![theirs.clone()])).is_err(), "an unsigned one too");
+        std::fs::write(rig.paths.signing_pin_file(), good).expect("repair");
+        assert!(damaged.service.accept(ListKey::new().sign(1, std::slice::from_ref(&theirs))).is_err());
+        assert_eq!(damaged.service.accept(key.sign(4, std::slice::from_ref(&theirs))), Ok(true));
+    }
+
+    /// B-19: a list that cannot be stored after its pin was is refused, and the list under the pinned number is
+    /// taken when it comes again (it is not "a different list under the same number").
+    #[test]
+    fn a_list_whose_write_failed_after_its_pin_is_taken_when_it_comes_again() {
+        use crate::signing::pin::testing::ListKey;
+        let rig = Rig::new(false, false);
+        let key = ListKey::new();
+        let (ours, _) = certificate("ours", true, true);
+        std::fs::create_dir_all(rig.paths.signing_file()).expect("a folder where the list belongs");
+        let refused = rig
+            .service
+            .accept(key.sign(3, std::slice::from_ref(&ours)))
+            .expect_err("refused");
+        assert!(refused.reason.contains("list could not be stored"), "{}", refused.reason);
+        assert_eq!(rig.service.pin().map(|p| p.seq), Some(3), "the pin was stored");
+        assert!(rig.service.current().publishers.is_empty());
+        std::fs::remove_dir(rig.paths.signing_file()).expect("rmdir");
+        // After a restart too: the pin is ahead of the list on disk.
+        let again = Rig::over(false, false, rig.paths.clone(), FakeStore::default());
+        assert_eq!(again.service.accept(key.sign(3, std::slice::from_ref(&ours))), Ok(true));
+        assert_eq!(again.service.current().publishers, vec![ours]);
     }
 
     #[test]

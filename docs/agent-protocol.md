@@ -1408,7 +1408,13 @@ for agents that do not check the signature.
   the agent keeps the publishers it holds, logs the reason, and reports it once per reason as an `event` of kind
   `agent_update_failed` (severity `error`, data `{component: "signing", reason}`). A list whose pin cannot be written
   to disk (three tries within a fraction of a second) is refused the same way, reported each time, and taken when it
-  comes again.
+  comes again; so is a list that cannot be written after its pin was (agent 0.1.42 and later). The list under the
+  pinned number is then still taken when it comes again: the "equal with different publishers" rule applies only
+  while the list on disk is the signed list of the pinned number.
+- **Files that cannot be read** (agent 0.1.42 and later). A missing `signing-pin.json` is no pin; one that exists but
+  cannot be read or is damaged refuses every list (it is read again each time a list comes), so the agent never
+  falls back to taking a list signed by any key. A `signing.json` that exists but cannot be read or is damaged
+  refuses every build until the server's list is stored again (it comes in every `welcome`).
 - **What replaces a pin.** Only `itkj-agent install`, run by an administrator on the device:
   it pins the list in the enrollment answer, or, if enrollment does not complete then, drops the pin so the service
   pins the first signed list it receives. The service re-enrolling on its own (after `unknown_device`, section 1) only

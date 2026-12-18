@@ -34,10 +34,18 @@ pub struct Pin {
 }
 
 impl Pin {
-    pub fn load(path: &Path) -> Option<Pin> {
-        let text = std::fs::read_to_string(path).ok()?;
-        let pin: Pin = serde_json::from_str(&text).ok()?;
-        (!pin.key.is_empty()).then_some(pin)
+    /// The pin on disk: `None` only when there is no pin file. A file that cannot be read or is damaged is an
+    /// error, never "no pin" (B-19): without a pin the agent would take a list signed by any key.
+    pub fn read(path: &Path) -> Result<Option<Pin>, String> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("{} could not be read ({e})", path.display())),
+        };
+        match serde_json::from_str::<Pin>(&text) {
+            Ok(pin) if !pin.key.is_empty() => Ok(Some(pin)),
+            _ => Err(format!("{} is damaged", path.display())),
+        }
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
@@ -119,9 +127,20 @@ pub enum Outcome {
     Same,
 }
 
-/// Decides about `incoming` given the pin and the publishers held now. An
+/// Whether `held` is the list the pin was stored for: its own signed statement, by the pinned key, under the pinned
+/// number, naming the publishers held. When it is not (the list write failed after the pin was stored, or the list
+/// file was lost), the list under the pinned number is still to be taken (B-19).
+fn held_matches_pin(pin: &Pin, held: &Signing) -> bool {
+    held.list
+        .as_ref()
+        .and_then(|l| verify(l).ok())
+        .is_some_and(|v| v.key == pin.key && v.seq == pin.seq && v.publishers == held.publishers)
+}
+
+/// Decides about `incoming` given the pin and the list held now. An
 /// error is the reason it was refused; the agent then keeps what it holds.
-pub fn judge(pin: Option<&Pin>, held: &[Publisher], incoming: &Signing) -> Result<Outcome, String> {
+pub fn judge(pin: Option<&Pin>, held_list: &Signing, incoming: &Signing) -> Result<Outcome, String> {
+    let held = held_list.publishers.as_slice();
     let Some(list) = &incoming.list else {
         return match pin {
             None => Ok(Outcome::Unsigned(incoming.publishers.clone())),
@@ -151,6 +170,9 @@ pub fn judge(pin: Option<&Pin>, held: &[Publisher], incoming: &Signing) -> Resul
     if verified.seq == pin.seq {
         return if verified.publishers == held {
             Ok(Outcome::Same)
+        } else if !held_matches_pin(pin, held_list) {
+            // The list held lags behind its pin; this is the list the pin was stored for.
+            Ok(Outcome::Newer(verified))
         } else {
             Err(format!(
                 "the server sent a different publisher list under the number {} that this agent holds",
@@ -272,23 +294,26 @@ mod tests {
             publishers: vec![ours.clone()],
             list: None,
         };
-        assert_eq!(judge(None, &[], &unsigned), Ok(Outcome::Unsigned(vec![ours.clone()])));
+        let none = Signing::default();
+        assert_eq!(judge(None, &none, &unsigned), Ok(Outcome::Unsigned(vec![ours.clone()])));
         assert!(
-            matches!(judge(None, std::slice::from_ref(&ours), &key.sign(5, std::slice::from_ref(&ours))), Ok(Outcome::Adopt(v)) if v.seq == 5)
+            matches!(judge(None, &plain(std::slice::from_ref(&ours)), &key.sign(5, std::slice::from_ref(&ours))), Ok(Outcome::Adopt(v)) if v.seq == 5)
         );
         // Even with no publishers yet: the key is what is pinned.
-        assert!(matches!(judge(None, &[], &key.sign(1, &[])), Ok(Outcome::Adopt(_))));
+        assert!(matches!(judge(None, &none, &key.sign(1, &[])), Ok(Outcome::Adopt(_))));
 
-        let held = vec![ours.clone()];
+        let held_publishers = vec![ours.clone()];
+        let held_list = key.sign(5, &held_publishers);
+        let held = &held_list;
         let p = pin(&key, 5);
         // The same list again; a newer one with a replaced certificate.
-        assert_eq!(judge(Some(&p), &held, &key.sign(5, &held)), Ok(Outcome::Same));
+        assert_eq!(judge(Some(&p), held, &key.sign(5, &held_publishers)), Ok(Outcome::Same));
         assert!(
-            matches!(judge(Some(&p), &held, &key.sign(6, std::slice::from_ref(&next))), Ok(Outcome::Newer(v)) if v.publishers == vec![next.clone()])
+            matches!(judge(Some(&p), held, &key.sign(6, std::slice::from_ref(&next))), Ok(Outcome::Newer(v)) if v.publishers == vec![next.clone()])
         );
 
         // Refused: no signature, an older or reused number, another key, an empty list.
-        let refused = |incoming: &Signing| judge(Some(&p), &held, incoming).expect_err("refused");
+        let refused = |incoming: &Signing| judge(Some(&p), held, incoming).expect_err("refused");
         assert!(refused(&unsigned).contains("without a signature"));
         assert!(refused(&key.sign(4, std::slice::from_ref(&next))).contains("older than list 5"));
         assert!(
@@ -297,29 +322,57 @@ mod tests {
         assert!(refused(&ListKey::new().sign(9, std::slice::from_ref(&next))).contains("this agent trusts only key"));
         assert!(refused(&key.sign(9, &[])).contains("empty publisher list"));
         // An empty list also cannot replace an unpinned list that names publishers.
-        assert!(judge(None, &held, &key.sign(9, &[])).is_err());
+        assert!(judge(None, &plain(&held_publishers), &key.sign(9, &[])).is_err());
         // An empty list is fine while nothing is held (a server that has not signed anything yet).
         assert!(matches!(
-            judge(Some(&pin(&key, 1)), &[], &key.sign(2, &[])),
+            judge(Some(&pin(&key, 1)), &none, &key.sign(2, &[])),
             Ok(Outcome::Newer(_))
         ));
     }
 
+    fn plain(publishers: &[Publisher]) -> Signing {
+        Signing {
+            install_trust: false,
+            publishers: publishers.to_vec(),
+            list: None,
+        }
+    }
+
+    /// B-19: a list that lags behind its pin (the list write failed after the pin was stored) is replaced by the
+    /// pinned key's list under the pinned number; one that matches its pin is not.
     #[test]
-    fn a_pin_survives_a_restart_and_a_damaged_file_is_no_pin() {
+    fn a_list_behind_its_pin_takes_the_list_under_the_pinned_number() {
+        let key = ListKey::new();
+        let (ours, _) = certificate("ours", true, true);
+        let (next, _) = certificate("next", true, true);
+        let p = pin(&key, 5);
+        let incoming = key.sign(5, std::slice::from_ref(&next));
+        for lagging in [Signing::default(), plain(std::slice::from_ref(&ours)), key.sign(4, std::slice::from_ref(&ours))] {
+            assert!(
+                matches!(judge(Some(&p), &lagging, &incoming), Ok(Outcome::Newer(v)) if v.publishers == vec![next.clone()])
+            );
+        }
+        // Another key's list under the number is still refused.
+        assert!(judge(Some(&p), &Signing::default(), &ListKey::new().sign(5, std::slice::from_ref(&next))).is_err());
+        // A list that matches its pin keeps the strict rule.
+        assert!(judge(Some(&p), &key.sign(5, std::slice::from_ref(&ours)), &incoming).is_err());
+    }
+
+    #[test]
+    fn a_pin_survives_a_restart_and_a_damaged_file_is_an_error() {
         let dir = std::env::temp_dir().join(format!("kajigger-pin-{}", uuid::Uuid::new_v4().as_simple()));
         std::fs::create_dir_all(&dir).expect("mkdir");
         let path = dir.join("signing-pin.json");
-        assert_eq!(Pin::load(&path), None);
+        assert_eq!(Pin::read(&path), Ok(None), "no file is no pin");
         let p = Pin {
             key: ListKey::new().public(),
             seq: 7,
         };
         p.save(&path).expect("save");
-        assert_eq!(Pin::load(&path), Some(p.clone()));
+        assert_eq!(Pin::read(&path), Ok(Some(p.clone())));
         assert_eq!(p.fingerprint().len(), 16);
         std::fs::write(&path, b"{ nonsense").expect("write");
-        assert_eq!(Pin::load(&path), None);
+        assert!(Pin::read(&path).is_err(), "a damaged pin is never taken for no pin");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
