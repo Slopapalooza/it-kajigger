@@ -57,6 +57,25 @@ function AuthFrame({ title, subtitle, children }: { title: string; subtitle: str
   );
 }
 
+// The server reports a failed single sign-on with a code (server/internal/core/sso.go). Only these sentences are
+// shown: anyone can send a link to this page, so text from the address is never displayed. Unknown codes are ignored.
+const ssoErrors: Record<string, string> = {
+  not_configured: "Single sign-on is not set up.",
+  unreachable: "The identity provider could not be reached. Try again, or sign in with a password.",
+  expired: "The sign-in took too long or was started in another browser. Try again.",
+  bad_state: "The sign-in could not be verified. Try again.",
+  idp_refused: "The identity provider refused the sign-in.",
+  bad_client: "The identity provider did not accept the sign-in code. Check the client ID and secret in the single sign-on settings.",
+  bad_token: "The identity provider's answer could not be verified.",
+  no_subject: "The identity provider's answer had no subject.",
+  failed: "Something went wrong while signing you in.",
+  disabled: "Your IT-Kajigger account is disabled.",
+  no_email: "The identity provider did not send an email address, so the account cannot be matched.",
+  unconfirmed_email: "Your email address could not be confirmed with the identity provider. Ask an administrator to add your email domain to the single sign-on settings.",
+  no_account: "There is no IT-Kajigger account for your email address. Ask an administrator to add you.",
+  refused: "Single sign-on did not sign you in. Ask an administrator.",
+};
+
 export function Login() {
   const status = useAuthStatus();
   const qc = useQueryClient();
@@ -67,7 +86,10 @@ export function Login() {
   const [needCode, setNeedCode] = useState(false);
   const [params] = useSearchParams();
   const location = useLocation();
-  const [error, setError] = useState<unknown>(() => (params.get("sso_error") ? new Error(params.get("sso_error")!) : null));
+  const [error, setError] = useState<unknown>(() => {
+    const code = params.get("sso_error") ?? "";
+    return Object.hasOwn(ssoErrors, code) ? new Error(ssoErrors[code]) : null;
+  });
   const [busy, setBusy] = useState(false);
   const sso = status.data?.sso;
   const from = (location.state as { from?: string } | null)?.from;

@@ -202,7 +202,7 @@ func TestSSO(t *testing.T) {
 		set(base)
 		idp.claims = map[string]any{"sub": "sub-1", "email": "new.person@example.test", "email_verified": true, "name": "New Person"}
 		final, who := login(t)
-		if !strings.HasPrefix(final, "/login?sso_error=") || !strings.Contains(final, "no+IT-Kajigger+account") {
+		if final != "/login?sso_error=no_account" {
 			t.Fatalf("landed on %s", final)
 		}
 		if !strings.Contains(who, "nobody") {
@@ -274,7 +274,7 @@ func TestSSO(t *testing.T) {
 			t.Fatal(err)
 		}
 		resp.Body.Close()
-		if loc := resp.Header.Get("Location"); !strings.HasPrefix(loc, "/login?sso_error=") {
+		if loc := resp.Header.Get("Location"); loc != "/login?sso_error=bad_state" {
 			t.Fatalf("forged state went to %q", loc)
 		}
 	})

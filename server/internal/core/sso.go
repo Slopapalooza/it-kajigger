@@ -168,22 +168,39 @@ func safeNext(next string) string {
 	return next
 }
 
-// ssoFail sends the browser back to the sign-in page with a message.
-func ssoFail(w http.ResponseWriter, r *http.Request, msg string) {
-	http.Redirect(w, r, "/login?sso_error="+url.QueryEscape(msg), http.StatusFound)
+// ssoFail sends the browser back to the sign-in page with a short error code, which the page turns into a fixed
+// sentence (web/src/pages/Auth.tsx). The address never carries free text: anyone can send a technician a link to the
+// real sign-in page, and it must not show a message of their choosing.
+func ssoFail(w http.ResponseWriter, r *http.Request, code string) {
+	http.Redirect(w, r, "/login?sso_error="+url.QueryEscape(code), http.StatusFound)
+}
+
+// ssoRefusalCode is the sign-in page's code for a refusal message from ssoUser.
+func ssoRefusalCode(msg string) string {
+	switch {
+	case strings.Contains(msg, "account is disabled"):
+		return "disabled"
+	case strings.Contains(msg, "did not send an email address"):
+		return "no_email"
+	case strings.Contains(msg, "could not be confirmed"):
+		return "unconfirmed_email"
+	case strings.Contains(msg, "no IT-Kajigger account"):
+		return "no_account"
+	}
+	return "refused"
 }
 
 // GET /auth/sso/start?next=/path
 func (m *module) ssoStart(w http.ResponseWriter, r *http.Request) {
 	s, err := m.ssoConfig(r.Context())
 	if err != nil || !s.Enabled {
-		ssoFail(w, r, "Single sign-on is not set up.")
+		ssoFail(w, r, "not_configured")
 		return
 	}
 	cfg, _, err := m.oauthConfig(r.Context(), s)
 	if err != nil {
 		slog.Warn("sso start", "err", err)
-		ssoFail(w, r, "The identity provider could not be reached. Try again, or sign in with a password.")
+		ssoFail(w, r, "unreachable")
 		return
 	}
 	state, _ := auth.NewToken("")
@@ -267,7 +284,7 @@ func (m *module) ssoCallback(w http.ResponseWriter, r *http.Request) {
 	clear := &http.Cookie{Name: ssoCookie, Value: "", Path: "/api/v1/auth/sso", HttpOnly: true, Secure: m.a.Auth.CookieSecure(r), SameSite: http.SameSiteLaxMode, MaxAge: -1}
 	c, err := r.Cookie(ssoCookie)
 	if err != nil {
-		ssoFail(w, r, "The sign-in took too long or was started in another browser. Try again.")
+		ssoFail(w, r, "expired")
 		return
 	}
 	http.SetCookie(w, clear)
@@ -280,26 +297,24 @@ func (m *module) ssoCallback(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err != nil || st.State == "" || time.Now().Unix() > st.Expires || r.URL.Query().Get("state") != st.State {
-		ssoFail(w, r, "The sign-in could not be verified. Try again.")
+		ssoFail(w, r, "bad_state")
 		return
 	}
 	if e := r.URL.Query().Get("error"); e != "" {
-		msg := r.URL.Query().Get("error_description")
-		if msg == "" {
-			msg = e
-		}
-		ssoFail(w, r, "The identity provider refused the sign-in: "+truncate(msg, 200))
+		// The identity provider's own words go to the server log, not into the address.
+		slog.Info("sso refused by the identity provider", "error", truncate(e, 100), "description", truncate(r.URL.Query().Get("error_description"), 200))
+		ssoFail(w, r, "idp_refused")
 		return
 	}
 	s, err := m.ssoConfig(ctx)
 	if err != nil || !s.Enabled {
-		ssoFail(w, r, "Single sign-on is not set up.")
+		ssoFail(w, r, "not_configured")
 		return
 	}
 	cfg, p, err := m.oauthConfig(ctx, s)
 	if err != nil {
 		slog.Warn("sso callback", "err", err)
-		ssoFail(w, r, "The identity provider could not be reached. Try again.")
+		ssoFail(w, r, "unreachable")
 		return
 	}
 	xctx, cancel := context.WithTimeout(ctx, 20*time.Second)
@@ -307,29 +322,30 @@ func (m *module) ssoCallback(w http.ResponseWriter, r *http.Request) {
 	tok, err := cfg.Exchange(xctx, r.URL.Query().Get("code"), oauth2.VerifierOption(st.Verifier))
 	if err != nil {
 		slog.Warn("sso code exchange", "err", err)
-		ssoFail(w, r, "The identity provider did not accept the sign-in code. Check the client ID and secret in the single sign-on settings.")
+		ssoFail(w, r, "bad_client")
 		return
 	}
 	rawID, _ := tok.Extra("id_token").(string)
 	idt, err := p.Verifier(&oidc.Config{ClientID: s.ClientID}).Verify(xctx, rawID)
 	if err != nil || idt.Nonce != st.Nonce {
 		slog.Warn("sso id token", "err", err)
-		ssoFail(w, r, "The identity provider's answer could not be verified.")
+		ssoFail(w, r, "bad_token")
 		return
 	}
 	var cl ssoClaims
 	if err := idt.Claims(&cl); err != nil || cl.Subject == "" {
-		ssoFail(w, r, "The identity provider's answer had no subject.")
+		ssoFail(w, r, "no_subject")
 		return
 	}
 	id, msg, err := m.ssoUser(ctx, s, idt.Issuer, cl)
 	if err != nil {
 		slog.Error("sso user", "err", err)
-		ssoFail(w, r, "Something went wrong while signing you in.")
+		ssoFail(w, r, "failed")
 		return
 	}
 	if msg != "" {
-		ssoFail(w, r, msg)
+		slog.Info("sso sign-in refused", "reason", msg)
+		ssoFail(w, r, ssoRefusalCode(msg))
 		return
 	}
 	// Single sign-on counts as a second factor (needed for some admin access actions) only when the identity provider's
