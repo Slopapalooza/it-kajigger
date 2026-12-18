@@ -52,6 +52,14 @@ pub const TRUSTED_OWNERS: [&str; 3] = [
     "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",
 ];
 
+/// Whether two server addresses name the same server (B-21): the same host, whatever the scheme and port (an agent
+/// that moved to the server's https address, section 2.5, still counts as on the same server as its old install
+/// command).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn same_server(a: &crate::config::ServerUrl, b: &crate::config::ServerUrl) -> bool {
+    a.host().eq_ignore_ascii_case(b.host())
+}
+
 /// Decides about a folder from what the file system says about it (`None`: nothing there). `me`
 /// is the account this process runs as: a folder it made itself is its own, whatever the policy
 /// for the owner of an administrator's new folders says.
@@ -709,6 +717,8 @@ mod imp {
         claim_data_folders(&paths)?;
         crate::logging::init(Some(&paths.log_file()), false);
 
+        // The server this device used before (B-21): a pin for it is kept when enrolling fails for a moment.
+        let previous_server = AgentConfig::load(&paths).ok().flatten().map(|c| c.server);
         // Enroll now so that a bad deployment ID or token is reported to the person installing.
         let mut config = AgentConfig::new(server.clone(), None);
         match &with {
@@ -739,8 +749,14 @@ mod imp {
             }
             Err(EnrollError::Transient(message)) => {
                 println!("Could not enroll yet ({message}). The service will keep trying.");
-                // The service pins the first signed publisher list it receives.
-                crate::signing::pin_at_install(&paths, None).map_err(|e| anyhow::anyhow!(e))?;
+                if previous_server.as_ref().is_some_and(|p| super::same_server(p, &server)) {
+                    // The same server as before: the key this device trusts for it stays (B-21). Dropping it here
+                    // would let whoever answers first in the server's place pin a key of their own.
+                    println!("The publisher list key this device already trusts for this server is kept.");
+                } else {
+                    // Another server: the service pins the first signed publisher list it receives.
+                    crate::signing::pin_at_install(&paths, None).map_err(|e| anyhow::anyhow!(e))?;
+                }
             }
         }
         // The IT folder (protocol section 15.1), before the service starts, so a script that runs before the first
@@ -938,6 +954,14 @@ mod imp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_same_server_is_the_same_host() {
+        use crate::config::ServerUrl;
+        let url = |s: &str| ServerUrl::parse(s).expect("url");
+        assert!(same_server(&url("http://rmm.example.com:8080"), &url("https://RMM.example.com")));
+        assert!(!same_server(&url("https://rmm.example.com"), &url("https://rmm.example.net")));
+    }
 
     const ADMINISTRATORS: &str = "S-1-5-32-544";
     const USER: &str = "S-1-5-21-1004336348-1177238915-682003330-1001";

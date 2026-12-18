@@ -1417,7 +1417,9 @@ for agents that do not check the signature.
   refuses every build until the server's list is stored again (it comes in every `welcome`).
 - **What replaces a pin.** Only `itkj-agent install`, run by an administrator on the device:
   it pins the list in the enrollment answer, or, if enrollment does not complete then, drops the pin so the service
-  pins the first signed list it receives. The service re-enrolling on its own (after `unknown_device`, section 1) only
+  pins the first signed list it receives. From agent 0.1.42 an install whose enrollment fails for a moment keeps the
+  pin when the device was installed for the same server host before (scheme and port aside); only an install for
+  another server drops it then. A refused enrollment changes nothing. The service re-enrolling on its own (after `unknown_device`, section 1) only
   pins when it holds no pin; it never replaces one.
 - **Losing the list key.** If the server's database or the vault's master key is lost, the server cannot sign with
   the old key anymore. An administrator makes a new one (`POST /api/v1/rmm/signing/list-key/replace`); agents that
