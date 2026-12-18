@@ -343,6 +343,9 @@ func (m *module) addApproveNeedsSecurity(ctx context.Context, items []map[string
 	return nil
 }
 
+// requestEventLimit is the most events a request or lease page lists (the newest).
+const requestEventLimit = 1000
+
 // GET /jit/requests/{id}
 func (m *module) getRequest(w http.ResponseWriter, r *http.Request) error {
 	id, err := httpx.ID(r, "id")
@@ -420,10 +423,16 @@ func (m *module) getRequest(w http.ResponseWriter, r *http.Request) error {
 		from jit_leases where request_id = $1 order by id`, id); err != nil {
 		return err
 	}
-	if row["events"], err = m.a.QueryMaps(ctx, `select id, device_id, seq, kind, body::jsonb as body, created_at from jit_events
-		where request_id = $1 order by id`, id); err != nil {
+	// The request's history: events of its own device only (a device can name any request number in what it reports),
+	// the newest requestEventLimit of them.
+	events, err := m.a.QueryMaps(ctx, `select * from (select id, device_id, seq, kind, body, created_at from jit_events
+		where request_id = $1 and device_id = (select device_id from jit_requests where id = $1) order by id desc limit $2) e order by id`,
+		id, requestEventLimit)
+	if err != nil {
 		return err
 	}
+	rawBodies(events)
+	row["events"] = events
 	httpx.OK(w, row)
 	return nil
 }
@@ -882,11 +891,14 @@ func (m *module) getLease(w http.ResponseWriter, r *http.Request) error {
 	}
 	// The lease's history: its own events (state changes, child processes) and those of its request (decisions,
 	// grants, task change receipts).
-	if row["events"], err = m.a.QueryMaps(ctx, `select id, device_id, seq, kind, body::jsonb as body, created_at from jit_events
-		where device_id = $1 and (lease_uid = $2 or ($3::bigint is not null and request_id = $3)) order by id`,
-		row["device_id"], row["lease_uid"], row["request_id"]); err != nil {
+	events, err := m.a.QueryMaps(ctx, `select * from (select id, device_id, seq, kind, body, created_at from jit_events
+		where device_id = $1 and (lease_uid = $2 or ($3::bigint is not null and request_id = $3)) order by id desc limit $4) e order by id`,
+		row["device_id"], row["lease_uid"], row["request_id"], requestEventLimit)
+	if err != nil {
 		return err
 	}
+	rawBodies(events)
+	row["events"] = events
 	httpx.OK(w, row)
 	return nil
 }

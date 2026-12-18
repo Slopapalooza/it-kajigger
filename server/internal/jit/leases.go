@@ -59,6 +59,33 @@ var accessChecks = []string{"processes_ended", "sessions_logged_off", "account_d
 
 // sanitizeLease clips everything the broker wrote as text and drops what the contract does not know.
 func sanitizeLease(r *leaseReport) {
+	// IDs and timestamps that are not what the contract says are clipped too: they reach the lease row and its events
+	// (review B-24).
+	clipPtr := func(p *string, n int) *string {
+		if p == nil {
+			return nil
+		}
+		return ptr(clip(*p, n))
+	}
+	if r.GrantID != nil && !isUUID(*r.GrantID) {
+		r.GrantID = clipPtr(r.GrantID, 64)
+	}
+	if r.LocalID != nil && !localIDRe.MatchString(*r.LocalID) {
+		r.LocalID = clipPtr(r.LocalID, 64)
+	}
+	r.StartedAt, r.Deadline = clip(r.StartedAt, 40), clip(r.Deadline, 40)
+	r.Access.ClosedAt = clipPtr(r.Access.ClosedAt, 40)
+	r.Disposal.UpdatedAt = clip(r.Disposal.UpdatedAt, 40)
+	if e := r.Exchange; e != nil {
+		e.PreparedAt, e.ReleasedAt, e.AuthenticatedAt = clipPtr(e.PreparedAt, 40), clipPtr(e.ReleasedAt, 40), clipPtr(e.AuthenticatedAt, 40)
+		e.StartedAt, e.CredentialClosedAt = clipPtr(e.StartedAt, 40), clipPtr(e.CredentialClosedAt, 40)
+	}
+	if w := r.Workload; w != nil {
+		w.EndedAt = clipPtr(w.EndedAt, 40)
+		if w.FirstProcess != nil {
+			w.FirstProcess.CreatedAt = clip(w.FirstProcess.CreatedAt, 40)
+		}
+	}
 	if r.Account != nil {
 		r.Account.SID, r.Account.Name, r.Account.Profile = clip(r.Account.SID, 100), clip(r.Account.Name, 64), clip(r.Account.Profile, 32)
 		// `unknown` (the broker could not confirm the account's state, as at a closure that could not confirm it was
@@ -324,6 +351,12 @@ func (m *module) onLease(ctx context.Context, u *upCtx) error {
 		Scan(&tmID, &tmClient) == nil {
 		techmodeID, kind = &tmID, "techmode"
 		movedFrom = movedFrom || tmClient != u.ClientID
+	}
+	// Bounds on what one device can make the server store (review B-24): a new lease that nothing on the server
+	// accounts for past maxUnaccountedLeasesPerDay, or any new open lease past maxOpenLeases, is told to end when open,
+	// raises one alert, and is not recorded. The envelope is still acknowledged, so the broker's outbox moves on.
+	if over, err := m.leaseCapReached(ctx, u, r, grantID == nil && requestID == nil && techmodeID == nil); err != nil || over {
+		return err
 	}
 	var accountRaw, accessRaw, disposalRaw, exchangeRaw, workloadRaw, detailsRaw, processRaw, childrenRaw *string
 	marshal := func(v any) *string {
@@ -1065,6 +1098,46 @@ const maxStaleLocalLeases = 16
 const staleLocalOpenSQL = `select count(*) from jit_leases l join jit_requests q on q.id = l.request_id where l.device_id = $1
 	and l.grant_id is null and l.state in ('starting', 'active', 'closing') and l.revoke_requested_at is not null
 	and 'local_decision_revoked' = any(q.flags)`
+
+// maxUnaccountedLeasesPerDay and maxOpenLeases bound the lease rows one device can add (review B-24). A working broker
+// reports no unaccounted lease at all, and a device runs a handful of leases at once.
+const (
+	maxUnaccountedLeasesPerDay = 32
+	maxOpenLeases              = 128
+)
+
+// leaseCapAlertKey is the one alert a device gets for passing either lease bound.
+const leaseCapAlertKey = "jit:lease-cap"
+
+// leaseCapReached reports whether a report of a lease the server has not stored yet passes the device's bounds; if so
+// it asks an open lease to end and raises the device's one alert.
+func (m *module) leaseCapReached(ctx context.Context, u *upCtx, r leaseReport, unaccounted bool) (bool, error) {
+	open := r.State != wire.LeaseAccessClosed && r.State != wire.LeaseClosureUnverified
+	if !unaccounted && !open {
+		return false, nil
+	}
+	var known bool
+	var recent, openNow int
+	if err := m.a.DB.QueryRow(ctx, `select exists(select 1 from jit_leases where device_id = $1 and lease_uid = $2),
+			(select count(*) from jit_leases where device_id = $1 and grant_id is null and request_id is null and techmode_id is null
+				and created_at > now() - interval '1 day'),
+			(select count(*) from jit_leases where device_id = $1 and state in ('starting', 'active', 'closing'))`,
+		u.DeviceID, r.LeaseID).Scan(&known, &recent, &openNow); err != nil {
+		return false, err
+	}
+	if known || !(unaccounted && recent >= maxUnaccountedLeasesPerDay || open && openNow >= maxOpenLeases) {
+		return false, nil
+	}
+	if open {
+		m.send(u.DeviceID, "revoke", map[string]any{"scope": "lease", "id": r.LeaseID, "reason": "too many leases on this device", "urgent": true})
+	}
+	m.raiseAlert(ctx, Alert{DeviceID: u.DeviceID, Key: leaseCapAlertKey, Kind: "jit", Severity: "major",
+		Title: "Admin access reports more leases than the server records",
+		Message: fmt.Sprintf("The device reported more than %d leases open at once, or more than %d in a day that no approval accounts for. "+
+			"Further ones are told to end and are not recorded. Check the device's Admin access tab.", maxOpenLeases, maxUnaccountedLeasesPerDay),
+		Notify: true})
+	return true, nil
+}
 
 // localTakenBack is the revoke reason of a lease under a local approval the server took back.
 const localTakenBack = "the server took back the local approval it started from"

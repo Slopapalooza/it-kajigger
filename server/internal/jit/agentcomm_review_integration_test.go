@@ -1,0 +1,160 @@
+//go:build integration
+
+package jit
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+
+	"kajigger/internal/app"
+	kjconfig "kajigger/internal/config"
+	"kajigger/internal/db"
+	"kajigger/internal/vault"
+)
+
+// reviewApp is testApp for the agent communication review's tests, which also run on kajigger_features.
+func reviewApp(t *testing.T) *app.App {
+	t.Helper()
+	cfg, err := kjconfig.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(cfg.DatabaseURL, "/kajigger_cr_") && !strings.Contains(cfg.DatabaseURL, "/kajigger_features") {
+		t.Skip("set KAJIGGER_DATABASE_URL to kajigger_features or a kajigger_cr_* copy database")
+	}
+	ctx := context.Background()
+	pool, err := db.Open(ctx, cfg.DatabaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Not closed when the test ends: the package's module is a singleton that keeps the first app it was given, and
+	// later tests in the run use it.
+	if err := db.Migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	v, err := vault.New(cfg.MasterKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.PublicURL = "https://itkj.example.test"
+	return &app.App{Cfg: cfg, DB: pool, Vault: v}
+}
+
+// TestDeviceDrivenEvents: what a device reports cannot poison the event trail's readers (B-22), file refused attempts
+// under another device's request (B-23), or add lease rows without bound (B-24).
+func TestDeviceDrivenEvents(t *testing.T) {
+	a := reviewApp(t)
+	ctx := context.Background()
+	m := get(a)
+	sent := &frames{}
+	sent.acksPolicies(a)
+	var alerts []string
+	SetHooks(Hooks{Send: sent.send, Online: func(int64) bool { return true },
+		PolicyJIT: func(context.Context, int64) (JITPolicy, error) { return JITPolicy{Enabled: true}, nil },
+		Notify:    func(Notice) {},
+		RaiseAlert: func(_ context.Context, al Alert) bool {
+			alerts = append(alerts, al.Key)
+			return true
+		}})
+	stamp := time.Now().Format("150405.000000")
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	var clientID, deviceID, otherDevice, otherRequest int64
+	must(a.DB.QueryRow(ctx, `insert into clients(name) values($1) returning id`, "JIT review "+stamp).Scan(&clientID))
+	t.Cleanup(func() {
+		ctx := context.Background()
+		SetHooks(Hooks{})
+		for _, q := range []string{
+			`delete from jit_grants where client_id = $1 or device_id in (select id from devices where client_id = $1)`,
+			`delete from jit_attempts where client_id = $1 or device_id in (select id from devices where client_id = $1)`,
+			`delete from jit_decisions where client_id = $1 or device_id in (select id from devices where client_id = $1)`,
+			`delete from devices where client_id = $1`,
+			`delete from clients where id = $1`,
+		} {
+			if _, err := a.DB.Exec(ctx, q, clientID); err != nil {
+				t.Errorf("cleanup: %v", err)
+			}
+		}
+	})
+	must(a.DB.QueryRow(ctx, `insert into devices(client_id, machine_id, agent_key_hash, hostname, approval) values($1, $2, '', 'JR-A', 'approved') returning id`,
+		clientID, "jr-a-"+stamp).Scan(&deviceID))
+	must(a.DB.QueryRow(ctx, `insert into devices(client_id, machine_id, agent_key_hash, hostname, approval) values($1, $2, '', 'JR-B', 'approved') returning id`,
+		clientID, "jr-b-"+stamp).Scan(&otherDevice))
+	must(a.DB.QueryRow(ctx, `insert into jit_requests(client_id, device_id, local_id, kind, requester_sid, fingerprint, state, expires_at, route)
+		values($1, $2, 'other-req', 'app', 'S-1-5-21-1-2-3-1104', 'fp-'||$3, 'awaiting_approval', now() + interval '1 hour', 'managed_launch') returning id`,
+		clientID, otherDevice, stamp).Scan(&otherRequest))
+	sent.device.Store(deviceID)
+	br := newBroker()
+	HandleUp(ctx, deviceID, clientID, br.register())
+	sent.take()
+
+	readable := func(where string, args ...any) {
+		t.Helper()
+		var n int
+		if err := a.DB.QueryRow(ctx, `select count(*) from (select body::jsonb from jit_events where `+where+`) x`, args...).Scan(&n); err != nil {
+			t.Fatalf("events are not readable as jsonb: %v", err)
+		}
+		if n == 0 {
+			t.Fatalf("no event matched %s", where)
+		}
+	}
+
+	// B-22: a NUL character and a lone surrogate in the device's data, and in data the server builds.
+	br.seq++
+	raw, _ := json.Marshal(map[string]any{"v": 1, "seq": br.seq, "kind": "event", "at": time.Now().UTC().Format(time.RFC3339), "boot_id": br.boot,
+		"body": map[string]any{"category": "other", "severity": "info", "message": "poison", "data": map[string]any{"x": "PLACEHOLDER"}}})
+	raw = []byte(strings.Replace(string(raw), "PLACEHOLDER", `a\u0000b\ud800`, 1))
+	frame, _ := json.Marshal(map[string]any{"type": "jit_up", "payload": Sign(domainUp, raw, br.key)})
+	HandleUp(ctx, deviceID, clientID, frame)
+	m.event(ctx, deviceID, clientID, 0, "review.poison", systemActor, map[string]any{"x": "a\x00b", "raw": json.RawMessage(`"\ud800"`)})
+	readable(`device_id = $1 and kind = 'broker.event' and body like '%poison%'`, deviceID)
+	readable(`device_id = $1 and kind = 'review.poison'`, deviceID)
+	if !jsonbSafe([]byte(`{"a":"\ud83d\ude00","b":"\\u0000"}`)) || jsonbSafe([]byte(`{"a":"\u0000"}`)) || jsonbSafe([]byte(`{"a":"\udc00"}`)) {
+		t.Fatal("jsonbSafe")
+	}
+
+	// B-23: a refused attempt that names another device's request is not filed under it.
+	HandleUp(ctx, deviceID, clientID, br.envelope("attempt", map[string]any{"attempt_id": newUUID(), "local_id": "att-" + strings.ReplaceAll(stamp, ".", ""),
+		"request_id": otherRequest, "decision_id": 999999999, "slot_id": newUUID(), "route": "managed_launch", "manifest_version": 2,
+		"manifest_digest": strings.Repeat("ab", 32), "requester": map[string]any{"sid": "S-1-5-21-1-2-3-1104", "name": "pat",
+			"logon_id": "0x0000000000A1B2C3", "session_id": 2}, "state": "waiting", "created_at": time.Now().UTC().Format(time.RFC3339),
+		"expires_at": time.Now().Add(time.Minute).UTC().Format(time.RFC3339), "intent_id": nil, "native": nil}))
+	var onOther, refused int
+	must(a.DB.QueryRow(ctx, `select count(*) filter (where request_id = $2), count(*) filter (where request_id is null
+		and body::jsonb->'data'->>'claimed_request_id' = $2::text) from jit_events where device_id = $1 and kind = 'attempt.refused'`,
+		deviceID, otherRequest).Scan(&onOther, &refused))
+	if onOther != 0 || refused != 1 {
+		t.Fatalf("refused attempt naming another device's request: filed under it %d, kept as a claim %d", onOther, refused)
+	}
+
+	// B-24: unaccounted leases stop being recorded past the daily bound, and a non-UUID grant id is clipped.
+	for i := 0; i <= maxUnaccountedLeasesPerDay; i++ {
+		HandleUp(ctx, deviceID, clientID, br.envelope("lease", leaseBodyV2(map[string]any{"grant_id": strings.Repeat("g", 5000),
+			"started_at": strings.Repeat("9", 5000)})))
+	}
+	var rows int
+	must(a.DB.QueryRow(ctx, `select count(*) from jit_leases where device_id = $1`, deviceID).Scan(&rows))
+	if rows != maxUnaccountedLeasesPerDay {
+		t.Fatalf("lease rows: %d, want %d", rows, maxUnaccountedLeasesPerDay)
+	}
+	var longest int
+	must(a.DB.QueryRow(ctx, `select coalesce(max(length(body)), 0) from jit_events where device_id = $1 and kind = 'lease.unaccounted'`,
+		deviceID).Scan(&longest))
+	if longest > 2000 {
+		t.Fatalf("a lease event stored %d bytes", longest)
+	}
+	found := false
+	for _, k := range alerts {
+		found = found || k == leaseCapAlertKey
+	}
+	if !found {
+		t.Fatalf("no lease cap alert: %v", alerts)
+	}
+}

@@ -75,6 +75,29 @@ func (m *module) onTechmodeRequest(ctx context.Context, u *upCtx) error {
 		m.sendRequestState(ctx, joined)
 		return nil
 	}
+	// Technician Mode requests have an hourly limit of their own, the same numbers as other requests (review B-24):
+	// each one announces itself to technicians. Counted apart, so programs a user ran do not use up the hotkey.
+	var perUser, perDevice int
+	if err := m.a.DB.QueryRow(ctx, `select count(*) filter (where requester_sid = $2), count(*) from jit_requests
+		where device_id = $1 and created_at > now() - interval '1 hour' and kind = 'techmode'`, d.ID, body.Requester.SID).Scan(&perUser, &perDevice); err != nil {
+		return err
+	}
+	if perUser >= cfg.Settings.RequestRatePerHour || perDevice >= 3*cfg.Settings.RequestRatePerHour {
+		m.mu.Lock()
+		logIt := time.Since(m.rateLogged[d.ID]) > 10*time.Minute
+		if logIt {
+			m.rateLogged[d.ID] = time.Now()
+		}
+		m.mu.Unlock()
+		if logIt {
+			m.event(ctx, d.ID, d.ClientID, 0, "request.rate_limited", brokerActor, map[string]any{"kind": "techmode",
+				"requester_sid": body.Requester.SID, "per_user": perUser, "per_device": perDevice})
+		}
+		m.send(u.DeviceID, "request_state", map[string]any{"local_id": body.LocalID, "request_id": nil, "state": "denied",
+			"user_message": "Too many requests in the last hour. Please contact your IT support team.", "reason_code": "rate_limited",
+			"cooldown_until": nil, "expires_at": nil})
+		return nil
+	}
 	res := evaluate(d, u.Broker, cfg, evalRequest{Kind: "techmode", RequesterSID: body.Requester.SID}, time.Now())
 	if u.Pending {
 		res = deny("authentication_required", "This device's admin access module needs to be confirmed by your IT support team.")

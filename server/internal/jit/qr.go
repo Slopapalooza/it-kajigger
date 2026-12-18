@@ -231,8 +231,10 @@ func (m *module) onLoginState(ctx context.Context, u *upCtx) error {
 		return nil
 	}
 	var account *string
+	var accountData map[string]string // clipped, for the event too (review B-22)
 	if body.Account != nil {
-		b, _ := json.Marshal(map[string]string{"sid": clip(body.Account.SID, 100), "name": clip(body.Account.Name, 64)})
+		accountData = map[string]string{"sid": clip(body.Account.SID, 100), "name": clip(body.Account.Name, 64)}
+		b, _ := json.Marshal(accountData)
 		s := string(b)
 		account = &s
 	}
@@ -259,7 +261,7 @@ func (m *module) onLoginState(ctx context.Context, u *upCtx) error {
 		_, _ = m.a.DB.Exec(ctx, `update jit_leases set session_id = $2 where grant_id in (select g.id from jit_grants g
 			join jit_decisions d on d.id = g.decision_id where d.challenge_id = $1::text::uuid)`, body.ChallengeID, *body.Logon.SessionID)
 	}
-	m.event(ctx, u.DeviceID, u.ClientID, 0, "qr."+next, brokerActor, map[string]any{"challenge_id": body.ChallengeID, "account": body.Account})
+	m.event(ctx, u.DeviceID, u.ClientID, 0, "qr."+next, brokerActor, map[string]any{"challenge_id": body.ChallengeID, "account": accountData})
 	return nil
 }
 

@@ -1302,13 +1302,14 @@ func (m *module) listAudit(w http.ResponseWriter, r *http.Request) error {
 	}
 	limit, offset := httpx.QInt(r, "limit", 100, 1, 500), httpx.QInt(r, "offset", 0, 0, 1<<30)
 	args := append(wh.args, limit, offset)
-	items, err := m.a.QueryMaps(ctx, `select e.id, e.device_id, e.seq, e.client_id, e.request_id, e.kind, e.body::jsonb as body, e.prev_hash, e.hash,
+	items, err := m.a.QueryMaps(ctx, `select e.id, e.device_id, e.seq, e.client_id, e.request_id, e.kind, e.body, e.prev_hash, e.hash,
 			e.created_at, coalesce(d.display_name, d.hostname) as device_name
 		from jit_events e left join devices d on d.id = e.device_id where `+wh.sql()+fmt.Sprintf(` order by e.id desc limit $%d offset $%d`,
 		len(args)-1, len(args)), args...)
 	if err != nil {
 		return err
 	}
+	rawBodies(items)
 	chains := map[int64]bool{}
 	for _, it := range items {
 		dev := it["device_id"].(int64)

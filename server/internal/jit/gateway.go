@@ -195,6 +195,11 @@ func (m *module) handleUp(ctx context.Context, deviceID, clientID int64, frame [
 		if u.Env.Kind != "register" {
 			return errors.New("first envelope from a new key must be register")
 		}
+		// Registering a new key changes the broker record, writes an event, and raises an alert: it takes from the
+		// device's register bucket like any register (review B-24).
+		if !m.allowEnvelope(deviceID, "register") {
+			return nil
+		}
 		return m.onRegister(ctx, u, s.KeyID)
 	}
 	// An ack means "everything up to here is stored", so envelopes are taken strictly in order: only the next seq is
@@ -931,7 +936,8 @@ func alertCategory(c string) string {
 }
 
 // envelopeRates are the most envelopes of each kind a device may send per minute (burst equal to the rate); more are
-// acknowledged and dropped. Requests are also limited per requester in the database.
+// neither stored nor acknowledged, so the broker sends them again later (docs/api/jit.md). Requests are also limited
+// per requester in the database.
 var envelopeRates = map[string]float64{"register": 10, "state": 30, "request": 60, "request_update": 120, "lease": 120,
 	"login_challenge": 10, "login_state": 30, "techmode_request": 6, "event": 60, "retire": 6,
 	"attempt": 60, "attempt_update": 120, "grant_state": 120, "native_attempt": 60}
@@ -981,6 +987,55 @@ func (m *module) allowEnvelope(deviceID int64, kind string) bool {
 	return true
 }
 
+// Each device may have at most maxDeviceEventsPerDay broker events, and maxDeviceEventBytesPerDay of them, stored
+// in a day (UTC); the event trail is never pruned (review B-24). Counted in memory, so a restart starts the day over.
+const (
+	maxDeviceEventsPerDay     = 10000
+	maxDeviceEventBytesPerDay = 32 << 20
+)
+
+type eventBudget struct {
+	day     string
+	count   int
+	bytes   int
+	alerted bool
+}
+
+// takeEventBudget counts one broker event of n bytes against the device's day. Past the budget it raises one alert
+// for the day and reports false.
+func (m *module) takeEventBudget(ctx context.Context, deviceID int64, n int) bool {
+	day := time.Now().UTC().Format("2006-01-02")
+	m.mu.Lock()
+	if m.eventBudgets == nil {
+		m.eventBudgets = map[int64]*eventBudget{}
+	}
+	b := m.eventBudgets[deviceID]
+	if b == nil || b.day != day {
+		if b == nil && len(m.eventBudgets) > 100000 {
+			m.eventBudgets = map[int64]*eventBudget{}
+		}
+		b = &eventBudget{day: day}
+		m.eventBudgets[deviceID] = b
+	}
+	over := b.count >= maxDeviceEventsPerDay || b.bytes+n > maxDeviceEventBytesPerDay
+	alert := over && !b.alerted
+	if over {
+		b.alerted = true
+	} else {
+		b.count++
+		b.bytes += n
+	}
+	m.mu.Unlock()
+	if alert {
+		m.raiseAlert(ctx, Alert{DeviceID: deviceID, Key: "jit:event-budget:" + day, Kind: "jit", Severity: "warning",
+			Title: "Admin access module sends too many events",
+			Message: fmt.Sprintf("The device sent more than %d admin access events (or %d MiB) today. Further events are not recorded until "+
+				"tomorrow (UTC). Check the device's Admin access tab.", maxDeviceEventsPerDay, maxDeviceEventBytesPerDay>>20),
+			Notify: false})
+	}
+	return !over
+}
+
 type brokerEventBody struct {
 	Category string          `json:"category"`
 	Severity string          `json:"severity"`
@@ -993,6 +1048,9 @@ func (m *module) onBrokerEvent(ctx context.Context, u *upCtx) error {
 	if err := json.Unmarshal(u.Env.Body, &body); err != nil {
 		return err
 	}
+	if !m.takeEventBudget(ctx, u.DeviceID, len(u.Env.Body)) {
+		return nil // acknowledged and dropped: the broker's outbox must not stall behind it
+	}
 	body.Category, body.Message = clip(body.Category, 64), clip(body.Message, 1000)
 	switch body.Severity {
 	case "info", "warning", "error", "critical":
@@ -1000,8 +1058,11 @@ func (m *module) onBrokerEvent(ctx context.Context, u *upCtx) error {
 		body.Severity = "info"
 	}
 	data := map[string]any{"category": body.Category, "severity": body.Severity, "message": body.Message, "pending_key": u.Pending}
-	if len(body.Data) > 0 && len(body.Data) < 16<<10 && json.Valid(body.Data) {
-		data["data"] = body.Data
+	// The device's data is decoded and its strings clipped, never embedded as sent (review B-22).
+	if len(body.Data) > 0 && len(body.Data) < 16<<10 {
+		if d := deviceJSON(body.Data, 1000); d != nil {
+			data["data"] = d
+		}
 	}
 	// Link the event to its lease and request when it names them, so it shows in their history: change receipts of
 	// tasks (category change_receipt) and child processes seen inside a lease's job (category child_process).

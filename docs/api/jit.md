@@ -144,7 +144,9 @@ and:
   redeemed_at, lease_uid, technician_id, aud, boot_id, created_at`. The signed statement is never returned.
 - `leases[]`: `id, lease_uid, kind, state, started_at, deadline, account, verified, outcome, no_record,
   revoke_requested_at, presence_lost_at, created_at, updated_at`.
-- `events[]`: `id, device_id, seq, kind, body, created_at` (the JIT events of this request; `body` as in `/jit/audit`).
+- `events[]`: `id, device_id, seq, kind, body, created_at` (the JIT events of this request recorded for its own device, the
+  newest 1,000, oldest first; `body` as in `/jit/audit`). A refused attempt whose envelope named a request of another
+  device is recorded with no request, the number it named in `data.claimed_request_id`.
   Task change receipts (broker `event` with `category: change_receipt`) appear as kind `task.change_receipt` with the
   receipt in `body.data.data`, linked by the `lease_id` or `local_id` the broker puts in the event's `data`.
 
@@ -167,7 +169,7 @@ confirmed from the device page (see Technician Mode).
 | Method | Path | Notes |
 |---|---|---|
 | GET | `/jit/leases` [view] | Filters `state` (comma list), `active=true` (starting, active, closing), `access=unverified` (`closure_unverified`: what the summary's `closure_unverified` counts), `disposal=open` (disposal neither `complete` nor `not_required`), `kind` (`app, task, login, techmode`), `device_id`, `q` (host or device name, program, requester, technician, or exact lease ID). Sort `created_at` (default), `deadline`, `state`, `updated_at` |
-| GET | `/jit/leases/{id}` [view] | Row plus `process, children[]` (from lease reports and `child_process` events: `{pid, image, at}`), `outcome, revoke_reason, local_id, session_id, temp_account[] {sid, name, state, updated_at}, grants[] {id, type, state, execution_seconds, redeem_by, redeemed_at, created_at}, events[] {id, device_id, seq, kind, body, created_at}` (the lease's own events and its request's) |
+| GET | `/jit/leases/{id}` [view] | Row plus `process, children[]` (from lease reports and `child_process` events: `{pid, image, at}`), `outcome, revoke_reason, local_id, session_id, temp_account[] {sid, name, state, updated_at}, grants[] {id, type, state, execution_seconds, redeem_by, redeemed_at, created_at}, events[] {id, device_id, seq, kind, body, created_at}` (the lease's own events and its request's, the newest 1,000, oldest first) |
 | POST | `/jit/leases/{id}/revoke` [approve] | `{reason, urgent}` → `{id, lease_uid, revoke_sent, note}`. For a lease that is `starting`, `active`, `closing`, or `closure_unverified`; a lease that is `access_closed`, or that was settled by the device's no-record answer, is `409 not_active`. The lease closes when the device reports it; offline devices get the revocation when they reconnect or their broker registers again. Revoking a `closure_unverified` lease asks the device again: it answers with the lease's current closure, or, when it has no record of the lease, with the short `no_record` report that closes it (below). A reconnect repeats that revocation only until the device next reports the lease. A revoke never softens or restarts one already asked (review W1GR-L1): an urgent one stays urgent (the device is sent `urgent: true` again), and the lease keeps its first `revoke_requested_at`, which the closure grace and the in-use count below run from; only a `closure_unverified` lease is asked from now. Audit `jit.revoke` and event `lease.revoke_requested` (with `data.state`, the lease's state when revoked, `data.urgent` as stored, and `data.asked_urgent` as asked) as for any revoke |
 | POST | `/jit/leases/{id}/renew` [approve for app and native leases; technician for sign-in and Technician Mode leases] | `{minutes}` (1-60) → `{id, decision_id, grant_state, requested_deadline}`. A task lease cannot be renewed (`409 grant_refused`): the broker renews no task run. The lease's `deadline` changes when the device reports it applied the renewal. Refused with `409 grant_refused` when it would end earlier than the current deadline, when the cumulative length (counted from when the server first heard of the lease, or started the Technician Mode lease) would pass the maximum (the lease row's `renew_max_deadline`: `app_max_s` for app and native leases, `login_max_s`, or `techmode_max_s`, each lowered to what the device acknowledged, and never past the original: for app and native leases the original decision's maximum, for a Technician Mode lease the maximum its Technician Mode lease was given when it started, `max_deadline`), when that original maximum cannot be read or a Technician Mode lease has no Technician Mode lease behind it, when current policy denies the program, or when the device lost presence. `409 admin_access_off` while the device's policy turns admin access off |
 
@@ -580,7 +582,19 @@ Event `kind` values (the `kind` filter matches a prefix, such as `lease` or `qr.
   is acknowledged and dropped (a `retire` is also recorded as refused).
 - Each device has a rate per envelope kind (per minute: `register` 10, `state` 30, `request` 60, `request_update` 120,
   `lease` 120, `login_challenge` 10, `login_state` 30, `techmode_request` 6, `event` 60, `retire` 6; unknown kinds share one
-  `other` bucket of 30); envelopes over it are neither stored nor acknowledged, so the broker resends them later.
+  `other` bucket of 30); envelopes over it are neither stored nor acknowledged, so the broker resends them later. A
+  `register` signed by a key the server does not know takes from the same `register` bucket.
+- What one device can make the server store is bounded, and what is over a bound is acknowledged and dropped, so the
+  broker's outbox moves on: at most 10,000 broker `event` envelopes (and 32 MiB of them) a day (UTC; counted in memory,
+  so a server restart starts the day over), then one warning alert for the day; at most 32 new leases a day that no
+  grant, request, or Technician Mode lease accounts for, and at most 128 open leases at once, past which a new lease is
+  told to end when open, not recorded, and raises the alert `jit:lease-cap`; Technician Mode requests at most
+  `request_rate_per_hour` per requester and 3 times that per device an hour, counted apart from other requests and
+  answered `denied` `rate_limited` past it. Device text that reaches an event is clipped first: the `data` of a broker
+  event is decoded and each string cut to 1,000 bytes, lease IDs, grant IDs, and timestamps that are not what the
+  contract says are cut to 64 and 40 bytes. An event whose stored body would hold a NUL character or an unpaired
+  surrogate (text JSON allows and PostgreSQL's `jsonb` refuses) has them removed first; event lists read the stored
+  text, so a row stored before that check cannot break them.
   Alerts raised from broker events use a fixed set of categories (`journal, cleanup, persistence, child_process,
   supervisor, service, integrity, clock, policy, rotation_refused, staging, account, native_process_watch_stopped, closure_mismatch, closure_unverified,
   journal_repaired, pipe_squatted, native_mismatch, envelope_too_large`,

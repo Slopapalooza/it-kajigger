@@ -108,10 +108,11 @@ type module struct {
 	keys   keyCache
 
 	mu             sync.Mutex
-	lastResend     map[int64]time.Time // device -> when its policy bundle was last resent
-	tooLargeAt     map[int64]time.Time // device -> when its bundle was last too large to send (W1T3-N7)
-	rateLogged     map[int64]time.Time // device -> when a rate-limit event was last recorded
-	buckets        map[string]*bucket  // "device/kind" -> envelope rate bucket
+	lastResend     map[int64]time.Time    // device -> when its policy bundle was last resent
+	tooLargeAt     map[int64]time.Time    // device -> when its bundle was last too large to send (W1T3-N7)
+	rateLogged     map[int64]time.Time    // device -> when a rate-limit event was last recorded
+	buckets        map[string]*bucket     // "device/kind" -> envelope rate bucket
+	eventBudgets   map[int64]*eventBudget // device -> today's broker event count and bytes (review B-24)
 	bucketsSwept   time.Time
 	windowsChecked time.Time            // rule windows were checked up to here
 	alertCapAt     map[int64]time.Time  // device -> when the open-alert cap was last logged

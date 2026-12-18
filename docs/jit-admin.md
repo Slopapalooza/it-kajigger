@@ -1478,7 +1478,9 @@ Rates per device and minute: `attempt` 60, `attempt_update` 120, `grant_state` 1
 route the broker also limits each session: at most 10 tile selections in 10 minutes start an observer and a
 `native_attempt`, and at most 2 temporary accounts are prepared at a time (an `allowed` request prepares one with no
 Yes). Beyond that the tile shows `unavailable` (`rate_limited`). The server acknowledges and ignores any kind it does
-not know.
+not know. The other kinds' rates, and the daily and per-device bounds past which the server acknowledges and
+drops an envelope (broker events, leases nothing accounts for, open leases, Technician Mode requests), are in
+`docs/api/jit.md` (Agent gateway).
 
 ### 4.4 Server to broker (`jit_down`)
 
