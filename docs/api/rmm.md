@@ -1237,7 +1237,9 @@ the module is installed and running, and the device is online).
 
 A technician limited to selected clients gets 403 on every `/rmm/remote/sessions/{id}` route for a session of a
 device that belongs to another client, and sees only their clients' sessions in the list. The check is made both
-before the request reaches the handler and in the handler, for every spelling of the ID the handler accepts.
+before the request reaches the handler and in the handler, for every spelling of the ID the handler accepts. A support
+session (one with `support_request_id`) needs `remote.support` as well: without it, its `/rmm/remote/sessions/{id}`
+routes answer 403 and the list leaves it out.
 
 Session: `id` (UUID), `device_id`, `device_name`, `client_id`, `client_name`, `user_id`, `user_name`, `mode`, `reason`,
 `status`, `error`, `created_at`, `armed_at`, `launched_at`, `connected_at`, `ended_at`, `peer_ip`, `peer_name`,
@@ -1416,7 +1418,8 @@ names the technician and the company ("Alex Kim at Example IT", which ITKJ Remot
 carries `perm` from the settings (`keyboard` false for View only). End on the session
 (`/rmm/remote/sessions/{sid}/end`) ends the request. Support sessions appear in `/rmm/remote/sessions` with
 `support_request_id` and `support` (`{person_name, computer_name, os, entered_ip, code_by, state, ticket_id}`); the list
-takes `support=true` or `support=false`.
+takes `support=true` or `support=false`. Only technicians with `remote.support` see them there or reach them through
+`/rmm/remote/sessions/{sid}` and its routes.
 
 The server sweeps requests: a code past its expiry expires; a request whose app has not polled for 60 seconds, or that
 nobody connected to within `support_wait_minutes`, ends and gives its code back while it has not expired; a request
