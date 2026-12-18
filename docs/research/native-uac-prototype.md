@@ -2,7 +2,8 @@
 
 Date: 2026-12-07/08. Status: research, not a product change. Plan: S2.5 of `docs/plans/jit-design-v2.md` (branch
 `jit-v2`) with the maintainer's answers Q1 to Q5 (plan commit `15db6a7`). Code:
-[`agent/research/native-uac-proto`](../../agent/research/native-uac-proto/README.md).
+[`agent/research/native-uac-proto`](https://github.com/Slopapalooza/it-kajigger/blob/82c52e6ffedb41bdd67ce1025a476ce3fb5a4c87/agent/research/native-uac-proto/README.md), removed from the
+repository after commit `82c52e6f`; the links to it point at that commit.
 
 Question: can our tile in a standard user's own UAC prompt wait for IT's approval, then give Windows a temporary
 administrator's credential so that the original elevation continues, without ever making password elevation worse?
@@ -678,7 +679,7 @@ administrator"; `mmc.exe` with that copy as its argument; `cmd.exe /c whoami` wi
 
 ### R2. The location line is the caller's command line, not the file Windows starts
 
-**What was run.** A small test caller ([`aicall/`](../../agent/research/native-uac-proto/aicall/aicall.c), research
+**What was run.** A small test caller ([`aicall/`](https://github.com/Slopapalooza/it-kajigger/blob/82c52e6ffedb41bdd67ce1025a476ce3fb5a4c87/agent/research/native-uac-proto/aicall/aicall.c), research
 only) that asks the Application Information service for elevation directly, as the signed-in standard user, giving
 the executable and the command line as separate values, as `CreateProcess` allows. Our tile was selected so the
 observer read the prompt and opened the details; the user then took the password route (Lab Admin). Three runs per
@@ -716,7 +717,7 @@ list.
 
 **What was run** (from the WS4 verification, finding N1). Drive letters are per logon session, so the same string
 can name different files in two sessions of one user. A small test caller
-([`aicall/sessmap.c`](../../agent/research/native-uac-proto/aicall/sessmap.c), research only), run as the standard
+([`aicall/sessmap.c`](https://github.com/Slopapalooza/it-kajigger/blob/82c52e6ffedb41bdd67ce1025a476ce3fb5a4c87/agent/research/native-uac-proto/aicall/sessmap.c), research only), run as the standard
 user, points a spare letter `T:` at a "real" folder in the console (interactive) logon session, then starts a copy
 of itself in a **second logon session** of the same user, made with throwaway network-only credentials (as
 `runas /netonly` does). That copy points the same `T:` at a "decoy" folder in its own session and asks for elevation

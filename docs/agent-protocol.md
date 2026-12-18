@@ -1442,10 +1442,12 @@ While the agent holds no publishers, every build is installed on its SHA-256 alo
 is not marked signed is refused (with the same reports as a build that fails the check).
 
 Downgrades: the agent refuses an agent update older than itself unless the `update` message has
-`allow_downgrade: true`, and an ITKJ Remote package older than the installed module unless `remote.package` has
-`allow_downgrade: true`. The server sets the latter when another build of the module for the platform has a newer
-version: a newer build was deleted (deleting the module build that is in use while another remains keeps it as a
-withdrawn, inactive entry), or an older build was uploaded after it.
+`allow_downgrade: true`, an ITKJ Remote package older than the installed module unless `remote.package` has
+`allow_downgrade: true`, and an admin access module package older than the installed module unless `jit.package` has
+`allow_downgrade: true` (section 14.1). The server sets the ITKJ Remote flag when another build of the module for the
+platform has a newer version: a newer build was deleted (deleting the module build that is in use while another
+remains keeps it as a withdrawn, inactive entry), or an older build was uploaded after it. It sets the admin access
+module's flag when the build it offers is older than the newest complete build ever published for the platform.
 
 What this does and does not protect: the pin stops anyone who cannot use the server's list key (someone who altered
 the stored build files, or who answers in the server's place without its database and vault) from making agents

@@ -123,4 +123,5 @@ rebuild patch 0013 (see "Icons" in `remote/client/README.md`).
 - **Outlines overlap.** Strokes are expanded to shapes, but touching shapes are not merged into one contour. That
   is fine on screens and in print; a vinyl cutter or embroidery shop will want them united in a vector editor.
 - **White versions are not thinned.** White on dark looks slightly heavier than dark on white.
-- **Ghost Shell has no icon in this family yet.** There is only an early sketch in `design/brand-options/round-2/`.
+- **Ghost Shell has no icon in this family yet.** There is only an early sketch, in the brand options removed
+  after commit `82c52e6f` ([`design/brand-options/round-2/`](https://github.com/Slopapalooza/it-kajigger/tree/82c52e6ffedb41bdd67ce1025a476ce3fb5a4c87/design/brand-options/round-2)).

@@ -1,6 +1,7 @@
 # A "Request access from IT" tile in the UAC prompt: proof of concept
 
-Date: 2026-12-07. Status: research, not a product change. Code: [`agent/research/uac-tile-poc`](../../agent/research/uac-tile-poc/README.md).
+Date: 2026-12-07. Status: research, not a product change. Code: [`agent/research/uac-tile-poc`](https://github.com/Slopapalooza/it-kajigger/blob/82c52e6ffedb41bdd67ce1025a476ce3fb5a4c87/agent/research/uac-tile-poc/README.md),
+removed from the repository after commit `82c52e6f`; the links to it point at that commit.
 
 Question: can ITKJ Admin Access (the JIT admin module) offer "Request access from IT" inside the Windows elevation
 prompt that standard users see, under "More choices" and ideally as the pre-selected option, without intercepting or
@@ -30,7 +31,7 @@ are at the end.
   desktop), `PromptOnSecureDesktop` 1, `TypeOfAdminApprovalMode` 1 (later 2 for Administrator protection).
 - The proof of concept: a Credential Provider with its own CLSID that accepts only `CPUS_CREDUI` and never returns a
   credential, a stub broker (named pipe server running as SYSTEM in session 0), and probe commands
-  (see the [crate README](../../agent/research/uac-tile-poc/README.md)). The tile logs everything Windows hands it.
+  (see the [crate README](https://github.com/Slopapalooza/it-kajigger/blob/82c52e6ffedb41bdd67ce1025a476ce3fb5a4c87/agent/research/uac-tile-poc/README.md)). The tile logs everything Windows hands it.
 - UAC prompts were opened by running `uac-tile-poc.exe elevate C:\Windows\System32\cmd.exe` in the standard user's
   session. Screenshots and clicks on the secure desktop came from a lab-only helper running as SYSTEM in the console
   session; it is not part of the proof of concept.

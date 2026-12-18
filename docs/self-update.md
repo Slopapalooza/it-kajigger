@@ -405,10 +405,10 @@ backups go), replaced by the next one, and deleted after a day.
 ## 8. Windows builds
 
 The server image carries every Windows build made for its version in `/app/bundle` (`KAJIGGER_BUNDLE_DIR`): the agent
-and tray, the four programs of the admin access module, and the ITKJ Remote module and viewer. The release workflow
-builds them (`release.yml`, with `remote.yml` for ITKJ Remote), writes `bundle.json` with each file's SHA-256 and
-size, and attaches the same files to the GitHub release. The signed manifest pins the image by digest, so its
-signature covers the builds too.
+and tray, the four programs of the admin access module, the ITKJ Remote module and viewer, and ITKJ Remote Support.
+The release workflow builds them (`release.yml`, with `remote.yml` for ITKJ Remote), writes `bundle.json` with each
+file's SHA-256 and size, and attaches the same files to the GitHub release. The signed manifest pins the image by
+digest, so its signature covers the builds too.
 
 When the server starts, it publishes each bundled build it has not published before (`server/internal/rmm/bundle.go`):
 it checks the file against `bundle.json`, then stores it exactly like an upload (same checks, signed with this

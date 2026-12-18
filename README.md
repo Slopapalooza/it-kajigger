@@ -129,7 +129,7 @@ screen, and permissions the user can see before accepting.
 
 ### Security changes we made to RustDesk
 
-The patches are in [`remote/client/patches`](remote/client/patches) (device module and viewer) and
+The patches are in [`remote/client/patches`](remote/client/patches) (device module, viewer, and ITKJ Remote Support) and
 [`remote/server/patches`](remote/server/patches) (rendezvous and relay).
 
 - The rendezvous server refuses connection and relay requests without a short-lived, signed session token that
@@ -305,8 +305,8 @@ docker compose up -d
 The server answers HTTP on port 8080 (`KAJIGGER_PORT`) and HTTPS on port 443 (`KAJIGGER_HTTPS_PORT`). Port 443 shows a
 self-signed certificate until **Administration > HTTPS** gets a real one.
 
-Each release image carries the Windows builds made for it: the agent and tray, the admin access module, and the ITKJ
-Remote module and viewer. The server publishes them when it starts, signed with its own code-signing certificate, so
+Each release image carries the Windows builds made for it: the agent and tray, the admin access module, the ITKJ
+Remote module and viewer, and ITKJ Remote Support. The server publishes them when it starts, signed with its own code-signing certificate, so
 there is nothing to upload. A new agent version reaches devices only when you roll it out under **Administration >
 Agent updates**. The GitHub release attaches the same files.
 
