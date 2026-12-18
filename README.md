@@ -310,6 +310,18 @@ starts the server. At the end it shows the master key once: store it somewhere o
 backup can be read without it. `sudo bash install.sh --help` lists the options for an install without questions, such
 as `--yes --host rmm.example.com --https builtin`. Running it again keeps every setting and changes nothing that works.
 
+It also offers what would otherwise wait for Administration, each one optional:
+
+- **The first administrator**, created right away, so the first-run page is never open to whoever reaches it first.
+  The steps below that change the server's settings need it.
+- **A Let's Encrypt certificate** now, and the switch to https, when the server holds its own certificate and its
+  name already points at it. If that does not work out, the server stays on http and Administration > HTTPS finishes it.
+- **ITKJ Remote's servers** on the same host: built from source there (about 12 minutes), started, and connected.
+  Running the script again after an update rebuilds them when the release changed them.
+- **NetBox**: connect one you run, or install one on the same host, with its own database dumped every night (the
+  server's backups do not include it). Its web page stays local to the host; open it through an SSH tunnel.
+- **Security updates for the host**, installed automatically, and a swap file on a host with little memory.
+
 `curl -fsSL https://github.com/Slopapalooza/it-kajigger/releases/latest/download/install.sh | sudo bash` does the same
 in one line, without the chance to read it first. For a specific release, download `install.sh` from that release,
 compare `sha256sum install.sh` with the checksum in its notes (that catches a damaged download, not a forged release),

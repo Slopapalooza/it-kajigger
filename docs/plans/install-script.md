@@ -3,7 +3,8 @@
 Date: 2026-12-18. Status: **built and tested on branch `claude/install-script`, in containers and on a Rocky Linux VM
 with SELinux and firewalld (section 9). The maintainer answered the plan's questions on 2026-12-18 with the
 recommendations (section 10) and merges it to `main` shortly before a release. Round 2 (optional steps: the first
-administrator, Let's Encrypt, ITKJ Remote, NetBox) is proposed in section 11 and waits for answers.** Written against `main` at 09ca6a1f
+administrator, Let's Encrypt, ITKJ Remote, NetBox) is in section 11: the maintainer chose its recommendations, and it
+is built and tested in containers and on a lab VM (11.8).** Written against `main` at 09ca6a1f
 (server 0.1.21); the tests installed 0.1.21 and 0.1.22.
 
 ## 1. What it does
@@ -154,9 +155,8 @@ Cheap checks, each with what to fix:
 ## 7. Firewall and SELinux
 
 The ports come from `deploy/docker-compose.yml` and the docs: the server's HTTP and HTTPS host ports for the HTTPS
-choice above, and, with `--remote-ports` (asked as "Will the ITKJ Remote rendezvous and relay servers run on this
-host too?"), 21115-21117/tcp and 21116/udp (`remote/server/README.md`, "Ports"). SNMP traps (162/udp) stay off, as in
-the Compose file.
+choice above, and, when the ITKJ Remote servers run on this host too (section 11.3), 21115-21117/tcp and 21116/udp
+(`remote/server/README.md`, "Ports"). SNMP traps (162/udp) stay off, as in the Compose file.
 
 - When ufw is active, or firewalld is running, the script offers to allow those ports (`ufw allow`, or
   `firewall-cmd --permanent --add-port` and `--reload`). It never turns a firewall on.
@@ -169,20 +169,21 @@ the Compose file.
   needs: the updater uses the Docker socket and the deployment folder. If labels are on (`selinux` in
   `docker info`), the script writes `docker-compose.override.yml` with `security_opt: [label=disable]` for the
   updater, the one container that needs host files, which the updater then keeps using (it runs Compose with the
-  files the project was started with).
+  files the project was started with). The same file carries what the optional steps add (section 11); the script
+  writes it again on each run from what it finds, and leaves alone an override it did not write.
 
 ## 8. Flags
 
 `--host NAME|URL`, `--https builtin|proxy|http`, `--dir DIR`, `--version X.Y.Z`, `--firewall yes|no`,
-`--remote-ports`, `--master-key-file FILE`, `--yes` (no questions; fails when `--host` is missing), `--repo
-OWNER/NAME` and `--release-key BASE64` (forks and tests), `--help`. Without a terminal (`/dev/tty`), the script behaves
+`--master-key-file FILE`, `--yes` (no questions; fails when `--host` is missing), `--repo OWNER/NAME` and
+`--release-key BASE64` (forks and tests), `--help`, and the optional steps' flags (section 11.7). Without a terminal (`/dev/tty`), the script behaves
 as with `--yes`. Its own output, and that of the package managers and Docker, goes to `/var/log/itkj-install.log`
 (mode 0600); a failing step prints the last lines of it.
 
 ## 9. Tests
 
 Run on 2026-12-17 and 18 against the real releases 0.1.21 and 0.1.22, on a throwaway Docker host (a WSL2 instance
-with systemd on the workstation, Ubuntu 24.04, removed afterwards).
+with systemd on the workstation, Ubuntu 24.04, removed afterward).
 
 - `shellcheck` 0.12.0 on the script: no findings with the default checks.
 - **The test host itself**, as a VM stand-in: an unattended install (`--https http`) took 56 seconds from a host
@@ -217,7 +218,7 @@ Containers cannot show SELinux (the test kernel has none), firewalld (it does no
 host firewall between the server and another machine. A real VM covered those on 2026-12-18 (the maintainer approved
 one Rocky Linux VM): a fresh Rocky Linux 9.9 VM on the lab Proxmox from Rocky's cloud image (its SHA-256 checked),
 SELinux enforcing, firewalld installed and running with its stock public zone, 2 cores, 4 GiB, 20 GB. It was deleted
-afterwards with its disk and the image.
+afterward with its disk and the image.
 
 - `--yes --https builtin --firewall no`: installed 0.1.22 in 56 seconds, Docker from the `centos` repository, no
   SELinux denials. Docker's default runs the containers unlabeled (`spc_t`); the updater found its project and wrote
@@ -240,18 +241,18 @@ certificate (it needs a public DNS name; the server's own Administration > HTTPS
 
 The maintainer answered all three questions on 2026-12-18 with the recommended choices.
 
-1. **ITKJ Remote servers: not in this round.** The script does not build or start the rendezvous and relay servers
+1. **ITKJ Remote servers: not in this round** (replaced the same day by section 11.3). The script does not build or start the rendezvous and relay servers
    (`remote/server`, a 12-minute build from source with settings of its own, often on another host). It opens their
    ports when asked (`--remote-ports`, or the question) and the README points to `remote/server/README.md`. An opt-in
    `--remote` that builds them, starts them, and mounts their key into the server (`KAJIGGER_REMOTE_KEY_FILE`) stays
    possible later.
 2. **A lab VM for what containers cannot show: one Rocky Linux VM**, with SELinux enforcing and firewalld on, deleted
-   afterwards. Run the same day on a new VM ID (170), touching no other VM, and deleted with its disk and the image
+   afterward. Run the same day on a new VM ID (170), touching no other VM, and deleted with its disk and the image
    (section 9).
 3. **Releases attach the script.** The `release.yml` change stays on this branch and merges together with the script
    (section 3), shortly before a release, so the README's link works from that release on.
 
-## 11. Round 2: optional setup steps (proposed 2026-12-18, not built yet)
+## 11. Round 2: optional setup steps (decided 2026-12-18)
 
 The maintainer asked for the script to offer the ITKJ Remote servers, NetBox, and a Let's Encrypt certificate during
 setup, and asked what else it should offer. This replaces decision 1 of section 10.
@@ -340,7 +341,9 @@ Left to Administration, with a line in the summary: off-host backup copies (Admi
 S3-compatible storage or SFTP), outgoing email, and agent deployment. Off-host backups matter most after the master
 key, but their credentials and test belong on that page.
 
-### 11.6 Questions for the maintainer
+### 11.6 Decisions
+
+The maintainer answered on 2026-12-18 with the recommended choice (a) for each question below.
 
 1. **The first administrator in the script.** (a) Offer it, default yes (recommended); (b) leave it to the first-run
    page, and the script does only the host parts.
@@ -355,3 +358,98 @@ key, but their credentials and test belong on that page.
    real host: (a) one fresh Ubuntu 24.04 lab VM, 4 cores, 8 GiB, about two hours, deleted afterward (recommended);
    (b) no VM. A real Let's Encrypt certificate needs a public name with ports 80 and 443 reaching the host, which the
    lab does not have: the VM run tests the path up to the certificate request and the fallback when it fails.
+
+### 11.7 How it is built
+
+- **Order.** The questions come after the host name and the HTTPS choice and before the summary to confirm, so a run
+  asks everything first and then works unattended. The optional steps run after the server answers: the
+  administrator first, then ITKJ Remote, NetBox, and Let's Encrypt last (switching to https ends the script's
+  session). Each one warns and lets the script go on when it fails; the summary lists what is left.
+- **The API.** The script talks to the server on `127.0.0.1` with the same requests the web pages send (the
+  `X-Requested-With: kajigger` header, the session cookie of the administrator it created). `jq` builds the request
+  bodies and reads the answers; the script installs it when it creates the administrator. Passwords and tokens reach
+  `jq` through its environment and `curl` through files in the script's private temporary folder, never through
+  arguments, which other users of the host can read in the process list.
+- **`docker-compose.override.yml`** carries what this host adds: `label=disable` for the updater with SELinux labels
+  on, the ITKJ Remote public key mounted into the server, and the network `itkj-netbox`. The script writes it from
+  what it finds on every run, removes it when nothing needs it, and leaves alone one that it did not write (it then
+  prints the lines the host needs).
+- **ITKJ Remote** lives in `$DIR/remote`: the release tag's `remote/server` folder, a `.env` with
+  `ITKJ_PUBLIC_HOST` and `ITKJ_SERVER_URL=http://host.docker.internal:<KAJIGGER_PORT>` (hbbs moves to https by itself
+  once the server switches, patch 0028), `data/` owned by 1000:1000, and `.itkj-built` with the release and a
+  checksum of the source it built. With remote access turned on and its addresses left empty, the server hands out
+  its own host name for both servers.
+- **NetBox** lives in `$DIR/netbox`: the NetBox Docker project at release 5.1.2 (its source archive checked against
+  a SHA-256 in the script), Compose project `itkj-netbox`, the image pinned by digest in its `.env`, and the secrets
+  in `itkj/` (mode 0700, files 0600). The override there adds those files after the project's own env files,
+  publishes the web page on `127.0.0.1:8000`, joins `itkj-netbox`, and gives the first start 20 minutes before its
+  health check counts (the database migrations take several). The superuser's API token is made at the first start,
+  checked, handed to IT-Kajigger, and removed from the env files; NetBox keeps only its hash. The superuser's
+  password stays in `itkj/admin-password`. `itkj-netbox-backup.timer` dumps the database every night at about 03:15
+  into `$DIR/netbox/backups` and keeps 14.
+- **Let's Encrypt** uses HTTP-01 on port 80 with the server's defaults, after the setup check (a "fail" stops it, a
+  warning does not) and a staging test run, so a mistake does not count against the real service's rate limits.
+- **Host updates**: `unattended-upgrades` with a file of the script's own in `/etc/apt/apt.conf.d` that turns the daily
+  run on, or `dnf-automatic` (`dnf5-plugin-automatic` with DNF 5) with `upgrade_type = security` and
+  `apply_updates = yes`. Neither restarts the host.
+- **Swap**: a 2 GiB `/swapfile` in `/etc/fstab`, not on Btrfs (which needs its own steps), and never over an existing
+  `/swapfile`.
+
+Flags: `--admin yes|no`, `--admin-name`, `--admin-email`, `--admin-password-file FILE` (the first line),
+`--company`, `--mode msp|single`, `--letsencrypt now|later`, `--agree-letsencrypt-terms`, `--letsencrypt-email`,
+`--remote yes|no`, `--netbox existing|install|no`, `--netbox-url`, `--netbox-token-file FILE`,
+`--host-updates yes|no`, `--swap yes|no`. Without questions, a step runs only when its flags say so (host updates
+and, on a host with under 4 GiB and no swap, the swap file default to yes), and a step whose flags are incomplete
+stops the script before it changes anything. `--admin yes` and `--master-key-file` exclude each other. On an
+installed server, `--remote yes` sets up the Remote servers next to it; the other steps are for a new install.
+
+### 11.8 Tests (2026-12-18)
+
+Containers on a throwaway WSL host, as in section 9, with release 0.1.22:
+
+| Host | Run | Result |
+|---|---|---|
+| Ubuntu 24.04 | without questions: `--https http`, the administrator, `--netbox install`, host updates | Administrator signs in, first-run page closed; NetBox 4.7.7 healthy, connected, IT-Kajigger's own connection test passes; first-start secrets gone from the env files; nightly dump made and timer on; web page on 127.0.0.1 only; unattended-upgrades on; no secret of 12 in the log; second run changed nothing |
+| Rocky Linux 9 | `--https builtin`, the administrator, `--letsencrypt now` with a name that does not resolve, host updates | Setup check reports the name as a "fail", no certificate is requested, the HTTPS settings stay saved, the summary says where to go on; dnf-automatic on with security updates; second run changed nothing |
+| Debian 12 | interactive, through a terminal | Every question in order; a short password and a mismatch are asked again; nothing of the password in the log; the administrator signs in |
+| Fedora 43 | eight incomplete or conflicting option sets, then an existing NetBox that does not answer | Each refused before anything was written; the install with the dead NetBox finished, said "connect it in Administration > NetBox", and kept the token out of the logs; DNF 5's automatic updates on |
+
+Found and fixed: NetBox's first start runs its migrations for longer than its health check allows (8 minutes in the
+nested container), so Compose gave up on the worker; the override now gives it 20 minutes. The summary listed the
+HTTPS step twice when Let's Encrypt stopped early.
+
+A fresh Ubuntu 24.04 VM on the lab Proxmox (VM 171, 4 cores, 8 GiB, 40 GB, ufw on with only SSH allowed; approved by
+the maintainer, deleted afterward with its disk and the image): `--https builtin`, the administrator, `--remote
+yes`, `--netbox install`, `--letsencrypt now --agree-letsencrypt-terms`, `--host-updates yes`, `--swap yes`.
+
+- The whole run took about 20 minutes: the ITKJ Remote build 6 minutes, NetBox's first start about 5.
+- ITKJ Remote: hbbs and hbbr healthy, hbbs loaded the server's token key, the server reads the key from the mounted
+  file, and remote access reports ready with `itkj-u24.example.com:21116` and `:21117`. Ports 21115-21117 answered
+  from another machine; ufw got 80, 443, 21115:21117/tcp, and 21116/udp.
+- NetBox 4.7.7 connected (the server's own test passes), its web page closed to other machines, about 1.4 GB of
+  memory for its five containers.
+- Let's Encrypt: the staging test run refused the name ("forbidden by policy": example.com), the server stayed on
+  http, and the summary sent the person to Administration > HTTPS with the settings already saved.
+- The swap file and its `/etc/fstab` line were added; the cloud image already installed security updates by itself,
+  so the script left that alone. No secret of 12 in either log.
+
+Found and fixed on the VM:
+
+- NetBox's own Compose file sets no restart policy, so NetBox stayed down after a reboot. The override sets
+  `restart: unless-stopped`, and running the script again rewrites that override and starts NetBox and the Remote
+  servers if they are stopped. After the fix, a reboot brought all three stacks back by themselves.
+- The updater runs Compose with the files its own container was started with, and it had been started before the
+  override existed: the first one-click update would have recreated the server without ITKJ Remote's key and NetBox's
+  network. The script now recreates the updater whenever its Compose files differ from the ones in the folder (also
+  for an override an administrator adds later). Its log then listed both files.
+
+The VM was then rebuilt from the same image for one more fresh install with the final script: `--https proxy`, the
+administrator, `--remote yes`, `--netbox install`. The Remote servers reached the server on port 8080
+(`host.docker.internal`), the updater's Compose files included the override from the start, a second run changed
+nothing, and after a reboot all three stacks came back with NetBox connected and remote access ready. The VM, its
+disk, and the image were deleted; the lab's other VMs were not touched.
+
+Not covered: a real Let's Encrypt certificate and the switch to https (they need a public name with ports 80 and 443
+reaching the host, which the lab does not have; the script sends the same requests as Administration > HTTPS), and
+the Remote rebuild after an update that changes `remote/server` (no such release exists yet; the comparison was
+checked with the same release).

@@ -28,25 +28,46 @@ readonly DOCKER_RPM_FPR=060A61C51B558A7F742B77AAC52FEB6B621E9F35
 readonly PROJECT=it-kajigger # the Compose project name, fixed in docker-compose.yml
 readonly MIN_COMPOSE=2.20.0
 readonly LOG=/var/log/itkj-install.log
+# NetBox, when the script installs it: the NetBox Docker project's release, the SHA-256 of its source archive, and
+# the image it names, pinned by digest.
+readonly NETBOX_DOCKER_VERSION=5.1.2
+readonly NETBOX_DOCKER_SHA256=290bc397ef9b8cacaef47932583c5e350fbfd79ccec02654f114baf80ceccd93
+readonly NETBOX_IMAGE_TAG=v4.7-5.1.2@sha256:7d19f1abc91d3819b110b387a6610614274d90bfa106ef33c9f30ec46e52bb43
+readonly LE_TERMS=https://letsencrypt.org/repository/
 
 DIR=""
 HOST_ARG=""
 HTTPS_MODE=""
 VERSION=""
-FIREWALL=""     # yes, no, or empty: ask (yes without questions)
-REMOTE_PORTS="" # yes, no, or empty: ask (no without questions)
+FIREWALL="" # yes, no, or empty: ask (yes without questions)
 MASTER_KEY_FILE=""
 ASSUME_YES=0
+# The optional steps (docs/plans/install-script.md, section 11). Empty: ask; without questions, the default noted.
+REMOTE=""       # yes, no (no)
+NETBOX=""       # existing, install, no (no)
+NETBOX_URL="" NETBOX_TOKEN_FILE=""
+ADMIN=""        # yes, no (yes when --admin-email and --admin-password-file are given)
+ADMIN_NAME="" ADMIN_EMAIL="" ADMIN_PASSWORD_FILE="" COMPANY="" MODE=""
+LETSENCRYPT=""  # now, later (later)
+LE_EMAIL="" LE_AGREED=0
+HOST_UPDATES="" # yes, no (yes)
+SWAP=""         # yes, no (yes when memory is short)
 
 INTERACTIVE=0
 TMP=""
 CHANGES=()
 OPEN_PORTS=()
+DONE_LATER=() # optional steps that did not finish: shown in the summary
 FW=""
 OS_ID="" OS_VER="" OS_MAJOR="" OS_NAME="" OS_CODENAME="" PKG="" DOCKER_DIR="" TESTED=0
-HOST="" URL_SCHEME="" URL_PORT="" IS_IP=0 SINGLE_LABEL=0
+HOST="" URL_SCHEME="" URL_PORT="" IS_IP=0 SINGLE_LABEL=0 DNS_OK=0
 HTTP_PORT="" HTTPS_PORT="" PUBLIC_URL=""
 EXISTING=0 TAG="" IMAGE_LINE="" UPDATER_LINE="" GENERATED_KEY=0
+MEM_KB=0 NEXT_N=1
+# Secrets typed in or generated during the run. Kept in variables only, never in arguments of other programs.
+ADMIN_PW="" NETBOX_TOKEN=""
+API_BASE="" API_CODE="" SESSION=0 ADMIN_DONE=0 LE_DONE=0 LE_SAVED=0 REMOTE_DONE=0 NETBOX_DONE="" NETBOX_CONNECTED=0
+NB_PASSWORD="" NB_KEY="" NB_TOKEN="" REMOTE_SUM=""
 
 # ---------------------------------------------------------------------------------------------------------------------
 # Output
@@ -103,6 +124,19 @@ run() {
 	fi
 }
 
+# opt_run DESCRIPTION COMMAND...: run for the optional steps, which must not stop the script once the server is
+# installed: it warns and fails instead of stopping.
+opt_run() {
+	local desc=$1
+	shift
+	log "\$ $*"
+	if ! "$@" </dev/null >>"$LOG" 2>&1; then
+		warn "$desc failed. Last lines of $LOG:"
+		tail -n 15 "$LOG" | sed 's/^/        /' || true
+		return 1
+	fi
+}
+
 # contains TEXT PATTERN: grep on a captured string. Piping a command into "grep -q" can fail under pipefail when
 # grep stops reading early, so commands are captured first.
 contains() { grep -qE -- "$2" <<<"$1"; }
@@ -118,6 +152,12 @@ ask() { # ask PROMPT [DEFAULT]: the answer is in REPLY
 	REPLY=${REPLY#"${REPLY%%[![:space:]]*}"}
 	REPLY=${REPLY%"${REPLY##*[![:space:]]}"}
 	if [[ -z $REPLY ]]; then REPLY=$def; fi
+}
+
+ask_secret() { # ask_secret PROMPT: the answer is in REPLY, typed without echo
+	printf '%s: ' "$1" >/dev/tty
+	IFS= read -rs REPLY </dev/tty || REPLY=""
+	printf '\n' >/dev/tty
 }
 
 ask_yn() { # ask_yn PROMPT y|n: succeeds for yes
@@ -154,14 +194,38 @@ Options:
   --dir DIR               The deployment folder. Default: /opt/itkj
   --version X.Y.Z         The release to install. Default: the latest.
   --firewall yes|no       Allow the server's ports in ufw or firewalld when one is active. Default: yes.
-  --remote-ports          Also allow the ITKJ Remote rendezvous and relay ports (21115-21117/tcp, 21116/udp), for
-                          when those servers run on this host too (remote/server/README.md).
   --master-key-file FILE  Use this master key instead of a new one (the 64 hex digits, or the whole .env line): for a
-                          new server that is to restore a lost server's backups.
+                          new server that is to restore a lost server's backups. No administrator is created then.
   -y, --yes               Ask nothing. Needs --host on a new install.
   --repo OWNER/NAME       Install from a fork's releases (with --release-key).
   --release-key BASE64    The fork's release public key.
   -h, --help              Show this help.
+
+Optional steps (on a new install; without questions only what the options ask for):
+  --admin yes|no          Create the first administrator here, which closes the first-run page at once. The steps
+                          below that change the server's settings need it.
+  --admin-name NAME       Their name.
+  --admin-email EMAIL     Their email address, which is also their sign-in.
+  --admin-password-file FILE
+                          A file whose first line is their password (12 characters or more).
+  --company NAME          Your company's name.
+  --mode msp|single       msp: you look after client companies (default). single: internal IT for one company.
+  --letsencrypt now|later Get a Let's Encrypt certificate now and switch the server to https (with --https builtin
+                          and the administrator). Default without questions: later.
+  --agree-letsencrypt-terms
+                          You agree to Let's Encrypt's terms (https://letsencrypt.org/repository/). Needed for now.
+  --letsencrypt-email EMAIL
+                          A contact address for Let's Encrypt (optional).
+  --remote yes|no         Build and run the ITKJ Remote rendezvous and relay servers on this host (remote control;
+                          about 12 minutes). On an installed server, yes sets them up next to it.
+  --netbox existing|install|no
+                          existing: connect a NetBox you run (--netbox-url and --netbox-token-file).
+                          install:  install NetBox on this host, connected to IT-Kajigger.
+  --netbox-url URL        The existing NetBox's address.
+  --netbox-token-file FILE
+                          A file holding an API token of the existing NetBox.
+  --host-updates yes|no   Install this host's security updates automatically. Default: yes.
+  --swap yes|no           Add a 2 GiB swap file (/swapfile) when the host has none. Asked when memory is under 4 GiB.
 
 Running it again on an installed server keeps every setting in .env and never touches the data. Updates come from
 Administration > Server updates. The output of each step goes to /var/log/itkj-install.log.
@@ -207,9 +271,79 @@ parse_args() {
 			FIREWALL=${2,,}
 			shift 2
 			;;
-		--remote-ports)
-			REMOTE_PORTS=yes
+		--remote)
+			need_value "$@"
+			REMOTE=${2,,}
+			shift 2
+			;;
+		--netbox)
+			need_value "$@"
+			NETBOX=${2,,}
+			shift 2
+			;;
+		--netbox-url)
+			need_value "$@"
+			NETBOX_URL=$2
+			shift 2
+			;;
+		--netbox-token-file)
+			need_value "$@"
+			NETBOX_TOKEN_FILE=$2
+			shift 2
+			;;
+		--admin)
+			need_value "$@"
+			ADMIN=${2,,}
+			shift 2
+			;;
+		--admin-name)
+			need_value "$@"
+			ADMIN_NAME=$2
+			shift 2
+			;;
+		--admin-email)
+			need_value "$@"
+			ADMIN_EMAIL=$2
+			shift 2
+			;;
+		--admin-password-file)
+			need_value "$@"
+			ADMIN_PASSWORD_FILE=$2
+			shift 2
+			;;
+		--company)
+			need_value "$@"
+			COMPANY=$2
+			shift 2
+			;;
+		--mode)
+			need_value "$@"
+			MODE=${2,,}
+			shift 2
+			;;
+		--letsencrypt)
+			need_value "$@"
+			LETSENCRYPT=${2,,}
+			shift 2
+			;;
+		--letsencrypt-email)
+			need_value "$@"
+			LE_EMAIL=$2
+			shift 2
+			;;
+		--agree-letsencrypt-terms)
+			LE_AGREED=1
 			shift
+			;;
+		--host-updates)
+			need_value "$@"
+			HOST_UPDATES=${2,,}
+			shift 2
+			;;
+		--swap)
+			need_value "$@"
+			SWAP=${2,,}
+			shift 2
 			;;
 		--master-key-file)
 			need_value "$@"
@@ -245,6 +379,56 @@ parse_args() {
 	if [[ ! $REPO =~ ^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]]; then die "--repo must look like owner/name."; fi
 	if [[ ! $RELEASE_KEY =~ ^[A-Za-z0-9+/]{43}=$ ]]; then die "--release-key must be a base64 Ed25519 public key."; fi
 	if [[ -n $MASTER_KEY_FILE && ! -r $MASTER_KEY_FILE ]]; then die "Cannot read $MASTER_KEY_FILE."; fi
+
+	case $REMOTE in "" | yes | no) ;; *) die "--remote must be yes or no." ;; esac
+	case $NETBOX in "" | existing | install | no) ;; *) die "--netbox must be existing, install, or no." ;; esac
+	case $ADMIN in "" | yes | no) ;; *) die "--admin must be yes or no." ;; esac
+	case $MODE in "" | msp | single) ;; *) die "--mode must be msp or single." ;; esac
+	case $LETSENCRYPT in "" | now | later) ;; *) die "--letsencrypt must be now or later." ;; esac
+	case $HOST_UPDATES in "" | yes | no) ;; *) die "--host-updates must be yes or no." ;; esac
+	case $SWAP in "" | yes | no) ;; *) die "--swap must be yes or no." ;; esac
+	if [[ -n $ADMIN_PASSWORD_FILE && ! -r $ADMIN_PASSWORD_FILE ]]; then die "Cannot read $ADMIN_PASSWORD_FILE."; fi
+	if [[ -n $NETBOX_TOKEN_FILE && ! -r $NETBOX_TOKEN_FILE ]]; then die "Cannot read $NETBOX_TOKEN_FILE."; fi
+	if [[ -n $ADMIN_EMAIL ]] && ! valid_email "$ADMIN_EMAIL"; then die "--admin-email is not an email address."; fi
+	if [[ -n $LE_EMAIL ]] && ! valid_email "$LE_EMAIL"; then die "--letsencrypt-email is not an email address."; fi
+	if [[ -n $NETBOX_URL ]] && ! valid_http_url "$NETBOX_URL"; then die "--netbox-url must be an http:// or https:// address."; fi
+	if [[ -z $ADMIN && -n $ADMIN_EMAIL && -n $ADMIN_PASSWORD_FILE ]]; then ADMIN=yes; fi
+	if [[ -n $MASTER_KEY_FILE && $ADMIN == yes ]]; then
+		die "--master-key-file and --admin yes exclude each other." \
+			"A restore brings the old server's administrators, and creating one first closes the page that restores."
+	fi
+}
+
+# Without questions every optional step needs all of its options.
+check_unattended() {
+	if ((INTERACTIVE)); then return 0; fi
+	if [[ $ADMIN == yes && (-z $ADMIN_EMAIL || -z $ADMIN_PASSWORD_FILE) ]]; then
+		die "--admin yes without questions needs --admin-email and --admin-password-file."
+	fi
+	if [[ $LETSENCRYPT == now && $LE_AGREED == 0 ]]; then
+		die "--letsencrypt now needs --agree-letsencrypt-terms: read $LE_TERMS first."
+	fi
+	if [[ $NETBOX == existing && (-z $NETBOX_URL || -z $NETBOX_TOKEN_FILE) ]]; then
+		die "--netbox existing without questions needs --netbox-url and --netbox-token-file."
+	fi
+}
+
+valid_email() { [[ $1 =~ ^[^[:space:]@]+@[^[:space:]@]+\.[^[:space:]@]+$ ]]; }
+
+valid_http_url() { [[ $1 =~ ^https?://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[^[:space:]]*)?$ ]]; }
+
+# first_line FILE: the file's first line without a trailing carriage return. For secrets: nothing else sees it.
+first_line() {
+	local l=""
+	IFS= read -r l <"$1" || true
+	printf '%s' "${l%$'\r'}"
+}
+
+# random_alnum N: N random letters and digits.
+random_alnum() {
+	local s=""
+	while ((${#s} < $1)); do s+=$(openssl rand -base64 96 | tr -dc 'A-Za-z0-9'); done
+	printf '%s' "${s:0:$1}"
 }
 
 version_ge() { [[ $(printf '%s\n%s\n' "$2" "$1" | sort -V | head -n1) == "$2" ]]; }
@@ -260,12 +444,25 @@ env_get() {
 # awk through its environment, not its command line, so a secret never shows in the process list.
 env_set() {
 	local f=$1
-	K=$2 V=$3 awk '
-		BEGIN { k = ENVIRON["K"]; v = ENVIRON["V"]; done = 0 }
-		!done && ($0 ~ ("^" k "=") || $0 ~ ("^#[[:space:]]*" k "=")) { print k "=" v; done = 1; next }
-		{ print }
-		END { if (!done) print k "=" v }
-	' "$f" >"$f.tmp"
+	(
+		umask 077 # the file being replaced may hold secrets: the new one is readable by root only
+		K=$2 V=$3 awk '
+			BEGIN { k = ENVIRON["K"]; v = ENVIRON["V"]; done = 0 }
+			!done && ($0 ~ ("^" k "=") || $0 ~ ("^#[[:space:]]*" k "=")) { print k "=" v; done = 1; next }
+			{ print }
+			END { if (!done) print k "=" v }
+		' "$f" >"$f.tmp"
+	)
+	mv -f "$f.tmp" "$f"
+}
+
+# env_del FILE KEY: removes every KEY= line.
+env_del() {
+	local f=$1
+	(
+		umask 077
+		K=$2 awk '$0 !~ ("^" ENVIRON["K"] "=")' "$f" >"$f.tmp"
+	)
 	mv -f "$f.tmp" "$f"
 }
 
@@ -283,7 +480,21 @@ download() { # download URL DEST [WHAT IT MEANS WHEN THE FILE IS NOT THERE]
 	die "Could not download $1 (HTTP $code)." "Try again later."
 }
 
+# try_download URL DEST: download for the optional steps; it warns and fails instead of stopping.
+try_download() {
+	local code
+	log "GET $1"
+	code=$(curl -sSL --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 --connect-timeout 15 --max-time 600 \
+		-o "$2" -w '%{http_code}' "$1" 2>>"$LOG" || true)
+	if [[ $code == 200 ]]; then return 0; fi
+	rm -f "$2"
+	warn "Could not download $1 (${code:-no answer})."
+	return 1
+}
+
 dc() { (cd "$DIR" && docker compose "$@"); }
+rdc() { (cd "$DIR/remote" && docker compose "$@"); }
+ndc() { (cd "$DIR/netbox" && docker compose "$@"); }
 
 cleanup() { if [[ -n $TMP && -d $TMP ]]; then rm -rf "$TMP"; fi; }
 
@@ -363,6 +574,7 @@ check_host() {
 			"Supported: Ubuntu 22.04, 24.04, 26.04; Debian 12, 13; RHEL, Rocky Linux, AlmaLinux 9, 10; Fedora."
 	fi
 	mem_kb=$(awk '/^MemTotal:/ { print $2 }' /proc/meminfo)
+	MEM_KB=$mem_kb
 	if ((mem_kb < 1900000)); then
 		warn "This host has $((mem_kb / 1024)) MiB of memory: 2 GiB is the least for a small installation, 4 GiB or more is better."
 	fi
@@ -490,17 +702,6 @@ EOF
 		OPEN_PORTS=("$HTTP_PORT/tcp" 443/tcp)
 		;;
 	esac
-
-	if [[ -z $REMOTE_PORTS ]]; then
-		REMOTE_PORTS=no
-		if ((INTERACTIVE)); then
-			printf '\n' >/dev/tty
-			if ask_yn "Will the ITKJ Remote rendezvous and relay servers also run on this host (remote control)?" n; then
-				REMOTE_PORTS=yes
-			fi
-		fi
-	fi
-	if [[ $REMOTE_PORTS == yes ]]; then OPEN_PORTS+=(21115-21117/tcp 21116/udp); fi
 }
 
 ask_dir() {
@@ -556,6 +757,23 @@ Ready to install:
   HTTPS            $HTTPS_MODE
 EOF
 	if [[ -n $FW && ${#OPEN_PORTS[@]} -gt 0 ]]; then printf '  %-16s %s\n' "$FW" "$fw" >/dev/tty; fi
+	{
+		printf '  %-16s %s\n' "Administrator" "$(if [[ $ADMIN == yes ]]; then echo "$ADMIN_EMAIL"; else echo "on the first-run page"; fi)"
+		if [[ -n $LETSENCRYPT ]]; then
+			printf '  %-16s %s\n' "Let's Encrypt" "$(if [[ $LETSENCRYPT == now ]]; then echo "now"; else echo "later, in Administration > HTTPS"; fi)"
+		fi
+		printf '  %-16s %s\n' "ITKJ Remote" "$(if [[ $REMOTE == yes ]]; then echo "build and run on this host"; else echo "no"; fi)"
+		case $NETBOX in
+		existing) printf '  %-16s %s\n' NetBox "connect $NETBOX_URL" ;;
+		install) printf '  %-16s %s\n' NetBox "install on this host" ;;
+		*) printf '  %-16s %s\n' NetBox "later, in Administration > NetBox" ;;
+		esac
+		case $HOST_UPDATES in
+		yes) printf '  %-16s %s\n' "Host updates" "install security updates automatically" ;;
+		on) printf '  %-16s %s\n' "Host updates" "already automatic" ;;
+		esac
+		if [[ $SWAP == yes ]]; then printf '  %-16s %s\n' "Swap" "add a 2 GiB swap file"; fi
+	} >/dev/tty
 	if ! ask_yn "Continue?" y; then die "Stopped; nothing was changed."; fi
 }
 
@@ -573,6 +791,7 @@ check_dns() {
 		fi
 		return 0
 	fi
+	DNS_OK=1
 	mine=$(ip -o -4 addr show 2>/dev/null | awk '{ split($4, a, "/"); print a[1] }' | tr '\n' ' ' || true)
 	if [[ -z ${mine// /} ]]; then mine=$(hostname -I 2>/dev/null || true); fi
 	for a in $addrs; do
@@ -586,6 +805,232 @@ check_dns() {
 		if [[ $HTTPS_MODE == proxy ]]; then ports="the proxy's ports"; fi
 		info "$HOST resolves to ${addrs% }, which is not an address of this host." \
 			"That is fine behind NAT or a load balancer that forwards $ports here."
+	fi
+}
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Questions: the optional steps (docs/plans/install-script.md, section 11)
+
+swap_active() {
+	local s
+	s=$(swapon --show --noheadings 2>/dev/null || true)
+	[[ -n $s ]]
+}
+
+host_updates_on() { # whether this host already installs updates by itself
+	local out
+	case $PKG in
+	apt)
+		if ! pkg_installed unattended-upgrades; then return 1; fi
+		out=$(apt-config dump APT::Periodic::Unattended-Upgrade 2>/dev/null || true)
+		contains "$out" 'Unattended-Upgrade "1"'
+		;;
+	dnf)
+		systemctl is-enabled --quiet dnf-automatic.timer 2>/dev/null ||
+			systemctl is-enabled --quiet dnf-automatic-install.timer 2>/dev/null ||
+			systemctl is-enabled --quiet dnf5-automatic.timer 2>/dev/null
+		;;
+	*) return 1 ;;
+	esac
+}
+
+ask_admin() {
+	local again
+	if [[ -n $ADMIN_PASSWORD_FILE ]]; then
+		ADMIN_PW=$(first_line "$ADMIN_PASSWORD_FILE")
+		if ((${#ADMIN_PW} < 12)); then die "The password in $ADMIN_PASSWORD_FILE is shorter than 12 characters."; fi
+	fi
+	if ((INTERACTIVE == 0)); then
+		ADMIN_NAME=${ADMIN_NAME:-Administrator}
+		MODE=${MODE:-msp}
+		return 0
+	fi
+	while [[ -z $ADMIN_NAME ]]; do
+		ask "  Their name"
+		ADMIN_NAME=$REPLY
+	done
+	while ! valid_email "$ADMIN_EMAIL"; do
+		ask "  Their email address (also the sign-in)"
+		ADMIN_EMAIL=$REPLY
+	done
+	while [[ -z $ADMIN_PW ]]; do
+		ask_secret "  Password (12 characters or more, not shown)"
+		if ((${#REPLY} < 12)); then
+			printf '  That is shorter than 12 characters.\n' >/dev/tty
+			continue
+		fi
+		again=$REPLY
+		ask_secret "  The same password again"
+		if [[ $REPLY != "$again" ]]; then
+			printf '  The two differ. Again:\n' >/dev/tty
+			continue
+		fi
+		ADMIN_PW=$again
+	done
+	again="" REPLY=""
+	if [[ -z $COMPANY ]]; then
+		ask "  Your company's name"
+		COMPANY=$REPLY
+	fi
+	if [[ -z $MODE ]]; then
+		cat >/dev/tty <<'EOF'
+  How will you use IT-Kajigger?
+    msp     You look after client companies (a managed service provider).
+    single  Internal IT for one company.
+EOF
+		while :; do
+			ask "  Choice" msp
+			case ${REPLY,,} in msp | single)
+				MODE=${REPLY,,}
+				break
+				;;
+			esac
+		done
+	fi
+}
+
+gather_options() {
+	local def
+	check_unattended
+	# ITKJ Remote
+	if [[ -z $REMOTE ]]; then
+		REMOTE=no
+		if ((INTERACTIVE)); then
+			cat >/dev/tty <<'EOF'
+
+ITKJ Remote is IT-Kajigger's remote control. Its rendezvous and relay servers can run on this host: the script
+builds them from source (about 12 minutes on 4 cores), and they use ports 21115-21117/tcp and 21116/udp.
+EOF
+			if ask_yn "Set up the ITKJ Remote servers on this host?" y; then REMOTE=yes; fi
+		fi
+	fi
+	if [[ $REMOTE == yes ]]; then OPEN_PORTS+=(21115-21117/tcp 21116/udp); fi
+
+	# The first administrator
+	if [[ -n $MASTER_KEY_FILE ]]; then
+		ADMIN=no
+	elif [[ -z $ADMIN ]]; then
+		ADMIN=no
+		if ((INTERACTIVE)); then
+			cat >/dev/tty <<'EOF'
+
+The script can create the first administrator, which closes the first-run page at once: until someone creates one,
+anyone who reaches that page can. Connecting NetBox and getting a certificate here need it.
+EOF
+			if ask_yn "Create the first administrator now?" y; then ADMIN=yes; fi
+		fi
+	fi
+	if [[ $ADMIN == yes ]]; then ask_admin; fi
+
+	# NetBox
+	if [[ -z $NETBOX ]]; then
+		NETBOX=no
+		if ((INTERACTIVE)); then
+			cat >/dev/tty <<'EOF'
+
+NetBox holds the infrastructure records (sites, devices, IP addresses) that IT-Kajigger shows under each client.
+  existing  Connect a NetBox you already run: its address and an API token.
+  install   Install NetBox on this host too (about 1.5 GB more memory). Its web page stays local to this host.
+  later     Set it up later in Administration > NetBox.
+EOF
+			while :; do
+				ask "NetBox" later
+				case ${REPLY,,} in
+				existing | e)
+					NETBOX=existing
+					break
+					;;
+				install | i)
+					NETBOX=install
+					break
+					;;
+				later | l | no | n) break ;;
+				esac
+			done
+		fi
+	fi
+	if [[ $NETBOX == existing && $ADMIN != yes ]]; then
+		warn "Connecting an existing NetBox needs the administrator: connect it later in Administration > NetBox."
+		NETBOX=no
+	fi
+	if [[ $NETBOX == existing ]]; then
+		while ! valid_http_url "$NETBOX_URL"; do
+			ask "  NetBox address (such as https://netbox.example.com)"
+			NETBOX_URL=$REPLY
+		done
+		if [[ -n $NETBOX_TOKEN_FILE ]]; then NETBOX_TOKEN=$(first_line "$NETBOX_TOKEN_FILE"); fi
+		while [[ -z $NETBOX_TOKEN ]]; do
+			ask_secret "  An API token of that NetBox (not shown)"
+			NETBOX_TOKEN=$REPLY
+		done
+		REPLY=""
+	fi
+	if [[ $NETBOX == install ]] && ((MEM_KB < 3800000)); then
+		warn "NetBox needs about 1.5 GB of memory besides IT-Kajigger; this host has $((MEM_KB / 1024)) MiB. 4 GiB or more is better."
+	fi
+
+	# Let's Encrypt
+	if [[ $HTTPS_MODE != builtin ]]; then
+		if [[ $LETSENCRYPT == now ]]; then warn "Ignoring --letsencrypt now: it is for --https builtin."; fi
+		LETSENCRYPT=""
+	elif [[ $ADMIN != yes ]]; then
+		if [[ $LETSENCRYPT == now ]]; then
+			die "--letsencrypt now needs the first administrator (--admin-email and --admin-password-file)."
+		fi
+		LETSENCRYPT=later
+	elif [[ -z $LETSENCRYPT ]]; then
+		LETSENCRYPT=later
+		if ((INTERACTIVE)); then
+			def=y
+			if ((DNS_OK == 0)); then def=n; fi
+			cat >/dev/tty <<EOF
+
+The server can get its Let's Encrypt certificate now and switch to https. That needs $HOST to point at this host and
+ports 80 and 443 to reach it from the internet. If it does not work out, the server stays on http, and Administration >
+HTTPS finishes it later.
+EOF
+			if ask_yn "Get the certificate now?" "$def"; then LETSENCRYPT=now; fi
+		fi
+	fi
+	if [[ $LETSENCRYPT == now && $LE_AGREED == 0 ]]; then # asked only here: check_unattended covers the rest
+		printf "  Let's Encrypt's terms of service: %s\n" "$LE_TERMS" >/dev/tty
+		if ask_yn "  Do you agree to them?" n; then LE_AGREED=1; else LETSENCRYPT=later; fi
+	fi
+	if [[ $LETSENCRYPT == now && -z $LE_EMAIL ]] && ((INTERACTIVE)); then
+		while :; do
+			ask "  A contact email for Let's Encrypt (optional, Enter for none)"
+			if [[ -z $REPLY ]] || valid_email "$REPLY"; then break; fi
+		done
+		LE_EMAIL=$REPLY
+	fi
+
+	# This host's security updates
+	if [[ -z $PKG ]]; then
+		HOST_UPDATES=no
+	elif host_updates_on; then
+		HOST_UPDATES=on
+	elif [[ -z $HOST_UPDATES ]]; then
+		HOST_UPDATES=yes
+		if ((INTERACTIVE)); then
+			printf '\n' >/dev/tty
+			if ! ask_yn "Install this host's security updates automatically?" y; then HOST_UPDATES=no; fi
+		fi
+	fi
+
+	# Swap
+	if swap_active; then
+		SWAP=no
+	elif [[ -z $SWAP ]]; then
+		SWAP=no
+		if ((MEM_KB < 3900000)); then
+			SWAP=yes
+			if ((INTERACTIVE)); then
+				printf '\n' >/dev/tty
+				if ! ask_yn "This host has $((MEM_KB / 1024)) MiB of memory and no swap. Add a 2 GiB swap file (/swapfile)?" y; then
+					SWAP=no
+				fi
+			fi
+		fi
 	fi
 }
 
@@ -631,6 +1076,8 @@ install_prerequisites() {
 	if ! docker_present && ! command -v gpg >/dev/null 2>&1; then
 		if [[ $PKG == dnf ]]; then missing+=(gnupg2); else missing+=(gpg); fi
 	fi
+	# jq reads the server's answers when the script talks to its API (the administrator and what needs one).
+	if [[ $ADMIN == yes ]] && ! command -v jq >/dev/null 2>&1; then missing+=(jq); fi
 	if ((${#missing[@]})); then
 		install_packages "Installing ${missing[*]}" "${missing[@]}"
 		CHANGES+=("installed ${missing[*]}")
@@ -643,6 +1090,97 @@ install_prerequisites() {
 	if ! version_ge "${ov:-0}" 3.0.0; then
 		die "OpenSSL ${ov:-(none)} is too old to check the release signature; the script needs OpenSSL 3."
 	fi
+}
+
+check_clock() {
+	local s
+	s=$(timedatectl show -p NTPSynchronized --value 2>/dev/null || true)
+	if [[ $s == no ]]; then
+		warn "This host's clock is not synchronized (timedatectl)." \
+			"Two-factor codes and certificates depend on the time: turn on time synchronization (NTP)."
+	fi
+}
+
+setup_host_updates() {
+	local dnf5=0 out
+	if [[ $HOST_UPDATES != yes ]]; then return 0; fi
+	if host_updates_on; then
+		info "This host installs its security updates automatically already."
+		return 0
+	fi
+	case $PKG in
+	apt)
+		if ! pkg_installed unattended-upgrades; then
+			install_packages "Installing unattended-upgrades" unattended-upgrades
+		fi
+		# Debian's and Ubuntu's own settings (50unattended-upgrades) pick security updates only.
+		cat >/etc/apt/apt.conf.d/21itkj-auto-upgrades <<'EOF'
+// Written by install.sh (IT-Kajigger): install security updates every day.
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+EOF
+		run "Turning on unattended-upgrades" systemctl enable --now unattended-upgrades
+		;;
+	dnf)
+		out=$(dnf --version 2>/dev/null || true)
+		if contains "$out" 'dnf5'; then dnf5=1; fi
+		if ((dnf5)); then
+			if ! pkg_installed dnf5-plugin-automatic; then install_packages "Installing dnf automatic updates" dnf5-plugin-automatic; fi
+		elif ! pkg_installed dnf-automatic; then
+			install_packages "Installing dnf-automatic" dnf-automatic
+		fi
+		if [[ ! -s /etc/dnf/automatic.conf ]]; then
+			printf '[commands]\n' >/etc/dnf/automatic.conf
+		fi
+		if grep -q '^upgrade_type' /etc/dnf/automatic.conf; then
+			sed -i 's/^upgrade_type.*/upgrade_type = security/' /etc/dnf/automatic.conf
+		else
+			sed -i 's/^\[commands\]/[commands]\nupgrade_type = security/' /etc/dnf/automatic.conf
+		fi
+		if grep -q '^apply_updates' /etc/dnf/automatic.conf; then
+			sed -i 's/^apply_updates.*/apply_updates = yes/' /etc/dnf/automatic.conf
+		else
+			sed -i 's/^\[commands\]/[commands]\napply_updates = yes/' /etc/dnf/automatic.conf
+		fi
+		if ((dnf5)); then
+			run "Turning on automatic updates" systemctl enable --now dnf5-automatic.timer
+		else
+			run "Turning on dnf-automatic" systemctl enable --now dnf-automatic.timer
+		fi
+		;;
+	esac
+	CHANGES+=("turned on automatic security updates")
+	info "This host installs its security updates automatically now (it does not restart by itself)."
+}
+
+setup_swap() {
+	local fs
+	if [[ $SWAP != yes ]]; then return 0; fi
+	if swap_active; then
+		info "This host has swap already."
+		return 0
+	fi
+	if [[ -e /swapfile ]]; then
+		warn "/swapfile exists but is not in use; the script leaves it alone. No swap file was added."
+		return 0
+	fi
+	fs=$(stat -f -c %T / 2>/dev/null || true)
+	if [[ $fs == btrfs ]]; then
+		warn "The root file system is Btrfs, where a swap file needs its own steps; no swap file was added." \
+			"See: btrfs filesystem mkswapfile --help"
+		return 0
+	fi
+	if ! (umask 077 && dd if=/dev/zero of=/swapfile bs=1M count=2048 status=none 2>>"$LOG") ||
+		! mkswap /swapfile >>"$LOG" 2>&1 || ! swapon /swapfile >>"$LOG" 2>&1; then
+		swapoff /swapfile >/dev/null 2>&1 || true
+		rm -f /swapfile
+		warn "Could not add a swap file (details in $LOG); the script goes on without one."
+		return 0
+	fi
+	chmod 600 /swapfile
+	if ! grep -qs '^/swapfile[[:space:]]' /etc/fstab; then printf '/swapfile none swap defaults 0 0\n' >>/etc/fstab; fi
+	CHANGES+=("added a 2 GiB swap file")
+	info "Added a 2 GiB swap file (/swapfile, in /etc/fstab)."
 }
 
 fetch_docker_key() { # fetch_docker_key DEST FINGERPRINT
@@ -862,6 +1400,9 @@ review_existing() {
 	sp=${sp:-443}
 	HTTP_PORT=$hp
 	PUBLIC_URL=$(env_get "$env" KAJIGGER_PUBLIC_URL)
+	HOST=${PUBLIC_URL#*://}
+	HOST=${HOST%%/*}
+	HOST=${HOST%:*}
 	OPEN_PORTS=()
 	if [[ $sp == 127.0.0.1:* ]]; then
 		HTTPS_MODE=proxy
@@ -870,7 +1411,11 @@ review_existing() {
 		if [[ $hp != 127.0.0.1:* ]]; then OPEN_PORTS+=("${hp##*:}/tcp"); fi
 		OPEN_PORTS+=("${sp##*:}/tcp")
 	fi
-	if [[ $REMOTE_PORTS == yes ]]; then OPEN_PORTS+=(21115-21117/tcp 21116/udp); fi
+	if [[ $REMOTE == yes || -d $DIR/remote ]]; then OPEN_PORTS+=(21115-21117/tcp 21116/udp); fi
+	if [[ -n $ADMIN || -n $NETBOX || -n $LETSENCRYPT ]]; then
+		warn "Ignoring --admin, --netbox, and --letsencrypt: they are for a new install." \
+			"On a running server these are in Administration (Users, NetBox, HTTPS)."
+	fi
 }
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -956,12 +1501,23 @@ check_ports_free() {
 	if ! command -v ss >/dev/null 2>&1; then return 0; fi
 	running=$(docker ps -q --filter "label=com.docker.compose.project=$PROJECT" 2>/dev/null || true)
 	if [[ -n $running ]]; then return 0; fi
-	for spec in "$HTTP_PORT" "${HTTPS_PORT:-443}"; do
+	local specs=("$HTTP_PORT" "${HTTPS_PORT:-443}")
+	if [[ $REMOTE == yes ]]; then specs+=(21115 21116 21117); fi
+	if [[ $NETBOX == install ]]; then specs+=(8000); fi
+	for spec in "${specs[@]}"; do
 		p=${spec##*:}
 		line=$(ss -Hltnp "sport = :$p" 2>/dev/null || true)
 		line=${line%%$'\n'*}
 		if [[ -n $line ]]; then
 			proc=$(sed -n 's/.*users:(("\([^"]*\)".*/\1/p' <<<"$line")
+			if ((p >= 21115 && p <= 21117)); then
+				die "Port $p is already in use${proc:+ by $proc}; the ITKJ Remote servers need 21115-21117." \
+					"Free it, or run the script without --remote (answer no)."
+			fi
+			if [[ $p == 8000 ]]; then
+				die "Port 8000 is already in use${proc:+ by $proc}; NetBox's web page needs it on this host." \
+					"Free it, or connect an existing NetBox instead."
+			fi
 			if [[ $HTTPS_MODE == builtin ]]; then
 				die "Port $p is already in use${proc:+ by $proc}." \
 					"With its own certificate the server needs ports 80 and 443. If a web server or reverse proxy" \
@@ -1049,28 +1605,68 @@ apply_firewall() {
 	fi
 }
 
-handle_selinux() {
-	local mode="" opts override=$DIR/docker-compose.override.yml
+selinux_labels() { # whether Docker labels containers for SELinux here
+	local opts
+	opts=$(docker info --format '{{json .SecurityOptions}}' 2>/dev/null || true)
+	contains "$opts" selinux
+}
+
+report_selinux() {
+	local mode=""
 	if command -v getenforce >/dev/null 2>&1; then mode=$(getenforce 2>/dev/null || true); fi
 	if [[ -n $mode ]]; then info "SELinux: $mode (the script does not change it)."; fi
-	opts=$(docker info --format '{{json .SecurityOptions}}' 2>/dev/null || true)
-	if ! contains "$opts" selinux; then return 0; fi
-	if [[ ! -e $override ]]; then
-		cat >"$override" <<'EOF'
-# Written by install.sh: Docker runs with SELinux labels on here, and the updater needs the Docker socket and the
-# deployment folder (docs/self-update.md). It is the only container that uses files of the host.
-services:
-  updater:
-    security_opt:
-      - label=disable
-EOF
-		chmod 644 "$override"
-		CHANGES+=("wrote docker-compose.override.yml for SELinux")
-		info "Docker uses SELinux labels: wrote docker-compose.override.yml so the updater can reach the Docker socket."
-	elif ! grep -q 'label=disable' "$override"; then
-		warn "Docker uses SELinux labels, and $override does not turn them off for the updater." \
-			"The updater needs the Docker socket and this folder: add security_opt: [label=disable] to its service."
+}
+
+# write_override: docker-compose.override.yml holds what this host adds to the release's Compose file. The script
+# writes it from what it finds, every time it runs, and leaves alone one that it did not write.
+#   - SELinux labels on: the updater needs the Docker socket and the deployment folder (docs/self-update.md).
+#   - ITKJ Remote on this host: the server reads the rendezvous server's public key (KAJIGGER_REMOTE_KEY_FILE).
+#   - NetBox on this host: the server reaches it over the network itkj-netbox.
+write_override() {
+	local f=$DIR/docker-compose.override.yml new=$TMP/override.yml sel=0 key=0 nb=0 z=""
+	if selinux_labels; then
+		sel=1
+		z=",z"
 	fi
+	if [[ -s $DIR/remote/data/id_ed25519.pub && -n $(env_get "$DIR/.env" KAJIGGER_REMOTE_KEY_FILE) ]]; then key=1; fi
+	if [[ -f $DIR/netbox/docker-compose.override.yml ]]; then nb=1; fi
+	{
+		printf '# Written by install.sh, which writes it again each time it runs: changes made here do not last.\n'
+		printf '# What it adds to docker-compose.yml for this host: docs/plans/install-script.md, sections 7 and 11.\n'
+		printf 'services:\n'
+		if ((key || nb)); then
+			printf '  kajigger:\n'
+			if ((key)); then
+				printf '    volumes:\n'
+				printf '      - %s/remote/data/id_ed25519.pub:/run/itkj-remote/id_ed25519.pub:ro%s\n' "$DIR" "$z"
+			fi
+			if ((nb)); then printf '    networks: [default, netbox]\n'; fi
+		fi
+		if ((sel)); then printf '  updater:\n    security_opt:\n      - label=disable\n'; fi
+		if ((nb)); then printf 'networks:\n  netbox:\n    name: itkj-netbox\n    external: true\n'; fi
+	} >"$new"
+	if ((sel + key + nb == 0)); then
+		if [[ -f $f ]] && grep -q '^# Written by install.sh' "$f"; then
+			rm -f "$f"
+			CHANGES+=("removed docker-compose.override.yml, which nothing needs now")
+		fi
+		return 0
+	fi
+	if [[ -f $f ]] && ! grep -q '^# Written by install.sh' "$f"; then
+		if ! cmp -s "$new" "$f"; then
+			warn "$f was not written by the script, so it was left as it is. This host needs these lines in it:"
+			sed -n '3,$p' "$new" | sed 's/^/        /'
+		fi
+		return 0
+	fi
+	if cmp -s "$new" "$f"; then return 0; fi
+	install -m 0644 "$new" "$f"
+	CHANGES+=("wrote docker-compose.override.yml")
+	local why=()
+	if ((sel)); then why+=("the updater reaches the Docker socket with SELinux labels on"); fi
+	if ((key)); then why+=("the server reads ITKJ Remote's key"); fi
+	if ((nb)); then why+=("the server reaches NetBox"); fi
+	info "Wrote docker-compose.override.yml: $(IFS=';' && printf '%s' "${why[*]}" | sed 's/;/; /g')."
 }
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -1090,14 +1686,41 @@ health_url() {
 	printf 'http://%s:%s/healthz\n' "$ip" "$hp"
 }
 
+# refresh_updater: the updater runs Compose with the files its own container was started with (the label Compose
+# puts on it). A container started before docker-compose.override.yml was written, or removed, would run updates
+# without it, and the server would lose what the override adds. Recreating the updater updates the label.
+refresh_updater() {
+	local id have want=$DIR/docker-compose.yml
+	if [[ -n $(env_get "$DIR/.env" COMPOSE_FILE) ]]; then return 0; fi # files of the administrator's own choice
+	id=$(dc ps -q updater 2>/dev/null || true)
+	if [[ -z $id ]]; then return 0; fi
+	have=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project.config_files"}}' "$id" 2>/dev/null || true)
+	if [[ -f $DIR/docker-compose.override.yml ]]; then want+=",$DIR/docker-compose.override.yml"; fi
+	if [[ $have == "$want" ]]; then return 0; fi
+	if opt_run "Restarting the updater with the current Compose files" dc up -d --force-recreate --no-deps updater; then
+		CHANGES+=("restarted the updater so that updates use docker-compose.override.yml too")
+	fi
+}
+
+server_answers() { # server_answers SECONDS: waits that long at most for /healthz
+	local url i
+	url=$(health_url)
+	for ((i = 0; i < $1 / 2; i++)); do
+		if curl -fsS --max-time 3 -o /dev/null "$url" 2>/dev/null; then return 0; fi
+		sleep 2
+	done
+	return 1
+}
+
 start_stack() {
-	local before after url i
+	local before after url
 	before=$(container_ids)
 	if ((EXISTING == 0)); then
 		info "Downloading the images (several hundred MB; a few minutes)."
 		run "Downloading the images" dc pull --quiet
 	fi
 	run "Starting IT-Kajigger" dc up -d
+	refresh_updater
 	after=$(container_ids)
 	if [[ $before != "$after" ]]; then CHANGES+=("started or recreated containers"); fi
 
@@ -1107,13 +1730,10 @@ start_stack() {
 	else
 		info "Waiting for the server to answer (the first start sets up the database)."
 	fi
-	for ((i = 0; i < 120; i++)); do
-		if curl -fsS --max-time 3 -o /dev/null "$url" 2>/dev/null; then
-			info "The server answers on $url."
-			return 0
-		fi
-		sleep 2
-	done
+	if server_answers 240; then
+		info "The server answers on $url."
+		return 0
+	fi
 	{
 		dc ps -a
 		dc logs --no-color --tail 60 kajigger
@@ -1135,32 +1755,629 @@ check_public_url() {
 }
 
 # ---------------------------------------------------------------------------------------------------------------------
+# The optional steps (docs/plans/install-script.md, section 11). The server is installed by the time they run, so each
+# one warns and lets the script go on when it fails, and the summary says what is left to do.
+
+api_base() {
+	local u
+	u=$(health_url)
+	printf '%s\n' "${u%/healthz}"
+}
+
+# api METHOD PATH [JSON FILE]: calls the server's API as the administrator the script created. The answer is in
+# $TMP/api.out, its HTTP status in API_CODE. The session cookie reaches curl from a file, never as an argument.
+api() {
+	local args=(-sS --max-time 60 -o "$TMP/api.out" -w '%{http_code}' -X "$1" -H 'X-Requested-With: kajigger'
+		-H 'Accept: application/json')
+	if [[ -s $TMP/cookie ]]; then args+=(-H "@$TMP/cookie"); fi
+	if [[ -n ${3-} ]]; then args+=(-H 'Content-Type: application/json' --data-binary "@$3"); fi
+	API_CODE=$(curl "${args[@]}" "$API_BASE$2" 2>>"$LOG" || true)
+	log "API $1 $2: ${API_CODE:-no answer}"
+	[[ $API_CODE == 2?? ]]
+}
+
+api_error() {
+	local e
+	e=$(jq -r '.error // empty' "$TMP/api.out" 2>/dev/null || true)
+	printf '%s' "${e:-HTTP ${API_CODE:-error, no answer}}"
+}
+
+create_admin() {
+	local cookie
+	API_BASE=$(api_base)
+	N=$ADMIN_NAME E=$ADMIN_EMAIL P=$ADMIN_PW C=$COMPANY M=${MODE:-msp} \
+		jq -n '{name: env.N, email: env.E, password: env.P, company: env.C, mode: env.M}' >"$TMP/setup.json"
+	ADMIN_PW=""
+	API_CODE=$(curl -sS --max-time 60 -D "$TMP/setup.hdr" -o "$TMP/api.out" -w '%{http_code}' -X POST \
+		-H 'X-Requested-With: kajigger' -H 'Content-Type: application/json' --data-binary "@$TMP/setup.json" \
+		"$API_BASE/api/v1/auth/setup" 2>>"$LOG" || true)
+	rm -f "$TMP/setup.json"
+	log "API POST /api/v1/auth/setup: ${API_CODE:-no answer}"
+	if [[ $API_CODE == 409 ]]; then
+		rm -f "$TMP/setup.hdr"
+		warn "The server has an administrator already: someone created one before the script could." \
+			"If it was not you or a colleague, take this server off the network and install it afresh."
+		return 1
+	fi
+	if [[ $API_CODE != 200 ]]; then
+		rm -f "$TMP/setup.hdr"
+		warn "Creating the administrator failed: $(api_error)."
+		return 1
+	fi
+	cookie=$(sed -n 's/^[Ss]et-[Cc]ookie: kj_session=\([^;]*\).*/\1/p' "$TMP/setup.hdr")
+	rm -f "$TMP/setup.hdr"
+	cookie=${cookie%%$'\n'*}
+	cookie=${cookie//$'\r'/}
+	printf 'Cookie: kj_session=%s\n' "$cookie" >"$TMP/cookie"
+	cookie=""
+	SESSION=1 ADMIN_DONE=1
+	CHANGES+=("created the first administrator")
+	info "Created the administrator $ADMIN_EMAIL. The first-run page is closed."
+}
+
+end_session() {
+	if ((SESSION)); then api POST /api/v1/auth/logout || true; fi
+	rm -f "$TMP/cookie"
+	SESSION=0
+}
+
+# --- ITKJ Remote ---
+
+readonly REMOTE_KEY_IN=/run/itkj-remote/id_ed25519.pub
+
+# remote_source: downloads the release's source from its tag and unpacks remote/server into $TMP/remote-src.
+# Like docker-compose.yml, these files come from the tag over HTTPS; release.json does not sign them.
+remote_source() {
+	rm -rf "$TMP/remote-src"
+	if ! try_download "https://codeload.github.com/$REPO/tar.gz/refs/tags/$TAG" "$TMP/source.tar.gz"; then return 1; fi
+	mkdir -p "$TMP/remote-src"
+	if ! tar -xzf "$TMP/source.tar.gz" -C "$TMP/remote-src" --strip-components=3 --wildcards '*/remote/server/*' 2>>"$LOG" ||
+		[[ ! -f $TMP/remote-src/Dockerfile || ! -f $TMP/remote-src/docker-compose.yml ]]; then
+		rm -f "$TMP/source.tar.gz"
+		warn "The source of release $VERSION has no usable remote/server folder."
+		return 1
+	fi
+	rm -f "$TMP/source.tar.gz"
+	REMOTE_SUM=$(cd "$TMP/remote-src" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum)
+	REMOTE_SUM=${REMOTE_SUM%% *}
+}
+
+remote_build_start() {
+	local rd=$DIR/remote i
+	rm -rf "$rd/patches"
+	cp -R "$TMP/remote-src/." "$rd/"
+	if selinux_labels; then
+		cat >"$rd/docker-compose.override.yml" <<'EOF'
+# Written by install.sh: Docker uses SELinux labels on this host, so the data folder is labeled for the containers.
+services:
+  hbbs:
+    volumes:
+      - ./data:/data:z
+  hbbr:
+    volumes:
+      - ./data/id_ed25519.pub:/keys/id_ed25519.pub:ro,z
+EOF
+	fi
+	info "Building the ITKJ Remote image from source: about 12 minutes on 4 cores (started at $(date +%H:%M))."
+	if ! opt_run "Building the ITKJ Remote image" rdc build; then return 1; fi
+	if ! opt_run "Starting the ITKJ Remote servers" rdc up -d; then return 1; fi
+	for ((i = 0; i < 60; i++)); do
+		if [[ -s $rd/data/id_ed25519.pub ]]; then break; fi
+		sleep 2
+	done
+	if [[ ! -s $rd/data/id_ed25519.pub ]]; then
+		warn "The rendezvous server did not create its key pair in $rd/data." "See: cd $rd && docker compose logs hbbs"
+		return 1
+	fi
+	printf '%s %s\n' "$VERSION" "$REMOTE_SUM" >"$rd/.itkj-built"
+}
+
+install_remote() {
+	local rd=$DIR/remote port i logs
+	if ! remote_source; then return 1; fi
+	install -d -m 0755 "$rd"
+	if [[ ! -f $rd/.env ]]; then
+		port=$(env_get "$DIR/.env" KAJIGGER_PORT)
+		port=${port:-8080}
+		{
+			printf '# Written by install.sh: the ITKJ Remote servers next to the IT-Kajigger server in %s.\n' "$DIR"
+			printf '# The settings: README.md here, "Settings".\n'
+			printf 'ITKJ_PUBLIC_HOST=%s\n' "$HOST"
+			printf 'ITKJ_SERVER_URL=http://host.docker.internal:%s\n' "${port##*:}"
+		} >"$rd/.env"
+	fi
+	if [[ ! -d $rd/data ]]; then install -d -m 0750 -o 1000 -g 1000 "$rd/data"; fi
+	if ! remote_build_start; then return 1; fi
+	CHANGES+=("built and started the ITKJ Remote servers")
+
+	# The server reads the rendezvous server's public key and hands it to devices and viewers.
+	if [[ $(env_get "$DIR/.env" KAJIGGER_REMOTE_KEY_FILE) != "$REMOTE_KEY_IN" ]]; then
+		env_set "$DIR/.env" KAJIGGER_REMOTE_KEY_FILE "$REMOTE_KEY_IN"
+	fi
+	write_override
+	if ! opt_run "Restarting the server with ITKJ Remote's key" dc up -d || ! refresh_updater || ! server_answers 120; then
+		warn "The server did not come back after it was given ITKJ Remote's key." "See: cd $DIR && docker compose logs kajigger"
+		return 1
+	fi
+	REMOTE_DONE=1
+	info "The ITKJ Remote servers run from $rd; the server reads their key."
+	for ((i = 0; i < 30; i++)); do
+		logs=$(rdc logs --no-color hbbs 2>/dev/null || true)
+		if contains "$logs" 'token key loaded'; then break; fi
+		sleep 2
+	done
+	if contains "$logs" 'token key loaded'; then
+		info "The rendezvous server has the server's session token key."
+	else
+		warn "The rendezvous server has not loaded the server's session token key yet." \
+			"It keeps trying. See: cd $rd && docker compose logs hbbs"
+	fi
+	if ((SESSION)); then
+		printf '{"enabled": true}' >"$TMP/body.json"
+		if api PUT /api/v1/rmm/remote/settings "$TMP/body.json"; then
+			info "Turned remote access on (Administration > Remote access). It uses $HOST for both servers."
+		else
+			warn "Turning remote access on failed: $(api_error)."
+			DONE_LATER+=("Administration > Remote access: turn remote access on.")
+		fi
+	else
+		DONE_LATER+=("Administration > Remote access: turn remote access on (the servers run on this host).")
+	fi
+}
+
+remote_running() { # starts the ITKJ Remote servers if they are not running
+	local before after
+	before=$(rdc ps -q 2>/dev/null | sort | tr '\n' ' ' || true)
+	if ! opt_run "Starting the ITKJ Remote servers" rdc up -d; then return 1; fi
+	after=$(rdc ps -q 2>/dev/null | sort | tr '\n' ' ' || true)
+	if [[ $before != "$after" ]]; then CHANGES+=("started the ITKJ Remote servers"); fi
+}
+
+# update_remote: on an installed server, rebuilds the ITKJ Remote servers when the release it runs changed them.
+update_remote() {
+	local rd=$DIR/remote built
+	if [[ ! -f $rd/.itkj-built ]]; then return 0; fi
+	built=$(<"$rd/.itkj-built")
+	if [[ ${built%% *} == "$VERSION" ]]; then
+		remote_running
+		info "The ITKJ Remote servers are built for $VERSION."
+		return 0
+	fi
+	if ! remote_source; then
+		DONE_LATER+=("Run the script again to check the ITKJ Remote servers against release $VERSION.")
+		return 1
+	fi
+	if [[ ${built#* } == "$REMOTE_SUM" ]]; then
+		printf '%s %s\n' "$VERSION" "$REMOTE_SUM" >"$rd/.itkj-built"
+		remote_running
+		info "Release $VERSION does not change the ITKJ Remote servers."
+		return 0
+	fi
+	if ((INTERACTIVE)) && ! ask_yn "Release $VERSION changes the ITKJ Remote servers. Rebuild them now (about 12 minutes)?" y; then
+		DONE_LATER+=("Run the script again to rebuild the ITKJ Remote servers for release $VERSION.")
+		return 0
+	fi
+	if ! remote_build_start; then
+		DONE_LATER+=("The ITKJ Remote servers were not rebuilt for $VERSION: see $LOG, then run the script again.")
+		return 1
+	fi
+	CHANGES+=("rebuilt the ITKJ Remote servers for $VERSION")
+	info "Rebuilt and restarted the ITKJ Remote servers for $VERSION."
+}
+
+# --- NetBox ---
+
+# connect_netbox URL PUBLIC_URL: tests NetBox through the server, then saves it in Administration > NetBox. The
+# server seals the token like any stored secret.
+connect_netbox() {
+	local v
+	if ((SESSION == 0)); then return 1; fi
+	U=$1 T=$NETBOX_TOKEN jq -n '{url: env.U, token: env.T}' >"$TMP/body.json"
+	if ! api POST /api/v1/netbox/test "$TMP/body.json"; then
+		rm -f "$TMP/body.json"
+		warn "Testing NetBox failed: $(api_error)."
+		return 1
+	fi
+	if [[ $(jq -r '.ok' "$TMP/api.out" 2>/dev/null) != true ]]; then
+		rm -f "$TMP/body.json"
+		warn "IT-Kajigger cannot use NetBox at $1: $(jq -r '.error // "no reason given"' "$TMP/api.out" 2>/dev/null)."
+		return 1
+	fi
+	v=$(jq -r '.netbox_version // empty' "$TMP/api.out" 2>/dev/null || true)
+	U=$1 T=$NETBOX_TOKEN P=$2 jq -n '{url: env.U, token: env.T, public_url: env.P}' >"$TMP/body.json"
+	if ! api PUT /api/v1/netbox/config "$TMP/body.json"; then
+		rm -f "$TMP/body.json"
+		warn "Saving the NetBox settings failed: $(api_error)."
+		return 1
+	fi
+	rm -f "$TMP/body.json"
+	NETBOX_CONNECTED=1
+	CHANGES+=("connected NetBox")
+	info "IT-Kajigger is connected to NetBox${v:+ $v} at $1."
+}
+
+netbox_healthy() { # netbox_healthy SECONDS
+	local id st i
+	for ((i = 0; i < $1 / 5; i++)); do
+		id=$(ndc ps -q netbox 2>/dev/null || true)
+		if [[ -n $id ]]; then
+			st=$(docker inspect -f '{{.State.Health.Status}}' "$id" 2>/dev/null || true)
+			if [[ $st == healthy ]]; then return 0; fi
+		fi
+		sleep 5
+	done
+	return 1
+}
+
+netbox_files() { # the secrets, this host's Compose settings, and the project name
+	local nd=$DIR/netbox db rp rcp
+	db=$(random_alnum 32)
+	rp=$(random_alnum 32)
+	rcp=$(random_alnum 32)
+	(
+		umask 077
+		{
+			printf '%s\n' "# Written by install.sh: the secrets of this NetBox (readable by root only), read after env/netbox.env."
+			printf 'SECRET_KEY=%s\n' "$(random_alnum 64)"
+			printf 'DB_PASSWORD=%s\nREDIS_PASSWORD=%s\nREDIS_CACHE_PASSWORD=%s\n' "$db" "$rp" "$rcp"
+			printf 'API_TOKEN_PEPPER_1=%s\n' "$(random_alnum 64)"
+			printf 'SKIP_SUPERUSER=false\nSUPERUSER_NAME=admin\nSUPERUSER_EMAIL=%s\n' "${ADMIN_EMAIL:-admin@localhost}"
+			printf 'SUPERUSER_PASSWORD=%s\n' "$NB_PASSWORD"
+			printf 'SUPERUSER_API_KEY=%s\nSUPERUSER_API_TOKEN=%s\n' "$NB_KEY" "$NB_TOKEN"
+		} >"$nd/itkj/netbox.env"
+		printf 'POSTGRES_PASSWORD=%s\n' "$db" >"$nd/itkj/postgres.env"
+		printf 'REDIS_PASSWORD=%s\n' "$rp" >"$nd/itkj/redis.env"
+		printf 'REDIS_PASSWORD=%s\n' "$rcp" >"$nd/itkj/redis-cache.env"
+		printf '%s\n' "$NB_PASSWORD" >"$nd/itkj/admin-password"
+	)
+	db="" rp="" rcp=""
+	cat >"$nd/.env" <<EOF
+# Written by install.sh: the Compose project name, and the NetBox image pinned by digest.
+COMPOSE_PROJECT_NAME=itkj-netbox
+VERSION=$NETBOX_IMAGE_TAG
+EOF
+	netbox_override || true
+}
+
+# netbox_override: writes NetBox's docker-compose.override.yml. It succeeds when that changed the file. NetBox's own
+# Compose file sets no restart policy, so the containers would stay stopped after a reboot without this one.
+netbox_override() {
+	local f=$DIR/netbox/docker-compose.override.yml new=$TMP/netbox-override.yml
+	cat >"$new" <<'EOF'
+# Written by install.sh, which writes it again when it runs: this host's settings for NetBox
+# (docs/plans/install-script.md, section 11.4). The secrets are in itkj/, readable by root only. The web page listens
+# on this host only; IT-Kajigger reaches NetBox over the network itkj-netbox.
+services:
+  netbox:
+    env_file: [env/netbox.env, itkj/netbox.env]
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8000:8080"
+    networks: [default, itkj]
+    # The first start, and a start after an update, run the database migrations first: several minutes.
+    healthcheck:
+      start_period: 1200s
+  netbox-worker:
+    env_file: [env/netbox.env, itkj/netbox.env]
+    restart: unless-stopped
+  postgres:
+    env_file: [env/postgres.env, itkj/postgres.env]
+    restart: unless-stopped
+  redis:
+    env_file: [env/redis.env, itkj/redis.env]
+    restart: unless-stopped
+  redis-cache:
+    env_file: [env/redis-cache.env, itkj/redis-cache.env]
+    restart: unless-stopped
+networks:
+  itkj:
+    name: itkj-netbox
+    external: true
+EOF
+	if [[ -f $f ]] && cmp -s "$new" "$f"; then return 1; fi
+	install -m 0644 "$new" "$f"
+}
+
+# update_netbox: on an installed server, keeps NetBox's override current and NetBox running.
+update_netbox() {
+	local nd=$DIR/netbox before after
+	if [[ ! -f $nd/docker-compose.override.yml ]] || ! grep -q '^# Written by install.sh' "$nd/docker-compose.override.yml"; then
+		return 0
+	fi
+	if netbox_override; then CHANGES+=("updated NetBox's docker-compose.override.yml"); fi
+	before=$(ndc ps -q 2>/dev/null | sort | tr '\n' ' ' || true)
+	if ! opt_run "Starting NetBox" ndc up -d; then
+		DONE_LATER+=("NetBox does not start: see $LOG and cd $nd && docker compose logs netbox.")
+		return 1
+	fi
+	after=$(ndc ps -q 2>/dev/null | sort | tr '\n' ' ' || true)
+	if [[ $before != "$after" ]]; then CHANGES+=("started or recreated NetBox's containers"); fi
+	info "NetBox runs from $nd."
+}
+
+netbox_backup_timer() {
+	local nd=$DIR/netbox
+	cat >"$nd/itkj/backup.sh" <<EOF
+#!/bin/bash
+# Written by install.sh: a dump of NetBox's database into $nd/backups, every night, the newest 14 kept.
+# IT-Kajigger's own backups do not include NetBox: copy these off this host too.
+set -euo pipefail
+cd $nd
+umask 077
+mkdir -p backups
+f=backups/netbox-\$(date -u +%Y%m%d-%H%M%S).sql.gz
+docker compose exec -T postgres sh -c 'pg_dump -U "\$POSTGRES_USER" "\$POSTGRES_DB"' | gzip >"\$f.part"
+mv "\$f.part" "\$f"
+ls -1t backups/netbox-*.sql.gz | tail -n +15 | xargs -r rm -f --
+EOF
+	chmod 700 "$nd/itkj/backup.sh"
+	cat >/etc/systemd/system/itkj-netbox-backup.service <<EOF
+[Unit]
+Description=IT-Kajigger: dump NetBox's database
+Requires=docker.service
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=$nd/itkj/backup.sh
+EOF
+	cat >/etc/systemd/system/itkj-netbox-backup.timer <<'EOF'
+[Unit]
+Description=IT-Kajigger: dump NetBox's database every night
+
+[Timer]
+OnCalendar=*-*-* 03:15:00
+RandomizedDelaySec=30m
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+	if ! opt_run "Turning on NetBox's nightly database dump" systemctl daemon-reload ||
+		! opt_run "Turning on NetBox's nightly database dump" systemctl enable --now itkj-netbox-backup.timer ||
+		! opt_run "Taking NetBox's first database dump" systemctl start itkj-netbox-backup.service; then
+		DONE_LATER+=("NetBox's nightly database dump: see $LOG (systemctl status itkj-netbox-backup.timer).")
+		return 0
+	fi
+	info "NetBox's database is dumped every night into $nd/backups (the newest 14 are kept)."
+}
+
+install_netbox() {
+	local nd=$DIR/netbox sum code
+	if [[ -e $nd ]]; then
+		warn "$nd exists already; the script installs NetBox only into a new folder."
+		return 1
+	fi
+	if ! try_download "https://codeload.github.com/netbox-community/netbox-docker/tar.gz/refs/tags/$NETBOX_DOCKER_VERSION" \
+		"$TMP/netbox-docker.tar.gz"; then
+		return 1
+	fi
+	sum=$(sha256sum "$TMP/netbox-docker.tar.gz")
+	sum=${sum%% *}
+	if [[ $sum != "$NETBOX_DOCKER_SHA256" ]]; then
+		warn "The NetBox Docker source $NETBOX_DOCKER_VERSION is not the file the script expects (SHA-256 $sum)."
+		return 1
+	fi
+	install -d -m 0750 "$nd"
+	if ! tar -xzf "$TMP/netbox-docker.tar.gz" -C "$nd" --strip-components=1 2>>"$LOG" || [[ ! -f $nd/docker-compose.yml ]]; then
+		warn "Could not unpack the NetBox Docker source."
+		return 1
+	fi
+	rm -f "$TMP/netbox-docker.tar.gz"
+	install -d -m 0700 "$nd/itkj"
+	NB_PASSWORD=$(random_alnum 24) NB_KEY=$(random_alnum 12) NB_TOKEN=$(random_alnum 40)
+	netbox_files
+	CHANGES+=("installed NetBox in $nd")
+
+	if ! docker network inspect itkj-netbox >/dev/null 2>&1; then
+		if ! opt_run "Creating the network itkj-netbox" docker network create itkj-netbox; then return 1; fi
+	fi
+	write_override
+	if ! opt_run "Connecting the server to NetBox's network" dc up -d || ! refresh_updater || ! server_answers 120; then
+		warn "The server did not come back after joining NetBox's network." "See: cd $DIR && docker compose logs kajigger"
+		return 1
+	fi
+	info "Downloading NetBox's images (about 1 GB) and starting it. Its first start sets up its database (several minutes)."
+	if ! opt_run "Downloading NetBox's images" ndc pull --quiet || ! opt_run "Starting NetBox" ndc up -d; then return 1; fi
+	if ! netbox_healthy 1200; then
+		warn "NetBox did not report healthy within 20 minutes." "See: cd $nd && docker compose logs netbox"
+		return 1
+	fi
+	info "NetBox runs; its web page is http://127.0.0.1:8000 on this host."
+
+	# The token the first start created for the superuser.
+	printf 'Authorization: Bearer nbt_%s.%s\n' "$NB_KEY" "$NB_TOKEN" >"$TMP/nb-auth"
+	code=$(curl -sS --max-time 20 -o "$TMP/nb.out" -w '%{http_code}' -H "@$TMP/nb-auth" -H 'Accept: application/json' \
+		http://127.0.0.1:8000/api/status/ 2>>"$LOG" || true)
+	rm -f "$TMP/nb-auth"
+	if [[ $code != 200 ]]; then
+		warn "NetBox does not accept the API token made for it at its first start (HTTP ${code:-no answer})."
+		return 1
+	fi
+	NETBOX_TOKEN="nbt_$NB_KEY.$NB_TOKEN"
+	NB_KEY="" NB_TOKEN="" NB_PASSWORD=""
+
+	# The first-start secrets are not needed again: NetBox keeps only a hash of the token, IT-Kajigger seals it.
+	env_del "$nd/itkj/netbox.env" SUPERUSER_PASSWORD
+	env_del "$nd/itkj/netbox.env" SUPERUSER_API_KEY
+	env_del "$nd/itkj/netbox.env" SUPERUSER_API_TOKEN
+	env_set "$nd/itkj/netbox.env" SKIP_SUPERUSER true
+	if ! opt_run "Restarting NetBox without its first-start settings" ndc up -d || ! netbox_healthy 600; then
+		warn "NetBox did not come back after its restart." "See: cd $nd && docker compose logs netbox"
+		return 1
+	fi
+	NETBOX_DONE=installed
+	netbox_backup_timer
+	if ((SESSION == 0)) || ! connect_netbox http://netbox:8080 http://localhost:8000; then
+		DONE_LATER+=("Administration > NetBox: connect http://netbox:8080 with an API token made in NetBox.")
+	fi
+	NETBOX_TOKEN=""
+}
+
+# --- Let's Encrypt ---
+
+cert_order() { # cert_order true|false: a test run against the staging service, or the real certificate
+	local id st="" i
+	printf '{"test": %s}' "$1" >"$TMP/body.json"
+	if ! api POST /api/v1/system/https/orders "$TMP/body.json"; then
+		warn "Starting the order failed: $(api_error)."
+		return 1
+	fi
+	id=$(jq -r '.id // empty' "$TMP/api.out" 2>/dev/null || true)
+	for ((i = 0; i < 150; i++)); do
+		sleep 2
+		if ! api GET "/api/v1/system/https/orders/$id"; then continue; fi
+		st=$(jq -r '.status // empty' "$TMP/api.out" 2>/dev/null || true)
+		if [[ $st != running && $st != pending ]]; then break; fi
+	done
+	cat "$TMP/api.out" >>"$LOG" 2>/dev/null || true
+	printf '\n' >>"$LOG"
+	if [[ $st == succeeded ]]; then return 0; fi
+	if [[ $1 == true ]]; then
+		warn "The test run did not succeed: $(jq -r '.error // "still running after 5 minutes"' "$TMP/api.out" 2>/dev/null)"
+	else
+		warn "The certificate order did not succeed: $(jq -r '.error // "still running after 5 minutes"' "$TMP/api.out" 2>/dev/null)"
+	fi
+	return 1
+}
+
+get_certificate() {
+	local checks l
+	if ((SESSION == 0)); then
+		warn "Skipped: the administrator was not created, and the script needs that to get the certificate."
+		return 1
+	fi
+	H=$HOST E=$LE_EMAIL jq -n '{names: [env.H], email: env.E, tos_agreed: true}' >"$TMP/body.json"
+	if ! api PUT /api/v1/system/https/config "$TMP/body.json"; then
+		warn "Saving the HTTPS settings failed: $(api_error)."
+		return 1
+	fi
+	LE_SAVED=1
+	info "Saved the HTTPS settings for $HOST${LE_EMAIL:+ (contact $LE_EMAIL)}; Let's Encrypt's terms are agreed."
+	if ! api POST /api/v1/system/https/preflight; then
+		warn "The setup check failed: $(api_error)."
+		return 1
+	fi
+	checks=$(jq -r '.checks[]? | select(.status == "fail" or .status == "warning") | "\(.status): \(.text)"' \
+		"$TMP/api.out" 2>/dev/null || true)
+	if [[ -n $checks ]]; then
+		info "The setup check says:"
+		while IFS= read -r l; do info "  $l"; done <<<"$checks"
+	fi
+	if contains "$checks" '^fail:'; then
+		warn "The setup check found a problem, so no certificate was requested."
+		return 1
+	fi
+	info "Test run against Let's Encrypt's staging service."
+	if ! cert_order true; then return 1; fi
+	info "The test worked. Getting the certificate."
+	if ! cert_order false; then return 1; fi
+	info "Got the certificate. Switching the server to https."
+	# The server switches only for a request that reached it over https at the new address: this one goes to
+	# https://<name> on this host, so it shows the server answers that name with the new certificate.
+	API_CODE=$(curl -sS --max-time 60 --resolve "$HOST:443:127.0.0.1" -o "$TMP/api.out" -w '%{http_code}' -X POST \
+		-H 'X-Requested-With: kajigger' -H 'Content-Type: application/json' -H "@$TMP/cookie" \
+		--data-binary '{"to": "https"}' "https://$HOST/api/v1/system/https/switch" 2>>"$LOG" || true)
+	log "API POST https://$HOST/api/v1/system/https/switch: ${API_CODE:-no answer}"
+	if [[ $API_CODE != 200 ]]; then
+		warn "Switching to https failed: $(api_error)."
+		return 1
+	fi
+	SESSION=0 # the switch signs out the sessions that began over http, this one too
+	rm -f "$TMP/cookie"
+	PUBLIC_URL="https://$HOST"
+	LE_DONE=1
+	CHANGES+=("got a Let's Encrypt certificate and switched to https")
+	info "The server's address is https://$HOST now. Browsers and agents move there by themselves."
+}
+
+run_optional_steps() {
+	if [[ $ADMIN == yes ]]; then
+		step "The first administrator"
+		create_admin || true
+	fi
+	if [[ $REMOTE == yes ]]; then
+		step "ITKJ Remote servers"
+		if ! install_remote; then
+			DONE_LATER+=("ITKJ Remote: see $LOG, then run the script again with --remote yes, or follow remote/server/README.md.")
+		fi
+	fi
+	case $NETBOX in
+	install)
+		step "NetBox"
+		if ! install_netbox; then
+			if [[ -z $NETBOX_DONE ]]; then DONE_LATER+=("NetBox: see $LOG. Remove $DIR/netbox before trying again."); fi
+		fi
+		;;
+	existing)
+		step "NetBox"
+		if ((SESSION == 0)); then warn "Skipped: the administrator was not created, and connecting NetBox needs that."; fi
+		if ((SESSION == 0)) || ! connect_netbox "$NETBOX_URL" ""; then
+			DONE_LATER+=("Administration > NetBox: connect $NETBOX_URL.")
+		fi
+		;;
+	esac
+	NETBOX_TOKEN=""
+	if [[ $LETSENCRYPT == now ]]; then
+		step "Let's Encrypt"
+		get_certificate || true
+	fi
+	end_session
+}
+
+# ---------------------------------------------------------------------------------------------------------------------
 # The end
 
-show_master_key() {
-	local key
-	printf '\n%s==> The master key%s\n\n' "$BOLD" "$RESET"
-	if [[ -t 1 ]]; then
-		key=$(env_get "$DIR/.env" KAJIGGER_MASTER_KEY)
-		printf '    %s\n\n' "$key"
-		key=""
-	else
-		printf '    Not printed: this output is not a terminal and may be kept in a log. Show it with:\n'
-		printf '    sudo grep ^KAJIGGER_MASTER_KEY= %s/.env\n\n' "$DIR"
-	fi
-	cat <<EOF
+show_secrets() {
+	local key nb=$DIR/netbox/itkj/admin-password
+	if ((GENERATED_KEY == 0)) && [[ $NETBOX_DONE != installed ]]; then return 0; fi
+	if ((GENERATED_KEY)); then
+		printf '\n%s==> The master key%s\n\n' "$BOLD" "$RESET"
+		if [[ -t 1 ]]; then
+			key=$(env_get "$DIR/.env" KAJIGGER_MASTER_KEY)
+			printf '    %s\n\n' "$key"
+			key=""
+		else
+			printf '    Not printed: this output is not a terminal and may be kept in a log. Show it with:\n'
+			printf '    sudo grep ^KAJIGGER_MASTER_KEY= %s/.env\n\n' "$DIR"
+		fi
+		cat <<EOF
     No backup can be read without this key, and stored passwords, two-factor secrets, and integration tokens
     are lost without it. Store it now somewhere other than this server, such as a password manager.
     It is the KAJIGGER_MASTER_KEY line in $DIR/.env.
 EOF
+	fi
+	if [[ $NETBOX_DONE == installed && -s $nb ]]; then
+		printf "\n%s==> NetBox's administrator%s\n\n" "$BOLD" "$RESET"
+		if [[ -t 1 ]]; then
+			printf '    User admin, password %s\n\n' "$(first_line "$nb")"
+			printf '    It is also in %s (readable by root only). Store it with the master key.\n' "$nb"
+		else
+			printf '    User admin. The password is not printed here; show it with: sudo cat %s\n' "$nb"
+			printf '    Store it with the master key.\n'
+		fi
+	fi
 	if ((INTERACTIVE)) && [[ -t 1 ]]; then
 		printf '\n' >/dev/tty
-		ask "Press Enter when it is stored"
+		if ((GENERATED_KEY)) && [[ $NETBOX_DONE == installed ]]; then
+			ask "Press Enter when both are stored"
+		else
+			ask "Press Enter when it is stored"
+		fi
 	fi
 }
 
+next_item() { # next_item LINE...: a numbered item of the summary's "Next" list
+	printf '    %d. %s\n' "$NEXT_N" "$1"
+	shift
+	local l
+	for l in "$@"; do printf '       %s\n' "$l"; done
+	NEXT_N=$((NEXT_N + 1))
+}
+
 summary() {
-	local n=1 c
+	local c item
+	NEXT_N=1
 	if ((EXISTING)); then
 		step "IT-Kajigger $VERSION is running"
 		if ((${#CHANGES[@]} == 0)); then
@@ -1170,7 +2387,8 @@ summary() {
 		fi
 		info "" "Address:   $PUBLIC_URL" "Settings:  $DIR/.env (readable by root only)" "Log:       $LOG" "" \
 			"Updates:   Administration > Server updates installs new releases, after a backup."
-		if ((GENERATED_KEY)); then show_master_key; fi
+		for item in "${DONE_LATER[@]}"; do info "Left to do: $item"; done
+		show_secrets
 		return 0
 	fi
 
@@ -1178,30 +2396,60 @@ summary() {
 	info "Address:   $PUBLIC_URL" \
 		"Settings:  $DIR/.env (readable by root only), next to docker-compose.yml" \
 		"Log:       $LOG"
+	if ((ADMIN_DONE)); then info "Sign in:   $ADMIN_EMAIL"; fi
+	if ((REMOTE_DONE)); then
+		info "Remote:    the ITKJ Remote servers run from $DIR/remote:" \
+			"           rendezvous $HOST:21116, relay $HOST:21117."
+	fi
+	if [[ $NETBOX_DONE == installed ]]; then
+		info "NetBox:    runs from $DIR/netbox. Its web page is local to this host; open it through an SSH tunnel:" \
+			"           ssh -L 8000:127.0.0.1:8000 <you>@$HOST, then http://localhost:8000 (user admin)."
+	elif ((NETBOX_CONNECTED)); then
+		info "NetBox:    connected to $NETBOX_URL."
+	fi
 	printf '\n    Next:\n'
-	printf '    %d. Open %s now and create the first administrator. Until someone does, anyone who\n' "$n" "$PUBLIC_URL"
-	printf '       reaches that page can.\n'
-	n=$((n + 1))
+	if ((ADMIN_DONE == 0)); then
+		if [[ -n $MASTER_KEY_FILE ]]; then
+			next_item "Open $PUBLIC_URL now and restore the old server's backup (Restore a backup). Until someone" \
+				"restores it or creates an administrator, anyone who reaches that page can."
+		else
+			next_item "Open $PUBLIC_URL now and create the first administrator. Until someone does, anyone who" \
+				"reaches that page can."
+		fi
+	fi
 	case $HTTPS_MODE in
 	builtin)
-		printf "    %d. Administration > HTTPS: enter %s and an email address for Let's Encrypt, run Check setup\n" "$n" "$HOST"
-		printf '       (it tests ports 80 and 443 from the outside), then Test run and Get certificate, and switch to\n'
-		printf '       https from the link it shows. Until then the server answers https with a temporary certificate.\n'
-		n=$((n + 1))
+		if ((LE_SAVED && LE_DONE == 0)); then
+			next_item "Administration > HTTPS has the name${LE_EMAIL:+, the email,} and your agreement to Let's Encrypt's terms." \
+				"Fix what the Let's Encrypt step above found, then run Check setup, Test run, and Get certificate" \
+				"there, and switch to https. Until then the server answers https with a temporary certificate."
+		elif ((LE_DONE == 0)); then
+			next_item "Administration > HTTPS: enter $HOST and an email address for Let's Encrypt, run Check setup" \
+				"(it tests ports 80 and 443 from the outside), then Test run and Get certificate, and switch to" \
+				"https from the link it shows. Until then the server answers https with a temporary certificate."
+		fi
 		;;
 	proxy)
-		printf '    %d. Point the reverse proxy at http://<this host>:8080. It must allow WebSocket upgrades on\n' "$n"
-		printf '       /agent/v1/ws, and pass /remote/v1/ to the server for remote access (README, "Install").\n'
-		n=$((n + 1))
+		next_item "Point the reverse proxy at http://<this host>:8080. It must allow WebSocket upgrades on" \
+			"/agent/v1/ws, and pass /remote/v1/ to the server for remote access (README, \"Install\")."
 		;;
 	http)
-		printf '    %d. This is plain http. For production, give the server a DNS name and get a certificate in\n' "$n"
-		printf '       Administration > HTTPS (docs/https.md).\n'
-		n=$((n + 1))
+		next_item "This is plain http. For production, give the server a DNS name and get a certificate in" \
+			"Administration > HTTPS (docs/https.md)."
 		;;
 	esac
-	printf '    %d. Updates: Administration > Server updates installs new releases with one click, after a backup.\n' "$n"
-	printf '       Backups run every night into %s/backups: copy them off this host (Server backups).\n' "$DIR"
+	for item in "${DONE_LATER[@]}"; do next_item "$item"; done
+	next_item "Backups run every night into $DIR/backups. Copy them off this host: Administration > Server" \
+		"backups sends them to S3-compatible storage or over SFTP."
+	if [[ $NETBOX_DONE == installed ]]; then
+		next_item "NetBox is not in those backups: its database is dumped every night into $DIR/netbox/backups," \
+			"so copy that folder off too. NetBox is updated with its own steps (README.md in $DIR/netbox)."
+	fi
+	if ((REMOTE_DONE)); then
+		next_item "Keep a copy of $DIR/remote/data/id_ed25519 and id_ed25519.pub off this host: with a new key" \
+			"pair, every device and viewer needs the new key."
+	fi
+	next_item "Updates: Administration > Server updates installs new releases with one click, after a backup."
 	if ((${#OPEN_PORTS[@]})); then
 		printf "\n    Ports to open in any firewall in front of this host (a cloud provider's, a router): %s\n" "${OPEN_PORTS[*]}"
 		if [[ -n $FW ]]; then
@@ -1211,7 +2459,7 @@ summary() {
 	if [[ -n $MASTER_KEY_FILE ]]; then
 		printf "\n    The master key from %s is in .env: the first-run page can restore that server's backups.\n" "$MASTER_KEY_FILE"
 	fi
-	if ((GENERATED_KEY)); then show_master_key; fi
+	show_secrets
 }
 
 main() {
@@ -1231,12 +2479,16 @@ main() {
 	if ((EXISTING == 0)); then
 		gather_settings
 		check_dns
+		gather_options
 		ask_firewall
 		confirm
 	fi
 
 	step "Prerequisites"
 	install_prerequisites
+	check_clock
+	setup_swap
+	setup_host_updates
 
 	# A new install checks the release before it installs Docker, so a bad release changes as little as possible.
 	if ((EXISTING == 0)); then
@@ -1262,11 +2514,28 @@ main() {
 	step "Deployment folder"
 	write_files
 	apply_firewall
-	handle_selinux
+	report_selinux
+	write_override
 
 	step "Starting IT-Kajigger"
 	start_stack
 	check_public_url
+
+	if ((EXISTING == 0)); then
+		run_optional_steps
+	else
+		if [[ -d $DIR/remote ]]; then
+			step "ITKJ Remote servers"
+			update_remote || true
+		elif [[ $REMOTE == yes ]]; then
+			step "ITKJ Remote servers"
+			if ! install_remote; then DONE_LATER+=("ITKJ Remote: see $LOG, then run the script again with --remote yes."); fi
+		fi
+		if [[ -d $DIR/netbox ]]; then
+			step "NetBox"
+			update_netbox || true
+		fi
+	fi
 	summary
 }
 

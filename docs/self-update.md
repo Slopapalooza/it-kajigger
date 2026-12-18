@@ -18,7 +18,7 @@ S3-compatible storage or SFTP (`docs/plans/server-backups.md`).
 
 | Piece | Where | Does |
 |---|---|---|
-| Install script | `deploy/install.sh` (attached to each release) | Sets up a new host: Docker, the release (its `release.json` signature checked with OpenSSL), the deployment folder with a new `.env`, and the first start. It never changes the version of an installed server. `docs/plans/install-script.md` gives the reasons. |
+| Install script | `deploy/install.sh` (attached to each release) | Sets up a new host: Docker, the release (its `release.json` signature checked with OpenSSL), the deployment folder with a new `.env`, and the first start, plus optional steps (the first administrator, a certificate, ITKJ Remote's servers, NetBox). It never changes the version of an installed server; run again after an update, it rebuilds ITKJ Remote's servers when that release changed them. `docs/plans/install-script.md` gives the reasons. |
 | Release pipeline | `.github/workflows/release.yml` | On tag `vX.Y.Z`: builds the agent, tray, and admin access module, and ITKJ Remote (`remote.yml`), puts them in the server image, builds the server and updater images, pushes them to ghcr.io, writes `release.json`, and creates a draft GitHub Release with the Windows builds attached. The maintainer signs `release.json` offline and publishes the draft (`deploy/sign-release.sh`). |
 | Server | `server/internal/update` | Daily release check and "Check now", the Updates page API, maintenance mode endpoints, the run watcher, the agent build import. |
 | Maintenance mode | `server/internal/app/maintenance.go`, `update/guard.go` | Refuses changes, pauses background work, holds agents off. |

@@ -357,6 +357,9 @@ mount it read-only into the IT-Kajigger container and point `KAJIGGER_REMOTE_KEY
 
 ## Build and run
 
+The install script (`deploy/install.sh`, `--remote yes`) does all of this on the IT-Kajigger server's host, and
+connects the two. By hand, or on another host:
+
 Needs Docker with Compose and outbound access to github.com, crates.io, and Docker Hub during the build. Nothing is
 installed on the host besides the image.
 
