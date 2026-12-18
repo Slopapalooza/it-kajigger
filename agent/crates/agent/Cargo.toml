@@ -39,7 +39,7 @@ fastrand = "2"
 ring = "0.17"
 # Library archives (protocol section 15.4): reading only, stored and deflate entries only, through the flate2
 # backend already in the tree. No encryption or other methods: an archive that needs them is refused.
-zip = { version = "=9.1.3", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+zip = { version = "=9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-service = "0.8"
