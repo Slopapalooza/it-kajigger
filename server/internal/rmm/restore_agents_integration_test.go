@@ -88,7 +88,7 @@ func TestRestoreAgents(t *testing.T) {
 	id, err := enroll(self)
 	mustDo(t, err)
 	remove(id)
-	mustDo(t, exec(ctx, a, `update removed_devices set removed_at = now() - interval '3 days' where client_id = $1`, clientID))
+	mustDo(t, execSQL(ctx, a, `update removed_devices set removed_at = now() - interval '3 days' where client_id = $1`, clientID))
 	self["reenroll"] = true
 	restoredAt(40 * 24 * time.Hour) // too long ago
 	if _, err := enroll(self); code(err) != "device_removed" {
@@ -175,7 +175,7 @@ func TestRestoreAgents(t *testing.T) {
 	}
 }
 
-func exec(ctx context.Context, a *app.App, sql string, args ...any) error {
+func execSQL(ctx context.Context, a *app.App, sql string, args ...any) error {
 	_, err := a.DB.Exec(ctx, sql, args...)
 	return err
 }
