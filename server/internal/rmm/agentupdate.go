@@ -638,21 +638,27 @@ func (m *module) refreshUpdateAlert(ctx context.Context, deviceID int64, severit
 	go m.notify(notification{Severity: now, Title: "Agent update is failing", Message: message, Device: host, ClientID: clientID, DeviceID: deviceID, AlertID: id})
 }
 
-// checkRolloutHealth halts a version's rollout once as many devices as it allows have failed.
+// checkRolloutHealth halts a version's rollout once as many devices as it allows have failed. A rollout is
+// instance-wide, so one client's devices cannot halt it for everyone (review B-06): the failures must come from at
+// least two clients, unless the rollout was offered to one client only, and devices enrolled after the rollout
+// started do not count.
 func (m *module) checkRolloutHealth(ctx context.Context, deviceID int64, version string) {
 	var id int64
 	var failed, limit int
 	err := m.a.DB.QueryRow(ctx, `
-		with f as (select count(*) as n from agent_update_attempts a join devices d on d.id = a.device_id, devices me
-			where me.id = $1 and a.version = $2 and a.source = 'rollout' and a.status in ('failed', 'rolled_back')
-				and d.os_family = me.os_family and coalesce(nullif(d.arch, ''), 'x86_64') = coalesce(nullif(me.arch, ''), 'x86_64')
-				and a.finished_at >= coalesce((select r0.failures_since from agent_rollouts r0 where r0.version = $2
-					and r0.os = me.os_family and r0.arch = coalesce(nullif(me.arch, ''), 'x86_64')), '-infinity'))
+		with r0 as (select r.id, r.started_at, r.failures_since from agent_rollouts r, devices me
+				where me.id = $1 and r.version = $2 and r.os = me.os_family and r.arch = coalesce(nullif(me.arch, ''), 'x86_64')),
+			tried as (select a.status, a.finished_at, d.client_id, d.created_at from agent_update_attempts a join devices d on d.id = a.device_id,
+				devices me where me.id = $1 and a.version = $2 and a.source = 'rollout'
+				and d.os_family = me.os_family and coalesce(nullif(d.arch, ''), 'x86_64') = coalesce(nullif(me.arch, ''), 'x86_64')),
+			f as (select count(*) as n, count(distinct t.client_id) as clients from tried t, r0
+				where t.status in ('failed', 'rolled_back') and t.finished_at >= coalesce(r0.failures_since, '-infinity')
+					and t.created_at < r0.started_at),
+			o as (select count(distinct client_id) as clients from tried)
 		update agent_rollouts r set state = 'halted', updated_at = now(),
 			halted_reason = (select n from f) || case when (select n from f) = 1 then ' device' else ' devices' end || ' failed to update or rolled back'
-		from devices me, f
-		where me.id = $1 and r.version = $2 and r.os = me.os_family and r.arch = coalesce(nullif(me.arch, ''), 'x86_64')
-			and r.state = 'active' and f.n >= r.max_failures
+		from r0, f, o
+		where r.id = r0.id and r.state = 'active' and f.n >= r.max_failures and (f.clients >= 2 or o.clients <= 1)
 		returning r.id, f.n, r.max_failures`, deviceID, version).Scan(&id, &failed, &limit)
 	if err != nil {
 		return

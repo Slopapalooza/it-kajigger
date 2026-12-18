@@ -123,3 +123,63 @@ func TestHelpRequestBudget(t *testing.T) {
 		t.Fatalf("want 429, got %v", err)
 	}
 }
+
+// TestRolloutHaltNeedsTwoClients: failures on one client's devices do not halt an instance-wide rollout offered to
+// several clients, and devices enrolled after the rollout started do not count (B-06).
+func TestRolloutHaltNeedsTwoClients(t *testing.T) {
+	ctx, m, stamp := reviewDB(t)
+	a := m.a
+	version := "9.9.8-agentcomm" + stamp
+	clientA, devsA := reviewDevices(t, 3)
+	var clientB, devB int64
+	mustDo(t, a.DB.QueryRow(ctx, `insert into clients(name) values('Rollout B '||$1) returning id`, stamp).Scan(&clientB))
+	mustDo(t, a.DB.QueryRow(ctx, `insert into devices(client_id, machine_id, agent_key_hash, hostname, approval, os_family, arch)
+		values($1, 'ro-b-'||$2, 'x', 'RO-B', 'approved', 'windows', 'x86_64') returning id`, clientB, stamp).Scan(&devB))
+	mustDo2(a.DB.Exec(ctx, `update devices set os_family = 'windows', arch = 'x86_64', created_at = now() - interval '1 day' where id = any($1) or id = $2`,
+		devsA, devB))
+	var rolloutID int64
+	mustDo(t, a.DB.QueryRow(ctx, `insert into agent_rollouts(version, os, arch, stage, max_failures, state)
+		values($1, 'windows', 'x86_64', 'all', 2, 'active') returning id`, version).Scan(&rolloutID))
+	t.Cleanup(func() {
+		ctx := context.Background()
+		_, _ = a.DB.Exec(ctx, `delete from agent_rollouts where id = $1`, rolloutID)
+		_, _ = a.DB.Exec(ctx, `delete from devices where id = $1`, devB)
+		_, _ = a.DB.Exec(ctx, `delete from clients where id = $1`, clientB)
+	})
+	attempt := func(dev int64, status string) {
+		mustDo2(a.DB.Exec(ctx, `insert into agent_update_attempts(device_id, version, source, status, failures, finished_at)
+			values($1, $2, 'rollout', $3, 1, now())`, dev, version, status))
+	}
+	state := func() string {
+		var s string
+		mustDo(t, a.DB.QueryRow(ctx, `select state from agent_rollouts where id = $1`, rolloutID).Scan(&s))
+		return s
+	}
+	attempt(devB, "offered")
+	attempt(devsA[0], "failed")
+	attempt(devsA[1], "failed")
+	m.checkRolloutHealth(ctx, devsA[1], version)
+	if s := state(); s != "active" {
+		t.Fatalf("two failures on one client's devices left the rollout %s; want active", s)
+	}
+	// A device enrolled after the rollout started does not count.
+	mustDo2(a.DB.Exec(ctx, `update devices set created_at = now() + interval '1 minute' where id = $1`, devsA[2]))
+	attempt(devsA[2], "failed")
+	mustDo2(a.DB.Exec(ctx, `update agent_update_attempts set status = 'failed' where device_id = $1 and version = $2`, devB, version))
+	m.checkRolloutHealth(ctx, devB, version)
+	if s := state(); s != "halted" {
+		t.Fatalf("failures on two clients left the rollout %s; want halted", s)
+	}
+	var reason string
+	mustDo(t, a.DB.QueryRow(ctx, `select halted_reason from agent_rollouts where id = $1`, rolloutID).Scan(&reason))
+	if !strings.HasPrefix(reason, "3 devices") {
+		t.Fatalf("halted reason %q: the device enrolled after the start was counted", reason)
+	}
+	_ = clientA
+}
+
+func mustDo2(_ any, err error) {
+	if err != nil {
+		panic(err)
+	}
+}

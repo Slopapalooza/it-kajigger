@@ -996,7 +996,8 @@ the last update is still watching the service, and a second update in that time 
 the devices matched by the device group `pilot_group_id`, a stable `pilot_percent` of all devices, or both) or `all`.
 A halted build is also no longer "the newest build": new installs and "update now" without a version skip it
 until its rollout is resumed or removed. `state` is `active`, `paused` (by a person), or `halted` (by itself: as many devices as `max_failures`, default 2,
-failed to update or rolled back; `halted_reason` says so, an alert is raised, and devices that already updated stay
+failed to update or rolled back, from at least two clients unless the rollout was offered to devices of one client only;
+devices enrolled after the rollout started do not count; `halted_reason` says so, an alert is raised, and devices that already updated stay
 on the new version). With `auto_promote_hours` a pilot becomes `all` by itself once that many hours have passed
 with at least one success and no failure.
 
