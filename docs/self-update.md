@@ -18,7 +18,7 @@ S3-compatible storage or SFTP (`docs/plans/server-backups.md`).
 
 | Piece | Where | Does |
 |---|---|---|
-| Release pipeline | `.github/workflows/release.yml` | On tag `vX.Y.Z`: builds the agent, tray, and admin access module, and ITKJ Remote (`remote.yml`), puts them in the server image, builds the server and updater images, pushes them to ghcr.io, writes and signs `release.json`, creates the GitHub Release with the Windows builds attached. |
+| Release pipeline | `.github/workflows/release.yml` | On tag `vX.Y.Z`: builds the agent, tray, and admin access module, and ITKJ Remote (`remote.yml`), puts them in the server image, builds the server and updater images, pushes them to ghcr.io, writes `release.json`, and creates a draft GitHub Release with the Windows builds attached. The maintainer signs `release.json` offline and publishes the draft (`deploy/sign-release.sh`). |
 | Server | `server/internal/update` | Daily release check and "Check now", the Updates page API, maintenance mode endpoints, the run watcher, the agent build import. |
 | Maintenance mode | `server/internal/app/maintenance.go`, `update/guard.go` | Refuses changes, pauses background work, holds agents off. |
 | Updater | `server/internal/updater` (`kajigger updater`) | The only part with Docker access. Verifies, downloads, backs up, replaces the server, checks it, rolls back. Takes the scheduled and requested backups (`jobs.go`). |
@@ -35,7 +35,8 @@ sections 10 and 10.1 for code signing and the pinned publisher list.
 
 ## 2. Releases
 
-`release.json` pins everything by content hash and is signed with the project's Ed25519 release key:
+`release.json` pins everything by content hash and is signed with the project's Ed25519 release key, offline, on the
+maintainer's computer. The private key is never stored on GitHub, so nothing that runs there can sign a release:
 
 ```json
 { "version": "1.4.0", "released_at": "2027-01-10T15:00:00Z",
@@ -47,17 +48,28 @@ sections 10 and 10.1 for code signing and the pinned publisher list.
 
 Release 0.1.0 also lists its agent and tray builds under `agent_builds` (section 8).
 
-- The public key is stamped into release builds (`RELEASE_KEY` build argument, from the repository variable
-  `KAJIGGER_RELEASE_PUBLIC_KEY`). `KAJIGGER_UPDATE_PUBLIC_KEY` overrides it for forks and tests. A build without a
-  key (any local build, version `dev`) never offers or installs updates.
+- The public key is `deploy/release-public-key.txt`; the release workflow stamps the tagged commit's copy into the
+  images (`RELEASE_KEY` build argument), so changing it takes a commit. `KAJIGGER_UPDATE_PUBLIC_KEY` overrides it
+  for forks and tests. A build without a key (any local build, version `dev`) never offers or installs updates.
 - `min_from` lets a release require an intermediate version first.
-- Release setup, once: `go run ./cmd/kajigger release keygen -out release-key.txt` in `server/` prints the public
-  key and writes the private key to the file. Put the public key in the repository variable
-  `KAJIGGER_RELEASE_PUBLIC_KEY`, the file's content in the secret `KAJIGGER_RELEASE_KEY`, then delete the file.
-  Losing the private key means servers cannot verify new releases until they are updated by hand to a build with
-  a new key; keep an offline copy.
-- Publishing: `git tag -a v1.4.0 -m "release notes"` and push the tag. The annotation becomes the release notes,
-  followed by the two pinned image lines for manual installs.
+- Key setup, once: `go run ./cmd/kajigger release keygen -out release-key.txt` in `server/` prints the public key
+  and writes the private key to the file, which never goes to GitHub. Put the public key in
+  `deploy/release-public-key.txt`, and keep the private key file offline with a backup copy somewhere safe.
+  Losing it means servers cannot verify new releases until they are updated by hand to a build with a new key.
+- Publishing: `git tag -a v1.4.0 -m "release notes"` and push the tag. The release workflow builds everything and
+  leaves a draft release with an unsigned `release.json`; servers ignore drafts. The annotation becomes the release
+  notes, followed by the two pinned image lines for manual installs. Then, on the maintainer's computer:
+
+  ```
+  deploy/sign-release.sh v1.4.0 --key-file /path/to/release-key.txt
+  ```
+
+  Before it signs, it checks that GitHub's tag is the tag made on that computer, that the release run succeeded at
+  that commit, that the release is the workflow's unsigned draft, that `release.json` names that version and the
+  expected images and that the registry serves the digests it names (`kajigger release check`), and that the key
+  matches `deploy/release-public-key.txt` at the tag. Then it uploads `release.json.sig` and publishes the release,
+  which is immutable from then on (release immutability is on). `--dry-run` runs the checks and signs into a
+  temporary folder without uploading anything; on a published release its signature must equal the published one.
 - What's new: a release with features technicians or administrators will notice adds an entry to
   `web/src/lib/whatsNew.ts` under its exact version before it is tagged. After an update, each technician sees the
   entries newer than the last version they saw, once (the preference `whats_new_seen`); new accounts start at the

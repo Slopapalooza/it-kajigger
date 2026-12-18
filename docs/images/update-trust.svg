@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1000 1046" width="1000" height="1046" role="img" aria-labelledby="title desc">
   <title id="title">How IT-Kajigger checks every update</title>
-  <desc id="desc">One signed release feeds two kinds of update. GitHub's release job builds the server and updater images, writes release.json with the version and each image's SHA-256 checksum, and signs it with the release key. The server image also carries the Windows builds (the agent, its tray helper, the admin access module, and ITKJ Remote), each listed with its SHA-256, so the release signature covers them too. Server updates: your server checks the signature against the release key built into it before it offers the update, and again when an administrator clicks Update now. The updater checks the signature with its own copy of the release key, takes only a newer version, and checks each image against its SHA-256. Agent updates: the server checks each build against its SHA-256, signs it with its code-signing certificate, and signs the list of approved publishers with its list key. No agent rollout starts by itself: an administrator starts it. Each agent pinned the list key at install. Before it installs a build, the agent checks that the file matches the SHA-256 the server named, that a listed publisher signed it, that the file's own version is the version the server named, and that it is newer unless a technician chose the older version. If the new build does not stay up, the old one comes back. ITKJ Remote and admin access module builds get the SHA-256 and publisher checks too. Not covered: someone who takes over the project's release job or its release key, or someone in control of your server.</desc>
+  <desc id="desc">One signed release feeds two kinds of update. GitHub's release job builds the server and updater images and writes release.json with the version and each image's SHA-256 checksum; the maintainer checks it and signs it offline with the release key, which is never stored on GitHub. The server image also carries the Windows builds (the agent, its tray helper, the admin access module, and ITKJ Remote), each listed with its SHA-256, so the release signature covers them too. Server updates: your server checks the signature against the release key built into it before it offers the update, and again when an administrator clicks Update now. The updater checks the signature with its own copy of the release key, takes only a newer version, and checks each image against its SHA-256. Agent updates: the server checks each build against its SHA-256, signs it with its code-signing certificate, and signs the list of approved publishers with its list key. No agent rollout starts by itself: an administrator starts it. Each agent pinned the list key at install. Before it installs a build, the agent checks that the file matches the SHA-256 the server named, that a listed publisher signed it, that the file's own version is the version the server named, and that it is newer unless a technician chose the older version. If the new build does not stay up, the old one comes back. ITKJ Remote and admin access module builds get the SHA-256 and publisher checks too. Not covered: someone who steals the release key or tampers with a release build before it is signed, or someone in control of your server.</desc>
   <defs>
     <style>
       text { font-family: Inter, "Segoe UI", system-ui, -apple-system, Helvetica, Arial, sans-serif; fill: #1B1640; }
@@ -49,7 +49,7 @@
   <text class="title" x="24" y="54">How IT-Kajigger checks every update</text>
   <text class="sub" x="24" y="82">Each step checks the one before it. If a check fails, nothing is installed.</text>
 
-  <text class="col" x="169" y="122" text-anchor="middle">GITHUB RELEASE JOB</text>
+  <text class="col" x="169" y="122" text-anchor="middle">THE RELEASE</text>
   <text class="col" x="491" y="122" text-anchor="middle">YOUR SERVER</text>
   <text class="col" x="814" y="122" text-anchor="middle">WHERE IT INSTALLS</text>
 
@@ -58,13 +58,13 @@
   <text x="348" y="162"><tspan class="lane">Server updates</tspan><tspan class="ld" dx="10">installed by the updater on the Docker host</tspan></text>
 
   <rect class="box" x="24" y="176" width="290" height="208" rx="12"/>
-  <text class="h" x="40" y="204">Builds and signs the release</text>
-  <text class="b" x="40" y="230">Builds the server and updater</text>
-  <text class="b" x="40" y="250">images. Writes release.json:</text>
-  <text class="b" x="40" y="270">the version and each image's</text>
-  <text class="b" x="40" y="290">SHA-256 checksum.</text>
+  <text class="h" x="40" y="204">Built, then signed offline</text>
+  <text class="b" x="40" y="230">GitHub builds the server and</text>
+  <text class="b" x="40" y="250">updater images and writes</text>
+  <text class="b" x="40" y="270">release.json: the version and</text>
+  <text class="b" x="40" y="290">each image's SHA-256 checksum.</text>
   <use xlink:href="#key" href="#key" x="40" y="322" width="18" height="18"/>
-  <text class="k" x="66" y="336">Signed with the release key</text>
+  <text class="k" x="66" y="336">Signed by the maintainer</text>
 
   <line class="arrow" x1="316" y1="280" x2="342" y2="280" marker-end="url(#arr)"/>
 
@@ -164,9 +164,9 @@
 
   <use xlink:href="#key" href="#key" x="24" y="882" width="18" height="18"/>
   <text class="bb" x="50" y="896">Release key</text>
-  <text class="b" x="50" y="918">Signs release.json in GitHub's</text>
-  <text class="b" x="50" y="938">release job. Every server and</text>
-  <text class="b" x="50" y="958">updater carries the public half.</text>
+  <text class="b" x="50" y="918">Kept offline, never on GitHub.</text>
+  <text class="b" x="50" y="938">Signs release.json. Every server</text>
+  <text class="b" x="50" y="958">and updater carries the public half.</text>
 
   <use xlink:href="#seal" href="#seal" x="346" y="882" width="18" height="18"/>
   <text class="bb" x="372" y="896">Code-signing certificate</text>
@@ -181,6 +181,6 @@
   <text class="b" x="690" y="958">and take no other.</text>
 
   <line x1="24" y1="980" x2="976" y2="980" stroke="#E9E5FF" stroke-width="1.5"/>
-  <text class="s" x="24" y="1004"><tspan font-weight="700" fill-opacity="1">Not covered:</tspan> someone who takes over the project's release job or its release key, or someone in control of your server,</text>
-  <text class="s" x="24" y="1022">which can already run scripts on every device.</text>
+  <text class="s" x="24" y="1004"><tspan font-weight="700" fill-opacity="1">Not covered:</tspan> someone who steals the release key or tampers with a release build before it is signed, or someone</text>
+  <text class="s" x="24" y="1022">in control of your server, which can already run scripts on every device.</text>
 </svg>

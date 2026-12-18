@@ -29,7 +29,9 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 300
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Version
         id: v
@@ -41,14 +43,14 @@ jobs:
 
       - name: Reuse a build of the same sources
         id: cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: C:\itkj\dist
           key: remote-${{ steps.v.outputs.version }}-${{ hashFiles('remote/client/**', 'remote/build/*.ps1', 'remote/VERSION') }}
 
       - name: vcpkg binary cache
         if: steps.cache.outputs.cache-hit != 'true'
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: C:\tools\vcpkg-cache
           key: vcpkg-x64-windows-static-${{ github.run_id }}
@@ -79,19 +81,19 @@ jobs:
 
       - name: Keep the vcpkg binary cache
         if: always() && steps.cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: C:\tools\vcpkg-cache
           key: vcpkg-x64-windows-static-${{ github.run_id }}
 
       - name: Keep this build for later releases
         if: steps.cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: C:\itkj\dist
           key: ${{ steps.cache.outputs.cache-primary-key }}
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: remote
           path: C:\itkj\dist\*

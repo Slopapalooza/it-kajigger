@@ -1,16 +1,18 @@
-# Publishes a release when a tag vX.Y.Z (or vX.Y.Z-beta.N) is pushed: server and updater images on GitHub
-# Container Registry, and a signed release.json that servers verify before updating (docs/self-update.md).
+# Builds a release when a tag vX.Y.Z (or vX.Y.Z-beta.N) is pushed: server and updater images on GitHub Container
+# Registry, and a draft GitHub release with the Windows builds and an unsigned release.json. The maintainer then signs
+# release.json offline and publishes the draft with deploy/sign-release.sh (docs/self-update.md, section 2). The
+# release private key is never given to GitHub; servers only install a release whose release.json it signed.
 #
 # The server image carries every Windows build that goes with it (deploy/bundle): the agent, the tray, the admin
 # access module (broker, user interface, Credential Provider, elevation provider), the ITKJ Remote module and
 # viewer, and ITKJ Remote Support. The release attaches the same files. A server registers and signs them itself when
 # it starts.
 #
-# Setup, once:
-#   - Repository variable KAJIGGER_RELEASE_PUBLIC_KEY and secret KAJIGGER_RELEASE_KEY: run
-#     `go run ./cmd/kajigger release keygen -out release-key.txt` in server/, put the printed public key in the
-#     variable and the file's content in the secret, then delete the file.
-#   - The release notes come from the tag's annotation (git tag -a v1.4.0 -m "...").
+# The public half of the release key, which the images carry, is deploy/release-public-key.txt at the tagged commit.
+# The release notes come from the tag's annotation (git tag -a v1.4.0 -m "...").
+#
+# Every job reads only. The images job may push packages and the draft job may create the release; neither gets
+# both, and the draft job runs no action from outside GitHub. Actions are pinned to commits (Dependabot updates them).
 name: release
 
 on:
@@ -18,8 +20,7 @@ on:
     tags: ["v[0-9]+.[0-9]+.[0-9]+*"]
 
 permissions:
-  contents: write # create the release
-  packages: write # push images to ghcr.io
+  contents: read
 
 env:
   REGISTRY: ghcr.io
@@ -31,7 +32,9 @@ jobs:
   jit-tests:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - name: Test the JIT admin module
         working-directory: agent
         run: >-
@@ -45,7 +48,7 @@ jobs:
       # The cross-side wire test: the server reads what the broker's builders write (docs/jit-samples/generated/up),
       # and the step above has the broker read what the server's builders write (generated/down). Both fail when a
       # committed fixture no longer matches its builder.
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: server/go.mod
       # A required gate (contract item 102, Fable's N2): a refused policy bundle stops the whole JIT module on a
@@ -62,13 +65,15 @@ jobs:
     needs: jit-tests
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       # The whole workspace: the agent, the tray, and the admin access module. No lab features (a lab
       # certification build never ships; docs/jit-capability-matrix.md section 5).
       - name: Build the agent, the tray, and the admin access module
         working-directory: agent
         run: cargo build --release --locked
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: agent
           path: |
@@ -83,18 +88,32 @@ jobs:
   # ITKJ Remote, reused from the cache when its sources did not change (.github/workflows/remote.yml).
   remote:
     uses: ./.github/workflows/remote.yml
+    permissions:
+      contents: read
 
-  release:
+  # The server and updater images, with every Windows build inside. Pushes to ghcr.io; creates nothing on GitHub.
+  images:
     needs: [agent, remote]
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write # push the images to ghcr.io
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      prerelease: ${{ steps.v.outputs.prerelease }}
+      image: ${{ steps.v.outputs.image }}
+      updater: ${{ steps.v.outputs.updater }}
+      digest: ${{ steps.server.outputs.digest }}
+      updater_digest: ${{ steps.updater.outputs.digest }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          fetch-depth: 0
+          persist-credentials: false
 
       - name: Version
         id: v
         run: |
+          set -euo pipefail
           v="${GITHUB_REF_NAME#v}"
           echo "version=$v" >> "$GITHUB_OUTPUT"
           owner="$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
@@ -103,20 +122,15 @@ jobs:
           echo "agent_version=$(sed -n 's/^version = "\(.*\)"/\1/p' agent/Cargo.toml | head -1)" >> "$GITHUB_OUTPUT"
           echo "remote_version=$(tr -d '[:space:]' < remote/VERSION)" >> "$GITHUB_OUTPUT"
           case "$v" in *-*) echo "prerelease=true" >> "$GITHUB_OUTPUT";; *) echo "prerelease=false" >> "$GITHUB_OUTPUT";; esac
+          key="$(tr -d '[:space:]' < deploy/release-public-key.txt)"
+          [[ "$key" =~ ^[A-Za-z0-9+/]{43}=$ ]] || { echo "deploy/release-public-key.txt does not hold a base64 Ed25519 public key"; exit 1; }
+          echo "release_key=$key" >> "$GITHUB_OUTPUT"
 
-      - name: Check the signing key is set up
-        env:
-          PUB: ${{ vars.KAJIGGER_RELEASE_PUBLIC_KEY }}
-          KEY: ${{ secrets.KAJIGGER_RELEASE_KEY }}
-        run: |
-          test -n "$PUB" || { echo "Set the repository variable KAJIGGER_RELEASE_PUBLIC_KEY"; exit 1; }
-          test -n "$KEY" || { echo "Set the repository secret KAJIGGER_RELEASE_KEY"; exit 1; }
-
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: agent
           path: dist-agent
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: remote
           path: dist-remote
@@ -147,10 +161,11 @@ jobs:
           add viewer       "$RV" "dist-remote/ITKJ-Remote-Viewer-${RV}-install.exe" "ITKJ-Remote-Viewer-${RV}-install.exe"
           add support      "$RV" "dist-remote/ITKJ-Remote-Support-${RV}.exe"         "ITKJ-Remote-Support-${RV}.exe"
           printf '%s\n' "${entries[@]}" | jq -s '{builds: .}' > deploy/bundle/bundle.json
+          cp deploy/bundle/bundle.json dist/bundle.json
           cat deploy/bundle/bundle.json
 
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -158,7 +173,7 @@ jobs:
 
       - name: Server image
         id: server
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           file: deploy/Dockerfile
@@ -167,11 +182,11 @@ jobs:
           build-args: |
             VERSION=${{ steps.v.outputs.version }}
             COMMIT=${{ github.sha }}
-            RELEASE_KEY=${{ vars.KAJIGGER_RELEASE_PUBLIC_KEY }}
+            RELEASE_KEY=${{ steps.v.outputs.release_key }}
 
       - name: Updater image
         id: updater
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           file: deploy/Dockerfile
@@ -181,20 +196,39 @@ jobs:
           build-args: |
             VERSION=${{ steps.v.outputs.version }}
             COMMIT=${{ github.sha }}
-            RELEASE_KEY=${{ vars.KAJIGGER_RELEASE_PUBLIC_KEY }}
+            RELEASE_KEY=${{ steps.v.outputs.release_key }}
 
-      - uses: actions/setup-go@v5
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          go-version-file: server/go.mod
+          name: release-files
+          path: dist/*
+          if-no-files-found: error
+
+  # The draft release: the Windows builds and an unsigned release.json. Runs only the GitHub CLI.
+  draft:
+    needs: images
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # create the draft release
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-files
+          path: dist
 
       - name: Manifest
         env:
-          V: ${{ steps.v.outputs.version }}
-          IMAGE: ${{ steps.v.outputs.image }}
-          DIGEST: ${{ steps.server.outputs.digest }}
-          UPDATER: ${{ steps.v.outputs.updater }}
-          UPDATER_DIGEST: ${{ steps.updater.outputs.digest }}
+          V: ${{ needs.images.outputs.version }}
+          IMAGE: ${{ needs.images.outputs.image }}
+          DIGEST: ${{ needs.images.outputs.digest }}
+          UPDATER: ${{ needs.images.outputs.updater }}
+          UPDATER_DIGEST: ${{ needs.images.outputs.updater_digest }}
         run: |
+          set -euo pipefail
           schema="$(ls server/internal/db/migrations | sort | tail -1)"
           jq -n --arg v "$V" --arg t "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
             --arg notes "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${GITHUB_REF_NAME}" \
@@ -204,27 +238,19 @@ jobs:
               updater_digest:$udigest, schema:$schema}' > dist/release.json
           cat dist/release.json
 
-      - name: Sign
-        working-directory: server
-        env:
-          KAJIGGER_RELEASE_KEY: ${{ secrets.KAJIGGER_RELEASE_KEY }}
-          PUB: ${{ vars.KAJIGGER_RELEASE_PUBLIC_KEY }}
-        run: |
-          go run ./cmd/kajigger release sign -in ../dist/release.json
-          go run ./cmd/kajigger release verify -in ../dist/release.json -pub "$PUB"
-
-      - name: Release
+      - name: Draft release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          V: ${{ steps.v.outputs.version }}
-          IMAGE: ${{ steps.v.outputs.image }}
-          DIGEST: ${{ steps.server.outputs.digest }}
-          UPDATER: ${{ steps.v.outputs.updater }}
-          UPDATER_DIGEST: ${{ steps.updater.outputs.digest }}
-          PRE: ${{ steps.v.outputs.prerelease }}
+          V: ${{ needs.images.outputs.version }}
+          IMAGE: ${{ needs.images.outputs.image }}
+          DIGEST: ${{ needs.images.outputs.digest }}
+          UPDATER: ${{ needs.images.outputs.updater }}
+          UPDATER_DIGEST: ${{ needs.images.outputs.updater_digest }}
+          PRE: ${{ needs.images.outputs.prerelease }}
         run: |
+          set -euo pipefail
           # actions/checkout leaves a lightweight copy of the tag, whose contents are the commit message: fetch the
-          # annotated tag itself so its annotation becomes the notes.
+          # annotated tag itself so its annotation becomes the notes. The repository is public, so no credentials.
           git fetch --force origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
           git tag -l --format='%(contents)' "$GITHUB_REF_NAME" > notes.md
           {
@@ -235,7 +261,7 @@ jobs:
             echo
             echo "| Build | Version | File |"
             echo "|---|---|---|"
-            jq -r '.builds[] | "| \(.component) | \(.version) | `\(.file)` |"' deploy/bundle/bundle.json \
+            jq -r '.builds[] | "| \(.component) | \(.version) | `\(.file)` |"' dist/bundle.json \
               | sed -e 's/^| tray /| Tray /; s/^| agent /| Agent /; s/^| jit_broker /| Admin access broker /; s/^| jit_ui /| Admin access user interface /' \
                     -e 's/^| jit_credprov /| Admin access Credential Provider /; s/^| jit_elevprov /| Admin access elevation provider /' \
                     -e 's/^| remote /| ITKJ Remote module /; s/^| viewer /| ITKJ Remote Viewer /; s/^| support /| ITKJ Remote Support /'
@@ -249,7 +275,8 @@ jobs:
             echo "KAJIGGER_UPDATER_IMAGE=${UPDATER}:${V}@${UPDATER_DIGEST}"
             echo '```'
           } >> notes.md
-          flags=()
+          flags=(--draft)
           [ "$PRE" = true ] && flags+=(--prerelease)
           gh release create "$GITHUB_REF_NAME" --title "IT-Kajigger $V" --notes-file notes.md "${flags[@]}" \
-            dist/release.json dist/release.json.sig dist/*.exe dist/*.dll
+            dist/release.json dist/*.exe dist/*.dll
+          echo "Draft created. Sign and publish it on the maintainer's computer: deploy/sign-release.sh $GITHUB_REF_NAME"

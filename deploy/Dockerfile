@@ -3,9 +3,10 @@
 # The updater image (docs/self-update.md) comes from the same file: docker build -f deploy/Dockerfile --target updater .
 #
 # Release builds pass VERSION (such as 1.4.0) and RELEASE_KEY (the base64 Ed25519 public key release manifests are
-# signed with); a build without them is version "dev" and never offers or installs updates.
+# signed with, deploy/release-public-key.txt); a build without them is version "dev" and never offers or installs
+# updates. Base images are pinned by digest; Dependabot proposes updates (.github/dependabot.yml).
 
-FROM node:24-alpine AS web
+FROM node:24-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f AS web
 WORKDIR /src/web
 COPY web/package.json web/package-lock.json ./
 RUN npm ci --no-audit --no-fund
@@ -13,7 +14,7 @@ COPY web/ ./
 # vite.config.ts writes the build to ../server/web/dist
 RUN mkdir -p /src/server/web && npm run build
 
-FROM golang:1.26-alpine AS server
+FROM golang:1.26-alpine@sha256:4d2cf55d41880773be5cf6ad35fbdd53d3555d44e476a7892594482eac973bbe AS server
 ARG VERSION=dev
 ARG COMMIT=
 ARG RELEASE_KEY=
@@ -29,11 +30,11 @@ RUN CGO_ENABLED=0 go build -trimpath \
 
 # The updater service: the same program, next to the Docker CLI and the Compose plugin. It is the only container
 # with the Docker socket; see deploy/docker-compose.yml.
-FROM docker:27-cli AS updater
+FROM docker:27-cli@sha256:851f91d241214e7c6db86513b270d58776379aacc5eb9c4a87e5b47115e3065c AS updater
 COPY --from=server /out/kajigger /usr/local/bin/kajigger
 ENTRYPOINT ["/usr/local/bin/kajigger", "updater"]
 
-FROM gcr.io/distroless/static-debian12:nonroot
+FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
 WORKDIR /app
 COPY --from=server /out/kajigger /app/kajigger
 # The data folder and the folder shared with the updater, owned by the nonroot user so that new volumes start out
