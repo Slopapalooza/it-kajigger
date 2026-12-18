@@ -268,6 +268,10 @@ NetBox (as devices or virtual machines) and kept up to date. NetBox is never mod
   restored every week, with an alert when one fails or does not run. Copies go off the host to S3-compatible storage
   or an SFTP server, encrypted with the master key, and any backup can be downloaded the same way. Restore one, or
   roll an update back, from the interface; agents come back by themselves.
+- Every update is signed and checked before it installs: the server and its updater each check the release's
+  signature, and agents take only builds signed by a publisher their server listed.
+
+![How IT-Kajigger checks every update: the signed release, the checks the server and its updater make, and the checks each agent makes before it installs a build](docs/images/update-trust.svg)
 
 ## Architecture
 

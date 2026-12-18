@@ -28,6 +28,11 @@ S3-compatible storage or SFTP (`docs/plans/server-backups.md`).
 Nothing downloaded is trusted without the signature: the server only reads release metadata and the agent builds
 the signed manifest lists by hash, and the updater only runs images the signed manifest pins by digest.
 
+![How IT-Kajigger checks every update: the signed release, the checks the server and its updater make, and the checks each agent makes before it installs a build](images/update-trust.svg)
+
+The agent's side of the drawing is specified in `docs/agent-protocol.md`: section 2.3 for the update checks, and
+sections 10 and 10.1 for code signing and the pinned publisher list.
+
 ## 2. Releases
 
 `release.json` pins everything by content hash and is signed with the project's Ed25519 release key:

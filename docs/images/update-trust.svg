@@ -1,0 +1,186 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1000 1046" width="1000" height="1046" role="img" aria-labelledby="title desc">
+  <title id="title">How IT-Kajigger checks every update</title>
+  <desc id="desc">One signed release feeds two kinds of update. GitHub's release job builds the server and updater images, writes release.json with the version and each image's SHA-256 checksum, and signs it with the release key. The server image also carries the Windows builds (the agent, its tray helper, the admin access module, and ITKJ Remote), each listed with its SHA-256, so the release signature covers them too. Server updates: your server checks the signature against the release key built into it before it offers the update, and again when an administrator clicks Update now. The updater checks the signature with its own copy of the release key, takes only a newer version, and checks each image against its SHA-256. Agent updates: the server checks each build against its SHA-256, signs it with its code-signing certificate, and signs the list of approved publishers with its list key. No agent rollout starts by itself: an administrator starts it. Each agent pinned the list key at install. Before it installs a build, the agent checks that the file matches the SHA-256 the server named, that a listed publisher signed it, that the file's own version is the version the server named, and that it is newer unless a technician chose the older version. If the new build does not stay up, the old one comes back. ITKJ Remote and admin access module builds get the SHA-256 and publisher checks too. Not covered: someone who takes over the project's release job or its release key, or someone in control of your server.</desc>
+  <defs>
+    <style>
+      text { font-family: Inter, "Segoe UI", system-ui, -apple-system, Helvetica, Arial, sans-serif; fill: #1B1640; }
+      .title { font-size: 26px; font-weight: 700; }
+      .sub { font-size: 15px; fill-opacity: .72; }
+      .col { font-size: 12.5px; font-weight: 700; letter-spacing: 1.2px; fill: #5637E0; }
+      .lane { font-size: 16px; font-weight: 700; }
+      .ld { font-size: 13.5px; font-weight: 400; fill-opacity: .72; }
+      .h { font-size: 16px; font-weight: 700; }
+      .b { font-size: 14px; }
+      .bb { font-size: 14px; font-weight: 700; }
+      .k { font-size: 14px; font-weight: 700; fill: #5637E0; }
+      .s { font-size: 13.5px; fill-opacity: .72; }
+      .box { fill: #FFFFFF; stroke: #D5CEFF; stroke-width: 1.5; }
+      .lanebg { fill: #F3F1FF; }
+      .arrow { stroke: #6B4EFF; stroke-width: 2.5; }
+      .dot { fill: #6B4EFF; }
+    </style>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerUnits="userSpaceOnUse" markerWidth="12" markerHeight="12" orient="auto">
+      <path d="M0 0L10 5L0 10z" fill="#6B4EFF"/>
+    </marker>
+    <!-- A check the step makes. -->
+    <symbol id="check" viewBox="0 0 20 20">
+      <circle cx="10" cy="10" r="9" fill="#2FD27A"/>
+      <path d="M5.6 10.4l3 3 5.8-6.4" fill="none" stroke="#1B1640" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+    </symbol>
+    <!-- The release key. -->
+    <symbol id="key" viewBox="0 0 20 20">
+      <circle cx="6" cy="10" r="4" fill="none" stroke="#6B4EFF" stroke-width="2.2"/>
+      <path d="M10 10h8.5M15 10v3.5M18 10v2.5" fill="none" stroke="#6B4EFF" stroke-width="2.2" stroke-linecap="round"/>
+    </symbol>
+    <!-- The code-signing certificate. -->
+    <symbol id="seal" viewBox="0 0 20 20">
+      <circle cx="10" cy="7.5" r="5" fill="none" stroke="#6B4EFF" stroke-width="2.2"/>
+      <path d="M7.2 12.6L6 18.6l4-2.4 4 2.4-1.2-6" fill="none" stroke="#6B4EFF" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+    </symbol>
+    <!-- The list key, which agents pin. -->
+    <symbol id="lock" viewBox="0 0 20 20">
+      <path d="M6.5 9V6.5a3.5 3.5 0 0 1 7 0V9" fill="none" stroke="#6B4EFF" stroke-width="2.2"/>
+      <rect x="4" y="9" width="12" height="9" rx="2" fill="#6B4EFF"/>
+    </symbol>
+  </defs>
+
+  <rect x="1" y="1" width="998" height="1044" rx="16" fill="#FFFFFF" stroke="#E9E5FF" stroke-width="2"/>
+
+  <text class="title" x="24" y="54">How IT-Kajigger checks every update</text>
+  <text class="sub" x="24" y="82">Each step checks the one before it. If a check fails, nothing is installed.</text>
+
+  <text class="col" x="169" y="122" text-anchor="middle">GITHUB RELEASE JOB</text>
+  <text class="col" x="491" y="122" text-anchor="middle">YOUR SERVER</text>
+  <text class="col" x="814" y="122" text-anchor="middle">WHERE IT INSTALLS</text>
+
+  <!-- Lane 1: server updates -->
+  <rect class="lanebg" x="334" y="136" width="642" height="262" rx="14"/>
+  <text x="348" y="162"><tspan class="lane">Server updates</tspan><tspan class="ld" dx="10">installed by the updater on the Docker host</tspan></text>
+
+  <rect class="box" x="24" y="176" width="290" height="208" rx="12"/>
+  <text class="h" x="40" y="204">Builds and signs the release</text>
+  <text class="b" x="40" y="230">Builds the server and updater</text>
+  <text class="b" x="40" y="250">images. Writes release.json:</text>
+  <text class="b" x="40" y="270">the version and each image's</text>
+  <text class="b" x="40" y="290">SHA-256 checksum.</text>
+  <use xlink:href="#key" href="#key" x="40" y="322" width="18" height="18"/>
+  <text class="k" x="66" y="336">Signed with the release key</text>
+
+  <line class="arrow" x1="316" y1="280" x2="342" y2="280" marker-end="url(#arr)"/>
+
+  <rect class="box" x="346" y="176" width="290" height="208" rx="12"/>
+  <text class="h" x="362" y="204">Checks the release</text>
+  <use xlink:href="#check" href="#check" x="362" y="217" width="16" height="16"/>
+  <text class="b" x="388" y="230">The signature matches the</text>
+  <text class="b" x="388" y="250">release key built into it</text>
+  <text class="b" x="362" y="284">It checks before it offers the</text>
+  <text class="b" x="362" y="304">update, and again when an</text>
+  <text class="b" x="362" y="324">administrator clicks Update now.</text>
+
+  <line class="arrow" x1="638" y1="280" x2="660" y2="280" marker-end="url(#arr)"/>
+
+  <rect class="box" x="664" y="176" width="300" height="208" rx="12"/>
+  <text class="h" x="680" y="204">The updater checks again</text>
+  <use xlink:href="#check" href="#check" x="680" y="217" width="16" height="16"/>
+  <text class="b" x="706" y="230">The signature matches its own</text>
+  <text class="b" x="706" y="250">copy of the release key</text>
+  <use xlink:href="#check" href="#check" x="680" y="263" width="16" height="16"/>
+  <text class="b" x="706" y="276">The release is a newer version</text>
+  <use xlink:href="#check" href="#check" x="680" y="289" width="16" height="16"/>
+  <text class="b" x="706" y="302">Each image matches its SHA-256</text>
+  <text class="s" x="680" y="336">A compromised server can only ask</text>
+  <text class="s" x="680" y="354">it for a genuine, newer release.</text>
+
+  <!-- The Windows builds are inside the server image the release pins. -->
+  <line x1="169" y1="386" x2="169" y2="434" stroke="#9480FF" stroke-width="2" stroke-dasharray="5 5"/>
+  <text class="s" x="169" y="453" text-anchor="middle">inside the server image</text>
+  <line x1="169" y1="462" x2="169" y2="508" stroke="#9480FF" stroke-width="2" stroke-dasharray="5 5"/>
+
+  <!-- Lane 2: agent updates -->
+  <rect class="lanebg" x="334" y="412" width="642" height="414" rx="14"/>
+  <text x="348" y="438"><tspan class="lane">Agent updates</tspan><tspan class="ld" dx="10">installed by the agent on each device</tspan></text>
+
+  <rect class="box" x="24" y="510" width="290" height="244" rx="12"/>
+  <text class="h" x="40" y="538">Adds the Windows builds</text>
+  <text class="b" x="40" y="564">The server image carries every</text>
+  <text class="b" x="40" y="584">Windows build for the release,</text>
+  <text class="b" x="40" y="604">each listed with its SHA-256:</text>
+  <circle class="dot" cx="45" cy="627" r="2.5"/>
+  <text class="b" x="56" y="632">the agent and its tray helper</text>
+  <circle class="dot" cx="45" cy="647" r="2.5"/>
+  <text class="b" x="56" y="652">the admin access module</text>
+  <circle class="dot" cx="45" cy="667" r="2.5"/>
+  <text class="b" x="56" y="672">ITKJ Remote</text>
+  <use xlink:href="#key" href="#key" x="40" y="694" width="18" height="18"/>
+  <text class="k" x="66" y="708">The release signature</text>
+  <text class="k" x="66" y="728">covers them too</text>
+
+  <line class="arrow" x1="316" y1="632" x2="342" y2="632" marker-end="url(#arr)"/>
+
+  <rect class="box" x="346" y="452" width="290" height="360" rx="12"/>
+  <text class="h" x="362" y="480">Signs the builds</text>
+  <use xlink:href="#check" href="#check" x="362" y="493" width="16" height="16"/>
+  <text class="b" x="388" y="506">Each build matches its SHA-256</text>
+  <use xlink:href="#seal" href="#seal" x="361" y="518" width="18" height="18"/>
+  <text class="b" x="388" y="532">Signs each build with its</text>
+  <text class="b" x="388" y="552">code-signing certificate</text>
+  <use xlink:href="#lock" href="#lock" x="361" y="564" width="18" height="18"/>
+  <text class="b" x="388" y="578">Signs the list of approved</text>
+  <text class="b" x="388" y="598">publishers with its list key</text>
+  <text class="b" x="362" y="634">No agent rollout starts by</text>
+  <text class="b" x="362" y="654">itself: an administrator</text>
+  <text class="b" x="362" y="674">starts it.</text>
+  <text class="s" x="362" y="708">The agent checks ITKJ Remote and</text>
+  <text class="s" x="362" y="726">admin access module builds by</text>
+  <text class="s" x="362" y="744">SHA-256 and publisher too.</text>
+  <text class="s" x="362" y="762">Devices that use them take each</text>
+  <text class="s" x="362" y="780">new build as it arrives.</text>
+
+  <line class="arrow" x1="638" y1="632" x2="660" y2="632" marker-end="url(#arr)"/>
+
+  <rect class="box" x="664" y="452" width="300" height="360" rx="12"/>
+  <text class="h" x="680" y="480">The agent checks again</text>
+  <use xlink:href="#lock" href="#lock" x="679" y="492" width="18" height="18"/>
+  <text class="b" x="706" y="506">It pinned the list key at</text>
+  <text class="b" x="706" y="526">install, and takes no list</text>
+  <text class="b" x="706" y="546">signed by another key</text>
+  <text class="bb" x="680" y="580">Before it installs a build:</text>
+  <use xlink:href="#check" href="#check" x="680" y="593" width="16" height="16"/>
+  <text class="b" x="706" y="606">The file matches the SHA-256</text>
+  <text class="b" x="706" y="626">the server named</text>
+  <use xlink:href="#check" href="#check" x="680" y="639" width="16" height="16"/>
+  <text class="b" x="706" y="652">A listed publisher signed it</text>
+  <use xlink:href="#check" href="#check" x="680" y="665" width="16" height="16"/>
+  <text class="b" x="706" y="678">The file's own version is the</text>
+  <text class="b" x="706" y="698">version the server named</text>
+  <use xlink:href="#check" href="#check" x="680" y="711" width="16" height="16"/>
+  <text class="b" x="706" y="724">It is newer, or a technician</text>
+  <text class="b" x="706" y="744">chose the older version</text>
+  <text class="s" x="680" y="776">If the new build does not stay up,</text>
+  <text class="s" x="680" y="794">the old one comes back.</text>
+
+  <!-- The three keys -->
+  <text class="h" x="24" y="866">The three keys</text>
+
+  <use xlink:href="#key" href="#key" x="24" y="882" width="18" height="18"/>
+  <text class="bb" x="50" y="896">Release key</text>
+  <text class="b" x="50" y="918">Signs release.json in GitHub's</text>
+  <text class="b" x="50" y="938">release job. Every server and</text>
+  <text class="b" x="50" y="958">updater carries the public half.</text>
+
+  <use xlink:href="#seal" href="#seal" x="346" y="882" width="18" height="18"/>
+  <text class="bb" x="372" y="896">Code-signing certificate</text>
+  <text class="b" x="372" y="918">Each server makes its own, or</text>
+  <text class="b" x="372" y="938">you supply one. Signs every</text>
+  <text class="b" x="372" y="958">build that goes to devices.</text>
+
+  <use xlink:href="#lock" href="#lock" x="664" y="882" width="18" height="18"/>
+  <text class="bb" x="690" y="896">List key</text>
+  <text class="b" x="690" y="918">Also the server's own. Signs the</text>
+  <text class="b" x="690" y="938">publisher list. Agents pin it</text>
+  <text class="b" x="690" y="958">and take no other.</text>
+
+  <line x1="24" y1="980" x2="976" y2="980" stroke="#E9E5FF" stroke-width="1.5"/>
+  <text class="s" x="24" y="1004"><tspan font-weight="700" fill-opacity="1">Not covered:</tspan> someone who takes over the project's release job or its release key, or someone in control of your server,</text>
+  <text class="s" x="24" y="1022">which can already run scripts on every device.</text>
+</svg>
