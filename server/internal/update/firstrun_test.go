@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -222,5 +223,46 @@ func TestFirstRunSummary(t *testing.T) {
 	want := "Restored the server backup 20261209-020000-scheduled (taken 2026-12-09 02:00 UTC, version 0.1.19) on a new server, from its first-run page used from 192.0.2.10; the server runs 0.1.21"
 	if got != want {
 		t.Errorf("got  %s\nwant %s", got, want)
+	}
+}
+
+// A size near the largest int64 must not wrap the free-space check around.
+func TestUploadSizeIsBounded(t *testing.T) {
+	m := &module{a: &app.App{Cfg: &config.Config{UpdateDir: t.TempDir()}}}
+	for _, size := range []int64{1<<63 - 1, maxUploadSize + 1} {
+		body := strings.NewReader(`{"name":"big.itkj-backup","size":` + strconv.FormatInt(size, 10) + `}`)
+		r := httptest.NewRequest(http.MethodPost, "/setup/restore/uploads", body)
+		err := m.startUpload(httptest.NewRecorder(), r)
+		if httpStatus(err) != http.StatusBadRequest {
+			t.Errorf("size %d: %v", size, err)
+		}
+	}
+}
+
+// Each piece checks the free space again, and the upload stops short of the margin.
+func TestUploadStopsWhenSpaceRunsOut(t *testing.T) {
+	defer func(f func(string) (int64, error)) { diskFree = f }(diskFree)
+	free := int64(100 << 30)
+	diskFree = func(string) (int64, error) { return free, nil }
+	s := uploadStore{dir: filepath.Join(t.TempDir(), "uploads")}
+	archive := testArchive(t, bytes.Repeat([]byte{4}, 32), "1.2.0")
+	meta, err := s.start("backup.itkj-backup", int64(len(archive)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	half := int64(len(archive) / 2)
+	if _, err := s.put(meta.ID, 0, bytes.NewReader(archive[:half])); err != nil {
+		t.Fatal(err)
+	}
+	free = spaceMargin // something else filled the disk meanwhile
+	if _, err := s.put(meta.ID, half, bytes.NewReader(archive[half:])); httpStatus(err) != http.StatusConflict {
+		t.Fatalf("a piece with no room for it: %v", err)
+	}
+	if fi, _ := os.Stat(filepath.Join(s.dir, meta.ID+".partial")); fi.Size() != half {
+		t.Fatalf("partial file is %d bytes after a refused piece", fi.Size())
+	}
+	free = 100 << 30
+	if got, err := s.put(meta.ID, half, bytes.NewReader(archive[half:])); err != nil || !got.Done {
+		t.Fatalf("after space was freed: %+v, %v", got, err)
 	}
 }

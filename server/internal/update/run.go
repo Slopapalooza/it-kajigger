@@ -317,6 +317,11 @@ func (m *module) tick(ctx context.Context) {
 	}
 }
 
+// manualWindow reports whether cur is a maintenance window someone started by hand, not one held by run runID.
+func manualWindow(cur *app.MaintenanceInfo, runID string) bool {
+	return cur != nil && cur.RunID != runID
+}
+
 // touchedSystem reports whether the run got as far as replacing the server (after that, only the updater can
 // finish or roll back, and maintenance mode ends at its end time at the latest).
 func touchedSystem(st *release.Status) bool {
@@ -330,6 +335,16 @@ func touchedSystem(st *release.Status) bool {
 
 // beginInstall turns maintenance mode on and tells the updater to install (an update) or restore (a restore).
 func (m *module) beginInstall(ctx context.Context, rn *run) {
+	// An administrator started maintenance mode by hand while the run was being prepared: they are working on
+	// something, and the install would take their window over, restart the server under them, and end their
+	// maintenance mode when it finishes. Cancel the run instead; it can be started again afterwards.
+	if cur := m.a.Maint.Info(); manualWindow(cur, rn.ID) {
+		_ = release.WriteJSON(m.a.Cfg.UpdateDir, release.RequestFile, release.Request{RunID: rn.ID, Phase: release.PhaseCancel,
+			Manifest: rn.Manifest, Signature: rn.Signature, RequestedBy: "System", RequestedAt: time.Now()}, 0o600)
+		m.finish(ctx, rn, release.StateCanceled, "Maintenance mode was started by hand ("+cur.Reason+") while the "+runNoun(rn.Kind)+
+			" was being prepared, so it was canceled before it changed anything. Start it again when that maintenance has ended.", nil)
+		return
+	}
 	now := time.Now()
 	reason := "Updating IT-Kajigger from " + rn.From + " to " + rn.To
 	switch rn.Kind {

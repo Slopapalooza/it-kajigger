@@ -416,5 +416,65 @@ func AfterRestore(ctx context.Context, a *app.App) {
 	if err := a.ApplyRestore(ctx, app.Restore{RunID: mark.RunID, Backup: mark.Backup, BackupTakenAt: mark.BackupTakenAt,
 		RestoredAt: mark.RestoredAt, From: mark.From, To: mark.To}); err != nil {
 		slog.Error("after the restore", "err", err)
+		return
 	}
+	checkRestoredFiles(ctx, a, mark.Backup)
+}
+
+// checkRestoredFiles looks for agent builds and file library versions the restored database lists but the restored
+// data folder lacks. A backup taken while the server kept working dumps the database first and archives the data
+// folder after, so a build replaced or a library version deleted in between is in the dump but not in the archive.
+// Agents get "not found" for such a file; the activity feed says which, once per restore, so they can be uploaded
+// again or deleted.
+func checkRestoredFiles(ctx context.Context, a *app.App, backup string) {
+	missing, total := missingFiles(ctx, a.DB, a.Cfg.DataDir)
+	if total == 0 {
+		return
+	}
+	slog.Warn("files missing after the restore", "backup", backup, "count", total, "files", missing)
+	a.LogActivity(ctx, app.Activity{Kind: "server.restore_files_missing", Severity: "warning",
+		Message: fmt.Sprintf("After the restore of %s, %d file(s) the database lists are not in the data folder: %s. They changed while the backup ran. Upload or delete them again.",
+			backup, total, strings.Join(missing, ", ")),
+		Data: map[string]any{"backup": backup, "missing": missing, "count": total}})
+}
+
+// missingFiles lists (the first 10 of) the stored files the database names that are not in dataDir, and how many
+// there are. A table this version does not have is skipped.
+func missingFiles(ctx context.Context, db queryer, dataDir string) ([]string, int) {
+	var out []string
+	total := 0
+	note := func(label, p string) {
+		if _, err := os.Stat(p); errors.Is(err, fs.ErrNotExist) {
+			total++
+			if len(out) < 10 {
+				out = append(out, label)
+			}
+		}
+	}
+	if rows, err := db.Query(ctx, `select component, version, storage_key from agent_releases order by id`); err == nil {
+		for rows.Next() {
+			var component, ver, key string
+			if rows.Scan(&component, &ver, &key) == nil {
+				note(component+" "+ver, filepath.Join(dataDir, "agents", filepath.Base(key)))
+			}
+		}
+		rows.Close()
+	}
+	if rows, err := db.Query(ctx, `select f.name, v.version, v.sha256 from library_versions v join library_files f on f.id = v.file_id
+		order by v.id`); err == nil {
+		for rows.Next() {
+			var name, sum string
+			var ver int
+			if rows.Scan(&name, &ver, &sum) == nil && len(sum) == 64 {
+				note(fmt.Sprintf("%s version %d", name, ver), filepath.Join(dataDir, "library", sum[:2], sum))
+			}
+		}
+		rows.Close()
+	}
+	return out, total
+}
+
+// queryer is what missingFiles needs of the database.
+type queryer interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
 }

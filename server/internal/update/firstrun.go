@@ -45,6 +45,9 @@ const (
 	firstRunName   = "First-run page"
 	// spaceMargin is left free on top of what an archive needs.
 	spaceMargin = 1 << 30
+	// maxUploadSize is the largest archive the page takes (larger ones go into backups/incoming); it also keeps the
+	// size plus the margin from overflowing.
+	maxUploadSize = 1 << 40
 	// firstRunLogLines is how much of the run log the page is shown.
 	firstRunLogLines = 40
 )
@@ -62,6 +65,9 @@ var errSetUp = &httpx.Error{Status: http.StatusConflict, Code: "set_up",
 
 var errUploadGone = &httpx.Error{Status: http.StatusNotFound, Code: "not_found",
 	Message: "This upload is gone: another upload replaced it, or it was not finished within a day. Upload the archive again."}
+
+// diskFree is freeSpace; tests replace it.
+var diskFree = freeSpace
 
 // uploadMeta describes the upload in progress (uploads/<id>.json).
 type uploadMeta struct {
@@ -198,6 +204,13 @@ func (m *module) startUpload(w http.ResponseWriter, r *http.Request) error {
 	if err := httpx.Decode(r, &in); err != nil {
 		return err
 	}
+	if in.Size < 64 {
+		return httpx.BadRequest("This file is too small to be a backup archive.")
+	}
+	if in.Size > maxUploadSize {
+		return httpx.BadRequest(fmt.Sprintf("The page takes archives up to %s. Copy a larger one into backups/incoming on the server instead.",
+			byteText(maxUploadSize)))
+	}
 	blocked, hb, err := m.firstRunBlocked(ctx)
 	if err != nil {
 		return err
@@ -205,11 +218,8 @@ func (m *module) startUpload(w http.ResponseWriter, r *http.Request) error {
 	if blocked != "" {
 		return httpx.Conflict(blocked)
 	}
-	if in.Size < 64 {
-		return httpx.BadRequest("This file is too small to be a backup archive.")
-	}
 	need := in.Size + spaceMargin
-	if free, err := freeSpace(m.a.Cfg.UpdateDir); err == nil && free < need {
+	if free, err := diskFree(m.a.Cfg.UpdateDir); err == nil && free < need {
 		return httpx.Conflict(fmt.Sprintf("Not enough free space for this upload: %s free, %s needed. Copy the archive into backups/incoming on the server instead, or free some space.",
 			byteText(free), byteText(need)))
 	}
@@ -343,6 +353,12 @@ func (s uploadStore) put(id string, offset int64, body io.Reader) (uploadState, 
 	cur := fi.Size()
 	if offset != cur {
 		return uploadState{Received: cur, Size: meta.Size}, nil
+	}
+	// The space was checked when the upload started, but something else may have taken it since: stop short of the
+	// margin rather than fill the volume (on many hosts the database's too).
+	if free, err := diskFree(s.dir); err == nil && free < min(meta.Size-cur, uploadChunkMax)+spaceMargin {
+		return uploadState{}, httpx.Conflict(fmt.Sprintf("The server is running out of space (%s free), so the upload stopped. Free some space, or copy the archive into backups/incoming on the server instead.",
+			byteText(free)))
 	}
 	f, err := os.OpenFile(part, os.O_WRONLY|os.O_APPEND, 0)
 	if err != nil {
