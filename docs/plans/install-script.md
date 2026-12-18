@@ -1,0 +1,199 @@
+# Install script: one command for a new Linux host
+
+Date: 2026-12-17. Status: **built on branch `claude/install-script`; the maintainer has not reviewed it**. Section 10
+lists the questions for the maintainer. Written against `main` at 09ca6a1f (server 0.1.21; 0.1.22 is being released).
+
+## 1. What it does
+
+`deploy/install.sh`, run as root on a new Linux host, does every step of the README's manual install:
+
+1. Checks the host: root, x86-64 (the release images are built for x86-64 only), a supported distribution, systemd,
+   and free space.
+2. Installs curl, OpenSSL, CA certificates, and GnuPG (to check Docker's signing key) when they are missing.
+3. Installs Docker Engine and the Compose plugin from Docker's own repository, unless a working Docker with Compose v2
+   is already there. Then starts Docker and enables it at boot.
+4. Finds the release (the latest, or `--version`), downloads its `release.json` and `release.json.sig`, and checks
+   the signature with OpenSSL (section 4). The two image lines come from the verified manifest.
+5. Creates the deployment folder (`/opt/itkj` unless `--dir` says otherwise) with the release's `docker-compose.yml`
+   and a `.env` made from its `.env.example`: both image lines, a new `POSTGRES_PASSWORD` and `KAJIGGER_MASTER_KEY`,
+   the public URL, and the ports for the HTTPS choice (section 6).
+6. Offers to open the server's ports in ufw or firewalld, and handles SELinux (section 7).
+7. Pulls the images, starts the stack, and waits until the server answers `/healthz`.
+8. Shows the URL to open, says to create the first administrator right away, shows the master key once with a plain
+   warning, and says where `.env` is and how updates work.
+
+It asks for what it cannot guess: the host name or URL, and how HTTPS is handled. Everything has a flag, so
+`--yes` with `--host` installs without a question.
+
+## 2. Distributions
+
+| Family | Versions | Docker from |
+|---|---|---|
+| Ubuntu LTS | 22.04, 24.04, 26.04 | Docker's apt repository |
+| Debian | 12, 13 | Docker's apt repository |
+| RHEL | 9, 10 | Docker's `rhel` dnf repository |
+| Rocky Linux, AlmaLinux (and CentOS Stream) | 9, 10 | Docker's `centos` dnf repository |
+| Fedora | the releases Docker publishes packages for (43 to 45 today) | Docker's `fedora` dnf repository |
+
+Why these: Ubuntu LTS and Debian are what most self-hosters and hosting providers run; RHEL and its rebuilds are what
+on-premises Linux shops standardize on. All of them have long support, and Docker publishes and supports packages for
+every version above (checked on Docker's install pages and in its repository folders on 2026-12-17; Ubuntu 26.04 and
+Debian 13 are there). Fedora costs almost nothing on top: it is the RHEL code path with another repository folder.
+
+Amazon Linux 2023 is left out: Docker has no repository for it, so Docker would come from the distribution and Compose
+from a binary download, a third install path to maintain and check, while the same cloud offers Ubuntu, Debian, and the
+RHEL rebuilds. It still works when Docker and Compose v2 are already installed: on any distribution the script does
+not know, it skips step 3 when Docker is there and says the distribution is untested, and otherwise stops with what
+to install by hand.
+
+Docker's packages rather than the distribution's: the distributions ship Docker without the Compose v2 plugin
+(Debian 12, RHEL), with an older Compose (Ubuntu 22.04's universe), or not at all (RHEL, which ships Podman). Docker's
+repository gives the same current Engine and Compose on every family, which is what the updater is tested against.
+The script adds the repository with Docker's signing key and checks the key's fingerprint before trusting it
+(`9DC8 5822 9FC7 DD38 854A E2D8 8D81 803C 0EBF CD88` for apt, `060A 61C5 1B55 8A7F 742B 77AA C52F EB6B 621E 9F35`
+for dnf, as Docker's documentation gives them). It writes the dnf `.repo` file itself, with the major version in the
+path, instead of using `dnf config-manager`, whose syntax differs between dnf 4 and 5.
+
+A host that already runs a distribution Docker package (`docker.io`, `moby-engine`) keeps it when it works and has
+Compose v2; the script never removes packages. `podman-docker` (a `docker` command that is Podman) stops the script:
+the updater needs the Docker socket.
+
+## 3. Where the script comes from
+
+From the next release on, the release workflow attaches `install.sh` to each GitHub release and adds a short "Install
+on a new Linux host" section with its SHA-256 to the notes (the change to `.github/workflows/release.yml` is on this
+branch, and waits until 0.1.22 is out). The README says:
+
+```sh
+curl -fsSLO https://github.com/Slopapalooza/it-kajigger/releases/latest/download/install.sh
+less install.sh                 # it runs as root: read it first
+sudo bash install.sh
+```
+
+For a pinned version, take `releases/download/v<version>/install.sh` and compare its checksum with the release notes
+(`sha256sum install.sh`). The checksum guards against a damaged download; it comes from the same place as the script,
+so it is no protection against a compromised release, and the docs say so. Piping `curl` into `sudo bash` works (the
+script reads its questions from the terminal and does nothing until it has been read completely), but it runs a script
+nobody read: the docs show it as the shortcut it is, after the download-and-read version.
+
+The script itself defaults to the latest release, whichever release it came from; `--version` pins one.
+
+## 4. The release and its signature
+
+The release key is Ed25519; `release.json.sig` is the base64 signature of `release.json` exactly as downloaded. OpenSSL
+3 (on every distribution above) checks it from a shell: the script turns the base64 public key into a PEM key by
+putting the fixed 12-byte Ed25519 prefix in front of it, decodes the signature, and runs
+`openssl pkeyutl -verify -pubin -inkey key.pem -rawin -in release.json -sigfile sig.bin`. This was checked against
+v0.1.21 on 2026-12-17. The public key is in the script (it is public: release builds carry it); `--release-key` and
+`--repo` change both for forks and tests.
+
+Then: the manifest's `version` must equal the version asked for (so an old signed manifest cannot be served under a
+new tag), the digests must be `sha256:` and 64 hex digits, and the images must be the expected names. The image lines
+written to `.env` are `<image>:<version>@<digest>`, the same lines the release notes print; Docker refuses an image
+that does not match its digest. Any failure stops the script before anything is written.
+
+`docker-compose.yml` and `.env.example` come from the release's tag over HTTPS (`raw.githubusercontent.com`). The
+signature does not cover them: they are as trustworthy as the script itself, which comes from the same place.
+
+## 5. Secrets, `.env`, and running it again
+
+- `POSTGRES_PASSWORD` is `openssl rand -hex 24` and `KAJIGGER_MASTER_KEY` is `openssl rand -hex 32`, as `.env.example`
+  says. They go straight into `.env`, written to a temporary file with `umask 077` and renamed, owned by root, mode
+  0600. Neither is ever on a command line, in the log, or printed, except the master key once at the end.
+- `--master-key-file` takes an existing master key instead (the 64 hex digits, or the whole `.env` line): the way to
+  set up a new server for a backup of a lost one, so that its first-run page restores the backup without asking for
+  the key (docs/self-update.md, "A new server from a backup"). That key is not shown at the end.
+- The master key at the end: shown once, between two lines, with "No backup can be read without it. Store it now
+  somewhere other than this server (a password manager). It is the KAJIGGER_MASTER_KEY line in /opt/itkj/.env." In an
+  interactive run it then waits for Enter. When the output is not a terminal (a log, cloud-init), it prints the
+  command that shows the key instead of the key, so the key does not end up in a log file.
+- **A second run** reads the existing `.env` and keeps every value in it: secrets, URL, ports, and the image lines
+  (the updater owns those). It only adds settings that are missing, and only ones that cannot break the database:
+  a missing `POSTGRES_PASSWORD` or `KAJIGGER_MASTER_KEY` with an existing database stops the script, because a new one
+  would lock the server out of its own data. A flag that disagrees with `.env` is reported with how to change it by
+  hand, and ignored. `--version` on an installed server is refused: updates go through Administration > Server
+  updates, which backs up first. `docker-compose.yml` is never replaced. The script never runs `down`, never removes a
+  volume, and `docker compose up -d` leaves running containers alone when nothing changed.
+- **Another install in the way:** the Compose project name is fixed (`it-kajigger`), so a second folder on the same
+  host would share the first one's volumes. If the project already runs from another folder, or its volumes exist
+  while the chosen folder has no `.env`, the script stops and explains.
+
+## 6. HTTPS, the host name, and the checks
+
+`--https` (asked when not given):
+
+| Choice | Use it when | `.env` | Ports |
+|---|---|---|---|
+| `builtin` (default for a DNS name) | IT-Kajigger gets its own Let's Encrypt certificate (docs/https.md) | `KAJIGGER_PUBLIC_URL=http://<host>`, `KAJIGGER_PORT=80`, HTTPS on 443 | 80, 443 |
+| `proxy` | a reverse proxy in front terminates TLS | `KAJIGGER_PUBLIC_URL=https://<host>`, `KAJIGGER_PORT=8080`, `KAJIGGER_HTTPS_PORT=127.0.0.1:8443` | 8080 (from the proxy) |
+| `http` (default for an IP address) | a test or lab server, or no name yet | `KAJIGGER_PUBLIC_URL=http://<host>:8080`, compose defaults | 8080, 443 |
+
+The script does not ask for a Let's Encrypt email: the server registers with the CA only when an administrator orders
+the certificate in Administration > HTTPS, where the email is entered, and nothing outside the database can set it.
+The closing message lists those steps (Check setup, Test run, Get certificate, switch to https).
+
+Cheap checks, each with what to fix:
+
+- The name: `getent` must resolve it. When it resolves to an address that is not on this host, the script says that
+  this is fine behind NAT or a load balancer that forwards the ports, and names the ports. A single-label name or an
+  IP address with `builtin` is refused (CAs do not issue certificates for them), with `http` offered instead.
+- The ports: before the first start, `ss` must show the host ports free; a port another program holds stops the
+  script with that program's name. (A web server already on 80 or 443 means `proxy` is probably the right choice.)
+- After the start: `/healthz` on 127.0.0.1, then the public URL from this host. A failure there is a warning: hosts
+  behind NAT often cannot reach their own public address. Whether the internet reaches the server is what **Check
+  setup** in Administration > HTTPS tests from the outside, and the closing message points there.
+
+## 7. Firewall and SELinux
+
+The ports come from `deploy/docker-compose.yml` and the docs: the server's HTTP and HTTPS host ports for the HTTPS
+choice above, and, with `--remote-ports` (asked as "Will the ITKJ Remote rendezvous and relay servers run on this
+host too?"), 21115-21117/tcp and 21116/udp (`remote/server/README.md`, "Ports"). SNMP traps (162/udp) stay off, as in
+the Compose file.
+
+- When ufw is active, or firewalld is running, the script offers to allow those ports (`ufw allow`, or
+  `firewall-cmd --permanent --add-port` and `--reload`). It never turns a firewall on.
+- Docker publishes container ports past ufw, and puts its own bridges in a firewalld zone that accepts forwarded
+  traffic (Docker's "Packet filtering and firewalls" page). So these rules record the intent rather than open
+  anything, and the closing message says so: the firewall that decides is often a cloud provider's or a router's,
+  and the message lists the ports to open there.
+- SELinux (RHEL family, Fedora): the script reports the mode and never changes it. Docker's packages depend on
+  `container-selinux`. Docker from Docker's repository runs with SELinux labels off by default, which the stack
+  needs: the updater uses the Docker socket and the deployment folder. If labels are on (`selinux` in
+  `docker info`), the script writes `docker-compose.override.yml` with `security_opt: [label=disable]` for the
+  updater, the one container that needs host files, which the updater then keeps using (it runs Compose with the
+  files the project was started with).
+
+## 8. Flags
+
+`--host NAME|URL`, `--https builtin|proxy|http`, `--dir DIR`, `--version X.Y.Z`, `--firewall yes|no`,
+`--remote-ports`, `--master-key-file FILE`, `--yes` (no questions; fails when `--host` is missing), `--repo
+OWNER/NAME` and `--release-key BASE64` (forks and tests), `--help`. Without a terminal (`/dev/tty`), the script behaves
+as with `--yes`. Its own output, and that of the package managers and Docker, goes to `/var/log/itkj-install.log`
+(mode 0600); a failing step prints the last lines of it.
+
+## 9. Tests
+
+- `shellcheck` on the script, no warnings.
+- **Containers** (a throwaway Docker host: a WSL2 instance on the workstation, removed afterwards). Each distribution
+  image above booted with systemd in a privileged container, with Docker installed and run inside it by the script:
+  an unattended install of the real release, end to end (repository and key check, Docker, signature, `.env`, pull,
+  start, `/healthz`), then a second run that must change nothing (same `.env` bytes, same container IDs), then the
+  refusals (a changed `release.json`, a wrong key, `--version` on an installed server, volumes without a `.env`, a
+  `.env` without its secrets). RHEL itself is the one image that cannot install Docker's packages without a
+  subscription; the RHEL path differs from Rocky's only in the repository folder.
+- **A real VM** (needs the maintainer's OK, section 10): what containers cannot show. SELinux enforcing and firewalld on
+  Rocky Linux or AlmaLinux, ufw on Ubuntu, Docker started at boot after a reboot, and the server reached from another
+  machine and through its first-run page.
+
+## 10. Questions for the maintainer
+
+1. **ITKJ Remote servers.** Should the script also build and start the rendezvous and relay servers on the same host
+   (`remote/server`)? Choices: (a) not in this round: the script opens their ports when asked and points to
+   `remote/server/README.md` (recommended: it is a 12-minute build from source with its own settings, often on
+   another host); (b) an opt-in `--remote` that downloads the release's source, builds the image, starts it, and mounts
+   its key into the server (`KAJIGGER_REMOTE_KEY_FILE`), as on PTI's server.
+2. **Lab VMs for section 9.** Choices: (a) two fresh VMs on the lab Proxmox, Rocky Linux 9 and Ubuntu 24.04, about two
+   hours, deleted afterwards (recommended); (b) one VM, Rocky Linux 9 only (the SELinux and firewalld path); (c) no VM
+   now: the container results only, and the VM run noted as not done.
+3. **Attaching the script to releases** (section 3): the workflow change is on this branch. Merge it with the script,
+   or keep fetching from the repository only.
