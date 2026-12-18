@@ -93,6 +93,27 @@ pub fn decode_console(bytes: &[u8]) -> String {
     win::decode_oem(bytes)
 }
 
+/// Text in the console's (OEM) code page, as cmd.exe reads a batch file; `None` when a character has no form there.
+#[cfg(windows)]
+pub fn encode_console(text: &str) -> Option<Vec<u8>> {
+    win::encode_oem(text)
+}
+
+#[cfg(windows)]
+pub fn console_code_page() -> u32 {
+    win::oem_code_page()
+}
+
+#[cfg(not(windows))]
+pub fn encode_console(text: &str) -> Option<Vec<u8>> {
+    Some(text.as_bytes().to_vec())
+}
+
+#[cfg(not(windows))]
+pub fn console_code_page() -> u32 {
+    65001
+}
+
 #[cfg(windows)]
 pub fn system_program(name: &str) -> PathBuf {
     win::system_dir().join(name)

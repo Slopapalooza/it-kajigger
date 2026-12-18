@@ -13,7 +13,7 @@ use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::{
     CloseHandle, LocalFree, ERROR_SUCCESS, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE,
 };
-use windows_sys::Win32::Globalization::{GetOEMCP, MultiByteToWideChar};
+use windows_sys::Win32::Globalization::{GetOEMCP, MultiByteToWideChar, WideCharToMultiByte};
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW,
     GetSecurityInfo, SetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
@@ -1650,6 +1650,45 @@ pub fn kill_process(pid: u32) -> io::Result<()> {
 }
 
 // ------------------------------------------------------------------- text
+
+/// Encodes text in the OEM code page, the one cmd.exe reads a batch file in under the service (D3-05). `None` when a
+/// character has no exact form in it (no best-fit replacement, no default character).
+pub fn encode_oem(text: &str) -> Option<Vec<u8>> {
+    /// `WC_NO_BEST_FIT_CHARS`.
+    const NO_BEST_FIT: u32 = 0x400;
+    if text.is_ascii() {
+        return Some(text.as_bytes().to_vec());
+    }
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    let len = i32::try_from(wide.len()).ok()?;
+    // SAFETY: both calls are given the exact lengths of the buffers they use; `used` outlives them.
+    unsafe {
+        let cp = GetOEMCP();
+        if cp == 65001 {
+            // The machine runs with UTF-8 as its code page.
+            return Some(text.as_bytes().to_vec());
+        }
+        let mut used = 0i32;
+        let needed = WideCharToMultiByte(cp, NO_BEST_FIT, wide.as_ptr(), len, null_mut(), 0, null(), &mut used);
+        if needed <= 0 || used != 0 {
+            return None;
+        }
+        let mut out = vec![0u8; needed as usize];
+        let written =
+            WideCharToMultiByte(cp, NO_BEST_FIT, wide.as_ptr(), len, out.as_mut_ptr(), needed, null(), &mut used);
+        if written <= 0 || used != 0 {
+            return None;
+        }
+        out.truncate(written as usize);
+        Some(out)
+    }
+}
+
+/// The OEM code page's number (for messages).
+pub fn oem_code_page() -> u32 {
+    // SAFETY: no arguments.
+    unsafe { GetOEMCP() }
+}
 
 /// Decodes console output written in the OEM code page.
 pub fn decode_oem(bytes: &[u8]) -> String {
