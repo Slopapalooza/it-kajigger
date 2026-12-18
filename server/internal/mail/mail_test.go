@@ -123,3 +123,30 @@ func TestParseSanitizesText(t *testing.T) {
 		t.Errorf("malformed From: got %q loose=%v, want an address marked loose", in.From, in.FromLoose)
 	}
 }
+
+func TestHTMLToText(t *testing.T) {
+	cases := []struct{ name, in, want string }{
+		{"paragraphs and entities", "<p>Hello&nbsp;there &amp; welcome</p><p>Caf&eacute; &quot;ok&quot;</p>", "Hello there & welcome\nCafé \"ok\""},
+		{"list", "<ul><li>One</li><li>Two</li></ul>", "- One\n\n- Two"},
+		{"style and script dropped", "<style>p{color:red}</style><script>alert(1)</script><div>Text</div>", "Text"},
+		{"comparison kept readable", "<p>if a &lt; b &amp;&amp; c &gt; 2</p><p>x &lt;3 y</p>", "if a < b && c > 2\nx <3 y"},
+		{"escaped tag stays text", `<p>&lt;div style="position:fixed;inset:0"&gt;Sign in&lt;/div&gt;</p>`,
+			`&lt;div style="position:fixed;inset:0">Sign in&lt;/div>`},
+		{"numeric and named variants", "&#60;img src=x&#62; &LT;b&GT; &#x3c;!-- c --&#x3e; &lt;?xml", "&lt;img src=x> &lt;b> &lt;!-- c --> &lt;?xml"},
+		{"real tags removed", `<div class="x"><b>Bold</b> <a href="https://example.com">link</a></div>`, "Bold link"},
+	}
+	for _, c := range cases {
+		if got := HTMLToText(c.in); got != c.want {
+			t.Errorf("%s: HTMLToText(%q) = %q, want %q", c.name, c.in, got, c.want)
+		}
+	}
+	// The text/plain part is kept as written: only HTML bodies are converted.
+	raw := "From: a@client.test\r\nTo: support@msp.test\r\nSubject: s\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nUse <b> for bold & x < y.\r\n"
+	in, err := Parse([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if in.Text != "Use <b> for bold & x < y." {
+		t.Errorf("plain text part changed: %q", in.Text)
+	}
+}

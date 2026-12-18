@@ -235,15 +235,23 @@ var (
 	htmlTag    = regexp.MustCompile(`(?s)<[^>]*>`)
 	blankLines = regexp.MustCompile(`\n[ \t]*\n([ \t]*\n)+`)
 	spaces     = regexp.MustCompile(`[ \t\x{00a0}]+`)
+	// tagStart is a "<" that HTML, and so Markdown, would read as the start of a tag, comment, or declaration.
+	tagStart = regexp.MustCompile(`<([A-Za-z/!?])`)
 )
 
 // HTMLToText turns an HTML email body into readable plain text.
+//
+// Ticket text is shown as Markdown, which passes HTML through. A "<" that the email showed as text (written
+// "&lt;div ...&gt;" in its HTML) therefore stays "&lt;" when a tag could start there: Markdown shows it as "<", and
+// the sender's text cannot turn into live markup in the ticket. Other entities, and a "<" before a space or digit
+// ("a < b"), are decoded as usual.
 func HTMLToText(s string) string {
 	s = htmlDrop.ReplaceAllString(s, "")
 	s = htmlBreak.ReplaceAllString(s, "\n")
 	s = htmlItem.ReplaceAllString(s, "\n- ")
 	s = htmlTag.ReplaceAllString(s, "")
 	s = html.UnescapeString(s)
+	s = tagStart.ReplaceAllString(s, "&lt;$1")
 	s = normalizeNewlines(s)
 	lines := strings.Split(s, "\n")
 	for i, l := range lines {
