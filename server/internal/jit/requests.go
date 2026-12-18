@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"regexp"
 	"slices"
 	"strconv"
@@ -891,6 +892,24 @@ func (m *module) issueAndReport(ctx context.Context, requestID, decisionID int64
 	}
 	return "", nil
 }
+
+// auditIssued records a technician action that asks the grant issuer once the issuer has answered (review A2-30):
+// action with done when a grant was issued, or action+"_refused" with tried and the reason when none was.
+func (m *module) auditIssued(r *http.Request, action, entityType string, id any, clientID int64, done, tried string, err error) {
+	if err == nil {
+		m.a.Audit(r, action, entityType, id, clientID, done)
+		return
+	}
+	why := "the grant could not be issued"
+	var ref *refusal
+	if errors.As(err, &ref) && ref.Message != "" {
+		why = ref.Message
+	}
+	m.a.Audit(r, action+"_refused", entityType, id, clientID, tried+"; refused: "+why)
+}
+
+// refusedWith is a refusal carrying only its message, for auditIssued.
+func refusedWith(msg string) error { return &refusal{Message: msg} }
 
 // failApproved cancels an approved request whose grant could not be issued; failed marks a failure rather than a
 // cancellation (contract 2 has no "failed" request state).

@@ -245,11 +245,16 @@ func (m *module) startTechmode(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	m.a.Audit(r, "jit.techmode_start", "jit_techmode_lease", leaseID, d.ClientID,
-		fmt.Sprintf("Started Technician Mode on %s for %d minutes", d.Hostname, minutes))
 	m.event(ctx, deviceID, d.ClientID, requestID, "techmode.started", techActor(u), map[string]any{"lease_id": uid, "minutes": minutes,
 		"items": items, "convenience": in.Convenience})
 	refusal, err := m.issueAndReport(ctx, requestID, decisionID)
+	auditErr := err
+	if refusal != "" {
+		auditErr = refusedWith(refusal)
+	}
+	m.auditIssued(r, "jit.techmode_start", "jit_techmode_lease", leaseID, d.ClientID,
+		fmt.Sprintf("Started Technician Mode on %s for %d minutes", d.Hostname, minutes),
+		fmt.Sprintf("Asked to start Technician Mode on %s for %d minutes", d.Hostname, minutes), auditErr)
 	if refusal != "" {
 		_, _ = m.a.DB.Exec(ctx, `update jit_techmode_leases set state = 'ended', ended_at = now(), end_reason = $2 where id = $1`, leaseID, "refused: "+refusal)
 		m.closeEndedTechmode(ctx, deviceID)

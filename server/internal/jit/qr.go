@@ -408,13 +408,14 @@ func (m *module) approveQR(w http.ResponseWriter, r *http.Request) error {
 		m.a.Audit(r, "jit.qr_wrong_code", "jit_qr_challenge", id, clientID, "Typed a wrong match code for a temporary sign-in")
 		return &httpx.Error{Status: http.StatusUnprocessableEntity, Code: "match_code", Message: "the code does not match the one on the screen, or the request expired"}
 	}
-	m.a.Audit(r, "jit.qr_approve", "jit_qr_challenge", id, clientID, "Approved a temporary technician sign-in ("+surface+")")
-	if takeover {
-		m.a.Audit(r, "jit.qr_unlock_takeover", "jit_qr_challenge", id, clientID, "Unlocked another technician's temporary sign-in (admin access security)")
-	}
 	m.event(ctx, deviceID, clientID, 0, "qr.approved", techActor(u), map[string]any{"challenge_id": id, "decision_id": decisionID, "surface": surface})
 	refusalMsg := ""
 	_, err = m.issuer.Issue(ctx, decisionID)
+	m.auditIssued(r, "jit.qr_approve", "jit_qr_challenge", id, clientID, "Approved a temporary technician sign-in ("+surface+")",
+		"Tried to approve a temporary technician sign-in ("+surface+")", err)
+	if takeover && err == nil {
+		m.a.Audit(r, "jit.qr_unlock_takeover", "jit_qr_challenge", id, clientID, "Unlocked another technician's temporary sign-in (admin access security)")
+	}
 	var ref *refusal
 	switch {
 	case errors.As(err, &ref):

@@ -196,6 +196,23 @@ func TestDeviceDrivenEvents(t *testing.T) {
 		"kind": "app", "action": "deny", "match": map[string]any{"sha256": []string{strings.Repeat("ab", 32)}}}}); st != 403 {
 		t.Fatalf("simulating a rule for every client as a limited technician: %d %v", st, res)
 	}
+
+	// A2-30: a renewal the issuer refuses is audited as refused, never as done.
+	var leaseRow int64
+	must(a.DB.QueryRow(ctx, `insert into jit_leases(lease_uid, client_id, device_id, kind, state, route, started_at, deadline)
+		values($1, $2, $3, 'app', 'active', 'managed_launch', now(), now() + interval '30 minutes') returning id`,
+		newUUID(), clientID, deviceID).Scan(&leaseRow))
+	renewer := *other
+	renewer.ID = ownerID
+	if st, res := call(t, m.renewLease, &renewer, "POST", map[string]string{"id": fmt.Sprint(leaseRow)}, map[string]any{"minutes": 5}); st != 409 {
+		t.Fatalf("renewing a lease the issuer refuses: %d %v", st, res)
+	}
+	var done, refusedAudit int
+	must(a.DB.QueryRow(ctx, `select count(*) filter (where action = 'jit.renew'), count(*) filter (where action = 'jit.renew_refused')
+		from audit_log where entity_type = 'jit_lease' and entity_id = $1::text`, fmt.Sprint(leaseRow)).Scan(&done, &refusedAudit))
+	if done != 0 || refusedAudit != 1 {
+		t.Fatalf("renewal audit: done %d, refused %d", done, refusedAudit)
+	}
 }
 
 func must2(_ any, err error) {

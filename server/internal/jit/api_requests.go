@@ -1045,10 +1045,11 @@ func (m *module) renewLease(w http.ResponseWriter, r *http.Request) error {
 		Scan(&decisionID); err != nil {
 		return err
 	}
-	m.a.Audit(r, "jit.renew", "jit_lease", id, clientID, fmt.Sprintf("Renewed admin access lease for %d minutes", in.Minutes))
 	m.event(ctx, deviceID, clientID, deref(requestID), "lease.renew_requested", techActor(u), map[string]any{"lease_row": id, "minutes": in.Minutes,
 		"decision_id": decisionID})
 	_, err = m.issuer.Issue(ctx, decisionID)
+	m.auditIssued(r, "jit.renew", "jit_lease", id, clientID, fmt.Sprintf("Renewed admin access lease for %d minutes", in.Minutes),
+		fmt.Sprintf("Asked to renew admin access lease for %d minutes", in.Minutes), err)
 	var ref *refusal
 	if errors.As(err, &ref) {
 		if ref.adminOff {
