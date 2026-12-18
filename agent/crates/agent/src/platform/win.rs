@@ -1201,6 +1201,13 @@ pub fn open_without_waiting(path: &Path, how: NoWaitOpen) -> io::Result<std::fs:
 /// anything larger than `max_bytes`. The open never waits on an opportunistic
 /// lock the user holds for longer than a moment (see [`open_without_waiting`]).
 pub fn read_untrusted_file(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+    read_untrusted_file_owned(path, max_bytes, false).map(|(data, _)| data)
+}
+
+/// [`read_untrusted_file`], plus the SID of the file's owner read from the same handle (B-11): the account a file
+/// is charged to is the owner of the very file whose content was read, not of whatever the name leads to a moment
+/// later. `with_owner` false skips the owner (an empty string).
+pub fn read_untrusted_file_owned(path: &Path, max_bytes: u64, with_owner: bool) -> io::Result<(Vec<u8>, String)> {
     use std::io::Read;
     let file = open_without_waiting(
         path,
@@ -1229,12 +1236,54 @@ pub fn read_untrusted_file(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
     if size > max_bytes {
         return Err(io::Error::other("file is too large"));
     }
+    let owner = if with_owner { owner_of_handle(handle)? } else { String::new() };
     let mut data = Vec::with_capacity(size as usize);
     file.take(max_bytes + 1).read_to_end(&mut data)?;
     if data.len() as u64 > max_bytes {
         return Err(io::Error::other("file is too large"));
     }
-    Ok(data)
+    Ok((data, owner))
+}
+
+/// The SID of a file's owner, read without waiting for anyone who holds the file (B-08): the open asks for
+/// `READ_CONTROL` only, which no opportunistic lock holds up, and refuses a link in place of the file.
+pub fn file_owner_sid_no_wait(path: &Path) -> io::Result<String> {
+    let file = open_without_waiting(
+        path,
+        NoWaitOpen {
+            access: READ_CONTROL,
+            share: FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            folders: false,
+            as_itself: true,
+            patience: std::time::Duration::from_millis(200),
+        },
+    )?;
+    owner_of_handle(std::os::windows::io::AsRawHandle::as_raw_handle(&file) as HANDLE)
+}
+
+/// The SID of the owner of an open file (the handle needs `READ_CONTROL`, which `GENERIC_READ` includes).
+fn owner_of_handle(handle: HANDLE) -> io::Result<String> {
+    let mut owner: PSID = null_mut();
+    let mut sd: PSECURITY_DESCRIPTOR = null_mut();
+    // SAFETY: `owner` points into `sd`, which is freed after the SID is copied to a string.
+    unsafe {
+        let status = GetSecurityInfo(
+            handle,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut sd,
+        );
+        if status != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
+        let result = sid_to_string(owner);
+        LocalFree(sd);
+        result
+    }
 }
 
 /// A text that identifies one file as it is now: volume, file record, size, and time of the last

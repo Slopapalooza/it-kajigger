@@ -1027,7 +1027,16 @@ when a session appears). It never talks to the server. It exchanges files with t
   `{ "subject", "description", "user_name", "user_email", "phone", "screenshot": "<uuid>.png" | null }`, with the image beside it.
   The service uploads the request (limit 10 MiB, it treats every field as untrusted), then writes
   `<uuid>.result.json` `{ "ok": true, "number": 1007 }` or `{ "ok": false, "error": "..." }` and deletes the request
-  files (a file the user still has open is left, and removed by a later cleanup).
+  files (a file the user still has open is left, and removed by a later cleanup). The service never waits on a file a
+  user holds (agent 0.1.42 and later): a result is written under a temporary name and moved in without replacing
+  anything, a file already under the result's name is removed first without waiting (when it cannot be, that answer
+  is skipped), and each piece of file work is given up after 30 seconds. Answered requests are remembered in the
+  private data folder for 8 days, so a request file that stays is never sent twice and costs no work; each scan
+  starts after the request the previous one stopped at, so no set of requests can take every scan. The account a
+  request counts against is the owner of the request file, read from the same handle as its content; a request whose
+  owner cannot be read is refused. Any other name in the folder (not a request, a result, or the screenshot of a
+  waiting request) is removed an hour after the service first saw it, whatever its time stamps say; results after a
+  day.
   The tray shows the ticket number and deletes the result file. Requests wait in the spool while the agent is offline,
   for at most 7 days (`the request waited too long and was not sent`). The service cleans each text and cuts it:
   subject 200 characters (required), description 10,000, name 100 (`Unknown user` when empty), phone 40; an email

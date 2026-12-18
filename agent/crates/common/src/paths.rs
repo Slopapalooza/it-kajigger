@@ -228,6 +228,10 @@ impl Paths {
     pub fn help_quota_file(&self) -> PathBuf {
         self.data_dir.join("help-quota.json")
     }
+    /// Help requests already answered, so one whose file could not be removed is never sent twice (B-09).
+    pub fn help_answered_file(&self) -> PathBuf {
+        self.data_dir.join("help-answered.json")
+    }
     pub fn snmp_relay_file(&self) -> PathBuf {
         self.data_dir.join("snmp-relay.json")
     }

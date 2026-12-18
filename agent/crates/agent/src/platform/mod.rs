@@ -83,8 +83,8 @@ pub fn arch() -> &'static str {
 
 #[cfg(windows)]
 pub use win::{
-    check_trusted_folder, delete_on_reboot, ensure_account_folders, file_owner_sid, grant_file_to_sid, is_elevated,
-    is_system, kill_process, kill_process_if, last_user, machine_id, network_totals, on_fixed_drive, protect, read_untrusted_file,
+    check_trusted_folder, delete_on_reboot, ensure_account_folders, file_owner_sid, file_owner_sid_no_wait, grant_file_to_sid, is_elevated,
+    is_system, kill_process, kill_process_if, last_user, machine_id, network_totals, on_fixed_drive, protect, read_untrusted_file, read_untrusted_file_owned,
     reboot_pending, restrict_dir, restrict_file_private, time_zone, trusted_program_path, unprotect, user_sessions,
 };
 
@@ -198,8 +198,14 @@ mod other {
     pub fn file_owner_sid(_path: &Path) -> io::Result<String> {
         unsupported()
     }
+    pub fn file_owner_sid_no_wait(_path: &Path) -> io::Result<String> {
+        unsupported()
+    }
     pub fn grant_file_to_sid(_path: &Path, _sid: &str, _allow_delete: bool) -> io::Result<()> {
         unsupported()
+    }
+    pub fn read_untrusted_file_owned(path: &Path, max_bytes: u64, _with_owner: bool) -> io::Result<(Vec<u8>, String)> {
+        read_untrusted_file(path, max_bytes).map(|d| (d, "local".to_string()))
     }
     pub fn read_untrusted_file(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
         let meta = std::fs::symlink_metadata(path)?;
