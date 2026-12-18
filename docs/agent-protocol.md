@@ -85,8 +85,12 @@ Maximum frame size is 4 MiB. Unknown `type` values and unknown fields must be ig
 logs a warning naming the type, never the content. The agent sends nothing larger than 4 MiB, and a frame it cannot
 write within 30 seconds plus one second per 4 KiB ends the connection (it reconnects with the usual backoff).
 
-The agent reconnects with exponential backoff (2 s doubling to 5 min, with jitter). If no frame arrives for
-3 heartbeat intervals, either side closes the connection.
+The agent reconnects with exponential backoff (2 s doubling to 5 min, with jitter). The delay starts over at 2 s only
+after a connection that stayed up for a minute past its `welcome`, or that the agent itself ended on purpose (a move
+to another address, a reconnect to announce the JIT module); an enrollment, or a connection that is welcomed and then
+dropped, does not reset it (agent 0.1.42 and later). If no frame arrives for 3 heartbeat intervals (on the agent's side
+at least 90 seconds, above the server's 30-second ping interval), either side closes the connection. The inventory a
+connection started ends with it.
 
 ### 2.1 Agent to server
 
