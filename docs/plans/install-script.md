@@ -2,7 +2,8 @@
 
 Date: 2026-12-18. Status: **built and tested on branch `claude/install-script`, in containers and on a Rocky Linux VM
 with SELinux and firewalld (section 9). The maintainer answered the plan's questions on 2026-12-18 with the
-recommendations (section 10) and merges it to `main` shortly before a release.** Written against `main` at 09ca6a1f
+recommendations (section 10) and merges it to `main` shortly before a release. Round 2 (optional steps: the first
+administrator, Let's Encrypt, ITKJ Remote, NetBox) is proposed in section 11 and waits for answers.** Written against `main` at 09ca6a1f
 (server 0.1.21); the tests installed 0.1.21 and 0.1.22.
 
 ## 1. What it does
@@ -249,3 +250,108 @@ The maintainer answered all three questions on 2026-12-18 with the recommended c
    (section 9).
 3. **Releases attach the script.** The `release.yml` change stays on this branch and merges together with the script
    (section 3), shortly before a release, so the README's link works from that release on.
+
+## 11. Round 2: optional setup steps (proposed 2026-12-18, not built yet)
+
+The maintainer asked for the script to offer the ITKJ Remote servers, NetBox, and a Let's Encrypt certificate during
+setup, and asked what else it should offer. This replaces decision 1 of section 10.
+
+### 11.1 How the script configures the server
+
+NetBox, remote access, and HTTPS are settings in the server's database that only a signed-in administrator can
+change. So the script first offers to **create the first administrator**. It asks for the fields the first-run page
+asks for (name, email, password typed twice without echo, company name, one organization or an MSP) and sends them to
+the server's own first-run API on `127.0.0.1`. It uses that session for the steps below, through the API the
+Administration pages use, so the server's own checks apply, and signs out at the end.
+
+This also closes the first-run page at once. Today it stays open to whoever reaches it first until someone creates the
+administrator.
+
+- The password and the session cookie go to `curl` through files in the script's private temporary folder, never on a
+  command line, in the log, or on screen.
+- Not offered with `--master-key-file` (a restore): an administrator closes the first-run page's "Restore a backup".
+- Unattended: `--admin-name`, `--admin-email`, `--admin-password-file`, `--company`, `--mode single|msp`.
+- Declined: the script still does the host parts (containers, firewall) and the summary lists what to enter in
+  Administration.
+
+### 11.2 Let's Encrypt: now or later
+
+Asked only with `--https builtin` (behind a reverse proxy, the proxy holds the certificate). The default is "now"
+unless the DNS check (section 6) found that the name does not resolve.
+
+"Now" shows the link to Let's Encrypt's terms and asks the person to agree, asks for an optional contact email, saves
+the HTTPS settings, runs the server's setup check (ports 80 and 443 from outside; a failed probe is a warning, as in
+Administration), does a test run against Let's Encrypt's staging service, gets the real certificate, and switches the
+server address to https. The switch request goes to `https://<name>` pinned to `127.0.0.1`, so it proves the server
+answers that name with the new certificate, which the server requires before it switches. If a step fails, the server
+stays on http, the summary says where it stopped, and Administration > HTTPS takes over from there. The summary also
+prints the undo (`docker compose exec kajigger /app/kajigger https off`).
+
+Unattended: `--letsencrypt now|later`, `--letsencrypt-email`, `--agree-letsencrypt-terms`.
+
+### 11.3 ITKJ Remote servers on this host
+
+The question defaults to yes. `--yes` alone does not build them (the build takes about 12 minutes); unattended
+installs pass `--remote yes`.
+
+- The script downloads the release tag's `remote/server` folder from GitHub (the way it already gets
+  `docker-compose.yml`) into `/opt/itkj/remote`, writes its `.env` (`ITKJ_PUBLIC_HOST` = the host name,
+  `ITKJ_SERVER_URL` = the server on this host), builds the image there, and starts hbbs and hbbr. The image is never
+  pushed anywhere, as `remote/server/README.md` requires.
+- It mounts `data/id_ed25519.pub` into the server (`KAJIGGER_REMOTE_KEY_FILE`, in `docker-compose.override.yml`),
+  opens 21115-21117/tcp and 21116/udp when the firewall answer is yes, and, with the administrator session, turns
+  remote access on with the rendezvous and relay addresses.
+- Updates: the server's one-click updates do not rebuild these. Running the script again rebuilds them when the
+  installed release's `remote/server` differs from the one built (the script keeps a checksum of what it built).
+- These files come from the tag over HTTPS like `docker-compose.yml`; they are not in the signed `release.json`.
+- The build needs memory: see 11.5 for the swap file.
+
+### 11.4 NetBox
+
+Three answers: connect an existing NetBox, install one on this host, or not now.
+
+- **Existing:** the script asks for its URL and an API token (hidden), tests them with the server's own connection
+  test, and saves them. The server seals the token like any stored secret.
+- **On this host:** the NetBox Docker project at a pinned release (5.1.2, NetBox 4.7) in `/opt/itkj/netbox`, Compose
+  project `itkj-netbox`. The script generates NetBox's secrets (secret key, token pepper, database and two Redis
+  passwords) into its env files (mode 600). It creates a NetBox superuser `admin` with a generated password, which it
+  shows once with the master key, and an API token that goes straight to IT-Kajigger and is removed from the env files
+  after the first start. IT-Kajigger reaches NetBox over a private Docker network (`http://netbox:8080`). NetBox's own
+  web page listens on `127.0.0.1:8000` only, reached through an SSH tunnel or put behind a reverse proxy, never
+  published over plain http.
+- What it costs: about 1.5 GB more memory (the tests will measure it). IT-Kajigger's backups and one-click updates do
+  not cover NetBox, so the script adds a nightly dump of NetBox's database into `/opt/itkj/netbox/backups` (14 kept),
+  and the summary gives NetBox's update steps.
+
+### 11.5 Other optional steps
+
+Asked:
+
+- **The first administrator** (11.1): needed for the rest, and it closes the open first-run page.
+- **Automatic security updates for the host:** `unattended-upgrades` on Debian and Ubuntu, `dnf-automatic` with
+  security updates only on the RHEL family. Default yes. Docker's repositories publish no security advisories, so
+  Docker is not upgraded behind the server's back.
+- **A 2 GiB swap file**, asked only when memory is under 4 GiB and the host has no swap: the Remote build and NetBox
+  can run out of memory without it.
+
+Checked, not asked: the clock is synchronized (two-factor codes and certificates depend on it); a warning if not.
+
+Left to Administration, with a line in the summary: off-host backup copies (Administration > Server backups:
+S3-compatible storage or SFTP), outgoing email, and agent deployment. Off-host backups matter most after the master
+key, but their credentials and test belong on that page.
+
+### 11.6 Questions for the maintainer
+
+1. **The first administrator in the script.** (a) Offer it, default yes (recommended); (b) leave it to the first-run
+   page, and the script does only the host parts.
+2. **Let's Encrypt "now".** (a) Get the certificate and switch to https (recommended: nobody uses the server yet and no
+   agent is enrolled, and the switch request proves the name serves the certificate); (b) get the certificate and leave
+   the switch to Administration > HTTPS.
+3. **NetBox on this host.** (a) Offer it as in 11.4 (recommended); (b) only connect an existing NetBox this round.
+4. **Off-host backups in the script.** (a) Not this round; the summary points to Administration > Server backups
+   (recommended); (b) ask for S3 or SFTP details and test them.
+5. **Host security updates and the swap file.** (a) Offer both (recommended); (b) neither.
+6. **Tests.** Containers cover the questions and the files. The Remote build, NetBox, and the administrator API need a
+   real host: (a) one fresh Ubuntu 24.04 lab VM, 4 cores, 8 GiB, about two hours, deleted afterward (recommended);
+   (b) no VM. A real Let's Encrypt certificate needs a public name with ports 80 and 443 reaching the host, which the
+   lab does not have: the VM run tests the path up to the certificate request and the fallback when it fails.
