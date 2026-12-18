@@ -1938,8 +1938,10 @@ and in the backup product.
 
 **What is forwarded.** A packet is kept when it is at most 16 KiB, starts with an ASN.1 SEQUENCE (`0x30`, as every
 SNMP message does), comes from a sender in `allow` (IPv4-mapped IPv6 addresses count as IPv4), and fits within 50
-packets a second. Everything else is counted as `dropped`. Kept packets wait in memory for
-an approved connection, at most 500 (the oldest go first); a restart of the agent loses them. A trap that was on its
+packets a second, at most 25 of them from one sender (agent 0.1.42 and later; before, 50 for all senders together).
+Everything else is counted as `dropped`. Kept packets wait in memory for an approved connection, at most 500; when
+the queue is full, the oldest trap of the sender with the most traps queued goes (from agent 0.1.42; before, the
+oldest of all), so one sender that floods does not push out the others' traps. A restart of the agent loses them. A trap that was on its
 way when the connection dropped goes back to the front of the queue (`queued`) and is sent first once the
 connection is back. While connected, a trap the connection does not take within five seconds is lost and counted
 as `dropped`, not `forwarded`.
@@ -1947,6 +1949,8 @@ as `dropped`, not `forwarded`.
 `allow` and the firewall rule judge a packet by its UDP source address only. Anyone on the network who can send
 packets with a forged source address can therefore inject traps that the server records as coming from an allowed
 sender; the community string, which the server checks and SNMP v1/v2c sends in the clear, is the only other check.
+A trap is only as trustworthy as its source address: name the backup servers as single hosts, not as a subnet that
+also holds the relay device or other computers users control.
 In `snmp_trap`, `source` is the source address as received and `received_at` is the agent's clock.
 
 **`snmp_trap`** (agent to server), one per trap:
