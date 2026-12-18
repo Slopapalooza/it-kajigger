@@ -81,7 +81,7 @@ pub fn send_state(shared: &Shared, core: &mut Core) {
         "leases": leases,
         "supervisor": core.supervisor,
         "key_status": serde_json::to_value(core.file.key_status).unwrap_or(Value::Null),
-        "journal": if core.journal.healthy() { "ok" } else { "unavailable" },
+        "journal": if core.journal.healthy() && !core.journal.state().rebuilt_this_boot() { "ok" } else { "unavailable" },
         "draining": core.draining,
         "outbox_pending": core.outbox.len(),
     });

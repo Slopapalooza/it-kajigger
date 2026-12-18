@@ -1084,6 +1084,17 @@ written stops all new privileged work (design 16.3). The supervisor reads the jo
 running. Temporary accounts are named `itkjjit_` plus 8 random lowercase hex characters, carry the comment
 `ITKJ JIT temporary account <lease_id>`, and are listed in the journal before they are created.
 
+Damage never stops the closing of leases. A journal with damaged lines, or whose snapshot (`broker.snap`) is
+damaged, missing, or older than its logs (disk damage, a quarantine, a deleted file), is read from what is left:
+the supervisor and the sweep apply every record of both logs whatever its generation and close every lease they
+name that is due. The broker starts all the same, rebuilds the journal from that read, and raises a
+`journal_repaired` event. When the damage may have lost records of the current boot (a grant consumed before it
+could look unused), the event is `critical` and new privileged work is refused with `journal_unavailable` until the
+device restarts; closures go on. Leases the lost snapshot held are found by their accounts' registry markers: the
+sweep, and the supervisor once the journal has stayed damaged or unreadable for a minute, close every product
+account a marker proves (failing closed, so such a lease may end early). A running broker writes a deleted
+snapshot again from memory within seconds.
+
 ## 3. Local pipes
 
 Framing on every pipe: a 4-byte little-endian length, then that many bytes of UTF-8 JSON. Limits: 64 KiB on the UI and

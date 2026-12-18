@@ -796,7 +796,7 @@ mod tests {
         let n = now();
         let dir = crate::store::test_dir("grant-revoked-first");
         {
-            let (mut j, _) = Journal::open(&dir, false).unwrap();
+            let (mut j, _) = Journal::open(&dir, false, "boot-a").unwrap();
             assert!(!j.state().is_consumed(GID, "") && j.state().leases.is_empty());
             j.append(Rec::RevokeGrant {
                 grant_id: GID.into(),
@@ -805,7 +805,7 @@ mod tests {
             .unwrap();
         }
         // The broker restarts before the grant frame arrives.
-        let (j, _) = Journal::open(&dir, false).unwrap();
+        let (j, _) = Journal::open(&dir, false, "boot-a").unwrap();
         let st = j.state();
         let check = |v: &Value| f.check_with(v, &n, &|id, no| st.is_consumed(id, no), &|id| st.is_revoked(id));
         assert_eq!(check(&grant_json(&n)).err(), Some(GrantReject::Revoked));
