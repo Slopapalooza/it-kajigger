@@ -749,9 +749,22 @@ if ($installed -and -not $Force) {
 }
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 $server = '{{SERVER}}'
-$dir = Join-Path $env:TEMP ('itkj-' + [guid]::NewGuid().ToString('N'))
+$admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if (-not $admin) { throw 'Run this command in an elevated PowerShell (Run as administrator), or as SYSTEM.' }
+# The downloads are staged in a new folder that only SYSTEM and Administrators can use, never in the temporary folder: run
+# as SYSTEM (a startup script, a scheduled task) that is C:\Windows\Temp, where any user may add files, and a DLL
+# placed beside the agent would be loaded into it.
+$dir = Join-Path $env:ProgramFiles ('ITKJ-Install-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $dir | Out-Null
 try {
+    $acl = New-Object System.Security.AccessControl.DirectorySecurity
+    $acl.SetAccessRuleProtection($true, $false)
+    foreach ($sid in 'S-1-5-18', 'S-1-5-32-544') {
+        $who = New-Object System.Security.Principal.SecurityIdentifier($sid)
+        $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($who, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow')))
+    }
+    Set-Acl -LiteralPath $dir -AclObject $acl
+    if (@(Get-ChildItem -LiteralPath $dir -Force).Count -ne 0) { throw "Something was added to the staging folder $dir before it was closed to users; nothing was installed." }
     foreach ($component in 'agent', 'tray') {
         $out = Join-Path $dir "itkj-$component.exe"
         try {
