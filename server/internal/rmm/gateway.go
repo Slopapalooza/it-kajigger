@@ -626,15 +626,27 @@ func (m *module) agentTicket(w http.ResponseWriter, r *http.Request) error {
 		return httpx.BadRequest("subject is required")
 	}
 	userName, email, phone := clip(r.FormValue("user_name"), 200), clip(r.FormValue("user_email"), 200), clip(r.FormValue("phone"), 60)
+	ctx := r.Context()
+	if err := m.helpRequestBudget(ctx, dev.ID, dev.ClientID); err != nil {
+		return err
+	}
+	// The address is what the user typed. Store it only when it is one plain, valid address; otherwise keep the text in
+	// the footer so a technician still sees it.
+	typedEmail := ""
+	if email != "" && !validRequesterEmail(email) {
+		typedEmail, email = email, ""
+	}
 	details := clip(r.FormValue("description"), 20000)
-	details += "\n\n---\nSubmitted from the IT-Kajigger tray on **" + dev.Hostname + "**"
+	details += "\n\n---\nSubmitted from the IT-Kajigger tray on **" + markdownText(dev.Hostname) + "**"
 	if userName != "" {
-		details += " by " + userName
+		details += " by " + markdownText(userName) + " (name typed by the user)"
+	}
+	if typedEmail != "" {
+		details += "; email typed: " + markdownText(typedEmail) + " (not a valid address, not stored)"
 	}
 	if phone != "" {
-		details += " (phone " + phone + ")"
+		details += " (phone " + markdownText(phone) + ")"
 	}
-	ctx := r.Context()
 	id, number, err := psa.CreateTicket(ctx, m.a, psa.TicketInput{ClientID: dev.ClientID, DeviceID: dev.ID, Subject: subject, Details: details,
 		Source: "agent", RequesterName: userName, RequesterEmail: email})
 	if err != nil {

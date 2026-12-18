@@ -968,7 +968,7 @@ touches the firewall. Scripts still run, as the user who started the agent, exce
 | `POST /agent/v1/enroll` | deployment ID or enrollment token in body | section 1 |
 | `GET /agent/v1/ws` | device key | section 2 |
 | `GET /agent/v1/whoami` | device key | `{ "device_id": 42 }`: the device the key belongs to. Agents call it at a new server address before they move there (section 2.5). `401` as for the WebSocket. |
-| `POST /agent/v1/tickets` | device key | Help request from the tray. `multipart/form-data` with fields `subject`, `description`, `user_name`, `user_email` (optional), `phone` (optional) and an optional file part `screenshot` (PNG or JPEG, at most 10 MiB). Response: `{ "ticket_id": 7, "number": 1007 }`. The server keeps at most 300 bytes of `subject`, 20,000 of `description`, 200 of `user_name` and of `user_email`, and 60 of `phone`; text outside ASCII takes more than one byte a character, so it can end up shorter than the agent's limits (section 7). |
+| `POST /agent/v1/tickets` | device key | Help request from the tray. `multipart/form-data` with fields `subject`, `description`, `user_name`, `user_email` (optional), `phone` (optional) and an optional file part `screenshot` (PNG or JPEG, at most 10 MiB). Response: `{ "ticket_id": 7, "number": 1007 }`. The server keeps at most 300 bytes of `subject`, 20,000 of `description`, 200 of `user_name` and of `user_email`, and 60 of `phone`; text outside ASCII takes more than one byte a character, so it can end up shorter than the agent's limits (section 7). A `user_email` that is not one plain valid address is not stored as the requester; it is shown in the ticket text instead. The server also limits help requests on its own: at most 30 an hour and 100 a day from one device, and 500 a day for all devices of a client; over a limit it answers `429` with `code` `rate_limited` and creates nothing, and the agent keeps the request and tries again later. |
 | `GET /agent/v1/download/{component}?os=&arch=&version=` | none | A build file: `agent`, `tray`, `remote` (the ITKJ Remote installer for devices), `viewer` (ITKJ Remote Viewer for technicians), or one of the JIT admin module's programs `jit_broker`, `jit_ui`, `jit_credprov` (the last is a DLL, served as `itkj_jit_credprov.dll`), with `X-Kajigger-Version` and `X-Kajigger-SHA256` headers. Without `version`, the newest published build, skipping an agent build whose rollout has halted (what the install script uses); with it, exactly that version (what updates use) or `404`. `404` too when no build is published. |
 | `GET /agent/v1/library/{version_id}` | device key | A library file's content, with `X-Kajigger-SHA256` and `Range` support (section 15.4). `403` `not_in_scope`, `404`. |
 | `GET /agent/v1/install.ps1` | none | Bootstrap script: downloads the agent and runs `itkj-agent.exe install --server <url> --deploy <deployment ID>`. Takes `-Deploy` (or `-Token` for an enrollment token), `-AllowHttp`, and `-Force`. Where the agent's service (`ITKJEndpointAgent`, or `KajiggerAgent` from before the rename) already exists, the script says so and returns without downloading or changing anything; `-Force` installs anyway, which replaces the agent and enrolls it again. |
@@ -1012,7 +1012,13 @@ when a session appears). It never talks to the server. It exchanges files with t
   each account (the owner of the request file), and the count survives a restart of the service or the device;
   further ones get `{ "ok": false, "error": "too many help requests
   were sent from this account in the last hour; please wait a while or contact support another way" }`. The name,
-  email, and phone are what the user typed; the agent does not check them against the account.
+  email, and phone are what the user typed; neither the agent nor the server checks them against the Windows
+  account, so a user of a shared computer can type a colleague's name and email. The server treats them as a
+  claim: the ticket text says the name was typed, typed values are escaped so they show as written, and an email
+  that matches a contact of the client links the ticket to that contact, which a technician should keep in mind
+  before acting on a request that asks for account changes. The new-ticket acknowledgement is mailed to the typed
+  address only when it is a contact of the client or has the email domain of one, and at most 10 times an hour for
+  one device.
 
 Tray menu: **Request support...** (form with subject, description, name, email, phone, and an "Attach a
 screenshot" option that captures all monitors before the form opens), **About** (device name, agent version,

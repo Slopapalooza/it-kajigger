@@ -4,11 +4,13 @@ package rmm
 
 import (
 	"context"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
 
 	"kajigger/internal/db"
+	"kajigger/internal/httpx"
 )
 
 // reviewDevices makes n approved test devices for the first client and removes them (and what hangs off them)
@@ -97,5 +99,27 @@ func TestGhostStateBoundToDevice(t *testing.T) {
 		}
 	default:
 		t.Fatal("the owning device's answer did not reach the open")
+	}
+}
+
+// TestHelpRequestBudget: the server refuses help requests over the per-device hourly limit with 429 (B-04).
+func TestHelpRequestBudget(t *testing.T) {
+	requireTestDB(t)
+	ctx := context.Background()
+	a := testApp
+	clientID, ids := reviewDevices(t, 1)
+	m := &module{a: a, hub: newHub(), policies: &policyCache{m: map[int64]cachedPolicy{}}, ghost: newGhostState()}
+	if err := m.helpRequestBudget(ctx, ids[0], clientID); err != nil {
+		t.Fatalf("first request refused: %v", err)
+	}
+	if _, err := a.DB.Exec(ctx, `insert into tickets(client_id, device_id, subject, status, priority, source)
+		select $1, $2, 'flood '||g, 'new', 'medium', 'agent' from generate_series(1, $3::int) g`,
+		clientID, ids[0], helpRequestsPerDeviceHour); err != nil {
+		t.Fatal(err)
+	}
+	err := m.helpRequestBudget(ctx, ids[0], clientID)
+	he, ok := err.(*httpx.Error)
+	if !ok || he.Status != http.StatusTooManyRequests {
+		t.Fatalf("want 429, got %v", err)
 	}
 }
