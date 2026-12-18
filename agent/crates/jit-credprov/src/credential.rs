@@ -56,6 +56,10 @@ pub struct Credential {
     timer: Cell<usize>,
     /// What was last pushed to LogonUI.
     shown: RefCell<Option<View>>,
+    /// The QR text (`Some(None)`: the logo) of the last tile bitmap LogonUI was given, by `SetFieldBitmap` or
+    /// `GetBitmapValue`. Unlike `shown`, `Advise` keeps it (D3-14): a new bitmap, which LogonUI keeps for its
+    /// lifetime, is made only when the code changed, not each time the lock screen advises again.
+    bitmap_qr: RefCell<Option<Option<String>>>,
 }
 
 impl Credential {
@@ -74,6 +78,7 @@ impl Credential {
             provider_events: RefCell::new(None),
             timer: Cell::new(0),
             shown: RefCell::new(None),
+            bitmap_qr: RefCell::new(None),
         }
     }
 
@@ -162,7 +167,7 @@ impl Credential {
             let events = self.events.borrow().clone();
             if let Some(ev) = events {
                 let old = self.shown.borrow().clone();
-                push(&ev, me, &view, old.as_ref());
+                push(&ev, me, &view, old.as_ref(), &self.bitmap_qr);
             }
             *self.shown.borrow_mut() = Some(view);
         }
@@ -192,6 +197,11 @@ impl Drop for Credential {
     }
 }
 
+/// Whether LogonUI needs a new tile bitmap (pure): it was never given one, or the one it has shows another code.
+fn bitmap_needed(given: Option<&Option<String>>, qr: &Option<String>) -> bool {
+    given != Some(qr)
+}
+
 fn tile_changed(view: &View, shown: &Option<View>) -> bool {
     shown.as_ref() != Some(view)
 }
@@ -205,15 +215,23 @@ fn field_state(s: Show) -> CREDENTIAL_PROVIDER_FIELD_STATE {
 }
 
 /// Sends LogonUI the fields that differ from what it shows.
-fn push(ev: &ICredentialProviderCredentialEvents, me: &ICredentialProviderCredential, v: &View, old: Option<&View>) {
+fn push(
+    ev: &ICredentialProviderCredentialEvents,
+    me: &ICredentialProviderCredential,
+    v: &View,
+    old: Option<&View>,
+    bitmap_qr: &RefCell<Option<Option<String>>>,
+) {
     for fid in 0..FIELD_COUNT {
         if fid == FID_LOGO {
-            if old.map(|o| &o.qr) != Some(&v.qr) {
+            if bitmap_needed(bitmap_qr.borrow().as_ref(), &v.qr) {
                 if let Some(bmp) = tile_bitmap(v) {
                     // SAFETY: LogonUI's events interface on its own thread. The bitmap is not deleted afterwards:
                     // whether LogonUI copies it is not documented, and deleting a handle it still uses would break
-                    // the tile. At most one bitmap per new code is left to process exit.
-                    let _ = unsafe { ev.SetFieldBitmap(me, fid, bmp) };
+                    // the tile. At most one bitmap per new code is left to process exit (`bitmap_qr`, D3-14).
+                    if unsafe { ev.SetFieldBitmap(me, fid, bmp) }.is_ok() {
+                        *bitmap_qr.borrow_mut() = Some(v.qr.clone());
+                    }
                 }
             }
             continue;
@@ -380,7 +398,10 @@ impl ICredentialProviderCredential_Impl for Credential_Impl {
             if dwfieldid != FID_LOGO {
                 return Err(E_INVALIDARG.into());
             }
-            tile_bitmap(&self.view()).ok_or_else(|| Error::from(E_NOTIMPL))
+            let view = self.view();
+            let bmp = tile_bitmap(&view).ok_or_else(|| Error::from(E_NOTIMPL))?;
+            *self.bitmap_qr.borrow_mut() = Some(view.qr.clone());
+            Ok(bmp)
         })
     }
 
@@ -513,5 +534,20 @@ impl ICredentialProviderCredential_Impl for Credential_Impl {
             }
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tile_bitmap_is_made_only_for_a_new_code() {
+        let code = Some("https://example.invalid/q/1".to_string());
+        assert!(bitmap_needed(None, &code), "never given one");
+        assert!(!bitmap_needed(Some(&code), &code), "the same code after another Advise");
+        assert!(bitmap_needed(Some(&code), &Some("https://example.invalid/q/2".into())), "Get a new code");
+        assert!(bitmap_needed(Some(&code), &None), "back to the logo");
+        assert!(!bitmap_needed(Some(&None), &None));
     }
 }
