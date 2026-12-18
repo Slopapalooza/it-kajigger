@@ -48,9 +48,12 @@ Lists leave other clients' rows out, and the record in the path (`/tickets/12`, 
 `client_id` in the query string, and a `client_id`/`client_ids` in a JSON body are checked: another client's record
 answers 403 `you do not have access to this client`. Records without a client are left out too, except global
 knowledge base articles, shared vendors, folders, and files. Permissions that act on every client at once
-(`automation.edit`, `admin`) and creating clients are not available to these technicians, and the global NetBox
-object lists are limited to shared catalog models (manufacturers, device types, ...). Administrators always have
-every client.
+(`automation.edit`, `admin`), creating clients, and changing the billing catalog every client shares (products,
+tax rates, and purchase payment methods; reading it stays open) are not available to these technicians, and the
+global NetBox object lists are limited to shared catalog models (manufacturers, device types, ...). Their purchases
+must have one of their clients, a vendor on file of that client (or a shared one), and only their clients' part
+orders; lines of other clients' part orders on a purchase they can open show no client, ticket, or price.
+Administrators always have every client.
 
 **Single sign-on** (OpenID Connect, authorization code with PKCE): the provider's redirect URI is `callback_url`.
 A technician already linked to the provider's subject signs in. Otherwise a technician with the same email is

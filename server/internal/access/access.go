@@ -150,6 +150,11 @@ var rules = compile([]struct {
 	{write, "/billing/settings", p("admin"), false},
 	{write, "/billing/stripe/**", p("admin"), false},
 	{write, "/billing/auto-billing/**", p("admin"), false},
+	// The catalog every client shares (products, tax rates, how the business pays vendors): changing it changes
+	// other clients' billing, so technicians limited to selected clients only read it.
+	{write, "/billing/products/**", p("billing.edit"), true},
+	{write, "/billing/tax-rates/**", p("billing.edit"), true},
+	{write, "/billing/purchase-payment-methods/**", p("billing.edit"), true},
 	{get, "/billing/**", p("billing.view"), false},
 	{write, "/billing/**", p("billing.edit"), false},
 

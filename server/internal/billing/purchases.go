@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -126,19 +127,23 @@ func (m *module) listPurchases(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
-func (m *module) purchaseDetail(ctx context.Context, id int64) (map[string]any, error) {
+// allowed is access.Clients of the request: for a technician limited to some clients, lines that fulfill another
+// client's part orders keep their description, quantity, and cost but not that client's name, ticket, price, or invoice.
+func (m *module) purchaseDetail(ctx context.Context, id int64, allowed []int64) (map[string]any, error) {
 	row, err := m.a.QueryMap(ctx, purchaseSelect+" where p.id = $1", id)
 	if err != nil {
 		return nil, err
 	}
-	if row["items"], err = m.a.QueryMaps(ctx, `select pi.id, pi.position, pi.product_id, pi.description, pi.quantity, pi.unit_cost, pi.amount, pi.ticket_material_id,
+	if row["items"], err = m.a.QueryMaps(ctx, `select pi.id, pi.position, pi.product_id, pi.description, pi.quantity, pi.unit_cost, pi.amount,
+			case when $2::bigint[] is null or tm.client_id = any($2) then pi.ticket_material_id end as ticket_material_id,
 			pr.name as product_name, pr.sku, pr.is_stocked,
 			tm.ticket_id, tm.status as material_status, tm.unit_price as material_unit_price, tm.billable as material_billable,
 			(select t.number from tickets t where t.id = tm.ticket_id) as ticket_number,
 			(select c.name from clients c where c.id = tm.client_id) as client_name,
 			(select i.prefix || i.number from invoices i where i.id = tm.invoice_id) as invoice_number, tm.invoice_id
-		from purchase_items pi left join products pr on pr.id = pi.product_id left join ticket_materials tm on tm.id = pi.ticket_material_id
-		where pi.purchase_id = $1 order by pi.position, pi.id`, id); err != nil {
+		from purchase_items pi left join products pr on pr.id = pi.product_id
+			left join ticket_materials tm on tm.id = pi.ticket_material_id and ($2::bigint[] is null or tm.client_id = any($2))
+		where pi.purchase_id = $1 order by pi.position, pi.id`, id, allowed); err != nil {
 		return nil, err
 	}
 	if row["receipts"], err = m.a.QueryMaps(ctx, `select f.id, f.name, f.mime, f.size, f.description, f.created_at,
@@ -154,7 +159,7 @@ func (m *module) getPurchase(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	row, err := m.purchaseDetail(r.Context(), id)
+	row, err := m.purchaseDetail(r.Context(), id, access.Clients(r))
 	if err != nil {
 		return err
 	}
@@ -397,7 +402,7 @@ func (m *module) createPurchase(w http.ResponseWriter, r *http.Request) error {
 		if err := writePurchaseItems(ctx, tx, id, items); err != nil {
 			return err
 		}
-		if err := checkPurchaseLinks(r, tx, id); err != nil {
+		if err := checkPurchaseLinks(r, tx, id, true); err != nil {
 			return err
 		}
 		if err := recalcPurchase(ctx, tx, id); err != nil {
@@ -415,7 +420,7 @@ func (m *module) createPurchase(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	m.a.Audit(r, "create", "purchase", id, derefID(in.ClientID), "Created a purchase")
-	row, err := m.purchaseDetail(ctx, id)
+	row, err := m.purchaseDetail(ctx, id, access.Clients(r))
 	if err != nil {
 		return err
 	}
@@ -447,13 +452,16 @@ func fkError(err error) error {
 }
 
 // checkPurchaseLinks keeps a purchase's links inside clients the technician may work with: its ticket must belong
-// to its client (a purchase with a ticket and no client takes the ticket's client), and every part order on it must
-// be for a client the technician has. Part orders of several clients on one purchase (a stock order) stay allowed.
-func checkPurchaseLinks(r *http.Request, tx pgx.Tx, id int64) error {
+// to its client (a purchase with a ticket and no client takes the ticket's client), every part order on it must be
+// for a client the technician has, and the purchase itself must have a client the technician has (only technicians
+// with every client keep purchases without one, such as stock orders). Part orders of several clients on one purchase
+// (a stock order) stay allowed. With vendorChanged (a new purchase, or its vendor or client changed), a vendor on file
+// that belongs to a client must belong to the purchase's client.
+func checkPurchaseLinks(r *http.Request, tx pgx.Tx, id int64, vendorChanged bool) error {
 	ctx := r.Context()
-	var client, ticketClient *int64
-	if err := tx.QueryRow(ctx, `select p.client_id, t.client_id from purchases p left join tickets t on t.id = p.ticket_id where p.id = $1`, id).
-		Scan(&client, &ticketClient); err != nil {
+	var client, ticketClient, vendorClient *int64
+	if err := tx.QueryRow(ctx, `select p.client_id, t.client_id, v.client_id from purchases p left join tickets t on t.id = p.ticket_id
+		left join vendors v on v.id = p.vendor_id where p.id = $1`, id).Scan(&client, &ticketClient, &vendorClient); err != nil {
 		return err
 	}
 	if ticketClient != nil {
@@ -461,14 +469,32 @@ func checkPurchaseLinks(r *http.Request, tx pgx.Tx, id int64) error {
 			if _, err := tx.Exec(ctx, `update purchases set client_id = $2 where id = $1`, id, *ticketClient); err != nil {
 				return err
 			}
+			client = ticketClient
 		} else if *client != *ticketClient {
 			return httpx.BadRequest("that ticket belongs to another client")
 		}
-		if err := access.Allowed(r, ticketClient, false); err != nil {
+	}
+	if vendorChanged && vendorClient != nil {
+		if client != nil && *client != *vendorClient {
+			return httpx.BadRequest("that vendor belongs to another client")
+		}
+		if err := access.Allowed(r, vendorClient, false); err != nil {
 			return err
 		}
 	}
-	rows, err := tx.Query(ctx, `select distinct tm.client_id from purchase_items pi join ticket_materials tm on tm.id = pi.ticket_material_id where pi.purchase_id = $1`, id)
+	if err := checkMaterialClients(r, tx, id); err != nil {
+		return err
+	}
+	return access.Allowed(r, client, false)
+}
+
+// checkMaterialClients refuses a technician limited to some clients when the purchase fulfills part orders of a client
+// they do not have: receiving, canceling, or deleting it would change that client's part orders.
+func checkMaterialClients(r *http.Request, tx pgx.Tx, id int64) error {
+	if access.Clients(r) == nil {
+		return nil
+	}
+	rows, err := tx.Query(r.Context(), `select distinct tm.client_id from purchase_items pi join ticket_materials tm on tm.id = pi.ticket_material_id where pi.purchase_id = $1`, id)
 	if err != nil {
 		return err
 	}
@@ -548,7 +574,8 @@ func (m *module) updatePurchase(w http.ResponseWriter, r *http.Request) error {
 				return err
 			}
 		}
-		if err := checkPurchaseLinks(r, tx, id); err != nil {
+		vendorChanged := in.VendorID != nil || in.ClientID != nil || slices.Contains(in.Clear, "client_id")
+		if err := checkPurchaseLinks(r, tx, id, vendorChanged); err != nil {
 			return err
 		}
 		if err := tx.QueryRow(ctx, `select client_id from purchases where id = $1`, id).Scan(&clientID); err != nil {
@@ -592,6 +619,9 @@ func (m *module) purchaseAction(action string) httpx.Handler {
 		err = pgx.BeginFunc(ctx, m.a.DB, func(tx pgx.Tx) error {
 			var status string
 			if err := tx.QueryRow(ctx, `select status, client_id from purchases where id = $1 for update`, id).Scan(&status, &clientID); err != nil {
+				return err
+			}
+			if err := checkMaterialClients(r, tx, id); err != nil {
 				return err
 			}
 			set := func(next, extra string) error {
@@ -675,6 +705,9 @@ func (m *module) deletePurchase(w http.ResponseWriter, r *http.Request) error {
 		}
 		if status != "draft" && status != "canceled" {
 			return httpx.Conflict("only draft or canceled purchases can be deleted; cancel it instead")
+		}
+		if err := checkMaterialClients(r, tx, id); err != nil {
+			return err
 		}
 		if receipts > 0 {
 			return httpx.Conflict("remove the attached receipts before deleting this purchase")

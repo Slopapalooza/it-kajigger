@@ -62,6 +62,8 @@ auto_bill_last, unbilled_minutes, unbilled_materials, unbilled_materials_amount,
   (`card|ach|check|cash|terms|other`), `last4`, `notes`.
 - `/billing/tax-rates`: `name*`, `percent*` (0-100).
 
+The catalog is shared by every client: technicians limited to selected clients can read it but not change it (403).
+
 ## Invoices
 
 `GET /billing/invoices` filters: `client_id`, `status` (`open` = sent/viewed/partial, `overdue`, or a comma list of
@@ -171,7 +173,7 @@ created_by_name, created_at, updated_at`.
 
 | Method | Path | Body / notes |
 |---|---|---|
-| POST | `/billing/purchases` | `{po_number? (default prefix + number), vendor_id?, vendor_name?, client_id?, ticket_id?, status? (draft, ordered, or received), order_date?, expected_date?, received_date?, payment_method_id?, paid?, paid_date?, reference?, tracking?, shipping?, tax?, notes?, items: [{product_id?, description?, quantity?, unit_cost?, ticket_material_id?}]}`. A line with `ticket_material_id` defaults its description, quantity, cost, and product from the material; the purchase takes its client and ticket from the materials when all lines agree. 409 when a material is already on another purchase; 400 for a material taken from stock. |
+| POST | `/billing/purchases` | `{po_number? (default prefix + number), vendor_id?, vendor_name?, client_id?, ticket_id?, status? (draft, ordered, or received), order_date?, expected_date?, received_date?, payment_method_id?, paid?, paid_date?, reference?, tracking?, shipping?, tax?, notes?, items: [{product_id?, description?, quantity?, unit_cost?, ticket_material_id?}]}`. A line with `ticket_material_id` defaults its description, quantity, cost, and product from the material; the purchase takes its client and ticket from the materials when all lines agree. 409 when a material is already on another purchase; 400 for a material taken from stock. 400 when a vendor on file belongs to another client than the purchase's (checked when the vendor or client is set). Technicians limited to selected clients need one of their clients on the purchase. |
 | PATCH | `/billing/purchases/{id}` | Same fields. `items` replaces all lines and is allowed while draft or ordered (409 otherwise). `clear: ["vendor_id", ...]` empties nullable fields (`vendor_id, client_id, ticket_id, payment_method_id, order_date, expected_date, received_date, paid_date`). `paid: true` sets `paid_date` to today when none is given. |
 | POST | `/billing/purchases/{id}/order` | draft -> ordered. |
 | POST | `/billing/purchases/{id}/receive` | draft or ordered -> received. Lines for stocked catalog items that are not for a ticket are added to stock, and each catalog item's `cost` becomes the latest unit cost. |
