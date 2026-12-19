@@ -13,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"kajigger/internal/auth"
 )
 
 // TestRMMReviewRebootPendingSurvivesRestart: "Restart pending for N hours" counts from when the device first reported
@@ -208,5 +210,35 @@ func TestRMMReviewSecretScriptDefaults(t *testing.T) {
 	mustDo(t, m.listScripts(w, adminRequest("GET", "/?q=secret+default+"+stamp, "")))
 	if body := w.Body.String(); strings.Contains(body, "pass") || strings.Contains(body, "kjsealed") || !strings.Contains(body, secretPlaceholder) {
 		t.Errorf("the list shows a default: %s", body)
+	}
+}
+
+// TestRMMReviewLibraryFileNamesInRuns: a run that names a library file of another client answers as if the file did
+// not exist for a technician who may not see it, instead of naming it (review A2-24).
+func TestRMMReviewLibraryFileNamesInRuns(t *testing.T) {
+	ctx, m, stamp := reviewDB(t)
+	a := m.a
+	var clientA, clientB, deviceID, fileID int64
+	mustDo(t, a.DB.QueryRow(ctx, `insert into clients(name) values('Libscope A '||$1) returning id`, stamp).Scan(&clientA))
+	mustDo(t, a.DB.QueryRow(ctx, `insert into clients(name) values('Libscope B '||$1) returning id`, stamp).Scan(&clientB))
+	mustDo(t, a.DB.QueryRow(ctx, `insert into devices(client_id, machine_id, agent_key_hash, hostname, approval, agent_version)
+		values($1, 'libscope-'||$2, 'x', 'LIBSCOPE-'||$2, 'approved', '0.1.41') returning id`, clientA, stamp).Scan(&deviceID))
+	mustDo(t, a.DB.QueryRow(ctx, `insert into library_files(name, file_name) values('Secret installer '||$1, 'setup.exe') returning id`, stamp).Scan(&fileID))
+	mustExec(t, ctx, a.DB, `insert into library_file_clients(file_id, client_id) values($1, $2)`, fileID, clientB)
+	t.Cleanup(func() {
+		bg := context.Background()
+		_, _ = a.DB.Exec(bg, `delete from library_files where id = $1`, fileID)
+		_, _ = a.DB.Exec(bg, `delete from devices where id = $1`, deviceID)
+		_, _ = a.DB.Exec(bg, `delete from clients where id = any($1)`, []int64{clientA, clientB})
+	})
+	in := &runRequest{Language: "powershell", Content: "x", Files: map[string]string{"F": itoa64(fileID)}}
+	limited := auth.WithUser(ctx, &auth.User{ID: 1, Name: "Limited", Perms: map[string]bool{"devices.run": true}, ClientIDs: []int64{clientA}})
+	_, err := m.buildRun(limited, in, deviceID, 1)
+	if err == nil || strings.Contains(err.Error(), "Secret installer") || !strings.Contains(err.Error(), "does not exist") {
+		t.Errorf("limited technician: %v", err)
+	}
+	all := auth.WithUser(ctx, &auth.User{ID: 1, Name: "All", Perms: map[string]bool{auth.Admin: true}, AllClients: true})
+	if _, err := m.buildRun(all, in, deviceID, 1); err == nil || !strings.Contains(err.Error(), "Secret installer") {
+		t.Errorf("technician with every client: %v", err)
 	}
 }

@@ -73,7 +73,24 @@ const libVersionSelect = `select v.id, v.file_id, v.version, v.size, v.sha256, v
 // libraryScopeSQL limits files to those a technician limited to selected clients may see: available to every client,
 // or to one of theirs. args gets the client list.
 func libraryScopeSQL(r *http.Request, args *[]any) string {
-	clients := access.Clients(r)
+	return libraryScopeFor(access.Clients(r), args)
+}
+
+// libraryScopeCtx is libraryScopeSQL for the technician in ctx; "true" when there is none (scheduled work).
+func libraryScopeCtx(ctx context.Context, args *[]any) string {
+	u := auth.From(ctx)
+	if u == nil || u.AllClients {
+		return "true"
+	}
+	clients := u.ClientIDs
+	if clients == nil {
+		clients = []int64{}
+	}
+	return libraryScopeFor(clients, args)
+}
+
+// libraryScopeFor limits files to the given clients' (nil = no limit).
+func libraryScopeFor(clients []int64, args *[]any) string {
 	if clients == nil {
 		return "true"
 	}

@@ -321,8 +321,11 @@ func (m *module) libraryJobFiles(ctx context.Context, deviceID int64, refs []lib
 	for _, ref := range refs {
 		e, ok := entries[ref.FileID]
 		if !ok {
+			// Named only when the technician may see the file; otherwise it does not exist for them (review A2-24).
 			var name string
-			if m.a.DB.QueryRow(ctx, `select name from library_files where id = $1`, ref.FileID).Scan(&name) != nil {
+			args := []any{ref.FileID}
+			scope := libraryScopeCtx(ctx, &args)
+			if m.a.DB.QueryRow(ctx, `select f.name from library_files f where f.id = $1 and `+scope, args...).Scan(&name) != nil {
 				return nil, httpx.BadRequest(fmt.Sprintf("variable %s names a library file that does not exist", ref.Variable))
 			}
 			return nil, httpx.BadRequest(fmt.Sprintf("%s (variable %s) is not available to %s, or has no version yet", name, ref.Variable, clientName))
