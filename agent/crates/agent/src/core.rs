@@ -306,6 +306,7 @@ impl Core {
         }
         let tray_writer = TrayStatusWriter::new(&paths);
         let library = Arc::new(crate::library::Library::new(&paths));
+        let relocation = crate::relocate::Relocation::load(paths.relocation_checks_file());
         let core = Arc::new(Core {
             http,
             paths,
@@ -323,7 +324,7 @@ impl Core {
             remote: Remote::new(remote_manager),
             jit: crate::jit::Jit::new(jit_manager),
             link_changed: Notify::new(),
-            relocation: crate::relocate::Relocation::default(),
+            relocation,
             reconnect: Notify::new(),
             signing,
             isolation_gate: tokio::sync::Mutex::new(()),

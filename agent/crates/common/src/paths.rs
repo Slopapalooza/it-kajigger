@@ -228,6 +228,11 @@ impl Paths {
     pub fn help_quota_file(&self) -> PathBuf {
         self.data_dir.join("help-quota.json")
     }
+    /// Server addresses the agent checked in the last day (agent-protocol section 2.5), so the daily limit survives
+    /// a restart (B-20).
+    pub fn relocation_checks_file(&self) -> PathBuf {
+        self.data_dir.join("relocation-checks.json")
+    }
     /// Help requests already answered, so one whose file could not be removed is never sent twice (B-09).
     pub fn help_answered_file(&self) -> PathBuf {
         self.data_dir.join("help-answered.json")

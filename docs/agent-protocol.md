@@ -578,7 +578,8 @@ still uses another address, and to every connected agent at once when the addres
 3. Checks the address: `GET {url}/agent/v1/whoami` with its device key must answer `200` with this device's
    `device_id`, over a TLS connection that this machine trusts, without a redirect, within 30 seconds. The check
    sends the device key there, so the agent checks no more than three different addresses a day (the server only
-   ever offers its own). When the check fails, the agent stays where it is, reports a `server_address` event with
+   ever offers its own); from agent 0.1.42 the count is kept in `relocation-checks.json` in the data folder and
+   survives a restart. When the check fails, the agent stays where it is, reports a `server_address` event with
    `state: "failed"` (at most once a day per address), and does not check that address again for an hour.
 4. Saves the new address in `agent.json`, keeps the old one as `previous_server_url`, reports `state: "moved"`
    (delivered after reconnecting), closes the session, and connects to the new address. The move is settled when a
@@ -595,6 +596,11 @@ and `{ "code": "https_only" }` (the body also names the address as `server_url`)
 A plain http session is as trustworthy as the network path: someone who can change its frames can also send
 `server_address`. Step 3 needs a certificate this machine trusts, but a name the attacker controls has one. Plain http
 is for test setups (`install --allow-http`, section 8).
+
+The session itself is authenticated by TLS alone: the agent accepts any certificate this machine trusts for the
+server's name. Someone who obtains such a certificate (a taken-over DNS name, a lapsed domain, a root added to the
+machine's store) can answer in the server's place for jobs and `server_address`; the pinned list key (section 10.1)
+protects builds only. A proof of the list key in `welcome` is planned, not built.
 
 ## 3. Job kinds
 
