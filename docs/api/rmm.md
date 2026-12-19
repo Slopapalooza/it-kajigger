@@ -518,6 +518,12 @@ empty value clears the field, and a value starting with `"` is read as a JSON st
 applied when the job finishes, whatever its exit code; secret values are masked in the stored output, and lines that
 could not be applied are listed in a `fields.updated` activity.
 
+A client field with `scripts: read_write` can be set by any device of the client: a device reports its job's output,
+so one compromised device (or anyone holding its key) can change the value that scripts on the client's other devices
+then receive. Scripts must treat such a value as untrusted input (never put it unquoted into a command line, a path,
+or a URL), and fields that steer what scripts do are better `read` and set by technicians or the API. The Custom
+fields page proposes `read` for new client fields (device fields: `read_write`); existing fields keep their setting.
+
 ## Backups
 
 Backup monitoring is per client. A **backup monitor** watches one backup job (or, with an empty job match, every job
