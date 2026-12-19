@@ -1,3 +1,4 @@
+import { useQuery } from "@tanstack/react-query";
 import { Archive, Building2, MoreHorizontal, Pencil, Plus, RotateCcw } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Link, useSearchParams } from "react-router";
@@ -37,6 +38,13 @@ export default function Clients() {
   const [archived, setArchived] = useState(false);
   const list = useList<Client>("/clients/", { archived: archived ? "1" : undefined }, { sort: "name" });
   const [editing, setEditing] = useState<Client | null | undefined>(undefined); // undefined = closed, null = new
+  // What "New devices" starts at for a new client: the client_defaults setting (manual unless it says automatic).
+  const defaults = useQuery({
+    queryKey: ["settings", "client_defaults"],
+    queryFn: () => api.get<{ device_approval?: string }>("/settings/client_defaults"),
+    staleTime: 60_000,
+  });
+  const newClientApproval = defaults.data?.device_approval === "automatic" ? "automatic" : "manual";
   const canWrite = useCanEdit("clients.edit");
   const invalidate = useInvalidate();
   const { toast, confirm } = useFeedback();
@@ -142,7 +150,7 @@ export default function Clients() {
         path="/clients"
         fields={clientFields}
         record={editing}
-        defaults={{ device_approval: "automatic", tags: [] }}
+        defaults={{ device_approval: newClientApproval, tags: [] }}
         size="lg"
         onSaved={refresh}
       />

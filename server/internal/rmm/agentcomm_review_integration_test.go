@@ -4,7 +4,10 @@ package rmm
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -181,5 +184,79 @@ func TestRolloutHaltNeedsTwoClients(t *testing.T) {
 func mustDo2(_ any, err error) {
 	if err != nil {
 		panic(err)
+	}
+}
+
+// TestEnrollConnectedDevice: an enrollment that repeats a connected device's machine ID and host name does not take
+// its key unless it proves the current key; once the agent is gone it does, as a reinstall (B-02). New devices count
+// against the enrollment bounds (B-05).
+func TestEnrollConnectedDevice(t *testing.T) {
+	ctx, m, stamp := reviewDB(t)
+	a := m.a
+	var clientID int64
+	var deploy string
+	mustDo(t, a.DB.QueryRow(ctx, `insert into clients(name) values('Enroll guard '||$1) returning id`, stamp).Scan(&clientID))
+	t.Cleanup(func() {
+		ctx := context.Background()
+		_, _ = a.DB.Exec(ctx, `delete from activities where client_id = $1`, clientID)
+		_, _ = a.DB.Exec(ctx, `delete from devices where client_id = $1`, clientID)
+		_, _ = a.DB.Exec(ctx, `delete from clients where id = $1`, clientID)
+	})
+	mustDo(t, a.DB.QueryRow(ctx, `select deploy_id::text from device_folders where client_id = $1 and kind = 'client'`, clientID).Scan(&deploy))
+	type answer struct {
+		DeviceID  int64  `json:"device_id"`
+		DeviceKey string `json:"device_key"`
+	}
+	enroll := func(fields map[string]any) (answer, error) {
+		t.Helper()
+		fields["deploy_id"], fields["machine_id"], fields["hostname"] = deploy, "guard-"+stamp, "GUARD-PC"
+		body, _ := json.Marshal(fields)
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest("POST", "/agent/v1/enroll", strings.NewReader(string(body)))
+		r.Header.Set("Content-Type", "application/json")
+		var out answer
+		if err := m.enroll(w, r); err != nil {
+			return out, err
+		}
+		mustDo(t, json.Unmarshal(w.Body.Bytes(), &out))
+		return out, nil
+	}
+	first, err := enroll(map[string]any{})
+	mustDo(t, err)
+	conn := &agentConn{deviceID: first.DeviceID, clientID: clientID, approved: true, send: make(chan []byte, 8), done: make(chan struct{})}
+	m.hub.add(conn)
+	defer m.hub.remove(conn)
+	_, err = enroll(map[string]any{})
+	var he *httpx.Error
+	if !errors.As(err, &he) || he.Status != http.StatusConflict || he.Code != "device_connected" {
+		t.Fatalf("taking over a connected device: %v", err)
+	}
+	var n int
+	mustDo(t, a.DB.QueryRow(ctx, `select count(*) from activities where device_id = $1 and kind = 'device.enroll_refused'`, first.DeviceID).Scan(&n))
+	if n != 1 {
+		t.Fatalf("refused takeovers recorded: %d", n)
+	}
+	second, err := enroll(map[string]any{"previous_key": first.DeviceKey})
+	if err != nil || second.DeviceID != first.DeviceID {
+		t.Fatalf("a reinstall that proves the key: %v %+v", err, second)
+	}
+	m.hub.remove(conn)
+	third, err := enroll(map[string]any{})
+	if err != nil || third.DeviceID != first.DeviceID {
+		t.Fatalf("a reinstall once the agent stopped: %v %+v", err, third)
+	}
+
+	// The enrollment bounds: the 201st new device from one address within the hour waits.
+	now := time.Now()
+	for i := 0; i < newDevicesPerAddressHour; i++ {
+		if !allowNewDevice("198.51.100.7", "cred-"+stamp, now) {
+			t.Fatalf("new device %d refused", i+1)
+		}
+	}
+	if allowNewDevice("198.51.100.7", "cred-"+stamp, now) || !allowNewDevice("198.51.100.8", "cred-"+stamp, now) {
+		t.Fatal("the per-address bound")
+	}
+	if !allowNewDevice("198.51.100.7", "cred-"+stamp, now.Add(time.Hour)) {
+		t.Fatal("the bound did not reset after an hour")
 	}
 }

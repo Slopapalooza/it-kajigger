@@ -25,12 +25,12 @@ Writes need the header `X-Requested-With: kajigger` (the UI's `api()` helper add
 | DELETE | `/roles/{id}` | admin. 409 for built-in roles and roles still given to technicians |
 | GET / PUT | `/sso/settings` | admin. `{config: {enabled, issuer, client_id, label, allowed_domains[], auto_create, default_role_id, password_login (all|admins), mfa_acr_values[]}, has_client_secret, callback_url, start_url}`. PUT the config fields plus `client_secret` (omit to keep) or `clear_client_secret`. The audit entry names a changed `issuer` and `mfa_acr_values`, old and new |
 | POST | `/sso/test` | admin. `{issuer?}` -> `{ok, error?, authorization_endpoint?, token_endpoint?}` (OpenID Connect discovery) |
-| GET/POST | `/clients/` | crud. Fields: `name*, abbreviation, type, website, phone, email, address, city, state, postal_code, country, notes, hourly_rate, tags[], netbox_tenant_id, netbox_tenant_slug, netbox_tenant_name, device_approval (automatic|manual)`. Rows add `contact_count, device_count, devices_online, open_tickets, open_alerts`. `?archived=1` |
+| GET/POST | `/clients/` | crud. Fields: `name*, abbreviation, type, website, phone, email, address, city, state, postal_code, country, notes, hourly_rate, tags[], netbox_tenant_id, netbox_tenant_slug, netbox_tenant_name, device_approval (automatic|manual)`; a new client created without `device_approval` gets the `client_defaults` setting. Rows add `contact_count, device_count, devices_online, open_tickets, open_alerts`. `?archived=1` |
 | GET/PATCH/DELETE | `/clients/{id}` | DELETE archives; `POST /clients/{id}/restore` |
 | GET | `/clients/{id}/overview` | `{counts, expiring[], tickets[], activity[]}` |
 | GET | `/dashboard` | `{counts, clients[], alerts[], activity[]}` |
 | GET | `/search?q=` | `{results: [{type, id, title, subtitle, client_id}]}` |
-| GET/PUT | `/settings/{key}` | key in `company`, `tickets`, `rmm`; free-form object. PUT is admin. `company`: `{name, phone, email, website, address}`. `tickets`: `{autoclose_hours}` |
+| GET/PUT | `/settings/{key}` | key in `company`, `tickets`, `rmm`, `client_defaults`; free-form object. PUT is admin. `company`: `{name, phone, email, website, address}`. `tickets`: `{autoclose_hours}`. `client_defaults`: `{device_approval: automatic|manual}`, the approval mode new clients start with: `manual` on installs set up from 0.1.24, `automatic` on installs that already had clients |
 | GET | `/audit` | filters `client_id, user_id, entity_type, q`. Rows: `ts,user_name,client_name,action,entity_type,entity_id,summary,ip` |
 | GET | `/activities` | filters `client_id, device_id, user_id, kind (prefix), severity, q`. Rows: `ts,kind,severity (info|success|warning|error),message,device_id,device_name,client_id,client_name,user_name,data` |
 | GET/POST | `/api-keys` | POST `{name, expires_at?}` -> `{id, key}` (shown once). `DELETE /api-keys/{id}` |

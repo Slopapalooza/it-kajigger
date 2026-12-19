@@ -125,7 +125,9 @@ func (m *module) createCompany(ctx context.Context) (int64, error) {
 		name = "My company"
 	}
 	var id int64
-	err := m.a.DB.QueryRow(ctx, `insert into clients(name) values($1) returning id`, name).Scan(&id)
+	// Device approval as for any new client (the client_defaults setting, review B-01).
+	err := m.a.DB.QueryRow(ctx, `insert into clients(name, device_approval)
+		values($1, coalesce((select value ->> 'device_approval' from settings where key = 'client_defaults'), 'manual')) returning id`, name).Scan(&id)
 	return id, err
 }
 

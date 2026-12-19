@@ -60,7 +60,14 @@ func Mount(pub, priv chi.Router, a *app.App) {
 	priv.Route("/clients", func(r chi.Router) {
 		r.Use(m.singleCompanyClients)
 		res := *clients
-		res.BeforeSave = m.checkClientBilling
+		res.BeforeSave = func(r *http.Request, id int64, in map[string]any) error {
+			if id == 0 {
+				if _, given := in["device_approval"]; !given {
+					in["device_approval"] = m.newClientApproval(r.Context())
+				}
+			}
+			return m.checkClientBilling(r, id, in)
+		}
 		res.Mount(r, a)
 		r.Get("/{id}/overview", httpx.H(m.clientOverview))
 		fields.Owner{Entity: fields.Client, ClientOf: m.clientExists}.Mount(r, a, "/{id}")
@@ -172,7 +179,7 @@ func billingValue(v any) any {
 
 // Settings that any signed-in user may read and admins may write through the generic endpoint.
 // Integration settings with secrets (NetBox, SMTP) have their own endpoints in their modules.
-var openSettings = map[string]bool{"company": true, "tickets": true, "choco": true, "portal": true}
+var openSettings = map[string]bool{"company": true, "tickets": true, "choco": true, "portal": true, "client_defaults": true}
 
 func (m *module) getSetting(w http.ResponseWriter, r *http.Request) error {
 	key := chi.URLParam(r, "key")
@@ -231,6 +238,8 @@ var settingShapes = map[string]map[string]string{
 		"payment_methods": "bool", "show_quotes": "bool", "show_articles": "bool"},
 	"choco":   {"lookup_installed": "bool"},
 	"tickets": {"autoclose_hours": "number", "work_day_hours": "number"},
+	// client_defaults.device_approval is what a new client gets when its creator does not say (review B-01).
+	"client_defaults": {"device_approval": "string"},
 }
 
 // maxSettingText bounds each text field of an open setting (a welcome message is the longest).
@@ -261,6 +270,12 @@ func checkSetting(key string, v map[string]any) error {
 		if bad {
 			return httpx.BadRequest(field + " must be " + map[string]string{"string": "text", "bool": "true or false", "number": "a number"}[kind])
 		}
+	}
+	if key == "client_defaults" {
+		if x := v["device_approval"]; x != "automatic" && x != "manual" {
+			return httpx.BadRequest("device_approval must be automatic or manual")
+		}
+		return nil
 	}
 	if key != "tickets" {
 		return nil
@@ -433,4 +448,17 @@ func (m *module) clientExists(ctx context.Context, id int64) (int64, error) {
 		return 0, httpx.NotFound("client")
 	}
 	return id, nil
+}
+
+// newClientApproval is the device approval a new client gets when its creator does not choose one: the
+// client_defaults setting, manual on fresh installs and automatic on installs that had clients before it existed
+// (migration 0220). Manual when the setting cannot be read.
+func (m *module) newClientApproval(ctx context.Context) string {
+	var d struct {
+		DeviceApproval string `json:"device_approval"`
+	}
+	if ok, err := m.a.GetSetting(ctx, "client_defaults", &d); err != nil || !ok || d.DeviceApproval != "automatic" {
+		return "manual"
+	}
+	return "automatic"
 }

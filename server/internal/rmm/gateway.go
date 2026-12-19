@@ -55,6 +55,9 @@ func (m *module) enroll(w http.ResponseWriter, r *http.Request) error {
 		Model        string `json:"model"`
 		Serial       string `json:"serial"`
 		Domain       string `json:"domain"`
+		// PreviousKey is the device key the agent holds, when it has one: it lets a reinstall replace the key of a
+		// device whose agent is still connected (review B-02). Optional; agents 0.1.41 and older do not send it.
+		PreviousKey string `json:"previous_key"`
 	}
 	if err := httpx.Decode(r, &in); err != nil {
 		return err
@@ -156,12 +159,33 @@ func (m *module) enroll(w http.ResponseWriter, r *http.Request) error {
 	var key, copyOf string
 	var readmitted *app.Restore // a removal from before a restored backup that this enrollment got past
 	var storedMachine string
+	var refusedTakeover int64 // a connected device this enrollment was refused for
 	err = pgx.BeginFunc(ctx, m.a.DB, func(tx pgx.Tx) error {
 		machineID, other, err := m.enrollIdentity(ctx, tx, clientID, in.MachineID, in.Hostname, in.Serial)
 		if err != nil {
 			return err
 		}
 		copyOf, storedMachine = other, machineID
+		// What the enrollment would replace: a new device counts against the enrollment bounds, and a device whose agent
+		// is connected keeps its key unless the request proves it (gateway_enroll.go).
+		var existingID int64
+		var existingHash string
+		switch err := tx.QueryRow(ctx, `select id, agent_key_hash from devices where client_id = $1 and machine_id = $2`, clientID, machineID).
+			Scan(&existingID, &existingHash); {
+		case errors.Is(err, pgx.ErrNoRows):
+			credential := in.DeployID
+			if credential == "" {
+				credential = fmt.Sprintf("token:%d", tokenID)
+			}
+			if !allowNewDevice(httpx.ClientIP(r), credential, time.Now()) {
+				return errEnrollLimited
+			}
+		case err != nil:
+			return err
+		case m.hub.get(existingID) != nil && (in.PreviousKey == "" || existingHash == "" || auth.HashToken(in.PreviousKey) != existingHash):
+			refusedTakeover = existingID
+			return errEnrollConnected
+		}
 		// A technician removed this device: its agent's own re-enrollment is refused, an explicit install clears it.
 		if in.Reenroll {
 			var removedAt time.Time
@@ -212,6 +236,12 @@ func (m *module) enroll(w http.ResponseWriter, r *http.Request) error {
 		}
 		return err
 	})
+	if refusedTakeover != 0 && noteEnrollRefusal(refusedTakeover, time.Now()) {
+		m.a.LogActivity(ctx, app.Activity{ClientID: clientID, DeviceID: refusedTakeover, Kind: "device.enroll_refused", Severity: "warning",
+			Message: fmt.Sprintf("An enrollment for %s from %s was refused: the device's agent is connected. A reinstall enrolls by itself "+
+				"once the old agent has stopped; otherwise something on the network or the computer tried to take over the device.",
+				in.Hostname, httpx.ClientIP(r))})
+	}
 	if err != nil {
 		return err
 	}

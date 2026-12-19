@@ -45,6 +45,22 @@ Response `200`:
 - `reenroll` is `true` when the agent enrolls again on its own, after `unknown_device` (below), and absent for an
   installation. The server refuses it (`device_removed`) for a device a technician removed, so a removed device does
   not come back by itself; an installation enrolls it again and clears the removal.
+- `previous_key` (optional; agents 0.1.41 and older do not send it) is the device key the agent already holds, when a reinstall or a
+  re-enrollment has one. See "A connected device keeps its key" below.
+- **New clients and approval.** The client's approval setting (`clients.device_approval`) decides whether a new device
+  waits for a technician; a pending device gets no policy, jobs, or library files until it is approved. A new client
+  starts with the server's `client_defaults` setting: manual approval on servers installed from 0.1.24, automatic on
+  servers that had clients before (an administrator changes it on any client's settings page). A deployment ID is not a
+  secret, so with automatic approval anyone who has it can add an approved device to the client.
+- **A connected device keeps its key** (review B-02). An enrollment that names the machine ID of a device whose agent
+  is connected right now is refused with `409` and code `device_connected`, unless `previous_key` is that device's
+  current key; the device's activity records the refusal (once per 10 minutes). A reinstall stops the old agent before
+  it enrolls, so it is not affected. Agents treat `409` as "try again later" (agents 0.1.41 and older included: every
+  answer that is not one of the refusal codes below is retried), so a reinstall that races the old connection's close
+  enrolls on the service's next try.
+- **Enrollment bounds** (review B-05). A source address may add 200 new devices an hour, and a deployment ID (or an
+  enrollment token) 1000; an enrollment beyond either is answered `429` with code `rate_limited`, which agents retry
+  later. Only new devices count: a device that enrolls again is not limited.
 
 - Errors use `{ "error": "...", "code": "..." }` with status 401/403: `invalid_deploy_id`, `device_removed`,
   `invalid_token`, `token_expired`, `token_exhausted`. The agent does not retry any of them with the same value, with
