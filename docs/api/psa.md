@@ -498,8 +498,8 @@ Read-only: `id`, `last_checked_at`, `last_error`, `client_name`, `domain_name`, 
 
 | Method | Path | Notes |
 | --- | --- | --- |
-| POST | `/certificates/fetch` | Preview, nothing saved. Body `{ domain, port? }`. Returns `{ domain, port, subject, issued_by, issued_at, expires_at, dns_names, public_key }`. 502 when the host cannot be reached |
-| POST | `/certificates/{id}/refresh` | Re-reads the certificate from `domain:port` and returns the record. On failure the record keeps its details and `last_error` is set (still 200). 400 when the record has no `domain` |
+| POST | `/certificates/fetch` | Preview, nothing saved. Body `{ domain, port? }`. Returns `{ domain, port, subject, issued_by, issued_at, expires_at, dns_names, public_key }`. 502 with a fixed reason when no certificate can be read (the name does not resolve; the address is refused; the connection failed or timed out, or the service does not use TLS). The server resolves the name and connects only to an address it checked: never to loopback, link-local (cloud metadata included), multicast, or unspecified addresses, and to private and shared ranges (10/8, 172.16/12, 192.168/16, 100.64/10, 198.18/15, fc00::/7) only when the `certificates` setting has `internal_hosts: true` |
+| POST | `/certificates/{id}/refresh` | Re-reads the certificate from `domain:port` (same address rules as `fetch`; the hourly check too) and returns the record. On failure the record keeps its details and `last_error` is set to the fixed reason (still 200). 400 when the record has no `domain` |
 
 Certificates are read without validation, so expired and self-signed certificates work. To add a certificate,
 call `fetch`, then `POST /certificates` with the returned `subject`, `issued_by`, `expires_at`, `public_key`.

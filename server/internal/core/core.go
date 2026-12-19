@@ -183,7 +183,8 @@ func billingValue(v any) any {
 
 // Settings that any signed-in user may read and admins may write through the generic endpoint.
 // Integration settings with secrets (NetBox, SMTP) have their own endpoints in their modules.
-var openSettings = map[string]bool{"company": true, "tickets": true, "choco": true, "portal": true, "client_defaults": true}
+var openSettings = map[string]bool{"company": true, "tickets": true, "choco": true, "portal": true, "client_defaults": true,
+	"certificates": true}
 
 func (m *module) getSetting(w http.ResponseWriter, r *http.Request) error {
 	key := chi.URLParam(r, "key")
@@ -244,6 +245,8 @@ var settingShapes = map[string]map[string]string{
 	"tickets": {"autoclose_hours": "number", "work_day_hours": "number"},
 	// client_defaults.device_approval is what a new client gets when its creator does not say (review B-01).
 	"client_defaults": {"device_approval": "string"},
+	// certificates.internal_hosts lets certificate checks connect to private network addresses (review A2-13).
+	"certificates": {"internal_hosts": "bool"},
 }
 
 // maxSettingText bounds each text field of an open setting (a welcome message is the longest).

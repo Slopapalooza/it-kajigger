@@ -322,6 +322,8 @@ export const NAV: NavSection[] = [
       // Ticket, invoice, quote, portal, and alert email: not only the service desk's, so it sits with the system settings.
       { label: "Email templates", path: "/admin/email-templates", icon: Mails, admin: true,
         keywords: "email wording subject body message notification invoice quote receipt portal invitation sign-in link alert customize text" },
+      { label: "Certificates on internal hosts", path: "/admin/settings?tab=documentation", icon: Lock, admin: true, searchOnly: true,
+        keywords: "certificate check fetch read internal private network address lan intranet ssl tls documentation" },
       { label: "Data retention", path: "/admin/settings?tab=retention", icon: History, admin: true, searchOnly: true,
         keywords: "retention purge history cleanup delete old records keep metrics activity jobs alerts backups desktop previews email log audit log storage database size" },
       { label: "HTTPS", path: "/admin/https", icon: Lock, admin: true,
