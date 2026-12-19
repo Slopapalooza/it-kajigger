@@ -533,6 +533,11 @@ reads them as resources only (no code from them runs), skips `.ico` and extensio
 500 files per scan within about 20 seconds. A path with a folder or file name that ends in a dot or a space is skipped
 (Windows would open a different name than the one checked), and so is a file someone else holds open in a way that
 would make the agent wait: one user cannot stall the inventory. Unchanged files are not drawn again. Chocolatey items have no `icon`.
+From agent 0.1.42 the agent draws an icon only from a file that nobody but SYSTEM, Administrators, and
+TrustedInstaller can change, in folders nobody else can change either (the check the agent makes before it runs a
+program): Windows parses the file's icon resources inside the SYSTEM service, so a file whose content a user
+controls is not handed to that parser. Programs installed into a user's own folders (a per-user install under
+`%LOCALAPPDATA%`, for example) therefore have no icon.
 
 After storing a `software` inventory, the server asks for the icons it does not have yet, at most 200 per message
 (the next inventory asks for the rest):
