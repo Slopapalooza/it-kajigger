@@ -219,7 +219,7 @@ function UsersPage() {
   const unlinkSSO = async (u: Technician) => {
     if (await confirm({
       title: `Unlink single sign-on for ${u.name}?`,
-      message: "The next single sign-on links the account again by its email address. Do this when their identity provider account was replaced.",
+      message: "The next single sign-on links the account again by its email address. Do this when their identity provider account was replaced: until then, a sign-in from another identity at the provider is refused.",
       confirmLabel: "Unlink",
     })) await patch(u, { unlink_sso: true }, "Single sign-on unlinked");
   };

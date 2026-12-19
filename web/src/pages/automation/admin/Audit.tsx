@@ -72,7 +72,7 @@ const typeInfo = (t: string) => ENTITY_TYPES.find((x) => x.value === t);
 const typeLabel = (t: string) => typeInfo(t)?.label ?? sentence(t.replace(/^jit[._]/, "admin access "));
 /** Actions whose key does not read well as a sentence. */
 const ACTION_LABEL: Record<string, string> = {
-  login: "Sign-in", logout: "Sign-out", ack: "Acknowledge", view_secret: "Reveal secret", update_agent: "Update agent",
+  login: "Sign-in", login_held: "Sign-in held", logout: "Sign-out", ack: "Acknowledge", view_secret: "Reveal secret", update_agent: "Update agent",
   ghost_open: "Open Ghost Shell", ghost_terminal: "Ghost Shell terminal", ghost_renew: "Renew Ghost Shell", ghost_change: "Change in Ghost Shell",
   remote_request: "Remote: request", remote_launch: "Remote: launch", remote_connect: "Remote: connect", remote_disconnect: "Remote: disconnect",
   remote_end: "Remote: end", remote_refused: "Remote: refused", remote_transfer: "Remote: file transfer",
@@ -87,7 +87,7 @@ function sentence(s: string): string {
 }
 
 const ACTION_TONE: Record<string, Tone> = {
-  create: "green", update: "blue", delete: "red", archive: "yellow", restore: "green", login: "gray", run: "purple", revoke: "red", reveal: "yellow", view_secret: "yellow",
+  create: "green", update: "blue", delete: "red", archive: "yellow", restore: "green", login: "gray", login_held: "yellow", run: "purple", revoke: "red", reveal: "yellow", view_secret: "yellow",
   approve: "green", reject: "red", isolate: "red", release: "green", stop_monitoring: "yellow", resume_monitoring: "green",
 };
 
