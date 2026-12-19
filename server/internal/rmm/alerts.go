@@ -245,12 +245,53 @@ type cachedPolicy struct {
 type policyCache struct {
 	mu sync.Mutex
 	m  map[int64]cachedPolicy
+	// offline holds each offline device's offline condition (nil for none) for the offline check, which runs every
+	// 30 seconds over every offline device; it is kept longer than m and dropped with it on any policy change.
+	offline map[int64]cachedOffline
 }
+
+type cachedOffline struct {
+	cond *Condition
+	at   time.Time
+}
+
+// offlineCacheFor is how long the offline check reuses a device's offline condition. Policy changes clear it.
+const offlineCacheFor = 10 * time.Minute
 
 func (pc *policyCache) clear() {
 	pc.mu.Lock()
 	pc.m = map[int64]cachedPolicy{}
+	pc.offline = nil
 	pc.mu.Unlock()
+}
+
+// offlineCondition returns the device's enabled offline condition, or nil when its policy has none.
+func (m *module) offlineCondition(ctx context.Context, deviceID int64) (*Condition, error) {
+	m.policies.mu.Lock()
+	c, ok := m.policies.offline[deviceID]
+	m.policies.mu.Unlock()
+	if ok && time.Since(c.at) < offlineCacheFor {
+		return c.cond, nil
+	}
+	ep, err := m.cachedPolicy(ctx, deviceID)
+	if err != nil {
+		return nil, err
+	}
+	var found *Condition
+	for _, cond := range ep.Cfg.Conditions {
+		if cond.Type == "offline" && !cond.Disabled {
+			cond := cond
+			found = &cond
+			break
+		}
+	}
+	m.policies.mu.Lock()
+	if m.policies.offline == nil {
+		m.policies.offline = map[int64]cachedOffline{}
+	}
+	m.policies.offline[deviceID] = cachedOffline{cond: found, at: time.Now()}
+	m.policies.mu.Unlock()
+	return found, nil
 }
 
 // cachedPolicy returns the device's effective policy, cached for a minute so heartbeats stay cheap.
@@ -571,21 +612,18 @@ func (m *module) checkOffline(ctx context.Context) {
 		if since.Before(m.started) {
 			since = m.started // the server was down, so agents could not report: count from its start
 		}
-		ep, err := m.cachedPolicy(ctx, r.id)
-		if err != nil {
+		if ctx.Err() != nil {
+			return
+		}
+		c, err := m.offlineCondition(ctx, r.id)
+		if err != nil || c == nil {
 			continue
 		}
-		for _, c := range ep.Cfg.Conditions {
-			if c.Type != "offline" || c.Disabled {
-				continue
-			}
-			if time.Since(since) >= time.Duration(c.num("duration_minutes", 10))*time.Minute {
-				m.raiseAlert(ctx, alertInput{DeviceID: r.id, Key: "offline", Kind: "offline", Severity: c.Severity,
-					Title: nonEmpty(c.Name, "Device is offline"), Message: "Last seen " + r.seen.UTC().Format("2006-01-02 15:04 UTC"),
-					Notify: c.notify(), CreateTicket: c.CreateTicket})
-				m.recomputeHealth(ctx, r.id)
-			}
-			break
+		if time.Since(since) >= time.Duration(c.num("duration_minutes", 10))*time.Minute {
+			m.raiseAlert(ctx, alertInput{DeviceID: r.id, Key: "offline", Kind: "offline", Severity: c.Severity,
+				Title: nonEmpty(c.Name, "Device is offline"), Message: "Last seen " + r.seen.UTC().Format("2006-01-02 15:04 UTC"),
+				Notify: c.notify(), CreateTicket: c.CreateTicket})
+			m.recomputeHealth(ctx, r.id)
 		}
 	}
 }

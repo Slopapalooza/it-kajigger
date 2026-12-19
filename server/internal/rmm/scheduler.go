@@ -9,7 +9,9 @@ import (
 	"kajigger/internal/retention"
 )
 
-// runWorkers drives everything time-based: offline detection, schedules, job expiry, and pruning.
+// runWorkers drives everything time-based: offline detection, schedules, job expiry, and pruning. Offline detection
+// and the schedules, whose work grows with the number of devices, run on their own tickers, so a long pass over a
+// large fleet does not hold up job expiry, held jobs, and each other (review D1-15).
 func (m *module) runWorkers(ctx context.Context) {
 	// Nothing is connected right after a restart.
 	if _, err := m.a.DB.Exec(ctx, `update devices set online = false where online`); err != nil {
@@ -18,6 +20,14 @@ func (m *module) runWorkers(ctx context.Context) {
 	if err := m.seedDefaults(ctx); err != nil {
 		slog.Warn("seed RMM defaults", "err", err)
 	}
+	go m.every(ctx, "offline check", 30*time.Second, func() { m.checkOffline(ctx) })
+	go m.every(ctx, "schedules", time.Minute, func() {
+		// Before the schedules, so an install window that opens now includes the updates approved now.
+		if _, err := m.approveWaitingPatches(ctx); err != nil {
+			slog.Warn("approve waiting updates", "err", err)
+		}
+		m.runSchedules(ctx)
+	})
 	tick := time.NewTicker(30 * time.Second)
 	defer tick.Stop()
 	n := 0
@@ -32,18 +42,10 @@ func (m *module) runWorkers(ctx context.Context) {
 		}
 		n++
 		m.safely("housekeeping", func() { m.housekeeping(ctx) })
-		m.safely("offline check", func() { m.checkOffline(ctx) })
 		m.safely("held jobs", func() { m.dispatchHeld(ctx) })
 		m.safely("remote sessions", func() { m.sweepRemoteSessions(ctx) })
 		m.safely("ghost shell", func() { m.sweepGhost(ctx) })
 		if n%2 == 0 {
-			// Before the schedules, so an install window that opens now includes the updates approved now.
-			m.safely("waiting updates", func() {
-				if _, err := m.approveWaitingPatches(ctx); err != nil {
-					slog.Warn("approve waiting updates", "err", err)
-				}
-			})
-			m.safely("schedules", func() { m.runSchedules(ctx) })
 			m.safely("agent updates", func() { m.sweepUpdates(ctx) })
 			m.safely("backups", func() { m.backupTick(ctx) })
 		}
@@ -57,6 +59,24 @@ func (m *module) runWorkers(ctx context.Context) {
 		if n%120 == 2 {
 			m.safely("email certificates", func() { m.checkMailCertificates(ctx) })
 		}
+	}
+}
+
+// every runs fn on its own ticker until ctx ends, skipping ticks in maintenance mode. A pass that takes longer than
+// the interval delays only its own next pass.
+func (m *module) every(ctx context.Context, what string, interval time.Duration, fn func()) {
+	tick := time.NewTicker(interval)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+		if m.a.Maint.Active() {
+			continue
+		}
+		m.safely(what, fn)
 	}
 }
 
