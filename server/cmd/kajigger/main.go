@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	_ "time/tzdata" // devices report IANA time zones; embed the database so schedules work in minimal containers
@@ -195,17 +196,11 @@ func run() error {
 		tlsSrv = &http.Server{Addr: cfg.TLSListen, Handler: r, TLSConfig: certs.TLSConfig(), ReadHeaderTimeout: 15 * time.Second,
 			IdleTimeout: 2 * time.Minute, ErrorLog: quietTLSLog()}
 	}
-	drained := make(chan struct{})
-	go func() {
-		defer close(drained)
-		<-ctx.Done()
-		shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if tlsSrv != nil {
-			go func() { _ = tlsSrv.Shutdown(shutdown) }()
-		}
-		_ = srv.Shutdown(shutdown)
-	}()
+	servers := []*http.Server{srv}
+	if tlsSrv != nil {
+		servers = append(servers, tlsSrv)
+	}
+	drained := drainOnCancel(ctx, 10*time.Second, servers...)
 	slog.Info("IT-Kajigger listening", "addr", cfg.Listen, "tls_addr", cfg.TLSListen, "public_url", a.PublicURL(), "version", version.Version)
 	update.WriteServerInfo(cfg.UpdateDir, db.LatestMigration(), nil)
 	if tlsSrv != nil {
@@ -266,4 +261,27 @@ func notFoundOrUI(ui http.Handler) http.HandlerFunc {
 		}
 		ui.ServeHTTP(w, r)
 	}
+}
+
+// drainOnCancel shuts every server down when ctx is canceled, letting requests in flight finish for up to grace.
+// The channel closes only when all of them are done: after a move to https the plain http listener is usually idle
+// and returns at once, while the https one may still be answering.
+func drainOnCancel(ctx context.Context, grace time.Duration, servers ...*http.Server) <-chan struct{} {
+	drained := make(chan struct{})
+	go func() {
+		defer close(drained)
+		<-ctx.Done()
+		shutdown, cancel := context.WithTimeout(context.Background(), grace)
+		defer cancel()
+		var wg sync.WaitGroup
+		for _, s := range servers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_ = s.Shutdown(shutdown)
+			}()
+		}
+		wg.Wait()
+	}()
+	return drained
 }
