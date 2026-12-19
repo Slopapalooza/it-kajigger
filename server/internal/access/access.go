@@ -102,6 +102,9 @@ var rules = compile([]struct {
 
 	// Documentation.
 	{write, "/contacts/{}/custom-fields/{}/reveal", p("credentials.reveal"), false},
+	// Portal access is a grant of its own: a portal manager or billing contact sees the client's tickets and billing.
+	// The contact handler also refuses portal fields without it.
+	{write, "/contacts/{}/portal-invite", p("clients.edit"), false},
 	{get, "/contacts/**", p("docs.view"), false},
 	{write, "/contacts/**", p("docs.edit"), false},
 	{get, "/vendors/**", p("docs.view"), false},

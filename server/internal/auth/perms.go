@@ -27,7 +27,7 @@ var Permissions = []Permission{
 	{Key: "billing.view", Group: "Billing", Label: "View billing", Help: "Invoices, payments, quotes, agreements, unbilled work, and purchases."},
 	{Key: "billing.edit", Group: "Billing", Label: "Manage billing", Help: "Create and send invoices and quotes, record payments and refunds, manage agreements and purchases.", Write: true},
 
-	{Key: "clients.edit", Group: "Clients", Label: "Manage clients", Help: "Create, edit, and archive clients. Creating clients needs access to all clients.", Write: true},
+	{Key: "clients.edit", Group: "Clients", Label: "Manage clients", Help: "Create, edit, and archive clients, and give contacts access to the client portal. Creating clients needs access to all clients.", Write: true},
 
 	{Key: "docs.view", Group: "Documentation", Label: "View documentation", Help: "Contacts, vendors, knowledge base, files, domains, certificates, and licenses."},
 	{Key: "docs.edit", Group: "Documentation", Label: "Edit documentation", Help: "Change those records.", Write: true},

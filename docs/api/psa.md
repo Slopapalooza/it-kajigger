@@ -64,6 +64,7 @@ Generated resource, archivable. Default sort `name`.
 | `email` | string | Must be a valid address |
 | `is_primary`, `is_billing`, `is_technical`, `is_important` | bool | |
 | `netbox_site_id` | int | |
+| `portal_access`, `portal_role` | bool, `user` \| `manager` | Client portal sign-in. Turning access on or changing the role needs `clients.edit` (see Client portal) |
 | `custom_fields` | object | `{key: value}` of contact custom fields (see Custom fields in rmm.md). On create, every required field needs a value; on update, keys left out are unchanged, `null` or `""` clears one (not a required one). A bad value is a 400 and nothing is saved. A body with only `custom_fields` is a valid update |
 
 Read-only: `id`, `client_name`, `archived_at`, `created_at`, `updated_at`. Responses include `custom_fields` with the
@@ -704,7 +705,11 @@ Tickets take `project_id` on create and update (the project must belong to the t
 
 Contacts with `portal_access` sign in at `/portal` with a one-time link emailed to them (`POST /contacts/{id}/portal-invite`
 sends an invitation valid 48 hours; the sign-in page sends links valid 30 minutes) or a password they set in the
-portal. Portal sessions use their own cookie (`kj_portal`, 7 days) and never reach the technician API. Contacts with
+portal. Portal access is a grant of its own: `portal-invite`, turning `portal_access` on, changing `portal_role`, and
+changing the `email` or `is_billing` of a contact who has portal access need `clients.edit` (403 otherwise; values
+sent unchanged are accepted, and turning access off needs only `docs.edit`). Grants are audited as `portal_grant` with
+the role and the address. When a contact's email changes, its portal sessions, unused sign-in links, and portal
+password end. Portal sessions use their own cookie (`kj_portal`, 7 days) and never reach the technician API. Contacts with
 `portal_role: "user"` see the tickets they asked for; `manager` sees all of the client's tickets and, with billing
 contacts, its invoices and quotes. Tickets opened by monitoring alerts are not shown. Replies show only public
 replies, and attachments only those that are not `internal`; a contact's reply reopens a resolved or on-hold ticket and notifies the assignee. Articles are knowledge base

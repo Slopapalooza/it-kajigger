@@ -11,6 +11,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"kajigger/internal/auth"
 	"kajigger/internal/crud"
 	cfields "kajigger/internal/fields"
 	"kajigger/internal/httpx"
@@ -59,9 +60,14 @@ func (m *module) contactResource() *crud.Resource {
 				}
 				in["email"] = s
 			}
-			return nil
+			return m.checkContactPortal(r, id, in)
 		},
-		SaveTx: m.saveContactFields,
+		SaveTx: func(ctx context.Context, tx pgx.Tx, r *http.Request, id int64, created bool, in map[string]any) error {
+			if err := m.auditContactPortal(ctx, tx, r, id, in); err != nil {
+				return err
+			}
+			return m.saveContactFields(ctx, tx, r, id, created, in)
+		},
 		Decorate: func(ctx context.Context, rows []map[string]any) error {
 			return cfields.Attach(ctx, m.a.DB, cfields.Contact, rows...)
 		},
@@ -75,6 +81,105 @@ func (m *module) contactResource() *crud.Resource {
 			}
 		},
 	}
+}
+
+// Portal access is its own grant. A portal contact signs in with a link sent to their email and, as a manager or a
+// billing contact, sees every ticket of the client, its invoices and quotes, and its saved payment method. So giving
+// portal access, choosing the portal role, and changing the email or billing flag of a contact who has portal access
+// need "Manage clients", not only "Edit documentation". The contact form sends every field on every save, so only a
+// change is refused.
+
+const permPortalGrant = "clients.edit"
+
+var errPortalGrant = httpx.Forbidden(`giving portal access, or changing a portal contact's role, email, or billing flag, needs the "Manage clients" permission`)
+
+// contactPortal is a contact's portal grant. checkContactPortal keeps the state before a save in the body under
+// portalBeforeKey (not a field, so never written) for auditContactPortal.
+type contactPortal struct {
+	access, billing bool
+	role, email     string
+}
+
+const portalBeforeKey = "\x00portal_before"
+
+func (m *module) checkContactPortal(r *http.Request, id int64, in map[string]any) error {
+	before := contactPortal{role: "user"}
+	if id != 0 {
+		var email *string
+		if err := m.a.DB.QueryRow(r.Context(), `select portal_access, is_billing, portal_role, email::text from contacts where id = $1`, id).
+			Scan(&before.access, &before.billing, &before.role, &email); err != nil {
+			return notFound(err, "contact")
+		}
+		if email != nil {
+			before.email = *email
+		}
+	}
+	in[portalBeforeKey] = before
+	if u := auth.From(r.Context()); u == nil || u.Can(permPortalGrant) {
+		return nil
+	}
+	after := before
+	if v, ok := in["portal_access"].(bool); ok {
+		after.access = v
+	}
+	if v, ok := in["portal_role"].(string); ok {
+		after.role = v
+	}
+	if v, ok := in["is_billing"].(bool); ok {
+		after.billing = v
+	}
+	if v, present := in["email"]; present {
+		s, _ := v.(string)
+		after.email = strings.TrimSpace(s)
+	}
+	switch {
+	case after.access != before.access && after.access, // taking access away is allowed: it only closes the portal
+		after.role != before.role && (after.access || after.role == "manager"),
+		before.access && after.access && !strings.EqualFold(after.email, before.email),
+		before.access && after.access && after.billing != before.billing:
+		return errPortalGrant
+	}
+	return nil
+}
+
+// auditContactPortal records a portal grant with the role and the address the sign-in links go to.
+func (m *module) auditContactPortal(ctx context.Context, tx pgx.Tx, r *http.Request, id int64, in map[string]any) error {
+	before, _ := in[portalBeforeKey].(contactPortal)
+	var after contactPortal
+	var email *string
+	var clientID int64
+	if err := tx.QueryRow(ctx, `select portal_access, is_billing, portal_role, email::text, client_id from contacts where id = $1`, id).
+		Scan(&after.access, &after.billing, &after.role, &email, &clientID); err != nil {
+		return err
+	}
+	if email != nil {
+		after.email = *email
+	}
+	if !after.access {
+		if before.access {
+			m.a.Audit(r, "portal_revoke", "contact", id, clientID, "Portal access removed")
+		}
+		return nil
+	}
+	if before.access && before.role == after.role && before.billing == after.billing && strings.EqualFold(before.email, after.email) {
+		return nil
+	}
+	m.a.Audit(r, "portal_grant", "contact", id, clientID, portalGrantSummary(after))
+	return nil
+}
+
+func portalGrantSummary(p contactPortal) string {
+	role := "their own requests"
+	if p.role == "manager" {
+		role = "manager: all of the client's requests, invoices, and quotes"
+	} else if p.billing {
+		role = "their own requests, and invoices and quotes as a billing contact"
+	}
+	to := p.email
+	if to == "" {
+		to = "no email address"
+	}
+	return "Portal access (" + role + "), sign-in links to " + to
 }
 
 // ---------------------------------------------------------------- vendors

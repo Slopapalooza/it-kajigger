@@ -809,16 +809,29 @@ func (m *module) portalInvite(w http.ResponseWriter, r *http.Request) error {
 		return httpx.Conflict("turn the portal on first (Administration › Client portal)")
 	}
 	var email *string
-	if err := m.a.DB.QueryRow(r.Context(), `update contacts set portal_access = true, updated_at = now() where id = $1 and archived_at is null returning email::text`, id).Scan(&email); err != nil {
+	var clientID int64
+	var grant contactPortal
+	var had bool
+	if err := m.a.DB.QueryRow(r.Context(), `with old as (select portal_access from contacts where id = $1)
+		update contacts set portal_access = true, updated_at = now() where id = $1 and archived_at is null
+		returning email::text, client_id, portal_role, is_billing, (select portal_access from old)`, id).
+		Scan(&email, &clientID, &grant.role, &grant.billing, &had); err != nil {
 		return notFound(err, "contact")
 	}
 	if email == nil || !strings.Contains(*email, "@") {
+		if !had {
+			_, _ = m.a.DB.Exec(r.Context(), `update contacts set portal_access = false where id = $1`, id)
+		}
 		return httpx.BadRequest("the contact has no email address")
+	}
+	grant.access, grant.email = true, *email
+	if !had {
+		m.a.Audit(r, "portal_grant", "contact", id, clientID, portalGrantSummary(grant))
 	}
 	if err := m.sendPortalLink(r.Context(), id, true); err != nil {
 		return httpx.BadRequest("the invitation could not be sent: " + err.Error())
 	}
-	m.a.Audit(r, "invite", "contact", id, 0, "Invited to the client portal")
+	m.a.Audit(r, "invite", "contact", id, clientID, "Invited to the client portal: sign-in link sent to "+*email)
 	httpx.OK(w, map[string]any{"ok": true, "to": *email})
 	return nil
 }

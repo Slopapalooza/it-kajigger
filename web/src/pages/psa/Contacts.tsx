@@ -17,8 +17,11 @@ import {
   useRecord, withClient, hideBelowXl, phoneHidden } from "./common";
 import type { Ticket } from "./ticket/types";
 
-/** Single company mode: the portal is the employees' self-service portal, and the company is the only client. */
-const contactFields = (single: boolean): FieldDef[] => [
+/**
+ * Single company mode: the portal is the employees' self-service portal, and the company is the only client.
+ * Giving portal access needs "Manage clients" (portal): without it the portal fields are left out of the form.
+ */
+const contactFields = (single: boolean, portal: boolean): FieldDef[] => [
   { name: "name", label: "Name", required: true },
   { name: "title", label: "Job title" },
   { name: "email", label: "Email", type: "email" },
@@ -30,9 +33,12 @@ const contactFields = (single: boolean): FieldDef[] => [
   ...(single ? [] : [{ name: "is_billing", label: "Billing contact", type: "checkbox", help: "Invoices are emailed to billing contacts when the client has no billing email address." } as FieldDef]),
   { name: "is_technical", label: "Technical contact", type: "checkbox" },
   { name: "is_important", label: "Important (VIP)", type: "checkbox" },
-  { name: "portal_access", label: single ? "Can sign in to the self-service portal" : "Can sign in to the client portal", type: "checkbox", section: single ? "Self-service portal" : "Client portal" },
-  { name: "portal_role", label: "Sees in the portal", type: "select", when: (v) => !!v.portal_access,
-    options: [{ value: "user", label: "Their own requests" }, { value: "manager", label: single ? "Everyone's requests" : "All of the client's requests, invoices, and quotes" }] },
+  ...(portal ? [
+    { name: "portal_access", label: single ? "Can sign in to the self-service portal" : "Can sign in to the client portal", type: "checkbox", section: single ? "Self-service portal" : "Client portal",
+      help: "Sign-in links go to the contact's email address. Changing the address signs the contact out of the portal." },
+    { name: "portal_role", label: "Sees in the portal", type: "select", when: (v) => !!v.portal_access,
+      options: [{ value: "user", label: "Their own requests" }, { value: "manager", label: single ? "Everyone's requests" : "All of the client's requests, invoices, and quotes" }] },
+  ] as FieldDef[] : []),
   { name: "notes", label: "Notes", type: "textarea", section: "Other" },
 ];
 
@@ -183,6 +189,7 @@ export default function Contacts() {
   const scope = useScope();
   const { single } = useMode(); // the company's contacts are its people
   const canWrite = useCanEdit("docs.edit");
+  const canGrantPortal = useCanEdit("clients.edit"); // the server asks for it too
   const invalidate = useInvalidate();
   const [archived, setArchived] = useState(false);
   const [editing, setEditing] = useState<Row | null | undefined>(undefined); // undefined = closed, null = new
@@ -218,7 +225,7 @@ export default function Contacts() {
     {
       key: "actions", header: "", className: "w-10 text-right",
       cell: (c) => canWrite && <RowMenu label={c.name} items={[
-        { label: c.portal_access ? "Send a portal sign-in link" : single ? "Invite to the self-service portal" : "Invite to the client portal", icon: Send, disabled: !c.email, onSelect: () => void invitePortal(c) },
+        ...(canGrantPortal ? [{ label: c.portal_access ? "Send a portal sign-in link" : single ? "Invite to the self-service portal" : "Invite to the client portal", icon: Send, disabled: !c.email, onSelect: () => void invitePortal(c) }] : []),
         ...actions.menu(c, () => setEditing(c)),
       ]} />,
     },
@@ -257,7 +264,7 @@ export default function Contacts() {
         onClose={() => setEditing(undefined)}
         noun="contact"
         path="/contacts"
-        fields={[...withClient(contactFields(single), scope, !!editing), ...customFormFields(cfDefs)]}
+        fields={[...withClient(contactFields(single, canGrantPortal), scope, !!editing), ...customFormFields(cfDefs)]}
         record={formRecord}
         defaults={{ ...(scope.clientId ? { client_id: scope.clientId } : {}), ...customFormValues(cfDefs) }}
         transform={(p) => customPayload(cfDefs, p, !editing)}
