@@ -701,7 +701,9 @@ Replication", "Veeam Agent", "Windows Server Backup", or "SQL Server") on `agent
 report with lines `KJ-BACKUP {json}`: `product*`, `job`, `status*` (`success|warning|failed|running`), `started_at`,
 `finished_at`, `last_success_at`, `size_bytes`, `duration_seconds`, `message`. A line goes to the client's monitor
 that collects on that device (or, without a collecting device, is linked to it) for the same product and job; else to
-Unmatched with the client and device. The same run reported again is stored once. A collection run that stores no
+Unmatched with the client and device. The same run reported again is stored once: a line with `finished_at` by that
+time, and a line without one when it has the status of the latest result stored for that device, product, and job (so
+failed, success, failed stores the second failure too). A collection run that stores no
 result leaves what it printed in `agent_problem` on the monitors it serves (for example that it cannot read the
 product's history), or how the run ended; the next run that stores one clears it. The SQL Server script reads job
 history through `sp_help_job` and `sp_help_jobhistory` and needs the agent's account (SYSTEM) in msdb's

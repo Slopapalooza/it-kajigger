@@ -404,6 +404,28 @@ func (m *module) recordBackupResult(ctx context.Context, mon *backupMonitor, res
 		return false, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	// A result without a time (an agent collection that reports only the state) is the same result as the latest one
+	// stored for its device, product, and job when it has the same status, and a new one otherwise: failed, then
+	// success, then failed again stores the second failure (review D1-22). Its stored key gets a suffix so it never
+	// collides with an older run of the same status.
+	if dedupe != nil && strings.HasSuffix(*dedupe, ":none:"+res.Status) {
+		base := *dedupe
+		prefix := strings.TrimSuffix(base, "none:"+res.Status)
+		if _, err := tx.Exec(ctx, `select 1 from backup_monitors where id = $1 for update`, mon.ID); err != nil {
+			return false, err
+		}
+		var latest string
+		err := tx.QueryRow(ctx, `select dedupe_key from backup_runs where monitor_id = $1 and left(dedupe_key, length($2)) = $2
+			order by id desc limit 1`, mon.ID, prefix).Scan(&latest)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return false, err
+		}
+		if latest == base || strings.HasPrefix(latest, base+"#") {
+			return false, nil
+		}
+		k := base + "#" + strconv.FormatInt(now.UnixNano(), 36)
+		dedupe = &k
+	}
 	var runID int64
 	err = tx.QueryRow(ctx, `insert into backup_runs(monitor_id, status, channel, job, started_at, finished_at, size_bytes, duration_seconds,
 			message, raw, dedupe_key)

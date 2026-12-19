@@ -119,3 +119,46 @@ func TestRMMReviewLostJobs(t *testing.T) {
 		t.Errorf("a finished job took another result: %s", s)
 	}
 }
+
+// TestRMMReviewTimelessBackupResults: agent results without a time are deduplicated against the latest stored result
+// for the device, product, and job only, so a failure after a success is stored (review D1-22).
+func TestRMMReviewTimelessBackupResults(t *testing.T) {
+	ctx, m, stamp := reviewDB(t)
+	a := m.a
+	var clientID, deviceID, monID int64
+	mustDo(t, a.DB.QueryRow(ctx, `select id from clients where archived_at is null order by id limit 1`).Scan(&clientID))
+	mustDo(t, a.DB.QueryRow(ctx, `insert into devices(client_id, machine_id, agent_key_hash, hostname, approval)
+		values($1, 'bkdedupe-'||$2, 'x', 'BKDEDUPE-'||$2, 'approved') returning id`, clientID, stamp).Scan(&deviceID))
+	mustDo(t, a.DB.QueryRow(ctx, `insert into backup_monitors(client_id, name, source, email_code, enabled)
+		values($1, 'Dedupe '||$2, 'generic', 'dd'||$2, false) returning id`, clientID, stamp).Scan(&monID))
+	t.Cleanup(func() {
+		bg := context.Background()
+		_, _ = a.DB.Exec(bg, `delete from alerts where condition_key = 'backup:'||$1::bigint::text`, monID)
+		_, _ = a.DB.Exec(bg, `delete from activities where (data->>'backup_monitor_id')::bigint = $1 or device_id = $2`, monID, deviceID)
+		_, _ = a.DB.Exec(bg, `delete from backup_monitors where id = $1`, monID)
+		_, _ = a.DB.Exec(bg, `delete from devices where id = $1`, deviceID)
+	})
+	mon, err := m.backupMonitor(ctx, monID)
+	mustDo(t, err)
+	record := func(status string) bool {
+		t.Helper()
+		rep := backupReport{Product: "Example Backup", Job: "Nightly", Status: status}
+		stored, err := m.recordBackupResult(ctx, mon, rep.result("agent", deviceID))
+		mustDo(t, err)
+		return stored
+	}
+	for i, step := range []struct {
+		status string
+		stored bool
+	}{{"failed", true}, {"failed", false}, {"success", true}, {"failed", true}, {"failed", false}, {"success", true}} {
+		if got := record(step.status); got != step.stored {
+			t.Errorf("step %d (%s): stored %v, want %v", i+1, step.status, got, step.stored)
+		}
+	}
+	var n int
+	var last string
+	mustDo(t, a.DB.QueryRow(ctx, `select count(*), (array_agg(status order by id desc))[1] from backup_runs where monitor_id = $1`, monID).Scan(&n, &last))
+	if n != 4 || last != "success" {
+		t.Errorf("stored runs %d, latest %s", n, last)
+	}
+}
