@@ -379,12 +379,18 @@ func (m *module) createAPIKey(w http.ResponseWriter, r *http.Request) error {
 	var in struct {
 		Name      string  `json:"name"`
 		ExpiresAt *string `json:"expires_at"`
+		Password  string  `json:"password"`
 	}
 	if err := httpx.Decode(r, &in); err != nil {
 		return err
 	}
 	if strings.TrimSpace(in.Name) == "" {
 		return httpx.BadRequest("name is required")
+	}
+	// A key outlives the session, skips two-factor, and keeps working after sign-out, so a session alone (a stolen
+	// cookie, an unlocked browser) must not be enough to make one.
+	if err := m.confirmIdentity(r, u, in.Password, "create an API key"); err != nil {
+		return err
 	}
 	token, hash := auth.NewToken("kjk_")
 	var id int64

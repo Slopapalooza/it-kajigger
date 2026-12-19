@@ -5,7 +5,7 @@ import { AlertTriangle, KeyRound, Plus, Trash2 } from "lucide-react";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Expiry } from "@/components/bits";
 import { Button, Card, EmptyState, ErrorNote, Field, Input, Loading, Modal, PageHeader, Tooltip, useFeedback } from "@/components/ui";
-import { api, errorMessage, type List } from "@/lib/api";
+import { api, ApiError, errorMessage, type List } from "@/lib/api";
 import { fmtDateTime, timeAgo } from "@/lib/format";
 import { useCanWrite, useInvalidate, useIsAdmin, useUser } from "@/lib/scope";
 import { AdminOnly, CopyField } from "../shared";
@@ -17,6 +17,9 @@ function NewKeyDialog({ open, onClose, onCreated }: { open: boolean; onClose: ()
   const user = useUser();
   const [name, setName] = useState("");
   const [expires, setExpires] = useState("");
+  // A key outlives the session, so the server asks for the password again (or, without one, a recent single sign-on).
+  const [password, setPassword] = useState("");
+  const [reauth, setReauth] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>(null);
   const [key, setKey] = useState<string | null>(null);
@@ -25,6 +28,8 @@ function NewKeyDialog({ open, onClose, onCreated }: { open: boolean; onClose: ()
     if (open) {
       setName("");
       setExpires("");
+      setPassword("");
+      setReauth(false);
       setError(null);
       setKey(null);
       copied.current = false;
@@ -36,15 +41,18 @@ function NewKeyDialog({ open, onClose, onCreated }: { open: boolean; onClose: ()
     e.preventDefault();
     if (!name.trim()) return setError(new Error("Give the key a name that says what uses it."));
     if (expires && expires <= today) return setError(new Error("Choose an expiry date in the future."));
+    if (user.has_password && !password) return setError(new Error("Enter your password to create a key."));
     setBusy(true);
     setError(null);
     try {
       // Expire at the end of the chosen day in the administrator's own time zone.
       const expires_at = expires ? new Date(`${expires}T23:59:59`).toISOString() : undefined;
-      const res = await api.post<{ id: number; key: string }>("/api-keys", { name: name.trim(), ...(expires_at ? { expires_at } : {}) });
+      const res = await api.post<{ id: number; key: string }>("/api-keys", { name: name.trim(), ...(expires_at ? { expires_at } : {}), ...(password ? { password } : {}) });
       setKey(res.key);
+      setPassword("");
       onCreated();
     } catch (err) {
+      if (err instanceof ApiError && err.code === "reauth_required") setReauth(true);
       setError(new Error(errorMessage(err)));
     } finally {
       setBusy(false);
@@ -90,8 +98,18 @@ function NewKeyDialog({ open, onClose, onCreated }: { open: boolean; onClose: ()
         <Field label="Expires on" hint="Optional. Leave empty for a key that works until it is revoked.">
           <Input type="date" min={today} value={expires} onChange={(e) => setExpires(e.target.value)} />
         </Field>
+        {user.has_password ? (
+          <Field label="Your password" required hint="Confirms it is you: the key keeps working after you sign out.">
+            <Input type="password" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} />
+          </Field>
+        ) : (
+          <p className="text-[12.5px] text-ink-600">You sign in with single sign-on, so a key can be created only within 10 minutes of signing in.</p>
+        )}
         <p className="rounded-md bg-ink-50 px-3 py-2 text-[12.5px] text-ink-600">The key acts as you ({user.name}) and can do whatever your role allows.</p>
         <ErrorNote error={error} />
+        {reauth && (
+          <Button onClick={() => { window.location.href = "/api/v1/auth/sso/start?next=" + encodeURIComponent(window.location.pathname); }}>Sign in again</Button>
+        )}
       </form>
     </Modal>
   );
@@ -118,7 +136,7 @@ export function ApiKeysPanel({ title = "API keys" }: { title?: string }) {
   const newButton = canWrite && <Button size="sm" icon={Plus} onClick={() => setCreating(true)}>New API key</Button>;
   return (
     <Card title={title} pad={false} actions={newButton}
-      help="Each key acts as the technician who created it, with that technician's role and clients. Resetting their password or two-factor deletes their keys.">
+      help="Each key acts as the technician who created it, with that technician's role and clients. Creating one asks for the password again. A password change revokes the technician's keys unless they choose to keep them; an administrator's reset of the password or two-factor always does.">
       {error ? <div className="p-4"><ErrorNote error={error} /></div> : isLoading ? <Loading /> : keys.length === 0 ? (
         <EmptyState icon={KeyRound} title="No API keys" action={newButton || undefined} />
       ) : (

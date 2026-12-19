@@ -14,7 +14,7 @@ Writes need the header `X-Requested-With: kajigger` (the UI's `api()` helper add
 | GET | `/auth/sso/callback` | The identity provider's redirect URI. Signs in and redirects to `next`, or to `/login?sso_error=<code>`: `not_configured`, `unreachable`, `expired`, `bad_state`, `idp_refused`, `bad_client`, `bad_token`, `no_subject`, `failed`, `disabled`, `no_email`, `unconfirmed_email`, `unverified_email`, `linked_elsewhere`, `no_account`, or `refused`. The sign-in page shows a fixed sentence per code and ignores others; the identity provider's own error text goes to the server log |
 | POST | `/auth/logout` | |
 | PATCH | `/me` | `{name?, preferences?: object (merged)}` |
-| POST | `/me/password` | `{current, new}` (12+ characters) |
+| POST | `/me/password` | `{current, new, keep_api_keys?}` (12+ characters) -> `{ok, api_keys_revoked}`. Signs out the account's other sessions and revokes its API keys (whoever knew the old password could have made them) unless `keep_api_keys` is true |
 | POST | `/me/totp/setup` | -> `{secret, url}` (otpauth URL for a QR code); then `POST /me/totp/enable {code}`; `POST /me/totp/disable {password}` |
 | GET | `/users` | `id, email, name, role` (level), `role_id, role_name, role_builtin, client_access (all|selected), client_ids[], totp_enabled, disabled, has_password, sso_linked, last_login_at, created_at` |
 | POST | `/users` | admin. `{name, email, password?, role_id (or role: admin|technician|readonly), client_access?, client_ids?}`. The password may be left out only while single sign-on is on |
@@ -33,7 +33,7 @@ Writes need the header `X-Requested-With: kajigger` (the UI's `api()` helper add
 | GET/PUT | `/settings/{key}` | key in `company`, `tickets`, `rmm`, `client_defaults`; free-form object. PUT is admin. `company`: `{name, phone, email, website, address}`. `tickets`: `{autoclose_hours}`. `client_defaults`: `{device_approval: automatic|manual}`, the approval mode new clients start with: `manual` on installs set up from 0.1.24, `automatic` on installs that already had clients |
 | GET | `/audit` | filters `client_id, user_id, entity_type, q`. Rows: `ts,user_name,client_name,action,entity_type,entity_id,summary,ip` |
 | GET | `/activities` | filters `client_id, device_id, user_id, kind (prefix), severity, q`. Rows: `ts,kind,severity (info|success|warning|error),message,device_id,device_name,client_id,client_name,user_name,data` |
-| GET/POST | `/api-keys` | POST `{name, expires_at?}` -> `{id, key}` (shown once). `DELETE /api-keys/{id}` |
+| GET/POST | `/api-keys` | GET: your own keys (administrators: everyone's). POST `{name, expires_at?, password}` -> `{id, key}` (shown once). Browser sessions only (API keys cannot make keys). `password` is the account password: 403 code `password_required` when it is missing or wrong. An account without a password (single sign-on only) needs a sign-in in the last 10 minutes instead: 403 code `reauth_required`. `DELETE /api-keys/{id}` |
 
 ### Access control
 

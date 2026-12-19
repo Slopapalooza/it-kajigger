@@ -458,6 +458,9 @@ func (m *module) changePassword(w http.ResponseWriter, r *http.Request) error {
 	var in struct {
 		Current string `json:"current"`
 		New     string `json:"new"`
+		// KeepAPIKeys keeps the account's API keys; by default they are revoked with the old password, since
+		// whoever knew it could have made them.
+		KeepAPIKeys bool `json:"keep_api_keys"`
 	}
 	if err := httpx.Decode(r, &in); err != nil {
 		return err
@@ -492,8 +495,60 @@ func (m *module) changePassword(w http.ResponseWriter, r *http.Request) error {
 	if _, err := m.a.DB.Exec(r.Context(), `delete from sessions where user_id = $1 and id <> $2`, u.ID, current); err != nil {
 		return err
 	}
-	m.a.Audit(r, "update", "user", u.ID, 0, "Changed own password")
-	httpx.OK(w, map[string]any{"ok": true})
+	var revoked int64
+	if !in.KeepAPIKeys {
+		tag, err := m.a.DB.Exec(r.Context(), `delete from api_keys where user_id = $1`, u.ID)
+		if err != nil {
+			return err
+		}
+		revoked = tag.RowsAffected()
+	}
+	summary := "Changed own password"
+	switch {
+	case revoked > 0:
+		summary += fmt.Sprintf(" (%d API keys revoked)", revoked)
+	case in.KeepAPIKeys:
+		summary += " (API keys kept)"
+	}
+	m.a.Audit(r, "update", "user", u.ID, 0, summary)
+	httpx.OK(w, map[string]any{"ok": true, "api_keys_revoked": revoked})
+	return nil
+}
+
+// reauthWindow is how recent a single sign-on must be to stand in for a password (accounts without one).
+const reauthWindow = 10 * time.Minute
+
+// confirmIdentity asks a browser session to prove it is the technician before an action that outlives the session:
+// the account password, or for an account without one (single sign-on only), a sign-in in the last reauthWindow.
+// what completes the sentence in the error ("enter your current password to <what>").
+func (m *module) confirmIdentity(r *http.Request, u *auth.User, password, what string) error {
+	var hash *string
+	if err := m.a.DB.QueryRow(r.Context(), `select password_hash from users where id = $1`, u.ID).Scan(&hash); err != nil {
+		return err
+	}
+	if hash == nil {
+		var fresh bool
+		if c, err := r.Cookie(auth.CookieName); err == nil {
+			if err := m.a.DB.QueryRow(r.Context(), `select exists(select 1 from sessions where id = $1 and created_at > now() - $2::text::interval)`,
+				auth.HashToken(c.Value), fmt.Sprintf("%d seconds", int(reauthWindow.Seconds()))).Scan(&fresh); err != nil {
+				return err
+			}
+		}
+		if !fresh {
+			return &httpx.Error{Status: http.StatusForbidden, Code: "reauth_required",
+				Message: fmt.Sprintf("sign in again with single sign-on, then %s within %d minutes", what, int(reauthWindow.Minutes()))}
+		}
+		return nil
+	}
+	wrong := &httpx.Error{Status: http.StatusForbidden, Code: "password_required", Message: "enter your current password to " + what}
+	if password == "" {
+		return wrong
+	}
+	if ok, err := auth.CheckPassword(r.Context(), *hash, password); err != nil {
+		return err
+	} else if !ok {
+		return wrong
+	}
 	return nil
 }
 
