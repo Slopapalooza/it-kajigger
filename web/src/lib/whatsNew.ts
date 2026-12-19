@@ -18,6 +18,18 @@ export type WhatsNewRelease = { version: string; items: WhatsNewItem[] };
 
 export const WHATS_NEW: WhatsNewRelease[] = [
   {
+    version: "0.1.25",
+    items: [
+      {
+        title: "Self-signed HTTPS certificates",
+        body: "For a lab or an internal network without a certificate from a CA, Create self-signed under Administration › HTTPS makes one for the server's names and uses it right away. Download it from the list and install it as a trusted root on each computer that connects: browsers warn and agents stay on http until it is.",
+        to: "/admin/https",
+        link: "Open HTTPS",
+        admin: true,
+      },
+    ],
+  },
+  {
     version: "0.1.24",
     items: [
       {

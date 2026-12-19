@@ -34,6 +34,8 @@ func Mount(priv chi.Router, s *Service) {
 	admin.Get("/system/https/orders/{id}", h(s.getOrder))
 	admin.Post("/system/https/orders/{id}/cancel", h(s.cancelOrder))
 	admin.Post("/system/https/upload", h(s.postUpload))
+	admin.Post("/system/https/self-signed", h(s.postSelfSigned))
+	admin.Get("/system/https/certificates/{id}/download", h(s.downloadCert))
 	admin.Post("/system/https/certificates/{id}/activate", h(s.activateCert))
 	admin.Delete("/system/https/certificates/{id}", h(s.deleteCert))
 	admin.Post("/system/https/switch", h(s.postSwitch))
@@ -234,6 +236,9 @@ func (s *Service) certProblem(ctx context.Context, cfg Config, row *certRow) *pr
 		return nil
 	}
 	if left < 14*24*time.Hour {
+		if row.Source == "self_signed" {
+			return &problem{"warning", fmt.Sprintf("The self-signed certificate expires on %s. Create a new one and install it on the devices again, or order one from Let's Encrypt.", day(row.NotAfter))}
+		}
 		return &problem{"warning", fmt.Sprintf("The uploaded certificate expires on %s. Upload its replacement, or order one from Let's Encrypt.", day(row.NotAfter))}
 	}
 	return nil
