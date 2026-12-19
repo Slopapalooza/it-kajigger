@@ -143,8 +143,10 @@ can read). Each records a change receipt (design 24).
 screens only (never in credential dialogs, `CPUS_CREDUI`). It asks the broker for a challenge over a pipe that only a
 genuine `LogonUI.exe` running as SYSTEM may use. The QR encodes a portal URL `{server}/jit/qr/{challenge_id}`, where `{server}` is the server's public URL
 (`KAJIGGER_PUBLIC_URL`); the broker accepts it only with the path `/jit/qr/<challenge_id>` and an `https://` scheme (or
-`http://` when the agent itself talks to an `http://` server), without comparing host names; the
-technician opens it on a phone browser, signs in normally (with two-factor sign-in), compares the device and the
+`http://` when the agent itself talks to an `http://` server), without comparing host names (the URL comes in the
+`login_challenge` answer, which is not signed, so whoever controls the agent's connection could show a look-alike
+portal's address; the same holds for the decision text the user interface shows; nothing runs without a signed
+grant); the technician opens it on a phone browser, signs in normally (with two-factor sign-in), compares the device and the
 match code, and approves. The native mobile app is a later phase.
 The tile is a provider tile of its own (not a variant of a user's tile), and its picture is the QR code. When the
 session LogonUI runs in belongs to a temporary account with a live lease, the tile asks for surface `unlock`, also
