@@ -260,8 +260,10 @@ func (h *handler) create(w http.ResponseWriter, r *http.Request) error {
 			clientID = v.(int64)
 			add("client_id", "", clientID)
 		}
-		// The access middleware checks a numeric client_id in the body; this also covers one sent as a string.
-		if err := access.Allowed(r, &clientID, res.Client == ClientOptional); err != nil {
+		// The access middleware checks a numeric client_id in the body; this also covers one sent as a string. A row
+		// without a client (a shared vendor, a global folder) belongs to every client: technicians limited to some
+		// clients may read those but not create them.
+		if err := access.Allowed(r, &clientID, false); err != nil {
 			return err
 		}
 	}

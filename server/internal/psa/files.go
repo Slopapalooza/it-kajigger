@@ -393,7 +393,9 @@ func (m *module) uploadFile(w http.ResponseWriter, r *http.Request) error {
 	if err := m.checkFileLinks(ctx, &meta); err != nil {
 		return err
 	}
-	if err := access.Allowed(r, meta.clientID, true); err != nil {
+	// A file without a client (a general file, or one of a global article, which every client's portal may show)
+	// belongs to every client: technicians limited to some clients may read those but not add them.
+	if err := access.Allowed(r, meta.clientID, false); err != nil {
 		return err
 	}
 	if meta.entityType != nil {

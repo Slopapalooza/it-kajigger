@@ -1,0 +1,164 @@
+//go:build integration
+
+package psa
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+
+	"kajigger/internal/access"
+	"kajigger/internal/auth"
+	"kajigger/internal/db"
+)
+
+// apiHarness serves the PSA routes behind the access middleware, as the server does, signed in as user.
+type apiHarness struct {
+	t      *testing.T
+	router chi.Router
+	user   *auth.User
+}
+
+func newAPIHarness(t *testing.T) *apiHarness {
+	t.Helper()
+	if !strings.Contains(testApp.Cfg.DatabaseURL, "kajigger_features") && !strings.Contains(testApp.Cfg.DatabaseURL, "/kajigger_cr_") {
+		t.Skip("set KAJIGGER_DATABASE_URL to the kajigger_features database")
+	}
+	if err := db.Migrate(context.Background(), testApp.DB); err != nil {
+		t.Fatal(err)
+	}
+	h := &apiHarness{t: t, router: chi.NewRouter()}
+	h.router.Route("/api/v1", func(api chi.Router) {
+		pub := chi.NewRouter()
+		api.Group(func(priv chi.Router) {
+			priv.Use(func(next http.Handler) http.Handler {
+				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					next.ServeHTTP(w, r.WithContext(auth.WithUser(r.Context(), h.user)))
+				})
+			})
+			priv.Use(access.Middleware(testApp.DB))
+			Mount(pub, priv, testApp)
+		})
+	})
+	return h
+}
+
+// do sends a JSON request (body "" for none) and returns the status and the decoded answer.
+func (h *apiHarness) do(u *auth.User, method, path, body string) (int, map[string]any) {
+	h.t.Helper()
+	h.user = u
+	req := httptest.NewRequest(method, "/api/v1"+path, strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.router.ServeHTTP(rec, req)
+	var out map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &out)
+	return rec.Code, out
+}
+
+// upload posts a file to /files with the given form fields.
+func (h *apiHarness) upload(u *auth.User, fields map[string]string) (int, map[string]any) {
+	h.t.Helper()
+	h.user = u
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	for k, v := range fields {
+		_ = mw.WriteField(k, v)
+	}
+	fw, _ := mw.CreateFormFile("file", "note.txt")
+	_, _ = fw.Write([]byte("hello " + time.Now().String()))
+	_ = mw.Close()
+	req := httptest.NewRequest("POST", "/api/v1/files", &body)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	rec := httptest.NewRecorder()
+	h.router.ServeHTTP(rec, req)
+	var out map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &out)
+	return rec.Code, out
+}
+
+// A technician limited to selected clients reads global articles, shared vendors, global folders, and general files,
+// but may not create, change, or delete them: they belong to every client.
+func TestLimitedTechnicianGlobalRecords(t *testing.T) {
+	h := newAPIHarness(t)
+	ctx := context.Background()
+	a := testApp
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	stamp := strings.ReplaceAll(time.Now().Format("150405.000"), ".", "")
+	var clientID, vendorID, folderID, docID, techID int64
+	must(a.DB.QueryRow(ctx, `insert into clients (name) values ($1) returning id`, "Limited "+stamp).Scan(&clientID))
+	must(a.DB.QueryRow(ctx, `insert into vendors (name) values ($1) returning id`, "Shared vendor "+stamp).Scan(&vendorID))
+	must(a.DB.QueryRow(ctx, `insert into folders (name, kind) values ($1, 'file') returning id`, "Global folder "+stamp).Scan(&folderID))
+	must(a.DB.QueryRow(ctx, `insert into documents (title, content, portal_visible) values ($1, 'Steps', true) returning id`, "Global article "+stamp).Scan(&docID))
+	must(a.DB.QueryRow(ctx, `select id from users order by id limit 1`).Scan(&techID))
+	t.Cleanup(func() {
+		_, _ = a.DB.Exec(ctx, `delete from files where client_id = $1 or folder_id = $2 or (entity_type = 'document' and entity_id = $3)`, clientID, folderID, docID)
+		_, _ = a.DB.Exec(ctx, `delete from vendors where id = $1 or client_id = $2 or name like $3`, vendorID, clientID, "%"+stamp)
+		_, _ = a.DB.Exec(ctx, `delete from folders where id = $1 or client_id = $2 or name like $3`, folderID, clientID, "%"+stamp)
+		_, _ = a.DB.Exec(ctx, `delete from documents where id = $1 or client_id = $2 or title like $3`, docID, clientID, "%"+stamp)
+		_, _ = a.DB.Exec(ctx, `delete from clients where id = $1`, clientID)
+	})
+	perms := map[string]bool{"docs.view": true, "docs.edit": true, "tickets.view": true, "tickets.edit": true}
+	limited := &auth.User{ID: techID, Name: "Limited", Role: "technician", Perms: perms, ClientIDs: []int64{clientID}}
+	everyone := &auth.User{ID: techID, Name: "All clients", Role: "technician", Perms: perms, AllClients: true}
+
+	// Reads stay open.
+	for _, path := range []string{fmt.Sprintf("/vendors/%d", vendorID), fmt.Sprintf("/folders/%d", folderID), fmt.Sprintf("/documents/%d", docID)} {
+		if st, _ := h.do(limited, "GET", path, ""); st != 200 {
+			t.Errorf("limited GET %s: %d", path, st)
+		}
+	}
+	// Writes to the global records are refused.
+	for _, c := range []struct{ method, path, body string }{
+		{"PATCH", fmt.Sprintf("/vendors/%d", vendorID), `{"notes":"changed"}`},
+		{"DELETE", fmt.Sprintf("/vendors/%d", vendorID), ""},
+		{"PATCH", fmt.Sprintf("/folders/%d", folderID), `{"name":"renamed"}`},
+		{"DELETE", fmt.Sprintf("/folders/%d", folderID), ""},
+		{"PATCH", fmt.Sprintf("/documents/%d", docID), `{"content":"phishing link"}`},
+		{"DELETE", fmt.Sprintf("/documents/%d?permanent=1", docID), ""},
+		{"POST", "/vendors", `{"name":"New shared ` + stamp + `"}`},
+		{"POST", "/folders", `{"name":"New global ` + stamp + `","kind":"file"}`},
+		{"POST", "/documents", `{"title":"New global ` + stamp + `","portal_visible":true}`},
+	} {
+		if st, out := h.do(limited, c.method, c.path, c.body); st != 403 {
+			t.Errorf("limited %s %s: %d %v, want 403", c.method, c.path, st, out)
+		}
+	}
+	if st, _ := h.upload(limited, map[string]string{"folder_id": fmt.Sprint(folderID)}); st != 403 {
+		t.Errorf("limited upload into a global folder: %d", st)
+	}
+	if st, _ := h.upload(limited, map[string]string{"entity_type": "document", "entity_id": fmt.Sprint(docID)}); st != 403 {
+		t.Errorf("limited upload onto a global article: %d", st)
+	}
+	if st, _ := h.upload(limited, map[string]string{}); st != 403 {
+		t.Errorf("limited upload of a general file: %d", st)
+	}
+	// Their own client's records work as before.
+	if st, out := h.do(limited, "POST", "/vendors", fmt.Sprintf(`{"name":"Client vendor %s","client_id":%d}`, stamp, clientID)); st != 201 {
+		t.Errorf("limited create a client vendor: %d %v", st, out)
+	}
+	if st, out := h.upload(limited, map[string]string{"client_id": fmt.Sprint(clientID)}); st != 201 {
+		t.Errorf("limited upload to their client: %d %v", st, out)
+	}
+	// A technician with every client still manages global records.
+	if st, out := h.do(everyone, "PATCH", fmt.Sprintf("/vendors/%d", vendorID), `{"notes":"changed"}`); st != 200 {
+		t.Errorf("all-clients PATCH vendor: %d %v", st, out)
+	}
+	if st, out := h.do(everyone, "POST", "/vendors", `{"name":"Shared again `+stamp+`"}`); st != 201 {
+		t.Errorf("all-clients create a shared vendor: %d %v", st, out)
+	}
+}

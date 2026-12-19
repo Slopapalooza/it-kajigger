@@ -426,11 +426,20 @@ func revealParent(method string, segs []string) []string {
 // ---------------------------------------------------------------- client access
 
 // A record route names a record by id; lookup returns the record's client. nullOK says whether a record without
-// a client (a global knowledge base article, a shared vendor) is open to technicians limited to some clients.
+// a client (a global knowledge base article, a shared vendor) is open to technicians limited to some clients. Such a
+// record belongs to every client, so they may read it but not change it: a write to it is refused unless nullWrite
+// says the handler decides (a technician's own canned replies and internal time have no client either).
 type recordRoute struct {
-	pattern []string // "{id}" marks the id segment
-	lookup  string
-	nullOK  bool
+	pattern   []string // "{id}" marks the id segment
+	lookup    string
+	nullOK    bool
+	nullWrite bool
+}
+
+// Record routes whose handler checks writes to a record without a client itself.
+var nullWriteRoutes = map[string]bool{
+	"/canned-replies/{id}/**": true, // personal replies, and shared ones for every client need every client (cannedEditable)
+	"/time/{id}/**":           true, // internal time; time on a ticket follows the ticket's client (time.go)
 }
 
 var recordRoutes = compileRecords([]struct {
@@ -494,7 +503,7 @@ func compileRecords(in []struct {
 }) []recordRoute {
 	out := make([]recordRoute, 0, len(in))
 	for _, r := range in {
-		out = append(out, recordRoute{pattern: split(r.path), lookup: r.lookup, nullOK: r.nullOK})
+		out = append(out, recordRoute{pattern: split(r.path), lookup: r.lookup, nullOK: r.nullOK, nullWrite: nullWriteRoutes[r.path]})
 	}
 	return out
 }
@@ -560,7 +569,7 @@ func checkClients(r *http.Request, db *pgxpool.Pool, u *auth.User, segs []string
 			return err
 		}
 		if cid == nil {
-			if !rr.nullOK {
+			if !rr.nullOK || !rr.nullWrite && isWrite(r.Method) {
 				return errClient
 			}
 		} else if !u.ClientAllowed(*cid) {
@@ -595,6 +604,10 @@ func checkClients(r *http.Request, db *pgxpool.Pool, u *auth.User, segs []string
 		}
 	}
 	return nil
+}
+
+func isWrite(method string) bool {
+	return method != http.MethodGet && method != http.MethodHead && method != http.MethodOptions
 }
 
 // rawBody reports a route whose body is a file's bytes, which the handler streams and never reads as JSON: a Ghost

@@ -47,7 +47,9 @@ permissions and reports).
 Lists leave other clients' rows out, and the record in the path (`/tickets/12`, `/rmm/devices/7/...`), a
 `client_id` in the query string, and a `client_id`/`client_ids` in a JSON body are checked: another client's record
 answers 403 `you do not have access to this client`. Records without a client are left out too, except global
-knowledge base articles, shared vendors, folders, and files. Permissions that act on every client at once
+knowledge base articles, shared vendors, folders, and files, which these technicians can read but not create, change,
+or delete (they belong to every client; a global article may be shown in every client's portal). Their own canned
+replies and internal time, which have no client either, stay theirs to change. Permissions that act on every client at once
 (`automation.edit`, `admin`), creating clients, and changing the billing catalog every client shares (products,
 tax rates, and purchase payment methods; reading it stays open) are not available to these technicians, and the
 global NetBox object lists are limited to shared catalog models (manufacturers, device types, ...). Their purchases
