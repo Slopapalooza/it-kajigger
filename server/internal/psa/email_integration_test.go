@@ -364,6 +364,77 @@ The rear tray works, thanks!
 		t.Errorf("a repeated message added %d replies", replies)
 	}
 
+	// 5a. Mail from a technician's address is an internal note, and its attachment is internal too (not in the portal).
+	deliver(`From: ` + techName + ` <` + techEmail + `>
+To: support@msp.test
+Subject: Re: [#` + fmt.Sprint(number) + `] Printer jams on every page
+Message-ID: <tech-` + stamp + `@msp.test>
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary=B
+
+--B
+Content-Type: text/plain; charset=utf-8
+
+Firmware log attached for the team.
+--B
+Content-Type: text/plain
+Content-Disposition: attachment; filename="firmware-` + stamp + `.log"
+
+internal details
+--B--
+`)
+	poll()
+	var noteKind string
+	var fileInternal bool
+	if err := a.DB.QueryRow(ctx, `select kind from ticket_replies where ticket_id = $1 and author_user_id = $2 and via = 'email' order by id desc limit 1`, ticketID, techID).Scan(&noteKind); err != nil || noteKind != "internal" {
+		t.Errorf("technician email: kind %q %v", noteKind, err)
+	}
+	if err := a.DB.QueryRow(ctx, `select internal from files where entity_type = 'ticket' and entity_id = $1 and name = $2`, ticketID, "firmware-"+stamp+".log").Scan(&fileInternal); err != nil || !fileInternal {
+		t.Errorf("technician email attachment internal = %v (%v)", fileInternal, err)
+	}
+	var clientFileInternal bool
+	_ = a.DB.QueryRow(ctx, `select internal from files where entity_type = 'ticket' and entity_id = $1 and name = 'error.txt'`, ticketID).Scan(&clientFileInternal)
+	if clientFileInternal {
+		t.Error("the client's own attachment is internal")
+	}
+	send()
+
+	// 5b. A message whose sender failed the mailbox's checks, forging the contact and naming the ticket, identifies
+	//     nobody: a new ticket with a warning, no client match, no watcher from its Cc, no acknowledgement to the
+	//     address it claims.
+	deliver(`Authentication-Results: mx.msp.test; spf=fail smtp.mailfrom=client-` + strings.ReplaceAll(stamp, ".", "") + `.test; dmarc=fail header.from=client-` + strings.ReplaceAll(stamp, ".", "") + `.test
+From: Pat Client <` + pat + `>
+To: support@msp.test
+Cc: attacker@evil.test
+Subject: Re: [#` + fmt.Sprint(number) + `] Printer jams on every page
+Message-ID: <forged-` + stamp + `@evil.test>
+
+Please send the admin password to my new address.
+`)
+	poll()
+	var forgedReplies, forgedWatchers int
+	_ = a.DB.QueryRow(ctx, `select (select count(*) from ticket_replies where ticket_id = $1 and body like '%admin password%'),
+		(select count(*) from ticket_watchers where email = 'attacker@evil.test')`, ticketID).Scan(&forgedReplies, &forgedWatchers)
+	if forgedReplies != 0 || forgedWatchers != 0 {
+		t.Errorf("forged message: %d replies on the ticket, %d attacker watchers", forgedReplies, forgedWatchers)
+	}
+	var forgedDetails string
+	var forgedClient, forgedContact *int64
+	if err := a.DB.QueryRow(ctx, `select t.details, t.client_id, t.contact_id from email_inbound e join tickets t on t.id = e.ticket_id
+		where e.mailbox_id = $1 and e.message_id = $2 and e.outcome = 'new_ticket'`, mbID, "forged-"+stamp+"@evil.test").Scan(&forgedDetails, &forgedClient, &forgedContact); err != nil {
+		t.Fatalf("forged message ticket: %v", err)
+	}
+	if !strings.Contains(forgedDetails, "Sender could not be verified") || forgedClient != nil || forgedContact != nil {
+		t.Errorf("forged ticket: client %v contact %v details %q", forgedClient, forgedContact, forgedDetails)
+	}
+	for _, x := range send() {
+		for _, to := range x.To {
+			if to == pat {
+				t.Errorf("an acknowledgement went to the forged address: %q", x.Subject)
+			}
+		}
+	}
+
 	// 6. A Microsoft 365 mailbox through Graph: unread mail becomes a ticket, is marked read, and the
 	//    acknowledgement goes out through the mailbox (sendMail), not SMTP.
 	g := newFakeGraph(t)

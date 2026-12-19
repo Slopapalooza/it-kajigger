@@ -589,14 +589,18 @@ has `[#<number>]`. It becomes a public reply (`via: "email"`, quoted text remove
 the ticket's client, the requester, or a watcher; a resolved or on-hold ticket goes back to open. Mail from a
 technician's address becomes an internal note instead: a From header proves nothing, so it is never sent on to the
 client, does not count as the first response, and adds no watchers. A From address recovered from a malformed
-header identifies nobody.
+header identifies nobody, and so does a message whose sender the receiving mailbox found forged (its
+`Authentication-Results` header says `dmarc=fail`, or `spf=fail`/`softfail` without an aligned DKIM pass): it becomes a
+new ticket headed by a "Sender could not be verified" warning, with no contact or client matched (the mailbox's
+`default_client_id` still applies), no watchers, and no acknowledgement. Mailboxes that record no verdict work as
+before.
 Otherwise, and for closed tickets, it becomes a new ticket that mentions the old one. New tickets take the client
 of the contact with the sender's address, else the only client whose contacts share the sender's domain (never a
 free mail domain), else the mailbox's `default_client_id`. Attachments are saved on the ticket (internal when the
 message became an internal note); with
 `add_cc_watchers` everyone on To/Cc (except our addresses) becomes a watcher. Auto-replies, bounces, list mail,
 and our own messages are skipped. Every message is logged in `email_inbound`, which also prevents processing one
-twice. NUL bytes and invalid UTF-8 are removed, at most 50 attachments are kept, and a message that fails three times
+twice; a message that becomes a ticket or reply is logged in the same transaction, so a failure cannot file it twice. NUL bytes and invalid UTF-8 are removed, at most 50 attachments are kept, and a message that fails three times
 is logged as `error` and skipped so it cannot hold up the mailbox. One poll at a time reads a mailbox. Changing a
 mailbox's IMAP host, user name, port, or security without entering the password again clears the stored password.
 

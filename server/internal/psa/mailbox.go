@@ -171,6 +171,14 @@ type inboundLog struct {
 }
 
 func (m *module) logInbound(ctx context.Context, mb mailboxRow, in *mail.Inbound, l inboundLog) error {
+	_, err := logInboundTx(ctx, m.a.DB, mb, in, l)
+	return err
+}
+
+// logInboundTx writes the log row in a transaction. A message that becomes a ticket or a reply is logged in the same
+// transaction, so its Message-ID is marked filed exactly when the ticket or reply exists: a failure in between can
+// neither file it twice nor lose it. filed is false when the Message-ID was already logged as filed.
+func logInboundTx(ctx context.Context, db dbtx, mb mailboxRow, in *mail.Inbound, l inboundLog) (filed bool, err error) {
 	var msgID, from, subject *string
 	if in != nil {
 		if in.MessageID != "" {
@@ -178,8 +186,18 @@ func (m *module) logInbound(ctx context.Context, mb mailboxRow, in *mail.Inbound
 		}
 		from, subject = &in.From, &in.Subject
 	}
-	_, err := m.a.DB.Exec(ctx, `insert into email_inbound (mailbox_id, message_id, from_addr, subject, outcome, note, ticket_id, reply_id)
+	tag, err := db.Exec(ctx, `insert into email_inbound (mailbox_id, message_id, from_addr, subject, outcome, note, ticket_id, reply_id)
 		values ($1, $2, $3, $4, $5, nullif($6, ''), $7, $8) on conflict do nothing`, mb.ID, msgID, from, subject, l.outcome, l.note, l.ticketID, l.replyID)
+	return err == nil && tag.RowsAffected() == 1, err
+}
+
+// fileInbound logs a message as filed in the transaction that files it, and rolls that back when the same
+// Message-ID was filed meanwhile.
+func fileInbound(ctx context.Context, tx pgx.Tx, mb mailboxRow, in *mail.Inbound, l inboundLog) error {
+	filed, err := logInboundTx(ctx, tx, mb, in, l)
+	if err == nil && !filed {
+		err = errors.New("the message was filed meanwhile")
+	}
 	return err
 }
 
@@ -283,7 +301,9 @@ func (m *module) handleInbound(ctx context.Context, mb mailboxRow, raw []byte) e
 	if err != nil {
 		return err
 	}
-	if ticketID != 0 {
+	// The receiving mailbox found the From address forged (its SPF, DKIM, or DMARC check failed): the message
+	// identifies nobody, so it never joins a ticket, matches a client, or adds watchers (inboundTicket).
+	if ticketID != 0 && !senderFailed(in) {
 		handled, err := m.inboundReply(ctx, mb, in, ticketID, s, ours)
 		if err != nil || handled {
 			return err
@@ -420,7 +440,7 @@ func (m *module) inboundReply(ctx context.Context, mb mailboxRow, in *mail.Inbou
 				return err
 			}
 		}
-		return nil
+		return fileInbound(ctx, tx, mb, in, inboundLog{outcome: "reply", ticketID: &ticketID, replyID: &replyID})
 	})
 	if err != nil {
 		return false, err
@@ -428,9 +448,6 @@ func (m *module) inboundReply(ctx context.Context, mb mailboxRow, in *mail.Inbou
 	m.saveInboundFiles(ctx, in, ticketID, clientID, who.technician) // a technician's mail is an internal note, and so are its files
 	if s.AddCCWatchers && !who.technician {
 		m.addInboundWatchers(ctx, in, ticketID, ours, requester)
-	}
-	if err := m.logInbound(ctx, mb, in, inboundLog{outcome: "reply", ticketID: &ticketID, replyID: &replyID}); err != nil {
-		return true, err
 	}
 	if !who.technician {
 		m.notifyClientReply(ctx, ticketID, replyID, senderLabel(in), body)
@@ -483,12 +500,25 @@ func (m *module) identifySender(ctx context.Context, in *mail.Inbound, ticketID 
 	return who, watcher, nil
 }
 
+// senderFailed reports a message whose receiving mailbox recorded that the From address failed its sender checks.
+// No verdict (a mailbox that adds no Authentication-Results header) is not a failure.
+func senderFailed(in *mail.Inbound) bool { return in.SenderAuth == "fail" }
+
+// unverifiedNote heads a ticket made from a message whose sender failed the mailbox's checks.
+const unverifiedNote = "**Sender could not be verified.** The receiving mailbox's sender checks (SPF, DKIM, or DMARC) failed for %s, " +
+	"so the From address may be forged. This email was not matched to a contact, a client, or an existing ticket, nobody on it was added " +
+	"as a watcher, and no acknowledgement was sent. Check with the sender another way before acting on it."
+
 // inboundTicket creates a ticket from a message. related is a ticket the message tried to answer (closed, or the
 // sender was not part of it), mentioned in the new ticket.
 func (m *module) inboundTicket(ctx context.Context, mb mailboxRow, in *mail.Inbound, s emailSettings, ours map[string]bool, related int64) error {
-	clientID, contactID, err := m.matchClient(ctx, in, s)
-	if err != nil {
-		return err
+	unverified := senderFailed(in)
+	var clientID, contactID *int64
+	if !unverified {
+		var err error
+		if clientID, contactID, err = m.matchClient(ctx, in, s); err != nil {
+			return err
+		}
 	}
 	if clientID == nil {
 		clientID = mb.DefaultClient
@@ -505,9 +535,14 @@ func (m *module) inboundTicket(ctx context.Context, mb mailboxRow, in *mail.Inbo
 	if related != 0 {
 		var number int64
 		_ = m.a.DB.QueryRow(ctx, `select number from tickets where id = $1`, related).Scan(&number)
-		if number != 0 {
+		if number != 0 && unverified {
+			details = fmt.Sprintf("This email names ticket #%d.\n\n%s", number, mail.StripReply(in.Text))
+		} else if number != 0 {
 			details = fmt.Sprintf("This email answered ticket #%d, which is closed or which the sender is not part of.\n\n%s", number, mail.StripReply(in.Text))
 		}
+	}
+	if unverified {
+		details = fmt.Sprintf(unverifiedNote, in.From) + "\n\n" + details
 	}
 	name := strings.TrimSpace(in.FromName)
 	t := newTicket{
@@ -519,7 +554,7 @@ func (m *module) inboundTicket(ctx context.Context, mb mailboxRow, in *mail.Inbo
 		t.requesterName = &name
 	}
 	var id int64
-	err = pgx.BeginFunc(ctx, m.a.DB, func(tx pgx.Tx) error {
+	err := pgx.BeginFunc(ctx, m.a.DB, func(tx pgx.Tx) error {
 		var err error
 		if t.ticketLinks, err = resolveLinks(ctx, tx, t.ticketLinks, t.client != nil, true, true); err != nil {
 			return err
@@ -530,19 +565,24 @@ func (m *module) inboundTicket(ctx context.Context, mb mailboxRow, in *mail.Inbo
 		if _, err = tx.Exec(ctx, `update tickets set mailbox_id = $2 where id = $1`, id, mb.ID); err != nil {
 			return err
 		}
-		return m.slaSync(ctx, tx, id, true)
+		if err := m.slaSync(ctx, tx, id, true); err != nil {
+			return err
+		}
+		l := inboundLog{outcome: "new_ticket", ticketID: &id}
+		if unverified {
+			l.note = "the sender failed the mailbox's sender checks"
+		}
+		return fileInbound(ctx, tx, mb, in, l)
 	})
 	if err != nil {
 		return err
 	}
 	m.saveInboundFiles(ctx, in, id, clientID, false)
-	if s.AddCCWatchers {
+	if s.AddCCWatchers && !unverified {
 		m.addInboundWatchers(ctx, in, id, ours, &in.From)
 	}
-	if err := m.logInbound(ctx, mb, in, inboundLog{outcome: "new_ticket", ticketID: &id}); err != nil {
-		return err
-	}
-	m.notifyCreated(ctx, id)
+	// No acknowledgement to an address that may be forged: it would go to the real owner of the address.
+	m.notifyCreatedAck(ctx, id, !unverified)
 	return nil
 }
 
