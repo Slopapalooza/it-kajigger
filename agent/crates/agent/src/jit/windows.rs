@@ -95,13 +95,21 @@ fn is_domain_controller() -> Option<bool> {
     }
 }
 
-/// Whether a scheduled task exists: Task Scheduler keeps each task's definition as a file under
-/// `%SystemRoot%\System32\Tasks`, named by its path (readable by SYSTEM and Administrators).
-fn task_exists(name: &str) -> bool {
-    platform::win::system_dir()
-        .join("Tasks")
-        .join(name.trim_start_matches('\\'))
-        .is_file()
+/// Whether a scheduled task is registered, as Task Scheduler itself answers (`schtasks /Query /TN`); `None` when it
+/// could not be asked. Not by the file under `%SystemRoot%\System32\Tasks`: users may add files in that folder, so a
+/// planted file would make a missing task look present (B-31).
+fn task_exists(name: &str) -> Option<bool> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let output = std::process::Command::new(platform::win::system_dir().join("schtasks.exe"))
+        .args(["/Query", "/TN", name])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .ok()?;
+    Some(output.success())
 }
 
 pub struct WindowsHost {
@@ -226,7 +234,8 @@ impl ModuleHost for WindowsHost {
         {
             left.push("the context menu entries");
         }
-        if task_exists(BACKSTOP_TASK) {
+        // A task that cannot be asked about counts as remaining: removal is not confirmed.
+        if task_exists(BACKSTOP_TASK) != Some(false) {
             left.push(r"the backstop task \ITKJ\JIT cleanup");
         }
         left
@@ -246,7 +255,7 @@ impl ModuleHost for WindowsHost {
         if !verbs_ok {
             gaps.push("the context menu entries are missing or changed");
         }
-        if !task_exists(BACKSTOP_TASK) {
+        if task_exists(BACKSTOP_TASK) != Some(true) {
             gaps.push(r"the backstop task \ITKJ\JIT cleanup is missing");
         }
         // On a domain controller the broker never registers the Credential Provider; when that cannot be told,
