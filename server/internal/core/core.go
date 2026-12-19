@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -304,6 +305,59 @@ func (m *module) listAudit(w http.ResponseWriter, r *http.Request) error {
 	return m.feed(w, r, "audit_log", "t.summary, t.user_name, t.entity_type, t.action")
 }
 
+// auditTypes says which audit entries a technician who is not an administrator may read: those about records their
+// role may view. Summaries name what the role cannot otherwise see (ticket subjects, credential names, payment
+// amounts), so a type not listed here (users, roles, API keys, settings, server backups and updates, and anything
+// added later) stays with administrators. "" means every technician.
+var auditTypes = map[string][]string{
+	"":             {"client"},
+	"tickets.view": {"ticket", "ticket_reply", "ticket_material", "time_entry", "project", "canned reply"},
+	"billing.view": {"invoice", "payment", "quote", "agreement", "purchase", "recurring_invoice", "product", "tax rate",
+		"autopay_method", "purchase payment method", "work type"},
+	"docs.view":        {"contact", "vendor", "document", "file", "folder", "domain", "certificate", "software", "software_assignment"},
+	"credentials.view": {"credential"},
+	"devices.view": {"device", "device group", "device_folder", "alert", "patch", "patch_rule", "policy", "script",
+		"scheduled task", "job", "backup_monitor", "backup_unmatched", "enrollment_token", "remote_session", "remote_guest_link",
+		"remote_support", "library_file", "recovery_key"},
+}
+
+// auditPrefixes are type prefixes per permission, for modules that name their types per object kind.
+var auditPrefixes = map[string][]string{
+	"netbox.view": {"netbox."},
+	"jit.view":    {"jit_"},
+}
+
+// auditFilter returns the condition that limits audit entries to the types u may read ("true" for administrators),
+// adding its arguments to args.
+func auditFilter(u *auth.User, args *[]any) string {
+	if u == nil {
+		return "false"
+	}
+	if u.IsAdmin() {
+		return "true"
+	}
+	types, prefixes := []string{}, []string{}
+	for perm, list := range auditTypes {
+		if perm == "" || u.Can(perm) {
+			types = append(types, list...)
+		}
+	}
+	for perm, list := range auditPrefixes {
+		if u.Can(perm) {
+			prefixes = append(prefixes, list...)
+		}
+	}
+	sort.Strings(types)
+	sort.Strings(prefixes)
+	*args = append(*args, types)
+	cond := "(t.entity_type = any($" + itoa(len(*args)) + "::text[])"
+	if len(prefixes) > 0 {
+		*args = append(*args, prefixes)
+		cond += " or exists (select 1 from unnest($" + itoa(len(*args)) + "::text[]) p where starts_with(t.entity_type, p))"
+	}
+	return cond + ")"
+}
+
 func (m *module) listActivities(w http.ResponseWriter, r *http.Request) error {
 	return m.feed(w, r, "activities", "t.message, t.kind")
 }
@@ -334,8 +388,11 @@ func (m *module) feed(w http.ResponseWriter, r *http.Request, table, searchCols 
 		if v := r.URL.Query().Get("severity"); v != "" {
 			add("t.severity = ?", v)
 		}
-	} else if v := r.URL.Query().Get("entity_type"); v != "" {
-		add("t.entity_type = ?", v)
+	} else {
+		if v := r.URL.Query().Get("entity_type"); v != "" {
+			add("t.entity_type = ?", v)
+		}
+		where = append(where, auditFilter(auth.From(r.Context()), &args))
 	}
 	if q := strings.TrimSpace(r.URL.Query().Get("q")); q != "" {
 		add("concat_ws(' ', "+searchCols+") ilike '%' || ? || '%'", q)
@@ -356,6 +413,14 @@ func (m *module) feed(w http.ResponseWriter, r *http.Request, table, searchCols 
 	items, err := m.a.QueryMaps(r.Context(), sql, args...)
 	if err != nil {
 		return err
+	}
+	if table == "audit_log" {
+		// Where technicians signed in from is for administrators.
+		if u := auth.From(r.Context()); u == nil || !u.IsAdmin() {
+			for _, it := range items {
+				delete(it, "ip")
+			}
+		}
 	}
 	httpx.OK(w, httpx.List{Items: items, Total: total})
 	return nil

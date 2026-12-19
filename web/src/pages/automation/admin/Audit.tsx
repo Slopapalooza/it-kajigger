@@ -5,7 +5,7 @@ import { Link } from "react-router";
 import { DataTable, useList, type Column } from "@/components/table";
 import { Badge, EmptyState, PageHeader, Select, Tooltip, type Tone } from "@/components/ui";
 import { fmtDateTime, timeAgo } from "@/lib/format";
-import { useScope } from "@/lib/scope";
+import { useIsAdmin, useScope } from "@/lib/scope";
 import { ScopeNote } from "@/layout/AppShell";
 
 type Entry = {
@@ -93,6 +93,7 @@ const ACTION_TONE: Record<string, Tone> = {
 
 export default function Audit() {
   const scope = useScope();
+  const admin = useIsAdmin();
   const [entityType, setEntityType] = useState("");
   const list = useList<Entry>("/audit", { ...scope.query, entity_type: entityType }, { pageSize: 50 });
   // Other areas of the product record their own types; offer any that show up in the log as filters too.
@@ -130,7 +131,7 @@ export default function Audit() {
       key: "client_name", header: "Client", className: "hidden whitespace-nowrap xl:table-cell",
       cell: (e: Entry) => (e.client_id ? <Link to={`/c/${e.client_id}`} className="text-ink-700 hover:text-brand-700">{e.client_name ?? `#${e.client_id}`}</Link> : <span className="text-ink-300">—</span>),
     }]),
-    { key: "ip", header: "IP address", className: "hidden 2xl:table-cell", cell: (e) => (e.ip ? <code className="font-mono text-[12px] text-ink-600">{e.ip}</code> : <span className="text-ink-300">—</span>) },
+    ...(admin ? [{ key: "ip", header: "IP address", className: "hidden 2xl:table-cell", cell: (e: Entry) => (e.ip ? <code className="font-mono text-[12px] text-ink-600">{e.ip}</code> : <span className="text-ink-300">—</span>) }] : []),
   ];
 
   const filtered = !!list.q || !!entityType;
@@ -139,7 +140,7 @@ export default function Audit() {
       <PageHeader
         icon={ScrollText}
         title="Audit log"
-        subtitle={<><ScopeNote /><span>Entries cannot be edited or deleted. Settings › Data retention decides how long they are kept.</span></>}
+        subtitle={<><ScopeNote /><span>Entries cannot be edited or deleted. Settings › Data retention decides how long they are kept.{!admin && " You see entries about the records your role may view; administrators see every entry and the addresses technicians worked from."}</span></>}
       />
       <DataTable
         columns={columns}
