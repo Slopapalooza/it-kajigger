@@ -600,7 +600,7 @@ is for test setups (`install --allow-http`, section 8).
 The session itself is authenticated by TLS alone: the agent accepts any certificate this machine trusts for the
 server's name. Someone who obtains such a certificate (a taken-over DNS name, a lapsed domain, a root added to the
 machine's store) can answer in the server's place for jobs and `server_address`; the pinned list key (section 10.1)
-protects builds only. A proof of the list key in `welcome` is planned, not built.
+protects builds only.
 
 ## 3. Job kinds
 
