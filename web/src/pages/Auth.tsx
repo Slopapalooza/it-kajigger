@@ -73,6 +73,8 @@ const ssoErrors: Record<string, string> = {
   no_email: "The identity provider did not send an email address, so the account cannot be matched.",
   unconfirmed_email: "Your email address could not be confirmed with the identity provider. Ask an administrator to add your email domain to the single sign-on settings.",
   no_account: "There is no IT-Kajigger account for your email address. Ask an administrator to add you.",
+  unverified_email: "The identity provider says your email address is not verified. Verify it there, then sign in again.",
+  linked_elsewhere: "Your IT-Kajigger account is already linked to another identity at this identity provider. Ask an administrator to unlink it.",
   refused: "Single sign-on did not sign you in. Ask an administrator.",
 };
 

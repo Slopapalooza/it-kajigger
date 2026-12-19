@@ -15,6 +15,8 @@ type Config = {
   auto_create: boolean; default_role_id: number; password_login: "all" | "admins";
   /** acr values (exact match) that count as a multifactor sign-in for admin access approvals. */
   mfa_acr_values: string[];
+  /** upn or preferred_username stands in for a missing email claim (the server resolves the default per provider). */
+  username_as_email: boolean;
 };
 
 /** The server's limits for mfa_acr_values. */
@@ -23,7 +25,7 @@ const ACR_MAX_LEN = 512;
 type View = { config: Config; has_client_secret: boolean; callback_url: string; start_url: string };
 type Form = Config & { client_secret: string };
 
-const fromView = (v: View): Form => ({ ...v.config, allowed_domains: v.config.allowed_domains ?? [], mfa_acr_values: v.config.mfa_acr_values ?? [], password_login: v.config.password_login === "admins" ? "admins" : "all", client_secret: "" });
+const fromView = (v: View): Form => ({ ...v.config, allowed_domains: v.config.allowed_domains ?? [], mfa_acr_values: v.config.mfa_acr_values ?? [], password_login: v.config.password_login === "admins" ? "admins" : "all", username_as_email: !!v.config.username_as_email, client_secret: "" });
 
 function SSOPage() {
   const qc = useQueryClient();
@@ -109,11 +111,17 @@ function SSOPage() {
               <div>
                 <span className="mb-1 block text-[13px] font-medium text-ink-700">
                   Your email domains
-                  <HelpTip className="ml-1">Addresses in these domains count as belonging to the person even when the provider does not mark the email as verified (Entra ID never does).</HelpTip>
+                  <HelpTip className="ml-1">Addresses in these domains count as belonging to the person when the provider does not say whether the email is verified (Entra ID never does). An email the provider marks as not verified is always refused.</HelpTip>
                 </span>
                 <StringList value={form.allowed_domains} onChange={(allowed_domains) => set({ allowed_domains })} placeholder="example.com" addLabel="Add domain"
                   validate={(v) => (/^[a-z0-9.-]+\.[a-z]{2,}$/i.test(v.replace(/^@/, "")) ? null : "Enter a domain such as example.com")} />
-                <p className="mt-1 text-xs text-ink-500">Existing technicians are matched by email the first time they sign in.</p>
+                <p className="mt-1 text-xs text-ink-500">Existing technicians are matched by email the first time they sign in. A technician already linked to another identity at this provider is refused until you unlink it under Technicians.</p>
+              </div>
+              <div>
+                <Switch checked={form.username_as_email} onChange={(username_as_email) => set({ username_as_email })} label="Match by user name when the provider sends no email" />
+                <p className="mt-1 text-xs text-ink-500">
+                  Uses the <span className="font-mono text-[12px]">upn</span> or <span className="font-mono text-[12px]">preferred_username</span> claim, and only for your email domains. Turn it on only if people cannot choose their own user name at the provider. Entra ID accounts without a mailbox need it.
+                </p>
               </div>
               <Switch checked={form.auto_create} onChange={(auto_create) => set({ auto_create })} label="Create technicians automatically for people in these domains" />
               {form.auto_create && (

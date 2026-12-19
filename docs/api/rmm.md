@@ -11,7 +11,7 @@ Writes need the header `X-Requested-With: kajigger` (the UI's `api()` helper add
 | GET | `/auth/status` | `{needs_setup, user|null, company_name, sso: {enabled, label, password_login}}`. `user`: `id, email, name, role` (access level: admin, technician, readonly), `role_name, permissions[], all_clients, client_ids[], totp_enabled, has_password, sso_linked, preferences` |
 | POST | `/auth/login` | Needs `X-Requested-With: kajigger`, like `/auth/setup` and `/auth/logout`. `{email, password, code?}`; 401 code `totp_required` / `totp_invalid` / `invalid_credentials`; 403 code `sso_required` when single sign-on allows passwords for administrators only; 503 code `busy` when the server is already checking as many passwords as it allows (every password check, here and on the account and portal pages, shares 4 slots and a short queue), so try again in a moment. 429 after 5 failed attempts per address and IP, 30 per IP, or 20 per address from anywhere, in 10 minutes (wrong passwords and wrong two-factor codes count; every attempt counts from the moment it starts, so parallel requests get no extra tries). When an address reaches 20, its account is held: only IP addresses it signed in from in the last 90 days can keep trying, within their own limits, and the audit log gets a `login_held` entry. Addresses longer than 254 characters get 401 |
 | GET | `/auth/sso/start?next=/path` | Browser navigation (not JSON): redirects to the identity provider. See "Access control" below |
-| GET | `/auth/sso/callback` | The identity provider's redirect URI. Signs in and redirects to `next`, or to `/login?sso_error=<code>`: `not_configured`, `unreachable`, `expired`, `bad_state`, `idp_refused`, `bad_client`, `bad_token`, `no_subject`, `failed`, `disabled`, `no_email`, `unconfirmed_email`, `no_account`, or `refused`. The sign-in page shows a fixed sentence per code and ignores others; the identity provider's own error text goes to the server log |
+| GET | `/auth/sso/callback` | The identity provider's redirect URI. Signs in and redirects to `next`, or to `/login?sso_error=<code>`: `not_configured`, `unreachable`, `expired`, `bad_state`, `idp_refused`, `bad_client`, `bad_token`, `no_subject`, `failed`, `disabled`, `no_email`, `unconfirmed_email`, `unverified_email`, `linked_elsewhere`, `no_account`, or `refused`. The sign-in page shows a fixed sentence per code and ignores others; the identity provider's own error text goes to the server log |
 | POST | `/auth/logout` | |
 | PATCH | `/me` | `{name?, preferences?: object (merged)}` |
 | POST | `/me/password` | `{current, new}` (12+ characters) |
@@ -23,7 +23,7 @@ Writes need the header `X-Requested-With: kajigger` (the UI's `api()` helper add
 | GET | `/roles` | `{items: [{id, name, description, permissions[], builtin (admin|technician|readonly|null), level, users}], total, permissions: [{key, group, label, help, write, all_clients?}]}` (the catalog) |
 | POST / PATCH | `/roles`, `/roles/{id}` | admin. `{name, description?, permissions[]}`. The Administrator role's permissions cannot change; no other role can have `admin` |
 | DELETE | `/roles/{id}` | admin. 409 for built-in roles and roles still given to technicians |
-| GET / PUT | `/sso/settings` | admin. `{config: {enabled, issuer, client_id, label, allowed_domains[], auto_create, default_role_id, password_login (all|admins), mfa_acr_values[]}, has_client_secret, callback_url, start_url}`. PUT the config fields plus `client_secret` (omit to keep) or `clear_client_secret`. The audit entry names a changed `issuer` and `mfa_acr_values`, old and new |
+| GET / PUT | `/sso/settings` | admin. `{config: {enabled, issuer, client_id, label, allowed_domains[], auto_create, default_role_id, password_login (all|admins), mfa_acr_values[], username_as_email}, has_client_secret, callback_url, start_url}`. PUT the config fields plus `client_secret` (omit to keep) or `clear_client_secret`. `username_as_email` left out or null means on for Microsoft Entra ID and off for other providers; GET returns the value in effect. The audit entry names a changed `issuer`, `mfa_acr_values`, and `username_as_email`, old and new |
 | POST | `/sso/test` | admin. `{issuer?}` -> `{ok, error?, authorization_endpoint?, token_endpoint?}` (OpenID Connect discovery) |
 | GET/POST | `/clients/` | crud. Fields: `name*, abbreviation, type, website, phone, email, address, city, state, postal_code, country, notes, hourly_rate, tags[], netbox_tenant_id, netbox_tenant_slug, netbox_tenant_name, device_approval (automatic|manual)`; a new client created without `device_approval` gets the `client_defaults` setting. Rows add `contact_count, device_count, devices_online, open_tickets, open_alerts`. `?archived=1` |
 | GET/PATCH/DELETE | `/clients/{id}` | DELETE archives; `POST /clients/{id}/restore` |
@@ -57,8 +57,15 @@ Administrators always have every client.
 
 **Single sign-on** (OpenID Connect, authorization code with PKCE): the provider's redirect URI is `callback_url`.
 A technician already linked to the provider's subject signs in. Otherwise a technician with the same email is
-linked when the provider marks the email verified or its domain is in `allowed_domains`; otherwise, with
-`auto_create`, a technician is created with `default_role_id` (never Administrator) and no password. Technicians
+linked when the provider marks the email verified (`email_verified: true`), or does not say (`email_verified`
+absent, as with Entra ID) and its domain is in `allowed_domains`; otherwise, with `auto_create` and an allowed
+domain, a technician is created with `default_role_id` (never Administrator) and no password. An email the provider
+marks as not verified (`email_verified: false`) is refused for linking and creation (`unverified_email`). A
+technician already linked to another subject at the same issuer is never relinked (`linked_elsewhere`): an
+administrator unlinks it first (`unlink_sso`). Every new link is in the audit log ("Linked to single sign-on
+identity ..."). The email is the `email` claim; `upn` and `preferred_username` stand in for a missing one only with
+`username_as_email` (on by default for Entra ID, where administrators set user names), and then only for an allowed
+domain, never on the strength of `email_verified`. Technicians
 who sign in this way skip IT-Kajigger's own two-factor prompt (the identity provider handles it). With
 `password_login: "admins"` only administrators can still use a password.
 
