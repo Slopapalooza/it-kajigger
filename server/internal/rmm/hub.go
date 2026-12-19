@@ -54,7 +54,10 @@ func (c *agentConn) push(v any) bool {
 type hub struct {
 	mu    sync.RWMutex
 	conns map[int64]*agentConn
-	// breach[deviceID][conditionID] = when the condition first became true (for "for N minutes" rules).
+	// breach[deviceID][conditionID] = when the condition first became true (for "for N minutes" rules). It holds
+	// only readings of the current connection: a device's entries go when it connects or disconnects, so a high
+	// reading before it went offline does not count toward one after it returns (review D1-13). A pending restart
+	// is counted in the database instead (devices.reboot_pending_since), across disconnects and server restarts.
 	breach map[int64]map[string]time.Time
 }
 
@@ -69,6 +72,7 @@ func (h *hub) add(c *agentConn) {
 		old.close()
 	}
 	h.conns[c.deviceID] = c
+	delete(h.breach, c.deviceID)
 	h.mu.Unlock()
 }
 
@@ -78,6 +82,7 @@ func (h *hub) remove(c *agentConn) bool {
 	defer h.mu.Unlock()
 	if h.conns[c.deviceID] == c {
 		delete(h.conns, c.deviceID)
+		delete(h.breach, c.deviceID)
 		return true
 	}
 	return false

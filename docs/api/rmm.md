@@ -356,11 +356,11 @@ Condition types and `params`:
 
 | type | params | meaning |
 |---|---|---|
-| `cpu` | `threshold` (%), `duration_minutes` | CPU at or above threshold for the duration |
+| `cpu` | `threshold` (%), `duration_minutes` | CPU at or above threshold for the duration. The duration counts readings of one connection: it starts over when the device reconnects or the server restarts (also for `memory`) |
 | `memory` | `threshold` (%), `duration_minutes` | |
 | `disk_free` | `threshold_percent`, `threshold_gb` (optional), `volume` (optional, e.g. `C:`) | any matching volume at or below the free threshold. Skips volumes not monitored on the device (see "Volumes not monitored"). The alert's `data.volume` names the volume |
 | `offline` | `duration_minutes` | device not connected for the duration (one per policy) |
-| `reboot_pending` | `duration_hours` | |
+| `reboot_pending` | `duration_hours` | a restart pending for the duration, counted from when the device first reported it (`devices.reboot_pending_since`), across disconnects and server restarts |
 | `uptime` | `threshold_days` | |
 | `av_health` | `max_signature_age_days` | Defender disabled, in passive mode, real-time protection off, or definitions too old, while Windows reports no other active antivirus; never when the policy sets `antivirus.defender_alerts` to false |
 | `patch_failed` | `min_severity` (`unspecified`, `low`, `moderate`, `important` default, `critical`) | an update rated `min_severity` or higher failed to install, rated as a policy's Approval by severity rates updates (an unrated security update counts as `important`, an unrated critical update as `critical`; third-party updates are `unspecified`). The message lists the failed updates with their reasons, and `data.updates` holds them (`id, kind, update_id, kb, title, severity, error`, up to 25). An open alert follows the list as it changes, and resolves when none is left. |

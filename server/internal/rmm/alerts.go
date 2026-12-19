@@ -280,18 +280,26 @@ func (m *module) evalConditions(ctx context.Context, deviceID int64, mt *metrics
 	}
 	var (
 		rebootPending bool
+		rebootSince   *time.Time // when the device first reported the pending restart (stored, so it survives a server restart)
 		avRaw         []byte
 		failedPatches int
 		unmonitored   []string // volumes a technician took out of monitoring (volumes.go)
 	)
-	if err := m.a.DB.QueryRow(ctx, `select reboot_pending, av, (select count(*) from device_patches p where p.device_id = d.id and p.status = 'failed'),
+	if err := m.a.DB.QueryRow(ctx, `select reboot_pending, reboot_pending_since, av, (select count(*) from device_patches p where p.device_id = d.id and p.status = 'failed'),
 			coalesce((select array_agg(x.volume) from device_volume_exclusions x where x.device_id = d.id), '{}')
-		from devices d where id = $1`, deviceID).Scan(&rebootPending, &avRaw, &failedPatches, &unmonitored); err != nil {
+		from devices d where id = $1`, deviceID).Scan(&rebootPending, &rebootSince, &avRaw, &failedPatches, &unmonitored); err != nil {
 		return
 	}
 	var av avInventory
 	_ = json.Unmarshal(avRaw, &av)
 	now := time.Now()
+	if rebootPending != (rebootSince != nil) {
+		// The restart became pending, or happened: start or end the count (review D1-08).
+		if err := m.a.DB.QueryRow(ctx, `update devices set reboot_pending_since = case when reboot_pending then coalesce(reboot_pending_since, $2) end
+			where id = $1 returning reboot_pending_since`, deviceID, now).Scan(&rebootSince); err != nil {
+			slog.Warn("record when a restart became pending", "device", deviceID, "err", err)
+		}
+	}
 	var current map[string]fields.Current // custom field values, loaded when a condition needs them
 	for _, c := range ep.Cfg.Conditions {
 		if c.Disabled || c.ID == "" || agentEvaluated[c.Type] || c.Type == "offline" || c.Type == "threat" || c.Type == "script" {
@@ -386,7 +394,13 @@ func (m *module) evalConditions(ctx context.Context, deviceID int64, mt *metrics
 			}
 			continue
 		}
-		if since := m.hub.breachSince(deviceID, c.ID, now); now.Sub(since) < duration {
+		var since time.Time
+		if c.Type == "reboot_pending" && rebootSince != nil {
+			since = *rebootSince
+		} else {
+			since = m.hub.breachSince(deviceID, c.ID, now)
+		}
+		if now.Sub(since) < duration {
 			continue
 		}
 		if duration > 0 {
