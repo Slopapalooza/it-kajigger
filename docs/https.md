@@ -47,7 +47,9 @@ Administration > HTTPS:
 3. **Get certificate** orders the real one. The log shows each step; when it succeeds, the server uses the new
    certificate within seconds.
 
-Only one order runs at a time. An order that fails leaves the certificate in use untouched.
+Only one order runs at a time. An order that fails leaves the certificate in use untouched. If you upload a
+certificate or make an earlier one active while an order (or a renewal) is running, yours stays in use: the ordered
+certificate is saved under earlier certificates without being activated, and the order log says so.
 
 **Another ACME CA** (under Advanced): enter its directory URL and, if it requires External Account Binding, the key
 ID and MAC key it gave you (stored encrypted). **Profile** asks the CA for a certificate profile it offers, such as

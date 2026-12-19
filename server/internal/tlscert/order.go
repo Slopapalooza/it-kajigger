@@ -104,6 +104,13 @@ func (s *Service) StartOrder(ctx context.Context, kind string, by *Starter) (int
 	if err != nil {
 		return 0, err
 	}
+	// The certificate in use when the order starts. If an administrator uploads or activates another one before the
+	// order finishes, the new certificate is kept but not activated over theirs.
+	activeAtStart, err := s.activeID(ctx)
+	if err != nil {
+		s.finish(id, "failed", "Could not read the active certificate.", 0)
+		return 0, err
+	}
 	octx, cancel := context.WithTimeout(context.Background(), orderTimeout)
 	s.mu.Lock()
 	s.cancels[id] = cancel
@@ -119,7 +126,7 @@ func (s *Service) StartOrder(ctx context.Context, kind string, by *Starter) (int
 				s.finish(id, "failed", "The order stopped because of an internal error; see the server log.", 0)
 			}
 		}()
-		s.runOrder(octx, id, kind, cfg, dir, byID)
+		s.runOrder(octx, id, kind, cfg, dir, byID, activeAtStart)
 	}()
 	return id, nil
 }
@@ -157,7 +164,7 @@ func (s *Service) finish(id int64, status, errText string, certID int64) {
 }
 
 // runOrder does the whole order: account, order, challenges, certificate, checks, storage, activation.
-func (s *Service) runOrder(ctx context.Context, id int64, kind string, cfg Config, dir string, by *int64) {
+func (s *Service) runOrder(ctx context.Context, id int64, kind string, cfg Config, dir string, by *int64, activeAtStart int64) {
 	l := &orderLog{s: s, id: id}
 	ca := caName(dir)
 	fail := func(err error) {
@@ -263,12 +270,17 @@ func (s *Service) runOrder(ctx context.Context, id int64, kind string, cfg Confi
 		l.add("error", "Canceled before the certificate was saved.")
 		return
 	}
-	certID, err := s.store(context.WithoutCancel(ctx), "acme", string(chains[0].ChainPEM), keyPEM, ac, dir, by, true)
+	certID, activated, err := s.store(context.WithoutCancel(ctx), "acme", string(chains[0].ChainPEM), keyPEM, ac, dir, by, true, &activeAtStart)
 	if err != nil {
 		fail(fmt.Errorf("saving the certificate: %w", err))
 		return
 	}
-	l.add("success", "The certificate is saved and the server uses it now.")
+	if activated {
+		l.add("success", "The certificate is saved and the server uses it now.")
+	} else {
+		l.add("warning", "The certificate is saved but not in use: an administrator chose another certificate while the order ran. "+
+			"Make it the active one under Earlier certificates if it should replace theirs.")
+	}
 	s.refreshARI(context.WithoutCancel(ctx), certID, ac.Leaf, dir)
 	s.finish(id, "succeeded", "", certID)
 	s.a.LogActivity(context.Background(), app.Activity{Kind: "https.certificate_issued", Severity: "success",
@@ -371,15 +383,40 @@ func (s *Service) account(ctx context.Context, client *acmez.Client, dir string,
 	return created, nil
 }
 
-// store saves a certificate and, when activate is set, makes it the one the server serves.
-func (s *Service) store(ctx context.Context, source, chainPEM, keyPEM string, ac *activeCert, dir string, by *int64, activate bool) (int64, error) {
+// activeLock serializes changes to which certificate is active (transaction-level advisory lock).
+const activeLock = `select pg_advisory_xact_lock(hashtext('kajigger.tls_active'))`
+
+// activeID returns the id of the active certificate, 0 when there is none.
+func (s *Service) activeID(ctx context.Context) (int64, error) {
+	var id int64
+	err := s.a.DB.QueryRow(ctx, `select coalesce(max(id), 0) from tls_certificates where active`).Scan(&id)
+	return id, err
+}
+
+// store saves a certificate and, when activate is set, makes it the one the server serves. With expect, it activates
+// only while the active certificate is still *expect (0: none), so an order that finishes after an administrator chose
+// another certificate does not replace theirs; it reports whether it activated.
+func (s *Service) store(ctx context.Context, source, chainPEM, keyPEM string, ac *activeCert, dir string, by *int64, activate bool,
+	expect *int64) (int64, bool, error) {
 	enc, err := s.a.Vault.Seal(keyPEM)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	names := certNames(ac.Leaf)
 	var id int64
 	err = pgx.BeginFunc(ctx, s.a.DB, func(tx pgx.Tx) error {
+		if activate {
+			if _, err := tx.Exec(ctx, activeLock); err != nil {
+				return err
+			}
+			if expect != nil {
+				var cur int64
+				if err := tx.QueryRow(ctx, `select coalesce(max(id), 0) from tls_certificates where active`).Scan(&cur); err != nil {
+					return err
+				}
+				activate = cur == *expect
+			}
+		}
 		if activate {
 			if _, err := tx.Exec(ctx, `update tls_certificates set active = false, retired_at = now() where active`); err != nil {
 				return err
@@ -390,14 +427,14 @@ func (s *Service) store(ctx context.Context, source, chainPEM, keyPEM string, ac
 			source, names, issuerName(ac.Leaf), serialHex(ac.Leaf), ac.Leaf.NotBefore, ac.Leaf.NotAfter, chainPEM, enc, dir, activate, by).Scan(&id)
 	})
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	if activate {
 		if err := s.loadActive(ctx); err != nil {
 			slog.Warn("https: load the new certificate", "err", err)
 		}
 	}
-	return id, nil
+	return id, activate, nil
 }
 
 // issuedBy returns the ACME directory that issued a stored certificate ("" for uploaded ones).

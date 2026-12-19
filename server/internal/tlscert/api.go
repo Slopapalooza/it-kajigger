@@ -678,7 +678,7 @@ func (s *Service) postUpload(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	u := auth.From(r.Context())
-	id, err := s.store(r.Context(), "upload", chain, key, ac, "", &u.ID, true)
+	id, _, err := s.store(r.Context(), "upload", chain, key, ac, "", &u.ID, true, nil)
 	if err != nil {
 		return err
 	}
@@ -717,6 +717,9 @@ func (s *Service) activateCert(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	err = pgx.BeginFunc(ctx, s.a.DB, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, activeLock); err != nil {
+			return err
+		}
 		if _, err := tx.Exec(ctx, `update tls_certificates set active = false, retired_at = now() where active and id <> $1`, id); err != nil {
 			return err
 		}
