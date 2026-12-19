@@ -7,6 +7,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"kajigger/internal/release"
@@ -56,6 +57,10 @@ func (u *Updater) prepareRestore(ctx context.Context, req *release.Request) {
 	u.setState(st, release.StatePreparing)
 	if firstRun {
 		u.beginStep(st, release.StepUnpack)
+		if err := u.checkEmpty(ctx); err != nil {
+			u.finish(st, release.StateFailed, err.Error())
+			return
+		}
 		name, key, err := u.unpackArchive(st, req)
 		if err != nil {
 			u.finish(st, release.StateFailed, err.Error())
@@ -90,10 +95,10 @@ func (u *Updater) prepareRestore(ctx context.Context, req *release.Request) {
 		return
 	}
 
-	// A first-run restore runs on the image the deployment runs, which is on the host.
-	if !firstRun {
+	// A first-run restore, and that of an imported backup, run on the image the deployment runs, which is on the host.
+	if !firstRun && !info.Imported {
 		u.beginStep(st, release.StepDownload)
-		if err := u.ensureImage(ctx, st, req, info.FromImage); err != nil {
+		if err := u.ensureImage(ctx, st, req, st.ToImage); err != nil {
 			u.finish(st, release.StateFailed, err.Error())
 			return
 		}
@@ -137,7 +142,7 @@ func (u *Updater) checkRestore(st *release.Status, full bool) (backupInfo, error
 	if err != nil {
 		return info, err
 	}
-	if st.Source == release.SourceFirstRun {
+	if st.Source == release.SourceFirstRun || info.Imported {
 		if err := u.checkFirstRun(st, info, cur); err != nil {
 			return info, err
 		}
@@ -154,10 +159,16 @@ func (u *Updater) checkRestore(st *release.Status, full bool) (backupInfo, error
 }
 
 // checkImages fills in a restore's versions and images: it starts the image the backup was taken with, which the
-// updater itself ran.
+// updater itself ran. That image must come from the repository the deployment's own image comes from, pinned by
+// digest: a backup made elsewhere (one unpacked by an older updater, whose backup.json the archive's maker wrote)
+// cannot have the updater start an image of someone else's.
 func (u *Updater) checkImages(st *release.Status, info backupInfo, cur string) error {
 	if info.FromImage == "" {
 		return fmt.Errorf("backup %s does not record the server image it was taken with; restore it by hand (docs/self-update.md, Restore by hand)", st.Backup)
+	}
+	if !strings.Contains(info.FromImage, "@sha256:") || imageRepo(info.FromImage) != imageRepo(cur) {
+		return fmt.Errorf("backup %s records the server image %s, which is not one of this deployment's release images (%s); restore it by hand (docs/self-update.md, Restore by hand)",
+			st.Backup, info.FromImage, imageRepo(cur))
 	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
@@ -211,6 +222,12 @@ func (u *Updater) installRestore(ctx context.Context, req *release.Request, st *
 		u.finish(st, release.StateFailed, "The updater restarted after the restore was prepared and no longer has the backup's master key, so nothing was changed. Start the restore again.")
 		return
 	}
+	if firstRun {
+		if err := u.checkEmpty(ctx); err != nil {
+			u.finish(st, release.StateFailed, err.Error())
+			return
+		}
+	}
 	u.setState(st, release.StateInstalling)
 	u.logf(st, "Maintenance mode is on; restoring %s", st.Backup)
 
@@ -245,11 +262,8 @@ func (u *Updater) installRestore(ctx context.Context, req *release.Request, st *
 
 	u.setState(st, release.StateVerifying)
 	u.beginStep(st, release.StepHealth)
-	want := info.From
-	if firstRun {
-		want = st.To // the version the deployment runs
-	}
-	if err := u.waitHealthy(ctx, st, want, since); err != nil {
+	// The backup's version, or the one the deployment runs for a first-run restore and an imported backup.
+	if err := u.waitHealthy(ctx, st, st.To, since); err != nil {
 		if u.stopping(ctx, st) {
 			return
 		}
@@ -265,7 +279,6 @@ func (u *Updater) installRestore(ctx context.Context, req *release.Request, st *
 	}
 	if firstRun {
 		u.endFirstRun(st, name)
-		logf("Deleted the backup of the empty server, and the previous .env")
 	}
 	u.prune(logf, cfg)
 	u.endStep(st, "done", "")
@@ -299,9 +312,9 @@ func (u *Updater) replaceWith(ctx context.Context, st *release.Status, info back
 		if err := u.useArchiveKey(st); err != nil {
 			return err
 		}
-		return u.switchTo(ctx, st, st.ToImage)
 	}
-	return u.switchTo(ctx, st, info.FromImage)
+	// checkImages or checkFirstRun chose it.
+	return u.switchTo(ctx, st, st.ToImage)
 }
 
 // clearRestored removes the note for the restored server: it has read it by the time the restore ends, and a

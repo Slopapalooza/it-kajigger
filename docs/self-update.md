@@ -109,6 +109,12 @@ root on the host, so:
 - It finds its own Compose project, the deployment folder's host path, and the Compose files the project was
   started with (including override files) from its own container, and runs Compose with exactly those, pointed at
   the host path (linked to `/deploy` inside the updater), so relative paths in override files keep working.
+- Below the top of the update volume it opens nothing by path: `downloads/` and `uploads/` must be real folders, and
+  every file in them is read, written, renamed, or deleted through a handle on the volume, so a symbolic link the
+  server puts there cannot lead the updater to `.env` or the backups. Files at the top are read the same way and
+  replaced by a rename, which replaces a link rather than following it.
+- `.env`, its own run record, and each backup are flushed to disk before and after they are replaced, so a power loss
+  right after an update leaves the old file or the new one, never an empty `.env`.
 
 Files in the update volume:
 
@@ -148,7 +154,9 @@ Update button; update by hand (section 9).
 - Background workers (schedules, alerts, ticket email, SLA checks, billing, accounting sync, agent update
   rollouts, backup monitors, the release check) skip their passes. SNMP traps received meanwhile are dropped.
 - Everyone sees a banner with the reason and the latest end time, also on the sign-in page.
-- By hand: Administration > Server updates > Maintenance mode, with a reason and a duration (15 min to 8 h).
+- By hand: Administration > Server updates > Maintenance mode, with a reason and a duration (15 min to 8 h). Started
+  while an update or restore is being prepared, it cancels that run before it changes anything (the run would
+  otherwise take the window over and restart the server during that work); start it again afterwards.
 - It always ends: by hand; at its end time (an update holds it for at most 2 h); when the update run succeeds,
   fails before changing anything, or is rolled back; or when the updater goes quiet for 10 minutes before it
   touched the server. Only a failed rollback keeps it on (until its end time) so an administrator looks first.
@@ -186,6 +194,9 @@ do not list, so a downgraded updater never prunes them.
 database in one snapshot, so the dump is consistent. The data folder is archived after the dump, so it can hold files
 newer than the dump; a file removed while it is archived is left out, and one changed while it is copied is noted.
 The backup's warnings and its job log name them. Update backups run in maintenance mode and fail on any change instead.
+An agent build replaced or a file library version deleted between the dump and the archive is listed in the dump but
+missing from the archive: after a restore of such a backup, the server lists those files once in the activity feed, so
+they can be uploaded or deleted again.
 
 **Checks.** Before a backup, the space where backups go must hold the database plus the data folder plus 1 GiB,
 counted after expired backups are deleted. After it, the dump is read back with `pg_restore -l`, the archive is read
@@ -209,7 +220,8 @@ scheduled backup succeeds or the next test restore passes. A server without an u
 says so instead.
 
 **Requests.** The server writes one job at a time to `backup-request.json`: back up (with a note), pin, unpin, delete,
-or test restore. The updater checks every name against its own backup folders. It refuses to delete a pinned backup,
+or test restore. It creates the file only when none waits, so of two requests at the same moment the second is refused
+instead of replacing the first. The updater checks every name against its own backup folders. It refuses to delete a pinned backup,
 the newest one, or the one an unfinished update needs, and keeps at least one backup of each kind whatever the
 settings say, so a compromised server cannot leave the site without a backup. The server audits each request when it
 hands it over; the outcome and log show on the page. API: [docs/api/system.md](api/system.md).
@@ -255,16 +267,19 @@ then lists the folder and checks that the archive arrived with every byte it sen
 archive goes up in parts of at least 16 MiB, each retried, and an upload that fails is aborted; on SFTP it is written
 as `<name>.partial` and renamed when complete. Copy off-host, on a backup, copies it on request. Then the target's own
 retention runs: the newest archive of each of the last 7 days, 4 weeks, and 12 months (settings), plus the newest and
-the one just copied, are kept; older archives are deleted. A copy made on request counts like a scheduled one: the
+the one just copied, are kept; older archives are deleted. Before a copy, the backup's files are checked against
+their SHA-256, so a backup damaged on disk since it was taken is not copied as a good one. A copy made on request counts like a scheduled one: the
 newest copy of a day is the one that day keeps. Only archives are deleted (names `<UTC time>-….itkj-backup`);
 anything else in the folder is left alone. A copy that fails leaves the backup on the host, alerts like a failed backup
 (`Off-host backup copy failed`), and shows on the page until a copy succeeds. When the settings change, the updater
 lists the target again, and the page shows whether it can reach it. Turning copies off leaves the archives where they
 are. Copies, downloads, and backups share the updater's one worker: a scheduled backup waits for a long copy.
 
-**Download.** The updater writes the archive into the update volume (`downloads/<id>.itkj-backup`, after checking
-there is room for all of it), and the page fetches it from the server, which sends it once and deletes it. One not
-fetched within an hour is deleted by the updater. The request and each completed download are audited.
+**Download.** The updater checks the backup's files, writes the archive into the update volume
+(`downloads/<id>.itkj-backup`, after checking there is room for all of it), and the page fetches it from the server,
+which sends it once and deletes it. One not fetched within an hour is deleted by the updater. The request and each
+completed download are audited. Copies and downloads asked for while an update is between its preparation and its
+install are refused, since they could hold the install for hours.
 
 **Reading an archive.** `kajigger archive info <file>` shows which backup an archive holds, without the key.
 `kajigger archive unpack <file>` decrypts it, checks every file against `backup.json`, and puts the backup folder in
@@ -301,8 +316,11 @@ docker compose run --rm --no-deps --entrypoint kajigger updater archive unpack /
 ```
 
 This reads the master key from `/deploy/.env`, refuses an archive made with another key or damaged on the way, and
-adds the backup to `backups/`. Restore it on Server backups (on a new server, after creating the first administrator:
-the restored database brings its own accounts back), or with the commands above and `B=backups/<backup>`.
+adds the backup to `backups/`, marked as imported. Restore it on Server backups (on a new server, after creating the
+first administrator: the restored database brings its own accounts back), or with the commands above and
+`B=backups/<backup>`. Its `backup.json` came with the archive, so Server backups never starts the image it names: the
+restored database runs on the image the deployment runs now, whose migrations bring an older backup forward, and a
+backup from a newer version is refused.
 
 ## 7. An update run
 
@@ -314,7 +332,7 @@ the restored database brings its own accounts back), or with the commands above 
 | 4. Backup (section 6). A failed backup ends the run with nothing changed. | updater | read-only |
 | 5. `KAJIGGER_IMAGE` in `.env` set to the new image, `docker compose up -d --no-deps kajigger`. The new server starts in maintenance mode, runs its migrations, writes `server.json`. | updater | restarting |
 | 6. Health: `server.json` shows the new version with migrations done, `/healthz` answers, and the container stays up for 30 s without restarting. Timeout 10 min. | updater | read-only |
-| 7a. Success: backups retention no longer keeps are deleted, run `succeeded`. The new server ends maintenance mode, audits it, and imports the agent builds its manifest lists, if any (section 8). The updater hands over to the new updater image (a one-off helper container recreates it). | both | up |
+| 7a. Success: backups retention no longer keeps are deleted, run `succeeded`. The new server ends maintenance mode, audits it, and imports the agent builds its manifest lists, if any (section 8). The updater hands over to the new updater image: a one-off helper container (`<project>-updater-swap`, kept afterwards for its log), started with the updater's own security options and Docker socket, recreates it. If `.env` still names another updater release 10 minutes later, the heartbeat says the hand-over did not finish, and Server updates shows it. | both | up |
 | 7b. Failure in 5 or 6: stop the new server, drop and restore the database, restore the data volume, set `KAJIGGER_IMAGE` back, start the previous image (still on disk), check its health. Run `rolled_back` with the reason; the old server ends maintenance mode and audits it. | both | restarting, then up |
 | 7c. The rollback fails too: run `rollback_failed`; maintenance mode stays on; restore by hand. | updater | down or read-only |
 
@@ -342,7 +360,7 @@ log, and history as an update, and the same steps in the updater (`restore.go`):
 | Step | Who | Site |
 |---|---|---|
 | 1. The server checks the updater (it must report `restores`), records the run, audits it, and writes `request.json` (phase `restore`) with the backup's name and how the run the backup was taken during ended (`closes`). | server | up |
-| 2. Check the backup: a name in the updater's own folder, `backup.json` with an image, every file against its SHA-256. Free space for a fresh backup. The backup's image on the host, downloaded by its recorded reference if not. | updater | up |
+| 2. Check the backup: a name in the updater's own folder, `backup.json` with an image from the repository the deployment's own image comes from, pinned by digest, every file against its SHA-256. Free space for a fresh backup. The backup's image on the host, downloaded by its recorded reference if not. An imported backup (unpacked from an archive) runs on the deployment's own image instead. | updater | up |
 | 3. Seeing `prepared`, the server turns maintenance mode on and writes `request.json` (install). | server | read-only |
 | 4. A fresh backup of the server as it is (kind `restore`, kept like update backups), so the restore can be undone. | updater | read-only |
 | 5. Stop the server, drop and restore the database, restore the data folder, write `restored.json`, set `KAJIGGER_IMAGE` to the backup's image, start it. | updater | restarting |
@@ -401,10 +419,10 @@ It is a restore run (`source` `first_run` in its status) with one more step and 
 | Step | Who | Site |
 |---|---|---|
 | 1. The server checks that it has no users or data, reads the archive's header, checks the key against it, records the run (requested by "First-run page"), and writes `request.json` (phase `restore`) with the archive and the sealed key. | server | first-run page |
-| 2. Unpack the archive into `backups/` with every check of `kajigger archive unpack`, and pin the backup so retention keeps it; an upload is deleted once read. Then the checks of a restore, against the image the deployment runs. | updater | up |
+| 2. The updater checks the database itself (no users, clients, devices, or tickets; again before step 3), since the server's check is the server's word. Unpack the archive into `backups/` with every check of `kajigger archive unpack`, and pin the backup so retention keeps it; an upload is deleted once read. Then the checks of a restore, against the image the deployment runs. | updater | up |
 | 3. Maintenance mode, a backup of the empty server, then stop the server and restore the database and data folder. | both | read-only |
 | 4. Put the backup's master key into `.env` (the previous `.env` kept as `.env.before-restore`), recreate the server with it, and check its health. | updater | restarting |
-| 5a. Success: the backup of the empty server and `.env.before-restore` are deleted. The restored server records the run and audits it, with the address the page was used from. An archive in `backups/incoming` stays until someone deletes it. | both | up |
+| 5a. Success: the backup of the empty server and `.env.before-restore` are deleted. When `backups/` held other backups too, the deployment had a past those backups may need the old key for, so both are kept instead, the previous `.env` as `.env.before-restore-<UTC time>`, and the run log says so. The restored server records the run and audits it, with the address the page was used from. An archive in `backups/incoming` stays until someone deletes it. | both | up |
 | 5b. Failure: the empty server's database, files, and `.env` are put back, and the first-run page opens again. The unpacked backup stays, so trying again skips the unpacking; the empty server's backup stays until retention removes it. | updater | restarting, then up |
 
 The page follows the run by its ID through the restart, then asks for a sign-in with an account from the backup.
@@ -414,8 +432,8 @@ says what a restore changes for them. Off-host copies go on with the restored se
 The archive's recorded image is never started, because an archive is authenticated only by its master key, which
 whoever made it has. That matters because whoever reaches a new server's first-run page first can restore their own
 archive, as they could create the first administrator: finish the first-run page right after installing, or keep the
-new server off the internet until then. An upload is bounded by the free space (with 1 GiB to spare where uploads and
-backups go), replaced by the next one, and deleted after a day.
+new server off the internet until then. An upload is at most 1 TiB, bounded by the free space (with 1 GiB to spare
+where uploads and backups go, checked again before each piece), replaced by the next one, and deleted after a day.
 
 ## 8. Windows builds
 
@@ -453,6 +471,9 @@ Without the updater, or for a source build:
 
 - Release images: take a backup (section 6 commands, `pg_dump` and the data volume), turn maintenance mode on, put
   the two image lines from the release notes in `.env`, `docker compose up -d`, end maintenance mode.
+- The database image is pinned by digest in `docker-compose.yml` (from 0.1.24), and neither the updater nor the
+  install script changes that file on an installed server. A new PostgreSQL image of the same major version comes
+  with `docker compose pull postgres && docker compose up -d postgres`, after a backup.
 - Source build (`docker-compose.build.yml`): pull the source and run
   `docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build`. A source build is version `dev`.
 
@@ -473,7 +494,11 @@ a bad id refused, an old download deleted; no master key), and restores on the f
 restored on the deployment's own image with the old master key, never the archive's image; an archive in
 `backups/incoming` whose restore fails, put back with the empty server's key, and tried again with the backup it had
 unpacked; refused newer backups, wrong keys, damaged archives, paths, and an install after the updater lost the key
-by restarting; the incoming list in the heartbeat). `internal/update` tests the upload pieces (a piece sent twice,
+by restarting; the incoming list in the heartbeat; a server with data refused, also between prepare and install; the
+previous key and the backup before it kept when there were backups before; an imported backup restored on the
+deployment's image; a backup naming an image from another repository refused), and the update volume (a symbolic link
+in place of `downloads` or of an upload, and a file in place of the folder, lead nowhere outside it), and copies and
+downloads refused during an update or of a damaged backup. `internal/update` tests the upload pieces (a piece sent twice,
 one too many bytes, one over the size limit, a file that is not an archive, a replaced and an expired upload) and
 the master key as typed. `internal/backuparchive` tests the archive (every chunk
 boundary, wrong key, cut-short, changed, and extra bytes, files that do not match `backup.json`), and

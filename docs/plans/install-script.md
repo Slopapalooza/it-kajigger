@@ -135,9 +135,15 @@ signature does not cover them: they are as trustworthy as the script itself, whi
 
 | Choice | Use it when | `.env` | Ports |
 |---|---|---|---|
-| `builtin` (default for a DNS name) | IT-Kajigger gets its own Let's Encrypt certificate (docs/https.md) | `KAJIGGER_PUBLIC_URL=http://<host>`, `KAJIGGER_PORT=80`, HTTPS on 443 | 80, 443 |
+| `builtin` (default for a DNS name) | IT-Kajigger gets its own Let's Encrypt certificate (docs/https.md) | `KAJIGGER_PUBLIC_URL=http://<host>`, `KAJIGGER_PORT=80`, HTTPS on 443, `KAJIGGER_TRUSTED_PROXIES=none` | 80, 443 |
 | `proxy` | a reverse proxy in front terminates TLS | `KAJIGGER_PUBLIC_URL=https://<host>`, `KAJIGGER_PORT=8080`, `KAJIGGER_HTTPS_PORT=127.0.0.1:8443` | 8080 (from the proxy) |
-| `http` (default for an IP address) | a test or lab server, or no name yet | `KAJIGGER_PUBLIC_URL=http://<host>:8080`, compose defaults | 8080, 443 |
+| `http` (default for an IP address) | a test or lab server, or no name yet | `KAJIGGER_PUBLIC_URL=http://<host>:8080`, compose defaults, `KAJIGGER_TRUSTED_PROXIES=none` | 8080, 443 |
+
+With `proxy`, `--proxy-address` (asked when not given) says where the proxy runs (added 2026-12-18, code review D4-06):
+`local` (the default) makes `KAJIGGER_PORT=127.0.0.1:8080`, so plain http is not reachable around the proxy (Docker
+publishes past ufw and firewalld), except when ITKJ Remote's servers are set up too, since they reach the server
+through the host's bridge address; an address makes `KAJIGGER_TRUSTED_PROXIES=<address>`. Without a proxy nothing is
+trusted, so a client Docker hands over from its bridge gateway (IPv6) cannot choose its address or claim https.
 
 The script does not ask for a Let's Encrypt email: the server registers with the CA only when an administrator orders
 the certificate in Administration > HTTPS, where the email is entered, and nothing outside the database can set it.

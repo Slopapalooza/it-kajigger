@@ -36,6 +36,10 @@ type Config struct {
 	// a comma-separated list of addresses or CIDR ranges, "none", or empty for the loopback and private ranges.
 	// nil means the default.
 	TrustedProxies []*net.IPNet
+	// ClientIPHeader (KAJIGGER_CLIENT_IP_HEADER) is the header a trusted proxy names the client in: "x-forwarded-for"
+	// (the default: X-Forwarded-For, or X-Real-IP when there is none) or "x-real-ip" (only X-Real-IP, for a proxy that
+	// sets it and passes the client's own X-Forwarded-For along).
+	ClientIPHeader string
 	// JITAllowLabBrokers (KAJIGGER_JIT_ALLOW_LAB_BROKERS=1) lets JIT brokers built for lab certification be used: their
 	// capability reports carry a matrix_rev ending in "-lab". Only the lab server sets it; anywhere else such a broker is
 	// refused and issued nothing (docs/api/jit.md).
@@ -92,6 +96,9 @@ func Load() (*Config, error) {
 	if c.TrustedProxies, err = parseProxies(os.Getenv("KAJIGGER_TRUSTED_PROXIES")); err != nil {
 		return nil, err
 	}
+	if c.ClientIPHeader, err = parseClientIPHeader(os.Getenv("KAJIGGER_CLIENT_IP_HEADER")); err != nil {
+		return nil, err
+	}
 	if c.JITAllowLabBrokers, err = parseSwitch("KAJIGGER_JIT_ALLOW_LAB_BROKERS", os.Getenv("KAJIGGER_JIT_ALLOW_LAB_BROKERS")); err != nil {
 		return nil, err
 	}
@@ -133,6 +140,15 @@ func parseProxies(v string) ([]*net.IPNet, error) {
 		out = append(out, n)
 	}
 	return out, nil
+}
+
+// parseClientIPHeader reads KAJIGGER_CLIENT_IP_HEADER: "" or x-forwarded-for, or x-real-ip (any case).
+func parseClientIPHeader(v string) (string, error) {
+	switch v = strings.ToLower(strings.TrimSpace(v)); v {
+	case "", "x-forwarded-for", "x-real-ip":
+		return v, nil
+	}
+	return "", fmt.Errorf("KAJIGGER_CLIENT_IP_HEADER: %q is not x-forwarded-for or x-real-ip", v)
 }
 
 // parseSwitch reads a setting that turns something on: "1" or "true" is on, "", "0", or "false" off. Anything else

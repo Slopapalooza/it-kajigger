@@ -43,7 +43,11 @@ type backupInfo struct {
 	From      string    `json:"from"`
 	To        string    `json:"to,omitempty"`
 	// FromImage is the image that ran when the backup was taken: what a restore goes back to.
-	FromImage  string     `json:"from_image"`
+	FromImage string `json:"from_image"`
+	// Imported marks a backup unpacked from an archive (the first-run page, kajigger archive unpack). Its backup.json
+	// came from whoever made the archive, so the image it records is never started: a restore runs it on the image the
+	// deployment runs now, as a first-run restore does.
+	Imported   bool       `json:"imported,omitempty"`
 	Note       string     `json:"note,omitempty"`
 	Pinned     bool       `json:"pinned,omitempty"`
 	VerifiedAt *time.Time `json:"verified_at,omitempty"`
@@ -185,6 +189,9 @@ func (u *Updater) backup(ctx context.Context, logf logFn, o backupOpts) (string,
 	}
 	// pg_dump reads everything in one snapshot, so the dump is consistent while the server keeps writing.
 	err = u.postgres(ctx, nil, dump, `pg_dump -U "$POSTGRES_USER" -Fc "$POSTGRES_DB"`)
+	if err == nil {
+		err = dump.Sync() // on disk before backup.json says the backup is whole
+	}
 	if cerr := dump.Close(); err == nil {
 		err = cerr
 	}
@@ -238,6 +245,8 @@ func (u *Updater) backup(ctx context.Context, logf logFn, o backupOpts) (string,
 			chownLike(filepath.Join(dir, n), ref)
 		}
 	}
+	release.SyncDir(dir)
+	release.SyncDir(root)
 	ok = true
 	return name, total, nil
 }
@@ -628,10 +637,16 @@ func tarDir(dir, dst string, live bool) ([]string, error) {
 		}
 		return tw.WriteHeader(hdr)
 	})
-	for _, c := range []io.Closer{tw, gz, out} {
+	for _, c := range []io.Closer{tw, gz} {
 		if cerr := c.Close(); err == nil {
 			err = cerr
 		}
+	}
+	if err == nil {
+		err = out.Sync()
+	}
+	if cerr := out.Close(); err == nil {
+		err = cerr
 	}
 	return warnings, err
 }

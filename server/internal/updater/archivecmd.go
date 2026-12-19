@@ -119,6 +119,11 @@ func archiveUnpack(args []string) error {
 	if err != nil {
 		return err
 	}
+	// The image its backup.json names was written by whoever made the archive: a restore runs it on the deployment's
+	// own image instead.
+	if err := markImported(filepath.Join(dest, h.Name), false); err != nil {
+		return fmt.Errorf("the backup %s was unpacked, but could not be marked as imported: %w", h.Name, err)
+	}
 	fmt.Printf("Unpacked and checked the backup %s (taken %s, version %s) into %s\n", h.Name,
 		h.CreatedAt.UTC().Format("2006-01-02 15:04 UTC"), h.Version, filepath.Join(dest, h.Name))
 	return nil

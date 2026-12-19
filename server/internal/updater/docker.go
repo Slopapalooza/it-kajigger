@@ -15,6 +15,8 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+
+	"kajigger/internal/release"
 )
 
 // Runner runs a program. Tests replace it; the updater uses execRunner, which runs the Docker CLI.
@@ -75,6 +77,10 @@ type docker struct {
 	// files are the Compose files the project was started with, relative to the deployment folder (none = the
 	// default docker-compose.yml), so an override file an administrator added keeps applying.
 	files []string
+	// securityOpt and socket are the updater container's own security options (an SELinux override's
+	// label=disable, for example) and the host path of its Docker socket, for the helper that replaces it.
+	securityOpt []string
+	socket      string
 	// dockerCfg is the temporary DOCKER_CONFIG while a registry login is active. The heartbeat runs docker
 	// commands from another goroutine, so it is read and written under cfgMu.
 	cfgMu     sync.Mutex
@@ -173,7 +179,13 @@ type self struct {
 	HostDir string
 	Image   string
 	Files   []string // Compose files of the project, relative to the deployment folder
+	// SecurityOpt are the container's security options; Socket is where its Docker socket comes from on the host.
+	SecurityOpt []string
+	Socket      string
 }
+
+// dockerSocket is where the updater has the Docker socket.
+const dockerSocket = "/var/run/docker.sock"
 
 // inspectSelf reads the updater's own container. The container's host name is its id unless the Compose file
 // sets one.
@@ -195,14 +207,21 @@ func inspectSelf(ctx context.Context, r Runner, deployDir string) (*self, error)
 			Source      string
 			Destination string
 		}
+		HostConfig struct {
+			SecurityOpt []string
+		}
 	}
 	if err := json.Unmarshal(b.Bytes(), &list); err != nil || len(list) != 1 {
 		return nil, errors.New("unexpected docker inspect output for the updater's container")
 	}
-	s := &self{Project: list[0].Config.Labels["com.docker.compose.project"], Image: list[0].Config.Image}
+	s := &self{Project: list[0].Config.Labels["com.docker.compose.project"], Image: list[0].Config.Image,
+		SecurityOpt: list[0].HostConfig.SecurityOpt}
 	for _, m := range list[0].Mounts {
-		if filepath.Clean(m.Destination) == filepath.Clean(deployDir) {
+		switch path.Clean(m.Destination) {
+		case path.Clean(filepath.ToSlash(deployDir)):
 			s.HostDir = m.Source
+		case dockerSocket:
+			s.Socket = m.Source
 		}
 	}
 	if s.Project == "" {
@@ -272,7 +291,8 @@ func readEnv(path, key string) (string, error) {
 }
 
 // setEnv sets key=value in a .env file, keeping every other line, its order, and the file's permissions. The file
-// is replaced atomically.
+// is replaced atomically, and flushed to disk before and after: .env holds the only copy of the master key, and a
+// power loss right after an update must not leave it empty.
 func setEnv(path, key, value string) error {
 	if strings.ContainsAny(value, "\r\n\x00") {
 		return fmt.Errorf("refusing a value with a line break for %s", key)
@@ -316,11 +336,36 @@ func setEnv(path, key, value string) error {
 		tmp.Close()
 		return err
 	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
 	if err := tmp.Close(); err != nil {
 		return err
 	}
 	chownLike(tmp.Name(), st)
-	return os.Rename(tmp.Name(), path)
+	if err := os.Rename(tmp.Name(), path); err != nil {
+		return err
+	}
+	release.SyncDir(filepath.Dir(path))
+	return nil
+}
+
+// writeFileSync writes a file and flushes it to disk.
+func writeFileSync(path string, data []byte, mode os.FileMode) error {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
 }
 
 // imageVersion returns the tag of an image reference "repo:tag@sha256:…" ("" when there is none).
@@ -331,6 +376,15 @@ func imageVersion(ref string) string {
 		return ref[i+1:]
 	}
 	return ""
+}
+
+// imageRepo returns the repository of an image reference "repo:tag@sha256:…", without the tag and digest.
+func imageRepo(ref string) string {
+	ref, _, _ = strings.Cut(ref, "@")
+	if i := strings.LastIndex(ref, ":"); i > strings.LastIndex(ref, "/") {
+		ref = ref[:i]
+	}
+	return ref
 }
 
 // registryOf returns the registry host of an image reference ("docker.io" for Docker Hub names).

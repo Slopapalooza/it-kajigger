@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -150,6 +151,12 @@ func (u *Updater) checkOffsite(ctx context.Context) {
 func (u *Updater) runCopy(ctx context.Context, job *release.BackupJob, name string) {
 	u.work.Lock()
 	defer u.work.Unlock()
+	// Taken between an update's preparation and its install, the copy would hold the install (and maintenance mode)
+	// for hours.
+	if u.updateUnfinished() {
+		u.endJob(job, errors.New("an update is in progress; copy again when it has finished"))
+		return
+	}
 	u.runCopyLocked(ctx, job, name, false)
 }
 
@@ -168,6 +175,12 @@ func (u *Updater) runCopyLocked(ctx context.Context, job *release.BackupJob, nam
 		}
 		dir, info, err := u.readInfo(name)
 		if err != nil {
+			return 0, err
+		}
+		// An older backup may have been damaged on disk since it was taken: a copy of it must not count as good (and
+		// let retention delete older good copies).
+		u.jobLog(job, "Checking the files of %s", name)
+		if err := checkFiles(dir, name, info); err != nil {
 			return 0, err
 		}
 		u.jobLog(job, "Copying %s to %s", name, offsite.Label(off))
@@ -309,6 +322,10 @@ func (c *countWriter) Write(p []byte) (int, error) {
 func (u *Updater) runDownload(ctx context.Context, job *release.BackupJob, name string) {
 	u.work.Lock()
 	defer u.work.Unlock()
+	if u.updateUnfinished() {
+		u.endJob(job, errors.New("an update is in progress; download again when it has finished"))
+		return
+	}
 	u.setBusy(release.ActionDownload)
 	defer u.setBusy("")
 	u.setJobState(job, release.JobRunning)
@@ -320,23 +337,27 @@ func (u *Updater) runDownload(ctx context.Context, job *release.BackupJob, name 
 		if err != nil {
 			return "", 0, err
 		}
+		u.jobLog(job, "Checking the files of %s", name)
+		if err := checkFiles(dir, name, info); err != nil {
+			return "", 0, err
+		}
 		master, err := u.masterKey()
 		if err != nil {
 			return "", 0, err
 		}
-		out := filepath.Join(u.updateDir, release.DownloadDir)
-		if err := os.MkdirAll(out, 0o700); err != nil {
-			return "", 0, err
+		out, err := u.volumeDir(release.DownloadDir, true)
+		if err != nil {
+			return "", 0, fmt.Errorf("the downloads folder in the update volume: %w", err)
 		}
-		u.giveToServer(out)
+		defer out.Close()
 		need := packedSize(dir, info) + 256<<20
-		if free, err := u.free(out); err == nil && free < need {
+		if free, err := u.free(filepath.Join(u.updateDir, release.DownloadDir)); err == nil && free < need {
 			return "", 0, fmt.Errorf("not enough free space in the update volume for the download: %s free, %s needed", size(free), size(need))
 		}
 		u.jobLog(job, "Preparing %s for download", name)
 		file := job.ID + backuparchive.Ext
-		partial := filepath.Join(out, job.ID+".partial")
-		f, err := os.OpenFile(partial, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		partial := job.ID + ".partial"
+		f, err := out.OpenFile(partial, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 		if err != nil {
 			return "", 0, err
 		}
@@ -351,11 +372,11 @@ func (u *Updater) runDownload(ctx context.Context, job *release.BackupJob, name 
 			err = cerr
 		}
 		if err == nil {
-			u.giveToServer(partial)
-			err = os.Rename(partial, filepath.Join(out, file))
+			giveToServer(out, partial)
+			err = out.Rename(partial, file)
 		}
 		if err != nil {
-			os.Remove(partial)
+			out.Remove(partial)
 			return "", 0, err
 		}
 		return file, counted.n, nil
@@ -365,13 +386,6 @@ func (u *Updater) runDownload(ctx context.Context, job *release.BackupJob, name 
 		u.updateJob(job, func() { job.File, job.Size = file, n })
 	}
 	u.endJob(job, err)
-}
-
-// giveToServer makes a file or folder in the update volume the server's (it runs as the image's nonroot user).
-func (u *Updater) giveToServer(path string) {
-	if os.Geteuid() == 0 {
-		_ = os.Chown(path, serverUID, serverUID)
-	}
 }
 
 // contextWriter stops a long write when its context ends.
@@ -389,8 +403,12 @@ func (c contextWriter) Write(p []byte) (int, error) {
 
 // pruneDownloads deletes downloads not fetched within DownloadKeep, and pieces of ones that never finished.
 func (u *Updater) pruneDownloads() {
-	dir := filepath.Join(u.updateDir, release.DownloadDir)
-	entries, err := os.ReadDir(dir)
+	dir, err := u.volumeDir(release.DownloadDir, false)
+	if err != nil {
+		return
+	}
+	defer dir.Close()
+	entries, err := fs.ReadDir(dir.FS(), ".")
 	if err != nil {
 		return
 	}
@@ -404,7 +422,7 @@ func (u *Updater) pruneDownloads() {
 			limit = backupTimeout + time.Hour
 		}
 		if u.clock().Sub(info.ModTime()) > limit {
-			if os.Remove(filepath.Join(dir, e.Name())) == nil {
+			if dir.Remove(e.Name()) == nil {
 				slog.Info("deleted a download nobody fetched", "file", e.Name())
 			}
 		}

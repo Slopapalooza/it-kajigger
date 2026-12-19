@@ -37,6 +37,8 @@ type fakeDocker struct {
 	noImage bool
 	// failNextUp makes the next server start fail its migrations (once).
 	failNextUp bool
+	// rows is what the first-run emptiness check counts in users, clients, devices, and tickets ("0" unless set).
+	rows string
 }
 
 func (f *fakeDocker) record(s string) {
@@ -88,6 +90,11 @@ func (f *fakeDocker) Run(_ context.Context, _ []string, stdin io.Reader, stdout 
 				}
 			case strings.Contains(script, "key = 'maintenance'"):
 				fmt.Fprintln(stdout, nonEmpty(maint, "0"))
+			case strings.Contains(script, "from users"):
+				f.mu.Lock()
+				rows := f.rows
+				f.mu.Unlock()
+				fmt.Fprintln(stdout, nonEmpty(rows, "0"))
 			case strings.Contains(script, "df -Pk"):
 				fmt.Fprintln(stdout, "104857600")
 			case strings.Contains(script, "schema_migrations"):

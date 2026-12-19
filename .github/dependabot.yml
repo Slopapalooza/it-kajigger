@@ -24,6 +24,17 @@ updates:
       base-images:
         patterns: ["*"]
 
+  # The database image in the Compose file, pinned by digest.
+  - package-ecosystem: docker-compose
+    directory: /deploy
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      compose-images:
+        patterns: ["*"]
+
   - package-ecosystem: gomod
     directory: /server
     schedule:

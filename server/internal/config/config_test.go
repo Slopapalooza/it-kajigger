@@ -45,3 +45,14 @@ func TestPublishedPort(t *testing.T) {
 		}
 	}
 }
+
+func TestParseClientIPHeader(t *testing.T) {
+	for v, want := range map[string]string{"": "", "X-Real-IP": "x-real-ip", " x-forwarded-for ": "x-forwarded-for"} {
+		if got, err := parseClientIPHeader(v); err != nil || got != want {
+			t.Fatalf("%q = %q, %v; want %q", v, got, err, want)
+		}
+	}
+	if _, err := parseClientIPHeader("forwarded"); err == nil {
+		t.Fatal("an unknown header should be an error")
+	}
+}

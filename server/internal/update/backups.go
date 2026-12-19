@@ -483,7 +483,11 @@ func (m *module) askUpdater(r *http.Request, action, name, note string) (string,
 	_, _ = rand.Read(b[:])
 	id := hex.EncodeToString(b[:])
 	req := release.BackupRequest{ID: id, Action: action, Name: name, Note: note, RequestedBy: auth.From(ctx).Name, RequestedAt: time.Now()}
-	if err := release.WriteJSON(m.a.Cfg.UpdateDir, release.BackupRequestFile, req, 0o600); err != nil {
+	// Created only when no request waits: of two at the same moment, the second is refused instead of replacing the
+	// first, which would then never run although both were answered with a job.
+	if err := release.CreateJSON(m.a.Cfg.UpdateDir, release.BackupRequestFile, req, 0o600); errors.Is(err, fs.ErrExist) {
+		return "", httpx.Conflict("The updater has not taken the previous request yet. Try again in a moment.")
+	} else if err != nil {
 		return "", err
 	}
 	return id, nil

@@ -91,3 +91,27 @@ func TestRoutePatternHidesPathValues(t *testing.T) {
 		t.Fatalf("outside a router: %q", p)
 	}
 }
+
+// Behind a proxy that sets only X-Real-IP and passes the client's own X-Forwarded-For along, x-real-ip makes the
+// client unable to choose its address.
+func TestClientIPRealIPOnly(t *testing.T) {
+	defer SetClientIPHeader("")
+	SetClientIPHeader("X-Real-IP")
+	r := httptest.NewRequest("GET", "/", nil)
+	r.RemoteAddr = "127.0.0.1:5000"
+	r.Header.Set("X-Forwarded-For", "1.2.3.4")
+	r.Header.Set("X-Real-IP", "198.51.100.9")
+	if got := ClientIP(r); got != "198.51.100.9" {
+		t.Fatalf("ClientIP = %q, want the X-Real-IP address", got)
+	}
+	r.Header.Del("X-Real-IP")
+	if got := ClientIP(r); got != "127.0.0.1" {
+		t.Fatalf("ClientIP = %q, want the peer without X-Real-IP", got)
+	}
+	// A direct client still cannot pick its address.
+	r.RemoteAddr = "203.0.113.5:4000"
+	r.Header.Set("X-Real-IP", "198.51.100.9")
+	if got := ClientIP(r); got != "203.0.113.5" {
+		t.Fatalf("ClientIP = %q, want the peer", got)
+	}
+}

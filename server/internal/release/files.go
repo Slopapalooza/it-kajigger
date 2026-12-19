@@ -3,9 +3,11 @@ package release
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"time"
 
 	"kajigger/internal/backuparchive"
@@ -532,34 +534,102 @@ type Server struct {
 	Schema     string    `json:"schema,omitempty"` // newest migration applied
 }
 
-// WriteJSON replaces dir/name atomically with v as JSON.
+// WriteJSON replaces dir/name atomically with v as JSON. The file is flushed to disk before it replaces the old one,
+// and the folder after, so a power loss leaves the old file or the new one, never an empty one.
 func WriteJSON(dir, name string, v any, mode os.FileMode) error {
 	raw, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(dir, "."+name+".*")
+	tmp, err := writeTemp(dir, name, raw, mode)
 	if err != nil {
 		return err
 	}
-	defer os.Remove(tmp.Name())
-	if _, err := tmp.Write(raw); err != nil {
-		tmp.Close()
+	defer os.Remove(tmp)
+	if err := os.Rename(tmp, filepath.Join(dir, name)); err != nil {
 		return err
 	}
-	if err := tmp.Chmod(mode); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmp.Name(), filepath.Join(dir, name))
+	SyncDir(dir)
+	return nil
 }
 
-// ReadJSON reads dir/name into v. It returns false (and no error) when the file does not exist.
+// CreateJSON writes dir/name with v as JSON only when no file of that name exists, atomically: of two callers at the
+// same moment, one gets an error that matches fs.ErrExist. A reader never sees half a file.
+func CreateJSON(dir, name string, v any, mode os.FileMode) error {
+	raw, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp, err := writeTemp(dir, name, raw, mode)
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp)
+	// A hard link fails when the name is taken, where a rename would replace what is there.
+	if err := os.Link(tmp, filepath.Join(dir, name)); err != nil {
+		if _, serr := os.Lstat(filepath.Join(dir, name)); serr == nil {
+			return fmt.Errorf("%s: %w", name, fs.ErrExist)
+		}
+		return err
+	}
+	SyncDir(dir)
+	return nil
+}
+
+// writeTemp writes raw to a new temporary file in dir, flushed to disk, and returns its path.
+func writeTemp(dir, name string, raw []byte, mode os.FileMode) (string, error) {
+	tmp, err := os.CreateTemp(dir, "."+name+".*")
+	if err != nil {
+		return "", err
+	}
+	ok := false
+	defer func() {
+		if !ok {
+			tmp.Close()
+			os.Remove(tmp.Name())
+		}
+	}()
+	if _, err := tmp.Write(raw); err != nil {
+		return "", err
+	}
+	if err := tmp.Chmod(mode); err != nil {
+		return "", err
+	}
+	if err := tmp.Sync(); err != nil {
+		return "", err
+	}
+	if err := tmp.Close(); err != nil {
+		return "", err
+	}
+	ok = true
+	return tmp.Name(), nil
+}
+
+// SyncDir flushes a folder's entries (a rename or a new file in it) to disk. Best effort: not every system can
+// open a folder for that (Windows cannot), and the data itself was flushed before.
+func SyncDir(dir string) {
+	if runtime.GOOS == "windows" {
+		return
+	}
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		d.Close()
+	}
+}
+
+// ReadJSON reads dir/name into v. It returns false (and no error) when the file does not exist. The name is opened
+// inside dir: a symbolic link there that leads out of dir is refused, so a file the other side of the update folder
+// replaced with a link cannot make the reader open something of its own.
 func ReadJSON(dir, name string, v any) (bool, error) {
-	raw, err := os.ReadFile(filepath.Join(dir, name))
+	root, err := os.OpenRoot(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer root.Close()
+	raw, err := root.ReadFile(name)
 	if errors.Is(err, fs.ErrNotExist) {
 		return false, nil
 	}

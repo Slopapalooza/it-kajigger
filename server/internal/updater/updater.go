@@ -54,6 +54,8 @@ type Updater struct {
 	mu   sync.Mutex
 	cur  *release.Status // the run being worked on, saved to status.json
 	busy string          // the backup job running now, for the heartbeat; guarded by mu
+	// swapAt is when this updater last started the helper that replaces it with a new image; guarded by mu.
+	swapAt time.Time
 	// restoreKeys holds a first-run restore's archive key from prepare to install, in memory only; guarded by mu.
 	restoreKeys map[string][]byte
 
@@ -155,7 +157,7 @@ func (u *Updater) init(ctx context.Context) error {
 	}
 	u.hostDir = s.HostDir
 	u.d = &docker{run: u.run, project: s.Project, deployDir: u.deployDir, hostDir: s.HostDir, files: s.Files,
-		projectDir: linkHostDir(u.deployDir, s.HostDir)}
+		projectDir: linkHostDir(u.deployDir, s.HostDir), securityOpt: s.SecurityOpt, socket: s.Socket}
 	slog.Info("updater ready", "project", s.Project, "host_dir", s.HostDir, "compose_files", s.Files, "project_dir", u.d.projectDir)
 	return nil
 }
@@ -185,7 +187,7 @@ func (u *Updater) check(ctx context.Context) string {
 	if _, err := u.d.output(ctx, "version", "--format", "{{.Server.Version}}"); err != nil {
 		return "Docker cannot be reached from the updater: " + err.Error()
 	}
-	return ""
+	return u.swapProblem(time.Now())
 }
 
 func quoteOr(s, def string) string {
@@ -873,15 +875,58 @@ func (u *Updater) replaceSelf(ctx context.Context, st *release.Status, mf *relea
 	}
 	name := u.d.project + "-updater-swap"
 	_ = u.d.dockerCmd(ctx, nil, "rm", "-f", name)
-	err := u.d.dockerCmd(ctx, nil, "run", "-d", "--rm", "--name", name,
-		"-v", "/var/run/docker.sock:/var/run/docker.sock", "-v", u.hostDir+":/deploy",
-		"-e", "KAJIGGER_HOST_DIR="+u.hostDir, ref, "swap-self", "-project", u.d.project, "-files", strings.Join(u.d.files, ","))
+	u.mu.Lock()
+	u.swapAt = time.Now()
+	u.mu.Unlock()
+	err := u.d.dockerCmd(ctx, nil, swapArgs(u.d, name, u.hostDir, ref)...)
 	if err != nil {
 		slog.Warn("could not start the updater swap; the new updater starts with the next docker compose up -d", "err", err)
 		return
 	}
 	slog.Info("handing over to the new updater", "image", ref)
 }
+
+// swapArgs is the docker run command of the helper that replaces the updater. It runs with the updater's own security
+// options and Docker socket: on a host where Docker labels containers for SELinux, the updater gets label=disable from
+// an override file, and the helper needs it as much to reach the socket and the deployment folder. The helper is not
+// removed when it ends, so its log can be read (docker logs <project>-updater-swap); the next swap removes it.
+func swapArgs(d *docker, name, hostDir, ref string) []string {
+	socket := nonEmpty(d.socket, dockerSocket)
+	args := []string{"run", "-d", "--name", name}
+	for _, o := range d.securityOpt {
+		args = append(args, "--security-opt", o)
+	}
+	return append(args, "-v", socket+":"+dockerSocket, "-v", hostDir+":/deploy",
+		"-e", "KAJIGGER_HOST_DIR="+hostDir, ref, "swap-self", "-project", d.project, "-files", strings.Join(d.files, ","))
+}
+
+// swapProblem says that the hand-over to a new updater image did not happen: .env names a release of the updater
+// other than this one, and has for a while (the helper had its chance, or this updater was restarted on the old
+// image). "" when there is nothing to say.
+func (u *Updater) swapProblem(now time.Time) string {
+	if !version.IsRelease(version.Version) {
+		return ""
+	}
+	want, _ := readEnv(filepath.Join(u.deployDir, ".env"), updaterImageKey)
+	v := imageVersion(want)
+	if !version.IsRelease(v) || v == version.Version {
+		return ""
+	}
+	u.mu.Lock()
+	since := u.started
+	if u.swapAt.After(since) {
+		since = u.swapAt
+	}
+	u.mu.Unlock()
+	if now.Sub(since) < swapGrace {
+		return ""
+	}
+	return fmt.Sprintf("The updater runs %s, but .env names the updater %s: the hand-over to the new updater did not finish. Run docker compose up -d in %s (docker logs %s-updater-swap shows why).",
+		version.Version, v, nonEmpty(u.hostDir, "the deployment folder"), nonEmpty(u.d.project, "it-kajigger"))
+}
+
+// swapGrace is how long the hand-over to a new updater image may take before the heartbeat reports it.
+const swapGrace = 10 * time.Minute
 
 // swapSelf runs in the helper container: it recreates the updater service with the image now in .env.
 func swapSelf(args []string) int {

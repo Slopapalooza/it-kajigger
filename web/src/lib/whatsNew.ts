@@ -18,6 +18,23 @@ export type WhatsNewRelease = { version: string; items: WhatsNewItem[] };
 
 export const WHATS_NEW: WhatsNewRelease[] = [
   {
+    version: "0.1.24",
+    items: [
+      {
+        title: "Say which reverse proxy the server believes",
+        body: "Unless told otherwise, the server believes the client address and https that any private address reports in forwarding headers, which also lets clients Docker hands over from its bridge gateway choose them. In the deployment's .env, set KAJIGGER_TRUSTED_PROXIES=none when no reverse proxy is in front, or the proxy's address when it runs on another host, then run docker compose up -d. The server log warns the first time it believes such a header without that setting.",
+        admin: true,
+      },
+      {
+        title: "Hosts with SELinux: check that the new updater runs",
+        body: "On Red Hat Enterprise Linux, Rocky, Alma, or Fedora with SELinux on, the updater of earlier releases may fail to hand over to its new version. If docker compose ps shows the updater still on an older image after this update, run docker compose up -d once in the deployment folder. From this release on the hand-over runs with the updater's own settings, and Server updates says so if one does not finish.",
+        to: "/admin/updates",
+        link: "Open Server updates",
+        admin: true,
+      },
+    ],
+  },
+  {
     version: "0.1.23",
     items: [
       {

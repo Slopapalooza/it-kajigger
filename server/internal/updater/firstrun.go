@@ -1,6 +1,7 @@
 package updater
 
 import (
+	"context"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 
 	"kajigger/internal/backuparchive"
 	"kajigger/internal/release"
@@ -103,6 +105,51 @@ func (u *Updater) archivePath(ref string) (string, error) {
 	return "", errors.New("the request names no archive")
 }
 
+// openArchive opens a first-run restore's archive, which must be a regular file. An upload is opened inside the update
+// volume's uploads folder, which the server can change (volume.go), and is used once: done deletes it, also when
+// opening it failed. done is never nil.
+func (u *Updater) openArchive(ref string) (*os.File, os.FileInfo, func(), error) {
+	done := func() {}
+	p, err := u.archivePath(ref)
+	if err != nil {
+		return nil, nil, done, err
+	}
+	var open func(string) (*os.File, error)
+	var lstat func(string) (os.FileInfo, error)
+	name := p
+	if strings.HasPrefix(ref, release.ArchiveUpload) {
+		dir, err := u.volumeDir(release.UploadDir, false)
+		if err != nil {
+			return nil, nil, done, err
+		}
+		name = filepath.Base(p)
+		done = func() {
+			_ = dir.Remove(name)
+			dir.Close()
+		}
+		open, lstat = dir.Open, dir.Lstat
+	} else {
+		open, lstat = os.Open, os.Lstat
+	}
+	fi, err := lstat(name)
+	if err != nil {
+		return nil, nil, done, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, nil, done, errors.New("the archive is not a regular file")
+	}
+	f, err := open(name)
+	if err != nil {
+		return nil, nil, done, err
+	}
+	// The file opened must be the one examined, not a link swapped in between.
+	if st, err := f.Stat(); err != nil || !os.SameFile(fi, st) {
+		f.Close()
+		return nil, nil, done, errors.New("the archive changed while it was opened")
+	}
+	return f, fi, done, nil
+}
+
 // archiveLabel names an archive in the run log.
 func (u *Updater) archiveLabel(ref string) string {
 	if name, ok := strings.CutPrefix(ref, release.ArchiveIncoming); ok {
@@ -116,13 +163,15 @@ func (u *Updater) archiveLabel(ref string) string {
 // every file's SHA-256 are verified on the way. An upload is used once: it is deleted whatever happens. A backup that
 // is already in the backups folder (an earlier attempt unpacked it) is used as it is; the verify step checks it.
 func (u *Updater) unpackArchive(st *release.Status, req *release.Request) (string, []byte, error) {
-	p, err := u.archivePath(req.Archive)
+	f, fi, done, err := u.openArchive(req.Archive)
+	defer done()
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", nil, errors.New("the archive is gone; upload it again, or copy it into backups/incoming again")
+	}
 	if err != nil {
 		return "", nil, err
 	}
-	if strings.HasPrefix(req.Archive, release.ArchiveUpload) {
-		defer os.Remove(p)
-	}
+	defer f.Close()
 	master, err := u.masterKey()
 	if err != nil {
 		return "", nil, err
@@ -131,21 +180,6 @@ func (u *Updater) unpackArchive(st *release.Status, req *release.Request) (strin
 	if err != nil {
 		return "", nil, err
 	}
-	fi, err := os.Lstat(p)
-	if errors.Is(err, fs.ErrNotExist) {
-		return "", nil, errors.New("the archive is gone; upload it again, or copy it into backups/incoming again")
-	}
-	if err != nil {
-		return "", nil, err
-	}
-	if !fi.Mode().IsRegular() {
-		return "", nil, errors.New("the archive is not a regular file")
-	}
-	f, err := os.Open(p)
-	if err != nil {
-		return "", nil, err
-	}
-	defer f.Close()
 	h, _, err := backuparchive.ReadHeader(f)
 	if err != nil {
 		return "", nil, err
@@ -188,11 +222,46 @@ func (u *Updater) unpackArchive(st *release.Status, req *release.Request) (strin
 	if err != nil {
 		return "", nil, err
 	}
-	// Kept past retention: it is the backup the server was rebuilt from, and it may be months old.
-	if err := u.setPinned(h.Name, true); err != nil {
+	// Kept past retention (it is the backup the server was rebuilt from, and it may be months old), and marked as
+	// imported, so the image its backup.json names is never started.
+	if err := markImported(filepath.Join(u.backupRoot(), h.Name), true); err != nil {
 		u.logf(st, "Could not pin the backup %s: %v", h.Name, err)
 	}
 	return h.Name, key, nil
+}
+
+// markImported records in a backup unpacked from an archive that it was imported, and pins it when asked.
+func markImported(dir string, pin bool) error {
+	var info backupInfo
+	found, err := release.ReadJSON(dir, backupMeta, &info)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return errors.New("the backup has no " + backupMeta)
+	}
+	info.Imported = true
+	info.Pinned = info.Pinned || pin
+	if info.Format == backupFormatV1 {
+		info.Format, info.Kind = backupFormat, release.BackupUpdate
+	}
+	return writeInfo(dir, info)
+}
+
+// checkEmpty refuses a first-run restore on a server that holds anything: the updater asks the database itself, since
+// the server's own check is the server's word. The first-run page replaces the database and the master key, which only
+// a new server may have done to it.
+func (u *Updater) checkEmpty(ctx context.Context) error {
+	cctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	out, err := u.psqlValue(cctx, "select (select count(*) from users) + (select count(*) from clients) + (select count(*) from devices) + (select count(*) from tickets)")
+	if err != nil {
+		return fmt.Errorf("the updater cannot check that this server is new, so it does not restore from the first-run page: %w", err)
+	}
+	if out != "0" {
+		return errors.New("this server already has users, clients, devices, or tickets, so the first-run page does not replace its database and master key. Restore from Server backups, or by hand (docs/self-update.md, section 6)")
+	}
+	return nil
 }
 
 // runningVersion is the version the deployment runs: as the server reported it at its start, or else from its
@@ -255,13 +324,14 @@ func (u *Updater) useArchiveKey(st *release.Status) error {
 		return err
 	}
 	keep := filepath.Join(u.deployDir, envBeforeRestore)
-	if err := os.WriteFile(keep+".tmp", raw, 0o600); err != nil {
+	if err := writeFileSync(keep+".tmp", raw, 0o600); err != nil {
 		return err
 	}
 	chownLike(keep+".tmp", fi)
 	if err := os.Rename(keep+".tmp", keep); err != nil {
 		return err
 	}
+	release.SyncDir(u.deployDir)
 	if err := setEnv(env, masterKeyName, hex.EncodeToString(key)); err != nil {
 		return fmt.Errorf("update .env: %w", err)
 	}
@@ -279,14 +349,35 @@ func (u *Updater) putBackEnv(st *release.Status) error {
 	if err := os.Rename(keep, filepath.Join(u.deployDir, ".env")); err != nil {
 		return fmt.Errorf("put back .env from %s: %w", envBeforeRestore, err)
 	}
+	release.SyncDir(u.deployDir)
 	u.logf(st, "Put the previous .env back")
 	return nil
 }
 
 // endFirstRun tidies up after a first-run restore that worked: the previous .env (it held the empty server's key)
-// and the backup of the empty server, which holds nothing.
+// and the backup of the empty server, which holds nothing. When the backups folder holds other backups, though, the
+// deployment had a past, and they may need the previous master key: then both are kept, the previous .env under a
+// name with the time (.env.before-restore-<UTC time>), and the log says where.
 func (u *Updater) endFirstRun(st *release.Status, freshBackup string) {
-	_ = os.Remove(filepath.Join(u.deployDir, envBeforeRestore))
+	keep := false
+	for _, b := range u.listBackups() {
+		if b.Name != st.Backup && b.Name != freshBackup {
+			keep = true
+		}
+	}
+	old := filepath.Join(u.deployDir, envBeforeRestore)
+	if keep {
+		name := envBeforeRestore + "-" + u.clock().UTC().Format("20060102-150405")
+		if err := os.Rename(old, filepath.Join(u.deployDir, name)); err == nil {
+			release.SyncDir(u.deployDir)
+			u.logf(st, "This server had backups before the restore; the previous .env is kept as %s, and the backup of the server before the restore as %s",
+				path.Join(u.hostDir, name), path.Join(u.hostDir, "backups", freshBackup))
+		} else {
+			u.logf(st, "Could not keep the previous .env as %s: %v", name, err)
+		}
+		return
+	}
+	_ = os.Remove(old)
 	if freshBackup != "" && validName.MatchString(freshBackup) {
 		u.fsmu.Lock()
 		_ = os.RemoveAll(filepath.Join(u.backupRoot(), freshBackup))
@@ -295,4 +386,5 @@ func (u *Updater) endFirstRun(st *release.Status, freshBackup string) {
 	u.mu.Lock()
 	st.BackupDir, st.BackupSize = "", 0
 	u.mu.Unlock()
+	u.logf(st, "Deleted the backup of the empty server, and the previous .env")
 }
