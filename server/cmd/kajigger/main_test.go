@@ -33,3 +33,27 @@ func TestSecurityHeadersAllowTheViewerSchemeInFrames(t *testing.T) {
 	}
 	t.Fatalf("frame-src does not allow %s: %q", want, frameSrc)
 }
+
+// The app's policy is on every response, API paths included, and unrouted paths under the API prefixes answer 404
+// instead of the app (which would open without its policy under a path a link can choose).
+func TestPolicyEverywhereAndNoAppUnderAPIPaths(t *testing.T) {
+	h := securityHeaders(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	for _, p := range []string{"/api/x", "/agent/x", "/remote/x", "/devices"} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, p, nil))
+		if !strings.Contains(rec.Header().Get("Content-Security-Policy"), "default-src 'self'") {
+			t.Errorf("%s: no policy (%q)", p, rec.Header().Get("Content-Security-Policy"))
+		}
+	}
+	nf := notFoundOrUI(testUI())
+	for _, p := range []string{"/api/x", "/api", "/agent/x#y", "/agent/v2/ws", "/remote/x"} {
+		if rec := get(nf, p); rec.Code != http.StatusNotFound || strings.Contains(rec.Body.String(), "<html") {
+			t.Errorf("%s: code %d, body %q", p, rec.Code, rec.Body.String())
+		}
+	}
+	for _, p := range []string{"/remote-sessions", "/agents", "/c/1/devices"} {
+		if rec := get(nf, p); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "<html") {
+			t.Errorf("%s: code %d", p, rec.Code)
+		}
+	}
+}

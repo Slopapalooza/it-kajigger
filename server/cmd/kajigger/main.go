@@ -166,7 +166,7 @@ func run() error {
 		}
 		_, _ = w.Write([]byte("ok"))
 	})
-	r.NotFound(ui.ServeHTTP)
+	r.NotFound(notFoundOrUI(ui))
 
 	// After a restore from a backup, move what agents check against replays past the backup before serving them.
 	update.AfterRestore(ctx, a)
@@ -240,7 +240,9 @@ func securityHeaders(next http.Handler) http.Handler {
 		} else if r.URL.Path == "/support" || strings.HasPrefix(r.URL.Path, "/support/") {
 			// So does the support page (rmm.SupportPageCSP).
 			rmm.SupportHeaders(h)
-		} else if !strings.HasPrefix(r.URL.Path, "/api/") && !strings.HasPrefix(r.URL.Path, "/agent/") {
+		} else {
+			// Every other response carries the app's policy, JSON and downloads included: it is harmless there, and
+			// a handler that serves a file sets its own stricter one after this.
 			h.Set("Content-Security-Policy", "default-src 'self'; script-src 'self' https://js.stripe.com; "+
 				"frame-src https://js.stripe.com https://hooks.stripe.com https://*.stripe.com "+rmm.RemoteViewerScheme+":; connect-src 'self' https://api.stripe.com https://*.stripe.com; "+
 				"img-src 'self' data: blob: https://*.stripe.com; style-src 'self' 'unsafe-inline'; font-src 'self' data:; "+
@@ -248,4 +250,20 @@ func securityHeaders(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// apiPrefixes are the paths of machine interfaces: an unrouted path under them answers 404, never the web UI.
+var apiPrefixes = []string{"/api/", "/agent/", "/remote/"}
+
+// notFoundOrUI serves the web UI for client-side routes and a plain 404 for unrouted paths under the API prefixes.
+func notFoundOrUI(ui http.Handler) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		for _, p := range apiPrefixes {
+			if r.URL.Path == strings.TrimSuffix(p, "/") || strings.HasPrefix(r.URL.Path, p) {
+				http.Error(w, `{"error":"not found","code":"not_found"}`, http.StatusNotFound)
+				return
+			}
+		}
+		ui.ServeHTTP(w, r)
+	}
 }
