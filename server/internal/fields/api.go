@@ -187,6 +187,9 @@ func (h *defs) create(w http.ResponseWriter, r *http.Request) error {
 	}
 	f := Field{Type: "text", Technicians: "edit", Scripts: "read_write"}
 	in.apply(&f)
+	if in.Scripts == nil && f.Type == "secret" {
+		f.Scripts = "none" // a secret reaches scripts only when its creator says so (review A2-33)
+	}
 	if err := f.validate(); err != nil {
 		return err
 	}

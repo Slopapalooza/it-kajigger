@@ -540,8 +540,14 @@ Secret values are sealed and never listed: `POST .../custom-fields/{key}/reveal`
 audited).
 
 In scripts: device fields are environment variables `KJ_FIELD_<KEY>` and client fields `KJ_CLIENT_FIELD_<KEY>` (fields
-with `scripts` other than `none`; secrets included). They are added when the job is sent to the agent, so they are
-current and never stored with the job; a script variable of the same name wins. A script sets a value by printing a
+with `scripts` other than `none`). They are added when the job is sent to the agent, so they are current and never
+stored with the job; a script variable of the same name wins. Secret fields are included for saved scripts (runs,
+scheduled tasks, policy scripts, checks), and for ad hoc code only when the technician who started it has "Reveal
+secrets": ad hoc code can print what it reads, so "Run scripts" alone does not reveal secrets (`jobs.field_secrets`).
+Saved scripts are written by technicians who can edit automation, and anyone who can run them gets what they print:
+a script that prints a secret shows it, so secret values of the device and its client (4 characters or longer) are
+masked as `********` in job output, stored and shown. A new secret field defaults to `scripts: none` when the request
+does not say; existing fields keep their setting. A script sets a value by printing a
 line `KJ-FIELD key=value` (or `KJ-CLIENT-FIELD key=value` for its client), for fields with `scripts: read_write`. An
 empty value clears the field, and a value starting with `"` is read as a JSON string (for line breaks). The lines are
 applied when the job finishes, whatever its exit code; secret values are masked in the stored output, and lines that

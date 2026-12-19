@@ -58,7 +58,7 @@ const formFields = (entities: CustomFieldEntity[], entity: CustomFieldEntity): F
     { value: "edit", label: "See and edit" }, { value: "read", label: "See only (set by scripts or the API)" }, { value: "hidden", label: "Hidden (automation and API only)" },
   ] },
   { name: "scripts", label: "Scripts", type: "select", when: (v) => scriptable(v.entity), help: "Whether scripts get the value as an environment variable, and whether they can also set it.",
-    hint: "A client field that scripts can set can be set by any device of the client, so scripts should treat its value as untrusted input.", options: [
+    hint: "A client field that scripts can set can be set by any device of the client, so scripts should treat its value as untrusted input. A secret reaches saved scripts, and ad hoc code only from technicians who may reveal secrets; choose No access unless scripts need it.", options: [
     { value: "read_write", label: "Read and set" }, { value: "read", label: "Read only" }, { value: "none", label: "No access" },
   ] },
   { name: "sort_order", label: "Order", type: "number", help: "Where the field appears among the others on the record. Lower numbers come first." },
@@ -138,7 +138,7 @@ Write-Output "KJ-FIELD warranty_end=2027-03-31"
 Write-Output "KJ-FIELD bitlocker=On"
 Write-Output "KJ-CLIENT-FIELD site_code=HQ"`}</pre>
         <p>Any device of a client can set the client's fields that scripts can set, so treat their values as untrusted input: quote them, and never run them as commands.</p>
-        <p>Secret values are masked in the job output. Policies can alert on a field with a <span className="font-medium">Custom field</span> condition, or run a check script on a schedule with a <span className="font-medium">Script check</span> condition.</p>
+        <p>Secret values reach saved scripts (scheduled tasks, policies, checks), and ad hoc code only when the technician who runs it may reveal secrets. A secret value a script prints is masked in the job output. Policies can alert on a field with a <span className="font-medium">Custom field</span> condition, or run a check script on a schedule with a <span className="font-medium">Script check</span> condition.</p>
       </div>
     </Card>
   );

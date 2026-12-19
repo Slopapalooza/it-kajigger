@@ -120,7 +120,14 @@ func TestCustomFields(t *testing.T) {
 	}
 	create(`{"entity":"device","key":"` + key("asset_tag") + `","label":"Asset tag ` + stamp + `"}`)
 	create(`{"entity":"device","key":"` + key("warranty_end") + `","label":"Warranty end","type":"date"}`)
-	create(`{"entity":"device","key":"` + key("admin_pw") + `","label":"Local admin password","type":"secret"}`)
+	// A secret field reaches scripts only when its creator says so (review A2-33).
+	create(`{"entity":"device","key":"` + key("admin_pw") + `","label":"Local admin password","type":"secret","scripts":"read_write"}`)
+	create(`{"entity":"device","key":"` + key("pin") + `","label":"Kiosk PIN","type":"secret"}`)
+	var pinScripts string
+	_ = a.DB.QueryRow(ctx, `select scripts from custom_fields where key = $1`, key("pin")).Scan(&pinScripts)
+	if pinScripts != "none" {
+		t.Errorf("a new secret field's scripts setting: %q, want none", pinScripts)
+	}
 	create(`{"entity":"device","key":"` + key("model") + `","label":"Model","scripts":"read"}`)
 	create(`{"entity":"device","key":"` + key("bitlocker") + `","label":"BitLocker","type":"select","options":["On","Off"," on "]}`)
 	create(`{"entity":"client","key":"` + key("site_code") + `","label":"Site code"}`)
@@ -195,7 +202,7 @@ func TestCustomFields(t *testing.T) {
 	}
 
 	// Scripts read the values as environment variables, secrets included.
-	env, err := fields.ScriptEnv(ctx, a, deviceID)
+	env, err := fields.ScriptEnv(ctx, a, deviceID, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -215,7 +222,7 @@ func TestCustomFields(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.afterScript(ctx, deviceID, jobID, "manual", nil, "success", new(int))
-	env, _ = fields.ScriptEnv(ctx, a, deviceID)
+	env, _ = fields.ScriptEnv(ctx, a, deviceID, true)
 	if env["KJ_FIELD_"+up(key("warranty_end"))] != "2027-03-31" || env["KJ_FIELD_"+up(key("admin_pw"))] != "N3wPass" ||
 		env["KJ_CLIENT_FIELD_"+up(key("site_code"))] != "HQ-West" {
 		t.Errorf("values after the script: %v", env)

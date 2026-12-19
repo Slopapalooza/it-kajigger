@@ -349,3 +349,88 @@ func TestRMMReviewAuditDetail(t *testing.T) {
 		}
 	}
 }
+
+// TestRMMReviewSecretFieldsInScripts: ad hoc code gets secret custom field values only from a technician who may
+// reveal secrets, saved scripts keep getting them, and a printed secret is masked in the job output (review A2-33).
+func TestRMMReviewSecretFieldsInScripts(t *testing.T) {
+	ctx, m, stamp := reviewDB(t)
+	a := m.a
+	var clientID, deviceID, fieldID, scriptID int64
+	mustDo(t, a.DB.QueryRow(ctx, `insert into clients(name) values('Secret fields '||$1) returning id`, stamp).Scan(&clientID))
+	mustDo(t, a.DB.QueryRow(ctx, `insert into devices(client_id, machine_id, agent_key_hash, hostname, approval)
+		values($1, 'secf-'||$2, 'x', 'SECF-'||$2, 'approved') returning id`, clientID, stamp).Scan(&deviceID))
+	key := "bios_pw_" + stamp
+	mustDo(t, a.DB.QueryRow(ctx, `insert into custom_fields(entity, key, label, type, scripts) values('device', $1, 'BIOS password', 'secret', 'read') returning id`,
+		key).Scan(&fieldID))
+	enc, err := a.Vault.Seal("Tr0ub4dor&3")
+	mustDo(t, err)
+	mustExec(t, ctx, a.DB, `insert into custom_field_values(field_id, device_id, value_enc) values($1, $2, $3)`, fieldID, deviceID, enc)
+	mustDo(t, a.DB.QueryRow(ctx, `insert into scripts(name, language, os, content) values('Secret fields '||$1, 'powershell', 'windows', 'x') returning id`,
+		stamp).Scan(&scriptID))
+	t.Cleanup(func() {
+		bg := context.Background()
+		_, _ = a.DB.Exec(bg, `delete from jobs where device_id = $1`, deviceID)
+		_, _ = a.DB.Exec(bg, `delete from custom_fields where id = $1`, fieldID)
+		_, _ = a.DB.Exec(bg, `delete from scripts where id = $1`, scriptID)
+		_, _ = a.DB.Exec(bg, `delete from devices where id = $1`, deviceID)
+		_, _ = a.DB.Exec(bg, `delete from clients where id = $1`, clientID)
+	})
+	envName := "KJ_FIELD_" + strings.ToUpper(key)
+
+	// Jobs are queued (the device is offline) and then sent to a connection, to see what the agent gets.
+	runAs := func(u *auth.User, in *runRequest) map[string]string {
+		t.Helper()
+		spec, err := m.buildRun(auth.WithUser(ctx, u), in, deviceID, u.ID)
+		mustDo(t, err)
+		_, err = m.createJob(ctx, spec)
+		mustDo(t, err)
+		c := &agentConn{deviceID: deviceID, approved: true, send: make(chan []byte, 8), done: make(chan struct{})}
+		m.hub.add(c)
+		defer m.hub.remove(c)
+		m.dispatch(ctx, deviceID)
+		select {
+		case b := <-c.send:
+			var f struct {
+				Payload struct {
+					Variables map[string]string `json:"variables"`
+				} `json:"payload"`
+			}
+			mustDo(t, json.Unmarshal(b, &f))
+			return f.Payload.Variables
+		default:
+			t.Fatal("no job was sent")
+			return nil
+		}
+	}
+	runner := &auth.User{ID: 1, Name: "Runner", Perms: map[string]bool{"devices.run": true}, AllClients: true}
+	revealer := &auth.User{ID: 1, Name: "Revealer", Perms: map[string]bool{"devices.run": true, "credentials.reveal": true}, AllClients: true}
+	adhoc := &runRequest{Language: "powershell", Content: "Get-ChildItem Env:KJ_FIELD_*"}
+	if v := runAs(runner, adhoc); v[envName] != "" {
+		t.Errorf("ad hoc code without Reveal secrets got the secret: %v", v)
+	}
+	if v := runAs(revealer, adhoc); v[envName] != "Tr0ub4dor&3" {
+		t.Errorf("ad hoc code with Reveal secrets: %v", v)
+	}
+	if v := runAs(runner, &runRequest{ScriptID: scriptID}); v[envName] != "Tr0ub4dor&3" {
+		t.Errorf("a saved script: %v", v)
+	}
+
+	// A script that prints the secret: masked when the job is read and in the stored output once it finishes.
+	var jobID int64
+	mustDo(t, a.DB.QueryRow(ctx, `select max(id) from jobs where device_id = $1`, deviceID).Scan(&jobID))
+	c := &agentConn{deviceID: deviceID, approved: true, send: make(chan []byte, 8), done: make(chan struct{})}
+	mustDo(t, m.onJobUpdate(ctx, c, []byte(`{"job_id":`+itoa64(jobID)+`,"status":"running","output":"pw=Tr0ub4dor&3\n"}`)))
+	r := chi.NewRouter()
+	r.Get("/jobs/{id}", httpx.H(m.getJob))
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, adminRequest("GET", "/jobs/"+itoa64(jobID), ""))
+	if body := rec.Body.String(); strings.Contains(body, "Tr0ub4dor") || !strings.Contains(body, "pw=********") {
+		t.Errorf("a running job's output: %s", body)
+	}
+	mustDo(t, m.onJobUpdate(ctx, c, []byte(`{"job_id":`+itoa64(jobID)+`,"status":"success","output":"again Tr0ub4dor&3","exit_code":0,"final":true}`)))
+	var stored string
+	mustDo(t, a.DB.QueryRow(ctx, `select output from jobs where id = $1`, jobID).Scan(&stored))
+	if strings.Contains(stored, "Tr0ub4dor") {
+		t.Errorf("stored output: %q", stored)
+	}
+}

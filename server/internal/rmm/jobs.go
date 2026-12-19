@@ -39,6 +39,9 @@ type jobSpec struct {
 	// FailWith records the job as failed at once with this reason, without sending it: a scheduled run that cannot
 	// run on the device (a library file not available to its client, an agent too old for it), kept so it shows.
 	FailWith string
+	// NoFieldSecrets keeps secret custom field values out of a script job: ad hoc code from a technician who may
+	// not reveal secrets (review A2-33).
+	NoFieldSecrets bool
 }
 
 // createJob queues a job and sends it right away when the agent is connected; a Chocolatey job may first wait its
@@ -68,10 +71,10 @@ func (m *module) createJob(ctx context.Context, s jobSpec) (int64, error) {
 		QueryRow(context.Context, string, ...any) pgx.Row
 	}, notBefore *time.Time) error {
 		return q.QueryRow(ctx, `insert into jobs(device_id, kind, name, payload, source, source_ref, script_id, run_as, created_by, timeout_seconds, expires_at,
-				not_before)
-			values($1,$2,$3,$4::text::jsonb,$5,nullif($6,''),nullif($7,0),$8,nullif($9,0),$10, now() + make_interval(secs => $11), $12)
+				not_before, field_secrets)
+			values($1,$2,$3,$4::text::jsonb,$5,nullif($6,''),nullif($7,0),$8,nullif($9,0),$10, now() + make_interval(secs => $11), $12, $13)
 			returning id`, s.DeviceID, s.Kind, s.Name, string(payload), s.Source, s.SourceRef, s.ScriptID, s.RunAs, s.CreatedBy, s.Timeout,
-			s.ExpiresIn.Seconds(), notBefore).Scan(&id)
+			s.ExpiresIn.Seconds(), notBefore, !s.NoFieldSecrets).Scan(&id)
 	}
 	if s.FailWith != "" {
 		err = m.a.DB.QueryRow(ctx, `insert into jobs(device_id, kind, name, payload, source, source_ref, script_id, run_as, created_by, timeout_seconds,
@@ -112,7 +115,7 @@ func (m *module) dispatch(ctx context.Context, deviceID int64) {
 		where id in (select id from jobs where device_id = $1 and status = 'queued' and (expires_at is null or expires_at > now())
 			and (not_before is null or not_before <= now())
 			order by id limit 25 for update skip locked)
-		returning id, kind, name, run_as, timeout_seconds, payload, coalesce(script_id, 0)`, deviceID)
+		returning id, kind, name, run_as, timeout_seconds, payload, coalesce(script_id, 0), field_secrets`, deviceID)
 	if err != nil {
 		slog.Warn("dispatch jobs", "device", deviceID, "err", err)
 		return
@@ -123,6 +126,7 @@ func (m *module) dispatch(ctx context.Context, deviceID int64) {
 		frame    map[string]any
 		payload  json.RawMessage
 		scriptID int64
+		secrets  bool // field_secrets
 	}
 	var batch []out
 	var scriptIDs []int64
@@ -130,7 +134,7 @@ func (m *module) dispatch(ctx context.Context, deviceID int64) {
 		var o out
 		var name, runAs string
 		var timeout int
-		if err := rows.Scan(&o.id, &o.kind, &name, &runAs, &timeout, &o.payload, &o.scriptID); err != nil {
+		if err := rows.Scan(&o.id, &o.kind, &name, &runAs, &timeout, &o.payload, &o.scriptID, &o.secrets); err != nil {
 			continue
 		}
 		if o.kind == "script" && o.scriptID > 0 {
@@ -163,7 +167,7 @@ func (m *module) dispatch(ctx context.Context, deviceID int64) {
 	}
 	// Scripts read the device's custom fields as environment variables. Sealed secret variables are opened here,
 	// so their plain values exist only in the frame sent to the agent; only variables the script declares secret.
-	var env map[string]string
+	env := map[bool]map[string]string{} // with and without secret field values
 	var secret map[int64]map[string]bool
 	if len(scriptIDs) > 0 {
 		if secret, err = m.secretVarNames(ctx, scriptIDs); err != nil {
@@ -176,13 +180,15 @@ func (m *module) dispatch(ctx context.Context, deviceID int64) {
 		}
 		o.payload = m.openPayloadVariables(o.id, o.payload, secret[o.scriptID])
 		batch[i].frame["payload"] = o.payload
-		if env == nil {
-			if env, err = fields.ScriptEnv(ctx, m.a, deviceID); err != nil {
+		if env[o.secrets] == nil {
+			e, err := fields.ScriptEnv(ctx, m.a, deviceID, o.secrets)
+			if err != nil {
 				slog.Warn("custom field variables", "device", deviceID, "err", err)
-				env = map[string]string{}
+				e = map[string]string{}
 			}
+			env[o.secrets] = e
 		}
-		batch[i].frame["payload"] = withFieldEnv(o.payload, env)
+		batch[i].frame["payload"] = withFieldEnv(o.payload, env[o.secrets])
 	}
 	// Send in id order (RETURNING order is not guaranteed).
 	for i := 0; i < len(batch); i++ {
@@ -495,6 +501,12 @@ func (m *module) getJob(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	row["device_online"] = m.hub.online(row["device_id"].(int64))
+	// Secret custom field values a script printed are masked, also while it runs and in jobs from before masking.
+	if out, ok := row["output"].(string); ok && row["kind"] == "script" {
+		if masked, changed, err := fields.MaskSecrets(r.Context(), m.a, row["device_id"].(int64), out); err == nil && changed {
+			row["output"] = masked
+		}
+	}
 	httpx.OK(w, row)
 	return nil
 }
@@ -612,8 +624,11 @@ func (m *module) buildRun(ctx context.Context, in *runRequest, deviceID, userID 
 			}
 			payload["files"] = files
 		}
+		// Ad hoc code can print whatever it reads, so it gets secret custom field values only from a technician who may
+		// reveal them anyway (review A2-33). Saved scripts get them as before.
+		u := auth.From(ctx)
 		spec = jobSpec{DeviceID: deviceID, Kind: "script", Name: nonEmpty(in.Name, "Ad-hoc "+in.Language+" script"), RunAs: in.RunAs,
-			Payload: payload}
+			Payload: payload, NoFieldSecrets: u == nil || !u.Can("credentials.reveal")}
 	}
 	if in.Timeout >= 5 && in.Timeout <= 86400 {
 		spec.Timeout = in.Timeout
