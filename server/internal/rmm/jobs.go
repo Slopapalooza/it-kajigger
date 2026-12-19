@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -230,10 +231,13 @@ func (m *module) onJobUpdate(ctx context.Context, c *agentConn, raw []byte) erro
 	}
 	u.Output = strings.ToValidUTF8(strings.ReplaceAll(u.Output, "\x00", ""), "�")
 	if !u.Final {
-		_, err := m.a.DB.Exec(ctx, `update jobs set status = 'running', started_at = coalesce(started_at, now()),
+		tag, err := m.a.DB.Exec(ctx, `update jobs set status = 'running', started_at = coalesce(started_at, now()),
 			output = left(output || $3, $4) where id = $1 and device_id = $2 and status in ('queued','sent','running')`,
 			u.JobID, c.deviceID, u.Output, maxJobOutput)
-		return err
+		if err != nil || tag.RowsAffected() > 0 || u.Output == "" {
+			return err
+		}
+		return m.appendLateOutput(ctx, c.deviceID, u.JobID, u.Output)
 	}
 	if !map[string]bool{"success": true, "failed": true, "timeout": true, "canceled": true}[u.Status] {
 		u.Status = "failed"
@@ -267,6 +271,32 @@ func (m *module) onJobUpdate(ctx context.Context, c *agentConn, raw []byte) erro
 	// jobs past the first 25 (a bulk run, for example) waited for the next reconnect or new job.
 	m.dispatch(ctx, c.deviceID)
 	return nil
+}
+
+// lateOutputWindow is how long after a job's final update the output of a late `running` update is still kept
+// (review D3-04): agents 0.1.41 and older sometimes send the final update before their last output frames.
+const lateOutputWindow = 60 * time.Second
+
+// lateFieldLine is a KJ-FIELD or KJ-CLIENT-FIELD line (fields.ParseOutput): in late output it is not applied, and its
+// value is masked, since it may set a secret field.
+var lateFieldLine = regexp.MustCompile(`(?mi)^([ \t]*KJ-(?:CLIENT-)?FIELD[ \t]+[A-Za-z][A-Za-z0-9_]{0,62}[ \t]*=)[^\r\n]*`)
+
+// appendLateOutput adds the output of a `running` update that came after the job's final update to the stored output,
+// within lateOutputWindow, without changing the job's status. The job's output was already processed (custom field
+// and backup lines), so the late part is only shown: secret field values in it are masked, as in the rest of the
+// stored output, and so is every value a KJ-FIELD line in it sets. A job the server gave up waiting for (jobLostError)
+// is left alone: its final update may still come, and is processed whole.
+func (m *module) appendLateOutput(ctx context.Context, deviceID, jobID int64, out string) error {
+	out = lateFieldLine.ReplaceAllString(out, "${1}********")
+	masked, _, err := fields.MaskSecrets(ctx, m.a, deviceID, out)
+	if err != nil {
+		return err
+	}
+	_, err = m.a.DB.Exec(ctx, `update jobs set output = left(output || $3, $4)
+		where id = $1 and device_id = $2 and status in ('success','failed','timeout','canceled')
+			and finished_at > now() - $5::int * interval '1 second' and not (status = 'timeout' and error is not distinct from $6)`,
+		jobID, deviceID, masked, maxJobOutput, int(lateOutputWindow/time.Second), jobLostError)
+	return err
 }
 
 // afterJob records the outcome and applies kind-specific follow-up.

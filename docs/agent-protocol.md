@@ -277,6 +277,10 @@ password only through an audited request (see `docs/api/rmm.md`).
 
 - Send `running` when the job starts, further `running` frames to stream output (at most one per second), and
   one frame with `final: true`. `exit_code`, `error`, and `result` are only meaningful on the final frame.
+  The server appends the output of a `running` frame that arrives within 60 seconds after the job's final frame
+  (agents 0.1.41 and older sometimes send the final frame first) without changing the job's status; that late output
+  is only shown: its `KJ-FIELD` lines are not applied and their values are masked. Later `running` frames, and those
+  for a job the server gave up waiting for, are ignored.
 - Total output is capped at 1 MiB per job; after that the agent appends `\n[output truncated]` once.
 - If the connection drops, the agent buffers final frames on disk and replays them after reconnecting.
 
