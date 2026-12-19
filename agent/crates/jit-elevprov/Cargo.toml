@@ -21,7 +21,7 @@ test-seam = []
 kajigger-jit-common = { path = "../jit-common" }
 serde.workspace = true
 serde_json.workspace = true
-base64 = "0.22"
+base64 = "0.23"
 zeroize = "1.9"
 
 [target.'cfg(windows)'.dependencies]
