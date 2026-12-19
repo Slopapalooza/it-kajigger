@@ -3,10 +3,12 @@ package rmm
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 
 	"kajigger/internal/app"
+	"kajigger/internal/httpx"
 	"kajigger/internal/vault"
 )
 
@@ -87,7 +89,7 @@ func TestOpenPayloadVariables(t *testing.T) {
 	m := secretsModule(t)
 	sealedPW, _ := m.sealValue("s3cret")
 	payload, _ := json.Marshal(map[string]any{"language": "powershell", "content": "x", "variables": map[string]string{"PASSWORD": sealedPW, "DAYS": "3"}})
-	out := m.openPayloadVariables(1, payload)
+	out := m.openPayloadVariables(1, payload, map[string]bool{"PASSWORD": true})
 	var p struct {
 		Variables map[string]string `json:"variables"`
 		Language  string            `json:"language"`
@@ -100,7 +102,7 @@ func TestOpenPayloadVariables(t *testing.T) {
 	}
 	// A value that cannot be opened is sent empty rather than as the sealed text.
 	bad, _ := json.Marshal(map[string]any{"variables": map[string]string{"PASSWORD": sealedPrefix + "AAAA"}})
-	_ = json.Unmarshal(m.openPayloadVariables(2, bad), &p)
+	_ = json.Unmarshal(m.openPayloadVariables(2, bad, map[string]bool{"PASSWORD": true}), &p)
 	if p.Variables["PASSWORD"] != "" {
 		t.Fatalf("unopenable value sent as %q", p.Variables["PASSWORD"])
 	}
@@ -122,5 +124,61 @@ func TestScriptJobSealsSecrets(t *testing.T) {
 	// The placeholder never reaches a job as a value.
 	if _, err := m.scriptJob(context.Background(), s, 1, map[string]string{"PASSWORD": secretPlaceholder}, "", true); err == nil {
 		t.Fatal("a placeholder satisfied a required secret")
+	}
+}
+
+// A value in the sealed format from a technician is refused, and only a script's declared secret variables are opened
+// for the agent, so "Run scripts" cannot open vault ciphertext taken from elsewhere (review A2-07).
+func TestSealedValuesOnlyFromTheServer(t *testing.T) {
+	m := secretsModule(t)
+	ctx := context.Background()
+	foreign, _ := m.sealValue("a stored credential's password")
+	isBadRequest := func(err error) bool {
+		var he *httpx.Error
+		return errors.As(err, &he) && he.Status == 400
+	}
+	// Ad hoc code and a saved script's run refuse it before anything is read.
+	if _, err := m.buildRun(ctx, &runRequest{Language: "powershell", Content: "Write-Output $env:X", Variables: map[string]string{"X": foreign}}, 1, 1); !isBadRequest(err) {
+		t.Errorf("ad hoc run with a sealed value: %v", err)
+	}
+	if _, err := m.buildRun(ctx, &runRequest{ScriptID: 99, Variables: map[string]string{"X": "kjsealed:v2:abc"}}, 1, 1); !isBadRequest(err) {
+		t.Errorf("script run with a sealed value: %v", err)
+	}
+	// A stored value in a variable that is not secret is dropped, not carried into the job.
+	s := &scriptRow{ID: 4, Name: "Report", Language: "powershell", Variables: []scriptVar{{Name: "NOTE", Type: "string", Default: "none"}, {Name: "PASSWORD", Type: "secret"}}}
+	spec, err := m.scriptJob(ctx, s, 1, map[string]string{"NOTE": foreign, "PASSWORD": foreign}, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := spec.Payload.(map[string]any)["variables"].(map[string]string)
+	if env["NOTE"] != "none" || env["PASSWORD"] != foreign {
+		t.Errorf("job variables = %v", env)
+	}
+	// Dispatch opens only declared secrets; anything else sealed goes out empty.
+	payload, _ := json.Marshal(map[string]any{"variables": map[string]string{"NOTE": foreign, "PASSWORD": foreign}})
+	var p struct {
+		Variables map[string]string `json:"variables"`
+	}
+	_ = json.Unmarshal(m.openPayloadVariables(1, payload, map[string]bool{"PASSWORD": true}), &p)
+	if p.Variables["NOTE"] != "" || p.Variables["PASSWORD"] != "a stored credential's password" {
+		t.Errorf("opened for a saved script: %v", p.Variables)
+	}
+	_ = json.Unmarshal(m.openPayloadVariables(2, payload, nil), &p)
+	if p.Variables["NOTE"] != "" || p.Variables["PASSWORD"] != "" {
+		t.Errorf("opened for ad hoc code: %v", p.Variables)
+	}
+}
+
+// Scheduled tasks and policies refuse values in the sealed format too (review A2-07).
+func TestSealedValuesRefusedInPolicies(t *testing.T) {
+	m := secretsModule(t)
+	cfg := map[string]any{"scripts": []any{map[string]any{"id": "s1", "script_id": float64(4), "variables": map[string]any{"NOTE": "kjsealed:v1:AAAA"}}}}
+	err := m.sealPolicyInput(context.Background(), 0, nil, false, cfg)
+	var he *httpx.Error
+	if !errors.As(err, &he) || he.Status != 400 {
+		t.Errorf("policy with a sealed value: %v", err)
+	}
+	if err := refuseSealedInput(map[string]any{"PASSWORD": secretPlaceholder, "N": float64(3)}); err != nil {
+		t.Errorf("the placeholder and other values pass: %v", err)
 	}
 }

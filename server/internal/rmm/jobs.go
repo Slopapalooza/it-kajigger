@@ -112,24 +112,29 @@ func (m *module) dispatch(ctx context.Context, deviceID int64) {
 		where id in (select id from jobs where device_id = $1 and status = 'queued' and (expires_at is null or expires_at > now())
 			and (not_before is null or not_before <= now())
 			order by id limit 25 for update skip locked)
-		returning id, kind, name, run_as, timeout_seconds, payload`, deviceID)
+		returning id, kind, name, run_as, timeout_seconds, payload, coalesce(script_id, 0)`, deviceID)
 	if err != nil {
 		slog.Warn("dispatch jobs", "device", deviceID, "err", err)
 		return
 	}
 	type out struct {
-		id      int64
-		kind    string
-		frame   map[string]any
-		payload json.RawMessage
+		id       int64
+		kind     string
+		frame    map[string]any
+		payload  json.RawMessage
+		scriptID int64
 	}
 	var batch []out
+	var scriptIDs []int64
 	for rows.Next() {
 		var o out
 		var name, runAs string
 		var timeout int
-		if err := rows.Scan(&o.id, &o.kind, &name, &runAs, &timeout, &o.payload); err != nil {
+		if err := rows.Scan(&o.id, &o.kind, &name, &runAs, &timeout, &o.payload, &o.scriptID); err != nil {
 			continue
+		}
+		if o.kind == "script" && o.scriptID > 0 {
+			scriptIDs = append(scriptIDs, o.scriptID)
 		}
 		o.frame = map[string]any{"type": "job", "job_id": o.id, "kind": o.kind, "name": name, "run_as": runAs,
 			"timeout_seconds": timeout, "payload": o.payload}
@@ -157,13 +162,19 @@ func (m *module) dispatch(ctx context.Context, deviceID int64) {
 		}
 	}
 	// Scripts read the device's custom fields as environment variables. Sealed secret variables are opened here,
-	// so their plain values exist only in the frame sent to the agent.
+	// so their plain values exist only in the frame sent to the agent; only variables the script declares secret.
 	var env map[string]string
+	var secret map[int64]map[string]bool
+	if len(scriptIDs) > 0 {
+		if secret, err = m.secretVarNames(ctx, scriptIDs); err != nil {
+			slog.Warn("look up secret script variables", "device", deviceID, "err", err)
+		}
+	}
 	for i, o := range batch {
 		if o.kind != "script" {
 			continue
 		}
-		o.payload = m.openPayloadVariables(o.id, o.payload)
+		o.payload = m.openPayloadVariables(o.id, o.payload, secret[o.scriptID])
 		batch[i].frame["payload"] = o.payload
 		if env == nil {
 			if env, err = fields.ScriptEnv(ctx, m.a, deviceID); err != nil {
@@ -360,12 +371,18 @@ func (m *module) scriptJob(ctx context.Context, s *scriptRow, deviceID int64, va
 			refs = append(refs, libraryRef{Variable: v.Name, FileID: fid})
 			continue
 		}
+		// Only a secret variable carries a sealed value, one the server sealed (a task's or policy's stored value, or
+		// the script's default). Anything else in that form is dropped, never opened (review A2-07).
+		foreign := func(s string) bool { return sealedLike(s) && (v.Type != "secret" || !isSealed(s)) }
 		val, ok := values[v.Name]
-		if val == secretPlaceholder {
+		if val == secretPlaceholder || foreign(val) {
 			val = "" // a placeholder that reached a run has no value behind it
 		}
 		if !ok || val == "" {
 			val = v.Default
+		}
+		if foreign(val) {
+			val = ""
 		}
 		if val == "" && v.Required && strict {
 			return jobSpec{}, httpx.BadRequest("variable " + nonEmpty(v.Label, v.Name) + " is required")
@@ -533,6 +550,10 @@ func (m *module) buildRun(ctx context.Context, in *runRequest, deviceID, userID 
 	if in.RunAs != "" && in.RunAs != "system" && in.RunAs != "user" {
 		return jobSpec{}, httpx.BadRequest("run_as must be system or user")
 	}
+	// Values from the technician never arrive sealed: only the server's own stored values are opened (review A2-07).
+	if err := refuseSealedInput(in.Variables); err != nil {
+		return jobSpec{}, err
+	}
 	var spec jobSpec
 	if in.ScriptID > 0 {
 		s, err := m.loadScript(ctx, in.ScriptID)
@@ -560,6 +581,9 @@ func (m *module) buildRun(ctx context.Context, in *runRequest, deviceID, userID 
 			}
 			if len(v) > 8192 {
 				return jobSpec{}, httpx.BadRequest("variable " + k + " is too long")
+			}
+			if v == secretPlaceholder {
+				v = "" // a stored secret's placeholder (a saved script's default) has no value behind it in ad hoc code
 			}
 			env[k] = v
 		}

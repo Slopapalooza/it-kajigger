@@ -1193,6 +1193,9 @@ func (m *module) scheduledTasks() *crud.Resource {
 			}
 			// Secret variables are sealed; the placeholder a read returned keeps the stored value.
 			if vars, ok := in["variables"].(map[string]any); ok {
+				if err := refuseSealedInput(vars); err != nil {
+					return err
+				}
 				ctx := r.Context()
 				var scriptID int64
 				if f, ok := in["script_id"].(float64); ok {

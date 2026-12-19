@@ -224,6 +224,11 @@ share a line, the longer it is. Other jobs are not held.
 `variables`: `[{name (environment variable name: letters, digits, underscore), label, type: string|integer|decimal|checkbox|date|dropdown|ip|secret, default, required, options[] (dropdown)}]`.
 The run dialog renders these as a form; values are sent as `variables: {NAME: "value"}` (checkbox as `"true"`/`"false"`).
 
+Secret values are sealed when a run, task, or policy stores them, and opened only when the job is sent to the agent,
+only for variables the script declares `secret`. A value sent by a client that starts with `kjsealed:` (the stored
+format) is refused with 400 in runs, tasks, and policies, so a sealed value copied from elsewhere (a database dump, a
+backup) cannot be opened through a script.
+
 Scripts also get the device's custom field values as environment variables, and set them by printing `KJ-FIELD`
 lines (see Custom fields).
 
