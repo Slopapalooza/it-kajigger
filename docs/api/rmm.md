@@ -196,6 +196,11 @@ source (manual|policy|schedule|condition|system), script_id, run_as, created_at,
 `GET /rmm/jobs/{id}` adds `output` (text, grows while running; poll every 1-2 s until the status is final), `result` (object), `payload`, `device_online`.
 `POST /rmm/jobs/{id}/cancel`.
 
+A job sent to a device that went away before its agent said it started goes back to `queued` and waits for the
+device until it expires (7 days for manual runs). A started job with no result `timeout_seconds` plus 15 minutes after
+it started becomes `timeout` ("no result was received from the agent"); if the agent sends the result later (after a
+sleep or a lost connection it sends it again on reconnecting), the job takes that result after all.
+
 Jobs that reach Chocolatey's community repository (`software_install`, `software_upgrade`, `software_replace`, and
 `patch_scan`, whose `choco outdated` asks it about every installed package) take turns per internet line, since the
 repository turns downloads away (HTTP 429) when many come from one address at once. A device's line is its

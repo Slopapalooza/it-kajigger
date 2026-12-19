@@ -188,6 +188,10 @@ func (m *module) dispatch(ctx context.Context, deviceID int64) {
 	}
 }
 
+// jobLostError is the error of a job the server gave up waiting for (housekeeping). The agent may still send its
+// result, after a sleep or a lost connection (it replays final updates after reconnecting): onJobUpdate accepts it.
+const jobLostError = "no result was received from the agent"
+
 // requeueLost puts back jobs that were sent but never acknowledged before the connection dropped.
 func (m *module) requeueLost(ctx context.Context, deviceID int64) {
 	_, _ = m.a.DB.Exec(ctx, `update jobs set status = 'queued', sent_at = null
@@ -225,11 +229,13 @@ func (m *module) onJobUpdate(ctx context.Context, c *agentConn, raw []byte) erro
 	var kind, name, source string
 	var sourceRef *string
 	var payload json.RawMessage
+	// A job the server timed out for lack of a result still takes the result when it comes (review D1-12): a device
+	// that slept through a run replays it after waking, and condition checks and patch results depend on it.
 	err := m.a.DB.QueryRow(ctx, `update jobs set status = $3, started_at = coalesce(started_at, now()), finished_at = now(),
 			output = left(output || $4, $5), exit_code = $6, error = $7, result = $8::text::jsonb
-		where id = $1 and device_id = $2 and status in ('queued','sent','running')
+		where id = $1 and device_id = $2 and (status in ('queued','sent','running') or (status = 'timeout' and error = $9))
 		returning kind, name, source, source_ref, payload`,
-		u.JobID, c.deviceID, u.Status, u.Output, maxJobOutput, u.ExitCode, u.Error, result).Scan(&kind, &name, &source, &sourceRef, &payload)
+		u.JobID, c.deviceID, u.Status, u.Output, maxJobOutput, u.ExitCode, u.Error, result, jobLostError).Scan(&kind, &name, &source, &sourceRef, &payload)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil // already finished or canceled; duplicate final frames are expected after a reconnect
 	}

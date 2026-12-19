@@ -89,10 +89,16 @@ func (m *module) housekeeping(ctx context.Context) {
 			m.recomputeHealth(ctx, id)
 		}
 	}
+	// A job sent to a device that is gone without the agent saying it started (written into a connection that was
+	// already dead) goes back in the queue, so it waits for the device until it expires like any queued job, instead
+	// of timing out (review D1-12). Reconnecting does the same (requeueLost).
+	_, _ = m.a.DB.Exec(ctx, `update jobs set status = 'queued', sent_at = null
+		where status = 'sent' and started_at is null and sent_at < now() - interval '2 minutes' and not (device_id = any($1))`, ids)
 	_, _ = m.a.DB.Exec(ctx, `update jobs set status = 'expired', finished_at = now(), error = 'the device did not come online before the job expired'
 		where status = 'queued' and expires_at < now()`)
-	_, _ = m.a.DB.Exec(ctx, `update jobs set status = 'timeout', finished_at = now(), error = 'no result was received from the agent'
-		where status in ('sent','running') and coalesce(started_at, sent_at) < now() - make_interval(secs => timeout_seconds + 900)`)
+	// A late final result for one of these is still accepted (onJobUpdate, jobLostError).
+	_, _ = m.a.DB.Exec(ctx, `update jobs set status = 'timeout', finished_at = now(), error = $1
+		where status in ('sent','running') and coalesce(started_at, sent_at) < now() - make_interval(secs => timeout_seconds + 900)`, jobLostError)
 	// Maintenance windows that ended.
 	_, _ = m.a.DB.Exec(ctx, `update devices set maintenance_until = null, maintenance_reason = null where maintenance_until < now()`)
 }

@@ -71,3 +71,51 @@ func TestRMMReviewRebootPendingSurvivesRestart(t *testing.T) {
 		t.Errorf("open alerts after the restart: %d", n)
 	}
 }
+
+// TestRMMReviewLostJobs: a job sent into a connection that was already dead goes back in the queue instead of timing
+// out, and a result that arrives after the server timed a job out is still taken (review D1-12).
+func TestRMMReviewLostJobs(t *testing.T) {
+	ctx, m, stamp := reviewDB(t)
+	a := m.a
+	var clientID, deviceID, sentID, runningID, doneID int64
+	mustDo(t, a.DB.QueryRow(ctx, `select id from clients where archived_at is null order by id limit 1`).Scan(&clientID))
+	mustDo(t, a.DB.QueryRow(ctx, `insert into devices(client_id, machine_id, agent_key_hash, hostname, approval)
+		values($1, 'lostjob-'||$2, 'x', 'LOSTJOB-'||$2, 'approved') returning id`, clientID, stamp).Scan(&deviceID))
+	t.Cleanup(func() {
+		bg := context.Background()
+		_, _ = a.DB.Exec(bg, `delete from activities where device_id = $1`, deviceID)
+		_, _ = a.DB.Exec(bg, `delete from jobs where device_id = $1`, deviceID)
+		_, _ = a.DB.Exec(bg, `delete from devices where id = $1`, deviceID)
+	})
+	mustDo(t, a.DB.QueryRow(ctx, `insert into jobs(device_id, kind, name, status, sent_at, timeout_seconds, expires_at)
+		values($1, 'inventory', 'Sent into a dead connection', 'sent', now() - interval '1 hour', 60, now() + interval '7 days') returning id`, deviceID).Scan(&sentID))
+	mustDo(t, a.DB.QueryRow(ctx, `insert into jobs(device_id, kind, name, status, sent_at, started_at, timeout_seconds, expires_at)
+		values($1, 'inventory', 'Running when the device slept', 'running', now() - interval '2 hours', now() - interval '2 hours', 60, now() + interval '7 days') returning id`,
+		deviceID).Scan(&runningID))
+	mustDo(t, a.DB.QueryRow(ctx, `insert into jobs(device_id, kind, name, status, finished_at, timeout_seconds, error)
+		values($1, 'inventory', 'Already failed', 'failed', now(), 60, 'it failed') returning id`, deviceID).Scan(&doneID))
+	m.housekeeping(ctx)
+	status := func(id int64) string {
+		t.Helper()
+		var s string
+		mustDo(t, a.DB.QueryRow(ctx, `select status from jobs where id = $1`, id).Scan(&s))
+		return s
+	}
+	if s := status(sentID); s != "queued" {
+		t.Errorf("a never started job of an offline device: %s, want queued", s)
+	}
+	if s := status(runningID); s != "timeout" {
+		t.Fatalf("a started job past its time: %s, want timeout", s)
+	}
+	// The device wakes up and sends the result.
+	c := &agentConn{deviceID: deviceID, approved: true, send: make(chan []byte, 16), done: make(chan struct{})}
+	mustDo(t, m.onJobUpdate(ctx, c, []byte(`{"job_id":`+itoa64(runningID)+`,"status":"success","output":"late","exit_code":0,"final":true}`)))
+	if s := status(runningID); s != "success" {
+		t.Errorf("a late result for a timed out job: %s, want success", s)
+	}
+	// A result for a job that finished on its own is still ignored.
+	mustDo(t, m.onJobUpdate(ctx, c, []byte(`{"job_id":`+itoa64(doneID)+`,"status":"success","final":true}`)))
+	if s := status(doneID); s != "failed" {
+		t.Errorf("a finished job took another result: %s", s)
+	}
+}
