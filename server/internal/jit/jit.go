@@ -111,6 +111,7 @@ type module struct {
 	lastResend     map[int64]time.Time    // device -> when its policy bundle was last resent
 	tooLargeAt     map[int64]time.Time    // device -> when its bundle was last too large to send (W1T3-N7)
 	rateLogged     map[int64]time.Time    // device -> when a rate-limit event was last recorded
+	dropNoted      map[int64]time.Time    // device -> when an envelope dropped over its rate was last recorded (B-29)
 	buckets        map[string]*bucket     // "device/kind" -> envelope rate bucket
 	eventBudgets   map[int64]*eventBudget // device -> today's broker event count and bytes (review B-24)
 	bucketsSwept   time.Time

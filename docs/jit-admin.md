@@ -1404,7 +1404,9 @@ The payload is a signed statement (domain `itkj-jit-up-v1`) whose statement is:
 ```
 
 `seq` rises by one per envelope for the life of the broker key. The server stores the highest `seq` it has accepted per
-device, ignores repeats, and acknowledges with `ack`. The first envelope from a new key is `register`, whose body
+device, ignores repeats, and acknowledges with `ack`. Over the server's per-minute rate for its kind, an envelope that
+records granted work waits for the broker's resend, and any other is acknowledged and dropped, a request answered
+`rate_limited` (`docs/api/jit.md`, agent gateway). The first envelope from a new key is `register`, whose body
 carries the public key; the server verifies the envelope with it. A body that has a sample in `docs/jit-samples/`
 writes every field, as `null` when it does not apply. The envelope's `"v": 1` is the envelope's own format, not the
 contract's version: it did not change with contract 2.

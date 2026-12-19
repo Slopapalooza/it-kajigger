@@ -568,7 +568,8 @@ Event `kind` values (the `kind` filter matches a prefix, such as `lease` or `qr.
   qr.credential_released, qr.signed_in`
 - `broker.registered` (with `data.after_retire: true` for a new key trusted after a retire), `broker.key_changed,
   broker.key_approved, broker.key_rejected, broker.key_revoked, broker.retired, broker.retire_refused` (with
-  `data.reason`), `broker.unretired, broker.clock_rollback, broker.event`; `policy.issued`; `keys.rotated, keys.retired`
+  `data.reason`), `broker.unretired, broker.clock_rollback, broker.clock_behind` (the broker's `clock_behind` event: a policy arrived
+  issued more than 5 minutes ahead of its clock, `data.data.behind_s`), `broker.rate_dropped, broker.event`; `policy.issued`; `keys.rotated, keys.retired`
 - `rule.drafted, rule.changed, rule.submit, rule.approve, rule.publish, rule.archive, rule.items_bound, rule.items_unbound,
   rule.items_rehashed` (the upgrades under Rules), `rule.items_changed` (an item a restrictive rule names changed, or a catalog change touching it was refused or made); `catalog.saved,
   catalog.deleted`; `blocklist.profile_saved, blocklist.entry_saved, blocklist.entry_deleted`; `guardrails.changed`;
@@ -583,8 +584,16 @@ Event `kind` values (the `kind` filter matches a prefix, such as `lease` or `qr.
   is acknowledged and dropped (a `retire` is also recorded as refused).
 - Each device has a rate per envelope kind (per minute: `register` 10, `state` 30, `request` 60, `request_update` 120,
   `lease` 120, `login_challenge` 10, `login_state` 30, `techmode_request` 6, `event` 60, `retire` 6; unknown kinds share one
-  `other` bucket of 30); envelopes over it are neither stored nor acknowledged, so the broker resends them later. A
-  `register` signed by a key the server does not know takes from the same `register` bucket.
+  `other` bucket of 30). Over it, an envelope that records work the server granted or the module's own lifecycle
+  (`register`, `retire`, `lease`, `login_state`, `attempt`, `attempt_update`, `grant_state`, and a `request` the broker
+  decided from signed policy) is neither stored nor acknowledged, so the broker resends it later; grants bound how many
+  of those a device sends. Any other kind over its rate (what a user of the device can drive: a `request`,
+  `techmode_request`, `login_challenge`, `request_update`, `native_attempt`, `event`, or `state`) is taken as seen,
+  acknowledged, and dropped, so it cannot hold up the ordered stream behind it (review B-29): a dropped `request` or
+  `techmode_request` is answered `request_state` `denied` `rate_limited`, a dropped `login_challenge`
+  `login_challenge_state` `refused` `rate_limited`, and the first drop of a device in 10 minutes is recorded as
+  `broker.rate_dropped` (`data.kind`, `data.seq`). A `register` signed by a key the server does not know takes from the
+  same `register` bucket.
 - What one device can make the server store is bounded, and what is over a bound is acknowledged and dropped, so the
   broker's outbox moves on: at most 10,000 broker `event` envelopes (and 32 MiB of them) a day (UTC; counted in memory,
   so a server restart starts the day over), then one warning alert for the day; at most 32 new leases a day that no
@@ -653,10 +662,16 @@ Event `kind` values (the `kind` filter matches a prefix, such as `lease` or `qr.
   `scan.sha256` at all (review W1T3-N4, as the broker reads it), counts as no scan (`require_scan`, `deny_on_scan_unavailable`, a rule's clean-scan condition, and the `scan_unavailable` flag), except a
   detection, which still denies.
 - `request_state.user_message` is null when the request has no message of its own, so the device keeps its own text.
+- Device clock (review B-32): a `state` the approved broker sent online whose `clock.wall` is more than 5 minutes
+  behind the server's time raises the moderate alert `jit:clock_behind` (`data.behind_s`), and an online `state`
+  within 5 minutes resolves it. While the clock is that far behind, or the report was queued offline (`online` false;
+  an online one follows), a reported clock rollback gets no automatic revision: the rollback block stays until the
+  clock is right. A revision signed for any other reason still goes out, and the broker gives a policy issued more
+  than 5 minutes ahead of its clock no offline age.
 - The `halt` frame is only ever sent with `on: true`. A device that reports `halted` while no halt applies gets a new
   policy revision (at most once a minute).
 - Policy bundles are rebuilt when anything that applies changes, re-signed with a new revision at least every 8 hours,
-  after a reported clock rollback, and when a `state` reports a revision above the last one sent (a database restore),
+  after a clock rollback reported online by a device whose clock is not far behind (below), and when a `state` reports a revision above the last one sent (a database restore),
   and resent when a `state` reports an older revision (at most once a minute). A `state` that reports a revision above
   the last one sent marks the bundle in the same update that raises the revision sent, so if the pass that signs the
   new revision fails, the device is not counted current (review W1T3d4-N1). The worker marks a bundle signed 8 hours
