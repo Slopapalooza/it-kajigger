@@ -208,7 +208,9 @@ func (m *module) enqueueTemplate(ctx context.Context, t *ticketMail, key string,
 
 // notifyCreated acknowledges a new ticket to its requester and tells the new-ticket list about tickets that came
 // in from outside (email, portal, tray).
-func (m *module) notifyCreated(ctx context.Context, ticketID int64) { m.notifyCreatedAck(ctx, ticketID, true) }
+func (m *module) notifyCreated(ctx context.Context, ticketID int64) {
+	m.notifyCreatedAck(ctx, ticketID, true)
+}
 
 // notifyCreatedAck is notifyCreated; with ack false the requester gets no acknowledgement (technicians are still told).
 func (m *module) notifyCreatedAck(ctx context.Context, ticketID int64, ack bool) {

@@ -104,6 +104,7 @@ func (m *module) saveProject(w http.ResponseWriter, r *http.Request) error {
 	}
 	ctx := r.Context()
 	set := &setter{}
+	created := id == 0
 	if id == 0 {
 		cid := in.id("client_id")
 		if cid == nil && in.err == nil {
@@ -185,7 +186,6 @@ func (m *module) saveProject(w http.ResponseWriter, r *http.Request) error {
 		if err := m.a.DB.QueryRow(ctx, "insert into projects ("+strings.Join(cols, ", ")+") values ("+strings.Join(vals, ", ")+") returning id", set.args...).Scan(&id); err != nil {
 			return err
 		}
-		m.a.Audit(r, "create", "project", id, 0, "Created a project")
 	} else {
 		if set.empty() {
 			return httpx.BadRequest("no fields provided")
@@ -194,11 +194,17 @@ func (m *module) saveProject(w http.ResponseWriter, r *http.Request) error {
 		if err := set.exec(ctx, m.a.DB, "projects", id); err != nil {
 			return err
 		}
-		m.a.Audit(r, "update", "project", id, 0, "Changed a project")
 	}
 	row, err := m.a.QueryMap(ctx, projectCols+" where p.id = $1", id)
 	if err != nil {
 		return err
+	}
+	clientID, _ := row["client_id"].(int64)
+	name, _ := row["name"].(string)
+	if created {
+		m.a.Audit(r, "create", "project", id, clientID, "Created the project "+name)
+	} else {
+		m.a.Audit(r, "update", "project", id, clientID, "Changed the project "+name)
 	}
 	httpx.OK(w, row)
 	return nil
@@ -212,14 +218,12 @@ func (m *module) deleteProject(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	// Tickets stay; they just leave the project.
-	tag, err := m.a.DB.Exec(r.Context(), `delete from projects where id = $1`, id)
-	if err != nil {
-		return err
+	var clientID int64
+	var name string
+	if err := m.a.DB.QueryRow(r.Context(), `delete from projects where id = $1 returning client_id, name`, id).Scan(&clientID, &name); err != nil {
+		return notFound(err, "project")
 	}
-	if tag.RowsAffected() == 0 {
-		return httpx.NotFound("project")
-	}
-	m.a.Audit(r, "delete", "project", id, 0, "Deleted a project")
+	m.a.Audit(r, "delete", "project", id, clientID, "Deleted the project "+name)
 	httpx.OK(w, map[string]any{"ok": true})
 	return nil
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -169,7 +170,7 @@ func (m *module) saveMailbox(w http.ResponseWriter, r *http.Request) error {
 		if err := m.a.DB.QueryRow(ctx, "insert into mailboxes ("+strings.Join(cols, ", ")+") values ("+strings.Join(vals, ", ")+") returning id", set.args...).Scan(&id); err != nil {
 			return err
 		}
-		m.a.Audit(r, "create", "mailbox", id, 0, "Added a ticket mailbox")
+		m.a.Audit(r, "create", "mailbox", id, 0, "Added the ticket mailbox "+m.mailboxLabel(ctx, id))
 	} else {
 		if set.empty() {
 			return httpx.BadRequest("no fields provided")
@@ -178,9 +179,19 @@ func (m *module) saveMailbox(w http.ResponseWriter, r *http.Request) error {
 		if err := set.exec(ctx, m.a.DB, "mailboxes", id); err != nil {
 			return err
 		}
-		m.a.Audit(r, "update", "mailbox", id, 0, "Changed a ticket mailbox")
+		m.a.Audit(r, "update", "mailbox", id, 0, "Changed the ticket mailbox "+m.mailboxLabel(ctx, id))
 	}
 	return m.mailboxAnswer(w, r, id)
+}
+
+// mailboxLabel names a mailbox in audit entries: "Support <support@example.com>". Mailboxes serve every client, so
+// their entries have no client; the name says which one.
+func (m *module) mailboxLabel(ctx context.Context, id int64) string {
+	var name, address string
+	if err := m.a.DB.QueryRow(ctx, `select name, address::text from mailboxes where id = $1`, id).Scan(&name, &address); err != nil {
+		return "#" + strconv.FormatInt(id, 10)
+	}
+	return name + " <" + address + ">"
 }
 
 // mailboxView replaces a mailbox row's certificates (PEM) with what the page shows about them.
@@ -216,6 +227,7 @@ func (m *module) deleteMailbox(w http.ResponseWriter, r *http.Request) error {
 	} else if inUse {
 		return httpx.Conflict("outgoing email is sent through this mailbox; choose another way to send under Settings › Outgoing email first")
 	}
+	label := m.mailboxLabel(r.Context(), id)
 	tag, err := m.a.DB.Exec(r.Context(), `delete from mailboxes where id = $1`, id)
 	if err != nil {
 		return err
@@ -226,7 +238,7 @@ func (m *module) deleteMailbox(w http.ResponseWriter, r *http.Request) error {
 	if err := mail.ForgetMailbox(r.Context(), m.a, id); err != nil {
 		return err
 	}
-	m.a.Audit(r, "delete", "mailbox", id, 0, "Removed a ticket mailbox")
+	m.a.Audit(r, "delete", "mailbox", id, 0, "Removed the ticket mailbox "+label)
 	httpx.OK(w, map[string]any{"ok": true})
 	return nil
 }

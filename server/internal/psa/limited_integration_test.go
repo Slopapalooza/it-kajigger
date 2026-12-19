@@ -331,3 +331,47 @@ func TestLimitedTechnicianContactEmailElsewhere(t *testing.T) {
 		t.Errorf("an address in one client matched %v, want %d", clientID, mine)
 	}
 }
+
+// Project audit entries carry the project's client and name, so the client's audit view shows them.
+func TestProjectAuditClient(t *testing.T) {
+	h := newAPIHarness(t)
+	ctx := context.Background()
+	a := testApp
+	stamp := strings.ReplaceAll(time.Now().Format("150405.000"), ".", "")
+	var clientID, techID int64
+	if err := a.DB.QueryRow(ctx, `insert into clients (name) values ($1) returning id`, "Project audit "+stamp).Scan(&clientID); err != nil {
+		t.Fatal(err)
+	}
+	_ = a.DB.QueryRow(ctx, `select id from users order by id limit 1`).Scan(&techID)
+	t.Cleanup(func() {
+		_, _ = a.DB.Exec(ctx, `delete from projects where client_id = $1`, clientID)
+		_, _ = a.DB.Exec(ctx, `delete from clients where id = $1`, clientID)
+	})
+	admin := &auth.User{ID: techID, Name: "Admin", Role: "admin", AllClients: true, Perms: map[string]bool{auth.Admin: true}}
+	st, out := h.do(admin, "POST", "/projects", fmt.Sprintf(`{"client_id":%d,"name":"Migration %s"}`, clientID, stamp))
+	if st != 201 && st != 200 {
+		t.Fatalf("create project: %d %v", st, out)
+	}
+	id := int64(out["id"].(float64))
+	if st, out := h.do(admin, "DELETE", fmt.Sprintf("/projects/%d", id), ""); st != 200 {
+		t.Fatalf("delete project: %d %v", st, out)
+	}
+	rows, err := a.DB.Query(ctx, `select action, coalesce(client_id, 0), summary from audit_log where entity_type = 'project' and entity_id = $1 order by id`, fmt.Sprint(id))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	n := 0
+	for rows.Next() {
+		var action, summary string
+		var cid int64
+		_ = rows.Scan(&action, &cid, &summary)
+		n++
+		if cid != clientID || !strings.Contains(summary, "Migration "+stamp) {
+			t.Errorf("%s entry: client %d, summary %q", action, cid, summary)
+		}
+	}
+	if n != 2 {
+		t.Errorf("%d project audit entries, want 2", n)
+	}
+}
