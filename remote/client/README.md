@@ -32,8 +32,9 @@ not run yet. Patches 0108-0120 fix findings C-01, C-02, and C-08 (the device's p
 code review of 2026-12-18 (see the patch table and "Code review of 2026-12-18: the forks" in `docs/remote-access.md`).
 They were written on 2026-12-18 on branch `review-fixes` without a build: the remote desktop toolchain is not on that
 computer, so only a syntax check of the Rust files and an MSVC build of the changed runner code (0116, 0117) were
-done there; CI (`.github/workflows/remote.yml`) must build them, and run their unit tests, in all three flavors before
-a release. The patches apply cleanly to the pinned commit, also on a CRLF checkout. The result is the fork's branch
+done there. CI (`.github/workflows/remote.yml`) built them in all three flavors, and they were released as
+1.5.3-itkj.13 on 2026-12-19; their unit tests (CI builds but does not test) and the lab checks have not been run yet.
+The patches apply cleanly to the pinned commit, also on a CRLF checkout. The result is the fork's branch `itkj`
 except for one code comment in `flutter/lib/models/chat_model.dart`, where the published patch uses an example name.
 
 Upstream's license and copyright notices are untouched. The product never calls itself RustDesk; the About page
