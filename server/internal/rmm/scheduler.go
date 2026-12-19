@@ -138,8 +138,9 @@ func (t *scheduledTask) matches(deviceID, clientID int64) bool {
 	return false
 }
 
-// runSchedules creates the jobs that are due on each connected device. Offline devices are skipped; when
-// they reconnect, runs missed within the last day are made up (see Schedule.Due).
+// runSchedules creates the jobs that are due on each connected device. Offline devices are skipped; when they
+// reconnect, a script or task run they missed is made up once (Schedule.Due), but a missed install window only
+// within a day of its time (Schedule.DueNear), so updates do not install and restart a device in working hours.
 func (m *module) runSchedules(ctx context.Context) {
 	var tasks []scheduledTask
 	rows, err := m.a.DB.Query(ctx, `select id, name, script_id, run_as, schedule, variables, targets from scheduled_tasks where enabled`)
@@ -271,11 +272,11 @@ func (m *module) runSchedules(ctx context.Context) {
 				_, _ = m.createJob(ctx, jobSpec{DeviceID: d.id, Kind: "patch_scan", Name: "Scan for updates", Source: "policy",
 					SourceRef: "patch_scan", Timeout: 3600, ExpiresIn: 12 * time.Hour})
 			}
-			if p.InstallSchedule.Type != "" && p.InstallSchedule.Due(now, state["patch_install"], loc) && claim("patch_install") {
+			if p.InstallSchedule.Type != "" && p.InstallSchedule.DueNear(now, state["patch_install"], loc) && claim("patch_install") {
 				_, _ = m.installApproved(ctx, d.id, ep, "policy", 0, true, false, []int64{})
 			}
 		}
-		if tp := ep.Cfg.ThirdParty; tp.Enabled && tp.Schedule.Type != "" && tp.Schedule.Due(now, state["software_upgrade"], loc) && claim("software_upgrade") {
+		if tp := ep.Cfg.ThirdParty; tp.Enabled && tp.Schedule.Type != "" && tp.Schedule.DueNear(now, state["software_upgrade"], loc) && claim("software_upgrade") {
 			_, _ = m.installApproved(ctx, d.id, ep, "policy", 0, false, true, []int64{})
 		}
 	}

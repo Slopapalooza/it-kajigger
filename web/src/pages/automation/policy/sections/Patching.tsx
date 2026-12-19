@@ -8,6 +8,7 @@ import {
   UNRATED_COUNTS_AS, UNSPECIFIED_HELP,
 } from "@/pages/rmm/patchTerms";
 import { Segmented, type SegOption } from "../../shared";
+import { MISSED_WINDOW_NOTE } from "../missedWindow";
 import { BoolSetting, ChoiceSetting, NumberSetting, PanelHeader, ScheduleSetting, Section, Setting, SettingGroup, TextSetting, useSectionValue, WindowsOnlyNote } from "../frame";
 
 // patching.approvals, as the server reads it (server/internal/rmm/patch_categories.go). A security severity or a
@@ -316,7 +317,7 @@ export default function PatchingSection() {
         </Setting>
         <SettingGroup title="Schedule" />
         <ScheduleSetting path="scan_schedule" label="Scan for updates" help="When the agent asks Windows Update which updates are missing." types={["daily", "weekly", "interval"]} />
-        <ScheduleSetting path="install_schedule" label={INSTALL_WINDOW} help="When approved updates are installed. For servers, choose a time outside working hours." types={["daily", "weekly", "monthly", "manual"]} />
+        <ScheduleSetting path="install_schedule" label={INSTALL_WINDOW} help="When approved updates are installed. For servers, choose a time outside working hours." types={["daily", "weekly", "monthly", "manual"]} offlineNote={MISSED_WINDOW_NOTE} />
         <NumberSetting
           path="defer_days"
           label={DEFERRAL}

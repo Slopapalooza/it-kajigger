@@ -346,6 +346,12 @@ Policy `config` (every key optional):
 `{ "type": "weekly", "days": [0-6, 0 = Sunday], "time": "HH:MM" }` | `{ "type": "monthly", "day_of_month": 1-28 (0 = last day), "time": "HH:MM" }` |
 `{ "type": "once", "at": "RFC 3339" }` | `{ "type": "onboarding" }` (once, when a device first gets the policy) | `{ "type": "manual" }`. Times are device-local.
 
+A device that is offline (or in maintenance mode) at a scheduled time makes up the run once when it reconnects: a
+scheduled script or task runs then, however late, and a `once` schedule within 7 days of its time. A daily, weekly, or
+monthly schedule's first run on a device is made up only within a day. Install windows (`patching.install_schedule` and
+`third_party.schedule`) are made up only within a day of their time: a laptop that was off all weekend does not install
+updates, and restart, on Monday morning; it waits for the next window.
+
 Condition types and `params`:
 
 | type | params | meaning |
