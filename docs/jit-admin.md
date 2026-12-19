@@ -1078,7 +1078,7 @@ product through the conditional workstream WS9 (Q5, U13), which writes its own c
 
 | What | Where |
 | --- | --- |
-| Programs | `%ProgramFiles%\ITKJ\JIT\` (Administrators and SYSTEM write; users read and execute) |
+| Programs | `%ProgramFiles%\ITKJ\JIT\` (Administrators and SYSTEM write; users read and execute). The broker program and the provider DLLs are SYSTEM and Administrators only (the broker program from agent 0.1.42, at the next module update), so a user cannot hold them open to stop an update; `itkj-jit-ui.exe` keeps the folder's rules |
 | Data | `%ProgramData%\ITKJ\JIT\` (SYSTEM and Administrators only): `broker-key.bin`, `pins.json`, `policy.json`, `journal\`, `outbox\`, `staging\<lease>\` |
 | Broker service | `ITKJJitBroker`, `itkj-jit-broker.exe service broker`, automatic start, restart on failure |
 | Supervisor service | `ITKJJitSupervisor`, `itkj-jit-broker.exe service supervisor`, automatic start, restart on failure |

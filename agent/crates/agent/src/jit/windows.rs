@@ -174,11 +174,15 @@ const SID_SYSTEM: &str = "S-1-5-18";
 
 /// The two provider DLLs get rules for SYSTEM and Administrators only (security review F2): only `LogonUI.exe` and
 /// `consent.exe` load them, both as SYSTEM, so a user can neither hold one open to stop an update nor load it into a
-/// program of their own that shows a credential dialog. The two programs keep the folder's rules: users run the UI.
+/// program of their own that shows a credential dialog. So does the broker program (B-30): only SYSTEM runs it (its
+/// services, the backstop task, its helpers, whose tokens keep the user SYSTEM) and administrators by hand, so a user
+/// cannot hold it open to stop every module update. The UI keeps the folder's rules: users run it.
 fn seal(component: Component, path: &Path) -> std::io::Result<()> {
     match component {
-        Component::CredProv | Component::ElevProv => platform::grant_file_to_sid(path, SID_SYSTEM, false),
-        Component::Broker | Component::Ui => Ok(()),
+        Component::CredProv | Component::ElevProv | Component::Broker => {
+            platform::grant_file_to_sid(path, SID_SYSTEM, false)
+        }
+        Component::Ui => Ok(()),
     }
 }
 
