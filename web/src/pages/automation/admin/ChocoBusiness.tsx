@@ -67,7 +67,7 @@ function SourceDialog({ open, source, others, onClose, onSave }: {
         <Field label="Priority" hint="1 is tried first. 0 means no priority.">
           <Input type="number" min={0} max={100} value={priority} onChange={(e) => setPriority(e.target.value)} className="w-24" />
         </Field>
-        <Field label="User name" hint="Leave empty when the repository needs no sign-in.">
+        <Field label="User name" hint="Leave empty when the repository needs no sign-in. Use an account that can only read packages, never publish them: every device of every client that runs Chocolatey jobs gets this sign-in, and its administrators can read it.">
           <Input value={username} onChange={(e) => setUsername(e.target.value)} autoComplete="off" />
         </Field>
         <Field label="Password" hint={source?.has_password ? "Leave empty to keep the saved password." : undefined}>

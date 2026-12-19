@@ -948,6 +948,10 @@ something here is set; from then on every Chocolatey job (`software_install`, `s
 and passwords are never stored with a job. Agents from 0.1.35 put the license in place, install Chocolatey's licensed
 extension, and set the sources before they run Chocolatey (docs/agent-protocol.md section 3, `chocolatey`).
 
+A source's user name and password reach every device that runs Chocolatey jobs, and a device's administrators can
+read them (and process auditing can record the password while `choco source add` runs). The feed account must be able
+to read packages only, never publish them. Sources apply to every client, so one account serves all of them.
+
 | Method | Path | Notes |
 |---|---|---|
 | GET | `/rmm/choco/business` | `{license: null or {id, name, type, expires}, sources: [{name, url, priority, username, has_password}], community}`. Never the license file or a password |
