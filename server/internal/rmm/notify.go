@@ -7,10 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"kajigger/internal/httpx"
@@ -146,7 +148,8 @@ func postJSON(ctx context.Context, rawURL string, body any) error {
 	req.Header.Set("Content-Type", "application/json")
 	// Redirects are not followed: a 307 would re-send the alert to wherever the endpoint points, and the
 	// redirected URL would not be redacted below.
-	client := &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	client := &http.Client{Timeout: 15 * time.Second, Transport: channelTransport,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	res, err := client.Do(req)
 	if err != nil {
 		// The error names the URL (which holds the webhook's secret) as Go wrote it; keep only the cause.
@@ -159,6 +162,32 @@ func postJSON(ctx context.Context, rawURL string, body any) error {
 	defer res.Body.Close()
 	if res.StatusCode >= 300 {
 		return fmt.Errorf("endpoint answered HTTP %d", res.StatusCode)
+	}
+	return nil
+}
+
+// channelTransport posts webhook, Teams, and Slack alerts. It refuses to connect to loopback, link-local (where
+// cloud hosts answer metadata requests), unspecified, and multicast addresses, checked on the address actually
+// dialed after the host name is looked up, so a channel URL cannot reach the server's own services and the test
+// button cannot be used to probe them (review A2-23). Private addresses stay allowed: on-premises chat servers live
+// there.
+var channelTransport = func() *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.DialContext = (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second, Control: refuseInternalAddress}).DialContext
+	return t
+}()
+
+func refuseInternalAddress(_, address string, _ syscall.RawConn) error {
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		return err
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return nil
+	}
+	if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() || ip.IsInterfaceLocalMulticast() {
+		return fmt.Errorf("%s is a loopback, link-local, or other internal address; notification channels may not post there", host)
 	}
 	return nil
 }

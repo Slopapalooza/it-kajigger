@@ -1116,6 +1116,11 @@ with the SMTP password as `secret`. A channel saved without `send_via` uses its 
 and the outgoing email settings otherwise.
 `DELETE /{id}`. `POST /{id}/test` -> `{ok, error?}`.
 
+Webhook, Teams, and Slack posts never connect to loopback, link-local (169.254.0.0/16, fe80::/10, where cloud hosts
+answer metadata requests), unspecified, or multicast addresses, checked on the address the host name resolves to;
+the post fails with an error that says so. Private addresses are allowed, for chat servers on the MSP's own network.
+Redirects are not followed.
+
 ## Ghost Shell: Files
 
 The Files panel of a Ghost Shell workspace (`docs/ghost-shell.md`; the agent side is section 11.4 of
