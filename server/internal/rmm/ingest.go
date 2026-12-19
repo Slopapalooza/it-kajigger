@@ -207,6 +207,13 @@ func (m *module) ingestSystem(ctx context.Context, deviceID int64, data json.Raw
 		}
 		chassis = &c
 	}
+	// The whole section is kept for the device page, unless it is larger than any real one (review B-05): then the
+	// columns above are updated and the stored section stays as it was.
+	var section *string
+	if len(data) <= maxSystemSection {
+		v := string(data)
+		section = &v
+	}
 	// is_virtual shapes which admin access rules work offline on the device, so a change marks its policy for rebuilding
 	// in the same transaction (review W1T3d4-N4).
 	virtualChanged := false
@@ -226,11 +233,11 @@ func (m *module) ingestSystem(ctx context.Context, deviceID int64, data json.Raw
 			is_virtual = coalesce($11, is_virtual), cpu_model = coalesce($12, cpu_model), cpu_cores = coalesce($13, cpu_cores),
 			ram_bytes = coalesce($14, ram_bytes), timezone = coalesce($15, timezone),
 			last_boot_at = coalesce($16::text::timestamptz, last_boot_at), local_ips = $17, mac_addresses = $18,
-			inventory = inventory || jsonb_build_object('system', $19::text::jsonb), chassis = coalesce($20, chassis), updated_at = now()
+			inventory = case when $19::text is null then inventory else inventory || jsonb_build_object('system', $19::text::jsonb) end, chassis = coalesce($20, chassis), updated_at = now()
 		where id = $1`,
 			deviceID, nz(s.Hostname), nz(s.Domain), nz(s.OSName), nz(s.OSVersion), nz(s.OSBuild), nz(s.Arch), nz(s.Manufacturer),
 			nz(s.Model), nz(s.Serial), s.IsVirtual, nz(s.CPUModel), s.CPUCores, s.RAMBytes, nz(s.Timezone), s.LastBootAt,
-			s.LocalIPs, s.MACs, string(data), chassis)
+			s.LocalIPs, s.MACs, section, chassis)
 		if err != nil || s.IsVirtual == nil || *s.IsVirtual == was {
 			return err
 		}
@@ -243,7 +250,7 @@ func (m *module) ingestSystem(ctx context.Context, deviceID int64, data json.Raw
 	if virtualChanged {
 		jit.SyncMarked()
 	}
-	go m.syncNetBox(deviceID)
+	m.syncNetBoxDebounced(deviceID, time.Now())
 	return nil
 }
 
@@ -404,7 +411,7 @@ func (m *module) onEvent(ctx context.Context, c *agentConn, raw []byte) error {
 			_, _ = m.a.DB.Exec(ctx, `update devices set agent_version = $2 where id = $1`, c.deviceID, to)
 			m.noteAgentVersion(ctx, c.deviceID, to)
 		}
-		m.a.LogActivity(ctx, app.Activity{DeviceID: c.deviceID, Kind: "agent.agent_updated", Severity: ev.Severity, Message: nonEmpty(ev.Message, ev.Kind), Data: ev.Data})
+		m.a.LogActivity(ctx, app.Activity{DeviceID: c.deviceID, Kind: "agent.agent_updated", Severity: ev.Severity, Message: nonEmpty(ev.Message, ev.Kind), Data: boundEventData(ev.Data)})
 	case "library":
 		m.onLibraryEvent(ctx, c, ev.Severity, ev.Message, ev.Data)
 	case "condition":
@@ -428,7 +435,7 @@ func (m *module) onEvent(ctx context.Context, c *agentConn, raw []byte) error {
 		} else if source == "rollback" {
 			kind = "lockdown.failed"
 		}
-		m.a.LogActivity(ctx, app.Activity{DeviceID: c.deviceID, Kind: kind, Severity: ev.Severity, Message: nonEmpty(ev.Message, "Network isolation changed"), Data: ev.Data})
+		m.a.LogActivity(ctx, app.Activity{DeviceID: c.deviceID, Kind: kind, Severity: ev.Severity, Message: nonEmpty(ev.Message, "Network isolation changed"), Data: boundEventData(ev.Data)})
 		if isolated {
 			m.raiseAlert(ctx, alertInput{DeviceID: c.deviceID, Key: "lockdown", Kind: "lockdown", Severity: "critical",
 				Title: "Device is in lockdown", Message: nonEmpty(reason, ev.Message), Notify: true})
@@ -441,7 +448,7 @@ func (m *module) onEvent(ctx context.Context, c *agentConn, raw []byte) error {
 		if ev.Kind == "threat_detected" {
 			kind = "threat.detected"
 		}
-		m.a.LogActivity(ctx, app.Activity{DeviceID: c.deviceID, Kind: kind, Severity: ev.Severity, Message: nonEmpty(ev.Message, ev.Kind), Data: ev.Data})
+		m.a.LogActivity(ctx, app.Activity{DeviceID: c.deviceID, Kind: kind, Severity: ev.Severity, Message: nonEmpty(ev.Message, ev.Kind), Data: boundEventData(ev.Data)})
 	}
 	return nil
 }

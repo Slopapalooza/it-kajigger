@@ -178,6 +178,9 @@ heartbeat to the next. The agent leaves out volumes Windows reports as removable
   bios: {vendor, version, date}, disks: [{model, size, media_type, serial, health}],
   nics: [{name, description, mac, ips[], gateway, dns[], dhcp, speed_bps}], gpus: [{name, driver_version}],
   bitlocker: [{volume, protection_status}], tpm: {present, version}, secure_boot }`.
+  The server stores the whole section for the device page up to 64 KiB (as JSON); a larger one updates the device's
+  fields but leaves the stored section as it was. A device's own `system` reports start a NetBox synchronization at
+  most every 10 minutes (enrollment and technician changes synchronize at once).
   `chassis` (from agent 0.1.37) is `"laptop"`, `"desktop"`, or `""` when the firmware does not say (rack servers, most
   virtual machines), read from `Win32_ComputerSystem.PCSystemType` and `Win32_SystemEnclosure.ChassisTypes`. The server
   shows it as the device's type, after a virtual machine and the server role; older agents leave it out.
@@ -294,6 +297,9 @@ Required `data` by kind:
 - `server_address` (section 2.5): `{ "state": "moved" | "waiting" | "failed" | "reverted", "from": "<url>", "to": "<url>", "error": "..." }`
   (`error` only with `failed` and `reverted`).
 - `library` (section 15.7): `{ "action": "...", "file_id": 12, "version_id": 40, "name": "...", "path": "...", "detail": "..." }`.
+
+The server keeps an event's `data` in the device's activity only up to 16 KiB (as JSON); larger data is recorded as
+`{ "truncated": true, "bytes": n }` and the message is kept. It acts on the fields above as before.
 
 Heartbeats also carry `"policy_version": <int>` (the version the agent has applied).
 

@@ -701,7 +701,7 @@ func (m *module) libraryFileDevices(w http.ResponseWriter, r *http.Request) erro
 func (m *module) onLibraryEvent(ctx context.Context, c *agentConn, severity, message string, data map[string]any) {
 	action, _ := data["action"].(string)
 	m.a.LogActivity(ctx, app.Activity{DeviceID: c.deviceID, Kind: "library." + nonEmpty(action, "event"), Severity: severity,
-		Message: nonEmpty(message, "File library: "+action), Data: data})
+		Message: nonEmpty(message, "File library: "+action), Data: boundEventData(data)})
 }
 
 // decodeOptional reads a JSON body that may be empty.
