@@ -168,7 +168,10 @@ need the server. Virtual machines get no offline grants unless the guardrail `of
 not be used for deadlines). The broker's boot ID is the Windows boot counter (`HKLM\SYSTEM\CurrentControlSet\Control\Session
 Manager\Memory Management\PrefetchParameters\BootId`) combined with the boot time; grants are bound to it, so a reboot
 voids every unredeemed grant. A wall clock that moved backward by more than 5 minutes relative to the journal blocks
-new high-risk work until the next policy from the server.
+new high-risk work until the next policy from the server. A clock that is simply behind the server's is told by the
+policy itself: a policy issued more than 5 minutes ahead of the device clock has no measurable age, so the broker's
+offline approvals (which need a policy younger than `max_policy_age_s`) stay off until the clock is right, and the
+broker reports a `clock_behind` event (warning, data `behind_s`) when such a policy arrives. Smaller skew is normal.
 
 **D16. Audit.** Server-side JIT events are append-only rows with a per-device sequence and a hash chain (each row
 stores the SHA-256 of the previous row's hash and its own canonical content), so missing or altered rows are

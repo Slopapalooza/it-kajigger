@@ -22,6 +22,10 @@ use crate::wire::{scan_result, signature_state, AutoRule, CatalogItem, Evidence,
 
 /// A policy older than this at receipt is refused (a replayed old statement).
 pub const MAX_RECEIPT_AGE_S: i64 = 7 * 86_400;
+/// A policy issued further ahead of the device clock than this shows the clock is behind the server's (B-32): its
+/// age cannot be measured, so it counts as too old for offline use until the clock is right again. Smaller skew is
+/// normal.
+pub const CLOCK_AHEAD_TOLERANCE_S: i64 = 300;
 /// Hard limit on any offline lease (D14), whatever the policy says.
 pub const OFFLINE_LEASE_CAP_S: u64 = 1800;
 /// Offline launches a rule may approve per policy revision when it does not say (D30).
@@ -65,8 +69,13 @@ impl RefusedBundle {
 
 impl ActivePolicy {
     /// Age of the policy for offline use: the larger of the wall-clock age and, within the boot it arrived in, the
-    /// interrupt time since receipt plus its age at receipt. A wall clock set back cannot make it younger.
+    /// interrupt time since receipt plus its age at receipt. A wall clock set back cannot make it younger, and one that
+    /// is behind the server's (the policy was issued more than [`CLOCK_AHEAD_TOLERANCE_S`] ahead of it) gives no age
+    /// at all: the policy counts as too old (B-32).
     pub fn age_s(&self, now: &Now) -> u64 {
+        if self.clock_behind(now) {
+            return u64::MAX;
+        }
         let wall_age = (now.wall - self.issued_at).max(0) as u64;
         if now.boot_id != self.received.boot_id {
             return wall_age;
@@ -78,6 +87,11 @@ impl ActivePolicy {
 
     pub fn revision(&self) -> i64 {
         self.policy.revision
+    }
+
+    /// Whether the device clock is behind the server's by more than [`CLOCK_AHEAD_TOLERANCE_S`] (B-32).
+    pub fn clock_behind(&self, now: &Now) -> bool {
+        self.issued_at - now.wall > CLOCK_AHEAD_TOLERANCE_S
     }
 }
 
@@ -858,6 +872,23 @@ pub mod tests {
             "routes": ["managed_launch"],
             "match": { "sha256": ["aa"], "arguments_exact": "/S" }, "offline": offline, "max_s": 900 }))]);
         active(v)
+    }
+
+    /// B-32: a policy issued well ahead of the device clock has no measurable age, so it is too old for offline
+    /// use; small skew is normal, and a corrected clock measures it again.
+    #[test]
+    fn a_clock_behind_the_servers_gives_the_policy_no_offline_age() {
+        let p = active(policy_json(10));
+        let n = now();
+        assert_eq!(p.age_s(&n), 60);
+        let skewed = Now { wall: p.issued_at - CLOCK_AHEAD_TOLERANCE_S, ..n.clone() };
+        assert!(!p.clock_behind(&skewed));
+        assert_eq!(p.age_s(&skewed), 60, "small skew is normal: the age within the boot still counts");
+        let behind = Now { wall: p.issued_at - 3 * 86_400, boot_id: "other".into(), ..n.clone() };
+        assert!(p.clock_behind(&behind));
+        assert_eq!(p.age_s(&behind), u64::MAX);
+        let corrected = Now { wall: p.issued_at + 600, boot_id: "other".into(), ..n };
+        assert_eq!(p.age_s(&corrected), 600);
     }
 
     #[test]

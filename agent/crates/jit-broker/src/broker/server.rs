@@ -394,6 +394,18 @@ fn on_policy(shared: &Arc<Shared>, body: Value) {
                 let _ = core.journal.append(Rec::ClockReset { mark: (&now).into() });
             }
             log::info!("policy revision {} is in force", p.revision());
+            if p.clock_behind(&now) {
+                // Offline approval stays off until the clock is right (B-32); the server learns it from the event.
+                let behind = p.issued_at - now.wall;
+                log::warn!("the device clock is {behind} s behind the server's: nothing is approved offline until it is corrected");
+                shared.report_event(
+                    &mut core,
+                    "clock_behind",
+                    "warning",
+                    "The device clock is behind the server's; offline approval is off until it is corrected.",
+                    json!({ "behind_s": behind }),
+                );
+            }
             let halt = p.policy.halt;
             let mut p = *p;
             // An authentic bundle newer than this one may still stand refused (decision 84; the journal keeps it until
