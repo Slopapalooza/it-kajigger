@@ -19,6 +19,7 @@ import (
 	"kajigger/internal/access"
 	"kajigger/internal/auth"
 	"kajigger/internal/db"
+	"kajigger/internal/mail"
 )
 
 // apiHarness serves the PSA routes behind the access middleware, as the server does, signed in as user.
@@ -273,5 +274,60 @@ func TestLimitedTechnicianTimeOnClientlessTickets(t *testing.T) {
 	}
 	if st, out := h.do(limited, "POST", "/time", fmt.Sprintf(`{"client_id":%d,"minutes":15,"notes":"client %s"}`, clientID, stamp)); st != 201 {
 		t.Errorf("time for their client: %d %v", st, out)
+	}
+}
+
+// A technician limited to some clients cannot copy another client's contact address into a client they use: new
+// email and portal sign-in from that address would land there.
+func TestLimitedTechnicianContactEmailElsewhere(t *testing.T) {
+	h := newAPIHarness(t)
+	ctx := context.Background()
+	a := testApp
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	stamp := strings.ReplaceAll(time.Now().Format("150405.000"), ".", "")
+	var mine, theirs, techID, own int64
+	must(a.DB.QueryRow(ctx, `insert into clients (name) values ($1) returning id`, "Mine "+stamp).Scan(&mine))
+	must(a.DB.QueryRow(ctx, `insert into clients (name) values ($1) returning id`, "Theirs "+stamp).Scan(&theirs))
+	jane := "jane" + stamp + "@client-b.test"
+	_, err := a.DB.Exec(ctx, `insert into contacts (client_id, name, email) values ($1, 'Jane', $2)`, theirs, jane)
+	must(err)
+	must(a.DB.QueryRow(ctx, `insert into contacts (client_id, name) values ($1, 'Own') returning id`, mine).Scan(&own))
+	must(a.DB.QueryRow(ctx, `select id from users order by id limit 1`).Scan(&techID))
+	t.Cleanup(func() {
+		_, _ = a.DB.Exec(ctx, `delete from contacts where client_id in ($1, $2)`, mine, theirs)
+		_, _ = a.DB.Exec(ctx, `delete from clients where id in ($1, $2)`, mine, theirs)
+	})
+	perms := map[string]bool{"docs.view": true, "docs.edit": true}
+	limited := &auth.User{ID: techID, Name: "Limited", Role: "technician", ClientIDs: []int64{mine}, Perms: perms}
+	everyone := &auth.User{ID: techID, Name: "All clients", Role: "technician", AllClients: true, Perms: perms}
+
+	if st, out := h.do(limited, "POST", "/contacts", fmt.Sprintf(`{"client_id":%d,"name":"Jane copy","email":%q,"is_primary":true}`, mine, strings.ToUpper(jane))); st != 409 {
+		t.Errorf("limited copy of another client's address: %d %v", st, out)
+	}
+	if st, out := h.do(limited, "PATCH", fmt.Sprintf("/contacts/%d", own), fmt.Sprintf(`{"email":%q}`, jane)); st != 409 {
+		t.Errorf("limited change to another client's address: %d %v", st, out)
+	}
+	if st, out := h.do(limited, "PATCH", fmt.Sprintf("/contacts/%d", own), `{"email":"own`+stamp+`@client-a.test"}`); st != 200 {
+		t.Errorf("limited ordinary address: %d %v", st, out)
+	}
+	if st, out := h.do(everyone, "POST", "/contacts", fmt.Sprintf(`{"client_id":%d,"name":"Jane at both","email":%q}`, mine, jane)); st != 201 {
+		t.Errorf("all-clients contact of two clients: %d %v", st, out)
+	}
+	// Now that the address is a contact of two clients, new email from it picks neither.
+	m := newModule(a)
+	clientID, contactID, err := m.matchClient(ctx, &mail.Inbound{From: jane}, defaultEmailSettings())
+	must(err)
+	if clientID != nil || contactID != nil {
+		t.Errorf("an address in two clients matched client %v contact %v", clientID, contactID)
+	}
+	clientID, _, err = m.matchClient(ctx, &mail.Inbound{From: "own" + stamp + "@client-a.test"}, defaultEmailSettings())
+	must(err)
+	if clientID == nil || *clientID != mine {
+		t.Errorf("an address in one client matched %v, want %d", clientID, mine)
 	}
 }

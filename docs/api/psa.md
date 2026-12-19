@@ -72,6 +72,8 @@ values technicians can see (no secrets, no empty fields).
 
 - Filters: `client_id`, `netbox_site_id`, `q` (name, email, phone, mobile, title, department), `archived`.
 - Saving a contact with `is_primary: true` clears `is_primary` on every other contact of that client.
+- A technician limited to some clients cannot give a contact an email address that belongs to an active contact of
+  another client (409): new email and portal sign-in find contacts by address. Technicians with every client can.
 - Custom field values with their definitions: `GET|PUT /contacts/{id}/custom-fields`, `POST /contacts/{id}/custom-fields/{key}/reveal`
   (same shapes as for devices; "Edit documentation" to change, "Reveal secrets" to reveal).
 
@@ -599,7 +601,7 @@ new ticket headed by a "Sender could not be verified" warning, with no contact o
 `default_client_id` still applies), no watchers, and no acknowledgement. Mailboxes that record no verdict work as
 before.
 Otherwise, and for closed tickets, it becomes a new ticket that mentions the old one. New tickets take the client
-of the contact with the sender's address, else the only client whose contacts share the sender's domain (never a
+of the contact with the sender's address (none when the address is a contact of more than one client), else the only client whose contacts share the sender's domain (never a
 free mail domain), else the mailbox's `default_client_id`. Attachments are saved on the ticket (internal when the
 message became an internal note); with
 `add_cc_watchers` everyone on To/Cc (except our addresses) becomes a watcher. Auto-replies, bounces, list mail,

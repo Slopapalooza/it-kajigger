@@ -11,6 +11,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"kajigger/internal/access"
 	"kajigger/internal/auth"
 	"kajigger/internal/crud"
 	cfields "kajigger/internal/fields"
@@ -59,6 +60,9 @@ func (m *module) contactResource() *crud.Resource {
 					return httpx.BadRequest("email must be a valid email address")
 				}
 				in["email"] = s
+				if err := m.checkContactEmailElsewhere(r, id, in, s); err != nil {
+					return err
+				}
 			}
 			return m.checkContactPortal(r, id, in)
 		},
@@ -81,6 +85,29 @@ func (m *module) contactResource() *crud.Resource {
 			}
 		},
 	}
+}
+
+// checkContactEmailElsewhere refuses, for technicians limited to some clients, an address that belongs to an active
+// contact of another client. New email from that address (matchClient) and portal sign-in pick a contact by address,
+// so a copy in a client the technician may use would draw that person's tickets and portal there. A technician with
+// every client may still add a person who really is a contact of two clients.
+func (m *module) checkContactEmailElsewhere(r *http.Request, id int64, in map[string]any, email string) error {
+	if !access.Limited(r) {
+		return nil
+	}
+	clientID, err := m.recordClient(r, "contacts", id, in)
+	if err != nil || clientID == 0 {
+		return err // a create without a client fails in the generic handler
+	}
+	var taken bool
+	if err := m.a.DB.QueryRow(r.Context(), `select exists (select 1 from contacts where lower(email::text) = lower($1) and client_id <> $2
+		and archived_at is null and id <> $3)`, email, clientID, id).Scan(&taken); err != nil {
+		return err
+	}
+	if taken {
+		return httpx.Conflict("this email address belongs to a contact of another client; ask a technician with access to every client")
+	}
+	return nil
 }
 
 // Portal access is its own grant. A portal contact signs in with a link sent to their email and, as a manager or a

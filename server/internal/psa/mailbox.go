@@ -587,22 +587,34 @@ func (m *module) inboundTicket(ctx context.Context, mb mailboxRow, in *mail.Inbo
 }
 
 // matchClient finds the sender's client: a contact with their address, else (with only one candidate) the client
-// whose contacts share their email domain, optionally adding them as a contact there.
+// whose contacts share their email domain, optionally adding them as a contact there. An address that is a contact
+// of more than one client picks none: a technician files the ticket (a copy of someone's address in another client
+// must not draw their new tickets there).
 func (m *module) matchClient(ctx context.Context, in *mail.Inbound, s emailSettings) (*int64, *int64, error) {
 	var clientID, contactID int64
-	err := m.a.DB.QueryRow(ctx, `select k.client_id, k.id from contacts k join clients c on c.id = k.client_id and c.archived_at is null
-		where lower(k.email::text) = $1 and k.archived_at is null order by k.is_primary desc, k.id limit 1`, in.From).Scan(&clientID, &contactID)
-	if err == nil {
-		return &clientID, &contactID, nil
-	}
-	if !errors.Is(err, pgx.ErrNoRows) {
+	rows, err := m.a.DB.Query(ctx, `select k.client_id, (array_agg(k.id order by k.is_primary desc, k.id))[1]
+		from contacts k join clients c on c.id = k.client_id and c.archived_at is null
+		where lower(k.email::text) = $1 and k.archived_at is null group by k.client_id limit 2`, in.From)
+	if err != nil {
 		return nil, nil, err
+	}
+	type match struct{ Client, Contact int64 }
+	matches, err := pgx.CollectRows(rows, pgx.RowToStructByPos[match])
+	if err != nil {
+		return nil, nil, err
+	}
+	switch len(matches) {
+	case 1:
+		clientID, contactID = matches[0].Client, matches[0].Contact
+		return &clientID, &contactID, nil
+	case 2:
+		return nil, nil, nil
 	}
 	_, domain, _ := strings.Cut(in.From, "@")
 	if domain == "" || freeMailDomains[domain] {
 		return nil, nil, nil
 	}
-	rows, err := m.a.DB.Query(ctx, `select distinct k.client_id from contacts k join clients c on c.id = k.client_id and c.archived_at is null
+	rows, err = m.a.DB.Query(ctx, `select distinct k.client_id from contacts k join clients c on c.id = k.client_id and c.archived_at is null
 		where k.archived_at is null and lower(split_part(k.email::text, '@', 2)) = $1 limit 2`, domain)
 	if err != nil {
 		return nil, nil, err
