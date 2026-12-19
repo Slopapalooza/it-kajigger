@@ -31,10 +31,10 @@ releases built from it. Out of scope: weaknesses in the upstream projects themse
 too if IT-Kajigger is affected), attacks that need an administrator account or control of the server, and denial of
 service by volume.
 
-Some addresses are chosen by administrators and reached by the server: notification channel webhooks, off-site
-backup storage. These may be on private networks by design (an on-premises chat server, a NAS). The server refuses
-link-local addresses for them, where cloud hosts answer metadata requests, and notification channels also refuse
-loopback addresses.
+Some addresses are chosen by administrators and reached by the server: notification channel webhooks, code signing
+timestamp services, off-site backup storage. These may be on private networks by design (an on-premises chat server, a
+NAS). The server refuses link-local addresses for them, where cloud hosts answer metadata requests, and notification
+channels and timestamp services also refuse loopback addresses.
 
 ## How releases are protected
 

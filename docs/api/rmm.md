@@ -1617,7 +1617,8 @@ what each does and does not achieve; the agent side is section 10 of `docs/agent
 `GET /rmm/signing` returns: `mode` (`self_signed` | `uploaded` | `presigned` | `azure`), `certificate` (`{subject,
 issuer, sha256, sha1, not_before, not_after, self_issued, key}` or null; the stored certificate, unused in `presigned`
 and `azure` mode), `timestamp` (bool; always true in `azure` mode) and `timestamp_urls` (RFC 3161 services tried in
-order), `trust_on_devices` (the default for the policy key `agent.trust_signing_certificate`), `publishers` (what
+order; a request never connects to a loopback, link-local, unspecified, or multicast address, checked on the address
+the host name resolves to, and follows a redirect only to the same host; private addresses are allowed), `trust_on_devices` (the default for the policy key `agent.trust_signing_certificate`), `publishers` (what
 agents are told to accept: the server's own publisher plus the signer of every active published build), `list`
 (`{signed: true, seq, key_sha256}` when the list agents receive is signed, or `{signed: false, problem}`), `azure`
 (`{endpoint, account, profile, tenant_id, client_id, has_client_secret, certificate}`, where `certificate` is

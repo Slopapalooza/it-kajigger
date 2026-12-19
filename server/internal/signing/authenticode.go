@@ -10,11 +10,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/sassoftware/relic/v8/lib/authenticode"
@@ -341,7 +343,7 @@ func (t *timestamper) Timestamp(ctx context.Context, req *pkcs9.Request) (*pkcs7
 	}
 	client := t.client
 	if client == nil {
-		client = &http.Client{CheckRedirect: sameHostRedirect}
+		client = &http.Client{Transport: timestampTransport, CheckRedirect: sameHostRedirect}
 	}
 	for _, u := range t.urls {
 		if ctx.Err() != nil {
@@ -394,6 +396,34 @@ func CheckTimestampURL(raw string) error {
 	u, err := url.Parse(raw)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
 		return errors.New("not an http or https URL")
+	}
+	return nil
+}
+
+// timestampTransport carries timestamp requests made with the default client. It refuses to connect to loopback,
+// link-local (where cloud hosts answer metadata requests), unspecified, and multicast addresses, checked on the address
+// actually dialed after the host name is looked up, so a timestamp URL cannot reach the server's own services or the
+// cloud host's metadata service (review A2-23, as notification channels). Private addresses stay allowed: a timestamp
+// service may run on the MSP's own network.
+var timestampTransport http.RoundTripper = func() *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.DialContext = (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second, Control: refuseInternalAddress}).DialContext
+	return t
+}()
+
+// refuseInternalAddress is a net.Dialer Control function that refuses loopback, link-local, unspecified, and
+// multicast addresses.
+func refuseInternalAddress(_, address string, _ syscall.RawConn) error {
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		return err
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return nil
+	}
+	if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() || ip.IsInterfaceLocalMulticast() {
+		return fmt.Errorf("%s is a loopback, link-local, or other internal address; timestamp requests may not go there", host)
 	}
 	return nil
 }
