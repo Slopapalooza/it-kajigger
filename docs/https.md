@@ -73,6 +73,14 @@ Include the intermediate certificates. A chain that does not lead to a root this
 missing, or a private CA) needs a confirmation, because browsers and agents refuse it unless that root is installed
 on every device. With HSTS on, such a certificate is refused: browsers give no way past the warning.
 
+**Self-signed**: for a lab or an internal network with no CA, **Create self-signed** makes a certificate for the
+names entered above (and any name agents still use), valid for 825 days, and uses it at once. Nothing trusts it
+until it is installed: **Download .crt** in the list gives the certificate without its key, to install as a trusted
+root on each computer that connects (on Windows, in Local Computer > Trusted Root Certification Authorities, which
+the agent reads too). Until then browsers warn, and agents stay on plain http, because they move only over a
+connection the computer trusts. It is not renewed: create a new one before it expires (the page warns 14 days
+ahead) and install that one too. Like an untrusted upload, it needs a confirmation and is refused while HSTS is on.
+
 ## 3. Switching to https
 
 Once a certificate covers the host name, the page offers the switch. Open the https address it links to and switch
@@ -155,4 +163,5 @@ audited (settings changes, orders, uploads, switches), and order logs are kept w
 
 The API is under `/api/v1/system/https` (administrators only): `GET` the status, `PUT /config`, `POST /preflight`,
 `POST /orders` (`{ "test": true }` for a test run), `GET /orders/{id}` and `POST /orders/{id}/cancel`, `POST /upload`,
+`POST /self-signed` (`{ "allow_untrusted": true }`), `GET /certificates/{id}/download` (the chain as PEM, no key),
 `POST /certificates/{id}/activate`, `DELETE /certificates/{id}`, and `POST /switch` (`{ "to": "https" | "http" }`).

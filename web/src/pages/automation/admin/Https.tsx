@@ -1,7 +1,7 @@
 // Administration > HTTPS: the server's own certificate (from Let's Encrypt or another ACME CA, or uploaded), its
 // automatic renewal, and moving the server address (browsers and agents) to https. See docs/https.md. Administrators only.
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { AlertTriangle, CheckCircle2, ChevronDown, ChevronRight, ExternalLink, FlaskConical, Info, Lock, ShieldCheck, Trash2, Upload, XCircle } from "lucide-react";
+import { AlertTriangle, CheckCircle2, ChevronDown, ChevronRight, Download, ExternalLink, FlaskConical, Info, Lock, ShieldCheck, Stamp, Trash2, Upload, XCircle } from "lucide-react";
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { Link } from "react-router";
 import { Badge, Button, Card, Checkbox, cx, DL, ErrorNote, Field, IconButton, Input, Loading, Meter, Modal, PageHeader, Select, Switch, Tabs, Textarea, useFeedback, type Tone } from "@/components/ui";
@@ -17,7 +17,7 @@ type HttpsConfig = {
   https_only: boolean; hsts: boolean;
 };
 type Cert = {
-  id: number; source: "acme" | "upload"; names: string[]; issuer: string; ca?: string; serial: string; not_before: string; not_after: string;
+  id: number; source: "acme" | "upload" | "self_signed"; names: string[]; issuer: string; ca?: string; serial: string; not_before: string; not_after: string;
   active: boolean; created_at: string; retired_at: string | null; renew_at?: string; ari_start?: string; ari_end?: string;
   ari_explanation?: string; fingerprint?: string;
 };
@@ -184,7 +184,7 @@ function StatusCard({ data }: { data: HttpsStatus }) {
         {c && (
           <DL cols={2} items={[
             ["Certificate for", c.names.join(", ")],
-            ["Issued by", c.source === "upload" ? `${c.issuer} (uploaded)` : c.issuer],
+            ["Issued by", c.source === "self_signed" ? "Self-signed" : c.source === "upload" ? `${c.issuer} (uploaded)` : c.issuer],
             ["Valid until", <span key="v">{fmtDate(c.not_after)}{left !== null && left >= 0 && <span className="text-ink-500"> · {plural(left, "day")} left</span>}</span>],
             ["Renewal", <Renewal key="r" cert={c} autoRenew={data.config.auto_renew} />],
           ]} />
@@ -196,6 +196,7 @@ function StatusCard({ data }: { data: HttpsStatus }) {
 
 function Renewal({ cert, autoRenew }: { cert: Cert; autoRenew: boolean }) {
   if (cert.source === "upload") return <>Not automatic: upload the next certificate before this one expires.</>;
+  if (cert.source === "self_signed") return <>Not automatic: create a new one before this one expires, and install it on the devices again.</>;
   if (!autoRenew) return <>Automatic renewal is off.</>;
   if (!cert.renew_at) return <>Automatic</>;
   const due = new Date(cert.renew_at).getTime() <= Date.now();
@@ -759,10 +760,26 @@ function CertificatesCard({ data, onChanged }: { data: HttpsStatus; onChanged: (
     if (!(await confirm({ title: "Delete this certificate?", confirmLabel: "Delete", danger: true, message: "It is not in use. Deleting it cannot be undone." }))) return;
     await run(c.id, () => api.del<HttpsStatus>(`/system/https/certificates/${c.id}`), "Certificate deleted");
   };
+  const names = data.config.names;
+  const selfSignedBlocked = names.length === 0 ? "Enter the server's host name under Certificate from a CA and save it first."
+    : data.config.hsts ? "HSTS is on, so browsers would refuse a self-signed certificate." : "";
+  const createSelfSigned = async () => {
+    if (!(await confirm({
+      title: "Create a self-signed certificate?", confirmLabel: "Create and use",
+      message: `It covers ${names.join(", ")}, is valid for 825 days, and replaces the certificate in use right away. Browsers warn about it, and agents move to https only on computers that trust it. Download it from the list and install it as a trusted root certificate on each computer that connects.`,
+    }))) return;
+    await run(-1, () => api.post<HttpsStatus>("/system/https/self-signed", { allow_untrusted: true }), "Self-signed certificate created and in use");
+  };
   return (
-    <Card title="Certificates" pad={false} actions={<Button size="sm" icon={Upload} onClick={() => setUpload(true)}>Upload certificate</Button>}>
+    <Card title="Certificates" pad={false} actions={
+      <div className="flex items-center gap-2">
+        <Button size="sm" icon={Stamp} loading={busy === -1} disabled={!!selfSignedBlocked} title={selfSignedBlocked || undefined}
+          onClick={() => void createSelfSigned()}>Create self-signed</Button>
+        <Button size="sm" icon={Upload} onClick={() => setUpload(true)}>Upload certificate</Button>
+      </div>
+    }>
       {data.certificates.length === 0 ? (
-        <p className="px-4 py-3 text-sm text-ink-500">No certificate yet. Get one from the CA above, or upload one you already have.</p>
+        <p className="px-4 py-3 text-sm text-ink-500">No certificate yet. Get one from the CA above, upload one you already have, or create a self-signed one for a lab or internal network.</p>
       ) : (
         <ul className="divide-y divide-ink-100">
           {data.certificates.map((c) => {
@@ -776,9 +793,15 @@ function CertificatesCard({ data, onChanged }: { data: HttpsStatus; onChanged: (
                     {expired && <Badge tone="red">Expired</Badge>}
                   </div>
                   <div className="text-[12.5px] text-ink-500">
-                    {c.source === "upload" ? "Uploaded" : c.ca || "ACME"} · {c.issuer} · {fmtDate(c.not_before)} to {fmtDate(c.not_after)}
+                    {c.source === "self_signed" ? "Self-signed" : <>{c.source === "upload" ? "Uploaded" : c.ca || "ACME"} · {c.issuer}</>} · {fmtDate(c.not_before)} to {fmtDate(c.not_after)}
                   </div>
                 </div>
+                {c.source === "self_signed" && (
+                  <a href={`/api/v1/system/https/certificates/${c.id}/download`} download title="The certificate to install as a trusted root (no private key)"
+                    className="inline-flex h-7 shrink-0 items-center justify-center gap-1.5 rounded-md border border-ink-200 bg-white px-2.5 text-[13px] font-medium whitespace-nowrap text-ink-800 shadow-sm transition-colors hover:bg-ink-50">
+                    <Download className="size-3.5" />Download .crt
+                  </a>
+                )}
                 {!c.active && !expired && <Button size="sm" loading={busy === c.id} onClick={() => void activate(c)}>Use this one</Button>}
                 {!c.active && <IconButton size="sm" variant="ghost" icon={Trash2} label="Delete" disabled={busy === c.id} onClick={() => void remove(c)} />}
               </li>
