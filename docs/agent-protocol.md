@@ -45,6 +45,22 @@ Response `200`:
 - `reenroll` is `true` when the agent enrolls again on its own, after `unknown_device` (below), and absent for an
   installation. The server refuses it (`device_removed`) for a device a technician removed, so a removed device does
   not come back by itself; an installation enrolls it again and clears the removal.
+- `previous_key` (optional; agents 0.1.41 and older do not send it) is the device key the agent already holds, when a reinstall or a
+  re-enrollment has one. See "A connected device keeps its key" below.
+- **New clients and approval.** The client's approval setting (`clients.device_approval`) decides whether a new device
+  waits for a technician; a pending device gets no policy, jobs, or library files until it is approved. A new client
+  starts with the server's `client_defaults` setting: manual approval on servers installed from 0.1.24, automatic on
+  servers that had clients before (an administrator changes it on any client's settings page). A deployment ID is not a
+  secret, so with automatic approval anyone who has it can add an approved device to the client.
+- **A connected device keeps its key** (review B-02). An enrollment that names the machine ID of a device whose agent
+  is connected right now is refused with `409` and code `device_connected`, unless `previous_key` is that device's
+  current key; the device's activity records the refusal (once per 10 minutes). A reinstall stops the old agent before
+  it enrolls, so it is not affected. Agents treat `409` as "try again later" (agents 0.1.41 and older included: every
+  answer that is not one of the refusal codes below is retried), so a reinstall that races the old connection's close
+  enrolls on the service's next try.
+- **Enrollment bounds** (review B-05). A source address may add 200 new devices an hour, and a deployment ID (or an
+  enrollment token) 1000; an enrollment beyond either is answered `429` with code `rate_limited`, which agents retry
+  later. Only new devices count: a device that enrolls again is not limited.
 
 - Errors use `{ "error": "...", "code": "..." }` with status 401/403: `invalid_deploy_id`, `device_removed`,
   `invalid_token`, `token_expired`, `token_exhausted`. The agent does not retry any of them with the same value, with
@@ -135,7 +151,7 @@ jobs, and runs `library_fetch`. The server sends jobs that name library files on
 `safe_mode` is true when the agent runs with `--safe` (development): it reports inventory and runs scripts but
 refuses anything that changes system protection or installs software (see section 5).
 
-**`heartbeat`** (every `heartbeat_seconds`, default 60)
+**`heartbeat`** (every `heartbeat_seconds`, default 60; the server refuses a policy below 15)
 
 ```json
 { "type": "heartbeat", "ts": "...",
@@ -167,6 +183,9 @@ heartbeat to the next. The agent leaves out volumes Windows reports as removable
   bios: {vendor, version, date}, disks: [{model, size, media_type, serial, health}],
   nics: [{name, description, mac, ips[], gateway, dns[], dhcp, speed_bps}], gpus: [{name, driver_version}],
   bitlocker: [{volume, protection_status}], tpm: {present, version}, secure_boot }`.
+  The server stores the whole section for the device page up to 64 KiB (as JSON); a larger one updates the device's
+  fields but leaves the stored section as it was. A device's own `system` reports start a NetBox synchronization at
+  most every 10 minutes (enrollment and technician changes synchronize at once).
   `chassis` (from agent 0.1.37) is `"laptop"`, `"desktop"`, or `""` when the firmware does not say (rack servers, most
   virtual machines), read from `Win32_ComputerSystem.PCSystemType` and `Win32_SystemEnclosure.ChassisTypes`. The server
   shows it as the device's type, after a virtual machine and the server role; older agents leave it out.
@@ -263,6 +282,10 @@ password only through an audited request (see `docs/api/rmm.md`).
 
 - Send `running` when the job starts, further `running` frames to stream output (at most one per second), and
   one frame with `final: true`. `exit_code`, `error`, and `result` are only meaningful on the final frame.
+  The server appends the output of a `running` frame that arrives within 60 seconds after the job's final frame
+  (agents 0.1.41 and older sometimes send the final frame first) without changing the job's status; that late output
+  is only shown: its `KJ-FIELD` lines are not applied and their values are masked. Later `running` frames, and those
+  for a job the server gave up waiting for, are ignored.
 - Total output is capped at 1 MiB per job; after that the agent appends `\n[output truncated]` once.
 - If the connection drops, the agent buffers final frames on disk and replays them after reconnecting.
 - The final frame is stored only once the job's last `running` frames have left the send queue (waiting at most
@@ -289,6 +312,9 @@ Required `data` by kind:
 - `agent_update_failed` (severity `error`, section 10): `{ "component": "agent" | "tray", "version": "...", "reason": "..." }` for a
   downloaded build that was refused, or `{ "component": "signing", "reason": "..." }` for a publisher list that was
   refused (section 10.1).
+
+The server keeps an event's `data` in the device's activity only up to 16 KiB (as JSON); larger data is recorded as
+`{ "truncated": true, "bytes": n }` and the message is kept. It acts on the fields above as before.
 
 Heartbeats also carry `"policy_version": <int>` (the version the agent has applied).
 
@@ -1002,10 +1028,10 @@ touches the firewall. Scripts still run, as the user who started the agent, exce
 | `POST /agent/v1/enroll` | deployment ID or enrollment token in body | section 1 |
 | `GET /agent/v1/ws` | device key | section 2 |
 | `GET /agent/v1/whoami` | device key | `{ "device_id": 42 }`: the device the key belongs to. Agents call it at a new server address before they move there (section 2.5). `401` as for the WebSocket. |
-| `POST /agent/v1/tickets` | device key | Help request from the tray. `multipart/form-data` with fields `subject`, `description`, `user_name`, `user_email` (optional), `phone` (optional) and an optional file part `screenshot` (PNG or JPEG, at most 10 MiB). Response: `{ "ticket_id": 7, "number": 1007 }`. The server keeps at most 300 bytes of `subject`, 20,000 of `description`, 200 of `user_name` and of `user_email`, and 60 of `phone`; text outside ASCII takes more than one byte a character, so it can end up shorter than the agent's limits (section 7). |
+| `POST /agent/v1/tickets` | device key | Help request from the tray. `multipart/form-data` with fields `subject`, `description`, `user_name`, `user_email` (optional), `phone` (optional) and an optional file part `screenshot` (PNG or JPEG, at most 10 MiB). Response: `{ "ticket_id": 7, "number": 1007 }`. The server keeps at most 300 bytes of `subject`, 20,000 of `description`, 200 of `user_name` and of `user_email`, and 60 of `phone`; text outside ASCII takes more than one byte a character, so it can end up shorter than the agent's limits (section 7). A `user_email` that is not one plain valid address is not stored as the requester; it is shown in the ticket text instead. The server also limits help requests on its own: at most 30 an hour and 100 a day from one device, and 500 a day for all devices of a client; over a limit it answers `429` with `code` `rate_limited` and creates nothing, and the agent keeps the request and tries again later. |
 | `GET /agent/v1/download/{component}?os=&arch=&version=` | none | A build file: `agent`, `tray`, `remote` (the ITKJ Remote installer for devices), `viewer` (ITKJ Remote Viewer for technicians), or one of the JIT admin module's programs `jit_broker`, `jit_ui`, `jit_credprov` (the last is a DLL, served as `itkj_jit_credprov.dll`), with `X-Kajigger-Version` and `X-Kajigger-SHA256` headers. Without `version`, the newest published build, skipping an agent build whose rollout has halted (what the install script uses); with it, exactly that version (what updates use) or `404`. `404` too when no build is published. |
 | `GET /agent/v1/library/{version_id}` | device key | A library file's content, with `X-Kajigger-SHA256` and `Range` support (section 15.4). `403` `not_in_scope`, `404`. |
-| `GET /agent/v1/install.ps1` | none | Bootstrap script: downloads the agent and runs `itkj-agent.exe install --server <url> --deploy <deployment ID>`. Takes `-Deploy` (or `-Token` for an enrollment token), `-AllowHttp`, and `-Force`. Where the agent's service (`ITKJEndpointAgent`, or `KajiggerAgent` from before the rename) already exists, the script says so and returns without downloading or changing anything; `-Force` installs anyway, which replaces the agent and enrolls it again. |
+| `GET /agent/v1/install.ps1` | none | Bootstrap script: downloads the agent and runs `itkj-agent.exe install --server <url> --deploy <deployment ID>`. Takes `-Deploy` (or `-Token` for an enrollment token), `-AllowHttp`, and `-Force`. Where the agent's service (`ITKJEndpointAgent`, or `KajiggerAgent` from before the rename) already exists, the script says so and returns without downloading or changing anything; `-Force` installs anyway, which replaces the agent and enrolls it again. It needs an elevated PowerShell (or SYSTEM) and stages the downloads in a new folder under `%ProgramFiles%` that it closes to everyone but SYSTEM and Administrators before downloading, and removes afterward; it never uses the temporary folder, which is `C:\Windows\Temp`, open to every user, when the script runs as SYSTEM. |
 
 ## 7. Tray helper and help requests
 
@@ -1055,7 +1081,13 @@ when a session appears). It never talks to the server. It exchanges files with t
   each account (the owner of the request file), and the count survives a restart of the service or the device;
   further ones get `{ "ok": false, "error": "too many help requests
   were sent from this account in the last hour; please wait a while or contact support another way" }`. The name,
-  email, and phone are what the user typed; the agent does not check them against the account.
+  email, and phone are what the user typed; neither the agent nor the server checks them against the Windows
+  account, so a user of a shared computer can type a colleague's name and email. The server treats them as a
+  claim: the ticket text says the name was typed, typed values are escaped so they show as written, and an email
+  that matches a contact of the client links the ticket to that contact, which a technician should keep in mind
+  before acting on a request that asks for account changes. The new-ticket acknowledgement is mailed to the typed
+  address only when it is a contact of the client or has the email domain of one, and at most 10 times an hour for
+  one device.
 
 Tray menu: **Request support...** (form with subject, description, name, email, phone, and an "Attach a
 screenshot" option that captures all monitors before the form opens), **About** (device name, agent version,
@@ -1960,8 +1992,8 @@ as `dropped`, not `forwarded`.
 `allow` and the firewall rule judge a packet by its UDP source address only. Anyone on the network who can send
 packets with a forged source address can therefore inject traps that the server records as coming from an allowed
 sender; the community string, which the server checks and SNMP v1/v2c sends in the clear, is the only other check.
-A trap is only as trustworthy as its source address: name the backup servers as single hosts, not as a subnet that
-also holds the relay device or other computers users control.
+A trap is only as trustworthy as its source address: name single hosts in `allow`, such as the backup servers,
+not a subnet that also holds the relay device or other computers users control.
 In `snmp_trap`, `source` is the source address as received and `received_at` is the agent's clock.
 
 **`snmp_trap`** (agent to server), one per trap:
@@ -1976,7 +2008,8 @@ connection; a time more than a minute ahead or a week behind is replaced by the 
 same trap from the same relay once. The server takes at most 600 traps a minute from one relay and decodes SNMP v1
 and v2c traps (v3 is ignored). A relayed trap goes only to the monitors that use that relay, matched like a trap at
 the server's own receiver (sender, community string, rules, job); one that no monitor claims is listed under
-Unmatched with the relay's client and device. A trap at the server's own receiver never goes to a monitor that
+Unmatched with the relay's client and device. The relay's client is read when the trap arrives, so a device moved
+to another client relays for its new client at once. A trap at the server's own receiver never goes to a monitor that
 uses a relay.
 
 **`snmp_relay_state`** (agent to server): sent after the relay starts listening with new settings, after a port
@@ -2470,7 +2503,8 @@ Sent after each change the library makes and with the hourly inventory:
 - `signature` is the Authenticode signature of a kept file (not an archive), checked offline as in section 11.4, sent
   the first time the agent reports a version and absent afterward, and absent for file types that cannot carry a
   signature. A file that cannot be read at that moment is tried at the next report. The server keeps the first one it
-  receives per version.
+  receives per version from a device whose client the file is available to, and shows which device reported it; a
+  report for a file outside the device's scope is ignored.
 - `writable_by_others` lists up to 20 items in the IT folder whose own permissions let other accounts write.
 - `foreign` lists up to 50 items in `Library` (and in unpacked folders) that the library did not put there, relative to
   the IT folder, or as full paths for unpack folders outside it. The agent leaves them alone.

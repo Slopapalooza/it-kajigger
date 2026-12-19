@@ -353,6 +353,9 @@ func (m *module) createInvoice(w http.ResponseWriter, r *http.Request) error {
 	if err := httpx.Decode(r, &in); err != nil {
 		return err
 	}
+	if err := access.Allowed(r, &in.ClientID, false); err != nil {
+		return err
+	}
 	s, err := m.settings(r.Context())
 	if err != nil {
 		return err
@@ -519,6 +522,10 @@ func (m *module) invoiceAction(action string) httpx.Handler {
 				sent_at = now(), updated_at = now() where id = $1`, id); err != nil {
 				return err
 			}
+			// An invoice that owes nothing (a zero or credit total) is paid as soon as it is sent.
+			if _, err := m.a.DB.Exec(ctx, `select recalc_invoice($1)`, id); err != nil {
+				return err
+			}
 			if in.Email == nil || *in.Email {
 				to, err := m.emailInvoice(ctx, id)
 				out["emailed"] = err == nil
@@ -531,20 +538,21 @@ func (m *module) invoiceAction(action string) httpx.Handler {
 			// Under the payment lock, so a payment the client is making right now either finishes first (and is
 			// seen here) or waits and then finds the invoice void.
 			err := m.withPaymentLock(ctx, id, func() error {
-				var paidNow float64
-				var pending bool
-				if err := m.a.DB.QueryRow(ctx, `select amount_paid::float8, exists (select 1 from payments where invoice_id = $1 and status = 'pending')
-					from invoices where id = $1`, id).Scan(&paidNow, &pending); err != nil {
-					return err
-				}
-				if paidNow > 0 {
-					return httpx.Conflict("this invoice has payments; refund them before voiding it")
-				}
-				if pending {
-					return httpx.Conflict("a payment for this invoice is still processing")
-				}
 				// The time and materials it billed go back to the unbilled list.
 				return pgx.BeginFunc(ctx, m.a.DB, func(tx pgx.Tx) error {
+					// Read inside the transaction with the invoice locked, so a payment recorded meanwhile is seen.
+					var paidNow float64
+					var pending bool
+					if err := tx.QueryRow(ctx, `select amount_paid::float8, exists (select 1 from payments where invoice_id = $1 and status = 'pending')
+						from invoices where id = $1 for update`, id).Scan(&paidNow, &pending); err != nil {
+						return err
+					}
+					if paidNow > 0 {
+						return httpx.Conflict("this invoice has payments; refund them before voiding it")
+					}
+					if pending {
+						return httpx.Conflict("a payment for this invoice is still processing")
+					}
 					if _, err := tx.Exec(ctx, `update invoices set status = 'void', voided_at = now(), updated_at = now() where id = $1`, id); err != nil {
 						return err
 					}
@@ -663,25 +671,37 @@ func (m *module) recordPayment(w http.ResponseWriter, r *http.Request) error {
 	}
 	ctx := r.Context()
 	var clientID, payID int64
-	err = pgx.BeginFunc(ctx, m.a.DB, func(tx pgx.Tx) error {
-		var status string
-		var tooMuch bool
-		if err := tx.QueryRow(ctx, `select status, client_id, $2::text::numeric > (total - amount_paid) from invoices where id = $1 for update`, id, amount).Scan(&status, &clientID, &tooMuch); err != nil {
+	// Under the payment lock, so a card payment the client is making right now finishes first and is counted here.
+	err = m.withPaymentLock(ctx, id, func() error {
+		return pgx.BeginFunc(ctx, m.a.DB, func(tx pgx.Tx) error {
+			var status string
+			var tooMuch, pending bool
+			// An online payment that is still processing (an ACH debit takes days) counts against the balance:
+			// recording the same money by hand as well would have the client pay twice when it clears.
+			if err := tx.QueryRow(ctx, `select status, client_id,
+					$2::text::numeric > (total - amount_paid - coalesce((select sum(p.amount) from payments p where p.invoice_id = invoices.id and p.status = 'pending'), 0)),
+					exists (select 1 from payments p where p.invoice_id = invoices.id and p.status = 'pending')
+				from invoices where id = $1 for update`, id, amount).Scan(&status, &clientID, &tooMuch, &pending); err != nil {
+				return err
+			}
+			if status == "draft" || status == "void" {
+				return httpx.Conflict("send the invoice before recording a payment")
+			}
+			if tooMuch && pending {
+				return &httpx.Error{Status: http.StatusConflict, Code: "payment_pending",
+					Message: "an online payment for this invoice is still processing; the amount is more than what remains due besides it"}
+			}
+			if tooMuch {
+				return httpx.BadRequest("the amount is more than the balance due")
+			}
+			if err := tx.QueryRow(ctx, `insert into payments(invoice_id, client_id, amount, method, status, source, reference, note, paid_at, created_by)
+				values($1,$2,$3::text::numeric,$4,'succeeded','manual',nullif($5,''),nullif($6,''),coalesce($7::text::timestamptz, now()),$8) returning id`,
+				id, clientID, amount, in.Method, strings.TrimSpace(in.Reference), strings.TrimSpace(in.Note), in.PaidAt, auth.From(ctx).ID).Scan(&payID); err != nil {
+				return err
+			}
+			_, err := tx.Exec(ctx, `select recalc_invoice($1)`, id)
 			return err
-		}
-		if status == "draft" || status == "void" {
-			return httpx.Conflict("send the invoice before recording a payment")
-		}
-		if tooMuch {
-			return httpx.BadRequest("the amount is more than the balance due")
-		}
-		if err := tx.QueryRow(ctx, `insert into payments(invoice_id, client_id, amount, method, status, source, reference, note, paid_at, created_by)
-			values($1,$2,$3::text::numeric,$4,'succeeded','manual',nullif($5,''),nullif($6,''),coalesce($7::text::timestamptz, now()),$8) returning id`,
-			id, clientID, amount, in.Method, strings.TrimSpace(in.Reference), strings.TrimSpace(in.Note), in.PaidAt, auth.From(ctx).ID).Scan(&payID); err != nil {
-			return err
-		}
-		_, err := tx.Exec(ctx, `select recalc_invoice($1)`, id)
-		return err
+		})
 	})
 	if err != nil {
 		return err
@@ -696,15 +716,25 @@ func (m *module) deletePayment(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	ctx := r.Context()
 	var invoiceID, clientID int64
-	err = m.a.DB.QueryRow(r.Context(), `delete from payments where id = $1 and stripe_payment_intent_id is null returning invoice_id, client_id`, id).Scan(&invoiceID, &clientID)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return httpx.Conflict("online payments cannot be deleted; refund them instead")
-	}
-	if err != nil {
+	if err := m.a.DB.QueryRow(ctx, `select invoice_id from payments where id = $1`, id).Scan(&invoiceID); err != nil {
 		return err
 	}
-	if _, err := m.a.DB.Exec(r.Context(), `select recalc_invoice($1)`, invoiceID); err != nil {
+	err = m.withPaymentLock(ctx, invoiceID, func() error {
+		return pgx.BeginFunc(ctx, m.a.DB, func(tx pgx.Tx) error {
+			err := tx.QueryRow(ctx, `delete from payments where id = $1 and stripe_payment_intent_id is null returning client_id`, id).Scan(&clientID)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return httpx.Conflict("online payments cannot be deleted; refund them instead")
+			}
+			if err != nil {
+				return err
+			}
+			_, err = tx.Exec(ctx, `select recalc_invoice($1)`, invoiceID)
+			return err
+		})
+	})
+	if err != nil {
 		return err
 	}
 	m.a.Audit(r, "delete", "payment", id, clientID, "Deleted a recorded payment")

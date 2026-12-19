@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -39,6 +40,9 @@ type jobSpec struct {
 	// FailWith records the job as failed at once with this reason, without sending it: a scheduled run that cannot
 	// run on the device (a library file not available to its client, an agent too old for it), kept so it shows.
 	FailWith string
+	// NoFieldSecrets keeps secret custom field values out of a script job: ad hoc code from a technician who may
+	// not reveal secrets (review A2-33).
+	NoFieldSecrets bool
 }
 
 // createJob queues a job and sends it right away when the agent is connected; a Chocolatey job may first wait its
@@ -68,10 +72,10 @@ func (m *module) createJob(ctx context.Context, s jobSpec) (int64, error) {
 		QueryRow(context.Context, string, ...any) pgx.Row
 	}, notBefore *time.Time) error {
 		return q.QueryRow(ctx, `insert into jobs(device_id, kind, name, payload, source, source_ref, script_id, run_as, created_by, timeout_seconds, expires_at,
-				not_before)
-			values($1,$2,$3,$4::text::jsonb,$5,nullif($6,''),nullif($7,0),$8,nullif($9,0),$10, now() + make_interval(secs => $11), $12)
+				not_before, field_secrets)
+			values($1,$2,$3,$4::text::jsonb,$5,nullif($6,''),nullif($7,0),$8,nullif($9,0),$10, now() + make_interval(secs => $11), $12, $13)
 			returning id`, s.DeviceID, s.Kind, s.Name, string(payload), s.Source, s.SourceRef, s.ScriptID, s.RunAs, s.CreatedBy, s.Timeout,
-			s.ExpiresIn.Seconds(), notBefore).Scan(&id)
+			s.ExpiresIn.Seconds(), notBefore, !s.NoFieldSecrets).Scan(&id)
 	}
 	if s.FailWith != "" {
 		err = m.a.DB.QueryRow(ctx, `insert into jobs(device_id, kind, name, payload, source, source_ref, script_id, run_as, created_by, timeout_seconds,
@@ -112,24 +116,30 @@ func (m *module) dispatch(ctx context.Context, deviceID int64) {
 		where id in (select id from jobs where device_id = $1 and status = 'queued' and (expires_at is null or expires_at > now())
 			and (not_before is null or not_before <= now())
 			order by id limit 25 for update skip locked)
-		returning id, kind, name, run_as, timeout_seconds, payload`, deviceID)
+		returning id, kind, name, run_as, timeout_seconds, payload, coalesce(script_id, 0), field_secrets`, deviceID)
 	if err != nil {
 		slog.Warn("dispatch jobs", "device", deviceID, "err", err)
 		return
 	}
 	type out struct {
-		id      int64
-		kind    string
-		frame   map[string]any
-		payload json.RawMessage
+		id       int64
+		kind     string
+		frame    map[string]any
+		payload  json.RawMessage
+		scriptID int64
+		secrets  bool // field_secrets
 	}
 	var batch []out
+	var scriptIDs []int64
 	for rows.Next() {
 		var o out
 		var name, runAs string
 		var timeout int
-		if err := rows.Scan(&o.id, &o.kind, &name, &runAs, &timeout, &o.payload); err != nil {
+		if err := rows.Scan(&o.id, &o.kind, &name, &runAs, &timeout, &o.payload, &o.scriptID, &o.secrets); err != nil {
 			continue
+		}
+		if o.kind == "script" && o.scriptID > 0 {
+			scriptIDs = append(scriptIDs, o.scriptID)
 		}
 		o.frame = map[string]any{"type": "job", "job_id": o.id, "kind": o.kind, "name": name, "run_as": runAs,
 			"timeout_seconds": timeout, "payload": o.payload}
@@ -157,21 +167,29 @@ func (m *module) dispatch(ctx context.Context, deviceID int64) {
 		}
 	}
 	// Scripts read the device's custom fields as environment variables. Sealed secret variables are opened here,
-	// so their plain values exist only in the frame sent to the agent.
-	var env map[string]string
+	// so their plain values exist only in the frame sent to the agent; only variables the script declares secret.
+	env := map[bool]map[string]string{} // with and without secret field values
+	var secret map[int64]map[string]bool
+	if len(scriptIDs) > 0 {
+		if secret, err = m.secretVarNames(ctx, scriptIDs); err != nil {
+			slog.Warn("look up secret script variables", "device", deviceID, "err", err)
+		}
+	}
 	for i, o := range batch {
 		if o.kind != "script" {
 			continue
 		}
-		o.payload = m.openPayloadVariables(o.id, o.payload)
+		o.payload = m.openPayloadVariables(o.id, o.payload, secret[o.scriptID])
 		batch[i].frame["payload"] = o.payload
-		if env == nil {
-			if env, err = fields.ScriptEnv(ctx, m.a, deviceID); err != nil {
+		if env[o.secrets] == nil {
+			e, err := fields.ScriptEnv(ctx, m.a, deviceID, o.secrets)
+			if err != nil {
 				slog.Warn("custom field variables", "device", deviceID, "err", err)
-				env = map[string]string{}
+				e = map[string]string{}
 			}
+			env[o.secrets] = e
 		}
-		batch[i].frame["payload"] = withFieldEnv(o.payload, env)
+		batch[i].frame["payload"] = withFieldEnv(o.payload, env[o.secrets])
 	}
 	// Send in id order (RETURNING order is not guaranteed).
 	for i := 0; i < len(batch); i++ {
@@ -187,6 +205,10 @@ func (m *module) dispatch(ctx context.Context, deviceID int64) {
 		}
 	}
 }
+
+// jobLostError is the error of a job the server gave up waiting for (housekeeping). The agent may still send its
+// result, after a sleep or a lost connection (it replays final updates after reconnecting): onJobUpdate accepts it.
+const jobLostError = "no result was received from the agent"
 
 // requeueLost puts back jobs that were sent but never acknowledged before the connection dropped.
 func (m *module) requeueLost(ctx context.Context, deviceID int64) {
@@ -209,10 +231,13 @@ func (m *module) onJobUpdate(ctx context.Context, c *agentConn, raw []byte) erro
 	}
 	u.Output = strings.ToValidUTF8(strings.ReplaceAll(u.Output, "\x00", ""), "�")
 	if !u.Final {
-		_, err := m.a.DB.Exec(ctx, `update jobs set status = 'running', started_at = coalesce(started_at, now()),
+		tag, err := m.a.DB.Exec(ctx, `update jobs set status = 'running', started_at = coalesce(started_at, now()),
 			output = left(output || $3, $4) where id = $1 and device_id = $2 and status in ('queued','sent','running')`,
 			u.JobID, c.deviceID, u.Output, maxJobOutput)
-		return err
+		if err != nil || tag.RowsAffected() > 0 || u.Output == "" {
+			return err
+		}
+		return m.appendLateOutput(ctx, c.deviceID, u.JobID, u.Output)
 	}
 	if !map[string]bool{"success": true, "failed": true, "timeout": true, "canceled": true}[u.Status] {
 		u.Status = "failed"
@@ -225,11 +250,13 @@ func (m *module) onJobUpdate(ctx context.Context, c *agentConn, raw []byte) erro
 	var kind, name, source string
 	var sourceRef *string
 	var payload json.RawMessage
+	// A job the server timed out for lack of a result still takes the result when it comes (review D1-12): a device
+	// that slept through a run replays it after waking, and condition checks and patch results depend on it.
 	err := m.a.DB.QueryRow(ctx, `update jobs set status = $3, started_at = coalesce(started_at, now()), finished_at = now(),
 			output = left(output || $4, $5), exit_code = $6, error = $7, result = $8::text::jsonb
-		where id = $1 and device_id = $2 and status in ('queued','sent','running')
+		where id = $1 and device_id = $2 and (status in ('queued','sent','running') or (status = 'timeout' and error = $9))
 		returning kind, name, source, source_ref, payload`,
-		u.JobID, c.deviceID, u.Status, u.Output, maxJobOutput, u.ExitCode, u.Error, result).Scan(&kind, &name, &source, &sourceRef, &payload)
+		u.JobID, c.deviceID, u.Status, u.Output, maxJobOutput, u.ExitCode, u.Error, result, jobLostError).Scan(&kind, &name, &source, &sourceRef, &payload)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil // already finished or canceled; duplicate final frames are expected after a reconnect
 	}
@@ -244,6 +271,32 @@ func (m *module) onJobUpdate(ctx context.Context, c *agentConn, raw []byte) erro
 	// jobs past the first 25 (a bulk run, for example) waited for the next reconnect or new job.
 	m.dispatch(ctx, c.deviceID)
 	return nil
+}
+
+// lateOutputWindow is how long after a job's final update the output of a late `running` update is still kept
+// (review D3-04): agents 0.1.41 and older sometimes send the final update before their last output frames.
+const lateOutputWindow = 60 * time.Second
+
+// lateFieldLine is a KJ-FIELD or KJ-CLIENT-FIELD line (fields.ParseOutput): in late output it is not applied, and its
+// value is masked, since it may set a secret field.
+var lateFieldLine = regexp.MustCompile(`(?mi)^([ \t]*KJ-(?:CLIENT-)?FIELD[ \t]+[A-Za-z][A-Za-z0-9_]{0,62}[ \t]*=)[^\r\n]*`)
+
+// appendLateOutput adds the output of a `running` update that came after the job's final update to the stored output,
+// within lateOutputWindow, without changing the job's status. The job's output was already processed (custom field
+// and backup lines), so the late part is only shown: secret field values in it are masked, as in the rest of the
+// stored output, and so is every value a KJ-FIELD line in it sets. A job the server gave up waiting for (jobLostError)
+// is left alone: its final update may still come, and is processed whole.
+func (m *module) appendLateOutput(ctx context.Context, deviceID, jobID int64, out string) error {
+	out = lateFieldLine.ReplaceAllString(out, "${1}********")
+	masked, _, err := fields.MaskSecrets(ctx, m.a, deviceID, out)
+	if err != nil {
+		return err
+	}
+	_, err = m.a.DB.Exec(ctx, `update jobs set output = left(output || $3, $4)
+		where id = $1 and device_id = $2 and status in ('success','failed','timeout','canceled')
+			and finished_at > now() - $5::int * interval '1 second' and not (status = 'timeout' and error is not distinct from $6)`,
+		jobID, deviceID, masked, maxJobOutput, int(lateOutputWindow/time.Second), jobLostError)
+	return err
 }
 
 // afterJob records the outcome and applies kind-specific follow-up.
@@ -354,12 +407,18 @@ func (m *module) scriptJob(ctx context.Context, s *scriptRow, deviceID int64, va
 			refs = append(refs, libraryRef{Variable: v.Name, FileID: fid})
 			continue
 		}
+		// Only a secret variable carries a sealed value, one the server sealed (a task's or policy's stored value, or
+		// the script's default). Anything else in that form is dropped, never opened (review A2-07).
+		foreign := func(s string) bool { return sealedLike(s) && (v.Type != "secret" || !isSealed(s)) }
 		val, ok := values[v.Name]
-		if val == secretPlaceholder {
+		if val == secretPlaceholder || foreign(val) {
 			val = "" // a placeholder that reached a run has no value behind it
 		}
 		if !ok || val == "" {
 			val = v.Default
+		}
+		if foreign(val) {
+			val = ""
 		}
 		if val == "" && v.Required && strict {
 			return jobSpec{}, httpx.BadRequest("variable " + nonEmpty(v.Label, v.Name) + " is required")
@@ -472,6 +531,12 @@ func (m *module) getJob(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	row["device_online"] = m.hub.online(row["device_id"].(int64))
+	// Secret custom field values a script printed are masked, also while it runs and in jobs from before masking.
+	if out, ok := row["output"].(string); ok && row["kind"] == "script" {
+		if masked, changed, err := fields.MaskSecrets(r.Context(), m.a, row["device_id"].(int64), out); err == nil && changed {
+			row["output"] = masked
+		}
+	}
 	httpx.OK(w, row)
 	return nil
 }
@@ -482,9 +547,10 @@ func (m *module) cancelJob(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	var deviceID int64
-	var status string
-	err = m.a.DB.QueryRow(r.Context(), `select device_id, status from jobs where id = $1`, id).Scan(&deviceID, &status)
+	var deviceID, clientID int64
+	var status, jobName, deviceName string
+	err = m.a.DB.QueryRow(r.Context(), `select j.device_id, j.status, coalesce(nullif(j.name, ''), j.kind), d.client_id, coalesce(d.display_name, d.hostname)
+		from jobs j join devices d on d.id = j.device_id where j.id = $1`, id).Scan(&deviceID, &status, &jobName, &clientID, &deviceName)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return httpx.NotFound("job")
 	}
@@ -504,7 +570,7 @@ func (m *module) cancelJob(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	m.a.Audit(r, "cancel", "job", id, 0, "Canceled job")
+	m.a.Audit(r, "cancel", "job", id, clientID, "Canceled "+jobName+" on "+deviceName)
 	httpx.OK(w, map[string]any{"ok": true})
 	return nil
 }
@@ -526,6 +592,10 @@ type runRequest struct {
 func (m *module) buildRun(ctx context.Context, in *runRequest, deviceID, userID int64) (jobSpec, error) {
 	if in.RunAs != "" && in.RunAs != "system" && in.RunAs != "user" {
 		return jobSpec{}, httpx.BadRequest("run_as must be system or user")
+	}
+	// Values from the technician never arrive sealed: only the server's own stored values are opened (review A2-07).
+	if err := refuseSealedInput(in.Variables); err != nil {
+		return jobSpec{}, err
 	}
 	var spec jobSpec
 	if in.ScriptID > 0 {
@@ -555,6 +625,9 @@ func (m *module) buildRun(ctx context.Context, in *runRequest, deviceID, userID 
 			if len(v) > 8192 {
 				return jobSpec{}, httpx.BadRequest("variable " + k + " is too long")
 			}
+			if v == secretPlaceholder {
+				v = "" // a stored secret's placeholder (a saved script's default) has no value behind it in ad hoc code
+			}
 			env[k] = v
 		}
 		payload := map[string]any{"language": in.Language, "content": in.Content, "variables": env}
@@ -581,8 +654,11 @@ func (m *module) buildRun(ctx context.Context, in *runRequest, deviceID, userID 
 			}
 			payload["files"] = files
 		}
+		// Ad hoc code can print whatever it reads, so it gets secret custom field values only from a technician who may
+		// reveal them anyway (review A2-33). Saved scripts get them as before.
+		u := auth.From(ctx)
 		spec = jobSpec{DeviceID: deviceID, Kind: "script", Name: nonEmpty(in.Name, "Ad-hoc "+in.Language+" script"), RunAs: in.RunAs,
-			Payload: payload}
+			Payload: payload, NoFieldSecrets: u == nil || !u.Can("credentials.reveal")}
 	}
 	if in.Timeout >= 5 && in.Timeout <= 86400 {
 		spec.Timeout = in.Timeout

@@ -15,6 +15,7 @@ import (
 
 	"kajigger/internal/access"
 	"kajigger/internal/app"
+	"kajigger/internal/auth"
 	"kajigger/internal/httpx"
 )
 
@@ -50,16 +51,19 @@ const (
 
 // Resource describes one table exposed over REST. The table is aliased "t" in all generated SQL.
 type Resource struct {
-	Table       string
-	Label       string // singular, used in audit entries and errors
-	Fields      []Field
-	Search      []string // columns matched by ?q= (ILIKE)
-	Client      ClientMode
-	SoftDelete  bool              // table has archived_at
-	NoUpdatedAt bool              // table has no updated_at column
-	Sort        string            // default ORDER BY, e.g. "t.name"
-	Extra       string            // extra select expressions, each starting with a comma
-	Filters     map[string]string // query parameter -> SQL expression compared for equality
+	Table      string
+	Label      string // singular, used in audit entries and errors
+	Fields     []Field
+	Search     []string // columns matched by ?q= (ILIKE)
+	Client     ClientMode
+	SoftDelete bool // table has archived_at
+	// AdminPermanentDelete keeps ?permanent=1 to administrators: for records whose delete cascades to much more
+	// than the record (a client takes its contacts, credentials, documents, and more with it). Others archive.
+	AdminPermanentDelete bool
+	NoUpdatedAt          bool              // table has no updated_at column
+	Sort                 string            // default ORDER BY, e.g. "t.name"
+	Extra                string            // extra select expressions, each starting with a comma
+	Filters              map[string]string // query parameter -> SQL expression compared for equality
 	// BeforeSave can validate or adjust the decoded body. id is 0 on create.
 	BeforeSave func(r *http.Request, id int64, in map[string]any) error
 	// AfterSave runs after a successful create or update.
@@ -260,8 +264,10 @@ func (h *handler) create(w http.ResponseWriter, r *http.Request) error {
 			clientID = v.(int64)
 			add("client_id", "", clientID)
 		}
-		// The access middleware checks a numeric client_id in the body; this also covers one sent as a string.
-		if err := access.Allowed(r, &clientID, res.Client == ClientOptional); err != nil {
+		// The access middleware checks a numeric client_id in the body; this also covers one sent as a string. A row
+		// without a client (a shared vendor, a global folder) belongs to every client: technicians limited to some
+		// clients may read those but not create them.
+		if err := access.Allowed(r, &clientID, false); err != nil {
 			return err
 		}
 	}
@@ -389,12 +395,18 @@ func (h *handler) delete(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	permanent := !res.SoftDelete || r.URL.Query().Get("permanent") == "1"
+	if permanent && res.SoftDelete && res.AdminPermanentDelete {
+		if u := auth.From(r.Context()); u == nil || !u.IsAdmin() {
+			return httpx.Forbidden("only an administrator can delete a " + res.Label + " permanently; archive it instead")
+		}
+	}
 	row, err := h.fetch(r, id)
 	if err != nil {
 		return err
 	}
 	action := "delete"
-	if res.SoftDelete && r.URL.Query().Get("permanent") != "1" {
+	if !permanent {
 		action = "archive"
 		_, err = h.a.DB.Exec(r.Context(), "update "+res.Table+" set archived_at = now() where id = $1", id)
 	} else {

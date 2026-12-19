@@ -32,6 +32,79 @@ export const WHATS_NEW: WhatsNewRelease[] = [
         link: "Open Server updates",
         admin: true,
       },
+      {
+        title: "Internal ticket attachments stay internal",
+        body: "Files attached to an internal note, or sent with an email from a technician's address, are no longer listed or served in the client portal. A lock marks internal files in a ticket's Attachments card; click it to show a file in the portal. Files attached before this update were sorted once: your own upload stays visible only if your next reply on the ticket, within 10 minutes, was public. Check tickets where a client should still see a file.",
+      },
+      {
+        title: "API keys and authenticator apps ask for your password",
+        body: "Creating an API key or setting up an authenticator app asks for your password again (with single sign-on only, create keys within 10 minutes of signing in). Changing your password also revokes your API keys unless you choose to keep them. Your own API keys are listed on My account.",
+      },
+      {
+        title: "Sign-in and single sign-on safeguards",
+        body: "Single sign-on no longer moves a technician's link to another identity that shows the same email; unlink it under Technicians first. Emails the identity provider marks as not verified are refused, and the upn and preferred_username claims are used only when \"Match by user name\" is on (on by default for Entra ID). After 20 failed password sign-ins in 10 minutes, an account accepts sign-ins only from addresses it used before. Client portal contacts get at most 10 requested sign-in links a day.",
+        admin: true,
+      },
+      {
+        title: "Portal access needs Manage clients",
+        body: "Giving a contact client portal access, choosing their portal role, changing the email or billing flag of a portal contact, and sending portal invitations now need the Manage clients permission. Add it to roles that should keep inviting contacts. Changing a contact's email signs them out of the portal and clears their portal password.",
+        admin: true,
+      },
+      {
+        title: "Tighter limits for technicians with selected clients",
+        body: "Technicians who work with selected clients can read global articles, shared vendors, global folders, general files, and the billing catalog, but can no longer change them. They cannot log time on tickets without a client, those tickets no longer count in their reports, and their purchases must have one of their clients. Ticket attachments need ticket permissions and documentation files documentation permissions. The audit log shows each technician the entries about records their role may view, and only administrators delete clients permanently.",
+        admin: true,
+      },
+      {
+        title: "New clients require device approval on new installs",
+        body: "A deployment ID is not a secret: with automatic approval, anyone who has it can add a trusted device to a client. Servers installed from 0.1.24 start new clients with Require approval. Servers that already had clients keep Approve automatically for new clients; change it on any client's settings page under Devices. An enrollment that would take over a device whose agent is connected is refused, and new devices per address and deployment ID are limited per hour.",
+        admin: true,
+      },
+      {
+        title: "Safer agent traffic",
+        body: "Help requests from the tray are limited per device and client, and acknowledgement emails go only to known contacts. The install script must run elevated and keeps its downloads in a folder only SYSTEM and Administrators can use. Monitors that receive SNMP traps directly need a community other than public or private. An agent rollout halts only when devices of at least two clients fail. SYSTEM scripts and Chocolatey get a private TEMP folder, and Chocolatey's settings are closed to users when a source has credentials. Programs installed in a user's own folders no longer show an icon.",
+        admin: true,
+      },
+      {
+        title: "Admin access safeguards",
+        body: "API keys cannot approve or publish rules, approve keys, or lift stops; a third automatic rule for single devices by the same person needs a second person; only its owner (or someone with admin access security) can launch in a Technician Mode lease. Technician Mode is limited to 6 requests per user an hour, and requests over the device's rate are refused at once. A new alert says when a device's clock is behind the server's, and offline approval stays off until it is right. A damaged admin access journal refuses admin access until a restart, and a program squatting the broker's pipe is named in the admin access error.",
+        admin: true,
+      },
+      {
+        title: "Secrets in scripts",
+        body: "Ad hoc code, including test runs from the script editor, gets secret custom fields only if you have Reveal secrets; saved scripts, scheduled tasks, and policy scripts get them as before. A secret a script prints is masked in the job output, and the default of a secret script variable is stored encrypted and never shown again. New secret custom fields start with no script access unless you choose it, and new client fields that scripts can set default to read only.",
+      },
+      {
+        title: "Missed update windows wait for the next one",
+        body: "A device that was off at its Windows or third-party update install window installs when it comes back only within a day of the window; later than that it waits for the next window, so laptops off over the weekend no longer restart on Monday morning. The Restart pending condition now counts across server restarts, and devices already waiting count from this update.",
+        admin: true,
+      },
+      {
+        title: "Billing dates and payments",
+        body: "Recurring invoices, automatic billing, and agreements set on the 29th to the 31st now bill on the last day of shorter months and go back to the original day afterward; schedules that already moved keep their day until you set it again. A payment recorded by hand can no longer cover money an online bank payment is already collecting. Invoices with a zero or credit total count as paid once sent. When an invoice created as sent could not be emailed, the activity feed shows an error naming it. If a QuickBooks Desktop answer is lost, IT-Kajigger looks the record up before sending it again.",
+        admin: true,
+      },
+      {
+        title: "Forged email no longer joins tickets",
+        body: "When your mailbox reports that an incoming email failed its sender checks, IT-Kajigger opens a new ticket marked \"Sender could not be verified\" instead of adding it to the ticket it names, adds no watchers from it, and sends no acknowledgement. Email from an address that belongs to contacts of two clients arrives without a client, for you to file.",
+        admin: true,
+      },
+      {
+        title: "Certificates, NetBox, and alert channels",
+        body: "Reading a certificate connects only to public addresses unless Settings, Documentation, \"Read certificates from internal network addresses\" is on (installs that already listed plainly internal hosts have it on). If you point NetBox at a different server, enter the API token again. Webhook, Teams, and Slack channels and code signing timestamp services can no longer use loopback or link-local addresses. The API refuses a policy heartbeat below 15 seconds.",
+        to: "/admin/settings?tab=documentation",
+        link: "Open Documentation settings",
+        admin: true,
+      },
+      {
+        title: "Remote sessions end for good",
+        body: "When a remote session ends, any connection the device still has that belongs to no live session is closed within about a minute, and a technician session still connected at the 12-hour limit is disconnected. Remote support sessions appear in the session list only for technicians who may give remote support. Support codes are harder to guess, wrong codes typed elsewhere in an office no longer cut off a running support session, and ITKJ Remote Support can no longer register under a managed device's remote ID.",
+        admin: true,
+      },
+      {
+        title: "Safer ticket text and sign-in page",
+        body: "Ticket and knowledge base text no longer keeps styling, classes, buttons, or media from raw HTML, so an email cannot draw anything over the app; text an HTML email showed as a tag now appears as text. After a session ends, signing in again clears what the previous person's pages had loaded and returns you to the page you were on. Single sign-on errors on the sign-in page are fixed messages.",
+      },
     ],
   },
   {

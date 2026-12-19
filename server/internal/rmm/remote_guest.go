@@ -1282,17 +1282,24 @@ func guestSecondViewer(isGuest bool, conns int, peerIP, ip string) bool {
 	return isGuest && conns > 0 && peerIP != "" && ip != "" && ip != peerIP
 }
 
-// kickGuestConn tells the module, through its heartbeat answers for the next minute, to close one connection of a guest
-// session, and records it.
+// kickGuestConn tells the module to close one connection of a guest session, and records it (kickExtraConn).
 func (m *module) kickGuestConn(ctx context.Context, s *reportedSession, rep remoteConnReport) error {
+	return m.kickExtraConn(ctx, s, rep, "A second viewer tried to join a guest session from another address ("+rep.IP+"); the device is being told to close it")
+}
+
+// kickExtraConn tells the module to close one connection of a session that goes on, and records it with what. The
+// heartbeat answers name the connection at once for the next minute (kick_conns), and after that for as long as the
+// module still lists it (remoteHeartbeat). Numbers the module no longer lists leave kick_conns, so its bound counts
+// only connections that are still open; one more than that is closed all the same, a minute later, as a connection
+// of no session.
+func (m *module) kickExtraConn(ctx context.Context, s *reportedSession, rep remoteConnReport, what string) error {
 	tag, err := m.a.DB.Exec(ctx, `update remote_sessions set kick_until = now() + make_interval(secs => $3::int),
-			kick_conns = case when $2 = any(kick_conns) or cardinality(kick_conns) >= 32 then kick_conns else array_append(kick_conns, $2) end
-		where id = $1::text::uuid`, s.id, rep.ConnID, guestKickSeconds)
+			kick_conns = case when $2 = '' or $2 = any(kick_conns) or cardinality(kick_conns) >= $4 then kick_conns else array_append(kick_conns, $2) end
+		where id = $1::text::uuid`, s.id, rep.ConnID, guestKickSeconds, remoteMaxConns)
 	if err != nil || tag.RowsAffected() == 0 {
 		return err
 	}
 	m.a.LogActivity(ctx, app.Activity{ClientID: s.client(), DeviceID: s.deviceID, Kind: "remote.failed", Severity: "warning",
-		Message: "A second viewer tried to join a guest session from another address (" + rep.IP + "); the device is being told to close it",
-		Data:    map[string]any{"session_id": s.id, "peer_ip": rep.IP}})
+		Message: what, Data: map[string]any{"session_id": s.id, "peer_ip": rep.IP}})
 	return nil
 }

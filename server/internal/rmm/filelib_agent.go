@@ -321,8 +321,11 @@ func (m *module) libraryJobFiles(ctx context.Context, deviceID int64, refs []lib
 	for _, ref := range refs {
 		e, ok := entries[ref.FileID]
 		if !ok {
+			// Named only when the technician may see the file; otherwise it does not exist for them (review A2-24).
 			var name string
-			if m.a.DB.QueryRow(ctx, `select name from library_files where id = $1`, ref.FileID).Scan(&name) != nil {
+			args := []any{ref.FileID}
+			scope := libraryScopeCtx(ctx, &args)
+			if m.a.DB.QueryRow(ctx, `select f.name from library_files f where f.id = $1 and `+scope, args...).Scan(&name) != nil {
 				return nil, httpx.BadRequest(fmt.Sprintf("variable %s names a library file that does not exist", ref.Variable))
 			}
 			return nil, httpx.BadRequest(fmt.Sprintf("%s (variable %s) is not available to %s, or has no version yet", name, ref.Variable, clientName))
@@ -524,7 +527,7 @@ func (m *module) ingestLibrary(ctx context.Context, c *agentConn, data json.RawM
 			c.deviceID, string(report)); err != nil {
 			return err
 		}
-		seen := []int64{}
+		seen, kept := []int64{}, []int64{} // kept: the files stored, which are in the device's scope
 		for i, f := range rep.Files {
 			if i >= 1000 || f.FileID <= 0 || !libraryStates[f.State] || slices.Contains(seen, f.FileID) {
 				continue
@@ -536,27 +539,38 @@ func (m *module) ingestLibrary(ctx context.Context, c *agentConn, data json.RawM
 					sources = append(sources, s)
 				}
 			}
-			if _, err := tx.Exec(ctx, `insert into device_library_files(device_id, file_id, version_id, path, state, error, sources, checked_at, last_used_at)
+			tag, err := tx.Exec(ctx, `insert into device_library_files(device_id, file_id, version_id, path, state, error, sources, checked_at, last_used_at)
 				select $1, $2, nullif($3, 0), nullif($4, ''), $5, nullif($6, ''), $7, $8::text::timestamptz, $9::text::timestamptz
-				where exists(select 1 from library_files where id = $2)
+				where exists(select 1 from library_files lf where lf.id = $2 and (lf.all_clients or exists(select 1 from library_file_clients lc
+					join devices d on d.client_id = lc.client_id where lc.file_id = lf.id and d.id = $1)))
 				on conflict (device_id, file_id) do update set version_id = excluded.version_id, path = excluded.path, state = excluded.state,
 					error = excluded.error, sources = excluded.sources, checked_at = excluded.checked_at, last_used_at = excluded.last_used_at,
 					updated_at = now()`,
 				c.deviceID, f.FileID, f.VersionID, truncate(f.Path, 1000), f.State, truncate(f.Error, 2000), sources,
-				validTimestamp(f.CheckedAt), validTimestamp(f.LastUsedAt)); err != nil {
+				validTimestamp(f.CheckedAt), validTimestamp(f.LastUsedAt))
+			if err != nil {
 				return err
+			}
+			if tag.RowsAffected() > 0 {
+				kept = append(kept, f.FileID)
 			}
 			if st, _ := f.Signature["status"].(string); signatureStates[st] && f.VersionID > 0 {
 				signer, _ := f.Signature["signer"].(string)
 				sig, _ := json.Marshal(map[string]any{"status": st, "signer": truncate(signer, 500), "device_id": c.deviceID,
 					"device_name": deviceName, "reported_at": time.Now().UTC()})
-				if _, err := tx.Exec(ctx, `update library_versions set signature = $3::text::jsonb where id = $1 and file_id = $2 and signature is null`,
-					f.VersionID, f.FileID, string(sig)); err != nil {
+				// Kept only from a device whose client the file is available to (review B-07, like the row above): a device
+				// cannot label the signature of a file it could not have downloaded. The first report still wins, and names
+				// its device.
+				if _, err := tx.Exec(ctx, `update library_versions v set signature = $3::text::jsonb
+					where v.id = $1 and v.file_id = $2 and v.signature is null and exists(select 1 from library_files lf where lf.id = v.file_id
+						and (lf.all_clients or exists(select 1 from library_file_clients lc join devices d on d.client_id = lc.client_id
+							where lc.file_id = lf.id and d.id = $4)))`,
+					f.VersionID, f.FileID, string(sig), c.deviceID); err != nil {
 					return err
 				}
 			}
 		}
-		_, err := tx.Exec(ctx, `delete from device_library_files where device_id = $1 and not (file_id = any($2))`, c.deviceID, seen)
+		_, err := tx.Exec(ctx, `delete from device_library_files where device_id = $1 and not (file_id = any($2))`, c.deviceID, kept)
 		return err
 	})
 }
@@ -690,7 +704,7 @@ func (m *module) libraryFileDevices(w http.ResponseWriter, r *http.Request) erro
 func (m *module) onLibraryEvent(ctx context.Context, c *agentConn, severity, message string, data map[string]any) {
 	action, _ := data["action"].(string)
 	m.a.LogActivity(ctx, app.Activity{DeviceID: c.deviceID, Kind: "library." + nonEmpty(action, "event"), Severity: severity,
-		Message: nonEmpty(message, "File library: "+action), Data: data})
+		Message: nonEmpty(message, "File library: "+action), Data: boundEventData(data)})
 }
 
 // decodeOptional reads a JSON body that may be empty.

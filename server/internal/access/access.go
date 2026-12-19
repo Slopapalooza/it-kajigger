@@ -102,6 +102,9 @@ var rules = compile([]struct {
 
 	// Documentation.
 	{write, "/contacts/{}/custom-fields/{}/reveal", p("credentials.reveal"), false},
+	// Portal access is a grant of its own: a portal manager or billing contact sees the client's tickets and billing.
+	// The contact handler also refuses portal fields without it.
+	{write, "/contacts/{}/portal-invite", p("clients.edit"), false},
 	{get, "/contacts/**", p("docs.view"), false},
 	{write, "/contacts/**", p("docs.edit"), false},
 	{get, "/vendors/**", p("docs.view"), false},
@@ -150,6 +153,11 @@ var rules = compile([]struct {
 	{write, "/billing/settings", p("admin"), false},
 	{write, "/billing/stripe/**", p("admin"), false},
 	{write, "/billing/auto-billing/**", p("admin"), false},
+	// The catalog every client shares (products, tax rates, how the business pays vendors): changing it changes
+	// other clients' billing, so technicians limited to selected clients only read it.
+	{write, "/billing/products/**", p("billing.edit"), true},
+	{write, "/billing/tax-rates/**", p("billing.edit"), true},
+	{write, "/billing/purchase-payment-methods/**", p("billing.edit"), true},
 	{get, "/billing/**", p("billing.view"), false},
 	{write, "/billing/**", p("billing.edit"), false},
 
@@ -418,11 +426,20 @@ func revealParent(method string, segs []string) []string {
 // ---------------------------------------------------------------- client access
 
 // A record route names a record by id; lookup returns the record's client. nullOK says whether a record without
-// a client (a global knowledge base article, a shared vendor) is open to technicians limited to some clients.
+// a client (a global knowledge base article, a shared vendor) is open to technicians limited to some clients. Such a
+// record belongs to every client, so they may read it but not change it: a write to it is refused unless nullWrite
+// says the handler decides (a technician's own canned replies and internal time have no client either).
 type recordRoute struct {
-	pattern []string // "{id}" marks the id segment
-	lookup  string
-	nullOK  bool
+	pattern   []string // "{id}" marks the id segment
+	lookup    string
+	nullOK    bool
+	nullWrite bool
+}
+
+// Record routes whose handler checks writes to a record without a client itself.
+var nullWriteRoutes = map[string]bool{
+	"/canned-replies/{id}/**": true, // personal replies, and shared ones for every client need every client (cannedEditable)
+	"/time/{id}/**":           true, // internal time; time on a ticket follows the ticket's client (time.go)
 }
 
 var recordRoutes = compileRecords([]struct {
@@ -486,7 +503,7 @@ func compileRecords(in []struct {
 }) []recordRoute {
 	out := make([]recordRoute, 0, len(in))
 	for _, r := range in {
-		out = append(out, recordRoute{pattern: split(r.path), lookup: r.lookup, nullOK: r.nullOK})
+		out = append(out, recordRoute{pattern: split(r.path), lookup: r.lookup, nullOK: r.nullOK, nullWrite: nullWriteRoutes[r.path]})
 	}
 	return out
 }
@@ -552,7 +569,7 @@ func checkClients(r *http.Request, db *pgxpool.Pool, u *auth.User, segs []string
 			return err
 		}
 		if cid == nil {
-			if !rr.nullOK {
+			if !rr.nullOK || !rr.nullWrite && isWrite(r.Method) {
 				return errClient
 			}
 		} else if !u.ClientAllowed(*cid) {
@@ -571,10 +588,12 @@ func checkClients(r *http.Request, db *pgxpool.Pool, u *auth.User, segs []string
 			return errClient
 		}
 	}
-	// client_id in a JSON body. httpx.Decode reads JSON whatever the Content-Type says, so every body that is not a
-	// multipart upload (those handlers check their own fields) or a file's raw bytes (rawBody) is inspected.
+	// client_id in a JSON body. httpx.Decode reads JSON whatever the Content-Type says (it refuses only multipart), so
+	// every body is inspected except on the routes that take a file: the multipart upload routes (those handlers
+	// check their own form fields) and the routes whose body is a file's raw bytes (rawBody). The decision is made by
+	// route, never by the request's Content-Type, which the caller chooses.
 	if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Body != nil && !rawBody(r.Method, segs) &&
-		!strings.HasPrefix(strings.ToLower(r.Header.Get("Content-Type")), "multipart/") {
+		!multipartUpload(r.Method, segs) {
 		body, err := io.ReadAll(io.LimitReader(r.Body, 8<<20))
 		if err != nil {
 			return httpx.BadRequest("could not read request body")
@@ -587,6 +606,10 @@ func checkClients(r *http.Request, db *pgxpool.Pool, u *auth.User, segs []string
 	return nil
 }
 
+func isWrite(method string) bool {
+	return method != http.MethodGet && method != http.MethodHead && method != http.MethodOptions
+}
+
 // rawBody reports a route whose body is a file's bytes, which the handler streams and never reads as JSON: a Ghost
 // Shell upload (up to 256 MiB, more than is read here; the workspace in its path is checked above like any record),
 // and a chunk of a file library upload.
@@ -595,6 +618,20 @@ func rawBody(method string, segs []string) bool {
 		segs[4] == "uploads" ||
 		// A file library upload's chunk (up to 8 MiB). The route needs an all-clients permission anyway.
 		method == http.MethodPut && len(segs) == 4 && segs[0] == "rmm" && segs[1] == "library" && segs[2] == "uploads"
+}
+
+// multipartUpload reports a route whose handler reads a multipart form, not JSON: file uploads, credential import,
+// the logo, agent builds, and code-signing certificates. Every other route's body is checked whatever its
+// Content-Type.
+func multipartUpload(method string, segs []string) bool {
+	if method != http.MethodPost {
+		return false
+	}
+	switch strings.Join(segs, "/") {
+	case "files", "credentials/import", "branding/logo", "rmm/agent-releases", "rmm/signing/upload":
+		return true
+	}
+	return false
 }
 
 // checkBodyClients refuses a JSON body whose top-level client_id, into_client_id, or client_ids names a client the

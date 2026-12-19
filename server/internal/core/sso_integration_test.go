@@ -17,6 +17,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -202,7 +203,7 @@ func TestSSO(t *testing.T) {
 		set(base)
 		idp.claims = map[string]any{"sub": "sub-1", "email": "new.person@example.test", "email_verified": true, "name": "New Person"}
 		final, who := login(t)
-		if !strings.HasPrefix(final, "/login?sso_error=") || !strings.Contains(final, "no+IT-Kajigger+account") {
+		if final != "/login?sso_error=no_account" {
 			t.Fatalf("landed on %s", final)
 		}
 		if !strings.Contains(who, "nobody") {
@@ -245,8 +246,12 @@ func TestSSO(t *testing.T) {
 			t.Fatal(err)
 		}
 		set(base) // no allowed domains
+		idp.claims = map[string]any{"sub": "sub-link", "email": email}
+		if final, _ := login(t); final != "/login?sso_error=unconfirmed_email" {
+			t.Fatalf("an email the provider did not vouch for was accepted: %s", final)
+		}
 		idp.claims = map[string]any{"sub": "sub-link", "email": email, "email_verified": false}
-		if final, _ := login(t); !strings.Contains(final, "could+not+be+confirmed") {
+		if final, _ := login(t); final != "/login?sso_error=unverified_email" {
 			t.Fatalf("unverified email was accepted: %s", final)
 		}
 		idp.claims = map[string]any{"sub": "sub-link", "email": email, "email_verified": true}
@@ -257,6 +262,89 @@ func TestSSO(t *testing.T) {
 		idp.claims = map[string]any{"sub": "sub-link", "email": "renamed@example.test", "email_verified": true}
 		if _, who := login(t); who != email+" technician" {
 			t.Fatalf("after rename signed in as %q", who)
+		}
+	})
+
+	t.Run("a link is never taken over, and every new link is audited", func(t *testing.T) {
+		email := "owner.person@example.test"
+		cleanupUser(email)
+		t.Cleanup(func() { cleanupUser(email) })
+		var id int64
+		if err := a.DB.QueryRow(ctx, `insert into users (email, name, role_id) values ($1, 'Owner Person', (select id from roles where builtin = 'admin')) returning id`, email).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		set(base)
+		idp.claims = map[string]any{"sub": "sub-owner", "email": email, "email_verified": true}
+		if _, who := login(t); who != email+" admin" {
+			t.Fatalf("first sign-in: %q", who)
+		}
+		var links int
+		_ = a.DB.QueryRow(ctx, `select count(*) from audit_log where entity_type = 'user' and entity_id = $1 and summary like 'Linked to single sign-on identity sub-owner%'`, strconv.FormatInt(id, 10)).Scan(&links)
+		if links != 1 {
+			t.Fatalf("%d link entries in the audit log, want 1", links)
+		}
+		// Another identity at the same provider that shows the same (verified) email is refused.
+		idp.claims = map[string]any{"sub": "sub-intruder", "email": email, "email_verified": true}
+		if final, who := login(t); final != "/login?sso_error=linked_elsewhere" || !strings.Contains(who, "nobody") {
+			t.Fatalf("relinked: %s %q", final, who)
+		}
+		var subject string
+		_ = a.DB.QueryRow(ctx, `select sso_subject from users where id = $1`, id).Scan(&subject)
+		if subject != "sub-owner" {
+			t.Fatalf("the link moved to %q", subject)
+		}
+		// After an administrator unlinks the account, the new identity links.
+		if _, err := a.DB.Exec(ctx, `update users set sso_issuer = null, sso_subject = null where id = $1`, id); err != nil {
+			t.Fatal(err)
+		}
+		if _, who := login(t); who != email+" admin" {
+			t.Fatalf("after unlinking: %q", who)
+		}
+	})
+
+	t.Run("user names match only when allowed, and only in an allowed domain", func(t *testing.T) {
+		email := "named.person@example.test"
+		cleanupUser(email)
+		t.Cleanup(func() { cleanupUser(email) })
+		if _, err := a.DB.Exec(ctx, `insert into users (email, name, role_id) values ($1, 'Named Person', (select id from roles where builtin = 'technician'))`, email); err != nil {
+			t.Fatal(err)
+		}
+		s := base
+		s.AllowedDomains = []string{"example.test"}
+		set(s) // not Entra ID, and username_as_email unset: off
+		idp.claims = map[string]any{"sub": "sub-named", "preferred_username": email, "email_verified": true}
+		if final, _ := login(t); final != "/login?sso_error=no_email" {
+			t.Fatalf("a user name was used without the setting: %s", final)
+		}
+		on := true
+		s.UsernameAsEmail = &on
+		s.AllowedDomains = nil
+		set(s)
+		// email_verified says nothing about a user name: without an allowed domain it is not trusted.
+		if final, _ := login(t); final != "/login?sso_error=unconfirmed_email" {
+			t.Fatalf("a user name was trusted on email_verified: %s", final)
+		}
+		s.AllowedDomains = []string{"example.test"}
+		set(s)
+		if _, who := login(t); who != email+" technician" {
+			t.Fatalf("signed in as %q", who)
+		}
+	})
+
+	t.Run("an email marked not verified is refused even in an allowed domain", func(t *testing.T) {
+		email := "unverified.auto@example.test"
+		t.Cleanup(func() { cleanupUser(email) })
+		s := base
+		s.AutoCreate, s.AllowedDomains = true, []string{"example.test"}
+		set(s)
+		idp.claims = map[string]any{"sub": "sub-unverified", "email": email, "email_verified": false}
+		if final, _ := login(t); final != "/login?sso_error=unverified_email" {
+			t.Fatalf("landed on %s", final)
+		}
+		var n int
+		_ = a.DB.QueryRow(ctx, `select count(*) from users where email = $1`, email).Scan(&n)
+		if n != 0 {
+			t.Fatal("an account was created for an unverified email")
 		}
 	})
 
@@ -274,7 +362,7 @@ func TestSSO(t *testing.T) {
 			t.Fatal(err)
 		}
 		resp.Body.Close()
-		if loc := resp.Header.Get("Location"); !strings.HasPrefix(loc, "/login?sso_error=") {
+		if loc := resp.Header.Get("Location"); loc != "/login?sso_error=bad_state" {
 			t.Fatalf("forged state went to %q", loc)
 		}
 	})

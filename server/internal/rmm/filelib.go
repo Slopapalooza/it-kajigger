@@ -73,7 +73,24 @@ const libVersionSelect = `select v.id, v.file_id, v.version, v.size, v.sha256, v
 // libraryScopeSQL limits files to those a technician limited to selected clients may see: available to every client,
 // or to one of theirs. args gets the client list.
 func libraryScopeSQL(r *http.Request, args *[]any) string {
-	clients := access.Clients(r)
+	return libraryScopeFor(access.Clients(r), args)
+}
+
+// libraryScopeCtx is libraryScopeSQL for the technician in ctx; "true" when there is none (scheduled work).
+func libraryScopeCtx(ctx context.Context, args *[]any) string {
+	u := auth.From(ctx)
+	if u == nil || u.AllClients {
+		return "true"
+	}
+	clients := u.ClientIDs
+	if clients == nil {
+		clients = []int64{}
+	}
+	return libraryScopeFor(clients, args)
+}
+
+// libraryScopeFor limits files to the given clients' (nil = no limit).
+func libraryScopeFor(clients []int64, args *[]any) string {
 	if clients == nil {
 		return "true"
 	}
@@ -580,37 +597,35 @@ func (m *module) createLibraryFile(w http.ResponseWriter, r *http.Request) error
 	if err := m.checkFileNameFree(ctx, 0, st.FileName); err != nil {
 		return err
 	}
+	var id, vid int64
+	var insertErr error
 	b, err := m.finishUpload(ctx, *in.UploadID, u.ID, func(b *storedBlob) error {
 		if st.Unpack != "none" && (!b.IsZip || b.Zip.Problem != "") {
 			return zipRefused(b)
 		}
 		return m.checkFlagged(ctx, b.SHA256, in.ConfirmFlagged)
+	}, func(b *storedBlob) error {
+		insertErr = pgx.BeginFunc(ctx, m.a.DB, func(tx pgx.Tx) error {
+			if err := tx.QueryRow(ctx, `insert into library_files(name, file_name, description, all_clients, hidden, unpack, unpack_path, created_by, updated_by)
+				values($1, $2, $3, $4, $5, $6, $7, $8, $8) returning id`, st.Name, st.FileName, st.Description, st.AllClients, st.Hidden,
+				st.Unpack, st.UnpackPath, u.ID).Scan(&id); err != nil {
+				return err
+			}
+			if err := insertVersion(ctx, tx, id, 1, b, in.Note, u.ID, &vid); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, `update library_files set current_version_id = $2 where id = $1`, id, vid); err != nil {
+				return err
+			}
+			return setLibraryClients(ctx, tx, id, st.ClientIDs)
+		})
+		return insertErr
 	})
+	if insertErr != nil {
+		return libraryWriteError(insertErr, st.FileName)
+	}
 	if err != nil {
 		return err
-	}
-	var id, vid int64
-	libMu.Lock()
-	err = pgx.BeginFunc(ctx, m.a.DB, func(tx pgx.Tx) error {
-		if err := tx.QueryRow(ctx, `insert into library_files(name, file_name, description, all_clients, hidden, unpack, unpack_path, created_by, updated_by)
-			values($1, $2, $3, $4, $5, $6, $7, $8, $8) returning id`, st.Name, st.FileName, st.Description, st.AllClients, st.Hidden,
-			st.Unpack, st.UnpackPath, u.ID).Scan(&id); err != nil {
-			return err
-		}
-		if err := insertVersion(ctx, tx, id, 1, b, in.Note, u.ID, &vid); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, `update library_files set current_version_id = $2 where id = $1`, id, vid); err != nil {
-			return err
-		}
-		return setLibraryClients(ctx, tx, id, st.ClientIDs)
-	})
-	if err != nil {
-		m.dropBlobIfUnusedLocked(ctx, b.SHA256)
-	}
-	libMu.Unlock()
-	if err != nil {
-		return libraryWriteError(err, st.FileName)
 	}
 	m.a.Audit(r, "create", "library_file", id, auditClient(st), fmt.Sprintf("Added %s to the file library as %s (%s, SHA-256 %s), available to %s%s",
 		st.Name, st.FileName, fmtBytes(b.Size), b.SHA256, m.describeScope(ctx, st.AllClients, st.ClientIDs),
@@ -873,6 +888,8 @@ func (m *module) addLibraryVersion(w http.ResponseWriter, r *http.Request) error
 		return err
 	}
 	makeCurrent := in.MakeCurrent == nil || *in.MakeCurrent
+	var vid int64
+	var version int
 	b, err := m.finishUpload(ctx, *in.UploadID, u.ID, func(b *storedBlob) error {
 		if s.Unpack != "none" && (!b.IsZip || b.Zip.Problem != "") {
 			return zipRefused(b)
@@ -881,36 +898,27 @@ func (m *module) addLibraryVersion(w http.ResponseWriter, r *http.Request) error
 			return nil // devices do not get it until it is made current, which checks again
 		}
 		return m.checkFlagged(ctx, b.SHA256, in.ConfirmFlagged)
+	}, func(b *storedBlob) error {
+		return pgx.BeginFunc(ctx, m.a.DB, func(tx pgx.Tx) error {
+			if _, err := tx.Exec(ctx, `select 1 from library_files where id = $1 for update`, id); err != nil {
+				return err
+			}
+			if err := tx.QueryRow(ctx, `select coalesce(max(version), 0) + 1 from library_versions where file_id = $1`, id).Scan(&version); err != nil {
+				return err
+			}
+			if err := insertVersion(ctx, tx, id, version, b, in.Note, u.ID, &vid); err != nil {
+				return err
+			}
+			sql := `update library_files set updated_by = $2, updated_at = now() where id = $1`
+			if makeCurrent {
+				sql = `update library_files set current_version_id = $3, updated_by = $2, updated_at = now() where id = $1`
+				_, err := tx.Exec(ctx, sql, id, u.ID, vid)
+				return err
+			}
+			_, err := tx.Exec(ctx, sql, id, u.ID)
+			return err
+		})
 	})
-	if err != nil {
-		return err
-	}
-	var vid int64
-	var version int
-	libMu.Lock()
-	err = pgx.BeginFunc(ctx, m.a.DB, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `select 1 from library_files where id = $1 for update`, id); err != nil {
-			return err
-		}
-		if err := tx.QueryRow(ctx, `select coalesce(max(version), 0) + 1 from library_versions where file_id = $1`, id).Scan(&version); err != nil {
-			return err
-		}
-		if err := insertVersion(ctx, tx, id, version, b, in.Note, u.ID, &vid); err != nil {
-			return err
-		}
-		sql := `update library_files set updated_by = $2, updated_at = now() where id = $1`
-		if makeCurrent {
-			sql = `update library_files set current_version_id = $3, updated_by = $2, updated_at = now() where id = $1`
-			_, err := tx.Exec(ctx, sql, id, u.ID, vid)
-			return err
-		}
-		_, err := tx.Exec(ctx, sql, id, u.ID)
-		return err
-	})
-	if err != nil {
-		m.dropBlobIfUnusedLocked(ctx, b.SHA256)
-	}
-	libMu.Unlock()
 	if err != nil {
 		return err
 	}

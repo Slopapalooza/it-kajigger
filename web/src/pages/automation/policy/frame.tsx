@@ -293,10 +293,10 @@ export function ListSetting({ path, label, help, hint, placeholder, validate, em
   );
 }
 
-export function ScheduleSetting({ path, label, help, types }: { path: string; label: ReactNode; help?: ReactNode; types?: ScheduleType[] }) {
+export function ScheduleSetting({ path, label, help, types, offlineNote }: { path: string; label: ReactNode; help?: ReactNode; types?: ScheduleType[]; offlineNote?: string }) {
   return (
     <Setting<Schedule> path={path} label={label} help={help} describe={() => "a different schedule"}>
-      {(v, set, disabled) => <div className="w-full md:max-w-md"><ScheduleEditor value={v} onChange={set} disabled={disabled} types={types} /></div>}
+      {(v, set, disabled) => <div className="w-full md:max-w-md"><ScheduleEditor value={v} onChange={set} disabled={disabled} types={types} offlineNote={offlineNote} /></div>}
     </Setting>
   );
 }

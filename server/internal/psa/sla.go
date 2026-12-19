@@ -372,7 +372,10 @@ func (m *module) savePolicy(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	m.a.Audit(r, "update", "sla_policy", id, 0, "Saved an SLA policy")
+	// Policies apply to every client (no client of their own): the entry names the policy.
+	var policy string
+	_ = m.a.DB.QueryRow(ctx, `select name from sla_policies where id = $1`, id).Scan(&policy)
+	m.a.Audit(r, "update", "sla_policy", id, 0, "Saved the SLA policy "+policy)
 	m.resyncOpen(ctx, `sla_policy_id = $1`, id)
 	httpx.OK(w, map[string]any{"id": id})
 	return nil

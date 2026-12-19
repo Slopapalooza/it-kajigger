@@ -396,6 +396,15 @@ func TestFileLibrary(t *testing.T) {
 		"files":[{"file_id":%d,"version_id":%d,"name":"x","path":"C:\\msp it\\Library\\x","state":"present","sources":["policy","bogus"],
 			"checked_at":"2026-12-16T10:00:00Z","signature":{"status":"valid","signer":"CN=Example"}},
 			{"file_id":999999999,"version_id":1,"state":"present"}],"foreign":["Library\\notes.txt"]}`, fileID, cur)
+	// A device of a client the file is not available to cannot set the version's signature (B-07).
+	connB := &agentConn{deviceID: devB, clientID: clientB, approved: true, version: "0.1.38", caps: map[string]bool{"file_library": true}}
+	forged := strings.Replace(report, `"signer":"CN=Example"`, `"signer":"CN=Forged"`, 1)
+	mustDo(t, m.ingestLibrary(ctx, connB, json.RawMessage(forged)))
+	var unset bool
+	mustDo(t, a.DB.QueryRow(ctx, `select signature is null from library_versions where id = $1`, cur).Scan(&unset))
+	if !unset {
+		t.Fatal("a device outside the file's scope set its signature")
+	}
 	mustDo(t, m.ingestLibrary(ctx, connA, json.RawMessage(report)))
 	report2 := strings.Replace(report, `"status":"valid","signer":"CN=Example"`, `"status":"unsigned","signer":""`, 1)
 	mustDo(t, m.ingestLibrary(ctx, connA, json.RawMessage(report2)))

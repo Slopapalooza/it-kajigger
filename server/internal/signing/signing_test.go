@@ -76,7 +76,13 @@ func helloExe(t *testing.T) string {
 	return helloPath
 }
 
+// guardedTimestampTransport is the transport timestamp requests use in production. The tests' timestamp services
+// listen on loopback, which it refuses, so the other tests run with a plain transport
+// (TestTimestampRefusesInternalAddresses checks the guarded one).
+var guardedTimestampTransport = timestampTransport
+
 func TestMain(m *testing.M) {
+	timestampTransport = http.DefaultTransport
 	code := m.Run()
 	if helloPath != "" {
 		_ = os.RemoveAll(filepath.Dir(helloPath))

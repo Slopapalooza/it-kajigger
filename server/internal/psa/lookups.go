@@ -10,10 +10,10 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -386,19 +386,105 @@ type certInfo struct {
 	PublicKey string    `json:"public_key"` // leaf certificate, PEM
 }
 
-// fetchCertificate connects to host:port and reads the certificate the server presents.
-func fetchCertificate(ctx context.Context, host string, port int) (*certInfo, error) {
+// Why a certificate could not be read. The messages are fixed: the raw dial error would tell a caller which ports
+// on which hosts are open, closed, or filtered.
+var (
+	errCertReserved = errors.New("the host is this server itself or a reserved address, which is never checked")
+	errCertInternal = errors.New("the host is on an internal network address; an administrator can allow internal " +
+		"hosts under Administration › Settings › Documentation")
+	errCertNoHost  = errors.New("the host name could not be found in DNS")
+	errCertConnect = errors.New("no certificate could be read: the connection failed or timed out, or the service there does not use TLS")
+)
+
+// certAddressAllowed says whether the server may connect to ip to read a certificate. Loopback, link-local
+// (cloud metadata services included), multicast, and unspecified addresses never are; private and shared ranges
+// only when internal hosts are allowed.
+func certAddressAllowed(ip netip.Addr, internal bool) error {
+	ip = ip.Unmap()
+	switch {
+	case !ip.IsValid(), ip.IsLoopback(), ip.IsUnspecified(), ip.IsLinkLocalUnicast(), ip.IsLinkLocalMulticast(),
+		ip.IsInterfaceLocalMulticast(), ip.IsMulticast(), ip.Is4() && (ip.As4()[0] == 0 || ip == netip.AddrFrom4([4]byte{255, 255, 255, 255})):
+		return errCertReserved
+	case ip.IsPrivate(), cgnatRange.Contains(ip), benchmarkRange.Contains(ip):
+		if !internal {
+			return errCertInternal
+		}
+	}
+	return nil
+}
+
+var (
+	cgnatRange     = netip.MustParsePrefix("100.64.0.0/10")
+	benchmarkRange = netip.MustParsePrefix("198.18.0.0/15")
+)
+
+// certLookup resolves host for a certificate check; a test replaces it.
+var certLookup = func(ctx context.Context, host string) ([]netip.Addr, error) {
+	return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+}
+
+// certAddresses resolves host and keeps the addresses the server may connect to.
+func certAddresses(ctx context.Context, host string, internal bool) ([]netip.Addr, error) {
+	var ips []netip.Addr
+	if ip, err := netip.ParseAddr(host); err == nil {
+		ips = []netip.Addr{ip}
+	} else if ips, err = certLookup(ctx, host); err != nil || len(ips) == 0 {
+		return nil, errCertNoHost
+	}
+	var allowed []netip.Addr
+	var refused error
+	for _, ip := range ips {
+		if err := certAddressAllowed(ip, internal); err != nil {
+			if refused == nil || err == errCertReserved {
+				refused = err
+			}
+			continue
+		}
+		allowed = append(allowed, ip.Unmap())
+	}
+	if len(allowed) == 0 {
+		return nil, refused
+	}
+	return allowed, nil
+}
+
+// internalCertHosts reports whether an administrator allows certificate checks on internal addresses (setting
+// "certificates", internal_hosts).
+func (m *module) internalCertHosts(ctx context.Context) bool {
+	var v struct {
+		InternalHosts bool `json:"internal_hosts"`
+	}
+	_, _ = m.a.GetSetting(ctx, "certificates", &v)
+	return v.InternalHosts
+}
+
+// fetchCertificate connects to host:port and reads the certificate the server presents. It connects only to an
+// address it checked (so a name cannot resolve to another address between the check and the connection).
+func fetchCertificate(ctx context.Context, host string, port int, internal bool) (*certInfo, error) {
 	ctx, cancel := context.WithTimeout(ctx, lookupTimeout)
 	defer cancel()
+	addrs, err := certAddresses(ctx, host, internal)
+	if err != nil {
+		return nil, err
+	}
+	serverName := host
+	if _, err := netip.ParseAddr(host); err == nil {
+		serverName = ""
+	}
 	dialer := &tls.Dialer{
 		NetDialer: &net.Dialer{Timeout: lookupTimeout},
 		// Verification is off deliberately: the point is to document expired, self-signed, and legacy
 		// certificates too. Nothing is sent over the connection.
-		Config: &tls.Config{ServerName: host, InsecureSkipVerify: true, MinVersion: tls.VersionTLS10},
+		Config: &tls.Config{ServerName: serverName, InsecureSkipVerify: true, MinVersion: tls.VersionTLS10},
 	}
-	conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(port)))
+	var conn net.Conn
+	for _, ip := range addrs {
+		if conn, err = dialer.DialContext(ctx, "tcp", netip.AddrPortFrom(ip, uint16(port)).String()); err == nil {
+			break
+		}
+	}
 	if err != nil {
-		return nil, err
+		return nil, errCertConnect
 	}
 	defer conn.Close()
 	certs := conn.(*tls.Conn).ConnectionState().PeerCertificates
@@ -455,7 +541,7 @@ func (m *module) previewCertificate(w http.ResponseWriter, r *http.Request) erro
 	if p < 1 || p > 65535 {
 		return httpx.BadRequest("port must be between 1 and 65535")
 	}
-	info, err := fetchCertificate(r.Context(), host, int(p))
+	info, err := fetchCertificate(r.Context(), host, int(p), m.internalCertHosts(r.Context()))
 	if err != nil {
 		return &httpx.Error{Status: http.StatusBadGateway, Code: "lookup_failed",
 			Message: fmt.Sprintf("could not read a certificate from %s:%d: %v", host, p, err)}
@@ -495,7 +581,7 @@ func (m *module) refreshCertificate(ctx context.Context, id int64) error {
 	if host == nil || *host == "" {
 		return httpx.BadRequest("this certificate has no domain to check")
 	}
-	info, err := fetchCertificate(ctx, *host, port)
+	info, err := fetchCertificate(ctx, *host, port, m.internalCertHosts(ctx))
 	if err != nil {
 		_, err = m.a.DB.Exec(ctx, `update certificates set last_error = $2, last_checked_at = now() where id = $1`, id, err.Error())
 		return err

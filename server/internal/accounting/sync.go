@@ -167,7 +167,7 @@ func synced(ctx context.Context, a *app.App, provider, entity string, id int64, 
 			external_number = coalesce(excluded.external_number, accounting_sync.external_number),
 			hash = coalesce(excluded.hash, accounting_sync.hash), warning = excluded.warning,
 			local_updated_at = coalesce(excluded.local_updated_at, accounting_sync.local_updated_at),
-			error = null, missing = null, attempts = 0, next_try_at = null, synced_at = now(), updated_at = now()`,
+			error = null, missing = null, attempts = 0, next_try_at = null, sending_at = null, synced_at = now(), updated_at = now()`,
 		provider, entity, id, status, nullIf(extID), nullIf(extNumber), nullIf(hash), nullIf(warning), localUpdated)
 	return err
 }
@@ -217,7 +217,8 @@ func (w *work) count() int {
 }
 
 // due is a record never sent, or one that failed and is due for a retry.
-const due = `(s.local_id is null or (s.status = 'failed' and s.next_try_at <= now()))`
+// A record marked in flight (QuickBooks Desktop, sending_at) is never due: its answer is awaited or looked up first.
+const due = `(s.local_id is null or (s.status = 'failed' and s.next_try_at <= now() and s.sending_at is null))`
 
 func pending(ctx context.Context, a *app.App, provider string, cfg *Settings, limit int) (*work, error) {
 	w := &work{}
@@ -242,7 +243,7 @@ func pending(ctx context.Context, a *app.App, provider string, cfg *Settings, li
 	if w.Invoices, err = ids(`select i.id from invoices i
 		left join accounting_sync s on s.provider = $1 and s.entity = 'invoice' and s.local_id = i.id
 		where i.status not in ('draft', 'void') and i.issue_date >= $2::text::date and `+skippedClient("i.client_id")+`
-			and (s.local_id is null or `+update+` or (s.status = 'failed' and s.next_try_at <= now()))
+			and (s.local_id is null or `+update+` or (s.status = 'failed' and s.next_try_at <= now() and s.sending_at is null))
 		order by i.id limit $3`, provider, from, limit); err != nil {
 		return nil, err
 	}
@@ -278,7 +279,7 @@ func pending(ctx context.Context, a *app.App, provider string, cfg *Settings, li
 		if w.Purchases, err = ids(`select p.id from purchases p
 			left join accounting_sync s on s.provider = $1 and s.entity = 'purchase' and s.local_id = p.id
 			where p.status in ('ordered', 'received') and coalesce(p.order_date, p.created_at::date) >= $2::text::date and `+skippedVendor+`
-				and (s.local_id is null or `+updateP+` or (s.status = 'failed' and s.next_try_at <= now()))
+				and (s.local_id is null or `+updateP+` or (s.status = 'failed' and s.next_try_at <= now() and s.sending_at is null))
 			order by p.id limit $3`, provider, from, limit); err != nil {
 			return nil, err
 		}

@@ -75,6 +75,12 @@ func (m *module) afterScript(ctx context.Context, deviceID, jobID int64, source 
 	if err != nil {
 		slog.Warn("apply custom fields from a script", "job", jobID, "err", err)
 	}
+	// Secret field values the script printed are not kept in the stored output (review A2-33).
+	if masked, changed, err := fields.MaskSecrets(ctx, m.a, deviceID, res.Output); err != nil {
+		slog.Warn("mask secret custom fields in a script's output", "job", jobID, "err", err)
+	} else if changed {
+		res.Output, res.Masked = masked, true
+	}
 	if res.Masked {
 		_, _ = m.a.DB.Exec(ctx, `update jobs set output = $2 where id = $1`, jobID, res.Output)
 	}

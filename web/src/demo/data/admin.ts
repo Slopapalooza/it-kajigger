@@ -630,7 +630,7 @@ export function register() {
   on("POST", "/rmm/notification-channels/:id/test", () => { throw unavailable("Sending test notifications"); });
 
   get("/sso/settings", () => ({
-    config: { enabled: false, issuer: "", client_id: "", label: "", allowed_domains: [], auto_create: false, default_role_id: 0, password_login: "all", mfa_acr_values: [] },
+    config: { enabled: false, issuer: "", client_id: "", label: "", allowed_domains: [], auto_create: false, default_role_id: 0, password_login: "all", mfa_acr_values: [], username_as_email: false },
     has_client_secret: false, callback_url: `${PUBLIC_URL}/api/v1/auth/sso/callback`, start_url: `${PUBLIC_URL}/api/v1/auth/sso/start`,
   }));
   on("POST", "/sso/test", () => { throw unavailable("Testing an identity provider"); });

@@ -237,6 +237,8 @@ func (e *crossEnv) techmodeWorld() {
 		"lease_uid text, deadline timestamptz, presence_lost_at timestamptz", []any{crossTechmodeUID, crossNow.Add(time.Hour), nil})
 	f.on(`select coalesce(r.requester_sid, ''), coalesce(r.logon_id, ''), r.session_id, t.items from jit_techmode_leases t`,
 		"sid text, logon text, session_id int4, items text[]", []any{crossSID, crossLogon, int32(1), []string{"c-3", "c-4", "c-5"}})
+	// Started by the technician who confirms the launches.
+	f.on(`select technician_id from jit_techmode_leases where id`, "technician_id int8", []any{crossTechID})
 }
 
 // challenge answers the QR sign-in challenge id for surface (logon or unlock), approved by the technician.

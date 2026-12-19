@@ -287,7 +287,7 @@ export default function Policies() {
                           <td className="hidden px-3 py-2.5 whitespace-nowrap text-ink-600 xl:table-cell"><Tooltip content={fmtDateTime(p.updated_at)}><span>{timeAgo(p.updated_at)}</span></Tooltip></td>
                           <td className="px-3 py-2.5">
                             {canWrite
-                              ? <Switch checked={p.enabled} disabled={busy === p.id} onChange={(v) => void toggle(p, v)} />
+                              ? <Switch checked={p.enabled} disabled={busy === p.id} ariaLabel={`Policy ${p.name}`} onChange={(v) => void toggle(p, v)} />
                               : <Badge tone={p.enabled ? "green" : "gray"}>{p.enabled ? "Enabled" : "Disabled"}</Badge>}
                           </td>
                           <td className="px-3 py-2.5 text-right">

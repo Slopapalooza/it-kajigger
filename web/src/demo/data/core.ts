@@ -172,7 +172,7 @@ const permissions = [
   {"key": "canned_replies.manage", "group": "Service desk", "label": "Manage shared canned replies", "help": "Create, change, and archive the canned replies every technician can insert. Anyone who works on tickets keeps personal ones.", "write": true},
   {"key": "billing.view", "group": "Billing", "label": "View billing", "help": "Invoices, payments, quotes, agreements, unbilled work, and purchases.", "write": false},
   {"key": "billing.edit", "group": "Billing", "label": "Manage billing", "help": "Create and send invoices and quotes, record payments and refunds, manage agreements and purchases.", "write": true},
-  {"key": "clients.edit", "group": "Clients", "label": "Manage clients", "help": "Create, edit, and archive clients. Creating clients needs access to all clients.", "write": true},
+  {"key": "clients.edit", "group": "Clients", "label": "Manage clients", "help": "Create, edit, and archive clients, and give contacts access to the client portal. Creating clients needs access to all clients.", "write": true},
   {"key": "docs.view", "group": "Documentation", "label": "View documentation", "help": "Contacts, vendors, knowledge base, files, domains, certificates, and licenses.", "write": false},
   {"key": "docs.edit", "group": "Documentation", "label": "Edit documentation", "help": "Change those records.", "write": true},
   {"key": "credentials.view", "group": "Documentation", "label": "See credentials", "help": "The list of stored credentials, without their secrets.", "write": false},

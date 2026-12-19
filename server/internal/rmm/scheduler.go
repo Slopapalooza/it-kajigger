@@ -9,7 +9,9 @@ import (
 	"kajigger/internal/retention"
 )
 
-// runWorkers drives everything time-based: offline detection, schedules, job expiry, and pruning.
+// runWorkers drives everything time-based: offline detection, schedules, job expiry, and pruning. Offline detection
+// and the schedules, whose work grows with the number of devices, run on their own tickers, so a long pass over a
+// large fleet does not hold up job expiry, held jobs, and each other (review D1-15).
 func (m *module) runWorkers(ctx context.Context) {
 	// Nothing is connected right after a restart.
 	if _, err := m.a.DB.Exec(ctx, `update devices set online = false where online`); err != nil {
@@ -18,6 +20,14 @@ func (m *module) runWorkers(ctx context.Context) {
 	if err := m.seedDefaults(ctx); err != nil {
 		slog.Warn("seed RMM defaults", "err", err)
 	}
+	go m.every(ctx, "offline check", 30*time.Second, func() { m.checkOffline(ctx) })
+	go m.every(ctx, "schedules", time.Minute, func() {
+		// Before the schedules, so an install window that opens now includes the updates approved now.
+		if _, err := m.approveWaitingPatches(ctx); err != nil {
+			slog.Warn("approve waiting updates", "err", err)
+		}
+		m.runSchedules(ctx)
+	})
 	tick := time.NewTicker(30 * time.Second)
 	defer tick.Stop()
 	n := 0
@@ -32,18 +42,10 @@ func (m *module) runWorkers(ctx context.Context) {
 		}
 		n++
 		m.safely("housekeeping", func() { m.housekeeping(ctx) })
-		m.safely("offline check", func() { m.checkOffline(ctx) })
 		m.safely("held jobs", func() { m.dispatchHeld(ctx) })
 		m.safely("remote sessions", func() { m.sweepRemoteSessions(ctx) })
 		m.safely("ghost shell", func() { m.sweepGhost(ctx) })
 		if n%2 == 0 {
-			// Before the schedules, so an install window that opens now includes the updates approved now.
-			m.safely("waiting updates", func() {
-				if _, err := m.approveWaitingPatches(ctx); err != nil {
-					slog.Warn("approve waiting updates", "err", err)
-				}
-			})
-			m.safely("schedules", func() { m.runSchedules(ctx) })
 			m.safely("agent updates", func() { m.sweepUpdates(ctx) })
 			m.safely("backups", func() { m.backupTick(ctx) })
 		}
@@ -57,6 +59,24 @@ func (m *module) runWorkers(ctx context.Context) {
 		if n%120 == 2 {
 			m.safely("email certificates", func() { m.checkMailCertificates(ctx) })
 		}
+	}
+}
+
+// every runs fn on its own ticker until ctx ends, skipping ticks in maintenance mode. A pass that takes longer than
+// the interval delays only its own next pass.
+func (m *module) every(ctx context.Context, what string, interval time.Duration, fn func()) {
+	tick := time.NewTicker(interval)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+		if m.a.Maint.Active() {
+			continue
+		}
+		m.safely(what, fn)
 	}
 }
 
@@ -89,10 +109,16 @@ func (m *module) housekeeping(ctx context.Context) {
 			m.recomputeHealth(ctx, id)
 		}
 	}
+	// A job sent to a device that is gone without the agent saying it started (written into a connection that was
+	// already dead) goes back in the queue, so it waits for the device until it expires like any queued job, instead
+	// of timing out (review D1-12). Reconnecting does the same (requeueLost).
+	_, _ = m.a.DB.Exec(ctx, `update jobs set status = 'queued', sent_at = null
+		where status = 'sent' and started_at is null and sent_at < now() - interval '2 minutes' and not (device_id = any($1))`, ids)
 	_, _ = m.a.DB.Exec(ctx, `update jobs set status = 'expired', finished_at = now(), error = 'the device did not come online before the job expired'
 		where status = 'queued' and expires_at < now()`)
-	_, _ = m.a.DB.Exec(ctx, `update jobs set status = 'timeout', finished_at = now(), error = 'no result was received from the agent'
-		where status in ('sent','running') and coalesce(started_at, sent_at) < now() - make_interval(secs => timeout_seconds + 900)`)
+	// A late final result for one of these is still accepted (onJobUpdate, jobLostError).
+	_, _ = m.a.DB.Exec(ctx, `update jobs set status = 'timeout', finished_at = now(), error = $1
+		where status in ('sent','running') and coalesce(started_at, sent_at) < now() - make_interval(secs => timeout_seconds + 900)`, jobLostError)
 	// Maintenance windows that ended.
 	_, _ = m.a.DB.Exec(ctx, `update devices set maintenance_until = null, maintenance_reason = null where maintenance_until < now()`)
 }
@@ -138,8 +164,9 @@ func (t *scheduledTask) matches(deviceID, clientID int64) bool {
 	return false
 }
 
-// runSchedules creates the jobs that are due on each connected device. Offline devices are skipped; when
-// they reconnect, runs missed within the last day are made up (see Schedule.Due).
+// runSchedules creates the jobs that are due on each connected device. Offline devices are skipped; when they
+// reconnect, a script or task run they missed is made up once (Schedule.Due), but a missed install window only
+// within a day of its time (Schedule.DueNear), so updates do not install and restart a device in working hours.
 func (m *module) runSchedules(ctx context.Context) {
 	var tasks []scheduledTask
 	rows, err := m.a.DB.Query(ctx, `select id, name, script_id, run_as, schedule, variables, targets from scheduled_tasks where enabled`)
@@ -207,14 +234,16 @@ func (m *module) runSchedules(ctx context.Context) {
 		srows.Close()
 		// claim records the run before queuing. It succeeds only while the stored last run is still the one read
 		// above, so a second tick (or a second server on the same database) cannot queue the same occurrence again.
+		// It stores the same clock reading Due was given: the database's clock may run behind this server's, and a
+		// stored time before the occurrence would make it due again on the next tick (review D1-14).
 		claim := func(key string) bool {
 			var prev *time.Time
 			if t, ok := state[key]; ok {
 				prev = &t
 			}
-			tag, err := m.a.DB.Exec(ctx, `insert into schedule_state(device_id, item_key, last_run_at) values($1,$2,now())
-				on conflict (device_id, item_key) do update set last_run_at = now()
-				where schedule_state.last_run_at is not distinct from $3`, d.id, key, prev)
+			tag, err := m.a.DB.Exec(ctx, `insert into schedule_state(device_id, item_key, last_run_at) values($1,$2,$4)
+				on conflict (device_id, item_key) do update set last_run_at = $4
+				where schedule_state.last_run_at is not distinct from $3`, d.id, key, prev, now)
 			return err == nil && tag.RowsAffected() > 0
 		}
 		runScript := func(key string, scriptID int64, name, runAs string, vars map[string]string, source string) {
@@ -271,11 +300,11 @@ func (m *module) runSchedules(ctx context.Context) {
 				_, _ = m.createJob(ctx, jobSpec{DeviceID: d.id, Kind: "patch_scan", Name: "Scan for updates", Source: "policy",
 					SourceRef: "patch_scan", Timeout: 3600, ExpiresIn: 12 * time.Hour})
 			}
-			if p.InstallSchedule.Type != "" && p.InstallSchedule.Due(now, state["patch_install"], loc) && claim("patch_install") {
+			if p.InstallSchedule.Type != "" && p.InstallSchedule.DueNear(now, state["patch_install"], loc) && claim("patch_install") {
 				_, _ = m.installApproved(ctx, d.id, ep, "policy", 0, true, false, []int64{})
 			}
 		}
-		if tp := ep.Cfg.ThirdParty; tp.Enabled && tp.Schedule.Type != "" && tp.Schedule.Due(now, state["software_upgrade"], loc) && claim("software_upgrade") {
+		if tp := ep.Cfg.ThirdParty; tp.Enabled && tp.Schedule.Type != "" && tp.Schedule.DueNear(now, state["software_upgrade"], loc) && claim("software_upgrade") {
 			_, _ = m.installApproved(ctx, d.id, ep, "policy", 0, false, true, []int64{})
 		}
 	}

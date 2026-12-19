@@ -9,6 +9,7 @@ package psa
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -173,36 +174,76 @@ func (m *module) portalStatus(w http.ResponseWriter, r *http.Request) error {
 
 // ---------------------------------------------------------------- sign-in
 
-// portalLimiter throttles link requests and password attempts per address and IP.
+// portalLimiter throttles link requests and password attempts per address and IP. Keys are SHA-256 digests (32
+// bytes), so no caller-chosen string is kept in memory, and the map holds at most portalLimiterMaxKeys of them.
 var portalLimiter = struct {
 	sync.Mutex
-	hits map[string][]time.Time
+	hits  map[string][]time.Time
+	swept time.Time
 }{hits: map[string][]time.Time{}}
 
+const (
+	portalLimiterMaxKeys = 100_000
+	portalLimiterKeep    = time.Hour // the longest window any caller uses
+	// portalMaxEmailLen is the longest email address accepted for sign-in (the limit of an address in mail).
+	portalMaxEmailLen = 254
+)
+
+// portalThrottled counts an attempt for key and reports whether it is over max within window. Keys not seen for an
+// hour are forgotten. When the map is full of keys that are still counting, a new key is refused (as throttled)
+// rather than making room by forgetting counts an attacker built up.
 func portalThrottled(key string, max int, window time.Duration) bool {
+	sum := sha256.Sum256([]byte(key))
+	k := string(sum[:])
 	portalLimiter.Lock()
 	defer portalLimiter.Unlock()
-	if len(portalLimiter.hits) > 5000 { // forget addresses not seen for an hour
-		old := time.Now().Add(-time.Hour)
-		for k, v := range portalLimiter.hits {
+	now := time.Now()
+	full := len(portalLimiter.hits) >= portalLimiterMaxKeys
+	if since := now.Sub(portalLimiter.swept); since > time.Minute || (full && since > time.Second) {
+		portalLimiter.swept = now
+		old := now.Add(-portalLimiterKeep)
+		for key, v := range portalLimiter.hits {
 			if len(v) == 0 || v[len(v)-1].Before(old) {
-				delete(portalLimiter.hits, k)
+				delete(portalLimiter.hits, key)
 			}
 		}
 	}
-	cut := time.Now().Add(-window)
-	kept := portalLimiter.hits[key][:0]
-	for _, t := range portalLimiter.hits[key] {
+	hits, seen := portalLimiter.hits[k]
+	if !seen && len(portalLimiter.hits) >= portalLimiterMaxKeys {
+		return true
+	}
+	cut := now.Add(-window)
+	kept := hits[:0]
+	for _, t := range hits {
 		if t.After(cut) {
 			kept = append(kept, t)
 		}
 	}
 	if len(kept) >= max {
-		portalLimiter.hits[key] = kept
+		portalLimiter.hits[k] = kept
 		return true
 	}
-	portalLimiter.hits[key] = append(kept, time.Now())
+	portalLimiter.hits[k] = append(kept, now)
 	return false
+}
+
+const (
+	portalLinksPerDay = 10
+	portalLinkGap     = 5 * time.Minute
+)
+
+// portalLinkAllowed decides whether a requested sign-in link is sent to a contact: at most portalLinksPerDay in 24
+// hours, and none while an unused link from the last portalLinkGap is still valid (it is most likely on its way). The
+// requester gets the same answer either way.
+func (m *module) portalLinkAllowed(ctx context.Context, contactID int64) (bool, error) {
+	var day, fresh int
+	err := m.a.DB.QueryRow(ctx, `select count(*) filter (where created_at > now() - interval '24 hours'),
+			count(*) filter (where used_at is null and expires_at > now() and created_at > now() - $2::text::interval)
+		from portal_tokens where contact_id = $1`, contactID, fmt.Sprintf("%d seconds", int(portalLinkGap.Seconds()))).Scan(&day, &fresh)
+	if err != nil {
+		return false, err
+	}
+	return day < portalLinksPerDay && fresh == 0, nil
 }
 
 // POST /portal/auth/request {email}: emails a sign-in link to a contact with portal access. The answer is the same
@@ -212,15 +253,15 @@ func (m *module) portalRequestLink(w http.ResponseWriter, r *http.Request) error
 	if err := httpx.Decode(r, &in); err != nil {
 		return err
 	}
+	if !loadPortalSettings(r.Context(), m).Enabled {
+		return httpx.Forbidden("the portal is not open")
+	}
 	email := strings.ToLower(strings.TrimSpace(in.Email))
-	if !validEmail(email) {
+	if len(email) > portalMaxEmailLen || !validEmail(email) {
 		return httpx.BadRequest("enter your email address")
 	}
 	if portalThrottled("link|"+email, 3, 15*time.Minute) || portalThrottled("ip|"+httpx.ClientIP(r), 10, 15*time.Minute) {
 		return &httpx.Error{Status: http.StatusTooManyRequests, Message: "too many requests; try again in a few minutes"}
-	}
-	if !loadPortalSettings(r.Context(), m).Enabled {
-		return httpx.Forbidden("the portal is not open")
 	}
 	var contactID int64
 	err := m.a.DB.QueryRow(r.Context(), `select k.id from contacts k join clients c on c.id = k.client_id
@@ -229,6 +270,14 @@ func (m *module) portalRequestLink(w http.ResponseWriter, r *http.Request) error
 		// Sent in the background, so a known address answers as fast as an unknown one.
 		ctx := context.WithoutCancel(r.Context())
 		go func() {
+			if ok, err := m.portalLinkAllowed(ctx, contactID); err != nil || !ok {
+				if err != nil {
+					slog.Warn("portal sign-in link not sent", "contact_id", contactID, "err", err)
+				} else {
+					slog.Info("portal sign-in link not sent: a recent link is unused, or the daily limit is reached", "contact_id", contactID)
+				}
+				return
+			}
 			if err := m.sendPortalLink(ctx, contactID, false); err != nil {
 				slog.Warn("portal sign-in link not sent", "contact_id", contactID, "err", err)
 			}
@@ -346,26 +395,34 @@ func (m *module) portalPasswordLogin(w http.ResponseWriter, r *http.Request) err
 	if err := httpx.Decode(r, &in); err != nil {
 		return err
 	}
-	email := strings.ToLower(strings.TrimSpace(in.Email))
-	key := "pw|" + httpx.ClientIP(r) + "|" + email
-	// Per address and IP, and per address from anywhere (an attacker rotating IPs). A blocked address can still sign
-	// in with an emailed link.
-	if portalThrottled(key, 6, 10*time.Minute) || portalThrottled("pwacct|"+email, 20, time.Hour) {
-		return &httpx.Error{Status: http.StatusTooManyRequests, Message: "too many failed sign-in attempts; try again in a few minutes"}
-	}
 	if !loadPortalSettings(r.Context(), m).Enabled {
 		return httpx.Forbidden("the portal is not open")
 	}
 	bad := &httpx.Error{Status: http.StatusUnauthorized, Code: "invalid_credentials", Message: "incorrect email or password"}
+	email := strings.ToLower(strings.TrimSpace(in.Email))
+	if len(email) > portalMaxEmailLen || !strings.Contains(email, "@") {
+		return bad // no contact has such an address
+	}
+	ip := httpx.ClientIP(r)
+	// Per address and IP, per address from anywhere (an attacker rotating IPs), and per IP across addresses (one
+	// caller trying many addresses). A blocked address can still sign in with an emailed link.
+	if portalThrottled("pw|"+ip+"|"+email, 6, 10*time.Minute) || portalThrottled("pwacct|"+email, 20, time.Hour) ||
+		portalThrottled("pwip|"+ip, 60, 10*time.Minute) {
+		return &httpx.Error{Status: http.StatusTooManyRequests, Message: "too many failed sign-in attempts; try again in a few minutes"}
+	}
 	var id int64
 	var hash *string
 	err := m.a.DB.QueryRow(r.Context(), `select k.id, k.portal_password_hash from contacts k join clients c on c.id = k.client_id
 		where lower(k.email::text) = $1 and k.portal_access and k.archived_at is null and c.archived_at is null order by k.is_primary desc, k.id limit 1`, email).Scan(&id, &hash)
 	if err != nil || hash == nil {
-		auth.VerifyPassword("$argon2id$v=19$m=65536,t=2,p=2$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", in.Password)
+		if err := auth.EqualizeTiming(r.Context(), in.Password); err != nil {
+			return err
+		}
 		return bad
 	}
-	if !auth.VerifyPassword(*hash, in.Password) {
+	if ok, err := auth.CheckPassword(r.Context(), *hash, in.Password); err != nil {
+		return err
+	} else if !ok {
 		return bad
 	}
 	if err := m.startPortalSession(w, r, id); err != nil {
@@ -485,7 +542,9 @@ func (m *module) portalTicket(w http.ResponseWriter, r *http.Request) error {
 		where r.ticket_id = $1 and r.kind = 'public' order by r.created_at, r.id`, id); err != nil {
 		return err
 	}
-	if t["attachments"], err = m.a.QueryMaps(ctx, `select id, name, mime, size, created_at from files where entity_type = 'ticket' and entity_id = $1 order by id`, id); err != nil {
+	// Internal attachments (sent with an internal note) stay with the technicians too.
+	if t["attachments"], err = m.a.QueryMaps(ctx, `select id, name, mime, size, created_at from files
+		where entity_type = 'ticket' and entity_id = $1 and not internal order by id`, id); err != nil {
 		return err
 	}
 	httpx.OK(w, t)
@@ -658,7 +717,7 @@ func (m *module) portalDownload(w http.ResponseWriter, r *http.Request) error {
 	p := portalFrom(r.Context())
 	var ok bool
 	if err := m.a.DB.QueryRow(r.Context(), `select exists (select 1 from files f join tickets t on t.id = f.entity_id
-			where f.id = $4 and f.entity_type = 'ticket' and `+portalTicketScope(p)+`)
+			where f.id = $4 and f.entity_type = 'ticket' and not f.internal and `+portalTicketScope(p)+`)
 		or exists (select 1 from files f join documents d on d.id = f.entity_id where f.id = $4 and f.entity_type = 'document'
 			and d.portal_visible and d.archived_at is null and (d.client_id is null or d.client_id = $2))`,
 		p.ContactID, p.ClientID, strings.ToLower(p.Email), id).Scan(&ok); err != nil {
@@ -667,7 +726,7 @@ func (m *module) portalDownload(w http.ResponseWriter, r *http.Request) error {
 	if !ok {
 		return httpx.NotFound("file")
 	}
-	return m.downloadFile(w, r)
+	return m.serveFile(w, r, id)
 }
 
 // ---------------------------------------------------------------- invoices, quotes, articles
@@ -750,16 +809,29 @@ func (m *module) portalInvite(w http.ResponseWriter, r *http.Request) error {
 		return httpx.Conflict("turn the portal on first (Administration › Client portal)")
 	}
 	var email *string
-	if err := m.a.DB.QueryRow(r.Context(), `update contacts set portal_access = true, updated_at = now() where id = $1 and archived_at is null returning email::text`, id).Scan(&email); err != nil {
+	var clientID int64
+	var grant contactPortal
+	var had bool
+	if err := m.a.DB.QueryRow(r.Context(), `with old as (select portal_access from contacts where id = $1)
+		update contacts set portal_access = true, updated_at = now() where id = $1 and archived_at is null
+		returning email::text, client_id, portal_role, is_billing, (select portal_access from old)`, id).
+		Scan(&email, &clientID, &grant.role, &grant.billing, &had); err != nil {
 		return notFound(err, "contact")
 	}
 	if email == nil || !strings.Contains(*email, "@") {
+		if !had {
+			_, _ = m.a.DB.Exec(r.Context(), `update contacts set portal_access = false where id = $1`, id)
+		}
 		return httpx.BadRequest("the contact has no email address")
+	}
+	grant.access, grant.email = true, *email
+	if !had {
+		m.a.Audit(r, "portal_grant", "contact", id, clientID, portalGrantSummary(grant))
 	}
 	if err := m.sendPortalLink(r.Context(), id, true); err != nil {
 		return httpx.BadRequest("the invitation could not be sent: " + err.Error())
 	}
-	m.a.Audit(r, "invite", "contact", id, 0, "Invited to the client portal")
+	m.a.Audit(r, "invite", "contact", id, clientID, "Invited to the client portal: sign-in link sent to "+*email)
 	httpx.OK(w, map[string]any{"ok": true, "to": *email})
 	return nil
 }

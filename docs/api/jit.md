@@ -42,8 +42,8 @@ revocation is "sent", not "done", until the device reports the lease closed, and
   `face`), since a single method such as `otp` or a security key is one factor; or an `acr` that is a standard
   multifactor value (OpenID PAPE `multi-factor`) or one listed in the single sign-on setting `mfa_acr_values`. Single
   sign-on without such a claim does not count, even when the provider enforced MFA without saying so. Setting up or enabling an authenticator (`POST /me/totp/setup`, `/me/totp/enable`)
-  needs the account password in the body (`{password}`) for a technician with any admin access permission (`403 code
-  password_required` otherwise).
+  needs the account password in the body (`{password}`) from every technician who has one (`403 code
+  password_required` otherwise); a technician with an admin access permission and no password cannot add one.
 - A technician suspended from admin access gets `403` on every JIT write except `POST /jit/emergency` with
   `action: halt`, and cannot lift their own suspension.
 - Right before it signs, the grant issuer checks again: the approver's permission, client access, and suspension; the
@@ -128,7 +128,8 @@ or the server had to shorten it (it keeps up to 4096 bytes, the broker's limit);
 is marked `needs_security`, and only a technician with `jit.security` (who sees `arguments.exact`) can approve it.
 
 **Request detail** adds: `local_id, logon_id, session_id, manifest_digest, params, reason, ticket_ref` (what the user
-typed), `ticket_id, ticket_number, ticket_subject, evidence` (`docs/jit-admin.md` section 5.1; without `jit.security`,
+typed), `ticket_id, ticket_number, ticket_subject` (number and subject null without `tickets.view`), `evidence`
+(`docs/jit-admin.md` section 5.1; without `jit.security`,
 `arguments.exact` is removed and `arguments.exact_hidden: true` is set), `trace` (below), `eval_result`
 (`{action, reason_code, user_message, rule_id, rule_revision, max_seconds, child_policy, required_enforcement, flags}`),
 `local_decision, user_message, decision_id, cooldown_until, linked_from, updated_at, device_serial, device_folder_id,
@@ -144,7 +145,9 @@ and:
   redeemed_at, lease_uid, technician_id, aud, boot_id, created_at`. The signed statement is never returned.
 - `leases[]`: `id, lease_uid, kind, state, started_at, deadline, account, verified, outcome, no_record,
   revoke_requested_at, presence_lost_at, created_at, updated_at`.
-- `events[]`: `id, device_id, seq, kind, body, created_at` (the JIT events of this request; `body` as in `/jit/audit`).
+- `events[]`: `id, device_id, seq, kind, body, created_at` (the JIT events of this request recorded for its own device, the
+  newest 1,000, oldest first; `body` as in `/jit/audit`). A refused attempt whose envelope named a request of another
+  device is recorded with no request, the number it named in `data.claimed_request_id`.
   Task change receipts (broker `event` with `category: change_receipt`) appear as kind `task.change_receipt` with the
   receipt in `body.data.data`, linked by the `lease_id` or `local_id` the broker puts in the event's `data`.
 
@@ -157,7 +160,7 @@ Decisions: `approve` needs `minutes` between 1 and the evaluated maximum (defaul
 `needs_info` need `user_note` (shown to the user, plain text); `internal_note` stays in the portal. `deny` starts the
 denial cooldown for the same fingerprint (`denial_cooldown_s`). `needs_info` keeps the request waiting and sends the
 note to the user. Requests marked `needs_security` need `jit.security` for any decision; approving one whose
-`approve_needs_security` is true needs it too. `ticket_id` links a ticket of the same client;
+`approve_needs_security` is true needs it too. `ticket_id` links a ticket of the same client and needs `tickets.edit`;
 approvals, denials, and lease outcomes are added to it as internal notes (no arguments, credentials, or grants).
 Technician Mode requests (`techmode`, `techmode_launch`) can only be denied here (`action: deny`); they are started or
 confirmed from the device page (see Technician Mode).
@@ -167,7 +170,7 @@ confirmed from the device page (see Technician Mode).
 | Method | Path | Notes |
 |---|---|---|
 | GET | `/jit/leases` [view] | Filters `state` (comma list), `active=true` (starting, active, closing), `access=unverified` (`closure_unverified`: what the summary's `closure_unverified` counts), `disposal=open` (disposal neither `complete` nor `not_required`), `kind` (`app, task, login, techmode`), `device_id`, `q` (host or device name, program, requester, technician, or exact lease ID). Sort `created_at` (default), `deadline`, `state`, `updated_at` |
-| GET | `/jit/leases/{id}` [view] | Row plus `process, children[]` (from lease reports and `child_process` events: `{pid, image, at}`), `outcome, revoke_reason, local_id, session_id, temp_account[] {sid, name, state, updated_at}, grants[] {id, type, state, execution_seconds, redeem_by, redeemed_at, created_at}, events[] {id, device_id, seq, kind, body, created_at}` (the lease's own events and its request's) |
+| GET | `/jit/leases/{id}` [view] | Row plus `process, children[]` (from lease reports and `child_process` events: `{pid, image, at}`), `outcome, revoke_reason, local_id, session_id, temp_account[] {sid, name, state, updated_at}, grants[] {id, type, state, execution_seconds, redeem_by, redeemed_at, created_at}, events[] {id, device_id, seq, kind, body, created_at}` (the lease's own events and its request's, the newest 1,000, oldest first) |
 | POST | `/jit/leases/{id}/revoke` [approve] | `{reason, urgent}` → `{id, lease_uid, revoke_sent, note}`. For a lease that is `starting`, `active`, `closing`, or `closure_unverified`; a lease that is `access_closed`, or that was settled by the device's no-record answer, is `409 not_active`. The lease closes when the device reports it; offline devices get the revocation when they reconnect or their broker registers again. Revoking a `closure_unverified` lease asks the device again: it answers with the lease's current closure, or, when it has no record of the lease, with the short `no_record` report that closes it (below). A reconnect repeats that revocation only until the device next reports the lease. A revoke never softens or restarts one already asked (review W1GR-L1): an urgent one stays urgent (the device is sent `urgent: true` again), and the lease keeps its first `revoke_requested_at`, which the closure grace and the in-use count below run from; only a `closure_unverified` lease is asked from now. Audit `jit.revoke` and event `lease.revoke_requested` (with `data.state`, the lease's state when revoked, `data.urgent` as stored, and `data.asked_urgent` as asked) as for any revoke |
 | POST | `/jit/leases/{id}/renew` [approve for app and native leases; technician for sign-in and Technician Mode leases] | `{minutes}` (1-60) → `{id, decision_id, grant_state, requested_deadline}`. A task lease cannot be renewed (`409 grant_refused`): the broker renews no task run. The lease's `deadline` changes when the device reports it applied the renewal. Refused with `409 grant_refused` when it would end earlier than the current deadline, when the cumulative length (counted from when the server first heard of the lease, or started the Technician Mode lease) would pass the maximum (the lease row's `renew_max_deadline`: `app_max_s` for app and native leases, `login_max_s`, or `techmode_max_s`, each lowered to what the device acknowledged, and never past the original: for app and native leases the original decision's maximum, for a Technician Mode lease the maximum its Technician Mode lease was given when it started, `max_deadline`), when that original maximum cannot be read or a Technician Mode lease has no Technician Mode lease behind it, when current policy denies the program, or when the device lost presence. `409 admin_access_off` while the device's policy turns admin access off |
 
@@ -283,9 +286,9 @@ to resend for it; the device gets its `revoke` again each time it reports it.
 | PUT | `/jit/rules/{id}` [policy] | A Rule. Every edit makes a new working revision in `draft` (an unpublished revision it replaces becomes `superseded`; a published one stays in force until the new one is published). A rule cannot move to another client |
 | POST | `/jit/rules/{id}/submit` [policy] | `draft` → `in_review` |
 | POST | `/jit/rules/{id}/approve` [publish] | `{revision, content_hash}` (from GET) → `in_review` → approved. Anyone in `editor_ids` cannot approve. A different revision or hash is `409 stale_version`. Every item the rule names must exist (`409 missing_item`) and be one the reviewer can see, as `named_items` lists them (`409 hidden_item`); the same holds for publishing |
-| POST | `/jit/rules/{id}/publish` [publish] | `{revision, content_hash}` → puts the working revision in force (the previous one becomes `superseded`); `409 stale_version` as above. Automatic approval (`auto_approve`, `user_confirm`) for anything beyond one device (folder, client, global), and any rule with `overrides_rule_id`, must be approved by a second person (not in `editor_ids`) first. Approval and publication record the content hash (kind, adapter, `allowed`, client, and `techmode_only`) of every catalog item the rule names. For rules that grant automatically (`auto_approve`, `user_confirm`), editing such an item takes the published rule out of force (evaluation and bundles) until a revision is approved and published against the new content. Restrictive rules (`deny`, `security_review`, `support_approval`) keep matching by item ID whatever the item holds; editing an item they name records `rule.items_changed` and sends a warning notification. `409 stale_version` when an item changed between approval and publication |
+| POST | `/jit/rules/{id}/publish` [publish] | `{revision, content_hash}` → puts the working revision in force (the previous one becomes `superseded`); `409 stale_version` as above. Automatic approval (`auto_approve`, `user_confirm`) for anything beyond one device (folder, client, global), a device rule whose `match` is already published as an automatic device rule, without a second person, on 2 other devices of the client, and any rule with `overrides_rule_id`, must be approved by a second person (not in `editor_ids`) first. Approving and publishing are refused for API keys (`403`), like accepting a changed key, lifting a halt or suspension (`resume`, `resume_technician`), creating an exception, and changing guardrails or settings; halting, suspending, and blocking a digest stay open to them. Approval and publication record the content hash (kind, adapter, `allowed`, client, and `techmode_only`) of every catalog item the rule names. For rules that grant automatically (`auto_approve`, `user_confirm`), editing such an item takes the published rule out of force (evaluation and bundles) until a revision is approved and published against the new content. Restrictive rules (`deny`, `security_review`, `support_approval`) keep matching by item ID whatever the item holds; editing an item they name records `rule.items_changed` and sends a warning notification. `409 stale_version` when an item changed between approval and publication |
 | POST | `/jit/rules/{id}/archive` [policy; publish when it is published] | Takes the rule out of force |
-| POST | `/jit/rules/simulate` [policy] | `{rule: Rule}` (with `id` to replace that rule's published revision) → `{rule, devices[] {id, name, client_id, client_name, folder_id, jit_registered}, device_count, requests[] {request_id, device_id, client_id, display_name, state, created_at, original_result, effective_result, reason_code, changed, trace}, request_count, changed_count, needs_second_person, in_bundle}` over the last 90 days (at most 500 requests), evaluated with today's policy and fresh evidence |
+| POST | `/jit/rules/simulate` [policy] | `{rule: Rule}` (with `id` to replace that rule's published revision) → `{rule, devices[] {id, name, client_id, client_name, folder_id, jit_registered}, device_count, requests[] {request_id, device_id, client_id, display_name, state, created_at, original_result, effective_result, reason_code, changed, trace}, request_count, changed_count, needs_second_person, in_bundle}` over the last 90 days (at most 500 requests), evaluated with today's policy and fresh evidence. `403` for a scope the technician may not write rules for, as when saving the rule |
 
 Every step returns the rule as GET does. **Rule row**: `id, client_id, client_name, name, state (draft|in_review|
 published|archived), revision` (working), `published_revision, revision_state (draft|in_review|approved|published|
@@ -448,9 +451,9 @@ Deny elevation is not execution blocking.
 | POST | `/jit/devices/{id}/reject-key` [security] | `{key_id}` (must name the pending key) → as GET. Refuses a changed key: the registered key is trusted again (`approved`, unless it was revoked; `retired` when the module had retired its key before the new one arrived), and the rejected key never becomes pending again. It clears `first_use_after_retire`: after a rejected key, the next new key on a retired record waits for approval too |
 | POST | `/jit/devices/{id}/native-hold/clear` [security] | `{note}` (required) → as GET. Clears the hold a `native_mismatch` put on the device's native route (contract 2, "Native route hold" below). `409` when no hold is set. Audited (`jit.native_hold_clear`, with the note) and recorded as the event `native.hold_cleared` |
 | POST | `/jit/devices/{id}/techmode` [technician] | `{minutes, request_id?, items[], convenience}` → `{lease, grant_state, grant_refusal}`. Needs a waiting Technician Mode request (the user pressed the hotkey; default: the newest); `409 no_request` otherwise. `convenience` needs the client's `techmode_convenience_ok`. `409 admin_access_off` while the device's policy turns admin access off |
-| POST | `/jit/techmode/{lease_id}/launch` [technician] | `{item_id, params?}` (chosen in the portal; `params` validated against the item) or `{request_id}` (a palette proposal, kind `techmode_launch`) → `{decision_id, grant_state, grant_refusal}`. A portal launch becomes a request of its own (kind `techmode_launch`, `source: portal`) with a server-minted UUID `local_id`; its grant names that `local_id`, the lease, `operation.item_id` and `params`, and carries no `manifest_digest` (the broker binds it to the item). For an application item the grant names what the catalog holds: the item's pinned `sha256`, its exact `arguments`, and no `working_dir` (review C13). An application item without a pinned digest is refused at launch (`grant_state: refused`): the server has no digest to sign, so it is proposed from the palette instead. When the item's digest changed, or the item was turned off, between the launch and the broker's attempt, no grant is signed (`attempt_state` with `reason_code` `changed_artifact` or `policy_denied`). `409 admin_access_off` while the device's policy turns admin access off |
+| POST | `/jit/techmode/{lease_id}/launch` [technician] | `{item_id, params?}` (chosen in the portal; `params` validated against the item) or `{request_id}` (a palette proposal, kind `techmode_launch`) → `{decision_id, grant_state, grant_refusal}`. Only the technician who started the Technician Mode lease may launch in it (`403` otherwise); a technician with `jit.security` may take it over, which the audit entry and the `techmode.launch_confirmed` event (`takeover: true`) record. A portal launch becomes a request of its own (kind `techmode_launch`, `source: portal`) with a server-minted UUID `local_id`; its grant names that `local_id`, the lease, `operation.item_id` and `params`, and carries no `manifest_digest` (the broker binds it to the item). For an application item the grant names what the catalog holds: the item's pinned `sha256`, its exact `arguments`, and no `working_dir` (review C13). An application item without a pinned digest is refused at launch (`grant_state: refused`): the server has no digest to sign, so it is proposed from the palette instead. When the item's digest changed, or the item was turned off, between the launch and the broker's attempt, no grant is signed (`attempt_state` with `reason_code` `changed_artifact` or `policy_denied`). `409 admin_access_off` while the device's policy turns admin access off |
 | GET | `/jit/qr/{challenge_id}` [technician] | `{challenge_id, client_id, client_name, device_id, device_name, hostname, asset, manufacturer, model, surface (logon|unlock), state (pending|approved|denied|expired|failed|canceled|account_created|credential_released|signed_in), expires_at, expires_in_s, created_at, match_code_length, match_code_required, attempts, attempts_left, default_minutes, max_minutes}`. Never the match code |
-| POST | `/jit/qr/{challenge_id}/approve` [technician] | `{match_code, minutes}` → `{challenge_id, state, grant_state, grant_refusal}`. Wrong code: 422; five wrong codes fail the challenge. Unlock: only the technician the temporary sign-in belongs to, or a technician with `jit.security` (recorded as `jit.qr_unlock_takeover` in the audit log); the unlock grant names the approving technician and carries `login.takeover: true` in that case |
+| POST | `/jit/qr/{challenge_id}/approve` [technician] | `{match_code, minutes}` → `{challenge_id, state, grant_state, grant_refusal}`. Wrong code: 422; five wrong codes fail the challenge. Unlock: only the technician the temporary sign-in belongs to, or a technician with `jit.security` (recorded as `jit.qr_unlock_takeover` in the audit log); the unlock grant names the approving technician and carries `login.takeover: true` in that case. The audit entry is written once the grant issuer has answered: `jit.qr_approve`, or `jit.qr_approve_refused` with the reason when no grant was issued (renewals, `jit.renew`, and Technician Mode starts, `jit.techmode_start`, are recorded the same way) |
 | POST | `/jit/qr/{challenge_id}/deny` [technician] | → `{challenge_id, state: denied}` |
 
 A challenge the device gave up is `canceled`: the device reports `login_state` `failed` only when the tile canceled it,
@@ -565,7 +568,8 @@ Event `kind` values (the `kind` filter matches a prefix, such as `lease` or `qr.
   qr.credential_released, qr.signed_in`
 - `broker.registered` (with `data.after_retire: true` for a new key trusted after a retire), `broker.key_changed,
   broker.key_approved, broker.key_rejected, broker.key_revoked, broker.retired, broker.retire_refused` (with
-  `data.reason`), `broker.unretired, broker.clock_rollback, broker.event`; `policy.issued`; `keys.rotated, keys.retired`
+  `data.reason`), `broker.unretired, broker.clock_rollback, broker.clock_behind` (the broker's `clock_behind` event: a policy arrived
+  issued more than 5 minutes ahead of its clock, `data.data.behind_s`), `broker.rate_dropped, broker.event`; `policy.issued`; `keys.rotated, keys.retired`
 - `rule.drafted, rule.changed, rule.submit, rule.approve, rule.publish, rule.archive, rule.items_bound, rule.items_unbound,
   rule.items_rehashed` (the upgrades under Rules), `rule.items_changed` (an item a restrictive rule names changed, or a catalog change touching it was refused or made); `catalog.saved,
   catalog.deleted`; `blocklist.profile_saved, blocklist.entry_saved, blocklist.entry_deleted`; `guardrails.changed`;
@@ -580,7 +584,27 @@ Event `kind` values (the `kind` filter matches a prefix, such as `lease` or `qr.
   is acknowledged and dropped (a `retire` is also recorded as refused).
 - Each device has a rate per envelope kind (per minute: `register` 10, `state` 30, `request` 60, `request_update` 120,
   `lease` 120, `login_challenge` 10, `login_state` 30, `techmode_request` 6, `event` 60, `retire` 6; unknown kinds share one
-  `other` bucket of 30); envelopes over it are neither stored nor acknowledged, so the broker resends them later.
+  `other` bucket of 30). Over it, an envelope that records work the server granted or the module's own lifecycle
+  (`register`, `retire`, `lease`, `login_state`, `attempt`, `attempt_update`, `grant_state`, and a `request` the broker
+  decided from signed policy) is neither stored nor acknowledged, so the broker resends it later; grants bound how many
+  of those a device sends. Any other kind over its rate (what a user of the device can drive: a `request`,
+  `techmode_request`, `login_challenge`, `request_update`, `native_attempt`, `event`, or `state`) is taken as seen,
+  acknowledged, and dropped, so it cannot hold up the ordered stream behind it (review B-29): a dropped `request` or
+  `techmode_request` is answered `request_state` `denied` `rate_limited`, a dropped `login_challenge`
+  `login_challenge_state` `refused` `rate_limited`, and the first drop of a device in 10 minutes is recorded as
+  `broker.rate_dropped` (`data.kind`, `data.seq`). A `register` signed by a key the server does not know takes from the
+  same `register` bucket.
+- What one device can make the server store is bounded, and what is over a bound is acknowledged and dropped, so the
+  broker's outbox moves on: at most 10,000 broker `event` envelopes (and 32 MiB of them) a day (UTC; counted in memory,
+  so a server restart starts the day over), then one warning alert for the day; at most 32 new leases a day that no
+  grant, request, or Technician Mode lease accounts for, and at most 128 open leases at once, past which a new lease is
+  told to end when open, not recorded, and raises the alert `jit:lease-cap`; Technician Mode requests at most
+  `request_rate_per_hour` per requester and 3 times that per device an hour, counted apart from other requests and
+  answered `denied` `rate_limited` past it. Device text that reaches an event is clipped first: the `data` of a broker
+  event is decoded and each string cut to 1,000 bytes, lease IDs, grant IDs, and timestamps that are not what the
+  contract says are cut to 64 and 40 bytes. An event whose stored body would hold a NUL character or an unpaired
+  surrogate (text JSON allows and PostgreSQL's `jsonb` refuses) has them removed first; event lists read the stored
+  text, so a row stored before that check cannot break them.
   Alerts raised from broker events use a fixed set of categories (`journal, cleanup, persistence, child_process,
   supervisor, service, integrity, clock, policy, rotation_refused, staging, account, native_process_watch_stopped, closure_mismatch, closure_unverified,
   journal_repaired, pipe_squatted, native_mismatch, envelope_too_large`,
@@ -638,10 +662,16 @@ Event `kind` values (the `kind` filter matches a prefix, such as `lease` or `qr.
   `scan.sha256` at all (review W1T3-N4, as the broker reads it), counts as no scan (`require_scan`, `deny_on_scan_unavailable`, a rule's clean-scan condition, and the `scan_unavailable` flag), except a
   detection, which still denies.
 - `request_state.user_message` is null when the request has no message of its own, so the device keeps its own text.
+- Device clock (review B-32): a `state` the approved broker sent online whose `clock.wall` is more than 5 minutes
+  behind the server's time raises the moderate alert `jit:clock_behind` (`data.behind_s`), and an online `state`
+  within 5 minutes resolves it. While the clock is that far behind, or the report was queued offline (`online` false;
+  an online one follows), a reported clock rollback gets no automatic revision: the rollback block stays until the
+  clock is right. A revision signed for any other reason still goes out, and the broker gives a policy issued more
+  than 5 minutes ahead of its clock no offline age.
 - The `halt` frame is only ever sent with `on: true`. A device that reports `halted` while no halt applies gets a new
   policy revision (at most once a minute).
 - Policy bundles are rebuilt when anything that applies changes, re-signed with a new revision at least every 8 hours,
-  after a reported clock rollback, and when a `state` reports a revision above the last one sent (a database restore),
+  after a clock rollback reported online by a device whose clock is not far behind (below), and when a `state` reports a revision above the last one sent (a database restore),
   and resent when a `state` reports an older revision (at most once a minute). A `state` that reports a revision above
   the last one sent marks the bundle in the same update that raises the revision sent, so if the pass that signs the
   new revision fails, the device is not counted current (review W1T3d4-N1). The worker marks a bundle signed 8 hours
@@ -989,7 +1019,7 @@ approved work starts without a second Yes.
 
 | Method | Path | Notes |
 |---|---|---|
-| GET | `/jit/capabilities` [view] | Filters `route`, `state`, `reason`, `client_id`. `{items[] {device_id, device_name, client_id, client_name, matrix_rev, proto, module_update_required, module_refusal, routes {<route>: {state, reason, adapter_rev, auto_rules, automatic {available, reason}}}, updated_at}, total, inactive_rules[] {rule_id, name, route, devices, reasons[]}}`. `501` until the capability work lands |
+| GET | `/jit/capabilities` [view] | Filters `route`, `state`, `reason`, `client_id`. `{items[] {device_id, device_name, client_id, client_name, matrix_rev, proto, module_update_required, module_refusal, routes {<route>: {state, reason, adapter_rev, auto_rules, automatic {available, reason}}}, updated_at}, total, inactive_rules[] {rule_id, name, route, devices, reasons[]}}`. For a technician limited to selected clients, a rule for every client is named only "A rule for all clients". `501` until the capability work lands |
 
 `automatic` is derived by the server, so a later contract that changes it needs no web release: `available` is true
 when the route is `certified` and automatic rules can approve on it, which is never for `technician_login` or

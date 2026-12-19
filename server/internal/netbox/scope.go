@@ -12,6 +12,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"kajigger/internal/access"
 	"kajigger/internal/app"
 	"kajigger/internal/httpx"
 )
@@ -122,6 +123,9 @@ type scope struct {
 	c        *Client
 	clientID int64 // 0 on global routes
 	tenant   int64 // 0 on global routes
+	// limited is set for a technician with access to selected clients: writes may then reference only this
+	// tenant's records and the shared catalog, and fields the guard cannot classify are refused.
+	limited bool
 }
 
 func (s *scope) clientScoped() bool { return s.tenant > 0 }
@@ -379,10 +383,19 @@ func (s *scope) guardRelations(ctx context.Context, t *ObjectType, body map[stri
 		}
 		target := relatedFor(t.Endpoint, field)
 		if target == nil {
+			if s.limited {
+				// NetBox may accept relations the map above does not name (and adds more with new versions).
+				if err := s.guardUnknownField(ctx, t, body, field, v); err != nil {
+					return err
+				}
+			}
 			continue
 		}
 		tt := byEndpoint[*target]
-		if tt == nil || tt.Scope == ScopeGlobal {
+		if tt == nil && s.limited {
+			return fieldError(field, "This field cannot be set by a technician with access to selected clients.")
+		}
+		if tt == nil || (tt.Scope == ScopeGlobal && !s.limited) {
 			continue // shared catalog records may be used by every client
 		}
 		values := []any{v}
@@ -420,7 +433,7 @@ func (s *scope) guardRef(ctx context.Context, field, contentType string, id int6
 		return fieldError(field, "This kind of object cannot be referenced here.")
 	}
 	if tt.Scope == ScopeGlobal {
-		return nil
+		return s.guardCatalogRef(ctx, field, tt, id)
 	}
 	owned, err := s.owns(ctx, tt, id)
 	if err != nil {
@@ -447,6 +460,243 @@ func (s *scope) guardRef(ctx context.Context, field, contentType string, id int6
 		}
 	}
 	return notFound
+}
+
+// guardCatalogRef allows a reference to a catalog record (a type with no tenant). Technicians with every client may
+// use any; one limited to selected clients only the shared catalog the access layer opens to them, plus a contact
+// already assigned to this tenant. Anything else would make NetBox name another client's record in its answer.
+func (s *scope) guardCatalogRef(ctx context.Context, field string, tt *ObjectType, id int64) error {
+	if !s.limited || access.NetBoxShared(tt.Endpoint) {
+		return nil
+	}
+	if tt.Endpoint == "tenancy/contacts" {
+		n, err := s.c.Count(ctx, "tenancy/contact-assignments", url.Values{"object_type": {tenantContentType},
+			"object_id": {s.tenantStr()}, "contact_id": {strconv.FormatInt(id, 10)}})
+		if err != nil {
+			return httpErr(err)
+		}
+		if n > 0 {
+			return nil
+		}
+	}
+	return fieldError(field, "Not found in this client's tenant.")
+}
+
+// guardUnknownField decides, for a technician limited to selected clients, a body field the relation map does not
+// name. NetBox's field metadata tells relations from values: a relation to an unknown target is refused, custom
+// fields that point at objects are checked like relations, and lists of nested objects are refused unless every
+// key of every entry is a value or a relation the map names.
+func (s *scope) guardUnknownField(ctx context.Context, t *ObjectType, body map[string]any, field string, v any) error {
+	refused := fieldError(field, "This field cannot be set from a client's page by a technician with access to selected clients.")
+	if field == "custom_fields" {
+		return s.guardCustomFields(ctx, t, v)
+	}
+	fields, err := s.c.meta(ctx, t.Endpoint)
+	if err != nil {
+		return httpErr(err)
+	}
+	var f *metaField
+	for i := range fields {
+		if fields[i].Name == field {
+			f = &fields[i]
+		}
+	}
+	if f == nil || f.ReadOnly {
+		return nil // NetBox ignores fields it does not take
+	}
+	// The id half of a generic pair needs its type with it; the pair is then checked together.
+	if base, ok := strings.CutSuffix(field, "_id"); ok {
+		for _, o := range fields {
+			if o.Name == base+"_type" {
+				if _, given := body[base+"_type"]; !given {
+					return fieldError(field, "Send "+base+"_type with it.")
+				}
+			}
+		}
+	}
+	switch {
+	case f.Type == "object":
+		return refused
+	case f.Type == "list" && (f.Child == "nested object" || f.Child == "field"):
+		list, _ := v.([]any)
+		for _, e := range list {
+			switch entry := e.(type) {
+			case []any:
+				continue // a value such as a VLAN ID range; references are ids or objects
+			case map[string]any:
+				for k, ev := range entry {
+					if err := s.guardNestedKey(ctx, f, field, k, ev); err != nil {
+						return err
+					}
+				}
+			default:
+				return refused // an id: its type is not known here
+			}
+		}
+	case f.Type == "field" && isIDValue(v):
+		return refused // a primary key relation: its target is not known here
+	}
+	return nil
+}
+
+// guardNestedKey checks one key of an entry in a list of nested objects (a front port's rear port mapping, for
+// example): a relation the map names is checked like any other, a key whose metadata says it holds a value passes,
+// and anything else that looks like a reference is refused.
+func (s *scope) guardNestedKey(ctx context.Context, f *metaField, field, key string, v any) error {
+	if v == nil {
+		return nil
+	}
+	refused := fieldError(field, "This field cannot be set from a client's page by a technician with access to selected clients.")
+	if target := relatedCommon[key]; target != "" {
+		tt := byEndpoint[target]
+		id, isID := asID(v)
+		if tt == nil || !isID {
+			return refused
+		}
+		return s.guardRef(ctx, field, tt.ContentType, id)
+	}
+	switch kind, known := f.ChildFields[key]; {
+	case !known || kind == "nested object":
+		if isRelationValue(v) {
+			return refused
+		}
+	case kind == "field":
+		if isIDValue(v) {
+			return refused
+		}
+	}
+	return nil
+}
+
+// isRelationValue reports whether v looks like a reference: an id, a list of ids, or a lookup object.
+func isRelationValue(v any) bool {
+	switch x := v.(type) {
+	case json.Number, float64, int, int64:
+		return true
+	case map[string]any:
+		return true
+	case []any:
+		for _, e := range x {
+			if isRelationValue(e) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isIDValue reports whether v is a number or a list of numbers: what a primary key relation takes. JSON data (an
+// object) is not.
+func isIDValue(v any) bool {
+	switch x := v.(type) {
+	case json.Number, float64, int, int64:
+		return true
+	case []any:
+		for _, e := range x {
+			if !isIDValue(e) {
+				return false
+			}
+		}
+		return len(x) > 0
+	}
+	return false
+}
+
+// guardCustomFields checks custom fields that hold objects (NetBox types object and multiobject) like any other
+// relation, for a technician limited to selected clients.
+func (s *scope) guardCustomFields(ctx context.Context, t *ObjectType, v any) error {
+	values, ok := v.(map[string]any)
+	if !ok {
+		return fieldError("custom_fields", "Must be an object of custom field values.")
+	}
+	defs, err := s.objectCustomFields(ctx)
+	if err != nil {
+		return httpErr(err)
+	}
+	for name, val := range values {
+		if val == nil {
+			continue
+		}
+		target, isObject := defs[name]
+		if !isObject {
+			continue
+		}
+		field := "custom_fields." + name
+		list, isList := val.([]any)
+		if !isList {
+			list = []any{val}
+		}
+		for _, e := range list {
+			if m, ok := e.(map[string]any); ok {
+				e = m["id"]
+			}
+			id, isID := asID(e)
+			if !isID {
+				return fieldError(field, "Must be the numeric id of an object that belongs to this client.")
+			}
+			if err := s.guardRef(ctx, field, target, id); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// objectCustomFields maps the names of custom fields that hold objects to the content type they hold, cached.
+func (s *scope) objectCustomFields(ctx context.Context) (map[string]string, error) {
+	const key = "extras/custom-fields\x00objects"
+	if v, ok := s.c.cache.get(key); ok {
+		return v.(map[string]string), nil
+	}
+	items, err := s.c.All(ctx, "extras/custom-fields", url.Values{"type": {"object", "multiobject"}}, 1000)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]string{}
+	for _, raw := range items {
+		var cf struct {
+			Name              string `json:"name"`
+			Type              any    `json:"type"`
+			RelatedObjectType any    `json:"related_object_type"`
+		}
+		if json.Unmarshal(raw, &cf) != nil || cf.Name == "" {
+			continue
+		}
+		typ := choiceOf(cf.Type)
+		if typ != "object" && typ != "multiobject" {
+			continue
+		}
+		out[cf.Name] = contentTypeOf(cf.RelatedObjectType) // "" when unknown: refused by guardRef
+	}
+	s.c.cache.set(key, out, metaTTL)
+	return out, nil
+}
+
+// choiceOf reads a NetBox choice ({value, label}) or a plain string.
+func choiceOf(v any) string {
+	switch x := v.(type) {
+	case string:
+		return x
+	case map[string]any:
+		s, _ := x["value"].(string)
+		return s
+	}
+	return ""
+}
+
+// contentTypeOf reads a content type as NetBox writes it: "dcim.device" or {app_label, model}.
+func contentTypeOf(v any) string {
+	switch x := v.(type) {
+	case string:
+		return x
+	case map[string]any:
+		app, _ := x["app_label"].(string)
+		model, _ := x["model"].(string)
+		if app != "" && model != "" {
+			return app + "." + model
+		}
+	}
+	return ""
 }
 
 // ---------------------------------------------------------------- lists

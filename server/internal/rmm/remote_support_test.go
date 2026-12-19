@@ -1,6 +1,7 @@
 package rmm
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -135,8 +136,12 @@ func TestSupportLimiter(t *testing.T) {
 			t.Fatalf("wrong code %d: blocked %v alert %v", i, blocked, alert)
 		}
 	}
-	if !g.blockedAddress("198.51.100.1", now) || g.allowCall("198.51.100.1", now) {
+	if !g.blockedAddress("198.51.100.1", now) {
 		t.Error("the address is not blocked")
+	}
+	// The block is for entering codes: the address's other calls go on (C-05).
+	if !g.allowCall("198.51.100.1", now) {
+		t.Error("a blocked address cannot make its other calls")
 	}
 	if g.blockedAddress("198.51.100.2", now) || !g.allowCall("198.51.100.2", now) {
 		t.Error("another address is blocked")
@@ -189,5 +194,86 @@ func TestSupportTokenNameNamesTheCompany(t *testing.T) {
 	}
 	if got := supportTokenName("Alex", "Evil\u202eCo"); got != "Alex at EvilCo" {
 		t.Fatalf("got %q", got)
+	}
+}
+
+// Code review 2026-12-18, C-04, C-05, C-07.
+func TestSupportLimiterReview(t *testing.T) {
+	now := time.Now()
+	// An IPv6 /64 is one address; IPv4 addresses are their own.
+	if a, b := supportAddress("2001:db8:1:2::1"), supportAddress("2001:db8:1:2:ffff::9"); a != b || a != "2001:db8:1:2::/64" {
+		t.Errorf("IPv6 /64: %q %q", a, b)
+	}
+	if supportAddress("2001:db8:1:3::1") == supportAddress("2001:db8:1:2::1") {
+		t.Error("two /64 networks share a count")
+	}
+	if supportAddress("198.51.100.1") == supportAddress("198.51.100.2") {
+		t.Error("two IPv4 addresses share a count")
+	}
+	var g supportLimiter
+	for i := 1; i <= supportBadPerAddress; i++ {
+		g.wrongCode(fmt.Sprintf("2001:db8:1:2::%x", i), now)
+	}
+	if !g.blockedAddress("2001:db8:1:2::abcd", now) {
+		t.Error("wrong codes from one /64 did not block it")
+	}
+
+	// C-05: a live request's calls are counted per request, not per address.
+	g = supportLimiter{}
+	for i := 0; i < supportCallsPerMinute; i++ {
+		g.allowCall("198.51.100.1", now)
+	}
+	if g.allowCall("198.51.100.1", now) {
+		t.Error("the address is not over its limit")
+	}
+	if !g.allowRequest("req-1", now) {
+		t.Error("a busy address cut off a live request")
+	}
+	for i := 1; i < supportCallsPerMinute; i++ {
+		g.allowRequest("req-1", now)
+	}
+	if g.allowRequest("req-1", now) || !g.allowRequest("req-2", now) {
+		t.Error("the per-request limit")
+	}
+
+	// C-07: one or two addresses cannot pause six-digit codes; they are blocked instead.
+	g = supportLimiter{}
+	at := now
+	for i := 0; i <= supportPauseAfter; i++ {
+		ip := []string{"198.51.100.1", "198.51.100.2"}[i%2]
+		g.wrongCode(ip, at)
+		at = at.Add(supportBadWindow / 4) // under the per-address limit: 4 in 15 minutes
+		if g.blockedAddress(ip, at) && i < supportPauseAfter {
+			t.Fatalf("blocked too early, at wrong code %d", i+1)
+		}
+	}
+	if p, _ := g.paused(at); p {
+		t.Error("two addresses paused six-digit codes")
+	}
+	if !g.blockedAddress("198.51.100.1", at) || !g.blockedAddress("198.51.100.2", at) {
+		t.Error("the two addresses were not blocked")
+	}
+	// From three addresses they are paused, as before.
+	g = supportLimiter{}
+	for i := 0; i <= supportPauseAfter; i++ {
+		g.wrongCode([]string{"198.51.100.1", "198.51.100.2", "198.51.100.3"}[i%3], now.Add(time.Duration(i)*time.Second))
+	}
+	if p, _ := g.paused(now.Add(time.Minute)); !p {
+		t.Error("three addresses did not pause six-digit codes")
+	}
+
+	// C-04: beyond supportWrongPerMinute wrong codes from all addresses in a minute, no code is tried.
+	g = supportLimiter{}
+	for i := 0; i < supportWrongPerMinute; i++ {
+		if g.busy(now) {
+			t.Fatalf("busy after %d wrong codes", i)
+		}
+		g.wrongCode(fmt.Sprintf("203.0.113.%d", i), now)
+	}
+	if !g.busy(now.Add(time.Second)) {
+		t.Error("not busy")
+	}
+	if g.busy(now.Add(time.Minute + time.Second)) {
+		t.Error("still busy a minute later")
 	}
 }

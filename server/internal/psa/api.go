@@ -112,6 +112,7 @@ type FileInput struct {
 	Content    io.Reader // read fully; callers must bound the size
 	UploadedBy int64     // technician user id, 0 = system
 	Limit      int64     // > 0: longer content fails with a 413 (errTooLarge)
+	Internal   bool      // a ticket attachment only technicians see (the client portal neither lists nor serves it)
 }
 
 // SaveFile stores content under the data directory and records it in the files table.
@@ -128,7 +129,8 @@ func SaveFile(ctx context.Context, a *app.App, in FileInput) (id int64, err erro
 		blob.discard()
 		return 0, httpx.BadRequest("the file is empty")
 	}
-	meta := fileMeta{name: cleanFileName(in.Name), mime: baseType(in.Mime), clientID: idPtr(in.ClientID), uploadedBy: idPtr(in.UploadedBy)}
+	meta := fileMeta{name: cleanFileName(in.Name), mime: baseType(in.Mime), clientID: idPtr(in.ClientID), uploadedBy: idPtr(in.UploadedBy),
+		internal: in.Internal}
 	if meta.mime == "" {
 		meta.mime = detectMime(blob.head, meta.name)
 	}

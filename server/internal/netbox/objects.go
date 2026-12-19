@@ -66,6 +66,7 @@ func (m *module) scope(r *http.Request, clientScoped bool) (*scope, *clientLink,
 			return nil, link, errNotLinked
 		}
 		s.tenant = link.TenantID
+		s.limited = !allClients(r)
 	}
 	return s, link, nil
 }

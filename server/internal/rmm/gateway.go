@@ -55,6 +55,9 @@ func (m *module) enroll(w http.ResponseWriter, r *http.Request) error {
 		Model        string `json:"model"`
 		Serial       string `json:"serial"`
 		Domain       string `json:"domain"`
+		// PreviousKey is the device key the agent holds, when it has one: it lets a reinstall replace the key of a
+		// device whose agent is still connected (review B-02). Optional; agents 0.1.41 and older do not send it.
+		PreviousKey string `json:"previous_key"`
 	}
 	if err := httpx.Decode(r, &in); err != nil {
 		return err
@@ -156,12 +159,33 @@ func (m *module) enroll(w http.ResponseWriter, r *http.Request) error {
 	var key, copyOf string
 	var readmitted *app.Restore // a removal from before a restored backup that this enrollment got past
 	var storedMachine string
+	var refusedTakeover int64 // a connected device this enrollment was refused for
 	err = pgx.BeginFunc(ctx, m.a.DB, func(tx pgx.Tx) error {
 		machineID, other, err := m.enrollIdentity(ctx, tx, clientID, in.MachineID, in.Hostname, in.Serial)
 		if err != nil {
 			return err
 		}
 		copyOf, storedMachine = other, machineID
+		// What the enrollment would replace: a new device counts against the enrollment bounds, and a device whose agent
+		// is connected keeps its key unless the request proves it (gateway_enroll.go).
+		var existingID int64
+		var existingHash string
+		switch err := tx.QueryRow(ctx, `select id, agent_key_hash from devices where client_id = $1 and machine_id = $2`, clientID, machineID).
+			Scan(&existingID, &existingHash); {
+		case errors.Is(err, pgx.ErrNoRows):
+			credential := in.DeployID
+			if credential == "" {
+				credential = fmt.Sprintf("token:%d", tokenID)
+			}
+			if !allowNewDevice(httpx.ClientIP(r), credential, time.Now()) {
+				return errEnrollLimited
+			}
+		case err != nil:
+			return err
+		case m.hub.get(existingID) != nil && (in.PreviousKey == "" || existingHash == "" || auth.HashToken(in.PreviousKey) != existingHash):
+			refusedTakeover = existingID
+			return errEnrollConnected
+		}
 		// A technician removed this device: its agent's own re-enrollment is refused, an explicit install clears it.
 		if in.Reenroll {
 			var removedAt time.Time
@@ -212,6 +236,12 @@ func (m *module) enroll(w http.ResponseWriter, r *http.Request) error {
 		}
 		return err
 	})
+	if refusedTakeover != 0 && noteEnrollRefusal(refusedTakeover, time.Now()) {
+		m.a.LogActivity(ctx, app.Activity{ClientID: clientID, DeviceID: refusedTakeover, Kind: "device.enroll_refused", Severity: "warning",
+			Message: fmt.Sprintf("An enrollment for %s from %s was refused: the device's agent is connected. A reinstall enrolls by itself "+
+				"once the old agent has stopped; otherwise something on the network or the computer tried to take over the device.",
+				in.Hostname, httpx.ClientIP(r))})
+	}
 	if err != nil {
 		return err
 	}
@@ -626,15 +656,27 @@ func (m *module) agentTicket(w http.ResponseWriter, r *http.Request) error {
 		return httpx.BadRequest("subject is required")
 	}
 	userName, email, phone := clip(r.FormValue("user_name"), 200), clip(r.FormValue("user_email"), 200), clip(r.FormValue("phone"), 60)
+	ctx := r.Context()
+	if err := m.helpRequestBudget(ctx, dev.ID, dev.ClientID); err != nil {
+		return err
+	}
+	// The address is what the user typed. Store it only when it is one plain, valid address; otherwise keep the text in
+	// the footer so a technician still sees it.
+	typedEmail := ""
+	if email != "" && !validRequesterEmail(email) {
+		typedEmail, email = email, ""
+	}
 	details := clip(r.FormValue("description"), 20000)
-	details += "\n\n---\nSubmitted from the IT-Kajigger tray on **" + dev.Hostname + "**"
+	details += "\n\n---\nSubmitted from the IT-Kajigger tray on **" + markdownText(dev.Hostname) + "**"
 	if userName != "" {
-		details += " by " + userName
+		details += " by " + markdownText(userName) + " (name typed by the user)"
+	}
+	if typedEmail != "" {
+		details += "; email typed: " + markdownText(typedEmail) + " (not a valid address, not stored)"
 	}
 	if phone != "" {
-		details += " (phone " + phone + ")"
+		details += " (phone " + markdownText(phone) + ")"
 	}
-	ctx := r.Context()
 	id, number, err := psa.CreateTicket(ctx, m.a, psa.TicketInput{ClientID: dev.ClientID, DeviceID: dev.ID, Subject: subject, Details: details,
 		Source: "agent", RequesterName: userName, RequesterEmail: email})
 	if err != nil {
@@ -737,9 +779,22 @@ if ($installed -and -not $Force) {
 }
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 $server = '{{SERVER}}'
-$dir = Join-Path $env:TEMP ('itkj-' + [guid]::NewGuid().ToString('N'))
+$admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if (-not $admin) { throw 'Run this command in an elevated PowerShell (Run as administrator), or as SYSTEM.' }
+# The downloads are staged in a new folder that only SYSTEM and Administrators can use, never in the temporary folder: run
+# as SYSTEM (a startup script, a scheduled task) that is C:\Windows\Temp, where any user may add files, and a DLL
+# placed beside the agent would be loaded into it.
+$dir = Join-Path $env:ProgramFiles ('ITKJ-Install-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $dir | Out-Null
 try {
+    $acl = New-Object System.Security.AccessControl.DirectorySecurity
+    $acl.SetAccessRuleProtection($true, $false)
+    foreach ($sid in 'S-1-5-18', 'S-1-5-32-544') {
+        $who = New-Object System.Security.Principal.SecurityIdentifier($sid)
+        $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($who, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow')))
+    }
+    Set-Acl -LiteralPath $dir -AclObject $acl
+    if (@(Get-ChildItem -LiteralPath $dir -Force).Count -ne 0) { throw "Something was added to the staging folder $dir before it was closed to users; nothing was installed." }
     foreach ($component in 'agent', 'tray') {
         $out = Join-Path $dir "itkj-$component.exe"
         try {

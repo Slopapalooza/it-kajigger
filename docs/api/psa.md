@@ -64,6 +64,7 @@ Generated resource, archivable. Default sort `name`.
 | `email` | string | Must be a valid address |
 | `is_primary`, `is_billing`, `is_technical`, `is_important` | bool | |
 | `netbox_site_id` | int | |
+| `portal_access`, `portal_role` | bool, `user` \| `manager` | Client portal sign-in. Turning access on or changing the role needs `clients.edit` (see Client portal) |
 | `custom_fields` | object | `{key: value}` of contact custom fields (see Custom fields in rmm.md). On create, every required field needs a value; on update, keys left out are unchanged, `null` or `""` clears one (not a required one). A bad value is a 400 and nothing is saved. A body with only `custom_fields` is a valid update |
 
 Read-only: `id`, `client_name`, `archived_at`, `created_at`, `updated_at`. Responses include `custom_fields` with the
@@ -71,6 +72,8 @@ values technicians can see (no secrets, no empty fields).
 
 - Filters: `client_id`, `netbox_site_id`, `q` (name, email, phone, mobile, title, department), `archived`.
 - Saving a contact with `is_primary: true` clears `is_primary` on every other contact of that client.
+- A technician limited to some clients cannot give a contact an email address that belongs to an active contact of
+  another client (409): new email and portal sign-in find contacts by address. Technicians with every client can.
 - Custom field values with their definitions: `GET|PUT /contacts/{id}/custom-fields`, `POST /contacts/{id}/custom-fields/{key}/reveal`
   (same shapes as for devices; "Edit documentation" to change, "Reveal secrets" to reveal).
 
@@ -287,10 +290,20 @@ Versions:
 
 ## Files `/files`
 
+Each file follows the permission of what it belongs to: ticket attachments need `tickets.view` (`tickets.edit` to
+upload, change, or delete), purchase receipts `billing.view` (`billing.edit`), and every other file `docs.view`
+(`docs.edit`). Lists leave out the files the technician may not see; anything else answers 403.
+
 ### File object
 
 `id`, `client_id`, `folder_id`, `entity_type`, `entity_id`, `name`, `mime`, `size` (bytes), `sha256`, `description`,
-`uploaded_by`, `created_at`, `client_name`, `folder_name`, `uploaded_by_name`.
+`uploaded_by`, `internal`, `created_at`, `client_name`, `folder_name`, `uploaded_by_name`.
+
+`internal` (ticket attachments only): only technicians see the file; the client portal neither lists nor serves it.
+Files a technician attaches with an internal note, and files that come with an email stored as an internal note, are
+internal. Files from the portal, from client email, and from the tray app are not. Files stored before 0.1.24 had no
+visibility and were all shown in the portal: the upgrade marks a technician's upload internal unless that technician's
+next reply on the ticket, within 10 minutes, was public, and marks the files of a technician's email internal.
 
 ### Endpoints
 
@@ -300,7 +313,7 @@ Versions:
 | POST | `/files` | Upload, `multipart/form-data`. 201 with the file object |
 | GET | `/files/{id}` | File object |
 | GET | `/files/{id}/download` | File content. `?download=1` forces a download |
-| PATCH | `/files/{id}` | `name`, `description`, `folder_id` |
+| PATCH | `/files/{id}` | `name`, `description`, `folder_id`, `internal` (ticket attachments only) |
 | DELETE | `/files/{id}` | Permanent. `{ ok, action: "delete" }` |
 
 ### Upload
@@ -313,6 +326,7 @@ Multipart parts: `file` (**required**, exactly one, 50 MiB max, not empty) and t
 | `folder_id` | A `file` folder of the same client |
 | `entity_type` + `entity_id` | Sent together. Lowercase identifier (`ticket`, `document`, `device`, ...). For `ticket` the ticket must exist and not be closed; such files appear in the ticket's `attachments` |
 | `description` | |
+| `internal` | `true` or `false` (default). Only for `entity_type` `ticket`: an internal attachment is not shown in the client portal |
 
 - The stored `name` is the uploaded file name without any path. `mime` is detected from the content, not taken
   from the browser.
@@ -484,8 +498,8 @@ Read-only: `id`, `last_checked_at`, `last_error`, `client_name`, `domain_name`, 
 
 | Method | Path | Notes |
 | --- | --- | --- |
-| POST | `/certificates/fetch` | Preview, nothing saved. Body `{ domain, port? }`. Returns `{ domain, port, subject, issued_by, issued_at, expires_at, dns_names, public_key }`. 502 when the host cannot be reached |
-| POST | `/certificates/{id}/refresh` | Re-reads the certificate from `domain:port` and returns the record. On failure the record keeps its details and `last_error` is set (still 200). 400 when the record has no `domain` |
+| POST | `/certificates/fetch` | Preview, nothing saved. Body `{ domain, port? }`. Returns `{ domain, port, subject, issued_by, issued_at, expires_at, dns_names, public_key }`. 502 with a fixed reason when no certificate can be read (the name does not resolve; the address is refused; the connection failed or timed out, or the service does not use TLS). The server resolves the name and connects only to an address it checked: never to loopback, link-local (cloud metadata included), multicast, or unspecified addresses, and to private and shared ranges (10/8, 172.16/12, 192.168/16, 100.64/10, 198.18/15, fc00::/7) only when the `certificates` setting has `internal_hosts: true` |
+| POST | `/certificates/{id}/refresh` | Re-reads the certificate from `domain:port` (same address rules as `fetch`; the hourly check too) and returns the record. On failure the record keeps its details and `last_error` is set to the fixed reason (still 200). 400 when the record has no `domain` |
 
 Certificates are read without validation, so expired and self-signed certificates work. To add a certificate,
 call `fetch`, then `POST /certificates` with the returned `subject`, `issued_by`, `expires_at`, `public_key`.
@@ -581,13 +595,18 @@ has `[#<number>]`. It becomes a public reply (`via: "email"`, quoted text remove
 the ticket's client, the requester, or a watcher; a resolved or on-hold ticket goes back to open. Mail from a
 technician's address becomes an internal note instead: a From header proves nothing, so it is never sent on to the
 client, does not count as the first response, and adds no watchers. A From address recovered from a malformed
-header identifies nobody.
+header identifies nobody, and so does a message whose sender the receiving mailbox found forged (its
+`Authentication-Results` header says `dmarc=fail`, or `spf=fail`/`softfail` without an aligned DKIM pass): it becomes a
+new ticket headed by a "Sender could not be verified" warning, with no contact or client matched (the mailbox's
+`default_client_id` still applies), no watchers, and no acknowledgement. Mailboxes that record no verdict work as
+before.
 Otherwise, and for closed tickets, it becomes a new ticket that mentions the old one. New tickets take the client
-of the contact with the sender's address, else the only client whose contacts share the sender's domain (never a
-free mail domain), else the mailbox's `default_client_id`. Attachments are saved on the ticket; with
+of the contact with the sender's address (none when the address is a contact of more than one client), else the only client whose contacts share the sender's domain (never a
+free mail domain), else the mailbox's `default_client_id`. Attachments are saved on the ticket (internal when the
+message became an internal note); with
 `add_cc_watchers` everyone on To/Cc (except our addresses) becomes a watcher. Auto-replies, bounces, list mail,
 and our own messages are skipped. Every message is logged in `email_inbound`, which also prevents processing one
-twice. NUL bytes and invalid UTF-8 are removed, at most 50 attachments are kept, and a message that fails three times
+twice; a message that becomes a ticket or reply is logged in the same transaction, so a failure cannot file it twice. NUL bytes and invalid UTF-8 are removed, at most 50 attachments are kept, and a message that fails three times
 is logged as `error` and skipped so it cannot hold up the mailbox. One poll at a time reads a mailbox. Changing a
 mailbox's IMAP host, user name, port, or security without entering the password again clears the stored password.
 
@@ -643,7 +662,9 @@ Time entries are the record of work and what billing reads. A reply with `minute
 changed, and removed with the reply's minutes; `work_type_id` may be sent with the reply); other time is logged
 directly, on a ticket, for a client without a ticket, or as internal time with neither. An entry that is on an
 invoice cannot change (409). Ticket rows' `minutes_total` and `minutes_unbilled` come from entries; replies add
-`invoice_id`, `work_type_id`, and `work_type_name` from theirs.
+`invoice_id`, `work_type_id`, and `work_type_name` from theirs. Time follows its ticket's client: technicians limited to
+some clients can neither see nor log time on a ticket without a client (403), as on every ticket route, while internal
+time stays open to them. The time and tickets reports leave those tickets out for them too.
 
 | Method | Path | Notes |
 |---|---|---|
@@ -696,10 +717,14 @@ Tickets take `project_id` on create and update (the project must belong to the t
 
 Contacts with `portal_access` sign in at `/portal` with a one-time link emailed to them (`POST /contacts/{id}/portal-invite`
 sends an invitation valid 48 hours; the sign-in page sends links valid 30 minutes) or a password they set in the
-portal. Portal sessions use their own cookie (`kj_portal`, 7 days) and never reach the technician API. Contacts with
+portal. Portal access is a grant of its own: `portal-invite`, turning `portal_access` on, changing `portal_role`, and
+changing the `email` or `is_billing` of a contact who has portal access need `clients.edit` (403 otherwise; values
+sent unchanged are accepted, and turning access off needs only `docs.edit`). Grants are audited as `portal_grant` with
+the role and the address. When a contact's email changes, its portal sessions, unused sign-in links, and portal
+password end. Portal sessions use their own cookie (`kj_portal`, 7 days) and never reach the technician API. Contacts with
 `portal_role: "user"` see the tickets they asked for; `manager` sees all of the client's tickets and, with billing
 contacts, its invoices and quotes. Tickets opened by monitoring alerts are not shown. Replies show only public
-replies; a contact's reply reopens a resolved or on-hold ticket and notifies the assignee. Articles are knowledge base
+replies, and attachments only those that are not `internal`; a contact's reply reopens a resolved or on-hold ticket and notifies the assignee. Articles are knowledge base
 documents with `portal_visible` (the client's own, or global ones). Settings: `GET/PUT /settings/portal`
 `{enabled, title, welcome, new_tickets, show_invoices, show_quotes, show_articles}`.
 
@@ -708,6 +733,12 @@ Portal API (under `/api/v1/portal`, writes need `X-Requested-With: kajigger`): `
 `POST /auth/logout`, `POST /me/password`, `GET/POST /tickets`, `GET /tickets/{id}`, `POST /tickets/{id}/replies
 {body}`, `POST /tickets/{id}/close`, `POST /tickets/{id}/files` (multipart, 25 MiB), `GET /files/{id}`, `GET /invoices`,
 `GET /quotes`, `GET /articles?q=`, `GET /articles/{id}`.
+
+Sign-in limits (429 when reached): link requests, 3 per address and 10 per IP in 15 minutes; password attempts, 6 per
+address and IP and 60 per IP in 10 minutes, and 20 per address in an hour. A contact gets at most 10 requested links
+in 24 hours, and none while a link sent in the last 5 minutes is still unused (invitations are not limited); the
+answer is the same either way, and the same for unknown addresses. Addresses longer than 254 characters are refused
+(400 for a link, 401 for a password). These checks run only while the portal is on: otherwise the answer is 403.
 
 Payment method (portal managers and billing contacts, with `payment_methods` and `show_invoices` on in the portal
 settings): `GET /portal/billing` returns `{enabled, methods, saved {type: card|ach, brand, last4, funding, bank_name},

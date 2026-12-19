@@ -9,7 +9,7 @@ import { Badge, cx, Tooltip, useFeedback, type Tone } from "@/components/ui";
 import { ApiError } from "@/lib/api";
 import { useUser } from "@/lib/scope";
 import { copyText } from "@/lib/clipboard";
-import { fmtDateTime, timeAgo } from "@/lib/format";
+import { fmtDateTime, fmtDuration, timeAgo } from "@/lib/format";
 import type { LeaseState, RequestState, RuleState, ScopeType } from "./api";
 import type { RequestSource } from "./contract";
 import { eventDetails, unseenWarningText, withReportedProcessName } from "./eventFacts";
@@ -421,6 +421,8 @@ export const EVENT_LABELS: Record<string, string> = {
   "lease.revoke_requested": "End requested",
   "lease.unaccounted": "The device reported an admin session the server does not know",
   "broker.clock_rollback": "The device's clock moved backward",
+  "broker.clock_behind": "The device's clock is behind the server's, so Admin Access approves nothing offline until it is corrected",
+  "broker.rate_dropped": "Admin Access sent more reports than the server takes; the extra ones were dropped (requests among them were refused)",
   "broker.event": "Admin Access reported an event",
   "broker.key_approved": "New device key accepted",
   "broker.key_changed": "Device key changed",
@@ -508,6 +510,11 @@ function eventSentence(kind: string, d: Record<string, unknown>): string {
   }
   if (kind === "broker.update_required" && typeof d.broker_version === "string" && d.broker_version) {
     return `${head} (version ${d.broker_version.slice(0, 40)})`;
+  }
+  // The broker's own message would repeat the label; how far behind the clock was is the detail (review B-32).
+  if (kind === "broker.clock_behind") {
+    const behind = Number(d.behind_s);
+    return Number.isFinite(behind) && behind > 0 ? `${head} (behind by ${fmtDuration(behind)})` : head;
   }
   if (kind === "native.exchange" && typeof d.state === "string" && d.state) return `${head}: ${EXCHANGE_WORDS[d.state] ?? sentence(d.state).toLowerCase()}`;
   // A native broker warning this page names (WS1 29bbe30 stores the broker's category, severity and message with it):

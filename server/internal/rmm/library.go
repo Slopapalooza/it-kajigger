@@ -43,7 +43,70 @@ func (m *module) listScripts(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	for _, row := range items {
+		maskScriptDefaults(row)
+	}
 	httpx.OK(w, httpx.List{Items: items, Total: int64(len(items))})
+	return nil
+}
+
+// maskScriptDefaults shows the placeholder for the stored default of each secret variable of a script row: the
+// default is sealed at rest and never returned (review A2-08).
+func maskScriptDefaults(row map[string]any) {
+	list, ok := row["variables"].([]any)
+	if !ok {
+		return
+	}
+	out := make([]any, len(list))
+	for i, it := range list {
+		out[i] = it
+		v, ok := it.(map[string]any)
+		if !ok || v["type"] != "secret" {
+			continue
+		}
+		if d, _ := v["default"].(string); d != "" {
+			c := make(map[string]any, len(v))
+			for k, x := range v {
+				c[k] = x
+			}
+			c["default"] = secretPlaceholder
+			out[i] = c
+		}
+	}
+	row["variables"] = out
+}
+
+// sealScriptDefaults prepares the variables of a script being saved: the default of a secret variable is sealed, and
+// the placeholder keeps the default stored for the same variable (stored is nil for a new script). A value in the
+// sealed format from the client is refused.
+func (m *module) sealScriptDefaults(vars []scriptVar, stored []scriptVar) error {
+	for i := range vars {
+		v := &vars[i]
+		if v.Default == secretPlaceholder {
+			v.Default = ""
+			if v.Type == "secret" {
+				for _, st := range stored {
+					if st.Name == v.Name && st.Type == "secret" {
+						v.Default = st.Default
+					}
+				}
+			}
+			if v.Default == "" {
+				continue
+			}
+		} else if sealedLike(v.Default) {
+			return httpx.BadRequest("the default of " + v.Name + " may not start with kjsealed:")
+		}
+		if v.Type == "secret" {
+			sealed, err := m.sealValue(v.Default)
+			if err != nil {
+				return err
+			}
+			v.Default = sealed
+		} else if isSealed(v.Default) {
+			v.Default = "" // a kept secret default does not become another type's plain default
+		}
+	}
 	return nil
 }
 
@@ -58,6 +121,7 @@ func (m *module) getScript(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	maskScriptDefaults(row)
 	httpx.OK(w, row)
 	return nil
 }
@@ -131,14 +195,24 @@ func (m *module) saveScript(w http.ResponseWriter, r *http.Request) error {
 	if err := in.validate(); err != nil {
 		return err
 	}
+	u := auth.From(r.Context())
+	ctx := r.Context()
 	var vars *string
 	if in.Variables != nil {
+		var stored []scriptVar
+		if id > 0 {
+			var raw []byte
+			if err := m.a.DB.QueryRow(ctx, `select variables from scripts where id = $1`, id).Scan(&raw); err == nil {
+				_ = json.Unmarshal(raw, &stored)
+			}
+		}
+		if err := m.sealScriptDefaults(*in.Variables, stored); err != nil {
+			return err
+		}
 		b, _ := json.Marshal(*in.Variables)
 		s := string(b)
 		vars = &s
 	}
-	u := auth.From(r.Context())
-	ctx := r.Context()
 	if id == 0 {
 		if in.Name == nil || strings.TrimSpace(*in.Name) == "" {
 			return httpx.BadRequest("name is required")
@@ -177,6 +251,7 @@ func (m *module) saveScript(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	maskScriptDefaults(row)
 	httpx.OK(w, row)
 	return nil
 }
@@ -306,6 +381,26 @@ type policyInput struct {
 
 var hhmm = regexp.MustCompile(`^([01]\d|2[0-3]):[0-5]\d$`)
 
+// minHeartbeatSeconds is the shortest heartbeat a policy may set, as in the UI (review D3-08): the agent closes a
+// connection on which nothing arrived for three heartbeats, and the server pings only every 30 seconds.
+const minHeartbeatSeconds = 15
+
+// validAgentSection checks the policy's agent section where the server must: a heartbeat_seconds that is set is a
+// number of at least minHeartbeatSeconds.
+func validAgentSection(v any) error {
+	sec, _ := v.(map[string]any)
+	hb, ok := sec["heartbeat_seconds"]
+	if !ok || hb == nil {
+		return nil
+	}
+	b, _ := json.Marshal(hb)
+	var n float64
+	if json.Unmarshal(b, &n) != nil || n < minHeartbeatSeconds {
+		return httpx.BadRequest(fmt.Sprintf("agent.heartbeat_seconds must be a number of seconds, at least %d", minHeartbeatSeconds))
+	}
+	return nil
+}
+
 // validatePolicyConfig checks the parts of a config the server acts on, so a typo cannot silently disable monitoring.
 func (m *module) validatePolicyConfig(cfg map[string]any) error {
 	b, _ := json.Marshal(cfg)
@@ -314,6 +409,9 @@ func (m *module) validatePolicyConfig(cfg map[string]any) error {
 		return httpx.BadRequest("policy config has an invalid shape: " + err.Error())
 	}
 	if err := validUpdatePolicy(cfg["agent_update"]); err != nil {
+		return err
+	}
+	if err := validAgentSection(cfg["agent"]); err != nil {
 		return err
 	}
 	checkSchedule := func(what string, s Schedule) error {
@@ -646,6 +744,9 @@ func (m *module) createToken(w http.ResponseWriter, r *http.Request) error {
 	if in.ClientID <= 0 {
 		return httpx.BadRequest("client_id is required")
 	}
+	if err := access.Allowed(r, &in.ClientID, false); err != nil {
+		return err
+	}
 	if in.DeviceRole == "" {
 		in.DeviceRole = "auto"
 	}
@@ -739,14 +840,17 @@ func (m *module) revokeToken(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	tag, err := m.a.DB.Exec(r.Context(), `update enrollment_tokens set revoked_at = now() where id = $1 and revoked_at is null`, id)
+	var name string
+	var clientID int64
+	err = m.a.DB.QueryRow(r.Context(), `update enrollment_tokens set revoked_at = now() where id = $1 and revoked_at is null
+		returning coalesce(nullif(name, ''), token_prefix), coalesce(client_id, 0)`, id).Scan(&name, &clientID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return httpx.NotFound("enrollment token")
+	}
 	if err != nil {
 		return err
 	}
-	if tag.RowsAffected() == 0 {
-		return httpx.NotFound("enrollment token")
-	}
-	m.a.Audit(r, "revoke", "enrollment_token", id, 0, "Revoked enrollment token")
+	m.a.Audit(r, "revoke", "enrollment_token", id, clientID, "Revoked enrollment token "+name)
 	httpx.OK(w, map[string]any{"ok": true})
 	return nil
 }
@@ -1190,6 +1294,9 @@ func (m *module) scheduledTasks() *crud.Resource {
 			}
 			// Secret variables are sealed; the placeholder a read returned keeps the stored value.
 			if vars, ok := in["variables"].(map[string]any); ok {
+				if err := refuseSealedInput(vars); err != nil {
+					return err
+				}
 				ctx := r.Context()
 				var scriptID int64
 				if f, ok := in["script_id"].(float64); ok {

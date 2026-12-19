@@ -201,6 +201,13 @@ over a year of patient guessing. Nine digits make the same ten day-long codes ab
 That is why the length follows the lifetime: people on the phone get six digits to type, and the codes that wait in an
 inbox overnight get nine.
 
+Code review of 2026-12-18 (C-04, C-07): the figures above assumed the global limit applied to every code. It paused
+six-digit codes only, so nine-digit codes had no limit across addresses. Now once 30 wrong codes from all addresses came within a
+minute, every redeem waits, an IPv6 address counts as its /64, and the pause needs wrong codes from at least 3
+addresses (one or two addresses are blocked instead). The bound for nine-digit codes is 43,200 guesses a day, about one
+chance in 2,300 a day with ten out; twelve-digit codes for long-lived codes, which need a new ITKJ Remote Support, would
+make it about one chance in two million a day.
+
 What a lucky guess gets is **not** access to anyone's computer: it puts the attacker's own
 computer in the technician's list under a name the attacker typed, ahead of the real person, who is then told the code
 was used. The "entered twice" flag, the name the code was for shown in red when it differs, the request's computer

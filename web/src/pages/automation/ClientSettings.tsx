@@ -206,6 +206,7 @@ function DevicesCard({ client, canWrite, onSaved }: { client: Client; canWrite: 
             ? "A newly installed agent stays dormant until a technician approves the device."
             : "Anyone with this client's install command can add a device."}
         </p>
+        <NewClientApprovalDefault />
         {activeTokens > 0 && (
           <p className="mt-2 text-[12.5px] text-ink-500">
             {activeTokens === 1 ? "1 enrollment token" : `${activeTokens} enrollment tokens`} from older install commands still {activeTokens === 1 ? "works" : "work"} for this client.{" "}
@@ -214,6 +215,47 @@ function DevicesCard({ client, canWrite, onSaved }: { client: Client; canWrite: 
         )}
       </div>
     </Card>
+  );
+}
+
+/** The device approval new clients start with (setting client_defaults), for administrators. */
+function NewClientApprovalDefault() {
+  const isAdmin = useIsAdmin();
+  const writable = useCanWrite();
+  const { toast } = useFeedback();
+  const setting = useQuery({
+    queryKey: ["settings", "client_defaults"],
+    queryFn: () => api.get<{ device_approval?: "automatic" | "manual" }>("/settings/client_defaults"),
+    enabled: isAdmin,
+  });
+  const invalidate = useInvalidate();
+  const [busy, setBusy] = useState(false);
+  if (!isAdmin || !setting.data) return null;
+  const value = setting.data.device_approval === "automatic" ? "automatic" : "manual";
+  const change = async (mode: "automatic" | "manual") => {
+    if (mode === value) return;
+    setBusy(true);
+    try {
+      await api.put("/settings/client_defaults", { ...setting.data, device_approval: mode });
+      invalidate("client_defaults");
+      toast(mode === "manual" ? "New clients will require device approval" : "New clients will approve devices automatically");
+    } catch (e) {
+      toast(errorMessage(e), "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="mt-3 flex flex-wrap items-center gap-2 text-[12.5px] text-ink-500">
+      <span>New clients start with:</span>
+      <Segmented<"automatic" | "manual">
+        label="Device approval for new clients"
+        value={value}
+        disabled={!writable || busy}
+        onChange={(v) => void change(v)}
+        options={[{ value: "automatic", label: "Approve automatically", tone: "green" }, { value: "manual", label: "Require approval", tone: "yellow" }]}
+      />
+    </div>
   );
 }
 

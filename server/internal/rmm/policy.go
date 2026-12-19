@@ -23,7 +23,8 @@ type Schedule struct {
 	At           string `json:"at,omitempty"`            // once: RFC 3339
 }
 
-// missedWindow is how far back a missed daily/weekly/monthly run is still made up.
+// missedWindow is how far back a daily/weekly/monthly run is still made up on a device's first run of a schedule,
+// and for every run of an install window (Schedule.DueNear).
 const missedWindow = 24 * time.Hour
 
 // onceWindow is how long after its date a run-once schedule still runs on a device that was offline at the time.
@@ -58,6 +59,25 @@ func (s Schedule) Due(now, last time.Time, loc *time.Location) bool {
 		return now.Sub(occ) <= missedWindow
 	}
 	return false
+}
+
+// DueNear is Due for work that belongs near its scheduled time: installing updates, which may restart the device. A
+// daily, weekly, or monthly occurrence is made up only within missedWindow after it, so a laptop that was off all
+// weekend does not install (and restart) on Monday morning; it waits for the next occurrence instead. Due itself makes
+// up a missed occurrence whenever the device next connects, which suits scripts and scheduled tasks.
+func (s Schedule) DueNear(now, last time.Time, loc *time.Location) bool {
+	if !s.Due(now, last, loc) {
+		return false
+	}
+	switch s.Type {
+	case "daily", "weekly", "monthly":
+		if loc == nil {
+			loc = time.UTC
+		}
+		occ, ok := s.lastOccurrence(now.In(loc))
+		return ok && now.Sub(occ) <= missedWindow
+	}
+	return true
 }
 
 // lastOccurrence finds the most recent scheduled time at or before now.

@@ -10,6 +10,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/pquerna/otp/totp"
 
+	"kajigger/internal/access"
 	"kajigger/internal/auth"
 	"kajigger/internal/httpx"
 	"kajigger/internal/psa/credimport"
@@ -165,6 +166,9 @@ func (m *module) createCredential(w http.ResponseWriter, r *http.Request) error 
 		return httpx.BadRequest("client_id is required")
 	case name == nil:
 		return httpx.BadRequest("name is required")
+	}
+	if err := access.Allowed(r, clientID, false); err != nil {
+		return err
 	}
 	if err := clientExists(ctx, m.a.DB, *clientID); err != nil {
 		return err

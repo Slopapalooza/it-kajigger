@@ -195,6 +195,11 @@ func (m *module) handleUp(ctx context.Context, deviceID, clientID int64, frame [
 		if u.Env.Kind != "register" {
 			return errors.New("first envelope from a new key must be register")
 		}
+		// Registering a new key changes the broker record, writes an event, and raises an alert: it takes from the
+		// device's register bucket like any register (review B-24).
+		if !m.allowEnvelope(deviceID, "register") {
+			return nil
+		}
 		return m.onRegister(ctx, u, s.KeyID)
 	}
 	// An ack means "everything up to here is stored", so envelopes are taken strictly in order: only the next seq is
@@ -217,8 +222,11 @@ func (m *module) handleUp(ctx context.Context, deviceID, clientID int64, frame [
 	if u.Env.Seq > prevCol+1 && !m.gapExpired(deviceID, prevCol) {
 		return nil
 	}
-	// Over the device's rate for this kind: not stored and not acknowledged, so the broker resends it later.
-	if !m.allowEnvelope(deviceID, u.Env.Kind) {
+	// Over the device's rate for this kind (review B-29): the record of work the server granted (overRateResent) is
+	// neither stored nor acknowledged, so the broker resends it later; anything else is taken as seen, acknowledged, and
+	// dropped below, so a kind a user of the device can drive cannot hold up the ordered stream behind it.
+	allowed := m.allowEnvelope(deviceID, u.Env.Kind)
+	if !allowed && overRateResent(u.Env.Kind, u.Env.Body) {
 		return nil
 	}
 	tag, err := m.a.DB.Exec(ctx, `update jit_brokers set `+col+` = $2, last_envelope_at = now(),
@@ -237,6 +245,11 @@ func (m *module) handleUp(ctx context.Context, deviceID, clientID int64, frame [
 	m.mu.Lock()
 	delete(m.gaps, deviceID)
 	m.mu.Unlock()
+	if !allowed {
+		m.dropOverRate(ctx, u)
+		m.send(deviceID, "ack", map[string]any{"seq": u.Env.Seq})
+		return nil
+	}
 	if err := m.dispatchUp(ctx, u); err != nil {
 		// Release the seq so the broker's resend is processed, and do not acknowledge.
 		_, _ = m.a.DB.Exec(context.WithoutCancel(ctx), `update jit_brokers set `+col+` = $3 where device_id = $1 and `+col+` = $2`,
@@ -721,6 +734,57 @@ func policyAlert(deviceID int64, status string) Alert {
 			"access tab.", status, int(policyStatusCap.Minutes())), Notify: true, Data: map[string]any{"policy_status": status}}
 }
 
+// clockBehindCap is how far an approved broker's clock may be behind the server's before the server alerts and holds
+// back the revision that would clear a clock rollback block (review B-32). The broker gives a policy issued more than
+// this far ahead of its clock no offline age (docs/jit-admin.md D15).
+const clockBehindCap = 5 * time.Minute
+
+// clockBehindAlertKey is the alert of a device whose clock is far behind the server's.
+const clockBehindAlertKey = "jit:clock_behind"
+
+// clockBehindBy is how far the wall clock a state report carries is behind now. Judged only for a report sent online
+// whose clock reads as RFC 3339; false otherwise.
+func clockBehindBy(online bool, wall string, now time.Time) (time.Duration, bool) {
+	if !online {
+		return 0, false
+	}
+	t, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(wall))
+	if err != nil {
+		return 0, false
+	}
+	return now.Sub(t), true
+}
+
+// clockBehindAlert is the alert for a device whose clock is more than clockBehindCap behind the server's.
+func clockBehindAlert(deviceID int64, behind time.Duration, rollback bool) Alert {
+	msg := fmt.Sprintf("The clock of this device is %s behind the server's, so its admin access module approves nothing offline until "+
+		"the clock is corrected.", roughDuration(behind))
+	if rollback {
+		msg += " Its clock also moved backward, which blocks new high-risk work; the server clears that block once the clock is right."
+	}
+	return Alert{DeviceID: deviceID, Key: clockBehindAlertKey, Kind: "jit", Severity: "moderate", Title: "Device clock behind the server's",
+		Message: msg + " Check the device's time synchronization (or the firmware clock).", Notify: true,
+		Data: map[string]any{"behind_s": int64(behind.Seconds()), "rollback_detected": rollback}}
+}
+
+// roughDuration says how long d is in whole minutes, hours, or days.
+func roughDuration(d time.Duration) string {
+	plural := func(n int64, unit string) string {
+		if n == 1 {
+			return "1 " + unit
+		}
+		return fmt.Sprintf("%d %ss", n, unit)
+	}
+	switch {
+	case d < 90*time.Minute:
+		return "about " + plural(max(1, int64(d.Round(time.Minute)/time.Minute)), "minute")
+	case d < 48*time.Hour:
+		return "about " + plural(int64(d.Round(time.Hour)/time.Hour), "hour")
+	default:
+		return "about " + plural(int64(d.Round(24*time.Hour)/(24*time.Hour)), "day")
+	}
+}
+
 // startingSinceLayout writes `starting_since` in microseconds, as PostgreSQL reads it back.
 const startingSinceLayout = "2006-01-02T15:04:05.000000Z07:00"
 
@@ -838,6 +902,18 @@ func (m *module) onState(ctx context.Context, u *upCtx) error {
 	if body.Clock.RollbackDetected {
 		m.event(ctx, u.DeviceID, u.ClientID, 0, "broker.clock_rollback", brokerActor, map[string]any{"wall": clip(body.Clock.Wall, 40)})
 	}
+	// A device clock far behind the server's (review B-32): an alert, and no automatic revision clears a rollback
+	// block until the clock is right. Only a report sent online is judged; one queued while the agent was away is old
+	// when it arrives, and an online one follows it.
+	clockBehind, clockJudged := clockBehindBy(body.Online, body.Clock.Wall, time.Now())
+	clockFar := clockJudged && clockBehind > clockBehindCap
+	if u.Broker.State == "approved" && clockJudged {
+		if clockFar {
+			m.raiseAlert(ctx, clockBehindAlert(u.DeviceID, clockBehind, rollback))
+		} else {
+			m.resolveAlert(ctx, u.DeviceID, clockBehindAlertKey, "The device's clock agrees with the server's again")
+		}
+	}
 	switch {
 	case u.Broker.State == "retired":
 		// The module is being removed (contract 4.3): its services stop on purpose.
@@ -879,8 +955,10 @@ func (m *module) onState(ctx context.Context, u *upCtx) error {
 			}
 		}
 	}
-	if rollback {
-		// The broker clears a detected clock rollback only with a new policy revision (D15).
+	if rollback && body.Online && !clockFar {
+		// The broker clears a detected clock rollback only with a new policy revision (D15). It is signed only on an
+		// online report whose clock is not far behind the server's (review B-32): a revision that changes something
+		// else still goes out below, and the broker gives a policy issued ahead of its clock no offline age.
 		return m.syncPolicyErr(ctx, u.DeviceID, true, true)
 	}
 	// A revision the server never sent (a database restore lost the newer ones): sign a new one above it.
@@ -930,11 +1008,71 @@ func alertCategory(c string) string {
 	return "other"
 }
 
-// envelopeRates are the most envelopes of each kind a device may send per minute (burst equal to the rate); more are
-// acknowledged and dropped. Requests are also limited per requester in the database.
+// envelopeRates are the most envelopes of each kind a device may send per minute (burst equal to the rate). More of a
+// kind in resentOverRate are neither stored nor acknowledged, so the broker sends them again later; more of any other
+// kind are acknowledged and dropped (dropOverRate, review B-29; docs/api/jit.md). Requests are also limited per
+// requester in the database.
 var envelopeRates = map[string]float64{"register": 10, "state": 30, "request": 60, "request_update": 120, "lease": 120,
 	"login_challenge": 10, "login_state": 30, "techmode_request": 6, "event": 60, "retire": 6,
 	"attempt": 60, "attempt_update": 120, "grant_state": 120, "native_attempt": 60}
+
+// resentOverRate are the kinds that carry the record of work the server granted or of the module's own lifecycle: one
+// over its rate waits for the broker's resend, because dropping it would lose a closure, a slot, a sign-in, or a
+// retirement. Grants bound how many of them a device has to send. A request the broker decided from signed policy is
+// such a record too (overRateResent).
+var resentOverRate = map[string]bool{"register": true, "retire": true, "lease": true, "login_state": true,
+	wire.UpAttempt: true, wire.UpAttemptUpdate: true, wire.UpGrantState: true}
+
+// overRateResent reports whether an envelope over its rate waits for the broker's resend instead of being dropped.
+func overRateResent(kind string, body json.RawMessage) bool {
+	if resentOverRate[kind] {
+		return true
+	}
+	if kind == "request" {
+		var b struct {
+			LocalDecision json.RawMessage `json:"local_decision"`
+		}
+		_ = json.Unmarshal(body, &b)
+		return len(b.LocalDecision) > 0 && string(b.LocalDecision) != "null"
+	}
+	return false
+}
+
+// dropOverRate ends what the broker waits on for an envelope acknowledged and dropped over its rate (review B-29): a
+// request or Technician Mode request is answered denied rate_limited, a sign-in challenge refused rate_limited, so
+// the user hears at once. The first drop of a device in 10 minutes is recorded as an event.
+func (m *module) dropOverRate(ctx context.Context, u *upCtx) {
+	var body struct {
+		LocalID          string `json:"local_id"`
+		LocalChallengeID string `json:"local_challenge_id"`
+	}
+	_ = json.Unmarshal(u.Env.Body, &body)
+	switch u.Env.Kind {
+	case "request", "techmode_request":
+		if localIDRe.MatchString(body.LocalID) {
+			m.send(u.DeviceID, "request_state", map[string]any{"local_id": body.LocalID, "request_id": nil, "state": "denied",
+				"user_message": "Too many requests at once. Please wait a minute, then try again.", "reason_code": "rate_limited",
+				"cooldown_until": nil, "expires_at": nil})
+		}
+	case "login_challenge":
+		if localIDRe.MatchString(body.LocalChallengeID) {
+			m.sendChallengeState(u.DeviceID, body.LocalChallengeID, nil, "refused", "rate_limited")
+		}
+	}
+	now := time.Now()
+	m.mu.Lock()
+	if m.dropNoted == nil {
+		m.dropNoted = map[int64]time.Time{}
+	}
+	note := now.Sub(m.dropNoted[u.DeviceID]) > 10*time.Minute
+	if note {
+		m.dropNoted[u.DeviceID] = now
+	}
+	m.mu.Unlock()
+	if note {
+		m.event(ctx, u.DeviceID, u.ClientID, 0, "broker.rate_dropped", systemActor, map[string]any{"kind": clip(u.Env.Kind, 64), "seq": u.Env.Seq})
+	}
+}
 
 type bucket struct {
 	tokens float64
@@ -981,6 +1119,55 @@ func (m *module) allowEnvelope(deviceID int64, kind string) bool {
 	return true
 }
 
+// Each device may have at most maxDeviceEventsPerDay broker events, and maxDeviceEventBytesPerDay of them, stored
+// in a day (UTC); the event trail is never pruned (review B-24). Counted in memory, so a restart starts the day over.
+const (
+	maxDeviceEventsPerDay     = 10000
+	maxDeviceEventBytesPerDay = 32 << 20
+)
+
+type eventBudget struct {
+	day     string
+	count   int
+	bytes   int
+	alerted bool
+}
+
+// takeEventBudget counts one broker event of n bytes against the device's day. Past the budget it raises one alert
+// for the day and reports false.
+func (m *module) takeEventBudget(ctx context.Context, deviceID int64, n int) bool {
+	day := time.Now().UTC().Format("2006-01-02")
+	m.mu.Lock()
+	if m.eventBudgets == nil {
+		m.eventBudgets = map[int64]*eventBudget{}
+	}
+	b := m.eventBudgets[deviceID]
+	if b == nil || b.day != day {
+		if b == nil && len(m.eventBudgets) > 100000 {
+			m.eventBudgets = map[int64]*eventBudget{}
+		}
+		b = &eventBudget{day: day}
+		m.eventBudgets[deviceID] = b
+	}
+	over := b.count >= maxDeviceEventsPerDay || b.bytes+n > maxDeviceEventBytesPerDay
+	alert := over && !b.alerted
+	if over {
+		b.alerted = true
+	} else {
+		b.count++
+		b.bytes += n
+	}
+	m.mu.Unlock()
+	if alert {
+		m.raiseAlert(ctx, Alert{DeviceID: deviceID, Key: "jit:event-budget:" + day, Kind: "jit", Severity: "warning",
+			Title: "Admin access module sends too many events",
+			Message: fmt.Sprintf("The device sent more than %d admin access events (or %d MiB) today. Further events are not recorded until "+
+				"tomorrow (UTC). Check the device's Admin access tab.", maxDeviceEventsPerDay, maxDeviceEventBytesPerDay>>20),
+			Notify: false})
+	}
+	return !over
+}
+
 type brokerEventBody struct {
 	Category string          `json:"category"`
 	Severity string          `json:"severity"`
@@ -993,6 +1180,9 @@ func (m *module) onBrokerEvent(ctx context.Context, u *upCtx) error {
 	if err := json.Unmarshal(u.Env.Body, &body); err != nil {
 		return err
 	}
+	if !m.takeEventBudget(ctx, u.DeviceID, len(u.Env.Body)) {
+		return nil // acknowledged and dropped: the broker's outbox must not stall behind it
+	}
 	body.Category, body.Message = clip(body.Category, 64), clip(body.Message, 1000)
 	switch body.Severity {
 	case "info", "warning", "error", "critical":
@@ -1000,8 +1190,11 @@ func (m *module) onBrokerEvent(ctx context.Context, u *upCtx) error {
 		body.Severity = "info"
 	}
 	data := map[string]any{"category": body.Category, "severity": body.Severity, "message": body.Message, "pending_key": u.Pending}
-	if len(body.Data) > 0 && len(body.Data) < 16<<10 && json.Valid(body.Data) {
-		data["data"] = body.Data
+	// The device's data is decoded and its strings clipped, never embedded as sent (review B-22).
+	if len(body.Data) > 0 && len(body.Data) < 16<<10 {
+		if d := deviceJSON(body.Data, 1000); d != nil {
+			data["data"] = d
+		}
 	}
 	// Link the event to its lease and request when it names them, so it shows in their history: change receipts of
 	// tasks (category change_receipt) and child processes seen inside a lease's job (category child_process).
@@ -1028,6 +1221,10 @@ func (m *module) onBrokerEvent(ctx context.Context, u *upCtx) error {
 	switch body.Category {
 	case "change_receipt":
 		kind = "task.change_receipt"
+	case "clock_behind":
+		// A policy arrived issued well ahead of the device clock (review B-32): offline approval is off until it is
+		// corrected. data.behind_s says by how much.
+		kind = "broker.clock_behind"
 	case "native_first_process_unseen", "native_foreign_sign_in_failure", "native_sign_in_after_failure", nativeNotComparedCategory:
 		// Warnings the broker raises about a native release (section 11.5, N11), and that a native lease held no file
 		// (Fable's assessment ND-L1): native events of their own, on the lease they name.

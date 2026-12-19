@@ -40,6 +40,21 @@ type attemptAnswer struct {
 	Msg    string
 }
 
+// attemptRefused records a refused attempt. The request number comes from the device, so the event is filed under it
+// only when it is one of this device's requests; otherwise under none, with the number kept in the data (review B-23).
+func (m *module) attemptRefused(ctx context.Context, deviceID, clientID int64, a wire.Attempt, state wire.AttemptEnd, reason, detail string) {
+	data := map[string]any{"attempt_id": a.AttemptID, "decision_id": a.DecisionID, "state": state, "reason_code": reason, "detail": detail}
+	requestID := a.RequestID
+	if requestID != 0 {
+		var own bool
+		if err := m.a.DB.QueryRow(ctx, `select exists(select 1 from jit_requests where id = $1 and device_id = $2)`, requestID, deviceID).
+			Scan(&own); err != nil || !own {
+			data["claimed_request_id"], requestID = requestID, 0
+		}
+	}
+	m.event(ctx, deviceID, clientID, requestID, "attempt.refused", systemActor, data)
+}
+
 func stale(reason, format string, args ...any) *attemptAnswer {
 	return &attemptAnswer{State: wire.AttemptEndStale, Reason: reason, Msg: fmt.Sprintf(format, args...)}
 }
@@ -72,8 +87,7 @@ func (m *module) onAttempt(ctx context.Context, u *upCtx) error {
 	}
 	answer := func(ans *attemptAnswer) error {
 		m.sendAttemptState(u.DeviceID, a.AttemptID, a.LocalID, ans.State, ans.Reason, "")
-		m.event(ctx, u.DeviceID, u.ClientID, a.RequestID, "attempt.refused", systemActor, map[string]any{"attempt_id": a.AttemptID,
-			"decision_id": a.DecisionID, "state": ans.State, "reason_code": ans.Reason, "detail": ans.Msg})
+		m.attemptRefused(ctx, u.DeviceID, u.ClientID, a, ans.State, ans.Reason, ans.Msg)
 		return nil
 	}
 	switch {
@@ -125,8 +139,7 @@ func (m *module) onAttempt(ctx context.Context, u *upCtx) error {
 			case err == nil && why == "":
 				err = m.redeemAttempt(bg, &uc, a)
 			case err == nil:
-				m.event(bg, uc.DeviceID, uc.ClientID, a.RequestID, "attempt.refused", systemActor, map[string]any{"attempt_id": a.AttemptID,
-					"decision_id": a.DecisionID, "state": wire.AttemptEndStale, "reason_code": "connectivity_required", "detail": why})
+				m.attemptRefused(bg, uc.DeviceID, uc.ClientID, a, wire.AttemptEndStale, "connectivity_required", why)
 				m.sendAttemptState(uc.DeviceID, a.AttemptID, a.LocalID, wire.AttemptEndStale, "connectivity_required", "")
 			}
 			if err != nil {
@@ -176,8 +189,7 @@ func (m *module) policyCurrent(ctx context.Context, deviceID int64) bool {
 func (m *module) redeemAttempt(ctx context.Context, u *upCtx, a wire.Attempt) error {
 	answer := func(ans *attemptAnswer) error {
 		m.sendAttemptState(u.DeviceID, a.AttemptID, a.LocalID, ans.State, ans.Reason, "")
-		m.event(ctx, u.DeviceID, u.ClientID, a.RequestID, "attempt.refused", systemActor, map[string]any{"attempt_id": a.AttemptID,
-			"decision_id": a.DecisionID, "state": ans.State, "reason_code": ans.Reason, "detail": ans.Msg})
+		m.attemptRefused(ctx, u.DeviceID, u.ClientID, a, ans.State, ans.Reason, ans.Msg)
 		return nil
 	}
 	var out *grantOut

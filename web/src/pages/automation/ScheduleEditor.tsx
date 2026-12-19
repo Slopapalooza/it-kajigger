@@ -153,9 +153,11 @@ function IntervalInput({ minutes, onChange, disabled }: { minutes: number | unde
  * Edits a schedule. `types` limits the choices (policies and tasks do not offer the same set), and `typeLabels`
  * rewords a choice where the general wording does not fit. A missing value is shown as "Not set" until a type is chosen.
  */
-export function ScheduleEditor({ value, onChange, types = ALL_SCHEDULE_TYPES, disabled, typeLabels }: {
+export function ScheduleEditor({ value, onChange, types = ALL_SCHEDULE_TYPES, disabled, typeLabels, offlineNote }: {
   value: Schedule | null | undefined; onChange: (s: Schedule) => void; types?: ScheduleType[]; disabled?: boolean;
   typeLabels?: Partial<Record<ScheduleType, string>>;
+  /** What a device that is offline at the time does, in place of "runs it when it reconnects". */
+  offlineNote?: string;
 }) {
   const label = (t: ScheduleType) => typeLabels?.[t] ?? TYPE_LABELS[t];
   if (!value || !value.type) {
@@ -174,7 +176,7 @@ export function ScheduleEditor({ value, onChange, types = ALL_SCHEDULE_TYPES, di
         <span className="text-[13px] text-ink-600">at</span>
         <TimeInput disabled={disabled} value={s.time} onChange={(time) => set({ time })} />
       </label>
-      <HelpTip>Each device&apos;s own clock and time zone. A device that is offline at that time runs it when it reconnects.</HelpTip>
+      <HelpTip>Each device&apos;s own clock and time zone. {offlineNote ?? "A device that is offline at that time runs it when it reconnects."}</HelpTip>
     </span>
   );
   const options = types.includes(s.type) ? types : [s.type, ...types];

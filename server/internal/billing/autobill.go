@@ -62,7 +62,7 @@ func (m *module) listUnbilled(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	for _, c := range covClients {
-		if err := applyCoverage(ctx, m.a.DB, c); err != nil {
+		if err := refreshCoverage(ctx, m.a.DB, c); err != nil {
 			return err
 		}
 	}
@@ -290,6 +290,9 @@ func (m *module) invoiceUnbilled(w http.ResponseWriter, r *http.Request) error {
 	if in.ClientID <= 0 || len(in.TicketIDs)+len(in.TimeEntryIDs)+len(in.MaterialIDs) == 0 {
 		return httpx.BadRequest("choose a client and at least one ticket or material")
 	}
+	if err := access.Allowed(r, &in.ClientID, false); err != nil {
+		return err
+	}
 	ctx := r.Context()
 	s, err := m.settings(ctx)
 	if err != nil {
@@ -318,8 +321,11 @@ func (m *module) invoiceUnbilled(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
-// afterSweep emails a sent invoice and charges the saved payment method when asked to.
-func (m *module) afterSweep(ctx context.Context, clientID, invoiceID int64, send, autopay bool) map[string]any {
+// afterSweep emails a sent invoice and charges the saved payment method when asked to. what names the invoice's
+// origin in activity entries ("automatic billing", "agreement Managed services"). userID is the technician who
+// started it (0 for the billing worker); a charge they start is recorded as theirs. A failed email or charge is
+// logged as an error activity, because the invoice is already marked sent and nobody may be watching.
+func (m *module) afterSweep(ctx context.Context, clientID, invoiceID int64, send, autopay bool, what string, userID int64) map[string]any {
 	out := map[string]any{}
 	if !send {
 		return out
@@ -328,18 +334,52 @@ func (m *module) afterSweep(ctx context.Context, clientID, invoiceID int64, send
 	out["emailed"], out["to"] = err == nil, to
 	if err != nil {
 		out["email_error"] = err.Error()
-		slog.Warn("swept invoice email not sent", "invoice", invoiceID, "err", err)
+		slog.Warn("automatic invoice email not sent", "invoice", invoiceID, "err", err)
+		var number string
+		_ = m.a.DB.QueryRow(ctx, `select prefix || number from invoices where id = $1`, invoiceID).Scan(&number)
+		m.a.LogActivity(ctx, app.Activity{ClientID: clientID, Kind: "billing.invoice_email_failed", Severity: "error",
+			Message: fmt.Sprintf("Invoice %s (%s) is marked sent but was not emailed: %s. Send it again from the invoice.", number, what, err.Error()),
+			Data:    map[string]any{"invoice_id": invoiceID}})
 	}
 	if autopay {
-		if _, err := m.chargeSaved(ctx, invoiceID, "autopay", 0); err != nil {
+		// An invoice that owes nothing (a zero or credit total) is not charged.
+		var due bool
+		if err := m.a.DB.QueryRow(ctx, `select total - amount_paid > 0 from invoices where id = $1`, invoiceID).Scan(&due); err == nil && !due {
+			out["charge_skipped"] = "nothing is due"
+			return out
+		}
+		out["charge_attempted"] = true
+		res, err := m.chargeSaved(ctx, invoiceID, "autopay", userID)
+		if err != nil {
 			out["autopay_error"] = err.Error()
 			m.a.LogActivity(ctx, app.Activity{ClientID: clientID, Kind: "billing.autopay_failed", Severity: "error",
-				Message: "Autopay failed for an automatic invoice: " + err.Error(), Data: map[string]any{"invoice_id": invoiceID}})
+				Message: "Autopay failed for " + what + ": " + err.Error(), Data: map[string]any{"invoice_id": invoiceID}})
 		} else {
-			out["charged"] = true
+			out["charged"], out["charge"] = true, res
 		}
 	}
 	return out
+}
+
+// auditCharge records the charge afterSweep made (or tried) for a technician's request.
+func (m *module) auditCharge(r *http.Request, clientID, invoiceID int64, out map[string]any) {
+	if out["charge_attempted"] != true {
+		return
+	}
+	if e, failed := out["autopay_error"].(string); failed {
+		m.a.Audit(r, "charge", "invoice", invoiceID, clientID, "Charging the saved payment method failed: "+e)
+		return
+	}
+	summary := "Charged the saved payment method"
+	if res, ok := out["charge"].(map[string]any); ok {
+		if cents, ok := res["total_cents"].(int64); ok {
+			summary += " " + money(cents, "")
+		}
+		if st, _ := res["status"].(string); st != "" && st != "succeeded" {
+			summary += " (" + st + ")"
+		}
+	}
+	m.a.Audit(r, "charge", "invoice", invoiceID, clientID, summary)
 }
 
 // POST /billing/clients/{id}/sweep {time, materials, resolved_only, send}: bill the client's unbilled work
@@ -397,7 +437,8 @@ func (m *module) sweepClient(w http.ResponseWriter, r *http.Request) error {
 		return nil
 	}
 	m.a.Audit(r, "create", "invoice", res.InvoiceID, clientID, fmt.Sprintf("Swept unbilled work: time from %d ticket(s), %d material(s)", res.Tickets, res.Materials))
-	out := m.afterSweep(ctx, clientID, res.InvoiceID, in.Send, in.Autopay)
+	out := m.afterSweep(ctx, clientID, res.InvoiceID, in.Send, in.Autopay, "swept unbilled work", auth.From(ctx).ID)
+	m.auditCharge(r, clientID, res.InvoiceID, out)
 	out["invoice_id"], out["tickets"], out["materials"] = res.InvoiceID, res.Tickets, res.Materials
 	httpx.JSON(w, http.StatusCreated, out)
 	return nil
@@ -515,7 +556,9 @@ func (m *module) putAutoBilling(w http.ResponseWriter, r *http.Request) error {
 		_, err := tx.Exec(ctx, `update clients set auto_bill = $2, auto_bill_time = coalesce($3, auto_bill_time), auto_bill_materials = coalesce($4, auto_bill_materials),
 				auto_bill_resolved_only = coalesce($5, auto_bill_resolved_only), auto_bill_send = coalesce($6, auto_bill_send),
 				auto_bill_autopay = coalesce($7, auto_bill_autopay),
-				auto_bill_next = case when $2 = 'off' then null else coalesce($8::text::date, auto_bill_next) end, updated_at = now()
+				auto_bill_next = case when $2 = 'off' then null else coalesce($8::text::date, auto_bill_next) end,
+				auto_bill_anchor_day = case when $2 <> 'off' and $8::text::date is not null then extract(day from $8::text::date) else auto_bill_anchor_day end,
+				updated_at = now()
 			where id = $1`, id, frequency, in.Time, in.Materials, in.ResolvedOnly, in.Send, in.Autopay, next)
 		return err
 	})
@@ -541,10 +584,12 @@ func (m *module) autoBill(ctx context.Context, clientID int64) (sweepResult, err
 	err = pgx.BeginFunc(ctx, m.a.DB, func(tx pgx.Tx) error {
 		var frequency string
 		var due time.Time
+		var anchorDay *int
 		o := sweepOpts{}
-		if err := tx.QueryRow(ctx, `select name, auto_bill, auto_bill_time, auto_bill_materials, auto_bill_resolved_only, auto_bill_send, auto_bill_autopay, auto_bill_next
+		if err := tx.QueryRow(ctx, `select name, auto_bill, auto_bill_time, auto_bill_materials, auto_bill_resolved_only, auto_bill_send, auto_bill_autopay, auto_bill_next,
+				auto_bill_anchor_day
 			from clients where id = $1 and archived_at is null and auto_bill <> 'off' and auto_bill_next <= current_date for update`, clientID).
-			Scan(&name, &frequency, &o.Time, &o.Materials, &o.ResolvedOnly, &send, &autopay, &due); err != nil {
+			Scan(&name, &frequency, &o.Time, &o.Materials, &o.ResolvedOnly, &send, &autopay, &due, &anchorDay); err != nil {
 			return err
 		}
 		if send {
@@ -556,11 +601,7 @@ func (m *module) autoBill(ctx context.Context, clientID int64) (sweepResult, err
 		}
 		// Advance from the scheduled date so a late run does not shift the cycle; missed cycles are skipped
 		// (the sweep already picked up everything that was waiting).
-		today := kdb.Today()
-		next := due
-		for !next.After(today) {
-			next = advance(next, frequency)
-		}
+		next := nextAfter(due, kdb.Today(), frequency, derefInt(anchorDay))
 		_, e = tx.Exec(ctx, `update clients set auto_bill_last = current_date, auto_bill_next = $2 where id = $1`, clientID, next)
 		return e
 	})
@@ -573,7 +614,7 @@ func (m *module) autoBill(ctx context.Context, clientID int64) (sweepResult, err
 	m.a.LogActivity(ctx, app.Activity{ClientID: clientID, Kind: "billing.invoice",
 		Message: fmt.Sprintf("Automatic billing invoiced %s: time from %d ticket(s), %d material(s)", name, res.Tickets, res.Materials),
 		Data:    map[string]any{"invoice_id": res.InvoiceID}})
-	m.afterSweep(ctx, clientID, res.InvoiceID, send, autopay)
+	m.afterSweep(ctx, clientID, res.InvoiceID, send, autopay, "automatic billing", 0)
 	return res, nil
 }
 

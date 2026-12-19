@@ -1,6 +1,17 @@
 package crud
 
-import "testing"
+import (
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/go-chi/chi/v5"
+
+	"kajigger/internal/auth"
+	"kajigger/internal/httpx"
+)
 
 func TestOrderByWhitelist(t *testing.T) {
 	h := &handler{res: &Resource{Table: "things", Sort: "t.name", Fields: []Field{{Name: "name"}, {Name: "rank", Kind: Int}}}}
@@ -61,5 +72,21 @@ func TestCoerce(t *testing.T) {
 	got, err := coerce(Field{Name: "l", Kind: TextArray}, []any{" a ", "", "b"})
 	if l, _ := got.([]string); err != nil || len(l) != 2 || l[0] != "a" || l[1] != "b" {
 		t.Errorf("text array = %#v, %v", got, err)
+	}
+}
+
+// A record whose delete cascades far is deleted for good only by an administrator; anyone else gets 403 before
+// anything is read or changed.
+func TestAdminPermanentDelete(t *testing.T) {
+	h := &handler{res: &Resource{Table: "clients", Label: "client", SoftDelete: true, AdminPermanentDelete: true}}
+	tech := &auth.User{ID: 2, Role: "technician", Perms: map[string]bool{"clients.edit": true}, AllClients: true}
+	req := httptest.NewRequest(http.MethodDelete, "/clients/5?permanent=1", nil)
+	rc := chi.NewRouteContext()
+	rc.URLParams.Add("id", "5")
+	req = req.WithContext(context.WithValue(auth.WithUser(req.Context(), tech), chi.RouteCtxKey, rc))
+	err := h.delete(httptest.NewRecorder(), req)
+	var he *httpx.Error
+	if !errors.As(err, &he) || he.Status != http.StatusForbidden {
+		t.Fatalf("permanent delete by a technician: %v", err)
 	}
 }

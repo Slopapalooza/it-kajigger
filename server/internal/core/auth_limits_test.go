@@ -3,6 +3,8 @@ package core
 import (
 	"net/http/httptest"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -87,5 +89,70 @@ func TestLoginLimiterPerAddressAcrossEmails(t *testing.T) {
 	}
 	if ip, email := loginKeys(r, "fresh@example.com"); !l.blocked(ip, email) {
 		t.Fatal("the address was not blocked after trying many accounts")
+	}
+}
+
+// Parallel attempts are counted when they start, so a burst gets no more tries than the limit.
+func TestLoginLimiterCountsParallelAttempts(t *testing.T) {
+	l := &loginLimiter{fails: map[string][]time.Time{}}
+	r := httptest.NewRequest("POST", "/api/v1/auth/login", nil)
+	ip, email := loginKeys(r, "burst@example.com")
+	var passed atomic.Int32
+	var wg sync.WaitGroup
+	for range 50 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, hit := l.take(ip, email, false); hit == hitNone {
+				passed.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	if n := passed.Load(); n != limitPerIP {
+		t.Fatalf("%d attempts passed, want %d", n, limitPerIP)
+	}
+}
+
+// An attempt that was not a failure (a successful sign-in, a missing two-factor code) is taken back.
+func TestLoginLimiterForgives(t *testing.T) {
+	l := &loginLimiter{fails: map[string][]time.Time{}}
+	r := httptest.NewRequest("POST", "/api/v1/auth/login", nil)
+	ip, email := loginKeys(r, "ok@example.com")
+	for range 3 * limitPerAddress {
+		at, hit := l.take(ip, email, false)
+		if hit != hitNone {
+			t.Fatal("refused although every attempt was forgiven")
+		}
+		l.forgive(at, ip, email)
+	}
+	if len(l.fails) != 0 {
+		t.Fatalf("counts left after forgiving: %v", l.fails)
+	}
+}
+
+// A held account refuses attempts from new addresses but not from one it signed in from (skipAccount), and the
+// hold is reported once per window.
+func TestLoginLimiterHeldAccount(t *testing.T) {
+	l := &loginLimiter{fails: map[string][]time.Time{}}
+	for i := range limitPerEmail {
+		r := httptest.NewRequest("POST", "/api/v1/auth/login", nil)
+		r.RemoteAddr = "203.0.113." + strconv.Itoa(i+1) + ":40000"
+		ip, email := loginKeys(r, "held@example.com")
+		if _, hit := l.take(ip, email, false); hit != hitNone {
+			t.Fatalf("refused after %d attempts", i)
+		}
+	}
+	r := httptest.NewRequest("POST", "/api/v1/auth/login", nil)
+	r.RemoteAddr = "198.51.100.7:40000"
+	ip, email := loginKeys(r, "held@example.com")
+	if _, hit := l.take(ip, email, false); hit != hitAccount {
+		t.Fatalf("hit = %v, want the account limit", hit)
+	}
+	if _, hit := l.take(ip, email, true); hit != hitNone {
+		t.Fatalf("a known address was refused: %v", hit)
+	}
+	if !l.newHold(email) || l.newHold(email) {
+		t.Fatal("the hold was not reported exactly once")
 	}
 }

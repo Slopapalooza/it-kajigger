@@ -1,8 +1,10 @@
 package core
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -22,11 +24,30 @@ import (
 // email, 30 per IP across all emails (so one address cannot try a password against every account), and 20 per
 // email from anywhere. The IP comes from X-Forwarded-For, which a caller can make up, so the
 // per-email limit is what actually caps password guessing against one account.
+//
+// Each attempt is counted when it starts (take) and forgiven when it turns out not to be a failure, so a burst of
+// parallel requests cannot all pass the check before the first failure is recorded. Once an account reaches its
+// per-email limit, only IP addresses it signed in from before (in the last 90 days) can keep trying, within their
+// own per-IP limits: someone who knows the address cannot lock its technician out from everywhere.
 type loginLimiter struct {
 	mu    sync.Mutex
 	fails map[string][]time.Time
 	swept time.Time
+	// held remembers when an account's hold was last written to the audit log, so it is written once per window.
+	held map[string]time.Time
 }
+
+// limitHit says which limit refused an attempt.
+type limitHit int
+
+const (
+	hitNone    limitHit = iota
+	hitAddress          // the per-IP-and-email or the per-IP limit
+	hitAccount          // the per-email limit
+)
+
+// maxEmailLen is the longest email address accepted for sign-in (the limit of an address in mail).
+const maxEmailLen = 254
 
 const (
 	limitWindow     = 10 * time.Minute
@@ -65,9 +86,83 @@ func (l *loginLimiter) recent(key string, cut time.Time) int {
 func (l *loginLimiter) blocked(ipKey, emailKey string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	return l.check(ipKey, emailKey, false) != hitNone
+}
+
+func (l *loginLimiter) check(ipKey, emailKey string, skipAccount bool) limitHit {
 	cut := time.Now().Add(-limitWindow)
-	return l.recent(ipKey, cut) >= limitPerIP || l.recent(emailKey, cut) >= limitPerEmail ||
-		l.recent(addressKey(ipKey), cut) >= limitPerAddress
+	if l.recent(ipKey, cut) >= limitPerIP || l.recent(addressKey(ipKey), cut) >= limitPerAddress {
+		return hitAddress
+	}
+	if !skipAccount && l.recent(emailKey, cut) >= limitPerEmail {
+		return hitAccount
+	}
+	return hitNone
+}
+
+// take checks the limits and, when none is reached, counts the attempt at once as a failure. It returns the time it
+// was counted at, for forgive. skipAccount ignores the per-email limit (for an address the account signed in from).
+func (l *loginLimiter) take(ipKey, emailKey string, skipAccount bool) (time.Time, limitHit) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if hit := l.check(ipKey, emailKey, skipAccount); hit != hitNone {
+		return time.Time{}, hit
+	}
+	now := time.Now()
+	for _, k := range []string{ipKey, addressKey(ipKey), emailKey} {
+		l.fails[k] = append(l.fails[k], now)
+	}
+	l.sweep(now)
+	return now, hitNone
+}
+
+// forgive takes back an attempt counted by take that turned out not to be a failure.
+func (l *loginLimiter) forgive(at time.Time, ipKey, emailKey string) {
+	if at.IsZero() {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, k := range []string{ipKey, addressKey(ipKey), emailKey} {
+		list := l.fails[k]
+		for i, t := range list {
+			if t.Equal(at) {
+				l.fails[k] = append(list[:i], list[i+1:]...)
+				break
+			}
+		}
+		if len(l.fails[k]) == 0 {
+			delete(l.fails, k)
+		}
+	}
+}
+
+// note counts a refused attempt against the caller's IP only, so a caller that keeps knocking on a held account is
+// stopped by its per-IP limit.
+func (l *loginLimiter) note(ipKey string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	a := addressKey(ipKey)
+	l.fails[a] = append(l.fails[a], time.Now())
+}
+
+// newHold reports whether the account just reached its per-email limit and the hold has not been reported in this
+// window (so the audit log gets one entry per hold, not one per attempt).
+func (l *loginLimiter) newHold(emailKey string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := time.Now()
+	if l.recent(emailKey, now.Add(-limitWindow)) < limitPerEmail {
+		return false
+	}
+	if t, ok := l.held[emailKey]; ok && now.Sub(t) < limitWindow {
+		return false
+	}
+	if l.held == nil {
+		l.held = map[string]time.Time{}
+	}
+	l.held[emailKey] = now
+	return true
 }
 
 func (l *loginLimiter) fail(keys ...string) {
@@ -81,11 +176,20 @@ func (l *loginLimiter) fail(keys ...string) {
 			l.fails[a] = append(l.fails[a], now)
 		}
 	}
-	// Forget keys that have aged out, so made-up emails or addresses cannot grow the map without bound.
+	l.sweep(now)
+}
+
+// sweep forgets keys that have aged out, so made-up emails or addresses cannot grow the map without bound.
+func (l *loginLimiter) sweep(now time.Time) {
 	if now.Sub(l.swept) > limitWindow {
 		l.swept = now
 		for k := range l.fails {
 			l.recent(k, now.Add(-limitWindow))
+		}
+		for k, t := range l.held {
+			if now.Sub(t) > limitWindow {
+				delete(l.held, k)
+			}
 		}
 	}
 }
@@ -97,6 +201,16 @@ func (l *loginLimiter) reset(key string) {
 }
 
 var limiter = &loginLimiter{fails: map[string][]time.Time{}}
+
+// signedInFrom reports whether the technician with this email signed in from ip in the last 90 days (the audit log's
+// sign-in entries).
+func (m *module) signedInFrom(ctx context.Context, email, ip string) (bool, error) {
+	var ok bool
+	err := m.a.DB.QueryRow(ctx, `select exists(select 1 from users u
+		join audit_log a on a.entity_type = 'user' and a.entity_id = u.id::text
+		where lower(u.email) = lower($1) and a.action = 'login' and a.ip = $2 and a.ts > now() - interval '90 days')`, email, ip).Scan(&ok)
+	return ok, err
+}
 
 // newUserPreferences are a new account's UI preferences: What's new counts as seen for the version that is running,
 // so a new technician is not shown notes of releases from before they joined.
@@ -214,53 +328,90 @@ func (m *module) login(w http.ResponseWriter, r *http.Request) error {
 	if err := httpx.Decode(r, &in); err != nil {
 		return err
 	}
-	key, emailKey := loginKeys(r, in.Email)
-	if limiter.blocked(key, emailKey) {
-		return &httpx.Error{Status: http.StatusTooManyRequests, Message: "too many failed sign-in attempts; try again in a few minutes"}
+	invalidCred := &httpx.Error{Status: http.StatusUnauthorized, Message: "incorrect email or password", Code: "invalid_credentials"}
+	tooMany := &httpx.Error{Status: http.StatusTooManyRequests, Message: "too many failed sign-in attempts; try again in a few minutes"}
+	if len(strings.TrimSpace(in.Email)) > maxEmailLen {
+		return invalidCred // no account has such an address; nothing about it is kept
 	}
+	key, emailKey := loginKeys(r, in.Email)
+	at, hit := limiter.take(key, emailKey, false)
+	if hit == hitAccount {
+		// The account is held: only an address it signed in from before may keep trying.
+		known, err := m.signedInFrom(r.Context(), strings.TrimSpace(in.Email), httpx.ClientIP(r))
+		if err != nil {
+			return err
+		}
+		if known {
+			at, hit = limiter.take(key, emailKey, true)
+		} else {
+			limiter.note(key)
+		}
+	}
+	if hit != hitNone {
+		return tooMany
+	}
+	// The attempt counts as a failure unless it turns out otherwise.
+	failed := true
+	defer func() {
+		if !failed {
+			limiter.forgive(at, key, emailKey)
+		}
+	}()
 	var (
-		id          int64
-		hash        *string
-		name        string
-		totpOn      bool
-		totpSecret  []byte
-		disabled    bool
-		isAdmin     bool
-		invalidCred = &httpx.Error{Status: http.StatusUnauthorized, Message: "incorrect email or password", Code: "invalid_credentials"}
+		id         int64
+		hash       *string
+		name       string
+		totpOn     bool
+		totpSecret []byte
+		disabled   bool
+		isAdmin    bool
 	)
 	err := m.a.DB.QueryRow(r.Context(), `select u.id, u.name, u.password_hash, u.totp_enabled, u.totp_secret_enc, u.disabled, 'admin' = any(r.permissions)
 		from users u join roles r on r.id = u.role_id where u.email = $1`,
 		strings.TrimSpace(in.Email)).Scan(&id, &name, &hash, &totpOn, &totpSecret, &disabled, &isAdmin)
 	if errors.Is(err, pgx.ErrNoRows) || (err == nil && hash == nil) {
-		auth.VerifyPassword("$argon2id$v=19$m=65536,t=2,p=2$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", in.Password) // equalize timing
-		limiter.fail(key, emailKey)
+		if err := auth.EqualizeTiming(r.Context(), in.Password); err != nil {
+			failed = false
+			return err
+		}
 		return invalidCred
 	}
 	if err != nil {
+		failed = false
 		return err
 	}
-	if !auth.VerifyPassword(*hash, in.Password) || disabled {
-		limiter.fail(key, emailKey)
+	ok, err := auth.CheckPassword(r.Context(), *hash, in.Password)
+	if err != nil {
+		failed = false
+		return err
+	}
+	if !ok || disabled {
+		m.reportHold(r, emailKey, id, strings.TrimSpace(in.Email))
 		return invalidCred
 	}
 	if sso, err := m.ssoConfig(r.Context()); err != nil {
+		failed = false
 		return err
 	} else if sso.Enabled && sso.passwordLogin() == "admins" && !isAdmin {
+		failed = false
 		return &httpx.Error{Status: http.StatusForbidden, Message: "sign in with " + sso.label() + " instead", Code: "sso_required"}
 	}
 	if totpOn {
 		if in.Code == "" {
+			failed = false
 			return &httpx.Error{Status: http.StatusUnauthorized, Message: "enter the code from your authenticator app", Code: "totp_required"}
 		}
 		secret, err := m.a.Vault.Open(totpSecret)
 		if err != nil {
+			failed = false
 			return err
 		}
 		if !totp.Validate(strings.TrimSpace(in.Code), secret) || !usedCodes.first(id, strings.TrimSpace(in.Code)) {
-			limiter.fail(key, emailKey)
+			m.reportHold(r, emailKey, id, strings.TrimSpace(in.Email))
 			return &httpx.Error{Status: http.StatusUnauthorized, Message: "that code is not valid", Code: "totp_invalid"}
 		}
 	}
+	failed = false
 	limiter.reset(key)
 	if err := m.a.Auth.StartSessionWith(w, r, id, map[bool]string{true: "totp"}[totpOn]); err != nil {
 		return err
@@ -269,6 +420,17 @@ func (m *module) login(w http.ResponseWriter, r *http.Request) error {
 		values($1,$2,'login','user',$1::text,'Signed in',$3)`, id, name, httpx.ClientIP(r))
 	httpx.OK(w, map[string]any{"ok": true})
 	return nil
+}
+
+// reportHold writes one audit entry when failed attempts put an existing account on hold.
+func (m *module) reportHold(r *http.Request, emailKey string, id int64, email string) {
+	if !limiter.newHold(emailKey) {
+		return
+	}
+	_, _ = m.a.DB.Exec(context.WithoutCancel(r.Context()), `insert into audit_log(action, entity_type, entity_id, summary, ip)
+		values('login_held', 'user', $1, $2, $3)`, strconv.FormatInt(id, 10),
+		fmt.Sprintf("Password sign-in held for %s after %d failed attempts in 10 minutes; only addresses it signed in from before can try for now", email, limitPerEmail),
+		httpx.ClientIP(r))
 }
 
 // POST /auth/logout
@@ -296,6 +458,9 @@ func (m *module) changePassword(w http.ResponseWriter, r *http.Request) error {
 	var in struct {
 		Current string `json:"current"`
 		New     string `json:"new"`
+		// KeepAPIKeys keeps the account's API keys; by default they are revoked with the old password, since
+		// whoever knew it could have made them.
+		KeepAPIKeys bool `json:"keep_api_keys"`
 	}
 	if err := httpx.Decode(r, &in); err != nil {
 		return err
@@ -307,7 +472,9 @@ func (m *module) changePassword(w http.ResponseWriter, r *http.Request) error {
 	if hash == nil {
 		return httpx.BadRequest("your account signs in with single sign-on and has no password; ask an administrator to set one")
 	}
-	if !auth.VerifyPassword(*hash, in.Current) {
+	if ok, err := auth.CheckPassword(r.Context(), *hash, in.Current); err != nil {
+		return err
+	} else if !ok {
 		return httpx.BadRequest("current password is incorrect")
 	}
 	if err := auth.ValidatePassword(in.New); err != nil {
@@ -328,8 +495,60 @@ func (m *module) changePassword(w http.ResponseWriter, r *http.Request) error {
 	if _, err := m.a.DB.Exec(r.Context(), `delete from sessions where user_id = $1 and id <> $2`, u.ID, current); err != nil {
 		return err
 	}
-	m.a.Audit(r, "update", "user", u.ID, 0, "Changed own password")
-	httpx.OK(w, map[string]any{"ok": true})
+	var revoked int64
+	if !in.KeepAPIKeys {
+		tag, err := m.a.DB.Exec(r.Context(), `delete from api_keys where user_id = $1`, u.ID)
+		if err != nil {
+			return err
+		}
+		revoked = tag.RowsAffected()
+	}
+	summary := "Changed own password"
+	switch {
+	case revoked > 0:
+		summary += fmt.Sprintf(" (%d API keys revoked)", revoked)
+	case in.KeepAPIKeys:
+		summary += " (API keys kept)"
+	}
+	m.a.Audit(r, "update", "user", u.ID, 0, summary)
+	httpx.OK(w, map[string]any{"ok": true, "api_keys_revoked": revoked})
+	return nil
+}
+
+// reauthWindow is how recent a single sign-on must be to stand in for a password (accounts without one).
+const reauthWindow = 10 * time.Minute
+
+// confirmIdentity asks a browser session to prove it is the technician before an action that outlives the session:
+// the account password, or for an account without one (single sign-on only), a sign-in in the last reauthWindow.
+// what completes the sentence in the error ("enter your current password to <what>").
+func (m *module) confirmIdentity(r *http.Request, u *auth.User, password, what string) error {
+	var hash *string
+	if err := m.a.DB.QueryRow(r.Context(), `select password_hash from users where id = $1`, u.ID).Scan(&hash); err != nil {
+		return err
+	}
+	if hash == nil {
+		var fresh bool
+		if c, err := r.Cookie(auth.CookieName); err == nil {
+			if err := m.a.DB.QueryRow(r.Context(), `select exists(select 1 from sessions where id = $1 and created_at > now() - $2::text::interval)`,
+				auth.HashToken(c.Value), fmt.Sprintf("%d seconds", int(reauthWindow.Seconds()))).Scan(&fresh); err != nil {
+				return err
+			}
+		}
+		if !fresh {
+			return &httpx.Error{Status: http.StatusForbidden, Code: "reauth_required",
+				Message: fmt.Sprintf("sign in again with single sign-on, then %s within %d minutes", what, int(reauthWindow.Minutes()))}
+		}
+		return nil
+	}
+	wrong := &httpx.Error{Status: http.StatusForbidden, Code: "password_required", Message: "enter your current password to " + what}
+	if password == "" {
+		return wrong
+	}
+	if ok, err := auth.CheckPassword(r.Context(), *hash, password); err != nil {
+		return err
+	} else if !ok {
+		return wrong
+	}
 	return nil
 }
 
@@ -343,10 +562,12 @@ func (m *module) updateMe(w http.ResponseWriter, r *http.Request) error {
 	if err := httpx.Decode(r, &in); err != nil {
 		return err
 	}
-	if in.Name != nil && strings.TrimSpace(*in.Name) != "" {
+	if in.Name != nil && strings.TrimSpace(*in.Name) != "" && strings.TrimSpace(*in.Name) != u.Name {
 		if _, err := m.a.DB.Exec(r.Context(), `update users set name = $1, updated_at = now() where id = $2`, strings.TrimSpace(*in.Name), u.ID); err != nil {
 			return err
 		}
+		// Later audit rows carry the new name; this one ties it to the old.
+		m.a.Audit(r, "update", "user", u.ID, 0, fmt.Sprintf("Changed own name %q → %q", u.Name, strings.TrimSpace(*in.Name)))
 	}
 	if in.Preferences != nil {
 		// UI preferences are a few small keys; the cap (on the merged result) keeps one account from storing
@@ -364,14 +585,16 @@ func (m *module) updateMe(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
-// POST /me/totp/setup: generates a new secret (not active until confirmed). Refused while two-factor is on, so a
-// session alone cannot switch it off; turning it off asks for the password.
+// POST /me/totp/setup {password}: generates a new secret (not active until confirmed). Refused while two-factor is
+// on, so a session alone cannot switch it off; turning it off asks for the password.
 func (m *module) totpSetup(w http.ResponseWriter, r *http.Request) error {
 	u := auth.From(r.Context())
 	if err := noAPIKey(u); err != nil {
 		return err
 	}
-	if err := m.reauthForSecondFactor(r, u); err != nil {
+	var in struct{ Password string }
+	_ = httpx.Decode(r, &in) // an empty body is refused below with the reason
+	if err := m.reauthForSecondFactor(r, u, in.Password); err != nil {
 		return err
 	}
 	var on bool
@@ -396,7 +619,6 @@ func (m *module) totpSetup(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
-// POST /me/totp/enable {code}
 // holdsJIT reports whether the technician has any admin access (JIT) permission: their second factor gates grants, so
 // setting one up needs the account password again, not just a stolen session.
 func holdsJIT(u *auth.User) bool {
@@ -408,17 +630,24 @@ func holdsJIT(u *auth.User) bool {
 	return false
 }
 
-// reauthForSecondFactor reads {password} from the body (it may be empty for technicians without JIT permissions) and
-// checks it when the technician holds a JIT permission.
-func (m *module) reauthForSecondFactor(r *http.Request, u *auth.User) error {
-	if !holdsJIT(u) {
+// reauthForSecondFactor makes sure the session belongs to the technician before an authenticator is added to the
+// account: a code from it passes Ghost Shell's "ask for a code" policy and admin access approvals, so a stolen session
+// must not be able to add its own. Accounts with a password give it again. An account without one (single sign-on
+// only) may add an authenticator only from a sign-in the identity provider reported as multifactor, and never when it
+// holds an admin access (JIT) permission: its second factor for those comes from the identity provider.
+func (m *module) reauthForSecondFactor(r *http.Request, u *auth.User, password string) error {
+	var hasPassword bool
+	if err := m.a.DB.QueryRow(r.Context(), `select password_hash is not null from users where id = $1`, u.ID).Scan(&hasPassword); err != nil {
+		return err
+	}
+	if !hasPassword && !holdsJIT(u) {
+		if u.SecondFactor != "sso" {
+			return &httpx.Error{Status: http.StatusForbidden, Code: "mfa_sign_in_required",
+				Message: "this account signs in with single sign-on only; adding an authenticator needs a sign-in your identity provider reports as multifactor"}
+		}
 		return nil
 	}
-	var in struct{ Password string }
-	if err := httpx.Decode(r, &in); err != nil {
-		return httpx.BadRequest("enter your password to set up two-factor authentication")
-	}
-	return m.checkPassword(r, u, in.Password)
+	return m.checkPassword(r, u, password)
 }
 
 func (m *module) checkPassword(r *http.Request, u *auth.User, password string) error {
@@ -429,12 +658,18 @@ func (m *module) checkPassword(r *http.Request, u *auth.User, password string) e
 	if hash == nil {
 		return httpx.Forbidden("this account signs in with single sign-on only; its second factor comes from the identity provider")
 	}
-	if password == "" || !auth.VerifyPassword(*hash, password) {
+	if password == "" {
+		return &httpx.Error{Status: http.StatusForbidden, Code: "password_required", Message: "enter your current password to set up two-factor authentication"}
+	}
+	if ok, err := auth.CheckPassword(r.Context(), *hash, password); err != nil {
+		return err
+	} else if !ok {
 		return &httpx.Error{Status: http.StatusForbidden, Code: "password_required", Message: "enter your current password to set up two-factor authentication"}
 	}
 	return nil
 }
 
+// POST /me/totp/enable {code, password}
 func (m *module) totpEnable(w http.ResponseWriter, r *http.Request) error {
 	u := auth.From(r.Context())
 	if err := noAPIKey(u); err != nil {
@@ -444,10 +679,8 @@ func (m *module) totpEnable(w http.ResponseWriter, r *http.Request) error {
 	if err := httpx.Decode(r, &in); err != nil {
 		return err
 	}
-	if holdsJIT(u) {
-		if err := m.checkPassword(r, u, in.Password); err != nil {
-			return err
-		}
+	if err := m.reauthForSecondFactor(r, u, in.Password); err != nil {
+		return err
 	}
 	var enc []byte
 	if err := m.a.DB.QueryRow(r.Context(), `select totp_secret_enc from users where id = $1`, u.ID).Scan(&enc); err != nil {
@@ -483,7 +716,12 @@ func (m *module) totpDisable(w http.ResponseWriter, r *http.Request) error {
 	if err := m.a.DB.QueryRow(r.Context(), `select password_hash from users where id = $1`, u.ID).Scan(&hash); err != nil {
 		return err
 	}
-	if hash == nil || !auth.VerifyPassword(*hash, in.Password) {
+	if hash == nil {
+		return httpx.BadRequest("password is incorrect")
+	}
+	if ok, err := auth.CheckPassword(r.Context(), *hash, in.Password); err != nil {
+		return err
+	} else if !ok {
 		return httpx.BadRequest("password is incorrect")
 	}
 	if _, err := m.a.DB.Exec(r.Context(), `update users set totp_enabled = false, totp_secret_enc = null where id = $1`, u.ID); err != nil {

@@ -231,8 +231,10 @@ func (m *module) onLoginState(ctx context.Context, u *upCtx) error {
 		return nil
 	}
 	var account *string
+	var accountData map[string]string // clipped, for the event too (review B-22)
 	if body.Account != nil {
-		b, _ := json.Marshal(map[string]string{"sid": clip(body.Account.SID, 100), "name": clip(body.Account.Name, 64)})
+		accountData = map[string]string{"sid": clip(body.Account.SID, 100), "name": clip(body.Account.Name, 64)}
+		b, _ := json.Marshal(accountData)
 		s := string(b)
 		account = &s
 	}
@@ -259,7 +261,7 @@ func (m *module) onLoginState(ctx context.Context, u *upCtx) error {
 		_, _ = m.a.DB.Exec(ctx, `update jit_leases set session_id = $2 where grant_id in (select g.id from jit_grants g
 			join jit_decisions d on d.id = g.decision_id where d.challenge_id = $1::text::uuid)`, body.ChallengeID, *body.Logon.SessionID)
 	}
-	m.event(ctx, u.DeviceID, u.ClientID, 0, "qr."+next, brokerActor, map[string]any{"challenge_id": body.ChallengeID, "account": body.Account})
+	m.event(ctx, u.DeviceID, u.ClientID, 0, "qr."+next, brokerActor, map[string]any{"challenge_id": body.ChallengeID, "account": accountData})
 	return nil
 }
 
@@ -406,13 +408,14 @@ func (m *module) approveQR(w http.ResponseWriter, r *http.Request) error {
 		m.a.Audit(r, "jit.qr_wrong_code", "jit_qr_challenge", id, clientID, "Typed a wrong match code for a temporary sign-in")
 		return &httpx.Error{Status: http.StatusUnprocessableEntity, Code: "match_code", Message: "the code does not match the one on the screen, or the request expired"}
 	}
-	m.a.Audit(r, "jit.qr_approve", "jit_qr_challenge", id, clientID, "Approved a temporary technician sign-in ("+surface+")")
-	if takeover {
-		m.a.Audit(r, "jit.qr_unlock_takeover", "jit_qr_challenge", id, clientID, "Unlocked another technician's temporary sign-in (admin access security)")
-	}
 	m.event(ctx, deviceID, clientID, 0, "qr.approved", techActor(u), map[string]any{"challenge_id": id, "decision_id": decisionID, "surface": surface})
 	refusalMsg := ""
 	_, err = m.issuer.Issue(ctx, decisionID)
+	m.auditIssued(r, "jit.qr_approve", "jit_qr_challenge", id, clientID, "Approved a temporary technician sign-in ("+surface+")",
+		"Tried to approve a temporary technician sign-in ("+surface+")", err)
+	if takeover && err == nil {
+		m.a.Audit(r, "jit.qr_unlock_takeover", "jit_qr_challenge", id, clientID, "Unlocked another technician's temporary sign-in (admin access security)")
+	}
 	var ref *refusal
 	switch {
 	case errors.As(err, &ref):

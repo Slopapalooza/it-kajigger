@@ -31,6 +31,9 @@ type metaField struct {
 	MinValue  *float64     `json:"min_value,omitempty"`
 	MaxValue  *float64     `json:"max_value,omitempty"`
 	HelpText  string       `json:"help_text,omitempty"`
+	Child     string       `json:"-"` // a list's entry type as NetBox names it ("nested object", "integer", ...)
+	// ChildFields are the types of a nested object entry's own fields, when NetBox describes them.
+	ChildFields map[string]string `json:"-"`
 }
 
 // Relation targets that are the same wherever the field name appears.
@@ -180,6 +183,22 @@ func (c *Client) meta(ctx context.Context, endpoint string) ([]metaField, error)
 				}
 			case rf.Child != nil:
 				f.Type, f.Many = "list", true
+				var child struct {
+					Type     string                     `json:"type"`
+					Children map[string]json.RawMessage `json:"children"`
+				}
+				if json.Unmarshal(*rf.Child, &child) == nil {
+					f.Child = child.Type
+					for name, raw := range child.Children {
+						var cf rawField
+						if json.Unmarshal(raw, &cf) == nil {
+							if f.ChildFields == nil {
+								f.ChildFields = map[string]string{}
+							}
+							f.ChildFields[name] = cf.Type
+						}
+					}
+				}
 			case rf.Type == "nested object":
 				f.Type = "object"
 			}

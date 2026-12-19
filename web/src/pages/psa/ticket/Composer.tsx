@@ -75,6 +75,8 @@ export function Composer({ ctx }: { ctx: TicketCtx }) {
         form.append("file", f);
         form.append("entity_type", "ticket");
         form.append("entity_id", String(ticket.id));
+        // Files sent with an internal note stay with the technicians, like the note.
+        form.append("internal", kind === "internal" ? "true" : "false");
         await api.upload("/files", form);
         pending = pending.filter((x) => x !== f);
         setFiles(pending);
@@ -87,7 +89,7 @@ export function Composer({ ctx }: { ctx: TicketCtx }) {
       }
       if (next) ctx.apply(next);
       else ctx.refetch();
-      toast(hasBody ? (kind === "internal" ? "Internal note added" : "Reply added") : files.length ? "Files attached" : "Status updated");
+      toast(hasBody ? (kind === "internal" ? "Internal note added" : "Reply added") : files.length ? (kind === "internal" ? "Internal files attached" : "Files attached") : "Status updated");
       setBody("");
       setMinutes("");
       setStatus("");
@@ -101,7 +103,9 @@ export function Composer({ ctx }: { ctx: TicketCtx }) {
   };
 
   const internal = kind === "internal";
-  const audience = internal ? "Only technicians see internal notes." : "Emailed to the contact and watchers, and shown in the portal.";
+  const audience = internal
+    ? "Only technicians see internal notes and the files attached with them."
+    : "Emailed to the contact and watchers. The reply and its files are shown in the portal.";
   const label = hasBody || (!files.length && !status)
     ? (internal ? "Add note" : "Send reply") + (status ? ` and set ${statusLabel[status]}` : "")
     : files.length ? `Attach ${files.length === 1 ? "file" : "files"}` : `Set ${statusLabel[status]}`;

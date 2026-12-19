@@ -20,6 +20,16 @@ type SyncResult = {
 
 // ---------------------------------------------------------------- connection
 
+/** Scheme, host, and port of an address, with the default port filled in; "" when it does not parse. */
+function origin(address: string): string {
+  try {
+    const u = new URL(address);
+    return `${u.protocol}//${u.hostname.toLowerCase()}:${u.port || (u.protocol === "https:" ? "443" : "80")}`;
+  } catch {
+    return "";
+  }
+}
+
 function ConnectionCard({ config }: { config: NbConfig }) {
   const { toast, confirm } = useFeedback();
   const invalidate = useInvalidate();
@@ -41,6 +51,8 @@ function ConnectionCard({ config }: { config: NbConfig }) {
 
   const dirty = url.trim() !== config.url || token !== "" || verifyTls !== config.verify_tls || publicUrl.trim() !== config.public_url;
   const connectionDirty = url.trim() !== config.url || token !== "" || verifyTls !== config.verify_tls;
+  // The saved token is sent only to the address it was saved for: a new scheme, host, or port needs it again.
+  const newHost = config.has_token && !!url.trim() && !!config.url && origin(url.trim()) !== origin(config.url);
 
   const save = async (e: FormEvent) => {
     e.preventDefault();
@@ -91,7 +103,9 @@ function ConnectionCard({ config }: { config: NbConfig }) {
         <Field
           label="API token"
           className="sm:col-span-2"
-          hint={config.has_token ? "Saved tokens are never shown. Enter a new one only to replace it." : "A NetBox token with write access to the objects you manage here."}
+          hint={newHost && !token
+            ? "The address points at a different server: enter the API token again. The saved token is sent only to the address it was saved for."
+            : config.has_token ? "Saved tokens are never shown. Enter a new one only to replace it, or when the address moves to another server." : "A NetBox token with write access to the objects you manage here."}
         >
           <div className="flex items-center gap-2">
             <Input type="password" value={token} onChange={(e) => setToken(e.target.value)} autoComplete="new-password" placeholder={config.has_token ? "•••••••••••• (saved)" : "Paste the token"} />

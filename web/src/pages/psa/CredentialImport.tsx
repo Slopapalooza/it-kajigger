@@ -244,7 +244,7 @@ export function CredentialImport({ open, onClose, onImported }: { open: boolean;
               <thead className="border-b border-ink-200 bg-ink-50 text-[12px] font-medium text-ink-500">
                 <tr>
                   <th className="w-9 px-3 py-2">
-                    <Checkbox checked={allOn} onChange={(v) => setMany(selectable, v)} disabled={!selectable.length} />
+                    <Checkbox checked={allOn} ariaLabel="Import all credentials" onChange={(v) => setMany(selectable, v)} disabled={!selectable.length} />
                   </th>
                   <th className="px-2 py-2">Name</th>
                   <th className="px-2 py-2">Username</th>
@@ -264,7 +264,7 @@ export function CredentialImport({ open, onClose, onImported }: { open: boolean;
                   return (
                     <tr key={r.index} className={cx(skip && "bg-ink-50 text-ink-400", !skip && !selected.has(r.index) && "text-ink-500")}>
                       <td className="px-3 py-1.5 align-top">
-                        <Checkbox checked={!skip && selected.has(r.index)} disabled={skip} onChange={(v) => setMany([r], v)} />
+                        <Checkbox checked={!skip && selected.has(r.index)} disabled={skip} ariaLabel={`Import ${r.name}`} onChange={(v) => setMany([r], v)} />
                       </td>
                       <td className="max-w-64 px-2 py-1.5 align-top">
                         <div className="flex items-center gap-1.5">

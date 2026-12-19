@@ -1,11 +1,14 @@
 package jit
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"log/slog"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -80,10 +83,26 @@ func appendEvent(ctx context.Context, tx pgx.Tx, deviceID, clientID, requestID i
 		return err
 	}
 	seq++
-	body, err := json.Marshal(eventBody{DeviceID: deviceID, Seq: seq, At: time.Now().UTC().Format(time.RFC3339Nano), Kind: kind,
-		ClientID: clientID, RequestID: requestID, LeaseID: leaseUID, ActorType: who.Type, ActorID: who.ID, ActorName: who.Name, Data: data})
+	eb := eventBody{DeviceID: deviceID, Seq: seq, At: time.Now().UTC().Format(time.RFC3339Nano), Kind: kind,
+		ClientID: clientID, RequestID: requestID, LeaseID: leaseUID, ActorType: who.Type, ActorID: who.ID, ActorName: who.Name, Data: data}
+	body, err := json.Marshal(eb)
 	if err != nil {
 		return err
+	}
+	// The body is read back as jsonb, which refuses a NUL character and a lone surrogate that JSON itself allows. A
+	// row with one would make every page that lists it fail for good (the table is append-only), so such text is
+	// removed from the data first, and if that is not enough the data is replaced with a note (review B-22).
+	if !jsonbSafe(body) {
+		eb.Data, eb.ActorName = scrubJSON(eb.Data), strings.ReplaceAll(eb.ActorName, "\x00", "")
+		if body, err = json.Marshal(eb); err != nil {
+			return err
+		}
+		if !jsonbSafe(body) {
+			eb.Data = map[string]any{"note": "the event's data could not be stored"}
+			if body, err = json.Marshal(eb); err != nil {
+				return err
+			}
+		}
 	}
 	hash := chainHash(prev, body)
 	if _, err := tx.Exec(ctx, `insert into jit_events(device_id, seq, client_id, request_id, lease_uid, kind, body, prev_hash, hash)
@@ -125,4 +144,98 @@ func verifyChain(deviceID int64, rows []chainRow, startSeq int64, startHash stri
 		want++
 	}
 	return headSeq == want-1 && (headSeq == startSeq && headHash == startHash || headHash == prev)
+}
+
+// jsonbSafe reports whether PostgreSQL's jsonb accepts the JSON text b: no \u0000 escape and no unpaired surrogate.
+func jsonbSafe(b []byte) bool {
+	hex4 := func(at int) (uint64, bool) {
+		if at+4 > len(b) {
+			return 0, false
+		}
+		v, err := strconv.ParseUint(string(b[at:at+4]), 16, 16)
+		return v, err == nil
+	}
+	for i := 0; i < len(b); i++ {
+		if b[i] != '\\' {
+			continue
+		}
+		if i+1 >= len(b) {
+			return false
+		}
+		if b[i+1] != 'u' {
+			i++
+			continue
+		}
+		v, ok := hex4(i + 2)
+		switch {
+		case !ok || v == 0 || v >= 0xDC00 && v <= 0xDFFF:
+			return false
+		case v >= 0xD800 && v <= 0xDBFF:
+			if i+8 > len(b) || b[i+6] != '\\' || b[i+7] != 'u' {
+				return false
+			}
+			if w, ok := hex4(i + 8); !ok || w < 0xDC00 || w > 0xDFFF {
+				return false
+			}
+			i += 11
+		default:
+			i += 5
+		}
+	}
+	return true
+}
+
+// scrubJSON returns v as plain JSON values with NUL characters removed from every string and key. Decoding turns an
+// unpaired surrogate into U+FFFD.
+func scrubJSON(v any) any {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return nil
+	}
+	return walkJSON(b, func(s string) string { return strings.ReplaceAll(s, "\x00", "") })
+}
+
+// deviceJSON is JSON a device sent, decoded and with every string and key passed through clip, for embedding in an
+// event: never stored as sent (review B-22). nil when it is not JSON.
+func deviceJSON(raw json.RawMessage, maxString int) any {
+	return walkJSON(raw, func(s string) string { return clip(s, maxString) })
+}
+
+func walkJSON(raw []byte, fix func(string) string) any {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var v any
+	if dec.Decode(&v) != nil {
+		return nil
+	}
+	var walk func(any) any
+	walk = func(v any) any {
+		switch t := v.(type) {
+		case string:
+			return fix(t)
+		case []any:
+			for i := range t {
+				t[i] = walk(t[i])
+			}
+			return t
+		case map[string]any:
+			out := make(map[string]any, len(t))
+			for k, x := range t {
+				out[fix(k)] = walk(x)
+			}
+			return out
+		}
+		return v
+	}
+	return walk(v)
+}
+
+// rawBodies passes each row's stored event body on as the JSON it is, instead of casting it to jsonb in the query:
+// a row stored before jsonbSafe existed would make the cast, and so the whole page, fail.
+func rawBodies(rows []map[string]any) {
+	for _, row := range rows {
+		if s, ok := row["body"].(string); ok && json.Valid([]byte(s)) {
+			row["body"] = json.RawMessage(s)
+		}
+	}
 }

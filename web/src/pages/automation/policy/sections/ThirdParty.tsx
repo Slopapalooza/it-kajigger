@@ -1,3 +1,4 @@
+import { MISSED_WINDOW_NOTE } from "../missedWindow";
 import { BoolSetting, ChoiceSetting, ListSetting, PanelHeader, ScheduleSetting, Section, SettingGroup, WindowsOnlyNote } from "../frame";
 import { approvalChoiceLabel, INSTALL_WINDOW, ruleTabLabel, updateKindLabel } from "@/pages/rmm/patchTerms";
 import { PACKAGE_ID } from "../types";
@@ -33,6 +34,7 @@ export default function ThirdPartySection() {
           label={INSTALL_WINDOW}
           help="When approved third-party updates are installed. Devices that share an internet address start about 30 seconds apart, so the package source does not turn them away. Chocolatey upgrades never restart the device; one that needs a restart leaves the device waiting for one."
           types={["daily", "weekly", "monthly", "interval", "manual"]}
+          offlineNote={MISSED_WINDOW_NOTE}
         />
         <SettingGroup title="Exclusions" />
         <ListSetting

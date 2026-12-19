@@ -179,6 +179,23 @@ func TestPortal(t *testing.T) {
 	if len(replies) != 1 || !strings.Contains(fmt.Sprint(replies[0]), "restart the printer") {
 		t.Errorf("portal replies: %v", replies)
 	}
+	// A file sent with an internal note stays with the technicians: not listed, not served. A public one is both.
+	publicFile, err := SaveFile(ctx, a, FileInput{ClientID: clientID, EntityType: "ticket", EntityID: aliceTicket, Name: "steps.txt",
+		Content: strings.NewReader("restart steps " + stamp)})
+	must(err)
+	internalFile, err := SaveFile(ctx, a, FileInput{ClientID: clientID, EntityType: "ticket", EntityID: aliceTicket, Name: "driver-dump.txt",
+		Content: strings.NewReader("internal dump " + stamp), Internal: true})
+	must(err)
+	_, detail = do(al, "GET", fmt.Sprintf("/tickets/%d", aliceTicket), "")
+	if att := fmt.Sprint(detail["attachments"]); !strings.Contains(att, "steps.txt") || strings.Contains(att, "driver-dump") {
+		t.Errorf("portal attachments: %v", att)
+	}
+	if st, _ := do(al, "GET", fmt.Sprintf("/files/%d", publicFile), ""); st != 200 {
+		t.Errorf("public attachment download: %d", st)
+	}
+	if st, _ := do(al, "GET", fmt.Sprintf("/files/%d", internalFile), ""); st != 404 {
+		t.Errorf("internal attachment download: %d, want 404", st)
+	}
 	if st, _ := do(al, "POST", fmt.Sprintf("/tickets/%d/replies", aliceTicket), `{"body":"Still offline after a restart."}`); st != 201 {
 		t.Errorf("reply: %d", st)
 	}
@@ -238,6 +255,30 @@ func TestPortal(t *testing.T) {
 	}
 	if st, _ := do(newClient(), "POST", "/auth/password", `{"email":"`+aliceEmail+`","password":"wrong password here"}`); st != 401 {
 		t.Errorf("wrong password: %d", st)
+	}
+	// A sign-in link is not sent again while one from the last few minutes is unused; the answer is the same.
+	for range 2 {
+		if st, _ := do(newClient(), "POST", "/auth/request", `{"email":"`+bobEmail+`"}`); st != 200 {
+			t.Errorf("request a link again: %d", st)
+		}
+		time.Sleep(time.Second)
+	}
+	links := 0
+	for _, msg := range sink.take() {
+		if strings.Contains(msg.Text, "token=kjp_") {
+			links++
+		}
+	}
+	if links != 1 {
+		t.Errorf("%d links sent for two requests, want 1", links)
+	}
+	// Addresses longer than any real one are refused before they reach the limiter.
+	long := strings.Repeat("a", 300) + "@portal.test"
+	if st, _ := do(newClient(), "POST", "/auth/password", `{"email":"`+long+`","password":"correct horse battery"}`); st != 401 {
+		t.Errorf("long address, password: %d", st)
+	}
+	if st, _ := do(newClient(), "POST", "/auth/request", `{"email":"`+long+`"}`); st != 400 {
+		t.Errorf("long address, link: %d", st)
 	}
 	// Turning the portal off shuts out sessions that are already signed in.
 	if st, _ := do(al, "GET", "/tickets", ""); st != 200 {

@@ -5,7 +5,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router";
 import { CodeEditor } from "@/components/code";
 import { TagsInput } from "@/components/form";
-import { JobDrawer, ScriptVariables } from "@/components/jobs";
+import { JobDrawer, ScriptVariables, SECRET_PLACEHOLDER } from "@/components/jobs";
 import { LibraryFileSelect } from "@/components/LibraryFileSelect";
 import { Badge, Button, Card, Checkbox, cx, Drawer, EmptyState, ErrorNote, Field, HelpTip, IconButton, Input, Loading, Modal, PageHeader, Select, Textarea, useFeedback } from "@/components/ui";
 import { api, errorMessage, type List } from "@/lib/api";
@@ -152,7 +152,7 @@ function VariablesBuilder({ form, setForm, problems, disabled }: { form: Form; s
   return (
     <Card
       title="Variables"
-      help={vars.length > 0 ? <>Asked for when the script runs, and passed to it as environment variables, for example <code className="font-mono">{envReference(form.language, "DAYS")}</code>. A secret value saved with a task or policy is stored encrypted and never shown again.</> : undefined}
+      help={vars.length > 0 ? <>Asked for when the script runs, and passed to it as environment variables, for example <code className="font-mono">{envReference(form.language, "DAYS")}</code>. A secret value, as a default or saved with a task or policy, is stored encrypted and never shown again.</> : undefined}
       actions={!disabled && <Button size="sm" icon={Plus} onClick={add}>Add variable</Button>}
     >
       {vars.length === 0 ? (
@@ -177,7 +177,8 @@ function VariablesBuilder({ form, setForm, problems, disabled }: { form: Form; s
                     onChange={(e) => {
                       const type = e.target.value;
                       // A library file's default is a file's ID, so it does not carry over to or from another type.
-                      const fresh = v.type === "checkbox" || v.type === "file" || type === "file";
+                      // A stored secret default is never shown, so it does not carry over to another type either.
+                      const fresh = v.type === "checkbox" || v.type === "file" || type === "file" || v.default === SECRET_PLACEHOLDER;
                       update(v.key, { type, default: type === "checkbox" ? (v.default === "true" ? "true" : "false") : fresh ? "" : v.default });
                     }}
                   >
@@ -215,12 +216,26 @@ function VariablesBuilder({ form, setForm, problems, disabled }: { form: Form; s
                       <option value="">No default</option>
                       {v.options.map((o) => <option key={o} value={o}>{o}</option>)}
                     </Select>
+                  ) : v.type === "secret" ? (
+                    // Stored encrypted and never shown again: the server returns a placeholder for a default that is set.
+                    <span className="flex items-center gap-2">
+                      <Input
+                        type="password"
+                        autoComplete="new-password"
+                        placeholder={v.default === SECRET_PLACEHOLDER ? "Set (stored encrypted). Type to replace." : "Leave blank; ask at run time"}
+                        value={v.default === SECRET_PLACEHOLDER ? "" : v.default}
+                        disabled={disabled}
+                        onChange={(e) => update(v.key, { default: e.target.value })}
+                      />
+                      {v.default === SECRET_PLACEHOLDER && !disabled && (
+                        <button type="button" className="shrink-0 text-[12.5px] font-medium text-brand-700 hover:underline" onClick={() => update(v.key, { default: "" })}>Clear</button>
+                      )}
+                    </span>
                   ) : (
                     <Input
                       type={v.type === "integer" || v.type === "decimal" ? "number" : v.type === "date" ? "date" : "text"}
                       step={v.type === "decimal" ? "any" : undefined}
                       autoComplete="off"
-                      placeholder={v.type === "secret" ? "Leave blank; ask at run time" : undefined}
                       value={v.default}
                       disabled={disabled}
                       onChange={(e) => update(v.key, { default: e.target.value })}
@@ -253,7 +268,9 @@ function TestRunDialog({ open, onClose, device, onChangeDevice, form, onStarted 
       setRunAs(form.default_run_as);
     }
   }, [open]); // eslint-disable-line react-hooks/exhaustive-deps
-  const variables = toPayload(form).variables.filter((v) => ENV_NAME.test(v.name));
+  // A test run sends the code as ad hoc code, which cannot use a stored secret default: that value has to be typed.
+  const variables = toPayload(form).variables.filter((v) => ENV_NAME.test(v.name))
+    .map((v) => (v.type === "secret" && v.default === SECRET_PLACEHOLDER ? { ...v, default: "" } : v));
   const run = async () => {
     if (!device) return;
     const resolved: Record<string, string> = {};

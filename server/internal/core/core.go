@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -60,7 +61,14 @@ func Mount(pub, priv chi.Router, a *app.App) {
 	priv.Route("/clients", func(r chi.Router) {
 		r.Use(m.singleCompanyClients)
 		res := *clients
-		res.BeforeSave = m.checkClientBilling
+		res.BeforeSave = func(r *http.Request, id int64, in map[string]any) error {
+			if id == 0 {
+				if _, given := in["device_approval"]; !given {
+					in["device_approval"] = m.newClientApproval(r.Context())
+				}
+			}
+			return m.checkClientBilling(r, id, in)
+		}
 		res.Mount(r, a)
 		r.Get("/{id}/overview", httpx.H(m.clientOverview))
 		fields.Owner{Entity: fields.Client, ClientOf: m.clientExists}.Mount(r, a, "/{id}")
@@ -84,7 +92,10 @@ func Mount(pub, priv chi.Router, a *app.App) {
 
 var clients = &crud.Resource{
 	Table: "clients", Label: "client", SoftDelete: true, Sort: "t.name", AccessColumn: "t.id",
-	Search: []string{"t.name", "t.abbreviation", "t.website", "t.netbox_tenant_name"},
+	// Deleting a client for good takes its contacts, credentials, documents, files, domains, certificates, licenses,
+	// time entries, agreements, and enrollment tokens with it; "Manage clients" archives.
+	AdminPermanentDelete: true,
+	Search:               []string{"t.name", "t.abbreviation", "t.website", "t.netbox_tenant_name"},
 	Fields: []crud.Field{
 		{Name: "name", Required: true}, {Name: "abbreviation"}, {Name: "type"}, {Name: "website"}, {Name: "phone"},
 		{Name: "email"}, {Name: "address"}, {Name: "city"}, {Name: "state"}, {Name: "postal_code"}, {Name: "country"},
@@ -172,7 +183,8 @@ func billingValue(v any) any {
 
 // Settings that any signed-in user may read and admins may write through the generic endpoint.
 // Integration settings with secrets (NetBox, SMTP) have their own endpoints in their modules.
-var openSettings = map[string]bool{"company": true, "tickets": true, "choco": true, "portal": true}
+var openSettings = map[string]bool{"company": true, "tickets": true, "choco": true, "portal": true, "client_defaults": true,
+	"certificates": true}
 
 func (m *module) getSetting(w http.ResponseWriter, r *http.Request) error {
 	key := chi.URLParam(r, "key")
@@ -231,6 +243,10 @@ var settingShapes = map[string]map[string]string{
 		"payment_methods": "bool", "show_quotes": "bool", "show_articles": "bool"},
 	"choco":   {"lookup_installed": "bool"},
 	"tickets": {"autoclose_hours": "number", "work_day_hours": "number"},
+	// client_defaults.device_approval is what a new client gets when its creator does not say (review B-01).
+	"client_defaults": {"device_approval": "string"},
+	// certificates.internal_hosts lets certificate checks connect to private network addresses (review A2-13).
+	"certificates": {"internal_hosts": "bool"},
 }
 
 // maxSettingText bounds each text field of an open setting (a welcome message is the longest).
@@ -262,6 +278,12 @@ func checkSetting(key string, v map[string]any) error {
 			return httpx.BadRequest(field + " must be " + map[string]string{"string": "text", "bool": "true or false", "number": "a number"}[kind])
 		}
 	}
+	if key == "client_defaults" {
+		if x := v["device_approval"]; x != "automatic" && x != "manual" {
+			return httpx.BadRequest("device_approval must be automatic or manual")
+		}
+		return nil
+	}
 	if key != "tickets" {
 		return nil
 	}
@@ -284,6 +306,59 @@ func checkSetting(key string, v map[string]any) error {
 
 func (m *module) listAudit(w http.ResponseWriter, r *http.Request) error {
 	return m.feed(w, r, "audit_log", "t.summary, t.user_name, t.entity_type, t.action")
+}
+
+// auditTypes says which audit entries a technician who is not an administrator may read: those about records their
+// role may view. Summaries name what the role cannot otherwise see (ticket subjects, credential names, payment
+// amounts), so a type not listed here (users, roles, API keys, settings, server backups and updates, and anything
+// added later) stays with administrators. "" means every technician.
+var auditTypes = map[string][]string{
+	"":             {"client"},
+	"tickets.view": {"ticket", "ticket_reply", "ticket_material", "time_entry", "project", "canned reply"},
+	"billing.view": {"invoice", "payment", "quote", "agreement", "purchase", "recurring_invoice", "product", "tax rate",
+		"autopay_method", "purchase payment method", "work type"},
+	"docs.view":        {"contact", "vendor", "document", "file", "folder", "domain", "certificate", "software", "software_assignment"},
+	"credentials.view": {"credential"},
+	"devices.view": {"device", "device group", "device_folder", "alert", "patch", "patch_rule", "policy", "script",
+		"scheduled task", "job", "backup_monitor", "backup_unmatched", "enrollment_token", "remote_session", "remote_guest_link",
+		"remote_support", "library_file", "recovery_key"},
+}
+
+// auditPrefixes are type prefixes per permission, for modules that name their types per object kind.
+var auditPrefixes = map[string][]string{
+	"netbox.view": {"netbox."},
+	"jit.view":    {"jit_"},
+}
+
+// auditFilter returns the condition that limits audit entries to the types u may read ("true" for administrators),
+// adding its arguments to args.
+func auditFilter(u *auth.User, args *[]any) string {
+	if u == nil {
+		return "false"
+	}
+	if u.IsAdmin() {
+		return "true"
+	}
+	types, prefixes := []string{}, []string{}
+	for perm, list := range auditTypes {
+		if perm == "" || u.Can(perm) {
+			types = append(types, list...)
+		}
+	}
+	for perm, list := range auditPrefixes {
+		if u.Can(perm) {
+			prefixes = append(prefixes, list...)
+		}
+	}
+	sort.Strings(types)
+	sort.Strings(prefixes)
+	*args = append(*args, types)
+	cond := "(t.entity_type = any($" + itoa(len(*args)) + "::text[])"
+	if len(prefixes) > 0 {
+		*args = append(*args, prefixes)
+		cond += " or exists (select 1 from unnest($" + itoa(len(*args)) + "::text[]) p where starts_with(t.entity_type, p))"
+	}
+	return cond + ")"
 }
 
 func (m *module) listActivities(w http.ResponseWriter, r *http.Request) error {
@@ -316,8 +391,11 @@ func (m *module) feed(w http.ResponseWriter, r *http.Request, table, searchCols 
 		if v := r.URL.Query().Get("severity"); v != "" {
 			add("t.severity = ?", v)
 		}
-	} else if v := r.URL.Query().Get("entity_type"); v != "" {
-		add("t.entity_type = ?", v)
+	} else {
+		if v := r.URL.Query().Get("entity_type"); v != "" {
+			add("t.entity_type = ?", v)
+		}
+		where = append(where, auditFilter(auth.From(r.Context()), &args))
 	}
 	if q := strings.TrimSpace(r.URL.Query().Get("q")); q != "" {
 		add("concat_ws(' ', "+searchCols+") ilike '%' || ? || '%'", q)
@@ -338,6 +416,14 @@ func (m *module) feed(w http.ResponseWriter, r *http.Request, table, searchCols 
 	items, err := m.a.QueryMaps(r.Context(), sql, args...)
 	if err != nil {
 		return err
+	}
+	if table == "audit_log" {
+		// Where technicians signed in from is for administrators.
+		if u := auth.From(r.Context()); u == nil || !u.IsAdmin() {
+			for _, it := range items {
+				delete(it, "ip")
+			}
+		}
 	}
 	httpx.OK(w, httpx.List{Items: items, Total: total})
 	return nil
@@ -364,12 +450,18 @@ func (m *module) createAPIKey(w http.ResponseWriter, r *http.Request) error {
 	var in struct {
 		Name      string  `json:"name"`
 		ExpiresAt *string `json:"expires_at"`
+		Password  string  `json:"password"`
 	}
 	if err := httpx.Decode(r, &in); err != nil {
 		return err
 	}
 	if strings.TrimSpace(in.Name) == "" {
 		return httpx.BadRequest("name is required")
+	}
+	// A key outlives the session, skips two-factor, and keeps working after sign-out, so a session alone (a stolen
+	// cookie, an unlocked browser) must not be enough to make one.
+	if err := m.confirmIdentity(r, u, in.Password, "create an API key"); err != nil {
+		return err
 	}
 	token, hash := auth.NewToken("kjk_")
 	var id int64
@@ -433,4 +525,17 @@ func (m *module) clientExists(ctx context.Context, id int64) (int64, error) {
 		return 0, httpx.NotFound("client")
 	}
 	return id, nil
+}
+
+// newClientApproval is the device approval a new client gets when its creator does not choose one: the
+// client_defaults setting, manual on fresh installs and automatic on installs that had clients before it existed
+// (migration 0220). Manual when the setting cannot be read.
+func (m *module) newClientApproval(ctx context.Context) string {
+	var d struct {
+		DeviceApproval string `json:"device_approval"`
+	}
+	if ok, err := m.a.GetSetting(ctx, "client_defaults", &d); err != nil || !ok || d.DeviceApproval != "automatic" {
+		return "manual"
+	}
+	return "automatic"
 }

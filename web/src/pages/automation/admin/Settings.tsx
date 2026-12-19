@@ -1,4 +1,4 @@
-// Administration settings: company details, outgoing email, tickets and time, device folders, the IT folder, data retention, and the mode (MSP or single company). Administrators only.
+// Administration settings: company details, outgoing email, tickets and time, device folders, the IT folder, documentation, data retention, and the mode (MSP or single company). Administrators only.
 // API keys and the Chocolatey package list have their own pages; old links to those tabs are redirected.
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Settings as SettingsIcon } from "lucide-react";
@@ -194,12 +194,50 @@ function TicketsTab() {
   );
 }
 
+/** Documentation: whether certificate checks may connect to internal network addresses ("certificates" setting). */
+function DocumentationTab() {
+  const { data, error, isLoading, save } = useSetting<{ internal_hosts?: boolean }>("certificates");
+  const { toast } = useFeedback();
+  const [busy, setBusy] = useState(false);
+  const [saveError, setSaveError] = useState<unknown>(null);
+  if (error) return <ErrorNote error={error} />;
+  if (isLoading) return <Loading />;
+  const on = !!data?.internal_hosts;
+  const change = async (next: boolean) => {
+    setBusy(true);
+    setSaveError(null);
+    try {
+      await save({ internal_hosts: next });
+      toast(next ? "Certificates on internal hosts can be read" : "Certificates are read from public addresses only");
+    } catch (err) {
+      setSaveError(new Error(errorMessage(err)));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Card title="Certificates" className="max-w-3xl">
+      <div className="space-y-3">
+        <Switch checked={on} onChange={(v) => void change(v)} disabled={busy} label="Read certificates from internal network addresses" />
+        <p className="text-[13px] leading-relaxed text-ink-600">
+          Reading a certificate makes this server connect to the host and port a technician enters, and the hourly check
+          connects to them again. Off, it connects only to public addresses, so the check cannot be used to probe the
+          server's own network. Turn it on to document certificates of servers on a private network this server can reach
+          (10.x, 172.16–31.x, 192.168.x, and names that resolve to them). This server itself, link-local addresses, and
+          cloud metadata services are never checked.
+        </p>
+        <ErrorNote error={saveError} />
+      </div>
+    </Card>
+  );
+}
+
 // Who you are and how the server is used first, then mail, the service desk, devices, housekeeping, and the one
 // outside lookup service.
 const TABS = [
   { id: "company", label: "Company" }, { id: "mode", label: "Operating mode" }, { id: "email", label: "Outgoing email" },
   { id: "tickets", label: "Tickets and time" }, { id: "device-folders", label: "Device folders" }, { id: "it-folder", label: "IT folder" },
-  { id: "retention", label: "Data retention" }, { id: "virustotal", label: "VirusTotal" },
+  { id: "documentation", label: "Documentation" }, { id: "retention", label: "Data retention" }, { id: "virustotal", label: "VirusTotal" },
 ];
 /** Tabs that moved to their own pages. */
 const MOVED: Record<string, string> = { "api-keys": "/admin/api-keys", packages: "/admin/packages" };
@@ -217,6 +255,7 @@ function SettingsPage() {
       {tab === "company" && <CompanyTab />}
       {tab === "email" && <MailSettingsTab />}
       {tab === "tickets" && <div className="space-y-4"><TicketsTab /><TicketCategoriesCard /></div>}
+      {tab === "documentation" && <DocumentationTab />}
       {tab === "retention" && <RetentionTab />}
       {tab === "device-folders" && <FolderTemplateTab />}
       {tab === "it-folder" && <ItFolderTab />}

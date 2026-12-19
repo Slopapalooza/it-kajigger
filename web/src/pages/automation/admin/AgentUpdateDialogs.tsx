@@ -100,7 +100,7 @@ function RolloutFields({ form, set, groups, devices }: { form: RolloutForm; set:
           </div>
         </>
       )}
-      <Field label="Failure limit" hint="The rollout halts itself, and raises an alert, once this many devices failed to update or rolled back. Devices that already updated stay on the new version." className="max-w-xs">
+      <Field label="Failure limit" hint="The rollout halts itself, and raises an alert, once this many devices failed to update or rolled back, on at least two clients when it reaches more than one. Devices that already updated stay on the new version." className="max-w-xs">
         <Input type="number" min={1} max={1000} value={form.maxFailures} onChange={(e) => set({ maxFailures: e.target.value })} />
       </Field>
     </div>

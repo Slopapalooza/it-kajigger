@@ -44,6 +44,8 @@ export type FileRecord = {
   id: number; client_id: number | null; folder_id: number | null; entity_type: string | null; entity_id: number | null;
   name: string; mime: string; size: number; sha256: string; description: string | null;
   uploaded_by: number | null; created_at: string; client_name: string | null; folder_name: string | null; uploaded_by_name: string | null;
+  /** A ticket attachment only technicians see: the client portal neither lists nor serves it. */
+  internal?: boolean;
 };
 
 export type TicketDetail = Ticket & { replies: Reply[]; attachments: FileRecord[]; watchers: string[]; emails?: TicketEmail[] };

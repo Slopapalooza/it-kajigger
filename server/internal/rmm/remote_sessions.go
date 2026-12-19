@@ -106,8 +106,10 @@ func (m *module) sessionID(r *http.Request) (string, error) {
 	}
 	id = strings.ToLower(id)
 	var clientID *int64
-	err := m.a.DB.QueryRow(r.Context(), `select `+remoteSessionClient+` from remote_sessions s left join devices d on d.id = s.device_id
-		where s.id = $1::text::uuid`, id).Scan(&clientID)
+	var support bool
+	err := m.a.DB.QueryRow(r.Context(), `select `+remoteSessionClient+`, s.support_request_id is not null
+		from remote_sessions s left join devices d on d.id = s.device_id
+		where s.id = $1::text::uuid`, id).Scan(&clientID, &support)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", httpx.NotFound("remote session")
 	}
@@ -117,7 +119,18 @@ func (m *module) sessionID(r *http.Request) (string, error) {
 	if err := access.Allowed(r, clientID, false); err != nil {
 		return "", err
 	}
+	// A support session (remote_support.go) shows the person, their computer, the address they entered the code from,
+	// and the chat, and ending it ends the person's request: the same permission as the support routes.
+	if support && !canRemoteSupport(r) {
+		return "", httpx.Forbidden("Remote support sessions need the remote support permission.")
+	}
 	return id, nil
+}
+
+// canRemoteSupport says whether the caller may see and act on remote support requests and their sessions.
+func canRemoteSupport(r *http.Request) bool {
+	u := auth.From(r.Context())
+	return u != nil && u.Can("remote.support")
 }
 
 // POST /rmm/devices/{id}/remote {mode?, reason?}: ask the device to arm for one session.
@@ -346,6 +359,9 @@ func (m *module) listRemoteSessions(w http.ResponseWriter, r *http.Request) erro
 		where = append(where, "s.support_request_id is not null")
 	case "false":
 		where = append(where, "s.support_request_id is null")
+	}
+	if !canRemoteSupport(r) {
+		where = append(where, "s.support_request_id is null") // see sessionID
 	}
 	if v := strings.TrimSpace(r.URL.Query().Get("q")); v != "" {
 		add(`(coalesce(d.display_name, d.hostname, sr.computer_name) ilike '%' || ? || '%' or d.hostname ilike '%' || ? || '%'

@@ -373,8 +373,10 @@ func (m *module) syncTenants(w http.ResponseWriter, r *http.Request) error {
 			continue
 		}
 		var id int64
-		err := m.a.DB.QueryRow(ctx, `insert into clients(name, netbox_tenant_id, netbox_tenant_slug, netbox_tenant_name)
-			values($1, $2, $3, $4) on conflict do nothing returning id`, tn.Name, tn.ID, tn.Slug, tn.Name).Scan(&id)
+		// Device approval as for any new client (the client_defaults setting, review B-01).
+		err := m.a.DB.QueryRow(ctx, `insert into clients(name, netbox_tenant_id, netbox_tenant_slug, netbox_tenant_name, device_approval)
+			values($1, $2, $3, $4, coalesce((select value ->> 'device_approval' from settings where key = 'client_defaults'), 'manual'))
+			on conflict do nothing returning id`, tn.Name, tn.ID, tn.Slug, tn.Name).Scan(&id)
 		if errors.Is(err, pgx.ErrNoRows) {
 			remainingTenants++
 			problems = append(problems, "could not create a client for tenant \""+tn.Name+"\": a client with that name already exists")

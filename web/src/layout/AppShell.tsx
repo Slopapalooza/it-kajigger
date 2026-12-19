@@ -743,10 +743,13 @@ function ClientSwitcher() {
     queryFn: () => api.get<List<Client>>("/clients/", { q: dq, limit: 30, sort: "name" }),
     enabled: open,
   });
-  // Keep the current page when switching scope, but drop record ids that belong to the old client.
+  // Keep the current page when switching scope, but drop record ids that belong to the old client. Administration
+  // pages hold no records of one client, and "/admin" alone is not a page, so their whole path is kept.
   const rel = location.pathname.slice(scope.base.length) || "/";
   const section = "/" + (rel.split("/")[1] ?? "");
-  const keep = rel.startsWith("/netbox/") ? rel.split("/").slice(0, 4).join("/") : section === "/clients" ? "/" : section;
+  const keep = rel.startsWith("/netbox/") ? rel.split("/").slice(0, 4).join("/")
+    : section === "/admin" ? rel.replace(/\/+$/, "")
+    : section === "/clients" ? "/" : section;
   const go = (id?: number) => {
     setOpen(false);
     setQ("");

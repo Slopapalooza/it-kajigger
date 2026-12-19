@@ -128,7 +128,7 @@ func TestSNMPRelay(t *testing.T) {
 
 	// Validation: the relay is the client's device, on a real port, and the monitor names its senders.
 	base := map[string]any{"client_id": clientID, "name": "Veeam relay " + stamp, "source": "veeam_br", "job_match": job,
-		"snmp_enabled": true, "snmp_source": "192.168.50.0/24", "snmp_community": "s3cret", "snmp_relay_device_id": relayID,
+		"snmp_enabled": true, "snmp_source": "192.168.50.0/24", "snmp_community": "s3cret-relay", "snmp_relay_device_id": relayID,
 		"snmp_relay_port": 1162, "notify": false}
 	with := func(changes map[string]any) map[string]any {
 		out := map[string]any{}
@@ -203,7 +203,7 @@ func TestSNMPRelay(t *testing.T) {
 			"port": 1162, "packet": base64.StdEncoding.EncodeToString(packet)})
 		return b
 	}
-	failed := capture("s3cret", job, "Failed")
+	failed := capture("s3cret-relay", job, "Failed")
 	m.handleFrame(ctx, c, trapFrame(failed, receivedAt))
 	runs := func() int {
 		return count(`select count(*) from backup_runs where monitor_id = $1 and channel = 'snmp'`, monID)
@@ -236,7 +236,7 @@ func TestSNMPRelay(t *testing.T) {
 		t.Errorf("runs after a direct trap: %d", n)
 	}
 	// Another job, or the wrong community: unmatched, with the relay's client and device.
-	m.handleFrame(ctx, c, trapFrame(capture("s3cret", "Other "+job, "Success"), time.Now()))
+	m.handleFrame(ctx, c, trapFrame(capture("s3cret-relay", "Other "+job, "Success"), time.Now()))
 	m.handleFrame(ctx, c, trapFrame(capture("public", job, "Success"), time.Now()))
 	if n := count(`select count(*) from backup_unmatched where job like '%'||$1 and client_id = $2 and device_id = $3 and channel = 'snmp'`,
 		job, clientID, relayID); n != 2 {
@@ -244,7 +244,7 @@ func TestSNMPRelay(t *testing.T) {
 	}
 	// A device awaiting approval cannot relay.
 	pending := &agentConn{deviceID: relayID, clientID: clientID, approved: false, caps: map[string]bool{capSNMPRelay: true}}
-	m.handleFrame(ctx, pending, trapFrame(capture("s3cret", job, "Success"), time.Now()))
+	m.handleFrame(ctx, pending, trapFrame(capture("s3cret-relay", job, "Success"), time.Now()))
 	if n := runs(); n != 1 {
 		t.Errorf("an unapproved relay was accepted: %d", n)
 	}
@@ -255,7 +255,7 @@ func TestSNMPRelay(t *testing.T) {
 	}
 
 	// A good result, so the relay's report decides the health from here on.
-	m.handleFrame(ctx, c, trapFrame(capture("s3cret", job, "Success"), time.Now()))
+	m.handleFrame(ctx, c, trapFrame(capture("s3cret-relay", job, "Success"), time.Now()))
 	health := func() (string, string, int) {
 		t.Helper()
 		var h, reason string

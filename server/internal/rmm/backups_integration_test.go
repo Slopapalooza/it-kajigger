@@ -124,7 +124,7 @@ func TestBackupMonitors(t *testing.T) {
 
 	// Validation.
 	base := map[string]any{"client_id": clientID, "name": "Veeam daily " + stamp, "source": "veeam_br", "job_match": "Daily Backup",
-		"email_enabled": true, "webhook_enabled": true, "snmp_enabled": true, "snmp_source": "127.0.0.1", "snmp_community": "public",
+		"email_enabled": true, "webhook_enabled": true, "snmp_enabled": true, "snmp_source": "127.0.0.1", "snmp_community": "itkj-trap-test",
 		"agent_enabled": true, "agent_device_id": deviceID, "device_ids": []int64{deviceID}, "timezone": "America/Chicago", "create_ticket": true, "notify": false}
 	with := func(changes map[string]any) map[string]any {
 		out := map[string]any{}
@@ -444,7 +444,7 @@ func TestBackupMonitors(t *testing.T) {
 	_, port, _ := splitHostPort(snmpListening())
 	var p uint16
 	_, _ = fmt.Sscan(port, &p)
-	client := &gosnmp.GoSNMP{Target: "127.0.0.1", Port: p, Community: "public", Version: gosnmp.Version2c, Timeout: 2 * time.Second}
+	client := &gosnmp.GoSNMP{Target: "127.0.0.1", Port: p, Community: "itkj-trap-test", Version: gosnmp.Version2c, Timeout: 2 * time.Second}
 	if err := client.Connect(); err != nil {
 		t.Fatal(err)
 	}

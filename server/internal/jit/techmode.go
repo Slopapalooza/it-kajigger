@@ -75,6 +75,29 @@ func (m *module) onTechmodeRequest(ctx context.Context, u *upCtx) error {
 		m.sendRequestState(ctx, joined)
 		return nil
 	}
+	// Technician Mode requests have an hourly limit of their own, the same numbers as other requests (review B-24):
+	// each one announces itself to technicians. Counted apart, so programs a user ran do not use up the hotkey.
+	var perUser, perDevice int
+	if err := m.a.DB.QueryRow(ctx, `select count(*) filter (where requester_sid = $2), count(*) from jit_requests
+		where device_id = $1 and created_at > now() - interval '1 hour' and kind = 'techmode'`, d.ID, body.Requester.SID).Scan(&perUser, &perDevice); err != nil {
+		return err
+	}
+	if perUser >= cfg.Settings.RequestRatePerHour || perDevice >= 3*cfg.Settings.RequestRatePerHour {
+		m.mu.Lock()
+		logIt := time.Since(m.rateLogged[d.ID]) > 10*time.Minute
+		if logIt {
+			m.rateLogged[d.ID] = time.Now()
+		}
+		m.mu.Unlock()
+		if logIt {
+			m.event(ctx, d.ID, d.ClientID, 0, "request.rate_limited", brokerActor, map[string]any{"kind": "techmode",
+				"requester_sid": body.Requester.SID, "per_user": perUser, "per_device": perDevice})
+		}
+		m.send(u.DeviceID, "request_state", map[string]any{"local_id": body.LocalID, "request_id": nil, "state": "denied",
+			"user_message": "Too many requests in the last hour. Please contact your IT support team.", "reason_code": "rate_limited",
+			"cooldown_until": nil, "expires_at": nil})
+		return nil
+	}
 	res := evaluate(d, u.Broker, cfg, evalRequest{Kind: "techmode", RequesterSID: body.Requester.SID}, time.Now())
 	if u.Pending {
 		res = deny("authentication_required", "This device's admin access module needs to be confirmed by your IT support team.")
@@ -222,11 +245,16 @@ func (m *module) startTechmode(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	m.a.Audit(r, "jit.techmode_start", "jit_techmode_lease", leaseID, d.ClientID,
-		fmt.Sprintf("Started Technician Mode on %s for %d minutes", d.Hostname, minutes))
 	m.event(ctx, deviceID, d.ClientID, requestID, "techmode.started", techActor(u), map[string]any{"lease_id": uid, "minutes": minutes,
 		"items": items, "convenience": in.Convenience})
 	refusal, err := m.issueAndReport(ctx, requestID, decisionID)
+	auditErr := err
+	if refusal != "" {
+		auditErr = refusedWith(refusal)
+	}
+	m.auditIssued(r, "jit.techmode_start", "jit_techmode_lease", leaseID, d.ClientID,
+		fmt.Sprintf("Started Technician Mode on %s for %d minutes", d.Hostname, minutes),
+		fmt.Sprintf("Asked to start Technician Mode on %s for %d minutes", d.Hostname, minutes), auditErr)
 	if refusal != "" {
 		_, _ = m.a.DB.Exec(ctx, `update jit_techmode_leases set state = 'ended', ended_at = now(), end_reason = $2 where id = $1`, leaseID, "refused: "+refusal)
 		m.closeEndedTechmode(ctx, deviceID)
@@ -298,12 +326,19 @@ func (m *module) techmodeLaunch(w http.ResponseWriter, r *http.Request) error {
 	var deviceID, clientID int64
 	var state string
 	var items []string
-	if err := m.a.DB.QueryRow(ctx, `select device_id, client_id, state, items from jit_techmode_leases where id = $1`, leaseID).
-		Scan(&deviceID, &clientID, &state, &items); err != nil {
+	var owner *int64
+	if err := m.a.DB.QueryRow(ctx, `select device_id, client_id, state, items, technician_id from jit_techmode_leases where id = $1`, leaseID).
+		Scan(&deviceID, &clientID, &state, &items, &owner); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return httpx.NotFound("Technician Mode lease")
 		}
 		return err
+	}
+	// Only the technician who started Technician Mode launches inside it; admin access security may take it over, and
+	// that is recorded as such (review A2-17). The issuer checks the same.
+	takeover := owner == nil || *owner != u.ID
+	if takeover && !u.Can("jit.security") {
+		return httpx.Forbidden("only the technician who started this Technician Mode session, or admin access security, can launch in it")
 	}
 	if adminAccessOff(ctx, deviceID) {
 		return errAdminAccessOff()
@@ -449,10 +484,14 @@ func (m *module) techmodeLaunch(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	m.a.Audit(r, "jit.techmode_launch", "jit_techmode_lease", leaseID, clientID, fmt.Sprintf("Confirmed a Technician Mode launch (%s)",
-		nonEmpty(in.ItemID, fmt.Sprintf("request %d", deref(requestID)))))
+	whose := ""
+	if takeover {
+		whose = " in another technician's Technician Mode session (admin access security)"
+	}
+	m.a.Audit(r, "jit.techmode_launch", "jit_techmode_lease", leaseID, clientID, fmt.Sprintf("Confirmed a Technician Mode launch (%s)%s",
+		nonEmpty(in.ItemID, fmt.Sprintf("request %d", deref(requestID))), whose))
 	m.event(ctx, deviceID, clientID, deref(requestID), "techmode.launch_confirmed", techActor(u), map[string]any{"techmode_id": leaseID,
-		"item_id": in.ItemID, "decision_id": decisionID, "portal": portal})
+		"item_id": in.ItemID, "decision_id": decisionID, "portal": portal, "takeover": takeover})
 	ref, err := m.afterApproval(ctx, deref(requestID), decisionID, techActor(u))
 	if err != nil {
 		return err

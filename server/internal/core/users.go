@@ -3,8 +3,10 @@ package core
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/go-chi/chi/v5"
@@ -39,16 +41,32 @@ func finishUser(row map[string]any) {
 	delete(row, "permissions")
 }
 
+// publicUserFields are what a technician who is not an administrator sees of the others (assignee pickers): not how
+// each account signs in, nor which clients it works with.
+var publicUserFields = []string{"id", "name", "email", "role", "role_id", "role_name", "role_builtin", "disabled"}
+
 func (m *module) listUsers(w http.ResponseWriter, r *http.Request) error {
 	items, err := m.a.QueryMaps(r.Context(), userSelect+` order by u.name`)
 	if err != nil {
 		return err
 	}
-	for _, it := range items {
+	admin := auth.From(r.Context()).IsAdmin()
+	for i, it := range items {
 		finishUser(it)
+		if !admin {
+			items[i] = publicUser(it)
+		}
 	}
 	httpx.OK(w, httpx.List{Items: items, Total: int64(len(items))})
 	return nil
+}
+
+func publicUser(row map[string]any) map[string]any {
+	out := make(map[string]any, len(publicUserFields))
+	for _, k := range publicUserFields {
+		out[k] = row[k]
+	}
+	return out
 }
 
 type userInput struct {
@@ -158,10 +176,14 @@ func (m *module) createUser(w http.ResponseWriter, r *http.Request) error {
 	if err := m.saveClientAccess(r.Context(), tx, id, &in); err != nil {
 		return err
 	}
+	created, err := userSnapshot(r.Context(), tx, id)
+	if err != nil {
+		return err
+	}
 	if err := tx.Commit(r.Context()); err != nil {
 		return err
 	}
-	m.a.Audit(r, "create", "user", id, 0, name)
+	m.a.Audit(r, "create", "user", id, 0, fmt.Sprintf("%s (%s): role %s, %s", name, created.Email, created.Role, created.access()))
 	httpx.JSON(w, http.StatusCreated, map[string]any{"id": id})
 	return nil
 }
@@ -221,6 +243,13 @@ func (m *module) updateUser(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	defer tx.Rollback(r.Context())
+	before, err := userSnapshot(r.Context(), tx, id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return httpx.NotFound("user")
+	}
+	if err != nil {
+		return err
+	}
 	tag, err := tx.Exec(r.Context(), `update users set
 			name = coalesce(nullif(trim($2), ''), name), email = coalesce(nullif(trim($3), ''), email), role_id = coalesce($4, role_id),
 			disabled = coalesce($5, disabled), password_hash = coalesce($6, password_hash),
@@ -239,6 +268,10 @@ func (m *module) updateUser(w http.ResponseWriter, r *http.Request) error {
 	if err := m.saveClientAccess(r.Context(), tx, id, &in); err != nil {
 		return err
 	}
+	after, err := userSnapshot(r.Context(), tx, id)
+	if err != nil {
+		return err
+	}
 	if err := tx.Commit(r.Context()); err != nil {
 		return err
 	}
@@ -250,7 +283,7 @@ func (m *module) updateUser(w http.ResponseWriter, r *http.Request) error {
 	if security {
 		_, _ = m.a.DB.Exec(r.Context(), `delete from api_keys where user_id = $1 and $1 <> $2`, id, me.ID)
 	}
-	m.a.Audit(r, "update", "user", id, 0, userChangeSummary(in, resetPassword, roleID != 0))
+	m.a.Audit(r, "update", "user", id, 0, userChangeSummary(before, after, in, resetPassword))
 	httpx.OK(w, map[string]any{"ok": true})
 	return nil
 }
@@ -353,12 +386,14 @@ func (m *module) saveRole(w http.ResponseWriter, r *http.Request) error {
 			name, deref(in.Description), perms).Scan(&id); err != nil {
 			return err
 		}
-		m.a.Audit(r, "create", "role", id, 0, name)
+		m.a.Audit(r, "create", "role", id, 0, fmt.Sprintf("%s: permissions %s", name, permList(perms)))
 		httpx.JSON(w, http.StatusCreated, map[string]any{"id": id})
 		return nil
 	}
 	var builtin *string
-	if err := m.a.DB.QueryRow(r.Context(), `select builtin from roles where id = $1`, id).Scan(&builtin); err != nil {
+	var oldName string
+	var oldPerms []string
+	if err := m.a.DB.QueryRow(r.Context(), `select builtin, name, permissions from roles where id = $1`, id).Scan(&builtin, &oldName, &oldPerms); err != nil {
 		return err
 	}
 	if builtin != nil && *builtin == "admin" && in.Permissions != nil {
@@ -373,7 +408,7 @@ func (m *module) saveRole(w http.ResponseWriter, r *http.Request) error {
 		id, in.Name, in.Description, in.Permissions); err != nil {
 		return err
 	}
-	m.a.Audit(r, "update", "role", id, 0, "Updated role")
+	m.a.Audit(r, "update", "role", id, 0, roleChangeSummary(oldName, in.Name, oldPerms, in.Permissions))
 	httpx.OK(w, map[string]any{"ok": true, "id": id})
 	return nil
 }
@@ -412,11 +447,74 @@ func deref[T any](p *T) T {
 
 func ptr[T any](v T) *T { return &v }
 
-// userChangeSummary names the security-relevant parts of a technician update for the audit log.
-func userChangeSummary(in userInput, password, role bool) string {
+// userSnap is what the audit log compares before and after a technician changes: who the account is, its role, and
+// which clients it works with.
+type userSnap struct {
+	Email, Name, Role, Access string
+	Clients                   []int64
+}
+
+func userSnapshot(ctx context.Context, tx pgx.Tx, id int64) (userSnap, error) {
+	var u userSnap
+	err := tx.QueryRow(ctx, `select u.email::text, u.name, r.name, case when 'admin' = any(r.permissions) then 'all' else u.client_access end,
+		coalesce(array(select uc.client_id from user_clients uc where uc.user_id = u.id order by 1), '{}')
+		from users u join roles r on r.id = u.role_id where u.id = $1`, id).Scan(&u.Email, &u.Name, &u.Role, &u.Access, &u.Clients)
+	return u, err
+}
+
+// access describes the client access for the audit log: "all clients" or "clients 3, 7".
+func (u userSnap) access() string {
+	if u.Access == "all" {
+		return "all clients"
+	}
+	if len(u.Clients) == 0 {
+		return "no clients"
+	}
+	return "clients " + idList(u.Clients)
+}
+
+func idList(ids []int64) string {
+	parts := make([]string, len(ids))
+	for i, id := range ids {
+		parts[i] = strconv.FormatInt(id, 10)
+	}
+	return strings.Join(parts, ", ")
+}
+
+// userChangeSummary names what a technician update changed for the audit log: name, email, role, client access
+// (with the clients added and removed), sign-in, and resets.
+func userChangeSummary(before, after userSnap, in userInput, password bool) string {
 	var parts []string
-	if role {
-		parts = append(parts, "role")
+	if before.Name != after.Name {
+		parts = append(parts, fmt.Sprintf("name %q → %q", before.Name, after.Name))
+	}
+	if !strings.EqualFold(before.Email, after.Email) {
+		parts = append(parts, fmt.Sprintf("email %s → %s", before.Email, after.Email))
+	}
+	if before.Role != after.Role {
+		parts = append(parts, fmt.Sprintf("role %s → %s", before.Role, after.Role))
+	}
+	if before.Access != after.Access {
+		parts = append(parts, fmt.Sprintf("client access %s → %s", before.Access, after.Access))
+	}
+	if after.Access != "all" {
+		var added, removed []int64
+		for _, c := range after.Clients {
+			if !slices.Contains(before.Clients, c) {
+				added = append(added, c)
+			}
+		}
+		for _, c := range before.Clients {
+			if !slices.Contains(after.Clients, c) {
+				removed = append(removed, c)
+			}
+		}
+		if len(added) > 0 {
+			parts = append(parts, "clients added "+idList(added))
+		}
+		if len(removed) > 0 {
+			parts = append(parts, "clients removed "+idList(removed))
+		}
 	}
 	if in.Disabled != nil {
 		if *in.Disabled {
@@ -438,4 +536,42 @@ func userChangeSummary(in userInput, password, role bool) string {
 		return "Updated user"
 	}
 	return "Updated user: " + strings.Join(parts, ", ")
+}
+
+func permList(perms []string) string {
+	if len(perms) == 0 {
+		return "none"
+	}
+	return strings.Join(perms, ", ")
+}
+
+// roleChangeSummary names a role's new name and the permissions added and removed, for the audit log.
+func roleChangeSummary(oldName string, newName *string, oldPerms []string, newPerms *[]string) string {
+	var parts []string
+	if newName != nil && strings.TrimSpace(*newName) != oldName {
+		parts = append(parts, fmt.Sprintf("name %q → %q", oldName, strings.TrimSpace(*newName)))
+	}
+	if newPerms != nil {
+		var added, removed []string
+		for _, p := range *newPerms {
+			if !slices.Contains(oldPerms, p) {
+				added = append(added, p)
+			}
+		}
+		for _, p := range oldPerms {
+			if !slices.Contains(*newPerms, p) {
+				removed = append(removed, p)
+			}
+		}
+		if len(added) > 0 {
+			parts = append(parts, "permissions added "+strings.Join(added, ", "))
+		}
+		if len(removed) > 0 {
+			parts = append(parts, "permissions removed "+strings.Join(removed, ", "))
+		}
+	}
+	if len(parts) == 0 {
+		return "Updated role " + oldName
+	}
+	return "Updated role " + oldName + ": " + strings.Join(parts, "; ")
 }

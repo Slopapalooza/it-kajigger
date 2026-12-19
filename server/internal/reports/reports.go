@@ -183,6 +183,15 @@ func (p *params) clients(col string, nullOK bool) string {
 	return c
 }
 
+// clientlessTicketTime leaves out, for technicians limited to some clients, time on tickets without a client: those
+// tickets are closed to them (internal time, with no ticket, stays). t is the entry's ticket, e the entry.
+func clientlessTicketTime(r *http.Request) string {
+	if access.Limited(r) {
+		return "(e.ticket_id is null or t.client_id is not null)"
+	}
+	return "true"
+}
+
 func (p *params) fresh(group string) *params {
 	return &params{r: p.r, from: p.from, to: p.to, clientID: p.clientID, group: group}
 }
@@ -399,6 +408,7 @@ func runTime(ctx context.Context, a *app.App, p *params) (*Result, error) {
 		left join work_types w on w.id = e.work_type_id
 		left join users u on u.id = e.user_id
 		where e.started_at >= `+from+` and e.started_at < `+to+` and `+p.clients("coalesce(t.client_id, e.client_id)", true)+`
+			and `+clientlessTicketTime(p.r)+`
 		group by 1, 2 order by hours desc`, p.args...)
 	if err != nil {
 		return nil, err
@@ -484,7 +494,7 @@ func runTickets(ctx context.Context, a *app.App, p *params) (*Result, error) {
 			count(*) filter (where `+resolved+` and t.resolve_due_at is not null) as sla_resolve_n,
 			count(*) filter (where `+resolved+` and t.resolve_due_at is not null and not t.sla_resolve_breached) as sla_resolve_met
 		from tickets t left join clients c on c.id = t.client_id left join users u on u.id = t.assigned_to
-		where (`+created+` or `+resolved+` or t.status not in ('resolved', 'closed')) and `+p.clients("t.client_id", true)+`
+		where (`+created+` or `+resolved+` or t.status not in ('resolved', 'closed')) and `+p.clients("t.client_id", false)+`
 		group by 1, 2 order by `+order, p.args...)
 	if err != nil {
 		return nil, err

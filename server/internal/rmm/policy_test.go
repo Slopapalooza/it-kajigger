@@ -97,6 +97,29 @@ func TestScheduleDue(t *testing.T) {
 			t.Errorf("%s: Due = %v, want %v", c.name, got, c.want)
 		}
 	}
+
+	// Install windows (DueNear) make up a missed occurrence only within a day of it (review D1-07).
+	near := []struct {
+		name string
+		s    Schedule
+		now  time.Time
+		last time.Time
+		want bool
+	}{
+		// 2026-11-28 is a Saturday (6); 2026-11-30 a Monday.
+		{"weekly install on time", Schedule{Type: "weekly", Days: []int{6}, Time: "02:00"}, at("2026-11-28 02:01"), at("2026-11-21 02:00"), true},
+		{"weekly install made up the same day", Schedule{Type: "weekly", Days: []int{6}, Time: "02:00"}, at("2026-11-28 20:00"), at("2026-11-21 02:00"), true},
+		{"weekly install missed over the weekend", Schedule{Type: "weekly", Days: []int{6}, Time: "02:00"}, at("2026-11-30 08:30"), at("2026-11-21 02:00"), false},
+		{"monthly install weeks late", Schedule{Type: "monthly", DayOfMonth: 1, Time: "02:00"}, at("2026-11-27 09:00"), at("2026-10-01 02:00"), false},
+		{"daily install already ran", Schedule{Type: "daily", Time: "02:00"}, at("2026-11-27 09:00"), at("2026-11-27 02:00"), false},
+		{"daily install made up the same morning", Schedule{Type: "daily", Time: "02:00"}, at("2026-11-27 09:00"), at("2026-11-25 02:00"), true},
+		{"interval unaffected", Schedule{Type: "interval", EveryMinutes: 60}, at("2026-11-27 10:00"), at("2026-11-20 10:00"), true},
+	}
+	for _, c := range near {
+		if got := c.s.DueNear(c.now, c.last, loc); got != c.want {
+			t.Errorf("%s: DueNear = %v, want %v", c.name, got, c.want)
+		}
+	}
 }
 
 func TestDecidePatch(t *testing.T) {

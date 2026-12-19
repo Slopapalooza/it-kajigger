@@ -126,8 +126,12 @@ func From(ctx context.Context) *User {
 	return u
 }
 
-// HashPassword returns an argon2id hash in PHC string format.
+// HashPassword returns an argon2id hash in PHC string format. It takes one of the password slots (see CheckPassword).
 func HashPassword(password string) (string, error) {
+	if err := acquireHashSlot(context.Background()); err != nil {
+		return "", err
+	}
+	defer releaseHashSlot()
 	salt := make([]byte, 16)
 	if _, err := rand.Read(salt); err != nil {
 		return "", err
@@ -137,8 +141,9 @@ func HashPassword(password string) (string, error) {
 		base64.RawStdEncoding.EncodeToString(salt), base64.RawStdEncoding.EncodeToString(key)), nil
 }
 
-// VerifyPassword checks a password against a PHC argon2id hash in constant time.
-func VerifyPassword(hash, password string) bool {
+// verifyPassword checks a password against a PHC argon2id hash in constant time. Callers use CheckPassword, which
+// limits how many run at once.
+func verifyPassword(hash, password string) bool {
 	parts := strings.Split(hash, "$")
 	if len(parts) != 6 || parts[1] != "argon2id" {
 		return false

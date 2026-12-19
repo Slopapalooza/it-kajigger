@@ -7,10 +7,15 @@ package core
 // checks the ID token and signs the technician in:
 //   - a technician already linked to this provider's subject signs in;
 //   - otherwise an existing technician with the same email is linked, but only when the provider says the email
-//     is verified or its domain is one of the allowed domains (so a look-alike account at a shared provider
-//     cannot take over a technician);
+//     is verified, or does not say and its domain is one of the allowed domains (so a look-alike account at a shared
+//     provider cannot take over a technician). A technician already linked to another subject at the same provider
+//     is never relinked: an administrator unlinks first;
 //   - otherwise, when automatic creation is on and the domain is allowed, a technician is created with the
 //     default role and no password.
+//
+// The email is the email claim. The user name claims (upn, preferred_username) stand in for a missing email only
+// when the username_as_email setting is on (by default for Microsoft Entra ID only, where administrators set user
+// names); they are trusted only for an allowed domain, never on the strength of email_verified.
 
 import (
 	"context"
@@ -22,6 +27,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -55,6 +61,28 @@ type ssoSettings struct {
 	// MFAACRValues are acr values this identity provider uses only for multifactor sign-ins (exact match). A sign-in
 	// with one of them counts as a second factor.
 	MFAACRValues []string `json:"mfa_acr_values"`
+	// UsernameAsEmail lets upn or preferred_username stand in for a missing email claim. Unset (settings saved before
+	// 0.1.24), it is on for Microsoft Entra ID and off for other providers.
+	UsernameAsEmail *bool `json:"username_as_email"`
+}
+
+// usernameAsEmail reports whether a user name claim may stand in for a missing email claim.
+func (s ssoSettings) usernameAsEmail() bool {
+	if s.UsernameAsEmail != nil {
+		return *s.UsernameAsEmail
+	}
+	return entraIssuer(s.Issuer)
+}
+
+// entraIssuer reports whether the issuer is Microsoft Entra ID, whose user names (UPNs) are set by the tenant's
+// administrators and whose accounts without a mailbox send no email claim.
+func entraIssuer(issuer string) bool {
+	u, err := url.Parse(issuer)
+	if err != nil {
+		return false
+	}
+	h := strings.ToLower(u.Hostname())
+	return h == "login.microsoftonline.com" || h == "sts.windows.net"
 }
 
 func (s ssoSettings) label() string {
@@ -104,7 +132,17 @@ func ssoAuditSummary(old, s ssoSettings) string {
 		}
 		out += fmt.Sprintf("; multifactor acr values %s → %s", list(old.MFAACRValues), list(s.MFAACRValues))
 	}
+	if o, n := old.usernameAsEmail(), s.usernameAsEmail(); o != n {
+		out += fmt.Sprintf("; user names as email %s → %s", onOff(o), onOff(n))
+	}
 	return out
+}
+
+func onOff(b bool) string {
+	if b {
+		return "on"
+	}
+	return "off"
 }
 
 func (m *module) ssoConfig(ctx context.Context) (ssoSettings, error) {
@@ -168,22 +206,43 @@ func safeNext(next string) string {
 	return next
 }
 
-// ssoFail sends the browser back to the sign-in page with a message.
-func ssoFail(w http.ResponseWriter, r *http.Request, msg string) {
-	http.Redirect(w, r, "/login?sso_error="+url.QueryEscape(msg), http.StatusFound)
+// ssoFail sends the browser back to the sign-in page with a short error code, which the page turns into a fixed
+// sentence (web/src/pages/Auth.tsx). The address never carries free text: anyone can send a technician a link to the
+// real sign-in page, and it must not show a message of their choosing.
+func ssoFail(w http.ResponseWriter, r *http.Request, code string) {
+	http.Redirect(w, r, "/login?sso_error="+url.QueryEscape(code), http.StatusFound)
+}
+
+// ssoRefusalCode is the sign-in page's code for a refusal message from ssoUser.
+func ssoRefusalCode(msg string) string {
+	switch {
+	case strings.Contains(msg, "account is disabled"):
+		return "disabled"
+	case strings.Contains(msg, "did not send an email address"):
+		return "no_email"
+	case strings.Contains(msg, "could not be confirmed"):
+		return "unconfirmed_email"
+	case strings.Contains(msg, "no IT-Kajigger account"):
+		return "no_account"
+	case strings.Contains(msg, "already linked"):
+		return "linked_elsewhere"
+	case strings.Contains(msg, "not verified"):
+		return "unverified_email"
+	}
+	return "refused"
 }
 
 // GET /auth/sso/start?next=/path
 func (m *module) ssoStart(w http.ResponseWriter, r *http.Request) {
 	s, err := m.ssoConfig(r.Context())
 	if err != nil || !s.Enabled {
-		ssoFail(w, r, "Single sign-on is not set up.")
+		ssoFail(w, r, "not_configured")
 		return
 	}
 	cfg, _, err := m.oauthConfig(r.Context(), s)
 	if err != nil {
 		slog.Warn("sso start", "err", err)
-		ssoFail(w, r, "The identity provider could not be reached. Try again, or sign in with a password.")
+		ssoFail(w, r, "unreachable")
 		return
 	}
 	state, _ := auth.NewToken("")
@@ -252,13 +311,20 @@ func (c ssoClaims) multifactor(s ssoSettings) bool {
 	return slices.Contains(papeMultiFactor, c.ACR) || slices.Contains(s.MFAACRValues, c.ACR)
 }
 
-func (c ssoClaims) email() string {
-	for _, v := range []string{c.Email, c.UPN, c.PreferredUsername} {
-		if strings.Contains(v, "@") {
-			return strings.ToLower(strings.TrimSpace(v))
+// email returns the address to match the technician by, and whether it came from the email claim (rather than a user
+// name claim, which only usernameAsEmail allows).
+func (c ssoClaims) email(s ssoSettings) (string, bool) {
+	if v := strings.TrimSpace(c.Email); strings.Contains(v, "@") {
+		return strings.ToLower(v), true
+	}
+	if s.usernameAsEmail() {
+		for _, v := range []string{c.UPN, c.PreferredUsername} {
+			if v = strings.TrimSpace(v); strings.Contains(v, "@") {
+				return strings.ToLower(v), false
+			}
 		}
 	}
-	return ""
+	return "", false
 }
 
 // GET /auth/sso/callback?code=...&state=...
@@ -267,7 +333,7 @@ func (m *module) ssoCallback(w http.ResponseWriter, r *http.Request) {
 	clear := &http.Cookie{Name: ssoCookie, Value: "", Path: "/api/v1/auth/sso", HttpOnly: true, Secure: m.a.Auth.CookieSecure(r), SameSite: http.SameSiteLaxMode, MaxAge: -1}
 	c, err := r.Cookie(ssoCookie)
 	if err != nil {
-		ssoFail(w, r, "The sign-in took too long or was started in another browser. Try again.")
+		ssoFail(w, r, "expired")
 		return
 	}
 	http.SetCookie(w, clear)
@@ -280,26 +346,24 @@ func (m *module) ssoCallback(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err != nil || st.State == "" || time.Now().Unix() > st.Expires || r.URL.Query().Get("state") != st.State {
-		ssoFail(w, r, "The sign-in could not be verified. Try again.")
+		ssoFail(w, r, "bad_state")
 		return
 	}
 	if e := r.URL.Query().Get("error"); e != "" {
-		msg := r.URL.Query().Get("error_description")
-		if msg == "" {
-			msg = e
-		}
-		ssoFail(w, r, "The identity provider refused the sign-in: "+truncate(msg, 200))
+		// The identity provider's own words go to the server log, not into the address.
+		slog.Info("sso refused by the identity provider", "error", truncate(e, 100), "description", truncate(r.URL.Query().Get("error_description"), 200))
+		ssoFail(w, r, "idp_refused")
 		return
 	}
 	s, err := m.ssoConfig(ctx)
 	if err != nil || !s.Enabled {
-		ssoFail(w, r, "Single sign-on is not set up.")
+		ssoFail(w, r, "not_configured")
 		return
 	}
 	cfg, p, err := m.oauthConfig(ctx, s)
 	if err != nil {
 		slog.Warn("sso callback", "err", err)
-		ssoFail(w, r, "The identity provider could not be reached. Try again.")
+		ssoFail(w, r, "unreachable")
 		return
 	}
 	xctx, cancel := context.WithTimeout(ctx, 20*time.Second)
@@ -307,29 +371,30 @@ func (m *module) ssoCallback(w http.ResponseWriter, r *http.Request) {
 	tok, err := cfg.Exchange(xctx, r.URL.Query().Get("code"), oauth2.VerifierOption(st.Verifier))
 	if err != nil {
 		slog.Warn("sso code exchange", "err", err)
-		ssoFail(w, r, "The identity provider did not accept the sign-in code. Check the client ID and secret in the single sign-on settings.")
+		ssoFail(w, r, "bad_client")
 		return
 	}
 	rawID, _ := tok.Extra("id_token").(string)
 	idt, err := p.Verifier(&oidc.Config{ClientID: s.ClientID}).Verify(xctx, rawID)
 	if err != nil || idt.Nonce != st.Nonce {
 		slog.Warn("sso id token", "err", err)
-		ssoFail(w, r, "The identity provider's answer could not be verified.")
+		ssoFail(w, r, "bad_token")
 		return
 	}
 	var cl ssoClaims
 	if err := idt.Claims(&cl); err != nil || cl.Subject == "" {
-		ssoFail(w, r, "The identity provider's answer had no subject.")
+		ssoFail(w, r, "no_subject")
 		return
 	}
 	id, msg, err := m.ssoUser(ctx, s, idt.Issuer, cl)
 	if err != nil {
 		slog.Error("sso user", "err", err)
-		ssoFail(w, r, "Something went wrong while signing you in.")
+		ssoFail(w, r, "failed")
 		return
 	}
 	if msg != "" {
-		ssoFail(w, r, msg)
+		slog.Info("sso sign-in refused", "reason", msg)
+		ssoFail(w, r, ssoRefusalCode(msg))
 		return
 	}
 	// Single sign-on counts as a second factor (needed for some admin access actions) only when the identity provider's
@@ -347,6 +412,15 @@ func (m *module) ssoCallback(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, safeNext(st.Next), http.StatusFound)
 }
 
+// Refusals ssoUser shows the person (ssoRefusalCode maps them to the sign-in page's codes).
+const (
+	ssoMsgDisabled   = "Your IT-Kajigger account is disabled."
+	ssoMsgNoEmail    = "The identity provider did not send an email address, so the account cannot be matched."
+	ssoMsgUnconfirm  = "Your email address could not be confirmed with the identity provider. Ask an administrator to add your email domain to the single sign-on settings."
+	ssoMsgUnverified = "The identity provider says your email address is not verified. Verify it there, then sign in again."
+	ssoMsgLinked     = "Your IT-Kajigger account is already linked to another identity at this identity provider. Ask an administrator to unlink it."
+)
+
 // ssoUser finds, links, or creates the technician for a verified identity. A non-empty message means the sign-in
 // is refused for a reason the person should see.
 func (m *module) ssoUser(ctx context.Context, s ssoSettings, issuer string, cl ssoClaims) (int64, string, error) {
@@ -355,30 +429,56 @@ func (m *module) ssoUser(ctx context.Context, s ssoSettings, issuer string, cl s
 	err := m.a.DB.QueryRow(ctx, `select id, disabled from users where sso_issuer = $1 and sso_subject = $2`, issuer, cl.Subject).Scan(&id, &disabled)
 	if err == nil {
 		if disabled {
-			return 0, "Your IT-Kajigger account is disabled.", nil
+			return 0, ssoMsgDisabled, nil
 		}
 		return id, "", nil
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return 0, "", err
 	}
-	email := cl.email()
+	email, fromClaim := cl.email(s)
 	if email == "" {
-		return 0, "The identity provider did not send an email address, so the account cannot be matched.", nil
+		return 0, ssoMsgNoEmail, nil
 	}
-	trusted := (cl.EmailVerified != nil && *cl.EmailVerified) || s.domainAllowed(email)
-	err = m.a.DB.QueryRow(ctx, `select id, disabled from users where lower(email) = $1`, email).Scan(&id, &disabled)
+	// An email the provider itself marks as not verified is never trusted, whatever its domain. A user name is trusted
+	// only for an allowed domain; email_verified says nothing about it.
+	unverified := fromClaim && cl.EmailVerified != nil && !*cl.EmailVerified
+	trusted := !unverified && ((fromClaim && cl.EmailVerified != nil && *cl.EmailVerified) || s.domainAllowed(email))
+	var name string
+	var linkedIssuer, linkedSubject *string
+	err = m.a.DB.QueryRow(ctx, `select id, name, disabled, sso_issuer, sso_subject from users where lower(email) = $1`, email).
+		Scan(&id, &name, &disabled, &linkedIssuer, &linkedSubject)
 	switch {
 	case err == nil:
+		if unverified {
+			return 0, ssoMsgUnverified, nil
+		}
 		if !trusted {
-			return 0, "Your email address could not be confirmed with the identity provider. Ask an administrator to add your email domain to the single sign-on settings.", nil
+			return 0, ssoMsgUnconfirm, nil
 		}
 		if disabled {
-			return 0, "Your IT-Kajigger account is disabled.", nil
+			return 0, ssoMsgDisabled, nil
 		}
-		if _, err := m.a.DB.Exec(ctx, `update users set sso_issuer = $2, sso_subject = $3, updated_at = now() where id = $1`, id, issuer, cl.Subject); err != nil {
+		// Never take over a link: another identity at this provider that shows the same email is refused, and an
+		// administrator unlinks the account if the person really has a new identity.
+		if linkedSubject != nil && linkedIssuer != nil && *linkedIssuer == issuer {
+			slog.Warn("sso sign-in refused: the account is linked to another subject", "user_id", id)
+			return 0, ssoMsgLinked, nil
+		}
+		tag, err := m.a.DB.Exec(ctx, `update users set sso_issuer = $2, sso_subject = $3, updated_at = now()
+			where id = $1 and (sso_subject is null or sso_issuer is distinct from $2)`, id, issuer, cl.Subject)
+		if err != nil {
 			return 0, "", err
 		}
+		if tag.RowsAffected() == 0 {
+			return 0, ssoMsgLinked, nil
+		}
+		summary := "Linked to single sign-on identity " + truncate(cl.Subject, 200) + " at " + truncate(issuer, 200)
+		if linkedSubject != nil && linkedIssuer != nil {
+			summary += " (replaces a link to " + truncate(*linkedIssuer, 200) + ")"
+		}
+		_, _ = m.a.DB.Exec(ctx, `insert into audit_log(user_id, user_name, action, entity_type, entity_id, summary)
+			values ($1, $2, 'update', 'user', $3, $4)`, id, name, strconv.FormatInt(id, 10), summary)
 		return id, "", nil
 	case !errors.Is(err, pgx.ErrNoRows):
 		return 0, "", err
@@ -386,7 +486,10 @@ func (m *module) ssoUser(ctx context.Context, s ssoSettings, issuer string, cl s
 	if !s.AutoCreate || !s.domainAllowed(email) {
 		return 0, "There is no IT-Kajigger account for " + email + ". Ask an administrator to add you.", nil
 	}
-	name := strings.TrimSpace(cl.Name)
+	if unverified {
+		return 0, ssoMsgUnverified, nil
+	}
+	name = strings.TrimSpace(cl.Name)
 	if name == "" {
 		name = email
 	}
@@ -415,6 +518,8 @@ func (m *module) ssoView(ctx context.Context) (map[string]any, error) {
 	if s.AllowedDomains == nil {
 		s.AllowedDomains = []string{}
 	}
+	on := s.usernameAsEmail()
+	s.UsernameAsEmail = &on
 	return map[string]any{"config": s, "has_client_secret": secret != "", "callback_url": m.callbackURL(),
 		"start_url": m.a.PublicURL() + "/api/v1/auth/sso/start"}, nil
 }

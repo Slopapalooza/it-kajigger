@@ -8,8 +8,10 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -37,8 +39,15 @@ const (
 	// remoteDisconnectSeconds is how long heartbeats keep asking the module to close the connections of a
 	// session the server ended.
 	remoteDisconnectSeconds = 60
-	// remoteMaxConns bounds the connection numbers remembered for one session.
+	// remoteMaxConns bounds the connection numbers remembered for one session. A connection that would be one more
+	// is closed (remoteOpened): a viewer needs a handful at most.
 	remoteMaxConns = 32
+	// remoteUnknownConnGrace is how long a connection the module lists may belong to no live session before the
+	// heartbeat answer names it to close. Its opening report may still be on its way: the module sends that report
+	// as the connection arrives, and retries one that failed or was refused after 10 and then 30 seconds.
+	remoteUnknownConnGrace = 60 * time.Second
+	// remoteUnknownConnsMax bounds the connections of one module that are timed that way.
+	remoteUnknownConnsMax = 256
 	// remoteLostGraceSeconds is how long a session has to have been connected before a heartbeat that does
 	// not list its connection can end it. A heartbeat is put together before it is sent, so one that left
 	// just before the connection was accepted must not end the session it belongs to.
@@ -354,6 +363,14 @@ type reportSource struct {
 	moduleID  string // digits
 }
 
+// key names the source in memory (unknownConns).
+func (src reportSource) key() string {
+	if src.supportID != "" {
+		return "support:" + src.supportID
+	}
+	return strconv.FormatInt(src.deviceID, 10) + ":" + src.moduleID
+}
+
 // target is the value remoteSourceMatch's target placeholder takes.
 func (src reportSource) target() any {
 	if src.supportID != "" {
@@ -659,15 +676,21 @@ func (m *module) remoteOpened(r *http.Request, src reportSource, rep remoteConnR
 		// A guest session takes one viewer at a time: a connection from another address while it has one is someone
 		// else using the guest's launch link (remote_guest.go).
 		// A support session the same (remote_support.go).
-		var oneViewer bool
+		var oneViewer, known bool
 		var conns int
 		var peerIP string
-		if err := m.a.DB.QueryRow(ctx, `select guest_link_id is not null or support_request_id is not null, cardinality(conn_ids), coalesce(peer_ip, '')
-			from remote_sessions where id = $1::text::uuid`, s.id).Scan(&oneViewer, &conns, &peerIP); err != nil {
+		if err := m.a.DB.QueryRow(ctx, `select guest_link_id is not null or support_request_id is not null, cardinality(conn_ids), coalesce(peer_ip, ''),
+				$2 = any(conn_ids)
+			from remote_sessions where id = $1::text::uuid`, s.id, rep.ConnID).Scan(&oneViewer, &conns, &peerIP, &known); err != nil {
 			return err
 		}
 		if guestSecondViewer(oneViewer, conns, peerIP, rep.IP) {
 			return m.kickGuestConn(ctx, s, rep)
+		}
+		// A session that already has remoteMaxConns connections takes no more: the next one is closed rather than left
+		// out of the list, so that nothing about it is unknown when the session ends.
+		if rep.ConnID != "" && !known && conns >= remoteMaxConns {
+			return m.kickExtraConn(ctx, s, rep, fmt.Sprintf("A remote control connection arrived for a session that already has %d; the device is being told to close it", remoteMaxConns))
 		}
 		// A connection number belongs to one connection at a time. If another session of this module still
 		// holds this one, the module has restarted since and that connection is gone.
@@ -794,8 +817,18 @@ func (m *module) remoteClosed(r *http.Request, src reportSource, rep remoteConnR
 
 // POST /remote/v1/api/heartbeat: sent by the module every few seconds while a connection is open, listing
 // its open connections ("conns"), and every 15 seconds or more while it has none. The answer names the
-// connections to close: those of a session the server ended while it was connected. It keeps naming them
-// until their close reports arrive or the time set when the session was ended has passed.
+// connections to close ("disconnect"):
+//
+//   - at once, for a minute: those of a session the server ended (disconnect_until), and those a session that
+//     goes on does not take (kick_conns: a second viewer of a guest or support session, one more than
+//     remoteMaxConns);
+//   - after remoteUnknownConnGrace, for as long as the module lists them: every connection it lists that belongs to
+//     no live session. That is what ends a session for good. It does not depend on a list being complete, or on
+//     a heartbeat being answered within the first minute, and it covers a connection whose reports never matched a
+//     session.
+//
+// A connection that belongs to a live session is never named, even when a session that ended earlier had the
+// same number (the module numbers its connections from the start again when it restarts).
 //
 // The list is also how a lost connection is noticed: a connected session none of whose connections the
 // module still has is ended (dropLostConns).
@@ -812,34 +845,168 @@ func (m *module) remoteHeartbeat(w http.ResponseWriter, r *http.Request) error {
 			if err := m.dropLostConns(r, src, "", remoteLostGraceSeconds, func(c string) bool { return alive[c] }); err != nil {
 				return err
 			}
-			// A session the server ended closes all its connections; a guest session also closes a second viewer's (kick_conns).
-			rows, err := m.a.DB.Query(r.Context(), `select distinct c from remote_sessions s left join devices d on d.id = s.device_id,
-				unnest(case when s.disconnect_until > now() then s.conn_ids else '{}' end
-					|| case when s.kick_until > now() then s.kick_conns else '{}' end) as c
-				where (s.disconnect_until > now() or s.kick_until > now()) and `+remoteSourceMatch(src, "$1", "$2"), src.moduleID, src.target())
+			names, err := m.heartbeatDisconnect(r.Context(), src, alive, time.Now())
 			if err != nil {
 				return err
 			}
-			defer rows.Close()
-			conns := []int{}
-			for rows.Next() {
-				var c string
-				if rows.Scan(&c) == nil {
-					if n, err := strconv.Atoi(c); err == nil { // the module reads a list of numbers
-						conns = append(conns, n)
-					}
-				}
-			}
-			if err := rows.Err(); err != nil {
-				return err
-			}
-			if len(conns) > 0 {
-				out["disconnect"] = conns
+			if len(names) > 0 {
+				out["disconnect"] = names
 			}
 		}
 	}
 	httpx.OK(w, out)
 	return nil
+}
+
+// remoteLiveConnSession is the condition on remote_sessions s for a session whose connections may stay open: not
+// ended by the server, and open, or closed by itself and still inside the time a reconnect may come back in (the
+// same window remoteOpened accepts a reconnect's opening report in).
+const remoteLiveConnSession = `(s.disconnect_until is null and (s.status in ('armed', 'launched', 'connected')
+	or (s.status = 'ended' and coalesce(s.reconnect_until, s.ended_at + interval '1 hour') > now())))`
+
+// heartbeatDisconnect returns the connection numbers a heartbeat answer names to close (see remoteHeartbeat), in
+// ascending order. alive is what the heartbeat listed.
+func (m *module) heartbeatDisconnect(ctx context.Context, src reportSource, alive map[string]bool, now time.Time) ([]int, error) {
+	// A kicked connection the module no longer lists is gone, so its number leaves kick_conns once the first minute
+	// is over (within it, a heartbeat that was sent before the connection arrived must not take it off).
+	if _, err := m.a.DB.Exec(ctx, `update remote_sessions s set kick_conns = array(select c from unnest(s.kick_conns) c where c = any($3::text[]))
+		where s.id in (select s.id from remote_sessions s left join devices d on d.id = s.device_id
+			where `+remoteSourceMatch(src, "$1", "$2")+` and cardinality(s.kick_conns) > 0 and not coalesce(s.kick_until > now(), false)
+				and not (s.kick_conns <@ $3::text[]))`, src.moduleID, src.target(), setKeys(alive)); err != nil {
+		return nil, err
+	}
+	rows, err := m.a.DB.Query(ctx, `select c, bool_or(live), bool_or(close_now) from (
+			select unnest(s.conn_ids) as c, `+remoteLiveConnSession+` as live, coalesce(s.disconnect_until > now(), false) as close_now
+			from remote_sessions s left join devices d on d.id = s.device_id
+			where `+remoteSourceMatch(src, "$1", "$2")+` and cardinality(s.conn_ids) > 0 and (`+remoteLiveConnSession+` or s.disconnect_until > now())
+			union all
+			select unnest(s.kick_conns), false, true
+			from remote_sessions s left join devices d on d.id = s.device_id
+			where `+remoteSourceMatch(src, "$1", "$2")+` and cardinality(s.kick_conns) > 0 and s.kick_until > now()
+		) x group by c`, src.moduleID, src.target())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	live, closeNow := map[string]bool{}, map[string]bool{}
+	for rows.Next() {
+		var c string
+		var isLive, closeIt bool
+		if err := rows.Scan(&c, &isLive, &closeIt); err != nil {
+			return nil, err
+		}
+		live[c] = live[c] || isLive
+		closeNow[c] = closeNow[c] || closeIt
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return disconnectList(alive, live, closeNow, m.reportAuth.unknown.due(src.key(), notLiveConns(alive, live), now)), nil
+}
+
+// notLiveConns are the listed connections that belong to no live session.
+func notLiveConns(alive, live map[string]bool) []string {
+	out := []string{}
+	for c := range alive {
+		if !live[c] {
+			out = append(out, c)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// disconnectList puts a heartbeat answer's list together: the connections to close at once (closeNow) and those
+// that have belonged to no live session for long enough (due), but never one of a live session. The module reads a
+// list of numbers, so anything else is left out.
+func disconnectList(alive, live, closeNow map[string]bool, due []string) []int {
+	set := map[int]bool{}
+	add := func(c string) {
+		if live[c] {
+			return
+		}
+		if n, err := strconv.Atoi(c); err == nil {
+			set[n] = true
+		}
+	}
+	for c := range closeNow {
+		add(c)
+	}
+	for _, c := range due {
+		if alive[c] {
+			add(c)
+		}
+	}
+	out := make([]int, 0, len(set))
+	for n := range set {
+		out = append(out, n)
+	}
+	sort.Ints(out)
+	return out
+}
+
+func setKeys(set map[string]bool) []string {
+	out := make([]string, 0, len(set))
+	for k := range set {
+		out = append(out, k)
+	}
+	return out
+}
+
+// unknownConns remembers, per module, since when each connection it lists has belonged to no live session, so that
+// the heartbeat answer names it once remoteUnknownConnGrace has passed. It is kept in memory, per server process,
+// like the report limits: a process that has not seen the connection before starts its own count.
+type unknownConns struct {
+	mu      sync.Mutex
+	sources map[string]*unknownSource
+	swept   time.Time
+}
+
+type unknownSource struct {
+	since    map[string]time.Time
+	lastSeen time.Time
+}
+
+// due records the module's connections that belong to no live session (notLive; any connection not in it is
+// forgotten) and returns those that have done so for remoteUnknownConnGrace.
+func (u *unknownConns) due(source string, notLive []string, now time.Time) []string {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.sources == nil {
+		u.sources = map[string]*unknownSource{}
+	}
+	if now.Sub(u.swept) > 10*time.Minute {
+		u.swept = now
+		for k, s := range u.sources {
+			if now.Sub(s.lastSeen) > 10*time.Minute {
+				delete(u.sources, k)
+			}
+		}
+	}
+	if len(notLive) > remoteUnknownConnsMax {
+		notLive = notLive[:remoteUnknownConnsMax]
+	}
+	old := u.sources[source]
+	if len(notLive) == 0 {
+		delete(u.sources, source)
+		return nil
+	}
+	cur := &unknownSource{since: make(map[string]time.Time, len(notLive)), lastSeen: now}
+	var out []string
+	for _, c := range notLive {
+		since := now
+		if old != nil {
+			if t, ok := old.since[c]; ok {
+				since = t
+			}
+		}
+		cur.since[c] = since
+		if now.Sub(since) >= remoteUnknownConnGrace {
+			out = append(out, c)
+		}
+	}
+	u.sources[source] = cur
+	return out
 }
 
 // POST /remote/v1/api/audit/file: recorded in the device's activity feed while it has a session that could

@@ -334,23 +334,66 @@ func (m *module) stripeWebhook(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid signature", http.StatusBadRequest)
 		return
 	}
-	// Each event is processed once. Claim it first; release the claim if processing fails so Stripe retries.
-	tag, err := m.a.DB.Exec(ctx, `insert into stripe_events(id, type) values($1, $2) on conflict do nothing`, event.ID, string(event.Type))
-	if err != nil {
+	switch err := m.processEvent(ctx, &event); {
+	case err == nil:
+		w.WriteHeader(http.StatusOK)
+	case errors.Is(err, errEventClaim):
 		http.Error(w, "database error", http.StatusInternalServerError)
-		return
+	default:
+		slog.Error("stripe webhook failed", "event", event.ID, "type", event.Type, "err", err)
+		http.Error(w, "processing failed", http.StatusInternalServerError)
+	}
+}
+
+var errEventClaim = errors.New("stripe event could not be claimed")
+
+// processEvent handles a verified event once. The event's id is claimed in a transaction that commits only after
+// the event was handled: a second delivery of the same event waits for the first and then finds it done, and when
+// handling fails, the request is canceled, or the server stops midway, the claim is rolled back with it, so Stripe's
+// retry is processed instead of being answered "already processed". Handling is idempotent (a succeeded payment
+// never moves backward), so a retry after a lost commit does no harm.
+func (m *module) processEvent(ctx context.Context, event *stripe.Event) error {
+	tx, err := m.a.DB.Begin(ctx)
+	if err != nil {
+		return errors.Join(errEventClaim, err)
+	}
+	defer tx.Rollback(context.WithoutCancel(ctx)) //nolint:errcheck // a no-op after Commit
+	tag, err := tx.Exec(ctx, `insert into stripe_events(id, type) values($1, $2) on conflict do nothing`, event.ID, string(event.Type))
+	if err != nil {
+		return errors.Join(errEventClaim, err)
 	}
 	if tag.RowsAffected() == 0 {
-		w.WriteHeader(http.StatusOK)
+		return nil // processed before
+	}
+	if err := m.handleEvent(ctx, event); err != nil {
+		return err
+	}
+	return tx.Commit(context.WithoutCancel(ctx))
+}
+
+// syncStalePending refreshes online payments that have been pending for over an hour from Stripe (run by the
+// billing worker). A bank debit's webhook is normally what completes it; this catches one that never arrived.
+// Each payment is asked about at most once an hour.
+func (m *module) syncStalePending(ctx context.Context) {
+	rows, err := m.a.DB.Query(ctx, `select distinct invoice_id from payments where status = 'pending' and stripe_payment_intent_id is not null
+		and created_at < now() - interval '1 hour' and updated_at < now() - interval '1 hour' limit 50`)
+	if err != nil {
 		return
 	}
-	if err := m.handleEvent(ctx, &event); err != nil {
-		slog.Error("stripe webhook failed", "event", event.ID, "type", event.Type, "err", err)
-		_, _ = m.a.DB.Exec(ctx, `delete from stripe_events where id = $1`, event.ID)
-		http.Error(w, "processing failed", http.StatusInternalServerError)
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[int64])
+	if err != nil || len(ids) == 0 {
 		return
 	}
-	w.WriteHeader(http.StatusOK)
+	sc, _, err := m.stripeClient(ctx)
+	if err != nil {
+		return
+	}
+	for _, id := range ids {
+		m.syncPending(ctx, sc, id)
+		// A payment Stripe still reports as processing is not changed by applyIntent; mark it asked so the next
+		// pass moves on to others.
+		_, _ = m.a.DB.Exec(ctx, `update payments set updated_at = now() where invoice_id = $1 and status = 'pending' and stripe_payment_intent_id is not null`, id)
+	}
 }
 
 func (m *module) handleEvent(ctx context.Context, event *stripe.Event) error {
@@ -599,7 +642,12 @@ func (m *module) chargeSavedLocked(ctx context.Context, invoiceID int64, source 
 	if err := m.applyIntent(ctx, pi); err != nil {
 		return nil, err
 	}
-	_ = userID
+	if userID != 0 {
+		// A charge a technician started is theirs; the billing worker's charges stay unattributed.
+		if _, err := m.a.DB.Exec(ctx, `update payments set created_by = $2 where stripe_payment_intent_id = $1 and created_by is null`, pi.ID, userID); err != nil {
+			return nil, err
+		}
+	}
 	return map[string]any{"status": string(pi.Status), "total_cents": c.Total, "fee_cents": c.Fee, "method": c.Method}, nil
 }
 

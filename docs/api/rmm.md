@@ -9,31 +9,31 @@ Writes need the header `X-Requested-With: kajigger` (the UI's `api()` helper add
 | Method | Path | Notes |
 |---|---|---|
 | GET | `/auth/status` | `{needs_setup, user|null, company_name, sso: {enabled, label, password_login}}`. `user`: `id, email, name, role` (access level: admin, technician, readonly), `role_name, permissions[], all_clients, client_ids[], totp_enabled, has_password, sso_linked, preferences` |
-| POST | `/auth/login` | Needs `X-Requested-With: kajigger`, like `/auth/setup` and `/auth/logout`. `{email, password, code?}`; 401 code `totp_required` / `totp_invalid` / `invalid_credentials`; 403 code `sso_required` when single sign-on allows passwords for administrators only |
+| POST | `/auth/login` | Needs `X-Requested-With: kajigger`, like `/auth/setup` and `/auth/logout`. `{email, password, code?}`; 401 code `totp_required` / `totp_invalid` / `invalid_credentials`; 403 code `sso_required` when single sign-on allows passwords for administrators only; 503 code `busy` when the server is already checking as many passwords as it allows (every password check, here and on the account and portal pages, shares 4 slots and a short queue), so try again in a moment. 429 after 5 failed attempts per address and IP, 30 per IP, or 20 per address from anywhere, in 10 minutes (wrong passwords and wrong two-factor codes count; every attempt counts from the moment it starts, so parallel requests get no extra tries). When an address reaches 20, its account is held: only IP addresses it signed in from in the last 90 days can keep trying, within their own limits, and the audit log gets a `login_held` entry. Addresses longer than 254 characters get 401 |
 | GET | `/auth/sso/start?next=/path` | Browser navigation (not JSON): redirects to the identity provider. See "Access control" below |
-| GET | `/auth/sso/callback` | The identity provider's redirect URI. Signs in and redirects to `next`, or to `/login?sso_error=<message>` |
+| GET | `/auth/sso/callback` | The identity provider's redirect URI. Signs in and redirects to `next`, or to `/login?sso_error=<code>`: `not_configured`, `unreachable`, `expired`, `bad_state`, `idp_refused`, `bad_client`, `bad_token`, `no_subject`, `failed`, `disabled`, `no_email`, `unconfirmed_email`, `unverified_email`, `linked_elsewhere`, `no_account`, or `refused`. The sign-in page shows a fixed sentence per code and ignores others; the identity provider's own error text goes to the server log |
 | POST | `/auth/logout` | |
-| PATCH | `/me` | `{name?, preferences?: object (merged)}` |
-| POST | `/me/password` | `{current, new}` (12+ characters) |
-| POST | `/me/totp/setup` | -> `{secret, url}` (otpauth URL for a QR code); then `POST /me/totp/enable {code}`; `POST /me/totp/disable {password}` |
-| GET | `/users` | `id, email, name, role` (level), `role_id, role_name, role_builtin, client_access (all|selected), client_ids[], totp_enabled, disabled, has_password, sso_linked, last_login_at, created_at` |
+| PATCH | `/me` | `{name?, preferences?: object (merged)}`. A name change is in the audit log with the old and new name |
+| POST | `/me/password` | `{current, new, keep_api_keys?}` (12+ characters) -> `{ok, api_keys_revoked}`. Signs out the account's other sessions and revokes its API keys (whoever knew the old password could have made them) unless `keep_api_keys` is true |
+| POST | `/me/totp/setup` | `{password}` -> `{secret, url}` (otpauth URL for a QR code); then `POST /me/totp/enable {code, password}`; `POST /me/totp/disable {password}`. Setup and enable need the account password (403 code `password_required`), so a session alone cannot add its own authenticator. An account without a password (single sign-on only) needs a sign-in its identity provider reported as multifactor (403 code `mfa_sign_in_required`), and one with an admin access permission cannot add an authenticator at all |
+| GET | `/users` | `id, email, name, role` (level), `role_id, role_name, role_builtin, disabled`; administrators also get `client_access (all|selected), client_ids[], totp_enabled, has_password, sso_linked, last_login_at, created_at` |
 | POST | `/users` | admin. `{name, email, password?, role_id (or role: admin|technician|readonly), client_access?, client_ids?}`. The password may be left out only while single sign-on is on |
-| PATCH | `/users/{id}` | admin. `{name?, email?, role_id?, client_access?, client_ids?, disabled?, password?, reset_totp?, unlink_sso?}` |
+| PATCH | `/users/{id}` | admin. `{name?, email?, role_id?, client_access?, client_ids?, disabled?, password?, reset_totp?, unlink_sso?}`. The audit entry names what changed: name, email, role, client access, the clients added and removed, sign-in, and resets (a new technician's entry names the email, role, and client access) |
 | DELETE | `/users/{id}` | admin |
 | GET | `/roles` | `{items: [{id, name, description, permissions[], builtin (admin|technician|readonly|null), level, users}], total, permissions: [{key, group, label, help, write, all_clients?}]}` (the catalog) |
-| POST / PATCH | `/roles`, `/roles/{id}` | admin. `{name, description?, permissions[]}`. The Administrator role's permissions cannot change; no other role can have `admin` |
+| POST / PATCH | `/roles`, `/roles/{id}` | admin. `{name, description?, permissions[]}`. The Administrator role's permissions cannot change; no other role can have `admin`. The audit entry names a new name and the permissions added and removed |
 | DELETE | `/roles/{id}` | admin. 409 for built-in roles and roles still given to technicians |
-| GET / PUT | `/sso/settings` | admin. `{config: {enabled, issuer, client_id, label, allowed_domains[], auto_create, default_role_id, password_login (all|admins), mfa_acr_values[]}, has_client_secret, callback_url, start_url}`. PUT the config fields plus `client_secret` (omit to keep) or `clear_client_secret`. The audit entry names a changed `issuer` and `mfa_acr_values`, old and new |
+| GET / PUT | `/sso/settings` | admin. `{config: {enabled, issuer, client_id, label, allowed_domains[], auto_create, default_role_id, password_login (all|admins), mfa_acr_values[], username_as_email}, has_client_secret, callback_url, start_url}`. PUT the config fields plus `client_secret` (omit to keep) or `clear_client_secret`. `username_as_email` left out or null means on for Microsoft Entra ID and off for other providers; GET returns the value in effect. The audit entry names a changed `issuer`, `mfa_acr_values`, and `username_as_email`, old and new |
 | POST | `/sso/test` | admin. `{issuer?}` -> `{ok, error?, authorization_endpoint?, token_endpoint?}` (OpenID Connect discovery) |
-| GET/POST | `/clients/` | crud. Fields: `name*, abbreviation, type, website, phone, email, address, city, state, postal_code, country, notes, hourly_rate, tags[], netbox_tenant_id, netbox_tenant_slug, netbox_tenant_name, device_approval (automatic|manual)`. Rows add `contact_count, device_count, devices_online, open_tickets, open_alerts`. `?archived=1` |
-| GET/PATCH/DELETE | `/clients/{id}` | DELETE archives; `POST /clients/{id}/restore` |
+| GET/POST | `/clients/` | crud. Fields: `name*, abbreviation, type, website, phone, email, address, city, state, postal_code, country, notes, hourly_rate, tags[], netbox_tenant_id, netbox_tenant_slug, netbox_tenant_name, device_approval (automatic|manual)`; a new client created without `device_approval` gets the `client_defaults` setting. Rows add `contact_count, device_count, devices_online, open_tickets, open_alerts`. `?archived=1` |
+| GET/PATCH/DELETE | `/clients/{id}` | DELETE archives; `POST /clients/{id}/restore`. `DELETE ?permanent=1` deletes the client with its contacts, credentials, documents, files, domains, certificates, licenses, time entries, agreements, and enrollment tokens (409 while it has devices, invoices, payments, or quotes): **admin** only, 403 for everyone else |
 | GET | `/clients/{id}/overview` | `{counts, expiring[], tickets[], activity[]}` |
 | GET | `/dashboard` | `{counts, clients[], alerts[], activity[]}` |
 | GET | `/search?q=` | `{results: [{type, id, title, subtitle, client_id}]}` |
-| GET/PUT | `/settings/{key}` | key in `company`, `tickets`, `rmm`; free-form object. PUT is admin. `company`: `{name, phone, email, website, address}`. `tickets`: `{autoclose_hours}` |
-| GET | `/audit` | filters `client_id, user_id, entity_type, q`. Rows: `ts,user_name,client_name,action,entity_type,entity_id,summary,ip` |
+| GET/PUT | `/settings/{key}` | key in `company`, `tickets`, `rmm`, `client_defaults`; free-form object. PUT is admin. `company`: `{name, phone, email, website, address}`. `tickets`: `{autoclose_hours}`. `client_defaults`: `{device_approval: automatic|manual}`, the approval mode new clients start with: `manual` on installs set up from 0.1.24, `automatic` on installs that already had clients. `certificates`: `{internal_hosts: bool}`, whether certificate checks may connect to private network addresses (`/certificates/fetch` in psa.md): off on new installs, on for installs that already documented certificates on plainly internal hosts |
+| GET | `/audit` | filters `client_id, user_id, entity_type, q`. Rows: `ts,user_name,client_name,action,entity_type,entity_id,summary,ip`. Administrators read every entry. Other technicians read entries of their clients about records their role may view: clients for everyone; tickets, replies, materials, time, projects, and canned replies with `tickets.view`; invoices, payments, quotes, agreements, purchases, recurring invoices, products, tax rates, work types, and saved payment methods with `billing.view`; contacts, vendors, documents, files, folders, domains, certificates, and software with `docs.view`; credentials with `credentials.view`; devices and their groups, folders, alerts, patches, policies, scripts, jobs, backups, enrollment tokens, remote sessions, the file library, and recovery keys with `devices.view`; `netbox.*` with `netbox.view`; `jit_*` with `jit.view`. Every other type (technicians, roles, API keys, settings, server backups and updates, ...) is for administrators, and so is `ip` (left out of rows for everyone else) |
 | GET | `/activities` | filters `client_id, device_id, user_id, kind (prefix), severity, q`. Rows: `ts,kind,severity (info|success|warning|error),message,device_id,device_name,client_id,client_name,user_name,data` |
-| GET/POST | `/api-keys` | POST `{name, expires_at?}` -> `{id, key}` (shown once). `DELETE /api-keys/{id}` |
+| GET/POST | `/api-keys` | GET: your own keys (administrators: everyone's). POST `{name, expires_at?, password}` -> `{id, key}` (shown once). Browser sessions only (API keys cannot make keys). `password` is the account password: 403 code `password_required` when it is missing or wrong. An account without a password (single sign-on only) needs a sign-in in the last 10 minutes instead: 403 code `reauth_required`. `DELETE /api-keys/{id}` |
 
 ### Access control
 
@@ -47,15 +47,27 @@ permissions and reports).
 Lists leave other clients' rows out, and the record in the path (`/tickets/12`, `/rmm/devices/7/...`), a
 `client_id` in the query string, and a `client_id`/`client_ids` in a JSON body are checked: another client's record
 answers 403 `you do not have access to this client`. Records without a client are left out too, except global
-knowledge base articles, shared vendors, folders, and files. Permissions that act on every client at once
-(`automation.edit`, `admin`) and creating clients are not available to these technicians, and the global NetBox
-object lists are limited to shared catalog models (manufacturers, device types, ...). Administrators always have
-every client.
+knowledge base articles, shared vendors, folders, and files, which these technicians can read but not create, change,
+or delete (they belong to every client; a global article may be shown in every client's portal). Their own canned
+replies and internal time, which have no client either, stay theirs to change. Permissions that act on every client at once
+(`automation.edit`, `admin`), creating clients, and changing the billing catalog every client shares (products,
+tax rates, and purchase payment methods; reading it stays open) are not available to these technicians, and the
+global NetBox object lists are limited to shared catalog models (manufacturers, device types, ...). Their purchases
+must have one of their clients, a vendor on file of that client (or a shared one), and only their clients' part
+orders; lines of other clients' part orders on a purchase they can open show no client, ticket, or price.
+Administrators always have every client.
 
 **Single sign-on** (OpenID Connect, authorization code with PKCE): the provider's redirect URI is `callback_url`.
 A technician already linked to the provider's subject signs in. Otherwise a technician with the same email is
-linked when the provider marks the email verified or its domain is in `allowed_domains`; otherwise, with
-`auto_create`, a technician is created with `default_role_id` (never Administrator) and no password. Technicians
+linked when the provider marks the email verified (`email_verified: true`), or does not say (`email_verified`
+absent, as with Entra ID) and its domain is in `allowed_domains`; otherwise, with `auto_create` and an allowed
+domain, a technician is created with `default_role_id` (never Administrator) and no password. An email the provider
+marks as not verified (`email_verified: false`) is refused for linking and creation (`unverified_email`). A
+technician already linked to another subject at the same issuer is never relinked (`linked_elsewhere`): an
+administrator unlinks it first (`unlink_sso`). Every new link is in the audit log ("Linked to single sign-on
+identity ..."). The email is the `email` claim; `upn` and `preferred_username` stand in for a missing one only with
+`username_as_email` (on by default for Entra ID, where administrators set user names), and then only for an allowed
+domain, never on the strength of `email_verified`. Technicians
 who sign in this way skip IT-Kajigger's own two-factor prompt (the identity provider handles it). With
 `password_login: "admins"` only administrators can still use a password.
 
@@ -114,7 +126,7 @@ volume_exclusions: [{volume, label, reason, excluded_at, excluded_by_name}]` (th
 | GET | `/rmm/devices/{id}/threats` | see Threats |
 | GET | `/rmm/devices/{id}/policy` | `{policy_id, policy_name, config, policy_config, overrides, layers, sources, antivirus_turns_off, resolved}`: the merged effective policy (see Device folders); `policy_id`/`policy_name` name the strongest policy that applies (null when none does); `antivirus_turns_off` see below |
 | POST | `/rmm/devices/{id}/netbox-sync` | find or create the NetBox record now; 409 when NetBox is not configured or the client has no tenant |
-| POST | `/rmm/devices/bulk` | `{device_ids[], action, params?, run?}` -> `{done, failed: [{device_id, error}], warnings?: [{device_id, warning}]}`. `action`: any action above, or `run` (with `run` = the body of `/run`), `approve`, `reject`, `isolate {reason}`, `release`, `maintenance {hours, reason}`, `end_maintenance`, `move_folder {folder_id}` (the folder must belong to each device's client; devices of other clients and unknown devices are reported in `failed`), `update_agent {version?}`. A role with any of `devices.manage`, `devices.run`, or `devices.isolate` reaches the endpoint; each action then needs the permission of its single-device route, checked before any device (403 otherwise): `devices.run` for `run` and every job action (`reboot`, `shutdown`, scans, `av_*`, `software_*`, `patch_install`, `process_kill`, ...); `devices.isolate` for `isolate` and `release`; `devices.manage` for `approve`, `reject`, `maintenance`, `end_maintenance`, `move_folder`, and `update_agent` |
+| POST | `/rmm/devices/bulk` | `{device_ids[], action, params?, run?}` -> `{done, failed: [{device_id, error}], warnings?: [{device_id, warning}]}`. `action`: any action above, or `run` (with `run` = the body of `/run`), `approve`, `reject`, `isolate {reason}`, `release`, `maintenance {hours, reason}`, `end_maintenance`, `move_folder {folder_id}` (the folder must belong to each device's client; devices of other clients and unknown devices are reported in `failed`), `update_agent {version?}`. A role with any of `devices.manage`, `devices.run`, or `devices.isolate` reaches the endpoint; each action then needs the permission of its single-device route, checked before any device (403 otherwise): `devices.run` for `run` and every job action (`reboot`, `shutdown`, scans, `av_*`, `software_*`, `patch_install`, `process_kill`, ...); `devices.isolate` for `isolate` and `release`; `devices.manage` for `approve`, `reject`, `maintenance`, `end_maintenance`, `move_folder`, and `update_agent`. Audited as `bulk` once per client, with the client, the action or script name, and the devices it was done to (names in the summary, ids in `meta.device_ids`) |
 | crud | `/rmm/groups` | saved device searches: `name*, description, filters (object of the GET /rmm/devices query parameters), shared`. Use `?group_id=` on the device list |
 
 ### Volumes not monitored
@@ -186,6 +198,11 @@ source (manual|policy|schedule|condition|system), script_id, run_as, created_at,
 `GET /rmm/jobs/{id}` adds `output` (text, grows while running; poll every 1-2 s until the status is final), `result` (object), `payload`, `device_online`.
 `POST /rmm/jobs/{id}/cancel`.
 
+A job sent to a device that went away before its agent said it started goes back to `queued` and waits for the
+device until it expires (7 days for manual runs). A started job with no result `timeout_seconds` plus 15 minutes after
+it started becomes `timeout` ("no result was received from the agent"); if the agent sends the result later (after a
+sleep or a lost connection it sends it again on reconnecting), the job takes that result after all.
+
 Jobs that reach Chocolatey's community repository (`software_install`, `software_upgrade`, `software_replace`, and
 `patch_scan`, whose `choco outdated` asks it about every installed package) take turns per internet line, since the
 repository turns downloads away (HTTP 429) when many come from one address at once. A device's line is its
@@ -208,6 +225,14 @@ share a line, the longer it is. Other jobs are not held.
 
 `variables`: `[{name (environment variable name: letters, digits, underscore), label, type: string|integer|decimal|checkbox|date|dropdown|ip|secret, default, required, options[] (dropdown)}]`.
 The run dialog renders these as a form; values are sent as `variables: {NAME: "value"}` (checkbox as `"true"`/`"false"`).
+
+The `default` of a `secret` variable is sealed when the script is saved and read back as `__kajigger_secret_set__`
+(send that back to keep it; `""` clears it); a run that gives no value uses it, except ad hoc code (a test run from the
+editor), which has to be given the value. Secret values are sealed when a run, task, or policy stores them, and opened
+only when the job is sent to the agent,
+only for variables the script declares `secret`. A value sent by a client that starts with `kjsealed:` (the stored
+format) is refused with 400 in runs, tasks, and policies, so a sealed value copied from elsewhere (a database dump, a
+backup) cannot be opened through a script.
 
 Scripts also get the device's custom field values as environment variables, and set them by printing `KJ-FIELD`
 lines (see Custom fields).
@@ -281,6 +306,7 @@ Policy `config` (every key optional):
 ```jsonc
 {
   "agent": { "heartbeat_seconds": 60, "inventory_minutes": 60, "threat_poll_seconds": 60, "escrow_recovery_keys": true },
+                                       // heartbeat_seconds: at least 15 (400 below that)
   "tray": { "enabled": true, "help_request": true, "company_name": "", "support_phone": "", "support_email": "" },
   "conditions": [
     { "id": "cpu-high", "name": "High CPU usage", "type": "cpu", "params": { "threshold": 90, "duration_minutes": 15 },
@@ -336,15 +362,21 @@ Policy `config` (every key optional):
 `{ "type": "weekly", "days": [0-6, 0 = Sunday], "time": "HH:MM" }` | `{ "type": "monthly", "day_of_month": 1-28 (0 = last day), "time": "HH:MM" }` |
 `{ "type": "once", "at": "RFC 3339" }` | `{ "type": "onboarding" }` (once, when a device first gets the policy) | `{ "type": "manual" }`. Times are device-local.
 
+A device that is offline (or in maintenance mode) at a scheduled time makes up the run once when it reconnects: a
+scheduled script or task runs then, however late, and a `once` schedule within 7 days of its time. A daily, weekly, or
+monthly schedule's first run on a device is made up only within a day. Install windows (`patching.install_schedule` and
+`third_party.schedule`) are made up only within a day of their time: a laptop that was off all weekend does not install
+updates, and restart, on Monday morning; it waits for the next window.
+
 Condition types and `params`:
 
 | type | params | meaning |
 |---|---|---|
-| `cpu` | `threshold` (%), `duration_minutes` | CPU at or above threshold for the duration |
+| `cpu` | `threshold` (%), `duration_minutes` | CPU at or above threshold for the duration. The duration counts readings of one connection: it starts over when the device reconnects or the server restarts (also for `memory`) |
 | `memory` | `threshold` (%), `duration_minutes` | |
 | `disk_free` | `threshold_percent`, `threshold_gb` (optional), `volume` (optional, e.g. `C:`) | any matching volume at or below the free threshold. Skips volumes not monitored on the device (see "Volumes not monitored"). The alert's `data.volume` names the volume |
 | `offline` | `duration_minutes` | device not connected for the duration (one per policy) |
-| `reboot_pending` | `duration_hours` | |
+| `reboot_pending` | `duration_hours` | a restart pending for the duration, counted from when the device first reported it (`devices.reboot_pending_since`), across disconnects and server restarts |
 | `uptime` | `threshold_days` | |
 | `av_health` | `max_signature_age_days` | Defender disabled, in passive mode, real-time protection off, or definitions too old, while Windows reports no other active antivirus; never when the policy sets `antivirus.defender_alerts` to false |
 | `patch_failed` | `min_severity` (`unspecified`, `low`, `moderate`, `important` default, `critical`) | an update rated `min_severity` or higher failed to install, rated as a policy's Approval by severity rates updates (an unrated security update counts as `important`, an unrated critical update as `critical`; third-party updates are `unspecified`). The message lists the failed updates with their reasons, and `data.updates` holds them (`id, kind, update_id, kb, title, severity, error`, up to 25). An open alert follows the list as it changes, and resolves when none is left. |
@@ -511,12 +543,24 @@ Secret values are sealed and never listed: `POST .../custom-fields/{key}/reveal`
 audited).
 
 In scripts: device fields are environment variables `KJ_FIELD_<KEY>` and client fields `KJ_CLIENT_FIELD_<KEY>` (fields
-with `scripts` other than `none`; secrets included). They are added when the job is sent to the agent, so they are
-current and never stored with the job; a script variable of the same name wins. A script sets a value by printing a
+with `scripts` other than `none`). They are added when the job is sent to the agent, so they are current and never
+stored with the job; a script variable of the same name wins. Secret fields are included for saved scripts (runs,
+scheduled tasks, policy scripts, checks), and for ad hoc code only when the technician who started it has "Reveal
+secrets": ad hoc code can print what it reads, so "Run scripts" alone does not reveal secrets (`jobs.field_secrets`).
+Saved scripts are written by technicians who can edit automation, and anyone who can run them gets what they print:
+a script that prints a secret shows it, so secret values of the device and its client (4 characters or longer) are
+masked as `********` in job output, stored and shown. A new secret field defaults to `scripts: none` when the request
+does not say; existing fields keep their setting. A script sets a value by printing a
 line `KJ-FIELD key=value` (or `KJ-CLIENT-FIELD key=value` for its client), for fields with `scripts: read_write`. An
 empty value clears the field, and a value starting with `"` is read as a JSON string (for line breaks). The lines are
 applied when the job finishes, whatever its exit code; secret values are masked in the stored output, and lines that
 could not be applied are listed in a `fields.updated` activity.
+
+A client field with `scripts: read_write` can be set by any device of the client: a device reports its job's output,
+so one compromised device (or anyone holding its key) can change the value that scripts on the client's other devices
+then receive. Scripts must treat such a value as untrusted input (never put it unquoted into a command line, a path,
+or a URL), and fields that steer what scripts do are better `read` and set by technicians or the API. The Custom
+fields page proposes `read` for new client fields (device fields: `read_write`); existing fields keep their setting.
 
 ## Backups
 
@@ -572,7 +616,10 @@ came). `GET /rmm/backups/{id}` is one row.
 `client_id*` (create), `name*`, `source*`, `job_match` (the job as the product names it; empty for any job; `*` is a
 wildcard; case is ignored), `notes`, `enabled`, `email_enabled`, `email_from` (addresses or `@domain`,
 comma-separated), `webhook_enabled`, `snmp_enabled`, `snmp_source` (IP addresses or CIDR ranges; empty for any),
-`snmp_community` (omitted keeps it, `""` clears it; sealed), `snmp_relay_device_id` (the client's device whose
+`snmp_community` (omitted keeps it, `""` clears it; sealed; for a monitor on the server's own receiver a new one must
+be at least 8 characters and not a well-known default such as `public` or `private`, since a direct trap is accepted
+on its sender address, which can be forged, and the community alone; a community saved earlier keeps working until it
+is changed), `snmp_relay_device_id` (the client's device whose
 agent receives the traps; `null`: the server's own receiver; with SNMP on, `snmp_source` is then required, no range
 broader than /8 for IPv4 or /32 for IPv6, and at most 200 entries across the relay's monitors), `snmp_relay_port`
 (1-65535, default 162), `agent_enabled`, `agent_device_id` (required with the
@@ -657,9 +704,12 @@ name at least one) and keeps a Windows Firewall rule limited to them; a monitor 
 of the relay and shows as `blocked`. A relayed trap goes only to the monitors that use that relay,
 and one they do not claim is listed under Unmatched with the relay's client and device. Or at the server's own
 receiver: off unless `KAJIGGER_SNMP_LISTEN` is set (for example `:162`; publish the UDP port in Docker), at most 200
-traps a second, for monitors without a relay. Traps are not encrypted, so the receiver needs a VPN or site-to-site
+traps a second and 50 a second from one address, for monitors without a relay. A trap is matched against every
+client's monitors without a relay, so two clients that use the same sender range would be told apart only by their
+community strings; prefer a relay on the client's own network. Traps are not encrypted, so the receiver needs a VPN or site-to-site
 link; the relay does not. Either way SNMP v1 and v2c, and a trap goes to the monitor whose `snmp_source`, community
-string, rules, and job match; otherwise to Unmatched (one row per sender and trap). Veeam's job trap carries the job
+string, rules, and job match; otherwise to Unmatched (one row per sender and trap, at most 500 a client, or without a
+client, and 50 from one sender). Veeam's job trap carries the job
 name in `1.3.6.1.4.1.31023.1.1.102` and the result in `.103`; per-machine traps (with `.107`) are skipped.
 
 **Agent.** A monitor with the agent on runs its source's built-in script ("Report backup status: Veeam Backup &
@@ -668,7 +718,9 @@ Replication", "Veeam Agent", "Windows Server Backup", or "SQL Server") on `agent
 report with lines `KJ-BACKUP {json}`: `product*`, `job`, `status*` (`success|warning|failed|running`), `started_at`,
 `finished_at`, `last_success_at`, `size_bytes`, `duration_seconds`, `message`. A line goes to the client's monitor
 that collects on that device (or, without a collecting device, is linked to it) for the same product and job; else to
-Unmatched with the client and device. The same run reported again is stored once. A collection run that stores no
+Unmatched with the client and device. The same run reported again is stored once: a line with `finished_at` by that
+time, and a line without one when it has the status of the latest result stored for that device, product, and job (so
+failed, success, failed stores the second failure too). A collection run that stores no
 result leaves what it printed in `agent_problem` on the monitors it serves (for example that it cannot read the
 product's history), or how the run ended; the next run that stores one clears it. The SQL Server script reads job
 history through `sp_help_job` and `sp_help_jobhistory` and needs the agent's account (SYSTEM) in msdb's
@@ -896,6 +948,10 @@ something here is set; from then on every Chocolatey job (`software_install`, `s
 and passwords are never stored with a job. Agents from 0.1.35 put the license in place, install Chocolatey's licensed
 extension, and set the sources before they run Chocolatey (docs/agent-protocol.md section 3, `chocolatey`).
 
+A source's user name and password reach every device that runs Chocolatey jobs, and a device's administrators can
+read them (and process auditing can record the password while `choco source add` runs). The feed account must be able
+to read packages only, never publish them. Sources apply to every client, so one account serves all of them.
+
 | Method | Path | Notes |
 |---|---|---|
 | GET | `/rmm/choco/business` | `{license: null or {id, name, type, expires}, sources: [{name, url, priority, username, has_password}], community}`. Never the license file or a password |
@@ -990,7 +1046,8 @@ the last update is still watching the service, and a second update in that time 
 the devices matched by the device group `pilot_group_id`, a stable `pilot_percent` of all devices, or both) or `all`.
 A halted build is also no longer "the newest build": new installs and "update now" without a version skip it
 until its rollout is resumed or removed. `state` is `active`, `paused` (by a person), or `halted` (by itself: as many devices as `max_failures`, default 2,
-failed to update or rolled back; `halted_reason` says so, an alert is raised, and devices that already updated stay
+failed to update or rolled back, from at least two clients unless the rollout was offered to devices of one client only;
+devices enrolled after the rollout started do not count; `halted_reason` says so, an alert is raised, and devices that already updated stay
 on the new version). With `auto_promote_hours` a pilot becomes `all` by itself once that many hours have passed
 with at least one success and no failure.
 
@@ -1071,6 +1128,11 @@ outgoing email settings (no secret), or `{send_via: smtp, host, port, username, 
 with the SMTP password as `secret`. A channel saved without `send_via` uses its own SMTP server when it has a `host`,
 and the outgoing email settings otherwise.
 `DELETE /{id}`. `POST /{id}/test` -> `{ok, error?}`.
+
+Webhook, Teams, and Slack posts never connect to loopback, link-local (169.254.0.0/16, fe80::/10, where cloud hosts
+answer metadata requests), unspecified, or multicast addresses, checked on the address the host name resolves to;
+the post fails with an error that says so. Private addresses are allowed, for chat servers on the MSP's own network.
+Redirects are not followed.
 
 ## Ghost Shell: Files
 
@@ -1221,7 +1283,9 @@ the module is installed and running, and the device is online).
 
 A technician limited to selected clients gets 403 on every `/rmm/remote/sessions/{id}` route for a session of a
 device that belongs to another client, and sees only their clients' sessions in the list. The check is made both
-before the request reaches the handler and in the handler, for every spelling of the ID the handler accepts.
+before the request reaches the handler and in the handler, for every spelling of the ID the handler accepts. A support
+session (one with `support_request_id`) needs `remote.support` as well: without it, its `/rmm/remote/sessions/{id}`
+routes answer 403 and the list leaves it out.
 
 Session: `id` (UUID), `device_id`, `device_name`, `client_id`, `client_name`, `user_id`, `user_name`, `mode`, `reason`,
 `status`, `error`, `created_at`, `armed_at`, `launched_at`, `connected_at`, `ended_at`, `peer_ip`, `peer_name`,
@@ -1400,7 +1464,8 @@ names the technician and the company ("Alex Kim at Example IT", which ITKJ Remot
 carries `perm` from the settings (`keyboard` false for View only). End on the session
 (`/rmm/remote/sessions/{sid}/end`) ends the request. Support sessions appear in `/rmm/remote/sessions` with
 `support_request_id` and `support` (`{person_name, computer_name, os, entered_ip, code_by, state, ticket_id}`); the list
-takes `support=true` or `support=false`.
+takes `support=true` or `support=false`. Only technicians with `remote.support` see them there or reach them through
+`/rmm/remote/sessions/{sid}` and its routes.
 
 The server sweeps requests: a code past its expiry expires; a request whose app has not polled for 60 seconds, or that
 nobody connected to within `support_wait_minutes`, ends and gives its code back while it has not expired; a request
@@ -1417,11 +1482,11 @@ a Content-Security-Policy that allows only this server's own scripts, styles, an
 | GET | `/support/v1/download?os=windows&arch=x86_64` | The published ITKJ Remote Support (10 downloads an hour per address); 503 `preparing` while it is being signed again. |
 | GET | `/support/v1/logo` | The company logo. |
 | POST | `/support/v1/app/hello` | `{}` -> `{company, enabled}`. |
-| POST | `/support/v1/app/redeem` | `{code, name, computer, windows_user, os, app_version}` -> 201 `{request_id, secret, password, rendezvous, relay, server_key, token_key, report_url, poll_seconds, technician, company, wait_minutes, permissions}`. The code may contain spaces or dashes. 400 `name_required`, `bad_code`; 404 `wrong_code` (also a canceled code); 409 `used` (the request is flagged); 410 `expired`, `used`; 429 `rate_limited`; 503 `unavailable`, `paused` (six-digit codes). The same computer from the same address may enter its code again while nobody is connected; it gets a new secret and password. |
-| POST | `/support/v1/app/ready` | `{secret, module_id}`: the app registered with the rendezvous server. The request now accepts Connect, and the code's maker is emailed. |
+| POST | `/support/v1/app/redeem` | `{code, name, computer, windows_user, os, app_version}` -> 201 `{request_id, secret, password, rendezvous, relay, server_key, token_key, report_url, poll_seconds, technician, company, wait_minutes, permissions}`. The code may contain spaces or dashes. 400 `name_required`, `bad_code`; 404 `wrong_code` (also a canceled code); 409 `used` (the request is flagged); 410 `expired`, `used`; 429 `rate_limited`, `busy`; 503 `unavailable`, `paused` (six-digit codes). The same computer from the same address may enter its code again while nobody is connected; it gets a new secret and password. |
+| POST | `/support/v1/app/ready` | `{secret, module_id}`: the app registered with the rendezvous server. The request now accepts Connect, and the code's maker is emailed. 409 `id_taken` when `module_id` is a managed device's remote ID or another live request's (the app tries again at its polling pace). |
 | POST | `/support/v1/app/poll` | `{secret}` every `poll_seconds` -> `{state: "waiting" \| "connecting" \| "connected" \| "ended", technician?, ends_at?, wait_until, message?}`. |
 | POST | `/support/v1/app/end` | `{secret, reason?: "ended" \| "canceled" \| "closed"}`: the person ended the request. |
-| POST | `/support/v1/app/r/{credential}/api/heartbeat`, `.../sysinfo`, `.../audit/conn`, `.../audit/file`, `.../audit/chat` | The module's reports, as for devices; `{credential}` is `<request id>.<MAC>` (HMAC-SHA256 under the server's report key with its own prefix), `report_url` from redeem. A report acts only on the request's sessions, and only when it names the module ID the app registered. |
+| POST | `/support/v1/app/r/{credential}/api/heartbeat`, `.../sysinfo`, `.../audit/conn`, `.../audit/file`, `.../audit/chat` | The module's reports, as for devices; `{credential}` is `<request id>.<MAC>` (HMAC-SHA256 under the server's report key with its own prefix), `report_url` from redeem. A report acts only on the request's sessions, and only when it names the module ID the app registered. After the request ends, heartbeats are still answered for an hour (so the app closes every connection it still has) and the other reports for 5 minutes. |
 
 **The app's build** is component `support` of `/rmm/agent-releases` (file `itkj-remote-support.exe`, Windows only),
 bundled with the server like the module and the viewer. The server always signs it itself: before signing, it writes
@@ -1432,10 +1497,14 @@ changes (`support_url`, else `guest_url`, else the server's address), every publ
 background with the new one (as with Sign again, in the System's name; the activity feed says when it is done or why
 it failed), and the page and the download do not offer it until then.
 
-Calls with an unknown or old `secret` answer 404 `request_over`. Every address is held to 60 calls a minute. Five
-wrong codes from one address in 15 minutes block it for an hour (429 `rate_limited`, even with a right code); more
-than 10 wrong codes from all addresses in an hour pause six-digit codes for an hour and alert the alert channels, at
-most once an hour. The limits are kept in memory. Only an HMAC of the code (under the server's report key), the
+Calls with an unknown or old `secret` answer 404 `request_over`. Calls with a known request's `secret` are held to 60 a
+minute per request; every other call to 60 a minute per address (429 `rate_limited`). An IPv6 address counts as its
+/64 network in every limit here. Five wrong codes from one address in 15 minutes block it from entering codes for an
+hour (429 `rate_limited`, even with a right code); its other calls go on, so a request already running behind the
+same address is not cut off. Once 30 wrong codes from all addresses came within a minute, every redeem waits (429
+`busy`, whatever the code's length) until the minute's count drops. More than 10 wrong codes from all addresses in an
+hour pause six-digit codes for an hour and alert the alert channels, at most once an hour, when they came from at least
+3 addresses; when fewer sent them all, those addresses are blocked instead. The limits are kept in memory. Only an HMAC of the code (under the server's report key), the
 SHA-256 of the secret, and the sealed password are stored; none is logged or audited, and the password is dropped
 when the request ends.
 
@@ -1508,7 +1577,7 @@ set by a first session).
 | Method | Path | Notes |
 |---|---|---|
 | GET | `/remote/v1/token-key` | `{public_key, algorithm: "ed25519"}`: the rendezvous server fetches this at startup and every few minutes. Over plain http while the server address is https, also `server_url` (that address) and `https_ports` (the https port Docker publishes, then the listener's own), and the rendezvous server moves there. HTTPS only refuses it over plain http with `403` `{code: "https_only", server_url, https_ports}`. |
-| POST | `/remote/v1/d/{credential}/api/heartbeat` | Sent by the module every few seconds while a connection is open. The reply `{"disconnect": [conn ids]}` makes the module close those connections, which is how "End session" ends a session that is already connected. The request lists the module's open connections (`conns`; absent when there are none, and then it is sent every 15 seconds or more). A session that has been connected for 20 seconds and has none of its connections in that list is ended with the error "The device no longer has this connection (its user signed out or switched users, ITKJ Remote restarted, or the connection dropped).", and may take its viewer back for 3 minutes: a module that restarts never sends the closing report. |
+| POST | `/remote/v1/d/{credential}/api/heartbeat` | Sent by the module every few seconds while a connection is open. The reply `{"disconnect": [conn ids]}` makes the module close those connections, which is how "End session" ends a session that is already connected. The request lists the module's open connections (`conns`; absent when there are none, and then it is sent every 15 seconds or more). The reply names, at once and for a minute, the connections of a session the server ended and those a session that goes on does not take (a second viewer of a guest or support session, or one more than the 32 a session holds); and, for as long as the module lists it, every listed connection that has belonged to no live session for 60 seconds (one no report tied to a session, or one left over after a session ended). A connection of a live session is never named. A session that has been connected for 20 seconds and has none of its connections in that list is ended with the error "The device no longer has this connection (its user signed out or switched users, ITKJ Remote restarted, or the connection dropped).", and may take its viewer back for 3 minutes: a module that restarts never sends the closing report. |
 | POST | `/remote/v1/d/{credential}/api/sysinfo` | Acknowledged with the text `SYSINFO_UPDATED` and otherwise ignored. |
 | POST | `/remote/v1/d/{credential}/api/audit/conn` | The module reports a connection opening (`action: "new"`, with `conn_audit_ref` = the session ID when the rendezvous server stamped it), the peer after login (`peer: [id, name]`), and closing (`action: "close"`); every report carries `id`, `uuid`, and `conn_id`. Matched by `conn_audit_ref`, then by the `conn_id` remembered from the opening report, then by the device's most recent open session; always among the sessions of the device the credential names. Unknown IDs are ignored. |
 | POST | `/remote/v1/d/{credential}/api/audit/file` | File transfers during a session; recorded in the device's activity feed (`remote.file`). |
@@ -1522,7 +1591,8 @@ when the MAC checks out and the module ID in its body is the one that device's a
 with. A report for another module ID is answered as handled (so the module does not resend it) and ignored. A report
 only ever touches sessions of the device its credential names, whatever module ID it carries: an agent can report any
 module ID, so a device that claims another's ID still reaches only its own sessions. Each
-device may post 120 reports a minute (`429` beyond that), and requests with a missing or wrong credential are answered
+device may post 120 connection reports a minute, 120 file transfer and chat reports, and 40 heartbeats, each counted
+on its own so that no kind can crowd out another (`429` beyond that), and requests with a missing or wrong credential are answered
 `401`, at most 30 a minute per source address (`429` beyond). Even then the reports are hints for the audit trail,
 never authorization: someone who can read the module's settings on the device itself can send reports for that one
 device.
@@ -1547,7 +1617,8 @@ what each does and does not achieve; the agent side is section 10 of `docs/agent
 `GET /rmm/signing` returns: `mode` (`self_signed` | `uploaded` | `presigned` | `azure`), `certificate` (`{subject,
 issuer, sha256, sha1, not_before, not_after, self_issued, key}` or null; the stored certificate, unused in `presigned`
 and `azure` mode), `timestamp` (bool; always true in `azure` mode) and `timestamp_urls` (RFC 3161 services tried in
-order), `trust_on_devices` (the default for the policy key `agent.trust_signing_certificate`), `publishers` (what
+order; a request never connects to a loopback, link-local, unspecified, or multicast address, checked on the address
+the host name resolves to, and follows a redirect only to the same host; private addresses are allowed), `trust_on_devices` (the default for the policy key `agent.trust_signing_certificate`), `publishers` (what
 agents are told to accept: the server's own publisher plus the signer of every active published build), `list`
 (`{signed: true, seq, key_sha256}` when the list agents receive is signed, or `{signed: false, problem}`), `azure`
 (`{endpoint, account, profile, tenant_id, client_id, has_client_secret, certificate}`, where `certificate` is

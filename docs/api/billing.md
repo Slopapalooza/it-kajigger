@@ -62,6 +62,8 @@ auto_bill_last, unbilled_minutes, unbilled_materials, unbilled_materials_amount,
   (`card|ach|check|cash|terms|other`), `last4`, `notes`.
 - `/billing/tax-rates`: `name*`, `percent*` (0-100).
 
+The catalog is shared by every client: technicians limited to selected clients can read it but not change it (403).
+
 ## Invoices
 
 `GET /billing/invoices` filters: `client_id`, `status` (`open` = sent/viewed/partial, `overdue`, or a comma list of
@@ -88,12 +90,12 @@ payments_pending, unbilled_tickets, unbilled_materials, parts_to_order, purchase
 | POST | `/billing/invoices` | `{client_id*, issue_date?, due_date?, notes?, internal_note?, items: [...]}` -> the invoice (status `draft`). Due date defaults to issue date + the client's or default net days. |
 | PATCH | `/billing/invoices/{id}` | Same fields. Sending `items` replaces all lines; 409 once the invoice has payments. 409 when void. |
 | DELETE | `/billing/invoices/{id}` | Drafts without payments only (409 otherwise; void instead). |
-| POST | `/billing/invoices/{id}/send` | `{email?: bool}` (default true). Draft becomes `sent`. -> `{emailed?, to?, email_error?}`. Emails the link to the client's billing email (else billing/primary contacts) when outgoing email is configured. |
+| POST | `/billing/invoices/{id}/send` | `{email?: bool}` (default true). Draft becomes `sent` (or `paid` when it owes nothing). -> `{emailed?, to?, email_error?}`. Emails the link to the client's billing email (else billing/primary contacts) when outgoing email is configured. |
 | POST | `/billing/invoices/{id}/void` | 409 when it has payments (refund first) or a payment is processing. The time and materials it billed go back to the unbilled list. |
 | POST | `/billing/invoices/{id}/reopen` | Void back to draft, taking its time and materials back. 409 when some of that work has since been billed on another invoice. |
 | POST | `/billing/invoices/{id}/duplicate` | -> `{id}` of a new draft. |
 | POST | `/billing/invoices/{id}/charge` | Charge the client's saved payment method for the balance now. -> `{payment: {status, total_cents, fee_cents, method}}`; 409 when there is no saved method or the invoice is not open; 402 with Stripe's message when the charge fails. |
-| POST | `/billing/invoices/{id}/payments` | Record a payment received outside Stripe: `{amount*, method*: check|cash|bank_transfer|card|ach|other, reference?, note?, paid_at?}` -> the invoice. 400 when more than the balance; 409 for draft or void. |
+| POST | `/billing/invoices/{id}/payments` | Record a payment received outside Stripe: `{amount*, method*: check|cash|bank_transfer|card|ach|other, reference?, note?, paid_at?}` -> the invoice. An online payment that is still processing counts against the balance: 409 `payment_pending` when the amount is more than what remains besides it, 400 when more than the balance, 409 for draft or void. A payment the client is making online at that moment finishes first. |
 
 Item input: `{product_id?, description*, quantity (default 1), unit_price (may be negative for a discount), tax_rate_id?, kind?, ticket_id?, material_id?}`.
 When saving an edited invoice, send each existing line back with its `kind`, `ticket_id`, and `material_id` unchanged:
@@ -103,7 +105,7 @@ endpoints, which mark the work as billed.
 Tax per line = amount x the tax rate's percent (0 when the client is tax exempt). Totals are computed by the server.
 
 Statuses: `draft` -> `sent` -> `viewed` (client opened the link) -> `partial` / `paid`; `void`. `overdue` is a flag
-(open and past due), not a status.
+(open and past due), not a status. An invoice with a zero or negative total (a $0 period, a credit) is `paid` once sent.
 
 ## Payments
 
@@ -116,7 +118,11 @@ reference, note, paid_at, method_detail ({brand, last4, funding} or {bank_name, 
 - `POST /billing/payments/{id}/refund` `{amount?}`: refund all or part of the invoice amount (default: what remains). For an
   online payment this refunds through Stripe, including the matching share of the card fee. -> `{refunded_cents}`.
 
-ACH payments stay `pending` for a few business days and then become `succeeded` or `failed` (Stripe webhook).
+ACH payments stay `pending` for a few business days and then become `succeeded` or `failed` (Stripe webhook). The billing
+worker also asks Stripe about payments that have been pending for more than an hour, at most once an hour each, in
+case a webhook never arrived. A charge of the saved payment method that a technician starts (`charge`, a sweep, an
+agreement, or a recurring invoice run) records them in `created_by_name` and in the audit log; the worker's charges have
+no technician.
 
 ## Ticket materials (part orders)
 
@@ -167,7 +173,7 @@ created_by_name, created_at, updated_at`.
 
 | Method | Path | Body / notes |
 |---|---|---|
-| POST | `/billing/purchases` | `{po_number? (default prefix + number), vendor_id?, vendor_name?, client_id?, ticket_id?, status? (draft, ordered, or received), order_date?, expected_date?, received_date?, payment_method_id?, paid?, paid_date?, reference?, tracking?, shipping?, tax?, notes?, items: [{product_id?, description?, quantity?, unit_cost?, ticket_material_id?}]}`. A line with `ticket_material_id` defaults its description, quantity, cost, and product from the material; the purchase takes its client and ticket from the materials when all lines agree. 409 when a material is already on another purchase; 400 for a material taken from stock. |
+| POST | `/billing/purchases` | `{po_number? (default prefix + number), vendor_id?, vendor_name?, client_id?, ticket_id?, status? (draft, ordered, or received), order_date?, expected_date?, received_date?, payment_method_id?, paid?, paid_date?, reference?, tracking?, shipping?, tax?, notes?, items: [{product_id?, description?, quantity?, unit_cost?, ticket_material_id?}]}`. A line with `ticket_material_id` defaults its description, quantity, cost, and product from the material; the purchase takes its client and ticket from the materials when all lines agree. 409 when a material is already on another purchase; 400 for a material taken from stock. 400 when a vendor on file belongs to another client than the purchase's (checked when the vendor or client is set). Technicians limited to selected clients need one of their clients on the purchase. |
 | PATCH | `/billing/purchases/{id}` | Same fields. `items` replaces all lines and is allowed while draft or ordered (409 otherwise). `clear: ["vendor_id", ...]` empties nullable fields (`vendor_id, client_id, ticket_id, payment_method_id, order_date, expected_date, received_date, paid_date`). `paid: true` sets `paid_date` to today when none is given. |
 | POST | `/billing/purchases/{id}/order` | draft -> ordered. |
 | POST | `/billing/purchases/{id}/receive` | draft or ordered -> received. Lines for stocked catalog items that are not for a ticket are added to stock, and each catalog item's `cost` becomes the latest unit cost. |
@@ -221,7 +227,7 @@ moves the date forward one period. Nothing to bill means no invoice; the date st
 | `auto_bill_resolved_only` | Only tickets that are resolved or closed (default true). Applies to time and materials. |
 | `auto_bill_send` | Create the invoice as sent and email it; otherwise leave a draft to review (default false). |
 | `auto_bill_autopay` | Charge the saved payment method when the invoice is sent (default false; needs `auto_bill_send`). |
-| `auto_bill_next` | The next billing date (`YYYY-MM-DD`, not in the past). When a schedule is turned on or its frequency changes without a date, it starts at the next period boundary: tomorrow, next Monday, the first of next month, or the first day of next quarter. Later dates keep the same day of the week or month. |
+| `auto_bill_next` | The next billing date (`YYYY-MM-DD`, not in the past). When a schedule is turned on or its frequency changes without a date, it starts at the next period boundary: tomorrow, next Monday, the first of next month, or the first day of next quarter. Later dates keep the same day of the week or month (the last day of shorter months for a date on the 29th to 31st). |
 
 400 when the frequency is not `off` and both `auto_bill_time` and `auto_bill_materials` are false. `off` clears
 `auto_bill_next`. `POST /billing/auto-billing/run` (admin) runs everything that is due now instead of waiting for the
@@ -230,13 +236,19 @@ worker, which checks every 15 minutes.
 ## Recurring invoices
 
 `GET /billing/recurring?client_id=&q=`, `GET /billing/recurring/{id}`, `POST /billing/recurring`, `PATCH /billing/recurring/{id}`,
-`DELETE /billing/recurring/{id}`, `POST /billing/recurring/{id}/run` (generate an invoice now -> `{invoice_id}`).
+`DELETE /billing/recurring/{id}`, `POST /billing/recurring/{id}/run` (generate an invoice now -> `{invoice_id, emailed?, to?,
+email_error?, charged?, autopay_error?}`).
 
 Fields: `client_id*`, `name*`, `frequency` (`weekly|monthly|quarterly|semiannual|annual`), `next_run*` (date of the next
 invoice), `net_days` (null = default), `items*` (same shape as invoice items, without `kind`/`ticket_id`), `notes`,
 `auto_send` (create the invoice as sent and email it; otherwise it is created as a draft), `autopay` (charge the client's saved
 payment method; needs `auto_send`), `enabled`. Rows add `client_name, client_has_autopay, autopay_method, invoice_count,
-amount` (pre-tax), `last_run`.
+amount` (pre-tax), `last_run`, and `anchor_day` (the day of the month the schedule keeps, taken from `next_run` when it is
+set: a schedule on the 31st runs on the last day of shorter months and returns to the 31st).
+
+When an automatically sent invoice (recurring, automatic billing, or agreement) cannot be emailed, it stays marked
+sent and a `billing.invoice_email_failed` error activity names it; send it again from the invoice. An invoice that owes
+nothing is not charged.
 
 ## Public invoice page (no sign-in; the key in the URL is the credential)
 
@@ -253,7 +265,9 @@ The client opens `public_url` = `/pay/{key}`. Used by the page:
 - `POST /public/invoices/{key}/sync`: refresh in-flight payments for this invoice from Stripe (call it after the payer returns
   from card or bank verification, then reload the invoice). Attempts abandoned mid-verification are canceled after 15 minutes.
 - `POST /stripe/webhook`: Stripe's endpoint (signature verified). Register `payment_intent.succeeded`, `payment_intent.processing`,
-  `payment_intent.payment_failed`, `payment_intent.canceled`, `charge.refunded`, and `charge.dispute.created`.
+  `payment_intent.payment_failed`, `payment_intent.canceled`, `charge.refunded`, and `charge.dispute.created`. Each event
+  is recorded as processed only once it was handled: when handling fails or the server stops midway, Stripe's retry is
+  processed again.
 
 ## Agreements
 
@@ -262,13 +276,15 @@ by the billing worker (every 15 minutes), or now with `POST /billing/agreements/
 invoice (`invoices.agreement_id`), a draft unless `auto_send` (then emailed, and charged to the saved method with
 `autopay`). Lines: `fixed` (quantity x price), `per_device` (approved devices, optionally only `workstation` or
 `server`, counted when the period is billed), and `per_contact` (contacts that are not archived). Line descriptions
-get the period ("Managed workstations (December 2026)").
+get the period ("Managed workstations (December 2026)"). Periods keep the day of the month of `starts_on`: an agreement
+starting January 31 bills January 31, February 28, March 31, and so on.
 
 With `covers_time`, time of the covered work types (`covered_work_type_ids`; empty means every billable work type)
 is covered: it carries `time_entries.agreement_id` and is left out of time and materials billing. With
 `included_minutes`, each period's allowance is used in the order the work was done, and time beyond it stays
 billable (overage). Coverage is recalculated for the current and previous period when an agreement is saved, before
-a sweep, when the unbilled list is read, and by the worker; older time keeps its coverage.
+a sweep, when the unbilled list is read, and by the worker; older time keeps its coverage. Recalculations for one
+client take turns, and time that has been invoiced is never marked covered.
 
 | Method | Path | Notes |
 |---|---|---|
@@ -334,7 +350,7 @@ only read the catalog).
 | GET | `/accounting/records?status=failed\|waiting\|synced\|voided&entity=` | what was sent or failed (200 newest), with `missing` |
 | POST | `/accounting/qbd/password` | a new Web Connector password, returned once |
 | GET | `/accounting/qbd/app.qwc` | the file to add to the QuickBooks Web Connector |
-| POST | `/public/accounting/qbwc` | the Web Connector's SOAP service (user name `kajigger` and the password) |
+| POST | `/public/accounting/qbwc` | the Web Connector's SOAP service (user name `kajigger` and the password). 404 unless QuickBooks Desktop is the accounting system. A call may be larger than 64 KB (up to 32 MB, else 413) only when it is `sendRequestXML` or `receiveResponseXML` with the ticket of a running session; `connectionError` is recorded and logged (message cut to 200 characters) only for a running session |
 
 Settings: `provider (qbo|xero|qbd|"")`, `client_id`, `sandbox` (QuickBooks Online), `xero_scopes` (default
 `offline_access accounting.contacts accounting.invoices accounting.payments accounting.banktransactions
@@ -380,4 +396,9 @@ QuickBooks Online uses minor version 75. A total that differs from the invoice's
 a warning on the record. QuickBooks Desktop: a Web Connector run reads the catalog (items, sales tax items,
 accounts, customers, vendors) every 12 hours or when asked, then adds customers and vendors (looking one up when its
 name is taken), invoices, payments, surcharges, bills, bill payments, payout journal entries, and voids; changes to
-invoices and bills already in QuickBooks Desktop are not sent. The Web Connector requires HTTPS except on localhost.
+invoices and bills already in QuickBooks Desktop are not sent. The Web Connector requires HTTPS except on localhost. An add
+request is marked in flight (`accounting_sync.sending_at`) until QuickBooks answers. When the answer is lost (the
+server restarts, the session expires, or QuickBooks reports an error after it may have applied the request), the next
+run looks the invoice, bill, or payout journal entry up by its reference number and adopts it, sending it again only
+when QuickBooks does not have it. A payment, surcharge, or bill payment has no number to look up: it is marked failed
+with a note to check the company file, and is sent again only after a retry from Accounting.

@@ -358,6 +358,9 @@ func (m *module) updateDevice(w http.ResponseWriter, r *http.Request) error {
 	}
 	if rc, ok := in["client_id"]; ok {
 		_ = json.Unmarshal(rc, &newClient)
+		if err := access.Allowed(r, &newClient, false); err != nil {
+			return err
+		}
 	}
 	// A device that moves to another folder or client gets its admin access policy rebuilt: rules and guardrails are
 	// scoped by folder and client, so the device is marked in the update's own transaction (review W1T3d4-L1). A device
@@ -858,6 +861,8 @@ func (m *module) bulkDevices(w http.ResponseWriter, r *http.Request) error {
 	}
 	str := func(k string) string { s, _ := in.Params[k].(string); return strings.TrimSpace(s) }
 	done, failed, warned := 0, []map[string]any{}, []map[string]any{}
+	var doneIDs []int64
+	runName := ""
 	for _, id := range in.DeviceIDs {
 		var err error
 		switch in.Action {
@@ -868,6 +873,7 @@ func (m *module) bulkDevices(w http.ResponseWriter, r *http.Request) error {
 			var spec jobSpec
 			if spec, err = m.buildRun(ctx, in.Run, id, u.ID); err == nil {
 				_, err = m.createJob(ctx, spec)
+				runName = spec.Name
 			}
 		case "approve":
 			err = m.setApproval(ctx, r, id, "approved")
@@ -909,6 +915,7 @@ func (m *module) bulkDevices(w http.ResponseWriter, r *http.Request) error {
 			continue
 		}
 		done++
+		doneIDs = append(doneIDs, id)
 		if in.Action == "av_enable" {
 			features, all, _ := avEnableParams(in.Params)
 			if warnings, werr := m.avPolicyWarnings(ctx, id, features, all); werr == nil && len(warnings) > 0 {
@@ -920,18 +927,59 @@ func (m *module) bulkDevices(w http.ResponseWriter, r *http.Request) error {
 		m.policies.clear()
 		m.refreshPolicies()
 	}
-	summary := fmt.Sprintf("%s on %d device(s)", in.Action, done)
-	if in.Action == "av_enable" {
+	what := in.Action
+	switch in.Action {
+	case "av_enable":
 		features, all, _ := avEnableParams(in.Params)
-		summary = fmt.Sprintf("%s on %d device(s)", avEnableName(features, all), done)
+		what = avEnableName(features, all)
+	case "run":
+		what = "Ran " + nonEmpty(runName, "a script")
 	}
-	m.a.Audit(r, "bulk", "device", "", 0, summary)
+	m.auditBulk(r, in.Action, what, doneIDs)
 	out := map[string]any{"ok": true, "done": done, "failed": failed}
 	if len(warned) > 0 {
 		out["warnings"] = warned
 	}
 	httpx.OK(w, out)
 	return nil
+}
+
+// auditBulk records a bulk device action with one entry per client, naming its devices, so each client's audit
+// view shows what was done to its devices (review A2-32). meta lists the device ids.
+func (m *module) auditBulk(r *http.Request, action, what string, ids []int64) {
+	if len(ids) == 0 {
+		m.a.Audit(r, "bulk", "device", "", 0, what+" on 0 device(s)")
+		return
+	}
+	rows, err := m.a.DB.Query(r.Context(), `select client_id, array_agg(id order by id), array_agg(coalesce(display_name, hostname) order by id)
+		from devices where id = any($1) group by client_id order by client_id`, ids)
+	if err != nil {
+		m.a.Audit(r, "bulk", "device", "", 0, fmt.Sprintf("%s on %d device(s)", what, len(ids)))
+		return
+	}
+	type group struct {
+		clientID int64
+		ids      []int64
+		names    []string
+	}
+	var groups []group
+	for rows.Next() {
+		var g group
+		if rows.Scan(&g.clientID, &g.ids, &g.names) == nil {
+			groups = append(groups, g)
+		}
+	}
+	rows.Close()
+	for _, g := range groups {
+		names := g.names
+		more := ""
+		if len(names) > 20 {
+			more = fmt.Sprintf(" and %d more", len(names)-20)
+			names = names[:20]
+		}
+		summary := fmt.Sprintf("%s on %d device(s): %s%s", what, len(g.ids), strings.Join(names, ", "), more)
+		m.a.AuditMeta(r, "bulk", "device", "", g.clientID, summary, map[string]any{"action": action, "device_ids": g.ids})
+	}
 }
 
 // ---------------------------------------------------------------- device tabs

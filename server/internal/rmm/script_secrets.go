@@ -15,6 +15,8 @@ import (
 	"errors"
 	"log/slog"
 	"strings"
+
+	"kajigger/internal/httpx"
 )
 
 const (
@@ -24,6 +26,21 @@ const (
 )
 
 func isSealed(s string) bool { return strings.HasPrefix(s, sealedPrefix) }
+
+// sealedLike reports a value in the sealed format, whatever its version. The server opens sealed values with the
+// vault key, so only values it sealed itself may have that form: one taken from a client would let "Run scripts"
+// open any vault ciphertext copied from a database dump or backup (review A2-07).
+func sealedLike(s string) bool { return strings.HasPrefix(s, "kjsealed:") }
+
+// refuseSealedInput refuses variable values from a client that are in the sealed format (the placeholder is fine).
+func refuseSealedInput[V any](vars map[string]V) error {
+	for k, v := range vars {
+		if s, ok := any(v).(string); ok && sealedLike(s) {
+			return httpx.BadRequest("variable " + k + ": a value may not start with kjsealed:")
+		}
+	}
+	return nil
+}
 
 // sealValue seals a plain value for storage. Empty and already sealed values are returned as they are.
 func (m *module) sealValue(s string) (string, error) {
@@ -273,8 +290,9 @@ func (m *module) sealConfig(ctx context.Context, cfg map[string]any, stored ...m
 }
 
 // openPayloadVariables opens the sealed variable values of a script job's payload, just before it is sent to the
-// agent. A value that cannot be opened (the master key changed) is sent empty and logged.
-func (m *module) openPayloadVariables(jobID int64, payload json.RawMessage) json.RawMessage {
+// agent. Only the variables its script declares secret are opened (secret; nil for an ad hoc job, which has none);
+// any other sealed value, and a value that cannot be opened (the master key changed), is sent empty and logged.
+func (m *module) openPayloadVariables(jobID int64, payload json.RawMessage, secret map[string]bool) json.RawMessage {
 	var p map[string]json.RawMessage
 	if json.Unmarshal(payload, &p) != nil || p == nil {
 		return payload
@@ -289,13 +307,16 @@ func (m *module) openPayloadVariables(jobID int64, payload json.RawMessage) json
 	}
 	changed := false
 	for k, v := range vars {
-		if !isSealed(v) {
+		if !sealedLike(v) {
 			continue
 		}
-		plain, err := m.openValue(v)
-		if err != nil {
+		plain := ""
+		if !secret[k] || !isSealed(v) {
+			slog.Warn("a sealed value in a script variable that is not secret was not opened", "job", jobID, "variable", k)
+		} else if p, err := m.openValue(v); err != nil {
 			slog.Warn("open a sealed script variable", "job", jobID, "variable", k, "err", err)
-			plain = ""
+		} else {
+			plain = p
 		}
 		vars[k] = plain
 		changed = true
@@ -316,7 +337,7 @@ func (m *module) openPayloadVariables(jobID int64, payload json.RawMessage) json
 }
 
 // sealStoredScriptSecrets seals the plain-text values of secret variables stored before sealing existed, in
-// scheduled tasks and policy configs. It runs once at startup and is safe to repeat (sealed values are skipped, and
+// scheduled tasks, script defaults, and policy configs. It runs once at startup and is safe to repeat (sealed values are skipped, and
 // a row edited meanwhile is left for the next start).
 func (m *module) sealStoredScriptSecrets(ctx context.Context) {
 	type taskRow struct {
@@ -359,6 +380,50 @@ func (m *module) sealStoredScriptSecrets(ctx context.Context) {
 		if _, err := m.a.DB.Exec(ctx, `update scheduled_tasks set variables = $2::text::jsonb where id = $1 and variables = $3::text::jsonb`,
 			t.id, string(b), string(t.raw)); err != nil {
 			slog.Warn("seal stored script secrets: task", "task", t.id, "err", err)
+		}
+	}
+
+	// Defaults of secret script variables saved before they were sealed (review A2-08).
+	type scriptRowRaw struct {
+		id  int64
+		raw []byte
+	}
+	var scripts []scriptRowRaw
+	rows, err = m.a.DB.Query(ctx, `select id, variables from scripts where variables @> '[{"type": "secret"}]'::jsonb`)
+	if err != nil {
+		slog.Warn("seal stored script secrets: scripts", "err", err)
+		return
+	}
+	for rows.Next() {
+		var s scriptRowRaw
+		if rows.Scan(&s.id, &s.raw) == nil {
+			scripts = append(scripts, s)
+		}
+	}
+	rows.Close()
+	for _, s := range scripts {
+		var vars []scriptVar
+		if json.Unmarshal(s.raw, &vars) != nil {
+			continue
+		}
+		changed := false
+		for i := range vars {
+			if vars[i].Type == "secret" && vars[i].Default != "" && !isSealed(vars[i].Default) {
+				sealed, err := m.sealValue(vars[i].Default)
+				if err != nil {
+					slog.Warn("seal stored script secrets: script default", "script", s.id, "err", err)
+					continue
+				}
+				vars[i].Default, changed = sealed, true
+			}
+		}
+		if !changed {
+			continue
+		}
+		b, _ := json.Marshal(vars)
+		if _, err := m.a.DB.Exec(ctx, `update scripts set variables = $2::text::jsonb where id = $1 and variables = $3::text::jsonb`,
+			s.id, string(b), string(s.raw)); err != nil {
+			slog.Warn("seal stored script secrets: script default", "script", s.id, "err", err)
 		}
 	}
 
@@ -415,6 +480,13 @@ func jsonEqual(a, b []byte) bool {
 // is where an inherited entry being overridden keeps its value. id is 0 for a new policy.
 func (m *module) sealPolicyInput(ctx context.Context, id int64, newParent *int64, clearParent bool, cfg map[string]any) error {
 	_ = clearParent // a cleared parent still resolves placeholders of entries copied from it before the save
+	for _, e := range scriptEntries(cfg) {
+		if vars, ok := e["variables"].(map[string]any); ok {
+			if err := refuseSealedInput(vars); err != nil {
+				return err
+			}
+		}
+	}
 	var stored []map[string]any
 	var parents []int64
 	if newParent != nil {

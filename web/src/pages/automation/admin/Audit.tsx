@@ -5,7 +5,7 @@ import { Link } from "react-router";
 import { DataTable, useList, type Column } from "@/components/table";
 import { Badge, EmptyState, PageHeader, Select, Tooltip, type Tone } from "@/components/ui";
 import { fmtDateTime, timeAgo } from "@/lib/format";
-import { useScope } from "@/lib/scope";
+import { useIsAdmin, useScope } from "@/lib/scope";
 import { ScopeNote } from "@/layout/AppShell";
 
 type Entry = {
@@ -72,7 +72,7 @@ const typeInfo = (t: string) => ENTITY_TYPES.find((x) => x.value === t);
 const typeLabel = (t: string) => typeInfo(t)?.label ?? sentence(t.replace(/^jit[._]/, "admin access "));
 /** Actions whose key does not read well as a sentence. */
 const ACTION_LABEL: Record<string, string> = {
-  login: "Sign-in", logout: "Sign-out", ack: "Acknowledge", view_secret: "Reveal secret", update_agent: "Update agent",
+  login: "Sign-in", login_held: "Sign-in held", logout: "Sign-out", ack: "Acknowledge", view_secret: "Reveal secret", update_agent: "Update agent",
   ghost_open: "Open Ghost Shell", ghost_terminal: "Ghost Shell terminal", ghost_renew: "Renew Ghost Shell", ghost_change: "Change in Ghost Shell",
   remote_request: "Remote: request", remote_launch: "Remote: launch", remote_connect: "Remote: connect", remote_disconnect: "Remote: disconnect",
   remote_end: "Remote: end", remote_refused: "Remote: refused", remote_transfer: "Remote: file transfer",
@@ -87,12 +87,13 @@ function sentence(s: string): string {
 }
 
 const ACTION_TONE: Record<string, Tone> = {
-  create: "green", update: "blue", delete: "red", archive: "yellow", restore: "green", login: "gray", run: "purple", revoke: "red", reveal: "yellow", view_secret: "yellow",
+  create: "green", update: "blue", delete: "red", archive: "yellow", restore: "green", login: "gray", login_held: "yellow", run: "purple", revoke: "red", reveal: "yellow", view_secret: "yellow",
   approve: "green", reject: "red", isolate: "red", release: "green", stop_monitoring: "yellow", resume_monitoring: "green",
 };
 
 export default function Audit() {
   const scope = useScope();
+  const admin = useIsAdmin();
   const [entityType, setEntityType] = useState("");
   const list = useList<Entry>("/audit", { ...scope.query, entity_type: entityType }, { pageSize: 50 });
   // Other areas of the product record their own types; offer any that show up in the log as filters too.
@@ -130,7 +131,7 @@ export default function Audit() {
       key: "client_name", header: "Client", className: "hidden whitespace-nowrap xl:table-cell",
       cell: (e: Entry) => (e.client_id ? <Link to={`/c/${e.client_id}`} className="text-ink-700 hover:text-brand-700">{e.client_name ?? `#${e.client_id}`}</Link> : <span className="text-ink-300">—</span>),
     }]),
-    { key: "ip", header: "IP address", className: "hidden 2xl:table-cell", cell: (e) => (e.ip ? <code className="font-mono text-[12px] text-ink-600">{e.ip}</code> : <span className="text-ink-300">—</span>) },
+    ...(admin ? [{ key: "ip", header: "IP address", className: "hidden 2xl:table-cell", cell: (e: Entry) => (e.ip ? <code className="font-mono text-[12px] text-ink-600">{e.ip}</code> : <span className="text-ink-300">—</span>) }] : []),
   ];
 
   const filtered = !!list.q || !!entityType;
@@ -139,7 +140,7 @@ export default function Audit() {
       <PageHeader
         icon={ScrollText}
         title="Audit log"
-        subtitle={<><ScopeNote /><span>Entries cannot be edited or deleted. Settings › Data retention decides how long they are kept.</span></>}
+        subtitle={<><ScopeNote /><span>Entries cannot be edited or deleted. Settings › Data retention decides how long they are kept.{!admin && " You see entries about the records your role may view; administrators see every entry and the addresses technicians worked from."}</span></>}
       />
       <DataTable
         columns={columns}

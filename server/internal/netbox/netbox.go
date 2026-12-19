@@ -92,6 +92,34 @@ func cleanBaseURL(raw, what string) (string, error) {
 	return s, nil
 }
 
+// sameOrigin reports whether two NetBox base URLs name the same scheme, host, and port: the stored API token is sent
+// only there unless an administrator enters it again.
+func sameOrigin(a, b string) bool {
+	ua, errA := url.Parse(a)
+	ub, errB := url.Parse(b)
+	if errA != nil || errB != nil || ua.Host == "" || ub.Host == "" {
+		return false
+	}
+	port := func(u *url.URL) string {
+		if p := u.Port(); p != "" {
+			return p
+		}
+		return map[string]string{"http": "80", "https": "443"}[strings.ToLower(u.Scheme)]
+	}
+	return strings.EqualFold(ua.Scheme, ub.Scheme) && strings.EqualFold(ua.Hostname(), ub.Hostname()) && port(ua) == port(ub)
+}
+
+// msgTokenForNewHost refuses to send the stored token to a NetBox address other than the one it was saved for.
+const msgTokenForNewHost = "enter the API token again: the saved token is sent only to the NetBox address (scheme, host, and port) it was saved for"
+
+// hostOf returns the host (and port, when given) of a base URL, for the audit log.
+func hostOf(base string) string {
+	if u, err := url.Parse(base); err == nil && u.Host != "" {
+		return u.Host
+	}
+	return base
+}
+
 func (m *module) putConfig(w http.ResponseWriter, r *http.Request) error {
 	var in struct {
 		URL       string  `json:"url"`
@@ -112,6 +140,17 @@ func (m *module) putConfig(w http.ResponseWriter, r *http.Request) error {
 	}
 	cfg := Config{URL: base, PublicURL: public, VerifyTLS: in.VerifyTLS == nil || *in.VerifyTLS}
 	ctx := r.Context()
+	newToken := in.Token != nil && strings.TrimSpace(*in.Token) != ""
+	if base != "" && !newToken {
+		saved, token, err := loadConfig(ctx, m.a)
+		if err != nil {
+			return err
+		}
+		if token != "" && !sameOrigin(base, saved.URL) {
+			return &httpx.Error{Status: http.StatusBadRequest, Code: "netbox_token_required", Message: msgTokenForNewHost,
+				Fields: map[string]any{"token": []string{"Enter the API token for the new address."}}}
+		}
+	}
 	if err := m.a.SetSetting(ctx, settingKey, cfg); err != nil {
 		return err
 	}
@@ -157,6 +196,7 @@ func (m *module) testConnection(w http.ResponseWriter, r *http.Request) error {
 		if err != nil {
 			return err
 		}
+		saved := cfg.URL
 		if in.URL != "" {
 			if cfg.URL, err = cleanBaseURL(in.URL, "url"); err != nil {
 				return err
@@ -164,6 +204,8 @@ func (m *module) testConnection(w http.ResponseWriter, r *http.Request) error {
 		}
 		if strings.TrimSpace(in.Token) != "" {
 			token = strings.TrimSpace(in.Token)
+		} else if token != "" && cfg.URL != "" && !sameOrigin(cfg.URL, saved) {
+			return fail(msgTokenForNewHost)
 		}
 		if in.VerifyTLS != nil {
 			cfg.VerifyTLS = *in.VerifyTLS
@@ -183,6 +225,11 @@ func (m *module) testConnection(w http.ResponseWriter, r *http.Request) error {
 		}
 	}
 	version, err := c.Status(ctx)
+	outcome := "it answered"
+	if err != nil {
+		outcome = "it failed"
+	}
+	m.a.Audit(r, "test", "setting", settingKey, 0, "Tested the NetBox connection to "+hostOf(c.base)+": "+outcome)
 	if err != nil {
 		if he, ok := httpErr(err).(*httpx.Error); ok {
 			return fail(he.Message)

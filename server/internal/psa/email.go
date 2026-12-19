@@ -209,8 +209,14 @@ func (m *module) enqueueTemplate(ctx context.Context, t *ticketMail, key string,
 // notifyCreated acknowledges a new ticket to its requester and tells the new-ticket list about tickets that came
 // in from outside (email, portal, tray).
 func (m *module) notifyCreated(ctx context.Context, ticketID int64) {
+	m.notifyCreatedAck(ctx, ticketID, true)
+}
+
+// notifyCreatedAck is notifyCreated; with ack false the requester gets no acknowledgement (technicians are still told).
+func (m *module) notifyCreatedAck(ctx context.Context, ticketID int64, ack bool) {
 	m.notify(ctx, ticketID, "ticket created", func(s emailSettings, t *ticketMail) error {
-		if s.RequesterCreated && t.RequesterEmail != nil && t.Source != "alert" && !m.ackFlooded(ctx, *t.RequesterEmail) {
+		if ack && s.RequesterCreated && t.RequesterEmail != nil && t.Source != "alert" && !m.ackFlooded(ctx, *t.RequesterEmail) &&
+			(t.Source != "agent" || m.trayAckAllowed(ctx, t.ID, *t.RequesterEmail)) {
 			if err := m.enqueueTemplate(ctx, t, "ticket_created", t.vars(s, m), outbound{Kind: "requester_created", To: []string{*t.RequesterEmail}}); err != nil {
 				return err
 			}
@@ -251,6 +257,41 @@ func (m *module) ackFlooded(ctx context.Context, addr string) bool {
 		return true
 	}
 	return false
+}
+
+// maxTrayAcksPerDeviceHour caps acknowledgements of help requests from one device's tray.
+const maxTrayAcksPerDeviceHour = 10
+
+// trayAckAllowed decides whether a help request from the tray is acknowledged by email. The address there is
+// whatever the user typed, so the server mails it only when it is a contact of the ticket's client or shares a
+// domain with one, and at most maxTrayAcksPerDeviceHour times an hour per device. Otherwise a device (or someone
+// holding its key) could make the server send mail with a subject of its choosing to any address.
+func (m *module) trayAckAllowed(ctx context.Context, ticketID int64, addr string) bool {
+	domain := ""
+	if at := strings.LastIndexByte(addr, '@'); at >= 0 {
+		domain = strings.ToLower(addr[at+1:])
+	}
+	var known bool
+	var sent int
+	err := m.a.DB.QueryRow(ctx, `select
+			t.contact_id is not null or exists(select 1 from contacts k where k.client_id = t.client_id and k.archived_at is null
+				and k.email is not null and lower(split_part(k.email::text, '@', 2)) = $2),
+			(select count(*) from email_outbox o join tickets t2 on t2.id = o.ticket_id
+				where o.kind = 'requester_created' and t2.device_id = t.device_id and o.created_at > now() - interval '1 hour')
+		from tickets t where t.id = $1`, ticketID, domain).Scan(&known, &sent)
+	if err != nil {
+		slog.Warn("ticket acknowledgement skipped", "ticket", ticketID, "err", err)
+		return false
+	}
+	if !known {
+		slog.Info("tray help request not acknowledged: the address is not a contact's and has no contact's domain", "ticket", ticketID)
+		return false
+	}
+	if sent >= maxTrayAcksPerDeviceHour {
+		slog.Warn("tray help request not acknowledged: hourly limit for this device reached", "ticket", ticketID)
+		return false
+	}
+	return true
 }
 
 // notifyReply emails a technician's public reply to the requester and watchers. resolved says the same reply

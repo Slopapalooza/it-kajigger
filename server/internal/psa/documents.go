@@ -8,6 +8,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5"
 
+	"kajigger/internal/access"
 	"kajigger/internal/auth"
 	"kajigger/internal/httpx"
 )
@@ -130,6 +131,11 @@ func (m *module) createDocument(w http.ResponseWriter, r *http.Request) error {
 	}
 	if title == nil {
 		return httpx.BadRequest("title is required")
+	}
+	// A technician limited to selected clients may read global articles but not create them: a global article with
+	// portal_visible is shown in every client's portal.
+	if err := access.Allowed(r, clientID, false); err != nil {
+		return err
 	}
 	if clientID != nil {
 		if err := clientExists(ctx, m.a.DB, *clientID); err != nil {

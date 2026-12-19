@@ -81,11 +81,80 @@ func TestRemoteReportsNeedTheirCredential(t *testing.T) {
 	for i := 0; i < remoteReportsPerMinute; i++ {
 		m.reportAuth.devices.allow("34", remoteReportsPerMinute, now)
 	}
-	req = withURLParam(httptest.NewRequest(http.MethodPost, "/x", strings.NewReader(`{}`)), "credential", cred)
+	req = withURLParam(httptest.NewRequest(http.MethodPost, "/x/api/audit/conn", strings.NewReader(`{}`)), "credential", cred)
 	rec = httptest.NewRecorder()
 	h(rec, req)
 	if rec.Code != http.StatusTooManyRequests || called {
 		t.Errorf("over the limit: %d, handler called %v", rec.Code, called)
+	}
+	// File and chat reports have a count of their own, and so does the heartbeat: a flood of either kind leaves
+	// the heartbeat's allowance alone.
+	for i := 0; i < remoteReportsPerMinute+5; i++ {
+		m.reportAuth.devices.allow("other:34", remoteReportsPerMinute, now)
+	}
+	for _, path := range []string{"/x/api/audit/file", "/x/api/audit/chat"} {
+		req = withURLParam(httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{}`)), "credential", cred)
+		rec = httptest.NewRecorder()
+		h(rec, req)
+		if rec.Code != http.StatusTooManyRequests {
+			t.Errorf("%s over its limit: %d", path, rec.Code)
+		}
+	}
+	if key, limit := reportLimitFor(httptest.NewRequest(http.MethodPost, "/x/api/heartbeat", nil), "34"); key != "heartbeat:34" || limit != remoteHeartbeatsPerMinute {
+		t.Errorf("heartbeat limit: %s %d", key, limit)
+	}
+	if !m.reportAuth.devices.allow("heartbeat:34", remoteHeartbeatsPerMinute, now) {
+		t.Error("other reports used up the heartbeat's allowance")
+	}
+}
+
+// A connection that belongs to no live session is named once it has been so for remoteUnknownConnGrace, as long as
+// the module keeps listing it; one that leaves the list starts over.
+func TestUnknownConnsGrace(t *testing.T) {
+	var u unknownConns
+	t0 := time.Now()
+	if got := u.due("34:1", []string{"5", "7"}, t0); len(got) != 0 {
+		t.Errorf("at first sight: %v", got)
+	}
+	if got := u.due("34:1", []string{"5", "7"}, t0.Add(remoteUnknownConnGrace-time.Second)); len(got) != 0 {
+		t.Errorf("before the grace ran out: %v", got)
+	}
+	// 7 is gone for one heartbeat (closed, or now part of a session), so it starts over when it is back.
+	if got := u.due("34:1", []string{"5"}, t0.Add(remoteUnknownConnGrace)); len(got) != 1 || got[0] != "5" {
+		t.Errorf("after the grace: %v, want [5]", got)
+	}
+	if got := u.due("34:1", []string{"5", "7"}, t0.Add(remoteUnknownConnGrace+time.Second)); len(got) != 1 || got[0] != "5" {
+		t.Errorf("7 came back: %v, want [5]", got)
+	}
+	// Another module's count is its own.
+	if got := u.due("35:1", []string{"5"}, t0.Add(2*remoteUnknownConnGrace)); len(got) != 0 {
+		t.Errorf("another module: %v", got)
+	}
+	// A heartbeat with nothing unknown forgets the module.
+	u.due("34:1", nil, t0.Add(2*remoteUnknownConnGrace))
+	if got := u.due("34:1", []string{"5"}, t0.Add(3*remoteUnknownConnGrace)); len(got) != 0 {
+		t.Errorf("after an empty heartbeat: %v", got)
+	}
+}
+
+// The answer never names a connection of a live session, names what is to close at once, and names a connection of no
+// session only while the module lists it.
+func TestDisconnectList(t *testing.T) {
+	alive := map[string]bool{"1": true, "2": true, "3": true, "x": true}
+	live := map[string]bool{"1": true, "4": true}
+	closeNow := map[string]bool{"4": true, "2": true, "9": true}
+	got := disconnectList(alive, live, closeNow, []string{"3", "8", "x"})
+	want := []int{2, 3, 9}
+	if len(got) != len(want) {
+		t.Fatalf("disconnectList = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("disconnectList = %v, want %v", got, want)
+		}
+	}
+	if got := notLiveConns(alive, live); strings.Join(got, ",") != "2,3,x" {
+		t.Errorf("notLiveConns = %v", got)
 	}
 }
 

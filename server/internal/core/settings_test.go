@@ -66,3 +66,16 @@ func TestCheckSettingShapes(t *testing.T) {
 		t.Error("an over-long welcome was accepted")
 	}
 }
+
+func TestCheckClientDefaults(t *testing.T) {
+	for _, ok := range []string{"automatic", "manual"} {
+		if err := checkSetting("client_defaults", map[string]any{"device_approval": ok}); err != nil {
+			t.Errorf("%s refused: %v", ok, err)
+		}
+	}
+	for _, bad := range []any{nil, "", "auto", true, 1.0} {
+		if err := checkSetting("client_defaults", map[string]any{"device_approval": bad}); err == nil {
+			t.Errorf("%v accepted", bad)
+		}
+	}
+}

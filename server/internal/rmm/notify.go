@@ -7,11 +7,15 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 
 	"kajigger/internal/httpx"
 	"kajigger/internal/mail"
@@ -146,7 +150,8 @@ func postJSON(ctx context.Context, rawURL string, body any) error {
 	req.Header.Set("Content-Type", "application/json")
 	// Redirects are not followed: a 307 would re-send the alert to wherever the endpoint points, and the
 	// redirected URL would not be redacted below.
-	client := &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	client := &http.Client{Timeout: 15 * time.Second, Transport: channelTransport,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	res, err := client.Do(req)
 	if err != nil {
 		// The error names the URL (which holds the webhook's secret) as Go wrote it; keep only the cause.
@@ -159,6 +164,32 @@ func postJSON(ctx context.Context, rawURL string, body any) error {
 	defer res.Body.Close()
 	if res.StatusCode >= 300 {
 		return fmt.Errorf("endpoint answered HTTP %d", res.StatusCode)
+	}
+	return nil
+}
+
+// channelTransport posts webhook, Teams, and Slack alerts. It refuses to connect to loopback, link-local (where
+// cloud hosts answer metadata requests), unspecified, and multicast addresses, checked on the address actually
+// dialed after the host name is looked up, so a channel URL cannot reach the server's own services and the test
+// button cannot be used to probe them (review A2-23). Private addresses stay allowed: on-premises chat servers live
+// there.
+var channelTransport = func() *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.DialContext = (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second, Control: refuseInternalAddress}).DialContext
+	return t
+}()
+
+func refuseInternalAddress(_, address string, _ syscall.RawConn) error {
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		return err
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return nil
+	}
+	if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() || ip.IsInterfaceLocalMulticast() {
+		return fmt.Errorf("%s is a loopback, link-local, or other internal address; notification channels may not post there", host)
 	}
 	return nil
 }
@@ -277,7 +308,7 @@ func (m *module) saveChannel(w http.ResponseWriter, r *http.Request) error {
 			*in.Name, *in.Type, cfg, enc, in.MinSeverity, in.Enabled).Scan(&id); err != nil {
 			return err
 		}
-		m.a.Audit(r, "create", "notification_channel", id, 0, *in.Name)
+		m.a.Audit(r, "create", "notification_channel", id, 0, "Added notification channel "+*in.Name+" ("+*in.Type+")")
 	} else {
 		// The secret means something different for each type (an SMTP password, a webhook URL), so a new type
 		// needs a new secret: the old webhook URL must never be sent to a mail server as a password.
@@ -297,6 +328,13 @@ func (m *module) saveChannel(w http.ResponseWriter, r *http.Request) error {
 				}
 			}
 		}
+		var before channelBefore
+		if err := m.a.DB.QueryRow(ctx, `select name, type, config, config_enc, min_severity, enabled from notification_channels where id = $1`, id).
+			Scan(&before.name, &before.typ, &before.config, &before.secret, &before.minSeverity, &before.enabled); errors.Is(err, pgx.ErrNoRows) {
+			return httpx.NotFound("notification channel")
+		} else if err != nil {
+			return err
+		}
 		if clearSecret {
 			if _, err := m.a.DB.Exec(ctx, `update notification_channels set config_enc = null where id = $1`, id); err != nil {
 				return err
@@ -307,10 +345,62 @@ func (m *module) saveChannel(w http.ResponseWriter, r *http.Request) error {
 			enabled = coalesce($7, enabled) where id = $1`, id, in.Name, in.Type, cfg, enc, in.MinSeverity, in.Enabled); err != nil {
 			return err
 		}
-		m.a.Audit(r, "update", "notification_channel", id, 0, "Updated notification channel")
+		m.a.Audit(r, "update", "notification_channel", id, 0, m.channelChanges(before, &in))
 	}
 	httpx.OK(w, map[string]any{"id": id})
 	return nil
+}
+
+// channelBefore is a channel as stored before an update, for the audit entry.
+type channelBefore struct {
+	name, typ, minSeverity string
+	config                 []byte
+	secret                 []byte
+	enabled                bool
+}
+
+// channelChanges says in the audit entry which channel changed and how, never with the URL or password: whether its
+// destination (the webhook URL, the email recipients or SMTP server) changed (review A2-32).
+func (m *module) channelChanges(b channelBefore, in *channelInput) string {
+	name := b.name
+	var parts []string
+	if in.Name != nil && strings.TrimSpace(*in.Name) != b.name {
+		name = strings.TrimSpace(*in.Name)
+		parts = append(parts, "renamed from "+b.name)
+	}
+	typ := b.typ
+	if in.Type != nil && *in.Type != b.typ {
+		typ = *in.Type
+		parts = append(parts, "type "+b.typ+" to "+typ)
+	}
+	destination := false
+	if in.Secret != nil && *in.Secret != "" && typ != "email" {
+		old, err := m.a.Vault.Open(b.secret)
+		destination = err != nil || old != *in.Secret
+	}
+	if in.Config != nil {
+		var oldCfg map[string]any
+		_ = json.Unmarshal(b.config, &oldCfg)
+		for _, k := range []string{"to", "host", "port", "send_via", "from"} {
+			if fmt.Sprint(oldCfg[k]) != fmt.Sprint((*in.Config)[k]) {
+				destination = true
+			}
+		}
+	}
+	if destination {
+		parts = append(parts, "new destination")
+	}
+	if in.MinSeverity != nil && *in.MinSeverity != b.minSeverity {
+		parts = append(parts, "minimum severity "+*in.MinSeverity)
+	}
+	if in.Enabled != nil && *in.Enabled != b.enabled {
+		parts = append(parts, map[bool]string{true: "turned on", false: "turned off"}[*in.Enabled])
+	}
+	summary := "Updated notification channel " + name
+	if len(parts) > 0 {
+		summary += ": " + strings.Join(parts, "; ")
+	}
+	return summary
 }
 
 func (m *module) deleteChannel(w http.ResponseWriter, r *http.Request) error {
@@ -318,10 +408,13 @@ func (m *module) deleteChannel(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	if _, err := m.a.DB.Exec(r.Context(), `delete from notification_channels where id = $1`, id); err != nil {
+	var name string
+	if err := m.a.DB.QueryRow(r.Context(), `delete from notification_channels where id = $1 returning name`, id).Scan(&name); errors.Is(err, pgx.ErrNoRows) {
+		return httpx.NotFound("notification channel")
+	} else if err != nil {
 		return err
 	}
-	m.a.Audit(r, "delete", "notification_channel", id, 0, "Deleted notification channel")
+	m.a.Audit(r, "delete", "notification_channel", id, 0, "Deleted notification channel "+name)
 	httpx.OK(w, map[string]any{"ok": true})
 	return nil
 }

@@ -360,10 +360,10 @@ func (m *module) runTrapReceiver(ctx context.Context, addr string) {
 		<-ctx.Done()
 		_ = conn.Close()
 	}()
-	dec := &gosnmp.GoSNMP{}
 	buf := make([]byte, 65535)
 	var window time.Time
 	count := 0
+	perSource := map[string]int{}
 	for {
 		n, from, err := conn.ReadFrom(buf)
 		if err != nil {
@@ -372,23 +372,51 @@ func (m *module) runTrapReceiver(ctx context.Context, addr string) {
 			}
 			continue
 		}
-		// At most 200 traps a second: a flood from a misconfigured device must not swamp the database.
-		if now := time.Now(); now.Sub(window) > time.Second {
-			window, count = now, 0
-		}
-		if count++; count > 200 || m.a.Maint.Active() { // nothing is stored in maintenance mode
-			continue
-		}
-		pkt, err := dec.UnmarshalTrap(append([]byte(nil), buf[:n]...), false)
-		if err != nil || pkt == nil || pkt.Version == gosnmp.Version3 {
-			continue
-		}
 		ip := ""
 		if u, ok := from.(*net.UDPAddr); ok {
 			ip = u.IP.String()
 		}
+		// At most trapsPerSecond traps a second, and trapsPerSourceSecond from one address: a flood from a misconfigured
+		// device (or a forged one) must not swamp the database or crowd out the traps of other senders.
+		if now := time.Now(); now.Sub(window) > time.Second {
+			window, count = now, 0
+			clear(perSource)
+		}
+		if perSource[ip] >= trapsPerSourceSecond {
+			continue
+		}
+		perSource[ip]++
+		if count++; count > trapsPerSecond || m.a.Maint.Active() { // nothing is stored in maintenance mode
+			continue
+		}
+		pkt := parseTrap(buf[:n])
+		if pkt == nil {
+			continue
+		}
 		m.safely("snmp trap", func() { m.backupFromTrap(ctx, pkt, ip, trapRelay{}) })
 	}
+}
+
+const (
+	trapsPerSecond       = 200
+	trapsPerSourceSecond = 50
+)
+
+// parseTrap decodes an SNMP v1 or v2c trap; nil for anything else. The decoder faces the network unauthenticated, so
+// a panic in it is caught here and the packet dropped: it must never end the server (review B-25).
+func parseTrap(b []byte) (pkt *gosnmp.SnmpPacket) {
+	defer func() {
+		if r := recover(); r != nil {
+			slog.Warn("snmp trap: the decoder failed on a packet", "panic", r)
+			pkt = nil
+		}
+	}()
+	dec := &gosnmp.GoSNMP{}
+	p, err := dec.UnmarshalTrap(append([]byte(nil), b...), false)
+	if err != nil || p == nil || p.Version == gosnmp.Version3 {
+		return nil
+	}
+	return p
 }
 
 // trapRelay is the agent that forwarded a trap; zero for a trap that reached the server's own receiver.
@@ -591,4 +619,15 @@ func collectionProblem(status, output string, lineProblems []string) string {
 		return "The collection failed without saying why."
 	}
 	return "The collection found no backups to report."
+}
+
+// weakCommunity reports whether an SNMP community is too easy to guess for the server's own receiver: shorter than 8
+// characters or a well-known default.
+func weakCommunity(c string) bool {
+	c = strings.ToLower(strings.TrimSpace(c))
+	switch c {
+	case "public", "private", "community", "snmp", "snmptrap", "monitor", "manager", "admin", "default", "secret", "password", "cisco":
+		return true
+	}
+	return len(c) < 8
 }

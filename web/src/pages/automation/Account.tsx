@@ -2,9 +2,9 @@
 import { KeyRound, ShieldCheck, ShieldOff, UserCog } from "lucide-react";
 import { useMemo, useState, type FormEvent } from "react";
 import { Link } from "react-router";
-import { Badge, Button, Card, DL, ErrorNote, Field, Input, Modal, PageHeader, useFeedback } from "@/components/ui";
+import { Badge, Button, Card, Checkbox, DL, ErrorNote, Field, Input, Modal, PageHeader, useFeedback } from "@/components/ui";
 import { api, errorMessage } from "@/lib/api";
-import { useCanWrite, useInvalidate, useIsAdmin, useUser } from "@/lib/scope";
+import { useInvalidate, useIsAdmin, useUser } from "@/lib/scope";
 import { ApiKeysPanel } from "./admin/ApiKeys";
 import { qrMatrix, qrPath } from "./qr";
 import { CopyButton } from "./shared";
@@ -60,6 +60,8 @@ function PasswordCard() {
   const user = useUser();
   const { toast } = useFeedback();
   const [form, setForm] = useState({ current: "", next: "", confirm: "" });
+  // Keys made by whoever knew the old password stop working with it, unless the technician keeps them.
+  const [revokeKeys, setRevokeKeys] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>(null);
   const submit = async (e: FormEvent) => {
@@ -71,9 +73,11 @@ function PasswordCard() {
     setBusy(true);
     setError(null);
     try {
-      await api.post("/me/password", { current: form.current, new: form.next });
-      toast("Password changed");
+      const res = await api.post<{ api_keys_revoked?: number }>("/me/password", { current: form.current, new: form.next, keep_api_keys: !revokeKeys });
+      const n = res.api_keys_revoked ?? 0;
+      toast(n > 0 ? `Password changed; ${n} API ${n === 1 ? "key" : "keys"} revoked` : "Password changed");
       setForm({ current: "", next: "", confirm: "" });
+      setRevokeKeys(true);
     } catch (err) {
       setError(new Error(errorMessage(err)));
     } finally {
@@ -101,6 +105,8 @@ function PasswordCard() {
             <Input type="password" autoComplete="new-password" value={form.confirm} onChange={(e) => setForm({ ...form, confirm: e.target.value })} />
           </Field>
         </div>
+        <Checkbox checked={revokeKeys} onChange={setRevokeKeys} label="Also revoke my API keys"
+          help="Signs out your other sessions either way. Keep the keys only if you are sure nobody else knew the old password." />
         <ErrorNote error={error} />
         <div className="flex justify-end border-t border-ink-100 pt-3.5">
           <Button variant="primary" type="submit" loading={busy} disabled={!form.current || !form.next || !form.confirm}>Change password</Button>
@@ -312,7 +318,6 @@ function TwoFactorCard({ canEdit }: { canEdit: boolean }) {
 
 export default function Account() {
   const isAdmin = useIsAdmin();
-  const canWrite = useCanWrite();
   return (
     <>
       <PageHeader icon={UserCog} title="My account" />
@@ -320,8 +325,9 @@ export default function Account() {
         <ProfileCard canEdit />
         <PasswordCard />
         <div className="lg:col-span-2"><TwoFactorCard canEdit /></div>
-        {/* Administrators manage every key under Administration › API keys. */}
-        {!isAdmin && canWrite && <div className="lg:col-span-2"><ApiKeysPanel /></div>}
+        {/* Administrators manage every key under Administration › API keys; everyone else sees their own here, read-only
+            roles included, so a key nobody remembers making stands out. */}
+        {!isAdmin && <div className="lg:col-span-2"><ApiKeysPanel /></div>}
         {isAdmin && (
           <div className="lg:col-span-2">
             <Card title="API keys" actions={<Link to="/admin/api-keys"><Button size="sm" icon={KeyRound}>Manage API keys</Button></Link>}>

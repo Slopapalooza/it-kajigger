@@ -21,6 +21,7 @@ import (
 	"io"
 	"log/slog"
 	"mime"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -80,28 +81,47 @@ func (m *module) mountSupport(r chi.Router) {
 // ---------------------------------------------------------------- limits
 
 const (
-	supportCallsPerMinute   = 60
+	supportCallsPerMinute   = 60 // per address, for calls without a live request's secret; per request for those with one
 	supportBadPerAddress    = 5
 	supportBadWindow        = 15 * time.Minute
 	supportBlockFor         = time.Hour
 	supportPauseAfter       = 10 // wrong codes from all addresses within supportPauseWindow
+	supportPauseAddresses   = 3  // ... from at least this many addresses; fewer are blocked instead
 	supportPauseWindow      = time.Hour
 	supportPauseFor         = time.Hour
+	supportWrongPerMinute   = 30 // wrong codes of any length from all addresses; beyond it every code waits
 	supportDownloadsPerHour = 10
 	supportBodyLimit        = 4 << 10
 )
 
-// supportLimiter keeps remote support's limits in memory, per server process (like the guest page's).
+// supportAddress is the key an address is limited by: an IPv4 address, or the /64 network of an IPv6 address (one
+// home line or one cloud server has a whole /64, so each of its addresses must not get an allowance of its own).
+func supportAddress(ip string) string {
+	parsed := net.ParseIP(ip)
+	if parsed == nil || parsed.To4() != nil {
+		return ip
+	}
+	return parsed.Mask(net.CIDRMask(64, 128)).String() + "/64"
+}
+
+// supportLimiter keeps remote support's limits in memory, per server process (like the guest page's). Addresses are
+// keyed by supportAddress.
 type supportLimiter struct {
 	mu          sync.Mutex
-	calls       map[string][]time.Time // per address, the last minute
+	calls       map[string][]time.Time // per address (or "request:<id>"), the last minute
 	bad         map[string][]time.Time // per address, wrong codes in the last supportBadWindow
 	blocked     map[string]time.Time   // address -> blocked until
-	badAll      []time.Time            // wrong codes from every address
+	badAll      []supportBad           // wrong codes from every address, the last supportPauseWindow
+	wrongRecent []time.Time            // wrong codes from every address, the last minute
 	pausedUntil time.Time              // six-digit codes are paused until then
 	alerted     time.Time
 	downloads   map[string][]time.Time // per address, the last hour
 	swept       time.Time
+}
+
+type supportBad struct {
+	at   time.Time
+	addr string
 }
 
 func (g *supportLimiter) init(now time.Time) {
@@ -134,21 +154,30 @@ func (g *supportLimiter) init(now time.Time) {
 	}
 }
 
-// allowCall counts a call from ip; false when the address is blocked or over the per-minute limit.
-func (g *supportLimiter) allowCall(ip string, now time.Time) bool {
+// allowKey counts a call under key; false over the per-minute limit.
+func (g *supportLimiter) allowKey(key string, now time.Time) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.init(now)
-	if until, ok := g.blocked[ip]; ok && now.Before(until) {
-		return false
-	}
-	ts := since(g.calls[ip], now.Add(-time.Minute))
+	ts := since(g.calls[key], now.Add(-time.Minute))
 	if len(ts) >= supportCallsPerMinute {
-		g.calls[ip] = ts
+		g.calls[key] = ts
 		return false
 	}
-	g.calls[ip] = append(ts, now)
+	g.calls[key] = append(ts, now)
 	return true
+}
+
+// allowCall counts a call from ip that carries no live request's secret; false over the per-minute limit. An address
+// blocked for wrong codes may still make these calls: the block is for entering codes (blockedAddress).
+func (g *supportLimiter) allowCall(ip string, now time.Time) bool {
+	return g.allowKey(supportAddress(ip), now)
+}
+
+// allowRequest counts a call of a live request's app, found by its secret: limited per request, so that other people
+// behind the same address (an office, a carrier's network) cannot cut it off.
+func (g *supportLimiter) allowRequest(id string, now time.Time) bool {
+	return g.allowKey("request:"+id, now)
 }
 
 // blockedAddress is true while ip is blocked for wrong codes.
@@ -156,24 +185,55 @@ func (g *supportLimiter) blockedAddress(ip string, now time.Time) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.init(now)
-	until, ok := g.blocked[ip]
+	until, ok := g.blocked[supportAddress(ip)]
 	return ok && now.Before(until)
 }
 
+// busy is true while more than supportWrongPerMinute wrong codes came from all addresses in the last minute: then no
+// code is tried at all, whatever its length, so guessing from many addresses goes no faster than that.
+func (g *supportLimiter) busy(now time.Time) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.wrongRecent = since(g.wrongRecent, now.Add(-time.Minute))
+	return len(g.wrongRecent) >= supportWrongPerMinute
+}
+
 // wrongCode records a wrong code from ip: the address is blocked at the per-address limit, and too many wrong codes
-// from all addresses together pause six-digit codes. alert is true when a pause starts (at most once an hour).
+// from all addresses together pause six-digit codes. That takes wrong codes from at least supportPauseAddresses
+// addresses: when fewer sent them all, those addresses are blocked instead, so that one address cannot keep six-digit
+// codes paused. alert is true when a pause starts (at most once an hour).
 func (g *supportLimiter) wrongCode(ip string, now time.Time) (blocked, alert bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.init(now)
-	ts := append(since(g.bad[ip], now.Add(-supportBadWindow)), now)
-	g.bad[ip] = ts
+	addr := supportAddress(ip)
+	ts := append(since(g.bad[addr], now.Add(-supportBadWindow)), now)
+	g.bad[addr] = ts
 	if len(ts) >= supportBadPerAddress {
-		g.blocked[ip] = now.Add(supportBlockFor)
+		g.blocked[addr] = now.Add(supportBlockFor)
 		blocked = true
 	}
-	g.badAll = append(since(g.badAll, now.Add(-supportPauseWindow)), now)
+	g.wrongRecent = append(since(g.wrongRecent, now.Add(-time.Minute)), now)
+	all := g.badAll[:0]
+	for _, b := range g.badAll {
+		if b.at.After(now.Add(-supportPauseWindow)) {
+			all = append(all, b)
+		}
+	}
+	g.badAll = append(all, supportBad{at: now, addr: addr})
 	if len(g.badAll) > supportPauseAfter {
+		from := map[string]bool{}
+		for _, b := range g.badAll {
+			from[b.addr] = true
+		}
+		if len(from) < supportPauseAddresses {
+			// One or two addresses: they are the ones guessing. Blocked, their wrong codes no longer count.
+			for a := range from {
+				g.blocked[a] = now.Add(supportBlockFor)
+			}
+			g.badAll = g.badAll[:0]
+			return true, false
+		}
 		if !now.Before(g.pausedUntil) && now.Sub(g.alerted) > time.Hour {
 			g.alerted = now
 			alert = true
@@ -195,19 +255,22 @@ func (g *supportLimiter) allowDownload(ip string, now time.Time) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.init(now)
-	ts := since(g.downloads[ip], now.Add(-time.Hour))
+	addr := supportAddress(ip)
+	ts := since(g.downloads[addr], now.Add(-time.Hour))
 	if len(ts) >= supportDownloadsPerHour {
-		g.downloads[ip] = ts
+		g.downloads[addr] = ts
 		return false
 	}
-	g.downloads[ip] = append(ts, now)
+	g.downloads[addr] = append(ts, now)
 	return true
 }
 
 // ---------------------------------------------------------------- the page
 
 var (
-	errSupportRateLimited = guestError(http.StatusTooManyRequests, "rate_limited", "Too many attempts from your network. Try again in an hour.")
+	errSupportRateLimited  = guestError(http.StatusTooManyRequests, "rate_limited", "Too many attempts from your network. Try again in an hour.")
+	errSupportCallsLimited = guestError(http.StatusTooManyRequests, "rate_limited", "Too many requests. Wait a minute, then try again.")
+	errSupportBusy         = guestError(http.StatusTooManyRequests, "busy", "Too many codes are being tried right now. Wait a minute, then enter your code again.")
 	errSupportOff         = guestError(http.StatusServiceUnavailable, "unavailable", "Remote support is not available right now. Contact your technician.")
 )
 
@@ -297,11 +360,16 @@ type supportAppHandler func(w http.ResponseWriter, r *http.Request, in supportAp
 
 // supportAppAPI checks the caller's limits and reads the JSON body; withSecret also finds the request the app's secret
 // belongs to (an unknown secret is answered as an ended request).
+//
+// A call with a live request's secret is limited per request, and any other call per address. So calls of an app
+// that is serving someone are not refused because others behind the same address (an office, a carrier's network)
+// made many calls or entered wrong codes; the block for wrong codes applies to entering a code only (supportRedeem).
 func (m *module) supportAppAPI(withSecret bool, h supportAppHandler) http.HandlerFunc {
 	return httpx.H(func(w http.ResponseWriter, r *http.Request) error {
 		ip := httpx.ClientIP(r)
-		if !m.supportLimits.allowCall(ip, time.Now()) {
-			return errSupportRateLimited
+		now := time.Now()
+		if !withSecret && !m.supportLimits.allowCall(ip, now) {
+			return errSupportCallsLimited
 		}
 		if mt, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err != nil || mt != "application/json" {
 			return guestError(http.StatusUnsupportedMediaType, "bad_request", "The request must be JSON.")
@@ -322,8 +390,14 @@ func (m *module) supportAppAPI(withSecret bool, h supportAppHandler) http.Handle
 			return err
 		}
 		if q == nil {
+			if !m.supportLimits.allowCall(ip, now) {
+				return errSupportCallsLimited
+			}
 			return guestError(http.StatusNotFound, "request_over",
 				"This support request is over. If you still need help, enter your code again or ask your technician for a new one.")
+		}
+		if !m.supportLimits.allowRequest(q.ID, now) {
+			return errSupportCallsLimited
 		}
 		return h(w, r, in, q)
 	})
@@ -382,6 +456,9 @@ func (m *module) supportRedeem(w http.ResponseWriter, r *http.Request, in suppor
 	}
 	if m.supportLimits.blockedAddress(ip, now) {
 		return errSupportRateLimited
+	}
+	if m.supportLimits.busy(now) {
+		return errSupportBusy
 	}
 	name := appText(in.Name, 100)
 	if name == "" {
@@ -536,6 +613,19 @@ func (m *module) supportReady(w http.ResponseWriter, r *http.Request, in support
 	if q.State != "waiting" && q.State != "connected" {
 		return m.supportPollAnswer(w, r, q)
 	}
+	// The ID is the app's word, and Connect sends a technician's viewer, with a token signed for that ID, to whatever has
+	// it. So it may not be a managed device's reported ID or another live request's (the app picks ten random digits; a
+	// module's ID has nine at most).
+	var taken bool
+	if err := m.a.DB.QueryRow(ctx, `select exists(select 1 from devices where regexp_replace(coalesce(remote ->> 'id', ''), '\D', '', 'g') = $1)
+			or exists(select 1 from remote_support_requests where module_id = $1 and id <> $2::text::uuid and state in ('waiting', 'connected'))`,
+		moduleID, q.ID).Scan(&taken); err != nil {
+		return err
+	}
+	if taken {
+		slog.Warn("remote support: an app registered under an ID that is already taken", "request", q.ID)
+		return guestError(http.StatusConflict, "id_taken", "This computer's ID is already in use. Close ITKJ Remote Support and enter your code again.")
+	}
 	if q.ModuleID != "" && q.ModuleID != moduleID {
 		// A new ID while a technician's session is opening or connected would send the viewer elsewhere.
 		var busy bool
@@ -686,7 +776,7 @@ func (m *module) withSupportReportCredential(next func(w http.ResponseWriter, r 
 			refuse()
 			return
 		}
-		if !m.reportAuth.devices.allow("support:"+id, remoteReportsPerMinute, now) {
+		if key, limit := reportLimitFor(r, "support:"+id); !m.reportAuth.devices.allow(key, limit, now) {
 			w.Header().Set("Retry-After", "60")
 			remoteReportRefused(w, http.StatusTooManyRequests, "Too many reports from this computer.")
 			return
@@ -698,10 +788,15 @@ func (m *module) withSupportReportCredential(next func(w http.ResponseWriter, r 
 		}
 		var moduleID string
 		var live bool
-		// A request that just ended still gets its heartbeats answered, so the module closes the session's connections.
+		// A request that ended still gets its heartbeats answered for an hour, so the module closes every connection it
+		// still has (remoteHeartbeat); its other reports are taken for 5 minutes.
+		window := "5 minutes"
+		if strings.HasSuffix(r.URL.Path, "/heartbeat") {
+			window = "1 hour"
+		}
 		err = m.a.DB.QueryRow(r.Context(), `select coalesce(module_id, ''),
-				state in ('waiting', 'connected') or (state = 'ended' and ended_at > now() - interval '5 minutes')
-			from remote_support_requests where id = $1::text::uuid`, id).Scan(&moduleID, &live)
+				state in ('waiting', 'connected') or (state = 'ended' and ended_at > now() - $2::text::interval)
+			from remote_support_requests where id = $1::text::uuid`, id, window).Scan(&moduleID, &live)
 		if errors.Is(err, pgx.ErrNoRows) {
 			refuse()
 			return

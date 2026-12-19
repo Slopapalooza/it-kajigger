@@ -15,8 +15,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gosnmp/gosnmp"
-
 	"kajigger/internal/httpx"
 )
 
@@ -241,14 +239,19 @@ func (m *module) onSNMPTrap(ctx context.Context, c *agentConn, raw []byte) error
 	if t, err := time.Parse(time.RFC3339Nano, f.ReceivedAt); err == nil && t.Before(now.Add(time.Minute)) && t.After(now.Add(-7*24*time.Hour)) {
 		at = t
 	}
-	dec := &gosnmp.GoSNMP{}
-	pkt, err := dec.UnmarshalTrap(packet, false)
-	if err != nil || pkt == nil || pkt.Version == gosnmp.Version3 {
+	pkt := parseTrap(packet)
+	if pkt == nil {
 		// Not a v1 or v2c trap: nothing a monitor could read.
 		return nil
 	}
+	// The connection keeps the client the device had when it connected; a device moved since relays for its current
+	// client only (review B-26).
+	var clientID int64
+	if err := m.a.DB.QueryRow(ctx, `select client_id from devices where id = $1`, c.deviceID).Scan(&clientID); err != nil {
+		return err
+	}
 	sum := sha256.Sum256(packet)
-	relay := trapRelay{DeviceID: c.deviceID, ClientID: c.clientID, At: at,
+	relay := trapRelay{DeviceID: c.deviceID, ClientID: clientID, At: at,
 		Key: "relay:" + strconv.FormatInt(c.deviceID, 10) + ":" + at.UTC().Format(time.RFC3339Nano) + ":" + hex.EncodeToString(sum[:8])}
 	ip := src.Unmap().String()
 	m.safely("relayed snmp trap", func() { m.backupFromTrap(ctx, pkt, ip, relay) })

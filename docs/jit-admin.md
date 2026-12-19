@@ -199,7 +199,9 @@ detectable (tamper-evident, not tamper-proof). Technician actions also go to the
 A published automatic rule that names catalog items is bound to those items' content (kind, adapter, `allowed`): editing
 an item takes the rule out of force until a revision naming the new content is approved and published.
 Publishing an automatic-approval rule whose scope is a whole client or global needs a second person with
-`jit.publish` (the author cannot be the second reviewer). Approving or using JIT is limited to the clients a
+`jit.publish` (the author cannot be the second reviewer). So does a device rule whose match is already published,
+without a second person, as an automatic rule on 2 other devices of the client: one rule per device must not reach
+what a client-wide rule would without the review (amended 2026-12-18). Approving or using JIT is limited to the clients a
 technician can access.
 
 **D18. Refused platforms.** The broker refuses temporary-account modes on domain controllers and reports Windows
@@ -219,7 +221,10 @@ the broker mode `itkj-jit-broker.exe observe` (the observer, D27).
 catalog items never approve anything by themselves (running one without a technician needs a published rule naming
 the item or the exact digest); grant-producing actions (decide, QR approve and deny, Technician Mode start and launch,
 renewals) are for signed-in people only, never API keys, and QR approval and Technician Mode start need a sign-in
-that used a second factor; rule approval and publishing name the revision and content hash the reviewer saw; when the
+that used a second factor; so are the actions that make grants flow with no person involved or remove a stop (rule
+approval and publishing, accepting a changed module key, lifting a halt or a technician's suspension, creating an
+exception, and changing guardrails or settings), while API keys can still halt, suspend a technician, block a digest,
+read, claim, and revoke (amended 2026-12-18); rule approval and publishing name the revision and content hash the reviewer saw; when the
 broker hid or shortened part of the argument text (`arguments.redacted`, `arguments.truncated`), approving needs
 `jit.security` and nothing is approved automatically; programs run in place only from the system volume or internal,
 non-hot-pluggable disks; pipe clients accept only the installed broker running as SYSTEM; a temporary account is
@@ -1421,7 +1426,9 @@ The payload is a signed statement (domain `itkj-jit-up-v1`) whose statement is:
 ```
 
 `seq` rises by one per envelope for the life of the broker key. The server stores the highest `seq` it has accepted per
-device, ignores repeats, and acknowledges with `ack`. The first envelope from a new key is `register`, whose body
+device, ignores repeats, and acknowledges with `ack`. Over the server's per-minute rate for its kind, an envelope that
+records granted work waits for the broker's resend, and any other is acknowledged and dropped, a request answered
+`rate_limited` (`docs/api/jit.md`, agent gateway). The first envelope from a new key is `register`, whose body
 carries the public key; the server verifies the envelope with it. A body that has a sample in `docs/jit-samples/`
 writes every field, as `null` when it does not apply. The envelope's `"v": 1` is the envelope's own format, not the
 contract's version: it did not change with contract 2.
@@ -1500,7 +1507,9 @@ Rates per device and minute: `attempt` 60, `attempt_update` 120, `grant_state` 1
 route the broker also limits each session: at most 10 tile selections in 10 minutes start an observer and a
 `native_attempt`, and at most 2 temporary accounts are prepared at a time (an `allowed` request prepares one with no
 Yes). Beyond that the tile shows `unavailable` (`rate_limited`). The server acknowledges and ignores any kind it does
-not know.
+not know. The other kinds' rates, and the daily and per-device bounds past which the server acknowledges and
+drops an envelope (broker events, leases nothing accounts for, open leases, Technician Mode requests), are in
+`docs/api/jit.md` (Agent gateway).
 
 ### 4.4 Server to broker (`jit_down`)
 

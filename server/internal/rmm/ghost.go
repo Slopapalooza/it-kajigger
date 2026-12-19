@@ -1507,6 +1507,16 @@ func (m *module) onGhostState(ctx context.Context, c *agentConn, raw []byte) err
 	if err := json.Unmarshal(raw, &st); err != nil {
 		return err
 	}
+	// The workspace ID comes from the frame: act only on a workspace of the sending device, so one device cannot end
+	// another device's terminals and transfers or answer an open that is waiting for another device.
+	var own bool
+	if err := m.a.DB.QueryRow(ctx, `select exists(select 1 from ghost_workspaces where id = $1 and device_id = $2)`,
+		st.WorkspaceID, c.deviceID).Scan(&own); err != nil {
+		return err
+	}
+	if !own {
+		return nil
+	}
 	switch st.State {
 	case "ready":
 		_, err := m.a.DB.Exec(ctx, `update ghost_workspaces set state = 'ready', ready_at = coalesce(ready_at, now()), error = null

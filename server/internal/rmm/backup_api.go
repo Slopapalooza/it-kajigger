@@ -494,6 +494,12 @@ func (m *module) cleanBackupInput(ctx context.Context, in *backupMonitorInput, c
 		if !has {
 			return httpx.BadRequest("set a community string: traps that reach the server directly are accepted only with the monitor's community")
 		}
+		// The community is the only secret in a direct trap: a well-known default is no secret, and two clients using it
+		// from the same private range could not be told apart (review B-27). Monitors saved earlier keep theirs until
+		// it is changed.
+		if in.SNMPCommunity != nil && weakCommunity(*in.SNMPCommunity) {
+			return httpx.BadRequest("choose a community string of at least 8 characters that is not a well-known default such as public or private: traps that reach the server directly are accepted on the community alone, or use a relay device")
+		}
 	}
 	if in.SNMPRelayDeviceID != nil {
 		var ok bool

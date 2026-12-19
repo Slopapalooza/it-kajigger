@@ -343,6 +343,9 @@ func (m *module) addApproveNeedsSecurity(ctx context.Context, items []map[string
 	return nil
 }
 
+// requestEventLimit is the most events a request or lease page lists (the newest).
+const requestEventLimit = 1000
+
 // GET /jit/requests/{id}
 func (m *module) getRequest(w http.ResponseWriter, r *http.Request) error {
 	id, err := httpx.ID(r, "id")
@@ -367,6 +370,10 @@ func (m *module) getRequest(w http.ResponseWriter, r *http.Request) error {
 	}
 	if err := m.addApproveNeedsSecurity(ctx, []map[string]any{row}); err != nil {
 		return err
+	}
+	// The linked ticket's number and subject only for technicians who may see tickets (review A2-18).
+	if u := auth.From(ctx); u == nil || !u.Can("tickets.view") {
+		row["ticket_number"], row["ticket_subject"] = nil, nil
 	}
 	// The exact argument string may hold secrets: only jit.security sees it (section 5.1), from the file evidence and
 	// from what a native prompt showed alike.
@@ -420,10 +427,16 @@ func (m *module) getRequest(w http.ResponseWriter, r *http.Request) error {
 		from jit_leases where request_id = $1 order by id`, id); err != nil {
 		return err
 	}
-	if row["events"], err = m.a.QueryMaps(ctx, `select id, device_id, seq, kind, body::jsonb as body, created_at from jit_events
-		where request_id = $1 order by id`, id); err != nil {
+	// The request's history: events of its own device only (a device can name any request number in what it reports),
+	// the newest requestEventLimit of them.
+	events, err := m.a.QueryMaps(ctx, `select * from (select id, device_id, seq, kind, body, created_at from jit_events
+		where request_id = $1 and device_id = (select device_id from jit_requests where id = $1) order by id desc limit $2) e order by id`,
+		id, requestEventLimit)
+	if err != nil {
 		return err
 	}
+	rawBodies(events)
+	row["events"] = events
 	httpx.OK(w, row)
 	return nil
 }
@@ -687,6 +700,11 @@ func (m *module) decideRequest(w http.ResponseWriter, r *http.Request) error {
 			}
 		}
 		if in.TicketID != nil {
+			// Linking a ticket adds notes to it and shows its number and subject here: it takes the ticket permission
+			// (review A2-18).
+			if !u.Can("tickets.edit") {
+				return httpx.Forbidden("linking a ticket needs permission to edit tickets")
+			}
 			var tc *int64
 			if err := tx.QueryRow(ctx, `select client_id from tickets where id = $1`, *in.TicketID).Scan(&tc); err != nil || tc == nil || *tc != clientID {
 				return httpx.BadRequest("the ticket must belong to the request's client")
@@ -882,11 +900,14 @@ func (m *module) getLease(w http.ResponseWriter, r *http.Request) error {
 	}
 	// The lease's history: its own events (state changes, child processes) and those of its request (decisions,
 	// grants, task change receipts).
-	if row["events"], err = m.a.QueryMaps(ctx, `select id, device_id, seq, kind, body::jsonb as body, created_at from jit_events
-		where device_id = $1 and (lease_uid = $2 or ($3::bigint is not null and request_id = $3)) order by id`,
-		row["device_id"], row["lease_uid"], row["request_id"]); err != nil {
+	events, err := m.a.QueryMaps(ctx, `select * from (select id, device_id, seq, kind, body, created_at from jit_events
+		where device_id = $1 and (lease_uid = $2 or ($3::bigint is not null and request_id = $3)) order by id desc limit $4) e order by id`,
+		row["device_id"], row["lease_uid"], row["request_id"], requestEventLimit)
+	if err != nil {
 		return err
 	}
+	rawBodies(events)
+	row["events"] = events
 	httpx.OK(w, row)
 	return nil
 }
@@ -1024,10 +1045,11 @@ func (m *module) renewLease(w http.ResponseWriter, r *http.Request) error {
 		Scan(&decisionID); err != nil {
 		return err
 	}
-	m.a.Audit(r, "jit.renew", "jit_lease", id, clientID, fmt.Sprintf("Renewed admin access lease for %d minutes", in.Minutes))
 	m.event(ctx, deviceID, clientID, deref(requestID), "lease.renew_requested", techActor(u), map[string]any{"lease_row": id, "minutes": in.Minutes,
 		"decision_id": decisionID})
 	_, err = m.issuer.Issue(ctx, decisionID)
+	m.auditIssued(r, "jit.renew", "jit_lease", id, clientID, fmt.Sprintf("Renewed admin access lease for %d minutes", in.Minutes),
+		fmt.Sprintf("Asked to renew admin access lease for %d minutes", in.Minutes), err)
 	var ref *refusal
 	if errors.As(err, &ref) {
 		if ref.adminOff {

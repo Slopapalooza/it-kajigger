@@ -111,6 +111,7 @@ type fileMeta struct {
 	clientID, folderID, entityID, uploadedBy *int64
 	entityType, description                  *string
 	name, mime                               string
+	internal                                 bool // a ticket attachment only technicians see (not in the client portal)
 }
 
 // storeFile moves a spooled blob to its content-addressed path (unless that content is already stored) and
@@ -132,10 +133,10 @@ func storeFile(ctx context.Context, a *app.App, b *spooledBlob, meta fileMeta) (
 		}
 	}
 	var id int64
-	err = a.DB.QueryRow(ctx, `insert into files(client_id, folder_id, entity_type, entity_id, name, mime, size, sha256, storage_key, description, uploaded_by)
-		values($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) returning id`,
+	err = a.DB.QueryRow(ctx, `insert into files(client_id, folder_id, entity_type, entity_id, name, mime, size, sha256, storage_key, description, uploaded_by, internal)
+		values($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) returning id`,
 		meta.clientID, meta.folderID, meta.entityType, meta.entityID, meta.name, meta.mime, b.size, b.sha, b.sha[:2]+"/"+b.sha,
-		meta.description, meta.uploadedBy).Scan(&id)
+		meta.description, meta.uploadedBy, meta.internal).Scan(&id)
 	if err != nil {
 		removeBlobIfUnused(ctx, a, b.sha)
 	}
@@ -212,7 +213,7 @@ func detectMime(head []byte, name string) string {
 // ---------------------------------------------------------------- list, get
 
 const fileCols = `select t.id, t.client_id, t.folder_id, t.entity_type, t.entity_id, t.name, t.mime, t.size, t.sha256,
-	t.description, t.uploaded_by, t.created_at, c.name as client_name, fo.name as folder_name, u.name as uploaded_by_name`
+	t.description, t.uploaded_by, t.internal, t.created_at, c.name as client_name, fo.name as folder_name, u.name as uploaded_by_name`
 
 const fileFrom = ` from files t
 	left join clients c on c.id = t.client_id
@@ -249,8 +250,16 @@ func (m *module) listFiles(w http.ResponseWriter, r *http.Request) error {
 	if access.Limited(r) {
 		f.raw("not (t.client_id is null and t.entity_type in ('ticket', 'purchase'))") // see fileAllowed
 	}
-	if u := auth.From(r.Context()); u == nil || !u.Can("billing.view") {
+	// Each kind of file follows its own permission (filePerm): the route lets in either documentation or tickets.
+	u := auth.From(r.Context())
+	if u == nil || !u.Can("billing.view") {
 		f.raw("t.entity_type is distinct from 'purchase'")
+	}
+	if u == nil || !u.Can("tickets.view") {
+		f.raw("t.entity_type is distinct from 'ticket'")
+	}
+	if u == nil || !u.Can("docs.view") {
+		f.raw("t.entity_type in ('ticket', 'purchase')")
 	}
 	list, err := m.page(r, fileCols, fileFrom, f, orderBy(r, fileSorts, "t.created_at desc, t.id desc"))
 	if err != nil {
@@ -262,7 +271,7 @@ func (m *module) listFiles(w http.ResponseWriter, r *http.Request) error {
 
 // fileAllowed adds what the client check on a file's own client_id cannot see. A file of a ticket or purchase that has
 // no client is not a general file: technicians limited to selected clients may not reach it (they cannot open its
-// ticket or purchase either). Purchase receipts are billing records and need billing access. write asks for the edit
+// ticket or purchase either). Each kind of file needs its own permission (filePerm). write asks for the edit
 // permission instead of view.
 func (m *module) fileAllowed(r *http.Request, id int64, write bool) error {
 	var clientID *int64
@@ -271,20 +280,38 @@ func (m *module) fileAllowed(r *http.Request, id int64, write bool) error {
 	if err != nil {
 		return notFound(err, "file")
 	}
-	if entityType == nil {
-		return nil
-	}
-	if clientID == nil && parentScopedFile[*entityType] && access.Limited(r) {
+	if entityType != nil && clientID == nil && parentScopedFile[*entityType] && access.Limited(r) {
 		return httpx.Forbidden("you do not have access to this client")
 	}
-	if *entityType == "purchase" {
-		perm := "billing.view"
-		if write {
-			perm = "billing.edit"
-		}
-		if u := auth.From(r.Context()); u == nil || !u.Can(perm) {
-			return httpx.Forbidden("purchase receipts need billing access")
-		}
+	return filePermAllowed(r, entityType, write)
+}
+
+// filePerm is the permission a file needs: a ticket's attachments follow tickets, purchase receipts billing, and every
+// other file (general files, folders, knowledge base articles) documentation. The /files routes let in technicians
+// with either documentation or tickets; this decides per file.
+func filePerm(entityType *string, write bool) (perm, what string) {
+	kind := ""
+	if entityType != nil {
+		kind = *entityType
+	}
+	switch kind {
+	case "ticket":
+		perm, what = "tickets", "ticket attachments need ticket access"
+	case "purchase":
+		perm, what = "billing", "purchase receipts need billing access"
+	default:
+		perm, what = "docs", "documentation files need documentation access"
+	}
+	if write {
+		return perm + ".edit", what
+	}
+	return perm + ".view", what
+}
+
+func filePermAllowed(r *http.Request, entityType *string, write bool) error {
+	perm, what := filePerm(entityType, write)
+	if u := auth.From(r.Context()); u == nil || !u.Can(perm) {
+		return httpx.Forbidden(what)
 	}
 	return nil
 }
@@ -379,19 +406,29 @@ func (m *module) uploadFile(w http.ResponseWriter, r *http.Request) error {
 	if v := form["description"]; v != "" {
 		meta.description = &v
 	}
+	if v := form["internal"]; v != "" {
+		internal, err := strconv.ParseBool(v)
+		if err != nil {
+			return httpx.BadRequest("internal must be true or false")
+		}
+		if internal && (meta.entityType == nil || *meta.entityType != "ticket") {
+			return httpx.BadRequest("only ticket attachments can be internal")
+		}
+		meta.internal = internal
+	}
 	if err := m.checkFileLinks(ctx, &meta); err != nil {
 		return err
 	}
-	if err := access.Allowed(r, meta.clientID, true); err != nil {
+	// A file without a client (a general file, or one of a global article, which every client's portal may show)
+	// belongs to every client: technicians limited to some clients may read those but not add them.
+	if err := access.Allowed(r, meta.clientID, false); err != nil {
 		return err
 	}
-	if meta.entityType != nil {
-		if meta.clientID == nil && parentScopedFile[*meta.entityType] && access.Limited(r) {
-			return httpx.Forbidden("you do not have access to this client") // see fileAllowed
-		}
-		if *meta.entityType == "purchase" && !u.Can("billing.edit") {
-			return httpx.Forbidden("purchase receipts need billing access")
-		}
+	if meta.entityType != nil && meta.clientID == nil && parentScopedFile[*meta.entityType] && access.Limited(r) {
+		return httpx.Forbidden("you do not have access to this client") // see fileAllowed
+	}
+	if err := filePermAllowed(r, meta.entityType, true); err != nil {
+		return err
 	}
 	spooled := blob
 	blob = nil // storeFile consumes it
@@ -527,6 +564,12 @@ func (m *module) downloadFile(w http.ResponseWriter, r *http.Request) error {
 	if err := m.fileAllowed(r, id, false); err != nil {
 		return err
 	}
+	return m.serveFile(w, r, id)
+}
+
+// serveFile sends a file's content. The caller has decided that the requester may read it (the portal decides for
+// contacts, who have no technician permissions).
+func (m *module) serveFile(w http.ResponseWriter, r *http.Request, id int64) error {
 	var name, sha string
 	var created time.Time
 	if err := m.a.DB.QueryRow(r.Context(), `select name, sha256, created_at from files where id = $1`, id).Scan(&name, &sha, &created); err != nil {
@@ -607,6 +650,19 @@ func (m *module) updateFile(w http.ResponseWriter, r *http.Request) error {
 	if in.has("description") {
 		set.set("description", in.text("description"))
 	}
+	if in.has("internal") {
+		internal := in.flag("internal")
+		if in.err == nil {
+			var entityType *string
+			if err := m.a.DB.QueryRow(ctx, `select entity_type from files where id = $1`, id).Scan(&entityType); err != nil {
+				return notFound(err, "file")
+			}
+			if internal && (entityType == nil || *entityType != "ticket") {
+				return httpx.BadRequest("only ticket attachments can be internal")
+			}
+		}
+		set.set("internal", internal)
+	}
 	if in.has("folder_id") {
 		folderID := in.id("folder_id")
 		if in.err == nil {
@@ -630,7 +686,15 @@ func (m *module) updateFile(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	name, _ := row["name"].(string)
-	m.a.Audit(r, "update", "file", id, deref(clientID), name)
+	summary := name
+	if in.has("internal") {
+		if internal, _ := row["internal"].(bool); internal {
+			summary += " (internal: hidden from the client portal)"
+		} else {
+			summary += " (shown in the client portal)"
+		}
+	}
+	m.a.Audit(r, "update", "file", id, deref(clientID), summary)
 	httpx.OK(w, row)
 	return nil
 }

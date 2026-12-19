@@ -59,7 +59,7 @@ func TestClientLinks(t *testing.T) {
 		t.Error("an invoice line accepted another client's ticket")
 	}
 	r := httptest.NewRequest("PATCH", "/", nil)
-	if err := inTx(func(tx pgx.Tx) error { return checkPurchaseLinks(r, tx, purchase) }); err == nil {
+	if err := inTx(func(tx pgx.Tx) error { return checkPurchaseLinks(r, tx, purchase, true) }); err == nil {
 		t.Error("a purchase accepted another client's ticket")
 	}
 	// A purchase with a ticket and no client takes the ticket's client.
@@ -67,7 +67,7 @@ func TestClientLinks(t *testing.T) {
 		if _, err := tx.Exec(ctx, `update purchases set client_id = null where id = $1`, purchase); err != nil {
 			return err
 		}
-		if err := checkPurchaseLinks(r, tx, purchase); err != nil {
+		if err := checkPurchaseLinks(r, tx, purchase, true); err != nil {
 			return err
 		}
 		var c int64

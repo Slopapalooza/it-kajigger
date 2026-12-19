@@ -59,34 +59,56 @@ func loadAgreement(ctx context.Context, db dbtx, id int64) (*agreement, error) {
 	return a, err
 }
 
+// next returns the start of the period after the one starting on start. Periods keep the day of the month the
+// agreement started on (the last day of shorter months).
+func (a *agreement) next(start time.Time) time.Time {
+	return advanceOn(start, a.Freq, a.StartsOn.Day())
+}
+
 // periodOf returns the start and end (exclusive) of the agreement period containing day.
 func (a *agreement) periodOf(day time.Time) (time.Time, time.Time) {
 	start := a.StartsOn
 	for {
-		next := advance(start, a.Freq)
-		if day.Before(next) || next.Equal(start) {
+		next := a.next(start)
+		if day.Before(next) || !next.After(start) {
 			return start, next
 		}
 		start = next
 	}
 }
 
-func periodLabel(start time.Time, freq string) string {
-	switch freq {
+// periodLabel names the period that starts on start.
+func (a *agreement) periodLabel(start time.Time) string {
+	end := a.next(start).AddDate(0, 0, -1)
+	switch a.Freq {
 	case "quarterly":
-		return fmt.Sprintf("%s to %s", start.Format("Jan 2006"), advance(start, freq).AddDate(0, 0, -1).Format("Jan 2006"))
+		return fmt.Sprintf("%s to %s", start.Format("Jan 2006"), end.Format("Jan 2006"))
 	case "annual":
-		return fmt.Sprintf("%s to %s", start.Format("Jan 2, 2006"), advance(start, freq).AddDate(0, 0, -1).Format("Jan 2, 2006"))
+		return fmt.Sprintf("%s to %s", start.Format("Jan 2, 2006"), end.Format("Jan 2, 2006"))
 	}
 	if start.Day() == 1 {
 		return start.Format("January 2006")
 	}
-	return fmt.Sprintf("%s to %s", start.Format("Jan 2"), advance(start, freq).AddDate(0, 0, -1).Format("Jan 2, 2006"))
+	return fmt.Sprintf("%s to %s", start.Format("Jan 2"), end.Format("Jan 2, 2006"))
+}
+
+// coverageLockClass is the first key of the advisory lock that makes coverage runs for one client take turns.
+const coverageLockClass = 727279
+
+// refreshCoverage runs applyCoverage in its own transaction.
+func refreshCoverage(ctx context.Context, db interface {
+	Begin(context.Context) (pgx.Tx, error)
+}, clientID int64) error {
+	return pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error { return applyCoverage(ctx, tx, clientID) })
 }
 
 // applyCoverage recomputes which unbilled time of a client the client's agreements cover, for the current and the
-// previous period of each agreement. Older time keeps what it had.
-func applyCoverage(ctx context.Context, db dbtx, clientID int64) error {
+// previous period of each agreement. Older time keeps what it had. It runs inside tx and holds the client's coverage
+// lock until tx ends, so two runs (two technicians, the worker, a sweep) never both hand out the same allowance.
+func applyCoverage(ctx context.Context, db pgx.Tx, clientID int64) error {
+	if _, err := db.Exec(ctx, `select pg_advisory_xact_lock($1::int4, ($2::bigint % 2147483647)::int4)`, coverageLockClass, clientID); err != nil {
+		return err
+	}
 	rows, err := db.Query(ctx, `select id from agreements where client_id = $1 and status <> 'draft' and covers_time order by starts_on, id`, clientID)
 	if err != nil {
 		return err
@@ -109,12 +131,12 @@ func applyCoverage(ctx context.Context, db dbtx, clientID int64) error {
 		if err != nil {
 			return err
 		}
-		cur, _ := a.periodOf(today)
+		cur, curEnd := a.periodOf(today)
 		prevStart := cur
 		if cur.After(a.StartsOn) {
 			prevStart, _ = a.periodOf(cur.AddDate(0, 0, -1))
 		}
-		windows = append(windows, [2]time.Time{prevStart, advance(cur, a.Freq)})
+		windows = append(windows, [2]time.Time{prevStart, curEnd})
 	}
 	if len(windows) == 0 {
 		_, err := db.Exec(ctx, `update time_entries e set agreement_id = null from tickets t
@@ -136,8 +158,8 @@ func applyCoverage(ctx context.Context, db dbtx, clientID int64) error {
 		if err != nil {
 			return err
 		}
-		cur, _ := a.periodOf(today)
-		periods := [][2]time.Time{{cur, advance(cur, a.Freq)}}
+		cur, curEnd := a.periodOf(today)
+		periods := [][2]time.Time{{cur, curEnd}}
 		if cur.After(a.StartsOn) {
 			ps, pe := a.periodOf(cur.AddDate(0, 0, -1))
 			periods = append([][2]time.Time{{ps, pe}}, periods...)
@@ -185,7 +207,8 @@ func applyCoverage(ctx context.Context, db dbtx, clientID int64) error {
 				covered = append(covered, x.id)
 			}
 			if len(covered) > 0 {
-				if _, err := db.Exec(ctx, `update time_entries set agreement_id = $1 where id = any($2)`, a.ID, covered); err != nil {
+				// Only time that is still unbilled and uncovered: an entry invoiced meanwhile is never marked covered.
+				if _, err := db.Exec(ctx, `update time_entries set agreement_id = $1 where id = any($2) and invoice_id is null and agreement_id is null`, a.ID, covered); err != nil {
 					return err
 				}
 			}
@@ -210,7 +233,7 @@ func (m *module) agreementLines(ctx context.Context, db dbtx, s Settings, a *agr
 		return nil, err
 	}
 	defer rows.Close()
-	label := periodLabel(periodStart, a.Freq)
+	label := a.periodLabel(periodStart)
 	var out []itemInput
 	for rows.Next() {
 		var kind, desc, qty, price, role string
@@ -277,12 +300,12 @@ func (m *module) billAgreement(ctx context.Context, tx pgx.Tx, s Settings, id, u
 	if today := kdb.Today(); start.After(today) {
 		issue = today.Format("2006-01-02")
 	}
-	note := a.Name + ", " + periodLabel(start, a.Freq)
+	note := a.Name + ", " + a.periodLabel(start)
 	invID, err := m.newInvoice(ctx, tx, s, invoiceInput{ClientID: a.ClientID, IssueDate: &issue, Items: &items, InternalNote: &note}, status, 0, userID)
 	if err != nil {
 		return 0, a, err
 	}
-	next := advance(start, a.Freq)
+	next := a.next(start)
 	if _, err := tx.Exec(ctx, `update invoices set agreement_id = $2 where id = $1`, invID, a.ID); err != nil {
 		return 0, a, err
 	}
@@ -320,7 +343,7 @@ func (m *module) billDueAgreements(ctx context.Context) {
 			slog.Warn("agreement not billed", "agreement", id, "err", err)
 			continue
 		}
-		m.afterSweep(ctx, a.ClientID, invID, a.AutoSend, a.AutoSend && a.Autopay)
+		m.afterSweep(ctx, a.ClientID, invID, a.AutoSend, a.AutoSend && a.Autopay, "agreement "+a.Name, 0)
 	}
 	// Coverage follows new time even when nobody opens billing.
 	rows, err = m.a.DB.Query(ctx, `select distinct client_id from agreements where covers_time and status <> 'draft'`)
@@ -329,7 +352,7 @@ func (m *module) billDueAgreements(ctx context.Context) {
 	}
 	clients, _ := pgx.CollectRows(rows, pgx.RowTo[int64])
 	for _, c := range clients {
-		if err := applyCoverage(ctx, m.a.DB, c); err != nil {
+		if err := refreshCoverage(ctx, m.a.DB, c); err != nil {
 			slog.Warn("agreement coverage", "client", c, "err", err)
 		}
 	}
@@ -415,7 +438,7 @@ func (m *module) getAgreement(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	if a.CoversTime {
-		_ = applyCoverage(ctx, m.a.DB, a.ClientID)
+		_ = refreshCoverage(ctx, m.a.DB, a.ClientID)
 		from, to := a.periodOf(kdb.Today())
 		from, to = kdb.Midnight(from), kdb.Midnight(to)
 		var used, overage int
@@ -577,7 +600,7 @@ func (m *module) deleteAgreement(w http.ResponseWriter, r *http.Request) error {
 	if _, err := m.a.DB.Exec(r.Context(), `delete from agreements where id = $1`, id); err != nil {
 		return err
 	}
-	_ = applyCoverage(r.Context(), m.a.DB, clientID)
+	_ = refreshCoverage(r.Context(), m.a.DB, clientID)
 	m.a.Audit(r, "delete", "agreement", id, clientID, "Deleted an agreement")
 	httpx.OK(w, map[string]any{"ok": true})
 	return nil
@@ -606,7 +629,7 @@ func (m *module) previewAgreement(w http.ResponseWriter, r *http.Request) error 
 	if err != nil {
 		return err
 	}
-	httpx.OK(w, map[string]any{"period_start": start.Format("2006-01-02"), "period": periodLabel(start, a.Freq), "items": items})
+	httpx.OK(w, map[string]any{"period_start": start.Format("2006-01-02"), "period": a.periodLabel(start), "items": items})
 	return nil
 }
 
@@ -630,9 +653,10 @@ func (m *module) billAgreementNow(w http.ResponseWriter, r *http.Request) error 
 	}); err != nil {
 		return err
 	}
-	out := m.afterSweep(ctx, a.ClientID, invID, a.AutoSend, a.AutoSend && a.Autopay)
-	out["invoice_id"] = invID
 	m.a.Audit(r, "create", "invoice", invID, a.ClientID, "Billed agreement "+a.Name)
+	out := m.afterSweep(ctx, a.ClientID, invID, a.AutoSend, a.AutoSend && a.Autopay, "agreement "+a.Name, auth.From(ctx).ID)
+	out["invoice_id"] = invID
+	m.auditCharge(r, a.ClientID, invID, out)
 	httpx.JSON(w, http.StatusCreated, out)
 	return nil
 }

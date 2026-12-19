@@ -12,6 +12,7 @@ import (
 	"math"
 	"net/url"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -326,8 +327,9 @@ func Values(ctx context.Context, a *app.App, entity string, id int64, withHidden
 }
 
 // ScriptEnv returns the values a script on the device can read, as environment variables: KJ_FIELD_<KEY> for
-// the device's fields and KJ_CLIENT_FIELD_<KEY> for its client's. Secrets are opened.
-func ScriptEnv(ctx context.Context, a *app.App, deviceID int64) (map[string]string, error) {
+// the device's fields and KJ_CLIENT_FIELD_<KEY> for its client's. Secrets are opened when withSecrets, and left out
+// otherwise (ad hoc code from a technician who may not reveal secrets).
+func ScriptEnv(ctx context.Context, a *app.App, deviceID int64, withSecrets bool) (map[string]string, error) {
 	rows, err := a.DB.Query(ctx, `select `+fieldCols+`, v.value, v.value_enc
 		from custom_field_values v join custom_fields f on f.id = v.field_id
 		where f.scripts <> 'none' and (v.device_id = $1 or v.client_id = (select client_id from devices where id = $1))`, deviceID)
@@ -346,13 +348,52 @@ func ScriptEnv(ctx context.Context, a *app.App, deviceID int64) (map[string]stri
 		switch {
 		case val != nil:
 			env[EnvName(f)] = *val
-		case enc != nil:
+		case enc != nil && withSecrets:
 			if s, err := a.Vault.Open(enc); err == nil {
 				env[EnvName(f)] = s
 			}
 		}
 	}
 	return env, rows.Err()
+}
+
+// minMaskedSecret is the shortest secret value MaskSecrets replaces: shorter ones would garble ordinary output.
+const minMaskedSecret = 4
+
+// MaskSecrets replaces, in a script's output, the values of the device's and its client's secret fields that
+// scripts can read, so a script that prints one does not show it to everyone who can view the job (review A2-33).
+// It reports whether anything was replaced.
+func MaskSecrets(ctx context.Context, a *app.App, deviceID int64, output string) (string, bool, error) {
+	if output == "" {
+		return output, false, nil
+	}
+	rows, err := a.DB.Query(ctx, `select v.value_enc from custom_field_values v join custom_fields f on f.id = v.field_id
+		where f.type = 'secret' and f.scripts <> 'none' and v.value_enc is not null
+			and (v.device_id = $1 or v.client_id = (select client_id from devices where id = $1))`, deviceID)
+	if err != nil {
+		return output, false, err
+	}
+	var secrets []string
+	for rows.Next() {
+		var enc []byte
+		if rows.Scan(&enc) != nil {
+			continue
+		}
+		if s, err := a.Vault.Open(enc); err == nil && len(s) >= minMaskedSecret {
+			secrets = append(secrets, s)
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return output, false, err
+	}
+	// Longest first, so a secret that contains another is replaced whole.
+	sort.Slice(secrets, func(i, j int) bool { return len(secrets[i]) > len(secrets[j]) })
+	masked := output
+	for _, s := range secrets {
+		masked = strings.ReplaceAll(masked, s, "********")
+	}
+	return masked, masked != output, nil
 }
 
 // ---------------------------------------------------------------- values set by scripts

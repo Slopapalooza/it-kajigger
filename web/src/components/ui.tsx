@@ -118,22 +118,31 @@ export function Field({ label, hint, help, error, required, children, className 
   );
 }
 
-export function Checkbox({ checked, onChange, label, help, disabled }: { checked: boolean; onChange: (v: boolean) => void; label?: ReactNode; help?: ReactNode; disabled?: boolean }) {
+/** `ariaLabel` names a checkbox that has no visible label (a table row, a column of boxes) for screen readers. */
+export function Checkbox({ checked, onChange, label, help, disabled, ariaLabel }: {
+  checked: boolean; onChange: (v: boolean) => void; label?: ReactNode; help?: ReactNode; disabled?: boolean; ariaLabel?: string;
+}) {
   return (
     // relative: the visually hidden input stays inside the label, so focusing it never scrolls the page.
     // items-start, with mt-0.5 on the box: a label that wraps keeps the box on its first line, at full size. The "?"
-    // follows the label's last word.
+    // follows the label's last word. The input comes first so the drawn box can show its keyboard focus (peer).
     <label className={cx("relative inline-flex items-start gap-2 text-sm", disabled ? "text-ink-400" : "cursor-pointer text-ink-800")}>
-      <span className={cx("flex size-4 shrink-0 items-center justify-center rounded border transition-colors", label != null && "mt-0.5", checked ? "border-brand-600 bg-brand-600" : "border-ink-300 bg-white")}>
+      <input type="checkbox" className="peer sr-only" checked={checked} disabled={disabled} aria-label={ariaLabel} onChange={(e) => onChange(e.target.checked)} />
+      <span className={cx(
+        "flex size-4 shrink-0 items-center justify-center rounded border transition-colors peer-focus-visible:ring-2 peer-focus-visible:ring-brand-500 peer-focus-visible:ring-offset-1",
+        label != null && "mt-0.5", checked ? "border-brand-600 bg-brand-600" : "border-ink-300 bg-white",
+      )}>
         {checked && <Check className="size-3 text-white" strokeWidth={3} />}
       </span>
-      <input type="checkbox" className="sr-only" checked={checked} disabled={disabled} onChange={(e) => onChange(e.target.checked)} />
       {help ? <span className="min-w-0">{label}<HelpTip className="ml-1">{help}</HelpTip></span> : label}
     </label>
   );
 }
 
-export function Switch({ checked, onChange, label, help, disabled }: { checked: boolean; onChange: (v: boolean) => void; label?: ReactNode; help?: ReactNode; disabled?: boolean }) {
+/** `ariaLabel` names a switch that has no visible label (a table row) for screen readers. */
+export function Switch({ checked, onChange, label, help, disabled, ariaLabel }: {
+  checked: boolean; onChange: (v: boolean) => void; label?: ReactNode; help?: ReactNode; disabled?: boolean; ariaLabel?: string;
+}) {
   return (
     // items-start: a label that wraps keeps the track (20px, one line of text) on its first line, at full size.
     <label className="inline-flex cursor-pointer items-start gap-2.5 text-sm text-ink-800">
@@ -141,6 +150,7 @@ export function Switch({ checked, onChange, label, help, disabled }: { checked: 
         checked={checked}
         onCheckedChange={onChange}
         disabled={disabled}
+        aria-label={ariaLabel}
         className="relative h-5 w-9 shrink-0 rounded-full bg-ink-300 transition-colors data-[state=checked]:bg-brand-600 disabled:opacity-50"
       >
         <RSwitch.Thumb className="block size-4 translate-x-0.5 rounded-full bg-white shadow transition-transform data-[state=checked]:translate-x-[18px]" />

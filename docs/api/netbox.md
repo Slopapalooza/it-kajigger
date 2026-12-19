@@ -38,8 +38,8 @@ All errors use the standard shape `{"error": "...", "code": "...", "fields": {..
 | Method | Path | Notes |
 |---|---|---|
 | GET | `/netbox/config` | `{url, has_token, verify_tls, configured, public_url}`. The token is never returned. |
-| PUT | `/netbox/config` | **admin**. Body `{url, token?, verify_tls?, public_url?}`. An omitted or empty `token` keeps the stored one. `verify_tls` defaults to `true`. An empty `url` removes the configuration and the token. A trailing `/` or `/api` is stripped. Returns the same shape as GET. 400 when a URL is not http(s). |
-| POST | `/netbox/test` | Tests the saved settings: `{ok, netbox_version, error}` (always 200; `error` is a readable reason when `ok` is false). Admins may send `{url?, token?, verify_tls?}` to try unsaved values (blank fields fall back to the saved ones); non-admins get 403 for that. |
+| PUT | `/netbox/config` | **admin**. Body `{url, token?, verify_tls?, public_url?}`. An omitted or empty `token` keeps the stored one, but only while `url` keeps the saved scheme, host, and port: a new one without a token is refused (400 `netbox_token_required`), so the stored token is never sent to another server. `verify_tls` defaults to `true`. An empty `url` removes the configuration and the token. A trailing `/` or `/api` is stripped. Returns the same shape as GET. 400 when a URL is not http(s). |
+| POST | `/netbox/test` | Tests the saved settings: `{ok, netbox_version, error}` (always 200; `error` is a readable reason when `ok` is false). Admins may send `{url?, token?, verify_tls?}` to try unsaved values (blank fields fall back to the saved ones, the token only for the saved scheme, host, and port: otherwise `ok: false` asks for it); non-admins get 403 for that. Every test is in the audit log with the host it contacted. |
 
 `public_url` is the address browsers should use for "Open in NetBox" links when it differs from the API `url`.
 The web link of a record is `<public_url or url>/<app>/<model>/<id>/`, for example `/dcim/devices/12/`.
@@ -81,8 +81,23 @@ Scopes, and what a **client-scoped** route does with each:
 Guarded fields (`tenant`, parent fields, generic id fields) must be plain numbers in client-scoped writes; NetBox's
 `{"name": "..."}` lookup form is refused for them.
 
-Not policed: other relations of a record (for example the `site` of a device) may point at records of any tenant,
-as in NetBox itself.
+Other relations of a record (for example the `site` of a device, cable terminations, generic pairs such as
+`assigned_object_type` + `assigned_object_id`) must also be numeric ids and point at a record of the tenant, a
+record of a tenant-owned type with no tenant (a shared VLAN), or a catalog record (400 otherwise).
+
+For a technician with access to selected clients, client-scoped writes are stricter, because NetBox names the
+referenced record in its answer:
+
+- A catalog record may be referenced only from the shared catalog those technicians can open (manufacturers, device
+  and module types, device roles, platforms, rack roles, regions, site groups, prefix and VLAN roles, RIRs, providers,
+  circuit types, cluster types and groups, tenant groups, tags, wireless LAN groups). A contact may be referenced
+  only when it is already assigned to the tenant. Other catalog types (contact roles and groups, provider accounts and
+  networks, IKE and IPSec policies and profiles, rack types, ...) are refused.
+- A field the relation map does not name is judged from NetBox's field metadata: a nested object relation, a
+  primary key relation (a number or a list of numbers in a `field`-typed field), or a list of nested objects whose
+  entries hold unknown references is refused; values (text, numbers, choices, JSON objects, lists of values) pass.
+  The id half of a generic pair must come with its type. Custom fields of type object or multiobject are checked
+  like relations.
 
 ## Generic object routes
 
