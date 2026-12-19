@@ -169,7 +169,7 @@ pub fn find(name: &str, version: Option<&str>) -> Vec<Entry> {
     }
     let users = RegKey::predef(HKEY_USERS);
     for sid in users.enum_keys().flatten() {
-        if !sid.starts_with("S-1-5-21-") || sid.ends_with("_Classes") {
+        if !crate::inventory::software::is_user_hive(&sid) {
             continue;
         }
         if let Ok(parent) = users.open_subkey_with_flags(format!("{sid}\\{UNINSTALL}"), KEY_READ) {

@@ -51,7 +51,7 @@ pub fn antivirus_apply_due(
         return true;
     }
     match applied_at.and_then(parse_rfc3339) {
-        Some(at) => now - at >= time::Duration::hours(24),
+        Some(at) => kajigger_common::timefmt::period_passed(at, now, time::Duration::hours(24)),
         None => true,
     }
 }
@@ -445,14 +445,25 @@ pub async fn tray_launcher(core: Arc<Core>) {
     use kajigger_common::paths::TRAY_EXE;
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
 
-    let tray = match std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join(TRAY_EXE)))
-    {
-        Some(p) if p.is_file() => p,
-        _ => {
-            log::info!(target: "tray", "the tray helper is not installed next to the agent");
-            return;
+    // Without the optional tray helper this task waits, looking again every few minutes, instead of returning: the
+    // task supervisor would start it again every 5 seconds and fill the log (D3-10).
+    let mut told = false;
+    let tray = loop {
+        match std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join(TRAY_EXE)))
+        {
+            Some(p) if p.is_file() => break p,
+            _ => {
+                if !told {
+                    log::info!(target: "tray", "the tray helper is not installed next to the agent");
+                    told = true;
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(300)) => {}
+                    _ = core.stop.canceled() => return,
+                }
+            }
         }
     };
     loop {

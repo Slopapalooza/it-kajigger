@@ -229,7 +229,8 @@ pub async fn run(core: Arc<Core>) {
             match config.enrollment() {
                 Some(with) => match try_enroll(&core, &with, reenroll).await {
                     Ok(()) => {
-                        backoff.reset();
+                        // No backoff reset here (D3-03): an enrollment proves nothing about the session that follows,
+                        // and a server that accepts it and then refuses the new key would get both every 2 seconds.
                         if core.with_state(|s| s.reenroll_refused_since.is_some()) {
                             core.with_state(|s| s.reenroll_refused_since = None);
                         }
@@ -302,7 +303,9 @@ pub async fn run(core: Arc<Core>) {
                 // A reconnect the relay asked for on this connection is done by this end, whatever ended it.
                 core.jit.relay.connection_ended();
                 // A session that failed right after a move may send the agent back to its previous address.
-                if end.welcomed || crate::relocate::session_failed(&core, &config.server, &end.reason, false) {
+                // Only a connection that stayed up (or one the agent ended on purpose) resets the backoff (D3-03): a
+                // server that welcomes and then drops every connection would otherwise get one every 2 seconds.
+                if end.stable || crate::relocate::session_failed(&core, &config.server, &end.reason, false) {
                     backoff.reset();
                 }
                 log::warn!(target: "session", "disconnected: {}", end.reason);
@@ -348,8 +351,46 @@ pub async fn run(core: Arc<Core>) {
 }
 
 struct SessionEnd {
-    welcomed: bool,
+    /// The connection stayed up for [`STABLE_AFTER`] past its `welcome`, or the agent ended it on purpose (a move, a
+    /// reconnect to announce the JIT module): the next attempt starts from the shortest delay.
+    stable: bool,
     reason: String,
+}
+
+/// How long a welcomed connection must stay up before its end resets the reconnect backoff (D3-03).
+const STABLE_AFTER: Duration = Duration::from_secs(60);
+
+/// The shortest idle limit, above the server's 30-second ping interval with room for jitter (D3-08): at the
+/// smallest heartbeat (10 s) three intervals would equal that ping interval, and a quiet connection would flap.
+const IDLE_FLOOR: Duration = Duration::from_secs(90);
+
+/// When a connection that last received a frame at `last_received` counts as dead (pure).
+fn idle_deadline(last_received: Instant, heartbeat: Duration) -> Instant {
+    last_received + (heartbeat * 3).max(IDLE_FLOOR)
+}
+
+/// Whether a connection's end resets the backoff (pure, see [`SessionEnd::stable`]).
+fn stable_end(welcomed_at: Option<Instant>, ended_at: Instant, deliberate: bool) -> bool {
+    welcomed_at.is_some_and(|w| deliberate || ended_at.saturating_duration_since(w) >= STABLE_AFTER)
+}
+
+/// The connection's inventory run: ended with the connection (D3-07), so a fast reconnect does not leave the old run
+/// going beside the new one's.
+#[derive(Default)]
+struct InventoryTask(Option<tokio::task::JoinHandle<()>>);
+
+impl InventoryTask {
+    fn running(&self) -> bool {
+        self.0.as_ref().is_some_and(|t| !t.is_finished())
+    }
+}
+
+impl Drop for InventoryTask {
+    fn drop(&mut self) {
+        if let Some(t) = self.0.take() {
+            t.abort();
+        }
+    }
 }
 
 /// One connection, from `hello` until it ends.
@@ -421,36 +462,42 @@ async fn send_outbox(core: &Core, socket: &mut Socket) -> Result<(), String> {
 
 async fn connection(core: &Arc<Core>, mut socket: Socket) -> SessionEnd {
     let mut welcomed = false;
-    let end = |welcomed: bool, reason: String| SessionEnd { welcomed, reason };
+    let mut welcomed_at: Option<Instant> = None;
+    let end_with = |welcomed_at: Option<Instant>, deliberate: bool, reason: String| SessionEnd {
+        stable: stable_end(welcomed_at, Instant::now(), deliberate),
+        reason,
+    };
 
     // Frames queued for an earlier connection are stale.
     let mut volatile = core.volatile_rx.lock().await;
-    while volatile.try_recv().is_ok() {}
+    while volatile.try_recv().is_ok() {
+        core.note_volatile_taken();
+    }
 
     // The address this session uses: when the configuration moves to another one, the session ends.
     let connected_to = core.config().server;
     if let Err(e) = send_frame(&mut socket, &hello(core)).await {
-        return end(false, format!("could not send hello: {e}"));
+        return end_with(None, false, format!("could not send hello: {e}"));
     }
 
     let connected_at = Instant::now();
     let mut last_received = Instant::now();
     let mut flush_outbox = false;
     let mut parse_warnings = ParseWarnings::default();
-    let mut inventory_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut inventory_task = InventoryTask::default();
     let mut heartbeat_every = core.policy().config.agent.heartbeat();
     let mut inventory_every = core.policy().config.agent.inventory();
     let mut next_heartbeat = Instant::now() + heartbeat_every;
     let mut next_inventory = Instant::now() + inventory_every;
 
-    let spawn_inventory = |core: &Arc<Core>, task: &mut Option<tokio::task::JoinHandle<()>>| {
+    let spawn_inventory = |core: &Arc<Core>, task: &mut InventoryTask| {
         // Unit tests exercise the session against a local server; they must
         // not start Windows Update scans and package queries on the build machine.
-        if cfg!(test) || task.as_ref().is_some_and(|t| !t.is_finished()) {
+        if cfg!(test) || task.running() {
             return;
         }
         let core = core.clone();
-        *task = Some(tokio::spawn(async move { core.send_inventory(&Section::ALL).await }));
+        task.0 = Some(tokio::spawn(async move { core.send_inventory(&Section::ALL).await }));
     };
     let spawn_heartbeat = |core: &Arc<Core>| {
         let core = core.clone();
@@ -461,23 +508,23 @@ async fn connection(core: &Arc<Core>, mut socket: Socket) -> SessionEnd {
         if flush_outbox && welcomed && core.is_approved() {
             flush_outbox = false;
             if let Err(reason) = send_outbox(core, &mut socket).await {
-                return end(welcomed, reason);
+                return end_with(welcomed_at, false, reason);
             }
         }
 
-        let idle_deadline = last_received + heartbeat_every * 3;
+        let idle_deadline = idle_deadline(last_received, heartbeat_every);
         let welcome_deadline = connected_at + WELCOME_TIMEOUT;
         tokio::select! {
             incoming = socket.next() => {
                 let message = match incoming {
                     Some(Ok(m)) => m,
-                    Some(Err(e)) => return end(welcomed, format!("connection error: {e}")),
-                    None => return end(welcomed, "the server closed the connection".to_string()),
+                    Some(Err(e)) => return end_with(welcomed_at, false, format!("connection error: {e}")),
+                    None => return end_with(welcomed_at, false, "the server closed the connection".to_string()),
                 };
                 last_received = Instant::now();
                 let text = match message {
                     Message::Text(t) => t,
-                    Message::Close(_) => return end(welcomed, "the server closed the connection".to_string()),
+                    Message::Close(_) => return end_with(welcomed_at, false, "the server closed the connection".to_string()),
                     // Pings are answered by the WebSocket library; binary frames are not part of the protocol.
                     _ => continue,
                 };
@@ -500,6 +547,7 @@ async fn connection(core: &Arc<Core>, mut socket: Socket) -> SessionEnd {
                         let was_approved = core.is_approved();
                         let first = !welcomed;
                         welcomed = true;
+                        welcomed_at.get_or_insert_with(Instant::now);
                         core.set_approval(w.approval);
                         log::info!(
                             target: "session",
@@ -575,7 +623,7 @@ async fn connection(core: &Arc<Core>, mut socket: Socket) -> SessionEnd {
                     }
                     ServerMessage::Ping => {
                         if let Err(e) = send_frame(&mut socket, &AgentMessage::Pong).await {
-                            return end(welcomed, format!("send failed: {e}"));
+                            return end_with(welcomed_at, false, format!("send failed: {e}"));
                         }
                     }
                     ServerMessage::Update(u) => {
@@ -659,16 +707,17 @@ async fn connection(core: &Arc<Core>, mut socket: Socket) -> SessionEnd {
                 }
             }
             outgoing = volatile.recv() => {
-                let Some(message) = outgoing else { return end(welcomed, "the send queue closed".to_string()) };
+                let Some(message) = outgoing else { return end_with(welcomed_at, false, "the send queue closed".to_string()) };
+                core.note_volatile_taken();
                 // Durable frames stored before this one go first, whichever branch `select!` picked: the
                 // `ReleaseGate` relies on the isolation report leaving before a heartbeat queued after it.
                 if welcomed && core.is_approved() && core.outbox.has_unsent() {
                     if let Err(reason) = send_outbox(core, &mut socket).await {
-                        return end(welcomed, reason);
+                        return end_with(welcomed_at, false, reason);
                     }
                 }
                 if let Err(e) = send_frame(&mut socket, &message).await {
-                    return end(welcomed, format!("send failed: {e}"));
+                    return end_with(welcomed_at, false, format!("send failed: {e}"));
                 }
             }
             _ = core.outbox.wait() => flush_outbox = true,
@@ -676,7 +725,7 @@ async fn connection(core: &Arc<Core>, mut socket: Socket) -> SessionEnd {
             _ = core.jit.relay.reannounce.notified(), if welcomed => {
                 if !core.jit.announced() {
                     close(&mut socket).await;
-                    return end(welcomed, "the JIT admin module started; reconnecting to announce it".to_string());
+                    return end_with(welcomed_at, true, "the JIT admin module started; reconnecting to announce it".to_string());
                 }
             }
             // The relay dropped JIT frames from the server (the broker is not reading them): the server sends
@@ -684,7 +733,7 @@ async fn connection(core: &Arc<Core>, mut socket: Socket) -> SessionEnd {
             _ = core.jit.relay.resync_due(), if welcomed => {
                 core.jit.relay.resync_started();
                 close(&mut socket).await;
-                return end(welcomed, "JIT frames for the broker were dropped; reconnecting so the server sends them again".to_string());
+                return end_with(welcomed_at, true, "JIT frames for the broker were dropped; reconnecting so the server sends them again".to_string());
             }
             _ = tokio::time::sleep_until(next_heartbeat), if welcomed => {
                 spawn_heartbeat(core);
@@ -696,21 +745,21 @@ async fn connection(core: &Arc<Core>, mut socket: Socket) -> SessionEnd {
             }
             _ = tokio::time::sleep_until(welcome_deadline), if !welcomed => {
                 close(&mut socket).await;
-                return end(false, "no welcome from the server".to_string());
+                return end_with(None, false, "no welcome from the server".to_string());
             }
             _ = tokio::time::sleep_until(idle_deadline) => {
                 close(&mut socket).await;
-                return end(welcomed, "no frame arrived for three heartbeat intervals".to_string());
+                return end_with(welcomed_at, false, "no frame arrived for three heartbeat intervals".to_string());
             }
             _ = core.stop.canceled() => {
                 close(&mut socket).await;
-                return end(welcomed, "the agent is stopping".to_string());
+                return end_with(welcomed_at, true, "the agent is stopping".to_string());
             }
             _ = core.reconnect.notified() => {
                 // A signal left over from an earlier session means nothing when the address is still this one.
                 if core.config().server != connected_to {
                     close(&mut socket).await;
-                    return end(welcomed, format!("moving to {}", core.config().server.as_str()));
+                    return end_with(welcomed_at, true, format!("moving to {}", core.config().server.as_str()));
                 }
             }
         }
@@ -720,6 +769,23 @@ async fn connection(core: &Arc<Core>, mut socket: Socket) -> SessionEnd {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_connection_that_stayed_up_resets_the_backoff() {
+        let t0 = Instant::now();
+        assert!(!stable_end(None, t0 + Duration::from_secs(600), false), "never welcomed");
+        assert!(!stable_end(None, t0, true), "never welcomed, even on purpose");
+        assert!(!stable_end(Some(t0), t0 + Duration::from_secs(5), false), "welcomed, then dropped");
+        assert!(stable_end(Some(t0), t0 + STABLE_AFTER, false));
+        assert!(stable_end(Some(t0), t0 + Duration::from_secs(1), true), "the agent ended it on purpose");
+    }
+
+    #[test]
+    fn the_idle_limit_never_falls_to_the_servers_ping_interval() {
+        let t0 = Instant::now();
+        assert_eq!(idle_deadline(t0, Duration::from_secs(10)), t0 + IDLE_FLOOR);
+        assert_eq!(idle_deadline(t0, Duration::from_secs(60)), t0 + Duration::from_secs(180));
+    }
     use crate::core::testing;
     use kajigger_common::protocol::{Event, EventKind, Severity};
     use serde_json::{json, Value};

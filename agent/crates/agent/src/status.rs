@@ -67,13 +67,14 @@ pub fn report(paths: &Paths) -> Vec<String> {
         Err(e) => lines.push(format!("Enrollment:       unknown ({e:#}); try an elevated prompt")),
     }
     lines.push(format!("Policy version:   {}", PolicyState::load(paths).version));
-    lines.push(match crate::signing::pin::Pin::load(&paths.signing_pin_file()) {
-        Some(pin) => format!(
+    lines.push(match crate::signing::pin::Pin::read(&paths.signing_pin_file()) {
+        Ok(Some(pin)) => format!(
             "Publisher list:   pinned to key {} (list {})",
             pin.fingerprint(),
             pin.seq
         ),
-        None => "Publisher list:   not pinned yet (the first signed list is pinned)".to_string(),
+        Ok(None) => "Publisher list:   not pinned yet (the first signed list is pinned)".to_string(),
+        Err(e) => format!("Publisher list:   the pin cannot be read ({e}); lists are refused until it can"),
     });
 
     let runtime: Option<RuntimeStatus> = std::fs::read_to_string(paths.runtime_status_file())

@@ -1041,6 +1041,11 @@ pub struct JournalState {
     /// revision is accepted.
     #[serde(default)]
     pub policy_refused: Option<crate::policy::RefusedBundle>,
+    /// D3-01: the boot in which the journal was rebuilt from a lenient read ([`Journal::open`]). Records of that boot
+    /// may be lost (a grant consumed before the damage could look unused), so no new privileged work starts until the
+    /// device restarts; closures go on. Kept in the snapshot only (no record), dropped in another boot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub damaged_boot: Option<String>,
 }
 
 /// Most notes waiting to be reported; more are counted, not kept.
@@ -1305,6 +1310,12 @@ impl JournalState {
         out
     }
 
+    /// Whether the journal was rebuilt from a damaged read in the boot of the last `Boot` record (the current one,
+    /// once the broker started): new privileged work is refused until the device restarts (D3-01, design 16.3).
+    pub fn rebuilt_this_boot(&self) -> bool {
+        self.damaged_boot.is_some() && self.damaged_boot == self.last_boot
+    }
+
     /// Whether a grant ID was revoked, or a lease ID revoked without a record (`Rec::RevokeLease`): grant checks ask
     /// both for the grant's ID and for the lease ID it names.
     pub fn is_revoked(&self, id: &str) -> bool {
@@ -1346,6 +1357,9 @@ impl JournalState {
         self.attempts
             .retain(|_, a| a.boot_id == now.boot_id && a.ended.is_none());
         self.leases.retain(|_, l| !prunable(l, now.wall));
+        if self.damaged_boot.as_deref() != Some(now.boot_id.as_str()) {
+            self.damaged_boot = None;
+        }
     }
 }
 
@@ -1380,6 +1394,10 @@ pub struct ReadResult {
     pub last_n: u64,
     /// Damaged lines skipped (only in a lenient read; a strict read fails instead).
     pub damaged: usize,
+    /// The snapshot was damaged, missing, or older than its logs (only in a lenient read): the state holds only what
+    /// the logs hold, so records folded into the lost snapshot (leases opened before the last compaction among them)
+    /// are missing. Accounts of such leases are found by their registry markers ([`crate::supervisor::orphans`]).
+    pub snapshot_lost: bool,
 }
 
 fn open_shared_read(path: &Path) -> io::Result<File> {
@@ -1425,9 +1443,12 @@ fn replace_with(path: &Path, data: &[u8]) -> io::Result<()> {
     }
 }
 
+/// One log as read: its header generation (`None` when the header is damaged, only in a lenient read) and its records.
+type LogRead = (Option<u64>, Vec<Line>);
+
 /// Reads one log: its header generation and the records after it. A torn last line is ignored; a damaged line
-/// elsewhere is an error unless `lenient`.
-fn read_log(path: &Path, lenient: bool, damaged: &mut usize) -> io::Result<Option<(u64, Vec<Line>)>> {
+/// elsewhere (or a damaged header, or a line over [`MAX_LINE`]) is an error unless `lenient`.
+fn read_log(path: &Path, lenient: bool, damaged: &mut usize) -> io::Result<Option<LogRead>> {
     let file = match open_shared_read(path) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -1444,16 +1465,32 @@ fn read_log(path: &Path, lenient: bool, damaged: &mut usize) -> io::Result<Optio
         }
         let complete = raw.last() == Some(&b'\n');
         if !complete && raw.len() > MAX_LINE {
-            return Err(io::Error::other("a journal line is too long"));
+            if !lenient {
+                return Err(io::Error::other("a journal line is too long"));
+            }
+            // Skip the rest of the line; it stays in the list as an unreadable line, counted damaged below.
+            loop {
+                raw.clear();
+                let n = io::Read::take(&mut reader, MAX_LINE as u64).read_until(b'\n', &mut raw)?;
+                if n == 0 || raw.last() == Some(&b'\n') {
+                    break;
+                }
+            }
+            lines.push((b"\0".to_vec(), true));
+            continue;
         }
         lines.push((raw.clone(), complete));
     }
-    let Some((first, _)) = lines.first() else {
-        return Ok(Some((0, Vec::new())));
+    let Some((first, first_complete)) = lines.first() else {
+        return Ok(Some((Some(0), Vec::new())));
     };
-    let header: Header = match serde_json::from_slice(first.trim_ascii_end()) {
-        Ok(h) => h,
-        Err(_) if lines.len() == 1 && !lines[0].1 => return Ok(Some((0, Vec::new()))),
+    let gen = match serde_json::from_slice::<Header>(first.trim_ascii_end()) {
+        Ok(h) => Some(h.gen),
+        Err(_) if lines.len() == 1 && !first_complete => return Ok(Some((Some(0), Vec::new()))),
+        Err(_) if lenient => {
+            *damaged += 1;
+            None
+        }
         Err(_) => return Err(io::Error::other("the journal header is damaged")),
     };
     let mut out = Vec::new();
@@ -1469,7 +1506,7 @@ fn read_log(path: &Path, lenient: bool, damaged: &mut usize) -> io::Result<Optio
             Err(_) => return Err(io::Error::other(format!("journal line {} is damaged", i + 1))),
         }
     }
-    Ok(Some((header.gen, out)))
+    Ok(Some((gen, out)))
 }
 
 fn read_snapshot(dir: &Path) -> io::Result<Option<Snapshot>> {
@@ -1482,44 +1519,81 @@ fn read_snapshot(dir: &Path) -> io::Result<Option<Snapshot>> {
     }
 }
 
+/// How many times [`read_state`] reads again while the files are from different generations (a compaction).
+const READ_TRIES: u32 = 10;
+
 /// Reads the whole journal (snapshot, broker log, cleanup log). Retries while a compaction is in progress.
+///
+/// A lenient read never stays stuck on a damaged, missing, or outdated snapshot (D3-01): when the files still do not
+/// match after every retry, it reads once more as a salvage. Every record of both logs that the snapshot does not
+/// cover is applied whatever its generation (records are facts; applying one twice changes nothing that matters for
+/// closing), and the result says `snapshot_lost`. A compaction never leaves the snapshot missing or older than the
+/// logs (it writes the snapshot first, then the logs), so files that stay that way were damaged or deleted. A strict
+/// read fails instead, as before.
 pub fn read_state(dir: &Path, lenient: bool) -> io::Result<ReadResult> {
     let mut last_err = None;
-    for attempt in 0..10 {
+    for attempt in 0..READ_TRIES {
         if attempt > 0 {
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
-        match read_once(dir, lenient) {
+        match read_once(dir, lenient, false) {
             Ok(Some(r)) => return Ok(r),
             Ok(None) => continue,
             Err(e) => last_err = Some(e),
         }
     }
-    Err(last_err.unwrap_or_else(|| io::Error::other("the journal kept changing while it was read")))
+    if lenient {
+        match read_once(dir, true, true) {
+            Ok(Some(r)) => return Ok(r),
+            Ok(None) => {}
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        io::Error::other("the journal snapshot is missing or does not match its logs (or kept changing while read)")
+    }))
 }
 
-/// `Ok(None)` when the files are from different generations (a compaction was in progress).
-fn read_once(dir: &Path, lenient: bool) -> io::Result<Option<ReadResult>> {
+/// `Ok(None)` when the files are from different generations (a compaction was in progress) or, in a lenient read,
+/// the snapshot could not be read (it may have been replaced while read). With `salvage` (lenient only), neither
+/// stops the read: see [`read_state`].
+fn read_once(dir: &Path, lenient: bool, salvage: bool) -> io::Result<Option<ReadResult>> {
     let mut damaged = 0;
+    let mut lost = false;
     let snap = match read_snapshot(dir) {
         Ok(s) => s,
-        Err(_) if lenient => {
+        Err(e) if !lenient => return Err(e),
+        Err(_) if !salvage => return Ok(None),
+        Err(_) => {
             damaged += 1;
+            lost = true;
             None
         }
-        Err(e) => return Err(e),
     };
     let (gen, upto, mut state) = match snap {
         Some(s) => (s.gen, s.upto_n, s.state),
         None => (0, 0, JournalState::default()),
     };
+    let broker = read_log(&dir.join(BROKER_LOG), lenient, &mut damaged)?;
+    let cleanup = read_log(&dir.join(CLEANUP_LOG), lenient, &mut damaged)?;
+    // The highest generation any log names: after a salvage, the next compaction goes above it.
+    let mut log_top = 0;
     let mut last_n = upto;
-    if let Some((log_gen, lines)) = read_log(&dir.join(BROKER_LOG), lenient, &mut damaged)? {
+    if let Some((log_gen, lines)) = broker {
         // A log newer than the snapshot: read in the middle of a compaction. An older one (a crash between writing
-        // the snapshot and replacing the log) holds only records the snapshot already has.
-        if log_gen > gen || (log_gen < gen && lines.iter().any(|l| l.n > upto)) {
-            return Ok(None);
+        // the snapshot and replacing the log) holds only records the snapshot already has. Records are numbered
+        // across generations, so in a salvage the ones the snapshot covers are still recognized.
+        let matches = match log_gen {
+            Some(g) => g == gen || (g < gen && lines.iter().all(|l| l.n <= upto)),
+            None => false,
+        };
+        if !matches {
+            if !salvage {
+                return Ok(None);
+            }
+            lost = true;
         }
+        log_top = log_top.max(log_gen.unwrap_or(0));
         for line in lines {
             if line.n > upto {
                 state.apply(&line.rec);
@@ -1527,22 +1601,25 @@ fn read_once(dir: &Path, lenient: bool) -> io::Result<Option<ReadResult>> {
             }
         }
     }
-    if let Some((log_gen, lines)) = read_log(&dir.join(CLEANUP_LOG), lenient, &mut damaged)? {
-        if log_gen > gen && !lines.is_empty() {
-            return Ok(None);
-        } else if log_gen != gen {
+    if let Some((log_gen, lines)) = cleanup {
+        log_top = log_top.max(log_gen.unwrap_or(0));
+        match log_gen {
+            Some(g) if g == gen => lines.iter().for_each(|l| state.apply(&l.rec)),
             // Empty, or already folded into the newer snapshot.
-        } else {
-            for line in lines {
-                state.apply(&line.rec);
+            Some(g) if g < gen || lines.is_empty() => {}
+            _ if !salvage => return Ok(None),
+            _ => {
+                lost = true;
+                lines.iter().for_each(|l| state.apply(&l.rec));
             }
         }
     }
     Ok(Some(ReadResult {
         state,
-        gen,
+        gen: if lost { gen.max(log_top) } else { gen },
         last_n,
         damaged,
+        snapshot_lost: lost,
     }))
 }
 
@@ -1558,6 +1635,9 @@ pub struct Journal {
     state: JournalState,
     healthy: bool,
     problem: Option<String>,
+    /// The size of the snapshot this journal last wrote: a snapshot found missing or of another size (deleted,
+    /// quarantined, or damaged by something else) is written again at the next [`Journal::maybe_compact`] (D3-01).
+    snap_len: u64,
     /// The clock that dates lease steps ([`Journal::set_clock`]).
     clock: Option<Box<dyn Fn() -> Now + Send>>,
 }
@@ -1566,20 +1646,25 @@ impl Journal {
     /// Opens the journal for writing. The caller holds `broker.lock` and, during this call, the cleanup lock (the
     /// open compacts, which replaces `cleanup.jnl`).
     ///
-    /// A journal damaged in the middle is refused (`Err`) unless `repair` is set,
-    /// which the broker sets only when the boot changed since the last record (every grant of that boot is void, so
-    /// losing consumption records cannot let one be redeemed twice); the lenient read is then compacted into a
-    /// fresh generation.
-    pub fn open(dir: &Path, repair: bool) -> io::Result<(Journal, usize)> {
-        let (read, damaged) = match read_state(dir, false) {
+    /// A journal that only a lenient read can read (damaged lines, or a damaged, missing, or outdated snapshot) is
+    /// rebuilt from that read: the lenient read is compacted into a fresh generation, and the count of damaged lines
+    /// (at least 1) is returned for the broker's `journal_repaired` event. A broker that could not open its journal
+    /// would close nothing (D3-01), so damage never stops the open. It still keeps new privileged work fail-closed
+    /// (design 16.3): unless `boot_changed` (every grant of an earlier boot is void, so losing consumption records
+    /// cannot let one be redeemed twice), the rebuilt state refuses new privileged work for the rest of boot `boot_id`
+    /// ([`JournalState::rebuilt_this_boot`]). Only an unreadable folder (an I/O error) fails the open.
+    pub fn open(dir: &Path, boot_changed: bool, boot_id: &str) -> io::Result<(Journal, usize)> {
+        let (mut read, damaged) = match read_state(dir, false) {
             Ok(r) => (r, 0),
-            Err(e) if repair => {
+            Err(e) => {
                 let r = read_state(dir, true).map_err(|_| e)?;
                 let d = r.damaged.max(1);
                 (r, d)
             }
-            Err(e) => return Err(e),
         };
+        if damaged > 0 && !boot_changed {
+            read.state.damaged_boot = Some(boot_id.to_string());
+        }
         let mut j = Journal {
             dir: dir.to_path_buf(),
             file: None,
@@ -1591,6 +1676,7 @@ impl Journal {
             state: read.state,
             healthy: true,
             problem: None,
+            snap_len: 0,
             clock: None,
         };
         // Always start from a clean generation: it folds the cleanup log, drops a torn tail, and proves the
@@ -1690,10 +1776,14 @@ impl Journal {
     /// Compacts when the log grew enough (and prunes what no longer matters).
     pub fn maybe_compact(&mut self, now: &Now, cleanup_lock: impl FnOnce() -> io::Result<Box<dyn std::any::Any>>) {
         let cleanup_big = std::fs::metadata(self.dir.join(CLEANUP_LOG)).is_ok_and(|m| m.len() > COMPACT_BYTES / 4);
+        // A snapshot deleted or changed behind the broker's back is written again from memory (D3-01): until then
+        // the supervisor and the sweep could read only the logs.
+        let snap_changed = std::fs::metadata(self.dir.join(SNAPSHOT)).map_or(true, |m| m.len() != self.snap_len);
         if !self.healthy
             || (self.records_since_compact < COMPACT_RECORDS
                 && self.bytes_since_compact < COMPACT_BYTES
-                && !cleanup_big)
+                && !cleanup_big
+                && !snap_changed)
         {
             return;
         }
@@ -1738,7 +1828,7 @@ impl Journal {
         }
         let mut damaged = 0;
         if let Ok(Some((gen, lines))) = read_log(&path, true, &mut damaged) {
-            if gen == self.gen {
+            if gen == Some(self.gen) {
                 // Re-applying earlier lines is harmless: every record is a fact.
                 for line in lines {
                     self.state.apply(&line.rec);
@@ -1756,7 +1846,7 @@ impl Journal {
         let cleanup = self.dir.join(CLEANUP_LOG);
         let mut damaged = 0;
         if let Ok(Some((gen, lines))) = read_log(&cleanup, true, &mut damaged) {
-            if gen == self.gen {
+            if gen == Some(self.gen) {
                 for line in lines {
                     self.state.apply(&line.rec);
                 }
@@ -1773,6 +1863,7 @@ impl Journal {
         };
         let bytes = serde_json::to_vec(&snap).map_err(io::Error::other)?;
         replace_with(&self.dir.join(SNAPSHOT), &bytes)?;
+        self.snap_len = bytes.len() as u64;
         let mut header = serde_json::to_vec(&Header { gen }).map_err(io::Error::other)?;
         header.push(b'\n');
         replace_with(&self.dir.join(BROKER_LOG), &header)?;
@@ -1812,16 +1903,32 @@ fn append_cleanup_at(dir: &Path, recs: &[Rec], now: &Now) -> io::Result<()> {
     let path = dir.join(CLEANUP_LOG);
     let mut damaged = 0;
     // The header must exist, with the snapshot's generation.
-    let gen = read_snapshot(dir).ok().flatten().map(|s| s.gen).unwrap_or(0);
-    match read_log(&path, true, &mut damaged)? {
-        Some((g, _)) if g == gen => {}
-        Some((g, lines)) if g != gen && !lines.is_empty() => {
-            return Err(io::Error::other("the cleanup log belongs to another generation"));
-        }
-        _ => {
-            let mut header = serde_json::to_vec(&Header { gen }).map_err(io::Error::other)?;
-            header.push(b'\n');
-            replace_with(&path, &header)?;
+    let snap_gen = read_snapshot(dir).ok().flatten().map(|s| s.gen);
+    let fresh_header = |gen: u64| -> io::Result<()> {
+        let mut header = serde_json::to_vec(&Header { gen }).map_err(io::Error::other)?;
+        header.push(b'\n');
+        replace_with(&path, &header)
+    };
+    match (read_log(&path, true, &mut damaged)?, snap_gen) {
+        (Some((Some(g), _)), Some(gen)) if g == gen => {}
+        // Older than the snapshot: a compaction folded its lines into the snapshot and stopped before replacing it
+        // (the caller holds the cleanup lock, so nothing was appended since). A fresh log of the snapshot's
+        // generation loses nothing.
+        (Some((Some(g), _)), Some(gen)) if g < gen => fresh_header(gen)?,
+        (Some((_, lines)), Some(gen)) if lines.is_empty() => fresh_header(gen)?,
+        // Newer than the snapshot, or no readable snapshot at all (D3-01): appended as it is, where the lenient read
+        // (which applies such a log whatever its generation) and the broker (which folds the log of its own
+        // generation) still find the records. Refusing would leave every closure unrecorded.
+        (Some(_), _) => {}
+        (None, Some(gen)) => fresh_header(gen)?,
+        (None, None) => {
+            let mut d = 0;
+            let gen = read_log(&dir.join(BROKER_LOG), true, &mut d)
+                .ok()
+                .flatten()
+                .and_then(|(g, _)| g)
+                .unwrap_or(0);
+            fresh_header(gen)?
         }
     }
     let mut file = open_append(&path)?;
@@ -1849,7 +1956,7 @@ mod tests {
     }
 
     fn open(dir: &Path) -> Journal {
-        Journal::open(dir, false).unwrap().0
+        Journal::open(dir, false, "boot-a").unwrap().0
     }
 
     fn lease(id: &str) -> LeaseOpen {
@@ -2864,16 +2971,175 @@ mod tests {
         f.write_all(b"\n").unwrap();
         drop(f);
         assert!(read_state(&dir, false).is_err());
-        assert!(Journal::open(&dir, false).is_err());
         let lenient = read_state(&dir, true).unwrap();
         assert_eq!(lenient.damaged, 1);
         assert!(lenient.state.is_consumed("g3", ""));
-        // Repair (after a reboot) compacts what could be read.
-        let (j, damaged) = Journal::open(&dir, true).unwrap();
+        // Repair (after a reboot) compacts what could be read; new work may go on.
+        let (j, damaged) = Journal::open(&dir, true, "boot-b").unwrap();
         assert_eq!(damaged, 1);
         assert!(j.state().is_consumed("g3", ""));
+        assert!(j.state().damaged_boot.is_none());
         drop(j);
         assert!(read_state(&dir, false).is_ok());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// D3-01: damage in the same boot no longer stops the open (the broker would close nothing); the rebuilt
+    /// journal refuses new privileged work until the device restarts, across a broker restart too.
+    #[test]
+    fn damage_in_the_same_boot_opens_but_refuses_new_work_until_a_restart() {
+        let dir = test_dir("journal-damage-same-boot");
+        {
+            let mut j = open(&dir);
+            j.append(boot_rec("boot-a")).unwrap();
+            j.append(consume("g1", "n1")).unwrap();
+        }
+        let mut f = OpenOptions::new().append(true).open(dir.join(BROKER_LOG)).unwrap();
+        f.write_all(b"garbage\n").unwrap();
+        f.write_all(&serde_json::to_vec(&Line { n: 9, rec: consume("g3", "n3") }).unwrap()).unwrap();
+        f.write_all(b"\n").unwrap();
+        drop(f);
+        let (mut j, damaged) = Journal::open(&dir, false, "boot-a").unwrap();
+        assert_eq!(damaged, 1);
+        j.append(boot_rec("boot-a")).unwrap();
+        assert!(j.state().rebuilt_this_boot());
+        drop(j);
+        // A broker restart in the same boot reads cleanly and still refuses.
+        let (mut j, damaged) = Journal::open(&dir, false, "boot-a").unwrap();
+        assert_eq!(damaged, 0);
+        j.append(boot_rec("boot-a")).unwrap();
+        assert!(j.state().rebuilt_this_boot());
+        // After a restart of the device it is over.
+        j.append(boot_rec("boot-b")).unwrap();
+        assert!(!j.state().rebuilt_this_boot());
+        let mut later = now();
+        later.boot_id = "boot-b".into();
+        j.records_since_compact = COMPACT_RECORDS;
+        j.maybe_compact(&later, || Ok(Box::new(())));
+        assert!(j.state().damaged_boot.is_none());
+        drop(j);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    fn boot_rec(boot: &str) -> Rec {
+        Rec::Boot {
+            boot_id: boot.into(),
+            wall: now().wall,
+            interrupt_ms: now().interrupt_ms,
+            version: "t".into(),
+        }
+    }
+
+    /// A journal after a compaction (as every broker start makes): `L-old` was opened before it (only in the
+    /// snapshot), `L-new` after it (in `broker.jnl`), and the supervisor appended a step for `L-new`.
+    fn compacted_with_leases(dir: &Path) {
+        let mut j = open(dir);
+        j.append(Rec::LeaseOpen(lease("L-old"))).unwrap();
+        j.records_since_compact = COMPACT_RECORDS;
+        j.maybe_compact(&now(), || Ok(Box::new(())));
+        j.append(boot_rec("boot-a")).unwrap();
+        let mut l = lease("L-new");
+        l.deadline = Deadline::after(&now(), 10);
+        j.append(Rec::LeaseOpen(l)).unwrap();
+        drop(j);
+        append_cleanup_at(
+            dir,
+            &[Rec::LeaseStep {
+                lease_id: "L-new".into(),
+                step: Step::AccountDisabled,
+                actor: Some("supervisor".into()),
+            }],
+            &now(),
+        )
+        .unwrap();
+    }
+
+    /// D3-01: a snapshot deleted or damaged after a compaction no longer stops every lenient read. The leases the logs
+    /// name are still read (and closed when due), the read says `snapshot_lost`, the supervisor can still journal,
+    /// and the broker rebuilds the journal and refuses new work for the rest of the boot.
+    #[test]
+    fn a_lost_or_damaged_snapshot_still_reads_the_logs_and_closes_due_leases() {
+        for damage in ["delete", "corrupt"] {
+            let dir = test_dir(&format!("journal-snap-{damage}"));
+            compacted_with_leases(&dir);
+            match damage {
+                "delete" => std::fs::remove_file(dir.join(SNAPSHOT)).unwrap(),
+                _ => std::fs::write(dir.join(SNAPSHOT), b"{\"gen\": 2, \"upto_n\"").unwrap(),
+            }
+            assert!(read_state(&dir, false).is_err(), "{damage}: a strict read refuses");
+            let r = read_state(&dir, true).unwrap();
+            assert!(r.snapshot_lost, "{damage}");
+            let new = &r.state.leases["L-new"];
+            assert!(new.is_open() && new.has("account_disabled"), "{damage}");
+            assert!(!r.state.leases.contains_key("L-old"), "{damage}: only in the lost snapshot");
+            // The lease is due once past its deadline, whatever the snapshot.
+            let mut later = now();
+            later.wall += 3600;
+            later.interrupt_ms += 3_600_000;
+            assert!(crate::supervisor::due(new, &later, None), "{damage}");
+            // The supervisor's closure records are still written and read back.
+            append_cleanup_at(
+                &dir,
+                &[Rec::LeaseStep {
+                    lease_id: "L-new".into(),
+                    step: Step::AccountDeleted,
+                    actor: Some("supervisor".into()),
+                }],
+                &now(),
+            )
+            .unwrap();
+            let r = read_state(&dir, true).unwrap();
+            assert!(r.state.leases["L-new"].has("account_deleted"), "{damage}");
+            // The broker opens it in the same boot: rebuilt, refusing new work, and readable strictly again.
+            let (mut j, damaged) = Journal::open(&dir, false, "boot-a").unwrap();
+            assert!(damaged >= 1, "{damage}");
+            j.append(boot_rec("boot-a")).unwrap();
+            assert!(j.state().rebuilt_this_boot(), "{damage}");
+            assert!(j.state().leases["L-new"].has("account_deleted"), "{damage}");
+            drop(j);
+            let r = read_state(&dir, false).unwrap();
+            assert!(!r.snapshot_lost && r.state.leases.contains_key("L-new"), "{damage}");
+            std::fs::remove_dir_all(dir).ok();
+        }
+    }
+
+    /// D3-01: a damaged log header or an overlong line no longer stops a lenient read.
+    #[test]
+    fn a_damaged_header_or_an_overlong_line_is_skipped_in_a_lenient_read() {
+        let dir = test_dir("journal-bad-header");
+        compacted_with_leases(&dir);
+        let log = dir.join(BROKER_LOG);
+        let text = std::fs::read(&log).unwrap();
+        let nl = text.iter().position(|b| *b == b'\n').unwrap();
+        let mut bad = b"{\"gen\": oops}".to_vec();
+        bad.extend_from_slice(&text[nl..]);
+        bad.extend(std::iter::repeat_n(b'x', MAX_LINE + 10));
+        bad.push(b'\n');
+        bad.extend(serde_json::to_vec(&Line { n: 50, rec: consume("g9", "n9") }).unwrap());
+        bad.push(b'\n');
+        std::fs::write(&log, bad).unwrap();
+        assert!(read_state(&dir, false).is_err());
+        let r = read_state(&dir, true).unwrap();
+        assert!(r.snapshot_lost && r.damaged >= 2);
+        assert!(r.state.leases.contains_key("L-old") && r.state.leases.contains_key("L-new"));
+        assert!(r.state.is_consumed("g9", ""));
+        assert_eq!(r.last_n, 50);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// D3-01: the broker writes a deleted snapshot again from memory at its next tick.
+    #[test]
+    fn a_deleted_snapshot_is_written_again_by_the_running_broker() {
+        let dir = test_dir("journal-snap-rewrite");
+        let mut j = open(&dir);
+        j.append(Rec::LeaseOpen(lease("L1"))).unwrap();
+        j.maybe_compact(&now(), || Ok(Box::new(())));
+        std::fs::remove_file(dir.join(SNAPSHOT)).unwrap();
+        j.maybe_compact(&now(), || Ok(Box::new(())));
+        assert!(j.healthy());
+        drop(j);
+        let r = read_state(&dir, false).unwrap();
+        assert!(r.state.leases.contains_key("L1"));
         std::fs::remove_dir_all(dir).ok();
     }
 

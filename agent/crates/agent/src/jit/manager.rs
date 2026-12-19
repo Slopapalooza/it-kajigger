@@ -140,6 +140,9 @@ pub struct Manager {
     inner: tokio::sync::Mutex<Inner>,
     sink: StdMutex<Option<Sink>>,
     last_reported: StdMutex<Option<JitInventory>>,
+    /// Why the agent refuses the program that serves the broker's pipe (B-33): another program took the name, so the
+    /// broker is cut off from the server and its own report cannot leave the device.
+    link_refused: StdMutex<Option<String>>,
     /// Only the installed service installs the module (see the remote access manager for why).
     may_install: AtomicBool,
     /// The wall clock at a moment of the monotonic clock: repair times are stored as wall-clock times so they
@@ -216,6 +219,7 @@ impl Manager {
             }),
             sink: StdMutex::new(None),
             last_reported: StdMutex::new(None),
+            link_refused: StdMutex::new(None),
             may_install: AtomicBool::new(true),
             started: (std::time::SystemTime::now(), Instant::now()),
         }
@@ -284,7 +288,11 @@ impl Manager {
             // The agent keeps starting them (a program that stops right after it starts): someone should look.
             Some(SERVICES_KEEP_STOPPING.to_string())
         } else {
-            None
+            self.link_refused
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map(|why| format!("the agent refuses the JIT broker's pipe: {why}"))
         };
         JitInventory {
             installed,
@@ -295,6 +303,20 @@ impl Manager {
             elevation_provider: self.host.elevation_provider_registered(),
             error,
         }
+    }
+
+    /// Records why the agent refuses the program serving the broker's pipe (`None`: linked, or not refused), and
+    /// reports the inventory when that changes (B-33).
+    pub async fn set_link_refused(&self, why: Option<String>) {
+        {
+            let mut held = self.link_refused.lock().unwrap_or_else(|e| e.into_inner());
+            if *held == why {
+                return;
+            }
+            *held = why;
+        }
+        let inner = self.inner.lock().await;
+        self.report(&inner);
     }
 
     /// Sends the inventory section when it differs from what was last sent.

@@ -417,7 +417,18 @@ pub fn swap_binary(_permit: &SystemChange, current: &Path, new: &Path) -> std::i
     }
     std::fs::rename(current, &old)?;
     if let Err(e) = std::fs::rename(new, current) {
-        let _ = std::fs::rename(&old, current);
+        // D3-02: a restore that fails too leaves no binary at `current`; the error says so, and the caller keeps the
+        // recovery task armed (its `PutBack` plan renames `.old` back at the next system start).
+        if let Err(restore) = std::fs::rename(&old, current) {
+            return Err(std::io::Error::new(
+                e.kind(),
+                format!(
+                    "{e}; putting the previous file back failed too ({restore}), so {} is missing and {} holds it",
+                    current.display(),
+                    old.display()
+                ),
+            ));
+        }
         return Err(e);
     }
     Ok(())
@@ -843,7 +854,9 @@ pub async fn handle(core: Arc<Core>, message: UpdateMessage) {
             // This failure is reported right here; nothing is left for the next start to settle.
             core.with_state(|s| s.pending_update = None);
             let paths = core.paths.clone();
-            let _ = tokio::task::spawn_blocking(move || crate::recovery::disarm(&paths)).await;
+            // D3-02: never while the agent binary is missing (a swap whose undo failed): the recovery task's
+            // `PutBack` plan is what renames `<agent>.old` back at the next system start.
+            let _ = tokio::task::spawn_blocking(move || crate::recovery::disarm_if_installed(&paths)).await;
             discard_downloads();
             if is_valid_version(&message.version) {
                 report(&core, &message.version, "failed", &format!("{e:#}"));

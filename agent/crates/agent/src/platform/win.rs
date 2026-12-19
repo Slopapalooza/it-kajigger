@@ -13,10 +13,9 @@ use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::{
     CloseHandle, LocalFree, ERROR_SUCCESS, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE,
 };
-use windows_sys::Win32::Globalization::{GetOEMCP, MultiByteToWideChar};
+use windows_sys::Win32::Globalization::{GetOEMCP, MultiByteToWideChar, WideCharToMultiByte};
 use windows_sys::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW,
-    GetSecurityInfo, SetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
 };
 use windows_sys::Win32::Security::Cryptography::{
     CryptProtectData, CryptUnprotectData, CRYPTPROTECT_LOCAL_MACHINE, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
@@ -591,12 +590,20 @@ pub fn restrict_dir(path: &Path, acl: DirAcl) -> io::Result<()> {
     take_ownership(&dir)
 }
 
+/// Gives a file a DACL of SYSTEM and Administrators only (protected from inheritance). Refuses a link in its place.
+pub fn restrict_file_private(path: &Path) -> io::Result<()> {
+    let file = open_for_security(path, false)?;
+    set_dacl(&file, "D:P(A;;FA;;;SY)(A;;FA;;;BA)")
+}
+
 fn is_sid_string(s: &str) -> bool {
     s.starts_with("S-1-") && s.len() <= 184 && s[2..].bytes().all(|c| c.is_ascii_digit() || c == b'-')
 }
 
 /// SID of a file's owner.
+#[cfg(test)]
 pub fn file_owner_sid(path: &Path) -> io::Result<String> {
+    use windows_sys::Win32::Security::Authorization::GetNamedSecurityInfoW;
     let path_w = wide(path);
     let mut owner: PSID = null_mut();
     let mut sd: PSECURITY_DESCRIPTOR = null_mut();
@@ -1195,6 +1202,13 @@ pub fn open_without_waiting(path: &Path, how: NoWaitOpen) -> io::Result<std::fs:
 /// anything larger than `max_bytes`. The open never waits on an opportunistic
 /// lock the user holds for longer than a moment (see [`open_without_waiting`]).
 pub fn read_untrusted_file(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+    read_untrusted_file_owned(path, max_bytes, false).map(|(data, _)| data)
+}
+
+/// [`read_untrusted_file`], plus the SID of the file's owner read from the same handle (B-11): the account a file
+/// is charged to is the owner of the very file whose content was read, not of whatever the name leads to a moment
+/// later. `with_owner` false skips the owner (an empty string).
+pub fn read_untrusted_file_owned(path: &Path, max_bytes: u64, with_owner: bool) -> io::Result<(Vec<u8>, String)> {
     use std::io::Read;
     let file = open_without_waiting(
         path,
@@ -1223,12 +1237,54 @@ pub fn read_untrusted_file(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
     if size > max_bytes {
         return Err(io::Error::other("file is too large"));
     }
+    let owner = if with_owner { owner_of_handle(handle)? } else { String::new() };
     let mut data = Vec::with_capacity(size as usize);
     file.take(max_bytes + 1).read_to_end(&mut data)?;
     if data.len() as u64 > max_bytes {
         return Err(io::Error::other("file is too large"));
     }
-    Ok(data)
+    Ok((data, owner))
+}
+
+/// The SID of a file's owner, read without waiting for anyone who holds the file (B-08): the open asks for
+/// `READ_CONTROL` only, which no opportunistic lock holds up, and refuses a link in place of the file.
+pub fn file_owner_sid_no_wait(path: &Path) -> io::Result<String> {
+    let file = open_without_waiting(
+        path,
+        NoWaitOpen {
+            access: READ_CONTROL,
+            share: FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            folders: false,
+            as_itself: true,
+            patience: std::time::Duration::from_millis(200),
+        },
+    )?;
+    owner_of_handle(std::os::windows::io::AsRawHandle::as_raw_handle(&file) as HANDLE)
+}
+
+/// The SID of the owner of an open file (the handle needs `READ_CONTROL`, which `GENERIC_READ` includes).
+fn owner_of_handle(handle: HANDLE) -> io::Result<String> {
+    let mut owner: PSID = null_mut();
+    let mut sd: PSECURITY_DESCRIPTOR = null_mut();
+    // SAFETY: `owner` points into `sd`, which is freed after the SID is copied to a string.
+    unsafe {
+        let status = GetSecurityInfo(
+            handle,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut sd,
+        );
+        if status != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
+        let result = sid_to_string(owner);
+        LocalFree(sd);
+        result
+    }
 }
 
 /// A text that identifies one file as it is now: volume, file record, size, and time of the last
@@ -1629,6 +1685,33 @@ pub fn system_dir() -> PathBuf {
 
 // -------------------------------------------------------------- processes
 
+/// Ends process `pid` only when its image path, read from the same handle that ends it, satisfies `matches` (D3-13: a
+/// PID listed earlier may have been reused by an unrelated process since). Returns whether it was ended.
+pub fn kill_process_if(pid: u32, matches: impl Fn(&Path) -> bool) -> io::Result<bool> {
+    use windows_sys::Win32::System::Threading::{QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION};
+    // SAFETY: the handle is wrapped and closed by `Handle`; the buffer length is passed in characters.
+    unsafe {
+        let handle = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let handle = Handle(handle);
+        let mut buffer = vec![0u16; 32_768];
+        let mut len = buffer.len() as u32;
+        if QueryFullProcessImageNameW(handle.raw(), 0, buffer.as_mut_ptr(), &mut len) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let path = PathBuf::from(String::from_utf16_lossy(&buffer[..len as usize]));
+        if !matches(&path) {
+            return Ok(false);
+        }
+        if TerminateProcess(handle.raw(), 1) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(true)
+    }
+}
+
 pub fn kill_process(pid: u32) -> io::Result<()> {
     // SAFETY: the handle is wrapped and closed by `Handle`.
     let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
@@ -1644,6 +1727,45 @@ pub fn kill_process(pid: u32) -> io::Result<()> {
 }
 
 // ------------------------------------------------------------------- text
+
+/// Encodes text in the OEM code page, the one cmd.exe reads a batch file in under the service (D3-05). `None` when a
+/// character has no exact form in it (no best-fit replacement, no default character).
+pub fn encode_oem(text: &str) -> Option<Vec<u8>> {
+    /// `WC_NO_BEST_FIT_CHARS`.
+    const NO_BEST_FIT: u32 = 0x400;
+    if text.is_ascii() {
+        return Some(text.as_bytes().to_vec());
+    }
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    let len = i32::try_from(wide.len()).ok()?;
+    // SAFETY: both calls are given the exact lengths of the buffers they use; `used` outlives them.
+    unsafe {
+        let cp = GetOEMCP();
+        if cp == 65001 {
+            // The machine runs with UTF-8 as its code page.
+            return Some(text.as_bytes().to_vec());
+        }
+        let mut used = 0i32;
+        let needed = WideCharToMultiByte(cp, NO_BEST_FIT, wide.as_ptr(), len, null_mut(), 0, null(), &mut used);
+        if needed <= 0 || used != 0 {
+            return None;
+        }
+        let mut out = vec![0u8; needed as usize];
+        let written =
+            WideCharToMultiByte(cp, NO_BEST_FIT, wide.as_ptr(), len, out.as_mut_ptr(), needed, null(), &mut used);
+        if written <= 0 || used != 0 {
+            return None;
+        }
+        out.truncate(written as usize);
+        Some(out)
+    }
+}
+
+/// The OEM code page's number (for messages).
+pub fn oem_code_page() -> u32 {
+    // SAFETY: no arguments.
+    unsafe { GetOEMCP() }
+}
 
 /// Decodes console output written in the OEM code page.
 pub fn decode_oem(bytes: &[u8]) -> String {
@@ -1903,6 +2025,22 @@ pub(crate) mod test_oplock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_process_is_ended_only_when_its_image_still_matches() {
+        let mut child = std::process::Command::new(system_dir().join("ping.exe"))
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("start");
+        let pid = child.id();
+        let ping = |p: &Path| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("ping.exe"));
+        assert!(!kill_process_if(pid, |p| !ping(p)).expect("open"), "another image is left alone");
+        assert!(child.try_wait().expect("wait").is_none(), "still running");
+        assert!(kill_process_if(pid, ping).expect("open"));
+        let status = child.wait().expect("wait");
+        assert!(!status.success());
+    }
 
     #[test]
     fn network_counters_are_available() {

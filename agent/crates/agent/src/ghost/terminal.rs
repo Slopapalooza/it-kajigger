@@ -572,11 +572,21 @@ fn image_name(pid: u32) -> String {
     }
 }
 
-fn end_process(pid: u32) -> bool {
-    // SAFETY: the handle is wrapped and closed.
+/// Ends process `pid` only if it is still in `job`, checked on the same handle that ends it (D3-13): the PID was
+/// listed earlier, and by now it may belong to an unrelated process that reused the number.
+fn end_process_in_job(pid: u32, job: &Handle) -> bool {
+    use windows_sys::Win32::System::JobObjects::IsProcessInJob;
+    // SAFETY: the handle is wrapped and closed; `in_job` outlives the call.
     unsafe {
-        let process = Handle(OpenProcess(PROCESS_TERMINATE, 0, pid));
-        process.is_valid() && TerminateProcess(process.raw(), 1) != 0
+        let process = Handle(OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid));
+        if !process.is_valid() {
+            return false;
+        }
+        let mut in_job = 0;
+        if IsProcessInJob(process.raw(), job.raw(), &mut in_job) == 0 || in_job == 0 {
+            return false;
+        }
+        TerminateProcess(process.raw(), 1) != 0
     }
 }
 
@@ -728,7 +738,7 @@ impl Terminal {
                         visible_window_pids()
                             .into_iter()
                             .filter(|pid| in_job.contains(pid))
-                            .map(|pid| (image_name(pid), end_process(pid)))
+                            .map(|pid| (image_name(pid), end_process_in_job(pid, &t.job)))
                             .collect::<Vec<_>>()
                     })
                     .await

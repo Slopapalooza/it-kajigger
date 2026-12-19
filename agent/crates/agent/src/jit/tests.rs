@@ -1248,3 +1248,25 @@ mod wiring {
         testing::cleanup(&core);
     }
 }
+
+/// B-33: a program that took the broker's pipe is reported in the inventory, and the report clears once the agent
+/// links to the broker again.
+#[tokio::test(start_paused = true)]
+async fn a_refused_broker_pipe_is_reported() {
+    let rig = Rig::new(false);
+    let policy = rig.policy("0.1.22", false);
+    rig.manager.reconcile(&policy, true).await;
+    assert_eq!(rig.last().error, None);
+    rig.manager
+        .set_link_refused(Some("the agent pipe is served by C:\\Users\\x\\a.exe (process 42)".into()))
+        .await;
+    let error = rig.last().error.expect("error");
+    assert!(error.contains("refuses the JIT broker's pipe") && error.contains("process 42"), "{error}");
+    let count = rig.reports.lock().expect("reports").len();
+    rig.manager
+        .set_link_refused(Some("the agent pipe is served by C:\\Users\\x\\a.exe (process 42)".into()))
+        .await;
+    assert_eq!(rig.reports.lock().expect("reports").len(), count, "reported once");
+    rig.manager.set_link_refused(None).await;
+    assert_eq!(rig.last().error, None);
+}

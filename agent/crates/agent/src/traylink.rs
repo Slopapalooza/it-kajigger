@@ -24,9 +24,9 @@ const MAX_PER_USER: usize = 4;
 /// Connections that have not said hello yet.
 #[cfg_attr(not(windows), allow(dead_code))]
 const MAX_HANDSHAKES: usize = 16;
-/// How long a new connection has to say hello.
+/// How long a new connection has to say hello. A tray sends it at once (B-12).
 #[cfg_attr(not(windows), allow(dead_code))]
-const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+const HELLO_TIMEOUT: Duration = Duration::from_secs(3);
 /// How long writing one request to a tray may take.
 #[cfg_attr(not(windows), allow(dead_code))]
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -35,6 +35,47 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_UNASKED_FRAMES: u32 = 20;
 /// Requests waiting to be written to one tray.
 const QUEUE: usize = 16;
+
+/// Connections that have not said hello yet (B-12). The client is known only after its first frame, so the slots
+/// are shared by all users; when they are full, the oldest is told to hang up and the new one gets its slot, so
+/// connections that say nothing cannot keep every tray out.
+#[derive(Default)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) struct Handshakes {
+    inner: Mutex<(u64, std::collections::VecDeque<(u64, std::sync::Arc<tokio::sync::Notify>)>)>,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl Handshakes {
+    fn lock(&self) -> MutexGuard<'_, (u64, std::collections::VecDeque<(u64, std::sync::Arc<tokio::sync::Notify>)>)> {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.lock().1.len()
+    }
+
+    /// A slot for a new connection, and what tells it to hang up. Takes the oldest connection's slot when all are
+    /// taken.
+    pub(crate) fn admit(&self) -> (u64, std::sync::Arc<tokio::sync::Notify>) {
+        let mut g = self.lock();
+        while g.1.len() >= MAX_HANDSHAKES {
+            if let Some((_, oldest)) = g.1.pop_front() {
+                oldest.notify_one();
+            }
+        }
+        g.0 += 1;
+        let id = g.0;
+        let hang_up = std::sync::Arc::new(tokio::sync::Notify::new());
+        g.1.push_back((id, hang_up.clone()));
+        (id, hang_up)
+    }
+
+    /// The connection said hello, or is gone.
+    pub(crate) fn done(&self, id: u64) {
+        self.lock().1.retain(|(i, _)| *i != id);
+    }
+}
 
 /// A connected tray helper.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -266,7 +307,6 @@ mod server {
     use std::ffi::c_void;
     use std::io;
     use std::ptr::{null, null_mut};
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -354,11 +394,11 @@ mod server {
     /// earlier agent is still stopping) it tries again every 30 seconds; trays refuse a pipe that is not served by
     /// SYSTEM, so whoever holds the name learns nothing.
     pub async fn run(core: Arc<Core>) {
-        let handshakes = Arc::new(AtomicUsize::new(0));
+        let handshakes = Arc::new(Handshakes::default());
         loop {
             // A name with no instance of ours could have been taken meanwhile: the first instance makes sure it
             // was not.
-            let first = hub().connections() == 0 && handshakes.load(Ordering::Relaxed) == 0;
+            let first = hub().connections() == 0 && handshakes.len() == 0;
             if let Err(e) = serve(PIPE_NAME, &core.stop, &handshakes, first).await {
                 log::warn!(target: "tray", "the tray link pipe could not be served: {e}");
             }
@@ -374,7 +414,7 @@ mod server {
     pub(super) async fn serve(
         name: &str,
         stop: &CancelFlag,
-        handshakes: &Arc<AtomicUsize>,
+        handshakes: &Arc<Handshakes>,
         first: bool,
     ) -> io::Result<()> {
         let mut server = create(name, first)?;
@@ -387,15 +427,16 @@ mod server {
             // The connected instance is handed off before the next one is made, so a failure to make it does not
             // drop a tray that has just connected.
             let pipe = server;
-            if handshakes.load(Ordering::Relaxed) >= MAX_HANDSHAKES || hub().connections() >= MAX_CONNECTIONS {
+            if hub().connections() >= MAX_CONNECTIONS {
                 log::debug!(target: "tray", "a tray link connection was refused: too many connections");
                 drop(pipe);
             } else {
-                handshakes.fetch_add(1, Ordering::Relaxed);
+                // When all handshake slots are taken, the oldest connection that has not said hello is dropped.
+                let (slot, hang_up) = handshakes.admit();
                 let stop = stop.clone();
                 let handshakes = handshakes.clone();
                 tokio::spawn(async move {
-                    connection(stop, pipe, handshakes).await;
+                    connection(stop, pipe, handshakes, slot, hang_up).await;
                 });
             }
             server = create(name, false)?;
@@ -411,8 +452,20 @@ mod server {
         Ok(body)
     }
 
-    async fn connection(stop: CancelFlag, mut pipe: NamedPipeServer, handshakes: Arc<AtomicUsize>) {
-        let hello = tokio::time::timeout(HELLO_TIMEOUT, read_body(&mut pipe)).await;
+    async fn connection(
+        stop: CancelFlag,
+        mut pipe: NamedPipeServer,
+        handshakes: Arc<Handshakes>,
+        slot: u64,
+        hang_up: Arc<tokio::sync::Notify>,
+    ) {
+        let hello = tokio::select! {
+            r = tokio::time::timeout(HELLO_TIMEOUT, read_body(&mut pipe)) => r,
+            _ = hang_up.notified() => {
+                log::debug!(target: "tray", "a tray link connection was dropped: newer connections took its place");
+                return;
+            }
+        };
         let identified = match hello {
             Ok(Ok(body)) => match decode::<TrayToAgent>(&body) {
                 Ok(TrayToAgent::Hello { version, features }) => {
@@ -427,7 +480,7 @@ mod server {
             Ok(Err(e)) => Err(e),
             Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, "no hello in time")),
         };
-        handshakes.fetch_sub(1, Ordering::Relaxed);
+        handshakes.done(slot);
         let (sid, user, session, version, features) = match identified {
             Ok(v) => v,
             Err(e) => {
@@ -721,11 +774,30 @@ mod tests {
         );
         assert!(rx.try_recv().is_err());
     }
+
+    /// B-12: connections that say nothing cannot keep a new one out; the oldest gives up its slot.
+    #[tokio::test]
+    async fn a_new_connection_takes_the_slot_of_the_oldest_silent_one() {
+        let slots = Handshakes::default();
+        let admitted: Vec<_> = (0..MAX_HANDSHAKES).map(|_| slots.admit()).collect();
+        assert_eq!(slots.len(), MAX_HANDSHAKES);
+        let (newest, _) = slots.admit();
+        assert_eq!(slots.len(), MAX_HANDSHAKES, "the slots stay bounded");
+        tokio::time::timeout(Duration::from_millis(100), admitted[0].1.notified())
+            .await
+            .expect("the oldest is told to hang up");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), admitted[1].1.notified()).await.is_err(),
+            "the others keep their slots"
+        );
+        slots.done(newest);
+        slots.done(admitted[1].0);
+        assert_eq!(slots.len(), MAX_HANDSHAKES - 2);
+    }
 }
 
 #[cfg(all(test, windows))]
 mod pipe_tests {
-    use std::sync::atomic::AtomicUsize;
     use std::sync::Arc;
 
     use kajigger_common::traylink::{
@@ -872,7 +944,7 @@ mod pipe_tests {
         let stop = CancelFlag::new();
         let server = {
             let (name, stop) = (name.clone(), stop.clone());
-            tokio::spawn(async move { serve(&name, &stop, &Arc::new(AtomicUsize::new(0)), true).await })
+            tokio::spawn(async move { serve(&name, &stop, &Arc::new(Handshakes::default()), true).await })
         };
         let mut client = loop {
             match open_raw(&name, CLIENT_ACCESS) {
@@ -961,13 +1033,13 @@ mod pipe_tests {
         let stop = CancelFlag::new();
         let first = {
             let (name, stop) = (name.clone(), stop.clone());
-            tokio::spawn(async move { serve(&name, &stop, &Arc::new(AtomicUsize::new(0)), true).await })
+            tokio::spawn(async move { serve(&name, &stop, &Arc::new(Handshakes::default()), true).await })
         };
         while open_raw(&name, CLIENT_ACCESS).is_err() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         // Whoever comes second (a program that wants the trays to talk to it) gets nothing.
-        let second = serve(&name, &CancelFlag::new(), &Arc::new(AtomicUsize::new(0)), true).await;
+        let second = serve(&name, &CancelFlag::new(), &Arc::new(Handshakes::default()), true).await;
         assert!(second.is_err());
         stop.cancel();
         first.await.unwrap().unwrap();

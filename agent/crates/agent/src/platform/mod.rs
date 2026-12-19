@@ -83,14 +83,39 @@ pub fn arch() -> &'static str {
 
 #[cfg(windows)]
 pub use win::{
-    check_trusted_folder, delete_on_reboot, ensure_account_folders, file_owner_sid, grant_file_to_sid, is_elevated,
-    is_system, kill_process, last_user, machine_id, network_totals, on_fixed_drive, protect, read_untrusted_file,
-    reboot_pending, restrict_dir, time_zone, trusted_program_path, unprotect, user_sessions,
+    check_trusted_folder, delete_on_reboot, ensure_account_folders, file_owner_sid_no_wait, grant_file_to_sid, is_elevated,
+    is_system, kill_process, kill_process_if, last_user, machine_id, network_totals, on_fixed_drive, protect, read_untrusted_file, read_untrusted_file_owned,
+    reboot_pending, restrict_dir, restrict_file_private, time_zone, trusted_program_path, unprotect, user_sessions,
 };
+
+/// Only tests read a file's owner by its name now: the agent reads it from the handle it read the file through.
+#[cfg(all(windows, test))]
+pub use win::file_owner_sid;
 
 #[cfg(windows)]
 pub fn decode_console(bytes: &[u8]) -> String {
     win::decode_oem(bytes)
+}
+
+/// Text in the console's (OEM) code page, as cmd.exe reads a batch file; `None` when a character has no form there.
+#[cfg(windows)]
+pub fn encode_console(text: &str) -> Option<Vec<u8>> {
+    win::encode_oem(text)
+}
+
+#[cfg(windows)]
+pub fn console_code_page() -> u32 {
+    win::oem_code_page()
+}
+
+#[cfg(not(windows))]
+pub fn encode_console(text: &str) -> Option<Vec<u8>> {
+    Some(text.as_bytes().to_vec())
+}
+
+#[cfg(not(windows))]
+pub fn console_code_page() -> u32 {
+    65001
 }
 
 #[cfg(windows)]
@@ -171,11 +196,20 @@ mod other {
     pub fn restrict_dir(_path: &Path, _acl: DirAcl) -> io::Result<()> {
         unsupported()
     }
+    pub fn restrict_file_private(_path: &Path) -> io::Result<()> {
+        unsupported()
+    }
     pub fn file_owner_sid(_path: &Path) -> io::Result<String> {
+        unsupported()
+    }
+    pub fn file_owner_sid_no_wait(_path: &Path) -> io::Result<String> {
         unsupported()
     }
     pub fn grant_file_to_sid(_path: &Path, _sid: &str, _allow_delete: bool) -> io::Result<()> {
         unsupported()
+    }
+    pub fn read_untrusted_file_owned(path: &Path, max_bytes: u64, _with_owner: bool) -> io::Result<(Vec<u8>, String)> {
+        read_untrusted_file(path, max_bytes).map(|d| (d, "local".to_string()))
     }
     pub fn read_untrusted_file(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
         let meta = std::fs::symlink_metadata(path)?;

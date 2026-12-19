@@ -7,6 +7,9 @@
 //! The agent runs as SYSTEM and per-user uninstall keys are writable by their user, so `DisplayIcon` is untrusted:
 //! only local files on fixed drives with an `.exe`, `.dll`, or `.ico` extension are opened, as resources only
 //! (no code from them runs), and network paths are refused so a crafted key cannot make SYSTEM sign in to a share.
+//! Only files that pass the trusted-program check are drawn (B-17): Windows parses the file's resources inside the
+//! service, so a file whose content a user controls would put that parser between the user and SYSTEM. Programs
+//! installed into a user's own folders have no icon.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -239,6 +242,8 @@ pub fn resolve(sources: &[IconSource]) -> HashMap<IconSource, String> {
                 let lower = source.path.to_ascii_lowercase();
                 if !(lower.ends_with(".exe") || lower.ends_with(".dll")) && stamp.len > MAX_ICO_BYTES {
                     None
+                } else if !trusted_icon_file(&source.path) {
+                    None
                 } else {
                     platform::draw(source)
                         .and_then(|(w, h, bgra)| encode_png(w, h, &bgra))
@@ -270,6 +275,12 @@ pub fn resolve(sources: &[IconSource]) -> HashMap<IconSource, String> {
     fresh_pngs.retain(|h, _| used.contains(h));
     c.pngs = fresh_pngs;
     out
+}
+
+/// Whether only administrators (and the system) can change the file and the folders above it, so its content is
+/// not a user's (B-17). The check runs while the file is pinned, and a file in such a folder cannot be swapped.
+fn trusted_icon_file(path: &str) -> bool {
+    crate::platform::trusted_program_path(std::path::Path::new(path)).is_ok()
 }
 
 /// The PNG for a hash from the last scan.
@@ -733,6 +744,14 @@ mod tests {
         assert!(png(hash).is_some());
         // Drawn again from the cache: same hash.
         assert_eq!(resolve(std::slice::from_ref(&source)).get(&source), Some(hash));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn icons_come_only_from_files_users_cannot_change() {
+        let windir = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        assert!(trusted_icon_file(&format!(r"{windir}\explorer.exe")));
+        assert!(!trusted_icon_file(&format!(r"{windir}\no-such-program-{}.exe", uuid::Uuid::new_v4().as_simple())));
     }
 
     #[test]

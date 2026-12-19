@@ -78,6 +78,38 @@ pub fn license_dir(choco: &Path) -> Option<PathBuf> {
     Some(root.join("license"))
 }
 
+/// Chocolatey's configuration folder (`<root>\config`, beside the license folder), where `choco source add` keeps
+/// source passwords, protected only with machine-wide DPAPI that any local user can undo.
+pub fn config_dir(choco: &Path) -> Option<PathBuf> {
+    Some(license_dir(choco)?.parent()?.join("config"))
+}
+
+/// Whether settings hold a source password or user name.
+pub fn has_credentials(s: &ChocoSettings) -> bool {
+    s.sources.iter().any(|x| !x.password.is_empty() || !x.username.is_empty())
+}
+
+/// Closes Chocolatey's configuration to everyone but SYSTEM and Administrators (B-15): the folder (protected, so the
+/// file Chocolatey writes next inherits the same rules) and `chocolatey.config` in it. Ordinary users then cannot read
+/// the source passwords; Chocolatey run by an ordinary user can no longer read its configuration either. Applied each
+/// time settings with credentials come with a job, so a Chocolatey upgrade that reset the rules is closed again.
+fn close_config(choco: &Path) -> Result<(), String> {
+    let dir = config_dir(choco).ok_or("Chocolatey's folder was not found")?;
+    let root = dir.parent().ok_or("Chocolatey's folder was not found")?;
+    crate::platform::check_trusted_folder(root).map_err(|e| format!("Chocolatey's folder is not trusted: {e}"))?;
+    if !dir.exists() {
+        return Ok(());
+    }
+    crate::platform::restrict_dir(&dir, crate::platform::DirAcl::Private)
+        .map_err(|e| format!("Chocolatey's configuration folder could not be closed to users: {e}"))?;
+    let file = dir.join("chocolatey.config");
+    if file.exists() {
+        crate::platform::restrict_file_private(&file)
+            .map_err(|e| format!("Chocolatey's configuration could not be closed to users: {e}"))?;
+    }
+    Ok(())
+}
+
 /// `choco source add`, which also updates a source of that name.
 pub fn source_add_command(_permit: &SystemChange, choco: &Path, s: &ChocoSourceSetting) -> Command {
     let mut cmd = Command::new(choco).args([
@@ -156,6 +188,9 @@ pub async fn apply(ctx: &JobCtx, permit: &SystemChange, choco: &Path, s: &ChocoS
         s.license.is_empty() || std::fs::read(&license_path).ok().as_deref() == Some(s.license.as_bytes());
     let digest = digest(s);
     if applied.digest == digest && license_in_place {
+        if has_credentials(s) {
+            close_config(choco)?;
+        }
         return Ok(());
     }
 
@@ -214,6 +249,11 @@ pub async fn apply(ctx: &JobCtx, permit: &SystemChange, choco: &Path, s: &ChocoS
         &format!("{verb} Chocolatey's community repository"),
     )
     .await?;
+    if has_credentials(s) {
+        close_config(choco)?;
+        ctx.reporter
+            .line("Chocolatey's configuration, which holds the source password, is readable by administrators only.");
+    }
     if !s.sources.is_empty() || !s.community {
         ctx.reporter.line(&format!(
             "Chocolatey package sources set: {}{}.",
@@ -303,6 +343,21 @@ mod tests {
             license_dir(Path::new(r"C:\ProgramData\chocolatey\bin\choco.exe")),
             Some(PathBuf::from(r"C:\ProgramData\chocolatey\license"))
         );
+    }
+
+    #[test]
+    fn the_configuration_is_closed_only_for_settings_with_credentials() {
+        assert_eq!(
+            config_dir(Path::new(r"C:\ProgramData\chocolatey\bin\choco.exe")),
+            Some(PathBuf::from(r"C:\ProgramData\chocolatey\config"))
+        );
+        let mut s = settings(vec![src("feed", "https://example.invalid/")]);
+        assert!(!has_credentials(&s));
+        s.sources[0].password = "p".into();
+        assert!(has_credentials(&s));
+        s.sources[0].password.clear();
+        s.sources[0].username = "u".into();
+        assert!(has_credentials(&s));
     }
 
     #[test]

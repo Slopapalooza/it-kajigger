@@ -31,6 +31,10 @@ const BROKER_GONE_S: u64 = 90;
 const BROKER_MARGIN_S: u64 = 30;
 /// How many never-closed leases the supervisor closes at the same time.
 const PARALLEL_CLOSURES: usize = 8;
+/// D3-01: how long the journal may stay unreadable, or readable only without its snapshot, before the supervisor
+/// reconciles product accounts by their registry markers ([`orphans`]), and how often it does so after that. A broker
+/// that runs writes a lost snapshot again within seconds, so this waits for damage that stays.
+const JOURNAL_TROUBLE_S: u64 = 60;
 
 /// Appends to `cleanup.jnl` from this process, one at a time (closures run in parallel threads).
 static APPEND: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -63,6 +67,7 @@ pub fn run(events: Receiver<ServiceEvent>) -> anyhow::Result<()> {
     let mut broker_gone_since: Option<u64> = None;
     let mut retries = Retries::default();
     let mut tick: u64 = 0;
+    let mut trouble = Trouble::default();
     loop {
         // The broker's state every second (a killed broker is noticed within a second); a pass over the journal
         // every 5 seconds while the broker runs, every second while it is gone.
@@ -80,8 +85,20 @@ pub fn run(events: Receiver<ServiceEvent>) -> anyhow::Result<()> {
         }
         if gone || tick.is_multiple_of(5) {
             let gone_s = broker_gone_since.map(|t| now.interrupt_ms.saturating_sub(t) / 1000);
-            if let Err(e) = enforce(&paths, &now, gone_s, "supervisor", Some(&mut retries)) {
-                log::warn!("supervisor pass: {e:#}");
+            let intact = match enforce(&paths, &now, gone_s, "supervisor", Some(&mut retries)) {
+                Ok(intact) => intact,
+                Err(e) => {
+                    log::warn!("supervisor pass: {e:#}");
+                    false
+                }
+            };
+            if trouble.observe(intact, now.interrupt_ms) {
+                log::warn!(
+                    "supervisor: the journal has been unreadable or damaged for {JOURNAL_TROUBLE_S} s; reconciling product accounts by their markers"
+                );
+                if let Err(e) = orphans(&paths, &now) {
+                    log::warn!("supervisor: orphan reconciliation: {e:#}");
+                }
             }
         }
         tick += 1;
@@ -144,7 +161,32 @@ fn gone_soon(l: &LeaseView) -> bool {
     }
 }
 
-/// One pass: close every lease that is due, under the cleanup lock.
+/// D3-01: when the supervisor falls back to [`orphans`] (pure): once the journal has stayed unreadable or damaged for
+/// [`JOURNAL_TROUBLE_S`], and then at most that often while it stays so.
+#[derive(Default)]
+pub struct Trouble {
+    since_ms: Option<u64>,
+    last_run_ms: Option<u64>,
+}
+
+impl Trouble {
+    /// Records one pass (`intact`: the journal was read whole) and says whether to reconcile now.
+    pub fn observe(&mut self, intact: bool, now_ms: u64) -> bool {
+        if intact {
+            *self = Trouble::default();
+            return false;
+        }
+        let since = *self.since_ms.get_or_insert(now_ms);
+        let window = JOURNAL_TROUBLE_S * 1000;
+        let due = now_ms.saturating_sub(since) >= window
+            && self.last_run_ms.is_none_or(|t| now_ms.saturating_sub(t) >= window);
+        if due {
+            self.last_run_ms = Some(now_ms);
+        }
+        due
+    }
+}
+
 /// When the supervisor tries a lease in cleanup pending again: at least a minute apart, doubling up to an hour.
 #[derive(Default)]
 pub struct Retries {
@@ -168,14 +210,17 @@ impl Retries {
 }
 
 /// One pass: close every lease that is due (and, with `retries`, whose retry time came), under the cleanup lock.
+/// Returns whether the journal was read whole: false when it had damaged lines or was read without its snapshot
+/// (D3-01; the leases it still names are closed all the same, and the caller reconciles the rest by their markers).
 pub fn enforce(
     paths: &Paths,
     now: &Now,
     broker_gone_s: Option<u64>,
     actor: &str,
     retries: Option<&mut Retries>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     let read = journal::read_state(&paths.journal, true)?;
+    let intact = read.damaged == 0 && !read.snapshot_lost;
     let ready = |l: &LeaseView, r: &Option<&mut Retries>| {
         r.as_ref().is_none_or(|r| r.ready(&l.open.lease_id, now.interrupt_ms))
     };
@@ -184,7 +229,7 @@ pub fn enforce(
         .open_leases()
         .any(|l| due(l, now, broker_gone_s) && ready(l, &retries));
     if !any {
-        return Ok(());
+        return Ok(intact);
     }
     // Waits for the broker if it is closing something itself; every step is idempotent.
     let _lock = sys::fs::lock_file(&paths.cleanup_lock(), true, true)?;
@@ -228,7 +273,7 @@ pub fn enforce(
             }
         }
     }
-    Ok(())
+    Ok(intact)
 }
 
 /// The records worth writing (pure): a step already recorded, a second `closing`, or the same cleanup-pending
@@ -433,9 +478,13 @@ pub fn sweep() -> i32 {
     // The sweep cannot tell how long the broker has been gone; when it is not running, treat it as gone long enough.
     let gone = broker_gone(broker_state).then_some(u64::MAX);
     let mut code = 0;
-    if let Err(e) = enforce(&paths, &now, gone, "sweep", None) {
-        log::warn!("sweep: {e:#}");
-        code = 1;
+    match enforce(&paths, &now, gone, "sweep", None) {
+        Ok(true) => {}
+        Ok(false) => log::warn!("sweep: the journal is damaged; product accounts are reconciled by their markers"),
+        Err(e) => {
+            log::warn!("sweep: {e:#}");
+            code = 1;
+        }
     }
     if let Err(e) = orphans(&paths, &now) {
         log::warn!("sweep: orphan reconciliation: {e:#}");
@@ -451,9 +500,23 @@ pub fn sweep() -> i32 {
 /// the registry marker names its SID (or, for a crash between creation and the record, when the journal listed its
 /// name with this comment before creating it and the marker names the same lease). Any other `itkjjit_` account is
 /// reported and left alone. Lease tasks of closed leases and markers without an account are removed.
+///
+/// D3-01: a journal that cannot be read at all does not stop this. The registry marker proves an account's SID on its
+/// own, so every account a marker proves is closed (fail closed: an open lease the journal could not show is ended
+/// early rather than left open); tasks and markers are left alone until the journal can be read.
 pub(crate) fn orphans(paths: &Paths, now: &Now) -> anyhow::Result<()> {
-    let read = journal::read_state(&paths.journal, true)?;
-    let state = &read.state;
+    let read = journal::read_state(&paths.journal, true);
+    let markers_only = read.is_err();
+    if let Err(e) = &read {
+        log::warn!("orphan reconciliation without the journal ({e}): every account a product marker proves is closed");
+    }
+    let read_again = || -> anyhow::Result<journal::JournalState> {
+        if markers_only {
+            return Ok(journal::JournalState::default());
+        }
+        Ok(journal::read_state(&paths.journal, true)?.state)
+    };
+    let state = &read.map(|r| r.state).unwrap_or_default();
     let users = sys::accounts::list()?;
     let mut notes = Vec::new();
     for u in users
@@ -486,16 +549,15 @@ pub(crate) fn orphans(paths: &Paths, now: &Now) -> anyhow::Result<()> {
         }
         let _lock = sys::fs::lock_file(&paths.cleanup_lock(), true, true)?;
         // Read again under the lock right before deleting: the broker or the supervisor may have acted meanwhile.
-        let fresh = journal::read_state(&paths.journal, true)?;
+        let fresh = read_again()?;
         let again = provable_lease(
-            &fresh.state,
+            &fresh,
             &u.name,
             u.sid.as_deref(),
             &u.comment,
             marker.as_ref().map(|(l, s)| (l.as_str(), s.as_deref())),
         );
         let still_live = fresh
-            .state
             .leases
             .get(&lease_id)
             .is_some_and(|l| l.is_open() && !due(l, now, None));
@@ -506,10 +568,9 @@ pub(crate) fn orphans(paths: &Paths, now: &Now) -> anyhow::Result<()> {
         if again.as_deref() != Some(lease_id.as_str()) || still_live || !same_account {
             continue;
         }
-        let lease = fresh.state.leases.get(&lease_id);
+        let lease = fresh.leases.get(&lease_id);
         // Proven only by the registry marker while its comment no longer names that lease: someone changed it.
         let marker_only = fresh
-            .state
             .leases
             .values()
             .all(|l| l.account_sid.as_deref() != u.sid.as_deref())
@@ -585,6 +646,9 @@ pub(crate) fn orphans(paths: &Paths, now: &Now) -> anyhow::Result<()> {
             outcome.log_verdict("sweep", &lease_id);
         }
         let _ = journal::append_cleanup(&paths.journal, &recs);
+    }
+    if markers_only {
+        return Ok(());
     }
     // Lease tasks whose lease is closed (or unknown and long past).
     for id in sys::tasks::lease_tasks().unwrap_or_default() {
@@ -791,6 +855,20 @@ mod tests {
         assert!(broker_gone(SvcState::StartPending));
         assert!(!broker_gone(SvcState::Running));
         assert!(!broker_gone(SvcState::Other));
+    }
+
+    #[test]
+    fn markers_reconcile_only_after_the_journal_stays_damaged() {
+        let mut t = Trouble::default();
+        assert!(!t.observe(false, 1_000));
+        assert!(!t.observe(false, 30_000));
+        assert!(t.observe(false, 61_000));
+        assert!(!t.observe(false, 62_000), "at most once a minute");
+        assert!(t.observe(false, 121_000));
+        // An intact read starts over.
+        assert!(!t.observe(true, 122_000));
+        assert!(!t.observe(false, 123_000));
+        assert!(!t.observe(false, 150_000));
     }
 
     #[test]

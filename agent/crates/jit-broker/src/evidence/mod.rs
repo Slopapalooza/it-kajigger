@@ -342,15 +342,18 @@ pub fn collect(input: &EvidenceInput) -> Result<Collected, EvidenceError> {
     })
 }
 
+/// What the requester hears when the file is missing or SYSTEM cannot open it: one answer for both (B-34), so a
+/// request cannot test whether a file exists in a folder the requester cannot read.
+pub const NOT_OPENED: &str = "The file was not found or could not be opened.";
+
 /// Opens the requested file for [`collect`]: read access, read sharing only, the file itself when it is a link,
 /// never waiting on an oplock.
 fn open_artifact(path: &Path) -> Result<File, EvidenceError> {
     win::open_without_waiting(path, NoWaitOpen::read_exclusive(OPEN_PATIENCE)).map_err(|e| match e.kind() {
-        io::ErrorKind::NotFound => EvidenceError::Unsupported("The file was not found.".into()),
+        io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied => EvidenceError::Unsupported(NOT_OPENED.into()),
         io::ErrorKind::WouldBlock => EvidenceError::Unsupported(
             "The file is open in another program (for example still downloading). Close it and try again.".into(),
         ),
-        io::ErrorKind::PermissionDenied => EvidenceError::Unsupported("The file could not be opened.".into()),
         _ => EvidenceError::Internal(format!("The file could not be opened: {e}")),
     })
 }
@@ -866,7 +869,8 @@ mod tests {
     fn a_missing_file_is_refused() {
         let dir = scratch("missing");
         let path = format!(r"{}\none.exe", dir.display());
-        assert!(unsupported(collect(&input(&path, &dir))).contains("not found"));
+        // The same answer as for a file SYSTEM cannot open (B-34).
+        assert_eq!(unsupported(collect(&input(&path, &dir))), NOT_OPENED);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

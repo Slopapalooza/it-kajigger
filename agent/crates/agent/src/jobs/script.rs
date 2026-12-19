@@ -101,9 +101,11 @@ pub fn validate_variables(
     Ok(out)
 }
 
-/// The bytes written to the script file for a language.
-pub fn file_bytes(language: Language, content: &str) -> Vec<u8> {
-    match language {
+/// The bytes written to the script file for a language. A cmd script is written in the console (OEM) code page, the
+/// one cmd.exe reads a batch file in (D3-05): written as UTF-8, a path with an accented user name or a localized group
+/// name became another string. A character that code page cannot hold fails the job, naming it.
+pub fn file_bytes(language: Language, content: &str) -> Result<Vec<u8>, String> {
+    Ok(match language {
         // Windows PowerShell reads a file without a byte order mark in the
         // system code page; the mark makes it read UTF-8.
         Language::PowerShell => {
@@ -112,11 +114,24 @@ pub fn file_bytes(language: Language, content: &str) -> Vec<u8> {
             bytes
         }
         // cmd.exe needs CRLF line ends for labels and multi-line blocks.
-        Language::Cmd => content.replace("\r\n", "\n").replace('\n', "\r\n").into_bytes(),
+        Language::Cmd => {
+            let text = content.replace("\r\n", "\n").replace('\n', "\r\n");
+            platform::encode_console(&text).ok_or_else(|| {
+                let bad = text
+                    .chars()
+                    .find(|c| platform::encode_console(&c.to_string()).is_none())
+                    .map(|c| format!(" ({c:?}, U+{:04X})", c as u32))
+                    .unwrap_or_default();
+                format!(
+                    "the script holds a character{bad} that cmd.exe cannot read on this device (code page {}); use PowerShell for it",
+                    platform::console_code_page()
+                )
+            })?
+        }
         Language::Python => content.as_bytes().to_vec(),
         // A carriage return would become part of every command.
         Language::Bash => content.replace("\r\n", "\n").into_bytes(),
-    }
+    })
 }
 
 /// The first candidate that exists and that nobody but administrators can change (see
@@ -327,7 +342,8 @@ fn write_script(ctx: &JobCtx, language: Language, content: &str, account: RunAs)
         .open(&path)
         .map_err(|e| format!("could not create the script file: {e}"))?;
     let temp = TempFile(path);
-    std::io::Write::write_all(&mut file, &file_bytes(language, content))
+    let bytes = file_bytes(language, content)?;
+    std::io::Write::write_all(&mut file, &bytes)
         .map_err(|e| format!("could not write the script file: {e}"))?;
     drop(file);
     let account = if account == RunAs::ActiveUser {
@@ -517,10 +533,18 @@ mod tests {
 
     #[test]
     fn file_encoding_per_language() {
-        assert_eq!(&file_bytes(Language::PowerShell, "é")[..3], &[0xEF, 0xBB, 0xBF]);
-        assert_eq!(file_bytes(Language::Cmd, "a\nb\r\nc"), b"a\r\nb\r\nc");
-        assert_eq!(file_bytes(Language::Bash, "a\r\nb\n"), b"a\nb\n");
-        assert_eq!(file_bytes(Language::Python, "x = 1\n"), b"x = 1\n");
+        assert_eq!(&file_bytes(Language::PowerShell, "é").unwrap()[..3], &[0xEF, 0xBB, 0xBF]);
+        assert_eq!(file_bytes(Language::Cmd, "a\nb\r\nc").unwrap(), b"a\r\nb\r\nc");
+        assert_eq!(file_bytes(Language::Bash, "a\r\nb\n").unwrap(), b"a\nb\n");
+        assert_eq!(file_bytes(Language::Python, "x = 1\n").unwrap(), b"x = 1\n");
+        // D3-05: a cmd script is in the console code page, not UTF-8.
+        if cfg!(windows) && platform::console_code_page() != 65001 {
+            let encoded = file_bytes(Language::Cmd, "if exist \"C:\\Users\\Jürgen\" echo y").unwrap();
+            assert_ne!(encoded, "if exist \"C:\\Users\\Jürgen\" echo y".as_bytes(), "not UTF-8");
+            assert_eq!(platform::decode_console(&encoded), "if exist \"C:\\Users\\Jürgen\" echo y");
+            let err = file_bytes(Language::Cmd, "echo \u{1F600}").unwrap_err();
+            assert!(err.contains("U+1F600"), "{err}");
+        }
     }
 
     #[test]

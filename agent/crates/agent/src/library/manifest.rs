@@ -83,7 +83,7 @@ impl Placed {
         self.last_used_at
             .as_deref()
             .and_then(kajigger_common::timefmt::parse_rfc3339)
-            .is_some_and(|used| now - used < KEEP_AFTER_USE)
+            .is_some_and(|used| kajigger_common::timefmt::within(used, now, KEEP_AFTER_USE))
     }
 }
 

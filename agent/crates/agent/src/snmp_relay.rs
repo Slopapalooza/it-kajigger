@@ -18,7 +18,7 @@
 //! `ITKJ SNMP relay`), limited to those senders. Safe mode never touches the
 //! firewall.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -48,12 +48,35 @@ pub const MAX_ALLOW: usize = 200;
 pub const NO_SENDERS: &str = "no sender is allowed: name the backup server's address on the monitor";
 /// Larger packets are not traps anyone sends; they are dropped.
 pub const MAX_PACKET_BYTES: usize = 16 * 1024;
-/// Traps kept while the agent is not connected; the oldest go first.
+/// Traps kept while the agent is not connected. When full, the oldest trap of the sender with the most queued goes
+/// (B-16), so one sender that floods pushes out its own traps, not the others'.
 pub const QUEUE_LIMIT: usize = 500;
 /// Packets accepted per second; the rest are dropped (a misconfigured device must not flood the connection).
 pub const RATE_PER_SECOND: u32 = 50;
+/// Packets accepted per second from one sender (B-16): one sender that floods leaves the rest of the budget to the
+/// others.
+pub const RATE_PER_SENDER: u32 = 25;
+/// Senders counted within one second; packets from further senders that second are dropped.
+const MAX_SENDERS_PER_SECOND: usize = 1024;
 /// How often a port that could not be opened is tried again.
 const RETRY_EVERY: Duration = Duration::from_secs(60);
+
+/// Drops one trap from a full queue (B-16): the oldest of the sender with the most traps queued (the oldest of
+/// those senders when several tie). False when the queue is empty.
+fn shed(queue: &mut VecDeque<SnmpTrap>) -> bool {
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for trap in queue.iter() {
+        *counts.entry(trap.source.as_str()).or_insert(0) += 1;
+    }
+    let Some(most) = counts.values().copied().max() else {
+        return false;
+    };
+    let Some(index) = queue.iter().position(|t| counts.get(t.source.as_str()) == Some(&most)) else {
+        return false;
+    };
+    queue.remove(index);
+    true
+}
 
 /// The relay's settings, normalized.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -249,7 +272,7 @@ pub struct Relay {
     queue: Mutex<VecDeque<SnmpTrap>>,
     /// Signaled when a trap is queued.
     queued: Notify,
-    window: Mutex<(Instant, u32)>,
+    window: Mutex<(Instant, u32, HashMap<IpAddr, u32>)>,
     received: AtomicU64,
     forwarded: AtomicU64,
     dropped: AtomicU64,
@@ -270,7 +293,7 @@ impl Relay {
             config,
             queue: Mutex::new(VecDeque::new()),
             queued: Notify::new(),
-            window: Mutex::new((Instant::now(), 0)),
+            window: Mutex::new((Instant::now(), 0, HashMap::new())),
             received: AtomicU64::new(0),
             forwarded: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
@@ -322,12 +345,21 @@ impl Relay {
         {
             let mut window = self.window.lock().unwrap_or_else(|e| e.into_inner());
             if now.duration_since(window.0) >= Duration::from_secs(1) {
-                *window = (now, 0);
+                *window = (now, 0, HashMap::new());
             }
-            window.1 += 1;
-            if window.1 > RATE_PER_SECOND {
+            let known = window.2.contains_key(&from);
+            let sender = if known || window.2.len() < MAX_SENDERS_PER_SECOND {
+                *window.2.entry(from).or_insert(0)
+            } else {
+                RATE_PER_SENDER
+            };
+            if window.1 >= RATE_PER_SECOND || sender >= RATE_PER_SENDER {
                 self.dropped.fetch_add(1, Ordering::Relaxed);
                 return false;
+            }
+            window.1 += 1;
+            if let Some(count) = window.2.get_mut(&from) {
+                *count += 1;
             }
         }
         let source = unmapped(from);
@@ -339,8 +371,7 @@ impl Relay {
         };
         let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         queue.push_back(trap);
-        while queue.len() > QUEUE_LIMIT {
-            queue.pop_front();
+        while queue.len() > QUEUE_LIMIT && shed(&mut queue) {
             self.dropped.fetch_add(1, Ordering::Relaxed);
         }
         drop(queue);
@@ -375,12 +406,11 @@ impl Relay {
     }
 
     /// Puts a trap that was not sent back at the front of the queue. The queue keeps its bound: when traps arrived
-    /// meanwhile and it is over the limit, the oldest go, as they do when a trap arrives at a full queue.
+    /// meanwhile and it is over the limit, traps go as they do when a trap arrives at a full queue.
     fn requeue(&self, trap: SnmpTrap) {
         let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         queue.push_front(trap);
-        while queue.len() > QUEUE_LIMIT {
-            queue.pop_front();
+        while queue.len() > QUEUE_LIMIT && shed(&mut queue) {
             self.dropped.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -814,7 +844,7 @@ mod tests {
             !relay.accept_packet(&allow, &[0x30, 0x00], "10.0.0.6".parse().unwrap(), 162, t0),
             "sender"
         );
-        for _ in 1..RATE_PER_SECOND {
+        for _ in 1..RATE_PER_SENDER {
             assert!(relay.accept_packet(&allow, &[0x30, 0x00], sender, 162, t0));
         }
         assert!(
@@ -825,7 +855,7 @@ mod tests {
         let state = relay.state();
         assert_eq!(
             (state.received, state.dropped, state.queued),
-            (u64::from(RATE_PER_SECOND) + 5, 4, u64::from(RATE_PER_SECOND) + 1)
+            (u64::from(RATE_PER_SENDER) + 5, 4, u64::from(RATE_PER_SENDER) + 1)
         );
         let first = relay.queue.lock().unwrap().front().cloned().unwrap();
         assert_eq!(first.source, "10.0.0.5");
@@ -848,6 +878,39 @@ mod tests {
             );
         }
         assert_eq!(relay.state().queued as usize, QUEUE_LIMIT);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// B-16: one sender that floods neither takes the whole rate nor pushes the other senders' traps out of the queue.
+    #[test]
+    fn one_flooding_sender_leaves_room_for_the_others() {
+        let dir = temp_dir();
+        let (relay, _) = relay(&dir);
+        let allow = Allow::new(&["10.0.0.0/24".into()]);
+        let flood: IpAddr = "10.0.0.9".parse().unwrap();
+        let backup: IpAddr = "10.0.0.5".parse().unwrap();
+        let t0 = Instant::now();
+        let taken = (0..100).filter(|_| relay.accept_packet(&allow, &[0x30, 0x00], flood, 162, t0)).count();
+        assert_eq!(taken, RATE_PER_SENDER as usize);
+        assert!(relay.accept_packet(&allow, &[0x30, 0x01], backup, 162, t0), "the others still get through");
+        // The total stays bounded.
+        let others = (0..100u32)
+            .filter(|i| relay.accept_packet(&allow, &[0x30, 0x00], IpAddr::from([10, 0, 0, 100 + (*i % 50) as u8]), 162, t0))
+            .count();
+        assert_eq!(taken + 1 + others, RATE_PER_SECOND as usize);
+
+        // Offline for a long time: the flood fills the queue, and the backup server's trap stays.
+        let mut t = t0;
+        for _ in 0..(QUEUE_LIMIT / RATE_PER_SENDER as usize + 5) {
+            t += Duration::from_secs(1);
+            for _ in 0..RATE_PER_SENDER {
+                relay.accept_packet(&allow, &[0x30, 0x00], flood, 162, t);
+            }
+        }
+        let queue = relay.queue.lock().unwrap();
+        assert_eq!(queue.len(), QUEUE_LIMIT);
+        assert!(queue.iter().any(|trap| trap.source == "10.0.0.5"));
+        drop(queue);
         let _ = std::fs::remove_dir_all(dir);
     }
 

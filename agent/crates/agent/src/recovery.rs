@@ -253,6 +253,21 @@ pub fn remove_task() {
     }
 }
 
+/// [`disarm`], unless the agent binary is missing (D3-02): an update whose renames failed halfway leaves only
+/// `<agent>.old`, and the recovery task's `PutBack` plan is the one thing that puts it back at the next system start.
+/// The installed binary is the one beside this process (`<agent>` for `<agent>.old`, see
+/// [`crate::selfupdate::helper_paths`]).
+pub fn disarm_if_installed(paths: &Paths) {
+    let installed = std::env::current_exe()
+        .map(|me| crate::selfupdate::helper_paths(&me).0)
+        .is_ok_and(|current| current.is_file());
+    if installed {
+        disarm(paths);
+    } else {
+        log::error!(target: "update", "the agent binary is missing; the update recovery task stays armed to put the previous one back");
+    }
+}
+
 /// The update is settled: removes the record and the task. Cheap when nothing
 /// was armed, so it can be called on every start and every confirmation.
 pub fn disarm(paths: &Paths) {

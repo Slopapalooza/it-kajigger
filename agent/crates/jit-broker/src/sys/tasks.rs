@@ -246,6 +246,10 @@ fn register(name: &str, xml: &str) -> io::Result<()> {
     if !output.status.success() {
         return Err(failure("/Create", &output));
     }
+    // Read back from Task Scheduler: a registration that did not take is an error, not a task assumed present (B-31).
+    if !exists(name) {
+        return Err(super::err(format!("the task {name} is not registered after /Create")));
+    }
     Ok(())
 }
 

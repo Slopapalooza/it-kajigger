@@ -95,13 +95,21 @@ fn is_domain_controller() -> Option<bool> {
     }
 }
 
-/// Whether a scheduled task exists: Task Scheduler keeps each task's definition as a file under
-/// `%SystemRoot%\System32\Tasks`, named by its path (readable by SYSTEM and Administrators).
-fn task_exists(name: &str) -> bool {
-    platform::win::system_dir()
-        .join("Tasks")
-        .join(name.trim_start_matches('\\'))
-        .is_file()
+/// Whether a scheduled task is registered, as Task Scheduler itself answers (`schtasks /Query /TN`); `None` when it
+/// could not be asked. Not by the file under `%SystemRoot%\System32\Tasks`: users may add files in that folder, so a
+/// planted file would make a missing task look present (B-31).
+fn task_exists(name: &str) -> Option<bool> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let output = std::process::Command::new(platform::win::system_dir().join("schtasks.exe"))
+        .args(["/Query", "/TN", name])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .ok()?;
+    Some(output.success())
 }
 
 pub struct WindowsHost {
@@ -166,11 +174,15 @@ const SID_SYSTEM: &str = "S-1-5-18";
 
 /// The two provider DLLs get rules for SYSTEM and Administrators only (security review F2): only `LogonUI.exe` and
 /// `consent.exe` load them, both as SYSTEM, so a user can neither hold one open to stop an update nor load it into a
-/// program of their own that shows a credential dialog. The two programs keep the folder's rules: users run the UI.
+/// program of their own that shows a credential dialog. So does the broker program (B-30): only SYSTEM runs it (its
+/// services, the backstop task, its helpers, whose tokens keep the user SYSTEM) and administrators by hand, so a user
+/// cannot hold it open to stop every module update. The UI keeps the folder's rules: users run it.
 fn seal(component: Component, path: &Path) -> std::io::Result<()> {
     match component {
-        Component::CredProv | Component::ElevProv => platform::grant_file_to_sid(path, SID_SYSTEM, false),
-        Component::Broker | Component::Ui => Ok(()),
+        Component::CredProv | Component::ElevProv | Component::Broker => {
+            platform::grant_file_to_sid(path, SID_SYSTEM, false)
+        }
+        Component::Ui => Ok(()),
     }
 }
 
@@ -226,7 +238,8 @@ impl ModuleHost for WindowsHost {
         {
             left.push("the context menu entries");
         }
-        if task_exists(BACKSTOP_TASK) {
+        // A task that cannot be asked about counts as remaining: removal is not confirmed.
+        if task_exists(BACKSTOP_TASK) != Some(false) {
             left.push(r"the backstop task \ITKJ\JIT cleanup");
         }
         left
@@ -246,7 +259,7 @@ impl ModuleHost for WindowsHost {
         if !verbs_ok {
             gaps.push("the context menu entries are missing or changed");
         }
-        if !task_exists(BACKSTOP_TASK) {
+        if task_exists(BACKSTOP_TASK) != Some(true) {
             gaps.push(r"the backstop task \ITKJ\JIT cleanup is missing");
         }
         // On a domain controller the broker never registers the Credential Provider; when that cannot be told,
@@ -466,10 +479,16 @@ fn check_server(client: &NamedPipeClient, broker: &Path) -> std::io::Result<()> 
         Some(service) if service == pid => {}
         Some(service) => {
             return Err(denied(format!(
-                "the agent pipe is served by process {pid}, not by the {BROKER_SERVICE} service (process {service})"
+                "the agent pipe is served by {} (process {pid}), not by the {BROKER_SERVICE} service (process {service})",
+                process_image(pid)
             )))
         }
-        None => return Err(denied(format!("the {BROKER_SERVICE} service is not running"))),
+        None => {
+            return Err(denied(format!(
+                "the agent pipe is served by {} (process {pid}) while the {BROKER_SERVICE} service is not running",
+                process_image(pid)
+            )))
+        }
     }
     // SAFETY: plain call; the handle is closed below.
     let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
@@ -507,6 +526,29 @@ fn check_server(client: &NamedPipeClient, broker: &Path) -> std::io::Result<()> 
 }
 
 const LOCAL_SYSTEM_SID: &str = "S-1-5-18";
+
+/// The program a process runs, for a report (cleaned); "an unknown program" when it cannot be read.
+fn process_image(pid: u32) -> String {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    // SAFETY: plain call; the handle is closed below.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if process.is_null() {
+        return "an unknown program".to_string();
+    }
+    let mut buf = vec![0u16; 32 * 1024];
+    let mut len = buf.len() as u32;
+    // SAFETY: `buf` holds `len` UTF-16 units; the call writes at most that many and updates `len`.
+    let ok = unsafe { QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len) };
+    // SAFETY: `process` was opened above and is closed once.
+    unsafe { CloseHandle(process) };
+    if ok == 0 {
+        return "an unknown program".to_string();
+    }
+    clean_text(&String::from_utf16_lossy(&buf[..len as usize]), 300, false)
+}
 
 /// The SID of the user a process runs as.
 fn process_user_sid(process: windows_sys::Win32::Foundation::HANDLE) -> std::io::Result<String> {

@@ -424,8 +424,8 @@ pub enum EventKind {
     RebootInitiated,
     /// A downloaded agent or tray build was refused (section 10).
     AgentUpdateFailed,
-    /// The agent moved to the server's new address, could not, or went back (section 2.5): `data.state` is
-    /// `moved`, `failed`, or `reverted`.
+    /// The agent moved to the server's new address, is waiting to, could not, or went back (section 2.5):
+    /// `data.state` is `moved`, `waiting`, `failed`, or `reverted`.
     ServerAddress,
     /// The IT folder or a library file (section 15.7): `data.action` says what happened.
     Library,

@@ -333,6 +333,8 @@ pub fn own_program_folders(agent_tmp_dir: &std::path::Path) -> Vec<String> {
         paths::remote::install_dir(),
     ];
     folders.extend(paths::remote::setup_unpack_dir().filter(|dir| is_system_profile_dir(dir)));
+    // The SYSTEM children's temporary folder (B-14): installers that Chocolatey downloads run from there.
+    folders.extend(crate::systemp::root().map(std::path::Path::to_path_buf));
     folders
         .iter()
         .filter(|p| p.is_absolute())

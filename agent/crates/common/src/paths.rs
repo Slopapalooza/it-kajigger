@@ -228,6 +228,15 @@ impl Paths {
     pub fn help_quota_file(&self) -> PathBuf {
         self.data_dir.join("help-quota.json")
     }
+    /// Server addresses the agent checked in the last day (agent-protocol section 2.5), so the daily limit survives
+    /// a restart (B-20).
+    pub fn relocation_checks_file(&self) -> PathBuf {
+        self.data_dir.join("relocation-checks.json")
+    }
+    /// Help requests already answered, so one whose file could not be removed is never sent twice (B-09).
+    pub fn help_answered_file(&self) -> PathBuf {
+        self.data_dir.join("help-answered.json")
+    }
     pub fn snmp_relay_file(&self) -> PathBuf {
         self.data_dir.join("snmp-relay.json")
     }
@@ -252,6 +261,15 @@ impl Paths {
     /// Private scratch space for script files (SYSTEM and Administrators only).
     pub fn tmp_dir(&self) -> PathBuf {
         self.data_dir.join("tmp")
+    }
+    /// The folder of the `TEMP` folders the service gives the programs it starts as SYSTEM (SYSTEM and Administrators
+    /// only): `%ProgramData%\ITKJ\Temp` for the real data folder, a path without spaces, since package scripts
+    /// often use `$env:TEMP` unquoted; `systemp` in any other data folder.
+    pub fn system_temp_root(&self) -> PathBuf {
+        match self.data_dir.parent().filter(|_| self.is_default()) {
+            Some(vendor) => vendor.join("Temp"),
+            None => self.data_dir.join("systemp"),
+        }
     }
     /// Durable frames waiting for the server (final job updates and events).
     pub fn outbox_dir(&self) -> PathBuf {

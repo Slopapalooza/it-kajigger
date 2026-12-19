@@ -209,6 +209,7 @@ pub async fn relay_task(core: Arc<Core>) {
         let device_id = core.config().device_id;
         if !core.jit.manager.is_installed() || device_id.is_none() {
             failures = 0;
+            core.jit.manager.set_link_refused(None).await;
             tokio::select! {
                 _ = tokio::time::sleep(INSTALLED_RECHECK) => {}
                 _ = core.jit.reconciled.notified() => {}
@@ -220,6 +221,11 @@ pub async fn relay_task(core: Arc<Core>) {
             Ok(pipe) => pipe,
             Err(e) => {
                 failures = failures.saturating_add(1);
+                // Another program serves the pipe (the check of who serves it failed): reported in the `jit`
+                // inventory once it lasts, since the broker cannot say so itself (B-33).
+                if e.kind() == std::io::ErrorKind::PermissionDenied && failures >= 3 {
+                    core.jit.manager.set_link_refused(Some(e.to_string())).await;
+                }
                 // Expected for a moment while the broker starts or restarts; worth a warning once it lasts.
                 if failures == 5 || failures.is_multiple_of(120) {
                     log::warn!(target: "jit", "the JIT broker cannot be reached ({failures} attempts): {e}");
@@ -237,6 +243,7 @@ pub async fn relay_task(core: Arc<Core>) {
             }
         };
         failures = 0;
+        core.jit.manager.set_link_refused(None).await;
         log::info!(target: "jit", "linked to the JIT broker");
         // The server learns from `hello` that this agent relays; a module installed after this connection began
         // is announced by connecting again (once: the next `hello` sees the installed module).

@@ -228,6 +228,8 @@ mod imp {
         let shared = job.shared.clone();
         let generation = job.generation;
         let run = catch_unwind(AssertUnwindSafe(|| {
+            // Looked up here, so `GetSerialization` on LogonUI's thread never waits for LSA (D3-15).
+            crate::pack::prefetch_package();
             super::run(
                 &job.shared,
                 job.generation,

@@ -122,6 +122,27 @@ fn protect(password: &str) -> Result<Zeroizing<Vec<u16>>, PackError> {
     Ok(exact)
 }
 
+/// The Negotiate package's ID, once found: looked up on the worker thread ([`prefetch_package`]), so LogonUI's thread
+/// does not wait on LSA in `GetSerialization`, which has no deadline (D3-15, as the elevation provider does).
+static PACKAGE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+
+/// Finds the Negotiate package's ID now, off LogonUI's thread.
+pub fn prefetch_package() {
+    if PACKAGE.get().is_none() {
+        if let Ok(id) = negotiate_package() {
+            let _ = PACKAGE.set(id);
+        }
+    }
+}
+
+/// The package's ID: the one found ahead, or (if that failed) a lookup now.
+fn package() -> Result<u32, PackError> {
+    match PACKAGE.get() {
+        Some(&id) => Ok(id),
+        None => negotiate_package(),
+    }
+}
+
 /// The Negotiate package's ID.
 fn negotiate_package() -> Result<u32, PackError> {
     let mut lsa = HANDLE::default();
@@ -167,7 +188,7 @@ pub fn serialize(
     unlock: bool,
     clsid: GUID,
 ) -> Result<CREDENTIAL_PROVIDER_CREDENTIAL_SERIALIZATION, PackError> {
-    let package = negotiate_package()?;
+    let package = package()?;
     let domain = if cred.domain.is_empty() || cred.domain == "." {
         computer_name()?
     } else {

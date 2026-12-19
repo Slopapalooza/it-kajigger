@@ -85,8 +85,12 @@ Maximum frame size is 4 MiB. Unknown `type` values and unknown fields must be ig
 logs a warning naming the type, never the content. The agent sends nothing larger than 4 MiB, and a frame it cannot
 write within 30 seconds plus one second per 4 KiB ends the connection (it reconnects with the usual backoff).
 
-The agent reconnects with exponential backoff (2 s doubling to 5 min, with jitter). If no frame arrives for
-3 heartbeat intervals, either side closes the connection.
+The agent reconnects with exponential backoff (2 s doubling to 5 min, with jitter). The delay starts over at 2 s only
+after a connection that stayed up for a minute past its `welcome`, or that the agent itself ended on purpose (a move
+to another address, a reconnect to announce the JIT module); an enrollment, or a connection that is welcomed and then
+dropped, does not reset it (agent 0.1.42 and later). If no frame arrives for 3 heartbeat intervals (on the agent's side
+at least 90 seconds, above the server's 30-second ping interval), either side closes the connection. The inventory a
+connection started ends with it.
 
 ### 2.1 Agent to server
 
@@ -96,8 +100,9 @@ The agent reconnects with exponential backoff (2 s doubling to 5 min, with jitte
 { "type": "hello", "agent_version": "0.1.0", "os_family": "windows", "hostname": "BLUE-APP01",
   "policy_version": 7, "isolation_actual": false, "safe_mode": false, "server_url": "https://rmm.example.com",
   "capabilities": ["script", "choco", "windows_update", "defender", "lockdown", "tray", "run_as_user", "remote", "ghost",
-                   "ghost_user_context", "snmp_relay", "bitlocker_enable", "software_icons",
-                   "desktop_preview", "server_address", "software_replace"] }
+                   "ghost_user_context", "ghost_files", "ghost_files_tree", "snmp_relay", "bitlocker_enable",
+                   "software_icons", "desktop_preview", "server_address", "software_replace", "choco_business",
+                   "file_library", "jit"] }
 ```
 
 The server only sends a message that depends on a capability to an agent that announced it. `ghost` (section 11)
@@ -260,11 +265,14 @@ password only through an audited request (see `docs/api/rmm.md`).
   one frame with `final: true`. `exit_code`, `error`, and `result` are only meaningful on the final frame.
 - Total output is capped at 1 MiB per job; after that the agent appends `\n[output truncated]` once.
 - If the connection drops, the agent buffers final frames on disk and replays them after reconnecting.
+- The final frame is stored only once the job's last `running` frames have left the send queue (waiting at most
+  10 seconds), so it does not overtake them on a busy connection (agent 0.1.42 and later). A `running` frame lost
+  with a dropped connection is not sent again.
 
 **`event`** (things the agent noticed on its own)
 
 ```json
-{ "type": "event", "kind": "threat_detected | condition | isolation_changed | user_logon | agent_updated | agent_update | reboot_initiated | server_address | library",
+{ "type": "event", "kind": "threat_detected | condition | isolation_changed | user_logon | agent_updated | agent_update | agent_update_failed | reboot_initiated | server_address | library",
   "severity": "info | success | warning | error", "message": "human-readable", "data": { } }
 ```
 
@@ -278,6 +286,9 @@ Required `data` by kind:
 - `server_address` (section 2.5): `{ "state": "moved" | "waiting" | "failed" | "reverted", "from": "<url>", "to": "<url>", "error": "..." }`
   (`error` only with `failed` and `reverted`).
 - `library` (section 15.7): `{ "action": "...", "file_id": 12, "version_id": 40, "name": "...", "path": "...", "detail": "..." }`.
+- `agent_update_failed` (severity `error`, section 10): `{ "component": "agent" | "tray", "version": "...", "reason": "..." }` for a
+  downloaded build that was refused, or `{ "component": "signing", "reason": "..." }` for a publisher list that was
+  refused (section 10.1).
 
 Heartbeats also carry `"policy_version": <int>` (the version the agent has applied).
 
@@ -450,7 +461,11 @@ The agent decides whether it is safe, in this order:
 
    Then it removes the task and the record. They are also removed by the restart helper when it is done, by an
    agent when the server welcomes it, when the update fails before the swap, and by `uninstall`. If the task
-   cannot be registered the update goes on without it and the agent logs a warning.
+   cannot be registered the update goes on without it and the agent logs a warning. None of these removes them
+   while the agent binary is missing (agent 0.1.42 and later): a swap whose undo failed, or a rollback that could
+   neither put the previous binary in place nor the failed one back, keeps the task, so the next system start puts
+   `<agent>.old` back. A rollback that cannot restore the previous binary puts the failed build back in place and
+   starts it instead of leaving no binary.
 
 Reporting, all as `event` frames (durable: they are delivered after a reconnect):
 
@@ -518,6 +533,11 @@ reads them as resources only (no code from them runs), skips `.ico` and extensio
 500 files per scan within about 20 seconds. A path with a folder or file name that ends in a dot or a space is skipped
 (Windows would open a different name than the one checked), and so is a file someone else holds open in a way that
 would make the agent wait: one user cannot stall the inventory. Unchanged files are not drawn again. Chocolatey items have no `icon`.
+From agent 0.1.42 the agent draws an icon only from a file that nobody but SYSTEM, Administrators, and
+TrustedInstaller can change, in folders nobody else can change either (the check the agent makes before it runs a
+program): Windows parses the file's icon resources inside the SYSTEM service, so a file whose content a user
+controls is not handed to that parser. Programs installed into a user's own folders (a per-user install under
+`%LOCALAPPDATA%`, for example) therefore have no icon.
 
 After storing a `software` inventory, the server asks for the icons it does not have yet, at most 200 per message
 (the next inventory asks for the rest):
@@ -558,7 +578,8 @@ still uses another address, and to every connected agent at once when the addres
 3. Checks the address: `GET {url}/agent/v1/whoami` with its device key must answer `200` with this device's
    `device_id`, over a TLS connection that this machine trusts, without a redirect, within 30 seconds. The check
    sends the device key there, so the agent checks no more than three different addresses a day (the server only
-   ever offers its own). When the check fails, the agent stays where it is, reports a `server_address` event with
+   ever offers its own); from agent 0.1.42 the count is kept in `relocation-checks.json` in the data folder and
+   survives a restart. When the check fails, the agent stays where it is, reports a `server_address` event with
    `state: "failed"` (at most once a day per address), and does not check that address again for an hour.
 4. Saves the new address in `agent.json`, keeps the old one as `previous_server_url`, reports `state: "moved"`
    (delivered after reconnecting), closes the session, and connects to the new address. The move is settled when a
@@ -576,17 +597,22 @@ A plain http session is as trustworthy as the network path: someone who can chan
 `server_address`. Step 3 needs a certificate this machine trusts, but a name the attacker controls has one. Plain http
 is for test setups (`install --allow-http`, section 8).
 
+The session itself is authenticated by TLS alone: the agent accepts any certificate this machine trusts for the
+server's name. Someone who obtains such a certificate (a taken-over DNS name, a lapsed domain, a root added to the
+machine's store) can answer in the server's place for jobs and `server_address`; the pinned list key (section 10.1)
+protects builds only.
+
 ## 3. Job kinds
 
 | kind | payload | notes |
 |---|---|---|
-| `script` | `{ language: "powershell"\|"cmd"\|"python"\|"bash", content, variables: {NAME: "value"}, files: [...] }` | Written to a temp file, run with the variables as environment variables, deleted afterward. PowerShell runs with `-NoProfile -NonInteractive -ExecutionPolicy Bypass`. Exit code 0 = success. `files` (agents with `file_library`) names library files the script uses; each is placed and checked first and its path set as a variable (section 15.3). |
+| `script` | `{ language: "powershell"\|"cmd"\|"python"\|"bash", content, variables: {NAME: "value"}, files: [...] }` | Written to a temp file, run with the variables as environment variables, deleted afterward. PowerShell runs with `-NoProfile -NonInteractive -ExecutionPolicy Bypass` (the file is UTF-8 with a byte order mark). A `cmd` script is written with CRLF line ends in the device's console (OEM) code page, which cmd.exe reads batch files in (agent 0.1.42 and later; earlier agents wrote UTF-8, which turned non-ASCII text into other characters); a character that code page cannot hold fails the job with a message naming it, so use PowerShell for such text. Python and bash files are UTF-8. Exit code 0 = success. `files` (agents with `file_library`) names library files the script uses; each is placed and checked first and its path set as a variable (section 15.3). |
 | `software_install` | `{ package, version?, params? }` | Chocolatey. The agent installs Chocolatey first if it is missing. Followed by `software` inventory. |
 | `software_uninstall` | `{ package }` | Chocolatey. Followed by `software` inventory. |
 | `software_upgrade` | `{ packages: ["id"], all: false }` | `choco upgrade`. Followed by `software` and `patches` inventory. |
 | (install, upgrade, replace) | | Packages out of step (agent 0.1.39 and later). Chocolatey 2 refuses to install or update anything on a device while an installed package requires a version of another that is not the one installed (or being installed), and names the pair: `'crystaldiskinfo.portable 9.7.2' is not compatible with 'crystaldiskinfo 9.9.2 constraint: crystaldiskinfo.portable (= 9.9.2)'`. When a run of `software_install`, `software_upgrade`, or the install step of `software_replace` fails with packages listed under "Failures" for that reason, the agent writes a line saying which packages are out of step, runs `choco upgrade` for both packages of each pair it names, and then, when that succeeded, writes `Running Chocolatey again for the packages it refused: <id>, <id>` and runs the job's command again for those packages (all of them except the pair just updated). It does this at most 3 times in a job, never for a pair it already updated. The job fails when any run failed for another reason. When updating a pair fails, the job fails with an error that names the pair after `Chocolatey is blocked on this device: ` (for `software_replace`, inside its `installing <package> failed (...)` error). The server reads which packages failed from all of the runs: a package named on a `Running Chocolatey again` line counts by what the runs after that line say. |
 | (install, uninstall, upgrade, replace) | | The agent's own folders (agent 0.1.40 and later). Before it runs Chocolatey for `software_install`, `software_uninstall`, `software_upgrade`, or `software_replace`, the agent creates the folders of the account it runs as (SYSTEM) that package scripts put shortcuts and files in, when missing: Desktop, Documents, Favorites, Start Menu and its Programs folder, Startup, SendTo, and Templates, through the known-folder API so a redirected folder lands where Windows puts it (one that is not on a fixed local drive is left alone). Windows makes them only when something asks for them, and a script that asks PowerShell for a missing one gets an empty path and fails (`Cannot bind argument to parameter 'Path' because it is an empty string`). It writes a line naming any folder it created. |
-| (any Chocolatey job) | `chocolatey: { license, sources: [{ name, url, priority, username, password }], community }` | Chocolatey for Business settings, added by the server to every `software_install`, `software_uninstall`, `software_upgrade`, `software_replace`, and `patch_scan` once they are set up (never before). The agent applies them before it runs Chocolatey: `license` (the license file's text) is written to `<Chocolatey root>\license\chocolatey.license.xml` after the same folder checks as installing Chocolatey, and `chocolatey.extension` is installed when missing; an empty `license` removes a license the agent placed earlier. Each source is set with `choco source add` (which updates one of that name); sources the agent added earlier and no longer named are removed, and the community source `chocolatey` is enabled or disabled by `community`. The agent remembers a digest of what it applied (in its data folder, with the sources it added and whether it placed the license), so unchanged settings run nothing. For the install, uninstall, upgrade, and replace jobs a failure to apply them fails the job; a `patch_scan` notes it and scans anyway, and in safe mode applies nothing. |
+| (any Chocolatey job) | `chocolatey: { license, sources: [{ name, url, priority, username, password }], community }` | Chocolatey for Business settings, added by the server to every `software_install`, `software_uninstall`, `software_upgrade`, `software_replace`, and `patch_scan` once they are set up (never before). The agent applies them before it runs Chocolatey: `license` (the license file's text) is written to `<Chocolatey root>\license\chocolatey.license.xml` after the same folder checks as installing Chocolatey, and `chocolatey.extension` is installed when missing; an empty `license` removes a license the agent placed earlier. Each source is set with `choco source add` (which updates one of that name); sources the agent added earlier and no longer named are removed, and the community source `chocolatey` is enabled or disabled by `community`. Chocolatey keeps a source's password in `<Chocolatey root>\config\chocolatey.config`, protected only with machine-wide DPAPI, which any local user who can read the file can undo; so whenever the settings carry a source user name or password, the agent closes that folder and file to everyone but SYSTEM and Administrators (agent 0.1.42 and later), every time such settings come with a job (Chocolatey run by an ordinary user then cannot read its configuration). The password is also on `choco source add`'s command line while it runs, where process auditing can record it: the feed account should be able to read packages only, ideally one per client. The agent remembers a digest of what it applied (in its data folder, with the sources it added and whether it placed the license), so unchanged settings run nothing. For the install, uninstall, upgrade, and replace jobs a failure to apply them fails the job; a `patch_scan` notes it and scans anyway, and in safe mode applies nothing. |
 | `software_replace` | `{ package, remove: [{ name, version? }], force: false }` | Removes other installs of an app, then installs its Chocolatey package. `remove` names at most 20 programs by the `name` and `version` the `software` inventory reported. The agent finds each in this machine's uninstall registry keys (system components and updates of other products, which the inventory leaves out, are not matched) and runs the command from there, never one from the server: `msiexec /x {product code} /qn /norestart` for a Windows Installer product, else its `QuietUninstallString`, whose program must pass the same trust check as any program the agent runs as SYSTEM. A program installed for one user only, or without a silent uninstall command, is not removed. Exit codes 1641 and 3010 count as removed (restart needed); 1605 (Windows Installer no longer knows the product) as already gone. After an uninstaller returns, the agent waits up to five minutes for the program to leave the machine's list, since some uninstallers hand over to a copy of themselves and return at once; one still listed then counts as not removed. Chocolatey is installed first if missing, before anything is removed. Then `choco install <package>`, or with `force: true` (the package is installed already) `choco install <package> --force --force-dependencies`, which puts back files a removed program shared with it; the install runs even after a removal failed. Fails when the install fails or any program was not removed. Result: `{ removed: ["name version"], not_installed: [...], failed: ["name version: why"], reboot_required }`. Followed by `software` and `patches` inventory. |
 | `patch_scan` | `{ }` | Scan Windows Update and `choco outdated`, then send `patches` inventory. |
 | `patch_install` | `{ update_ids: ["..."], reboot: { mode: "none"\|"if_required"\|"force", delay_minutes: 15, message } }` | Windows Update Agent download + install. Final `result`: `{ updates: [{update_id, result: "installed"\|"failed"\|"not_found", hresult, reboot_required}] }`. Followed by `patches` inventory. |
@@ -900,7 +926,8 @@ new agent build and ITKJ Remote module however they are signed. While `asr_rules
 and this is true, the agent exempts its own folders from that rule only, with
 `Add-MpPreference -AttackSurfaceReductionRules_RuleSpecificExclusions_Id <rule> -AttackSurfaceReductionRules_RuleSpecificExclusions <folder>`:
 the agent's program folder (`%ProgramFiles%\ITKJ\Endpoint Agent\`), its temporary folder (`<data dir>\tmp\`, where
-builds and setup files are downloaded), ITKJ Remote's program folder (`%ProgramFiles%\ITKJ-Remote\`), and the folder the
+builds and setup files are downloaded), the temporary folder of the programs it starts as SYSTEM
+(`%ProgramData%\ITKJ\Temp\`, section 4.4; agent 0.1.42 and later), ITKJ Remote's program folder (`%ProgramFiles%\ITKJ-Remote\`), and the folder the
 module's setup file unpacks itself into (`%LOCALAPPDATA%\itkj-remote\` of the service account, LocalSystem; a
 foreground run exempts no folder of its own account's profile). Only
 administrators and the system can write to them. The exemptions are added before the rules are applied, so switching
@@ -951,6 +978,13 @@ The agent checks these once a minute and sends an `event` with `kind: "condition
 - With tamper protection on, Defender silently ignores some preference changes (the threat default actions in
   particular). The agent reads settings back and logs the ones that did not apply.
 - Engaging lockdown takes about 12 seconds; an isolated agent rebuilds its rules at service start before it connects.
+- Programs the agent starts as SYSTEM (scripts, Chocolatey and its installer, every other helper) get `TEMP` and
+  `TMP` set to a folder only SYSTEM and Administrators can use, `%ProgramData%\ITKJ\Temp\<8 hex characters>`, made
+  fresh at each service start (what earlier starts left there is removed), never `C:\Windows\Temp`, where any user
+  may prepare folders. Chocolatey's package cache (`--cache-location`) is inside it. The path has no spaces, since
+  package scripts often use `$env:TEMP` unquoted. When the folder fails its check before a start, the data folder's
+  private `tmp` is used instead. Scripts run as the signed-in user keep that user's own `TEMP`. The folder is exempted
+  from the Defender prevalence rule like the agent's other folders, and removed when the agent is uninstalled.
 
 ## 5. Safe mode
 
@@ -1004,7 +1038,16 @@ when a session appears). It never talks to the server. It exchanges files with t
   `{ "subject", "description", "user_name", "user_email", "phone", "screenshot": "<uuid>.png" | null }`, with the image beside it.
   The service uploads the request (limit 10 MiB, it treats every field as untrusted), then writes
   `<uuid>.result.json` `{ "ok": true, "number": 1007 }` or `{ "ok": false, "error": "..." }` and deletes the request
-  files (a file the user still has open is left, and removed by a later cleanup).
+  files (a file the user still has open is left, and removed by a later cleanup). The service never waits on a file a
+  user holds (agent 0.1.42 and later): a result is written under a temporary name and moved in without replacing
+  anything, a file already under the result's name is removed first without waiting (when it cannot be, that answer
+  is skipped), and each piece of file work is given up after 30 seconds. Answered requests are remembered in the
+  private data folder for 8 days, so a request file that stays is never sent twice and costs no work; each scan
+  starts after the request the previous one stopped at, so no set of requests can take every scan. The account a
+  request counts against is the owner of the request file, read from the same handle as its content; a request whose
+  owner cannot be read is refused. Any other name in the folder (not a request, a result, or the screenshot of a
+  waiting request) is removed an hour after the service first saw it, whatever its time stamps say; results after a
+  day.
   The tray shows the ticket number and deletes the result file. Requests wait in the spool while the agent is offline,
   for at most 7 days (`the request waited too long and was not sent`). The service cleans each text and cuts it:
   subject 200 characters (required), description 10,000, name 100 (`Unknown user` when empty), phone 40; an email
@@ -1046,7 +1089,7 @@ service talk besides the files above.
 
 | Direction | `type` | Fields |
 |---|---|---|
-| tray to service, first | `hello` | `{ version, features: ["printers"] }`, within 10 seconds of connecting |
+| tray to service, first | `hello` | `{ version, features: ["printers"] }`, within 3 seconds of connecting (10 before agent 0.1.42) |
 | service to tray | `printers_request` | `{ id, request }`. `request` is `{ op: "list" }`, `{ op: "jobs", printer }`, or `{ op: "job_control", printer, job_id, action: "cancel"\|"pause"\|"resume"\|"restart", expect: { document?, submitted? } }` |
 | tray to service | `printers_answer` | `{ id, status: "ok"\|"stale"\|"failed", error, result }` |
 
@@ -1061,7 +1104,8 @@ expected job before it changes it. The service treats every answer as untrusted:
 words only, texts cut to one line, errors to 500 characters.
 
 Limits on the service side: 64 connections, 4 for each user (their newest is asked), and 16 that have not said hello
-yet. An answer counts only from the connection the request went to, and only while the service still waits for it
+yet; when those 16 are taken, the oldest of them is dropped to make room for a new one (agent 0.1.42 and later), so
+connections that say nothing cannot keep the trays out. An answer counts only from the connection the request went to, and only while the service still waits for it
 (list 8 seconds, jobs 15, job control 20); a connection holds at most 16 requests. A write that takes over 10 seconds
 ends the connection, and so do more than 20 frames that answer nothing asked.
 
@@ -1375,10 +1419,18 @@ for agents that do not check the signature.
   the agent keeps the publishers it holds, logs the reason, and reports it once per reason as an `event` of kind
   `agent_update_failed` (severity `error`, data `{component: "signing", reason}`). A list whose pin cannot be written
   to disk (three tries within a fraction of a second) is refused the same way, reported each time, and taken when it
-  comes again.
+  comes again; so is a list that cannot be written after its pin was (agent 0.1.42 and later). The list under the
+  pinned number is then still taken when it comes again: the "equal with different publishers" rule applies only
+  while the list on disk is the signed list of the pinned number.
+- **Files that cannot be read** (agent 0.1.42 and later). A missing `signing-pin.json` is no pin; one that exists but
+  cannot be read or is damaged refuses every list (it is read again each time a list comes), so the agent never
+  falls back to taking a list signed by any key. A `signing.json` that exists but cannot be read or is damaged
+  refuses every build until the server's list is stored again (it comes in every `welcome`).
 - **What replaces a pin.** Only `itkj-agent install`, run by an administrator on the device:
   it pins the list in the enrollment answer, or, if enrollment does not complete then, drops the pin so the service
-  pins the first signed list it receives. The service re-enrolling on its own (after `unknown_device`, section 1) only
+  pins the first signed list it receives. From agent 0.1.42 an install whose enrollment fails for a moment keeps the
+  pin when the device was installed for the same server host before (scheme and port aside); only an install for
+  another server drops it then. A refused enrollment changes nothing. The service re-enrolling on its own (after `unknown_device`, section 1) only
   pins when it holds no pin; it never replaces one.
 - **Losing the list key.** If the server's database or the vault's master key is lost, the server cannot sign with
   the old key anymore. An administrator makes a new one (`POST /api/v1/rmm/signing/list-key/replace`); agents that
@@ -1897,8 +1949,10 @@ and in the backup product.
 
 **What is forwarded.** A packet is kept when it is at most 16 KiB, starts with an ASN.1 SEQUENCE (`0x30`, as every
 SNMP message does), comes from a sender in `allow` (IPv4-mapped IPv6 addresses count as IPv4), and fits within 50
-packets a second. Everything else is counted as `dropped`. Kept packets wait in memory for
-an approved connection, at most 500 (the oldest go first); a restart of the agent loses them. A trap that was on its
+packets a second, at most 25 of them from one sender (agent 0.1.42 and later; before, 50 for all senders together).
+Everything else is counted as `dropped`. Kept packets wait in memory for an approved connection, at most 500; when
+the queue is full, the oldest trap of the sender with the most traps queued goes (from agent 0.1.42; before, the
+oldest of all), so one sender that floods does not push out the others' traps. A restart of the agent loses them. A trap that was on its
 way when the connection dropped goes back to the front of the queue (`queued`) and is sent first once the
 connection is back. While connected, a trap the connection does not take within five seconds is lost and counted
 as `dropped`, not `forwarded`.
@@ -1906,6 +1960,8 @@ as `dropped`, not `forwarded`.
 `allow` and the firewall rule judge a packet by its UDP source address only. Anyone on the network who can send
 packets with a forged source address can therefore inject traps that the server records as coming from an allowed
 sender; the community string, which the server checks and SNMP v1/v2c sends in the clear, is the only other check.
+A trap is only as trustworthy as its source address: name the backup servers as single hosts, not as a subnet that
+also holds the relay device or other computers users control.
 In `snmp_trap`, `source` is the source address as received and `received_at` is the agent's clock.
 
 **`snmp_trap`** (agent to server), one per trap:
@@ -2094,9 +2150,12 @@ The server sends the key only to Windows devices whose effective policy turns th
   not running afterward, the agent runs `install` in the same pass, so a start that does not work is tried no more
   often than `install` is retried. Starting services is not counted as a repair below; after three starts within an
   hour the agent reports `"error": "the JIT admin module's services keep stopping after they are started"` until an
-  hour has passed since the last one. Checked: the
+  hour has passed since the last one. When another program serves the broker's pipe (the agent checks who serves it
+  and refuses anyone but the broker service) for three tries in a row, the agent reports `"error": "the agent refuses
+  the JIT broker's pipe: ..."` with that program and its process ID until it links to the broker again (agent 0.1.42
+  and later); the broker is cut off from the server meanwhile and cannot say so itself. Checked: the
   user interface's Run entry and the two context menu entries (each must run the module's own `itkj-jit-ui.exe`), the
-  backstop task `\ITKJ\JIT cleanup`, the install state (`HKLM\SOFTWARE\ITKJ\JIT` `Version` and `QrLogin`), and the
+  backstop task `\ITKJ\JIT cleanup` (as Task Scheduler reports it, from agent 0.1.42), the install state (`HKLM\SOFTWARE\ITKJ\JIT` `Version` and `QrLogin`), and the
   Credential Provider registration, which must name the module's DLL while `qr_login` is true and must be absent while
   it is false (and on a domain controller, where the broker never registers it). A repair that fails, or ends with
   something still missing, is tried again after 10 minutes, doubling up to 6 hours, and is not counted. After three

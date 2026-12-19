@@ -225,6 +225,12 @@ impl Core {
                 "Administrator access is unavailable: the broker cannot record its work.",
             ));
         }
+        if self.journal.state().rebuilt_this_boot() {
+            return Some((
+                ReasonCode::JournalUnavailable,
+                "Administrator access is unavailable until this device restarts: the broker's records were damaged.",
+            ));
+        }
         if self.outbox.is_full() {
             return Some((
                 ReasonCode::JournalUnavailable,
@@ -792,13 +798,19 @@ fn start() -> anyhow::Result<Shared> {
     let now = sys::time::now();
     let store = SystemStore;
     let prior = journal::read_state(&paths.journal, true).ok();
-    let boot_changed = prior
-        .as_ref()
-        .and_then(|r| r.state.last_boot.clone())
-        .is_none_or(|b| b != now.boot_id);
+    // Whether the last broker start on record was in another boot (grants of that boot are void). A read that lost
+    // records proves a change only by naming another boot: one naming none may have lost this boot's (D3-01).
+    let boot_changed = prior.as_ref().is_some_and(|r| {
+        let last = r.state.last_boot.as_ref();
+        if r.damaged > 0 || r.snapshot_lost {
+            last.is_some_and(|b| *b != now.boot_id)
+        } else {
+            last.is_none_or(|b| *b != now.boot_id)
+        }
+    });
     let (mut journal, damaged) = {
         let _cleanup = sys::fs::lock_file(&paths.cleanup_lock(), true, true).context("the cleanup lock")?;
-        Journal::open(&paths.journal, boot_changed).context("opening the journal")?
+        Journal::open(&paths.journal, boot_changed, &now.boot_id).context("opening the journal")?
     };
     // Each lease step is dated to its own second (a fresh clock mark ahead of it when needed).
     journal.set_clock(sys::time::now);
@@ -905,12 +917,27 @@ fn start() -> anyhow::Result<Shared> {
             );
         }
         if damaged > 0 {
+            // D3-01: the broker starts and closes leases whatever the damage; new privileged work waits for a restart
+            // when records of this boot may be lost.
+            let this_boot = core.journal.state().rebuilt_this_boot();
+            log::error!(
+                "the journal was damaged ({damaged} damaged lines) and was rebuilt{}",
+                if this_boot { "; administrator access is refused until the device restarts" } else { "" }
+            );
+            let (severity, message) = if this_boot {
+                (
+                    "critical",
+                    "The journal was damaged and was rebuilt from what could be read. Leases are still closed; new administrator access is refused until the device restarts.",
+                )
+            } else {
+                ("error", "The journal was damaged and was rebuilt after a restart.")
+            };
             shared.report_event(
                 &mut core,
                 "journal_repaired",
-                "error",
-                "The journal was damaged and was rebuilt after a restart.",
-                json!({"damaged_lines": damaged}),
+                severity,
+                message,
+                json!({"damaged_lines": damaged, "refused_until_restart": this_boot}),
             );
         }
         if rollback {
@@ -1618,7 +1645,7 @@ mod tests {
         old["v"] = serde_json::json!(1);
         let old = sign_policy(&pk, &old);
         std::fs::write(paths.policy_file(), serde_json::to_vec(&old).unwrap()).unwrap();
-        let (mut journal, _) = crate::journal::Journal::open(&paths.journal, false).unwrap();
+        let (mut journal, _) = crate::journal::Journal::open(&paths.journal, false, "boot-a").unwrap();
         journal
             .append(crate::journal::Rec::Policy {
                 revision: 50,

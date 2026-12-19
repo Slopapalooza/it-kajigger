@@ -34,10 +34,12 @@ const FALLBACK_AFTER: u32 = 3;
 const FALLBACK_WINDOW: Duration = Duration::from_secs(10 * 60);
 const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// What the agent remembers about moves while it runs.
+/// What the agent remembers about moves while it runs. The addresses checked in the last day are also kept on disk
+/// (B-20): a restart of the service must not give whoever sends offers three more addresses to send the device key to.
 #[derive(Default)]
 pub struct Relocation {
     state: Mutex<State>,
+    file: Option<std::path::PathBuf>,
 }
 
 #[derive(Default)]
@@ -47,7 +49,7 @@ struct State {
     not_before: HashMap<String, Instant>,
     /// When a failure for an address was last reported.
     reported: HashMap<String, Instant>,
-    /// Addresses checked in the last day, and when each was first checked.
+    /// Addresses checked in the last day, and until when each counts (first checked + a day).
     checked: HashMap<String, Instant>,
     /// Failed sessions at the new address since the move, and when the first of them failed.
     failures: u32,
@@ -55,8 +57,55 @@ struct State {
 }
 
 impl Relocation {
+    /// With the addresses checked in the last day read from `file` (wall-clock times of the first check).
+    pub fn load(file: std::path::PathBuf) -> Relocation {
+        let stored: HashMap<String, u64> = std::fs::read(&file)
+            .ok()
+            .filter(|b| b.len() <= 64 * 1024)
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        let mut state = State::default();
+        let now = Instant::now();
+        let wall = unix_now();
+        for (url, at) in stored.into_iter().take(64) {
+            // A time ahead of the clock counts for a whole day from now.
+            let age = Duration::from_secs(wall.saturating_sub(at));
+            if age < DAY {
+                state.checked.insert(url, now + (DAY - age));
+            }
+        }
+        Relocation {
+            state: Mutex::new(state),
+            file: Some(file),
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether `url` may be checked now; records it (on disk too) when it may.
+    fn may_check(&self, url: &str) -> bool {
+        let mut s = self.lock();
+        let had = s.checked.len();
+        if !s.may_check(url) {
+            return false;
+        }
+        if s.checked.len() != had {
+            if let Some(file) = &self.file {
+                let now = Instant::now();
+                let wall = unix_now();
+                let stored: HashMap<&String, u64> = s
+                    .checked
+                    .iter()
+                    .map(|(u, until)| (u, wall.saturating_sub((DAY.saturating_sub(until.saturating_duration_since(now))).as_secs())))
+                    .collect();
+                if let Err(e) = kajigger_common::files::write_json_atomic(file, &stored) {
+                    log::warn!(target: "session", "could not store the addresses checked today: {e}");
+                }
+            }
+        }
+        true
     }
 
     fn should_report(&self, url: &str) -> bool {
@@ -80,7 +129,7 @@ impl State {
         let now = Instant::now();
         self.not_before.retain(|_, t| now < *t);
         self.reported.retain(|_, t| t.elapsed() < REPORT_EVERY);
-        self.checked.retain(|_, t| t.elapsed() < DAY);
+        self.checked.retain(|_, until| now < *until);
     }
 
     /// Whether `url` may be checked now; records it when it may.
@@ -94,11 +143,17 @@ impl State {
                 log::warn!(target: "session", "not checking {url}: {TARGETS_PER_DAY} other addresses were offered today");
                 return false;
             }
-            self.checked.insert(url.to_string(), Instant::now());
+            self.checked.insert(url.to_string(), Instant::now() + DAY);
         }
         self.busy = true;
         true
     }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 #[derive(Deserialize)]
@@ -144,7 +199,7 @@ pub async fn handle(core: Arc<Core>, url: String) {
         }
         return;
     }
-    if !core.relocation.lock().may_check(target.as_str()) {
+    if !core.relocation.may_check(target.as_str()) {
         return;
     }
     let result = check(&core, &target).await;
@@ -509,6 +564,29 @@ mod tests {
         s.not_before
             .insert("https://a1.example.com".into(), Instant::now() + RETRY_AFTER);
         assert!(!s.may_check("https://a1.example.com"));
+    }
+
+    /// B-20: the addresses checked today are still counted after a restart.
+    #[test]
+    fn the_daily_limit_survives_a_restart() {
+        let dir = std::env::temp_dir().join(format!("kajigger-relocate-{}", uuid::Uuid::new_v4().as_simple()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let file = dir.join("relocation-checks.json");
+        let r = Relocation::load(file.clone());
+        for i in 0..TARGETS_PER_DAY {
+            assert!(r.may_check(&format!("https://a{i}.example.com")));
+            r.lock().busy = false;
+        }
+        let again = Relocation::load(file.clone());
+        assert!(!again.may_check("https://another.example.com"), "still three today");
+        assert!(again.may_check("https://a0.example.com"));
+        // A day later they no longer count.
+        let old: HashMap<String, u64> = (0..TARGETS_PER_DAY)
+            .map(|i| (format!("https://a{i}.example.com"), unix_now() - DAY.as_secs() - 1))
+            .collect();
+        std::fs::write(&file, serde_json::to_vec(&old).expect("json")).expect("write");
+        assert!(Relocation::load(file).may_check("https://another.example.com"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

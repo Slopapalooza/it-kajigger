@@ -24,7 +24,21 @@ use crate::platform;
 
 const SCAN_INTERVAL: Duration = Duration::from_secs(3);
 const MAX_REQUESTS_PER_SCAN: usize = 20;
-const MAX_DIRECTORY_ENTRIES: usize = 5000;
+/// The listing reads this many names at most per scan. The cap is on the listing, not on what it keeps: names sort
+/// before the request names (`!0001`), so a short listing could be filled with junk and hide every request (B-10).
+const MAX_DIRECTORY_ENTRIES: usize = 200_000;
+/// Leftover files looked at (and removed) per scan, so a folder full of junk costs each scan a bounded amount.
+const MAX_LEFTOVER_WORK: usize = 1000;
+/// A name that is no request, result, or screenshot of a waiting request is removed this long after the agent first
+/// saw it, whatever times its owner gave it (B-10). The tray's in-flight temporary files live for seconds.
+const JUNK_MAX_AGE: Duration = Duration::from_secs(3600);
+/// How long one piece of file work in the spool may take (B-08): a file a user holds with an opportunistic lock could
+/// otherwise stall the spool for every user.
+const FILE_WORK_LIMIT: Duration = Duration::from_secs(30);
+/// Answered requests are remembered this long (longer than a request may wait, [`REQUEST_MAX_AGE`]).
+const ANSWERED_KEEP: Duration = Duration::from_secs(8 * 24 * 3600);
+/// How often removing the file of an answered request is tried again.
+const ANSWERED_RETRY: Duration = Duration::from_secs(60);
 /// Requests older than this are answered with an error instead of uploaded.
 const REQUEST_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
 /// Result files nobody collected and other leftovers are removed after this.
@@ -46,14 +60,19 @@ const FUTURE_TOLERANCE: Duration = Duration::from_secs(24 * 3600);
 pub struct LoadedRequest {
     pub ticket: ValidTicket,
     pub screenshot: Option<(Vec<u8>, ImageKind)>,
+    /// The SID of the account that owns the request file, read from the handle the request was read through (B-11).
+    pub owner: String,
 }
 
 /// Reads and validates one request. An `Err` is a message for the user. The screenshot is read
 /// (up to 10 MiB) only with `with_screenshot`, that is, when the request is about to be uploaded.
 pub fn load_request(dir: &Path, id: &Uuid, with_screenshot: bool) -> Result<LoadedRequest, String> {
     let json_path = dir.join(kajigger_common::files::request_file_name(id));
-    let bytes = platform::read_untrusted_file(&json_path, MAX_REQUEST_JSON_BYTES)
+    let (bytes, owner) = platform::read_untrusted_file_owned(&json_path, MAX_REQUEST_JSON_BYTES, true)
         .map_err(|_| "the request could not be read".to_string())?;
+    if owner.is_empty() {
+        return Err("the request could not be read".to_string());
+    }
     // Windows PowerShell writes UTF-8 files with a byte-order mark.
     let json = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
     let raw: TicketRequest = serde_json::from_slice(json).map_err(|_| "the request is not valid".to_string())?;
@@ -67,7 +86,11 @@ pub fn load_request(dir: &Path, id: &Uuid, with_screenshot: bool) -> Result<Load
         }
         _ => None,
     };
-    Ok(LoadedRequest { ticket, screenshot })
+    Ok(LoadedRequest {
+        ticket,
+        screenshot,
+        owner,
+    })
 }
 
 /// What happened to an upload.
@@ -146,13 +169,15 @@ async fn upload(core: &Core, request: &LoadedRequest) -> UploadOutcome {
 }
 
 /// Writes `<uuid>.result.json`, lets the requesting user read and delete it,
-/// and removes the request files.
-fn finish_request(dir: &Path, id: &Uuid, result: &TicketResult, screenshot: Option<&str>) {
+/// and removes the request files. `owner` is the account that asked, when the request was read; otherwise the
+/// owner of the request file is looked up without waiting.
+fn finish_request(dir: &Path, id: &Uuid, result: &TicketResult, owner: Option<&str>, screenshot: Option<&str>) {
     let request_path = dir.join(kajigger_common::files::request_file_name(id));
     let result_path = dir.join(result_file_name(id));
-    // The owner of the request file is the user who asked.
-    let owner = platform::file_owner_sid(&request_path).ok();
-    match write_json_atomic(&result_path, result) {
+    let owner = owner
+        .map(str::to_string)
+        .or_else(|| platform::file_owner_sid_no_wait(&request_path).ok());
+    match write_result(&result_path, result) {
         Ok(()) => {
             if let Some(sid) = owner {
                 if let Err(e) = platform::grant_file_to_sid(&result_path, &sid, true) {
@@ -160,7 +185,7 @@ fn finish_request(dir: &Path, id: &Uuid, result: &TicketResult, screenshot: Opti
                 }
             }
         }
-        Err(e) => log::error!(target: "spool", "could not write a result file: {e}"),
+        Err(e) => log::warn!(target: "spool", "help request {id}: the result file was not written: {e}"),
     }
     // The user's own files: one they hold (with an oplock, a plain delete would wait for them, and the spool for
     // every user with it) is left; the leftover sweep tries again later.
@@ -172,6 +197,45 @@ fn finish_request(dir: &Path, id: &Uuid, result: &TicketResult, screenshot: Opti
     for ext in ["png", "jpg", "jpeg"] {
         let _ = remove_user_file(&dir.join(format!("{}.{ext}", id.as_hyphenated())));
     }
+}
+
+/// Puts a result file in place without ever waiting on a user (B-08): a file already under that name (which any user
+/// may have created first and holds with an opportunistic lock) is removed without waiting, and the answer is
+/// skipped when it cannot be; the new file is written under a temporary name and moved in with a rename that never
+/// replaces anything.
+fn write_result(path: &Path, result: &TicketResult) -> std::io::Result<()> {
+    if std::fs::symlink_metadata(path).is_ok() {
+        remove_user_file(path)?;
+    }
+    let dir = path
+        .parent()
+        .ok_or_else(|| std::io::Error::other("path has no parent directory"))?;
+    let tmp = dir.join(format!(".result.{}.tmp", Uuid::new_v4().as_simple()));
+    let bytes = serde_json::to_vec_pretty(result).map_err(std::io::Error::other)?;
+    let written = (|| {
+        use std::io::Write;
+        // `create_new` never follows a link planted under this name.
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+        drop(f);
+        rename_no_replace(&tmp, path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
+}
+
+#[cfg(windows)]
+fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    platform::win::rename_no_replace(from, to)
+}
+
+#[cfg(not(windows))]
+fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::hard_link(from, to)?;
+    std::fs::remove_file(from)
 }
 
 /// How long removing a file of the spool waits for someone who has it open.
@@ -203,34 +267,57 @@ fn image_id_from_file_name(name: &str) -> Option<Uuid> {
     request_id_from_file_name(&format!("{stem}.json"))
 }
 
+/// When the agent first saw each name that is no request (B-10): such a name goes after [`JUNK_MAX_AGE`] whatever
+/// times its owner gives it. Kept for names seen in the last scans only.
+#[derive(Default)]
+pub struct JunkBook {
+    first_seen: HashMap<String, Instant>,
+}
+
 /// Lists request ids in the spool and removes leftovers that are too old.
-pub fn scan_directory(dir: &Path) -> Vec<Uuid> {
+pub fn scan_directory(dir: &Path, junk: &mut JunkBook) -> Vec<Uuid> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
-    let entries: Vec<std::fs::DirEntry> = entries.flatten().take(MAX_DIRECTORY_ENTRIES).collect();
-    let names: Vec<String> = entries
-        .iter()
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .collect();
-    let mut requests: Vec<Uuid> = names.iter().filter_map(|n| request_id_from_file_name(n)).collect();
-    let live: HashSet<Uuid> = requests.iter().copied().collect();
-    for (entry, name) in entries.iter().zip(&names) {
-        if request_id_from_file_name(name).is_some() {
-            continue;
+    let now = Instant::now();
+    let mut requests: Vec<Uuid> = Vec::new();
+    let mut others: Vec<(std::fs::DirEntry, String)> = Vec::new();
+    for entry in entries.flatten().take(MAX_DIRECTORY_ENTRIES) {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        match request_id_from_file_name(&name) {
+            Some(id) => requests.push(id),
+            None => others.push((entry, name)),
         }
+    }
+    let live: HashSet<Uuid> = requests.iter().copied().collect();
+    let mut seen_now: HashMap<String, Instant> = HashMap::new();
+    let mut work = 0usize;
+    for (entry, name) in &others {
         // A request may wait up to a week while the device is offline; its screenshot waits with it.
         if image_id_from_file_name(name).is_some_and(|id| live.contains(&id)) {
             continue;
         }
-        // Everything else is a result, an orphaned image, a temporary file, or junk, and ages out.
         let is_result = result_id_from_file_name(name).is_some();
-        let limit = if is_result {
-            LEFTOVER_MAX_AGE
+        let first = *junk.first_seen.get(name).unwrap_or(&now);
+        if !is_result && seen_now.len() < MAX_DIRECTORY_ENTRIES {
+            seen_now.insert(name.clone(), first);
+        }
+        if work >= MAX_LEFTOVER_WORK {
+            continue;
+        }
+        // Everything else is a result, an orphaned image, a temporary file, or junk, and ages out: a result after a
+        // day, anything else after two days by its time stamp or an hour after the agent first saw it.
+        let too_old = if is_result {
+            work += 1;
+            age(&entry.path()).is_some_and(|a| a > LEFTOVER_MAX_AGE)
+        } else if now.saturating_duration_since(first) > JUNK_MAX_AGE {
+            true
         } else {
-            LEFTOVER_MAX_AGE * 2
+            work += 1;
+            age(&entry.path()).is_some_and(|a| a > LEFTOVER_MAX_AGE * 2)
         };
-        if age(&entry.path()).is_some_and(|a| a > limit) {
+        if too_old {
+            work += 1;
             let path = entry.path();
             // The entry's own type, not what a link points to.
             let removed = match entry.file_type() {
@@ -239,10 +326,12 @@ pub fn scan_directory(dir: &Path) -> Vec<Uuid> {
                 _ => remove_user_file(&path),
             };
             if removed.is_ok() {
+                seen_now.remove(name);
                 log::info!(target: "spool", "removed a leftover file from the spool");
             }
         }
     }
+    junk.first_seen = seen_now;
     requests.sort();
     requests
 }
@@ -254,6 +343,87 @@ struct RetryBook {
     /// Requests that were valid when last read and wait for the connection; they are read again
     /// only when they can be sent.
     waiting: HashSet<Uuid>,
+    /// The last request a scan spent work on: the next scan starts after it (B-09), so requests that sort first
+    /// cannot take every scan's budget.
+    cursor: Option<Uuid>,
+}
+
+/// Puts the requests after `cursor` first, then the rest (pure, B-09). `requests` is sorted.
+fn rotate(mut requests: Vec<Uuid>, cursor: Option<Uuid>) -> Vec<Uuid> {
+    if let Some(c) = cursor {
+        let split = requests.partition_point(|id| *id <= c);
+        requests.rotate_left(split);
+    }
+    requests
+}
+
+/// Requests already answered (B-09): one whose file could not be removed (its owner holds it open) is never read or
+/// sent again and costs no scan budget. Kept in `help-answered.json` in the private data folder, which users cannot
+/// change, for [`ANSWERED_KEEP`].
+#[derive(Default)]
+struct Answered {
+    /// When each was answered (Unix seconds).
+    at: HashMap<Uuid, u64>,
+    /// When removing its file was last tried (this run only).
+    tried: HashMap<Uuid, Instant>,
+    file: Option<PathBuf>,
+}
+
+impl Answered {
+    fn load(file: PathBuf) -> Answered {
+        let at = std::fs::read(&file)
+            .ok()
+            .filter(|b| b.len() <= 4 * 1024 * 1024)
+            .and_then(|b| serde_json::from_slice::<HashMap<String, u64>>(&b).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|(k, v)| Some((Uuid::parse_str(&k).ok()?, v)))
+            .collect();
+        let mut answered = Answered {
+            at,
+            tried: HashMap::new(),
+            file: Some(file),
+        };
+        answered.prune(unix_secs());
+        answered
+    }
+
+    fn contains(&self, id: &Uuid) -> bool {
+        self.at.contains_key(id)
+    }
+
+    fn add(&mut self, id: Uuid) {
+        let now = unix_secs();
+        self.prune(now);
+        self.at.insert(id, now);
+        if let Some(file) = &self.file {
+            let stored: HashMap<String, u64> =
+                self.at.iter().map(|(k, v)| (k.as_hyphenated().to_string(), *v)).collect();
+            if let Err(e) = write_json_atomic(file, &stored) {
+                log::debug!(target: "spool", "could not store the answered help requests: {e}");
+            }
+        }
+    }
+
+    fn prune(&mut self, now: u64) {
+        self.at.retain(|_, t| now.saturating_sub(*t) < ANSWERED_KEEP.as_secs() && *t <= now + 3600);
+    }
+
+    /// Whether removing the request file is due again.
+    fn retry_due(&mut self, id: Uuid) -> bool {
+        let now = Instant::now();
+        let due = self.tried.get(&id).is_none_or(|t| now.saturating_duration_since(*t) >= ANSWERED_RETRY);
+        if due {
+            self.tried.insert(id, now);
+        }
+        due
+    }
+}
+
+fn unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 impl RetryBook {
@@ -281,9 +451,12 @@ impl RetryBook {
 ///
 /// Kept in `help-quota.json` in the private data folder as well: a user can restart a workstation, and with it
 /// the service, so a count in memory only would let them send ten more after every restart. In memory the times
-/// are monotonic; only the file holds wall-clock times.
+/// are monotonic; only the file holds wall-clock times. In memory each request is kept as the moment it stops
+/// counting (sent + one hour), which an `Instant` can always hold: the moment it was sent may lie before the machine
+/// started, which an `Instant` cannot hold, and such requests were dropped at every reboot (D3-09).
 #[derive(Default)]
 struct UserQuota {
+    /// When each request of an account stops counting.
     sent: HashMap<String, Vec<Instant>>,
     file: Option<PathBuf>,
 }
@@ -338,7 +511,7 @@ impl UserQuota {
                 .filter(|t| *t <= wall_secs)
                 .map(|t| Duration::from_secs(wall_secs - t))
                 .filter(|age| *age < QUOTA_WINDOW)
-                .filter_map(|age| now.checked_sub(age))
+                .map(|age| now + (QUOTA_WINDOW - age))
                 .collect();
             kept.sort();
             let excess = kept.len().saturating_sub(MAX_REQUESTS_PER_USER_PER_HOUR);
@@ -363,7 +536,10 @@ impl UserQuota {
                 .map(|(owner, times)| {
                     let secs = times
                         .iter()
-                        .map(|t| wall_secs.saturating_sub(now.saturating_duration_since(*t).as_secs()))
+                        .map(|expires| {
+                            let age = QUOTA_WINDOW.saturating_sub(expires.saturating_duration_since(now));
+                            wall_secs.saturating_sub(age.as_secs())
+                        })
                         .collect();
                     (owner.clone(), secs)
                 })
@@ -387,13 +563,13 @@ impl UserQuota {
 
     /// A request of `owner` reached the server at `now`.
     fn record(&mut self, owner: &str, now: Instant) {
-        self.sent.entry(owner.to_string()).or_default().push(now);
+        self.sent.entry(owner.to_string()).or_default().push(now + QUOTA_WINDOW);
         self.save(now);
     }
 
     fn forget_before(&mut self, now: Instant) {
         self.sent.retain(|_, times| {
-            times.retain(|t| now.saturating_duration_since(*t) < QUOTA_WINDOW);
+            times.retain(|expires| *expires > now);
             !times.is_empty()
         });
     }
@@ -401,23 +577,51 @@ impl UserQuota {
 
 /// Runs file work on a blocking thread: a file in the spool belongs to a user, who can hold up any
 /// open of it (with an opportunistic lock) for as long as they like, and that must not stall one of
-/// the threads every other part of the agent runs on.
+/// the threads every other part of the agent runs on. Given up after [`FILE_WORK_LIMIT`] (B-08), so it does not stall
+/// the spool either (the thread finishes on its own when the holder lets go).
 async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
-    tokio::task::spawn_blocking(work).await.ok()
+    tokio::time::timeout(FILE_WORK_LIMIT, tokio::task::spawn_blocking(work))
+        .await
+        .ok()?
+        .ok()
 }
 
-async fn finish(dir: &Path, id: Uuid, result: TicketResult) {
+/// Answers a request and remembers that it was answered (B-09), whether or not its files could be removed.
+async fn finish(dir: &Path, id: Uuid, result: TicketResult, owner: Option<String>, answered: &mut Answered) {
     let dir = dir.to_path_buf();
-    blocking(move || finish_request(&dir, &id, &result, None)).await;
+    if blocking(move || finish_request(&dir, &id, &result, owner.as_deref(), None))
+        .await
+        .is_none()
+    {
+        log::warn!(target: "spool", "help request {id}: answering it took too long; it is not answered again");
+    }
+    answered.add(id);
 }
 
-async fn process_once(core: &Core, retries: &mut RetryBook, quota: &mut UserQuota) {
+/// The spool's state between scans.
+#[derive(Default)]
+struct SpoolState {
+    retries: RetryBook,
+    quota: UserQuota,
+    answered: Answered,
+    junk: JunkBook,
+}
+
+async fn process_once(core: &Core, st: &mut SpoolState) {
     let dir: PathBuf = core.paths.tickets_dir();
     let scan_dir = dir.clone();
-    let Some(requests) = blocking(move || scan_directory(&scan_dir)).await else {
+    let mut junk = std::mem::take(&mut st.junk);
+    let Some((requests, junk)) = blocking(move || {
+        let found = scan_directory(&scan_dir, &mut junk);
+        (found, junk)
+    })
+    .await
+    else {
         return;
     };
-    retries.retain(&requests);
+    st.junk = junk;
+    st.retries.retain(&requests);
+    let requests = rotate(requests, st.retries.cursor);
 
     // Requests that wait cost nothing; only reading and sending count toward one scan's work.
     let mut budget = MAX_REQUESTS_PER_SCAN;
@@ -426,67 +630,83 @@ async fn process_once(core: &Core, retries: &mut RetryBook, quota: &mut UserQuot
             return;
         }
         let request_path = dir.join(kajigger_common::files::request_file_name(&id));
+        // Answered already, its file still there (held by its owner): removed when it can be, never sent again.
+        if st.answered.contains(&id) {
+            if st.answered.retry_due(id) {
+                let path = request_path.clone();
+                blocking(move || remove_user_file(&path)).await;
+            }
+            continue;
+        }
+        // A request whose last try failed waits for its time, at no cost.
+        if !st.retries.due(&id) {
+            continue;
+        }
         if age(&request_path).is_some_and(|a| a > REQUEST_MAX_AGE) {
             budget -= 1;
+            st.retries.cursor = Some(id);
             finish(
                 &dir,
                 id,
                 TicketResult::failure("the request waited too long and was not sent"),
+                None,
+                &mut st.answered,
             )
             .await;
-            retries.forget(&id);
+            st.retries.forget(&id);
             continue;
         }
         // Requests wait in the spool while the agent is offline or not yet approved.
-        let ready = core.is_connected() && core.is_approved() && retries.due(&id);
-        if !ready && retries.waiting.contains(&id) {
+        let ready = core.is_connected() && core.is_approved();
+        if !ready && st.retries.waiting.contains(&id) {
             continue;
         }
         budget -= 1;
+        st.retries.cursor = Some(id);
         let load_dir = dir.clone();
         let loaded = match blocking(move || load_request(&load_dir, &id, ready)).await {
             Some(Ok(l)) => l,
             Some(Err(message)) => {
                 log::warn!(target: "spool", "help request {id} refused: {message}");
-                finish(&dir, id, TicketResult::failure(message)).await;
-                retries.forget(&id);
+                finish(&dir, id, TicketResult::failure(message), None, &mut st.answered).await;
+                st.retries.forget(&id);
                 continue;
             }
-            None => continue,
+            None => {
+                // Held up past the time limit: tried again later, with growing pauses.
+                st.retries.defer(id);
+                continue;
+            }
         };
         if !ready {
             // Checked now, so a user with a mistake in the request hears at once; read again when it is sent.
-            retries.waiting.insert(id);
+            st.retries.waiting.insert(id);
             continue;
         }
-        // The owner of the request file is the account that asked (only its creator can own a file there).
-        let owner_path = request_path.clone();
-        let owner = blocking(move || platform::file_owner_sid(&owner_path).ok())
-            .await
-            .flatten()
-            .unwrap_or_else(|| "an unknown account".to_string());
-        if !quota.allows(&owner, Instant::now()) {
+        // The account that asked: the owner of the request file, read from the handle its content came from (B-11).
+        let owner = loaded.owner.clone();
+        if !st.quota.allows(&owner, Instant::now()) {
             log::warn!(target: "spool", "help request {id} refused: {owner} sent {MAX_REQUESTS_PER_USER_PER_HOUR} in the last hour");
-            finish(&dir, id, TicketResult::failure(QUOTA_EXCEEDED)).await;
-            retries.forget(&id);
+            finish(&dir, id, TicketResult::failure(QUOTA_EXCEEDED), Some(owner), &mut st.answered).await;
+            st.retries.forget(&id);
             continue;
         }
         match upload(core, &loaded).await {
             UploadOutcome::Created(number) => {
-                quota.record(&owner, Instant::now());
+                st.quota.record(&owner, Instant::now());
                 log::info!(target: "spool", "help request {id} became ticket #{number}");
-                finish(&dir, id, TicketResult::success(number)).await;
-                retries.forget(&id);
+                finish(&dir, id, TicketResult::success(number), Some(owner), &mut st.answered).await;
+                st.retries.forget(&id);
             }
             UploadOutcome::Rejected(message) => {
-                quota.record(&owner, Instant::now());
+                st.quota.record(&owner, Instant::now());
                 log::warn!(target: "spool", "help request {id} was rejected by the server: {message}");
-                finish(&dir, id, TicketResult::failure(message)).await;
-                retries.forget(&id);
+                finish(&dir, id, TicketResult::failure(message), Some(owner), &mut st.answered).await;
+                st.retries.forget(&id);
             }
             UploadOutcome::Retry(message) => {
                 log::warn!(target: "spool", "help request {id} could not be sent yet: {message}");
-                retries.defer(id);
+                st.retries.defer(id);
             }
         }
     }
@@ -494,10 +714,13 @@ async fn process_once(core: &Core, retries: &mut RetryBook, quota: &mut UserQuot
 
 /// Watches the spool until the agent stops.
 pub async fn run(core: Arc<Core>) {
-    let mut retries = RetryBook::default();
-    let mut quota = UserQuota::load(core.paths.help_quota_file());
+    let mut st = SpoolState {
+        quota: UserQuota::load(core.paths.help_quota_file()),
+        answered: Answered::load(core.paths.help_answered_file()),
+        ..SpoolState::default()
+    };
     loop {
-        process_once(&core, &mut retries, &mut quota).await;
+        process_once(&core, &mut st).await;
         tokio::select! {
             _ = tokio::time::sleep(SCAN_INTERVAL) => {}
             _ = core.stop.canceled() => return,
@@ -662,7 +885,7 @@ mod tests {
         std::fs::write(dir.join("notes.json"), b"{}").expect("junk");
         std::fs::write(dir.join(format!("{}.JSON", Uuid::new_v4().as_hyphenated())), b"{}").expect("junk");
         std::fs::write(dir.join(format!("{}.json.exe", id.as_hyphenated())), b"MZ").expect("junk");
-        assert_eq!(scan_directory(&dir), vec![id]);
+        assert_eq!(scan_directory(&dir, &mut JunkBook::default()), vec![id]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -695,7 +918,7 @@ mod tests {
         std::fs::write(dir.join("junk.bin"), b"x").expect("junk");
         set_time("junk.bin", SystemTime::now() + Duration::from_secs(365 * 24 * 3600));
 
-        assert_eq!(scan_directory(&dir), vec![waiting]);
+        assert_eq!(scan_directory(&dir, &mut JunkBook::default()), vec![waiting]);
         assert!(
             dir.join(screenshot_file_name(&waiting)).exists(),
             "the waiting request keeps its screenshot"
@@ -751,6 +974,98 @@ mod tests {
 
     /// A user who holds an oplock on their own request file (a plain delete waits for them to let go) cannot hold
     /// the spool: the file is left, and goes once they let go.
+    /// B-08: a result file a user created first and holds does not hold the spool; the answer is skipped.
+    #[cfg(windows)]
+    #[test]
+    fn a_result_file_a_user_holds_does_not_hold_the_spool() {
+        use crate::platform::win::test_oplock::{hold, HANDLE as H, READ as R};
+        let dir = temp();
+        let id = Uuid::new_v4();
+        write_request(&dir, &id, serde_json::json!({"subject": "s"}));
+        let planted = dir.join(result_file_name(&id));
+        std::fs::write(&planted, b"planted").expect("write");
+        let holder = hold(&planted, R | H, 0x8000_0000, 0x7).expect("oplock");
+        let started = Instant::now();
+        finish_request(&dir, &id, &TicketResult::success(1), None, None);
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+        assert_eq!(std::fs::read(&planted).expect("read"), b"planted", "the held file is left as it is");
+        drop(holder);
+        // Once let go, a result goes in its place.
+        finish_request(&dir, &id, &TicketResult::success(2), None, None);
+        let result: TicketResult = serde_json::from_slice(&std::fs::read(&planted).expect("read")).expect("json");
+        assert_eq!(result, TicketResult::success(2));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// B-11: the owner comes from the handle the request was read through.
+    #[cfg(windows)]
+    #[test]
+    fn the_owner_is_read_with_the_request() {
+        let dir = temp();
+        let id = Uuid::new_v4();
+        write_request(&dir, &id, serde_json::json!({"subject": "s"}));
+        let loaded = load_request(&dir, &id, false).expect("valid");
+        let by_path = platform::file_owner_sid(&dir.join(request_file_name(&id))).expect("owner");
+        assert_eq!(loaded.owner, by_path);
+        assert_eq!(
+            platform::file_owner_sid_no_wait(&dir.join(request_file_name(&id))).expect("owner"),
+            by_path
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// B-09: every scan starts after the request the last one stopped at.
+    #[test]
+    fn scans_take_requests_in_turn() {
+        let ids: Vec<Uuid> = (1..=5u128).map(Uuid::from_u128).collect();
+        assert_eq!(rotate(ids.clone(), None), ids);
+        assert_eq!(rotate(ids.clone(), Some(ids[1])), vec![ids[2], ids[3], ids[4], ids[0], ids[1]]);
+        assert_eq!(rotate(ids.clone(), Some(ids[4])), ids);
+        assert_eq!(rotate(ids.clone(), Some(Uuid::from_u128(99))), ids);
+    }
+
+    /// B-09: an answered request whose file could not be removed is never sent again, across a restart.
+    #[test]
+    fn answered_requests_are_remembered() {
+        let dir = temp();
+        let file = dir.join("help-answered.json");
+        let id = Uuid::new_v4();
+        let mut answered = Answered::load(file.clone());
+        assert!(!answered.contains(&id));
+        answered.add(id);
+        let mut again = Answered::load(file.clone());
+        assert!(again.contains(&id));
+        assert!(again.retry_due(id));
+        assert!(!again.retry_due(id), "at most once a minute");
+        // Old entries go.
+        again.at.insert(id, unix_secs() - ANSWERED_KEEP.as_secs() - 1);
+        again.prune(unix_secs());
+        assert!(!again.contains(&id));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// B-10: junk that sorts before the requests does not hide them, and goes an hour after it was first seen.
+    #[test]
+    fn junk_names_neither_hide_requests_nor_stay() {
+        let dir = temp();
+        for i in 0..300 {
+            std::fs::write(dir.join(format!("!{i:05}")), b"x").expect("junk");
+        }
+        let id = Uuid::new_v4();
+        write_request(&dir, &id, serde_json::json!({"subject": "s"}));
+        let mut junk = JunkBook::default();
+        assert_eq!(scan_directory(&dir, &mut junk), vec![id]);
+        assert_eq!(junk.first_seen.len(), 300, "remembered, not removed yet");
+        let past = Instant::now() - JUNK_MAX_AGE - Duration::from_secs(1);
+        for t in junk.first_seen.values_mut() {
+            *t = past;
+        }
+        assert_eq!(scan_directory(&dir, &mut junk), vec![id]);
+        let left = std::fs::read_dir(&dir).expect("list").count();
+        assert_eq!(left, 1, "only the request is left");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[cfg(windows)]
     #[test]
     fn a_request_file_its_user_holds_does_not_hold_the_spool() {
@@ -771,7 +1086,7 @@ mod tests {
         assert!(!plain.is_finished(), "a plain delete waits for the holder");
 
         let started = Instant::now();
-        finish_request(&dir, &id, &TicketResult::success(1), None);
+        finish_request(&dir, &id, &TicketResult::success(1), None, None);
         assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
         assert!(dir.join(result_file_name(&id)).exists(), "the answer is written");
         assert!(request.exists(), "the held request is left");
@@ -798,6 +1113,7 @@ mod tests {
             &dir,
             &id,
             &TicketResult::success(1007),
+            None,
             Some(&screenshot_file_name(&id)),
         );
         let names: Vec<String> = std::fs::read_dir(&dir)
@@ -904,6 +1220,23 @@ mod tests {
         assert_eq!(fresh.sent.len(), 1, "{:?}", fresh.sent.keys().collect::<Vec<_>>());
         assert_eq!(fresh.sent["many"].len(), MAX_REQUESTS_PER_USER_PER_HOUR);
 
+        // D3-09: requests sent before the machine started (older than its uptime, which an `Instant` cannot hold)
+        // still count after a reboot, until their hour is over.
+        let mut stored = StoredQuota::default();
+        stored.sent.insert(user.into(), vec![secs - 3000; MAX_REQUESTS_PER_USER_PER_HOUR]);
+        let mut rebooted = UserQuota::default();
+        let boot_now = Instant::now();
+        rebooted.restore(stored, wall, boot_now);
+        assert!(!rebooted.allows(user, boot_now), "still over the limit after a reboot");
+        assert!(rebooted.allows(user, boot_now + Duration::from_secs(601)), "free once the hour is over");
+        // Stored again, the times come back as they were.
+        let mut stored = StoredQuota::default();
+        stored.sent.insert(user.into(), vec![secs - 3000]);
+        let mut q = UserQuota::default();
+        q.restore(stored, wall, boot_now);
+        let back = q.stored(wall, boot_now);
+        assert_eq!(back.sent[user], vec![secs - 3000]);
+
         for junk in [&b"{ not json"[..], br#"{"sent": {"a": "b"}}"#, &vec![b' '; 300 * 1024]] {
             std::fs::write(&file, junk).expect("write");
             assert!(UserQuota::load(file.clone()).sent.is_empty());
@@ -921,11 +1254,11 @@ mod tests {
         let id = Uuid::new_v4();
         write_request(&dir, &id, serde_json::json!({"subject": "Help", "user_name": "Jo"}));
         let owner = platform::file_owner_sid(&dir.join(request_file_name(&id))).expect("owner");
-        let mut quota = UserQuota::default();
+        let mut st = SpoolState::default();
         for _ in 0..MAX_REQUESTS_PER_USER_PER_HOUR {
-            quota.record(&owner, Instant::now());
+            st.quota.record(&owner, Instant::now());
         }
-        process_once(&core, &mut RetryBook::default(), &mut quota).await;
+        process_once(&core, &mut st).await;
         let result: TicketResult =
             serde_json::from_str(&std::fs::read_to_string(dir.join(result_file_name(&id))).expect("result"))
                 .expect("json");
@@ -943,8 +1276,8 @@ mod tests {
         let bad = Uuid::new_v4();
         write_request(&dir, &bad, serde_json::json!({"subject": "", "user_name": "Jo"}));
 
-        let mut retries = RetryBook::default();
-        process_once(&core, &mut retries, &mut UserQuota::default()).await;
+        let mut st = SpoolState::default();
+        process_once(&core, &mut st).await;
 
         assert!(
             dir.join(request_file_name(&good)).exists(),
@@ -960,12 +1293,12 @@ mod tests {
                 .expect("json");
         assert_eq!(result, TicketResult::failure("a subject is required"));
         assert!(
-            retries.waiting.contains(&good),
+            st.retries.waiting.contains(&good),
             "the valid request is remembered as waiting"
         );
         // A waiting request is not read again on every scan; one that cannot be read would otherwise be answered.
         std::fs::write(dir.join(request_file_name(&good)), b"changed while waiting").expect("rewrite");
-        process_once(&core, &mut retries, &mut UserQuota::default()).await;
+        process_once(&core, &mut st).await;
         assert!(dir.join(request_file_name(&good)).exists());
         crate::core::testing::cleanup(&core);
     }
@@ -1038,8 +1371,8 @@ mod tests {
             }),
         );
 
-        let mut retries = RetryBook::default();
-        process_once(&core, &mut retries, &mut UserQuota::default()).await;
+        let mut st = SpoolState::default();
+        process_once(&core, &mut st).await;
         let request = tokio::time::timeout(Duration::from_secs(30), server)
             .await
             .expect("server")

@@ -316,8 +316,9 @@ mod imp {
             .map(|p| p.version)
             .filter(|v| !v.is_empty());
         let outcome = watch_new_version(&paths, &service, target, CONFIRM_LIMIT, "");
-        // Settled either way: the task for a restart of the machine is not needed any more.
-        crate::recovery::disarm(&paths);
+        // Settled either way: the task for a restart of the machine is not needed any more, unless a rollback left
+        // no agent binary in place (D3-02), which is what the task's `PutBack` plan repairs.
+        crate::recovery::disarm_if_installed(&paths);
         outcome
     }
 
@@ -373,9 +374,14 @@ mod imp {
                 Ok(())
             }
         };
-        // The record goes last: if this helper is cut short as well, the next start tries again.
-        recovery::remove_task();
-        let _ = std::fs::remove_file(paths.update_recovery_file());
+        // The record goes last: if this helper is cut short as well, the next start tries again. Kept while the
+        // agent binary is missing (D3-02), so the next system start can still put the previous one back.
+        if current.is_file() {
+            recovery::remove_task();
+            let _ = std::fs::remove_file(paths.update_recovery_file());
+        } else {
+            log::error!(target: "update", "the agent binary is still missing; the recovery task stays armed");
+        }
         if let Err(e) = &outcome {
             log::error!(target: "update", "recovery after a restart during an update: {e:#}");
         }
@@ -463,7 +469,18 @@ mod imp {
         let bad = crate::selfupdate::with_suffix(current, ".bad");
         let _ = std::fs::remove_file(&bad);
         std::fs::rename(current, &bad).context("could not move the failed binary aside")?;
-        std::fs::rename(old, current).context("could not restore the previous binary")?;
+        if let Err(e) = std::fs::rename(old, current) {
+            // D3-02: never leave the service without a binary. The failed build goes back in place (the next
+            // start reports it); if even that fails, the recovery task stays armed to put `.old` back.
+            let back = std::fs::rename(&bad, current);
+            let _ = service.start::<&str>(&[]);
+            return Err(match back {
+                Ok(()) => anyhow::anyhow!("could not restore the previous binary ({e}); the failed build was put back in place"),
+                Err(b) => anyhow::anyhow!(
+                    "could not restore the previous binary ({e}), and the failed build could not be put back either ({b})"
+                ),
+            });
+        }
         let _ = crate::platform::delete_on_reboot(&bad);
         // The tray helper goes back with it, so the two stay on the same version.
         if let Some(dir) = current.parent() {
