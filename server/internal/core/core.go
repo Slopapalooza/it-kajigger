@@ -91,7 +91,10 @@ func Mount(pub, priv chi.Router, a *app.App) {
 
 var clients = &crud.Resource{
 	Table: "clients", Label: "client", SoftDelete: true, Sort: "t.name", AccessColumn: "t.id",
-	Search: []string{"t.name", "t.abbreviation", "t.website", "t.netbox_tenant_name"},
+	// Deleting a client for good takes its contacts, credentials, documents, files, domains, certificates, licenses,
+	// time entries, agreements, and enrollment tokens with it; "Manage clients" archives.
+	AdminPermanentDelete: true,
+	Search:               []string{"t.name", "t.abbreviation", "t.website", "t.netbox_tenant_name"},
 	Fields: []crud.Field{
 		{Name: "name", Required: true}, {Name: "abbreviation"}, {Name: "type"}, {Name: "website"}, {Name: "phone"},
 		{Name: "email"}, {Name: "address"}, {Name: "city"}, {Name: "state"}, {Name: "postal_code"}, {Name: "country"},
