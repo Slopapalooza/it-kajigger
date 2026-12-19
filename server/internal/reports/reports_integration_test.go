@@ -228,6 +228,27 @@ func TestReports(t *testing.T) {
 			t.Error("limited technician sees the test client's tickets")
 		}
 	}
+	// Tickets without a client are closed to a limited technician, so the reports leave them and their time out.
+	limitedTotals := func(path string) map[string]any {
+		t.Helper()
+		st, out, body := get(limited, path)
+		if st != 200 {
+			t.Fatalf("%s: %d %s", path, st, body)
+		}
+		return out["totals"].(map[string]any)
+	}
+	ticketsBefore, timeBefore := limitedTotals("/reports/tickets?group=priority"), limitedTotals("/reports/time?group=technician")
+	var clientless int64
+	row(&clientless, `insert into tickets(subject, priority, status) values('Report test without a client '||$1, 'high', 'open') returning id`, stamp)
+	t.Cleanup(func() { _, _ = a.DB.Exec(context.Background(), `delete from tickets where id = $1`, clientless) })
+	q(`insert into time_entries(user_id, ticket_id, minutes, started_at) values($1, $2, 77, now() - interval '1 hour')`, userID, clientless)
+	ticketsAfter, timeAfter := limitedTotals("/reports/tickets?group=priority"), limitedTotals("/reports/time?group=technician")
+	if ticketsAfter["opened"] != ticketsBefore["opened"] || ticketsAfter["open_now"] != ticketsBefore["open_now"] {
+		t.Errorf("limited ticket report counts a ticket without a client: %v, then %v", ticketsBefore, ticketsAfter)
+	}
+	if timeAfter["hours"] != timeBefore["hours"] {
+		t.Errorf("limited time report counts time on a ticket without a client: %v, then %v", timeBefore["hours"], timeAfter["hours"])
+	}
 	if st, _, _ := get(limited, "/reports/revenue"); st != 403 {
 		t.Errorf("revenue without billing access: %d", st)
 	}

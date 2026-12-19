@@ -230,3 +230,48 @@ func TestFilePermissionsByKind(t *testing.T) {
 		t.Errorf("tickets-only internal attachment: %d %v", st, out)
 	}
 }
+
+// A ticket without a client is closed to a technician limited to some clients, on the time routes too; their own
+// internal time (no ticket, no client) keeps working.
+func TestLimitedTechnicianTimeOnClientlessTickets(t *testing.T) {
+	h := newAPIHarness(t)
+	ctx := context.Background()
+	a := testApp
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	stamp := strings.ReplaceAll(time.Now().Format("150405.000"), ".", "")
+	var clientID, ticketID, techID, otherEntry int64
+	must(a.DB.QueryRow(ctx, `insert into clients (name) values ($1) returning id`, "Time limited "+stamp).Scan(&clientID))
+	must(a.DB.QueryRow(ctx, `insert into tickets (subject) values ($1) returning id`, "Unknown sender "+stamp).Scan(&ticketID))
+	must(a.DB.QueryRow(ctx, `select id from users order by id limit 1`).Scan(&techID))
+	must(a.DB.QueryRow(ctx, `insert into time_entries (user_id, ticket_id, minutes, notes) values ($1, $2, 5, $3) returning id`, techID, ticketID, "clientless "+stamp).Scan(&otherEntry))
+	t.Cleanup(func() {
+		_, _ = a.DB.Exec(ctx, `delete from time_entries where ticket_id = $1 or notes like $2`, ticketID, "%"+stamp)
+		_, _ = a.DB.Exec(ctx, `delete from timers where user_id = $1`, techID)
+		_, _ = a.DB.Exec(ctx, `delete from tickets where id = $1`, ticketID)
+		_, _ = a.DB.Exec(ctx, `delete from clients where id = $1`, clientID)
+	})
+	limited := &auth.User{ID: techID, Name: "Limited", Role: "technician", ClientIDs: []int64{clientID},
+		Perms: map[string]bool{"tickets.view": true, "tickets.edit": true}}
+
+	if st, out := h.do(limited, "POST", "/time", fmt.Sprintf(`{"ticket_id":%d,"minutes":1}`, ticketID)); st != 403 {
+		t.Errorf("log time on a ticket without a client: %d %v", st, out)
+	}
+	if st, out := h.do(limited, "POST", "/time/timer/start", fmt.Sprintf(`{"ticket_id":%d}`, ticketID)); st != 403 {
+		t.Errorf("start a timer on a ticket without a client: %d %v", st, out)
+	}
+	st, out := h.do(limited, "GET", "/time?q="+stamp+"&limit=200", "")
+	if st != 200 || strings.Contains(fmt.Sprint(out["items"]), "clientless") {
+		t.Errorf("time list shows time on a ticket without a client: %d %v", st, out["items"])
+	}
+	if st, out := h.do(limited, "POST", "/time", `{"minutes":15,"notes":"internal `+stamp+`"}`); st != 201 {
+		t.Errorf("internal time: %d %v", st, out)
+	}
+	if st, out := h.do(limited, "POST", "/time", fmt.Sprintf(`{"client_id":%d,"minutes":15,"notes":"client %s"}`, clientID, stamp)); st != 201 {
+		t.Errorf("time for their client: %d %v", st, out)
+	}
+}

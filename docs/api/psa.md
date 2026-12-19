@@ -660,7 +660,9 @@ Time entries are the record of work and what billing reads. A reply with `minute
 changed, and removed with the reply's minutes; `work_type_id` may be sent with the reply); other time is logged
 directly, on a ticket, for a client without a ticket, or as internal time with neither. An entry that is on an
 invoice cannot change (409). Ticket rows' `minutes_total` and `minutes_unbilled` come from entries; replies add
-`invoice_id`, `work_type_id`, and `work_type_name` from theirs.
+`invoice_id`, `work_type_id`, and `work_type_name` from theirs. Time follows its ticket's client: technicians limited to
+some clients can neither see nor log time on a ticket without a client (403), as on every ticket route, while internal
+time stays open to them. The time and tickets reports leave those tickets out for them too.
 
 | Method | Path | Notes |
 |---|---|---|

@@ -110,6 +110,10 @@ func (m *module) listTime(w http.ResponseWriter, r *http.Request) error {
 	}
 	f.search(r, "e.notes", "t.subject")
 	f.access(r, "coalesce(t.client_id, e.client_id)", true)
+	if access.Limited(r) {
+		// Internal time has no client; a ticket without a client is closed to these technicians, so its time is too.
+		f.raw("(e.ticket_id is null or t.client_id is not null)")
+	}
 	list, err := m.page(r, timeCols, timeFrom, f, orderBy(r, map[string]string{"started_at": "e.started_at", "minutes": "e.minutes", "user_name": "user_name", "client_name": "c.name"}, "e.started_at desc, e.id desc"))
 	if err != nil {
 		return err
@@ -212,7 +216,7 @@ func (m *module) createTime(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	if err := access.Allowed(r, cid, true); err != nil {
+	if err := timeAllowed(r, t.ticketID, cid); err != nil {
 		return err
 	}
 	userID, userName := u.ID, u.Name
@@ -244,6 +248,21 @@ func (m *module) createTime(w http.ResponseWriter, r *http.Request) error {
 	}
 	m.a.Audit(r, "create", "time_entry", id, deref(cid), "Logged time")
 	return m.writeTime(w, r, http.StatusCreated, id)
+}
+
+// timeAllowed checks the client of time being logged. Internal time (no ticket, no client) is open to every
+// technician; time on a ticket follows the ticket, and a ticket without a client is closed to technicians limited to
+// some clients, as it is on every ticket route.
+func timeAllowed(r *http.Request, ticketID, clientID *int64) error {
+	return access.Allowed(r, clientID, ticketID == nil)
+}
+
+// timeEntryClient is the client a time entry belongs to (its ticket's, else its own), 0 for internal time.
+func timeEntryClient(ctx context.Context, db dbtx, id int64) int64 {
+	var cid *int64
+	_ = db.QueryRow(ctx, `select coalesce(t.client_id, e.client_id) from time_entries e left join tickets t on t.id = e.ticket_id
+		where e.id = $1`, id).Scan(&cid)
+	return deref(cid)
 }
 
 func nilIf[T any](cond bool, v *T) *T {
@@ -324,7 +343,7 @@ func (m *module) updateTime(w http.ResponseWriter, r *http.Request) error {
 			if err != nil {
 				return err
 			}
-			if err := access.Allowed(r, cid, true); err != nil {
+			if err := timeAllowed(r, t.ticketID, cid); err != nil {
 				return err
 			}
 			set.set("ticket_id", t.ticketID)
@@ -346,7 +365,7 @@ func (m *module) updateTime(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	m.a.Audit(r, "update", "time_entry", id, 0, "Changed logged time")
+	m.a.Audit(r, "update", "time_entry", id, timeEntryClient(ctx, m.a.DB, id), "Changed logged time")
 	return m.writeTime(w, r, http.StatusOK, id)
 }
 
@@ -356,11 +375,13 @@ func (m *module) deleteTime(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	ctx, u := r.Context(), auth.From(r.Context())
+	var clientID int64
 	err = pgx.BeginFunc(ctx, m.a.DB, func(tx pgx.Tx) error {
 		replyID, _, err := lockEntry(ctx, tx, u, id)
 		if err != nil {
 			return err
 		}
+		clientID = timeEntryClient(ctx, tx, id)
 		if replyID != nil {
 			if _, err := tx.Exec(ctx, `update ticket_replies set minutes_worked = 0 where id = $1`, *replyID); err != nil {
 				return err
@@ -372,7 +393,7 @@ func (m *module) deleteTime(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	m.a.Audit(r, "delete", "time_entry", id, 0, "Deleted logged time")
+	m.a.Audit(r, "delete", "time_entry", id, clientID, "Deleted logged time")
 	httpx.OK(w, map[string]any{"ok": true})
 	return nil
 }
@@ -449,7 +470,7 @@ func (m *module) startTimer(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	if err := access.Allowed(r, cid, true); err != nil {
+	if err := timeAllowed(r, t.ticketID, cid); err != nil {
 		return err
 	}
 	if t.workTypeID == nil {
@@ -542,7 +563,7 @@ func (m *module) stopTimer(w http.ResponseWriter, r *http.Request) error {
 		httpx.OK(w, map[string]any{"entry": nil})
 		return nil
 	}
-	m.a.Audit(r, "create", "time_entry", *id, 0, "Logged time from a timer")
+	m.a.Audit(r, "create", "time_entry", *id, timeEntryClient(ctx, m.a.DB, *id), "Logged time from a timer")
 	row, err := m.a.QueryMap(ctx, timeCols+timeFrom+" where e.id = $1", *id)
 	if err != nil {
 		return err
