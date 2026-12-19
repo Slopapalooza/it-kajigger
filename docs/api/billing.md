@@ -350,7 +350,7 @@ only read the catalog).
 | GET | `/accounting/records?status=failed\|waiting\|synced\|voided&entity=` | what was sent or failed (200 newest), with `missing` |
 | POST | `/accounting/qbd/password` | a new Web Connector password, returned once |
 | GET | `/accounting/qbd/app.qwc` | the file to add to the QuickBooks Web Connector |
-| POST | `/public/accounting/qbwc` | the Web Connector's SOAP service (user name `kajigger` and the password) |
+| POST | `/public/accounting/qbwc` | the Web Connector's SOAP service (user name `kajigger` and the password). 404 unless QuickBooks Desktop is the accounting system. A call may be larger than 64 KB (up to 32 MB, else 413) only when it is `sendRequestXML` or `receiveResponseXML` with the ticket of a running session; `connectionError` is recorded and logged (message cut to 200 characters) only for a running session |
 
 Settings: `provider (qbo|xero|qbd|"")`, `client_id`, `sandbox` (QuickBooks Online), `xero_scopes` (default
 `offline_access accounting.contacts accounting.invoices accounting.payments accounting.banktransactions

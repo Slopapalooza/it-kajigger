@@ -1,6 +1,7 @@
 package accounting
 
 import (
+	"bytes"
 	"context"
 	"crypto/subtle"
 	"encoding/xml"
@@ -13,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"kajigger/internal/httpx"
 )
@@ -67,6 +69,14 @@ func (s *qbdSessions) get(ticket string) *qbdSession {
 		v.used = time.Now()
 	}
 	return v
+}
+
+// live reports whether ticket names a running session, without counting as a call.
+func (s *qbdSessions) live(ticket string) bool {
+	s.Lock()
+	defer s.Unlock()
+	s.expire()
+	return s.m[ticket] != nil
 }
 
 // expire drops sessions idle for an hour (a long run against a slow company file keeps its session). Locked.
@@ -128,16 +138,13 @@ func (m *module) qbwc(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	const maxBody = 32 << 20
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxBody+1))
-	if err != nil {
-		http.Error(w, "bad request", http.StatusBadRequest)
-		return
-	}
-	if len(body) > maxBody {
-		// Cut short, it would only fail to parse; say why instead.
-		slog.Warn("QuickBooks Web Connector request is larger than 32 MB; refused")
+	body, err := readQBWC(r.Body, sessions.live)
+	switch {
+	case errors.Is(err, errQBWCTooLarge):
 		http.Error(w, "request too large", http.StatusRequestEntityTooLarge)
+		return
+	case err != nil:
+		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
 	var env struct {
@@ -165,12 +172,14 @@ func (m *module) qbwc(w http.ResponseWriter, r *http.Request) {
 	case "receiveResponseXML":
 		soapReply(w, method, fmt.Sprint(m.qbdReceive(ctx, call.Ticket, call.Response, call.HResult, call.Message)))
 	case "connectionError":
+		// Logged and kept only for a live session: the method needs no password, so anyone can call it.
 		if s := sessions.get(call.Ticket); s != nil {
+			msg := clipRunes(call.Message, 200)
 			s.mu.Lock()
-			s.lastErr = "QuickBooks could not be opened: " + call.Message
+			s.lastErr = "QuickBooks could not be opened: " + msg
 			s.mu.Unlock()
+			slog.Warn("QuickBooks Web Connector connection error", "hresult", clipRunes(call.HResult, 40), "message", msg)
 		}
-		slog.Warn("QuickBooks Web Connector connection error", "hresult", call.HResult, "message", call.Message)
 		soapReply(w, method, "done")
 	case "getLastError":
 		msg := "No error"
@@ -190,6 +199,109 @@ func (m *module) qbwc(w http.ResponseWriter, r *http.Request) {
 	default:
 		http.Error(w, "unknown method", http.StatusBadRequest)
 	}
+}
+
+// Web Connector request sizes. Only a call that carries a live session's ticket can bring a large qbXML document
+// (the company's host details, or a response such as the whole catalog); every other call is small, so a caller
+// without a ticket cannot make the server buffer and parse a large body.
+const (
+	qbwcMaxSmall = 64 << 10
+	qbwcMaxLarge = 32 << 20
+)
+
+var errQBWCTooLarge = errors.New("request too large")
+
+// limitReader reads up to limit bytes and fails with errQBWCTooLarge past that. The limit can be raised while
+// reading.
+type limitReader struct {
+	r     io.Reader
+	n     int64
+	limit int64
+}
+
+func (l *limitReader) Read(p []byte) (int, error) {
+	if l.n > l.limit {
+		return 0, errQBWCTooLarge
+	}
+	if room := l.limit - l.n + 1; int64(len(p)) > room {
+		p = p[:room]
+	}
+	n, err := l.r.Read(p)
+	l.n += int64(n)
+	if l.n > l.limit {
+		return n, errQBWCTooLarge
+	}
+	return n, err
+}
+
+// readQBWC reads a Web Connector request. It first reads the SOAP method and, for the calls that send qbXML, the
+// ticket, which comes first in those calls; the body may then grow past qbwcMaxSmall only when live says the ticket
+// names a running session.
+func readQBWC(body io.Reader, live func(ticket string) bool) ([]byte, error) {
+	lr := &limitReader{r: body, limit: qbwcMaxSmall}
+	var buf bytes.Buffer
+	dec := xml.NewDecoder(io.TeeReader(lr, &buf))
+	method, ticket, err := peekQBWC(dec)
+	if err != nil {
+		if errors.Is(err, errQBWCTooLarge) {
+			return nil, err
+		}
+		// Not a SOAP call this server reads; let the full parse refuse it.
+	}
+	if (method == "sendRequestXML" || method == "receiveResponseXML") && ticket != "" && live(ticket) {
+		lr.limit = qbwcMaxLarge
+	}
+	if _, err := io.Copy(&buf, lr); err != nil {
+		if errors.Is(err, errQBWCTooLarge) && lr.limit == qbwcMaxLarge {
+			slog.Warn("QuickBooks Web Connector request is larger than 32 MB; refused")
+		}
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// peekQBWC reads the envelope up to the method's first field and returns the method and, when that field is the
+// ticket, the ticket.
+func peekQBWC(dec *xml.Decoder) (method, ticket string, err error) {
+	depth, inBody := 0, false
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			return method, "", err
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			depth++
+			switch {
+			case depth == 2:
+				inBody = t.Name.Local == "Body"
+			case depth == 3 && inBody: // Envelope > Body > method
+				method = t.Name.Local
+			case depth == 4 && inBody:
+				if t.Name.Local != "ticket" {
+					return method, "", nil
+				}
+				var v string
+				if err := dec.DecodeElement(&v, &t); err != nil {
+					return method, "", err
+				}
+				return method, strings.TrimSpace(v), nil
+			}
+		case xml.EndElement:
+			if depth == 3 && inBody {
+				return method, "", nil // a method with no fields
+			}
+			depth--
+		}
+	}
+}
+
+// clipRunes shortens s to at most n runes.
+func clipRunes(s string, n int) string {
+	if utf8.RuneCountInString(s) <= n {
+		return s
+	}
+	return string([]rune(s)[:n]) + "…"
 }
 
 // qbdAuthenticate checks the Web Connector's password and opens a session. The status is "" (use the company file
