@@ -251,13 +251,15 @@ type storedBlob struct {
 }
 
 // finishUpload checks a complete upload of the technician (size, SHA-256 against the vendor's, zip contents), stores
-// its content, and removes the upload. The blob is kept only while a version points at it: a caller that does not
-// insert one calls dropBlobIfUnused.
+// its content, removes the upload, and calls insert to add the version that points at the content. insert runs under
+// libMu, from placing the blob to the version's insert, so a delete or prune of another version with the same content
+// cannot remove the blob in between (review D1-21). When insert fails, the blob is removed again unless another
+// version uses it, and insert's error is returned.
 //
 // accept (optional) checks the content before the upload is used up: when it refuses, the upload stays, so the
 // technician can change a setting (keep an archive as a file, confirm a flagged file) and try again without sending it
 // again. A refused hash drops the upload: that content is not the file the technician meant.
-func (m *module) finishUpload(ctx context.Context, id string, userID int64, accept func(*storedBlob) error) (*storedBlob, error) {
+func (m *module) finishUpload(ctx context.Context, id string, userID int64, accept func(*storedBlob) error, insert func(*storedBlob) error) (*storedBlob, error) {
 	l := uploadLock(id)
 	l.Lock()
 	defer l.Unlock()
@@ -333,16 +335,14 @@ func (m *module) finishUpload(ctx context.Context, id string, userID int64, acce
 	}
 	_, _ = m.a.DB.Exec(ctx, `delete from library_uploads where id = $1`, id)
 	uploadLocks.Delete(id)
+	if err := insert(b); err != nil {
+		m.dropBlobIfUnusedLocked(ctx, b.SHA256)
+		return nil, err
+	}
 	return b, nil
 }
 
-// dropBlobIfUnused removes stored content that no version points at.
-func (m *module) dropBlobIfUnused(ctx context.Context, sum string) {
-	libMu.Lock()
-	defer libMu.Unlock()
-	m.dropBlobIfUnusedLocked(ctx, sum)
-}
-
+// dropBlobIfUnusedLocked removes stored content that no version points at. The caller holds libMu.
 func (m *module) dropBlobIfUnusedLocked(ctx context.Context, sum string) {
 	var used bool
 	if err := m.a.DB.QueryRow(ctx, `select exists(select 1 from library_versions where sha256 = $1)`, sum).Scan(&used); err != nil || used {
