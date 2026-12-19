@@ -122,6 +122,9 @@ Certificates from a CA renew on their own. IT-Kajigger asks the CA when to renew
 otherwise renews after two thirds of the lifetime: about 60 days into a 90-day certificate. That keeps working as
 Let's Encrypt shortens lifetimes (64 days from February 2027, 45 days from February 2028).
 
+Renewal waits while the server is in maintenance mode (an update or a restore), so a certificate is never ordered
+after the update's backup and lost by a rollback.
+
 A failed renewal is retried with growing pauses (1 hour, doubling to 12 hours; at most 2 hours apart in the last
 three days). Administrators see a banner and get an alert through the notification channels; the certificate in use
 keeps working until it expires. Alerts also go out 14 and 3 days before expiry if no renewal has succeeded by then.

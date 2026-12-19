@@ -80,6 +80,11 @@ func (s *Service) renewTick(ctx context.Context) {
 			slog.Error("https: renewal worker panicked", "panic", rec)
 		}
 	}()
+	// Maintenance mode (an update, a restore): no background work. A certificate ordered after the update's backup
+	// would be lost by a rollback, and ordering it again counts against the CA's limits.
+	if s.a.Maint.Active() {
+		return
+	}
 	s.failStale(ctx)
 	c, err := s.activeRow(ctx)
 	if err != nil || c == nil {
