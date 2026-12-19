@@ -1,0 +1,245 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 18:03:02 -0500
+Subject: [PATCH 30/33] Keep network text out of the logs in raw form, and rate
+ the lines anyone can cause
+
+Code review 2026-12-18, finding C-09. Some log lines wrote what a
+caller sent as it came: the ID of a punch hole request with a wrong
+server key (no token needed, and the connection stays open for more),
+a registration's ID, uuid, and key, and in hbbr the pair ID of a relay
+request (up to 128 KiB, which hbbr never checked against the rule hbbs
+applies). Each message could add tens of kilobytes to the container
+log, newlines included, so a steady stream filled the disk the
+IT-Kajigger server and its database usually share, and a caller could
+write lines that look like hbbs's own.
+
+- hbbs: IDs go through printable_id (48 characters, nothing that can
+  break a line) in the registration, IP change, and wrong-key lines;
+  uuids and keys through the new itkj::printable_bytes (hex of the
+  first 32 bytes and the length). The wrong-key line and the two
+  mismatch lines are written at most once a minute, with the number
+  held back.
+- hbbr: a relay request whose pair ID breaks hbbs's rule
+  (validate_relay_uuid, now public: 1 to 128 letters, digits, "-",
+  "_") is dropped before anything is logged or stored; hbbs passes on
+  only IDs within it, so real legs always meet it. That line and the
+  wrong-key line are written at most once a minute.
+
+The Compose file in IT-Kajigger caps the size of both containers'
+logs.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/itkj.rs              | 23 ++++++++++++++++++
+ src/peer.rs              |  8 ++++++-
+ src/relay_server.rs      | 22 +++++++++++++++--
+ src/rendezvous_server.rs | 51 ++++++++++++++++++++++++++--------------
+ 4 files changed, 83 insertions(+), 21 deletions(-)
+
+diff --git a/src/itkj.rs b/src/itkj.rs
+index acb41fe..db5c94f 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -1014,6 +1014,18 @@ pub fn printable_id(id: &str) -> String {
+     printable(id)
+ }
+ 
++/// Untrusted bytes (a registration's uuid or key) for a log line: hex of the first 32 bytes and
++/// the length, never the bytes themselves.
++pub fn printable_bytes(b: &[u8]) -> String {
++    const SHOWN: usize = 32;
++    let hex: String = b.iter().take(SHOWN).map(|x| format!("{x:02x}")).collect();
++    if b.len() > SHOWN {
++        format!("{hex}... ({} bytes)", b.len())
++    } else {
++        format!("{hex} ({} bytes)", b.len())
++    }
++}
++
+ /// Untrusted text for a log line: nothing that could break out of it.
+ fn printable(s: &str) -> String {
+     s.chars()
+@@ -1160,6 +1172,17 @@ mod tests {
+     use super::*;
+     use std::net::Ipv4Addr;
+ 
++    #[test]
++    fn network_text_reaches_the_log_only_in_printable_form() {
++        assert_eq!(printable_bytes(b"\x01\n"), "010a (2 bytes)");
++        let long = vec![b'\n'; 65536];
++        let shown = printable_bytes(&long);
++        assert!(shown.ends_with("... (65536 bytes)"), "{shown}");
++        assert_eq!(shown.len(), 64 + "... (65536 bytes)".len());
++        assert_eq!(printable_id("12345\nITKJ session x authorized"), "12345?ITKJ session x authorized");
++        assert_eq!(printable_id(&"9".repeat(1000)).len(), 48);
++    }
++
+     const NOW: i64 = 1_800_000_000;
+     const ID: &str = "123456789";
+ 
+diff --git a/src/peer.rs b/src/peer.rs
+index 9e4cbec..4e7d62c 100644
+--- a/src/peer.rs
++++ b/src/peer.rs
+@@ -102,7 +102,13 @@ impl PeerMap {
+         pk: Bytes,
+         ip: String,
+     ) -> register_pk_response::Result {
+-        log::info!("update_pk {} {:?} {:?} {:?}", id, addr, uuid, pk);
++        log::info!(
++            "update_pk {} {:?} {} {}",
++            crate::itkj::printable_id(&id),
++            addr,
++            crate::itkj::printable_bytes(&uuid),
++            crate::itkj::printable_bytes(&pk)
++        );
+         let (info_str, guid) = {
+             let mut w = peer.write().await;
+             w.socket_addr = addr;
+diff --git a/src/relay_server.rs b/src/relay_server.rs
+index 18f95c0..313c935 100644
+--- a/src/relay_server.rs
++++ b/src/relay_server.rs
+@@ -505,6 +505,11 @@ async fn make_pair(
+     Ok(())
+ }
+ 
++/// ITKJ: requests with the wrong key, logged at most once a minute.
++static BAD_KEY_LOG: hbbs::itkj::LogEvery = hbbs::itkj::LogEvery::new(std::time::Duration::from_secs(60));
++/// ITKJ: requests with a pair ID outside hbbs's rule, logged at most once a minute.
++static BAD_PAIR_ID_LOG: hbbs::itkj::LogEvery = hbbs::itkj::LogEvery::new(std::time::Duration::from_secs(60));
++
+ /// Checks a configured relay key and pairs a request with a waiting connection.
+ async fn make_pair_(
+     stream: impl StreamTrait,
+@@ -520,10 +525,23 @@ async fn make_pair_(
+         if let Ok(msg_in) = RendezvousMessage::parse_from_bytes(&bytes) {
+             if let Some(rendezvous_message::Union::RequestRelay(rf)) = msg_in.union {
+                 if !key.is_empty() && rf.licence_key != key {
+-                    log::warn!("Relay authentication failed from {} - invalid key", addr);
++                    if let Some(held) = BAD_KEY_LOG.due() {
++                        log::warn!("Relay authentication failed from {} - invalid key ({held} more since the last line)", addr);
++                    }
++                    return;
++                }
++                // ITKJ: the pair ID is the caller's text, logged and kept as a key below. hbbs
++                // passes on only IDs within its rule, so a real leg always meets it.
++                if let Err(err) = hbbs::validate_relay_uuid(&rf.uuid) {
++                    if let Some(held) = BAD_PAIR_ID_LOG.due() {
++                        log::warn!(
++                            "ITKJ relay dropped a request from {addr}: {err} (length {}; {held} more since the last line)",
++                            rf.uuid.len()
++                        );
++                    }
+                     return;
+                 }
+-                if !rf.uuid.is_empty() {
++                {
+                     // ITKJ: the pair ticket hbbs gave the viewer, if this is the viewer's leg.
+                     let now = hbbs::common::now() as i64;
+                     let pk = hbbs::itkj::parse_public_key(key).ok();
+diff --git a/src/rendezvous_server.rs b/src/rendezvous_server.rs
+index 6638a20..0e6337c 100644
+--- a/src/rendezvous_server.rs
++++ b/src/rendezvous_server.rs
+@@ -82,7 +82,8 @@ static ALWAYS_USE_RELAY: AtomicBool = AtomicBool::new(false);
+ const MAX_RELAY_UUID_LEN: usize = 128;
+ 
+ // The peer sends this uuid to whatever relay_server names, so keep control bytes out of it.
+-fn validate_relay_uuid(value: &str) -> Result<(), &'static str> {
++// ITKJ: hbbr applies the same rule before it logs or stores a pair ID.
++pub fn validate_relay_uuid(value: &str) -> Result<(), &'static str> {
+     if value.is_empty()
+         || value.len() > MAX_RELAY_UUID_LEN
+         || !value
+@@ -493,14 +494,16 @@ impl RendezvousServer {
+                         } else {
+                             if peer.uuid == rk.uuid {
+                                 if peer.info.ip != ip && peer.pk != rk.pk {
+-                                    log::warn!(
+-                                        "Peer {} ip/pk mismatch: {}/{:?} vs {}/{:?}",
+-                                        id,
+-                                        ip,
+-                                        rk.pk,
+-                                        peer.info.ip,
+-                                        peer.pk,
+-                                    );
++                                    if let Some(held) = MISMATCH_LOG.due() {
++                                        log::warn!(
++                                            "Peer {} ip/pk mismatch: {}/{:?} vs {}/{:?} ({held} more since the last line)",
++                                            crate::itkj::printable_id(&id),
++                                            ip,
++                                            rk.pk,
++                                            peer.info.ip,
++                                            peer.pk,
++                                        );
++                                    }
+                                     drop(peer);
+                                     return send_uuid_mismatch(socket, addr).await;
+                                 }
+@@ -518,12 +521,14 @@ impl RendezvousServer {
+                                     }
+                                     return Ok(());
+                                 }
+-                                log::warn!(
+-                                    "Peer {} uuid mismatch: {:?} vs {:?}",
+-                                    id,
+-                                    rk.uuid,
+-                                    peer.uuid
+-                                );
++                                if let Some(held) = MISMATCH_LOG.due() {
++                                    log::warn!(
++                                        "Peer {} uuid mismatch: {} vs {} ({held} more since the last line)",
++                                        crate::itkj::printable_id(&id),
++                                        crate::itkj::printable_bytes(&rk.uuid),
++                                        crate::itkj::printable_bytes(&peer.uuid)
++                                    );
++                                }
+                                 drop(peer);
+                                 return send_uuid_mismatch(socket, addr).await;
+                             }
+@@ -831,7 +836,7 @@ impl RendezvousServer {
+                 old.socket_addr = socket_addr;
+                 old.last_reg_time = Instant::now();
+             } else if !request_pk {
+-                log::debug!("ITKJ kept the live registration of {} at {} (not {})", id, old.socket_addr, socket_addr);
++                log::debug!("ITKJ kept the live registration of {} at {} (not {})", crate::itkj::printable_id(&id), old.socket_addr, socket_addr);
+             }
+             let ip_change = if ip_change && old.reg_pk.0 <= 2 {
+                 Some(if old.socket_addr.port() == 0 {
+@@ -847,7 +852,7 @@ impl RendezvousServer {
+             (true, None)
+         };
+         if let Some(old) = ip_change {
+-            log::info!("IP change of {} from {} to {}", id, old, socket_addr);
++            log::info!("IP change of {} from {} to {}", crate::itkj::printable_id(&id), old, socket_addr);
+         }
+         let mut msg_out = RendezvousMessage::new();
+         msg_out.set_register_peer_response(RegisterPeerResponse {
+@@ -937,7 +942,15 @@ impl RendezvousServer {
+     ) -> ResultType<(RendezvousMessage, Option<(SocketAddr, String)>)> {
+         let mut ph = ph;
+         if !key.is_empty() && ph.licence_key != key {
+-            log::warn!("Authentication failed from {} for peer {} - invalid key", addr, ph.id);
++            // ITKJ: the ID is the caller's text, and this needs no token: printable, and at most
++            // one line a minute.
++            if let Some(held) = BAD_KEY_LOG.due() {
++                log::warn!(
++                    "Authentication failed from {} for peer {:?} - invalid key ({held} more since the last line)",
++                    addr,
++                    crate::itkj::printable_id(&ph.id)
++                );
++            }
+             let mut msg_out = RendezvousMessage::new();
+             msg_out.set_punch_hole_response(PunchHoleResponse {
+                 failure: punch_hole_response::Failure::LICENSE_MISMATCH.into(),
+@@ -1950,6 +1963,8 @@ static MISMATCH_ANSWERS: Lazy<std::sync::Mutex<crate::itkj::FailureLimiter>> = L
+         Duration::from_secs(3600),
+     ))
+ });
++static MISMATCH_LOG: crate::itkj::LogEvery = crate::itkj::LogEvery::new(Duration::from_secs(60));
++static BAD_KEY_LOG: crate::itkj::LogEvery = crate::itkj::LogEvery::new(Duration::from_secs(60));
+ static MISMATCH_HELD_LOG: crate::itkj::LogEvery = crate::itkj::LogEvery::new(Duration::from_secs(60));
+ static FORGED_MISMATCH_LOG: crate::itkj::LogEvery = crate::itkj::LogEvery::new(Duration::from_secs(60));
+ 

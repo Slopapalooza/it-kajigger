@@ -853,9 +853,12 @@ portable, it runs as the signed-in user, installs nothing, and takes a new ID an
 exit. Until a build of it is published on the server, the support page says the app is not available yet.
 
 The app learns its server only from `support.json` inside its own signed file. Each server writes its support address
-there before it signs the app, and signs it again when the address changes, so a copy of a company's signed app can
-only ever connect people to that company. That is also why the server always signs it itself: a server that accepts
-only builds its operator signs cannot offer remote support.
+there before it signs the app, and signs it again when the address changes, so a copy of a company's signed setup
+file can only ever connect people to that company. That is also why the server always signs it itself: a server that
+accepts only builds its operator signs cannot offer remote support. The signature covers the setup file, not the
+folder it unpacks: someone who unpacks it can change `support.json` (or a library the program loads) and hand out the
+folder, and the program in it still shows the company's signature. Tell people to download the setup from the support
+page and never to run a program someone sent them in a folder or archive (code review of 2026-12-18, C-21).
 
 ### The app
 
@@ -956,6 +959,55 @@ machine as someone else who has the code.
   it, but it has not run against a server. The lab test above comes first.
 - No administrator access: the technician cannot answer User Account Control prompts or work in windows that run as
   administrator. That is stage 3 of the plan, with its own security review.
+
+## Code review of 2026-12-18: the forks
+
+The code review of 2026-12-18 found sessions that did not end where IT-Kajigger expected and a set of smaller gaps in
+both forks. Client patches 0108-0120 and server patches 0029-0033 fix them; the IT-Kajigger server's own part (each
+heartbeat answer naming every connection that belongs to no live session) is a separate change. All of it works with
+an IT-Kajigger server at 0.1.23, and with older modules and viewers. Written without a build of the client (the
+toolchain is not on the computer it was written on): CI builds it before a release, and the lab checks below are not
+run yet.
+
+What changes for people:
+
+- **Sessions end on the device too.** Every connection a session token admitted closes when the token expires (60
+  seconds of clock allowance), whatever IT-Kajigger can reach: a guest session or a support request at its end time,
+  a technician's session after 12 hours, IT-Kajigger's own limit for a connected session. The viewer says "the
+  session's time is up" and does not retry (client 0109). ITKJ Remote Support closes every connection, file transfer
+  included, when its request ends, and ends the request itself at its end time or when IT-Kajigger has not answered
+  for 90 seconds (0108, 0110).
+- **Viewer links must be complete.** A link without a token, or one whose key is not a 32-byte key, is refused, and
+  the viewer has no password field of its own: a session without a password ends instead of asking for one (0113,
+  0114). IT-Kajigger's links always carry all three. A link for a device that already has a tab asks "keep or
+  replace" however its ID is spelled (0115), and a link is handed only to a window of the same program file (0116).
+- **The first-server question speaks to guests.** It says what Yes does, asks for Yes only from someone who opened
+  the link just now, and shows the key last (0119).
+- **ITKJ Remote Support opens no listener** (0118), so Windows Firewall has nothing to ask about; its connections go
+  through the relay when a punch would have needed one. The viewer and the support app refuse `--service-control`
+  (0117).
+- **The rendezvous server** answers UUID_MISMATCH far less (0029; the module also ignores one it did not ask for,
+  0112), logs what callers send only in printable form and rate-limited, with log files capped in the Compose file
+  (0030), drops oversized and abandoned registrations (0031), gives every answer a time limit (0032), and keeps its
+  UDP socket when one datagram cannot be answered (0033). See `remote/server/README.md`.
+- **Chat and file reports** from one device are limited to 50 a minute, so the heartbeat always gets through (0111).
+
+Lab checks still to run: a guest session that outlives its end time on a device IT-Kajigger cannot reach; a support
+request whose server goes away; a support session on a computer with Windows Firewall on (no alert); a link with a
+wrong key or no token; uninstalling the viewer (its uninstaller still asks to remove a service, which now succeeds
+without doing anything).
+
+Decisions:
+
+- **Trust on first use for guests (C-17)**: kept. The viewer still asks once which server to trust, now in words a
+  guest can answer. A viewer setup that carries the instance's server and key, and a way to undo the choice from the
+  window, are left for the maintainer.
+- **What the support app's signature protects (C-21)**: the signed setup file, not the folder it unpacks. Documented
+  (above, "Remote support"); sealing the address and the libraries' digests into the signed program is left for the
+  maintainer.
+
+Rolling back: client 0108-0120 and server 0029-0033 change no stored data except that hbbs deletes registrations
+that never came back; going back is a release or image swap.
 
 ## Rolling back
 

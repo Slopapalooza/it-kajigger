@@ -113,8 +113,12 @@ its own stage and review (stage 3).
   already ignores names), its command line, or the registry. When the support address changes, the server writes the
   file again and signs the setup again. A download from before keeps working until that address stops answering.
 - Why it matters: if the address came from anywhere else, anyone could take an instance's signed app, point it at
-  their own server, and send it to victims under the company's verified name. Sealed, the app can only ever connect
-  people to the company that signed it, and only that company's technicians can make codes for it.
+  their own server, and send it to victims under the company's verified name. Sealed, the signed setup file can only
+  ever connect people to the company that signed it, and only that company's technicians can make codes for it.
+  (Code review of 2026-12-18, C-21: the folder the setup unpacks is not covered. Someone who unpacks it can change
+  `support.json` or a library and hand the folder out, and the program in it still carries the company's signature.
+  People should get the setup file from the support page, never a folder; sealing the address and the libraries'
+  digests into the signed program itself is left open.)
 - **Publisher.** With the server's own certificate, Windows warns the person that the publisher is unknown
   ("Windows protected your PC"), and some computers refuse it. The support page explains what they will see and shows
   the SHA-256; the settings card recommends a publicly trusted signature (Azure Artifact Signing, which the server
@@ -381,7 +385,7 @@ a rendezvous address people outside can reach, the signing certificate, and whet
 | Threat | How it is handled |
 |---|---|
 | **Guessing a code** | Section 4.3: per-address blocks, a global pause that switches to nine-digit codes, an alert, six digits only for codes that live an hour or less, at most 30 of those live. A lucky guess gets a decoy request, flagged when the real person enters the code. |
-| **The signed app used against the company's own name** (pointed at an attacker's server and sent to victims) | The address is sealed inside the signed file; the app reads it nowhere else. The app connects people only to the company that signed it. |
+| **The signed app used against the company's own name** (pointed at an attacker's server and sent to victims) | The address is sealed inside the signed setup file; the app reads it nowhere else. The signed setup connects people only to the company that signed it. The folder it unpacks is not covered (code review of 2026-12-18, C-21): a changed `support.json` or library in a handed-out folder still runs under the company's signature. |
 | **A look-alike support page** serving malware | The page lives on the company's own https address, the app is signed by the instance, and the page shows the SHA-256. A publicly trusted signature is recommended. Technicians read the address out themselves. |
 | **A tech-support scam** using the company's app | The app does nothing without a code, and only the company's technicians, with the permission, make codes, each audited. |
 | **Someone else connecting to the person's computer** | Every connection needs a token IT-Kajigger signed for this app's ID, which the app checks itself, and the session password, which only the technician's launch link carries; then the person accepts. One viewer at a time. |

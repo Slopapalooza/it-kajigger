@@ -1,0 +1,151 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 17:50:00 -0500
+Subject: [PATCH 112/120] Device: take UUID_MISMATCH only as the answer to a
+ RegisterPk just sent
+
+Code review 2026-12-18, finding C-08 (the module's part). Upstream picks
+a new random ID on any UUID_MISMATCH that arrives on the rendezvous
+socket. Since pass 2 the module takes only datagrams from the
+rendezvous server's address, but the server itself could be made to
+send one: anyone who can forge the source address of a datagram sent a
+RegisterPk with a too-short ID, or a known ID with another uuid, "from"
+a site's public address and each port in turn, and the server's real
+answer passed the site's NAT and the module's address check. The
+site's devices then changed their IDs, sessions being set up failed,
+and each new ID counted against the server's daily limit for that
+address.
+
+The mediator now remembers when it last sent a RegisterPk, and takes a
+UUID_MISMATCH only within 15 seconds of it, once
+(itkj::takes_uuid_mismatch). A real mismatch, a cloned device with the
+same ID and another uuid, is always the answer to a RegisterPk: the
+module sends one while its key is not confirmed, and only RegisterPeer
+once it is. Anything else is logged (at most once a minute) and
+ignored. The rendezvous server's part (server patch 0029) stops the
+forged answers at the source.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/itkj.rs                | 26 ++++++++++++++++++++++++++
+ src/rendezvous_mediator.rs | 21 ++++++++++++++++++++-
+ 2 files changed, 46 insertions(+), 1 deletion(-)
+
+diff --git a/src/itkj.rs b/src/itkj.rs
+index 9b9b900b5..9de7143c0 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -1945,6 +1945,23 @@ pub fn is_from_rendezvous_server(
+     }
+ }
+ 
++/// How long after sending a RegisterPk the module takes a UUID_MISMATCH answer to it. The
++/// rendezvous server answers at once; a resent RegisterPk opens a new window.
++const UUID_MISMATCH_WINDOW: std::time::Duration = std::time::Duration::from_secs(15);
++
++/// Whether a UUID_MISMATCH may make this module pick a new ID: only as the answer to a
++/// RegisterPk it sent within `UUID_MISMATCH_WINDOW` (code review 2026-12-18, C-08). A real
++/// mismatch (a cloned device: same ID, another uuid) is the answer to a RegisterPk, which the
++/// module sends while its key is not confirmed. Once registered it sends only RegisterPeer, so
++/// an unasked UUID_MISMATCH, which anyone who can forge the source address of a datagram to
++/// the rendezvous server can have it send to a site's address, changes nothing.
++pub fn takes_uuid_mismatch(
++    last_register_pk: Option<std::time::Instant>,
++    now: std::time::Instant,
++) -> bool {
++    last_register_pk.is_some_and(|sent| now.saturating_duration_since(sent) <= UUID_MISMATCH_WINDOW)
++}
++
+ /// Shown in the viewer when a technician or the server ends the session from IT-Kajigger. The
+ /// word "manually" matters: `client::check_if_retry` does not reconnect after a text with it.
+ pub const CLOSED_BY_SERVER: &str = "The session was ended manually from IT-Kajigger.";
+@@ -2416,6 +2433,15 @@ pub(crate) mod tests {
+         assert_eq!(decide_rendezvous_request("AAAA", token(GO_TOKEN), "123456789", GO_EXP), Err(TokenRefusal::BadKeyOption));
+     }
+ 
++    #[test]
++    fn a_uuid_mismatch_counts_only_right_after_a_register_pk() {
++        let sent = std::time::Instant::now();
++        assert!(!takes_uuid_mismatch(None, sent));
++        assert!(takes_uuid_mismatch(Some(sent), sent));
++        assert!(takes_uuid_mismatch(Some(sent), sent + std::time::Duration::from_secs(15)));
++        assert!(!takes_uuid_mismatch(Some(sent), sent + std::time::Duration::from_secs(16)));
++    }
++
+     #[test]
+     fn chat_and_file_reports_have_a_budget_per_minute() {
+         let t0 = std::time::Instant::now();
+diff --git a/src/rendezvous_mediator.rs b/src/rendezvous_mediator.rs
+index 497274206..688abc854 100644
+--- a/src/rendezvous_mediator.rs
++++ b/src/rendezvous_mediator.rs
+@@ -301,6 +301,8 @@ pub struct RendezvousMediator {
+     host: String,
+     host_prefix: String,
+     keep_alive: i32,
++    // ITKJ Remote: when this mediator last sent a RegisterPk (see `itkj::takes_uuid_mismatch`).
++    last_register_pk: Option<Instant>,
+ }
+ 
+ impl RendezvousMediator {
+@@ -426,6 +428,7 @@ impl RendezvousMediator {
+             host: host.clone(),
+             host_prefix: Self::get_host_prefix(&host),
+             keep_alive: crate::DEFAULT_KEEP_ALIVE,
++            last_register_pk: None,
+         };
+ 
+         let mut timer = crate::rustdesk_interval(interval(crate::TIMER_OUT));
+@@ -575,7 +578,19 @@ impl RendezvousMediator {
+                         reset_needs_deploy_notification();
+                     }
+                     Ok(register_pk_response::Result::UUID_MISMATCH) => {
+-                        self.handle_uuid_mismatch(sink).await?;
++                        // ITKJ Remote: only as the answer to a RegisterPk this mediator just
++                        // sent, and once per RegisterPk.
++                        if crate::itkj::takes_uuid_mismatch(self.last_register_pk, Instant::now()) {
++                            self.last_register_pk = None;
++                            self.handle_uuid_mismatch(sink).await?;
++                        } else {
++                            hbb_common::throttled_log!(
++                                std::time::Duration::from_secs(60),
++                                warn,
++                                "Ignored a UUID_MISMATCH from {} that answers no registration this device sent",
++                                self.host
++                            );
++                        }
+                     }
+                     Ok(register_pk_response::Result::NOT_DEPLOYED) => {
+                         if !NEEDS_DEPLOY.load(Ordering::SeqCst) {
+@@ -685,6 +700,7 @@ impl RendezvousMediator {
+             host: host.clone(),
+             host_prefix: Self::get_host_prefix(&host),
+             keep_alive: crate::DEFAULT_KEEP_ALIVE,
++            last_register_pk: None,
+         };
+         let mut timer = crate::rustdesk_interval(interval(crate::TIMER_OUT));
+         let mut last_register_sent: Option<Instant> = None;
+@@ -1367,6 +1383,7 @@ impl RendezvousMediator {
+         });
+         socket.send(&msg_out).await?;
+         SENT_REGISTER_PK.store(true, Ordering::SeqCst);
++        self.last_register_pk = Some(Instant::now());
+         Ok(())
+     }
+ 
+@@ -1884,6 +1901,7 @@ mod tests {
+             host: host.to_string(),
+             host_prefix: String::new(),
+             keep_alive: 0,
++            last_register_pk: None,
+         };
+         let msg_punch = PunchHoleSent {
+             webrtc_sdp_answer: "answer".to_owned(),
+@@ -1950,6 +1968,7 @@ mod tests {
+             host: host.to_string(),
+             host_prefix: String::new(),
+             keep_alive: 0,
++            last_register_pk: None,
+         };
+         let now = Instant::now();
+         super::remember_reported_relay("reported-relay.example", now);

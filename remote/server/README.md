@@ -252,6 +252,32 @@ connection request.
 An `https://` `ITKJ_SERVER_URL` is never moved. Over plain http, the address hbbs moves to is as trustworthy as the key
 itself: both come from whoever answers that URL.
 
+### 0029 to 0033: code review of 2026-12-18
+
+Written and tested (`cargo test`) on 2026-12-18; no lab run yet. Nothing to set: no new variable, and existing
+devices, viewers, and databases keep working.
+
+- **0029: UUID_MISMATCH only where it can be a real clone.** UUID_MISMATCH makes a device pick a new random ID, and
+  hbbs sent it to the source address of a RegisterPk, which a datagram can forge. An ID of the wrong length now gets
+  no answer; another uuid for an ID from the very address that ID is registered at gets none either (a clone
+  registers from its own address); every other UUID_MISMATCH counts against its destination, at most 4 an hour per
+  address (an IPv6 /64 is one address). Client patch 0112 makes the module ignore one it did not ask for.
+- **0030: network text reaches the log only in printable form, and rate-limited.** IDs, uuids, and keys a caller
+  sent are logged shortened and with nothing that can break a line; the lines any caller can cause (a wrong server
+  key, mismatches, bad relay requests) are written at most once a minute. hbbr drops a relay request whose pair ID
+  breaks hbbs's rule (1 to 128 letters, digits, `-`, `_`) before logging or storing it. The Compose file caps each
+  container's log at `ITKJ_LOG_MAX_SIZE` (default `20m`) times `ITKJ_LOG_MAX_FILES` (default 5).
+- **0031: registrations are bounded in size and in time.** A RegisterPk whose uuid is longer than 128 bytes is
+  dropped. Once an hour hbbs removes the entries it created more than a day before whose device never registered
+  again, from memory and from the database. Entries loaded from the database at startup are never removed this way.
+- **0032: every answer hbbs writes has a time limit.** A write that does not finish within 10 seconds closes that
+  connection's sending half, so a viewer that stops reading cannot hold sockets and tasks open. The relay address in
+  a device's answers must be a host and port (at most 262 characters), and a local address at most 32 bytes;
+  anything else is dropped.
+- **0033: one datagram cannot cost the UDP socket.** A datagram from port 0 is ignored, and an error while answering
+  one datagram is logged (at most once a minute) instead of reopening the socket, which dropped device
+  registrations queued on the old one.
+
 ### The containers
 
 The base images are pinned by digest in the `Dockerfile`. Both services run with a read-only root file system, no
@@ -308,6 +334,7 @@ Compose reads them from `.env` (copy `.env.example`).
 | `ITKJ_MAX_FORWARDS_PER_DEVICE` | hbbs | Requests forwarded to one device ID per minute (punch, local address, and relay requests), all viewers together. Default 30, about five connection attempts; 0 turns the limit off. One session (one session token) may use at most half of it (patch 0027). A viewer over the limit is told "Connection not allowed: too many connection requests for this device. Try again in a minute." Images before server pass 3 ignore it. |
 | `ITKJ_ALLOW_HTTP_KEY_URL` | hbbs | `1` accepts an `http://` `ITKJ_SERVER_URL` whose host is not on the local network (patch 0005). Leave it unset; use https. |
 | `ITKJ_UID`, `ITKJ_GID` | Compose | The user the containers run as and that owns `./data`. Default 1000:1000. |
+| `ITKJ_LOG_MAX_SIZE`, `ITKJ_LOG_MAX_FILES` | Compose | Size of each container log file and how many are kept (Docker's `json-file` driver). Default `20m` and 5, so each server's log takes at most about 100 MB. |
 
 With neither `ITKJ_SERVER_URL` nor `ITKJ_TOKEN_PUBLIC_KEY` set, hbbs refuses to start and says so. It never falls back
 to allowing requests.

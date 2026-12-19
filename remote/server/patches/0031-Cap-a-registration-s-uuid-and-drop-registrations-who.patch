@@ -1,0 +1,230 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 18:08:29 -0500
+Subject: [PATCH 31/33] Cap a registration's uuid, and drop registrations whose
+ device never came back
+
+Code review 2026-12-18, finding C-10. A RegisterPk's uuid was checked
+only for not being empty, and every accepted registration kept it in
+the peer map and in the database for good. Patch 0021 limits how many
+new IDs are taken (120 a minute), not their size: at that rate, with
+uuids of about 64 KB, some 11 GB a day went into memory and /data, and
+hbbs would be killed or the disk would fill.
+
+- A RegisterPk whose uuid is longer than 128 bytes is dropped without
+  an answer (peer::MAX_DEVICE_UUID_LEN). A device sends its machine's
+  ID, well under 64 bytes.
+- Once an hour, hbbs removes the entries it created in this run more
+  than a day ago whose device never registered again (no RegisterPeer
+  since), from memory and from the database (PeerMap::prune_unheard,
+  Database::delete_peer). A made-up registration is a single
+  RegisterPk; a real device sends RegisterPeer every few seconds while
+  it runs, and one that went away right after registering is asked to
+  register again when it comes back. Entries loaded from the database
+  are never removed this way, and an entry in use at that moment is
+  skipped.
+
+The documented trade-off stays: a flood of made-up IDs still holds off
+new devices for its duration.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/database.rs          |  8 ++++
+ src/peer.rs              | 90 +++++++++++++++++++++++++++++++++++++++-
+ src/rendezvous_server.rs | 18 +++++++-
+ 3 files changed, 114 insertions(+), 2 deletions(-)
+
+diff --git a/src/database.rs b/src/database.rs
+index 1ea016e..a4e43f4 100644
+--- a/src/database.rs
++++ b/src/database.rs
+@@ -123,6 +123,14 @@ impl Database {
+         Ok(guid)
+     }
+ 
++    /// ITKJ: removes a registration (`PeerMap::prune_unheard`).
++    pub async fn delete_peer(&self, guid: &Vec<u8>) -> ResultType<()> {
++        sqlx::query!("delete from peer where guid = ?", guid)
++            .execute(self.pool.get().await?.deref_mut())
++            .await?;
++        Ok(())
++    }
++
+     pub async fn update_pk(
+         &self,
+         guid: &Vec<u8>,
+diff --git a/src/peer.rs b/src/peer.rs
+index 4e7d62c..a024d9b 100644
+--- a/src/peer.rs
++++ b/src/peer.rs
+@@ -25,6 +25,12 @@ pub const IP_BLOCK_DUR: u64 = 60;
+ // Same bound as the Pro server: a longer id is not a normal RustDesk id or hostname,
+ // and every peer entry and punch-request record keeps its own copy.
+ pub const MAX_PEER_ID_LEN: usize = 253;
++/// ITKJ: the longest registration uuid taken. A device sends its machine's ID, well under 64
++/// bytes; the uuid is kept in memory and in the database for as long as the registration.
++pub const MAX_DEVICE_UUID_LEN: usize = 128;
++/// ITKJ: a registration this run took whose device never registered again (RegisterPeer) is
++/// removed after this long. A real device registers every few seconds while it runs.
++pub const UNHEARD_REGISTRATION_TTL: std::time::Duration = std::time::Duration::from_secs(DAY_SECONDS);
+ 
+ #[derive(Debug, Default, Serialize, Deserialize, Clone)]
+ pub(crate) struct PeerInfo {
+@@ -42,6 +48,10 @@ pub(crate) struct Peer {
+     pub(crate) info: PeerInfo,
+     // pub(crate) disabled: bool,
+     pub(crate) reg_pk: (u32, Instant), // how often register_pk
++    // ITKJ: when this run created the entry (None when it came from the database), and whether
++    // the device has registered (RegisterPeer) since. See `PeerMap::prune_unheard`.
++    pub(crate) itkj_new_at: Option<Instant>,
++    pub(crate) itkj_heard: bool,
+ }
+ 
+ impl Default for Peer {
+@@ -56,6 +66,8 @@ impl Default for Peer {
+             // user: None,
+             // disabled: false,
+             reg_pk: (0, get_expired_time()),
++            itkj_new_at: None,
++            itkj_heard: false,
+         }
+     }
+ }
+@@ -172,11 +184,56 @@ impl PeerMap {
+         if let Some(p) = w.get(id) {
+             return p.clone();
+         }
+-        let tmp = LockPeer::default();
++        let tmp = LockPeer::new(RwLock::new(Peer {
++            itkj_new_at: Some(Instant::now()),
++            ..Default::default()
++        }));
+         w.insert(id.to_owned(), tmp.clone());
+         tmp
+     }
+ 
++    /// ITKJ: removes, from memory and from the database, the entries this run created more than
++    /// `ttl` ago whose device never registered again. A made-up registration (code review
++    /// 2026-12-18, C-10) is a single RegisterPk; without this each one was kept for good. A real
++    /// device sends RegisterPeer every few seconds, and one that went away right after its
++    /// first registration is told to register again when it comes back. Returns how many went.
++    pub(crate) async fn prune_unheard(&self, ttl: std::time::Duration, now: Instant) -> usize {
++        let candidates: Vec<(String, LockPeer)> = {
++            let map = self.map.read().await;
++            let mut out = Vec::new();
++            for (id, peer) in map.iter() {
++                // An entry in use right now is not one nobody uses: skip it, never wait for it
++                // while holding the map.
++                if peer.try_read().is_ok_and(|p| is_unheard(&p, ttl, now)) {
++                    out.push((id.clone(), peer.clone()));
++                }
++            }
++            out
++        };
++        let mut removed = 0;
++        for (id, peer) in candidates {
++            let guid = {
++                let mut map = self.map.write().await;
++                let Ok(p) = peer.try_read() else {
++                    continue;
++                };
++                // Still the same entry, and still unheard.
++                if !map.get(&id).is_some_and(|current| Arc::ptr_eq(current, &peer)) || !is_unheard(&p, ttl, now) {
++                    continue;
++                }
++                map.remove(&id);
++                p.guid.clone()
++            };
++            if !guid.is_empty() {
++                if let Err(err) = self.db.delete_peer(&guid).await {
++                    log::error!("db.delete_peer failed: {}", err);
++                }
++            }
++            removed += 1;
++        }
++        removed
++    }
++
+     #[inline]
+     pub(crate) async fn get_in_memory(&self, id: &str) -> Option<LockPeer> {
+         self.map.read().await.get(id).cloned()
+@@ -187,3 +244,34 @@ impl PeerMap {
+         self.map.read().await.contains_key(id)
+     }
+ }
++
++/// ITKJ: an entry this run created more than `ttl` ago whose device never registered again.
++fn is_unheard(p: &Peer, ttl: std::time::Duration, now: Instant) -> bool {
++    !p.itkj_heard
++        && p.itkj_new_at
++            .is_some_and(|created| now.saturating_duration_since(created) >= ttl)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::time::Duration;
++
++    #[test]
++    fn only_entries_this_run_made_and_never_heard_from_again_go() {
++        // Measured forward from `created`: an Instant cannot go back further than the clock's start.
++        let created = Instant::now();
++        let day = UNHEARD_REGISTRATION_TTL;
++        let made = |heard: bool, new: bool| Peer {
++            itkj_new_at: new.then_some(created),
++            itkj_heard: heard,
++            ..Default::default()
++        };
++        assert!(is_unheard(&made(false, true), day, created + day));
++        assert!(!is_unheard(&made(false, true), day, created + day - Duration::from_secs(1)));
++        assert!(!is_unheard(&made(true, true), day, created + day * 2));
++        // Loaded from the database: never removed by this.
++        assert!(!is_unheard(&made(false, false), day, created + day * 2));
++        assert!(MAX_DEVICE_UUID_LEN >= 64);
++    }
++}
+diff --git a/src/rendezvous_server.rs b/src/rendezvous_server.rs
+index 0e6337c..5c9c64a 100644
+--- a/src/rendezvous_server.rs
++++ b/src/rendezvous_server.rs
+@@ -335,8 +335,19 @@ impl RendezvousServer {
+         key: &str,
+     ) -> LoopFailure {
+         let mut timer_check_relay = interval(Duration::from_millis(CHECK_RELAY_TIMEOUT));
++        let mut timer_prune = interval(Duration::from_secs(3600));
+         loop {
+             tokio::select! {
++                _ = timer_prune.tick() => {
++                    // ITKJ: registrations whose device never came back (C-10).
++                    let pm = self.pm.clone();
++                    tokio::spawn(async move {
++                        let removed = pm.prune_unheard(UNHEARD_REGISTRATION_TTL, Instant::now()).await;
++                        if removed > 0 {
++                            log::info!("ITKJ removed {removed} registrations whose device never registered again within a day");
++                        }
++                    });
++                }
+                 _ = timer_check_relay.tick() => {
+                     if self.relay_servers0.len() > 1 {
+                         let rs = self.relay_servers0.clone();
+@@ -453,7 +464,9 @@ impl RendezvousServer {
+                     // stores here (see `signed_id_pk`), so any other length is refused; the
+                     // device's real key always passes. No answer: UUID_MISMATCH would make a
+                     // real device pick a new ID.
+-                    if rk.uuid.is_empty() || !is_device_pk(&rk.pk) {
++                    // ITKJ: nor a uuid longer than MAX_DEVICE_UUID_LEN (a device's is well under
++                    // 64 bytes): it is kept in memory and in the database.
++                    if rk.uuid.is_empty() || rk.uuid.len() > MAX_DEVICE_UUID_LEN || !is_device_pk(&rk.pk) {
+                         return Ok(());
+                     }
+                     let id = rk.id;
+@@ -817,6 +830,9 @@ impl RendezvousServer {
+     ) -> ResultType<()> {
+         let (request_pk, ip_change) = if let Some(old) = self.pm.get_in_memory(&id).await {
+             let mut old = old.write().await;
++            // ITKJ: a device that registers again is not a made-up registration
++            // (`PeerMap::prune_unheard`).
++            old.itkj_heard = true;
+             let ip = socket_addr.ip();
+             let ip_change = if old.socket_addr.port() != 0 {
+                 ip != old.socket_addr.ip()

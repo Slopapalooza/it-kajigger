@@ -1,0 +1,147 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 18:22:29 -0500
+Subject: [PATCH 113/120] Viewer: check a link's server key before the
+ first-server question, and always require the signed exchange
+
+Code review 2026-12-18, finding C-13. Before the viewer had a server,
+decide_viewer_target only trimmed a link's key, and the first-server
+question put that text into its native dialog as given. Any web page
+could open the viewer's topmost "ITKJ Remote Viewer" question with
+its own lines in it (key=x.%0A%0A<text>), enough of them to push the
+viewer's own warning off the screen. And with no token in the link,
+"Yes" made the viewer open TCP to the link's host and port (which may
+be 127.0.0.1 or an internal address) and write a clear-text request
+that carried the key text: the signed key exchange was required only
+for requests with a token.
+
+- decide_viewer_target refuses a key that is not the base64 text of
+  exactly 32 bytes ("This link does not carry a valid server key.
+  Start the session from IT-Kajigger.", final), and a server name
+  longer than a host name and port, before anything is asked or sent.
+- The viewer requires the rendezvous server's signed key exchange
+  before every punch hole and relay request, token or not. The server
+  speaks first in it, so a link's host and port get nothing from the
+  viewer unless they prove the link's key.
+
+IT-Kajigger's links always carry a real key and a token, so nothing it
+issues changes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/client.rs |  7 +++++--
+ src/itkj.rs   | 33 +++++++++++++++++++++++++++++++--
+ 2 files changed, 36 insertions(+), 4 deletions(-)
+
+diff --git a/src/client.rs b/src/client.rs
+index 8d7412b55..2080aaf61 100644
+--- a/src/client.rs
++++ b/src/client.rs
+@@ -937,7 +937,10 @@ impl Client {
+         // server key, must encrypt this socket first, or the attempt ends. A plain `secure_tcp`
+         // would go on unencrypted when the offer does not arrive, which anyone on the path can
+         // arrange by dropping it.
+-        if !exchanged && !rendezvous_token.is_empty() {
++        // Since code review 2026-12-18 (C-13) the viewer requires it with or without a token:
++        // the server speaks first in the exchange, so a link's host and port get nothing from
++        // the viewer unless they prove the link's server key.
++        if !exchanged && (!rendezvous_token.is_empty() || crate::itkj::is_viewer()) {
+             secure_tcp_required(&mut socket, &key)
+                 .await
+                 .map_err(|e| anyhow!("{} ({})", crate::itkj::rendezvous_exchange_refusal(&e), e))?;
+@@ -1876,7 +1879,7 @@ impl Client {
+             // ITKJ Remote: as for the punch hole request, a token goes out encrypted only,
+             // whichever token it is, read once for this attempt.
+             let request_token = crate::itkj::attempt_token(token, peer);
+-            if !request_token.is_empty() {
++            if !request_token.is_empty() || crate::itkj::is_viewer() {
+                 secure_tcp_required(&mut socket, key)
+                     .await
+                     .map_err(|e| anyhow!("{} ({})", crate::itkj::rendezvous_exchange_refusal(&e), e))?;
+diff --git a/src/itkj.rs b/src/itkj.rs
+index 9de7143c0..136c985fc 100644
+--- a/src/itkj.rs
++++ b/src/itkj.rs
+@@ -1165,6 +1165,8 @@ pub const ERR_BAD_SERVER: &str =
+     "This link does not name a valid rendezvous server. Start the session from IT-Kajigger.";
+ pub const ERR_SERVER_NOT_CONFIRMED: &str =
+     "ITKJ Remote Viewer was not set up for this server, so the session was not started.";
++pub const ERR_BAD_SERVER_KEY: &str =
++    "This link does not carry a valid server key. Start the session from IT-Kajigger.";
+ pub const ERR_OTHER_SERVER: &str =
+     "This link names a different rendezvous server or server key than the IT-Kajigger server this viewer is set up for, so it was not opened.";
+ 
+@@ -1243,7 +1245,10 @@ fn pinned_server_for_bare_id(
+ 
+ /// A rendezvous server as a link may name it: a host name or an IPv4 address, with a port.
+ fn is_server_name(server: &str) -> bool {
++    // A host name (253) and a port, after `normalized_server`.
++    const MAX_SERVER_LEN: usize = 260;
+     !server.is_empty()
++        && server.len() <= MAX_SERVER_LEN
+         && server
+             .bytes()
+             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':'))
+@@ -1285,6 +1290,12 @@ pub fn decide_viewer_target(
+         // The checks in `Client::_start` refuse this with their own words.
+         return Ok(None);
+     }
++    // A server key is the base64 text of a 32-byte key. Anything else is refused before the
++    // first-server question, which shows the key: a link could otherwise put its own lines of
++    // text, line breaks included, into that question (code review 2026-12-18, C-13).
++    if parse_token_key(key).is_none() {
++        return Err(ERR_BAD_SERVER_KEY.to_owned());
++    }
+     match pinned {
+         Some((s, k)) if s == server && k == key => Ok(None),
+         Some((s, _)) => Err(format!(
+@@ -2108,6 +2119,7 @@ pub fn is_final_error(text: &str) -> bool {
+         ERR_BAD_PEER_ID,
+         ERR_OTHER_SERVER,
+         ERR_BAD_SERVER,
++        ERR_BAD_SERVER_KEY,
+         ERR_SERVER_NOT_CONFIRMED,
+         ERR_RENDEZVOUS_NOT_ENCRYPTED,
+         ERR_SERVER_KEY_MISMATCH,
+@@ -2153,7 +2165,9 @@ pub(crate) mod tests {
+ 
+     #[test]
+     fn the_viewer_opens_device_ids_through_its_own_server_only() {
+-        let key = "S2V5PQ==";
++        // Server keys: base64 of 32 bytes.
++        let key = "6kpsY+KcUgq+9VB7Ey7F+ZVHdq6+vnuSQh7qaRRG0iw=";
++        let other_key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+         // Nothing pinned yet: the first server is pinned, with the default port.
+         assert_eq!(
+             decide_viewer_target("123456789", "Rmm.Example.com", key, None, ""),
+@@ -2162,7 +2176,7 @@ pub(crate) mod tests {
+         let pinned = Some(("rmm.example.com:21116", key));
+         assert_eq!(decide_viewer_target("123456789", "rmm.example.com:21116", key, pinned, ""), Ok(None));
+         // Another server, or the same server with another key.
+-        for (server, k) in [("evil.example.net", key), ("rmm.example.com:21116", "T3RoZXI=")] {
++        for (server, k) in [("evil.example.net", key), ("rmm.example.com:21116", other_key)] {
+             let err = decide_viewer_target("123456789", server, k, pinned, "").expect_err("refused");
+             assert!(err.starts_with(ERR_OTHER_SERVER) && is_final_error(&err), "{err}");
+         }
+@@ -2185,6 +2199,21 @@ pub(crate) mod tests {
+         assert_eq!(decide_viewer_target("123456789", "", key, None, "evil.example.net"), Ok(None));
+         // No key: left to the check that words that refusal.
+         assert_eq!(decide_viewer_target("123456789", "rmm.example.com", "", None, ""), Ok(None));
++        // A key that is not one, and a server name too long to be one: refused before the
++        // first-server question, also with nothing pinned.
++        let long_server = format!("{}.example.com", "a".repeat(250));
++        let key_and_more = format!("{key}\nmore");
++        for (server, k, refusal) in [
++            ("rmm.example.com", "S2V5PQ==", ERR_BAD_SERVER_KEY),
++            ("rmm.example.com", "x.\n\nPress Yes to continue", ERR_BAD_SERVER_KEY),
++            ("rmm.example.com", key_and_more.as_str(), ERR_BAD_SERVER_KEY),
++            (long_server.as_str(), key, ERR_BAD_SERVER),
++        ] {
++            for pin in [None, pinned] {
++                let err = decide_viewer_target("123456789", server, k, pin, "").expect_err(k);
++                assert!(err == refusal && is_final_error(&err), "{k}: {err}");
++            }
++        }
+     }
+ 
+     #[test]

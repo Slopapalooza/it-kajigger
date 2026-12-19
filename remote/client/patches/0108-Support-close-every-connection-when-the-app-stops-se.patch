@@ -1,0 +1,99 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 17:36:03 -0500
+Subject: [PATCH 108/120] Support: close every connection when the app stops
+ serving
+
+Code review 2026-12-18, finding C-18. When a support request ended (End
+session, the time limit, a technician's End), ITKJ Remote Support set
+stop-service, replaced the password, and restarted the mediator, which
+calls Server::close_connections. That reaches only the connections
+registered with the screen services (remote control, camera). A file
+transfer connection stayed open, so a technician with a file transfer
+window could go on reading and writing the person's files after the
+app said the session was over. A sign-in still waiting for Accept
+stayed too, and an Accept clicked afterward started a session. The
+IT-Kajigger server could not help: with stop-service set the heartbeat
+is not sent, so its order to close never arrives.
+
+hbbs_http::sync::close_locally sends connection numbers on the channel
+the heartbeat answer's "disconnect" list uses, so each connection
+closes itself whatever its kind, as if IT-Kajigger had named it.
+stop_serving now closes every live connection (Connection::alive_conns,
+which includes connections not yet signed in), and the mediator does
+the same on each pass while stop-service is on, so one that was being
+set up at that moment closes within one retry interval. The host build
+gets the second part too: upstream's own text for stopping the service
+says it closes all established connections, and only the screen
+services' did.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/hbbs_http/sync.rs      | 11 +++++++++++
+ src/itkj_support.rs        |  6 ++++++
+ src/rendezvous_mediator.rs |  6 ++++++
+ 3 files changed, 23 insertions(+)
+
+diff --git a/src/hbbs_http/sync.rs b/src/hbbs_http/sync.rs
+index f52a80aef..5f0363b51 100644
+--- a/src/hbbs_http/sync.rs
++++ b/src/hbbs_http/sync.rs
+@@ -50,6 +50,17 @@ pub fn signal_receiver() -> broadcast::Receiver<Vec<i32>> {
+     SENDER.lock().unwrap().subscribe()
+ }
+ 
++/// ITKJ Remote: closes these connections as if the heartbeat answer had named them, whatever
++/// their kind (remote control, file transfer, a sign-in still waiting for Accept). Used when the
++/// device stops serving: with `stop-service` set the heartbeat is not sent, so IT-Kajigger's
++/// order to close would never arrive.
++#[cfg(not(target_os = "ios"))]
++pub fn close_locally(conns: Vec<i32>) {
++    if !conns.is_empty() {
++        SENDER.lock().unwrap().send(conns).ok();
++    }
++}
++
+ #[cfg(not(any(target_os = "ios")))]
+ fn start_hbbs_sync() -> broadcast::Sender<Vec<i32>> {
+     let (tx, _rx) = broadcast::channel::<Vec<i32>>(16);
+diff --git a/src/itkj_support.rs b/src/itkj_support.rs
+index d2d34c361..84a7ce09c 100644
+--- a/src/itkj_support.rs
++++ b/src/itkj_support.rs
+@@ -671,6 +671,11 @@ fn configure(grant: &Grant) -> hbb_common::ResultType<()> {
+ 
+ /// Stops taking connections: closes every session, unregisters, and forgets the password and the
+ /// token key. Reports keep their address, so the last ones (the session's end) still arrive.
++///
++/// Every connection is closed here, whatever its kind: file transfer and a sign-in still waiting
++/// for Accept as well as remote control. The service's own `close_connections` reaches only the
++/// last, and once `stop-service` is set no heartbeat goes out, so IT-Kajigger's order to close
++/// could not arrive either. The mediator repeats this while the service stays stopped.
+ fn stop_serving() {
+     Config::set_option("stop-service".to_owned(), "Y".to_owned());
+     Config::set_option(crate::itkj::OPTION_TOKEN_KEY.to_owned(), String::new());
+@@ -678,6 +683,7 @@ fn stop_serving() {
+     if let Err(err) = crate::trusted_devices::config::set_password(&unguessable) {
+         log::warn!("Support: the session password was not replaced: {err}");
+     }
++    crate::hbbs_http::sync::close_locally(crate::Connection::alive_conns());
+     crate::RendezvousMediator::restart();
+ }
+ 
+diff --git a/src/rendezvous_mediator.rs b/src/rendezvous_mediator.rs
+index 0636d5328..497274206 100644
+--- a/src/rendezvous_mediator.rs
++++ b/src/rendezvous_mediator.rs
+@@ -381,6 +381,12 @@ impl RendezvousMediator {
+                 join_all(futs).await;
+             } else {
+                 server.write().unwrap().close_connections();
++                // ITKJ Remote: `close_connections` reaches only the connections of the screen
++                // services (remote control, camera). File transfer and sign-ins still waiting
++                // for Accept would stay open, and with the service stopped no heartbeat answer
++                // can close them. Repeated on every pass, so one that was being set up closes too.
++                #[cfg(not(target_os = "ios"))]
++                crate::hbbs_http::sync::close_locally(crate::Connection::alive_conns());
+             }
+             Config::reset_online();
+             let timeout = *timeout.read().unwrap();
