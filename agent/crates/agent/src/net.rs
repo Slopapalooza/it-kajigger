@@ -19,6 +19,9 @@ fn build_tls() -> Result<rustls::ClientConfig> {
     let native = rustls_native_certs::load_native_certs();
     let (added, _ignored) = roots.add_parsable_certificates(native.certs);
     log::debug!(target: "net", "loaded {added} trusted roots from the system store");
+    // rustls 0.23.48 deprecated the ring provider because ring has no post-quantum key exchange. It still negotiates
+    // TLS 1.2 and 1.3 as before; moving to aws-lc-rs (which needs CMake and NASM to build) is a separate change.
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
