@@ -42,8 +42,8 @@ revocation is "sent", not "done", until the device reports the lease closed, and
   `face`), since a single method such as `otp` or a security key is one factor; or an `acr` that is a standard
   multifactor value (OpenID PAPE `multi-factor`) or one listed in the single sign-on setting `mfa_acr_values`. Single
   sign-on without such a claim does not count, even when the provider enforced MFA without saying so. Setting up or enabling an authenticator (`POST /me/totp/setup`, `/me/totp/enable`)
-  needs the account password in the body (`{password}`) for a technician with any admin access permission (`403 code
-  password_required` otherwise).
+  needs the account password in the body (`{password}`) from every technician who has one (`403 code
+  password_required` otherwise); a technician with an admin access permission and no password cannot add one.
 - A technician suspended from admin access gets `403` on every JIT write except `POST /jit/emergency` with
   `action: halt`, and cannot lift their own suspension.
 - Right before it signs, the grant issuer checks again: the approver's permission, client access, and suspension; the

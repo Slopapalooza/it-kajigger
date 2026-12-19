@@ -583,14 +583,16 @@ func (m *module) updateMe(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
-// POST /me/totp/setup: generates a new secret (not active until confirmed). Refused while two-factor is on, so a
-// session alone cannot switch it off; turning it off asks for the password.
+// POST /me/totp/setup {password}: generates a new secret (not active until confirmed). Refused while two-factor is
+// on, so a session alone cannot switch it off; turning it off asks for the password.
 func (m *module) totpSetup(w http.ResponseWriter, r *http.Request) error {
 	u := auth.From(r.Context())
 	if err := noAPIKey(u); err != nil {
 		return err
 	}
-	if err := m.reauthForSecondFactor(r, u); err != nil {
+	var in struct{ Password string }
+	_ = httpx.Decode(r, &in) // an empty body is refused below with the reason
+	if err := m.reauthForSecondFactor(r, u, in.Password); err != nil {
 		return err
 	}
 	var on bool
@@ -615,7 +617,6 @@ func (m *module) totpSetup(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
-// POST /me/totp/enable {code}
 // holdsJIT reports whether the technician has any admin access (JIT) permission: their second factor gates grants, so
 // setting one up needs the account password again, not just a stolen session.
 func holdsJIT(u *auth.User) bool {
@@ -627,17 +628,24 @@ func holdsJIT(u *auth.User) bool {
 	return false
 }
 
-// reauthForSecondFactor reads {password} from the body (it may be empty for technicians without JIT permissions) and
-// checks it when the technician holds a JIT permission.
-func (m *module) reauthForSecondFactor(r *http.Request, u *auth.User) error {
-	if !holdsJIT(u) {
+// reauthForSecondFactor makes sure the session belongs to the technician before an authenticator is added to the
+// account: a code from it passes Ghost Shell's "ask for a code" policy and admin access approvals, so a stolen session
+// must not be able to add its own. Accounts with a password give it again. An account without one (single sign-on
+// only) may add an authenticator only from a sign-in the identity provider reported as multifactor, and never when it
+// holds an admin access (JIT) permission: its second factor for those comes from the identity provider.
+func (m *module) reauthForSecondFactor(r *http.Request, u *auth.User, password string) error {
+	var hasPassword bool
+	if err := m.a.DB.QueryRow(r.Context(), `select password_hash is not null from users where id = $1`, u.ID).Scan(&hasPassword); err != nil {
+		return err
+	}
+	if !hasPassword && !holdsJIT(u) {
+		if u.SecondFactor != "sso" {
+			return &httpx.Error{Status: http.StatusForbidden, Code: "mfa_sign_in_required",
+				Message: "this account signs in with single sign-on only; adding an authenticator needs a sign-in your identity provider reports as multifactor"}
+		}
 		return nil
 	}
-	var in struct{ Password string }
-	if err := httpx.Decode(r, &in); err != nil {
-		return httpx.BadRequest("enter your password to set up two-factor authentication")
-	}
-	return m.checkPassword(r, u, in.Password)
+	return m.checkPassword(r, u, password)
 }
 
 func (m *module) checkPassword(r *http.Request, u *auth.User, password string) error {
@@ -659,6 +667,7 @@ func (m *module) checkPassword(r *http.Request, u *auth.User, password string) e
 	return nil
 }
 
+// POST /me/totp/enable {code, password}
 func (m *module) totpEnable(w http.ResponseWriter, r *http.Request) error {
 	u := auth.From(r.Context())
 	if err := noAPIKey(u); err != nil {
@@ -668,10 +677,8 @@ func (m *module) totpEnable(w http.ResponseWriter, r *http.Request) error {
 	if err := httpx.Decode(r, &in); err != nil {
 		return err
 	}
-	if holdsJIT(u) {
-		if err := m.checkPassword(r, u, in.Password); err != nil {
-			return err
-		}
+	if err := m.reauthForSecondFactor(r, u, in.Password); err != nil {
+		return err
 	}
 	var enc []byte
 	if err := m.a.DB.QueryRow(r.Context(), `select totp_secret_enc from users where id = $1`, u.ID).Scan(&enc); err != nil {
