@@ -208,14 +208,16 @@ func (m *module) runSchedules(ctx context.Context) {
 		srows.Close()
 		// claim records the run before queuing. It succeeds only while the stored last run is still the one read
 		// above, so a second tick (or a second server on the same database) cannot queue the same occurrence again.
+		// It stores the same clock reading Due was given: the database's clock may run behind this server's, and a
+		// stored time before the occurrence would make it due again on the next tick (review D1-14).
 		claim := func(key string) bool {
 			var prev *time.Time
 			if t, ok := state[key]; ok {
 				prev = &t
 			}
-			tag, err := m.a.DB.Exec(ctx, `insert into schedule_state(device_id, item_key, last_run_at) values($1,$2,now())
-				on conflict (device_id, item_key) do update set last_run_at = now()
-				where schedule_state.last_run_at is not distinct from $3`, d.id, key, prev)
+			tag, err := m.a.DB.Exec(ctx, `insert into schedule_state(device_id, item_key, last_run_at) values($1,$2,$4)
+				on conflict (device_id, item_key) do update set last_run_at = $4
+				where schedule_state.last_run_at is not distinct from $3`, d.id, key, prev, now)
 			return err == nil && tag.RowsAffected() > 0
 		}
 		runScript := func(key string, scriptID int64, name, runAs string, vars map[string]string, source string) {
