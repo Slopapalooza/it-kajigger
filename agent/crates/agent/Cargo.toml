@@ -31,7 +31,7 @@ webpki-roots = "1"
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 sysinfo = { version = "0.37", default-features = false, features = ["system", "disk", "network", "user"] }
 sha2 = "0.10"
-base64 = "0.22"
+base64 = "0.23"
 # Software icons (inventory/software.rs); the tray already uses it.
 png = "0.17"
 fastrand = "2"
