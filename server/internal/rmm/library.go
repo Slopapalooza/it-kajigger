@@ -43,7 +43,70 @@ func (m *module) listScripts(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	for _, row := range items {
+		maskScriptDefaults(row)
+	}
 	httpx.OK(w, httpx.List{Items: items, Total: int64(len(items))})
+	return nil
+}
+
+// maskScriptDefaults shows the placeholder for the stored default of each secret variable of a script row: the
+// default is sealed at rest and never returned (review A2-08).
+func maskScriptDefaults(row map[string]any) {
+	list, ok := row["variables"].([]any)
+	if !ok {
+		return
+	}
+	out := make([]any, len(list))
+	for i, it := range list {
+		out[i] = it
+		v, ok := it.(map[string]any)
+		if !ok || v["type"] != "secret" {
+			continue
+		}
+		if d, _ := v["default"].(string); d != "" {
+			c := make(map[string]any, len(v))
+			for k, x := range v {
+				c[k] = x
+			}
+			c["default"] = secretPlaceholder
+			out[i] = c
+		}
+	}
+	row["variables"] = out
+}
+
+// sealScriptDefaults prepares the variables of a script being saved: the default of a secret variable is sealed, and
+// the placeholder keeps the default stored for the same variable (stored is nil for a new script). A value in the
+// sealed format from the client is refused.
+func (m *module) sealScriptDefaults(vars []scriptVar, stored []scriptVar) error {
+	for i := range vars {
+		v := &vars[i]
+		if v.Default == secretPlaceholder {
+			v.Default = ""
+			if v.Type == "secret" {
+				for _, st := range stored {
+					if st.Name == v.Name && st.Type == "secret" {
+						v.Default = st.Default
+					}
+				}
+			}
+			if v.Default == "" {
+				continue
+			}
+		} else if sealedLike(v.Default) {
+			return httpx.BadRequest("the default of " + v.Name + " may not start with kjsealed:")
+		}
+		if v.Type == "secret" {
+			sealed, err := m.sealValue(v.Default)
+			if err != nil {
+				return err
+			}
+			v.Default = sealed
+		} else if isSealed(v.Default) {
+			v.Default = "" // a kept secret default does not become another type's plain default
+		}
+	}
 	return nil
 }
 
@@ -58,6 +121,7 @@ func (m *module) getScript(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	maskScriptDefaults(row)
 	httpx.OK(w, row)
 	return nil
 }
@@ -131,14 +195,24 @@ func (m *module) saveScript(w http.ResponseWriter, r *http.Request) error {
 	if err := in.validate(); err != nil {
 		return err
 	}
+	u := auth.From(r.Context())
+	ctx := r.Context()
 	var vars *string
 	if in.Variables != nil {
+		var stored []scriptVar
+		if id > 0 {
+			var raw []byte
+			if err := m.a.DB.QueryRow(ctx, `select variables from scripts where id = $1`, id).Scan(&raw); err == nil {
+				_ = json.Unmarshal(raw, &stored)
+			}
+		}
+		if err := m.sealScriptDefaults(*in.Variables, stored); err != nil {
+			return err
+		}
 		b, _ := json.Marshal(*in.Variables)
 		s := string(b)
 		vars = &s
 	}
-	u := auth.From(r.Context())
-	ctx := r.Context()
 	if id == 0 {
 		if in.Name == nil || strings.TrimSpace(*in.Name) == "" {
 			return httpx.BadRequest("name is required")
@@ -177,6 +251,7 @@ func (m *module) saveScript(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	maskScriptDefaults(row)
 	httpx.OK(w, row)
 	return nil
 }

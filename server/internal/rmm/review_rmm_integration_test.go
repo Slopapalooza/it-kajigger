@@ -8,6 +8,9 @@ package rmm
 
 import (
 	"context"
+	"encoding/json"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -160,5 +163,50 @@ func TestRMMReviewTimelessBackupResults(t *testing.T) {
 	mustDo(t, a.DB.QueryRow(ctx, `select count(*), (array_agg(status order by id desc))[1] from backup_runs where monitor_id = $1`, monID).Scan(&n, &last))
 	if n != 4 || last != "success" {
 		t.Errorf("stored runs %d, latest %s", n, last)
+	}
+}
+
+// TestRMMReviewSecretScriptDefaults: a secret variable's default saved before sealing is sealed at startup, a new one
+// is sealed when saved, and neither is returned by the scripts API (review A2-08).
+func TestRMMReviewSecretScriptDefaults(t *testing.T) {
+	ctx, m, stamp := reviewDB(t)
+	a := m.a
+	var legacyID int64
+	mustDo(t, a.DB.QueryRow(ctx, `insert into scripts(name, language, os, content, variables)
+		values('Legacy secret default '||$1, 'powershell', 'windows', 'x', '[{"name":"PASSWORD","type":"secret","default":"legacy-pass"}]') returning id`,
+		stamp).Scan(&legacyID))
+	t.Cleanup(func() {
+		_, _ = a.DB.Exec(context.Background(), `delete from scripts where name like '% secret default '||$1`, stamp)
+	})
+	m.sealStoredScriptSecrets(ctx)
+	stored := func(id int64) string {
+		t.Helper()
+		var d string
+		mustDo(t, a.DB.QueryRow(ctx, `select variables -> 0 ->> 'default' from scripts where id = $1`, id).Scan(&d))
+		return d
+	}
+	if d := stored(legacyID); !isSealed(d) {
+		t.Fatalf("legacy default after startup: %q", d)
+	} else if plain, _ := m.openValue(d); plain != "legacy-pass" {
+		t.Fatalf("legacy default opens to %q", plain)
+	}
+
+	w := httptest.NewRecorder()
+	mustDo(t, m.saveScript(w, adminRequest("POST", "/", `{"name":"New secret default `+stamp+`","content":"x",
+		"variables":[{"name":"PASSWORD","type":"secret","default":"new-pass"},{"name":"DAYS","type":"integer","default":"7"}]}`)))
+	if strings.Contains(w.Body.String(), "new-pass") || strings.Contains(w.Body.String(), "kjsealed") {
+		t.Errorf("the save's answer shows the default: %s", w.Body.String())
+	}
+	var created struct {
+		ID int64 `json:"id"`
+	}
+	mustDo(t, json.Unmarshal(w.Body.Bytes(), &created))
+	if d := stored(created.ID); !isSealed(d) {
+		t.Errorf("new default stored as %q", d)
+	}
+	w = httptest.NewRecorder()
+	mustDo(t, m.listScripts(w, adminRequest("GET", "/?q=secret+default+"+stamp, "")))
+	if body := w.Body.String(); strings.Contains(body, "pass") || strings.Contains(body, "kjsealed") || !strings.Contains(body, secretPlaceholder) {
+		t.Errorf("the list shows a default: %s", body)
 	}
 }

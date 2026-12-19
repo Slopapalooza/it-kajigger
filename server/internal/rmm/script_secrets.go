@@ -337,7 +337,7 @@ func (m *module) openPayloadVariables(jobID int64, payload json.RawMessage, secr
 }
 
 // sealStoredScriptSecrets seals the plain-text values of secret variables stored before sealing existed, in
-// scheduled tasks and policy configs. It runs once at startup and is safe to repeat (sealed values are skipped, and
+// scheduled tasks, script defaults, and policy configs. It runs once at startup and is safe to repeat (sealed values are skipped, and
 // a row edited meanwhile is left for the next start).
 func (m *module) sealStoredScriptSecrets(ctx context.Context) {
 	type taskRow struct {
@@ -380,6 +380,50 @@ func (m *module) sealStoredScriptSecrets(ctx context.Context) {
 		if _, err := m.a.DB.Exec(ctx, `update scheduled_tasks set variables = $2::text::jsonb where id = $1 and variables = $3::text::jsonb`,
 			t.id, string(b), string(t.raw)); err != nil {
 			slog.Warn("seal stored script secrets: task", "task", t.id, "err", err)
+		}
+	}
+
+	// Defaults of secret script variables saved before they were sealed (review A2-08).
+	type scriptRowRaw struct {
+		id  int64
+		raw []byte
+	}
+	var scripts []scriptRowRaw
+	rows, err = m.a.DB.Query(ctx, `select id, variables from scripts where variables @> '[{"type": "secret"}]'::jsonb`)
+	if err != nil {
+		slog.Warn("seal stored script secrets: scripts", "err", err)
+		return
+	}
+	for rows.Next() {
+		var s scriptRowRaw
+		if rows.Scan(&s.id, &s.raw) == nil {
+			scripts = append(scripts, s)
+		}
+	}
+	rows.Close()
+	for _, s := range scripts {
+		var vars []scriptVar
+		if json.Unmarshal(s.raw, &vars) != nil {
+			continue
+		}
+		changed := false
+		for i := range vars {
+			if vars[i].Type == "secret" && vars[i].Default != "" && !isSealed(vars[i].Default) {
+				sealed, err := m.sealValue(vars[i].Default)
+				if err != nil {
+					slog.Warn("seal stored script secrets: script default", "script", s.id, "err", err)
+					continue
+				}
+				vars[i].Default, changed = sealed, true
+			}
+		}
+		if !changed {
+			continue
+		}
+		b, _ := json.Marshal(vars)
+		if _, err := m.a.DB.Exec(ctx, `update scripts set variables = $2::text::jsonb where id = $1 and variables = $3::text::jsonb`,
+			s.id, string(b), string(s.raw)); err != nil {
+			slog.Warn("seal stored script secrets: script default", "script", s.id, "err", err)
 		}
 	}
 

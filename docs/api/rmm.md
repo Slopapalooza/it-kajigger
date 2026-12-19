@@ -224,7 +224,10 @@ share a line, the longer it is. Other jobs are not held.
 `variables`: `[{name (environment variable name: letters, digits, underscore), label, type: string|integer|decimal|checkbox|date|dropdown|ip|secret, default, required, options[] (dropdown)}]`.
 The run dialog renders these as a form; values are sent as `variables: {NAME: "value"}` (checkbox as `"true"`/`"false"`).
 
-Secret values are sealed when a run, task, or policy stores them, and opened only when the job is sent to the agent,
+The `default` of a `secret` variable is sealed when the script is saved and read back as `__kajigger_secret_set__`
+(send that back to keep it; `""` clears it); a run that gives no value uses it, except ad hoc code (a test run from the
+editor), which has to be given the value. Secret values are sealed when a run, task, or policy stores them, and opened
+only when the job is sent to the agent,
 only for variables the script declares `secret`. A value sent by a client that starts with `kjsealed:` (the stored
 format) is refused with 400 in runs, tasks, and policies, so a sealed value copied from elsewhere (a database dump, a
 backup) cannot be opened through a script.

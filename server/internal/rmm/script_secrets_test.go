@@ -182,3 +182,54 @@ func TestSealedValuesRefusedInPolicies(t *testing.T) {
 		t.Errorf("the placeholder and other values pass: %v", err)
 	}
 }
+
+// A secret variable's default is sealed at rest and shown as the placeholder; sending the placeholder back keeps it
+// (review A2-08).
+func TestSecretScriptDefaults(t *testing.T) {
+	m := secretsModule(t)
+	vars := []scriptVar{{Name: "PASSWORD", Type: "secret", Default: "hunter2"}, {Name: "DAYS", Type: "integer", Default: "7"}}
+	if err := m.sealScriptDefaults(vars, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !isSealed(vars[0].Default) || vars[1].Default != "7" {
+		t.Fatalf("sealed defaults = %+v", vars)
+	}
+	if plain, _ := m.openValue(vars[0].Default); plain != "hunter2" {
+		t.Fatalf("sealed default opens to %q", plain)
+	}
+	stored := append([]scriptVar(nil), vars...)
+	// Read back: masked.
+	raw, _ := json.Marshal(stored)
+	var list []any
+	_ = json.Unmarshal(raw, &list)
+	row := map[string]any{"variables": list}
+	maskScriptDefaults(row)
+	shown := row["variables"].([]any)
+	if shown[0].(map[string]any)["default"] != secretPlaceholder || shown[1].(map[string]any)["default"] != "7" {
+		t.Fatalf("listed variables = %v", shown)
+	}
+	// Saved again with the placeholder: the stored sealed default stays.
+	again := []scriptVar{{Name: "PASSWORD", Type: "secret", Default: secretPlaceholder}, {Name: "DAYS", Type: "integer", Default: "7"}}
+	if err := m.sealScriptDefaults(again, stored); err != nil || again[0].Default != stored[0].Default {
+		t.Fatalf("kept default = %q (%v)", again[0].Default, err)
+	}
+	// The variable becomes text: the secret does not turn into its plain default.
+	retyped := []scriptVar{{Name: "PASSWORD", Type: "string", Default: secretPlaceholder}}
+	if err := m.sealScriptDefaults(retyped, stored); err != nil || retyped[0].Default != "" {
+		t.Fatalf("retyped default = %q (%v)", retyped[0].Default, err)
+	}
+	// A sealed-looking default from the client is refused.
+	if err := m.sealScriptDefaults([]scriptVar{{Name: "X", Type: "string", Default: "kjsealed:v1:AAAA"}}, nil); err == nil {
+		t.Error("a sealed-looking default was accepted")
+	}
+	// A run falls back to the sealed default, which dispatch opens.
+	s := &scriptRow{ID: 4, Name: "Join domain", Language: "powershell", Variables: stored}
+	spec, err := m.scriptJob(context.Background(), s, 1, map[string]string{"PASSWORD": secretPlaceholder}, "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := spec.Payload.(map[string]any)["variables"].(map[string]string)
+	if env["PASSWORD"] != stored[0].Default {
+		t.Fatalf("job variables = %v", env)
+	}
+}
