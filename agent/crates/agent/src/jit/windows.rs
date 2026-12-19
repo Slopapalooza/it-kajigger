@@ -475,10 +475,16 @@ fn check_server(client: &NamedPipeClient, broker: &Path) -> std::io::Result<()> 
         Some(service) if service == pid => {}
         Some(service) => {
             return Err(denied(format!(
-                "the agent pipe is served by process {pid}, not by the {BROKER_SERVICE} service (process {service})"
+                "the agent pipe is served by {} (process {pid}), not by the {BROKER_SERVICE} service (process {service})",
+                process_image(pid)
             )))
         }
-        None => return Err(denied(format!("the {BROKER_SERVICE} service is not running"))),
+        None => {
+            return Err(denied(format!(
+                "the agent pipe is served by {} (process {pid}) while the {BROKER_SERVICE} service is not running",
+                process_image(pid)
+            )))
+        }
     }
     // SAFETY: plain call; the handle is closed below.
     let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
@@ -516,6 +522,29 @@ fn check_server(client: &NamedPipeClient, broker: &Path) -> std::io::Result<()> 
 }
 
 const LOCAL_SYSTEM_SID: &str = "S-1-5-18";
+
+/// The program a process runs, for a report (cleaned); "an unknown program" when it cannot be read.
+fn process_image(pid: u32) -> String {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    // SAFETY: plain call; the handle is closed below.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if process.is_null() {
+        return "an unknown program".to_string();
+    }
+    let mut buf = vec![0u16; 32 * 1024];
+    let mut len = buf.len() as u32;
+    // SAFETY: `buf` holds `len` UTF-16 units; the call writes at most that many and updates `len`.
+    let ok = unsafe { QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len) };
+    // SAFETY: `process` was opened above and is closed once.
+    unsafe { CloseHandle(process) };
+    if ok == 0 {
+        return "an unknown program".to_string();
+    }
+    clean_text(&String::from_utf16_lossy(&buf[..len as usize]), 300, false)
+}
 
 /// The SID of the user a process runs as.
 fn process_user_sid(process: windows_sys::Win32::Foundation::HANDLE) -> std::io::Result<String> {

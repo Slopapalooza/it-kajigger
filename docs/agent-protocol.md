@@ -2150,9 +2150,12 @@ The server sends the key only to Windows devices whose effective policy turns th
   not running afterward, the agent runs `install` in the same pass, so a start that does not work is tried no more
   often than `install` is retried. Starting services is not counted as a repair below; after three starts within an
   hour the agent reports `"error": "the JIT admin module's services keep stopping after they are started"` until an
-  hour has passed since the last one. Checked: the
+  hour has passed since the last one. When another program serves the broker's pipe (the agent checks who serves it
+  and refuses anyone but the broker service) for three tries in a row, the agent reports `"error": "the agent refuses
+  the JIT broker's pipe: ..."` with that program and its process ID until it links to the broker again (agent 0.1.42
+  and later); the broker is cut off from the server meanwhile and cannot say so itself. Checked: the
   user interface's Run entry and the two context menu entries (each must run the module's own `itkj-jit-ui.exe`), the
-  backstop task `\ITKJ\JIT cleanup`, the install state (`HKLM\SOFTWARE\ITKJ\JIT` `Version` and `QrLogin`), and the
+  backstop task `\ITKJ\JIT cleanup` (as Task Scheduler reports it, from agent 0.1.42), the install state (`HKLM\SOFTWARE\ITKJ\JIT` `Version` and `QrLogin`), and the
   Credential Provider registration, which must name the module's DLL while `qr_login` is true and must be absent while
   it is false (and on a domain controller, where the broker never registers it). A repair that fails, or ends with
   something still missing, is tried again after 10 minutes, doubling up to 6 hours, and is not counted. After three
