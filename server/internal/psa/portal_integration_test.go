@@ -239,6 +239,30 @@ func TestPortal(t *testing.T) {
 	if st, _ := do(newClient(), "POST", "/auth/password", `{"email":"`+aliceEmail+`","password":"wrong password here"}`); st != 401 {
 		t.Errorf("wrong password: %d", st)
 	}
+	// A sign-in link is not sent again while one from the last few minutes is unused; the answer is the same.
+	for range 2 {
+		if st, _ := do(newClient(), "POST", "/auth/request", `{"email":"`+bobEmail+`"}`); st != 200 {
+			t.Errorf("request a link again: %d", st)
+		}
+		time.Sleep(time.Second)
+	}
+	links := 0
+	for _, msg := range sink.take() {
+		if strings.Contains(msg.Text, "token=kjp_") {
+			links++
+		}
+	}
+	if links != 1 {
+		t.Errorf("%d links sent for two requests, want 1", links)
+	}
+	// Addresses longer than any real one are refused before they reach the limiter.
+	long := strings.Repeat("a", 300) + "@portal.test"
+	if st, _ := do(newClient(), "POST", "/auth/password", `{"email":"`+long+`","password":"correct horse battery"}`); st != 401 {
+		t.Errorf("long address, password: %d", st)
+	}
+	if st, _ := do(newClient(), "POST", "/auth/request", `{"email":"`+long+`"}`); st != 400 {
+		t.Errorf("long address, link: %d", st)
+	}
 	// Turning the portal off shuts out sessions that are already signed in.
 	if st, _ := do(al, "GET", "/tickets", ""); st != 200 {
 		t.Fatalf("signed-in contact before the portal is turned off: %d", st)

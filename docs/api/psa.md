@@ -709,6 +709,12 @@ Portal API (under `/api/v1/portal`, writes need `X-Requested-With: kajigger`): `
 {body}`, `POST /tickets/{id}/close`, `POST /tickets/{id}/files` (multipart, 25 MiB), `GET /files/{id}`, `GET /invoices`,
 `GET /quotes`, `GET /articles?q=`, `GET /articles/{id}`.
 
+Sign-in limits (429 when reached): link requests, 3 per address and 10 per IP in 15 minutes; password attempts, 6 per
+address and IP and 60 per IP in 10 minutes, and 20 per address in an hour. A contact gets at most 10 requested links
+in 24 hours, and none while a link sent in the last 5 minutes is still unused (invitations are not limited); the
+answer is the same either way, and the same for unknown addresses. Addresses longer than 254 characters are refused
+(400 for a link, 401 for a password). These checks run only while the portal is on: otherwise the answer is 403.
+
 Payment method (portal managers and billing contacts, with `payment_methods` and `show_invoices` on in the portal
 settings): `GET /portal/billing` returns `{enabled, methods, saved {type: card|ach, brand, last4, funding, bank_name},
 autopay, fee_note, card_fee, publishable_key, test_mode}`. `POST /portal/billing/setup` starts a Stripe SetupIntent
