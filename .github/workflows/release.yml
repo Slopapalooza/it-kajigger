@@ -1,7 +1,8 @@
-# Builds a release when a tag vX.Y.Z (or vX.Y.Z-beta.N) is pushed: server and updater images on GitHub Container
-# Registry, and a draft GitHub release with the Windows builds and an unsigned release.json. The maintainer then signs
-# release.json offline and publishes the draft with deploy/sign-release.sh (docs/self-update.md, section 2). The
-# release private key is never given to GitHub; servers only install a release whose release.json it signed.
+# Builds a release when a tag vX.Y.Z (or a pre-release vX.Y.Z-alpha.N, -beta.N, -rc.N) is pushed: server and updater
+# images on GitHub Container Registry, and a draft GitHub release with the Windows builds and an unsigned
+# release.json. The maintainer then signs release.json offline and publishes the draft with deploy/sign-release.sh
+# (docs/self-update.md, section 2). The release private key is never given to GitHub; servers only install a release
+# whose release.json it signed.
 #
 # The server image carries every Windows build that goes with it (deploy/bundle): the agent, the tray, the admin
 # access module (broker, user interface, Credential Provider, elevation provider), the ITKJ Remote module and

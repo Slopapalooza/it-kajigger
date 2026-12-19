@@ -27,6 +27,13 @@ export const WHATS_NEW: WhatsNewRelease[] = [
         link: "Open HTTPS",
         admin: true,
       },
+      {
+        title: "Alpha update channel for test servers",
+        body: "Server updates › Update settings › Releases now offers an alpha channel: test builds that can come several times a day, checked for every hour. Use it on a test server to try fixes before they reach the stable channel. Stable servers are not affected.",
+        to: "/admin/updates",
+        link: "Open Server updates",
+        admin: true,
+      },
     ],
   },
   {

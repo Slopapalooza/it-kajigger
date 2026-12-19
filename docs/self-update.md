@@ -71,6 +71,17 @@ Release 0.1.0 also lists its agent and tray builds under `agent_builds` (section
   matches `deploy/release-public-key.txt` at the tag. Then it uploads `release.json.sig` and publishes the release,
   which is immutable from then on (release immutability is on). `--dry-run` runs the checks and signs into a
   temporary folder without uploading anything; on a published release its signature must equal the published one.
+- Channels: the tag says which servers are offered a release. `v1.4.0` is stable and reaches every server.
+  `v1.4.0-beta.1` and `v1.4.0-rc.1` reach servers on the beta or alpha channel; `v1.4.0-alpha.3` reaches only servers
+  on the alpha channel. Pre-releases are named for the stable release they lead to, numbered with a dot (`alpha.9`,
+  `alpha.10`) so they sort in order, and that stable release is newer than all of them. The workflow marks every tag
+  with a `-` as a GitHub pre-release, which keeps it from becoming the repository's latest release (install.sh and
+  the README's download link use that one). Alpha releases can come several times a day, so alpha servers check every
+  hour instead of once a day.
+- Windows builds in a pre-release: an agent installs a build only under the version its files carry (section 8),
+  which has no pre-release part. When an alpha or beta changes the agent or ITKJ Remote, bump its version
+  (`agent/Cargo.toml`, `remote/VERSION`) in that pre-release, so servers on the channel offer the new build to their
+  agents. The demo's version constants (`web/src/demo/data/base.ts`) change with stable releases only.
 - What's new: a release with features technicians or administrators will notice adds an entry to
   `web/src/lib/whatsNew.ts` under its exact version before it is tagged. After an update, each technician sees the
   entries newer than the last version they saw, once (the preference `whats_new_seen`); new accounts start at the
@@ -83,13 +94,13 @@ Release 0.1.0 also lists its agent and tray builds under `agent_builds` (section
 
 ## 3. Release check
 
-- `GET https://api.github.com/repos/{repo}/releases` once a day (spread over an hour) and on "Check now". It takes
-  the newest non-draft release (pre-releases only on the beta channel), downloads its `release.json` and
-  `release.json.sig`, and verifies them. Only that metadata is fetched; the result is stored in settings
-  (`update.status`).
+- `GET https://api.github.com/repos/{repo}/releases` once a day (spread over an hour; every hour on the alpha
+  channel) and on "Check now". It takes the newest non-draft release its channel offers (section 2: stable, beta, or
+  alpha), downloads its `release.json` and `release.json.sig`, and verifies them. Only that metadata is fetched; the
+  result is stored in settings (`update.status`).
 - Settings (`update.config`, administrators only): daily check on or off (default on; off means no outbound calls
-  at all except "Check now"), channel (stable or beta), repository, update backups to keep (default 5, also set on
-  Server backups), and the token (`update.token`, sealed).
+  at all except "Check now"), channel (stable, beta, or alpha), repository, update backups to keep (default 5, also
+  set on Server backups), and the token (`update.token`, sealed).
 - `KAJIGGER_UPDATE_API` points the check at a test feed instead of `https://api.github.com`.
 - Banner for administrators on every page: "IT-Kajigger 1.4.0 is available (this server runs 1.3.2). Release
   notes · Update now", hidden per browser until the next release.

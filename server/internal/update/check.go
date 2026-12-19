@@ -96,8 +96,13 @@ func (m *module) checkLoop(ctx context.Context) {
 		if _, err := m.a.GetSetting(ctx, statusKey, &st); err != nil {
 			continue
 		}
-		// Daily, with up to an hour of spread so a fleet of servers does not call GitHub at the same minute.
-		if st.CheckedAt != nil && time.Since(*st.CheckedAt) < 23*time.Hour+time.Duration(rand.IntN(60))*time.Minute {
+		// Daily, with up to an hour of spread so a fleet of servers does not call GitHub at the same minute. The alpha
+		// channel checks every hour (this loop's tick): its builds can come several times a day.
+		every := 23*time.Hour + time.Duration(rand.IntN(60))*time.Minute
+		if cfg.Channel == "alpha" {
+			every = 50 * time.Minute
+		}
+		if st.CheckedAt != nil && time.Since(*st.CheckedAt) < every {
 			continue
 		}
 		cctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
@@ -145,7 +150,7 @@ func (m *module) fetchLatest(ctx context.Context) (*releaseInfo, error) {
 	if err != nil {
 		return nil, err
 	}
-	raw, err := get(ctx, apiBase()+"/repos/"+cfg.Repo+"/releases?per_page=30", token, "application/vnd.github+json", 4<<20)
+	raw, err := get(ctx, apiBase()+"/repos/"+cfg.Repo+"/releases?per_page=100", token, "application/vnd.github+json", 4<<20)
 	if err != nil {
 		return nil, fmt.Errorf("GitHub: %w", err)
 	}
@@ -156,10 +161,9 @@ func (m *module) fetchLatest(ctx context.Context) (*releaseInfo, error) {
 	var cands []ghRelease
 	for _, r := range list {
 		v := strings.TrimPrefix(r.TagName, "v")
-		if r.Draft || !version.IsRelease(v) || (version.IsPrerelease(v) || r.Prerelease) && cfg.Channel != "beta" {
-			continue
+		if !r.Draft && offered(cfg.Channel, v, r.Prerelease) {
+			cands = append(cands, r)
 		}
-		cands = append(cands, r)
 	}
 	if len(cands) == 0 {
 		return nil, nil
@@ -291,4 +295,17 @@ func tokenHost(u *url.URL) bool {
 		return true
 	}
 	return host == "github.com"
+}
+
+// offered reports whether a server on channel is offered release version v. A release GitHub marks as a pre-release
+// without a pre-release version counts as beta.
+func offered(channel, v string, prerelease bool) bool {
+	rel := version.Channel(v)
+	if rel == "" {
+		return false
+	}
+	if rel == "stable" && prerelease {
+		rel = "beta"
+	}
+	return version.OnChannel(channel, rel)
 }
