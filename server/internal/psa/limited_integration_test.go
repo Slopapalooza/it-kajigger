@@ -162,3 +162,71 @@ func TestLimitedTechnicianGlobalRecords(t *testing.T) {
 		t.Errorf("all-clients create a shared vendor: %d %v", st, out)
 	}
 }
+
+// Files follow the permission of what they belong to: ticket attachments need tickets, every other file documentation.
+func TestFilePermissionsByKind(t *testing.T) {
+	h := newAPIHarness(t)
+	ctx := context.Background()
+	a := testApp
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	stamp := strings.ReplaceAll(time.Now().Format("150405.000"), ".", "")
+	var clientID, ticketID, techID int64
+	must(a.DB.QueryRow(ctx, `insert into clients (name) values ($1) returning id`, "File perms "+stamp).Scan(&clientID))
+	must(a.DB.QueryRow(ctx, `insert into tickets (client_id, subject) values ($1, 'Attachment test') returning id`, clientID).Scan(&ticketID))
+	must(a.DB.QueryRow(ctx, `select id from users order by id limit 1`).Scan(&techID))
+	t.Cleanup(func() {
+		_, _ = a.DB.Exec(ctx, `delete from files where client_id = $1`, clientID)
+		_, _ = a.DB.Exec(ctx, `delete from tickets where client_id = $1`, clientID)
+		_, _ = a.DB.Exec(ctx, `delete from clients where id = $1`, clientID)
+	})
+	docFile, err := SaveFile(ctx, a, FileInput{ClientID: clientID, Name: "network-diagram.txt", Content: strings.NewReader("doc " + stamp)})
+	must(err)
+	ticketFile, err := SaveFile(ctx, a, FileInput{ClientID: clientID, EntityType: "ticket", EntityID: ticketID, Name: "screenshot.txt", Content: strings.NewReader("ticket " + stamp)})
+	must(err)
+	tickets := &auth.User{ID: techID, Name: "Tickets only", Role: "technician", AllClients: true, Perms: map[string]bool{"tickets.view": true, "tickets.edit": true}}
+	docs := &auth.User{ID: techID, Name: "Docs only", Role: "technician", AllClients: true, Perms: map[string]bool{"docs.view": true, "docs.edit": true}}
+
+	list := func(u *auth.User) string {
+		t.Helper()
+		st, out := h.do(u, "GET", fmt.Sprintf("/files?client_id=%d", clientID), "")
+		if st != 200 {
+			t.Fatalf("list: %d", st)
+		}
+		return fmt.Sprint(out["items"])
+	}
+	if l := list(tickets); strings.Contains(l, "network-diagram") || !strings.Contains(l, "screenshot") {
+		t.Errorf("tickets-only list: %s", l)
+	}
+	if l := list(docs); !strings.Contains(l, "network-diagram") || strings.Contains(l, "screenshot") {
+		t.Errorf("docs-only list: %s", l)
+	}
+	for _, c := range []struct {
+		u    *auth.User
+		file int64
+		want int
+	}{{tickets, docFile, 403}, {tickets, ticketFile, 200}, {docs, ticketFile, 403}, {docs, docFile, 200}} {
+		if st, _ := h.do(c.u, "GET", fmt.Sprintf("/files/%d/download", c.file), ""); st != c.want {
+			t.Errorf("%s download file %d: %d, want %d", c.u.Name, c.file, st, c.want)
+		}
+	}
+	if st, _ := h.do(tickets, "PATCH", fmt.Sprintf("/files/%d", docFile), `{"name":"renamed.txt"}`); st != 403 {
+		t.Errorf("tickets-only rename of a documentation file: %d", st)
+	}
+	if st, _ := h.do(docs, "DELETE", fmt.Sprintf("/files/%d", ticketFile), ""); st != 403 {
+		t.Errorf("docs-only delete of a ticket attachment: %d", st)
+	}
+	if st, _ := h.upload(docs, map[string]string{"entity_type": "ticket", "entity_id": fmt.Sprint(ticketID)}); st != 403 {
+		t.Errorf("docs-only upload to a ticket: %d", st)
+	}
+	if st, _ := h.upload(tickets, map[string]string{"client_id": fmt.Sprint(clientID)}); st != 403 {
+		t.Errorf("tickets-only upload of a documentation file: %d", st)
+	}
+	if st, out := h.upload(tickets, map[string]string{"entity_type": "ticket", "entity_id": fmt.Sprint(ticketID), "internal": "true"}); st != 201 || out["internal"] != true {
+		t.Errorf("tickets-only internal attachment: %d %v", st, out)
+	}
+}

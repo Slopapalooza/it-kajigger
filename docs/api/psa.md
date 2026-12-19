@@ -288,6 +288,10 @@ Versions:
 
 ## Files `/files`
 
+Each file follows the permission of what it belongs to: ticket attachments need `tickets.view` (`tickets.edit` to
+upload, change, or delete), purchase receipts `billing.view` (`billing.edit`), and every other file `docs.view`
+(`docs.edit`). Lists leave out the files the technician may not see; anything else answers 403.
+
 ### File object
 
 `id`, `client_id`, `folder_id`, `entity_type`, `entity_id`, `name`, `mime`, `size` (bytes), `sha256`, `description`,

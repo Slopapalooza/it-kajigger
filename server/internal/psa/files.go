@@ -250,8 +250,16 @@ func (m *module) listFiles(w http.ResponseWriter, r *http.Request) error {
 	if access.Limited(r) {
 		f.raw("not (t.client_id is null and t.entity_type in ('ticket', 'purchase'))") // see fileAllowed
 	}
-	if u := auth.From(r.Context()); u == nil || !u.Can("billing.view") {
+	// Each kind of file follows its own permission (filePerm): the route lets in either documentation or tickets.
+	u := auth.From(r.Context())
+	if u == nil || !u.Can("billing.view") {
 		f.raw("t.entity_type is distinct from 'purchase'")
+	}
+	if u == nil || !u.Can("tickets.view") {
+		f.raw("t.entity_type is distinct from 'ticket'")
+	}
+	if u == nil || !u.Can("docs.view") {
+		f.raw("t.entity_type in ('ticket', 'purchase')")
 	}
 	list, err := m.page(r, fileCols, fileFrom, f, orderBy(r, fileSorts, "t.created_at desc, t.id desc"))
 	if err != nil {
@@ -263,7 +271,7 @@ func (m *module) listFiles(w http.ResponseWriter, r *http.Request) error {
 
 // fileAllowed adds what the client check on a file's own client_id cannot see. A file of a ticket or purchase that has
 // no client is not a general file: technicians limited to selected clients may not reach it (they cannot open its
-// ticket or purchase either). Purchase receipts are billing records and need billing access. write asks for the edit
+// ticket or purchase either). Each kind of file needs its own permission (filePerm). write asks for the edit
 // permission instead of view.
 func (m *module) fileAllowed(r *http.Request, id int64, write bool) error {
 	var clientID *int64
@@ -272,20 +280,38 @@ func (m *module) fileAllowed(r *http.Request, id int64, write bool) error {
 	if err != nil {
 		return notFound(err, "file")
 	}
-	if entityType == nil {
-		return nil
-	}
-	if clientID == nil && parentScopedFile[*entityType] && access.Limited(r) {
+	if entityType != nil && clientID == nil && parentScopedFile[*entityType] && access.Limited(r) {
 		return httpx.Forbidden("you do not have access to this client")
 	}
-	if *entityType == "purchase" {
-		perm := "billing.view"
-		if write {
-			perm = "billing.edit"
-		}
-		if u := auth.From(r.Context()); u == nil || !u.Can(perm) {
-			return httpx.Forbidden("purchase receipts need billing access")
-		}
+	return filePermAllowed(r, entityType, write)
+}
+
+// filePerm is the permission a file needs: a ticket's attachments follow tickets, purchase receipts billing, and every
+// other file (general files, folders, knowledge base articles) documentation. The /files routes let in technicians
+// with either documentation or tickets; this decides per file.
+func filePerm(entityType *string, write bool) (perm, what string) {
+	kind := ""
+	if entityType != nil {
+		kind = *entityType
+	}
+	switch kind {
+	case "ticket":
+		perm, what = "tickets", "ticket attachments need ticket access"
+	case "purchase":
+		perm, what = "billing", "purchase receipts need billing access"
+	default:
+		perm, what = "docs", "documentation files need documentation access"
+	}
+	if write {
+		return perm + ".edit", what
+	}
+	return perm + ".view", what
+}
+
+func filePermAllowed(r *http.Request, entityType *string, write bool) error {
+	perm, what := filePerm(entityType, write)
+	if u := auth.From(r.Context()); u == nil || !u.Can(perm) {
+		return httpx.Forbidden(what)
 	}
 	return nil
 }
@@ -398,13 +424,11 @@ func (m *module) uploadFile(w http.ResponseWriter, r *http.Request) error {
 	if err := access.Allowed(r, meta.clientID, false); err != nil {
 		return err
 	}
-	if meta.entityType != nil {
-		if meta.clientID == nil && parentScopedFile[*meta.entityType] && access.Limited(r) {
-			return httpx.Forbidden("you do not have access to this client") // see fileAllowed
-		}
-		if *meta.entityType == "purchase" && !u.Can("billing.edit") {
-			return httpx.Forbidden("purchase receipts need billing access")
-		}
+	if meta.entityType != nil && meta.clientID == nil && parentScopedFile[*meta.entityType] && access.Limited(r) {
+		return httpx.Forbidden("you do not have access to this client") // see fileAllowed
+	}
+	if err := filePermAllowed(r, meta.entityType, true); err != nil {
+		return err
 	}
 	spooled := blob
 	blob = nil // storeFile consumes it
