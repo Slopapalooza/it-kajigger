@@ -362,10 +362,14 @@ func (m *module) portalPasswordLogin(w http.ResponseWriter, r *http.Request) err
 	err := m.a.DB.QueryRow(r.Context(), `select k.id, k.portal_password_hash from contacts k join clients c on c.id = k.client_id
 		where lower(k.email::text) = $1 and k.portal_access and k.archived_at is null and c.archived_at is null order by k.is_primary desc, k.id limit 1`, email).Scan(&id, &hash)
 	if err != nil || hash == nil {
-		auth.VerifyPassword("$argon2id$v=19$m=65536,t=2,p=2$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", in.Password)
+		if err := auth.EqualizeTiming(r.Context(), in.Password); err != nil {
+			return err
+		}
 		return bad
 	}
-	if !auth.VerifyPassword(*hash, in.Password) {
+	if ok, err := auth.CheckPassword(r.Context(), *hash, in.Password); err != nil {
+		return err
+	} else if !ok {
 		return bad
 	}
 	if err := m.startPortalSession(w, r, id); err != nil {

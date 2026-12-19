@@ -232,14 +232,20 @@ func (m *module) login(w http.ResponseWriter, r *http.Request) error {
 		from users u join roles r on r.id = u.role_id where u.email = $1`,
 		strings.TrimSpace(in.Email)).Scan(&id, &name, &hash, &totpOn, &totpSecret, &disabled, &isAdmin)
 	if errors.Is(err, pgx.ErrNoRows) || (err == nil && hash == nil) {
-		auth.VerifyPassword("$argon2id$v=19$m=65536,t=2,p=2$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", in.Password) // equalize timing
+		if err := auth.EqualizeTiming(r.Context(), in.Password); err != nil {
+			return err
+		}
 		limiter.fail(key, emailKey)
 		return invalidCred
 	}
 	if err != nil {
 		return err
 	}
-	if !auth.VerifyPassword(*hash, in.Password) || disabled {
+	ok, err := auth.CheckPassword(r.Context(), *hash, in.Password)
+	if err != nil {
+		return err
+	}
+	if !ok || disabled {
 		limiter.fail(key, emailKey)
 		return invalidCred
 	}
@@ -307,7 +313,9 @@ func (m *module) changePassword(w http.ResponseWriter, r *http.Request) error {
 	if hash == nil {
 		return httpx.BadRequest("your account signs in with single sign-on and has no password; ask an administrator to set one")
 	}
-	if !auth.VerifyPassword(*hash, in.Current) {
+	if ok, err := auth.CheckPassword(r.Context(), *hash, in.Current); err != nil {
+		return err
+	} else if !ok {
 		return httpx.BadRequest("current password is incorrect")
 	}
 	if err := auth.ValidatePassword(in.New); err != nil {
@@ -429,7 +437,12 @@ func (m *module) checkPassword(r *http.Request, u *auth.User, password string) e
 	if hash == nil {
 		return httpx.Forbidden("this account signs in with single sign-on only; its second factor comes from the identity provider")
 	}
-	if password == "" || !auth.VerifyPassword(*hash, password) {
+	if password == "" {
+		return &httpx.Error{Status: http.StatusForbidden, Code: "password_required", Message: "enter your current password to set up two-factor authentication"}
+	}
+	if ok, err := auth.CheckPassword(r.Context(), *hash, password); err != nil {
+		return err
+	} else if !ok {
 		return &httpx.Error{Status: http.StatusForbidden, Code: "password_required", Message: "enter your current password to set up two-factor authentication"}
 	}
 	return nil
@@ -483,7 +496,12 @@ func (m *module) totpDisable(w http.ResponseWriter, r *http.Request) error {
 	if err := m.a.DB.QueryRow(r.Context(), `select password_hash from users where id = $1`, u.ID).Scan(&hash); err != nil {
 		return err
 	}
-	if hash == nil || !auth.VerifyPassword(*hash, in.Password) {
+	if hash == nil {
+		return httpx.BadRequest("password is incorrect")
+	}
+	if ok, err := auth.CheckPassword(r.Context(), *hash, in.Password); err != nil {
+		return err
+	} else if !ok {
 		return httpx.BadRequest("password is incorrect")
 	}
 	if _, err := m.a.DB.Exec(r.Context(), `update users set totp_enabled = false, totp_secret_enc = null where id = $1`, u.ID); err != nil {
