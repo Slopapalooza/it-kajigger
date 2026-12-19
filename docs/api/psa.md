@@ -290,7 +290,13 @@ Versions:
 ### File object
 
 `id`, `client_id`, `folder_id`, `entity_type`, `entity_id`, `name`, `mime`, `size` (bytes), `sha256`, `description`,
-`uploaded_by`, `created_at`, `client_name`, `folder_name`, `uploaded_by_name`.
+`uploaded_by`, `internal`, `created_at`, `client_name`, `folder_name`, `uploaded_by_name`.
+
+`internal` (ticket attachments only): only technicians see the file; the client portal neither lists nor serves it.
+Files a technician attaches with an internal note, and files that come with an email stored as an internal note, are
+internal. Files from the portal, from client email, and from the tray app are not. Files stored before 0.1.24 had no
+visibility and were all shown in the portal: the upgrade marks a technician's upload internal unless that technician's
+next reply on the ticket, within 10 minutes, was public, and marks the files of a technician's email internal.
 
 ### Endpoints
 
@@ -300,7 +306,7 @@ Versions:
 | POST | `/files` | Upload, `multipart/form-data`. 201 with the file object |
 | GET | `/files/{id}` | File object |
 | GET | `/files/{id}/download` | File content. `?download=1` forces a download |
-| PATCH | `/files/{id}` | `name`, `description`, `folder_id` |
+| PATCH | `/files/{id}` | `name`, `description`, `folder_id`, `internal` (ticket attachments only) |
 | DELETE | `/files/{id}` | Permanent. `{ ok, action: "delete" }` |
 
 ### Upload
@@ -313,6 +319,7 @@ Multipart parts: `file` (**required**, exactly one, 50 MiB max, not empty) and t
 | `folder_id` | A `file` folder of the same client |
 | `entity_type` + `entity_id` | Sent together. Lowercase identifier (`ticket`, `document`, `device`, ...). For `ticket` the ticket must exist and not be closed; such files appear in the ticket's `attachments` |
 | `description` | |
+| `internal` | `true` or `false` (default). Only for `entity_type` `ticket`: an internal attachment is not shown in the client portal |
 
 - The stored `name` is the uploaded file name without any path. `mime` is detected from the content, not taken
   from the browser.
@@ -584,7 +591,8 @@ client, does not count as the first response, and adds no watchers. A From addre
 header identifies nobody.
 Otherwise, and for closed tickets, it becomes a new ticket that mentions the old one. New tickets take the client
 of the contact with the sender's address, else the only client whose contacts share the sender's domain (never a
-free mail domain), else the mailbox's `default_client_id`. Attachments are saved on the ticket; with
+free mail domain), else the mailbox's `default_client_id`. Attachments are saved on the ticket (internal when the
+message became an internal note); with
 `add_cc_watchers` everyone on To/Cc (except our addresses) becomes a watcher. Auto-replies, bounces, list mail,
 and our own messages are skipped. Every message is logged in `email_inbound`, which also prevents processing one
 twice. NUL bytes and invalid UTF-8 are removed, at most 50 attachments are kept, and a message that fails three times
@@ -699,7 +707,7 @@ sends an invitation valid 48 hours; the sign-in page sends links valid 30 minute
 portal. Portal sessions use their own cookie (`kj_portal`, 7 days) and never reach the technician API. Contacts with
 `portal_role: "user"` see the tickets they asked for; `manager` sees all of the client's tickets and, with billing
 contacts, its invoices and quotes. Tickets opened by monitoring alerts are not shown. Replies show only public
-replies; a contact's reply reopens a resolved or on-hold ticket and notifies the assignee. Articles are knowledge base
+replies, and attachments only those that are not `internal`; a contact's reply reopens a resolved or on-hold ticket and notifies the assignee. Articles are knowledge base
 documents with `portal_visible` (the client's own, or global ones). Settings: `GET/PUT /settings/portal`
 `{enabled, title, welcome, new_tickets, show_invoices, show_quotes, show_articles}`.
 

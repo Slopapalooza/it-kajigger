@@ -425,7 +425,7 @@ func (m *module) inboundReply(ctx context.Context, mb mailboxRow, in *mail.Inbou
 	if err != nil {
 		return false, err
 	}
-	m.saveInboundFiles(ctx, in, ticketID, clientID)
+	m.saveInboundFiles(ctx, in, ticketID, clientID, who.technician) // a technician's mail is an internal note, and so are its files
 	if s.AddCCWatchers && !who.technician {
 		m.addInboundWatchers(ctx, in, ticketID, ours, requester)
 	}
@@ -535,7 +535,7 @@ func (m *module) inboundTicket(ctx context.Context, mb mailboxRow, in *mail.Inbo
 	if err != nil {
 		return err
 	}
-	m.saveInboundFiles(ctx, in, id, clientID)
+	m.saveInboundFiles(ctx, in, id, clientID, false)
 	if s.AddCCWatchers {
 		m.addInboundWatchers(ctx, in, id, ours, &in.From)
 	}
@@ -601,7 +601,8 @@ var freeMailDomains = map[string]bool{
 	"fastmail.com": true, "zoho.com": true, "tutanota.com": true, "hey.com": true, "pm.me": true, "mac.com": true,
 }
 
-func (m *module) saveInboundFiles(ctx context.Context, in *mail.Inbound, ticketID int64, clientID *int64) {
+// saveInboundFiles attaches the message's files to the ticket; internal keeps them out of the client portal.
+func (m *module) saveInboundFiles(ctx context.Context, in *mail.Inbound, ticketID int64, clientID *int64, internal bool) {
 	// Mail programs re-embed the images of the message they answer, which would add our own logo to the ticket
 	// with every reply.
 	var logoSHA string
@@ -613,7 +614,7 @@ func (m *module) saveInboundFiles(ctx context.Context, in *mail.Inbound, ticketI
 			}
 		}
 		_, err := SaveFile(ctx, m.a, FileInput{ClientID: deref(clientID), EntityType: "ticket", EntityID: ticketID, Name: att.Name,
-			Mime: att.ContentType, Content: bytes.NewReader(att.Data)})
+			Mime: att.ContentType, Content: bytes.NewReader(att.Data), Internal: internal})
 		if err != nil {
 			slog.Warn("email attachment not saved", "ticket_id", ticketID, "file", att.Name, "err", err)
 		}

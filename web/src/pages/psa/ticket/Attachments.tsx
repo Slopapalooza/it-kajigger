@@ -1,5 +1,5 @@
 // Ticket attachments: image thumbnails that open full size, download chips for everything else.
-import { Download, ExternalLink, X } from "lucide-react";
+import { Download, ExternalLink, Globe, Lock, X } from "lucide-react";
 import { useState } from "react";
 import { Button, cx, Modal, Tooltip } from "@/components/ui";
 import { fmtBytes, fmtDateTime } from "@/lib/format";
@@ -30,7 +30,36 @@ export function Lightbox({ file, onClose }: { file: FileRecord | null; onClose: 
   );
 }
 
-export function AttachmentList({ files, onDelete, compact }: { files: FileRecord[]; onDelete?: (f: FileRecord) => void; compact?: boolean }) {
+/**
+ * Who sees a ticket attachment. Internal files show a lock; with onToggle, a technician switches between internal and
+ * shown in the client portal.
+ */
+function Visibility({ file, onToggle, overlay }: { file: FileRecord; onToggle?: (f: FileRecord) => void; overlay?: boolean }) {
+  if (!file.internal && !onToggle) return null;
+  const tip = file.internal
+    ? `Internal: only technicians see this file.${onToggle ? " Click to show it in the client portal." : ""}`
+    : "Shown in the client portal. Click to make it internal.";
+  const Icon = file.internal ? Lock : Globe;
+  const look = cx(
+    "flex size-5 shrink-0 items-center justify-center rounded",
+    file.internal ? "bg-amber-100 text-amber-800" : "text-ink-400",
+    overlay && (file.internal ? "shadow" : "hidden bg-white shadow group-hover:flex"),
+    onToggle && "hover:bg-amber-200 hover:text-amber-950",
+  );
+  return (
+    <Tooltip content={tip}>
+      {onToggle ? (
+        <button type="button" aria-label={`${file.name}: ${tip}`} onClick={() => onToggle(file)} className={look}><Icon className="size-3" /></button>
+      ) : (
+        <span role="img" aria-label={`${file.name}: ${tip}`} className={look}><Icon className="size-3" /></span>
+      )}
+    </Tooltip>
+  );
+}
+
+export function AttachmentList({ files, onDelete, onToggleInternal, compact }: {
+  files: FileRecord[]; onDelete?: (f: FileRecord) => void; onToggleInternal?: (f: FileRecord) => void; compact?: boolean;
+}) {
   const [viewing, setViewing] = useState<FileRecord | null>(null);
   const images = files.filter(isImage);
   const others = files.filter((f) => !isImage(f));
@@ -51,6 +80,7 @@ export function AttachmentList({ files, onDelete, compact }: { files: FileRecord
                   <img src={fileUrl(f.id)} alt={f.name} loading="lazy" className={cx("w-auto max-w-56 object-cover", compact ? "h-16" : "h-28")} />
                 </button>
               </Tooltip>
+              <div className="absolute bottom-1 left-1"><Visibility file={f} onToggle={onToggleInternal} overlay /></div>
               {onDelete && (
                 <button
                   type="button"
@@ -69,6 +99,7 @@ export function AttachmentList({ files, onDelete, compact }: { files: FileRecord
         <div className="flex flex-wrap gap-1.5">
           {others.map((f) => (
             <span key={f.id} className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-ink-200 bg-white py-1 pr-1 pl-2 text-[12.5px] shadow-sm">
+              <Visibility file={f} onToggle={onToggleInternal} />
               <FileTypeIcon file={f} />
               <a href={fileUrl(f.id, true)} className="min-w-0 truncate font-medium text-ink-800 hover:text-brand-700" title={`Download ${f.name}`}>{f.name}</a>
               <span className="shrink-0 text-ink-400">{fmtBytes(f.size)}</span>

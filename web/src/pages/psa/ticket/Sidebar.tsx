@@ -15,7 +15,7 @@ import { AttachmentList } from "./Attachments";
 import { EditLink } from "./EditLink";
 import type { TicketCtx } from "./Thread";
 import { CategoryInput } from "./categories";
-import { isOverdue, PRIORITIES, priorityLabel, statusLabel, type TicketDetail } from "./types";
+import { isOverdue, PRIORITIES, priorityLabel, statusLabel, type FileRecord, type TicketDetail } from "./types";
 import { ProjectCard, SlaCard } from "./sla";
 import { LogTimeDialog, TicketTimeList, useStartTimer, useTimer } from "../time";
 
@@ -307,6 +307,28 @@ function WatchersCard({ ctx }: { ctx: TicketCtx }) {
   );
 }
 
+function AttachmentsCard({ ctx }: { ctx: TicketCtx }) {
+  const { ticket } = ctx;
+  const { toast } = useFeedback();
+  if (!ticket.attachments.length) return null;
+  const internal = ticket.attachments.filter((f) => f.internal).length;
+  const toggle = async (f: FileRecord) => {
+    try {
+      await api.patch(`/files/${f.id}`, { internal: !f.internal });
+      toast(f.internal ? `${f.name} is shown in the client portal` : `${f.name} is internal`);
+      ctx.refetch();
+    } catch (err) {
+      toast(errorMessage(err), "error");
+    }
+  };
+  return (
+    <Card title={`Attachments (${ticket.attachments.length})`}
+      help={`Files with a lock are internal: only technicians see them. The others are shown in the client portal.${internal ? ` ${internal} of ${ticket.attachments.length} ${internal === 1 ? "is" : "are"} internal.` : ""}`}>
+      <AttachmentList files={ticket.attachments} onToggleInternal={ctx.canEdit ? (f) => void toggle(f) : undefined} compact />
+    </Card>
+  );
+}
+
 export function TicketSidebar({ ctx }: { ctx: TicketCtx }) {
   const { ticket } = ctx;
   const canReveal = useCan("credentials.reveal");
@@ -323,11 +345,7 @@ export function TicketSidebar({ ctx }: { ctx: TicketCtx }) {
         manageLink={isAdmin ? "/custom-fields?entity=ticket" : undefined} onSaved={ctx.refetch} />
       <TimeCard ctx={ctx} />
       <WatchersCard ctx={ctx} />
-      {ticket.attachments.length > 0 && (
-        <Card title={`Attachments (${ticket.attachments.length})`}>
-          <AttachmentList files={ticket.attachments} compact />
-        </Card>
-      )}
+      <AttachmentsCard ctx={ctx} />
     </div>
   );
 }

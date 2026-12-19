@@ -111,6 +111,7 @@ type fileMeta struct {
 	clientID, folderID, entityID, uploadedBy *int64
 	entityType, description                  *string
 	name, mime                               string
+	internal                                 bool // a ticket attachment only technicians see (not in the client portal)
 }
 
 // storeFile moves a spooled blob to its content-addressed path (unless that content is already stored) and
@@ -132,10 +133,10 @@ func storeFile(ctx context.Context, a *app.App, b *spooledBlob, meta fileMeta) (
 		}
 	}
 	var id int64
-	err = a.DB.QueryRow(ctx, `insert into files(client_id, folder_id, entity_type, entity_id, name, mime, size, sha256, storage_key, description, uploaded_by)
-		values($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) returning id`,
+	err = a.DB.QueryRow(ctx, `insert into files(client_id, folder_id, entity_type, entity_id, name, mime, size, sha256, storage_key, description, uploaded_by, internal)
+		values($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) returning id`,
 		meta.clientID, meta.folderID, meta.entityType, meta.entityID, meta.name, meta.mime, b.size, b.sha, b.sha[:2]+"/"+b.sha,
-		meta.description, meta.uploadedBy).Scan(&id)
+		meta.description, meta.uploadedBy, meta.internal).Scan(&id)
 	if err != nil {
 		removeBlobIfUnused(ctx, a, b.sha)
 	}
@@ -212,7 +213,7 @@ func detectMime(head []byte, name string) string {
 // ---------------------------------------------------------------- list, get
 
 const fileCols = `select t.id, t.client_id, t.folder_id, t.entity_type, t.entity_id, t.name, t.mime, t.size, t.sha256,
-	t.description, t.uploaded_by, t.created_at, c.name as client_name, fo.name as folder_name, u.name as uploaded_by_name`
+	t.description, t.uploaded_by, t.internal, t.created_at, c.name as client_name, fo.name as folder_name, u.name as uploaded_by_name`
 
 const fileFrom = ` from files t
 	left join clients c on c.id = t.client_id
@@ -378,6 +379,16 @@ func (m *module) uploadFile(w http.ResponseWriter, r *http.Request) error {
 	}
 	if v := form["description"]; v != "" {
 		meta.description = &v
+	}
+	if v := form["internal"]; v != "" {
+		internal, err := strconv.ParseBool(v)
+		if err != nil {
+			return httpx.BadRequest("internal must be true or false")
+		}
+		if internal && (meta.entityType == nil || *meta.entityType != "ticket") {
+			return httpx.BadRequest("only ticket attachments can be internal")
+		}
+		meta.internal = internal
 	}
 	if err := m.checkFileLinks(ctx, &meta); err != nil {
 		return err
@@ -607,6 +618,19 @@ func (m *module) updateFile(w http.ResponseWriter, r *http.Request) error {
 	if in.has("description") {
 		set.set("description", in.text("description"))
 	}
+	if in.has("internal") {
+		internal := in.flag("internal")
+		if in.err == nil {
+			var entityType *string
+			if err := m.a.DB.QueryRow(ctx, `select entity_type from files where id = $1`, id).Scan(&entityType); err != nil {
+				return notFound(err, "file")
+			}
+			if internal && (entityType == nil || *entityType != "ticket") {
+				return httpx.BadRequest("only ticket attachments can be internal")
+			}
+		}
+		set.set("internal", internal)
+	}
 	if in.has("folder_id") {
 		folderID := in.id("folder_id")
 		if in.err == nil {
@@ -630,7 +654,15 @@ func (m *module) updateFile(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	name, _ := row["name"].(string)
-	m.a.Audit(r, "update", "file", id, deref(clientID), name)
+	summary := name
+	if in.has("internal") {
+		if internal, _ := row["internal"].(bool); internal {
+			summary += " (internal: hidden from the client portal)"
+		} else {
+			summary += " (shown in the client portal)"
+		}
+	}
+	m.a.Audit(r, "update", "file", id, deref(clientID), summary)
 	httpx.OK(w, row)
 	return nil
 }

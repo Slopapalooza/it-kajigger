@@ -542,7 +542,9 @@ func (m *module) portalTicket(w http.ResponseWriter, r *http.Request) error {
 		where r.ticket_id = $1 and r.kind = 'public' order by r.created_at, r.id`, id); err != nil {
 		return err
 	}
-	if t["attachments"], err = m.a.QueryMaps(ctx, `select id, name, mime, size, created_at from files where entity_type = 'ticket' and entity_id = $1 order by id`, id); err != nil {
+	// Internal attachments (sent with an internal note) stay with the technicians too.
+	if t["attachments"], err = m.a.QueryMaps(ctx, `select id, name, mime, size, created_at from files
+		where entity_type = 'ticket' and entity_id = $1 and not internal order by id`, id); err != nil {
 		return err
 	}
 	httpx.OK(w, t)
@@ -715,7 +717,7 @@ func (m *module) portalDownload(w http.ResponseWriter, r *http.Request) error {
 	p := portalFrom(r.Context())
 	var ok bool
 	if err := m.a.DB.QueryRow(r.Context(), `select exists (select 1 from files f join tickets t on t.id = f.entity_id
-			where f.id = $4 and f.entity_type = 'ticket' and `+portalTicketScope(p)+`)
+			where f.id = $4 and f.entity_type = 'ticket' and not f.internal and `+portalTicketScope(p)+`)
 		or exists (select 1 from files f join documents d on d.id = f.entity_id where f.id = $4 and f.entity_type = 'document'
 			and d.portal_visible and d.archived_at is null and (d.client_id is null or d.client_id = $2))`,
 		p.ContactID, p.ClientID, strings.ToLower(p.Email), id).Scan(&ok); err != nil {

@@ -1481,7 +1481,7 @@ export function register() {
   on("PATCH", "/files/:id", (c) => {
     const f = find(files, c.params.id!, "file");
     const b = (c.body ?? {}) as Row;
-    for (const k of ["name", "description", "folder_id"]) if (k in b) f[k] = b[k] === "" ? null : b[k];
+    for (const k of ["name", "description", "folder_id", "internal"]) if (k in b) f[k] = b[k] === "" ? null : b[k];
     return fileView(f);
   });
   on("DELETE", "/files/:id", (c) => {
