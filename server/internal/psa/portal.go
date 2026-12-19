@@ -726,7 +726,7 @@ func (m *module) portalDownload(w http.ResponseWriter, r *http.Request) error {
 	if !ok {
 		return httpx.NotFound("file")
 	}
-	return m.downloadFile(w, r)
+	return m.serveFile(w, r, id)
 }
 
 // ---------------------------------------------------------------- invoices, quotes, articles

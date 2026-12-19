@@ -564,6 +564,12 @@ func (m *module) downloadFile(w http.ResponseWriter, r *http.Request) error {
 	if err := m.fileAllowed(r, id, false); err != nil {
 		return err
 	}
+	return m.serveFile(w, r, id)
+}
+
+// serveFile sends a file's content. The caller has decided that the requester may read it (the portal decides for
+// contacts, who have no technician permissions).
+func (m *module) serveFile(w http.ResponseWriter, r *http.Request, id int64) error {
 	var name, sha string
 	var created time.Time
 	if err := m.a.DB.QueryRow(r.Context(), `select name, sha256, created_at from files where id = $1`, id).Scan(&name, &sha, &created); err != nil {
