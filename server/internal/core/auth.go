@@ -562,10 +562,12 @@ func (m *module) updateMe(w http.ResponseWriter, r *http.Request) error {
 	if err := httpx.Decode(r, &in); err != nil {
 		return err
 	}
-	if in.Name != nil && strings.TrimSpace(*in.Name) != "" {
+	if in.Name != nil && strings.TrimSpace(*in.Name) != "" && strings.TrimSpace(*in.Name) != u.Name {
 		if _, err := m.a.DB.Exec(r.Context(), `update users set name = $1, updated_at = now() where id = $2`, strings.TrimSpace(*in.Name), u.ID); err != nil {
 			return err
 		}
+		// Later audit rows carry the new name; this one ties it to the old.
+		m.a.Audit(r, "update", "user", u.ID, 0, fmt.Sprintf("Changed own name %q → %q", u.Name, strings.TrimSpace(*in.Name)))
 	}
 	if in.Preferences != nil {
 		// UI preferences are a few small keys; the cap (on the merged result) keeps one account from storing

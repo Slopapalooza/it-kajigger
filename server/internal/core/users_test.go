@@ -17,3 +17,33 @@ func TestPublicUserHidesSecurityColumns(t *testing.T) {
 		t.Errorf("out = %v", out)
 	}
 }
+
+func TestUserChangeSummary(t *testing.T) {
+	before := userSnap{Email: "a@example.test", Name: "A", Role: "Technician", Access: "selected", Clients: []int64{2, 3}}
+	after := userSnap{Email: "b@example.test", Name: "A", Role: "Technician", Access: "selected", Clients: []int64{3, 4, 5}}
+	want := "Updated user: email a@example.test → b@example.test, clients added 4, 5, clients removed 2"
+	if got := userChangeSummary(before, after, userInput{}, false); got != want {
+		t.Errorf("got %q\nwant %q", got, want)
+	}
+	after = userSnap{Email: "a@example.test", Name: "A", Role: "Help desk", Access: "all", Clients: []int64{2, 3}}
+	want = "Updated user: role Technician → Help desk, client access selected → all"
+	if got := userChangeSummary(before, after, userInput{}, false); got != want {
+		t.Errorf("got %q\nwant %q", got, want)
+	}
+	if got := userChangeSummary(before, before, userInput{}, false); got != "Updated user" {
+		t.Errorf("no change: %q", got)
+	}
+}
+
+func TestRoleChangeSummary(t *testing.T) {
+	name := "Help desk"
+	perms := []string{"tickets.view", "tickets.edit", "devices.view"}
+	got := roleChangeSummary("Tier 1", &name, []string{"tickets.view", "clients.edit"}, &perms)
+	want := `Updated role Tier 1: name "Tier 1" → "Help desk"; permissions added tickets.edit, devices.view; permissions removed clients.edit`
+	if got != want {
+		t.Errorf("got %q\nwant %q", got, want)
+	}
+	if got := roleChangeSummary("Tier 1", nil, []string{"a"}, nil); got != "Updated role Tier 1" {
+		t.Errorf("no change: %q", got)
+	}
+}
