@@ -505,9 +505,10 @@ func (m *module) cancelJob(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	var deviceID int64
-	var status string
-	err = m.a.DB.QueryRow(r.Context(), `select device_id, status from jobs where id = $1`, id).Scan(&deviceID, &status)
+	var deviceID, clientID int64
+	var status, jobName, deviceName string
+	err = m.a.DB.QueryRow(r.Context(), `select j.device_id, j.status, coalesce(nullif(j.name, ''), j.kind), d.client_id, coalesce(d.display_name, d.hostname)
+		from jobs j join devices d on d.id = j.device_id where j.id = $1`, id).Scan(&deviceID, &status, &jobName, &clientID, &deviceName)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return httpx.NotFound("job")
 	}
@@ -527,7 +528,7 @@ func (m *module) cancelJob(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	m.a.Audit(r, "cancel", "job", id, 0, "Canceled job")
+	m.a.Audit(r, "cancel", "job", id, clientID, "Canceled "+jobName+" on "+deviceName)
 	httpx.OK(w, map[string]any{"ok": true})
 	return nil
 }

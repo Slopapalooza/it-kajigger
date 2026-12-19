@@ -14,7 +14,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-chi/chi/v5"
+
 	"kajigger/internal/auth"
+	"kajigger/internal/httpx"
 )
 
 // TestRMMReviewRebootPendingSurvivesRestart: "Restart pending for N hours" counts from when the device first reported
@@ -240,5 +243,109 @@ func TestRMMReviewLibraryFileNamesInRuns(t *testing.T) {
 	all := auth.WithUser(ctx, &auth.User{ID: 1, Name: "All", Perms: map[string]bool{auth.Admin: true}, AllClients: true})
 	if _, err := m.buildRun(all, in, deviceID, 1); err == nil || !strings.Contains(err.Error(), "Secret installer") {
 		t.Errorf("technician with every client: %v", err)
+	}
+}
+
+// TestRMMReviewAuditDetail: a bulk run is audited per client with the devices and the script's name; canceling a
+// job, revoking an enrollment token, and changing a notification channel say which one and for which client
+// (review A2-32).
+func TestRMMReviewAuditDetail(t *testing.T) {
+	ctx, m, stamp := reviewDB(t)
+	a := m.a
+	var clientA, clientB, devA, devB, tokenID int64
+	mustDo(t, a.DB.QueryRow(ctx, `insert into clients(name) values('Audit A '||$1) returning id`, stamp).Scan(&clientA))
+	mustDo(t, a.DB.QueryRow(ctx, `insert into clients(name) values('Audit B '||$1) returning id`, stamp).Scan(&clientB))
+	mustDo(t, a.DB.QueryRow(ctx, `insert into devices(client_id, machine_id, agent_key_hash, hostname, approval)
+		values($1, 'audita-'||$2, 'x', 'AUDIT-A-'||$2, 'approved') returning id`, clientA, stamp).Scan(&devA))
+	mustDo(t, a.DB.QueryRow(ctx, `insert into devices(client_id, machine_id, agent_key_hash, hostname, approval)
+		values($1, 'auditb-'||$2, 'x', 'AUDIT-B-'||$2, 'approved') returning id`, clientB, stamp).Scan(&devB))
+	mustDo(t, a.DB.QueryRow(ctx, `insert into enrollment_tokens(name, token_prefix, token_hash, client_id) values('Front desk '||$1, 'kjt_aud', 'audit-'||$1, $2) returning id`,
+		stamp, clientA).Scan(&tokenID))
+	t.Cleanup(func() {
+		bg := context.Background()
+		_, _ = a.DB.Exec(bg, `delete from audit_log where client_id = any($1) or summary like '%'||$2||'%'`, []int64{clientA, clientB}, stamp)
+		_, _ = a.DB.Exec(bg, `delete from notification_channels where name like '%'||$1||'%'`, stamp)
+		_, _ = a.DB.Exec(bg, `delete from enrollment_tokens where id = $1`, tokenID)
+		_, _ = a.DB.Exec(bg, `delete from jobs where device_id = any($1)`, []int64{devA, devB})
+		_, _ = a.DB.Exec(bg, `delete from devices where id = any($1)`, []int64{devA, devB})
+		_, _ = a.DB.Exec(bg, `delete from clients where id = any($1)`, []int64{clientA, clientB})
+	})
+	entries := func(where string, args ...any) []string {
+		t.Helper()
+		rows, err := a.DB.Query(ctx, `select coalesce(client_id, 0)::text || '|' || summary from audit_log where `+where+` order by id`, args...)
+		mustDo(t, err)
+		defer rows.Close()
+		var out []string
+		for rows.Next() {
+			var s string
+			mustDo(t, rows.Scan(&s))
+			out = append(out, s)
+		}
+		return out
+	}
+
+	w := httptest.NewRecorder()
+	mustDo(t, m.bulkDevices(w, adminRequest("POST", "/", `{"action":"run","device_ids":[`+itoa64(devA)+`,`+itoa64(devB)+`],
+		"run":{"language":"powershell","content":"x","name":"Clear temp `+stamp+`"}}`)))
+	got := entries(`action = 'bulk' and summary like 'Ran Clear temp '||$1||'%'`, stamp)
+	want := []string{
+		itoa64(clientA) + "|Ran Clear temp " + stamp + " on 1 device(s): AUDIT-A-" + stamp,
+		itoa64(clientB) + "|Ran Clear temp " + stamp + " on 1 device(s): AUDIT-B-" + stamp,
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Errorf("bulk audit entries:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+
+	var jobID int64
+	mustDo(t, a.DB.QueryRow(ctx, `select id from jobs where device_id = $1`, devA).Scan(&jobID))
+	r := chi.NewRouter()
+	r.Post("/jobs/{id}/cancel", httpx.H(m.cancelJob))
+	r.Delete("/tokens/{id}", httpx.H(m.revokeToken))
+	r.Post("/channels", httpx.H(m.saveChannel))
+	r.Patch("/channels/{id}", httpx.H(m.saveChannel))
+	r.Delete("/channels/{id}", httpx.H(m.deleteChannel))
+	call := func(method, path, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, adminRequest(method, path, body))
+		if rec.Code != 200 {
+			t.Fatalf("%s %s: %d %s", method, path, rec.Code, rec.Body.String())
+		}
+		return rec
+	}
+	call("POST", "/jobs/"+itoa64(jobID)+"/cancel", "")
+	if got := entries(`action = 'cancel' and entity_type = 'job' and entity_id = $1::bigint::text`, jobID); len(got) != 1 ||
+		got[0] != itoa64(clientA)+"|Canceled Clear temp "+stamp+" on AUDIT-A-"+stamp {
+		t.Errorf("cancel entry: %v", got)
+	}
+	call("DELETE", "/tokens/"+itoa64(tokenID), "")
+	if got := entries(`action = 'revoke' and entity_type = 'enrollment_token' and entity_id = $1::bigint::text`, tokenID); len(got) != 1 ||
+		got[0] != itoa64(clientA)+"|Revoked enrollment token Front desk "+stamp {
+		t.Errorf("revoke entry: %v", got)
+	}
+
+	rec := call("POST", "/channels", `{"name":"On call `+stamp+`","type":"webhook","secret":"https://hooks.example.test/a"}`)
+	var created struct {
+		ID int64 `json:"id"`
+	}
+	mustDo(t, json.Unmarshal(rec.Body.Bytes(), &created))
+	ch := "/channels/" + itoa64(created.ID)
+	call("PATCH", ch, `{"name":"On call `+stamp+`","secret":"https://hooks.example.test/a","min_severity":"major"}`)
+	call("PATCH", ch, `{"secret":"https://elsewhere.example.test/b"}`)
+	call("DELETE", ch, "")
+	got = entries(`entity_type = 'notification_channel' and entity_id = $1::bigint::text`, created.ID)
+	want = []string{
+		"0|Added notification channel On call " + stamp + " (webhook)",
+		"0|Updated notification channel On call " + stamp + ": minimum severity major",
+		"0|Updated notification channel On call " + stamp + ": new destination",
+		"0|Deleted notification channel On call " + stamp,
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Errorf("channel entries:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+	for _, e := range got {
+		if strings.Contains(e, "example.test") {
+			t.Errorf("an entry names the URL: %s", e)
+		}
 	}
 }

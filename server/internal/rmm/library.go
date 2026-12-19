@@ -817,14 +817,17 @@ func (m *module) revokeToken(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	tag, err := m.a.DB.Exec(r.Context(), `update enrollment_tokens set revoked_at = now() where id = $1 and revoked_at is null`, id)
+	var name string
+	var clientID int64
+	err = m.a.DB.QueryRow(r.Context(), `update enrollment_tokens set revoked_at = now() where id = $1 and revoked_at is null
+		returning coalesce(nullif(name, ''), token_prefix), coalesce(client_id, 0)`, id).Scan(&name, &clientID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return httpx.NotFound("enrollment token")
+	}
 	if err != nil {
 		return err
 	}
-	if tag.RowsAffected() == 0 {
-		return httpx.NotFound("enrollment token")
-	}
-	m.a.Audit(r, "revoke", "enrollment_token", id, 0, "Revoked enrollment token")
+	m.a.Audit(r, "revoke", "enrollment_token", id, clientID, "Revoked enrollment token "+name)
 	httpx.OK(w, map[string]any{"ok": true})
 	return nil
 }
