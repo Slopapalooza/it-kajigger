@@ -38,8 +38,8 @@ All errors use the standard shape `{"error": "...", "code": "...", "fields": {..
 | Method | Path | Notes |
 |---|---|---|
 | GET | `/netbox/config` | `{url, has_token, verify_tls, configured, public_url}`. The token is never returned. |
-| PUT | `/netbox/config` | **admin**. Body `{url, token?, verify_tls?, public_url?}`. An omitted or empty `token` keeps the stored one. `verify_tls` defaults to `true`. An empty `url` removes the configuration and the token. A trailing `/` or `/api` is stripped. Returns the same shape as GET. 400 when a URL is not http(s). |
-| POST | `/netbox/test` | Tests the saved settings: `{ok, netbox_version, error}` (always 200; `error` is a readable reason when `ok` is false). Admins may send `{url?, token?, verify_tls?}` to try unsaved values (blank fields fall back to the saved ones); non-admins get 403 for that. |
+| PUT | `/netbox/config` | **admin**. Body `{url, token?, verify_tls?, public_url?}`. An omitted or empty `token` keeps the stored one, but only while `url` keeps the saved scheme, host, and port: a new one without a token is refused (400 `netbox_token_required`), so the stored token is never sent to another server. `verify_tls` defaults to `true`. An empty `url` removes the configuration and the token. A trailing `/` or `/api` is stripped. Returns the same shape as GET. 400 when a URL is not http(s). |
+| POST | `/netbox/test` | Tests the saved settings: `{ok, netbox_version, error}` (always 200; `error` is a readable reason when `ok` is false). Admins may send `{url?, token?, verify_tls?}` to try unsaved values (blank fields fall back to the saved ones, the token only for the saved scheme, host, and port: otherwise `ok: false` asks for it); non-admins get 403 for that. Every test is in the audit log with the host it contacted. |
 
 `public_url` is the address browsers should use for "Open in NetBox" links when it differs from the API `url`.
 The web link of a record is `<public_url or url>/<app>/<model>/<id>/`, for example `/dcim/devices/12/`.

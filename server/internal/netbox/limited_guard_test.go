@@ -111,3 +111,23 @@ func TestLimitedTechnicianWriteGuard(t *testing.T) {
 	ok(limited, devices, `{"undocumented": 5}`) // NetBox ignores fields it does not take
 	ok(everyone, devices, `{"config_template": 4, "pk_thing": 4}`)
 }
+
+// The stored NetBox token goes only to the address it was saved for (A2-22).
+func TestSameOrigin(t *testing.T) {
+	for _, c := range []struct {
+		a, b string
+		want bool
+	}{
+		{"https://netbox.example.com", "https://NetBox.example.com:443", true},
+		{"http://netbox.example.com", "http://netbox.example.com:80", true},
+		{"https://netbox.example.com", "https://netbox.example.com/sub", true},
+		{"https://netbox.example.com", "http://netbox.example.com", false},
+		{"https://netbox.example.com", "https://netbox.example.com:8443", false},
+		{"https://netbox.example.com", "https://attacker.example", false},
+		{"https://netbox.example.com", "", false},
+	} {
+		if got := sameOrigin(c.a, c.b); got != c.want {
+			t.Errorf("sameOrigin(%q, %q) = %v", c.a, c.b, got)
+		}
+	}
+}
