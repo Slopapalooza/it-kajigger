@@ -306,6 +306,7 @@ Policy `config` (every key optional):
 ```jsonc
 {
   "agent": { "heartbeat_seconds": 60, "inventory_minutes": 60, "threat_poll_seconds": 60, "escrow_recovery_keys": true },
+                                       // heartbeat_seconds: at least 15 (400 below that)
   "tray": { "enabled": true, "help_request": true, "company_name": "", "support_phone": "", "support_email": "" },
   "conditions": [
     { "id": "cpu-high", "name": "High CPU usage", "type": "cpu", "params": { "threshold": 90, "duration_minutes": 15 },

@@ -146,7 +146,7 @@ jobs, and runs `library_fetch`. The server sends jobs that name library files on
 `safe_mode` is true when the agent runs with `--safe` (development): it reports inventory and runs scripts but
 refuses anything that changes system protection or installs software (see section 5).
 
-**`heartbeat`** (every `heartbeat_seconds`, default 60)
+**`heartbeat`** (every `heartbeat_seconds`, default 60; the server refuses a policy below 15)
 
 ```json
 { "type": "heartbeat", "ts": "...",

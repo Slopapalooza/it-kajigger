@@ -381,6 +381,26 @@ type policyInput struct {
 
 var hhmm = regexp.MustCompile(`^([01]\d|2[0-3]):[0-5]\d$`)
 
+// minHeartbeatSeconds is the shortest heartbeat a policy may set, as in the UI (review D3-08): the agent closes a
+// connection on which nothing arrived for three heartbeats, and the server pings only every 30 seconds.
+const minHeartbeatSeconds = 15
+
+// validAgentSection checks the policy's agent section where the server must: a heartbeat_seconds that is set is a
+// number of at least minHeartbeatSeconds.
+func validAgentSection(v any) error {
+	sec, _ := v.(map[string]any)
+	hb, ok := sec["heartbeat_seconds"]
+	if !ok || hb == nil {
+		return nil
+	}
+	b, _ := json.Marshal(hb)
+	var n float64
+	if json.Unmarshal(b, &n) != nil || n < minHeartbeatSeconds {
+		return httpx.BadRequest(fmt.Sprintf("agent.heartbeat_seconds must be a number of seconds, at least %d", minHeartbeatSeconds))
+	}
+	return nil
+}
+
 // validatePolicyConfig checks the parts of a config the server acts on, so a typo cannot silently disable monitoring.
 func (m *module) validatePolicyConfig(cfg map[string]any) error {
 	b, _ := json.Marshal(cfg)
@@ -389,6 +409,9 @@ func (m *module) validatePolicyConfig(cfg map[string]any) error {
 		return httpx.BadRequest("policy config has an invalid shape: " + err.Error())
 	}
 	if err := validUpdatePolicy(cfg["agent_update"]); err != nil {
+		return err
+	}
+	if err := validAgentSection(cfg["agent"]); err != nil {
 		return err
 	}
 	checkSchedule := func(what string, s Schedule) error {
