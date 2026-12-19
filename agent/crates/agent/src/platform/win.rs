@@ -15,8 +15,7 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Globalization::{GetOEMCP, MultiByteToWideChar, WideCharToMultiByte};
 use windows_sys::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW,
-    GetSecurityInfo, SetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
 };
 use windows_sys::Win32::Security::Cryptography::{
     CryptProtectData, CryptUnprotectData, CRYPTPROTECT_LOCAL_MACHINE, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
@@ -602,7 +601,9 @@ fn is_sid_string(s: &str) -> bool {
 }
 
 /// SID of a file's owner.
+#[cfg(test)]
 pub fn file_owner_sid(path: &Path) -> io::Result<String> {
+    use windows_sys::Win32::Security::Authorization::GetNamedSecurityInfoW;
     let path_w = wide(path);
     let mut owner: PSID = null_mut();
     let mut sd: PSECURITY_DESCRIPTOR = null_mut();

@@ -83,10 +83,14 @@ pub fn arch() -> &'static str {
 
 #[cfg(windows)]
 pub use win::{
-    check_trusted_folder, delete_on_reboot, ensure_account_folders, file_owner_sid, file_owner_sid_no_wait, grant_file_to_sid, is_elevated,
+    check_trusted_folder, delete_on_reboot, ensure_account_folders, file_owner_sid_no_wait, grant_file_to_sid, is_elevated,
     is_system, kill_process, kill_process_if, last_user, machine_id, network_totals, on_fixed_drive, protect, read_untrusted_file, read_untrusted_file_owned,
     reboot_pending, restrict_dir, restrict_file_private, time_zone, trusted_program_path, unprotect, user_sessions,
 };
+
+/// Only tests read a file's owner by its name now: the agent reads it from the handle it read the file through.
+#[cfg(all(windows, test))]
+pub use win::file_owner_sid;
 
 #[cfg(windows)]
 pub fn decode_console(bytes: &[u8]) -> String {
