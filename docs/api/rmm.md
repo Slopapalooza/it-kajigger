@@ -16,7 +16,7 @@ Writes need the header `X-Requested-With: kajigger` (the UI's `api()` helper add
 | PATCH | `/me` | `{name?, preferences?: object (merged)}` |
 | POST | `/me/password` | `{current, new, keep_api_keys?}` (12+ characters) -> `{ok, api_keys_revoked}`. Signs out the account's other sessions and revokes its API keys (whoever knew the old password could have made them) unless `keep_api_keys` is true |
 | POST | `/me/totp/setup` | `{password}` -> `{secret, url}` (otpauth URL for a QR code); then `POST /me/totp/enable {code, password}`; `POST /me/totp/disable {password}`. Setup and enable need the account password (403 code `password_required`), so a session alone cannot add its own authenticator. An account without a password (single sign-on only) needs a sign-in its identity provider reported as multifactor (403 code `mfa_sign_in_required`), and one with an admin access permission cannot add an authenticator at all |
-| GET | `/users` | `id, email, name, role` (level), `role_id, role_name, role_builtin, client_access (all|selected), client_ids[], totp_enabled, disabled, has_password, sso_linked, last_login_at, created_at` |
+| GET | `/users` | `id, email, name, role` (level), `role_id, role_name, role_builtin, disabled`; administrators also get `client_access (all|selected), client_ids[], totp_enabled, has_password, sso_linked, last_login_at, created_at` |
 | POST | `/users` | admin. `{name, email, password?, role_id (or role: admin|technician|readonly), client_access?, client_ids?}`. The password may be left out only while single sign-on is on |
 | PATCH | `/users/{id}` | admin. `{name?, email?, role_id?, client_access?, client_ids?, disabled?, password?, reset_totp?, unlink_sso?}` |
 | DELETE | `/users/{id}` | admin |

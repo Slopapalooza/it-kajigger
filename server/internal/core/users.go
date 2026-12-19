@@ -39,16 +39,32 @@ func finishUser(row map[string]any) {
 	delete(row, "permissions")
 }
 
+// publicUserFields are what a technician who is not an administrator sees of the others (assignee pickers): not how
+// each account signs in, nor which clients it works with.
+var publicUserFields = []string{"id", "name", "email", "role", "role_id", "role_name", "role_builtin", "disabled"}
+
 func (m *module) listUsers(w http.ResponseWriter, r *http.Request) error {
 	items, err := m.a.QueryMaps(r.Context(), userSelect+` order by u.name`)
 	if err != nil {
 		return err
 	}
-	for _, it := range items {
+	admin := auth.From(r.Context()).IsAdmin()
+	for i, it := range items {
 		finishUser(it)
+		if !admin {
+			items[i] = publicUser(it)
+		}
 	}
 	httpx.OK(w, httpx.List{Items: items, Total: int64(len(items))})
 	return nil
+}
+
+func publicUser(row map[string]any) map[string]any {
+	out := make(map[string]any, len(publicUserFields))
+	for _, k := range publicUserFields {
+		out[k] = row[k]
+	}
+	return out
 }
 
 type userInput struct {
