@@ -1,8 +1,10 @@
 package core
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -22,11 +24,30 @@ import (
 // email, 30 per IP across all emails (so one address cannot try a password against every account), and 20 per
 // email from anywhere. The IP comes from X-Forwarded-For, which a caller can make up, so the
 // per-email limit is what actually caps password guessing against one account.
+//
+// Each attempt is counted when it starts (take) and forgiven when it turns out not to be a failure, so a burst of
+// parallel requests cannot all pass the check before the first failure is recorded. Once an account reaches its
+// per-email limit, only IP addresses it signed in from before (in the last 90 days) can keep trying, within their
+// own per-IP limits: someone who knows the address cannot lock its technician out from everywhere.
 type loginLimiter struct {
 	mu    sync.Mutex
 	fails map[string][]time.Time
 	swept time.Time
+	// held remembers when an account's hold was last written to the audit log, so it is written once per window.
+	held map[string]time.Time
 }
+
+// limitHit says which limit refused an attempt.
+type limitHit int
+
+const (
+	hitNone    limitHit = iota
+	hitAddress          // the per-IP-and-email or the per-IP limit
+	hitAccount          // the per-email limit
+)
+
+// maxEmailLen is the longest email address accepted for sign-in (the limit of an address in mail).
+const maxEmailLen = 254
 
 const (
 	limitWindow     = 10 * time.Minute
@@ -65,9 +86,83 @@ func (l *loginLimiter) recent(key string, cut time.Time) int {
 func (l *loginLimiter) blocked(ipKey, emailKey string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	return l.check(ipKey, emailKey, false) != hitNone
+}
+
+func (l *loginLimiter) check(ipKey, emailKey string, skipAccount bool) limitHit {
 	cut := time.Now().Add(-limitWindow)
-	return l.recent(ipKey, cut) >= limitPerIP || l.recent(emailKey, cut) >= limitPerEmail ||
-		l.recent(addressKey(ipKey), cut) >= limitPerAddress
+	if l.recent(ipKey, cut) >= limitPerIP || l.recent(addressKey(ipKey), cut) >= limitPerAddress {
+		return hitAddress
+	}
+	if !skipAccount && l.recent(emailKey, cut) >= limitPerEmail {
+		return hitAccount
+	}
+	return hitNone
+}
+
+// take checks the limits and, when none is reached, counts the attempt at once as a failure. It returns the time it
+// was counted at, for forgive. skipAccount ignores the per-email limit (for an address the account signed in from).
+func (l *loginLimiter) take(ipKey, emailKey string, skipAccount bool) (time.Time, limitHit) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if hit := l.check(ipKey, emailKey, skipAccount); hit != hitNone {
+		return time.Time{}, hit
+	}
+	now := time.Now()
+	for _, k := range []string{ipKey, addressKey(ipKey), emailKey} {
+		l.fails[k] = append(l.fails[k], now)
+	}
+	l.sweep(now)
+	return now, hitNone
+}
+
+// forgive takes back an attempt counted by take that turned out not to be a failure.
+func (l *loginLimiter) forgive(at time.Time, ipKey, emailKey string) {
+	if at.IsZero() {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, k := range []string{ipKey, addressKey(ipKey), emailKey} {
+		list := l.fails[k]
+		for i, t := range list {
+			if t.Equal(at) {
+				l.fails[k] = append(list[:i], list[i+1:]...)
+				break
+			}
+		}
+		if len(l.fails[k]) == 0 {
+			delete(l.fails, k)
+		}
+	}
+}
+
+// note counts a refused attempt against the caller's IP only, so a caller that keeps knocking on a held account is
+// stopped by its per-IP limit.
+func (l *loginLimiter) note(ipKey string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	a := addressKey(ipKey)
+	l.fails[a] = append(l.fails[a], time.Now())
+}
+
+// newHold reports whether the account just reached its per-email limit and the hold has not been reported in this
+// window (so the audit log gets one entry per hold, not one per attempt).
+func (l *loginLimiter) newHold(emailKey string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := time.Now()
+	if l.recent(emailKey, now.Add(-limitWindow)) < limitPerEmail {
+		return false
+	}
+	if t, ok := l.held[emailKey]; ok && now.Sub(t) < limitWindow {
+		return false
+	}
+	if l.held == nil {
+		l.held = map[string]time.Time{}
+	}
+	l.held[emailKey] = now
+	return true
 }
 
 func (l *loginLimiter) fail(keys ...string) {
@@ -81,11 +176,20 @@ func (l *loginLimiter) fail(keys ...string) {
 			l.fails[a] = append(l.fails[a], now)
 		}
 	}
-	// Forget keys that have aged out, so made-up emails or addresses cannot grow the map without bound.
+	l.sweep(now)
+}
+
+// sweep forgets keys that have aged out, so made-up emails or addresses cannot grow the map without bound.
+func (l *loginLimiter) sweep(now time.Time) {
 	if now.Sub(l.swept) > limitWindow {
 		l.swept = now
 		for k := range l.fails {
 			l.recent(k, now.Add(-limitWindow))
+		}
+		for k, t := range l.held {
+			if now.Sub(t) > limitWindow {
+				delete(l.held, k)
+			}
 		}
 	}
 }
@@ -97,6 +201,16 @@ func (l *loginLimiter) reset(key string) {
 }
 
 var limiter = &loginLimiter{fails: map[string][]time.Time{}}
+
+// signedInFrom reports whether the technician with this email signed in from ip in the last 90 days (the audit log's
+// sign-in entries).
+func (m *module) signedInFrom(ctx context.Context, email, ip string) (bool, error) {
+	var ok bool
+	err := m.a.DB.QueryRow(ctx, `select exists(select 1 from users u
+		join audit_log a on a.entity_type = 'user' and a.entity_id = u.id::text
+		where lower(u.email) = lower($1) and a.action = 'login' and a.ip = $2 and a.ts > now() - interval '90 days')`, email, ip).Scan(&ok)
+	return ok, err
+}
 
 // newUserPreferences are a new account's UI preferences: What's new counts as seen for the version that is running,
 // so a new technician is not shown notes of releases from before they joined.
@@ -214,59 +328,90 @@ func (m *module) login(w http.ResponseWriter, r *http.Request) error {
 	if err := httpx.Decode(r, &in); err != nil {
 		return err
 	}
-	key, emailKey := loginKeys(r, in.Email)
-	if limiter.blocked(key, emailKey) {
-		return &httpx.Error{Status: http.StatusTooManyRequests, Message: "too many failed sign-in attempts; try again in a few minutes"}
+	invalidCred := &httpx.Error{Status: http.StatusUnauthorized, Message: "incorrect email or password", Code: "invalid_credentials"}
+	tooMany := &httpx.Error{Status: http.StatusTooManyRequests, Message: "too many failed sign-in attempts; try again in a few minutes"}
+	if len(strings.TrimSpace(in.Email)) > maxEmailLen {
+		return invalidCred // no account has such an address; nothing about it is kept
 	}
+	key, emailKey := loginKeys(r, in.Email)
+	at, hit := limiter.take(key, emailKey, false)
+	if hit == hitAccount {
+		// The account is held: only an address it signed in from before may keep trying.
+		known, err := m.signedInFrom(r.Context(), strings.TrimSpace(in.Email), httpx.ClientIP(r))
+		if err != nil {
+			return err
+		}
+		if known {
+			at, hit = limiter.take(key, emailKey, true)
+		} else {
+			limiter.note(key)
+		}
+	}
+	if hit != hitNone {
+		return tooMany
+	}
+	// The attempt counts as a failure unless it turns out otherwise.
+	failed := true
+	defer func() {
+		if !failed {
+			limiter.forgive(at, key, emailKey)
+		}
+	}()
 	var (
-		id          int64
-		hash        *string
-		name        string
-		totpOn      bool
-		totpSecret  []byte
-		disabled    bool
-		isAdmin     bool
-		invalidCred = &httpx.Error{Status: http.StatusUnauthorized, Message: "incorrect email or password", Code: "invalid_credentials"}
+		id         int64
+		hash       *string
+		name       string
+		totpOn     bool
+		totpSecret []byte
+		disabled   bool
+		isAdmin    bool
 	)
 	err := m.a.DB.QueryRow(r.Context(), `select u.id, u.name, u.password_hash, u.totp_enabled, u.totp_secret_enc, u.disabled, 'admin' = any(r.permissions)
 		from users u join roles r on r.id = u.role_id where u.email = $1`,
 		strings.TrimSpace(in.Email)).Scan(&id, &name, &hash, &totpOn, &totpSecret, &disabled, &isAdmin)
 	if errors.Is(err, pgx.ErrNoRows) || (err == nil && hash == nil) {
 		if err := auth.EqualizeTiming(r.Context(), in.Password); err != nil {
+			failed = false
 			return err
 		}
-		limiter.fail(key, emailKey)
 		return invalidCred
 	}
 	if err != nil {
+		failed = false
 		return err
 	}
 	ok, err := auth.CheckPassword(r.Context(), *hash, in.Password)
 	if err != nil {
+		failed = false
 		return err
 	}
 	if !ok || disabled {
-		limiter.fail(key, emailKey)
+		m.reportHold(r, emailKey, id, strings.TrimSpace(in.Email))
 		return invalidCred
 	}
 	if sso, err := m.ssoConfig(r.Context()); err != nil {
+		failed = false
 		return err
 	} else if sso.Enabled && sso.passwordLogin() == "admins" && !isAdmin {
+		failed = false
 		return &httpx.Error{Status: http.StatusForbidden, Message: "sign in with " + sso.label() + " instead", Code: "sso_required"}
 	}
 	if totpOn {
 		if in.Code == "" {
+			failed = false
 			return &httpx.Error{Status: http.StatusUnauthorized, Message: "enter the code from your authenticator app", Code: "totp_required"}
 		}
 		secret, err := m.a.Vault.Open(totpSecret)
 		if err != nil {
+			failed = false
 			return err
 		}
 		if !totp.Validate(strings.TrimSpace(in.Code), secret) || !usedCodes.first(id, strings.TrimSpace(in.Code)) {
-			limiter.fail(key, emailKey)
+			m.reportHold(r, emailKey, id, strings.TrimSpace(in.Email))
 			return &httpx.Error{Status: http.StatusUnauthorized, Message: "that code is not valid", Code: "totp_invalid"}
 		}
 	}
+	failed = false
 	limiter.reset(key)
 	if err := m.a.Auth.StartSessionWith(w, r, id, map[bool]string{true: "totp"}[totpOn]); err != nil {
 		return err
@@ -275,6 +420,17 @@ func (m *module) login(w http.ResponseWriter, r *http.Request) error {
 		values($1,$2,'login','user',$1::text,'Signed in',$3)`, id, name, httpx.ClientIP(r))
 	httpx.OK(w, map[string]any{"ok": true})
 	return nil
+}
+
+// reportHold writes one audit entry when failed attempts put an existing account on hold.
+func (m *module) reportHold(r *http.Request, emailKey string, id int64, email string) {
+	if !limiter.newHold(emailKey) {
+		return
+	}
+	_, _ = m.a.DB.Exec(context.WithoutCancel(r.Context()), `insert into audit_log(action, entity_type, entity_id, summary, ip)
+		values('login_held', 'user', $1, $2, $3)`, strconv.FormatInt(id, 10),
+		fmt.Sprintf("Password sign-in held for %s after %d failed attempts in 10 minutes; only addresses it signed in from before can try for now", email, limitPerEmail),
+		httpx.ClientIP(r))
 }
 
 // POST /auth/logout
