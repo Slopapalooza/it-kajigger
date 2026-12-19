@@ -26,7 +26,7 @@ log.workspace = true
 uuid.workspace = true
 time.workspace = true
 base64 = "0.22"
-sha2 = "0.10"
+sha2 = "0.11"
 ring = "0.17"
 zeroize = "1.9"
 # General category of a character, for the allow-list of what a native prompt shows (observed.rs, V1). No-std,
