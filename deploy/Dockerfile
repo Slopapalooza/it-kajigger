@@ -30,7 +30,7 @@ RUN CGO_ENABLED=0 go build -trimpath \
 
 # The updater service: the same program, next to the Docker CLI and the Compose plugin. It is the only container
 # with the Docker socket; see deploy/docker-compose.yml.
-FROM docker:27-cli@sha256:851f91d241214e7c6db86513b270d58776379aacc5eb9c4a87e5b47115e3065c AS updater
+FROM docker:28-cli@sha256:625d9431a9f54c5a2bc90f24f0e1c3d55b1349fd857dd85035f98c2c9acbdd4d AS updater
 COPY --from=server /out/kajigger /usr/local/bin/kajigger
 ENTRYPOINT ["/usr/local/bin/kajigger", "updater"]
 
