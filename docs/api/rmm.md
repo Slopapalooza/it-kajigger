@@ -752,7 +752,7 @@ status, data, ticket_id, ticket_number, triggered_at, acknowledged_at, acknowled
 `GET /rmm/patches` filters `client_id, kind (os|software), status (comma list of pending,approved,rejected,installed,failed), severity (comma list), q`.
 
 - Without `device_id`: one row per update: `kind, update_id, kb, title, severity (critical|important|moderate|low|unspecified), category, optional, new_version, released_at, devices, pending, approved, rejected, installed, failed, waiting, auto_approve_from, auto_approve_until`, and for third-party updates `icon_hash` (the icon of the installed program whose name starts with the update's title, on the devices listed) when a device reported one.
-- With `device_id` (or `update_id` to list the devices needing one update): `id, device_id, device_name, device_online, client_id, client_name, update_id, kind, kb, title, severity, category, optional, current_version, new_version, size_bytes, released_at, status, decided_by, reboot_required, error, failed_tries, detected_at, installed_at, auto_approve_at`.
+- With `device_id` (or `update_id` to list the devices needing one update): `id, device_id, device_name, device_online, client_id, client_name, update_id, kind, kb, title, severity, category, optional, current_version, new_version, size_bytes, released_at, status, decided_by, reboot_required, error, failed_tries, last_failed_at, retry_after, detected_at, installed_at, auto_approve_at`.
 
 `auto_approve_at` is set on a `pending` update that waits out its deferral: the time the deferral ends, when the policy or a rule
 approves it. It is null for an update that waits for a technician, and for every other status. On the rows per update, `waiting`
@@ -774,9 +774,14 @@ The others updated, or were never reached and go in the next run. When it names 
 cut short), every package of the run is marked `failed`. The inventory the agent sends after the run marks the packages that did
 update as installed. Failed updates alert through the policy's `patch_failed` condition, not one alert per run.
 
-A failed update, Windows or third-party, tries again: the scheduled install runs include it until it has failed 3 times in a row
-(`failed_tries`), and then it waits for a technician to approve it again or reject it. Install now and Install approved updates
-install only what is approved. A decision, an install, or a newer version of a third-party update sets `failed_tries` back to 0.
+A failed update, Windows or third-party, keeps trying without a technician approving it again. `failed_tries` counts the installs
+that failed in a row and `last_failed_at` is when the last one failed. The scheduled install runs include it in every window for
+its first 3 failures; after the 3rd, `retry_after` is set and the runs leave it out until then: 2 days after the failure, then 4,
+then 7 for every failure after that, each less 12 hours so a window at the same time of day is not missed. An update that can
+never install so tries once a week, and the policy's `patch_failed` condition keeps alerting for it. Reject it to stop the tries;
+approve it again to try it in the next window without the wait. Install now and Install approved updates install only what is
+approved. A decision, an install, or a newer version of a third-party update sets `failed_tries` back to 0 and clears
+`last_failed_at` and `retry_after`.
 A policy decides each Windows update by its category, in `patching.approvals`:
 
 - Security updates by severity: `security_critical`, `security_important`, `security_moderate`, `security_low`, and

@@ -5,9 +5,10 @@ package rmm
 // names (params.min_severity, rated as a policy rates updates; third-party updates are unspecified), and its alert
 // lists them.
 //
-// A failed update stays Failed, with its reason, until it installs, and the scheduled install runs try it again
-// (installApproved) until it has failed maxFailedTries times in a row. Then it waits for a technician to approve it
-// again or reject it. A decision, an install, or a newer version of a third-party update starts the count over.
+// A failed update stays Failed, with its reason, until it installs, and the scheduled install runs keep trying it
+// (installApproved) without a technician approving it again: every install window for its first everyWindowTries
+// failures in a row, then less often (failedRetrySQL), down to once a week. Rejecting it stops the tries. A decision,
+// an install, or a newer version of a third-party update starts the count over.
 
 import (
 	"context"
@@ -23,10 +24,31 @@ import (
 // condition does not say: Important and Critical. Every failure was too much noise.
 const defaultFailedSeverity = "important"
 
-// maxFailedTries is how many installs of an update may fail in a row before the install windows stop trying it.
-// Most failures clear on their own (the program was open, the download was turned away, a restart was pending); an
-// installer that always fails stops after this many nights instead of running every night.
-const maxFailedTries = 3
+// everyWindowTries is how many installs of an update may fail in a row while the install windows still try it every
+// time. Most failures clear on their own (the program was open, the download was turned away, a restart was pending);
+// an installer that keeps failing then waits between tries (failedRetrySQL) instead of running every night.
+const everyWindowTries = 3
+
+// maxRetryWaitDays is the longest wait between tries of an update that keeps failing: it still tries once a week, so
+// it installs once whatever blocks it is fixed, until a technician rejects it.
+const maxRetryWaitDays = 7
+
+// retrySlack comes off each wait, so an install window at the same time of day as the failed run, which ended some
+// hours after its window opened, is not missed by those hours.
+const retrySlack = "12 hours"
+
+// failedRetrySQL is the assignments of an update statement that records one more failed install of a device_patches
+// row: status failed, failed_tries one more, last_failed_at now, and retry_after, the earliest time a scheduled install
+// run tries it again. retry_after is null (the next install window) for the first everyWindowTries failures; after the
+// nth failure from there it is 2^(n-everyWindowTries+1) days away, at most maxRetryWaitDays: 2 days, 4, then a week.
+// Expressions in a set list read the row's old values, so failed_tries + 1 is the new count.
+var failedRetrySQL = fmt.Sprintf(`status = 'failed', failed_tries = failed_tries + 1, last_failed_at = now(),
+	retry_after = case when failed_tries + 1 < %[1]d then null
+		else now() + make_interval(days => least(%[2]d, power(2, least(failed_tries + 2 - %[1]d, 8)))::int) - interval '%[3]s' end`,
+	everyWindowTries, maxRetryWaitDays, retrySlack)
+
+// clearRetrySQL is the assignments that start an update's failed tries over: after a decision or an install.
+const clearRetrySQL = `failed_tries = 0, last_failed_at = null, retry_after = null`
 
 // chocoTooManyReason is the reason for a download Chocolatey's community repository turned away (choco_pacing.go).
 const chocoTooManyReason = "Chocolatey's community repository turned the download away: too many downloads from this network in a short time (HTTP 429)."
@@ -206,7 +228,7 @@ func hasKey(m map[string]string, k string) bool {
 // the run in one go and fails the run when any one fails, so only the packages it says failed are marked failed, with
 // its reason; the others updated (the inventory the agent sends after the run marks them installed) or were never
 // reached and go in the next run. When it names none of the run's packages (a timeout, or output cut short), every
-// package of the run is marked failed. Each failure counts one of the update's tries (maxFailedTries).
+// package of the run is marked failed. Each failure counts one of the update's tries (failedRetrySQL).
 func (m *module) applySoftwareResults(ctx context.Context, deviceID, jobID int64, status string, jobErr *string, payload json.RawMessage) {
 	if status == "success" || status == "canceled" {
 		return
@@ -255,7 +277,7 @@ func (m *module) applySoftwareResults(ctx context.Context, deviceID, jobID int64
 			msg = fallback
 		}
 		// An approved update, or a failed one a scheduled run tried again.
-		tag, err := m.a.DB.Exec(ctx, `update device_patches set status = 'failed', error = $3, failed_tries = failed_tries + 1, updated_at = now()
+		tag, err := m.a.DB.Exec(ctx, `update device_patches set `+failedRetrySQL+`, error = $3, updated_at = now()
 			where device_id = $1 and kind = 'software' and lower(update_id) = lower($2) and status in ('approved','failed')`, deviceID, pkg, msg)
 		if err != nil {
 			slog.Warn("software results", "job", jobID, "err", err)

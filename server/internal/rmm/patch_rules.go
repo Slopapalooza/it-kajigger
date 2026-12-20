@@ -415,7 +415,7 @@ func (m *module) applyPatchRule(ctx context.Context, matchType, match string) (i
 		if !apply {
 			continue
 		}
-		tag, err := m.a.DB.Exec(ctx, `update device_patches set status = $2, decided_by = 'rule', error = null, failed_tries = 0, auto_approve_at = null, updated_at = now()
+		tag, err := m.a.DB.Exec(ctx, `update device_patches set status = $2, decided_by = 'rule', error = null, `+clearRetrySQL+`, auto_approve_at = null, updated_at = now()
 			where id = $1 and status = $3`, x.id, verdict, x.status)
 		if err != nil {
 			return changed, err
@@ -468,7 +468,7 @@ func (m *module) approveWaitingPatches(ctx context.Context) (int64, error) {
 				}
 				continue
 			}
-			tag, err := tx.Exec(ctx, `update device_patches set status = $2, decided_by = nullif($3, ''), auto_approve_at = null, error = null, failed_tries = 0, updated_at = now()
+			tag, err := tx.Exec(ctx, `update device_patches set status = $2, decided_by = nullif($3, ''), auto_approve_at = null, error = null, `+clearRetrySQL+`, updated_at = now()
 				where id = $1 and status = 'pending'`, x.id, verdict, by)
 			if err != nil {
 				return err

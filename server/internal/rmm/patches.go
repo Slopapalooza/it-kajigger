@@ -182,11 +182,14 @@ func (m *module) ingestPatches(ctx context.Context, deviceID int64, data json.Ra
 				p.Optional = false // only Windows Update has optional updates
 			}
 			status, by, waitUntil := decidePatchAt(p, ep, rules, managed, time.Now())
+			// The update stays failed with the same version: it keeps its count of failed tries and its wait.
+			const keepTries = `device_patches.status = 'failed' and device_patches.new_version is not distinct from excluded.new_version
+				and not (excluded.decided_by = 'rule' and excluded.status = 'rejected')`
 			// Keep a technician's or earlier decision; only undecided (pending) rows take the new verdict, and with it
 			// when the update approves itself (auto_approve_at, set only while it is pending). A block
 			// rule is the exception: like applyPatchRule, it overrides an approval that has not installed yet.
-			// A failed patch stays failed, and tries again in the install windows until it has failed maxFailedTries
-			// times in a row; a newer version of a third-party update starts the count over.
+			// A failed patch stays failed and keeps trying in the install windows (failedRetrySQL); a newer version of
+			// a third-party update starts the count over.
 			if _, err := tx.Exec(ctx, `insert into device_patches(device_id, update_id, kind, kb, title, severity, category, current_version, new_version,
 					size_bytes, released_at, status, decided_by, reboot_required, optional, auto_approve_at)
 				values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::text::timestamptz,$12,nullif($13,''),$14,$15,$16)
@@ -199,9 +202,9 @@ func (m *module) ingestPatches(ctx context.Context, deviceID int64, data json.Ra
 					decided_by = case when device_patches.status in ('pending','installed') then excluded.decided_by
 						when excluded.decided_by = 'rule' and excluded.status = 'rejected' and device_patches.status in ('approved','failed') then 'rule'
 						else device_patches.decided_by end,
-					failed_tries = case when device_patches.status = 'failed' and device_patches.new_version is not distinct from excluded.new_version
-							and not (excluded.decided_by = 'rule' and excluded.status = 'rejected') then device_patches.failed_tries
-						else 0 end,
+					failed_tries = case when `+keepTries+` then device_patches.failed_tries else 0 end,
+					last_failed_at = case when `+keepTries+` then device_patches.last_failed_at end,
+					retry_after = case when `+keepTries+` then device_patches.retry_after end,
 					auto_approve_at = case when device_patches.status in ('pending','installed') then excluded.auto_approve_at end,
 					installed_at = null`,
 				deviceID, p.UpdateID, p.Kind, nz(p.KB), p.Title, p.Severity, nz(p.Category), nz(p.CurrentVersion), nz(p.NewVersion),
@@ -219,7 +222,7 @@ func (m *module) ingestPatches(ctx context.Context, deviceID int64, data json.Ra
 			}
 			if _, err := tx.Exec(ctx, `insert into device_patches(device_id, update_id, kind, kb, title, status, installed_at)
 				values($1,$2,$3,$4,$5,'installed',coalesce($6::text::timestamptz, now()))
-				on conflict (device_id, kind, update_id) do update set status = 'installed', error = null, failed_tries = 0,
+				on conflict (device_id, kind, update_id) do update set status = 'installed', error = null, `+clearRetrySQL+`,
 					installed_at = coalesce(device_patches.installed_at, excluded.installed_at), updated_at = now()`,
 				deviceID, it.UpdateID, it.Kind, nz(it.KB), nonEmpty(it.Title, it.UpdateID), it.InstalledAt); err != nil {
 				return err
@@ -227,7 +230,7 @@ func (m *module) ingestPatches(ctx context.Context, deviceID int64, data json.Ra
 		}
 		// Anything we were tracking that is no longer missing was installed or superseded.
 		for kind, ids := range map[string][]string{"os": osIDs, "software": swIDs} {
-			if _, err := tx.Exec(ctx, `update device_patches set status = 'installed', installed_at = coalesce(installed_at, now()), error = null, failed_tries = 0, updated_at = now()
+			if _, err := tx.Exec(ctx, `update device_patches set status = 'installed', installed_at = coalesce(installed_at, now()), error = null, `+clearRetrySQL+`, updated_at = now()
 				where device_id = $1 and kind = $2 and status in ('approved','failed') and not (update_id = any($3))`, deviceID, kind, ids); err != nil {
 				return err
 			}
@@ -293,13 +296,13 @@ func rebootPayload(rb map[string]any) map[string]any {
 }
 
 // installApproved queues installation of a device's approved patches. kinds chooses os, software, or both.
-// A scheduled run (source "policy") also tries the failed patches again that have failed fewer than maxFailedTries
-// times in a row; a technician's Install now installs only what is approved, as its button says.
+// A scheduled run (source "policy") also tries the failed patches again whose wait has passed (retry_after, set by
+// failedRetrySQL); a technician's Install now installs only what is approved, as its button says.
 // It returns the number of jobs created.
 func (m *module) installApproved(ctx context.Context, deviceID int64, ep *effectivePolicy, source string, userID int64, osPatches, software bool, only []int64) (int, error) {
 	rows, err := m.a.DB.Query(ctx, `select id, kind, update_id from device_patches
-		where device_id = $1 and (status = 'approved' or ($3 and status = 'failed' and failed_tries < $4))
-			and (cardinality($2::bigint[]) = 0 or id = any($2)) order by id`, deviceID, only, source == "policy", maxFailedTries)
+		where device_id = $1 and (status = 'approved' or ($3 and status = 'failed' and (retry_after is null or retry_after <= now())))
+			and (cardinality($2::bigint[]) = 0 or id = any($2)) order by id`, deviceID, only, source == "policy")
 	if err != nil {
 		return 0, err
 	}
@@ -378,7 +381,7 @@ func (m *module) applyPatchResults(ctx context.Context, deviceID int64, status s
 	for _, u := range res.Updates {
 		switch u.Result {
 		case "installed":
-			_, _ = m.a.DB.Exec(ctx, `update device_patches set status = 'installed', installed_at = now(), error = null, failed_tries = 0, updated_at = now()
+			_, _ = m.a.DB.Exec(ctx, `update device_patches set status = 'installed', installed_at = now(), error = null, `+clearRetrySQL+`, updated_at = now()
 				where device_id = $1 and kind = 'os' and update_id = $2`, deviceID, u.UpdateID)
 		case "failed", "not_found":
 			failed++
@@ -390,7 +393,7 @@ func (m *module) applyPatchResults(ctx context.Context, deviceID int64, status s
 				msg += fmt.Sprintf(" (%v)", u.HResult)
 			}
 			// An approved update, or a failed one a scheduled run tried again.
-			_, _ = m.a.DB.Exec(ctx, `update device_patches set status = 'failed', error = $3, failed_tries = failed_tries + 1, updated_at = now()
+			_, _ = m.a.DB.Exec(ctx, `update device_patches set `+failedRetrySQL+`, error = $3, updated_at = now()
 				where device_id = $1 and kind = 'os' and update_id = $2 and status in ('approved','failed')`, deviceID, u.UpdateID, msg)
 		}
 	}
@@ -581,12 +584,12 @@ func (m *module) decidePatches(w http.ResponseWriter, r *http.Request) error {
 	var err error
 	switch {
 	case len(in.IDs) > 0:
-		// A decision starts the failed tries over: Approve again on a failed update gives it maxFailedTries more.
-		rows, err = m.a.DB.Query(ctx, `update device_patches set status = $1, decided_by = $2, error = null, failed_tries = 0, auto_approve_at = null, updated_at = now()
+		// A decision starts the failed tries over: Approve again on a failed update installs in the next window, without a wait.
+		rows, err = m.a.DB.Query(ctx, `update device_patches set status = $1, decided_by = $2, error = null, `+clearRetrySQL+`, auto_approve_at = null, updated_at = now()
 			where id = any($3) and status <> 'installed'
 				and device_id in (select id from devices where $4::bigint[] is null or client_id = any($4)) returning device_id`, status, u.Name, in.IDs, allowed)
 	case in.UpdateID != "":
-		rows, err = m.a.DB.Query(ctx, `update device_patches p set status = $1, decided_by = $2, error = null, failed_tries = 0, auto_approve_at = null, updated_at = now()
+		rows, err = m.a.DB.Query(ctx, `update device_patches p set status = $1, decided_by = $2, error = null, `+clearRetrySQL+`, auto_approve_at = null, updated_at = now()
 			from devices d where d.id = p.device_id and p.update_id = $3 and p.kind = $4 and p.status <> 'installed' and ($5 = 0 or d.client_id = $5)
 				and ($6::bigint[] is null or d.client_id = any($6))
 			returning p.device_id`, status, u.Name, in.UpdateID, in.Kind, in.ClientID, allowed)
