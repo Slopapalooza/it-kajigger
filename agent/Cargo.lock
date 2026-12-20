@@ -285,7 +285,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -726,7 +726,7 @@ dependencies = [
  "uuid",
  "webpki-roots 1.0.12",
  "windows-service",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
  "winreg",
  "winresource",
  "zip",
@@ -740,7 +740,7 @@ dependencies = [
  "serde_json",
  "time",
  "uuid",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
  "zeroize",
 ]
 
@@ -762,7 +762,7 @@ dependencies = [
  "uuid",
  "windows",
  "windows-service",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
  "winreg",
  "winresource",
  "zeroize",
@@ -777,7 +777,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
  "zeroize",
 ]
 
@@ -819,7 +819,7 @@ dependencies = [
  "serde",
  "serde_json",
  "time",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
  "winresource",
 ]
 
@@ -833,7 +833,7 @@ dependencies = [
  "serde",
  "serde_json",
  "uuid",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
  "winresource",
 ]
 
@@ -1089,7 +1089,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -2104,6 +2104,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
 
 [[package]]
+name = "windows-link"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f4e57b2aae53a240c62b65069a63eaf8d5fa747f5d0d8e670c5210a98847bce4"
+
+[[package]]
 name = "windows-numerics"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2167,6 +2173,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
 dependencies = [
  "windows-link 0.2.1",
+]
+
+[[package]]
+name = "windows-sys"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eed2df9f5f458664c87437f6758f0d93085b06433bf66b2b84c23c19f3d2012c"
+dependencies = [
+ "windows-link 0.101.0",
 ]
 
 [[package]]

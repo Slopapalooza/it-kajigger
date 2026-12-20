@@ -15,7 +15,7 @@ zeroize = "1.9"
 
 # The print spooler (spooler.rs), read by the agent for the whole computer and by the tray helper for its user.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
   "Win32_Foundation",
   "Win32_Security",
   "Win32_Graphics_Gdi",

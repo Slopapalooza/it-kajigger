@@ -1429,7 +1429,7 @@ pub fn stamp_of(file: &std::fs::File) -> io::Result<FileStamp> {
             size: standard.EndOfFile.max(0) as u64,
             modified: basic.LastWriteTime,
             links: standard.NumberOfLinks,
-            directory: standard.Directory,
+            directory: standard.Directory != 0,
             reparse_point: basic.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0,
         })
     }

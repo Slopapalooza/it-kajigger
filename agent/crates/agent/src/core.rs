@@ -1156,7 +1156,7 @@ pub(crate) fn remove_file_without_waiting(
                 patience,
             },
         )?;
-        let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+        let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
         // SAFETY: the handle is open with delete access for the call; the buffer is one FILE_DISPOSITION_INFO.
         let ok = unsafe {
             SetFileInformationByHandle(
@@ -2143,7 +2143,7 @@ mod tests {
             .share_mode(0x7)
             .open(&file)
             .expect("open to delete");
-        let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+        let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
         // SAFETY: the handle has delete access; the buffer is one FILE_DISPOSITION_INFO.
         let marked = unsafe {
             SetFileInformationByHandle(

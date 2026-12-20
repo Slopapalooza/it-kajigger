@@ -337,7 +337,7 @@ pub fn info_of(f: &File) -> io::Result<Info> {
         tag,
         size: standard.EndOfFile.max(0) as u64,
         links: standard.NumberOfLinks,
-        directory: standard.Directory,
+        directory: standard.Directory != 0,
         created: basic.CreationTime,
         modified: basic.LastWriteTime,
         accessed: basic.LastAccessTime,
@@ -1246,7 +1246,7 @@ fn delete_handle(f: &File) -> io::Result<()> {
     let e = io::Error::last_os_error();
     // File systems without the newer call (FAT on a USB stick) take the older one.
     if matches!(e.raw_os_error(), Some(1 | 50 | 87)) {
-        let old = FILE_DISPOSITION_INFO { DeleteFile: true };
+        let old = FILE_DISPOSITION_INFO { DeleteFile: 1 };
         // SAFETY: plain struct of the size passed.
         let ok = unsafe {
             SetFileInformationByHandle(

@@ -327,7 +327,7 @@ pub fn remove_rights(sid: &str) -> io::Result<()> {
     let policy = LsaPolicy::open(POLICY_LOOKUP_NAMES)?;
     let psid = LocalSid::parse(sid)?;
     // SAFETY: the policy handle and the SID are valid for the call; no right list is passed with AllRights.
-    let status = unsafe { LsaRemoveAccountRights(policy.0, psid.as_psid(), true, null(), 0) };
+    let status = unsafe { LsaRemoveAccountRights(policy.0, psid.as_psid(), 1, null(), 0) };
     if status == STATUS_OBJECT_NAME_NOT_FOUND {
         return Ok(());
     }

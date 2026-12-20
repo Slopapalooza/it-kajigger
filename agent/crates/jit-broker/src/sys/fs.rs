@@ -815,7 +815,7 @@ fn delete_by_handle(file: &File) -> io::Result<()> {
         return Ok(());
     }
     // File systems without the extended class (FAT): the classic disposition.
-    let classic = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let classic = FILE_DISPOSITION_INFO { DeleteFile: 1 };
     // SAFETY: the buffer is one FILE_DISPOSITION_INFO matching the class.
     let ok = unsafe {
         SetFileInformationByHandle(
