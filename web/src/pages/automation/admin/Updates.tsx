@@ -14,6 +14,7 @@ import { Link } from "react-router";
 import { AdminOnly } from "../shared";
 import { RestoreModal } from "./restore";
 
+type Channel = "stable" | "beta" | "alpha";
 type Step = { step: string; state: "running" | "done" | "failed" | "skipped"; started_at: string; finished_at?: string; message?: string };
 type RunStatus = {
   state: string; error?: string; steps: Step[]; log: { at: string; text: string }[]; backup_dir?: string; backup_size?: number;
@@ -29,7 +30,7 @@ type Backup = { name: string; path: string; created_at: string; from: string; to
 export type Maintenance = { reason: string; started_at: string; started_by: string; ends_at: string; run_id?: string };
 export type UpdateStatus = {
   version: string; commit: string; release_build: boolean; key_configured: boolean;
-  config: { enabled: boolean; channel: "stable" | "beta"; repo: string; keep_backups: number };
+  config: { enabled: boolean; channel: Channel; repo: string; keep_backups: number };
   has_token: boolean; checked_at: string | null; check_error: string;
   latest?: { version: string; name: string; notes_url: string; notes: string; published_at: string; prerelease: boolean; min_from?: string; agent_builds: number; schema?: string };
   available: boolean; can_update: boolean; blocked_reason: string;
@@ -527,11 +528,12 @@ function SettingsCard({ data, onSaved }: { data: UpdateStatus; onSaved: () => vo
   return (
     <Card title="Update settings">
       <div className="space-y-3.5">
-        <Switch checked={cfg.enabled} onChange={(v) => setCfg({ ...cfg, enabled: v })} label="Check for new releases every day" />
-        <Field label="Releases">
-          <Select value={cfg.channel} onChange={(e) => setCfg({ ...cfg, channel: e.target.value as "stable" | "beta" })}>
+        <Switch checked={cfg.enabled} onChange={(v) => setCfg({ ...cfg, enabled: v })} label={cfg.channel === "alpha" ? "Check for new releases every hour" : "Check for new releases every day"} />
+        <Field label="Releases" help="Beta releases are release candidates. Alpha releases are test builds that can come several times a day and are the least tested: use alpha on a test server, not one technicians rely on.">
+          <Select value={cfg.channel} onChange={(e) => setCfg({ ...cfg, channel: e.target.value as Channel })}>
             <option value="stable">Stable releases only</option>
-            <option value="beta">Stable and beta (pre-releases)</option>
+            <option value="beta">Stable and beta</option>
+            <option value="alpha">Stable, beta, and alpha</option>
           </Select>
         </Field>
         <Field label="Update backups to keep" help="The updater backs up the database and data folder on the Docker host before each update, and deletes the oldest backups beyond this number."><Input type="number" min={1} max={50} value={cfg.keep_backups} onChange={(e) => setCfg({ ...cfg, keep_backups: Number(e.target.value) })} /></Field>

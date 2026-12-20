@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -36,7 +37,7 @@ const (
 // Config is what an administrator sets under Administration > Server updates.
 type Config struct {
 	Enabled     bool   `json:"enabled"`      // daily check for new releases
-	Channel     string `json:"channel"`      // stable, or beta to include pre-releases
+	Channel     string `json:"channel"`      // stable; beta adds beta and rc pre-releases; alpha adds alpha ones too
 	Repo        string `json:"repo"`         // GitHub owner/name
 	KeepBackups int    `json:"keep_backups"` // update backups to keep
 }
@@ -103,7 +104,7 @@ func (m *module) loadConfig(ctx context.Context) (Config, error) {
 	if _, err := m.a.GetSetting(ctx, configKey, &c); err != nil {
 		return c, err
 	}
-	if c.Channel != "beta" {
+	if !slices.Contains(version.Channels, c.Channel) {
 		c.Channel = "stable"
 	}
 	if !repoRe.MatchString(c.Repo) {
@@ -254,8 +255,8 @@ func (m *module) putConfig(w http.ResponseWriter, r *http.Request) error {
 		changes = append(changes, map[bool]string{true: "turned the release check on", false: "turned the release check off"}[c.Enabled])
 	}
 	if in.Channel != nil {
-		if *in.Channel != "stable" && *in.Channel != "beta" {
-			return httpx.BadRequest("channel must be stable or beta")
+		if !slices.Contains(version.Channels, *in.Channel) {
+			return httpx.BadRequest("channel must be stable, beta, or alpha")
 		}
 		if *in.Channel != c.Channel {
 			c.Channel = *in.Channel

@@ -122,6 +122,39 @@ func IsPrerelease(v string) bool {
 	return ok && len(p.pre) > 0
 }
 
+// Channel names the least tested update channel that offers v: "stable" for a final release, "alpha" for an alpha
+// pre-release ("1.5.0-alpha.3"), and "beta" for any other pre-release (beta, rc). "" when v is not a release version.
+func Channel(v string) string {
+	p, ok := parse(v)
+	switch {
+	case !ok:
+		return ""
+	case len(p.pre) == 0:
+		return "stable"
+	case strings.EqualFold(p.pre[0], "alpha"):
+		return "alpha"
+	}
+	return "beta"
+}
+
+// Channels are the update channels, from most to least tested. A server on a channel is offered the releases of that
+// channel and every one before it.
+var Channels = []string{"stable", "beta", "alpha"}
+
+// OnChannel reports whether a server on channel is offered a release of release channel rel.
+func OnChannel(channel, rel string) bool {
+	ci, ri := -1, -1
+	for i, c := range Channels {
+		if c == channel {
+			ci = i
+		}
+		if c == rel {
+			ri = i
+		}
+	}
+	return ci >= 0 && ri >= 0 && ri <= ci
+}
+
 func sign(n int) int {
 	switch {
 	case n < 0:
