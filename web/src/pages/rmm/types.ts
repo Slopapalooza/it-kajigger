@@ -101,6 +101,10 @@ export type DevicePatch = {
   reboot_required: boolean; error: string | null; detected_at: string | null; installed_at: string | null;
   /** How many installs failed in a row (failedTriesNote). Servers before 0.1.16 leave it out. */
   failed_tries?: number;
+  /** When the last install failed, and the earliest time an install window tries it again (null: the next one). Servers
+   * before 0.1.25 leave them out. */
+  last_failed_at?: string | null;
+  retry_after?: string | null;
   /** A pending update that waits out its deferral: when it approves itself (autoApproveNote). Servers before 0.1.18 leave it out. */
   auto_approve_at?: string | null;
 };

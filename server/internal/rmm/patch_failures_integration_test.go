@@ -172,9 +172,10 @@ func TestPatchFailures(t *testing.T) {
 	}
 }
 
-// TestPatchRetries: a run that stopped part way marks only the packages choco named; a failed update goes into the
-// scheduled install runs again until it has failed maxFailedTries times in a row, while Install now leaves it out; a
-// newer version and Approve again start the count over; a Windows update counts its tries the same way.
+// TestPatchRetries: a run that stopped part way marks only the packages choco named; a failed update goes into every
+// scheduled install run for its first everyWindowTries failures, while Install now leaves it out, and then waits 2
+// days, 4, and a week between tries, without ever needing to be approved again; a newer version and Approve again
+// start the count over, and Reject stops the tries; a Windows update counts its tries the same way.
 func TestPatchRetries(t *testing.T) {
 	ctx, m, stamp := reviewDB(t)
 	a := m.a
@@ -260,13 +261,52 @@ func TestPatchRetries(t *testing.T) {
 	if got := queued("manual", false, true); got != "firefox,googlechrome" {
 		t.Errorf("Install now queued %q", got)
 	}
-	// Two more failures in a row: the install windows stop trying it.
+	// wait is the hours from chocolatey's last failure to its next try ("none": the next install window).
+	wait := func(id string) string {
+		t.Helper()
+		var w string
+		mustDo(t, a.DB.QueryRow(ctx, `select coalesce((extract(epoch from retry_after - last_failed_at) / 3600)::int::text, 'none')
+			from device_patches where device_id = $1 and update_id = $2 and last_failed_at is not null`, deviceID, id).Scan(&w))
+		return w
+	}
+	// passWait moves chocolatey's next try into the past, as if the days had gone by.
+	passWait := func() {
+		t.Helper()
+		mustExec(t, ctx, a.DB, `update device_patches set retry_after = now() - interval '1 minute' where device_id = $1 and update_id = 'chocolatey'`, deviceID)
+	}
+	if got := wait("chocolatey"); got != "none" {
+		t.Errorf("the wait after one failure: %s hours", got)
+	}
+	// Two more failures in a row: the install windows wait 2 days (less the slack) before trying it again.
 	run("Upgrading chocolatey...", "chocolatey")
+	if got := wait("chocolatey"); got != "none" {
+		t.Errorf("the wait after two failures: %s hours", got)
+	}
 	run("Upgrading chocolatey...", "chocolatey")
 	expect("after three failures", map[string]string{"chocolatey": "failed 3"})
-	if got := queued("policy", false, true); got != "firefox,googlechrome" {
-		t.Errorf("the install window after three failures queued %q", got)
+	if got := wait("chocolatey"); got != "36" {
+		t.Errorf("the wait after three failures: %s hours, want 36", got)
 	}
+	if got := queued("policy", false, true); got != "firefox,googlechrome" {
+		t.Errorf("the install window during the wait queued %q", got)
+	}
+	// When the wait is over the install window tries it again, still without a new approval; the waits grow to a week.
+	passWait()
+	if got := queued("policy", false, true); got != "chocolatey,firefox,googlechrome" {
+		t.Errorf("the install window after the wait queued %q", got)
+	}
+	if got := queued("manual", false, true); got != "firefox,googlechrome" {
+		t.Errorf("Install now after the wait queued %q", got)
+	}
+	for i, want := range []string{"84", "156", "156"} {
+		run("Upgrading chocolatey...", "chocolatey")
+		if got := wait("chocolatey"); got != want {
+			t.Errorf("the wait after %d failures: %s hours, want %s", 4+i, got, want)
+		}
+		passWait()
+	}
+	expect("after six failures", map[string]string{"chocolatey": "failed 6"})
+	mustExec(t, ctx, a.DB, `update device_patches set retry_after = now() + interval '1 day' where device_id = $1 and update_id = 'chocolatey'`, deviceID)
 
 	// A scan that still offers the same version keeps the count; a newer version starts it over.
 	scan := func(chocoVersion string) {
@@ -281,9 +321,17 @@ func TestPatchRetries(t *testing.T) {
 		mustDo(t, m.ingestPatches(ctx, deviceID, b))
 	}
 	scan("2.8.0")
-	expect("after a scan with the same version", map[string]string{"chocolatey": "failed 3"})
+	expect("after a scan with the same version", map[string]string{"chocolatey": "failed 6"})
+	if got := wait("chocolatey"); got == "none" {
+		t.Errorf("a scan with the same version dropped the wait")
+	}
 	scan("2.8.1")
 	expect("after a scan with a newer version", map[string]string{"chocolatey": "failed 0"})
+	var cleared bool
+	mustDo(t, a.DB.QueryRow(ctx, `select last_failed_at is null and retry_after is null from device_patches where device_id = $1 and update_id = 'chocolatey'`, deviceID).Scan(&cleared))
+	if !cleared {
+		t.Errorf("a newer version kept the last failure or the wait")
+	}
 	if got := queued("policy", false, true); got != "chocolatey,firefox,googlechrome" {
 		t.Errorf("the install window after a newer version queued %q", got)
 	}
@@ -294,6 +342,14 @@ func TestPatchRetries(t *testing.T) {
 	mustDo(t, a.DB.QueryRow(ctx, `select id from device_patches where device_id = $1 and update_id = 'chocolatey'`, deviceID).Scan(&id))
 	mustDo(t, m.decidePatches(httptest.NewRecorder(), adminRequest("POST", "/", `{"action":"approve","ids":[`+strconv.FormatInt(id, 10)+`]}`)))
 	expect("after Approve again", map[string]string{"chocolatey": "approved 0"})
+
+	// Reject stops the tries.
+	run("Upgrading chocolatey...", "chocolatey")
+	mustDo(t, m.decidePatches(httptest.NewRecorder(), adminRequest("POST", "/", `{"action":"reject","ids":[`+strconv.FormatInt(id, 10)+`]}`)))
+	expect("after Reject", map[string]string{"chocolatey": "rejected 0"})
+	if got := queued("policy", false, true); got != "firefox,googlechrome" {
+		t.Errorf("the install window after Reject queued %q", got)
+	}
 
 	// A Windows update counts its tries the same way, and installing it clears them.
 	result := func(r string) json.RawMessage {

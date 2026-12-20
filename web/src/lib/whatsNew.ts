@@ -28,6 +28,12 @@ export const WHATS_NEW: WhatsNewRelease[] = [
         admin: true,
       },
       {
+        title: "Failed updates keep trying",
+        body: "A Windows or third-party update that fails to install no longer stops after 3 failures and waits for Approve again. The install windows keep trying it: every window for the first 3 failures, then after 2 days, 4 days, and then once a week. Each failed update shows how often it failed, when, and when it tries next; reject it to stop the tries. Updates that had stopped try again in their next install window.",
+        to: "/patching",
+        link: "Open Patching",
+      },
+      {
         title: "Alpha update channel for test servers",
         body: "Server updates › Update settings › Releases now offers an alpha channel: test builds that can come several times a day, checked for every hour. Use it on a test server to try fixes before they reach the stable channel. Stable servers are not affected.",
         to: "/admin/updates",

@@ -540,15 +540,21 @@ export type PatchRow = {
   id: number; device_id: number; update_id: string; kind: "os" | "software"; kb: string | null; title: string; severity: string; category: string | null;
   current_version: string | null; new_version: string | null; size_bytes: number | null; released_at: string | null; status: string; decided_by: string | null;
   reboot_required: boolean; error: string | null; detected_at: string | null; installed_at: string | null; optional?: boolean;
-  /** Installs that failed in a row; a failed update tries again until 3. */
+  /** Installs that failed in a row; a failed update keeps trying, every window for 3 failures and then less often. */
   failed_tries?: number;
+  /** When the last install failed, and the earliest time an install window tries it again (null: the next one). */
+  last_failed_at?: string | null;
+  retry_after?: string | null;
   /** A pending update that waits out its deferral: when it approves itself. */
   auto_approve_at?: string | null;
 };
 export const patches: PatchRow[] = [];
 let patchId = 1000;
 const addPatch = (d: DemoDevice, p: Omit<PatchRow, "id" | "device_id">) =>
-  patches.push({ id: ++patchId, device_id: d.id, ...p, failed_tries: p.status === "failed" ? (p.failed_tries ?? 1) : 0 });
+  patches.push({
+    id: ++patchId, device_id: d.id, ...p, failed_tries: p.status === "failed" ? (p.failed_tries ?? 1) : 0,
+    last_failed_at: p.status === "failed" ? (p.last_failed_at ?? hoursAgo(13)) : null, retry_after: p.status === "failed" ? (p.retry_after ?? null) : null,
+  });
 
 const ymCur = day(-3).slice(0, 7);
 const ymPrev = day(-33).slice(0, 7);
@@ -588,9 +594,15 @@ for (const d of devices) {
 
   // This month's cumulative update.
   const cu = `${ymCur} Cumulative Update for ${os} for x64-based Systems (${KB.cur[fam]})`;
-  // The damaged component store fails every night until someone repairs it: the install windows stopped trying.
+  // The damaged component store fails every night until someone repairs it: after 3 nights the install windows wait 2
+  // days (less 12 hours of slack) before trying it again.
   if (osPatchFailures[d.id]) {
-    osRow(cu, KB.cur[fam], "critical", "Security Updates", 880, daysAgo(3), "failed", { decided_by: "rule", error: osPatchFailures[d.id]!, failed_tries: d === HVD_WS101 ? 3 : 1 });
+    const chronic = d === HVD_WS101;
+    const last = hoursAgo(chronic ? 13.8 : 12.8);
+    osRow(cu, KB.cur[fam], "critical", "Security Updates", 880, daysAgo(3), "failed", {
+      decided_by: "rule", error: osPatchFailures[d.id]!, failed_tries: chronic ? 3 : 1, last_failed_at: last,
+      retry_after: chronic ? new Date(Date.parse(last) + 36 * 3600_000).toISOString() : null,
+    });
   }
   else if (t === "reboot") osRow(cu, KB.cur[fam], "critical", "Security Updates", 880, daysAgo(3), "installed", { decided_by: "rule", installed_at: hoursAgo(21 + d.id) });
   else if (isServer(d) || !d.online || d.id % 2) osRow(cu, KB.cur[fam], "critical", "Security Updates", 880, daysAgo(3), "approved", { decided_by: "rule" });
@@ -1960,6 +1972,8 @@ export function register() {
       p.decided_by = action === "reset" ? null : ALEX.name;
       p.error = null;
       p.failed_tries = 0;
+      p.last_failed_at = null;
+      p.retry_after = null;
       p.auto_approve_at = null;
       updated++;
     }

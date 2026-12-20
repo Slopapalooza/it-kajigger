@@ -23,24 +23,31 @@ export type PatchStatus = (typeof PATCH_STATUSES)[number];
 export const patchStatusLabel: Record<string, string> = { pending: "Pending", approved: "Approved", installed: "Installed", failed: "Failed", rejected: "Rejected" };
 export const patchStatusTone: Record<string, Tone> = { pending: "yellow", approved: "blue", installed: "green", failed: "red", rejected: "gray" };
 
-/** How many installs of an update may fail in a row before the install windows stop trying it (maxFailedTries in
+/** How many installs of an update may fail in a row while the install windows still try it every time; after that
+ * it waits 2 days, then 4, then a week between tries (everyWindowTries and failedRetrySQL in
  * server/internal/rmm/patch_failures.go). */
-export const MAX_FAILED_TRIES = 3;
+export const EVERY_WINDOW_TRIES = 3;
 
 /** For a Status column's "?" tip. */
 export const PATCH_STATUS_HELP =
   "Pending: not approved yet. One that shows an Auto-approves date waits out its deferral and approves itself then; one without waits for a technician. " +
   "Approved: installs in the next install window, or when a technician installs it " +
   "where the policy doesn't manage Windows updates. " +
-  `Rejected: never installs. Failed: the last install did not succeed. The install windows try it again until it has failed ${MAX_FAILED_TRIES} times ` +
-  "in a row; then it waits until a technician approves it again.";
+  `Rejected: never installs. Failed: the last install did not succeed. The install windows keep trying it without a new approval: ` +
+  `every window for its first ${EVERY_WINDOW_TRIES} failures in a row, then after 2 days, 4 days, and then once a week. ` +
+  "Approve it again to try it in the next window without the wait, or reject it to stop the tries.";
 
-/** Under a failed update's reason: whether the install windows try it again. Null for any other status. */
-export function failedTriesNote(p: { status: string; failed_tries?: number }): string | null {
+/** Under a failed update's reason: how often it failed, when last, and when the install windows try it again. Null
+ * for any other status. Servers before 0.1.25 leave out the dates. */
+export function failedTriesNote(p: { status: string; failed_tries?: number; last_failed_at?: string | null; retry_after?: string | null }): string | null {
   if (p.status !== "failed" || p.failed_tries === undefined) return null;
-  const left = MAX_FAILED_TRIES - p.failed_tries;
-  if (left <= 0) return `Failed ${MAX_FAILED_TRIES} times in a row, so the install windows stopped trying it. Approve it again to retry.`;
-  return `Tries again in the next install window (${left === 1 ? "last try" : `${left} tries left`}).`;
+  const n = p.failed_tries;
+  const when = p.last_failed_at ? shortWhen(p.last_failed_at, true) : "";
+  const failed = n <= 1 ? (when ? `Failed ${when}` : "Failed once") : `Failed ${n} times in a row${when ? `, last ${when}` : ""}`;
+  const next = p.retry_after && Date.parse(p.retry_after) > Date.now()
+    ? `Tries again in the first install window after ${shortWhen(p.retry_after, true)}`
+    : "Tries again in the next install window";
+  return `${failed}. ${next}.${n >= EVERY_WINDOW_TRIES ? " Reject it to stop trying." : ""}`;
 }
 
 /** "Dec 18", or with the time "Dec 18, 2:05 PM"; the year only when it is not this year. Its spaces do not break, so a
