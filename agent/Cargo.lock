@@ -704,7 +704,7 @@ name = "kajigger-agent"
 version = "0.1.42"
 dependencies = [
  "anyhow",
- "base64 0.22.1",
+ "base64 0.23.1",
  "clap",
  "fastrand",
  "futures-util",
@@ -749,7 +749,7 @@ name = "kajigger-jit-broker"
 version = "0.1.42"
 dependencies = [
  "anyhow",
- "base64 0.22.1",
+ "base64 0.23.1",
  "kajigger-jit-common",
  "log",
  "png",
@@ -772,7 +772,7 @@ dependencies = [
 name = "kajigger-jit-common"
 version = "0.1.42"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "ring",
  "serde",
  "serde_json",
@@ -799,7 +799,7 @@ dependencies = [
 name = "kajigger-jit-elevprov"
 version = "0.1.42"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "kajigger-jit-common",
  "serde",
  "serde_json",
