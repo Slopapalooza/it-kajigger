@@ -39,13 +39,17 @@ function statusOf(t: ConfigType, n: number): string {
   return n === 1 ? `1 ${one}` : `${n} ${plurals(one)}`;
 }
 
-/** The domain refused the stored join password: devices get it no more until a new one is saved. */
+/**
+ * The domain refused the stored join password: devices get it no more until the password is saved again (even
+ * unchanged) or the domain or user name changes.
+ */
 export function refusedText(r: CredentialsRefused): string {
-  return `The domain refused this password on ${r.device?.name ?? "a device"}; set a new password to try again.`;
+  return `The domain refused the join password on ${r.device?.name ?? "a device"}. ${FIX_REFUSAL}`;
 }
+const FIX_REFUSAL = "Fix the cause (password, user name, or a locked or disabled account), then save the password again to let devices retry.";
 
 function RefusedNote({ part }: { part: PartDraft }) {
-  // A new password typed in clears it on save.
+  // A password typed in, even the same one, clears it on save.
   if (!part.refused || part.draft?.password) return null;
   return (
     <div className="mb-3 flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-[13px] text-red-900">
@@ -53,7 +57,7 @@ function RefusedNote({ part }: { part: PartDraft }) {
       <div>
         <p className="font-medium">{refusedText(part.refused)}</p>
         <p className="text-[12.5px] text-red-800">
-          No other device tries it, so the account is not locked out. {part.refused.detail ? `${part.refused.detail} · ` : ""}{timeAgo(part.refused.at)}
+          No other device tries it, so the account is not locked out. Changing the domain or user name also lets devices retry. {part.refused.detail ? `${part.refused.detail} · ` : ""}{timeAgo(part.refused.at)}
         </p>
       </div>
     </div>

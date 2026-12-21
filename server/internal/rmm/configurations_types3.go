@@ -271,8 +271,10 @@ func parseNamePattern(p string) (namePattern, error) {
 			case tok == "random4":
 				np.random4++
 			case strings.HasPrefix(tok, "serial:"):
-				n, err := strconv.Atoi(tok[len("serial:"):])
-				if err != nil || n < 1 || n > 15 {
+				// Digits only (Atoi would take +5); a leading zero is allowed, as the agent reads it.
+				digits := tok[len("serial:"):]
+				n, err := strconv.Atoi(digits)
+				if !asciiDigits(digits, 4) || err != nil || n < 1 || n > 15 {
 					return np, fmt.Errorf("{serial:N} takes N from 1 to 15")
 				}
 			default:
@@ -661,6 +663,10 @@ func mappedDrivesKeys(s map[string]any) []string {
 var lprQueuePattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,32}$`)
 var ippQueuePattern = regexp.MustCompile(`^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$`)
 
+// printerNameBad are the characters a printer's name may not hold: \ , and ! break the connection name, and the
+// printer cmdlets read * ? [ ] as wildcards (16.24).
+const printerNameBad = `\,!*?[]`
+
 func normalizePrinters(raw json.RawMessage) (map[string]any, error) {
 	var in struct {
 		Shared []struct {
@@ -698,8 +704,8 @@ func normalizePrinters(raw json.RawMessage) (map[string]any, error) {
 		if p.Path == nil {
 			return nil, settingErr(field, "required")
 		}
-		if _, err := checkUNC(*p.Path, 2, `\,!`, 80); err != nil {
-			return nil, settingErr(field, `\\server\printer: the printer's name 1 to 80 characters, none of \,!`)
+		if _, err := checkUNC(*p.Path, 2, printerNameBad, 80); err != nil {
+			return nil, settingErr(field, `\\server\printer: the printer's name 1 to 80 characters, none of `+printerNameBad)
 		}
 		if names[strings.ToLower(*p.Path)] {
 			return nil, settingErr(field, "%s is listed twice", *p.Path)
@@ -711,8 +717,8 @@ func normalizePrinters(raw json.RawMessage) (map[string]any, error) {
 	for i, p := range in.TCPIP {
 		field := fmt.Sprintf("settings.tcpip[%d]", i)
 		name, err := cfgText(field+".name", p.Name, 100)
-		if err != nil || strings.ContainsAny(name, `\,!`) {
-			return nil, settingErr(field+".name", `1 to 100 characters, none of \,! and no control characters`)
+		if err != nil || strings.ContainsAny(name, printerNameBad) {
+			return nil, settingErr(field+".name", "1 to 100 characters, none of "+printerNameBad+" and no control characters")
 		}
 		if names[strings.ToLower(name)] {
 			return nil, settingErr(field+".name", "%s is listed twice", name)
@@ -1128,17 +1134,34 @@ var (
 	drivePathPattern        = regexp.MustCompile(`^[A-Za-z]:\\`)
 )
 
+// asciiDigits reports whether s is 1 to max ASCII digits (no sign, no spaces).
+func asciiDigits(s string, max int) bool {
+	if s == "" || len(s) > max {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// validPortEntry: a port from 1 to 65,535 or a range a-b, digits only (a leading zero is allowed, as the agent reads it).
 func validPortEntry(s string) bool {
 	lo, hi, isRange := strings.Cut(s, "-")
-	a, err := strconv.Atoi(lo)
-	if err != nil || a < 1 || a > 65535 || strings.TrimSpace(lo) != lo {
+	if !asciiDigits(lo, 5) || (isRange && !asciiDigits(hi, 5)) {
+		return false
+	}
+	a, _ := strconv.Atoi(lo)
+	if a < 1 || a > 65535 {
 		return false
 	}
 	if !isRange {
 		return true
 	}
-	b, err := strconv.Atoi(hi)
-	return err == nil && b >= a && b <= 65535
+	b, _ := strconv.Atoi(hi)
+	return b >= a && b <= 65535
 }
 
 func validFirewallAddress(s string) bool {
@@ -1324,8 +1347,8 @@ func normalizeVPN(raw json.RawMessage) (map[string]any, error) {
 		return nil, err
 	}
 	name, err := cfgText("settings.name", in.Name, 100)
-	if err != nil || strings.ContainsAny(name, `\/:*?"<>|`) {
-		return nil, settingErr("settings.name", `1 to 100 characters, none of \/:*?"<>| or control characters`)
+	if err != nil || strings.ContainsAny(name, `\/:*?"<>|[]`) {
+		return nil, settingErr("settings.name", `1 to 100 characters, none of \/:*?"<>|[] or control characters`)
 	}
 	if in.Server == nil || len(*in.Server) > 255 || !validHost(*in.Server) {
 		return nil, settingErr("settings.server", "a host name or an IP address")
@@ -1470,9 +1493,11 @@ func remoteDesktopKeys(s map[string]any) []string { return prefixedKeys("rdp:", 
 // ---------------------------------------------------------------- office (16.31)
 
 var (
-	officeApps         = []string{"word", "excel", "powerpoint", "access", "visio"}
-	officeUserSettings = []string{"block_internet_macros", "vba_warnings", "protected_view"}
-	officeChannels     = []string{"current", "current_preview", "monthly_enterprise", "semi_annual", "semi_annual_preview"}
+	officeApps = []string{"word", "excel", "powerpoint", "access", "visio"}
+	// officeProtectedViewApps are the apps protected_view applies to (16.31).
+	officeProtectedViewApps = []string{"word", "excel", "powerpoint"}
+	officeUserSettings      = []string{"block_internet_macros", "vba_warnings", "protected_view"}
+	officeChannels          = []string{"current", "current_preview", "monthly_enterprise", "semi_annual", "semi_annual_preview"}
 )
 
 func normalizeOffice(raw json.RawMessage) (map[string]any, error) {
@@ -1543,7 +1568,7 @@ func officeKeys(s map[string]any) []string {
 	var out []string
 	for _, app := range anyStrings(s["apps"]) {
 		for _, k := range officeUserSettings {
-			if s[k] == nil || (k == "protected_view" && !slices.Contains([]string{"word", "excel", "powerpoint"}, app)) {
+			if s[k] == nil || (k == "protected_view" && !slices.Contains(officeProtectedViewApps, app)) {
 				continue
 			}
 			out = append(out, "office:"+app+"."+k)
@@ -1573,6 +1598,9 @@ func stage3Denied() []regRule {
 		regKey("machine", `SOFTWARE\Microsoft\Windows\CurrentVersion\LAPS`, lapsWhy),
 		regKey("machine", `SOFTWARE\Policies\Microsoft Services\AdmPwd`, lapsWhy),
 		regKey("user", `Network`, "mapped drives; use the mapped_drives type"),
+		// A user's own certificate stores: a root planted there would be trusted for that user without the checks.
+		regKey("user", `Software\Microsoft\SystemCertificates`, certWhy),
+		regKey("user", `Software\Policies\Microsoft\SystemCertificates`, certWhy),
 	}
 	out = append(out, regValues("machine", `SYSTEM\CurrentControlSet\Services\Tcpip\Parameters`, nameWhy,
 		"Hostname", "NV Hostname", "Domain", "NV Domain")...)
@@ -1603,9 +1631,14 @@ func stage3Typed() []regRule {
 	own("remote_desktop", "machine", `SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp`, "UserAuthentication")
 	own("onedrive", "machine", `SOFTWARE\Policies\Microsoft\OneDrive`, "KFMSilentOptIn", "KFMSilentOptInDesktop", "KFMSilentOptInDocuments",
 		"KFMSilentOptInPictures", "KFMSilentOptInWithNotification", "KFMBlockOptOut", "FilesOnDemandEnabled", "SilentAccountConfig")
-	own("office", "user", `Software\Policies\Microsoft\Office\16.0\*\Security`, "blockcontentexecutionfrominternet", "vbawarnings")
-	own("office", "user", `Software\Policies\Microsoft\Office\16.0\*\Security\ProtectedView`, "DisableInternetFilesInPV",
-		"DisableAttachmentsInPV", "DisableUnsafeLocationsInPV")
+	// One rule per app the office type sets, so other apps' values (Outlook, Publisher) stay open to registry parts.
+	for _, app := range officeApps {
+		own("office", "user", `Software\Policies\Microsoft\Office\16.0\`+app+`\Security`, "blockcontentexecutionfrominternet", "vbawarnings")
+	}
+	for _, app := range officeProtectedViewApps {
+		own("office", "user", `Software\Policies\Microsoft\Office\16.0\`+app+`\Security\ProtectedView`, "DisableInternetFilesInPV",
+			"DisableAttachmentsInPV", "DisableUnsafeLocationsInPV")
+	}
 	own("office", "machine", `SOFTWARE\Policies\Microsoft\Office\16.0\Common\OfficeUpdate`, "UpdateBranch")
 	return out
 }

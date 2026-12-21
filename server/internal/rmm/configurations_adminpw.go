@@ -392,7 +392,7 @@ func (m *module) loadAdminPassword(r *http.Request, pid int64) (*adminPasswordRo
 		args = append(args, did)
 		cond += " and p.device_id = $2"
 	}
-	err := m.a.DB.QueryRow(r.Context(), `select p.password_enc, p.device_id, p.client_id, p.part_id, p.account_name, p.state,
+	err := m.a.DB.QueryRow(r.Context(), `select p.password_enc, p.device_id, coalesce(d.client_id, p.client_id), p.part_id, p.account_name, p.state,
 			coalesce(d.display_name, d.hostname, p.device_name)
 		from admin_passwords p left join devices d on d.id = p.device_id where `+cond, args...).
 		Scan(&row.sealed, &row.deviceID, &row.clientID, &row.partID, &row.account, &row.state, &row.deviceName)
@@ -443,7 +443,7 @@ func (m *module) findAdminPasswords(w http.ResponseWriter, r *http.Request) erro
 	}
 	q := r.URL.Query()
 	if v, ok := httpx.QInt64(r, "client_id"); ok {
-		add("p.client_id = ?", v)
+		add("coalesce(d.client_id, p.client_id) = ?", v)
 	}
 	if v, ok := httpx.QInt64(r, "device_id"); ok {
 		add("p.device_id = ?", v)
@@ -460,16 +460,17 @@ func (m *module) findAdminPasswords(w http.ResponseWriter, r *http.Request) erro
 	if v := strings.TrimSpace(q.Get("q")); v != "" {
 		add("(p.device_name ilike '%' || ? || '%' or p.serial ilike '%' || ? || '%' or p.account_name ilike '%' || ? || '%' or c.name ilike '%' || ? || '%')", v)
 	}
-	where = append(where, access.FilterArgs(r, "p.client_id", &args, false))
+	// The live device's client first, as the access check does.
+	where = append(where, access.FilterArgs(r, "coalesce(d.client_id, p.client_id)", &args, false))
 	cond := " where " + strings.Join(where, " and ")
-	from := ` from admin_passwords p left join clients c on c.id = p.client_id left join devices d on d.id = p.device_id
+	from := ` from admin_passwords p left join devices d on d.id = p.device_id left join clients c on c.id = coalesce(d.client_id, p.client_id)
 		left join configurations g on g.id = p.configuration_id`
 	var total int64
 	if err := m.a.DB.QueryRow(r.Context(), `select count(*)`+from+cond, args...).Scan(&total); err != nil {
 		return err
 	}
 	args = append(args, fmt.Sprintf("%d seconds", int(adminPasswordKeep.Seconds())))
-	items, err := m.a.QueryMaps(r.Context(), `select p.id, p.device_id, p.client_id, c.name as client_name, coalesce(d.display_name, d.hostname, p.device_name) as device_name,
+	items, err := m.a.QueryMaps(r.Context(), `select p.id, p.device_id, coalesce(d.client_id, p.client_id) as client_id, c.name as client_name, coalesce(d.display_name, d.hostname, p.device_name) as device_name,
 			p.serial, p.part_id, p.configuration_id, g.name as configuration_name, p.account_name, p.account_sid, p.builtin, p.state, p.escrowed_at,
 			p.set_at, p.replaced_at, case when p.state = 'replaced' then p.replaced_at + $`+strconv.Itoa(len(args))+`::interval end as delete_after,
 			(d.id is not null) as device_exists, d.online as device_online`+from+cond+

@@ -130,9 +130,10 @@ A Wi-Fi password and a pre-shared key are then stored by Windows; the join passw
 forgotten.
 
 **When the domain refuses the join password.** A wrong or expired join password is tried on one device only: the
-server then gives it to no other device, so the account is not locked out across the fleet. The configuration shows
-"The domain refused this password on PC01; set a new password to try again", and saving a new password lets every
-device try again. A failed join also waits an hour before the same device tries again, doubling up to a day.
+server then gives it to no other device, so the account is not locked out across the fleet. The configuration says
+which device the domain refused it on. Fix the cause (the password, the user name, or a locked or disabled account),
+then save the password again: saving it, even unchanged, or changing the domain or user name lets every device try
+again. A failed join also waits an hour before the same device tries again, doubling up to a day.
 
 **Local admin passwords** go the other way: each device makes its own and stores it on the server before it changes
 the account to it, so the stored password always works. A device's **Details** tab shows the account, when it was last
@@ -155,7 +156,8 @@ are kept for 30 days, for a device restored from an older image.
   again with its password instead.
 - **Trusted root certificates.** Every device a configuration reaches trusts whatever a root in it signs, including
   certificates for any web site, so whoever holds the root's private key can read those devices' encrypted traffic.
-  The form asks you to confirm each new root. Private keys and PFX files are refused.
+  The form asks you to confirm each new or changed root, and a certificate moved into Trusted root from another store.
+  Private keys and PFX files are refused.
 - **Enterprise Wi-Fi** needs the RADIUS server's root on the devices: add it under **Certificates** in the same
   configuration, or mark it as already there. Users are never asked whether to trust an unknown server, so a fake
   access point cannot collect their passwords. Certificate sign-in (EAP-TLS) is not offered yet.

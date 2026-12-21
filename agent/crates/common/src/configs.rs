@@ -880,6 +880,9 @@ pub struct KeyReport {
     /// A fixed word the server acts on (16.34): `credentials_refused`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// With `credentials_refused`: the `secret_version` that was tried (16.34).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_version: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

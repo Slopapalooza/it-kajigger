@@ -132,6 +132,10 @@ func (m *module) onInventory(ctx context.Context, c *agentConn, raw []byte) erro
 	switch inv.Section {
 	case "system":
 		err = m.ingestSystem(ctx, c.deviceID, inv.Data)
+		if err == nil {
+			// The name and serial it reported (and its client) on its stored local administrator passwords.
+			err = refreshAdminPasswordDevice(ctx, m.a.DB, c.deviceID)
+		}
 	case "software":
 		var icons []string
 		icons, err = m.ingestSoftware(ctx, c.deviceID, inv.Data)

@@ -22,6 +22,7 @@ pub(super) struct Machine {
     pub users: BTreeMap<String, LocalUser>,
     pub passwords: BTreeMap<String, String>,
     pub set_fails: bool,
+    pub create_fails: bool,
     /// SID → `DOMAIN\name` (accounts and groups).
     pub accounts: BTreeMap<String, String>,
     /// Group SID → member SIDs.
@@ -43,6 +44,12 @@ pub(super) struct Machine {
     pub vpn_writes: Vec<(Option<String>, bool)>,
     /// Per-machine printer connections.
     pub shared: Vec<String>,
+    /// TCP/IP printers by lowercase name, and what was written.
+    pub printers: BTreeMap<String, Value>,
+    pub printer_writes: Vec<Value>,
+    /// Firewall rules that cannot be removed.
+    pub firewall_fails: BTreeSet<String>,
+    pub rename_error: Option<NetError>,
 }
 
 /// The server's side: named secrets, escrow, and the outcomes the agent sends.
@@ -55,6 +62,10 @@ struct Live {
     escrowed: RefCell<Vec<(String, String, String)>>,
     sets: RefCell<Vec<AdminPasswordSet>>,
     holds: bool,
+    /// Whether the server is reachable before rules are added.
+    reachable: bool,
+    /// The connection checks asked for, by how long they may take.
+    checks: RefCell<Vec<std::time::Duration>>,
 }
 
 impl Live {
@@ -67,6 +78,8 @@ impl Live {
             escrowed: RefCell::default(),
             sets: RefCell::default(),
             holds: true,
+            reachable: true,
+            checks: RefCell::default(),
         }
     }
 
@@ -97,8 +110,15 @@ impl Secrets for Live {
     fn send_set(&self, m: &AdminPasswordSet) {
         self.sets.borrow_mut().push(m.clone());
     }
-    fn connection_holds(&self, _within: std::time::Duration) -> bool {
-        self.holds
+    fn reaches_server(&self, within: std::time::Duration) -> bool {
+        self.checks.borrow_mut().push(within);
+        // Before the rules (30 seconds) as `reachable` says, afterwards (longer than the 90-second floor) as `holds`.
+        if within.as_secs() <= 30 {
+            self.reachable
+        } else {
+            assert!(within.as_secs() > 90);
+            self.holds
+        }
     }
 }
 
@@ -445,6 +465,7 @@ fn a_join_waits_for_a_domain_controller_and_backs_off_on_refused_credentials() {
     assert_eq!(rig.fake.s3.borrow().dc_lookups, vec![false, true], "the second lookup forces rediscovery");
     assert_eq!(report(&o, 1).state, ItemState::Failed);
     assert_eq!(key(&o, 1, "domain:join").reason.as_deref(), Some("credentials_refused"));
+    assert_eq!(key(&o, 1, "domain:join").secret_version, Some(1));
     // Backing off: no new attempt.
     rig.now += 60;
     rig.pass_with(&list, &live);
@@ -636,4 +657,201 @@ fn remote_desktop_is_not_applicable_on_home_and_set_elsewhere() {
         Some(RegData::Dword(0))
     );
     assert_eq!(rig.fake.get("HKLM", kajigger_common::configs::RDP_TCP, "UserAuthentication"), Some(RegData::Dword(1)));
+}
+
+// ------------------------------------------------------------------------------------------------ review fixes
+
+fn one_host_rule(revision: i64) -> Vec<ConfigItem> {
+    rules(2, revision, json!([
+        { "name": "Block one host", "direction": "out", "action": "block", "remote_addresses": ["198.51.100.7"] } ]))
+}
+
+#[test]
+fn outbound_block_rules_wait_until_the_server_is_reachable_and_are_checked_with_a_fresh_connection() {
+    let mut rig = Rig::new(machine());
+    let mut live = Live::new();
+    live.reachable = false;
+    let o = rig.pass_with(&one_host_rule(1), &live);
+    assert_eq!(report(&o, 2).state, ItemState::WaitingNetwork, "{:?}", report(&o, 2));
+    assert!(rig.fake.s3.borrow().rules.is_empty());
+    // Reachable: added, checked once afterwards (longer than the 90-second floor), and the mark cleared.
+    let live = Live::new();
+    let o = rig.pass_with(&one_host_rule(1), &live);
+    assert_eq!(report(&o, 2).state, ItemState::Applied);
+    assert_eq!(live.checks.borrow().len(), 2);
+    assert!(rig.ledger.firewall_unverified.is_empty());
+    assert_eq!(rig.fake.s3.borrow().rules.len(), 1);
+}
+
+#[test]
+fn block_rules_left_unverified_by_a_stopped_agent_are_removed_at_the_next_pass() {
+    let mut rig = Rig::new(machine());
+    rig.pass_with(&one_host_rule(1), &Live::new());
+    let name = rule_name_of(&rig);
+    // As if the agent had stopped during the check.
+    rig.ledger.firewall_unverified.insert(name.clone(), (2, "firewall:2:block one host".into(), 1));
+    let o = rig.pass_with(&one_host_rule(1), &Live::new());
+    assert!(rig.fake.s3.borrow().rules.is_empty());
+    assert_eq!(report(&o, 2).state, ItemState::Failed);
+    assert!(key(&o, 2, "firewall:2:block one host").detail.contains("stopped"));
+    // Not added again until the part changes.
+    rig.pass_with(&one_host_rule(1), &Live::new());
+    assert!(rig.fake.s3.borrow().rules.is_empty());
+    rig.pass_with(&one_host_rule(2), &Live::new());
+    assert_eq!(rig.fake.s3.borrow().rules.len(), 1);
+}
+
+fn rule_name_of(rig: &Rig) -> String {
+    rig.fake.s3.borrow().rules.keys().next().expect("a rule").clone()
+}
+
+#[test]
+fn a_block_rule_that_cannot_be_removed_again_keeps_its_record_and_is_tried_again() {
+    let mut rig = Rig::new(machine());
+    let name = crate::configs::engine::rule_name(2, "Block one host");
+    rig.fake.s3.borrow_mut().firewall_fails.insert(name.clone());
+    let mut live = Live::new();
+    live.holds = false;
+    let o = rig.pass_with(&one_host_rule(1), &live);
+    assert_eq!(report(&o, 2).state, ItemState::Failed);
+    assert!(key(&o, 2, "firewall:2:block one host").detail.contains("could not be removed"));
+    assert!(rig.fake.s3.borrow().rules.contains_key(&name));
+    assert!(rig.ledger.firewall_unverified.contains_key(&name));
+    assert!(rig.ledger.objects.iter().any(|r| r.object == crate::configs::sys::Object::FirewallRule { name: name.clone() }));
+    // Removable now: the next pass takes it out.
+    rig.fake.s3.borrow_mut().firewall_fails.clear();
+    rig.pass_with(&one_host_rule(1), &live);
+    assert!(rig.fake.s3.borrow().rules.is_empty());
+    assert!(rig.ledger.firewall_unverified.is_empty());
+}
+
+#[test]
+fn a_new_account_that_exists_after_a_failed_call_is_the_agents_and_set() {
+    let mut rig = Rig::new(machine());
+    rig.fake.s3.borrow_mut().create_fails = true;
+    let new = items(json!([part(3, 1, "admin_password", json!({ "account": "named", "name": "itsupport" }))]));
+    let live = Live::new();
+    rig.pass_with(&new, &live);
+    assert_eq!(live.sets.borrow()[0].result, SetResult::Set);
+    let rec = &rig.ledger.rotations[&3];
+    assert!(rec.created && rec.set_at > 0);
+    let sid = rig.fake.s3.borrow().users["itsupport"].sid.clone();
+    assert!(rig.fake.s3.borrow().groups[ADMINS].contains(&sid));
+
+    // Stopped while creating: an account that exists is `set`, a missing one `not_set`.
+    let creating = |exists: bool| {
+        let fake = machine();
+        if exists {
+            fake.s3.borrow_mut().users.insert(
+                "itsupport".into(),
+                LocalUser { sid: "S-1-5-21-1-2-3-1200".into(), name: "itsupport".into(), enabled: true, password_age: 60, microsoft: false },
+            );
+        }
+        let mut rig = Rig::new(fake);
+        rig.ledger.rotations.insert(
+            3,
+            RotationRecord {
+                owner: 3,
+                account: "itsupport".into(),
+                current: Some(RotationStep { id: "r-9".into(), phase: RotationPhase::Creating, why: "a new account".into() }),
+                ..Default::default()
+            },
+        );
+        let live = Live::new();
+        rig.pass_with(&new, &live);
+        let first = live.sets.borrow()[0].clone();
+        (first.rotation_id, first.result, rig.ledger.rotations[&3].created)
+    };
+    assert_eq!(creating(true), ("r-9".to_string(), SetResult::Set, true));
+    let (id, result, _) = creating(false);
+    assert_eq!((id.as_str(), result), ("r-9", SetResult::NotSet));
+}
+
+#[test]
+fn undoing_an_add_passes_the_removal_guards() {
+    let fake = machine();
+    // Only the disabled built-in Administrator is in Administrators.
+    fake.s3.borrow_mut().groups.insert(ADMINS.into(), vec![BUILTIN_ADMIN.into()]);
+    let mut rig = Rig::new(fake);
+    let add = items(json!([part(1, 1, "local_groups", json!({ "groups": [ { "group": ADMINS, "add": [r"PC1\pat"] } ] }))]));
+    rig.pass_with(&add, &Live::new());
+    assert!(rig.fake.s3.borrow().groups[ADMINS].contains(&"S-1-5-21-1-2-3-1001".to_string()));
+    // The part goes, but pat is the only enabled administrator: kept, and the record with it.
+    let o = rig.pass_with(&[], &Live::new());
+    assert!(rig.fake.s3.borrow().groups[ADMINS].contains(&"S-1-5-21-1-2-3-1001".to_string()));
+    assert!(rig.ledger.objects.iter().any(|r| r.owner == 1));
+    assert_eq!(report(&o, 1).state, ItemState::Removing);
+    assert!(report(&o, 1).detail.starts_with("left in the group"), "{}", report(&o, 1).detail);
+    // Another enabled administrator appears: now it goes.
+    rig.fake.s3.borrow_mut().users.get_mut("administrator").unwrap().enabled = true;
+    rig.pass_with(&[], &Live::new());
+    assert!(!rig.fake.s3.borrow().groups[ADMINS].contains(&"S-1-5-21-1-2-3-1001".to_string()));
+}
+
+#[test]
+fn an_adopted_printer_is_kept_to_the_parts_settings_on_its_own_port_and_never_removed() {
+    let mut rig = Rig::new(machine());
+    rig.fake.s3.borrow_mut().printers.insert(
+        "front desk".into(),
+        json!({ "name": "Front desk", "driver": "Old driver", "location": "", "comment": "", "port": "IP_10.0.0.5",
+                "address": "10.0.0.5", "port_number": 9100 }),
+    );
+    let list = items(json!([part(1, 1, "printers", json!({ "tcpip": [
+        { "name": "Front desk", "address": "10.0.0.5", "location": "Lobby" } ] }))]));
+    let o = rig.pass_with(&list, &Live::new());
+    assert_eq!(report(&o, 1).state, ItemState::Applied, "{:?}", report(&o, 1));
+    let writes = rig.fake.s3.borrow().printer_writes.clone();
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0]["port"], json!("IP_10.0.0.5"));
+    assert_eq!(writes[0]["driver"], json!("Microsoft PCL6 Class Driver"));
+    assert_eq!(writes[0]["location"], json!("Lobby"));
+    // Unchanged now; and when the part goes it stays.
+    rig.pass_with(&list, &Live::new());
+    assert_eq!(rig.fake.s3.borrow().printer_writes.len(), 1);
+    rig.pass_with(&[], &Live::new());
+    assert!(rig.fake.s3.borrow().printers.contains_key("front desk"));
+}
+
+#[test]
+fn wildcards_are_refused_in_printer_and_vpn_names() {
+    for (t, settings) in [
+        ("printers", json!({ "tcpip": [ { "name": "Front*", "address": "10.0.0.5" } ] })),
+        ("vpn", json!({ "name": "Office [1]", "server": "vpn.example.com" })),
+    ] {
+        let section = parse_section(&json!({ "items": [part(1, 1, t, settings)] })).expect("section");
+        let bad = section.items.first().map(|i| i.body.is_err()).unwrap_or(true);
+        assert!(bad, "{t}");
+    }
+}
+
+#[test]
+fn a_refused_rename_reports_the_tried_version_and_a_new_password_retries_at_once() {
+    let mut rig = Rig::new(machine());
+    {
+        let mut m = rig.fake.s3.borrow_mut();
+        m.domain = DomainInfo { dns: Some("corp.example".into()), netbios: Some("corp".into()), entra: false };
+        m.rename_error = Some(NetError { code: 1326, message: "the user name or password is wrong".into() });
+    }
+    let bundle = |secret_version: i64| {
+        let mut both = json!([
+            part(1, 1, "device_name", json!({ "pattern": "PC-{serial:4}" })),
+            part(2, 1, "domain_join", json!({ "domain": "corp.example", "username": r"CORP\joiner" }))
+        ]);
+        for p in both.as_array_mut().unwrap() {
+            p["configuration_id"] = json!(50);
+        }
+        both[1]["secret_version"] = json!(secret_version);
+        items(both)
+    };
+    let live = Live::with("password", "join-secret");
+    let o = rig.pass_with(&bundle(1), &live);
+    let k = key(&o, 1, "device:name");
+    assert_eq!((k.reason.as_deref(), k.secret_version), (Some("credentials_refused"), Some(1)));
+    rig.now += 60;
+    rig.pass_with(&bundle(1), &live);
+    assert_eq!(rig.fake.s3.borrow().renames.len(), 1, "backing off");
+    rig.fake.s3.borrow_mut().rename_error = None;
+    let o = rig.pass_with(&bundle(2), &live);
+    assert_eq!(rig.fake.s3.borrow().renames.len(), 2);
+    assert_eq!(report(&o, 1).state, ItemState::WaitingRestart, "{:?}", report(&o, 1));
 }

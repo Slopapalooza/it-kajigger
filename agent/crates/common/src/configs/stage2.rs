@@ -573,7 +573,7 @@ pub fn registry_refused(path: &str, name: Option<&str>, user: bool) -> Option<St
         if itkj(path, name) {
             return Some("IT-Kajigger's own settings are never written by configurations".into());
         }
-        return None;
+        return super::stage3::never_written3(path, name, true);
     }
     if let Some(t) = machine_typed(path, name) {
         return Some(format!("use the {t} type for {}", short(name.unwrap_or(path))));

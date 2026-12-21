@@ -204,7 +204,6 @@ $p = @{ Name = $s.name; ServerAddress = $s.server; TunnelType = $s.tunnel; Authe
         SplitTunneling = [bool]$s.split_tunneling; RememberCredential = [bool]$s.remember_credentials
         AllUserConnection = $true; Force = $true }
 if ($s.dns_suffix) { $p.DnsSuffix = $s.dns_suffix }
-if ($env:KJ_PSK) { $p.L2tpPsk = $env:KJ_PSK }
 if ($env:KJ_CREATE -eq '1') {
     if (Get-VpnConnection -AllUserConnection -Name $s.name -ErrorAction SilentlyContinue) {
         Remove-VpnConnection -AllUserConnection -Name $s.name -Force
@@ -236,11 +235,14 @@ $c = @(Get-ChildItem Cert:\LocalMachine\My | Where-Object { $_.HasPrivateKey -an
 if ($c.Count -gt 0) { '{"present":true}' } else { '{"present":false}' }
 "#;
 
+// The printer cmdlets take wildcards in `-Name`: printers and ports are always picked by exact name from the full
+// list, and passed on as objects.
 const PRINTER_READ: &str = r#"
-$p = Get-Printer -Name $env:KJ_NAME -ErrorAction SilentlyContinue
+$n = [string]$env:KJ_NAME
+$p = @(Get-Printer | Where-Object { $_.Name -eq $n })[0]
 if (-not $p) { 'null'; return }
 $o = [ordered]@{ name = [string]$p.Name; driver = [string]$p.DriverName; location = [string]$p.Location; comment = [string]$p.Comment }
-$port = Get-PrinterPort -Name $p.PortName -ErrorAction SilentlyContinue
+$port = @(Get-PrinterPort | Where-Object { $_.Name -eq $p.PortName })[0]
 if ($port -and ([string]$p.PortName).StartsWith('ITKJ_')) {
     $o.port = [string]$p.PortName
     if ([int]$port.Protocol -eq 2) {
@@ -260,29 +262,47 @@ if ($port -and ([string]$p.PortName).StartsWith('ITKJ_')) {
 
 const PRINTER_WRITE: &str = r#"
 $s = ConvertFrom-Json $env:KJ_SPEC
+$n = [string]$s.name
+function KjPrinter { @(Get-Printer | Where-Object { $_.Name -eq $n })[0] }
+function KjPort([string]$name) { @(Get-PrinterPort | Where-Object { $_.Name -eq $name })[0] }
 if ($s.protocol -eq 'ipp') {
     if (-not (Get-Command Add-Printer).Parameters.ContainsKey('IppURL')) { '{"unsupported":true}'; return }
-    if (Get-Printer -Name $s.name -ErrorAction SilentlyContinue) { Remove-Printer -Name $s.name }
-    Add-Printer -Name $s.name -IppURL $s.ipp_url
+    $old = KjPrinter
+    if ($old) { $old | Remove-Printer }
+    Add-Printer -Name $n -IppURL $s.ipp_url
 } else {
-    if (-not (Get-PrinterDriver -Name $s.driver -ErrorAction SilentlyContinue)) { Add-PrinterDriver -Name $s.driver }
-    if (Get-Printer -Name $s.name -ErrorAction SilentlyContinue) { Remove-Printer -Name $s.name }
-    if (Get-PrinterPort -Name $s.port -ErrorAction SilentlyContinue) { try { Remove-PrinterPort -Name $s.port } catch { } }
-    if (-not (Get-PrinterPort -Name $s.port -ErrorAction SilentlyContinue)) {
-        if ($s.protocol -eq 'lpr') { Add-PrinterPort -Name $s.port -LprHostAddress $s.address -LprQueueName $s.queue -LprByteCounting }
+    if (-not @(Get-PrinterDriver | Where-Object { $_.Name -eq $s.driver })[0]) { Add-PrinterDriver -Name $s.driver }
+    $old = KjPrinter
+    if ($old -and ($old.DriverName -ne $s.driver -or $old.PortName -ne $s.port)) {
+        $old | Remove-Printer
+        $old = $null
+    }
+    $port = KjPort $s.port
+    $wantLpr = ($s.protocol -eq 'lpr')
+    $portOk = $port -and ($(if ($wantLpr) { [int]$port.Protocol -eq 2 -and $port.LprHostAddress -eq $s.address -and $port.LprQueueName -eq $s.queue }
+                             else { [int]$port.Protocol -ne 2 -and $port.PrinterHostAddress -eq $s.address -and [int]$port.PortNumber -eq [int]$s.port_number }))
+    if ($port -and -not $portOk) {
+        if ($old) { $old | Remove-Printer; $old = $null }
+        if (-not @(Get-Printer | Where-Object { $_.PortName -eq $s.port })[0]) { $port | Remove-PrinterPort }
+        $port = KjPort $s.port
+    }
+    if (-not $port) {
+        if ($wantLpr) { Add-PrinterPort -Name $s.port -LprHostAddress $s.address -LprQueueName $s.queue -LprByteCounting }
         else { Add-PrinterPort -Name $s.port -PrinterHostAddress $s.address -PortNumber $s.port_number }
     }
-    Add-Printer -Name $s.name -DriverName $s.driver -PortName $s.port
+    if (-not $old) { Add-Printer -Name $n -DriverName $s.driver -PortName $s.port }
 }
-Set-Printer -Name $s.name -Location $s.location -Comment $s.comment
+KjPrinter | Set-Printer -Location $s.location -Comment $s.comment
 '{}'
 "#;
 
 const PRINTER_REMOVE: &str = r#"
-if (Get-Printer -Name $env:KJ_NAME -ErrorAction SilentlyContinue) { Remove-Printer -Name $env:KJ_NAME }
+$n = [string]$env:KJ_NAME
+$p = @(Get-Printer | Where-Object { $_.Name -eq $n })[0]
+if ($p) { $p | Remove-Printer }
 $port = [string]$env:KJ_PORT
-if ($port.StartsWith('ITKJ_') -and -not (Get-Printer | Where-Object { $_.PortName -eq $port })) {
-    Remove-PrinterPort -Name $port -ErrorAction SilentlyContinue
+if ($port.StartsWith('ITKJ_') -and -not @(Get-Printer | Where-Object { $_.PortName -eq $port })[0]) {
+    @(Get-PrinterPort | Where-Object { $_.Name -eq $port }) | Remove-PrinterPort -ErrorAction SilentlyContinue
 }
 '{}'
 "#;
@@ -330,20 +350,69 @@ pub fn vpn_read(name: &str) -> io::Result<Option<Value>> {
     ps_json(VPN_READ, &[("KJ_NAME", name.to_string())])
 }
 
+/// Sets the connection with PowerShell, then its pre-shared key natively: the key never passes through PowerShell,
+/// whose module logging would record it as a parameter.
 pub fn vpn_write(spec: &Value, psk: Option<&SecretText>, create: bool) -> io::Result<()> {
-    let mut env = vec![
+    let env = [
         ("KJ_SPEC", spec.to_string()),
-        ("KJ_CREATE", if create { "1".into() } else { "0".into() }),
+        ("KJ_CREATE", if create { "1".to_string() } else { "0".to_string() }),
     ];
-    let secret = psk.is_some();
-    if let Some(p) = psk {
-        env.push(("KJ_PSK", p.expose().to_string()));
+    ps(VPN_WRITE, &env, false)?;
+    match psk {
+        Some(p) => vpn_set_psk(spec["name"].as_str().unwrap_or(""), p),
+        None => Ok(()),
     }
-    let result = ps(VPN_WRITE, &env, secret);
-    for (_, v) in env.iter_mut() {
-        kajigger_common::secret::wipe_string(v);
+}
+
+/// The all-users phonebook, where `Add-VpnConnection -AllUserConnection` keeps its entries.
+fn all_users_phonebook() -> String {
+    let data = std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".into());
+    format!(r"{data}\Microsoft\Network\Connections\Pbk\rasphone.pbk")
+}
+
+/// Makes an L2TP entry use a pre-shared key and sets it (`RasSetEntryPropertiesW`, `RasSetCredentialsW` with
+/// `RASCM_PreSharedKey`).
+fn vpn_set_psk(name: &str, psk: &SecretText) -> io::Result<()> {
+    use windows_sys::Win32::NetworkManagement::Rras::{
+        RasGetEntryPropertiesW, RasSetCredentialsW, RasSetEntryPropertiesW, RASCM_PreSharedKey, RASCREDENTIALSW,
+        RASENTRYW, RASEO2_UsePreSharedKey,
+    };
+    let pbk = wide(&all_users_phonebook());
+    let entry = wide(name);
+    // SAFETY: a zeroed plain structure with its size set, as RasGetEntryPropertiesW expects.
+    let mut e: RASENTRYW = unsafe { std::mem::zeroed() };
+    e.dwSize = std::mem::size_of::<RASENTRYW>() as u32;
+    let mut size = e.dwSize;
+    // SAFETY: valid strings and an entry buffer of `size` bytes; no device information is asked for.
+    let r = unsafe { RasGetEntryPropertiesW(pbk.as_ptr(), entry.as_ptr(), &mut e, &mut size, null_mut(), null_mut()) };
+    if r != 0 {
+        return Err(other(format!("the VPN connection could not be read back ({})", win32(r))));
     }
-    result.map(|_| ())
+    if e.dwfOptions2 & RASEO2_UsePreSharedKey == 0 {
+        e.dwfOptions2 |= RASEO2_UsePreSharedKey;
+        // SAFETY: the entry as read, with one flag more.
+        let r = unsafe { RasSetEntryPropertiesW(pbk.as_ptr(), entry.as_ptr(), &e, e.dwSize, null(), 0) };
+        if r != 0 {
+            return Err(other(format!("the VPN connection could not be set to use a pre-shared key ({})", win32(r))));
+        }
+    }
+    let mut c = RASCREDENTIALSW { dwSize: std::mem::size_of::<RASCREDENTIALSW>() as u32, dwMask: RASCM_PreSharedKey, ..Default::default() };
+    let key: Vec<u16> = psk.expose().encode_utf16().collect();
+    if key.len() >= c.szPassword.len() {
+        return Err(other("the pre-shared key is too long"));
+    }
+    c.szPassword[..key.len()].copy_from_slice(&key);
+    drop(SecretWide(key));
+    // SAFETY: valid strings and structure; FALSE keeps (sets) the key.
+    let r = unsafe { RasSetCredentialsW(pbk.as_ptr(), entry.as_ptr(), &c, 0) };
+    for x in c.szPassword.iter_mut() {
+        // SAFETY: a valid element of the array.
+        unsafe { std::ptr::write_volatile(x, 0) };
+    }
+    if r != 0 {
+        return Err(other(format!("the pre-shared key could not be set ({})", win32(r))));
+    }
+    Ok(())
 }
 
 pub fn vpn_remove(name: &str) -> io::Result<()> {
@@ -759,7 +828,7 @@ pub fn local_user(name: &str) -> io::Result<Option<LocalUser>> {
     }))
 }
 
-pub fn create_admin(name: &str, password: &SecretText) -> io::Result<String> {
+pub fn create_user(name: &str, password: &SecretText) -> io::Result<String> {
     let n = wide(name);
     let mut comment = wide("Managed by IT-Kajigger");
     let pw = SecretWide::new(password);
@@ -780,9 +849,7 @@ pub fn create_admin(name: &str, password: &SecretText) -> io::Result<String> {
     if r != 0 {
         return Err(win32(r));
     }
-    let sid = resolve(&format!(r"{}\{name}", computer()))?.ok_or_else(|| other("the new account is not found"))?;
-    group_change("S-1-5-32-544", &sid, true)?;
-    Ok(sid)
+    resolve(&format!(r"{}\{name}", computer()))?.ok_or_else(|| other("the new account is not found"))
 }
 
 pub fn set_password(name: &str, password: &SecretText) -> io::Result<()> {

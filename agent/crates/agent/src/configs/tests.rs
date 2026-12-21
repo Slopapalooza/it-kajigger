@@ -408,6 +408,9 @@ impl System for Fake {
     fn rename_in_domain(&self, name: &str, user: &str, password: &SecretText) -> Result<(), super::sys::NetError> {
         let mut m = self.s3.borrow_mut();
         m.renames.push((name.into(), user.into(), password.expose().into()));
+        if let Some(e) = &m.rename_error {
+            return Err(e.clone());
+        }
         m.computer.1 = name.to_uppercase();
         Ok(())
     }
@@ -424,7 +427,7 @@ impl System for Fake {
     fn local_user(&self, name: &str) -> io::Result<Option<super::sys::LocalUser>> {
         Ok(self.s3.borrow().users.get(&name.to_lowercase()).cloned())
     }
-    fn create_admin(&self, name: &str, password: &SecretText) -> io::Result<String> {
+    fn create_user(&self, name: &str, password: &SecretText) -> io::Result<String> {
         let mut m = self.s3.borrow_mut();
         let sid = format!("S-1-5-21-1-2-3-{}", 1100 + m.users.len());
         m.users.insert(
@@ -433,7 +436,10 @@ impl System for Fake {
         );
         m.accounts.insert(sid.clone(), format!(r"PC1\{name}"));
         m.passwords.insert(name.to_lowercase(), password.expose().into());
-        m.groups.entry(stage3::ADMINS.into()).or_default().push(sid.clone());
+        if m.create_fails {
+            // Added, but the call reports a failure after it (its SID could not be read).
+            return Err(io::Error::other("the new account is not found"));
+        }
         Ok(sid)
     }
     fn set_password(&self, name: &str, password: &SecretText) -> io::Result<()> {
@@ -505,7 +511,12 @@ impl System for Fake {
     }
     fn firewall_apply(&self, set: &[Value], remove: &[String]) -> io::Result<Vec<(String, String)>> {
         let mut m = self.s3.borrow_mut();
+        let mut errors = Vec::new();
         for n in remove {
+            if m.firewall_fails.contains(n) {
+                errors.push((n.clone(), "access is denied".to_string()));
+                continue;
+            }
             m.rules.remove(n);
         }
         for r in set {
@@ -514,7 +525,21 @@ impl System for Fake {
             m.rules.insert(name, r.clone());
         }
         m.firewall_calls += 1;
-        Ok(Vec::new())
+        Ok(errors)
+    }
+    fn tcp_printer_read(&self, name: &str) -> io::Result<Option<Value>> {
+        Ok(self.s3.borrow().printers.get(&name.to_lowercase()).cloned())
+    }
+    fn tcp_printer_write(&self, spec: &Value) -> io::Result<()> {
+        let mut m = self.s3.borrow_mut();
+        m.printer_writes.push(spec.clone());
+        let name = spec["name"].as_str().unwrap_or("").to_lowercase();
+        m.printers.insert(name, spec.clone());
+        Ok(())
+    }
+    fn tcp_printer_remove(&self, name: &str, _port: &str) -> io::Result<()> {
+        self.s3.borrow_mut().printers.remove(&name.to_lowercase());
+        Ok(())
     }
     fn vpn_read(&self, name: &str) -> io::Result<Option<Value>> {
         Ok(self.s3.borrow().vpns.get(&name.to_lowercase()).cloned())
@@ -623,6 +648,7 @@ impl Rig {
             rotate: std::mem::take(&mut self.rotate),
             server: vec!["203.0.113.10:443".parse().expect("address")],
             agent_exe: r"C:\Program Files\IT-Kajigger\itkj-agent.exe".into(),
+            ..Default::default()
         };
         let outcome =
             engine::run(&permit, &self.fake, &mut self.ledger, &mut persist, items, server, &inputs, self.now);

@@ -16,6 +16,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"kajigger/internal/access"
 	"kajigger/internal/auth"
 	"kajigger/internal/db"
 	"kajigger/internal/httpx"
@@ -113,6 +114,7 @@ func TestConfigurationsStage3(t *testing.T) {
 	m.mountAdminPasswords(r)
 	r.Delete("/devices/{id}/admin-passwords/{pid}", httpx.H(m.deleteAdminPassword))
 	r.Delete("/admin-passwords/{pid}", httpx.H(m.deleteAdminPassword))
+	r.Patch("/devices/{id}", httpx.H(m.updateDevice))
 	var lastBody string
 	call := func(method, path string, body any) (int, map[string]any) {
 		t.Helper()
@@ -256,11 +258,21 @@ func TestConfigurationsStage3(t *testing.T) {
 		data, _ := json.Marshal(map[string]any{"items": items})
 		mustDo(t, m.ingestConfigurations(ctx, c, data))
 	}
-	refusedKey := func(detail string) []any {
-		return []any{map[string]any{"key": "domain:join", "state": "failed", "detail": detail, "reason": "credentials_refused"}}
+	refusedKey := func(detail string, version int) []any {
+		k := map[string]any{"key": "domain:join", "state": "failed", "detail": detail, "reason": "credentials_refused"}
+		if version > 0 {
+			k["secret_version"] = version
+		}
+		return []any{k}
+	}
+	// A refusal that names no secret_version is ignored: it can't say which password the domain refused.
+	report(connA, map[string]any{"id": joinPart, "configuration_id": joinID, "revision": 1, "type": "domain_join", "state": "failed",
+		"keys": refusedKey("no version", 0)})
+	if f := ask(connB, joinPart, 1); f["values"] == nil {
+		t.Fatalf("a refusal without a version locked the password: %v", f)
 	}
 	report(connA, map[string]any{"id": joinPart, "configuration_id": joinID, "revision": 1, "type": "domain_join", "state": "failed",
-		"detail": "the domain refused the sign-in (1326)", "keys": refusedKey("logon failure (1326)")})
+		"detail": "the domain refused the sign-in (1326)", "keys": refusedKey("logon failure (1326)", 1)})
 	if f := ask(connB, joinPart, 1); f["error"] != cfgCredentialsRefused {
 		t.Fatalf("after the refusal: %v", f)
 	}
@@ -281,14 +293,15 @@ func TestConfigurationsStage3(t *testing.T) {
 	if f := ask(connB, joinPart, 2); f["values"].(map[string]any)["password"] != "Join-pass-2" {
 		t.Fatalf("new password reaches devices: %v", f)
 	}
-	// A late report from device A, which last got version 1, never locks out version 2.
-	report(connA, map[string]any{"id": joinPart, "revision": 2, "type": "domain_join", "state": "failed", "keys": refusedKey("late")})
+	// A late report from device A, which tried version 1, never locks out version 2.
+	report(connA, map[string]any{"id": joinPart, "revision": 2, "type": "domain_join", "state": "failed", "keys": refusedKey("late", 1)})
 	if f := ask(connB, joinPart, 2); f["values"] == nil {
 		t.Fatalf("late report locked out the new password: %v", f)
 	}
 	// A rename on a joined device uses the bundle's join part; its refusal locks the join password too.
 	report(connB, map[string]any{"id": namePart, "revision": 2, "type": "device_name", "state": "failed",
-		"keys": []any{map[string]any{"key": "device:name", "state": "failed", "detail": "account locked out (1909)", "reason": "credentials_refused"}}})
+		"keys": []any{map[string]any{"key": "device:name", "state": "failed", "detail": "account locked out (1909)", "reason": "credentials_refused",
+			"secret_version": 2}}})
 	if f := ask(connA, joinPart, 2); f["error"] != cfgCredentialsRefused {
 		t.Fatalf("after the rename's refusal: %v", f)
 	}
@@ -296,6 +309,35 @@ func TestConfigurationsStage3(t *testing.T) {
 	mustDo(t, a.DB.QueryRow(ctx, `select refused_device_id from configuration_parts where id = $1`, joinPart).Scan(&refusedBy))
 	if refusedBy != devB {
 		t.Fatalf("refused by %d, want device B", refusedBy)
+	}
+	// Fixing the cause ends the refusal: entering the same password again (the account was unlocked), or changing the
+	// join account without a new password. Each gives a new secret_version, so devices try again.
+	clearedAt := func(version int) {
+		t.Helper()
+		if code != 200 || partsOf(res)[0]["credentials_refused"] != nil || partsOf(res)[0]["secret_version"] != float64(version) {
+			t.Fatalf("refusal not cleared at version %d: %d %s", version, code, lastBody)
+		}
+		m.policies.clear()
+		if f := ask(connA, joinPart, version); f["values"] == nil {
+			t.Fatalf("version %d still refused: %v", version, f)
+		}
+	}
+	code, res = call("PATCH", fmt.Sprintf("/configurations/%d", joinID), map[string]any{"parts": []any{join, name, adminPw}})
+	clearedAt(3)
+	report(connA, map[string]any{"id": joinPart, "revision": 3, "type": "domain_join", "state": "failed", "keys": refusedKey("again", 3)})
+	if f := ask(connB, joinPart, 3); f["error"] != cfgCredentialsRefused {
+		t.Fatalf("refusal of version 3: %v", f)
+	}
+	joinSettings := join["settings"].(map[string]any)
+	joinSettings["username"] = `CORP\svc-join2`
+	delete(join, "secrets")
+	code, res = call("PATCH", fmt.Sprintf("/configurations/%d", joinID), map[string]any{"parts": []any{join, name, adminPw}})
+	clearedAt(4)
+	// An unchanged join part keeps its version.
+	code, res = call("PATCH", fmt.Sprintf("/configurations/%d", joinID), map[string]any{"description": "unchanged join part",
+		"parts": []any{join, name, adminPw}})
+	if code != 200 || partsOf(res)[0]["secret_version"] != float64(4) {
+		t.Fatalf("unchanged join part: %d %s", code, lastBody)
 	}
 
 	// ---- A restart a configuration scheduled (reboot_initiated with source configuration, 16.18).
@@ -479,6 +521,58 @@ func TestConfigurationsStage3(t *testing.T) {
 	if f := escrow(connA, "55555555-5555-4555-8555-555555555555", p1, acct); f["stored"] != false || f["error"] != "not assigned to this device" {
 		t.Fatalf("escrow after removal: %v", f)
 	}
+
+	// ---- A device moved to another client takes its passwords along: the old client's technicians no longer find or
+	// reveal them.
+	var moved int64
+	mustDo(t, a.DB.QueryRow(ctx, `select id from admin_passwords where device_id = $1 order by id limit 1`, devA).Scan(&moved))
+	limited := &auth.User{ID: userID, Name: "Stage3 limited", Perms: map[string]bool{"devices.view": true, "credentials.reveal": true},
+		ClientIDs: []int64{clientA}}
+	lr := chi.NewRouter()
+	lr.Use(func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			next.ServeHTTP(w, req.WithContext(auth.WithUser(req.Context(), limited)))
+		})
+	})
+	lr.Route("/api/v1/rmm", func(r chi.Router) {
+		r.Use(access.Middleware(a.DB))
+		m.mountAdminPasswords(r)
+	})
+	asLimited := func(method, path string) (int, string) {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(method, "/api/v1/rmm"+path, strings.NewReader(""))
+		req.ContentLength = 0
+		lr.ServeHTTP(rec, req)
+		return rec.Code, rec.Body.String()
+	}
+	if code, body := asLimited("POST", fmt.Sprintf("/admin-passwords/%d/reveal", moved)); code != 200 {
+		t.Fatalf("client A technician before the move: %d %s", code, body)
+	}
+	moveTo := func(client int64) {
+		t.Helper()
+		if code, _ := call("PATCH", fmt.Sprintf("/devices/%d", devA), map[string]any{"client_id": client}); code != 200 {
+			t.Fatalf("move device A to %d: %d %s", client, code, lastBody)
+		}
+		var stale int
+		mustDo(t, a.DB.QueryRow(ctx, `select count(*) from admin_passwords where device_id = $1 and client_id is distinct from $2`,
+			devA, client).Scan(&stale))
+		if stale != 0 {
+			t.Fatalf("%d passwords kept the old client", stale)
+		}
+	}
+	moveTo(clientB)
+	if code, body := asLimited("POST", fmt.Sprintf("/admin-passwords/%d/reveal", moved)); code != 403 || strings.Contains(body, "password\":") {
+		t.Fatalf("client A technician after the move: %d %s", code, body)
+	}
+	if code, body := asLimited("GET", "/admin-passwords?q=S3-A-"+stamp); code != 200 || !strings.Contains(body, `"total":0`) {
+		t.Fatalf("client A technician's list after the move: %d %s", code, body)
+	}
+	// A row the device update missed (written before the move) still follows the live device's client.
+	mustExec(t, ctx, a.DB, `update admin_passwords set client_id = $2 where id = $1`, moved, clientA)
+	if code, _ := asLimited("POST", fmt.Sprintf("/admin-passwords/%d/reveal", moved)); code != 403 {
+		t.Fatalf("stale client on the row: %d", code)
+	}
+	moveTo(clientA)
 
 	// ---- Passwords outlive the device record, as recovery keys do: found by name, revealed, and deleted by their own id.
 	var left int64

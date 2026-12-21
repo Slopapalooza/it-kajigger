@@ -486,7 +486,9 @@ var recordRoutes = compileRecords([]struct {
 	{"/rmm/backups/{id}/**", `select client_id from backup_monitors where id = $1`, false},
 	{"/rmm/backup-unmatched/{id}/**", `select client_id from backup_unmatched where id = $1`, false},
 	{"/rmm/recovery-keys/{id}/**", `select client_id from recovery_keys where id = $1`, false},
-	{"/rmm/admin-passwords/{id}/**", `select client_id from admin_passwords where id = $1`, false},
+	// The live device's client first: a device moved to another client takes its passwords along.
+	{"/rmm/admin-passwords/{id}/**", `select coalesce(d.client_id, p.client_id) from admin_passwords p left join devices d on d.id = p.device_id
+		where p.id = $1`, false},
 	// The id is compared as the type the handler parses it to, so every spelling the handler accepts ("ABCD..." for a
 	// UUID, "007" for a number) finds the same record here. A text comparison would miss those spellings, and a
 	// record that is not found is left to the handler, which would then serve it unchecked.

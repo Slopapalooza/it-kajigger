@@ -75,9 +75,10 @@ pub trait Secrets {
     }
     /// Sends a rotation's outcome (live only; resent at each pass until acknowledged).
     fn send_set(&self, _message: &kajigger_common::configs::AdminPasswordSet) {}
-    /// Whether the agent still reaches the server within this long (16.27); `true` when it was not connected before.
-    fn connection_holds(&self, _within: std::time::Duration) -> bool {
-        true
+    /// Whether the agent reaches the server with a fresh connection (a new TCP and TLS handshake, not the live
+    /// connection, which can look up for 90 seconds after packets stop) within this long (16.27).
+    fn reaches_server(&self, _within: std::time::Duration) -> bool {
+        false
     }
 }
 
@@ -139,8 +140,11 @@ pub struct Inputs {
     pub set_acks: BTreeSet<(i64, String)>,
     /// `admin_password_rotate` since the last pass, by item.
     pub rotate: BTreeSet<i64>,
-    /// Where the agent's connection goes (the server's addresses and port), for the firewall check (16.27).
+    /// Where the agent's connection goes (the server's addresses and port, TCP), for the firewall check (16.27).
     pub server: Vec<std::net::SocketAddr>,
+    /// ITKJ Remote's rendezvous and relay servers (TCP) and rendezvous server (UDP) while remote control is on.
+    pub remote_tcp: Vec<std::net::SocketAddr>,
+    pub remote_udp: Vec<std::net::SocketAddr>,
     /// The agent's own executable.
     pub agent_exe: String,
 }
@@ -190,7 +194,8 @@ struct Status {
     /// The item applies to user profiles but none exists yet.
     no_users: bool,
     /// Per key, a fixed word for the server (16.34).
-    reasons: BTreeMap<String, String>,
+    /// Key → the reason word and the `secret_version` it concerns (16.34).
+    reasons: BTreeMap<String, (String, Option<i64>)>,
     /// `admin_password` items (16.21).
     rotation: Option<kajigger_common::configs::RotationReport>,
 }
@@ -1835,7 +1840,8 @@ impl Pass<'_> {
                         *state
                     },
                     detail: clean_text(detail, MAX_DETAIL_CHARS, false),
-                    reason: status.reasons.get(k).cloned(),
+                    reason: status.reasons.get(k).map(|r| r.0.clone()),
+                    secret_version: status.reasons.get(k).and_then(|r| r.1),
                 })
                 .collect();
             // Taskbar values are reported per user; their keys only when contested.
@@ -1846,6 +1852,7 @@ impl Pass<'_> {
                         state: ItemState::Contested,
                         detail: String::new(),
                         reason: None,
+                        secret_version: None,
                     });
                 }
             }

@@ -754,7 +754,8 @@ impl PrintersSettings {
 }
 
 fn printer_name_ok(n: &str) -> bool {
-    (1..=100).contains(&n.chars().count()) && !n.chars().any(|c| c.is_control() || "\\,!".contains(c))
+    // `*?[]` too: the printer cmdlets read them as wildcards.
+    (1..=100).contains(&n.chars().count()) && !n.chars().any(|c| c.is_control() || "\\,!*?[]".contains(c))
 }
 
 pub(super) fn parse_printers(s: &Map<String, Value>) -> Result<PrintersSettings, String> {
@@ -782,7 +783,7 @@ pub(super) fn parse_printers(s: &Map<String, Value>) -> Result<PrintersSettings,
         )?;
         let name = text(p, "name")?.ok_or_else(|| format!("{at}name is missing"))?;
         if !printer_name_ok(&name) {
-            return Err(format!("{at}name must be 1 to 100 characters without \\ , or !"));
+            return Err(format!("{at}name must be 1 to 100 characters without \\ , ! * ? [ or ]"));
         }
         if tcpip.iter().any(|x| x.name.eq_ignore_ascii_case(&name)) {
             return Err(format!("printer {} is listed twice", short(&name)));
@@ -1331,8 +1332,9 @@ pub(super) fn parse_vpn(s: &Map<String, Value>) -> Result<VpnSettings, String> {
         "",
     )?;
     let name = text(s, "name")?.ok_or("name is missing")?;
-    if name.is_empty() || name.chars().count() > 100 || name.chars().any(|c| c.is_control() || "\\/:*?\"<>|".contains(c)) {
-        return Err("name must be 1 to 100 characters without \\ / : * ? \" < > |".into());
+    // `[]` too: the VPN cmdlets read `*?[]` in a name as wildcards.
+    if name.is_empty() || name.chars().count() > 100 || name.chars().any(|c| c.is_control() || "\\/:*?\"<>|[]".contains(c)) {
+        return Err("name must be 1 to 100 characters without \\ / : * ? \" < > | [ or ]".into());
     }
     let server = text(s, "server")?.ok_or("server is missing")?;
     if !host_ok(&server) {
@@ -1686,7 +1688,12 @@ pub fn user_typed3(path: &str, name: Option<&str>) -> Option<&'static str> {
 /// Stage 3 places no configuration writes as registry values (16.18), with why.
 pub fn never_written3(path: &str, name: Option<&str>, user: bool) -> Option<String> {
     if user {
-        return None;
+        // A user's own certificate stores: trusted roots planted there bypass the certificates type.
+        const USER_KEYS: &[&str] = &[r"Software\Microsoft\SystemCertificates", r"Software\Policies\Microsoft\SystemCertificates"];
+        return USER_KEYS
+            .iter()
+            .find(|k| under(path, k))
+            .map(|k| format!("{k} is never written by configurations: the certificate stores"));
     }
     const KEYS: &[(&str, &str)] = &[
         (r"SOFTWARE\Microsoft\SystemCertificates", "the certificate stores: use the certificates type"),
@@ -1903,5 +1910,11 @@ mod tests {
         assert!(never_written3(RDP_TCP, Some("PortNumber"), false).is_some());
         assert!(never_written3(r"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters", Some("NV Hostname"), false).is_some());
         assert!(never_written3(r"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters", Some("EnableICMPRedirect"), false).is_none());
+        // The user's own certificate stores, through a registry part too.
+        for p in [r"Software\Microsoft\SystemCertificates\Root\Certificates\AB12", r"software\policies\microsoft\systemcertificates"] {
+            assert!(never_written3(p, Some("Blob"), true).is_some(), "{p}");
+            assert!(super::super::registry_refused(p, Some("Blob"), true).is_some(), "{p}");
+        }
+        assert!(super::super::registry_refused(r"Software\Acme", Some("Server"), true).is_none());
     }
 }

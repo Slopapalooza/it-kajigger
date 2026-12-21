@@ -670,9 +670,9 @@ impl System for Windows {
         win3::local_user(name)
     }
 
-    fn create_admin(&self, name: &str, password: &SecretText) -> io::Result<String> {
+    fn create_user(&self, name: &str, password: &SecretText) -> io::Result<String> {
         refuse_jit(name)?;
-        win3::create_admin(name, password)
+        win3::create_user(name, password)
     }
 
     fn set_password(&self, name: &str, password: &SecretText) -> io::Result<()> {
@@ -794,7 +794,7 @@ impl System for Windows {
     }
 
     fn user_sessions(&self) -> usize {
-        crate::platform::win::user_sessions().into_iter().filter(|s| s.active).count()
+        crate::platform::win::user_sessions().len()
     }
 }
 

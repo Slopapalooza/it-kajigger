@@ -439,6 +439,11 @@ function partsOf(body: Record<string, any>, current: Part[]): { parts: Part[]; s
     if (!need) part.has_password = false;
     else if (given) { part.has_password = true; part.secret_version++; part.refused = null; secretChanged.add(part.id); }
     else if (!part.has_password) throw new DemoError(400, `parts: ${partLabel(p)}: secrets.${need}: required`, "invalid");
+    // As the server: a new domain or user name also lets devices retry a refused join password.
+    if (old?.type === "domain_join" && part.refused && (old.settings.domain !== p.settings?.domain || old.settings.username !== p.settings?.username)) {
+      part.refused = null;
+      part.secret_version++;
+    }
     return part;
   });
   return { parts, secretChanged };

@@ -205,6 +205,9 @@ func TestStage3Refusals(t *testing.T) {
 		{"domain_join", `{"domain": "corp.example", "username": "CORP\\j", "password": "x"}`, "settings"},
 		{"device_name", `{"pattern": "{client}-{serial:6}", "client_code": "ACME"}`, "settings.client_code"},
 		{"device_name", `{"pattern": "{serial:16}"}`, "settings.pattern"},
+		{"device_name", `{"pattern": "PC-{serial:+5}"}`, "settings.pattern"},
+		{"device_name", `{"pattern": "PC-{serial: 5}"}`, "settings.pattern"},
+		{"device_name", `{"pattern": "PC-{serial:0}"}`, "settings.pattern"},
 		{"device_name", `{"pattern": "{name}"}`, "settings.pattern"},
 		{"device_name", `{"pattern": "PC_{serial}"}`, "settings.pattern"},
 		{"device_name", `{"pattern": "-{serial}"}`, "settings.pattern"},
@@ -246,6 +249,9 @@ func TestStage3Refusals(t *testing.T) {
 		{"printers", `{}`, "settings"},
 		{"printers", `{"shared": [{"path": "\\\\p\\a,b"}]}`, "settings.shared[0].path"},
 		{"printers", `{"shared": [{"path": "\\\\p\\a\\b"}]}`, "settings.shared[0].path"},
+		{"printers", `{"shared": [{"path": "\\\\p\\Acc*"}]}`, "settings.shared[0].path"},
+		{"printers", `{"shared": [{"path": "\\\\p\\Acc?"}]}`, "settings.shared[0].path"},
+		{"printers", `{"tcpip": [{"name": "Lab[1]", "address": "a.example", "protocol": "raw"}]}`, "settings.tcpip[0].name"},
 		{"printers", `{"tcpip": [{"name": "A", "address": "a.example", "protocol": "lpr"}]}`, "settings.tcpip[0].queue"},
 		{"printers", `{"tcpip": [{"name": "A", "address": "a.example", "protocol": "raw", "queue": "x"}]}`, "settings.tcpip[0].queue"},
 		{"printers", `{"tcpip": [{"name": "A", "address": "a.example", "protocol": "raw", "tls": true}]}`, "settings.tcpip[0].tls"},
@@ -288,6 +294,10 @@ func TestStage3Refusals(t *testing.T) {
 		{"firewall_rules", `{"rules": [{"name": "A", "direction": "in", "action": "allow", "protocol": "gre"}]}`, "settings.rules[0].protocol"},
 		{"firewall_rules", `{"rules": [{"name": "A", "direction": "in", "action": "allow", "local_ports": ["80"]}]}`, "settings.rules[0].local_ports"},
 		{"firewall_rules", `{"rules": [{"name": "A", "direction": "in", "action": "allow", "protocol": "tcp", "local_ports": ["90-80"]}]}`,
+			"settings.rules[0].local_ports[0]"},
+		{"firewall_rules", `{"rules": [{"name": "A", "direction": "in", "action": "allow", "protocol": "tcp", "local_ports": ["+80"]}]}`,
+			"settings.rules[0].local_ports[0]"},
+		{"firewall_rules", `{"rules": [{"name": "A", "direction": "in", "action": "allow", "protocol": "tcp", "local_ports": ["80-+90"]}]}`,
 			"settings.rules[0].local_ports[0]"},
 		{"firewall_rules", `{"rules": [{"name": "A", "direction": "in", "action": "allow", "remote_addresses": ["10.0.0.0/33"]}]}`,
 			"settings.rules[0].remote_addresses[0]"},
@@ -481,6 +491,10 @@ func TestStage3RegistryPlaces(t *testing.T) {
 		{"machine", `SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp`, "UserAuthentication", "use the remote_desktop type"},
 		{"machine", `SOFTWARE\Policies\Microsoft\OneDrive`, "KFMSilentOptIn", "use the onedrive type"},
 		{"user", `Software\Policies\Microsoft\Office\16.0\Excel\Security`, "VBAWarnings", "use the office type"},
+		{"user", `Software\Policies\Microsoft\Office\16.0\Outlook\Security`, "VBAWarnings", ""},
+		{"user", `Software\Policies\Microsoft\Office\16.0\Access\Security\ProtectedView`, "DisableAttachmentsInPV", ""},
+		{"user", `Software\Microsoft\SystemCertificates\Root\Certificates\ab`, "Blob", "never written"},
+		{"user", `Software\Policies\Microsoft\SystemCertificates\Root`, "x", "never written"},
 		{"user", `Software\Policies\Microsoft\Office\16.0\Word\Security\ProtectedView`, "DisableAttachmentsInPV", "use the office type"},
 		{"machine", `SOFTWARE\Policies\Microsoft\Office\16.0\Common\OfficeUpdate`, "UpdateBranch", "use the office type"},
 		{"machine", `SOFTWARE\Policies\Microsoft\OneDrive`, "DisablePersonalSync", ""},
@@ -499,13 +513,14 @@ func TestStage3RegistryPlaces(t *testing.T) {
 func TestStage3Reports(t *testing.T) {
 	var it cfgReportItem
 	_ = json.Unmarshal([]byte(`{"id": 75, "revision": 1, "type": "domain_join", "state": "failed",
-		"keys": [{"key": "domain:join", "state": "failed", "detail": "the domain refused (1326)", "reason": "credentials_refused"},
+		"keys": [{"key": "domain:join", "state": "failed", "detail": "no version", "reason": "credentials_refused"},
+			{"key": "domain:join", "state": "failed", "detail": "the domain refused (1326)", "reason": "credentials_refused", "secret_version": 3},
 			{"key": "x", "state": "waiting_network", "reason": "something_else"}],
 		"rotation": {"account": "PC01\\itkj-admin", "sid": "S-1-5-21-1-2-3-1004", "rotated_at": "2026-12-01T10:00:00Z", "due_at": null,
 			"password": "never"}}`), &it)
 	it, keys, _, ok := cleanReportItem(it)
-	if !ok || it.credentialRefused != "the domain refused (1326)" || keys[0]["reason"] != "credentials_refused" || keys[1]["reason"] != nil ||
-		keys[1]["state"] != "waiting_network" {
+	if !ok || it.credentialRefused != "the domain refused (1326)" || it.credentialRefusedVersion != 3 || keys[0]["reason"] != "credentials_refused" ||
+		keys[0]["secret_version"] != nil || keys[1]["secret_version"] != 3 || keys[2]["reason"] != nil || keys[2]["state"] != "waiting_network" {
 		t.Fatalf("keys %v %+v", keys, it)
 	}
 	if toJSON(it.rotation) != `{"account":"PC01\\itkj-admin","due_at":null,"rotated_at":"2026-12-01T10:00:00Z","sid":"S-1-5-21-1-2-3-1004"}` {

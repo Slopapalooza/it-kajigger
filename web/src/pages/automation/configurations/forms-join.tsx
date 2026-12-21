@@ -90,7 +90,8 @@ function DomainJoinFields({ draft: d, set, problems, stored }: PartFieldsProps<D
       <RestartFields r={d.restart} onChange={(restart) => patch({ restart })} problems={problems} what="joining the domain" />
       <p className="text-[12.5px] text-ink-500">
         Devices joined to another domain or to Entra ID, domain controllers, and Windows Home are left alone. A failed join waits an hour before the
-        next try, doubling up to a day, and a password the domain refuses is not tried on other devices, so the account is not locked out.
+        next try, doubling up to a day. A password the domain refuses is not tried on other devices, so the account is not locked out: fix the
+        cause (password, user name, or a locked or disabled account), then save the password again, even unchanged, to let devices retry.
       </p>
     </div>
   );

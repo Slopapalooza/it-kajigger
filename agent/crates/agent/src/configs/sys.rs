@@ -319,9 +319,9 @@ pub trait System {
     fn local_user(&self, _name: &str) -> io::Result<Option<LocalUser>> {
         Err(unsupported())
     }
-    /// Creates a local administrator account with this password (`NetUserAdd` level 1), then adds it to
-    /// Administrators. Returns its SID.
-    fn create_admin(&self, _name: &str, _password: &SecretText) -> io::Result<String> {
+    /// Creates a local account with this password (`NetUserAdd` level 1) and returns its SID. Adding it to
+    /// Administrators is a separate step (`group_add`), so the account counts as created as soon as it exists.
+    fn create_user(&self, _name: &str, _password: &SecretText) -> io::Result<String> {
         Err(unsupported())
     }
     /// Sets a local account's password (`NetUserSetInfo` level 1003).

@@ -12,11 +12,16 @@ import { RadioCards } from "../library/parts";
 import type { BundleRoot, PartDef, PartFieldsProps, Problems } from "./forms";
 
 type Store = (typeof CERT_STORES)[number]["value"];
-/** `original`: the stored data this certificate was read from (null for a new one), so a stored root needs no new confirmation. */
-type CertDraft = { uid: string; store: Store; name: string; data: string; original: string | null; confirmed: boolean; fileError: string | null };
+/**
+ * `original` and `originalStore`: the stored data and store this certificate was read from (null for a new one), so a
+ * stored root needs no new confirmation, while new data or a certificate moved into Trusted root does.
+ */
+type CertDraft = {
+  uid: string; store: Store; name: string; data: string; original: string | null; originalStore: Store | null; confirmed: boolean; fileError: string | null;
+};
 export type CertificatesDraft = { certs: CertDraft[] };
 
-const blankCert = (): CertDraft => ({ uid: randomId("cert-"), store: "root", name: "", data: "", original: null, confirmed: false, fileError: null });
+const blankCert = (): CertDraft => ({ uid: randomId("cert-"), store: "root", name: "", data: "", original: null, originalStore: null, confirmed: false, fileError: null });
 
 /** The first CN of a distinguished name, or the whole name. */
 const commonName = (dn: string) => /(?:^|, )CN=([^,]+)/.exec(dn)?.[1] ?? dn;
@@ -54,11 +59,14 @@ export function rootsOf(d: CertificatesDraft): BundleRoot[] {
   });
 }
 
+/** A trusted root that is new, has new data, or was moved here from another store: it needs the confirmation. */
+const rootChanged = (c: CertDraft) => c.store === "root" && (c.data !== c.original || c.store !== c.originalStore);
+
 function CertCard({ c, onChange, onRemove, problems }: { c: CertDraft; onChange: (c: CertDraft) => void; onRemove: () => void; problems: Problems }) {
   const file = useRef<HTMLInputElement>(null);
   const r = readOf(c);
   const info = r.info;
-  const changed = c.data !== c.original;
+  const changed = rootChanged(c);
   const soon = info && info.notAfter.getTime() - Date.now() < 90 * 86_400_000;
   const pick = async (f: File | undefined) => {
     if (!f) return;
@@ -146,7 +154,7 @@ export const certificatesDef: PartDef<CertificatesDraft> = {
   blank: () => ({ certs: [blankCert()] }),
   draftOf: (s) => ({
     certs: ((s.certificates ?? []) as { store: Store; name?: string; data: string }[]).map((c) => ({
-      uid: randomId("cert-"), store: c.store, name: c.name ?? "", data: c.data, original: c.data, confirmed: true, fileError: null,
+      uid: randomId("cert-"), store: c.store, name: c.name ?? "", data: c.data, original: c.data, originalStore: c.store, confirmed: true, fileError: null,
     })),
   }),
   settingsOf: (d) => ({
@@ -172,7 +180,7 @@ export const certificatesDef: PartDef<CertificatesDraft> = {
       else if (r.info && seen.has(r.info.thumbprint)) out[`cert-${c.uid}`] = "This certificate is in the list twice.";
       if (r.info) seen.add(r.info.thumbprint);
       if (c.name && /[\u0000-\u001f\u007f]/.test(c.name)) out[`cert-${c.uid}`] = "The name cannot hold control characters.";
-      if (c.store === "root" && c.data !== c.original && !c.confirmed && r.info) out[`confirm-${c.uid}`] = "Confirm that these devices should trust this root.";
+      if (rootChanged(c) && !c.confirmed && r.info) out[`confirm-${c.uid}`] = "Confirm that these devices should trust this root.";
     }
     return out;
   },

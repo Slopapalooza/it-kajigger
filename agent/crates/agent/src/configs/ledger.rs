@@ -236,6 +236,9 @@ pub enum RotationPhase {
     Escrowing,
     /// Stored by the server; the agent may or may not have set it.
     Escrowed,
+    /// Stored by the server, and the account is being created with it: once the account exists, it has this
+    /// password.
+    Creating,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -324,6 +327,9 @@ pub struct NameRecord {
     pub done: bool,
     #[serde(default)]
     pub backoff: Option<Backoff>,
+    /// The `secret_version` of the join part last tried for a rename in the domain (16.20).
+    #[serde(default)]
+    pub join_secret: i64,
 }
 
 /// A restart that parts wait for (16.18).
@@ -404,9 +410,12 @@ pub struct Ledger {
     pub restart: Option<RestartWait>,
     /// Default printers set per part: the revision and the users done (16.24).
     pub default_printers: BTreeMap<i64, (i64, BTreeSet<String>)>,
-    /// Outbound block rules removed again because the agent lost its connection: rule name → the part's revision.
-    /// Not added again until the part changes (16.27).
-    pub firewall_rolled_back: BTreeMap<String, i64>,
+    /// Outbound block rules removed again (the agent could not reach the server after adding them, or stopped
+    /// before it checked): rule name → the part's revision and why. Not added again until the part changes (16.27).
+    pub firewall_rolled_back: BTreeMap<String, (i64, String)>,
+    /// Outbound block rules added but not yet seen to leave the agent's connection alone: rule name → (part, key,
+    /// revision). Written before the rules are added; one still here when a pass starts is removed (16.27).
+    pub firewall_unverified: BTreeMap<String, (i64, String, i64)>,
 }
 
 impl Ledger {

@@ -567,7 +567,19 @@ func applyParts(cur []cfgPart, in []cfgPartInput) ([]cfgPart, error) {
 		if len(partSecretsNeeded(p.Type, p.Settings)) == 0 {
 			next = map[string]string{}
 		}
-		if !mapsEqual(p.Secrets, next) {
+		// A domain join part whose password is entered (even the same one again) or whose domain or join account changes
+		// gets a new secret_version: that ends a domain's refusal of it (16.33) and has devices try again.
+		rejoin := false
+		if p.Type == "domain_join" && old != nil {
+			if v := pi.Secrets["password"]; v != nil && *v != "" {
+				rejoin = true
+			}
+			if !strings.EqualFold(fmt.Sprint(old.Settings["domain"]), fmt.Sprint(p.Settings["domain"])) ||
+				fmt.Sprint(old.Settings["username"]) != fmt.Sprint(p.Settings["username"]) {
+				rejoin = true
+			}
+		}
+		if rejoin || !mapsEqual(p.Secrets, next) {
 			p.SecretChanged = true
 			p.SecretVersion++
 		}

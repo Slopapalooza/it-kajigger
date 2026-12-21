@@ -3359,13 +3359,14 @@ what is new.
   - `message` (1 to 200 characters, no control characters; the default above): with `at_time`, users signed in
     then are shown it with 15 minutes' notice (`shutdown.exe /r /t 900 /d p:2:4 /c <message>`: reason "operating
     system: reconfiguration (planned)"); after the grace period their programs are closed. With `when_idle` nobody
-    is signed in, and the delay is 60 seconds.
+    is signed in, and the delay is 60 seconds; 40 seconds in, the agent looks again, and if someone signed in
+    meanwhile it calls the restart off (`shutdown.exe /a`), sends no event, and waits for the next idle check.
   - No restart while an agent job runs or an agent update waits for its restart helper; it is tried again 5
     minutes later.
   - One restart serves every part that waits for one. When several such parts choose differently, the strongest
     (first in `items`) of those not set to `none` decides.
   - The restart is reported with the existing `reboot_initiated` event (section 2.1), whose message names the
-    parts. The restart decision is checked each pass and each 5 minutes; the ledger records the boot (16.5) at which
+    parts (with `when_idle`, once the second look found nobody signed in). The restart decision is checked each pass and each 5 minutes; the ledger records the boot (16.5) at which
     the wait began, so an agent restart in between changes nothing.
 - **Secrets.** `domain_join` has the secret `password` and `vpn` the secret `psk` (L2TP only). Both use 16.33 with
   `secret_version`. The join password is never kept: it is asked for at each join or rename attempt and dropped
@@ -3377,6 +3378,7 @@ what is new.
   | Place (machine unless said) | Why |
   |---|---|
   | `SOFTWARE\Microsoft\SystemCertificates`, `SOFTWARE\Policies\Microsoft\SystemCertificates`, `SOFTWARE\Microsoft\EnterpriseCertificates` and everything below them | The certificate stores; `certificates` (16.25) writes them through the certificate API, and a root written here would be trusted without its checks |
+  | User hive: `Software\Microsoft\SystemCertificates` and `Software\Policies\Microsoft\SystemCertificates` and everything below them | The user's certificate stores: a root planted there is trusted for that user, around `certificates` |
   | `SYSTEM\CurrentControlSet\Control\ComputerName` and everything below it; `SYSTEM\CurrentControlSet\Services\Tcpip\Parameters` values `Hostname`, `NV Hostname`, `Domain`, `NV Domain` | The device's name and domain: `device_name` (16.20) and `domain_join` (16.19) |
   | `SYSTEM\CurrentControlSet\Control\Print\Connections` and everything below it | Per-machine printer connections (16.24) |
   | `SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp` value `PortNumber` | The Remote Desktop port is never changed (16.30) |
@@ -3443,7 +3445,8 @@ what is new.
   is at least 15 minutes old. So a wrong password never runs into the domain's lockout threshold from one device.
 - **Refused credentials, across devices.** When the domain refuses the join account's sign-in (`ERROR_LOGON_FAILURE`
   1326, `ERROR_ACCOUNT_LOCKED_OUT` 1909, `ERROR_PASSWORD_EXPIRED` 1330, `ERROR_ACCOUNT_DISABLED` 1331,
-  `ERROR_ACCOUNT_RESTRICTION` 1327), the key carries `reason: "credentials_refused"` (16.34). The server then
+  `ERROR_ACCOUNT_RESTRICTION` 1327), the key carries `reason: "credentials_refused"` and `secret_version`, the
+  version whose password was tried (16.34). The server then
   answers no more secret requests for that part and `secret_version` (`error: "the join account's sign-in was
   refused on another device; enter the password again"`) until the secret changes. So a wrong password reaches
   the domain controller once for the whole fleet, not once per device.
@@ -3502,7 +3505,8 @@ what is new.
   `domain` is the domain the device is joined to. It then calls `NetRenameMachineInDomain(NULL, name, username,
   password, NETSETUP_ACCT_CREATE)` with that part's `username` and its `password`, asked for with that part's
   `item_id` and `secret_version` (16.33) and dropped right after the call; its backoff and refused-credential
-  rules apply here too. Without such a part: `not_applicable` (`this device is joined to corp.example; renaming it
+  rules apply here too (the key `device:name` carries `reason: "credentials_refused"` with that part's
+  `secret_version`), and a new `secret_version` of that part ends the backoff at once. Without such a part: `not_applicable` (`this device is joined to corp.example; renaming it
   needs a domain join part for corp.example in this bundle`). Why: the join account already exists for this
   purpose, has been chosen by the technician for these devices, and created their accounts (so it may rename them),
   while a second credential just for renaming would be one more secret on every device.
@@ -3533,7 +3537,9 @@ what is new.
   cryptography library, the same one that checks signatures, with rejection sampling so every character is equally likely), from `ABCDEFGHJKLMNPQRSTUVWXYZ`,
   `abcdefghijkmnopqrstuvwxyz`, `23456789`, and `!#%+-=?@_` (no look-alike characters), with at least one of each
   group and never containing the account's name (case ignored), so Windows' complexity rule always accepts it. It
-  is held only in memory, in a zeroizing buffer, and never in the ledger, the outbox, logs, events, or the report.
+  is held only in memory, in a zeroizing buffer, and never in the ledger, the outbox, logs, events, or the report;
+  the `admin_password_escrow` frame's JSON text, and each queued copy of the message, are wiped once sent or
+  dropped (the WebSocket and TLS libraries' own write buffers are not).
 - **Escrow first, then set.** A rotation goes:
   1. The agent writes to the ledger that rotation `<uuid>` begins (phase `escrowing`), with no password.
   2. It sends `admin_password_escrow` (16.35) over the live connection and repeats it every 20 seconds until the
@@ -3543,8 +3549,10 @@ what is new.
      it again, as for BitLocker, section 2.2): the ledger moves to phase `escrowed`. No answer, or `stored: false`:
      the rotation is dropped, nothing on the device changed, and it is tried again after 15 minutes, doubling up to
      6 hours (`failed`, `detail` saying why and when).
-  4. The agent sets the password (`NetUserSetInfo` level 1003; for a new account, `NetUserAdd` level 1 with it) and
-     drops it from memory.
+  4. The agent sets the password (`NetUserSetInfo` level 1003) and drops it from memory. A new account is first
+     recorded in the ledger as being created (phase `creating`), then created with `NetUserAdd` level 1 with the
+     password: once the account exists it has the escrowed password and is the agent's (`set`), even when a later
+     step fails, such as adding it to Administrators (that is retried at the next pass, the part `failed` meanwhile).
   5. The ledger records the result (phase `set`, `set` or `not_set` with Windows' error), and the agent sends
      `admin_password_set` with it, again at each pass (each connection starts one) until `admin_password_set_ack`
      comes. Then the rotation is done; the ledger keeps when it was set. A `not_set` is tried again after the
@@ -3557,8 +3565,10 @@ what is new.
   the server has stored the new one, and the server drops the old one only after the device confirmed the change.
 - **Crash safety.** At start, a rotation the ledger shows unfinished is settled: phase `escrowing` (the password was
   never set, and is gone) is sent as `not_set`; phase `escrowed` (the agent cannot tell whether step 4 ran) as
-  `unknown`, followed by a new rotation at once, whose `set` settles which password works; phase `set` is sent
-  again as recorded.
+  `unknown`, followed by a new rotation at once, whose `set` settles which password works; phase `creating` as `set`
+  when the account exists (it was created with the escrowed password) and `not_set` when it does not; phase `set`
+  is sent again as recorded. A result the ledger could not save is still kept in memory and sent again until
+  acknowledged.
 - **When it rotates:** at the first pass of the part (a new account, or one not yet rotated by this part); when
   `every_days` have passed since the last rotation; when the account or `name` changes in a new revision; when the
   hourly check finds the password was changed by someone else (`usri1_password_age` from `NetUserGetInfo` is
@@ -3567,7 +3577,7 @@ what is new.
   `length`) take effect at the next rotation.
 - **The named account.** Created with `NetUserAdd` level 1 (`UF_SCRIPT | UF_DONT_EXPIRE_PASSWD | UF_NORMAL_ACCOUNT`,
   comment `Managed by IT-Kajigger`; created only once its password is escrowed, step 4), then added to
-  Administrators (`S-1-5-32-544`). Enforced hourly: it exists (a deleted account is created again, with a new
+  Administrators (`S-1-5-32-544`) as a separate step. Enforced hourly: it exists (a deleted account is created again, with a new
   rotation), is enabled, and is a member of Administrators. An existing account of that name that the agent did
   not create: `failed` (`an account named itkj-admin already exists; this part does not take over existing
   accounts`) unless `take_over_existing`, and `failed` whatever that says when it is the built-in Administrator or
@@ -3649,7 +3659,11 @@ what is new.
   nested in, the device owner) and one wrong list locks everyone out of every device it reaches; named removals,
   which are enforced, cover the common need. A later stage could offer it with the group's current members, from
   inventory, to choose from.
-- **Undo** removes only the members the agent added. Members it removed are **not** added back (an exception to
+- **Undo** removes only the members the agent added, and only through the same guards as a removal (the built-in
+  Administrator, JIT accounts, an `admin_password` part's account, `INTERACTIVE` and `Authenticated Users` in
+  Users, the last enabled local administrator): a member a guard holds stays, and the key stays `removing`
+  (`left in the group: removing it would leave no enabled local administrator`) until the guard no longer holds.
+  Members it removed are **not** added back (an exception to
   D3, decided here): putting administrator rights back on removal would grant access no technician approved at that
   moment. The `removed` event names them, so a technician can add them back with intent.
 - **Not applicable:** a domain controller (it has no local groups).
@@ -3714,7 +3728,8 @@ what is new.
 - `shared`: 0 to 20 shared printers on a print server. `path`: `\\server\printer`, `server` as in 16.23, `printer`
   1 to 80 characters, none of `\,!`, at most 260 in all; unique (case ignored).
 - `tcpip`: 0 to 20 network printers the device prints to directly. `name`: the printer's name on the device, 1 to
-  100 characters, none of `\,!` and no control characters, unique (case ignored). `address`: a host name or IPv4
+  100 characters, none of `\,!*?[]` and no control characters (the printer cmdlets read `*?[]` as wildcards),
+  unique (case ignored). `address`: a host name or IPv4
   address. `protocol`: `raw` (port default 9100), `lpr` (port default 515; `queue` required, 1 to 32 letters,
   digits, `_`, `-`), or `ipp` (port default 631, 443 with `tls`; `queue` default `ipp/print`; `tls` default
   `false`). `port`: 1 to 65,535. `driver` (`raw` and `lpr` only, default `pcl6`): `pcl6` (Windows' `Microsoft PCL6
@@ -3739,7 +3754,10 @@ what is new.
   -Comment`; an `ipp` printer with `Add-Printer -IppURL ipp[s]://<address>:<port>/<queue>` where Windows supports
   it, else `not_applicable` (`this Windows cannot add IPP printers by address`; lab item: which builds). A printer
   of that name that the agent did not add is taken as is when its port has the same address and port (recorded as
-  existing, never removed); otherwise `failed` (`a printer named Front desk already exists here`).
+  existing, never removed), and from then on kept to the part's driver, location, and comment on its own port;
+  otherwise `failed` (`a printer named Front desk already exists here`). The scripts never pass a name to a
+  cmdlet's `-Name` (which takes wildcards): they pick printers and ports from the full list by exact name and pass
+  the objects on.
 - **Default printer** (best effort; never makes the part `failed`): once per user and revision, when the user is
   signed in, the printer is in their list, and their tray lists the feature `default_printer`, the service sends
   `set_default_printer` (16.35) and the tray calls `SetDefaultPrinterW` for its own user; the service also writes
@@ -3864,13 +3882,23 @@ Stage 3 extends `wifi` (16.2) with two `security` values and an `eap` object; ev
   Windows build is known and tested; the COM interface would add a new interop layer for no gain; one script per
   pass pays PowerShell's start-up once.
 - **The agent's own connection.** An outbound `block` rule is refused (`failed`: `this rule would block the agent's
-  connection to the server`) when it could match the agent's connection: protocol `any` or `tcp`; remote ports
-  empty or including the server's port; remote addresses empty, `internet`, or including an address the server's
-  name resolves to; program empty or the agent's own executable. The same check covers ITKJ Remote's server while
-  remote control is on (section 9). After a pass that added or changed outbound `block` rules, the agent checks
-  that it still reaches the server within 60 seconds; if not, it deletes those rules again and reports them `failed`
-  (`removed again: the agent lost its connection to the server after adding them`). The ledger keeps that, and the
-  rules are not added again until their part changes (a new revision).
+  connection to the server`) when it could match one of the agent's connections: TCP to the server, and while
+  remote control is on (section 9) TCP to ITKJ Remote's rendezvous and relay servers and UDP to its rendezvous
+  server. It could when its protocol is `any`, or `tcp` / `6` (`udp` / `17` for the UDP one); its remote ports are
+  empty or include that port; its remote addresses are empty, `internet`, or include an address the name resolves
+  to; and its program is empty or the agent's own executable. While the server's address cannot be resolved, every
+  outbound TCP `block` rule without another program is refused.
+- **Checked after adding.** Outbound `block` rules are added only when the agent reaches the server first, with a
+  fresh connection (a new TCP and TLS handshake and an HTTP request, not the live connection, which can look up for
+  90 seconds after packets stop), tried for up to 30 seconds; otherwise they are `waiting_network` (`added once the
+  agent reaches the server`). Before adding them, the agent records them in the ledger as unverified. Afterwards it
+  tries fresh connections for up to 120 seconds; the first that works clears the record. If none does, it deletes
+  those rules again and reports them `failed` (`removed again: the agent could not reach the server after adding
+  them`). A pass that finds rules still unverified (the agent stopped during the check) deletes them the same way
+  (`removed again: the agent stopped before it could check its connection after adding them`). Either way the
+  ledger keeps it, and the rules are not added again until their part changes (a new revision). A rule that cannot
+  be deleted again keeps its ledger record, stays unverified, and is `failed` (`..., but it could not be removed:
+  <error>`); the next pass tries again.
 - **Lockdown.** Windows applies block rules before allow rules, so while a device is isolated the lockdown's block
   rules win over any `allow` rule here; these rules stay in place during isolation, and lockdown never changes them.
 - **Group Policy:** when Group Policy makes a profile ignore local rules (`AllowLocalPolicyMerge` 0), the part is
@@ -3892,7 +3920,8 @@ Stage 3 extends `wifi` (16.2) with two `security` values and an `eap` object; ev
   "remember_credentials": true, "replace_existing": false }
 ```
 
-- `name`: 1 to 100 characters, none of `\/:*?"<>|` or control characters. `server`: a host name or IP address, 1 to
+- `name`: 1 to 100 characters, none of `\/:*?"<>|[]` or control characters (the VPN cmdlets read `*?[]` as
+  wildcards). `server`: a host name or IP address, 1 to
   255 characters. `tunnel`: `ikev2`, `sstp`, `l2tp`, or `automatic`. `authentication`, by tunnel:
 
   | `tunnel` | `authentication` | Secret |
@@ -3912,9 +3941,11 @@ Stage 3 extends `wifi` (16.2) with two `security` values and an `eap` object; ev
 - `replace_existing` (default `false`): see below.
 - **Applies** through the embedded PowerShell (the `ps.rs` pattern): `Add-VpnConnection -AllUserConnection -Name
   -ServerAddress -TunnelType -AuthenticationMethod -EncryptionLevel Required -SplitTunneling -DnsSuffix
-  -RememberCredential -Force`, and `Add-VpnConnectionRoute -AllUserConnection` per route. The `psk` reaches the
-  script only in an environment variable and the cmdlet's `-L2tpPsk` in memory: never on a command line, in output,
-  or in logs; Windows keeps it where only SYSTEM can read it. It is asked for (16.33) when the connection is created
+  -RememberCredential -Force`, and `Add-VpnConnectionRoute -AllUserConnection` per route. The `psk` never passes
+  through PowerShell (module logging would record a `-L2tpPsk` parameter in the event log): the agent sets it
+  natively on the entry in the all-users phonebook (`%ProgramData%\Microsoft\Network\Connections\Pbk\rasphone.pbk`),
+  turning on `RASEO2_UsePreSharedKey` with `RasSetEntryPropertiesW` and setting the key with `RasSetCredentialsW`
+  and `RASCM_PreSharedKey`, from a buffer it wipes afterwards. Windows keeps it where only SYSTEM can read it. It is asked for (16.33) when the connection is created
   and whenever `secret_version` rises, and not otherwise: Windows does not show it, so it is not checked.
 - **An existing connection** of that name that the agent did not create: `failed` (`an all-users connection named
   Acme VPN already exists here`) unless `replace_existing`, which removes it and creates the agent's own (with the
@@ -3928,8 +3959,9 @@ Stage 3 extends `wifi` (16.2) with two `security` values and an `eap` object; ev
 - **Undo:** the connection is removed (`Remove-VpnConnection -AllUserConnection -Force`) when the agent created it;
   while it is connected the part stays `removing`.
 - Conflict key: `vpn:<name in lowercase>`.
-- **Lab items:** each tunnel and authentication; split tunneling with routes; the `psk` never in process command
-  lines or the PowerShell event log; a connection changed while connected; machine certificates.
+- **Lab items:** each tunnel and authentication; split tunneling with routes; an L2TP connection created without
+  `-L2tpPsk` and given its key natively connects; the `psk` never in process command lines or the PowerShell event
+  log; a connection changed while connected; machine certificates.
 
 ### 16.29 Type `onedrive`: OneDrive folder backup and sign-in (machine)
 
@@ -4133,7 +4165,8 @@ Sent after each pass that changed something or found a new state, and with the h
   (usually Group Policy) keeps changing it; it is still corrected at each hourly check, and counts as `applied` with a
   warning.
 - A key may carry `reason` (stage 3), a fixed word the server acts on: `credentials_refused` (the domain refused
-  the join account's sign-in, 16.19).
+  the join account's sign-in, 16.19, 16.20), always with `secret_version`, the version of the part's secret that
+  was tried (for a rename, the `domain_join` part's).
 - `rotation` (stage 3, `admin_password` items only, 16.21): `{ "account": "PC01\\itkj-admin", "sid": "S-1-5-21-...",
   "rotated_at": "...", "due_at": "..." }`, `rotated_at` `null` before the first rotation. Never the password.
 - `users` (user scope, and stage 3 `printers` parts with a default printer): at most 100.

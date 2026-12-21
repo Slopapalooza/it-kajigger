@@ -345,7 +345,7 @@ impl Configs {
             configs: self.clone(),
         };
         let items = section.items;
-        let server = server_addresses(core).await;
+        let targets = server_addresses(core).await;
         let inputs = engine::Inputs {
             files: core.library.image_states(core),
             script_results: std::mem::take(&mut *self.script_results.lock().unwrap_or_else(|e| e.into_inner())),
@@ -353,7 +353,9 @@ impl Configs {
             tray_results: std::mem::take(&mut *self.tray_results.lock().unwrap_or_else(|e| e.into_inner())),
             set_acks: std::mem::take(&mut *self.set_acks.lock().unwrap_or_else(|e| e.into_inner())),
             rotate: std::mem::take(&mut *self.rotate.lock().unwrap_or_else(|e| e.into_inner())),
-            server,
+            server: targets.server,
+            remote_tcp: targets.remote_tcp,
+            remote_udp: targets.remote_udp,
             agent_exe: std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default(),
         };
         let outcome = tokio::task::spawn_blocking(move || {
@@ -478,12 +480,15 @@ impl Configs {
     /// Restarts the device when parts wait for a restart and their restart setting says now (16.18). Checked after
     /// each pass and every 5 minutes.
     pub async fn restart_check(self: &Arc<Self>, core: &Arc<Core>) {
+        use kajigger_common::configs::RestartMode;
         let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        let boot = self.system.boot_id();
+        // A pass holds the ledger for as long as it runs: this check never waits for it on a runtime thread, it
+        // skips the round instead (the next one is 5 minutes later, or after that pass).
         let wait = {
-            let mut slot = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(mut slot) = self.try_ledger() else { return };
             let Some(ledger) = slot.as_mut() else { return };
             let Some(w) = ledger.restart.clone() else { return };
-            let boot = self.system.boot_id();
             if boot != 0 && w.boot != 0 && boot != w.boot {
                 ledger.restart = None;
                 let _ = ledger.save(&self.ledger_path);
@@ -498,46 +503,67 @@ impl Configs {
             return;
         }
         let due = match wait.mode {
-            kajigger_common::configs::RestartMode::None => false,
-            kajigger_common::configs::RestartMode::WhenIdle => self.system.user_sessions() == 0,
-            kajigger_common::configs::RestartMode::AtTime => wait
-                .time
-                .is_some_and(|t| engine::restart_due(t, wait.since, now, local_offset())),
+            RestartMode::None => false,
+            RestartMode::WhenIdle => self.system.user_sessions() == 0,
+            RestartMode::AtTime => wait.time.is_some_and(|t| engine::restart_due(t, wait.since, now, local_offset())),
         };
         if !due {
             return;
         }
         let Ok(permit) = core.safe.authorize("restart for configurations") else { return };
         // With users signed in (at_time), 15 minutes' notice; nobody is signed in for when_idle.
-        let delay: u32 = if wait.mode == kajigger_common::configs::RestartMode::AtTime { 900 } else { 60 };
-        {
-            let mut slot = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(w) = slot.as_mut().and_then(|l| l.restart.as_mut()) {
-                w.started_at = Some(now);
-            }
-            if let Some(l) = slot.as_ref() {
-                let _ = l.save(&self.ledger_path);
-            }
+        let delay: u32 = if wait.mode == RestartMode::AtTime { 900 } else { 60 };
+        if !self.mark_restart(Some(now)) {
+            return;
         }
-        match schedule_restart(&permit, delay, &wait.message).await {
-            Ok(()) => {
-                log::info!(target: "configs", "a restart in {delay} seconds was scheduled for configuration parts {:?}", wait.item_ids);
-                core.emit_event(Event::other(
-                    EventKind::RebootInitiated,
-                    kajigger_common::protocol::Severity::Info,
-                    format!("Restart scheduled in {delay} seconds (configuration parts {:?} wait for it)", wait.item_ids),
-                    serde_json::json!({ "delay_seconds": delay, "reason": "configuration", "source": "configuration",
-                                        "item_ids": wait.item_ids }),
-                ));
-            }
-            Err(e) => {
-                log::warn!(target: "configs", "the restart for configurations could not be scheduled: {e}");
-                let mut slot = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(w) = slot.as_mut().and_then(|l| l.restart.as_mut()) {
-                    w.started_at = None;
+        if let Err(e) = schedule_restart(&permit, delay, &wait.message).await {
+            log::warn!(target: "configs", "the restart for configurations could not be scheduled: {e}");
+            self.mark_restart(None);
+            return;
+        }
+        if wait.mode == RestartMode::WhenIdle {
+            // Someone may sign in during the minute's delay: looked at again before it ends, and called off then.
+            tokio::time::sleep(IDLE_RECHECK).await;
+            if self.system.user_sessions() > 0 {
+                match abort_restart(&permit).await {
+                    Ok(()) => {
+                        log::info!(target: "configs", "the configuration restart was called off: a user signed in");
+                        self.mark_restart(None);
+                        return;
+                    }
+                    Err(e) => log::warn!(target: "configs", "a user signed in, but the restart could not be called off: {e}"),
                 }
             }
         }
+        log::info!(target: "configs", "a restart in {delay} seconds was scheduled for configuration parts {:?}", wait.item_ids);
+        core.emit_event(Event::other(
+            EventKind::RebootInitiated,
+            kajigger_common::protocol::Severity::Info,
+            format!("Restart scheduled in {delay} seconds (configuration parts {:?} wait for it)", wait.item_ids),
+            serde_json::json!({ "delay_seconds": delay, "reason": "configuration", "source": "configuration",
+                                "item_ids": wait.item_ids }),
+        ));
+    }
+
+    /// The ledger, unless a pass holds it now (`None`, also before it was read).
+    fn try_ledger(&self) -> Option<std::sync::MutexGuard<'_, Option<Ledger>>> {
+        match self.ledger.try_lock() {
+            Ok(g) => Some(g),
+            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
+
+    /// Records when the restart was started (`None`: not started); `false` when the ledger is busy.
+    fn mark_restart(&self, at: Option<i64>) -> bool {
+        let Some(mut slot) = self.try_ledger() else { return false };
+        if let Some(w) = slot.as_mut().and_then(|l| l.restart.as_mut()) {
+            w.started_at = at;
+        }
+        if let Some(l) = slot.as_ref() {
+            let _ = l.save(&self.ledger_path);
+        }
+        true
     }
 
     /// Runs a due check-and-fix part in a task of its own (16.8): at most [`scripts::PARALLEL`] at a time, never two
@@ -603,6 +629,8 @@ fn loaded<'a>(slot: &'a mut Option<Ledger>, path: &std::path::Path) -> Result<&'
 /// How long a tray has to answer (16.35).
 const TRAY_WAIT: Duration = Duration::from_secs(30);
 /// How often an escrow is sent again while unanswered, and for how long in all (16.21).
+/// When a `when_idle` restart looks again whether someone signed in, within its 60-second delay (16.18).
+const IDLE_RECHECK: Duration = Duration::from_secs(40);
 const ESCROW_RESEND: Duration = Duration::from_secs(20);
 const ESCROW_WAIT: Duration = Duration::from_secs(120);
 
@@ -620,6 +648,17 @@ async fn schedule_restart(_permit: &crate::safety::SystemChange, delay: u32, mes
         Ok(())
     } else {
         Err(format!("shutdown.exe failed: {}", captured.stdout_text().trim()))
+    }
+}
+
+/// Calls off a restart `shutdown.exe` scheduled.
+async fn abort_restart(_permit: &crate::safety::SystemChange) -> Result<(), String> {
+    let cmd = crate::proc::Command::new(crate::platform::system_program("shutdown.exe")).args(["/a".to_string()]).merged();
+    let captured = crate::proc::capture(cmd, Duration::from_secs(30), 16 * 1024).await.map_err(|e| e.to_string())?;
+    if captured.success() {
+        Ok(())
+    } else {
+        Err(format!("shutdown.exe /a failed: {}", captured.stdout_text().trim()))
     }
 }
 
@@ -647,26 +686,37 @@ fn local_offset() -> i64 {
 }
 
 /// Where the agent's connection goes: the server's addresses and port (16.27).
-/// Where the agent's connections go: the server, and ITKJ Remote's rendezvous and relay servers while remote control
-/// is on (16.27).
-async fn server_addresses(core: &Arc<Core>) -> Vec<std::net::SocketAddr> {
-    let mut targets: Vec<(String, u16)> = Vec::new();
-    {
-        let config = core.config();
-        targets.push((config.server.host().trim_start_matches('[').trim_end_matches(']').to_string(), config.server.port()));
-    }
-    let policy = core.policy();
-    if policy.config.remote.enabled {
-        for (text, default) in [(&policy.config.remote.server.rendezvous, 21116u16), (&policy.config.remote.server.relay, 21117)] {
-            if let Some(t) = host_port(text, default) {
-                targets.push(t);
-            }
+/// Where the agent's connections go (16.27).
+#[derive(Default)]
+struct Targets {
+    server: Vec<std::net::SocketAddr>,
+    remote_tcp: Vec<std::net::SocketAddr>,
+    remote_udp: Vec<std::net::SocketAddr>,
+}
+
+/// The server (TCP), and ITKJ Remote's rendezvous (TCP and UDP) and relay (TCP) servers while remote control is on.
+async fn server_addresses(core: &Arc<Core>) -> Targets {
+    async fn lookup(target: (String, u16)) -> Vec<std::net::SocketAddr> {
+        match tokio::time::timeout(Duration::from_secs(10), tokio::net::lookup_host(target)).await {
+            Ok(Ok(list)) => list.collect(),
+            _ => Vec::new(),
         }
     }
-    let mut out = Vec::new();
-    for target in targets {
-        if let Ok(Ok(list)) = tokio::time::timeout(Duration::from_secs(10), tokio::net::lookup_host(target)).await {
-            out.extend(list);
+    let mut out = Targets::default();
+    let server = {
+        let config = core.config();
+        (config.server.host().trim_start_matches('[').trim_end_matches(']').to_string(), config.server.port())
+    };
+    out.server = lookup(server).await;
+    let policy = core.policy();
+    if policy.config.remote.enabled {
+        if let Some(t) = host_port(&policy.config.remote.server.rendezvous, 21116) {
+            let found = lookup(t).await;
+            out.remote_udp.extend(found.iter().copied());
+            out.remote_tcp.extend(found);
+        }
+        if let Some(t) = host_port(&policy.config.remote.server.relay, 21117) {
+            out.remote_tcp.extend(lookup(t).await);
         }
     }
     out
@@ -798,19 +848,41 @@ impl Secrets for Live {
         }
     }
 
-    fn connection_holds(&self, within: Duration) -> bool {
-        if !self.core.is_connected() {
-            return true;
-        }
+    fn reaches_server(&self, within: Duration) -> bool {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else { return false };
+        let url = format!("{}/", self.core.config().server.as_str());
         let started = std::time::Instant::now();
-        while started.elapsed() < within {
-            std::thread::sleep(Duration::from_secs(2));
-            if !self.core.is_connected() {
+        loop {
+            let left = within.saturating_sub(started.elapsed());
+            if left.is_zero() {
                 return false;
             }
+            if handle.block_on(fresh_contact(&url, left.min(Duration::from_secs(20)))) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_secs(5).min(within.saturating_sub(started.elapsed())));
         }
-        true
     }
+}
+
+/// One request to the server over a connection of its own (no pooled connection is reused): any HTTP answer means
+/// the agent's path to the server is open.
+async fn fresh_contact(url: &str, timeout: Duration) -> bool {
+    let Ok(tls) = crate::net::tls_config() else { return false };
+    let client = match reqwest::Client::builder()
+        .use_preconfigured_tls((*tls).clone())
+        .user_agent(crate::net::USER_AGENT)
+        .connect_timeout(timeout)
+        .timeout(timeout)
+        .pool_max_idle_per_host(0)
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()
+    {
+        Ok(c) => c,
+        Err(_) => return false,
+    };
+    client.get(url).send().await.is_ok()
 }
 
 /// Keeps configurations applied (see the module documentation).

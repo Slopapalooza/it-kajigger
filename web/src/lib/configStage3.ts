@@ -162,6 +162,8 @@ export const PRINTER_DRIVERS: Choice[] = [
 export function printerNameProblem(n: string): string | null {
   if (!n || n.length > 100) return "A printer name is 1 to 100 characters.";
   if (/[\\,!]/.test(n) || CTRL.test(n)) return "A printer name cannot hold \\ , or !.";
+  // Wildcard characters: Windows would match other printers by them.
+  if (/[*?[\]]/.test(n)) return "Printer names can't contain * ? [ or ]";
   return null;
 }
 
@@ -223,7 +225,7 @@ export const VPN_TUNNELS: { value: VpnTunnel; label: string; auth: Choice[] }[] 
 ];
 export function vpnNameProblem(n: string): string | null {
   if (!n || n.length > 100) return "A name is 1 to 100 characters.";
-  return /[\\/:*?"<>|]/.test(n) || CTRL.test(n) ? "A name cannot hold \\ / : * ? \" < > |." : null;
+  return /[\\/:*?"<>|[\]]/.test(n) || CTRL.test(n) ? "A name cannot hold \\ / : * ? \" < > | [ or ]." : null;
 }
 export function vpnServerProblem(s: string): string | null {
   if (!s) return "Enter the VPN server's name or address.";

@@ -39,7 +39,13 @@ pub const ROTATE_REQUEST_EVERY: i64 = 300;
 /// The slack when comparing a password's age with the time since the agent set it.
 pub const PASSWORD_AGE_SLACK: i64 = 120;
 /// How long the agent waits to see its connection survive new outbound block rules (16.27).
-pub const FIREWALL_ROLLBACK: Duration = Duration::from_secs(60);
+/// How long the agent tries to reach the server before it adds outbound block rules (16.27).
+pub const FIREWALL_BASELINE: Duration = Duration::from_secs(30);
+/// How long it tries afterwards, with fresh connections, before it removes them again: longer than the time a dead
+/// connection takes to be noticed (90 seconds at least).
+pub const FIREWALL_VERIFY: Duration = Duration::from_secs(120);
+const LOST_CONNECTION: &str = "removed again: the agent could not reach the server after adding them";
+const STOPPED_DURING_CHECK: &str = "removed again: the agent stopped before it could check its connection after adding them";
 
 const ADMINISTRATORS: &str = "S-1-5-32-544";
 const USERS: &str = "S-1-5-32-545";
@@ -128,11 +134,19 @@ pub fn rule_name(part: i64, name: &str) -> String {
     format!("{FIREWALL_RULE_PREFIX}{part}-{}", &crate::library::hex(d.as_ref())[..16])
 }
 
-/// Whether an outbound block rule could match the agent's own connection (16.27).
-pub fn blocks_agent(r: &FirewallRule, server: &[std::net::SocketAddr], agent_exe: &str) -> bool {
-    if r.direction != "out" || r.action != "block" || !(r.protocol == "any" || r.protocol == "tcp") {
+/// Whether an outbound block rule could match the agent's own connections (16.27): TCP to the server, and TCP and
+/// UDP to ITKJ Remote's servers while remote control is on. Protocol numbers count as their names (6 tcp, 17 udp).
+pub fn blocks_agent(r: &FirewallRule, inputs: &Inputs) -> bool {
+    let protocol = match r.protocol.as_str() {
+        "6" => "tcp",
+        "17" => "udp",
+        p => p,
+    };
+    let (tcp, udp) = (protocol == "any" || protocol == "tcp", protocol == "any" || protocol == "udp");
+    if r.direction != "out" || r.action != "block" || !(tcp || udp) {
         return false;
     }
+    let agent_exe = inputs.agent_exe.as_str();
     if let Some(p) = &r.program {
         let expanded = p.to_ascii_lowercase();
         if !agent_exe.is_empty() && !expanded.ends_with(&agent_exe.rsplit('\\').next().unwrap_or("").to_ascii_lowercase()) {
@@ -156,11 +170,18 @@ pub fn blocks_agent(r: &FirewallRule, server: &[std::net::SocketAddr], agent_exe
                 a => range_holds(a, ip),
             })
     };
-    if server.is_empty() {
-        // The server's address is not known: any rule that is not narrowed by address or port could cut it.
-        return r.remote_addresses.is_empty() || r.remote_addresses.iter().any(|a| a == "internet");
+    if tcp && inputs.server.is_empty() {
+        // The server's address is not known: only a rule for another program can be told apart from the agent's.
+        return true;
     }
-    server.iter().any(|s| port_hits(s.port()) && addr_hits(s.ip()))
+    let mut targets: Vec<&std::net::SocketAddr> = Vec::new();
+    if tcp {
+        targets.extend(inputs.server.iter().chain(&inputs.remote_tcp));
+    }
+    if udp {
+        targets.extend(&inputs.remote_udp);
+    }
+    targets.into_iter().any(|s| port_hits(s.port()) && addr_hits(s.ip()))
 }
 
 fn range_holds(a: &str, ip: std::net::IpAddr) -> bool {
@@ -537,11 +558,23 @@ impl Pass<'_> {
     /// Settles a rotation the ledger shows unfinished (the agent stopped in between, 16.21) and resends outcomes
     /// that wait for their acknowledgment. `rotate_after_unknown` asks for a new rotation after an `unknown`.
     fn settle_rotation(&mut self, id: i64, rotate_after_unknown: bool) {
+        let (sys, now) = (self.sys, self.now);
         let Some(rec) = self.ledger.rotations.get_mut(&id) else { return };
         if let Some(step) = rec.current.take() {
             let result = match step.phase {
                 RotationPhase::Escrowing => SetResult::NotSet,
                 RotationPhase::Escrowed => SetResult::Unknown,
+                // An account that exists now was created with the escrowed password: it is the agent's.
+                RotationPhase::Creating => match sys.local_user(&rec.account) {
+                    Ok(Some(u)) => {
+                        rec.sid = u.sid;
+                        rec.created = true;
+                        rec.set_at = now;
+                        SetResult::Set
+                    }
+                    Ok(None) => SetResult::NotSet,
+                    Err(_) => SetResult::Unknown,
+                },
             };
             if result == SetResult::Unknown && rotate_after_unknown {
                 rec.due_now = Some("the outcome of the last rotation is unknown".into());
@@ -785,26 +818,50 @@ impl Pass<'_> {
             // The escrow is stored, but the agent could not record it: it does not set a password it could not
             // account for after a crash. Sent as not set.
             drop(password);
+            let notice = SetNotice {
+                id: rotation_id,
+                result: SetResult::NotSet,
+                error: Some("the device could not record the rotation".into()),
+            };
             if let Some(rec) = self.ledger.rotations.get_mut(&id) {
                 rec.current = None;
+                // Kept with the others, so it is sent again until acknowledged once the ledger can be saved.
+                rec.unacked.push(notice.clone());
             }
             self.secrets.send_set(&AdminPasswordSet {
                 item_id: id,
-                rotation_id,
-                result: SetResult::NotSet,
-                error: Some("the device could not record the rotation".into()),
+                rotation_id: notice.id,
+                result: notice.result,
+                error: notice.error,
             });
             return (ItemState::Failed, format!("the rotation could not be recorded on the device: {}", short(&e)));
+        }
+        let now = self.now;
+        if !exists {
+            // A new account: recorded as being created first, so an agent that stops now still knows the account
+            // it finds is its own, with the escrowed password.
+            if let Some(step) = self.ledger.rotations.get_mut(&id).and_then(|r| r.current.as_mut()) {
+                step.phase = RotationPhase::Creating;
+            }
+            let _ = self.save();
         }
         let result = if exists {
             self.sys.set_password(name, &password).map(|_| None)
         } else {
-            self.sys.create_admin(name, &password).map(Some)
+            match self.sys.create_user(name, &password) {
+                Ok(sid) => Ok(Some(sid)),
+                // Created after all (only the reading of its SID failed): the agent's, with the escrowed password.
+                Err(e) => match self.sys.local_user(name) {
+                    Ok(Some(u)) => Ok(Some(u.sid)),
+                    _ => Err(e),
+                },
+            }
         };
         drop(password);
-        let now = self.now;
+        let mut admin_error = None;
         let (notice, state) = match result {
             Ok(new_sid) => {
+                let new_account = new_sid.clone();
                 if let Some(rec) = self.ledger.rotations.get_mut(&id) {
                     if let Some(s) = new_sid {
                         rec.sid = s;
@@ -814,7 +871,18 @@ impl Pass<'_> {
                     rec.due_now = None;
                     rec.backoff = None;
                 }
-                (SetNotice { id: rotation_id.clone(), result: SetResult::Set, error: None }, (ItemState::Applied, String::new()))
+                // The new account joins Administrators; if that fails, the password is still set (the server
+                // holds it), and the next pass adds it.
+                if let Some(sid) = new_account {
+                    if let Err(e) = self.sys.group_add(ADMINISTRATORS, &sid) {
+                        admin_error = Some(format!("{name} was created, but could not be added to Administrators: {}", short(&e)));
+                    }
+                }
+                let state = match &admin_error {
+                    Some(e) => (ItemState::Failed, e.clone()),
+                    None => (ItemState::Applied, String::new()),
+                };
+                (SetNotice { id: rotation_id.clone(), result: SetResult::Set, error: None }, state)
             }
             Err(e) => {
                 let error = format!("Windows did not take the new password: {}", short(&e));
@@ -943,15 +1011,48 @@ impl Pass<'_> {
                 }
             }
         }
-        // Members the agent added that nobody adds any more; removals are never undone.
+        // Members the agent added that nobody adds any more; removals are never undone. Taking a member out again
+        // passes the same guards as a removal a part asks for.
         let stale = self.stale(|o| matches!(o, Object::Member { .. }), &adds);
-        self.undo_objects(stale, "", &|sys, r| {
-            if r.written == json!("removed") {
-                return Ok(true);
+        for r in stale {
+            let Object::Member { group, member } = &r.object else { continue };
+            if r.written == json!("removed") || (r.existed && r.prior.is_none()) {
+                self.drop_record(&r.object);
+                let _ = self.save();
+                continue;
             }
-            let Object::Member { group, member } = &r.object else { return Ok(true) };
-            sys.group_remove(group, member).map(|_| true)
-        });
+            let current = match members_of.get(group) {
+                Some(m) => m.clone(),
+                None => match self.sys.group_members(group) {
+                    Ok(m) => {
+                        let m: Vec<String> = m.into_iter().map(|s| s.to_uppercase()).collect();
+                        members_of.insert(group.clone(), m.clone());
+                        m
+                    }
+                    Err(e) => {
+                        self.key_state(r.owner, &r.key, ItemState::Removing, format!("could not read the group: {}", short(&e)));
+                        continue;
+                    }
+                },
+            };
+            if !current.contains(member) {
+                self.drop_record(&r.object);
+                let _ = self.save();
+                continue;
+            }
+            if let Some(why) = self.removal_refused(group, member, &current, &protected) {
+                self.key_state(r.owner, &r.key, ItemState::Removing, format!("left in the group: {why}"));
+                continue;
+            }
+            match self.sys.group_remove(group, member) {
+                Ok(()) => {
+                    members_of.entry(group.clone()).or_default().retain(|s| s != member);
+                    self.drop_record(&r.object);
+                    let _ = self.save();
+                }
+                Err(e) => self.key_state(r.owner, &r.key, ItemState::Removing, format!("could not undo: {}", short(&e))),
+            }
+        }
         for (owner, key, group, member, add, written) in work {
             let current = match members_of.get(&group) {
                 Some(m) => m.clone(),
@@ -980,24 +1081,7 @@ impl Pass<'_> {
                 continue;
             }
             // Removal, with its guards.
-            let account = self.sys.account_of(&member).unwrap_or_default();
-            let refuse = if member.starts_with("S-1-5-21-") && member.ends_with("-500") {
-                Some("the built-in Administrator is never removed here".to_string())
-            } else if is_jit_account(&account) {
-                Some("the JIT module's temporary accounts are never removed here".into())
-            } else if protected.contains(&member) {
-                Some("this account's password is managed by an admin_password part".into())
-            } else if group == USERS && (member == "S-1-5-4" || member == "S-1-5-11") {
-                Some("sign-in depends on this member of Users".into())
-            } else if group == ADMINISTRATORS && present {
-                let others = current.iter().filter(|s| **s != member).any(|s| {
-                    let name = self.sys.account_of(s).unwrap_or_default();
-                    !is_jit_account(&name) && self.sys.local_enabled(s) != Some(false)
-                });
-                (!others).then(|| "removing it would leave no enabled local administrator".to_string())
-            } else {
-                None
-            };
+            let refuse = if present { self.removal_refused(&group, &member, &current, &protected) } else { None };
             if let Some(why) = refuse {
                 self.key_state(owner, &key, ItemState::Failed, why);
                 continue;
@@ -1045,6 +1129,28 @@ impl Pass<'_> {
         }
     }
 
+    /// Why a member must stay in a group (16.22), whoever asks to remove it: a part, or the undo of one.
+    fn removal_refused(&self, group: &str, member: &str, current: &[String], protected: &BTreeSet<String>) -> Option<String> {
+        let account = self.sys.account_of(member).unwrap_or_default();
+        if member.starts_with("S-1-5-21-") && member.ends_with("-500") {
+            Some("the built-in Administrator is never removed here".to_string())
+        } else if is_jit_account(&account) {
+            Some("the JIT module's temporary accounts are never removed here".into())
+        } else if protected.contains(member) {
+            Some("this account's password is managed by an admin_password part".into())
+        } else if group == USERS && (member == "S-1-5-4" || member == "S-1-5-11") {
+            Some("sign-in depends on this member of Users".into())
+        } else if group == ADMINISTRATORS {
+            let others = current.iter().filter(|s| s.as_str() != member).any(|s| {
+                let name = self.sys.account_of(s).unwrap_or_default();
+                !is_jit_account(&name) && self.sys.local_enabled(s) != Some(false)
+            });
+            (!others).then(|| "removing it would leave no enabled local administrator".to_string())
+        } else {
+            None
+        }
+    }
+
     // ---------------------------------------------------------------------------------------- firewall rules (16.27)
 
     pub(super) fn firewall(&mut self, items: &[ConfigItem], inputs: &Inputs) {
@@ -1062,21 +1168,28 @@ impl Pass<'_> {
                 wanted.push((item.id, key, name, r));
             }
         }
-        // A rule removed again after the agent lost its connection stays out until its part changes.
+        // Outbound block rules a pass added but never saw the connection survive (the agent stopped during the
+        // check): they go first, and stay out until their part changes.
+        if !self.ledger.firewall_unverified.is_empty() {
+            let unverified = self.ledger.firewall_unverified.clone();
+            self.roll_back_rules(unverified, STOPPED_DURING_CHECK);
+        }
+        // A rule removed again stays out until its part changes.
         let before = self.ledger.firewall_rolled_back.len();
-        self.ledger.firewall_rolled_back.retain(|n, rev| revisions.get(n) == Some(rev));
+        self.ledger.firewall_rolled_back.retain(|n, (rev, _)| revisions.get(n) == Some(rev));
         if self.ledger.firewall_rolled_back.len() != before {
             let _ = self.save();
         }
         let rolled_back = self.ledger.firewall_rolled_back.clone();
+        let unverified = self.ledger.firewall_unverified.clone();
         wanted.retain(|(owner, key, name, _)| {
-            if !rolled_back.contains_key(name) {
-                return true;
+            if unverified.contains_key(name) {
+                // Still waiting to be removed: reported by the rollback above.
+                self.held.insert((*owner, key.clone()));
+                return false;
             }
-            self.status(*owner).keys.insert(
-                key.clone(),
-                (ItemState::Failed, "removed again: the agent lost its connection to the server after adding them".into()),
-            );
+            let Some((_, why)) = rolled_back.get(name) else { return true };
+            self.status(*owner).keys.insert(key.clone(), (ItemState::Failed, why.clone()));
             self.held.insert((*owner, key.clone()));
             false
         });
@@ -1106,10 +1219,11 @@ impl Pass<'_> {
                 return;
             }
         };
-        let mut set: Vec<Value> = Vec::new();
-        let mut set_keys: Vec<(i64, String, String, bool, bool)> = Vec::new();
+        // (owner, key, name, drift, outbound block, spec)
+        let mut changes: Vec<(i64, String, String, bool, bool, Value)> = Vec::new();
+        let mut online: Option<bool> = None;
         for (owner, key, name, rule) in &wanted {
-            if blocks_agent(rule, &inputs.server, &inputs.agent_exe) {
+            if blocks_agent(rule, inputs) {
                 self.key_state(*owner, key, ItemState::Failed, "this rule would block the agent's connection to the server".into());
                 self.held.insert((*owner, key.clone()));
                 continue;
@@ -1133,14 +1247,19 @@ impl Pass<'_> {
                 self.key_state(*owner, key, ItemState::Applied, String::new());
                 continue;
             }
+            let outbound_block = rule.direction == "out" && rule.action == "block";
+            // An outbound block rule is added only while the agent reaches the server, so that it can tell
+            // afterwards whether the rule cut it off.
+            if outbound_block && !*online.get_or_insert_with(|| self.secrets.reaches_server(FIREWALL_BASELINE)) {
+                self.key_state(*owner, key, ItemState::WaitingNetwork, "added once the agent reaches the server".into());
+                self.held.insert((*owner, key.clone()));
+                continue;
+            }
             let drift = rec.as_ref().is_some_and(|r| r.confirmed && r.written == fields);
             let mut spec = fields.clone();
             spec["name"] = json!(name);
             spec["display"] = json!(rule.name);
             spec["description"] = json!(format!("IT-Kajigger configuration part {owner}"));
-            set.push(spec);
-            let outbound_block = rule.direction == "out" && rule.action == "block";
-            set_keys.push((*owner, key.clone(), name.clone(), drift, outbound_block));
             self.put_record(ObjectRecord {
                 owner: *owner,
                 key: key.clone(),
@@ -1151,6 +1270,7 @@ impl Pass<'_> {
                 confirmed: false,
                 secret_version: 0,
             });
+            changes.push((*owner, key.clone(), name.clone(), drift, outbound_block, spec));
         }
         let remove: Vec<String> = stale
             .iter()
@@ -1159,22 +1279,33 @@ impl Pass<'_> {
                 _ => None,
             })
             .collect();
-        if set.is_empty() && remove.is_empty() {
+        if changes.is_empty() && remove.is_empty() {
             let _ = self.save();
             self.firewall_merge_warnings(&wanted);
             return;
         }
+        // Block rules are marked unverified before they are added: a pass that stops before the check removes them
+        // at the next start.
+        let mut checking: BTreeMap<String, (i64, String, i64)> = BTreeMap::new();
+        for (owner, key, name, _, block, _) in &changes {
+            if *block {
+                checking.insert(name.clone(), (*owner, key.clone(), revisions.get(name).copied().unwrap_or(0)));
+            }
+        }
+        self.ledger.firewall_unverified.extend(checking.clone());
         if let Err(e) = self.save() {
-            for (owner, key, ..) in &set_keys {
+            for (owner, key, name, ..) in &changes {
+                self.ledger.firewall_unverified.remove(name);
                 self.key_state(*owner, key, ItemState::Failed, format!("the change could not be recorded: {}", short(&e)));
             }
             return;
         }
+        let set: Vec<Value> = changes.iter().map(|c| c.5.clone()).collect();
         let errors: BTreeMap<String, String> = match self.sys.firewall_apply(&set, &remove) {
             Ok(list) => list.into_iter().collect(),
             Err(e) => {
                 let why = format!("could not change the firewall rules: {}", short(&e));
-                set_keys.iter().map(|(_, _, n, ..)| (n.clone(), why.clone())).chain(remove.iter().map(|n| (n.clone(), why.clone()))).collect()
+                changes.iter().map(|c| (c.2.clone(), why.clone())).chain(remove.iter().map(|n| (n.clone(), why.clone()))).collect()
             }
         };
         for r in &stale {
@@ -1185,17 +1316,16 @@ impl Pass<'_> {
                 }
             }
         }
-        let mut blocks = Vec::new();
-        for (owner, key, name, drift, outbound_block) in &set_keys {
+        for (owner, key, name, drift, _, _) in &changes {
             if let Some(e) = errors.get(name) {
+                // Not added: nothing to check.
+                checking.remove(name);
+                self.ledger.firewall_unverified.remove(name);
                 self.key_state(*owner, key, ItemState::Failed, e.clone());
                 continue;
             }
             if let Some(r) = self.ledger.objects.iter_mut().find(|r| r.object == (Object::FirewallRule { name: name.clone() })) {
                 r.confirmed = true;
-            }
-            if *outbound_block {
-                blocks.push((*owner, key.clone(), name.clone()));
             }
             if *drift {
                 self.drifted(*owner, key, "", items);
@@ -1203,23 +1333,42 @@ impl Pass<'_> {
             self.key_state(*owner, key, ItemState::Applied, String::new());
         }
         let _ = self.save();
-        // New outbound block rules must leave the agent's own connection alone; otherwise they go again.
-        if !blocks.is_empty() && !self.secrets.connection_holds(FIREWALL_ROLLBACK) {
-            let names: Vec<String> = blocks.iter().map(|(_, _, n)| n.clone()).collect();
-            let _ = self.sys.firewall_apply(&[], &names);
-            for (owner, key, name) in blocks {
-                let revision = revisions.get(&name).copied().unwrap_or(0);
-                self.ledger.firewall_rolled_back.insert(name.clone(), revision);
-                self.drop_record(&Object::FirewallRule { name });
-                self.status(owner).keys.insert(
-                    key.clone(),
-                    (ItemState::Failed, "removed again: the agent lost its connection to the server after adding them".into()),
-                );
-                self.held.insert((owner, key));
+        // The agent's own connection must survive new outbound block rules: a fresh connection to the server.
+        if !checking.is_empty() {
+            if self.secrets.reaches_server(FIREWALL_VERIFY) {
+                for name in checking.keys() {
+                    self.ledger.firewall_unverified.remove(name);
+                }
+                let _ = self.save();
+            } else {
+                self.roll_back_rules(checking, LOST_CONNECTION);
             }
-            let _ = self.save();
         }
         self.firewall_merge_warnings(&wanted);
+    }
+
+    /// Removes outbound block rules again and keeps them out until their part changes. A rule that cannot be
+    /// removed keeps its record and stays unverified, so the next pass tries again.
+    fn roll_back_rules(&mut self, rules: BTreeMap<String, (i64, String, i64)>, why: &str) {
+        let names: Vec<String> = rules.keys().cloned().collect();
+        let errors: BTreeMap<String, String> = match self.sys.firewall_apply(&[], &names) {
+            Ok(list) => list.into_iter().collect(),
+            Err(e) => names.iter().map(|n| (n.clone(), short(&e))).collect(),
+        };
+        for (name, (owner, key, revision)) in rules {
+            let detail = match errors.get(&name) {
+                None => {
+                    self.ledger.firewall_unverified.remove(&name);
+                    self.ledger.firewall_rolled_back.insert(name.clone(), (revision, why.to_string()));
+                    self.drop_record(&Object::FirewallRule { name });
+                    why.to_string()
+                }
+                Some(e) => format!("{why}, but it could not be removed: {e}"),
+            };
+            self.status(owner).keys.insert(key.clone(), (ItemState::Failed, detail));
+            self.held.insert((owner, key));
+        }
+        let _ = self.save();
     }
 
     fn firewall_merge_warnings(&mut self, wanted: &[(i64, String, String, &FirewallRule)]) {
@@ -1451,13 +1600,42 @@ impl Pass<'_> {
                     existed: true,
                     prior: None,
                     written: fields,
-                    confirmed: true,
+                    confirmed: false,
                     secret_version: 0,
                 });
                 let _ = self.save();
+                // Now taken: kept to the part's settings below.
+                return self.tcp_printer(owner, key, t, items);
+            }
+            (Some(c), Some(r)) if r.existed => {
+                // Taken as it was (never removed), but kept to the part's driver, location, and comment, on its own
+                // port.
+                let core = json!({ "name": fields["name"], "driver": fields["driver"], "location": fields["location"],
+                                   "comment": fields["comment"] });
+                if fields_hold(c, &core) {
+                    if !r.confirmed || r.owner != owner {
+                        let mut r = r.clone();
+                        r.confirmed = true;
+                        r.owner = owner;
+                        self.put_record(r);
+                        let _ = self.save();
+                    }
+                    return (ItemState::Applied, String::new());
+                }
+                let mut spec = fields.clone();
+                if let Some(port) = c.get("port").filter(|p| p.as_str().is_some_and(|p| !p.is_empty())) {
+                    spec["port"] = port.clone();
+                }
+                let drift = r.confirmed;
+                if let Err(e) = self.sys.tcp_printer_write(&spec) {
+                    return (ItemState::Failed, format!("could not change the printer: {}", short(&e)));
+                }
+                if drift {
+                    self.drifted(owner, key, "", items);
+                }
                 return (ItemState::Applied, String::new());
             }
-            (Some(c), Some(r)) if r.existed || fields_hold(c, &fields) => {
+            (Some(c), Some(r)) if fields_hold(c, &fields) => {
                 if !r.confirmed || r.owner != owner {
                     let mut r = r.clone();
                     r.confirmed = true;
@@ -1607,7 +1785,7 @@ impl Pass<'_> {
         item: &ConfigItem,
         d: &kajigger_common::configs::DeviceNameSettings,
         items: &[ConfigItem],
-    ) -> (ItemState, String, Option<String>) {
+    ) -> (ItemState, String, Option<(String, Option<i64>)>) {
         if self.sys.domain_controller() {
             return (ItemState::NotApplicable, "a domain controller is never renamed here".into(), None);
         }
@@ -1674,6 +1852,21 @@ impl Pass<'_> {
             finish(self, true);
             return (ItemState::WaitingRestart, format!("the device is named {} at the next restart", rec.name), None);
         }
+        // A new password for the join account (the bundle's domain join part) is tried at once.
+        let join_secret = items.iter().find_map(|i| match &i.body {
+            Ok(ConfigBody::DomainJoin(_)) if i.configuration_id == item.configuration_id => Some(i.secret_version),
+            _ => None,
+        });
+        let mut rec = rec;
+        if let Some(v) = join_secret.filter(|v| *v != rec.join_secret) {
+            rec.join_secret = v;
+            rec.backoff = None;
+            if let Some(r) = self.ledger.device_name.as_mut() {
+                r.join_secret = v;
+                r.backoff = None;
+            }
+            let _ = self.save();
+        }
         if let Some(b) = rec.backoff.as_ref().filter(|b| b.next_at > self.now) {
             return (ItemState::Failed, retry_text(b), None);
         }
@@ -1717,7 +1910,8 @@ impl Pass<'_> {
                         r.backoff = Some(b.clone());
                     }
                     let _ = self.save();
-                    (ItemState::Failed, retry_text(&b), e.credentials_refused().then(|| "credentials_refused".to_string()))
+                    let reason = e.credentials_refused().then(|| ("credentials_refused".to_string(), Some(ji.secret_version)));
+                    (ItemState::Failed, retry_text(&b), reason)
                 }
             };
         }
@@ -1745,10 +1939,15 @@ impl Pass<'_> {
             return;
         };
         let (state, detail) = self.join_one(item, j, inputs, new_name);
-        let refused = self.ledger.join.as_ref().is_some_and(|r| r.credentials_refused) && state == ItemState::Failed;
+        let refused = self
+            .ledger
+            .join
+            .as_ref()
+            .filter(|r| r.credentials_refused && state == ItemState::Failed)
+            .map(|r| r.attempt_of.1);
         self.key_state(item.id, DOMAIN_JOIN_KEY, state, detail);
-        if refused {
-            self.status(item.id).reasons.insert(DOMAIN_JOIN_KEY.into(), "credentials_refused".into());
+        if let Some(version) = refused {
+            self.status(item.id).reasons.insert(DOMAIN_JOIN_KEY.into(), ("credentials_refused".into(), Some(version)));
         }
     }
 
@@ -1970,7 +2169,11 @@ mod tests {
         let n = rule_name(7, "App");
         assert!(n.starts_with("ITKJCfg-7-") && n.len() == "ITKJCfg-7-".len() + 16);
         assert_eq!(n, rule_name(7, "app"));
-        let server = vec!["203.0.113.5:443".parse().unwrap()];
+        let mut inputs = Inputs {
+            server: vec!["203.0.113.5:443".parse().unwrap()],
+            agent_exe: r"C:\Program Files\IT-Kajigger\itkj-agent.exe".into(),
+            ..Default::default()
+        };
         let rule = |remote_ports: &[&str], addrs: &[&str], protocol: &str| FirewallRule {
             name: "x".into(),
             direction: "out".into(),
@@ -1983,12 +2186,23 @@ mod tests {
             profiles: vec!["public".into()],
             enabled: true,
         };
-        assert!(blocks_agent(&rule(&[], &[], "any"), &server, ""));
-        assert!(blocks_agent(&rule(&["400-500"], &["internet"], "tcp"), &server, ""));
-        assert!(blocks_agent(&rule(&["443"], &["203.0.113.0/24"], "tcp"), &server, ""));
-        assert!(!blocks_agent(&rule(&["445"], &["internet"], "tcp"), &server, ""));
-        assert!(!blocks_agent(&rule(&[], &["10.0.0.0/8"], "tcp"), &server, ""));
-        assert!(!blocks_agent(&rule(&[], &[], "udp"), &server, ""));
+        assert!(blocks_agent(&rule(&[], &[], "any"), &inputs));
+        assert!(blocks_agent(&rule(&["400-500"], &["internet"], "tcp"), &inputs));
+        assert!(blocks_agent(&rule(&["443"], &["203.0.113.0/24"], "tcp"), &inputs));
+        assert!(blocks_agent(&rule(&["443"], &["203.0.113.0/24"], "6"), &inputs), "protocol 6 is tcp");
+        assert!(!blocks_agent(&rule(&["445"], &["internet"], "tcp"), &inputs));
+        assert!(!blocks_agent(&rule(&[], &["10.0.0.0/8"], "tcp"), &inputs));
+        assert!(!blocks_agent(&rule(&[], &[], "udp"), &inputs));
+        assert!(!blocks_agent(&rule(&[], &[], "17"), &inputs));
+        // ITKJ Remote's rendezvous server takes UDP as well.
+        inputs.remote_udp = vec!["198.51.100.9:21116".parse().unwrap()];
+        assert!(blocks_agent(&rule(&["21116"], &[], "17"), &inputs));
+        // A program's rule is told apart from the agent's; without one, and without the server's address, refused.
+        let mut other = rule(&[], &[], "tcp");
+        other.program = Some(r"C:\Tools\game.exe".into());
+        inputs.server.clear();
+        assert!(!blocks_agent(&other, &inputs));
+        assert!(blocks_agent(&rule(&["445"], &["10.1.2.3"], "tcp"), &inputs));
     }
 
     #[test]

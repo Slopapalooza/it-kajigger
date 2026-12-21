@@ -564,9 +564,10 @@ Row (`GET /rmm/configurations`, and the top of `GET /rmm/configurations/{id}`):
 - `secret_fields`: the secrets the part's type has (`wifi` and `domain_join`: `password`; `vpn`: `psk`); `has_secrets`
   says which are stored. `secrets_needed`: the ones the part's settings use (none for an `open` or enterprise Wi-Fi
   network or a VPN connection that is not L2TP; such a part keeps no secret). `secret_version` rises whenever the
-  part's secrets change.
-- `credentials_refused` (`domain_join` parts; null otherwise and once the password changes): the domain refused the
-  join account's sign-in on a device, so no device gets this password until a new one is saved (below):
+  part's secrets change, and for a `domain_join` part also when its password is entered again or its `domain` or
+  `username` changes.
+- `credentials_refused` (`domain_join` parts; null otherwise and once a new `secret_version` is saved): the domain
+  refused the join account's sign-in on a device, so no device gets this password until it is entered again (below):
   `{ secret_version, at, detail, device: { id, name } }`, `device` null when that device is not one of the technician's
   clients' or is gone.
 - `details` (`certificates` parts): what the server read from each certificate,
@@ -668,7 +669,7 @@ In the stage 3 types (from `domain_join` on) the stage 2 rules hold too, and:
   (default `none`; `time` `HH:MM` is required with `at_time` and dropped with the others; `message` defaults to "IT is
   restarting this computer to finish setting it up.").
 - `device_name`: the `pattern`'s tokens are checked, and a pattern whose literal text and `{random4}` tokens alone
-  exceed 15 characters is refused. `client_code` is never written by a technician (400): the server adds it to each
+  exceed 15 characters is refused. `{serial:N}` takes digits only (1 to 15; no sign or spaces). `client_code` is never written by a technician (400): the server adds it to each
   device's policy from the device's client's **abbreviation** (uppercase, letters, digits, and `-` only); a client
   without one gets none, and a pattern with `{client}` then fails on its devices (`this device's client has no
   abbreviation; set one on the client`). On a domain-joined device the agent renames only with the `domain_join` part
@@ -689,19 +690,27 @@ In the stage 3 types (from `domain_join` on) the stage 2 rules hold too, and:
   `secret_version`.
 - `vpn` with `tunnel: l2tp` needs `secrets.psk` (1 to 255 printable ASCII characters); a connection changed to
   another tunnel drops it.
+- `printers`: a printer's name (the last part of a shared printer's path, a TCP/IP printer's `name`) holds none of
+  `\ , ! * ? [ ]` (the printer cmdlets read the last four as wildcards).
 - `firewall_rules`: rules of different parts never conflict (their keys hold the part id); names are unique in a part.
-- `registry` values are also refused at the stage 3 places (16.18): the certificate stores, the device's name and
+  A port is digits only (`80`, `9000-9010`; no sign or spaces).
+- `registry` values are also refused at the stage 3 places (16.18): the certificate stores (the machine's, and the
+  user's `Software\Microsoft\SystemCertificates` and `Software\Policies\Microsoft\SystemCertificates`), the device's name and
   domain, per-machine printer connections, the Remote Desktop port, Windows' own local administrator password
   management, the user's `Network` key, and each stage 3 type's typed places (`mapped_drives`: the keys
-  `Network\<one letter>` and the `_LabelFromReg` values of `MountPoints2\##<server>#<share>` keys).
+  `Network\<one letter>` and the `_LabelFromReg` values of `MountPoints2\##<server>#<share>` keys; `office`: the
+  `Security` values of each app it sets, and `Security\ProtectedView` of Word, Excel, and PowerPoint, so other apps'
+  values stay open to `registry` parts).
 
 **Refused join credentials (cross-device lockout protection).** When a device reports a `domain_join` part (or a
 `device_name` part renaming a joined device with its bundle's join account) with a key whose `reason` is
-`credentials_refused`, the server holds that against the password version it last sent that device, and from then
-on answers every device's request for that password with `the join account's sign-in was refused on another device;
-enter the password again`. So a wrong password reaches the domain controller once for the whole fleet. The part
-shows `credentials_refused`; saving a new password (a new `secret_version`) ends it. The device's activity records
-`configuration.credentials_refused`.
+`credentials_refused` and the `secret_version` it tried, the server holds that against that version while it is still
+the part's, and from then on answers every device's request for that password with `the join account's sign-in was
+refused on another device; enter the password again`. So a wrong password reaches the domain controller once for the
+whole fleet. A refusal of an older version, or one that names no version, is ignored. The part shows
+`credentials_refused`. Saving the part with its password entered (even the same one, after the account was unlocked
+or its rights fixed), or with another `domain` or `username`, gives it a new `secret_version`: that ends the refusal
+and devices try again. The device's activity records `configuration.credentials_refused`.
 
 **Restarts.** `domain_join` and `device_name` parts may restart the device (their `restart` setting). The agent reports
 it with a `reboot_initiated` event whose `data.source` is `configuration`; the device's activity shows it as
@@ -718,7 +727,8 @@ rotation was set, for devices restored from an older image, then deleted). `not_
 part is removed the account keeps its last password and the server keeps it, marked no longer rotated (`rotated:
 false`), until an administrator deletes it. As with BitLocker recovery keys, passwords outlive the device record: a
 device deleted here may still be in use, and its escrowed password may be the only one anyone knows. They keep the
-device's name, serial, and client (refreshed at each rotation) and are found through `GET /rmm/admin-passwords`
+device's name, serial, and client (refreshed at each rotation, at each system inventory, and when the device moves to
+another client, whose technicians then see them and the old client's no longer do) and are found through `GET /rmm/admin-passwords`
 (`orphaned=1`). Every escrow, view, and rotation request is in the device's activity (the client's once the device
 record is gone) and the audit log (`admin_password` / `device`); passwords are never logged or returned anywhere but
 the reveal.

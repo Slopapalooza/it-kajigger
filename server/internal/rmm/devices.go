@@ -424,6 +424,11 @@ func (m *module) updateDevice(w http.ResponseWriter, r *http.Request) error {
 			return err
 		}
 		found = true
+		// Stored local administrator passwords follow the device's client, name, and serial (configurations_adminpw.go),
+		// so technicians of the client it left can no longer find or reveal them.
+		if err := refreshAdminPasswordDevice(r.Context(), tx, id); err != nil {
+			return err
+		}
 		switch {
 		case clientSet && to != from:
 			cc, err = jit.DeviceClientChanged(r.Context(), tx, id, from, to)

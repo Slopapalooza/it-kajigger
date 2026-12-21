@@ -525,30 +525,6 @@ func allowSecretRequest(deviceID, configID int64, now time.Time) bool {
 // cfgCredentialsRefused is the answer to a request for a domain join password a domain refused (16.33).
 const cfgCredentialsRefused = "the join account's sign-in was refused on another device; enter the password again"
 
-// cfgSecretsSent remembers the secret version last sent to each device for each part, so a refusal the device reports
-// later is held against the version it tried, not one a technician entered since. In memory: after a restart the
-// current version stands in.
-var cfgSecretsSent = struct {
-	mu sync.Mutex
-	m  map[[2]int64]int
-}{m: map[[2]int64]int{}}
-
-func noteSecretSent(deviceID, partID int64, version int) {
-	cfgSecretsSent.mu.Lock()
-	defer cfgSecretsSent.mu.Unlock()
-	if len(cfgSecretsSent.m) > 100_000 {
-		clear(cfgSecretsSent.m)
-	}
-	cfgSecretsSent.m[[2]int64{deviceID, partID}] = version
-}
-
-func lastSecretSent(deviceID, partID int64) (int, bool) {
-	cfgSecretsSent.mu.Lock()
-	defer cfgSecretsSent.mu.Unlock()
-	v, ok := cfgSecretsSent.m[[2]int64{deviceID, partID}]
-	return v, ok
-}
-
 // openConfigSecrets opens a configuration's stored secrets (nil when none are stored).
 func (m *module) openConfigSecrets(enc []byte) (map[string]string, error) {
 	if len(enc) == 0 {
@@ -662,7 +638,6 @@ func (m *module) onConfigSecretRequest(ctx context.Context, c *agentConn, raw []
 		return nil
 	}
 	reply(map[string]any{"secret_version": version, "values": values})
-	noteSecretSent(c.deviceID, rp.ID, version)
 	m.a.LogActivity(ctx, app.Activity{DeviceID: c.deviceID, Kind: "configuration.secret_sent", Severity: "info",
 		Message: fmt.Sprintf("Received the %s of %s: %s (version %d)", strings.Join(needed, " and "), rc.Name, rp.Label, version),
 		Data:    map[string]any{"configuration_id": rc.ID, "item_id": rp.ID, "secret_version": version}})
@@ -707,8 +682,9 @@ type cfgReportItem struct {
 	Rotation         json.RawMessage   `json:"rotation"`
 	// Set by cleanReportItem: the bounded rotation (admin_password, 16.34), and whether a key carries
 	// reason credentials_refused (16.19).
-	rotation          map[string]any
-	credentialRefused string // that key's detail
+	rotation                 map[string]any
+	credentialRefused        string // that key's detail
+	credentialRefusedVersion int    // the secret_version the agent tried (0: not given, and the refusal is ignored)
 }
 
 // cleanReportItem bounds one reported item; ok is false for an item to drop.
@@ -730,7 +706,10 @@ func cleanReportItem(it cfgReportItem) (cfgReportItem, []map[string]any, []map[s
 	it.Warnings = warnings
 	keys := []map[string]any{}
 	for _, raw := range it.Keys {
-		var k struct{ Key, State, Detail, Reason string }
+		var k struct {
+			Key, State, Detail, Reason string
+			SecretVersion              int `json:"secret_version"`
+		}
 		if len(keys) >= 200 || json.Unmarshal(raw, &k) != nil || k.Key == "" || !cfgKeyStates[k.State] {
 			continue
 		}
@@ -738,8 +717,12 @@ func cleanReportItem(it cfgReportItem) (cfgReportItem, []map[string]any, []map[s
 		// reason is a fixed word the server acts on (16.34); any other is dropped.
 		if k.Reason == "credentials_refused" {
 			key["reason"] = k.Reason
-			if it.credentialRefused == "" {
+			if k.SecretVersion > 0 {
+				key["secret_version"] = k.SecretVersion
+			}
+			if it.credentialRefused == "" && k.SecretVersion > 0 {
 				it.credentialRefused = nonEmpty(cfgLine(k.Detail, 500), "the domain refused the join account's sign-in")
+				it.credentialRefusedVersion = k.SecretVersion
 			}
 		}
 		keys = append(keys, key)
@@ -877,8 +860,8 @@ func (m *module) ingestConfigurations(ctx context.Context, c *agentConn, data js
 // noteCredentialsRefused holds a domain's refusal of a join account's sign-in (a key with reason credentials_refused)
 // against the domain_join part whose password was used: the item's own, or for a device_name part the domain_join part
 // of its bundle (16.20). From then on no device gets that password (onConfigSecretRequest) until it changes. The
-// refusal counts against the version last sent to this device, so a late report never locks out a password a
-// technician entered since.
+// refusal counts only for the secret_version the key names, and only while that is still the part's version, so a
+// late report never locks out a password a technician entered since; a key without a version is ignored.
 func (m *module) noteCredentialsRefused(ctx context.Context, ep *effectivePolicy, deviceID int64, it cfgReportItem) {
 	if ep == nil {
 		return
@@ -899,9 +882,9 @@ func (m *module) noteCredentialsRefused(ctx context.Context, ep *effectivePolicy
 	if joinPart == nil || joinPart.Type != "domain_join" {
 		return
 	}
-	version, ok := lastSecretSent(deviceID, joinPart.ID)
-	if !ok {
-		version = joinPart.SecretVersion
+	version := it.credentialRefusedVersion
+	if version <= 0 {
+		return
 	}
 	tag, err := m.a.DB.Exec(ctx, `update configuration_parts set refused_secret_version = $2, refused_device_id = $3, refused_at = now(),
 			refused_detail = $4

@@ -517,7 +517,7 @@ function Page({ id }: { id: number }) {
           className="mb-4 flex w-full flex-wrap items-center gap-x-3 gap-y-1 rounded-xl border border-red-200 bg-red-50 px-4 py-2.5 text-left text-[13.5px] text-red-900 hover:bg-red-100/60">
           <ShieldAlert className="size-4 shrink-0" aria-hidden />
           <span className="font-medium">{typeLabel(p.type)}: {refusedText(p.credentials_refused!)}</span>
-          {canEdit && <span className="text-red-800 underline-offset-2 hover:underline">Set a new password</span>}
+          {canEdit && <span className="text-red-800 underline-offset-2 hover:underline">Save the password again</span>}
         </button>
       ))}
       {n.failed > 0 && tab !== "devices" && (
