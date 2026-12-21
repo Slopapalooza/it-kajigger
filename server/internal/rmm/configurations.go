@@ -578,8 +578,21 @@ func applyParts(cur []cfgPart, in []cfgPartInput) ([]cfgPart, error) {
 			claimed[lk] = i
 		}
 	}
+	size := 0
+	for i := range out {
+		b, _ := json.Marshal(out[i].Settings)
+		size += len(b)
+	}
+	if size > cfgSettingsMax {
+		return nil, httpx.BadRequest(fmt.Sprintf("parts: the settings take %.1f MiB together; a configuration may take at most 1 MiB "+
+			"(shorten its scripts or values, or split it into several configurations)", float64(size)/(1<<20)))
+	}
 	return out, nil
 }
+
+// cfgSettingsMax is the most a configuration's settings may take, serialized (all parts together), so a few of them
+// fit into one device's policy.
+const cfgSettingsMax = 1 << 20
 
 func utf8Len(s string) int { return len([]rune(s)) }
 
@@ -942,8 +955,12 @@ func (m *module) updateConfiguration(w http.ResponseWriter, r *http.Request) err
 		if err != nil {
 			return err
 		}
-		if err := m.checkPartFiles(ctx, &next); err != nil {
-			return err
+		// Library files are checked when what they are checked against changes, so a file whose scope narrowed later
+		// does not block a rename.
+		if changed || next.AllClients != cur.AllClients || !slices.Equal(next.ClientIDs, cur.ClientIDs) {
+			if err := m.checkPartFiles(ctx, &next); err != nil {
+				return err
+			}
 		}
 		if changed {
 			next.Revision++
@@ -1019,6 +1036,18 @@ func (m *module) deleteConfiguration(w http.ResponseWriter, r *http.Request) err
 		return &httpx.Error{Status: http.StatusConflict, Code: "InUse",
 			Message: fmt.Sprintf("%s is still listed by %d policies and %d device overrides; remove it from them first", name, len(used), len(overrides)),
 			Fields:  map[string]any{"used_by": used, "overrides": visible}}
+	}
+	// Devices still undoing it would lose their progress with its reports: wait for parts being removed (from devices
+	// that reported in the last 30 days) and for devices that reported within the hour but not its removal yet.
+	var removing int
+	if err := m.a.DB.QueryRow(ctx, `select count(distinct device_id) from device_configurations where configuration_id = $1
+		and updated_at > now() - interval '30 days' and (state = 'removing' or updated_at > now() - interval '1 hour')`, id).Scan(&removing); err != nil {
+		return err
+	}
+	if removing > 0 {
+		return &httpx.Error{Status: http.StatusConflict, Code: "StillRemoving",
+			Message: fmt.Sprintf("%s is still being removed from %d devices; delete it once they have reported it removed (usually within the hour)", name, removing),
+			Fields:  map[string]any{"devices": removing}}
 	}
 	if _, err := m.a.DB.Exec(ctx, `delete from configurations where id = $1`, id); err != nil {
 		return err

@@ -174,8 +174,6 @@ fn connect(name: &str) -> io::Result<File> {
     Ok(pipe)
 }
 
-/// Tells the windows of this session that settings changed (protocol section 16.21): first with `TraySettings`, which
-/// the taskbar reads, then with no parameter. Each window gets at most 2 seconds, and hung ones are skipped.
 /// Sets the desktop wallpaper the user's own registry names (protocol section 16.11). The path is read here, in the
 /// user's session, never taken from the link.
 fn set_wallpaper_from_registry() {
@@ -208,6 +206,8 @@ fn set_wallpaper_from_registry() {
     }
 }
 
+/// Tells the windows of this session that settings changed (protocol section 16.21): first with `TraySettings`, which
+/// the taskbar reads, then with no parameter. Each window gets at most 2 seconds, and hung ones are skipped.
 fn broadcast_settings_change() {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,

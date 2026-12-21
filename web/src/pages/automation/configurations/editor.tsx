@@ -72,7 +72,9 @@ const UNDO_NOTE: Partial<Record<ConfigType, string>> = {
   script: "",
 };
 
-function TypePanel({ type, form, set, problems, canEdit }: { type: ConfigType; form: ConfigForm; set: SetForm; problems: FormProblems; canEdit: boolean }) {
+function TypePanel({ type, form, set, problems, canEdit, bundle }: {
+  type: ConfigType; form: ConfigForm; set: SetForm; problems: FormProblems; canEdit: boolean; bundle: BundleReach;
+}) {
   const meta = CONFIG_TYPES[type];
   const mine = form.parts.filter((p) => p.type === type);
   const full = form.parts.length >= MAX_PARTS;
@@ -97,7 +99,7 @@ function TypePanel({ type, form, set, problems, canEdit }: { type: ConfigType; f
         <div className="space-y-4">
           {mine.map((p) => (
             <PartCard key={p.uid} part={p} title={meta.multiple ? PART_DEFS[type].labelOf(p.draft) : meta.section} canEdit={canEdit}
-              bundle={{ all_clients: form.all_clients, client_ids: form.client_ids }}
+              bundle={bundle}
               problems={problems.parts[p.uid] ?? {}} onChange={change} onRemove={() => remove(p.uid)} />
           ))}
           {canEdit && meta.multiple && <Button icon={Plus} disabled={full} onClick={add}>Add {noun(type)}</Button>}
@@ -182,7 +184,8 @@ export function BundleEditor({ form, set, problems, editing, canEdit, section, o
               <Card><WhereFields form={form} set={set} problems={problems.general} editing={editing} /></Card>
             </div>
           ) : (
-            <TypePanel type={section} form={form} set={set} problems={problems} canEdit={canEdit} />
+            <TypePanel type={section} form={form} set={set} problems={problems} canEdit={canEdit}
+              bundle={{ all_clients: single || form.all_clients, client_ids: form.client_ids }} />
           )}
         </div>
       </div>

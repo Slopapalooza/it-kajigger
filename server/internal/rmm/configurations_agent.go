@@ -133,25 +133,62 @@ func (m *module) applyConfigurations(ctx context.Context, ep *effectivePolicy, d
 		return
 	}
 	items := []any{}
-	for _, rc := range ep.Configs {
-		for _, rp := range rc.Parts {
-			if !rp.Sent() {
-				continue
+	for i := range ep.Configs {
+		rc := &ep.Configs[i]
+		for j := range rc.Parts {
+			if rp := &rc.Parts[j]; rp.Sent() {
+				items = append(items, cfgItem(rc, rp))
 			}
-			skip := rp.Skip
-			if skip == nil {
-				skip = []string{}
-			}
-			item := map[string]any{"id": rp.ID, "configuration_id": rc.ID, "revision": rc.Revision, "type": rp.Type,
-				"name": cutRunes(rc.Name+": "+rp.Label, 200), "scope": rp.Scope, "settings": rp.Settings, "skip": skip}
-			if t := cfgTypes[rp.Type]; t != nil && len(t.Secrets) > 0 {
-				item["secret_version"] = rp.SecretVersion
-			}
-			items = append(items, item)
 		}
 	}
 	ep.AgentCfg["configurations"] = map[string]any{"items": items}
 	ep.AgentVer = agentConfigVersion(ep.AgentCfg)
+}
+
+// cfgItem is a part as the agent's section carries it (16.1).
+func cfgItem(rc *resolvedConfig, rp *resolvedPart) map[string]any {
+	skip := rp.Skip
+	if skip == nil {
+		skip = []string{}
+	}
+	item := map[string]any{"id": rp.ID, "configuration_id": rc.ID, "revision": rc.Revision, "type": rp.Type,
+		"name": cutRunes(rc.Name+": "+rp.Label, 200), "scope": rp.Scope, "settings": rp.Settings, "skip": skip}
+	if t := cfgTypes[rp.Type]; t != nil && len(t.Secrets) > 0 {
+		item["secret_version"] = rp.SecretVersion
+	}
+	return item
+}
+
+// cfgSectionMax is the most a device's configurations section may take: the agent drops frames over 4 MiB, and the
+// rest of the policy needs room.
+const cfgSectionMax = 3 << 20
+
+// cfgTooLarge is the Problem of a part that does not fit into the device's section.
+const cfgTooLarge = "the device's configurations are too large to send"
+
+// capConfigSize keeps the section under cfgSectionMax: parts are counted strongest first, and the first part that does
+// not fit, and every weaker part after it, gets a Problem and is not sent. Weaker parts only skip keys of stronger
+// ones, so what is sent stays consistent.
+func capConfigSize(configs []resolvedConfig) {
+	total, full := 0, false
+	for i := range configs {
+		rc := &configs[i]
+		for j := range rc.Parts {
+			rp := &rc.Parts[j]
+			if !rp.Sent() {
+				continue
+			}
+			if !full {
+				b, _ := json.Marshal(cfgItem(rc, rp))
+				if total+len(b)+1 <= cfgSectionMax {
+					total += len(b) + 1
+					continue
+				}
+				full = true
+			}
+			rp.Problem = cfgTooLarge
+		}
+	}
 }
 
 // cfgCandidate is a configuration a policy layer lists, with where it stands.
@@ -255,7 +292,9 @@ func (m *module) resolveConfigs(ctx context.Context, ep *effectivePolicy, client
 	}
 	rows.Close()
 	m.fillWallpaperFiles(ctx, loaded, clientID)
-	return settleConflicts(ids, loaded, sources, typeOK, supported)
+	out := settleConflicts(ids, loaded, sources, typeOK, supported)
+	capConfigSize(out)
+	return out
 }
 
 // fillWallpaperFiles fills in the library files wallpaper parts name, in the shape of a library entry (16.11, 15.2), from

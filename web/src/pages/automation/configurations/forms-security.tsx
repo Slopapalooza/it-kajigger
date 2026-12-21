@@ -47,7 +47,8 @@ export const hardeningDef: PartDef<HardeningDraft> = {
   settingsOf: (d) => Object.fromEntries(HARDENING.filter((h) => d[h.key]).map((h) => [h.key, textBool(d[h.key]!)])),
   labelOf: () => "Security hardening",
   problemsOf: (d): Problems => (HARDENING.some((h) => d[h.key]) ? {} : { empty: EMPTY }),
-  conflictKeys: (d) => HARDENING.filter((h) => d[h.key]).map((h) => (h.key === "smb1_off" ? "feature:smb1protocol" : `hardening:${h.key}`)),
+  // As the server: SMB1 shares its key with features_services, and NetBIOS has one key for every adapter (16.14).
+  conflictKeys: (d) => HARDENING.filter((h) => d[h.key]).map((h) => (h.key === "smb1_off" ? "feature:smb1protocol" : h.key === "netbios_off" ? "hardening:netbios" : `hardening:${h.key}`)),
   Fields: HardeningFields,
 };
 

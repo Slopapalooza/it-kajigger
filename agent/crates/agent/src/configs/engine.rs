@@ -400,7 +400,7 @@ impl Pass<'_> {
             match self.undo(hive, &record) {
                 Ok(true) if record.restart => {
                     wrote = true;
-                    let boot = self.sys.boot_time();
+                    let boot = self.sys.boot_id();
                     if let Some(r) = self
                         .ledger
                         .records_mut(hive)
@@ -630,7 +630,7 @@ impl Pass<'_> {
             Ok(_) => return (ItemState::Failed, format!("Windows refused the change to {label}"), true),
             Err(e) => return (ItemState::Failed, format!("could not read {label} back: {}", short(&e)), true),
         }
-        let boot = self.sys.boot_time();
+        let boot = self.sys.boot_id();
         if let Some(r) = self
             .ledger
             .records_mut(hive)
@@ -675,8 +675,10 @@ impl Pass<'_> {
     }
 
     /// Whether a change made during boot `b` still waits for the restart.
+    /// Whether Windows has not started again since boot `b` (16.5). A boot counter that cannot be read now counts
+    /// as no restart, so a state never clears without one.
     fn waits_for_restart(&self, b: Option<i64>) -> bool {
-        b.is_some_and(|b| self.sys.boot_time() <= b + 120)
+        b.is_some_and(|b| !restarted_since(self.sys.boot_id(), b))
     }
 
     fn machine(&mut self, items: &[ConfigItem]) -> Later {
@@ -719,9 +721,9 @@ impl Pass<'_> {
             self.key_state(d.owner, &d.key, state, detail);
         }
         // A restart that happened clears the marks.
-        let boot = self.sys.boot_time();
+        let boot = self.sys.boot_id();
         for r in self.ledger.machine.iter_mut() {
-            if r.restart_boot.is_some_and(|b| boot > b + 120) {
+            if r.restart_boot.is_some_and(|b| restarted_since(boot, b)) {
                 r.restart_boot = None;
             }
         }
@@ -800,20 +802,41 @@ impl Pass<'_> {
     // ----------------------------------------------------------------------------------------- places (16.5)
 
     fn places(&mut self, wanted: &[PlaceDesire], items: &[ConfigItem]) {
-        let stale: Vec<PlaceRecord> = self
+        // Undone places Windows finishes at the next restart wait for it (16.5); wanted again, they start afresh.
+        let undone: Vec<PlaceRecord> = self.ledger.places.iter().filter(|r| r.undone_boot.is_some()).cloned().collect();
+        for r in undone {
+            if wanted.iter().any(|d| d.place == r.place) || !self.waits_for_restart(r.undone_boot) {
+                self.ledger.places.retain(|x| x.place != r.place);
+                let _ = self.save();
+            } else {
+                self.key_state(r.owner, &r.key, ItemState::WaitingRestart, "Windows undoes this at the next restart".into());
+            }
+        }
+        let mut stale: Vec<PlaceRecord> = self
             .ledger
             .places
             .iter()
             .filter(|r| {
-                !self.frozen.contains(&r.owner)
+                r.undone_boot.is_none()
+                    && !self.frozen.contains(&r.owner)
                     && !self.held.contains(&(r.owner, r.key.clone()))
                     && !wanted.iter().any(|d| d.place == r.place)
             })
             .cloned()
             .collect();
+        // Power values before the plan, so each is put back into its own plan before the old plan is active again.
+        stale.sort_by_key(|r| matches!(r.place, Place::PowerPlan));
         for r in stale {
             match self.undo_place(&r) {
-                Ok(()) => {
+                Ok(true) => {
+                    let boot = self.sys.boot_id();
+                    if let Some(x) = self.ledger.places.iter_mut().find(|x| x.place == r.place) {
+                        x.undone_boot = Some(boot);
+                    }
+                    let _ = self.save();
+                    self.key_state(r.owner, &r.key, ItemState::WaitingRestart, "Windows undoes this at the next restart".into());
+                }
+                Ok(false) => {
                     self.ledger.places.retain(|x| x.place != r.place);
                     let _ = self.save();
                 }
@@ -831,15 +854,16 @@ impl Pass<'_> {
         }
     }
 
-    fn undo_place(&mut self, r: &PlaceRecord) -> io::Result<()> {
+    /// Puts a place back; `true` when Windows finishes that at the next restart.
+    fn undo_place(&mut self, r: &PlaceRecord) -> io::Result<bool> {
         if r.keep {
-            return Ok(());
+            return Ok(false);
         }
-        let Some(prior) = &r.prior else { return Ok(()) };
-        let Some(current) = self.sys.place_read(&r.place)? else { return Ok(()) };
+        let Some(prior) = &r.prior else { return Ok(false) };
+        let Some(current) = self.sys.place_read(&r.place)? else { return Ok(false) };
         if !Place::holds(&current, &r.written) {
             // Changed since by someone else: theirs stays.
-            return Ok(());
+            return Ok(false);
         }
         let back = match (&r.place, prior) {
             // A service gets its start type back, and is started again if it ran before (never stopped).
@@ -852,13 +876,12 @@ impl Pass<'_> {
                 if ran && !runs {
                     self.sys.service_control(name, true)?;
                 }
-                return Ok(());
+                return Ok(false);
             }
             (Place::Feature { .. }, Value::String(s)) => json!(s.replace("enable_pending", "enabled").replace("disable_pending", "disabled")),
             (_, v) => v.clone(),
         };
-        self.sys.place_write(&r.place, &back)?;
-        Ok(())
+        self.sys.place_write(&r.place, &back)
     }
 
     fn apply_place(&mut self, d: &PlaceDesire, items: &[ConfigItem]) -> (ItemState, String) {
@@ -927,6 +950,7 @@ impl Pass<'_> {
                     revision: d.revision,
                     restart_boot: None,
                     checked_at: self.now,
+                    undone_boot: None,
                 });
                 if Place::holds(&current, &d.want) {
                     let r = self.ledger.places.last_mut().expect("just pushed");
@@ -957,7 +981,7 @@ impl Pass<'_> {
                 Err(e) => return (ItemState::Failed, format!("could not read {label} back: {}", short(&e))),
             }
         }
-        let boot = self.sys.boot_time();
+        let boot = self.sys.boot_id();
         let now = self.now;
         if let Some(r) = self.ledger.places.iter_mut().find(|r| r.place == d.place) {
             r.confirmed = true;
@@ -1383,6 +1407,18 @@ impl Pass<'_> {
                 results.extend(self.offline_user(&classes, &want.classes));
             }
 
+            // Values the agent refuses to write: failed on the key and for this user, as on the machine (16.7).
+            for (owner, key, why) in &want.failed {
+                self.key_state(*owner, key, ItemState::Failed, why.clone());
+                results.push(Done {
+                    owner: *owner,
+                    key: key.clone(),
+                    state: ItemState::Failed,
+                    detail: why.clone(),
+                    unrestorable: None,
+                    wrote: false,
+                });
+            }
             let mut per_item: BTreeMap<i64, (ItemState, String)> = BTreeMap::new();
             for d in &results {
                 if let Some(w) = &d.unrestorable {
@@ -1867,6 +1903,11 @@ fn item_detail(
             .find(|d| !d.is_empty())
             .unwrap_or_default(),
     }
+}
+
+/// Whether boot `now` is a later start of Windows than boot `then` (both `BootId` values; 0 is unknown).
+fn restarted_since(now: i64, then: i64) -> bool {
+    now != 0 && then != 0 && now != then
 }
 
 /// What a place is called in details.

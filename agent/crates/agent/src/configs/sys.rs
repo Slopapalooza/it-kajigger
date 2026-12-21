@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use kajigger_common::configs::{
-    machine_typed, machine_typed_key, registry_refused, user_typed, user_typed_key, CLASSIC_MENU_CLSID,
+    machine_typed_key, machine_typed_written, registry_refused, user_typed, user_typed_key, CLASSIC_MENU_CLSID,
 };
 
 /// Registry data as the engine compares and restores it.
@@ -49,7 +49,8 @@ pub const CLASSES_SUFFIX: &str = "_Classes";
 pub enum Place {
     TimeZone,
     PowerPlan,
-    PowerValue { subgroup: String, setting: String, ac: bool },
+    /// One AC or DC value of one power plan (`scheme`, a GUID), read and written in that plan whichever is active.
+    PowerValue { scheme: String, subgroup: String, setting: String, ac: bool },
     Hibernate,
     AccountName { rid: u32 },
     AccountDisabled { rid: u32 },
@@ -159,8 +160,9 @@ pub trait System {
     fn domain_controller(&self) -> bool;
     /// `EditionID` (`Professional`, `Enterprise`, `Core`, `ServerStandard`, ...).
     fn edition(&self) -> String;
-    /// When the device last started, in Unix seconds.
-    fn boot_time(&self) -> i64;
+    /// Which start of Windows this is: the boot counter Windows keeps in `BootId` (16.5), which rises at every
+    /// start and is unaffected by clock changes; 0 when it cannot be read.
+    fn boot_id(&self) -> i64;
 
     /// A place's current value, or `None` when the device does not have it (an unknown feature, a missing service,
     /// a power plan that does not exist). An error for one that cannot be managed says why.
@@ -242,7 +244,7 @@ pub fn allowed(hive: &Hive, path: &str, name: Option<&str>) -> bool {
     }
     match hive {
         Hive::Machine => match name {
-            Some(_) => machine_typed(path, name).is_some() || registry_refused(path, name, false).is_none(),
+            Some(_) => machine_typed_written(path, name).is_some() || registry_refused(path, name, false).is_none(),
             None => machine_typed_key(path).is_some(),
         },
         Hive::User(h) => {

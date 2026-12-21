@@ -467,6 +467,12 @@ function Page({ id }: { id: number }) {
         setBlocked({ used_by: errorData<ConfigurationDetail["used_by"]>(e, "used_by") ?? c.used_by, overrides: errorData<ConfigurationDetail["overrides"]>(e, "overrides") ?? c.overrides });
         return;
       }
+      // Taken out of every policy, but devices are still undoing it and report that back.
+      if (errorIs(e, "StillRemoving")) {
+        const n = Number(errorData(e, "devices") ?? 0);
+        toast(`${n > 0 ? `${plural(n, "device")} ${n === 1 ? "is" : "are"}` : "Some devices are"} still undoing this configuration. You can delete it once they have reported, usually within an hour.`, "info");
+        return;
+      }
       toast(errorMessage(e), "error");
     }
   };

@@ -111,6 +111,18 @@ func TestStage2Refusals(t *testing.T) {
 		{"password_policy", `{"on_domain": "force"}`, "set at least one setting"},
 		{"explorer", `{"values": {"ribbon": {"value": true}}}`, "settings.values.ribbon: unknown setting"},
 		{"explorer", `{"values": {}}`, "set at least one value"},
+		{"explorer", `{"values": {"bogus": null}}`, "settings.values.bogus: unknown setting"},
+		{"registry", reg("machine", `SYSTEM\CurrentControlSet\Services\Spooler`, "Start"), "use the features_services type"},
+		{"registry", reg("machine", `SYSTEM\CurrentControlSet\Services\Spooler`, "DelayedAutostart"), "use the features_services type"},
+		{"registry", reg("machine", `SYSTEM\CurrentControlSet\Services\Dnscache\Parameters`, "MaxCacheTtl"), "the service dnscache"},
+		{"registry", reg("machine", `SYSTEM\CurrentControlSet\Services\WinDefend`, "Start"), "the service windefend"},
+		{"registry", reg("machine", `SOFTWARE\Policies\Microsoft\WindowsFirewall\DomainProfile`, "EnableFirewall"), "firewall store"},
+		{"registry", reg("machine", `SYSTEM\CurrentControlSet\Services\UserManager\Parameters`, "x"), "the service usermanager"},
+		{"registry", reg("machine", `SYSTEM\CurrentControlSet\Control\SecurityProviders`, "SecurityProviders"), "loaded into LSASS"},
+		{"features_services", `{"services": [{"name": "Appinfo", "startup": "disabled"}]}`, "never managed"},
+		{"features_services", `{"services": [{"name": "wcmsvc", "startup": "disabled"}]}`, "never managed"},
+		{"features_services", `{"services": [{"name": "UserManager", "startup": "disabled"}]}`, "never managed"},
+		{"password_policy", `{"lockout_threshold": 5, "lockout_duration_minutes": 0}`, "at least 1 when a lockout threshold is set"},
 		// time
 		{"time", `{"time_zone": "Mars Standard Time"}`, "settings.time_zone"},
 		{"time", `{"time_zone": "UTC", "automatic_time_zone": true}`, "settings.automatic_time_zone"},
@@ -200,6 +212,7 @@ func TestStage2Refusals(t *testing.T) {
 	mustNormalize(t, "features_services", `{"features": [{"name": "MicrosoftWindowsPowerShellV2Root", "state": "disabled"}]}`)
 	mustNormalize(t, "registry", reg("machine", `SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System`, "EnableLUA"))
 	mustNormalize(t, "registry", reg("machine", `SYSTEM\CurrentControlSet\Services\NetBT\Parameters`, "NetbiosOptions"))
+	mustNormalize(t, "registry", reg("machine", `SYSTEM\CurrentControlSet\Services\Spooler\Parameters`, "Start"))
 }
 
 // TestStage2Bundles: multiple per type, and conflict keys shared across types within one bundle.
@@ -261,5 +274,53 @@ func TestStage2Bundles(t *testing.T) {
 	}
 	if wallpaperFileProblem("a.JPEG", 10) != "" || wallpaperFileProblem("a.gif", 10) == "" || wallpaperFileProblem("a.png", wallpaperMaxSize+1) == "" {
 		t.Fatal("wallpaper file checks")
+	}
+}
+
+// TestConfigurationSizeCaps: a configuration's settings take at most 1 MiB, and a device's section at most 3 MiB,
+// strongest parts first.
+func TestConfigurationSizeCaps(t *testing.T) {
+	script := func(n int) cfgPartInput {
+		raw, _ := json.Marshal(map[string]any{"run_as": "system", "detect": strings.Repeat("x", n)})
+		return cfgPartInput{Type: "script", Settings: raw}
+	}
+	parts := make([]cfgPartInput, 16)
+	for i := range parts {
+		parts[i] = script(cfgScriptMax)
+	}
+	if _, err := applyParts(nil, parts); err == nil || !strings.Contains(err.Error(), "at most 1 MiB") {
+		t.Fatalf("16 full scripts: %v", err)
+	}
+	if _, err := applyParts(nil, parts[:15]); err != nil {
+		t.Fatalf("15 full scripts: %v", err)
+	}
+	big := map[string]any{"detect": strings.Repeat("y", 900_000)}
+	var configs []resolvedConfig
+	for i := int64(1); i <= 5; i++ {
+		configs = append(configs, resolvedConfig{ID: i, Revision: 1, Parts: []resolvedPart{
+			{ID: i * 10, Type: "script", Settings: big}, {ID: i*10 + 1, Type: "time", Settings: map[string]any{"time_zone": "UTC"}}}})
+	}
+	configs[0].Parts[1].Unsupported = true
+	capConfigSize(configs)
+	var sent []int64
+	size := 0
+	for i := range configs {
+		for j := range configs[i].Parts {
+			rp := &configs[i].Parts[j]
+			if rp.Sent() {
+				sent = append(sent, rp.ID)
+				b, _ := json.Marshal(cfgItem(&configs[i], rp))
+				size += len(b)
+			} else if !rp.Unsupported && rp.Problem != cfgTooLarge {
+				t.Fatalf("part %d not sent without the size problem: %+v", rp.ID, rp)
+			}
+		}
+	}
+	// The first three scripts fit, with the time parts between them; everything from the fourth script on waits.
+	if toJSON(sent) != "[10,20,21,30,31]" || size > cfgSectionMax {
+		t.Fatalf("sent %v (%d bytes)", sent, size)
+	}
+	if st, detail := cfgDeviceState(&configs[4], &configs[4].Parts[0], nil); st != "failed" || detail != cfgTooLarge {
+		t.Fatalf("state: %s %s", st, detail)
 	}
 }

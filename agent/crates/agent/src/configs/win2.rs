@@ -94,10 +94,14 @@ pub fn ad_joined() -> bool {
     }
 }
 
-pub fn boot_time() -> i64 {
-    // SAFETY: no arguments.
-    let up = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() } / 1000;
-    time::OffsetDateTime::now_utc().unix_timestamp() - up as i64
+/// Windows' boot counter (`BootId` under `Session Manager\Memory Management\PrefetchParameters`), which rises at
+/// every start of Windows. Unlike "now minus uptime" it does not move when the clock is set, so a time resync never
+/// passes for a restart. 0 when it cannot be read.
+pub fn boot_id() -> i64 {
+    hklm(r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters")
+        .and_then(|k| k.get_value::<u32, _>("BootId"))
+        .map(i64::from)
+        .unwrap_or(0)
 }
 
 // ---------------------------------------------------------------------------------------------------- places
@@ -106,13 +110,13 @@ pub fn place_read(place: &Place, tmp: &Path) -> io::Result<Option<Value>> {
     match place {
         Place::TimeZone => Ok(Some(json!(time_zone()))),
         Place::PowerPlan => Ok(Some(json!(guid_text(&active_scheme()?)))),
-        Place::PowerValue { subgroup, setting, ac } => power_read(subgroup, setting, *ac),
-        Place::Hibernate => Ok(Some(json!(
-            hklm(r"SYSTEM\CurrentControlSet\Control\Power")
-                .and_then(|k| k.get_value::<u32, _>("HibernateEnabled"))
-                .unwrap_or(0)
-                == 1
-        ))),
+        Place::PowerValue {
+            scheme,
+            subgroup,
+            setting,
+            ac,
+        } => power_read(scheme, subgroup, setting, *ac),
+        Place::Hibernate => Ok(Some(json!(hiber_file_present()?))),
         Place::AccountName { rid } => Ok(account(*rid)?.map(|a| json!(a.name))),
         Place::AccountDisabled { rid } => Ok(account(*rid)?.map(|a| json!(a.disabled))),
         Place::PasswordPolicy { field } if field == "complexity" => Ok(Some(json!(complexity_read(tmp)?))),
@@ -144,12 +148,17 @@ pub fn place_write(place: &Place, value: &Value, tmp: &Path) -> io::Result<bool>
             }
             Ok(false)
         }
-        Place::PowerValue { subgroup, setting, ac } => {
+        Place::PowerValue {
+            scheme,
+            subgroup,
+            setting,
+            ac,
+        } => {
             let v = value
                 .as_u64()
                 .and_then(|n| u32::try_from(n).ok())
                 .ok_or_else(|| other("a power value is a number"))?;
-            power_write(subgroup, setting, *ac, v)?;
+            power_write(scheme, subgroup, setting, *ac, v)?;
             Ok(false)
         }
         Place::Hibernate => {
@@ -293,13 +302,12 @@ fn active_scheme() -> io::Result<GUID> {
     }
 }
 
-fn power_read(subgroup: &str, setting: &str, ac: bool) -> io::Result<Option<Value>> {
+fn power_read(scheme: &str, subgroup: &str, setting: &str, ac: bool) -> io::Result<Option<Value>> {
     use windows_sys::Win32::System::Power::{PowerReadACValueIndex, PowerReadDCValueIndex};
-    let (sub, set) = (parse_guid(subgroup), parse_guid(setting));
-    let (Some(sub), Some(set)) = (sub, set) else {
+    let (scheme, sub, set) = (parse_guid(scheme), parse_guid(subgroup), parse_guid(setting));
+    let (Some(scheme), Some(sub), Some(set)) = (scheme, sub, set) else {
         return Err(other("not a power setting GUID"));
     };
-    let scheme = active_scheme()?;
     let mut v = 0u32;
     // SAFETY: valid GUIDs and an out pointer.
     let r = unsafe {
@@ -316,13 +324,12 @@ fn power_read(subgroup: &str, setting: &str, ac: bool) -> io::Result<Option<Valu
     }
 }
 
-fn power_write(subgroup: &str, setting: &str, ac: bool, v: u32) -> io::Result<()> {
+fn power_write(scheme: &str, subgroup: &str, setting: &str, ac: bool, v: u32) -> io::Result<()> {
     use windows_sys::Win32::System::Power::{PowerSetActiveScheme, PowerWriteACValueIndex, PowerWriteDCValueIndex};
-    let (sub, set) = (parse_guid(subgroup), parse_guid(setting));
-    let (Some(sub), Some(set)) = (sub, set) else {
+    let (scheme, sub, set) = (parse_guid(scheme), parse_guid(subgroup), parse_guid(setting));
+    let (Some(scheme), Some(sub), Some(set)) = (scheme, sub, set) else {
         return Err(other("not a power setting GUID"));
     };
-    let scheme = active_scheme()?;
     // SAFETY: valid GUIDs.
     let r = unsafe {
         if ac {
@@ -334,7 +341,11 @@ fn power_write(subgroup: &str, setting: &str, ac: bool, v: u32) -> io::Result<()
     if r != 0 {
         return Err(win32(r));
     }
-    // The active plan takes a changed value when it is set active again.
+    // The active plan takes a changed value when it is set active again; another plan is left inactive.
+    let active = active_scheme()?;
+    if guid_text(&active) != guid_text(&scheme) {
+        return Ok(());
+    }
     // SAFETY: a valid GUID.
     let r = unsafe { PowerSetActiveScheme(null_mut(), &scheme) };
     if r != 0 {
@@ -374,6 +385,19 @@ pub fn power_scheme_exists(guid: &str) -> bool {
         }
     }
     false
+}
+
+/// Whether hibernation is on: `SYSTEM_POWER_CAPABILITIES.HiberFilePresent`, the state Windows acts on (16.9). The
+/// `HibernateEnabled` value is not used: it is often absent, and then Windows' own default decides.
+fn hiber_file_present() -> io::Result<bool> {
+    use windows_sys::Win32::System::Power::{GetPwrCapabilities, SYSTEM_POWER_CAPABILITIES};
+    // SAFETY: a zeroed plain structure Windows fills in.
+    let mut c: SYSTEM_POWER_CAPABILITIES = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid out pointer.
+    if unsafe { GetPwrCapabilities(&mut c) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(c.HiberFilePresent != 0)
 }
 
 pub fn power_caps() -> PowerCaps {
@@ -1142,7 +1166,7 @@ mod tests {
         let _ = edition();
         let _ = domain_controller();
         let _ = ad_joined();
-        assert!(boot_time() > 0);
+        assert!(boot_id() > 0);
         let _ = power_caps();
         assert!(active_scheme().is_ok());
         assert!(power_scheme_exists(&guid_text(&active_scheme().unwrap())));

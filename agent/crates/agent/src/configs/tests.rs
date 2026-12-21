@@ -87,7 +87,7 @@ impl Fake {
             ad: false,
             dc: false,
             edition: "Professional".into(),
-            boot: RefCell::new(1_700_000_000),
+            boot: RefCell::new(41),
             places: RefCell::default(),
             restart_places: BTreeSet::new(),
             failing_places: BTreeSet::new(),
@@ -261,7 +261,7 @@ impl System for Fake {
     fn edition(&self) -> String {
         self.edition.clone()
     }
-    fn boot_time(&self) -> i64 {
+    fn boot_id(&self) -> i64 {
         *self.boot.borrow()
     }
     fn place_read(&self, place: &Place) -> io::Result<Option<Value>> {

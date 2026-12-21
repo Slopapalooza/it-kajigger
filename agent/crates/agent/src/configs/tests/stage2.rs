@@ -264,6 +264,7 @@ fn power_settings_apply_where_the_hardware_has_them() {
     let mut fake = Fake::new();
     fake.caps.battery = false;
     let sleep = |ac| Place::PowerValue {
+        scheme: "381b4222-f694-41f0-9685-ff5bb260df2e".into(),
         subgroup: "238c9fa8-0aad-41ed-83f4-97be242c8f20".into(),
         setting: "29f6c1db-86da-48c5-9fdb-f2b67b1f44da".into(),
         ac,
@@ -315,7 +316,7 @@ fn the_inactivity_lock_waits_for_a_restart() {
         rig.fake.get("HKLM", SYS, "LegalNoticeText"),
         Some(RegData::Sz("Authorized use only.\r\nActivity is logged.".into()))
     );
-    *rig.fake.boot.borrow_mut() += 3600;
+    *rig.fake.boot.borrow_mut() += 1;
     let o = rig.pass(&list, &none());
     assert_eq!(report(&o, 5).state, ItemState::Applied);
 }
@@ -661,7 +662,7 @@ fn undoing_lsa_protection_waits_for_the_restart() {
     )]));
     let o = rig.pass(&list, &none());
     assert_eq!(report(&o, 9).state, ItemState::WaitingRestart);
-    *rig.fake.boot.borrow_mut() += 3600;
+    *rig.fake.boot.borrow_mut() += 1;
     assert_eq!(report(&rig.pass(&list, &none()), 9).state, ItemState::Applied);
 
     // Removed: the value goes back at once, and the item waits for the restart that makes Windows take it.
@@ -674,7 +675,7 @@ fn undoing_lsa_protection_waits_for_the_restart() {
     assert!(actions(&o).is_empty());
     let o = rig.pass(&[], &none());
     assert_eq!(report(&o, 9).state, ItemState::WaitingRestart, "still the same boot");
-    *rig.fake.boot.borrow_mut() += 3600;
+    *rig.fake.boot.borrow_mut() += 1;
     let o = rig.pass(&[], &none());
     assert_eq!(actions(&o), vec!["removed"]);
     assert!(o.reports.is_empty() && rig.ledger.machine.is_empty());
@@ -688,7 +689,7 @@ fn undoing_lsa_protection_waits_for_the_restart() {
         json!({ "lsa_protection": true, "llmnr_off": true })
     )]));
     rig.pass(&both, &none());
-    *rig.fake.boot.borrow_mut() += 3600;
+    *rig.fake.boot.borrow_mut() += 1;
     let less = items(json!([part(
         9,
         3,
@@ -1013,4 +1014,179 @@ fn user_checks_run_per_signed_in_user() {
     // A new sign-in runs it again.
     rig.fake.signed_in = vec![(5, PAT.into())];
     assert_eq!(rig.pass(&list, &none()).scripts_due.len(), 1);
+}
+
+// ------------------------------------------------------------------------------------------- review fixes
+
+const BALANCED: &str = "381b4222-f694-41f0-9685-ff5bb260df2e";
+const HIGH: &str = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c";
+
+fn ac_sleep(scheme: &str) -> Place {
+    Place::PowerValue {
+        scheme: scheme.into(),
+        subgroup: "238c9fa8-0aad-41ed-83f4-97be242c8f20".into(),
+        setting: "29f6c1db-86da-48c5-9fdb-f2b67b1f44da".into(),
+        ac: true,
+    }
+}
+
+#[test]
+fn power_values_are_written_and_undone_in_their_own_plan() {
+    let mut fake = Fake::new();
+    fake.schemes.insert(HIGH.into());
+    fake.set_place(Place::PowerPlan, json!(BALANCED));
+    fake.set_place(ac_sleep(BALANCED), json!(1800));
+    fake.set_place(ac_sleep(HIGH), json!(3600));
+    let mut rig = Rig::new(fake);
+    // The plan in one bundle, the timeout in another: the timeout goes into the plan that is set.
+    let list = items(json!([
+        part(4, 1, "power", "machine", json!({ "plan": "high_performance" })),
+        part(5, 1, "power", "machine", json!({ "ac": { "sleep_minutes": 0 } })),
+    ]));
+    let o = rig.pass(&list, &none());
+    assert_eq!(key_state(&o, 4, "power:plan"), Some(ItemState::Applied));
+    assert_eq!(key_state(&o, 5, "power:ac.sleep_minutes"), Some(ItemState::Applied));
+    assert_eq!(rig.fake.place(&Place::PowerPlan), Some(json!(HIGH)));
+    assert_eq!(rig.fake.place(&ac_sleep(HIGH)), Some(json!(0)));
+    assert_eq!(rig.fake.place(&ac_sleep(BALANCED)), Some(json!(1800)), "the other plan is left alone");
+
+    // Both removed: the value goes back into High performance, then Balanced is active again, untouched.
+    rig.pass(&[], &none());
+    assert_eq!(rig.fake.place(&ac_sleep(HIGH)), Some(json!(3600)));
+    assert_eq!(rig.fake.place(&Place::PowerPlan), Some(json!(BALANCED)));
+    assert_eq!(rig.fake.place(&ac_sleep(BALANCED)), Some(json!(1800)));
+    assert!(rig.ledger.places.is_empty());
+}
+
+#[test]
+fn undoing_a_feature_windows_finishes_at_restart_waits_for_it() {
+    let fake = Fake::new();
+    let telnet = Place::Feature {
+        name: "TelnetClient".into(),
+    };
+    fake.set_place(telnet.clone(), json!("disabled"));
+    let mut fake = fake;
+    fake.restart_places.insert(telnet.clone());
+    let mut rig = Rig::new(fake);
+    let list = items(json!([part(
+        12,
+        1,
+        "features_services",
+        "machine",
+        json!({ "features": [{ "name": "TelnetClient", "state": "enabled" }] })
+    )]));
+    assert_eq!(report(&rig.pass(&list, &none()), 12).state, ItemState::WaitingRestart);
+    // Windows finished it at the restart.
+    *rig.fake.boot.borrow_mut() += 1;
+    rig.fake.set_place(telnet.clone(), json!("enabled"));
+    rig.now += 25 * 3600;
+    assert_eq!(report(&rig.pass(&list, &none()), 12).state, ItemState::Applied);
+
+    let o = rig.pass(&[], &none());
+    assert_eq!(rig.fake.place(&telnet), Some(json!("disable_pending")));
+    assert_eq!(
+        (report(&o, 12).state, report(&o, 12).detail.as_str()),
+        (ItemState::WaitingRestart, "Windows undoes this at the next restart")
+    );
+    let o = rig.pass(&[], &none());
+    assert_eq!(report(&o, 12).state, ItemState::WaitingRestart, "still the same boot");
+    assert_eq!(*rig.fake.writes.borrow(), 2, "undone once, not again");
+    *rig.fake.boot.borrow_mut() += 1;
+    let o = rig.pass(&[], &none());
+    assert!(o.reports.is_empty() && rig.ledger.places.is_empty());
+}
+
+#[test]
+fn a_clock_change_is_not_a_restart() {
+    let mut rig = Rig::new(Fake::new());
+    let list = items(json!([part(
+        5,
+        1,
+        "screen_lock",
+        "machine",
+        json!({ "inactivity_lock_minutes": 10 })
+    )]));
+    assert_eq!(report(&rig.pass(&list, &none()), 5).state, ItemState::WaitingRestart);
+    // The clock jumps (a time resync) in either direction: the same boot, so still waiting.
+    for step in [3 * 3600, -6 * 3600, 30 * 86_400] {
+        rig.now += step;
+        assert_eq!(report(&rig.pass(&list, &none()), 5).state, ItemState::WaitingRestart);
+    }
+    // A boot counter that cannot be read is no restart either.
+    let boot = *rig.fake.boot.borrow();
+    *rig.fake.boot.borrow_mut() = 0;
+    assert_eq!(report(&rig.pass(&list, &none()), 5).state, ItemState::WaitingRestart);
+    *rig.fake.boot.borrow_mut() = boot + 1;
+    assert_eq!(report(&rig.pass(&list, &none()), 5).state, ItemState::Applied);
+}
+
+#[test]
+fn lockout_never_locks_until_an_administrator_unlocks() {
+    let field = |f: &str| Place::PasswordPolicy { field: f.into() };
+    // Refused outright when the part sets both.
+    let list = items(json!([part(
+        11,
+        1,
+        "password_policy",
+        "machine",
+        json!({ "lockout_threshold": 5, "lockout_duration_minutes": 0, "lockout_reset_minutes": 10 })
+    )]));
+    let mut rig = Rig::new(Fake::new());
+    assert_eq!(report(&rig.pass(&list, &none()), 11).state, ItemState::Failed);
+
+    // A threshold alone on a device whose duration is 0: that key fails and nothing changes.
+    let fake = Fake::new();
+    fake.set_place(field("lockout_threshold"), json!(0));
+    fake.set_place(field("lockout_duration_minutes"), json!(0));
+    fake.set_place(field("min_length"), json!(0));
+    let mut rig = Rig::new(fake);
+    let list = items(json!([part(
+        11,
+        1,
+        "password_policy",
+        "machine",
+        json!({ "lockout_threshold": 5, "min_length": 12 })
+    )]));
+    let o = rig.pass(&list, &none());
+    assert_eq!(key_state(&o, 11, "password:lockout_threshold"), Some(ItemState::Failed));
+    assert!(report(&o, 11).detail.contains("lockout_duration_minutes"), "{}", report(&o, 11).detail);
+    assert_eq!(key_state(&o, 11, "password:min_length"), Some(ItemState::Applied));
+    assert_eq!(rig.fake.place(&field("lockout_threshold")), Some(json!(0)));
+
+    // With a duration from another bundle the pair is fine.
+    let list = items(json!([
+        part(11, 2, "password_policy", "machine", json!({ "lockout_threshold": 5 })),
+        part(12, 1, "password_policy", "machine", json!({ "lockout_duration_minutes": 15 })),
+    ]));
+    let o = rig.pass(&list, &none());
+    assert_eq!(key_state(&o, 11, "password:lockout_threshold"), Some(ItemState::Applied));
+    assert_eq!(rig.fake.place(&field("lockout_threshold")), Some(json!(5)));
+    assert_eq!(rig.fake.place(&field("lockout_duration_minutes")), Some(json!(15)));
+}
+
+#[test]
+fn a_refused_user_value_fails_its_key_for_each_user() {
+    let mut fake = Fake::new();
+    fake.user(PAT, "ACME\\pat", true);
+    let mut rig = Rig::new(fake);
+    let mut list = items(json!([part(
+        2,
+        1,
+        "registry",
+        "user",
+        json!({ "hive": "user", "values": [
+        { "path": r"Software\Acme", "name": "Theme", "type": "sz", "data": "dark", "mode": "enforce" },
+        { "path": r"Software\Acme", "name": "Other", "type": "sz", "data": "x", "mode": "enforce" } ] })
+    )]));
+    // As if the server had sent a place the agent refuses (the parser refuses it too, so it is put in here).
+    let Ok(kajigger_common::configs::ConfigBody::Registry(r)) = &mut list[0].body else { panic!("registry") };
+    r.values[1].path = r"Software\ITKJ\Agent".into();
+    let key = r.values[1].key(true);
+    let o = rig.pass(&list, &none());
+    assert_eq!(key_state(&o, 2, &key), Some(ItemState::Failed));
+    let pat = report(&o, 2).users.iter().find(|u| u.sid == PAT).cloned().expect("pat");
+    assert_eq!(pat.state, ItemState::Failed);
+    assert!(pat.detail.contains("never written"), "{}", pat.detail);
+    assert!(rig.fake.get(PAT, r"Software\ITKJ\Agent", "Other").is_none());
+    assert_eq!(rig.fake.get(PAT, r"Software\Acme", "Theme"), Some(RegData::Sz("dark".into())));
 }

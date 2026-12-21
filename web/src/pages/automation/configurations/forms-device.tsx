@@ -346,7 +346,11 @@ export const passwordDef: PartDef<PasswordDraft> = {
     if (!out.min_age_days && min !== null && max !== null && max !== 0 && min >= max) out.min_age_days = "Must be less than the days after which passwords expire.";
     const dur = n("lockout_duration_minutes");
     const reset = n("lockout_reset_minutes");
-    if (!out.lockout_duration_minutes && dur !== null && dur !== 0 && reset !== null && dur < reset) out.lockout_duration_minutes = "Must be at least the minutes after which the count resets, or 0.";
+    const threshold = n("lockout_threshold");
+    if (!out.lockout_duration_minutes && threshold !== null && threshold > 0 && dur === 0) {
+      out.lockout_duration_minutes = "At least 1 minute when Lock out after is above 0: 0 locks accounts, the built-in Administrator included, until someone unlocks them.";
+    }
+    if (!out.lockout_duration_minutes && dur !== null && dur !== 0 && reset !== null && dur < reset) out.lockout_duration_minutes = "Must be at least the minutes after which the count resets.";
     if (!PASSWORD_FIELDS.some((f) => d.values[f.key]) && !d.complexity) out.empty = EMPTY;
     return out;
   },

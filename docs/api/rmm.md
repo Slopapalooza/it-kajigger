@@ -596,11 +596,21 @@ The server applies each section's rules when a part is saved (400 naming the fie
 - An unknown field is refused, an absent or `null` optional field means "leave it alone" (it is not stored), and a
   part must set at least one setting.
 - `registry` values are refused at the places 16.7 never writes (IT-Kajigger's own registration, LSA, sign-in
-  hooks, Image File Execution Options, Defender, the firewall policy, the user's classes hive) and at the places a
+  hooks, Image File Execution Options, Defender, the firewall policy and Group Policy's firewall store, the
+  `SecurityProviders` value, the user's classes hive, and everything under
+  `SYSTEM\CurrentControlSet\Services\<name>` for a service `features_services` never manages) and at the places a
   typed configuration writes ("typed places", 16.5): `use the screen_lock type for SOFTWARE\...\InactivityTimeoutSecs`.
-  Paths are compared case-insensitively, as prefixes for keys, with `WOW6432Node` removed.
+  Every service's `Start` and `DelayedAutostart` values belong to `features_services`. Paths are compared
+  case-insensitively, as prefixes for keys, with `WOW6432Node` removed.
 - `features_services` refuses the features and services 16.17 never manages (IT-Kajigger's, the ones the agent
-  needs to run and stay connected, patching, the antivirus section's, and `W32Time` and `tzautoupdate`).
+  needs to run and stay connected, elevation and sign-in, patching, the antivirus section's, and `W32Time` and
+  `tzautoupdate`).
+- `password_policy` refuses `lockout_threshold` above 0 with `lockout_duration_minutes` 0 (accounts would stay
+  locked until an administrator unlocks them, the built-in Administrator included).
+- **Size.** A configuration's settings take at most 1 MiB together (serialized; 400 otherwise), and a device's
+  configurations section at most 3 MiB, so its policy stays under the agent's 4 MiB frame limit: parts are counted
+  strongest first, and the first part that does not fit, and every weaker one, is not sent and shows `failed` with
+  `the device's configurations are too large to send`.
 - `time_zone` must be a Windows time zone ID the server knows (the IDs of CLDR's Windows mapping).
 - `script`: `detect` and `fix` are 1 to 65,536 characters each. Scripts are shown to everyone who can read the
   configuration, as policies' scripts are; they hold no secrets.
@@ -609,7 +619,8 @@ The server applies each section's rules when a part is saved (400 naming the fie
 - `wallpaper` names files of the file library: `desktop.file` and `lock_screen.file` are `{ file_id }` (the other
   fields of the agent's shape may be sent back and are dropped). Each file must have a version, be a `.jpg`, `.jpeg`,
   `.png`, or `.bmp` of at most 50 MiB, and be available to every client the configuration is available to (to all
-  clients when it is): saving the part, or changing the configuration's clients, is refused otherwise. The server
+  clients when it is): a save that changes the parts or the configuration's clients is refused otherwise (a rename
+  is not). The server
   fills in the file's current version (`version_id`, `name`, `sha256`, `size`) when it builds each device's policy,
   so a new version reaches devices without a new revision. A device whose client the file is no longer available to
   (its scope changed later) does not get the part: it shows `failed` with `the image is not available to this
@@ -634,7 +645,7 @@ Two parts may not set the same thing (the same SSID, case ignored): 400 names bo
 | GET | `/rmm/configurations/{id}` | The row plus `used_by: [{ policy_id, policy_name, disabled }]` (policies listing it) and `overrides: [{ device_id, device_name, disabled }]` (device overrides naming it). |
 | POST | `/rmm/configurations` | `{ name*, description?, all_clients, client_ids[], device_class?, parts*, note? }` -> 201 the row. Names are unique (case ignored; 409 otherwise), at most 200 characters. A `wifi` part that is not `open` needs `secrets.password`. |
 | PATCH | `/rmm/configurations/{id}` | `name, description, all_clients, client_ids, device_class, parts, note`. Without `parts` the parts stay as they are. A `wifi` part changed to `open` drops its stored password. Any change to the parts (settings, secrets, a part added, removed, or moved) makes a new `revision`; `note` goes into that revision. Name, description, clients, and device class alone do not. |
-| DELETE | `/rmm/configurations/{id}` | 409 `InUse` with `used_by` and `overrides` while a policy or device override names it. |
+| DELETE | `/rmm/configurations/{id}` | 409 `InUse` with `used_by` and `overrides` while a policy or device override names it. 409 `StillRemoving` with `devices` (a count) while devices are still undoing it, since deleting would drop their reports: a device that reports a part of it as `removing`, or that reported it within the last hour and not yet as removed. Devices that have not reported it for 30 days are not waited for. |
 | GET | `/rmm/configurations/{id}/revisions` | `{ items: [{ revision, parts: [{ id, type, label, settings, secret_changed }], secret_changed, note, changed_at, changed_by_name }], total }`, newest first (the newest 20 are kept). Revisions keep no secrets. |
 | POST | `/rmm/configurations/{id}/revisions/{revision}/restore` | Saves that revision's parts as a new revision -> the row. Parts that still exist keep their stored secrets. A part removed since comes back with a new id; when it needs a secret (a `wifi` part that is not `open`), the restore is refused with 400, since revisions keep no secrets: add that part again with its password instead. |
 | GET | `/rmm/configurations/{id}/devices` | `client_id`, `state` (a group of the device's state: `applied`; `waiting` = `pending`, `waiting_sign_in`, `waiting_secret`, `waiting_download`, `waiting_restart`, `removing`; `failed`; `other` = `not_applicable`, `overridden`, `unsupported`), `q` (device name), `limit`, `offset`. One row per device: `device_id, device_name, client_id, client_name, online, state, detail, revision, parts[], sources[], agent_supported`. `state` is its worst part's (failed, then waiting, then applied, then the others) and `detail` that part's, after its label when the configuration has several parts; `revision` is the lowest revision a part reported. `parts: [{ part_id, type, label, state, detail, revision, warnings[], keys[], users[], applied_at, checked_at, drift_corrections, last_drift_at, skipped_keys[], overridden_by[] }]`. Lists devices whose effective policy applies it (unreported parts as `pending`; a part skipped entirely as `overridden` with `detail` naming the stronger configuration; too old an agent as `unsupported`) and devices still reporting a part of it (`removing`, also for a part removed from the configuration). `sources`: `[{ kind: "policy", policy_id, policy_name } \| { kind: "device" }]`. |

@@ -126,11 +126,16 @@ pub struct PlaceRecord {
     /// The item revision it was written for (a goal set once per revision).
     #[serde(default)]
     pub revision: i64,
+    /// Written for a change Windows makes at the next restart, during the boot that started then.
     #[serde(default)]
     pub restart_boot: Option<i64>,
     /// When it was last read (features are read once a day).
     #[serde(default)]
     pub checked_at: i64,
+    /// Undone during the boot that started then, and Windows finishes the undo at the next restart (a feature
+    /// put back with exit code 3010): kept, and `waiting_restart`, until the device restarts.
+    #[serde(default)]
+    pub undone_boot: Option<i64>,
 }
 
 /// What a check-and-fix part (16.8) found, per scope: the machine (`""`) or a user SID.

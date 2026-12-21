@@ -323,7 +323,38 @@ fn typed_in(table: &[(&str, Option<&str>, &'static str)], path: &str, name: Opti
 
 /// The type a machine place belongs to, if any (`name: None` asks about the key as a whole).
 pub fn machine_typed(path: &str, name: Option<&str>) -> Option<&'static str> {
+    machine_typed_written(path, name).or_else(|| service_start_typed(path, name))
+}
+
+/// The type a machine place belongs to that the agent writes as a registry value ([`MACHINE_TYPED`]): the typed
+/// places the agent's own registry writes may reach. Service start types are left out: `features_services` sets
+/// them through the service manager, never as registry values.
+pub fn machine_typed_written(path: &str, name: Option<&str>) -> Option<&'static str> {
     typed_in(MACHINE_TYPED, &without_wow(path), name).or_else(|| typed_in(MACHINE_TYPED, path, name))
+}
+
+/// Every service's `Start` and `DelayedAutostart` values belong to `features_services` (16.17), so a `registry`
+/// part and a `features_services` part never set the same start type. A whole service key holds them too.
+fn service_start_typed(path: &str, name: Option<&str>) -> Option<&'static str> {
+    service_key(path).filter(|(_, below)| !below)?;
+    match name {
+        Some(n) if n.eq_ignore_ascii_case("Start") || n.eq_ignore_ascii_case("DelayedAutostart") => {
+            Some("features_services")
+        }
+        Some(_) => None,
+        None => Some("features_services"),
+    }
+}
+
+/// For a path under `SYSTEM\CurrentControlSet\Services\<name>`: the service's name, and whether the path is below
+/// the service's own key (a subkey such as `Parameters`).
+pub fn service_key(path: &str) -> Option<(String, bool)> {
+    let segments: Vec<&str> = path.split('\\').collect();
+    let base = ["SYSTEM", "CurrentControlSet", "Services"];
+    if segments.len() < 4 || !segments.iter().zip(base).all(|(s, b)| s.eq_ignore_ascii_case(b)) {
+        return None;
+    }
+    Some((segments[3].to_string(), segments.len() > 4))
 }
 
 /// The type that owns a whole machine key (a key whose every value belongs to it), if any: the only keys
@@ -548,6 +579,12 @@ pub fn registry_refused(path: &str, name: Option<&str>, user: bool) -> Option<St
     if itkj(&p, name) {
         return Some("IT-Kajigger's own settings are never written by configurations".into());
     }
+    // A service the agent or another section depends on: nothing in its key or below it (16.7, 16.17).
+    if let Some((service, _)) = service_key(&p) {
+        if let Some(why) = service_refused(&service) {
+            return Some(why);
+        }
+    }
     const JIT_CLSIDS: [&str; 2] = [
         "{648cd6f3-87e8-46e0-837c-79732ec4e3b4}",
         "{e88e057a-1439-488b-be14-c3708acfcdef}",
@@ -591,6 +628,10 @@ pub fn registry_refused(path: &str, name: Option<&str>, user: bool) -> Option<St
             r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy",
             "lockdown and the firewall section manage it",
         ),
+        (
+            r"SOFTWARE\Policies\Microsoft\WindowsFirewall",
+            "Group Policy's firewall settings there can defeat lockdown",
+        ),
     ];
     for (k, why) in KEYS {
         if under(&p, k) {
@@ -607,6 +648,11 @@ pub fn registry_refused(path: &str, name: Option<&str>, user: bool) -> Option<St
             r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Windows",
             &["AppInit_DLLs", "LoadAppInit_DLLs"],
             "it loads DLLs into every process",
+        ),
+        (
+            r"SYSTEM\CurrentControlSet\Control\SecurityProviders",
+            &["SecurityProviders"],
+            "it loads code into LSASS",
         ),
     ];
     for (k, names, why) in VALUES {
@@ -1975,6 +2021,12 @@ pub(super) fn parse_password_policy(s: &Map<String, Value>) -> Result<PasswordPo
             return Err("lockout_duration_minutes must be at least lockout_reset_minutes".into());
         }
     }
+    // Locked until an administrator unlocks: that can lock out the built-in Administrator itself (16.16).
+    if p.get(PasswordField::LockoutThreshold).is_some_and(|t| t > 0)
+        && p.get(PasswordField::LockoutDurationMinutes) == Some(0)
+    {
+        return Err("lockout_duration_minutes must be at least 1 when lockout_threshold is set".into());
+    }
     Ok(p)
 }
 
@@ -2080,6 +2132,9 @@ pub const SERVICES_NEVER: &[&str] = &[
     "wscsvc",
     "W32Time",
     "tzautoupdate",
+    "Appinfo",
+    "Wcmsvc",
+    "UserManager",
 ];
 
 /// Why a service may not be managed, or `None`.
@@ -2271,7 +2326,35 @@ mod tests {
             false
         )
         .is_none());
-        assert!(registry_refused(r"SYSTEM\CurrentControlSet\Services\Spooler", Some("Start"), false).is_none());
+        // Start types belong to features_services; a service the agent depends on is refused in full.
+        assert_eq!(
+            registry_refused(r"SYSTEM\CurrentControlSet\Services\Spooler", Some("Start"), false).as_deref(),
+            Some("use the features_services type for Start")
+        );
+        assert!(registry_refused(r"SYSTEM\CurrentControlSet\Services\Spooler", Some("DelayedAutostart"), false).is_some());
+        assert!(registry_refused(r"SYSTEM\CurrentControlSet\Services\Spooler", None, false).is_some());
+        assert!(registry_refused(r"SYSTEM\CurrentControlSet\Services\Spooler", Some("DisplayName"), false).is_none());
+        assert!(registry_refused(r"SYSTEM\CurrentControlSet\Services\Spooler\Parameters", Some("Start"), false).is_none());
+        for (path, name) in [
+            (r"SYSTEM\CurrentControlSet\Services\Dhcp", "ImagePath"),
+            (r"SYSTEM\CurrentControlSet\Services\bfe\Parameters", "x"),
+            (r"SYSTEM\CurrentControlSet\Services\Appinfo", "Type"),
+            (r"system\currentcontrolset\services\MPSSVC\Parameters\PortKeywords", "x"),
+            (r"SYSTEM\CurrentControlSet\Services\ITKJEndpointAgent", "ImagePath"),
+            (r"SOFTWARE\Policies\Microsoft\WindowsFirewall", "PolicyVersion"),
+            (r"SOFTWARE\Policies\Microsoft\WindowsFirewall\StandardProfile", "AllowLocalPolicyMerge"),
+            (r"SOFTWARE\WOW6432Node\Policies\Microsoft\WindowsFirewall\DomainProfile", "DefaultOutboundAction"),
+            (r"SYSTEM\CurrentControlSet\Control\SecurityProviders", "SecurityProviders"),
+        ] {
+            assert!(registry_refused(path, Some(name), false).is_some(), "{path}\\{name}");
+        }
+        assert!(registry_refused(r"SYSTEM\CurrentControlSet\Services\Dhcp", Some("Start"), false).is_some());
+        assert!(registry_refused(r"SYSTEM\CurrentControlSet\Control\SecurityProviders", None, false).is_some());
+        assert_eq!(machine_typed_written(r"SYSTEM\CurrentControlSet\Services\Spooler", Some("Start")), None);
+        assert_eq!(machine_typed_written(r"SYSTEM\CurrentControlSet\Services\W32Time", Some("Start")), Some("time"));
+        for s in ["Appinfo", "wcmsvc", "UserManager"] {
+            assert!(service_refused(s).is_some(), "{s}");
+        }
         assert!(registry_refused(r"Software\Classes\CLSID\x", Some(""), true).is_some());
         assert!(registry_refused(
             r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced",

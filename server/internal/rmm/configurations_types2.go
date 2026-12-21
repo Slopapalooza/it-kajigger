@@ -94,13 +94,13 @@ type userValue struct {
 func normalizeUserValues(values map[string]*userValue, table map[string][]string) (map[string]any, error) {
 	out := map[string]any{}
 	for k, v := range values {
-		if v == nil {
-			continue
-		}
 		field := "settings.values." + k
 		allowed, known := table[k]
 		if !known {
 			return nil, settingErr(field, "unknown setting")
+		}
+		if v == nil {
+			continue
 		}
 		mode := v.Mode
 		if mode == "" {
@@ -504,12 +504,15 @@ var registryDenied = func() []regRule {
 		regKey("machine", `SOFTWARE\Policies\Microsoft\Windows Defender`, "the antivirus section manages Defender"),
 		regKey("machine", `SOFTWARE\Microsoft\Windows Defender`, "the antivirus section manages Defender"),
 		regKey("machine", `SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy`, "lockdown and the firewall section manage it"),
+		regKey("machine", `SOFTWARE\Policies\Microsoft\WindowsFirewall`, "Group Policy's firewall store, which can defeat lockdown"),
 		regKey("user", `Software\Classes`, "a link into the user's classes hive"),
 	}
 	out = append(out, regValues("machine", `SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon`, "code that runs at every sign-in",
 		"Userinit", "Shell", "AppSetup", "Taskman", "VmApplet")...)
 	out = append(out, regValues("machine", `SOFTWARE\Microsoft\Windows NT\CurrentVersion\Windows`, "DLLs loaded into every process",
 		"AppInit_DLLs", "LoadAppInit_DLLs")...)
+	out = append(out, regValues("machine", `SYSTEM\CurrentControlSet\Control\SecurityProviders`, "the providers it names are loaded into LSASS",
+		"SecurityProviders")...)
 	return out
 }()
 
@@ -529,6 +532,8 @@ var registryTyped = func() []regRule {
 	own("time", vals("machine", svc+`W32Time\Parameters`, "NtpServer", "Type")...)
 	own("time", vals("machine", svc+`W32Time\TimeProviders\NtpClient`, "SpecialPollInterval")...)
 	own("time", vals("machine", svc+`W32Time`, "Start")...)
+	// Every other service's start type belongs to features_services.
+	own("features_services", vals("machine", svc+`*`, "Start", "DelayedAutostart")...)
 	own("browser", key("machine", `SOFTWARE\Policies\Google\Chrome`), key("machine", `SOFTWARE\Policies\Microsoft\Edge`))
 	const cv = `Software\Microsoft\Windows\CurrentVersion\`
 	own("taskbar", vals("user", cv+`Explorer\Advanced`, "TaskbarAl", "ShowTaskViewButton", "TaskbarDa", "ShowCopilotButton", "Start_TrackDocs")...)
@@ -570,19 +575,15 @@ var registryTyped = func() []regRule {
 	return out
 }()
 
-// registryRefusal says why a registry part may not write a value ("" when it may): a typed place belongs to its type,
-// and the never-written list (16.7) protects IT-Kajigger itself.
+// registryRefusal says why a registry part may not write a value ("" when it may): IT-Kajigger's own places and the
+// services features_services never manages come first, then typed places (each belongs to its type), then the rest
+// of the never-written list (16.7).
 func registryRefusal(hive, path, name string) string {
 	segs := regPlaceSegs(path)
 	lname := strings.ToLower(name)
 	place := path
 	if name != "" {
 		place += `\` + name
-	}
-	for i := range registryTyped {
-		if r := &registryTyped[i]; r.matches(hive, segs, lname) {
-			return fmt.Sprintf("use the %s type for %s", r.owner, place)
-		}
 	}
 	for _, s := range segs {
 		if strings.HasPrefix(s, "itkj") {
@@ -591,6 +592,16 @@ func registryRefusal(hive, path, name string) string {
 	}
 	if strings.HasPrefix(lname, "itkj") {
 		return place + " is never written by a configuration: it is IT-Kajigger's own"
+	}
+	for i := range registryDeniedServices {
+		if r := &registryDeniedServices[i]; r.matches(hive, segs, lname) {
+			return fmt.Sprintf("%s is never written by a configuration (%s)", place, r.why)
+		}
+	}
+	for i := range registryTyped {
+		if r := &registryTyped[i]; r.matches(hive, segs, lname) {
+			return fmt.Sprintf("use the %s type for %s", r.owner, place)
+		}
 	}
 	for i := range registryDenied {
 		if r := &registryDenied[i]; r.matches(hive, segs, lname) {
@@ -1153,6 +1164,11 @@ func normalizePasswordPolicy(raw json.RawMessage) (map[string]any, error) {
 			return nil, settingErr("settings.min_age_days", "must be below max_age_days")
 		}
 	}
+	if th, ok := nums["lockout_threshold"]; ok && th != 0 {
+		if d, ok := nums["lockout_duration_minutes"]; ok && d < 1 {
+			return nil, settingErr("settings.lockout_duration_minutes", "at least 1 when a lockout threshold is set")
+		}
+	}
 	if d, ok := nums["lockout_duration_minutes"]; ok && d != 0 {
 		if r, ok := nums["lockout_reset_minutes"]; ok && d < r {
 			return nil, settingErr("settings.lockout_duration_minutes", "must be at least lockout_reset_minutes (or 0)")
@@ -1172,28 +1188,39 @@ func passwordPolicyKeys(s map[string]any) []string { return prefixedKeys("passwo
 
 var featureNamePattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
 
-// Features and services a configuration never manages (16.17), in lowercase.
-var (
-	deniedFeatures = []string{"microsoftwindowspowershell", "microsoftwindowspowershellroot", "powershellroot", "powershell"}
-	deniedServices = map[string]string{}
-)
+// deniedFeatures are the features a configuration never manages (16.17), in lowercase.
+var deniedFeatures = []string{"microsoftwindowspowershell", "microsoftwindowspowershellroot", "powershellroot", "powershell"}
 
-func init() {
+// deniedServices are the services a configuration never manages (16.17), in lowercase, with why.
+var deniedServices = func() map[string]string {
+	out := map[string]string{}
 	for why, names := range map[string][]string{
 		"Windows needs it, or the agent cannot sign users in, inventory, or run its tasks without it": {"RpcSs", "RpcEptMapper", "DcomLaunch",
 			"PlugPlay", "Power", "BrokerInfrastructure", "SystemEventsBroker", "CoreMessagingRegistrar", "LSM", "SamSs", "ProfSvc", "EventLog",
 			"Winmgmt", "Schedule", "gpsvc"},
 		"turning it off can cut the agent off from the server": {"Dhcp", "Dnscache", "nsi", "NlaSvc", "netprofm", "WinHttpAutoProxySvc",
 			"Wlansvc", "WwanSvc", "BFE", "mpssvc", "CryptSvc", "KeyIso"},
-		"patching and software installs need it": {"wuauserv", "UsoSvc", "BITS", "TrustedInstaller", "msiserver"},
-		"the antivirus section manages it":       {"WinDefend", "WdNisSvc", "Sense", "SecurityHealthService", "wscsvc"},
-		"the time type manages it":               {"W32Time", "tzautoupdate"},
+		"elevation (the JIT module's native route), connection management, or user sign-in needs it": {"Appinfo", "Wcmsvc", "UserManager"},
+		"patching and software installs need it":                                                     {"wuauserv", "UsoSvc", "BITS", "TrustedInstaller", "msiserver"},
+		"the antivirus section manages it":                                                           {"WinDefend", "WdNisSvc", "Sense", "SecurityHealthService", "wscsvc"},
+		"the time type manages it":                                                                   {"W32Time", "tzautoupdate"},
 	} {
 		for _, n := range names {
-			deniedServices[strings.ToLower(n)] = why
+			out[strings.ToLower(n)] = why
 		}
 	}
-}
+	return out
+}()
+
+// registryDeniedServices: a registry part writes nothing under a service that features_services may not manage
+// either (16.7), so it cannot get around that list.
+var registryDeniedServices = func() []regRule {
+	var out []regRule
+	for name, why := range deniedServices {
+		out = append(out, regKey("machine", `SYSTEM\CurrentControlSet\Services\`+name, "the service "+name+": "+why))
+	}
+	return out
+}()
 
 func normalizeFeaturesServices(raw json.RawMessage) (map[string]any, error) {
 	var in struct {

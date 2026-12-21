@@ -501,9 +501,10 @@ export function keyLabel(key: string): string {
   if (kind === "wifi") return `Wi-Fi network ${tail}`;
   const from = (list: { key: string; label: string }[], k: string) => list.find((x) => x.key === k)?.label ?? k;
   if (kind === "explorer") return `File Explorer: ${from(EXPLORER, tail)}`;
-  if (kind === "hardening") return from(HARDENING, tail);
+  // NetBIOS has one key for every adapter: hardening:netbios (16.14).
+  if (kind === "hardening") return from(HARDENING, tail === "netbios" ? "netbios_off" : tail);
   if (kind === "restrictions") return from(RESTRICTIONS, tail);
-  if (kind === "password") return `Password policy: ${from(PASSWORD_FIELDS, tail)}`;
+  if (kind === "password") return `Password policy: ${tail === "complexity" ? "Complexity" : from(PASSWORD_FIELDS, tail)}`;
   if (kind === "feature") return tail === "smb1protocol" ? "SMB1" : `Feature ${tail}`;
   if (kind === "service") return `Service ${tail}`;
   if (kind === "time") return tail === "ntp" ? "Time servers" : "Time zone";

@@ -441,8 +441,8 @@ impl System for Windows {
         win2::edition()
     }
 
-    fn boot_time(&self) -> i64 {
-        win2::boot_time()
+    fn boot_id(&self) -> i64 {
+        win2::boot_id()
     }
 
     fn place_read(&self, place: &Place) -> io::Result<Option<Value>> {

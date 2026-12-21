@@ -215,6 +215,14 @@ func TestConfigurationsStage2(t *testing.T) {
 	if st, detail := cfgDeviceState(rc, rp, nil); st != "failed" || detail != "the image is not available to this client" {
 		t.Fatalf("device state: %s %s", st, detail)
 	}
+	// A rename is not refused because the image's scope narrowed since; a change of clients is.
+	if code, _ = call("PATCH", fmt.Sprintf("/configurations/%d", lookID), map[string]any{"name": "Look renamed " + stamp}); code != 200 {
+		t.Fatalf("rename after the image's scope narrowed: %d %s", code, lastBody)
+	}
+	if code, _ = call("PATCH", fmt.Sprintf("/configurations/%d", lookID), map[string]any{"client_ids": []int64{clientA}, "all_clients": false,
+		"parts": []any{wallpaper(imgA, imgAll), map[string]any{"id": timePart}}}); code != 400 {
+		t.Fatalf("parts saved with an image the client cannot have: %d %s", code, lastBody)
+	}
 	// Library files a configuration uses are listed as used, which keeps them from being deleted.
 	uses, err := m.libraryUses(ctx)
 	if err != nil {
@@ -257,6 +265,78 @@ func TestConfigurationsStage2(t *testing.T) {
 	row := res["items"].([]any)[0].(map[string]any)
 	if p := row["parts"].([]any)[0].(map[string]any); p["state"] != "pending" || row["state"] != "pending" {
 		t.Fatalf("unreported part: %v", row)
+	}
+
+	// Deleting waits while devices still undo it.
+	report := func(items ...any) {
+		t.Helper()
+		data, _ := json.Marshal(map[string]any{"items": items})
+		mustDo(t, m.ingestConfigurations(ctx, connA, data))
+	}
+	report(map[string]any{"id": wpPart, "configuration_id": lookID, "revision": 1, "type": "wallpaper", "state": "applied"})
+	mustExec(t, ctx, a.DB, `update policies set config = '{}'::jsonb where id = $1`, policyID)
+	m.policies.clear()
+	code, res = call("DELETE", fmt.Sprintf("/configurations/%d", lookID), nil)
+	if code != 409 || res["code"] != "StillRemoving" || res["fields"].(map[string]any)["devices"].(float64) != 1 {
+		t.Fatalf("delete before the device reported the removal: %d %s", code, lastBody)
+	}
+	report(map[string]any{"id": wpPart, "configuration_id": lookID, "revision": 1, "type": "wallpaper", "state": "removing"})
+	if code, _ = call("DELETE", fmt.Sprintf("/configurations/%d", lookID), nil); code != 409 {
+		t.Fatalf("delete while removing: %d %s", code, lastBody)
+	}
+	report()
+	if code, _ = call("DELETE", fmt.Sprintf("/configurations/%d", lookID), nil); code != 200 {
+		t.Fatalf("delete once removed: %d %s", code, lastBody)
+	}
+
+	// Size: a configuration takes at most 1 MiB, and a device's section at most 3 MiB, so its policy frame stays under
+	// the agent's 4 MiB limit.
+	scripts := func(n int) []any {
+		out := []any{}
+		for i := 0; i < n; i++ {
+			out = append(out, map[string]any{"type": "script", "settings": map[string]any{"run_as": "system",
+				"detect": strings.Repeat("x", 65000), "fix": "exit 0"}})
+		}
+		return out
+	}
+	if code, _ = call("POST", "/configurations", map[string]any{"name": "Too big " + stamp, "all_clients": true, "parts": scripts(17)}); code != 400 ||
+		!strings.Contains(lastBody, "at most 1 MiB") {
+		t.Fatalf("over 1 MiB: %d %s", code, lastBody)
+	}
+	devBig := newDevice(clientA, "S2-BIG-"+stamp)
+	t.Cleanup(func() { _, _ = a.DB.Exec(context.Background(), `delete from devices where id = $1`, devBig) })
+	m.hub.add(&agentConn{deviceID: devBig, clientID: clientA, approved: true, version: "0.1.44",
+		caps: map[string]bool{"configurations": true, "config.script": true}, send: make(chan []byte, 16), done: make(chan struct{})})
+	var big []map[string]any
+	for i := 0; i < 5; i++ {
+		code, res = call("POST", "/configurations", map[string]any{"name": fmt.Sprintf("Big %d %s", i, stamp), "all_clients": true, "parts": scripts(15)})
+		if code != 201 {
+			t.Fatalf("big %d: %d %s", i, code, lastBody)
+		}
+		big = append(big, map[string]any{"id": fmt.Sprintf("b%d", i), "configuration_id": res["id"]})
+	}
+	over, _ := json.Marshal(map[string]any{"configurations": big})
+	mustExec(t, ctx, a.DB, `update devices set policy_overrides = $2::text::jsonb where id = $1`, devBig, string(over))
+	epBig, err := m.resolvePolicy(ctx, devBig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	frame, _ := json.Marshal(map[string]any{"type": "policy", "version": epBig.AgentVer, "config": epBig.AgentCfg})
+	sent, held := 0, 0
+	for _, rc := range epBig.Configs {
+		for _, rp := range rc.Parts {
+			if rp.Sent() {
+				sent++
+			} else if rp.Problem == cfgTooLarge {
+				held++
+			}
+		}
+	}
+	if len(frame) >= 4<<20 || sent < 15 || held == 0 || sent+held != 75 {
+		t.Fatalf("policy frame %d bytes, %d parts sent, %d held back", len(frame), sent, held)
+	}
+	if !epBig.Configs[0].Parts[14].Sent() || epBig.Configs[4].Parts[14].Sent() {
+		t.Fatal("the strongest parts are not the ones kept")
 	}
 	_ = devB
 }

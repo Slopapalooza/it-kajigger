@@ -101,7 +101,10 @@ export const PASSWORD_FIELDS: PasswordDef[] = [
   { key: "min_age_days", label: "Minimum age", help: "Days before a new password can be changed again.", min: 0, max: 998, unit: "days" },
   { key: "history", label: "Remember earlier passwords", help: "How many earlier passwords cannot be used again.", min: 0, max: 24, unit: "passwords" },
   { key: "lockout_threshold", label: "Lock out after", help: "Wrong passwords before the account locks.", min: 0, max: 999, unit: "attempts", zero: "0: never lock" },
-  { key: "lockout_duration_minutes", label: "Locked for", help: "Minutes an account stays locked.", min: 0, max: 99999, unit: "minutes", zero: "0: until an administrator unlocks it" },
+  {
+    key: "lockout_duration_minutes", label: "Locked for", help: "Minutes an account stays locked.", min: 0, max: 99999, unit: "minutes",
+    zero: "At least 1 when Lock out after is above 0: 0 would lock accounts, the built-in Administrator included, until someone unlocks them.",
+  },
   { key: "lockout_reset_minutes", label: "Count resets after", help: "Minutes after which the wrong-password count starts again.", min: 1, max: 99999, unit: "minutes" },
 ];
 
@@ -127,7 +130,7 @@ export const NEVER_SERVICES = new Set([
   "rpcss", "rpceptmapper", "dcomlaunch", "plugplay", "power", "brokerinfrastructure", "systemeventsbroker", "coremessagingregistrar", "lsm", "samss",
   "profsvc", "eventlog", "winmgmt", "schedule", "gpsvc", "dhcp", "dnscache", "nsi", "nlasvc", "netprofm", "winhttpautoproxysvc", "wlansvc", "wwansvc",
   "bfe", "mpssvc", "cryptsvc", "keyiso", "wuauserv", "usosvc", "bits", "trustedinstaller", "msiserver", "windefend", "wdnissvc", "sense",
-  "securityhealthservice", "wscsvc", "w32time", "tzautoupdate",
+  "securityhealthservice", "wscsvc", "w32time", "tzautoupdate", "appinfo", "wcmsvc", "usermanager",
 ]);
 const NEVER_FEATURES = new Set(["microsoftwindowspowershell", "microsoftwindowspowershellroot", "powershellroot", "powershell"]);
 
@@ -170,6 +173,7 @@ const NEVER_MACHINE_KEYS = [
   "software\\policies\\microsoft\\windows defender",
   "software\\microsoft\\windows defender",
   "system\\currentcontrolset\\services\\sharedaccess\\parameters\\firewallpolicy",
+  "software\\policies\\microsoft\\windowsfirewall",
   "software\\classes\\clsid\\{648cd6f3-87e8-46e0-837c-79732ec4e3b4}",
   "software\\classes\\clsid\\{e88e057a-1439-488b-be14-c3708acfcdef}",
 ];
@@ -203,7 +207,16 @@ export function registryPlaceProblem(hive: "machine" | "user", path: string, nam
     if (lower.includes("\\authentication\\credential providers\\{648cd6f3-87e8-46e0-837c-79732ec4e3b4}") || lower.includes("\\authentication\\credential providers\\{e88e057a-1439-488b-be14-c3708acfcdef}")) {
       return "This key belongs to IT-Kajigger's admin access module.";
     }
-    for (const [key, names] of NEVER_MACHINE_VALUES) if (lower === key && names.includes(name.toLowerCase())) return "This value runs code at sign-in or in every program and cannot be changed here.";
+    if (lower === "system\\currentcontrolset\\control\\securityproviders" && name.toLowerCase() === "securityproviders") {
+      return "Like Lsa, the providers this value names are loaded into LSASS, so it cannot be changed here.";
+    }
+    for (const [key, names] of NEVER_MACHINE_VALUES) if (lower === key && names.includes(name.toLowerCase())) return "This value loads code at sign-in or into every program and cannot be changed here.";
+    // Services: the ones never managed are off limits, and how any service starts belongs to Features and services.
+    const svc = /^system\\currentcontrolset\\services\\([^\\]+)(\\.*)?$/.exec(lower);
+    if (svc) {
+      if (NEVER_SERVICES.has(svc[1]!)) return `The agent or another section depends on the service ${segs[3]}, so its key cannot be changed here.`;
+      if (!svc[2] && ["start", "delayedautostart"].includes(name.toLowerCase())) return `Use Features and services for ${name}: it sets how services start.`;
+    }
   } else if (lower === "software\\classes" || lower.startsWith("software\\classes\\")) {
     return "A user's Software\\Classes cannot be changed here.";
   }

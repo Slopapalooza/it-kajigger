@@ -144,7 +144,7 @@ impl System for Unsupported {
     fn edition(&self) -> String {
         String::new()
     }
-    fn boot_time(&self) -> i64 {
+    fn boot_id(&self) -> i64 {
         0
     }
     fn place_read(&self, _: &sys::Place) -> std::io::Result<Option<serde_json::Value>> {

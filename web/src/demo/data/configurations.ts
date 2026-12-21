@@ -232,7 +232,7 @@ function partState(d: DemoDevice, rec: Rec, part: Part, allSkipped: boolean, ind
   }
   if (part.type === "hardening") {
     if (d.id % 4 === 1) return { ...base, state: "waiting_restart", detail: "Windows turns SMB signing on for the file server at the next restart." };
-    return { ...base, state: "applied", keys: [{ key: "hardening:netbios_off", state: "applied", detail: "2 network adapters" }] };
+    return { ...base, state: "applied", keys: [{ key: "hardening:netbios", state: "applied", detail: "2 network adapters" }] };
   }
   if (part.type === "restrictions") {
     return { ...base, state: "applied", keys: [{ key: "restrictions:consumer_features", state: "not_applicable", detail: "Windows Pro ignores this setting" }] };

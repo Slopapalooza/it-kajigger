@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{json, Value};
 
 use kajigger_common::configs::{
-    ConfigBody, ConfigItem, ExplorerPlace, ExplorerSetting, HardeningSwitch, LibraryImage, Mode, OnDomain,
+    ConfigBody, ConfigItem, ExplorerPlace, ExplorerSetting, HardeningSwitch, LibraryImage, Mode, OnDomain, PasswordField,
     RegValueData, Restriction, TaskbarSetting, CLASSIC_MENU_CLSID, MODULE_NAMES, NETBT_INTERFACES, ONEDRIVE_CLSID,
     PERSONALIZATION_CSP,
 };
@@ -344,17 +344,22 @@ pub fn machine(sys: &dyn System, reg: &Checked<'_>, items: &[ConfigItem], files:
                     }
                 }
             }
-            ConfigBody::Power(p) => power(&mut w, sys, reg, item, p),
+            ConfigBody::Power(p) => power(&mut w, sys, reg, items, item, p),
             ConfigBody::LocalAccounts(a) => accounts(&mut w, sys, item, a),
             ConfigBody::PasswordPolicy(p) => {
                 let dc = sys.domain_controller();
                 let ad = sys.ad_joined();
+                let forever = !dc && !(ad && p.on_domain == OnDomain::Skip) && locked_until_unlocked(sys, items);
                 for (f, v) in &p.fields {
                     let key = f.key();
                     if skip(&key) {
                         continue;
                     }
-                    if dc {
+                    let lockout = matches!(f, PasswordField::LockoutThreshold | PasswordField::LockoutDurationMinutes);
+                    if forever && lockout {
+                        w.key(id, &key, ItemState::Failed, LOCKED_UNTIL_UNLOCKED);
+                        w.hold(id, &key);
+                    } else if dc {
                         w.key(id, &key, ItemState::NotApplicable, "this device is a domain controller");
                     } else if ad && p.on_domain == OnDomain::Skip {
                         w.key(
@@ -629,11 +634,14 @@ fn power(
     w: &mut Want,
     sys: &dyn System,
     reg: &Checked<'_>,
+    items: &[ConfigItem],
     item: &ConfigItem,
     p: &kajigger_common::configs::PowerSettings,
 ) {
     let id = item.id;
     let caps = sys.power_caps();
+    // The plan the values go into: the one the items set, else the active one (16.9).
+    let scheme = values_scheme(sys, items);
     if let Some(plan) = p.plan.filter(|_| !item.skips("power:plan")) {
         if sys.power_scheme_exists(plan.guid()) {
             w.place(id, "power:plan", Place::PowerPlan, json!(plan.guid()));
@@ -692,10 +700,16 @@ fn power(
                 ),
             ));
         }
+        let Some(scheme) = scheme.clone() else {
+            w.key(id, &key, ItemState::Failed, "could not read the active power plan");
+            w.hold(id, &key);
+            continue;
+        };
         w.place(
             id,
             &key,
             Place::PowerValue {
+                scheme,
                 subgroup: v.field.subgroup.into(),
                 setting: v.field.setting.into(),
                 ac: v.ac,
@@ -703,6 +717,54 @@ fn power(
             json!(v.value),
         );
     }
+}
+
+/// The power plan timeouts and actions are written to (16.9): the plan an item sets (the first that does and does
+/// not skip `power:plan`, when this device has it), else the plan active now. `None` when that cannot be read.
+fn values_scheme(sys: &dyn System, items: &[ConfigItem]) -> Option<String> {
+    let set = items.iter().find_map(|item| match &item.body {
+        Ok(ConfigBody::Power(p)) if !item.skips("power:plan") => p.plan,
+        _ => None,
+    });
+    match set {
+        Some(plan) if sys.power_scheme_exists(plan.guid()) => Some(plan.guid().to_string()),
+        _ => sys
+            .place_read(&Place::PowerPlan)
+            .ok()
+            .flatten()
+            .and_then(|v| v.as_str().map(str::to_ascii_lowercase)),
+    }
+}
+
+const LOCKED_UNTIL_UNLOCKED: &str = "with this lockout threshold, a locked account would stay locked until an \
+     administrator unlocks it (lockout duration 0), which can lock out the built-in Administrator; set \
+     lockout_duration_minutes to at least 1. Nothing was changed";
+
+/// Whether the lockout threshold and duration the device would have after the pass (what the items set, else what
+/// it has now) lock accounts until an administrator unlocks them (16.16). Each field is taken from the first item
+/// that sets it and does not skip it, as the server's `skip` says.
+fn locked_until_unlocked(sys: &dyn System, items: &[ConfigItem]) -> bool {
+    let wanted = |field: PasswordField| {
+        items.iter().find_map(|item| match &item.body {
+            Ok(ConfigBody::PasswordPolicy(p)) if !item.skips(&field.key()) => p.get(field),
+            _ => None,
+        })
+    };
+    let current = |field: PasswordField| {
+        sys.place_read(&Place::PasswordPolicy {
+            field: field.as_str().into(),
+        })
+        .ok()
+        .flatten()
+        .and_then(|v| v.as_u64())
+    };
+    let threshold = wanted(PasswordField::LockoutThreshold)
+        .map(u64::from)
+        .or_else(|| current(PasswordField::LockoutThreshold));
+    let duration = wanted(PasswordField::LockoutDurationMinutes)
+        .map(u64::from)
+        .or_else(|| current(PasswordField::LockoutDurationMinutes));
+    threshold.is_some_and(|t| t > 0) && duration == Some(0)
 }
 
 fn accounts(w: &mut Want, sys: &dyn System, item: &ConfigItem, a: &kajigger_common::configs::LocalAccountsSettings) {
@@ -781,6 +843,8 @@ pub struct UserWant {
     pub not_applicable: Vec<(i64, String)>,
     /// Desktop wallpaper written: the tray should set it.
     pub wallpaper: bool,
+    /// `(owner, key, detail)` for values the agent refuses to write (16.7): reported `failed`, as on the machine.
+    pub failed: Vec<(i64, String, String)>,
 }
 
 /// The user-scope wants of every item for one profile. `classes_loaded` is whether the user's classes hive can be
@@ -837,7 +901,9 @@ pub fn user(
                     if item.skips(&key) || (default_only && v.mode != Mode::Once) {
                         continue;
                     }
-                    if kajigger_common::configs::registry_refused(&v.path, Some(&v.name), true).is_some() {
+                    // Checked again here: the agent never trusts what it is sent.
+                    if let Some(why) = kajigger_common::configs::registry_refused(&v.path, Some(&v.name), true) {
+                        u.failed.push((id, key, why));
                         continue;
                     }
                     let mut d = match &v.data {
