@@ -118,7 +118,7 @@ connection started ends with it.
   "capabilities": ["script", "choco", "windows_update", "defender", "lockdown", "tray", "run_as_user", "remote", "ghost",
                    "ghost_user_context", "ghost_files", "ghost_files_tree", "snmp_relay", "bitlocker_enable",
                    "software_icons", "desktop_preview", "server_address", "software_replace", "choco_business",
-                   "file_library", "jit"] }
+                   "file_library", "jit", "configurations", "config.wifi", "config.browser", "config.taskbar"] }
 ```
 
 The server only sends a message that depends on a capability to an agent that announced it. `ghost` (section 11)
@@ -147,6 +147,7 @@ creates that job only for an agent that announced it, or, while the device is of
 Chocolatey jobs carry (section 3); older agents ignore them. `file_library` (agent 0.1.38 and later) means the agent
 keeps the IT folder and library files (section 15): it reads the policy's `library` section, the `files` of `script`
 jobs, and runs `library_fetch`. The server sends jobs that name library files only to agents that announced it.
+`configurations` and `config.<type>` (agent 0.1.44 and later) mean the agent applies configurations (section 16).
 
 `safe_mode` is true when the agent runs with `--safe` (development): it reports inventory and runs scripts but
 refuses anything that changes system protection or installs software (see section 5).
@@ -172,7 +173,7 @@ heartbeat to the next. The agent leaves out volumes Windows reports as removable
 **`inventory`** (one frame per section; sent after `welcome`, then every `inventory_minutes`, and after any job that changes it)
 
 ```json
-{ "type": "inventory", "section": "system | remote | jit | software | patches | antivirus | threats | encryption | library", "data": { } }
+{ "type": "inventory", "section": "system | remote | jit | software | patches | antivirus | threats | encryption | library | configurations", "data": { } }
 ```
 
 `data` per section:
@@ -295,7 +296,7 @@ password only through an audited request (see `docs/api/rmm.md`).
 **`event`** (things the agent noticed on its own)
 
 ```json
-{ "type": "event", "kind": "threat_detected | condition | isolation_changed | user_logon | agent_updated | agent_update | agent_update_failed | reboot_initiated | server_address | library",
+{ "type": "event", "kind": "threat_detected | condition | isolation_changed | user_logon | agent_updated | agent_update | agent_update_failed | reboot_initiated | server_address | library | configuration",
   "severity": "info | success | warning | error", "message": "human-readable", "data": { } }
 ```
 
@@ -309,6 +310,7 @@ Required `data` by kind:
 - `server_address` (section 2.5): `{ "state": "moved" | "waiting" | "failed" | "reverted", "from": "<url>", "to": "<url>", "error": "..." }`
   (`error` only with `failed` and `reverted`).
 - `library` (section 15.7): `{ "action": "...", "file_id": 12, "version_id": 40, "name": "...", "path": "...", "detail": "..." }`.
+- `configuration` (section 16.8): `{ "action": "...", "configuration_id": 7, "revision": 3, "name": "...", "key": "...", "detail": "..." }`.
 - `agent_update_failed` (severity `error`, section 10): `{ "component": "agent" | "tray", "version": "...", "reason": "..." }` for a
   downloaded build that was refused, or `{ "component": "signing", "reason": "..." }` for a publisher list that was
   refused (section 10.1).
@@ -830,7 +832,8 @@ reporting the old `policy_version`. Keys the agent does not know are ignored; `a
   "conditions": [ ...4.3, agent-evaluated types only... ],
   "desktop_preview": { ...section 13, present only while previews are on... },
   "jit": { ...section 14.1, present only while the JIT admin module is on... },
-  "library": { ...section 15.2... }
+  "library": { ...section 15.2... },
+  "configurations": { ...section 16.1... }
 }
 ```
 
@@ -2522,3 +2525,224 @@ Sent after each change the library makes and with the hourly inventory:
 | `folder_problem` | `error` | The IT folder cannot be used (`detail` says why); nothing is placed until it can. |
 | `folder_moved` | `info` | The IT folder changed and the library files moved; the old folder's other content stayed. |
 | `failed` | `error` | A file kept by policy could not be placed (once per file and version, and again when the reason changes). |
+
+## 16. Configurations
+
+Configurations are Windows settings a technician defines once and policies apply (design:
+`docs/plans/configurations.md`). Each has one type; stage 1 has `wifi`, `browser`, and `taskbar`. The agent applies
+them, keeps them applied, undoes them when they are removed, and reports per configuration how it went.
+
+Capabilities (agent 0.1.44 and later): `configurations` (the policy section, the inventory section, the events, the
+secret messages, and `configurations_retry`), and one per type: `config.wifi`, `config.browser`, `config.taskbar`. The
+server sends the section only to an agent that announced `configurations`, and an item only when the agent announced
+its type; while the device is offline it goes by the last reported agent version (0.1.44 supports all three).
+
+### 16.1 Policy section `configurations`
+
+The server adds this section for an agent with the capability, built from the policy's `configurations` list (merged
+by `id`, like `files`) and the device's overrides:
+
+```json
+"configurations": {
+  "items": [
+    { "id": 7, "revision": 3, "type": "wifi", "name": "Office Wi-Fi", "scope": "machine",
+      "settings": { "ssid": "Acme", "security": "wpa2_personal", "auto_connect": true, "hidden": false },
+      "secret_version": 2, "skip": [] },
+    { "id": 8, "revision": 1, "type": "browser", "name": "Browsers for Acme", "scope": "machine",
+      "settings": { "browsers": ["chrome", "edge"],
+                    "policies": [ { "name": "HomepageLocation", "value": "https://intranet.example", "level": "mandatory" },
+                                  { "name": "ExtensionInstallForcelist", "value": ["aapbdbdomjkkjkaonfhkkikfgjllcleb"], "level": "mandatory" },
+                                  { "name": "PasswordManagerEnabled", "value": false, "level": "recommended" } ] },
+      "skip": ["edge:HomepageLocation"] },
+    { "id": 9, "revision": 1, "type": "taskbar", "name": "Taskbar", "scope": "user",
+      "settings": { "skip_admins": false,
+                    "values": { "start_alignment": { "value": "left", "mode": "once" },
+                                "search": { "value": "hidden", "mode": "enforce" } } },
+      "skip": [] }
+  ]
+}
+```
+
+- `items` is ordered strongest first. `id` is the configuration's ID, `revision` its revision (both positive
+  integers); `name` (at most 200 characters) is for reports and logs only. `scope` is `machine` or `user` and always
+  matches the type (`taskbar` is `user`, the others `machine`).
+- `skip` lists the conflict keys (named in each type's section) of this item that a stronger configuration sets; the agent leaves those alone
+  for this item (it neither sets nor undoes them because of it). An item whose every key is skipped is not sent.
+- `secret_version` (types with secrets) rises whenever the secret changes; the secret itself is never in the policy
+  (16.6).
+- **Absent section** (an older server, or a section the agent cannot read): the agent changes nothing, applies
+  nothing new, and undoes nothing. A section it cannot read is logged, as for `library`, and does not refuse the rest of
+  the policy. `items: []` means every configuration was removed.
+- **Unknown type or bad settings:** the agent checks every item against the rules below. An item it cannot accept is
+  reported `failed` (`detail` says why, `unsupported type "x"` for an unknown type) and changes nothing; the other
+  items still apply.
+- **When it acts:** at once when the policy changes, at service start, 5 seconds after a user signs in (user scope),
+  when the server sends `configurations_retry`, and in an hourly check that reads what each item set and corrects what
+  differs (drift). In safe mode nothing is applied or undone: each item is reported `failed` with `detail: "skipped:
+  agent is in safe mode"`.
+
+### 16.2 Type `wifi` (machine)
+
+```json
+{ "ssid": "Acme", "security": "wpa2_personal | wpa3_personal | open", "auto_connect": true, "hidden": false }
+```
+
+- `ssid`: 1 to 32 bytes of UTF-8, no control characters. `security`: for a network in WPA2/WPA3 mixed mode use
+  `wpa2_personal`. `auto_connect` (default true): connect automatically when in range. `hidden` (default false): the
+  network does not broadcast its name. Secret `password` (all but `open`): 8 to 63 printable ASCII characters, or
+  exactly 64 hex digits.
+- The agent builds the WLAN profile XML itself from these fields (escaped; profile name = SSID; `WPA2PSK`/`AES`,
+  `WPA3SAE`/`AES`, or `open`/`none`; `passPhrase` or `networkKey`; key not protected, Windows protects it when it stores
+  it) and sets it as an all-users profile with `WlanSetProfile` on every wireless interface. Never `netsh`, so the
+  password is never on a command line.
+- Check: `WlanGetProfile` (with the plaintext key, as SYSTEM) on each interface; the fields must match and the key's
+  HMAC-SHA-256 under the agent's own random ledger key must equal the one recorded when it was set. A difference
+  is drift: the agent asks for the secret (16.6) and sets the profile again.
+- No wireless interface, or the WLAN AutoConfig service not running: `not_applicable` (`detail` says which); an
+  interface added later gets the profile at the next check.
+- A profile of the same name that was there before is replaced (the ledger records that it existed). Undo deletes
+  the profile from every interface.
+- Conflict key: `wifi:<ssid in lowercase>`.
+
+### 16.3 Type `browser` (machine)
+
+```json
+{ "browsers": ["chrome", "edge"],
+  "policies": [ { "name": "HomepageLocation", "value": "https://intranet.example", "level": "mandatory | recommended" } ] }
+```
+
+- `browsers`: one or both of `chrome`, `edge`. `policies`: 1 to 200 entries, names unique (case ignored).
+- `name`: `^[A-Za-z][A-Za-z0-9]{0,99}$`. `value`: text (at most 8,192 characters, no NUL), a whole number from 0 to
+  4,294,967,295, `true`/`false`, or a list of 1 to 1,000 texts (each at most 2,048 characters, no NUL). Dictionary
+  policies are given as their JSON text.
+- Where it goes: `HKLM\SOFTWARE\Policies\Google\Chrome` (Chrome) and `HKLM\SOFTWARE\Policies\Microsoft\Edge` (Edge);
+  `level: recommended` uses the `Recommended` subkey of each. Text is `REG_SZ`, numbers `REG_DWORD`, `true`/`false`
+  `REG_DWORD` 1/0. A list is a subkey named after the policy holding `REG_SZ` values `1`, `2`, ... in order; the agent
+  owns that whole subkey while it sets the policy. Nothing outside those keys is ever written.
+- When the policy changes level, the value at the old level is undone.
+- Warning (not a failure): on a device that is neither joined to a domain nor Entra-joined, the item is `applied`
+  with the warning `This device is not domain-joined or managed, so Chrome and Edge ignore some policies here (for
+  example the homepage and startup pages).`
+- Conflict keys: `<browser>:<name in its given case>`, compared case-insensitively, one per browser and policy
+  (`chrome:HomepageLocation`), whatever the level.
+
+### 16.4 Type `taskbar` (user)
+
+```json
+{ "skip_admins": false,
+  "values": { "start_alignment": { "value": "left | center", "mode": "once | enforce" },
+              "search": { "value": "hidden | icon | box | icon_label", "mode": "once" },
+              "task_view": { "value": false, "mode": "once" }, "widgets": { "value": false, "mode": "once" },
+              "copilot": { "value": false, "mode": "once" }, "start_recent_files": { "value": false, "mode": "once" } } }
+```
+
+At least one value. Each one, under `HKU\<SID>\Software\Microsoft\Windows\CurrentVersion\`:
+
+| Key | Value | Data |
+|---|---|---|
+| `start_alignment` | `Explorer\Advanced\TaskbarAl` | left 0, center 1 (Windows 11 only; on Windows 10 that value is `not_applicable`) |
+| `search` | `Search\SearchboxTaskbarMode` | hidden 0, icon 1, box 2, icon_label 3 |
+| `task_view` | `Explorer\Advanced\ShowTaskViewButton` | false 0, true 1 |
+| `widgets` | `Explorer\Advanced\TaskbarDa` | false 0, true 1 |
+| `copilot` | `Explorer\Advanced\ShowCopilotButton` | false 0, true 1 |
+| `start_recent_files` | `Explorer\Advanced\Start_TrackDocs` | false 0, true 1 |
+
+All are `REG_DWORD`. After writing, the agent reads each value back; one Windows refused or changed back is reported
+on that user (`failed`, `Windows refused the change to TaskbarDa`).
+
+- **Mode `once`** (default): written once per user profile and revision; when a later revision changes that value it
+  is written once again. Afterward the user may change it and the agent leaves it.
+- **Mode `enforce`:** written, and at each check written again when it differs (drift).
+- **Which users:** profiles in `ProfileList` whose SID starts with `S-1-5-21-` or `S-1-12-1-`, except the JIT admin
+  module's temporary accounts and, with `skip_admins`, members of the local Administrators group. A profile whose
+  hive is loaded (`HKU\<SID>`) is written at once; any other at its owner's next sign-in (`waiting_sign_in` until
+  then). The agent never loads a user's `NTUSER.DAT` itself.
+- **New users:** `once` values are also written into the default profile (`%SystemDrive%\Users\Default\NTUSER.DAT`,
+  loaded under `HKU\ITKJ_Default` for the write and unloaded at once), so new profiles start with them. When the
+  default hive cannot be loaded (in use), it is tried at the next check; this is a warning, not a failure.
+- **Taking effect:** after writing to a signed-in user, the service sends `settings_changed` to that user's tray
+  (16.8). Some values take effect only at the next sign-in; the agent never restarts Explorer.
+- Conflict keys: `taskbar:<key>` (`taskbar:search`).
+
+### 16.5 The ledger and undo
+
+The agent keeps a ledger in its data folder (SYSTEM and Administrators only): for each item, every registry value or
+list subkey it wrote (with what was there before: absent, or the type and data) and every object it created (Wi-Fi
+profiles), per user for user scope, plus the `once` writes it made.
+
+- **Undo** happens when an item leaves `items`, and for a key when it moves into the item's `skip` or out of its
+  settings. A value goes back to what it was before, but only while it still holds what the agent wrote (a user's own
+  later change stays); a list subkey is restored the same way; a created Wi-Fi profile is deleted. User-scope undo
+  runs in loaded hives at once and in other profiles at their next sign-in, and in the default profile.
+- An item still being undone is reported with `state: "removing"`; once done it leaves the report.
+- The ledger is written before each change it records (a change cut off by a restart is undone or finished at the
+  next pass, never forgotten).
+
+### 16.6 Secrets
+
+Secrets are never in the policy, `policy.json`, the outbox, inventory, events, or logs. When the agent needs one it
+asks over the live connection:
+
+```json
+{ "type": "config_secret_request", "id": "<uuid>", "configuration_id": 7, "secret_version": 2 }
+```
+
+```json
+{ "type": "config_secret", "id": "<uuid>", "configuration_id": 7, "secret_version": 2, "values": { "password": "..." } }
+{ "type": "config_secret", "id": "<uuid>", "configuration_id": 7, "error": "not assigned to this device" }
+```
+
+- The server answers only for an approved device, a configuration in the device's `configurations` section right
+  now, and the current `secret_version`; at most 10 requests per device and configuration per hour (then `error: "too
+  many requests"`). Each answer with values is recorded in the device's activity.
+- The agent waits up to 30 seconds; without an answer, or while offline, the item is `waiting_secret` and tried at
+  the next pass. An `error` makes it `failed` with that text.
+- The agent keeps values only in memory, in zeroizing types whose `Debug` prints nothing, and drops them after use.
+
+### 16.7 Inventory section `configurations`
+
+Sent after each pass that changed something or found a new state, and with the hourly inventory:
+
+```json
+{ "items": [
+  { "id": 7, "revision": 3, "type": "wifi", "state": "applied", "detail": "", "warnings": [],
+    "keys": [ { "key": "wifi:acme", "state": "applied", "detail": "" } ],
+    "users": [], "applied_at": "...", "checked_at": "...", "drift_corrections": 1, "last_drift_at": "..." },
+  { "id": 9, "revision": 1, "type": "taskbar", "state": "waiting_sign_in", "detail": "1 of 2 users waits for sign-in",
+    "warnings": [], "keys": [],
+    "users": [ { "sid": "S-1-5-21-...-1001", "account": "PC01\\pat", "state": "applied", "detail": "" },
+               { "sid": "S-1-5-21-...-1002", "account": "PC01\\sam", "state": "waiting_sign_in", "detail": "" } ],
+    "applied_at": "...", "checked_at": "...", "drift_corrections": 0, "last_drift_at": null } ] }
+```
+
+- `state`: `applied`, `failed`, `waiting_sign_in`, `waiting_secret`, `not_applicable`, or `removing`. The item's state
+  is the worst of its keys and users, in the order `failed`, `waiting_secret`, `waiting_sign_in`, `removing`,
+  `applied`, `not_applicable` (all `not_applicable` is `not_applicable`). `detail` at most 500 characters; at most 10
+  `warnings` of 300.
+- `keys`: per conflict key, for items with more than one setting (`failed` keys carry `detail`). At most 200.
+  `contested` is also a key state: the agent corrected that key three times within 24 hours, so something else
+  (usually Group Policy) keeps changing it; it is still corrected at each hourly check, and counts as `applied` with a
+  warning.
+- `users` (user scope): at most 100.
+- Items the agent still undoes are listed as `removing`; items it no longer holds anything for are left out, and the
+  server forgets them.
+
+### 16.8 Events and messages
+
+`event` with `kind: "configuration"` and `data: { action, configuration_id, revision, name, key?, detail }`:
+
+| action | severity | When |
+|---|---|---|
+| `applied` | `success` | An item reached `applied` from another state, or at a new revision. |
+| `failed` | `error` | An item became `failed` (again when the reason changes). |
+| `drift_corrected` | `warning` | A value or profile had changed and was set again (`key` says which). |
+| `contested` | `warning` | A key became `contested`. |
+| `removed` | `info` | An item was undone. |
+
+Server to agent `{ "type": "configurations_retry", "ids": [7] }`: run a pass now for those items (empty `ids`: all),
+ignoring any backoff.
+
+Tray link (section 7.1): a tray whose `hello` lists the feature `settings` receives `{ "type": "settings_changed" }`
+after the service wrote values into its user's hive. The tray broadcasts `WM_SETTINGCHANGE` (with `TraySettings`,
+then with no parameter) to its session's top-level windows, with `SMTO_ABORTIFHUNG` and a 2-second limit, and
+answers nothing.

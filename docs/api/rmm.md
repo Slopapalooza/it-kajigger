@@ -521,6 +521,69 @@ agent's program and data folders (`%ProgramFiles%\ITKJ`, `%ProgramFiles%\ITKJ-Re
 `<>:"|?*%` and control characters, and paths over 200 characters. Every device's policy carries its folder, so changes
 reach devices at once.
 
+## Configurations
+
+Windows settings a technician defines once and policies apply (design: `docs/plans/configurations.md`; the agent side
+is section 16 of `docs/agent-protocol.md`). Each configuration has one `type` (`wifi`, `browser`, `taskbar`) and
+settings in that type's shape (agent protocol 16.2 to 16.4). Each is available to all clients or to chosen clients;
+devices of other clients never get it.
+
+Permissions: reading configurations and their device states needs **View devices** (`devices.view`), limited to the
+technician's clients (a configuration is visible when it is available to all clients or to one of theirs; its device
+rows only for their clients). Creating, changing, deleting, restoring a revision, adding to or removing from a policy,
+and retrying need **Edit automation** (`automation.edit`), like policies. Stored secrets are never returned, to anyone.
+
+Row (`GET /rmm/configurations`, and the top of `GET /rmm/configurations/{id}`):
+
+```json
+{ "id": 7, "name": "Office Wi-Fi", "description": "", "type": "wifi", "scope": "machine",
+  "all_clients": false, "clients": [{ "id": 3, "name": "Acme" }], "device_class": "workstation",
+  "settings": { "ssid": "Acme", "security": "wpa2_personal", "auto_connect": true, "hidden": false },
+  "secret_fields": ["password"], "has_secrets": { "password": true }, "secret_version": 2, "revision": 3,
+  "used_by_count": 2, "devices": { "applied": 40, "waiting": 3, "failed": 1, "other": 2 },
+  "created_at": "...", "created_by_name": "Pat", "updated_at": "...", "updated_by_name": "Pat" }
+```
+
+- `scope` follows from `type` (`taskbar` is `user`, the others `machine`). `type` cannot change after creation.
+- `device_class`: `workstation` (default), `server`, or `all`: which devices of the policies that list it get it.
+- `secret_fields`: the secrets the type has (`wifi`: `password`); `has_secrets` says which are stored.
+- `devices`: what agents reported for the current scope: `applied` (applied, at any revision, warnings included),
+  `waiting` (`pending`, `waiting_sign_in`, `waiting_secret`, `removing`), `failed`, and `other` (`not_applicable`,
+  `overridden`, `unsupported`).
+
+| Method | Path | Notes |
+|---|---|---|
+| GET | `/rmm/configurations` | `q` (name, description), `type`, `client_id` (available to that client), `state` (`failed`: only those with failing devices), `limit`, `offset`, `sort` (`name`, `type`, `updated_at`, `failed`; `-` for descending). |
+| GET | `/rmm/configurations/{id}` | The row plus `used_by: [{ policy_id, policy_name, disabled }]` (policies listing it) and `overrides: [{ device_id, device_name, disabled }]` (device overrides naming it). |
+| POST | `/rmm/configurations` | `{ name*, description?, type*, all_clients, client_ids[], device_class?, settings*, secrets?: { password } }` -> 201 the row. 400 names the first setting that is wrong (`settings.ssid: at most 32 bytes`). A `wifi` that is not `open` needs `secrets.password`. |
+| PATCH | `/rmm/configurations/{id}` | `name, description, all_clients, client_ids, device_class, settings, secrets, note`. `settings` replaces the whole settings object. `secrets: { password: "new" }` replaces it (and raises `secret_version`); a field left out keeps what is stored. Any change to `settings` or `secrets` makes a new `revision`; `note` goes into that revision. |
+| DELETE | `/rmm/configurations/{id}` | 409 `InUse` with `used_by` and `overrides` while a policy or device override names it. |
+| GET | `/rmm/configurations/{id}/revisions` | `{ items: [{ revision, settings, secret_changed, note, changed_at, changed_by_name }], total }`, newest first (the newest 20 are kept). |
+| POST | `/rmm/configurations/{id}/revisions/{revision}/restore` | Saves that revision's settings as a new revision (the stored secrets stay) -> the row. |
+| GET | `/rmm/configurations/{id}/devices` | `client_id`, `state` (`applied`, `waiting`, `failed`, `other`), `q` (device name), `limit`, `offset`. Rows: `device_id, device_name, client_id, client_name, online, state, revision, detail, warnings[], keys[], users[], applied_at, checked_at, drift_corrections, last_drift_at, sources[], agent_supported`. Lists devices whose effective policy applies it (unreported ones as `pending`; skipped entirely as `overridden` with `detail` naming the stronger one; too old an agent as `unsupported`) and devices still reporting it (`removing`). `sources`: `[{ kind: "policy", policy_id, policy_name } \| { kind: "device" }]`. |
+| POST | `/rmm/configurations/{id}/retry` | `{ device_ids[] }` (at most 500; empty = every device of the configuration in the technician's clients that is failing) -> `{ sent, skipped: [{ device_id, device_name, reason }] }`. Sends `configurations_retry` to online agents. |
+| POST | `/rmm/configurations/{id}/policies` | `{ policy_id }`: appends the configuration to the policy's `configurations` list (a new item `id`) -> `{ used_by }`. 409 when the policy already lists it (an item with `disabled: true` is switched back on instead). |
+| DELETE | `/rmm/configurations/{id}/policies/{policy_id}` | Removes the policy's items naming it -> `{ used_by }`. |
+| GET | `/rmm/devices/{id}/configurations` | `{ supported, items: [{ configuration_id, name, type, scope, state, revision, current_revision, detail, warnings[], keys[], users[], applied_at, checked_at, drift_corrections, last_drift_at, sources[], skipped_keys[], overridden_by: [{ key, configuration_id, name }] }], reported_at }`: every configuration the device's policy applies or its agent still reports. `supported` is false for an agent without the capability. |
+
+**Policies.** A policy applies configurations with `configurations: [{ id, configuration_id, disabled? }]`, merged by
+`id` like `files`: a stronger level lists the same `id` with `disabled: true` to cancel one. Device overrides
+(`PATCH /rmm/devices/{id}` `policy_overrides`) accept the same key, for one device (needs `automation.edit`). A
+configuration listed for a device whose client is outside its scope, or whose `device_class` does not match, is left
+out for that device.
+
+**Conflicts.** Two configurations that set the same thing (agent protocol 16.2 to 16.4 name each type's conflict keys:
+the Wi-Fi network, a browser policy, a taskbar value) do not both apply it: the stronger wins (device override, then
+the device's own folder up to the global one, then the order of policies on a folder, then the order in the policy).
+The weaker one still applies its other keys; one that loses all of them is `overridden`.
+
+**Alerts.** One alert per device, key `configuration`, severity warning, opens when a configuration on it has been
+`failed` for an hour, names the failing configurations, and resolves when none fails.
+
+**Audit:** `configuration` records for create, update (what changed; secrets only as "password changed"), delete,
+restore, `add_to_policy`, `remove_from_policy`, and `retry`. Each secret sent to a device is recorded in that device's
+activity.
+
 ## Custom fields
 
 Typed fields of your own on devices, clients, tickets, and contacts. Definitions: `GET /custom-fields?entity=device|client|ticket|contact`
