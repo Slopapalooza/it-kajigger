@@ -93,6 +93,8 @@ pub struct TrayInfo {
     pub printers: bool,
     /// It takes `settings_changed` (protocol section 16.21).
     pub settings: bool,
+    /// It sets the desktop wallpaper when told to (16.11).
+    pub wallpaper: bool,
 }
 
 /// Why a tray could not answer.
@@ -230,14 +232,17 @@ impl Hub {
     }
 
     /// Tells every tray of `sid` that takes it that values were written into its user's hive (protocol section
-    /// 16.21). Nothing is waited for; a tray that is busy or gone simply misses it.
-    pub fn notify_settings(&self, sid: &str) {
+    /// 16.21), and whether the desktop wallpaper changed (16.11; only to trays that set it). Nothing is waited for; a
+    /// tray that is busy or gone simply misses it.
+    pub fn notify_settings(&self, sid: &str, wallpaper: bool) {
         if !self.tray_enabled() {
             return;
         }
-        let Ok(frame) = encode(&AgentToTray::SettingsChanged) else { return };
+        let Ok(plain) = encode(&AgentToTray::SettingsChanged { wallpaper: false }) else { return };
+        let Ok(with) = encode(&AgentToTray::SettingsChanged { wallpaper }) else { return };
         let st = self.lock();
         for c in st.conns.iter().filter(|c| c.info.sid == sid && c.info.settings) {
+            let frame = if c.info.wallpaper { &with } else { &plain };
             let _ = c.tx.try_send(frame.clone());
         }
     }
@@ -325,7 +330,9 @@ mod server {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use kajigger_common::traylink::{body_len, decode, TrayToAgent, FEATURE_PRINTERS, FEATURE_SETTINGS, PIPE_NAME};
+    use kajigger_common::traylink::{
+        body_len, decode, TrayToAgent, FEATURE_PRINTERS, FEATURE_SETTINGS, FEATURE_WALLPAPER, PIPE_NAME,
+    };
     use kajigger_common::validate::clean_text;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::windows::named_pipe::{NamedPipeServer, PipeMode, ServerOptions};
@@ -512,6 +519,7 @@ mod server {
             version: clean_text(&version, 32, false),
             printers: features.iter().any(|f| f == FEATURE_PRINTERS),
             settings: features.iter().any(|f| f == FEATURE_SETTINGS),
+            wallpaper: features.iter().any(|f| f == FEATURE_WALLPAPER),
         };
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(QUEUE);
         if !hub().register(info.clone(), tx) {
@@ -664,6 +672,7 @@ mod tests {
             version: "0.1.32".to_string(),
             printers,
             settings: false,
+            wallpaper: false,
         }
     }
 
@@ -673,16 +682,25 @@ mod tests {
         let (tx1, mut rx1) = tokio::sync::mpsc::channel(4);
         let (tx2, mut rx2) = tokio::sync::mpsc::channel(4);
         let (tx3, mut rx3) = tokio::sync::mpsc::channel(4);
+        let (tx4, mut rx4) = tokio::sync::mpsc::channel(4);
         assert!(hub.register(TrayInfo { settings: true, ..tray(1, "S-1-5-21-1", true) }, tx1));
         assert!(hub.register(tray(2, "S-1-5-21-1", true), tx2));
         assert!(hub.register(TrayInfo { settings: true, ..tray(3, "S-1-5-21-2", true) }, tx3));
-        hub.notify_settings("S-1-5-21-1");
+        assert!(hub.register(TrayInfo { settings: true, wallpaper: true, ..tray(4, "S-1-5-21-1", true) }, tx4));
+        hub.notify_settings("S-1-5-21-1", true);
         let frame = rx1.try_recv().expect("sent");
-        assert_eq!(decode::<AgentToTray>(&frame[4..]).expect("frame"), AgentToTray::SettingsChanged);
+        assert_eq!(
+            decode::<AgentToTray>(&frame[4..]).expect("frame"),
+            AgentToTray::SettingsChanged { wallpaper: false },
+            "a tray without the wallpaper feature gets the frame it always did"
+        );
+        assert!(!String::from_utf8_lossy(&frame[4..]).contains("wallpaper"));
+        let frame = rx4.try_recv().expect("sent");
+        assert_eq!(decode::<AgentToTray>(&frame[4..]).expect("frame"), AgentToTray::SettingsChanged { wallpaper: true });
         assert!(rx2.try_recv().is_err(), "an older tray does not take it");
         assert!(rx3.try_recv().is_err(), "another user's tray is not told");
         hub.set_tray_enabled(false);
-        hub.notify_settings("S-1-5-21-1");
+        hub.notify_settings("S-1-5-21-1", false);
         assert!(rx1.try_recv().is_err(), "nothing while the tray is off by policy");
     }
 

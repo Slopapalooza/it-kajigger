@@ -106,6 +106,18 @@ pub const CAPABILITIES: &[&str] = &[
     crate::configs::CAPABILITY_WIFI,
     crate::configs::CAPABILITY_BROWSER,
     crate::configs::CAPABILITY_TASKBAR,
+    crate::configs::CAPABILITIES_STAGE2[0],
+    crate::configs::CAPABILITIES_STAGE2[1],
+    crate::configs::CAPABILITIES_STAGE2[2],
+    crate::configs::CAPABILITIES_STAGE2[3],
+    crate::configs::CAPABILITIES_STAGE2[4],
+    crate::configs::CAPABILITIES_STAGE2[5],
+    crate::configs::CAPABILITIES_STAGE2[6],
+    crate::configs::CAPABILITIES_STAGE2[7],
+    crate::configs::CAPABILITIES_STAGE2[8],
+    crate::configs::CAPABILITIES_STAGE2[9],
+    crate::configs::CAPABILITIES_STAGE2[10],
+    crate::configs::CAPABILITIES_STAGE2[11],
 ];
 
 /// Announced in `hello` besides [`CAPABILITIES`] when the agent can relay to the JIT module's broker
@@ -2260,7 +2272,10 @@ mod tests {
         assert_eq!(v["safe_mode"], true);
         assert_eq!(v["server_url"], "https://rmm.example.com");
         assert_eq!(v["capabilities"][0], "script");
-        assert_eq!(v["capabilities"].as_array().map(|a| a.len()), Some(24));
+        assert_eq!(v["capabilities"].as_array().map(|a| a.len()), Some(36));
+        for c in crate::configs::CAPABILITIES_STAGE2 {
+            assert!(CAPABILITIES.contains(&c), "{c}");
+        }
         assert!(CAPABILITIES.contains(&"file_library"));
         for c in ["configurations", "config.wifi", "config.browser", "config.taskbar"] {
             assert!(CAPABILITIES.contains(&c), "{c}");

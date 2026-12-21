@@ -2701,7 +2701,7 @@ on that user (`failed`, `Windows refused the change to TaskbarDa`).
 
 ### 16.5 Stage 2 types: common rules
 
-Sections 16.6 to 16.17 are the stage 2 contract. Nothing in them is built yet; agents that support a type announce it
+Sections 16.6 to 16.17 are the stage 2 contract. Agents that support a type announce it
 (capabilities below), and the server sends an item of that type only to such agents, as in stage 1.
 
 | Type | Section | Capability | Scope | `multiple` |
@@ -2734,8 +2734,10 @@ Sections 16.6 to 16.17 are the stage 2 contract. Nothing in them is built yet; a
 - **Goal states** (time zone, the Administrator account's new name) are set once per revision and never undone; the
   ledger records them only for the report.
 - **New states** (stage 2 agents): `waiting_download` (a file from the library is on its way, 16.11) and
-  `waiting_restart` (Windows applies the change at the next restart; the device's `reboot_pending` heartbeat shows
-  it too). The agent never restarts a device for a configuration. In the order of 16.20 they come after
+  `waiting_restart` (Windows applies the change at the next restart; undoing such a change waits for a restart
+  too, and keeps a removed part in the report until then). `waiting_restart` does not set the heartbeat's
+  `reboot_pending`, which keeps to Windows' own markers (section 4.4); the configuration's state says it. The agent
+  never restarts a device for a configuration. In the order of 16.20 they come after
   `waiting_secret`: `failed`, `waiting_secret`, `waiting_download`, `waiting_restart`, `waiting_sign_in`, `removing`,
   `applied`, `not_applicable`.
 - **Edition and build checks** use `EditionID` and `CurrentBuildNumber` from `HKLM\SOFTWARE\Microsoft\Windows
@@ -2764,8 +2766,8 @@ Sections 16.6 to 16.17 are the stage 2 contract. Nothing in them is built yet; a
 - `ntp.servers`: 1 to 5, each a DNS host name (at most 253 characters, RFC 1123 labels) or an IPv4 or IPv6 address,
   unique. `ntp.interval_minutes`: 15 to 1,440, default 60. `ntp.on_domain`: `skip` (default) or `force`.
 - **Applies.**
-  - `time_zone`: the agent reads the zone's `TZI`, `Std`, and `Dlt` from its subkey and calls
-    `SetDynamicTimeZoneInformation` (`DynamicDaylightTimeDisabled` false), and sets automatic time zone off
+  - `time_zone`: the agent checks the zone's subkey and runs `tzutil.exe /s "<id>"` from System32 (which sets the
+    zone with its dynamic daylight saving rules and holds the privilege it needs), and sets automatic time zone off
     (`HKLM\SYSTEM\CurrentControlSet\Services\tzautoupdate\Start` = 4) so Windows does not change it back.
   - `automatic_time_zone`: `tzautoupdate\Start` = 3 (on) or 4 (off). Windows needs location access for it; when
     `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\location\Value` is `Deny`,
@@ -2885,8 +2887,11 @@ Sections 16.6 to 16.17 are the stage 2 contract. Nothing in them is built yet; a
     error together, control characters removed). Nothing else of the output is kept or sent.
 - **When it runs:** when the item is new or its revision changed, at `configurations_retry`, after a user signs in
   (`user`), and when due: `hourly` at each hourly check, `daily` when the last check was 24 hours ago or more.
-  Changes to other items do not run it. A pass never waits for a script: scripts run in their own task, at most two
-  at a time per device, and report when done.
+  Changes to other items do not run it. A pass never waits for a script: the pass that finds a run due starts it in
+  a task of its own (at most two at a time per device, never two for the same part and user), and the run's result
+  is taken by the next pass, which starts as soon as the run ends. Until a part (or a signed-in user) has run at its
+  revision, the part (or that user) is left out of the inventory report; the server shows it as pending. The state
+  of a `system` part is the key `script:<part id>`, so contested shows on the key as for other types (16.20).
 - **Users** not signed in are `waiting_sign_in`, and run 5 seconds after they sign in.
 - **Undo:** none. Removing the part runs nothing and leaves what the fix scripts did; the item leaves the report at
   the next pass.
@@ -2982,10 +2987,15 @@ All under `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System`:
   `Range`, staged and checked (size and SHA-256) and renamed into place (15.4), the folder checks of 15.1, and the
   hourly and daily checks of 15.5 with a fresh download when a check fails. The file goes to
   `<IT folder>\Library\.configurations\<version_id><extension>`, readable by Users (wallpaper is shown in the user's
-  session). Download starts at once (no random delay). While it is on its way the item is `waiting_download`; a
-  download that fails is retried at each hourly check (`failed` with the reason in between). A file no item names
-  any more is deleted at the next pass. In safe mode, or with no usable IT folder, the item is `failed` (`the file
-  library cannot place files on this device: <reason>`).
+  session). When the policy's own `library.files` already keep that file at that version, the configuration uses
+  that copy instead of a second one (another version there fails the key: `the file library keeps this file in
+  another form or version`). The library places the file and keeps it in its manifest, so it is listed in the
+  `library` inventory section (15.6) with its path like any other file. Download starts at once (no random delay),
+  in the library's sync round; the configurations pass runs again as soon as the file is in place. While it is on
+  its way the key is `waiting_download`; a download that fails is retried at each hourly check (`failed` with the
+  reason in between). A file no item names any more is deleted at the library's next round. With no file library
+  section in the policy, or no usable IT folder, the key is `failed` (`the file library cannot place files on this
+  device: <reason>`); in safe mode nothing runs (as for every item).
 - `desktop.style`: `fill` (default), `fit`, `stretch`, `tile`, `center`, or `span`. `desktop.mode`: `once` (default)
   or `enforce`. `skip_admins` (default false) only with `desktop`.
 - **Desktop** (user scope; item scope `user`): `HKU\<SID>\Control Panel\Desktop` values `Wallpaper` (the file's
@@ -3187,8 +3197,10 @@ absent (left alone). `wdigest_off` takes only `true`: turning it off would only 
 | `lockout_reset_minutes` | 1 to 99,999 | level 3, `usrmod3_lockout_observation_window` (seconds) |
 | `on_domain` | `skip` (default) or `force` | see below |
 
-- The level 0 and level 3 fields are each written in one call; fields that are absent keep their current values in
-  that call.
+- Each field is written by itself (read the level, change one field, write the level back), in the order of the
+  table. Windows keeps the reset window within the lockout duration, so lowering the duration also lowers the
+  window to it in the same call; a reset time above the device's duration is `failed` (`the reset time cannot be
+  longer than the lockout duration on this device (<n> minutes)`).
 - **Checks:** `NetUserModalsGet` levels 0 and 3 hourly; `complexity` once a day (secedit is slow).
 - **Domain.** On a device joined to Active Directory, the domain's account policy is applied to the local accounts
   at each Group Policy refresh. With `on_domain: "skip"` every key is `not_applicable` (`joined to a domain; the
@@ -3215,13 +3227,15 @@ absent (left alone). `wdigest_off` takes only `true`: turning it off would only 
   256 characters, no `\` or `/`, unique (case ignored). `startup`: `automatic`, `automatic_delayed`, `manual`, or
   `disabled`. `status`: `running`, `stopped`, or absent (leave it).
 - At least one feature or service.
-- **Features apply** through the DISM API (`dismapi.dll`, online image): `DismGetFeatureInfo`, then
-  `DismEnableFeature` (sources from Windows Update allowed) or `DismDisableFeature` (the payload is kept). A feature
-  this Windows does not have is `not_applicable` (`this Windows has no feature TelnetClient`). Enabling one whose
-  files must be downloaded can take minutes: it runs in its own task (at most one DISM call at a time, 60-minute
-  limit) and the key is `applied` when it ends; a missing source is `failed` with DISM's error
-  (`0x800f081f: the files for NetFx3 could not be found; the device needs Windows Update or a source`). A feature
-  left `EnablePending` or `DisablePending`, or a call that asks for a restart, is `waiting_restart`.
+- **Features apply** through `dism.exe` from System32 (`/English /Online`): `/Get-FeatureInfo /FeatureName:<name>`
+  (the `State` line), then `/Enable-Feature /FeatureName:<name> /All /NoRestart` (parent features too; sources from
+  Windows Update allowed) or `/Disable-Feature /FeatureName:<name> /NoRestart` (the payload is kept). Exit code 3010
+  means Windows finishes at the next restart. A feature this Windows does not have (`0x800f080c`) is `not_applicable`
+  (`this Windows has no feature TelnetClient`). Places that are not registry values (time zone, power, accounts,
+  password policy, features, services) are handled at the end of a pass, after the registry and user values, so a
+  slow feature change (60-minute limit) holds up nothing else; the pass waits for it, one DISM call at a time. A
+  failure is `failed` with DISM's code and last lines (`0x800f081f: ...`). A feature left `Enable Pending` or
+  `Disable Pending`, or a call that asks for a restart, is `waiting_restart`.
 - **Services apply** through the service manager: `ChangeServiceConfigW` (start type only, `SERVICE_NO_CHANGE` for
   the rest) and `ChangeServiceConfig2W` (`SERVICE_CONFIG_DELAYED_AUTO_START_INFO`): `automatic` = auto start, not
   delayed; `automatic_delayed` = auto start, delayed; `manual` = demand start; `disabled`. Then `status`: `running`
@@ -3245,7 +3259,7 @@ absent (left alone). `wdigest_off` takes only `true`: turning it off would only 
   Features: names starting with `Windows-Defender` (the antivirus section), and `MicrosoftWindowsPowerShell`,
   `MicrosoftWindowsPowerShellRoot`, `PowerShellRoot`, and `PowerShell` (the agent's scripts need it;
   `MicrosoftWindowsPowerShellV2` and `MicrosoftWindowsPowerShellV2Root` may be turned off).
-- **Checks** hourly (features through `DismGetFeatureInfo` once a day, since DISM is slow).
+- **Checks** hourly (features through `dism /Get-FeatureInfo` once a day, since DISM is slow).
 - **Undo:** a feature goes back to the state it had (16.18; `waiting_restart` when Windows asks). A service gets its
   earlier start type back, and is started again if it was running before and is now stopped; undo never stops a
   service.
@@ -3358,6 +3372,9 @@ Server to agent `{ "type": "configurations_retry", "ids": [71, 72] }`: run a pas
 pass always covers every item, so they only say which ones the technician meant (empty: all).
 
 Tray link (section 7.1): a tray whose `hello` lists the feature `settings` receives `{ "type": "settings_changed" }`
-after the service wrote values into its user's hive. The tray broadcasts `WM_SETTINGCHANGE` (with `TraySettings`,
+after the service wrote values into its user's hive. When the desktop wallpaper values were among them (16.11), a
+tray that also lists the feature `wallpaper` receives `{ "type": "settings_changed", "wallpaper": true }` instead
+(other trays get the frame without the field); it reads `Wallpaper` from its own user's `Control Panel\Desktop`
+(never a path from the link) and calls `SystemParametersInfoW(SPI_SETDESKWALLPAPER, ...)` before the broadcast. The tray broadcasts `WM_SETTINGCHANGE` (with `TraySettings`,
 then with no parameter) to its session's top-level windows, with `SMTO_ABORTIFHUNG` and a 2-second limit, and
 answers nothing.

@@ -80,7 +80,8 @@ func (m *module) cfgVisible(r *http.Request, id int64) error {
 // cfgWorstSQL ranks a device's reports for one configuration by its worst part: 3 failed, 2 waiting (including a part
 // applied at an older revision), 1 applied, 0 other.
 const cfgWorstSQL = `max(case when dc.state = 'failed' then 3
-		when dc.state in ('waiting_sign_in', 'waiting_secret', 'removing') or dc.state = 'applied' and dc.revision < c.revision then 2
+		when dc.state in ('waiting_sign_in', 'waiting_secret', 'waiting_download', 'waiting_restart', 'removing')
+			or dc.state = 'applied' and dc.revision < c.revision then 2
 		when dc.state = 'applied' then 1 else 0 end)`
 
 // cfgCountsSQL counts a configuration's devices by their worst part, limited to the technician's clients (deviceCond).
@@ -110,7 +111,7 @@ func shapePart(id int64, typ string, settings map[string]any, secretVersion int,
 	has := map[string]bool{}
 	scope := ""
 	if t := cfgTypes[typ]; t != nil {
-		scope = t.Scope
+		scope = partScope(typ, settings)
 		fields = append(fields, t.Secrets...)
 		// Every type has at most one secret, so "a secret is stored" is "this one is stored".
 		for _, f := range t.Secrets {
@@ -671,6 +672,52 @@ func (m *module) saveParts(ctx context.Context, tx pgx.Tx, id int64, parts []cfg
 	return nil
 }
 
+// checkPartFiles checks the library files wallpaper parts name (16.11): each must exist, have a version, be an image
+// of at most 50 MiB, and be available to every client the configuration is available to.
+func (m *module) checkPartFiles(ctx context.Context, s *cfgState) error {
+	for i := range s.Parts {
+		p := &s.Parts[i]
+		if p.Type != "wallpaper" {
+			continue
+		}
+		for _, f := range wallpaperFiles(p.Settings) {
+			at := fmt.Sprintf("parts[%d].settings.%s.file", i, f.Field)
+			var name, fileName string
+			var all bool
+			var clients []int64
+			var size *int64
+			err := m.a.DB.QueryRow(ctx, `select f.name, f.file_name, f.all_clients,
+					coalesce((select array_agg(client_id) from library_file_clients where file_id = f.id), '{}'),
+					(select v.size from library_versions v where v.id = f.current_version_id)
+				from library_files f where f.id = $1`, f.FileID).Scan(&name, &fileName, &all, &clients, &size)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return httpx.BadRequest(fmt.Sprintf("%s: the file library has no file %d", at, f.FileID))
+			}
+			if err != nil {
+				return err
+			}
+			if size == nil {
+				return httpx.BadRequest(fmt.Sprintf("%s: %s has no version yet", at, name))
+			}
+			if problem := wallpaperFileProblem(fileName, *size); problem != "" {
+				return httpx.BadRequest(at + ": " + problem)
+			}
+			if all {
+				continue
+			}
+			if s.AllClients {
+				return httpx.BadRequest(fmt.Sprintf("%s: %s is not available to all clients, and this configuration is", at, name))
+			}
+			for _, c := range s.ClientIDs {
+				if !slices.Contains(clients, c) {
+					return httpx.BadRequest(fmt.Sprintf("%s: %s is not available to every client of this configuration", at, name))
+				}
+			}
+		}
+	}
+	return nil
+}
+
 func cfgWriteError(err error, name string) error {
 	var pe *pgconn.PgError
 	if errors.As(err, &pe) && pe.Code == "23505" {
@@ -755,6 +802,9 @@ func (m *module) createConfiguration(w http.ResponseWriter, r *http.Request) err
 		return err
 	}
 	if err := m.checkClientsExist(ctx, s.ClientIDs); err != nil {
+		return err
+	}
+	if err := m.checkPartFiles(ctx, s); err != nil {
 		return err
 	}
 	s.Revision = 1
@@ -890,6 +940,9 @@ func (m *module) updateConfiguration(w http.ResponseWriter, r *http.Request) err
 		next := cur.clone()
 		changed, err := in.apply(&next)
 		if err != nil {
+			return err
+		}
+		if err := m.checkPartFiles(ctx, &next); err != nil {
 			return err
 		}
 		if changed {
@@ -1083,6 +1136,13 @@ func (m *module) restoreConfigurationRevision(w http.ResponseWriter, r *http.Req
 		}
 		if !changed {
 			return httpx.BadRequest("that revision has the current settings")
+		}
+		if err := m.checkPartFiles(ctx, &next); err != nil {
+			var he *httpx.Error
+			if errors.As(err, &he) {
+				return httpx.BadRequest(fmt.Sprintf("revision %d cannot be restored as it is: %s", rev, he.Message))
+			}
+			return err
 		}
 		next.Revision++
 		if _, err := tx.Exec(ctx, `update configurations set revision = $2, updated_by = nullif($3, 0), updated_at = now() where id = $1`,

@@ -11,11 +11,29 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+mod stage2;
+pub use stage2::*;
+
 /// The capability for the whole feature, and one per type.
 pub const CAPABILITY: &str = "configurations";
 pub const CAPABILITY_WIFI: &str = "config.wifi";
 pub const CAPABILITY_BROWSER: &str = "config.browser";
 pub const CAPABILITY_TASKBAR: &str = "config.taskbar";
+/// The stage 2 types (16.5).
+pub const CAPABILITIES_STAGE2: [&str; 12] = [
+    "config.time",
+    "config.registry",
+    "config.script",
+    "config.power",
+    "config.screen_lock",
+    "config.wallpaper",
+    "config.local_accounts",
+    "config.explorer",
+    "config.hardening",
+    "config.restrictions",
+    "config.password_policy",
+    "config.features_services",
+];
 
 /// Longest `name` of an item.
 pub const MAX_NAME_CHARS: usize = 200;
@@ -84,8 +102,8 @@ impl ConfigItem {
 
     pub fn scope(&self) -> Scope {
         match &self.body {
-            Ok(ConfigBody::Taskbar(_)) => Scope::User,
-            _ => Scope::Machine,
+            Ok(b) => b.scope(),
+            Err(_) => Scope::Machine,
         }
     }
 }
@@ -96,6 +114,18 @@ pub enum ConfigBody {
     Wifi(WifiSettings),
     Browser(BrowserSettings),
     Taskbar(TaskbarSettings),
+    Time(TimeSettings),
+    Registry(RegistrySettings),
+    Script(ScriptSettings),
+    Power(PowerSettings),
+    ScreenLock(ScreenLockSettings),
+    Wallpaper(WallpaperSettings),
+    LocalAccounts(LocalAccountsSettings),
+    Explorer(ExplorerSettings),
+    Hardening(HardeningSettings),
+    Restrictions(RestrictionsSettings),
+    PasswordPolicy(PasswordPolicySettings),
+    FeaturesServices(FeaturesServicesSettings),
 }
 
 impl ConfigBody {
@@ -104,6 +134,29 @@ impl ConfigBody {
             ConfigBody::Wifi(_) => "wifi",
             ConfigBody::Browser(_) => "browser",
             ConfigBody::Taskbar(_) => "taskbar",
+            ConfigBody::Time(_) => "time",
+            ConfigBody::Registry(_) => "registry",
+            ConfigBody::Script(_) => "script",
+            ConfigBody::Power(_) => "power",
+            ConfigBody::ScreenLock(_) => "screen_lock",
+            ConfigBody::Wallpaper(_) => "wallpaper",
+            ConfigBody::LocalAccounts(_) => "local_accounts",
+            ConfigBody::Explorer(_) => "explorer",
+            ConfigBody::Hardening(_) => "hardening",
+            ConfigBody::Restrictions(_) => "restrictions",
+            ConfigBody::PasswordPolicy(_) => "password_policy",
+            ConfigBody::FeaturesServices(_) => "features_services",
+        }
+    }
+
+    /// Where the item applies (16.5): fixed per type, or decided by `hive`, `run_as`, or `desktop`.
+    pub fn scope(&self) -> Scope {
+        match self {
+            ConfigBody::Taskbar(_) | ConfigBody::Explorer(_) => Scope::User,
+            ConfigBody::Registry(r) if r.user => Scope::User,
+            ConfigBody::Script(s) if s.user => Scope::User,
+            ConfigBody::Wallpaper(w) if w.desktop.is_some() => Scope::User,
+            _ => Scope::Machine,
         }
     }
 
@@ -117,6 +170,19 @@ impl ConfigBody {
                 .flat_map(|p| p.browsers.iter().map(move |browser| policy_key(*browser, &p.name)))
                 .collect(),
             ConfigBody::Taskbar(t) => t.values.iter().map(|v| v.setting.key()).collect(),
+            ConfigBody::Time(t) => t.keys(),
+            ConfigBody::Registry(r) => r.keys(),
+            // A check-and-fix part's key is its own (16.8); the item knows its ID.
+            ConfigBody::Script(_) => Vec::new(),
+            ConfigBody::Power(p) => p.keys(),
+            ConfigBody::ScreenLock(l) => l.keys(),
+            ConfigBody::Wallpaper(w) => w.keys(),
+            ConfigBody::LocalAccounts(a) => a.keys(),
+            ConfigBody::Explorer(e) => e.keys(),
+            ConfigBody::Hardening(h) => h.keys(),
+            ConfigBody::Restrictions(r) => r.keys(),
+            ConfigBody::PasswordPolicy(p) => p.keys(),
+            ConfigBody::FeaturesServices(f) => f.keys(),
         }
     }
 }
@@ -590,11 +656,27 @@ fn parse_item(id: i64, revision: i64, obj: &Map<String, Value>) -> ConfigItem {
             None => &empty,
             Some(_) => return Err("settings is not an object".into()),
         };
-        let (body, scope) = match type_name.as_str() {
-            "wifi" => (ConfigBody::Wifi(parse_wifi(settings)?), "machine"),
-            "browser" => (ConfigBody::Browser(parse_browser(settings)?), "machine"),
-            "taskbar" => (ConfigBody::Taskbar(parse_taskbar(settings)?), "user"),
+        let body = match type_name.as_str() {
+            "wifi" => ConfigBody::Wifi(parse_wifi(settings)?),
+            "browser" => ConfigBody::Browser(parse_browser(settings)?),
+            "taskbar" => ConfigBody::Taskbar(parse_taskbar(settings)?),
+            "time" => ConfigBody::Time(stage2::parse_time(settings)?),
+            "registry" => ConfigBody::Registry(stage2::parse_registry(settings)?),
+            "script" => ConfigBody::Script(stage2::parse_script(settings)?),
+            "power" => ConfigBody::Power(stage2::parse_power(settings)?),
+            "screen_lock" => ConfigBody::ScreenLock(stage2::parse_screen_lock(settings)?),
+            "wallpaper" => ConfigBody::Wallpaper(stage2::parse_wallpaper(settings)?),
+            "local_accounts" => ConfigBody::LocalAccounts(stage2::parse_local_accounts(settings)?),
+            "explorer" => ConfigBody::Explorer(stage2::parse_explorer(settings)?),
+            "hardening" => ConfigBody::Hardening(stage2::parse_hardening(settings)?),
+            "restrictions" => ConfigBody::Restrictions(stage2::parse_restrictions(settings)?),
+            "password_policy" => ConfigBody::PasswordPolicy(stage2::parse_password_policy(settings)?),
+            "features_services" => ConfigBody::FeaturesServices(stage2::parse_features_services(settings)?),
             other => return Err(format!("unsupported type \"{}\"", short(other))),
+        };
+        let scope = match body.scope() {
+            Scope::Machine => "machine",
+            Scope::User => "user",
         };
         match obj.get("scope").and_then(Value::as_str) {
             Some(s) if s == scope => {}
@@ -677,6 +759,8 @@ pub enum ItemState {
     // In the order the worst counts: an item takes the first of its keys' and users' states.
     Failed,
     WaitingSecret,
+    WaitingDownload,
+    WaitingRestart,
     WaitingSignIn,
     Removing,
     Contested,
@@ -689,6 +773,8 @@ impl ItemState {
         match self {
             ItemState::Failed => "failed",
             ItemState::WaitingSecret => "waiting_secret",
+            ItemState::WaitingDownload => "waiting_download",
+            ItemState::WaitingRestart => "waiting_restart",
             ItemState::WaitingSignIn => "waiting_sign_in",
             ItemState::Removing => "removing",
             ItemState::Contested => "contested",

@@ -4,13 +4,12 @@ import { useQuery } from "@tanstack/react-query";
 import { AlertOctagon, Plus, Settings2 } from "lucide-react";
 import { Link, useNavigate } from "react-router";
 import { DataTable, useList, type Column } from "@/components/table";
-import { Button, EmptyState, PageHeader, Tooltip } from "@/components/ui";
+import { Button, EmptyState, PageHeader, Select, Tooltip } from "@/components/ui";
 import { ScopeNote } from "@/layout/AppShell";
 import { api, type List } from "@/lib/api";
 import { fmtDateTime, plural, timeAgo } from "@/lib/format";
-import { bundleSummary, CONFIG_TYPE_ORDER, CONFIG_TYPES, useCanEditConfigurations, type Configuration } from "@/lib/configurations";
+import { bundleSummary, CONFIG_GROUPS, CONFIG_TYPE_ORDER, CONFIG_TYPES, useCanEditConfigurations, type Configuration } from "@/lib/configurations";
 import { useMode, useScope } from "@/lib/scope";
-import { Chips } from "@/pages/rmm/parts";
 import { useState } from "react";
 import { DeviceCountsLine, TypeChips } from "./parts";
 
@@ -98,14 +97,14 @@ export default function Configurations() {
         rowHref={(c) => scope.to(`/configurations/${c.id}`)}
         searchPlaceholder="Search configurations…"
         toolbar={
-          <Chips
-            value={type}
-            onChange={setType}
-            options={[
-              { id: "", label: "All" },
-              ...CONFIG_TYPE_ORDER.map((t) => ({ id: t, label: CONFIG_TYPES[t].short })),
-            ]}
-          />
+          <Select aria-label="Sets" className="w-56" value={type} onChange={(e) => setType(e.target.value)}>
+            <option value="">Sets anything</option>
+            {CONFIG_GROUPS.map((g) => (
+              <optgroup key={g} label={g}>
+                {CONFIG_TYPE_ORDER.filter((t) => CONFIG_TYPES[t].group === g).map((t) => <option key={t} value={t}>{CONFIG_TYPES[t].section}</option>)}
+              </optgroup>
+            ))}
+          </Select>
         }
         empty={
           <EmptyState icon={Settings2} title={list.q || type ? "No configurations match" : "No configurations yet"} action={!list.q && !type ? newButton || undefined : undefined}>

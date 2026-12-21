@@ -285,14 +285,15 @@ func (m *module) getLibraryFile(w http.ResponseWriter, r *http.Request) error {
 // ---------------------------------------------------------------- where files are used
 
 type libraryUse struct {
-	Kind   string `json:"kind"` // policy | script | task
+	Kind   string `json:"kind"` // policy | script | task | configuration
 	ID     int64  `json:"id"`
 	Name   string `json:"name"`
 	Detail string `json:"detail"`
 }
 
-// libraryUses finds every policy, script, and scheduled task that names a library file: a policy's Files section, a
-// script variable of type file (its default, or the value a policy's scheduled script or a task gives it).
+// libraryUses finds every policy, script, scheduled task, and configuration that names a library file: a policy's Files
+// section, a script variable of type file (its default, or the value a policy's scheduled script or a task gives it),
+// and a configuration's wallpaper part.
 func (m *module) libraryUses(ctx context.Context) (map[int64][]libraryUse, error) {
 	out := map[int64][]libraryUse{}
 	add := func(fileID int64, u libraryUse) {
@@ -396,6 +397,27 @@ func (m *module) libraryUses(ctx context.Context) (map[int64][]libraryUse, error
 		}
 	}
 	trow.Close()
+	// Configurations: wallpaper parts.
+	crow, err := m.a.DB.Query(ctx, `select c.id, c.name, p.settings::text from configuration_parts p join configurations c on c.id = p.configuration_id
+		where p.type = 'wallpaper'`)
+	if err != nil {
+		return nil, err
+	}
+	for crow.Next() {
+		var id int64
+		var name, settings string
+		if crow.Scan(&id, &name, &settings) != nil {
+			continue
+		}
+		for _, f := range wallpaperFiles(decodeSettings([]byte(settings))) {
+			detail := "desktop wallpaper"
+			if f.Field == "lock_screen" {
+				detail = "lock screen image"
+			}
+			add(f.FileID, libraryUse{Kind: "configuration", ID: id, Name: name, Detail: detail})
+		}
+	}
+	crow.Close()
 	for _, list := range out {
 		sort.Slice(list, func(i, j int) bool {
 			if list[i].Kind != list[j].Kind {
@@ -426,7 +448,7 @@ type libraryInput struct {
 
 // libraryState is a file's settings while a change is checked.
 type libraryState struct {
-	Name, FileName, Unpack string
+	Name, FileName, Unpack  string
 	Description, UnpackPath *string
 	AllClients, Hidden      bool
 	ClientIDs               []int64
@@ -775,6 +797,7 @@ func (m *module) updateLibraryFile(w http.ResponseWriter, r *http.Request) error
 	if changes := m.describeLibraryChanges(ctx, before, after); changes != "" {
 		m.a.Audit(r, "update", "library_file", id, auditClient(after), after.Name+": "+changes)
 	}
+	m.policies.clear() // configurations fill in wallpaper files from the library
 	m.refreshPolicies()
 	row, err := m.libraryRow(ctx, id, true)
 	if err != nil {
@@ -834,7 +857,7 @@ func (m *module) deleteLibraryFile(w http.ResponseWriter, r *http.Request) error
 	}
 	if used := uses[id]; len(used) > 0 {
 		return &httpx.Error{Status: http.StatusConflict, Code: "InUse",
-			Message: fmt.Sprintf("%s is still used by %d policies, scripts, or scheduled tasks; remove it from them first", s.Name, len(used)),
+			Message: fmt.Sprintf("%s is still used by %d policies, scripts, scheduled tasks, or configurations; remove it from them first", s.Name, len(used)),
 			Fields:  map[string]any{"used_by": used}}
 	}
 	libMu.Lock()
@@ -854,6 +877,7 @@ func (m *module) deleteLibraryFile(w http.ResponseWriter, r *http.Request) error
 		return err
 	}
 	m.a.Audit(r, "delete", "library_file", id, auditClient(*s), "Deleted "+s.Name+" ("+s.FileName+") from the file library")
+	m.policies.clear() // configurations fill in wallpaper files from the library
 	m.refreshPolicies()
 	httpx.OK(w, map[string]any{"ok": true})
 	return nil
@@ -932,6 +956,7 @@ func (m *module) addLibraryVersion(w http.ResponseWriter, r *http.Request) error
 	m.a.Audit(r, "upload_version", "library_file", id, auditClient(*s), summary)
 	m.pruneLibraryVersions(ctx, id)
 	if makeCurrent {
+		m.policies.clear() // configurations fill in wallpaper files from the library
 		m.refreshPolicies()
 	}
 	m.lookupLibraryVersion(b.SHA256)
@@ -983,6 +1008,7 @@ func (m *module) makeLibraryVersionCurrent(w http.ResponseWriter, r *http.Reques
 	}
 	m.a.Audit(r, "make_current", "library_file", id, auditClient(*s), fmt.Sprintf("Made version %v of %s current (SHA-256 %s)%s", v["version"], s.Name, sum,
 		map[bool]string{true: ", although VirusTotal flags it", false: ""}[in.ConfirmFlagged]))
+	m.policies.clear() // configurations fill in wallpaper files from the library
 	m.refreshPolicies()
 	row, err := m.libraryRow(ctx, id, true)
 	if err != nil {

@@ -1,6 +1,7 @@
 // The configuration form: a named bundle of parts. Name, description, and where it applies are the bundle's; each part
 // type has a section with its own draft, fields, and checks (PART_DEFS), so a new type joins by adding an entry there
-// and in CONFIG_TYPES. Shapes: docs/api/rmm.md "Configurations"; part settings in agent protocol 16.2 to 16.4.
+// and in CONFIG_TYPES. Shapes: docs/api/rmm.md "Configurations"; part settings in agent protocol 16.2 to 16.17. The
+// stage 1 types are here; the others are in forms-ux, forms-device, forms-security, and forms-advanced.
 import { Plus, Trash2 } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import { Badge, Button, Checkbox, cx, Field, HelpTip, IconButton, Input, Select, Switch, Textarea } from "@/components/ui";
@@ -14,13 +15,20 @@ import { randomId, Segmented, StringList } from "../shared";
 import { RadioCards, useClientList } from "../library/parts";
 import { ClientChecklist } from "../admin/Users";
 import { useMode } from "@/lib/scope";
+import { registryDef, scriptDef } from "./forms-advanced";
+import { accountsDef, passwordDef, powerDef, screenLockDef, timeDef } from "./forms-device";
+import { featuresDef, hardeningDef, restrictionsDef } from "./forms-security";
+import { explorerDef, wallpaperDef } from "./forms-ux";
 
 export type Problems = Record<string, string>;
 
 // ---------------------------------------------------------------- the part registry
 
-/** What a part's fields get: its draft, a setter, its problems, and which of its secrets are stored. */
-export type PartFieldsProps<D> = { draft: D; set: (fn: (d: D) => D) => void; problems: Problems; stored: Record<string, boolean> };
+/** Which clients' devices the bundle reaches (for pickers that must match it, such as library images). */
+export type BundleReach = { all_clients: boolean; client_ids: number[] };
+
+/** What a part's fields get: its draft, a setter, its problems, which of its secrets are stored, and the bundle's reach. */
+export type PartFieldsProps<D> = { draft: D; set: (fn: (d: D) => D) => void; problems: Problems; stored: Record<string, boolean>; bundle: BundleReach };
 
 /**
  * One part type in the editor. `draftOf` reads stored settings into the draft the fields edit; `settingsOf` and
@@ -455,7 +463,11 @@ const taskbarDef: PartDef<TaskbarDraft> = {
 };
 
 /** The part registry, keyed by type. Label, icon, section name, and `multiple` are in CONFIG_TYPES. */
-export const PART_DEFS: { [T in ConfigType]: PartDef<any> } = { wifi: wifiDef, browser: browserDef, taskbar: taskbarDef };
+export const PART_DEFS: { [T in ConfigType]: PartDef<any> } = {
+  wifi: wifiDef, browser: browserDef, taskbar: taskbarDef, explorer: explorerDef, wallpaper: wallpaperDef,
+  time: timeDef, power: powerDef, screen_lock: screenLockDef, local_accounts: accountsDef, password_policy: passwordDef,
+  hardening: hardeningDef, restrictions: restrictionsDef, features_services: featuresDef, registry: registryDef, script: scriptDef,
+};
 
 // ---------------------------------------------------------------- the form
 
@@ -495,7 +507,7 @@ export function problemsOf(f: ConfigForm, opts: { single: boolean }): FormProble
   const parts: Record<string, Problems> = {};
   if (!f.name.trim()) general.name = "Give the configuration a name.";
   if (!opts.single && !f.all_clients && f.client_ids.length === 0) general.clients = "Choose at least one client, or make it available to all clients.";
-  if (f.parts.length === 0) general.parts = "Add at least one section: a Wi-Fi network, Chrome and Edge, or Taskbar and Start.";
+  if (f.parts.length === 0) general.parts = "Configure at least one section.";
   if (f.parts.length > MAX_PARTS) general.parts = `A configuration holds at most ${MAX_PARTS} parts.`;
   // Two parts of one bundle may not set the same thing; the later one is marked.
   const seen = new Map<string, string>();
@@ -506,7 +518,7 @@ export function problemsOf(f: ConfigForm, opts: { single: boolean }): FormProble
       const other = seen.get(k);
       if (other && !mine.ssid) {
         if (p.type === "wifi") mine.ssid = "Another network of this configuration has this name.";
-        else mine.conflict = `${other} already sets this.`;
+        else mine.conflict = `${other} in this configuration already sets ${k.startsWith("feature:smb1protocol") ? "SMB1" : "the same thing"}.`;
         break;
       }
       seen.set(k, def.labelOf(p.draft));

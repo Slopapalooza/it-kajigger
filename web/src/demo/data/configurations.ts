@@ -8,7 +8,9 @@ import { devices, type DemoDevice } from "./base";
 import { configurationsOf, policiesListing } from "./rmm";
 import { DemoError, daysAgo, get, hoursAgo, minutesAgo, newId, notSaved, on, type Ctx } from "../server";
 
-type PartType = "wifi" | "browser" | "taskbar";
+type PartType =
+  | "wifi" | "browser" | "taskbar" | "explorer" | "wallpaper" | "time" | "power" | "screen_lock" | "local_accounts" | "password_policy"
+  | "hardening" | "restrictions" | "features_services" | "registry" | "script";
 type Part = { id: number; type: PartType; settings: Record<string, any>; has_password: boolean; secret_version: number };
 type Rec = {
   id: number; name: string; description: string; all_clients: boolean; client_ids: number[];
@@ -20,7 +22,37 @@ type Revision = { revision: number; parts: RevisionPart[]; note: string | null; 
 
 const CLIENT_NAMES: Record<number, string> = { 1: "Summit Ridge Accounting", 2: "Harborview Dental", 3: "Bluewater Logistics" };
 const WORKGROUP_WARNING = "This device is not domain-joined or managed, so Chrome and Edge ignore some policies here (for example the homepage and startup pages).";
-const TYPES: PartType[] = ["wifi", "browser", "taskbar"];
+const TYPES: PartType[] = [
+  "wifi", "browser", "taskbar", "explorer", "wallpaper", "time", "power", "screen_lock", "local_accounts", "password_policy",
+  "hardening", "restrictions", "features_services", "registry", "script",
+];
+const MULTIPLE = new Set<PartType>(["wifi", "registry", "script"]);
+const LABELS: Record<string, string> = {
+  browser: "Chrome and Edge", taskbar: "Taskbar and Start", explorer: "File Explorer", wallpaper: "Wallpaper and lock screen", time: "Time and time zone",
+  power: "Power and sleep", screen_lock: "Screen lock and sign-in", local_accounts: "Local accounts", password_policy: "Password and lockout policy",
+  hardening: "Security hardening", restrictions: "Restrictions and privacy", features_services: "Features and services",
+};
+
+// The standard workstation: most of the stage 2 sections in one bundle.
+const acme: Record<string, Record<string, any>> = {
+  time: { time_zone: "Eastern Standard Time", ntp: { servers: ["time.windows.com", "pool.ntp.org"], interval_minutes: 60, on_domain: "skip" } },
+  power: { plan: "balanced", ac: { sleep_minutes: 0, display_minutes: 15 }, dc: { sleep_minutes: 15, display_minutes: 5, lid: "sleep" } },
+  screen_lock: { inactivity_lock_minutes: 15, banner: { title: "Acme Ltd.", text: "Authorized use only. Activity on this device may be monitored." }, hide_last_user: true },
+  explorer: { skip_admins: false, values: {
+    file_extensions: { value: true, mode: "enforce" }, classic_context_menu: { value: true, mode: "once" }, launch_to: { value: "this_pc", mode: "once" },
+    show_recent: { value: false, mode: "once" }, nav_gallery: { value: false, mode: "once" }, desktop_this_pc: { value: true, mode: "once" },
+  } },
+  wallpaper: { desktop: { file: { file_id: 5 }, style: "fill", mode: "once" }, lock_screen: { file: { file_id: 6 } }, skip_admins: false },
+  hardening: { smb1_off: true, llmnr_off: true, netbios_off: true, wdigest_off: true, autorun_off: true, ps_script_block_logging: true, smb_signing_required: true },
+  restrictions: { removable_storage: "read_only", consumer_features: "off", advertising_id: "off", activity_history: "off" },
+  password_policy: { min_length: 12, max_age_days: 0, history: 10, complexity: true, lockout_threshold: 10, lockout_duration_minutes: 15, lockout_reset_minutes: 15, on_domain: "skip" },
+  features_services: { features: [{ name: "MicrosoftWindowsPowerShellV2Root", state: "disabled" }], services: [{ name: "RemoteRegistry", startup: "disabled", status: "stopped" }] },
+  registry: { hive: "machine", values: [{ path: "SOFTWARE\\Acme\\Client", name: "Server", type: "sz", data: "app.acme.example" }, { path: "SOFTWARE\\Acme\\Client", name: "Port", type: "dword", data: 8443 }] },
+  script: {
+    run_as: "system", language: "powershell", check: "daily", timeout_seconds: 300,
+    detect: "# BitLocker is on for drive C:\nif ((Get-BitLockerVolume -MountPoint C:).ProtectionStatus -eq 'On') { exit 0 } else { exit 1 }\n",
+  },
+};
 
 const browserSettings = {
   browsers: ["chrome", "edge"],
@@ -85,6 +117,13 @@ const records: Rec[] = [
     ],
     revision: 3, created_at: daysAgo(12), created_by_name: "Jordan Ellis", updated_at: daysAgo(3), updated_by_name: "Jordan Ellis",
   },
+  {
+    id: 5, name: "Acme standard workstation", description: "The baseline every workstation gets: time, power, screen lock, File Explorer, the company wallpaper, hardening, and a BitLocker check.",
+    all_clients: true, client_ids: [], device_class: "workstation",
+    parts: (["time", "power", "screen_lock", "explorer", "wallpaper", "hardening", "restrictions", "password_policy", "features_services", "registry", "script"] as PartType[])
+      .map((type, i) => ({ id: 51 + i, type, settings: acme[type]!, has_password: false, secret_version: 0 })),
+    revision: 1, created_at: daysAgo(15), created_by_name: "Priya Shah", updated_at: daysAgo(15), updated_by_name: "Priya Shah",
+  },
 ];
 
 const rp = (id: number, type: PartType, settings: Record<string, any>, secret_changed = false): RevisionPart => ({ id, type, settings, secret_changed });
@@ -100,6 +139,7 @@ const revisions = new Map<number, Revision[]>([
     { revision: 1, parts: [rp(21, "browser", browserSettingsChromeOnly)], note: null, changed_at: daysAgo(30), changed_by_name: "Alex Morgan" },
   ]],
   [3, [{ revision: 1, parts: [rp(31, "taskbar", records[2]!.parts[0]!.settings)], note: null, changed_at: daysAgo(18), changed_by_name: "Marcus Lee" }]],
+  [5, [{ revision: 1, parts: records[4]!.parts.map((p) => ({ id: p.id, type: p.type, settings: p.settings, secret_changed: false })), note: null, changed_at: daysAgo(15), changed_by_name: "Priya Shah" }]],
   [4, [
     { revision: 3, parts: [rp(41, "wifi", clinic), rp(42, "wifi", imaging), rp(43, "taskbar", clinicTaskbar)], note: "Enforce the taskbar: staff kept moving Start", changed_at: daysAgo(3), changed_by_name: "Jordan Ellis" },
     {
@@ -114,12 +154,21 @@ const revisions = new Map<number, Revision[]>([
 ]);
 
 const isServer = (d: DemoDevice) => d.role === "server";
-const partLabel = (p: { type: string; settings: Record<string, any> }) => (p.type === "wifi" ? String(p.settings.ssid) : p.type === "browser" ? "Chrome and Edge" : "Taskbar and Start");
+function partLabel(p: { type: string; settings: Record<string, any> }): string {
+  if (p.type === "wifi") return String(p.settings.ssid);
+  if (p.type === "registry") return `${p.settings.hive === "user" ? "HKCU" : "HKLM"}\\${p.settings.values?.[0]?.path ?? ""}`;
+  if (p.type === "script") return String(p.settings.detect ?? "").split("\n")[0]!.replace(/^#\s*/, "") || "Check and fix script";
+  return LABELS[p.type] ?? p.type;
+}
 
 /** The conflict keys a part sets (agent protocol 16.2 to 16.4). */
 function keysOf(p: Part): string[] {
   if (p.type === "wifi") return [`wifi:${String(p.settings.ssid).toLowerCase()}`];
-  if (p.type === "taskbar") return Object.keys(p.settings.values ?? {}).map((k) => `taskbar:${k}`);
+  if (p.type === "taskbar" || p.type === "explorer") return Object.keys(p.settings.values ?? {}).map((k) => `${p.type}:${k}`);
+  if (p.type === "registry") return (p.settings.values as { path: string; name: string }[]).map((v) => `registry:${p.settings.hive === "user" ? "hku" : "hklm"}:${v.path}|${v.name}`.toLowerCase());
+  if (p.type === "script") return [`script:${p.id}`];
+  if (p.type === "features_services") return [...(p.settings.features ?? []).map((f: any) => `feature:${f.name.toLowerCase()}`), ...(p.settings.services ?? []).map((x: any) => `service:${x.name.toLowerCase()}`)];
+  if (p.type !== "browser") return Object.keys(p.settings).filter((k) => !["skip_admins", "on_domain"].includes(k)).map((k) => `${p.type}:${k}`);
   const all = p.settings.browsers as string[];
   return (p.settings.policies as { name: string; browsers?: string[] }[]).flatMap((x) => (x.browsers?.length ? x.browsers : all).map((b) => `${b}:${x.name}`));
 }
@@ -178,7 +227,28 @@ function partState(d: DemoDevice, rec: Rec, part: Part, allSkipped: boolean, ind
     }
     return { ...base, state: "applied", warnings };
   }
-  // Taskbar: the signed-in user has it; every third device has a second user who has not signed in since.
+  if (part.type === "screen_lock" && d.id % 4 === 0) {
+    return { ...base, state: "waiting_restart", detail: "Lock after inactivity takes effect at the next restart." };
+  }
+  if (part.type === "hardening") {
+    if (d.id % 4 === 1) return { ...base, state: "waiting_restart", detail: "Windows turns SMB signing on for the file server at the next restart." };
+    return { ...base, state: "applied", keys: [{ key: "hardening:netbios_off", state: "applied", detail: "2 network adapters" }] };
+  }
+  if (part.type === "restrictions") {
+    return { ...base, state: "applied", keys: [{ key: "restrictions:consumer_features", state: "not_applicable", detail: "Windows Pro ignores this setting" }] };
+  }
+  if (part.type === "time") {
+    return { ...base, state: "applied", warnings: d.id % 5 === 2 ? ["The clock is 95 seconds behind time.windows.com."] : [] };
+  }
+  if (part.type === "script") {
+    if (d.id % 6 === 3) return { ...base, state: "failed", detail: "not compliant. Output: BitLocker is off for C: (ProtectionStatus Off)" };
+    return { ...base, state: "applied", detail: "Compliant" };
+  }
+  if (part.type === "wallpaper" && d.id % 5 === 1) {
+    return { ...base, state: "waiting_download", detail: "Downloading acme-lock.jpg (2.1 MB) from the library.", applied_at: null };
+  }
+  if (part.type !== "taskbar" && part.type !== "explorer" && part.type !== "wallpaper") return { ...base, state: "applied" };
+  // Taskbar, File Explorer, and the desktop background: the signed-in user has it; every third device has a second user who has not signed in since.
   const users = [{ sid: `S-1-5-21-3141592653-589793238-462643383-${1100 + d.id}`, account: user, state: "applied", detail: "" }];
   if (d.id % 3 === 0) users.push({ sid: `S-1-5-21-3141592653-589793238-462643383-${1200 + d.id}`, account: `${d.hostname.slice(0, 3)}\\temp.staff`, state: "waiting_sign_in", detail: "" });
   const waiting = users.some((u) => u.state === "waiting_sign_in");
@@ -186,10 +256,11 @@ function partState(d: DemoDevice, rec: Rec, part: Part, allSkipped: boolean, ind
   return {
     ...base, users, state: waiting ? "waiting_sign_in" : "applied", detail: waiting ? `1 of ${users.length} users waits for sign-in` : null,
     drift_corrections: drift ? 2 : 0, last_drift_at: drift ? daysAgo(1) : null,
+    ...(part.type === "explorer" && d.id % 2 === 1 ? { warnings: ["Gallery and the right-click menu change after File Explorer restarts or the user signs in again."] } : {}),
   };
 }
 
-const ORDER = ["failed", "unsupported", "waiting_secret", "pending", "removing", "waiting_sign_in", "applied", "overridden", "not_applicable"];
+const ORDER = ["failed", "unsupported", "waiting_secret", "waiting_download", "waiting_restart", "pending", "removing", "waiting_sign_in", "applied", "overridden", "not_applicable"];
 const worst = (states: string[]) => states.reduce((a, b) => (ORDER.indexOf(b) < ORDER.indexOf(a) ? b : a), "not_applicable");
 
 /** Every device a configuration applies to: its worst part state and a row per part. */
@@ -212,7 +283,7 @@ function deviceRows(r: Rec) {
   return rows;
 }
 
-const group = (s: string) => (s === "applied" ? "applied" : s === "failed" ? "failed" : ["pending", "waiting_sign_in", "waiting_secret", "removing"].includes(s) ? "waiting" : "other");
+const group = (s: string) => (s === "applied" ? "applied" : s === "failed" ? "failed" : ["pending", "waiting_sign_in", "waiting_secret", "waiting_download", "waiting_restart", "removing"].includes(s) ? "waiting" : "other");
 
 const partRow = (p: Part) => ({
   id: p.id, type: p.type, settings: p.settings, secret_fields: p.type === "wifi" ? ["password"] : [],
@@ -246,11 +317,11 @@ function partsOf(body: Record<string, any>, current: Part[]): { parts: Part[]; s
   const ssids = new Set<string>();
   const once = new Set<string>();
   const parts = list.map((p) => {
-    if (!TYPES.includes(p.type)) throw new DemoError(400, "parts: type must be wifi, browser, or taskbar", "bad_request");
-    if (p.type !== "wifi") {
+    if (!TYPES.includes(p.type)) throw new DemoError(400, `parts: unknown type ${p.type}`, "bad_request");
+    if (!MULTIPLE.has(p.type)) {
       if (once.has(p.type)) throw new DemoError(400, `parts: ${partLabel(p)} appears twice`, "bad_request");
       once.add(p.type);
-    } else {
+    } else if (p.type === "wifi") {
       const k = String(p.settings?.ssid ?? "").toLowerCase();
       if (ssids.has(k)) throw new DemoError(400, `parts: two Wi-Fi networks are named ${p.settings.ssid}`, "bad_request");
       ssids.add(k);

@@ -1,13 +1,17 @@
 //! What the configurations engine needs from Windows, behind one trait so tests use a fake machine.
 //!
-//! [`Checked`] wraps every registry call and refuses a path outside the keys configurations may write (16.3 and
-//! 16.4), whatever the engine asks for: a mistake in the engine can never reach another part of the registry.
+//! [`Checked`] wraps every registry call and refuses a place configurations may not write (the typed places of 16.5,
+//! anything else only as the `registry` type's rules allow, 16.7, and only the Explorer allowlist in a classes hive,
+//! 16.13), whatever the engine asks for: a mistake in the engine can never reach another part of the registry.
 
 use std::io;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
-use kajigger_common::configs::Browser;
+use kajigger_common::configs::{
+    machine_typed, machine_typed_key, registry_refused, user_typed, user_typed_key, CLASSIC_MENU_CLSID,
+};
 
 /// Registry data as the engine compares and restores it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,6 +35,71 @@ pub enum Hive {
 
 /// Where the default profile's hive is loaded while the agent writes it (16.4).
 pub const DEFAULT_MOUNT: &str = "ITKJ_Default";
+
+/// The suffix of a user's classes hive under `HKU` (`HKU\<sid>_Classes`, 16.13).
+pub const CLASSES_SUFFIX: &str = "_Classes";
+
+/// A place that is not a registry value (16.6, 16.9, 16.12, 16.16, 16.17). Each is read and written as a JSON value:
+/// the time zone ID and power plan GUID as text, power values and password policy fields as numbers (as the
+/// settings give them: seconds, days, minutes, counts, complexity 0 or 1), the hibernate and account switches as
+/// `true`/`false`, a feature's state as `enabled`, `disabled`, `enable_pending`, or `disable_pending`, and a
+/// service as `{ "startup": "...", "running": bool }` (written as `{ "startup": "..." }`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Place {
+    TimeZone,
+    PowerPlan,
+    PowerValue { subgroup: String, setting: String, ac: bool },
+    Hibernate,
+    AccountName { rid: u32 },
+    AccountDisabled { rid: u32 },
+    PasswordPolicy { field: String },
+    Feature { name: String },
+    Service { name: String },
+}
+
+impl Place {
+    /// Whether `current` already holds `want`: for an object, the fields `want` names; a pending feature state
+    /// holds the state it leads to.
+    pub fn holds(current: &Value, want: &Value) -> bool {
+        match (current, want) {
+            (Value::Object(c), Value::Object(w)) => w.iter().all(|(k, v)| c.get(k) == Some(v)),
+            (Value::String(c), Value::String(w)) => {
+                c.eq_ignore_ascii_case(w) || c.strip_suffix("_pending").is_some_and(|base| format!("{base}d") == *w)
+            }
+            _ => current == want,
+        }
+    }
+
+    /// Read at most once a day once it holds the value (DISM and `secedit` are slow, 16.16, 16.17).
+    pub fn slow(&self) -> bool {
+        match self {
+            Place::Feature { .. } => true,
+            Place::PasswordPolicy { field } => field == "complexity",
+            _ => false,
+        }
+    }
+
+    /// A pending feature state: Windows finishes it at the next restart.
+    pub fn pending(current: &Value) -> bool {
+        current.as_str().is_some_and(|c| c.ends_with("_pending"))
+    }
+}
+
+/// What the device can do about power (16.9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PowerCaps {
+    pub battery: bool,
+    pub lid: bool,
+    pub hibernate: bool,
+}
+
+/// A local account found by RID (16.12).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Account {
+    pub name: String,
+    pub disabled: bool,
+}
 
 /// A user profile on the device.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,10 +146,51 @@ pub trait System {
     /// Unloads it again.
     fn unmount_default_hive(&self) -> io::Result<()>;
 
+    /// The subkeys of a key, or `None` when it does not exist.
+    fn reg_subkeys(&self, hive: &Hive, path: &str) -> io::Result<Option<Vec<String>>>;
+
     /// The Windows build number (Windows 11 is 22000 and later).
     fn windows_build(&self) -> u32;
     /// Joined to a domain or to Entra ID.
     fn joined(&self) -> bool;
+    /// Joined to an Active Directory domain.
+    fn ad_joined(&self) -> bool;
+    /// A domain controller.
+    fn domain_controller(&self) -> bool;
+    /// `EditionID` (`Professional`, `Enterprise`, `Core`, `ServerStandard`, ...).
+    fn edition(&self) -> String;
+    /// When the device last started, in Unix seconds.
+    fn boot_time(&self) -> i64;
+
+    /// A place's current value, or `None` when the device does not have it (an unknown feature, a missing service,
+    /// a power plan that does not exist). An error for one that cannot be managed says why.
+    fn place_read(&self, place: &Place) -> io::Result<Option<Value>>;
+    /// Writes a place. `Ok(true)` when Windows finishes the change at the next restart.
+    fn place_write(&self, place: &Place, value: &Value) -> io::Result<bool>;
+    /// Starts (`true`) or stops a service, waiting up to 60 seconds; a stop is refused while services that depend
+    /// on it run.
+    fn service_control(&self, name: &str, start: bool) -> io::Result<()>;
+
+    /// Applies new time server settings: starts W32Time, then `w32tm /config /update` and `/resync /nowait`.
+    fn time_resync(&self) -> io::Result<()>;
+    /// The clock's offset from an NTP server in seconds (positive: the device is behind), by one SNTP request.
+    fn sntp_offset(&self, server: &str) -> io::Result<f64>;
+
+    fn power_caps(&self) -> PowerCaps;
+    /// Whether a power scheme with this GUID exists.
+    fn power_scheme_exists(&self, guid: &str) -> bool;
+
+    /// The local account with this RID (500 Administrator, 501 Guest).
+    fn account(&self, rid: u32) -> io::Result<Option<Account>>;
+    /// Whether a local account or group has this name.
+    fn name_taken(&self, name: &str) -> io::Result<bool>;
+    /// Members of the local Administrators group besides the built-in Administrator that may sign in (enabled local
+    /// accounts, any domain account or group); JIT accounts do not count.
+    fn other_admins(&self) -> io::Result<usize>;
+    /// Enabled local accounts connected to a Microsoft account.
+    fn microsoft_accounts(&self) -> io::Result<Vec<String>>;
+    /// Signed-in users: each user's first active session and SID.
+    fn signed_in(&self) -> Vec<(u32, String)>;
 
     /// The wireless interfaces, as GUID text.
     fn wlan_interfaces(&self) -> Result<Vec<String>, WlanError>;
@@ -98,20 +208,52 @@ pub const USER_KEYS: [&str; 2] = [
     r"Software\Microsoft\Windows\CurrentVersion\Search",
 ];
 
-/// Whether configurations may write `path` in `hive`: under one of the browser policy keys in `HKLM` (16.3), or
-/// exactly one of [`USER_KEYS`] in a user's hive (16.4).
-pub fn allowed(hive: &Hive, path: &str) -> bool {
-    if path.contains("..") || path.starts_with('\\') || path.ends_with('\\') || path.contains("\\\\") {
+/// The places of a classes hive configurations may write (16.13): the classic menu key, and the
+/// `System.IsPinnedToNameSpaceTree` value of a CLSID.
+pub fn classes_allowed(path: &str, name: Option<&str>) -> bool {
+    let menu = format!(r"CLSID\{CLASSIC_MENU_CLSID}");
+    let menu_server = format!(r"{menu}\InprocServer32");
+    if path.eq_ignore_ascii_case(&menu_server) {
+        return name.is_none_or(str::is_empty);
+    }
+    if path.eq_ignore_ascii_case(&menu) {
+        return name.is_none();
+    }
+    let Some(clsid) = path.strip_prefix(r"CLSID\") else { return false };
+    let guid = clsid.len() == 38
+        && clsid.starts_with('{')
+        && clsid.ends_with('}')
+        && clsid[1..37].bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        });
+    guid && name.is_some_and(|n| n.eq_ignore_ascii_case("System.IsPinnedToNameSpaceTree"))
+}
+
+/// Whether configurations may write a place: `name` a value, `None` a key as a whole. In `HKLM` and user hives, a
+/// typed place (16.5) or a value the `registry` type may write (16.7), and as a whole only a key a type owns
+/// entirely; in a classes hive only [`classes_allowed`]; in no other hive.
+pub fn allowed(hive: &Hive, path: &str, name: Option<&str>) -> bool {
+    if path.is_empty() || path.starts_with('\\') || path.ends_with('\\') || path.contains("\\\\") {
         return false;
     }
-    let lower = path.to_ascii_lowercase();
+    if path.split('\\').any(|s| s == "." || s == "..") {
+        return false;
+    }
     match hive {
-        Hive::Machine => [Browser::Chrome, Browser::Edge].iter().any(|b| {
-            let base = b.policy_key().to_ascii_lowercase();
-            lower == base || lower.strip_prefix(&base).is_some_and(|rest| rest.starts_with('\\'))
-        }),
-        Hive::User(name) => {
-            (name == DEFAULT_MOUNT || is_user_sid(name)) && USER_KEYS.iter().any(|k| k.eq_ignore_ascii_case(path))
+        Hive::Machine => match name {
+            Some(_) => machine_typed(path, name).is_some() || registry_refused(path, name, false).is_none(),
+            None => machine_typed_key(path).is_some(),
+        },
+        Hive::User(h) => {
+            if let Some(sid) = h.strip_suffix(CLASSES_SUFFIX) {
+                return is_user_sid(sid) && classes_allowed(path, name);
+            }
+            (h == DEFAULT_MOUNT || is_user_sid(h))
+                && match name {
+                    Some(_) => user_typed(path, name).is_some() || registry_refused(path, name, true).is_none(),
+                    None => user_typed_key(path).is_some(),
+                }
         }
     }
 }
@@ -134,10 +276,10 @@ pub fn is_jit_account(name: &str) -> bool {
 /// Wraps a [`System`] and refuses every registry write outside [`allowed`].
 pub struct Checked<'a>(pub &'a dyn System);
 
-fn refuse(hive: &Hive, path: &str) -> io::Error {
+fn refuse(hive: &Hive, path: &str, name: Option<&str>) -> io::Error {
     io::Error::new(
         io::ErrorKind::PermissionDenied,
-        format!("refused: configurations do not write {hive:?}\\{path}"),
+        format!("refused: configurations do not write {hive:?}\\{path}\\{}", name.unwrap_or("")),
     )
 }
 
@@ -148,27 +290,30 @@ impl Checked<'_> {
     pub fn list(&self, hive: &Hive, path: &str) -> io::Result<Option<Vec<(String, RegData)>>> {
         self.0.reg_list(hive, path)
     }
+    pub fn subkeys(&self, hive: &Hive, path: &str) -> io::Result<Option<Vec<String>>> {
+        self.0.reg_subkeys(hive, path)
+    }
     pub fn set(&self, hive: &Hive, path: &str, name: &str, data: &RegData) -> io::Result<()> {
-        if !allowed(hive, path) {
-            return Err(refuse(hive, path));
+        if !allowed(hive, path, Some(name)) {
+            return Err(refuse(hive, path, Some(name)));
         }
         self.0.reg_set(hive, path, name, data)
     }
     pub fn delete(&self, hive: &Hive, path: &str, name: &str) -> io::Result<()> {
-        if !allowed(hive, path) {
-            return Err(refuse(hive, path));
+        if !allowed(hive, path, Some(name)) {
+            return Err(refuse(hive, path, Some(name)));
         }
         self.0.reg_delete(hive, path, name)
     }
     pub fn replace_values(&self, hive: &Hive, path: &str, values: &[(String, RegData)]) -> io::Result<()> {
-        if !allowed(hive, path) {
-            return Err(refuse(hive, path));
+        if !allowed(hive, path, None) {
+            return Err(refuse(hive, path, None));
         }
         self.0.reg_replace_values(hive, path, values)
     }
     pub fn delete_key_if_empty(&self, hive: &Hive, path: &str) -> io::Result<()> {
-        if !allowed(hive, path) {
-            return Err(refuse(hive, path));
+        if !allowed(hive, path, None) {
+            return Err(refuse(hive, path, None));
         }
         self.0.reg_delete_key_if_empty(hive, path)
     }
@@ -179,24 +324,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_the_configuration_keys_may_be_written() {
+    fn only_places_configurations_may_write_are_written() {
         let m = Hive::Machine;
-        assert!(allowed(&m, r"SOFTWARE\Policies\Google\Chrome"));
-        assert!(allowed(&m, r"software\policies\google\chrome\Recommended\ExtensionInstallForcelist"));
-        assert!(allowed(&m, r"SOFTWARE\Policies\Microsoft\Edge\Recommended"));
-        assert!(!allowed(&m, r"SOFTWARE\Policies\Google\ChromeX"));
-        assert!(!allowed(&m, r"SOFTWARE\Policies\Google"));
-        assert!(!allowed(&m, r"SOFTWARE\Policies\Google\Chrome\..\..\Microsoft"));
-        assert!(!allowed(&m, r"SYSTEM\CurrentControlSet"));
-        assert!(!allowed(&m, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced"));
+        let ok = |h: &Hive, p: &str, n: &str| allowed(h, p, Some(n));
+        assert!(ok(&m, r"SOFTWARE\Policies\Google\Chrome", "HomepageLocation"));
+        assert!(allowed(&m, r"software\policies\google\chrome\Recommended\ExtensionInstallForcelist", None));
+        assert!(ok(&m, r"SOFTWARE\Acme\Client", "Server"));
+        assert!(ok(&m, r"SYSTEM\CurrentControlSet\Control\Lsa", "RunAsPPL"), "a typed place");
+        assert!(!allowed(&m, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System", None), "only values");
+        assert!(!allowed(&m, r"SOFTWARE\Acme", None), "registry parts write values, never whole keys");
+        assert!(allowed(&m, r"SOFTWARE\Policies\Microsoft\Windows\RemovableStorageDevices\{x}", None));
+        assert!(!ok(&m, r"SYSTEM\CurrentControlSet\Control\Lsa", "Security Packages"));
+        assert!(!ok(&m, r"SYSTEM\CurrentControlSet\Services\ITKJEndpointAgent", "Start"));
+        assert!(!ok(&m, r"SOFTWARE\Policies\Google\Chrome\..\..\Microsoft", "x"));
+        assert!(!ok(&m, r"SYSTEM\ControlSet001\Services\x", "Start"));
+        assert!(!ok(&m, r"SAM\SAM", "x"));
         let u = Hive::User("S-1-5-21-1-2-3-1001".into());
-        assert!(allowed(&u, r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"));
-        assert!(allowed(&u, r"Software\Microsoft\Windows\CurrentVersion\Search"));
-        assert!(!allowed(&u, r"Software\Microsoft\Windows\CurrentVersion\Run"));
-        assert!(!allowed(&u, r"SOFTWARE\Policies\Google\Chrome"));
-        assert!(allowed(&Hive::User(DEFAULT_MOUNT.into()), r"Software\Microsoft\Windows\CurrentVersion\Search"));
-        assert!(!allowed(&Hive::User("S-1-5-18".into()), r"Software\Microsoft\Windows\CurrentVersion\Search"));
-        assert!(!allowed(&Hive::User(".DEFAULT".into()), r"Software\Microsoft\Windows\CurrentVersion\Search"));
+        assert!(ok(&u, r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "TaskbarAl"));
+        assert!(ok(&u, r"Software\Acme", "x"));
+        assert!(!ok(&u, r"Software\Classes\CLSID\x", "y"));
+        assert!(!ok(&u, r"Software\Microsoft\Windows\CurrentVersion\Run", "ITKJEndpointAgentTray"));
+        assert!(ok(&Hive::User(DEFAULT_MOUNT.into()), r"Software\Microsoft\Windows\CurrentVersion\Search", "x"));
+        assert!(!ok(&Hive::User("S-1-5-18".into()), r"Software\Acme", "x"));
+        assert!(!ok(&Hive::User(".DEFAULT".into()), r"Software\Acme", "x"));
+        let c = Hive::User("S-1-5-21-1-2-3-1001_Classes".into());
+        let menu = format!(r"CLSID\{CLASSIC_MENU_CLSID}\InprocServer32");
+        assert!(ok(&c, &menu, ""));
+        assert!(allowed(&c, &menu, None));
+        assert!(!ok(&c, &menu, "ThreadingModel"));
+        assert!(ok(&c, r"CLSID\{e88865ea-0e1c-4e20-9aa6-edcd0212c87c}", "System.IsPinnedToNameSpaceTree"));
+        assert!(!ok(&c, r"CLSID\{e88865ea-0e1c-4e20-9aa6-edcd0212c87c}\InprocServer32", ""));
+        assert!(!ok(&c, r"CLSID\{e88865ea-0e1c-4e20-9aa6-edcd0212c87c}", ""));
+        assert!(!ok(&c, r"exefile\shell\open\command", ""));
+        assert!(!ok(&Hive::User("S-1-5-18_Classes".into()), &menu, ""));
     }
 
     #[test]

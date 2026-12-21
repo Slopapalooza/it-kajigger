@@ -10,7 +10,7 @@ use kajigger_common::configs::{parse_section, ConfigItem, ItemReport, ItemState,
 
 use super::engine::{self, Ev, Outcome, SecretError, Secrets, NOT_JOINED_WARNING};
 use super::ledger::{ItemMeta, Ledger, Prior};
-use super::sys::{Hive, Profile, RegData, System, WlanError, DEFAULT_MOUNT};
+use super::sys::{Account, Hive, Place, PowerCaps, Profile, RegData, System, WlanError, DEFAULT_MOUNT};
 use super::wifi;
 
 const ADV: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced";
@@ -45,6 +45,27 @@ struct Fake {
     writes: RefCell<usize>,
     /// Interfaces where setting a Wi-Fi profile fails.
     wlan_fails: RefCell<BTreeSet<String>>,
+    // Stage 2 (16.5 to 16.17).
+    ad: bool,
+    dc: bool,
+    edition: String,
+    boot: RefCell<i64>,
+    /// Places that are not registry values; a place not listed is not on the device.
+    places: RefCell<BTreeMap<Place, Value>>,
+    /// Places whose writes Windows finishes at the next restart.
+    restart_places: BTreeSet<Place>,
+    /// Places whose writes fail.
+    failing_places: BTreeSet<Place>,
+    /// Services started (true) or stopped.
+    service_calls: RefCell<Vec<(String, bool)>>,
+    resyncs: RefCell<usize>,
+    sntp: Result<f64, String>,
+    caps: PowerCaps,
+    schemes: BTreeSet<String>,
+    taken: BTreeSet<String>,
+    other_admins: usize,
+    msa: Vec<String>,
+    signed_in: Vec<(u32, String)>,
 }
 
 impl Fake {
@@ -63,7 +84,35 @@ impl Fake {
             refused: BTreeSet::new(),
             writes: RefCell::new(0),
             wlan_fails: RefCell::default(),
+            ad: false,
+            dc: false,
+            edition: "Professional".into(),
+            boot: RefCell::new(1_700_000_000),
+            places: RefCell::default(),
+            restart_places: BTreeSet::new(),
+            failing_places: BTreeSet::new(),
+            service_calls: RefCell::default(),
+            resyncs: RefCell::new(0),
+            sntp: Ok(0.5),
+            caps: PowerCaps {
+                battery: true,
+                lid: true,
+                hibernate: true,
+            },
+            schemes: ["381b4222-f694-41f0-9685-ff5bb260df2e".to_string()].into(),
+            taken: BTreeSet::new(),
+            other_admins: 1,
+            msa: Vec::new(),
+            signed_in: Vec::new(),
         }
+    }
+
+    fn place(&self, p: &Place) -> Option<Value> {
+        self.places.borrow().get(p).cloned()
+    }
+
+    fn set_place(&self, p: Place, v: Value) {
+        self.places.borrow_mut().insert(p, v);
     }
 
     fn get(&self, hive: &str, path: &str, name: &str) -> Option<RegData> {
@@ -183,6 +232,103 @@ impl System for Fake {
     fn joined(&self) -> bool {
         self.joined
     }
+    fn reg_subkeys(&self, hive: &Hive, path: &str) -> io::Result<Option<Vec<String>>> {
+        self.mounted_check(hive)?;
+        let (h, p) = (hive_name(hive), format!("{}\\", path.to_lowercase()));
+        let reg = self.reg.borrow();
+        let mut found = reg.keys().any(|(kh, kp)| *kh == h && (kp.starts_with(&p) || *kp == path.to_lowercase()));
+        let mut out: Vec<String> = Vec::new();
+        for (kh, kp) in reg.keys() {
+            if *kh != h {
+                continue;
+            }
+            if let Some(rest) = kp.strip_prefix(&p) {
+                found = true;
+                let child = rest.split('\\').next().unwrap_or("").to_string();
+                if !child.is_empty() && !out.contains(&child) {
+                    out.push(child);
+                }
+            }
+        }
+        Ok(found.then_some(out))
+    }
+    fn ad_joined(&self) -> bool {
+        self.ad
+    }
+    fn domain_controller(&self) -> bool {
+        self.dc
+    }
+    fn edition(&self) -> String {
+        self.edition.clone()
+    }
+    fn boot_time(&self) -> i64 {
+        *self.boot.borrow()
+    }
+    fn place_read(&self, place: &Place) -> io::Result<Option<Value>> {
+        Ok(self.place(place))
+    }
+    fn place_write(&self, place: &Place, value: &Value) -> io::Result<bool> {
+        if self.failing_places.contains(place) {
+            return Err(io::Error::other("Windows refused it"));
+        }
+        *self.writes.borrow_mut() += 1;
+        let restart = self.restart_places.contains(place);
+        let stored = match (place, value) {
+            (Place::Service { .. }, Value::Object(w)) => {
+                let mut current = self.place(place).unwrap_or_else(|| json!({ "running": false }));
+                for (k, v) in w {
+                    current[k] = v.clone();
+                }
+                current
+            }
+            (Place::Feature { .. }, Value::String(v)) if restart => json!(format!("{}_pending", v.trim_end_matches('d'))),
+            _ => value.clone(),
+        };
+        self.set_place(place.clone(), stored);
+        Ok(restart)
+    }
+    fn service_control(&self, name: &str, start: bool) -> io::Result<()> {
+        self.service_calls.borrow_mut().push((name.to_string(), start));
+        let p = Place::Service { name: name.to_string() };
+        if let Some(mut v) = self.place(&p) {
+            v["running"] = json!(start);
+            self.set_place(p, v);
+        }
+        Ok(())
+    }
+    fn time_resync(&self) -> io::Result<()> {
+        *self.resyncs.borrow_mut() += 1;
+        Ok(())
+    }
+    fn sntp_offset(&self, _server: &str) -> io::Result<f64> {
+        self.sntp.clone().map_err(io::Error::other)
+    }
+    fn power_caps(&self) -> PowerCaps {
+        self.caps
+    }
+    fn power_scheme_exists(&self, guid: &str) -> bool {
+        self.schemes.contains(guid)
+    }
+    fn account(&self, rid: u32) -> io::Result<Option<Account>> {
+        let name = self.place(&Place::AccountName { rid });
+        let disabled = self.place(&Place::AccountDisabled { rid });
+        Ok(name.map(|n| Account {
+            name: n.as_str().unwrap_or("").to_string(),
+            disabled: disabled.and_then(|d| d.as_bool()).unwrap_or(false),
+        }))
+    }
+    fn name_taken(&self, name: &str) -> io::Result<bool> {
+        Ok(self.taken.iter().any(|t| t.eq_ignore_ascii_case(name)))
+    }
+    fn other_admins(&self) -> io::Result<usize> {
+        Ok(self.other_admins)
+    }
+    fn microsoft_accounts(&self) -> io::Result<Vec<String>> {
+        Ok(self.msa.clone())
+    }
+    fn signed_in(&self) -> Vec<(u32, String)> {
+        self.signed_in.clone()
+    }
     fn wlan_interfaces(&self) -> Result<Vec<String>, WlanError> {
         self.wlan.borrow().clone()
     }
@@ -241,6 +387,11 @@ struct Rig {
     ledger: Ledger,
     saves: usize,
     now: i64,
+    /// Library images by version (16.11).
+    files: super::desires::Files,
+    /// Check-and-fix results for the next pass (16.8).
+    script_results: Vec<engine::ScriptResult>,
+    retry_scripts: bool,
 }
 
 impl Rig {
@@ -253,6 +404,9 @@ impl Rig {
             },
             saves: 0,
             now: 1_800_000_000,
+            files: Default::default(),
+            script_results: Vec::new(),
+            retry_scripts: false,
         }
     }
 
@@ -263,7 +417,13 @@ impl Rig {
             Ok(())
         };
         let permit = crate::safety::SafeMode::new(false).authorize("test").expect("permit");
-        let outcome = engine::run(&permit, &self.fake, &mut self.ledger, &mut persist, items, server, self.now);
+        let inputs = engine::Inputs {
+            files: self.files.clone(),
+            script_results: std::mem::take(&mut self.script_results),
+            retry_scripts: std::mem::take(&mut self.retry_scripts),
+        };
+        let outcome =
+            engine::run(&permit, &self.fake, &mut self.ledger, &mut persist, items, server, &inputs, self.now);
         self.saves += saves;
         // The ledger always survives a save and a load unchanged.
         let text = serde_json::to_string(&self.ledger).expect("ledger");
@@ -661,7 +821,12 @@ fn the_engine_never_writes_outside_its_keys() {
     let rig_fake = Fake::new();
     let checked = super::sys::Checked(&rig_fake);
     assert!(checked
-        .set(&Hive::Machine, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run", "x", &RegData::Sz("evil".into()))
+        .set(
+            &Hive::Machine,
+            r"SYSTEM\CurrentControlSet\Services\ITKJEndpointAgent",
+            "ImagePath",
+            &RegData::Sz("evil".into())
+        )
         .is_err());
     assert!(checked
         .replace_values(&Hive::User(PAT.into()), r"Software\Microsoft\Windows\CurrentVersion\RunOnce", &[])
@@ -881,6 +1046,11 @@ fn skipped_passes_keep_what_the_ledger_knows() {
         prior: Prior::Absent,
         written: super::ledger::Written::Value { data: RegData::Sz("x".into()) },
         confirmed: true,
+        keep: false,
+        restart_boot: None,
+        prune: 0,
+        restart: false,
+        undone_boot: None,
     });
     let list = items(json!([wifi_item(7, 2, "Acme", 1)]));
     let reports = engine::skipped_reports(&list, Some(&ledger), super::SAFE_MODE_DETAIL);
@@ -916,3 +1086,5 @@ fn a_ledger_that_cannot_be_read_now_is_tried_again_and_never_replaced() {
     assert_eq!(super::loaded(&mut slot, &path).unwrap().hmac_key, kept.hmac_key);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+mod stage2;

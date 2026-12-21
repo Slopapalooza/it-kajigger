@@ -12,13 +12,13 @@ use serde::{Deserialize, Serialize};
 
 use kajigger_common::configs::{ItemReport, ItemState};
 
-use super::sys::{Hive, RegData};
+use super::sys::{Hive, Place, RegData};
 
 /// Largest ledger the agent reads.
 pub const MAX_LEDGER_BYTES: u64 = 16 * 1024 * 1024;
 
-/// The largest text kept as a prior; anything larger, or of another type than `REG_DWORD` and `REG_SZ`, is
-/// [`Prior::Unrestorable`]. A standard user controls the values in their own hive, so priors must not let them grow
+/// The largest text kept as a prior (and the most bytes of the other types the `registry` type writes, 16.7);
+/// anything larger, or of a type configurations never write, is [`Prior::Unrestorable`]. A standard user controls the values in their own hive, so priors must not let them grow
 /// the ledger.
 pub const MAX_PRIOR_TEXT_BYTES: usize = 1024;
 /// Most values kept as a list key's prior.
@@ -40,7 +40,8 @@ fn keepable(data: &RegData) -> bool {
     match data {
         RegData::Dword(_) => true,
         RegData::Sz(s) => s.len() <= MAX_PRIOR_TEXT_BYTES,
-        RegData::Raw { .. } => false,
+        // REG_EXPAND_SZ, REG_BINARY, REG_MULTI_SZ, REG_QWORD (16.7).
+        RegData::Raw { ty, hex } => [2, 3, 7, 11].contains(ty) && hex.len() <= 2 * MAX_PRIOR_TEXT_BYTES,
     }
 }
 
@@ -75,6 +76,8 @@ impl Prior {
 pub enum Written {
     Value { data: RegData },
     List { items: Vec<String> },
+    /// The value is deleted (a `registry` delete, 16.7; Windows 11's right-click menu, 16.13).
+    Absent,
 }
 
 /// A registry value, or a whole list key (`name: None`), that configurations wrote.
@@ -90,6 +93,69 @@ pub struct ValueRecord {
     pub written: Written,
     /// The write was made (false between recording it and making it).
     pub confirmed: bool,
+    /// A goal state (16.5): never undone; the record is dropped when nothing wants the place.
+    #[serde(default)]
+    pub keep: bool,
+    /// Written for a change Windows makes at the next restart, during the boot that started then.
+    #[serde(default)]
+    pub restart_boot: Option<i64>,
+    /// How many keys, from the value's own upward, to delete when they are left empty after a delete or an undo.
+    #[serde(default)]
+    pub prune: u8,
+    /// Windows applies this value at the next restart (so it undoes it at the next restart too).
+    #[serde(default)]
+    pub restart: bool,
+    /// Undone during the boot that started then: kept, and `waiting_restart`, until the device restarts.
+    #[serde(default)]
+    pub undone_boot: Option<i64>,
+}
+
+/// A place that is not a registry value (see [`Place`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaceRecord {
+    pub owner: i64,
+    pub key: String,
+    pub place: Place,
+    /// What it held before; `None` when that could not be read.
+    pub prior: Option<serde_json::Value>,
+    pub written: serde_json::Value,
+    pub confirmed: bool,
+    /// A goal state: never undone.
+    #[serde(default)]
+    pub keep: bool,
+    /// The item revision it was written for (a goal set once per revision).
+    #[serde(default)]
+    pub revision: i64,
+    #[serde(default)]
+    pub restart_boot: Option<i64>,
+    /// When it was last read (features are read once a day).
+    #[serde(default)]
+    pub checked_at: i64,
+}
+
+/// What a check-and-fix part (16.8) found, per scope: the machine (`""`) or a user SID.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ScriptRecord {
+    pub revision: i64,
+    pub scopes: BTreeMap<String, ScriptScope>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptScope {
+    pub account: String,
+    pub last_run: i64,
+    pub state: ItemState,
+    pub detail: String,
+    /// The user's session it ran in: a new sign-in runs it again.
+    #[serde(default)]
+    pub session: u32,
+}
+
+/// The daily time check (16.6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct NtpCheck {
+    pub at: i64,
+    pub warning: Option<String>,
 }
 
 impl ValueRecord {
@@ -183,6 +249,11 @@ pub struct Ledger {
     pub users: BTreeMap<String, Vec<ValueRecord>>,
     pub items: BTreeMap<i64, ItemMeta>,
     pub drift: Vec<DriftMark>,
+    /// Places that are not registry values.
+    pub places: Vec<PlaceRecord>,
+    /// Check-and-fix parts.
+    pub scripts: BTreeMap<i64, ScriptRecord>,
+    pub ntp: Option<NtpCheck>,
 }
 
 impl Ledger {
@@ -241,9 +312,10 @@ impl Ledger {
 
     /// Whether anything is still recorded for a configuration.
     pub fn holds(&self, owner: i64) -> bool {
-        self.machine.iter().any(|r| r.owner == owner)
+        self.machine.iter().any(|r| r.owner == owner && !r.keep)
             || self.wifi.iter().any(|r| r.owner == owner)
-            || self.users.values().flatten().any(|r| r.owner == owner)
+            || self.users.values().flatten().any(|r| r.owner == owner && !r.keep)
+            || self.places.iter().any(|r| r.owner == owner && !r.keep)
     }
 
     /// Keeps drift marks of the last 24 hours, and says whether a key had [`super::engine::CONTESTED_AFTER`] of them
@@ -323,7 +395,11 @@ mod tests {
         let big = RegData::Sz("x".repeat(MAX_PRIOR_TEXT_BYTES + 1));
         assert_eq!(Prior::of_value(Some(&big)), Prior::Unrestorable);
         let raw = RegData::Raw { ty: 3, hex: "00".into() };
-        assert_eq!(Prior::of_value(Some(&raw)), Prior::Unrestorable);
+        assert_eq!(Prior::of_value(Some(&raw)), Prior::Value { data: raw.clone() });
+        let link = RegData::Raw { ty: 6, hex: "00".into() };
+        assert_eq!(Prior::of_value(Some(&link)), Prior::Unrestorable);
+        let big = RegData::Raw { ty: 3, hex: "00".repeat(MAX_PRIOR_TEXT_BYTES + 1) };
+        assert_eq!(Prior::of_value(Some(&big)), Prior::Unrestorable);
         let list = vec![("1".to_string(), small)];
         assert_eq!(Prior::of_list(Some(&list)), Prior::List { values: list.clone() });
         let many: Vec<_> = (0..=MAX_PRIOR_LIST).map(|i| (i.to_string(), RegData::Dword(0))).collect();

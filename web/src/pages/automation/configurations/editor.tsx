@@ -3,11 +3,11 @@
 // PART_DEFS, so a new part type shows up here without changes to this file.
 import { MapPin, Plus, Trash2 } from "lucide-react";
 import { Button, Card, cx, IconButton, Select } from "@/components/ui";
-import { CONFIG_TYPE_ORDER, CONFIG_TYPES, DEVICE_CLASS_LABEL, MAX_PARTS, type ConfigType, type Configuration } from "@/lib/configurations";
+import { CONFIG_GROUPS, CONFIG_TYPE_ORDER, CONFIG_TYPES, DEVICE_CLASS_LABEL, MAX_PARTS, type ConfigType, type Configuration } from "@/lib/configurations";
 import { plural } from "@/lib/format";
 import { useMode } from "@/lib/scope";
 import { PanelHeader } from "../policy/frame";
-import { NameFields, newPart, PART_DEFS, WhereFields, type ConfigForm, type FormProblems, type PartDraft, type SetForm } from "./forms";
+import { NameFields, newPart, PART_DEFS, WhereFields, type BundleReach, type ConfigForm, type FormProblems, type PartDraft, type SetForm } from "./forms";
 
 export const WHERE = "where";
 export type EditorSection = ConfigType | typeof WHERE;
@@ -18,19 +18,36 @@ export function pickSection(asked: string | null, f: ConfigForm): EditorSection 
   return f.parts[0]?.type ?? CONFIG_TYPE_ORDER[0]!;
 }
 
-/** "Wi-Fi network", "Chrome and Edge": a part type's label inside a sentence. */
-const noun = (t: ConfigType) => (t === "wifi" ? "Wi-Fi network" : CONFIG_TYPES[t].label);
+/** "Wi-Fi network", "registry values": a part type's label inside a sentence. */
+const noun = (t: ConfigType) => (t === "wifi" ? "Wi-Fi network" : t === "registry" ? "registry values" : t === "script" ? "check and fix script" : CONFIG_TYPES[t].label);
 
+const PART_NOUN: Partial<Record<ConfigType, string>> = { wifi: "network", registry: "set of values", script: "script" };
 function statusOf(t: ConfigType, n: number): string {
   if (!n) return "Not configured";
-  return CONFIG_TYPES[t].multiple ? plural(n, t === "wifi" ? "network" : "part") : "Configured";
+  if (!CONFIG_TYPES[t].multiple) return "Configured";
+  const one = PART_NOUN[t] ?? "part";
+  return n === 1 ? `1 ${one}` : `${n} ${one === "set of values" ? "sets of values" : `${one}s`}`;
 }
 
-function PartCard({ part, title, canEdit, problems, onChange, onRemove }: {
-  part: PartDraft; title: string; canEdit: boolean; problems: Record<string, string>; onChange: (p: PartDraft) => void; onRemove: () => void;
+function PartCard({ part, title, canEdit, problems, bundle, onChange, onRemove }: {
+  part: PartDraft; title: string; canEdit: boolean; problems: Record<string, string>; bundle: BundleReach; onChange: (p: PartDraft) => void; onRemove: () => void;
 }) {
   const def = PART_DEFS[part.type];
   const Icon = CONFIG_TYPES[part.type].icon;
+  // A section that holds one part has its title above already; it only needs the remove button.
+  if (!CONFIG_TYPES[part.type].multiple) {
+    return (
+      <Card>
+        {canEdit && (
+          <div className="-mt-1 mb-2 flex justify-end">
+            <Button size="sm" variant="ghost" icon={Trash2} onClick={onRemove}>Remove from this configuration</Button>
+          </div>
+        )}
+        {problems.conflict && <p className="mb-3 text-[13px] text-red-600">{problems.conflict}</p>}
+        <def.Fields draft={part.draft} stored={part.stored} problems={problems} bundle={bundle} set={(fn: (d: any) => any) => onChange({ ...part, draft: fn(part.draft) })} />
+      </Card>
+    );
+  }
   // Not the Card title: that is set in capitals, and a network name's case matters.
   return (
     <Card>
@@ -41,10 +58,19 @@ function PartCard({ part, title, canEdit, problems, onChange, onRemove }: {
         {canEdit && <IconButton size="sm" icon={Trash2} label={`Remove ${title} from this configuration`} onClick={onRemove} />}
       </div>
       {problems.conflict && <p className="mb-3 text-[13px] text-red-600">{problems.conflict}</p>}
-      <def.Fields draft={part.draft} stored={part.stored} problems={problems} set={(fn: (d: any) => any) => onChange({ ...part, draft: fn(part.draft) })} />
+      <def.Fields draft={part.draft} stored={part.stored} problems={problems} bundle={bundle} set={(fn: (d: any) => any) => onChange({ ...part, draft: fn(part.draft) })} />
     </Card>
   );
 }
+
+/** How removing a part ends, where it differs ("" for types that undo nothing). */
+const UNDO_NOTE: Partial<Record<ConfigType, string>> = {
+  wifi: ", and networks it added are removed.",
+  time: ". A time zone it set stays.",
+  local_accounts: ". A new name for the Administrator stays.",
+  features_services: ", and services that were running before are started again.",
+  script: "",
+};
 
 function TypePanel({ type, form, set, problems, canEdit }: { type: ConfigType; form: ConfigForm; set: SetForm; problems: FormProblems; canEdit: boolean }) {
   const meta = CONFIG_TYPES[type];
@@ -71,12 +97,13 @@ function TypePanel({ type, form, set, problems, canEdit }: { type: ConfigType; f
         <div className="space-y-4">
           {mine.map((p) => (
             <PartCard key={p.uid} part={p} title={meta.multiple ? PART_DEFS[type].labelOf(p.draft) : meta.section} canEdit={canEdit}
+              bundle={{ all_clients: form.all_clients, client_ids: form.client_ids }}
               problems={problems.parts[p.uid] ?? {}} onChange={change} onRemove={() => remove(p.uid)} />
           ))}
           {canEdit && meta.multiple && <Button icon={Plus} disabled={full} onClick={add}>Add {noun(type)}</Button>}
-          {mine.some((p) => p.id) && canEdit && (
+          {mine.some((p) => p.id) && canEdit && UNDO_NOTE[type] !== "" && (
             <p className="text-[12.5px] text-ink-500">
-              Devices undo a saved part you remove once you save: values go back to what they were, and networks it added are removed.
+              Devices undo a saved part you remove once you save: values go back to what they were{UNDO_NOTE[type] ?? "."}
             </p>
           )}
         </div>
@@ -90,16 +117,17 @@ export function BundleEditor({ form, set, problems, editing, canEdit, section, o
   section: EditorSection; onSection: (s: EditorSection) => void;
 }) {
   const { single } = useMode();
-  const sections: { id: EditorSection; label: string; icon: typeof MapPin; status: string; on: boolean; bad: boolean }[] = [
+  type NavItem = { id: EditorSection; label: string; icon: typeof MapPin; status: string; on: boolean; bad: boolean; group: string };
+  const sections: NavItem[] = [
     ...CONFIG_TYPE_ORDER.map((t) => {
       const mine = form.parts.filter((p) => p.type === t);
       return {
         id: t as EditorSection, label: CONFIG_TYPES[t].section, icon: CONFIG_TYPES[t].icon, status: statusOf(t, mine.length), on: mine.length > 0,
-        bad: mine.some((p) => problems.parts[p.uid]),
+        bad: mine.some((p) => problems.parts[p.uid]), group: CONFIG_TYPES[t].group as string,
       };
     }),
     {
-      id: WHERE, label: "Where it applies", icon: MapPin, on: true, bad: !!problems.general.clients,
+      id: WHERE, label: "Where it applies", icon: MapPin, on: true, bad: !!problems.general.clients, group: "Applies to",
       status: `${single ? "" : form.all_clients ? "All clients · " : `${plural(form.client_ids.length, "client")} · `}${DEVICE_CLASS_LABEL[form.device_class]}`,
     },
   ];
@@ -109,23 +137,30 @@ export function BundleEditor({ form, set, problems, editing, canEdit, section, o
         <NameFields form={form} set={set} problems={problems.general} />
       </Card>
       {problems.general.parts && <p className="text-[13px] text-red-600">{problems.general.parts}</p>}
-      <div className="grid items-start gap-4 lg:grid-cols-[250px_minmax(0,1fr)]">
+      <div className="grid items-start gap-4 lg:grid-cols-[260px_minmax(0,1fr)]">
         {/* On narrow screens the section list would push the fields far down, so it becomes a select. */}
         <Select aria-label="Configuration section" className="lg:hidden" value={section} onChange={(e) => onSection(e.target.value as EditorSection)}>
-          {sections.map((s) => <option key={s.id} value={s.id}>{s.label} ({s.status})</option>)}
+          {[...CONFIG_GROUPS, "Applies to"].map((g) => (
+            <optgroup key={g} label={g}>
+              {sections.filter((s) => s.group === g).map((s) => <option key={s.id} value={s.id}>{s.label} ({s.status})</option>)}
+            </optgroup>
+          ))}
         </Select>
-        <nav aria-label="Configuration sections" className="rounded-xl border border-ink-200 bg-white p-1.5 shadow-card max-lg:hidden lg:sticky lg:top-0">
-          {sections.map((s) => {
+        <nav aria-label="Configuration sections" className="rounded-xl border border-ink-200 bg-white p-1.5 shadow-card max-lg:hidden lg:sticky lg:top-0 lg:max-h-[calc(100vh-6rem)] lg:overflow-y-auto">
+          {sections.map((s, i) => {
             const active = s.id === section;
+            const heading = i === 0 || sections[i - 1]!.group !== s.group;
             return (
+              <div key={s.id}>
+                {heading && (
+                  <div className={cx("px-2.5 pb-1 text-[10.5px] font-semibold tracking-wider text-ink-400 uppercase", i === 0 ? "pt-1" : "mt-1 border-t border-ink-100 pt-2")}>{s.group}</div>
+                )}
               <button
-                key={s.id}
                 type="button"
                 aria-current={active ? "page" : undefined}
                 onClick={() => onSection(s.id)}
                 className={cx(
-                  "flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[13.5px] transition-colors",
-                  s.id === WHERE && "mt-1.5 border-t border-ink-100",
+                  "flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-[13.5px] transition-colors",
                   active ? "bg-brand-50 font-medium text-brand-800" : "text-ink-700 hover:bg-ink-50",
                 )}
               >
@@ -136,6 +171,7 @@ export function BundleEditor({ form, set, problems, editing, canEdit, section, o
                 </span>
                 {s.bad && <span className="size-2 shrink-0 rounded-full bg-red-500" aria-label="needs attention" />}
               </button>
+              </div>
             );
           })}
         </nav>

@@ -62,7 +62,9 @@ func cfgDeviceState(rc *resolvedConfig, rp *resolvedPart, rep *dcReport) (state,
 		}
 		return "removing", "Being removed from the device"
 	case rp.Unsupported:
-		return "unsupported", fmt.Sprintf("Needs agent %s or later", configMinAgent)
+		return "unsupported", fmt.Sprintf("Needs agent %s or later", minAgentFor(rp.Type))
+	case rp.Problem != "":
+		return "failed", rp.Problem
 	case rp.Overridden:
 		var names []string
 		for _, o := range rp.OverriddenBy {
@@ -95,7 +97,7 @@ func cfgStateGroup(state string) string {
 		return "applied"
 	case "failed":
 		return "failed"
-	case "pending", "waiting_sign_in", "waiting_secret", "removing":
+	case "pending", "waiting_sign_in", "waiting_secret", "waiting_download", "waiting_restart", "removing":
 		return "waiting"
 	}
 	return "other"

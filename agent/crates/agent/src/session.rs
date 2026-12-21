@@ -871,7 +871,7 @@ INJECTED","x":1}"#;
                 assert_eq!(h.policy_version, 0);
                 assert!(!h.isolation_actual);
                 assert_eq!(h.os_family, platform::os_family());
-                assert_eq!(h.capabilities.len(), 24);
+                assert_eq!(h.capabilities.len(), 36);
                 assert!(h.capabilities.iter().any(|c| c == "file_library"));
                 assert!(h.capabilities.iter().any(|c| c == "configurations"));
                 assert!(h.capabilities.iter().any(|c| c == "config.taskbar"));

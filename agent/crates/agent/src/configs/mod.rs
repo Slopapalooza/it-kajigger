@@ -6,19 +6,23 @@
 //! Nothing runs while the device is not approved or while the section is absent; in safe mode nothing is changed and
 //! each item is reported as skipped.
 
+pub mod desires;
 pub mod engine;
 pub mod ledger;
+pub mod scripts;
 pub mod sys;
 pub mod wifi;
 #[cfg(windows)]
 mod win;
+#[cfg(windows)]
+mod win2;
 
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -60,18 +64,26 @@ pub struct Configs {
     waiting: Mutex<HashMap<String, std::sync::mpsc::SyncSender<SecretAnswer>>>,
     /// What the inventory section reports.
     reports: Mutex<Vec<ItemReport>>,
+    /// Check-and-fix runs that ended since the last pass (16.8).
+    script_results: Mutex<Vec<engine::ScriptResult>>,
+    /// Check-and-fix runs going on: item and scope.
+    scripts_running: Mutex<BTreeSet<(i64, String)>>,
+    script_slots: Arc<tokio::sync::Semaphore>,
+    /// `configurations_retry` came: every check-and-fix part runs again.
+    retry_scripts: AtomicBool,
     /// The policy version whose unreadable section or ignored entries were logged.
     logged_version: AtomicU64,
 }
 
 /// The machine configurations work on: Windows, or nothing at all elsewhere.
-fn system() -> Arc<dyn System + Send + Sync> {
+fn system(paths: &Paths) -> Arc<dyn System + Send + Sync> {
     #[cfg(windows)]
     {
-        Arc::new(win::Windows)
+        Arc::new(win::Windows { tmp: paths.tmp_dir() })
     }
     #[cfg(not(windows))]
     {
+        let _ = paths;
         Arc::new(Unsupported)
     }
 }
@@ -120,6 +132,57 @@ impl System for Unsupported {
     fn joined(&self) -> bool {
         false
     }
+    fn reg_subkeys(&self, _: &sys::Hive, _: &str) -> std::io::Result<Option<Vec<String>>> {
+        crate::platform::unsupported()
+    }
+    fn ad_joined(&self) -> bool {
+        false
+    }
+    fn domain_controller(&self) -> bool {
+        false
+    }
+    fn edition(&self) -> String {
+        String::new()
+    }
+    fn boot_time(&self) -> i64 {
+        0
+    }
+    fn place_read(&self, _: &sys::Place) -> std::io::Result<Option<serde_json::Value>> {
+        crate::platform::unsupported()
+    }
+    fn place_write(&self, _: &sys::Place, _: &serde_json::Value) -> std::io::Result<bool> {
+        crate::platform::unsupported()
+    }
+    fn service_control(&self, _: &str, _: bool) -> std::io::Result<()> {
+        crate::platform::unsupported()
+    }
+    fn time_resync(&self) -> std::io::Result<()> {
+        crate::platform::unsupported()
+    }
+    fn sntp_offset(&self, _: &str) -> std::io::Result<f64> {
+        crate::platform::unsupported()
+    }
+    fn power_caps(&self) -> sys::PowerCaps {
+        sys::PowerCaps::default()
+    }
+    fn power_scheme_exists(&self, _: &str) -> bool {
+        false
+    }
+    fn account(&self, _: u32) -> std::io::Result<Option<sys::Account>> {
+        crate::platform::unsupported()
+    }
+    fn name_taken(&self, _: &str) -> std::io::Result<bool> {
+        crate::platform::unsupported()
+    }
+    fn other_admins(&self) -> std::io::Result<usize> {
+        crate::platform::unsupported()
+    }
+    fn microsoft_accounts(&self) -> std::io::Result<Vec<String>> {
+        crate::platform::unsupported()
+    }
+    fn signed_in(&self) -> Vec<(u32, String)> {
+        Vec::new()
+    }
     fn wlan_interfaces(&self) -> Result<Vec<String>, sys::WlanError> {
         Err(sys::WlanError::NotInstalled)
     }
@@ -136,7 +199,7 @@ impl System for Unsupported {
 
 impl Configs {
     pub fn new(paths: &Paths) -> Configs {
-        Configs::with_system(paths, system())
+        Configs::with_system(paths, system(paths))
     }
 
     pub fn with_system(paths: &Paths, system: Arc<dyn System + Send + Sync>) -> Configs {
@@ -160,6 +223,10 @@ impl Configs {
             retry: Notify::new(),
             waiting: Mutex::new(HashMap::new()),
             reports: Mutex::new(reports),
+            script_results: Mutex::new(Vec::new()),
+            scripts_running: Mutex::new(BTreeSet::new()),
+            script_slots: Arc::new(tokio::sync::Semaphore::new(scripts::PARALLEL)),
+            retry_scripts: AtomicBool::new(false),
             logged_version: AtomicU64::new(u64::MAX),
         }
     }
@@ -185,6 +252,12 @@ impl Configs {
     /// the technician meant; a pass covers every item, so all of them are tried at once.
     pub fn on_retry(&self, ids: &[i64]) {
         log::info!(target: "configs", "the server asked to apply configurations again ({} named)", ids.len());
+        self.retry_scripts.store(true, Ordering::SeqCst);
+        self.retry.notify_one();
+    }
+
+    /// Runs a pass soon (a configuration image was placed, 16.11).
+    pub fn wake(&self) {
         self.retry.notify_one();
     }
 
@@ -226,6 +299,11 @@ impl Configs {
             configs: self.clone(),
         };
         let items = section.items;
+        let inputs = engine::Inputs {
+            files: core.library.image_states(core),
+            script_results: std::mem::take(&mut *self.script_results.lock().unwrap_or_else(|e| e.into_inner())),
+            retry_scripts: self.retry_scripts.swap(false, Ordering::SeqCst),
+        };
         let outcome = tokio::task::spawn_blocking(move || {
             let mut slot = ledger.lock().unwrap_or_else(|e| e.into_inner());
             let ledger = match loaded(&mut slot, &path) {
@@ -247,7 +325,7 @@ impl Configs {
             }
             let mut persist = |l: &Ledger| l.save(&path);
             let now = time::OffsetDateTime::now_utc().unix_timestamp();
-            engine::run(&permit, system.as_ref(), ledger, &mut persist, &items, &secrets, now)
+            engine::run(&permit, system.as_ref(), ledger, &mut persist, &items, &secrets, &inputs, now)
         })
         .await;
         let outcome = match outcome {
@@ -261,9 +339,36 @@ impl Configs {
             core.emit_event(Event::other(EventKind::Configuration, ev.severity, ev.message, ev.data));
         }
         for sid in &outcome.notify_sids {
-            crate::traylink::hub().notify_settings(sid);
+            crate::traylink::hub().notify_settings(sid, outcome.wallpaper_sids.contains(sid));
+        }
+        for job in outcome.scripts_due {
+            self.start_script(core, job);
         }
         self.publish(core, outcome.reports).await;
+    }
+
+    /// Runs a due check-and-fix part in a task of its own (16.8): at most [`scripts::PARALLEL`] at a time, never two
+    /// for the same item and scope. Its result goes to the next pass, which runs at once.
+    fn start_script(self: &Arc<Self>, core: &Arc<Core>, job: engine::ScriptJob) {
+        let key = (job.item_id, job.scope.clone());
+        if !self.scripts_running.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone()) {
+            return;
+        }
+        let (configs, core) = (self.clone(), core.clone());
+        tokio::spawn(async move {
+            let result = match configs.script_slots.clone().acquire_owned().await {
+                Ok(_slot) => match core.safe.authorize("run a check-and-fix script") {
+                    Ok(permit) => Some(scripts::run_job(&permit, core.clone(), job).await),
+                    Err(_) => None,
+                },
+                Err(_) => None,
+            };
+            configs.scripts_running.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+            if let Some(r) = result {
+                configs.script_results.lock().unwrap_or_else(|e| e.into_inner()).push(r);
+                configs.wake();
+            }
+        });
     }
 
     /// Whether the ledger is waiting to be read again.

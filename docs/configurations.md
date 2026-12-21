@@ -16,11 +16,25 @@ agent 0.1.44 or later.
 
 A configuration has a section for each kind of setting. A section it does not configure is left alone on devices.
 
-| Section | What it sets | How many | For |
-|---|---|---|---|
-| **Wi-Fi networks** | Networks every user of the device can join, each with its name, WPA2-Personal, WPA3-Personal, or open, its own password, connect automatically, and hidden network. | Up to 50 networks, each name once | The device |
-| **Chrome and Edge** | Browser policies: homepage, pages that open at start, new tab page, extensions to install, block, or allow, the password manager, browser sign-in, sync, private windows, developer tools, dangerous site protection, pop-ups, and any other policy by its name, for both browsers or only one. Where the two browsers name a setting differently, each gets its own name. | One | The device |
-| **Taskbar and Start** | Start on the left or centered, Search, the Task View button, Widgets, the Copilot button, and recent files in Start. | One | Each user |
+| Group | Section | What it sets | How many | For |
+|---|---|---|---|---|
+| Network | **Wi-Fi networks** | Networks every user of the device can join: name, WPA2-Personal, WPA3-Personal, or open, its own password, connect automatically, hidden network. | Up to 50, each name once | The device |
+| Apps and browsers | **Chrome and Edge** | Browser policies: homepage, start pages, new tab page, extensions to install, block, or allow, the password manager, browser sign-in, sync, private windows, developer tools, dangerous site protection, pop-ups, and any other policy by its name, for both browsers or only one. | One | The device |
+| User experience | **Taskbar and Start** | Start on the left or centered, Search, Task View, Widgets, the Copilot button, recent files in Start. | One | Each user |
+| User experience | **File Explorer** | File name extensions, hidden and system files, full path, compact view, check boxes, recent files and frequent folders in Home, where File Explorer opens, navigation pane items (Home, Gallery, OneDrive, Network, Libraries), desktop icons, and the full right-click menu. | One | Each user |
+| User experience | **Wallpaper and lock screen** | A desktop background for each user and a lock screen image for the device, both images from the file library. A new version of the image reaches devices by itself. | One | Each user and the device |
+| Device | **Time and time zone** | The time zone or automatic time zone, and the time servers the clock follows (devices in a domain follow the domain unless told otherwise). | One | The device |
+| Device | **Power and sleep** | The power plan, display, sleep, and hibernate timeouts plugged in and on battery, what the lid and power button do, and whether the device can hibernate. | One | The device |
+| Device | **Screen lock and sign-in** | Lock after inactivity, a notice before sign-in, hiding the last user's name, and Ctrl+Alt+Del. | One | The device |
+| Device | **Local accounts** | Rename the built-in Administrator (once, never undone), turn it or Guest off. The Administrator stays on where it is the only enabled administrator. | One | The device |
+| Device | **Password and lockout policy** | Minimum length, age, history, and complexity of local passwords, and when accounts lock and for how long. | One | The device |
+| Security | **Security hardening** | SMB1 off, SMB signing, LLMNR and NetBIOS off, WDigest, LSA protection, AutoRun off, Windows Script Host off, PowerShell logging, Remote Assistance off. The form names the risk of each and which need a restart. | One | The device |
+| Security | **Restrictions and privacy** | USB storage (read only or blocked), the camera, Microsoft accounts, consumer features, diagnostic data, the advertising ID, activity history, and location. Some are honored only on Enterprise and Education; the form says which. | One | The device |
+| Security | **Features and services** | Windows optional features on or off, and how services start and whether they run. Services Windows and IT-Kajigger need are refused. | One | The device |
+| Advanced | **Registry values** | Values to set or delete, in the device's hive or each user's, for what no other section covers. Places other sections own, and the ones Windows sign-in, the antivirus, the firewall, and IT-Kajigger depend on, are refused. | Up to 50 sets of up to 100 values | The device or each user |
+| Advanced | **Check and fix scripts** | A PowerShell check that runs every hour or day on the device by itself, and a fix that runs only when the check fails. Removing it undoes nothing. | Up to 50 | The device (as SYSTEM) or each signed-in user |
+
+Each section needs an agent that supports it; sections after the first three come with a later agent release.
 
 Each network, and each of the other sections, is a part of the configuration. Every save makes a new revision of the
 whole configuration; **History** lists the revisions and restores an earlier one.
@@ -61,7 +75,7 @@ values set once. Some take effect only after the user signs out and back in.
 
 When a configuration leaves a device (removed from the policy, switched off, or no longer available to the client),
 the device undoes what it did: values go back to what they were before, as long as nobody changed them since, and Wi-Fi
-networks it added are removed. Removing one part from a configuration, such as one network, undoes only that part.
+networks it added are removed. Removing one part from a configuration, such as one network, undoes only that part. A time zone it set, a new name for the Administrator, and what check-and-fix scripts did stay.
 
 ## What each device shows
 
@@ -75,8 +89,10 @@ apply (a network on a desktop without Wi-Fi) does not hide the parts that did.
 | Pending | The device has not reported the current revision yet, often because it is offline. |
 | Waits for sign-in | Applied for the users signed in; the others get it when they sign in. |
 | Waits for the server | The device needs the Wi-Fi password and asks for it when it is connected. |
+| Downloading | An image from the file library is on its way to the device. |
+| Waits for a restart | Windows applies the change at the next restart. IT-Kajigger never restarts a device for a configuration. |
 | Failed | The device tried and could not apply it; the reason is shown. **Retry** asks it to try every part again now. |
-| Not applicable | It cannot apply here, such as a Wi-Fi network on a desktop without a Wi-Fi adapter. |
+| Not applicable | It cannot apply here, such as a Wi-Fi network on a desktop without a Wi-Fi adapter, or a setting this Windows edition ignores. |
 | Overridden | A stronger configuration sets everything this one sets. |
 | Removing | The device is undoing it. |
 

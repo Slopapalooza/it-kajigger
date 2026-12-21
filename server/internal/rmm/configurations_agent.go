@@ -57,10 +57,11 @@ type resolvedPart struct {
 	OverriddenBy  []cfgOverride // who took them
 	Unsupported   bool          // the device's agent cannot apply it (too old, or does not know the type)
 	Overridden    bool          // every key was taken: it is not sent
+	Problem       string        // why the server cannot send it to this device (a wallpaper image not available to its client)
 }
 
 // Sent reports whether the part is in the agent's section.
-func (rp resolvedPart) Sent() bool { return !rp.Unsupported && !rp.Overridden }
+func (rp resolvedPart) Sent() bool { return !rp.Unsupported && !rp.Overridden && rp.Problem == "" }
 
 // resolvedConfig is a configuration (a bundle of parts) as it applies to one device.
 type resolvedConfig struct {
@@ -118,7 +119,7 @@ func (m *module) configSupport(deviceID int64, agentVersion string) (bool, func(
 		return c.caps["configurations"], func(typ string) bool { return c.caps["config."+typ] }
 	}
 	ok := agentVersion != "" && cmpVersion(agentVersion, configMinAgent) >= 0
-	return ok, func(string) bool { return ok }
+	return ok, func(typ string) bool { return ok && cmpVersion(agentVersion, minAgentFor(typ)) >= 0 }
 }
 
 // applyConfigurations resolves the configurations the device's policies (and overrides) list, strongest first, with
@@ -244,8 +245,8 @@ func (m *module) resolveConfigs(ctx context.Context, ep *effectivePolicy, client
 		rc := loaded[cid]
 		rc.ID, rc.Name, rc.Revision = cid, name, rev
 		if t := cfgTypes[rp.Type]; t != nil {
-			rp.Scope = t.Scope
 			rp.Settings = decodeSettings(raw)
+			rp.Scope = partScope(rp.Type, rp.Settings)
 			rp.Label = partLabel(rp.Type, rp.Settings)
 			rp.Keys = conflictKeys(rp.Type, rp.Settings)
 			rc.Parts = append(rc.Parts, rp)
@@ -253,7 +254,55 @@ func (m *module) resolveConfigs(ctx context.Context, ep *effectivePolicy, client
 		loaded[cid] = rc
 	}
 	rows.Close()
+	m.fillWallpaperFiles(ctx, loaded, clientID)
 	return settleConflicts(ids, loaded, sources, typeOK, supported)
+}
+
+// fillWallpaperFiles fills in the library files wallpaper parts name, in the shape of a library entry (16.11, 15.2), from
+// each file's current version: a new version changes the policy without a new revision. A part whose file is not
+// available to the client (or no longer an image of at most 50 MiB) gets a Problem and is not sent.
+func (m *module) fillWallpaperFiles(ctx context.Context, loaded map[int64]resolvedConfig, clientID int64) {
+	var ids []int64
+	for _, rc := range loaded {
+		for _, rp := range rc.Parts {
+			if rp.Type == "wallpaper" {
+				for _, f := range wallpaperFiles(rp.Settings) {
+					ids = append(ids, f.FileID)
+				}
+			}
+		}
+	}
+	if len(ids) == 0 {
+		return
+	}
+	entries, err := m.libraryEntries(ctx, clientID, ids)
+	if err != nil {
+		slog.Warn("load wallpaper files", "err", err)
+		entries = map[int64]libEntry{}
+	}
+	for cid, rc := range loaded {
+		for i := range rc.Parts {
+			rp := &rc.Parts[i]
+			if rp.Type != "wallpaper" {
+				continue
+			}
+			for _, f := range wallpaperFiles(rp.Settings) {
+				e, ok := entries[f.FileID]
+				if !ok {
+					rp.Problem = "the image is not available to this client"
+					break
+				}
+				if p := wallpaperFileProblem(e.Name, e.Size); p != "" {
+					rp.Problem = p
+					break
+				}
+				if field, _ := rp.Settings[f.Field].(map[string]any); field != nil {
+					field["file"] = map[string]any{"file_id": e.FileID, "version_id": e.VersionID, "name": e.Name, "sha256": e.SHA256, "size": e.Size}
+				}
+			}
+		}
+		loaded[cid] = rc
+	}
 }
 
 // settleConflicts orders the loaded configurations as ids does and gives each conflict key (compared case-insensitively)
@@ -274,7 +323,7 @@ func settleConflicts(ids []int64, loaded map[int64]resolvedConfig, sources map[i
 		parts := make([]resolvedPart, len(rc.Parts))
 		for i, rp := range rc.Parts {
 			rp.Unsupported = !supported || !typeOK(rp.Type)
-			if !rp.Unsupported {
+			if !rp.Unsupported && rp.Problem == "" {
 				for _, k := range rp.Keys {
 					lk := strings.ToLower(k)
 					if o, taken := claimed[lk]; taken {
@@ -303,6 +352,21 @@ func (ep *effectivePolicy) configFor(id int64) *resolvedConfig {
 		}
 	}
 	return nil
+}
+
+// configFileIDs lists the library files the parts sent to the device name (wallpaper images, 16.11).
+func (ep *effectivePolicy) configFileIDs() map[int64]bool {
+	out := map[int64]bool{}
+	for _, rc := range ep.Configs {
+		for _, rp := range rc.Parts {
+			if rp.Type == "wallpaper" && rp.Sent() {
+				for _, f := range wallpaperFiles(rp.Settings) {
+					out[f.FileID] = true
+				}
+			}
+		}
+	}
+	return out
 }
 
 // partFor finds a part, and its configuration, in a device's resolved list.
@@ -485,9 +549,9 @@ func (m *module) onConfigSecretRequest(ctx context.Context, c *agentConn, raw []
 
 var (
 	cfgItemStates = map[string]bool{"applied": true, "failed": true, "waiting_sign_in": true, "waiting_secret": true,
-		"not_applicable": true, "removing": true}
+		"waiting_download": true, "waiting_restart": true, "not_applicable": true, "removing": true}
 	cfgKeyStates = map[string]bool{"applied": true, "failed": true, "waiting_sign_in": true, "waiting_secret": true,
-		"not_applicable": true, "removing": true, "contested": true}
+		"waiting_download": true, "waiting_restart": true, "not_applicable": true, "removing": true, "contested": true}
 	sidPattern = regexp.MustCompile(`^S-1-[0-9]+(-[0-9]+){1,15}$`)
 )
 

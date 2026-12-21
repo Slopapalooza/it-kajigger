@@ -39,6 +39,10 @@ pub const FEATURE_PRINTERS: &str = "printers";
 /// A tray that lists this in its hello takes [`AgentToTray::SettingsChanged`] (protocol section 16.21).
 pub const FEATURE_SETTINGS: &str = "settings";
 
+/// A tray that lists this in its hello sets the desktop wallpaper from its user's registry when
+/// [`AgentToTray::SettingsChanged`] says `wallpaper` (protocol section 16.11).
+pub const FEATURE_WALLPAPER: &str = "wallpaper";
+
 /// Printers a tray's list keeps at most.
 pub const MAX_USER_PRINTERS: usize = 200;
 
@@ -64,8 +68,13 @@ pub enum TrayToAgent {
 pub enum AgentToTray {
     PrintersRequest(PrintersRequest),
     /// The service wrote values into the tray user's registry hive: the tray tells the session's windows
-    /// (`WM_SETTINGCHANGE`) and answers nothing (protocol section 16.21).
-    SettingsChanged,
+    /// (`WM_SETTINGCHANGE`) and answers nothing (protocol section 16.21). `wallpaper`: the desktop wallpaper values
+    /// changed, so a tray with [`FEATURE_WALLPAPER`] applies them (16.11). Left out when false, so a tray without the
+    /// feature reads the frame it always did.
+    SettingsChanged {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        wallpaper: bool,
+    },
 }
 
 /// A question about the tray user's own printers.

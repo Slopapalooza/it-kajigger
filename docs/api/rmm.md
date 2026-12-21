@@ -463,21 +463,21 @@ File row (`GET /rmm/library`, and the top of `GET /rmm/library/{id}`):
 | Method | Path | Notes |
 |---|---|---|
 | GET | `/rmm/library` | `q` (name, file name, description, SHA-256 prefix), `client_id` (files available to that client), `limit`, `offset`, `sort` (`name`, `file_name`, `size`, `updated_at`, `-` for descending). |
-| GET | `/rmm/library/{id}` | The row plus `versions` (newest first, each shaped like `current_version`) and `used_by: [{ kind: "policy" \| "script" \| "task", id, name, detail }]`. |
+| GET | `/rmm/library/{id}` | The row plus `versions` (newest first, each shaped like `current_version`) and `used_by: [{ kind: "policy" \| "script" \| "task" \| "configuration", id, name, detail }]`. |
 | POST | `/rmm/library/uploads` | Starts an upload: `{ name, size, expected_sha256? }` -> 201 `{ id, chunk_size, received: 0, size, expires_at }`. 413 `TooLarge` over 4 GiB; 507 `InsufficientStorage` when the server's disk would keep less than 2 GiB free. `expected_sha256` (a vendor's published hash) makes the upload fail when the content differs. |
 | GET | `/rmm/library/uploads/{uid}` | `{ id, received, size, expires_at }`, to resume. Only the technician who started it. |
 | PUT | `/rmm/library/uploads/{uid}?offset=n` | The next chunk as the raw body (`application/octet-stream`), at most `chunk_size` (8 MiB) bytes, `offset` equal to `received` (409 `WrongOffset` with `received` otherwise). -> `{ received }`. An upload not finished within 24 hours of its last chunk is deleted. |
 | DELETE | `/rmm/library/uploads/{uid}` | Cancels it. |
 | POST | `/rmm/library` | `{ upload_id*, name*, file_name?, description?, all_clients, client_ids[], hidden?, unpack?, unpack_path?, note?, confirm_flagged? }` -> 201 the file with its first version. `file_name` defaults to the uploaded name (cleaned). The server checks the whole upload: size, SHA-256 (and `expected_sha256`), and for a zip every entry (below). 422 `ZipRefused` names the first entry it refused and why; 409 `Flagged` with the `virustotal` result when VirusTotal flags it and `confirm_flagged` is not true. A refused setting, archive, or flag keeps the upload, so the same `upload_id` can be sent again; a SHA-256 other than `expected_sha256` discards it. |
 | PATCH | `/rmm/library/{id}` | `name, file_name, description, all_clients, client_ids, hidden, unpack, unpack_path`. Devices follow at their next policy refresh (a renamed file is placed under the new name and the old one removed). |
-| DELETE | `/rmm/library/{id}` | 409 `InUse` with `used_by` while a policy, script, or scheduled task names it. Devices delete it at their next sync. |
+| DELETE | `/rmm/library/{id}` | 409 `InUse` with `used_by` while a policy, script, scheduled task, or configuration (a wallpaper part) names it. Devices delete it at their next sync. |
 | POST | `/rmm/library/{id}/versions` | `{ upload_id*, note?, make_current? (default true), confirm_flagged? }` -> 201 the version. 409 `Flagged` (the upload is kept) when it is to be made current, VirusTotal flags it, and `confirm_flagged` is not true; a version that is not made current is stored without that check, which making it current does later. |
 | POST | `/rmm/library/{id}/versions/{vid}/current` | `{ confirm_flagged? }`. Makes an older (or not yet current) version current -> the file. 409 `Flagged` with the `virustotal` result when VirusTotal flags it and `confirm_flagged` is not true. |
 | DELETE | `/rmm/library/{id}/versions/{vid}` | Deletes a version that is not current. |
 | GET | `/rmm/library/{id}/versions/{vid}/download` | The content as an attachment, with `X-Kajigger-SHA256`. Audited. |
 | GET | `/rmm/library/{id}/versions/{vid}/entries` | A zip version's entries: `{ items: [{ path, size }], total }` (`limit`, `offset`). |
 | POST | `/rmm/library/{id}/versions/{vid}/virustotal` | Looks the version up again (counts against the VirusTotal quota) -> the `virustotal` object. |
-| GET | `/rmm/library/{id}/devices` | `client_id`, `state` (`present`, `pending`, `failed`), `limit`, `offset`. Rows: `device_id, device_name, client_id, client_name, online, state, version_id, version, error, path, sources[], checked_at, last_used_at, agent_supported, kept_by_policy`. Lists devices whose policy keeps it and devices that reported it; one that has not reported it yet is `pending`. |
+| GET | `/rmm/library/{id}/devices` | `client_id`, `state` (`present`, `pending`, `failed`), `limit`, `offset`. Rows: `device_id, device_name, client_id, client_name, online, state, version_id, version, error, path, sources[], checked_at, last_used_at, agent_supported, kept_by_policy, used_by_configuration`. `used_by_configuration`: a configuration part sent to the device names the file (a wallpaper image); `sources` then includes `configuration`. Lists devices whose policy keeps it and devices that reported it; one that has not reported it yet is `pending`. |
 | POST | `/rmm/library/{id}/send` | `{ device_ids[] }` (at most 500) -> `{ queued, skipped: [{ device_id, device_name, reason }] }`. Queues `library_fetch` for the current version; devices of clients outside the file's scope, agents older than 0.1.38, and unapproved devices are skipped with the reason. |
 | GET | `/rmm/devices/{id}/library` | The device's IT folder and library files as its agent last reported them: `{ supported, configured_folder, folder: { configured, path, state, detail, writable_by_others[] } \| null, files: [{ file_id, name, file_name, version_id, version, current, path, state, error, sources[], checked_at, last_used_at, updated_at }], foreign: [], reported_at }`. `configured_folder` is the folder the server gives the device's client. |
 
@@ -525,9 +525,9 @@ reach devices at once.
 
 Named bundles of Windows settings a technician defines once and policies apply, much as a group policy object holds
 settings of several kinds (design: `docs/plans/configurations.md`; the agent side is section 16 of
-`docs/agent-protocol.md`). A configuration holds 1 to 50 **parts**; each part has a `type` (`wifi`, `browser`,
-`taskbar`) and settings in that type's shape (agent protocol 16.2 to 16.4). A configuration may hold several `wifi`
-parts (one per network) but at most one `browser` and one `taskbar` part. Each configuration is available to all
+`docs/agent-protocol.md`). A configuration holds 1 to 50 **parts**; each part has a `type` and settings in that
+type's shape (agent protocol 16.2 to 16.17; the table below). A configuration may hold several parts of a type
+marked "several" (one per Wi-Fi network, say), and at most one part of any other type. Each configuration is available to all
 clients or to chosen clients; devices of other clients never get it.
 
 Permissions: reading configurations and their device states needs **View devices** (`devices.view`), limited to the
@@ -555,7 +555,7 @@ Row (`GET /rmm/configurations`, and the top of `GET /rmm/configurations/{id}`):
 - A part's `id` is set by the server, unique across all configurations, and stays the same while the part exists;
   a removed part's id is never used again. Agents key everything they hold by it.
 - `types`: the distinct part types, in part order. `label`: a `wifi` part's SSID, otherwise the type's name
-  ("Chrome and Edge", "Taskbar and Start"). `scope` follows from the type (`taskbar` is `user`, the others `machine`).
+  ("Chrome and Edge", "Taskbar and Start", "Registry values", ...). `scope` as the type table above says.
 - `device_class`: `workstation` (default), `server`, or `all`: which devices of the policies that list it get it.
 - `secret_fields`: the secrets the part's type has (`wifi`: `password`); `has_secrets` says which are stored.
   `secret_version` rises whenever the part's secrets change.
@@ -566,10 +566,61 @@ Row (`GET /rmm/configurations`, and the top of `GET /rmm/configurations/{id}`):
   recommended policies. A name may appear once per browser: `HomepageLocation` for Chrome and again
   for Edge is two entries, the same name twice for one browser is refused.
 - `devices`: what devices of the technician's clients last reported, each device counted once by its worst part:
-  `failed`, then `waiting` (`waiting_sign_in`, `waiting_secret`, `removing`, or applied at an older revision), then
+  `failed`, then `waiting` (`waiting_sign_in`, `waiting_secret`, `waiting_download`, `waiting_restart`, `removing`, or
+  applied at an older revision), then
   `applied` (at the current revision, warnings included), then `other` (`not_applicable`). Devices that have not
   reported yet, and the server-side states `pending`, `overridden`, and `unsupported`, are not counted here; the
   configuration's devices list shows them.
+
+| Type | Settings | Scope | Parts |
+|---|---|---|---|
+| `wifi` | Wi-Fi network, 16.2 (secret `password`) | machine | several |
+| `browser` | Chrome and Edge policies, 16.3 | machine | one |
+| `taskbar` | Taskbar and Start, 16.4 | user | one |
+| `time` | time zone and NTP, 16.6 | machine | one |
+| `registry` | registry values, 16.7 | `machine` or `user` (`settings.hive`) | several |
+| `script` | check-and-fix script, 16.8 | `machine` or `user` (`settings.run_as`) | several |
+| `power` | power plan and timeouts, 16.9 | machine | one |
+| `screen_lock` | screen lock and sign-in, 16.10 | machine | one |
+| `wallpaper` | desktop and lock screen image, 16.11 | `user` with `desktop`, else `machine` | one |
+| `local_accounts` | built-in Administrator and Guest, 16.12 | machine | one |
+| `explorer` | File Explorer options, 16.13 | user | one |
+| `hardening` | security hardening switches, 16.14 | machine | one |
+| `restrictions` | device restrictions and privacy, 16.15 | machine | one |
+| `password_policy` | local password and lockout policy, 16.16 | machine | one |
+| `features_services` | Windows features and services, 16.17 | machine | one |
+
+The server applies each section's rules when a part is saved (400 naming the field, `parts[2].settings.values[0].path:
+...`), and in the types from `time` on (stage 2) also these:
+
+- An unknown field is refused, an absent or `null` optional field means "leave it alone" (it is not stored), and a
+  part must set at least one setting.
+- `registry` values are refused at the places 16.7 never writes (IT-Kajigger's own registration, LSA, sign-in
+  hooks, Image File Execution Options, Defender, the firewall policy, the user's classes hive) and at the places a
+  typed configuration writes ("typed places", 16.5): `use the screen_lock type for SOFTWARE\...\InactivityTimeoutSecs`.
+  Paths are compared case-insensitively, as prefixes for keys, with `WOW6432Node` removed.
+- `features_services` refuses the features and services 16.17 never manages (IT-Kajigger's, the ones the agent
+  needs to run and stay connected, patching, the antivirus section's, and `W32Time` and `tzautoupdate`).
+- `time_zone` must be a Windows time zone ID the server knows (the IDs of CLDR's Windows mapping).
+- `script`: `detect` and `fix` are 1 to 65,536 characters each. Scripts are shown to everyone who can read the
+  configuration, as policies' scripts are; they hold no secrets.
+- `hardening.smb1_off` and a `features_services` entry for `SMB1Protocol` share a conflict key, so one configuration
+  cannot hold both.
+- `wallpaper` names files of the file library: `desktop.file` and `lock_screen.file` are `{ file_id }` (the other
+  fields of the agent's shape may be sent back and are dropped). Each file must have a version, be a `.jpg`, `.jpeg`,
+  `.png`, or `.bmp` of at most 50 MiB, and be available to every client the configuration is available to (to all
+  clients when it is): saving the part, or changing the configuration's clients, is refused otherwise. The server
+  fills in the file's current version (`version_id`, `name`, `sha256`, `size`) when it builds each device's policy,
+  so a new version reaches devices without a new revision. A device whose client the file is no longer available to
+  (its scope changed later) does not get the part: it shows `failed` with `the image is not available to this
+  client`. A file a configuration names cannot be deleted from the library (`used_by` kind `configuration`). Devices
+  keep the images with their file library and list them in its report, so the file's devices list shows them
+  (`used_by_configuration`, source `configuration`).
+- A part the agent has not reported yet shows `pending`. A `script` part stays out of the agent's report until it has
+  run at the current revision (16.8), so it is `pending` until then (the configuration's row too, when that is its
+  worst part).
+- Agents get a part only when they announce its type (`config.<type>`); an offline device goes by its last reported
+  agent version. A part the agent cannot apply shows `unsupported`.
 
 Writing parts: `parts: [{ id?, type, settings, secrets?: { password } }]` replaces the whole list, in order. A part
 with an `id` the configuration has keeps its stored secrets unless `secrets` gives new ones, and keeps its settings
@@ -586,7 +637,7 @@ Two parts may not set the same thing (the same SSID, case ignored): 400 names bo
 | DELETE | `/rmm/configurations/{id}` | 409 `InUse` with `used_by` and `overrides` while a policy or device override names it. |
 | GET | `/rmm/configurations/{id}/revisions` | `{ items: [{ revision, parts: [{ id, type, label, settings, secret_changed }], secret_changed, note, changed_at, changed_by_name }], total }`, newest first (the newest 20 are kept). Revisions keep no secrets. |
 | POST | `/rmm/configurations/{id}/revisions/{revision}/restore` | Saves that revision's parts as a new revision -> the row. Parts that still exist keep their stored secrets. A part removed since comes back with a new id; when it needs a secret (a `wifi` part that is not `open`), the restore is refused with 400, since revisions keep no secrets: add that part again with its password instead. |
-| GET | `/rmm/configurations/{id}/devices` | `client_id`, `state` (a group of the device's state: `applied`; `waiting` = `pending`, `waiting_sign_in`, `waiting_secret`, `removing`; `failed`; `other` = `not_applicable`, `overridden`, `unsupported`), `q` (device name), `limit`, `offset`. One row per device: `device_id, device_name, client_id, client_name, online, state, detail, revision, parts[], sources[], agent_supported`. `state` is its worst part's (failed, then waiting, then applied, then the others) and `detail` that part's, after its label when the configuration has several parts; `revision` is the lowest revision a part reported. `parts: [{ part_id, type, label, state, detail, revision, warnings[], keys[], users[], applied_at, checked_at, drift_corrections, last_drift_at, skipped_keys[], overridden_by[] }]`. Lists devices whose effective policy applies it (unreported parts as `pending`; a part skipped entirely as `overridden` with `detail` naming the stronger configuration; too old an agent as `unsupported`) and devices still reporting a part of it (`removing`, also for a part removed from the configuration). `sources`: `[{ kind: "policy", policy_id, policy_name } \| { kind: "device" }]`. |
+| GET | `/rmm/configurations/{id}/devices` | `client_id`, `state` (a group of the device's state: `applied`; `waiting` = `pending`, `waiting_sign_in`, `waiting_secret`, `waiting_download`, `waiting_restart`, `removing`; `failed`; `other` = `not_applicable`, `overridden`, `unsupported`), `q` (device name), `limit`, `offset`. One row per device: `device_id, device_name, client_id, client_name, online, state, detail, revision, parts[], sources[], agent_supported`. `state` is its worst part's (failed, then waiting, then applied, then the others) and `detail` that part's, after its label when the configuration has several parts; `revision` is the lowest revision a part reported. `parts: [{ part_id, type, label, state, detail, revision, warnings[], keys[], users[], applied_at, checked_at, drift_corrections, last_drift_at, skipped_keys[], overridden_by[] }]`. Lists devices whose effective policy applies it (unreported parts as `pending`; a part skipped entirely as `overridden` with `detail` naming the stronger configuration; too old an agent as `unsupported`) and devices still reporting a part of it (`removing`, also for a part removed from the configuration). `sources`: `[{ kind: "policy", policy_id, policy_name } \| { kind: "device" }]`. |
 | POST | `/rmm/configurations/{id}/retry` | `{ device_ids[] }` (at most 500; empty = every device of the configuration in the technician's clients with a failing part) -> `{ sent, skipped: [{ device_id, device_name, reason }] }`. Sends `configurations_retry` naming the configuration's part ids to online agents. |
 | POST | `/rmm/configurations/{id}/policies` | `{ policy_id }`: appends the configuration to the policy's `configurations` list (item `id` `cfg-<configuration id>`, the same in every policy, so a stronger policy can cancel it with that `id` and `disabled: true`) -> `{ used_by }`. 409 when the policy already lists it (an item with `disabled: true` is switched back on instead). |
 | DELETE | `/rmm/configurations/{id}/policies/{policy_id}` | Removes the policy's items naming it -> `{ used_by }`. |

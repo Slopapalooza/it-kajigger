@@ -3,12 +3,17 @@
 // named bundle of parts of different types (Wi-Fi networks, Chrome and Edge, Taskbar and Start); policies and device
 // overrides attach whole bundles.
 import { useQuery } from "@tanstack/react-query";
-import { AppWindow, LayoutPanelLeft, Wifi, type LucideIcon } from "lucide-react";
+import {
+  AppWindow, Ban, BatteryCharging, Clock, FileCode, FolderOpen, Image, KeyRound, LayoutPanelLeft, ListTree, Lock, Puzzle, ShieldCheck, UserCog, Wifi, type LucideIcon,
+} from "lucide-react";
+import { EXPLORER, HARDENING, PASSWORD_FIELDS, POWER_FIELDS, RESTRICTIONS } from "./configCatalog";
 import type { Tone } from "@/components/ui";
 import { api, type List } from "./api";
 import { useCanEdit, useUser } from "./scope";
 
-export type ConfigType = "wifi" | "browser" | "taskbar";
+export type ConfigType =
+  | "wifi" | "browser" | "taskbar" | "explorer" | "wallpaper" | "time" | "power" | "screen_lock" | "local_accounts" | "password_policy"
+  | "hardening" | "restrictions" | "features_services" | "registry" | "script";
 export type ConfigScope = "machine" | "user";
 export type ConfigDeviceClass = "workstation" | "server" | "all";
 
@@ -92,33 +97,98 @@ export const CONFIG_AGENT = "0.1.44";
 
 // ---------------------------------------------------------------- the catalog
 
+/** The headings the editor groups its sections under, in order. */
+export const CONFIG_GROUPS = ["Network", "Apps and browsers", "User experience", "Device", "Security", "Advanced"] as const;
+export type ConfigGroup = (typeof CONFIG_GROUPS)[number];
+
 /**
  * The part types, in the order the editor lists them. `label` names one part, `section` the editor section, `short` a
- * chip. `multiple`: a bundle may hold several parts of the type (Wi-Fi networks), otherwise at most one.
+ * chip. `multiple`: a bundle may hold several parts of the type (Wi-Fi networks), otherwise at most one. `scope` is
+ * the usual one; registry values, scripts, and wallpaper decide it from their settings (agent protocol 16.5).
  */
 export const CONFIG_TYPES: Record<ConfigType, {
-  label: string; section: string; short: string; icon: LucideIcon; scope: ConfigScope; multiple: boolean; blurb: string;
+  label: string; section: string; short: string; icon: LucideIcon; scope: ConfigScope; multiple: boolean; blurb: string; group: ConfigGroup;
 }> = {
   wifi: {
-    label: "Wi-Fi network", section: "Wi-Fi networks", short: "Wi-Fi", icon: Wifi, scope: "machine", multiple: true,
+    label: "Wi-Fi network", section: "Wi-Fi networks", short: "Wi-Fi", icon: Wifi, scope: "machine", multiple: true, group: "Network",
     blurb: "Networks every user of the device connects to, each with its password.",
   },
   browser: {
-    label: "Chrome and Edge", section: "Chrome and Edge", short: "Chrome and Edge", icon: AppWindow, scope: "machine", multiple: false,
+    label: "Chrome and Edge", section: "Chrome and Edge", short: "Chrome and Edge", icon: AppWindow, scope: "machine", multiple: false, group: "Apps and browsers",
     blurb: "Browser policies: homepage, extensions, password manager, and more.",
   },
   taskbar: {
-    label: "Taskbar and Start", section: "Taskbar and Start", short: "Taskbar", icon: LayoutPanelLeft, scope: "user", multiple: false,
+    label: "Taskbar and Start", section: "Taskbar and Start", short: "Taskbar", icon: LayoutPanelLeft, scope: "user", multiple: false, group: "User experience",
     blurb: "Start on the left, Search, Task View, and Widgets, for each user.",
+  },
+  explorer: {
+    label: "File Explorer", section: "File Explorer", short: "Explorer", icon: FolderOpen, scope: "user", multiple: false, group: "User experience",
+    blurb: "File name extensions, the right-click menu, where File Explorer opens, the navigation pane, and desktop icons, for each user.",
+  },
+  wallpaper: {
+    label: "Wallpaper and lock screen", section: "Wallpaper and lock screen", short: "Wallpaper", icon: Image, scope: "user", multiple: false, group: "User experience",
+    blurb: "A desktop background for each user and a lock screen image for the device, from the file library.",
+  },
+  time: {
+    label: "Time and time zone", section: "Time and time zone", short: "Time", icon: Clock, scope: "machine", multiple: false, group: "Device",
+    blurb: "The time zone, automatic time zone, and the time servers the clock follows.",
+  },
+  power: {
+    label: "Power and sleep", section: "Power and sleep", short: "Power", icon: BatteryCharging, scope: "machine", multiple: false, group: "Device",
+    blurb: "The power plan, when the display and the device sleep, and what the lid and power button do.",
+  },
+  screen_lock: {
+    label: "Screen lock and sign-in", section: "Screen lock and sign-in", short: "Screen lock", icon: Lock, scope: "machine", multiple: false, group: "Device",
+    blurb: "Lock after inactivity, a notice before sign-in, the last user's name, and Ctrl+Alt+Del.",
+  },
+  local_accounts: {
+    label: "Local accounts", section: "Local accounts", short: "Accounts", icon: UserCog, scope: "machine", multiple: false, group: "Device",
+    blurb: "Rename or turn off the built-in Administrator, and turn off Guest.",
+  },
+  password_policy: {
+    label: "Password and lockout policy", section: "Password and lockout policy", short: "Passwords", icon: KeyRound, scope: "machine", multiple: false, group: "Device",
+    blurb: "Length, age, history, and complexity of local account passwords, and when accounts lock.",
+  },
+  hardening: {
+    label: "Security hardening", section: "Security hardening", short: "Hardening", icon: ShieldCheck, scope: "machine", multiple: false, group: "Security",
+    blurb: "Old protocols off, SMB signing, LSA protection, AutoRun off, and PowerShell logging.",
+  },
+  restrictions: {
+    label: "Restrictions and privacy", section: "Restrictions and privacy", short: "Restrictions", icon: Ban, scope: "machine", multiple: false, group: "Security",
+    blurb: "USB storage, the camera, Microsoft accounts, consumer features, diagnostic data, and location.",
+  },
+  features_services: {
+    label: "Features and services", section: "Features and services", short: "Features", icon: Puzzle, scope: "machine", multiple: false, group: "Security",
+    blurb: "Windows optional features on or off, and how services start.",
+  },
+  registry: {
+    label: "Registry values", section: "Registry values", short: "Registry", icon: ListTree, scope: "machine", multiple: true, group: "Advanced",
+    blurb: "Values to set or delete, for the device or for each user, for what the other sections do not cover.",
+  },
+  script: {
+    label: "Check and fix script", section: "Check and fix scripts", short: "Scripts", icon: FileCode, scope: "machine", multiple: true, group: "Advanced",
+    blurb: "A PowerShell check that runs every hour or day, and a fix that runs only when the check fails.",
   },
 };
 export const CONFIG_TYPE_ORDER = Object.keys(CONFIG_TYPES) as ConfigType[];
 export const typeLabel = (t: string) => CONFIG_TYPES[t as ConfigType]?.label ?? t;
 export const typeIcon = (t: string): LucideIcon => CONFIG_TYPES[t as ConfigType]?.icon ?? AppWindow;
 
-/** A part in words: a Wi-Fi network by its name, the others by their type. */
+/** The first `# comment` line of a script, as its name. */
+export function scriptTitle(code: string | null | undefined): string {
+  const first = (code ?? "").split(/\r?\n/).map((l) => l.trim()).find((l) => l);
+  return first?.startsWith("#") ? first.replace(/^#+\s*/, "").slice(0, 80) : "";
+}
+
+/** A part in words: a Wi-Fi network by its name, registry values by their first key, a script by its first comment, others by type. */
 export function partLabel(type: string, settings: Record<string, any> | null | undefined): string {
   if (type === "wifi" && settings?.ssid) return String(settings.ssid);
+  if (type === "registry" && settings?.values?.length) {
+    const first = settings.values[0];
+    const more = settings.values.length > 1 ? ` and ${settings.values.length - 1} more` : "";
+    return `${settings.hive === "user" ? "HKCU" : "HKLM"}\\${first.path}${first.name ? `\\${first.name}` : ""}${more}`;
+  }
+  if (type === "script") return scriptTitle(settings?.detect) || typeLabel(type);
   return typeLabel(type);
 }
 
@@ -134,6 +204,8 @@ export const CONFIG_STATE: Record<string, { label: string; tone: Tone; help: str
   applied: { label: "Applied", tone: "green", help: "In place on the device." },
   waiting_sign_in: { label: "Waits for sign-in", tone: "blue", help: "Applied for the users signed in; the others get it at their next sign-in." },
   waiting_secret: { label: "Waits for the server", tone: "blue", help: "The agent needs the password from the server and tries again when it is connected." },
+  waiting_download: { label: "Downloading", tone: "blue", help: "A file from the library is on its way to the device." },
+  waiting_restart: { label: "Waits for a restart", tone: "blue", help: "Windows applies the change at the next restart. The agent never restarts a device for a configuration." },
   removing: { label: "Removing", tone: "blue", help: "No longer applied; the agent is undoing what it set." },
   failed: { label: "Failed", tone: "red", help: "The agent tried and could not apply it." },
   not_applicable: { label: "Not applicable", tone: "gray", help: "It does not apply to this device." },
@@ -146,7 +218,9 @@ export const stateOf = (s: string | null | undefined) => CONFIG_STATE[s ?? "pend
  * States from the one that most needs a technician to the least, for a bundle's state from its parts' states: one
  * failed part fails the bundle; an applied part outranks one that does not apply to the device.
  */
-const STATE_ORDER = ["failed", "unsupported", "waiting_secret", "pending", "removing", "waiting_sign_in", "applied", "overridden", "not_applicable"];
+const STATE_ORDER = [
+  "failed", "unsupported", "waiting_secret", "waiting_download", "waiting_restart", "pending", "removing", "waiting_sign_in", "applied", "overridden", "not_applicable",
+];
 export function worstState(states: (string | null | undefined)[]): string {
   let best = "";
   let rank = Infinity;
@@ -159,7 +233,7 @@ export function worstState(states: (string | null | undefined)[]): string {
   return best || "pending";
 }
 /** Device states grouped as the counts are: `waiting` covers pending, sign-in, server, and removing. */
-export const isWaiting = (s: string) => ["pending", "waiting_sign_in", "waiting_secret", "removing"].includes(s);
+export const isWaiting = (s: string) => ["pending", "waiting_sign_in", "waiting_secret", "waiting_download", "waiting_restart", "removing"].includes(s);
 
 // ---------------------------------------------------------------- hooks
 
@@ -404,7 +478,17 @@ export function summarize(type: string, s: Record<string, any> | null | undefine
     const vals = Object.entries(s.values ?? {}) as [string, TaskbarValue][];
     return vals.map(([k, v]) => `${taskbarLabel(k)}: ${taskbarValueLabel(k, v.value)}${v.mode === "enforce" ? " (enforced)" : ""}`).join(" · ") || "Nothing set";
   }
-  return "";
+  const count = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+  const set = (o: Record<string, any> | null | undefined) => Object.values(o ?? {}).filter((v) => v !== null && v !== undefined).length;
+  if (type === "explorer") return count(Object.keys(s.values ?? {}).length, "setting");
+  if (type === "registry") return `${s.hive === "user" ? "Each user" : "The device"} · ${count((s.values ?? []).length, "value")}`;
+  if (type === "script") return `${s.run_as === "user" ? "As each signed-in user" : "As SYSTEM"} · ${s.check === "daily" ? "daily" : "hourly"}${s.fix ? " · fixes" : " · reports only"}`;
+  if (type === "features_services") return [s.features?.length ? count(s.features.length, "feature") : "", s.services?.length ? count(s.services.length, "service") : ""].filter(Boolean).join(" · ");
+  if (type === "wallpaper") return [s.desktop ? "Desktop" : "", s.lock_screen ? "Lock screen" : ""].filter(Boolean).join(" and ");
+  if (type === "time") return [s.time_zone ?? (s.automatic_time_zone === true ? "Automatic time zone" : ""), s.ntp ? count(s.ntp.servers?.length ?? 0, "time server") : ""].filter(Boolean).join(" · ");
+  if (type === "power") return count(set(s) - (s.ac ? 1 : 0) - (s.dc ? 1 : 0) + set(s.ac) + set(s.dc), "setting");
+  if (type === "local_accounts") return count(set(s.administrator) + set(s.guest), "setting");
+  return count(set(s), "setting");
 }
 
 /** A conflict key in words: "Chrome: HomepageLocation", "Search on the taskbar", "Wi-Fi network acme". */
@@ -415,5 +499,24 @@ export function keyLabel(key: string): string {
   if (kind === "edge") return `Edge: ${tail}`;
   if (kind === "taskbar") return taskbarLabel(tail);
   if (kind === "wifi") return `Wi-Fi network ${tail}`;
+  const from = (list: { key: string; label: string }[], k: string) => list.find((x) => x.key === k)?.label ?? k;
+  if (kind === "explorer") return `File Explorer: ${from(EXPLORER, tail)}`;
+  if (kind === "hardening") return from(HARDENING, tail);
+  if (kind === "restrictions") return from(RESTRICTIONS, tail);
+  if (kind === "password") return `Password policy: ${from(PASSWORD_FIELDS, tail)}`;
+  if (kind === "feature") return tail === "smb1protocol" ? "SMB1" : `Feature ${tail}`;
+  if (kind === "service") return `Service ${tail}`;
+  if (kind === "time") return tail === "ntp" ? "Time servers" : "Time zone";
+  if (kind === "power") {
+    if (tail === "plan") return "Power plan";
+    if (tail === "hibernate") return "Hibernation";
+    const [side, field] = tail.split(".");
+    return `${from(POWER_FIELDS, field ?? "")} (${side === "dc" ? "on battery" : "plugged in"})`;
+  }
+  if (kind === "screen_lock") return ({ inactivity: "Lock after inactivity", banner: "Notice before sign-in", hide_last_user: "Last user's name", ctrl_alt_del: "Ctrl+Alt+Del" } as Record<string, string>)[tail] ?? tail;
+  if (kind === "wallpaper") return tail === "desktop" ? "Desktop background" : "Lock screen image";
+  if (kind === "accounts") return ({ "administrator.name": "Administrator's name", "administrator.disabled": "Administrator account", "guest.disabled": "Guest account" } as Record<string, string>)[tail] ?? tail;
+  if (kind === "registry") return rest.slice(1).join(":").replace("|", "\\") || tail;
+  if (kind === "script") return "Check and fix script";
   return key;
 }

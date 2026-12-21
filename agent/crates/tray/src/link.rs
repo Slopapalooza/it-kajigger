@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use kajigger_common::traylink::{
     decode, read_frame, write_frame, AgentToTray, PrintersAnswer, TrayToAgent, CLIENT_ACCESS, FEATURE_PRINTERS,
-    FEATURE_SETTINGS,
+    FEATURE_SETTINGS, FEATURE_WALLPAPER,
     PIPE_NAME, SERVICE_OWNER_SID,
 };
 use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, INVALID_HANDLE_VALUE};
@@ -176,6 +176,38 @@ fn connect(name: &str) -> io::Result<File> {
 
 /// Tells the windows of this session that settings changed (protocol section 16.21): first with `TraySettings`, which
 /// the taskbar reads, then with no parameter. Each window gets at most 2 seconds, and hung ones are skipped.
+/// Sets the desktop wallpaper the user's own registry names (protocol section 16.11). The path is read here, in the
+/// user's session, never taken from the link.
+fn set_wallpaper_from_registry() {
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SystemParametersInfoW, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SPI_SETDESKWALLPAPER,
+    };
+    let key = wide("Control Panel\\Desktop");
+    let name = wide("Wallpaper");
+    let mut buf = vec![0u16; 1024];
+    let mut bytes = (buf.len() * 2) as u32;
+    // SAFETY: the buffer is `bytes` long; the strings are NUL-terminated and live until the call returns.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut bytes,
+        )
+    };
+    if status != 0 || buf[0] == 0 {
+        return;
+    }
+    // SAFETY: `buf` holds a NUL-terminated path; Windows copies it.
+    unsafe {
+        SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, buf.as_mut_ptr().cast(), SPIF_UPDATEINIFILE | SPIF_SENDCHANGE);
+    }
+}
+
 fn broadcast_settings_change() {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
@@ -197,17 +229,26 @@ pub fn session(name: &str) -> io::Result<()> {
         &mut pipe,
         &TrayToAgent::Hello {
             version: kajigger_common::AGENT_VERSION.to_string(),
-            features: vec![FEATURE_PRINTERS.to_string(), FEATURE_SETTINGS.to_string()],
+            features: vec![
+                FEATURE_PRINTERS.to_string(),
+                FEATURE_SETTINGS.to_string(),
+                FEATURE_WALLPAPER.to_string(),
+            ],
         },
     )?;
     loop {
         let body = read_frame(&mut pipe)?;
         let request = match decode::<AgentToTray>(&body) {
             Ok(AgentToTray::PrintersRequest(r)) => r,
-            Ok(AgentToTray::SettingsChanged) => {
+            Ok(AgentToTray::SettingsChanged { wallpaper }) => {
                 if ENABLED.load(Ordering::Relaxed) {
                     // On a thread of its own: a hung window must not hold up the link.
-                    std::thread::spawn(broadcast_settings_change);
+                    std::thread::spawn(move || {
+                        if wallpaper {
+                            set_wallpaper_from_registry();
+                        }
+                        broadcast_settings_change();
+                    });
                 }
                 continue;
             }
@@ -326,7 +367,7 @@ mod tests {
         match decode::<TrayToAgent>(&service.read()).expect("hello") {
             TrayToAgent::Hello { version, features } => {
                 assert_eq!(version, kajigger_common::AGENT_VERSION);
-                assert_eq!(features, vec![FEATURE_PRINTERS.to_string(), FEATURE_SETTINGS.to_string()]);
+                assert_eq!(features, vec![FEATURE_PRINTERS.to_string(), FEATURE_SETTINGS.to_string(), FEATURE_WALLPAPER.to_string()]);
             }
             other => panic!("{other:?}"),
         }

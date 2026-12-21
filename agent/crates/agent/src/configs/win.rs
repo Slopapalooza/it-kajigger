@@ -17,12 +17,18 @@ use windows_sys::Win32::Foundation::{
 use winreg::enums::*;
 use winreg::{RegKey, RegValue};
 
-use super::sys::{Hive, Profile, RegData, System, WlanError, DEFAULT_MOUNT};
+use serde_json::Value;
+
+use super::sys::{Account, Hive, Place, PowerCaps, Profile, RegData, System, WlanError, CLASSES_SUFFIX, DEFAULT_MOUNT};
+use super::win2;
 use crate::platform::win::wide;
 
 const PROFILE_LIST: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList";
 
-pub struct Windows;
+pub struct Windows {
+    /// The agent's private scratch folder (security policy files, 16.16).
+    pub tmp: std::path::PathBuf,
+}
 
 fn not_found(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32)
@@ -143,7 +149,7 @@ fn walk_user_key(user: &str, path: &str, access: u32, create: bool) -> io::Resul
 }
 
 /// `DOMAIN\name` of a SID in text form.
-fn account_name(sid: &str) -> Option<String> {
+pub(super) fn account_name(sid: &str) -> Option<String> {
     use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
     use windows_sys::Win32::Security::{LookupAccountSidW, PSID, SID_NAME_USE};
     let w = wide(sid);
@@ -292,11 +298,27 @@ impl System for Windows {
         if info.sub_keys > 0 || info.values > 0 {
             return Ok(());
         }
-        let (root, full) = root_and_path(hive, path);
-        match root.delete_subkey_with_flags(&full, KEY_WOW64_64KEY) {
+        let result = match (hive, path.rsplit_once('\\')) {
+            // In a user's hive the parent is opened the safe way and the key deleted from it.
+            (Hive::User(_), Some((parent, last))) => match open(hive, parent, KEY_READ | KEY_WRITE)? {
+                Some(p) => p.delete_subkey_with_flags(last, KEY_WOW64_64KEY),
+                None => return Ok(()),
+            },
+            (Hive::User(_), None) => return Ok(()),
+            (Hive::Machine, _) => {
+                let (root, full) = root_and_path(hive, path);
+                root.delete_subkey_with_flags(&full, KEY_WOW64_64KEY)
+            }
+        };
+        match result {
             Err(e) if not_found(&e) => Ok(()),
             r => r,
         }
+    }
+
+    fn reg_subkeys(&self, hive: &Hive, path: &str) -> io::Result<Option<Vec<String>>> {
+        let Some(key) = open(hive, path, KEY_READ)? else { return Ok(None) };
+        Ok(Some(key.enum_keys().filter_map(Result::ok).collect()))
     }
 
     fn profiles(&self) -> io::Result<Vec<Profile>> {
@@ -324,6 +346,10 @@ impl System for Windows {
     }
 
     fn hive_loaded(&self, sid: &str) -> bool {
+        if let Some(base) = sid.strip_suffix(CLASSES_SUFFIX) {
+            return super::sys::is_user_sid(base)
+                && RegKey::predef(HKEY_USERS).open_subkey_with_flags(sid, KEY_READ).is_ok();
+        }
         super::sys::is_user_sid(sid)
             && RegKey::predef(HKEY_USERS)
                 .open_subkey_with_flags(format!(r"{sid}\Software"), KEY_READ)
@@ -401,6 +427,91 @@ impl System for Windows {
                 )
                 .and_then(|k| k.query_info())
                 .is_ok_and(|i| i.sub_keys > 0)
+    }
+
+    fn ad_joined(&self) -> bool {
+        win2::ad_joined()
+    }
+
+    fn domain_controller(&self) -> bool {
+        win2::domain_controller()
+    }
+
+    fn edition(&self) -> String {
+        win2::edition()
+    }
+
+    fn boot_time(&self) -> i64 {
+        win2::boot_time()
+    }
+
+    fn place_read(&self, place: &Place) -> io::Result<Option<Value>> {
+        win2::place_read(place, &self.tmp)
+    }
+
+    fn place_write(&self, place: &Place, value: &Value) -> io::Result<bool> {
+        // The never-managed lists hold here too, whatever the engine asks for (16.17).
+        let refused = match place {
+            Place::Service { name } => kajigger_common::configs::service_refused(name),
+            Place::Feature { name } => kajigger_common::configs::feature_refused(name),
+            _ => None,
+        };
+        if let Some(why) = refused {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, why));
+        }
+        win2::place_write(place, value, &self.tmp)
+    }
+
+    fn service_control(&self, name: &str, start: bool) -> io::Result<()> {
+        if kajigger_common::configs::service_refused(name).is_some() && !name.eq_ignore_ascii_case("W32Time") {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "this service is never managed here"));
+        }
+        win2::service_control(name, start)
+    }
+
+    fn time_resync(&self) -> io::Result<()> {
+        win2::time_resync()
+    }
+
+    fn sntp_offset(&self, server: &str) -> io::Result<f64> {
+        win2::sntp_offset(server)
+    }
+
+    fn power_caps(&self) -> PowerCaps {
+        win2::power_caps()
+    }
+
+    fn power_scheme_exists(&self, guid: &str) -> bool {
+        win2::power_scheme_exists(guid)
+    }
+
+    fn account(&self, rid: u32) -> io::Result<Option<Account>> {
+        win2::account(rid)
+    }
+
+    fn name_taken(&self, name: &str) -> io::Result<bool> {
+        win2::name_taken(name)
+    }
+
+    fn other_admins(&self) -> io::Result<usize> {
+        win2::other_admins()
+    }
+
+    fn microsoft_accounts(&self) -> io::Result<Vec<String>> {
+        win2::microsoft_accounts()
+    }
+
+    fn signed_in(&self) -> Vec<(u32, String)> {
+        use crate::platform::win;
+        let mut out: Vec<(u32, String)> = Vec::new();
+        for s in win::user_sessions().into_iter().filter(|s| s.active) {
+            let Ok(token) = win::user_token(s.id) else { continue };
+            let Ok(sid) = win::token_user_sid(token.raw()) else { continue };
+            if super::sys::is_user_sid(&sid) && !out.iter().any(|(_, x)| *x == sid) {
+                out.push((s.id, sid));
+            }
+        }
+        out
     }
 
     fn wlan_interfaces(&self) -> Result<Vec<String>, WlanError> {
@@ -655,7 +766,7 @@ mod tests {
     #[test]
     fn reading_is_harmless_on_this_machine() {
         // Reads only: the build number, the join state, the profile list.
-        let w = Windows;
+        let w = Windows { tmp: std::env::temp_dir() };
         assert!(w.windows_build() > 0);
         let _ = w.joined();
         assert!(w.profiles().is_ok());
@@ -664,7 +775,7 @@ mod tests {
     #[test]
     fn user_keys_are_walked_without_following_links() {
         // Reads only: opens a key that exists in every loaded user hive, one step at a time.
-        let w = Windows;
+        let w = Windows { tmp: std::env::temp_dir() };
         for p in w.profiles().unwrap_or_default() {
             if w.hive_loaded(&p.sid) {
                 let key = open(&Hive::User(p.sid.clone()), r"Software\Microsoft\Windows\CurrentVersion", KEY_READ);

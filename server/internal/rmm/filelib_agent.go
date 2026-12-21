@@ -522,6 +522,12 @@ func (m *module) ingestLibrary(ctx context.Context, c *agentConn, data json.RawM
 	report, _ := json.Marshal(map[string]any{"folder": folder, "foreign": foreign})
 	var deviceName string
 	_ = m.a.DB.QueryRow(ctx, `select coalesce(display_name, hostname) from devices where id = $1`, c.deviceID).Scan(&deviceName)
+	// Images the device's configurations name (16.11) are library files too: the agent lists them here, and they are
+	// in the device's scope while a part sent to it names them.
+	var cfgFiles map[int64]bool
+	if ep, err := m.cachedPolicy(ctx, c.deviceID); err == nil {
+		cfgFiles = ep.configFileIDs()
+	}
 	return pgx.BeginFunc(ctx, m.a.DB, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `update devices set library_report = $2::text::jsonb, library_reported_at = now() where id = $1`,
 			c.deviceID, string(report)); err != nil {
@@ -539,15 +545,18 @@ func (m *module) ingestLibrary(ctx context.Context, c *agentConn, data json.RawM
 					sources = append(sources, s)
 				}
 			}
+			if cfgFiles[f.FileID] {
+				sources = append(sources, "configuration")
+			}
 			tag, err := tx.Exec(ctx, `insert into device_library_files(device_id, file_id, version_id, path, state, error, sources, checked_at, last_used_at)
 				select $1, $2, nullif($3, 0), nullif($4, ''), $5, nullif($6, ''), $7, $8::text::timestamptz, $9::text::timestamptz
-				where exists(select 1 from library_files lf where lf.id = $2 and (lf.all_clients or exists(select 1 from library_file_clients lc
+				where exists(select 1 from library_files lf where lf.id = $2 and ($10 or lf.all_clients or exists(select 1 from library_file_clients lc
 					join devices d on d.client_id = lc.client_id where lc.file_id = lf.id and d.id = $1)))
 				on conflict (device_id, file_id) do update set version_id = excluded.version_id, path = excluded.path, state = excluded.state,
 					error = excluded.error, sources = excluded.sources, checked_at = excluded.checked_at, last_used_at = excluded.last_used_at,
 					updated_at = now()`,
 				c.deviceID, f.FileID, f.VersionID, truncate(f.Path, 1000), f.State, truncate(f.Error, 2000), sources,
-				validTimestamp(f.CheckedAt), validTimestamp(f.LastUsedAt))
+				validTimestamp(f.CheckedAt), validTimestamp(f.LastUsedAt), cfgFiles[f.FileID])
 			if err != nil {
 				return err
 			}
@@ -660,14 +669,16 @@ func (m *module) libraryFileDevices(w http.ResponseWriter, r *http.Request) erro
 		did, _ := row["device_id"].(int64)
 		reported := row["reported"] == true
 		keeps := false
+		usedByConfig := false
 		if ep, err := m.cachedPolicy(ctx, did); err == nil {
 			for _, f := range ep.Cfg.Files {
 				if f.FileID == id && !f.Disabled {
 					keeps = true
 				}
 			}
+			usedByConfig = ep.configFileIDs()[id]
 		}
-		if !reported && !keeps {
+		if !reported && !keeps && !usedByConfig {
 			continue
 		}
 		state, _ := row["state"].(string)
@@ -686,6 +697,7 @@ func (m *module) libraryFileDevices(w http.ResponseWriter, r *http.Request) erro
 		row["online"] = m.hub.online(did)
 		row["state"] = state
 		row["kept_by_policy"] = keeps
+		row["used_by_configuration"] = usedByConfig
 		delete(row, "reported")
 		delete(row, "agent_version")
 		items = append(items, row)

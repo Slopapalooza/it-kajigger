@@ -542,6 +542,7 @@ pub fn writable_by_others(it_folder: &Path, skip: &[PathBuf], limit: usize) -> V
 pub fn own_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     lower == super::rules::STAGING_DIR
+        || lower == super::CONFIG_DIR
         || (lower.starts_with("~itkj-") && lower.ends_with(".old"))
         || (lower.starts_with('.') && (lower.contains(".itkj-new-") || lower.contains(".itkj-old-")))
 }

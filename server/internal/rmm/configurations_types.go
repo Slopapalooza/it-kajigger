@@ -1,7 +1,8 @@
 package rmm
 
-// Configuration types (docs/agent-protocol.md sections 16.2 to 16.4): what each type's settings and secrets look like,
-// how they are checked and normalized, and which conflict keys each one claims. The agent checks the same rules again.
+// Configuration types (docs/agent-protocol.md sections 16.2 to 16.4; stage 2 in configurations_types2.go): what each
+// type's settings and secrets look like, how they are checked and normalized, and which conflict keys each one claims.
+// The agent checks the same rules again.
 
 import (
 	"bytes"
@@ -17,13 +18,20 @@ import (
 // configMinAgent is the first agent version with configurations (capability "configurations" and the three types).
 const configMinAgent = "0.1.44"
 
+// configStage2MinAgent is the first agent version assumed to apply the stage 2 types while its device is offline (a
+// connected agent says per type, with its config.<type> capabilities).
+const configStage2MinAgent = configMinAgent
+
 // cfgType describes one part type of a configuration bundle.
 type cfgType struct {
 	Name     string
 	Label    string
-	Scope    string   // machine | user
+	Scope    string   // machine | user, when scopeOf does not decide it from the settings
 	Secrets  []string // the secret fields the type has
 	Multiple bool     // a bundle may hold several parts of the type (Wi-Fi networks); others at most one
+	Stage2   bool     // a stage 2 type (16.5): offline devices need configStage2MinAgent
+	// scopeOf decides the scope from the settings, for types whose scope depends on them (registry hive, script run_as).
+	scopeOf func(settings map[string]any) string
 	// normalize checks settings and returns them in their stored shape (defaults filled in, unknown fields refused).
 	normalize func(raw json.RawMessage) (map[string]any, error)
 	// keys lists the conflict keys a configuration with these (normalized) settings claims, in their given case.
@@ -434,6 +442,26 @@ func partLabel(typ string, settings map[string]any) string {
 		return t.Label
 	}
 	return typ
+}
+
+// partScope is a part's scope: fixed per type, or decided by its settings.
+func partScope(typ string, settings map[string]any) string {
+	t := cfgTypes[typ]
+	if t == nil {
+		return ""
+	}
+	if t.scopeOf != nil {
+		return t.scopeOf(settings)
+	}
+	return t.Scope
+}
+
+// minAgentFor is the agent version an offline device needs for a type.
+func minAgentFor(typ string) string {
+	if t := cfgTypes[typ]; t != nil && t.Stage2 {
+		return configStage2MinAgent
+	}
+	return configMinAgent
 }
 
 // conflictKeys lists the conflict keys of stored settings.

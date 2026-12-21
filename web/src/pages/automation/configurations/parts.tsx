@@ -67,9 +67,9 @@ export function UsersList({ users }: { users: ConfigUserState[] | null | undefin
   );
 }
 
-/** Settings with a state of their own (failed or contested); applied ones are not repeated. */
+/** Settings with a state of their own (failed, contested, or not applicable here); applied ones are not repeated. */
 export function KeysList({ keys }: { keys: ConfigKeyState[] | null | undefined }) {
-  const shown = (keys ?? []).filter((k) => k.state !== "applied" && k.state !== "not_applicable");
+  const shown = (keys ?? []).filter((k) => k.state !== "applied");
   if (!shown.length) return null;
   return (
     <ul className="mt-1.5 space-y-1">
@@ -118,12 +118,14 @@ export function SourcesText({ sources }: { sources: ConfigSource[] | null | unde
 export const driftText = (n: number) => (n > 0 ? `${plural(n, "correction")} after something changed it` : "");
 
 /** What a bundle holds, as one chip per part type ("Wi-Fi (2)", "Chrome and Edge", "Taskbar"). */
-export function TypeChips({ parts, className }: { parts: { type: string }[] | null | undefined; className?: string }) {
+export function TypeChips({ parts, className, max = 4 }: { parts: { type: string }[] | null | undefined; className?: string; max?: number }) {
   const counts = CONFIG_TYPE_ORDER.map((t) => ({ t, n: (parts ?? []).filter((p) => p.type === t).length })).filter((x) => x.n > 0);
   if (!counts.length) return <span className="text-[12px] text-ink-400">Nothing configured</span>;
+  const shown = counts.length > max ? counts.slice(0, max - 1) : counts;
+  const rest = counts.slice(shown.length);
   return (
     <span className={cx("inline-flex flex-wrap gap-1", className)}>
-      {counts.map(({ t, n }) => {
+      {shown.map(({ t, n }) => {
         const Icon = typeIcon(t);
         return (
           <span key={t} className="inline-flex items-center gap-1 rounded-md bg-ink-100 px-1.5 py-0.5 text-[11.5px] font-medium text-ink-700">
@@ -132,6 +134,11 @@ export function TypeChips({ parts, className }: { parts: { type: string }[] | nu
           </span>
         );
       })}
+      {rest.length > 0 && (
+        <Tooltip content={rest.map(({ t }) => CONFIG_TYPES[t as ConfigType].section).join(", ")}>
+          <span className="inline-flex items-center rounded-md bg-ink-100 px-1.5 py-0.5 text-[11.5px] font-medium text-ink-600">+{rest.length} more</span>
+        </Tooltip>
+      )}
     </span>
   );
 }

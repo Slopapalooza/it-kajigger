@@ -14,11 +14,13 @@ use kajigger_common::configs::{
     PolicyValue, SecretText, TaskbarMode, TaskbarSetting, TaskbarSettings, UserReport, WifiSettings,
     MAX_DETAIL_CHARS, MAX_REPORT_KEYS, MAX_REPORT_USERS, MAX_WARNINGS, MAX_WARNING_CHARS,
 };
+
+use super::desires::{self, Files};
 use kajigger_common::protocol::Severity;
 use kajigger_common::validate::clean_text;
 
-use super::ledger::{Backoff, DriftMark, ItemMeta, Ledger, Prior, ValueRecord, WifiRecord, Written};
-use super::sys::{is_jit_account, Checked, Hive, RegData, System, WlanError, DEFAULT_MOUNT, USER_KEYS};
+use super::ledger::{Backoff, DriftMark, ItemMeta, Ledger, NtpCheck, PlaceRecord, Prior, ValueRecord, WifiRecord, Written};
+use super::sys::{is_jit_account, Checked, Hive, Place, RegData, System, WlanError, CLASSES_SUFFIX, DEFAULT_MOUNT, USER_KEYS};
 use super::wifi;
 
 /// Corrections of one key within 24 hours that make it contested (16.20).
@@ -67,7 +69,51 @@ pub struct Outcome {
     pub events: Vec<Ev>,
     /// Users whose loaded hive was written: their tray is told (16.21).
     pub notify_sids: BTreeSet<String>,
+    /// Of those, users whose desktop wallpaper was written (16.11).
+    pub wallpaper_sids: BTreeSet<String>,
+    /// Check-and-fix runs that are due (16.8); the caller runs them outside the pass.
+    pub scripts_due: Vec<ScriptJob>,
 }
+
+/// What a pass gets besides the items: the state of library images (16.11) and finished check-and-fix runs (16.8).
+#[derive(Debug, Default)]
+pub struct Inputs {
+    pub files: Files,
+    pub script_results: Vec<ScriptResult>,
+    /// `configurations_retry`: every check-and-fix part runs again.
+    pub retry_scripts: bool,
+}
+
+/// A check-and-fix run that ended (16.8).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScriptResult {
+    pub item_id: i64,
+    pub revision: i64,
+    /// `""` for SYSTEM, else the user's SID.
+    pub scope: String,
+    pub account: String,
+    pub session: u32,
+    pub state: ItemState,
+    pub detail: String,
+    /// The fix ran and the verification passed.
+    pub fixed: bool,
+    pub at: i64,
+}
+
+/// A check-and-fix run the pass found due.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScriptJob {
+    pub item_id: i64,
+    pub revision: i64,
+    pub scope: String,
+    pub account: String,
+    /// The user's session (`run_as: "user"`).
+    pub session: Option<u32>,
+    pub settings: kajigger_common::configs::ScriptSettings,
+}
+
+/// A check is due this long before its period ends, so an hourly pass that runs a little early does not skip it.
+const SCRIPT_SLACK: i64 = 300;
 
 /// Saves the ledger; the pass makes no change it could not record first.
 pub type Persist<'a> = &'a mut dyn FnMut(&Ledger) -> io::Result<()>;
@@ -84,15 +130,60 @@ struct Status {
     no_users: bool,
 }
 
+/// The machine work left for the end of a pass.
+struct Later {
+    places: Vec<PlaceDesire>,
+    services: Vec<(i64, String, String, bool)>,
+    ntp: Vec<(i64, Vec<String>)>,
+    ntp_written: bool,
+}
+
 /// A value or list key an item wants.
 #[derive(Debug, Clone)]
-struct Desire {
-    owner: i64,
-    key: String,
-    path: String,
-    name: Option<String>,
-    want: Written,
-    once: bool,
+pub struct Desire {
+    pub owner: i64,
+    pub key: String,
+    pub path: String,
+    pub name: Option<String>,
+    pub want: Written,
+    pub once: bool,
+    /// A goal state (16.5): never undone.
+    pub keep: bool,
+    /// Windows applies it at the next restart.
+    pub restart: bool,
+    /// Keys to delete when left empty (see [`ValueRecord::prune`]).
+    pub prune: u8,
+}
+
+impl Desire {
+    pub fn value(owner: i64, key: &str, path: &str, name: &str, data: RegData) -> Desire {
+        Desire {
+            owner,
+            key: key.to_string(),
+            path: path.to_string(),
+            name: Some(name.to_string()),
+            want: Written::Value { data },
+            once: false,
+            keep: false,
+            restart: false,
+            prune: 0,
+        }
+    }
+}
+
+/// A place that is not a registry value an item wants (see [`Place`]).
+#[derive(Debug, Clone)]
+pub struct PlaceDesire {
+    pub owner: i64,
+    pub key: String,
+    pub place: Place,
+    pub want: Value,
+    /// Set once per revision (`revision`), then left as it is.
+    pub once: bool,
+    pub keep: bool,
+    pub revision: i64,
+    /// A place the device does not have counts as done (SMB1 that Windows no longer has, 16.14).
+    pub absent_ok: bool,
 }
 
 /// What became of one desire or undo.
@@ -103,9 +194,12 @@ struct Done {
     detail: String,
     /// The value that was there before could not be kept (see [`Prior::Unrestorable`]).
     unrestorable: Option<String>,
+    /// Something was written for it.
+    wrote: bool,
 }
 
 /// Runs one pass. `now` is in Unix seconds. The permit shows the agent is not in safe mode.
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     _permit: &crate::safety::SystemChange,
     sys: &dyn System,
@@ -113,17 +207,22 @@ pub fn run(
     persist: Persist<'_>,
     items: &[ConfigItem],
     secrets: &dyn Secrets,
+    inputs: &Inputs,
     now: i64,
 ) -> Outcome {
+    let files = &inputs.files;
     let mut pass = Pass {
         sys,
         reg: Checked(sys),
         ledger,
         persist,
         secrets,
+        files,
         now,
         status: BTreeMap::new(),
         frozen: BTreeSet::new(),
+        held: BTreeSet::new(),
+        unreported: BTreeSet::new(),
         outcome: Outcome::default(),
     };
     for item in items {
@@ -134,9 +233,14 @@ pub fn run(
             pass.frozen.insert(item.id);
         }
     }
-    pass.machine(items);
+    let later = pass.machine(items);
     pass.wifi(items);
     pass.users(items);
+    // Places that are not registry values last: some (features) take minutes.
+    pass.places(&later.places, items);
+    pass.services(&later.services);
+    pass.time_servers(&later.ntp, later.ntp_written);
+    pass.scripts(items, inputs);
     pass.finish(items);
     pass.ledger.tidy();
     let _ = pass.save();
@@ -149,10 +253,15 @@ struct Pass<'a> {
     ledger: &'a mut Ledger,
     persist: Persist<'a>,
     secrets: &'a dyn Secrets,
+    files: &'a Files,
     now: i64,
     status: BTreeMap<i64, Status>,
     /// Items whose changes are left alone this pass (they could not be read).
     frozen: BTreeSet<i64>,
+    /// `(owner, key)` whose recorded changes are left alone this pass (a guard, an image on its way).
+    held: BTreeSet<(i64, String)>,
+    /// Check-and-fix parts that have not run at their revision yet: left out of the report (16.8).
+    unreported: BTreeSet<i64>,
     outcome: Outcome,
 }
 
@@ -244,19 +353,72 @@ impl Pass<'_> {
         let mut done = Vec::new();
         let mut wrote = false;
 
+        // Undone values Windows applies at the next restart wait for it (16.5); wanted again, they start afresh.
+        let undone: Vec<ValueRecord> =
+            self.ledger.records(hive).iter().filter(|r| r.undone_boot.is_some()).cloned().collect();
+        for record in undone {
+            let wanted = desires.iter().any(|d| record.same_place(&d.path, d.name.as_deref()));
+            if wanted || !self.waits_for_restart(record.undone_boot) {
+                self.ledger
+                    .records_mut(hive)
+                    .retain(|r| !r.same_place(&record.path, record.name.as_deref()));
+                let _ = self.save();
+            } else {
+                done.push(Done {
+                    unrestorable: None,
+                    wrote: false,
+                    owner: record.owner,
+                    key: record.key.clone(),
+                    state: ItemState::WaitingRestart,
+                    detail: "Windows undoes this at the next restart".into(),
+                });
+            }
+        }
+
         // Undo first, so a value moving between configurations is never undone after it was written.
         let stale: Vec<ValueRecord> = self
             .ledger
             .records(hive)
             .iter()
             .filter(|r| {
-                !self.frozen.contains(&r.owner)
+                r.undone_boot.is_none()
+                    && !self.frozen.contains(&r.owner)
+                    && !self.held.contains(&(r.owner, r.key.clone()))
                     && !desires.iter().any(|d| r.same_place(&d.path, d.name.as_deref()))
             })
             .cloned()
             .collect();
         for record in stale {
+            if record.keep {
+                // A goal state stays as it is; only the record goes.
+                self.ledger
+                    .records_mut(hive)
+                    .retain(|r| !r.same_place(&record.path, record.name.as_deref()));
+                let _ = self.save();
+                continue;
+            }
             match self.undo(hive, &record) {
+                Ok(true) if record.restart => {
+                    wrote = true;
+                    let boot = self.sys.boot_time();
+                    if let Some(r) = self
+                        .ledger
+                        .records_mut(hive)
+                        .iter_mut()
+                        .find(|r| r.same_place(&record.path, record.name.as_deref()))
+                    {
+                        r.undone_boot = Some(boot);
+                    }
+                    let _ = self.save();
+                    done.push(Done {
+                        unrestorable: None,
+                        wrote: true,
+                        owner: record.owner,
+                        key: record.key.clone(),
+                        state: ItemState::WaitingRestart,
+                        detail: "Windows undoes this at the next restart".into(),
+                    });
+                }
                 Ok(changed) => {
                     wrote |= changed;
                     self.ledger
@@ -266,6 +428,7 @@ impl Pass<'_> {
                 }
                 Err(e) => done.push(Done {
                     unrestorable: None,
+                    wrote: false,
                     owner: record.owner,
                     key: record.key.clone(),
                     state: ItemState::Removing,
@@ -298,6 +461,7 @@ impl Pass<'_> {
                 state,
                 detail,
                 unrestorable,
+                wrote: changed,
             });
         }
         (done, wrote)
@@ -314,16 +478,34 @@ impl Pass<'_> {
         match (current, want) {
             (CurrentValue::Value(v), Written::Value { data }) => v.as_ref() == Some(data),
             (CurrentValue::List(l), Written::List { items }) => list_matches(l, items),
+            (CurrentValue::Value(v), Written::Absent) => v.is_none(),
             _ => false,
         }
     }
 
-    fn write(&self, hive: &Hive, path: &str, name: Option<&str>, want: &Written) -> io::Result<()> {
+    fn write(&self, hive: &Hive, path: &str, name: Option<&str>, want: &Written, prune: u8) -> io::Result<()> {
         match (name, want) {
             (Some(n), Written::Value { data }) => self.reg.set(hive, path, n, data),
             (None, Written::List { items }) => self.reg.replace_values(hive, path, &list_values(items)),
+            (Some(n), Written::Absent) => {
+                self.reg.delete(hive, path, n)?;
+                self.prune(hive, path, prune)
+            }
             _ => Err(io::Error::other("a list cannot be written as one value")),
         }
+    }
+
+    /// Deletes `levels` keys from `path` upward while they are empty.
+    fn prune(&self, hive: &Hive, path: &str, levels: u8) -> io::Result<()> {
+        let mut p = path.to_string();
+        for _ in 0..levels {
+            self.reg.delete_key_if_empty(hive, &p)?;
+            match p.rfind('\\') {
+                Some(i) => p.truncate(i),
+                None => break,
+            }
+        }
+        Ok(())
     }
 
     /// Undoes one record: puts back what was there before, while the place still holds what was written.
@@ -331,11 +513,17 @@ impl Pass<'_> {
     fn undo(&mut self, hive: &Hive, record: &ValueRecord) -> io::Result<bool> {
         let current = self.read(hive, &record.path, record.name.as_deref())?;
         if !Self::holds(&current, &record.written) {
-            // Someone changed it since: theirs stays.
+            // Someone changed it since: theirs stays. A key that is gone (a network adapter removed since, 16.14)
+            // reads as changed too, so undo never creates it again; the caller drops the record.
             return Ok(false);
         }
         match (&record.prior, record.name.as_deref()) {
-            (Prior::Absent, Some(n)) => self.reg.delete(hive, &record.path, n)?,
+            // A deleted value that was not there before: nothing to put back.
+            (Prior::Absent | Prior::Unrestorable, Some(_)) if record.written == Written::Absent => return Ok(false),
+            (Prior::Absent, Some(n)) => {
+                self.reg.delete(hive, &record.path, n)?;
+                self.prune(hive, &record.path, record.prune)?;
+            }
             (Prior::Value { data }, Some(n)) => self.reg.set(hive, &record.path, n, data)?,
             (Prior::Absent, None) => {
                 self.reg.replace_values(hive, &record.path, &[])?;
@@ -413,6 +601,11 @@ impl Pass<'_> {
                     prior,
                     written: d.want.clone(),
                     confirmed: false,
+                    keep: d.keep,
+                    restart_boot: None,
+                    prune: d.prune,
+                    restart: d.restart,
+                    undone_boot: None,
                 });
                 if Self::holds(&current, &d.want) {
                     let r = self.ledger.records_mut(hive).last_mut().expect("just pushed");
@@ -429,7 +622,7 @@ impl Pass<'_> {
                 false,
             );
         }
-        if let Err(e) = self.write(hive, &d.path, d.name.as_deref(), &d.want) {
+        if let Err(e) = self.write(hive, &d.path, d.name.as_deref(), &d.want, d.prune) {
             return (ItemState::Failed, format!("could not change {label}: {}", short(&e)), false);
         }
         match self.read(hive, &d.path, d.name.as_deref()) {
@@ -437,6 +630,7 @@ impl Pass<'_> {
             Ok(_) => return (ItemState::Failed, format!("Windows refused the change to {label}"), true),
             Err(e) => return (ItemState::Failed, format!("could not read {label} back: {}", short(&e)), true),
         }
+        let boot = self.sys.boot_time();
         if let Some(r) = self
             .ledger
             .records_mut(hive)
@@ -444,6 +638,12 @@ impl Pass<'_> {
             .find(|r| r.same_place(&d.path, d.name.as_deref()))
         {
             r.confirmed = true;
+            r.keep = d.keep;
+            r.prune = d.prune;
+            r.restart = d.restart;
+            if d.restart {
+                r.restart_boot = Some(boot);
+            }
         }
         let _ = self.save();
         if drift {
@@ -456,35 +656,73 @@ impl Pass<'_> {
         (ItemState::Applied, String::new(), true)
     }
 
-    // ---------------------------------------------------------------------------------------------- browser (HKLM)
+    // ------------------------------------------------------------------------------------------- machine (HKLM)
 
-    fn machine(&mut self, items: &[ConfigItem]) {
-        let mut desires: Vec<Desire> = Vec::new();
-        for item in items {
-            let Ok(ConfigBody::Browser(b)) = &item.body else { continue };
-            for d in browser_desires(item, b) {
-                if !desires.iter().any(|x| x.path.eq_ignore_ascii_case(&d.path) && x.name == d.name) {
-                    desires.push(d);
-                }
-            }
+    /// Marks a key's state, keeping the worse when several values or places share it.
+    fn key_state(&mut self, owner: i64, key: &str, state: ItemState, detail: String) {
+        let status = self.status(owner);
+        let slot = status.keys.entry(key.to_string()).or_insert((state, detail.clone()));
+        if state < slot.0 {
+            *slot = (state, detail);
         }
-        let (done, _) = self.reconcile(&Hive::Machine, &desires, items);
+    }
+
+    fn warn(&mut self, owner: i64, warning: String) {
+        let warnings = &mut self.status(owner).warnings;
+        if !warnings.contains(&warning) {
+            warnings.push(warning);
+        }
+    }
+
+    /// Whether a change made during boot `b` still waits for the restart.
+    fn waits_for_restart(&self, b: Option<i64>) -> bool {
+        b.is_some_and(|b| self.sys.boot_time() <= b + 120)
+    }
+
+    fn machine(&mut self, items: &[ConfigItem]) -> Later {
+        let want = desires::machine(self.sys, &self.reg, items, self.files);
+        self.held.extend(want.held.iter().cloned());
+        for (owner, key, state, detail) in &want.keys {
+            self.key_state(*owner, key, *state, detail.clone());
+        }
+        for (owner, w) in &want.warnings {
+            self.warn(*owner, w.clone());
+        }
+
+        let (done, _) = self.reconcile(&Hive::Machine, &want.desires, items);
         let mut any_applied = BTreeSet::new();
+        let mut ntp_written = false;
         for d in done {
             if d.state == ItemState::Applied {
                 any_applied.insert(d.owner);
             }
+            if d.wrote && d.key == "time:ntp" {
+                ntp_written = true;
+            }
             if let Some(w) = &d.unrestorable {
-                let warnings = &mut self.status(d.owner).warnings;
-                if !warnings.contains(w) {
-                    warnings.push(w.clone());
+                self.warn(d.owner, w.clone());
+            }
+            let mut state = d.state;
+            let mut detail = d.detail;
+            if state == ItemState::Applied {
+                let pending = self
+                    .ledger
+                    .machine
+                    .iter()
+                    .filter(|r| r.owner == d.owner && r.key == d.key)
+                    .any(|r| self.waits_for_restart(r.restart_boot));
+                if pending {
+                    state = ItemState::WaitingRestart;
+                    detail = "Windows applies this at the next restart".into();
                 }
             }
-            let status = self.status(d.owner);
-            // A key written in two places (both levels) takes the worse result.
-            let slot = status.keys.entry(d.key.clone()).or_insert((d.state, d.detail.clone()));
-            if d.state < slot.0 {
-                *slot = (d.state, d.detail);
+            self.key_state(d.owner, &d.key, state, detail);
+        }
+        // A restart that happened clears the marks.
+        let boot = self.sys.boot_time();
+        for r in self.ledger.machine.iter_mut() {
+            if r.restart_boot.is_some_and(|b| boot > b + 120) {
+                r.restart_boot = None;
             }
         }
         if !any_applied.is_empty() && !self.sys.joined() {
@@ -493,6 +731,248 @@ impl Pass<'_> {
                     self.status(id).warnings.push(NOT_JOINED_WARNING.to_string());
                 }
             }
+        }
+
+        Later {
+            places: want.places,
+            services: want.services,
+            ntp: want.ntp,
+            ntp_written,
+        }
+    }
+
+    /// Starts or stops services as items want (16.17). Not recorded: undo never stops a service.
+    fn services(&mut self, wanted: &[(i64, String, String, bool)]) {
+        for (owner, key, name, running) in wanted {
+            let current = self
+                .sys
+                .place_read(&Place::Service { name: name.clone() })
+                .ok()
+                .flatten()
+                .and_then(|v| v.get("running").and_then(Value::as_bool));
+            let Some(is_running) = current else { continue };
+            if is_running == *running {
+                continue;
+            }
+            if let Err(e) = self.sys.service_control(name, *running) {
+                self.key_state(*owner, key, ItemState::Failed, short(&e));
+            }
+        }
+    }
+
+    /// After time server settings changed, W32Time takes them; once a day the clock is compared (16.6).
+    fn time_servers(&mut self, items: &[(i64, Vec<String>)], written: bool) {
+        if written {
+            if let Err(e) = self.sys.time_resync() {
+                for (owner, _) in items {
+                    self.warn(*owner, format!("the time service could not take the new settings: {}", short(&e)));
+                }
+            }
+        }
+        let Some((_, servers)) = items.first() else {
+            self.ledger.ntp = None;
+            return;
+        };
+        let due = written || self.ledger.ntp.as_ref().is_none_or(|c| self.now - c.at >= 24 * 3600);
+        if due {
+            let mut warning = Some("No NTP server answered.".to_string());
+            for server in servers {
+                if let Ok(offset) = self.sys.sntp_offset(server) {
+                    warning = (offset.abs() > 60.0).then(|| {
+                        format!(
+                            "The clock is {} seconds {} {server}.",
+                            offset.abs().round() as i64,
+                            if offset > 0.0 { "behind" } else { "ahead of" }
+                        )
+                    });
+                    break;
+                }
+            }
+            self.ledger.ntp = Some(NtpCheck { at: self.now, warning });
+        }
+        if let Some(w) = self.ledger.ntp.as_ref().and_then(|c| c.warning.clone()) {
+            for (owner, _) in items {
+                self.warn(*owner, w.clone());
+            }
+        }
+    }
+
+    // ----------------------------------------------------------------------------------------- places (16.5)
+
+    fn places(&mut self, wanted: &[PlaceDesire], items: &[ConfigItem]) {
+        let stale: Vec<PlaceRecord> = self
+            .ledger
+            .places
+            .iter()
+            .filter(|r| {
+                !self.frozen.contains(&r.owner)
+                    && !self.held.contains(&(r.owner, r.key.clone()))
+                    && !wanted.iter().any(|d| d.place == r.place)
+            })
+            .cloned()
+            .collect();
+        for r in stale {
+            match self.undo_place(&r) {
+                Ok(()) => {
+                    self.ledger.places.retain(|x| x.place != r.place);
+                    let _ = self.save();
+                }
+                Err(e) => self.key_state(
+                    r.owner,
+                    &r.key,
+                    ItemState::Removing,
+                    format!("could not undo {}: {}", place_label(&r.place), short(&e)),
+                ),
+            }
+        }
+        for d in wanted {
+            let (state, detail) = self.apply_place(d, items);
+            self.key_state(d.owner, &d.key, state, detail);
+        }
+    }
+
+    fn undo_place(&mut self, r: &PlaceRecord) -> io::Result<()> {
+        if r.keep {
+            return Ok(());
+        }
+        let Some(prior) = &r.prior else { return Ok(()) };
+        let Some(current) = self.sys.place_read(&r.place)? else { return Ok(()) };
+        if !Place::holds(&current, &r.written) {
+            // Changed since by someone else: theirs stays.
+            return Ok(());
+        }
+        let back = match (&r.place, prior) {
+            // A service gets its start type back, and is started again if it ran before (never stopped).
+            (Place::Service { name }, Value::Object(p)) => {
+                if let Some(startup) = p.get("startup") {
+                    self.sys.place_write(&r.place, &json!({ "startup": startup }))?;
+                }
+                let ran = p.get("running").and_then(Value::as_bool) == Some(true);
+                let runs = current.get("running").and_then(Value::as_bool) == Some(true);
+                if ran && !runs {
+                    self.sys.service_control(name, true)?;
+                }
+                return Ok(());
+            }
+            (Place::Feature { .. }, Value::String(s)) => json!(s.replace("enable_pending", "enabled").replace("disable_pending", "disabled")),
+            (_, v) => v.clone(),
+        };
+        self.sys.place_write(&r.place, &back)?;
+        Ok(())
+    }
+
+    fn apply_place(&mut self, d: &PlaceDesire, items: &[ConfigItem]) -> (ItemState, String) {
+        let label = place_label(&d.place);
+        let index = self.ledger.places.iter().position(|r| r.place == d.place);
+        if let Some(i) = index {
+            let r = &self.ledger.places[i];
+            let settled = r.confirmed && r.written == d.want;
+            // A goal set once per revision, and a feature read at most once a day.
+            let fresh_feature = d.place.slow() && self.now - r.checked_at < 24 * 3600;
+            if settled && ((d.once && r.revision == d.revision) || fresh_feature) {
+                let pending = self.waits_for_restart(r.restart_boot);
+                let r = &mut self.ledger.places[i];
+                r.owner = d.owner;
+                r.key = d.key.clone();
+                return if pending {
+                    (ItemState::WaitingRestart, "Windows applies this at the next restart".into())
+                } else {
+                    (ItemState::Applied, String::new())
+                };
+            }
+        }
+        let current = match self.sys.place_read(&d.place) {
+            Ok(Some(c)) => c,
+            Ok(None) if d.absent_ok => {
+                return (ItemState::Applied, "SMB1 is not part of this Windows".into());
+            }
+            Ok(None) => return (ItemState::NotApplicable, not_here(&d.place)),
+            Err(e) => return (ItemState::Failed, format!("could not read {label}: {}", short(&e))),
+        };
+        let mut drift = false;
+        match index {
+            Some(i) => {
+                let restart_pending = self.waits_for_restart(self.ledger.places[i].restart_boot);
+                let now = self.now;
+                let r = &mut self.ledger.places[i];
+                r.owner = d.owner;
+                r.key = d.key.clone();
+                r.keep = d.keep;
+                if Place::holds(&current, &d.want) {
+                    r.written = d.want.clone();
+                    r.confirmed = true;
+                    r.revision = d.revision;
+                    r.checked_at = now;
+                    let pending = Place::pending(&current) || restart_pending;
+                    let _ = self.save();
+                    return if pending {
+                        (ItemState::WaitingRestart, "Windows applies this at the next restart".into())
+                    } else {
+                        (ItemState::Applied, String::new())
+                    };
+                }
+                drift = r.confirmed && r.written == d.want && !d.once;
+                r.written = d.want.clone();
+                r.confirmed = false;
+            }
+            None => {
+                self.ledger.places.push(PlaceRecord {
+                    owner: d.owner,
+                    key: d.key.clone(),
+                    place: d.place.clone(),
+                    prior: Some(current.clone()),
+                    written: d.want.clone(),
+                    confirmed: false,
+                    keep: d.keep,
+                    revision: d.revision,
+                    restart_boot: None,
+                    checked_at: self.now,
+                });
+                if Place::holds(&current, &d.want) {
+                    let r = self.ledger.places.last_mut().expect("just pushed");
+                    r.confirmed = true;
+                    let _ = self.save();
+                    return if Place::pending(&current) {
+                        (ItemState::WaitingRestart, "Windows applies this at the next restart".into())
+                    } else {
+                        (ItemState::Applied, String::new())
+                    };
+                }
+            }
+        }
+        if let Err(e) = self.save() {
+            return (
+                ItemState::Failed,
+                format!("the change to {label} could not be recorded on the device: {}", short(&e)),
+            );
+        }
+        let restart = match self.sys.place_write(&d.place, &d.want) {
+            Ok(r) => r,
+            Err(e) => return (ItemState::Failed, format!("could not change {label}: {}", short(&e))),
+        };
+        if !restart {
+            match self.sys.place_read(&d.place) {
+                Ok(Some(after)) if Place::holds(&after, &d.want) => {}
+                Ok(_) => return (ItemState::Failed, format!("Windows refused the change to {label}")),
+                Err(e) => return (ItemState::Failed, format!("could not read {label} back: {}", short(&e))),
+            }
+        }
+        let boot = self.sys.boot_time();
+        let now = self.now;
+        if let Some(r) = self.ledger.places.iter_mut().find(|r| r.place == d.place) {
+            r.confirmed = true;
+            r.revision = d.revision;
+            r.checked_at = now;
+            r.restart_boot = restart.then_some(boot);
+        }
+        let _ = self.save();
+        if drift {
+            self.drifted(d.owner, &d.key, "", items);
+        }
+        if restart {
+            (ItemState::WaitingRestart, "Windows applies this at the next restart".into())
+        } else {
+            (ItemState::Applied, String::new())
         }
     }
 
@@ -818,23 +1298,26 @@ impl Pass<'_> {
         (ItemState::Applied, String::new())
     }
 
-    // ------------------------------------------------------------------------------------------- taskbar (users)
+    // ---------------------------------------------------------------------------------------- user scope (users)
 
     fn users(&mut self, items: &[ConfigItem]) {
-        let taskbars: Vec<(&ConfigItem, &TaskbarSettings)> = items
+        let user_items: Vec<&ConfigItem> = items
             .iter()
-            .filter_map(|i| match &i.body {
-                Ok(ConfigBody::Taskbar(t)) => Some((i, t)),
-                _ => None,
+            .filter(|i| {
+                matches!(
+                    &i.body,
+                    Ok(ConfigBody::Taskbar(_)) | Ok(ConfigBody::Explorer(_))
+                ) || matches!(&i.body, Ok(ConfigBody::Registry(r)) if r.user)
+                    || matches!(&i.body, Ok(ConfigBody::Wallpaper(w)) if w.desktop.is_some())
             })
             .collect();
-        if taskbars.is_empty() && self.ledger.users.is_empty() {
+        if user_items.is_empty() && self.ledger.users.is_empty() {
             return;
         }
         let profiles = match self.sys.profiles() {
             Ok(p) => p,
             Err(e) => {
-                for (item, _) in &taskbars {
+                for item in &user_items {
                     self.status(item.id).explicit =
                         Some((ItemState::Failed, format!("the user profiles cannot be read: {}", short(&e))));
                 }
@@ -844,67 +1327,66 @@ impl Pass<'_> {
         let profiles: Vec<_> = profiles.into_iter().filter(|p| !is_jit_account(&p.account)).collect();
         let build = self.sys.windows_build();
         if build < WINDOWS_11_BUILD {
-            for (item, t) in &taskbars {
-                if t.values.iter().any(|v| v.setting == TaskbarSetting::StartAlignment) {
-                    self.status(item.id)
-                        .warnings
-                        .push("Start alignment needs Windows 11; it does not apply on this device.".into());
+            for item in &user_items {
+                if let Ok(ConfigBody::Taskbar(t)) = &item.body {
+                    if t.values.iter().any(|v| v.setting == TaskbarSetting::StartAlignment) {
+                        self.status(item.id)
+                            .warnings
+                            .push("Start alignment needs Windows 11; it does not apply on this device.".into());
+                    }
                 }
             }
         }
 
         // Profiles that are gone take their records with them.
-        let known: BTreeSet<&str> = profiles.iter().map(|p| p.sid.as_str()).collect();
-        self.ledger
-            .users
-            .retain(|sid, _| sid == DEFAULT_MOUNT || known.contains(sid.as_str()));
+        let known: BTreeSet<String> = profiles.iter().map(|p| p.sid.clone()).collect();
+        self.ledger.users.retain(|h, _| {
+            h == DEFAULT_MOUNT || known.contains(h.strip_suffix(CLASSES_SUFFIX).unwrap_or(h))
+        });
 
+        let items_owned: Vec<ConfigItem> = user_items.iter().map(|i| (*i).clone()).collect();
         for profile in &profiles {
-            let mut desires = Vec::new();
-            let mut applies = Vec::new();
-            let mut only_na = Vec::new();
-            for (item, t) in &taskbars {
-                if t.skip_admins && self.sys.is_admin(&profile.sid) {
-                    continue;
-                }
-                let mine = taskbar_desires(item, t, build, false);
-                if mine.is_empty() {
-                    if t.values.iter().all(|v| v.setting == TaskbarSetting::StartAlignment) && build < WINDOWS_11_BUILD {
-                        only_na.push(item.id);
-                    }
-                    continue;
-                }
-                applies.push(item.id);
-                for d in mine {
-                    if !desires.iter().any(|x: &Desire| x.path.eq_ignore_ascii_case(&d.path) && x.name == d.name) {
-                        desires.push(d);
-                    }
-                }
-            }
-            for id in only_na {
-                self.status(id).users.insert(
-                    profile.sid.clone(),
-                    (profile.account.clone(), ItemState::NotApplicable, "needs Windows 11".into()),
-                );
-            }
+            let loaded = self.sys.hive_loaded(&profile.sid);
+            let classes_name = format!("{}{CLASSES_SUFFIX}", profile.sid);
+            let classes_loaded = self.sys.hive_loaded(&classes_name);
+            let is_admin = self.sys.is_admin(&profile.sid);
+            let want = desires::user(
+                self.sys,
+                &self.reg,
+                &items_owned,
+                Some(&profile.sid),
+                is_admin,
+                classes_loaded,
+                self.files,
+            );
             let hive = Hive::User(profile.sid.clone());
-            let results = if self.sys.hive_loaded(&profile.sid) {
-                let (done, wrote) = self.reconcile(&hive, &desires, items);
+            let mut results = if loaded {
+                let (done, wrote) = self.reconcile(&hive, &want.main, items);
                 if wrote {
                     self.outcome.notify_sids.insert(profile.sid.clone());
+                    if want.wallpaper && done.iter().any(|d| d.wrote && d.key == "wallpaper:desktop") {
+                        self.outcome.wallpaper_sids.insert(profile.sid.clone());
+                    }
                 }
                 done
             } else {
-                self.offline_user(&hive, &desires)
+                self.offline_user(&hive, &want.main)
             };
+            let classes = Hive::User(classes_name);
+            if classes_loaded {
+                let (done, wrote) = self.reconcile(&classes, &want.classes, items);
+                if wrote {
+                    self.outcome.notify_sids.insert(profile.sid.clone());
+                }
+                results.extend(done);
+            } else {
+                results.extend(self.offline_user(&classes, &want.classes));
+            }
+
             let mut per_item: BTreeMap<i64, (ItemState, String)> = BTreeMap::new();
             for d in &results {
                 if let Some(w) = &d.unrestorable {
-                    let w = format!("{}: {w}", profile.account);
-                    let warnings = &mut self.status(d.owner).warnings;
-                    if !warnings.contains(&w) {
-                        warnings.push(w);
-                    }
+                    self.warn(d.owner, format!("{}: {w}", profile.account));
                 }
             }
             for d in results {
@@ -913,8 +1395,13 @@ impl Pass<'_> {
                     *slot = (d.state, d.detail);
                 }
             }
-            for id in applies {
-                per_item.entry(id).or_insert((ItemState::Applied, String::new()));
+            for (id, why) in &want.not_applicable {
+                if !want.applies.contains(id) {
+                    per_item.entry(*id).or_insert((ItemState::NotApplicable, why.clone()));
+                }
+            }
+            for id in &want.applies {
+                per_item.entry(*id).or_insert((ItemState::Applied, String::new()));
             }
             for (id, (state, detail)) in per_item {
                 self.status(id)
@@ -922,12 +1409,12 @@ impl Pass<'_> {
                     .insert(profile.sid.clone(), (profile.account.clone(), state, detail));
             }
         }
-        for (item, _) in &taskbars {
+        for item in &user_items {
             if profiles.is_empty() {
                 self.status(item.id).no_users = true;
             }
         }
-        self.default_profile(&taskbars, build, items);
+        self.default_profile(&items_owned, items);
     }
 
     /// A user who is not signed in: what the ledger says, and `waiting_sign_in` for the rest.
@@ -945,33 +1432,33 @@ impl Pass<'_> {
                     state: if settled { ItemState::Applied } else { ItemState::WaitingSignIn },
                     detail: String::new(),
                     unrestorable: None,
+                    wrote: false,
                 }
             })
             .collect();
         for r in records {
-            if !self.frozen.contains(&r.owner) && !desires.iter().any(|d| r.same_place(&d.path, d.name.as_deref())) {
+            if !self.frozen.contains(&r.owner)
+                && !r.keep
+                && !self.held.contains(&(r.owner, r.key.clone()))
+                && !desires.iter().any(|d| r.same_place(&d.path, d.name.as_deref()))
+            {
                 done.push(Done {
                     owner: r.owner,
                     key: r.key.clone(),
                     state: ItemState::Removing,
                     detail: "undone at the user's next sign-in".into(),
                     unrestorable: None,
+                    wrote: false,
                 });
             }
         }
         done
     }
 
-    /// `once` values for new users, in the default profile (16.4).
-    fn default_profile(&mut self, taskbars: &[(&ConfigItem, &TaskbarSettings)], build: u32, items: &[ConfigItem]) {
-        let mut desires: Vec<Desire> = Vec::new();
-        for (item, t) in taskbars {
-            for d in taskbar_desires(item, t, build, true) {
-                if !desires.iter().any(|x| x.path.eq_ignore_ascii_case(&d.path) && x.name == d.name) {
-                    desires.push(d);
-                }
-            }
-        }
+    /// `once` values for new users, in the default profile (16.4, 16.5).
+    fn default_profile(&mut self, user_items: &[ConfigItem], items: &[ConfigItem]) {
+        let want = desires::user(self.sys, &self.reg, user_items, None, false, false, self.files);
+        let desires = want.main;
         let hive = Hive::User(DEFAULT_MOUNT.to_string());
         let records = self.ledger.records(&hive);
         let needs_write = desires.iter().any(|d| {
@@ -980,7 +1467,9 @@ impl Pass<'_> {
                 .any(|r| r.same_place(&d.path, d.name.as_deref()) && r.confirmed && r.written == d.want)
         });
         let needs_undo = records.iter().any(|r| {
-            !self.frozen.contains(&r.owner) && !desires.iter().any(|d| r.same_place(&d.path, d.name.as_deref()))
+            !self.frozen.contains(&r.owner)
+                && !self.held.contains(&(r.owner, r.key.clone()))
+                && !desires.iter().any(|d| r.same_place(&d.path, d.name.as_deref()))
         });
         if !needs_write && !needs_undo {
             return;
@@ -990,7 +1479,7 @@ impl Pass<'_> {
                 "the default profile could not be loaded ({}); new users get these values after the next check",
                 short(&e)
             );
-            for (item, _) in taskbars {
+            for item in user_items {
                 if desires.iter().any(|d| d.owner == item.id) {
                     self.status(item.id).warnings.push(warning.clone());
                 }
@@ -1008,14 +1497,133 @@ impl Pass<'_> {
         }
     }
 
+    // ---------------------------------------------------------------------------------------- check and fix (16.8)
+
+    fn scripts(&mut self, items: &[ConfigItem], inputs: &Inputs) {
+        // Runs that ended: their state, and a fix after the first run of a revision counts as drift.
+        for r in &inputs.script_results {
+            let Some(item) = items.iter().find(|i| i.id == r.item_id && i.revision == r.revision) else { continue };
+            let record = self.ledger.scripts.entry(item.id).or_default();
+            if record.revision != r.revision {
+                record.revision = r.revision;
+                record.scopes.clear();
+            }
+            let first = !record.scopes.contains_key(&r.scope);
+            record.scopes.insert(
+                r.scope.clone(),
+                super::ledger::ScriptScope {
+                    account: r.account.clone(),
+                    last_run: r.at,
+                    state: r.state,
+                    detail: r.detail.clone(),
+                    session: r.session,
+                },
+            );
+            if r.fixed && !first {
+                self.drifted(item.id, &format!("script:{}", item.id), &r.scope, items);
+            }
+        }
+        let wanted: BTreeSet<i64> = items
+            .iter()
+            .filter(|i| matches!(i.body, Ok(ConfigBody::Script(_))))
+            .map(|i| i.id)
+            .collect();
+        self.ledger.scripts.retain(|id, _| wanted.contains(id));
+
+        let signed_in = self.sys.signed_in();
+        for item in items {
+            let Ok(ConfigBody::Script(s)) = &item.body else { continue };
+            let record = self.ledger.scripts.get(&item.id).filter(|r| r.revision == item.revision).cloned();
+            let period = if s.daily { 24 * 3600 } else { 3600 } - SCRIPT_SLACK;
+            let due = |scope: &str, session: Option<u32>| -> bool {
+                match record.as_ref().and_then(|r| r.scopes.get(scope)) {
+                    None => true,
+                    Some(_) if inputs.retry_scripts => true,
+                    Some(sc) => {
+                        session.is_some_and(|n| n != sc.session) || self.now - sc.last_run >= period
+                    }
+                }
+            };
+            let mut jobs = Vec::new();
+            if !s.user {
+                if due("", None) {
+                    jobs.push(("".to_string(), "SYSTEM".to_string(), None));
+                }
+                match record.as_ref().and_then(|r| r.scopes.get("")) {
+                    Some(sc) => {
+                        self.status(item.id)
+                            .keys
+                            .insert(format!("script:{}", item.id), (sc.state, sc.detail.clone()));
+                    }
+                    None => {
+                        self.unreported.insert(item.id);
+                    }
+                }
+            } else {
+                let profiles = match self.sys.profiles() {
+                    Ok(p) => p,
+                    Err(e) => {
+                        self.status(item.id).explicit =
+                            Some((ItemState::Failed, format!("the user profiles cannot be read: {}", short(&e))));
+                        continue;
+                    }
+                };
+                let mut users = BTreeMap::new();
+                for p in profiles.iter().filter(|p| !is_jit_account(&p.account)) {
+                    if s.skip_admins && self.sys.is_admin(&p.sid) {
+                        continue;
+                    }
+                    let session = signed_in.iter().find(|(_, sid)| *sid == p.sid).map(|(n, _)| *n);
+                    if let Some(n) = session {
+                        if due(&p.sid, Some(n)) {
+                            jobs.push((p.sid.clone(), p.account.clone(), Some(n)));
+                        }
+                    }
+                    match record.as_ref().and_then(|r| r.scopes.get(&p.sid)) {
+                        Some(sc) => {
+                            users.insert(p.sid.clone(), (p.account.clone(), sc.state, sc.detail.clone()));
+                        }
+                        None if session.is_none() => {
+                            users.insert(p.sid.clone(), (p.account.clone(), ItemState::WaitingSignIn, String::new()));
+                        }
+                        // Signed in, not run yet: left out until it has.
+                        None => {}
+                    }
+                }
+                if profiles.is_empty() {
+                    self.status(item.id).explicit = Some((ItemState::NotApplicable, "no user profiles yet".into()));
+                } else if users.is_empty() {
+                    self.unreported.insert(item.id);
+                } else {
+                    self.status(item.id).users = users;
+                }
+            }
+            for (scope, account, session) in jobs {
+                self.outcome.scripts_due.push(ScriptJob {
+                    item_id: item.id,
+                    revision: item.revision,
+                    scope,
+                    account,
+                    session,
+                    settings: s.clone(),
+                });
+            }
+        }
+        let _ = self.save();
+    }
+
     // ------------------------------------------------------------------------------------------------- reports
 
     fn finish(&mut self, items: &[ConfigItem]) {
         let checked = now_text(self.now);
         for item in items {
+            if self.unreported.contains(&item.id) {
+                continue;
+            }
             let status = self.status.remove(&item.id).unwrap_or_default();
             let contested: BTreeSet<String> = {
                 let keys: Vec<String> = match &item.body {
+                    Ok(ConfigBody::Script(_)) => vec![format!("script:{}", item.id)],
                     Ok(body) => body.keys(),
                     Err(_) => Vec::new(),
                 };
@@ -1171,13 +1779,21 @@ impl Pass<'_> {
                     .find(|d| !d.is_empty())
                     .cloned()
                     .unwrap_or_else(|| "being undone".into());
+                // Removing, or waiting for the restart that finishes the undo.
+                let state = if status.keys.values().any(|(s, _)| *s == ItemState::Removing)
+                    || status.keys.values().all(|(s, _)| *s != ItemState::WaitingRestart)
+                {
+                    ItemState::Removing
+                } else {
+                    ItemState::WaitingRestart
+                };
                 let meta = self.ledger.items.get_mut(&id).expect("listed");
                 let report = ItemReport {
                     id,
                     configuration_id: meta.configuration_id,
                     revision: meta.revision.max(1),
                     type_name: meta.type_name.clone(),
-                    state: ItemState::Removing,
+                    state,
                     detail: clean_text(&detail, MAX_DETAIL_CHARS, false),
                     warnings: Vec::new(),
                     keys: Vec::new(),
@@ -1197,7 +1813,7 @@ impl Pass<'_> {
                     drift_corrections: meta.drift_corrections,
                     last_drift_at: meta.last_drift_at.clone(),
                 };
-                meta.last_state = Some(ItemState::Removing);
+                meta.last_state = Some(state);
                 meta.last_report = Some(report.clone());
                 self.outcome.reports.push(report);
             } else {
@@ -1253,8 +1869,36 @@ fn item_detail(
     }
 }
 
+/// What a place is called in details.
+fn place_label(p: &Place) -> String {
+    match p {
+        Place::TimeZone => "the time zone".into(),
+        Place::PowerPlan => "the power plan".into(),
+        Place::PowerValue { setting, ac, .. } => format!("power setting {setting} ({})", if *ac { "AC" } else { "DC" }),
+        Place::Hibernate => "hibernation".into(),
+        Place::AccountName { rid } | Place::AccountDisabled { rid } => {
+            if *rid == 500 { "the Administrator account".into() } else { "the Guest account".into() }
+        }
+        Place::PasswordPolicy { field } => field.replace('_', " "),
+        Place::Feature { name } => format!("feature {name}"),
+        Place::Service { name } => format!("service {name}"),
+    }
+}
+
+/// Why a place does not apply on this device.
+fn not_here(p: &Place) -> String {
+    match p {
+        Place::Feature { name } => format!("this Windows has no feature {name}"),
+        Place::Service { name } => format!("no service {name} on this device"),
+        Place::AccountName { .. } | Place::AccountDisabled { .. } => "this device has no such account".into(),
+        Place::PowerPlan | Place::PowerValue { .. } => "this device does not have this power setting".into(),
+        Place::Hibernate => "this device cannot hibernate".into(),
+        other => format!("{} is not on this device", place_label(other)),
+    }
+}
+
 /// The values a browser item wants, in `HKLM` (16.3).
-fn browser_desires(item: &ConfigItem, b: &BrowserSettings) -> Vec<Desire> {
+pub fn browser_desires(item: &ConfigItem, b: &BrowserSettings) -> Vec<Desire> {
     let mut out = Vec::new();
     for p in &b.policies {
         for browser in &p.browsers {
@@ -1285,6 +1929,9 @@ fn browser_desires(item: &ConfigItem, b: &BrowserSettings) -> Vec<Desire> {
                 name,
                 want,
                 once: false,
+                keep: false,
+                restart: false,
+                prune: 0,
             });
         }
     }
@@ -1293,7 +1940,7 @@ fn browser_desires(item: &ConfigItem, b: &BrowserSettings) -> Vec<Desire> {
 
 /// The values a taskbar item wants in one user's hive (or, `default_only`, its `once` values for the default
 /// profile).
-fn taskbar_desires(item: &ConfigItem, t: &TaskbarSettings, build: u32, default_only: bool) -> Vec<Desire> {
+pub fn taskbar_desires(item: &ConfigItem, t: &TaskbarSettings, build: u32, default_only: bool) -> Vec<Desire> {
     let mut out = Vec::new();
     for v in &t.values {
         let key = v.setting.key();
@@ -1315,6 +1962,9 @@ fn taskbar_desires(item: &ConfigItem, t: &TaskbarSettings, build: u32, default_o
                 data: RegData::Dword(v.data),
             },
             once: v.mode == TaskbarMode::Once,
+            keep: false,
+            restart: false,
+            prune: 0,
         });
     }
     out
