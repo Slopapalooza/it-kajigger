@@ -124,6 +124,8 @@ pub struct Core {
     pub previews: crate::desktop_preview::Previews,
     /// The file library and the IT folder (section 15).
     pub library: Arc<crate::library::Library>,
+    /// Configurations (section 16).
+    pub configs: Arc<crate::configs::Configs>,
     /// Set when the agent is shutting down.
     pub stop: CancelFlag,
     pub exit_action: Mutex<ExitAction>,
@@ -236,7 +238,8 @@ pub fn allowed_while_pending(message: &AgentMessage) -> bool {
         | AgentMessage::BitlockerEscrow(_)
         | AgentMessage::SoftwareIcons(_)
         | AgentMessage::DesktopPreview(_)
-        | AgentMessage::JitUp(_) => false,
+        | AgentMessage::JitUp(_)
+        | AgentMessage::ConfigSecretRequest(_) => false,
     }
 }
 
@@ -306,6 +309,7 @@ impl Core {
         }
         let tray_writer = TrayStatusWriter::new(&paths);
         let library = Arc::new(crate::library::Library::new(&paths));
+        let configs = Arc::new(crate::configs::Configs::new(&paths));
         let relocation = crate::relocate::Relocation::load(paths.relocation_checks_file());
         let core = Arc::new(Core {
             http,
@@ -338,6 +342,7 @@ impl Core {
             bitlocker: crate::bitlocker::State::default(),
             previews: crate::desktop_preview::Previews::system(),
             library,
+            configs,
             stop,
             exit_action: Mutex::new(ExitAction::None),
             policy_changed: Notify::new(),
@@ -656,6 +661,9 @@ impl Core {
             } else if section == Section::Library {
                 // The file library knows what it placed (section 15.6).
                 self.library.report(self).await
+            } else if section == Section::Configurations {
+                // So do configurations (section 16.7).
+                self.configs.report()
             } else {
                 let options = inventory::Options {
                     escrow_recovery_keys: self.policy().config.agent.escrow_recovery_keys,

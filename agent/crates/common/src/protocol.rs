@@ -102,6 +102,10 @@ pub const CAPABILITIES: &[&str] = &[
     "software_replace",
     "choco_business",
     "file_library",
+    crate::configs::CAPABILITY,
+    crate::configs::CAPABILITY_WIFI,
+    crate::configs::CAPABILITY_BROWSER,
+    crate::configs::CAPABILITY_TASKBAR,
 ];
 
 /// Announced in `hello` besides [`CAPABILITIES`] when the agent can relay to the JIT module's broker
@@ -249,6 +253,8 @@ pub enum AgentMessage {
     DesktopPreview(DesktopPreview),
     /// A frame from the JIT module's broker, relayed unchanged (`docs/jit-admin.md` 3.3 and 4.1).
     JitUp(JitFrame),
+    /// Asks for the secrets of a configuration (section 16.6). Sent only on the live connection, never queued.
+    ConfigSecretRequest(crate::configs::SecretRequest),
     Pong,
 }
 
@@ -315,15 +321,18 @@ pub enum Section {
     /// The IT folder and the library files on the device (section 15.6). Reported by the file library, not by a
     /// collector.
     Library,
+    /// Configurations (section 16.7). Reported by the configurations engine, not by a collector.
+    Configurations,
 }
 
 impl Section {
     /// In sending order. `remote` comes early so that it never waits behind a Windows Update scan.
-    pub const ALL: [Section; 9] = [
+    pub const ALL: [Section; 10] = [
         Section::System,
         Section::Remote,
         Section::Jit,
         Section::Library,
+        Section::Configurations,
         Section::Software,
         Section::Patches,
         Section::Antivirus,
@@ -342,6 +351,7 @@ impl Section {
             Section::Encryption => "encryption",
             Section::Jit => "jit",
             Section::Library => "library",
+            Section::Configurations => "configurations",
         }
     }
 
@@ -429,6 +439,8 @@ pub enum EventKind {
     ServerAddress,
     /// The IT folder or a library file (section 15.7): `data.action` says what happened.
     Library,
+    /// A configuration (section 16.8): `data.action` says what happened.
+    Configuration,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1129,6 +1141,10 @@ pub enum ServerMessage {
     JitDown(JitFrame),
     /// The server's address is now this https URL (section 2.5).
     ServerAddress(ServerAddressMessage),
+    /// The secrets of a configuration, or why there are none (section 16.6).
+    ConfigSecret(crate::configs::SecretAnswer),
+    /// Run a configurations pass now (section 16.8).
+    ConfigurationsRetry(crate::configs::Retry),
     /// Any `type` this agent does not know; ignored.
     #[serde(other)]
     Unknown,
@@ -2244,8 +2260,11 @@ mod tests {
         assert_eq!(v["safe_mode"], true);
         assert_eq!(v["server_url"], "https://rmm.example.com");
         assert_eq!(v["capabilities"][0], "script");
-        assert_eq!(v["capabilities"].as_array().map(|a| a.len()), Some(20));
+        assert_eq!(v["capabilities"].as_array().map(|a| a.len()), Some(24));
         assert!(CAPABILITIES.contains(&"file_library"));
+        for c in ["configurations", "config.wifi", "config.browser", "config.taskbar"] {
+            assert!(CAPABILITIES.contains(&c), "{c}");
+        }
         assert!(CAPABILITIES.contains(&"software_replace"));
         assert!(CAPABILITIES.contains(&"choco_business"));
         assert!(CAPABILITIES.contains(&"server_address"));
@@ -2567,8 +2586,9 @@ mod tests {
             assert_eq!(Section::parse(section.as_str()), Some(section));
         }
         assert_eq!(Section::parse("metrics"), None);
-        assert_eq!(Section::ALL.len(), 9);
+        assert_eq!(Section::ALL.len(), 10);
         assert_eq!(Section::parse("library"), Some(Section::Library));
+        assert_eq!(Section::parse("configurations"), Some(Section::Configurations));
         assert_eq!(Section::parse("services"), None);
         assert_eq!(Section::parse("remote"), Some(Section::Remote));
         assert_eq!(Section::parse("jit"), Some(Section::Jit));

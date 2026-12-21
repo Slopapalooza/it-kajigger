@@ -240,6 +240,11 @@ var rules = compile([]struct {
 	{write, "/rmm/it-folder", p("admin"), false},
 	{write, "/rmm/clients/{}/it-folder", p("admin"), false},
 	{write, "/rmm/tasks/**", p("automation.edit"), false},
+	// Configurations run as SYSTEM on every device they reach, like policies' scripts. Retry only asks devices to apply
+	// what their policy already gives them, so device management may do it too, limited to the technician's clients
+	// (the handler filters the devices).
+	{write, "/rmm/configurations/{}/retry", p("automation.edit", "devices.manage"), false},
+	{write, "/rmm/configurations/**", p("automation.edit"), true},
 	{write, "/rmm/policies/**", p("automation.edit"), false},
 	// Device folders: moving devices is device management; the folder trees and their policy lists are automation.
 	{get, "/rmm/device-folders/{}/install", p("devices.manage"), false}, // the Add device dialog

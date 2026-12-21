@@ -197,6 +197,12 @@ const policyDefs: PolicyDef[] = [
         defer_days: 0, reboot: { mode: "if_required", delay_minutes: 30, message: "Your computer will restart in 30 minutes to finish installing updates." },
       },
       third_party: { enabled: true, mode: "managed", schedule: { type: "weekly", days: [3], time: "12:00" }, exclude: [] },
+      // Configurations (configurations.ts): browsers and taskbar for every client, the office Wi-Fi for Bluewater only.
+      configurations: [
+        { id: "3c1d8a20-5e2f-4b7a-9c61-0d2e4f6a8b10", configuration_id: 2 },
+        { id: "7a9e2c41-1b3d-4f5e-8a70-2c4e6a8b0d12", configuration_id: 3 },
+        { id: "b2f40c63-9d1e-4a2b-8c3d-5e7f9a1b3c14", configuration_id: 1 },
+      ],
       software: { packages: [
         { id: "googlechrome", package: "googlechrome", name: "Google Chrome", action: "install", version: "", disabled: false },
         { id: "adobereader", package: "adobereader", name: "Adobe Acrobat Reader", action: "install", version: "", disabled: false },
@@ -246,6 +252,11 @@ const policyDefs: PolicyDef[] = [
       desktop_preview: { enabled: false },
       // The imaging bridge (library.ts), available to Harborview Dental only.
       files: [{ id: "8e6f2a90-7b1c-4d3e-a5f4-6c7d8e9f0a1b", file_id: 4 }],
+      // The clinic's Wi-Fi and its own taskbar, which wins over the workstations' taskbar on these devices.
+      configurations: [
+        { id: "e4a61b85-2c3d-4e5f-9a71-3b5d7f9a1c16", configuration_id: 4 },
+        { id: "f6c83da7-4e5f-4a7b-8b92-4d6f8a0b2c18", configuration_id: 5 },
+      ],
     },
   },
 ];
@@ -367,6 +378,35 @@ function devicePolicy(d: DemoDevice) {
     resolved: { ghost: config.ghost, desktop_preview: { enabled: true, interval_minutes: 5, notify_user: true, keep: 6, ...config.desktop_preview } },
   };
 }
+/**
+ * The configurations a device's policies list (configurations.ts), strongest first, each with the policies that list
+ * it. Items switched off in a stronger policy are left out.
+ */
+export function configurationsOf(d: DemoDevice): { configuration_id: number; sources: { kind: "policy"; policy_id: number; policy_name: string }[] }[] {
+  const out = new Map<number, { kind: "policy"; policy_id: number; policy_name: string }[]>();
+  const off = new Set<number>();
+  for (const l of devicePolicy(d).layers) {
+    if (!l.applied || l.kind === "overrides") continue;
+    // A policy's own items are stronger than the ones it inherits from its parents.
+    const chain: Config[] = [];
+    for (let p: PolicyDef | null = policyDef(l.policy_id!); p; p = p.parent_id ? policyDef(p.parent_id) : null) chain.push(p.config);
+    for (const item of chain.flatMap((c) => (c.configurations ?? []) as { configuration_id: number; disabled?: boolean }[])) {
+      if (item.disabled) { off.add(item.configuration_id); continue; }
+      if (off.has(item.configuration_id)) continue;
+      const list = out.get(item.configuration_id) ?? [];
+      if (!list.some((x) => x.policy_id === l.policy_id)) list.push({ kind: "policy", policy_id: l.policy_id!, policy_name: l.policy_name! });
+      out.set(item.configuration_id, list);
+    }
+  }
+  return [...out].map(([configuration_id, sources]) => ({ configuration_id, sources }));
+}
+/** Policies whose own config lists a configuration, for its Used by tab. */
+export function policiesListing(configurationId: number) {
+  return policyDefs
+    .filter((p) => ((p.config.configurations ?? []) as { configuration_id: number }[]).some((x) => x.configuration_id === configurationId))
+    .map((p) => ({ policy_id: p.id, policy_name: p.name, disabled: ((p.config.configurations ?? []) as { configuration_id: number; disabled?: boolean }[]).every((x) => x.configuration_id !== configurationId || x.disabled) }));
+}
+
 /** The Ghost Shell part of a device's effective policy, for the Ghost Shell fixtures (ghost.ts). */
 export function ghostPolicyOf(d: DemoDevice) {
   const p = devicePolicy(d);

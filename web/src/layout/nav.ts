@@ -8,7 +8,7 @@ import {
 import { FileSignature, FileText, FolderKanban, Gauge, Ghost, KeySquare, Mail, Mails, PackageCheck, ScreenShare, Signature } from "lucide-react";
 import { BarChart3, BookOpenCheck, CircleFadingArrowUp, CloudDownload, DatabaseBackup, History, MessageSquareText } from "lucide-react";
 import { Archive, Ban, Hourglass, ShieldUser, UserPlus } from "lucide-react";
-import { FileStack, Folder, FolderLock } from "lucide-react";
+import { FileStack, Folder, FolderLock, Settings2 } from "lucide-react";
 
 export type Counts = Record<string, number>;
 
@@ -142,8 +142,10 @@ export const NAV: NavSection[] = [
       { label: "Scripts", path: "/scripts", icon: SquareTerminal },
       { label: "File library", path: "/file-library", icon: FileStack,
         keywords: "files installers tools configuration upload versions sha-256 virustotal send to devices library file variable msi exe zip" },
+      { label: "Configurations", path: "/configurations", icon: Settings2,
+        keywords: "wi-fi wifi wireless ssid network password browser chrome edge homepage extensions taskbar start menu search widgets task view copilot windows settings push deploy" },
       { label: "Policies", path: "/policies", icon: SlidersHorizontal,
-        keywords: "monitoring conditions thresholds patching antivirus defender asr lockdown isolation remote access ghost shell admin access jit turn on tray agent desktop previews third-party updates software files library" },
+        keywords: "monitoring conditions thresholds patching antivirus defender asr lockdown isolation remote access ghost shell admin access jit turn on tray agent desktop previews third-party updates software files library configurations" },
       { label: "Scheduled tasks", path: "/tasks", icon: CalendarClock },
       { label: "Custom fields", path: "/custom-fields", icon: ListPlus, keywords: "device client ticket contact fields required" },
       { label: "Jobs", path: "/jobs", icon: ListChecks },

@@ -1,0 +1,432 @@
+package rmm
+
+// Configuration types (docs/agent-protocol.md sections 16.2 to 16.4): what each type's settings and secrets look like,
+// how they are checked and normalized, and which conflict keys each one claims. The agent checks the same rules again.
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"regexp"
+	"slices"
+	"sort"
+	"strings"
+	"unicode/utf8"
+)
+
+// configMinAgent is the first agent version with configurations (capability "configurations" and the three types).
+const configMinAgent = "0.1.44"
+
+// cfgType describes one configuration type.
+type cfgType struct {
+	Name    string
+	Label   string
+	Scope   string   // machine | user
+	Secrets []string // the secret fields the type has
+	// normalize checks settings and returns them in their stored shape (defaults filled in, unknown fields refused).
+	normalize func(raw json.RawMessage) (map[string]any, error)
+	// keys lists the conflict keys a configuration with these (normalized) settings claims, in their given case.
+	keys func(settings map[string]any) []string
+	// checkSecrets checks the secrets the settings need, given the values that will be stored.
+	checkSecrets func(settings map[string]any, secrets map[string]string) error
+}
+
+var cfgTypes = map[string]*cfgType{
+	"wifi": {Name: "wifi", Label: "Wi-Fi network", Scope: "machine", Secrets: []string{"password"},
+		normalize: normalizeWifi, keys: wifiKeys, checkSecrets: checkWifiSecrets},
+	"browser": {Name: "browser", Label: "Browser settings", Scope: "machine",
+		normalize: normalizeBrowser, keys: browserKeys},
+	"taskbar": {Name: "taskbar", Label: "Taskbar and Start", Scope: "user",
+		normalize: normalizeTaskbar, keys: taskbarKeys},
+}
+
+// cfgTypeNames is the types in a stable order (for messages).
+func cfgTypeNames() []string {
+	names := make([]string, 0, len(cfgTypes))
+	for n := range cfgTypes {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// settingError is a refused setting: field names the setting ("settings.ssid").
+type settingError struct{ field, msg string }
+
+func (e *settingError) Error() string { return e.field + ": " + e.msg }
+
+func settingErr(field, format string, args ...any) error {
+	return &settingError{field: field, msg: fmt.Sprintf(format, args...)}
+}
+
+// decodeStrict decodes raw into v, refusing unknown fields and trailing data; numbers stay json.Number.
+func decodeStrict(raw json.RawMessage, v any) error {
+	if len(bytes.TrimSpace(raw)) == 0 || string(bytes.TrimSpace(raw)) == "null" {
+		return settingErr("settings", "required")
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	dec.UseNumber()
+	if err := dec.Decode(v); err != nil {
+		return settingErr("settings", "%s", strings.TrimPrefix(err.Error(), "json: "))
+	}
+	if dec.More() {
+		return settingErr("settings", "unexpected data after the object")
+	}
+	return nil
+}
+
+// hasControl reports whether s has a control character (C0, DEL, or C1).
+func hasControl(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r < 0xa0) {
+			return true
+		}
+	}
+	return false
+}
+
+// ---------------------------------------------------------------- wifi (16.2)
+
+var wifiSecurity = []string{"wpa2_personal", "wpa3_personal", "open"}
+
+func normalizeWifi(raw json.RawMessage) (map[string]any, error) {
+	var in struct {
+		SSID        *string `json:"ssid"`
+		Security    *string `json:"security"`
+		AutoConnect *bool   `json:"auto_connect"`
+		Hidden      *bool   `json:"hidden"`
+	}
+	if err := decodeStrict(raw, &in); err != nil {
+		return nil, err
+	}
+	if in.SSID == nil || *in.SSID == "" {
+		return nil, settingErr("settings.ssid", "required")
+	}
+	ssid := *in.SSID
+	if len(ssid) > 32 {
+		return nil, settingErr("settings.ssid", "at most 32 bytes")
+	}
+	if !utf8.ValidString(ssid) || hasControl(ssid) {
+		return nil, settingErr("settings.ssid", "no control characters")
+	}
+	if in.Security == nil || !slices.Contains(wifiSecurity, *in.Security) {
+		return nil, settingErr("settings.security", "must be wpa2_personal, wpa3_personal, or open")
+	}
+	return map[string]any{"ssid": ssid, "security": *in.Security, "auto_connect": boolOr(in.AutoConnect, true),
+		"hidden": boolOr(in.Hidden, false)}, nil
+}
+
+func wifiKeys(s map[string]any) []string {
+	ssid, _ := s["ssid"].(string)
+	return []string{"wifi:" + strings.ToLower(ssid)}
+}
+
+var hex64 = regexp.MustCompile(`^[0-9A-Fa-f]{64}$`)
+
+// validWifiPassword: 8 to 63 printable ASCII characters, or exactly 64 hex digits.
+func validWifiPassword(p string) bool {
+	if hex64.MatchString(p) {
+		return true
+	}
+	if len(p) < 8 || len(p) > 63 {
+		return false
+	}
+	for i := 0; i < len(p); i++ {
+		if p[i] < 0x20 || p[i] > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
+func checkWifiSecrets(s map[string]any, secrets map[string]string) error {
+	if s["security"] == "open" {
+		return nil
+	}
+	p, ok := secrets["password"]
+	if !ok || p == "" {
+		return settingErr("secrets.password", "required for a network that is not open")
+	}
+	if !validWifiPassword(p) {
+		return settingErr("secrets.password", "must be 8 to 63 printable ASCII characters, or 64 hex digits")
+	}
+	return nil
+}
+
+// ---------------------------------------------------------------- browser (16.3)
+
+var browserPolicyName = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9]{0,99}$`)
+
+func normalizeBrowser(raw json.RawMessage) (map[string]any, error) {
+	var in struct {
+		Browsers []string `json:"browsers"`
+		Policies []struct {
+			Name     string          `json:"name"`
+			Value    json.RawMessage `json:"value"`
+			Level    string          `json:"level"`
+			Browsers *[]string       `json:"browsers"`
+		} `json:"policies"`
+	}
+	if err := decodeStrict(raw, &in); err != nil {
+		return nil, err
+	}
+	if len(in.Browsers) == 0 {
+		return nil, settingErr("settings.browsers", "choose Chrome, Edge, or both")
+	}
+	browsers := []string{}
+	for _, b := range in.Browsers {
+		if b != "chrome" && b != "edge" {
+			return nil, settingErr("settings.browsers", "must be chrome or edge")
+		}
+		if slices.Contains(browsers, b) {
+			return nil, settingErr("settings.browsers", "%s is listed twice", b)
+		}
+		browsers = append(browsers, b)
+	}
+	if len(in.Policies) == 0 {
+		return nil, settingErr("settings.policies", "add at least one policy")
+	}
+	if len(in.Policies) > 200 {
+		return nil, settingErr("settings.policies", "at most 200 policies")
+	}
+	seen := map[string]bool{}
+	policies := make([]any, 0, len(in.Policies))
+	for i, p := range in.Policies {
+		field := fmt.Sprintf("settings.policies[%d]", i)
+		if !browserPolicyName.MatchString(p.Name) {
+			return nil, settingErr(field+".name", "must be a policy name: a letter, then letters and digits, at most 100")
+		}
+		// A list policy named Recommended would be the browser's Recommended subkey, which holds every recommended policy.
+		if strings.EqualFold(p.Name, "Recommended") {
+			return nil, settingErr(field+".name", "%q is reserved", "Recommended")
+		}
+		// Absent: every browser of the configuration. Given: some of them, for a policy whose name differs between
+		// browsers (InPrivateModeAvailability in Edge, IncognitoModeAvailability in Chrome).
+		applies := browsers
+		if p.Browsers != nil {
+			if len(*p.Browsers) == 0 {
+				return nil, settingErr(field+".browsers", "choose at least one browser, or leave it out for all")
+			}
+			applies = nil
+			for _, b := range *p.Browsers {
+				if !slices.Contains(browsers, b) {
+					return nil, settingErr(field+".browsers", "%s is not one of this configuration's browsers", b)
+				}
+				if slices.Contains(applies, b) {
+					return nil, settingErr(field+".browsers", "%s is listed twice", b)
+				}
+				applies = append(applies, b)
+			}
+		}
+		for _, b := range applies {
+			k := b + ":" + strings.ToLower(p.Name)
+			if seen[k] {
+				return nil, settingErr(field+".name", "%s is listed twice for %s", p.Name, b)
+			}
+			seen[k] = true
+		}
+		level := p.Level
+		if level == "" {
+			level = "mandatory"
+		}
+		if level != "mandatory" && level != "recommended" {
+			return nil, settingErr(field+".level", "must be mandatory or recommended")
+		}
+		v, err := browserValue(p.Value)
+		if err != nil {
+			return nil, settingErr(field+".value", "%s", err.Error())
+		}
+		entry := map[string]any{"name": p.Name, "value": v, "level": level}
+		if p.Browsers != nil {
+			entry["browsers"] = applies
+		}
+		policies = append(policies, entry)
+	}
+	return map[string]any{"browsers": browsers, "policies": policies}, nil
+}
+
+// browserValue checks a policy value: text, a whole number from 0 to 4,294,967,295, true/false, or a list of texts.
+func browserValue(raw json.RawMessage) (any, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var v any
+	if len(bytes.TrimSpace(raw)) == 0 || dec.Decode(&v) != nil || v == nil {
+		return nil, fmt.Errorf("required")
+	}
+	switch x := v.(type) {
+	case string:
+		if utf8.RuneCountInString(x) > 8192 {
+			return nil, fmt.Errorf("at most 8,192 characters")
+		}
+		if strings.ContainsRune(x, 0) {
+			return nil, fmt.Errorf("no NUL characters")
+		}
+		return x, nil
+	case bool:
+		return x, nil
+	case json.Number:
+		n, err := x.Int64()
+		if err != nil || n < 0 || n > 4294967295 || strings.ContainsAny(x.String(), ".eE") {
+			return nil, fmt.Errorf("a number must be a whole number from 0 to 4,294,967,295")
+		}
+		return n, nil
+	case []any:
+		if len(x) == 0 || len(x) > 1000 {
+			return nil, fmt.Errorf("a list needs 1 to 1,000 entries")
+		}
+		out := make([]any, 0, len(x))
+		for _, it := range x {
+			s, ok := it.(string)
+			if !ok {
+				return nil, fmt.Errorf("a list may hold only text")
+			}
+			if utf8.RuneCountInString(s) > 2048 {
+				return nil, fmt.Errorf("each list entry at most 2,048 characters")
+			}
+			if strings.ContainsRune(s, 0) {
+				return nil, fmt.Errorf("no NUL characters")
+			}
+			out = append(out, s)
+		}
+		return out, nil
+	}
+	return nil, fmt.Errorf("must be text, a whole number, true or false, or a list of texts (give dictionary policies as JSON text)")
+}
+
+// browserKeys lists browser:name for each policy and browser it applies to, browser by browser.
+func browserKeys(s map[string]any) []string {
+	var out []string
+	for _, b := range anyStrings(s["browsers"]) {
+		for _, p := range anyList(s["policies"]) {
+			pm, _ := p.(map[string]any)
+			name, _ := pm["name"].(string)
+			if only, given := pm["browsers"]; given && !slices.Contains(anyStrings(only), b) {
+				continue
+			}
+			out = append(out, b+":"+name)
+		}
+	}
+	return out
+}
+
+// ---------------------------------------------------------------- taskbar (16.4)
+
+// taskbarValues are the taskbar keys and the values each takes (nil = true/false).
+var taskbarValues = map[string][]string{
+	"start_alignment":    {"left", "center"},
+	"search":             {"hidden", "icon", "box", "icon_label"},
+	"task_view":          nil,
+	"widgets":            nil,
+	"copilot":            nil,
+	"start_recent_files": nil,
+}
+
+func normalizeTaskbar(raw json.RawMessage) (map[string]any, error) {
+	var in struct {
+		SkipAdmins *bool `json:"skip_admins"`
+		Values     map[string]struct {
+			Value json.RawMessage `json:"value"`
+			Mode  string          `json:"mode"`
+		} `json:"values"`
+	}
+	if err := decodeStrict(raw, &in); err != nil {
+		return nil, err
+	}
+	if len(in.Values) == 0 {
+		return nil, settingErr("settings.values", "set at least one value")
+	}
+	values := map[string]any{}
+	for k, v := range in.Values {
+		field := "settings.values." + k
+		allowed, known := taskbarValues[k]
+		if !known {
+			return nil, settingErr(field, "unknown setting")
+		}
+		mode := v.Mode
+		if mode == "" {
+			mode = "once"
+		}
+		if mode != "once" && mode != "enforce" {
+			return nil, settingErr(field+".mode", "must be once or enforce")
+		}
+		var val any
+		if allowed == nil {
+			var b bool
+			if json.Unmarshal(v.Value, &b) != nil || len(bytes.TrimSpace(v.Value)) == 0 || string(bytes.TrimSpace(v.Value)) == "null" {
+				return nil, settingErr(field+".value", "must be true or false")
+			}
+			val = b
+		} else {
+			var s string
+			if json.Unmarshal(v.Value, &s) != nil || !slices.Contains(allowed, s) {
+				return nil, settingErr(field+".value", "must be %s", strings.Join(allowed, ", "))
+			}
+			val = s
+		}
+		values[k] = map[string]any{"value": val, "mode": mode}
+	}
+	return map[string]any{"skip_admins": boolOr(in.SkipAdmins, false), "values": values}, nil
+}
+
+func taskbarKeys(s map[string]any) []string {
+	values, _ := s["values"].(map[string]any)
+	out := make([]string, 0, len(values))
+	for k := range values {
+		out = append(out, "taskbar:"+k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// ---------------------------------------------------------------- helpers
+
+func anyList(v any) []any {
+	l, _ := v.([]any)
+	return l
+}
+
+func anyStrings(v any) []string {
+	switch x := v.(type) {
+	case []string:
+		return x
+	case []any:
+		out := make([]string, 0, len(x))
+		for _, it := range x {
+			if s, ok := it.(string); ok {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+// normalizeSettings checks settings for a type and returns them in their stored shape, round-tripped through JSON so
+// they compare and hash the same way stored settings do.
+func normalizeSettings(t *cfgType, raw json.RawMessage) (map[string]any, error) {
+	s, err := t.normalize(raw)
+	if err != nil {
+		return nil, err
+	}
+	b, err := json.Marshal(s)
+	if err != nil {
+		return nil, err
+	}
+	var out map[string]any
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.UseNumber()
+	if err := dec.Decode(&out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// conflictKeys lists the conflict keys of stored settings.
+func conflictKeys(typ string, settings map[string]any) []string {
+	t := cfgTypes[typ]
+	if t == nil {
+		return nil
+	}
+	return t.keys(settings)
+}

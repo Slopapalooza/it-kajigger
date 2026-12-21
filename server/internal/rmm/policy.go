@@ -223,6 +223,9 @@ type PolicyConfig struct {
 	// Files are library files devices under the policy keep (filelib.go). The agent's "library" key is built from
 	// them by applyLibrary.
 	Files []PolicyFile `json:"files"`
+	// Configurations are the configurations devices under the policy apply (configurations.go). The agent's
+	// "configurations" key is built from them by applyConfigurations.
+	Configurations []PolicyConfiguration `json:"configurations"`
 }
 
 // effectivePolicy is a resolved policy for one device.
@@ -239,6 +242,12 @@ type effectivePolicy struct {
 	// device with overrides has them as layer 0. Sources maps each setting path to the layer that supplied it.
 	Layers  []policyLayer
 	Sources map[string]int
+	// Configs are the configurations that apply to the device, strongest first, with conflicts settled
+	// (applyConfigurations); ConfigsSupported says whether its agent takes them.
+	Configs          []resolvedConfig
+	ConfigsSupported bool
+	// cfgItemOrder gives, per layer, each configurations item's strength within that layer (0 = strongest).
+	cfgItemOrder map[int]map[string]int
 }
 
 // policyIDs returns the applied policies, strongest first.
@@ -316,7 +325,7 @@ func (m *module) resolvePolicy(ctx context.Context, deviceID int64) (*effectiveP
 	// Per-device overrides (for example attack surface reduction rules for one machine) apply last.
 	var overrides map[string]any
 	if json.Unmarshal(rawOverrides, &overrides) == nil && len(overrides) > 0 {
-		policyOnly, layers, sources := ep.Raw, ep.Layers, ep.Sources
+		policyOnly, layers, sources, itemOrder := ep.Raw, ep.Layers, ep.Sources, ep.cfgItemOrder
 		if ep, err = m.buildEffective(ctx, ep.PolicyID, ep.PolicyName, mergeConfig(policyOnly, overrides)); err != nil {
 			return nil, err
 		}
@@ -327,6 +336,21 @@ func (m *module) resolvePolicy(ctx context.Context, deviceID int64) (*effectiveP
 		for p, i := range sources {
 			ep.Sources[p] = i + 1
 		}
+		ep.cfgItemOrder = map[int]map[string]int{0: {}}
+		for i, o := range itemOrder {
+			ep.cfgItemOrder[i+1] = o
+		}
+		if list, ok := overrides["configurations"].([]any); ok {
+			for _, it := range list {
+				if mp, ok := it.(map[string]any); ok {
+					if id, _ := mp["id"].(string); id != "" {
+						if _, seen := ep.cfgItemOrder[0][id]; !seen {
+							ep.cfgItemOrder[0][id] = len(ep.cfgItemOrder[0])
+						}
+					}
+				}
+			}
+		}
 		trackSources(ep.Sources, overrides, "", 0)
 	}
 	// The remote section depends on the instance's settings and the device's platform, not only on the policy.
@@ -335,6 +359,8 @@ func (m *module) resolvePolicy(ctx context.Context, deviceID int64) (*effectiveP
 	m.applyJit(ctx, ep, osFamily, arch, agentVersion)
 	// And the file library: the client's IT folder and the files available to the client (section 15.2).
 	m.applyLibrary(ctx, ep, clientID)
+	// And configurations, which depend on the client's scope, the device's class, and what its agent applies.
+	m.applyConfigurations(ctx, ep, deviceID, clientID, class, agentVersion)
 	return ep, nil
 }
 
@@ -348,6 +374,8 @@ func (m *module) effectiveForFolder(ctx context.Context, folderID int64, class s
 	layers := stackLayers(levels, class)
 	merged, sources := map[string]any{}, map[string]int{}
 	chains := map[int64]map[string]any{}
+	orders := map[int64]map[string]int{}
+	itemOrder := map[int]map[string]int{}   // layer -> configurations item id -> its strength within the layer
 	for i := len(layers) - 1; i >= 0; i-- { // weakest first
 		l := layers[i]
 		if !l.Applied {
@@ -355,11 +383,17 @@ func (m *module) effectiveForFolder(ctx context.Context, folderID int64, class s
 		}
 		cfg, ok := chains[l.PolicyID]
 		if !ok {
-			if cfg, err = m.chainConfig(ctx, l.PolicyID); err != nil {
+			var name string
+			var order map[string]int
+			if cfg, name, order, err = m.chainConfigOrdered(ctx, l.PolicyID); err == nil && name == "" {
+				err = pgx.ErrNoRows
+			}
+			if err != nil {
 				return nil, err
 			}
-			chains[l.PolicyID] = cfg
+			chains[l.PolicyID], orders[l.PolicyID] = cfg, order
 		}
+		itemOrder[i] = orders[l.PolicyID]
 		merged = mergeConfig(merged, cfg)
 		trackSources(sources, cfg, "", i)
 	}
@@ -375,7 +409,7 @@ func (m *module) effectiveForFolder(ctx context.Context, folderID int64, class s
 	if err != nil {
 		return nil, err
 	}
-	ep.Layers, ep.Sources = layers, sources
+	ep.Layers, ep.Sources, ep.cfgItemOrder = layers, sources, itemOrder
 	return ep, nil
 }
 
@@ -389,6 +423,13 @@ func (m *module) chainConfig(ctx context.Context, policyID int64) (map[string]an
 }
 
 func (m *module) chainConfigNamed(ctx context.Context, policyID int64) (map[string]any, string, error) {
+	merged, name, _, err := m.chainConfigOrdered(ctx, policyID)
+	return merged, name, err
+}
+
+// chainConfigOrdered is chainConfigNamed, plus the strength of each configurations item within the chain: the policy's
+// own items first (in list order), then its parent's, and so on (configurations_agent.go).
+func (m *module) chainConfigOrdered(ctx context.Context, policyID int64) (map[string]any, string, map[string]int, error) {
 	rows, err := m.a.DB.Query(ctx, `
 		with recursive chain as (
 			select id, name, parent_id, config, 0 as depth from policies where id = $1
@@ -396,28 +437,43 @@ func (m *module) chainConfigNamed(ctx context.Context, policyID int64) (map[stri
 			select p.id, p.name, p.parent_id, p.config, c.depth + 1 from policies p join chain c on p.id = c.parent_id where c.depth < 10
 		) select name, config, depth from chain order by depth desc`, policyID)
 	if err != nil {
-		return nil, "", err
+		return nil, "", nil, err
 	}
 	defer rows.Close()
 	merged := map[string]any{}
 	name := ""
+	var lists [][]any // configurations lists, root first
 	for rows.Next() {
 		var raw []byte
 		var depth int
 		var n string
 		if err := rows.Scan(&n, &raw, &depth); err != nil {
-			return nil, "", err
+			return nil, "", nil, err
 		}
 		var cfg map[string]any
 		if err := json.Unmarshal(raw, &cfg); err != nil {
-			return nil, "", err
+			return nil, "", nil, err
 		}
 		merged = mergeConfig(merged, cfg)
+		list, _ := cfg["configurations"].([]any)
+		lists = append(lists, list)
 		if depth == 0 {
 			name = n
 		}
 	}
-	return merged, name, rows.Err()
+	order := map[string]int{}
+	for i := len(lists) - 1; i >= 0; i-- { // the policy itself first
+		for _, it := range lists[i] {
+			if mp, ok := it.(map[string]any); ok {
+				if id, _ := mp["id"].(string); id != "" {
+					if _, seen := order[id]; !seen {
+						order[id] = len(order)
+					}
+				}
+			}
+		}
+	}
+	return merged, name, order, rows.Err()
 }
 
 // effectiveByID merges one policy with its ancestors (the policy editor's view of a policy on its own).

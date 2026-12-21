@@ -41,6 +41,10 @@ pub struct PolicyConfig {
     /// read as "no files" and delete them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub library: Option<LibraryPolicy>,
+    /// Configurations (section 16.1). Read leniently: a section that cannot be read counts as absent and never
+    /// refuses the rest of the policy; an item that breaks the rules is kept as a failed item.
+    #[serde(default, deserialize_with = "crate::configs::lenient_section", skip_serializing)]
+    pub configurations: crate::configs::Section,
 }
 
 /// Policy section `library` (section 15.2).

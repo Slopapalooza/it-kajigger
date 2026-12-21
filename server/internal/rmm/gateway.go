@@ -585,6 +585,10 @@ func (m *module) handleFrame(ctx context.Context, c *agentConn, raw []byte) {
 		if c.approved {
 			err = m.onDesktopPreview(ctx, c, raw)
 		}
+	case "config_secret_request":
+		if c.approved {
+			err = m.onConfigSecretRequest(ctx, c, raw)
+		}
 	case "jit_up":
 		// JIT admin envelopes, relayed unchanged from the broker (docs/jit-admin.md section 4.3). The jit package
 		// verifies each with the broker's own key; the agent is only the courier.

@@ -1,0 +1,330 @@
+//! The ledger (16.5): what configurations changed on this device and what was there before, so a removed
+//! configuration can be undone and a changed value told apart from one the agent wrote.
+//!
+//! It is kept in the agent's data folder (SYSTEM and Administrators only) and written before each change it
+//! records, with `confirmed: false`, and again once the change is made. It holds no secret: a Wi-Fi key is kept only
+//! as an HMAC under a random key of the ledger's own.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use kajigger_common::configs::{ItemReport, ItemState};
+
+use super::sys::{Hive, RegData};
+
+/// Largest ledger the agent reads.
+pub const MAX_LEDGER_BYTES: u64 = 16 * 1024 * 1024;
+
+/// The largest text kept as a prior; anything larger, or of another type than `REG_DWORD` and `REG_SZ`, is
+/// [`Prior::Unrestorable`]. A standard user controls the values in their own hive, so priors must not let them grow
+/// the ledger.
+pub const MAX_PRIOR_TEXT_BYTES: usize = 1024;
+/// Most values kept as a list key's prior.
+pub const MAX_PRIOR_LIST: usize = 1000;
+
+/// What a value or list key held before configurations first wrote it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Prior {
+    Absent,
+    Value { data: RegData },
+    List { values: Vec<(String, RegData)> },
+    /// Something was there that is not kept (too large, or of another type): undoing deletes the value (or empties
+    /// the list key).
+    Unrestorable,
+}
+
+fn keepable(data: &RegData) -> bool {
+    match data {
+        RegData::Dword(_) => true,
+        RegData::Sz(s) => s.len() <= MAX_PRIOR_TEXT_BYTES,
+        RegData::Raw { .. } => false,
+    }
+}
+
+impl Prior {
+    /// What a value held, as far as it is kept.
+    pub fn of_value(current: Option<&RegData>) -> Prior {
+        match current {
+            None => Prior::Absent,
+            Some(d) if keepable(d) => Prior::Value { data: d.clone() },
+            Some(_) => Prior::Unrestorable,
+        }
+    }
+
+    /// What a list key held, as far as it is kept.
+    pub fn of_list(current: Option<&[(String, RegData)]>) -> Prior {
+        match current {
+            None => Prior::Absent,
+            Some(values)
+                if values.len() <= MAX_PRIOR_LIST
+                    && values.iter().all(|(n, d)| n.len() <= 64 && keepable(d)) =>
+            {
+                Prior::List { values: values.to_vec() }
+            }
+            Some(_) => Prior::Unrestorable,
+        }
+    }
+}
+
+/// What configurations wrote: one value, or a list key's texts in order (`1`, `2`, ...).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Written {
+    Value { data: RegData },
+    List { items: Vec<String> },
+}
+
+/// A registry value, or a whole list key (`name: None`), that configurations wrote.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ValueRecord {
+    /// The configuration that holds it now.
+    pub owner: i64,
+    /// Its conflict key.
+    pub key: String,
+    pub path: String,
+    pub name: Option<String>,
+    pub prior: Prior,
+    pub written: Written,
+    /// The write was made (false between recording it and making it).
+    pub confirmed: bool,
+}
+
+impl ValueRecord {
+    pub fn same_place(&self, path: &str, name: Option<&str>) -> bool {
+        self.path.eq_ignore_ascii_case(path)
+            && match (&self.name, name) {
+                (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
+/// A Wi-Fi profile configurations set.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WifiRecord {
+    pub owner: i64,
+    pub key: String,
+    /// The profile name (the SSID).
+    pub profile: String,
+    /// A profile of that name was there before.
+    pub prior_existed: bool,
+    /// The settings it was set with (authentication, encryption, connection mode, broadcast).
+    pub fields: String,
+    /// HMAC-SHA-256 of the key it was set with, under [`Ledger::hmac_key`]; `None` for an open network.
+    pub key_hmac: Option<String>,
+    pub secret_version: i64,
+    /// Interfaces it was set on.
+    pub interfaces: BTreeSet<String>,
+    pub confirmed: bool,
+    /// Set while the profile is being removed (no item wants it any more).
+    #[serde(default)]
+    pub removing_since: Option<i64>,
+    /// Interfaces where setting the profile failed, and when to try again.
+    #[serde(default)]
+    pub backoff: BTreeMap<String, Backoff>,
+}
+
+/// When to try an interface again after `WlanSetProfile` failed on it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Backoff {
+    pub next_at: i64,
+    pub delay: i64,
+    pub error: String,
+}
+
+/// What the agent remembers per configuration, for reports and events.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ItemMeta {
+    pub name: String,
+    pub type_name: String,
+    pub revision: i64,
+    /// The state and detail last reported, so events are sent once per change (also across restarts).
+    pub last_state: Option<ItemState>,
+    pub last_detail: String,
+    /// The revision `applied` was last reached at, and when.
+    pub applied_revision: i64,
+    pub applied_at: Option<String>,
+    pub drift_corrections: u64,
+    pub last_drift_at: Option<String>,
+    /// Keys that are contested now.
+    pub contested: BTreeSet<String>,
+    /// The last report, sent again until the next pass (after a restart, too).
+    pub last_report: Option<ItemReport>,
+}
+
+/// One drift correction, for the contested rule (three within 24 hours).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriftMark {
+    pub owner: i64,
+    pub key: String,
+    /// The user SID for user scope, empty for the machine: three users who each change their own value once do not
+    /// make a key contested.
+    #[serde(default)]
+    pub scope: String,
+    pub at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct Ledger {
+    /// 32 random bytes in hex: the key Wi-Fi key HMACs are made with.
+    pub hmac_key: String,
+    /// `HKLM` values and list keys.
+    pub machine: Vec<ValueRecord>,
+    pub wifi: Vec<WifiRecord>,
+    /// Per user SID, and [`DEFAULT_MOUNT`] for the default profile.
+    pub users: BTreeMap<String, Vec<ValueRecord>>,
+    pub items: BTreeMap<i64, ItemMeta>,
+    pub drift: Vec<DriftMark>,
+}
+
+impl Ledger {
+    /// Reads the ledger. A missing file is an empty ledger. A file that is too large or not a ledger is set aside as
+    /// `configurations.json.unreadable` and the agent starts over (it can no longer undo what it recorded). Any other
+    /// error (the file is in use, say) is `Err`: nothing may run, and above all nothing may be saved over the file,
+    /// until it can be read.
+    pub fn load(path: &Path) -> Result<Ledger, String> {
+        let set_aside = |why: &str| -> Result<Ledger, String> {
+            let aside = path.with_extension("json.unreadable");
+            match std::fs::rename(path, &aside) {
+                Ok(()) => {
+                    log::error!(target: "configs", "{} {why}; it was set aside as {} and configurations start over", path.display(), aside.display());
+                    Ok(Ledger::default())
+                }
+                Err(e) => Err(format!("it {why} and could not be set aside: {e}")),
+            }
+        };
+        let meta = match std::fs::metadata(path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Ledger::default()),
+            Err(e) => return Err(e.to_string()),
+        };
+        if meta.len() > MAX_LEDGER_BYTES {
+            return set_aside("is too large");
+        }
+        let bytes = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Ledger::default()),
+            Err(e) => return Err(e.to_string()),
+        };
+        match serde_json::from_slice(&bytes) {
+            Ok(l) => Ok(l),
+            Err(e) => set_aside(&format!("cannot be read ({e})")),
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        kajigger_common::files::write_json_atomic(path, self)
+    }
+
+    /// The records of one hive.
+    pub fn records(&self, hive: &Hive) -> &[ValueRecord] {
+        match hive {
+            Hive::Machine => &self.machine,
+            Hive::User(name) => self.users.get(name).map(Vec::as_slice).unwrap_or(&[]),
+        }
+    }
+
+    pub fn records_mut(&mut self, hive: &Hive) -> &mut Vec<ValueRecord> {
+        match hive {
+            Hive::Machine => &mut self.machine,
+            Hive::User(name) => self.users.entry(name.clone()).or_default(),
+        }
+    }
+
+    /// Whether anything is still recorded for a configuration.
+    pub fn holds(&self, owner: i64) -> bool {
+        self.machine.iter().any(|r| r.owner == owner)
+            || self.wifi.iter().any(|r| r.owner == owner)
+            || self.users.values().flatten().any(|r| r.owner == owner)
+    }
+
+    /// Keeps drift marks of the last 24 hours, and says whether a key had [`super::engine::CONTESTED_AFTER`] of them
+    /// in one scope (the machine, or one user).
+    pub fn contested(&mut self, owner: i64, key: &str, now: i64) -> bool {
+        self.drift.retain(|d| now - d.at < 24 * 3600);
+        let mut per_scope: BTreeMap<&str, usize> = BTreeMap::new();
+        for d in self.drift.iter().filter(|d| d.owner == owner && d.key == key) {
+            *per_scope.entry(d.scope.as_str()).or_default() += 1;
+        }
+        per_scope.values().any(|n| *n >= super::engine::CONTESTED_AFTER)
+    }
+
+    /// Forgets empty user entries.
+    pub fn tidy(&mut self) {
+        self.users.retain(|_, v| !v.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("kajigger-ledger-{}", uuid::Uuid::new_v4().as_simple()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        dir.join("configurations.json")
+    }
+
+    #[test]
+    fn a_missing_ledger_is_empty() {
+        let path = scratch();
+        assert_eq!(Ledger::load(&path), Ok(Ledger::default()));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_ledger_that_is_not_one_is_set_aside_before_starting_over() {
+        let path = scratch();
+        std::fs::write(&path, b"{ not json").unwrap();
+        assert_eq!(Ledger::load(&path), Ok(Ledger::default()));
+        assert!(!path.exists());
+        assert_eq!(std::fs::read(path.with_extension("json.unreadable")).unwrap(), b"{ not json");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_ledger_that_is_too_large_is_set_aside() {
+        let path = scratch();
+        let f = std::fs::File::create(&path).unwrap();
+        f.set_len(MAX_LEDGER_BYTES + 1).unwrap();
+        drop(f);
+        assert_eq!(Ledger::load(&path), Ok(Ledger::default()));
+        assert!(!path.exists() && path.with_extension("json.unreadable").exists());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_ledger_in_use_is_an_error_and_stays_where_it_is() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let path = scratch();
+        std::fs::write(&path, b"{}").unwrap();
+        let lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+        assert!(Ledger::load(&path).is_err());
+        drop(lock);
+        assert!(path.exists() && !path.with_extension("json.unreadable").exists());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn priors_keep_only_small_values() {
+        assert_eq!(Prior::of_value(None), Prior::Absent);
+        assert_eq!(Prior::of_value(Some(&RegData::Dword(1))), Prior::Value { data: RegData::Dword(1) });
+        let small = RegData::Sz("x".repeat(MAX_PRIOR_TEXT_BYTES));
+        assert_eq!(Prior::of_value(Some(&small)), Prior::Value { data: small.clone() });
+        let big = RegData::Sz("x".repeat(MAX_PRIOR_TEXT_BYTES + 1));
+        assert_eq!(Prior::of_value(Some(&big)), Prior::Unrestorable);
+        let raw = RegData::Raw { ty: 3, hex: "00".into() };
+        assert_eq!(Prior::of_value(Some(&raw)), Prior::Unrestorable);
+        let list = vec![("1".to_string(), small)];
+        assert_eq!(Prior::of_list(Some(&list)), Prior::List { values: list.clone() });
+        let many: Vec<_> = (0..=MAX_PRIOR_LIST).map(|i| (i.to_string(), RegData::Dword(0))).collect();
+        assert_eq!(Prior::of_list(Some(&many)), Prior::Unrestorable);
+        assert_eq!(Prior::of_list(Some(&[("1".to_string(), big)])), Prior::Unrestorable);
+    }
+}

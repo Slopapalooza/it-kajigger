@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use kajigger_common::traylink::{
     decode, read_frame, write_frame, AgentToTray, PrintersAnswer, TrayToAgent, CLIENT_ACCESS, FEATURE_PRINTERS,
+    FEATURE_SETTINGS,
     PIPE_NAME, SERVICE_OWNER_SID,
 };
 use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, INVALID_HANDLE_VALUE};
@@ -173,6 +174,22 @@ fn connect(name: &str) -> io::Result<File> {
     Ok(pipe)
 }
 
+/// Tells the windows of this session that settings changed (protocol section 16.8): first with `TraySettings`, which
+/// the taskbar reads, then with no parameter. Each window gets at most 2 seconds, and hung ones are skipped.
+fn broadcast_settings_change() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
+    };
+    let tray_settings = wide("TraySettings");
+    for lparam in [tray_settings.as_ptr() as isize, 0] {
+        let mut result = 0usize;
+        // SAFETY: a broadcast with a NUL-terminated string (or nothing) that lives until the call returns.
+        unsafe {
+            SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, lparam, SMTO_ABORTIFHUNG, 2000, &mut result);
+        }
+    }
+}
+
 /// One connection: hello, then a request and its answer at a time, until either side hangs up.
 pub fn session(name: &str) -> io::Result<()> {
     let mut pipe = connect(name)?;
@@ -180,13 +197,20 @@ pub fn session(name: &str) -> io::Result<()> {
         &mut pipe,
         &TrayToAgent::Hello {
             version: kajigger_common::AGENT_VERSION.to_string(),
-            features: vec![FEATURE_PRINTERS.to_string()],
+            features: vec![FEATURE_PRINTERS.to_string(), FEATURE_SETTINGS.to_string()],
         },
     )?;
     loop {
         let body = read_frame(&mut pipe)?;
         let request = match decode::<AgentToTray>(&body) {
             Ok(AgentToTray::PrintersRequest(r)) => r,
+            Ok(AgentToTray::SettingsChanged) => {
+                if ENABLED.load(Ordering::Relaxed) {
+                    // On a thread of its own: a hung window must not hold up the link.
+                    std::thread::spawn(broadcast_settings_change);
+                }
+                continue;
+            }
             Err(e) => return Err(io::Error::new(io::ErrorKind::InvalidData, e)),
         };
         if !ENABLED.load(Ordering::Relaxed) {
@@ -302,7 +326,7 @@ mod tests {
         match decode::<TrayToAgent>(&service.read()).expect("hello") {
             TrayToAgent::Hello { version, features } => {
                 assert_eq!(version, kajigger_common::AGENT_VERSION);
-                assert_eq!(features, vec![FEATURE_PRINTERS.to_string()]);
+                assert_eq!(features, vec![FEATURE_PRINTERS.to_string(), FEATURE_SETTINGS.to_string()]);
             }
             other => panic!("{other:?}"),
         }

@@ -71,6 +71,11 @@ func TestRouteTablePermissions(t *testing.T) {
 		{"GET", "/contacts/3/custom-fields", []string{"docs.view"}},
 		{"PUT", "/contacts/3/custom-fields", []string{"docs.edit"}},
 		{"POST", "/contacts/3/custom-fields/pin/reveal", []string{"credentials.reveal"}},
+		{"GET", "/rmm/configurations/7/devices", []string{"devices.view"}},
+		{"POST", "/rmm/configurations", []string{"automation.edit"}},
+		{"PATCH", "/rmm/configurations/7", []string{"automation.edit"}},
+		{"POST", "/rmm/configurations/7/policies", []string{"automation.edit"}},
+		{"POST", "/rmm/configurations/7/retry", []string{"automation.edit", "devices.manage"}},
 	}
 	for _, c := range cases {
 		got, ok := Match(c.method, c.path)
@@ -94,6 +99,7 @@ func TestCheckRoute(t *testing.T) {
 	viewerRevealer := user([]string{"credentials.reveal", "credentials.view", "tickets.view"}, true)
 	librarian := user([]string{"devices.view", "library.edit"}, true)
 	limitedLibrarian := user([]string{"devices.view", "library.edit"}, false, 4)
+	limitedManager := user([]string{"devices.view", "devices.manage"}, false, 4)
 
 	cases := []struct {
 		name         string
@@ -144,6 +150,14 @@ func TestCheckRoute(t *testing.T) {
 		{"tech cannot set a client's IT folder", tech, "PUT", "/rmm/clients/4/it-folder", false},
 		{"admin sets the IT folder", admin, "PUT", "/rmm/clients/4/it-folder", true},
 		{"readonly reads the IT folder", readonly, "GET", "/rmm/it-folder", true},
+		// Configurations: changing them is automation (across clients); Retry is open to device managers of some
+		// clients too, and the handler keeps to their devices.
+		{"tech creates configurations", tech, "POST", "/rmm/configurations", true},
+		{"limited cannot create configurations", limited, "POST", "/rmm/configurations", false},
+		{"limited manager retries", limitedManager, "POST", "/rmm/configurations/7/retry", true},
+		{"limited manager cannot change one", limitedManager, "PATCH", "/rmm/configurations/7", false},
+		{"readonly cannot retry", readonly, "POST", "/rmm/configurations/7/retry", false},
+		{"readonly reads configurations", readonly, "GET", "/rmm/configurations/7", true},
 	}
 	for _, c := range cases {
 		err := checkRoute(c.u, c.method, split(c.path))

@@ -332,6 +332,9 @@ never logged, and never part of the job's output or result. The agent sends it a
 server answers, for up to two minutes. The server accepts it only for a `bitlocker_enable` job of this device that is
 `sent` or `running`, for the job's drive, and with a well-formed key ID and password. Repeating it stores nothing new.
 
+**`config_secret_request`** `{ "type": "config_secret_request", "id", "configuration_id", "secret_version" }`: the
+agent asks for a configuration's secrets (section 16.6). Sent only on the live connection, never queued.
+
 **`jit_up`** `{ "type": "jit_up", "payload": { ... } }`: a frame from the JIT admin module's broker, relayed
 unchanged (section 14.3). Only while the device is approved; never stored in the outbox.
 
@@ -401,6 +404,9 @@ it again. Otherwise `stored: false` with an `error` that never repeats the passw
 agent is not waiting for is ignored.
 
 **`ping`** `{ "type": "ping" }`
+
+**`config_secret`** and **`configurations_retry`** (agents with `configurations`): a configuration's secrets for the
+agent's `config_secret_request`, and "apply configurations now" (sections 16.6 and 16.8).
 
 **`server_address`** `{ "type": "server_address", "url": "https://rmm.example.com" }`: the server's address is now
 this https URL; the agent checks it and moves there (section 2.5).
@@ -1124,9 +1130,10 @@ service talk besides the files above.
 
 | Direction | `type` | Fields |
 |---|---|---|
-| tray to service, first | `hello` | `{ version, features: ["printers"] }`, within 3 seconds of connecting (10 before agent 0.1.42) |
+| tray to service, first | `hello` | `{ version, features: ["printers", "settings"] }`, within 3 seconds of connecting (10 before agent 0.1.42) |
 | service to tray | `printers_request` | `{ id, request }`. `request` is `{ op: "list" }`, `{ op: "jobs", printer }`, or `{ op: "job_control", printer, job_id, action: "cancel"\|"pause"\|"resume"\|"restart", expect: { document?, submitted? } }` |
 | tray to service | `printers_answer` | `{ id, status: "ok"\|"stale"\|"failed", error, result }` |
+| service to tray | `settings_changed` | `{ }`, to trays whose hello lists the feature `settings` (agent 0.1.44 and later), after values were written into that user's hive (section 16.8). No answer. |
 
 - `list` answers `{ printers: [{ name, server, status: [..], jobs, driver, port, location, comment }], default }`:
   the user's connections (`EnumPrinters` with `PRINTER_ENUM_CONNECTIONS`) and their default printer.
@@ -2579,7 +2586,8 @@ by `id`, like `files`) and the device's overrides:
 - **When it acts:** at once when the policy changes, at service start, 5 seconds after a user signs in (user scope),
   when the server sends `configurations_retry`, and in an hourly check that reads what each item set and corrects what
   differs (drift). In safe mode nothing is applied or undone: each item is reported `failed` with `detail: "skipped:
-  agent is in safe mode"`.
+  agent is in safe mode"`, and each configuration the ledger still holds changes for that is no longer in `items` is
+  reported `removing` with the same detail. Both keep `applied_at` and the drift counters from the ledger.
 
 ### 16.2 Type `wifi` (machine)
 
@@ -2597,22 +2605,38 @@ by `id`, like `files`) and the device's overrides:
   password is never on a command line.
 - Check: `WlanGetProfile` (with the plaintext key, as SYSTEM) on each interface; the fields must match and the key's
   HMAC-SHA-256 under the agent's own random ledger key must equal the one recorded when it was set. A difference
-  is drift: the agent asks for the secret (16.6) and sets the profile again.
-- No wireless interface, or the WLAN AutoConfig service not running: `not_applicable` (`detail` says which); an
-  interface added later gets the profile at the next check.
+  is drift: the agent asks for the secret (16.6) and sets the profile again. The secret is asked for only when an
+  interface needs the profile set; interfaces that already match are left alone.
+- When `WlanSetProfile` fails on an interface, that interface waits 15 minutes before the next try, doubling after each
+  failure up to 6 hours (the item is `failed` until then, `detail` naming the error and when it is tried again); a
+  success ends the wait. So one broken adapter never spends the server's 10 requests an hour (16.6).
+- No wireless interface, the WLAN AutoConfig service not running, or no WLAN support installed (a server without
+  the Wireless LAN Service feature; the agent loads `wlanapi.dll` only when needed, so it starts there): 
+  `not_applicable` (`detail` says which); an interface added later gets the profile at the next check.
 - A profile of the same name that was there before is replaced (the ledger records that it existed). Undo deletes
-  the profile from every interface.
+  the profile from every interface it was set on. An interface that is not present then (an unplugged USB adapter, or
+  every interface while the WLAN service is stopped) keeps the record, and the item stays `removing`, until it is
+  back. 30 days after the removal began the interfaces still missing are given up, with an `info` event naming how
+  many kept the profile.
 - Conflict key: `wifi:<ssid in lowercase>`.
 
 ### 16.3 Type `browser` (machine)
 
 ```json
 { "browsers": ["chrome", "edge"],
-  "policies": [ { "name": "HomepageLocation", "value": "https://intranet.example", "level": "mandatory | recommended" } ] }
+  "policies": [ { "name": "HomepageLocation", "value": "https://intranet.example", "level": "mandatory | recommended" },
+                { "name": "IncognitoModeAvailability", "value": 1, "browsers": ["chrome"] },
+                { "name": "InPrivateModeAvailability", "value": 1, "browsers": ["edge"] } ] }
 ```
 
-- `browsers`: one or both of `chrome`, `edge`. `policies`: 1 to 200 entries, names unique (case ignored).
-- `name`: `^[A-Za-z][A-Za-z0-9]{0,99}$`. `value`: text (at most 8,192 characters, no NUL), a whole number from 0 to
+- `browsers`: one or both of `chrome`, `edge`. `policies`: 1 to 200 entries.
+- An entry's own `browsers` (optional) is a non-empty subset of the item's `browsers`; the entry is written only for
+  those, and its conflict keys are only theirs. Absent means all of the item's browsers. It exists because some
+  policies have different names in the two browsers. Names are unique per browser (case ignored), so a
+  `HomepageLocation` entry for `chrome` and another for `edge` are both valid.
+- `level` (default `mandatory`).
+- `name`: `^[A-Za-z][A-Za-z0-9]{0,99}$`, and not `Recommended` (case ignored): a list policy of that name would be
+  the `Recommended` subkey itself, and setting it would replace every recommended policy. `value`: text (at most 8,192 characters, no NUL), a whole number from 0 to
   4,294,967,295, `true`/`false`, or a list of 1 to 1,000 texts (each at most 2,048 characters, no NUL). Dictionary
   policies are given as their JSON text.
 - Where it goes: `HKLM\SOFTWARE\Policies\Google\Chrome` (Chrome) and `HKLM\SOFTWARE\Policies\Microsoft\Edge` (Edge);
@@ -2623,8 +2647,8 @@ by `id`, like `files`) and the device's overrides:
 - Warning (not a failure): on a device that is neither joined to a domain nor Entra-joined, the item is `applied`
   with the warning `This device is not domain-joined or managed, so Chrome and Edge ignore some policies here (for
   example the homepage and startup pages).`
-- Conflict keys: `<browser>:<name in its given case>`, compared case-insensitively, one per browser and policy
-  (`chrome:HomepageLocation`), whatever the level.
+- Conflict keys: `<browser>:<name in its given case>`, compared case-insensitively, one per browser the entry is
+  written for (`chrome:HomepageLocation`), whatever the level.
 
 ### 16.4 Type `taskbar` (user)
 
@@ -2670,13 +2694,33 @@ The agent keeps a ledger in its data folder (SYSTEM and Administrators only): fo
 list subkey it wrote (with what was there before: absent, or the type and data) and every object it created (Wi-Fi
 profiles), per user for user scope, plus the `once` writes it made.
 
-- **Undo** happens when an item leaves `items`, and for a key when it moves into the item's `skip` or out of its
-  settings. A value goes back to what it was before, but only while it still holds what the agent wrote (a user's own
-  later change stays); a list subkey is restored the same way; a created Wi-Fi profile is deleted. User-scope undo
-  runs in loaded hives at once and in other profiles at their next sign-in, and in the default profile.
+- What was there before is kept only when it is a `REG_DWORD` or a `REG_SZ` of at most 1 KiB (for a list subkey: at
+  most 1,000 such values). Anything else (a user can put a huge value in their own hive) is recorded as
+  `unrestorable`: undo then deletes the value (or empties the list subkey), and the item carries the warning `the
+  earlier value of <name> could not be kept (too large, or of another type); removing this configuration deletes
+  it`, prefixed with the account for user scope.
+- In a user's hive the agent opens each key one step at a time without following registry links, and refuses a key
+  that is a link, so a user cannot point its writes at a key of the machine's.
+
+- The ledger is kept per place (a registry value, a list subkey, a Wi-Fi profile), not per item. When a key moves
+  into an item's `skip` because a stronger item now sets it, the record passes to the stronger item, which writes its
+  value: nothing is undone in between, and the value from before either of them is what a later undo restores.
+- **Undo** happens when no item in `items` wants a place any more: its item left `items`, or the key left the
+  item's settings, or moved into its `skip` with no other item setting it. A value goes back to what it was before,
+  but only while it still holds what the agent wrote (a user's own later change stays); a list subkey is restored
+  the same way; a created Wi-Fi profile is deleted from every interface. User-scope undo runs in loaded hives at once
+  and in other profiles at their next sign-in, and in the default profile.
+- An item that is `failed` because its settings cannot be read keeps what it wrote earlier: nothing of it is undone
+  until it can be read again or leaves `items`.
 - An item still being undone is reported with `state: "removing"`; once done it leaves the report.
 - The ledger is written before each change it records (a change cut off by a restart is undone or finished at the
-  next pass, never forgotten).
+  next pass, never forgotten). It is `configurations.json` in the data folder (at most 16 MiB). One that is too
+  large or not a ledger is first set aside as `configurations.json.unreadable`, and then the agent starts over (it
+  can no longer undo earlier changes); if it cannot be set aside, nothing runs. One that cannot be read for another
+  reason (in use, say) is never replaced: no pass runs, every item is reported `failed` with `detail` saying so, and
+  the agent tries to read it again a minute later.
+- Drift corrections count toward `contested` (16.7) separately for each user in user scope, so three users who each
+  change their own value once do not make a key contested.
 
 ### 16.6 Secrets
 
@@ -2739,8 +2783,8 @@ Sent after each pass that changed something or found a new state, and with the h
 | `contested` | `warning` | A key became `contested`. |
 | `removed` | `info` | An item was undone. |
 
-Server to agent `{ "type": "configurations_retry", "ids": [7] }`: run a pass now for those items (empty `ids`: all),
-ignoring any backoff.
+Server to agent `{ "type": "configurations_retry", "ids": [7] }`: run a pass now. A pass always covers every item, so
+`ids` only says which ones the technician meant (empty: all).
 
 Tray link (section 7.1): a tray whose `hello` lists the feature `settings` receives `{ "type": "settings_changed" }`
 after the service wrote values into its user's hive. The tray broadcasts `WM_SETTINGCHANGE` (with `TraySettings`,

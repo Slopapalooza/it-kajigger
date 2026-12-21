@@ -113,6 +113,7 @@ func (m *module) onHeartbeat(ctx context.Context, c *agentConn, raw []byte) erro
 		c.push(map[string]any{"type": "state", "isolation_desired": desired, "isolation_reason": reason})
 	}
 	m.evalConditions(ctx, c.deviceID, &mt)
+	m.evalConfigAlert(ctx, c.deviceID)
 	m.recomputeHealth(ctx, c.deviceID)
 	m.considerUpdateSoon(ctx, c)
 	m.offerAddressSoon(c)
@@ -154,6 +155,8 @@ func (m *module) onInventory(ctx context.Context, c *agentConn, raw []byte) erro
 		err = m.ingestEncryption(ctx, c.deviceID, inv.Data)
 	case "library":
 		err = m.ingestLibrary(ctx, c, inv.Data)
+	case "configurations":
+		err = m.ingestConfigurations(ctx, c, inv.Data)
 	default:
 		return nil
 	}
@@ -414,6 +417,8 @@ func (m *module) onEvent(ctx context.Context, c *agentConn, raw []byte) error {
 		m.a.LogActivity(ctx, app.Activity{DeviceID: c.deviceID, Kind: "agent.agent_updated", Severity: ev.Severity, Message: nonEmpty(ev.Message, ev.Kind), Data: boundEventData(ev.Data)})
 	case "library":
 		m.onLibraryEvent(ctx, c, ev.Severity, ev.Message, ev.Data)
+	case "configuration":
+		m.onConfigurationEvent(ctx, c, ev.Severity, ev.Message, ev.Data)
 	case "condition":
 		id, _ := ev.Data["condition_id"].(string)
 		state, _ := ev.Data["state"].(string)

@@ -18,6 +18,17 @@ export type WhatsNewRelease = { version: string; items: WhatsNewItem[] };
 
 export const WHATS_NEW: WhatsNewRelease[] = [
   {
+    version: "0.1.26",
+    items: [
+      {
+        title: "Configurations",
+        body: "Define a Wi-Fi network, Chrome and Edge settings, or a taskbar layout once under Automation › Configurations, then add it to a policy. Devices apply it, put it back within the hour when something changes it, and undo it when it is removed. The device page's Configurations tab shows how each one is doing. Needs agent 0.1.44.",
+        to: "/configurations",
+        link: "Open Configurations",
+      },
+    ],
+  },
+  {
     version: "0.1.25",
     items: [
       {

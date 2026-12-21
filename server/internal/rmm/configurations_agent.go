@@ -1,0 +1,650 @@
+package rmm
+
+// Configurations on devices (docs/agent-protocol.md section 16): the policy section "configurations" with conflicts
+// resolved, the secrets agents ask for, configurations_retry, what agents report, their events, and the alert.
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"regexp"
+	"slices"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+
+	"github.com/jackc/pgx/v5"
+
+	"kajigger/internal/app"
+)
+
+// PolicyConfiguration is an entry of a policy's configurations list (merged by id, like files).
+type PolicyConfiguration struct {
+	ID              string `json:"id"`
+	ConfigurationID int64  `json:"configuration_id"`
+	Disabled        bool   `json:"disabled,omitempty"`
+}
+
+// cfgSource says what brought a configuration to a device: a policy, or the device's own overrides.
+type cfgSource struct {
+	Kind       string `json:"kind"` // policy | device
+	PolicyID   int64  `json:"policy_id,omitempty"`
+	PolicyName string `json:"policy_name,omitempty"`
+}
+
+// cfgOverride is a conflict key a stronger configuration took.
+type cfgOverride struct {
+	Key             string `json:"key"`
+	ConfigurationID int64  `json:"configuration_id"`
+	Name            string `json:"name"`
+}
+
+// resolvedConfig is a configuration as it applies to one device.
+type resolvedConfig struct {
+	ID            int64
+	Name          string
+	Type          string
+	Scope         string
+	Revision      int
+	SecretVersion int
+	Settings      map[string]any
+	Keys          []string      // every conflict key it claims, in their given case
+	Skip          []string      // the keys a stronger configuration took
+	OverriddenBy  []cfgOverride // who took them
+	Sources       []cfgSource
+	Unsupported   bool // the device's agent cannot apply it (too old, or does not know the type)
+	Overridden    bool // every key was taken: it is not sent
+}
+
+// Sent reports whether the configuration is in the agent's section.
+func (rc resolvedConfig) Sent() bool { return !rc.Unsupported && !rc.Overridden }
+
+// cfgClass maps a policy device class to a configuration's device_class ("" = configurations never apply).
+func cfgClass(class string) string {
+	switch class {
+	case "windows_workstation":
+		return "workstation"
+	case "windows_server":
+		return "server"
+	}
+	return ""
+}
+
+// decodeSettings reads stored settings, keeping numbers exact.
+func decodeSettings(raw []byte) map[string]any {
+	var out map[string]any
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if dec.Decode(&out) != nil || out == nil {
+		return map[string]any{}
+	}
+	return out
+}
+
+// cutRunes shortens s to at most n characters.
+func cutRunes(s string, n int) string {
+	if utf8.RuneCountInString(s) <= n {
+		return s
+	}
+	return string([]rune(s)[:n])
+}
+
+// configSupport says whether a device's agent takes the configurations section, and which types it applies: the
+// connected agent's capabilities, or, while it is offline, its last reported version.
+func (m *module) configSupport(deviceID int64, agentVersion string) (bool, func(typ string) bool) {
+	if c := m.hub.get(deviceID); c != nil {
+		return c.caps["configurations"], func(typ string) bool { return c.caps["config."+typ] }
+	}
+	ok := agentVersion != "" && cmpVersion(agentVersion, configMinAgent) >= 0
+	return ok, func(string) bool { return ok }
+}
+
+// applyConfigurations resolves the configurations the device's policies (and overrides) list, strongest first, with
+// conflicts settled, into ep.Configs, and adds the agent's "configurations" section when its agent takes it. A device
+// whose agent does not is sent nothing new, so its policy version stays as it was.
+func (m *module) applyConfigurations(ctx context.Context, ep *effectivePolicy, deviceID, clientID int64, class, agentVersion string) {
+	supported, typeOK := m.configSupport(deviceID, agentVersion)
+	ep.ConfigsSupported = supported
+	ep.Configs = m.resolveConfigs(ctx, ep, clientID, class, typeOK, supported)
+	if !supported {
+		return
+	}
+	items := []any{}
+	for i := range ep.Configs {
+		rc := &ep.Configs[i]
+		if !rc.Sent() {
+			continue
+		}
+		skip := rc.Skip
+		if skip == nil {
+			skip = []string{}
+		}
+		item := map[string]any{"id": rc.ID, "revision": rc.Revision, "type": rc.Type, "name": cutRunes(rc.Name, 200),
+			"scope": rc.Scope, "settings": rc.Settings, "skip": skip}
+		if t := cfgTypes[rc.Type]; t != nil && len(t.Secrets) > 0 {
+			item["secret_version"] = rc.SecretVersion
+		}
+		items = append(items, item)
+	}
+	ep.AgentCfg["configurations"] = map[string]any{"items": items}
+	ep.AgentVer = agentConfigVersion(ep.AgentCfg)
+}
+
+// cfgCandidate is a configuration a policy layer lists, with where it stands.
+type cfgCandidate struct {
+	id    int64
+	layer int // the layer that supplied the item (0 = strongest)
+	pos   int // its place in the merged list
+}
+
+// orderedConfigIDs lists the configurations the merged policy applies, strongest first: by the layer that supplied
+// each item (device overrides, then the device's own folder up to the global one, then policy order on a folder),
+// then within that layer's policy by its own items before those it inherits from its parent chain, each in list order.
+// Sources lists every layer that names each.
+func orderedConfigIDs(ep *effectivePolicy) ([]int64, map[int64][]cfgSource) {
+	var cands []cfgCandidate
+	for pos, it := range ep.Cfg.Configurations {
+		if it.Disabled || it.ConfigurationID <= 0 || it.ID == "" {
+			continue
+		}
+		// An item without a known source counts as the weakest (after every layer), never as the device's own.
+		layer := len(ep.Layers)
+		if l, ok := ep.Sources["configurations["+it.ID+"]"]; ok {
+			layer = l
+		} else if ep.Sources == nil {
+			layer = 0 // a single policy on its own (no layers): its list order decides
+		}
+		// Within the layer: its policy chain's order when known, else the merged list's (after every known one).
+		rank := len(ep.Cfg.Configurations) + pos
+		if o, ok := ep.cfgItemOrder[layer][it.ID]; ok {
+			rank = o
+		}
+		cands = append(cands, cfgCandidate{id: it.ConfigurationID, layer: layer, pos: rank})
+	}
+	sort.SliceStable(cands, func(i, j int) bool {
+		if cands[i].layer != cands[j].layer {
+			return cands[i].layer < cands[j].layer
+		}
+		return cands[i].pos < cands[j].pos
+	})
+	var ids []int64
+	sources := map[int64][]cfgSource{}
+	for _, c := range cands {
+		if !slices.Contains(ids, c.id) {
+			ids = append(ids, c.id)
+		}
+		src := cfgSource{Kind: "policy", PolicyID: ep.PolicyID, PolicyName: ep.PolicyName}
+		if c.layer < len(ep.Layers) && ep.Layers != nil {
+			l := ep.Layers[c.layer]
+			if l.Kind == "overrides" {
+				src = cfgSource{Kind: "device"}
+			} else {
+				src = cfgSource{Kind: "policy", PolicyID: l.PolicyID, PolicyName: l.PolicyName}
+			}
+		}
+		if !slices.Contains(sources[c.id], src) {
+			sources[c.id] = append(sources[c.id], src)
+		}
+	}
+	return ids, sources
+}
+
+// resolveConfigs loads the configurations the policy lists that apply to the device (its client is in their scope and
+// its class matches) and settles conflicts: for each conflict key the strongest configuration that the agent can apply
+// wins; the others skip it, and one that loses every key is overridden.
+func (m *module) resolveConfigs(ctx context.Context, ep *effectivePolicy, clientID int64, class string, typeOK func(string) bool, supported bool) []resolvedConfig {
+	ids, sources := orderedConfigIDs(ep)
+	devClass := cfgClass(class)
+	if len(ids) == 0 || devClass == "" {
+		return nil
+	}
+	rows, err := m.a.DB.Query(ctx, `select c.id, c.name, c.type, c.revision, c.secret_version, c.settings, c.device_class
+		from configurations c where c.id = any($1) and (c.all_clients or exists(select 1 from configuration_clients cc
+			where cc.configuration_id = c.id and cc.client_id = $2))`, ids, clientID)
+	if err != nil {
+		slog.Warn("load configurations", "err", err)
+		return nil
+	}
+	loaded := map[int64]resolvedConfig{}
+	for rows.Next() {
+		var rc resolvedConfig
+		var raw []byte
+		var dc string
+		if rows.Scan(&rc.ID, &rc.Name, &rc.Type, &rc.Revision, &rc.SecretVersion, &raw, &dc) != nil {
+			continue
+		}
+		t := cfgTypes[rc.Type]
+		if t == nil || (dc != "all" && dc != devClass) {
+			continue
+		}
+		rc.Scope = t.Scope
+		rc.Settings = decodeSettings(raw)
+		rc.Keys = conflictKeys(rc.Type, rc.Settings)
+		loaded[rc.ID] = rc
+	}
+	rows.Close()
+	return settleConflicts(ids, loaded, sources, typeOK, supported)
+}
+
+// settleConflicts orders the loaded configurations as ids does and gives each conflict key (compared case-insensitively)
+// to the first configuration that claims it and that the agent can apply.
+func settleConflicts(ids []int64, loaded map[int64]resolvedConfig, sources map[int64][]cfgSource, typeOK func(string) bool, supported bool) []resolvedConfig {
+	type owner struct {
+		id   int64
+		name string
+	}
+	claimed := map[string]owner{}
+	var out []resolvedConfig
+	for _, id := range ids {
+		rc, ok := loaded[id]
+		if !ok {
+			continue
+		}
+		rc.Sources = sources[id]
+		rc.Unsupported = !supported || !typeOK(rc.Type)
+		if !rc.Unsupported {
+			for _, k := range rc.Keys {
+				lk := strings.ToLower(k)
+				if o, taken := claimed[lk]; taken {
+					rc.Skip = append(rc.Skip, k)
+					rc.OverriddenBy = append(rc.OverriddenBy, cfgOverride{Key: k, ConfigurationID: o.id, Name: o.name})
+					continue
+				}
+				claimed[lk] = owner{id: rc.ID, name: rc.Name}
+			}
+			sort.Strings(rc.Skip)
+			rc.Overridden = len(rc.Keys) > 0 && len(rc.Skip) == len(rc.Keys)
+		}
+		out = append(out, rc)
+	}
+	return out
+}
+
+// configFor finds a configuration in a device's resolved list.
+func (ep *effectivePolicy) configFor(id int64) *resolvedConfig {
+	for i := range ep.Configs {
+		if ep.Configs[i].ID == id {
+			return &ep.Configs[i]
+		}
+	}
+	return nil
+}
+
+// ---------------------------------------------------------------- secrets (16.6)
+
+// cfgSecretLimit is how many secret requests a device may make per configuration in an hour; cfgSecretDeviceLimit
+// how many it may make in all.
+const (
+	cfgSecretLimit       = 10
+	cfgSecretDeviceLimit = 30
+)
+
+// cfgSecretRequests counts recent requests per device (key {device, 0}) and per device and configuration. Keys
+// without a request in the last hour are swept every ten minutes, so the map stays as small as the recent traffic.
+var cfgSecretRequests = struct {
+	mu    sync.Mutex
+	m     map[[2]int64][]time.Time
+	swept time.Time
+}{m: map[[2]int64][]time.Time{}}
+
+// takeSecretSlot counts a request against key and reports whether it is within limit. Call with the lock held.
+func takeSecretSlot(key [2]int64, limit int, now time.Time) bool {
+	recent := cfgSecretRequests.m[key][:0]
+	for _, t := range cfgSecretRequests.m[key] {
+		if now.Sub(t) < time.Hour {
+			recent = append(recent, t)
+		}
+	}
+	if len(recent) >= limit {
+		cfgSecretRequests.m[key] = recent
+		return false
+	}
+	cfgSecretRequests.m[key] = append(recent, now)
+	return true
+}
+
+// allowDeviceSecretRequest counts a request against the device's overall limit (and sweeps stale keys).
+func allowDeviceSecretRequest(deviceID int64, now time.Time) bool {
+	cfgSecretRequests.mu.Lock()
+	defer cfgSecretRequests.mu.Unlock()
+	if now.Sub(cfgSecretRequests.swept) > 10*time.Minute {
+		for k, list := range cfgSecretRequests.m {
+			if len(list) == 0 || now.Sub(list[len(list)-1]) >= time.Hour {
+				delete(cfgSecretRequests.m, k)
+			}
+		}
+		cfgSecretRequests.swept = now
+	}
+	return takeSecretSlot([2]int64{deviceID, 0}, cfgSecretDeviceLimit, now)
+}
+
+// allowSecretRequest counts a request for one configuration and reports whether it is within the limit.
+func allowSecretRequest(deviceID, configID int64, now time.Time) bool {
+	cfgSecretRequests.mu.Lock()
+	defer cfgSecretRequests.mu.Unlock()
+	return takeSecretSlot([2]int64{deviceID, configID}, cfgSecretLimit, now)
+}
+
+// openConfigSecrets opens a configuration's stored secrets (nil when none are stored).
+func (m *module) openConfigSecrets(enc []byte) (map[string]string, error) {
+	if len(enc) == 0 {
+		return nil, nil
+	}
+	plain, err := m.a.Vault.Open(enc)
+	if err != nil {
+		return nil, err
+	}
+	var out map[string]string
+	if err := json.Unmarshal([]byte(plain), &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// sealConfigSecrets seals secrets for storage (nil when there are none).
+func (m *module) sealConfigSecrets(s map[string]string) ([]byte, error) {
+	if len(s) == 0 {
+		return nil, nil
+	}
+	b, _ := json.Marshal(s)
+	return m.a.Vault.Seal(string(b))
+}
+
+// onConfigSecretRequest answers an agent's config_secret_request (16.6): only for a configuration in the device's
+// section right now, at its current secret version, at most cfgSecretLimit times an hour. Values go only into the
+// answer frame; the device's activity records that they were sent.
+func (m *module) onConfigSecretRequest(ctx context.Context, c *agentConn, raw []byte) error {
+	var req struct {
+		ID              string `json:"id"`
+		ConfigurationID int64  `json:"configuration_id"`
+		SecretVersion   int    `json:"secret_version"`
+	}
+	if json.Unmarshal(raw, &req) != nil || !c.approved || !c.caps["configurations"] || req.ConfigurationID <= 0 {
+		return nil
+	}
+	reply := func(fields map[string]any) {
+		fields["type"] = "config_secret"
+		fields["id"] = truncate(req.ID, 64)
+		fields["configuration_id"] = req.ConfigurationID
+		c.push(fields)
+	}
+	now := time.Now()
+	if !allowDeviceSecretRequest(c.deviceID, now) {
+		reply(map[string]any{"error": "too many requests"})
+		return nil
+	}
+	// A cheap check first: a configuration the cached policy does not send is refused without a resolution, and
+	// without a counter of its own.
+	if ep, err := m.cachedPolicy(ctx, c.deviceID); err != nil {
+		return err
+	} else if rc := ep.configFor(req.ConfigurationID); rc == nil || !rc.Sent() {
+		reply(map[string]any{"error": "not assigned to this device"})
+		return nil
+	}
+	if !allowSecretRequest(c.deviceID, req.ConfigurationID, now) {
+		reply(map[string]any{"error": "too many requests"})
+		return nil
+	}
+	// Then the policy as it is now, which a change of the last minute may not have reached the cache yet.
+	ep, err := m.resolvePolicy(ctx, c.deviceID)
+	if err != nil {
+		return err
+	}
+	rc := ep.configFor(req.ConfigurationID)
+	if rc == nil || !rc.Sent() {
+		reply(map[string]any{"error": "not assigned to this device"})
+		return nil
+	}
+	t := cfgTypes[rc.Type]
+	if t == nil || len(t.Secrets) == 0 {
+		reply(map[string]any{"error": "this configuration has no secrets"})
+		return nil
+	}
+	var enc []byte
+	var version int
+	var name string
+	if err := m.a.DB.QueryRow(ctx, `select secrets_enc, secret_version, name from configurations where id = $1`, req.ConfigurationID).
+		Scan(&enc, &version, &name); err != nil {
+		reply(map[string]any{"error": "not assigned to this device"})
+		return nil
+	}
+	if version != req.SecretVersion {
+		reply(map[string]any{"error": fmt.Sprintf("secret version %d is not current", req.SecretVersion)})
+		return nil
+	}
+	secrets, err := m.openConfigSecrets(enc)
+	if err != nil {
+		slog.Error("open configuration secrets", "configuration", req.ConfigurationID, "err", err)
+		reply(map[string]any{"error": "the server could not read the stored secret"})
+		return nil
+	}
+	values := map[string]any{}
+	for _, f := range t.Secrets {
+		if v, ok := secrets[f]; ok {
+			values[f] = v
+		}
+	}
+	if len(values) == 0 {
+		reply(map[string]any{"error": "no secret is stored"})
+		return nil
+	}
+	reply(map[string]any{"secret_version": version, "values": values})
+	m.a.LogActivity(ctx, app.Activity{DeviceID: c.deviceID, Kind: "configuration.secret_sent", Severity: "info",
+		Message: fmt.Sprintf("Received the %s of %s (version %d)", strings.Join(t.Secrets, " and "), name, version),
+		Data:    map[string]any{"configuration_id": req.ConfigurationID, "secret_version": version}})
+	return nil
+}
+
+// ---------------------------------------------------------------- reports (16.7)
+
+var (
+	cfgItemStates = map[string]bool{"applied": true, "failed": true, "waiting_sign_in": true, "waiting_secret": true,
+		"not_applicable": true, "removing": true}
+	cfgKeyStates = map[string]bool{"applied": true, "failed": true, "waiting_sign_in": true, "waiting_secret": true,
+		"not_applicable": true, "removing": true, "contested": true}
+	sidPattern = regexp.MustCompile(`^S-1-[0-9]+(-[0-9]+){1,15}$`)
+)
+
+// cfgLine cleans agent text: control characters become spaces, and it is cut to n characters.
+func cfgLine(s string, n int) string {
+	s = strings.ToValidUTF8(s, "")
+	s = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		return r
+	}, s)
+	return cutRunes(strings.TrimSpace(s), n)
+}
+
+type cfgReportItem struct {
+	ID               int64             `json:"id"`
+	Revision         int               `json:"revision"`
+	Type             string            `json:"type"`
+	State            string            `json:"state"`
+	Detail           string            `json:"detail"`
+	Warnings         []string          `json:"warnings"`
+	Keys             []json.RawMessage `json:"keys"`
+	Users            []json.RawMessage `json:"users"`
+	AppliedAt        *string           `json:"applied_at"`
+	CheckedAt        *string           `json:"checked_at"`
+	DriftCorrections int               `json:"drift_corrections"`
+	LastDriftAt      *string           `json:"last_drift_at"`
+}
+
+// cleanReportItem bounds one reported item; ok is false for an item to drop.
+func cleanReportItem(it cfgReportItem) (cfgReportItem, []map[string]any, []map[string]any, bool) {
+	if it.ID <= 0 || !cfgItemStates[it.State] {
+		return it, nil, nil, false
+	}
+	if it.Revision < 0 {
+		it.Revision = 0
+	}
+	it.Type = cfgLine(it.Type, 32)
+	it.Detail = cfgLine(it.Detail, 500)
+	var warnings []string
+	for _, w := range it.Warnings {
+		if len(warnings) < 10 {
+			warnings = append(warnings, cfgLine(w, 300))
+		}
+	}
+	it.Warnings = warnings
+	keys := []map[string]any{}
+	for _, raw := range it.Keys {
+		var k struct{ Key, State, Detail string }
+		if len(keys) >= 200 || json.Unmarshal(raw, &k) != nil || k.Key == "" || !cfgKeyStates[k.State] {
+			continue
+		}
+		keys = append(keys, map[string]any{"key": cfgLine(k.Key, 220), "state": k.State, "detail": cfgLine(k.Detail, 500)})
+	}
+	users := []map[string]any{}
+	for _, raw := range it.Users {
+		var u struct{ SID, Account, State, Detail string }
+		if len(users) >= 100 || json.Unmarshal(raw, &u) != nil || !sidPattern.MatchString(u.SID) || !cfgKeyStates[u.State] || u.State == "contested" {
+			continue
+		}
+		users = append(users, map[string]any{"sid": u.SID, "account": cfgLine(u.Account, 256), "state": u.State, "detail": cfgLine(u.Detail, 500)})
+	}
+	if it.DriftCorrections < 0 {
+		it.DriftCorrections = 0
+	}
+	it.DriftCorrections = min(it.DriftCorrections, 1_000_000)
+	it.AppliedAt, it.CheckedAt, it.LastDriftAt = validTimestamp(it.AppliedAt), validTimestamp(it.CheckedAt), validTimestamp(it.LastDriftAt)
+	return it, keys, users, true
+}
+
+// ingestConfigurations stores the configurations inventory section. A report starts a row only for a configuration the
+// device's policy applies now; for any other it only updates a row that exists (a configuration being removed), so an
+// agent cannot attach configurations of other clients to its device. Configurations the agent left out are forgotten.
+func (m *module) ingestConfigurations(ctx context.Context, c *agentConn, data json.RawMessage) error {
+	var rep struct {
+		Items []json.RawMessage `json:"items"`
+	}
+	if err := json.Unmarshal(data, &rep); err != nil {
+		return err
+	}
+	applies := map[int64]bool{}
+	if ep, err := m.cachedPolicy(ctx, c.deviceID); err == nil {
+		for _, rc := range ep.Configs {
+			applies[rc.ID] = true
+		}
+	}
+	err := pgx.BeginFunc(ctx, m.a.DB, func(tx pgx.Tx) error {
+		kept := []int64{}
+		for i, raw := range rep.Items {
+			if i >= 500 {
+				break
+			}
+			var it cfgReportItem
+			if json.Unmarshal(raw, &it) != nil {
+				continue
+			}
+			it, keys, users, ok := cleanReportItem(it)
+			if !ok || slices.Contains(kept, it.ID) {
+				continue
+			}
+			warnings := it.Warnings
+			if warnings == nil {
+				warnings = []string{}
+			}
+			wj, _ := json.Marshal(warnings)
+			kj, _ := json.Marshal(keys)
+			uj, _ := json.Marshal(users)
+			sql := `update device_configurations set revision = $3, type = $4,
+					state_since = case when state = $5 then state_since else now() end, state = $5, detail = $6, warnings = $7::text::jsonb,
+					keys = $8::text::jsonb, users = $9::text::jsonb, applied_at = $10::text::timestamptz, checked_at = $11::text::timestamptz,
+					drift_corrections = $12, last_drift_at = $13::text::timestamptz, updated_at = now()
+				where device_id = $1 and configuration_id = $2`
+			if applies[it.ID] {
+				sql = `insert into device_configurations(device_id, configuration_id, revision, type, state, detail, warnings, keys, users,
+					applied_at, checked_at, drift_corrections, last_drift_at)
+				select $1, $2, $3, $4, $5, $6, $7::text::jsonb, $8::text::jsonb, $9::text::jsonb, $10::text::timestamptz, $11::text::timestamptz, $12,
+					$13::text::timestamptz
+				where exists(select 1 from configurations where id = $2)
+				on conflict (device_id, configuration_id) do update set revision = excluded.revision, type = excluded.type,
+					state_since = case when device_configurations.state = excluded.state then device_configurations.state_since else now() end,
+					state = excluded.state, detail = excluded.detail, warnings = excluded.warnings, keys = excluded.keys, users = excluded.users,
+					applied_at = excluded.applied_at, checked_at = excluded.checked_at, drift_corrections = excluded.drift_corrections,
+					last_drift_at = excluded.last_drift_at, updated_at = now()`
+			}
+			tag, err := tx.Exec(ctx, sql, c.deviceID, it.ID, it.Revision, it.Type, it.State, it.Detail, string(wj), string(kj), string(uj),
+				it.AppliedAt, it.CheckedAt, it.DriftCorrections, it.LastDriftAt)
+			if err != nil {
+				return err
+			}
+			if tag.RowsAffected() > 0 {
+				kept = append(kept, it.ID)
+			}
+		}
+		if _, err := tx.Exec(ctx, `delete from device_configurations where device_id = $1 and not (configuration_id = any($2))`, c.deviceID, kept); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `update devices set configurations_reported_at = now() where id = $1`, c.deviceID)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	m.evalConfigAlert(ctx, c.deviceID)
+	return nil
+}
+
+// onConfigurationEvent records an agent's configuration event (16.8) in the device's activity.
+func (m *module) onConfigurationEvent(ctx context.Context, c *agentConn, severity, message string, data map[string]any) {
+	action, _ := data["action"].(string)
+	switch action {
+	case "applied", "failed", "drift_corrected", "contested", "removed":
+	default:
+		action = "event"
+	}
+	name, _ := data["name"].(string)
+	m.a.LogActivity(ctx, app.Activity{DeviceID: c.deviceID, Kind: "configuration." + action, Severity: severity,
+		Message: nonEmpty(cfgLine(message, 1000), "Configuration "+cfgLine(name, 200)+": "+action), Data: boundEventData(data)})
+}
+
+// ---------------------------------------------------------------- alert
+
+// cfgAlertAfter is how long a configuration must fail before the device's alert opens.
+const cfgAlertAfter = time.Hour
+
+// evalConfigAlert opens the device's configuration alert when a configuration has failed for an hour without a break,
+// and resolves it when none has.
+func (m *module) evalConfigAlert(ctx context.Context, deviceID int64) {
+	rows, err := m.a.DB.Query(ctx, `select c.name, dc.state_since <= now() - $2::interval from device_configurations dc
+		join configurations c on c.id = dc.configuration_id where dc.device_id = $1 and dc.state = 'failed' order by lower(c.name)`,
+		deviceID, fmt.Sprintf("%d seconds", int(cfgAlertAfter.Seconds())))
+	if err != nil {
+		return
+	}
+	var long []string
+	for rows.Next() {
+		var name string
+		var old bool
+		if rows.Scan(&name, &old) == nil && old {
+			long = append(long, name)
+		}
+	}
+	rows.Close()
+	if len(long) == 0 {
+		// Nothing has failed for an hour (a configuration that fails for a shorter while does not keep it open).
+		// Read first, so a heartbeat of a device without the alert writes nothing.
+		var open bool
+		if m.a.DB.QueryRow(ctx, `select exists(select 1 from alerts where device_id = $1 and condition_key = 'configuration' and status <> 'resolved')`,
+			deviceID).Scan(&open) == nil && open {
+			m.resolveAlert(ctx, deviceID, "configuration", "No configuration on the device has failed for an hour any longer")
+		}
+		return
+	}
+	// The title names no configuration, so it stays right while the list changes; Refresh keeps message and data current.
+	title := "Configurations have failed for over an hour"
+	m.raiseAlert(ctx, alertInput{DeviceID: deviceID, Key: "configuration", Kind: "configuration", Severity: "minor", Title: title,
+		Message: "These configurations have failed for over an hour: " + strings.Join(long, ", ") + ". The device's Configurations tab shows why.",
+		Data:    map[string]any{"configurations": long}, Notify: true, Refresh: true})
+}
+
+// cfgQueryTimeout bounds the lookups policy validation makes outside a request's context.
+const cfgQueryTimeout = 10 * time.Second

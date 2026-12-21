@@ -145,6 +145,10 @@ func trackSources(sources map[string]int, cfg map[string]any, prefix string, lay
 			trackSources(sources, c, path+".", layer)
 			continue
 		case []any:
+			// An empty list over items with ids keeps them, as mergeByID does, so their sources stay too.
+			if len(c) == 0 && hasItemSources(sources, path) {
+				continue
+			}
 			if len(c) > 0 && hasIDs(c) {
 				delete(sources, path)
 				for _, it := range c {
@@ -158,6 +162,16 @@ func trackSources(sources map[string]int, cfg map[string]any, prefix string, lay
 		clearUnder(sources, path)
 		sources[path] = layer
 	}
+}
+
+// hasItemSources reports whether a layer already supplied items with ids under path ("files[f1]").
+func hasItemSources(sources map[string]int, path string) bool {
+	for p := range sources {
+		if strings.HasPrefix(p, path+"[") {
+			return true
+		}
+	}
+	return false
 }
 
 // clearUnder forgets the sources of everything below path, which a whole value at path replaces.

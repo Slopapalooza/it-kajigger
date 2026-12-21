@@ -10,6 +10,7 @@ mod choco_setup;
 mod cli;
 mod conditions;
 mod config;
+mod configs;
 mod core;
 mod defender;
 mod desktop_preview;

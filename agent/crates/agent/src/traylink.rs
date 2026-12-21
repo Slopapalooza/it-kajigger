@@ -91,6 +91,8 @@ pub struct TrayInfo {
     pub version: String,
     /// It answers printer requests.
     pub printers: bool,
+    /// It takes `settings_changed` (protocol section 16.8).
+    pub settings: bool,
 }
 
 /// Why a tray could not answer.
@@ -227,6 +229,19 @@ impl Hub {
             .map(|c| c.info.clone())
     }
 
+    /// Tells every tray of `sid` that takes it that values were written into its user's hive (protocol section
+    /// 16.8). Nothing is waited for; a tray that is busy or gone simply misses it.
+    pub fn notify_settings(&self, sid: &str) {
+        if !self.tray_enabled() {
+            return;
+        }
+        let Ok(frame) = encode(&AgentToTray::SettingsChanged) else { return };
+        let st = self.lock();
+        for c in st.conns.iter().filter(|c| c.info.sid == sid && c.info.settings) {
+            let _ = c.tx.try_send(frame.clone());
+        }
+    }
+
     /// Sends a request to the newest tray of `sid` that answers printer requests.
     fn send(&self, sid: &str, op: PrintersOp) -> Result<(u64, std::sync::mpsc::Receiver<PrintersAnswer>), AskError> {
         // A tray the policy turned off may still be connected until it notices; it is not asked.
@@ -310,7 +325,7 @@ mod server {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use kajigger_common::traylink::{body_len, decode, TrayToAgent, FEATURE_PRINTERS, PIPE_NAME};
+    use kajigger_common::traylink::{body_len, decode, TrayToAgent, FEATURE_PRINTERS, FEATURE_SETTINGS, PIPE_NAME};
     use kajigger_common::validate::clean_text;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::windows::named_pipe::{NamedPipeServer, PipeMode, ServerOptions};
@@ -496,6 +511,7 @@ mod server {
             session,
             version: clean_text(&version, 32, false),
             printers: features.iter().any(|f| f == FEATURE_PRINTERS),
+            settings: features.iter().any(|f| f == FEATURE_SETTINGS),
         };
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(QUEUE);
         if !hub().register(info.clone(), tx) {
@@ -647,11 +663,33 @@ mod tests {
             session: 1,
             version: "0.1.32".to_string(),
             printers,
+            settings: false,
         }
     }
 
+    #[test]
+    fn settings_changed_goes_to_every_tray_of_the_user_that_takes_it() {
+        let hub = Hub::new();
+        let (tx1, mut rx1) = tokio::sync::mpsc::channel(4);
+        let (tx2, mut rx2) = tokio::sync::mpsc::channel(4);
+        let (tx3, mut rx3) = tokio::sync::mpsc::channel(4);
+        assert!(hub.register(TrayInfo { settings: true, ..tray(1, "S-1-5-21-1", true) }, tx1));
+        assert!(hub.register(tray(2, "S-1-5-21-1", true), tx2));
+        assert!(hub.register(TrayInfo { settings: true, ..tray(3, "S-1-5-21-2", true) }, tx3));
+        hub.notify_settings("S-1-5-21-1");
+        let frame = rx1.try_recv().expect("sent");
+        assert_eq!(decode::<AgentToTray>(&frame[4..]).expect("frame"), AgentToTray::SettingsChanged);
+        assert!(rx2.try_recv().is_err(), "an older tray does not take it");
+        assert!(rx3.try_recv().is_err(), "another user's tray is not told");
+        hub.set_tray_enabled(false);
+        hub.notify_settings("S-1-5-21-1");
+        assert!(rx1.try_recv().is_err(), "nothing while the tray is off by policy");
+    }
+
     fn request_id(frame: &[u8]) -> u64 {
-        let AgentToTray::PrintersRequest(r) = decode::<AgentToTray>(&frame[4..]).expect("request");
+        let AgentToTray::PrintersRequest(r) = decode::<AgentToTray>(&frame[4..]).expect("request") else {
+            panic!("not a request")
+        };
         r.id
     }
 
@@ -934,7 +972,7 @@ mod pipe_tests {
         client.read_exact(&mut header).await.expect("header");
         let mut body = vec![0u8; kajigger_common::traylink::body_len(header).expect("length")];
         client.read_exact(&mut body).await.expect("body");
-        let AgentToTray::PrintersRequest(r) = decode(&body).expect("request");
+        let AgentToTray::PrintersRequest(r) = decode(&body).expect("request") else { panic!("not a request") };
         r
     }
 

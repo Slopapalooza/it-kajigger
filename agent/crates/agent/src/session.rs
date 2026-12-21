@@ -689,6 +689,15 @@ async fn connection(core: &Arc<Core>, mut socket: Socket) -> SessionEnd {
                             crate::desktop_preview::handle_request(core, request);
                         }
                     }
+                    ServerMessage::ConfigSecret(answer) => {
+                        // Never logged: it holds a password.
+                        core.configs.on_secret(answer);
+                    }
+                    ServerMessage::ConfigurationsRetry(retry) => {
+                        if core.is_approved() {
+                            core.configs.on_retry(&retry.ids);
+                        }
+                    }
                     ServerMessage::ServerAddress(message) => {
                         if core.is_approved() {
                             let c = core.clone();
@@ -862,8 +871,10 @@ INJECTED","x":1}"#;
                 assert_eq!(h.policy_version, 0);
                 assert!(!h.isolation_actual);
                 assert_eq!(h.os_family, platform::os_family());
-                assert_eq!(h.capabilities.len(), 20);
+                assert_eq!(h.capabilities.len(), 24);
                 assert!(h.capabilities.iter().any(|c| c == "file_library"));
+                assert!(h.capabilities.iter().any(|c| c == "configurations"));
+                assert!(h.capabilities.iter().any(|c| c == "config.taskbar"));
                 assert!(h.capabilities.iter().any(|c| c == "server_address"));
                 assert!(h.capabilities.iter().any(|c| c == "software_replace"));
                 assert!(h.capabilities.iter().any(|c| c == "ghost_files"));

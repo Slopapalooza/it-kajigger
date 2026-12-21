@@ -1,0 +1,159 @@
+// Configurations tab: every configuration the device's policies (or its own overrides) apply, how each is doing, where
+// it comes from, and what a stronger configuration set instead. Failing ones come first.
+import { useQueryClient } from "@tanstack/react-query";
+import { MonitorX, Plus, RotateCw, Settings2 } from "lucide-react";
+import { useState } from "react";
+import { Link } from "react-router";
+import { Button, Card, EmptyState, ErrorNote, Loading, Tooltip, useFeedback } from "@/components/ui";
+import { api, errorMessage } from "@/lib/api";
+import { fmtDateTime, plural, timeAgo } from "@/lib/format";
+import {
+  CONFIG_AGENT, deviceConfigsKey, keyLabel, typeLabel, useDeviceConfigurations, type DeviceConfigItem,
+} from "@/lib/configurations";
+import { useCanEdit, useScope } from "@/lib/scope";
+import { removeOnDevice } from "@/pages/automation/configurations/overrides";
+import { ConfigStateBadge, driftText, KeysList, SourcesText, TypeIcon, UsersList, Warnings } from "@/pages/automation/configurations/parts";
+import { devicePolicyKey } from "./policy";
+import { useDevice } from "./context";
+
+/** Failing first, then waiting, then the rest, each by name. */
+const rank = (s: string) => (s === "failed" ? 0 : ["waiting_secret", "waiting_sign_in", "pending", "removing"].includes(s) ? 1 : s === "applied" ? 2 : 3);
+
+function Row({ item, canEdit, canRetry, online, busy, onRetry, onRemove }: {
+  item: DeviceConfigItem; canEdit: boolean; canRetry: boolean; online: boolean; busy: boolean; onRetry: () => void; onRemove: () => void;
+}) {
+  const scope = useScope();
+  const older = item.revision !== null && item.revision !== item.current_revision;
+  return (
+    <li className="flex flex-wrap items-start gap-x-3 gap-y-2 px-4 py-3">
+      <span className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg bg-brand-50 text-brand-700"><TypeIcon type={item.type} /></span>
+      <div className="min-w-0 flex-1 basis-72">
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+          <Link to={scope.to(`/configurations/${item.configuration_id}`)} className="text-sm font-medium text-ink-900 hover:text-brand-700">{item.name}</Link>
+          <ConfigStateBadge state={item.state} />
+          <span className="text-[12px] text-ink-500">{typeLabel(item.type)}{item.scope === "user" ? ", for each user" : ""}</span>
+        </div>
+        {item.detail && <p className={`mt-0.5 text-[12.5px] break-words ${item.state === "failed" ? "text-red-700" : "text-ink-600"}`}>{item.detail}</p>}
+        <Warnings warnings={item.warnings} />
+        <KeysList keys={item.keys} />
+        <UsersList users={item.users} />
+        {(item.overridden_by?.length ?? 0) > 0 && (
+          <ul className="mt-1 space-y-0.5 text-[12.5px] text-ink-500">
+            {item.overridden_by!.map((o) => (
+              <li key={o.key}>
+                {keyLabel(o.key)}: set by <Link to={scope.to(`/configurations/${o.configuration_id}`)} className="text-brand-700 hover:underline">{o.name}</Link> instead
+              </li>
+            ))}
+          </ul>
+        )}
+        <p className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-[12px] text-ink-500">
+          <span>From <SourcesText sources={item.sources} /></span>
+          {item.revision !== null && (
+            <span className={older ? "text-amber-700" : undefined}>Revision {item.revision}{older ? ` (current is ${item.current_revision})` : ""}</span>
+          )}
+          {item.checked_at && <Tooltip content={fmtDateTime(item.checked_at)}><span>Checked {timeAgo(item.checked_at)}</span></Tooltip>}
+          {item.drift_corrections > 0 && (
+            <Tooltip content={item.last_drift_at ? `Last ${fmtDateTime(item.last_drift_at)}` : ""}><span className="text-amber-700">{driftText(item.drift_corrections)}</span></Tooltip>
+          )}
+        </p>
+      </div>
+      {(canEdit || canRetry) && (
+        <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+          {canRetry && (item.state === "failed" || item.state === "waiting_secret") && (
+            <Tooltip content={online ? "Try again now" : "The device is offline; it tries again when it reconnects"}>
+              <span><Button size="sm" icon={RotateCw} loading={busy} disabled={!online} onClick={onRetry}>Retry</Button></span>
+            </Tooltip>
+          )}
+          {canEdit && item.state !== "removing" && <Button size="sm" variant="ghost" icon={MonitorX} onClick={onRemove}>Not on this device</Button>}
+        </div>
+      )}
+    </li>
+  );
+}
+
+export default function ConfigurationsTab() {
+  const { device } = useDevice();
+  const scope = useScope();
+  const qc = useQueryClient();
+  const { toast, confirm } = useFeedback();
+  // Overrides change the device's policy: the same permission as editing policies.
+  const canEdit = useCanEdit("automation.edit");
+  // Retry has its own server rule: technicians who manage devices may retry on their clients' devices.
+  const canRetry = useCanEdit(["automation.edit", "devices.manage"]);
+  const { data, error, isLoading } = useDeviceConfigurations(device.id);
+  const [busy, setBusy] = useState<number | null>(null);
+
+  const refresh = () => {
+    void qc.invalidateQueries({ queryKey: deviceConfigsKey(device.id) });
+    void qc.invalidateQueries({ queryKey: devicePolicyKey(device.id) });
+  };
+  const retry = async (item: DeviceConfigItem) => {
+    setBusy(item.configuration_id);
+    try {
+      await api.post(`/rmm/configurations/${item.configuration_id}/retry`, { device_ids: [device.id] });
+      toast(`${item.name}: the device tries again now`);
+      refresh();
+    } catch (e) {
+      toast(errorMessage(e), "error");
+    } finally {
+      setBusy(null);
+    }
+  };
+  const remove = async (item: DeviceConfigItem) => {
+    if (!(await confirm({
+      title: `Stop ${item.name} on this device?`, confirmLabel: "Not on this device", danger: true,
+      message: "The device undoes it at its next policy refresh, whatever its policies say: values go back to what they were, and Wi-Fi networks it added are removed. Other devices are not affected.",
+    }))) return;
+    try {
+      await removeOnDevice(device.id, item.configuration_id);
+      toast(`${item.name} is switched off on this device`);
+      refresh();
+    } catch (e) {
+      toast(errorMessage(e), "error");
+    }
+  };
+
+  if (device.os_family !== "windows") {
+    return <EmptyState icon={Settings2} title="Windows only">Configurations are applied by the Windows agent.</EmptyState>;
+  }
+  if (error) return <ErrorNote error={error} />;
+  if (isLoading || !data) return <Loading />;
+  const items = [...(data.items ?? [])].sort((a, b) => rank(a.state) - rank(b.state) || a.name.localeCompare(b.name));
+  const failed = items.filter((i) => i.state === "failed").length;
+
+  return (
+    <div className="space-y-4">
+      {!data.supported && (
+        <p className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[13px] text-amber-900">
+          This device's agent is older than {CONFIG_AGENT} and applies no configurations. It gets them after the agent updates.
+        </p>
+      )}
+      <Card
+        title="Configurations"
+        help="Configurations this device's policies apply, and any set on the device itself. The device checks them every hour and puts back what changed."
+        actions={
+          <span className="flex flex-wrap items-center gap-2 text-[12.5px] text-ink-500">
+            {failed > 0 && <span className="rounded-full bg-red-50 px-2 py-0.5 font-semibold text-red-700 tabular-nums">{failed} failed</span>}
+            {data.reported_at && <Tooltip content={fmtDateTime(data.reported_at)}><span>Reported {timeAgo(data.reported_at)}</span></Tooltip>}
+          </span>
+        }
+        pad={false}
+      >
+        {items.length === 0 ? (
+          <div className="px-6 py-8 text-center">
+            <p className="text-[13px] text-ink-500">No configuration applies to this device. Add one to a policy of its folder, or try one on this device from its page.</p>
+            <Link to={scope.to("/configurations")} className="mt-3 inline-flex items-center gap-1 text-[13px] font-medium text-brand-700 hover:underline"><Plus className="size-3.5" />Open configurations</Link>
+          </div>
+        ) : (
+          <ul className="divide-y divide-ink-100">
+            {items.map((item) => (
+              <Row key={item.configuration_id} item={item} canEdit={canEdit} canRetry={canRetry} online={device.online} busy={busy === item.configuration_id}
+                onRetry={() => void retry(item)} onRemove={() => void remove(item)} />
+            ))}
+          </ul>
+        )}
+      </Card>
+      {items.length > 0 && <p className="text-[12.5px] text-ink-500">{plural(items.length, "configuration")} apply here. Switching one off here changes only this device.</p>}
+    </div>
+  );
+}

@@ -1,0 +1,901 @@
+//! Configurations against a fake machine: nothing here touches this computer's registry, profiles, or Wi-Fi.
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+
+use serde_json::{json, Value};
+
+use kajigger_common::configs::{parse_section, ConfigItem, ItemReport, ItemState, SecretText};
+
+use super::engine::{self, Ev, Outcome, SecretError, Secrets, NOT_JOINED_WARNING};
+use super::ledger::{ItemMeta, Ledger, Prior};
+use super::sys::{Hive, Profile, RegData, System, WlanError, DEFAULT_MOUNT};
+use super::wifi;
+
+const ADV: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced";
+const SEARCH: &str = r"Software\Microsoft\Windows\CurrentVersion\Search";
+const CHROME: &str = r"SOFTWARE\Policies\Google\Chrome";
+const EDGE: &str = r"SOFTWARE\Policies\Microsoft\Edge";
+const PAT: &str = "S-1-5-21-1-2-3-1001";
+const SAM: &str = "S-1-5-21-1-2-3-1002";
+
+fn hive_name(hive: &Hive) -> String {
+    match hive {
+        Hive::Machine => "HKLM".into(),
+        Hive::User(n) => n.clone(),
+    }
+}
+
+struct Fake {
+    /// (hive, lowercase path) → values (lowercase name → (name, data)).
+    reg: RefCell<BTreeMap<(String, String), BTreeMap<String, (String, RegData)>>>,
+    profiles: Vec<Profile>,
+    loaded: RefCell<BTreeSet<String>>,
+    admins: BTreeSet<String>,
+    build: u32,
+    joined: bool,
+    wlan: RefCell<Result<Vec<String>, WlanError>>,
+    /// (interface, lowercase profile) → XML.
+    profiles_xml: RefCell<BTreeMap<(String, String), String>>,
+    default_mounted: RefCell<bool>,
+    mount_fails: bool,
+    /// Value names whose writes Windows "refuses" (the write succeeds but the value stays).
+    refused: BTreeSet<String>,
+    writes: RefCell<usize>,
+    /// Interfaces where setting a Wi-Fi profile fails.
+    wlan_fails: RefCell<BTreeSet<String>>,
+}
+
+impl Fake {
+    fn new() -> Fake {
+        Fake {
+            reg: RefCell::default(),
+            profiles: Vec::new(),
+            loaded: RefCell::default(),
+            admins: BTreeSet::new(),
+            build: 26100,
+            joined: false,
+            wlan: RefCell::new(Ok(vec!["{IF-1}".into()])),
+            profiles_xml: RefCell::default(),
+            default_mounted: RefCell::new(false),
+            mount_fails: false,
+            refused: BTreeSet::new(),
+            writes: RefCell::new(0),
+            wlan_fails: RefCell::default(),
+        }
+    }
+
+    fn get(&self, hive: &str, path: &str, name: &str) -> Option<RegData> {
+        self.reg
+            .borrow()
+            .get(&(hive.to_string(), path.to_lowercase()))
+            .and_then(|k| k.get(&name.to_lowercase()))
+            .map(|(_, d)| d.clone())
+    }
+
+    fn put(&self, hive: &str, path: &str, name: &str, data: RegData) {
+        self.reg
+            .borrow_mut()
+            .entry((hive.to_string(), path.to_lowercase()))
+            .or_default()
+            .insert(name.to_lowercase(), (name.to_string(), data));
+    }
+
+    fn key_exists(&self, hive: &str, path: &str) -> bool {
+        self.reg.borrow().contains_key(&(hive.to_string(), path.to_lowercase()))
+    }
+
+    fn user(&mut self, sid: &str, account: &str, loaded: bool) {
+        self.profiles.push(Profile {
+            sid: sid.into(),
+            account: account.into(),
+        });
+        if loaded {
+            self.loaded.borrow_mut().insert(sid.into());
+        }
+    }
+
+    fn mounted_check(&self, hive: &Hive) -> io::Result<()> {
+        match hive {
+            Hive::User(n) if n == DEFAULT_MOUNT && !*self.default_mounted.borrow() => {
+                Err(io::Error::other("the default hive is not loaded"))
+            }
+            Hive::User(n) if n != DEFAULT_MOUNT && !self.loaded.borrow().contains(n) => {
+                Err(io::Error::other("the user's hive is not loaded"))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+impl System for Fake {
+    fn reg_get(&self, hive: &Hive, path: &str, name: &str) -> io::Result<Option<RegData>> {
+        self.mounted_check(hive)?;
+        Ok(self.get(&hive_name(hive), path, name))
+    }
+    fn reg_set(&self, hive: &Hive, path: &str, name: &str, data: &RegData) -> io::Result<()> {
+        self.mounted_check(hive)?;
+        *self.writes.borrow_mut() += 1;
+        if self.refused.contains(name) {
+            return Ok(());
+        }
+        self.put(&hive_name(hive), path, name, data.clone());
+        Ok(())
+    }
+    fn reg_delete(&self, hive: &Hive, path: &str, name: &str) -> io::Result<()> {
+        self.mounted_check(hive)?;
+        if let Some(k) = self.reg.borrow_mut().get_mut(&(hive_name(hive), path.to_lowercase())) {
+            k.remove(&name.to_lowercase());
+        }
+        Ok(())
+    }
+    fn reg_list(&self, hive: &Hive, path: &str) -> io::Result<Option<Vec<(String, RegData)>>> {
+        self.mounted_check(hive)?;
+        Ok(self
+            .reg
+            .borrow()
+            .get(&(hive_name(hive), path.to_lowercase()))
+            .map(|k| k.values().cloned().collect()))
+    }
+    fn reg_replace_values(&self, hive: &Hive, path: &str, values: &[(String, RegData)]) -> io::Result<()> {
+        self.mounted_check(hive)?;
+        *self.writes.borrow_mut() += 1;
+        let mut reg = self.reg.borrow_mut();
+        let k = reg.entry((hive_name(hive), path.to_lowercase())).or_default();
+        k.clear();
+        for (n, d) in values {
+            k.insert(n.to_lowercase(), (n.clone(), d.clone()));
+        }
+        Ok(())
+    }
+    fn reg_delete_key_if_empty(&self, hive: &Hive, path: &str) -> io::Result<()> {
+        let mut reg = self.reg.borrow_mut();
+        let id = (hive_name(hive), path.to_lowercase());
+        if reg.get(&id).is_some_and(|k| k.is_empty()) {
+            reg.remove(&id);
+        }
+        Ok(())
+    }
+    fn profiles(&self) -> io::Result<Vec<Profile>> {
+        Ok(self.profiles.clone())
+    }
+    fn hive_loaded(&self, sid: &str) -> bool {
+        self.loaded.borrow().contains(sid)
+    }
+    fn is_admin(&self, sid: &str) -> bool {
+        self.admins.contains(sid)
+    }
+    fn mount_default_hive(&self) -> io::Result<()> {
+        if self.mount_fails {
+            return Err(io::Error::other("in use"));
+        }
+        *self.default_mounted.borrow_mut() = true;
+        Ok(())
+    }
+    fn unmount_default_hive(&self) -> io::Result<()> {
+        *self.default_mounted.borrow_mut() = false;
+        Ok(())
+    }
+    fn windows_build(&self) -> u32 {
+        self.build
+    }
+    fn joined(&self) -> bool {
+        self.joined
+    }
+    fn wlan_interfaces(&self) -> Result<Vec<String>, WlanError> {
+        self.wlan.borrow().clone()
+    }
+    fn wlan_get(&self, interface: &str, profile: &str) -> io::Result<Option<String>> {
+        Ok(self
+            .profiles_xml
+            .borrow()
+            .get(&(interface.to_string(), profile.to_lowercase()))
+            .cloned())
+    }
+    fn wlan_set(&self, interface: &str, xml: &str) -> io::Result<()> {
+        if self.wlan_fails.borrow().contains(interface) {
+            return Err(io::Error::other("the adapter refused the profile"));
+        }
+        let s = wifi::read_profile(xml);
+        let _ = s;
+        let name = xml.split("<name>").nth(1).and_then(|r| r.split("</name>").next()).unwrap_or("");
+        let name = wifi::unescape(name);
+        self.profiles_xml
+            .borrow_mut()
+            .insert((interface.to_string(), name.to_lowercase()), xml.to_string());
+        Ok(())
+    }
+    fn wlan_delete(&self, interface: &str, profile: &str) -> io::Result<()> {
+        self.profiles_xml
+            .borrow_mut()
+            .remove(&(interface.to_string(), profile.to_lowercase()));
+        Ok(())
+    }
+}
+
+/// Hands out a password and counts the requests.
+struct Server {
+    password: Result<String, SecretError>,
+    asked: RefCell<Vec<(i64, i64)>>,
+}
+
+impl Server {
+    fn with(password: &str) -> Server {
+        Server {
+            password: Ok(password.into()),
+            asked: RefCell::new(Vec::new()),
+        }
+    }
+}
+
+impl Secrets for Server {
+    fn fetch(&self, id: i64, version: i64) -> Result<SecretText, SecretError> {
+        self.asked.borrow_mut().push((id, version));
+        self.password.clone().map(SecretText::new)
+    }
+}
+
+struct Rig {
+    fake: Fake,
+    ledger: Ledger,
+    saves: usize,
+    now: i64,
+}
+
+impl Rig {
+    fn new(fake: Fake) -> Rig {
+        Rig {
+            fake,
+            ledger: Ledger {
+                hmac_key: engine::new_hmac_key(),
+                ..Ledger::default()
+            },
+            saves: 0,
+            now: 1_800_000_000,
+        }
+    }
+
+    fn pass(&mut self, items: &[ConfigItem], server: &Server) -> Outcome {
+        let mut saves = 0;
+        let mut persist = |_: &Ledger| -> io::Result<()> {
+            saves += 1;
+            Ok(())
+        };
+        let permit = crate::safety::SafeMode::new(false).authorize("test").expect("permit");
+        let outcome = engine::run(&permit, &self.fake, &mut self.ledger, &mut persist, items, server, self.now);
+        self.saves += saves;
+        // The ledger always survives a save and a load unchanged.
+        let text = serde_json::to_string(&self.ledger).expect("ledger");
+        assert_eq!(serde_json::from_str::<Ledger>(&text).expect("ledger back"), self.ledger);
+        outcome
+    }
+}
+
+fn items(list: Value) -> Vec<ConfigItem> {
+    let section = parse_section(&json!({ "items": list })).expect("section");
+    assert!(section.ignored.is_empty(), "{:?}", section.ignored);
+    section.items
+}
+
+fn report(o: &Outcome, id: i64) -> &ItemReport {
+    o.reports.iter().find(|r| r.id == id).expect("report")
+}
+
+fn actions(o: &Outcome) -> Vec<String> {
+    o.events
+        .iter()
+        .map(|e: &Ev| e.data["action"].as_str().unwrap_or("").to_string())
+        .collect()
+}
+
+fn wifi_item(id: i64, revision: i64, ssid: &str, secret_version: i64) -> Value {
+    json!({ "id": id, "revision": revision, "type": "wifi", "name": "Office Wi-Fi", "scope": "machine",
+            "settings": { "ssid": ssid, "security": "wpa2_personal" }, "secret_version": secret_version })
+}
+
+fn browser_item(id: i64, policies: Value, skip: Value) -> Value {
+    json!({ "id": id, "revision": 1, "type": "browser", "name": "Browsers", "scope": "machine",
+            "settings": { "browsers": ["chrome", "edge"], "policies": policies }, "skip": skip })
+}
+
+fn taskbar_item(id: i64, values: Value) -> Value {
+    json!({ "id": id, "revision": 1, "type": "taskbar", "name": "Taskbar", "scope": "user",
+            "settings": { "values": values } })
+}
+
+// ----------------------------------------------------------------------------------------------------------- Wi-Fi
+
+#[test]
+fn wifi_is_set_on_every_interface_checked_and_undone() {
+    let fake = Fake::new();
+    *fake.wlan.borrow_mut() = Ok(vec!["{IF-1}".into(), "{IF-2}".into()]);
+    let mut rig = Rig::new(fake);
+    let server = Server::with("correct horse");
+    let list = items(json!([wifi_item(7, 1, "Acme", 1)]));
+
+    let o = rig.pass(&list, &server);
+    assert_eq!(report(&o, 7).state, ItemState::Applied, "{:?}", report(&o, 7));
+    assert_eq!(server.asked.borrow().as_slice(), &[(7, 1)]);
+    assert_eq!(actions(&o), vec!["applied"]);
+    for iface in ["{IF-1}", "{IF-2}"] {
+        let xml = rig.fake.profiles_xml.borrow()[&(iface.to_string(), "acme".to_string())].clone();
+        assert_eq!(wifi::read_profile(&xml).key.as_deref(), Some("correct horse"));
+    }
+    // The ledger keeps no password, only its HMAC.
+    let text = serde_json::to_string(&rig.ledger).unwrap();
+    assert!(!text.contains("correct horse"));
+
+    // Unchanged: nothing is asked or set again.
+    let o = rig.pass(&list, &server);
+    assert_eq!(server.asked.borrow().len(), 1);
+    assert!(o.events.is_empty(), "{:?}", o.events);
+
+    // Someone changes the key on one interface: drift, set again.
+    let changed = wifi::profile_xml(
+        &kajigger_common::configs::WifiSettings {
+            ssid: "Acme".into(),
+            security: kajigger_common::configs::WifiSecurity::Wpa2Personal,
+            auto_connect: true,
+            hidden: false,
+        },
+        Some("other password"),
+    );
+    rig.fake
+        .profiles_xml
+        .borrow_mut()
+        .insert(("{IF-2}".into(), "acme".into()), changed);
+    let o = rig.pass(&list, &server);
+    assert_eq!(actions(&o), vec!["drift_corrected"]);
+    assert_eq!(report(&o, 7).drift_corrections, 1);
+    assert_eq!(server.asked.borrow().len(), 2);
+
+    // A new secret version: asked for again, not drift.
+    let o = rig.pass(&items(json!([wifi_item(7, 2, "Acme", 2)])), &server);
+    assert_eq!(server.asked.borrow().last(), Some(&(7, 2)));
+    assert_eq!(actions(&o), vec!["applied"]);
+
+    // Removed: the profile is deleted from every interface, and the item leaves the report.
+    let o = rig.pass(&[], &server);
+    assert!(rig.fake.profiles_xml.borrow().is_empty());
+    assert_eq!(actions(&o), vec!["removed"]);
+    assert!(o.reports.is_empty());
+    assert!(rig.ledger.wifi.is_empty() && rig.ledger.items.is_empty());
+}
+
+#[test]
+fn wifi_waits_for_the_secret_and_reports_refusals_and_missing_adapters() {
+    let mut rig = Rig::new(Fake::new());
+    let list = items(json!([wifi_item(7, 1, "Acme", 1)]));
+    let offline = Server {
+        password: Err(SecretError::Unavailable),
+        asked: RefCell::new(Vec::new()),
+    };
+    let o = rig.pass(&list, &offline);
+    assert_eq!(report(&o, 7).state, ItemState::WaitingSecret);
+    assert!(rig.fake.profiles_xml.borrow().is_empty());
+
+    let refused = Server {
+        password: Err(SecretError::Refused("not assigned to this device".into())),
+        asked: RefCell::new(Vec::new()),
+    };
+    let o = rig.pass(&list, &refused);
+    assert_eq!(report(&o, 7).state, ItemState::Failed);
+    assert!(report(&o, 7).detail.contains("not assigned"));
+    assert_eq!(actions(&o), vec!["failed"]);
+
+    let bad = Server::with("short");
+    let o = rig.pass(&list, &bad);
+    assert_eq!(report(&o, 7).state, ItemState::Failed);
+
+    *rig.fake.wlan.borrow_mut() = Ok(vec![]);
+    let o = rig.pass(&list, &bad);
+    assert_eq!(report(&o, 7).state, ItemState::NotApplicable);
+    *rig.fake.wlan.borrow_mut() = Err(WlanError::ServiceNotRunning);
+    let o = rig.pass(&list, &bad);
+    assert_eq!(report(&o, 7).state, ItemState::NotApplicable);
+    assert!(report(&o, 7).detail.contains("WLAN AutoConfig"));
+}
+
+#[test]
+fn open_wifi_needs_no_secret() {
+    let mut rig = Rig::new(Fake::new());
+    let server = Server {
+        password: Err(SecretError::Refused("never asked".into())),
+        asked: RefCell::new(Vec::new()),
+    };
+    let list = items(json!([{ "id": 3, "revision": 1, "type": "wifi", "name": "Guest",
+                              "settings": { "ssid": "Guest", "security": "open", "hidden": true } }]));
+    let o = rig.pass(&list, &server);
+    assert_eq!(report(&o, 3).state, ItemState::Applied);
+    assert!(server.asked.borrow().is_empty());
+    let o = rig.pass(&list, &server);
+    assert!(o.events.is_empty());
+}
+
+// --------------------------------------------------------------------------------------------------------- browser
+
+#[test]
+fn browser_policies_are_written_where_they_belong_and_undone_to_what_was_there() {
+    let fake = Fake::new();
+    // An administrator set this before: undoing must put it back.
+    fake.put("HKLM", CHROME, "HomepageLocation", RegData::Sz("https://old".into()));
+    let mut rig = Rig::new(fake);
+    let server = Server::with("unused1");
+    let list = items(json!([browser_item(8, json!([
+        { "name": "HomepageLocation", "value": "https://intranet.example" },
+        { "name": "ExtensionInstallForcelist", "value": ["aaa", "bbb"] },
+        { "name": "PasswordManagerEnabled", "value": false, "level": "recommended" },
+        { "name": "DownloadRestrictions", "value": 3 }
+    ]), json!(["edge:HomepageLocation"]))]));
+
+    let o = rig.pass(&list, &server);
+    let r = report(&o, 8);
+    assert_eq!(r.state, ItemState::Applied, "{r:?}");
+    assert_eq!(r.keys.len(), 7, "{:?}", r.keys);
+    assert!(r.warnings.iter().any(|w| w == NOT_JOINED_WARNING));
+    let f = &rig.fake;
+    assert_eq!(f.get("HKLM", CHROME, "HomepageLocation"), Some(RegData::Sz("https://intranet.example".into())));
+    assert_eq!(f.get("HKLM", EDGE, "HomepageLocation"), None, "skipped for Edge");
+    assert_eq!(f.get("HKLM", &format!(r"{CHROME}\Recommended"), "PasswordManagerEnabled"), Some(RegData::Dword(0)));
+    assert_eq!(f.get("HKLM", EDGE, "DownloadRestrictions"), Some(RegData::Dword(3)));
+    assert_eq!(f.get("HKLM", &format!(r"{EDGE}\ExtensionInstallForcelist"), "2"), Some(RegData::Sz("bbb".into())));
+
+    // A shorter list replaces the whole key.
+    let shorter = items(json!([browser_item(8, json!([
+        { "name": "HomepageLocation", "value": "https://intranet.example" },
+        { "name": "ExtensionInstallForcelist", "value": ["aaa"] },
+        { "name": "PasswordManagerEnabled", "value": false, "level": "mandatory" },
+        { "name": "DownloadRestrictions", "value": 3 }
+    ]), json!(["edge:HomepageLocation"]))]));
+    let o = rig.pass(&shorter, &server);
+    assert!(o.events.is_empty(), "a change of settings is not drift: {:?}", o.events);
+    assert_eq!(rig.fake.get("HKLM", &format!(r"{CHROME}\ExtensionInstallForcelist"), "2"), None);
+    // Moved from recommended to mandatory: the recommended value is undone.
+    assert_eq!(rig.fake.get("HKLM", &format!(r"{CHROME}\Recommended"), "PasswordManagerEnabled"), None);
+    assert_eq!(rig.fake.get("HKLM", CHROME, "PasswordManagerEnabled"), Some(RegData::Dword(0)));
+
+    // Drift is corrected and counted; the third time within a day it is contested.
+    for round in 1..=3 {
+        rig.fake.put("HKLM", CHROME, "DownloadRestrictions", RegData::Dword(0));
+        rig.now += 3600;
+        let o = rig.pass(&shorter, &server);
+        assert_eq!(rig.fake.get("HKLM", CHROME, "DownloadRestrictions"), Some(RegData::Dword(3)));
+        let r = report(&o, 8);
+        assert_eq!(r.drift_corrections, round);
+        if round < 3 {
+            assert_eq!(actions(&o), vec!["drift_corrected"]);
+        } else {
+            assert_eq!(actions(&o), vec!["drift_corrected", "contested"]);
+            assert_eq!(r.state, ItemState::Applied);
+            assert!(r.keys.iter().any(|k| k.key == "chrome:downloadrestrictions" && k.state == ItemState::Contested));
+            assert!(r.warnings.iter().any(|w| w.contains("Something else keeps changing")));
+        }
+    }
+
+    // A user's own later change to one value stays when the item is removed; the rest goes back.
+    rig.fake.put("HKLM", EDGE, "DownloadRestrictions", RegData::Dword(1));
+    let o = rig.pass(&[], &server);
+    assert_eq!(actions(&o), vec!["removed"]);
+    let f = &rig.fake;
+    assert_eq!(f.get("HKLM", CHROME, "HomepageLocation"), Some(RegData::Sz("https://old".into())));
+    assert_eq!(f.get("HKLM", CHROME, "DownloadRestrictions"), None);
+    assert_eq!(f.get("HKLM", EDGE, "DownloadRestrictions"), Some(RegData::Dword(1)));
+    assert!(!f.key_exists("HKLM", &format!(r"{CHROME}\ExtensionInstallForcelist")));
+    assert!(rig.ledger.machine.is_empty());
+}
+
+#[test]
+fn a_value_moves_to_the_stronger_configuration_without_being_undone() {
+    let mut fake = Fake::new();
+    fake.joined = true;
+    let mut rig = Rig::new(fake);
+    let server = Server::with("unused1");
+    let weak = browser_item(2, json!([{ "name": "HomepageLocation", "value": "https://weak" }]), json!([]));
+    let o = rig.pass(&items(json!([weak])), &server);
+    assert!(report(&o, 2).warnings.is_empty(), "a joined device gets no warning");
+
+    // A stronger configuration takes the key; the weaker one skips it.
+    let strong = browser_item(1, json!([{ "name": "HomepageLocation", "value": "https://strong" }]), json!([]));
+    let weak_skips = browser_item(
+        2,
+        json!([{ "name": "HomepageLocation", "value": "https://weak" }]),
+        json!(["chrome:HomepageLocation", "edge:HomepageLocation"]),
+    );
+    let o = rig.pass(&items(json!([strong, weak_skips])), &server);
+    assert_eq!(rig.fake.get("HKLM", CHROME, "HomepageLocation"), Some(RegData::Sz("https://strong".into())));
+    assert_eq!(report(&o, 1).state, ItemState::Applied);
+    assert!(rig.ledger.machine.iter().all(|r| r.owner == 1));
+
+    // When the stronger one goes, the value goes back to what was there before either: nothing.
+    let o = rig.pass(&[], &server);
+    assert_eq!(rig.fake.get("HKLM", CHROME, "HomepageLocation"), None);
+    assert_eq!(actions(&o).iter().filter(|a| *a == "removed").count(), 2);
+}
+
+#[test]
+fn a_bad_item_fails_alone_and_keeps_its_earlier_changes() {
+    let mut rig = Rig::new(Fake::new());
+    let server = Server::with("unused1");
+    let good = browser_item(8, json!([{ "name": "BlockThirdPartyCookies", "value": true }]), json!([]));
+    rig.pass(&items(json!([good])), &server);
+    assert_eq!(rig.fake.get("HKLM", EDGE, "BlockThirdPartyCookies"), Some(RegData::Dword(1)));
+    let broken = json!({ "id": 8, "revision": 2, "type": "browser", "settings": { "browsers": ["opera"] } });
+    let other = taskbar_item(9, json!({ "search": { "value": "hidden" } }));
+    let o = rig.pass(&items(json!([broken, other])), &server);
+    assert_eq!(report(&o, 8).state, ItemState::Failed);
+    assert_eq!(report(&o, 9).state, ItemState::Applied);
+    assert_eq!(rig.fake.get("HKLM", EDGE, "BlockThirdPartyCookies"), Some(RegData::Dword(1)), "left alone");
+    let unknown = json!({ "id": 10, "revision": 1, "type": "printer", "settings": {} });
+    let o = rig.pass(&items(json!([unknown])), &server);
+    assert_eq!(report(&o, 10).detail, "unsupported type \"printer\"");
+}
+
+// --------------------------------------------------------------------------------------------------------- taskbar
+
+#[test]
+fn taskbar_values_reach_signed_in_users_now_and_others_at_sign_in() {
+    let mut fake = Fake::new();
+    fake.user(PAT, r"PC01\pat", true);
+    fake.user(SAM, r"PC01\sam", false);
+    fake.user("S-1-5-21-1-2-3-1099", r"PC01\itkjjit_0a1b2c3d", true);
+    let mut rig = Rig::new(fake);
+    let server = Server::with("unused1");
+    let list = items(json!([taskbar_item(9, json!({
+        "start_alignment": { "value": "left", "mode": "once" },
+        "search": { "value": "hidden", "mode": "enforce" }
+    }))]));
+
+    let o = rig.pass(&list, &server);
+    let r = report(&o, 9);
+    assert_eq!(r.state, ItemState::WaitingSignIn, "{r:?}");
+    assert_eq!(r.detail, "1 of 2 users waits for sign-in");
+    assert_eq!(r.users.len(), 2, "the JIT account is left out");
+    assert!(o.notify_sids.contains(PAT));
+    let f = &rig.fake;
+    assert_eq!(f.get(PAT, ADV, "TaskbarAl"), Some(RegData::Dword(0)));
+    assert_eq!(f.get(PAT, SEARCH, "SearchboxTaskbarMode"), Some(RegData::Dword(0)));
+    assert_eq!(f.get("S-1-5-21-1-2-3-1099", ADV, "TaskbarAl"), None);
+    // The default profile gets the "once" value only, and is unloaded again.
+    assert_eq!(f.get(DEFAULT_MOUNT, ADV, "TaskbarAl"), Some(RegData::Dword(0)));
+    assert_eq!(f.get(DEFAULT_MOUNT, SEARCH, "SearchboxTaskbarMode"), None);
+    assert!(!*f.default_mounted.borrow());
+
+    // Sam signs in.
+    rig.fake.loaded.borrow_mut().insert(SAM.into());
+    let o = rig.pass(&list, &server);
+    assert_eq!(report(&o, 9).state, ItemState::Applied);
+    assert_eq!(actions(&o), vec!["applied"]);
+    assert_eq!(rig.fake.get(SAM, ADV, "TaskbarAl"), Some(RegData::Dword(0)));
+
+    // Pat changes both: the "once" value stays as Pat set it; the enforced one is set back (drift).
+    rig.fake.put(PAT, ADV, "TaskbarAl", RegData::Dword(1));
+    rig.fake.put(PAT, SEARCH, "SearchboxTaskbarMode", RegData::Dword(2));
+    let o = rig.pass(&list, &server);
+    assert_eq!(rig.fake.get(PAT, ADV, "TaskbarAl"), Some(RegData::Dword(1)));
+    assert_eq!(rig.fake.get(PAT, SEARCH, "SearchboxTaskbarMode"), Some(RegData::Dword(0)));
+    assert_eq!(actions(&o), vec!["drift_corrected"]);
+
+    // Removed while Sam is signed out: Pat's values are undone now (the one Pat changed stays), Sam's later.
+    rig.fake.loaded.borrow_mut().remove(SAM);
+    let o = rig.pass(&[], &server);
+    assert_eq!(report(&o, 9).state, ItemState::Removing);
+    assert_eq!(rig.fake.get(PAT, ADV, "TaskbarAl"), Some(RegData::Dword(1)));
+    assert_eq!(rig.fake.get(PAT, SEARCH, "SearchboxTaskbarMode"), None);
+    assert_eq!(rig.fake.get(DEFAULT_MOUNT, ADV, "TaskbarAl"), None);
+    rig.fake.loaded.borrow_mut().insert(SAM.into());
+    let o = rig.pass(&[], &server);
+    assert_eq!(actions(&o), vec!["removed"]);
+    assert_eq!(rig.fake.get(SAM, ADV, "TaskbarAl"), None);
+    assert!(o.reports.is_empty());
+    assert!(rig.ledger.users.is_empty());
+}
+
+#[test]
+fn taskbar_skips_admins_windows_10_and_refused_values() {
+    let mut fake = Fake::new();
+    fake.user(PAT, r"PC01\pat", true);
+    fake.user(SAM, r"PC01\admin", true);
+    fake.admins.insert(SAM.into());
+    fake.build = 19045;
+    fake.refused.insert("TaskbarDa".into());
+    let mut rig = Rig::new(fake);
+    let server = Server::with("unused1");
+    let list = items(json!([{ "id": 9, "revision": 1, "type": "taskbar", "name": "T",
+        "settings": { "skip_admins": true, "values": {
+            "start_alignment": { "value": "left" }, "widgets": { "value": false } } } }]));
+    let o = rig.pass(&list, &server);
+    let r = report(&o, 9);
+    assert_eq!(r.users.len(), 1, "the administrator is skipped: {r:?}");
+    assert_eq!(r.state, ItemState::Failed);
+    assert!(r.detail.contains("Windows refused the change to TaskbarDa"), "{}", r.detail);
+    assert!(r.warnings.iter().any(|w| w.contains("Windows 11")));
+    assert_eq!(rig.fake.get(PAT, ADV, "TaskbarAl"), None, "no start alignment on Windows 10");
+
+    let only_alignment = items(json!([taskbar_item(9, json!({ "start_alignment": { "value": "left" } }))]));
+    let o = rig.pass(&only_alignment, &server);
+    assert_eq!(report(&o, 9).state, ItemState::NotApplicable);
+}
+
+#[test]
+fn a_default_profile_that_cannot_be_loaded_is_a_warning() {
+    let mut fake = Fake::new();
+    fake.mount_fails = true;
+    let mut rig = Rig::new(fake);
+    let server = Server::with("unused1");
+    let o = rig.pass(&items(json!([taskbar_item(9, json!({ "task_view": { "value": false } }))])), &server);
+    let r = report(&o, 9);
+    assert_eq!(r.state, ItemState::Applied);
+    assert_eq!(r.detail, "No user profiles yet");
+    assert!(r.warnings.iter().any(|w| w.contains("default profile could not be loaded")));
+}
+
+#[test]
+fn reports_survive_a_restart_through_the_ledger() {
+    let mut rig = Rig::new(Fake::new());
+    let server = Server::with("good password");
+    let o = rig.pass(&items(json!([wifi_item(7, 1, "Acme", 1)])), &server);
+    let text = serde_json::to_string(&rig.ledger).unwrap();
+    let back: Ledger = serde_json::from_str(&text).unwrap();
+    assert_eq!(back.items[&7].last_report.as_ref(), Some(report(&o, 7)));
+}
+
+#[test]
+fn the_engine_never_writes_outside_its_keys() {
+    // The fake accepts anything, so the guard is what keeps a forged list path out.
+    let rig_fake = Fake::new();
+    let checked = super::sys::Checked(&rig_fake);
+    assert!(checked
+        .set(&Hive::Machine, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run", "x", &RegData::Sz("evil".into()))
+        .is_err());
+    assert!(checked
+        .replace_values(&Hive::User(PAT.into()), r"Software\Microsoft\Windows\CurrentVersion\RunOnce", &[])
+        .is_err());
+    assert_eq!(*rig_fake.writes.borrow(), 0);
+}
+
+// ------------------------------------------------------------------------------------------------- review fixes
+
+#[test]
+fn a_profile_on_an_unplugged_adapter_is_removed_when_it_comes_back() {
+    let fake = Fake::new();
+    *fake.wlan.borrow_mut() = Ok(vec!["{IF-1}".into(), "{USB}".into()]);
+    let mut rig = Rig::new(fake);
+    let server = Server::with("correct horse");
+    rig.pass(&items(json!([wifi_item(7, 1, "Acme", 1)])), &server);
+    assert_eq!(rig.fake.profiles_xml.borrow().len(), 2);
+
+    // The USB adapter is unplugged, then the item is removed: the record stays until the adapter is back.
+    *rig.fake.wlan.borrow_mut() = Ok(vec!["{IF-1}".into()]);
+    let o = rig.pass(&[], &server);
+    assert_eq!(report(&o, 7).state, ItemState::Removing, "{:?}", report(&o, 7));
+    assert!(report(&o, 7).detail.contains("not connected"));
+    assert_eq!(rig.ledger.wifi.len(), 1);
+    assert!(rig.ledger.wifi[0].interfaces.contains("{USB}"));
+    assert!(!rig.fake.profiles_xml.borrow().contains_key(&("{IF-1}".to_string(), "acme".to_string())));
+
+    // Wi-Fi switched off entirely is no reason to forget it either.
+    *rig.fake.wlan.borrow_mut() = Err(WlanError::ServiceNotRunning);
+    let o = rig.pass(&[], &server);
+    assert_eq!(report(&o, 7).state, ItemState::Removing);
+
+    rig.now += 3600;
+    *rig.fake.wlan.borrow_mut() = Ok(vec!["{IF-1}".into(), "{USB}".into()]);
+    let o = rig.pass(&[], &server);
+    assert!(rig.fake.profiles_xml.borrow().is_empty());
+    assert_eq!(actions(&o), vec!["removed"]);
+    assert!(o.reports.is_empty() && rig.ledger.wifi.is_empty());
+}
+
+#[test]
+fn a_profile_left_on_an_adapter_gone_for_30_days_is_given_up() {
+    let fake = Fake::new();
+    *fake.wlan.borrow_mut() = Ok(vec!["{IF-1}".into(), "{USB}".into()]);
+    let mut rig = Rig::new(fake);
+    let server = Server::with("correct horse");
+    rig.pass(&items(json!([wifi_item(7, 1, "Acme", 1)])), &server);
+    *rig.fake.wlan.borrow_mut() = Ok(vec!["{IF-1}".into()]);
+    rig.now += 24 * 3600;
+    let o = rig.pass(&[], &server);
+    assert_eq!(report(&o, 7).state, ItemState::Removing);
+
+    rig.now += engine::WIFI_GIVE_UP_AFTER - 60;
+    let o = rig.pass(&[], &server);
+    assert_eq!(report(&o, 7).state, ItemState::Removing, "not yet 30 days since the removal began");
+
+    rig.now += 120;
+    let o = rig.pass(&[], &server);
+    assert!(rig.ledger.wifi.is_empty() && o.reports.is_empty());
+    let given_up = o.events.iter().find(|e| e.data["detail"].as_str().is_some_and(|d| d.contains("30 days")));
+    let given_up = given_up.expect("an event says the profile was left behind");
+    assert_eq!(given_up.severity, kajigger_common::protocol::Severity::Info);
+}
+
+#[test]
+fn a_failing_adapter_backs_off_without_asking_for_the_password_every_pass() {
+    let fake = Fake::new();
+    *fake.wlan.borrow_mut() = Ok(vec!["{IF-1}".into(), "{IF-2}".into()]);
+    fake.wlan_fails.borrow_mut().insert("{IF-2}".into());
+    let mut rig = Rig::new(fake);
+    let server = Server::with("correct horse");
+    let list = items(json!([wifi_item(7, 1, "Acme", 1)]));
+
+    let o = rig.pass(&list, &server);
+    assert_eq!(report(&o, 7).state, ItemState::Failed);
+    assert!(report(&o, 7).detail.contains("refused the profile"), "{}", report(&o, 7).detail);
+    assert_eq!(server.asked.borrow().len(), 1);
+    assert!(rig.fake.profiles_xml.borrow().contains_key(&("{IF-1}".to_string(), "acme".to_string())));
+
+    // Passes within the backoff ask nothing and set nothing.
+    for _ in 0..5 {
+        rig.now += 60;
+        let o = rig.pass(&list, &server);
+        assert_eq!(report(&o, 7).state, ItemState::Failed);
+    }
+    assert_eq!(server.asked.borrow().len(), 1);
+
+    // After 15 minutes: one more try, then 30 minutes.
+    rig.now += engine::WIFI_BACKOFF_FIRST;
+    rig.pass(&list, &server);
+    assert_eq!(server.asked.borrow().len(), 2);
+    assert_eq!(rig.ledger.wifi[0].backoff["{IF-2}"].delay, 2 * engine::WIFI_BACKOFF_FIRST);
+    rig.now += engine::WIFI_BACKOFF_FIRST + 60;
+    rig.pass(&list, &server);
+    assert_eq!(server.asked.borrow().len(), 2);
+
+    // The delay never passes 6 hours.
+    for _ in 0..10 {
+        rig.now += engine::WIFI_BACKOFF_MAX;
+        rig.pass(&list, &server);
+    }
+    assert_eq!(rig.ledger.wifi[0].backoff["{IF-2}"].delay, engine::WIFI_BACKOFF_MAX);
+
+    // The adapter takes it at the next try: applied, and the backoff is forgotten.
+    rig.fake.wlan_fails.borrow_mut().clear();
+    rig.now += engine::WIFI_BACKOFF_MAX;
+    let o = rig.pass(&list, &server);
+    assert_eq!(report(&o, 7).state, ItemState::Applied, "{:?}", report(&o, 7));
+    assert!(rig.ledger.wifi[0].backoff.is_empty() && rig.ledger.wifi[0].confirmed);
+    let asked = server.asked.borrow().len();
+    rig.now += 60;
+    rig.pass(&list, &server);
+    assert_eq!(server.asked.borrow().len(), asked);
+}
+
+#[test]
+fn a_huge_value_a_user_left_is_not_kept_and_undo_deletes_it() {
+    let mut fake = Fake::new();
+    fake.user(PAT, r"PC01\pat", true);
+    // Pat pre-creates a huge binary TaskbarAl in their own hive.
+    fake.put(PAT, ADV, "TaskbarAl", RegData::Raw { ty: 3, hex: "ab".repeat(4 * 1024 * 1024) });
+    let mut rig = Rig::new(fake);
+    let server = Server::with("unused1");
+    let list = items(json!([taskbar_item(9, json!({ "start_alignment": { "value": "left", "mode": "enforce" } }))]));
+
+    let o = rig.pass(&list, &server);
+    assert_eq!(rig.fake.get(PAT, ADV, "TaskbarAl"), Some(RegData::Dword(0)));
+    let records = &rig.ledger.users[PAT];
+    assert_eq!(records[0].prior, Prior::Unrestorable);
+    assert!(serde_json::to_string(&rig.ledger).unwrap().len() < 10_000);
+    let r = report(&o, 9);
+    assert!(r.warnings.iter().any(|w| w.contains("pat") && w.contains("could not be kept")), "{r:?}");
+
+    rig.pass(&[], &server);
+    assert_eq!(rig.fake.get(PAT, ADV, "TaskbarAl"), None);
+}
+
+#[test]
+fn machine_priors_are_capped_too() {
+    let fake = Fake::new();
+    fake.put("HKLM", CHROME, "HomepageLocation", RegData::Sz("x".repeat(2000)));
+    fake.put("HKLM", EDGE, "HomepageLocation", RegData::Sz("https://kept".into()));
+    let mut rig = Rig::new(fake);
+    let server = Server::with("unused1");
+    let list = items(json!([browser_item(8, json!([{ "name": "HomepageLocation", "value": "https://new" }]), json!([]))]));
+    let o = rig.pass(&list, &server);
+    assert!(report(&o, 8).warnings.iter().any(|w| w.contains("HomepageLocation")), "{:?}", report(&o, 8));
+    rig.pass(&[], &server);
+    assert_eq!(rig.fake.get("HKLM", CHROME, "HomepageLocation"), None);
+    assert_eq!(rig.fake.get("HKLM", EDGE, "HomepageLocation"), Some(RegData::Sz("https://kept".into())));
+}
+
+#[test]
+fn contested_counts_corrections_per_user() {
+    let mut fake = Fake::new();
+    let sids = ["S-1-5-21-1-2-3-1001", "S-1-5-21-1-2-3-1002", "S-1-5-21-1-2-3-1003"];
+    for (i, sid) in sids.iter().enumerate() {
+        fake.user(sid, &format!(r"PC01\u{i}"), true);
+    }
+    let mut rig = Rig::new(fake);
+    let server = Server::with("unused1");
+    let list = items(json!([taskbar_item(9, json!({ "search": { "value": "hidden", "mode": "enforce" } }))]));
+    rig.pass(&list, &server);
+
+    // Three users each change it once: three corrections, not contested.
+    for sid in sids {
+        rig.fake.put(sid, SEARCH, "SearchboxTaskbarMode", RegData::Dword(2));
+        rig.now += 60;
+        rig.pass(&list, &server);
+    }
+    let o = rig.pass(&list, &server);
+    assert_eq!(report(&o, 9).drift_corrections, 3);
+    assert!(report(&o, 9).keys.iter().all(|k| k.state != ItemState::Contested), "{:?}", report(&o, 9));
+    assert!(report(&o, 9).warnings.is_empty(), "{:?}", report(&o, 9));
+
+    // One user changes it twice more: three of theirs within a day, contested.
+    for _ in 0..2 {
+        rig.fake.put(sids[0], SEARCH, "SearchboxTaskbarMode", RegData::Dword(2));
+        rig.now += 60;
+        rig.pass(&list, &server);
+    }
+    let o = rig.pass(&list, &server);
+    assert_eq!(report(&o, 9).keys[0].state, ItemState::Contested, "{:?}", report(&o, 9));
+}
+
+#[test]
+fn skipped_passes_keep_what_the_ledger_knows() {
+    let mut ledger = Ledger::default();
+    ledger.items.insert(
+        7,
+        ItemMeta {
+            name: "Office Wi-Fi".into(),
+            type_name: "wifi".into(),
+            revision: 2,
+            applied_revision: 2,
+            applied_at: Some("2026-12-20T10:00:00Z".into()),
+            drift_corrections: 4,
+            last_drift_at: Some("2026-12-20T11:00:00Z".into()),
+            ..ItemMeta::default()
+        },
+    );
+    ledger.items.insert(
+        8,
+        ItemMeta {
+            name: "Old browsers".into(),
+            type_name: "browser".into(),
+            revision: 3,
+            ..ItemMeta::default()
+        },
+    );
+    ledger.machine.push(super::ledger::ValueRecord {
+        owner: 8,
+        key: "chrome:homepagelocation".into(),
+        path: CHROME.into(),
+        name: Some("HomepageLocation".into()),
+        prior: Prior::Absent,
+        written: super::ledger::Written::Value { data: RegData::Sz("x".into()) },
+        confirmed: true,
+    });
+    let list = items(json!([wifi_item(7, 2, "Acme", 1)]));
+    let reports = engine::skipped_reports(&list, Some(&ledger), super::SAFE_MODE_DETAIL);
+    assert_eq!(reports.len(), 2);
+    let r7 = reports.iter().find(|r| r.id == 7).unwrap();
+    assert_eq!((r7.state, r7.detail.as_str()), (ItemState::Failed, super::SAFE_MODE_DETAIL));
+    assert_eq!(r7.applied_at.as_deref(), Some("2026-12-20T10:00:00Z"));
+    assert_eq!(r7.drift_corrections, 4);
+    assert_eq!(r7.last_drift_at.as_deref(), Some("2026-12-20T11:00:00Z"));
+    let r8 = reports.iter().find(|r| r.id == 8).unwrap();
+    assert_eq!((r8.state, r8.revision, r8.type_name.as_str()), (ItemState::Removing, 3, "browser"));
+}
+
+#[test]
+fn a_ledger_that_cannot_be_read_now_is_tried_again_and_never_replaced() {
+    let dir = std::env::temp_dir().join(format!("kajigger-configs-{}", uuid::Uuid::new_v4().as_simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("configurations.json");
+    let mut kept = Ledger::default();
+    kept.hmac_key = "00".repeat(32);
+    kept.save(&path).unwrap();
+    let mut slot: Option<Ledger> = None;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Held open with no sharing: a transient sharing violation.
+        let lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+        assert!(super::loaded(&mut slot, &path).is_err());
+        assert!(slot.is_none());
+        drop(lock);
+    }
+    assert_eq!(super::loaded(&mut slot, &path).unwrap().hmac_key, kept.hmac_key);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -122,6 +122,10 @@ func Mount(pub, priv chi.Router, a *app.App) {
 		r.Get("/devices/{id}/library", h(m.deviceLibrary))
 		r.Get("/it-folder", h(m.getITFolder))
 
+		// Configurations (configurations.go, configurations_agent.go, configurations_devices.go)
+		r.Route("/configurations", m.mountConfigurations)
+		r.Get("/devices/{id}/configurations", h(m.deviceConfigurations))
+
 		// Policies
 		r.Get("/policies", h(m.listPolicies))
 		r.Post("/policies", h(m.savePolicy))
