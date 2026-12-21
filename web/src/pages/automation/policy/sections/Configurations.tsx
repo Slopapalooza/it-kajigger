@@ -2,7 +2,8 @@ import { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router";
 import { SearchInput } from "@/components/table";
 import { Badge, Button, cx, ErrorNote, Loading, Modal } from "@/components/ui";
-import { DEVICE_CLASS_LABEL, summarize, typeIcon, typeLabel, useConfigurationList, type Configuration, type PolicyConfiguration } from "@/lib/configurations";
+import { bundleSummary, DEVICE_CLASS_LABEL, useConfigurationList, type Configuration, type PolicyConfiguration } from "@/lib/configurations";
+import { TypeChips } from "../../configurations/parts";
 import { uuid } from "@/lib/library";
 import { useScope } from "@/lib/scope";
 import { IdListView, ListInheritanceNote, PanelHeader, useIdList, WindowsOnlyNote } from "../frame";
@@ -28,7 +29,7 @@ function PickDialog({ open, onClose, initial, isNew, asOverride, parentName, oth
   const taken = useMemo(() => new Set(others.filter((o) => o.id !== initial?.id).map((o) => o.configuration_id)), [others, initial]);
   const items = all.data?.items ?? [];
   const needle = q.trim().toLowerCase();
-  const shown = items.filter((c) => !needle || `${c.name} ${c.description ?? ""} ${typeLabel(c.type)} ${summarize(c.type, c.settings)}`.toLowerCase().includes(needle));
+  const shown = items.filter((c) => !needle || `${c.name} ${c.description ?? ""} ${bundleSummary(c.parts)}`.toLowerCase().includes(needle));
   const chosen = items.find((c) => c.id === chosenId);
 
   const submit = () => {
@@ -65,7 +66,6 @@ function PickDialog({ open, onClose, initial, isNew, asOverride, parentName, oth
                 {shown.map((c) => {
                   const on = c.id === chosenId;
                   const used = taken.has(c.id);
-                  const Icon = typeIcon(c.type);
                   return (
                     <li key={c.id}>
                       <button
@@ -78,13 +78,15 @@ function PickDialog({ open, onClose, initial, isNew, asOverride, parentName, oth
                         <span className={cx("mt-1 flex size-4 shrink-0 items-center justify-center rounded-full border", on ? "border-brand-600" : "border-ink-300")}>
                           {on && <span className="size-2 rounded-full bg-brand-600" />}
                         </span>
-                        <Icon className="mt-0.5 size-4 shrink-0 text-ink-400" aria-hidden />
                         <span className="min-w-0 flex-1">
                           <span className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
                             <span className="text-sm font-medium text-ink-900">{c.name}</span>
                             {used && <span className="text-[12px] text-ink-500">Already in this policy</span>}
                           </span>
-                          <span className="block truncate text-[12.5px] text-ink-500">{typeLabel(c.type)} · {summarize(c.type, c.settings)}</span>
+                          <span className="mt-0.5 flex min-w-0 items-center gap-2">
+                            <TypeChips parts={c.parts} className="shrink-0" />
+                            <span className="truncate text-[12.5px] text-ink-500">{bundleSummary(c.parts)}</span>
+                          </span>
                         </span>
                         <span className={cx("max-w-48 shrink-0 truncate text-right text-[12.5px]", c.all_clients ? "text-ink-500" : "text-amber-800")}>{scopeText(c)}</span>
                       </button>
@@ -121,7 +123,7 @@ export default function ConfigurationsSection() {
     <>
       <PanelHeader
         title="Configurations"
-        description="Wi-Fi networks, browser settings, and other Windows settings defined once. Devices apply them, keep them applied, and undo them when they leave this list. Where two set the same thing, the stronger policy wins; in this policy, its own configurations beat inherited ones, then the first in the list wins."
+        description="Named bundles of Windows settings, such as Wi-Fi networks and Chrome and Edge settings. Devices apply them, keep them applied, and undo them when they leave this list. Where two set the same thing, the stronger policy wins; in this policy, its own configurations beat inherited ones, then the first in the list wins."
       >
         <Link to={scope.to("/configurations")} className="text-[13px] font-medium text-brand-700 hover:underline">Open configurations</Link>
       </PanelHeader>
@@ -146,12 +148,12 @@ export default function ConfigurationsSection() {
           return {
             title: c.name,
             meta: <>
-              <Badge>{typeLabel(c.type)}</Badge>
+              <TypeChips parts={c.parts} />
               {(c.devices?.failed ?? 0) > 0 && <Badge tone="red">{c.devices.failed} failed</Badge>}
             </>,
             summary: (
               <>
-                <Link to={scope.to(`/configurations/${c.id}`)} className="text-ink-600 hover:text-brand-700">{summarize(c.type, c.settings)}</Link>
+                <Link to={scope.to(`/configurations/${c.id}`)} className="text-ink-600 hover:text-brand-700">{bundleSummary(c.parts)}</Link>
                 {c.device_class !== "all" && <> · {DEVICE_CLASS_LABEL[c.device_class]} only</>}
                 {!c.all_clients && <span className="text-amber-800"> · only devices of {scopeText(c)} get it</span>}
               </>

@@ -92,7 +92,7 @@ function HealthIssues() {
     rows.push(
       <IssueRow key="configurations" icon={Settings2} tone="red"
         title={failedConfigs.length === 1 ? `Configuration failed: ${failedConfigs[0]!.name}` : `${plural(failedConfigs.length, "configuration")} failed`}
-        detail={failedConfigs.length === 1 ? failedConfigs[0]!.detail || "The Configurations tab shows why." : failedConfigs.map((c) => c.name).join(", ")}
+        detail={failedConfigs.length === 1 ? (failedConfigs[0]!.parts ?? []).find((p) => p.state === "failed")?.detail || "The Configurations tab shows why." : failedConfigs.map((c) => c.name).join(", ")}
         action={view("configurations")} />,
     );
   }

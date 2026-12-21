@@ -57,10 +57,14 @@ pub struct ConfigurationsPolicy {
     pub ignored: Vec<String>,
 }
 
-/// One configuration as sent.
+/// One item as sent: one part of a configuration (a named bundle of parts of different types).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ConfigItem {
+    /// The part's ID, unique across all configurations and stable across edits.
     pub id: i64,
+    /// The configuration (bundle) the part belongs to; 0 when it was not sent (the item is then `failed`).
+    pub configuration_id: i64,
+    /// The bundle's revision.
     pub revision: i64,
     /// The type as sent (also an unknown one).
     pub type_name: String,
@@ -533,7 +537,7 @@ pub fn parse_section(v: &Value) -> Result<ConfigurationsPolicy, String> {
             continue;
         };
         if !ids.insert(id) {
-            out.ignored.push(format!("configuration {id} is listed twice; the first one counts"));
+            out.ignored.push(format!("item {id} is listed twice; the first one counts"));
             continue;
         }
         out.items.push(parse_item(id, revision, obj));
@@ -545,8 +549,10 @@ fn parse_item(id: i64, revision: i64, obj: &Map<String, Value>) -> ConfigItem {
     let type_name = obj.get("type").and_then(Value::as_str).unwrap_or("").to_string();
     let name = obj.get("name").and_then(Value::as_str).unwrap_or("");
     let shown_name = crate::validate::clean_text(name, MAX_NAME_CHARS, false);
+    let configuration_id = obj.get("configuration_id").and_then(Value::as_i64).filter(|n| *n > 0);
     let mut item = ConfigItem {
         id,
+        configuration_id: configuration_id.unwrap_or(0),
         revision,
         type_name: crate::validate::clean_text(&type_name, 40, false),
         name: shown_name,
@@ -555,6 +561,9 @@ fn parse_item(id: i64, revision: i64, obj: &Map<String, Value>) -> ConfigItem {
         body: Err(String::new()),
     };
     item.body = (|| {
+        if configuration_id.is_none() {
+            return Err("configuration_id is missing or not a positive whole number".into());
+        }
         if name.chars().count() > MAX_NAME_CHARS {
             return Err(format!("name is longer than {MAX_NAME_CHARS} characters"));
         }
@@ -661,7 +670,7 @@ fn short(s: &str) -> String {
 
 // ----------------------------------------------------------------------------------------------------------- report
 
-/// An item's or a key's or a user's state in the report (16.7).
+/// An item's or a key's or a user's state in the report (16.20).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub enum ItemState {
@@ -717,7 +726,11 @@ pub struct UserReport {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ItemReport {
+    /// The part's ID.
     pub id: i64,
+    /// The configuration (bundle) the part belongs to.
+    #[serde(default)]
+    pub configuration_id: i64,
     pub revision: i64,
     #[serde(rename = "type")]
     pub type_name: String,
@@ -738,18 +751,19 @@ pub struct Report {
     pub items: Vec<ItemReport>,
 }
 
-/// The `configurations_retry` message (16.8).
+/// The `configurations_retry` message (16.21).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct Retry {
     #[serde(default, deserialize_with = "crate::protocol::lenient_list")]
     pub ids: Vec<i64>,
 }
 
-/// `config_secret_request` (16.6).
+/// `config_secret_request` (16.19).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecretRequest {
     pub id: String,
-    pub configuration_id: i64,
+    /// The part whose secret is asked for.
+    pub item_id: i64,
     pub secret_version: i64,
 }
 
@@ -794,13 +808,13 @@ impl<'de> Deserialize<'de> for SecretText {
     }
 }
 
-/// `config_secret` (16.6): the values, or why there are none.
+/// `config_secret` (16.19): the values, or why there are none.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecretAnswer {
     #[serde(default)]
     pub id: String,
     #[serde(default)]
-    pub configuration_id: i64,
+    pub item_id: i64,
     #[serde(default)]
     pub secret_version: Option<i64>,
     #[serde(default)]
@@ -814,7 +828,10 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn one(item: Value) -> ConfigItem {
+    fn one(mut item: Value) -> ConfigItem {
+        if item.get("configuration_id").is_none() {
+            item["configuration_id"] = json!(1);
+        }
         let mut section = parse_section(&json!({ "items": [item] })).expect("section");
         assert_eq!(section.items.len(), 1, "{:?}", section.ignored);
         section.items.remove(0)
@@ -829,16 +846,16 @@ mod tests {
     #[test]
     fn reads_the_contract_example() {
         let section = parse_section(&json!({ "items": [
-            { "id": 7, "revision": 3, "type": "wifi", "name": "Office Wi-Fi", "scope": "machine",
+            { "id": 71, "configuration_id": 7, "revision": 3, "type": "wifi", "name": "Office: Acme", "scope": "machine",
               "settings": { "ssid": "Acme", "security": "wpa2_personal", "auto_connect": true, "hidden": false },
               "secret_version": 2, "skip": [] },
-            { "id": 8, "revision": 1, "type": "browser", "name": "Browsers for Acme", "scope": "machine",
+            { "id": 72, "configuration_id": 7, "revision": 3, "type": "browser", "name": "Office: Chrome and Edge", "scope": "machine",
               "settings": { "browsers": ["chrome", "edge"],
                             "policies": [ { "name": "HomepageLocation", "value": "https://intranet.example", "level": "mandatory" },
                                           { "name": "ExtensionInstallForcelist", "value": ["aapbdbdomjkkjkaonfhkkikfgjllcleb"], "level": "mandatory" },
                                           { "name": "PasswordManagerEnabled", "value": false, "level": "recommended" } ] },
               "skip": ["edge:HomepageLocation"] },
-            { "id": 9, "revision": 1, "type": "taskbar", "name": "Taskbar", "scope": "user",
+            { "id": 91, "configuration_id": 9, "revision": 1, "type": "taskbar", "name": "Desktop: Taskbar and Start", "scope": "user",
               "settings": { "skip_admins": false,
                             "values": { "start_alignment": { "value": "left", "mode": "once" },
                                         "search": { "value": "hidden", "mode": "enforce" } } },
@@ -847,7 +864,10 @@ mod tests {
         .expect("section");
         assert_eq!(section.items.len(), 3);
         let w = &section.items[0];
+        assert_eq!((w.id, w.configuration_id, w.revision), (71, 7, 3));
         assert_eq!(w.secret_version, 2);
+        assert_eq!(section.items[1].configuration_id, 7);
+        assert_eq!(section.items[2].configuration_id, 9);
         assert!(matches!(&w.body, Ok(ConfigBody::Wifi(s)) if s.ssid == "Acme" && s.security == WifiSecurity::Wpa2Personal));
         let b = &section.items[1];
         assert!(b.skips("edge:homepagelocation"));
@@ -870,12 +890,16 @@ mod tests {
         assert!(parse_section(&json!("nope")).is_err());
         assert!(parse_section(&json!({ "items": {} })).is_err());
         assert_eq!(parse_section(&json!({})).unwrap().items.len(), 0);
-        let s = parse_section(&json!({ "items": [ 1, { "id": 0, "revision": 1 }, { "id": 3, "revision": 1, "type": "x" },
-                                                 { "id": 3, "revision": 2, "type": "wifi" } ] }))
+        let s = parse_section(&json!({ "items": [ 1, { "id": 0, "revision": 1 }, { "id": 3, "configuration_id": 1, "revision": 1, "type": "x" },
+                                                 { "id": 3, "revision": 2, "type": "wifi" },
+                                                 { "id": 4, "revision": 1, "type": "wifi" } ] }))
         .unwrap();
-        assert_eq!(s.items.len(), 1);
+        assert_eq!(s.items.len(), 2);
         assert_eq!(s.ignored.len(), 3);
         assert_eq!(s.items[0].body, Err("unsupported type \"x\"".to_string()));
+        // A part without its configuration fails alone.
+        assert_eq!(s.items[1].configuration_id, 0);
+        assert!(s.items[1].body.as_ref().unwrap_err().contains("configuration_id"));
     }
 
     #[test]
@@ -995,19 +1019,19 @@ mod tests {
         use crate::protocol::{AgentMessage, ServerMessage};
         let request = AgentMessage::ConfigSecretRequest(SecretRequest {
             id: "r1".into(),
-            configuration_id: 7,
+            item_id: 7,
             secret_version: 2,
         });
         assert_eq!(
             serde_json::to_value(&request).unwrap(),
-            json!({ "type": "config_secret_request", "id": "r1", "configuration_id": 7, "secret_version": 2 })
+            json!({ "type": "config_secret_request", "id": "r1", "item_id": 7, "secret_version": 2 })
         );
         let answer: ServerMessage = serde_json::from_value(json!({ "type": "config_secret", "id": "r1",
-            "configuration_id": 7, "secret_version": 2, "values": { "password": "pw123456" } }))
+            "item_id": 7, "secret_version": 2, "values": { "password": "pw123456" } }))
         .unwrap();
         assert!(matches!(answer, ServerMessage::ConfigSecret(a) if a.values.as_ref().unwrap()["password"].expose() == "pw123456"));
         let refused: ServerMessage = serde_json::from_value(json!({ "type": "config_secret", "id": "r1",
-            "configuration_id": 7, "error": "not assigned to this device" }))
+            "item_id": 7, "error": "not assigned to this device" }))
         .unwrap();
         assert!(matches!(refused, ServerMessage::ConfigSecret(a) if a.error.as_deref() == Some("not assigned to this device")));
         let retry: ServerMessage = serde_json::from_value(json!({ "type": "configurations_retry", "ids": [7] })).unwrap();
@@ -1018,7 +1042,7 @@ mod tests {
 
     #[test]
     fn secret_text_never_prints() {
-        let answer: SecretAnswer = serde_json::from_value(json!({ "id": "x", "configuration_id": 7, "secret_version": 2,
+        let answer: SecretAnswer = serde_json::from_value(json!({ "id": "x", "item_id": 7, "secret_version": 2,
                                                                    "values": { "password": "hunter22" } }))
         .unwrap();
         let printed = format!("{answer:?}");

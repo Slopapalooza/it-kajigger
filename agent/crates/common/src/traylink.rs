@@ -36,7 +36,7 @@ pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 /// A tray that lists this in its hello answers [`PrintersRequest`]s.
 pub const FEATURE_PRINTERS: &str = "printers";
 
-/// A tray that lists this in its hello takes [`AgentToTray::SettingsChanged`] (protocol section 16.8).
+/// A tray that lists this in its hello takes [`AgentToTray::SettingsChanged`] (protocol section 16.21).
 pub const FEATURE_SETTINGS: &str = "settings";
 
 /// Printers a tray's list keeps at most.
@@ -64,7 +64,7 @@ pub enum TrayToAgent {
 pub enum AgentToTray {
     PrintersRequest(PrintersRequest),
     /// The service wrote values into the tray user's registry hive: the tray tells the session's windows
-    /// (`WM_SETTINGCHANGE`) and answers nothing (protocol section 16.8).
+    /// (`WM_SETTINGCHANGE`) and answers nothing (protocol section 16.21).
     SettingsChanged,
 }
 

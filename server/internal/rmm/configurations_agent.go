@@ -36,32 +36,50 @@ type cfgSource struct {
 	PolicyName string `json:"policy_name,omitempty"`
 }
 
-// cfgOverride is a conflict key a stronger configuration took.
+// cfgOverride is a conflict key a part of a stronger configuration took.
 type cfgOverride struct {
 	Key             string `json:"key"`
 	ConfigurationID int64  `json:"configuration_id"`
-	Name            string `json:"name"`
+	PartID          int64  `json:"part_id"`
+	Name            string `json:"name"` // the stronger configuration's name
 }
 
-// resolvedConfig is a configuration as it applies to one device.
-type resolvedConfig struct {
+// resolvedPart is one part of a configuration as it applies to one device.
+type resolvedPart struct {
 	ID            int64
-	Name          string
 	Type          string
 	Scope         string
-	Revision      int
+	Label         string
 	SecretVersion int
 	Settings      map[string]any
 	Keys          []string      // every conflict key it claims, in their given case
-	Skip          []string      // the keys a stronger configuration took
+	Skip          []string      // the keys a part of a stronger configuration took
 	OverriddenBy  []cfgOverride // who took them
-	Sources       []cfgSource
-	Unsupported   bool // the device's agent cannot apply it (too old, or does not know the type)
-	Overridden    bool // every key was taken: it is not sent
+	Unsupported   bool          // the device's agent cannot apply it (too old, or does not know the type)
+	Overridden    bool          // every key was taken: it is not sent
 }
 
-// Sent reports whether the configuration is in the agent's section.
-func (rc resolvedConfig) Sent() bool { return !rc.Unsupported && !rc.Overridden }
+// Sent reports whether the part is in the agent's section.
+func (rp resolvedPart) Sent() bool { return !rp.Unsupported && !rp.Overridden }
+
+// resolvedConfig is a configuration (a bundle of parts) as it applies to one device.
+type resolvedConfig struct {
+	ID       int64
+	Name     string
+	Revision int
+	Sources  []cfgSource
+	Parts    []resolvedPart
+}
+
+// Sent reports whether any part of the configuration is in the agent's section.
+func (rc resolvedConfig) Sent() bool {
+	for _, p := range rc.Parts {
+		if p.Sent() {
+			return true
+		}
+	}
+	return false
+}
 
 // cfgClass maps a policy device class to a configuration's device_class ("" = configurations never apply).
 func cfgClass(class string) string {
@@ -114,21 +132,22 @@ func (m *module) applyConfigurations(ctx context.Context, ep *effectivePolicy, d
 		return
 	}
 	items := []any{}
-	for i := range ep.Configs {
-		rc := &ep.Configs[i]
-		if !rc.Sent() {
-			continue
+	for _, rc := range ep.Configs {
+		for _, rp := range rc.Parts {
+			if !rp.Sent() {
+				continue
+			}
+			skip := rp.Skip
+			if skip == nil {
+				skip = []string{}
+			}
+			item := map[string]any{"id": rp.ID, "configuration_id": rc.ID, "revision": rc.Revision, "type": rp.Type,
+				"name": cutRunes(rc.Name+": "+rp.Label, 200), "scope": rp.Scope, "settings": rp.Settings, "skip": skip}
+			if t := cfgTypes[rp.Type]; t != nil && len(t.Secrets) > 0 {
+				item["secret_version"] = rp.SecretVersion
+			}
+			items = append(items, item)
 		}
-		skip := rc.Skip
-		if skip == nil {
-			skip = []string{}
-		}
-		item := map[string]any{"id": rc.ID, "revision": rc.Revision, "type": rc.Type, "name": cutRunes(rc.Name, 200),
-			"scope": rc.Scope, "settings": rc.Settings, "skip": skip}
-		if t := cfgTypes[rc.Type]; t != nil && len(t.Secrets) > 0 {
-			item["secret_version"] = rc.SecretVersion
-		}
-		items = append(items, item)
 	}
 	ep.AgentCfg["configurations"] = map[string]any{"items": items}
 	ep.AgentVer = agentConfigVersion(ep.AgentCfg)
@@ -194,48 +213,55 @@ func orderedConfigIDs(ep *effectivePolicy) ([]int64, map[int64][]cfgSource) {
 }
 
 // resolveConfigs loads the configurations the policy lists that apply to the device (its client is in their scope and
-// its class matches) and settles conflicts: for each conflict key the strongest configuration that the agent can apply
-// wins; the others skip it, and one that loses every key is overridden.
+// its class matches), with their parts, and settles conflicts: for each conflict key the strongest part that the agent
+// can apply wins (configurations strongest first, parts in bundle order); the others skip it, and a part that loses
+// every key is overridden.
 func (m *module) resolveConfigs(ctx context.Context, ep *effectivePolicy, clientID int64, class string, typeOK func(string) bool, supported bool) []resolvedConfig {
 	ids, sources := orderedConfigIDs(ep)
 	devClass := cfgClass(class)
 	if len(ids) == 0 || devClass == "" {
 		return nil
 	}
-	rows, err := m.a.DB.Query(ctx, `select c.id, c.name, c.type, c.revision, c.secret_version, c.settings, c.device_class
-		from configurations c where c.id = any($1) and (c.all_clients or exists(select 1 from configuration_clients cc
-			where cc.configuration_id = c.id and cc.client_id = $2))`, ids, clientID)
+	rows, err := m.a.DB.Query(ctx, `select c.id, c.name, c.revision, p.id, p.type, p.secret_version, p.settings
+		from configurations c join configuration_parts p on p.configuration_id = c.id
+		where c.id = any($1) and (c.device_class = 'all' or c.device_class = $3) and (c.all_clients or exists(select 1 from configuration_clients cc
+			where cc.configuration_id = c.id and cc.client_id = $2))
+		order by c.id, p.position, p.id`, ids, clientID, devClass)
 	if err != nil {
 		slog.Warn("load configurations", "err", err)
 		return nil
 	}
 	loaded := map[int64]resolvedConfig{}
 	for rows.Next() {
-		var rc resolvedConfig
+		var cid int64
+		var name string
+		var rev int
+		var rp resolvedPart
 		var raw []byte
-		var dc string
-		if rows.Scan(&rc.ID, &rc.Name, &rc.Type, &rc.Revision, &rc.SecretVersion, &raw, &dc) != nil {
+		if rows.Scan(&cid, &name, &rev, &rp.ID, &rp.Type, &rp.SecretVersion, &raw) != nil {
 			continue
 		}
-		t := cfgTypes[rc.Type]
-		if t == nil || (dc != "all" && dc != devClass) {
-			continue
+		rc := loaded[cid]
+		rc.ID, rc.Name, rc.Revision = cid, name, rev
+		if t := cfgTypes[rp.Type]; t != nil {
+			rp.Scope = t.Scope
+			rp.Settings = decodeSettings(raw)
+			rp.Label = partLabel(rp.Type, rp.Settings)
+			rp.Keys = conflictKeys(rp.Type, rp.Settings)
+			rc.Parts = append(rc.Parts, rp)
 		}
-		rc.Scope = t.Scope
-		rc.Settings = decodeSettings(raw)
-		rc.Keys = conflictKeys(rc.Type, rc.Settings)
-		loaded[rc.ID] = rc
+		loaded[cid] = rc
 	}
 	rows.Close()
 	return settleConflicts(ids, loaded, sources, typeOK, supported)
 }
 
 // settleConflicts orders the loaded configurations as ids does and gives each conflict key (compared case-insensitively)
-// to the first configuration that claims it and that the agent can apply.
+// to the first part that claims it and that the agent can apply.
 func settleConflicts(ids []int64, loaded map[int64]resolvedConfig, sources map[int64][]cfgSource, typeOK func(string) bool, supported bool) []resolvedConfig {
 	type owner struct {
-		id   int64
-		name string
+		id, part int64
+		name     string
 	}
 	claimed := map[string]owner{}
 	var out []resolvedConfig
@@ -245,20 +271,25 @@ func settleConflicts(ids []int64, loaded map[int64]resolvedConfig, sources map[i
 			continue
 		}
 		rc.Sources = sources[id]
-		rc.Unsupported = !supported || !typeOK(rc.Type)
-		if !rc.Unsupported {
-			for _, k := range rc.Keys {
-				lk := strings.ToLower(k)
-				if o, taken := claimed[lk]; taken {
-					rc.Skip = append(rc.Skip, k)
-					rc.OverriddenBy = append(rc.OverriddenBy, cfgOverride{Key: k, ConfigurationID: o.id, Name: o.name})
-					continue
+		parts := make([]resolvedPart, len(rc.Parts))
+		for i, rp := range rc.Parts {
+			rp.Unsupported = !supported || !typeOK(rp.Type)
+			if !rp.Unsupported {
+				for _, k := range rp.Keys {
+					lk := strings.ToLower(k)
+					if o, taken := claimed[lk]; taken {
+						rp.Skip = append(rp.Skip, k)
+						rp.OverriddenBy = append(rp.OverriddenBy, cfgOverride{Key: k, ConfigurationID: o.id, PartID: o.part, Name: o.name})
+						continue
+					}
+					claimed[lk] = owner{id: rc.ID, part: rp.ID, name: rc.Name}
 				}
-				claimed[lk] = owner{id: rc.ID, name: rc.Name}
+				sort.Strings(rp.Skip)
+				rp.Overridden = len(rp.Keys) > 0 && len(rp.Skip) == len(rp.Keys)
 			}
-			sort.Strings(rc.Skip)
-			rc.Overridden = len(rc.Keys) > 0 && len(rc.Skip) == len(rc.Keys)
+			parts[i] = rp
 		}
+		rc.Parts = parts
 		out = append(out, rc)
 	}
 	return out
@@ -274,7 +305,19 @@ func (ep *effectivePolicy) configFor(id int64) *resolvedConfig {
 	return nil
 }
 
-// ---------------------------------------------------------------- secrets (16.6)
+// partFor finds a part, and its configuration, in a device's resolved list.
+func (ep *effectivePolicy) partFor(partID int64) (*resolvedConfig, *resolvedPart) {
+	for i := range ep.Configs {
+		for j := range ep.Configs[i].Parts {
+			if ep.Configs[i].Parts[j].ID == partID {
+				return &ep.Configs[i], &ep.Configs[i].Parts[j]
+			}
+		}
+	}
+	return nil, nil
+}
+
+// ---------------------------------------------------------------- secrets (16.19)
 
 // cfgSecretLimit is how many secret requests a device may make per configuration in an hour; cfgSecretDeviceLimit
 // how many it may make in all.
@@ -354,22 +397,22 @@ func (m *module) sealConfigSecrets(s map[string]string) ([]byte, error) {
 	return m.a.Vault.Seal(string(b))
 }
 
-// onConfigSecretRequest answers an agent's config_secret_request (16.6): only for a configuration in the device's
-// section right now, at its current secret version, at most cfgSecretLimit times an hour. Values go only into the
-// answer frame; the device's activity records that they were sent.
+// onConfigSecretRequest answers an agent's config_secret_request (16.19): only for a part in the device's section right
+// now, at its current secret version, within the limits per device and per part. Values go only into the answer frame;
+// the device's activity records that they were sent.
 func (m *module) onConfigSecretRequest(ctx context.Context, c *agentConn, raw []byte) error {
 	var req struct {
-		ID              string `json:"id"`
-		ConfigurationID int64  `json:"configuration_id"`
-		SecretVersion   int    `json:"secret_version"`
+		ID            string `json:"id"`
+		ItemID        int64  `json:"item_id"`
+		SecretVersion int    `json:"secret_version"`
 	}
-	if json.Unmarshal(raw, &req) != nil || !c.approved || !c.caps["configurations"] || req.ConfigurationID <= 0 {
+	if json.Unmarshal(raw, &req) != nil || !c.approved || !c.caps["configurations"] || req.ItemID <= 0 {
 		return nil
 	}
 	reply := func(fields map[string]any) {
 		fields["type"] = "config_secret"
 		fields["id"] = truncate(req.ID, 64)
-		fields["configuration_id"] = req.ConfigurationID
+		fields["item_id"] = req.ItemID
 		c.push(fields)
 	}
 	now := time.Now()
@@ -377,15 +420,15 @@ func (m *module) onConfigSecretRequest(ctx context.Context, c *agentConn, raw []
 		reply(map[string]any{"error": "too many requests"})
 		return nil
 	}
-	// A cheap check first: a configuration the cached policy does not send is refused without a resolution, and
-	// without a counter of its own.
+	// A cheap check first: a part the cached policy does not send is refused without a resolution, and without a
+	// counter of its own.
 	if ep, err := m.cachedPolicy(ctx, c.deviceID); err != nil {
 		return err
-	} else if rc := ep.configFor(req.ConfigurationID); rc == nil || !rc.Sent() {
+	} else if _, rp := ep.partFor(req.ItemID); rp == nil || !rp.Sent() {
 		reply(map[string]any{"error": "not assigned to this device"})
 		return nil
 	}
-	if !allowSecretRequest(c.deviceID, req.ConfigurationID, now) {
+	if !allowSecretRequest(c.deviceID, req.ItemID, now) {
 		reply(map[string]any{"error": "too many requests"})
 		return nil
 	}
@@ -394,21 +437,20 @@ func (m *module) onConfigSecretRequest(ctx context.Context, c *agentConn, raw []
 	if err != nil {
 		return err
 	}
-	rc := ep.configFor(req.ConfigurationID)
-	if rc == nil || !rc.Sent() {
+	rc, rp := ep.partFor(req.ItemID)
+	if rp == nil || !rp.Sent() {
 		reply(map[string]any{"error": "not assigned to this device"})
 		return nil
 	}
-	t := cfgTypes[rc.Type]
+	t := cfgTypes[rp.Type]
 	if t == nil || len(t.Secrets) == 0 {
-		reply(map[string]any{"error": "this configuration has no secrets"})
+		reply(map[string]any{"error": "this part has no secrets"})
 		return nil
 	}
 	var enc []byte
 	var version int
-	var name string
-	if err := m.a.DB.QueryRow(ctx, `select secrets_enc, secret_version, name from configurations where id = $1`, req.ConfigurationID).
-		Scan(&enc, &version, &name); err != nil {
+	if err := m.a.DB.QueryRow(ctx, `select secrets_enc, secret_version from configuration_parts where id = $1 and configuration_id = $2`,
+		req.ItemID, rc.ID).Scan(&enc, &version); err != nil {
 		reply(map[string]any{"error": "not assigned to this device"})
 		return nil
 	}
@@ -418,7 +460,7 @@ func (m *module) onConfigSecretRequest(ctx context.Context, c *agentConn, raw []
 	}
 	secrets, err := m.openConfigSecrets(enc)
 	if err != nil {
-		slog.Error("open configuration secrets", "configuration", req.ConfigurationID, "err", err)
+		slog.Error("open configuration secrets", "part", req.ItemID, "err", err)
 		reply(map[string]any{"error": "the server could not read the stored secret"})
 		return nil
 	}
@@ -434,12 +476,12 @@ func (m *module) onConfigSecretRequest(ctx context.Context, c *agentConn, raw []
 	}
 	reply(map[string]any{"secret_version": version, "values": values})
 	m.a.LogActivity(ctx, app.Activity{DeviceID: c.deviceID, Kind: "configuration.secret_sent", Severity: "info",
-		Message: fmt.Sprintf("Received the %s of %s (version %d)", strings.Join(t.Secrets, " and "), name, version),
-		Data:    map[string]any{"configuration_id": req.ConfigurationID, "secret_version": version}})
+		Message: fmt.Sprintf("Received the %s of %s: %s (version %d)", strings.Join(t.Secrets, " and "), rc.Name, rp.Label, version),
+		Data:    map[string]any{"configuration_id": rc.ID, "item_id": rp.ID, "secret_version": version}})
 	return nil
 }
 
-// ---------------------------------------------------------------- reports (16.7)
+// ---------------------------------------------------------------- reports (16.20)
 
 var (
 	cfgItemStates = map[string]bool{"applied": true, "failed": true, "waiting_sign_in": true, "waiting_secret": true,
@@ -517,9 +559,10 @@ func cleanReportItem(it cfgReportItem) (cfgReportItem, []map[string]any, []map[s
 	return it, keys, users, true
 }
 
-// ingestConfigurations stores the configurations inventory section. A report starts a row only for a configuration the
-// device's policy applies now; for any other it only updates a row that exists (a configuration being removed), so an
-// agent cannot attach configurations of other clients to its device. Configurations the agent left out are forgotten.
+// ingestConfigurations stores the configurations inventory section, one row per part. A report starts a row only for a
+// part of a configuration the device's policy applies now; for any other it only updates a row that exists (a part
+// being removed), so an agent cannot attach configurations of other clients to its device. Parts the agent left out
+// are forgotten.
 func (m *module) ingestConfigurations(ctx context.Context, c *agentConn, data json.RawMessage) error {
 	var rep struct {
 		Items []json.RawMessage `json:"items"`
@@ -527,10 +570,12 @@ func (m *module) ingestConfigurations(ctx context.Context, c *agentConn, data js
 	if err := json.Unmarshal(data, &rep); err != nil {
 		return err
 	}
-	applies := map[int64]bool{}
+	applies := map[int64]int64{} // part -> its configuration
 	if ep, err := m.cachedPolicy(ctx, c.deviceID); err == nil {
 		for _, rc := range ep.Configs {
-			applies[rc.ID] = true
+			for _, rp := range rc.Parts {
+				applies[rp.ID] = rc.ID
+			}
 		}
 	}
 	err := pgx.BeginFunc(ctx, m.a.DB, func(tx pgx.Tx) error {
@@ -558,21 +603,22 @@ func (m *module) ingestConfigurations(ctx context.Context, c *agentConn, data js
 					state_since = case when state = $5 then state_since else now() end, state = $5, detail = $6, warnings = $7::text::jsonb,
 					keys = $8::text::jsonb, users = $9::text::jsonb, applied_at = $10::text::timestamptz, checked_at = $11::text::timestamptz,
 					drift_corrections = $12, last_drift_at = $13::text::timestamptz, updated_at = now()
-				where device_id = $1 and configuration_id = $2`
-			if applies[it.ID] {
-				sql = `insert into device_configurations(device_id, configuration_id, revision, type, state, detail, warnings, keys, users,
+				where device_id = $1 and part_id = $2 and $14::bigint >= 0`
+			cid, applied := applies[it.ID]
+			if applied {
+				sql = `insert into device_configurations(device_id, part_id, configuration_id, revision, type, state, detail, warnings, keys, users,
 					applied_at, checked_at, drift_corrections, last_drift_at)
-				select $1, $2, $3, $4, $5, $6, $7::text::jsonb, $8::text::jsonb, $9::text::jsonb, $10::text::timestamptz, $11::text::timestamptz, $12,
+				select $1, $2, $14, $3, $4, $5, $6, $7::text::jsonb, $8::text::jsonb, $9::text::jsonb, $10::text::timestamptz, $11::text::timestamptz, $12,
 					$13::text::timestamptz
-				where exists(select 1 from configurations where id = $2)
-				on conflict (device_id, configuration_id) do update set revision = excluded.revision, type = excluded.type,
+				where exists(select 1 from configuration_parts where id = $2 and configuration_id = $14)
+				on conflict (device_id, part_id) do update set configuration_id = excluded.configuration_id, revision = excluded.revision, type = excluded.type,
 					state_since = case when device_configurations.state = excluded.state then device_configurations.state_since else now() end,
 					state = excluded.state, detail = excluded.detail, warnings = excluded.warnings, keys = excluded.keys, users = excluded.users,
 					applied_at = excluded.applied_at, checked_at = excluded.checked_at, drift_corrections = excluded.drift_corrections,
 					last_drift_at = excluded.last_drift_at, updated_at = now()`
 			}
 			tag, err := tx.Exec(ctx, sql, c.deviceID, it.ID, it.Revision, it.Type, it.State, it.Detail, string(wj), string(kj), string(uj),
-				it.AppliedAt, it.CheckedAt, it.DriftCorrections, it.LastDriftAt)
+				it.AppliedAt, it.CheckedAt, it.DriftCorrections, it.LastDriftAt, cid)
 			if err != nil {
 				return err
 			}
@@ -580,7 +626,7 @@ func (m *module) ingestConfigurations(ctx context.Context, c *agentConn, data js
 				kept = append(kept, it.ID)
 			}
 		}
-		if _, err := tx.Exec(ctx, `delete from device_configurations where device_id = $1 and not (configuration_id = any($2))`, c.deviceID, kept); err != nil {
+		if _, err := tx.Exec(ctx, `delete from device_configurations where device_id = $1 and not (part_id = any($2))`, c.deviceID, kept); err != nil {
 			return err
 		}
 		_, err := tx.Exec(ctx, `update devices set configurations_reported_at = now() where id = $1`, c.deviceID)
@@ -593,7 +639,7 @@ func (m *module) ingestConfigurations(ctx context.Context, c *agentConn, data js
 	return nil
 }
 
-// onConfigurationEvent records an agent's configuration event (16.8) in the device's activity.
+// onConfigurationEvent records an agent's configuration event (16.21) in the device's activity.
 func (m *module) onConfigurationEvent(ctx context.Context, c *agentConn, severity, message string, data map[string]any) {
 	action, _ := data["action"].(string)
 	switch action {
@@ -614,8 +660,9 @@ const cfgAlertAfter = time.Hour
 // evalConfigAlert opens the device's configuration alert when a configuration has failed for an hour without a break,
 // and resolves it when none has.
 func (m *module) evalConfigAlert(ctx context.Context, deviceID int64) {
-	rows, err := m.a.DB.Query(ctx, `select c.name, dc.state_since <= now() - $2::interval from device_configurations dc
-		join configurations c on c.id = dc.configuration_id where dc.device_id = $1 and dc.state = 'failed' order by lower(c.name)`,
+	rows, err := m.a.DB.Query(ctx, `select c.name, bool_or(dc.state_since <= now() - $2::interval) from device_configurations dc
+		join configurations c on c.id = dc.configuration_id where dc.device_id = $1 and dc.state = 'failed'
+		group by c.id, c.name order by lower(c.name)`,
 		deviceID, fmt.Sprintf("%d seconds", int(cfgAlertAfter.Seconds())))
 	if err != nil {
 		return

@@ -253,7 +253,7 @@ pub enum AgentMessage {
     DesktopPreview(DesktopPreview),
     /// A frame from the JIT module's broker, relayed unchanged (`docs/jit-admin.md` 3.3 and 4.1).
     JitUp(JitFrame),
-    /// Asks for the secrets of a configuration (section 16.6). Sent only on the live connection, never queued.
+    /// Asks for the secrets of a configuration part (section 16.19). Sent only on the live connection, never queued.
     ConfigSecretRequest(crate::configs::SecretRequest),
     Pong,
 }
@@ -321,7 +321,7 @@ pub enum Section {
     /// The IT folder and the library files on the device (section 15.6). Reported by the file library, not by a
     /// collector.
     Library,
-    /// Configurations (section 16.7). Reported by the configurations engine, not by a collector.
+    /// Configurations (section 16.20). Reported by the configurations engine, not by a collector.
     Configurations,
 }
 
@@ -439,7 +439,7 @@ pub enum EventKind {
     ServerAddress,
     /// The IT folder or a library file (section 15.7): `data.action` says what happened.
     Library,
-    /// A configuration (section 16.8): `data.action` says what happened.
+    /// A configuration (section 16.21): `data.action` says what happened.
     Configuration,
 }
 
@@ -1141,9 +1141,9 @@ pub enum ServerMessage {
     JitDown(JitFrame),
     /// The server's address is now this https URL (section 2.5).
     ServerAddress(ServerAddressMessage),
-    /// The secrets of a configuration, or why there are none (section 16.6).
+    /// The secrets of a configuration part, or why there are none (section 16.19).
     ConfigSecret(crate::configs::SecretAnswer),
-    /// Run a configurations pass now (section 16.8).
+    /// Run a configurations pass now (section 16.21).
     ConfigurationsRetry(crate::configs::Retry),
     /// Any `type` this agent does not know; ignored.
     #[serde(other)]

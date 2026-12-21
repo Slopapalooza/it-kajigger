@@ -662,7 +662,7 @@ impl Core {
                 // The file library knows what it placed (section 15.6).
                 self.library.report(self).await
             } else if section == Section::Configurations {
-                // So do configurations (section 16.7).
+                // So do configurations (section 16.20).
                 self.configs.report()
             } else {
                 let options = inventory::Options {

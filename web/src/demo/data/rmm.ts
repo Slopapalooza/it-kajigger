@@ -197,7 +197,7 @@ const policyDefs: PolicyDef[] = [
         defer_days: 0, reboot: { mode: "if_required", delay_minutes: 30, message: "Your computer will restart in 30 minutes to finish installing updates." },
       },
       third_party: { enabled: true, mode: "managed", schedule: { type: "weekly", days: [3], time: "12:00" }, exclude: [] },
-      // Configurations (configurations.ts): browsers and taskbar for every client, the office Wi-Fi for Bluewater only.
+      // Configurations (configurations.ts): browsers and taskbar for every client, the office Wi-Fi bundle for Bluewater only.
       configurations: [
         { id: "3c1d8a20-5e2f-4b7a-9c61-0d2e4f6a8b10", configuration_id: 2 },
         { id: "7a9e2c41-1b3d-4f5e-8a70-2c4e6a8b0d12", configuration_id: 3 },
@@ -252,10 +252,9 @@ const policyDefs: PolicyDef[] = [
       desktop_preview: { enabled: false },
       // The imaging bridge (library.ts), available to Harborview Dental only.
       files: [{ id: "8e6f2a90-7b1c-4d3e-a5f4-6c7d8e9f0a1b", file_id: 4 }],
-      // The clinic's Wi-Fi and its own taskbar, which wins over the workstations' taskbar on these devices.
+      // The clinic bundle: its Wi-Fi networks and its own taskbar, which wins over the workstations' taskbar here.
       configurations: [
         { id: "e4a61b85-2c3d-4e5f-9a71-3b5d7f9a1c16", configuration_id: 4 },
-        { id: "f6c83da7-4e5f-4a7b-8b92-4d6f8a0b2c18", configuration_id: 5 },
       ],
     },
   },

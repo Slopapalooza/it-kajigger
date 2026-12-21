@@ -1,4 +1,4 @@
-//! One configurations pass (16.1 to 16.5): compares what the items want with what the device has and the ledger
+//! One configurations pass (16.1 to 16.4, 16.18): compares what the items want with what the device has and the ledger
 //! remembers, writes what differs, undoes what is no longer wanted, and works out each item's report and events.
 //!
 //! Everything here is synchronous and reaches Windows only through [`System`], so tests run it against a fake
@@ -21,7 +21,7 @@ use super::ledger::{Backoff, DriftMark, ItemMeta, Ledger, Prior, ValueRecord, Wi
 use super::sys::{is_jit_account, Checked, Hive, RegData, System, WlanError, DEFAULT_MOUNT, USER_KEYS};
 use super::wifi;
 
-/// Corrections of one key within 24 hours that make it contested (16.7).
+/// Corrections of one key within 24 hours that make it contested (16.20).
 pub const CONTESTED_AFTER: usize = 3;
 
 /// How long a Wi-Fi profile waits for an interface that is not here before its removal there is given up.
@@ -46,9 +46,10 @@ pub enum SecretError {
     Refused(String),
 }
 
-/// Asks the server for a configuration's secrets (16.6).
+/// Asks the server for a configuration's secrets (16.19).
 pub trait Secrets {
-    fn fetch(&self, configuration_id: i64, secret_version: i64) -> Result<SecretText, SecretError>;
+    /// Asks for the secret of one item (a configuration part).
+    fn fetch(&self, item_id: i64, secret_version: i64) -> Result<SecretText, SecretError>;
 }
 
 /// An event to send.
@@ -64,7 +65,7 @@ pub struct Ev {
 pub struct Outcome {
     pub reports: Vec<ItemReport>,
     pub events: Vec<Ev>,
-    /// Users whose loaded hive was written: their tray is told (16.8).
+    /// Users whose loaded hive was written: their tray is told (16.21).
     pub notify_sids: BTreeSet<String>,
 }
 
@@ -204,6 +205,16 @@ impl Pass<'_> {
             .unwrap_or_default()
     }
 
+    /// The configuration (bundle) an item belongs to, from the policy or else the ledger.
+    fn bundle_of(&self, id: i64, items: &[ConfigItem]) -> i64 {
+        items
+            .iter()
+            .find(|i| i.id == id)
+            .map(|i| i.configuration_id)
+            .or_else(|| self.ledger.items.get(&id).map(|m| m.configuration_id))
+            .unwrap_or(0)
+    }
+
     fn drifted(&mut self, owner: i64, key: &str, scope: &str, items: &[ConfigItem]) {
         self.ledger.drift.push(DriftMark {
             owner,
@@ -220,7 +231,8 @@ impl Pass<'_> {
         self.outcome.events.push(Ev {
             severity: Severity::Warning,
             message: format!("Configuration \"{name}\": {key} had changed and was set again"),
-            data: json!({ "action": "drift_corrected", "configuration_id": owner, "revision": revision,
+            data: json!({ "action": "drift_corrected", "item_id": owner,
+                          "configuration_id": self.bundle_of(owner, items), "revision": revision,
                           "name": name, "key": key, "detail": "" }),
         });
     }
@@ -584,7 +596,8 @@ impl Pass<'_> {
             self.outcome.events.push(Ev {
                 severity: Severity::Info,
                 message: format!("Configuration \"{name}\": {detail}"),
-                data: json!({ "action": "removed", "configuration_id": r.owner, "revision": revision,
+                data: json!({ "action": "removed", "item_id": r.owner,
+                              "configuration_id": self.bundle_of(r.owner, items), "revision": revision,
                               "name": name, "key": r.key, "detail": detail }),
             });
             error = None;
@@ -1077,7 +1090,8 @@ impl Pass<'_> {
             let meta = self.ledger.items.entry(item.id).or_default();
             let mut events = Vec::new();
             let data = |action: &str, key: Option<&str>, detail: &str| {
-                let mut d = json!({ "action": action, "configuration_id": item.id, "revision": item.revision,
+                let mut d = json!({ "action": action, "item_id": item.id,
+                                    "configuration_id": item.configuration_id, "revision": item.revision,
                                     "name": item.name, "detail": detail });
                 if let Some(k) = key {
                     d["key"] = json!(k);
@@ -1113,12 +1127,14 @@ impl Pass<'_> {
             }
             meta.contested = contested;
             meta.name = item.name.clone();
+            meta.configuration_id = item.configuration_id;
             meta.type_name = item.type_name.clone();
             meta.revision = item.revision;
             meta.last_state = Some(state);
             meta.last_detail = detail.clone();
             let report = ItemReport {
                 id: item.id,
+                configuration_id: item.configuration_id,
                 revision: item.revision,
                 type_name: item.type_name.clone(),
                 state,
@@ -1158,6 +1174,7 @@ impl Pass<'_> {
                 let meta = self.ledger.items.get_mut(&id).expect("listed");
                 let report = ItemReport {
                     id,
+                    configuration_id: meta.configuration_id,
                     revision: meta.revision.max(1),
                     type_name: meta.type_name.clone(),
                     state: ItemState::Removing,
@@ -1190,7 +1207,8 @@ impl Pass<'_> {
                     self.outcome.events.push(Ev {
                         severity: Severity::Info,
                         message: format!("Configuration \"{}\" was undone", meta.name),
-                        data: json!({ "action": "removed", "configuration_id": id, "revision": meta.revision,
+                        data: json!({ "action": "removed", "item_id": id, "configuration_id": meta.configuration_id,
+                                      "revision": meta.revision,
                                       "name": meta.name, "detail": "" }),
                     });
                 }
@@ -1326,9 +1344,18 @@ pub fn new_hmac_key() -> String {
 
 /// The report of a configuration that no pass ran for (safe mode, or a ledger that cannot be read now), keeping
 /// what the ledger knows about it.
-pub fn skipped_report(id: i64, revision: i64, type_name: &str, state: ItemState, detail: &str, meta: Option<&ItemMeta>) -> ItemReport {
+pub fn skipped_report(
+    id: i64,
+    configuration_id: i64,
+    revision: i64,
+    type_name: &str,
+    state: ItemState,
+    detail: &str,
+    meta: Option<&ItemMeta>,
+) -> ItemReport {
     ItemReport {
         id,
+        configuration_id,
         revision,
         type_name: type_name.to_string(),
         state,
@@ -1350,13 +1377,21 @@ pub fn skipped_reports(items: &[ConfigItem], ledger: Option<&Ledger>, detail: &s
         .iter()
         .map(|i| {
             let meta = ledger.and_then(|l| l.items.get(&i.id));
-            skipped_report(i.id, i.revision, &i.type_name, ItemState::Failed, detail, meta)
+            skipped_report(i.id, i.configuration_id, i.revision, &i.type_name, ItemState::Failed, detail, meta)
         })
         .collect();
     if let Some(l) = ledger {
         for (id, meta) in &l.items {
             if !items.iter().any(|i| i.id == *id) && l.holds(*id) {
-                out.push(skipped_report(*id, meta.revision.max(1), &meta.type_name, ItemState::Removing, detail, Some(meta)));
+                out.push(skipped_report(
+                    *id,
+                    meta.configuration_id,
+                    meta.revision.max(1),
+                    &meta.type_name,
+                    ItemState::Removing,
+                    detail,
+                    Some(meta),
+                ));
             }
         }
     }

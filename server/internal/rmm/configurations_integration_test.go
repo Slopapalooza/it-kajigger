@@ -21,8 +21,8 @@ import (
 	"kajigger/internal/httpx"
 )
 
-// TestConfigurations drives configurations end to end: creating them (settings checked, the Wi-Fi password sealed and
-// never returned), the policy section an agent gets (order, conflicts, scope, agent support, unchanged for old agents),
+// TestConfigurations drives configuration bundles end to end: creating them (parts checked, the Wi-Fi password sealed
+// and never returned), the policy section an agent gets (order, conflicts, scope, agent support, unchanged for old agents),
 // the secret an agent asks for, what agents report and what the API shows per device, revisions, the alert, policies
 // and deleting, Retry, and what a technician limited to one client sees.
 func TestConfigurations(t *testing.T) {
@@ -117,40 +117,58 @@ func TestConfigurations(t *testing.T) {
 		}
 	}
 
-	// Creating: settings are checked; the password is sealed and never comes back.
-	const password = "correct horse battery"
-	code, res := call("POST", "/configurations", map[string]any{"name": "Office Wi-Fi " + stamp, "type": "wifi", "client_ids": []int64{clientA},
-		"settings": map[string]any{"ssid": "Acme", "security": "wpa2_personal"}})
-	want(code, res, 400, "Wi-Fi without a password")
-	code, res = call("POST", "/configurations", map[string]any{"name": "Office Wi-Fi " + stamp, "type": "wifi", "client_ids": []int64{clientA},
-		"settings": map[string]any{"ssid": "Acme", "security": "wpa2_personal"}, "secrets": map[string]any{"password": password}})
-	want(code, res, 201, "create Wi-Fi")
-	wifiID := idOf(res)
-	if strings.Contains(lastBody, password) || res["has_secrets"].(map[string]any)["password"] != true || res["scope"] != "machine" ||
-		res["secret_version"].(float64) != 1 || res["revision"].(float64) != 1 {
-		t.Fatalf("Wi-Fi row: %s", lastBody)
+	partsOf := func(res map[string]any) []map[string]any {
+		var out []map[string]any
+		for _, p := range res["parts"].([]any) {
+			out = append(out, p.(map[string]any))
+		}
+		return out
 	}
-	code, res = call("POST", "/configurations", map[string]any{"name": "office wi-fi " + stamp, "type": "wifi", "all_clients": true,
-		"settings": map[string]any{"ssid": "Other", "security": "open"}})
-	want(code, res, 409, "duplicate name")
-	code, res = call("POST", "/configurations", map[string]any{"name": "Browsers " + stamp, "type": "browser", "all_clients": true,
-		"settings": map[string]any{"browsers": []string{"chrome"}, "policies": []any{
-			map[string]any{"name": "HomepageLocation", "value": "https://weak.example"},
-			map[string]any{"name": "PasswordManagerEnabled", "value": false}}}})
-	want(code, res, 201, "create browser")
-	browserWeak := idOf(res)
-	code, res = call("POST", "/configurations", map[string]any{"name": "Homepage " + stamp, "type": "browser", "all_clients": true,
-		"settings": map[string]any{"browsers": []string{"chrome"}, "policies": []any{map[string]any{"name": "homepagelocation", "value": "https://strong.example"}}}})
-	want(code, res, 201, "create second browser")
-	browserStrong := idOf(res)
-	code, res = call("POST", "/configurations", map[string]any{"name": "Taskbar " + stamp, "type": "taskbar", "client_ids": []int64{clientA},
-		"settings": map[string]any{"values": map[string]any{"search": map[string]any{"value": "hidden"}}}})
-	want(code, res, 201, "create taskbar")
-	taskbarID := idOf(res)
+	partID := func(res map[string]any, i int) int64 { return int64(partsOf(res)[i]["id"].(float64)) }
 
-	// A policy on both clients' root folders lists three; device A's overrides add the stronger homepage.
+	// Creating: settings are checked; the password is sealed and never comes back; a bundle holds parts of several types.
+	const password = "correct horse battery"
+	acme := map[string]any{"type": "wifi", "settings": map[string]any{"ssid": "Acme", "security": "wpa2_personal"}}
+	guest := map[string]any{"type": "wifi", "settings": map[string]any{"ssid": "Guest", "security": "open"}}
+	taskbar := map[string]any{"type": "taskbar", "settings": map[string]any{"values": map[string]any{"search": map[string]any{"value": "hidden"}}}}
+	code, res := call("POST", "/configurations", map[string]any{"name": "Office " + stamp, "client_ids": []int64{clientA},
+		"parts": []any{acme, guest, taskbar}})
+	want(code, res, 400, "Wi-Fi without a password")
+	if !strings.Contains(lastBody, "parts[0].secrets.password") {
+		t.Fatalf("error names the part: %s", lastBody)
+	}
+	acme["secrets"] = map[string]any{"password": password}
+	code, res = call("POST", "/configurations", map[string]any{"name": "Office " + stamp, "client_ids": []int64{clientA},
+		"parts": []any{acme, map[string]any{"type": "wifi", "settings": map[string]any{"ssid": "ACME", "security": "open"}}}})
+	want(code, res, 400, "one SSID twice")
+	code, res = call("POST", "/configurations", map[string]any{"name": "Office " + stamp, "client_ids": []int64{clientA},
+		"parts": []any{acme, guest, taskbar}})
+	want(code, res, 201, "create Office")
+	officeID := idOf(res)
+	acmePart, guestPart, taskbarPart := partID(res, 0), partID(res, 1), partID(res, 2)
+	if strings.Contains(lastBody, password) || partsOf(res)[0]["has_secrets"].(map[string]any)["password"] != true ||
+		partsOf(res)[1]["has_secrets"].(map[string]any)["password"] != false || partsOf(res)[0]["scope"] != "machine" ||
+		partsOf(res)[0]["secret_version"].(float64) != 1 || partsOf(res)[0]["label"] != "Acme" || partsOf(res)[2]["label"] != "Taskbar and Start" ||
+		res["revision"].(float64) != 1 || fmt.Sprint(res["types"]) != "[wifi taskbar]" {
+		t.Fatalf("Office row: %s", lastBody)
+	}
+	code, res = call("POST", "/configurations", map[string]any{"name": "office " + stamp, "all_clients": true, "parts": []any{guest}})
+	want(code, res, 409, "duplicate name")
+	code, res = call("POST", "/configurations", map[string]any{"name": "Browsers " + stamp, "all_clients": true,
+		"parts": []any{map[string]any{"type": "browser", "settings": map[string]any{"browsers": []string{"chrome"}, "policies": []any{
+			map[string]any{"name": "HomepageLocation", "value": "https://weak.example"},
+			map[string]any{"name": "PasswordManagerEnabled", "value": false}}}}}})
+	want(code, res, 201, "create browser")
+	browserWeak, weakPart := idOf(res), partID(res, 0)
+	code, res = call("POST", "/configurations", map[string]any{"name": "Homepage " + stamp, "all_clients": true,
+		"parts": []any{map[string]any{"type": "browser", "settings": map[string]any{"browsers": []string{"chrome"},
+			"policies": []any{map[string]any{"name": "homepagelocation", "value": "https://strong.example"}}}}}})
+	want(code, res, 201, "create second browser")
+	browserStrong, strongPart := idOf(res), partID(res, 0)
+
+	// A policy on both clients' root folders lists two; device A's overrides add the stronger homepage.
 	cfgJSON, _ := json.Marshal(map[string]any{"configurations": []map[string]any{{"id": "c1", "configuration_id": browserWeak},
-		{"id": "c2", "configuration_id": wifiID}, {"id": "c3", "configuration_id": taskbarID}}})
+		{"id": "c2", "configuration_id": officeID}}})
 	mustDo(t, a.DB.QueryRow(ctx, `insert into policies(name, config, device_class) values('Config policy '||$1, $2::text::jsonb, 'all') returning id`,
 		stamp, string(cfgJSON)).Scan(&policyID))
 	mustExec(t, ctx, a.DB, `insert into folder_policies(folder_id, policy_id, position)
@@ -158,6 +176,8 @@ func TestConfigurations(t *testing.T) {
 	over, _ := json.Marshal(map[string]any{"configurations": []map[string]any{{"id": "o1", "configuration_id": browserStrong}}})
 	mustExec(t, ctx, a.DB, `update devices set policy_overrides = $2::text::jsonb where id = $1`, devA, string(over))
 
+	// One agent item per part: bundles strongest first, parts in bundle order; the taskbar part this agent cannot apply
+	// is left out without holding back the Wi-Fi parts.
 	ep, err := m.resolvePolicy(ctx, devA)
 	if err != nil {
 		t.Fatal(err)
@@ -165,24 +185,29 @@ func TestConfigurations(t *testing.T) {
 	section, _ := json.Marshal(ep.AgentCfg["configurations"])
 	var sec struct {
 		Items []struct {
-			ID            int64          `json:"id"`
-			Type          string         `json:"type"`
-			Skip          []string       `json:"skip"`
-			SecretVersion *int           `json:"secret_version"`
-			Settings      map[string]any `json:"settings"`
+			ID              int64          `json:"id"`
+			ConfigurationID int64          `json:"configuration_id"`
+			Revision        int            `json:"revision"`
+			Name            string         `json:"name"`
+			Type            string         `json:"type"`
+			Skip            []string       `json:"skip"`
+			SecretVersion   *int           `json:"secret_version"`
+			Settings        map[string]any `json:"settings"`
 		} `json:"items"`
 	}
 	mustDo(t, json.Unmarshal(section, &sec))
-	if len(sec.Items) != 3 || sec.Items[0].ID != browserStrong || sec.Items[1].ID != browserWeak ||
-		strings.Join(sec.Items[1].Skip, ",") != "chrome:HomepageLocation" || sec.Items[2].ID != wifiID || sec.Items[2].SecretVersion == nil ||
-		*sec.Items[2].SecretVersion != 1 || sec.Items[0].SecretVersion != nil {
+	if len(sec.Items) != 4 || sec.Items[0].ID != strongPart || sec.Items[0].ConfigurationID != browserStrong || sec.Items[1].ID != weakPart ||
+		strings.Join(sec.Items[1].Skip, ",") != "chrome:HomepageLocation" || sec.Items[2].ID != acmePart || sec.Items[2].ConfigurationID != officeID ||
+		sec.Items[2].Name != "Office "+stamp+": Acme" || sec.Items[2].Revision != 1 || sec.Items[2].SecretVersion == nil || *sec.Items[2].SecretVersion != 1 ||
+		sec.Items[3].ID != guestPart || sec.Items[3].SecretVersion == nil || *sec.Items[3].SecretVersion != 0 || sec.Items[0].SecretVersion != nil ||
+		sec.Items[0].Name != "Homepage "+stamp+": Chrome and Edge" {
 		t.Fatalf("device A section: %s", section)
 	}
 	if strings.Contains(string(section), password) {
 		t.Fatal("the password is in the policy")
 	}
-	if rc := ep.configFor(taskbarID); rc == nil || !rc.Unsupported {
-		t.Fatalf("taskbar on an agent without config.taskbar: %+v", rc)
+	if _, rp := ep.partFor(taskbarPart); rp == nil || !rp.Unsupported {
+		t.Fatalf("taskbar on an agent without config.taskbar: %+v", rp)
 	}
 	// An older agent gets no section at all, so its policy version is what it was.
 	epOld, err := m.resolvePolicy(ctx, devOld)
@@ -192,14 +217,13 @@ func TestConfigurations(t *testing.T) {
 	if _, ok := epOld.AgentCfg["configurations"]; ok || epOld.ConfigsSupported {
 		t.Fatalf("old agent got configurations: %v", epOld.AgentCfg["configurations"])
 	}
-	// Device B (offline, 0.1.44): the all-clients browser configuration and client A's taskbar are not its; Wi-Fi is A's.
+	// Device B (offline, 0.1.44): the all-clients browser configuration is its; client A's Office is not.
 	epB, err := m.resolvePolicy(ctx, devB)
 	if err != nil {
 		t.Fatal(err)
 	}
 	sectionB, _ := json.Marshal(epB.AgentCfg["configurations"])
-	if !strings.Contains(string(sectionB), fmt.Sprintf(`"id":%d`, browserWeak)) || strings.Contains(string(sectionB), fmt.Sprintf(`"id":%d,`, wifiID)) ||
-		strings.Contains(string(sectionB), `"type":"taskbar"`) {
+	if !strings.Contains(string(sectionB), fmt.Sprintf(`"id":%d,`, weakPart)) || strings.Contains(string(sectionB), fmt.Sprintf(`"configuration_id":%d,`, officeID)) {
 		t.Fatalf("device B section: %s", sectionB)
 	}
 
@@ -214,21 +238,21 @@ func TestConfigurations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rc := epB.configFor(browserStrong); rc == nil || !rc.Overridden || rc.OverriddenBy[0].ConfigurationID != browserWeak {
-		t.Fatalf("parent's item beat the child's own: %+v", rc)
+	if _, rp := epB.partFor(strongPart); rp == nil || !rp.Overridden || rp.OverriddenBy[0].ConfigurationID != browserWeak || rp.OverriddenBy[0].PartID != weakPart {
+		t.Fatalf("parent's item beat the child's own: %+v", rp)
 	}
-	if rc := epB.configFor(browserWeak); rc == nil || len(rc.Skip) != 0 {
-		t.Fatalf("child's own item: %+v", rc)
+	if _, rp := epB.partFor(weakPart); rp == nil || len(rp.Skip) != 0 {
+		t.Fatalf("child's own item: %+v", rp)
 	}
 	mustExec(t, ctx, a.DB, `update policies set parent_id = null where id = $1`, policyID)
 	mustExec(t, ctx, a.DB, `delete from policies where id = $1`, parentID)
 	m.policies.clear()
 
-	// Secrets: only for a configuration the device has, at the current version.
-	ask := func(cid int64, version int) map[string]any {
+	// Secrets: only for a part the device has, at the current version.
+	ask := func(part int64, version int) map[string]any {
 		t.Helper()
 		frames()
-		raw, _ := json.Marshal(map[string]any{"type": "config_secret_request", "id": "r1", "configuration_id": cid, "secret_version": version})
+		raw, _ := json.Marshal(map[string]any{"type": "config_secret_request", "id": "r1", "item_id": part, "secret_version": version})
 		mustDo(t, m.onConfigSecretRequest(ctx, connA, raw))
 		for _, f := range frames() {
 			if f["type"] == "config_secret" {
@@ -238,17 +262,20 @@ func TestConfigurations(t *testing.T) {
 		t.Fatal("no config_secret answer")
 		return nil
 	}
-	if f := ask(wifiID, 1); f["values"].(map[string]any)["password"] != password || f["id"] != "r1" {
+	if f := ask(acmePart, 1); f["values"].(map[string]any)["password"] != password || f["id"] != "r1" || int64(f["item_id"].(float64)) != acmePart {
 		t.Fatalf("secret answer: %v", f)
 	}
-	if f := ask(wifiID, 2); f["error"] == nil || f["values"] != nil {
+	if f := ask(acmePart, 2); f["error"] == nil || f["values"] != nil {
 		t.Fatalf("old version: %v", f)
 	}
-	if f := ask(browserWeak, 0); f["error"] != "this configuration has no secrets" {
+	if f := ask(weakPart, 0); f["error"] != "this part has no secrets" {
 		t.Fatalf("no secrets: %v", f)
 	}
-	if f := ask(taskbarID, 0); f["error"] != "not assigned to this device" {
+	if f := ask(taskbarPart, 0); f["error"] != "not assigned to this device" {
 		t.Fatalf("not sent: %v", f)
+	}
+	if f := ask(guestPart, 0); f["error"] != "no secret is stored" {
+		t.Fatalf("open network: %v", f)
 	}
 	var sentLogged int
 	mustDo(t, a.DB.QueryRow(ctx, `select count(*) from activities where device_id = $1 and kind = 'configuration.secret_sent'`, devA).Scan(&sentLogged))
@@ -256,37 +283,37 @@ func TestConfigurations(t *testing.T) {
 		t.Fatalf("secret releases logged: %d", sentLogged)
 	}
 
-	// Reports: unknown configurations are dropped; the API combines reports with what the server resolved.
+	// Reports, keyed by part: unknown parts are dropped; the API combines reports with what the server resolved.
 	report := func(items ...map[string]any) {
 		t.Helper()
 		data, _ := json.Marshal(map[string]any{"items": items})
 		mustDo(t, m.ingestConfigurations(ctx, connA, data))
 	}
-	report(map[string]any{"id": wifiID, "revision": 1, "type": "wifi", "state": "applied", "keys": []any{}, "users": []any{}},
-		map[string]any{"id": browserWeak, "revision": 1, "type": "browser", "state": "failed", "detail": "access denied"},
-		map[string]any{"id": 999999999, "revision": 1, "type": "wifi", "state": "applied"})
+	base := []map[string]any{{"id": acmePart, "revision": 1, "type": "wifi", "state": "applied", "keys": []any{}, "users": []any{}},
+		{"id": guestPart, "revision": 1, "type": "wifi", "state": "applied"},
+		{"id": weakPart, "revision": 1, "type": "browser", "state": "failed", "detail": "access denied"}}
+	report(append(base, map[string]any{"id": 999999999, "revision": 1, "type": "wifi", "state": "applied"})...)
 	var rows int
 	mustDo(t, a.DB.QueryRow(ctx, `select count(*) from device_configurations where device_id = $1`, devA).Scan(&rows))
-	if rows != 2 {
+	if rows != 3 {
 		t.Fatalf("stored reports: %d", rows)
 	}
-	// A report never attaches a configuration the device's policy does not apply (another client's); a row that exists
-	// (a configuration being removed) is still updated.
-	code, res = call("POST", "/configurations", map[string]any{"name": "B only " + stamp, "type": "wifi", "client_ids": []int64{clientB},
-		"settings": map[string]any{"ssid": "B", "security": "open"}})
+	// A report never attaches a part the device's policy does not apply (another client's); a row that exists (a part
+	// being removed) is still updated.
+	code, res = call("POST", "/configurations", map[string]any{"name": "B only " + stamp, "client_ids": []int64{clientB},
+		"parts": []any{map[string]any{"type": "wifi", "settings": map[string]any{"ssid": "B", "security": "open"}}}})
 	want(code, res, 201, "create B-only")
-	bOnly := idOf(res)
-	base := []map[string]any{{"id": wifiID, "revision": 1, "type": "wifi", "state": "applied"},
-		{"id": browserWeak, "revision": 1, "type": "browser", "state": "failed", "detail": "access denied"}}
-	report(append(base, map[string]any{"id": bOnly, "revision": 1, "type": "wifi", "state": "applied"})...)
+	bOnly, bPart := idOf(res), partID(res, 0)
+	report(append(base, map[string]any{"id": bPart, "revision": 1, "type": "wifi", "state": "applied"})...)
 	mustDo(t, a.DB.QueryRow(ctx, `select count(*) from device_configurations where device_id = $1`, devA).Scan(&rows))
-	if rows != 2 {
+	if rows != 3 {
 		t.Fatalf("another client's configuration was attached: %d rows", rows)
 	}
-	mustExec(t, ctx, a.DB, `insert into device_configurations(device_id, configuration_id, revision, state) values($1, $2, 1, 'applied')`, devA, bOnly)
-	report(append(base, map[string]any{"id": bOnly, "revision": 1, "type": "wifi", "state": "removing"})...)
+	mustExec(t, ctx, a.DB, `insert into device_configurations(device_id, part_id, configuration_id, revision, state) values($1, $2, $3, 1, 'applied')`,
+		devA, bPart, bOnly)
+	report(append(base, map[string]any{"id": bPart, "revision": 1, "type": "wifi", "state": "removing"})...)
 	var removing string
-	mustDo(t, a.DB.QueryRow(ctx, `select state from device_configurations where device_id = $1 and configuration_id = $2`, devA, bOnly).Scan(&removing))
+	mustDo(t, a.DB.QueryRow(ctx, `select state from device_configurations where device_id = $1 and part_id = $2`, devA, bPart).Scan(&removing))
 	if removing != "removing" {
 		t.Fatalf("existing row not updated: %s", removing)
 	}
@@ -294,23 +321,39 @@ func TestConfigurations(t *testing.T) {
 	code, res = call("GET", fmt.Sprintf("/devices/%d/configurations", devA), nil)
 	want(code, res, 200, "device configurations")
 	states := map[int64]string{}
+	var office map[string]any
 	for _, it := range res["items"].([]any) {
 		im := it.(map[string]any)
-		states[int64(im["configuration_id"].(float64))] = im["state"].(string)
+		cid := int64(im["configuration_id"].(float64))
+		states[cid] = im["state"].(string)
+		if cid == officeID {
+			office = im
+		}
 	}
-	if states[wifiID] != "applied" || states[browserWeak] != "failed" || states[browserStrong] != "pending" || states[taskbarID] != "unsupported" ||
-		res["supported"] != true {
+	if states[officeID] != "applied" || states[browserWeak] != "failed" || states[browserStrong] != "pending" || res["supported"] != true ||
+		len(states) != 3 {
 		t.Fatalf("device states: %v", res)
 	}
-	code, res = call("GET", fmt.Sprintf("/configurations/%d/devices", wifiID), nil)
+	if ps := partsOf(office); len(ps) != 3 || ps[0]["state"] != "applied" || ps[2]["state"] != "unsupported" ||
+		int64(ps[2]["part_id"].(float64)) != taskbarPart || office["current_revision"].(float64) != 1 {
+		t.Fatalf("Office parts on device A: %v", office)
+	}
+	code, res = call("GET", fmt.Sprintf("/configurations/%d/devices", officeID), nil)
 	want(code, res, 200, "configuration devices")
 	devStates := map[int64]string{}
 	for _, it := range res["items"].([]any) {
 		im := it.(map[string]any)
 		devStates[int64(im["device_id"].(float64))] = im["state"].(string)
+		if len(partsOf(im)) != 3 {
+			t.Fatalf("device row parts: %v", im)
+		}
 	}
 	if devStates[devA] != "applied" || devStates[devOld] != "unsupported" || len(devStates) != 2 {
-		t.Fatalf("Wi-Fi devices: %v", devStates)
+		t.Fatalf("Office devices: %v", devStates)
+	}
+	code, res = call("GET", fmt.Sprintf("/configurations/%d", officeID), nil)
+	if code != 200 || res["devices"].(map[string]any)["applied"].(float64) != 1 {
+		t.Fatalf("a device counts once: %v", res["devices"])
 	}
 
 	// The alert opens after an hour of failure and resolves when nothing fails.
@@ -328,65 +371,94 @@ func TestConfigurations(t *testing.T) {
 	if countOpen() != 1 {
 		t.Fatal("no alert after an hour of failure")
 	}
-	// Retry with no devices named goes to the failing ones.
+	// Retry with no devices named goes to the failing ones, naming the configuration's parts.
 	frames()
 	code, res = call("POST", fmt.Sprintf("/configurations/%d/retry", browserWeak), map[string]any{})
 	if code != 200 || res["sent"].(float64) != 1 {
 		t.Fatalf("retry: %d %v", code, res)
 	}
-	if f := frames(); len(f) != 1 || f[0]["type"] != "configurations_retry" {
+	if f := frames(); len(f) != 1 || f[0]["type"] != "configurations_retry" || fmt.Sprint(f[0]["ids"]) != fmt.Sprintf("[%d]", weakPart) {
 		t.Fatalf("retry frames: %v", f)
 	}
-	report(map[string]any{"id": wifiID, "revision": 1, "type": "wifi", "state": "applied"},
-		map[string]any{"id": browserWeak, "revision": 1, "type": "browser", "state": "applied"})
+	base[2]["state"] = "applied"
+	report(base...)
 	if countOpen() != 0 {
 		t.Fatal("alert not resolved")
 	}
 
-	// A new password makes a new revision and secret version; devices are pending until they report it.
-	code, res = call("PATCH", fmt.Sprintf("/configurations/%d", wifiID), map[string]any{"secrets": map[string]any{"password": "another password"}, "note": "rotated"})
+	// A new password makes a new revision and secret version; part ids stay; devices are pending until they report it.
+	ref := func(ids ...int64) []any {
+		out := []any{}
+		for _, id := range ids {
+			out = append(out, map[string]any{"id": id})
+		}
+		return out
+	}
+	newPass := ref(acmePart, guestPart, taskbarPart)
+	newPass[0].(map[string]any)["secrets"] = map[string]any{"password": "another password"}
+	code, res = call("PATCH", fmt.Sprintf("/configurations/%d", officeID), map[string]any{"parts": newPass, "note": "rotated"})
 	want(code, res, 200, "change password")
-	if res["revision"].(float64) != 2 || res["secret_version"].(float64) != 2 {
+	if res["revision"].(float64) != 2 || partsOf(res)[0]["secret_version"].(float64) != 2 || partID(res, 0) != acmePart || partID(res, 2) != taskbarPart {
 		t.Fatalf("after password change: %v", res)
 	}
-	code, res = call("PATCH", fmt.Sprintf("/configurations/%d", wifiID), map[string]any{"description": "Main office"})
+	code, res = call("PATCH", fmt.Sprintf("/configurations/%d", officeID), map[string]any{"description": "Main office", "parts": ref(acmePart, guestPart, taskbarPart)})
 	if code != 200 || res["revision"].(float64) != 2 {
 		t.Fatalf("description only must not make a revision: %v", res)
 	}
-	code, res = call("PATCH", fmt.Sprintf("/configurations/%d", wifiID), map[string]any{"type": "browser"})
+	code, res = call("PATCH", fmt.Sprintf("/configurations/%d", officeID), map[string]any{"parts": []any{map[string]any{"id": acmePart, "type": "browser"}}})
 	want(code, res, 400, "type change")
 	m.policies.clear()
-	code, res = call("GET", fmt.Sprintf("/configurations/%d/devices?state=waiting", wifiID), nil)
+	code, res = call("GET", fmt.Sprintf("/configurations/%d/devices?state=waiting", officeID), nil)
 	if code != 200 || res["total"].(float64) != 1 {
 		t.Fatalf("pending after the change: %v", res)
 	}
 	var audit string
 	mustDo(t, a.DB.QueryRow(ctx, `select summary from audit_log where entity_type = 'configuration' and entity_id = $1 and action = 'update'
-		order by id limit 1`, fmt.Sprint(wifiID)).Scan(&audit))
-	if !strings.Contains(audit, "password changed") || strings.Contains(audit, "another password") {
+		order by id limit 1`, fmt.Sprint(officeID)).Scan(&audit))
+	if !strings.Contains(audit, "Wi-Fi network Acme: password changed") || strings.Contains(audit, "another password") {
 		t.Fatalf("audit: %s", audit)
 	}
 
-	// Revisions: changing the network name and restoring the first settings.
-	code, res = call("PATCH", fmt.Sprintf("/configurations/%d", wifiID), map[string]any{"settings": map[string]any{"ssid": "Acme-5G", "security": "wpa3_personal"}})
-	want(code, res, 200, "change settings")
-	code, res = call("GET", fmt.Sprintf("/configurations/%d/revisions", wifiID), nil)
-	if code != 200 || res["total"].(float64) != 3 {
+	// Revisions: rename a network, drop Guest, add Lobby; a new part gets an id never used before.
+	code, res = call("PATCH", fmt.Sprintf("/configurations/%d", officeID), map[string]any{"parts": []any{
+		map[string]any{"id": acmePart, "settings": map[string]any{"ssid": "Acme-5G", "security": "wpa3_personal"}},
+		map[string]any{"id": taskbarPart}, map[string]any{"type": "wifi", "settings": map[string]any{"ssid": "Lobby", "security": "open"}}}})
+	want(code, res, 200, "change parts")
+	if lobby := partID(res, 2); lobby <= bPart || res["revision"].(float64) != 3 {
+		t.Fatalf("new part: %v", res)
+	}
+	code, res = call("GET", fmt.Sprintf("/configurations/%d/revisions", officeID), nil)
+	if code != 200 || res["total"].(float64) != 3 || len(res["items"].([]any)[2].(map[string]any)["parts"].([]any)) != 3 {
 		t.Fatalf("revisions: %v", res)
 	}
-	code, res = call("POST", fmt.Sprintf("/configurations/%d/revisions/1/restore", wifiID), nil)
-	if code != 200 || res["revision"].(float64) != 4 || res["settings"].(map[string]any)["ssid"] != "Acme" || res["secret_version"].(float64) != 2 {
+	// Restoring revision 1: Acme keeps its stored password; Guest (removed since, open) comes back with a new id.
+	code, res = call("POST", fmt.Sprintf("/configurations/%d/revisions/1/restore", officeID), nil)
+	if code != 200 || res["revision"].(float64) != 4 || len(partsOf(res)) != 3 || partsOf(res)[0]["settings"].(map[string]any)["ssid"] != "Acme" ||
+		partsOf(res)[0]["secret_version"].(float64) != 2 || partID(res, 0) != acmePart || partID(res, 1) == guestPart || partsOf(res)[1]["label"] != "Guest" {
 		t.Fatalf("restore: %d %v", code, res)
+	}
+	// A removed part that needs a password cannot come back from a revision.
+	code, res = call("PATCH", fmt.Sprintf("/configurations/%d", officeID), map[string]any{"parts": ref(partID(res, 1), taskbarPart)})
+	want(code, res, 200, "drop Acme")
+	code, res = call("POST", fmt.Sprintf("/configurations/%d/revisions/4/restore", officeID), nil)
+	if code != 400 || !strings.Contains(lastBody, "Acme was removed since") {
+		t.Fatalf("restore without the password: %d %s", code, lastBody)
+	}
+
+	// The type filter finds bundles with a part of the type.
+	code, res = call("GET", "/configurations?type=wifi&q="+stamp, nil)
+	if code != 200 || res["total"].(float64) != 2 {
+		t.Fatalf("type filter: %v", res)
 	}
 
 	// Policies: add (refused when already there), remove, and deleting is refused while listed.
-	code, res = call("POST", fmt.Sprintf("/configurations/%d/policies", taskbarID), map[string]any{"policy_id": policyID})
+	code, res = call("POST", fmt.Sprintf("/configurations/%d/policies", officeID), map[string]any{"policy_id": policyID})
 	want(code, res, 409, "already listed")
-	code, res = call("DELETE", fmt.Sprintf("/configurations/%d/policies/%d", taskbarID, policyID), nil)
+	code, res = call("DELETE", fmt.Sprintf("/configurations/%d/policies/%d", officeID, policyID), nil)
 	if code != 200 || len(res["used_by"].([]any)) != 0 {
 		t.Fatalf("remove from policy: %d %v", code, res)
 	}
-	code, res = call("POST", fmt.Sprintf("/configurations/%d/policies", taskbarID), map[string]any{"policy_id": policyID})
+	code, res = call("POST", fmt.Sprintf("/configurations/%d/policies", officeID), map[string]any{"policy_id": policyID})
 	if code != 200 || len(res["used_by"].([]any)) != 1 {
 		t.Fatalf("add to policy: %d %v", code, res)
 	}
@@ -404,7 +476,7 @@ func TestConfigurations(t *testing.T) {
 	if code != 200 || res["total"].(float64) != 3 {
 		t.Fatalf("limited list: %d %v", code, res)
 	}
-	code, _ = call("GET", fmt.Sprintf("/configurations/%d", wifiID), nil)
+	code, _ = call("GET", fmt.Sprintf("/configurations/%d", officeID), nil)
 	want(code, nil, 404, "limited get")
 	code, res = call("GET", fmt.Sprintf("/configurations/%d/devices", browserWeak), nil)
 	if code != 200 {

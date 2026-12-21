@@ -163,41 +163,135 @@ func TestConfigurationOrderAndConflicts(t *testing.T) {
 	if len(sources[2]) != 2 || sources[2][0].PolicyName != "Folder" || sources[2][1].PolicyName != "Global" || sources[3][0].Kind != "device" {
 		t.Fatalf("sources = %+v", sources)
 	}
-	cfg := func(id int64, typ string, keys ...string) resolvedConfig {
-		return resolvedConfig{ID: id, Name: "C" + string(rune('0'+id)), Type: typ, Keys: keys}
+	part := func(id int64, typ string, keys ...string) resolvedPart {
+		return resolvedPart{ID: id, Type: typ, Keys: keys}
+	}
+	cfg := func(id int64, parts ...resolvedPart) resolvedConfig {
+		return resolvedConfig{ID: id, Name: "C" + string(rune('0'+id)), Parts: parts}
 	}
 	loaded := map[int64]resolvedConfig{
-		3: cfg(3, "browser", "chrome:HomepageLocation"),
-		2: cfg(2, "browser", "chrome:homepagelocation", "chrome:PasswordManagerEnabled"),
-		1: cfg(1, "taskbar", "taskbar:search"),
-		5: cfg(5, "browser", "chrome:HOMEPAGELOCATION"),
+		3: cfg(3, part(31, "browser", "chrome:HomepageLocation")),
+		2: cfg(2, part(21, "browser", "chrome:homepagelocation", "chrome:PasswordManagerEnabled"), part(22, "taskbar", "taskbar:search"),
+			part(23, "wifi", "wifi:office")),
+		1: cfg(1, part(11, "taskbar", "taskbar:search")),
+		5: cfg(5, part(51, "browser", "chrome:HOMEPAGELOCATION"), part(52, "wifi", "wifi:Office"), part(53, "wifi", "wifi:guest")),
 	}
 	typeOK := func(typ string) bool { return typ != "taskbar" }
 	out := settleConflicts(ids, loaded, sources, typeOK, true)
-	if len(out) != 4 {
-		t.Fatalf("got %d", len(out))
+	if len(out) != 4 || out[0].ID != 3 || out[1].ID != 2 {
+		t.Fatalf("got %+v", out)
 	}
-	by := map[int64]resolvedConfig{}
+	by := map[int64]resolvedPart{}
 	for _, rc := range out {
-		by[rc.ID] = rc
+		for _, rp := range rc.Parts {
+			by[rp.ID] = rp
+		}
 	}
-	if !by[3].Sent() || len(by[3].Skip) != 0 {
-		t.Fatalf("strongest: %+v", by[3])
+	if !by[31].Sent() || len(by[31].Skip) != 0 {
+		t.Fatalf("strongest: %+v", by[31])
 	}
-	if !by[2].Sent() || strings.Join(by[2].Skip, ",") != "chrome:homepagelocation" || by[2].OverriddenBy[0].ConfigurationID != 3 {
-		t.Fatalf("partly overridden: %+v", by[2])
+	if !by[21].Sent() || strings.Join(by[21].Skip, ",") != "chrome:homepagelocation" || by[21].OverriddenBy[0].ConfigurationID != 3 ||
+		by[21].OverriddenBy[0].PartID != 31 {
+		t.Fatalf("partly overridden: %+v", by[21])
 	}
-	if by[5].Sent() || !by[5].Overridden {
-		t.Fatalf("fully overridden: %+v", by[5])
+	if by[22].Sent() || !by[22].Unsupported || !by[23].Sent() {
+		t.Fatalf("an unsupported part does not hold back the others: %+v %+v", by[22], by[23])
 	}
-	if by[1].Sent() || !by[1].Unsupported || len(by[1].Skip) != 0 {
-		t.Fatalf("unsupported type: %+v", by[1])
+	if by[51].Sent() || !by[51].Overridden || by[52].Sent() || !by[52].Overridden || !by[53].Sent() {
+		t.Fatalf("parts settle one by one: %+v %+v %+v", by[51], by[52], by[53])
+	}
+	if !out[3].Sent() {
+		t.Fatal("a configuration with one part sent is sent")
+	}
+	if by[11].Sent() || !by[11].Unsupported || len(by[11].Skip) != 0 {
+		t.Fatalf("unsupported type: %+v", by[11])
 	}
 	// An agent without the capability: everything unsupported, nothing claimed.
 	for _, rc := range settleConflicts(ids, loaded, sources, typeOK, false) {
-		if !rc.Unsupported || rc.Overridden {
+		if rc.Sent() {
 			t.Fatalf("no capability: %+v", rc)
 		}
+		for _, rp := range rc.Parts {
+			if !rp.Unsupported || rp.Overridden {
+				t.Fatalf("no capability: %+v", rp)
+			}
+		}
+	}
+}
+
+// TestConfigurationParts: a bundle's parts list is replaced as a whole; known ids keep their secrets, types stay, and
+// one bundle holds one part per type (except Wi-Fi networks) and no conflict key twice.
+func TestConfigurationParts(t *testing.T) {
+	p := func(raw string) []cfgPartInput {
+		var in []cfgPartInput
+		if err := json.Unmarshal([]byte(raw), &in); err != nil {
+			t.Fatal(err)
+		}
+		return in
+	}
+	cur := []cfgPart{
+		{ID: 7, Type: "wifi", Settings: mustNormalize(t, "wifi", `{"ssid": "Office", "security": "wpa2_personal"}`),
+			Secrets: map[string]string{"password": "correct horse"}, SecretVersion: 2},
+		{ID: 8, Type: "browser", Settings: mustNormalize(t, "browser", `{"browsers": ["chrome"], "policies": [{"name": "A", "value": true}]}`),
+			Secrets: map[string]string{}},
+	}
+	// Keep 7 with new settings (its password stays), drop 8, add a second network and a taskbar part.
+	out, err := applyParts(cur, p(`[{"id": 7, "settings": {"ssid": "Office", "security": "wpa3_personal"}},
+		{"type": "wifi", "settings": {"ssid": "Guest", "security": "wpa2_personal"}, "secrets": {"password": "guest-pass-1"}},
+		{"type": "taskbar", "settings": {"values": {"widgets": {"value": false}}}}]`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out) != 3 || out[0].ID != 7 || out[0].Secrets["password"] != "correct horse" || out[0].SecretChanged || out[0].SecretVersion != 2 {
+		t.Fatalf("kept part: %+v", out[0])
+	}
+	if out[1].ID != 0 || !out[1].SecretChanged || out[1].SecretVersion != 1 || out[2].SecretVersion != 0 || out[1].label() != "Guest" ||
+		out[2].label() != "Taskbar and Start" {
+		t.Fatalf("new parts: %+v", out[1:])
+	}
+	// A new password raises the secret version; an open network keeps none.
+	if out, err := applyParts(cur, p(`[{"id": 7, "secrets": {"password": "another one"}}]`)); err != nil || !out[0].SecretChanged || out[0].SecretVersion != 3 {
+		t.Fatalf("new password: %+v %v", out, err)
+	}
+	if out, err := applyParts(cur, p(`[{"id": 7, "settings": {"ssid": "Office", "security": "open"}}]`)); err != nil || len(out[0].Secrets) != 0 || !out[0].SecretChanged {
+		t.Fatalf("open network: %+v %v", out, err)
+	}
+	bad := map[string]string{
+		`[]`:                                    "1 to 50 parts",
+		`[{"id": 99, "type": "wifi"}]`:          "no part 99",
+		`[{"id": 7}, {"id": 7}]`:                "listed twice",
+		`[{"id": 8, "type": "taskbar"}]`:        "type cannot change",
+		`[{"type": "printer", "settings": {}}]`: "parts[0].type must be one of",
+		`[{"type": "taskbar"}]`:                 "parts[0].settings: required",
+		`[{"type": "wifi", "settings": {"ssid": "x", "security": "wpa2_personal"}}]`:                                    "parts[0].secrets.password",
+		`[{"id": 8}, {"type": "browser", "settings": {"browsers": ["edge"], "policies": [{"name": "B", "value": 1}]}}]`: "parts[0] and parts[1] are both Chrome and Edge",
+		`[{"id": 7}, {"type": "wifi", "settings": {"ssid": "OFFICE", "security": "open"}}]`:                             "parts[0] (Office) and parts[1] (OFFICE) both set wifi:office",
+		`[{"id": 7, "secrets": {"pin": "1"}}]`:                                                                          "parts[0].secrets.pin",
+	}
+	for raw, want := range bad {
+		if _, err := applyParts(cur, p(raw)); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: err = %v, want %q", raw, err, want)
+		}
+	}
+	many := make([]cfgPartInput, cfgMaxParts+1)
+	for i := range many {
+		many[i] = cfgPartInput{Type: "wifi", Settings: json.RawMessage(fmt.Sprintf(`{"ssid": "n%d", "security": "open"}`, i))}
+	}
+	if _, err := applyParts(nil, many); err == nil || !strings.Contains(err.Error(), "1 to 50 parts") {
+		t.Fatalf("51 parts: %v", err)
+	}
+	if _, err := applyParts(nil, many[:cfgMaxParts]); err != nil {
+		t.Fatalf("50 parts: %v", err)
+	}
+	// apply: moving a part is a change; the same list is not.
+	s := &cfgState{Name: "N", AllClients: true, Parts: cur}
+	same := p(`[{"id": 7}, {"id": 8}]`)
+	if changed, err := (&cfgInput{Parts: &same}).apply(s); err != nil || changed {
+		t.Fatalf("same list: %v %v", changed, err)
+	}
+	moved := p(`[{"id": 8}, {"id": 7}]`)
+	if changed, err := (&cfgInput{Parts: &moved}).apply(s); err != nil || !changed {
+		t.Fatalf("moved: %v %v", changed, err)
 	}
 }
 
@@ -269,22 +363,23 @@ func TestConfigurationUnknownSourceIsWeakest(t *testing.T) {
 
 func TestConfigurationDeviceState(t *testing.T) {
 	rc := &resolvedConfig{ID: 1, Revision: 3}
+	rp := &resolvedPart{ID: 11}
 	cases := []struct {
-		rc        *resolvedConfig
+		rp        *resolvedPart
 		rep       *dcReport
 		want, grp string
 	}{
-		{rc, nil, "pending", "waiting"},
-		{rc, &dcReport{Revision: 2, State: "applied"}, "pending", "waiting"},
-		{rc, &dcReport{Revision: 3, State: "failed", Detail: "boom"}, "failed", "failed"},
-		{rc, &dcReport{Revision: 3, State: "applied"}, "applied", "applied"},
+		{rp, nil, "pending", "waiting"},
+		{rp, &dcReport{Revision: 2, State: "applied"}, "pending", "waiting"},
+		{rp, &dcReport{Revision: 3, State: "failed", Detail: "boom"}, "failed", "failed"},
+		{rp, &dcReport{Revision: 3, State: "applied"}, "applied", "applied"},
 		{nil, &dcReport{Revision: 3, State: "applied"}, "removing", "waiting"},
-		{&resolvedConfig{Unsupported: true}, nil, "unsupported", "other"},
-		{&resolvedConfig{Overridden: true, OverriddenBy: []cfgOverride{{Name: "Strong"}, {Name: "Strong"}}}, nil, "overridden", "other"},
-		{rc, &dcReport{Revision: 3, State: "not_applicable"}, "not_applicable", "other"},
+		{&resolvedPart{Unsupported: true}, nil, "unsupported", "other"},
+		{&resolvedPart{Overridden: true, OverriddenBy: []cfgOverride{{Name: "Strong"}, {Name: "Strong"}}}, nil, "overridden", "other"},
+		{rp, &dcReport{Revision: 3, State: "not_applicable"}, "not_applicable", "other"},
 	}
 	for i, c := range cases {
-		state, detail := cfgDeviceState(c.rc, c.rep)
+		state, detail := cfgDeviceState(rc, c.rp, c.rep)
 		if state != c.want || cfgStateGroup(state) != c.grp {
 			t.Errorf("case %d: %s (%s), want %s", i, state, detail, c.want)
 		}
@@ -292,8 +387,26 @@ func TestConfigurationDeviceState(t *testing.T) {
 			t.Errorf("overridden detail %q", detail)
 		}
 	}
-	if s, _ := cfgDeviceState(nil, nil); s != "" {
+	if s, _ := cfgDeviceState(rc, nil, nil); s != "" {
 		t.Fatal("nothing to show")
+	}
+	// A configuration shows its worst part, named; parts only reported come last, as removing.
+	rc = &resolvedConfig{ID: 1, Revision: 3, Parts: []resolvedPart{{ID: 11, Type: "wifi", Label: "Office"}, {ID: 12, Type: "browser", Label: "Chrome and Edge"}}}
+	reports := map[int64]*dcReport{11: {PartID: 11, Type: "wifi", Revision: 3, State: "applied"},
+		12: {PartID: 12, Type: "browser", Revision: 3, State: "failed", Detail: "boom"}, 9: {PartID: 9, Type: "wifi", Revision: 2, State: "removing"}}
+	parts, state, detail, rev := cfgPartsView(rc, reports, map[int64]string{})
+	if len(parts) != 3 || parts[2]["part_id"] != int64(9) || parts[2]["label"] != "Wi-Fi network" || state != "failed" ||
+		detail != "Chrome and Edge: boom" || rev == nil || *rev != 2 {
+		t.Fatalf("view: %v %s %q %v", parts, state, detail, rev)
+	}
+	reports[12].State = "applied"
+	delete(reports, 9)
+	if _, state, _, _ := cfgPartsView(rc, reports, nil); state != "applied" {
+		t.Fatalf("all applied: %s", state)
+	}
+	if parts, state, detail, _ := cfgPartsView(&resolvedConfig{Revision: 1, Parts: []resolvedPart{{ID: 5, Type: "taskbar", Label: "Taskbar and Start", Unsupported: true}}}, nil, nil); len(parts) != 1 ||
+		state != "unsupported" || strings.HasPrefix(detail, "Taskbar") {
+		t.Fatalf("one part: %s %q", state, detail)
 	}
 }
 

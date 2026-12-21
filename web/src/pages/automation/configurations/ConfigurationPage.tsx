@@ -12,16 +12,17 @@ import { api, errorMessage, type List } from "@/lib/api";
 import { errorData, errorIs } from "@/lib/library";
 import { fmtDateTime, plural, timeAgo } from "@/lib/format";
 import {
-  CONFIG_AGENT, CONFIG_TYPES, DEVICE_CLASS_LABEL, summarize, useCanEditConfigurations, type ConfigDevice, type ConfigRevision, type ConfigurationDetail,
+  CONFIG_AGENT, DEVICE_CLASS_LABEL, partLabel, summarize, typeLabel, useCanEditConfigurations, type ConfigDevice, type ConfigRevision, type ConfigurationDetail,
 } from "@/lib/configurations";
 import { useCanEdit, useInvalidate, useMode, useScope } from "@/lib/scope";
 import { Chips, DeviceWithClient } from "@/pages/rmm/parts";
 import { DevicePickerDialog, type PickedDevice } from "../DevicePicker";
 import { usePolicies } from "../policy/types";
 import { isJsonEqual, SaveBar, useUnsavedGuard } from "../shared";
-import { CommonFields, formOf, payloadOf, problemsOf, SettingsFields, type ConfigForm, type SetForm } from "./forms";
+import { BundleEditor, pickSection } from "./editor";
+import { formOf, payloadOf, problemCount, problemsOf, type ConfigForm, type SetForm } from "./forms";
 import { applyOnDevice } from "./overrides";
-import { ConfigStateBadge, DeviceCountsLine, driftText, KeysList, SourcesText, TypeIcon, UsersList, Warnings } from "./parts";
+import { ConfigStateBadge, DeviceCountsLine, driftText, PartStates, SourcesText, TypeChips, TypeIcon } from "./parts";
 
 const TABS = ["settings", "devices", "used-by", "history"] as const;
 type Tab = (typeof TABS)[number];
@@ -41,11 +42,13 @@ function SettingsTab({ c, canEdit, onSaved }: { c: ConfigurationDetail; canEdit:
   const set: SetForm = (fn) => setFormState(fn);
   const dirty = !isJsonEqual({ ...form, note: "" }, { ...initial, note: "" });
   useUnsavedGuard(dirty);
-  const problems = problemsOf(form, { single, hasPassword: !!c.has_secrets?.password });
+  const problems = problemsOf(form, { single });
+  const [params, setParams] = useSearchParams();
+  const section = pickSection(params.get("section"), form);
 
   const save = async () => {
     setShowErrors(true);
-    if (Object.keys(problems).length) return setError("Fix the highlighted fields first.");
+    if (problemCount(problems)) return setError("Fix the highlighted fields first. Sections with a red dot need attention.");
     setSaving(true);
     setError(null);
     try {
@@ -61,24 +64,23 @@ function SettingsTab({ c, canEdit, onSaved }: { c: ConfigurationDetail; canEdit:
 
   return (
     <>
-      <fieldset disabled={!canEdit} className="min-w-0">
-        <div className="grid items-start gap-4 xl:grid-cols-[minmax(0,1fr)_380px]">
-          <Card title="Settings" className="min-w-0">
-            <SettingsFields form={form} set={set} problems={showErrors ? problems : {}} storedPassword={!!c.has_secrets?.password} />
+      <fieldset disabled={!canEdit} className="min-w-0 space-y-4">
+        <BundleEditor
+          form={form}
+          set={set}
+          problems={showErrors ? problems : { general: {}, parts: {} }}
+          editing={c}
+          canEdit={canEdit}
+          section={section}
+          onSection={(s) => setParams((p) => { const n = new URLSearchParams(p); n.set("section", s); return n; }, { replace: true })}
+        />
+        {dirty && (
+          <Card title="Note for the history">
+            <Field hint="Optional. Shown with this revision on the History tab.">
+              <Input value={form.note} maxLength={500} placeholder="Why it changed" onChange={(e) => { const note = e.target.value; setFormState((f) => ({ ...f, note })); }} />
+            </Field>
           </Card>
-          <div className="min-w-0 space-y-4">
-            <Card title="General">
-              <CommonFields form={form} set={set} problems={showErrors ? problems : {}} editing={c} />
-            </Card>
-            {dirty && (
-              <Card title="Note for the history">
-                <Field hint="Optional. Shown with this revision on the History tab.">
-                  <Input value={form.note} maxLength={500} placeholder="Why it changed" onChange={(e) => { const note = e.target.value; setFormState((f) => ({ ...f, note })); }} />
-                </Field>
-              </Card>
-            )}
-          </div>
-        </div>
+        )}
       </fieldset>
       {canEdit && (
         <SaveBar dirty={dirty} saving={saving} error={error} onSave={() => void save()} onDiscard={() => setFormState(initial)}
@@ -125,10 +127,7 @@ function DevicesTab({ c, canRetry }: { c: ConfigurationDetail; canRetry: boolean
       ) : (
         <div className="min-w-0 max-w-xl">
           <ConfigStateBadge state={d.state} />
-          {d.detail && <p className={`mt-0.5 text-[12.5px] break-words ${d.state === "failed" ? "text-red-700" : "text-ink-600"}`}>{d.detail}</p>}
-          <Warnings warnings={d.warnings} />
-          <KeysList keys={d.keys} />
-          <UsersList users={d.users} />
+          <PartStates parts={d.parts} />
         </div>
       )),
     },
@@ -141,14 +140,17 @@ function DevicesTab({ c, canRetry }: { c: ConfigurationDetail; canRetry: boolean
     { key: "sources", header: "From", className: "max-lg:hidden", cell: (d) => <SourcesText sources={d.sources} /> },
     {
       key: "checked_at", header: "Checked", className: "whitespace-nowrap max-xl:hidden",
-      cell: (d) => (
-        <div>
-          {d.checked_at ? <Tooltip content={fmtDateTime(d.checked_at)}><span className="text-ink-600">{timeAgo(d.checked_at)}</span></Tooltip> : <span className="text-ink-300">Never</span>}
-          {d.drift_corrections > 0 && (
-            <Tooltip content={d.last_drift_at ? `Last ${fmtDateTime(d.last_drift_at)}` : ""}><span className="block text-[12px] text-amber-700">{driftText(d.drift_corrections)}</span></Tooltip>
-          )}
-        </div>
-      ),
+      cell: (d) => {
+        // The bundle was checked when its parts last were; corrections add up over its parts.
+        const checked = (d.parts ?? []).map((p) => p.checked_at).filter(Boolean).sort().pop();
+        const drift = (d.parts ?? []).reduce((n, p) => n + (p.drift_corrections ?? 0), 0);
+        return (
+          <div>
+            {checked ? <Tooltip content={fmtDateTime(checked)}><span className="text-ink-600">{timeAgo(checked)}</span></Tooltip> : <span className="text-ink-300">Never</span>}
+            {drift > 0 && <span className="block text-[12px] text-amber-700">{driftText(drift)}</span>}
+          </div>
+        );
+      },
     },
     ...(canRetry ? [{
       key: "actions", header: "", className: "w-24 text-right",
@@ -300,15 +302,41 @@ function UsedByTab({ c, canEdit, onChanged, onTry }: { c: ConfigurationDetail; c
 
 // ---------------------------------------------------------------- history
 
-/** What restoring a revision does to the stored password (Wi-Fi only), in words. */
-function passwordEffect(c: ConfigurationDetail, r: ConfigRevision): { text: string; blocked: boolean } | null {
-  if (!c.secret_fields?.includes("password")) return null;
-  const stored = !!c.has_secrets?.password;
-  if (r.settings?.security === "open") {
-    return { text: stored ? "That revision is an open network, so the stored password is deleted." : "That revision is an open network, which needs no password.", blocked: false };
+const names = (xs: string[]) => (xs.length <= 1 ? xs.join("") : `${xs.slice(0, -1).join(", ")} and ${xs[xs.length - 1]}`);
+
+/**
+ * What restoring a revision does, in words: parts added since are removed, and per Wi-Fi network what happens to its
+ * password. Parts that still exist keep their stored password; an open network drops it; a secured network with no
+ * stored password (because it is open now, or was removed since and comes back as a new part) makes the server
+ * refuse the restore.
+ */
+function restoreEffect(c: ConfigurationDetail, r: ConfigRevision): { text: string; blocked: boolean } {
+  const out: string[] = [];
+  const kept = new Set(r.parts.map((p) => p.id));
+  const dropped = c.parts.filter((p) => !kept.has(p.id)).map((p) => partLabel(p.type, p.settings));
+  if (dropped.length) out.push(`${names(dropped)} ${dropped.length === 1 ? "is" : "are"} removed, and devices undo ${dropped.length === 1 ? "it" : "them"}.`);
+  const deleted: string[] = [];
+  const gone: string[] = [];
+  const unset: string[] = [];
+  let anyWifi = false;
+  for (const p of r.parts) {
+    if (p.type !== "wifi") continue;
+    anyWifi = true;
+    const now = c.parts.find((x) => x.id === p.id);
+    const stored = !!now?.has_secrets?.password;
+    if (p.settings?.security === "open") { if (stored) deleted.push(partLabel(p.type, p.settings)); }
+    else if (!now) gone.push(partLabel(p.type, p.settings));
+    else if (!stored) unset.push(partLabel(p.type, p.settings));
   }
-  if (stored) return { text: "The stored password stays as it is now.", blocked: false };
-  return { text: "That revision needs a password and none is stored, so the server refuses it. Set a password on the Settings tab first.", blocked: true };
+  if (deleted.length) out.push(`${names(deleted)} ${deleted.length === 1 ? "is an open network" : "are open networks"} in that revision, so ${deleted.length === 1 ? "its stored password is" : "their stored passwords are"} deleted.`);
+  if (gone.length) {
+    out.push(`${names(gone)} ${gone.length === 1 ? "was" : "were"} removed since, so no password is stored for ${gone.length === 1 ? "it" : "them"} and the server refuses this restore. Add ${gone.length === 1 ? "the network" : "the networks"} again on the Settings tab instead.`);
+  }
+  if (unset.length) {
+    out.push(`${names(unset)} ${unset.length === 1 ? "has" : "have"} no stored password now, so the server refuses this restore. Set ${unset.length === 1 ? "its password" : "their passwords"} on the Settings tab first.`);
+  }
+  if (!gone.length && !unset.length && anyWifi && !deleted.length) out.push("Stored Wi-Fi passwords stay as they are now.");
+  return { text: out.join(" "), blocked: gone.length + unset.length > 0 };
 }
 
 function HistoryTab({ c, canEdit, onChanged, onSettings }: { c: ConfigurationDetail; canEdit: boolean; onChanged: () => void; onSettings: () => void }) {
@@ -318,20 +346,20 @@ function HistoryTab({ c, canEdit, onChanged, onSettings }: { c: ConfigurationDet
     queryFn: () => api.get<List<ConfigRevision>>(`/rmm/configurations/${c.id}/revisions`),
   });
   const restore = async (r: ConfigRevision) => {
-    const pw = passwordEffect(c, r);
+    const effect = restoreEffect(c, r);
     if (!(await confirm({
       title: `Restore revision ${r.revision}?`, confirmLabel: "Restore",
-      message: `Its settings are saved as revision ${c.revision + 1}, and devices apply them at their next policy refresh.${pw ? ` ${pw.text}` : ""}`,
+      message: `Its parts are saved as revision ${c.revision + 1}, and devices apply them at their next policy refresh.${effect.text ? ` ${effect.text}` : ""}`,
     }))) return;
     try {
       await api.post(`/rmm/configurations/${c.id}/revisions/${r.revision}/restore`);
       toast(`Revision ${r.revision} restored as revision ${c.revision + 1}`);
       onChanged();
     } catch (e) {
-      // A secured revision while no password is stored: the server answers "secrets.password: required".
-      const needsPassword = /secrets\.password/i.test(errorMessage(e)) || (pw?.blocked ?? false);
+      // A secured network without a stored password: the server refuses with a "password: required" error.
+      const needsPassword = /password/i.test(errorMessage(e)) || effect.blocked;
       if (needsPassword) {
-        toast(`${errorMessage(e)}. Set the Wi-Fi password on the Settings tab first, then restore this revision.`, "error", {
+        toast(`${errorMessage(e)}. Add the network or set its password on the Settings tab instead of restoring.`, "error", {
           action: { label: "Open Settings", onClick: onSettings },
         });
       } else {
@@ -343,7 +371,7 @@ function HistoryTab({ c, canEdit, onChanged, onSettings }: { c: ConfigurationDet
   if (isLoading) return <Loading />;
   const items = data?.items ?? [];
   return (
-    <Card title="Revisions" help="Each save is a revision. The newest 20 are kept. Passwords are never kept here, only that one changed." pad={false}>
+    <Card title="Revisions" help="Each save is a revision of the whole configuration. The newest 20 are kept. Passwords are never kept here, only that one changed." pad={false}>
       {items.length === 0 ? <p className="p-4 text-[13px] text-ink-500">No revisions yet.</p> : (
         <ul className="divide-y divide-ink-100">
           {items.map((r) => (
@@ -352,9 +380,19 @@ function HistoryTab({ c, canEdit, onChanged, onSettings }: { c: ConfigurationDet
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="font-medium text-ink-900 tabular-nums">Revision {r.revision}</span>
                   {r.revision === c.revision && <Badge tone="green" dot>Current</Badge>}
-                  {r.secret_changed && <Badge tone="purple">Password changed</Badge>}
                 </div>
-                <p className="mt-0.5 text-[12.5px] text-ink-600">{summarize(c.type, r.settings)}</p>
+                <ul className="mt-0.5 space-y-0.5">
+                  {r.parts.map((p) => (
+                    <li key={p.id} className="flex items-start gap-1.5 text-[12.5px] text-ink-600">
+                      <TypeIcon type={p.type} className="mt-0.5 size-3.5 shrink-0 text-ink-400" />
+                      <span className="min-w-0">
+                        <span className="font-medium text-ink-800">{p.type === "wifi" ? partLabel(p.type, p.settings) : typeLabel(p.type)}</span>
+                        {" · "}{summarize(p.type, p.settings)}
+                        {p.secret_changed && <span className="text-purple-700"> · password changed</span>}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
                 {r.note && <p className="mt-0.5 text-[12.5px] text-ink-800">{r.note}</p>}
                 <p className="mt-0.5 text-[12px] text-ink-400">
                   <Tooltip content={fmtDateTime(r.changed_at)}><span>{timeAgo(r.changed_at)}</span></Tooltip>{r.changed_by_name ? ` by ${r.changed_by_name}` : ""}
@@ -400,7 +438,6 @@ function Page({ id }: { id: number }) {
 
   if (error) return <><BackLink /><ErrorNote error={error} /></>;
   if (isLoading || !c) return <Loading />;
-  const def = CONFIG_TYPES[c.type];
 
   const tryOn = async (devices: PickedDevice[]) => {
     setTrying(false);
@@ -441,12 +478,11 @@ function Page({ id }: { id: number }) {
     <>
       <BackLink />
       <PageHeader
-        icon={def?.icon ?? Settings2}
+        icon={Settings2}
         title={c.name}
         subtitle={
           <MetaList>
-            <span className="inline-flex items-center gap-1"><TypeIcon type={c.type} className="size-3.5" />{def?.label ?? c.type}</span>
-            <span>{summarize(c.type, c.settings)}</span>
+            <TypeChips parts={c.parts} />
             <span>Revision {c.revision}</span>
             {!single && <span>{c.all_clients ? "All clients" : c.clients.map((x) => x.name).join(", ")}</span>}
             <span>{DEVICE_CLASS_LABEL[c.device_class] ?? c.device_class}</span>

@@ -1,4 +1,4 @@
-//! The ledger (16.5): what configurations changed on this device and what was there before, so a removed
+//! The ledger (16.18): what configurations changed on this device and what was there before, so a removed
 //! configuration can be undone and a changed value told apart from one the agent wrote.
 //!
 //! It is kept in the agent's data folder (SYSTEM and Administrators only) and written before each change it
@@ -139,6 +139,9 @@ pub struct Backoff {
 /// What the agent remembers per configuration, for reports and events.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct ItemMeta {
+    /// The configuration (bundle) the item, a part of it, belongs to.
+    #[serde(default)]
+    pub configuration_id: i64,
     pub name: String,
     pub type_name: String,
     pub revision: i64,

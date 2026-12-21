@@ -17,12 +17,13 @@ import (
 // configMinAgent is the first agent version with configurations (capability "configurations" and the three types).
 const configMinAgent = "0.1.44"
 
-// cfgType describes one configuration type.
+// cfgType describes one part type of a configuration bundle.
 type cfgType struct {
-	Name    string
-	Label   string
-	Scope   string   // machine | user
-	Secrets []string // the secret fields the type has
+	Name     string
+	Label    string
+	Scope    string   // machine | user
+	Secrets  []string // the secret fields the type has
+	Multiple bool     // a bundle may hold several parts of the type (Wi-Fi networks); others at most one
 	// normalize checks settings and returns them in their stored shape (defaults filled in, unknown fields refused).
 	normalize func(raw json.RawMessage) (map[string]any, error)
 	// keys lists the conflict keys a configuration with these (normalized) settings claims, in their given case.
@@ -32,9 +33,9 @@ type cfgType struct {
 }
 
 var cfgTypes = map[string]*cfgType{
-	"wifi": {Name: "wifi", Label: "Wi-Fi network", Scope: "machine", Secrets: []string{"password"},
+	"wifi": {Name: "wifi", Label: "Wi-Fi network", Scope: "machine", Secrets: []string{"password"}, Multiple: true,
 		normalize: normalizeWifi, keys: wifiKeys, checkSecrets: checkWifiSecrets},
-	"browser": {Name: "browser", Label: "Browser settings", Scope: "machine",
+	"browser": {Name: "browser", Label: "Chrome and Edge", Scope: "machine",
 		normalize: normalizeBrowser, keys: browserKeys},
 	"taskbar": {Name: "taskbar", Label: "Taskbar and Start", Scope: "user",
 		normalize: normalizeTaskbar, keys: taskbarKeys},
@@ -420,6 +421,19 @@ func normalizeSettings(t *cfgType, raw json.RawMessage) (map[string]any, error) 
 		return nil, err
 	}
 	return out, nil
+}
+
+// partLabel names a part for people: a Wi-Fi network by its SSID, any other part by its type's label.
+func partLabel(typ string, settings map[string]any) string {
+	if typ == "wifi" {
+		if ssid, _ := settings["ssid"].(string); ssid != "" {
+			return ssid
+		}
+	}
+	if t := cfgTypes[typ]; t != nil {
+		return t.Label
+	}
+	return typ
 }
 
 // conflictKeys lists the conflict keys of stored settings.

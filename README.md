@@ -74,10 +74,10 @@ land in the right folder for their type.
 
 ![Policy editor showing the conditions section](docs/images/policy-editor.webp)
 
-**Configurations.** Define a Wi-Fi network, Chrome and Edge settings, or a taskbar layout once, and add it to a policy.
-Devices apply it, put it back within the hour when something changes it, and undo it when it is removed; each device
-shows per configuration whether it worked and why not. Wi-Fi passwords are never shown again after you save them and
-never sit in a device's policy.
+**Configurations.** Bundle Wi-Fi networks, Chrome and Edge settings, and a taskbar layout under one name, like a Group
+Policy Object, and add the bundle to a policy or to a single device. Devices apply it, put it back within the hour when
+something changes it, and undo it when it is removed; each device shows per configuration and per part whether it
+worked and why not. Wi-Fi passwords are never shown again after you save them and never sit in a device's policy.
 
 **Microsoft Defender, ASR, and BitLocker.** Policies set Defender's protections and attack surface reduction rules
 (each rule on its own, with per-device overrides), and turning protections back on, scans, and threat actions are a
@@ -433,7 +433,7 @@ software, or power state; use it on a machine you care about. More in [agent/REA
 | [docs/jit-admin.md](docs/jit-admin.md) | Just-in-time admin access: design, agent and server contract, and limits |
 | [docs/jit-capability-matrix.md](docs/jit-capability-matrix.md) | Which Windows configurations support which admin access route |
 | [docs/https.md](docs/https.md) | HTTPS handled by the server itself, with Let's Encrypt |
-| [docs/configurations.md](docs/configurations.md) | Configurations: Wi-Fi networks, browser settings, and taskbar layouts applied by policy |
+| [docs/configurations.md](docs/configurations.md) | Configurations: bundles of Wi-Fi networks, browser settings, and taskbar layouts applied by policy |
 | [docs/ghost-shell.md](docs/ghost-shell.md) | Ghost Shell design and safety rules |
 | [docs/single-company-mode.md](docs/single-company-mode.md) | What single company mode hides and keeps, and switching between modes |
 | [docs/self-update.md](docs/self-update.md) | Releases, one-click server updates, server backups, and updating by hand |

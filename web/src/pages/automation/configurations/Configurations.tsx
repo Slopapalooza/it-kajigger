@@ -1,5 +1,5 @@
-// Configurations: Windows settings defined once (Wi-Fi networks, browser settings, taskbar) that policies apply.
-// Failing configurations come first, so what needs a technician is at the top.
+// Configurations: named bundles of Windows settings defined once (Wi-Fi networks, Chrome and Edge, Taskbar and Start)
+// that policies and single devices apply. Failing configurations come first, so what needs a technician is at the top.
 import { useQuery } from "@tanstack/react-query";
 import { AlertOctagon, Plus, Settings2 } from "lucide-react";
 import { Link, useNavigate } from "react-router";
@@ -8,11 +8,11 @@ import { Button, EmptyState, PageHeader, Tooltip } from "@/components/ui";
 import { ScopeNote } from "@/layout/AppShell";
 import { api, type List } from "@/lib/api";
 import { fmtDateTime, plural, timeAgo } from "@/lib/format";
-import { summarize, typeLabel, useCanEditConfigurations, type Configuration } from "@/lib/configurations";
+import { bundleSummary, CONFIG_TYPE_ORDER, CONFIG_TYPES, useCanEditConfigurations, type Configuration } from "@/lib/configurations";
 import { useMode, useScope } from "@/lib/scope";
 import { Chips } from "@/pages/rmm/parts";
 import { useState } from "react";
-import { DeviceCountsLine, TypeIcon } from "./parts";
+import { DeviceCountsLine, TypeChips } from "./parts";
 
 function ProblemStrip() {
   const scope = useScope();
@@ -51,16 +51,13 @@ export default function Configurations() {
     {
       key: "name", header: "Name", sort: true,
       cell: (c) => (
-        <div className="flex min-w-0 max-w-md items-start gap-2.5">
-          <span className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-lg bg-brand-50 text-brand-700"><TypeIcon type={c.type} /></span>
-          <div className="min-w-0">
-            <Link to={scope.to(`/configurations/${c.id}`)} className="font-medium text-ink-900 hover:text-brand-700">{c.name}</Link>
-            <p className="line-clamp-1 text-[12.5px] text-ink-500">{summarize(c.type, c.settings)}</p>
-          </div>
+        <div className="min-w-0 max-w-md">
+          <Link to={scope.to(`/configurations/${c.id}`)} className="font-medium text-ink-900 hover:text-brand-700">{c.name}</Link>
+          <p className="line-clamp-1 text-[12.5px] text-ink-500">{bundleSummary(c.parts)}</p>
         </div>
       ),
     },
-    { key: "type", header: "Type", sort: true, className: "whitespace-nowrap max-md:hidden", cell: (c) => <span className="text-ink-700">{typeLabel(c.type)}</span> },
+    { key: "types", header: "Sets", className: "max-md:hidden", cell: (c) => <TypeChips parts={c.parts} /> },
     ...(!single ? [{
       key: "clients", header: "Available to", className: "max-lg:hidden",
       cell: (c: Configuration) => (c.all_clients ? <span className="text-ink-600">All clients</span> : (
@@ -91,7 +88,7 @@ export default function Configurations() {
       <PageHeader
         icon={Settings2}
         title="Configurations"
-        subtitle={<><ScopeNote />{!scope.clientId && <span>Windows settings you define once, such as Wi-Fi networks and browser settings. Policies apply them.</span>}</>}
+        subtitle={<><ScopeNote />{!scope.clientId && <span>Named bundles of Windows settings, such as Wi-Fi networks and browser settings. Policies and single devices apply them.</span>}</>}
         actions={newButton}
       />
       <ProblemStrip />
@@ -105,10 +102,8 @@ export default function Configurations() {
             value={type}
             onChange={setType}
             options={[
-              { id: "", label: "All types" },
-              { id: "wifi", label: "Wi-Fi" },
-              { id: "browser", label: "Browsers" },
-              { id: "taskbar", label: "Taskbar" },
+              { id: "", label: "All" },
+              ...CONFIG_TYPE_ORDER.map((t) => ({ id: t, label: CONFIG_TYPES[t].short })),
             ]}
           />
         }
@@ -116,7 +111,7 @@ export default function Configurations() {
           <EmptyState icon={Settings2} title={list.q || type ? "No configurations match" : "No configurations yet"} action={!list.q && !type ? newButton || undefined : undefined}>
             {list.q || type
               ? "Try a different search or type."
-              : "Define a Wi-Fi network, browser settings, or taskbar layout once, then add it to a policy. Devices apply it, keep it applied, and undo it when it is removed."}
+              : "Bundle Wi-Fi networks, Chrome and Edge settings, and the taskbar layout once, then add the bundle to a policy. Devices apply it, keep it applied, and undo it when it is removed."}
           </EmptyState>
         }
       />

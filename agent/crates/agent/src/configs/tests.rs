@@ -272,7 +272,18 @@ impl Rig {
     }
 }
 
-fn items(list: Value) -> Vec<ConfigItem> {
+/// The bundle a test part belongs to when the test does not say: 1000 + the part's ID.
+fn bundle(id: i64) -> i64 {
+    1000 + id
+}
+
+fn items(mut list: Value) -> Vec<ConfigItem> {
+    for item in list.as_array_mut().into_iter().flatten() {
+        if item.get("configuration_id").is_none() {
+            let id = item["id"].as_i64().unwrap_or(0);
+            item["configuration_id"] = json!(bundle(id));
+        }
+    }
     let section = parse_section(&json!({ "items": list })).expect("section");
     assert!(section.ignored.is_empty(), "{:?}", section.ignored);
     section.items
@@ -316,8 +327,11 @@ fn wifi_is_set_on_every_interface_checked_and_undone() {
 
     let o = rig.pass(&list, &server);
     assert_eq!(report(&o, 7).state, ItemState::Applied, "{:?}", report(&o, 7));
+    assert_eq!(report(&o, 7).configuration_id, bundle(7));
     assert_eq!(server.asked.borrow().as_slice(), &[(7, 1)]);
     assert_eq!(actions(&o), vec!["applied"]);
+    assert_eq!(o.events[0].data["item_id"], 7);
+    assert_eq!(o.events[0].data["configuration_id"], bundle(7));
     for iface in ["{IF-1}", "{IF-2}"] {
         let xml = rig.fake.profiles_xml.borrow()[&(iface.to_string(), "acme".to_string())].clone();
         assert_eq!(wifi::read_profile(&xml).key.as_deref(), Some("correct horse"));
@@ -359,6 +373,7 @@ fn wifi_is_set_on_every_interface_checked_and_undone() {
     let o = rig.pass(&[], &server);
     assert!(rig.fake.profiles_xml.borrow().is_empty());
     assert_eq!(actions(&o), vec!["removed"]);
+    assert_eq!(o.events[0].data["configuration_id"], bundle(7), "the bundle is remembered by the ledger");
     assert!(o.reports.is_empty());
     assert!(rig.ledger.wifi.is_empty() && rig.ledger.items.is_empty());
 }
@@ -851,6 +866,7 @@ fn skipped_passes_keep_what_the_ledger_knows() {
     ledger.items.insert(
         8,
         ItemMeta {
+            configuration_id: 70,
             name: "Old browsers".into(),
             type_name: "browser".into(),
             revision: 3,
@@ -876,6 +892,7 @@ fn skipped_passes_keep_what_the_ledger_knows() {
     assert_eq!(r7.last_drift_at.as_deref(), Some("2026-12-20T11:00:00Z"));
     let r8 = reports.iter().find(|r| r.id == 8).unwrap();
     assert_eq!((r8.state, r8.revision, r8.type_name.as_str()), (ItemState::Removing, 3, "browser"));
+    assert_eq!((r7.configuration_id, r8.configuration_id), (bundle(7), 70));
 }
 
 #[test]

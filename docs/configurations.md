@@ -1,9 +1,9 @@
 # Configurations
 
-A configuration is a Windows setting you define once and policies apply: an office Wi-Fi network, the homepage and
-extensions of Chrome and Edge, or Start on the left with Search hidden. Devices apply it, put it back when something
-changes it, and undo it when it no longer applies. Each device shows, per configuration, whether it worked and why
-not.
+A configuration is a named bundle of Windows settings you define once, like a Group Policy Object: for example
+"Harborview clinic PCs" with the two clinic Wi-Fi networks and a centered taskbar without Search. Policies and single
+devices apply whole bundles. Devices apply every part of it, put a part back when something changes it, and undo it
+when it no longer applies. Each device shows, per configuration and per part, whether it worked and why not.
 
 Configurations live under **Automation › Configurations**. Policies only list them, in their **Configurations**
 section, so the settings themselves never clutter the policy editor.
@@ -12,20 +12,25 @@ The design is in [plans/configurations.md](plans/configurations.md); the agent s
 [agent-protocol.md](agent-protocol.md), and the API is in [api/rmm.md](api/rmm.md) ("Configurations"). Devices need
 agent 0.1.44 or later.
 
-## Types
+## What a configuration holds
 
-| Type | What it sets | For |
-|---|---|---|
-| **Wi-Fi network** | A network every user of the device can join: name, WPA2-Personal, WPA3-Personal, or open, the password, connect automatically, hidden network. | The device |
-| **Browser settings** | Chrome and Edge policies: homepage, pages that open at start, new tab page, extensions to install, block, or allow, the password manager, browser sign-in, sync, private windows, developer tools, dangerous site protection, pop-ups, and any other policy by its name, for both browsers or only one. Where the two browsers name a setting differently, each gets its own name. | The device |
-| **Taskbar and Start** | Start on the left or centered, Search, the Task View button, Widgets, the Copilot button, and recent files in Start. | Each user |
+A configuration has a section for each kind of setting. A section it does not configure is left alone on devices.
+
+| Section | What it sets | How many | For |
+|---|---|---|---|
+| **Wi-Fi networks** | Networks every user of the device can join, each with its name, WPA2-Personal, WPA3-Personal, or open, its own password, connect automatically, and hidden network. | Up to 50 networks, each name once | The device |
+| **Chrome and Edge** | Browser policies: homepage, pages that open at start, new tab page, extensions to install, block, or allow, the password manager, browser sign-in, sync, private windows, developer tools, dangerous site protection, pop-ups, and any other policy by its name, for both browsers or only one. Where the two browsers name a setting differently, each gets its own name. | One | The device |
+| **Taskbar and Start** | Start on the left or centered, Search, the Task View button, Widgets, the Copilot button, and recent files in Start. | One | Each user |
+
+Each network, and each of the other sections, is a part of the configuration. Every save makes a new revision of the
+whole configuration; **History** lists the revisions and restores an earlier one.
 
 ## Applying one
 
 1. Create it with **New configuration**, then choose **Add to policy**. Every device that policy applies to gets it
    within a minute or two of its next policy refresh.
-2. To try it first, use **Try on one device**: that device applies it through its own overrides, whatever its policies
-   say.
+2. To try it first, use **Try on one device** on the configuration, or **Add configuration** on a device's
+   **Configurations** tab: that device applies it through its own overrides, whatever its policies say.
 3. Limit it to chosen clients under **Available to**, and to workstations, servers, or both under **Devices**. A policy
    that lists it applies it only to devices that match both.
 
@@ -34,11 +39,13 @@ has **Not on this device** for one machine.
 
 ## When two configurations set the same thing
 
+Two parts of one configuration never set the same thing: a configuration cannot hold two networks of the same name.
+
 Two configurations never fight over the same setting (the same Wi-Fi network, the same browser policy, the same
 taskbar value). The stronger one wins: a device's own overrides, then its deepest folder up to the global level, then
 the order of policies on a folder. Inside one policy, its own configurations beat the ones it inherits from its parent,
-and otherwise the first in the list wins. The weaker configuration still applies everything else it sets. One that loses
-every setting shows **Overridden**, and the device page names the configuration that won.
+and otherwise the first in the list wins. The weaker configuration still applies everything else it sets. A part that
+loses every setting shows **Overridden**, and the device page names the configuration that won.
 
 ## Keeping it applied
 
@@ -54,9 +61,13 @@ values set once. Some take effect only after the user signs out and back in.
 
 When a configuration leaves a device (removed from the policy, switched off, or no longer available to the client),
 the device undoes what it did: values go back to what they were before, as long as nobody changed them since, and Wi-Fi
-networks it added are removed.
+networks it added are removed. Removing one part from a configuration, such as one network, undoes only that part.
 
 ## What each device shows
+
+Each part has a state of its own, and a configuration shows the state of its worst part: one failed network makes the
+configuration **Failed** on that device, and its row opens to show which part failed and why. A part that does not
+apply (a network on a desktop without Wi-Fi) does not hide the parts that did.
 
 | State | Meaning |
 |---|---|
@@ -64,7 +75,7 @@ networks it added are removed.
 | Pending | The device has not reported the current revision yet, often because it is offline. |
 | Waits for sign-in | Applied for the users signed in; the others get it when they sign in. |
 | Waits for the server | The device needs the Wi-Fi password and asks for it when it is connected. |
-| Failed | The device tried and could not apply it; the reason is shown. **Retry** asks it to try again now. |
+| Failed | The device tried and could not apply it; the reason is shown. **Retry** asks it to try every part again now. |
 | Not applicable | It cannot apply here, such as a Wi-Fi network on a desktop without a Wi-Fi adapter. |
 | Overridden | A stronger configuration sets everything this one sets. |
 | Removing | The device is undoing it. |
@@ -75,8 +86,8 @@ list.
 
 ## Passwords
 
-A Wi-Fi password is stored encrypted on the server and is never shown again after you save it, to anyone; type a new
-one to replace it. It is never part of a device's policy: the device asks the server for it over its connection when it
+Each Wi-Fi network has its own password. It is stored encrypted on the server and is never shown again after you save
+it, to anyone; type a new one to replace it. Making a network open deletes its password. It is never part of a device's policy: the device asks the server for it over its connection when it
 needs it and keeps no copy. Windows then stores it with the network, where administrators of that device can read it
 and standard users cannot.
 
@@ -89,5 +100,9 @@ and standard users cannot.
   mixed mode, choose WPA2-Personal.
 - **Windows changes its taskbar.** Some Windows builds refuse the Widgets change or have no Copilot button; the device
   reports that value as failed or not applicable, and the rest still apply.
-- **Permissions.** Creating, changing, and adding configurations to policies needs **Edit automation**, the same as
-  editing policies. Viewing them needs **View devices**.
+- **Restoring a revision.** Networks keep their stored passwords. A network that was removed since comes back without
+  one, so restoring a revision with a secured network that no longer exists is refused: add the network again with its
+  password instead.
+- **Permissions.** Creating, changing, and adding configurations to policies needs **Edit automation** with access to
+  all clients, the same as editing policies. **Retry** needs **Edit automation** or **Manage devices**, for devices of
+  the clients a technician can see. Viewing them needs **View devices**.

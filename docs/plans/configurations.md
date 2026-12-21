@@ -1,6 +1,8 @@
 # Configurations: design plan
 
 Date: 2026-12-20. Status: **approved on 2026-12-20 with every recommendation in section 12 (D1-D8)**.
+Revised 2026-12-21: a configuration is a named **bundle** of parts of different types, like a group
+policy object, instead of one setting of one type. Sections 1, 3, 4.1, 6, and 8 describe the bundle model.
 The stage 1 contract is section 16 of `docs/agent-protocol.md` and the Configurations section of
 `docs/api/rmm.md`; where they differ from this plan, they win. Read against
 `main` at f228d32a (server 0.1.25, agent 0.1.43). When it is approved, this file moves to `docs/plans/configurations.md`
@@ -8,8 +10,10 @@ on the build branch.
 
 ## 1. What it is
 
-A **configuration** is a named Windows setting bundle of one type: "Office Wi-Fi", "Chrome for Acme", "Taskbar: Start
-on the left, no Search". A technician defines it once, and policies decide which devices get it. The agent applies it,
+A **configuration** is a named bundle of Windows settings, like a group policy object: "Office" might hold the office
+and guest Wi-Fi networks, the Chrome and Edge homepage, and "Taskbar: Start on the left, no Search". Each setting group
+in it is a **part** of one type. A technician defines the bundle once, and policies (or one device's overrides) decide
+which devices get it. The agent applies it,
 keeps it applied, and reports per device whether it worked.
 
 Configurations are kept out of the policy editor's sections on purpose. The policy editor gains one short section,
@@ -48,23 +52,27 @@ attack surface reduction, BitLocker, patching, software, scripts, and ITKJ Remot
 
 ```
 configurations
-  id, name, description, type text,            -- type from the catalog, for example 'wifi', 'browser', 'taskbar'
+  id, name, description,
   all_clients bool,                            -- scope, as library files: all clients or chosen ones
   device_class text default 'workstation',     -- workstation | server | all
+  revision int default 1,                      -- +1 on every saved change to the parts
+  created_by, created_at, updated_by, updated_at
+
+configuration_parts                            -- 1 to 50 per configuration; Wi-Fi may repeat, other types once
+  id,                                          -- unique across configurations, stable across edits, never reused
+  configuration_id, position, type text,       -- type from the catalog, for example 'wifi', 'browser', 'taskbar'
   settings jsonb,                              -- non-secret settings, validated per type
   secrets_enc bytea null,                      -- Vault-sealed JSON of the secret fields (Wi-Fi password, join password)
-  secret_version int default 0,                -- +1 whenever a secret changes
-  revision int default 1,                      -- +1 on every saved change
-  created_by, created_at, updated_by, updated_at
+  secret_version int default 0                 -- +1 whenever the part's secret changes
 
 configuration_clients (configuration_id, client_id)          -- when all_clients is false
 
 configuration_revisions
-  configuration_id, revision, settings jsonb, secret_changed bool, changed_by, changed_at, note
+  configuration_id, revision, parts jsonb ([{ id, type, settings, secret_changed }]), changed_by, changed_at, note
                                                 -- newest 20 kept; secrets are never copied here
 
 device_configurations
-  device_id, configuration_id, revision, state, detail, warnings jsonb,
+  device_id, part_id, configuration_id, revision, state, detail, warnings jsonb,
   users jsonb,                                  -- per-profile state for user-scope types
   applied_at, checked_at, state_since, drift_corrections int, last_drift_at
 ```
@@ -90,7 +98,8 @@ appends the item. One assignment path, so the device page can always say which p
 
 ### 3.3 Precedence and conflicts
 
-Each type declares its **conflict keys**: the things two configurations cannot both set.
+Each type declares its **conflict keys**: the things two parts cannot both set. Within one configuration no two parts
+may share one (the server refuses the save); across configurations the rules below decide.
 
 | Type | Conflict key |
 |---|---|
@@ -104,7 +113,7 @@ Each type declares its **conflict keys**: the things two configurations cannot b
 
 The server orders a device's configurations from strongest to weakest: device override, then the device's own folder
 level up to global, then the order of policies within a level, then the order within a policy. For each conflict key
-the strongest configuration wins; the others are still sent but with that key in `skip`, and the device page shows
+the part of the strongest configuration wins; the others are still sent but with that key in `skip`, and the device page shows
 "Overridden by Office Wi-Fi (policy Acme workstations)". So two browser configurations combine (one sets the homepage,
 another the extensions) unless they set the same policy, and the result never depends on the agent.
 
@@ -112,7 +121,8 @@ another the extensions) unless they set the same policy, and the result never de
 
 Each save is a new revision; devices always get the current one. The configuration page shows the history (who, when,
 what changed, "password changed" without the value) and **Restore** for an older revision, which saves it as a new
-revision (the current secret stays). Device rows show the revision they applied, so "3 devices still on revision 4"
+revision (parts that still exist keep their secrets; a part removed since comes back with a new id, and one that
+needs a password cannot come back this way). Device rows show the revision they applied, so "3 devices still on revision 4"
 is visible while a change rolls out.
 
 A configuration that a policy still lists cannot be deleted; the error names the policies.
@@ -122,7 +132,9 @@ A configuration that a policy still lists cannot be deleted; the error names the
 ### 4.1 What the agent gets
 
 The server expands the list into a policy section (capability `configurations`; per-type capabilities such as
-`config.wifi`, so a type an agent does not know is never sent and shows as "Needs a newer agent"):
+`config.wifi`, so a type an agent does not know is never sent and shows as "Needs a newer agent"), one item per part
+(`id` the part's, `configuration_id` its bundle's, `revision` the bundle's; section 16 of the protocol has the exact
+shape):
 
 ```json
 "configurations": {
@@ -261,13 +273,13 @@ settings.
   one, it asks over the live connection:
 
   ```json
-  { "type": "config_secret_request", "id": "<uuid>", "configuration_id": 7, "secret_version": 2 }
-  { "type": "config_secret", "id": "<uuid>", "configuration_id": 7, "secret_version": 2, "values": { "password": "..." } }
+  { "type": "config_secret_request", "id": "<uuid>", "item_id": 71, "secret_version": 2 }
+  { "type": "config_secret", "id": "<uuid>", "item_id": 71, "secret_version": 2, "values": { "password": "..." } }
   ```
 
-  The server answers only when the device is approved, the configuration is in its effective list right now (not
+  The server answers only when the device is approved, the part (`item_id`) is in its effective list right now (not
   skipped for that key), the type needs that secret, and `secret_version` is current; at most 10 requests per device
-  and configuration per hour. The agent holds the value in a zeroizing type with a redacted `Debug`, uses it, and
+  and part per hour. The agent holds the value in a zeroizing type with a redacted `Debug`, uses it, and
   drops it. It never writes it down: to check later that a Wi-Fi profile still has the right password, it keeps a
   keyed hash (HMAC with a random key of its own, in the ledger) of what it set, so the ledger reveals nothing.
 - **What Windows does with them.** A Wi-Fi password pushed to a device is stored by Windows and readable by any
@@ -384,7 +396,8 @@ it is not in any stage.
 - **List page, health first.** A problem strip on top ("2 configurations are failing on 5 devices"), then the list:
   name, type icon, clients, used by N policies, and a status bar of device counts (applied, waiting, failed). Failing
   ones sort first.
-- **New configuration.** A grid of types (icon, one line each). Picking one opens its form, built from the policy
+- **New configuration.** A name, then parts added from a grid of types (icon, one line each), one section per part
+  in the editor. Each part's form is built from the policy
   editor's setting components (`frame.tsx`); secret fields use `SecretInput`. Saving lands on the configuration's
   page with **Add to policy...** right there.
 - **Configuration page.** Tabs: Settings, Devices (state per device, filter to failing or waiting, detail text,
@@ -392,7 +405,8 @@ it is not in any stage.
   **Try on one device** adds it as a device override.
 - **Policy editor.** One new section, "Configurations": an ordered list with an Add picker, the inherited ones shown
   with their source, and a switch to cancel an inherited one. No per-type sections are added.
-- **Device page.** A **Configurations** tab with a count and an alert dot: each configuration with its state,
+- **Device page.** A **Configurations** tab with a count and an alert dot: one row per configuration with its worst
+  part's state, expandable per part,
   detail, the policy it came from, per-user rows for user scope, Retry, and "Not on this device". Failing ones also
   appear in the Overview's health issues with an "Open" action, and the Settings tab's "Folder and policies" lists
   configurations with their source like other sections.

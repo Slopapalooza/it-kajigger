@@ -1,8 +1,8 @@
 package rmm
 
-// Configurations (docs/api/rmm.md "Configurations", docs/plans/configurations.md): Windows settings a technician
-// defines once and policies apply. Each has a type (configurations_types.go), settings, sealed secrets that are never
-// returned, numbered revisions, and a scope of clients. The agent side is configurations_agent.go and section 16 of
+// Configurations (docs/api/rmm.md "Configurations", docs/plans/configurations.md): named bundles of Windows settings a
+// technician defines once and policies apply. A bundle holds parts of different types (configurations_types.go), each
+// with settings and sealed secrets that are never returned; the bundle has numbered revisions and a scope of clients. The agent side is configurations_agent.go and section 16 of
 // docs/agent-protocol.md.
 
 import (
@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"slices"
 	"sort"
@@ -76,48 +77,73 @@ func (m *module) cfgVisible(r *http.Request, id int64) error {
 
 // ---------------------------------------------------------------- reading
 
-// cfgCountsSQL counts a configuration's device reports, limited to the technician's clients (deviceCond).
+// cfgWorstSQL ranks a device's reports for one configuration by its worst part: 3 failed, 2 waiting (including a part
+// applied at an older revision), 1 applied, 0 other.
+const cfgWorstSQL = `max(case when dc.state = 'failed' then 3
+		when dc.state in ('waiting_sign_in', 'waiting_secret', 'removing') or dc.state = 'applied' and dc.revision < c.revision then 2
+		when dc.state = 'applied' then 1 else 0 end)`
+
+// cfgCountsSQL counts a configuration's devices by their worst part, limited to the technician's clients (deviceCond).
 func cfgCountsSQL(deviceCond string) string {
-	return `(select jsonb_build_object(
-		'applied', count(*) filter (where dc.state = 'applied' and dc.revision >= c.revision),
-		'waiting', count(*) filter (where dc.state in ('waiting_sign_in', 'waiting_secret', 'removing') or dc.state = 'applied' and dc.revision < c.revision),
-		'failed', count(*) filter (where dc.state = 'failed'),
-		'other', count(*) filter (where dc.state = 'not_applicable'))
-		from device_configurations dc join devices d on d.id = dc.device_id where dc.configuration_id = c.id and ` + deviceCond + `)`
+	return `(select jsonb_build_object('applied', count(*) filter (where w.g = 1), 'waiting', count(*) filter (where w.g = 2),
+			'failed', count(*) filter (where w.g = 3), 'other', count(*) filter (where w.g = 0))
+		from (select ` + cfgWorstSQL + ` as g from device_configurations dc join devices d on d.id = dc.device_id
+			where dc.configuration_id = c.id and ` + deviceCond + ` group by dc.device_id) w)`
 }
 
 func cfgSelect(deviceCond string) string {
-	return `select c.id, c.name, c.description, c.type, c.all_clients, c.device_class, c.settings::text as settings_text,
-	c.secrets_enc is not null as secrets_stored, c.secret_version, c.revision, c.created_at, c.updated_at,
+	return `select c.id, c.name, c.description, c.all_clients, c.device_class, c.revision, c.created_at, c.updated_at,
 	(select u.name from users u where u.id = c.created_by) as created_by_name,
 	(select u.name from users u where u.id = c.updated_by) as updated_by_name,
 	coalesce((select jsonb_agg(jsonb_build_object('id', cl.id, 'name', cl.name) order by lower(cl.name)) from configuration_clients cc
 		join clients cl on cl.id = cc.client_id where cc.configuration_id = c.id), '[]'::jsonb) as clients,
+	coalesce((select jsonb_agg(jsonb_build_object('id', p.id, 'type', p.type, 'settings', p.settings, 'secret_version', p.secret_version,
+		'secrets_stored', p.secrets_enc is not null) order by p.position, p.id) from configuration_parts p where p.configuration_id = c.id),
+		'[]'::jsonb)::text as parts_text,
 	` + cfgCountsSQL(deviceCond) + ` as devices
 	from configurations c`
+}
+
+// shapePart gives a stored part its API shape: settings, its label, and which secrets are stored (never their values).
+func shapePart(id int64, typ string, settings map[string]any, secretVersion int, stored bool) map[string]any {
+	fields := []string{}
+	has := map[string]bool{}
+	scope := ""
+	if t := cfgTypes[typ]; t != nil {
+		scope = t.Scope
+		fields = append(fields, t.Secrets...)
+		// Every type has at most one secret, so "a secret is stored" is "this one is stored".
+		for _, f := range t.Secrets {
+			has[f] = stored
+		}
+	}
+	return map[string]any{"id": id, "type": typ, "label": partLabel(typ, settings), "scope": scope, "settings": settings,
+		"secret_fields": fields, "has_secrets": has, "secret_version": secretVersion}
 }
 
 // shapeCfgRow turns a selected row into its API shape.
 func shapeCfgRow(row map[string]any, uses map[int64][]cfgUse) {
 	id, _ := row["id"].(int64)
-	text, _ := row["settings_text"].(string)
-	delete(row, "settings_text")
-	row["settings"] = decodeSettings([]byte(text))
-	typ, _ := row["type"].(string)
-	stored := row["secrets_stored"] == true
-	delete(row, "secrets_stored")
-	fields := []string{}
-	has := map[string]bool{}
-	if t := cfgTypes[typ]; t != nil {
-		row["scope"] = t.Scope
-		fields = append(fields, t.Secrets...)
-		// Every stage 1 type has at most one secret, so "a secret is stored" is "this one is stored".
-		for _, f := range t.Secrets {
-			has[f] = stored
+	text, _ := row["parts_text"].(string)
+	delete(row, "parts_text")
+	var stored []struct {
+		ID            int64           `json:"id"`
+		Type          string          `json:"type"`
+		Settings      json.RawMessage `json:"settings"`
+		SecretVersion int             `json:"secret_version"`
+		SecretsStored bool            `json:"secrets_stored"`
+	}
+	_ = json.Unmarshal([]byte(text), &stored)
+	parts := []map[string]any{}
+	types := []string{}
+	for _, p := range stored {
+		parts = append(parts, shapePart(p.ID, p.Type, decodeSettings(p.Settings), p.SecretVersion, p.SecretsStored))
+		if !slices.Contains(types, p.Type) {
+			types = append(types, p.Type)
 		}
 	}
-	row["secret_fields"] = fields
-	row["has_secrets"] = has
+	row["parts"] = parts
+	row["types"] = types
 	n := 0
 	for _, u := range uses[id] {
 		if !u.Disabled {
@@ -172,7 +198,8 @@ func (m *module) cfgUses(ctx context.Context) (map[int64][]cfgUse, error) {
 	return out, rows.Err()
 }
 
-var cfgSorts = map[string]string{"name": "lower(c.name)", "type": "c.type", "updated_at": "c.updated_at"}
+var cfgSorts = map[string]string{"name": "lower(c.name)", "updated_at": "c.updated_at",
+	"type": "(select p.type from configuration_parts p where p.configuration_id = c.id order by p.position, p.id limit 1)"}
 
 // GET /rmm/configurations
 func (m *module) listConfigurations(w http.ResponseWriter, r *http.Request) error {
@@ -185,7 +212,7 @@ func (m *module) listConfigurations(w http.ResponseWriter, r *http.Request) erro
 	}
 	if t := q.Get("type"); t != "" {
 		args = append(args, t)
-		conds = append(conds, fmt.Sprintf("c.type = $%d", len(args)))
+		conds = append(conds, fmt.Sprintf("exists(select 1 from configuration_parts p where p.configuration_id = c.id and p.type = $%d)", len(args)))
 	}
 	if v := q.Get("client_id"); v != "" {
 		cid, err := strconv.ParseInt(v, 10, 64)
@@ -199,7 +226,7 @@ func (m *module) listConfigurations(w http.ResponseWriter, r *http.Request) erro
 	// filters on failing devices.
 	countArgs := len(args)
 	deviceCond := access.FilterArgs(r, "d.client_id", &args, false)
-	failedExpr := `(select count(*) from device_configurations dc join devices d on d.id = dc.device_id where dc.configuration_id = c.id
+	failedExpr := `(select count(distinct dc.device_id) from device_configurations dc join devices d on d.id = dc.device_id where dc.configuration_id = c.id
 		and dc.state = 'failed' and ` + deviceCond + `)`
 	switch q.Get("state") {
 	case "":
@@ -333,44 +360,78 @@ func (m *module) cfgOverrides(r *http.Request, id int64) ([]map[string]any, erro
 
 // ---------------------------------------------------------------- create, change, delete
 
+// cfgMaxParts is how many parts one configuration may hold.
+const cfgMaxParts = 50
+
+// cfgPartInput is a part as a request gives it: id for a part the configuration has, none for a new one.
+type cfgPartInput struct {
+	ID       *int64             `json:"id"`
+	Type     string             `json:"type"`
+	Settings json.RawMessage    `json:"settings"`
+	Secrets  map[string]*string `json:"secrets"`
+}
+
 type cfgInput struct {
-	Name        *string            `json:"name"`
-	Description *string            `json:"description"`
-	Type        *string            `json:"type"`
-	AllClients  *bool              `json:"all_clients"`
-	ClientIDs   *[]int64           `json:"client_ids"`
-	DeviceClass *string            `json:"device_class"`
-	Settings    json.RawMessage    `json:"settings"`
-	Secrets     map[string]*string `json:"secrets"`
-	Note        *string            `json:"note"`
+	Name        *string         `json:"name"`
+	Description *string         `json:"description"`
+	AllClients  *bool           `json:"all_clients"`
+	ClientIDs   *[]int64        `json:"client_ids"`
+	DeviceClass *string         `json:"device_class"`
+	Parts       *[]cfgPartInput `json:"parts"`
+	Note        *string         `json:"note"`
 }
 
-// cfgState is a configuration's settings while a change is checked.
+// cfgPart is a part of a configuration while a change is checked. ID 0 is a part not stored yet.
+type cfgPart struct {
+	ID            int64
+	Type          string
+	Settings      map[string]any
+	Secrets       map[string]string
+	SecretVersion int
+	SecretChanged bool // its secrets differ from what is stored (or it is new with secrets)
+}
+
+func (p *cfgPart) label() string { return partLabel(p.Type, p.Settings) }
+
+// cfgState is a configuration while a change is checked.
 type cfgState struct {
-	Name, Description, Type, DeviceClass string
-	AllClients                           bool
-	ClientIDs                            []int64
-	Settings                             map[string]any
-	Secrets                              map[string]string
-	Revision, SecretVersion              int
+	Name, Description, DeviceClass string
+	AllClients                     bool
+	ClientIDs                      []int64
+	Parts                          []cfgPart
+	Revision                       int
 }
 
-// apply copies what the input sets onto s, checks the result, and reports whether settings or secrets changed.
-func (in *cfgInput) apply(s *cfgState) (settingsChanged, secretsChanged bool, err error) {
+// clone copies s deeply enough for apply to change the copy.
+func (s *cfgState) clone() cfgState {
+	next := *s
+	next.ClientIDs = slices.Clone(s.ClientIDs)
+	next.Parts = make([]cfgPart, len(s.Parts))
+	for i, p := range s.Parts {
+		p.Secrets = maps.Clone(p.Secrets)
+		p.SecretChanged = false
+		next.Parts[i] = p
+	}
+	return next
+}
+
+// apply copies what the input sets onto s, checks the result, and reports whether the parts changed (settings,
+// secrets, parts added, removed, or moved).
+func (in *cfgInput) apply(s *cfgState) (partsChanged bool, err error) {
 	if in.Name != nil {
 		s.Name = strings.TrimSpace(*in.Name)
 	}
 	if s.Name == "" {
-		return false, false, httpx.BadRequest("name is required")
+		return false, httpx.BadRequest("name is required")
 	}
 	if utf8Len(s.Name) > 200 || hasControl(s.Name) {
-		return false, false, httpx.BadRequest("name: at most 200 characters, on one line")
+		return false, httpx.BadRequest("name: at most 200 characters, on one line")
 	}
 	if in.Description != nil {
 		s.Description = strings.TrimSpace(*in.Description)
 	}
 	if utf8Len(s.Description) > 2000 {
-		return false, false, httpx.BadRequest("description: at most 2,000 characters")
+		return false, httpx.BadRequest("description: at most 2,000 characters")
 	}
 	if in.AllClients != nil {
 		s.AllClients = *in.AllClients
@@ -381,7 +442,7 @@ func (in *cfgInput) apply(s *cfgState) (settingsChanged, secretsChanged bool, er
 	if s.AllClients {
 		s.ClientIDs = nil
 	} else if len(s.ClientIDs) == 0 {
-		return false, false, httpx.BadRequest("choose the clients this configuration is available to, or all clients")
+		return false, httpx.BadRequest("choose the clients this configuration is available to, or all clients")
 	}
 	if in.DeviceClass != nil {
 		s.DeviceClass = *in.DeviceClass
@@ -390,48 +451,133 @@ func (in *cfgInput) apply(s *cfgState) (settingsChanged, secretsChanged bool, er
 		s.DeviceClass = "workstation"
 	}
 	if s.DeviceClass != "workstation" && s.DeviceClass != "server" && s.DeviceClass != "all" {
-		return false, false, httpx.BadRequest("device_class must be workstation, server, or all")
+		return false, httpx.BadRequest("device_class must be workstation, server, or all")
 	}
-	t := cfgTypes[s.Type]
-	if t == nil {
-		return false, false, httpx.BadRequest("type must be one of " + strings.Join(cfgTypeNames(), ", "))
-	}
-	if len(in.Settings) > 0 {
-		settings, err := normalizeSettings(t, in.Settings)
-		if err != nil {
-			return false, false, httpx.BadRequest(err.Error())
+	if in.Parts == nil {
+		if len(s.Parts) == 0 {
+			return false, httpx.BadRequest("parts: a configuration holds at least one part")
 		}
-		before, _ := json.Marshal(s.Settings)
-		after, _ := json.Marshal(settings)
-		settingsChanged = string(before) != string(after)
-		s.Settings = settings
-	} else if s.Settings == nil {
-		return false, false, httpx.BadRequest("settings: required")
+		return false, nil
 	}
-	next := map[string]string{}
-	for k, v := range s.Secrets {
-		next[k] = v
+	parts, err := applyParts(s.Parts, *in.Parts)
+	if err != nil {
+		return false, err
 	}
-	for k, v := range in.Secrets {
-		if !slices.Contains(t.Secrets, k) {
-			return false, false, httpx.BadRequest(fmt.Sprintf("secrets.%s: a %s has no such secret", k, t.Label))
-		}
-		if v != nil && *v != "" {
-			next[k] = *v
+	partsChanged = len(parts) != len(s.Parts)
+	for i := range parts {
+		if parts[i].SecretChanged || i >= len(s.Parts) || !samePart(&s.Parts[i], &parts[i]) {
+			partsChanged = true
 		}
 	}
-	if t.checkSecrets != nil {
-		if err := t.checkSecrets(s.Settings, next); err != nil {
-			return false, false, httpx.BadRequest(err.Error())
+	s.Parts = parts
+	return partsChanged, nil
+}
+
+// samePart reports whether two parts are the same part with the same settings.
+func samePart(a, b *cfgPart) bool {
+	if a.ID != b.ID || a.Type != b.Type {
+		return false
+	}
+	x, _ := json.Marshal(a.Settings)
+	y, _ := json.Marshal(b.Settings)
+	return string(x) == string(y)
+}
+
+// applyParts builds a configuration's new parts list from the current one and the list a request gives: a part with a
+// known id keeps its stored secrets unless the request gives new ones; a part without an id is new; a part left out
+// is removed.
+func applyParts(cur []cfgPart, in []cfgPartInput) ([]cfgPart, error) {
+	if len(in) == 0 || len(in) > cfgMaxParts {
+		return nil, httpx.BadRequest(fmt.Sprintf("parts: a configuration holds 1 to %d parts", cfgMaxParts))
+	}
+	byID := map[int64]*cfgPart{}
+	for i := range cur {
+		byID[cur[i].ID] = &cur[i]
+	}
+	seen := map[int64]bool{}
+	out := make([]cfgPart, 0, len(in))
+	for i, pi := range in {
+		at := fmt.Sprintf("parts[%d]", i)
+		p := cfgPart{Type: pi.Type, Secrets: map[string]string{}}
+		var old *cfgPart
+		if pi.ID != nil {
+			old = byID[*pi.ID]
+			if old == nil {
+				return nil, httpx.BadRequest(fmt.Sprintf("%s.id: this configuration has no part %d; leave id out for a new part", at, *pi.ID))
+			}
+			if seen[old.ID] {
+				return nil, httpx.BadRequest(fmt.Sprintf("%s.id: part %d is listed twice", at, old.ID))
+			}
+			seen[old.ID] = true
+			if p.Type == "" {
+				p.Type = old.Type
+			}
+			if p.Type != old.Type {
+				return nil, httpx.BadRequest(fmt.Sprintf("%s.type: a part's type cannot change; remove the part and add a new one", at))
+			}
+			p.ID, p.Settings, p.SecretVersion = old.ID, old.Settings, old.SecretVersion
+			p.Secrets = maps.Clone(old.Secrets)
+			if p.Secrets == nil {
+				p.Secrets = map[string]string{}
+			}
+		}
+		t := cfgTypes[p.Type]
+		if t == nil {
+			return nil, httpx.BadRequest(fmt.Sprintf("%s.type must be one of %s", at, strings.Join(cfgTypeNames(), ", ")))
+		}
+		if len(pi.Settings) > 0 {
+			settings, err := normalizeSettings(t, pi.Settings)
+			if err != nil {
+				return nil, httpx.BadRequest(at + "." + err.Error())
+			}
+			p.Settings = settings
+		} else if old == nil {
+			return nil, httpx.BadRequest(at + ".settings: required")
+		}
+		next := maps.Clone(p.Secrets)
+		for k, v := range pi.Secrets {
+			if !slices.Contains(t.Secrets, k) {
+				return nil, httpx.BadRequest(fmt.Sprintf("%s.secrets.%s: a %s has no such secret", at, k, t.Label))
+			}
+			if v != nil && *v != "" {
+				next[k] = *v
+			}
+		}
+		if t.checkSecrets != nil {
+			if err := t.checkSecrets(p.Settings, next); err != nil {
+				return nil, httpx.BadRequest(at + "." + err.Error())
+			}
+		}
+		// A Wi-Fi network that became open keeps no password.
+		if p.Type == "wifi" && p.Settings["security"] == "open" {
+			next = map[string]string{}
+		}
+		if !mapsEqual(p.Secrets, next) {
+			p.SecretChanged = true
+			p.SecretVersion++
+		}
+		p.Secrets = next
+		out = append(out, p)
+	}
+	// One part per type unless the type allows several, and no conflict key twice in one configuration.
+	firstOf := map[string]int{}
+	claimed := map[string]int{}
+	for i := range out {
+		p := &out[i]
+		if j, ok := firstOf[p.Type]; ok && !cfgTypes[p.Type].Multiple {
+			return nil, httpx.BadRequest(fmt.Sprintf("parts[%d] and parts[%d] are both %s; a configuration holds one", j, i, cfgTypes[p.Type].Label))
+		} else if !ok {
+			firstOf[p.Type] = i
+		}
+		for _, k := range conflictKeys(p.Type, p.Settings) {
+			lk := strings.ToLower(k)
+			if j, ok := claimed[lk]; ok {
+				return nil, httpx.BadRequest(fmt.Sprintf("parts[%d] (%s) and parts[%d] (%s) both set %s", j, out[j].label(), i, p.label(), k))
+			}
+			claimed[lk] = i
 		}
 	}
-	// A Wi-Fi network that became open keeps no password.
-	if s.Type == "wifi" && s.Settings["security"] == "open" {
-		next = map[string]string{}
-	}
-	secretsChanged = !mapsEqual(s.Secrets, next)
-	s.Secrets = next
-	return settingsChanged, secretsChanged, nil
+	return out, nil
 }
 
 func utf8Len(s string) int { return len([]rune(s)) }
@@ -448,31 +594,81 @@ func mapsEqual(a, b map[string]string) bool {
 	return true
 }
 
-// loadCfgState reads a configuration with its secrets opened; with lock, the row stays locked for the transaction.
+// loadCfgState reads a configuration with its parts' secrets opened; with lock, the row stays locked for the transaction.
 func (m *module) loadCfgState(ctx context.Context, q pgx.Tx, id int64, lock bool) (*cfgState, error) {
-	sql := `select name, description, type, device_class, all_clients, settings::text, secrets_enc, revision, secret_version,
+	sql := `select name, description, device_class, all_clients, revision,
 		coalesce((select array_agg(client_id order by client_id) from configuration_clients where configuration_id = c.id), '{}')
 		from configurations c where id = $1`
 	if lock {
 		sql += " for update"
 	}
 	var s cfgState
-	var settings string
-	var enc []byte
-	if err := q.QueryRow(ctx, sql, id).Scan(&s.Name, &s.Description, &s.Type, &s.DeviceClass, &s.AllClients, &settings, &enc,
-		&s.Revision, &s.SecretVersion, &s.ClientIDs); err != nil {
+	if err := q.QueryRow(ctx, sql, id).Scan(&s.Name, &s.Description, &s.DeviceClass, &s.AllClients, &s.Revision, &s.ClientIDs); err != nil {
 		return nil, notFoundErr(err, "configuration")
 	}
-	s.Settings = decodeSettings([]byte(settings))
-	secrets, err := m.openConfigSecrets(enc)
+	rows, err := q.Query(ctx, `select id, type, settings::text, secrets_enc, secret_version from configuration_parts
+		where configuration_id = $1 order by position, id`, id)
 	if err != nil {
-		return nil, fmt.Errorf("open the configuration's secrets: %w", err)
+		return nil, err
 	}
-	if secrets == nil {
-		secrets = map[string]string{}
+	defer rows.Close()
+	for rows.Next() {
+		var p cfgPart
+		var settings string
+		var enc []byte
+		if err := rows.Scan(&p.ID, &p.Type, &settings, &enc, &p.SecretVersion); err != nil {
+			return nil, err
+		}
+		p.Settings = decodeSettings([]byte(settings))
+		secrets, err := m.openConfigSecrets(enc)
+		if err != nil {
+			return nil, fmt.Errorf("open the secrets of configuration part %d: %w", p.ID, err)
+		}
+		if secrets == nil {
+			secrets = map[string]string{}
+		}
+		p.Secrets = secrets
+		s.Parts = append(s.Parts, p)
 	}
-	s.Secrets = secrets
-	return &s, nil
+	return &s, rows.Err()
+}
+
+// saveParts stores a configuration's parts: removes the parts left out, updates the others in their new places, and
+// inserts the new ones, giving them their ids (never one used before).
+func (m *module) saveParts(ctx context.Context, tx pgx.Tx, id int64, parts []cfgPart) error {
+	kept := []int64{}
+	for _, p := range parts {
+		if p.ID > 0 {
+			kept = append(kept, p.ID)
+		}
+	}
+	if _, err := tx.Exec(ctx, `delete from configuration_parts where configuration_id = $1 and not (id = any($2))`, id, kept); err != nil {
+		return err
+	}
+	for i := range parts {
+		p := &parts[i]
+		var enc []byte
+		if p.SecretChanged || p.ID == 0 {
+			var err error
+			if enc, err = m.sealConfigSecrets(p.Secrets); err != nil {
+				return err
+			}
+		}
+		b, _ := json.Marshal(p.Settings)
+		if p.ID > 0 {
+			if _, err := tx.Exec(ctx, `update configuration_parts set position = $3, settings = $4::text::jsonb,
+					secrets_enc = case when $5 then $6 else secrets_enc end, secret_version = $7, updated_at = now()
+				where id = $1 and configuration_id = $2`, p.ID, id, i, string(b), p.SecretChanged, enc, p.SecretVersion); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := tx.QueryRow(ctx, `insert into configuration_parts(configuration_id, position, type, settings, secrets_enc, secret_version)
+			values($1, $2, $3, $4::text::jsonb, $5, $6) returning id`, id, i, p.Type, string(b), enc, p.SecretVersion).Scan(&p.ID); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func cfgWriteError(err error, name string) error {
@@ -494,11 +690,24 @@ func setCfgClients(ctx context.Context, tx pgx.Tx, id int64, clients []int64) er
 	return err
 }
 
-// saveRevision records a revision's settings and keeps the newest cfgRevisionsKept.
-func saveRevision(ctx context.Context, tx pgx.Tx, id int64, s *cfgState, secretChanged bool, note string, userID int64) error {
-	b, _ := json.Marshal(s.Settings)
-	if _, err := tx.Exec(ctx, `insert into configuration_revisions(configuration_id, revision, settings, secret_changed, note, changed_by)
-		values($1, $2, $3::text::jsonb, $4, $5, nullif($6, 0))`, id, s.Revision, string(b), secretChanged, cutRunes(note, 500), userID); err != nil {
+// cfgRevisionPart is a part as a revision keeps it: settings only, never secrets.
+type cfgRevisionPart struct {
+	ID            int64           `json:"id"`
+	Type          string          `json:"type"`
+	Settings      json.RawMessage `json:"settings"`
+	SecretChanged bool            `json:"secret_changed"`
+}
+
+// saveRevision records a revision's parts (after saveParts gave new parts their ids) and keeps the newest cfgRevisionsKept.
+func saveRevision(ctx context.Context, tx pgx.Tx, id int64, s *cfgState, note string, userID int64) error {
+	parts := make([]cfgRevisionPart, len(s.Parts))
+	for i, p := range s.Parts {
+		b, _ := json.Marshal(p.Settings)
+		parts[i] = cfgRevisionPart{ID: p.ID, Type: p.Type, Settings: b, SecretChanged: p.SecretChanged}
+	}
+	b, _ := json.Marshal(parts)
+	if _, err := tx.Exec(ctx, `insert into configuration_revisions(configuration_id, revision, parts, note, changed_by)
+		values($1, $2, $3::text::jsonb, $4, nullif($5, 0))`, id, s.Revision, string(b), cutRunes(note, 500), userID); err != nil {
 		return err
 	}
 	_, err := tx.Exec(ctx, `delete from configuration_revisions where configuration_id = $1 and revision <= $2`, id, s.Revision-cfgRevisionsKept)
@@ -520,6 +729,20 @@ func cfgAuditClient(s *cfgState) int64 {
 	return 0
 }
 
+// partList names parts for people: "Wi-Fi network Office, Chrome and Edge".
+func partList(parts []cfgPart) string {
+	names := make([]string, len(parts))
+	for i := range parts {
+		p := &parts[i]
+		if p.Type == "wifi" {
+			names[i] = "Wi-Fi network " + p.label()
+		} else {
+			names[i] = p.label()
+		}
+	}
+	return strings.Join(names, ", ")
+}
+
 // POST /rmm/configurations
 func (m *module) createConfiguration(w http.ResponseWriter, r *http.Request) error {
 	ctx := r.Context()
@@ -527,44 +750,35 @@ func (m *module) createConfiguration(w http.ResponseWriter, r *http.Request) err
 	if err := httpx.Decode(r, &in); err != nil {
 		return err
 	}
-	if in.Type == nil {
-		return httpx.BadRequest("type must be one of " + strings.Join(cfgTypeNames(), ", "))
-	}
-	s := &cfgState{Type: *in.Type, Secrets: map[string]string{}}
-	if _, _, err := in.apply(s); err != nil {
+	s := &cfgState{}
+	if _, err := in.apply(s); err != nil {
 		return err
 	}
 	if err := m.checkClientsExist(ctx, s.ClientIDs); err != nil {
 		return err
 	}
-	enc, err := m.sealConfigSecrets(s.Secrets)
-	if err != nil {
-		return err
-	}
-	if enc != nil {
-		s.SecretVersion = 1
-	}
 	s.Revision = 1
 	uid := userIDOf(r)
 	var id int64
-	err = pgx.BeginFunc(ctx, m.a.DB, func(tx pgx.Tx) error {
-		b, _ := json.Marshal(s.Settings)
-		if err := tx.QueryRow(ctx, `insert into configurations(name, description, type, all_clients, device_class, settings, secrets_enc, secret_version,
-				revision, created_by, updated_by)
-			values($1, $2, $3, $4, $5, $6::text::jsonb, $7, $8, 1, nullif($9, 0), nullif($9, 0)) returning id`,
-			s.Name, s.Description, s.Type, s.AllClients, s.DeviceClass, string(b), enc, s.SecretVersion, uid).Scan(&id); err != nil {
+	err := pgx.BeginFunc(ctx, m.a.DB, func(tx pgx.Tx) error {
+		if err := tx.QueryRow(ctx, `insert into configurations(name, description, all_clients, device_class, revision, created_by, updated_by)
+			values($1, $2, $3, $4, 1, nullif($5, 0), nullif($5, 0)) returning id`,
+			s.Name, s.Description, s.AllClients, s.DeviceClass, uid).Scan(&id); err != nil {
 			return cfgWriteError(err, s.Name)
 		}
 		if err := setCfgClients(ctx, tx, id, s.ClientIDs); err != nil {
 			return err
 		}
-		return saveRevision(ctx, tx, id, s, enc != nil, deref(in.Note), uid)
+		if err := m.saveParts(ctx, tx, id, s.Parts); err != nil {
+			return err
+		}
+		return saveRevision(ctx, tx, id, s, deref(in.Note), uid)
 	})
 	if err != nil {
 		return err
 	}
-	m.a.Audit(r, "create", "configuration", id, cfgAuditClient(s), fmt.Sprintf("Created the %s configuration %s for %s",
-		cfgTypes[s.Type].Label, s.Name, m.describeScope(ctx, s.AllClients, s.ClientIDs)))
+	m.a.Audit(r, "create", "configuration", id, cfgAuditClient(s), fmt.Sprintf("Created the configuration %s (%s) for %s",
+		s.Name, partList(s.Parts), m.describeScope(ctx, s.AllClients, s.ClientIDs)))
 	row, err := m.cfgRow(r, id)
 	if err != nil {
 		return err
@@ -574,7 +788,7 @@ func (m *module) createConfiguration(w http.ResponseWriter, r *http.Request) err
 }
 
 // describeCfgChanges says what a change did, for the audit log (secrets only as "changed").
-func (m *module) describeCfgChanges(ctx context.Context, a, b *cfgState, settingsChanged, secretsChanged bool) string {
+func (m *module) describeCfgChanges(ctx context.Context, a, b *cfgState) string {
 	var parts []string
 	if a.Name != b.Name {
 		parts = append(parts, fmt.Sprintf("renamed from %s", a.Name))
@@ -588,31 +802,57 @@ func (m *module) describeCfgChanges(ctx context.Context, a, b *cfgState, setting
 	if a.DeviceClass != b.DeviceClass {
 		parts = append(parts, fmt.Sprintf("devices: %s -> %s", a.DeviceClass, b.DeviceClass))
 	}
-	if settingsChanged {
+	before := map[int64]*cfgPart{}
+	for i := range a.Parts {
+		before[a.Parts[i].ID] = &a.Parts[i]
+	}
+	after := map[int64]bool{}
+	var added, removed []cfgPart
+	for i := range b.Parts {
+		p := &b.Parts[i]
+		after[p.ID] = true
+		old := before[p.ID]
+		if old == nil {
+			added = append(added, *p)
+			continue
+		}
 		var changed []string
 		keys := map[string]bool{}
-		for k := range a.Settings {
+		for k := range old.Settings {
 			keys[k] = true
 		}
-		for k := range b.Settings {
+		for k := range p.Settings {
 			keys[k] = true
 		}
 		for k := range keys {
-			x, _ := json.Marshal(a.Settings[k])
-			y, _ := json.Marshal(b.Settings[k])
+			x, _ := json.Marshal(old.Settings[k])
+			y, _ := json.Marshal(p.Settings[k])
 			if string(x) != string(y) {
 				changed = append(changed, k)
 			}
 		}
 		sort.Strings(changed)
-		parts = append(parts, "settings changed ("+strings.Join(changed, ", ")+")")
-	}
-	if secretsChanged {
-		if len(b.Secrets) == 0 {
-			parts = append(parts, "stored password removed")
-		} else {
-			parts = append(parts, "password changed")
+		if len(changed) > 0 {
+			parts = append(parts, fmt.Sprintf("%s: settings changed (%s)", partList([]cfgPart{*old}), strings.Join(changed, ", ")))
 		}
+		if p.SecretChanged {
+			if len(p.Secrets) == 0 {
+				parts = append(parts, partList([]cfgPart{*p})+": stored password removed")
+			} else {
+				parts = append(parts, partList([]cfgPart{*p})+": password changed")
+			}
+		}
+	}
+	for _, p := range a.Parts {
+		if !after[p.ID] {
+			removed = append(removed, p)
+		}
+	}
+	if len(added) > 0 {
+		parts = append(parts, "added "+partList(added))
+	}
+	if len(removed) > 0 {
+		parts = append(parts, "removed "+partList(removed))
 	}
 	if len(parts) == 0 {
 		return "no change"
@@ -641,47 +881,33 @@ func (m *module) updateConfiguration(w http.ResponseWriter, r *http.Request) err
 	}
 	uid := userIDOf(r)
 	var before, after *cfgState
-	var settingsChanged, secretsChanged bool
 	err = pgx.BeginFunc(ctx, m.a.DB, func(tx pgx.Tx) error {
 		cur, err := m.loadCfgState(ctx, tx, id, true)
 		if err != nil {
 			return err
 		}
-		if in.Type != nil && *in.Type != cur.Type {
-			return httpx.BadRequest("type cannot change; create a new configuration instead")
-		}
 		before = cur
-		next := *cur
-		next.Secrets = map[string]string{}
-		for k, v := range cur.Secrets {
-			next.Secrets[k] = v
-		}
-		next.ClientIDs = slices.Clone(cur.ClientIDs)
-		if settingsChanged, secretsChanged, err = in.apply(&next); err != nil {
+		next := cur.clone()
+		changed, err := in.apply(&next)
+		if err != nil {
 			return err
 		}
-		var enc []byte
-		if secretsChanged {
-			if enc, err = m.sealConfigSecrets(next.Secrets); err != nil {
-				return err
-			}
-			next.SecretVersion++
-		}
-		if settingsChanged || secretsChanged {
+		if changed {
 			next.Revision++
 		}
-		b, _ := json.Marshal(next.Settings)
-		if _, err := tx.Exec(ctx, `update configurations set name = $2, description = $3, all_clients = $4, device_class = $5, settings = $6::text::jsonb,
-				secrets_enc = case when $7 then $8 else secrets_enc end, secret_version = $9, revision = $10, updated_by = nullif($11, 0), updated_at = now()
-			where id = $1`, id, next.Name, next.Description, next.AllClients, next.DeviceClass, string(b), secretsChanged, enc,
-			next.SecretVersion, next.Revision, uid); err != nil {
+		if _, err := tx.Exec(ctx, `update configurations set name = $2, description = $3, all_clients = $4, device_class = $5, revision = $6,
+				updated_by = nullif($7, 0), updated_at = now()
+			where id = $1`, id, next.Name, next.Description, next.AllClients, next.DeviceClass, next.Revision, uid); err != nil {
 			return cfgWriteError(err, next.Name)
 		}
 		if err := setCfgClients(ctx, tx, id, next.ClientIDs); err != nil {
 			return err
 		}
-		if settingsChanged || secretsChanged {
-			if err := saveRevision(ctx, tx, id, &next, secretsChanged, deref(in.Note), uid); err != nil {
+		if changed {
+			if err := m.saveParts(ctx, tx, id, next.Parts); err != nil {
+				return err
+			}
+			if err := saveRevision(ctx, tx, id, &next, deref(in.Note), uid); err != nil {
 				return err
 			}
 		}
@@ -692,7 +918,7 @@ func (m *module) updateConfiguration(w http.ResponseWriter, r *http.Request) err
 		return err
 	}
 	m.a.Audit(r, "update", "configuration", id, cfgAuditClient(after), "Changed the configuration "+after.Name+": "+
-		m.describeCfgChanges(ctx, before, after, settingsChanged, secretsChanged))
+		m.describeCfgChanges(ctx, before, after))
 	m.policies.clear()
 	m.refreshPolicies()
 	row, err := m.cfgRow(r, id)
@@ -763,22 +989,36 @@ func (m *module) configurationRevisions(w http.ResponseWriter, r *http.Request) 
 	if err := m.cfgVisible(r, id); err != nil {
 		return err
 	}
-	rows, err := m.a.QueryMaps(r.Context(), `select v.revision, v.settings::text as settings_text, v.secret_changed, v.note, v.changed_at,
+	rows, err := m.a.QueryMaps(r.Context(), `select v.revision, v.parts::text as parts_text, v.note, v.changed_at,
 			(select u.name from users u where u.id = v.changed_by) as changed_by_name
 		from configuration_revisions v where v.configuration_id = $1 order by v.revision desc`, id)
 	if err != nil {
 		return err
 	}
 	for _, row := range rows {
-		text, _ := row["settings_text"].(string)
-		delete(row, "settings_text")
-		row["settings"] = decodeSettings([]byte(text))
+		text, _ := row["parts_text"].(string)
+		delete(row, "parts_text")
+		var stored []cfgRevisionPart
+		_ = json.Unmarshal([]byte(text), &stored)
+		parts := []map[string]any{}
+		secretChanged := false
+		for _, p := range stored {
+			settings := decodeSettings(p.Settings)
+			parts = append(parts, map[string]any{"id": p.ID, "type": p.Type, "label": partLabel(p.Type, settings), "settings": settings,
+				"secret_changed": p.SecretChanged})
+			secretChanged = secretChanged || p.SecretChanged
+		}
+		row["parts"] = parts
+		row["secret_changed"] = secretChanged
 	}
 	httpx.OK(w, httpx.List{Items: rows, Total: int64(len(rows))})
 	return nil
 }
 
 // POST /rmm/configurations/{id}/revisions/{revision}/restore
+//
+// The revision's parts list comes back. A part that still exists keeps its stored secrets; a part removed since is
+// added again with a new id, which a part that needs a secret cannot be (revisions keep no secrets).
 func (m *module) restoreConfigurationRevision(w http.ResponseWriter, r *http.Request) error {
 	ctx := r.Context()
 	id, err := httpx.ID(r, "id")
@@ -799,17 +1039,41 @@ func (m *module) restoreConfigurationRevision(w http.ResponseWriter, r *http.Req
 		if err != nil {
 			return err
 		}
-		var settings string
-		if err := tx.QueryRow(ctx, `select settings::text from configuration_revisions where configuration_id = $1 and revision = $2`, id, rev).
-			Scan(&settings); err != nil {
+		var text string
+		if err := tx.QueryRow(ctx, `select parts::text from configuration_revisions where configuration_id = $1 and revision = $2`, id, rev).
+			Scan(&text); err != nil {
 			return notFoundErr(err, "revision")
 		}
 		if rev == cur.Revision {
 			return httpx.BadRequest("that revision is the current one")
 		}
-		in := cfgInput{Settings: json.RawMessage(settings)}
-		next := *cur
-		changed, secretsChanged, err := in.apply(&next)
+		var stored []cfgRevisionPart
+		if err := json.Unmarshal([]byte(text), &stored); err != nil {
+			return err
+		}
+		exists := map[int64]bool{}
+		for _, p := range cur.Parts {
+			exists[p.ID] = true
+		}
+		parts := make([]cfgPartInput, len(stored))
+		for i, p := range stored {
+			parts[i] = cfgPartInput{Type: p.Type, Settings: p.Settings}
+			if exists[p.ID] {
+				pid := p.ID
+				parts[i].ID = &pid
+				continue
+			}
+			// Removed since: it comes back as a new part, without the secret it had.
+			if t := cfgTypes[p.Type]; t != nil && t.checkSecrets != nil {
+				if settings, err := normalizeSettings(t, p.Settings); err == nil && t.checkSecrets(settings, map[string]string{}) != nil {
+					return httpx.BadRequest(fmt.Sprintf("revision %d cannot be restored: its part %s was removed since, and revisions keep no %s; "+
+						"add the part again with its %s instead", rev, partLabel(p.Type, settings), strings.Join(t.Secrets, " or "), strings.Join(t.Secrets, " and ")))
+				}
+			}
+		}
+		in := cfgInput{Parts: &parts}
+		next := cur.clone()
+		changed, err := in.apply(&next)
 		if err != nil {
 			var he *httpx.Error
 			if errors.As(err, &he) {
@@ -817,25 +1081,19 @@ func (m *module) restoreConfigurationRevision(w http.ResponseWriter, r *http.Req
 			}
 			return err
 		}
-		if !changed && !secretsChanged {
+		if !changed {
 			return httpx.BadRequest("that revision has the current settings")
 		}
-		var enc []byte
-		if secretsChanged {
-			if enc, err = m.sealConfigSecrets(next.Secrets); err != nil {
-				return err
-			}
-			next.SecretVersion++
-		}
 		next.Revision++
-		b, _ := json.Marshal(next.Settings)
-		if _, err := tx.Exec(ctx, `update configurations set settings = $2::text::jsonb, revision = $3, secret_version = $4,
-				secrets_enc = case when $5 then $6 else secrets_enc end, updated_by = nullif($7, 0), updated_at = now() where id = $1`,
-			id, string(b), next.Revision, next.SecretVersion, secretsChanged, enc, uid); err != nil {
+		if _, err := tx.Exec(ctx, `update configurations set revision = $2, updated_by = nullif($3, 0), updated_at = now() where id = $1`,
+			id, next.Revision, uid); err != nil {
+			return err
+		}
+		if err := m.saveParts(ctx, tx, id, next.Parts); err != nil {
 			return err
 		}
 		after = &next
-		return saveRevision(ctx, tx, id, &next, secretsChanged, fmt.Sprintf("Restored revision %d", rev), uid)
+		return saveRevision(ctx, tx, id, &next, fmt.Sprintf("Restored revision %d", rev), uid)
 	})
 	if err != nil {
 		return err

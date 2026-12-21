@@ -22,7 +22,7 @@ export const WHATS_NEW: WhatsNewRelease[] = [
     items: [
       {
         title: "Configurations",
-        body: "Define a Wi-Fi network, Chrome and Edge settings, or a taskbar layout once under Automation › Configurations, then add it to a policy. Devices apply it, put it back within the hour when something changes it, and undo it when it is removed. The device page's Configurations tab shows how each one is doing. Needs agent 0.1.44.",
+        body: "Bundle Wi-Fi networks, Chrome and Edge settings, and a taskbar layout under one name in Automation › Configurations, then add the bundle to a policy or a single device. Devices apply it, put it back within the hour when something changes it, and undo it when it is removed. The device page's Configurations tab shows how each one and each of its parts is doing. Needs agent 0.1.44.",
         to: "/configurations",
         link: "Open Configurations",
       },

@@ -39,7 +39,7 @@ use sys::System;
 pub const CHECK_EVERY: Duration = Duration::from_secs(3600);
 /// How long after a sign-in the user's values are written (the profile is loaded by then).
 pub const AFTER_SIGN_IN: Duration = Duration::from_secs(5);
-/// How long the agent waits for a secret from the server (16.6).
+/// How long the agent waits for a secret from the server (16.19).
 pub const SECRET_WAIT: Duration = Duration::from_secs(30);
 /// How soon a ledger that could not be read is tried again.
 pub const LEDGER_RETRY: Duration = Duration::from_secs(60);
@@ -164,7 +164,7 @@ impl Configs {
         }
     }
 
-    /// The inventory section (16.7).
+    /// The inventory section (16.20).
     pub fn report(&self) -> Value {
         let items = self.reports.lock().unwrap_or_else(|e| e.into_inner()).clone();
         serde_json::to_value(Report { items }).unwrap_or(Value::Null)
@@ -181,8 +181,8 @@ impl Configs {
         }
     }
 
-    /// `configurations_retry` from the server. The IDs only say which items the technician meant; a pass covers
-    /// every item, so all of them are tried at once.
+    /// `configurations_retry` from the server. The IDs (of items, that is configuration parts) only say which ones
+    /// the technician meant; a pass covers every item, so all of them are tried at once.
     pub fn on_retry(&self, ids: &[i64]) {
         log::info!(target: "configs", "the server asked to apply configurations again ({} named)", ids.len());
         self.retry.notify_one();
@@ -302,14 +302,14 @@ fn loaded<'a>(slot: &'a mut Option<Ledger>, path: &std::path::Path) -> Result<&'
     Ok(slot.as_mut().expect("just set"))
 }
 
-/// Asks the server over the live connection (16.6).
+/// Asks the server over the live connection (16.19).
 struct Live {
     core: Arc<Core>,
     configs: Arc<Configs>,
 }
 
 impl Secrets for Live {
-    fn fetch(&self, configuration_id: i64, secret_version: i64) -> Result<SecretText, SecretError> {
+    fn fetch(&self, item_id: i64, secret_version: i64) -> Result<SecretText, SecretError> {
         if !self.core.is_connected() || !self.core.is_approved() {
             return Err(SecretError::Unavailable);
         }
@@ -322,13 +322,13 @@ impl Secrets for Live {
             .insert(id.clone(), tx);
         self.core.send_volatile(AgentMessage::ConfigSecretRequest(SecretRequest {
             id: id.clone(),
-            configuration_id,
+            item_id,
             secret_version,
         }));
         let answer = rx.recv_timeout(SECRET_WAIT);
         self.configs.waiting.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
         let mut answer = answer.map_err(|_| SecretError::Unavailable)?;
-        if answer.configuration_id != configuration_id || answer.secret_version.is_some_and(|v| v != secret_version) {
+        if answer.item_id != item_id || answer.secret_version.is_some_and(|v| v != secret_version) {
             return Err(SecretError::Refused("the answer does not match the request".into()));
         }
         if let Some(e) = answer.error.as_deref() {

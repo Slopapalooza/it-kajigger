@@ -91,7 +91,7 @@ pub struct TrayInfo {
     pub version: String,
     /// It answers printer requests.
     pub printers: bool,
-    /// It takes `settings_changed` (protocol section 16.8).
+    /// It takes `settings_changed` (protocol section 16.21).
     pub settings: bool,
 }
 
@@ -230,7 +230,7 @@ impl Hub {
     }
 
     /// Tells every tray of `sid` that takes it that values were written into its user's hive (protocol section
-    /// 16.8). Nothing is waited for; a tray that is busy or gone simply misses it.
+    /// 16.21). Nothing is waited for; a tray that is busy or gone simply misses it.
     pub fn notify_settings(&self, sid: &str) {
         if !self.tray_enabled() {
             return;

@@ -1,10 +1,12 @@
-// The configuration form: name, scope, and the settings of each type, as drafts the form edits and the payload the
-// API takes (docs/api/rmm.md "Configurations"; settings shapes in agent protocol 16.2 to 16.4).
+// The configuration form: a named bundle of parts. Name, description, and where it applies are the bundle's; each part
+// type has a section with its own draft, fields, and checks (PART_DEFS), so a new type joins by adding an entry there
+// and in CONFIG_TYPES. Shapes: docs/api/rmm.md "Configurations"; part settings in agent protocol 16.2 to 16.4.
 import { Plus, Trash2 } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import { Badge, Button, Checkbox, cx, Field, HelpTip, IconButton, Input, Select, Switch, Textarea } from "@/components/ui";
 import {
-  BROWSERS, CURATED, DEVICE_CLASS_LABEL, entryBrowsers, POLICY_NAME_RE, policyValueProblem, ssidProblem, TASKBAR, WIFI_SECURITY, wifiPasswordProblem,
+  BROWSERS, CONFIG_TYPE_ORDER, CURATED, DEVICE_CLASS_LABEL, entryBrowsers, MAX_PARTS, POLICY_NAME_RE, policyValueProblem, ssidProblem, TASKBAR,
+  WIFI_SECURITY, wifiPasswordProblem,
   type BrowserName, type BrowserPolicy, type ConfigDeviceClass, type Configuration, type ConfigType, type PolicyValue, type TaskbarKey, type TaskbarMode,
   type WifiSecurity,
 } from "@/lib/configurations";
@@ -13,37 +15,107 @@ import { RadioCards, useClientList } from "../library/parts";
 import { ClientChecklist } from "../admin/Users";
 import { useMode } from "@/lib/scope";
 
-// ---------------------------------------------------------------- drafts
+export type Problems = Record<string, string>;
+
+// ---------------------------------------------------------------- the part registry
+
+/** What a part's fields get: its draft, a setter, its problems, and which of its secrets are stored. */
+export type PartFieldsProps<D> = { draft: D; set: (fn: (d: D) => D) => void; problems: Problems; stored: Record<string, boolean> };
+
+/**
+ * One part type in the editor. `draftOf` reads stored settings into the draft the fields edit; `settingsOf` and
+ * `secretsOf` build what the API takes; `labelOf` names the part; `problemsOf` mirrors the server's checks so a field
+ * can be highlighted (the server remains the authority); `conflictKeys` are the keys two parts of one bundle may not
+ * share.
+ */
+export type PartDef<D> = {
+  blank: () => D;
+  draftOf: (settings: Record<string, any>) => D;
+  settingsOf: (d: D) => Record<string, unknown>;
+  secretsOf?: (d: D) => Record<string, string> | undefined;
+  labelOf: (d: D) => string;
+  problemsOf: (d: D, stored: Record<string, boolean>) => Problems;
+  conflictKeys: (d: D) => string[];
+  Fields: (p: PartFieldsProps<D>) => ReactNode;
+};
+
+// ---------------------------------------------------------------- Wi-Fi
+
+/** `password`: a new password; empty keeps the stored one. */
+export type WifiDraft = { ssid: string; security: WifiSecurity; auto_connect: boolean; hidden: boolean; password: string };
+
+/** A write-only password: blank keeps what is stored. The stored one can be replaced, never shown. */
+function PasswordField({ value, onChange, stored, error }: { value: string; onChange: (v: string) => void; stored: boolean; error?: string }) {
+  const [show, setShow] = useState(false);
+  return (
+    <Field label="Password" required={!stored} error={error}
+      hint="Administrators of a device can read a Wi-Fi password stored on it; standard users cannot. IT-Kajigger never shows it again after you save.">
+      <div className="flex gap-1.5">
+        <Input
+          type={show ? "text" : "password"}
+          autoComplete="new-password"
+          className="font-mono"
+          value={value}
+          placeholder={stored ? "Stored. Leave blank to keep it" : "8 to 63 characters"}
+          onChange={(e) => onChange(e.target.value)}
+        />
+        <Button onClick={() => setShow((s) => !s)}>{show ? "Hide" : "Show"}</Button>
+      </div>
+    </Field>
+  );
+}
+
+function WifiFields({ draft: w, set, problems, stored }: PartFieldsProps<WifiDraft>) {
+  const patch = (p: Partial<WifiDraft>) => set((d) => ({ ...d, ...p }));
+  return (
+    <div className="space-y-4">
+      <Field label="Network name (SSID)" required error={problems.ssid} hint="Exactly as the network broadcasts it; upper and lower case count.">
+        <Input value={w.ssid} placeholder="Acme" onChange={(e) => patch({ ssid: e.target.value })} />
+      </Field>
+      <div>
+        <div className="mb-1 text-[13px] font-medium text-ink-700">Security</div>
+        <RadioCards<WifiSecurity> label="Security" value={w.security} onChange={(security) => patch({ security })}
+          options={WIFI_SECURITY.map((s) => ({ value: s.value, label: s.label, help: s.help }))} />
+      </div>
+      {w.security !== "open" && <PasswordField value={w.password} onChange={(password) => patch({ password })} stored={!!stored.password} error={problems.password} />}
+      {w.security === "open" && stored.password && <p className="text-[12.5px] text-ink-500">Saving deletes the stored password of this network.</p>}
+      <div className="space-y-2">
+        <Switch checked={w.auto_connect} onChange={(auto_connect) => patch({ auto_connect })} label="Connect automatically" help="Devices join it whenever it is in range." />
+        <Switch checked={w.hidden} onChange={(hidden) => patch({ hidden })} label="Hidden network" help="The network does not broadcast its name." />
+      </div>
+    </div>
+  );
+}
+
+const wifiDef: PartDef<WifiDraft> = {
+  blank: () => ({ ssid: "", security: "wpa2_personal", auto_connect: true, hidden: false, password: "" }),
+  draftOf: (s) => ({ ssid: s.ssid ?? "", security: s.security ?? "wpa2_personal", auto_connect: s.auto_connect !== false, hidden: !!s.hidden, password: "" }),
+  settingsOf: (w) => ({ ssid: w.ssid, security: w.security, auto_connect: w.auto_connect, hidden: w.hidden }),
+  secretsOf: (w) => (w.security !== "open" && w.password ? { password: w.password } : undefined),
+  labelOf: (w) => w.ssid.trim() || "New network",
+  problemsOf: (w, stored) => {
+    const out: Problems = {};
+    const s = ssidProblem(w.ssid);
+    if (s) out.ssid = s;
+    if (w.security !== "open") {
+      if (w.password) {
+        const p = wifiPasswordProblem(w.password);
+        if (p) out.password = p;
+      } else if (!stored.password) out.password = "Enter the network's password.";
+    }
+    return out;
+  },
+  conflictKeys: (w) => [`wifi:${w.ssid.toLowerCase()}`],
+  Fields: WifiFields,
+};
+
+// ---------------------------------------------------------------- Chrome and Edge
 
 type CuratedDraft = { value: any; recommended: boolean };
 type AdvancedType = "text" | "number" | "bool" | "list";
 type OnlyFor = "both" | BrowserName;
 type AdvancedDraft = { uid: string; name: string; type: AdvancedType; text: string; list: string[]; bool: boolean; recommended: boolean; only: OnlyFor };
-
-export type WifiDraft = { ssid: string; security: WifiSecurity; auto_connect: boolean; hidden: boolean };
 export type BrowserDraft = { browsers: BrowserName[]; curated: Record<string, CuratedDraft | undefined>; advanced: AdvancedDraft[] };
-export type TaskbarDraft = { skip_admins: boolean; values: Partial<Record<TaskbarKey, { value: string; mode: TaskbarMode }>> };
-
-export type ConfigForm = {
-  type: ConfigType;
-  name: string; description: string; all_clients: boolean; client_ids: number[]; device_class: ConfigDeviceClass;
-  wifi: WifiDraft; browser: BrowserDraft; taskbar: TaskbarDraft;
-  /** A new password; empty keeps the stored one. */
-  password: string;
-  /** The revision note (edits only). */
-  note: string;
-};
-
-const blankWifi = (): WifiDraft => ({ ssid: "", security: "wpa2_personal", auto_connect: true, hidden: false });
-const blankBrowser = (): BrowserDraft => ({ browsers: ["chrome", "edge"], curated: {}, advanced: [] });
-const blankTaskbar = (): TaskbarDraft => ({ skip_admins: false, values: { start_alignment: { value: "left", mode: "once" } } });
-
-export function blankForm(type: ConfigType, clientId?: number): ConfigForm {
-  return {
-    type, name: "", description: "", all_clients: !clientId, client_ids: clientId ? [clientId] : [], device_class: "workstation",
-    wifi: blankWifi(), browser: blankBrowser(), taskbar: blankTaskbar(), password: "", note: "",
-  };
-}
 
 function advancedOf(p: BrowserPolicy, all: BrowserName[]): AdvancedDraft {
   const v = p.value;
@@ -83,28 +155,6 @@ export function browserDraftOf(s: Record<string, any>): BrowserDraft {
   const advanced = policies.filter((_, i) => !used.has(i)).map((p) => advancedOf(p, all));
   return { browsers: all, curated, advanced };
 }
-
-export function formOf(c: Configuration): ConfigForm {
-  const f = blankForm(c.type);
-  const s = c.settings ?? {};
-  f.name = c.name;
-  f.description = c.description ?? "";
-  f.all_clients = c.all_clients;
-  f.client_ids = c.clients.map((x) => x.id);
-  f.device_class = c.device_class;
-  if (c.type === "wifi") f.wifi = { ssid: s.ssid ?? "", security: s.security ?? "wpa2_personal", auto_connect: s.auto_connect !== false, hidden: !!s.hidden };
-  if (c.type === "browser") f.browser = browserDraftOf(s);
-  if (c.type === "taskbar") {
-    const values: TaskbarDraft["values"] = {};
-    for (const [k, v] of Object.entries(s.values ?? {}) as [TaskbarKey, { value: string | boolean; mode: TaskbarMode }][]) {
-      values[k] = { value: String(v.value), mode: v.mode === "enforce" ? "enforce" : "once" };
-    }
-    f.taskbar = { skip_admins: !!s.skip_admins, values };
-  }
-  return f;
-}
-
-// ---------------------------------------------------------------- settings from drafts
 
 function advancedValue(a: AdvancedDraft): PolicyValue {
   if (a.type === "bool") return a.bool;
@@ -150,176 +200,39 @@ export function browserPolicies(d: BrowserDraft, opts: { advanced?: boolean } = 
   return out;
 }
 
-export function settingsOf(f: ConfigForm): Record<string, unknown> {
-  if (f.type === "wifi") return { ssid: f.wifi.ssid, security: f.wifi.security, auto_connect: f.wifi.auto_connect, hidden: f.wifi.hidden };
-  if (f.type === "browser") return { browsers: f.browser.browsers, policies: browserPolicies(f.browser) };
-  const values: Record<string, { value: string | boolean; mode: TaskbarMode }> = {};
-  for (const [k, v] of Object.entries(f.taskbar.values) as [TaskbarKey, { value: string; mode: TaskbarMode }][]) {
-    if (!v) continue;
-    values[k] = { value: v.value === "true" ? true : v.value === "false" ? false : v.value, mode: v.mode };
-  }
-  return { skip_admins: f.taskbar.skip_admins, values };
-}
-
-export type Problems = Record<string, string>;
-
-/** Client-side checks that mirror the server's, so a field can be highlighted. The server remains the authority. */
-export function problemsOf(f: ConfigForm, opts: { single: boolean; hasPassword: boolean }): Problems {
+function browserProblems(d: BrowserDraft): Problems {
   const out: Problems = {};
-  if (!f.name.trim()) out.name = "Give the configuration a name.";
-  if (!opts.single && !f.all_clients && f.client_ids.length === 0) out.clients = "Choose at least one client, or make it available to all clients.";
-  if (f.type === "wifi") {
-    const s = ssidProblem(f.wifi.ssid);
-    if (s) out.ssid = s;
-    if (f.wifi.security !== "open") {
-      if (f.password) {
-        const p = wifiPasswordProblem(f.password);
-        if (p) out.password = p;
-      } else if (!opts.hasPassword) out.password = "Enter the network's password.";
-    }
+  if (d.browsers.length === 0) out.browsers = "Choose at least one browser.";
+  const all = d.browsers;
+  // Names are unique per browser: what the settings above write, then each advanced entry in turn.
+  const curatedSet = new Set(browserPolicies(d, { advanced: false }).flatMap((p) => entryBrowsers(p, all).map((b) => `${b}:${p.name.toLowerCase()}`)));
+  const seen = new Set<string>();
+  const label = (b: BrowserName) => BROWSERS.find((x) => x.value === b)?.label ?? b;
+  for (const a of d.advanced) {
+    const n = a.name.trim();
+    if (!POLICY_NAME_RE.test(n)) { out[`adv-${a.uid}`] = "A policy name is letters and digits, starting with a letter."; continue; }
+    const mine = advancedBrowsers(a, all);
+    if (!mine.length) { out[`adv-${a.uid}`] = `${label(a.only as BrowserName)} is not chosen above. Choose Both, or the other browser.`; continue; }
+    const clash = mine.find((b) => curatedSet.has(`${b}:${n.toLowerCase()}`));
+    if (clash) { out[`adv-${a.uid}`] = `A setting above already sets this policy for ${label(clash)}.`; continue; }
+    const twice = mine.find((b) => seen.has(`${b}:${n.toLowerCase()}`));
+    if (twice) { out[`adv-${a.uid}`] = `This policy is in the list twice for ${label(twice)}.`; continue; }
+    for (const b of mine) seen.add(`${b}:${n.toLowerCase()}`);
+    if (a.type === "number" && !/^\d+$/.test(a.text.trim())) { out[`adv-${a.uid}`] = "Enter a whole number."; continue; }
+    const p = policyValueProblem(advancedValue(a));
+    if (p) out[`adv-${a.uid}`] = p;
   }
-  if (f.type === "browser") {
-    if (f.browser.browsers.length === 0) out.browsers = "Choose at least one browser.";
-    const all = f.browser.browsers;
-    // Names are unique per browser: what the settings above write, then each advanced entry in turn.
-    const curatedSet = new Set(browserPolicies(f.browser, { advanced: false }).flatMap((p) => entryBrowsers(p, all).map((b) => `${b}:${p.name.toLowerCase()}`)));
-    const seen = new Set<string>();
-    const label = (b: BrowserName) => BROWSERS.find((x) => x.value === b)?.label ?? b;
-    for (const a of f.browser.advanced) {
-      const n = a.name.trim();
-      if (!POLICY_NAME_RE.test(n)) { out[`adv-${a.uid}`] = "A policy name is letters and digits, starting with a letter."; continue; }
-      const mine = advancedBrowsers(a, all);
-      if (!mine.length) { out[`adv-${a.uid}`] = `${label(a.only as BrowserName)} is not chosen above. Choose Both, or the other browser.`; continue; }
-      const clash = mine.find((b) => curatedSet.has(`${b}:${n.toLowerCase()}`));
-      if (clash) { out[`adv-${a.uid}`] = `A setting above already sets this policy for ${label(clash)}.`; continue; }
-      const twice = mine.find((b) => seen.has(`${b}:${n.toLowerCase()}`));
-      if (twice) { out[`adv-${a.uid}`] = `This policy is in the list twice for ${label(twice)}.`; continue; }
-      for (const b of mine) seen.add(`${b}:${n.toLowerCase()}`);
-      if (a.type === "number" && !/^\d+$/.test(a.text.trim())) { out[`adv-${a.uid}`] = "Enter a whole number."; continue; }
-      const p = policyValueProblem(advancedValue(a));
-      if (p) out[`adv-${a.uid}`] = p;
-    }
-    for (const c of CURATED) {
-      const v = f.browser.curated[c.key];
-      if (!v) continue;
-      if (c.kind === "text" && typeof v.value === "string" && !v.value.trim()) out[`cur-${c.key}`] = "Enter a value, or switch the setting off.";
-      if (c.kind === "list" && Array.isArray(v.value) && v.value.length === 0) out[`cur-${c.key}`] = "Add at least one entry, or switch the setting off.";
-    }
-    const n = browserPolicies(f.browser).length;
-    if (n === 0 && !Object.keys(out).some((k) => k.startsWith("adv-"))) out.policies = "Set at least one setting.";
-    if (n > 200) out.policies = "A configuration sets at most 200 policies.";
+  for (const c of CURATED) {
+    const v = d.curated[c.key];
+    if (!v) continue;
+    if (c.kind === "text" && typeof v.value === "string" && !v.value.trim()) out[`cur-${c.key}`] = "Enter a value, or switch the setting off.";
+    if (c.kind === "list" && Array.isArray(v.value) && v.value.length === 0) out[`cur-${c.key}`] = "Add at least one entry, or switch the setting off.";
   }
-  if (f.type === "taskbar" && Object.values(f.taskbar.values).filter(Boolean).length === 0) out.values = "Set at least one value.";
+  const n = browserPolicies(d).length;
+  if (n === 0 && !Object.keys(out).some((k) => k.startsWith("adv-"))) out.policies = "Set at least one setting.";
+  if (n > 200) out.policies = "Chrome and Edge settings hold at most 200 policies.";
   return out;
 }
-
-/** The body of `POST /rmm/configurations` (with `type`) or `PATCH /rmm/configurations/{id}`. */
-export function payloadOf(f: ConfigForm, opts: { single: boolean; create: boolean }) {
-  const all = opts.single || f.all_clients;
-  const body: Record<string, unknown> = {
-    name: f.name.trim(), description: f.description.trim(), all_clients: all, client_ids: all ? [] : f.client_ids, device_class: f.device_class,
-    settings: settingsOf(f),
-  };
-  if (opts.create) body.type = f.type;
-  if (f.type === "wifi" && f.wifi.security !== "open" && f.password) body.secrets = { password: f.password };
-  if (!opts.create && f.note.trim()) body.note = f.note.trim();
-  return body;
-}
-
-// ---------------------------------------------------------------- fields
-
-export type SetForm = (fn: (f: ConfigForm) => ConfigForm) => void;
-
-/** Name, description, which clients, and which devices. */
-export function CommonFields({ form, set, problems, editing, autoFocus }: {
-  form: ConfigForm; set: SetForm; problems: Problems; editing?: Configuration; autoFocus?: boolean;
-}) {
-  const { single } = useMode();
-  const clients = useClientList(!single);
-  const narrowing = !!editing && !form.all_clients && (editing.all_clients || editing.clients.some((c) => !form.client_ids.includes(c.id)));
-  return (
-    <div className="space-y-4">
-      <Field label="Name" required error={problems.name}>
-        <Input value={form.name} maxLength={200} autoFocus={autoFocus} placeholder={form.type === "wifi" ? "Office Wi-Fi" : form.type === "browser" ? "Browsers for Acme" : "Taskbar"}
-          onChange={(e) => { const name = e.target.value; set((f) => ({ ...f, name })); }} />
-      </Field>
-      <Field label="Description">
-        <Textarea rows={2} value={form.description} placeholder="What it is for." onChange={(e) => { const description = e.target.value; set((f) => ({ ...f, description })); }} />
-      </Field>
-      {!single && (
-        <Field label="Available to" error={problems.clients}
-          hint={narrowing ? "Devices of clients you take out undo it at their next policy refresh." : form.all_clients ? "Policies can apply it to devices of every client." : "Devices of other clients never get it, even when their policy lists it."}>
-          <div className="space-y-2">
-            <Segmented<"all" | "chosen">
-              label="Available to"
-              value={form.all_clients ? "all" : "chosen"}
-              onChange={(v) => set((f) => ({ ...f, all_clients: v === "all" }))}
-              options={[{ value: "all", label: "All clients" }, { value: "chosen", label: "Chosen clients" }]}
-            />
-            {!form.all_clients && (clients.isLoading
-              ? <p className="text-[13px] text-ink-500">Loading clients…</p>
-              : <ClientChecklist clients={clients.data?.items ?? []} value={form.client_ids} onChange={(client_ids) => set((f) => ({ ...f, client_ids }))} />)}
-          </div>
-        </Field>
-      )}
-      <Field label="Devices" help="Of the devices whose policy lists it, which ones get it.">
-        <Segmented<ConfigDeviceClass>
-          label="Devices"
-          value={form.device_class}
-          onChange={(device_class) => set((f) => ({ ...f, device_class }))}
-          options={(["workstation", "server", "all"] as ConfigDeviceClass[]).map((v) => ({ value: v, label: DEVICE_CLASS_LABEL[v] }))}
-        />
-      </Field>
-    </div>
-  );
-}
-
-/** A write-only password: blank keeps what is stored. The stored one can be replaced, never shown. */
-function PasswordField({ value, onChange, stored, error }: { value: string; onChange: (v: string) => void; stored: boolean; error?: string }) {
-  const [show, setShow] = useState(false);
-  return (
-    <Field label="Password" required={!stored} error={error}
-      hint="Administrators of a device can read a Wi-Fi password stored on it; standard users cannot. IT-Kajigger never shows it again after you save.">
-      <div className="flex gap-1.5">
-        <Input
-          type={show ? "text" : "password"}
-          autoComplete="new-password"
-          className="font-mono"
-          value={value}
-          placeholder={stored ? "Stored. Leave blank to keep it" : "8 to 63 characters"}
-          onChange={(e) => onChange(e.target.value)}
-        />
-        <Button onClick={() => setShow((s) => !s)}>{show ? "Hide" : "Show"}</Button>
-      </div>
-    </Field>
-  );
-}
-
-export function WifiFields({ form, set, problems, storedPassword }: { form: ConfigForm; set: SetForm; problems: Problems; storedPassword: boolean }) {
-  const w = form.wifi;
-  const setW = (patch: Partial<WifiDraft>) => set((f) => ({ ...f, wifi: { ...f.wifi, ...patch } }));
-  return (
-    <div className="space-y-4">
-      <Field label="Network name (SSID)" required error={problems.ssid} hint="Exactly as the network broadcasts it; upper and lower case count.">
-        <Input value={w.ssid} placeholder="Acme" onChange={(e) => setW({ ssid: e.target.value })} />
-      </Field>
-      <div>
-        <div className="mb-1 text-[13px] font-medium text-ink-700">Security</div>
-        <RadioCards<WifiSecurity> label="Security" value={w.security} onChange={(security) => setW({ security })}
-          options={WIFI_SECURITY.map((s) => ({ value: s.value, label: s.label, help: s.help }))} />
-      </div>
-      {w.security !== "open" && (
-        <PasswordField value={form.password} onChange={(password) => set((f) => ({ ...f, password }))} stored={storedPassword} error={problems.password} />
-      )}
-      <div className="space-y-2">
-        <Switch checked={w.auto_connect} onChange={(auto_connect) => setW({ auto_connect })} label="Connect automatically" help="Devices join it whenever it is in range." />
-        <Switch checked={w.hidden} onChange={(hidden) => setW({ hidden })} label="Hidden network" help="The network does not broadcast its name." />
-      </div>
-    </div>
-  );
-}
-
-// ---------------------------------------------------------------- browsers
 
 function CuratedRow({ def, value, onChange, error }: {
   def: (typeof CURATED)[number]; value: CuratedDraft | undefined; onChange: (v: CuratedDraft | undefined) => void; error?: string;
@@ -403,9 +316,7 @@ function AdvancedRow({ a, browsers, onChange, onRemove, error }: {
   );
 }
 
-export function BrowserFields({ form, set, problems }: { form: ConfigForm; set: SetForm; problems: Problems }) {
-  const b = form.browser;
-  const setB = (fn: (b: BrowserDraft) => BrowserDraft) => set((f) => ({ ...f, browser: fn(f.browser) }));
+function BrowserFields({ draft: b, set: setB, problems }: PartFieldsProps<BrowserDraft>) {
   const groups = [...new Set(CURATED.map((c) => c.group))];
   return (
     <div className="space-y-4">
@@ -459,12 +370,22 @@ export function BrowserFields({ form, set, problems }: { form: ConfigForm; set: 
   );
 }
 
-// ---------------------------------------------------------------- taskbar
+const browserDef: PartDef<BrowserDraft> = {
+  blank: () => ({ browsers: ["chrome", "edge"], curated: {}, advanced: [] }),
+  draftOf: browserDraftOf,
+  settingsOf: (d) => ({ browsers: d.browsers, policies: browserPolicies(d) }),
+  labelOf: () => "Chrome and Edge",
+  problemsOf: browserProblems,
+  conflictKeys: (d) => browserPolicies(d).flatMap((p) => entryBrowsers(p, d.browsers).map((b) => `${b}:${p.name.toLowerCase()}`)),
+  Fields: BrowserFields,
+};
 
-export function TaskbarFields({ form, set, problems }: { form: ConfigForm; set: SetForm; problems: Problems }) {
-  const t = form.taskbar;
-  const setValue = (k: TaskbarKey, v: { value: string; mode: TaskbarMode } | undefined) =>
-    set((f) => ({ ...f, taskbar: { ...f.taskbar, values: { ...f.taskbar.values, [k]: v } } }));
+// ---------------------------------------------------------------- Taskbar and Start
+
+export type TaskbarDraft = { skip_admins: boolean; values: Partial<Record<TaskbarKey, { value: string; mode: TaskbarMode }>> };
+
+function TaskbarFields({ draft: t, set, problems }: PartFieldsProps<TaskbarDraft>) {
+  const setValue = (k: TaskbarKey, v: { value: string; mode: TaskbarMode } | undefined) => set((d) => ({ ...d, values: { ...d.values, [k]: v } }));
   return (
     <div className="space-y-4">
       <p className="text-[13px] text-ink-600">
@@ -504,15 +425,164 @@ export function TaskbarFields({ form, set, problems }: { form: ConfigForm; set: 
         Set once: written once for each user, who may change it afterward. Enforce: written again at the hourly check whenever it differs.
       </p>
       {problems.values && <p className="text-[13px] text-red-600">{problems.values}</p>}
-      <Switch checked={t.skip_admins} onChange={(skip_admins) => set((f) => ({ ...f, taskbar: { ...f.taskbar, skip_admins } }))}
+      <Switch checked={t.skip_admins} onChange={(skip_admins) => set((d) => ({ ...d, skip_admins }))}
         label="Leave administrators alone" help="Users in the device's local Administrators group keep their own settings." />
     </div>
   );
 }
 
-/** The fields of the form's type. */
-export function SettingsFields({ form, set, problems, storedPassword }: { form: ConfigForm; set: SetForm; problems: Problems; storedPassword: boolean }) {
-  if (form.type === "wifi") return <WifiFields form={form} set={set} problems={problems} storedPassword={storedPassword} />;
-  if (form.type === "browser") return <BrowserFields form={form} set={set} problems={problems} />;
-  return <TaskbarFields form={form} set={set} problems={problems} />;
+const taskbarDef: PartDef<TaskbarDraft> = {
+  blank: () => ({ skip_admins: false, values: { start_alignment: { value: "left", mode: "once" } } }),
+  draftOf: (s) => {
+    const values: TaskbarDraft["values"] = {};
+    for (const [k, v] of Object.entries(s.values ?? {}) as [TaskbarKey, { value: string | boolean; mode: TaskbarMode }][]) {
+      values[k] = { value: String(v.value), mode: v.mode === "enforce" ? "enforce" : "once" };
+    }
+    return { skip_admins: !!s.skip_admins, values };
+  },
+  settingsOf: (t) => {
+    const values: Record<string, { value: string | boolean; mode: TaskbarMode }> = {};
+    for (const [k, v] of Object.entries(t.values) as [TaskbarKey, { value: string; mode: TaskbarMode } | undefined][]) {
+      if (!v) continue;
+      values[k] = { value: v.value === "true" ? true : v.value === "false" ? false : v.value, mode: v.mode };
+    }
+    return { skip_admins: t.skip_admins, values };
+  },
+  labelOf: () => "Taskbar and Start",
+  problemsOf: (t): Problems => (Object.values(t.values).filter(Boolean).length === 0 ? { values: "Set at least one value." } : {}),
+  conflictKeys: (t) => Object.entries(t.values).filter(([, v]) => !!v).map(([k]) => `taskbar:${k}`),
+  Fields: TaskbarFields,
+};
+
+/** The part registry, keyed by type. Label, icon, section name, and `multiple` are in CONFIG_TYPES. */
+export const PART_DEFS: { [T in ConfigType]: PartDef<any> } = { wifi: wifiDef, browser: browserDef, taskbar: taskbarDef };
+
+// ---------------------------------------------------------------- the form
+
+/** A part being edited. `id` is the stored part's (absent for a new one); `stored` says which of its secrets are kept. */
+export type PartDraft = { uid: string; id?: number; type: ConfigType; draft: any; stored: Record<string, boolean> };
+
+export type ConfigForm = {
+  name: string; description: string; all_clients: boolean; client_ids: number[]; device_class: ConfigDeviceClass;
+  parts: PartDraft[];
+  /** The revision note (edits only). */
+  note: string;
+};
+
+export function blankForm(clientId?: number): ConfigForm {
+  return { name: "", description: "", all_clients: !clientId, client_ids: clientId ? [clientId] : [], device_class: "workstation", parts: [], note: "" };
+}
+
+export const newPart = (type: ConfigType): PartDraft => ({ uid: randomId("part-"), type, draft: PART_DEFS[type].blank(), stored: {} });
+
+export function formOf(c: Configuration): ConfigForm {
+  return {
+    name: c.name, description: c.description ?? "", all_clients: c.all_clients, client_ids: c.clients.map((x) => x.id), device_class: c.device_class,
+    parts: (c.parts ?? []).filter((p) => PART_DEFS[p.type]).map((p) => ({
+      uid: `part-${p.id}`, id: p.id, type: p.type, draft: PART_DEFS[p.type].draftOf(p.settings ?? {}), stored: { ...(p.has_secrets ?? {}) },
+    })),
+    note: "",
+  };
+}
+
+/** Problems of the bundle (`general`) and of each part by its `uid`. */
+export type FormProblems = { general: Problems; parts: Record<string, Problems> };
+export const problemCount = (p: FormProblems) => Object.keys(p.general).length + Object.values(p.parts).reduce((n, x) => n + Object.keys(x).length, 0);
+
+/** Client-side checks that mirror the server's, so a field can be highlighted. The server remains the authority. */
+export function problemsOf(f: ConfigForm, opts: { single: boolean }): FormProblems {
+  const general: Problems = {};
+  const parts: Record<string, Problems> = {};
+  if (!f.name.trim()) general.name = "Give the configuration a name.";
+  if (!opts.single && !f.all_clients && f.client_ids.length === 0) general.clients = "Choose at least one client, or make it available to all clients.";
+  if (f.parts.length === 0) general.parts = "Add at least one section: a Wi-Fi network, Chrome and Edge, or Taskbar and Start.";
+  if (f.parts.length > MAX_PARTS) general.parts = `A configuration holds at most ${MAX_PARTS} parts.`;
+  // Two parts of one bundle may not set the same thing; the later one is marked.
+  const seen = new Map<string, string>();
+  for (const p of f.parts) {
+    const def = PART_DEFS[p.type];
+    const mine = { ...def.problemsOf(p.draft, p.stored) };
+    for (const k of def.conflictKeys(p.draft)) {
+      const other = seen.get(k);
+      if (other && !mine.ssid) {
+        if (p.type === "wifi") mine.ssid = "Another network of this configuration has this name.";
+        else mine.conflict = `${other} already sets this.`;
+        break;
+      }
+      seen.set(k, def.labelOf(p.draft));
+    }
+    if (Object.keys(mine).length) parts[p.uid] = mine;
+  }
+  return { general, parts };
+}
+
+/** The body of `POST /rmm/configurations` or `PATCH /rmm/configurations/{id}`: the whole parts list. */
+export function payloadOf(f: ConfigForm, opts: { single: boolean; create: boolean }) {
+  const all = opts.single || f.all_clients;
+  const body: Record<string, unknown> = {
+    name: f.name.trim(), description: f.description.trim(), all_clients: all, client_ids: all ? [] : f.client_ids, device_class: f.device_class,
+    parts: f.parts.map((p) => {
+      const def = PART_DEFS[p.type];
+      const secrets = def.secretsOf?.(p.draft);
+      return { ...(p.id ? { id: p.id } : {}), type: p.type, settings: def.settingsOf(p.draft), ...(secrets ? { secrets } : {}) };
+    }),
+  };
+  if (!opts.create && f.note.trim()) body.note = f.note.trim();
+  return body;
+}
+
+/** The part types in editor order, with how many parts of each the form holds. */
+export const sectionCounts = (f: ConfigForm) => CONFIG_TYPE_ORDER.map((type) => ({ type, count: f.parts.filter((p) => p.type === type).length }));
+
+// ---------------------------------------------------------------- the bundle's own fields
+
+export type SetForm = (fn: (f: ConfigForm) => ConfigForm) => void;
+
+/** Name and description. */
+export function NameFields({ form, set, problems }: { form: ConfigForm; set: SetForm; problems: Problems }) {
+  return (
+    <div className="grid gap-4 md:grid-cols-[minmax(0,1fr)_minmax(0,1.4fr)]">
+      <Field label="Name" required error={problems.name}>
+        <Input value={form.name} maxLength={200} placeholder="Front desk PCs" onChange={(e) => { const name = e.target.value; set((f) => ({ ...f, name })); }} />
+      </Field>
+      <Field label="Description">
+        <Textarea rows={2} value={form.description} placeholder="What it is for." onChange={(e) => { const description = e.target.value; set((f) => ({ ...f, description })); }} />
+      </Field>
+    </div>
+  );
+}
+
+/** Which clients may use it, and which devices of a policy get it. */
+export function WhereFields({ form, set, problems, editing }: { form: ConfigForm; set: SetForm; problems: Problems; editing?: Configuration }) {
+  const { single } = useMode();
+  const clients = useClientList(!single);
+  const narrowing = !!editing && !form.all_clients && (editing.all_clients || editing.clients.some((c) => !form.client_ids.includes(c.id)));
+  return (
+    <div className="space-y-4">
+      {!single && (
+        <Field label="Available to" error={problems.clients}
+          hint={narrowing ? "Devices of clients you take out undo it at their next policy refresh." : form.all_clients ? "Policies can apply it to devices of every client." : "Devices of other clients never get it, even when their policy lists it."}>
+          <div className="space-y-2">
+            <Segmented<"all" | "chosen">
+              label="Available to"
+              value={form.all_clients ? "all" : "chosen"}
+              onChange={(v) => set((f) => ({ ...f, all_clients: v === "all" }))}
+              options={[{ value: "all", label: "All clients" }, { value: "chosen", label: "Chosen clients" }]}
+            />
+            {!form.all_clients && (clients.isLoading
+              ? <p className="text-[13px] text-ink-500">Loading clients…</p>
+              : <ClientChecklist clients={clients.data?.items ?? []} value={form.client_ids} onChange={(client_ids) => set((f) => ({ ...f, client_ids }))} />)}
+          </div>
+        </Field>
+      )}
+      <Field label="Devices" help="Of the devices whose policy lists it, which ones get it.">
+        <Segmented<ConfigDeviceClass>
+          label="Devices"
+          value={form.device_class}
+          onChange={(device_class) => set((f) => ({ ...f, device_class }))}
+          options={(["workstation", "server", "all"] as ConfigDeviceClass[]).map((v) => ({ value: v, label: DEVICE_CLASS_LABEL[v] }))}
+        />
+      </Field>
+    </div>
+  );
 }

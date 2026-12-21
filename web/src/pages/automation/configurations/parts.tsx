@@ -1,9 +1,13 @@
 // How configuration states, device counts, users, and sources are shown, on the configuration pages and the device page.
-import { AlertTriangle, User } from "lucide-react";
+import { AlertTriangle, ChevronDown, ChevronRight, User } from "lucide-react";
+import { useState } from "react";
 import { Link } from "react-router";
-import { Badge, Tooltip } from "@/components/ui";
-import { plural } from "@/lib/format";
-import { keyLabel, stateOf, typeIcon, type ConfigDeviceCounts, type ConfigKeyState, type ConfigSource, type ConfigUserState } from "@/lib/configurations";
+import { Badge, cx, Tooltip } from "@/components/ui";
+import { fmtDateTime, plural, timeAgo } from "@/lib/format";
+import {
+  CONFIG_TYPE_ORDER, CONFIG_TYPES, keyLabel, stateOf, typeIcon,
+  type ConfigDeviceCounts, type ConfigKeyState, type ConfigPartState, type ConfigSource, type ConfigType, type ConfigUserState,
+} from "@/lib/configurations";
 import { useScope } from "@/lib/scope";
 
 export function ConfigStateBadge({ state }: { state: string | null | undefined }) {
@@ -112,3 +116,91 @@ export function SourcesText({ sources }: { sources: ConfigSource[] | null | unde
 }
 
 export const driftText = (n: number) => (n > 0 ? `${plural(n, "correction")} after something changed it` : "");
+
+/** What a bundle holds, as one chip per part type ("Wi-Fi (2)", "Chrome and Edge", "Taskbar"). */
+export function TypeChips({ parts, className }: { parts: { type: string }[] | null | undefined; className?: string }) {
+  const counts = CONFIG_TYPE_ORDER.map((t) => ({ t, n: (parts ?? []).filter((p) => p.type === t).length })).filter((x) => x.n > 0);
+  if (!counts.length) return <span className="text-[12px] text-ink-400">Nothing configured</span>;
+  return (
+    <span className={cx("inline-flex flex-wrap gap-1", className)}>
+      {counts.map(({ t, n }) => {
+        const Icon = typeIcon(t);
+        return (
+          <span key={t} className="inline-flex items-center gap-1 rounded-md bg-ink-100 px-1.5 py-0.5 text-[11.5px] font-medium text-ink-700">
+            <Icon className="size-3 text-ink-500" aria-hidden />
+            {CONFIG_TYPES[t as ConfigType].short}{n > 1 ? ` (${n})` : ""}
+          </span>
+        );
+      })}
+    </span>
+  );
+}
+
+/** The detail of one part on one device: what failed, warnings, settings with a state of their own, users. */
+function PartDetail({ part }: { part: ConfigPartState }) {
+  const scope = useScope();
+  return (
+    <>
+      {part.detail && <p className={cx("mt-0.5 text-[12.5px] break-words", part.state === "failed" ? "text-red-700" : "text-ink-600")}>{part.detail}</p>}
+      <Warnings warnings={part.warnings} />
+      <KeysList keys={part.keys} />
+      <UsersList users={part.users} />
+      {(part.overridden_by?.length ?? 0) > 0 && (
+        <ul className="mt-1 space-y-0.5 text-[12.5px] text-ink-500">
+          {part.overridden_by!.map((o) => (
+            <li key={o.key}>
+              {keyLabel(o.key)}: set by <Link to={scope.to(`/configurations/${o.configuration_id}`)} className="text-brand-700 hover:underline">{o.name}</Link> instead
+            </li>
+          ))}
+        </ul>
+      )}
+      {part.drift_corrections > 0 && (
+        <Tooltip content={part.last_drift_at ? `Last ${fmtDateTime(part.last_drift_at)}` : ""}>
+          <span className="mt-0.5 block text-[12px] text-amber-700">{driftText(part.drift_corrections)}</span>
+        </Tooltip>
+      )}
+    </>
+  );
+}
+
+const needsLook = (p: ConfigPartState) => p.state === "failed" || (p.keys ?? []).some((k) => k.state === "contested" || k.state === "failed");
+
+/**
+ * The parts of a bundle on one device. One part shows its detail directly; several fold into a line that says how
+ * they are doing and opens to a row per part (open from the start when one needs a look).
+ */
+export function PartStates({ parts }: { parts: ConfigPartState[] | null | undefined }) {
+  const list = parts ?? [];
+  const [open, setOpen] = useState(() => list.some(needsLook));
+  if (list.length === 0) return null;
+  if (list.length === 1) return <PartDetail part={list[0]!} />;
+  const applied = list.filter((p) => p.state === "applied").length;
+  const failed = list.filter((p) => p.state === "failed").length;
+  const checked = list.map((p) => p.checked_at).filter(Boolean).sort().pop();
+  return (
+    <div className="mt-1">
+      <button type="button" data-noclick aria-expanded={open} onClick={(e) => { e.stopPropagation(); setOpen((o) => !o); }}
+        className="inline-flex items-center gap-1 text-[12.5px] text-ink-600 hover:text-ink-900">
+        {open ? <ChevronDown className="size-3.5" aria-hidden /> : <ChevronRight className="size-3.5" aria-hidden />}
+        <span>
+          {applied} of {plural(list.length, "part")} applied{failed ? <span className="font-medium text-red-700">, {failed} failed</span> : null}
+          {checked && !open && <span className="text-ink-400"> · checked {timeAgo(checked)}</span>}
+        </span>
+      </button>
+      {open && (
+        <ul className="mt-1 space-y-2 border-l-2 border-ink-100 pl-3">
+          {list.map((p) => (
+            <li key={p.part_id}>
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[13px]">
+                <TypeIcon type={p.type} className="size-3.5 text-ink-400" />
+                <span className="font-medium text-ink-800">{p.label}</span>
+                <ConfigStateBadge state={p.state} />
+              </div>
+              <PartDetail part={p} />
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}

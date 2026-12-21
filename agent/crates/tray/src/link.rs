@@ -174,7 +174,7 @@ fn connect(name: &str) -> io::Result<File> {
     Ok(pipe)
 }
 
-/// Tells the windows of this session that settings changed (protocol section 16.8): first with `TraySettings`, which
+/// Tells the windows of this session that settings changed (protocol section 16.21): first with `TraySettings`, which
 /// the taskbar reads, then with no parameter. Each window gets at most 2 seconds, and hung ones are skipped.
 fn broadcast_settings_change() {
     use windows_sys::Win32::UI::WindowsAndMessaging::{

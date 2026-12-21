@@ -1,5 +1,7 @@
-// Configurations: the shapes of docs/api/rmm.md ("Configurations"), the settings of each type (agent protocol 16.2 to
-// 16.4), and what the configuration pages, the policy editor, and the device page share.
+// Configurations: the shapes of docs/api/rmm.md ("Configurations"), the settings of each part type (agent protocol
+// 16.2 to 16.4), and what the configuration pages, the policy editor, and the device page share. A configuration is a
+// named bundle of parts of different types (Wi-Fi networks, Chrome and Edge, Taskbar and Start); policies and device
+// overrides attach whole bundles.
 import { useQuery } from "@tanstack/react-query";
 import { AppWindow, LayoutPanelLeft, Wifi, type LucideIcon } from "lucide-react";
 import type { Tone } from "@/components/ui";
@@ -34,10 +36,18 @@ export type ConfigSettings = WifiSettings | BrowserSettings | TaskbarSettings;
 
 export type ConfigDeviceCounts = { applied: number; waiting: number; failed: number; other: number };
 
+/** One part of a bundle. `id` is the server's, stable across edits; secrets are never returned, only whether one is stored. */
+export type ConfigPart = {
+  id: number; type: ConfigType; settings: Record<string, any>; secret_fields: string[]; has_secrets: Record<string, boolean>; secret_version: number;
+};
+
 export type Configuration = {
-  id: number; name: string; description: string; type: ConfigType; scope: ConfigScope;
+  id: number; name: string; description: string;
   all_clients: boolean; clients: { id: number; name: string }[]; device_class: ConfigDeviceClass;
-  settings: Record<string, any>; secret_fields: string[]; has_secrets: Record<string, boolean>; secret_version: number; revision: number;
+  parts: ConfigPart[];
+  /** The distinct part types, in part order. */
+  types: ConfigType[];
+  revision: number;
   used_by_count: number; devices: ConfigDeviceCounts;
   created_at: string; created_by_name: string | null; updated_at: string; updated_by_name: string | null;
 };
@@ -45,26 +55,32 @@ export type ConfigurationDetail = Configuration & {
   used_by: { policy_id: number; policy_name: string; disabled: boolean }[];
   overrides: { device_id: number; device_name: string; disabled: boolean }[];
 };
-export type ConfigRevision = { revision: number; settings: Record<string, any>; secret_changed: boolean; note: string | null; changed_at: string; changed_by_name: string | null };
+/** A revision keeps the parts' settings, never their secrets: only whether a part's secret changed. */
+export type ConfigRevisionPart = { id: number; type: ConfigType; settings: Record<string, any>; secret_changed?: boolean };
+export type ConfigRevision = { revision: number; parts: ConfigRevisionPart[]; note: string | null; changed_at: string; changed_by_name: string | null };
 
 export type ConfigKeyState = { key: string; state: string; detail: string };
 export type ConfigUserState = { sid: string; account: string; state: string; detail: string };
 export type ConfigSource = { kind: "policy"; policy_id: number; policy_name: string } | { kind: "device" };
 
-/** A device of a configuration (`GET /rmm/configurations/{id}/devices`). */
-export type ConfigDevice = {
-  device_id: number; device_name: string; client_id: number; client_name: string; online: boolean; state: string; revision: number | null;
+/** How one part of a bundle is doing on one device. */
+export type ConfigPartState = {
+  part_id: number; type: ConfigType; label: string; state: string;
   detail: string | null; warnings: string[] | null; keys: ConfigKeyState[] | null; users: ConfigUserState[] | null;
   applied_at: string | null; checked_at: string | null; drift_corrections: number; last_drift_at: string | null;
-  sources: ConfigSource[] | null; agent_supported: boolean;
+  skipped_keys: string[] | null; overridden_by: { key: string; configuration_id: number; name: string }[] | null;
 };
 
-/** One configuration on a device (`GET /rmm/devices/{id}/configurations`). */
+/** A device of a configuration (`GET /rmm/configurations/{id}/devices`): one row per device, its worst part state. */
+export type ConfigDevice = {
+  device_id: number; device_name: string; client_id: number; client_name: string; online: boolean; state: string; revision: number | null;
+  sources: ConfigSource[] | null; agent_supported: boolean; parts: ConfigPartState[] | null;
+};
+
+/** One configuration on a device (`GET /rmm/devices/{id}/configurations`), with its worst part state. */
 export type DeviceConfigItem = {
-  configuration_id: number; name: string; type: ConfigType; scope: ConfigScope; state: string; revision: number | null; current_revision: number;
-  detail: string | null; warnings: string[] | null; keys: ConfigKeyState[] | null; users: ConfigUserState[] | null;
-  applied_at: string | null; checked_at: string | null; drift_corrections: number; last_drift_at: string | null;
-  sources: ConfigSource[] | null; skipped_keys: string[] | null; overridden_by: { key: string; configuration_id: number; name: string }[] | null;
+  configuration_id: number; name: string; state: string; revision: number | null; current_revision: number;
+  sources: ConfigSource[] | null; parts: ConfigPartState[] | null;
 };
 export type DeviceConfigurations = { supported: boolean; items: DeviceConfigItem[]; reported_at: string | null };
 
@@ -76,13 +92,38 @@ export const CONFIG_AGENT = "0.1.44";
 
 // ---------------------------------------------------------------- the catalog
 
-export const CONFIG_TYPES: Record<ConfigType, { label: string; icon: LucideIcon; scope: ConfigScope; blurb: string }> = {
-  wifi: { label: "Wi-Fi network", icon: Wifi, scope: "machine", blurb: "A network every user of the device connects to, with its password." },
-  browser: { label: "Browser settings", icon: AppWindow, scope: "machine", blurb: "Chrome and Edge policies: homepage, extensions, password manager, and more." },
-  taskbar: { label: "Taskbar and Start", icon: LayoutPanelLeft, scope: "user", blurb: "Start on the left, Search, Task View, and Widgets, for each user." },
+/**
+ * The part types, in the order the editor lists them. `label` names one part, `section` the editor section, `short` a
+ * chip. `multiple`: a bundle may hold several parts of the type (Wi-Fi networks), otherwise at most one.
+ */
+export const CONFIG_TYPES: Record<ConfigType, {
+  label: string; section: string; short: string; icon: LucideIcon; scope: ConfigScope; multiple: boolean; blurb: string;
+}> = {
+  wifi: {
+    label: "Wi-Fi network", section: "Wi-Fi networks", short: "Wi-Fi", icon: Wifi, scope: "machine", multiple: true,
+    blurb: "Networks every user of the device connects to, each with its password.",
+  },
+  browser: {
+    label: "Chrome and Edge", section: "Chrome and Edge", short: "Chrome and Edge", icon: AppWindow, scope: "machine", multiple: false,
+    blurb: "Browser policies: homepage, extensions, password manager, and more.",
+  },
+  taskbar: {
+    label: "Taskbar and Start", section: "Taskbar and Start", short: "Taskbar", icon: LayoutPanelLeft, scope: "user", multiple: false,
+    blurb: "Start on the left, Search, Task View, and Widgets, for each user.",
+  },
 };
+export const CONFIG_TYPE_ORDER = Object.keys(CONFIG_TYPES) as ConfigType[];
 export const typeLabel = (t: string) => CONFIG_TYPES[t as ConfigType]?.label ?? t;
 export const typeIcon = (t: string): LucideIcon => CONFIG_TYPES[t as ConfigType]?.icon ?? AppWindow;
+
+/** A part in words: a Wi-Fi network by its name, the others by their type. */
+export function partLabel(type: string, settings: Record<string, any> | null | undefined): string {
+  if (type === "wifi" && settings?.ssid) return String(settings.ssid);
+  return typeLabel(type);
+}
+
+/** The most parts one configuration holds. */
+export const MAX_PARTS = 50;
 
 export const DEVICE_CLASS_LABEL: Record<ConfigDeviceClass, string> = { workstation: "Workstations", server: "Servers", all: "Workstations and servers" };
 
@@ -101,6 +142,22 @@ export const CONFIG_STATE: Record<string, { label: string; tone: Tone; help: str
   contested: { label: "Contested", tone: "yellow", help: "Something else keeps changing it, usually Group Policy. The agent sets it again at each hourly check." },
 };
 export const stateOf = (s: string | null | undefined) => CONFIG_STATE[s ?? "pending"] ?? { label: s ?? "", tone: "gray" as Tone, help: "" };
+/**
+ * States from the one that most needs a technician to the least, for a bundle's state from its parts' states: one
+ * failed part fails the bundle; an applied part outranks one that does not apply to the device.
+ */
+const STATE_ORDER = ["failed", "unsupported", "waiting_secret", "pending", "removing", "waiting_sign_in", "applied", "overridden", "not_applicable"];
+export function worstState(states: (string | null | undefined)[]): string {
+  let best = "";
+  let rank = Infinity;
+  for (const s of states) {
+    if (!s) continue;
+    const r = STATE_ORDER.indexOf(s);
+    const rr = r < 0 ? STATE_ORDER.length : r;
+    if (rr < rank) { rank = rr; best = s; }
+  }
+  return best || "pending";
+}
 /** Device states grouped as the counts are: `waiting` covers pending, sign-in, server, and removing. */
 export const isWaiting = (s: string) => ["pending", "waiting_sign_in", "waiting_secret", "removing"].includes(s);
 
@@ -319,12 +376,24 @@ export function taskbarValueLabel(k: string, v: string | boolean): string {
 
 // ---------------------------------------------------------------- summaries and conflict keys
 
-/** One line saying what a configuration sets. */
+/** The parts of a bundle in a few words: "BWL-Office, BWL-Guest · Taskbar and Start". */
+export function bundleSummary(parts: { type: string; settings: Record<string, any> }[] | null | undefined): string {
+  if (!parts?.length) return "Nothing configured";
+  const out: string[] = [];
+  for (const t of CONFIG_TYPE_ORDER) {
+    const mine = parts.filter((p) => p.type === t);
+    if (!mine.length) continue;
+    out.push(t === "wifi" ? `Wi-Fi ${mine.map((p) => partLabel(p.type, p.settings)).join(", ")}` : typeLabel(t));
+  }
+  return out.join(" · ");
+}
+
+/** One line saying what a part sets. */
 export function summarize(type: string, s: Record<string, any> | null | undefined): string {
   if (!s) return "";
   if (type === "wifi") {
     const sec = WIFI_SECURITY.find((x) => x.value === s.security)?.label ?? s.security;
-    return `${s.ssid} · ${sec}${s.hidden ? " · hidden network" : ""}${s.auto_connect === false ? " · connects when chosen" : ""}`;
+    return `${sec}${s.hidden ? " · hidden network" : ""}${s.auto_connect === false ? " · connects when chosen" : ""}`;
   }
   if (type === "browser") {
     const b = (s.browsers ?? []).map((x: string) => BROWSERS.find((y) => y.value === x)?.label ?? x).join(" and ");
