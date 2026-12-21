@@ -419,6 +419,13 @@ func (m *module) onEvent(ctx context.Context, c *agentConn, raw []byte) error {
 		m.onLibraryEvent(ctx, c, ev.Severity, ev.Message, ev.Data)
 	case "configuration":
 		m.onConfigurationEvent(ctx, c, ev.Severity, ev.Message, ev.Data)
+	case "reboot_initiated":
+		if src, _ := ev.Data["source"].(string); src == "configuration" {
+			m.onConfigurationRestart(ctx, c, ev.Severity, ev.Message, ev.Data)
+			return nil
+		}
+		m.a.LogActivity(ctx, app.Activity{DeviceID: c.deviceID, Kind: "agent.reboot_initiated", Severity: ev.Severity, Message: nonEmpty(ev.Message, ev.Kind),
+			Data: boundEventData(ev.Data)})
 	case "condition":
 		id, _ := ev.Data["condition_id"].(string)
 		state, _ := ev.Data["state"].(string)

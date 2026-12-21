@@ -1,14 +1,15 @@
 // The configuration form: a named bundle of parts. Name, description, and where it applies are the bundle's; each part
 // type has a section with its own draft, fields, and checks (PART_DEFS), so a new type joins by adding an entry there
-// and in CONFIG_TYPES. Shapes: docs/api/rmm.md "Configurations"; part settings in agent protocol 16.2 to 16.17. The
-// stage 1 types are here; the others are in forms-ux, forms-device, forms-security, and forms-advanced.
+// and in CONFIG_TYPES. Shapes: docs/api/rmm.md "Configurations"; part settings in agent protocol 16.2 to 16.31. The
+// stage 1 types are here (Wi-Fi with its enterprise security, 16.26); the others are in forms-ux, forms-device,
+// forms-security, forms-advanced, forms-join, forms-network, forms-apps, and forms-certs.
 import { Plus, Trash2 } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import { Badge, Button, Checkbox, cx, Field, HelpTip, IconButton, Input, Select, Switch, Textarea } from "@/components/ui";
 import {
-  BROWSERS, CONFIG_TYPE_ORDER, CURATED, DEVICE_CLASS_LABEL, entryBrowsers, MAX_PARTS, POLICY_NAME_RE, policyValueProblem, ssidProblem, TASKBAR,
+  BROWSERS, CONFIG_TYPE_ORDER, CURATED, DEVICE_CLASS_LABEL, entryBrowsers, isEnterprise, MAX_PARTS, POLICY_NAME_RE, policyValueProblem, ssidProblem, TASKBAR,
   WIFI_SECURITY, wifiPasswordProblem,
-  type BrowserName, type BrowserPolicy, type ConfigDeviceClass, type Configuration, type ConfigType, type PolicyValue, type TaskbarKey, type TaskbarMode,
+  type BrowserName, type BrowserPolicy, type ConfigDeviceClass, type Configuration, type ConfigType, type CredentialsRefused, type PolicyValue, type TaskbarKey, type TaskbarMode,
   type WifiSecurity,
 } from "@/lib/configurations";
 import { randomId, Segmented, StringList } from "../shared";
@@ -19,13 +20,22 @@ import { registryDef, scriptDef } from "./forms-advanced";
 import { accountsDef, passwordDef, powerDef, screenLockDef, timeDef } from "./forms-device";
 import { featuresDef, hardeningDef, restrictionsDef } from "./forms-security";
 import { explorerDef, wallpaperDef } from "./forms-ux";
+import { adminPasswordDef, deviceNameDef, domainJoinDef, localGroupsDef, remoteDesktopDef } from "./forms-join";
+import { firewallDef, vpnDef } from "./forms-network";
+import { drivesDef, officeDef, onedriveDef, printersDef } from "./forms-apps";
+import { certificatesDef, rootsOf } from "./forms-certs";
+import { isHostName } from "@/lib/configStage3";
 
 export type Problems = Record<string, string>;
 
 // ---------------------------------------------------------------- the part registry
 
-/** Which clients' devices the bundle reaches (for pickers that must match it, such as library images). */
-export type BundleReach = { all_clients: boolean; client_ids: number[] };
+/**
+ * What a part's fields may need from the rest of the bundle: which clients' devices it reaches (for pickers that must
+ * match it, such as library images), and the trusted roots its certificates parts add (for enterprise Wi-Fi).
+ */
+export type BundleReach = { all_clients: boolean; client_ids: number[]; roots: BundleRoot[] };
+export type BundleRoot = { thumbprint: string; label: string };
 
 /** What a part's fields get: its draft, a setter, its problems, which of its secrets are stored, and the bundle's reach. */
 export type PartFieldsProps<D> = { draft: D; set: (fn: (d: D) => D) => void; problems: Problems; stored: Record<string, boolean>; bundle: BundleReach };
@@ -45,12 +55,23 @@ export type PartDef<D> = {
   problemsOf: (d: D, stored: Record<string, boolean>) => Problems;
   conflictKeys: (d: D) => string[];
   Fields: (p: PartFieldsProps<D>) => ReactNode;
+  /** Checks that need the rest of the bundle (enterprise Wi-Fi's roots). */
+  bundleProblemsOf?: (d: D, bundle: { roots: BundleRoot[] }) => Problems;
 };
 
 // ---------------------------------------------------------------- Wi-Fi
 
-/** `password`: a new password; empty keeps the stored one. */
-export type WifiDraft = { ssid: string; security: WifiSecurity; auto_connect: boolean; hidden: boolean; password: string };
+/** `password`: a new password; empty keeps the stored one. The EAP fields apply to enterprise security (16.26). */
+export type WifiDraft = {
+  ssid: string; security: WifiSecurity; auto_connect: boolean; hidden: boolean; password: string;
+  auth: "user" | "machine" | "machine_or_user"; credentials: "windows_sign_in" | "prompt"; server_names: string[]; roots: string[];
+  /** The roots are on the devices already (Group Policy, an image): not asked of this bundle's certificates. */
+  roots_on_devices: boolean;
+};
+
+/** A SHA-1 thumbprint as Windows shows it, with spaces or colons, made 40 lowercase hex digits. */
+export const normThumb = (t: string) => t.replace(/[\s:]/g, "").toLowerCase();
+const thumbProblem = (t: string) => (/^[0-9a-f]{40}$/.test(normThumb(t)) ? null : "A thumbprint is 40 hex digits.");
 
 /** A write-only password: blank keeps what is stored. The stored one can be replaced, never shown. */
 function PasswordField({ value, onChange, stored, error }: { value: string; onChange: (v: string) => void; stored: boolean; error?: string }) {
@@ -73,7 +94,49 @@ function PasswordField({ value, onChange, stored, error }: { value: string; onCh
   );
 }
 
-function WifiFields({ draft: w, set, problems, stored }: PartFieldsProps<WifiDraft>) {
+function EnterpriseFields({ w, patch, problems, roots }: { w: WifiDraft; patch: (p: Partial<WifiDraft>) => void; problems: Problems; roots: BundleRoot[] }) {
+  const unused = roots.filter((r) => !w.roots.map(normThumb).includes(r.thumbprint));
+  return (
+    <div className="space-y-4 rounded-xl border border-ink-200 bg-ink-50/50 p-4">
+      <p className="text-[13px] text-ink-600">
+        PEAP with MSCHAPv2: users sign in with their own account, which a RADIUS server checks. Users are never asked whether to trust an unknown
+        server, so a fake access point cannot collect their passwords. Certificate sign-in (EAP-TLS) is not offered yet.
+      </p>
+      <Field label="Who signs in" hint="Device sign-in uses the computer's domain account, so it needs a domain-joined device; elsewhere Device or user works as User.">
+        <Segmented<WifiDraft["auth"]> label="Who signs in" value={w.auth} onChange={(auth) => patch({ auth })}
+          options={[{ value: "user", label: "User" }, { value: "machine", label: "Device" }, { value: "machine_or_user", label: "Device or user" }]} />
+      </Field>
+      {w.auth !== "machine" && (
+        <Field label="User's sign-in">
+          <Segmented<WifiDraft["credentials"]> label="User's sign-in" value={w.credentials} onChange={(credentials) => patch({ credentials })}
+            options={[{ value: "windows_sign_in", label: "Their Windows sign-in" }, { value: "prompt", label: "Asked at the first connection" }]} />
+        </Field>
+      )}
+      <Field label="RADIUS server names" required error={problems.server_names} hint="1 to 10. The server's certificate must name one of them.">
+        <StringList value={w.server_names} onChange={(server_names) => patch({ server_names })} placeholder="nps01.corp.example" emptyText="No server names yet."
+          validate={(v) => (isHostName(v) ? null : "Enter a host name, such as nps01.corp.example.")} />
+      </Field>
+      <Field label="Trusted roots" required error={problems.roots}
+        hint="1 to 10 thumbprints of the root certificates the RADIUS server's certificate must chain to. Each must be on the devices: add it in the Certificates section of this configuration.">
+        <div className="space-y-2">
+          <StringList value={w.roots} onChange={(r) => patch({ roots: r.map(normThumb) })} placeholder="a1b2c3… (40 hex digits)" emptyText="No roots yet." validate={thumbProblem} />
+          {unused.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5 text-[12.5px] text-ink-600">
+              Roots in this configuration:
+              {unused.map((r) => (
+                <Button key={r.thumbprint} size="sm" icon={Plus} onClick={() => patch({ roots: [...w.roots, r.thumbprint] })}>{r.label}</Button>
+              ))}
+            </div>
+          )}
+          <Checkbox checked={w.roots_on_devices} onChange={(roots_on_devices) => patch({ roots_on_devices })}
+            label="These roots are on the devices already (from Group Policy or the device image)" />
+        </div>
+      </Field>
+    </div>
+  );
+}
+
+function WifiFields({ draft: w, set, problems, stored, bundle }: PartFieldsProps<WifiDraft>) {
   const patch = (p: Partial<WifiDraft>) => set((d) => ({ ...d, ...p }));
   return (
     <div className="space-y-4">
@@ -85,8 +148,9 @@ function WifiFields({ draft: w, set, problems, stored }: PartFieldsProps<WifiDra
         <RadioCards<WifiSecurity> label="Security" value={w.security} onChange={(security) => patch({ security })}
           options={WIFI_SECURITY.map((s) => ({ value: s.value, label: s.label, help: s.help }))} />
       </div>
-      {w.security !== "open" && <PasswordField value={w.password} onChange={(password) => patch({ password })} stored={!!stored.password} error={problems.password} />}
-      {w.security === "open" && stored.password && <p className="text-[12.5px] text-ink-500">Saving deletes the stored password of this network.</p>}
+      {w.security !== "open" && !isEnterprise(w.security) && <PasswordField value={w.password} onChange={(password) => patch({ password })} stored={!!stored.password} error={problems.password} />}
+      {(w.security === "open" || isEnterprise(w.security)) && stored.password && <p className="text-[12.5px] text-ink-500">Saving deletes the stored password of this network.</p>}
+      {isEnterprise(w.security) && <EnterpriseFields w={w} patch={patch} problems={problems} roots={bundle.roots} />}
       <div className="space-y-2">
         <Switch checked={w.auto_connect} onChange={(auto_connect) => patch({ auto_connect })} label="Connect automatically" help="Devices join it whenever it is in range." />
         <Switch checked={w.hidden} onChange={(hidden) => patch({ hidden })} label="Hidden network" help="The network does not broadcast its name." />
@@ -96,16 +160,36 @@ function WifiFields({ draft: w, set, problems, stored }: PartFieldsProps<WifiDra
 }
 
 const wifiDef: PartDef<WifiDraft> = {
-  blank: () => ({ ssid: "", security: "wpa2_personal", auto_connect: true, hidden: false, password: "" }),
-  draftOf: (s) => ({ ssid: s.ssid ?? "", security: s.security ?? "wpa2_personal", auto_connect: s.auto_connect !== false, hidden: !!s.hidden, password: "" }),
-  settingsOf: (w) => ({ ssid: w.ssid, security: w.security, auto_connect: w.auto_connect, hidden: w.hidden }),
-  secretsOf: (w) => (w.security !== "open" && w.password ? { password: w.password } : undefined),
+  blank: () => ({
+    ssid: "", security: "wpa2_personal", auto_connect: true, hidden: false, password: "",
+    auth: "user", credentials: "windows_sign_in", server_names: [], roots: [], roots_on_devices: false,
+  }),
+  draftOf: (s) => ({
+    ssid: s.ssid ?? "", security: s.security ?? "wpa2_personal", auto_connect: s.auto_connect !== false, hidden: !!s.hidden, password: "",
+    auth: s.eap?.authentication ?? "user", credentials: s.eap?.credentials ?? "windows_sign_in", server_names: s.eap?.server_names ?? [],
+    roots: s.eap?.trusted_root_thumbprints ?? [], roots_on_devices: !!s.eap?.roots_on_devices,
+  }),
+  settingsOf: (w) => ({
+    ssid: w.ssid, security: w.security, auto_connect: w.auto_connect, hidden: w.hidden,
+    ...(isEnterprise(w.security) ? {
+      eap: {
+        method: "peap_mschapv2", authentication: w.auth, ...(w.auth !== "machine" ? { credentials: w.credentials } : {}),
+        server_names: w.server_names, trusted_root_thumbprints: w.roots.map(normThumb), ...(w.roots_on_devices ? { roots_on_devices: true } : {}),
+      },
+    } : {}),
+  }),
+  secretsOf: (w) => (w.security !== "open" && !isEnterprise(w.security) && w.password ? { password: w.password } : undefined),
   labelOf: (w) => w.ssid.trim() || "New network",
   problemsOf: (w, stored) => {
     const out: Problems = {};
     const s = ssidProblem(w.ssid);
     if (s) out.ssid = s;
-    if (w.security !== "open") {
+    if (isEnterprise(w.security)) {
+      if (w.server_names.length < 1 || w.server_names.length > 10) out.server_names = "Enter 1 to 10 server names.";
+      if (w.roots.length < 1 || w.roots.length > 10) out.roots = "Enter 1 to 10 trusted roots.";
+      else if (w.roots.some((t) => thumbProblem(t))) out.roots = "A thumbprint is 40 hex digits.";
+      else if (new Set(w.roots.map(normThumb)).size !== w.roots.length) out.roots = "Each root only once.";
+    } else if (w.security !== "open") {
       if (w.password) {
         const p = wifiPasswordProblem(w.password);
         if (p) out.password = p;
@@ -115,6 +199,13 @@ const wifiDef: PartDef<WifiDraft> = {
   },
   conflictKeys: (w) => [`wifi:${w.ssid.toLowerCase()}`],
   Fields: WifiFields,
+  bundleProblemsOf: (w, b): Problems => {
+    if (!isEnterprise(w.security) || w.roots_on_devices) return {};
+    const missing = w.roots.map(normThumb).filter((t) => !b.roots.some((r) => r.thumbprint === t));
+    return missing.length
+      ? { roots: `Add ${missing.length === 1 ? "this root" : "these roots"} as trusted roots in the Certificates section, or mark them as already on the devices: ${missing.map((t) => `${t.slice(0, 8)}…`).join(", ")}.` }
+      : {};
+  },
 };
 
 // ---------------------------------------------------------------- Chrome and Edge
@@ -467,12 +558,21 @@ export const PART_DEFS: { [T in ConfigType]: PartDef<any> } = {
   wifi: wifiDef, browser: browserDef, taskbar: taskbarDef, explorer: explorerDef, wallpaper: wallpaperDef,
   time: timeDef, power: powerDef, screen_lock: screenLockDef, local_accounts: accountsDef, password_policy: passwordDef,
   hardening: hardeningDef, restrictions: restrictionsDef, features_services: featuresDef, registry: registryDef, script: scriptDef,
+  domain_join: domainJoinDef, device_name: deviceNameDef, admin_password: adminPasswordDef, local_groups: localGroupsDef,
+  mapped_drives: drivesDef, printers: printersDef, certificates: certificatesDef, firewall_rules: firewallDef, vpn: vpnDef,
+  onedrive: onedriveDef, remote_desktop: remoteDesktopDef, office: officeDef,
 };
+
+/** The trusted roots the bundle's certificates parts add. */
+export const bundleRoots = (f: ConfigForm): BundleRoot[] => f.parts.filter((p) => p.type === "certificates").flatMap((p) => rootsOf(p.draft));
 
 // ---------------------------------------------------------------- the form
 
-/** A part being edited. `id` is the stored part's (absent for a new one); `stored` says which of its secrets are kept. */
-export type PartDraft = { uid: string; id?: number; type: ConfigType; draft: any; stored: Record<string, boolean> };
+/**
+ * A part being edited. `id` is the stored part's (absent for a new one); `stored` says which of its secrets are kept;
+ * `refused` that the domain refused its stored join password (cleared by a new one).
+ */
+export type PartDraft = { uid: string; id?: number; type: ConfigType; draft: any; stored: Record<string, boolean>; refused?: CredentialsRefused | null };
 
 export type ConfigForm = {
   name: string; description: string; all_clients: boolean; client_ids: number[]; device_class: ConfigDeviceClass;
@@ -491,7 +591,7 @@ export function formOf(c: Configuration): ConfigForm {
   return {
     name: c.name, description: c.description ?? "", all_clients: c.all_clients, client_ids: c.clients.map((x) => x.id), device_class: c.device_class,
     parts: (c.parts ?? []).filter((p) => PART_DEFS[p.type]).map((p) => ({
-      uid: `part-${p.id}`, id: p.id, type: p.type, draft: PART_DEFS[p.type].draftOf(p.settings ?? {}), stored: { ...(p.has_secrets ?? {}) },
+      uid: `part-${p.id}`, id: p.id, type: p.type, draft: PART_DEFS[p.type].draftOf(p.settings ?? {}), stored: { ...(p.has_secrets ?? {}) }, refused: p.credentials_refused ?? null,
     })),
     note: "",
   };
@@ -511,9 +611,12 @@ export function problemsOf(f: ConfigForm, opts: { single: boolean }): FormProble
   if (f.parts.length > MAX_PARTS) general.parts = `A configuration holds at most ${MAX_PARTS} parts.`;
   // Two parts of one bundle may not set the same thing; the later one is marked.
   const seen = new Map<string, string>();
+  const roots = bundleRoots(f);
   for (const p of f.parts) {
     const def = PART_DEFS[p.type];
-    const mine = { ...def.problemsOf(p.draft, p.stored) };
+    const own = def.problemsOf(p.draft, p.stored);
+    // A part's own problems come first; the bundle's checks only fill fields that are otherwise fine.
+    const mine = { ...def.bundleProblemsOf?.(p.draft, { roots }), ...own };
     for (const k of def.conflictKeys(p.draft)) {
       const other = seen.get(k);
       if (other && !mine.ssid) {

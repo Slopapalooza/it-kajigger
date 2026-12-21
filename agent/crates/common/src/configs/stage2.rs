@@ -19,7 +19,7 @@ pub enum Mode {
     Enforce,
 }
 
-fn mode(entry: &Map<String, Value>, what: &str) -> Result<Mode, String> {
+pub(super) fn mode(entry: &Map<String, Value>, what: &str) -> Result<Mode, String> {
     match text(entry, "mode")?.as_deref() {
         None | Some("once") => Ok(Mode::Once),
         Some("enforce") => Ok(Mode::Enforce),
@@ -28,7 +28,7 @@ fn mode(entry: &Map<String, Value>, what: &str) -> Result<Mode, String> {
 }
 
 /// Refuses fields other than `known`.
-fn only(s: &Map<String, Value>, known: &[&str], what: &str) -> Result<(), String> {
+pub(super) fn only(s: &Map<String, Value>, known: &[&str], what: &str) -> Result<(), String> {
     for k in s.keys() {
         if !known.contains(&k.as_str()) {
             return Err(format!("{what}field \"{}\" is not known", short(k)));
@@ -37,25 +37,25 @@ fn only(s: &Map<String, Value>, known: &[&str], what: &str) -> Result<(), String
     Ok(())
 }
 
-fn present<'a>(s: &'a Map<String, Value>, key: &str) -> Option<&'a Value> {
+pub(super) fn present<'a>(s: &'a Map<String, Value>, key: &str) -> Option<&'a Value> {
     s.get(key).filter(|v| !v.is_null())
 }
 
-fn opt_text(s: &Map<String, Value>, key: &str) -> Result<Option<String>, String> {
+pub(super) fn opt_text(s: &Map<String, Value>, key: &str) -> Result<Option<String>, String> {
     match present(s, key) {
         None => Ok(None),
         Some(_) => text(s, key),
     }
 }
 
-fn opt_flag(s: &Map<String, Value>, key: &str) -> Result<Option<bool>, String> {
+pub(super) fn opt_flag(s: &Map<String, Value>, key: &str) -> Result<Option<bool>, String> {
     match present(s, key) {
         None => Ok(None),
         Some(_) => flag(s, key),
     }
 }
 
-fn number(s: &Map<String, Value>, key: &str, min: u64, max: u64) -> Result<Option<u64>, String> {
+pub(super) fn number(s: &Map<String, Value>, key: &str, min: u64, max: u64) -> Result<Option<u64>, String> {
     match present(s, key) {
         None => Ok(None),
         Some(v) => match v.as_u64() {
@@ -65,7 +65,7 @@ fn number(s: &Map<String, Value>, key: &str, min: u64, max: u64) -> Result<Optio
     }
 }
 
-fn object<'a>(s: &'a Map<String, Value>, key: &str) -> Result<Option<&'a Map<String, Value>>, String> {
+pub(super) fn object<'a>(s: &'a Map<String, Value>, key: &str) -> Result<Option<&'a Map<String, Value>>, String> {
     match present(s, key) {
         None => Ok(None),
         Some(Value::Object(o)) => Ok(Some(o)),
@@ -73,7 +73,7 @@ fn object<'a>(s: &'a Map<String, Value>, key: &str) -> Result<Option<&'a Map<Str
     }
 }
 
-fn choice<T: Copy>(s: &Map<String, Value>, key: &str, choices: &[(&str, T)]) -> Result<Option<T>, String> {
+pub(super) fn choice<T: Copy>(s: &Map<String, Value>, key: &str, choices: &[(&str, T)]) -> Result<Option<T>, String> {
     match opt_text(s, key)? {
         None => Ok(None),
         Some(t) => choices
@@ -87,7 +87,7 @@ fn choice<T: Copy>(s: &Map<String, Value>, key: &str, choices: &[(&str, T)]) -> 
     }
 }
 
-fn no_control(t: &str) -> bool {
+pub(super) fn no_control(t: &str) -> bool {
     !t.chars().any(|c| c.is_control())
 }
 
@@ -330,7 +330,9 @@ pub fn machine_typed(path: &str, name: Option<&str>) -> Option<&'static str> {
 /// places the agent's own registry writes may reach. Service start types are left out: `features_services` sets
 /// them through the service manager, never as registry values.
 pub fn machine_typed_written(path: &str, name: Option<&str>) -> Option<&'static str> {
-    typed_in(MACHINE_TYPED, &without_wow(path), name).or_else(|| typed_in(MACHINE_TYPED, path, name))
+    typed_in(MACHINE_TYPED, &without_wow(path), name)
+        .or_else(|| typed_in(MACHINE_TYPED, path, name))
+        .or_else(|| super::stage3::machine_typed3(&without_wow(path), name))
 }
 
 /// Every service's `Start` and `DelayedAutostart` values belong to `features_services` (16.17), so a `registry`
@@ -373,11 +375,12 @@ pub fn user_typed_key(path: &str) -> Option<&'static str> {
         .iter()
         .find(|(k, n, _)| n.is_none() && under(path, k))
         .map(|(_, _, t)| *t)
+        .or_else(|| super::stage3::user_typed_key3(path))
 }
 
 /// The type a user-hive place belongs to, if any.
 pub fn user_typed(path: &str, name: Option<&str>) -> Option<&'static str> {
-    typed_in(USER_TYPED, path, name)
+    typed_in(USER_TYPED, path, name).or_else(|| super::stage3::user_typed3(path, name))
 }
 
 /// `SOFTWARE\WOW6432Node\x` as `SOFTWARE\x` (and `...\Classes\WOW6432Node` likewise), so the 32-bit twin of a place
@@ -418,7 +421,7 @@ impl TimeSettings {
     }
 }
 
-fn host_ok(h: &str) -> bool {
+pub(super) fn host_ok(h: &str) -> bool {
     if h.parse::<std::net::IpAddr>().is_ok() {
         return true;
     }
@@ -578,6 +581,9 @@ pub fn registry_refused(path: &str, name: Option<&str>, user: bool) -> Option<St
     let p = without_wow(path);
     if itkj(&p, name) {
         return Some("IT-Kajigger's own settings are never written by configurations".into());
+    }
+    if let Some(why) = super::stage3::never_written3(&p, name, false) {
+        return Some(why);
     }
     // A service the agent or another section depends on: nothing in its key or below it (16.7, 16.17).
     if let Some((service, _)) = service_key(&p) {

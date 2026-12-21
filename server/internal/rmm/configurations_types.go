@@ -1,6 +1,7 @@
 package rmm
 
-// Configuration types (docs/agent-protocol.md sections 16.2 to 16.4; stage 2 in configurations_types2.go): what each
+// Configuration types (docs/agent-protocol.md sections 16.2 to 16.4; stage 2 in configurations_types2.go, stage 3 in
+// configurations_types3.go): what each
 // type's settings and secrets look like, how they are checked and normalized, and which conflict keys each one claims.
 // The agent checks the same rules again.
 
@@ -11,6 +12,7 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 )
@@ -18,9 +20,13 @@ import (
 // configMinAgent is the first agent version with configurations (capability "configurations" and the three types).
 const configMinAgent = "0.1.44"
 
-// configStage2MinAgent is the first agent version assumed to apply the stage 2 types while its device is offline (a
-// connected agent says per type, with its config.<type> capabilities).
-const configStage2MinAgent = configMinAgent
+// configStage2MinAgent and configStage3MinAgent are the first agent versions assumed to apply the stage 2 and stage 3
+// types while their device is offline (a connected agent says per type, with its config.<type> capabilities). All three
+// stages ship in the same agent release.
+const (
+	configStage2MinAgent = configMinAgent
+	configStage3MinAgent = configMinAgent
+)
 
 // cfgType describes one part type of a configuration bundle.
 type cfgType struct {
@@ -29,7 +35,9 @@ type cfgType struct {
 	Scope    string   // machine | user, when scopeOf does not decide it from the settings
 	Secrets  []string // the secret fields the type has
 	Multiple bool     // a bundle may hold several parts of the type (Wi-Fi networks); others at most one
-	Stage2   bool     // a stage 2 type (16.5): offline devices need configStage2MinAgent
+	Stage    int      // 2 or 3 for the stage 2 (16.5) and stage 3 (16.18) types: offline devices need that stage's agent
+	// keysPerPart: the keys hold the part's id (cfgPartToken), so parts never conflict with each other (firewall_rules).
+	keysPerPart bool
 	// scopeOf decides the scope from the settings, for types whose scope depends on them (registry hive, script run_as).
 	scopeOf func(settings map[string]any) string
 	// normalize checks settings and returns them in their stored shape (defaults filled in, unknown fields refused).
@@ -97,14 +105,20 @@ func hasControl(s string) bool {
 
 // ---------------------------------------------------------------- wifi (16.2)
 
-var wifiSecurity = []string{"wpa2_personal", "wpa3_personal", "open"}
+var wifiSecurity = []string{"wpa2_personal", "wpa3_personal", "open", "wpa2_enterprise", "wpa3_enterprise"}
+
+// wifiEnterprise reports whether settings are an enterprise network (16.26): no secret, and config.wifi_enterprise.
+func wifiEnterprise(s map[string]any) bool {
+	return s["security"] == "wpa2_enterprise" || s["security"] == "wpa3_enterprise"
+}
 
 func normalizeWifi(raw json.RawMessage) (map[string]any, error) {
 	var in struct {
-		SSID        *string `json:"ssid"`
-		Security    *string `json:"security"`
-		AutoConnect *bool   `json:"auto_connect"`
-		Hidden      *bool   `json:"hidden"`
+		SSID        *string    `json:"ssid"`
+		Security    *string    `json:"security"`
+		AutoConnect *bool      `json:"auto_connect"`
+		Hidden      *bool      `json:"hidden"`
+		EAP         *wifiEAPIn `json:"eap"`
 	}
 	if err := decodeStrict(raw, &in); err != nil {
 		return nil, err
@@ -120,10 +134,23 @@ func normalizeWifi(raw json.RawMessage) (map[string]any, error) {
 		return nil, settingErr("settings.ssid", "no control characters")
 	}
 	if in.Security == nil || !slices.Contains(wifiSecurity, *in.Security) {
-		return nil, settingErr("settings.security", "must be wpa2_personal, wpa3_personal, or open")
+		return nil, settingErr("settings.security", "must be %s", cfgOrList(wifiSecurity))
 	}
-	return map[string]any{"ssid": ssid, "security": *in.Security, "auto_connect": boolOr(in.AutoConnect, true),
-		"hidden": boolOr(in.Hidden, false)}, nil
+	out := map[string]any{"ssid": ssid, "security": *in.Security, "auto_connect": boolOr(in.AutoConnect, true),
+		"hidden": boolOr(in.Hidden, false)}
+	if wifiEnterprise(out) {
+		if in.EAP == nil {
+			return nil, settingErr("settings.eap", "required with %s", *in.Security)
+		}
+		eap, err := normalizeWifiEAP(in.EAP)
+		if err != nil {
+			return nil, err
+		}
+		out["eap"] = eap
+	} else if in.EAP != nil {
+		return nil, settingErr("settings.eap", "only with wpa2_enterprise or wpa3_enterprise")
+	}
+	return out, nil
 }
 
 func wifiKeys(s map[string]any) []string {
@@ -150,7 +177,7 @@ func validWifiPassword(p string) bool {
 }
 
 func checkWifiSecrets(s map[string]any, secrets map[string]string) error {
-	if s["security"] == "open" {
+	if s["security"] == "open" || wifiEnterprise(s) {
 		return nil
 	}
 	p, ok := secrets["password"]
@@ -431,11 +458,13 @@ func normalizeSettings(t *cfgType, raw json.RawMessage) (map[string]any, error) 
 	return out, nil
 }
 
-// partLabel names a part for people: a Wi-Fi network by its SSID, any other part by its type's label.
+// partLabel names a part for people: a Wi-Fi network by its SSID, a VPN connection by its name, any other part by its
+// type's label.
 func partLabel(typ string, settings map[string]any) string {
-	if typ == "wifi" {
-		if ssid, _ := settings["ssid"].(string); ssid != "" {
-			return ssid
+	field := map[string]string{"wifi": "ssid", "vpn": "name"}[typ]
+	if field != "" {
+		if v, _ := settings[field].(string); v != "" {
+			return v
 		}
 	}
 	if t := cfgTypes[typ]; t != nil {
@@ -456,19 +485,88 @@ func partScope(typ string, settings map[string]any) string {
 	return t.Scope
 }
 
-// minAgentFor is the agent version an offline device needs for a type.
-func minAgentFor(typ string) string {
-	if t := cfgTypes[typ]; t != nil && t.Stage2 {
-		return configStage2MinAgent
+// minAgentFor is the agent version an offline device needs for a capability: a type, or wifi_enterprise.
+func minAgentFor(capability string) string {
+	if capability == "wifi_enterprise" {
+		return configStage3MinAgent
+	}
+	if t := cfgTypes[capability]; t != nil {
+		switch t.Stage {
+		case 2:
+			return configStage2MinAgent
+		case 3:
+			return configStage3MinAgent
+		}
 	}
 	return configMinAgent
 }
 
-// conflictKeys lists the conflict keys of stored settings.
+// partCaps lists the capabilities (config.<name>) an agent needs for a part: its type, and wifi_enterprise for an
+// enterprise network (16.18), which earlier agents would refuse.
+func partCaps(typ string, settings map[string]any) []string {
+	if typ == "wifi" && wifiEnterprise(settings) {
+		return []string{"wifi", "wifi_enterprise"}
+	}
+	return []string{typ}
+}
+
+// partSupported reports whether every capability a part needs is there.
+func partSupported(typeOK func(string) bool, typ string, settings map[string]any) bool {
+	for _, c := range partCaps(typ, settings) {
+		if !typeOK(c) {
+			return false
+		}
+	}
+	return true
+}
+
+// partMinAgent is the agent version an offline device needs for a part.
+func partMinAgent(typ string, settings map[string]any) string {
+	v := configMinAgent
+	for _, c := range partCaps(typ, settings) {
+		if m := minAgentFor(c); cmpVersion(m, v) > 0 {
+			v = m
+		}
+	}
+	return v
+}
+
+// partSecretsNeeded lists the secrets a part's settings use: its type's, except for an open or enterprise Wi-Fi
+// network and a VPN connection that is not L2TP, which have none.
+func partSecretsNeeded(typ string, settings map[string]any) []string {
+	t := cfgTypes[typ]
+	if t == nil {
+		return nil
+	}
+	switch {
+	case typ == "wifi" && (settings["security"] == "open" || wifiEnterprise(settings)):
+		return []string{}
+	case typ == "vpn" && settings["tunnel"] != "l2tp":
+		return []string{}
+	}
+	return slices.Clone(t.Secrets)
+}
+
+// cfgPartToken stands for the part's id in the keys of keysPerPart types.
+const cfgPartToken = "{part}"
+
+// conflictKeys lists the conflict keys of stored settings. For keysPerPart types they hold cfgPartToken; partKeys
+// fills in the part's id.
 func conflictKeys(typ string, settings map[string]any) []string {
 	t := cfgTypes[typ]
 	if t == nil {
 		return nil
 	}
 	return t.keys(settings)
+}
+
+// partKeys lists a stored part's conflict keys, with its id in place of cfgPartToken.
+func partKeys(id int64, typ string, settings map[string]any) []string {
+	keys := conflictKeys(typ, settings)
+	if t := cfgTypes[typ]; t != nil && t.keysPerPart {
+		for i, k := range keys {
+			keys[i] = strings.Replace(k, cfgPartToken, strconv.FormatInt(id, 10), 1)
+		}
+	}
+	return keys
 }

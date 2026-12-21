@@ -82,6 +82,8 @@ export type DeviceDetail = Device & {
   /** "Client › Folder › Subfolder". */ folder_path?: string; netbox_url?: string | null;
   agent_update?: import("./agentUpdates").DeviceAgentUpdate | null; policy_overrides?: Record<string, any> | null;
   volume_exclusions?: VolumeExclusion[] | null;
+  /** Whether a configuration rotates the device's local administrator password (servers before stage 3 leave it out). */
+  admin_password?: import("@/lib/configurations").AdminPasswordSummary | null;
 };
 
 export type Alert = {

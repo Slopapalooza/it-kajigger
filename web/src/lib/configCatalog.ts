@@ -177,6 +177,24 @@ const NEVER_MACHINE_KEYS = [
   "software\\classes\\clsid\\{648cd6f3-87e8-46e0-837c-79732ec4e3b4}",
   "software\\classes\\clsid\\{e88e057a-1439-488b-be14-c3708acfcdef}",
 ];
+/** Stage 3 places (16.18) no registry part writes, each with why. */
+const STAGE3_MACHINE_KEYS: [string, string][] = [
+  ["software\\microsoft\\systemcertificates", "certificates"],
+  ["software\\policies\\microsoft\\systemcertificates", "certificates"],
+  ["software\\microsoft\\enterprisecertificates", "certificates"],
+  ["system\\currentcontrolset\\control\\computername", "name"],
+  ["system\\currentcontrolset\\control\\print\\connections", "printers"],
+  ["software\\microsoft\\policies\\laps", "laps"],
+  ["software\\microsoft\\windows\\currentversion\\policies\\laps", "laps"],
+  ["software\\microsoft\\windows\\currentversion\\laps", "laps"],
+  ["software\\policies\\microsoft services\\admpwd", "laps"],
+];
+const STAGE3_WHY: Record<string, string> = {
+  certificates: "This is a certificate store: add certificates with the Certificates section, which checks them first.",
+  name: "The device's name and domain belong to the Device name and Domain join sections.",
+  printers: "Printer connections belong to the Printers section.",
+  laps: "This turns Windows' own local administrator password management on or off; the Local admin password section steps aside for it.",
+};
 const NEVER_MACHINE_VALUES: [string, string[]][] = [
   ["software\\microsoft\\windows nt\\currentversion\\winlogon", ["userinit", "shell", "appsetup", "taskman", "vmapplet"]],
   ["software\\microsoft\\windows nt\\currentversion\\windows", ["appinit_dlls", "loadappinit_dlls"]],
@@ -203,6 +221,12 @@ export function registryPlaceProblem(hive: "machine" | "user", path: string, nam
   if (hive === "machine") {
     const first = segs[0]!.toLowerCase();
     if (first !== "software" && !lower.startsWith("system\\currentcontrolset\\")) return "A machine path starts with SOFTWARE\\ or SYSTEM\\CurrentControlSet\\.";
+    const stage3 = STAGE3_MACHINE_KEYS.find(([k]) => lower === k || lower.startsWith(`${k}\\`));
+    if (stage3) return STAGE3_WHY[stage3[1]]!;
+    if (lower === "system\\currentcontrolset\\services\\tcpip\\parameters" && ["hostname", "nv hostname", "domain", "nv domain"].includes(name.toLowerCase())) return STAGE3_WHY.name!;
+    if (lower === "system\\currentcontrolset\\control\\terminal server\\winstations\\rdp-tcp" && name.toLowerCase() === "portnumber") {
+      return "The Remote Desktop port is never changed here.";
+    }
     if (NEVER_MACHINE_KEYS.some((k) => lower === k || lower.startsWith(`${k}\\`))) return "This key belongs to Windows sign-in, the antivirus, the firewall, or IT-Kajigger and cannot be changed here.";
     if (lower.includes("\\authentication\\credential providers\\{648cd6f3-87e8-46e0-837c-79732ec4e3b4}") || lower.includes("\\authentication\\credential providers\\{e88e057a-1439-488b-be14-c3708acfcdef}")) {
       return "This key belongs to IT-Kajigger's admin access module.";
@@ -219,6 +243,8 @@ export function registryPlaceProblem(hive: "machine" | "user", path: string, nam
     }
   } else if (lower === "software\\classes" || lower.startsWith("software\\classes\\")) {
     return "A user's Software\\Classes cannot be changed here.";
+  } else if (lower === "network" || lower.startsWith("network\\")) {
+    return "Mapped drives belong to the Mapped drives section.";
   }
   return null;
 }

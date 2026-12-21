@@ -3,10 +3,10 @@ import { AlertTriangle, ChevronDown, ChevronRight, User } from "lucide-react";
 import { useState } from "react";
 import { Link } from "react-router";
 import { Badge, cx, Tooltip } from "@/components/ui";
-import { fmtDateTime, plural, timeAgo } from "@/lib/format";
+import { fmtDate, fmtDateTime, plural, timeAgo } from "@/lib/format";
 import {
   CONFIG_TYPE_ORDER, CONFIG_TYPES, keyLabel, stateOf, typeIcon,
-  type ConfigDeviceCounts, type ConfigKeyState, type ConfigPartState, type ConfigSource, type ConfigType, type ConfigUserState,
+  type ConfigDeviceCounts, type ConfigKeyState, type ConfigPartState, type ConfigRotation, type ConfigSource, type ConfigType, type ConfigUserState,
 } from "@/lib/configurations";
 import { useScope } from "@/lib/scope";
 
@@ -43,7 +43,7 @@ export function DeviceCountsLine({ d }: { d: ConfigDeviceCounts | null | undefin
       <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[12.5px] whitespace-nowrap">
         {failed > 0 && <span className="font-medium text-red-700 tabular-nums">{failed} failed</span>}
         <span className="text-ink-700 tabular-nums">{applied} applied</span>
-        {waiting > 0 && <Tooltip content="Pending, waiting for a sign-in or for the server, or being undone"><span className="text-ink-500 tabular-nums">{waiting} waiting</span></Tooltip>}
+        {waiting > 0 && <Tooltip content="Pending, waiting for a sign-in, the server, the network, or a restart, or being undone"><span className="text-ink-500 tabular-nums">{waiting} waiting</span></Tooltip>}
         {other > 0 && <Tooltip content="Not applicable, overridden by a stronger configuration, or the agent is too old"><span className="text-ink-400 tabular-nums">{other} other</span></Tooltip>}
       </div>
     </div>
@@ -143,12 +143,26 @@ export function TypeChips({ parts, className, max = 4 }: { parts: { type: string
   );
 }
 
+/** A local admin password part on one device: the account, and when it was and is next rotated (never the password). */
+export function RotationLine({ r }: { r: ConfigRotation }) {
+  return (
+    <p className="mt-0.5 text-[12.5px] text-ink-600">
+      <span className="font-medium text-ink-800">{r.account}</span>
+      {r.rotated_at
+        ? <> · rotated <Tooltip content={fmtDateTime(r.rotated_at)}><span>{timeAgo(r.rotated_at)}</span></Tooltip></>
+        : " · not rotated yet"}
+      {r.due_at && <> · next {fmtDate(r.due_at)}</>}
+    </p>
+  );
+}
+
 /** The detail of one part on one device: what failed, warnings, settings with a state of their own, users. */
 function PartDetail({ part }: { part: ConfigPartState }) {
   const scope = useScope();
   return (
     <>
       {part.detail && <p className={cx("mt-0.5 text-[12.5px] break-words", part.state === "failed" ? "text-red-700" : "text-ink-600")}>{part.detail}</p>}
+      {part.rotation && <RotationLine r={part.rotation} />}
       <Warnings warnings={part.warnings} />
       <KeysList keys={part.keys} />
       <UsersList users={part.users} />

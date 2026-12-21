@@ -76,6 +76,13 @@ func TestRouteTablePermissions(t *testing.T) {
 		{"PATCH", "/rmm/configurations/7", []string{"automation.edit"}},
 		{"POST", "/rmm/configurations/7/policies", []string{"automation.edit"}},
 		{"POST", "/rmm/configurations/7/retry", []string{"automation.edit", "devices.manage"}},
+		{"GET", "/rmm/devices/5/admin-passwords", []string{"devices.view"}},
+		{"POST", "/rmm/devices/5/admin-passwords/9/reveal", []string{"credentials.reveal"}},
+		{"POST", "/rmm/devices/5/admin-passwords/rotate", []string{"devices.manage"}},
+		{"DELETE", "/rmm/devices/5/admin-passwords/9", []string{"admin"}},
+		{"GET", "/rmm/admin-passwords", []string{"devices.view"}},
+		{"POST", "/rmm/admin-passwords/9/reveal", []string{"credentials.reveal"}},
+		{"DELETE", "/rmm/admin-passwords/9", []string{"admin"}},
 	}
 	for _, c := range cases {
 		got, ok := Match(c.method, c.path)
@@ -158,6 +165,18 @@ func TestCheckRoute(t *testing.T) {
 		{"limited manager cannot change one", limitedManager, "PATCH", "/rmm/configurations/7", false},
 		{"readonly cannot retry", readonly, "POST", "/rmm/configurations/7/retry", false},
 		{"readonly reads configurations", readonly, "GET", "/rmm/configurations/7", true},
+		// Local administrator passwords: revealing needs "Reveal secrets" and the device; rotating is managing it.
+		{"revealer reveals an admin password", revealer, "POST", "/rmm/devices/1/admin-passwords/2/reveal", true},
+		{"tech cannot reveal an admin password", tech, "POST", "/rmm/devices/1/admin-passwords/2/reveal", false},
+		{"readonly lists admin passwords", readonly, "GET", "/rmm/devices/1/admin-passwords", true},
+		{"limited manager rotates", limitedManager, "POST", "/rmm/devices/1/admin-passwords/rotate", true},
+		{"tech cannot rotate", tech, "POST", "/rmm/devices/1/admin-passwords/rotate", false},
+		{"manager cannot delete a stored password", limitedManager, "DELETE", "/rmm/devices/1/admin-passwords/2", false},
+		{"admin deletes a stored password", admin, "DELETE", "/rmm/devices/1/admin-passwords/2", true},
+		{"revealer reveals one of a deleted device", revealer, "POST", "/rmm/admin-passwords/2/reveal", true},
+		{"tech cannot reveal one of a deleted device", tech, "POST", "/rmm/admin-passwords/2/reveal", false},
+		{"manager cannot forget one of a deleted device", limitedManager, "DELETE", "/rmm/admin-passwords/2", false},
+		{"admin forgets one of a deleted device", admin, "DELETE", "/rmm/admin-passwords/2", true},
 	}
 	for _, c := range cases {
 		err := checkRoute(c.u, c.method, split(c.path))

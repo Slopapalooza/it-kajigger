@@ -42,7 +42,7 @@ func init() {
 		{Name: "password_policy", Label: "Password policy", Scope: "machine", normalize: normalizePasswordPolicy, keys: passwordPolicyKeys},
 		{Name: "features_services", Label: "Features and services", Scope: "machine", normalize: normalizeFeaturesServices, keys: featuresServicesKeys},
 	} {
-		t.Stage2 = true
+		t.Stage = 2
 		cfgTypes[t.Name] = t
 	}
 }
@@ -436,7 +436,8 @@ func checkRegistryPath(hive, path string) error {
 	return nil
 }
 
-// regRule is a registry place: a key and everything below it (value ""), or one value. A "*" key name matches any.
+// regRule is a registry place: a key and everything below it (value ""), or one value. A "*" key name matches any, and
+// a key name ending in "*" any name that starts with the rest.
 type regRule struct {
 	hive, path, value string
 	key               bool
@@ -468,7 +469,13 @@ func (r *regRule) matches(hive string, segs []string, name string) bool {
 		return false
 	}
 	for i, p := range pat {
-		if p != "*" && p != segs[i] {
+		switch {
+		case p == "*":
+		case len(p) > 1 && strings.HasSuffix(p, "*"): // a name prefix, as ##* for MountPoints2\##server#share
+			if !strings.HasPrefix(segs[i], p[:len(p)-1]) {
+				return false
+			}
+		case p != segs[i]:
 			return false
 		}
 	}

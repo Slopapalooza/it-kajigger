@@ -95,7 +95,9 @@ volumes taken out of disk space monitoring on this device, or null; see "Volumes
 `GET /rmm/devices/{id}` adds: `machine_id, mac_addresses[], timezone, last_inventory_at, notes, av, inventory, policy_version_applied,
 isolation_changed_at, isolation_changed_by_name, software_count, patches_pending, patches_approved, patches_failed, jobs_active, open_tickets,
 credential_count, connected, safe_mode?, connected_since?, effective_policy: {id (the strongest policy that applies, or null), name, policies (how many apply), agent_version}, folder_path ("Client › Folder › Subfolder"), netbox_url?,
-volume_exclusions: [{volume, label, reason, excluded_at, excluded_by_name}]` (the volumes not monitored, below).
+volume_exclusions: [{volume, label, reason, excluded_at, excluded_by_name}]` (the volumes not monitored, below),
+admin_password: {managed, has_password, account, last_rotated_at, due_at, unconfirmed}` (whether a configuration
+rotates the device's local administrator password: "Local administrator passwords" under Configurations).
 
 - `inventory.system`: `{bios:{vendor,version,date}, disks:[{model,size,media_type,serial,health}], nics:[{name,description,mac,ips[],gateway,dns[],dhcp,speed_bps}], gpus:[{name,driver_version}], bitlocker:[{volume,protection_status}], tpm:{present,version}, secure_boot, ...}`
 - `av`: `{product, status:{am_service_enabled, antivirus_enabled, antispyware_enabled, realtime_enabled, behavior_monitor_enabled, ioav_enabled, nis_enabled, tamper_protected, running_mode, engine_version, product_version, signature_version, signature_updated_at, signature_age_days, quick_scan_at, full_scan_at}, preferences:{...}, other_products:[{name,enabled,up_to_date}]}`
@@ -526,7 +528,7 @@ reach devices at once.
 Named bundles of Windows settings a technician defines once and policies apply, much as a group policy object holds
 settings of several kinds (design: `docs/plans/configurations.md`; the agent side is section 16 of
 `docs/agent-protocol.md`). A configuration holds 1 to 50 **parts**; each part has a `type` and settings in that
-type's shape (agent protocol 16.2 to 16.17; the table below). A configuration may hold several parts of a type
+type's shape (agent protocol 16.2 to 16.31; the table below). A configuration may hold several parts of a type
 marked "several" (one per Wi-Fi network, say), and at most one part of any other type. Each configuration is available to all
 clients or to chosen clients; devices of other clients never get it.
 
@@ -545,20 +547,31 @@ Row (`GET /rmm/configurations`, and the top of `GET /rmm/configurations/{id}`):
   "parts": [
     { "id": 71, "type": "wifi", "label": "Acme", "scope": "machine",
       "settings": { "ssid": "Acme", "security": "wpa2_personal", "auto_connect": true, "hidden": false },
-      "secret_fields": ["password"], "has_secrets": { "password": true }, "secret_version": 2 },
+      "secret_fields": ["password"], "secrets_needed": ["password"], "has_secrets": { "password": true }, "secret_version": 2,
+      "credentials_refused": null },
     { "id": 72, "type": "browser", "label": "Chrome and Edge", "scope": "machine", "settings": { ... },
-      "secret_fields": [], "has_secrets": {}, "secret_version": 0 } ],
+      "secret_fields": [], "secrets_needed": [], "has_secrets": {}, "secret_version": 0, "credentials_refused": null } ],
   "revision": 3, "used_by_count": 2, "devices": { "applied": 40, "waiting": 3, "failed": 1, "other": 2 },
   "created_at": "...", "created_by_name": "Pat", "updated_at": "...", "updated_by_name": "Pat" }
 ```
 
 - A part's `id` is set by the server, unique across all configurations, and stays the same while the part exists;
   a removed part's id is never used again. Agents key everything they hold by it.
-- `types`: the distinct part types, in part order. `label`: a `wifi` part's SSID, otherwise the type's name
-  ("Chrome and Edge", "Taskbar and Start", "Registry values", ...). `scope` as the type table above says.
+- `types`: the distinct part types, in part order. `label`: a `wifi` part's SSID, a `vpn` part's connection name,
+  otherwise the type's name ("Chrome and Edge", "Taskbar and Start", "Registry values", ...). `scope` as the type
+  table below says.
 - `device_class`: `workstation` (default), `server`, or `all`: which devices of the policies that list it get it.
-- `secret_fields`: the secrets the part's type has (`wifi`: `password`); `has_secrets` says which are stored.
-  `secret_version` rises whenever the part's secrets change.
+- `secret_fields`: the secrets the part's type has (`wifi` and `domain_join`: `password`; `vpn`: `psk`); `has_secrets`
+  says which are stored. `secrets_needed`: the ones the part's settings use (none for an `open` or enterprise Wi-Fi
+  network or a VPN connection that is not L2TP; such a part keeps no secret). `secret_version` rises whenever the
+  part's secrets change.
+- `credentials_refused` (`domain_join` parts; null otherwise and once the password changes): the domain refused the
+  join account's sign-in on a device, so no device gets this password until a new one is saved (below):
+  `{ secret_version, at, detail, device: { id, name } }`, `device` null when that device is not one of the technician's
+  clients' or is gone.
+- `details` (`certificates` parts): what the server read from each certificate,
+  `{ certificates: [{ store, thumbprint, subject, issuer, not_before, not_after, self_signed, expired, not_yet_valid }] }`
+  (`thumbprint`: SHA-1, lowercase hex, as Windows shows it).
 - `settings` for `browser`: each entry of `policies` is `{ name, value, level, browsers? }`. `browsers` (optional) is
   a non-empty subset of the part's `browsers` and limits the entry to those; absent, it applies to all of them.
   It is for policies whose names differ between browsers (`IncognitoModeAvailability` in Chrome,
@@ -566,8 +579,8 @@ Row (`GET /rmm/configurations`, and the top of `GET /rmm/configurations/{id}`):
   recommended policies. A name may appear once per browser: `HomepageLocation` for Chrome and again
   for Edge is two entries, the same name twice for one browser is refused.
 - `devices`: what devices of the technician's clients last reported, each device counted once by its worst part:
-  `failed`, then `waiting` (`waiting_sign_in`, `waiting_secret`, `waiting_download`, `waiting_restart`, `removing`, or
-  applied at an older revision), then
+  `failed`, then `waiting` (`waiting_sign_in`, `waiting_secret`, `waiting_download`, `waiting_network`,
+  `waiting_restart`, `removing`, or applied at an older revision), then
   `applied` (at the current revision, warnings included), then `other` (`not_applicable`). Devices that have not
   reported yet, and the server-side states `pending`, `overridden`, and `unsupported`, are not counted here; the
   configuration's devices list shows them.
@@ -589,6 +602,20 @@ Row (`GET /rmm/configurations`, and the top of `GET /rmm/configurations/{id}`):
 | `restrictions` | device restrictions and privacy, 16.15 | machine | one |
 | `password_policy` | local password and lockout policy, 16.16 | machine | one |
 | `features_services` | Windows features and services, 16.17 | machine | one |
+| `domain_join` | join an Active Directory domain, 16.19 (secret `password`) | machine | one |
+| `device_name` | name devices from a pattern, 16.20 | machine | one |
+| `admin_password` | rotate a local administrator's password, 16.21 | machine | one |
+| `local_groups` | local group membership, 16.22 | machine | several |
+| `mapped_drives` | mapped network drives, 16.23 | user | several |
+| `printers` | shared and TCP/IP printers, 16.24 | machine | several |
+| `certificates` | root, intermediate, and publisher certificates, 16.25 | machine | several |
+| `firewall_rules` | Windows Firewall rules, 16.27 | machine | several |
+| `vpn` | VPN connections, 16.28 (secret `psk`, L2TP only) | machine | several |
+| `onedrive` | OneDrive folder backup and sign-in, 16.29 | machine | one |
+| `remote_desktop` | Remote Desktop, 16.30 | machine | one |
+| `office` | Office security settings, 16.31 | `user` with a user setting, else `machine` | one |
+
+`wifi` also takes enterprise networks (16.26): `security` `wpa2_enterprise` or `wpa3_enterprise` with `eap`.
 
 The server applies each section's rules when a part is saved (400 naming the field, `parts[2].settings.values[0].path:
 ...`), and in the types from `time` on (stage 2) also these:
@@ -631,9 +658,82 @@ The server applies each section's rules when a part is saved (400 naming the fie
   run at the current revision (16.8), so it is `pending` until then (the configuration's row too, when that is its
   worst part).
 - Agents get a part only when they announce its type (`config.<type>`); an offline device goes by its last reported
-  agent version. A part the agent cannot apply shows `unsupported`.
+  agent version. A part the agent cannot apply shows `unsupported`. An enterprise Wi-Fi network also needs
+  `config.wifi_enterprise`.
 
-Writing parts: `parts: [{ id?, type, settings, secrets?: { password } }]` replaces the whole list, in order. A part
+In the stage 3 types (from `domain_join` on) the stage 2 rules hold too, and:
+
+- `domain_join` needs `secrets.password` (1 to 256 characters). `ou`, when given, must end with the `DC=` parts of
+  `domain`. `domain_join` and `device_name` take `restart: { mode: none | when_idle | at_time, time, message }`
+  (default `none`; `time` `HH:MM` is required with `at_time` and dropped with the others; `message` defaults to "IT is
+  restarting this computer to finish setting it up.").
+- `device_name`: the `pattern`'s tokens are checked, and a pattern whose literal text and `{random4}` tokens alone
+  exceed 15 characters is refused. `client_code` is never written by a technician (400): the server adds it to each
+  device's policy from the device's client's **abbreviation** (uppercase, letters, digits, and `-` only); a client
+  without one gets none, and a pattern with `{client}` then fails on its devices (`this device's client has no
+  abbreviation; set one on the client`). On a domain-joined device the agent renames only with the `domain_join` part
+  of the same configuration, asking for that part's password.
+- `admin_password`: `name` (with `account: named`) follows `local_accounts.rename_to` and may not start `itkjjit_`.
+- `local_groups`: a group is named by its built-in name (`administrators`), its English display name
+  (`Remote Desktop Users`), its SID `S-1-5-32-<rid>`, or another local group's name; one group appears once per part.
+  Removing the built-in Administrator (a `-500` SID), the JIT module's `itkjjit_` accounts, or Interactive and
+  Authenticated Users from Users is refused; the agent checks the rest by SID.
+- `certificates`: each `data` is parsed and checked as 16.25 says (not expired, RSA of at least 2,048 bits or EC of at
+  least 256, self-signed in `root`, a CA that is not self-issued in `ca`, not a CA in `trusted_publisher`, no private
+  key) and stored as given. A `root` must be signed in an algorithm the agent verifies: RSA PKCS #1 with SHA-256,
+  -384, or -512 (a key of at most 8,192 bits), or ECDSA on P-256 or P-384 with SHA-256 or -384 (RSA-PSS, P-521, and
+  others are refused). Two parts holding the same certificate in the same store conflict.
+- An enterprise `wifi` part's `eap.trusted_root_thumbprints` must each be a `root` certificate of a `certificates` part
+  in the same configuration, unless `eap.roots_on_devices: true` says the devices have them already (that field stays
+  on the server; agents never get it). Enterprise networks keep no password and their items carry no
+  `secret_version`.
+- `vpn` with `tunnel: l2tp` needs `secrets.psk` (1 to 255 printable ASCII characters); a connection changed to
+  another tunnel drops it.
+- `firewall_rules`: rules of different parts never conflict (their keys hold the part id); names are unique in a part.
+- `registry` values are also refused at the stage 3 places (16.18): the certificate stores, the device's name and
+  domain, per-machine printer connections, the Remote Desktop port, Windows' own local administrator password
+  management, the user's `Network` key, and each stage 3 type's typed places (`mapped_drives`: the keys
+  `Network\<one letter>` and the `_LabelFromReg` values of `MountPoints2\##<server>#<share>` keys).
+
+**Refused join credentials (cross-device lockout protection).** When a device reports a `domain_join` part (or a
+`device_name` part renaming a joined device with its bundle's join account) with a key whose `reason` is
+`credentials_refused`, the server holds that against the password version it last sent that device, and from then
+on answers every device's request for that password with `the join account's sign-in was refused on another device;
+enter the password again`. So a wrong password reaches the domain controller once for the whole fleet. The part
+shows `credentials_refused`; saving a new password (a new `secret_version`) ends it. The device's activity records
+`configuration.credentials_refused`.
+
+**Restarts.** `domain_join` and `device_name` parts may restart the device (their `restart` setting). The agent reports
+it with a `reboot_initiated` event whose `data.source` is `configuration`; the device's activity shows it as
+`configuration.restart_scheduled`, "Restart scheduled by a configuration in 15 minutes: Office: Domain join", with
+`data: { source, reason, delay_seconds, item_ids[], parts: [{ item_id, configuration_id, name, label }] }` (the parts
+the device reported, by the server's names). Other `reboot_initiated` events stay `agent.reboot_initiated`.
+
+**Local administrator passwords** (`admin_password` parts, agent protocol 16.21). The agent generates each new
+password, escrows it here before it sets it (the server seals it with its master key, commits it, reads it back, and
+opens it again before it answers), and then confirms `set`, `not_set`, or `unknown`. Stored passwords per device:
+`pending` (escrowed, not yet confirmed), `current`, `unknown` (the device could not tell whether it was set: it and
+`current` are "one of these works" until a later rotation is `set`), and `replaced` (kept 30 days after a later
+rotation was set, for devices restored from an older image, then deleted). `not_set` discards the password. When the
+part is removed the account keeps its last password and the server keeps it, marked no longer rotated (`rotated:
+false`), until an administrator deletes it. As with BitLocker recovery keys, passwords outlive the device record: a
+device deleted here may still be in use, and its escrowed password may be the only one anyone knows. They keep the
+device's name, serial, and client (refreshed at each rotation) and are found through `GET /rmm/admin-passwords`
+(`orphaned=1`). Every escrow, view, and rotation request is in the device's activity (the client's once the device
+record is gone) and the audit log (`admin_password` / `device`); passwords are never logged or returned anywhere but
+the reveal.
+
+| Method | Path | Notes |
+|---|---|---|
+| GET | `/rmm/devices/{id}/admin-passwords` | `{ items: [{ id, part_id, configuration_id, configuration_name, account_name, account_sid, builtin, state, escrowed_at, set_at, replaced_at, delete_after, rotated }], total, parts: [{ part_id, configuration_id, configuration_name, state, detail, rotation, rotated }], connected }`. Items newest first by state (`pending`, `current`, `unknown`, `replaced`); no passwords. `parts` are the device's `admin_password` reports, `rotation: { account, sid, rotated_at, due_at }`. `devices.view`. |
+| POST | `/rmm/devices/{id}/admin-passwords/{pid}/reveal` | -> `{ id, account_name, state, device_name, password }`. **Reveal secrets** (`credentials.reveal`) and the right to view the device. Audited (`view_secret`, `admin_password`) and in the device's activity. |
+| POST | `/rmm/devices/{id}/admin-passwords/rotate` | `{ part_id? }` (default: every `admin_password` part the device's policy sends) -> `{ requested: [{ part_id, label }] }`. Sends `admin_password_rotate` to the connected agent. 409 while the device is offline, when its agent does not announce `config.admin_password`, when no such part applies, or when a rotation of each part was asked for in the last 5 minutes. **Manage devices**. The device's report (`rotation.rotated_at`) shows whether it happened. |
+| DELETE | `/rmm/devices/{id}/admin-passwords/{pid}` | Admin. Forgets a `replaced` password, or any password of a part that no longer rotates this device's (`rotated: false`); 409 otherwise. |
+| GET | `/rmm/admin-passwords` | Stored passwords across devices, deleted device records included. Filters: `q` (device name, serial, account, client), `client_id`, `device_id`, `state`, `orphaned=1` (device record deleted), `limit`, `offset`. Row: `id, device_id (null once deleted), client_id, client_name, device_name, serial, part_id, configuration_id, configuration_name, account_name, account_sid, builtin, state, escrowed_at, set_at, replaced_at, delete_after, device_exists, device_online`. No passwords. `devices.view`, limited to the technician's clients. |
+| POST | `/rmm/admin-passwords/{pid}/reveal` | As the device route, also for a deleted device record -> `{ id, account_name, state, device_name, password }`. `credentials.reveal`; audited. |
+| DELETE | `/rmm/admin-passwords/{pid}` | Admin. As the device route; a password whose device record is gone can always be forgotten. |
+
+Writing parts: `parts: [{ id?, type, settings, secrets?: { password } | { psk } }]` replaces the whole list, in order. A part
 with an `id` the configuration has keeps its stored secrets unless `secrets` gives new ones, and keeps its settings
 when `settings` is left out; its `type` cannot change (400). A part without `id` is new. A part left out is removed.
 Two parts may not set the same thing (the same SSID, case ignored): 400 names both (`parts[0] (Acme) and parts[2]
@@ -643,12 +743,12 @@ Two parts may not set the same thing (the same SSID, case ignored): 400 names bo
 |---|---|---|
 | GET | `/rmm/configurations` | `q` (name, description), `type` (configurations with a part of that type), `client_id` (available to that client), `state` (`failed`: only those with failing devices), `limit`, `offset`, `sort` (`name`, `type` (the first part's), `updated_at`, `failed`; `-` for descending). |
 | GET | `/rmm/configurations/{id}` | The row plus `used_by: [{ policy_id, policy_name, disabled }]` (policies listing it) and `overrides: [{ device_id, device_name, disabled }]` (device overrides naming it). |
-| POST | `/rmm/configurations` | `{ name*, description?, all_clients, client_ids[], device_class?, parts*, note? }` -> 201 the row. Names are unique (case ignored; 409 otherwise), at most 200 characters. A `wifi` part that is not `open` needs `secrets.password`. |
-| PATCH | `/rmm/configurations/{id}` | `name, description, all_clients, client_ids, device_class, parts, note`. Without `parts` the parts stay as they are. A `wifi` part changed to `open` drops its stored password. Any change to the parts (settings, secrets, a part added, removed, or moved) makes a new `revision`; `note` goes into that revision. Name, description, clients, and device class alone do not. |
+| POST | `/rmm/configurations` | `{ name*, description?, all_clients, client_ids[], device_class?, parts*, note? }` -> 201 the row. Names are unique (case ignored; 409 otherwise), at most 200 characters. A personal `wifi` part needs `secrets.password`, a `domain_join` part `secrets.password`, an L2TP `vpn` part `secrets.psk`. |
+| PATCH | `/rmm/configurations/{id}` | `name, description, all_clients, client_ids, device_class, parts, note`. Without `parts` the parts stay as they are. A part whose settings no longer use a secret (`wifi` changed to `open` or enterprise, `vpn` no longer L2TP) drops it. Any change to the parts (settings, secrets, a part added, removed, or moved) makes a new `revision`; `note` goes into that revision. Name, description, clients, and device class alone do not. |
 | DELETE | `/rmm/configurations/{id}` | 409 `InUse` with `used_by` and `overrides` while a policy or device override names it. 409 `StillRemoving` with `devices` (a count) while devices are still undoing it, since deleting would drop their reports: a device that reports a part of it as `removing`, or that reported it within the last hour and not yet as removed. Devices that have not reported it for 30 days are not waited for. |
 | GET | `/rmm/configurations/{id}/revisions` | `{ items: [{ revision, parts: [{ id, type, label, settings, secret_changed }], secret_changed, note, changed_at, changed_by_name }], total }`, newest first (the newest 20 are kept). Revisions keep no secrets. |
-| POST | `/rmm/configurations/{id}/revisions/{revision}/restore` | Saves that revision's parts as a new revision -> the row. Parts that still exist keep their stored secrets. A part removed since comes back with a new id; when it needs a secret (a `wifi` part that is not `open`), the restore is refused with 400, since revisions keep no secrets: add that part again with its password instead. |
-| GET | `/rmm/configurations/{id}/devices` | `client_id`, `state` (a group of the device's state: `applied`; `waiting` = `pending`, `waiting_sign_in`, `waiting_secret`, `waiting_download`, `waiting_restart`, `removing`; `failed`; `other` = `not_applicable`, `overridden`, `unsupported`), `q` (device name), `limit`, `offset`. One row per device: `device_id, device_name, client_id, client_name, online, state, detail, revision, parts[], sources[], agent_supported`. `state` is its worst part's (failed, then waiting, then applied, then the others) and `detail` that part's, after its label when the configuration has several parts; `revision` is the lowest revision a part reported. `parts: [{ part_id, type, label, state, detail, revision, warnings[], keys[], users[], applied_at, checked_at, drift_corrections, last_drift_at, skipped_keys[], overridden_by[] }]`. Lists devices whose effective policy applies it (unreported parts as `pending`; a part skipped entirely as `overridden` with `detail` naming the stronger configuration; too old an agent as `unsupported`) and devices still reporting a part of it (`removing`, also for a part removed from the configuration). `sources`: `[{ kind: "policy", policy_id, policy_name } \| { kind: "device" }]`. |
+| POST | `/rmm/configurations/{id}/revisions/{revision}/restore` | Saves that revision's parts as a new revision -> the row. Parts that still exist keep their stored secrets. A part removed since comes back with a new id; when it needs a secret (a personal `wifi` part, a `domain_join` part, an L2TP `vpn` part), the restore is refused with 400, since revisions keep no secrets: add that part again with its password instead. |
+| GET | `/rmm/configurations/{id}/devices` | `client_id`, `state` (a group of the device's state: `applied`; `waiting` = `pending`, `waiting_sign_in`, `waiting_secret`, `waiting_download`, `waiting_network`, `waiting_restart`, `removing`; `failed`; `other` = `not_applicable`, `overridden`, `unsupported`), `q` (device name), `limit`, `offset`. One row per device: `device_id, device_name, client_id, client_name, online, state, detail, revision, parts[], sources[], agent_supported`. `state` is its worst part's (failed, then waiting, then applied, then the others) and `detail` that part's, after its label when the configuration has several parts; `revision` is the lowest revision a part reported. `parts: [{ part_id, type, label, state, detail, revision, warnings[], keys[], users[], applied_at, checked_at, drift_corrections, last_drift_at, skipped_keys[], overridden_by[], rotation? }]` (`keys[]` may carry `reason: "credentials_refused"`; `rotation` for `admin_password` parts). Lists devices whose effective policy applies it (unreported parts as `pending`; a part skipped entirely as `overridden` with `detail` naming the stronger configuration; too old an agent as `unsupported`) and devices still reporting a part of it (`removing`, also for a part removed from the configuration). `sources`: `[{ kind: "policy", policy_id, policy_name } \| { kind: "device" }]`. |
 | POST | `/rmm/configurations/{id}/retry` | `{ device_ids[] }` (at most 500; empty = every device of the configuration in the technician's clients with a failing part) -> `{ sent, skipped: [{ device_id, device_name, reason }] }`. Sends `configurations_retry` naming the configuration's part ids to online agents. |
 | POST | `/rmm/configurations/{id}/policies` | `{ policy_id }`: appends the configuration to the policy's `configurations` list (item `id` `cfg-<configuration id>`, the same in every policy, so a stronger policy can cancel it with that `id` and `disabled: true`) -> `{ used_by }`. 409 when the policy already lists it (an item with `disabled: true` is switched back on instead). |
 | DELETE | `/rmm/configurations/{id}/policies/{policy_id}` | Removes the policy's items naming it -> `{ used_by }`. |
@@ -660,7 +760,7 @@ merged by `id` like `files`: a stronger level lists the same `id` with `disabled
 configuration listed for a device whose client is outside its scope, or whose `device_class` does not match, is left
 out for that device. Agents get one item per part (agent protocol 16.1).
 
-**Conflicts.** Two parts that set the same thing (agent protocol 16.2 to 16.4 name each type's conflict keys: the
+**Conflicts.** Two parts that set the same thing (agent protocol 16.2 to 16.31 name each type's conflict keys: the
 Wi-Fi network, a browser policy, a taskbar value) do not both apply it: the part of the stronger configuration wins
 (device override, then the device's own folder up to the global one, then the order of policies on a folder, then the
 order in the policy). Within one policy, its own items are stronger than those it inherits from its parent policies,
@@ -674,7 +774,8 @@ configurations and follow while it is open; it resolves when nothing has been fa
 
 **Audit:** `configuration` records for create, update (what changed, per part; secrets only as "password changed"),
 delete, restore, `add_to_policy`, `remove_from_policy`, and `retry`. Each secret sent to a device is recorded in that
-device's activity.
+device's activity. Local administrator passwords: `admin_password` records for `escrow`, `view_secret`, and `delete`,
+and `device` records for `rotate_password`.
 
 ## Custom fields
 

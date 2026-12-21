@@ -7,8 +7,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"regexp"
 	"slices"
 	"sort"
@@ -152,11 +154,26 @@ func cfgItem(rc *resolvedConfig, rp *resolvedPart) map[string]any {
 		skip = []string{}
 	}
 	item := map[string]any{"id": rp.ID, "configuration_id": rc.ID, "revision": rc.Revision, "type": rp.Type,
-		"name": cutRunes(rc.Name+": "+rp.Label, 200), "scope": rp.Scope, "settings": rp.Settings, "skip": skip}
-	if t := cfgTypes[rp.Type]; t != nil && len(t.Secrets) > 0 {
+		"name": cutRunes(rc.Name+": "+rp.Label, 200), "scope": rp.Scope, "settings": agentSettings(rp), "skip": skip}
+	// Types with secrets carry secret_version (16.1), except enterprise Wi-Fi networks, which have none (16.26).
+	if t := cfgTypes[rp.Type]; t != nil && len(t.Secrets) > 0 && !(rp.Type == "wifi" && wifiEnterprise(rp.Settings)) {
 		item["secret_version"] = rp.SecretVersion
 	}
 	return item
+}
+
+// agentSettings is a part's settings as the agent gets them: without the fields only the server reads (an enterprise
+// network's roots_on_devices).
+func agentSettings(rp *resolvedPart) map[string]any {
+	eap, _ := rp.Settings["eap"].(map[string]any)
+	if rp.Type != "wifi" || eap == nil || eap["roots_on_devices"] == nil {
+		return rp.Settings
+	}
+	s := maps.Clone(rp.Settings)
+	e := maps.Clone(eap)
+	delete(e, "roots_on_devices")
+	s["eap"] = e
+	return s
 }
 
 // cfgSectionMax is the most a device's configurations section may take: the agent drops frames over 4 MiB, and the
@@ -285,13 +302,14 @@ func (m *module) resolveConfigs(ctx context.Context, ep *effectivePolicy, client
 			rp.Settings = decodeSettings(raw)
 			rp.Scope = partScope(rp.Type, rp.Settings)
 			rp.Label = partLabel(rp.Type, rp.Settings)
-			rp.Keys = conflictKeys(rp.Type, rp.Settings)
+			rp.Keys = partKeys(rp.ID, rp.Type, rp.Settings)
 			rc.Parts = append(rc.Parts, rp)
 		}
 		loaded[cid] = rc
 	}
 	rows.Close()
 	m.fillWallpaperFiles(ctx, loaded, clientID)
+	m.fillClientCode(ctx, loaded, clientID)
 	out := settleConflicts(ids, loaded, sources, typeOK, supported)
 	capConfigSize(out)
 	return out
@@ -344,6 +362,35 @@ func (m *module) fillWallpaperFiles(ctx context.Context, loaded map[int64]resolv
 	}
 }
 
+// fillClientCode adds client_code to device_name parts (16.20): the device's client's abbreviation, uppercase, letters,
+// digits, and "-" only. A client without one gets none, and the agent reports a pattern with {client} failed.
+func (m *module) fillClientCode(ctx context.Context, loaded map[int64]resolvedConfig, clientID int64) {
+	var code string
+	looked := false
+	for cid, rc := range loaded {
+		for i := range rc.Parts {
+			rp := &rc.Parts[i]
+			if rp.Type != "device_name" {
+				continue
+			}
+			if !looked {
+				var abbr *string
+				if err := m.a.DB.QueryRow(ctx, `select abbreviation from clients where id = $1`, clientID).Scan(&abbr); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+					slog.Warn("load client abbreviation", "err", err)
+				}
+				if abbr != nil {
+					code = clientCode(*abbr)
+				}
+				looked = true
+			}
+			if code != "" {
+				rp.Settings["client_code"] = code
+			}
+		}
+		loaded[cid] = rc
+	}
+}
+
 // settleConflicts orders the loaded configurations as ids does and gives each conflict key (compared case-insensitively)
 // to the first part that claims it and that the agent can apply.
 func settleConflicts(ids []int64, loaded map[int64]resolvedConfig, sources map[int64][]cfgSource, typeOK func(string) bool, supported bool) []resolvedConfig {
@@ -361,7 +408,7 @@ func settleConflicts(ids []int64, loaded map[int64]resolvedConfig, sources map[i
 		rc.Sources = sources[id]
 		parts := make([]resolvedPart, len(rc.Parts))
 		for i, rp := range rc.Parts {
-			rp.Unsupported = !supported || !typeOK(rp.Type)
+			rp.Unsupported = !supported || !partSupported(typeOK, rp.Type, rp.Settings)
 			if !rp.Unsupported && rp.Problem == "" {
 				for _, k := range rp.Keys {
 					lk := strings.ToLower(k)
@@ -420,7 +467,7 @@ func (ep *effectivePolicy) partFor(partID int64) (*resolvedConfig, *resolvedPart
 	return nil, nil
 }
 
-// ---------------------------------------------------------------- secrets (16.19)
+// ---------------------------------------------------------------- secrets (16.33)
 
 // cfgSecretLimit is how many secret requests a device may make per configuration in an hour; cfgSecretDeviceLimit
 // how many it may make in all.
@@ -475,6 +522,33 @@ func allowSecretRequest(deviceID, configID int64, now time.Time) bool {
 	return takeSecretSlot([2]int64{deviceID, configID}, cfgSecretLimit, now)
 }
 
+// cfgCredentialsRefused is the answer to a request for a domain join password a domain refused (16.33).
+const cfgCredentialsRefused = "the join account's sign-in was refused on another device; enter the password again"
+
+// cfgSecretsSent remembers the secret version last sent to each device for each part, so a refusal the device reports
+// later is held against the version it tried, not one a technician entered since. In memory: after a restart the
+// current version stands in.
+var cfgSecretsSent = struct {
+	mu sync.Mutex
+	m  map[[2]int64]int
+}{m: map[[2]int64]int{}}
+
+func noteSecretSent(deviceID, partID int64, version int) {
+	cfgSecretsSent.mu.Lock()
+	defer cfgSecretsSent.mu.Unlock()
+	if len(cfgSecretsSent.m) > 100_000 {
+		clear(cfgSecretsSent.m)
+	}
+	cfgSecretsSent.m[[2]int64{deviceID, partID}] = version
+}
+
+func lastSecretSent(deviceID, partID int64) (int, bool) {
+	cfgSecretsSent.mu.Lock()
+	defer cfgSecretsSent.mu.Unlock()
+	v, ok := cfgSecretsSent.m[[2]int64{deviceID, partID}]
+	return v, ok
+}
+
 // openConfigSecrets opens a configuration's stored secrets (nil when none are stored).
 func (m *module) openConfigSecrets(enc []byte) (map[string]string, error) {
 	if len(enc) == 0 {
@@ -500,8 +574,10 @@ func (m *module) sealConfigSecrets(s map[string]string) ([]byte, error) {
 	return m.a.Vault.Seal(string(b))
 }
 
-// onConfigSecretRequest answers an agent's config_secret_request (16.19): only for a part in the device's section right
-// now, at its current secret version, within the limits per device and per part. Values go only into the answer frame;
+// onConfigSecretRequest answers an agent's config_secret_request (16.33): only for a part in the device's section right
+// now, at its current secret version, within the limits per device and per part, and not for a domain join password a
+// domain refused (credentials_refused). A device_name part on a domain-joined device asks with its bundle's domain_join
+// part (16.20), which is in the device's section too, so the same rules answer it. Values go only into the answer frame;
 // the device's activity records that they were sent.
 func (m *module) onConfigSecretRequest(ctx context.Context, c *agentConn, raw []byte) error {
 	var req struct {
@@ -546,19 +622,27 @@ func (m *module) onConfigSecretRequest(ctx context.Context, c *agentConn, raw []
 		return nil
 	}
 	t := cfgTypes[rp.Type]
-	if t == nil || len(t.Secrets) == 0 {
+	needed := partSecretsNeeded(rp.Type, rp.Settings)
+	if t == nil || len(needed) == 0 {
 		reply(map[string]any{"error": "this part has no secrets"})
 		return nil
 	}
 	var enc []byte
 	var version int
-	if err := m.a.DB.QueryRow(ctx, `select secrets_enc, secret_version from configuration_parts where id = $1 and configuration_id = $2`,
-		req.ItemID, rc.ID).Scan(&enc, &version); err != nil {
+	var refused *int
+	if err := m.a.DB.QueryRow(ctx, `select secrets_enc, secret_version, refused_secret_version from configuration_parts where id = $1 and configuration_id = $2`,
+		req.ItemID, rc.ID).Scan(&enc, &version, &refused); err != nil {
 		reply(map[string]any{"error": "not assigned to this device"})
 		return nil
 	}
 	if version != req.SecretVersion {
 		reply(map[string]any{"error": fmt.Sprintf("secret version %d is not current", req.SecretVersion)})
+		return nil
+	}
+	// The domain refused the join account's sign-in on some device: no device gets this password again until it changes,
+	// so a wrong password reaches the domain controller once for the whole fleet (16.19).
+	if refused != nil && *refused == version {
+		reply(map[string]any{"error": cfgCredentialsRefused})
 		return nil
 	}
 	secrets, err := m.openConfigSecrets(enc)
@@ -568,7 +652,7 @@ func (m *module) onConfigSecretRequest(ctx context.Context, c *agentConn, raw []
 		return nil
 	}
 	values := map[string]any{}
-	for _, f := range t.Secrets {
+	for _, f := range needed {
 		if v, ok := secrets[f]; ok {
 			values[f] = v
 		}
@@ -578,19 +662,20 @@ func (m *module) onConfigSecretRequest(ctx context.Context, c *agentConn, raw []
 		return nil
 	}
 	reply(map[string]any{"secret_version": version, "values": values})
+	noteSecretSent(c.deviceID, rp.ID, version)
 	m.a.LogActivity(ctx, app.Activity{DeviceID: c.deviceID, Kind: "configuration.secret_sent", Severity: "info",
-		Message: fmt.Sprintf("Received the %s of %s: %s (version %d)", strings.Join(t.Secrets, " and "), rc.Name, rp.Label, version),
+		Message: fmt.Sprintf("Received the %s of %s: %s (version %d)", strings.Join(needed, " and "), rc.Name, rp.Label, version),
 		Data:    map[string]any{"configuration_id": rc.ID, "item_id": rp.ID, "secret_version": version}})
 	return nil
 }
 
-// ---------------------------------------------------------------- reports (16.20)
+// ---------------------------------------------------------------- reports (16.34)
 
 var (
 	cfgItemStates = map[string]bool{"applied": true, "failed": true, "waiting_sign_in": true, "waiting_secret": true,
-		"waiting_download": true, "waiting_restart": true, "not_applicable": true, "removing": true}
+		"waiting_download": true, "waiting_network": true, "waiting_restart": true, "not_applicable": true, "removing": true}
 	cfgKeyStates = map[string]bool{"applied": true, "failed": true, "waiting_sign_in": true, "waiting_secret": true,
-		"waiting_download": true, "waiting_restart": true, "not_applicable": true, "removing": true, "contested": true}
+		"waiting_download": true, "waiting_network": true, "waiting_restart": true, "not_applicable": true, "removing": true, "contested": true}
 	sidPattern = regexp.MustCompile(`^S-1-[0-9]+(-[0-9]+){1,15}$`)
 )
 
@@ -619,6 +704,11 @@ type cfgReportItem struct {
 	CheckedAt        *string           `json:"checked_at"`
 	DriftCorrections int               `json:"drift_corrections"`
 	LastDriftAt      *string           `json:"last_drift_at"`
+	Rotation         json.RawMessage   `json:"rotation"`
+	// Set by cleanReportItem: the bounded rotation (admin_password, 16.34), and whether a key carries
+	// reason credentials_refused (16.19).
+	rotation          map[string]any
+	credentialRefused string // that key's detail
 }
 
 // cleanReportItem bounds one reported item; ok is false for an item to drop.
@@ -640,12 +730,21 @@ func cleanReportItem(it cfgReportItem) (cfgReportItem, []map[string]any, []map[s
 	it.Warnings = warnings
 	keys := []map[string]any{}
 	for _, raw := range it.Keys {
-		var k struct{ Key, State, Detail string }
+		var k struct{ Key, State, Detail, Reason string }
 		if len(keys) >= 200 || json.Unmarshal(raw, &k) != nil || k.Key == "" || !cfgKeyStates[k.State] {
 			continue
 		}
-		keys = append(keys, map[string]any{"key": cfgLine(k.Key, 220), "state": k.State, "detail": cfgLine(k.Detail, 500)})
+		key := map[string]any{"key": cfgLine(k.Key, 220), "state": k.State, "detail": cfgLine(k.Detail, 500)}
+		// reason is a fixed word the server acts on (16.34); any other is dropped.
+		if k.Reason == "credentials_refused" {
+			key["reason"] = k.Reason
+			if it.credentialRefused == "" {
+				it.credentialRefused = nonEmpty(cfgLine(k.Detail, 500), "the domain refused the join account's sign-in")
+			}
+		}
+		keys = append(keys, key)
 	}
+	it.rotation = cleanRotation(it.Rotation)
 	users := []map[string]any{}
 	for _, raw := range it.Users {
 		var u struct{ SID, Account, State, Detail string }
@@ -662,6 +761,25 @@ func cleanReportItem(it cfgReportItem) (cfgReportItem, []map[string]any, []map[s
 	return it, keys, users, true
 }
 
+// cleanRotation bounds an admin_password item's rotation (16.34): account, SID, when it was last rotated and is next
+// due. Never a password; anything else is dropped.
+func cleanRotation(raw json.RawMessage) map[string]any {
+	var r struct {
+		Account   string  `json:"account"`
+		SID       string  `json:"sid"`
+		RotatedAt *string `json:"rotated_at"`
+		DueAt     *string `json:"due_at"`
+	}
+	if len(raw) == 0 || json.Unmarshal(raw, &r) != nil {
+		return nil
+	}
+	out := map[string]any{"account": cfgLine(r.Account, 256), "sid": "", "rotated_at": validTimestamp(r.RotatedAt), "due_at": validTimestamp(r.DueAt)}
+	if sidPattern.MatchString(r.SID) {
+		out["sid"] = r.SID
+	}
+	return out
+}
+
 // ingestConfigurations stores the configurations inventory section, one row per part. A report starts a row only for a
 // part of a configuration the device's policy applies now; for any other it only updates a row that exists (a part
 // being removed), so an agent cannot attach configurations of other clients to its device. Parts the agent left out
@@ -674,13 +792,15 @@ func (m *module) ingestConfigurations(ctx context.Context, c *agentConn, data js
 		return err
 	}
 	applies := map[int64]int64{} // part -> its configuration
-	if ep, err := m.cachedPolicy(ctx, c.deviceID); err == nil {
+	ep, _ := m.cachedPolicy(ctx, c.deviceID)
+	if ep != nil {
 		for _, rc := range ep.Configs {
 			for _, rp := range rc.Parts {
 				applies[rp.ID] = rc.ID
 			}
 		}
 	}
+	var refusals []cfgReportItem
 	err := pgx.BeginFunc(ctx, m.a.DB, func(tx pgx.Tx) error {
 		kept := []int64{}
 		for i, raw := range rep.Items {
@@ -702,31 +822,40 @@ func (m *module) ingestConfigurations(ctx context.Context, c *agentConn, data js
 			wj, _ := json.Marshal(warnings)
 			kj, _ := json.Marshal(keys)
 			uj, _ := json.Marshal(users)
+			var rotation *string
+			if it.rotation != nil {
+				b, _ := json.Marshal(it.rotation)
+				rotation = new(string)
+				*rotation = string(b)
+			}
 			sql := `update device_configurations set revision = $3, type = $4,
 					state_since = case when state = $5 then state_since else now() end, state = $5, detail = $6, warnings = $7::text::jsonb,
 					keys = $8::text::jsonb, users = $9::text::jsonb, applied_at = $10::text::timestamptz, checked_at = $11::text::timestamptz,
-					drift_corrections = $12, last_drift_at = $13::text::timestamptz, updated_at = now()
+					drift_corrections = $12, last_drift_at = $13::text::timestamptz, rotation = $15::text::jsonb, updated_at = now()
 				where device_id = $1 and part_id = $2 and $14::bigint >= 0`
 			cid, applied := applies[it.ID]
 			if applied {
 				sql = `insert into device_configurations(device_id, part_id, configuration_id, revision, type, state, detail, warnings, keys, users,
-					applied_at, checked_at, drift_corrections, last_drift_at)
+					applied_at, checked_at, drift_corrections, last_drift_at, rotation)
 				select $1, $2, $14, $3, $4, $5, $6, $7::text::jsonb, $8::text::jsonb, $9::text::jsonb, $10::text::timestamptz, $11::text::timestamptz, $12,
-					$13::text::timestamptz
+					$13::text::timestamptz, $15::text::jsonb
 				where exists(select 1 from configuration_parts where id = $2 and configuration_id = $14)
 				on conflict (device_id, part_id) do update set configuration_id = excluded.configuration_id, revision = excluded.revision, type = excluded.type,
 					state_since = case when device_configurations.state = excluded.state then device_configurations.state_since else now() end,
 					state = excluded.state, detail = excluded.detail, warnings = excluded.warnings, keys = excluded.keys, users = excluded.users,
 					applied_at = excluded.applied_at, checked_at = excluded.checked_at, drift_corrections = excluded.drift_corrections,
-					last_drift_at = excluded.last_drift_at, updated_at = now()`
+					last_drift_at = excluded.last_drift_at, rotation = excluded.rotation, updated_at = now()`
 			}
 			tag, err := tx.Exec(ctx, sql, c.deviceID, it.ID, it.Revision, it.Type, it.State, it.Detail, string(wj), string(kj), string(uj),
-				it.AppliedAt, it.CheckedAt, it.DriftCorrections, it.LastDriftAt, cid)
+				it.AppliedAt, it.CheckedAt, it.DriftCorrections, it.LastDriftAt, cid, rotation)
 			if err != nil {
 				return err
 			}
 			if tag.RowsAffected() > 0 {
 				kept = append(kept, it.ID)
+			}
+			if applied && it.credentialRefused != "" {
+				refusals = append(refusals, it)
 			}
 		}
 		if _, err := tx.Exec(ctx, `delete from device_configurations where device_id = $1 and not (part_id = any($2))`, c.deviceID, kept); err != nil {
@@ -738,21 +867,130 @@ func (m *module) ingestConfigurations(ctx context.Context, c *agentConn, data js
 	if err != nil {
 		return err
 	}
+	for _, it := range refusals {
+		m.noteCredentialsRefused(ctx, ep, c.deviceID, it)
+	}
 	m.evalConfigAlert(ctx, c.deviceID)
 	return nil
 }
 
-// onConfigurationEvent records an agent's configuration event (16.21) in the device's activity.
+// noteCredentialsRefused holds a domain's refusal of a join account's sign-in (a key with reason credentials_refused)
+// against the domain_join part whose password was used: the item's own, or for a device_name part the domain_join part
+// of its bundle (16.20). From then on no device gets that password (onConfigSecretRequest) until it changes. The
+// refusal counts against the version last sent to this device, so a late report never locks out a password a
+// technician entered since.
+func (m *module) noteCredentialsRefused(ctx context.Context, ep *effectivePolicy, deviceID int64, it cfgReportItem) {
+	if ep == nil {
+		return
+	}
+	rc, rp := ep.partFor(it.ID)
+	if rp == nil {
+		return
+	}
+	joinPart := rp
+	if rp.Type == "device_name" {
+		joinPart = nil
+		for i := range rc.Parts {
+			if rc.Parts[i].Type == "domain_join" {
+				joinPart = &rc.Parts[i]
+			}
+		}
+	}
+	if joinPart == nil || joinPart.Type != "domain_join" {
+		return
+	}
+	version, ok := lastSecretSent(deviceID, joinPart.ID)
+	if !ok {
+		version = joinPart.SecretVersion
+	}
+	tag, err := m.a.DB.Exec(ctx, `update configuration_parts set refused_secret_version = $2, refused_device_id = $3, refused_at = now(),
+			refused_detail = $4
+		where id = $1 and secret_version = $2 and refused_secret_version is distinct from $2`, joinPart.ID, version, deviceID, it.credentialRefused)
+	if err != nil {
+		slog.Warn("record refused join credentials", "part", joinPart.ID, "err", err)
+		return
+	}
+	if tag.RowsAffected() == 0 {
+		return
+	}
+	msg := fmt.Sprintf("The domain refused the join account's sign-in for %s (%s); no device gets this password again until it is changed",
+		rc.Name, it.credentialRefused)
+	m.a.LogActivity(ctx, app.Activity{DeviceID: deviceID, Kind: "configuration.credentials_refused", Severity: "error", Message: cutRunes(msg, 1000),
+		Data: map[string]any{"configuration_id": rc.ID, "item_id": joinPart.ID, "secret_version": version}})
+}
+
+// onConfigurationEvent records an agent's configuration event (16.35) in the device's activity.
 func (m *module) onConfigurationEvent(ctx context.Context, c *agentConn, severity, message string, data map[string]any) {
 	action, _ := data["action"].(string)
 	switch action {
-	case "applied", "failed", "drift_corrected", "contested", "removed":
+	case "applied", "failed", "drift_corrected", "contested", "removed", "rotated":
 	default:
 		action = "event"
 	}
 	name, _ := data["name"].(string)
 	m.a.LogActivity(ctx, app.Activity{DeviceID: c.deviceID, Kind: "configuration." + action, Severity: severity,
 		Message: nonEmpty(cfgLine(message, 1000), "Configuration "+cfgLine(name, 200)+": "+action), Data: boundEventData(data)})
+}
+
+// onConfigurationRestart records a restart a configuration scheduled (a reboot_initiated event with source
+// configuration, 16.18): { delay_seconds, reason, source, item_ids }. The activity names the configurations and parts
+// that waited for it, as the server knows them (only those of the device's own reports), and when it happens.
+func (m *module) onConfigurationRestart(ctx context.Context, c *agentConn, severity, message string, data map[string]any) {
+	var ids []int64
+	for _, v := range anyList(data["item_ids"]) {
+		if n := numInt64(v); n > 0 && len(ids) < 50 && !slices.Contains(ids, n) {
+			ids = append(ids, n)
+		}
+	}
+	delay := numInt64(data["delay_seconds"])
+	if delay < 0 || delay > 86400 {
+		delay = 0
+	}
+	var names []string
+	var parts []map[string]any
+	if len(ids) > 0 {
+		rows, err := m.a.DB.Query(ctx, `select dc.part_id, dc.configuration_id, c.name, p.type, p.settings
+			from device_configurations dc join configurations c on c.id = dc.configuration_id
+			left join configuration_parts p on p.id = dc.part_id
+			where dc.device_id = $1 and dc.part_id = any($2) order by lower(c.name), dc.part_id`, c.deviceID, ids)
+		if err == nil {
+			for rows.Next() {
+				var pid, cid int64
+				var cname string
+				var typ *string
+				var raw []byte
+				if rows.Scan(&pid, &cid, &cname, &typ, &raw) != nil {
+					continue
+				}
+				label := ""
+				if typ != nil {
+					label = partLabel(*typ, decodeSettings(raw))
+				}
+				names = append(names, cutRunes(strings.TrimSuffix(cname+": "+label, ": "), 200))
+				parts = append(parts, map[string]any{"item_id": pid, "configuration_id": cid, "name": cname, "label": label})
+			}
+			rows.Close()
+		}
+	}
+	when := "now"
+	switch {
+	case delay >= 120:
+		when = fmt.Sprintf("in %d minutes", delay/60)
+	case delay > 0:
+		when = fmt.Sprintf("in %d seconds", delay)
+	}
+	msg := "Restart scheduled by a configuration " + when
+	if len(names) > 0 {
+		msg += ": " + strings.Join(names, ", ")
+	} else if line := cfgLine(message, 500); line != "" {
+		msg += ": " + line
+	}
+	if parts == nil {
+		parts = []map[string]any{}
+	}
+	m.a.LogActivity(ctx, app.Activity{DeviceID: c.deviceID, Kind: "configuration.restart_scheduled", Severity: nonEmpty(severity, "info"),
+		Message: cutRunes(msg, 1000), Data: map[string]any{"source": "configuration", "reason": "configuration", "delay_seconds": delay,
+			"item_ids": emptyIfNil(ids), "parts": parts}})
 }
 
 // ---------------------------------------------------------------- alert

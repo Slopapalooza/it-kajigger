@@ -345,6 +345,9 @@ pub fn machine(sys: &dyn System, reg: &Checked<'_>, items: &[ConfigItem], files:
                 }
             }
             ConfigBody::Power(p) => power(&mut w, sys, reg, items, item, p),
+            ConfigBody::OneDrive(o) => super::desires3::onedrive(&mut w, sys, item, o),
+            ConfigBody::RemoteDesktop(r) => super::desires3::remote_desktop(&mut w, reg, item, r, &edition),
+            ConfigBody::Office(o) => super::desires3::office_machine(&mut w, reg, item, o),
             ConfigBody::LocalAccounts(a) => accounts(&mut w, sys, item, a),
             ConfigBody::PasswordPolicy(p) => {
                 let dc = sys.domain_controller();
@@ -850,6 +853,7 @@ pub struct UserWant {
 /// The user-scope wants of every item for one profile. `classes_loaded` is whether the user's classes hive can be
 /// read (OneDrive entries live there); `None` for the default profile, which gets `once` values only and nothing
 /// in a classes hive.
+#[allow(clippy::too_many_arguments)]
 pub fn user(
     sys: &dyn System,
     reg: &Checked<'_>,
@@ -858,6 +862,7 @@ pub fn user(
     is_admin: bool,
     classes_loaded: bool,
     files: &Files,
+    ours: &dyn Fn(&str, &str) -> bool,
 ) -> UserWant {
     let mut u = UserWant::default();
     let build = sys.windows_build();
@@ -1025,6 +1030,9 @@ pub fn user(
                 }
                 u.wallpaper = true;
             }
+            ConfigBody::MappedDrives(m) => super::desires3::drives(&mut u, reg, item, m, sid, is_admin, ours),
+            ConfigBody::Office(o) if !default_only => super::desires3::office_user(&mut u, reg, item, o, is_admin),
+            ConfigBody::Printers(p) => super::desires3::default_printer_mode(&mut u, item, p, is_admin),
             _ => {}
         }
     }

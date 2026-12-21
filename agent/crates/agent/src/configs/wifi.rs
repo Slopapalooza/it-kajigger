@@ -4,7 +4,7 @@
 //! elements. It holds the key in plain text (Windows protects it when it stores the profile), so callers wipe it
 //! after use and never log it.
 
-use kajigger_common::configs::{wifi_password_is_key, WifiSecurity, WifiSettings};
+use kajigger_common::configs::{wifi_password_is_key, Eap, EapAuth, WifiSecurity, WifiSettings};
 
 /// Escapes text for an XML element.
 pub fn escape(text: &str) -> String {
@@ -28,7 +28,7 @@ fn escape_into(out: &mut String, text: &str) {
 }
 
 /// Room for any profile [`profile_xml`] builds (a 32-byte SSID and a 64-character key, both escaped, come to well
-/// under this), so the text is never moved while it holds the key.
+/// under this; an enterprise profile holds no key and may grow), so the text is never moved while it holds the key.
 const PROFILE_CAPACITY: usize = 4096;
 
 /// Reverses [`escape`] and numeric character references.
@@ -76,10 +76,77 @@ pub fn unescape(text: &str) -> String {
 /// is hidden.
 pub fn fields_of(settings: &WifiSettings) -> String {
     let (auth, enc) = settings.security.auth_encryption();
-    format!(
+    let base = format!(
         "{auth}/{enc}/{}/{}",
         if settings.auto_connect { "auto" } else { "manual" },
         settings.hidden
+    );
+    match &settings.eap {
+        Some(e) => format!("{base}/{}", eap_fields(e, settings.eap_mode())),
+        None => base,
+    }
+}
+
+/// The enterprise fields compared (16.26): authentication mode, server names, trusted roots.
+fn eap_fields(e: &Eap, mode: &str) -> String {
+    let mut roots = e.trusted_roots.clone();
+    roots.sort();
+    format!("{mode}/{}/{}/{}", e.server_names.join(";").to_ascii_lowercase(), roots.join(","), e.windows_sign_in)
+}
+
+/// The `authMode` a profile gets; `machine_or_user` works as `user` off a domain (16.26).
+pub trait EapMode {
+    fn eap_mode(&self) -> &'static str;
+}
+
+impl EapMode for WifiSettings {
+    fn eap_mode(&self) -> &'static str {
+        self.eap.as_ref().map(|e| e.authentication.profile_mode()).unwrap_or("")
+    }
+}
+
+/// The enterprise settings as the device can use them: off a domain, `machine_or_user` becomes `user`.
+pub fn for_device(settings: &WifiSettings, domain_joined: bool) -> WifiSettings {
+    let mut s = settings.clone();
+    if let Some(e) = s.eap.as_mut() {
+        if !domain_joined && e.authentication == EapAuth::MachineOrUser {
+            e.authentication = EapAuth::User;
+        }
+    }
+    s
+}
+
+/// The `OneX` element of an enterprise profile: PEAP (EAP type 25) with EAP-MSCHAPv2 inside (26), server
+/// validation without prompts.
+fn onex(e: &Eap) -> String {
+    let roots: String = e
+        .trusted_roots
+        .iter()
+        .map(|t| {
+            let spaced: Vec<String> = (0..t.len()).step_by(2).map(|i| t[i..i + 2].to_string()).collect();
+            format!("<TrustedRootCA>{}</TrustedRootCA>", spaced.join(" "))
+        })
+        .collect();
+    let common = "http://www.microsoft.com/provisioning/EapCommon";
+    format!(
+        "<OneX xmlns=\"http://www.microsoft.com/networking/OneX/v1\"><authMode>{mode}</authMode><EAPConfig>\
+<EapHostConfig xmlns=\"http://www.microsoft.com/provisioning/EapHostConfig\"><EapMethod>\
+<Type xmlns=\"{common}\">25</Type><VendorId xmlns=\"{common}\">0</VendorId><VendorType xmlns=\"{common}\">0</VendorType>\
+<AuthorId xmlns=\"{common}\">0</AuthorId></EapMethod><Config xmlns=\"http://www.microsoft.com/provisioning/EapHostConfig\">\
+<Eap xmlns=\"http://www.microsoft.com/provisioning/BaseEapConnectionPropertiesV1\"><Type>25</Type>\
+<EapType xmlns=\"http://www.microsoft.com/provisioning/MsPeapConnectionPropertiesV1\"><ServerValidation>\
+<DisableUserPromptForServerValidation>true</DisableUserPromptForServerValidation><ServerNames>{names}</ServerNames>{roots}\
+</ServerValidation><FastReconnect>true</FastReconnect><InnerEapOptional>false</InnerEapOptional>\
+<Eap xmlns=\"http://www.microsoft.com/provisioning/BaseEapConnectionPropertiesV1\"><Type>26</Type>\
+<EapType xmlns=\"http://www.microsoft.com/provisioning/MsChapV2ConnectionPropertiesV1\">\
+<UseWinLogonCredentials>{winlogon}</UseWinLogonCredentials></EapType></Eap><EnableQuarantineChecks>false</EnableQuarantineChecks>\
+<RequireCryptoBinding>false</RequireCryptoBinding><PeapExtensions>\
+<PerformServerValidation xmlns=\"http://www.microsoft.com/provisioning/MsPeapConnectionPropertiesV2\">true</PerformServerValidation>\
+<AcceptServerName xmlns=\"http://www.microsoft.com/provisioning/MsPeapConnectionPropertiesV2\">true</AcceptServerName>\
+</PeapExtensions></EapType></Eap></Config></EapHostConfig></EAPConfig></OneX>",
+        mode = e.authentication.profile_mode(),
+        names = escape(&e.server_names.join(";")),
+        winlogon = e.windows_sign_in,
     )
 }
 
@@ -100,10 +167,13 @@ pub fn profile_xml(settings: &WifiSettings, password: Option<&str>) -> String {
     xml.push_str("<connectionType>ESS</connectionType>\r\n");
     xml.push_str(&format!("<connectionMode>{mode}</connectionMode>\r\n"));
     xml.push_str("<MSM><security>");
+    let one_x = settings.security.enterprise();
     xml.push_str(&format!(
-        "<authEncryption><authentication>{auth}</authentication><encryption>{enc}</encryption><useOneX>false</useOneX></authEncryption>"
+        "<authEncryption><authentication>{auth}</authentication><encryption>{enc}</encryption><useOneX>{one_x}</useOneX></authEncryption>"
     ));
-    if settings.security != WifiSecurity::Open {
+    if let (true, Some(e)) = (one_x, &settings.eap) {
+        xml.push_str(&onex(e));
+    } else if settings.security != WifiSecurity::Open {
         let key = password.unwrap_or("");
         let key_type = if wifi_password_is_key(key) { "networkKey" } else { "passPhrase" };
         xml.push_str("<sharedKey><keyType>");
@@ -119,11 +189,28 @@ pub fn profile_xml(settings: &WifiSettings, password: Option<&str>) -> String {
 
 /// The text of the first `<tag>` element (unescaped), when there is one.
 fn element(xml: &str, tag: &str) -> Option<String> {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    let start = xml.find(&open)? + open.len();
-    let end = start + xml[start..].find(&close)?;
-    Some(unescape(xml[start..end].trim()))
+    elements(xml, tag).into_iter().next()
+}
+
+/// The texts of every `<tag>` element, with or without a namespace prefix or attributes.
+fn elements(xml: &str, tag: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = xml;
+    while let Some(i) = rest.find('<') {
+        rest = &rest[i + 1..];
+        let Some(end) = rest.find('>') else { break };
+        let head = &rest[..end];
+        let name = head.split_whitespace().next().unwrap_or("");
+        let local = name.rsplit(':').next().unwrap_or(name);
+        if local == tag && !head.starts_with('/') && !head.ends_with('/') {
+            let body = &rest[end + 1..];
+            let close = format!("</{name}>");
+            if let Some(stop) = body.find(&close) {
+                out.push(unescape(body[..stop].trim()));
+            }
+        }
+    }
+    out
 }
 
 /// What a stored profile says, as far as the agent compares it.
@@ -152,8 +239,17 @@ pub fn read_profile(xml: &str) -> Stored {
     let hidden = element(xml, "nonBroadcast").is_some_and(|v| v.eq_ignore_ascii_case("true"));
     let protected = element(xml, "protected").is_some_and(|v| v.eq_ignore_ascii_case("true"));
     let key = element(xml, "keyMaterial");
+    let mut fields = format!("{auth}/{enc}/{mode}/{hidden}");
+    if let Some(auth_mode) = element(xml, "authMode") {
+        let names = element(xml, "ServerNames").unwrap_or_default().to_ascii_lowercase();
+        let mut roots: Vec<String> =
+            elements(xml, "TrustedRootCA").iter().map(|r| r.replace(' ', "").to_ascii_lowercase()).collect();
+        roots.sort();
+        let winlogon = element(xml, "UseWinLogonCredentials").is_none_or(|v| v.eq_ignore_ascii_case("true"));
+        fields = format!("{fields}/{auth_mode}/{names}/{}/{winlogon}", roots.join(","));
+    }
     Stored {
-        fields: format!("{auth}/{enc}/{mode}/{hidden}"),
+        fields,
         key_protected: protected && key.is_some(),
         key: if protected { None } else { key },
     }
@@ -169,7 +265,29 @@ mod tests {
             security,
             auto_connect: true,
             hidden: false,
+            eap: None,
         }
+    }
+
+    #[test]
+    fn an_enterprise_profile_reads_back_the_same() {
+        let mut s = settings("Acme-Corp", WifiSecurity::Wpa2Enterprise);
+        s.eap = Some(Eap {
+            authentication: EapAuth::MachineOrUser,
+            windows_sign_in: true,
+            server_names: vec!["nps01.corp.example".into(), "nps02.corp.example".into()],
+            trusted_roots: vec!["a1".repeat(20)],
+        });
+        let xml = profile_xml(&s, None);
+        assert!(xml.contains("<useOneX>true</useOneX>") && !xml.contains("sharedKey"));
+        assert!(xml.contains("<DisableUserPromptForServerValidation>true</DisableUserPromptForServerValidation>"));
+        assert!(xml.contains(&format!("<TrustedRootCA>{}</TrustedRootCA>", vec!["a1"; 20].join(" "))));
+        assert_eq!(read_profile(&xml).fields, fields_of(&s));
+        assert_eq!(for_device(&s, false).eap_mode(), "user");
+        assert_eq!(for_device(&s, true).eap_mode(), "machineOrUser");
+        // Windows may hand the profile back with prefixes.
+        let prefixed = xml.replace("<ServerNames>", "<p:ServerNames>").replace("</ServerNames>", "</p:ServerNames>");
+        assert_eq!(read_profile(&prefixed).fields, fields_of(&s));
     }
 
     #[test]

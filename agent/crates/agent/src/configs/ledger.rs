@@ -1,4 +1,4 @@
-//! The ledger (16.18): what configurations changed on this device and what was there before, so a removed
+//! The ledger (16.32): what configurations changed on this device and what was there before, so a removed
 //! configuration can be undone and a changed value told apart from one the agent wrote.
 //!
 //! It is kept in the agent's data folder (SYSTEM and Administrators only) and written before each change it
@@ -10,9 +10,9 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use kajigger_common::configs::{ItemReport, ItemState};
+use kajigger_common::configs::{ItemReport, ItemState, RestartMode, SetResult};
 
-use super::sys::{Hive, Place, RegData};
+use super::sys::{Hive, Object, Place, RegData};
 
 /// Largest ledger the agent reads.
 pub const MAX_LEDGER_BYTES: u64 = 16 * 1024 * 1024;
@@ -207,6 +207,142 @@ pub struct Backoff {
     pub error: String,
 }
 
+/// Something stage 3 added that is not a registry value (16.32): a certificate, a group member, a printer, a firewall
+/// rule or a rule's state, a VPN connection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObjectRecord {
+    pub owner: i64,
+    pub key: String,
+    pub object: Object,
+    /// It was there before the agent added it: undo never removes it.
+    pub existed: bool,
+    /// What it held before, for a firewall rule's enabled state.
+    #[serde(default)]
+    pub prior: Option<serde_json::Value>,
+    /// The fields it was set with, to tell drift from a change of the part.
+    #[serde(default)]
+    pub written: serde_json::Value,
+    pub confirmed: bool,
+    /// The VPN pre-shared key's `secret_version` it was set with.
+    #[serde(default)]
+    pub secret_version: i64,
+}
+
+/// A rotation's step that is not finished (16.21). The password is never here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RotationPhase {
+    /// Sent for escrow; not stored yet, and not set.
+    Escrowing,
+    /// Stored by the server; the agent may or may not have set it.
+    Escrowed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RotationStep {
+    pub id: String,
+    pub phase: RotationPhase,
+    /// Why it rotates (for the `rotated` event).
+    pub why: String,
+}
+
+/// A rotation's outcome that waits for `admin_password_set_ack`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetNotice {
+    pub id: String,
+    pub result: SetResult,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// The local administrator password an `admin_password` part manages (16.21).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct RotationRecord {
+    pub owner: i64,
+    pub account: String,
+    pub sid: String,
+    pub builtin: bool,
+    /// The agent created the named account.
+    #[serde(default)]
+    pub created: bool,
+    /// When the agent last set the password (Unix seconds; 0 never).
+    #[serde(default)]
+    pub set_at: i64,
+    #[serde(default)]
+    pub current: Option<RotationStep>,
+    #[serde(default)]
+    pub unacked: Vec<SetNotice>,
+    /// After a failed escrow.
+    #[serde(default)]
+    pub backoff: Option<Backoff>,
+    /// The last on-demand rotation (at most one per 5 minutes).
+    #[serde(default)]
+    pub last_request: i64,
+    /// A rotation must follow (an `unknown` outcome, a password changed by someone else, on request).
+    #[serde(default)]
+    pub due_now: Option<String>,
+}
+
+/// A domain join the agent made or tries (16.19).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct JoinRecord {
+    pub owner: i64,
+    pub domain: String,
+    /// The boot the agent joined in: `waiting_restart` until the next.
+    #[serde(default)]
+    pub joined_boot: Option<i64>,
+    #[serde(default)]
+    pub backoff: Option<Backoff>,
+    #[serde(default)]
+    pub last_attempt: i64,
+    /// The revision and secret version the backoff counts for; a new one ends the wait.
+    #[serde(default)]
+    pub attempt_of: (i64, i64),
+    /// When no domain controller was found last (tried again 15 minutes later).
+    #[serde(default)]
+    pub no_dc_at: i64,
+    #[serde(default)]
+    pub no_dc_detail: String,
+    /// The domain refused the join account's sign-in at the last attempt.
+    #[serde(default)]
+    pub credentials_refused: bool,
+}
+
+/// The name a `device_name` part gave the device (16.20).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct NameRecord {
+    pub owner: i64,
+    pub revision: i64,
+    /// The name worked out for this revision; empty when it could not be.
+    pub name: String,
+    #[serde(default)]
+    pub error: String,
+    /// The boot the name was set in: `waiting_restart` until the active name is the new one.
+    #[serde(default)]
+    pub set_boot: Option<i64>,
+    #[serde(default)]
+    pub done: bool,
+    #[serde(default)]
+    pub backoff: Option<Backoff>,
+}
+
+/// A restart that parts wait for (16.18).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestartWait {
+    /// The boot the wait began in: a restart since ends it.
+    pub boot: i64,
+    pub mode: RestartMode,
+    #[serde(default)]
+    pub time: Option<(u8, u8)>,
+    pub message: String,
+    pub item_ids: Vec<i64>,
+    /// When the wait began (Unix seconds).
+    pub since: i64,
+    /// When the restart was asked of Windows (Unix seconds). A restart someone stopped is asked again an hour later.
+    #[serde(default)]
+    pub started_at: Option<i64>,
+}
+
 /// What the agent remembers per configuration, for reports and events.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct ItemMeta {
@@ -259,6 +395,18 @@ pub struct Ledger {
     /// Check-and-fix parts.
     pub scripts: BTreeMap<i64, ScriptRecord>,
     pub ntp: Option<NtpCheck>,
+    /// Stage 3 objects (16.32).
+    pub objects: Vec<ObjectRecord>,
+    /// Local administrator passwords (16.21), by part.
+    pub rotations: BTreeMap<i64, RotationRecord>,
+    pub join: Option<JoinRecord>,
+    pub device_name: Option<NameRecord>,
+    pub restart: Option<RestartWait>,
+    /// Default printers set per part: the revision and the users done (16.24).
+    pub default_printers: BTreeMap<i64, (i64, BTreeSet<String>)>,
+    /// Outbound block rules removed again because the agent lost its connection: rule name → the part's revision.
+    /// Not added again until the part changes (16.27).
+    pub firewall_rolled_back: BTreeMap<String, i64>,
 }
 
 impl Ledger {
@@ -321,6 +469,11 @@ impl Ledger {
             || self.wifi.iter().any(|r| r.owner == owner)
             || self.users.values().flatten().any(|r| r.owner == owner && !r.keep)
             || self.places.iter().any(|r| r.owner == owner && !r.keep)
+            || self.objects.iter().any(|r| r.owner == owner && (!r.existed || r.prior.is_some()))
+            || self
+                .rotations
+                .get(&owner)
+                .is_some_and(|r| r.current.is_some() || !r.unacked.is_empty())
     }
 
     /// Keeps drift marks of the last 24 hours, and says whether a key had [`super::engine::CONTESTED_AFTER`] of them

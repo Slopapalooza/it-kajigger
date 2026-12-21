@@ -212,6 +212,10 @@ var rules = compile([]struct {
 	{write, "/rmm/devices/{}/bitlocker", p("devices.encrypt"), false},
 	{get, "/rmm/devices/{}/ghost", p("devices.view"), false},
 	{write, "/rmm/devices/{}/custom-fields/{}/reveal", p("credentials.reveal"), false},
+	// Local administrator passwords that configurations rotate: revealing one is revealing a secret; forgetting one is
+	// for administrators, as for recovery keys. Asking for a rotation is managing the device (below).
+	{write, "/rmm/devices/{}/admin-passwords/{}/reveal", p("credentials.reveal"), false},
+	{"DELETE", "/rmm/devices/{}/admin-passwords/{}", p("admin"), false},
 	{write, "/rmm/devices/{}/ghost", p("ghost.use"), false},
 	// Taking a volume out of disk space monitoring, or putting it back: a device setting, like maintenance mode.
 	{write, "/rmm/devices/{}/volume-exclusions", p("devices.manage"), false},
@@ -223,6 +227,9 @@ var rules = compile([]struct {
 	{write, "/rmm/devices/**", p("devices.manage"), false},
 	{write, "/rmm/recovery-keys/{}/reveal", p("recovery_keys.reveal"), false},
 	{"DELETE", "/rmm/recovery-keys/**", p("admin"), false},
+	// Stored local administrator passwords by their own id: also those whose device record was deleted.
+	{write, "/rmm/admin-passwords/{}/reveal", p("credentials.reveal"), false},
+	{"DELETE", "/rmm/admin-passwords/**", p("admin"), false},
 	{get, "/rmm/jobs/**", p("devices.view"), false},
 	{write, "/rmm/jobs/**", p("devices.run"), false},
 	{write, "/rmm/alerts/{}/ticket", p("tickets.edit"), false},
@@ -479,6 +486,7 @@ var recordRoutes = compileRecords([]struct {
 	{"/rmm/backups/{id}/**", `select client_id from backup_monitors where id = $1`, false},
 	{"/rmm/backup-unmatched/{id}/**", `select client_id from backup_unmatched where id = $1`, false},
 	{"/rmm/recovery-keys/{id}/**", `select client_id from recovery_keys where id = $1`, false},
+	{"/rmm/admin-passwords/{id}/**", `select client_id from admin_passwords where id = $1`, false},
 	// The id is compared as the type the handler parses it to, so every spelling the handler accepts ("ABCD..." for a
 	// UUID, "007" for a number) finds the same record here. A text comparison would miss those spellings, and a
 	// record that is not found is left to the handler, which would then serve it unchecked.

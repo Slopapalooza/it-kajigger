@@ -17,9 +17,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use kajigger_common::traylink::{
-    decode, read_frame, write_frame, AgentToTray, PrintersAnswer, TrayToAgent, CLIENT_ACCESS, FEATURE_PRINTERS,
-    FEATURE_SETTINGS, FEATURE_WALLPAPER,
-    PIPE_NAME, SERVICE_OWNER_SID,
+    decode, read_frame, write_frame, AgentToTray, PrintersAnswer, TrayToAgent, CLIENT_ACCESS, FEATURE_DEFAULT_PRINTER,
+    FEATURE_DRIVES, FEATURE_PRINTERS, FEATURE_SETTINGS, FEATURE_WALLPAPER, PIPE_NAME, SERVICE_OWNER_SID,
 };
 use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Security::Authorization::{ConvertSidToStringSidW, GetSecurityInfo, SE_KERNEL_OBJECT};
@@ -206,7 +205,7 @@ fn set_wallpaper_from_registry() {
     }
 }
 
-/// Tells the windows of this session that settings changed (protocol section 16.21): first with `TraySettings`, which
+/// Tells the windows of this session that settings changed (protocol section 16.35): first with `TraySettings`, which
 /// the taskbar reads, then with no parameter. Each window gets at most 2 seconds, and hung ones are skipped.
 fn broadcast_settings_change() {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -233,6 +232,8 @@ pub fn session(name: &str) -> io::Result<()> {
                 FEATURE_PRINTERS.to_string(),
                 FEATURE_SETTINGS.to_string(),
                 FEATURE_WALLPAPER.to_string(),
+                FEATURE_DRIVES.to_string(),
+                FEATURE_DEFAULT_PRINTER.to_string(),
             ],
         },
     )?;
@@ -250,6 +251,29 @@ pub fn session(name: &str) -> io::Result<()> {
                         broadcast_settings_change();
                     });
                 }
+                continue;
+            }
+            Ok(AgentToTray::DrivesChanged(d)) => {
+                let answer = if ENABLED.load(Ordering::Relaxed) {
+                    crate::drives::drives_changed(&d)
+                } else {
+                    kajigger_common::traylink::DrivesResult { id: d.id, results: Vec::new() }
+                };
+                write_frame(&mut pipe, &TrayToAgent::DrivesResult(answer))?;
+                continue;
+            }
+            Ok(AgentToTray::SetDefaultPrinter(p)) => {
+                let result = if ENABLED.load(Ordering::Relaxed) {
+                    crate::drives::set_default_printer(&p.printer)
+                } else {
+                    Err("the tray helper is turned off in this device's policy".to_string())
+                };
+                let answer = kajigger_common::traylink::DefaultPrinterResult {
+                    id: p.id,
+                    ok: result.is_ok(),
+                    error: result.err(),
+                };
+                write_frame(&mut pipe, &TrayToAgent::DefaultPrinterResult(answer))?;
                 continue;
             }
             Err(e) => return Err(io::Error::new(io::ErrorKind::InvalidData, e)),
@@ -367,7 +391,8 @@ mod tests {
         match decode::<TrayToAgent>(&service.read()).expect("hello") {
             TrayToAgent::Hello { version, features } => {
                 assert_eq!(version, kajigger_common::AGENT_VERSION);
-                assert_eq!(features, vec![FEATURE_PRINTERS.to_string(), FEATURE_SETTINGS.to_string(), FEATURE_WALLPAPER.to_string()]);
+                let want = [FEATURE_PRINTERS, FEATURE_SETTINGS, FEATURE_WALLPAPER, FEATURE_DRIVES, FEATURE_DEFAULT_PRINTER];
+                assert_eq!(features, want.map(str::to_string).to_vec());
             }
             other => panic!("{other:?}"),
         }
@@ -388,6 +413,19 @@ mod tests {
             },
         );
         assert_eq!((refused.id, refused.status), (2, AnswerStatus::Failed));
+        // Stage 3 frames, with nothing this PC would act on: no plausible letter, and a printer not in the list.
+        let drives = kajigger_common::traylink::DrivesChanged { id: 3, connect: vec!["1".into()], disconnect: Vec::new() };
+        service.write(&encode(&AgentToTray::DrivesChanged(drives)).unwrap());
+        match decode::<TrayToAgent>(&service.read()).expect("drives") {
+            TrayToAgent::DrivesResult(r) => assert_eq!((r.id, r.results.len()), (3, 0)),
+            other => panic!("{other:?}"),
+        }
+        let printer = kajigger_common::traylink::SetDefaultPrinter { id: 4, printer: r"\\nowhere.invalid\none".into() };
+        service.write(&encode(&AgentToTray::SetDefaultPrinter(printer)).unwrap());
+        match decode::<TrayToAgent>(&service.read()).expect("printer") {
+            TrayToAgent::DefaultPrinterResult(r) => assert_eq!((r.id, r.ok), (4, false)),
+            other => panic!("{other:?}"),
+        }
         drop(service);
         assert!(
             tray.join().expect("thread").is_err(),

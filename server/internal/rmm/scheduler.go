@@ -131,6 +131,7 @@ func (m *module) prune(ctx context.Context) {
 	m.pruneLibraryUploads(ctx)
 	m.sweepPreviews(ctx)
 	m.pruneOldBuilds(ctx) // agent_builds.go
+	m.pruneAdminPasswords(ctx)
 }
 
 type scheduledTask struct {

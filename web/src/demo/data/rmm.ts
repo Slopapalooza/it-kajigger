@@ -203,6 +203,7 @@ const policyDefs: PolicyDef[] = [
         { id: "7a9e2c41-1b3d-4f5e-8a70-2c4e6a8b0d12", configuration_id: 3 },
         { id: "b2f40c63-9d1e-4a2b-8c3d-5e7f9a1b3c14", configuration_id: 1 },
         { id: "c5d71e94-3a2b-4c6d-9e8f-1a3b5c7d9e20", configuration_id: 5 },
+        { id: "e9a3c5f7-2d4b-4e6a-8b1c-3f5a7c9e1b26", configuration_id: 6 },
       ],
       software: { packages: [
         { id: "googlechrome", package: "googlechrome", name: "Google Chrome", action: "install", version: "", disabled: false },

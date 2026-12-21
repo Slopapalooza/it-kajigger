@@ -21,6 +21,8 @@ use serde_json::Value;
 
 use super::sys::{Account, Hive, Place, PowerCaps, Profile, RegData, System, WlanError, CLASSES_SUFFIX, DEFAULT_MOUNT};
 use super::win2;
+use super::win3;
+use kajigger_common::configs::SecretText;
 use crate::platform::win::wide;
 
 const PROFILE_LIST: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList";
@@ -608,6 +610,200 @@ impl System for Windows {
             Err(io::Error::from_raw_os_error(r as i32))
         }
     }
+
+    // Stage 3 (16.18 to 16.31): see win3.rs.
+
+    fn domain_info(&self) -> super::sys::DomainInfo {
+        win3::domain_info()
+    }
+
+    fn find_dc(&self, domain: &str, rediscover: bool) -> io::Result<Option<String>> {
+        win3::find_dc(domain, rediscover)
+    }
+
+    fn dns_servers(&self) -> Vec<String> {
+        win3::dns_servers()
+    }
+
+    fn computer_account_exists(
+        &self,
+        dc: &str,
+        user: &str,
+        password: &SecretText,
+        name: &str,
+    ) -> Result<bool, super::sys::NetError> {
+        win3::computer_account_exists(dc, user, password, name)
+    }
+
+    fn join_domain(
+        &self,
+        domain: &str,
+        dc: &str,
+        ou: Option<&str>,
+        user: &str,
+        password: &SecretText,
+        new_name: bool,
+    ) -> Result<(), super::sys::NetError> {
+        win3::join_domain(domain, dc, ou, user, password, new_name)
+    }
+
+    fn rename_in_domain(&self, name: &str, user: &str, password: &SecretText) -> Result<(), super::sys::NetError> {
+        win3::rename_in_domain(name, user, password)
+    }
+
+    fn computer_names(&self) -> io::Result<(String, String)> {
+        win3::computer_names()
+    }
+
+    fn set_computer_name(&self, name: &str) -> io::Result<()> {
+        if !kajigger_common::configs::computer_name_ok(name) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a valid computer name"));
+        }
+        win3::set_computer_name(name)
+    }
+
+    fn name_inputs(&self) -> io::Result<(String, String)> {
+        win3::name_inputs()
+    }
+
+    fn local_user(&self, name: &str) -> io::Result<Option<super::sys::LocalUser>> {
+        win3::local_user(name)
+    }
+
+    fn create_admin(&self, name: &str, password: &SecretText) -> io::Result<String> {
+        refuse_jit(name)?;
+        win3::create_admin(name, password)
+    }
+
+    fn set_password(&self, name: &str, password: &SecretText) -> io::Result<()> {
+        refuse_jit(name)?;
+        win3::set_password(name, password)
+    }
+
+    fn enable_user(&self, name: &str) -> io::Result<()> {
+        refuse_jit(name)?;
+        win3::enable_user(name)
+    }
+
+    fn resolve(&self, name: &str) -> io::Result<Option<String>> {
+        win3::resolve(name)
+    }
+
+    fn account_of(&self, sid: &str) -> Option<String> {
+        account_name(sid)
+    }
+
+    fn local_group(&self, sid: &str) -> io::Result<Option<String>> {
+        win3::local_group(sid)
+    }
+
+    fn group_members(&self, group_sid: &str) -> io::Result<Vec<String>> {
+        win3::group_members(group_sid)
+    }
+
+    fn group_add(&self, group_sid: &str, member_sid: &str) -> io::Result<()> {
+        win3::group_change(group_sid, member_sid, true)
+    }
+
+    fn group_remove(&self, group_sid: &str, member_sid: &str) -> io::Result<()> {
+        // The built-in Administrator never leaves Administrators here, whatever the engine asks (16.21).
+        if group_sid == "S-1-5-32-544" && member_sid.starts_with("S-1-5-21-") && member_sid.ends_with("-500") {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "the built-in Administrator is never removed"));
+        }
+        win3::group_change(group_sid, member_sid, false)
+    }
+
+    fn local_enabled(&self, sid: &str) -> Option<bool> {
+        win3::local_enabled(sid)
+    }
+
+    fn cert_has(&self, store: kajigger_common::configs::CertStore, thumbprint: &str) -> io::Result<bool> {
+        win3::cert_has(store, thumbprint)
+    }
+
+    fn cert_add(&self, store: kajigger_common::configs::CertStore, der: &[u8], name: Option<&str>) -> io::Result<bool> {
+        win3::cert_add(store, der, name)
+    }
+
+    fn cert_delete(&self, store: kajigger_common::configs::CertStore, thumbprint: &str) -> io::Result<()> {
+        win3::cert_delete(store, thumbprint)
+    }
+
+    fn firewall_running(&self) -> bool {
+        win3::service_running("mpssvc")
+    }
+
+    fn firewall_rules(&self, group: &str) -> io::Result<Vec<Value>> {
+        win3::firewall_rules(group)
+    }
+
+    fn firewall_apply(&self, set: &[Value], remove: &[String]) -> io::Result<Vec<(String, String)>> {
+        win3::firewall_apply(set, remove)
+    }
+
+    fn firewall_enable(&self, rules: &[(String, bool)]) -> io::Result<()> {
+        win3::firewall_enable(rules)
+    }
+
+    fn vpn_read(&self, name: &str) -> io::Result<Option<Value>> {
+        win3::vpn_read(name)
+    }
+
+    fn vpn_write(&self, spec: &Value, psk: Option<&SecretText>, create: bool) -> io::Result<()> {
+        win3::vpn_write(spec, psk, create)
+    }
+
+    fn vpn_remove(&self, name: &str) -> io::Result<()> {
+        win3::vpn_remove(name)
+    }
+
+    fn machine_client_cert(&self) -> bool {
+        win3::machine_client_cert()
+    }
+
+    fn spooler_running(&self) -> bool {
+        win3::service_running("Spooler")
+    }
+
+    fn shared_printers(&self) -> io::Result<Vec<String>> {
+        win3::shared_printers()
+    }
+
+    fn shared_printer_add(&self, path: &str) -> io::Result<Option<String>> {
+        win3::shared_printer_add(path)
+    }
+
+    fn shared_printer_remove(&self, path: &str) -> io::Result<()> {
+        win3::shared_printer_remove(path)
+    }
+
+    fn tcp_printer_read(&self, name: &str) -> io::Result<Option<Value>> {
+        win3::tcp_printer_read(name)
+    }
+
+    fn tcp_printer_write(&self, spec: &Value) -> io::Result<()> {
+        win3::tcp_printer_write(spec)
+    }
+
+    fn tcp_printer_remove(&self, name: &str, port: &str) -> io::Result<()> {
+        win3::tcp_printer_remove(name, port)
+    }
+
+    fn onedrive_installed(&self) -> bool {
+        win3::onedrive_installed()
+    }
+
+    fn user_sessions(&self) -> usize {
+        crate::platform::win::user_sessions().into_iter().filter(|s| s.active).count()
+    }
+}
+
+/// The JIT module's accounts are never touched by configurations (16.20).
+fn refuse_jit(name: &str) -> io::Result<()> {
+    if name.to_ascii_lowercase().starts_with(&kajigger_common::configs::JIT_PREFIX.to_ascii_lowercase()) {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "accounts of the JIT module are never managed here"));
+    }
+    Ok(())
 }
 
 // --------------------------------------------------------------------------------------------------------- WLAN API

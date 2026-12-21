@@ -274,7 +274,7 @@ func TestConfigurations(t *testing.T) {
 	if f := ask(taskbarPart, 0); f["error"] != "not assigned to this device" {
 		t.Fatalf("not sent: %v", f)
 	}
-	if f := ask(guestPart, 0); f["error"] != "no secret is stored" {
+	if f := ask(guestPart, 0); f["error"] != "this part has no secrets" { // an open network uses none
 		t.Fatalf("open network: %v", f)
 	}
 	var sentLogged int

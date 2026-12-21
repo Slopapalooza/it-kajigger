@@ -239,7 +239,9 @@ pub fn allowed_while_pending(message: &AgentMessage) -> bool {
         | AgentMessage::SoftwareIcons(_)
         | AgentMessage::DesktopPreview(_)
         | AgentMessage::JitUp(_)
-        | AgentMessage::ConfigSecretRequest(_) => false,
+        | AgentMessage::ConfigSecretRequest(_)
+        | AgentMessage::AdminPasswordEscrow(_)
+        | AgentMessage::AdminPasswordSet(_) => false,
     }
 }
 
@@ -662,7 +664,7 @@ impl Core {
                 // The file library knows what it placed (section 15.6).
                 self.library.report(self).await
             } else if section == Section::Configurations {
-                // So do configurations (section 16.20).
+                // So do configurations (section 16.34).
                 self.configs.report()
             } else {
                 let options = inventory::Options {

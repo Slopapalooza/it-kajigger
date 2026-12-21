@@ -698,6 +698,13 @@ async fn connection(core: &Arc<Core>, mut socket: Socket) -> SessionEnd {
                             core.configs.on_retry(&retry.ids);
                         }
                     }
+                    ServerMessage::AdminPasswordEscrowAck(ack) => core.configs.on_escrow_ack(ack),
+                    ServerMessage::AdminPasswordSetAck(ack) => core.configs.on_set_ack(ack),
+                    ServerMessage::AdminPasswordRotate(rotate) => {
+                        if core.is_approved() {
+                            core.configs.on_rotate(rotate.item_id);
+                        }
+                    }
                     ServerMessage::ServerAddress(message) => {
                         if core.is_approved() {
                             let c = core.clone();
@@ -871,7 +878,8 @@ INJECTED","x":1}"#;
                 assert_eq!(h.policy_version, 0);
                 assert!(!h.isolation_actual);
                 assert_eq!(h.os_family, platform::os_family());
-                assert_eq!(h.capabilities.len(), 36);
+                assert_eq!(h.capabilities.len(), 49);
+                assert!(h.capabilities.iter().any(|c| c == "config.admin_password"));
                 assert!(h.capabilities.iter().any(|c| c == "file_library"));
                 assert!(h.capabilities.iter().any(|c| c == "configurations"));
                 assert!(h.capabilities.iter().any(|c| c == "config.taskbar"));

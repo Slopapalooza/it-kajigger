@@ -118,6 +118,19 @@ pub const CAPABILITIES: &[&str] = &[
     crate::configs::CAPABILITIES_STAGE2[9],
     crate::configs::CAPABILITIES_STAGE2[10],
     crate::configs::CAPABILITIES_STAGE2[11],
+    crate::configs::CAPABILITIES_STAGE3[0],
+    crate::configs::CAPABILITIES_STAGE3[1],
+    crate::configs::CAPABILITIES_STAGE3[2],
+    crate::configs::CAPABILITIES_STAGE3[3],
+    crate::configs::CAPABILITIES_STAGE3[4],
+    crate::configs::CAPABILITIES_STAGE3[5],
+    crate::configs::CAPABILITIES_STAGE3[6],
+    crate::configs::CAPABILITIES_STAGE3[7],
+    crate::configs::CAPABILITIES_STAGE3[8],
+    crate::configs::CAPABILITIES_STAGE3[9],
+    crate::configs::CAPABILITIES_STAGE3[10],
+    crate::configs::CAPABILITIES_STAGE3[11],
+    crate::configs::CAPABILITIES_STAGE3[12],
 ];
 
 /// Announced in `hello` besides [`CAPABILITIES`] when the agent can relay to the JIT module's broker
@@ -265,8 +278,13 @@ pub enum AgentMessage {
     DesktopPreview(DesktopPreview),
     /// A frame from the JIT module's broker, relayed unchanged (`docs/jit-admin.md` 3.3 and 4.1).
     JitUp(JitFrame),
-    /// Asks for the secrets of a configuration part (section 16.19). Sent only on the live connection, never queued.
+    /// Asks for the secrets of a configuration part (section 16.33). Sent only on the live connection, never queued.
     ConfigSecretRequest(crate::configs::SecretRequest),
+    /// A local administrator password the agent is about to set (section 16.35). Only on the live connection, never
+    /// queued, never logged.
+    AdminPasswordEscrow(crate::configs::AdminPasswordEscrow),
+    /// Whether it was set (section 16.35).
+    AdminPasswordSet(crate::configs::AdminPasswordSet),
     Pong,
 }
 
@@ -333,7 +351,7 @@ pub enum Section {
     /// The IT folder and the library files on the device (section 15.6). Reported by the file library, not by a
     /// collector.
     Library,
-    /// Configurations (section 16.20). Reported by the configurations engine, not by a collector.
+    /// Configurations (section 16.34). Reported by the configurations engine, not by a collector.
     Configurations,
 }
 
@@ -451,7 +469,7 @@ pub enum EventKind {
     ServerAddress,
     /// The IT folder or a library file (section 15.7): `data.action` says what happened.
     Library,
-    /// A configuration (section 16.21): `data.action` says what happened.
+    /// A configuration (section 16.35): `data.action` says what happened.
     Configuration,
 }
 
@@ -1153,10 +1171,16 @@ pub enum ServerMessage {
     JitDown(JitFrame),
     /// The server's address is now this https URL (section 2.5).
     ServerAddress(ServerAddressMessage),
-    /// The secrets of a configuration part, or why there are none (section 16.19).
+    /// The secrets of a configuration part, or why there are none (section 16.33).
     ConfigSecret(crate::configs::SecretAnswer),
-    /// Run a configurations pass now (section 16.21).
+    /// Run a configurations pass now (section 16.35).
     ConfigurationsRetry(crate::configs::Retry),
+    /// The server stored an escrowed local administrator password (section 16.35).
+    AdminPasswordEscrowAck(crate::configs::AdminPasswordEscrowAck),
+    /// The server recorded a rotation's outcome.
+    AdminPasswordSetAck(crate::configs::AdminPasswordSetAck),
+    /// Rotate a local administrator password now.
+    AdminPasswordRotate(crate::configs::AdminPasswordRotate),
     /// Any `type` this agent does not know; ignored.
     #[serde(other)]
     Unknown,
@@ -2272,8 +2296,8 @@ mod tests {
         assert_eq!(v["safe_mode"], true);
         assert_eq!(v["server_url"], "https://rmm.example.com");
         assert_eq!(v["capabilities"][0], "script");
-        assert_eq!(v["capabilities"].as_array().map(|a| a.len()), Some(36));
-        for c in crate::configs::CAPABILITIES_STAGE2 {
+        assert_eq!(v["capabilities"].as_array().map(|a| a.len()), Some(49));
+        for c in crate::configs::CAPABILITIES_STAGE2.iter().chain(&crate::configs::CAPABILITIES_STAGE3) {
             assert!(CAPABILITIES.contains(&c), "{c}");
         }
         assert!(CAPABILITIES.contains(&"file_library"));
@@ -2290,6 +2314,35 @@ mod tests {
         assert!(CAPABILITIES.contains(&"snmp_relay"));
         assert!(CAPABILITIES.contains(&"bitlocker_enable"));
         assert!(CAPABILITIES.contains(&"desktop_preview"));
+    }
+
+    #[test]
+    fn admin_password_messages() {
+        use crate::configs::*;
+        let escrow = AgentMessage::AdminPasswordEscrow(AdminPasswordEscrow {
+            item_id: 75,
+            rotation_id: "r1".into(),
+            account: EscrowAccount { sid: "S-1-5-21-1-2-3-1004".into(), name: "itkj-admin".into(), builtin: false },
+            password: SecretText::new("Xy7!abcdEFGH2345"),
+        });
+        let v = serde_json::to_value(&escrow).unwrap();
+        assert_eq!(v["type"], "admin_password_escrow");
+        assert_eq!(v["password"], "Xy7!abcdEFGH2345");
+        assert!(!format!("{escrow:?}").contains("Xy7"), "Debug never shows the password");
+        let set = serde_json::to_value(AgentMessage::AdminPasswordSet(AdminPasswordSet {
+            item_id: 75,
+            rotation_id: "r1".into(),
+            result: SetResult::Unknown,
+            error: None,
+        }))
+        .unwrap();
+        assert_eq!((set["type"].as_str(), set["result"].as_str()), (Some("admin_password_set"), Some("unknown")));
+        let m: ServerMessage = serde_json::from_value(serde_json::json!({ "type": "admin_password_escrow_ack",
+            "item_id": 75, "rotation_id": "r1", "stored": true })).unwrap();
+        assert!(matches!(m, ServerMessage::AdminPasswordEscrowAck(a) if a.stored));
+        let m: ServerMessage = serde_json::from_value(serde_json::json!({ "type": "admin_password_rotate",
+            "id": "x", "item_id": 75 })).unwrap();
+        assert!(matches!(m, ServerMessage::AdminPasswordRotate(r) if r.item_id == 75));
     }
 
     #[test]

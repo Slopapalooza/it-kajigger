@@ -1,7 +1,7 @@
 // One configuration: its settings, the devices it applies to (and how each is doing), the policies that apply it, and
 // its revisions. Tabs live in the URL (?tab=).
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowLeft, History, MonitorSmartphone, MoreHorizontal, Plus, RotateCcw, RotateCw, Settings2, SlidersHorizontal, Trash2, X } from "lucide-react";
+import { ArrowLeft, History, MonitorSmartphone, MoreHorizontal, Plus, RotateCcw, RotateCw, Settings2, ShieldAlert, SlidersHorizontal, Trash2, X } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router";
 import { DataTable, useList, type Column } from "@/components/table";
@@ -12,14 +12,14 @@ import { api, errorMessage, type List } from "@/lib/api";
 import { errorData, errorIs } from "@/lib/library";
 import { fmtDateTime, plural, timeAgo } from "@/lib/format";
 import {
-  CONFIG_AGENT, DEVICE_CLASS_LABEL, partLabel, summarize, typeLabel, useCanEditConfigurations, type ConfigDevice, type ConfigRevision, type ConfigurationDetail,
+  CONFIG_AGENT, CONFIG_TYPES, DEVICE_CLASS_LABEL, isEnterprise, partLabel, summarize, typeLabel, useCanEditConfigurations, type ConfigDevice, type ConfigRevision, type ConfigurationDetail,
 } from "@/lib/configurations";
 import { useCanEdit, useInvalidate, useMode, useScope } from "@/lib/scope";
 import { Chips, DeviceWithClient } from "@/pages/rmm/parts";
 import { DevicePickerDialog, type PickedDevice } from "../DevicePicker";
 import { usePolicies } from "../policy/types";
 import { isJsonEqual, SaveBar, useUnsavedGuard } from "../shared";
-import { BundleEditor, pickSection } from "./editor";
+import { BundleEditor, pickSection, refusedText } from "./editor";
 import { formOf, payloadOf, problemCount, problemsOf, type ConfigForm, type SetForm } from "./forms";
 import { applyOnDevice } from "./overrides";
 import { ConfigStateBadge, DeviceCountsLine, driftText, PartStates, SourcesText, TypeChips, TypeIcon } from "./parts";
@@ -245,7 +245,7 @@ function UsedByTab({ c, canEdit, onChanged, onTry }: { c: ConfigurationDetail; c
   const remove = async (policyId: number, name: string) => {
     if (!(await confirm({
       title: `Remove it from ${name}?`, confirmLabel: "Remove", danger: true,
-      message: "Devices that get it only from this policy undo it at their next policy refresh: values go back to what they were, and Wi-Fi networks it added are removed.",
+      message: "Devices that get it only from this policy undo it at their next policy refresh: values go back to what they were, and what it added, such as Wi-Fi networks, is removed. Domain joins, device names, and local admin passwords stay.",
     }))) return;
     try {
       await api.del(`/rmm/configurations/${c.id}/policies/${policyId}`);
@@ -304,11 +304,20 @@ function UsedByTab({ c, canEdit, onChanged, onTry }: { c: ConfigurationDetail; c
 
 const names = (xs: string[]) => (xs.length <= 1 ? xs.join("") : `${xs.slice(0, -1).join(", ")} and ${xs[xs.length - 1]}`);
 
+/** The secret a part needs to be stored, by its settings ("" for none): personal Wi-Fi, a domain join, an L2TP VPN. */
+function secretNeeded(type: string, s: Record<string, any> | null | undefined): string {
+  if (type === "wifi") return s?.security === "open" || isEnterprise(s?.security) ? "" : "password";
+  if (type === "domain_join") return "password";
+  if (type === "vpn") return s?.tunnel === "l2tp" ? "psk" : "";
+  return "";
+}
+const secretNoun = (type: string) => (type === "vpn" ? "pre-shared key" : "password");
+
 /**
- * What restoring a revision does, in words: parts added since are removed, and per Wi-Fi network what happens to its
- * password. Parts that still exist keep their stored password; an open network drops it; a secured network with no
- * stored password (because it is open now, or was removed since and comes back as a new part) makes the server
- * refuse the restore.
+ * What restoring a revision does, in words: parts added since are removed, and per part with a secret what happens to
+ * it. Parts that still exist keep their stored secret; one that needs none drops it; one that needs a secret and has
+ * none stored (because it needs none now, or was removed since and comes back as a new part) makes the server refuse
+ * the restore.
  */
 function restoreEffect(c: ConfigurationDetail, r: ConfigRevision): { text: string; blocked: boolean } {
   const out: string[] = [];
@@ -318,24 +327,24 @@ function restoreEffect(c: ConfigurationDetail, r: ConfigRevision): { text: strin
   const deleted: string[] = [];
   const gone: string[] = [];
   const unset: string[] = [];
-  let anyWifi = false;
+  let anySecret = false;
   for (const p of r.parts) {
-    if (p.type !== "wifi") continue;
-    anyWifi = true;
     const now = c.parts.find((x) => x.id === p.id);
-    const stored = !!now?.has_secrets?.password;
-    if (p.settings?.security === "open") { if (stored) deleted.push(partLabel(p.type, p.settings)); }
-    else if (!now) gone.push(partLabel(p.type, p.settings));
+    const stored = Object.values(now?.has_secrets ?? {}).some(Boolean);
+    const need = secretNeeded(p.type, p.settings);
+    if (!need) { if (stored) deleted.push(partLabel(p.type, p.settings)); continue; }
+    anySecret = true;
+    if (!now) gone.push(partLabel(p.type, p.settings));
     else if (!stored) unset.push(partLabel(p.type, p.settings));
   }
-  if (deleted.length) out.push(`${names(deleted)} ${deleted.length === 1 ? "is an open network" : "are open networks"} in that revision, so ${deleted.length === 1 ? "its stored password is" : "their stored passwords are"} deleted.`);
+  if (deleted.length) out.push(`${names(deleted)} ${deleted.length === 1 ? "needs" : "need"} no password in that revision, so ${deleted.length === 1 ? "its stored password is" : "their stored passwords are"} deleted.`);
   if (gone.length) {
-    out.push(`${names(gone)} ${gone.length === 1 ? "was" : "were"} removed since, so no password is stored for ${gone.length === 1 ? "it" : "them"} and the server refuses this restore. Add ${gone.length === 1 ? "the network" : "the networks"} again on the Settings tab instead.`);
+    out.push(`${names(gone)} ${gone.length === 1 ? "was" : "were"} removed since, so no password is stored for ${gone.length === 1 ? "it" : "them"} and the server refuses this restore. Add ${gone.length === 1 ? "it" : "them"} again on the Settings tab instead.`);
   }
   if (unset.length) {
     out.push(`${names(unset)} ${unset.length === 1 ? "has" : "have"} no stored password now, so the server refuses this restore. Set ${unset.length === 1 ? "its password" : "their passwords"} on the Settings tab first.`);
   }
-  if (!gone.length && !unset.length && anyWifi && !deleted.length) out.push("Stored Wi-Fi passwords stay as they are now.");
+  if (!gone.length && !unset.length && anySecret && !deleted.length) out.push("Stored passwords stay as they are now.");
   return { text: out.join(" "), blocked: gone.length + unset.length > 0 };
 }
 
@@ -356,10 +365,10 @@ function HistoryTab({ c, canEdit, onChanged, onSettings }: { c: ConfigurationDet
       toast(`Revision ${r.revision} restored as revision ${c.revision + 1}`);
       onChanged();
     } catch (e) {
-      // A secured network without a stored password: the server refuses with a "password: required" error.
-      const needsPassword = /password/i.test(errorMessage(e)) || effect.blocked;
+      // A part that needs a secret without a stored one: the server refuses with a "password: required" error.
+      const needsPassword = /password|psk/i.test(errorMessage(e)) || effect.blocked;
       if (needsPassword) {
-        toast(`${errorMessage(e)}. Add the network or set its password on the Settings tab instead of restoring.`, "error", {
+        toast(`${errorMessage(e)}. Add the part or set its password on the Settings tab instead of restoring.`, "error", {
           action: { label: "Open Settings", onClick: onSettings },
         });
       } else {
@@ -386,9 +395,9 @@ function HistoryTab({ c, canEdit, onChanged, onSettings }: { c: ConfigurationDet
                     <li key={p.id} className="flex items-start gap-1.5 text-[12.5px] text-ink-600">
                       <TypeIcon type={p.type} className="mt-0.5 size-3.5 shrink-0 text-ink-400" />
                       <span className="min-w-0">
-                        <span className="font-medium text-ink-800">{p.type === "wifi" ? partLabel(p.type, p.settings) : typeLabel(p.type)}</span>
+                        <span className="font-medium text-ink-800">{CONFIG_TYPES[p.type]?.multiple ? partLabel(p.type, p.settings) : typeLabel(p.type)}</span>
                         {" · "}{summarize(p.type, p.settings)}
-                        {p.secret_changed && <span className="text-purple-700"> · password changed</span>}
+                        {p.secret_changed && <span className="text-purple-700"> · {secretNoun(p.type)} changed</span>}
                       </span>
                     </li>
                   ))}
@@ -503,6 +512,14 @@ function Page({ id }: { id: number }) {
         }
       />
       {c.description && <p className="-mt-2 mb-4 max-w-3xl text-[13px] whitespace-pre-line text-ink-600">{c.description}</p>}
+      {c.parts.filter((p) => p.credentials_refused).map((p) => (
+        <button key={p.id} type="button" onClick={() => setParams({ tab: "settings", section: p.type })}
+          className="mb-4 flex w-full flex-wrap items-center gap-x-3 gap-y-1 rounded-xl border border-red-200 bg-red-50 px-4 py-2.5 text-left text-[13.5px] text-red-900 hover:bg-red-100/60">
+          <ShieldAlert className="size-4 shrink-0" aria-hidden />
+          <span className="font-medium">{typeLabel(p.type)}: {refusedText(p.credentials_refused!)}</span>
+          {canEdit && <span className="text-red-800 underline-offset-2 hover:underline">Set a new password</span>}
+        </button>
+      ))}
       {n.failed > 0 && tab !== "devices" && (
         <button type="button" onClick={() => setParams({ tab: "devices", state: "failed" })}
           className="mb-4 flex w-full flex-wrap items-center gap-x-3 gap-y-1 rounded-xl border border-red-200 bg-red-50 px-4 py-2.5 text-left text-[13.5px] text-red-900 hover:bg-red-100/60">

@@ -91,10 +91,14 @@ pub struct TrayInfo {
     pub version: String,
     /// It answers printer requests.
     pub printers: bool,
-    /// It takes `settings_changed` (protocol section 16.21).
+    /// It takes `settings_changed` (protocol section 16.35).
     pub settings: bool,
     /// It sets the desktop wallpaper when told to (16.11).
     pub wallpaper: bool,
+    /// It connects mapped drives when told to (16.23).
+    pub drives: bool,
+    /// It sets its user's default printer when told to (16.24).
+    pub default_printer: bool,
 }
 
 /// Why a tray could not answer.
@@ -209,6 +213,7 @@ impl Hub {
     }
 
     /// The newest connected tray of each user that answers printer requests.
+    #[cfg(test)]
     pub fn printer_trays(&self) -> Vec<TrayInfo> {
         let st = self.lock();
         let mut out: Vec<(&Conn, TrayInfo)> = Vec::new();
@@ -232,7 +237,7 @@ impl Hub {
     }
 
     /// Tells every tray of `sid` that takes it that values were written into its user's hive (protocol section
-    /// 16.21), and whether the desktop wallpaper changed (16.11; only to trays that set it). Nothing is waited for; a
+    /// 16.35), and whether the desktop wallpaper changed (16.11; only to trays that set it). Nothing is waited for; a
     /// tray that is busy or gone simply misses it.
     pub fn notify_settings(&self, sid: &str, wallpaper: bool) {
         if !self.tray_enabled() {
@@ -249,18 +254,31 @@ impl Hub {
 
     /// Sends a request to the newest tray of `sid` that answers printer requests.
     fn send(&self, sid: &str, op: PrintersOp) -> Result<(u64, std::sync::mpsc::Receiver<PrintersAnswer>), AskError> {
+        self.send_frame(sid, |t| t.printers, |id| AgentToTray::PrintersRequest(PrintersRequest { id, request: op }))
+    }
+
+    /// Sends a frame built for a new request ID to the newest tray of `sid` that `pick` accepts.
+    fn send_frame(
+        &self,
+        sid: &str,
+        pick: impl Fn(&TrayInfo) -> bool,
+        build: impl FnOnce(u64) -> AgentToTray,
+    ) -> Result<(u64, std::sync::mpsc::Receiver<PrintersAnswer>), AskError> {
         // A tray the policy turned off may still be connected until it notices; it is not asked.
         if !self.tray_enabled() {
             return Err(AskError::NoTray);
         }
-        let tray = self
-            .printer_trays()
-            .into_iter()
-            .find(|t| t.sid == sid)
-            .ok_or(AskError::NoTray)?;
+        let tray = {
+            let st = self.lock();
+            st.conns
+                .iter()
+                .filter(|c| c.info.sid == sid && pick(&c.info))
+                .max_by_key(|c| c.connected)
+                .map(|c| c.info.clone())
+                .ok_or(AskError::NoTray)?
+        };
         let id = self.next_request.fetch_add(1, Ordering::Relaxed);
-        let frame =
-            encode(&AgentToTray::PrintersRequest(PrintersRequest { id, request: op })).map_err(|_| AskError::Busy)?;
+        let frame = encode(&build(id)).map_err(|_| AskError::Busy)?;
         let (reply, rx) = std::sync::mpsc::sync_channel(1);
         let mut st = self.lock();
         let conn = st
@@ -300,6 +318,20 @@ impl Hub {
         self.wait(id, rx, deadline)
     }
 
+    /// Sends a stage 3 frame (16.35) to the newest tray of `sid` that `pick` accepts and waits for its answer,
+    /// delivered as a [`PrintersAnswer`] whose `result` is the answer's JSON. Blocks.
+    pub fn ask_frame(
+        &self,
+        sid: &str,
+        pick: impl Fn(&TrayInfo) -> bool,
+        build: impl FnOnce(u64) -> AgentToTray,
+        timeout: Duration,
+    ) -> Result<PrintersAnswer, AskError> {
+        let deadline = Instant::now() + timeout;
+        let (id, rx) = self.send_frame(sid, pick, build)?;
+        self.wait(id, rx, deadline)
+    }
+
     /// Asks several trays at once and waits at most `timeout` for all of them together. Blocks.
     pub fn ask_each(
         &self,
@@ -331,7 +363,8 @@ mod server {
     use std::time::Duration;
 
     use kajigger_common::traylink::{
-        body_len, decode, TrayToAgent, FEATURE_PRINTERS, FEATURE_SETTINGS, FEATURE_WALLPAPER, PIPE_NAME,
+        body_len, decode, TrayToAgent, FEATURE_DEFAULT_PRINTER, FEATURE_DRIVES, FEATURE_PRINTERS, FEATURE_SETTINGS,
+        FEATURE_WALLPAPER, PIPE_NAME,
     };
     use kajigger_common::validate::clean_text;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -520,6 +553,8 @@ mod server {
             printers: features.iter().any(|f| f == FEATURE_PRINTERS),
             settings: features.iter().any(|f| f == FEATURE_SETTINGS),
             wallpaper: features.iter().any(|f| f == FEATURE_WALLPAPER),
+            drives: features.iter().any(|f| f == FEATURE_DRIVES),
+            default_printer: features.iter().any(|f| f == FEATURE_DEFAULT_PRINTER),
         };
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(QUEUE);
         if !hub().register(info.clone(), tx) {
@@ -535,6 +570,17 @@ mod server {
                 let body = read_body(&mut rd).await?;
                 let answered = match decode::<TrayToAgent>(&body) {
                     Ok(TrayToAgent::PrintersAnswer(answer)) => hub().deliver(conn, answer),
+                    Ok(TrayToAgent::DrivesResult(r)) => {
+                        hub().deliver(conn, PrintersAnswer::ok(r.id, serde_json::to_value(&r.results).unwrap_or_default()))
+                    }
+                    Ok(TrayToAgent::DefaultPrinterResult(r)) => {
+                        let answer = if r.ok {
+                            PrintersAnswer::ok(r.id, serde_json::Value::Null)
+                        } else {
+                            PrintersAnswer::failed(r.id, r.error.unwrap_or_default())
+                        };
+                        hub().deliver(conn, answer)
+                    }
                     _ => false,
                 };
                 if !answered {
@@ -673,6 +719,8 @@ mod tests {
             printers,
             settings: false,
             wallpaper: false,
+            drives: false,
+            default_printer: false,
         }
     }
 

@@ -66,6 +66,8 @@ struct Fake {
     other_admins: usize,
     msa: Vec<String>,
     signed_in: Vec<(u32, String)>,
+    /// Stage 3 (16.18 to 16.31).
+    s3: RefCell<stage3::Machine>,
 }
 
 impl Fake {
@@ -104,6 +106,7 @@ impl Fake {
             other_admins: 1,
             msa: Vec::new(),
             signed_in: Vec::new(),
+            s3: RefCell::default(),
         }
     }
 
@@ -358,6 +361,190 @@ impl System for Fake {
             .remove(&(interface.to_string(), profile.to_lowercase()));
         Ok(())
     }
+    // Stage 3: the fake machine in tests/stage3.rs.
+    fn domain_info(&self) -> super::sys::DomainInfo {
+        self.s3.borrow().domain.clone()
+    }
+    fn find_dc(&self, _domain: &str, rediscover: bool) -> io::Result<Option<String>> {
+        let mut m = self.s3.borrow_mut();
+        m.dc_lookups.push(rediscover);
+        Ok(m.dc.clone())
+    }
+    fn dns_servers(&self) -> Vec<String> {
+        vec!["192.0.2.53".into()]
+    }
+    fn computer_account_exists(
+        &self,
+        _dc: &str,
+        _user: &str,
+        password: &SecretText,
+        name: &str,
+    ) -> Result<bool, super::sys::NetError> {
+        let m = self.s3.borrow();
+        if let Some(e) = &m.join_error {
+            return Err(e.clone());
+        }
+        assert!(!password.expose().is_empty());
+        Ok(m.computer_accounts.iter().any(|a| a.eq_ignore_ascii_case(name)))
+    }
+    fn join_domain(
+        &self,
+        domain: &str,
+        dc: &str,
+        ou: Option<&str>,
+        user: &str,
+        password: &SecretText,
+        new_name: bool,
+    ) -> Result<(), super::sys::NetError> {
+        let mut m = self.s3.borrow_mut();
+        m.joins.push((domain.into(), dc.into(), ou.map(String::from), user.into(), password.expose().into(), new_name));
+        if let Some(e) = &m.join_error {
+            return Err(e.clone());
+        }
+        m.domain.dns = Some(domain.into());
+        m.domain.netbios = Some(domain.split('.').next().unwrap_or("").into());
+        Ok(())
+    }
+    fn rename_in_domain(&self, name: &str, user: &str, password: &SecretText) -> Result<(), super::sys::NetError> {
+        let mut m = self.s3.borrow_mut();
+        m.renames.push((name.into(), user.into(), password.expose().into()));
+        m.computer.1 = name.to_uppercase();
+        Ok(())
+    }
+    fn computer_names(&self) -> io::Result<(String, String)> {
+        Ok(self.s3.borrow().computer.clone())
+    }
+    fn set_computer_name(&self, name: &str) -> io::Result<()> {
+        self.s3.borrow_mut().computer.1 = name.to_uppercase();
+        Ok(())
+    }
+    fn name_inputs(&self) -> io::Result<(String, String)> {
+        Ok(("ab12-cd34-ef56-7890".into(), String::new()))
+    }
+    fn local_user(&self, name: &str) -> io::Result<Option<super::sys::LocalUser>> {
+        Ok(self.s3.borrow().users.get(&name.to_lowercase()).cloned())
+    }
+    fn create_admin(&self, name: &str, password: &SecretText) -> io::Result<String> {
+        let mut m = self.s3.borrow_mut();
+        let sid = format!("S-1-5-21-1-2-3-{}", 1100 + m.users.len());
+        m.users.insert(
+            name.to_lowercase(),
+            super::sys::LocalUser { sid: sid.clone(), name: name.into(), enabled: true, password_age: 0, microsoft: false },
+        );
+        m.accounts.insert(sid.clone(), format!(r"PC1\{name}"));
+        m.passwords.insert(name.to_lowercase(), password.expose().into());
+        m.groups.entry(stage3::ADMINS.into()).or_default().push(sid.clone());
+        Ok(sid)
+    }
+    fn set_password(&self, name: &str, password: &SecretText) -> io::Result<()> {
+        let mut m = self.s3.borrow_mut();
+        if m.set_fails {
+            return Err(io::Error::other("the password does not meet the policy"));
+        }
+        m.passwords.insert(name.to_lowercase(), password.expose().into());
+        if let Some(u) = m.users.get_mut(&name.to_lowercase()) {
+            u.password_age = 0;
+        }
+        Ok(())
+    }
+    fn enable_user(&self, name: &str) -> io::Result<()> {
+        if let Some(u) = self.s3.borrow_mut().users.get_mut(&name.to_lowercase()) {
+            u.enabled = true;
+        }
+        Ok(())
+    }
+    fn resolve(&self, name: &str) -> io::Result<Option<String>> {
+        let m = self.s3.borrow();
+        Ok(m.accounts.iter().find(|(_, n)| n.eq_ignore_ascii_case(name)).map(|(s, _)| s.clone()))
+    }
+    fn account_of(&self, sid: &str) -> Option<String> {
+        self.s3.borrow().accounts.get(sid).cloned()
+    }
+    fn local_group(&self, sid: &str) -> io::Result<Option<String>> {
+        let m = self.s3.borrow();
+        Ok(m.groups.contains_key(sid).then(|| m.accounts.get(sid).cloned().unwrap_or_default()))
+    }
+    fn group_members(&self, group_sid: &str) -> io::Result<Vec<String>> {
+        Ok(self.s3.borrow().groups.get(group_sid).cloned().unwrap_or_default())
+    }
+    fn group_add(&self, group_sid: &str, member_sid: &str) -> io::Result<()> {
+        let mut m = self.s3.borrow_mut();
+        let g = m.groups.entry(group_sid.into()).or_default();
+        if !g.iter().any(|s| s.eq_ignore_ascii_case(member_sid)) {
+            g.push(member_sid.into());
+        }
+        Ok(())
+    }
+    fn group_remove(&self, group_sid: &str, member_sid: &str) -> io::Result<()> {
+        let mut m = self.s3.borrow_mut();
+        if let Some(g) = m.groups.get_mut(group_sid) {
+            g.retain(|s| !s.eq_ignore_ascii_case(member_sid));
+        }
+        Ok(())
+    }
+    fn local_enabled(&self, sid: &str) -> Option<bool> {
+        let m = self.s3.borrow();
+        m.users.values().find(|u| u.sid == sid).map(|u| u.enabled)
+    }
+    fn cert_has(&self, store: kajigger_common::configs::CertStore, thumbprint: &str) -> io::Result<bool> {
+        Ok(self.s3.borrow().certs.contains(&(store.as_str().to_string(), thumbprint.to_string())))
+    }
+    fn cert_add(&self, store: kajigger_common::configs::CertStore, _der: &[u8], _name: Option<&str>) -> io::Result<bool> {
+        let thumbprint = kajigger_common::configs::hex_lower(&kajigger_common::configs::sha1(_der));
+        Ok(self.s3.borrow_mut().certs.insert((store.as_str().to_string(), thumbprint)))
+    }
+    fn cert_delete(&self, store: kajigger_common::configs::CertStore, thumbprint: &str) -> io::Result<()> {
+        self.s3.borrow_mut().certs.remove(&(store.as_str().to_string(), thumbprint.to_string()));
+        Ok(())
+    }
+    fn firewall_running(&self) -> bool {
+        true
+    }
+    fn firewall_rules(&self, _group: &str) -> io::Result<Vec<Value>> {
+        Ok(self.s3.borrow().rules.values().cloned().collect())
+    }
+    fn firewall_apply(&self, set: &[Value], remove: &[String]) -> io::Result<Vec<(String, String)>> {
+        let mut m = self.s3.borrow_mut();
+        for n in remove {
+            m.rules.remove(n);
+        }
+        for r in set {
+            let name = r["name"].as_str().unwrap_or("").to_string();
+            assert!(name.starts_with("ITKJCfg-"), "{name}");
+            m.rules.insert(name, r.clone());
+        }
+        m.firewall_calls += 1;
+        Ok(Vec::new())
+    }
+    fn vpn_read(&self, name: &str) -> io::Result<Option<Value>> {
+        Ok(self.s3.borrow().vpns.get(&name.to_lowercase()).cloned())
+    }
+    fn vpn_write(&self, spec: &Value, psk: Option<&SecretText>, create: bool) -> io::Result<()> {
+        let mut m = self.s3.borrow_mut();
+        m.vpn_writes.push((psk.map(|p| p.expose().to_string()), create));
+        let name = spec["name"].as_str().unwrap_or("").to_lowercase();
+        m.vpns.insert(name, spec.clone());
+        Ok(())
+    }
+    fn spooler_running(&self) -> bool {
+        true
+    }
+    fn shared_printers(&self) -> io::Result<Vec<String>> {
+        Ok(self.s3.borrow().shared.clone())
+    }
+    fn shared_printer_add(&self, path: &str) -> io::Result<Option<String>> {
+        self.s3.borrow_mut().shared.push(path.into());
+        Ok(None)
+    }
+    fn shared_printer_remove(&self, path: &str) -> io::Result<()> {
+        self.s3.borrow_mut().shared.retain(|p| !p.eq_ignore_ascii_case(path));
+        Ok(())
+    }
+    fn vpn_remove(&self, name: &str) -> io::Result<()> {
+        self.s3.borrow_mut().vpns.remove(&name.to_lowercase());
+        Ok(())
+    }
+
 }
 
 /// Hands out a password and counts the requests.
@@ -392,6 +579,9 @@ struct Rig {
     /// Check-and-fix results for the next pass (16.8).
     script_results: Vec<engine::ScriptResult>,
     retry_scripts: bool,
+    tray_results: Vec<engine::TrayResult>,
+    set_acks: BTreeSet<(i64, String)>,
+    rotate: BTreeSet<i64>,
 }
 
 impl Rig {
@@ -407,10 +597,17 @@ impl Rig {
             files: Default::default(),
             script_results: Vec::new(),
             retry_scripts: false,
+            tray_results: Vec::new(),
+            set_acks: BTreeSet::new(),
+            rotate: BTreeSet::new(),
         }
     }
 
     fn pass(&mut self, items: &[ConfigItem], server: &Server) -> Outcome {
+        self.pass_with(items, server)
+    }
+
+    fn pass_with(&mut self, items: &[ConfigItem], server: &dyn Secrets) -> Outcome {
         let mut saves = 0;
         let mut persist = |_: &Ledger| -> io::Result<()> {
             saves += 1;
@@ -421,6 +618,11 @@ impl Rig {
             files: self.files.clone(),
             script_results: std::mem::take(&mut self.script_results),
             retry_scripts: std::mem::take(&mut self.retry_scripts),
+            tray_results: std::mem::take(&mut self.tray_results),
+            set_acks: std::mem::take(&mut self.set_acks),
+            rotate: std::mem::take(&mut self.rotate),
+            server: vec!["203.0.113.10:443".parse().expect("address")],
+            agent_exe: r"C:\Program Files\IT-Kajigger\itkj-agent.exe".into(),
         };
         let outcome =
             engine::run(&permit, &self.fake, &mut self.ledger, &mut persist, items, server, &inputs, self.now);
@@ -512,6 +714,7 @@ fn wifi_is_set_on_every_interface_checked_and_undone() {
             security: kajigger_common::configs::WifiSecurity::Wpa2Personal,
             auto_connect: true,
             hidden: false,
+            eap: None,
         },
         Some("other password"),
     );
@@ -1088,3 +1291,4 @@ fn a_ledger_that_cannot_be_read_now_is_tried_again_and_never_replaced() {
 }
 
 mod stage2;
+mod stage3;

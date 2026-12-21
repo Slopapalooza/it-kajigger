@@ -7,6 +7,7 @@
 //! each item is reported as skipped.
 
 pub mod desires;
+pub mod desires3;
 pub mod engine;
 pub mod ledger;
 pub mod scripts;
@@ -16,6 +17,8 @@ pub mod wifi;
 mod win;
 #[cfg(windows)]
 mod win2;
+#[cfg(windows)]
+mod win3;
 
 #[cfg(test)]
 mod tests;
@@ -29,7 +32,10 @@ use std::time::Duration;
 use serde_json::Value;
 use tokio::sync::Notify;
 
-use kajigger_common::configs::{ItemReport, Report, SecretAnswer, SecretRequest, SecretText};
+use kajigger_common::configs::{
+    AdminPasswordEscrow, AdminPasswordEscrowAck, AdminPasswordSet, AdminPasswordSetAck, ItemReport, Report, SecretAnswer,
+    SecretRequest, SecretText,
+};
 use kajigger_common::paths::Paths;
 use kajigger_common::protocol::{AgentMessage, Event, EventKind, Section};
 use kajigger_common::validate::clean_text;
@@ -43,7 +49,7 @@ use sys::System;
 pub const CHECK_EVERY: Duration = Duration::from_secs(3600);
 /// How long after a sign-in the user's values are written (the profile is loaded by then).
 pub const AFTER_SIGN_IN: Duration = Duration::from_secs(5);
-/// How long the agent waits for a secret from the server (16.19).
+/// How long the agent waits for a secret from the server (16.33).
 pub const SECRET_WAIT: Duration = Duration::from_secs(30);
 /// How soon a ledger that could not be read is tried again.
 pub const LEDGER_RETRY: Duration = Duration::from_secs(60);
@@ -73,6 +79,14 @@ pub struct Configs {
     retry_scripts: AtomicBool,
     /// The policy version whose unreadable section or ignored entries were logged.
     logged_version: AtomicU64,
+    /// Escrows waiting for the server's answer, by item and rotation (16.21).
+    escrows: Mutex<HashMap<(i64, String), std::sync::mpsc::SyncSender<AdminPasswordEscrowAck>>>,
+    /// `admin_password_set_ack`s for the next pass.
+    set_acks: Mutex<BTreeSet<(i64, String)>>,
+    /// `admin_password_rotate` for the next pass.
+    rotate: Mutex<BTreeSet<i64>>,
+    /// Tray answers for the next pass.
+    tray_results: Mutex<Vec<engine::TrayResult>>,
 }
 
 /// The machine configurations work on: Windows, or nothing at all elsewhere.
@@ -228,10 +242,42 @@ impl Configs {
             script_slots: Arc::new(tokio::sync::Semaphore::new(scripts::PARALLEL)),
             retry_scripts: AtomicBool::new(false),
             logged_version: AtomicU64::new(u64::MAX),
+            escrows: Mutex::new(HashMap::new()),
+            set_acks: Mutex::new(BTreeSet::new()),
+            rotate: Mutex::new(BTreeSet::new()),
+            tray_results: Mutex::new(Vec::new()),
         }
     }
 
-    /// The inventory section (16.20).
+    /// `admin_password_escrow_ack`: handed to the escrow waiting for it (16.35).
+    pub fn on_escrow_ack(&self, ack: AdminPasswordEscrowAck) {
+        let waiter = self
+            .escrows
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(ack.item_id, ack.rotation_id.clone()));
+        if let Some(tx) = waiter {
+            let _ = tx.try_send(ack);
+        }
+    }
+
+    /// `admin_password_set_ack`: the rotation is settled at the next pass.
+    pub fn on_set_ack(&self, ack: AdminPasswordSetAck) {
+        self.set_acks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((ack.item_id, ack.rotation_id));
+    }
+
+    /// `admin_password_rotate`: a rotation at the next pass, which runs now (at most one per 5 minutes per part,
+    /// counted by the pass).
+    pub fn on_rotate(&self, item_id: i64) {
+        log::info!(target: "configs", "the server asked to rotate the password of configuration part {item_id}");
+        self.rotate.lock().unwrap_or_else(|e| e.into_inner()).insert(item_id);
+        self.retry.notify_one();
+    }
+
+    /// The inventory section (16.34).
     pub fn report(&self) -> Value {
         let items = self.reports.lock().unwrap_or_else(|e| e.into_inner()).clone();
         serde_json::to_value(Report { items }).unwrap_or(Value::Null)
@@ -299,10 +345,16 @@ impl Configs {
             configs: self.clone(),
         };
         let items = section.items;
+        let server = server_addresses(core).await;
         let inputs = engine::Inputs {
             files: core.library.image_states(core),
             script_results: std::mem::take(&mut *self.script_results.lock().unwrap_or_else(|e| e.into_inner())),
             retry_scripts: self.retry_scripts.swap(false, Ordering::SeqCst),
+            tray_results: std::mem::take(&mut *self.tray_results.lock().unwrap_or_else(|e| e.into_inner())),
+            set_acks: std::mem::take(&mut *self.set_acks.lock().unwrap_or_else(|e| e.into_inner())),
+            rotate: std::mem::take(&mut *self.rotate.lock().unwrap_or_else(|e| e.into_inner())),
+            server,
+            agent_exe: std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default(),
         };
         let outcome = tokio::task::spawn_blocking(move || {
             let mut slot = ledger.lock().unwrap_or_else(|e| e.into_inner());
@@ -344,7 +396,148 @@ impl Configs {
         for job in outcome.scripts_due {
             self.start_script(core, job);
         }
+        self.ask_trays(outcome.tray);
         self.publish(core, outcome.reports).await;
+        self.restart_check(core).await;
+    }
+
+    /// Asks users' trays what the pass left for them (16.23, 16.24); the answers reach the next pass.
+    fn ask_trays(self: &Arc<Self>, asks: Vec<engine::TrayAsk>) {
+        if asks.is_empty() {
+            return;
+        }
+        let configs = self.clone();
+        tokio::task::spawn_blocking(move || {
+            use kajigger_common::traylink::{AgentToTray, DriveDisconnect, DriveResult, DrivesChanged, SetDefaultPrinter};
+            let hub = crate::traylink::hub();
+            let mut results = Vec::new();
+            for ask in asks {
+                match ask {
+                    engine::TrayAsk::Drives { sid, account, owners, connect, disconnect } => {
+                        let answer = hub.ask_frame(
+                            &sid,
+                            |t| t.drives,
+                            |id| {
+                                AgentToTray::DrivesChanged(DrivesChanged {
+                                    id,
+                                    connect: connect.clone(),
+                                    disconnect: disconnect
+                                        .iter()
+                                        .map(|(letter, path)| DriveDisconnect { letter: letter.clone(), path: path.clone() })
+                                        .collect(),
+                                })
+                            },
+                            TRAY_WAIT,
+                        );
+                        // No tray, or no answer: Windows connects the drive at the next sign-in anyway.
+                        let Ok(answer) = answer else { continue };
+                        let list: Vec<DriveResult> = serde_json::from_value(answer.result).unwrap_or_default();
+                        for r in list.into_iter().filter(|r| !r.ok) {
+                            let letter = r.letter.to_ascii_uppercase();
+                            let Some((_, owner)) = owners.iter().find(|(l, _)| *l == letter) else { continue };
+                            results.push(engine::TrayResult {
+                                item_id: *owner,
+                                revision: 0,
+                                sid: sid.clone(),
+                                account: account.clone(),
+                                key: format!("drive:{}", letter.to_ascii_lowercase()),
+                                error: Some(clean_text(&format!("{letter}: {}", r.error.unwrap_or_default()), 200, false)),
+                            });
+                        }
+                    }
+                    engine::TrayAsk::DefaultPrinter { sid, account, item_id, revision, printer } => {
+                        let answer = hub.ask_frame(
+                            &sid,
+                            |t| t.default_printer,
+                            |id| AgentToTray::SetDefaultPrinter(SetDefaultPrinter { id, printer: printer.clone() }),
+                            TRAY_WAIT,
+                        );
+                        let error = match answer {
+                            Ok(a) if a.status == kajigger_common::traylink::AnswerStatus::Ok => None,
+                            Ok(a) => Some(clean_text(&a.error.unwrap_or_default(), 200, false)),
+                            // Asked again at the next pass.
+                            Err(_) => continue,
+                        };
+                        results.push(engine::TrayResult {
+                            item_id,
+                            revision,
+                            sid,
+                            account,
+                            key: kajigger_common::configs::DEFAULT_PRINTER_KEY.into(),
+                            error,
+                        });
+                    }
+                }
+            }
+            if !results.is_empty() {
+                configs.tray_results.lock().unwrap_or_else(|e| e.into_inner()).extend(results);
+            }
+        });
+    }
+
+    /// Restarts the device when parts wait for a restart and their restart setting says now (16.18). Checked after
+    /// each pass and every 5 minutes.
+    pub async fn restart_check(self: &Arc<Self>, core: &Arc<Core>) {
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        let wait = {
+            let mut slot = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(ledger) = slot.as_mut() else { return };
+            let Some(w) = ledger.restart.clone() else { return };
+            let boot = self.system.boot_id();
+            if boot != 0 && w.boot != 0 && boot != w.boot {
+                ledger.restart = None;
+                let _ = ledger.save(&self.ledger_path);
+                return;
+            }
+            if w.started_at.is_some_and(|t| now - t < 3600) {
+                return;
+            }
+            w
+        };
+        if core.jobs.count() > 0 || crate::selfupdate::in_progress() {
+            return;
+        }
+        let due = match wait.mode {
+            kajigger_common::configs::RestartMode::None => false,
+            kajigger_common::configs::RestartMode::WhenIdle => self.system.user_sessions() == 0,
+            kajigger_common::configs::RestartMode::AtTime => wait
+                .time
+                .is_some_and(|t| engine::restart_due(t, wait.since, now, local_offset())),
+        };
+        if !due {
+            return;
+        }
+        let Ok(permit) = core.safe.authorize("restart for configurations") else { return };
+        // With users signed in (at_time), 15 minutes' notice; nobody is signed in for when_idle.
+        let delay: u32 = if wait.mode == kajigger_common::configs::RestartMode::AtTime { 900 } else { 60 };
+        {
+            let mut slot = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(w) = slot.as_mut().and_then(|l| l.restart.as_mut()) {
+                w.started_at = Some(now);
+            }
+            if let Some(l) = slot.as_ref() {
+                let _ = l.save(&self.ledger_path);
+            }
+        }
+        match schedule_restart(&permit, delay, &wait.message).await {
+            Ok(()) => {
+                log::info!(target: "configs", "a restart in {delay} seconds was scheduled for configuration parts {:?}", wait.item_ids);
+                core.emit_event(Event::other(
+                    EventKind::RebootInitiated,
+                    kajigger_common::protocol::Severity::Info,
+                    format!("Restart scheduled in {delay} seconds (configuration parts {:?} wait for it)", wait.item_ids),
+                    serde_json::json!({ "delay_seconds": delay, "reason": "configuration", "source": "configuration",
+                                        "item_ids": wait.item_ids }),
+                ));
+            }
+            Err(e) => {
+                log::warn!(target: "configs", "the restart for configurations could not be scheduled: {e}");
+                let mut slot = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(w) = slot.as_mut().and_then(|l| l.restart.as_mut()) {
+                    w.started_at = None;
+                }
+            }
+        }
     }
 
     /// Runs a due check-and-fix part in a task of its own (16.8): at most [`scripts::PARALLEL`] at a time, never two
@@ -407,7 +600,96 @@ fn loaded<'a>(slot: &'a mut Option<Ledger>, path: &std::path::Path) -> Result<&'
     Ok(slot.as_mut().expect("just set"))
 }
 
-/// Asks the server over the live connection (16.19).
+/// How long a tray has to answer (16.35).
+const TRAY_WAIT: Duration = Duration::from_secs(30);
+/// How often an escrow is sent again while unanswered, and for how long in all (16.21).
+const ESCROW_RESEND: Duration = Duration::from_secs(20);
+const ESCROW_WAIT: Duration = Duration::from_secs(120);
+
+/// Restarts with `shutdown.exe` (as technician restarts do): `/r /t <delay> /d p:2:4` (operating system:
+/// reconfiguration, planned) with the part's message.
+async fn schedule_restart(_permit: &crate::safety::SystemChange, delay: u32, message: &str) -> Result<(), String> {
+    let message = clean_text(message, 200, false);
+    let cmd = crate::proc::Command::new(crate::platform::system_program("shutdown.exe"))
+        .args(["/r".to_string(), "/t".into(), delay.to_string(), "/d".into(), "p:2:4".into(), "/c".into(), message])
+        .merged();
+    let captured = crate::proc::capture(cmd, Duration::from_secs(60), 16 * 1024)
+        .await
+        .map_err(|e| e.to_string())?;
+    if captured.success() {
+        Ok(())
+    } else {
+        Err(format!("shutdown.exe failed: {}", captured.stdout_text().trim()))
+    }
+}
+
+/// Seconds east of UTC of the device's local time now.
+fn local_offset() -> i64 {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
+        // SAFETY: a zeroed plain structure Windows fills in.
+        let mut tz: TIME_ZONE_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer.
+        let r = unsafe { GetTimeZoneInformation(&mut tz) };
+        let bias = match r {
+            2 => tz.Bias + tz.DaylightBias,
+            1 => tz.Bias + tz.StandardBias,
+            0 => tz.Bias,
+            _ => 0,
+        };
+        -i64::from(bias) * 60
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
+/// Where the agent's connection goes: the server's addresses and port (16.27).
+/// Where the agent's connections go: the server, and ITKJ Remote's rendezvous and relay servers while remote control
+/// is on (16.27).
+async fn server_addresses(core: &Arc<Core>) -> Vec<std::net::SocketAddr> {
+    let mut targets: Vec<(String, u16)> = Vec::new();
+    {
+        let config = core.config();
+        targets.push((config.server.host().trim_start_matches('[').trim_end_matches(']').to_string(), config.server.port()));
+    }
+    let policy = core.policy();
+    if policy.config.remote.enabled {
+        for (text, default) in [(&policy.config.remote.server.rendezvous, 21116u16), (&policy.config.remote.server.relay, 21117)] {
+            if let Some(t) = host_port(text, default) {
+                targets.push(t);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for target in targets {
+        if let Ok(Ok(list)) = tokio::time::timeout(Duration::from_secs(10), tokio::net::lookup_host(target)).await {
+            out.extend(list);
+        }
+    }
+    out
+}
+
+/// `host[:port]` (also `[v6]:port`) with a default port.
+fn host_port(text: &str, default: u16) -> Option<(String, u16)> {
+    let t = text.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if let Some(rest) = t.strip_prefix('[') {
+        let (host, after) = rest.split_once(']')?;
+        let port = after.strip_prefix(':').and_then(|p| p.parse().ok()).unwrap_or(default);
+        return Some((host.to_string(), port));
+    }
+    match t.rsplit_once(':') {
+        Some((h, p)) if !h.contains(':') => Some((h.to_string(), p.parse().ok()?)),
+        _ => Some((t.to_string(), default)),
+    }
+}
+
+/// Asks the server over the live connection (16.33, 16.35).
 struct Live {
     core: Arc<Core>,
     configs: Arc<Configs>,
@@ -445,6 +727,90 @@ impl Secrets for Live {
             .and_then(|v| v.remove("password"))
             .ok_or_else(|| SecretError::Refused("the answer holds no password".into()))
     }
+
+    fn fetch_named(&self, item_id: i64, secret_version: i64, name: &str) -> Result<SecretText, SecretError> {
+        if !self.core.is_connected() || !self.core.is_approved() {
+            return Err(SecretError::Unavailable);
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        self.configs.waiting.lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone(), tx);
+        self.core.send_volatile(AgentMessage::ConfigSecretRequest(SecretRequest {
+            id: id.clone(),
+            item_id,
+            secret_version,
+        }));
+        let answer = rx.recv_timeout(SECRET_WAIT);
+        self.configs.waiting.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+        let mut answer = answer.map_err(|_| SecretError::Unavailable)?;
+        if answer.item_id != item_id || answer.secret_version.is_some_and(|v| v != secret_version) {
+            return Err(SecretError::Refused("the answer does not match the request".into()));
+        }
+        if let Some(e) = answer.error.as_deref() {
+            return Err(SecretError::Refused(clean_text(e, 200, false)));
+        }
+        answer
+            .values
+            .as_mut()
+            .and_then(|v| v.remove(name))
+            .ok_or_else(|| SecretError::Refused(format!("the answer holds no {name}")))
+    }
+
+    fn online(&self) -> bool {
+        self.core.is_connected() && self.core.is_approved()
+    }
+
+    fn escrow(&self, message: &AdminPasswordEscrow) -> Result<(), SecretError> {
+        let key = (message.item_id, message.rotation_id.clone());
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        self.configs.escrows.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), tx);
+        let started = std::time::Instant::now();
+        let mut answer = None;
+        while started.elapsed() < ESCROW_WAIT {
+            if self.online() {
+                // Live only: `send_volatile` never touches the outbox, and the frame is never logged.
+                self.core.send_volatile(AgentMessage::AdminPasswordEscrow(message.clone()));
+            }
+            match rx.recv_timeout(ESCROW_RESEND.min(ESCROW_WAIT.saturating_sub(started.elapsed()))) {
+                Ok(a) => {
+                    answer = Some(a);
+                    break;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(_) => break,
+            }
+        }
+        self.configs.escrows.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+        match answer {
+            Some(a) if a.stored => Ok(()),
+            Some(a) => Err(SecretError::Refused(clean_text(
+                a.error.as_deref().unwrap_or("the server did not store it"),
+                200,
+                false,
+            ))),
+            None => Err(SecretError::Unavailable),
+        }
+    }
+
+    fn send_set(&self, message: &AdminPasswordSet) {
+        if self.online() {
+            self.core.send_volatile(AgentMessage::AdminPasswordSet(message.clone()));
+        }
+    }
+
+    fn connection_holds(&self, within: Duration) -> bool {
+        if !self.core.is_connected() {
+            return true;
+        }
+        let started = std::time::Instant::now();
+        while started.elapsed() < within {
+            std::thread::sleep(Duration::from_secs(2));
+            if !self.core.is_connected() {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 /// Keeps configurations applied (see the module documentation).
@@ -476,6 +842,20 @@ pub async fn upkeep_task(core: Arc<Core>) {
                 }
             }
             _ = core.stop.canceled() => return,
+        }
+    }
+}
+
+/// Checks every 5 minutes whether parts that wait for a restart may have it now (16.18).
+pub async fn restart_task(core: Arc<Core>) {
+    let configs = core.configs.clone();
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(300)) => {}
+            _ = core.stop.canceled() => return,
+        }
+        if core.is_approved() {
+            configs.restart_check(&core).await;
         }
     }
 }

@@ -239,7 +239,8 @@ func (m *module) getDevice(w http.ResponseWriter, r *http.Request) error {
 		row["safe_mode"] = c.safeMode
 		row["connected_since"] = c.connected
 	}
-	if ep, err := m.resolvePolicy(ctx, id); err == nil {
+	ep, err := m.resolvePolicy(ctx, id)
+	if err == nil {
 		applied := 0
 		for _, l := range ep.Layers {
 			if l.Applied && l.PolicyID != 0 {
@@ -248,6 +249,7 @@ func (m *module) getDevice(w http.ResponseWriter, r *http.Request) error {
 		}
 		row["effective_policy"] = map[string]any{"id": nilIfZero(ep.PolicyID), "name": ep.PolicyName, "policies": applied, "agent_version": ep.AgentVer}
 	}
+	row["admin_password"] = m.adminPasswordSummary(ctx, id, ep)
 	if fid, ok := row["folder_id"].(int64); ok {
 		row["folder_path"] = m.folderPath(ctx, fid)
 	}

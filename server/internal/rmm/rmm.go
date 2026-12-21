@@ -63,6 +63,8 @@ func Mount(pub, priv chi.Router, a *app.App) {
 	h := httpx.H
 
 	admin.Delete("/rmm/recovery-keys/{id}", h(m.deleteRecoveryKey))
+	admin.Delete("/rmm/devices/{id}/admin-passwords/{pid}", h(m.deleteAdminPassword))
+	admin.Delete("/rmm/admin-passwords/{pid}", h(m.deleteAdminPassword))
 	m.mountRestoreRoutes(admin)
 	admin.Put("/rmm/choco/business", h(m.putChocoBusiness))
 	admin.Put("/rmm/choco/business/license", h(m.putChocoLicense))
@@ -125,6 +127,7 @@ func Mount(pub, priv chi.Router, a *app.App) {
 		// Configurations (configurations.go, configurations_agent.go, configurations_devices.go)
 		r.Route("/configurations", m.mountConfigurations)
 		r.Get("/devices/{id}/configurations", h(m.deviceConfigurations))
+		m.mountAdminPasswords(r)
 
 		// Policies
 		r.Get("/policies", h(m.listPolicies))

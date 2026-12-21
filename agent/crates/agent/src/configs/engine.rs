@@ -1,4 +1,4 @@
-//! One configurations pass (16.1 to 16.4, 16.18): compares what the items want with what the device has and the ledger
+//! One configurations pass (16.1 to 16.4, 16.32): compares what the items want with what the device has and the ledger
 //! remembers, writes what differs, undoes what is no longer wanted, and works out each item's report and events.
 //!
 //! Everything here is synchronous and reaches Windows only through [`System`], so tests run it against a fake
@@ -23,7 +23,11 @@ use super::ledger::{Backoff, DriftMark, ItemMeta, Ledger, NtpCheck, PlaceRecord,
 use super::sys::{is_jit_account, Checked, Hive, Place, RegData, System, WlanError, CLASSES_SUFFIX, DEFAULT_MOUNT, USER_KEYS};
 use super::wifi;
 
-/// Corrections of one key within 24 hours that make it contested (16.20).
+mod stage3;
+#[allow(unused_imports)]
+pub use stage3::{blocks_agent, generate_password, restart_due, rule_name, verify_self_signed};
+
+/// Corrections of one key within 24 hours that make it contested (16.34).
 pub const CONTESTED_AFTER: usize = 3;
 
 /// How long a Wi-Fi profile waits for an interface that is not here before its removal there is given up.
@@ -48,10 +52,33 @@ pub enum SecretError {
     Refused(String),
 }
 
-/// Asks the server for a configuration's secrets (16.19).
+/// What the pass asks of the server (16.33, 16.35).
 pub trait Secrets {
     /// Asks for the secret of one item (a configuration part).
     fn fetch(&self, item_id: i64, secret_version: i64) -> Result<SecretText, SecretError>;
+    /// Asks for one named value of an item's secret (`password`, `psk`).
+    fn fetch_named(&self, item_id: i64, secret_version: i64, name: &str) -> Result<SecretText, SecretError> {
+        if name == "password" {
+            self.fetch(item_id, secret_version)
+        } else {
+            Err(SecretError::Unavailable)
+        }
+    }
+    /// Whether the live connection is up (a rotation waits for it, 16.21).
+    fn online(&self) -> bool {
+        false
+    }
+    /// Sends a password for escrow and waits until the server says it stored it: resent every 20 seconds, for up to
+    /// 2 minutes. `Refused` carries the server's error.
+    fn escrow(&self, _message: &kajigger_common::configs::AdminPasswordEscrow) -> Result<(), SecretError> {
+        Err(SecretError::Unavailable)
+    }
+    /// Sends a rotation's outcome (live only; resent at each pass until acknowledged).
+    fn send_set(&self, _message: &kajigger_common::configs::AdminPasswordSet) {}
+    /// Whether the agent still reaches the server within this long (16.27); `true` when it was not connected before.
+    fn connection_holds(&self, _within: std::time::Duration) -> bool {
+        true
+    }
 }
 
 /// An event to send.
@@ -67,12 +94,35 @@ pub struct Ev {
 pub struct Outcome {
     pub reports: Vec<ItemReport>,
     pub events: Vec<Ev>,
-    /// Users whose loaded hive was written: their tray is told (16.21).
+    /// Users whose loaded hive was written: their tray is told (16.35).
     pub notify_sids: BTreeSet<String>,
     /// Of those, users whose desktop wallpaper was written (16.11).
     pub wallpaper_sids: BTreeSet<String>,
     /// Check-and-fix runs that are due (16.8); the caller runs them outside the pass.
     pub scripts_due: Vec<ScriptJob>,
+    /// Questions for users' trays (16.23, 16.24), asked by the caller after the pass.
+    pub tray: Vec<TrayAsk>,
+}
+
+/// A question for a user's tray after the pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrayAsk {
+    /// Connect these letters (from the user's own registry) and disconnect these `(letter, path)`.
+    Drives { sid: String, account: String, owners: Vec<(String, i64)>, connect: Vec<String>, disconnect: Vec<(String, String)> },
+    /// Make a printer the user's default.
+    DefaultPrinter { sid: String, account: String, item_id: i64, revision: i64, printer: String },
+}
+
+/// What a tray answered, for the next pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrayResult {
+    pub item_id: i64,
+    pub revision: i64,
+    pub sid: String,
+    pub account: String,
+    /// `printer:default`, or `drive:<letter>`.
+    pub key: String,
+    pub error: Option<String>,
 }
 
 /// What a pass gets besides the items: the state of library images (16.11) and finished check-and-fix runs (16.8).
@@ -80,8 +130,19 @@ pub struct Outcome {
 pub struct Inputs {
     pub files: Files,
     pub script_results: Vec<ScriptResult>,
-    /// `configurations_retry`: every check-and-fix part runs again.
+    /// `configurations_retry`: every check-and-fix part runs again, and a domain join waiting out its backoff is
+    /// tried when its last attempt is 15 minutes old (16.19).
     pub retry_scripts: bool,
+    /// Answers of users' trays since the last pass.
+    pub tray_results: Vec<TrayResult>,
+    /// `admin_password_set_ack`s since the last pass: item and rotation.
+    pub set_acks: BTreeSet<(i64, String)>,
+    /// `admin_password_rotate` since the last pass, by item.
+    pub rotate: BTreeSet<i64>,
+    /// Where the agent's connection goes (the server's addresses and port), for the firewall check (16.27).
+    pub server: Vec<std::net::SocketAddr>,
+    /// The agent's own executable.
+    pub agent_exe: String,
 }
 
 /// A check-and-fix run that ended (16.8).
@@ -128,6 +189,10 @@ struct Status {
     warnings: Vec<String>,
     /// The item applies to user profiles but none exists yet.
     no_users: bool,
+    /// Per key, a fixed word for the server (16.34).
+    reasons: BTreeMap<String, String>,
+    /// `admin_password` items (16.21).
+    rotation: Option<kajigger_common::configs::RotationReport>,
 }
 
 /// The machine work left for the end of a pass.
@@ -233,14 +298,26 @@ pub fn run(
             pass.frozen.insert(item.id);
         }
     }
-    let later = pass.machine(items);
+    // The order of 16.18.
+    pass.certificates(items);
     pass.wifi(items);
-    pass.users(items);
+    pass.vpn(items);
+    pass.admin_passwords(items, inputs);
+    pass.local_groups(items);
+    pass.firewall(items, inputs);
+    pass.rdp_firewall(items);
+    pass.printers(items);
+    let later = pass.machine(items);
+    pass.users(items, inputs);
+    pass.printer_users(items, inputs);
+    let new_name = pass.device_name(items);
+    pass.domain_join(items, inputs, new_name);
     // Places that are not registry values last: some (features) take minutes.
     pass.places(&later.places, items);
     pass.services(&later.services);
     pass.time_servers(&later.ntp, later.ntp_written);
     pass.scripts(items, inputs);
+    pass.restart_decision(items);
     pass.finish(items);
     pass.ledger.tidy();
     let _ = pass.save();
@@ -1047,10 +1124,40 @@ impl Pass<'_> {
                 Ok(list) if list.is_empty() => {
                     (ItemState::NotApplicable, "this device has no wireless network adapter".to_string())
                 }
-                Ok(list) => self.wifi_one(item, w, list, items),
+                Ok(list) => match self.enterprise_check(w) {
+                    Some(not_here) => not_here,
+                    None => {
+                        let device = wifi::for_device(w, self.sys.ad_joined());
+                        self.wifi_one(item, &device, list, items)
+                    }
+                },
             };
             self.status(item.id).keys.insert(w.key(), (state, detail));
         }
+    }
+
+    /// Why an enterprise network (16.26) cannot be set here, if it cannot.
+    fn enterprise_check(&self, w: &WifiSettings) -> Option<(ItemState, String)> {
+        let e = w.eap.as_ref()?;
+        if w.security == kajigger_common::configs::WifiSecurity::Wpa3Enterprise && self.sys.windows_build() < WINDOWS_11_BUILD {
+            return Some((ItemState::NotApplicable, "WPA3-Enterprise needs Windows 11".into()));
+        }
+        if e.authentication == kajigger_common::configs::EapAuth::Machine && !self.sys.ad_joined() {
+            return Some((ItemState::NotApplicable, "machine authentication needs a domain-joined device".into()));
+        }
+        for t in &e.trusted_roots {
+            match self.sys.cert_has(kajigger_common::configs::CertStore::Root, t) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Some((
+                        ItemState::Failed,
+                        format!("the trusted root {}... is not on this device; add it with a certificates part", &t[..8]),
+                    ))
+                }
+                Err(e) => return Some((ItemState::Failed, format!("could not read the Root store: {}", short(&e)))),
+            }
+        }
+        None
     }
 
     /// Removes a profile from every interface it was set on. Interfaces that are not here now (an unplugged USB
@@ -1324,17 +1431,27 @@ impl Pass<'_> {
 
     // ---------------------------------------------------------------------------------------- user scope (users)
 
-    fn users(&mut self, items: &[ConfigItem]) {
+    fn users(&mut self, items: &[ConfigItem], inputs: &Inputs) {
         let user_items: Vec<&ConfigItem> = items
             .iter()
             .filter(|i| {
                 matches!(
                     &i.body,
-                    Ok(ConfigBody::Taskbar(_)) | Ok(ConfigBody::Explorer(_))
+                    Ok(ConfigBody::Taskbar(_)) | Ok(ConfigBody::Explorer(_)) | Ok(ConfigBody::MappedDrives(_))
                 ) || matches!(&i.body, Ok(ConfigBody::Registry(r)) if r.user)
                     || matches!(&i.body, Ok(ConfigBody::Wallpaper(w)) if w.desktop.is_some())
+                    || matches!(&i.body, Ok(ConfigBody::Office(o)) if o.user())
+                    || matches!(&i.body, Ok(ConfigBody::Printers(p)) if p.default_printer.is_some())
             })
             .collect();
+        // Drives a tray could not connect at the last pass (16.23).
+        for r in inputs.tray_results.iter().filter(|r| r.key.starts_with("drive:")) {
+            if let Some(e) = &r.error {
+                if items.iter().any(|i| i.id == r.item_id) {
+                    self.warn(r.item_id, format!("{}: {}", r.account, e));
+                }
+            }
+        }
         if user_items.is_empty() && self.ledger.users.is_empty() {
             return;
         }
@@ -1374,18 +1491,54 @@ impl Pass<'_> {
             let classes_name = format!("{}{CLASSES_SUFFIX}", profile.sid);
             let classes_loaded = self.sys.hive_loaded(&classes_name);
             let is_admin = self.sys.is_admin(&profile.sid);
-            let want = desires::user(
-                self.sys,
-                &self.reg,
-                &items_owned,
-                Some(&profile.sid),
-                is_admin,
-                classes_loaded,
-                self.files,
-            );
             let hive = Hive::User(profile.sid.clone());
+            let want = {
+                let records = self.ledger.records(&hive);
+                let ours = |path: &str, name: &str| records.iter().any(|r| r.same_place(path, Some(name)));
+                desires::user(
+                    self.sys,
+                    &self.reg,
+                    &items_owned,
+                    Some(&profile.sid),
+                    is_admin,
+                    classes_loaded,
+                    self.files,
+                    &ours,
+                )
+            };
+            // Drives the agent wrote that nobody wants any more: the tray disconnects them (16.23).
+            let disconnect: Vec<(String, String)> = self
+                .ledger
+                .records(&hive)
+                .iter()
+                .filter(|r| r.key.starts_with("drive:") && r.name.as_deref() == Some("RemotePath"))
+                .filter(|r| !self.frozen.contains(&r.owner) && !self.held.contains(&(r.owner, r.key.clone())))
+                .filter(|r| !want.main.iter().any(|d| r.same_place(&d.path, d.name.as_deref())))
+                .filter_map(|r| match &r.written {
+                    Written::Value { data: RegData::Sz(p) } => {
+                        Some((r.key.trim_start_matches("drive:").to_ascii_uppercase(), p.clone()))
+                    }
+                    _ => None,
+                })
+                .collect();
             let mut results = if loaded {
                 let (done, wrote) = self.reconcile(&hive, &want.main, items);
+                let mut connect: Vec<(String, i64)> = done
+                    .iter()
+                    .filter(|d| d.wrote && d.key.starts_with("drive:"))
+                    .map(|d| (d.key.trim_start_matches("drive:").to_ascii_uppercase(), d.owner))
+                    .collect();
+                connect.sort();
+                connect.dedup();
+                if !connect.is_empty() || !disconnect.is_empty() {
+                    self.outcome.tray.push(TrayAsk::Drives {
+                        sid: profile.sid.clone(),
+                        account: profile.account.clone(),
+                        connect: connect.iter().map(|(l, _)| l.clone()).collect(),
+                        owners: connect,
+                        disconnect: disconnect.clone(),
+                    });
+                }
                 if wrote {
                     self.outcome.notify_sids.insert(profile.sid.clone());
                     if want.wallpaper && done.iter().any(|d| d.wrote && d.key == "wallpaper:desktop") {
@@ -1493,7 +1646,11 @@ impl Pass<'_> {
 
     /// `once` values for new users, in the default profile (16.4, 16.5).
     fn default_profile(&mut self, user_items: &[ConfigItem], items: &[ConfigItem]) {
-        let want = desires::user(self.sys, &self.reg, user_items, None, false, false, self.files);
+        let want = {
+            let records = self.ledger.records(&Hive::User(DEFAULT_MOUNT.to_string()));
+            let ours = |path: &str, name: &str| records.iter().any(|r| r.same_place(path, Some(name)));
+            desires::user(self.sys, &self.reg, user_items, None, false, false, self.files, &ours)
+        };
         let desires = want.main;
         let hive = Hive::User(DEFAULT_MOUNT.to_string());
         let records = self.ledger.records(&hive);
@@ -1678,6 +1835,7 @@ impl Pass<'_> {
                         *state
                     },
                     detail: clean_text(detail, MAX_DETAIL_CHARS, false),
+                    reason: status.reasons.get(k).cloned(),
                 })
                 .collect();
             // Taskbar values are reported per user; their keys only when contested.
@@ -1687,6 +1845,7 @@ impl Pass<'_> {
                         key: k.clone(),
                         state: ItemState::Contested,
                         detail: String::new(),
+                        reason: None,
                     });
                 }
             }
@@ -1790,6 +1949,7 @@ impl Pass<'_> {
                 checked_at: checked.clone(),
                 drift_corrections: meta.drift_corrections,
                 last_drift_at: meta.last_drift_at.clone(),
+                rotation: status.rotation.clone(),
             };
             meta.last_report = Some(report.clone());
             self.outcome.reports.push(report);
@@ -1848,6 +2008,7 @@ impl Pass<'_> {
                     checked_at: checked.clone(),
                     drift_corrections: meta.drift_corrections,
                     last_drift_at: meta.last_drift_at.clone(),
+                    rotation: None,
                 };
                 meta.last_state = Some(state);
                 meta.last_report = Some(report.clone());
@@ -2058,6 +2219,7 @@ pub fn skipped_report(
         checked_at: now_text(time::OffsetDateTime::now_utc().unix_timestamp()),
         drift_corrections: meta.map(|m| m.drift_corrections).unwrap_or(0),
         last_drift_at: meta.and_then(|m| m.last_drift_at.clone()),
+        rotation: meta.and_then(|m| m.last_report.as_ref()).and_then(|r| r.rotation.clone()),
     }
 }
 

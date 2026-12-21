@@ -10,7 +10,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use kajigger_common::configs::{
-    machine_typed_key, machine_typed_written, registry_refused, user_typed, user_typed_key, CLASSIC_MENU_CLSID,
+    machine_typed_key, machine_typed_written, registry_refused, user_typed, user_typed_key, SecretText,
+    CLASSIC_MENU_CLSID,
 };
 
 /// Registry data as the engine compares and restores it.
@@ -120,6 +121,69 @@ pub enum WlanError {
     Other(String),
 }
 
+/// The device's domain membership (16.19).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DomainInfo {
+    /// The Active Directory domain's DNS name (lowercase), when joined to one.
+    pub dns: Option<String>,
+    /// Its NetBIOS name (lowercase).
+    pub netbios: Option<String>,
+    /// Joined to Entra ID (a device join, not a work account registration).
+    pub entra: bool,
+}
+
+/// A failed network management call: Windows' error code and text (16.19, 16.20).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetError {
+    pub code: u32,
+    pub message: String,
+}
+
+impl NetError {
+    /// The domain refused the join account's sign-in (16.19).
+    pub fn credentials_refused(&self) -> bool {
+        matches!(self.code, 1326 | 1909 | 1330 | 1331 | 1327)
+    }
+}
+
+impl std::fmt::Display for NetError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} ({})", self.message, self.code)
+    }
+}
+
+/// A local user account (16.21).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalUser {
+    pub sid: String,
+    pub name: String,
+    pub enabled: bool,
+    /// Seconds since its password was set (`usri1_password_age`).
+    pub password_age: i64,
+    /// Linked to a Microsoft account.
+    pub microsoft: bool,
+}
+
+/// Something the stage 3 engine adds and may remove again that is not a registry value (16.22 to 16.28, 16.30).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Object {
+    /// A certificate in a machine store, by its SHA-1 thumbprint.
+    Cert { store: kajigger_common::configs::CertStore, thumbprint: String },
+    /// A member (SID) of a local group (SID).
+    Member { group: String, member: String },
+    /// A per-machine printer connection.
+    SharedPrinter { path: String },
+    /// A TCP/IP printer and its port.
+    TcpPrinter { name: String, port: String },
+    /// A rule in the agent's firewall rule group, by its unique name.
+    FirewallRule { name: String },
+    /// A Windows firewall rule (of the Remote Desktop group) whose enabled state the agent set.
+    FirewallState { name: String },
+    /// An all-users VPN connection.
+    Vpn { name: String },
+}
+
 /// The machine the engine works on.
 pub trait System {
     /// A value, or `None` when it (or its key) does not exist.
@@ -202,6 +266,297 @@ pub trait System {
     fn wlan_set(&self, interface: &str, xml: &str) -> io::Result<()>;
     /// Deletes a profile; one that does not exist is fine.
     fn wlan_delete(&self, interface: &str, profile: &str) -> io::Result<()>;
+
+    // ---------------------------------------------------------------------------------------- stage 3 (16.18)
+    // Defaults say "not here", so a machine without stage 3 support (and the tests' fakes) need not implement them.
+
+    /// The device's domain membership.
+    fn domain_info(&self) -> DomainInfo {
+        DomainInfo::default()
+    }
+    /// A domain controller of `domain` found through DNS (`DsGetDcNameW`), or `None` when none was found.
+    fn find_dc(&self, _domain: &str, _rediscover: bool) -> io::Result<Option<String>> {
+        Err(unsupported())
+    }
+    /// The DNS servers the device uses, for details.
+    fn dns_servers(&self) -> Vec<String> {
+        Vec::new()
+    }
+    /// Whether the domain has a computer account `<name>$`, asked as the join account.
+    fn computer_account_exists(&self, _dc: &str, _user: &str, _password: &SecretText, _name: &str) -> Result<bool, NetError> {
+        Err(net_unsupported())
+    }
+    /// `NetJoinDomain` against `dc`; `new_name` adds `NETSETUP_JOIN_WITH_NEW_NAME`.
+    fn join_domain(
+        &self,
+        _domain: &str,
+        _dc: &str,
+        _ou: Option<&str>,
+        _user: &str,
+        _password: &SecretText,
+        _new_name: bool,
+    ) -> Result<(), NetError> {
+        Err(net_unsupported())
+    }
+    /// `NetRenameMachineInDomain`.
+    fn rename_in_domain(&self, _name: &str, _user: &str, _password: &SecretText) -> Result<(), NetError> {
+        Err(net_unsupported())
+    }
+    /// The active and the pending computer name (`PhysicalDnsHostname`), uppercase.
+    fn computer_names(&self) -> io::Result<(String, String)> {
+        Err(unsupported())
+    }
+    /// `SetComputerNameExW(ComputerNamePhysicalDnsHostname)`.
+    fn set_computer_name(&self, _name: &str) -> io::Result<()> {
+        Err(unsupported())
+    }
+    /// The BIOS serial number and the SMBIOS asset tag.
+    fn name_inputs(&self) -> io::Result<(String, String)> {
+        Err(unsupported())
+    }
+
+    /// A local user by name.
+    fn local_user(&self, _name: &str) -> io::Result<Option<LocalUser>> {
+        Err(unsupported())
+    }
+    /// Creates a local administrator account with this password (`NetUserAdd` level 1), then adds it to
+    /// Administrators. Returns its SID.
+    fn create_admin(&self, _name: &str, _password: &SecretText) -> io::Result<String> {
+        Err(unsupported())
+    }
+    /// Sets a local account's password (`NetUserSetInfo` level 1003).
+    fn set_password(&self, _name: &str, _password: &SecretText) -> io::Result<()> {
+        Err(unsupported())
+    }
+    /// Enables a local account.
+    fn enable_user(&self, _name: &str) -> io::Result<()> {
+        Err(unsupported())
+    }
+
+    /// The SID of an account or group by name (`LookupAccountNameW`); `None` when it does not exist.
+    fn resolve(&self, _name: &str) -> io::Result<Option<String>> {
+        Err(unsupported())
+    }
+    /// `DOMAIN\name` of a SID, when it can be looked up.
+    fn account_of(&self, _sid: &str) -> Option<String> {
+        None
+    }
+    /// A local group's name by SID, or `None` when the device has no such group.
+    fn local_group(&self, _sid: &str) -> io::Result<Option<String>> {
+        Err(unsupported())
+    }
+    /// A local group's members, as SIDs.
+    fn group_members(&self, _group_sid: &str) -> io::Result<Vec<String>> {
+        Err(unsupported())
+    }
+    fn group_add(&self, _group_sid: &str, _member_sid: &str) -> io::Result<()> {
+        Err(unsupported())
+    }
+    fn group_remove(&self, _group_sid: &str, _member_sid: &str) -> io::Result<()> {
+        Err(unsupported())
+    }
+    /// Whether a SID is an enabled local account (`Some(false)` disabled, `None` not a local account).
+    fn local_enabled(&self, _sid: &str) -> Option<bool> {
+        None
+    }
+
+    /// Whether a machine store holds a certificate with this SHA-1 thumbprint (lowercase hex).
+    fn cert_has(&self, _store: kajigger_common::configs::CertStore, _thumbprint: &str) -> io::Result<bool> {
+        Err(unsupported())
+    }
+    /// Adds a certificate (`CERT_STORE_ADD_NEW`). `Ok(false)` when it was there already.
+    fn cert_add(&self, _store: kajigger_common::configs::CertStore, _der: &[u8], _name: Option<&str>) -> io::Result<bool> {
+        Err(unsupported())
+    }
+    /// Deletes a certificate by thumbprint; one that is gone is fine.
+    fn cert_delete(&self, _store: kajigger_common::configs::CertStore, _thumbprint: &str) -> io::Result<()> {
+        Err(unsupported())
+    }
+
+    /// Whether the Windows Firewall service runs.
+    fn firewall_running(&self) -> bool {
+        false
+    }
+    /// The rules of a rule group: unique name and fields as [`fw_fields`] builds them.
+    fn firewall_rules(&self, _group: &str) -> io::Result<Vec<Value>> {
+        Err(unsupported())
+    }
+    /// Creates or replaces these rules (each as [`fw_fields`] builds them, with `name` and `display`) and deletes the
+    /// named ones, all in the agent's rule group. Per rule, an error.
+    fn firewall_apply(&self, _set: &[Value], _remove: &[String]) -> io::Result<Vec<(String, String)>> {
+        Err(unsupported())
+    }
+    /// Enables or disables rules by unique name.
+    fn firewall_enable(&self, _rules: &[(String, bool)]) -> io::Result<()> {
+        Err(unsupported())
+    }
+
+    /// An all-users VPN connection as [`vpn_fields`] builds it, plus `connected`; `None` when there is none.
+    fn vpn_read(&self, _name: &str) -> io::Result<Option<Value>> {
+        Err(unsupported())
+    }
+    /// Creates (`replace`: removes the existing one first) or changes an all-users VPN connection. The PSK, when
+    /// given, reaches the script only in an environment variable.
+    fn vpn_write(&self, _spec: &Value, _psk: Option<&SecretText>, _create: bool) -> io::Result<()> {
+        Err(unsupported())
+    }
+    fn vpn_remove(&self, _name: &str) -> io::Result<()> {
+        Err(unsupported())
+    }
+    /// Whether the machine's personal store has a certificate for client authentication (16.28).
+    fn machine_client_cert(&self) -> bool {
+        false
+    }
+
+    /// Whether the Print Spooler runs.
+    fn spooler_running(&self) -> bool {
+        false
+    }
+    /// The per-machine printer connections.
+    fn shared_printers(&self) -> io::Result<Vec<String>> {
+        Err(unsupported())
+    }
+    /// Adds a per-machine connection, installing its driver as SYSTEM first; `Ok(Some(warning))` when the driver
+    /// could not be installed in advance.
+    fn shared_printer_add(&self, _path: &str) -> io::Result<Option<String>> {
+        Err(unsupported())
+    }
+    fn shared_printer_remove(&self, _path: &str) -> io::Result<()> {
+        Err(unsupported())
+    }
+    /// A local printer as [`printer_fields`] builds it; `None` when there is none.
+    fn tcp_printer_read(&self, _name: &str) -> io::Result<Option<Value>> {
+        Err(unsupported())
+    }
+    /// Adds or corrects a TCP/IP printer and its port. `ErrorKind::Unsupported` when this Windows cannot add IPP
+    /// printers by address.
+    fn tcp_printer_write(&self, _spec: &Value) -> io::Result<()> {
+        Err(unsupported())
+    }
+    /// Removes a printer, then its port when nothing else uses it.
+    fn tcp_printer_remove(&self, _name: &str, _port: &str) -> io::Result<()> {
+        Err(unsupported())
+    }
+
+    /// Whether OneDrive is installed for the machine or in any user profile (16.29).
+    fn onedrive_installed(&self) -> bool {
+        false
+    }
+    /// Sessions with a signed-in user, active or disconnected (16.18).
+    fn user_sessions(&self) -> usize {
+        0
+    }
+}
+
+fn unsupported() -> io::Error {
+    io::Error::new(io::ErrorKind::Unsupported, "not supported on this system")
+}
+
+fn net_unsupported() -> NetError {
+    NetError {
+        code: 50,
+        message: "not supported on this system".into(),
+    }
+}
+
+/// The fields of a firewall rule the agent sets and compares (16.27), as the Windows side reads them back.
+pub fn fw_fields(r: &kajigger_common::configs::FirewallRule) -> Value {
+    let ports = |l: &[String]| -> Value {
+        let mut v: Vec<String> = l.to_vec();
+        v.sort();
+        serde_json::json!(v)
+    };
+    let mut addresses: Vec<String> = r
+        .remote_addresses
+        .iter()
+        .map(|a| {
+            kajigger_common::configs::ADDRESS_KEYWORDS
+                .iter()
+                .find(|(k, _)| k == a)
+                .map(|(_, w)| w.to_string())
+                .unwrap_or_else(|| a.clone())
+        })
+        .collect();
+    addresses.sort();
+    let mut profiles = r.profiles.clone();
+    profiles.sort();
+    serde_json::json!({
+        "direction": if r.direction == "in" { "Inbound" } else { "Outbound" },
+        "action": if r.action == "allow" { "Allow" } else { "Block" },
+        "protocol": match r.protocol.as_str() { "tcp" => "TCP", "udp" => "UDP", "icmpv4" => "ICMPv4", "icmpv6" => "ICMPv6", "any" => "Any", n => n },
+        "local_ports": ports(&r.local_ports),
+        "remote_ports": ports(&r.remote_ports),
+        "remote_addresses": addresses,
+        "program": r.program.clone().unwrap_or_default(),
+        "profiles": profiles.join(","),
+        "enabled": r.enabled,
+    })
+}
+
+/// The fields of a VPN connection the agent sets and compares (16.28).
+pub fn vpn_fields(v: &kajigger_common::configs::VpnSettings) -> Value {
+    let mut routes = v.routes.clone();
+    routes.sort();
+    serde_json::json!({
+        "name": v.name,
+        "server": v.server,
+        "tunnel": v.tunnel,
+        "authentication": v.authentication,
+        "split_tunneling": v.split_tunneling,
+        "routes": routes,
+        "dns_suffix": v.dns_suffix.clone().unwrap_or_default(),
+        "remember_credentials": v.remember_credentials,
+    })
+}
+
+/// The fields of a TCP/IP printer the agent sets and compares (16.24). An IPP printer's address lives in its URL,
+/// which Windows does not report back: only its name, driver, location, and comment are compared.
+pub fn printer_fields(p: &kajigger_common::configs::TcpPrinter) -> Value {
+    use kajigger_common::configs::PrinterProtocol;
+    let mut v = serde_json::json!({
+        "name": p.name,
+        "driver": p.driver.windows_name(),
+        "location": p.location,
+        "comment": p.comment,
+    });
+    match p.protocol {
+        PrinterProtocol::Ipp => {
+            v["protocol"] = serde_json::json!("ipp");
+            v["ipp_url"] = serde_json::json!(p.ipp_url());
+        }
+        proto => {
+            v["protocol"] = serde_json::json!(if proto == PrinterProtocol::Lpr { "lpr" } else { "raw" });
+            v["port"] = serde_json::json!(p.port_name());
+            v["address"] = serde_json::json!(p.address);
+            v["port_number"] = serde_json::json!(p.port);
+            v["queue"] = serde_json::json!(p.queue.clone().unwrap_or_default());
+        }
+    }
+    v
+}
+
+/// Whether what Windows reports holds every field the agent wants (text compared case-insensitively, lists as
+/// sets). A field Windows does not report at all is not compared (the scripts report every field they can read).
+pub fn fields_hold(current: &Value, want: &Value) -> bool {
+    let Value::Object(w) = want else { return current == want };
+    w.iter().all(|(k, v)| {
+        let Some(c) = current.get(k) else { return true };
+        match (c, v) {
+            (Value::String(a), Value::String(b)) => a.eq_ignore_ascii_case(b),
+            (Value::Array(a), Value::Array(b)) => {
+                let norm = |l: &Vec<Value>| -> Vec<String> {
+                    let mut x: Vec<String> =
+                        l.iter().map(|i| i.as_str().map(str::to_ascii_lowercase).unwrap_or_else(|| i.to_string())).collect();
+                    x.sort();
+                    x
+                };
+                norm(a) == norm(b)
+            }
+            (Value::Null, Value::String(b)) => b.is_empty(),
+            (Value::Null, Value::Array(b)) => b.is_empty(),
+            _ => c == v,
+        }
+    })
 }
 
 /// The user keys taskbar values live in (16.4), under `HKU\<sid>`.

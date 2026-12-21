@@ -1,11 +1,13 @@
 // Configurations: the shapes of docs/api/rmm.md ("Configurations"), the settings of each part type (agent protocol
-// 16.2 to 16.4), and what the configuration pages, the policy editor, and the device page share. A configuration is a
+// 16.2 to 16.31), and what the configuration pages, the policy editor, and the device page share. A configuration is a
 // named bundle of parts of different types (Wi-Fi networks, Chrome and Edge, Taskbar and Start); policies and device
 // overrides attach whole bundles.
 import { useQuery } from "@tanstack/react-query";
 import {
-  AppWindow, Ban, BatteryCharging, Clock, FileCode, FolderOpen, Image, KeyRound, LayoutPanelLeft, ListTree, Lock, Puzzle, ShieldCheck, UserCog, Wifi, type LucideIcon,
+  AppWindow, BadgeCheck, Ban, BatteryCharging, BrickWall, Building, Clock, Cloud, FileCode, FileText, FolderOpen, HardDrive, Image, KeyRound, KeySquare,
+  LayoutPanelLeft, ListTree, Lock, Printer, Puzzle, ScreenShare, ShieldCheck, Tag, UserCog, Users, Waypoints, Wifi, type LucideIcon,
 } from "lucide-react";
+import { groupLabel, KNOWN_FOLDERS, OFFICE_APPS } from "./configStage3";
 import { EXPLORER, HARDENING, PASSWORD_FIELDS, POWER_FIELDS, RESTRICTIONS } from "./configCatalog";
 import type { Tone } from "@/components/ui";
 import { api, type List } from "./api";
@@ -13,14 +15,21 @@ import { useCanEdit, useUser } from "./scope";
 
 export type ConfigType =
   | "wifi" | "browser" | "taskbar" | "explorer" | "wallpaper" | "time" | "power" | "screen_lock" | "local_accounts" | "password_policy"
-  | "hardening" | "restrictions" | "features_services" | "registry" | "script";
+  | "hardening" | "restrictions" | "features_services" | "registry" | "script"
+  | "domain_join" | "device_name" | "admin_password" | "local_groups" | "mapped_drives" | "printers" | "certificates" | "firewall_rules" | "vpn"
+  | "onedrive" | "remote_desktop" | "office";
 export type ConfigScope = "machine" | "user";
 export type ConfigDeviceClass = "workstation" | "server" | "all";
 
 // ---------------------------------------------------------------- settings per type
 
-export type WifiSecurity = "wpa2_personal" | "wpa3_personal" | "open";
-export type WifiSettings = { ssid: string; security: WifiSecurity; auto_connect: boolean; hidden: boolean };
+export type WifiSecurity = "wpa2_personal" | "wpa3_personal" | "open" | "wpa2_enterprise" | "wpa3_enterprise";
+export type WifiEap = {
+  method: "peap_mschapv2"; authentication: "user" | "machine" | "machine_or_user"; credentials: "windows_sign_in" | "prompt";
+  server_names: string[]; trusted_root_thumbprints: string[];
+};
+export type WifiSettings = { ssid: string; security: WifiSecurity; auto_connect: boolean; hidden: boolean; eap?: WifiEap };
+export const isEnterprise = (s: string | undefined) => s === "wpa2_enterprise" || s === "wpa3_enterprise";
 
 export type BrowserName = "chrome" | "edge";
 export type PolicyValue = string | number | boolean | string[];
@@ -41,9 +50,20 @@ export type ConfigSettings = WifiSettings | BrowserSettings | TaskbarSettings;
 
 export type ConfigDeviceCounts = { applied: number; waiting: number; failed: number; other: number };
 
+/**
+ * The domain refused a join account's sign-in on one device (16.19): devices get no more of this password until it is
+ * changed. `device` is null when the device is outside what the technician may see.
+ */
+export type CredentialsRefused = { secret_version: number; at: string; detail: string | null; device: { id: number; name: string } | null };
+/** What the server reads from a certificates part's settings. */
+export type CertDetail = {
+  store: string; thumbprint: string; subject: string; issuer: string; not_before: string; not_after: string; self_signed: boolean; expired: boolean; not_yet_valid: boolean;
+};
+
 /** One part of a bundle. `id` is the server's, stable across edits; secrets are never returned, only whether one is stored. */
 export type ConfigPart = {
   id: number; type: ConfigType; settings: Record<string, any>; secret_fields: string[]; has_secrets: Record<string, boolean>; secret_version: number;
+  credentials_refused?: CredentialsRefused | null; details?: { certificates?: CertDetail[] } | null;
 };
 
 export type Configuration = {
@@ -68,8 +88,12 @@ export type ConfigKeyState = { key: string; state: string; detail: string };
 export type ConfigUserState = { sid: string; account: string; state: string; detail: string };
 export type ConfigSource = { kind: "policy"; policy_id: number; policy_name: string } | { kind: "device" };
 
+/** A local administrator password part on one device (16.34): which account, and when it was and is next rotated. */
+export type ConfigRotation = { account: string; sid: string; rotated_at: string | null; due_at: string | null };
+
 /** How one part of a bundle is doing on one device. */
 export type ConfigPartState = {
+  rotation?: ConfigRotation | null;
   part_id: number; type: ConfigType; label: string; state: string;
   detail: string | null; warnings: string[] | null; keys: ConfigKeyState[] | null; users: ConfigUserState[] | null;
   applied_at: string | null; checked_at: string | null; drift_corrections: number; last_drift_at: string | null;
@@ -92,6 +116,33 @@ export type DeviceConfigurations = { supported: boolean; items: DeviceConfigItem
 /** An item of a policy's `configurations` list (merged by `id`). */
 export type PolicyConfiguration = { id: string; configuration_id: number; disabled?: boolean };
 
+// ---------------------------------------------------------------- local administrator passwords (16.21)
+
+/** `GET /rmm/devices/{id}`'s `admin_password`. `unconfirmed`: a rotation may or may not have reached the device. */
+export type AdminPasswordSummary = {
+  managed: boolean; has_password: boolean; account: string | null; last_rotated_at: string | null; due_at: string | null; unconfirmed: boolean;
+};
+/**
+ * A stored password (never the password itself). `pending`: escrowed, not yet confirmed set; `current`: the one the
+ * device uses; `unknown`: the device could not tell whether it set it, so it or the current one works; `replaced`: an
+ * older one, kept until `delete_after`. `rotated`: its part still rotates this device's password.
+ */
+export type AdminPasswordItem = {
+  id: number; part_id: number; configuration_id: number | null; configuration_name: string | null; account_name: string; account_sid: string;
+  builtin: boolean; state: "pending" | "current" | "unknown" | "replaced"; escrowed_at: string; set_at: string | null; replaced_at: string | null;
+  delete_after: string | null; rotated: boolean;
+};
+/** An admin_password part as the device reported it. */
+export type AdminPasswordPart = {
+  part_id: number; configuration_id: number; configuration_name: string; state: string; detail: string | null; rotation: ConfigRotation | null; rotated: boolean;
+};
+export type AdminPasswords = { items: AdminPasswordItem[]; total: number; parts: AdminPasswordPart[]; connected: boolean };
+/** A row of `GET /rmm/admin-passwords`: a stored password across devices, kept after the device record is deleted (`device_id` null). */
+export type AdminPasswordRow = Omit<AdminPasswordItem, "rotated" | "part_id"> & {
+  part_id: number | null; device_id: number | null; client_id: number | null; client_name: string | null; device_name: string; serial: string | null;
+  device_exists: boolean; device_online: boolean | null;
+};
+
 /** The first agent release that applies configurations. */
 export const CONFIG_AGENT = "0.1.44";
 
@@ -111,11 +162,27 @@ export const CONFIG_TYPES: Record<ConfigType, {
 }> = {
   wifi: {
     label: "Wi-Fi network", section: "Wi-Fi networks", short: "Wi-Fi", icon: Wifi, scope: "machine", multiple: true, group: "Network",
-    blurb: "Networks every user of the device connects to, each with its password.",
+    blurb: "Networks every user of the device connects to: with a password, or enterprise networks with PEAP and the user's sign-in.",
+  },
+  vpn: {
+    label: "VPN connection", section: "VPN connections", short: "VPN", icon: Waypoints, scope: "machine", multiple: true, group: "Network",
+    blurb: "Connections in Windows' own VPN client for every user: IKEv2, SSTP, or L2TP, with split tunneling.",
+  },
+  firewall_rules: {
+    label: "Firewall rules", section: "Firewall rules", short: "Firewall", icon: BrickWall, scope: "machine", multiple: true, group: "Network",
+    blurb: "Windows Firewall rules that allow or block traffic by port, address, and program.",
   },
   browser: {
     label: "Chrome and Edge", section: "Chrome and Edge", short: "Chrome and Edge", icon: AppWindow, scope: "machine", multiple: false, group: "Apps and browsers",
     blurb: "Browser policies: homepage, extensions, password manager, and more.",
+  },
+  onedrive: {
+    label: "OneDrive", section: "OneDrive", short: "OneDrive", icon: Cloud, scope: "machine", multiple: false, group: "Apps and browsers",
+    blurb: "Back up Desktop, Documents, and Pictures to OneDrive, Files On-Demand, and silent sign-in.",
+  },
+  office: {
+    label: "Office security", section: "Office security", short: "Office", icon: FileText, scope: "user", multiple: false, group: "Apps and browsers",
+    blurb: "Macros from the internet, macro warnings, Protected View, and the update channel.",
   },
   taskbar: {
     label: "Taskbar and Start", section: "Taskbar and Start", short: "Taskbar", icon: LayoutPanelLeft, scope: "user", multiple: false, group: "User experience",
@@ -128,6 +195,22 @@ export const CONFIG_TYPES: Record<ConfigType, {
   wallpaper: {
     label: "Wallpaper and lock screen", section: "Wallpaper and lock screen", short: "Wallpaper", icon: Image, scope: "user", multiple: false, group: "User experience",
     blurb: "A desktop background for each user and a lock screen image for the device, from the file library.",
+  },
+  mapped_drives: {
+    label: "Mapped drives", section: "Mapped drives", short: "Drives", icon: HardDrive, scope: "user", multiple: true, group: "User experience",
+    blurb: "Network drives for each user, such as S: for the shared folder.",
+  },
+  printers: {
+    label: "Printers", section: "Printers", short: "Printers", icon: Printer, scope: "machine", multiple: true, group: "User experience",
+    blurb: "Printers from a print server and network printers by address, and the default printer.",
+  },
+  domain_join: {
+    label: "Domain join", section: "Domain join", short: "Domain", icon: Building, scope: "machine", multiple: false, group: "Device",
+    blurb: "Join workgroup devices to an Active Directory domain, in the OU you choose.",
+  },
+  device_name: {
+    label: "Device name", section: "Device name", short: "Name", icon: Tag, scope: "machine", multiple: false, group: "Device",
+    blurb: "Name devices by a pattern, such as the client's abbreviation and the serial number.",
   },
   time: {
     label: "Time and time zone", section: "Time and time zone", short: "Time", icon: Clock, scope: "machine", multiple: false, group: "Device",
@@ -145,9 +228,25 @@ export const CONFIG_TYPES: Record<ConfigType, {
     label: "Local accounts", section: "Local accounts", short: "Accounts", icon: UserCog, scope: "machine", multiple: false, group: "Device",
     blurb: "Rename or turn off the built-in Administrator, and turn off Guest.",
   },
+  admin_password: {
+    label: "Local admin password", section: "Local admin password", short: "Admin password", icon: KeySquare, scope: "machine", multiple: false, group: "Device",
+    blurb: "A unique, rotating password for a local administrator on each device, stored here.",
+  },
+  local_groups: {
+    label: "Local group membership", section: "Local groups", short: "Groups", icon: Users, scope: "machine", multiple: true, group: "Device",
+    blurb: "Add members to local groups such as Administrators and Remote Desktop Users, or remove them.",
+  },
   password_policy: {
     label: "Password and lockout policy", section: "Password and lockout policy", short: "Passwords", icon: KeyRound, scope: "machine", multiple: false, group: "Device",
     blurb: "Length, age, history, and complexity of local account passwords, and when accounts lock.",
+  },
+  remote_desktop: {
+    label: "Remote Desktop", section: "Remote Desktop", short: "Remote Desktop", icon: ScreenShare, scope: "machine", multiple: false, group: "Device",
+    blurb: "Allow Remote Desktop connections, require Network Level Authentication, and open the firewall for it.",
+  },
+  certificates: {
+    label: "Certificates", section: "Certificates", short: "Certificates", icon: BadgeCheck, scope: "machine", multiple: true, group: "Security",
+    blurb: "Trusted root and intermediate certificates, and trusted publishers, in the device's certificate stores.",
   },
   hardening: {
     label: "Security hardening", section: "Security hardening", short: "Hardening", icon: ShieldCheck, scope: "machine", multiple: false, group: "Security",
@@ -183,6 +282,19 @@ export function scriptTitle(code: string | null | undefined): string {
 /** A part in words: a Wi-Fi network by its name, registry values by their first key, a script by its first comment, others by type. */
 export function partLabel(type: string, settings: Record<string, any> | null | undefined): string {
   if (type === "wifi" && settings?.ssid) return String(settings.ssid);
+  if (type === "vpn" && settings?.name) return String(settings.name);
+  if (type === "local_groups" && settings?.groups?.length) return settings.groups.map((g: { group: string }) => groupLabel(g.group)).join(", ");
+  if (type === "mapped_drives" && settings?.drives?.length) return `Drives ${settings.drives.map((d: { letter: string }) => `${d.letter.toUpperCase()}:`).join(" ")}`;
+  if (type === "printers") {
+    const names = [...(settings?.tcpip ?? []).map((p: { name: string }) => p.name), ...(settings?.shared ?? []).map((p: { path: string }) => p.path.split("\\").pop())];
+    if (names.length) return names.length > 2 ? `${names.slice(0, 2).join(", ")} and ${names.length - 2} more` : names.join(", ");
+  }
+  if (type === "certificates" && settings?.certificates?.length) {
+    const first = settings.certificates[0];
+    const more = settings.certificates.length > 1 ? ` and ${settings.certificates.length - 1} more` : "";
+    return `${first.name || CERT_STORES.find((s) => s.value === first.store)?.label || "Certificate"}${more}`;
+  }
+  if (type === "firewall_rules" && settings?.rules?.length) return settings.rules.length === 1 ? String(settings.rules[0].name) : `${settings.rules[0].name} and ${settings.rules.length - 1} more`;
   if (type === "registry" && settings?.values?.length) {
     const first = settings.values[0];
     const more = settings.values.length > 1 ? ` and ${settings.values.length - 1} more` : "";
@@ -205,7 +317,8 @@ export const CONFIG_STATE: Record<string, { label: string; tone: Tone; help: str
   waiting_sign_in: { label: "Waits for sign-in", tone: "blue", help: "Applied for the users signed in; the others get it at their next sign-in." },
   waiting_secret: { label: "Waits for the server", tone: "blue", help: "The agent needs the password from the server and tries again when it is connected." },
   waiting_download: { label: "Downloading", tone: "blue", help: "A file from the library is on its way to the device." },
-  waiting_restart: { label: "Waits for a restart", tone: "blue", help: "Windows applies the change at the next restart. The agent never restarts a device for a configuration." },
+  waiting_network: { label: "Waits for the network", tone: "blue", help: "It needs something on the network that is not there now, such as a domain controller, or a VPN connection that is in use." },
+  waiting_restart: { label: "Waits for a restart", tone: "blue", help: "Windows applies the change at the next restart. The agent restarts a device only for a domain join or a new name, when the part says so." },
   removing: { label: "Removing", tone: "blue", help: "No longer applied; the agent is undoing what it set." },
   failed: { label: "Failed", tone: "red", help: "The agent tried and could not apply it." },
   not_applicable: { label: "Not applicable", tone: "gray", help: "It does not apply to this device." },
@@ -219,7 +332,7 @@ export const stateOf = (s: string | null | undefined) => CONFIG_STATE[s ?? "pend
  * failed part fails the bundle; an applied part outranks one that does not apply to the device.
  */
 const STATE_ORDER = [
-  "failed", "unsupported", "waiting_secret", "waiting_download", "waiting_restart", "pending", "removing", "waiting_sign_in", "applied", "overridden", "not_applicable",
+  "failed", "unsupported", "waiting_secret", "waiting_download", "waiting_network", "waiting_restart", "pending", "removing", "waiting_sign_in", "applied", "overridden", "not_applicable",
 ];
 export function worstState(states: (string | null | undefined)[]): string {
   let best = "";
@@ -233,7 +346,7 @@ export function worstState(states: (string | null | undefined)[]): string {
   return best || "pending";
 }
 /** Device states grouped as the counts are: `waiting` covers pending, sign-in, server, and removing. */
-export const isWaiting = (s: string) => ["pending", "waiting_sign_in", "waiting_secret", "waiting_download", "waiting_restart", "removing"].includes(s);
+export const isWaiting = (s: string) => ["pending", "waiting_sign_in", "waiting_secret", "waiting_download", "waiting_network", "waiting_restart", "removing"].includes(s);
 
 // ---------------------------------------------------------------- hooks
 
@@ -276,6 +389,8 @@ export const WIFI_SECURITY: { value: WifiSecurity; label: string; help: string }
   { value: "wpa2_personal", label: "WPA2-Personal", help: "Also for a network in WPA2/WPA3 mixed mode." },
   { value: "wpa3_personal", label: "WPA3-Personal", help: "Only devices whose Wi-Fi adapter supports WPA3 can join." },
   { value: "open", label: "Open", help: "No password." },
+  { value: "wpa2_enterprise", label: "WPA2-Enterprise", help: "Users sign in with their own account (PEAP), checked by a RADIUS server." },
+  { value: "wpa3_enterprise", label: "WPA3-Enterprise", help: "As WPA2-Enterprise, on Windows 11 only." },
 ];
 
 export function ssidProblem(ssid: string): string | null {
@@ -291,6 +406,14 @@ export function wifiPasswordProblem(pw: string): string | null {
   if (!/^[\x20-\x7e]+$/.test(pw)) return "Use only printable ASCII characters (letters, digits, spaces, and symbols).";
   return null;
 }
+
+// ---------------------------------------------------------------- certificates
+
+export const CERT_STORES: { value: "root" | "ca" | "trusted_publisher"; label: string; help: string }[] = [
+  { value: "root", label: "Trusted root", help: "Trusted Root Certification Authorities: a self-signed CA certificate." },
+  { value: "ca", label: "Intermediate", help: "Intermediate Certification Authorities: a CA certificate issued by a root." },
+  { value: "trusted_publisher", label: "Trusted publisher", help: "Trusted Publishers: a code-signing certificate whose signed scripts and programs run without asking." },
+];
 
 // ---------------------------------------------------------------- browsers
 
@@ -488,6 +611,28 @@ export function summarize(type: string, s: Record<string, any> | null | undefine
   if (type === "time") return [s.time_zone ?? (s.automatic_time_zone === true ? "Automatic time zone" : ""), s.ntp ? count(s.ntp.servers?.length ?? 0, "time server") : ""].filter(Boolean).join(" · ");
   if (type === "power") return count(set(s) - (s.ac ? 1 : 0) - (s.dc ? 1 : 0) + set(s.ac) + set(s.dc), "setting");
   if (type === "local_accounts") return count(set(s.administrator) + set(s.guest), "setting");
+  if (type === "domain_join") return `${s.domain ?? ""}${s.ou ? ` · ${String(s.ou).split(",")[0]}` : ""} · as ${s.username ?? ""}`;
+  if (type === "device_name") return `Pattern ${s.pattern ?? ""}`;
+  if (type === "admin_password") return `${s.account === "builtin" ? "Built-in Administrator" : s.name ?? ""} · every ${s.every_days ?? 30} days · ${s.length ?? 24} characters`;
+  if (type === "local_groups") {
+    const g = (s.groups ?? []) as { add?: string[]; remove?: string[] }[];
+    const add = g.reduce((n, x) => n + (x.add?.length ?? 0), 0);
+    const rem = g.reduce((n, x) => n + (x.remove?.length ?? 0), 0);
+    return [add ? `adds ${count(add, "member")}` : "", rem ? `removes ${count(rem, "member")}` : ""].filter(Boolean).join(" · ");
+  }
+  if (type === "mapped_drives") return (s.drives ?? []).map((d: { letter: string; path: string }) => `${d.letter.toUpperCase()}: ${d.path}`).join(" · ");
+  if (type === "printers") return [s.shared?.length ? count(s.shared.length, "shared printer") : "", s.tcpip?.length ? count(s.tcpip.length, "network printer") : "", s.default_printer ? "default set" : ""].filter(Boolean).join(" · ");
+  if (type === "certificates") {
+    const by = (st: string) => (s.certificates ?? []).filter((c: { store: string }) => c.store === st).length;
+    return CERT_STORES.map((x) => (by(x.value) ? `${by(x.value)} ${x.label.toLowerCase()}` : "")).filter(Boolean).join(" · ");
+  }
+  if (type === "firewall_rules") return count((s.rules ?? []).length, "rule");
+  if (type === "vpn") return `${s.server ?? ""} · ${String(s.tunnel ?? "").toUpperCase()}${s.split_tunneling ? " · split tunneling" : ""}`;
+  if (type === "onedrive") {
+    const f = (s.folder_backup?.folders ?? []).map((x: string) => KNOWN_FOLDERS.find((k) => k.value === x)?.label ?? x);
+    return [f.length ? `Backs up ${f.join(", ")}` : "", s.files_on_demand !== undefined ? `Files On-Demand ${s.files_on_demand ? "on" : "off"}` : "", s.silent_account_config ? "silent sign-in" : ""].filter(Boolean).join(" · ");
+  }
+  if (type === "office") return [(s.apps ?? ["word", "excel", "powerpoint"]).map((a: string) => OFFICE_APPS.find((x) => x.value === a)?.label ?? a).join(", "), s.update_channel ? "update channel" : ""].filter(Boolean).join(" · ");
   return count(set(s), "setting");
 }
 
@@ -516,8 +661,33 @@ export function keyLabel(key: string): string {
   }
   if (kind === "screen_lock") return ({ inactivity: "Lock after inactivity", banner: "Notice before sign-in", hide_last_user: "Last user's name", ctrl_alt_del: "Ctrl+Alt+Del" } as Record<string, string>)[tail] ?? tail;
   if (kind === "wallpaper") return tail === "desktop" ? "Desktop background" : "Lock screen image";
-  if (kind === "accounts") return ({ "administrator.name": "Administrator's name", "administrator.disabled": "Administrator account", "guest.disabled": "Guest account" } as Record<string, string>)[tail] ?? tail;
+  if (kind === "accounts") {
+    if (tail.endsWith(".password")) return `Password of ${tail === "administrator.password" ? "the built-in Administrator" : tail.slice(0, -".password".length)}`;
+    return ({ "administrator.name": "Administrator's name", "administrator.disabled": "Administrator account", "guest.disabled": "Guest account" } as Record<string, string>)[tail] ?? tail;
+  }
   if (kind === "registry") return rest.slice(1).join(":").replace("|", "\\") || tail;
   if (kind === "script") return "Check and fix script";
+  if (kind === "domain") return "Domain join";
+  if (kind === "device") return "Device name";
+  if (kind === "group") {
+    const [g, ...m] = tail.split(":");
+    return `${groupLabel(g ?? "")}: ${m.join(":")}`;
+  }
+  if (kind === "drive") return `Drive ${tail.toUpperCase()}:`;
+  if (kind === "printer") return tail === "default" ? "Default printer" : `Printer ${tail}`;
+  if (kind === "cert") {
+    const [store, thumb] = tail.split(":");
+    return `${CERT_STORES.find((s) => s.value === store)?.label ?? store} certificate ${(thumb ?? "").slice(0, 8).toUpperCase()}…`;
+  }
+  if (kind === "firewall") return `Firewall rule ${rest.slice(1).join(":")}`;
+  if (kind === "vpn") return `VPN ${tail}`;
+  if (kind === "onedrive") return ({ folder_backup: "Folder backup", files_on_demand: "Files On-Demand", silent_account_config: "Silent sign-in" } as Record<string, string>)[tail] ?? tail;
+  if (kind === "rdp") return ({ enabled: "Remote Desktop", nla_required: "Network Level Authentication", firewall: "Remote Desktop firewall rules" } as Record<string, string>)[tail] ?? tail;
+  if (kind === "office") {
+    if (tail === "update_channel") return "Office update channel";
+    const [app, f] = tail.split(".");
+    const what = ({ block_internet_macros: "macros from the internet", vba_warnings: "macro warnings", protected_view: "Protected View" } as Record<string, string>)[f ?? ""] ?? f;
+    return `${OFFICE_APPS.find((x) => x.value === app)?.label ?? app}: ${what}`;
+  }
   return key;
 }

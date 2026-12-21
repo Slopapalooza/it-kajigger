@@ -13,6 +13,9 @@ use serde_json::{Map, Value};
 
 mod stage2;
 pub use stage2::*;
+mod stage3;
+pub use stage3::*;
+pub mod x509;
 
 /// The capability for the whole feature, and one per type.
 pub const CAPABILITY: &str = "configurations";
@@ -126,6 +129,18 @@ pub enum ConfigBody {
     Restrictions(RestrictionsSettings),
     PasswordPolicy(PasswordPolicySettings),
     FeaturesServices(FeaturesServicesSettings),
+    DomainJoin(DomainJoinSettings),
+    DeviceName(DeviceNameSettings),
+    AdminPassword(AdminPasswordSettings),
+    LocalGroups(LocalGroupsSettings),
+    MappedDrives(MappedDrivesSettings),
+    Printers(PrintersSettings),
+    Certificates(CertificatesSettings),
+    FirewallRules(FirewallRulesSettings),
+    Vpn(VpnSettings),
+    OneDrive(OneDriveSettings),
+    RemoteDesktop(RemoteDesktopSettings),
+    Office(OfficeSettings),
 }
 
 impl ConfigBody {
@@ -146,13 +161,26 @@ impl ConfigBody {
             ConfigBody::Restrictions(_) => "restrictions",
             ConfigBody::PasswordPolicy(_) => "password_policy",
             ConfigBody::FeaturesServices(_) => "features_services",
+            ConfigBody::DomainJoin(_) => "domain_join",
+            ConfigBody::DeviceName(_) => "device_name",
+            ConfigBody::AdminPassword(_) => "admin_password",
+            ConfigBody::LocalGroups(_) => "local_groups",
+            ConfigBody::MappedDrives(_) => "mapped_drives",
+            ConfigBody::Printers(_) => "printers",
+            ConfigBody::Certificates(_) => "certificates",
+            ConfigBody::FirewallRules(_) => "firewall_rules",
+            ConfigBody::Vpn(_) => "vpn",
+            ConfigBody::OneDrive(_) => "onedrive",
+            ConfigBody::RemoteDesktop(_) => "remote_desktop",
+            ConfigBody::Office(_) => "office",
         }
     }
 
     /// Where the item applies (16.5): fixed per type, or decided by `hive`, `run_as`, or `desktop`.
     pub fn scope(&self) -> Scope {
         match self {
-            ConfigBody::Taskbar(_) | ConfigBody::Explorer(_) => Scope::User,
+            ConfigBody::Taskbar(_) | ConfigBody::Explorer(_) | ConfigBody::MappedDrives(_) => Scope::User,
+            ConfigBody::Office(o) if o.user() => Scope::User,
             ConfigBody::Registry(r) if r.user => Scope::User,
             ConfigBody::Script(s) if s.user => Scope::User,
             ConfigBody::Wallpaper(w) if w.desktop.is_some() => Scope::User,
@@ -183,6 +211,19 @@ impl ConfigBody {
             ConfigBody::Restrictions(r) => r.keys(),
             ConfigBody::PasswordPolicy(p) => p.keys(),
             ConfigBody::FeaturesServices(f) => f.keys(),
+            ConfigBody::DomainJoin(_) => vec![DOMAIN_JOIN_KEY.into()],
+            ConfigBody::DeviceName(_) => vec![DEVICE_NAME_KEY.into()],
+            ConfigBody::AdminPassword(a) => vec![a.key()],
+            ConfigBody::LocalGroups(g) => g.keys(),
+            ConfigBody::MappedDrives(d) => d.drives.iter().map(Drive::key).collect(),
+            ConfigBody::Printers(p) => p.keys(),
+            ConfigBody::Certificates(c) => c.certificates.iter().map(Certificate::key).collect(),
+            // Firewall rules never conflict (16.27): their keys hold the part's ID, which the item knows.
+            ConfigBody::FirewallRules(_) => Vec::new(),
+            ConfigBody::Vpn(v) => vec![v.key()],
+            ConfigBody::OneDrive(o) => o.keys(),
+            ConfigBody::RemoteDesktop(r) => r.keys(),
+            ConfigBody::Office(o) => o.keys(),
         }
     }
 }
@@ -194,6 +235,9 @@ pub enum WifiSecurity {
     Wpa2Personal,
     Wpa3Personal,
     Open,
+    /// Stage 3 (16.26).
+    Wpa2Enterprise,
+    Wpa3Enterprise,
 }
 
 impl WifiSecurity {
@@ -202,6 +246,8 @@ impl WifiSecurity {
             WifiSecurity::Wpa2Personal => "wpa2_personal",
             WifiSecurity::Wpa3Personal => "wpa3_personal",
             WifiSecurity::Open => "open",
+            WifiSecurity::Wpa2Enterprise => "wpa2_enterprise",
+            WifiSecurity::Wpa3Enterprise => "wpa3_enterprise",
         }
     }
     /// The profile's `authentication` and `encryption`.
@@ -210,10 +256,15 @@ impl WifiSecurity {
             WifiSecurity::Wpa2Personal => ("WPA2PSK", "AES"),
             WifiSecurity::Wpa3Personal => ("WPA3SAE", "AES"),
             WifiSecurity::Open => ("open", "none"),
+            WifiSecurity::Wpa2Enterprise => ("WPA2", "AES"),
+            WifiSecurity::Wpa3Enterprise => ("WPA3ENT", "AES"),
         }
     }
     pub fn needs_password(self) -> bool {
-        self != WifiSecurity::Open
+        matches!(self, WifiSecurity::Wpa2Personal | WifiSecurity::Wpa3Personal)
+    }
+    pub fn enterprise(self) -> bool {
+        matches!(self, WifiSecurity::Wpa2Enterprise | WifiSecurity::Wpa3Enterprise)
     }
 }
 
@@ -223,6 +274,8 @@ pub struct WifiSettings {
     pub security: WifiSecurity,
     pub auto_connect: bool,
     pub hidden: bool,
+    /// Enterprise security only (16.26).
+    pub eap: Option<Eap>,
 }
 
 impl WifiSettings {
@@ -255,14 +308,24 @@ fn parse_wifi(s: &Map<String, Value>) -> Result<WifiSettings, String> {
         Some("wpa2_personal") => WifiSecurity::Wpa2Personal,
         Some("wpa3_personal") => WifiSecurity::Wpa3Personal,
         Some("open") => WifiSecurity::Open,
+        Some("wpa2_enterprise") => WifiSecurity::Wpa2Enterprise,
+        Some("wpa3_enterprise") => WifiSecurity::Wpa3Enterprise,
         Some(other) => return Err(format!("security \"{}\" is not known", short(other))),
         None => return Err("security is missing".into()),
+    };
+    let eap = if security.enterprise() {
+        Some(stage3::parse_eap(s)?)
+    } else if s.get("eap").is_some_and(|e| !e.is_null()) {
+        return Err("eap goes with enterprise security only".into());
+    } else {
+        None
     };
     Ok(WifiSettings {
         ssid,
         security,
         auto_connect: flag(s, "auto_connect")?.unwrap_or(true),
         hidden: flag(s, "hidden")?.unwrap_or(false),
+        eap,
     })
 }
 
@@ -672,6 +735,18 @@ fn parse_item(id: i64, revision: i64, obj: &Map<String, Value>) -> ConfigItem {
             "restrictions" => ConfigBody::Restrictions(stage2::parse_restrictions(settings)?),
             "password_policy" => ConfigBody::PasswordPolicy(stage2::parse_password_policy(settings)?),
             "features_services" => ConfigBody::FeaturesServices(stage2::parse_features_services(settings)?),
+            "domain_join" => ConfigBody::DomainJoin(stage3::parse_domain_join(settings)?),
+            "device_name" => ConfigBody::DeviceName(stage3::parse_device_name(settings)?),
+            "admin_password" => ConfigBody::AdminPassword(stage3::parse_admin_password(settings)?),
+            "local_groups" => ConfigBody::LocalGroups(stage3::parse_local_groups(settings)?),
+            "mapped_drives" => ConfigBody::MappedDrives(stage3::parse_mapped_drives(settings)?),
+            "printers" => ConfigBody::Printers(stage3::parse_printers(settings)?),
+            "certificates" => ConfigBody::Certificates(stage3::parse_certificates(settings)?),
+            "firewall_rules" => ConfigBody::FirewallRules(stage3::parse_firewall_rules(settings)?),
+            "vpn" => ConfigBody::Vpn(stage3::parse_vpn(settings)?),
+            "onedrive" => ConfigBody::OneDrive(stage3::parse_onedrive(settings)?),
+            "remote_desktop" => ConfigBody::RemoteDesktop(stage3::parse_remote_desktop(settings)?),
+            "office" => ConfigBody::Office(stage3::parse_office(settings)?),
             other => return Err(format!("unsupported type \"{}\"", short(other))),
         };
         let scope = match body.scope() {
@@ -752,7 +827,7 @@ fn short(s: &str) -> String {
 
 // ----------------------------------------------------------------------------------------------------------- report
 
-/// An item's or a key's or a user's state in the report (16.20).
+/// An item's or a key's or a user's state in the report (16.34).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub enum ItemState {
@@ -760,6 +835,8 @@ pub enum ItemState {
     Failed,
     WaitingSecret,
     WaitingDownload,
+    /// Stage 3 (16.18): something on the network is not there now.
+    WaitingNetwork,
     WaitingRestart,
     WaitingSignIn,
     Removing,
@@ -774,6 +851,7 @@ impl ItemState {
             ItemState::Failed => "failed",
             ItemState::WaitingSecret => "waiting_secret",
             ItemState::WaitingDownload => "waiting_download",
+            ItemState::WaitingNetwork => "waiting_network",
             ItemState::WaitingRestart => "waiting_restart",
             ItemState::WaitingSignIn => "waiting_sign_in",
             ItemState::Removing => "removing",
@@ -799,6 +877,9 @@ pub struct KeyReport {
     pub state: ItemState,
     #[serde(default)]
     pub detail: String,
+    /// A fixed word the server acts on (16.34): `credentials_refused`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -829,6 +910,9 @@ pub struct ItemReport {
     pub checked_at: Option<String>,
     pub drift_corrections: u64,
     pub last_drift_at: Option<String>,
+    /// `admin_password` items (16.21).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation: Option<RotationReport>,
 }
 
 /// The inventory section `configurations`.
@@ -837,14 +921,14 @@ pub struct Report {
     pub items: Vec<ItemReport>,
 }
 
-/// The `configurations_retry` message (16.21).
+/// The `configurations_retry` message (16.35).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct Retry {
     #[serde(default, deserialize_with = "crate::protocol::lenient_list")]
     pub ids: Vec<i64>,
 }
 
-/// `config_secret_request` (16.19).
+/// `config_secret_request` (16.33).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecretRequest {
     pub id: String,
@@ -894,7 +978,7 @@ impl<'de> Deserialize<'de> for SecretText {
     }
 }
 
-/// `config_secret` (16.19): the values, or why there are none.
+/// `config_secret` (16.33): the values, or why there are none.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecretAnswer {
     #[serde(default)]

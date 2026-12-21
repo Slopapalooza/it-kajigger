@@ -310,6 +310,7 @@ pub async fn run(options: RunOptions, stop: CancelFlag) -> Result<ExitAction> {
         supervise("JIT relay sender", &core, crate::jit::up_task),
         supervise("file library", &core, crate::library::upkeep_task),
         supervise("configurations", &core, crate::configs::upkeep_task),
+        supervise("configuration restarts", &core, crate::configs::restart_task),
         supervise("SNMP relay", &core, crate::snmp_relay::run),
         supervise("BitLocker progress", &core, crate::bitlocker::progress_task),
         supervise("desktop previews", &core, crate::desktop_preview::run),

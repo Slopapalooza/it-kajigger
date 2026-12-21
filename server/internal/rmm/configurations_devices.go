@@ -31,22 +31,27 @@ type dcReport struct {
 	CheckedAt        *time.Time
 	DriftCorrections int
 	LastDriftAt      *time.Time
+	Rotation         map[string]any // admin_password parts (16.34); nil for others
 }
 
 const dcReportCols = `dc.part_id, dc.type, dc.revision, dc.state, dc.detail, dc.warnings::text, dc.keys::text, dc.users::text, dc.applied_at,
-	dc.checked_at, dc.drift_corrections, dc.last_drift_at`
+	dc.checked_at, dc.drift_corrections, dc.last_drift_at, dc.rotation::text`
 
 func scanDCReport(scan func(dest ...any) error, extra ...any) (*dcReport, error) {
 	var rep dcReport
 	var warnings, keys, users string
+	var rotation *string
 	dest := append(extra, &rep.PartID, &rep.Type, &rep.Revision, &rep.State, &rep.Detail, &warnings, &keys, &users, &rep.AppliedAt,
-		&rep.CheckedAt, &rep.DriftCorrections, &rep.LastDriftAt)
+		&rep.CheckedAt, &rep.DriftCorrections, &rep.LastDriftAt, &rotation)
 	if err := scan(dest...); err != nil {
 		return nil, err
 	}
 	_ = json.Unmarshal([]byte(warnings), &rep.Warnings)
 	_ = json.Unmarshal([]byte(keys), &rep.Keys)
 	_ = json.Unmarshal([]byte(users), &rep.Users)
+	if rotation != nil {
+		_ = json.Unmarshal([]byte(*rotation), &rep.Rotation)
+	}
 	return &rep, nil
 }
 
@@ -62,7 +67,7 @@ func cfgDeviceState(rc *resolvedConfig, rp *resolvedPart, rep *dcReport) (state,
 		}
 		return "removing", "Being removed from the device"
 	case rp.Unsupported:
-		return "unsupported", fmt.Sprintf("Needs agent %s or later", minAgentFor(rp.Type))
+		return "unsupported", fmt.Sprintf("Needs agent %s or later", partMinAgent(rp.Type, rp.Settings))
 	case rp.Problem != "":
 		return "failed", rp.Problem
 	case rp.Overridden:
@@ -97,7 +102,7 @@ func cfgStateGroup(state string) string {
 		return "applied"
 	case "failed":
 		return "failed"
-	case "pending", "waiting_sign_in", "waiting_secret", "waiting_download", "waiting_restart", "removing":
+	case "pending", "waiting_sign_in", "waiting_secret", "waiting_download", "waiting_network", "waiting_restart", "removing":
 		return "waiting"
 	}
 	return "other"
@@ -150,6 +155,9 @@ func cfgPartsView(rc *resolvedConfig, reports map[int64]*dcReport, labels map[in
 		if rep != nil {
 			row["revision"], row["warnings"], row["keys"], row["users"] = rep.Revision, emptyIfNil(rep.Warnings), emptyIfNil(rep.Keys), emptyIfNil(rep.Users)
 			row["applied_at"], row["checked_at"], row["drift_corrections"], row["last_drift_at"] = rep.AppliedAt, rep.CheckedAt, rep.DriftCorrections, rep.LastDriftAt
+			if rep.Rotation != nil {
+				row["rotation"] = rep.Rotation
+			}
 			if revision == nil || rep.Revision < *revision {
 				r := rep.Revision
 				revision = &r

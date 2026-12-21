@@ -80,7 +80,7 @@ func (m *module) cfgVisible(r *http.Request, id int64) error {
 // cfgWorstSQL ranks a device's reports for one configuration by its worst part: 3 failed, 2 waiting (including a part
 // applied at an older revision), 1 applied, 0 other.
 const cfgWorstSQL = `max(case when dc.state = 'failed' then 3
-		when dc.state in ('waiting_sign_in', 'waiting_secret', 'waiting_download', 'waiting_restart', 'removing')
+		when dc.state in ('waiting_sign_in', 'waiting_secret', 'waiting_download', 'waiting_network', 'waiting_restart', 'removing')
 			or dc.state = 'applied' and dc.revision < c.revision then 2
 		when dc.state = 'applied' then 1 else 0 end)`
 
@@ -99,14 +99,18 @@ func cfgSelect(deviceCond string) string {
 	coalesce((select jsonb_agg(jsonb_build_object('id', cl.id, 'name', cl.name) order by lower(cl.name)) from configuration_clients cc
 		join clients cl on cl.id = cc.client_id where cc.configuration_id = c.id), '[]'::jsonb) as clients,
 	coalesce((select jsonb_agg(jsonb_build_object('id', p.id, 'type', p.type, 'settings', p.settings, 'secret_version', p.secret_version,
-		'secrets_stored', p.secrets_enc is not null) order by p.position, p.id) from configuration_parts p where p.configuration_id = c.id),
-		'[]'::jsonb)::text as parts_text,
+		'secrets_stored', p.secrets_enc is not null,
+		'refused', case when p.refused_secret_version = p.secret_version then jsonb_build_object('secret_version', p.refused_secret_version,
+			'at', p.refused_at, 'detail', p.refused_detail, 'device', (select jsonb_build_object('id', d.id, 'name', coalesce(d.display_name, d.hostname))
+				from devices d where d.id = p.refused_device_id and ` + deviceCond + `)) end) order by p.position, p.id)
+		from configuration_parts p where p.configuration_id = c.id), '[]'::jsonb)::text as parts_text,
 	` + cfgCountsSQL(deviceCond) + ` as devices
 	from configurations c`
 }
 
-// shapePart gives a stored part its API shape: settings, its label, and which secrets are stored (never their values).
-func shapePart(id int64, typ string, settings map[string]any, secretVersion int, stored bool) map[string]any {
+// shapePart gives a stored part its API shape: settings, its label, which secrets are stored (never their values), what
+// the server reads from the settings (details), and a domain's refusal of the join password (credentials_refused).
+func shapePart(id int64, typ string, settings map[string]any, secretVersion int, stored bool, refused map[string]any) map[string]any {
 	fields := []string{}
 	has := map[string]bool{}
 	scope := ""
@@ -118,8 +122,16 @@ func shapePart(id int64, typ string, settings map[string]any, secretVersion int,
 			has[f] = stored
 		}
 	}
-	return map[string]any{"id": id, "type": typ, "label": partLabel(typ, settings), "scope": scope, "settings": settings,
-		"secret_fields": fields, "has_secrets": has, "secret_version": secretVersion}
+	out := map[string]any{"id": id, "type": typ, "label": partLabel(typ, settings), "scope": scope, "settings": settings,
+		"secret_fields": fields, "secrets_needed": emptyIfNil(partSecretsNeeded(typ, settings)), "has_secrets": has,
+		"secret_version": secretVersion, "credentials_refused": nil}
+	if typ == "certificates" {
+		out["details"] = map[string]any{"certificates": certificateDetails(settings)}
+	}
+	if len(refused) > 0 {
+		out["credentials_refused"] = refused
+	}
+	return out
 }
 
 // shapeCfgRow turns a selected row into its API shape.
@@ -133,12 +145,13 @@ func shapeCfgRow(row map[string]any, uses map[int64][]cfgUse) {
 		Settings      json.RawMessage `json:"settings"`
 		SecretVersion int             `json:"secret_version"`
 		SecretsStored bool            `json:"secrets_stored"`
+		Refused       map[string]any  `json:"refused"`
 	}
 	_ = json.Unmarshal([]byte(text), &stored)
 	parts := []map[string]any{}
 	types := []string{}
 	for _, p := range stored {
-		parts = append(parts, shapePart(p.ID, p.Type, decodeSettings(p.Settings), p.SecretVersion, p.SecretsStored))
+		parts = append(parts, shapePart(p.ID, p.Type, decodeSettings(p.Settings), p.SecretVersion, p.SecretsStored, p.Refused))
 		if !slices.Contains(types, p.Type) {
 			types = append(types, p.Type)
 		}
@@ -549,8 +562,9 @@ func applyParts(cur []cfgPart, in []cfgPartInput) ([]cfgPart, error) {
 				return nil, httpx.BadRequest(at + "." + err.Error())
 			}
 		}
-		// A Wi-Fi network that became open keeps no password.
-		if p.Type == "wifi" && p.Settings["security"] == "open" {
+		// A part whose settings use no secret keeps none (a Wi-Fi network that became open or enterprise, a VPN
+		// connection that is no longer L2TP).
+		if len(partSecretsNeeded(p.Type, p.Settings)) == 0 {
 			next = map[string]string{}
 		}
 		if !mapsEqual(p.Secrets, next) {
@@ -570,13 +584,17 @@ func applyParts(cur []cfgPart, in []cfgPartInput) ([]cfgPart, error) {
 		} else if !ok {
 			firstOf[p.Type] = i
 		}
-		for _, k := range conflictKeys(p.Type, p.Settings) {
+		// Keys that hold the part's id never meet another part's; new parts have no id yet, so their place stands in.
+		for _, k := range partKeys(int64(-1-i), p.Type, p.Settings) {
 			lk := strings.ToLower(k)
 			if j, ok := claimed[lk]; ok {
 				return nil, httpx.BadRequest(fmt.Sprintf("parts[%d] (%s) and parts[%d] (%s) both set %s", j, out[j].label(), i, p.label(), k))
 			}
 			claimed[lk] = i
 		}
+	}
+	if err := checkEnterpriseRoots(out); err != nil {
+		return nil, httpx.BadRequest(err.Error())
 	}
 	size := 0
 	for i := range out {
@@ -670,8 +688,13 @@ func (m *module) saveParts(ctx context.Context, tx pgx.Tx, id int64, parts []cfg
 		}
 		b, _ := json.Marshal(p.Settings)
 		if p.ID > 0 {
+			// A new secret ends a domain's refusal of the old one (16.33).
 			if _, err := tx.Exec(ctx, `update configuration_parts set position = $3, settings = $4::text::jsonb,
-					secrets_enc = case when $5 then $6 else secrets_enc end, secret_version = $7, updated_at = now()
+					secrets_enc = case when $5 then $6 else secrets_enc end, secret_version = $7,
+					refused_secret_version = case when $5 then null else refused_secret_version end,
+					refused_device_id = case when $5 then null else refused_device_id end,
+					refused_at = case when $5 then null else refused_at end,
+					refused_detail = case when $5 then '' else refused_detail end, updated_at = now()
 				where id = $1 and configuration_id = $2`, p.ID, id, i, string(b), p.SecretChanged, enc, p.SecretVersion); err != nil {
 				return err
 			}

@@ -2,16 +2,22 @@
 // and a workstation taskbar for every client, and "Harborview clinic PCs": two clinic networks plus a taskbar that wins
 // over the general one on clinical PCs. The policies that apply them are in rmm.ts (Windows workstations, Clinical
 // workstations). Part states are made up from each device so they stay the same on every visit: one failure, users
-// waiting to sign in, an overridden part, a contested browser setting, and desktops without a Wi-Fi adapter.
+// waiting to sign in, an overridden part, a contested browser setting, and desktops without a Wi-Fi adapter. "Bluewater
+// workstation setup" has the stage 3 sections: domain join (whose password the domain refused on one device), naming,
+// a rotating local admin password (adminPasswords below), groups, drives, printers, a root certificate with enterprise
+// Wi-Fi, VPN, firewall rules, OneDrive, Office, and Remote Desktop.
 
-import { devices, type DemoDevice } from "./base";
+import { deviceByName, devices, type DemoDevice } from "./base";
 import { configurationsOf, policiesListing } from "./rmm";
 import { DemoError, daysAgo, get, hoursAgo, minutesAgo, newId, notSaved, on, type Ctx } from "../server";
 
 type PartType =
   | "wifi" | "browser" | "taskbar" | "explorer" | "wallpaper" | "time" | "power" | "screen_lock" | "local_accounts" | "password_policy"
-  | "hardening" | "restrictions" | "features_services" | "registry" | "script";
-type Part = { id: number; type: PartType; settings: Record<string, any>; has_password: boolean; secret_version: number };
+  | "hardening" | "restrictions" | "features_services" | "registry" | "script"
+  | "domain_join" | "device_name" | "admin_password" | "local_groups" | "mapped_drives" | "printers" | "certificates" | "firewall_rules" | "vpn"
+  | "onedrive" | "remote_desktop" | "office";
+/** `has_password`: the part's one secret is stored (a Wi-Fi password, a join password, an L2TP pre-shared key). */
+type Part = { id: number; type: PartType; settings: Record<string, any>; has_password: boolean; secret_version: number; refused?: { device_id: number; at: string; detail: string } | null };
 type Rec = {
   id: number; name: string; description: string; all_clients: boolean; client_ids: number[];
   device_class: "workstation" | "server" | "all"; parts: Part[]; revision: number;
@@ -25,9 +31,18 @@ const WORKGROUP_WARNING = "This device is not domain-joined or managed, so Chrom
 const TYPES: PartType[] = [
   "wifi", "browser", "taskbar", "explorer", "wallpaper", "time", "power", "screen_lock", "local_accounts", "password_policy",
   "hardening", "restrictions", "features_services", "registry", "script",
+  "domain_join", "device_name", "admin_password", "local_groups", "mapped_drives", "printers", "certificates", "firewall_rules", "vpn",
+  "onedrive", "remote_desktop", "office",
 ];
-const MULTIPLE = new Set<PartType>(["wifi", "registry", "script"]);
+const MULTIPLE = new Set<PartType>(["wifi", "registry", "script", "local_groups", "mapped_drives", "printers", "certificates", "firewall_rules", "vpn"]);
+/** The secret a part needs by its settings ("" for none). */
+const secretOf = (type: string, s: Record<string, any>) =>
+  type === "wifi" ? (s.security === "open" || String(s.security).endsWith("_enterprise") ? "" : "password") : type === "domain_join" ? "password" : type === "vpn" ? (s.tunnel === "l2tp" ? "psk" : "") : "";
+const secretField = (type: string) => (type === "wifi" || type === "domain_join" ? "password" : type === "vpn" ? "psk" : "");
 const LABELS: Record<string, string> = {
+  domain_join: "Domain join", device_name: "Device name", admin_password: "Local admin password", onedrive: "OneDrive", office: "Office security",
+  remote_desktop: "Remote Desktop", local_groups: "Local groups", mapped_drives: "Mapped drives", printers: "Printers", certificates: "Certificates",
+  firewall_rules: "Firewall rules",
   browser: "Chrome and Edge", taskbar: "Taskbar and Start", explorer: "File Explorer", wallpaper: "Wallpaper and lock screen", time: "Time and time zone",
   power: "Power and sleep", screen_lock: "Screen lock and sign-in", local_accounts: "Local accounts", password_policy: "Password and lockout policy",
   hardening: "Security hardening", restrictions: "Restrictions and privacy", features_services: "Features and services",
@@ -53,6 +68,33 @@ const acme: Record<string, Record<string, any>> = {
     detect: "# BitLocker is on for drive C:\nif ((Get-BitLockerVolume -MountPoint C:).ProtectionStatus -eq 'On') { exit 0 } else { exit 1 }\n",
   },
 };
+
+// A fictional root (its key was never kept), valid until 2046.
+const ACME_ROOT = "-----BEGIN CERTIFICATE-----\nMIIDaTCCAlGgAwIBAgIUH1kRUeMzdRe48UGxkWtI/xicelgwDQYJKoZIhvcNAQEL\nBQAwPDELMAkGA1UEBhMCVVMxETAPBgNVBAoMCEFjbWUgTHRkMRowGAYDVQQDDBFB\nY21lIFJvb3QgQ0EgMjAyNjAeFw0yNjEyMjExNTU0NDlaFw00NjEyMTYxNTU0NDla\nMDwxCzAJBgNVBAYTAlVTMREwDwYDVQQKDAhBY21lIEx0ZDEaMBgGA1UEAwwRQWNt\nZSBSb290IENBIDIwMjYwggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQDP\nuXFeiw1rb9hk8j0gf020ahB39+iLdJs7tcFYECwc7hAo4cfqaPLaNjuRFPOd8wUN\nXGZmNz9JOPV4dpJuED0kHJEIPiFS4giFntOmcg+wbkYuo2Jmsap9By5kytUFRu3s\nwfmjKMp1x8LOUzjG8TrWAPKIylsQ7699LtV5o/yc7XeE2NbE5MX6FXUpjfj9X7da\niHUZVberzKluxn0TTc2wwkMVUqoykYi1Q1bH4ZwpGMN6EpGOCAjsCFTD8pd0qTN6\nlBL/oUHP+9EzOiZDVlYTHiGvP+ql7IysIi+iAL835qbxupCZWjGsEUvUfToREkwQ\n+IGAZtT6nb3IZxXS+SSHAgMBAAGjYzBhMB0GA1UdDgQWBBSxZHzeLQodfMtdCnc1\n0kJZIEI7ajAfBgNVHSMEGDAWgBSxZHzeLQodfMtdCnc10kJZIEI7ajAPBgNVHRMB\nAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIBBjANBgkqhkiG9w0BAQsFAAOCAQEAv72D\nFtKpvEqhXKSWaji9Xup9HnhioAwNK0J5KgqxbwZz7aSjfVL04b9NOfY0qD3dFdJb\nbR/p+xJyWkViIKeb4nyQkzBWlYZjh+hx7MK/dUoglqiFJjfMK1HRg8k4Vmuebdkb\neSRMsUCo3vT0Op5Yl8VG0BctF9xc2w3eO6VPwO44ITRoUJkArqYjze/iQGZuBCx+\nfA3XTDEzBDRun1CEL13k6DJ8vKaZRL2qlBzP7Ra3QLxj4JM0gc8+uMC+idzujxI1\nc9L0ZLfTJ6PjY1fRM/ld1+hjqTInJet8637QJ3HV4+7A9DhJ/hHpAXBd12N2sVhw\n6Av0Zsy6nePb/mtdrw==\n-----END CERTIFICATE-----\n";
+const ACME_ROOT_THUMB = "4dc2dd44d256839b85dff2e718a1c611e321e9eb";
+
+/** Bluewater's workstation setup: the stage 3 sections. */
+const setup: [PartType, Record<string, any>][] = [
+  ["certificates", { certificates: [{ store: "root", name: "Acme Root CA 2026", data: ACME_ROOT }] }],
+  ["wifi", {
+    ssid: "BWL-Corp", security: "wpa2_enterprise", auto_connect: true, hidden: false,
+    eap: { method: "peap_mschapv2", authentication: "machine_or_user", credentials: "windows_sign_in", server_names: ["nps01.bwl.local"], trusted_root_thumbprints: [ACME_ROOT_THUMB] },
+  }],
+  ["vpn", { name: "Bluewater VPN", server: "vpn.bluewater-logistics.example", tunnel: "ikev2", authentication: "eap_mschapv2", split_tunneling: true, routes: ["10.30.0.0/16"], dns_suffix: "bwl.local", remember_credentials: true, replace_existing: false }],
+  ["firewall_rules", { rules: [
+    { name: "Dispatch console", direction: "in", action: "allow", protocol: "tcp", local_ports: ["8443"], remote_addresses: ["local_subnet"], program: "%ProgramFiles%\\Dispatch\\console.exe", profiles: ["domain", "private"], enabled: true },
+    { name: "No SMB to the internet", direction: "out", action: "block", protocol: "tcp", remote_ports: ["445"], remote_addresses: ["internet"], profiles: ["domain", "private", "public"], enabled: true },
+  ] }],
+  ["onedrive", { tenant_id: "6f1c2a9e-4b7d-4e2a-9c15-3d8e0b7a5f21", folder_backup: { folders: ["desktop", "documents"], notify: true, block_opt_out: false }, files_on_demand: true }],
+  ["office", { apps: ["word", "excel", "powerpoint"], block_internet_macros: true, vba_warnings: "disable_with_notification", protected_view: { internet_files: true, attachments: true }, update_channel: "monthly_enterprise", skip_admins: false }],
+  ["mapped_drives", { skip_admins: false, drives: [{ letter: "S", path: "\\\\BWL-FS01\\shared", label: "Shared", mode: "enforce" }, { letter: "H", path: "\\\\BWL-FS01\\home$\\%USERNAME%", label: "Home", mode: "once" }] }],
+  ["printers", { shared: [{ path: "\\\\BWL-FS01\\Warehouse" }], tcpip: [{ name: "Dispatch office", address: "10.30.40.60", protocol: "raw", port: 9100, driver: "pcl6", location: "Dispatch" }], default_printer: { printer: "Dispatch office", skip_admins: false } }],
+  ["domain_join", { domain: "bwl.local", username: "BWL\\svc-join", ou: "OU=Workstations,OU=Bluewater,DC=bwl,DC=local", reuse_existing_account: false, restart: { mode: "when_idle" } }],
+  ["device_name", { pattern: "{client}-{serial:6}", restart: { mode: "at_time", time: "02:00" } }],
+  ["admin_password", { account: "named", name: "itkj-admin", take_over_existing: false, every_days: 30, length: 24 }],
+  ["local_groups", { groups: [{ group: "administrators", add: ["BWL\\IT Admins"], remove: [] }, { group: "remote_desktop_users", add: ["BWL\\Dispatch"] }] }],
+  ["remote_desktop", { enabled: true, nla_required: true, firewall: true }],
+];
 
 const browserSettings = {
   browsers: ["chrome", "edge"],
@@ -124,6 +166,13 @@ const records: Rec[] = [
       .map((type, i) => ({ id: 51 + i, type, settings: acme[type]!, has_password: false, secret_version: 0 })),
     revision: 1, created_at: daysAgo(15), created_by_name: "Priya Shah", updated_at: daysAgo(15), updated_by_name: "Priya Shah",
   },
+  {
+    id: 6, name: "Bluewater workstation setup", description: "New and existing Bluewater PCs: the domain, the naming scheme, a rotating admin password, the corporate network, drives, and printers.",
+    all_clients: false, client_ids: [3], device_class: "workstation",
+    parts: setup.map(([type, settings], i) => ({ id: 160 + i, type, settings, has_password: type === "domain_join", secret_version: type === "domain_join" ? 2 : 0,
+      refused: type === "domain_join" ? { device_id: deviceByName("BWL-WS-101")?.id ?? 0, at: hoursAgo(3), detail: "the user name or password is incorrect (1326)" } : null })),
+    revision: 2, created_at: daysAgo(6), created_by_name: "Priya Shah", updated_at: daysAgo(2), updated_by_name: "Priya Shah",
+  },
 ];
 
 const rp = (id: number, type: PartType, settings: Record<string, any>, secret_changed = false): RevisionPart => ({ id, type, settings, secret_changed });
@@ -139,6 +188,10 @@ const revisions = new Map<number, Revision[]>([
     { revision: 1, parts: [rp(21, "browser", browserSettingsChromeOnly)], note: null, changed_at: daysAgo(30), changed_by_name: "Alex Morgan" },
   ]],
   [3, [{ revision: 1, parts: [rp(31, "taskbar", records[2]!.parts[0]!.settings)], note: null, changed_at: daysAgo(18), changed_by_name: "Marcus Lee" }]],
+  [6, [
+    { revision: 2, parts: records[5]!.parts.map((p) => ({ id: p.id, type: p.type, settings: p.settings, secret_changed: p.type === "domain_join" })), note: "New join account password", changed_at: daysAgo(2), changed_by_name: "Priya Shah" },
+    { revision: 1, parts: records[5]!.parts.map((p) => ({ id: p.id, type: p.type, settings: p.settings, secret_changed: p.type === "domain_join" })), note: null, changed_at: daysAgo(6), changed_by_name: "Priya Shah" },
+  ]],
   [5, [{ revision: 1, parts: records[4]!.parts.map((p) => ({ id: p.id, type: p.type, settings: p.settings, secret_changed: false })), note: null, changed_at: daysAgo(15), changed_by_name: "Priya Shah" }]],
   [4, [
     { revision: 3, parts: [rp(41, "wifi", clinic), rp(42, "wifi", imaging), rp(43, "taskbar", clinicTaskbar)], note: "Enforce the taskbar: staff kept moving Start", changed_at: daysAgo(3), changed_by_name: "Jordan Ellis" },
@@ -156,6 +209,8 @@ const revisions = new Map<number, Revision[]>([
 const isServer = (d: DemoDevice) => d.role === "server";
 function partLabel(p: { type: string; settings: Record<string, any> }): string {
   if (p.type === "wifi") return String(p.settings.ssid);
+  if (p.type === "vpn") return String(p.settings.name);
+  if (p.type === "admin_password") return p.settings.account === "builtin" ? "Built-in Administrator" : String(p.settings.name);
   if (p.type === "registry") return `${p.settings.hive === "user" ? "HKCU" : "HKLM"}\\${p.settings.values?.[0]?.path ?? ""}`;
   if (p.type === "script") return String(p.settings.detect ?? "").split("\n")[0]!.replace(/^#\s*/, "") || "Check and fix script";
   return LABELS[p.type] ?? p.type;
@@ -167,6 +222,16 @@ function keysOf(p: Part): string[] {
   if (p.type === "taskbar" || p.type === "explorer") return Object.keys(p.settings.values ?? {}).map((k) => `${p.type}:${k}`);
   if (p.type === "registry") return (p.settings.values as { path: string; name: string }[]).map((v) => `registry:${p.settings.hive === "user" ? "hku" : "hklm"}:${v.path}|${v.name}`.toLowerCase());
   if (p.type === "script") return [`script:${p.id}`];
+  if (p.type === "domain_join") return ["domain:join"];
+  if (p.type === "device_name") return ["device:name"];
+  if (p.type === "admin_password") return [`accounts:${p.settings.account === "builtin" ? "administrator" : String(p.settings.name).toLowerCase()}.password`];
+  if (p.type === "certificates") return [`cert:root:${ACME_ROOT_THUMB}`];
+  if (p.type === "vpn") return [`vpn:${String(p.settings.name).toLowerCase()}`];
+  if (p.type === "firewall_rules") return [];
+  if (p.type === "local_groups") return (p.settings.groups as { group: string; add?: string[]; remove?: string[] }[]).flatMap((g) => [...(g.add ?? []), ...(g.remove ?? [])].map((m) => `group:${g.group}:${m}`.toLowerCase()));
+  if (p.type === "mapped_drives") return (p.settings.drives as { letter: string }[]).map((x) => `drive:${x.letter.toLowerCase()}`);
+  if (p.type === "printers") return [...(p.settings.tcpip ?? []).map((x: { name: string }) => `printer:${x.name.toLowerCase()}`), ...(p.settings.shared ?? []).map((x: { path: string }) => `printer:${x.path.toLowerCase()}`)];
+  if (p.type === "office" || p.type === "onedrive" || p.type === "remote_desktop") return Object.keys(p.settings).filter((k) => !["skip_admins", "apps", "tenant_id"].includes(k)).map((k) => `${p.type}:${k}`);
   if (p.type === "features_services") return [...(p.settings.features ?? []).map((f: any) => `feature:${f.name.toLowerCase()}`), ...(p.settings.services ?? []).map((x: any) => `service:${x.name.toLowerCase()}`)];
   if (p.type !== "browser") return Object.keys(p.settings).filter((k) => !["skip_admins", "on_domain"].includes(k)).map((k) => `${p.type}:${k}`);
   const all = p.settings.browsers as string[];
@@ -211,7 +276,7 @@ function partState(d: DemoDevice, rec: Rec, part: Part, allSkipped: boolean, ind
   if (allSkipped) return { ...base, state: "overridden", applied_at: null, checked_at: null, detail: "A stronger configuration sets everything this part sets." };
   if (!d.online) return { ...base, state: "pending", detail: "The device is offline; it applies the current revision when it reconnects.", checked_at: hoursAgo(26) };
   if (part.type === "wifi") {
-    if (d.device_type !== "laptop" && rec.id === 1) return { ...base, state: "not_applicable", detail: "This device has no Wi-Fi adapter." };
+    if (d.device_type !== "laptop" && (rec.id === 1 || rec.id === 6)) return { ...base, state: "not_applicable", detail: "This device has no Wi-Fi adapter." };
     if (part.id === 41 && index === 1) {
       return { ...base, state: "failed", detail: "The Wi-Fi adapter does not support WPA3-Personal (Intel Dual Band Wireless-AC 8265). Choose WPA2-Personal, or replace the adapter.", applied_at: null };
     }
@@ -244,12 +309,35 @@ function partState(d: DemoDevice, rec: Rec, part: Part, allSkipped: boolean, ind
     if (d.id % 6 === 3) return { ...base, state: "failed", detail: "not compliant. Output: BitLocker is off for C: (ProtectionStatus Off)" };
     return { ...base, state: "applied", detail: "Compliant" };
   }
+  if (part.type === "domain_join") {
+    if (d.id === refusedDevice()?.id) return { ...base, state: "failed", detail: "The domain refused the join account's sign-in: the user name or password is incorrect (1326). Tried again in 1 hour.", applied_at: null, keys: [{ key: "domain:join", state: "failed", detail: "credentials refused" }] };
+    if (d.id % 7 === 2) return { ...base, state: "waiting_network", detail: "No domain controller for bwl.local found through DNS; DNS servers in use: 192.168.1.1. Tried again every 15 minutes.", applied_at: null };
+    return { ...base, state: "applied", detail: "Joined to bwl.local" };
+  }
+  if (part.type === "device_name") {
+    if (d.id % 4 === 1) return { ...base, state: "waiting_restart", detail: `Renamed to BWL-${d.serial.slice(-6).toUpperCase()}; restarts at 02:00.` };
+    return { ...base, state: "applied" };
+  }
+  if (part.type === "admin_password") {
+    const age = (d.id % 20) + 1;
+    return {
+      ...base, state: "applied",
+      rotation: { account: `${d.hostname}\\itkj-admin`, sid: `S-1-5-21-3141592653-589793238-462643383-${1300 + d.id}`, rotated_at: daysAgo(age), due_at: daysAgo(age - 30) },
+    };
+  }
+  if (part.type === "vpn" && d.device_type === "laptop" && d.id % 2 === 0) {
+    return { ...base, state: "waiting_network", detail: "Bluewater VPN is connected; it is changed once it disconnects." };
+  }
+  if (part.type === "onedrive") return { ...base, state: "applied", warnings: d.id % 3 === 0 ? ["OneDrive is not installed here; these settings take effect once it is."] : [] };
+  if (part.type === "printers") {
+    return { ...base, state: "applied", warnings: ["The driver for \\\\BWL-FS01\\Warehouse could not be installed in advance; users who are not administrators may be asked for an administrator's sign-in when it is first used."].slice(0, d.id % 2) };
+  }
   if (part.type === "wallpaper" && d.id % 5 === 1) {
     return { ...base, state: "waiting_download", detail: "Downloading acme-lock.jpg (2.1 MB) from the library.", applied_at: null };
   }
-  if (part.type !== "taskbar" && part.type !== "explorer" && part.type !== "wallpaper") return { ...base, state: "applied" };
+  if (!["taskbar", "explorer", "wallpaper", "mapped_drives", "office"].includes(part.type)) return { ...base, state: "applied" };
   // Taskbar, File Explorer, and the desktop background: the signed-in user has it; every third device has a second user who has not signed in since.
-  const users = [{ sid: `S-1-5-21-3141592653-589793238-462643383-${1100 + d.id}`, account: user, state: "applied", detail: "" }];
+  const users = [{ sid: `S-1-5-21-3141592653-589793238-462643383-${1100 + d.id}`, account: user, state: "applied", detail: part.type === "mapped_drives" && d.id % 5 === 0 ? "H: is mapped to \\\\nas\\old by the user; left as is" : "" }];
   if (d.id % 3 === 0) users.push({ sid: `S-1-5-21-3141592653-589793238-462643383-${1200 + d.id}`, account: `${d.hostname.slice(0, 3)}\\temp.staff`, state: "waiting_sign_in", detail: "" });
   const waiting = users.some((u) => u.state === "waiting_sign_in");
   const drift = part.id === 43 && d.id % 2 === 0;
@@ -260,7 +348,7 @@ function partState(d: DemoDevice, rec: Rec, part: Part, allSkipped: boolean, ind
   };
 }
 
-const ORDER = ["failed", "unsupported", "waiting_secret", "waiting_download", "waiting_restart", "pending", "removing", "waiting_sign_in", "applied", "overridden", "not_applicable"];
+const ORDER = ["failed", "unsupported", "waiting_secret", "waiting_download", "waiting_network", "waiting_restart", "pending", "removing", "waiting_sign_in", "applied", "overridden", "not_applicable"];
 const worst = (states: string[]) => states.reduce((a, b) => (ORDER.indexOf(b) < ORDER.indexOf(a) ? b : a), "not_applicable");
 
 /** Every device a configuration applies to: its worst part state and a row per part. */
@@ -283,12 +371,24 @@ function deviceRows(r: Rec) {
   return rows;
 }
 
-const group = (s: string) => (s === "applied" ? "applied" : s === "failed" ? "failed" : ["pending", "waiting_sign_in", "waiting_secret", "waiting_download", "waiting_restart", "removing"].includes(s) ? "waiting" : "other");
+const group = (s: string) => (s === "applied" ? "applied" : s === "failed" ? "failed" : ["pending", "waiting_sign_in", "waiting_secret", "waiting_download", "waiting_network", "waiting_restart", "removing"].includes(s) ? "waiting" : "other");
 
-const partRow = (p: Part) => ({
-  id: p.id, type: p.type, settings: p.settings, secret_fields: p.type === "wifi" ? ["password"] : [],
-  has_secrets: p.type === "wifi" ? { password: p.has_password } : {}, secret_version: p.secret_version,
-});
+/** The device where the domain refused the join password (the first Bluewater workstation that gets the setup bundle). */
+function refusedDevice(): DemoDevice | undefined {
+  const r = records.find((x) => x.id === 6);
+  if (!r?.parts.find((p) => p.type === "domain_join")?.refused) return undefined;
+  return devices.find((d) => d.id === r.parts.find((p) => p.type === "domain_join")!.refused!.device_id);
+}
+
+const partRow = (p: Part) => {
+  const field = secretField(p.type);
+  const refusedOn = p.refused ? devices.find((d) => d.id === p.refused!.device_id) : undefined;
+  return {
+    id: p.id, type: p.type, label: partLabel(p), settings: p.settings, secret_fields: field ? [field] : [], has_secrets: field ? { [field]: p.has_password } : {},
+    secret_version: p.secret_version,
+    credentials_refused: p.refused ? { secret_version: p.secret_version, at: p.refused.at, detail: p.refused.detail, device: refusedOn ? { id: refusedOn.id, name: refusedOn.hostname } : null } : null,
+  };
+};
 
 function row(r: Rec, clientId?: number | null) {
   const counts = { applied: 0, waiting: 0, failed: 0, other: 0 };
@@ -310,7 +410,7 @@ const recOf = (id: string) => {
 
 /** The parts list of a POST or PATCH, checked as the server does, built on the stored parts it names by id. */
 function partsOf(body: Record<string, any>, current: Part[]): { parts: Part[]; secretChanged: Set<number> } {
-  const list = body.parts as { id?: number; type: PartType; settings: Record<string, any>; secrets?: { password?: string } }[] | undefined;
+  const list = body.parts as { id?: number; type: PartType; settings: Record<string, any>; secrets?: Record<string, string> }[] | undefined;
   if (!Array.isArray(list) || list.length === 0) throw new DemoError(400, "parts: add at least one part", "bad_request");
   if (list.length > 50) throw new DemoError(400, "parts: at most 50", "bad_request");
   const secretChanged = new Set<number>();
@@ -326,15 +426,19 @@ function partsOf(body: Record<string, any>, current: Part[]): { parts: Part[]; s
       if (ssids.has(k)) throw new DemoError(400, `parts: two Wi-Fi networks are named ${p.settings.ssid}`, "bad_request");
       ssids.add(k);
     }
+    if (p.type === "wifi" && String(p.settings?.security).endsWith("_enterprise") && !p.settings.eap?.roots_on_devices) {
+      const roots = list.filter((x) => x.type === "certificates").flatMap((x) => (x.settings?.certificates ?? []).filter((c: { store: string }) => c.store === "root"));
+      if (!roots.length) throw new DemoError(400, `parts: ${p.settings.ssid}: settings.eap.trusted_root_thumbprints: add each root in a certificates part of this configuration, or set roots_on_devices`, "invalid");
+    }
     const old = p.id ? current.find((x) => x.id === p.id) : undefined;
     if (p.id && !old) throw new DemoError(400, `parts: part ${p.id} is not in this configuration`, "bad_request");
     if (old && old.type !== p.type) throw new DemoError(400, "parts: the type of a part cannot change", "bad_request");
     const part: Part = old ? { ...old, settings: p.settings } : { id: newId(), type: p.type, settings: p.settings, has_password: false, secret_version: 0 };
-    if (p.type === "wifi") {
-      if (p.settings.security === "open") part.has_password = false;
-      else if (p.secrets?.password) { part.has_password = true; part.secret_version++; secretChanged.add(part.id); }
-      else if (!part.has_password) throw new DemoError(400, `parts: ${p.settings.ssid}: secrets.password: required`, "invalid");
-    }
+    const need = secretOf(p.type, p.settings ?? {});
+    const given = (p.secrets as Record<string, string> | undefined)?.[need];
+    if (!need) part.has_password = false;
+    else if (given) { part.has_password = true; part.secret_version++; part.refused = null; secretChanged.add(part.id); }
+    else if (!part.has_password) throw new DemoError(400, `parts: ${partLabel(p)}: secrets.${need}: required`, "invalid");
     return part;
   });
   return { parts, secretChanged };
@@ -366,7 +470,109 @@ function list(ctx: Ctx) {
 
 const snapshot = (parts: Part[], changed: Set<number>): RevisionPart[] => parts.map((p) => rp(p.id, p.type, p.settings, changed.has(p.id)));
 
+// ---------------------------------------------------------------- local administrator passwords (16.21)
+
+/** A fictional password, the same for a device and rotation on every visit. */
+function fakePassword(seed: number): string {
+  const sets = ["ABCDEFGHJKLMNPQRSTUVWXYZ", "abcdefghijkmnopqrstuvwxyz", "23456789", "!#%+-=?@_"];
+  let a = (seed * 2654435761) >>> 0;
+  // mulberry32: small and evenly spread, enough for made-up passwords.
+  const next = () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return (t ^ (t >>> 14)) >>> 0;
+  };
+  let out = "";
+  for (let i = 0; i < 24; i++) {
+    const set = sets[i < 4 ? i : next() % 4]!;
+    out += set[next() % set.length];
+  }
+  return out;
+}
+
+function adminPasswords(d: DemoDevice) {
+  const hit = resolved(d).find((x) => x.parts.some((p) => p.part.type === "admin_password"));
+  if (!hit) return { items: [] as Record<string, any>[], total: 0, parts: [] as Record<string, any>[], connected: d.online };
+  const part = hit.parts.find((p) => p.part.type === "admin_password")!.part;
+  const state = deviceRows(hit.rec).find((r) => r.device_id === d.id)!.parts.find((p: { part_id: number }) => p.part_id === part.id);
+  const age = (d.id % 20) + 1;
+  const sid = `S-1-5-21-3141592653-589793238-462643383-${1300 + d.id}`;
+  const base = { part_id: part.id, configuration_id: hit.rec.id, configuration_name: hit.rec.name, account_name: "itkj-admin", account_sid: sid, builtin: false, rotated: true };
+  const items = [
+    { ...base, id: d.id * 10 + 1, state: "current", escrowed_at: daysAgo(age), set_at: daysAgo(age), replaced_at: null, delete_after: null },
+    // Every third device lost power between storing a new password and confirming it: either one works until the next rotation.
+    ...(d.id % 3 === 0 ? [{ ...base, id: d.id * 10 + 3, state: "unknown", escrowed_at: hoursAgo(5), set_at: null, replaced_at: null, delete_after: null }] : []),
+    { ...base, id: d.id * 10 + 2, state: "replaced", escrowed_at: daysAgo(age + 30), set_at: daysAgo(age + 30), replaced_at: daysAgo(age), delete_after: daysAgo(age - 30) },
+  ];
+  const parts = [{
+    part_id: part.id, configuration_id: hit.rec.id, configuration_name: hit.rec.name, state: state?.state ?? "pending", detail: state?.detail ?? null,
+    rotation: state?.rotation ?? null, rotated: true,
+  }];
+  return { items, total: items.length, parts, connected: d.online };
+}
+
+/** A laptop retired from Bluewater Logistics: its record was deleted, the passwords it was given are kept. */
+const REMOVED_PASSWORDS = (() => {
+  const base = {
+    device_id: null, client_id: 3, client_name: CLIENT_NAMES[3]!, device_name: "BWL-LT-188", serial: "LEBWL7K2P", part_id: 170,
+    configuration_id: 6, configuration_name: "Bluewater workstation setup", account_name: "itkj-admin",
+    account_sid: "S-1-5-21-3141592653-589793238-462643383-1488", builtin: false, device_exists: false, device_online: null,
+  };
+  return [
+    { ...base, id: 9881, state: "current", escrowed_at: daysAgo(52), set_at: daysAgo(52), replaced_at: null, delete_after: null },
+    { ...base, id: 9880, state: "replaced", escrowed_at: daysAgo(82), set_at: daysAgo(82), replaced_at: daysAgo(52), delete_after: daysAgo(-8) },
+  ];
+})();
+
+/** `GET /rmm/admin-passwords`: every stored password, deleted device records included. */
+function allAdminPasswords(): Record<string, any>[] {
+  const live = devices.flatMap((d) => adminPasswords(d).items.map(({ rotated: _r, ...i }) => ({
+    ...i, device_id: d.id, client_id: d.client_id, client_name: CLIENT_NAMES[d.client_id] ?? null, device_name: d.hostname, serial: d.serial,
+    device_exists: true, device_online: d.online,
+  })));
+  return [...live, ...REMOVED_PASSWORDS];
+}
+
+const deviceOf = (id: string) => {
+  const d = devices.find((x) => String(x.id) === id);
+  if (!d) throw new DemoError(404, "device not found", "not_found");
+  return d;
+};
+
 export function register() {
+  get("/rmm/devices/:id/admin-passwords", (c) => adminPasswords(deviceOf(c.params.id!)));
+  on("POST", "/rmm/devices/:id/admin-passwords/:pid/reveal", (c) => {
+    const item = adminPasswords(deviceOf(c.params.id!)).items.find((i) => String(i.id) === c.params.pid);
+    if (!item) throw new DemoError(404, "password not found", "not_found");
+    return { id: item.id, account_name: item.account_name, state: item.state, device_name: deviceOf(c.params.id!).hostname, password: fakePassword(item.id) };
+  });
+  on("POST", "/rmm/devices/:id/admin-passwords/rotate", (c) => {
+    const d = deviceOf(c.params.id!);
+    if (!d.online) throw new DemoError(409, "the device is offline; ask again once it is online", "conflict");
+    const parts = adminPasswords(d).parts;
+    if (!parts.length) throw new DemoError(409, "no local administrator password part applies to this device", "conflict");
+    return { requested: parts.map((p) => ({ part_id: p.part_id, label: "itkj-admin" })) };
+  });
+  on("DELETE", "/rmm/devices/:id/admin-passwords/:pid", () => { throw notSaved(); });
+  get("/rmm/admin-passwords", (c) => {
+    const q = c.query;
+    const text = (q.get("q") ?? "").trim().toLowerCase();
+    const rows = allAdminPasswords().filter((r) => (!q.get("client_id") || String(r.client_id) === q.get("client_id"))
+      && (!q.get("device_id") || String(r.device_id) === q.get("device_id")) && (!q.get("state") || r.state === q.get("state"))
+      && (q.get("orphaned") !== "1" || !r.device_exists)
+      && (!text || `${r.device_name} ${r.serial ?? ""} ${r.account_name} ${r.client_name ?? ""}`.toLowerCase().includes(text)));
+    const offset = Number(q.get("offset") || 0);
+    const limit = Number(q.get("limit") || 0);
+    return { items: limit ? rows.slice(offset, offset + limit) : rows.slice(offset), total: rows.length };
+  });
+  on("POST", "/rmm/admin-passwords/:pid/reveal", (c) => {
+    const item = allAdminPasswords().find((i) => String(i.id) === c.params.pid);
+    if (!item) throw new DemoError(404, "password not found", "not_found");
+    return { id: item.id, account_name: item.account_name, state: item.state, device_name: item.device_name, password: fakePassword(item.id) };
+  });
+  on("DELETE", "/rmm/admin-passwords/:pid", () => { throw notSaved(); });
   get("/rmm/configurations", list);
   get("/rmm/configurations/:id", (c) => {
     const r = recOf(c.params.id!);
@@ -428,10 +634,11 @@ export function register() {
     // longer exists comes back as a new part and cannot have a password, so a secured network refuses the restore.
     const parts = old.parts.map((p) => {
       const now = r.parts.find((x) => x.id === p.id);
-      if (p.type === "wifi" && p.settings.security !== "open" && !now?.has_password) {
-        throw new DemoError(400, `${p.settings.ssid}: secrets.password: required (the network has no stored password)`, "invalid");
+      const need = secretOf(p.type, p.settings);
+      if (need && !now?.has_password) {
+        throw new DemoError(400, `${partLabel(p)}: secrets.${need}: required (no ${need === "psk" ? "pre-shared key" : "password"} is stored)`, "invalid");
       }
-      return now ? { ...now, settings: p.settings, has_password: p.type === "wifi" && p.settings.security !== "open" && now.has_password } : { id: newId(), type: p.type, settings: p.settings, has_password: false, secret_version: 0 };
+      return now ? { ...now, settings: p.settings, has_password: !!need && now.has_password } : { id: newId(), type: p.type, settings: p.settings, has_password: false, secret_version: 0 };
     });
     r.parts = parts;
     r.revision++;

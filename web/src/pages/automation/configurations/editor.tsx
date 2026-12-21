@@ -1,13 +1,15 @@
 // The bundle editor: name and description on top, then a section per part type on the left (like the policy editor),
 // each "Not configured" until a part is added, and "Where it applies" last. The sections come from CONFIG_TYPES and
 // PART_DEFS, so a new part type shows up here without changes to this file.
-import { MapPin, Plus, Trash2 } from "lucide-react";
+import { MapPin, Plus, ShieldAlert, Trash2 } from "lucide-react";
 import { Button, Card, cx, IconButton, Select } from "@/components/ui";
-import { CONFIG_GROUPS, CONFIG_TYPE_ORDER, CONFIG_TYPES, DEVICE_CLASS_LABEL, MAX_PARTS, type ConfigType, type Configuration } from "@/lib/configurations";
-import { plural } from "@/lib/format";
+import {
+  CONFIG_GROUPS, CONFIG_TYPE_ORDER, CONFIG_TYPES, DEVICE_CLASS_LABEL, MAX_PARTS, type ConfigType, type Configuration, type CredentialsRefused,
+} from "@/lib/configurations";
+import { plural, timeAgo } from "@/lib/format";
 import { useMode } from "@/lib/scope";
 import { PanelHeader } from "../policy/frame";
-import { NameFields, newPart, PART_DEFS, WhereFields, type BundleReach, type ConfigForm, type FormProblems, type PartDraft, type SetForm } from "./forms";
+import { bundleRoots, NameFields, newPart, PART_DEFS, WhereFields, type BundleReach, type ConfigForm, type FormProblems, type PartDraft, type SetForm } from "./forms";
 
 export const WHERE = "where";
 export type EditorSection = ConfigType | typeof WHERE;
@@ -19,14 +21,43 @@ export function pickSection(asked: string | null, f: ConfigForm): EditorSection 
 }
 
 /** "Wi-Fi network", "registry values": a part type's label inside a sentence. */
-const noun = (t: ConfigType) => (t === "wifi" ? "Wi-Fi network" : t === "registry" ? "registry values" : t === "script" ? "check and fix script" : CONFIG_TYPES[t].label);
+const NOUN: Partial<Record<ConfigType, string>> = {
+  wifi: "Wi-Fi network", registry: "registry values", script: "check and fix script", vpn: "VPN connection", firewall_rules: "set of firewall rules",
+  local_groups: "set of groups", mapped_drives: "set of drives", printers: "set of printers", certificates: "set of certificates",
+};
+const noun = (t: ConfigType) => NOUN[t] ?? CONFIG_TYPES[t].label;
 
-const PART_NOUN: Partial<Record<ConfigType, string>> = { wifi: "network", registry: "set of values", script: "script" };
+const PART_NOUN: Partial<Record<ConfigType, string>> = {
+  wifi: "network", registry: "set of values", script: "script", vpn: "connection", firewall_rules: "set of rules", local_groups: "set of groups",
+  mapped_drives: "set of drives", printers: "set of printers", certificates: "set of certificates",
+};
+const plurals = (one: string) => (one.startsWith("set of ") ? one.replace("set of ", "sets of ") : `${one}s`);
 function statusOf(t: ConfigType, n: number): string {
   if (!n) return "Not configured";
   if (!CONFIG_TYPES[t].multiple) return "Configured";
   const one = PART_NOUN[t] ?? "part";
-  return n === 1 ? `1 ${one}` : `${n} ${one === "set of values" ? "sets of values" : `${one}s`}`;
+  return n === 1 ? `1 ${one}` : `${n} ${plurals(one)}`;
+}
+
+/** The domain refused the stored join password: devices get it no more until a new one is saved. */
+export function refusedText(r: CredentialsRefused): string {
+  return `The domain refused this password on ${r.device?.name ?? "a device"}; set a new password to try again.`;
+}
+
+function RefusedNote({ part }: { part: PartDraft }) {
+  // A new password typed in clears it on save.
+  if (!part.refused || part.draft?.password) return null;
+  return (
+    <div className="mb-3 flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-[13px] text-red-900">
+      <ShieldAlert className="mt-0.5 size-4 shrink-0" aria-hidden />
+      <div>
+        <p className="font-medium">{refusedText(part.refused)}</p>
+        <p className="text-[12.5px] text-red-800">
+          No other device tries it, so the account is not locked out. {part.refused.detail ? `${part.refused.detail} · ` : ""}{timeAgo(part.refused.at)}
+        </p>
+      </div>
+    </div>
+  );
 }
 
 function PartCard({ part, title, canEdit, problems, bundle, onChange, onRemove }: {
@@ -44,6 +75,7 @@ function PartCard({ part, title, canEdit, problems, bundle, onChange, onRemove }
           </div>
         )}
         {problems.conflict && <p className="mb-3 text-[13px] text-red-600">{problems.conflict}</p>}
+        <RefusedNote part={part} />
         <def.Fields draft={part.draft} stored={part.stored} problems={problems} bundle={bundle} set={(fn: (d: any) => any) => onChange({ ...part, draft: fn(part.draft) })} />
       </Card>
     );
@@ -70,6 +102,20 @@ const UNDO_NOTE: Partial<Record<ConfigType, string>> = {
   local_accounts: ". A new name for the Administrator stays.",
   features_services: ", and services that were running before are started again.",
   script: "",
+  local_groups: ", and members it added are taken out. Members it removed are not added back.",
+  mapped_drives: ", and drives it mapped are disconnected.",
+  printers: ", and printers it added are removed. The default printer stays.",
+  certificates: ", and certificates the agent added are deleted.",
+  firewall_rules: ", and its rules are deleted.",
+  vpn: ", and connections it created are removed.",
+  onedrive: ". Folders already moved to OneDrive stay there.",
+  remote_desktop: ", and each firewall rule goes back to how it was.",
+};
+/** Types whose removal changes nothing on devices, with what stays. */
+const NO_UNDO: Partial<Record<ConfigType, string>> = {
+  domain_join: "Removing a saved part changes nothing on devices: joined devices stay in the domain.",
+  device_name: "Removing a saved part changes nothing on devices: they keep their names.",
+  admin_password: "Removing a saved part stops the rotation: the account stays, with its last password kept here.",
 };
 
 function TypePanel({ type, form, set, problems, canEdit, bundle }: {
@@ -105,7 +151,7 @@ function TypePanel({ type, form, set, problems, canEdit, bundle }: {
           {canEdit && meta.multiple && <Button icon={Plus} disabled={full} onClick={add}>Add {noun(type)}</Button>}
           {mine.some((p) => p.id) && canEdit && UNDO_NOTE[type] !== "" && (
             <p className="text-[12.5px] text-ink-500">
-              Devices undo a saved part you remove once you save: values go back to what they were{UNDO_NOTE[type] ?? "."}
+              {NO_UNDO[type] ?? `Devices undo a saved part you remove once you save: values go back to what they were${UNDO_NOTE[type] ?? "."}`}
             </p>
           )}
         </div>
@@ -185,7 +231,7 @@ export function BundleEditor({ form, set, problems, editing, canEdit, section, o
             </div>
           ) : (
             <TypePanel type={section} form={form} set={set} problems={problems} canEdit={canEdit}
-              bundle={{ all_clients: single || form.all_clients, client_ids: form.client_ids }} />
+              bundle={{ all_clients: single || form.all_clients, client_ids: form.client_ids, roots: bundleRoots(form) }} />
           )}
         </div>
       </div>
