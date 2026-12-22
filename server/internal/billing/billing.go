@@ -18,7 +18,10 @@ import (
 	"kajigger/internal/mail"
 )
 
-type module struct{ a *app.App }
+type module struct {
+	a    *app.App
+	gate *payGate // nil: the server's own (tests stand in for a second server)
+}
 
 // Settings is the "billing" setting. Stripe's secret (restricted) key and webhook signing secret are sealed
 // secrets ("stripe.secret_key", "stripe.webhook_secret") and are never returned.
@@ -170,9 +173,10 @@ func Mount(pub, priv chi.Router, a *app.App) {
 
 	m.mountPublicQuotes(pubMSP)
 	pubMSP.Get("/public/invoices/{key}", h(m.publicInvoice))
-	pubMSP.Post("/public/invoices/{key}/quote", h(m.publicQuote))
-	pubMSP.Post("/public/invoices/{key}/pay", h(m.publicPay))
-	pubMSP.Post("/public/invoices/{key}/sync", h(m.publicSync))
+	paying := pubMSP.With(limitPayments)
+	paying.Post("/public/invoices/{key}/quote", h(m.publicQuote))
+	paying.Post("/public/invoices/{key}/pay", h(m.publicPay))
+	paying.Post("/public/invoices/{key}/sync", h(m.publicSync))
 	// Not guarded: a payment started before a switch to single company mode is still recorded when Stripe reports it.
 	pub.Post("/stripe/webhook", m.stripeWebhook)
 }

@@ -155,13 +155,21 @@ func (m *module) loadPayable(ctx context.Context, where string, arg any) (*payab
 	return p, err
 }
 
-// checkPayable refuses payment for invoices that are not open or already have a payment in flight.
-func (m *module) checkPayable(ctx context.Context, p *payable) error {
+// open refuses payment for invoices that are not sent, or owe nothing.
+func (p *payable) open() error {
 	switch {
 	case p.Status == "draft" || p.Status == "void":
 		return httpx.NotFound("invoice")
 	case p.Status == "paid" || p.BalanceCents <= 0:
 		return httpx.Conflict("this invoice is already paid")
+	}
+	return nil
+}
+
+// checkPayable refuses payment for invoices that are not open or already have a payment in flight.
+func (m *module) checkPayable(ctx context.Context, p *payable) error {
+	if err := p.open(); err != nil {
+		return err
 	}
 	var pending bool
 	if err := m.a.DB.QueryRow(ctx, `select exists (select 1 from payments where invoice_id = $1 and status = 'pending')`, p.ID).Scan(&pending); err != nil {
@@ -351,8 +359,16 @@ var errEventClaim = errors.New("stripe event could not be claimed")
 // the event was handled: a second delivery of the same event waits for the first and then finds it done, and when
 // handling fails, the request is canceled, or the server stops midway, the claim is rolled back with it, so Stripe's
 // retry is processed instead of being answered "already processed". Handling is idempotent (a succeeded payment
-// never moves backward), so a retry after a lost commit does no harm.
+// never moves backward), so a retry after a lost commit does no harm. The claim keeps a connection while handling
+// borrows another, so only a few events run at once (paylock.go).
 func (m *module) processEvent(ctx context.Context, event *stripe.Event) error {
+	wait, cancel := context.WithTimeout(ctx, eventWait)
+	defer cancel()
+	free, err := take(wait, m.payGate().events)
+	if err != nil {
+		return errors.Join(errEventClaim, err)
+	}
+	defer free()
 	tx, err := m.a.DB.Begin(ctx)
 	if err != nil {
 		return errors.Join(errEventClaim, err)
@@ -560,24 +576,14 @@ func (m *module) refundLocked(r *http.Request, id int64, amount json.Number) (ma
 	return map[string]any{"ok": true, "refunded_cents": want}, nil
 }
 
-// withPaymentLock runs fn while holding a lock on the invoice's payments (a transaction-level advisory lock, so it
-// also holds across servers). Two attempts at once (two browser tabs, a payer and autopay) would otherwise both pass
-// the "nothing in flight" check and charge twice; the second now waits and then finds the first.
-func (m *module) withPaymentLock(ctx context.Context, invoiceID int64, fn func() error) error {
-	tx, err := m.a.DB.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback(context.WithoutCancel(ctx)) //nolint:errcheck // releases the lock
-	if _, err := tx.Exec(ctx, `select pg_advisory_xact_lock(727275, ($1 % 2147483647)::int)`, invoiceID); err != nil {
-		return err
-	}
-	return fn()
-}
-
-// chargeSaved pays an invoice's balance with the client's saved payment method (autopay).
+// chargeSaved pays an invoice's balance with the client's saved payment method (autopay). userID is the technician who
+// started it, 0 for the billing worker.
 func (m *module) chargeSaved(ctx context.Context, invoiceID int64, source string, userID int64) (out map[string]any, err error) {
-	err = m.withPaymentLock(ctx, invoiceID, func() error {
+	wait := payLockWait
+	if userID == 0 {
+		wait = workerPayWait
+	}
+	err = m.withPaymentLockWait(ctx, wait, invoiceID, func() error {
 		var e error
 		out, e = m.chargeSavedLocked(ctx, invoiceID, source, userID)
 		return e

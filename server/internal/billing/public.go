@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/jackc/pgx/v5"
 	"github.com/stripe/stripe-go/v87"
 
 	"kajigger/internal/auth"
@@ -84,10 +83,21 @@ func (m *module) publicInvoice(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
+// checkToken refuses anything that cannot be a Stripe confirmation token.
+func checkToken(tokenID string) error {
+	if !strings.HasPrefix(tokenID, "ctoken_") || len(tokenID) > 200 {
+		return httpx.BadRequest("confirmation_token is required")
+	}
+	return nil
+}
+
 // tokenCharge prices a payment for the method held in a Stripe confirmation token.
 func (m *module) tokenCharge(r *http.Request, tokenID string) (*payable, *stripe.Client, *stripe.ConfirmationToken, charge, Settings, error) {
 	ctx := r.Context()
 	var zero charge
+	if err := checkToken(tokenID); err != nil {
+		return nil, nil, nil, zero, Settings{}, err
+	}
 	p, err := m.loadPayable(ctx, "i.public_key = $1", chi.URLParam(r, "key"))
 	if err != nil {
 		return nil, nil, nil, zero, Settings{}, err
@@ -103,9 +113,6 @@ func (m *module) tokenCharge(r *http.Request, tokenID string) (*payable, *stripe
 	}
 	if err := m.checkPayable(ctx, p); err != nil {
 		return nil, nil, nil, zero, s, err
-	}
-	if !strings.HasPrefix(tokenID, "ctoken_") || len(tokenID) > 200 {
-		return nil, nil, nil, zero, s, httpx.BadRequest("confirmation_token is required")
 	}
 	ct, err := sc.V1ConfirmationTokens.Retrieve(ctx, tokenID, nil)
 	if err != nil {
@@ -155,14 +162,21 @@ func (m *module) publicPay(w http.ResponseWriter, r *http.Request) error {
 	if err := httpx.Decode(r, &in); err != nil {
 		return err
 	}
-	var invoiceID int64
-	if err := m.a.DB.QueryRow(r.Context(), `select id from invoices where public_key = $1`, chi.URLParam(r, "key")).Scan(&invoiceID); err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return httpx.NotFound("invoice")
-		}
+	// What can be refused without the lock is refused before it; tokenCharge checks again under the lock.
+	if err := checkToken(in.ConfirmationToken); err != nil {
 		return err
 	}
-	return m.withPaymentLock(r.Context(), invoiceID, func() error { return m.publicPayLocked(w, r, in.ConfirmationToken, in.ExpectedTotalCents, in.Save) })
+	p, err := m.loadPayable(r.Context(), "i.public_key = $1", chi.URLParam(r, "key"))
+	if err != nil {
+		return err
+	}
+	if err := p.open(); err != nil {
+		return err
+	}
+	if _, _, err := m.stripeClient(r.Context()); err != nil {
+		return err
+	}
+	return m.withPaymentLock(r.Context(), p.ID, func() error { return m.publicPayLocked(w, r, in.ConfirmationToken, in.ExpectedTotalCents, in.Save) })
 }
 
 func (m *module) publicPayLocked(w http.ResponseWriter, r *http.Request, token string, expectedTotal int64, wantSave bool) error {

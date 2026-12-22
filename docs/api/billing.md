@@ -261,9 +261,13 @@ The client opens `public_url` = `/pay/{key}`. Used by the page:
 - `POST /public/invoices/{key}/quote` `{confirmation_token}` -> `{method: card|ach, detail, base_cents, fee_cents, total_cents, fee_note}`.
 - `POST /public/invoices/{key}/pay` `{confirmation_token, expected_total_cents, save}` -> `{status: succeeded|processing|requires_action|failed,
   client_secret?, message?, total_cents, fee_cents}`. 409 code `amount_changed` (with a fresh `quote`) when the total differs from
-  what the payer saw; 409 `payment_pending`; 402 `payment_failed` with Stripe's message.
+  what the payer saw; 409 `payment_pending` when a payment is processing, or when another request for this invoice did not finish
+  within 10 seconds; 503 `payments_busy` when too many payments run at once; 402 `payment_failed` with Stripe's message.
 - `POST /public/invoices/{key}/sync`: refresh in-flight payments for this invoice from Stripe (call it after the payer returns
   from card or bank verification, then reload the invoice). Attempts abandoned mid-verification are canceled after 15 minutes.
+- `quote`, `pay`, and `sync` together answer 30 requests per invoice and 150 per address in 10 minutes, then 429
+  `too_many_requests` with `Retry-After`. The address is the client's as the server sees it, so a reverse proxy must pass it on
+  (`KAJIGGER_TRUSTED_PROXIES`).
 - `POST /stripe/webhook`: Stripe's endpoint (signature verified). Register `payment_intent.succeeded`, `payment_intent.processing`,
   `payment_intent.payment_failed`, `payment_intent.canceled`, `charge.refunded`, and `charge.dispute.created`. Each event
   is recorded as processed only once it was handled: when handling fails or the server stops midway, Stripe's retry is
