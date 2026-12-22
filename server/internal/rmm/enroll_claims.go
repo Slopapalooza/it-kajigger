@@ -26,7 +26,9 @@ import (
 // never in the hub, which everything that is sent to a device goes through.
 const (
 	maxWaitingClaims   = 5
+	maxSourceClaims    = 3 // of these from one source address, so others find a place
 	maxRejectedClaims  = 20
+	claimKeepsPlace    = time.Hour           // without contact, before a computer from elsewhere may take its place
 	claimWaitsFor      = 7 * 24 * time.Hour  // without contact; then its agent enrolls again if it returns
 	claimRejectedFor   = 90 * 24 * time.Hour // without contact
 	claimReplacedAfter = 2 * time.Minute     // a newer enrollment of the same computer replaces one that is gone this long
@@ -37,6 +39,7 @@ const (
 type newClaim struct {
 	ID           int64
 	DeviceID     int64
+	ClientID     int64
 	Key          string
 	HeldKeyUntil *time.Time
 	Offered      []string // hashes of the keys it offered
@@ -52,7 +55,62 @@ type newClaim struct {
 	Model        string
 	Serial       string
 	Domain       string
-	again        bool // the same agent enrolled again: it proved the key of a claim that waits
+	again        bool  // the same agent enrolled again: it proved the key of a claim that waits
+	dropped      int64 // the claim that made room for it
+}
+
+// waitingClaim is what decides which waiting enrollment makes room for another one.
+type waitingClaim struct {
+	ID        int64
+	Source    string
+	Seen      time.Time
+	Connected bool
+}
+
+// makeRoom picks the waiting enrollment that goes so that one more from source can wait (0: there is room), or reports
+// that it cannot. One source holds at most maxSourceClaims places and replaces its own beyond that. When all places are
+// taken, the source with the most gives one up, even that of a connected agent, unless the new one would then hold as
+// many; so a source that sends many never keeps a computer from elsewhere out, and two never take turns. After that
+// only a place goes whose agent is not there.
+func makeRoom(waiting []waitingClaim, source string, now time.Time) (drop int64, ok bool) {
+	count := map[string]int{}
+	for _, w := range waiting {
+		count[w.Source]++
+	}
+	longestSilent := func(match func(waitingClaim) bool) int64 {
+		var found *waitingClaim
+		for i, w := range waiting {
+			if match(w) && (found == nil || w.Seen.Before(found.Seen) || w.Seen.Equal(found.Seen) && w.ID < found.ID) {
+				found = &waiting[i]
+			}
+		}
+		if found == nil {
+			return 0
+		}
+		return found.ID
+	}
+	own := func(w waitingClaim) bool { return w.Source == source && !w.Connected }
+	if count[source] >= maxSourceClaims {
+		drop = longestSilent(own)
+		return drop, drop != 0
+	}
+	if len(waiting) < maxWaitingClaims {
+		return 0, true
+	}
+	most := 0
+	for _, n := range count {
+		most = max(most, n)
+	}
+	if most > count[source]+1 {
+		if drop = longestSilent(func(w waitingClaim) bool { return count[w.Source] == most && !w.Connected }); drop == 0 {
+			drop = longestSilent(func(w waitingClaim) bool { return count[w.Source] == most })
+		}
+		return drop, true
+	}
+	if drop = longestSilent(own); drop == 0 {
+		drop = longestSilent(func(w waitingClaim) bool { return !w.Connected && now.Sub(w.Seen) >= claimKeepsPlace })
+	}
+	return drop, drop != 0
 }
 
 // claimConn is the connection of an agent that waits.
@@ -118,21 +176,22 @@ func (h *claimConns) closeClaim(id int64) {
 
 // storeClaim writes an enrollment that waits for a technician and gives it a key. The caller holds the device's row.
 func (m *module) storeClaim(ctx context.Context, tx pgx.Tx, n *newClaim, now time.Time) error {
-	if !claimEnrollments.take(fmt.Sprintf("device:%d", n.DeviceID), claimsPerDeviceHour, now) ||
-		!claimEnrollments.take("addr:"+n.Address, claimsPerAddressHour, now) {
+	source := claimSource(n.Address)
+	if !claimEnrollments.take(fmt.Sprintf("device:%d %s", n.DeviceID, source), claimsPerSourceDeviceHour, now) ||
+		!claimEnrollments.take("source:"+source, claimsPerSourceHour, now) {
 		return errClaimsLimited
 	}
 	connected := m.claims.ids()
 	secret, _ := auth.NewToken("")
 	n.Key = fmt.Sprintf("kjd_%d_%s", n.DeviceID, secret)
 	facts := []any{n.DeviceID, auth.HashToken(n.Key), n.Hostname, nz(n.OSName), nz(n.OSVersion), nz(n.OSBuild), nz(n.Arch), nz(n.AgentVersion),
-		n.IsVirtual, nz(n.Manufacturer), nz(n.Model), nz(n.Serial), nz(n.Domain), n.Address, n.HeldKeyUntil}
+		n.IsVirtual, nz(n.Manufacturer), nz(n.Model), nz(n.Serial), nz(n.Domain), n.Address, n.HeldKeyUntil, n.ClientID}
 	// The agent of a claim that waits enrolls again (it was installed once more): the claim goes on with a new key.
 	if len(n.Offered) > 0 {
 		err := tx.QueryRow(ctx, `update enrollment_claims set key_hash = $2, hostname = $3, os_name = $4, os_version = $5, os_build = $6, arch = $7,
 				agent_version = $8, is_virtual = $9, manufacturer = $10, model = $11, serial = $12, domain = $13, address = $14,
-				held_key_until = coalesce($15, held_key_until), last_seen_at = now()
-			where id = (select id from enrollment_claims where device_id = $1 and state = 'waiting' and key_hash = any($16) order by id desc limit 1)
+				held_key_until = coalesce($15, held_key_until), client_id = $16, last_seen_at = now()
+			where id = (select id from enrollment_claims where device_id = $1 and state = 'waiting' and key_hash = any($17) order by id desc limit 1)
 			returning id`, append(facts, n.Offered)...).Scan(&n.ID)
 		if err == nil {
 			n.again = true
@@ -148,28 +207,40 @@ func (m *module) storeClaim(ctx context.Context, tx pgx.Tx, n *newClaim, now tim
 		n.DeviceID, connected, claimWaitsFor.Seconds(), n.Address, n.Hostname, claimReplacedAfter.Seconds()); err != nil {
 		return err
 	}
-	var waiting int
-	if err := tx.QueryRow(ctx, `select count(*) from enrollment_claims where device_id = $1 and state = 'waiting'`, n.DeviceID).Scan(&waiting); err != nil {
+	rows, err := tx.Query(ctx, `select id, address, last_seen_at, id = any($2) from enrollment_claims where device_id = $1 and state = 'waiting'`,
+		n.DeviceID, connected)
+	if err != nil {
 		return err
 	}
-	if waiting >= maxWaitingClaims {
-		tag, err := tx.Exec(ctx, `delete from enrollment_claims where id = (select id from enrollment_claims
-			where device_id = $1 and state = 'waiting' and not (id = any($2)) order by last_seen_at, id limit 1)`, n.DeviceID, connected)
-		if err != nil {
+	waiting, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (w waitingClaim, err error) {
+		err = row.Scan(&w.ID, &w.Source, &w.Seen, &w.Connected)
+		w.Source = claimSource(w.Source)
+		return
+	})
+	if err != nil {
+		return err
+	}
+	drop, ok := makeRoom(waiting, source, now)
+	if !ok {
+		return errClaimsLimited
+	}
+	if drop != 0 {
+		if _, err := tx.Exec(ctx, `delete from enrollment_claims where id = $1`, drop); err != nil {
 			return err
 		}
-		if tag.RowsAffected() == 0 {
-			return errClaimsLimited
-		}
+		n.dropped = drop
 	}
 	return tx.QueryRow(ctx, `insert into enrollment_claims(device_id, key_hash, hostname, os_name, os_version, os_build, arch, agent_version,
-			is_virtual, manufacturer, model, serial, domain, address, held_key_until)
-		values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) returning id`, facts...).Scan(&n.ID)
+			is_virtual, manufacturer, model, serial, domain, address, held_key_until, client_id)
+		values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) returning id`, facts...).Scan(&n.ID)
 }
 
 // answerClaim answers an enrollment that waits: a normal answer with "pending", which agents of every version know.
 func (m *module) answerClaim(w http.ResponseWriter, r *http.Request, n *newClaim, clientID int64) error {
 	ctx := r.Context()
+	if n.dropped != 0 {
+		m.claims.closeClaim(n.dropped)
+	}
 	if !n.again {
 		m.a.LogActivity(ctx, app.Activity{ClientID: clientID, DeviceID: n.DeviceID, Kind: "device.claim_waiting", Severity: "warning",
 			Message: fmt.Sprintf("An agent on %s (%s) enrolled as this device without proving that it holds the device's key. It waits for a technician; the device is unchanged.",
@@ -189,8 +260,8 @@ func (m *module) answerClaim(w http.ResponseWriter, r *http.Request, n *newClaim
 func (m *module) authClaim(ctx context.Context, deviceID int64, keyHash string) (*agentDevice, error) {
 	d := &agentDevice{ID: deviceID, keyHash: keyHash, Approval: "pending"}
 	var state string
-	err := m.a.DB.QueryRow(ctx, `select c.id, c.state, c.hostname, d.client_id from enrollment_claims c join devices d on d.id = c.device_id
-		where c.device_id = $1 and c.key_hash = $2`, deviceID, keyHash).Scan(&d.ClaimID, &state, &d.Hostname, &d.ClientID)
+	// The client is the one it enrolled for, also after a technician moved the device to another one.
+	err := m.a.DB.QueryRow(ctx, `select id, state, hostname, client_id from enrollment_claims where device_id = $1 and key_hash = $2`, deviceID, keyHash).Scan(&d.ClaimID, &state, &d.Hostname, &d.ClientID)
 	switch {
 	case err != nil && !errors.Is(err, pgx.ErrNoRows):
 		return nil, err
@@ -199,6 +270,17 @@ func (m *module) authClaim(ctx context.Context, deviceID int64, keyHash string) 
 	case err == nil && state == "rejected":
 		_, _ = m.a.DB.Exec(ctx, `update enrollment_claims set last_seen_at = now() where id = $1 and last_seen_at < now() - interval '1 hour'`, d.ClaimID)
 		return nil, agentErr(http.StatusForbidden, "rejected", "a technician rejected this computer")
+	}
+	// Accepted between the look at the device and this one: the key is the device's now, and the agent only has to come back.
+	if err == nil && state == "accepted" {
+		var current bool
+		if err := m.a.DB.QueryRow(ctx, `select agent_key_hash = $2 and ended_key_hash is distinct from agent_key_hash from devices where id = $1`,
+			deviceID, keyHash).Scan(&current); err != nil {
+			return nil, err
+		}
+		if current {
+			return nil, agentErr(http.StatusServiceUnavailable, "try_again", "this computer was accepted just now; connect again")
+		}
 	}
 	// Unknown, or a technician made it a device of its own: the agent enrolls again.
 	return nil, agentErr(http.StatusUnauthorized, "unknown_device", "this device is not enrolled")
@@ -244,7 +326,7 @@ func (m *module) claimSocket(w http.ResponseWriter, r *http.Request, dev *agentD
 	welcome := map[string]any{"type": "welcome", "server_time": time.Now().UTC(), "device_id": dev.ID, "approval": "pending", "claim": true,
 		"policy_version": hello.PolicyVersion}
 	// What it enrolls with again if the claim runs out: it came with this client's ID, or a token of the client that
-	// may be used up by then.
+	// may be used up by then. Never the ID of a client the device was moved to since.
 	var deployID string
 	if err := m.a.DB.QueryRow(ctx, `select deploy_id::text from device_folders where client_id = $1 and kind = 'client'`,
 		dev.ClientID).Scan(&deployID); err == nil {
@@ -516,32 +598,53 @@ func (m *module) decideClaim(decision string) httpx.Handler {
 
 var errClaimGone = httpx.Conflict("this computer does not wait for a decision any more; reload the page")
 
+// takeClaim locks a device and one of the enrollments that wait for it, for a decision. The device comes first, as in
+// an enrollment. Of two decisions at the same moment the first one counts; the second one waits for the lock and is
+// told what was decided.
+func takeClaim(ctx context.Context, tx pgx.Tx, deviceID, claimID int64) (host, address string, sameName bool, err error) {
+	if _, err = tx.Exec(ctx, `select 1 from devices where id = $1 for no key update`, deviceID); err != nil {
+		return
+	}
+	var state, by string
+	err = tx.QueryRow(ctx, `select c.state, c.hostname, c.address, lower(trim(c.hostname)) = lower(trim(d.hostname)),
+			coalesce((select name from users where id = c.decided_by), 'somebody')
+		from enrollment_claims c join devices d on d.id = c.device_id where c.id = $1 and c.device_id = $2 for update of c`, claimID, deviceID).
+		Scan(&state, &host, &address, &sameName, &by)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		err = errClaimGone
+	case err == nil && state != "waiting":
+		done := map[string]string{"accepted": "accepted this computer", "rejected": "rejected this computer", "separate": "made this computer a separate device"}[state]
+		err = httpx.Conflict(fmt.Sprintf("%s already %s, so your decision was not applied; reload the page", by, done))
+	}
+	return
+}
+
 // acceptClaim makes the waiting agent the device's agent: its key replaces the device's, and the connection, remote
 // sessions, and Ghost Shell workspaces of the agent before it end. The device's approval stays as it is.
 func (m *module) acceptClaim(ctx context.Context, dev *deviceBrief, claimID int64) (string, error) {
 	var host string
 	err := pgx.BeginFunc(ctx, m.a.DB, func(tx pgx.Tx) error {
-		// The device first, as an enrollment does.
-		if _, err := tx.Exec(ctx, `select 1 from devices where id = $1 for no key update`, dev.ID); err != nil {
+		var address string
+		var err error
+		if host, address, _, err = takeClaim(ctx, tx, dev.ID, claimID); err != nil {
 			return err
 		}
-		var address string
-		err := tx.QueryRow(ctx, `update devices d set agent_key_hash = c.key_hash, key_used_at = now(), key_changed_at = now(),
+		if _, err = tx.Exec(ctx, `update devices d set agent_key_hash = c.key_hash, key_used_at = now(), key_changed_at = now(),
 				previous_key_hash = case when d.key_used_at is null then d.previous_key_hash else d.agent_key_hash end,
 				hostname = c.hostname, os_name = coalesce(c.os_name, d.os_name), os_version = coalesce(c.os_version, d.os_version),
 				os_build = coalesce(c.os_build, d.os_build), arch = coalesce(c.arch, d.arch), agent_version = coalesce(c.agent_version, d.agent_version),
 				updated_at = now()
-			from enrollment_claims c where c.id = $2 and c.device_id = d.id and c.state = 'waiting' and d.id = $1
-			returning c.hostname, c.address`, dev.ID, claimID).Scan(&host, &address)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return errClaimGone
-		}
-		if err != nil {
+			from enrollment_claims c where c.id = $2 and c.device_id = d.id and d.id = $1`, dev.ID, claimID); err != nil {
 			return err
 		}
-		// With it go the ones the same computer left behind.
-		_, err = tx.Exec(ctx, `delete from enrollment_claims where device_id = $1 and (id = $2 or (state = 'waiting' and not (id = any($3))
-			and address = $4 and lower(hostname) = lower($5)))`, dev.ID, claimID, m.claims.ids(), address, host)
+		// It stays as the last accepted one, to tell a second technician. The ones the same computer left behind go.
+		if _, err = tx.Exec(ctx, `update enrollment_claims set state = 'accepted', decided_at = now(), decided_by = $2 where id = $1`,
+			claimID, auth.From(ctx).ID); err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, `delete from enrollment_claims where device_id = $1 and id <> $2 and (state = 'accepted' or (state = 'waiting'
+			and not (id = any($3)) and address = $4 and lower(hostname) = lower($5)))`, dev.ID, claimID, m.claims.ids(), address, host)
 		return err
 	})
 	if err != nil {
@@ -559,27 +662,25 @@ func (m *module) refuseClaim(ctx context.Context, dev *deviceBrief, claimID int6
 	state := "rejected"
 	if decision == "separate" {
 		state = "separate"
-		claims, err := m.waitingClaims(ctx, dev.ID)
-		if err != nil {
-			return "", err
-		}
-		for _, c := range claims {
-			if c.ID == claimID && !c.CanSeparate {
-				return "", httpx.Conflict("this computer has the same name as the device; give it another name first, then it can become a device of its own")
-			}
-		}
 	}
 	var host string
-	err := m.a.DB.QueryRow(ctx, `update enrollment_claims set state = $3, decided_at = now(), decided_by = $4
-		where id = $1 and device_id = $2 and state = 'waiting' returning hostname`, claimID, dev.ID, state, auth.From(ctx).ID).Scan(&host)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return "", errClaimGone
-	}
-	if err != nil {
-		return "", err
-	}
-	_, err = m.a.DB.Exec(ctx, `delete from enrollment_claims where id in (select id from enrollment_claims where device_id = $1 and state <> 'waiting'
-		order by last_seen_at desc, id desc offset $2)`, dev.ID, maxRejectedClaims)
+	err := pgx.BeginFunc(ctx, m.a.DB, func(tx pgx.Tx) error {
+		var sameName bool
+		var err error
+		if host, _, sameName, err = takeClaim(ctx, tx, dev.ID, claimID); err != nil {
+			return err
+		}
+		if state == "separate" && sameName {
+			return httpx.Conflict("this computer has the same name as the device; give it another name first, then it can become a device of its own")
+		}
+		if _, err := tx.Exec(ctx, `update enrollment_claims set state = $2, decided_at = now(), decided_by = $3 where id = $1`,
+			claimID, state, auth.From(ctx).ID); err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, `delete from enrollment_claims where id in (select id from enrollment_claims where device_id = $1
+			and state in ('rejected', 'separate') order by last_seen_at desc, id desc offset $2)`, dev.ID, maxRejectedClaims)
+		return err
+	})
 	return host, err
 }
 

@@ -300,7 +300,7 @@ func TestEnrollClaimNotNeeded(t *testing.T) {
 
 	// Moved to another client: the agent keeps its key, and an enrollment that waits goes with the device.
 	moved := f.inUse("moved", "MOVED-PC", nil)
-	f.must("moved", "MOVED-PC", nil)
+	waits := f.must("moved", "MOVED-PC", nil)
 	otherClient, otherDeploy := f.client("Known devices, other " + f.stamp)
 	mustDo(t, f.m.updateDevice(httptest.NewRecorder(), f.request("PATCH", fmt.Sprintf(`{"client_id": %d}`, otherClient), map[string]int64{"id": moved.DeviceID})))
 	if w := f.online(moved.Key).welcome; w["deploy_id"] != otherDeploy {
@@ -308,6 +308,10 @@ func TestEnrollClaimNotNeeded(t *testing.T) {
 	}
 	if n := len(f.claims(moved.DeviceID)); n != 1 {
 		t.Errorf("%d claims moved with the device, want 1", n)
+	}
+	// It learns nothing about the client it did not enroll for.
+	if w, _ := f.connect(waits.Key); w == nil || w.welcome["claim"] != true || w.welcome["deploy_id"] != f.deploy {
+		t.Errorf("the welcome of the computer that waits, after the move: %+v, want the deployment ID %s", w, f.deploy)
 	}
 	// Installed again for the first client: a record there, and the moved one stays.
 	if a := f.must("moved", "MOVED-PC", nil); a.Claim || a.DeviceID == moved.DeviceID {
@@ -390,7 +394,7 @@ func TestEnrollClaimLimits(t *testing.T) {
 		t.Error("no alert after maintenance")
 	}
 
-	// A connected claim is never pushed out by others; of the rest the longest silent one goes.
+	// One address takes three places at most. It never pushes out a connected claim; of its others the longest silent goes.
 	kept, _ := f.connect(c2.Key)
 	f.silent(dev.DeviceID)
 	total, limited := 4, 0
@@ -407,12 +411,21 @@ func TestEnrollClaimLimits(t *testing.T) {
 			t.Fatalf("enrollment %d: %+v", i, a)
 		}
 	}
-	if limited == 0 || total > claimsPerDeviceHour+1 {
+	if limited == 0 || total > claimsPerSourceDeviceHour+1 {
 		t.Errorf("%d enrollments let in, %d refused", total, limited)
 	}
 	list := f.claims(dev.DeviceID)
-	if len(list) != maxWaitingClaims {
-		t.Errorf("%d claims wait, want %d", len(list), maxWaitingClaims)
+	if len(list) != maxSourceClaims {
+		t.Errorf("%d claims wait, want %d", len(list), maxSourceClaims)
+	}
+	// A computer elsewhere still finds a place, and the same address is still refused.
+	f.from = "198.51.100.20"
+	if a := f.enroll("flood", "FLOOD-PC", nil); a.Status != http.StatusOK || !a.Claim {
+		t.Errorf("a computer at another address, during the flood: %+v", a)
+	}
+	f.from = ""
+	if a := f.enroll("flood", "FLOOD-31", nil); a.Status != http.StatusTooManyRequests {
+		t.Errorf("the address that sent too many: %+v", a)
 	}
 	if last := list[len(list)-1]; last.ID != id || !last.Connected {
 		t.Errorf("the connected claim was pushed out: %+v", list)
@@ -499,5 +512,151 @@ func TestEnrollClaimUpgradedRecord(t *testing.T) {
 	mustDo(t, f.m.a.DB.QueryRow(f.ctx, `select key_used_at from devices where id = $1`, dev.DeviceID).Scan(&used))
 	if used == nil {
 		t.Error("the first connection was not recorded")
+	}
+}
+
+// Two technicians decide at the same moment: the first decision counts, and the second one is told so.
+func TestEnrollClaimTwoDecisions(t *testing.T) {
+	f := newEnrollFixture(t)
+	for i, order := range [][2]string{{"reject", "accept"}, {"accept", "reject"}, {"separate", "accept"}, {"accept", "separate"}, {"accept", "accept"}, {"reject", "reject"}} {
+		t.Run(order[0]+" and "+order[1], func(t *testing.T) {
+			machine := fmt.Sprintf("two-%d", i)
+			dev := f.inUse(machine, "TWO-PC", nil)
+			f.silent(dev.DeviceID)
+			claimed := f.must(machine, "TWO-PC-NEW", nil)
+			c := f.oneClaim(dev.DeviceID)
+
+			// Hold the claim until both decisions are under way.
+			tx, err := f.m.a.DB.Begin(f.ctx)
+			mustDo(t, err)
+			defer tx.Rollback(context.Background())
+			mustExec(t, f.ctx, tx, `select 1 from enrollment_claims where id = $1 for update`, c.ID)
+			waiting := func(n int) {
+				t.Helper()
+				f.wait(fmt.Sprintf("%d decisions to wait", n), func() bool {
+					var got int
+					mustDo(t, f.m.a.DB.QueryRow(f.ctx, `select count(*) from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'`).Scan(&got))
+					return got == n
+				})
+			}
+			results := [2]chan error{make(chan error, 1), make(chan error, 1)}
+			for n, decision := range order {
+				go func() { results[n] <- f.decide(decision, dev.DeviceID, c.ID) }()
+				waiting(n + 1)
+			}
+			mustDo(t, tx.Commit(f.ctx))
+			first, second := <-results[0], <-results[1]
+			if first != nil {
+				t.Errorf("the first decision (%s): %v", order[0], first)
+			}
+			done := map[string]string{"accept": "accepted this computer", "reject": "rejected this computer", "separate": "made this computer a separate device"}[order[0]]
+			if statusOf(second) != http.StatusConflict || !strings.Contains(second.Error(), "Claims Tech already "+done) {
+				t.Errorf("the second decision (%s): %v, want a conflict that says who %s", order[1], second, done)
+			}
+			// The device and the computer are what the first decision made them.
+			device, computer := http.StatusSwitchingProtocols, http.StatusForbidden
+			switch order[0] {
+			case "accept":
+				device, computer = http.StatusUnauthorized, http.StatusSwitchingProtocols
+			case "separate":
+				computer = http.StatusUnauthorized
+			}
+			if got := f.status(dev.Key); got != device {
+				t.Errorf("the device's key before: HTTP %d, want %d", got, device)
+			}
+			if got := f.status(claimed.Key); got != computer {
+				t.Errorf("the computer's key: HTTP %d, want %d", got, computer)
+			}
+		})
+	}
+}
+
+// The key of an uninstalled agent opens nothing, and proves for 30 days which device a new installation is.
+func TestEnrollKnownDeviceUninstalled(t *testing.T) {
+	f := newEnrollFixture(t)
+	uninstalled := func(key string) (status int, until time.Time) {
+		t.Helper()
+		r, _ := http.NewRequest("POST", f.srv.URL+"/uninstalled", nil)
+		r.Header.Set("Authorization", "Bearer "+key)
+		res, err := http.DefaultClient.Do(r)
+		mustDo(t, err)
+		defer res.Body.Close()
+		var out struct {
+			Until time.Time `json:"proves_until"`
+		}
+		_ = json.NewDecoder(res.Body).Decode(&out)
+		return res.StatusCode, out.Until
+	}
+	daysAgo := func(device int64, days int) {
+		t.Helper()
+		mustExec(t, f.ctx, f.m.a.DB, `update devices set key_ended_at = now() - make_interval(days => $2, mins => 1) where id = $1`, device, days)
+	}
+
+	dev := f.must("gone", "GONE-PC", nil)
+	agent := f.online(dev.Key)
+	status, until := uninstalled(dev.Key)
+	if left := time.Until(until); status != http.StatusOK || left < 30*24*time.Hour-time.Minute || left > 30*24*time.Hour+time.Minute {
+		t.Fatalf("the uninstall: HTTP %d, proof until %s", status, until)
+	}
+	agent.closed(t)
+	if s := f.status(dev.Key); s != http.StatusUnauthorized {
+		t.Errorf("a connection with the key after the uninstall: HTTP %d, want 401", s)
+	}
+	if s, _ := uninstalled(dev.Key); s != http.StatusUnauthorized {
+		t.Errorf("a second uninstall with the key: HTTP %d, want 401", s)
+	}
+	// Installed again after 29 days: the same device, at once. Also when the answer was lost and it is asked again.
+	daysAgo(dev.DeviceID, 29)
+	proof := map[string]any{"previous_key": dev.Key}
+	for range 2 {
+		if a := f.must("gone", "GONE-PC", proof); a.Claim || a.DeviceID != dev.DeviceID {
+			t.Fatalf("installed again after 29 days: %+v", a)
+		}
+	}
+	// After 30 days the key proves nothing, although no other key was ever used.
+	daysAgo(dev.DeviceID, 30)
+	if a := f.must("gone", "GONE-PC", proof); !a.Claim {
+		t.Errorf("a lost answer after 30 days: %+v", a)
+	}
+
+	late := f.inUse("late-return", "LATE-RETURN-PC", nil)
+	if s, _ := uninstalled(late.Key); s != http.StatusOK {
+		t.Fatalf("the uninstall of an agent that is not connected: HTTP %d", s)
+	}
+	daysAgo(late.DeviceID, 30)
+	if a := f.must("late-return", "LATE-RETURN-PC", map[string]any{"previous_key": late.Key}); !a.Claim {
+		t.Errorf("installed again after 30 days: %+v", a)
+	}
+	c := f.oneClaim(late.DeviceID)
+	if c.HeldKeyUntil == nil {
+		t.Errorf("the page does not say that the computer had the key: %+v", c)
+	}
+	mustDo(t, f.decide("accept", late.DeviceID, c.ID))
+	if s := f.status(late.Key); s != http.StatusUnauthorized {
+		t.Errorf("the ended key after a technician accepted the computer: HTTP %d", s)
+	}
+
+	// The key of a computer that waits ends nothing.
+	other := f.inUse("waits", "WAITS-PC", nil)
+	claimed := f.must("waits", "WAITS-PC", nil)
+	if s, _ := uninstalled(claimed.Key); s != http.StatusForbidden {
+		t.Errorf("the uninstall of a computer that waits: HTTP %d, want 403", s)
+	}
+	f.online(other.Key)
+}
+
+// A computer whose key became the device's just now is told to come back, not to enroll again.
+func TestEnrollClaimAcceptedMeanwhile(t *testing.T) {
+	f := newEnrollFixture(t)
+	dev := f.inUse("meanwhile", "MEANWHILE-PC", nil)
+	claimed := f.must("meanwhile", "MEANWHILE-PC", nil)
+	mustDo(t, f.decide("accept", dev.DeviceID, f.oneClaim(dev.DeviceID).ID))
+	if _, err := f.m.authClaim(f.ctx, dev.DeviceID, auth.HashToken(claimed.Key)); statusOf(err) != http.StatusServiceUnavailable {
+		t.Errorf("the accepted key: %v", err)
+	}
+	again := f.must("meanwhile", "MEANWHILE-PC", map[string]any{"previous_key": claimed.Key})
+	f.online(again.Key)
+	if _, err := f.m.authClaim(f.ctx, dev.DeviceID, auth.HashToken(claimed.Key)); statusOf(err) != http.StatusUnauthorized {
+		t.Errorf("the accepted key, replaced since: %v", err)
 	}
 }

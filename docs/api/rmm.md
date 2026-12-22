@@ -146,11 +146,16 @@ device lists the ones that wait, newest first:
 
 `accept` makes the waiting computer the device: its key replaces the device's, the agent connected until then is
 disconnected, and open remote sessions and Ghost Shell workspaces end. The device's `approval` does not change. `reject`
-turns the computer away. `separate` lets it enroll as a device of its own.
+turns the computer away. `separate` lets it enroll as a device of its own. The first decision about a computer counts;
+any later one gets `409` with a message that names who decided and what ("Alex already rejected this computer, so your
+decision was not applied; reload the page").
+
+At most 5 computers wait for a device, at most 3 of them from one source address.
 
 A device with waiting computers has one open alert of kind `enroll_claim`: `moderate`, or `major` while the device's own
 agent is connected. It resolves when the last one is decided or gives up (7 days without contact). Activity kinds:
-`device.claim_waiting`, `device.claim_accept`, `device.claim_reject`, `device.claim_separate`.
+`device.claim_waiting`, `device.claim_accept`, `device.claim_reject`, `device.claim_separate`. `device.uninstalled` says
+that an agent was uninstalled and until when a new installation on that computer is recognized.
 
 ### Volumes not monitored
 

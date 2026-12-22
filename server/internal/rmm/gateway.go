@@ -183,9 +183,11 @@ func (m *module) enroll(w http.ResponseWriter, r *http.Request) error {
 		// key only for an enrollment that may replace it, and any other waits for a technician. The row stays locked,
 		// so an enrollment and a technician's decision are settled one after the other.
 		var known knownDevice
-		switch err := tx.QueryRow(ctx, `select id, approval, agent_key_hash, previous_key_hash, key_changed_at, key_used_at, created_at
+		switch err := tx.QueryRow(ctx, `select id, approval, agent_key_hash, previous_key_hash, key_changed_at, key_used_at, created_at,
+				coalesce(folder_id, 0), ended_key_hash, key_ended_at
 			from devices where client_id = $1 and machine_id = $2 for no key update`, clientID, machineID).
-			Scan(&known.ID, &known.Approval, &known.KeyHash, &known.PrevHash, &known.Changed, &known.Used, &known.Created); {
+			Scan(&known.ID, &known.Approval, &known.KeyHash, &known.PrevHash, &known.Changed, &known.Used, &known.Created,
+				&known.FolderID, &known.EndedHash, &known.EndedAt); {
 		case errors.Is(err, pgx.ErrNoRows):
 			credential := in.DeployID
 			if credential == "" {
@@ -198,11 +200,11 @@ func (m *module) enroll(w http.ResponseWriter, r *http.Request) error {
 			return err
 		default:
 			offered := proofHashes(in.PreviousKey, in.EarlierKeys)
-			ok, heldUntil := known.mayReplaceKey(offered, approval, time.Now())
+			ok, heldUntil := known.mayReplaceKey(offered, newRecord{Approval: approval, FolderID: folderID}, time.Now())
 			if ok {
 				break
 			}
-			claim = &newClaim{DeviceID: known.ID, HeldKeyUntil: heldUntil, Offered: offered, Address: httpx.ClientIP(r),
+			claim = &newClaim{DeviceID: known.ID, ClientID: clientID, HeldKeyUntil: heldUntil, Offered: offered, Address: httpx.ClientIP(r),
 				Hostname: in.Hostname, OSName: in.OSName, OSVersion: in.OSVersion, OSBuild: in.OSBuild, Arch: in.Arch, AgentVersion: in.AgentVersion,
 				IsVirtual: in.IsVirtual, Manufacturer: in.Manufacturer, Model: in.Model, Serial: in.Serial, Domain: in.Domain}
 			if err := m.storeClaim(ctx, tx, claim, time.Now()); err != nil {
@@ -400,7 +402,7 @@ func (m *module) authKey(r *http.Request) (*agentDevice, error) {
 	}
 	d := &agentDevice{ID: id, keyHash: auth.HashToken(key)}
 	err = m.a.DB.QueryRow(r.Context(), `select client_id, approval, hostname, isolation_desired, isolation_reason from devices
-		where id = $1 and agent_key_hash = $2`, id, d.keyHash).Scan(&d.ClientID, &d.Approval, &d.Hostname, &d.Isolation, &d.IsoReason)
+		where id = $1 and agent_key_hash = $2 and ended_key_hash is distinct from agent_key_hash`, id, d.keyHash).Scan(&d.ClientID, &d.Approval, &d.Hostname, &d.Isolation, &d.IsoReason)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return m.authClaim(r.Context(), id, d.keyHash)
 	}
@@ -467,7 +469,8 @@ func (m *module) agentSocket(w http.ResponseWriter, r *http.Request) {
 	m.hub.add(c)
 	// The key was checked before the hello, which may take its time. A key that was replaced since closed the
 	// connections it found; this one registered after that, so it looks again.
-	if tag, err := m.a.DB.Exec(ctx, `update devices set key_used_at = coalesce(key_used_at, now()) where id = $1 and agent_key_hash = $2`,
+	if tag, err := m.a.DB.Exec(ctx, `update devices set key_used_at = coalesce(key_used_at, now()) where id = $1 and agent_key_hash = $2
+			and ended_key_hash is distinct from agent_key_hash`,
 		dev.ID, dev.keyHash); err != nil || tag.RowsAffected() == 0 {
 		c.revoke()
 		m.hub.remove(c)

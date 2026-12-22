@@ -1,11 +1,17 @@
 package rmm
 
 import (
+	"errors"
 	"net/http"
+	"net/netip"
 	"sync"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
+	"kajigger/internal/app"
 	"kajigger/internal/auth"
+	"kajigger/internal/httpx"
 )
 
 // Enrollment bounds (review B-05). A deployment ID is enough to enroll, so the server limits how many new devices one
@@ -16,10 +22,27 @@ const (
 	newDevicesPerAddressHour    = 200
 	newDevicesPerCredentialHour = 1000
 	// Enrollments that wait for a technician (enroll_claims.go) are counted on their own, so they never use up what
-	// new devices may take. An enrollment that proves the device's key is not counted at all.
-	claimsPerAddressHour = 200
-	claimsPerDeviceHour  = 20
+	// new devices may take: for one source, and for one source and one device, so what one source sends for a device
+	// takes nothing from the others. An enrollment that proves the device's key is not counted at all.
+	claimsPerSourceHour       = 200
+	claimsPerSourceDeviceHour = 20
 )
+
+// claimSource is what counts as one source address: an IPv4 address, or the /64 network of an IPv6 address, since one
+// computer picks its addresses there as it likes.
+func claimSource(addr string) string {
+	ip, err := netip.ParseAddr(addr)
+	if err != nil {
+		return addr
+	}
+	ip = ip.Unmap().WithZone("")
+	if ip.Is6() {
+		if p, err := ip.Prefix(64); err == nil {
+			return p.String()
+		}
+	}
+	return ip.String()
+}
 
 // hourlyCounter counts events per key in fixed one-hour windows. In memory: a restart starts the hour over.
 type hourlyCounter struct {
@@ -63,10 +86,13 @@ var errEnrollLimited = agentErr(http.StatusTooManyRequests, "rate_limited",
 	"too many new devices enrolled from this address or with this deployment ID in the last hour; the agent tries again later")
 
 var errClaimsLimited = agentErr(http.StatusTooManyRequests, "rate_limited",
-	"too many enrollments for this device wait for a technician or came in the last hour; the agent tries again later")
+	"too many computers wait for a technician as this device, or too many came from this address in the last hour; the agent tries again later")
 
 // firstUseWindow is how long a new record whose key was never used may be enrolled again without proof.
 const firstUseWindow = time.Hour
+
+// uninstalledKeyFor is how long the key of an uninstalled agent proves which device a new installation is.
+const uninstalledKeyFor = 30 * 24 * time.Hour
 
 // maxProofKeys bounds the keys one enrollment may offer as proof: previous_key and earlier_keys.
 const maxProofKeys = 4
@@ -80,6 +106,16 @@ type knownDevice struct {
 	Changed  *time.Time // when the current key replaced it
 	Used     *time.Time // first connection with the current key
 	Created  time.Time
+	FolderID int64
+	// The key of an agent that was uninstalled, current or before, and when.
+	EndedHash *string
+	EndedAt   *time.Time
+}
+
+// newRecord is what a new device would get from an enrollment.
+type newRecord struct {
+	Approval string
+	FolderID int64
 }
 
 // proofHashes returns the hashes of the keys an enrollment offers.
@@ -99,17 +135,28 @@ func proofHashes(previous string, earlier []string) []string {
 //
 //   - the current key;
 //   - the key before it, while the current one was never used: the answer that carried the current key was lost;
-//   - nothing at all, for a record of the last hour whose key was never used and that has the approval a new device
-//     gets now: the first installation runs once more, and a new record would give no less.
+//   - nothing at all, for a record of the last hour whose key was never used and that has the approval and the folder a
+//     new device gets now: the first installation runs once more, and a new record would give no less.
 //
-// Otherwise heldUntil says until when the device had one of the offered keys, if it had.
-func (d *knownDevice) mayReplaceKey(offered []string, newApproval string, now time.Time) (ok bool, heldUntil *time.Time) {
+// The key of an uninstalled agent counts for uninstalledKeyFor. Otherwise heldUntil says until when the device had one
+// of the offered keys, if it had.
+func (d *knownDevice) mayReplaceKey(offered []string, fresh newRecord, now time.Time) (ok bool, heldUntil *time.Time) {
+	var ended *time.Time
+	valid := make([]string, 0, len(offered))
 	for _, h := range offered {
+		if d.EndedHash != nil && h == *d.EndedHash && (d.EndedAt == nil || now.Sub(*d.EndedAt) >= uninstalledKeyFor) {
+			ended = d.EndedAt
+			continue
+		}
+		valid = append(valid, h)
+	}
+	for _, h := range valid {
 		if d.KeyHash != "" && h == d.KeyHash {
 			return true, nil
 		}
 	}
-	for _, h := range offered {
+	heldUntil = ended
+	for _, h := range valid {
 		if d.PrevHash != nil && h == *d.PrevHash {
 			if d.Used == nil {
 				return true, nil
@@ -117,5 +164,36 @@ func (d *knownDevice) mayReplaceKey(offered []string, newApproval string, now ti
 			heldUntil = d.Changed
 		}
 	}
-	return d.Used == nil && d.PrevHash == nil && now.Sub(d.Created) < firstUseWindow && d.Approval == newApproval, heldUntil
+	return d.Used == nil && d.PrevHash == nil && now.Sub(d.Created) < firstUseWindow &&
+		d.Approval == fresh.Approval && d.FolderID == fresh.FolderID, heldUntil
+}
+
+// POST /agent/v1/uninstalled: the agent that holds the device's key is being uninstalled. From now on the key opens no
+// connection and no other endpoint. It still proves, for uninstalledKeyFor, that a new installation is this device. The
+// server counts that time, so what the uninstall leaves on the computer is worth nothing afterward, even if nobody
+// removes it.
+func (m *module) agentUninstalled(w http.ResponseWriter, r *http.Request) error {
+	drainBody(r)
+	dev, err := m.authDevice(r)
+	if err != nil {
+		return err
+	}
+	ctx := r.Context()
+	var at time.Time
+	// The key counts as used: the one before it proves nothing any more.
+	err = m.a.DB.QueryRow(ctx, `update devices set ended_key_hash = agent_key_hash, key_ended_at = now(), key_used_at = coalesce(key_used_at, now())
+		where id = $1 and agent_key_hash = $2 returning key_ended_at`, dev.ID, dev.keyHash).Scan(&at)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return agentErr(http.StatusUnauthorized, "unknown_device", "this device is not enrolled")
+	}
+	if err != nil {
+		return err
+	}
+	until := at.Add(uninstalledKeyFor).UTC()
+	m.revokeConn(dev.ID)
+	m.a.LogActivity(ctx, app.Activity{ClientID: dev.ClientID, DeviceID: dev.ID, Kind: "device.uninstalled", Severity: "info",
+		Message: "The agent on " + dev.Hostname + " was uninstalled. Installed again on the same computer by " + until.Format("2006-01-02 15:04 UTC") +
+			", it is recognized as this device; after that a technician has to accept it."})
+	httpx.OK(w, map[string]any{"proves_until": until})
+	return nil
 }

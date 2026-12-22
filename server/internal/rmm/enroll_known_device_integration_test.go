@@ -11,6 +11,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -33,6 +34,7 @@ type enrollFixture struct {
 	clientID int64
 	userID   int64
 	deploy   string
+	from     string // the source address of enrollments, if not this computer's
 }
 
 func newEnrollFixture(t *testing.T) *enrollFixture {
@@ -42,7 +44,16 @@ func newEnrollFixture(t *testing.T) *enrollFixture {
 	mustDo(t, m.a.DB.QueryRow(ctx, `insert into users(email, name, role_id) values('claims-'||$1||'@example.com', 'Claims Tech',
 		(select id from roles where builtin = 'admin')) returning id`, stamp).Scan(&f.userID))
 	r := chi.NewRouter()
+	r.Use(func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if from := r.Header.Get("X-Test-Address"); from != "" {
+				r.RemoteAddr = net.JoinHostPort(from, "50000")
+			}
+			next.ServeHTTP(w, r)
+		})
+	})
 	r.Post("/enroll", httpx.H(m.enroll))
+	r.Post("/uninstalled", httpx.H(m.agentUninstalled))
 	r.Get("/ws", m.agentSocket)
 	r.Get("/whoami", httpx.H(m.agentWhoami))
 	r.Post("/tickets", httpx.H(m.agentTicket))
@@ -89,7 +100,11 @@ func (f *enrollFixture) enroll(machine, host string, extra map[string]any) enrol
 		fields[k] = v
 	}
 	body, _ := json.Marshal(fields)
-	res, err := http.Post(f.srv.URL+"/enroll", "application/json", bytes.NewReader(body))
+	req, err := http.NewRequest("POST", f.srv.URL+"/enroll", bytes.NewReader(body))
+	mustDo(f.t, err)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Test-Address", f.from)
+	res, err := http.DefaultClient.Do(req)
 	mustDo(f.t, err)
 	defer res.Body.Close()
 	var out enrollAnswer

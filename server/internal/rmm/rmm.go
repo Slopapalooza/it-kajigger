@@ -267,6 +267,7 @@ func MountAgent(r chi.Router, a *app.App) {
 	r.Post("/enroll", httpx.H(m.enroll))
 	r.Get("/ws", m.agentSocket)
 	r.Get("/whoami", httpx.H(m.agentWhoami))
+	r.Post("/uninstalled", httpx.H(m.agentUninstalled))
 	r.Post("/tickets", httpx.H(m.agentTicket))
 	r.Get("/download/{component}", httpx.H(m.agentDownload))
 	r.Get("/library/{version}", httpx.H(m.agentLibraryDownload))
