@@ -338,6 +338,12 @@ and vendors they need to QuickBooks Online, Xero, or QuickBooks Desktop, one way
 made. Administrators only. The procedure for connecting an existing company is in
 [docs/accounting-setup.md](../accounting-setup.md).
 
+Links, mappings, and sync records belong to one company, kept with its own ID (`company`; QuickBooks Online: the realm, Xero:
+the organization, QuickBooks Desktop: the path of the company file). When another company connects, nothing is sent to it: it
+waits as `new_company` until `POST /accounting/company` decides, and the connection in use goes on. A connection made before
+the company was kept records it at its next use. Links whose company was disconnected before that have no known company, so the
+next company to connect waits too, with `can_keep`.
+
 Records dated on or after `sync_from` are sent: invoices once they leave draft (a change to an invoice's lines,
 dates, or totals sends it again as an update in QuickBooks Online and Xero; a voided invoice is voided there);
 payments (less refunds) applied to their invoices; the card fee collected with a payment, once the payment is sent;
@@ -352,9 +358,10 @@ only read the catalog).
 
 | Method | Path | Notes |
 |---|---|---|
-| GET | `/accounting` | `settings, connection, catalog {fetched_at, counts, refresh_requested}, connected, has_client_secret, has_qbd_password, redirect_url, qbwc_url, counts` (by status; `waiting` = failed for a missing mapping or link), `pending, sync_from, checklist {items: [{key, label, detail, done, required, tab}], ready}` (`tab`: the tab of this page that fixes the step, or another page's path), `mapping` (the mapping rows below), `billing {card_enabled, ach_enabled, card_fee_enabled, stripe_configured}, review {client, vendor}` (`{undecided, likely, linked, create, skipped}`) |
-| PUT | `/accounting` | settings plus `client_secret`. Unknown mapping keys are refused. Changing the system or app forgets the connection; changing the system clears the mappings |
-| POST | `/accounting/connect` | `{url}` to send the administrator to (OAuth 2.0); the system returns to `GET /accounting/callback`, which reads the catalog |
+| GET | `/accounting` | `settings, connection, company {id, name}` (the company the links belong to, or null), `new_company {id, name, found_at, found_by, can_keep}` (another company that waits for a decision, or null), `catalog {fetched_at, counts, refresh_requested}, connected, has_client_secret, has_qbd_password, redirect_url, qbwc_url, counts` (by status; `waiting` = failed for a missing mapping or link), `pending, sync_from, checklist {items: [{key, label, detail, done, required, tab}], ready}` (`tab`: the tab of this page that fixes the step, or another page's path), `mapping` (the mapping rows below), `billing {card_enabled, ach_enabled, card_fee_enabled, stripe_configured}, review {client, vendor}` (`{undecided, likely, linked, create, skipped}`) |
+| PUT | `/accounting` | settings plus `client_secret` and `company_id` (optional: the `company.id` the page was loaded with; 409 when another company was connected since). Unknown mapping keys are refused. Changing the system or app forgets the connection; changing the system clears the mappings |
+| POST | `/accounting/connect` | `{url}` to send the administrator to (OAuth 2.0); the system returns to `GET /accounting/callback`, which reads the catalog, or keeps another company waiting |
+| POST | `/accounting/company` | `{id, action}` decides about `new_company` (`id`: the one that was shown; 409 when it changed). `new_links`: connect it and remove the links, mappings, catalog, and sync records of the earlier company, except clients and vendors that are never sent; `sync_from` must be confirmed again before anything is sent. `same_company` (only with `can_keep`): connect it and keep everything. `cancel`: do not connect it. Returns the status |
 | POST | `/accounting/disconnect`, `/accounting/sync`, `/accounting/retry` | forget the authorization; send what is pending now (QuickBooks Online and Xero); retry failures |
 | GET | `/accounting/catalog?kind=account\|item\|tax_code\|customer\|vendor&q=&limit=` | the cached catalog: `{items: [{kind, id, name, code, type, detail, email, account_id, expense_account_id, parent, group}]}`. Customers and vendors are searched (50 by default); accounts carry `group` (`income, expense, cogs, asset, bank, card, ar, ap, liability, equity, other`) |
 | POST | `/accounting/catalog/refresh` (also `/accounting/lists`) | read the chart of accounts, items, tax codes, customers, and vendors again; QuickBooks Desktop reads them on the next Web Connector run |
@@ -409,7 +416,9 @@ fees, credit each clearing account its gross); Xero gets, per clearing bank acco
 QuickBooks Online uses minor version 75. A total that differs from the invoice's (usually a tax mapping) is kept as
 a warning on the record. QuickBooks Desktop: a Web Connector run reads the catalog (items, sales tax items,
 accounts, customers, vendors) every 12 hours or when asked, then adds customers and vendors (looking one up when its
-name is taken), invoices, payments, surcharges, bills, bill payments, payout journal entries, and voids; changes to
+name is taken), invoices, payments, surcharges, bills, bill payments, payout journal entries, and voids. The first run
+records the company file. A run with another file open gets no request; its error says which file is expected, and an
+`accounting.other_company` warning activity is added. Opening the recorded file again ends the question. Changes to
 invoices and bills already in QuickBooks Desktop are not sent. The Web Connector requires HTTPS except on localhost. An add
 request is marked in flight (`accounting_sync.sending_at`) until QuickBooks answers. When the answer is lost (the
 server restarts, the session expires, or QuickBooks reports an error after it may have applied the request), the next

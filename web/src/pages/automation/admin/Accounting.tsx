@@ -25,7 +25,11 @@ type Status = {
   billing: { card_enabled: boolean; ach_enabled: boolean; card_fee_enabled: boolean; stripe_configured: boolean };
   review: { client: ReviewCounts | null; vendor: ReviewCounts | null };
   connection: { company: string; connected_at: string | null; connected_by: string; last_pass_at: string | null; last_error: string; qbwc_at: string | null };
+  company: { id: string; name: string } | null; // the company the links and mappings belong to
+  new_company: NewCompany | null;
 };
+/** Another company than the one the links belong to: it connected, and nothing is sent to it until this is decided. */
+type NewCompany = { id: string; name: string; found_at: string; found_by: string; can_keep: boolean };
 type SyncRecord = {
   entity: string; local_id: number; status: string; external_id: string | null; external_number: string | null; error: string | null; warning: string | null;
   missing: string | null; attempts: number; next_try_at: string | null; updated_at: string; label: string | null; client_name: string | null;
@@ -84,7 +88,7 @@ function Page() {
     try { await fn(); } catch (e) { toast(errorMessage(e), "error"); } finally { setBusy(null); }
   };
   const save = () => run("save", async () => {
-    apply(await api.put<Status>("/accounting", { ...form, client_secret: secret || undefined }));
+    apply(await api.put<Status>("/accounting", { ...form, client_secret: secret || undefined, company_id: data.company?.id }));
     setSecret("");
     toast("Accounting settings saved");
   });
@@ -99,6 +103,21 @@ function Page() {
   const refresh = () => run("lists", async () => {
     apply(await api.post<Status>("/accounting/catalog/refresh"));
     toast(form.provider === "qbd" ? "The lists will be read on the next Web Connector run" : "Lists read");
+  });
+  const decide = (n: NewCompany, action: "new_links" | "same_company" | "cancel") => run(action, async () => {
+    if (action === "new_links" && !(await confirm({
+      title: `Start with new links for ${n.name}?`, confirmLabel: "Start with new links", danger: true,
+      message: `The customer and vendor links, the mappings, and the list of what was sent${data.company ? ` to ${data.company.name}` : ""} are removed here and cannot be brought back. Nothing changes in the accounting system, and clients and vendors you skipped stay skipped. Then map and link again, and confirm the first date to send, so nothing that is already in the books of ${n.name} is sent again.`,
+    }))) return;
+    const s = await api.post<Status>("/accounting/company", { id: n.id, action });
+    if (action === "cancel") {
+      qc.setQueryData(["accounting"], s);
+      toast(`${n.name} was not connected`);
+      return;
+    }
+    apply(s);
+    toast(action === "same_company" ? `Connected to ${n.name} with the links you have`
+      : form.provider === "qbd" ? `The lists of ${n.name} will be read on the next Web Connector run` : `Connected to ${n.name}. Map its accounts next.`);
   });
   const apiSystem = form.provider === "qbo" || form.provider === "xero";
   const system = SYSTEM_NAMES[form.provider];
@@ -119,6 +138,10 @@ function Page() {
     <>
       <UnsavedGuard dirty={dirty} />
       <PageHeader icon={BookOpenCheck} title="Accounting" subtitle="One-way sync of invoices, payments, purchases, and Stripe payouts to your accounting system." />
+      {active && data.new_company && (
+        <CompanyNotice company={data.new_company} linked={data.company?.name ?? ""} desktop={form.provider === "qbd"} connected={data.connected} busy={busy}
+          onDecide={(action) => void decide(data.new_company!, action)} />
+      )}
       {active && !ck.ready && tab !== "setup" && (
         <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-300 bg-amber-50 px-4 py-2.5 text-[13px] text-amber-900">
           <span className="flex items-center gap-2"><AlertTriangle className="size-4" />Syncing is paused until the setup checklist is done ({left} left).</span>
@@ -179,6 +202,7 @@ function Page() {
               <Card title="QuickBooks Web Connector" actions={data.connection.qbwc_at ? <Badge tone="green" dot>Last run {fmtDateTime(data.connection.qbwc_at)}</Badge> : <Badge dot>Never run</Badge>}>
                 <div className="space-y-3 text-[13px] text-ink-600">
                   <p>On the PC with QuickBooks: open the Web Connector, choose <span className="font-medium">Add an application</span>, and load the file below. Enter the password when the Web Connector asks, and leave QuickBooks open with the company file. The Web Connector needs this server's address over HTTPS.</p>
+                  {data.company && !providerChanged && <p>Company file: <span className="font-medium text-ink-900">{data.company.name}</span></p>}
                   <CopyField label="Service address" value={data.qbwc_url} />
                   {qbdPass && <CopyField label="Password (shown once)" value={qbdPass} />}
                   <div className="flex flex-wrap gap-2">
@@ -273,6 +297,30 @@ function Page() {
       )}
       <SaveBar dirty={dirty} saving={busy === "save"} onSave={() => void save()} onDiscard={() => { setForm(data.settings); setSecret(""); }} saveLabel="Save accounting settings" />
     </>
+  );
+}
+
+/** Asks what to do with a company that is not the one the links and mappings belong to. */
+function CompanyNotice({ company, linked, desktop, connected, busy, onDecide }: {
+  company: NewCompany; linked: string; desktop: boolean; connected: boolean; busy: string | null; onDecide: (action: "new_links" | "same_company" | "cancel") => void;
+}) {
+  return (
+    <div className="mb-4 rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-[13px] text-amber-900" role="alert">
+      <p className="flex items-center gap-2 font-medium"><AlertTriangle className="size-4 shrink-0" />
+        {linked ? `${company.name} is not ${linked}, the company your links and mappings belong to` : `Is ${company.name} the company your links and mappings belong to?`}
+      </p>
+      <p className="mt-1">
+        {linked ? "" : "The earlier company was disconnected before its ID was kept. "}
+        Customers and accounts have other IDs in another company, so nothing is sent to {company.name} until you decide.
+        {desktop ? ` To go on with ${linked}, open it in QuickBooks again. If it is the same company and the file was moved or renamed, keep the links.`
+          : linked && connected ? ` ${linked} stays connected until then.` : ""}
+      </p>
+      <div className="mt-2.5 flex flex-wrap gap-2">
+        {company.can_keep && <Button size="sm" disabled={!!busy} loading={busy === "same_company"} onClick={() => onDecide("same_company")}>It is the same company, keep the links</Button>}
+        <Button size="sm" disabled={!!busy} loading={busy === "new_links"} onClick={() => onDecide("new_links")}>Start with new links</Button>
+        <Button size="sm" variant="ghost" disabled={!!busy} loading={busy === "cancel"} onClick={() => onDecide("cancel")}>Cancel</Button>
+      </div>
+    </div>
   );
 }
 

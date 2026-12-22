@@ -1218,6 +1218,7 @@ export function register() {
     billing: { card_enabled: settings.card_enabled, ach_enabled: settings.ach_enabled, card_fee_enabled: settings.card_fee_enabled, stripe_configured: settings.stripe_configured },
     review: { client: null, vendor: null },
     connection: { company: "", connected_at: null, connected_by: "", last_pass_at: null, last_error: "", qbwc_at: null },
+    company: null, new_company: null,
   }));
   get("/accounting/records", () => ({ items: [], total: 0 }));
   get("/accounting/catalog", () => ({ items: [], total: 0 }));
