@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -701,24 +702,18 @@ func contentTypeOf(v any) string {
 
 // ---------------------------------------------------------------- lists
 
-// Query parameters a client-scoped caller may not set: the tenant is always forced.
-var tenantParams = []string{"tenant", "tenant_id", "tenant_group", "tenant_group_id"}
-
-func isTenantParam(key string) bool {
-	for _, p := range tenantParams {
-		if key == p || strings.HasPrefix(key, p+"__") {
-			return true
-		}
-	}
-	return false
-}
-
-// listQuery turns the caller's query string into the query sent to NetBox.
-func listQuery(in url.Values, t *ObjectType, clientScoped bool) url.Values {
+// listQuery turns the caller's query string into the query sent to NetBox. In client scope only the parameters in
+// listParams go on.
+func listQuery(in url.Values, t *ObjectType, clientScoped bool) (url.Values, error) {
 	q := url.Values{}
 	for k, v := range in {
-		if clientScoped && isTenantParam(k) {
-			continue
+		if clientScoped {
+			if isDroppedParam(k) {
+				continue
+			}
+			if err := checkListParam(k); err != nil {
+				return nil, err
+			}
 		}
 		q[k] = append([]string(nil), v...)
 	}
@@ -742,7 +737,7 @@ func listQuery(in url.Values, t *ObjectType, clientScoped bool) url.Values {
 			q.Set("omit", cur+","+omit)
 		}
 	}
-	return q
+	return q, nil
 }
 
 type listResult struct {
@@ -750,6 +745,28 @@ type listResult struct {
 	Total int64             `json:"total"`
 	// ParentsTruncated is set when a parent-scoped list could only cover the tenant's first maxParents parents.
 	ParentsTruncated bool `json:"parents_truncated,omitempty"`
+}
+
+var errOtherTenant = &httpx.Error{Status: http.StatusBadGateway, Code: "netbox_other_tenant",
+	Message: "NetBox answered with records of another tenant, so this list is not shown; the server log names the record"}
+
+// checkTenant fails a client's list when it holds a record of another tenant. The list was limited to the tenant, so
+// such a record means the limit did not work: leaving out only that record would hide it and make the total wrong. A
+// record without a tenant belongs to nobody else and passes.
+func (s *scope) checkTenant(t *ObjectType, items []json.RawMessage) error {
+	for _, raw := range items {
+		obj, err := decodeObject(raw)
+		if err != nil {
+			return httpErr(&ConnError{Reason: "NetBox sent an unexpected response"})
+		}
+		if obj["tenant"] == nil || refID(obj, "tenant") == s.tenant {
+			continue
+		}
+		slog.Error("netbox: a client's list held a record of another tenant", "client_id", s.clientID, "tenant_id", s.tenant,
+			"endpoint", t.Endpoint, "record_id", objID(obj), "record_tenant_id", refID(obj, "tenant"))
+		return errOtherTenant
+	}
+	return nil
 }
 
 // list runs a list query for type t within the scope. q must come from listQuery.
@@ -776,7 +793,19 @@ func (s *scope) list(ctx context.Context, t *ObjectType, q url.Values) (*listRes
 	}
 
 	switch t.Scope {
-	case ScopeTenant, ScopeTenantFilter:
+	case ScopeTenant:
+		q.Set("tenant_id", s.tenantStr())
+		askForTenant(q, t)
+		res, err := one(false)
+		if err != nil {
+			return nil, err
+		}
+		if err := s.checkTenant(t, res.Items); err != nil {
+			return nil, err
+		}
+		return res, nil
+
+	case ScopeTenantFilter:
 		q.Set("tenant_id", s.tenantStr())
 		return one(false)
 

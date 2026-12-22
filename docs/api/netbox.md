@@ -18,7 +18,7 @@ All errors use the standard shape `{"error": "...", "code": "...", "fields": {..
 | Status | `code` | Meaning |
 |---|---|---|
 | 400 | `netbox_rejected` | NetBox validation failed. `fields` is NetBox's map: `{"name": ["msg"], "__all__": ["non-field msg"]}`. Also returned for an invalid list filter value. |
-| 400 | `invalid` | Rejected by IT-Kajigger before reaching NetBox (missing or foreign parent, non-numeric id). Same `fields` shape. |
+| 400 | `invalid` | Rejected by IT-Kajigger before reaching NetBox (missing or foreign parent, non-numeric id, a query parameter that client-scoped lists do not take). Same `fields` shape. |
 | 400 | (none) | Malformed request (bad JSON, array body, missing required query parameter). |
 | 403 | `netbox_tenant_locked` | A client-scoped write tried to assign a different tenant. |
 | 403 | `netbox_global_type` | A client-scoped write on a shared catalog type. Use the global route. |
@@ -31,6 +31,7 @@ All errors use the standard shape `{"error": "...", "code": "...", "fields": {..
 | 409 | `netbox_already_linked`, `netbox_tenant_in_use` | Link conflicts (see Tenant mapping). |
 | 502 | `netbox_forbidden` | NetBox rejected the API token or the token lacks permission. |
 | 502 | `netbox_unreachable` | Connection failure, timeout, TLS failure, or redirect. `error` says which. |
+| 502 | `netbox_other_tenant` | A client-scoped list came back from NetBox with a record of another tenant. Nothing of the list is returned; the server log has the record's id. |
 | 502 | `netbox_error` | Any other NetBox failure (5xx). |
 
 ## Configuration
@@ -71,7 +72,7 @@ Scopes, and what a **client-scoped** route does with each:
 
 | `scope` | Lists | Create | Detail / update / delete |
 |---|---|---|---|
-| `tenant` | Forced to the tenant. | `tenant` is forced to the client's tenant (whatever the body says). | 404 unless the record's tenant matches. A body with `tenant` other than the client's tenant id (number) is refused with 403. |
+| `tenant` | Forced to the tenant, and every record in the answer is checked (502 `netbox_other_tenant`). | `tenant` is forced to the client's tenant (whatever the body says). | 404 unless the record's tenant matches. A body with `tenant` other than the client's tenant id (number) is refused with 403. |
 | `tenant_filter` | Forced to the tenant (resolved through the device). | The `parents[].field` (`device`; `master` for virtual chassis) is required and must be the numeric id of a record of this tenant. | 404 unless owned. Moving it to another tenant's parent is refused (400). |
 | `parent` | With a `parents[].filter` in the query: each id must belong to the tenant (404 otherwise). Without: restricted to all of the tenant's parents (first 500; `parents_truncated: true` when there are more; with more than 100 parents the result is paged in parent-id blocks, so `ordering` applies within a block). | The parent (`parents[].field`, or the `generic` pair) is required and must belong to the tenant. | 404 unless the parent is owned. Re-parenting to a foreign parent is refused (400). |
 | `global` | Shared catalog, same result in every context (cached about 30 s; any write through this API to the same type clears it). | 403 `netbox_global_type`. Write through the global route. | Readable; writes 403. |
@@ -111,13 +112,20 @@ Client-scoped (tenant enforced) and global (no tenant forcing; for the shared ca
 | PATCH update | `/clients/{id}/netbox/o/{app}/{model}/{nbid}` | `/netbox/o/{app}/{model}/{nbid}` |
 | DELETE | `/clients/{id}/netbox/o/{app}/{model}/{nbid}` | `/netbox/o/{app}/{model}/{nbid}` |
 
-- **List** -> `{"items": [...], "total": n}` (plus `parents_truncated` in the case above). Every query parameter is
-  passed to NetBox, so all NetBox filters work: `q` (free text), `limit` (default 50, max 1000), `offset`,
-  `ordering=name,-created`, `brief=true`, `fields=a,b`, `omit=a,b`, and field filters such as `status=active`,
-  `site_id=3`, `name__ic=fw`. Repeating a parameter means OR. `sort=-name` is accepted as an alias of `ordering`.
-  In client scope `tenant`, `tenant_id`, `tenant_group`, `tenant_group_id` (and their `__n` style variants) are
-  dropped. Device and virtual machine lists leave out `config_context` unless `fields` or `brief` is given.
-  NetBox silently ignores filter names it does not know.
+- **List** -> `{"items": [...], "total": n}` (plus `parents_truncated` in the case above). Query parameters are
+  passed to NetBox: `q` (free text), `limit` (default 50, max 1000), `offset`, `ordering=name,-created`, `brief=true`,
+  `fields=a,b`, `omit=a,b`, and field filters such as `status=active`, `site_id=3`, `name__ic=fw`. Repeating a
+  parameter means OR. `sort=-name` is accepted as an alias of `ordering`. Device and virtual machine lists leave out
+  `config_context` unless `fields` or `brief` is given. NetBox silently ignores filter names it does not know.
+- **List in client scope**: these rules come on top.
+  - `tenant`, `tenant_id`, `tenant_group`, `tenant_group_id`, and saved filters (`filter`, `filter_id`), with their
+    `__n` style variants, are dropped. Send the values of a saved filter as parameters of their own instead.
+  - Only the parameters named in `server/internal/netbox/listparams.go` are passed on: the ones above, NetBox's field
+    filters with any lookup suffix, and `cf_<name>` for custom fields. Another name is refused (400 `invalid`), so
+    that nobody takes the whole list for a filtered one. The global routes pass every parameter on.
+  - Lists of `tenant` types always hold each record's `tenant`, also with `fields` or `omit`. With `brief=true` they
+    hold `id`, `url`, `display`, `description`, `tenant`, and the columns of the type that are its own fields, without
+    counts.
 - **Detail** -> the NetBox record (devices and VMs include `config_context`). Query parameters are ignored.
 - **Create** -> 201 with the created record. Body: one JSON object (arrays / bulk are refused with 400).
 - **Update** -> 200 with the updated record. Body: the fields to change.

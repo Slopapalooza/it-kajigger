@@ -140,7 +140,11 @@ func (m *module) listObjects(clientScoped bool) httpx.Handler {
 		if err != nil {
 			return err
 		}
-		res, err := s.list(r.Context(), t, listQuery(r.URL.Query(), t, clientScoped))
+		q, err := listQuery(r.URL.Query(), t, clientScoped)
+		if err != nil {
+			return err
+		}
+		res, err := s.list(r.Context(), t, q)
 		if err != nil {
 			return err
 		}
