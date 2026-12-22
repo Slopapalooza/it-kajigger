@@ -634,6 +634,11 @@ impl Core {
 
     /// Collects one section, sends it, and returns the data.
     pub async fn collect_and_send(&self, section: Section) -> Result<Value> {
+        self.collect_and_send_with(section, true).await
+    }
+
+    /// [`Core::collect_and_send`]; without `third_party`, a patch scan looks for Windows updates only.
+    pub async fn collect_and_send_with(&self, section: Section, third_party: bool) -> Result<Value> {
         // One collection per section at a time. Sections do not wait for
         // each other: the software list after an install must not sit behind
         // a Windows Update scan that takes minutes.
@@ -658,6 +663,7 @@ impl Core {
                 self.library.report(self).await
             } else {
                 let options = inventory::Options {
+                    third_party,
                     escrow_recovery_keys: self.policy().config.agent.escrow_recovery_keys,
                     ..inventory::Options::default()
                 };
@@ -676,6 +682,11 @@ impl Core {
 
     /// Sends the given sections, logging (not propagating) failures.
     pub async fn send_inventory(&self, sections: &[Section]) {
+        self.send_inventory_with(sections, true).await
+    }
+
+    /// [`Core::send_inventory`]; without `third_party`, a patch scan looks for Windows updates only.
+    pub async fn send_inventory_with(&self, sections: &[Section], third_party: bool) {
         for section in sections {
             if self.stop.is_canceled() || !self.is_connected() {
                 return;
@@ -683,7 +694,7 @@ impl Core {
             if !self.is_approved() && *section != Section::System {
                 continue;
             }
-            if let Err(e) = self.collect_and_send(*section).await {
+            if let Err(e) = self.collect_and_send_with(*section, third_party).await {
                 log::warn!(target: "inventory", "{} inventory failed: {e:#}", section.as_str());
             }
         }

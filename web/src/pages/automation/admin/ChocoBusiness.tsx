@@ -9,8 +9,9 @@ import { fmtDate } from "@/lib/format";
 
 type License = { id: string; name: string; type: string; expires: string | null };
 type Source = { name: string; url: string; priority: number; username: string; has_password: boolean };
-/** license_unreadable: a license is stored, but the server cannot open it. */
-type Business = { license: License | null; license_unreadable?: boolean; sources: Source[]; community: boolean };
+/** license_unreadable: a license is stored, but the server cannot open it. problem: why Chocolatey jobs fail, a source's
+ * password included. */
+type Business = { license: License | null; license_unreadable?: boolean; problem?: string | null; sources: Source[]; community: boolean };
 /** A source as sent: the password left out keeps it, "" clears it. */
 type SourceIn = { name: string; url: string; priority: number; username: string; password?: string };
 
@@ -181,6 +182,8 @@ export function ChocoBusinessCard() {
             {(b.license || b.license_unreadable) && <Button size="sm" variant="ghost" icon={Trash2} onClick={() => void removeLicense()}>Remove</Button>}
           </span>
         </div>
+
+        {b.problem && !b.license_unreadable && <p className="text-red-700">Chocolatey jobs fail: {b.problem}.</p>}
 
         <div>
           <div className="mb-1.5 flex items-center justify-between">

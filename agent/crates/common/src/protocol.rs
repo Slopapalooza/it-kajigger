@@ -1530,11 +1530,22 @@ impl Default for RebootSpec {
     }
 }
 
+/// `chocolatey` is read apart (see [`ChocoSettings`]).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PatchScanPayload {
+    /// Look for Windows updates only, and do not run Chocolatey: the server could not send its settings.
+    #[serde(default)]
+    pub windows_only: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PatchInstallPayload {
     pub update_ids: Vec<String>,
     #[serde(default)]
     pub reboot: RebootSpec,
+    /// The scan after the installation is a `windows_only` one.
+    #[serde(default)]
+    pub windows_only: bool,
 }
 
 /// One entry of the `patch_install` result.
@@ -3216,6 +3227,18 @@ mod tests {
         let p: PatchInstallPayload = serde_json::from_value(json!({"update_ids": []})).expect("patch defaults");
         assert_eq!(p.reboot.mode, RebootMode::None);
         assert_eq!(p.reboot.delay_minutes, 15);
+        assert!(!p.windows_only);
+        let p: PatchInstallPayload =
+            serde_json::from_value(json!({"update_ids": [], "windows_only": true})).expect("windows only");
+        assert!(p.windows_only);
+        for (payload, windows_only) in [
+            (json!({}), false),
+            (json!({"chocolatey": {"community": true}}), false),
+            (json!({"windows_only": true}), true),
+        ] {
+            let p: PatchScanPayload = serde_json::from_value(payload).expect("scan");
+            assert_eq!(p.windows_only, windows_only);
+        }
 
         let item = PatchInstallResultItem {
             update_id: "x".into(),

@@ -75,8 +75,14 @@ var sampleFields = map[string]string{"KJ_FIELD_ASSET_TAG": "A-1042", "KJ_CLIENT_
 // sampleScriptFrame reads docs/protocol-samples/script-job.json.
 func sampleScriptFrame(t *testing.T) map[string]any {
 	t.Helper()
+	return sampleFrame(t, "script-job.json")
+}
+
+// sampleFrame reads a message in docs/protocol-samples, which the agent's tests read too.
+func sampleFrame(t *testing.T, name string) map[string]any {
+	t.Helper()
 	_, here, _, _ := runtime.Caller(0)
-	raw, err := os.ReadFile(filepath.Join(filepath.Dir(here), "../../../docs/protocol-samples/script-job.json"))
+	raw, err := os.ReadFile(filepath.Join(filepath.Dir(here), "../../../docs/protocol-samples", name))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -243,10 +243,12 @@ fn os_update_json(u: RawUpdate) -> Option<Value> {
     }))
 }
 
-/// Builds the `patches` inventory document from the two sources.
-fn build_inventory(scan: RawScan, outdated: Vec<crate::choco::Outdated>) -> Value {
+/// Builds the `patches` inventory document from the two sources. `outdated` is `None` when Chocolatey was not asked:
+/// the report then says that it does not know which third-party updates are missing.
+fn build_inventory(scan: RawScan, outdated: Option<Vec<crate::choco::Outdated>>) -> Value {
+    let left_out = outdated.is_none();
     let mut missing: Vec<Value> = scan.missing.into_iter().filter_map(os_update_json).collect();
-    for p in outdated.into_iter().filter(|p| !p.pinned) {
+    for p in outdated.into_iter().flatten().filter(|p| !p.pinned) {
         missing.push(json!({
             "update_id": p.id,
             "kind": "software",
@@ -276,12 +278,36 @@ fn build_inventory(scan: RawScan, outdated: Vec<crate::choco::Outdated>) -> Valu
             }))
         })
         .collect();
-    json!({ "scanned_at": now_rfc3339(), "missing": missing, "recently_installed": recently_installed })
+    let mut doc = json!({ "scanned_at": now_rfc3339(), "missing": missing, "recently_installed": recently_installed });
+    if left_out {
+        doc["scans"] = json!({ "software": { "state": "incomplete", "error": LEFT_OUT } });
+    }
+    doc
+}
+
+const LEFT_OUT: &str =
+    "The scan looked for Windows updates only, because the server could not send the Chocolatey settings";
+
+/// The outdated packages, from `ask`, or `None` without asking when third-party updates are left out.
+async fn outdated_packages(
+    third_party: bool,
+    ask: impl std::future::Future<Output = Result<Option<Vec<crate::choco::Outdated>>>>,
+) -> Option<Vec<crate::choco::Outdated>> {
+    if !third_party {
+        return None;
+    }
+    Some(match ask.await {
+        Ok(list) => list.unwrap_or_default(),
+        Err(e) => {
+            log::warn!(target: "updates", "choco outdated failed: {e:#}");
+            Vec::new()
+        }
+    })
 }
 
 /// Scans Windows Update and Chocolatey and returns the `patches` inventory.
-/// `online: false` reads only what Windows Update already knows locally.
-pub async fn scan(online: bool) -> Result<Value> {
+/// `online: false` reads only what Windows Update already knows locally; without `third_party`, Chocolatey is not run.
+pub async fn scan(online: bool, third_party: bool) -> Result<Value> {
     let run = |online: bool| async move {
         let env = [("KJ_ONLINE", if online { "1" } else { "0" }.to_string())];
         crate::ps::run_json::<RawScan>(SCAN_SCRIPT, &env, Duration::from_secs(1800)).await
@@ -300,13 +326,7 @@ pub async fn scan(online: bool) -> Result<Value> {
         }
         Err(e) => return Err(e.context("Windows Update could not be queried")),
     };
-    let outdated = match crate::choco::list_outdated().await {
-        Ok(list) => list.unwrap_or_default(),
-        Err(e) => {
-            log::warn!(target: "updates", "choco outdated failed: {e:#}");
-            Vec::new()
-        }
-    };
+    let outdated = outdated_packages(third_party, crate::choco::list_outdated()).await;
     Ok(build_inventory(scan, outdated))
 }
 
@@ -411,6 +431,28 @@ mod tests {
         assert_eq!(kb_from_title("KB12"), None);
     }
 
+    /// A scan limited to Windows updates does not run Chocolatey, and its report does not pass for "no third-party
+    /// update is missing".
+    #[tokio::test]
+    async fn a_windows_only_scan_leaves_third_party_updates_out() {
+        let frame: Value = serde_json::from_str(include_str!(
+            "../../../../docs/protocol-samples/patch-scan-windows-only.json"
+        ))
+        .expect("frame");
+        let payload: kajigger_common::protocol::PatchScanPayload =
+            serde_json::from_value(frame["payload"].clone()).expect("payload");
+        let outdated = outdated_packages(!payload.windows_only, async { panic!("Chocolatey was asked") }).await;
+        let v = build_inventory(RawScan::default(), outdated);
+        assert_eq!(v["scans"]["software"]["state"], "incomplete");
+        assert_eq!(v["missing"], json!([]));
+
+        let v = build_inventory(
+            RawScan::default(),
+            outdated_packages(true, async { Ok(Some(vec![])) }).await,
+        );
+        assert!(v.get("scans").is_none(), "{v}");
+    }
+
     #[test]
     fn inventory_shape() {
         let scan: RawScan = serde_json::from_value(json!({
@@ -441,7 +483,8 @@ mod tests {
                 pinned: true,
             },
         ];
-        let v = build_inventory(scan, outdated);
+        let v = build_inventory(scan, Some(outdated));
+        assert!(v.get("scans").is_none());
         assert!(v["scanned_at"].is_string());
         let missing = v["missing"].as_array().expect("missing");
         assert_eq!(missing.len(), 3, "invalid ids and pinned packages are left out");
@@ -489,7 +532,7 @@ mod tests {
             "missing": [{ "update_id": "0F8FAD5B-D9CB-469F-A165-70867728950E", "title": "Update", "category_names": ["Updates"] }]
         }))
         .expect("raw");
-        let v = build_inventory(scan, Vec::new());
+        let v = build_inventory(scan, Some(Vec::new()));
         assert_eq!(v["missing"][0]["optional"], false);
     }
 

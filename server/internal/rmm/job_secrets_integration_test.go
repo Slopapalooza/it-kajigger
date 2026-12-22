@@ -358,3 +358,134 @@ func TestChocolateyJobsWithoutTheirSettingsAreNotSent(t *testing.T) {
 		t.Errorf("not sent again: %v", frames)
 	}
 }
+
+// Windows updates do not wait for a Chocolatey license or password that cannot be read: scans and installs are sent for
+// Windows updates only, whatever a device reports about third-party updates meanwhile changes nothing, and the pages say
+// what to enter again.
+func TestWindowsUpdatesGoOnWithoutTheChocolateySettings(t *testing.T) {
+	j := newJobTest(t)
+	a := j.m.a
+	clear := func() {
+		_, _ = a.DB.Exec(context.Background(), `delete from settings where key = $1 or key like 'choco_business.%'`, chocoBizKey)
+	}
+	clear()
+	t.Cleanup(clear)
+	other, err := vault.New([]byte("another key another key another!"))
+	mustDo(t, err)
+	enc, err := other.Seal("x")
+	mustDo(t, err)
+	unreadable := func(key string) {
+		mustExec(t, j.ctx, a.DB, `insert into settings(key, value_enc) values($1, $2) on conflict (key) do update set value_enc = excluded.value_enc`, key, enc)
+	}
+	off := false
+	mustDo(t, a.SetSetting(j.ctx, chocoBizKey, chocoBusiness{Sources: []chocoSource{{Name: "corp", URL: "https://choco.example.test/v2", HasPassword: true}}, Community: &off}))
+	const osID, newOS = "0f8fad5b-d9cb-469f-a165-70867728950e", "1f8fad5b-d9cb-469f-a165-70867728950e"
+	for _, p := range [][3]string{{"os", osID, "approved"}, {"software", "git", "approved"}, {"software", "zoom", "rejected"}, {"software", "7zip", "failed"}} {
+		mustExec(t, j.ctx, a.DB, `insert into device_patches(device_id, kind, update_id, title, status) values($1, $2, $3, $3, $4)`, j.deviceID, p[0], p[1], p[2])
+	}
+	software := func() string {
+		t.Helper()
+		var out string
+		mustDo(t, a.DB.QueryRow(j.ctx, `select coalesce(string_agg(update_id || ' ' || status, ', ' order by update_id), '') from device_patches
+			where device_id = $1 and kind = 'software'`, j.deviceID).Scan(&out))
+		return out
+	}
+	problem := func() string {
+		t.Helper()
+		r := chi.NewRouter()
+		r.Get("/b", httpx.H(j.m.getChocoBusiness))
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, adminRequest("GET", "/b", ""))
+		var b struct {
+			Problem *string `json:"problem"`
+		}
+		mustDo(t, json.Unmarshal(rec.Body.Bytes(), &b))
+		return deref(b.Problem)
+	}
+	send := func() (scan, install, upgrade int64, frames map[float64]map[string]any) {
+		t.Helper()
+		scan = j.queue(jobSpec{Kind: "patch_scan", Name: "Scan for updates"})
+		install = j.queue(jobSpec{Kind: "patch_install", Name: "Install 1 Windows update", Payload: map[string]any{"update_ids": []string{osID}}})
+		upgrade = j.queue(jobSpec{Kind: "software_upgrade", Name: "Install 1 third-party update", Payload: map[string]any{"packages": []string{"none"}, "all": false}})
+		mustExec(t, j.ctx, a.DB, `update jobs set not_before = null where device_id = $1`, j.deviceID)
+		frames = map[float64]map[string]any{}
+		for _, f := range j.connect(j.ctx) {
+			frames[f["job_id"].(float64)] = f["payload"].(map[string]any)
+		}
+		return
+	}
+	report := func(missing, more string) {
+		t.Helper()
+		mustDo(t, j.m.ingestPatches(j.ctx, j.deviceID, json.RawMessage(`{"scanned_at":"2026-12-01T10:00:00Z","missing":[`+missing+`],"recently_installed":[]`+more+`}`)))
+	}
+	const windows = `{"update_id":"` + newOS + `","kind":"os","title":"Cumulative Update","severity":"critical"}`
+	const before = "7zip failed, git approved, zoom rejected"
+
+	for _, c := range []struct{ key, reason string }{
+		{chocoBizPasswordKey("corp"), "the password of the package source corp could not be read; an administrator can enter it again under Administration > Chocolatey packages"},
+		{chocoBizLicenseKey, "the Chocolatey license could not be read; an administrator can upload it again under Administration > Chocolatey packages"},
+	} {
+		mustDo(t, a.SetSecret(j.ctx, chocoBizPasswordKey("corp"), "pw"))
+		unreadable(c.key)
+		scan, install, upgrade, frames := send()
+		if want := sampleFrame(t, "patch-scan-windows-only.json")["payload"]; !reflect.DeepEqual(any(frames[float64(scan)]), want) {
+			t.Errorf("%s: scan sent with %v, want %v", c.key, frames[float64(scan)], want)
+		}
+		if want := map[string]any{"update_ids": []any{osID}, "windows_only": true}; !reflect.DeepEqual(frames[float64(install)], want) {
+			t.Errorf("%s: install sent with %v, want %v", c.key, frames[float64(install)], want)
+		}
+		if _, sent := frames[float64(upgrade)]; sent {
+			t.Errorf("%s: the third-party install was sent", c.key)
+		}
+		if status, jobError, _ := j.job(upgrade); status != "failed" || jobError != c.reason {
+			t.Errorf("%s: third-party install: %s, %q", c.key, status, jobError)
+		}
+		if status, _, note := j.job(scan); status != "sent" || note != "Third-party updates were left out of this scan: "+c.reason+"." {
+			t.Errorf("%s: scan: %s, note %q", c.key, status, note)
+		}
+		if got := problem(); got != c.reason {
+			t.Errorf("%s: the pages say %q", c.key, got)
+		}
+		// Older agents ask the sources the device has: an empty list when none answers, or another source's versions.
+		report(windows, "")
+		if got := software(); got != before {
+			t.Errorf("%s: after an empty list: %s", c.key, got)
+		}
+		report(windows+`,{"update_id":"vlc","kind":"software","title":"vlc","new_version":"3"},{"update_id":"zoom","kind":"software","title":"zoom","new_version":"9"}`, "")
+		if got := software(); got != before {
+			t.Errorf("%s: after a list from the device's own sources: %s", c.key, got)
+		}
+		mustDo(t, a.SetSecret(j.ctx, c.key, ""))
+	}
+	// The Windows part of those reports counted.
+	var windowsPart bool
+	mustDo(t, a.DB.QueryRow(j.ctx, `select (select status from device_patches where device_id = d.id and update_id = $2) = 'installed'
+		and exists(select 1 from device_patches where device_id = d.id and update_id = $3 and severity = 'critical')
+		and patch_summary->>'last_scan_at' is not null from devices d where id = $1`, j.deviceID, osID, newOS).Scan(&windowsPart))
+	if !windowsPart {
+		t.Error("the Windows updates of the reports were not recorded")
+	}
+
+	// Readable again: nothing to report, scans carry the settings, and a scan that had left them out still changes nothing.
+	mustDo(t, a.SetSecret(j.ctx, chocoBizPasswordKey("corp"), "pw"))
+	if got := problem(); got != "" {
+		t.Errorf("readable: the pages say %q", got)
+	}
+	scan, install, upgrade, frames := send()
+	for _, id := range []int64{scan, upgrade} {
+		if p := frames[float64(id)]; p["chocolatey"] == nil || p["windows_only"] != nil {
+			t.Errorf("readable: job %d sent with %v", id, p)
+		}
+	}
+	if p := frames[float64(install)]; p == nil || p["windows_only"] != nil {
+		t.Errorf("readable: install sent with %v", p)
+	}
+	report(windows, `,"scans":{"software":{"state":"incomplete","error":"left out"}}`)
+	if got := software(); got != before {
+		t.Errorf("after a scan for Windows updates only: %s", got)
+	}
+	report(windows, "")
+	if got := software(); got != "7zip installed, git installed" {
+		t.Errorf("after a full scan: %s", got)
+	}
+}

@@ -139,8 +139,8 @@ let autoRollout = "off";
 let keepBuilds = 3;
 
 /** Chocolatey for Business (Chocolatey packages); kept for the visit. A license file is read for what it says. */
-const chocoBusiness: { license: { id: string; name: string; type: string; expires: string | null } | null; license_unreadable: boolean; sources: { name: string; url: string; priority: number; username: string; has_password: boolean }[]; community: boolean } = {
-  license: null, license_unreadable: false, sources: [], community: true,
+const chocoBusiness: { license: { id: string; name: string; type: string; expires: string | null } | null; license_unreadable: boolean; problem: string | null; sources: { name: string; url: string; priority: number; username: string; has_password: boolean }[]; community: boolean } = {
+  license: null, license_unreadable: false, problem: null, sources: [], community: true,
 };
 
 export function register() {

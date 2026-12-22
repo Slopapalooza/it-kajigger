@@ -214,10 +214,19 @@ func (m *module) jobOpener(ctx context.Context, c *agentConn, batch []outJob) fu
 		switch {
 		case chocoSettingKinds[o.kind]:
 			settings, err := choco()
+			if err != nil && o.kind == "patch_scan" {
+				return windowsOnly(o.payload), "Third-party updates were left out of this scan: " + chocoProblemText(err) + ".", nil
+			}
 			if err != nil || settings == nil {
 				return o.payload, "", err
 			}
 			return withChocoSettings(o.payload, settings), "", nil
+		case o.kind == "patch_install":
+			// It installs Windows updates only, but a scan follows it.
+			if _, err := choco(); err != nil {
+				return windowsOnly(o.payload), "", nil
+			}
+			return o.payload, "", nil
 		case o.kind == "script":
 			names, err := secret()
 			if err != nil {

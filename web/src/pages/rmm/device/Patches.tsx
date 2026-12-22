@@ -10,6 +10,7 @@ import { fmtBytes, fmtDate, plural } from "@/lib/format";
 import { useCan, useScope } from "@/lib/scope";
 import { describeSchedule } from "@/pages/automation/ScheduleEditor";
 import { decidePatches, errorMessage } from "../actions";
+import { ChocoProblem } from "../ChocoProblem";
 import { useAll, useLocalList, useParam } from "../lists";
 import { Ago, Chips, dash, LabelBadge } from "../parts";
 import {
@@ -114,6 +115,7 @@ export default function PatchesTab() {
 
   return (
     <>
+      <ChocoProblem />
       <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
         <Chips
           value={status}

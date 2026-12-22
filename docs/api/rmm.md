@@ -196,7 +196,8 @@ reports the `encryption` section every two minutes.
 Row: `id, device_id, device_name, client_id, client_name, kind, name, status (queued|sent|running|success|failed|timeout|canceled|expired),
 source (manual|policy|schedule|condition|system), script_id, run_as, created_at, not_before, sent_at, started_at, finished_at, exit_code, error, timeout_seconds, created_by_name`.
 `GET /rmm/jobs/{id}` adds `output` (text, grows while running; poll every 1-2 s until the status is final), `result` (object), `note`, `payload`, `device_online`.
-`note` (text or null) names custom fields a script ran without (see Custom fields).
+`note` (text or null) names custom fields a script ran without (see Custom fields), or says why a `patch_scan` left out
+third-party updates.
 `POST /rmm/jobs/{id}/cancel`.
 
 A job sent to a device that went away before its agent said it started goes back to `queued` and waits for the
@@ -964,7 +965,9 @@ something here is set; from then on every Chocolatey job (`software_install`, `s
 and passwords are never stored with a job. Agents from 0.1.35 put the license in place, install Chocolatey's licensed
 extension, and set the sources before they run Chocolatey (docs/agent-protocol.md section 3, `chocolatey`). When the
 stored license or a source's password cannot be read, these jobs fail and say so; none runs with the sources the device
-happens to have. That includes `patch_scan`, so Windows Update scans wait as well until the value is entered again.
+happens to have. Windows updates do not wait for it: a `patch_scan` is then sent for Windows updates only (its `note` says
+why), `patch_install` runs as always, and the server leaves out what devices report about third-party updates, so the ones
+listed keep their status until the value is entered again.
 
 A source's user name and password reach every device that runs Chocolatey jobs, and a device's administrators can
 read them (and process auditing can record the password while `choco source add` runs). The feed account must be able
@@ -972,7 +975,7 @@ to read packages only, never publish them. Sources apply to every client, so one
 
 | Method | Path | Notes |
 |---|---|---|
-| GET | `/rmm/choco/business` | `{license: null or {id, name, type, expires}, license_unreadable, sources: [{name, url, priority, username, has_password}], community}`. `license_unreadable`: a license is stored but cannot be read, so it has to be uploaded again. Never the license file or a password |
+| GET | `/rmm/choco/business` | `{license: null or {id, name, type, expires}, license_unreadable, problem, sources: [{name, url, priority, username, has_password}], community}`. `license_unreadable`: a license is stored but cannot be read, so it has to be uploaded again. `problem` (text or null): why Chocolatey jobs fail, naming the license or source password that cannot be read and where to enter it; the Patching pages show it. Never the license file or a password |
 | PUT | `/rmm/choco/business` | admin. `{sources: [{name, url, priority, username, password?}], community}` (at most 10 sources). A name is letters, digits, dots, dashes, and underscores (not `chocolatey` or `chocolatey.licensed`); the address is http or https; priority 0 to 100 (1 first, 0 none). `password` left out keeps the saved one, `""` clears it. `community: false` turns Chocolatey's community repository off on devices. Passwords are sealed |
 | PUT | `/rmm/choco/business/license` | admin. `{license: "<license ...>"}`: the text of `chocolatey.license.xml` (a signed `<license>` document, at most 64 KiB) -> what it says. Sealed |
 | DELETE | `/rmm/choco/business/license` | admin. Devices remove the license they were given with their next Chocolatey job |

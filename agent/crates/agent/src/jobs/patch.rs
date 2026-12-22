@@ -1,7 +1,7 @@
 //! `patch_scan` and `patch_install`.
 
 use kajigger_common::protocol::{
-    JobStatus, PatchInstallPayload, PatchInstallResultItem, RebootMode, RebootSpec, Section,
+    JobStatus, PatchInstallPayload, PatchInstallResultItem, PatchScanPayload, RebootMode, RebootSpec, Section,
 };
 use serde_json::json;
 
@@ -11,11 +11,19 @@ use super::{JobCtx, JobResult};
 use crate::proc::Ended;
 use crate::safety::SystemChange;
 
-/// Scans Windows Update and Chocolatey, then sends `patches` inventory.
+/// Scans Windows Update and Chocolatey, then sends `patches` inventory. A `windows_only` scan leaves Chocolatey alone.
 pub async fn scan(ctx: &JobCtx) -> JobResult {
+    let payload: PatchScanPayload = match ctx.payload() {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if payload.windows_only {
+        ctx.reporter
+            .line("Third-party updates are left out: the server could not send the Chocolatey settings.");
+    }
     // `choco outdated` asks the package sources, so the Chocolatey for Business settings come first (not in safe
     // mode, and only where Chocolatey is installed). The scan goes on without them when they fail.
-    if let Some(settings) = crate::choco_setup::from_payload(&ctx.job.payload) {
+    if let Some(settings) = crate::choco_setup::from_payload(&ctx.job.payload).filter(|_| !payload.windows_only) {
         if let (Ok(permit), Ok(Some(choco))) = (ctx.core.safe.authorize("chocolatey settings"), crate::choco::locate())
         {
             if let Err(e) = crate::choco_setup::apply(ctx, &permit, &choco, &settings).await {
@@ -25,7 +33,11 @@ pub async fn scan(ctx: &JobCtx) -> JobResult {
         }
     }
     ctx.reporter.line("Scanning for missing updates...");
-    match ctx.core.collect_and_send(Section::Patches).await {
+    match ctx
+        .core
+        .collect_and_send_with(Section::Patches, !payload.windows_only)
+        .await
+    {
         Ok(data) => {
             let missing = data["missing"].as_array().map(Vec::len).unwrap_or(0);
             ctx.reporter.line(&format!("{missing} updates are missing."));
@@ -81,6 +93,12 @@ pub async fn install(ctx: &JobCtx, permit: &SystemChange) -> JobResult {
         Ok(p) => p,
         Err(r) => return r,
     };
+    let mut result = install_updates(ctx, permit, &payload).await;
+    result.followup.windows_only = payload.windows_only;
+    result
+}
+
+async fn install_updates(ctx: &JobCtx, permit: &SystemChange, payload: &PatchInstallPayload) -> JobResult {
     if payload.update_ids.is_empty() {
         return JobResult::failed("no updates were requested");
     }
@@ -168,6 +186,33 @@ mod tests {
         assert!(should_reboot(&spec(RebootMode::IfRequired), true));
         assert!(!should_reboot(&spec(RebootMode::IfRequired), false));
         assert!(should_reboot(&spec(RebootMode::Force), false));
+    }
+
+    /// The scan after an installation is limited to Windows updates when the job says so, however the job ends.
+    #[tokio::test]
+    async fn the_scan_after_an_installation_can_be_for_windows_updates_only() {
+        let core = crate::core::testing::core(false);
+        let permit = core.safe.authorize("patch_install").expect("permit");
+        for (payload, windows_only) in [
+            (json!({ "update_ids": [], "windows_only": true }), true),
+            (json!({ "update_ids": [] }), false),
+        ] {
+            let job = serde_json::from_value(json!({ "job_id": 1, "kind": "patch_install", "payload": payload }));
+            let ctx = JobCtx {
+                job: job.expect("job"),
+                core: core.clone(),
+                reporter: std::sync::Arc::new(super::super::output::Reporter::new(
+                    1,
+                    std::sync::Arc::new(super::super::CoreSink(core.clone())),
+                )),
+                cancel: Default::default(),
+                timeout: std::time::Duration::from_secs(60),
+            };
+            let result = install(&ctx, &permit).await;
+            assert_eq!(result.outcome.status, JobStatus::Failed, "no updates were requested");
+            assert_eq!(result.followup.windows_only, windows_only);
+        }
+        crate::core::testing::cleanup(&core);
     }
 
     #[test]

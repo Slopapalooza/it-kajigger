@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -138,6 +139,12 @@ func (m *module) ingestPatches(ctx context.Context, deviceID int64, data json.Ra
 			Title       string  `json:"title"`
 			InstalledAt *string `json:"installed_at"`
 		} `json:"recently_installed"`
+		// Scans says how far the agent looked. Only the third-party part is read, and only from agents that left it out.
+		Scans struct {
+			Software *struct {
+				State string `json:"state"`
+			} `json:"software"`
+		} `json:"scans"`
 	}
 	if err := json.Unmarshal(data, &in); err != nil {
 		return err
@@ -145,6 +152,15 @@ func (m *module) ingestPatches(ctx context.Context, deviceID int64, data json.Ra
 	// A Windows Update scan lists a few hundred updates at most; anything beyond this is not a real report.
 	if len(in.Missing) > maxPatchReport || len(in.Installed) > maxPatchReport {
 		return fmt.Errorf("patch report lists %d missing and %d installed updates; the limit is %d each", len(in.Missing), len(in.Installed), maxPatchReport)
+	}
+	// While the license or a source password cannot be read, devices do not get the sources they should ask, so what a
+	// report says about third-party updates is not used: the ones listed stay as they are, whatever the agent's version.
+	kinds := []string{"os", "software"}
+	if m.chocoProblem(ctx) != "" {
+		in.Missing = slices.DeleteFunc(in.Missing, func(p missingPatch) bool { return p.Kind == "software" })
+		kinds = kinds[:1]
+	} else if in.Scans.Software != nil && in.Scans.Software.State != "complete" {
+		kinds = kinds[:1]
 	}
 	okSeverity := map[string]bool{"critical": true, "important": true, "moderate": true, "low": true}
 	return pgx.BeginFunc(ctx, m.a.DB, func(tx pgx.Tx) error {
@@ -229,7 +245,9 @@ func (m *module) ingestPatches(ctx context.Context, deviceID int64, data json.Ra
 			}
 		}
 		// Anything we were tracking that is no longer missing was installed or superseded.
-		for kind, ids := range map[string][]string{"os": osIDs, "software": swIDs} {
+		listed := map[string][]string{"os": osIDs, "software": swIDs}
+		for _, kind := range kinds {
+			ids := listed[kind]
 			if _, err := tx.Exec(ctx, `update device_patches set status = 'installed', installed_at = coalesce(installed_at, now()), error = null, `+clearRetrySQL+`, updated_at = now()
 				where device_id = $1 and kind = $2 and status in ('approved','failed') and not (update_id = any($3))`, deviceID, kind, ids); err != nil {
 				return err
