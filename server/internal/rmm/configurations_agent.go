@@ -134,12 +134,14 @@ func (m *module) configSupport(deviceID int64, agentVersion string) (bool, func(
 // applyConfigurations resolves the configurations the device's policies (and overrides) list, strongest first, with
 // conflicts settled, into ep.Configs, and adds the agent's "configurations" section when its agent takes it. A device
 // whose agent does not is sent nothing new, so its policy version stays as it was.
-func (m *module) applyConfigurations(ctx context.Context, ep *effectivePolicy, deviceID, clientID int64, class, agentVersion string) {
+func (m *module) applyConfigurations(ctx context.Context, ep *effectivePolicy, deviceID, clientID int64, class, agentVersion string) error {
 	supported, typeOK := m.configSupport(deviceID, agentVersion)
 	ep.ConfigsSupported = supported
-	ep.Configs = m.resolveConfigs(ctx, ep, clientID, class, typeOK, supported, func(p cfgPilot) bool { return m.inConfigPilot(ctx, deviceID, p) })
-	if !supported {
-		return
+	var err error
+	ep.Configs, err = m.resolveConfigs(ctx, ep, clientID, class, typeOK, supported,
+		func(p cfgPilot) (bool, error) { return m.inConfigPilot(ctx, deviceID, p) })
+	if err != nil || !supported {
+		return err
 	}
 	items := []any{}
 	for i := range ep.Configs {
@@ -152,6 +154,7 @@ func (m *module) applyConfigurations(ctx context.Context, ep *effectivePolicy, d
 	}
 	ep.AgentCfg["configurations"] = map[string]any{"items": items}
 	ep.AgentVer = agentConfigVersion(ep.AgentCfg)
+	return nil
 }
 
 // cfgItem is a part as the agent's section carries it (16.1).
@@ -284,13 +287,14 @@ func orderedConfigIDs(ep *effectivePolicy) ([]int64, map[int64][]cfgSource) {
 // its class matches), with their parts, and settles conflicts: for each conflict key the strongest part that the agent
 // can apply wins (configurations strongest first, parts in bundle order); the others skip it, and a part that loses
 // every key is overridden. inPilot says whether the device is in a pilot: while one runs, the other devices keep the
-// parts they had when it started, or do not get the configuration yet.
+// parts they had when it started, or do not get the configuration yet. A list that could not be read completely is an
+// error: the device would undo the configurations missing from it.
 func (m *module) resolveConfigs(ctx context.Context, ep *effectivePolicy, clientID int64, class string, typeOK func(string) bool, supported bool,
-	inPilot func(cfgPilot) bool) []resolvedConfig {
+	inPilot func(cfgPilot) (bool, error)) ([]resolvedConfig, error) {
 	ids, sources := orderedConfigIDs(ep)
 	devClass := cfgClass(class)
 	if len(ids) == 0 || devClass == "" {
-		return nil
+		return nil, nil
 	}
 	rows, err := m.a.DB.Query(ctx, `select c.id, c.name, c.revision, c.mode, c.rollout_stage = 'pilot', c.pilot_percent,
 			c.everyone_revision, coalesce(c.everyone_mode, c.mode)
@@ -298,9 +302,9 @@ func (m *module) resolveConfigs(ctx context.Context, ep *effectivePolicy, client
 		where c.id = any($1) and (c.device_class = 'all' or c.device_class = $3) and (c.all_clients or exists(select 1 from configuration_clients cc
 			where cc.configuration_id = c.id and cc.client_id = $2))`, ids, clientID, devClass)
 	if err != nil {
-		slog.Warn("load configurations", "err", err)
-		return nil
+		return nil, err
 	}
+	defer rows.Close()
 	type pilotRow struct {
 		pilot        cfgPilot
 		everyone     *int
@@ -312,8 +316,8 @@ func (m *module) resolveConfigs(ctx context.Context, ep *effectivePolicy, client
 		var rc resolvedConfig
 		var running bool
 		var p pilotRow
-		if rows.Scan(&rc.ID, &rc.Name, &rc.Revision, &rc.Mode, &running, &p.pilot.Percent, &p.everyone, &p.everyoneMode) != nil {
-			continue
+		if err := rows.Scan(&rc.ID, &rc.Name, &rc.Revision, &rc.Mode, &running, &p.pilot.Percent, &p.everyone, &p.everyoneMode); err != nil {
+			return nil, err
 		}
 		if running {
 			p.pilot.ID = rc.ID
@@ -322,11 +326,18 @@ func (m *module) resolveConfigs(ctx context.Context, ep *effectivePolicy, client
 		loaded[rc.ID] = rc
 	}
 	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 	// Asked after the rows are closed: it may take a query of its own.
 	current, everyone := []int64{}, []int64{}
 	for id, rc := range loaded {
 		if p, ok := pilots[id]; ok {
-			if inPilot(p.pilot) {
+			in, err := inPilot(p.pilot)
+			if err != nil {
+				return nil, err
+			}
+			if in {
 				rc.Pilot = true
 			} else if p.everyone == nil {
 				delete(loaded, id)
@@ -342,20 +353,20 @@ func (m *module) resolveConfigs(ctx context.Context, ep *effectivePolicy, client
 			current = append(current, id)
 		}
 	}
-	rows, err = m.a.DB.Query(ctx, `select configuration_id, id, type, secret_version, settings, position from configuration_parts where configuration_id = any($1)
+	prows, err := m.a.DB.Query(ctx, `select configuration_id, id, type, secret_version, settings, position from configuration_parts where configuration_id = any($1)
 		union all select configuration_id, part_id, type, secret_version, settings, position from configuration_everyone_parts where configuration_id = any($2)
 		order by 1, 6, 2`, current, everyone)
 	if err != nil {
-		slog.Warn("load configuration parts", "err", err)
-		return nil
+		return nil, err
 	}
-	for rows.Next() {
+	defer prows.Close()
+	for prows.Next() {
 		var cid int64
 		var rp resolvedPart
 		var raw []byte
 		var position int
-		if rows.Scan(&cid, &rp.ID, &rp.Type, &rp.SecretVersion, &raw, &position) != nil {
-			continue
+		if err := prows.Scan(&cid, &rp.ID, &rp.Type, &rp.SecretVersion, &raw, &position); err != nil {
+			return nil, err
 		}
 		rc := loaded[cid]
 		if t := cfgTypes[rp.Type]; t != nil {
@@ -368,18 +379,25 @@ func (m *module) resolveConfigs(ctx context.Context, ep *effectivePolicy, client
 		}
 		loaded[cid] = rc
 	}
-	rows.Close()
-	m.fillWallpaperFiles(ctx, loaded, clientID)
-	m.fillClientCode(ctx, loaded, clientID)
+	prows.Close()
+	if err := prows.Err(); err != nil {
+		return nil, err
+	}
+	if err := m.fillWallpaperFiles(ctx, loaded, clientID); err != nil {
+		return nil, err
+	}
+	if err := m.fillClientCode(ctx, loaded, clientID); err != nil {
+		return nil, err
+	}
 	out := settleConflicts(ids, loaded, sources, typeOK, supported)
 	capConfigSize(out)
-	return out
+	return out, nil
 }
 
 // fillWallpaperFiles fills in the library files wallpaper parts name, in the shape of a library entry (16.11, 15.2), from
 // each file's current version: a new version changes the policy without a new revision. A part whose file is not
 // available to the client (or no longer an image of at most 50 MiB) gets a Problem and is not sent.
-func (m *module) fillWallpaperFiles(ctx context.Context, loaded map[int64]resolvedConfig, clientID int64) {
+func (m *module) fillWallpaperFiles(ctx context.Context, loaded map[int64]resolvedConfig, clientID int64) error {
 	var ids []int64
 	for _, rc := range loaded {
 		for _, rp := range rc.Parts {
@@ -391,12 +409,11 @@ func (m *module) fillWallpaperFiles(ctx context.Context, loaded map[int64]resolv
 		}
 	}
 	if len(ids) == 0 {
-		return
+		return nil
 	}
 	entries, err := m.libraryEntries(ctx, clientID, ids)
 	if err != nil {
-		slog.Warn("load wallpaper files", "err", err)
-		entries = map[int64]libEntry{}
+		return err
 	}
 	for cid, rc := range loaded {
 		for i := range rc.Parts {
@@ -421,11 +438,12 @@ func (m *module) fillWallpaperFiles(ctx context.Context, loaded map[int64]resolv
 		}
 		loaded[cid] = rc
 	}
+	return nil
 }
 
 // fillClientCode adds client_code to device_name parts (16.20): the device's client's abbreviation, uppercase, letters,
 // digits, and "-" only. A client without one gets none, and the agent reports a pattern with {client} failed.
-func (m *module) fillClientCode(ctx context.Context, loaded map[int64]resolvedConfig, clientID int64) {
+func (m *module) fillClientCode(ctx context.Context, loaded map[int64]resolvedConfig, clientID int64) error {
 	var code string
 	looked := false
 	for cid, rc := range loaded {
@@ -437,7 +455,7 @@ func (m *module) fillClientCode(ctx context.Context, loaded map[int64]resolvedCo
 			if !looked {
 				var abbr *string
 				if err := m.a.DB.QueryRow(ctx, `select abbreviation from clients where id = $1`, clientID).Scan(&abbr); err != nil && !errors.Is(err, pgx.ErrNoRows) {
-					slog.Warn("load client abbreviation", "err", err)
+					return err
 				}
 				if abbr != nil {
 					code = clientCode(*abbr)
@@ -450,6 +468,7 @@ func (m *module) fillClientCode(ctx context.Context, loaded map[int64]resolvedCo
 		}
 		loaded[cid] = rc
 	}
+	return nil
 }
 
 // settleConflicts orders the loaded configurations as ids does and gives each conflict key (compared case-insensitively)

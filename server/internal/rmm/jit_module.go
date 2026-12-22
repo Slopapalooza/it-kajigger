@@ -305,20 +305,21 @@ func jitAgentSection(jp jitPolicy, build *jitBuild, osFamily, arch string) map[s
 // on, then recomputes the policy version. The key is absent otherwise, which the agent reads as "off" (it then
 // removes a module it installed), and policies without JIT hash exactly as before. agentVersion is the device's
 // agent: a build with the elevation provider goes only to agents that install it.
-func (m *module) applyJit(ctx context.Context, ep *effectivePolicy, osFamily, arch, agentVersion string) {
+func (m *module) applyJit(ctx context.Context, ep *effectivePolicy, osFamily, arch, agentVersion string) error {
 	jp := ep.Cfg.Jit
 	if !jp.Enabled || osFamily != "windows" {
-		return
+		return nil
 	}
 	if arch == "" {
 		arch = "x86_64"
 	}
 	builds, err := m.newestJitBuilds(ctx)
 	if err != nil {
-		slog.Warn("JIT module builds unavailable; sending the jit key without a build", "err", err)
+		return err
 	}
 	ep.AgentCfg["jit"] = jitAgentSection(jp, builds.forAgent(osFamily+"/"+arch, agentVersion), osFamily, arch)
 	ep.AgentVer = agentConfigVersion(ep.AgentCfg)
+	return nil
 }
 
 // jitReport is what the agent last said about the module (the "jit" inventory section).

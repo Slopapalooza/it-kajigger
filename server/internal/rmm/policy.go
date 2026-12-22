@@ -306,7 +306,9 @@ func deviceClass(osFamily, role string) string {
 // deviceFolderSQL is the folder of the device d: its own, or its client's root.
 const deviceFolderSQL = `coalesce(d.folder_id, (select f.id from device_folders f where f.client_id = d.client_id and f.kind = 'client'))`
 
-// resolvePolicy merges the policies on the device's folder levels, then its overrides.
+// resolvePolicy merges the policies on the device's folder levels, then its overrides, and adds the sections that depend
+// on the device. A section that could not be read is an error, never an empty one: the agent takes back what its policy
+// no longer lists. After an error nothing is sent, and the device keeps the policy it has.
 func (m *module) resolvePolicy(ctx context.Context, deviceID int64) (*effectivePolicy, error) {
 	var folderID *int64
 	var clientID int64
@@ -354,13 +356,21 @@ func (m *module) resolvePolicy(ctx context.Context, deviceID int64) (*effectiveP
 		trackSources(ep.Sources, overrides, "", 0)
 	}
 	// The remote section depends on the instance's settings and the device's platform, not only on the policy.
-	m.applyRemote(ctx, ep, deviceID, osFamily, arch)
+	if err := m.applyRemote(ctx, ep, deviceID, osFamily, arch); err != nil {
+		return nil, fmt.Errorf("remote access: %w", err)
+	}
 	// So does the JIT module's build, and on the agent's version (which builds it can install).
-	m.applyJit(ctx, ep, osFamily, arch, agentVersion)
+	if err := m.applyJit(ctx, ep, osFamily, arch, agentVersion); err != nil {
+		return nil, fmt.Errorf("JIT admin module: %w", err)
+	}
 	// And the file library: the client's IT folder and the files available to the client (section 15.2).
-	m.applyLibrary(ctx, ep, clientID)
+	if err := m.applyLibrary(ctx, ep, clientID); err != nil {
+		return nil, fmt.Errorf("file library: %w", err)
+	}
 	// And configurations, which depend on the client's scope, the device's class, and what its agent applies.
-	m.applyConfigurations(ctx, ep, deviceID, clientID, class, agentVersion)
+	if err := m.applyConfigurations(ctx, ep, deviceID, clientID, class, agentVersion); err != nil {
+		return nil, fmt.Errorf("configurations: %w", err)
+	}
 	return ep, nil
 }
 
@@ -507,7 +517,9 @@ func (m *module) buildEffective(ctx context.Context, id int64, name string, merg
 	tray, _ := merged["tray"].(map[string]any)
 	tray = cloneMap(tray)
 	var company map[string]any
-	if _, err := m.a.GetSetting(ctx, "company", &company); err == nil {
+	if found, err := m.a.GetSetting(ctx, "company", &company); err != nil && !found {
+		return nil, fmt.Errorf("company details: %w", err)
+	} else if err == nil {
 		for _, pair := range [][2]string{{"company_name", "name"}, {"support_phone", "phone"}, {"support_email", "email"}} {
 			if s, _ := tray[pair[0]].(string); s == "" {
 				if v, ok := company[pair[1]].(string); ok {

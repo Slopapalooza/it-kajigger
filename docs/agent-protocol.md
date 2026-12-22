@@ -871,6 +871,10 @@ reporting the old `policy_version`. Keys the agent does not know are ignored; `a
 }
 ```
 
+The agent takes back what a new policy no longer lists (configurations, library files, the JIT admin module), so the
+server sends a policy only when it could read every part of it. While its database does not answer, it sends none: the
+device keeps the policy it has, and the server looks again at the next heartbeat.
+
 Scheduled scripts, software deployment, and patch windows are scheduled by the server, which sends ordinary
 jobs when they are due. The agent does not need to understand those policy sections.
 

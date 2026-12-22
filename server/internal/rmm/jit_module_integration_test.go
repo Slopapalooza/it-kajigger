@@ -50,7 +50,7 @@ func TestJitModuleIntegration(t *testing.T) {
 	jitBuilds.mu.Unlock()
 	ep := &effectivePolicy{AgentCfg: map[string]any{}}
 	ep.Cfg.Jit = jitPolicy{Enabled: true, QRLogin: true}
-	m.applyJit(ctx, ep, "windows", "x86_64", jitElevprovAgent)
+	mustDo(t, m.applyJit(ctx, ep, "windows", "x86_64", jitElevprovAgent))
 	b, _ := json.Marshal(ep.AgentCfg["jit"])
 	var sec struct {
 		Enabled bool `json:"enabled"`
@@ -87,7 +87,7 @@ func TestJitModuleIntegration(t *testing.T) {
 	// An agent from before the elevation provider is never offered a build that has it.
 	older := &effectivePolicy{AgentCfg: map[string]any{}}
 	older.Cfg.Jit = jitPolicy{Enabled: true}
-	m.applyJit(ctx, older, "windows", "x86_64", "0.1.25")
+	mustDo(t, m.applyJit(ctx, older, "windows", "x86_64", "0.1.25"))
 	if ob, _ := json.Marshal(older.AgentCfg["jit"]); strings.Contains(string(ob), version) || strings.Contains(string(ob), "jit_elevprov") {
 		t.Errorf("an agent before %s: %s", jitElevprovAgent, ob)
 	}
@@ -120,7 +120,7 @@ func TestJitModuleIntegration(t *testing.T) {
 	jitBuilds.mu.Unlock()
 	ep = &effectivePolicy{AgentCfg: map[string]any{}}
 	ep.Cfg.Jit = jitPolicy{Enabled: true}
-	m.applyJit(ctx, ep, "windows", "x86_64", jitElevprovAgent)
+	mustDo(t, m.applyJit(ctx, ep, "windows", "x86_64", jitElevprovAgent))
 	b, _ = json.Marshal(ep.AgentCfg["jit"])
 	if !strings.Contains(string(b), `"allow_downgrade":true`) || !strings.Contains(string(b), `"version":"`+version+`"`) {
 		t.Errorf("after deleting the newer build: %s", b)

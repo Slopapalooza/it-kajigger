@@ -16,7 +16,8 @@ type agentConn struct {
 	version   string          // the agent version from the hello of this connection
 	caps      map[string]bool // capabilities from the agent's hello; read-only after connect
 	policyVer atomic.Int64    // policy version the agent last reported
-	// signingVer identifies the signing publishers this connection was last sent (0 = nothing yet).
+	// signingVer identifies the signing publishers this connection was last sent (0 = nothing yet, or
+	// it could not be read: the next heartbeat tries again).
 	signingVer  atomic.Uint64
 	updateCheck atomic.Int64 // unix time the device was last considered for an agent update
 	// serverURL is the server address the agent uses, from its hello ("" before agent 0.1.26).

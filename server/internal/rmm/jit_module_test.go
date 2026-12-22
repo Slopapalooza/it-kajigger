@@ -223,7 +223,9 @@ func TestApplyJitOnlyForWindowsWithJitOn(t *testing.T) {
 		ep.Cfg.Jit.Enabled = tc.on
 		ep.AgentVer = agentConfigVersion(ep.AgentCfg)
 		before := ep.AgentVer
-		m.applyJit(t.Context(), ep, tc.os, "x86_64", jitElevprovAgent)
+		if err := m.applyJit(t.Context(), ep, tc.os, "x86_64", jitElevprovAgent); err != nil {
+			t.Errorf("%+v: %v", tc, err)
+		}
 		if _, ok := ep.AgentCfg["jit"]; ok || ep.AgentVer != before {
 			t.Errorf("%+v: the jit key is absent and the version unchanged", tc)
 		}

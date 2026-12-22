@@ -340,16 +340,16 @@ func (m *module) configurationDevices(w http.ResponseWriter, r *http.Request) er
 	}
 	stacks := m.newStackCache()
 	resolved := map[string][]resolvedConfig{}
-	resolve := func(c cand) *resolvedConfig {
+	resolve := func(c cand) (*resolvedConfig, error) {
 		if c.ownCfgs {
 			if ep, err := m.cachedPolicy(ctx, c.id); err == nil {
-				return ep.configFor(id)
+				return ep.configFor(id), nil
 			}
-			return nil
+			return nil, nil
 		}
 		ep, err := stacks.get(ctx, c.folderID, c.class)
 		if err != nil {
-			return nil
+			return nil, nil
 		}
 		supported, typeOK := m.configSupport(c.id, c.ver)
 		key := fmt.Sprintf("%d|%s|%d|%t", c.folderID, c.class, c.clientID, supported)
@@ -364,19 +364,26 @@ func (m *module) configurationDevices(w http.ResponseWriter, r *http.Request) er
 		}
 		list, ok := resolved[key]
 		if !ok {
-			list = m.resolveConfigs(ctx, ep, c.clientID, c.class, typeOK, supported, inPilot)
+			list, err = m.resolveConfigs(ctx, ep, c.clientID, c.class, typeOK, supported,
+				func(p cfgPilot) (bool, error) { return inPilot(p), nil })
+			if err != nil {
+				return nil, err
+			}
 			resolved[key] = list
 		}
 		for i := range list {
 			if list[i].ID == id {
-				return &list[i]
+				return &list[i], nil
 			}
 		}
-		return nil
+		return nil, nil
 	}
 	items := []map[string]any{}
 	for _, c := range cands {
-		rc := resolve(c)
+		rc, err := resolve(c)
+		if err != nil {
+			return err
+		}
 		parts, state, detail, revision := cfgPartsView(rc, reports[c.id], labels)
 		if state == "" || want != "" && cfgStateGroup(state) != want {
 			continue

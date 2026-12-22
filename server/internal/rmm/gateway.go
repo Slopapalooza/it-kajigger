@@ -271,7 +271,12 @@ func (m *module) enroll(w http.ResponseWriter, r *http.Request) error {
 		answer["signing"] = s // the agent pins the signed publisher list from here (section 10)
 	}
 	// install creates and locks the client's IT folder before the service starts (section 15.1).
-	answer["it_folder"] = m.itFolderFor(ctx, clientID)
+	// Left out when it could not be read: the agent then gets it with its policy.
+	if folder, err := m.itFolderFor(ctx, clientID); err == nil {
+		answer["it_folder"] = folder
+	} else {
+		slog.Warn("read the IT folder", "device", deviceID, "err", err)
+	}
 	httpx.OK(w, answer)
 	return nil
 }
@@ -610,7 +615,8 @@ func (m *module) handleFrame(ctx context.Context, c *agentConn, raw []byte) {
 	}
 }
 
-// pushPolicy sends the effective policy when the agent's version differs.
+// pushPolicy sends the effective policy when the agent's version differs. A policy that could not be read completely is
+// not sent: the device keeps the one it has, and its next heartbeat asks again.
 func (m *module) pushPolicy(ctx context.Context, c *agentConn) {
 	ep, err := m.resolvePolicy(ctx, c.deviceID)
 	if err != nil {
@@ -626,18 +632,39 @@ func (m *module) pushPolicy(ctx context.Context, c *agentConn) {
 	}
 }
 
+// policyRefreshLimit is how long refreshPolicies spends on one device at most.
+const policyRefreshLimit = 30 * time.Second
+
+// pushPolicies sends each of these agents its policy and signing list, where they changed, and returns how many it got
+// to. Each device has the time limit to itself, so the last ones of a large fleet are not cut off. When three in a row
+// run out of it, the database does not answer: the rest get their policy with their next heartbeat.
+func (m *module) pushPolicies(conns []*agentConn, limit time.Duration) int {
+	late := 0
+	for i, c := range conns {
+		ctx, cancel := context.WithTimeout(context.Background(), limit)
+		if c.approved {
+			m.pushPolicy(ctx, c)
+		}
+		// The policy decides whether the device trusts the instance's signing certificate.
+		m.pushSigning(ctx, c)
+		expired := ctx.Err() != nil
+		cancel()
+		if !expired {
+			late = 0
+		} else if late++; late == 3 {
+			slog.Warn("stopped sending policies: the database does not answer in time; devices ask again with their next heartbeat")
+			return i + 1
+		}
+	}
+	return len(conns)
+}
+
 // refreshPolicies re-evaluates every connected agent's policy after a policy or assignment change.
 func (m *module) refreshPolicies() {
 	go func() {
+		m.pushPolicies(m.hub.all(), policyRefreshLimit)
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
-		for _, c := range m.hub.all() {
-			if c.approved {
-				m.pushPolicy(ctx, c)
-			}
-			// The policy decides whether the device trusts the instance's signing certificate.
-			m.pushSigning(ctx, c)
-		}
 		// Update settings (automatic, pinned version, window) may have changed too.
 		m.offerUpdatesToAll()
 		// Previews of devices whose policy no longer takes them are deleted now.

@@ -97,8 +97,7 @@ func (m *module) oldResolve(ctx context.Context, deviceID int64) (*effectivePoli
 	if err != nil {
 		return nil, err
 	}
-	m.applyRemote(ctx, ep, deviceID, osFamily, arch)
-	return ep, nil
+	return ep, m.applyRemote(ctx, ep, deviceID, osFamily, arch)
 }
 
 // Every device keeps exactly the same effective policy (merged config and what its agent is sent) across 0130, on a

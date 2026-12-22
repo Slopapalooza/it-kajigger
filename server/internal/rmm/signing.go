@@ -1204,7 +1204,8 @@ func (m *module) downloadSigningCertificate(w http.ResponseWriter, r *http.Reque
 // signingFor builds the "signing" object for one agent: the instance's publishers, and whether this device
 // adds self-issued certificates to its trusted stores. That comes from the device's effective policy
 // (agent.trust_signing_certificate), falling back to the instance setting; a device that is not approved
-// yet is never asked to change its certificate stores.
+// yet is never asked to change its certificate stores. False when any of it could not be read: the agent then keeps what
+// it has.
 func (m *module) signingFor(ctx context.Context, c *agentConn) (map[string]any, uint64, bool) {
 	si, err := m.signingInstance(ctx)
 	if err != nil {
@@ -1213,10 +1214,12 @@ func (m *module) signingFor(ctx context.Context, c *agentConn) (map[string]any, 
 	}
 	trust := false
 	if c.approved {
-		trust = si.Settings.TrustOnDevices
-		if ep, err := m.cachedPolicy(ctx, c.deviceID); err == nil {
-			trust = policyTrustsSigningCertificate(ep.Raw, trust)
+		ep, err := m.cachedPolicy(ctx, c.deviceID)
+		if err != nil {
+			slog.Warn("resolve policy for code signing", "device", c.deviceID, "err", err)
+			return nil, 0, false
 		}
+		trust = policyTrustsSigningCertificate(ep.Raw, si.Settings.TrustOnDevices)
 	}
 	body := signingBody(si, trust)
 	b, _ := json.Marshal(body)
@@ -1257,10 +1260,14 @@ func policyTrustsSigningCertificate(cfg map[string]any, def bool) bool {
 }
 
 // pushSigning sends the "signing" message when what this agent should know differs from what it was last
-// sent on this connection.
+// sent on this connection. When that could not be read, the next heartbeat tries again.
 func (m *module) pushSigning(ctx context.Context, c *agentConn) {
 	body, ver, ok := m.signingFor(ctx, c)
-	if !ok || c.signingVer.Load() == ver {
+	if !ok {
+		c.signingVer.Store(0)
+		return
+	}
+	if c.signingVer.Load() == ver {
 		return
 	}
 	msg := map[string]any{"type": "signing"}

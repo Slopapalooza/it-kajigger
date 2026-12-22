@@ -108,6 +108,9 @@ func (m *module) onHeartbeat(ctx context.Context, c *agentConn, raw []byte) erro
 		c.policyVer.Store(int64(*hb.PolicyVersion))
 		m.pushPolicy(ctx, c)
 	}
+	if c.signingVer.Load() == 0 {
+		m.pushSigning(ctx, c)
+	}
 	// Re-send desired isolation if the agent has drifted (for example it missed the message while offline).
 	if hb.IsolationActual != nil && *hb.IsolationActual != desired {
 		c.push(map[string]any{"type": "state", "isolation_desired": desired, "isolation_reason": reason})

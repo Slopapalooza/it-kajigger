@@ -34,16 +34,14 @@ func cfgPilotBucketed(deviceID int64, p cfgPilot) bool {
 }
 
 // inConfigPilot reports whether a device belongs to a pilot: its share, or the devices its group had at the start.
-func (m *module) inConfigPilot(ctx context.Context, deviceID int64, p cfgPilot) bool {
+func (m *module) inConfigPilot(ctx context.Context, deviceID int64, p cfgPilot) (bool, error) {
 	if cfgPilotBucketed(deviceID, p) {
-		return true
+		return true, nil
 	}
 	var ok bool
-	if err := m.a.DB.QueryRow(ctx, `select exists(select 1 from configuration_pilot_devices where configuration_id = $1 and device_id = $2)`,
-		p.ID, deviceID).Scan(&ok); err != nil {
-		slog.Warn("read pilot devices", "configuration", p.ID, "err", err)
-	}
-	return ok
+	err := m.a.DB.QueryRow(ctx, `select exists(select 1 from configuration_pilot_devices where configuration_id = $1 and device_id = $2)`,
+		p.ID, deviceID).Scan(&ok)
+	return ok, err
 }
 
 // cfgPilotSets reads every running pilot with its group's devices, for resolving many devices at once.

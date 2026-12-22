@@ -82,17 +82,19 @@ type itFolderSetting struct {
 }
 
 // itFolderFor is the IT folder of a client's devices: the client's own, the instance's, or the default.
-func (m *module) itFolderFor(ctx context.Context, clientID int64) string {
+func (m *module) itFolderFor(ctx context.Context, clientID int64) (string, error) {
 	var own, global *string
-	_ = m.a.DB.QueryRow(ctx, `select (select it_folder from clients where id = $1), (select value ->> 'path' from settings where key = 'it_folder')`,
-		clientID).Scan(&own, &global)
+	if err := m.a.DB.QueryRow(ctx, `select (select it_folder from clients where id = $1), (select value ->> 'path' from settings where key = 'it_folder')`,
+		clientID).Scan(&own, &global); err != nil {
+		return "", err
+	}
 	switch {
 	case own != nil && *own != "":
-		return *own
+		return *own, nil
 	case global != nil && *global != "":
-		return *global
+		return *global, nil
 	}
-	return defaultITFolder
+	return defaultITFolder, nil
 }
 
 // itFolders lists every IT folder devices may have: the default, the instance's, and clients' own.
@@ -243,7 +245,11 @@ func (m *module) putClientITFolder(w http.ResponseWriter, r *http.Request) error
 		m.a.Audit(r, "update", "client", id, id, summary)
 	}
 	m.refreshPolicies()
-	httpx.OK(w, map[string]any{"client_id": id, "path": path, "effective": m.itFolderFor(ctx, id)})
+	effective, err := m.itFolderFor(ctx, id)
+	if err != nil {
+		return err
+	}
+	httpx.OK(w, map[string]any{"client_id": id, "path": path, "effective": effective})
 	return nil
 }
 
@@ -258,23 +264,30 @@ func notFoundErr(err error, what string) error {
 
 // applyLibrary adds the agent's library section (section 15.2): the client's IT folder and the current version of
 // each file the device's policies keep, among those available to its client.
-func (m *module) applyLibrary(ctx context.Context, ep *effectivePolicy, clientID int64) {
+func (m *module) applyLibrary(ctx context.Context, ep *effectivePolicy, clientID int64) error {
 	var ids []int64
 	for _, f := range ep.Cfg.Files {
 		if !f.Disabled && f.FileID > 0 && !slices.Contains(ids, f.FileID) {
 			ids = append(ids, f.FileID)
 		}
 	}
+	entries, err := m.libraryEntries(ctx, clientID, ids)
+	if err != nil {
+		return err
+	}
+	folder, err := m.itFolderFor(ctx, clientID)
+	if err != nil {
+		return err
+	}
 	files := []libEntry{}
-	if entries, err := m.libraryEntries(ctx, clientID, ids); err == nil {
-		for _, id := range ids {
-			if e, ok := entries[id]; ok {
-				files = append(files, e)
-			}
+	for _, id := range ids {
+		if e, ok := entries[id]; ok {
+			files = append(files, e)
 		}
 	}
-	ep.AgentCfg["library"] = map[string]any{"folder": m.itFolderFor(ctx, clientID), "files": files}
+	ep.AgentCfg["library"] = map[string]any{"folder": folder, "files": files}
 	ep.AgentVer = agentConfigVersion(ep.AgentCfg)
+	return nil
 }
 
 // ---------------------------------------------------------------- jobs
@@ -605,8 +618,12 @@ func (m *module) deviceLibrary(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	folder, err := m.itFolderFor(ctx, clientID)
+	if err != nil {
+		return err
+	}
 	out := map[string]any{"supported": supported, "folder": nil, "foreign": []string{}, "reported_at": reportedAt,
-		"configured_folder": m.itFolderFor(ctx, clientID)}
+		"configured_folder": folder}
 	var rep map[string]any
 	if json.Unmarshal(report, &rep) == nil {
 		out["folder"], out["foreign"] = rep["folder"], rep["foreign"]
