@@ -1190,7 +1190,7 @@ const monitorSeeds: MonitorSeed[] = [
     health: "failed", health_reason: "The last result failed.", sizeGb: 846, minutes: 141, days: [...okDays(11), "warning", "success", "failed"],
     message: "Job finished with errors: 2 files could not be read because they were in use." },
   { id: 4, client: 2, name: "DentaChart SQL Server", source: "sql_server", source_name: "Microsoft SQL Server", job_match: "", channel: "agent", device: HVD_APP01,
-    health: "ok", health_reason: "", sizeGb: 22, minutes: 5, days: [...okDays(6), "warning", ...okDays(7)], message: "The job succeeded.",
+    health: "ok", health_reason: "The last backup of each job succeeded (2 jobs)", sizeGb: 22, minutes: 5, days: [...okDays(6), "warning", ...okDays(7)], message: "The job succeeded.",
     jobs: ["DentaChart full backup", "Database DentaChart"] },
 ];
 type Run = { id: number; status: string; channel: string; job: string; started_at: string | null; finished_at: string | null; received_at: string; size_bytes: number | null; duration_seconds: number | null; message: string; has_raw: boolean };
@@ -1226,6 +1226,24 @@ function monitorRow(m: MonitorSeed) {
     last_message: last.message, last_job: last.job, last_size_bytes: last.size_bytes, consecutive_failures: last.status === "failed" ? 1 : 0, created_at: daysAgo(150 - m.id * 20),
     devices: [{ id: m.device.id, name: m.device.hostname, online: m.device.online }], open_alert_id: alerts.find((a) => a.condition_key === `backup:${m.id}` && a.status !== "resolved")?.id ?? null,
     days,
+  };
+}
+/** A single monitor also has its jobs, each with its own state. */
+function monitorDetail(m: MonitorSeed) {
+  const runs = runsByMonitor.get(m.id)!;
+  const row = monitorRow(m);
+  return {
+    ...row,
+    jobs: [...new Set(runs.map((r) => r.job))].sort().map((job, i) => {
+      const own = runs.filter((r) => r.job === job);
+      const last = own[0]!;
+      const health = last.status === "success" ? "ok" : last.status;
+      return {
+        id: m.id * 10 + i, job, health, health_reason: health === "ok" ? `${job} succeeded` : row.health_reason, last_status: last.status, last_result_at: last.received_at,
+        last_success_at: own.find((r) => r.status === "success")?.received_at ?? null, last_message: last.message, last_size_bytes: last.size_bytes,
+        consecutive_failures: last.status === "failed" ? 1 : 0, schedule: null, created_at: row.created_at,
+      };
+    }),
   };
 }
 const emptyRules = { failure: [], warning: [], success: [], otherwise: "warning" };
@@ -2329,7 +2347,7 @@ export function register() {
       .sort((a, b) => Number(problem.includes(b.health)) - Number(problem.includes(a.health)) || a.name.localeCompare(b.name));
     return { ...paged(rows, c), unmatched: 0 };
   });
-  get("/rmm/backups/:id", (c) => monitorRow(find(monitorSeeds, c.params.id!, "backup monitor")));
+  get("/rmm/backups/:id", (c) => monitorDetail(find(monitorSeeds, c.params.id!, "backup monitor")));
   get("/rmm/backups/:id/runs", (c) => {
     const runs = runsByMonitor.get(find(monitorSeeds, c.params.id!, "backup monitor").id)!;
     const status = c.query.get("status");

@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"net/netip"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -35,7 +36,8 @@ import (
 //   - the API.
 // Each result's status comes from the monitor's rules (backup_rules.go, presets in backup_sources.go). The monitor's
 // schedule says when a result is due; the health is ok, warning, failed, missed, running, pending, or paused, and
-// failed, missed, and (optionally) warning raise a client alert.
+// failed, missed, and (optionally) warning raise a client alert. A monitor that takes several jobs is as healthy as
+// its worst job (backup_state.go).
 
 // ---------------------------------------------------------------- schedule
 
@@ -135,62 +137,67 @@ func hoursText(h float64) string {
 // ---------------------------------------------------------------- monitor
 
 type backupMonitor struct {
-	ID, ClientID        int64
-	Name, Source        string
-	JobMatch            string
-	Enabled             bool
-	EmailEnabled        bool
-	EmailCode           string
-	EmailFrom           string
-	WebhookEnabled      bool
-	SNMPEnabled         bool
-	SNMPSource          string
-	SNMPCommunityEnc    []byte
-	SNMPRelayDeviceID   *int64 // traps arrive through this device's agent instead of the server's receiver
-	SNMPRelayPort       int
-	Relay               *relayInfo // the relay device and its last report, when there is a relay
-	AgentEnabled        bool
-	AgentDeviceID       *int64
-	AgentEvery          int
-	Rules               map[string]*backupRuleSet
-	Schedule            backupSchedule
-	Timezone            string
-	AlertFailure        bool
-	AlertWarning        bool
-	AlertMissed         bool
-	FailuresToAlert     int
-	Severity            string
-	Notify              bool
-	CreateTicket        bool
-	Health              string
-	HealthReason        string
-	LastStatus          *string
-	LastResultAt        *time.Time
-	LastSuccessAt       *time.Time
-	LastMessage         string
-	LastJob             string // the job of the latest result
-	ConsecutiveFailures int
-	CreatedAt           time.Time
+	ID, ClientID      int64
+	Name, Source      string
+	JobMatch          string
+	Enabled           bool
+	EmailEnabled      bool
+	EmailCode         string
+	EmailFrom         string
+	WebhookEnabled    bool
+	SNMPEnabled       bool
+	SNMPSource        string
+	SNMPCommunityEnc  []byte
+	SNMPRelayDeviceID *int64 // traps arrive through this device's agent instead of the server's receiver
+	SNMPRelayPort     int
+	Relay             *relayInfo // the relay device and its last report, when there is a relay
+	AgentEnabled      bool
+	AgentDeviceID     *int64
+	AgentEvery        int
+	Rules             map[string]*backupRuleSet
+	Schedule          backupSchedule
+	Timezone          string
+	AlertFailure      bool
+	AlertWarning      bool
+	AlertMissed       bool
+	FailuresToAlert   int
+	Severity          string
+	Notify            bool
+	CreateTicket      bool
+	Health            string
+	HealthReason      string
+	LastResultAt      *time.Time         // of any job
+	Jobs              []backupMonitorJob // the jobs the monitor has heard from (one for a monitor that names one job)
+	JobsRev           int64              // counts the changes to Jobs
+	CreatedAt         time.Time
 }
 
 const backupMonitorCols = `id, client_id, name, source, job_match, enabled, email_enabled, email_code, email_from, webhook_enabled,
 	snmp_enabled, snmp_source, snmp_community_enc, snmp_relay_device_id, snmp_relay_port, agent_enabled, agent_device_id,
 	agent_every_minutes, rules, schedule, timezone, alert_failure, alert_warning, alert_missed, failures_to_alert, severity, notify, create_ticket, health, health_reason,
-	last_status, last_result_at, last_success_at, last_message, last_job, consecutive_failures, created_at,
+	last_result_at, jobs_rev, created_at,
+	(select json_agg(x) from (select j.id, j.job, j.last_status, j.last_result_at, j.last_success_at, j.last_message, j.last_size_bytes,
+			j.consecutive_failures, j.schedule, j.created_at
+		from backup_monitor_jobs j where j.monitor_id = backup_monitors.id and j.removed_at is null order by lower(j.job)) x) as job_states,
 	(select row_to_json(x) from (select coalesce(d.display_name, d.hostname) as name, d.online, d.last_seen_at, r.unsupported_version, r.state
 		from devices d left join snmp_relays r on r.device_id = d.id where d.id = backup_monitors.snmp_relay_device_id) x) as relay_info`
 
 func scanBackupMonitor(row pgx.Row) (*backupMonitor, error) {
 	var mon backupMonitor
-	var rules, sched, relay []byte
+	var rules, sched, jobs, relay []byte
 	err := row.Scan(&mon.ID, &mon.ClientID, &mon.Name, &mon.Source, &mon.JobMatch, &mon.Enabled, &mon.EmailEnabled, &mon.EmailCode,
 		&mon.EmailFrom, &mon.WebhookEnabled, &mon.SNMPEnabled, &mon.SNMPSource, &mon.SNMPCommunityEnc, &mon.SNMPRelayDeviceID,
 		&mon.SNMPRelayPort, &mon.AgentEnabled,
 		&mon.AgentDeviceID, &mon.AgentEvery, &rules, &sched, &mon.Timezone, &mon.AlertFailure, &mon.AlertWarning, &mon.AlertMissed,
-		&mon.FailuresToAlert, &mon.Severity, &mon.Notify, &mon.CreateTicket, &mon.Health, &mon.HealthReason, &mon.LastStatus,
-		&mon.LastResultAt, &mon.LastSuccessAt, &mon.LastMessage, &mon.LastJob, &mon.ConsecutiveFailures, &mon.CreatedAt, &relay)
+		&mon.FailuresToAlert, &mon.Severity, &mon.Notify, &mon.CreateTicket, &mon.Health, &mon.HealthReason,
+		&mon.LastResultAt, &mon.JobsRev, &mon.CreatedAt, &jobs, &relay)
 	if err != nil {
 		return nil, err
+	}
+	if len(jobs) > 0 {
+		if err := json.Unmarshal(jobs, &mon.Jobs); err != nil {
+			return nil, fmt.Errorf("jobs of backup monitor %d: %w", mon.ID, err)
+		}
 	}
 	if len(rules) > 0 {
 		_ = json.Unmarshal(rules, &mon.Rules)
@@ -249,16 +256,9 @@ func (mon *backupMonitor) location() *time.Location {
 	return time.UTC
 }
 
-func (mon *backupMonitor) last() string {
-	if mon.LastStatus == nil {
-		return ""
-	}
-	return *mon.LastStatus
-}
-
-// missed says whether a due result has not arrived.
-func (mon *backupMonitor) missed(now time.Time) (bool, string) {
-	s := mon.Schedule
+// missed says whether the result a schedule asks for has not arrived, given the last one and when results were first
+// expected.
+func (s backupSchedule) missed(last *time.Time, since time.Time, loc *time.Location, now time.Time) (bool, string) {
 	switch s.Type {
 	case "interval":
 		h := s.Hours
@@ -266,96 +266,38 @@ func (mon *backupMonitor) missed(now time.Time) (bool, string) {
 			h = 26
 		}
 		limit := time.Duration(h * float64(time.Hour))
-		if mon.LastResultAt == nil {
-			if now.Sub(mon.CreatedAt) > limit {
+		if last == nil {
+			if now.Sub(since) > limit {
 				return true, "No result has arrived since the monitor was set up (expected every " + hoursText(h) + ")"
 			}
 			return false, ""
 		}
-		if now.Sub(*mon.LastResultAt) > limit {
+		if now.Sub(*last) > limit {
 			return true, "No result in the last " + hoursText(h)
 		}
 	case "days":
-		loc := mon.location()
 		cur, prev, ok := s.deadlines(now, loc)
-		if !ok || mon.CreatedAt.After(cur.Add(-time.Hour)) {
+		if !ok || since.After(cur.Add(-time.Hour)) {
 			return false, ""
 		}
-		if mon.LastResultAt == nil || !mon.LastResultAt.After(prev) {
+		if last == nil || !last.After(prev) {
 			return true, "No result for the backup due by " + cur.In(loc).Format("Mon Jan 2 15:04")
 		}
 	}
 	return false, ""
 }
 
-// evaluate gives the monitor's health, why, and whether it should alert.
-func (mon *backupMonitor) evaluate(now time.Time) (health, reason string, alert bool) {
-	if !mon.Enabled {
-		return "paused", "Paused: results are recorded, but nothing alerts", false
+// missed says whether a due result has not arrived from any of the monitor's jobs.
+func (mon *backupMonitor) missed(now time.Time) (bool, string) {
+	return mon.Schedule.missed(mon.LastResultAt, mon.CreatedAt, mon.location(), now)
+}
+
+// quietHours is how long a problem lasts without another report, for products that report only problems.
+func (mon *backupMonitor) quietHours() float64 {
+	if mon.Schedule.Hours <= 0 {
+		return 24
 	}
-	last, msg := mon.last(), strings.TrimSpace(mon.LastMessage)
-	with := func(s string) string {
-		if msg != "" {
-			return s + ": " + trimRunes(msg, 600)
-		}
-		return s
-	}
-	// A monitor that watches more than one job names the job its latest result came from.
-	subject, job := "The last backup", strings.TrimSpace(mon.LastJob)
-	if job != "" && !strings.EqualFold(job, strings.TrimSpace(mon.JobMatch)) {
-		subject = job
-	}
-	failedText := func() string {
-		s := subject + " failed"
-		if mon.ConsecutiveFailures > 1 {
-			if subject == job {
-				s = fmt.Sprintf("%s failed (%d failed results in a row)", job, mon.ConsecutiveFailures)
-			} else {
-				s = fmt.Sprintf("The last %d backups failed", mon.ConsecutiveFailures)
-			}
-		}
-		return with(s)
-	}
-	runningText := "A backup is running"
-	if subject == job {
-		runningText = job + " is running"
-	}
-	// Results that cannot arrive count as a problem before they are missed (a known failure still comes first).
-	blocked := mon.relayProblem(now)
-	if mon.Schedule.Type == "failures" {
-		h := mon.Schedule.Hours
-		if h <= 0 {
-			h = 24
-		}
-		recent := mon.LastResultAt != nil && now.Sub(*mon.LastResultAt) < time.Duration(h*float64(time.Hour))
-		switch {
-		case recent && last == "failed":
-			return "failed", failedText(), mon.AlertFailure && mon.ConsecutiveFailures >= mon.FailuresToAlert
-		case blocked != "":
-			return "blocked", blocked, mon.AlertMissed
-		case recent && last == "warning":
-			return "warning", with(subject + " finished with warnings"), mon.AlertWarning
-		case recent && last == "running":
-			return "running", runningText, false
-		}
-		return "ok", "No problem reported in the last " + hoursText(h), false
-	}
-	missed, why := mon.missed(now)
-	switch {
-	case last == "failed":
-		return "failed", failedText(), mon.AlertFailure && mon.ConsecutiveFailures >= mon.FailuresToAlert
-	case blocked != "":
-		return "blocked", blocked, mon.AlertMissed
-	case missed:
-		return "missed", why, mon.AlertMissed
-	case last == "warning":
-		return "warning", with(subject + " finished with warnings"), mon.AlertWarning
-	case last == "running":
-		return "running", runningText, false
-	case last == "success":
-		return "ok", subject + " succeeded", false
-	}
-	return "pending", "Waiting for the first result", false
+	return mon.Schedule.Hours
 }
 
 // ---------------------------------------------------------------- results
@@ -404,6 +346,26 @@ func (m *module) recordBackupResult(ctx context.Context, mon *backupMonitor, res
 		return false, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	// Results for one monitor take turns.
+	var match string
+	var latest backupState
+	if err := tx.QueryRow(ctx, `select job_match, last_job, coalesce(last_status, ''), last_result_at, last_success_at, last_message, last_size_bytes
+		from backup_monitors where id = $1 for update`, mon.ID).
+		Scan(&match, &latest.Job, &latest.Status, &latest.ResultAt, &latest.SuccessAt, &latest.Message, &latest.SizeBytes); err != nil {
+		return false, err
+	}
+	job := stateJob(match, res.Job)
+	duplicate := func() (bool, error) {
+		added, err := knowBackupJob(ctx, tx, mon.ID, match, job)
+		if err != nil || !added {
+			return false, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return false, err
+		}
+		m.refreshBackupMonitor(ctx, mon.ID, false)
+		return false, nil
+	}
 	// A result without a time (an agent collection that reports only the state) is the same result as the latest one
 	// stored for its device, product, and job when it has the same status, and a new one otherwise: failed, then
 	// success, then failed again stores the second failure (review D1-22). Its stored key gets a suffix so it never
@@ -411,17 +373,14 @@ func (m *module) recordBackupResult(ctx context.Context, mon *backupMonitor, res
 	if dedupe != nil && strings.HasSuffix(*dedupe, ":none:"+res.Status) {
 		base := *dedupe
 		prefix := strings.TrimSuffix(base, "none:"+res.Status)
-		if _, err := tx.Exec(ctx, `select 1 from backup_monitors where id = $1 for update`, mon.ID); err != nil {
-			return false, err
-		}
-		var latest string
+		var stored string
 		err := tx.QueryRow(ctx, `select dedupe_key from backup_runs where monitor_id = $1 and left(dedupe_key, length($2)) = $2
-			order by id desc limit 1`, mon.ID, prefix).Scan(&latest)
+			order by id desc limit 1`, mon.ID, prefix).Scan(&stored)
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return false, err
 		}
-		if latest == base || strings.HasPrefix(latest, base+"#") {
-			return false, nil
+		if stored == base || strings.HasPrefix(stored, base+"#") {
+			return duplicate()
 		}
 		k := base + "#" + strconv.FormatInt(now.UnixNano(), 36)
 		dedupe = &k
@@ -433,55 +392,22 @@ func (m *module) recordBackupResult(ctx context.Context, mon *backupMonitor, res
 		mon.ID, res.Status, res.Channel, res.Job, res.StartedAt, res.FinishedAt, res.SizeBytes, res.DurationSeconds, res.Message,
 		trimRunes(res.Raw, 20000), dedupe).Scan(&runID)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return false, nil
+		return duplicate()
 	}
 	if err != nil {
 		return false, err
 	}
-	var (
-		lastStatus           *string
-		lastAt, lastOK       *time.Time
-		lastMessage, lastJob string
-		lastSize             *int64
-		consecutive          int
-	)
-	if err := tx.QueryRow(ctx, `select last_status, last_result_at, last_success_at, last_message, last_job, last_size_bytes, consecutive_failures
-		from backup_monitors where id = $1 for update`, mon.ID).Scan(&lastStatus, &lastAt, &lastOK, &lastMessage, &lastJob, &lastSize, &consecutive); err != nil {
+	if err := recordBackupJob(ctx, tx, mon.ID, job, &res, at); err != nil {
 		return false, err
 	}
-	newest := lastAt == nil || !at.Before(*lastAt)
-	if res.Status == "running" {
-		// A start counts as the latest state only until a result arrives; it is not itself a result. It never
-		// replaces a failure: the failed health and its alert stay until a finished result says otherwise.
-		if newest && (lastStatus == nil || *lastStatus != "failed") {
-			s := "running"
-			lastStatus, lastMessage, lastJob = &s, res.Message, res.Job
-		}
-	} else if newest {
-		s := res.Status
-		lastStatus, lastAt, lastMessage, lastJob = &s, &at, res.Message, res.Job
-		if res.SizeBytes != nil {
-			lastSize = res.SizeBytes
-		}
-		if s == "failed" {
-			consecutive++
-		} else {
-			consecutive = 0
-		}
+	// The monitor's own row shows the latest result of any job.
+	latest.take(&res, at)
+	if _, err := tx.Exec(ctx, `update backup_monitors set last_status = nullif($2, ''), last_result_at = $3, last_success_at = $4, last_message = $5,
+			last_size_bytes = $6, last_job = $7 where id = $1`,
+		mon.ID, latest.Status, latest.ResultAt, latest.SuccessAt, latest.Message, latest.SizeBytes, latest.Job); err != nil {
+		return false, err
 	}
-	later := func(a *time.Time, b *time.Time) *time.Time {
-		if b == nil || (a != nil && !b.After(*a)) {
-			return a
-		}
-		return b
-	}
-	if res.Status == "success" || res.Status == "warning" {
-		lastOK = later(lastOK, &at)
-	}
-	lastOK = later(lastOK, res.LastSuccessAt)
-	if _, err := tx.Exec(ctx, `update backup_monitors set last_status = $2, last_result_at = $3, last_success_at = $4, last_message = $5,
-			last_size_bytes = $6, consecutive_failures = $7, last_job = $8 where id = $1`,
-		mon.ID, lastStatus, lastAt, lastOK, lastMessage, lastSize, consecutive, lastJob); err != nil {
+	if err := backupJobChanged(ctx, tx, mon.ID); err != nil {
 		return false, err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -501,17 +427,30 @@ func (m *module) refreshBackupMonitor(ctx context.Context, id int64, force bool)
 	m.applyBackupHealth(ctx, mon, time.Now(), force)
 }
 
+// refreshChangedBackupMonitor is refreshBackupMonitor after a technician changed the monitor; change says what was
+// done to its jobs, "" when they are the same.
+func (m *module) refreshChangedBackupMonitor(ctx context.Context, id int64, change string) {
+	if mon, err := m.backupMonitor(ctx, id); err == nil {
+		m.applyBackupChange(ctx, mon, time.Now(), true, change)
+	}
+}
+
 func (m *module) applyBackupHealth(ctx context.Context, mon *backupMonitor, now time.Time, force bool) {
-	health, reason, alert := mon.evaluate(now)
+	m.applyBackupChange(ctx, mon, now, force, "")
+}
+
+// applyBackupChange stores a monitor's health and brings its alert up to date. change says what a technician did to
+// the monitor's jobs, when that and not a result may have changed the health; "" otherwise.
+func (m *module) applyBackupChange(ctx context.Context, mon *backupMonitor, now time.Time, force bool, change string) {
+	health, reason, _ := mon.evaluate(now)
 	if health == mon.Health && reason == mon.HealthReason && !force {
 		return
 	}
 	prev := mon.Health
 	// Only while no result arrived since mon was read: the minute tick works from a snapshot, and a result recorded
 	// meanwhile evaluates the monitor itself (a stale "missed" must not raise an alert).
-	tag, err := m.a.DB.Exec(ctx, `update backup_monitors set health = $2, health_reason = $3
-		where id = $1 and last_result_at is not distinct from $4 and consecutive_failures = $5`,
-		mon.ID, health, reason, mon.LastResultAt, mon.ConsecutiveFailures)
+	tag, err := m.a.DB.Exec(ctx, `update backup_monitors set health = $2, health_reason = $3 where id = $1 and jobs_rev = $4`,
+		mon.ID, health, reason, mon.JobsRev)
 	if err != nil {
 		slog.Warn("backup monitor health", "monitor", mon.ID, "err", err)
 		return
@@ -525,12 +464,13 @@ func (m *module) applyBackupHealth(ctx context.Context, mon *backupMonitor, now 
 		case health == "failed" || health == "missed" || health == "blocked":
 			m.a.LogActivity(ctx, app.Activity{ClientID: mon.ClientID, Kind: "backup." + health, Severity: "error", Message: backupTitle(health, mon.Name) + " (" + reason + ")",
 				Data: map[string]any{"backup_monitor_id": mon.ID}})
-		case health == "ok" && (prev == "failed" || prev == "missed" || prev == "warning" || prev == "blocked"):
+		case change == "" && health == "ok" && (prev == "failed" || prev == "missed" || prev == "warning" || prev == "blocked"):
 			m.a.LogActivity(ctx, app.Activity{ClientID: mon.ClientID, Kind: "backup.recovered", Severity: "success", Message: "Backup succeeded again: " + mon.Name,
 				Data: map[string]any{"backup_monitor_id": mon.ID}})
 		}
 	}
-	m.backupAlert(ctx, mon, health, reason, alert)
+	alerting := slices.DeleteFunc(mon.problems(now), func(v backupVerdict) bool { return !v.Alert })
+	m.backupAlert(ctx, mon, alerting, health, reason, change)
 }
 
 func backupTitle(health, name string) string {
@@ -547,10 +487,11 @@ func backupTitle(health, name string) string {
 	return "Backup: " + name
 }
 
-// backupAlert raises, updates, or resolves the monitor's client alert.
-func (m *module) backupAlert(ctx context.Context, mon *backupMonitor, health, reason string, alert bool) {
+// backupAlert raises, updates, or resolves the monitor's client alert. alerting lists the problems that alert, the
+// worst first; none resolves the alert, and change (what a technician did, or "") then says why.
+func (m *module) backupAlert(ctx context.Context, mon *backupMonitor, alerting []backupVerdict, health, reason, change string) {
 	key := "backup:" + strconv.FormatInt(mon.ID, 10)
-	if !alert {
+	if len(alerting) == 0 {
 		var id int64
 		var ticketID *int64
 		err := m.a.DB.QueryRow(ctx, `update alerts set status = 'resolved', resolved_at = now()
@@ -560,8 +501,11 @@ func (m *module) backupAlert(ctx context.Context, mon *backupMonitor, health, re
 			return
 		}
 		note := "Backup is healthy again: " + mon.Name
-		if health == "paused" {
+		switch {
+		case health == "paused":
 			note = "Backup monitor paused: " + mon.Name
+		case change != "":
+			note = change
 		}
 		m.a.LogActivity(ctx, app.Activity{ClientID: mon.ClientID, Kind: "alert.reset", Severity: "success", Message: "Alert reset: " + note,
 			Data: map[string]any{"alert_id": id}})
@@ -571,11 +515,22 @@ func (m *module) backupAlert(ctx context.Context, mon *backupMonitor, health, re
 		return
 	}
 	severity := mon.Severity
-	if health == "warning" {
+	if alerting[0].Health == "warning" {
 		severity = "minor"
 	}
-	title := backupTitle(health, mon.Name)
-	data, _ := json.Marshal(map[string]any{"backup_monitor_id": mon.ID, "health": health})
+	title := backupTitle(alerting[0].Health, mon.Name)
+	about := map[string]any{"backup_monitor_id": mon.ID, "health": alerting[0].Health}
+	if !namesOneJob(mon.JobMatch) {
+		// The jobs the alert is about, so a job that joins them is told as well.
+		jobs := []string{}
+		for _, v := range alerting {
+			if v.Job != nil {
+				jobs = append(jobs, v.Job.Job)
+			}
+		}
+		about["jobs"] = jobs
+	}
+	data, _ := json.Marshal(about)
 	var id int64
 	err := m.a.DB.QueryRow(ctx, `insert into alerts(device_id, client_id, condition_key, kind, severity, title, message, data)
 		values(null, $1, $2, 'backup', $3, $4, $5, $6::text::jsonb)
@@ -583,8 +538,15 @@ func (m *module) backupAlert(ctx context.Context, mon *backupMonitor, health, re
 		mon.ClientID, key, severity, title, reason, string(data)).Scan(&id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		// Already open: keep it current.
-		_, _ = m.a.DB.Exec(ctx, `update alerts set title = $3, message = $4, severity = $5
-			where client_id = $1 and condition_key = $2 and device_id is null and status <> 'resolved'`, mon.ClientID, key, title, reason, severity)
+		var ticketID *int64
+		var before []byte
+		if err := m.a.DB.QueryRow(ctx, `with open as (select id, data -> 'jobs' as jobs from alerts
+				where client_id = $1 and condition_key = $2 and device_id is null and status <> 'resolved' for update)
+			update alerts a set title = $3, message = $4, severity = $5, data = a.data || $6::text::jsonb
+			from open where a.id = open.id returning a.id, a.ticket_id, open.jobs`,
+			mon.ClientID, key, title, reason, severity, string(data)).Scan(&id, &ticketID, &before); err == nil {
+			m.backupAlertJoined(ctx, mon, alerting, before, id, ticketID, severity)
+		}
 		return
 	}
 	if err != nil {
@@ -603,7 +565,33 @@ func (m *module) backupAlert(ctx context.Context, mon *backupMonitor, health, re
 		}
 	}
 	if mon.Notify {
-		go m.notify(notification{Severity: severity, Title: title, Message: reason, ClientID: mon.ClientID, AlertID: id,
+		go alertNotify(m, notification{Severity: severity, Title: title, Message: reason, ClientID: mon.ClientID, AlertID: id,
+			Link: fmt.Sprintf("/c/%d/backups?open=%d", mon.ClientID, mon.ID)})
+	}
+}
+
+// backupAlertJoined tells about jobs that joined an open alert, which until then was about other jobs of the monitor:
+// in the activity feed, on the ticket, and as a notification. before is the list of jobs the alert was about; an
+// alert without one (from an earlier version, or about a monitor's one job) tells nothing.
+func (m *module) backupAlertJoined(ctx context.Context, mon *backupMonitor, alerting []backupVerdict, before []byte, alertID int64, ticketID *int64, severity string) {
+	var known []string
+	if namesOneJob(mon.JobMatch) || json.Unmarshal(before, &known) != nil || known == nil {
+		return
+	}
+	joined := slices.DeleteFunc(slices.Clone(alerting), func(v backupVerdict) bool {
+		return v.Job == nil || slices.ContainsFunc(known, func(job string) bool { return strings.EqualFold(job, v.Job.Job) })
+	})
+	if len(joined) == 0 {
+		return
+	}
+	title, text := backupTitle(joined[0].Health, mon.Name), problemText(joined)
+	m.a.LogActivity(ctx, app.Activity{ClientID: mon.ClientID, Kind: "backup." + joined[0].Health, Severity: "error", Message: title + " (" + text + ")",
+		Data: map[string]any{"alert_id": alertID, "backup_monitor_id": mon.ID}})
+	if ticketID != nil {
+		_ = psa.AddSystemReply(ctx, m.a, *ticketID, title+" ("+text+")")
+	}
+	if mon.Notify {
+		go alertNotify(m, notification{Severity: severity, Title: title, Message: text, ClientID: mon.ClientID, AlertID: alertID,
 			Link: fmt.Sprintf("/c/%d/backups?open=%d", mon.ClientID, mon.ID)})
 	}
 }

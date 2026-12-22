@@ -126,7 +126,7 @@ var backupSources = []*backupSource{
 		Key: "veeam_br", Name: "Veeam Backup & Replication", Platform: "Windows",
 		Summary:  "Backup jobs on a Veeam backup server: by email, SNMP trap, a post-job PowerShell script, or the agent on the backup server.",
 		Channels: []string{"email", "webhook", "snmp", "agent"},
-		JobLabel: "Job name", JobHint: "The job name exactly as the Veeam console shows it. Leave it empty to take every job on the server (one monitor for all of them).",
+		JobLabel: "Job name", JobHint: "The job name exactly as the Veeam console shows it. Leave it empty to take every job on the server: one monitor for all of them, as healthy as its worst job.",
 		Schedule: daily,
 		Email: &backupRuleSet{
 			Failure:      []backupRule{bkRule("subject", "matches", `^\s*\[failed\]`)},

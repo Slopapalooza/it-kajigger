@@ -50,7 +50,6 @@ func TestRelayAddresses(t *testing.T) {
 
 func TestRelayHealth(t *testing.T) {
 	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
-	success, failed := "success", "failed"
 	relayID := int64(7)
 	recent := now.Add(-time.Hour)
 	inUse := "UDP port 162 is in use by another program"
@@ -58,8 +57,9 @@ func TestRelayHealth(t *testing.T) {
 		st := &relayState{Firewall: "ok"}
 		mon := &backupMonitor{Name: "Exchange", Enabled: true, Schedule: backupSchedule{Type: "interval", Hours: 26}, Timezone: "UTC",
 			AlertFailure: true, AlertMissed: true, FailuresToAlert: 1, CreatedAt: now.Add(-30 * 24 * time.Hour),
-			LastStatus: &success, LastResultAt: &recent, SNMPEnabled: true, SNMPSource: "10.0.0.5", SNMPRelayDeviceID: &relayID, SNMPRelayPort: 162,
+			SNMPEnabled: true, SNMPSource: "10.0.0.5", SNMPRelayDeviceID: &relayID, SNMPRelayPort: 162,
 			Relay: &relayInfo{Name: "UTIL01", Online: true, LastSeenAt: &recent, State: st}}
+		heard(mon, "", "success", &recent, 0, "")
 		raw := `{"ports":[{"port":162,"listening":true}],"firewall":"ok"}`
 		if !listening {
 			raw = `{"ports":[{"port":162,"listening":false,"error":"` + inUse + `"}],"firewall":"ok"}`
@@ -83,7 +83,7 @@ func TestRelayHealth(t *testing.T) {
 	}
 	// A known failure still comes first; a paused monitor stays paused.
 	mon = base(false)
-	mon.LastStatus, mon.ConsecutiveFailures = &failed, 1
+	heard(mon, "", "failed", &recent, 1, "")
 	if h, _, _ := mon.evaluate(now); h != "failed" {
 		t.Errorf("failed and blocked: %s", h)
 	}

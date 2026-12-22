@@ -36,6 +36,8 @@ func (m *module) mountBackups(r, pub chi.Router) {
 	r.Get("/backups/{id}", h(m.getBackupMonitor))
 	r.Put("/backups/{id}", h(m.updateBackupMonitor))
 	r.Delete("/backups/{id}", h(m.deleteBackupMonitor))
+	r.Put("/backups/{id}/jobs/{job}", h(m.updateBackupJob))
+	r.Delete("/backups/{id}/jobs/{job}", h(m.removeBackupJob))
 	r.Get("/backups/{id}/runs", h(m.backupMonitorRuns))
 	r.Get("/backups/{id}/runs/{run}", h(m.backupMonitorRun))
 	r.Get("/backups/{id}/setup", h(m.backupSetup(false)))
@@ -226,9 +228,9 @@ func (m *module) decorateBackupMonitors(ctx context.Context, items []map[string]
 	for _, mon := range mons {
 		byID[mon.ID] = mon
 	}
-	rows, err := m.a.DB.Query(ctx, `select monitor_id, status, coalesce(finished_at, received_at) from backup_runs
+	rows, err := m.a.DB.Query(ctx, `select monitor_id, job, status, coalesce(finished_at, received_at) from backup_runs
 		where monitor_id = any($1) and status <> 'running' and coalesce(finished_at, received_at) > now() - interval '24 days'
-		order by 3`, ids)
+		order by 4, id`, ids)
 	if err != nil {
 		return err
 	}
@@ -236,7 +238,7 @@ func (m *module) decorateBackupMonitors(ctx context.Context, items []map[string]
 	for rows.Next() {
 		var id int64
 		var ra backupRunAt
-		if rows.Scan(&id, &ra.Status, &ra.At) == nil {
+		if rows.Scan(&id, &ra.Job, &ra.Status, &ra.At) == nil {
 			runs[id] = append(runs[id], ra)
 		}
 	}
@@ -261,6 +263,7 @@ func (m *module) decorateBackupMonitors(ctx context.Context, items []map[string]
 }
 
 type backupRunAt struct {
+	Job    string
 	Status string
 	At     time.Time
 }
@@ -271,8 +274,8 @@ type backupDay struct {
 	Count  int    `json:"count"`
 }
 
-// backupDays summarizes the last n days in the monitor's time zone: each day's latest result, or missed when a
-// result was due (days schedules) and none came.
+// backupDays summarizes the last n days in the monitor's time zone: the worst of each job's latest result that day, or
+// missed when a result was due (days schedules) and none came. runs are in the order they happened.
 func backupDays(mon *backupMonitor, runs []backupRunAt, now time.Time, n int) []backupDay {
 	loc := mon.location()
 	today := now.In(loc)
@@ -284,10 +287,21 @@ func backupDays(mon *backupMonitor, runs []backupRunAt, now time.Time, n int) []
 		out[i] = backupDay{Date: d.Format("2006-01-02"), Status: "none"}
 		index[out[i].Date] = i
 	}
+	latest := make([]map[string]string, n) // each day's latest result by job
 	for _, ra := range runs {
 		if i, ok := index[key(ra.At)]; ok {
-			out[i].Status = ra.Status
+			if latest[i] == nil {
+				latest[i] = map[string]string{}
+			}
+			latest[i][strings.ToLower(stateJob(mon.JobMatch, ra.Job))] = ra.Status
 			out[i].Count++
+		}
+	}
+	for i, jobs := range latest {
+		for _, status := range jobs {
+			if out[i].Status != "failed" && (status == "failed" || out[i].Status != "warning") {
+				out[i].Status = status
+			}
 		}
 	}
 	if mon.Schedule.Type == "days" {
@@ -335,10 +349,15 @@ func (m *module) backupMonitorMap(ctx context.Context, id int64) (map[string]any
 	if err := m.decorateBackupMonitors(ctx, []map[string]any{row}); err != nil {
 		return nil, err
 	}
+	mon, err := m.backupMonitor(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	row["jobs"] = mon.jobRows(time.Now())
 	return row, nil
 }
 
-// GET /rmm/backups/{id}
+// GET /rmm/backups/{id}: the monitor with its jobs' own states.
 func (m *module) getBackupMonitor(w http.ResponseWriter, r *http.Request) error {
 	id, err := httpx.ID(r, "id")
 	if err != nil {
@@ -722,6 +741,10 @@ func (m *module) updateBackupMonitor(w http.ResponseWriter, r *http.Request) err
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	rematched, err := rematchBackupJobs(ctx, tx, id, in.Source, in.JobMatch)
+	if err != nil {
+		return err
+	}
 	if _, err := tx.Exec(ctx, `update backup_monitors set name = $2, source = $3, job_match = $4, notes = $5, enabled = $6, email_enabled = $7,
 			email_from = $8, webhook_enabled = $9, snmp_enabled = $10, snmp_source = $11, snmp_community_enc = $12, agent_enabled = $13,
 			agent_device_id = $14, agent_every_minutes = $15, rules = $16, schedule = $17, timezone = $18, alert_failure = $19, alert_warning = $20,
@@ -747,7 +770,11 @@ func (m *module) updateBackupMonitor(w http.ResponseWriter, r *http.Request) err
 		return err
 	}
 	m.a.Audit(r, "update", "backup_monitor", id, cur.ClientID, "Changed backup monitor "+in.Name)
-	m.refreshBackupMonitor(ctx, id, true)
+	change := ""
+	if rematched {
+		change = "The jobs that backup monitor " + in.Name + " watches were changed"
+	}
+	m.refreshChangedBackupMonitor(ctx, id, change)
 	m.refreshSNMPRelays(ctx, cur.SNMPRelayDeviceID, in.SNMPRelayDeviceID)
 	row, err := m.backupMonitorMap(ctx, id)
 	if err != nil {
@@ -788,6 +815,112 @@ func (m *module) deleteBackupMonitor(w http.ResponseWriter, r *http.Request) err
 	}
 	m.a.Audit(r, "delete", "backup_monitor", id, mon.ClientID, "Deleted backup monitor "+mon.Name)
 	m.refreshSNMPRelays(ctx, mon.SNMPRelayDeviceID)
+	w.WriteHeader(http.StatusNoContent)
+	return nil
+}
+
+// changeBackupJob changes one job of a monitor that takes several, in a transaction that holds the monitor's row.
+// change gets the monitor and the row id of the job, and gives the job's name (pgx.ErrNoRows: no such job).
+func (m *module) changeBackupJob(r *http.Request, change func(ctx context.Context, tx pgx.Tx, mon *backupMonitor, job int64) (string, error)) (*backupMonitor, string, error) {
+	id, err := httpx.ID(r, "id")
+	if err != nil {
+		return nil, "", err
+	}
+	jobID, err := httpx.ID(r, "job")
+	if err != nil {
+		return nil, "", err
+	}
+	ctx := r.Context()
+	tx, err := m.a.DB.Begin(ctx)
+	if err != nil {
+		return nil, "", err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	mon, err := scanBackupMonitor(tx.QueryRow(ctx, "select "+backupMonitorCols+" from backup_monitors where id = $1 for update", id))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, "", httpx.NotFound("backup monitor")
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	if namesOneJob(mon.JobMatch) {
+		return nil, "", httpx.BadRequest("this monitor watches one job: change the monitor's own job and schedule")
+	}
+	name, err := change(ctx, tx, mon, jobID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, "", httpx.NotFound("backup job")
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	if err := backupJobChanged(ctx, tx, id); err != nil {
+		return nil, "", err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, "", err
+	}
+	if name == "" {
+		return mon, "The results without a job name", nil
+	}
+	return mon, `Job "` + name + `"`, nil
+}
+
+// PUT /rmm/backups/{id}/jobs/{job} {schedule}: when this job's own result is due (interval or days), or null to leave
+// it to the monitor's schedule.
+func (m *module) updateBackupJob(w http.ResponseWriter, r *http.Request) error {
+	var in struct {
+		Schedule *backupSchedule `json:"schedule"`
+	}
+	if err := httpx.Decode(r, &in); err != nil {
+		return err
+	}
+	if s := in.Schedule; s != nil {
+		if s.Type != "interval" && s.Type != "days" {
+			return httpx.BadRequest("a job's schedule type is interval or days")
+		}
+		if err := s.validate(); err != nil {
+			return httpx.BadRequest(err.Error())
+		}
+	}
+	mon, job, err := m.changeBackupJob(r, func(ctx context.Context, tx pgx.Tx, mon *backupMonitor, job int64) (name string, err error) {
+		if in.Schedule != nil && mon.Schedule.Type == "failures" {
+			return "", httpx.BadRequest("this monitor expects only problems to be reported, so no result of a job is ever due")
+		}
+		err = tx.QueryRow(ctx, `update backup_monitor_jobs set schedule = $3 where id = $1 and monitor_id = $2 and removed_at is null returning job`,
+			job, mon.ID, in.Schedule).Scan(&name)
+		return name, err
+	})
+	if err != nil {
+		return err
+	}
+	what := job + ": when a result is due was changed in backup monitor " + mon.Name
+	m.a.Audit(r, "update", "backup_monitor", mon.ID, mon.ClientID, what)
+	m.refreshChangedBackupMonitor(r.Context(), mon.ID, what)
+	row, err := m.backupMonitorMap(r.Context(), mon.ID)
+	if err != nil {
+		return err
+	}
+	httpx.OK(w, row)
+	return nil
+}
+
+// DELETE /rmm/backups/{id}/jobs/{job}: a job that was renamed or retired no longer counts. Its results stay in the
+// history, and its next new result brings it back.
+func (m *module) removeBackupJob(w http.ResponseWriter, r *http.Request) error {
+	mon, job, err := m.changeBackupJob(r, func(ctx context.Context, tx pgx.Tx, mon *backupMonitor, job int64) (name string, err error) {
+		err = tx.QueryRow(ctx, `update backup_monitor_jobs set removed_at = $3, schedule = null, consecutive_failures = 0
+			where id = $1 and monitor_id = $2 and removed_at is null returning job`, job, mon.ID, time.Now()).Scan(&name)
+		return name, err
+	})
+	if err != nil {
+		return err
+	}
+	verb := " was removed from backup monitor "
+	if !strings.HasPrefix(job, "Job") {
+		verb = " were removed from backup monitor "
+	}
+	m.a.Audit(r, "update", "backup_monitor", mon.ID, mon.ClientID, job+verb+mon.Name)
+	m.refreshChangedBackupMonitor(r.Context(), mon.ID, job+verb+mon.Name)
 	w.WriteHeader(http.StatusNoContent)
 	return nil
 }

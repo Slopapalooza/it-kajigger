@@ -31,6 +31,14 @@ export type DeviceBackupJobs = {
 
 export type Day = { date: string; status: "success" | "warning" | "failed" | "missed" | "none"; count: number };
 
+/** A job a monitor hears from, with its own state. `job` is "" for results that name no job. */
+export type MonitorJob = {
+  id: number; job: string; health: Health; health_reason: string; last_status: RunStatus; last_result_at: string | null;
+  last_success_at: string | null; last_message: string; last_size_bytes: number | null; consecutive_failures: number;
+  /** When this job's own result is due; null: only the monitor's schedule applies. */
+  schedule: Schedule | null; created_at: string;
+};
+
 export type BackupMonitor = {
   id: number; client_id: number; client_name: string; name: string; source: string; source_name: string; job_match: string; notes: string;
   enabled: boolean; email_enabled: boolean; email_address: string; email_from: string; webhook_enabled: boolean; snmp_enabled: boolean;
@@ -42,6 +50,8 @@ export type BackupMonitor = {
   last_result_at: string | null; last_success_at: string | null; last_message: string; last_job: string; last_size_bytes: number | null;
   consecutive_failures: number; created_at: string; devices: { id: number; name: string; online: boolean }[]; open_alert_id: number | null;
   days: Day[];
+  /** On a single monitor (GET /rmm/backups/{id}), not in lists. */
+  jobs?: MonitorJob[];
 };
 
 export type Run = {
@@ -123,7 +133,7 @@ const dayTone: Record<Day["status"], string> = {
 };
 const dayLabel: Record<Day["status"], string> = { success: "Success", warning: "Warning", failed: "Failed", missed: "Missed", none: "No result" };
 
-/** The last days, oldest first: each day's latest result. */
+/** The last days, oldest first: each day's latest result, and with several jobs the worst of theirs. */
 export function DayStrip({ days, large }: { days: Day[]; large?: boolean }) {
   return (
     <div className="flex items-center gap-[3px]" aria-label="Results by day">
@@ -136,7 +146,7 @@ export function DayStrip({ days, large }: { days: Day[]; large?: boolean }) {
   );
 }
 
-const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+export const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
 export const SEVERITIES = ["minor", "moderate", "major", "critical"];
 
@@ -167,6 +177,9 @@ export function TimeZoneSelect({ value, onChange, emptyLabel }: { value: string;
     </Select>
   );
 }
+
+/** Whether a job match names a single job, so that every result of the monitor is that job's. */
+export const namesOneJob = (match: string) => match.trim() !== "" && !match.includes("*");
 
 export function scheduleText(s: Schedule, tz?: string) {
   switch (s.type) {

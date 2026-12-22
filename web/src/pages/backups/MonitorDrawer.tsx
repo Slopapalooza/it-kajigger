@@ -16,6 +16,7 @@ import {
   CHANNEL, DayStrip, keptText, HealthBadge, monitorInput, scheduleText, StatusBadge, StepView, useSources, type BackupMonitor, type Channel, type RelayStatus,
   type Rule, type RuleSet, type Run, type Setup,
 } from "./shared";
+import { MonitorJobs } from "./MonitorJobs";
 
 export function MonitorDrawer({ id, onClose, onEdit }: { id: number | null; onClose: () => void; onEdit: (m: BackupMonitor) => void }) {
   const [tab, setTab] = useState("overview");
@@ -111,6 +112,7 @@ function Overview({ m }: { m: BackupMonitor }) {
           </div>
         </div>
       </div>
+      <MonitorJobs m={m} />
       <DL items={[
         ["Client", single ? null : <Link to={`/c/${m.client_id}/backups`} className="text-brand-700 hover:underline">{m.client_name}</Link>],
         ["Source", m.source_name],

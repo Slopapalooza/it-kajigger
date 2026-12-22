@@ -564,8 +564,8 @@ fields page proposes `read` for new client fields (device fields: `read_write`);
 
 ## Backups
 
-Backup monitoring is per client. A **backup monitor** watches one backup job (or, with an empty job match, every job
-a source reports) for a client; a job can protect several devices, linked optionally. Results arrive by email, webhook,
+Backup monitoring is per client. A **backup monitor** watches one backup job (or, with an empty job match or one with
+`*`, every matching job a source reports) for a client; a job can protect several devices, linked optionally. Results arrive by email, webhook,
 SNMP trap, the agent, or the API. Each monitor's rules turn a notification into `success`, `warning`, `failed`, or
 `running` and name its job; its schedule says when a result is due; its health is `ok`, `warning`, `failed`, `missed`,
 `blocked` (results cannot arrive: its SNMP relay cannot listen on the monitor's port, could not open its firewall, runs
@@ -573,6 +573,13 @@ an agent older than 0.1.19, or has been offline for more than 30 minutes; a fail
 `running`, `pending` (waiting for the first result), or `paused`. `failed` (after `failures_to_alert` failures in a
 row), `missed` and `blocked` (both with `alert_missed`), and (optionally) `warning` raise a client alert (`condition_key` `backup:<id>`, no device) that resolves
 itself when the backup is healthy again, with an optional ticket and notifications. Results are kept 400 days.
+
+A monitor that takes several jobs keeps the latest state of each and is as healthy as its worst one: a failed job
+counts until that job succeeds, whatever the others report, and failures in a row are counted per job. Its one alert
+stays open while any job has a problem, and a job that joins it is told with an activity, a note on the ticket, and a
+notification. Results that name no job share one state. The monitor's schedule is met by a result of any job; a job is
+missed by itself only when it has a schedule of its own (Jobs, below). A monitor that names one job has one state for
+all of its results.
 
 ### Sources
 
@@ -609,8 +616,9 @@ sort first. Row: the settings below plus `client_name, source_name, email_addres
 `has_snmp_community, snmp_relay_device_name, agent_device_name, agent_last_run_at, agent_problem, health, health_reason, last_status, last_result_at,
 last_success_at, last_message, last_job, last_size_bytes, consecutive_failures, devices[] {id, name, online}, open_alert_id`, and
 `days[]` (the last 14 days in the monitor's time zone: `{date, status, count}`, status
-`success|warning|failed|missed|none` from the day's latest result; `missed` when a `days` schedule's result never
-came). `GET /rmm/backups/{id}` is one row.
+`success|warning|failed|missed|none` from the day's latest result, the worst of them when several jobs reported;
+`missed` when a `days` schedule's result never came). `last_*` describe the latest result of any job, and
+`consecutive_failures` is the highest of its jobs. `GET /rmm/backups/{id}` is one row, with `jobs[]`.
 
 `POST /rmm/backups` and `PUT /rmm/backups/{id}` ("Manage devices"; a monitor stays with its client) take:
 `client_id*` (create), `name*`, `source*`, `job_match` (the job as the product names it; empty for any job; `*` is a
@@ -635,11 +643,26 @@ result came since the previous due time), `{"type": "failures", "hours": 24}` (t
 Datto and Cove do; a problem clears after `hours` without another), or `{"type": "none"}`.
 
 `DELETE /rmm/backups/{id}` deletes the monitor and its history and resolves its alert.
+
+**Jobs.** `jobs[]` has the jobs a monitor has heard from (at most 500), those with a problem first: `id, job` (as its
+latest result named it; `""` for results that name no job), `health, health_reason, last_status, last_result_at,
+last_success_at, last_message, last_size_bytes, consecutive_failures, schedule, created_at`. For a monitor that takes
+several jobs ("Manage devices"; 400 for one that names a single job):
+
+- `PUT /rmm/backups/{id}/jobs/{job} {schedule}` (`{job}` is the job's `id`) sets when that job's own result is due: a
+  `schedule` of type `interval` or `days`, in the monitor's time zone, or `null` for none. Not for a monitor whose own
+  schedule is `failures`. Returns the monitor.
+- `DELETE /rmm/backups/{id}/jobs/{job}` removes a job that was renamed or retired: it no longer counts, and the alert
+  resolves when no other job has a problem. Its results stay in the history, and its next new result brings it back.
+
+Changing `job_match` drops the jobs it no longer takes; changing the source of a monitor that takes several jobs drops
+them all.
+
 `GET /rmm/backups/{id}/runs?status=&limit=&offset=` lists results newest first (`id, status, channel, job, started_at,
 finished_at, received_at, size_bytes, duration_seconds, message, has_raw`); `GET /rmm/backups/{id}/runs/{run}` adds
 `raw`, what arrived (the email, payload, or trap variables). `POST /rmm/backups/{id}/collect` runs the agent's
-collection now. `health_reason` names the job of the latest result (`last_job`) when the monitor watches more than
-one job, and ends with the result's message (for Veeam, each VM that warned or failed and why).
+collection now. When the monitor watches more than one job, `health_reason` names each job with a problem, the worst
+first (five at most, then how many more), with its result's message (for Veeam, each VM that warned or failed and why).
 
 `GET /rmm/devices/{id}/backup-jobs?source=` ("View devices") returns the jobs a device's backup product has, for a
 source with `lists_jobs`: `device_id, device_name, online, source, jobs[] {name, type, scheduled}, collected_at`
