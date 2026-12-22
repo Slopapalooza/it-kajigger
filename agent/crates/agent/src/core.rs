@@ -58,6 +58,9 @@ pub struct RuntimeStatus {
     pub connected: bool,
     pub last_connected_at: Option<String>,
     pub approval: Option<String>,
+    /// A technician has to confirm that this computer is the device the server knows.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub claim: bool,
     pub policy_version: u64,
     pub isolated: bool,
     pub safe_mode: bool,

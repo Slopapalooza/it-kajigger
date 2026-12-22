@@ -100,6 +100,9 @@ pub fn report(paths: &Paths) -> Vec<String> {
             if let Some(approval) = &status.approval {
                 lines.push(format!("Approval:         {approval}"));
             }
+            if status.claim {
+                lines.push(format!("Waiting:          {}", crate::enroll::CLAIM_NOTE));
+            }
             lines.push(format!(
                 "Isolated:         {}",
                 if status.isolated { "yes" } else { "no" }
@@ -162,6 +165,29 @@ mod tests {
         assert!(text.contains("enrolled as device 42"), "{text}");
         assert!(text.contains("http://localhost:8080"));
         assert!(!text.contains("kjd_42_keykeykey") && !text.contains("kje_tokentoken"));
+        let _ = std::fs::remove_dir_all(&paths.data_dir);
+    }
+
+    #[test]
+    fn a_computer_that_waits_for_a_technician_says_so() {
+        let paths =
+            Paths::new(std::env::temp_dir().join(format!("kajigger-status-test-{}", uuid::Uuid::new_v4().as_simple())));
+        std::fs::create_dir_all(&paths.data_dir).expect("mkdir");
+        for claim in [true, false] {
+            let status = RuntimeStatus {
+                pid: std::process::id(),
+                approval: Some("pending".into()),
+                claim,
+                ..RuntimeStatus::default()
+            };
+            std::fs::write(
+                paths.runtime_status_file(),
+                serde_json::to_string(&status).expect("json"),
+            )
+            .expect("write");
+            let text = report(&paths).join("\n");
+            assert_eq!(text.contains("a technician has to accept it"), claim, "{text}");
+        }
         let _ = std::fs::remove_dir_all(&paths.data_dir);
     }
 

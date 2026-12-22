@@ -29,8 +29,14 @@ pub enum Command {
         #[arg(long)]
         allow_http: bool,
     },
-    /// Stop and remove the service, tray autostart, and data.
-    Uninstall,
+    /// Stop and remove the service, tray autostart, and data. For 30 days this computer keeps, readable by
+    /// administrators only, the key that lets a new installation prove that it is the same device.
+    Uninstall {
+        /// Keep nothing: a later installation has to be confirmed by a technician. For a computer that becomes a
+        /// disk image or goes to someone else.
+        #[arg(long)]
+        forget: bool,
+    },
     /// Entry point used by the Windows service manager.
     Service,
     /// Run in the foreground (development).
@@ -114,7 +120,11 @@ mod tests {
         }
         assert!(matches!(
             parse(&["uninstall"]).expect("uninstall").command,
-            Command::Uninstall
+            Command::Uninstall { forget: false }
+        ));
+        assert!(matches!(
+            parse(&["uninstall", "--forget"]).expect("uninstall").command,
+            Command::Uninstall { forget: true }
         ));
         assert!(matches!(
             parse(&["service"]).expect("service").command,

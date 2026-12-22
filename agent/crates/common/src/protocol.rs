@@ -118,7 +118,7 @@ pub fn parse_deploy_id(text: &str) -> Option<String> {
 }
 
 /// What an agent enrolls with: exactly one of `token` (an enrollment token) and `deploy_id` (a deployment ID).
-/// `Debug` leaves both out: they let a computer join a client.
+/// `Debug` leaves both out, as it does the device keys: they let a computer join a client, or be a device.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct EnrollRequest {
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -129,6 +129,13 @@ pub struct EnrollRequest {
     /// device a technician removed; an installation (`false`) enrolls it again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reenroll: bool,
+    /// The device key this computer has, or had last: the proof that it is the device the server knows. Without it
+    /// an enrollment for a known device waits for a technician.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub previous_key: String,
+    /// The keys before that one, newest first, for a server restored from a backup that is older than a key change.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub earlier_keys: Vec<String>,
     pub machine_id: String,
     pub hostname: String,
     pub os_family: String,
@@ -151,6 +158,8 @@ impl std::fmt::Debug for EnrollRequest {
             .field("token", &if self.token.is_empty() { "" } else { "***" })
             .field("deploy_id", &if self.deploy_id.is_empty() { "" } else { "***" })
             .field("reenroll", &self.reenroll)
+            .field("previous_key", &if self.previous_key.is_empty() { "" } else { "***" })
+            .field("earlier_keys", &self.earlier_keys.len())
             .field("machine_id", &self.machine_id)
             .field("hostname", &self.hostname)
             .field("os_family", &self.os_family)
@@ -186,6 +195,10 @@ pub struct EnrollResponse {
     pub device_key: String,
     #[serde(default)]
     pub approval: Approval,
+    /// The server knows this computer's record, and the enrollment did not prove that this is the same computer: a
+    /// technician has to confirm it. `approval` is `pending` then, and the key opens only the connection it waits on.
+    #[serde(default, deserialize_with = "lenient")]
+    pub claim: bool,
     #[serde(default)]
     pub server_time: Option<String>,
     /// The publisher list (section 10), so the agent pins it at enrollment.
@@ -203,6 +216,7 @@ impl std::fmt::Debug for EnrollResponse {
             .field("device_id", &self.device_id)
             .field("device_key", &"***")
             .field("approval", &self.approval)
+            .field("claim", &self.claim)
             .field("server_time", &self.server_time)
             .field("signing", &self.signing)
             .field("it_folder", &self.it_folder)
@@ -1142,6 +1156,9 @@ pub struct Welcome {
     pub device_id: Option<i64>,
     #[serde(default)]
     pub approval: Approval,
+    /// This computer waits for a technician to confirm that it is the device the server knows (section 1.1).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not", deserialize_with = "lenient")]
+    pub claim: bool,
     #[serde(default)]
     pub policy_version: u64,
     /// `None` when the server did not send the field: the isolation the
@@ -1998,6 +2015,8 @@ mod tests {
             token: "kje_x".into(),
             deploy_id: String::new(),
             reenroll: false,
+            previous_key: String::new(),
+            earlier_keys: Vec::new(),
             machine_id: "guid".into(),
             hostname: "BLUE-APP01".into(),
             os_family: "windows".into(),
@@ -2029,6 +2048,17 @@ mod tests {
         assert!(v.get("token").is_none());
         assert_eq!(v["deploy_id"], "0b6f2c1e-8d1a-4f43-9d0e-2a7c5b9e4f10");
         assert_eq!(v["reenroll"], true);
+        // The keys that prove which device this is go along when there are any, and never into a log.
+        let proven = EnrollRequest {
+            previous_key: "kjd_42_newest".into(),
+            earlier_keys: vec!["kjd_42_older".into()],
+            ..req.clone()
+        };
+        let v = serde_json::to_value(&proven).expect("serialize");
+        assert_eq!(v["previous_key"], "kjd_42_newest");
+        assert_eq!(v["earlier_keys"], json!(["kjd_42_older"]));
+        let printed = format!("{proven:?}");
+        assert!(!printed.contains("kjd_42"), "{printed}");
 
         let resp: EnrollResponse = serde_json::from_value(json!({
             "device_id": 42, "device_key": "kjd_42_abc", "approval": "pending", "server_time": "2026-01-01T00:00:00Z",
@@ -2037,6 +2067,12 @@ mod tests {
         .expect("response");
         assert_eq!(resp.device_id, 42);
         assert_eq!(resp.approval, Approval::Pending);
+        assert!(!resp.claim);
+        let claim: EnrollResponse = serde_json::from_value(
+            json!({"device_id": 42, "device_key": "kjd_42_abc", "approval": "pending", "claim": true}),
+        )
+        .expect("claim");
+        assert!(claim.claim);
 
         let approved: EnrollResponse =
             serde_json::from_value(json!({"device_id": 1, "device_key": "k", "approval": "approved"}))

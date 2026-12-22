@@ -30,6 +30,7 @@ mod proc;
 mod ps;
 mod recovery;
 mod relocate;
+mod reinstall;
 mod remote;
 mod runtime;
 mod safety;
@@ -131,7 +132,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             token,
             allow_http,
         } => install::install(&server, deploy.as_deref(), token.as_deref(), allow_http),
-        Command::Uninstall => install::uninstall(),
+        Command::Uninstall { forget } => install::uninstall(forget),
         Command::Service => service::run_dispatcher(),
         Command::Run {
             server,

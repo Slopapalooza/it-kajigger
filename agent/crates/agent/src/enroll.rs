@@ -2,7 +2,7 @@
 
 use kajigger_common::protocol::{EnrollResponse, ErrorBody};
 
-use crate::config::{Enrollment, ServerUrl};
+use crate::config::{Enrollment, Secret, ServerUrl};
 
 /// Why enrollment did not produce a device key.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,12 +61,19 @@ pub fn validate_response(response: &EnrollResponse) -> Result<(), String> {
     Ok(())
 }
 
+/// What the log, the installer, and `status` say while a technician has to confirm the computer.
+pub const CLAIM_NOTE: &str =
+    "the server knows this computer already, and this installation could not prove that it is \
+the same one; a technician has to accept it on the device's page";
+
 /// Sends the enrollment request once. `reenroll`: the agent enrolls again on its own, not as part of an installation.
+/// `proof`: the device keys this computer has or had for this server, newest first.
 pub async fn enroll(
     http: &reqwest::Client,
     server: &ServerUrl,
     with: &Enrollment,
     reenroll: bool,
+    proof: &[Secret],
 ) -> Result<EnrollResponse, EnrollError> {
     let mut request = crate::inventory::system::enroll_request().await;
     match with {
@@ -74,6 +81,9 @@ pub async fn enroll(
         Enrollment::Token(token) => request.token = token.expose().to_string(),
     }
     request.reenroll = reenroll;
+    let mut keys = proof.iter().map(|k| k.expose().to_string());
+    request.previous_key = keys.next().unwrap_or_default();
+    request.earlier_keys = keys.collect();
     if request.machine_id.is_empty() {
         return Err(EnrollError::Transient("this machine has no machine id".to_string()));
     }
@@ -167,6 +177,7 @@ mod tests {
             device_id: 42,
             device_key: format!("kjd_42_{}", "a".repeat(43)),
             approval: Approval::Pending,
+            claim: false,
             server_time: None,
             signing: None,
             it_folder: None,
