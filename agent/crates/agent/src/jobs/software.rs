@@ -56,6 +56,10 @@ async fn ensure_choco(ctx: &JobCtx, permit: &SystemChange) -> Result<PathBuf, Jo
             bootstrap.other_copies.join(", ")
         ));
     }
+    // Again right before the installer runs: the download and the check of its signature took a while.
+    if let Err(e) = choco::check_install_folders() {
+        return Err(JobResult::failed(format!("{e:#}")));
+    }
     let ended = ctx.run_process(bootstrap.command).await;
     drop(bootstrap.script);
     match ended {
@@ -74,6 +78,7 @@ async fn ensure_choco(ctx: &JobCtx, permit: &SystemChange) -> Result<PathBuf, Jo
             )))
         }
     }
+    // Judges the new folder and everything directly in it, before anything in it runs.
     match choco::locate() {
         Ok(Some(path)) => Ok(path),
         Ok(None) => Err(JobResult::failed(

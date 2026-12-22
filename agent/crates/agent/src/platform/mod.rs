@@ -83,7 +83,7 @@ pub fn arch() -> &'static str {
 
 #[cfg(windows)]
 pub use win::{
-    check_trusted_folder, delete_on_reboot, ensure_account_folders, file_owner_sid_no_wait, grant_file_to_sid, is_elevated,
+    check_folder_entries, check_trusted_folder, delete_on_reboot, ensure_account_folders, file_owner_sid_no_wait, grant_file_to_sid, is_elevated,
     is_system, kill_process, kill_process_if, last_user, machine_id, network_totals, on_fixed_drive, protect, read_untrusted_file, read_untrusted_file_owned,
     reboot_pending, restrict_dir, restrict_file_private, time_zone, trusted_program_path, unprotect, user_sessions,
 };
@@ -226,6 +226,9 @@ mod other {
         std::fs::canonicalize(path)
     }
     pub fn check_trusted_folder(_path: &Path) -> io::Result<()> {
+        Ok(())
+    }
+    pub fn check_folder_entries(_dir: &Path) -> io::Result<()> {
         Ok(())
     }
     pub fn on_fixed_drive(path: &Path) -> bool {

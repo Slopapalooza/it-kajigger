@@ -53,12 +53,47 @@ fn first_trusted(
 
 /// The Chocolatey executable, when installed. `%ProgramData%` lets any user create folders, so a `choco.exe` there
 /// may have been planted by one; it is used only when nobody but administrators can change it (the real
-/// `choco.exe`, not the `bin` shim, is preferred: the shim would start it by a path it chooses itself).
+/// `choco.exe`, not the `bin` shim, is preferred: the shim would start it by a path it chooses itself), and only when
+/// that is true of everything directly in Chocolatey's folder too ([`check_folder`]).
 pub fn locate() -> Result<Option<PathBuf>> {
-    let candidates = roots()
+    locate_in(roots(), crate::platform::trusted_program_path, check_folder)
+}
+
+/// [`locate`] in `roots`: `program` judges the executable and returns its resolved path, `folder` judges the
+/// Chocolatey folder that path is in.
+fn locate_in(
+    roots: Vec<PathBuf>,
+    program: impl Fn(&Path) -> std::io::Result<PathBuf>,
+    folder: impl Fn(&Path) -> std::io::Result<()>,
+) -> Result<Option<PathBuf>> {
+    let candidates = roots
         .into_iter()
         .flat_map(|root| [root.join("choco.exe"), root.join("bin").join("choco.exe")]);
-    first_trusted(candidates, crate::platform::trusted_program_path)
+    first_trusted(candidates, |candidate| {
+        let path = program(candidate)?;
+        folder(folder_of(&path))?;
+        Ok(path)
+    })
+}
+
+/// The Chocolatey folder of a `choco.exe`: the folder it is in, or the one above when that is `bin`.
+fn folder_of(choco: &Path) -> &Path {
+    let dir = choco.parent().unwrap_or(choco);
+    match dir.parent() {
+        Some(above) if dir.file_name().is_some_and(|n| n.eq_ignore_ascii_case("bin")) => above,
+        _ => dir,
+    }
+}
+
+/// Whether Chocolatey may be installed into `root`, or used from it: nobody but administrators can change the folder,
+/// or any file or folder directly in it.
+///
+/// The second half matters because Chocolatey's installer sets the owner and the rules of its own folder and leaves
+/// those of what is already in it. `choco.exe` reads files beside it when it starts, and it loads scripts from
+/// `helpers` and `extensions`, so an item there that belongs to an ordinary user is that user's code run as SYSTEM.
+fn check_folder(root: &Path) -> std::io::Result<()> {
+    crate::platform::check_trusted_folder(root)?;
+    crate::platform::check_folder_entries(root)
 }
 
 /// [`locate`] for the collectors: a refused executable counts as no Chocolatey, and says why in the log.
@@ -120,12 +155,23 @@ pub fn installer_path(path: &str, extensions: &[String], local: impl Fn(&Path) -
 }
 
 /// Before Chocolatey is installed by the agent: a Chocolatey folder that already exists must not be one an
-/// unprivileged user created (and so could fill with what the installer and later every `choco` run loads).
+/// unprivileged user created or put something in (which the installer and later every `choco` run would load). The
+/// folder is not created here: Chocolatey's installer stops when it exists.
 pub fn check_install_folders() -> Result<()> {
-    for root in roots() {
-        if root.exists() {
-            crate::platform::check_trusted_folder(&root)
-                .map_err(|e| anyhow!("Chocolatey will not be installed into {}: {e}", root.display()))?;
+    check_before_install(&roots(), check_folder)
+}
+
+/// [`check_install_folders`] for `roots`, each judged by `folder` when it exists.
+fn check_before_install(roots: &[PathBuf], folder: impl Fn(&Path) -> std::io::Result<()>) -> Result<()> {
+    for root in roots {
+        // Not `exists()`: a link that leads nowhere is something in the installer's way too.
+        if std::fs::symlink_metadata(root).is_ok() {
+            folder(root).map_err(|e| {
+                anyhow!(
+                    "Chocolatey will not be installed into {}: {e}. Have an administrator look at it and remove it, then try again",
+                    root.display()
+                )
+            })?;
         }
     }
     Ok(())
@@ -884,6 +930,98 @@ mod tests {
         assert!(err.to_string().contains("is not used"), "{err}");
         assert_eq!(first_trusted([dir.join("missing.exe")], judge).expect("ok"), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A made-up Chocolatey folder with the items an installation has.
+    fn made_up_folder() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("kajigger-choco-{}", uuid::Uuid::new_v4().as_simple()));
+        for sub in ["bin", "helpers", "lib"] {
+            std::fs::create_dir_all(dir.join(sub)).expect("mkdir");
+        }
+        std::fs::write(dir.join("choco.exe"), b"MZ").expect("write");
+        std::fs::write(dir.join("bin").join("choco.exe"), b"MZ").expect("write");
+        dir
+    }
+
+    /// Judges a folder as [`check_folder`] does, by names: whatever is called `planted*` belongs to a user.
+    fn no_planted_items(root: &Path) -> std::io::Result<()> {
+        for entry in std::fs::read_dir(root)? {
+            let path = entry?.path();
+            if path
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("planted"))
+            {
+                return Err(std::io::Error::other(format!(
+                    "{} can be changed by a user",
+                    path.display()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn chocolatey_is_used_only_when_everything_in_its_folder_passes() {
+        let dir = made_up_folder();
+        let program = |p: &Path| Ok(p.to_path_buf());
+        let found = locate_in(vec![dir.clone()], program, no_planted_items).expect("passes");
+        assert_eq!(found, Some(dir.join("choco.exe")));
+        // A file beside choco.exe counts like a folder of scripts, for the program in `bin` too.
+        std::fs::write(dir.join("planted.config"), b"x").expect("write");
+        let err = locate_in(vec![dir.clone()], program, no_planted_items).expect_err("refused");
+        assert!(err.to_string().contains("planted.config"), "{err}");
+        std::fs::remove_file(dir.join("choco.exe")).expect("remove");
+        assert!(locate_in(vec![dir.clone()], program, no_planted_items).is_err());
+        assert_eq!(folder_of(&dir.join("bin").join("choco.exe")), dir);
+        assert_eq!(folder_of(&dir.join("choco.exe")), dir);
+        // No Chocolatey at all is no error.
+        assert_eq!(
+            locate_in(vec![dir.join("lib")], program, no_planted_items).expect("ok"),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chocolatey_is_not_installed_into_a_folder_someone_prepared() {
+        let dir = made_up_folder();
+        let missing = dir.join("not-there");
+        assert!(check_before_install(std::slice::from_ref(&missing), |_| panic!("nothing to judge")).is_ok());
+        assert!(check_before_install(&[missing.clone(), dir.clone()], no_planted_items).is_ok());
+        std::fs::create_dir(dir.join("planted")).expect("mkdir");
+        let err = check_before_install(&[missing, dir.clone()], no_planted_items).expect_err("refused");
+        let text = err.to_string();
+        assert!(
+            text.contains("will not be installed into") && text.contains("planted"),
+            "{text}"
+        );
+        assert!(text.contains("remove it, then try again"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_any_user_could_have_made_is_refused() {
+        // Its folder above is one an ordinary user can change, as this test's own temporary folder is.
+        let dir = made_up_folder();
+        assert!(check_folder(&dir).is_err());
+        assert!(check_before_install(std::slice::from_ref(&dir), check_folder).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_items_in_the_folder_count_too() {
+        // The Windows folder itself passes, but every user may add files to one of the folders in it (Temp).
+        let system_file = crate::platform::system_program("kernel32.dll");
+        let windows = system_file
+            .ancestors()
+            .nth(2)
+            .expect("the Windows folder")
+            .to_path_buf();
+        crate::platform::check_trusted_folder(&windows).expect("the folder itself passes");
+        assert!(check_folder(&windows).is_err());
+        assert!(check_before_install(&[windows], check_folder).is_err());
     }
 
     #[cfg(windows)]

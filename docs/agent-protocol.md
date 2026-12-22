@@ -695,7 +695,9 @@ program that fails this is never run: the next candidate is tried, and when none
 `<path> is not used: <reason>` (for example `... can be changed by Users (S-1-5-32-545), who is not an
 administrator`). A `choco.exe` that fails it also leaves the `software` inventory without Chocolatey packages, and
 the agent does not install Chocolatey into an existing Chocolatey folder that fails it
-(`Chocolatey will not be installed into <folder>: <reason>`). Chocolatey's own installer stops when any `choco`
+(`Chocolatey will not be installed into <folder>: <reason>`). From agent 0.1.44 both also check every file and folder
+directly in the Chocolatey folder, each by its own owner and permissions: an item that was there before the folder was
+closed keeps its own. The agent does not change or remove such an item; an administrator has to. Chocolatey's own installer stops when any `choco`
 program is in `PATH` ("An existing Chocolatey installation was detected"), and another product may put its own copy of
 Chocolatey there. From agent 0.1.36 the installer runs with a `PATH` that leaves out the folders holding a `choco`
 program (any `PATHEXT` extension) and every folder not on a fixed local drive (not opened, as above); the job's output
