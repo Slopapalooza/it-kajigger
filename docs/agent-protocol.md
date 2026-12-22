@@ -1022,6 +1022,15 @@ The agent checks these once a minute and sends an `event` with `kind: "condition
 - The server notes when a device last reported its `antivirus` section. The report counts for two inventory intervals
   (`agent.inventory_minutes`) and two hours, four hours by default. After that the server shows the device's protection
   as not known, and the `av_health` condition raises an alert once the device has been connected for an hour.
+- Agents up to 0.1.43 send no `antivirus` section while Defender is off, which is how Windows leaves it beside another
+  antivirus product. An overdue report of such an agent raises an alert only when Defender was the active antivirus in
+  the last report and no other product is known. Otherwise the server shows the other product, or that the agent must be
+  updated to see the state. An agent from 0.1.44 is alerted about in any case.
+- Another product is known from the last report (`other_products`, when on) or from the `software` section, for eight days
+  after it was last seen there. A program in the software list counts as an antivirus when Windows Security Center lists
+  it by that name (version, architecture, and a closing "Antivirus" aside) on an approved device of the same client, and
+  the device itself did not report it as off. Windows Server has no Security Center, so `other_products` is empty there;
+  with any agent, the software list stands in while Defender is off, passive, or does not answer.
 - When the online Windows Update scan fails (an isolated or offline device), `patches` inventory reports Windows
   Update's local results instead of an empty list.
 - `reboot_pending` comes from the Windows Update and Component Based Servicing markers; pending file rename operations

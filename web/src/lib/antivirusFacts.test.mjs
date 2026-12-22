@@ -1,7 +1,7 @@
 // Tests for antivirusFacts.ts (the state column of the Antivirus page). Run from web/: node --test src/lib/*.test.mjs
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { defenderSilent, protectionState } from "./antivirusFacts.ts";
+import { defenderSilent, overdueText, protectionState } from "./antivirusFacts.ts";
 
 const row = (extra = {}) => ({ status: { realtime_enabled: true }, other_products: [], active_threats: 0, av_report_overdue: false, ...extra });
 
@@ -14,6 +14,20 @@ test("a report that is overdue is never protected, whatever it says", () => {
   assert.equal(protectionState(row({ av_report_overdue: true }), false), "unknown");
   assert.equal(protectionState(row({ av_report_overdue: true }), true), "unknown");
   assert.equal(protectionState(row({ av_report_overdue: true, active_threats: 1 }), true), "problem");
+});
+
+test("another known product is shown as such, neither protected nor a problem", () => {
+  const known = { av_known_product: "Northwall Endpoint Security" };
+  assert.equal(protectionState(row({ ...known, av_report_overdue: true }), false), "other");
+  assert.equal(protectionState(row({ ...known, status: null, status_error: "0x800106ba" }), false), "other");
+  assert.equal(protectionState(row({ ...known, active_threats: 1 }), true), "problem");
+});
+
+test("an agent that cannot tell is a reason to update it, not a missing report", () => {
+  assert.equal(overdueText("agent_outdated", "Dec 1"), "Antivirus not known: update the agent to see this");
+  assert.equal(overdueText("agent_outdated", ""), "Antivirus not known: update the agent to see this");
+  assert.equal(overdueText("overdue", "Dec 1"), "No antivirus report since Dec 1");
+  assert.equal(overdueText("waiting", ""), "No antivirus report yet");
 });
 
 test("a Defender that does not answer is a problem unless another product is on", () => {

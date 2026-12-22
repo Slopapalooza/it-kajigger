@@ -34,8 +34,8 @@ func newAvReportRig(t *testing.T, name, policyConfig string) *avReportRig {
 		r.host, policyConfig).Scan(&r.policyID))
 	t.Cleanup(func() { _, _ = m.a.DB.Exec(context.Background(), `delete from policies where id = $1`, r.policyID) })
 	folder := testFolder(t, ctx, m, clientID, r.host, true, r.policyID)
-	mustDo(t, m.a.DB.QueryRow(ctx, `insert into devices(client_id, machine_id, agent_key_hash, hostname, approval, folder_id, online, last_seen_at)
-		values($1, $2, 'x', $2, 'approved', $3, true, now()) returning id`, clientID, r.host, folder).Scan(&r.id))
+	mustDo(t, m.a.DB.QueryRow(ctx, `insert into devices(client_id, machine_id, agent_key_hash, hostname, approval, folder_id, online, last_seen_at, agent_version, os_name)
+		values($1, $2, 'x', $2, 'approved', $3, true, now(), '0.1.44', 'Windows 11 Pro') returning id`, clientID, r.host, folder).Scan(&r.id))
 	t.Cleanup(func() { _, _ = m.a.DB.Exec(context.Background(), `delete from devices where id = $1`, r.id) })
 	r.connect(3 * time.Hour)
 	return r
@@ -69,6 +69,44 @@ func (r *avReportRig) age(d time.Duration) {
 	r.t.Helper()
 	mustExec(r.t, r.ctx, r.m.a.DB, `update devices set av_reported_at = av_reported_at - make_interval(secs => $2),
 		av_report_due_at = av_report_due_at - make_interval(secs => $2) where id = $1`, r.id, d.Seconds())
+}
+
+// set changes columns of the device.
+func (r *avReportRig) set(assignments string) {
+	r.t.Helper()
+	mustExec(r.t, r.ctx, r.m.a.DB, `update devices set `+assignments+` where id = $1`, r.id)
+}
+
+// software sends the device's software list.
+func (r *avReportRig) software(names ...string) {
+	r.t.Helper()
+	items := []map[string]string{}
+	for _, n := range names {
+		items = append(items, map[string]string{"name": n, "version": "1.0"})
+	}
+	data, _ := json.Marshal(map[string]any{"items": items})
+	mustDo(r.t, r.m.onInventory(r.ctx, r.conn, []byte(`{"type":"inventory","section":"software","data":`+string(data)+`}`)))
+}
+
+// quiet fails unless the device has no alert, a healthy badge, and the given state and product on the Antivirus page.
+func (r *avReportRig) quiet(when, state, product string) {
+	r.t.Helper()
+	r.heartbeat()
+	row := r.row()
+	known, _ := row["av_known_product"].(string)
+	if r.alert() != "" || r.health() != "healthy" || row["av_report_state"] != state || known != product || (known != "") != (row["av_known_product_at"] != nil) {
+		r.t.Fatalf("%s: alert %q, health %s, state %v, product %v (%v); want no alert, state %s, product %q",
+			when, r.alert(), r.health(), row["av_report_state"], row["av_known_product"], row["av_known_product_at"], state, product)
+	}
+}
+
+// alerted fails unless the device has an av_health alert that begins with msg, and names no other product.
+func (r *avReportRig) alerted(when, msg string) {
+	r.t.Helper()
+	r.heartbeat()
+	if row := r.row(); !strings.HasPrefix(r.alert(), msg) || r.health() != "unhealthy" || row["av_known_product"] != nil {
+		r.t.Fatalf("%s: alert %q, health %s, product %v; want alert %q", when, r.alert(), r.health(), row["av_known_product"], msg)
+	}
 }
 
 // alert is the message of the open av_health alert ("" for none).

@@ -1,5 +1,6 @@
 // Row shapes returned by the RMM API (docs/api/rmm.md). Only the fields the pages use are typed.
 import type { AvPreferences, PolicyLock } from "@/lib/antivirus";
+import type { ReportState } from "@/lib/antivirusFacts";
 
 export type Volume = { name: string; label?: string | null; fs?: string | null; total: number; free: number };
 
@@ -78,7 +79,9 @@ export type DeviceDetail = Device & {
     status_error?: string | null;
   } | null;
   /** When the device last reported its antivirus, and whether that is too long ago to say how it is protected now. */
-  av_reported_at?: string | null; av_report_overdue?: boolean;
+  av_reported_at?: string | null; av_report_overdue?: boolean; av_report_state?: ReportState;
+  /** Another antivirus product the report cannot name, and when it was last seen. */
+  av_known_product?: string | null; av_known_product_at?: string | null;
   inventory: { system?: SystemInventory | null } | null;
   isolation_changed_at: string | null; isolation_changed_by_name: string | null; software_count: number; patches_pending: number;
   patches_approved: number; patches_failed: number; jobs_active: number; open_tickets: number; connected: boolean; safe_mode?: boolean;
@@ -136,7 +139,8 @@ export type AvRow = {
   /** Whether the device's policy manages Microsoft Defender. */
   defender_managed: boolean;
   /** As in DeviceDetail. */
-  status_error?: string | null; av_reported_at?: string | null; av_report_overdue?: boolean;
+  status_error?: string | null; av_reported_at?: string | null; av_report_overdue?: boolean; av_report_state?: ReportState;
+  av_known_product?: string | null; av_known_product_at?: string | null;
 };
 
 export type Activity = {

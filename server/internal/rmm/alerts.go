@@ -324,16 +324,18 @@ func (m *module) evalConditions(ctx context.Context, deviceID int64, mt *metrics
 		rebootSince   *time.Time // when the device first reported the pending restart (stored, so it survives a server restart)
 		avRaw         []byte
 		avRep         avReport
+		avOverdue     string // what an overdue report means (avOverdueSQL)
 		windows       bool
 		failedPatches int
 		unmonitored   []string // volumes a technician took out of monitoring (volumes.go)
 	)
-	if err := m.a.DB.QueryRow(ctx, `select reboot_pending, reboot_pending_since, av, av_reported_at, av_report_due_at, os_family = 'windows', (select count(*) from device_patches p where p.device_id = d.id and p.status = 'failed'),
+	var av avInventory
+	if err := m.a.DB.QueryRow(ctx, `select reboot_pending, reboot_pending_since, av, av_reported_at, av_report_due_at, `+avOverdueSQL+`,
+			coalesce(`+avStandInSQL+`, ''), os_family = 'windows', (select count(*) from device_patches p where p.device_id = d.id and p.status = 'failed'),
 			coalesce((select array_agg(x.volume) from device_volume_exclusions x where x.device_id = d.id), '{}')
-		from devices d where id = $1`, deviceID).Scan(&rebootPending, &rebootSince, &avRaw, &avRep.At, &avRep.Due, &windows, &failedPatches, &unmonitored); err != nil {
+		from devices d where id = $1`, deviceID).Scan(&rebootPending, &rebootSince, &avRaw, &avRep.At, &avRep.Due, &avOverdue, &av.StandIn, &windows, &failedPatches, &unmonitored); err != nil {
 		return
 	}
-	var av avInventory
 	_ = json.Unmarshal(avRaw, &av)
 	now := time.Now()
 	if rebootPending != (rebootSince != nil) {
@@ -402,9 +404,16 @@ func (m *module) evalConditions(ctx context.Context, deviceID int64, mt *metrics
 			switch {
 			case windows && avRep.overdue(now):
 				// What the device reported last may no longer be so. Right after it connected, its report is still on the
-				// way, and an open alert stays as it is.
-				if applicable = m.avReportExpected(deviceID, now); applicable && defenderAlertsOn(ep) {
-					msg = avRep.problem()
+				// way, and an open alert stays as it is. It stays, too, when only a newer agent can tell. Another known
+				// product settles it.
+				switch {
+				case avOverdue == avStateOther:
+				case avOverdue == avStateOverdue && m.avReportExpected(deviceID, now):
+					if defenderAlertsOn(ep) {
+						msg = avRep.problem()
+					}
+				default:
+					applicable = false
 				}
 			case len(avRaw) > 2:
 				msg = av.problem(defenderAlertsOn(ep), c.num("max_signature_age_days", 7))
@@ -506,6 +515,16 @@ type avInventory struct {
 		Name    string `json:"name"`
 		Enabled *bool  `json:"enabled"`
 	} `json:"other_products"`
+	// StandIn is the product known from the software list of a Windows Server, which reports no other products
+	// (avStandInSQL).
+	StandIn string `json:"-"`
+}
+
+// defenderActive reports whether Defender is the active antivirus, with or without real-time protection
+// (avDefenderSQL).
+func (v avInventory) defenderActive() bool {
+	s := v.Status
+	return s != nil && (s.AntivirusEnabled == nil || *s.AntivirusEnabled) && !passiveMode.MatchString(s.RunningMode) && !notRunning.MatchString(s.RunningMode)
 }
 
 // otherActive reports whether Windows reports an antivirus besides Defender as on. Then Defender being off or in
@@ -529,7 +548,7 @@ var notRunning = regexp.MustCompile(`(?i)^\s*not running`)
 // reports nothing while another antivirus is active, nor when the policy turns Defender alerts off
 // (antivirus.defender_alerts).
 func (v avInventory) problem(defenderAlerts bool, maxAgeDays float64) string {
-	if v.otherActive() || !defenderAlerts {
+	if v.otherActive() || !defenderAlerts || (v.StandIn != "" && !v.defenderActive()) {
 		return ""
 	}
 	if v.Status == nil {

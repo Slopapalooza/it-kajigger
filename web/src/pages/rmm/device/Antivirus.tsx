@@ -8,7 +8,7 @@ import { Link } from "react-router";
 import { AsrRuleList, useAsrCatalog, type AsrMode, type AsrRules } from "@/components/asr";
 import { Badge, Button, Card, cx, DL, EmptyState, ErrorNote, HelpTip, Loading, useFeedback } from "@/components/ui";
 import {
-  avFeatureLabel, DEFENDER_SILENT, defenderCanTurnOn, defenderInactive, lockSource, overdueReport, showDefender, NETWORK_INSPECTION_GUIDANCE,
+  avFeatureLabel, DEFENDER_SILENT, defenderCanTurnOn, defenderInactive, knownProductNote, lockSource, overdueReport, showDefender, NETWORK_INSPECTION_GUIDANCE,
   protectionStates, TAMPER_GUIDANCE, type AvFeature, type ProtectionState,
 } from "@/lib/antivirus";
 import { defenderSilent } from "@/lib/antivirusFacts";
@@ -274,7 +274,9 @@ export default function AntivirusTab() {
   const activeCount = (threats.data ?? []).filter(isActive).length;
   const quarantined = (threats.data ?? []).filter((t) => t.status === "quarantined").length;
   const inactive = defenderInactive(st, others);
-  const overdue = overdueReport(device.av_report_overdue, device.av_reported_at);
+  const known = device.av_known_product;
+  const overdue = overdueReport(device);
+  const outdated = device.av_report_state === "agent_outdated";
   const silent = !st && defenderSilent(device.av?.status_error, others);
   const managed = policy.data?.config?.antivirus?.manage === true;
   // Until the policy loads, a device where Defender is not active could still turn out to be managed.
@@ -302,8 +304,8 @@ export default function AntivirusTab() {
       <div className="grid grid-cols-1 gap-4 xl:grid-cols-3">
         <Card
           className="xl:col-span-2"
-          title={defender ? device.av?.product ?? device.av_product ?? "Antivirus" : "Antivirus"}
-          actions={canRun && st && defender && (
+          title={defender && !known ? device.av?.product ?? device.av_product ?? "Antivirus" : "Antivirus"}
+          actions={canRun && st && defender && !known && (
             <>
               {!inactive && offFeatures.length > 0 && (
                 <Button size="sm" variant="primary" icon={Power} onClick={() => void turnOn(offFeatures)}>Turn on all ({offFeatures.length})</Button>
@@ -315,16 +317,23 @@ export default function AntivirusTab() {
           )}
         >
           {overdue && (
-            <p className="mb-3 flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[13px] text-amber-900">
+            <p className={cx("mb-3 flex items-start gap-2 rounded-lg border px-3 py-2 text-[13px]",
+              device.av_report_state === "overdue" ? "border-amber-200 bg-amber-50 text-amber-900" : "border-ink-200 bg-ink-50 text-ink-700")}>
               <ShieldQuestion className="mt-0.5 size-4 shrink-0" />
               <span>
-                {overdue}, so it is not known whether this device is protected.
-                {device.av_reported_at && " What follows is what it reported then."}
-                {device.online ? " The device is online: look at the agent's log to see why it does not report." : " The device reports again when it is back online."}
+                {outdated ? <>{overdue}. This version does not report while Microsoft Defender is off or does not answer.</> : <>{overdue}, so it is not known whether this device is protected.</>}
+                {device.av_reported_at && (outdated ? ` What follows is what it reported on ${fmtDateTime(device.av_reported_at)}.` : " What follows is what it reported then.")}
+                {!outdated && (!device.online ? " The device reports again when it is back online."
+                  : device.av_report_state === "waiting" ? " The device has just connected: its next report is on the way."
+                    : " The device is online: look at the agent's log to see why it does not report.")}
               </span>
             </p>
           )}
-          {deciding ? <Loading /> : silent ? (
+          {known ? (
+            <EmptyState icon={ShieldCheck} title={known}>
+              Last seen {fmtDateTime(device.av_known_product_at)}. {knownProductNote(device)}
+            </EmptyState>
+          ) : deciding ? <Loading /> : silent ? (
             <EmptyState icon={ShieldAlert} title={DEFENDER_SILENT}>
               Microsoft Defender is installed but gives no status, and no other antivirus is active. Check on the device that the Microsoft Defender
               Antivirus service is running. The agent received: {device.av?.status_error}
@@ -366,10 +375,10 @@ export default function AntivirusTab() {
         </Card>
         <div className="min-w-0 space-y-4">
           <LockdownCard />
-          {defender && others.length > 0 && <Card title="Other antivirus products"><ProductList products={others} /></Card>}
+          {defender && !known && others.length > 0 && <Card title="Other antivirus products"><ProductList products={others} /></Card>}
         </div>
       </div>
-      {defender && <AsrCard />}
+      {defender && !known && <AsrCard />}
       {(defender || (threats.data?.length ?? 0) > 0) && <ThreatsTable
         list={list}
         onJob={openJob}

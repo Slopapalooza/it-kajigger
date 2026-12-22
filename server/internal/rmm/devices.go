@@ -44,8 +44,10 @@ var deviceTypes = map[string]bool{"laptop": true, "desktop": true, "server": tru
 // antivirus report is overdue (av_report.go).
 const avRealtimeSQL = `(case when d.av_report_due_at < now() then null else (d.av -> 'status' ->> 'realtime_enabled')::boolean end)`
 
-// avReportCols are when a device last reported its antivirus and whether that report is too old to count.
-const avReportCols = `d.av_reported_at, coalesce(d.av_report_due_at < now(), false) as av_report_overdue`
+// avReportCols are when a device last reported its antivirus, whether that report is too old to count, what that means
+// (setAvState completes it), and the other product known instead.
+const avReportCols = `d.av_reported_at, coalesce(d.av_report_due_at < now(), false) as av_report_overdue, ` + avStateSQL + ` as av_report_state,
+	` + avStandInSQL + ` as av_known_product, case when ` + avStandInSQL + ` is not null then ` + avOtherAtSQL + ` end as av_known_product_at`
 
 // Columns returned in device lists (the heavy inventory/av documents are left out).
 const deviceListCols = `d.id, d.client_id, d.hostname, d.display_name, d.description, d.role, d.os_family, d.os_name, d.os_version, d.os_build, d.arch,
@@ -241,6 +243,7 @@ func (m *module) getDevice(w http.ResponseWriter, r *http.Request) error {
 	}
 	crud.Scrub(row)
 	m.decorateRemote(ctx, row)
+	m.setAvState(row, id)
 	row["connected"] = m.hub.online(id)
 	if c := m.hub.get(id); c != nil {
 		row["safe_mode"] = c.safeMode
@@ -1097,7 +1100,8 @@ func (m *module) listAntivirus(w http.ResponseWriter, r *http.Request) error {
 			(select count(*) from device_threats t where t.device_id = d.id and t.status in ('active','failed')) as active_threats,
 			(select count(*) from device_threats t where t.device_id = d.id) as total_threats,
 			`+deviceFolderSQL+` as stack_folder_id, `+deviceClassSQL+` as stack_class, (d.policy_overrides #>> '{antivirus,manage}')::boolean as manage_override
-		from devices d where `+cond+` order by active_threats desc, (coalesce(d.av_report_due_at < now(), false) and not d.online), `+avRealtimeSQL+` nulls first, 3
+		from devices d where `+cond+` order by active_threats desc, (`+avStateSQL+` = '`+avStateOverdue+`' and not d.online) or `+avStateSQL+` in ('`+avStateOther+`', '`+avStateOldAgent+`'),
+			`+avRealtimeSQL+` nulls first, 3
 		limit `+strconv.Itoa(httpx.QInt(r, "limit", 100, 1, 1000))+" offset "+strconv.Itoa(httpx.QInt(r, "offset", 0, 0, 1<<30)), args...)
 	if err != nil {
 		return err
@@ -1120,6 +1124,9 @@ func (m *module) listAntivirus(w http.ResponseWriter, r *http.Request) error {
 		}
 		it["defender_managed"] = on
 		delete(it, "manage_override")
+		if id, ok := it["id"].(int64); ok {
+			m.setAvState(it, id)
+		}
 	}
 	httpx.OK(w, httpx.List{Items: items, Total: total})
 	return nil

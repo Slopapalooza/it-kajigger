@@ -90,7 +90,7 @@ export const CONDITION_TYPES: Record<ConditionType, TypeInfo> = {
     fields: [{ key: "threshold_days", label: "Running for more than", kind: "number", suffix: "days", min: 1, max: 3650 }],
   },
   av_health: {
-    label: "Antivirus health", description: "Defender is disabled or does not answer, real-time protection is off, or definitions are old, while no other antivirus is active; or the device is online but no longer reports its antivirus.", icon: ShieldAlert, defaultName: "Antivirus needs attention", defaultSeverity: "major",
+    label: "Antivirus health", description: "Defender is disabled or does not answer, real-time protection is off, or definitions are old, while no other antivirus is active; or the device is online but no longer reports its antivirus. Agents up to 0.1.43 do not report while Defender is off: for them this counts only when Defender was the antivirus and no other is known.", icon: ShieldAlert, defaultName: "Antivirus needs attention", defaultSeverity: "major",
     defaults: { max_signature_age_days: 7 },
     fields: [{ key: "max_signature_age_days", label: "Definitions older than", kind: "number", suffix: "days", min: 1, max: 365 }],
   },
