@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
-use kajigger_common::validate::{is_valid_package_id, is_valid_package_params, is_valid_package_version};
+use kajigger_common::validate::{clean_text, is_valid_package_id, is_valid_package_params, is_valid_package_version};
 
 use crate::proc::{self, Command};
 use crate::safety::SystemChange;
@@ -191,6 +191,14 @@ pub struct Outdated {
     pub current: String,
     pub available: String,
     pub pinned: bool,
+}
+
+impl Outdated {
+    /// Chocolatey lists a package it found in no source with the installed version as the available one; a package
+    /// that is up to date is not listed.
+    fn not_found(&self) -> bool {
+        self.current == self.available
+    }
 }
 
 /// Parses `id|version` lines, ignoring everything else Chocolatey may print.
@@ -397,17 +405,150 @@ pub async fn list_installed() -> Result<Option<Vec<Package>>> {
     Ok(Some(parse_list(&out.stdout_text())))
 }
 
-/// Packages with a newer version available, or `None` when Chocolatey is not installed.
-pub async fn list_outdated() -> Result<Option<Vec<Outdated>>> {
-    let Some(choco) = find() else { return Ok(None) };
-    let cmd = Command::new(&choco).args(["outdated", "--limit-output", "--no-color", "--ignore-unfound"]);
-    let out = proc::capture(cmd, Duration::from_secs(600), 4 * 1024 * 1024)
-        .await
-        .context("could not run choco outdated")?;
-    if out.exit_code.is_none() {
-        bail!("choco outdated timed out");
+/// Whether [`list_outdated`] could ask about every installed package. A list from a source that was not asked in full
+/// must never read as "nothing else is outdated".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Answer {
+    /// Every package source answered: a package that is not listed has no update.
+    Complete,
+    /// The packages listed have updates; whether others have is not known. With the reason, as a sentence without
+    /// its period.
+    Incomplete(String),
+    /// Chocolatey is not installed, so nothing can say what is outdated.
+    NotInstalled,
+}
+
+/// What [`list_outdated`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutdatedScan {
+    pub packages: Vec<Outdated>,
+    pub answer: Answer,
+}
+
+impl OutdatedScan {
+    fn unknown(reason: impl Into<String>) -> Self {
+        OutdatedScan {
+            packages: Vec::new(),
+            answer: Answer::Incomplete(reason.into()),
+        }
     }
-    Ok(Some(parse_outdated(&out.stdout_text())))
+}
+
+const OUTDATED_TIMEOUT: Duration = Duration::from_secs(600);
+/// The longest reason sent to the server, in characters.
+pub const MAX_REASON: usize = 300;
+
+/// Packages with a newer version available, and whether the package sources were all asked.
+pub async fn list_outdated() -> OutdatedScan {
+    let choco = match locate() {
+        Ok(Some(choco)) => choco,
+        Ok(None) => {
+            return OutdatedScan {
+                packages: Vec::new(),
+                answer: Answer::NotInstalled,
+            }
+        }
+        Err(e) => return OutdatedScan::unknown(format!("{e:#}")),
+    };
+    // Without `--ignore-unfound`: Chocolatey then lists the packages it found in no source, with the installed
+    // version as the available one. A page that answers in place of a source (a filter, a guest network's sign-in)
+    // gives no error at all, and this is the only sign of it.
+    let cmd = Command::new(&choco).args(["outdated", "--limit-output", "--no-color"]);
+    let out = match proc::capture(cmd, OUTDATED_TIMEOUT, 4 * 1024 * 1024).await {
+        Ok(out) => out,
+        Err(e) => return OutdatedScan::unknown(format!("Chocolatey could not be started ({e})")),
+    };
+    let listed = parse_outdated(&out.stdout_text());
+    let nothing_found = !listed.is_empty() && listed.iter().all(Outdated::not_found);
+    // Only then does it matter how many packages there are, and `choco list` reads them from the disk.
+    let installed = if nothing_found {
+        list_installed().await.ok().flatten().map(|list| list.len())
+    } else {
+        None
+    };
+    let output = format!("{}\n{}", out.stdout_text(), out.stderr_text());
+    read_outdated(out.exit_code, &output, installed)
+}
+
+/// Reads a `choco outdated --limit-output` run. Its exit code says little: it is 0 also when no source could be
+/// reached, and only the text tells. `installed` is the number of installed packages, when known.
+fn read_outdated(exit_code: Option<i32>, output: &str, installed: Option<usize>) -> OutdatedScan {
+    let listed = parse_outdated(output);
+    let not_found = listed.iter().filter(|p| p.not_found()).count();
+    let packages: Vec<Outdated> = listed.into_iter().filter(|p| !p.not_found()).collect();
+    let problem = match exit_code {
+        None => Some(format!(
+            "Chocolatey did not finish looking for updates within {} minutes",
+            OUTDATED_TIMEOUT.as_secs() / 60
+        )),
+        // 2 is "outdated packages were found", where the machine has Chocolatey's detailed exit codes on.
+        Some(0 | 2) => source_problem(output),
+        Some(code) => Some(source_problem(output).unwrap_or_else(|| format!("Chocolatey ended with exit code {code}"))),
+    };
+    let problem = problem.or_else(|| {
+        // Not knowing how many are installed is no reason to trust it.
+        (not_found > 0 && packages.is_empty() && installed.is_none_or(|n| not_found >= n)).then(|| {
+            "None of the installed packages was found in the package sources, so something else may be answering for them"
+                .to_string()
+        })
+    });
+    OutdatedScan {
+        packages,
+        answer: problem.map_or(Answer::Complete, |p| {
+            Answer::Incomplete(clean_text(&p, MAX_REASON, false))
+        }),
+    }
+}
+
+/// What Chocolatey prints for a package it could not look up because a source gave no answer: the first three are from
+/// version 2.6, the last two from reports about older versions.
+const SOURCE_ERRORS: [&str; 5] = [
+    "unable to connect to source ",
+    "unable to load the service index for source ",
+    "failed to fetch results from v2 feed at ",
+    "not able to contact source ",
+    "error retrieving packages from source ",
+];
+
+/// Why the package sources did not all answer, from Chocolatey's output; `None` when it reports no such error.
+fn source_problem(output: &str) -> Option<String> {
+    let lines: Vec<(&str, String)> = output.lines().map(|l| (l, l.to_ascii_lowercase())).collect();
+    let source = lines.iter().find_map(|(line, lower)| {
+        SOURCE_ERRORS
+            .iter()
+            .find_map(|e| lower.find(e).map(|at| source_name(&line[at + e.len()..])))
+    })?;
+    let source = source.map_or_else(
+        || "a package source".to_string(),
+        |name| format!("the package source {name}"),
+    );
+    const STATUS: &str = "does not indicate success: ";
+    let status = lines.iter().find_map(|(line, lower)| {
+        let code: String = line[lower.find(STATUS)? + STATUS.len()..]
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        code.parse::<u16>().ok()
+    });
+    Some(match status {
+        Some(429) => format!("Chocolatey was turned away by {source}: too many requests from this network (HTTP 429)"),
+        Some(code) => format!("Chocolatey got an error from {source} (HTTP {code})"),
+        None => format!("Chocolatey could not reach {source}"),
+    })
+}
+
+/// The source at the start of `text`, short enough for a sentence: the host of an address (an address may hold a user
+/// name and password, or a key in its path), or a folder as it is.
+fn source_name(text: &str) -> Option<String> {
+    let text = text.trim_start();
+    let source = match text.strip_prefix('\'') {
+        Some(quoted) => quoted.split('\'').next()?,
+        None => text.split_whitespace().next()?.trim_end_matches(['.', ':']),
+    };
+    if source.contains("://") {
+        return reqwest::Url::parse(source).ok()?.host_str().map(str::to_string);
+    }
+    (!source.is_empty() && !source.contains('@')).then(|| source.to_string())
 }
 
 const COMMON_FLAGS: [&str; 3] = ["--yes", "--no-progress", "--no-color"];
@@ -676,6 +817,109 @@ mod tests {
             }
         );
         assert!(parsed[1].pinned);
+    }
+
+    /// What Chocolatey 2.6 printed (exit code 0) when nothing answered at the source's address.
+    const REFUSED_SOURCE: &str = concat!(
+        "Unable to load the service index for source http://127.0.0.1:9/api/v2/.\r\n",
+        "No connection could be made because the target machine actively refused it 127.0.0.1:9\r\n",
+        "For more information on this issue and guidance in resolving the problem, see https://ch0.co/t/svcidx\r\n",
+        "Unable to connect to source 'http://127.0.0.1:9/api/v2/':\r\n",
+        " Object reference not set to an instance of an object.\r\n",
+        "git|2.45.1|2.45.1|false\r\n",
+        "Unable to connect to source 'http://127.0.0.1:9/api/v2/':\r\n",
+        " Object reference not set to an instance of an object.\r\n",
+        "7zip|24.8.0|24.8.0|false\r\n",
+    );
+
+    /// The same version when the source turned some packages away and answered for the others.
+    const TURNED_AWAY: &str = concat!(
+        "Unable to connect to source 'https://user:secret@packages.example.com/api/v2/':\r\n",
+        " Failed to fetch results from V2 feed at 'https://user:secret@packages.example.com/api/v2/Packages()?$filter=(tolower(Id)%20eq%20'7zip')%20and%20IsLatestVersion&semVerLevel=2.0.0' with following message : Response status code does not indicate success: 429 (Too Many Requests).\r\n",
+        "7zip|24.8.0|24.8.0|false\r\n",
+        "git|2.45.1|2.46.0|false\r\n",
+    );
+
+    fn reason(scan: &OutdatedScan) -> &str {
+        match &scan.answer {
+            Answer::Incomplete(reason) => reason,
+            other => panic!("expected an incomplete scan, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_source_that_does_not_answer_is_not_an_empty_list() {
+        // Chocolatey ends with exit code 0 here, with nothing outdated.
+        let scan = read_outdated(Some(0), REFUSED_SOURCE, Some(2));
+        assert!(scan.packages.is_empty());
+        assert_eq!(reason(&scan), "Chocolatey could not reach the package source 127.0.0.1");
+
+        // What was found before or beside the failure still counts, and the address keeps its password to itself.
+        let scan = read_outdated(Some(0), TURNED_AWAY, None);
+        assert_eq!(scan.packages.len(), 1);
+        assert_eq!(scan.packages[0].id, "git");
+        assert_eq!(
+            reason(&scan),
+            "Chocolatey was turned away by the package source packages.example.com: too many requests from this network (HTTP 429)"
+        );
+        let blocked = TURNED_AWAY.replace("429 (Too Many Requests)", "403 (Forbidden)");
+        assert_eq!(
+            reason(&read_outdated(Some(0), &blocked, None)),
+            "Chocolatey got an error from the package source packages.example.com (HTTP 403)"
+        );
+        let folder = "Unable to connect to source '\\\\files\\packages':\r\n The path '\\\\files\\packages' for the selected source could not be resolved.\r\n";
+        assert_eq!(
+            reason(&read_outdated(Some(0), folder, None)),
+            "Chocolatey could not reach the package source \\\\files\\packages"
+        );
+    }
+
+    #[test]
+    fn a_run_that_did_not_finish_is_not_an_empty_list() {
+        assert_eq!(
+            reason(&read_outdated(None, "git|2.45.1|2.46.0|false\r\n", None)),
+            "Chocolatey did not finish looking for updates within 10 minutes"
+        );
+        assert_eq!(
+            reason(&read_outdated(Some(1), "", None)),
+            "Chocolatey ended with exit code 1"
+        );
+    }
+
+    #[test]
+    fn a_page_that_answers_for_the_source_is_not_an_empty_list() {
+        // Without an error, but not one installed package was found: a filter's or a sign-in page answered.
+        let nothing = "git|2.45.1|2.45.1|false\r\n7zip|24.8.0|24.8.0|false\r\n";
+        let scan = read_outdated(Some(0), nothing, Some(2));
+        assert!(scan.packages.is_empty());
+        assert!(reason(&scan).starts_with("None of the installed packages was found"));
+        // One package in no source is normal (one installed from a file, one taken down): the others were found.
+        assert_eq!(read_outdated(Some(0), nothing, Some(3)).answer, Answer::Complete);
+        // How many are installed could not be read: not known either.
+        assert!(matches!(
+            read_outdated(Some(0), nothing, None).answer,
+            Answer::Incomplete(_)
+        ));
+    }
+
+    #[test]
+    fn a_complete_scan() {
+        // Up to date: Chocolatey prints nothing.
+        assert_eq!(
+            read_outdated(Some(0), "", None),
+            OutdatedScan {
+                packages: vec![],
+                answer: Answer::Complete
+            }
+        );
+        // Exit code 2 is "updates found" with Chocolatey's detailed exit codes on.
+        let scan = read_outdated(Some(2), "git|2.45.1|2.46.0|false\r\nold|1.0|1.0|false\r\n", None);
+        assert_eq!(scan.answer, Answer::Complete);
+        assert_eq!(
+            scan.packages.len(),
+            1,
+            "a package that was not found has no update: {scan:?}"
+        );
     }
 
     #[test]

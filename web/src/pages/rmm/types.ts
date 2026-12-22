@@ -19,7 +19,15 @@ export type Metrics = {
 
 export type DeviceType = "laptop" | "desktop" | "server" | "vm";
 
-export type PatchSummary = { last_scan_at?: string | null; last_install_at?: string | null; pending?: number; approved?: number; failed?: number; rejected?: number };
+/** How a device's last search for one kind of update went: `absent` (third-party only) means it has no Chocolatey. */
+export type PatchScan = { state: "complete" | "incomplete" | "absent"; error?: string | null };
+export type PatchSummary = {
+  /** The last searches that asked every source, for Windows and for third-party updates. */
+  last_scan_at?: string | null; software_scan_at?: string | null;
+  /** The latest search. Agents up to 0.1.43 do not say how it went. */
+  scans?: { os?: PatchScan | null; software?: PatchScan | null } | null;
+  last_install_at?: string | null; pending?: number; approved?: number; failed?: number; rejected?: number;
+};
 
 export type Device = {
   id: number; client_id: number; client_name: string; hostname: string; display_name: string | null; description: string | null;

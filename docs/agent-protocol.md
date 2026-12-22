@@ -192,7 +192,7 @@ heartbeat to the next. The agent leaves out volumes Windows reports as removable
 - `software`: `{ items: [{name, version, publisher, install_date ("YYYY-MM-DD" or null), source ("registry"|"choco"|"appx"), package_id, size_bytes, icon}] }`.
   `icon` is the lowercase hex SHA-256 of the program's icon as a PNG, or null (section 2.4).
   This is the full list; the server replaces what it had.
-- `patches`: `{ scanned_at, missing: [{update_id, kind ("os"|"software"), kb, title, severity ("critical"|"important"|"moderate"|"low"|"unspecified"),
+- `patches`: `{ scanned_at, scans: { os: { state, error }, software: { state, error } }, missing: [{update_id, kind ("os"|"software"), kb, title, severity ("critical"|"important"|"moderate"|"low"|"unspecified"),
   category, size_bytes, released_at, current_version, new_version, reboot_required, optional}], recently_installed: [{update_id, kind, kb, title, installed_at}] }`.
   `category` is one of `security`, `critical`, `definition`, `rollup`, `service_pack`, `feature_pack`, `upgrade`, `driver`,
   `tool`, `update`, `other`, or `software`. `missing` is the full list of updates not yet installed. OS updates come from the Windows Update Agent
@@ -201,6 +201,18 @@ heartbeat to the next. The agent leaves out volumes Windows reports as removable
   next cumulative update; the server keeps these apart from their category (policy setting `patching.approvals.optional`).
   It is false for software updates and when the Windows Update Agent lacks the flag. Agents older than this field leave it
   out, which the server reads as false.
+  `scans` (agent 0.1.44 and later) says how far the device could look, for each kind of update. `state` is `complete`
+  (every source answered, so `missing` holds everything of that kind), `incomplete` (Windows Update or a package source
+  did not answer, Chocolatey is not trusted, or its run did not finish), or `absent` (`software` only: Chocolatey is not
+  installed). `error` is the reason as text, or null. The server treats any other state, and a missing entry, as
+  `incomplete`. An update that a `complete` search no longer lists was installed or superseded: an approved or failed one
+  becomes `installed`, and a pending or rejected one is removed. After an `incomplete` search the server stores what is
+  listed and leaves every other update of that kind as it is, with its decision. Third-party updates have one exception,
+  because the `software` inventory is read on the device itself: an unlisted update is closed when the inventory shows
+  its package at the new version or a later one, and removed when the inventory lists Chocolatey packages but not that one.
+  A report without `scans` (agents up to 0.1.43, which send the same empty list when nothing is outdated and when no
+  source answered) counts as `complete` for Windows and as `incomplete` for third-party updates.
+  A device's `patch_summary` keeps the time of the last `complete` search of each kind and the latest `scans`.
 - `antivirus`: `{ product: "Microsoft Defender", status: { am_service_enabled, antivirus_enabled, antispyware_enabled,
   realtime_enabled, behavior_monitor_enabled, ioav_enabled, nis_enabled, tamper_protected, running_mode,
   engine_version, product_version, signature_version, signature_updated_at, signature_age_days,
@@ -1000,7 +1012,12 @@ The agent checks these once a minute and sends an `event` with `kind: "condition
 - `antivirus` inventory is retried and then withheld while Defender does not answer (during a platform update, for
   example), so good data is not replaced by an empty status.
 - When the online Windows Update scan fails (an isolated or offline device), `patches` inventory reports Windows
-  Update's local results instead of an empty list.
+  Update's local results instead of an empty list, with `scans.os.state` `incomplete` (agent 0.1.44 and later). When the
+  local search fails too, no `patches` inventory is sent.
+- `choco outdated` ends with exit code 0 whether its sources answered or not. The agent (0.1.44 and later) reads its
+  output for sources that did not answer. When it says that not one installed package was found, something answered in the
+  source's place (a sign-in page of a guest network, for example), and the search counts as `incomplete` too. The reason
+  names the source by its host only.
 - `reboot_pending` comes from the Windows Update and Component Based Servicing markers; pending file rename operations
   alone do not count.
 - With tamper protection on, Defender silently ignores some preference changes (the threat default actions in

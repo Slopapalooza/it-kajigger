@@ -90,7 +90,10 @@ volumes taken out of disk space monitoring on this device, or null; see "Volumes
   the agent reports a laptop chassis (agent 0.1.37 and later) or, when it reports none or cannot tell, when the model's name is a laptop line
   (Latitude, EliteBook, ThinkPad, MacBook, and the like), else `desktop`. The type never changes which policies apply; the role does.
 - `metrics`: `{cpu_percent, mem_total, mem_used, uptime_seconds, volumes: [{name,label,fs,total,free}], net_rx_bps, net_tx_bps, logged_in_users[], last_user, reboot_pending}`
-- `patch_summary`: `{last_scan_at, last_install_at, pending, approved, failed, rejected}`
+- `patch_summary`: `{last_scan_at, software_scan_at, last_install_at, pending, approved, failed, rejected, scans?: {os: {state, error?}, software: {state, error?}}}`.
+  `last_scan_at` and `software_scan_at` are the last searches for Windows and for third-party updates that every source answered.
+  `scans` is the latest search: `state` is `complete`, `incomplete` (what is missing may not be listed; `error` says why), or `absent`
+  (third-party only: the device has no Chocolatey). Agents up to 0.1.43 do not report it.
 
 `GET /rmm/devices/{id}` adds: `machine_id, mac_addresses[], timezone, last_inventory_at, notes, av, inventory, policy_version_applied,
 isolation_changed_at, isolation_changed_by_name, software_count, patches_pending, patches_approved, patches_failed, jobs_active, open_tickets,

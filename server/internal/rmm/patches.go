@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
@@ -117,6 +119,37 @@ func refreshPatchSummary(ctx context.Context, db dbtx, deviceIDs []int64) error 
 
 const maxPatchReport = 5000
 
+// patchScan says how far a device could look for one kind of update: an entry of "scans" in its report.
+type patchScan struct {
+	// State is "complete", "incomplete" (a source did not answer: what the report leaves out may still be missing), or
+	// "absent" (software only: the device has no Chocolatey).
+	State string `json:"state"`
+	// Error is why the search was not complete, as a sentence without its period.
+	Error string `json:"error,omitempty"`
+}
+
+func (s *patchScan) complete() bool { return s != nil && s.State == "complete" }
+
+// clean makes the entry fit to store: a state this server does not know is not a complete search.
+func (s *patchScan) clean() *patchScan {
+	if s == nil {
+		return &patchScan{State: "incomplete"}
+	}
+	if s.complete() {
+		return &patchScan{State: "complete"}
+	}
+	out := &patchScan{State: "incomplete", Error: clipText(strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, s.Error), 1000)}
+	if s.State == "absent" {
+		out.State = "absent"
+	}
+	return out
+}
+
 // lockPatchRules serializes patch reports (shared) against approval rule changes (exclusive) for the rest of tx.
 func lockPatchRules(ctx context.Context, tx pgx.Tx, exclusive bool) error {
 	fn := "pg_advisory_xact_lock_shared"
@@ -129,7 +162,12 @@ func lockPatchRules(ctx context.Context, tx pgx.Tx, exclusive bool) error {
 
 func (m *module) ingestPatches(ctx context.Context, deviceID int64, data json.RawMessage) error {
 	var in struct {
-		ScannedAt *string        `json:"scanned_at"`
+		ScannedAt *string `json:"scanned_at"`
+		// Agents up to 0.1.43 do not say how far they could look.
+		Scans *struct {
+			OS       *patchScan `json:"os"`
+			Software *patchScan `json:"software"`
+		} `json:"scans"`
 		Missing   []missingPatch `json:"missing"`
 		Installed []struct {
 			UpdateID    string  `json:"update_id"`
@@ -228,23 +266,149 @@ func (m *module) ingestPatches(ctx context.Context, deviceID int64, data json.Ra
 				return err
 			}
 		}
-		// Anything we were tracking that is no longer missing was installed or superseded.
-		for kind, ids := range map[string][]string{"os": osIDs, "software": swIDs} {
-			if _, err := tx.Exec(ctx, `update device_patches set status = 'installed', installed_at = coalesce(installed_at, now()), error = null, `+clearRetrySQL+`, updated_at = now()
-				where device_id = $1 and kind = $2 and status in ('approved','failed') and not (update_id = any($3))`, deviceID, kind, ids); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(ctx, `delete from device_patches where device_id = $1 and kind = $2 and status in ('pending','rejected') and not (update_id = any($3))`,
-				deviceID, kind, ids); err != nil {
+		// Anything we were tracking that a complete search no longer lists was installed or superseded. A search that
+		// did not reach its source says nothing about what it leaves out: those rows stay as they are.
+		osComplete, swComplete := in.Scans == nil, false
+		if in.Scans != nil {
+			osComplete, swComplete = in.Scans.OS.complete(), in.Scans.Software.complete()
+		}
+		if osComplete {
+			if err := closeUnlistedPatches(ctx, tx, deviceID, "os", osIDs); err != nil {
 				return err
 			}
 		}
-		if _, err := tx.Exec(ctx, `update devices set patch_summary = patch_summary || jsonb_build_object('last_scan_at', coalesce($2::text::timestamptz, now()))
-			where id = $1`, deviceID, in.ScannedAt); err != nil {
+		if swComplete {
+			err = closeUnlistedPatches(ctx, tx, deviceID, "software", swIDs)
+		} else {
+			err = closeInstalledPackages(ctx, tx, deviceID, swIDs)
+		}
+		if err != nil {
+			return err
+		}
+		// last_scan_at and software_scan_at are the last complete searches, so the page and the reports can tell an old
+		// list from a fresh one.
+		var scans []byte
+		if in.Scans != nil {
+			if scans, err = json.Marshal(map[string]*patchScan{"os": in.Scans.OS.clean(), "software": in.Scans.Software.clean()}); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.Exec(ctx, `update devices set patch_summary = (patch_summary - 'scans')
+				|| jsonb_strip_nulls(jsonb_build_object(
+					'last_scan_at', case when $3 then coalesce($2::text::timestamptz, now()) end,
+					'software_scan_at', case when $4 then coalesce($2::text::timestamptz, now()) end))
+				|| case when $5::text is null then '{}'::jsonb else jsonb_build_object('scans', $5::text::jsonb) end
+			where id = $1`, deviceID, in.ScannedAt, osComplete, swComplete, nullBytes(scans)); err != nil {
 			return err
 		}
 		return refreshPatchSummary(ctx, tx, []int64{deviceID})
 	})
+}
+
+// nullBytes is b as text, or nil for SQL null when there is none.
+func nullBytes(b []byte) *string {
+	if len(b) == 0 {
+		return nil
+	}
+	s := string(b)
+	return &s
+}
+
+// closeUnlistedPatches ends the tracking of a kind's updates that a complete search no longer lists: approved and
+// failed ones were installed (or superseded), and an undecided or rejected one has nothing left to decide.
+func closeUnlistedPatches(ctx context.Context, tx pgx.Tx, deviceID int64, kind string, listed []string) error {
+	return closePatches(ctx, tx, deviceID, `kind = $2 and not (update_id = any($3))`, kind, listed)
+}
+
+// closePatches ends the tracking of the device's updates that cond selects (its arguments start at $2).
+func closePatches(ctx context.Context, tx pgx.Tx, deviceID int64, cond string, args ...any) error {
+	args = append([]any{deviceID}, args...)
+	if _, err := tx.Exec(ctx, `update device_patches set status = 'installed', installed_at = coalesce(installed_at, now()), error = null, `+clearRetrySQL+`, updated_at = now()
+		where device_id = $1 and status in ('approved','failed') and `+cond, args...); err != nil {
+		return err
+	}
+	_, err := tx.Exec(ctx, `delete from device_patches where device_id = $1 and status in ('pending','rejected') and `+cond, args...)
+	return err
+}
+
+// closeInstalledPackages is closeUnlistedPatches for third-party updates when the report does not say that every
+// package source answered: a source could not be reached, or the agent is too old to say (it sends the same empty list
+// when nothing is outdated and when nothing answered). The software inventory, which is read on the device itself,
+// then has to show that an unlisted update is done: the package has the new version, or it is gone. Without the
+// second, the next install window would put a package back that someone removed ("choco upgrade" installs a package
+// that is not there). Everything else stays as it is, a rejection too.
+func closeInstalledPackages(ctx context.Context, tx pgx.Tx, deviceID int64, listed []string) error {
+	installed := map[string]string{}
+	rows, err := tx.Query(ctx, `select lower(package_id), coalesce(version, '') from device_software
+		where device_id = $1 and source = 'choco' and package_id is not null`, deviceID)
+	if err != nil {
+		return err
+	}
+	var id, version string
+	if _, err := pgx.ForEachRow(rows, []any{&id, &version}, func() error {
+		installed[id] = version
+		return nil
+	}); err != nil {
+		return err
+	}
+	// Chocolatey lists itself, so an inventory without a single package is one that could not read its list.
+	if len(installed) == 0 {
+		return nil
+	}
+	rows, err = tx.Query(ctx, `select id, lower(update_id), coalesce(new_version, '') from device_patches
+		where device_id = $1 and kind = 'software' and status <> 'installed' and not (update_id = any($2))`, deviceID, listed)
+	if err != nil {
+		return err
+	}
+	var row int64
+	var wanted string
+	var done, gone []int64
+	if _, err := pgx.ForEachRow(rows, []any{&row, &id, &wanted}, func() error {
+		switch have, ok := installed[id]; {
+		case !ok:
+			gone = append(gone, row)
+		case packageVersionReached(have, wanted):
+			done = append(done, row)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `delete from device_patches where device_id = $1 and id = any($2)`, deviceID, gone); err != nil {
+		return err
+	}
+	return closePatches(ctx, tx, deviceID, `id = any($2)`, done)
+}
+
+// packageVersionReached reports whether an installed package version is the wanted one or a later one. Versions are up
+// to four numbers, then "-" and a name for a prerelease, then "+" and a build that does not count. Versions it cannot
+// put in order are equal or not reached.
+func packageVersionReached(have, want string) bool {
+	split := func(v string) (nums [4]int, pre string, ok bool) {
+		v, _, _ = strings.Cut(strings.ToLower(strings.TrimSpace(v)), "+")
+		v, pre, _ = strings.Cut(v, "-")
+		parts := strings.Split(v, ".")
+		if len(parts) > len(nums) {
+			return nums, pre, false
+		}
+		for i, p := range parts {
+			n, err := strconv.Atoi(p)
+			if err != nil || n < 0 {
+				return nums, pre, false
+			}
+			nums[i] = n
+		}
+		return nums, pre, true
+	}
+	h, hPre, hOK := split(have)
+	w, wPre, wOK := split(want)
+	if !hOK || !wOK {
+		return want != "" && strings.EqualFold(strings.TrimSpace(have), strings.TrimSpace(want))
+	}
+	if c := slices.Compare(h[:], w[:]); c != 0 {
+		return c > 0
+	}
+	return hPre == "" || hPre == wPre
 }
 
 // rebootModes are the restart choices the agent understands (RebootMode in the agent's protocol).
