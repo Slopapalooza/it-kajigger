@@ -1314,6 +1314,8 @@ function avInfo(d: DemoDevice) {
     asr_rules: Object.entries(asr).map(([id, action]) => ({ id, action })), asr_exclusions: null,
   };
 }
+/** When the device last reported its antivirus: with the hourly inventory while it was online. */
+const avReport = (d: DemoDevice) => ({ av_reported_at: d.online ? minutesAgo(5 + (d.id % 50)) : d.last_seen_at, av_report_overdue: !d.online });
 
 function agentUpdate(d: DemoDevice) {
   const behind = d.agent_version !== AGENT_VERSION;
@@ -1342,7 +1344,7 @@ function detail(d: DemoDevice) {
   return {
     ...row,
     machine_id: hex(`machine${d.id}`, 32), mac_addresses: [mac(d)], timezone: tzName[clientCode(d)] ?? null, last_inventory_at: d.online ? hoursAgo(2 + (d.id % 5)) : daysAgo(1.1),
-    notes: deviceNotes[d.id] ?? null, av: avInfo(d), inventory: { system: systemInventory(d) }, policy_version_applied: 14,
+    notes: deviceNotes[d.id] ?? null, av: avInfo(d), ...avReport(d), inventory: { system: systemInventory(d) }, policy_version_applied: 14,
     isolation_changed_at: null, isolation_changed_by_name: null, software_count: softwareByDevice.get(d.id)!.length,
     patches_pending: own.filter((p) => p.status === "pending").length, patches_approved: own.filter((p) => p.status === "approved").length,
     patches_failed: own.filter((p) => p.status === "failed").length, jobs_active: jobs.filter((j) => j.device_id === d.id && ACTIVE_JOB.includes(j.status)).length,
@@ -2035,14 +2037,14 @@ export function register() {
   get("/rmm/antivirus", (c) => {
     const text = qText(c);
     const rows = devices.filter((d) => inClient(c, d.client_id) && (!text || d.hostname.toLowerCase().includes(text)))
-      .sort((a, b) => b.active_threats - a.active_threats || Number(a.av_realtime) - Number(b.av_realtime) || a.hostname.localeCompare(b.hostname))
+      .sort((a, b) => b.active_threats - a.active_threats || Number(b.online) - Number(a.online) || Number(a.av_realtime) - Number(b.av_realtime) || a.hostname.localeCompare(b.hostname))
       .map((d) => {
         const av = avInfo(d);
         return {
           id: d.id, client_id: d.client_id, client_name: d.client_name, device_name: d.hostname, online: d.online, role: d.role, health: d.health,
           isolation_actual: d.isolation_actual, isolation_desired: d.isolation_desired, product: av.product, status: av.status, other_products: av.other_products,
           preferences: av.preferences, policy_locks: av.policy_locks, active_threats: d.active_threats, total_threats: threats.filter((t) => t.device_id === d.id).length,
-          defender_managed: devicePolicy(d).config.antivirus?.manage === true,
+          defender_managed: devicePolicy(d).config.antivirus?.manage === true, status_error: null, ...avReport(d),
         };
       });
     return paged(rows, c);

@@ -209,6 +209,9 @@ heartbeat to the next. The agent leaves out volumes Windows reports as removable
   policy_locks: [{feature, source: "group_policy"|"mdm", setting}] }`. `policy_locks` lists the machine policies that keep
   a protection from section 3.1 off (Group Policy, or Intune and other MDMs through the Policy CSP); `setting` is the
   registry value as `HKLM\...\Name = value`. Agents older than this field leave it out.
+  `status` is null when Defender is not installed, and when it does not answer; then `status_error` says why (at most
+  300 characters; agents up to 0.1.43 leave it out, see section 4.4). A Defender that is not running is reported with
+  the values Windows gives (`running_mode` "Not running") and without a `signature_age_days`.
 - `threats`: `{ items: [{threat_key, name, severity ("low"|"moderate"|"high"|"severe"|"unknown"), category,
   status ("active"|"quarantined"|"removed"|"allowed"|"failed"), resources[], process_name, user_name, action, detected_at}] }`.
   Detections from Defender's history of the last 30 days: active ones first, then the newest, at most 20 per threat
@@ -995,8 +998,13 @@ The agent checks these once a minute and sends an `event` with `kind: "condition
 ### 4.4 Agent behaviors worth knowing
 
 - `threats` inventory is sent whenever the detection list or a threat's status changes, not only for new active threats.
-- `antivirus` inventory is retried and then withheld while Defender does not answer (during a platform update, for
-  example), so good data is not replaced by an empty status.
+- When Defender does not answer (during a platform update, for example), the agent tries four times and then holds the
+  `antivirus` section back, so a short outage does not replace good data. If Defender has still not answered 20 minutes
+  or more later, at the next inventory, the section is sent with `status: null` and `status_error`. It is sent at once
+  when another antivirus is on. Agents up to 0.1.43 hold it back for as long as Defender does not answer.
+- The server notes when a device last reported its `antivirus` section. The report counts for two inventory intervals
+  (`agent.inventory_minutes`) and two hours, four hours by default. After that the server shows the device's protection
+  as not known, and the `av_health` condition raises an alert once the device has been connected for an hour.
 - When the online Windows Update scan fails (an isolated or offline device), `patches` inventory reports Windows
   Update's local results instead of an empty list.
 - `reboot_pending` comes from the Windows Update and Component Based Servicing markers; pending file rename operations

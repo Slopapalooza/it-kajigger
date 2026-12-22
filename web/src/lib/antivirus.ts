@@ -1,5 +1,6 @@
 // Microsoft Defender protections that can be found off, and the vocabulary of the av_enable job that turns them back
 // on (docs/agent-protocol.md section 3). Shared by the antivirus pages and the job drawer.
+import { fmtDateTime } from "./format";
 
 /** Protections the agent can turn on, in the agent's order. */
 export const AV_FEATURES = [
@@ -106,6 +107,18 @@ export function showDefender(status: AvStatusLike | null | undefined, managedByP
 /** Whether the agent's av_enable job can bring Defender back (it is not turned off by Windows or in passive mode). */
 export function defenderCanTurnOn(status: AvStatusLike | null | undefined): boolean {
   return !!status && !passive(status) && status.antivirus_enabled !== false;
+}
+
+/** Shown when the agent reports that Microsoft Defender is installed but gives no answer, and nothing else is active. */
+export const DEFENDER_SILENT = "Microsoft Defender does not answer";
+
+/**
+ * Why the stored antivirus state no longer counts, or null when it does. The server marks a report overdue when the next
+ * one should have arrived long ago; what the device reported then may no longer be so.
+ */
+export function overdueReport(overdue: boolean | undefined, reportedAt: string | null | undefined): string | null {
+  if (!overdue) return null;
+  return reportedAt ? `No antivirus report since ${fmtDateTime(reportedAt)}` : "No antivirus report yet";
 }
 
 /** Problems with the antivirus products other than Defender, for devices that do not use Defender. */

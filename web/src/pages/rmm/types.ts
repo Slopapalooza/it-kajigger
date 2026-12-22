@@ -74,7 +74,11 @@ export type DeviceDetail = Device & {
   av: {
     product?: string | null; status?: AvStatus | null; other_products?: OtherAv[] | null; asr_rules?: { id: string; action: "block" | "audit" | "warn" | "off" }[] | null;
     asr_exclusions?: { id: string; paths: string[] }[] | null; preferences?: AvPreferences | null; policy_locks?: PolicyLock[] | null;
+    /** Why there is no status although Microsoft Defender is installed: it did not answer. */
+    status_error?: string | null;
   } | null;
+  /** When the device last reported its antivirus, and whether that is too long ago to say how it is protected now. */
+  av_reported_at?: string | null; av_report_overdue?: boolean;
   inventory: { system?: SystemInventory | null } | null;
   isolation_changed_at: string | null; isolation_changed_by_name: string | null; software_count: number; patches_pending: number;
   patches_approved: number; patches_failed: number; jobs_active: number; open_tickets: number; connected: boolean; safe_mode?: boolean;
@@ -131,6 +135,8 @@ export type AvRow = {
   preferences: AvPreferences | null; policy_locks: PolicyLock[] | null; active_threats: number; total_threats: number;
   /** Whether the device's policy manages Microsoft Defender. */
   defender_managed: boolean;
+  /** As in DeviceDetail. */
+  status_error?: string | null; av_reported_at?: string | null; av_report_overdue?: boolean;
 };
 
 export type Activity = {

@@ -8,8 +8,10 @@ import { Link } from "react-router";
 import { AsrRuleList, useAsrCatalog, type AsrMode, type AsrRules } from "@/components/asr";
 import { Badge, Button, Card, cx, DL, EmptyState, ErrorNote, HelpTip, Loading, useFeedback } from "@/components/ui";
 import {
-  avFeatureLabel, defenderCanTurnOn, defenderInactive, lockSource, showDefender, NETWORK_INSPECTION_GUIDANCE, protectionStates, TAMPER_GUIDANCE, type AvFeature, type ProtectionState,
+  avFeatureLabel, DEFENDER_SILENT, defenderCanTurnOn, defenderInactive, lockSource, overdueReport, showDefender, NETWORK_INSPECTION_GUIDANCE,
+  protectionStates, TAMPER_GUIDANCE, type AvFeature, type ProtectionState,
 } from "@/lib/antivirus";
+import { defenderSilent } from "@/lib/antivirusFacts";
 import { api, errorMessage } from "@/lib/api";
 import { fmtDateTime } from "@/lib/format";
 import { useCan, useScope } from "@/lib/scope";
@@ -272,6 +274,8 @@ export default function AntivirusTab() {
   const activeCount = (threats.data ?? []).filter(isActive).length;
   const quarantined = (threats.data ?? []).filter((t) => t.status === "quarantined").length;
   const inactive = defenderInactive(st, others);
+  const overdue = overdueReport(device.av_report_overdue, device.av_reported_at);
+  const silent = !st && defenderSilent(device.av?.status_error, others);
   const managed = policy.data?.config?.antivirus?.manage === true;
   // Until the policy loads, a device where Defender is not active could still turn out to be managed.
   const deciding = !showDefender(st, false) && policy.isLoading;
@@ -310,7 +314,22 @@ export default function AntivirusTab() {
             </>
           )}
         >
-          {deciding ? <Loading /> : !defender && (st || others.length) ? (
+          {overdue && (
+            <p className="mb-3 flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[13px] text-amber-900">
+              <ShieldQuestion className="mt-0.5 size-4 shrink-0" />
+              <span>
+                {overdue}, so it is not known whether this device is protected.
+                {device.av_reported_at && " What follows is what it reported then."}
+                {device.online ? " The device is online: look at the agent's log to see why it does not report." : " The device reports again when it is back online."}
+              </span>
+            </p>
+          )}
+          {deciding ? <Loading /> : silent ? (
+            <EmptyState icon={ShieldAlert} title={DEFENDER_SILENT}>
+              Microsoft Defender is installed but gives no status, and no other antivirus is active. Check on the device that the Microsoft Defender
+              Antivirus service is running. The agent received: {device.av?.status_error}
+            </EmptyState>
+          ) : !defender && (st || others.length) ? (
             <OtherProducts
               policy={policy.data}
               onTurnOnDefender={canRun && defenderCanTurnOn(st) ? () => void turnOn(offFeatures.length ? offFeatures : ["realtime_protection"]) : null}
@@ -318,7 +337,7 @@ export default function AntivirusTab() {
           ) : !st ? (
             <EmptyState icon={ShieldQuestion} title="No antivirus status reported">The agent has not reported Microsoft Defender status for this device yet.</EmptyState>
           ) : (
-            <>
+            <div className={cx(overdue && "opacity-60")}>
               {inactive && (
                 <p className="mb-3 flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[13px] text-amber-900">
                   <AlertTriangle className="mt-0.5 size-4 shrink-0" />
@@ -342,7 +361,7 @@ export default function AntivirusTab() {
                   [<span className="inline-flex items-center gap-1">Running mode<HelpTip>Normal: Defender is the active antivirus. Passive: another antivirus protects the device and Defender only scans when asked. EDR block mode: passive, but Defender still removes what endpoint detection and response flags.</HelpTip></span>, st.running_mode],
                 ]} />
               </div>
-            </>
+            </div>
           )}
         </Card>
         <div className="min-w-0 space-y-4">

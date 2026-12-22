@@ -323,12 +323,14 @@ func (m *module) evalConditions(ctx context.Context, deviceID int64, mt *metrics
 		rebootPending bool
 		rebootSince   *time.Time // when the device first reported the pending restart (stored, so it survives a server restart)
 		avRaw         []byte
+		avRep         avReport
+		windows       bool
 		failedPatches int
 		unmonitored   []string // volumes a technician took out of monitoring (volumes.go)
 	)
-	if err := m.a.DB.QueryRow(ctx, `select reboot_pending, reboot_pending_since, av, (select count(*) from device_patches p where p.device_id = d.id and p.status = 'failed'),
+	if err := m.a.DB.QueryRow(ctx, `select reboot_pending, reboot_pending_since, av, av_reported_at, av_report_due_at, os_family = 'windows', (select count(*) from device_patches p where p.device_id = d.id and p.status = 'failed'),
 			coalesce((select array_agg(x.volume) from device_volume_exclusions x where x.device_id = d.id), '{}')
-		from devices d where id = $1`, deviceID).Scan(&rebootPending, &rebootSince, &avRaw, &failedPatches, &unmonitored); err != nil {
+		from devices d where id = $1`, deviceID).Scan(&rebootPending, &rebootSince, &avRaw, &avRep.At, &avRep.Due, &windows, &failedPatches, &unmonitored); err != nil {
 		return
 	}
 	var av avInventory
@@ -340,6 +342,9 @@ func (m *module) evalConditions(ctx context.Context, deviceID int64, mt *metrics
 			where id = $1 returning reboot_pending_since`, deviceID, now).Scan(&rebootSince); err != nil {
 			slog.Warn("record when a restart became pending", "device", deviceID, "err", err)
 		}
+	}
+	if windows {
+		m.settleAvDue(ctx, deviceID, &avRep, ep, now)
 	}
 	var current map[string]fields.Current // custom field values, loaded when a condition needs them
 	for _, c := range ep.Cfg.Conditions {
@@ -394,10 +399,19 @@ func (m *module) evalConditions(ctx context.Context, deviceID int64, mt *metrics
 				msg = fmt.Sprintf("Device has been up for %d days (threshold %.0f)", mt.UptimeSeconds/86400, days)
 			}
 		case "av_health":
-			if applicable = len(avRaw) > 2; applicable {
+			switch {
+			case windows && avRep.overdue(now):
+				// What the device reported last may no longer be so. Right after it connected, its report is still on the
+				// way, and an open alert stays as it is.
+				if applicable = m.avReportExpected(deviceID, now); applicable && defenderAlertsOn(ep) {
+					msg = avRep.problem()
+				}
+			case len(avRaw) > 2:
 				msg = av.problem(defenderAlertsOn(ep), c.num("max_signature_age_days", 7))
-				breached = msg != ""
+			default:
+				applicable = false
 			}
+			breached = msg != ""
 		case "patch_failed":
 			if failedPatches > 0 {
 				list, err := m.failedUpdatesAtOrAbove(ctx, deviceID, c.str("min_severity", defaultFailedSeverity))
@@ -484,6 +498,9 @@ type avInventory struct {
 		SignatureAgeDays *float64 `json:"signature_age_days"`
 		RunningMode      string   `json:"running_mode"`
 	} `json:"status"`
+	// StatusError says why there is no status although Microsoft Defender is installed: it did not answer. Agents up to
+	// 0.1.43 leave it out.
+	StatusError string `json:"status_error"`
 	// OtherProducts are the antivirus products besides Defender that Windows Security Center reports.
 	OtherProducts []struct {
 		Name    string `json:"name"`
@@ -505,15 +522,31 @@ func (v avInventory) otherActive() bool {
 // passiveMode matches Defender's running modes beside another antivirus ("Passive Mode", "EDR Block Mode").
 var passiveMode = regexp.MustCompile(`(?i)passive|edr block`)
 
+// notRunning matches the running mode of a Defender whose service is stopped or that Windows turned off ("Not running").
+var notRunning = regexp.MustCompile(`(?i)^\s*not running`)
+
 // problem is what the av_health condition reports for this inventory, "" when there is nothing to report. It
 // reports nothing while another antivirus is active, nor when the policy turns Defender alerts off
 // (antivirus.defender_alerts).
 func (v avInventory) problem(defenderAlerts bool, maxAgeDays float64) string {
-	if v.otherActive() || !defenderAlerts || v.Status == nil {
+	if v.otherActive() || !defenderAlerts {
+		return ""
+	}
+	if v.Status == nil {
+		switch {
+		case v.StatusError != "":
+			return "Microsoft Defender does not answer, and no other antivirus is active"
+		case len(v.OtherProducts) > 0:
+			return "No antivirus is active: " + v.OtherProducts[0].Name + " is turned off, and Microsoft Defender reports no status"
+		}
+		// Defender is not installed and Windows lists no other product: a server with an antivirus Windows does not know
+		// looks the same.
 		return ""
 	}
 	s := v.Status
 	switch {
+	case notRunning.MatchString(s.RunningMode):
+		return "Microsoft Defender is not running, and no other antivirus is active"
 	case s.AntivirusEnabled != nil && !*s.AntivirusEnabled:
 		return "Microsoft Defender antivirus is disabled, and no other antivirus is active"
 	case passiveMode.MatchString(s.RunningMode):

@@ -5,10 +5,14 @@ import { Info, Lock, Power, ShieldAlert, ShieldCheck, ShieldQuestion } from "luc
 import { useEffect, useRef, useState } from "react";
 import { JobDrawer } from "@/components/jobs";
 import { DataTable, useList, type Column } from "@/components/table";
-import { Badge, Button, EmptyState, PageHeader, Tooltip, useFeedback } from "@/components/ui";
+import { Badge, Button, cx, EmptyState, PageHeader, Tooltip, useFeedback } from "@/components/ui";
 import { ScopeNote } from "@/layout/AppShell";
 import { api, type List } from "@/lib/api";
-import { defenderInactive, lockSource, otherProductProblems, protectionStates, showDefender, TAMPER_GUIDANCE, type AvFeature } from "@/lib/antivirus";
+import {
+  DEFENDER_SILENT, defenderInactive, lockSource, otherProductProblems, overdueReport, protectionStates, showDefender, TAMPER_GUIDANCE,
+  type AvFeature,
+} from "@/lib/antivirus";
+import { defenderSilent, protectionState } from "@/lib/antivirusFacts";
 import { fmtDateTime, plural } from "@/lib/format";
 import { useCan, useInvalidate, useScope } from "@/lib/scope";
 import { bulkAction, deviceAction, errorMessage } from "./actions";
@@ -26,11 +30,17 @@ const usesDefender = (r: AvRow) => showDefender(r.status, r.defender_managed);
 /** The antivirus products other than Defender that are on, for devices that do not use Defender. */
 const activeOthers = (r: AvRow) => (r.other_products ?? []).filter((o) => o.enabled !== false);
 
+/** Why the row's stored state does not count, or null. */
+const overdue = (r: AvRow) => overdueReport(r.av_report_overdue, r.av_reported_at);
+
 /** What is wrong with a device's protection, most serious first. Empty when everything is fine. */
 function problems(r: AvRow): string[] {
   const s = r.status;
   const out: string[] = [];
   if (r.active_threats > 0) out.push(`${r.active_threats} active ${r.active_threats === 1 ? "threat" : "threats"}`);
+  const old = overdue(r);
+  if (old) return [...out, old];
+  if (!s && defenderSilent(r.status_error, r.other_products)) return [...out, DEFENDER_SILENT];
   if (!s && !r.other_products?.length) return [...out, "No status reported"];
   if (!usesDefender(r)) return [...out, ...otherProductProblems(r.other_products)];
   if (!s) return out;
@@ -44,7 +54,7 @@ function problems(r: AvRow): string[] {
 
 /** The protections that are off on one device, each with "Turn on" when the agent can change it. */
 function OffProtections({ row, onTurnOn }: { row: AvRow; onTurnOn: ((features: AvFeature[]) => void) | null }) {
-  if (!row.status || !usesDefender(row)) return dash;
+  if (!row.status || row.av_report_overdue || !usesDefender(row)) return dash;
   const inactive = defenderInactive(row.status, row.other_products);
   if (inactive) {
     return (
@@ -139,8 +149,16 @@ function Protection() {
       key: "state", header: "", className: "w-8 pr-0",
       cell: (r) => {
         const p = problems(r);
-        if (!r.status && !r.active_threats) return <Tooltip content="No status reported"><ShieldQuestion className="size-4 text-ink-300" /></Tooltip>;
-        return p.length
+        const state = protectionState(r, p.length > 0);
+        if (state === "unknown") {
+          const old = overdue(r);
+          return (
+            <Tooltip content={old ? `Not known: ${old}` : "No status reported"}>
+              <ShieldQuestion className={cx("size-4", old && r.online ? "text-amber-500" : "text-ink-300")} />
+            </Tooltip>
+          );
+        }
+        return state === "problem"
           ? <Tooltip content={<ul>{p.map((x) => <li key={x}>{x}</li>)}</ul>}><ShieldAlert className="size-4 text-red-500" /></Tooltip>
           : <Tooltip content="Protected"><ShieldCheck className="size-4 text-emerald-500" /></Tooltip>;
       },
@@ -148,11 +166,14 @@ function Protection() {
     {
       key: "device_name", header: "Device",
       cell: (r) => {
-        const p = problems(r).filter((x) => !PROTECTION_PROBLEMS.has(x));
+        const old = overdue(r);
+        const p = problems(r).filter((x) => !PROTECTION_PROBLEMS.has(x) && x !== old);
         return (
           <div className="min-w-44">
             <DeviceWithClient id={r.id} clientId={r.client_id} name={r.device_name} online={r.online} tab="antivirus" clientName={scope.clientId ? null : r.client_name} />
             {p.length > 0 && <div className="pl-[18px] text-[12px] font-medium text-red-700">{p.join(" · ")}</div>}
+            {/* A device that is offline cannot report. */}
+            {old && <div className={cx("pl-[18px] text-[12px] font-medium", r.online ? "text-amber-800" : "text-ink-500")}>{old}</div>}
             {(r.isolation_desired || r.isolation_actual) && <div className="mt-1 pl-[18px]"><LockdownBadge desired={r.isolation_desired} actual={r.isolation_actual} /></div>}
           </div>
         );
@@ -173,6 +194,7 @@ function Protection() {
       help: "For Microsoft Defender, the age of the definitions: yellow after 3 days, red after 7. Other products report only whether they are up to date.",
       cell: (r) => {
         const s = r.status;
+        if (r.av_report_overdue) return dash;
         if (!usesDefender(r)) {
           const known = activeOthers(r).filter((o) => o.up_to_date !== undefined);
           if (!known.length) return dash;

@@ -263,12 +263,16 @@ func (a *agent) session(ctx context.Context, beat time.Duration) error {
 		a.sendInventory(ctx)
 		t := time.NewTicker(beat)
 		defer t.Stop()
+		inventory := time.NewTicker(time.Hour) // the default policy's interval; without it the antivirus report gets overdue
+		defer inventory.Stop()
 		for {
 			_ = a.send(ctx, a.heartbeat())
 			select {
 			case <-ctx.Done():
 				return
 			case <-t.C:
+			case <-inventory.C:
+				a.sendInventory(ctx)
 			}
 		}
 	}()
