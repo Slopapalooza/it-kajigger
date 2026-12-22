@@ -147,7 +147,9 @@ What happens today when the database goes back in time:
 
 The first-run page offers "Restore from a backup" beside creating the first administrator. It is open only while
 the server has no users and holds no clients, devices, or tickets; creating the first administrator is refused while
-a restore runs, and a restore is refused once an administrator exists.
+a restore runs, and a restore is refused once an administrator exists. Since 2026-12-22 it also asks for the server's
+setup code, stays closed after a restore whatever the backup holds, and refuses a backup without an active
+administrator (docs/self-update.md, section 11).
 
 - **The archive** comes from an upload or from the deployment folder's `backups/incoming/`. An upload goes in 4 MiB
   pieces (small enough for proxies that limit a request's size) into the update volume, one upload at a time: a new
@@ -242,6 +244,6 @@ checked in the demo preview, `docs/self-update.md`, `docs/api`, demo fixtures an
   until one is configured.
 - An archive is authenticated only by the master key, which a compromised server can read. Stage 4 must not trust an
   imported archive's recorded image for that reason: it starts only the image the deployment already runs.
-- Whoever reaches a new server's first-run page first can restore their own archive, as they could already create
-  the first administrator. They get no more: the image is not theirs, the upload is bounded by the free space and
+- Whoever has a new server's setup code can restore an archive on its first-run page, as they can create the first
+  administrator. They get no more: the image is not theirs, the upload is bounded by the free space and
   replaced by the next one, and nothing opens once an administrator exists.

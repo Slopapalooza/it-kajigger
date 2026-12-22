@@ -54,6 +54,8 @@ func main() {
 			os.Exit(releaseCommand(os.Args[2:]))
 		case "https": // "kajigger https off": undo a switch to https that locked administrators out (docs/https.md)
 			os.Exit(httpsCommand(os.Args[2:]))
+		case "setup-code": // show the code the first-run page asks for (docs/self-update.md, section 11)
+			os.Exit(setupCodeCommand(os.Args[2:]))
 		case "version":
 			fmt.Println(version.Version)
 			return
@@ -172,6 +174,8 @@ func run() error {
 
 	// After a restore from a backup, move what agents check against replays past the backup before serving them.
 	update.AfterRestore(ctx, a)
+	// A server without accounts gets its setup code, which goes to the log.
+	a.PrepareSetup(ctx)
 
 	// Background workers (scheduler, offline detection, expiry checks) stop when ctx is canceled.
 	if cfg.Workers {

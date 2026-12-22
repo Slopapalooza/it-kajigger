@@ -41,8 +41,14 @@ type Progress = {
 };
 type Choice = { upload?: string; incoming?: string; file: string; size: number; archive: ArchiveView };
 
-/** onRun hears when the page starts following a restore, and when it stops. */
-export function SetupRestore({ onRun }: { onRun?: (runId: string | null) => void }) {
+/** Whether the server refused a request because of its setup code. */
+export const setupCodeRefused = (e: unknown) => e instanceof ApiError && e.code === "setup_code";
+
+/** `code` is the setup code, which every request but the progress of a restore needs. onRun hears when the page starts
+ * following a restore, and when it stops; onCodeRefused hears when the server no longer takes the code. */
+export function SetupRestore({ code, onRun, onCodeRefused }: {
+  code: string; onRun?: (runId: string | null) => void; onCodeRefused: (e: unknown) => void;
+}) {
   const [runId, setRunId] = useState<string | null>(followedRestore);
   const set = (id: string | null) => {
     follow(id);
@@ -50,13 +56,13 @@ export function SetupRestore({ onRun }: { onRun?: (runId: string | null) => void
     onRun?.(id);
   };
   if (runId) return <RestoreProgress runId={runId} onBack={() => set(null)} />;
-  return <ChooseArchive onStarted={set} />;
+  return <ChooseArchive code={code} onStarted={set} onCodeRefused={onCodeRefused} />;
 }
 
 /** Sends a file in the pieces the server asks for. A dropped connection is tried again from where the server says
  * the upload ends; a refusal is not. */
-async function sendFile(file: File, chunk: number, onSent: (n: number) => void, signal: AbortSignal, onId: (id: string) => void) {
-  const { id, chunk_size } = await api.post<{ id: string; chunk_size: number }>("/setup/restore/uploads", { name: file.name, size: file.size });
+async function sendFile(file: File, setupCode: string, chunk: number, onSent: (n: number) => void, signal: AbortSignal, onId: (id: string) => void) {
+  const { id, chunk_size } = await api<{ id: string; chunk_size: number }>("/setup/restore/uploads", { method: "POST", body: { name: file.name, size: file.size }, setupCode });
   onId(id);
   const size = chunk_size || chunk;
   let sent = 0;
@@ -64,7 +70,7 @@ async function sendFile(file: File, chunk: number, onSent: (n: number) => void, 
     let answer: Piece | undefined;
     for (let attempt = 1; !answer; attempt++) {
       try {
-        answer = await api<Piece>(`/setup/restore/uploads/${id}`, { method: "PUT", raw: file.slice(sent, sent + size), query: { offset: sent }, signal });
+        answer = await api<Piece>(`/setup/restore/uploads/${id}`, { method: "PUT", raw: file.slice(sent, sent + size), query: { offset: sent }, signal, setupCode });
       } catch (e) {
         const retry = e instanceof ApiError && (e.status === 0 || e.status >= 500) && attempt < 5 && !signal.aborted;
         if (!retry) throw e;
@@ -77,8 +83,10 @@ async function sendFile(file: File, chunk: number, onSent: (n: number) => void, 
   }
 }
 
-function ChooseArchive({ onStarted }: { onStarted: (runId: string) => void }) {
-  const info = useQuery({ queryKey: ["setup-restore"], queryFn: () => api.get<Info>("/setup/restore"), refetchInterval: 15_000 });
+function ChooseArchive({ code: setupCode, onStarted, onCodeRefused }: {
+  code: string; onStarted: (runId: string) => void; onCodeRefused: (e: unknown) => void;
+}) {
+  const info = useQuery({ queryKey: ["setup-restore", setupCode], queryFn: () => api<Info>("/setup/restore", { setupCode }), refetchInterval: 15_000 });
   const [choice, setChoice] = useState<Choice | null>(null);
   const [sending, setSending] = useState<{ name: string; sent: number; size: number } | null>(null);
   const abort = useRef<AbortController | null>(null);
@@ -87,6 +95,10 @@ function ChooseArchive({ onStarted }: { onStarted: (runId: string) => void }) {
   const [error, setError] = useState<unknown>(null);
   const [busy, setBusy] = useState(false);
   useEffect(() => () => abort.current?.abort(), []);
+  const refused = setupCodeRefused(info.error) ? info.error : setupCodeRefused(error) ? error : null;
+  useEffect(() => {
+    if (refused) onCodeRefused(refused);
+  }, [refused]); // eslint-disable-line react-hooks/exhaustive-deps
 
   if (info.isLoading) return <Loading />;
   if (info.error || !info.data) return <ErrorNote error={info.error} />;
@@ -101,11 +113,11 @@ function ChooseArchive({ onStarted }: { onStarted: (runId: string) => void }) {
     setSending({ name: file.name, sent: 0, size: file.size });
     let id = "";
     try {
-      const res = await sendFile(file, d.chunk_size, (sent) => setSending({ name: file.name, sent, size: file.size }), ctl.signal, (i) => (id = i));
+      const res = await sendFile(file, setupCode, d.chunk_size, (sent) => setSending({ name: file.name, sent, size: file.size }), ctl.signal, (i) => (id = i));
       setChoice({ upload: res.id, file: file.name, size: file.size, archive: res.archive });
     } catch (e) {
       if ((e as Error).name !== "AbortError") setError(e);
-      if (id) void api(`/setup/restore/uploads/${id}`, { method: "DELETE" }).catch(() => undefined);
+      if (id) void api(`/setup/restore/uploads/${id}`, { method: "DELETE", setupCode }).catch(() => undefined);
     } finally {
       setSending(null);
       abort.current = null;
@@ -118,7 +130,7 @@ function ChooseArchive({ onStarted }: { onStarted: (runId: string) => void }) {
     setError(null);
     try {
       const where = choice.upload ? { upload: choice.upload } : { incoming: choice.incoming };
-      const res = await api.post<{ run_id: string }>("/setup/restore", { ...where, master_key: key });
+      const res = await api<{ run_id: string }>("/setup/restore", { method: "POST", body: { ...where, master_key: key }, setupCode });
       onStarted(res.run_id);
     } catch (e) {
       setError(e);
@@ -128,7 +140,7 @@ function ChooseArchive({ onStarted }: { onStarted: (runId: string) => void }) {
   };
 
   const reset = () => {
-    if (choice?.upload) void api(`/setup/restore/uploads/${choice.upload}`, { method: "DELETE" }).catch(() => undefined);
+    if (choice?.upload) void api(`/setup/restore/uploads/${choice.upload}`, { method: "DELETE", setupCode }).catch(() => undefined);
     setChoice(null);
     setKey("");
     setError(null);

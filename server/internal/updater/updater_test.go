@@ -39,6 +39,8 @@ type fakeDocker struct {
 	failNextUp bool
 	// rows is what the first-run emptiness check counts in users, clients, devices, and tickets ("0" unless set).
 	rows string
+	// admins is how many active administrators the restored database has ("1" unless set).
+	admins string
 }
 
 func (f *fakeDocker) record(s string) {
@@ -90,6 +92,12 @@ func (f *fakeDocker) Run(_ context.Context, _ []string, stdin io.Reader, stdout 
 				}
 			case strings.Contains(script, "key = 'maintenance'"):
 				fmt.Fprintln(stdout, nonEmpty(maint, "0"))
+			case strings.Contains(script, "from users u join roles r"):
+				f.mu.Lock()
+				admins := f.admins
+				f.mu.Unlock()
+				f.record("administrators counted")
+				fmt.Fprintln(stdout, nonEmpty(admins, "1"))
 			case strings.Contains(script, "from users"):
 				f.mu.Lock()
 				rows := f.rows
@@ -124,6 +132,11 @@ func (f *fakeDocker) Run(_ context.Context, _ []string, stdin io.Reader, stdout 
 			}
 			if key, _ := readEnv(filepath.Join(f.deployDir, ".env"), masterKeyName); key != "" {
 				f.record("started with key " + key[:4])
+			}
+			if closed, _ := release.Exists(f.updateDir, release.SetupDoneFile); closed {
+				f.record("started with the first-run page closed")
+			} else {
+				f.record("started with the first-run page open")
 			}
 			f.mu.Lock()
 			failOnce := f.failNextUp

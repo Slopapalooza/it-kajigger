@@ -35,6 +35,9 @@ type App struct {
 
 	// The saved server address (address.go); nil or "" means KAJIGGER_PUBLIC_URL.
 	address atomic.Pointer[string]
+
+	// The setup code of the first-run page (setup.go).
+	setup setupGate
 }
 
 // Audit records a technician action. Failures are logged, never returned, so they cannot break the request.

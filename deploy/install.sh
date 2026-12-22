@@ -68,6 +68,7 @@ EXISTING=0 TAG="" IMAGE_LINE="" UPDATER_LINE="" GENERATED_KEY=0
 MEM_KB=0 NEXT_N=1
 # Secrets typed in or generated during the run. Kept in variables only, never in arguments of other programs.
 ADMIN_PW="" NETBOX_TOKEN=""
+FIRST_RUN="" SETUP_CODE="" # the server's first-run page (read_first_run)
 API_BASE="" API_CODE="" SESSION=0 ADMIN_DONE=0 LE_DONE=0 LE_SAVED=0 REMOTE_DONE=0 NETBOX_DONE="" NETBOX_CONNECTED=0
 NB_PASSWORD="" NB_KEY="" NB_TOKEN="" REMOTE_SUM=""
 
@@ -1856,16 +1857,58 @@ api_error() {
 	printf '%s' "${e:-HTTP ${API_CODE:-error, no answer}}"
 }
 
+# setup_code [--reopen]: prints the setup code the server's first-run page asks for. The command writes only the code to
+# standard output; what it says besides goes to the log.
+setup_code() {
+	local out
+	out=$(dc exec -T kajigger /app/kajigger setup-code "$@" </dev/null 2>>"$LOG" || true)
+	grep -oE '^[2-9A-HJ-NP-Z]{4}(-[2-9A-HJ-NP-Z]{4}){2}' <<<"$out" | head -n1 || true
+}
+
+# read_first_run: asks the server about its first-run page. FIRST_RUN is
+#   code    the page waits for someone with the setup code (in SETUP_CODE; empty when it could not be read)
+#   open    the page waits for anyone: a version from before the setup code
+#   closed  the server has no accounts, but it was set up before
+#   done    the server has accounts
+#   ""      the server did not say
+read_first_run() {
+	local st
+	FIRST_RUN="" SETUP_CODE=""
+	st=$(curl -sS --max-time 10 "$(api_base)/api/v1/auth/status" 2>>"$LOG" || true)
+	if contains "$st" '"setup_closed":[[:space:]]*true'; then
+		FIRST_RUN=closed
+		# On a new install the database is new (check_other_installs), so the record is an earlier installation's, whose
+		# update volume was left on this host.
+		if ((EXISTING == 0)); then
+			SETUP_CODE=$(setup_code --reopen)
+			if [[ -n $SETUP_CODE ]]; then FIRST_RUN=code; fi
+		fi
+	elif contains "$st" '"setup_code_required":[[:space:]]*true'; then
+		FIRST_RUN=code
+		SETUP_CODE=$(setup_code)
+	elif contains "$st" '"needs_setup":[[:space:]]*true'; then
+		FIRST_RUN=open
+	elif contains "$st" '"needs_setup":[[:space:]]*false'; then
+		FIRST_RUN="done"
+	fi
+}
+
 create_admin() {
-	local cookie
+	local cookie args=()
 	API_BASE=$(api_base)
+	read_first_run
+	if [[ -n $SETUP_CODE ]]; then
+		printf 'X-Setup-Code: %s\n' "$SETUP_CODE" >"$TMP/setup.code"
+		args=(-H "@$TMP/setup.code")
+	fi
 	N=$ADMIN_NAME E=$ADMIN_EMAIL P=$ADMIN_PW C=$COMPANY M=${MODE:-msp} \
 		jq -n '{name: env.N, email: env.E, password: env.P, company: env.C, mode: env.M}' >"$TMP/setup.json"
 	ADMIN_PW=""
 	API_CODE=$(curl -sS --max-time 60 -D "$TMP/setup.hdr" -o "$TMP/api.out" -w '%{http_code}' -X POST \
-		-H 'X-Requested-With: kajigger' -H 'Content-Type: application/json' --data-binary "@$TMP/setup.json" \
-		"$API_BASE/api/v1/auth/setup" 2>>"$LOG" || true)
-	rm -f "$TMP/setup.json"
+		-H 'X-Requested-With: kajigger' -H 'Content-Type: application/json' "${args[@]}" \
+		--data-binary "@$TMP/setup.json" "$API_BASE/api/v1/auth/setup" 2>>"$LOG" || true)
+	rm -f "$TMP/setup.json" "$TMP/setup.code"
+	SETUP_CODE=""
 	log "API POST /api/v1/auth/setup: ${API_CODE:-no answer}"
 	if [[ $API_CODE == 409 ]]; then
 		rm -f "$TMP/setup.hdr"
@@ -2456,9 +2499,38 @@ next_item() { # next_item LINE...: a numbered item of the summary's "Next" list
 	NEXT_N=$((NEXT_N + 1))
 }
 
+# first_run_item: the summary's item about the first-run page while nobody has set the server up. The code is printed
+# like the master key: not into the log, and only to a terminal.
+first_run_item() {
+	local what="create the first administrator" cmd="cd $DIR && docker compose exec kajigger /app/kajigger setup-code"
+	if [[ -n $MASTER_KEY_FILE ]]; then what="restore the old server's backup (Restore a backup)"; fi
+	case $FIRST_RUN in
+	"done") return 0 ;;
+	open)
+		next_item "Open $PUBLIC_URL now and $what. Until someone" \
+			"does, anyone who reaches that page can."
+		;;
+	closed)
+		next_item "This server was set up before, but it has no accounts now, so nobody can sign in. This says how to" \
+			"open its first-run page again: $cmd"
+		;;
+	*)
+		if [[ -n $SETUP_CODE && -t 1 ]]; then
+			next_item "Open $PUBLIC_URL and $what. The page asks for" \
+				"this server's setup code: ${BOLD}$SETUP_CODE${RESET}" \
+				"To see the code again: $cmd"
+		else
+			next_item "Open $PUBLIC_URL and $what. The page asks for" \
+				"this server's setup code. To see it: $cmd"
+		fi
+		;;
+	esac
+}
+
 summary() {
 	local c item
 	NEXT_N=1
+	read_first_run
 	if ((EXISTING)); then
 		step "IT-Kajigger $VERSION is running"
 		if ((${#CHANGES[@]} == 0)); then
@@ -2469,6 +2541,10 @@ summary() {
 		info "" "Address:   $PUBLIC_URL" "Settings:  $DIR/.env (readable by root only)" "Log:       $LOG" "" \
 			"Updates:   Administration > Server updates installs new releases, after a backup."
 		for item in "${DONE_LATER[@]}"; do info "Left to do: $item"; done
+		if [[ -n $FIRST_RUN && $FIRST_RUN != "done" ]]; then
+			printf '\n    Next:\n'
+			first_run_item
+		fi
 		show_secrets
 		return 0
 	fi
@@ -2489,15 +2565,7 @@ summary() {
 		info "NetBox:    connected to $NETBOX_URL."
 	fi
 	printf '\n    Next:\n'
-	if ((ADMIN_DONE == 0)); then
-		if [[ -n $MASTER_KEY_FILE ]]; then
-			next_item "Open $PUBLIC_URL now and restore the old server's backup (Restore a backup). Until someone" \
-				"restores it or creates an administrator, anyone who reaches that page can."
-		else
-			next_item "Open $PUBLIC_URL now and create the first administrator. Until someone does, anyone who" \
-				"reaches that page can."
-		fi
-	fi
+	if ((ADMIN_DONE == 0)); then first_run_item; fi
 	case $HTTPS_MODE in
 	builtin)
 		if ((LE_SAVED && LE_DONE == 0)); then

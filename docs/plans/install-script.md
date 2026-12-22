@@ -24,8 +24,8 @@ is built and tested in containers and on a lab VM (11.8).** Written against `mai
    the public URL, and the ports for the HTTPS choice (section 6).
 6. Offers to open the server's ports in ufw or firewalld, and handles SELinux (section 7).
 7. Pulls the images, starts the stack, and waits until the server answers `/healthz`.
-8. Shows the URL to open, says to create the first administrator right away, shows the master key once with a plain
-   warning, and says where `.env` is and how updates work.
+8. Shows the URL to open and the setup code its first-run page asks for (docs/self-update.md, section 11), shows the
+   master key once with a plain warning, and says where `.env` is and how updates work.
 
 It asks for what it cannot guess: the host name or URL, and how HTTPS is handled. Everything has a flag, so
 `--yes` with `--host` installs without a question.
@@ -273,11 +273,12 @@ asks for (name, email, password typed twice without echo, company name, one orga
 the server's own first-run API on `127.0.0.1`. It uses that session for the steps below, through the API the
 Administration pages use, so the server's own checks apply, and signs out at the end.
 
-This also closes the first-run page at once. Today it stays open to whoever reaches it first until someone creates the
-administrator.
+This also closes the first-run page at once. Until someone creates the administrator, that page asks for the server's
+setup code (docs/self-update.md, section 11): the script reads it with `kajigger setup-code`, sends it along, and shows
+it in the summary when no administrator was created.
 
-- The password and the session cookie go to `curl` through files in the script's private temporary folder, never on a
-  command line, in the log, or on screen.
+- The password, the setup code, and the session cookie go to `curl` through files in the script's private temporary
+  folder, never on a command line or in the log. Only the setup code is ever shown, in the summary on a terminal.
 - Not offered with `--master-key-file` (a restore): an administrator closes the first-run page's "Restore a backup".
 - Unattended: `--admin-name`, `--admin-email`, `--admin-password-file`, `--company`, `--mode single|msp`.
 - Declined: the script still does the host parts (containers, firewall) and the summary lists what to enter in
@@ -336,7 +337,7 @@ Three answers: connect an existing NetBox, install one on this host, or not now.
 
 Asked:
 
-- **The first administrator** (11.1): needed for the rest, and it closes the open first-run page.
+- **The first administrator** (11.1): needed for the rest, and it closes the first-run page.
 - **Automatic security updates for the host:** `unattended-upgrades` on Debian and Ubuntu, `dnf-automatic` with
   security updates only on the RHEL family. Default yes. Docker's repositories publish no security advisories, so
   Docker is not upgraded behind the server's back.
