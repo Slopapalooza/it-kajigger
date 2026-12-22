@@ -17,6 +17,7 @@ type UnbilledTicket = {
   ticket_id: number | null; number: number | null; subject: string; client_id: number; client_name: string; status: string | null; resolved: boolean;
   entry_ids: number[]; work_types: { work_type_id: number | null; name: string | null; minutes: number; hours: string; rate: string; amount: string }[];
   minutes: number; hours: number; hourly_rate: number | null; rate: number; amount: number;
+  bill_by_hand: boolean; // automatic billing leaves (some of) it out
 };
 type ClientRollup = {
   client_id: number; client_name: string; tickets: number; minutes: number; hours: number; rate: number; time_amount: number;
@@ -204,6 +205,7 @@ function ClientSection({ rollup, tickets, materials, currency, canWrite, resolve
                     <td className="max-w-0 px-3 py-2.5">
                       <Link to={href} className={cx("block truncate hover:text-brand-700", on ? "text-ink-900" : "text-ink-400")}>{t.subject}</Link>
                       {t.work_types.length > 1 || (t.work_types[0] && Number(t.work_types[0].rate) !== Number(t.rate)) ? <span className="block truncate text-[12px] text-ink-500">{types}</span> : null}
+                      {t.bill_by_hand && <span className="block text-[12px] text-amber-700">An ended agreement covered this labor by mistake. Automatic billing leaves it out; bill it here if the client owes it.</span>}
                     </td>
                     <td className="px-3 py-2.5">{t.status ? <StatusBadge value={t.status} tones={ticketStatusTone} /> : null}</td>
                     <td className="px-3 py-2.5 text-right whitespace-nowrap tabular-nums">{fmtMinutes(t.minutes)}</td>

@@ -674,7 +674,7 @@ function unbilled(clientId: number | null, resolvedOnly: boolean) {
       status: t?.status ?? null, resolved: !!t && ["resolved", "closed"].includes(t.status), minutes, hours: Math.round(hours * 100) / 100,
       hourly_rate: rateOf(clientId), rate: hours ? Math.round((money(amount) / hours) * 100) / 100 : 0, amount: money(amount),
       last_worked_at: gs.flatMap((g) => g.entries).map((e) => e.started_at).sort().pop() ?? null,
-      entry_ids: gs.flatMap((g) => g.entries.map((e) => e.id)).sort((a, b) => a - b),
+      entry_ids: gs.flatMap((g) => g.entries.map((e) => e.id)).sort((a, b) => a - b), bill_by_hand: false,
       work_types: parts.map((p) => ({ ...p, hours: p.hours.toFixed(2), rate: p.rate.toFixed(2), amount: money(p.amount).toFixed(2) })),
     };
   });

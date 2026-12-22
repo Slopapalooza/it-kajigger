@@ -66,6 +66,8 @@ function AgreementEditor({ open, onClose, agreement, clientId, onSaved }: { open
   const savedMethod = client.data?.autopay_method ?? null;
   const mailReady = useBillingSettings().data?.mail_configured;
   const set = (p: Partial<Form>) => setForm({ ...form, ...p });
+  // An agreement made active again goes on without the end date that has come.
+  const setStatus = (status: Form["status"]) => set({ status, ...(form.status === "ended" && status === "active" && form.ends_on && form.ends_on <= todayInput() ? { ends_on: "" } : {}) });
   const setItem = (i: number, p: Partial<Item>) => set({ items: form.items.map((it, j) => (j === i ? { ...it, ...p } : it)) });
   const submit = async (e: FormEvent) => {
     e.preventDefault();
@@ -99,8 +101,8 @@ function AgreementEditor({ open, onClose, agreement, clientId, onSaved }: { open
         <div className="grid gap-3.5 sm:grid-cols-2">
           <Field label="Client" required><ClientSelect value={form.client_id} onChange={(v) => set({ client_id: v })} disabled={!!agreement} /></Field>
           <Field label="Name" required><Input value={form.name} onChange={(e) => set({ name: e.target.value })} /></Field>
-          <Field label="Status" help="Only active agreements are billed and cover labor. Draft is for one still being set up; Ended stops billing for good.">
-            <Select value={form.status} onChange={(e) => set({ status: e.target.value as Form["status"] })}>
+          <Field label="Status" help="Only active agreements are billed. Draft is for one still being set up. Ended stops billing for good; labor through the end date stays covered, and later labor is billed by the hour.">
+            <Select value={form.status} onChange={(e) => setStatus(e.target.value as Form["status"])}>
               <option value="active">Active</option><option value="draft">Draft (not billed)</option><option value="ended">Ended</option>
             </Select>
           </Field>
@@ -110,7 +112,7 @@ function AgreementEditor({ open, onClose, agreement, clientId, onSaved }: { open
             </Select>
           </Field>
           <Field label="Starts"><Input type="date" value={form.starts_on} onChange={(e) => set({ starts_on: e.target.value })} /></Field>
-          <Field label="Ends" help="Leave empty to keep billing until you end the agreement."><Input type="date" value={form.ends_on} onChange={(e) => set({ ends_on: e.target.value })} /></Field>
+          <Field label="Ends" help="Leave empty to keep billing until you end the agreement. Ending it without a date ends it today."><Input type="date" value={form.ends_on} onChange={(e) => set({ ends_on: e.target.value })} /></Field>
           {agreement && <Field label="Next invoice" help="The date the next period's invoice is created. Change it to skip or repeat a period."><Input type="date" value={form.next_bill_on} onChange={(e) => set({ next_bill_on: e.target.value })} /></Field>}
         </div>
 

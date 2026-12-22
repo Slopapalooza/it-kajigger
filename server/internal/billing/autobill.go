@@ -53,7 +53,7 @@ func (m *module) listUnbilled(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	// Covered time must be current before it is left out.
-	covRows, err := m.a.DB.Query(ctx, `select distinct client_id from agreements where covers_time and status <> 'draft' and ($1 = 0 or client_id = $1)`, cid)
+	covRows, err := m.a.DB.Query(ctx, `select distinct client_id from agreements where ((covers_time and status <> 'draft') or release_labor) and ($1 = 0 or client_id = $1)`, cid)
 	if err != nil {
 		return err
 	}
@@ -107,6 +107,7 @@ type sweepOpts struct {
 	TimeEntryIDs    []int64 // limit time to these entries
 	MaterialIDs     []int64 // limit materials to these; a hand-picked material is billed whatever its status
 	Status          string  // status of the new invoice: draft or sent
+	Automatic       bool    // on the client's schedule: leaves out time kept for billing by hand
 }
 
 type sweepResult struct {
@@ -145,7 +146,7 @@ func (m *module) sweep(ctx context.Context, tx pgx.Tx, s Settings, clientID int6
 			return res, err
 		}
 		groups, err := unbilledGroups(ctx, tx, s, groupFilter{ClientID: clientID, TicketIDs: o.TicketIDs, EntryIDs: o.TimeEntryIDs,
-			ResolvedOnly: o.ResolvedOnly, Lock: true})
+			ResolvedOnly: o.ResolvedOnly, Automatic: o.Automatic, Lock: true})
 		if err != nil {
 			return res, err
 		}
@@ -585,7 +586,7 @@ func (m *module) autoBill(ctx context.Context, clientID int64) (sweepResult, err
 		var frequency string
 		var due time.Time
 		var anchorDay *int
-		o := sweepOpts{}
+		o := sweepOpts{Automatic: true}
 		if err := tx.QueryRow(ctx, `select name, auto_bill, auto_bill_time, auto_bill_materials, auto_bill_resolved_only, auto_bill_send, auto_bill_autopay, auto_bill_next,
 				auto_bill_anchor_day
 			from clients where id = $1 and archived_at is null and auto_bill <> 'off' and auto_bill_next <= current_date for update`, clientID).
@@ -664,7 +665,7 @@ func (m *module) timeRows(ctx context.Context, groups []timeGroup) ([]map[string
 		row := rows[k]
 		if row == nil {
 			row = map[string]any{"ticket_id": g.TicketID, "client_id": g.ClientID, "minutes": int64(0), "hours": 0.0, "amount": 0.0,
-				"entry_ids": []int64{}, "work_types": []map[string]any{}, "last_worked_at": g.LastWorkedAt}
+				"entry_ids": []int64{}, "work_types": []map[string]any{}, "last_worked_at": g.LastWorkedAt, "bill_by_hand": false}
 			rows[k] = row
 			order = append(order, k)
 			if g.TicketID != nil {
@@ -679,6 +680,9 @@ func (m *module) timeRows(ctx context.Context, groups []timeGroup) ([]map[string
 		row["entry_ids"] = append(row["entry_ids"].([]int64), g.EntryIDs...)
 		row["work_types"] = append(row["work_types"].([]map[string]any), map[string]any{"work_type_id": g.WorkTypeID, "name": g.WorkType,
 			"minutes": g.Minutes, "hours": g.Hours, "rate": g.Rate, "amount": g.Amount})
+		if g.ByHand {
+			row["bill_by_hand"] = true
+		}
 		if g.LastWorkedAt > row["last_worked_at"].(string) {
 			row["last_worked_at"] = g.LastWorkedAt
 		}

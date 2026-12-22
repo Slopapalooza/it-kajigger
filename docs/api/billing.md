@@ -198,8 +198,8 @@ takes back what the remaining lines billed (409 if some of it was billed elsewhe
 
 - `items`: one row per ticket with unbilled time, or per client for time without a ticket (`ticket_id` and `number`
   null): `ticket_id, number, subject, client_id, client_name, status, resolved, minutes, hours, rate` (the average
-  when work types differ), `amount, last_worked_at, entry_ids[], work_types: [{work_type_id, name, minutes, hours,
-  rate, amount}]`.
+  when work types differ), `amount, last_worked_at, entry_ids[], bill_by_hand` (automatic billing leaves some of it out;
+  see Agreements), `work_types: [{work_type_id, name, minutes, hours, rate, amount}]`.
 - `materials`: unbilled billable materials (the material row above) plus `ready` (its status makes it ready to bill
   under `materials_bill_on`).
 - `clients`: a roll-up per client: `client_id, client_name, tickets, minutes, hours, rate, time_amount, materials,
@@ -289,6 +289,16 @@ is covered: it carries `time_entries.agreement_id` and is left out of time and m
 billable (overage). Coverage is recalculated for the current and previous period when an agreement is saved, before
 a sweep, when the unbilled list is read, and by the worker; older time keeps its coverage. Recalculations for one
 client take turns, and time that has been invoiced is never marked covered.
+
+An active agreement covers time from `starts_on`, and an ended one through `ends_on`. Setting `status` to `ended` without
+an end date sets `ends_on` to today in the company's time zone; saving it again keeps that day. One that is ended before it
+starts gets no end date and covers nothing. Setting `status` back to `active` clears an end date that has come, unless the
+request gives one.
+
+Agreements that were ended without an end date before this was recorded get the day of their last change when the server
+is updated. Unbilled time after that day that still counted as covered goes to another agreement that covers it, or back to
+the unbilled list with `bill_by_hand`: automatic billing leaves it out, and a technician reviews and bills it. A
+`billing.labor_released` warning activity names the agreement and the time. Invoices are not changed.
 
 | Method | Path | Notes |
 |---|---|---|
