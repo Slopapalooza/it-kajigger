@@ -4,12 +4,13 @@ import type { Policy } from "./types";
 
 export const DEVICE_FILTER_KEYS = [
   "role", "health", "online", "approval", "os", "policy_id", "folder_id", "tag", "software", "missing_software", "patch", "group_id", "reboot_pending", "isolated",
-  "maintenance", "virtual", "threats", "alerts", "patches_pending", "patches_failed",
+  "maintenance", "virtual", "threats", "alerts", "patches_pending", "patches_failed", "claims",
 ] as const;
 
 export const BOOLEAN_FILTERS: [string, string][] = [
   ["reboot_pending", "Restart pending"], ["isolated", "In lockdown"], ["maintenance", "In maintenance"], ["threats", "Active threats"],
   ["alerts", "Open alerts"], ["patches_pending", "Pending updates"], ["patches_failed", "Failed updates"], ["virtual", "Virtual machine"],
+  ["claims", "Computer to confirm"],
 ];
 export const TEXT_FILTERS: Record<string, string> = {
   os: "OS", software: "Has software", missing_software: "Missing software", tag: "Tag", patch: "Needs update", group_id: "Group", q: "Search",

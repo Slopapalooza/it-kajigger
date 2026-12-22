@@ -39,6 +39,8 @@ export type Device = {
   remote?: RemoteState | null;
   /** True when a remote control session can be started right now. */
   remote_ready?: boolean;
+  /** Computers that enrolled as this device without proving it and wait for a decision (`claims` on the device detail). */
+  claims_waiting?: number;
   /** Volumes not monitored on this device (see `volume_exclusions` on the device detail); null when none. */
   unmonitored_volumes?: string[] | null;
 };
@@ -81,7 +83,19 @@ export type DeviceDetail = Device & {
   connected_since?: string | null; effective_policy?: { id: number | null; name: string; policies: number; agent_version: number } | null;
   /** "Client › Folder › Subfolder". */ folder_path?: string; netbox_url?: string | null;
   agent_update?: import("./agentUpdates").DeviceAgentUpdate | null; policy_overrides?: Record<string, any> | null;
-  volume_exclusions?: VolumeExclusion[] | null;
+  volume_exclusions?: VolumeExclusion[] | null; claims?: DeviceClaim[] | null;
+};
+
+/** One thing a waiting computer said about itself, beside what the server knows about the device. */
+export type ClaimFact = {
+  field: "hostname" | "serial" | "model" | "os" | "domain" | "address"; known: string; claimed: string; match: "same" | "different" | "unknown";
+};
+/** A computer whose agent enrolled as this device without proving that it holds the device's key. */
+export type DeviceClaim = {
+  id: number; hostname: string; address: string; agent_version: string; created_at: string; last_seen_at: string; connected: boolean;
+  /** It proved a key the device had until then. */ held_key_until: string | null;
+  /** Its host name is another one, so it can become a device of its own. */ can_separate: boolean;
+  facts: ClaimFact[] | null;
 };
 
 export type Alert = {

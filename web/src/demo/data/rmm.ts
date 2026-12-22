@@ -9,6 +9,7 @@
 import { AGENT_PREVIOUS, AGENT_VERSION, REMOTE_VERSION, clients, detectedType, deviceChassis, devices, users, type DemoDevice, type DemoDeviceType } from "./base";
 import { saveValues, savedDeviceValues } from "./fields";
 import { DemoError, day, daysAgo, find, get, hoursAgo, iso, list, minutesAgo, newId, notSaved, on, unavailable, type Ctx } from "../server";
+import type { DeviceClaim } from "@/pages/rmm/types";
 
 // ---------------------------------------------------------------- helpers
 
@@ -788,6 +789,9 @@ export const alerts: AlertRow[] = [
   alert(HVD_LT202, "av_health", "cond:av-health", "major", "Antivirus protection is off", "Real-time protection is turned off", hoursAgo(3)),
   alert(HVD_APP01, "memory", "cond:memory-high", "moderate", "Memory above 90%", "Memory usage is 91% (threshold 90%) for 15 minutes", minutesAgo(95)),
   alert(HVD_APP01, "cpu", "cond:cpu-high", "moderate", "CPU above 85%", "CPU usage is 87% (threshold 85%) for 15 minutes", minutesAgo(70)),
+  alert(BWL_WS102, "enroll_claim", "enroll_claim", "moderate", "A computer wants to connect as this device",
+    `An agent enrolled as this device but did not prove that it holds the device's key. That is normal after the agent was reinstalled or Windows was reset. It gets nothing until a technician accepts or rejects it on the device's page, and the device is unchanged.\n${BWL_WS102.hostname} from ${BWL_WS102.public_ip}. Same: host name, serial number, model, Windows version, internet address. Different: domain (WORKGROUP, was ${BWL_WS102.domain}).`,
+    minutesAgo(48)),
   alert(SRA_LT201, "threat", "threat", "critical", "Active threat: Trojan:Win32/Wacatac.H!ml", "Microsoft Defender reports threats that have not been remediated.", minutesAgo(40)),
 ];
 
@@ -1349,13 +1353,30 @@ function detail(d: DemoDevice) {
     open_tickets: 0, credential_count: 0, connected: d.online, safe_mode: false, connected_since: d.online ? hoursAgo(2 + (d.id % 7) * 3) : null,
     effective_policy: { id: pol.policy_id, name: pol.policy_name, policies: applied.length, agent_version: 3 },
     folder_path: folderPath(d), netbox_url: null, agent_update: agentUpdate(d), policy_overrides: overrides[d.id] ?? null,
-    unmonitored_volumes: unmonitoredVolumes(d), volume_exclusions: exclusionsOf(d),
+    unmonitored_volumes: unmonitoredVolumes(d), volume_exclusions: exclusionsOf(d), claims: claimsOf(d),
   };
 }
 const listRow = (d: DemoDevice) => {
   const { trait: _trait, ...row } = d;
   return { ...row, unmonitored_volumes: unmonitoredVolumes(d) };
 };
+
+// One computer was reset and its agent installed again; it waits to be accepted as the device it was.
+const claims: { deviceId: number; claim: DeviceClaim }[] = [BWL_WS102].map((d) => ({
+  deviceId: d.id,
+  claim: {
+    id: 71, hostname: d.hostname, address: d.public_ip, agent_version: AGENT_VERSION, created_at: minutesAgo(48), last_seen_at: minutesAgo(0), connected: true,
+    held_key_until: null, can_separate: false,
+    facts: [
+      { field: "hostname", known: d.hostname, claimed: d.hostname, match: "same" }, { field: "serial", known: d.serial, claimed: d.serial, match: "same" },
+      { field: "model", known: `${d.manufacturer} ${d.model}`, claimed: `${d.manufacturer} ${d.model}`, match: "same" },
+      { field: "os", known: `${d.os_name} ${d.os_version}`, claimed: `${d.os_name} ${d.os_version}`, match: "same" },
+      { field: "domain", known: d.domain, claimed: "WORKGROUP", match: "different" }, { field: "address", known: d.public_ip, claimed: d.public_ip, match: "same" },
+    ],
+  },
+}));
+const claimsOf = (d: DemoDevice) => claims.filter((c) => c.deviceId === d.id).map((c) => c.claim);
+for (const c of claims) devById(c.deviceId)!.claims_waiting = 1;
 
 /** 24-hour (or 1-hour, 7-day) performance samples. */
 function metricSeries(d: DemoDevice, hours: number) {
@@ -1522,7 +1543,8 @@ function matchesDeviceFilters(d: DemoDevice, get: (k: string) => string | null):
   if (text && ![d.hostname, d.display_name, d.last_user, d.serial, d.os_name, d.client_name, ...d.local_ips].some((v) => (v ?? "").toLowerCase().includes(text))) return false;
   return bool("online", d.online) && bool("reboot_pending", d.reboot_pending) && bool("isolated", d.isolation_desired || d.isolation_actual)
     && bool("maintenance", d.in_maintenance) && bool("virtual", d.is_virtual) && bool("threats", d.active_threats > 0) && bool("alerts", d.open_alerts > 0)
-    && bool("patches_pending", d.patch_summary.pending > 0) && bool("patches_failed", d.patch_summary.failed > 0);
+    && bool("patches_pending", d.patch_summary.pending > 0) && bool("patches_failed", d.patch_summary.failed > 0)
+    && bool("claims", d.claims_waiting > 0);
 }
 function deviceList(ctx: Ctx) {
   const q = ctx.query;
@@ -1781,6 +1803,19 @@ export function register() {
     }
     d.device_type_detected = detectedType(d.is_virtual, d.role, d.model, deviceChassis(d.id));
     d.device_type = d.type_override ?? d.device_type_detected;
+    return detail(d);
+  });
+  // The decision about a waiting computer, kept until the page reloads.
+  on("POST", "/rmm/devices/:id/claims/:cid/:decision", (c) => {
+    const d = find(devices, c.params.id!, "device");
+    const at = claims.findIndex((x) => x.deviceId === d.id && String(x.claim.id) === c.params.cid);
+    if (at < 0) throw new DemoError(409, "this computer does not wait for a decision any more; reload the page", "conflict");
+    claims.splice(at, 1);
+    d.claims_waiting = claimsOf(d).length;
+    for (const a of alerts) {
+      if (a.device_id === d.id && a.condition_key === "enroll_claim" && a.status !== "resolved") Object.assign(a, { status: "resolved", resolved_at: new Date().toISOString() });
+    }
+    d.open_alerts = alerts.filter((a) => a.device_id === d.id && a.status !== "resolved").length;
     return detail(d);
   });
   get("/rmm/devices/:id/metrics", (c) => metricSeries(find(devices, c.params.id!, "device"), Math.min(168, Math.max(1, Number(c.query.get("hours") || 24)))));
