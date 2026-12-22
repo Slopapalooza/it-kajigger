@@ -85,7 +85,7 @@ func TestBrowserSettings(t *testing.T) {
 	}
 	bad := map[string]string{
 		`{"browsers": [], "policies": [{"name": "A", "value": 1}]}`:                                                                  "settings.browsers",
-		`{"browsers": ["firefox"], "policies": [{"name": "A", "value": 1}]}`:                                                         "chrome or edge",
+		`{"browsers": ["firefox"], "policies": [{"name": "A", "value": 1}]}`:                                                         "chrome, edge, or brave",
 		`{"browsers": ["chrome", "chrome"], "policies": [{"name": "A", "value": 1}]}`:                                                "twice",
 		`{"browsers": ["chrome"], "policies": []}`:                                                                                   "at least one",
 		`{"browsers": ["chrome"], "policies": [{"name": "1A", "value": 1}]}`:                                                         "policy name",
@@ -264,7 +264,7 @@ func TestConfigurationParts(t *testing.T) {
 		`[{"type": "printer", "settings": {}}]`: "parts[0].type must be one of",
 		`[{"type": "taskbar"}]`:                 "parts[0].settings: required",
 		`[{"type": "wifi", "settings": {"ssid": "x", "security": "wpa2_personal"}}]`:                                    "parts[0].secrets.password",
-		`[{"id": 8}, {"type": "browser", "settings": {"browsers": ["edge"], "policies": [{"name": "B", "value": 1}]}}]`: "parts[0] and parts[1] are both Chrome and Edge",
+		`[{"id": 8}, {"type": "browser", "settings": {"browsers": ["edge"], "policies": [{"name": "B", "value": 1}]}}]`: "parts[0] and parts[1] are both Chrome, Edge, and Brave",
 		`[{"id": 7}, {"type": "wifi", "settings": {"ssid": "OFFICE", "security": "open"}}]`:                             "parts[0] (Office) and parts[1] (OFFICE) both set wifi:office",
 		`[{"id": 7, "secrets": {"pin": "1"}}]`:                                                                          "parts[0].secrets.pin",
 	}

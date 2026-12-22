@@ -6,7 +6,7 @@ use std::io;
 
 use serde_json::{json, Value};
 
-use kajigger_common::configs::{parse_section, ConfigItem, ItemReport, ItemState, SecretText};
+use kajigger_common::configs::{parse_section, ConfigItem, ItemReport, ItemState, NetworkProfile, SecretText};
 
 use super::engine::{self, Ev, Outcome, SecretError, Secrets, NOT_JOINED_WARNING};
 use super::ledger::{ItemMeta, Ledger, Prior};
@@ -17,6 +17,8 @@ const ADV: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"
 const SEARCH: &str = r"Software\Microsoft\Windows\CurrentVersion\Search";
 const CHROME: &str = r"SOFTWARE\Policies\Google\Chrome";
 const EDGE: &str = r"SOFTWARE\Policies\Microsoft\Edge";
+const BRAVE: &str = r"SOFTWARE\Policies\BraveSoftware\Brave";
+const FIREFOX: &str = r"SOFTWARE\Policies\Mozilla\Firefox";
 const PAT: &str = "S-1-5-21-1-2-3-1001";
 const SAM: &str = "S-1-5-21-1-2-3-1002";
 
@@ -68,6 +70,8 @@ struct Fake {
     signed_in: Vec<(u32, String)>,
     /// Stage 3 (16.18 to 16.31).
     s3: RefCell<stage3::Machine>,
+    /// The writing methods called, in order.
+    written: RefCell<Vec<&'static str>>,
 }
 
 impl Fake {
@@ -107,7 +111,12 @@ impl Fake {
             msa: Vec::new(),
             signed_in: Vec::new(),
             s3: RefCell::default(),
+            written: RefCell::default(),
         }
+    }
+
+    fn wrote(&self, method: &'static str) {
+        self.written.borrow_mut().push(method);
     }
 
     fn place(&self, p: &Place) -> Option<Value> {
@@ -167,6 +176,7 @@ impl System for Fake {
         Ok(self.get(&hive_name(hive), path, name))
     }
     fn reg_set(&self, hive: &Hive, path: &str, name: &str, data: &RegData) -> io::Result<()> {
+        self.wrote("reg_set");
         self.mounted_check(hive)?;
         *self.writes.borrow_mut() += 1;
         if self.refused.contains(name) {
@@ -176,6 +186,7 @@ impl System for Fake {
         Ok(())
     }
     fn reg_delete(&self, hive: &Hive, path: &str, name: &str) -> io::Result<()> {
+        self.wrote("reg_delete");
         self.mounted_check(hive)?;
         if let Some(k) = self.reg.borrow_mut().get_mut(&(hive_name(hive), path.to_lowercase())) {
             k.remove(&name.to_lowercase());
@@ -191,6 +202,7 @@ impl System for Fake {
             .map(|k| k.values().cloned().collect()))
     }
     fn reg_replace_values(&self, hive: &Hive, path: &str, values: &[(String, RegData)]) -> io::Result<()> {
+        self.wrote("reg_replace_values");
         self.mounted_check(hive)?;
         *self.writes.borrow_mut() += 1;
         let mut reg = self.reg.borrow_mut();
@@ -202,6 +214,7 @@ impl System for Fake {
         Ok(())
     }
     fn reg_delete_key_if_empty(&self, hive: &Hive, path: &str) -> io::Result<()> {
+        self.wrote("reg_delete_key_if_empty");
         let mut reg = self.reg.borrow_mut();
         let id = (hive_name(hive), path.to_lowercase());
         if reg.get(&id).is_some_and(|k| k.is_empty()) {
@@ -219,6 +232,7 @@ impl System for Fake {
         self.admins.contains(sid)
     }
     fn mount_default_hive(&self) -> io::Result<()> {
+        self.wrote("mount_default_hive");
         if self.mount_fails {
             return Err(io::Error::other("in use"));
         }
@@ -226,6 +240,7 @@ impl System for Fake {
         Ok(())
     }
     fn unmount_default_hive(&self) -> io::Result<()> {
+        self.wrote("unmount_default_hive");
         *self.default_mounted.borrow_mut() = false;
         Ok(())
     }
@@ -271,6 +286,7 @@ impl System for Fake {
         Ok(self.place(place))
     }
     fn place_write(&self, place: &Place, value: &Value) -> io::Result<bool> {
+        self.wrote("place_write");
         if self.failing_places.contains(place) {
             return Err(io::Error::other("Windows refused it"));
         }
@@ -291,6 +307,7 @@ impl System for Fake {
         Ok(restart)
     }
     fn service_control(&self, name: &str, start: bool) -> io::Result<()> {
+        self.wrote("service_control");
         self.service_calls.borrow_mut().push((name.to_string(), start));
         let p = Place::Service { name: name.to_string() };
         if let Some(mut v) = self.place(&p) {
@@ -300,6 +317,7 @@ impl System for Fake {
         Ok(())
     }
     fn time_resync(&self) -> io::Result<()> {
+        self.wrote("time_resync");
         *self.resyncs.borrow_mut() += 1;
         Ok(())
     }
@@ -343,6 +361,7 @@ impl System for Fake {
             .cloned())
     }
     fn wlan_set(&self, interface: &str, xml: &str) -> io::Result<()> {
+        self.wrote("wlan_set");
         if self.wlan_fails.borrow().contains(interface) {
             return Err(io::Error::other("the adapter refused the profile"));
         }
@@ -356,6 +375,7 @@ impl System for Fake {
         Ok(())
     }
     fn wlan_delete(&self, interface: &str, profile: &str) -> io::Result<()> {
+        self.wrote("wlan_delete");
         self.profiles_xml
             .borrow_mut()
             .remove(&(interface.to_string(), profile.to_lowercase()));
@@ -380,6 +400,7 @@ impl System for Fake {
         password: &SecretText,
         name: &str,
     ) -> Result<bool, super::sys::NetError> {
+        self.wrote("computer_account_exists");
         let m = self.s3.borrow();
         if let Some(e) = &m.join_error {
             return Err(e.clone());
@@ -396,6 +417,7 @@ impl System for Fake {
         password: &SecretText,
         new_name: bool,
     ) -> Result<(), super::sys::NetError> {
+        self.wrote("join_domain");
         let mut m = self.s3.borrow_mut();
         m.joins.push((domain.into(), dc.into(), ou.map(String::from), user.into(), password.expose().into(), new_name));
         if let Some(e) = &m.join_error {
@@ -406,6 +428,7 @@ impl System for Fake {
         Ok(())
     }
     fn rename_in_domain(&self, name: &str, user: &str, password: &SecretText) -> Result<(), super::sys::NetError> {
+        self.wrote("rename_in_domain");
         let mut m = self.s3.borrow_mut();
         m.renames.push((name.into(), user.into(), password.expose().into()));
         if let Some(e) = &m.rename_error {
@@ -418,6 +441,7 @@ impl System for Fake {
         Ok(self.s3.borrow().computer.clone())
     }
     fn set_computer_name(&self, name: &str) -> io::Result<()> {
+        self.wrote("set_computer_name");
         self.s3.borrow_mut().computer.1 = name.to_uppercase();
         Ok(())
     }
@@ -428,6 +452,7 @@ impl System for Fake {
         Ok(self.s3.borrow().users.get(&name.to_lowercase()).cloned())
     }
     fn create_user(&self, name: &str, password: &SecretText) -> io::Result<String> {
+        self.wrote("create_user");
         let mut m = self.s3.borrow_mut();
         let sid = format!("S-1-5-21-1-2-3-{}", 1100 + m.users.len());
         m.users.insert(
@@ -443,6 +468,7 @@ impl System for Fake {
         Ok(sid)
     }
     fn set_password(&self, name: &str, password: &SecretText) -> io::Result<()> {
+        self.wrote("set_password");
         let mut m = self.s3.borrow_mut();
         if m.set_fails {
             return Err(io::Error::other("the password does not meet the policy"));
@@ -454,6 +480,7 @@ impl System for Fake {
         Ok(())
     }
     fn enable_user(&self, name: &str) -> io::Result<()> {
+        self.wrote("enable_user");
         if let Some(u) = self.s3.borrow_mut().users.get_mut(&name.to_lowercase()) {
             u.enabled = true;
         }
@@ -474,6 +501,7 @@ impl System for Fake {
         Ok(self.s3.borrow().groups.get(group_sid).cloned().unwrap_or_default())
     }
     fn group_add(&self, group_sid: &str, member_sid: &str) -> io::Result<()> {
+        self.wrote("group_add");
         let mut m = self.s3.borrow_mut();
         let g = m.groups.entry(group_sid.into()).or_default();
         if !g.iter().any(|s| s.eq_ignore_ascii_case(member_sid)) {
@@ -482,6 +510,7 @@ impl System for Fake {
         Ok(())
     }
     fn group_remove(&self, group_sid: &str, member_sid: &str) -> io::Result<()> {
+        self.wrote("group_remove");
         let mut m = self.s3.borrow_mut();
         if let Some(g) = m.groups.get_mut(group_sid) {
             g.retain(|s| !s.eq_ignore_ascii_case(member_sid));
@@ -496,20 +525,42 @@ impl System for Fake {
         Ok(self.s3.borrow().certs.contains(&(store.as_str().to_string(), thumbprint.to_string())))
     }
     fn cert_add(&self, store: kajigger_common::configs::CertStore, _der: &[u8], _name: Option<&str>) -> io::Result<bool> {
+        self.wrote("cert_add");
         let thumbprint = kajigger_common::configs::hex_lower(&kajigger_common::configs::sha1(_der));
         Ok(self.s3.borrow_mut().certs.insert((store.as_str().to_string(), thumbprint)))
     }
     fn cert_delete(&self, store: kajigger_common::configs::CertStore, thumbprint: &str) -> io::Result<()> {
+        self.wrote("cert_delete");
         self.s3.borrow_mut().certs.remove(&(store.as_str().to_string(), thumbprint.to_string()));
         Ok(())
     }
     fn firewall_running(&self) -> bool {
-        true
+        !self.s3.borrow().firewall_stopped
     }
-    fn firewall_rules(&self, _group: &str) -> io::Result<Vec<Value>> {
-        Ok(self.s3.borrow().rules.values().cloned().collect())
+    fn firewall_rules(&self, group: &str) -> io::Result<Vec<Value>> {
+        let m = self.s3.borrow();
+        if group == kajigger_common::configs::RDP_RULE_GROUP {
+            return Ok(m.rdp_rules.iter().map(|(n, on)| json!({ "name": n, "enabled": on })).collect());
+        }
+        Ok(m.rules.values().cloned().collect())
+    }
+    fn firewall_enable(&self, rules: &[(String, bool)]) -> io::Result<()> {
+        self.wrote("firewall_enable");
+        self.s3.borrow_mut().rdp_rules.extend(rules.iter().cloned());
+        Ok(())
+    }
+    fn firewall_profiles(&self) -> io::Result<Vec<super::sys::FirewallProfile>> {
+        self.s3.borrow().network_profiles()
+    }
+    fn firewall_profiles_set(&self, set: &[(NetworkProfile, Value)]) -> io::Result<Vec<(NetworkProfile, String)>> {
+        self.wrote("firewall_profiles_set");
+        Ok(self.s3.borrow_mut().set_network_profiles(set))
+    }
+    fn other_firewalls(&self) -> Vec<String> {
+        self.s3.borrow().other_firewalls.clone()
     }
     fn firewall_apply(&self, set: &[Value], remove: &[String]) -> io::Result<Vec<(String, String)>> {
+        self.wrote("firewall_apply");
         let mut m = self.s3.borrow_mut();
         let mut errors = Vec::new();
         for n in remove {
@@ -531,6 +582,7 @@ impl System for Fake {
         Ok(self.s3.borrow().printers.get(&name.to_lowercase()).cloned())
     }
     fn tcp_printer_write(&self, spec: &Value) -> io::Result<()> {
+        self.wrote("tcp_printer_write");
         let mut m = self.s3.borrow_mut();
         m.printer_writes.push(spec.clone());
         let name = spec["name"].as_str().unwrap_or("").to_lowercase();
@@ -538,6 +590,7 @@ impl System for Fake {
         Ok(())
     }
     fn tcp_printer_remove(&self, name: &str, _port: &str) -> io::Result<()> {
+        self.wrote("tcp_printer_remove");
         self.s3.borrow_mut().printers.remove(&name.to_lowercase());
         Ok(())
     }
@@ -545,6 +598,7 @@ impl System for Fake {
         Ok(self.s3.borrow().vpns.get(&name.to_lowercase()).cloned())
     }
     fn vpn_write(&self, spec: &Value, psk: Option<&SecretText>, create: bool) -> io::Result<()> {
+        self.wrote("vpn_write");
         let mut m = self.s3.borrow_mut();
         m.vpn_writes.push((psk.map(|p| p.expose().to_string()), create));
         let name = spec["name"].as_str().unwrap_or("").to_lowercase();
@@ -558,14 +612,17 @@ impl System for Fake {
         Ok(self.s3.borrow().shared.clone())
     }
     fn shared_printer_add(&self, path: &str) -> io::Result<Option<String>> {
+        self.wrote("shared_printer_add");
         self.s3.borrow_mut().shared.push(path.into());
         Ok(None)
     }
     fn shared_printer_remove(&self, path: &str) -> io::Result<()> {
+        self.wrote("shared_printer_remove");
         self.s3.borrow_mut().shared.retain(|p| !p.eq_ignore_ascii_case(path));
         Ok(())
     }
     fn vpn_remove(&self, name: &str) -> io::Result<()> {
+        self.wrote("vpn_remove");
         self.s3.borrow_mut().vpns.remove(&name.to_lowercase());
         Ok(())
     }
@@ -607,6 +664,7 @@ struct Rig {
     tray_results: Vec<engine::TrayResult>,
     set_acks: BTreeSet<(i64, String)>,
     rotate: BTreeSet<i64>,
+    isolation: engine::IsolationGate,
 }
 
 impl Rig {
@@ -625,6 +683,7 @@ impl Rig {
             tray_results: Vec::new(),
             set_acks: BTreeSet::new(),
             rotate: BTreeSet::new(),
+            isolation: Default::default(),
         }
     }
 
@@ -646,6 +705,7 @@ impl Rig {
             tray_results: std::mem::take(&mut self.tray_results),
             set_acks: std::mem::take(&mut self.set_acks),
             rotate: std::mem::take(&mut self.rotate),
+            isolation: self.isolation.clone(),
             server: vec!["203.0.113.10:443".parse().expect("address")],
             agent_exe: r"C:\Program Files\IT-Kajigger\itkj-agent.exe".into(),
             ..Default::default()
@@ -886,6 +946,85 @@ fn browser_policies_are_written_where_they_belong_and_undone_to_what_was_there()
     assert_eq!(f.get("HKLM", CHROME, "DownloadRestrictions"), None);
     assert_eq!(f.get("HKLM", EDGE, "DownloadRestrictions"), Some(RegData::Dword(1)));
     assert!(!f.key_exists("HKLM", &format!(r"{CHROME}\ExtensionInstallForcelist")));
+    assert!(rig.ledger.machine.is_empty());
+}
+
+#[test]
+fn brave_policies_go_to_braves_own_key() {
+    let mut rig = Rig::new(Fake::new());
+    let server = Server::with("unused1");
+    let list = items(json!([{ "id": 8, "revision": 1, "type": "browser", "name": "Browsers", "scope": "machine",
+        "settings": { "browsers": ["chrome", "brave"], "policies": [
+            { "name": "DefaultNotificationsSetting", "value": 2 },
+            { "name": "TorDisabled", "value": true, "browsers": ["brave"] },
+            { "name": "PasswordManagerEnabled", "value": false, "level": "recommended", "browsers": ["brave"] }] } }]));
+    let o = rig.pass(&list, &server);
+    assert_eq!(report(&o, 8).state, ItemState::Applied, "{:?}", report(&o, 8));
+    let f = &rig.fake;
+    assert_eq!(f.get("HKLM", CHROME, "DefaultNotificationsSetting"), Some(RegData::Dword(2)));
+    assert_eq!(f.get("HKLM", BRAVE, "DefaultNotificationsSetting"), Some(RegData::Dword(2)));
+    assert_eq!(f.get("HKLM", BRAVE, "TorDisabled"), Some(RegData::Dword(1)));
+    assert_eq!(f.get("HKLM", CHROME, "TorDisabled"), None);
+    assert_eq!(f.get("HKLM", &format!(r"{BRAVE}\Recommended"), "PasswordManagerEnabled"), Some(RegData::Dword(0)));
+    rig.pass(&[], &server);
+    assert_eq!(rig.fake.get("HKLM", BRAVE, "TorDisabled"), None);
+    assert!(rig.ledger.machine.is_empty());
+}
+
+#[test]
+fn firefox_policies_are_written_as_firefox_reads_them_and_leave_nothing_behind() {
+    let fake = Fake::new();
+    // An administrator set this before: undoing must put it back, and keep its key.
+    fake.put("HKLM", &format!(r"{FIREFOX}\Homepage"), "URL", RegData::Sz("https://old".into()));
+    let mut rig = Rig::new(fake);
+    let server = Server::with("unused1");
+    let item = |policies: Value, skip: Value| {
+        items(json!([{ "id": 9, "revision": 1, "type": "firefox", "name": "Firefox", "scope": "machine",
+                       "settings": { "policies": policies }, "skip": skip }]))
+    };
+    let policies = json!([
+        { "name": r"Homepage\URL", "value": "https://intranet.example" },
+        { "name": r"Homepage\Locked", "value": true },
+        { "name": "DisableTelemetry", "value": true },
+        { "name": "PrivateBrowsingModeAvailability", "value": 1 },
+        { "name": r"Permissions\Notifications\BlockNewRequests", "value": true },
+        { "name": r"PopupBlocking\Allow", "value": ["https://a.example", "https://b.example"] },
+        { "name": "ExtensionSettings", "value": { "*": { "installation_mode": "blocked" } } }
+    ]);
+    let o = rig.pass(&item(policies.clone(), json!(["firefox:DisableTelemetry"])), &server);
+    let r = report(&o, 9);
+    assert_eq!(r.state, ItemState::Applied, "{r:?}");
+    assert!(r.warnings.is_empty(), "Firefox takes its policies on every device: {:?}", r.warnings);
+    assert_eq!(r.keys.len(), 6, "{:?}", r.keys);
+    let f = &rig.fake;
+    assert_eq!(f.get("HKLM", &format!(r"{FIREFOX}\Homepage"), "URL"), Some(RegData::Sz("https://intranet.example".into())));
+    assert_eq!(f.get("HKLM", &format!(r"{FIREFOX}\Homepage"), "Locked"), Some(RegData::Dword(1)));
+    assert_eq!(f.get("HKLM", FIREFOX, "DisableTelemetry"), None, "a stronger configuration has it");
+    assert_eq!(f.get("HKLM", FIREFOX, "PrivateBrowsingModeAvailability"), Some(RegData::Dword(1)));
+    assert_eq!(f.get("HKLM", &format!(r"{FIREFOX}\Permissions\Notifications"), "BlockNewRequests"), Some(RegData::Dword(1)));
+    assert_eq!(f.get("HKLM", &format!(r"{FIREFOX}\PopupBlocking\Allow"), "2"), Some(RegData::Sz("https://b.example".into())));
+    // JSON goes in as REG_MULTI_SZ, one line: the text, its NUL, and the list's NUL.
+    let json = r#"{"*":{"installation_mode":"blocked"}}"#;
+    let bytes: Vec<u8> = json.encode_utf16().chain([0, 0]).flat_map(u16::to_le_bytes).collect();
+    assert_eq!(
+        f.get("HKLM", FIREFOX, "ExtensionSettings"),
+        Some(RegData::Raw { ty: 7, hex: crate::library::hex(&bytes) })
+    );
+
+    // Nothing to do the second time.
+    let before = *rig.fake.writes.borrow();
+    let o = rig.pass(&item(policies, json!(["firefox:DisableTelemetry"])), &server);
+    assert!(o.events.is_empty(), "{:?}", o.events);
+    assert_eq!(*rig.fake.writes.borrow(), before);
+
+    let o = rig.pass(&[], &server);
+    assert_eq!(actions(&o), vec!["removed"]);
+    let f = &rig.fake;
+    assert_eq!(f.get("HKLM", &format!(r"{FIREFOX}\Homepage"), "URL"), Some(RegData::Sz("https://old".into())));
+    assert_eq!(f.get("HKLM", &format!(r"{FIREFOX}\Homepage"), "Locked"), None);
+    for key in [r"Permissions\Notifications", r"PopupBlocking\Allow", "PopupBlocking"] {
+        assert!(!f.key_exists("HKLM", &format!(r"{FIREFOX}\{key}")), "{key}");
+    }
     assert!(rig.ledger.machine.is_empty());
 }
 
@@ -1316,5 +1455,7 @@ fn a_ledger_that_cannot_be_read_now_is_tried_again_and_never_replaced() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+mod firewall_profiles;
+mod report;
 mod stage2;
 mod stage3;

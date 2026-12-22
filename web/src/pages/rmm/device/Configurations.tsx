@@ -6,11 +6,11 @@ import { MonitorX, Plus, RotateCw, Settings2 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Link } from "react-router";
 import { SearchInput } from "@/components/table";
-import { Button, Card, cx, EmptyState, ErrorNote, Loading, Modal, Tooltip, useFeedback } from "@/components/ui";
+import { Badge, Button, Card, cx, EmptyState, ErrorNote, Loading, Modal, Tooltip, useFeedback } from "@/components/ui";
 import { api, errorMessage } from "@/lib/api";
 import { fmtDateTime, plural, timeAgo } from "@/lib/format";
 import {
-  bundleSummary, CONFIG_AGENT, DEVICE_CLASS_LABEL, deviceConfigsKey, useConfigurationList, useDeviceConfigurations, type Configuration, type DeviceConfigItem,
+  bundleSummary, CONFIG_AGENT, DEVICE_CLASS_LABEL, deviceConfigsKey, isWaiting, useConfigurationList, useDeviceConfigurations, type Configuration, type DeviceConfigItem,
 } from "@/lib/configurations";
 import { useCanEdit, useScope } from "@/lib/scope";
 import { applyOnDevice, removeOnDevice } from "@/pages/automation/configurations/overrides";
@@ -18,8 +18,8 @@ import { ConfigStateBadge, PartStates, SourcesText, TypeChips } from "@/pages/au
 import { devicePolicyKey } from "./policy";
 import { useDevice } from "./context";
 
-/** Failing first, then waiting, then the rest, each by name. */
-const rank = (s: string) => (s === "failed" ? 0 : ["waiting_secret", "waiting_sign_in", "pending", "removing"].includes(s) ? 1 : s === "applied" ? 2 : 3);
+/** Failing first, then differing, then waiting, then the rest, each by name. */
+const rank = (s: string) => (s === "failed" ? 0 : s === "differs" ? 1 : isWaiting(s) ? 2 : s === "applied" ? 3 : 4);
 
 function Row({ item, canEdit, canRetry, online, busy, onRetry, onRemove }: {
   item: DeviceConfigItem; canEdit: boolean; canRetry: boolean; online: boolean; busy: boolean; onRetry: () => void; onRemove: () => void;
@@ -34,10 +34,12 @@ function Row({ item, canEdit, canRetry, online, busy, onRetry, onRemove }: {
       <div className="min-w-0 flex-1 basis-72">
         <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
           <Link to={scope.to(`/configurations/${item.configuration_id}`)} className="text-sm font-medium text-ink-900 hover:text-brand-700">{item.name}</Link>
-          <ConfigStateBadge state={item.state} />
+          <ConfigStateBadge state={item.state} report={item.mode === "report"} />
+          {item.mode === "report" && item.state !== "differs" && <Badge tone="yellow">Report only</Badge>}
+          {item.pilot && <Badge tone="blue">Pilot</Badge>}
           <TypeChips parts={parts} />
         </div>
-        <PartStates parts={parts} />
+        <PartStates parts={parts} report={item.mode === "report"} />
         <p className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-[12px] text-ink-500">
           <span>From <SourcesText sources={item.sources} /></span>
           {item.revision !== null && (

@@ -2,7 +2,7 @@
 // local accounts (16.12), and the password and lockout policy (16.16).
 import { Badge, Field, Input, Select, Switch, Textarea } from "@/components/ui";
 import {
-  accountNameProblem, ntpServerProblem, PASSWORD_FIELDS, POWER_ACTIONS, POWER_FIELDS, POWER_PLANS,
+  accountNameProblem, ntpServerProblem, PASSWORD_FIELDS, POWER_ACTIONS, POWER_FIELDS, POWER_PLANS, YES_NO,
 } from "@/lib/configCatalog";
 import { timeZoneLabel, WINDOWS_TIME_ZONES } from "@/lib/timezones";
 import { Segmented, StringList } from "../shared";
@@ -26,10 +26,10 @@ function TimeFields({ draft: d, set, problems }: PartFieldsProps<TimeDraft>) {
             {WINDOWS_TIME_ZONES.map((z) => <option key={z.id} value={z.id}>{timeZoneLabel(z.id)}</option>)}
           </Select>
         </SettingRow>
-        <SettingRow label="Automatic time zone" help="Windows sets the zone from the device's location. Needs location services on." error={problems.automatic}
+        <SettingRow label="Set the time zone automatically" help="Windows sets the zone from the device's location. Needs location services on." error={problems.automatic}
           note={d.time_zone ? "A set time zone turns automatic time zone off." : undefined}>
-          <LeaveSelect ariaLabel="Automatic time zone" value={d.automatic} onChange={(automatic) => patch({ automatic })}
-            choices={d.time_zone ? [{ value: "false", label: "Off" }] : [{ value: "true", label: "On" }, { value: "false", label: "Off" }]} />
+          <LeaveSelect ariaLabel="Set the time zone automatically" value={d.automatic} onChange={(automatic) => patch({ automatic })}
+            choices={d.time_zone ? YES_NO.slice(1) : YES_NO} />
         </SettingRow>
       </RowList>
       <section className="space-y-3">
@@ -105,7 +105,7 @@ function PowerFields({ draft: d, set, problems }: PartFieldsProps<PowerDraft>) {
           <LeaveSelect ariaLabel="Power plan" value={d.plan} onChange={(plan) => patch({ plan })} choices={POWER_PLANS} />
         </SettingRow>
         <SettingRow label="Hibernation" help="Whether the device can hibernate at all.">
-          <LeaveSelect ariaLabel="Hibernation" value={d.hibernate} onChange={(hibernate) => patch({ hibernate })} choices={[{ value: "true", label: "Available" }, { value: "false", label: "Off" }]} />
+          <LeaveSelect ariaLabel="Hibernation" value={d.hibernate} onChange={(hibernate) => patch({ hibernate })} choices={[{ value: "true", label: "Available" }, { value: "false", label: "Not available" }]} />
         </SettingRow>
       </RowList>
       <div className="overflow-x-auto rounded-xl border border-ink-200 bg-white">

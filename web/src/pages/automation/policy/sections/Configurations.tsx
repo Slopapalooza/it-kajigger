@@ -123,7 +123,7 @@ export default function ConfigurationsSection() {
     <>
       <PanelHeader
         title="Configurations"
-        description="Named bundles of Windows settings, such as Wi-Fi networks and Chrome and Edge settings. Devices apply them, keep them applied, and undo them when they leave this list. Where two set the same thing, the stronger policy wins; in this policy, its own configurations beat inherited ones, then the first in the list wins."
+        description="Named bundles of Windows settings, such as Wi-Fi networks and browser settings. Devices apply them, keep them applied, and undo them when they leave this list. Where two set the same thing, the stronger policy wins; in this policy, its own configurations beat inherited ones, then the first in the list wins."
       >
         <Link to={scope.to("/configurations")} className="text-[13px] font-medium text-brand-700 hover:underline">Open configurations</Link>
       </PanelHeader>

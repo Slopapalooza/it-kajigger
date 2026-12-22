@@ -22,9 +22,28 @@ export const WHATS_NEW: WhatsNewRelease[] = [
     items: [
       {
         title: "Configurations",
-        body: "Bundle Wi-Fi networks, Chrome and Edge settings, and a taskbar layout under one name in Automation › Configurations, then add the bundle to a policy or a single device. Devices apply it, put it back within the hour when something changes it, and undo it when it is removed. The device page's Configurations tab shows how each one and each of its parts is doing. Needs agent 0.1.44.",
+        body: "Bundle Wi-Fi networks, browser settings (Chrome, Edge, Brave, and Firefox), and a taskbar layout under one name in Automation › Configurations, then add the bundle to a policy or a single device. Devices apply it, put it back within the hour when something changes it, and undo it when it is removed. The device page's Configurations tab shows how each one and each of its parts is doing. Needs agent 0.1.44.",
         to: "/configurations",
         link: "Open Configurations",
+      },
+      {
+        title: "Security baselines, pilots, and report only",
+        body: "A new configuration can start from a ready-made baseline for workstations, servers, browsers and Office, or the desktop. It can turn BitLocker on wherever a device is ready and keep Windows Firewall on. Try a change on some devices before it reaches the rest, or have devices only report what differs.",
+        to: "/configurations/new",
+        link: "New configuration",
+      },
+      {
+        title: "Compliance",
+        body: "RMM › Compliance lists which devices meet your security requirements: encryption, firewall, antivirus, updates, a supported version of Windows, and their configurations. Each device shows what it is missing. Excuse a device with a reason when it cannot meet one, and print Security compliance under Reports for an audit or an insurance form.",
+        to: "/compliance",
+        link: "Open Compliance",
+      },
+      {
+        title: "Group Policy settings without a domain",
+        body: "Import Microsoft's administrative templates once, or a software vendor's, then pick any of their settings by name in a configuration.",
+        to: "/admin/policy-templates",
+        link: "Open Policy templates",
+        admin: true,
       },
     ],
   },

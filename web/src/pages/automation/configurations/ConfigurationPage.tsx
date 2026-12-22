@@ -1,18 +1,18 @@
 // One configuration: its settings, the devices it applies to (and how each is doing), the policies that apply it, and
 // its revisions. Tabs live in the URL (?tab=).
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowLeft, History, MonitorSmartphone, MoreHorizontal, Plus, RotateCcw, RotateCw, Settings2, ShieldAlert, SlidersHorizontal, Trash2, X } from "lucide-react";
+import { ArrowLeft, Copy, History, MonitorSmartphone, MoreHorizontal, Plus, RotateCcw, RotateCw, Settings2, ShieldAlert, SlidersHorizontal, Trash2, X } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router";
 import { DataTable, useList, type Column } from "@/components/table";
 import {
-  Badge, Button, Card, EmptyState, ErrorNote, Field, Input, Loading, Menu, MetaList, Modal, PageHeader, Select, Tabs, Tooltip, useFeedback, type MenuItem,
+  Badge, Button, Card, Checkbox, EmptyState, ErrorNote, Field, Input, Loading, Menu, MetaList, Modal, PageHeader, Select, Tabs, Tooltip, useFeedback, type MenuItem,
 } from "@/components/ui";
 import { api, errorMessage, type List } from "@/lib/api";
 import { errorData, errorIs } from "@/lib/library";
 import { fmtDateTime, plural, timeAgo } from "@/lib/format";
 import {
-  CONFIG_AGENT, CONFIG_TYPES, DEVICE_CLASS_LABEL, isEnterprise, partLabel, summarize, typeLabel, useCanEditConfigurations, type ConfigDevice, type ConfigRevision, type ConfigurationDetail,
+  CONFIG_AGENT, CONFIG_TYPES, DEVICE_CLASS_LABEL, isEnterprise, NO_DEVICES, partLabel, summarize, typeLabel, useCanEditConfigurations, type ConfigDevice, type ConfigRevision, type ConfigurationDetail,
 } from "@/lib/configurations";
 import { useCanEdit, useInvalidate, useMode, useScope } from "@/lib/scope";
 import { Chips, DeviceWithClient } from "@/pages/rmm/parts";
@@ -20,8 +20,9 @@ import { DevicePickerDialog, type PickedDevice } from "../DevicePicker";
 import { usePolicies } from "../policy/types";
 import { isJsonEqual, SaveBar, useUnsavedGuard } from "../shared";
 import { BundleEditor, pickSection, refusedText } from "./editor";
-import { formOf, payloadOf, problemCount, problemsOf, type ConfigForm, type SetForm } from "./forms";
+import { devicesNotice, formOf, payloadOf, problemCount, problemsOf, type ConfigForm, type SetForm } from "./forms";
 import { applyOnDevice } from "./overrides";
+import { DuplicateDialog, EVERYONE, PilotBanner, RolloutFields, rolloutProblem, rolloutRequest, type RolloutDraft } from "./rollout";
 import { ConfigStateBadge, DeviceCountsLine, driftText, PartStates, SourcesText, TypeChips, TypeIcon } from "./parts";
 
 const TABS = ["settings", "devices", "used-by", "history"] as const;
@@ -34,26 +35,33 @@ function SettingsTab({ c, canEdit, onSaved }: { c: ConfigurationDetail; canEdit:
   const { toast } = useFeedback();
   const initial = useMemo(() => formOf(c), [c]);
   const [form, setFormState] = useState<ConfigForm>(initial);
+  const [rollout, setRollout] = useState<RolloutDraft>(EVERYONE);
   const [showErrors, setShowErrors] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   // A save (or a change elsewhere) brings the stored configuration back in.
-  useEffect(() => { setFormState(initial); setShowErrors(false); setError(null); }, [initial]);
+  useEffect(() => { setFormState(initial); setRollout(EVERYONE); setShowErrors(false); setError(null); }, [initial]);
   const set: SetForm = (fn) => setFormState(fn);
   const dirty = !isJsonEqual({ ...form, note: "" }, { ...initial, note: "" });
   useUnsavedGuard(dirty);
   const problems = problemsOf(form, { single });
+  // Only a change devices notice can go to a pilot. During a pilot every change goes to its devices.
+  const noticed = dirty && devicesNotice(form, initial);
+  const asksWho = noticed && !c.rollout;
   const [params, setParams] = useSearchParams();
-  const section = pickSection(params.get("section"), form);
+  // From the stored configuration, so removing a part does not jump to another section while editing.
+  const section = pickSection(params.get("section"), c);
 
   const save = async () => {
     setShowErrors(true);
     if (problemCount(problems)) return setError("Fix the highlighted fields first. Sections with a red dot need attention.");
+    const pilot = asksWho && rollout.stage === "pilot";
+    if (pilot && rolloutProblem(rollout)) return setError(rolloutProblem(rollout));
     setSaving(true);
     setError(null);
     try {
-      await api.patch(`/rmm/configurations/${c.id}`, payloadOf(form, { single, create: false }));
-      toast("Saved. Devices apply the new revision at their next policy refresh.");
+      await api.patch(`/rmm/configurations/${c.id}`, { ...payloadOf(form, { single, create: false }), ...(pilot ? { rollout: rolloutRequest(rollout) } : {}) });
+      toast(pilot || (noticed && c.rollout) ? "Saved. The pilot devices get it at their next policy refresh." : noticed ? "Saved. Devices get the new revision at their next policy refresh." : "Saved.");
       onSaved();
     } catch (e) {
       setError(errorMessage(e));
@@ -74,7 +82,12 @@ function SettingsTab({ c, canEdit, onSaved }: { c: ConfigurationDetail; canEdit:
           section={section}
           onSection={(s) => setParams((p) => { const n = new URLSearchParams(p); n.set("section", s); return n; }, { replace: true })}
         />
-        {dirty && (
+        {asksWho && (
+          <Card title={<span id="who-first">Who gets this change first</span>}>
+            <RolloutFields draft={rollout} set={setRollout} error={showErrors ? rolloutProblem(rollout) : null} />
+          </Card>
+        )}
+        {noticed && (
           <Card title="Note for the history">
             <Field hint="Optional. Shown with this revision on the History tab.">
               <Input value={form.note} maxLength={500} placeholder="Why it changed" onChange={(e) => { const note = e.target.value; setFormState((f) => ({ ...f, note })); }} />
@@ -83,8 +96,14 @@ function SettingsTab({ c, canEdit, onSaved }: { c: ConfigurationDetail; canEdit:
         )}
       </fieldset>
       {canEdit && (
-        <SaveBar dirty={dirty} saving={saving} error={error} onSave={() => void save()} onDiscard={() => setFormState(initial)}
-          note="Saving makes a new revision. Devices follow at their next policy refresh." />
+        <SaveBar dirty={dirty} saving={saving} error={error} onSave={() => void save()} onDiscard={() => { setFormState(initial); setRollout(EVERYONE); setError(null); }}
+          note={!noticed ? "You have unsaved changes. Devices keep the settings they have."
+            : c.rollout ? "A pilot is running: saving gives this change to its devices, and the wait for the release starts over."
+            : rollout.stage === "pilot" ? "Saving makes a new revision for the pilot devices."
+            : <>Saving gives this to every device at its next policy refresh. <button type="button" className="font-medium text-brand-700 hover:underline" onClick={() => {
+                setRollout((r) => ({ ...r, stage: "pilot", percent: r.percent || 10 }));
+                setTimeout(() => document.getElementById("who-first")?.scrollIntoView({ block: "center" }), 50);
+              }}>Try it on some devices first</button></>} />
       )}
     </>
   );
@@ -97,8 +116,10 @@ function DevicesTab({ c, canRetry }: { c: ConfigurationDetail; canRetry: boolean
   const { toast } = useFeedback();
   const [params, setParams] = useSearchParams();
   const state = params.get("state") ?? "";
+  const pilot = params.get("pilot") === "true" && !!c.rollout;
+  const setPilot = (on: boolean) => setParams((p) => { const n = new URLSearchParams(p); if (on) n.set("pilot", "true"); else n.delete("pilot"); return n; }, { replace: true });
   const setState = (s: string) => setParams((p) => { const n = new URLSearchParams(p); if (s) n.set("state", s); else n.delete("state"); return n; }, { replace: true });
-  const list = useList<ConfigDevice>(`/rmm/configurations/${c.id}/devices`, { ...scope.query, state: state || undefined }, { pageSize: 50, refetchInterval: 30_000 });
+  const list = useList<ConfigDevice>(`/rmm/configurations/${c.id}/devices`, { ...scope.query, state: state || undefined, pilot: pilot || undefined }, { pageSize: 50, refetchInterval: 30_000 });
   const [busy, setBusy] = useState<number | "all" | null>(null);
 
   const retry = async (deviceIds: number[]) => {
@@ -126,15 +147,15 @@ function DevicesTab({ c, canRetry }: { c: ConfigurationDetail; canRetry: boolean
         <Tooltip content={`Devices need agent ${CONFIG_AGENT} or later for configurations.`}><span><Badge tone="yellow">Agent too old</Badge></span></Tooltip>
       ) : (
         <div className="min-w-0 max-w-xl">
-          <ConfigStateBadge state={d.state} />
-          <PartStates parts={d.parts} />
+          <span className="flex flex-wrap items-center gap-1.5"><ConfigStateBadge state={d.state} report={d.mode === "report"} />{c.rollout && d.pilot && <Badge tone="blue">Pilot</Badge>}</span>
+          <PartStates parts={d.parts} report={d.mode === "report"} />
         </div>
       )),
     },
     {
       key: "revision", header: "Revision", className: "whitespace-nowrap max-md:hidden",
       cell: (d) => (d.revision ? (
-        <span className="tabular-nums">{d.revision}{d.revision !== c.revision && <span className="ml-1 text-[12px] text-amber-700">older</span>}</span>
+        <span className="tabular-nums">{d.revision}{d.revision !== (c.rollout && !d.pilot ? c.rollout.everyone_revision : c.revision) && <span className="ml-1 text-[12px] text-amber-700">older</span>}</span>
       ) : <span className="text-ink-300">—</span>),
     },
     { key: "sources", header: "From", className: "max-lg:hidden", cell: (d) => <SourcesText sources={d.sources} /> },
@@ -159,7 +180,7 @@ function DevicesTab({ c, canRetry }: { c: ConfigurationDetail; canRetry: boolean
       ) : null),
     } satisfies Column<ConfigDevice>] : []),
   ];
-  const n = c.devices ?? { applied: 0, waiting: 0, failed: 0, other: 0 };
+  const n = (pilot ? c.rollout?.devices : c.devices) ?? NO_DEVICES;
   return (
     <DataTable
       columns={columns}
@@ -175,11 +196,13 @@ function DevicesTab({ c, canRetry }: { c: ConfigurationDetail; canRetry: boolean
             options={[
               { id: "", label: "All" },
               { id: "failed", label: "Failed", count: scope.clientId ? null : n.failed, tone: "red" },
+              ...(c.mode === "report" || n.differs > 0 ? [{ id: "differs", label: "Differs", count: scope.clientId ? null : n.differs }] : []),
               { id: "waiting", label: "Waiting", count: scope.clientId ? null : n.waiting },
-              { id: "applied", label: "Applied", count: scope.clientId ? null : n.applied },
+              { id: "applied", label: c.mode === "report" ? "As set" : "Applied", count: scope.clientId ? null : n.applied },
               { id: "other", label: "Other", count: scope.clientId ? null : n.other },
             ]}
           />
+          {c.rollout && <Checkbox checked={pilot} onChange={setPilot} label="Pilot devices only" />}
           {canRetry && n.failed > 0 && <Button size="sm" icon={RotateCw} loading={busy === "all"} onClick={() => void retry([])} className="ml-auto">Retry all failing</Button>}
         </>
       }
@@ -358,7 +381,7 @@ function HistoryTab({ c, canEdit, onChanged, onSettings }: { c: ConfigurationDet
     const effect = restoreEffect(c, r);
     if (!(await confirm({
       title: `Restore revision ${r.revision}?`, confirmLabel: "Restore",
-      message: `Its parts are saved as revision ${c.revision + 1}, and devices apply them at their next policy refresh.${effect.text ? ` ${effect.text}` : ""}`,
+      message: `Its parts are saved as revision ${c.revision + 1}, and ${c.rollout ? "the pilot devices get" : "devices get"} them at their next policy refresh.${effect.text ? ` ${effect.text}` : ""}`,
     }))) return;
     try {
       await api.post(`/rmm/configurations/${c.id}/revisions/${r.revision}/restore`);
@@ -389,13 +412,15 @@ function HistoryTab({ c, canEdit, onChanged, onSettings }: { c: ConfigurationDet
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="font-medium text-ink-900 tabular-nums">Revision {r.revision}</span>
                   {r.revision === c.revision && <Badge tone="green" dot>Current</Badge>}
+                  {c.rollout && r.revision === c.rollout.everyone_revision && <Badge tone="gray">Devices outside the pilot</Badge>}
+                  {r.mode === "report" && <Badge tone="yellow">Report only</Badge>}
                 </div>
                 <ul className="mt-0.5 space-y-0.5">
                   {r.parts.map((p) => (
                     <li key={p.id} className="flex items-start gap-1.5 text-[12.5px] text-ink-600">
                       <TypeIcon type={p.type} className="mt-0.5 size-3.5 shrink-0 text-ink-400" />
                       <span className="min-w-0">
-                        <span className="font-medium text-ink-800">{CONFIG_TYPES[p.type]?.multiple ? partLabel(p.type, p.settings) : typeLabel(p.type)}</span>
+                        <span className="font-medium text-ink-800">{CONFIG_TYPES[p.type]?.multiple || p.type === "browser" ? partLabel(p.type, p.settings) : typeLabel(p.type)}</span>
                         {" · "}{summarize(p.type, p.settings)}
                         {p.secret_changed && <span className="text-purple-700"> · {secretNoun(p.type)} changed</span>}
                       </span>
@@ -430,13 +455,14 @@ function Page({ id }: { id: number }) {
   const canRetry = useCanEdit(["automation.edit", "devices.manage"]);
   const [params, setParams] = useSearchParams();
   const tab: Tab = (TABS as readonly string[]).includes(params.get("tab") ?? "") ? (params.get("tab") as Tab) : "settings";
-  const setTab = (t: string) => setParams((p) => { const n = new URLSearchParams(p); n.set("tab", t); n.delete("state"); return n; });
+  const setTab = (t: string) => setParams((p) => { const n = new URLSearchParams(p); n.set("tab", t); n.delete("state"); n.delete("pilot"); return n; });
   const { data: c, error, isLoading } = useQuery({
     queryKey: ["configuration", id],
     queryFn: () => api.get<ConfigurationDetail>(`/rmm/configurations/${id}`),
     refetchInterval: 30_000,
   });
   const [trying, setTrying] = useState(false);
+  const [copying, setCopying] = useState(false);
   const [blocked, setBlocked] = useState<{ used_by: ConfigurationDetail["used_by"]; overrides: ConfigurationDetail["overrides"] } | null>(null);
 
   const refresh = () => {
@@ -485,9 +511,11 @@ function Page({ id }: { id: number }) {
       toast(errorMessage(e), "error");
     }
   };
-  const menu: MenuItem[] = canEdit ? [{ label: "Delete configuration", icon: Trash2, danger: true, onSelect: () => void remove() }] : [];
+  const menu: MenuItem[] = canEdit ? [{ label: "Duplicate…", icon: Copy, onSelect: () => setCopying(true) }, { label: "Delete configuration", icon: Trash2, danger: true, onSelect: () => void remove() }] : [];
   const pickerClient = !c.all_clients && c.clients.length === 1 ? c.clients[0]!.id : undefined;
-  const n = c.devices ?? { applied: 0, waiting: 0, failed: 0, other: 0 };
+  // The open section says itself that its password was refused; the banner is for everywhere else.
+  const openSection = tab === "settings" ? pickSection(params.get("section"), c) : null;
+  const n = c.devices ?? NO_DEVICES;
 
   return (
     <>
@@ -501,6 +529,7 @@ function Page({ id }: { id: number }) {
             <span>Revision {c.revision}</span>
             {!single && <span>{c.all_clients ? "All clients" : c.clients.map((x) => x.name).join(", ")}</span>}
             <span>{DEVICE_CLASS_LABEL[c.device_class] ?? c.device_class}</span>
+            {c.mode === "report" && <Badge tone="yellow">Report only</Badge>}
           </MetaList>
         }
         actions={
@@ -512,12 +541,15 @@ function Page({ id }: { id: number }) {
         }
       />
       {c.description && <p className="-mt-2 mb-4 max-w-3xl text-[13px] whitespace-pre-line text-ink-600">{c.description}</p>}
-      {c.parts.filter((p) => p.credentials_refused).map((p) => (
+      <PilotBanner c={c} canEdit={canEdit} onChanged={refresh} onDevices={() => setParams({ tab: "devices", pilot: "true" })} />
+      {c.parts.filter((p) => p.credentials_refused && p.type !== openSection).map((p) => (
         <button key={p.id} type="button" onClick={() => setParams({ tab: "settings", section: p.type })}
-          className="mb-4 flex w-full flex-wrap items-center gap-x-3 gap-y-1 rounded-xl border border-red-200 bg-red-50 px-4 py-2.5 text-left text-[13.5px] text-red-900 hover:bg-red-100/60">
-          <ShieldAlert className="size-4 shrink-0" aria-hidden />
-          <span className="font-medium">{typeLabel(p.type)}: {refusedText(p.credentials_refused!)}</span>
-          {canEdit && <span className="text-red-800 underline-offset-2 hover:underline">Save the password again</span>}
+          className="mb-4 flex w-full items-start gap-2.5 rounded-xl border border-red-200 bg-red-50 px-4 py-2.5 text-left text-[13.5px] text-red-900 hover:bg-red-100/60">
+          <ShieldAlert className="mt-0.5 size-4 shrink-0" aria-hidden />
+          <span className="min-w-0">
+            <span className="font-medium">{typeLabel(p.type)}: {refusedText(p.credentials_refused!)}</span>
+            {canEdit && <span className="ml-2 text-red-800 underline underline-offset-2">Open {typeLabel(p.type)}</span>}
+          </span>
         </button>
       ))}
       {n.failed > 0 && tab !== "devices" && (
@@ -532,7 +564,7 @@ function Page({ id }: { id: number }) {
         onChange={setTab}
         tabs={[
           { id: "settings", label: "Settings" },
-          { id: "devices", label: <span className="inline-flex items-center gap-1.5">Devices{n.failed > 0 && <span className="size-1.5 rounded-full bg-red-500" aria-label="failing" />}</span>, count: n.applied + n.waiting + n.failed + n.other },
+          { id: "devices", label: <span className="inline-flex items-center gap-1.5">Devices{n.failed > 0 && <span className="size-1.5 rounded-full bg-red-500" aria-label="failing" />}</span>, count: n.applied + n.waiting + n.differs + n.failed + n.other },
           { id: "used-by", label: "Used by", count: c.used_by.length + c.overrides.length },
           { id: "history", label: <span className="inline-flex items-center gap-1.5"><History className="size-3.5" />History</span> },
         ]}
@@ -540,13 +572,14 @@ function Page({ id }: { id: number }) {
       {tab === "settings" && <SettingsTab c={c} canEdit={canEdit} onSaved={refresh} />}
       {tab === "devices" && (
         <>
-          <div className="mb-3"><DeviceCountsLine d={n} /></div>
+          <div className="mb-3"><DeviceCountsLine d={n} report={c.mode === "report"} /></div>
           <DevicesTab c={c} canRetry={canRetry} />
         </>
       )}
       {tab === "used-by" && <UsedByTab c={c} canEdit={canEdit} onChanged={refresh} onTry={() => setTrying(true)} />}
       {tab === "history" && <HistoryTab c={c} canEdit={canEdit} onChanged={refresh} onSettings={() => setTab("settings")} />}
 
+      <DuplicateDialog c={c} open={copying} onClose={() => setCopying(false)} />
       <DevicePickerDialog
         open={trying}
         clientId={pickerClient}

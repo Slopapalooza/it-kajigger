@@ -1,15 +1,15 @@
-// Configurations: named bundles of Windows settings defined once (Wi-Fi networks, Chrome and Edge, Taskbar and Start)
+// Configurations: named bundles of Windows settings defined once (Wi-Fi networks, browsers, Taskbar and Start)
 // that policies and single devices apply. Failing configurations come first, so what needs a technician is at the top.
 import { useQuery } from "@tanstack/react-query";
-import { AlertOctagon, Plus, Settings2 } from "lucide-react";
+import { AlertOctagon, LibraryBig, Plus, Settings2 } from "lucide-react";
 import { Link, useNavigate } from "react-router";
 import { DataTable, useList, type Column } from "@/components/table";
-import { Button, EmptyState, PageHeader, Select, Tooltip } from "@/components/ui";
+import { Badge, Button, EmptyState, PageHeader, Select, Tooltip } from "@/components/ui";
 import { ScopeNote } from "@/layout/AppShell";
 import { api, type List } from "@/lib/api";
 import { fmtDateTime, plural, timeAgo } from "@/lib/format";
-import { bundleSummary, CONFIG_GROUPS, CONFIG_TYPE_ORDER, CONFIG_TYPES, useCanEditConfigurations, type Configuration } from "@/lib/configurations";
-import { useMode, useScope } from "@/lib/scope";
+import { bundleSummary, CONFIG_GROUPS, CONFIG_TYPE_ORDER, CONFIG_TYPES, pilotWho, useCanEditConfigurations, type Configuration } from "@/lib/configurations";
+import { useIsAdmin, useMode, useScope } from "@/lib/scope";
 import { useState } from "react";
 import { DeviceCountsLine, TypeChips } from "./parts";
 
@@ -42,6 +42,7 @@ export default function Configurations() {
   const navigate = useNavigate();
   const { single } = useMode();
   const canEdit = useCanEditConfigurations();
+  const isAdmin = useIsAdmin();
   const [type, setType] = useState("");
   // Failing ones first by default, then by name.
   const list = useList<Configuration>("/rmm/configurations", { ...scope.query, type: type || undefined }, { sort: "-failed" });
@@ -52,6 +53,8 @@ export default function Configurations() {
       cell: (c) => (
         <div className="min-w-0 max-w-md">
           <Link to={scope.to(`/configurations/${c.id}`)} className="font-medium text-ink-900 hover:text-brand-700">{c.name}</Link>
+          {c.mode === "report" && <Tooltip content="Devices change nothing; they say what differs"><span className="ml-2"><Badge tone="yellow">Report only</Badge></span></Tooltip>}
+          {c.rollout && <Tooltip content={`Revision ${c.revision} is on ${pilotWho(c.rollout) || "a few devices"} first`}><span className="ml-2"><Badge tone="blue">Pilot</Badge></span></Tooltip>}
           <p className="line-clamp-1 text-[12.5px] text-ink-500">{bundleSummary(c.parts)}</p>
         </div>
       ),
@@ -70,7 +73,7 @@ export default function Configurations() {
       help: "Policies that list it. Device overrides are not counted.",
       cell: (c) => (c.used_by_count ? c.used_by_count : <span className="text-ink-300">0</span>),
     },
-    { key: "devices", header: "Devices", sort: "failed", cell: (c) => <DeviceCountsLine d={c.devices} /> },
+    { key: "devices", header: "Devices", sort: "failed", cell: (c) => <DeviceCountsLine d={c.devices} report={c.mode === "report"} /> },
     {
       key: "updated_at", header: "Updated", sort: true, className: "whitespace-nowrap max-2xl:hidden",
       cell: (c) => (
@@ -87,8 +90,11 @@ export default function Configurations() {
       <PageHeader
         icon={Settings2}
         title="Configurations"
-        subtitle={<><ScopeNote />{!scope.clientId && <span>Named bundles of Windows settings, such as Wi-Fi networks and browser settings. Policies and single devices apply them.</span>}</>}
-        actions={newButton}
+        subtitle={<><ScopeNote />{!scope.clientId && <span>Named bundles of Windows settings. Policies and single devices apply them.</span>}</>}
+        actions={<>
+          {isAdmin && <Button icon={LibraryBig} onClick={() => navigate(scope.to("/admin/policy-templates"))}>Policy templates</Button>}
+          {newButton}
+        </>}
       />
       <ProblemStrip />
       <DataTable
@@ -110,7 +116,7 @@ export default function Configurations() {
           <EmptyState icon={Settings2} title={list.q || type ? "No configurations match" : "No configurations yet"} action={!list.q && !type ? newButton || undefined : undefined}>
             {list.q || type
               ? "Try a different search or type."
-              : "Bundle Wi-Fi networks, Chrome and Edge settings, and the taskbar layout once, then add the bundle to a policy. Devices apply it, keep it applied, and undo it when it is removed."}
+              : "Bundle Wi-Fi networks, browser settings, and the taskbar layout once, then add the bundle to a policy. Devices apply it, keep it applied, and undo it when it is removed."}
           </EmptyState>
         }
       />

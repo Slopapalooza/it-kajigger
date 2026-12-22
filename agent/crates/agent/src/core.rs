@@ -952,6 +952,10 @@ impl Core {
                 }
                 Err(e) => log::error!(target: "lockdown", "the release task failed: {e}"),
             }
+            if !self.lockdown.is_isolated() {
+                // The configurations that keep Windows Firewall on waited for this (protocol section 16.37).
+                self.configs.wake();
+            }
         }
     }
 

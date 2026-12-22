@@ -222,7 +222,7 @@ pub fn method(raw: &str) -> Option<&'static str> {
     METHODS.iter().copied().find(|m| m.eq_ignore_ascii_case(raw.trim()))
 }
 
-fn clip(s: &str, n: usize) -> String {
+pub(crate) fn clip(s: &str, n: usize) -> String {
     s.trim().chars().take(n).collect()
 }
 

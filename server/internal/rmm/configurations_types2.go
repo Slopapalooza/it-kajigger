@@ -541,7 +541,9 @@ var registryTyped = func() []regRule {
 	own("time", vals("machine", svc+`W32Time`, "Start")...)
 	// Every other service's start type belongs to features_services.
 	own("features_services", vals("machine", svc+`*`, "Start", "DelayedAutostart")...)
-	own("browser", key("machine", `SOFTWARE\Policies\Google\Chrome`), key("machine", `SOFTWARE\Policies\Microsoft\Edge`))
+	own("browser", key("machine", `SOFTWARE\Policies\Google\Chrome`), key("machine", `SOFTWARE\Policies\Microsoft\Edge`),
+		key("machine", `SOFTWARE\Policies\BraveSoftware\Brave`))
+	own("firefox", key("machine", `SOFTWARE\Policies\Mozilla\Firefox`))
 	const cv = `Software\Microsoft\Windows\CurrentVersion\`
 	own("taskbar", vals("user", cv+`Explorer\Advanced`, "TaskbarAl", "ShowTaskViewButton", "TaskbarDa", "ShowCopilotButton", "Start_TrackDocs")...)
 	own("taskbar", vals("user", cv+`Search`, "SearchboxTaskbarMode")...)
@@ -926,6 +928,8 @@ func numInt64(v any) int64 {
 		return int64(n)
 	case int64:
 		return n
+	case int32:
+		return int64(n)
 	case int:
 		return int64(n)
 	}

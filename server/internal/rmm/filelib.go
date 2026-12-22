@@ -399,7 +399,8 @@ func (m *module) libraryUses(ctx context.Context) (map[int64][]libraryUse, error
 	trow.Close()
 	// Configurations: wallpaper parts.
 	crow, err := m.a.DB.Query(ctx, `select c.id, c.name, p.settings::text from configuration_parts p join configurations c on c.id = p.configuration_id
-		where p.type = 'wallpaper'`)
+		where p.type = 'wallpaper' union select c.id, c.name, p.settings::text from configuration_everyone_parts p
+		join configurations c on c.id = p.configuration_id where p.type = 'wallpaper'`)
 	if err != nil {
 		return nil, err
 	}

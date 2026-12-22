@@ -131,6 +131,10 @@ pub const CAPABILITIES: &[&str] = &[
     crate::configs::CAPABILITIES_STAGE3[10],
     crate::configs::CAPABILITIES_STAGE3[11],
     crate::configs::CAPABILITIES_STAGE3[12],
+    crate::configs::CAPABILITY_FIREFOX,
+    crate::configs::CAPABILITY_FIREWALL_PROFILES,
+    crate::configs::CAPABILITY_REPORT,
+    "bitlocker_resume",
 ];
 
 /// Announced in `hello` besides [`CAPABILITIES`] when the agent can relay to the JIT module's broker
@@ -1048,6 +1052,13 @@ pub struct BitlockerEnablePayload {
     pub hardware_test: bool,
 }
 
+/// `bitlocker_resume` job payload.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BitlockerResumePayload {
+    /// The Windows drive, such as `C:`.
+    pub mount_point: String,
+}
+
 fn default_bitlocker_method() -> String {
     "XtsAes128".to_string()
 }
@@ -1321,6 +1332,7 @@ pub const SAFE_MODE_REFUSED_KINDS: &[&str] = &[
     "process_kill",
     "uninstall_agent",
     "bitlocker_enable",
+    "bitlocker_resume",
     "library_fetch",
 ];
 
@@ -1344,6 +1356,7 @@ pub const JOB_KINDS: &[&str] = &[
     "list_processes",
     "uninstall_agent",
     "bitlocker_enable",
+    "bitlocker_resume",
     "library_fetch",
 ];
 
@@ -2296,12 +2309,12 @@ mod tests {
         assert_eq!(v["safe_mode"], true);
         assert_eq!(v["server_url"], "https://rmm.example.com");
         assert_eq!(v["capabilities"][0], "script");
-        assert_eq!(v["capabilities"].as_array().map(|a| a.len()), Some(49));
+        assert_eq!(v["capabilities"].as_array().map(|a| a.len()), Some(53));
         for c in crate::configs::CAPABILITIES_STAGE2.iter().chain(&crate::configs::CAPABILITIES_STAGE3) {
             assert!(CAPABILITIES.contains(&c), "{c}");
         }
         assert!(CAPABILITIES.contains(&"file_library"));
-        for c in ["configurations", "config.wifi", "config.browser", "config.taskbar"] {
+        for c in ["configurations", "config.wifi", "config.browser", "config.taskbar", "config.firefox", "config.firewall_profiles", "config.report"] {
             assert!(CAPABILITIES.contains(&c), "{c}");
         }
         assert!(CAPABILITIES.contains(&"software_replace"));
@@ -2313,6 +2326,7 @@ mod tests {
         assert!(CAPABILITIES.contains(&"remote"));
         assert!(CAPABILITIES.contains(&"snmp_relay"));
         assert!(CAPABILITIES.contains(&"bitlocker_enable"));
+        assert!(CAPABILITIES.contains(&"bitlocker_resume"));
         assert!(CAPABILITIES.contains(&"desktop_preview"));
     }
 
@@ -2381,6 +2395,9 @@ mod tests {
             ("XtsAes128", true, false)
         );
         assert!(SAFE_MODE_REFUSED_KINDS.contains(&"bitlocker_enable"));
+        let p: BitlockerResumePayload = serde_json::from_value(json!({"mount_point": "C:"})).expect("resume");
+        assert_eq!(p.mount_point, "C:");
+        assert!(JOB_KINDS.contains(&"bitlocker_resume") && SAFE_MODE_REFUSED_KINDS.contains(&"bitlocker_resume"));
         assert!(CAPABILITIES.contains(&"software_icons"));
     }
 
@@ -3348,8 +3365,8 @@ mod tests {
         for kind in SAFE_MODE_REFUSED_KINDS {
             assert!(JOB_KINDS.contains(kind), "{kind}");
         }
-        assert_eq!(SAFE_MODE_REFUSED_KINDS.len(), 13);
-        assert_eq!(JOB_KINDS.len(), 19);
+        assert_eq!(SAFE_MODE_REFUSED_KINDS.len(), 14);
+        assert_eq!(JOB_KINDS.len(), 20);
         assert!(SAFE_MODE_REFUSED_KINDS.contains(&"library_fetch"));
     }
 

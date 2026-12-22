@@ -1,23 +1,24 @@
 // Configurations: the shapes of docs/api/rmm.md ("Configurations"), the settings of each part type (agent protocol
 // 16.2 to 16.31), and what the configuration pages, the policy editor, and the device page share. A configuration is a
-// named bundle of parts of different types (Wi-Fi networks, Chrome and Edge, Taskbar and Start); policies and device
+// named bundle of parts of different types (Wi-Fi networks, browsers, Taskbar and Start); policies and device
 // overrides attach whole bundles.
 import { useQuery } from "@tanstack/react-query";
 import {
-  AppWindow, BadgeCheck, Ban, BatteryCharging, BrickWall, Building, Clock, Cloud, FileCode, FileText, FolderOpen, HardDrive, Image, KeyRound, KeySquare,
-  LayoutPanelLeft, ListTree, Lock, Printer, Puzzle, ScreenShare, ShieldCheck, Tag, UserCog, Users, Waypoints, Wifi, type LucideIcon,
+  AppWindow, BadgeCheck, Ban, BatteryCharging, BrickWall, BrickWallShield, Building, ClipboardList, Clock, Cloud, FileCode, FileText, Flame, FolderOpen, HardDrive, Image, KeyRound, KeySquare,
+  LayoutPanelLeft, ListTree, Lock, LockKeyhole, Printer, Puzzle, ScreenShare, ShieldCheck, Tag, UserCog, Users, Waypoints, Wifi, type LucideIcon,
 } from "lucide-react";
 import { groupLabel, KNOWN_FOLDERS, OFFICE_APPS } from "./configStage3";
 import { EXPLORER, HARDENING, PASSWORD_FIELDS, POWER_FIELDS, RESTRICTIONS } from "./configCatalog";
+import { groupPolicyLabel } from "./policyTemplates";
 import type { Tone } from "@/components/ui";
 import { api, type List } from "./api";
 import { useCanEdit, useUser } from "./scope";
 
 export type ConfigType =
-  | "wifi" | "browser" | "taskbar" | "explorer" | "wallpaper" | "time" | "power" | "screen_lock" | "local_accounts" | "password_policy"
+  | "wifi" | "browser" | "firefox" | "taskbar" | "explorer" | "wallpaper" | "time" | "power" | "screen_lock" | "local_accounts" | "password_policy"
   | "hardening" | "restrictions" | "features_services" | "registry" | "script"
   | "domain_join" | "device_name" | "admin_password" | "local_groups" | "mapped_drives" | "printers" | "certificates" | "firewall_rules" | "vpn"
-  | "onedrive" | "remote_desktop" | "office";
+  | "onedrive" | "remote_desktop" | "office" | "bitlocker" | "firewall_profiles" | "group_policy";
 export type ConfigScope = "machine" | "user";
 export type ConfigDeviceClass = "workstation" | "server" | "all";
 
@@ -31,7 +32,7 @@ export type WifiEap = {
 export type WifiSettings = { ssid: string; security: WifiSecurity; auto_connect: boolean; hidden: boolean; eap?: WifiEap };
 export const isEnterprise = (s: string | undefined) => s === "wpa2_enterprise" || s === "wpa3_enterprise";
 
-export type BrowserName = "chrome" | "edge";
+export type BrowserName = "chrome" | "edge" | "brave";
 export type PolicyValue = string | number | boolean | string[];
 /** `browsers`: the browsers the entry is for, a subset of the item's; absent means all of them. Names are unique per browser. */
 export type BrowserPolicy = { name: string; value: PolicyValue; level: "mandatory" | "recommended"; browsers?: BrowserName[] };
@@ -48,7 +49,28 @@ export type ConfigSettings = WifiSettings | BrowserSettings | TaskbarSettings;
 
 // ---------------------------------------------------------------- API shapes
 
-export type ConfigDeviceCounts = { applied: number; waiting: number; failed: number; other: number };
+/** `differs`: a report-only configuration found something other than what it sets. */
+export type ConfigDeviceCounts = { applied: number; waiting: number; differs: number; failed: number; other: number };
+export const NO_DEVICES: ConfigDeviceCounts = { applied: 0, waiting: 0, differs: 0, failed: 0, other: 0 };
+
+/** `apply`: devices take the settings; `report`: they only say what differs (agent protocol 16.38). */
+export type ConfigMode = "apply" | "report";
+/**
+ * A running pilot: its devices have the current revision, the others keep `everyone_revision` (null: they do not have
+ * the configuration yet). `releases_at` is when it goes to everyone by itself; `hold` says why it has not.
+ */
+export type ConfigRollout = {
+  stage: "pilot"; percent: number; group_id: number | null; group_name: string; release_hours: number | null; started_at: string; releases_at: string | null;
+  hold: string; everyone_revision: number | null; everyone_mode: ConfigMode | null; devices: ConfigDeviceCounts;
+};
+/** Who a change goes to, in a create or PATCH request. */
+export type RolloutRequest = { stage: "all" } | { stage: "pilot"; percent: number; group_id: number | null; release_hours: number | null };
+
+/** A starting point for a new configuration. Its parts are copied into the new one. */
+export type ConfigTemplate = {
+  id: string; name: string; description: string; device_class: ConfigDeviceClass; notes: string[];
+  parts: { type: ConfigType; label: string; settings: Record<string, any> }[];
+};
 
 /**
  * The domain refused a join account's sign-in on one device (16.19): devices get no more of this password until it is
@@ -73,6 +95,7 @@ export type Configuration = {
   /** The distinct part types, in part order. */
   types: ConfigType[];
   revision: number;
+  mode: ConfigMode; rollout: ConfigRollout | null;
   used_by_count: number; devices: ConfigDeviceCounts;
   created_at: string; created_by_name: string | null; updated_at: string; updated_by_name: string | null;
 };
@@ -82,7 +105,7 @@ export type ConfigurationDetail = Configuration & {
 };
 /** A revision keeps the parts' settings, never their secrets: only whether a part's secret changed. */
 export type ConfigRevisionPart = { id: number; type: ConfigType; settings: Record<string, any>; secret_changed?: boolean };
-export type ConfigRevision = { revision: number; parts: ConfigRevisionPart[]; note: string | null; changed_at: string; changed_by_name: string | null };
+export type ConfigRevision = { revision: number; mode?: ConfigMode; parts: ConfigRevisionPart[]; note: string | null; changed_at: string; changed_by_name: string | null };
 
 export type ConfigKeyState = { key: string; state: string; detail: string };
 export type ConfigUserState = { sid: string; account: string; state: string; detail: string };
@@ -98,18 +121,22 @@ export type ConfigPartState = {
   detail: string | null; warnings: string[] | null; keys: ConfigKeyState[] | null; users: ConfigUserState[] | null;
   applied_at: string | null; checked_at: string | null; drift_corrections: number; last_drift_at: string | null;
   skipped_keys: string[] | null; overridden_by: { key: string; configuration_id: number; name: string }[] | null;
+  /** Group Policy settings only: the names of the settings behind the keys that are not applied, by key in lowercase. */
+  key_labels?: Record<string, string>;
 };
 
 /** A device of a configuration (`GET /rmm/configurations/{id}/devices`): one row per device, its worst part state. */
 export type ConfigDevice = {
   device_id: number; device_name: string; client_id: number; client_name: string; online: boolean; state: string; revision: number | null;
   sources: ConfigSource[] | null; agent_supported: boolean; parts: ConfigPartState[] | null;
+  /** In the running pilot. `mode`: what the device does with it. */
+  pilot?: boolean; mode?: ConfigMode;
 };
 
 /** One configuration on a device (`GET /rmm/devices/{id}/configurations`), with its worst part state. */
 export type DeviceConfigItem = {
   configuration_id: number; name: string; state: string; revision: number | null; current_revision: number;
-  sources: ConfigSource[] | null; parts: ConfigPartState[] | null;
+  sources: ConfigSource[] | null; parts: ConfigPartState[] | null; pilot?: boolean; mode?: ConfigMode;
 };
 export type DeviceConfigurations = { supported: boolean; items: DeviceConfigItem[]; reported_at: string | null };
 
@@ -173,8 +200,12 @@ export const CONFIG_TYPES: Record<ConfigType, {
     blurb: "Windows Firewall rules that allow or block traffic by port, address, and program.",
   },
   browser: {
-    label: "Chrome and Edge", section: "Chrome and Edge", short: "Chrome and Edge", icon: AppWindow, scope: "machine", multiple: false, group: "Apps and browsers",
-    blurb: "Browser policies: homepage, extensions, password manager, and more.",
+    label: "Chrome, Edge, and Brave", section: "Chrome, Edge, and Brave", short: "Chrome, Edge, Brave", icon: AppWindow, scope: "machine", multiple: false, group: "Apps and browsers",
+    blurb: "Browser policies: homepage, extensions, password manager, notifications, and more.",
+  },
+  firefox: {
+    label: "Firefox", section: "Firefox", short: "Firefox", icon: Flame, scope: "machine", multiple: false, group: "Apps and browsers",
+    blurb: "Firefox policies: homepage, extensions, saved passwords, notifications, and more.",
   },
   onedrive: {
     label: "OneDrive", section: "OneDrive", short: "OneDrive", icon: Cloud, scope: "machine", multiple: false, group: "Apps and browsers",
@@ -244,6 +275,14 @@ export const CONFIG_TYPES: Record<ConfigType, {
     label: "Remote Desktop", section: "Remote Desktop", short: "Remote Desktop", icon: ScreenShare, scope: "machine", multiple: false, group: "Device",
     blurb: "Allow Remote Desktop connections, require Network Level Authentication, and open the firewall for it.",
   },
+  bitlocker: {
+    label: "BitLocker", section: "BitLocker", short: "BitLocker", icon: LockKeyhole, scope: "machine", multiple: false, group: "Security",
+    blurb: "BitLocker turned on by itself on every device that is ready for it, with the recovery key stored here first.",
+  },
+  firewall_profiles: {
+    label: "Windows Firewall", section: "Windows Firewall", short: "Firewall on", icon: BrickWallShield, scope: "machine", multiple: false, group: "Security",
+    blurb: "Windows Firewall kept on for each kind of network, and unexpected inbound connections blocked.",
+  },
   certificates: {
     label: "Certificates", section: "Certificates", short: "Certificates", icon: BadgeCheck, scope: "machine", multiple: true, group: "Security",
     blurb: "Trusted root and intermediate certificates, and trusted publishers, in the device's certificate stores.",
@@ -259,6 +298,10 @@ export const CONFIG_TYPES: Record<ConfigType, {
   features_services: {
     label: "Features and services", section: "Features and services", short: "Features", icon: Puzzle, scope: "machine", multiple: false, group: "Security",
     blurb: "Windows optional features on or off, and how services start.",
+  },
+  group_policy: {
+    label: "Group Policy settings", section: "Group Policy settings", short: "Group Policy", icon: ClipboardList, scope: "machine", multiple: true, group: "Advanced",
+    blurb: "Any Group Policy setting by its name, from Microsoft's or a software vendor's templates, for what the other sections do not cover.",
   },
   registry: {
     label: "Registry values", section: "Registry values", short: "Registry", icon: ListTree, scope: "machine", multiple: true, group: "Advanced",
@@ -283,6 +326,7 @@ export function scriptTitle(code: string | null | undefined): string {
 export function partLabel(type: string, settings: Record<string, any> | null | undefined): string {
   if (type === "wifi" && settings?.ssid) return String(settings.ssid);
   if (type === "vpn" && settings?.name) return String(settings.name);
+  if (type === "browser" && settings?.browsers?.length) return browserNames(settings.browsers) || typeLabel(type);
   if (type === "local_groups" && settings?.groups?.length) return settings.groups.map((g: { group: string }) => groupLabel(g.group)).join(", ");
   if (type === "mapped_drives" && settings?.drives?.length) return `Drives ${settings.drives.map((d: { letter: string }) => `${d.letter.toUpperCase()}:`).join(" ")}`;
   if (type === "printers") {
@@ -295,6 +339,7 @@ export function partLabel(type: string, settings: Record<string, any> | null | u
     return `${first.name || CERT_STORES.find((s) => s.value === first.store)?.label || "Certificate"}${more}`;
   }
   if (type === "firewall_rules" && settings?.rules?.length) return settings.rules.length === 1 ? String(settings.rules[0].name) : `${settings.rules[0].name} and ${settings.rules.length - 1} more`;
+  if (type === "group_policy") return groupPolicyLabel(settings?.policies) || typeLabel(type);
   if (type === "registry" && settings?.values?.length) {
     const first = settings.values[0];
     const more = settings.values.length > 1 ? ` and ${settings.values.length - 1} more` : "";
@@ -319,6 +364,8 @@ export const CONFIG_STATE: Record<string, { label: string; tone: Tone; help: str
   waiting_download: { label: "Downloading", tone: "blue", help: "A file from the library is on its way to the device." },
   waiting_network: { label: "Waits for the network", tone: "blue", help: "It needs something on the network that is not there now, such as a domain controller, or a VPN connection that is in use." },
   waiting_restart: { label: "Waits for a restart", tone: "blue", help: "Windows applies the change at the next restart. The agent restarts a device only for a domain join or a new name, when the part says so." },
+  in_progress: { label: "In progress", tone: "blue", help: "BitLocker is being turned on, or Windows is encrypting the drive." },
+  differs: { label: "Differs", tone: "yellow", help: "Report only: the device has something else than this configuration sets. Nothing was changed." },
   removing: { label: "Removing", tone: "blue", help: "No longer applied; the agent is undoing what it set." },
   failed: { label: "Failed", tone: "red", help: "The agent tried and could not apply it." },
   not_applicable: { label: "Not applicable", tone: "gray", help: "It does not apply to this device." },
@@ -332,7 +379,7 @@ export const stateOf = (s: string | null | undefined) => CONFIG_STATE[s ?? "pend
  * failed part fails the bundle; an applied part outranks one that does not apply to the device.
  */
 const STATE_ORDER = [
-  "failed", "unsupported", "waiting_secret", "waiting_download", "waiting_network", "waiting_restart", "pending", "removing", "waiting_sign_in", "applied", "overridden", "not_applicable",
+  "failed", "differs", "unsupported", "waiting_secret", "waiting_download", "waiting_network", "waiting_restart", "in_progress", "pending", "removing", "waiting_sign_in", "applied", "overridden", "not_applicable",
 ];
 export function worstState(states: (string | null | undefined)[]): string {
   let best = "";
@@ -346,7 +393,7 @@ export function worstState(states: (string | null | undefined)[]): string {
   return best || "pending";
 }
 /** Device states grouped as the counts are: `waiting` covers pending, sign-in, server, and removing. */
-export const isWaiting = (s: string) => ["pending", "waiting_sign_in", "waiting_secret", "waiting_download", "waiting_network", "waiting_restart", "removing"].includes(s);
+export const isWaiting = (s: string) => ["pending", "waiting_sign_in", "waiting_secret", "waiting_download", "waiting_network", "waiting_restart", "in_progress", "removing"].includes(s);
 
 // ---------------------------------------------------------------- hooks
 
@@ -417,7 +464,14 @@ export const CERT_STORES: { value: "root" | "ca" | "trusted_publisher"; label: s
 
 // ---------------------------------------------------------------- browsers
 
-export const BROWSERS: { value: BrowserName; label: string }[] = [{ value: "chrome", label: "Chrome" }, { value: "edge", label: "Edge" }];
+export const BROWSERS: { value: BrowserName; label: string }[] = [{ value: "chrome", label: "Chrome" }, { value: "edge", label: "Edge" }, { value: "brave", label: "Brave" }];
+/** Browsers in the order of BROWSERS, each once; unknown ones are left out. */
+export const orderedBrowsers = (b: readonly string[] | null | undefined): BrowserName[] => BROWSERS.map((x) => x.value).filter((x) => b?.includes(x));
+/** Browsers in words: "Chrome and Edge", "Chrome, Edge, and Brave". */
+export function browserNames(b: readonly string[] | null | undefined): string {
+  const names = orderedBrowsers(b).map((x) => BROWSERS.find((y) => y.value === x)!.label);
+  return names.length > 2 ? `${names.slice(0, -1).join(", ")}, and ${names[names.length - 1]}` : names.join(" and ");
+}
 
 export type CuratedKind = "text" | "list" | "bool" | "choice";
 /**
@@ -426,11 +480,13 @@ export type CuratedKind = "text" | "list" | "bool" | "choice";
  */
 export type CuratedSetting = {
   key: string; label: string; help: string; kind: CuratedKind; group: string;
-  /** Policy names per browser; the first is the one the value is read back from. */
+  /** Policy names per browser; the first is the one the value is read back from. None: the browser does not have it. */
   names: Record<BrowserName, string[]>;
   choices?: { value: string; label: string }[];
+  /** For "bool": the answer it starts with when it is switched on (No when left out). */
+  startYes?: boolean;
   placeholder?: string;
-  /** Chrome and Edge ignore it on Windows devices that are not domain-joined or managed. */
+  /** The browsers ignore it on Windows devices that are not domain-joined or managed. */
   workgroup?: boolean;
   /** Users may be allowed to change it (written as recommended). */
   recommendable?: boolean;
@@ -438,6 +494,8 @@ export type CuratedSetting = {
   fromPolicies: (find: (name: string) => PolicyValue | undefined, b: BrowserName) => any;
 };
 
+const same = (...names: string[]): Record<BrowserName, string[]> => ({ chrome: names, edge: names, brave: names });
+const braveOnly = (name: string): Record<BrowserName, string[]> => ({ chrome: [], edge: [], brave: [name] });
 const one = (name: string, conv: (v: any) => PolicyValue = (v) => v) => ({
   toPolicies: (v: any) => [{ name, value: conv(v) }],
   fromPolicies: (find: (n: string) => PolicyValue | undefined) => find(name),
@@ -446,84 +504,113 @@ const one = (name: string, conv: (v: any) => PolicyValue = (v) => v) => ({
 export const CURATED: CuratedSetting[] = [
   {
     key: "homepage", label: "Homepage", group: "Start pages", kind: "text", placeholder: "https://intranet.example", workgroup: true, recommendable: true,
-    help: "The page the Home button opens.", names: { chrome: ["HomepageLocation", "HomepageIsNewTabPage"], edge: ["HomepageLocation", "HomepageIsNewTabPage"] },
+    help: "The page the Home button opens.", names: same("HomepageLocation", "HomepageIsNewTabPage"),
     toPolicies: (v) => [{ name: "HomepageLocation", value: String(v) }, { name: "HomepageIsNewTabPage", value: false }],
     fromPolicies: (find) => find("HomepageLocation"),
   },
   {
     key: "startup_pages", label: "Pages that open at start", group: "Start pages", kind: "list", placeholder: "https://intranet.example", workgroup: true, recommendable: true,
-    help: "The browser opens these pages when it starts.", names: { chrome: ["RestoreOnStartupURLs", "RestoreOnStartup"], edge: ["RestoreOnStartupURLs", "RestoreOnStartup"] },
+    help: "The browser opens these pages when it starts.", names: same("RestoreOnStartupURLs", "RestoreOnStartup"),
     toPolicies: (v) => [{ name: "RestoreOnStartup", value: 4 }, { name: "RestoreOnStartupURLs", value: v as string[] }],
     fromPolicies: (find) => find("RestoreOnStartupURLs"),
   },
   {
     key: "new_tab_page", label: "New tab page", group: "Start pages", kind: "text", placeholder: "https://intranet.example", workgroup: true, recommendable: true,
-    help: "The page a new tab shows.", names: { chrome: ["NewTabPageLocation"], edge: ["NewTabPageLocation"] }, ...one("NewTabPageLocation"),
+    help: "The page a new tab shows.", names: same("NewTabPageLocation"), ...one("NewTabPageLocation"),
   },
   {
     key: "force_extensions", label: "Install these extensions", group: "Extensions", kind: "list", placeholder: "aapbdbdomjkkjkaonfhkkikfgjllcleb",
-    help: "Extension IDs from the browser's store; users cannot remove them. For an extension from elsewhere, add ;<update URL> after the ID (only on domain-joined or managed devices).",
-    names: { chrome: ["ExtensionInstallForcelist"], edge: ["ExtensionInstallForcelist"] }, ...one("ExtensionInstallForcelist"),
+    help: "Extension IDs from the browser's store (Brave uses Chrome's); users cannot remove them. For an extension from elsewhere, add ;<update URL> after the ID (only on domain-joined or managed devices).",
+    names: same("ExtensionInstallForcelist"), ...one("ExtensionInstallForcelist"),
   },
   {
     key: "block_extensions", label: "Block these extensions", group: "Extensions", kind: "list", placeholder: "* (all extensions)",
     help: "Extension IDs users cannot install. Enter * to block every extension except the allowed ones below.",
-    names: { chrome: ["ExtensionInstallBlocklist"], edge: ["ExtensionInstallBlocklist"] }, ...one("ExtensionInstallBlocklist"),
+    names: same("ExtensionInstallBlocklist"), ...one("ExtensionInstallBlocklist"),
   },
   {
     key: "allow_extensions", label: "Allow these extensions", group: "Extensions", kind: "list", placeholder: "aapbdbdomjkkjkaonfhkkikfgjllcleb",
-    help: "Extension IDs users may install even when * is blocked.", names: { chrome: ["ExtensionInstallAllowlist"], edge: ["ExtensionInstallAllowlist"] }, ...one("ExtensionInstallAllowlist"),
+    help: "Extension IDs users may install even when * is blocked.", names: same("ExtensionInstallAllowlist"), ...one("ExtensionInstallAllowlist"),
   },
   {
     key: "password_manager", label: "Save passwords in the browser", group: "Privacy and sign-in", kind: "bool", recommendable: true,
-    help: "Off: the browser never offers to save passwords.", names: { chrome: ["PasswordManagerEnabled"], edge: ["PasswordManagerEnabled"] }, ...one("PasswordManagerEnabled"),
+    help: "No: the browser never offers to save passwords.", names: same("PasswordManagerEnabled"), ...one("PasswordManagerEnabled"),
   },
   {
     key: "browser_signin", label: "Browser sign-in", group: "Privacy and sign-in", kind: "choice",
     help: "Whether users can sign in to the browser with an account.",
     choices: [{ value: "1", label: "Allowed" }, { value: "0", label: "Not allowed" }, { value: "2", label: "Required" }],
-    names: { chrome: ["BrowserSignin"], edge: ["BrowserSignin"] }, ...one("BrowserSignin", Number),
+    names: same("BrowserSignin"), ...one("BrowserSignin", Number),
   },
   {
-    key: "sync_off", label: "Turn off sync", group: "Privacy and sign-in", kind: "bool",
-    help: "On: bookmarks, passwords, and history are not synced to the user's account.", names: { chrome: ["SyncDisabled"], edge: ["SyncDisabled"] }, ...one("SyncDisabled"),
+    key: "sync_off", label: "Turn off sync", group: "Privacy and sign-in", kind: "bool", startYes: true,
+    help: "Yes: bookmarks, passwords, and history are not synced to the user's account.", names: same("SyncDisabled"), ...one("SyncDisabled"),
   },
   {
     key: "private_mode", label: "Private windows", group: "Privacy and sign-in", kind: "choice",
-    help: "Incognito in Chrome, InPrivate in Edge.",
+    help: "Incognito in Chrome, InPrivate in Edge, private windows in Brave.",
     choices: [{ value: "0", label: "Available" }, { value: "1", label: "Not available" }, { value: "2", label: "Always private" }],
-    names: { chrome: ["IncognitoModeAvailability"], edge: ["InPrivateModeAvailability"] },
-    toPolicies: (v, b) => [{ name: b === "chrome" ? "IncognitoModeAvailability" : "InPrivateModeAvailability", value: Number(v) }],
-    fromPolicies: (find, b) => find(b === "chrome" ? "IncognitoModeAvailability" : "InPrivateModeAvailability"),
+    names: { ...same("IncognitoModeAvailability"), edge: ["InPrivateModeAvailability"] },
+    toPolicies: (v, b) => [{ name: b === "edge" ? "InPrivateModeAvailability" : "IncognitoModeAvailability", value: Number(v) }],
+    fromPolicies: (find, b) => find(b === "edge" ? "InPrivateModeAvailability" : "IncognitoModeAvailability"),
   },
   {
     key: "dev_tools", label: "Developer tools", group: "Security", kind: "choice",
     help: "Whether users can open the developer tools.",
     choices: [{ value: "1", label: "Allowed" }, { value: "0", label: "Allowed, except on extensions the policy installs" }, { value: "2", label: "Not allowed" }],
-    names: { chrome: ["DeveloperToolsAvailability"], edge: ["DeveloperToolsAvailability"] }, ...one("DeveloperToolsAvailability", Number),
+    names: same("DeveloperToolsAvailability"), ...one("DeveloperToolsAvailability", Number),
   },
   {
     key: "safe_browsing", label: "Dangerous site protection", group: "Security", kind: "choice",
-    help: "Safe Browsing in Chrome, SmartScreen in Edge. Enhanced applies to Chrome; Edge turns SmartScreen on.",
+    help: "Safe Browsing in Chrome and Brave, SmartScreen in Edge. Enhanced applies to Chrome alone; Edge and Brave then get On.",
     choices: [{ value: "1", label: "On" }, { value: "2", label: "Enhanced (Chrome)" }, { value: "0", label: "Off" }],
-    names: { chrome: ["SafeBrowsingProtectionLevel"], edge: ["SmartScreenEnabled"] },
-    toPolicies: (v, b) => (b === "chrome" ? [{ name: "SafeBrowsingProtectionLevel", value: Number(v) }] : [{ name: "SmartScreenEnabled", value: Number(v) !== 0 }]),
+    names: { ...same("SafeBrowsingProtectionLevel"), edge: ["SmartScreenEnabled"] },
+    toPolicies: (v, b) => (b === "edge" ? [{ name: "SmartScreenEnabled", value: Number(v) !== 0 }]
+      : [{ name: "SafeBrowsingProtectionLevel", value: b === "brave" ? Math.min(Number(v), 1) : Number(v) }]),
     fromPolicies: (find, b) => {
-      if (b === "chrome") return find("SafeBrowsingProtectionLevel");
+      if (b !== "edge") return find("SafeBrowsingProtectionLevel");
       const e = find("SmartScreenEnabled");
       return e === undefined ? undefined : e ? 1 : 0;
     },
   },
   {
-    key: "popups", label: "Pop-ups", group: "Security", kind: "choice", recommendable: true,
+    // Not `recommendable`, like notifications below: Edge takes both policies only as mandatory.
+    key: "popups", label: "Pop-ups", group: "Security", kind: "choice",
     help: "Whether sites may open pop-up windows.",
     choices: [{ value: "2", label: "Blocked" }, { value: "1", label: "Allowed" }],
-    names: { chrome: ["DefaultPopupsSetting"], edge: ["DefaultPopupsSetting"] }, ...one("DefaultPopupsSetting", Number),
+    names: same("DefaultPopupsSetting"), ...one("DefaultPopupsSetting", Number),
+  },
+  {
+    key: "notifications", label: "Website notifications", group: "Security", kind: "choice",
+    help: "The push notifications websites show on the desktop. Blocked: no website can show them or ask to.",
+    choices: [{ value: "2", label: "Blocked for every website" }, { value: "3", label: "Each website asks" }, { value: "1", label: "Allowed for every website" }],
+    names: same("DefaultNotificationsSetting"), ...one("DefaultNotificationsSetting", Number),
+  },
+  {
+    key: "brave_rewards_off", label: "Turn off Brave Rewards", group: "Brave", kind: "bool", startYes: true,
+    help: "Yes: no Rewards button, no ads from Brave, and no tokens to earn.", names: braveOnly("BraveRewardsDisabled"), ...one("BraveRewardsDisabled"),
+  },
+  {
+    key: "brave_wallet_off", label: "Turn off Brave Wallet", group: "Brave", kind: "bool", startYes: true,
+    help: "Yes: the cryptocurrency wallet built into Brave is gone.", names: braveOnly("BraveWalletDisabled"), ...one("BraveWalletDisabled"),
+  },
+  {
+    key: "brave_vpn_off", label: "Turn off Brave VPN", group: "Brave", kind: "bool", startYes: true,
+    help: "Yes: Brave does not offer or connect its paid VPN.", names: braveOnly("BraveVPNDisabled"), ...one("BraveVPNDisabled"),
+  },
+  {
+    key: "brave_ai_off", label: "Turn off Leo, the AI assistant", group: "Brave", kind: "bool", startYes: true,
+    help: "Yes: users cannot open Leo, Brave's AI chat.", names: braveOnly("BraveAIChatEnabled"),
+    toPolicies: (v) => [{ name: "BraveAIChatEnabled", value: !v }],
+    fromPolicies: (find) => { const v = find("BraveAIChatEnabled"); return v === undefined ? undefined : !v; },
+  },
+  {
+    key: "brave_tor_off", label: "Turn off private windows with Tor", group: "Brave", kind: "bool", startYes: true,
+    help: "Yes: users cannot open Tor windows, which hide the websites they visit from your network and its filters.", names: braveOnly("TorDisabled"), ...one("TorDisabled"),
   },
 ];
-
-/** Every policy name the curated settings write, per browser, lowercase. */
-export const curatedNames = (b: BrowserName) => new Set(CURATED.flatMap((c) => c.names[b].map((n) => n.toLowerCase())));
+/** The curated settings at least one of these browsers has. */
+export const curatedFor = (all: BrowserName[]) => CURATED.filter((c) => all.some((b) => c.names[b].length > 0));
 
 export const POLICY_NAME_RE = /^[A-Za-z][A-Za-z0-9]{0,99}$/;
 
@@ -540,16 +627,6 @@ export function policyValueProblem(v: PolicyValue): string | null {
   if (v.length > 8192) return "Text is at most 8,192 characters.";
   if (v.includes("\u0000")) return "Text cannot hold a NUL character.";
   return null;
-}
-
-/** `browsers` of an entry as the label of the "Only for" choice. */
-export const onlyForLabel = (b: BrowserName[] | undefined) => (!b?.length || b.length > 1 ? "Both" : b[0] === "chrome" ? "Chrome" : "Edge");
-
-/** A policy value for a short summary. */
-export function describeValue(v: PolicyValue): string {
-  if (typeof v === "boolean") return v ? "true" : "false";
-  if (Array.isArray(v)) return v.length === 1 ? v[0]! : `${v.length} entries`;
-  return String(v);
 }
 
 // ---------------------------------------------------------------- taskbar
@@ -571,6 +648,28 @@ export function taskbarValueLabel(k: string, v: string | boolean): string {
   return def?.choices.find((c) => c.value === String(v))?.label ?? String(v);
 }
 
+// ---------------------------------------------------------------- Windows Firewall
+
+export const FIREWALL_PROFILES: { value: "domain" | "private" | "public"; label: string; help: string }[] = [
+  { value: "domain", label: "Domain networks", help: "The network of the device's own Active Directory domain." },
+  { value: "private", label: "Private networks", help: "Networks marked as private, such as an office or a home." },
+  { value: "public", label: "Public networks", help: "Every other network, such as a hotel or an airport. Windows treats a new network as public." },
+];
+
+// ---------------------------------------------------------------- pilots
+
+/** Who a pilot is for: "10% of devices and the group Front desk". */
+export function pilotWho(p: { percent: number; group_id?: number | null; group_name?: string }): string {
+  return [p.percent > 0 ? `${p.percent}% of its devices` : "", p.group_name ? `the group ${p.group_name}` : ""].filter(Boolean).join(" and ");
+}
+
+/** The starting points for a new configuration. */
+export function useConfigTemplates(enabled = true) {
+  return useQuery({
+    queryKey: ["configuration-templates"], queryFn: () => api.get<List<ConfigTemplate>>("/rmm/configuration-templates"), staleTime: Infinity, enabled,
+  });
+}
+
 // ---------------------------------------------------------------- summaries and conflict keys
 
 /** The parts of a bundle in a few words: "BWL-Office, BWL-Guest · Taskbar and Start". */
@@ -580,7 +679,8 @@ export function bundleSummary(parts: { type: string; settings: Record<string, an
   for (const t of CONFIG_TYPE_ORDER) {
     const mine = parts.filter((p) => p.type === t);
     if (!mine.length) continue;
-    out.push(t === "wifi" ? `Wi-Fi ${mine.map((p) => partLabel(p.type, p.settings)).join(", ")}` : typeLabel(t));
+    const labels = mine.map((p) => partLabel(p.type, p.settings)).join(", ");
+    out.push(t === "wifi" ? `Wi-Fi ${labels}` : t === "browser" ? labels : typeLabel(t));
   }
   return out.join(" · ");
 }
@@ -592,10 +692,9 @@ export function summarize(type: string, s: Record<string, any> | null | undefine
     const sec = WIFI_SECURITY.find((x) => x.value === s.security)?.label ?? s.security;
     return `${sec}${s.hidden ? " · hidden network" : ""}${s.auto_connect === false ? " · connects when chosen" : ""}`;
   }
-  if (type === "browser") {
-    const b = (s.browsers ?? []).map((x: string) => BROWSERS.find((y) => y.value === x)?.label ?? x).join(" and ");
+  if (type === "browser" || type === "firefox") {
     const n = (s.policies ?? []).length;
-    return `${b || "No browser"} · ${n} ${n === 1 ? "policy" : "policies"}`;
+    return `${n} ${n === 1 ? "policy" : "policies"}`;
   }
   if (type === "taskbar") {
     const vals = Object.entries(s.values ?? {}) as [string, TaskbarValue][];
@@ -604,6 +703,7 @@ export function summarize(type: string, s: Record<string, any> | null | undefine
   const count = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
   const set = (o: Record<string, any> | null | undefined) => Object.values(o ?? {}).filter((v) => v !== null && v !== undefined).length;
   if (type === "explorer") return count(Object.keys(s.values ?? {}).length, "setting");
+  if (type === "group_policy") return `${s.hive === "user" ? "Each user" : "The device"} · ${count((s.policies ?? []).length, "setting")}`;
   if (type === "registry") return `${s.hive === "user" ? "Each user" : "The device"} · ${count((s.values ?? []).length, "value")}`;
   if (type === "script") return `${s.run_as === "user" ? "As each signed-in user" : "As SYSTEM"} · ${s.check === "daily" ? "daily" : "hourly"}${s.fix ? " · fixes" : " · reports only"}`;
   if (type === "features_services") return [s.features?.length ? count(s.features.length, "feature") : "", s.services?.length ? count(s.services.length, "service") : ""].filter(Boolean).join(" · ");
@@ -627,6 +727,12 @@ export function summarize(type: string, s: Record<string, any> | null | undefine
     return CERT_STORES.map((x) => (by(x.value) ? `${by(x.value)} ${x.label.toLowerCase()}` : "")).filter(Boolean).join(" · ");
   }
   if (type === "firewall_rules") return count((s.rules ?? []).length, "rule");
+  if (type === "bitlocker") return `${s.method === "XtsAes256" ? "XTS-AES 256" : "XTS-AES 128"} · ${s.used_space_only === false ? "whole drive" : "used space only"}`;
+  if (type === "firewall_profiles") {
+    const all = (s.profiles ?? []).length === FIREWALL_PROFILES.length;
+    const on = all ? "On for every network" : `On for ${(s.profiles ?? []).map((p: string) => FIREWALL_PROFILES.find((x) => x.value === p)?.label.toLowerCase() ?? p).join(" and ")}`;
+    return [on, s.block_inbound ? "unexpected connections blocked" : "", s.log_dropped === true ? "logs dropped packets" : ""].filter(Boolean).join(" · ");
+  }
   if (type === "vpn") return `${s.server ?? ""} · ${String(s.tunnel ?? "").toUpperCase()}${s.split_tunneling ? " · split tunneling" : ""}`;
   if (type === "onedrive") {
     const f = (s.folder_backup?.folders ?? []).map((x: string) => KNOWN_FOLDERS.find((k) => k.value === x)?.label ?? x);
@@ -642,6 +748,8 @@ export function keyLabel(key: string): string {
   const tail = rest.join(":");
   if (kind === "chrome") return `Chrome: ${tail}`;
   if (kind === "edge") return `Edge: ${tail}`;
+  if (kind === "brave") return `Brave: ${tail}`;
+  if (kind === "firefox") return `Firefox: ${tail}`;
   if (kind === "taskbar") return taskbarLabel(tail);
   if (kind === "wifi") return `Wi-Fi network ${tail}`;
   const from = (list: { key: string; label: string }[], k: string) => list.find((x) => x.key === k)?.label ?? k;
@@ -679,6 +787,8 @@ export function keyLabel(key: string): string {
     const [store, thumb] = tail.split(":");
     return `${CERT_STORES.find((s) => s.value === store)?.label ?? store} certificate ${(thumb ?? "").slice(0, 8).toUpperCase()}…`;
   }
+  if (kind === "bitlocker") return "BitLocker";
+  if (kind === "fwprofile") return FIREWALL_PROFILES.find((x) => x.value === tail)?.label ?? tail;
   if (kind === "firewall") return `Firewall rule ${rest.slice(1).join(":")}`;
   if (kind === "vpn") return `VPN ${tail}`;
   if (kind === "onedrive") return ({ folder_backup: "Folder backup", files_on_demand: "Files On-Demand", silent_account_config: "Silent sign-in" } as Record<string, string>)[tail] ?? tail;

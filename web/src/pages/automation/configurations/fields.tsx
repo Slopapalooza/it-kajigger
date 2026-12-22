@@ -1,9 +1,9 @@
 // Building blocks of the part sections: a setting row, a choice with "Leave alone", an optional number, and the
 // value rows with "Set once" / "Enforce" that per-user types (Taskbar and Start, File Explorer) share.
 import type { ReactNode } from "react";
-import { Badge, cx, HelpTip, Input, Select } from "@/components/ui";
+import { Badge, Checkbox, cx, HelpTip, Input, Select, Switch } from "@/components/ui";
 import type { Choice } from "@/lib/configCatalog";
-import { Segmented } from "../shared";
+import { Segmented, StringList } from "../shared";
 
 export const LEAVE = "Leave alone";
 
@@ -113,3 +113,57 @@ export function ValueRows({ defs, values, onChange }: {
 }
 
 export const MODE_NOTE = "Set once: written once for each user, who may change it afterward. Enforce: written again at the hourly check whenever it differs.";
+
+/** What a browser policy the form offers by name needs: its words, and what kind of control sets it. */
+export type PolicyDef = {
+  label: string; help: ReactNode; kind: "text" | "list" | "bool" | "choice" | "fixed";
+  choices?: Choice[]; startYes?: boolean; fixed?: string; placeholder?: string; changeable?: boolean;
+};
+export type PolicyChoice = { value: any; changeable: boolean };
+
+/** A browser policy the form offers by name: a switch to set it at all, then its value. */
+export function PolicyRow({ def, value, onChange, badges, notSet, validate, error }: {
+  def: PolicyDef; value: PolicyChoice | undefined; onChange: (v: PolicyChoice | undefined) => void;
+  badges?: ReactNode; notSet: string; validate?: (entry: string) => string | null; error?: string;
+}) {
+  const initial = (): PolicyChoice => ({
+    value: def.kind === "fixed" ? true : def.kind === "bool" ? !!def.startYes : def.kind === "list" ? [] : def.kind === "choice" ? def.choices![0]!.value : "",
+    changeable: false,
+  });
+  const set = (v: unknown) => value && onChange({ ...value, value: v });
+  return (
+    <li className="px-4 py-3">
+      <div className="flex flex-wrap items-start gap-3">
+        <Switch checked={!!value} onChange={(v) => onChange(v ? initial() : undefined)} ariaLabel={`Set ${def.label}`} />
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+            <span className="text-sm font-medium text-ink-900">{def.label}</span>
+            <HelpTip>{def.help}</HelpTip>
+            {badges}
+          </div>
+          {!value ? <p className="text-[12.5px] text-ink-500">{notSet}</p> : def.kind === "fixed" ? <p className="text-[12.5px] text-ink-700">{def.fixed}</p> : (
+            <div className="mt-2 space-y-2">
+              {def.kind === "text" && <Input value={value.value} placeholder={def.placeholder} aria-label={def.label} className="font-mono text-[13px]" onChange={(e) => set(e.target.value)} />}
+              {def.kind === "list" && <StringList value={value.value} onChange={set} placeholder={def.placeholder} emptyText="No entries yet." validate={validate} />}
+              {def.kind === "bool" && (
+                <Segmented<"true" | "false"> label={def.label} value={value.value ? "true" : "false"} onChange={(v) => set(v === "true")}
+                  options={[{ value: "true", label: "Yes" }, { value: "false", label: "No" }]} />
+              )}
+              {def.kind === "choice" && (
+                <Select value={value.value} aria-label={def.label} onChange={(e) => set(e.target.value)} className="max-w-xs">
+                  {def.choices!.map((c) => <option key={c.value} value={c.value}>{c.label}</option>)}
+                </Select>
+              )}
+            </div>
+          )}
+          {value && def.changeable && (
+            <div className="mt-2">
+              <Checkbox checked={value.changeable} onChange={(changeable) => onChange({ ...value, changeable })} label="Users may change it" />
+            </div>
+          )}
+          {error && <p className="mt-1 text-xs text-red-600">{error}</p>}
+        </div>
+      </div>
+    </li>
+  );
+}

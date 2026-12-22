@@ -110,6 +110,9 @@ pub const MACHINE_TYPED: &[(&str, Option<&str>, &str)] = &[
     // browser (16.3)
     (r"SOFTWARE\Policies\Google\Chrome", None, "browser"),
     (r"SOFTWARE\Policies\Microsoft\Edge", None, "browser"),
+    (r"SOFTWARE\Policies\BraveSoftware\Brave", None, "browser"),
+    // firefox (16.36)
+    (super::FIREFOX_POLICY_KEY, None, "firefox"),
     // time (16.6)
     (r"SYSTEM\CurrentControlSet\Services\tzautoupdate", Some("Start"), "time"),
     (r"SYSTEM\CurrentControlSet\Services\W32Time", Some("Start"), "time"),
@@ -745,6 +748,10 @@ fn reg_data(entry: &Map<String, Value>, i: usize) -> Result<RegValueData, String
     })
 }
 
+/// A part a technician writes has at most 100 values; one the server makes from Group Policy settings (16.39) up to
+/// this many.
+pub const MAX_REGISTRY_VALUES: usize = 500;
+
 pub(super) fn parse_registry(s: &Map<String, Value>) -> Result<RegistrySettings, String> {
     only(s, &["hive", "skip_admins", "values"], "")?;
     let user = match text(s, "hive")?.as_deref() {
@@ -757,8 +764,8 @@ pub(super) fn parse_registry(s: &Map<String, Value>) -> Result<RegistrySettings,
         return Err("skip_admins is only for hive \"user\"".into());
     }
     let list = match s.get("values") {
-        Some(Value::Array(l)) if (1..=100).contains(&l.len()) => l,
-        _ => return Err("values must list 1 to 100 values".into()),
+        Some(Value::Array(l)) if (1..=MAX_REGISTRY_VALUES).contains(&l.len()) => l,
+        _ => return Err(format!("values must list 1 to {MAX_REGISTRY_VALUES} values")),
     };
     let mut values: Vec<RegistryValue> = Vec::new();
     let mut seen = BTreeSet::new();
@@ -2280,6 +2287,20 @@ mod tests {
         assert!(parse_time(&obj(json!({ "time_zone": "UTC", "color": 1 })))
             .unwrap_err()
             .contains("not known"));
+    }
+
+    /// Group Policy parts (16.39) arrive as registry items of up to 500 values.
+    #[test]
+    fn a_registry_item_has_up_to_500_values() {
+        let item = |n: usize| {
+            let values: Vec<Value> = (0..n)
+                .map(|i| json!({ "path": r"SOFTWARE\Acme", "name": format!("v{i}"), "type": "dword", "data": 1 }))
+                .collect();
+            parse_registry(&obj(json!({ "hive": "machine", "values": values })))
+        };
+        assert_eq!(item(500).unwrap().keys().len(), 500);
+        assert!(item(501).unwrap_err().contains("1 to 500 values"));
+        assert!(item(0).is_err());
     }
 
     #[test]

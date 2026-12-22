@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use kajigger_common::configs::{
-    machine_typed_key, machine_typed_written, registry_refused, user_typed, user_typed_key, SecretText,
+    machine_typed_key, machine_typed_written, registry_refused, user_typed, user_typed_key, NetworkProfile, SecretText,
     CLASSIC_MENU_CLSID,
 };
 
@@ -182,6 +182,18 @@ pub enum Object {
     FirewallState { name: String },
     /// An all-users VPN connection.
     Vpn { name: String },
+    /// A network profile of Windows Firewall whose settings the agent keeps (16.37).
+    FirewallProfile { profile: NetworkProfile },
+}
+
+/// A network profile of Windows Firewall (16.37): what the local store holds and what is in effect, with Group Policy
+/// (the active store). Each is an object with `enabled` and `log_dropped` (`True`, `False`, `NotConfigured`) and
+/// `inbound` (`Allow`, `Block`, `NotConfigured`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FirewallProfile {
+    pub profile: NetworkProfile,
+    pub local: Value,
+    pub active: Value,
 }
 
 /// The machine the engine works on.
@@ -389,6 +401,18 @@ pub trait System {
     /// Enables or disables rules by unique name.
     fn firewall_enable(&self, _rules: &[(String, bool)]) -> io::Result<()> {
         Err(unsupported())
+    }
+    /// The firewall's network profiles (16.37).
+    fn firewall_profiles(&self) -> io::Result<Vec<FirewallProfile>> {
+        Err(unsupported())
+    }
+    /// Sets these fields of these profiles in the local store. Per profile, an error.
+    fn firewall_profiles_set(&self, _set: &[(NetworkProfile, Value)]) -> io::Result<Vec<(NetworkProfile, String)>> {
+        Err(unsupported())
+    }
+    /// Other firewalls Security Center lists as on (workstations only).
+    fn other_firewalls(&self) -> Vec<String> {
+        Vec::new()
     }
 
     /// An all-users VPN connection as [`vpn_fields`] builds it, plus `connected`; `None` when there is none.

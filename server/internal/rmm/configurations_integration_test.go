@@ -166,6 +166,26 @@ func TestConfigurations(t *testing.T) {
 	want(code, res, 201, "create second browser")
 	browserStrong, strongPart := idOf(res), partID(res, 0)
 
+	// Firefox policies, nested JSON among them, come back as they were sent.
+	firefox := map[string]any{"policies": []any{
+		map[string]any{"name": `Homepage\URL`, "value": "https://intranet.example"},
+		map[string]any{"name": "PrivateBrowsingModeAvailability", "value": 1},
+		map[string]any{"name": "ExtensionSettings", "value": map[string]any{"*": map[string]any{"installation_mode": "blocked"}, "a@b": map[string]any{"n": 7, "l": []any{"<x>"}}}}}}
+	code, res = call("POST", "/configurations", map[string]any{"name": "Firefox " + stamp, "all_clients": true,
+		"parts": []any{map[string]any{"type": "firefox", "settings": firefox}}})
+	want(code, res, 201, "create firefox")
+	firefoxID := idOf(res)
+	code, res = call("GET", fmt.Sprintf("/configurations/%d", firefoxID), nil)
+	want(code, res, 200, "read firefox")
+	sent, _ := json.Marshal(firefox)
+	if got, _ := json.Marshal(partsOf(res)[0]["settings"]); string(got) != string(sent) || partsOf(res)[0]["label"] != "Firefox" {
+		t.Fatalf("firefox settings: %s, want %s", got, sent)
+	}
+	code, res = call("DELETE", fmt.Sprintf("/configurations/%d", firefoxID), nil)
+	if code >= 300 {
+		t.Fatalf("delete firefox: %d %v", code, res)
+	}
+
 	// A policy on both clients' root folders lists two; device A's overrides add the stronger homepage.
 	cfgJSON, _ := json.Marshal(map[string]any{"configurations": []map[string]any{{"id": "c1", "configuration_id": browserWeak},
 		{"id": "c2", "configuration_id": officeID}}})
@@ -200,7 +220,7 @@ func TestConfigurations(t *testing.T) {
 		strings.Join(sec.Items[1].Skip, ",") != "chrome:HomepageLocation" || sec.Items[2].ID != acmePart || sec.Items[2].ConfigurationID != officeID ||
 		sec.Items[2].Name != "Office "+stamp+": Acme" || sec.Items[2].Revision != 1 || sec.Items[2].SecretVersion == nil || *sec.Items[2].SecretVersion != 1 ||
 		sec.Items[3].ID != guestPart || sec.Items[3].SecretVersion == nil || *sec.Items[3].SecretVersion != 0 || sec.Items[0].SecretVersion != nil ||
-		sec.Items[0].Name != "Homepage "+stamp+": Chrome and Edge" {
+		sec.Items[0].Name != "Homepage "+stamp+": Chrome" {
 		t.Fatalf("device A section: %s", section)
 	}
 	if strings.Contains(string(section), password) {

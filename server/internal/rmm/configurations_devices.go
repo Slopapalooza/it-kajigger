@@ -7,7 +7,9 @@ package rmm
 import (
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -32,17 +34,18 @@ type dcReport struct {
 	DriftCorrections int
 	LastDriftAt      *time.Time
 	Rotation         map[string]any // admin_password parts (16.34); nil for others
+	Mode             string         // apply | report, as reported
 }
 
 const dcReportCols = `dc.part_id, dc.type, dc.revision, dc.state, dc.detail, dc.warnings::text, dc.keys::text, dc.users::text, dc.applied_at,
-	dc.checked_at, dc.drift_corrections, dc.last_drift_at, dc.rotation::text`
+	dc.checked_at, dc.drift_corrections, dc.last_drift_at, dc.rotation::text, dc.mode`
 
 func scanDCReport(scan func(dest ...any) error, extra ...any) (*dcReport, error) {
 	var rep dcReport
 	var warnings, keys, users string
 	var rotation *string
 	dest := append(extra, &rep.PartID, &rep.Type, &rep.Revision, &rep.State, &rep.Detail, &warnings, &keys, &users, &rep.AppliedAt,
-		&rep.CheckedAt, &rep.DriftCorrections, &rep.LastDriftAt, &rotation)
+		&rep.CheckedAt, &rep.DriftCorrections, &rep.LastDriftAt, &rotation, &rep.Mode)
 	if err := scan(dest...); err != nil {
 		return nil, err
 	}
@@ -62,6 +65,10 @@ func cfgDeviceState(rc *resolvedConfig, rp *resolvedPart, rep *dcReport) (state,
 	case rp == nil && rep == nil:
 		return "", ""
 	case rp == nil:
+		// Nothing to undo for a part this server applied itself: the row goes with the next look at the device.
+		if t := cfgTypes[rep.Type]; t != nil && t.serverSide {
+			return "", ""
+		}
 		if rep.State == "removing" {
 			return "removing", rep.Detail
 		}
@@ -95,25 +102,29 @@ func containsString(list []string, s string) bool {
 	return false
 }
 
-// cfgStateGroup is the group a state counts in: applied, waiting, failed, or other.
+// cfgStateGroup is the group a state counts in: applied, waiting, differs, failed, or other.
 func cfgStateGroup(state string) string {
 	switch state {
 	case "applied":
 		return "applied"
 	case "failed":
 		return "failed"
-	case "pending", "waiting_sign_in", "waiting_secret", "waiting_download", "waiting_network", "waiting_restart", "removing":
+	case "differs":
+		return "differs"
+	case "pending", "in_progress", "waiting_sign_in", "waiting_secret", "waiting_download", "waiting_network", "waiting_restart", "removing":
 		return "waiting"
 	}
 	return "other"
 }
 
-// cfgStateRank orders part states from best to worst, so a configuration shows its worst part: failed, then waiting,
-// then applied, then the other states (which the device counts leave to "other" as well).
+// cfgStateRank orders part states from best to worst, so a configuration shows its worst part: failed, then differs, then
+// waiting, then applied, then the other states (which the device counts leave to "other" as well).
 func cfgStateRank(state string) int {
 	switch cfgStateGroup(state) {
 	case "failed":
 		return 30
+	case "differs":
+		return 25
 	case "waiting":
 		return 20
 	case "applied":
@@ -166,6 +177,9 @@ func cfgPartsView(rc *resolvedConfig, reports map[int64]*dcReport, labels map[in
 		if rp != nil {
 			row["skipped_keys"], row["overridden_by"] = emptyIfNil(rp.Skip), emptyIfNil(rp.OverriddenBy)
 		}
+		if names := groupPolicyKeyLabels(rp, rep); names != nil {
+			row["key_labels"] = names
+		}
 		if rank := cfgStateRank(st); rank > worst {
 			worst, state, detail = rank, st, det
 			if label != "" {
@@ -207,7 +221,8 @@ func cfgPartsView(rc *resolvedConfig, reports map[int64]*dcReport, labels map[in
 // cfgPartLabels reads the labels of a configuration's parts as they are stored now (for parts a device still reports
 // that its policy no longer applies).
 func (m *module) cfgPartLabels(r *http.Request, ids []int64) (map[int64]string, error) {
-	rows, err := m.a.DB.Query(r.Context(), `select id, type, settings::text from configuration_parts where configuration_id = any($1)`, ids)
+	rows, err := m.a.DB.Query(r.Context(), `select part_id, type, settings::text from configuration_everyone_parts where configuration_id = any($1)
+		union all select id, type, settings::text from configuration_parts where configuration_id = any($1)`, ids)
 	if err != nil {
 		return nil, err
 	}
@@ -239,8 +254,14 @@ func (m *module) configurationDevices(w http.ResponseWriter, r *http.Request) er
 		return err
 	}
 	want := q.Get("state")
-	if want != "" && want != "applied" && want != "waiting" && want != "failed" && want != "other" {
-		return httpx.BadRequest("state must be applied, waiting, failed, or other")
+	switch want {
+	case "", "applied", "waiting", "differs", "failed", "other":
+	default:
+		return httpx.BadRequest("state must be applied, waiting, differs, failed, or other")
+	}
+	wantPilot := q.Get("pilot")
+	if wantPilot != "" && wantPilot != "true" && wantPilot != "false" {
+		return httpx.BadRequest("pilot must be true or false")
 	}
 	args := []any{id}
 	cond := access.FilterArgs(r, "d.client_id", &args, false)
@@ -313,6 +334,10 @@ func (m *module) configurationDevices(w http.ResponseWriter, r *http.Request) er
 	if err != nil {
 		return err
 	}
+	pilots, members, err := m.cfgPilotSets(ctx)
+	if err != nil {
+		return err
+	}
 	stacks := m.newStackCache()
 	resolved := map[string][]resolvedConfig{}
 	resolve := func(c cand) *resolvedConfig {
@@ -331,9 +356,15 @@ func (m *module) configurationDevices(w http.ResponseWriter, r *http.Request) er
 		for _, t := range cfgTypeNames() {
 			key += fmt.Sprintf("|%t", typeOK(t))
 		}
+		key += fmt.Sprintf("|%t", typeOK("report"))
+		// Which running pilots the device is in decides what it gets as well.
+		inPilot := func(p cfgPilot) bool { return cfgPilotBucketed(c.id, p) || members[p.ID][c.id] }
+		for _, p := range pilots {
+			key += fmt.Sprintf("|%t", inPilot(p))
+		}
 		list, ok := resolved[key]
 		if !ok {
-			list = m.resolveConfigs(ctx, ep, c.clientID, c.class, typeOK, supported)
+			list = m.resolveConfigs(ctx, ep, c.clientID, c.class, typeOK, supported, inPilot)
 			resolved[key] = list
 		}
 		for i := range list {
@@ -350,11 +381,19 @@ func (m *module) configurationDevices(w http.ResponseWriter, r *http.Request) er
 		if state == "" || want != "" && cfgStateGroup(state) != want {
 			continue
 		}
+		pilot := rc != nil && rc.Pilot
+		if wantPilot != "" && pilot != (wantPilot == "true") {
+			continue
+		}
 		row := map[string]any{"device_id": c.id, "device_name": c.name, "client_id": c.clientID, "client_name": c.client,
 			"online": m.hub.online(c.id), "state": state, "detail": detail, "revision": revision, "parts": parts,
-			"sources": []cfgSource{}, "agent_supported": c.ver != "" && cmpVersion(c.ver, configMinAgent) >= 0}
+			"sources": []cfgSource{}, "agent_supported": c.ver != "" && cmpVersion(c.ver, configMinAgent) >= 0, "pilot": pilot, "mode": "apply"}
 		if rc != nil {
-			row["sources"] = emptyIfNil(rc.Sources)
+			row["sources"], row["mode"] = emptyIfNil(rc.Sources), rc.Mode
+			// A configuration this server applies itself does not wait for a newer agent.
+			if !slices.ContainsFunc(rc.Parts, func(p resolvedPart) bool { return !p.ServerSide }) {
+				row["agent_supported"] = true
+			}
 		}
 		items = append(items, row)
 	}
@@ -425,9 +464,9 @@ func (m *module) deviceConfigurations(w http.ResponseWriter, r *http.Request) er
 			return
 		}
 		item := map[string]any{"configuration_id": cid, "name": name, "state": state, "detail": detail, "revision": revision,
-			"current_revision": current, "sources": []cfgSource{}, "parts": parts}
+			"current_revision": current, "sources": []cfgSource{}, "parts": parts, "pilot": false, "mode": "apply"}
 		if rc != nil {
-			item["sources"] = emptyIfNil(rc.Sources)
+			item["sources"], item["pilot"], item["mode"] = emptyIfNil(rc.Sources), rc.Pilot, rc.Mode
 		}
 		items = append(items, item)
 	}
@@ -467,9 +506,13 @@ func (m *module) retryConfiguration(w http.ResponseWriter, r *http.Request) erro
 	}
 	var name string
 	var partIDs []int64
+	var viaAgent, viaServer bool
 	if err := m.a.DB.QueryRow(ctx, `select name, coalesce((select array_agg(x order by x) from (select id as x from configuration_parts where configuration_id = c.id
-			union select part_id from device_configurations where configuration_id = c.id) s), '{}')
-		from configurations c where id = $1`, id).Scan(&name, &partIDs); err != nil {
+			union select part_id from configuration_everyone_parts where configuration_id = c.id
+			union select part_id from device_configurations where configuration_id = c.id) s), '{}'),
+			exists(select 1 from configuration_parts where configuration_id = c.id and not (type = any($2))),
+			exists(select 1 from configuration_parts where configuration_id = c.id and type = any($2))
+		from configurations c where id = $1`, id, cfgServerTypes()).Scan(&name, &partIDs, &viaAgent, &viaServer); err != nil {
 		return notFoundErr(err, "configuration")
 	}
 	args := []any{id}
@@ -507,6 +550,16 @@ func (m *module) retryConfiguration(w http.ResponseWriter, r *http.Request) erro
 	sent := 0
 	for _, did := range order {
 		c := m.hub.get(did)
+		// Parts this server applies: look at the device now, without the wait after a failure.
+		if viaServer {
+			if _, err := m.evalBitlocker(ctx, did, true); err != nil {
+				slog.Warn("retry bitlocker", "device", did, "err", err)
+			}
+			if !viaAgent && c != nil && c.approved {
+				sent++
+				continue
+			}
+		}
 		switch {
 		case c == nil:
 			skipped = append(skipped, map[string]any{"device_id": did, "device_name": found[did], "reason": "offline"})

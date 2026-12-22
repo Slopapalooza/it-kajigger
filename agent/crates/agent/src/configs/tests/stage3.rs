@@ -4,13 +4,13 @@
 use super::*;
 use crate::configs::engine::TrayResult;
 use crate::configs::ledger::{RotationPhase, RotationRecord, RotationStep};
-use crate::configs::sys::{DomainInfo, LocalUser, NetError};
+use crate::configs::sys::{DomainInfo, FirewallProfile, LocalUser, NetError};
 use kajigger_common::configs::{AdminPasswordEscrow, AdminPasswordSet, RestartMode, SetResult};
 
 pub(super) const ADMINS: &str = "S-1-5-32-544";
 const USERS: &str = "S-1-5-32-545";
 const BUILTIN_ADMIN: &str = "S-1-5-21-1-2-3-500";
-const ROOT: &str = include_str!("../../../../common/testdata/certs/root.b64");
+pub(super) const ROOT: &str = include_str!("../../../../common/testdata/certs/root.b64");
 const WEAK: &str = include_str!("../../../../common/testdata/certs/weak.b64");
 
 /// The stage 3 side of the fake machine.
@@ -50,26 +50,78 @@ pub(super) struct Machine {
     /// Firewall rules that cannot be removed.
     pub firewall_fails: BTreeSet<String>,
     pub rename_error: Option<NetError>,
+    /// The rules of the Remote Desktop group, and whether each is on.
+    pub rdp_rules: BTreeMap<String, bool>,
+    pub firewall_stopped: bool,
+    /// The local store's settings and Group Policy's, per network profile (16.37).
+    pub network: BTreeMap<NetworkProfile, Value>,
+    pub policy: BTreeMap<NetworkProfile, Value>,
+    /// What was asked of the local store, one entry per call.
+    pub network_sets: Vec<Vec<(NetworkProfile, Value)>>,
+    /// Profiles Windows does not change.
+    pub network_fails: BTreeSet<NetworkProfile>,
+    /// Other firewalls that are on: Windows Firewall does not come on in their place.
+    pub other_firewalls: Vec<String>,
+}
+
+impl Machine {
+    pub fn network_profiles(&self) -> io::Result<Vec<FirewallProfile>> {
+        let defaults = json!({ "enabled": "True", "inbound": "Block", "log_dropped": "False" });
+        let list = NetworkProfile::ALL.into_iter().map(|profile| {
+            let local = self.network.get(&profile).cloned().unwrap_or_else(
+                || json!({ "enabled": "NotConfigured", "inbound": "NotConfigured", "log_dropped": "NotConfigured" }),
+            );
+            let mut active = defaults.clone();
+            for source in [Some(&local), self.policy.get(&profile)].into_iter().flatten() {
+                for (k, v) in source.as_object().unwrap().iter().filter(|(_, v)| **v != "NotConfigured") {
+                    active[k] = v.clone();
+                }
+            }
+            if !self.other_firewalls.is_empty() {
+                active["enabled"] = json!("False");
+            }
+            FirewallProfile { profile, local, active }
+        });
+        Ok(list.collect())
+    }
+
+    pub fn set_network_profiles(&mut self, set: &[(NetworkProfile, Value)]) -> Vec<(NetworkProfile, String)> {
+        self.network_sets.push(set.to_vec());
+        let now = self.network_profiles().expect("the profiles");
+        let mut errors = Vec::new();
+        for (p, values) in set {
+            if self.network_fails.contains(p) {
+                errors.push((*p, "access is denied".to_string()));
+                continue;
+            }
+            let mut local = now.iter().find(|x| x.profile == *p).expect("a profile").local.clone();
+            for (k, v) in values.as_object().unwrap() {
+                local[k] = v.clone();
+            }
+            self.network.insert(*p, local);
+        }
+        errors
+    }
 }
 
 /// The server's side: named secrets, escrow, and the outcomes the agent sends.
-struct Live {
+pub(super) struct Live {
     online: bool,
     named: BTreeMap<String, String>,
-    asked: RefCell<Vec<(i64, i64, String)>>,
+    pub asked: RefCell<Vec<(i64, i64, String)>>,
     escrow: RefCell<Result<(), SecretError>>,
     /// (rotation, account, password).
-    escrowed: RefCell<Vec<(String, String, String)>>,
-    sets: RefCell<Vec<AdminPasswordSet>>,
+    pub escrowed: RefCell<Vec<(String, String, String)>>,
+    pub sets: RefCell<Vec<AdminPasswordSet>>,
     holds: bool,
     /// Whether the server is reachable before rules are added.
     reachable: bool,
     /// The connection checks asked for, by how long they may take.
-    checks: RefCell<Vec<std::time::Duration>>,
+    pub checks: RefCell<Vec<std::time::Duration>>,
 }
 
 impl Live {
-    fn new() -> Live {
+    pub fn new() -> Live {
         Live {
             online: true,
             named: BTreeMap::new(),
@@ -83,7 +135,7 @@ impl Live {
         }
     }
 
-    fn with(name: &str, value: &str) -> Live {
+    pub fn with(name: &str, value: &str) -> Live {
         let mut l = Live::new();
         l.named.insert(name.into(), value.into());
         l
@@ -122,16 +174,16 @@ impl Secrets for Live {
     }
 }
 
-fn part(id: i64, revision: i64, type_name: &str, settings: Value) -> Value {
+pub(super) fn part(id: i64, revision: i64, type_name: &str, settings: Value) -> Value {
     json!({ "id": id, "revision": revision, "type": type_name, "name": format!("Bundle: {type_name}"),
             "scope": "machine", "settings": settings })
 }
 
-fn key<'a>(o: &'a Outcome, id: i64, k: &str) -> &'a kajigger_common::configs::KeyReport {
+pub(super) fn key<'a>(o: &'a Outcome, id: i64, k: &str) -> &'a kajigger_common::configs::KeyReport {
     report(o, id).keys.iter().find(|x| x.key == k).unwrap_or_else(|| panic!("no key {k}: {:?}", report(o, id)))
 }
 
-fn machine() -> Fake {
+pub(super) fn machine() -> Fake {
     let fake = Fake::new();
     {
         let mut m = fake.s3.borrow_mut();
@@ -466,10 +518,14 @@ fn a_join_waits_for_a_domain_controller_and_backs_off_on_refused_credentials() {
     assert_eq!(report(&o, 1).state, ItemState::Failed);
     assert_eq!(key(&o, 1, "domain:join").reason.as_deref(), Some("credentials_refused"));
     assert_eq!(key(&o, 1, "domain:join").secret_version, Some(1));
+    // Only a new password helps, so no time for the next try is named: not now, and not while backing off.
+    let waits = "; waits until the join password is saved again";
+    assert!(report(&o, 1).detail.ends_with(waits), "{}", report(&o, 1).detail);
     // Backing off: no new attempt.
     rig.now += 60;
-    rig.pass_with(&list, &live);
+    let o = rig.pass_with(&list, &live);
     assert_eq!(live.asked.borrow().len(), 1);
+    assert!(report(&o, 1).detail.ends_with(waits), "{}", report(&o, 1).detail);
     // A new password is tried at once.
     rig.fake.s3.borrow_mut().join_error = None;
     let o = rig.pass_with(&join(1, 2, json!({ "mode": "none" })), &live);
@@ -483,6 +539,20 @@ fn a_join_waits_for_a_domain_controller_and_backs_off_on_refused_credentials() {
     *rig.fake.boot.borrow_mut() += 1;
     let o = rig.pass_with(&join(1, 2, json!({ "mode": "none" })), &live);
     assert_eq!(report(&o, 1).state, ItemState::Applied);
+}
+
+#[test]
+fn a_join_that_fails_for_another_reason_says_when_it_is_tried_again() {
+    let mut rig = Rig::new(machine());
+    {
+        let mut m = rig.fake.s3.borrow_mut();
+        m.dc = Some("dc1.corp.example".into());
+        m.join_error = Some(NetError { code: 5, message: "access is denied".into() });
+    }
+    let o = rig.pass_with(&join(1, 1, json!({ "mode": "none" })), &Live::with("password", "join-secret"));
+    assert_eq!(report(&o, 1).state, ItemState::Failed);
+    assert_eq!(key(&o, 1, "domain:join").reason, None);
+    assert!(report(&o, 1).detail.contains("; tried again after "), "{}", report(&o, 1).detail);
 }
 
 #[test]
@@ -847,9 +917,12 @@ fn a_refused_rename_reports_the_tried_version_and_a_new_password_retries_at_once
     let o = rig.pass_with(&bundle(1), &live);
     let k = key(&o, 1, "device:name");
     assert_eq!((k.reason.as_deref(), k.secret_version), (Some("credentials_refused"), Some(1)));
+    let waits = "; waits until the join password is saved again";
+    assert!(k.detail.ends_with(waits), "{}", k.detail);
     rig.now += 60;
-    rig.pass_with(&bundle(1), &live);
+    let o = rig.pass_with(&bundle(1), &live);
     assert_eq!(rig.fake.s3.borrow().renames.len(), 1, "backing off");
+    assert!(report(&o, 1).detail.ends_with(waits), "{}", report(&o, 1).detail);
     rig.fake.s3.borrow_mut().rename_error = None;
     let o = rig.pass_with(&bundle(2), &live);
     assert_eq!(rig.fake.s3.borrow().renames.len(), 2);

@@ -17,6 +17,7 @@ import { useAll } from "../lists";
 import { Ago, fmtBps } from "../parts";
 import type { Alert } from "../types";
 import AgentUpdateCard from "./AgentUpdate";
+import { ComplianceCard } from "./ComplianceCard";
 import { useDevice } from "./context";
 import { DesktopPreviewCard } from "./DesktopPreview";
 import { GuestLinksCard } from "../GuestLinks";
@@ -235,6 +236,7 @@ export default function OverviewTab() {
       <div className="min-w-0 space-y-4">
         <DesktopPreviewCard />
         <RunningJobs />
+        <ComplianceCard />
         <Card title="Device information">
           <DL items={[
             ["Host name", device.hostname],

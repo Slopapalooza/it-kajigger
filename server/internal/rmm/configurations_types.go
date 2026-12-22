@@ -38,6 +38,12 @@ type cfgType struct {
 	Stage    int      // 2 or 3 for the stage 2 (16.5) and stage 3 (16.18) types: offline devices need that stage's agent
 	// keysPerPart: the keys hold the part's id (cfgPartToken), so parts never conflict with each other (firewall_rules).
 	keysPerPart bool
+	// serverSide: this server applies the part itself and no item is sent (bitlocker, 16.40).
+	serverSide bool
+	// sendAs is the type devices get the part as, when it differs: a group_policy part is sent as registry (16.39), so it
+	// needs that type's capability. agentSettings then turns the stored settings into that type's.
+	sendAs        string
+	agentSettings func(settings map[string]any) map[string]any
 	// scopeOf decides the scope from the settings, for types whose scope depends on them (registry hive, script run_as).
 	scopeOf func(settings map[string]any) string
 	// normalize checks settings and returns them in their stored shape (defaults filled in, unknown fields refused).
@@ -51,7 +57,7 @@ type cfgType struct {
 var cfgTypes = map[string]*cfgType{
 	"wifi": {Name: "wifi", Label: "Wi-Fi network", Scope: "machine", Secrets: []string{"password"}, Multiple: true,
 		normalize: normalizeWifi, keys: wifiKeys, checkSecrets: checkWifiSecrets},
-	"browser": {Name: "browser", Label: "Chrome and Edge", Scope: "machine",
+	"browser": {Name: "browser", Label: "Chrome, Edge, and Brave", Scope: "machine",
 		normalize: normalizeBrowser, keys: browserKeys},
 	"taskbar": {Name: "taskbar", Label: "Taskbar and Start", Scope: "user",
 		normalize: normalizeTaskbar, keys: taskbarKeys},
@@ -192,6 +198,38 @@ func checkWifiSecrets(s map[string]any, secrets map[string]string) error {
 
 // ---------------------------------------------------------------- browser (16.3)
 
+// cfgBrowsers is the browsers a browser part can be for, in the order labels name them. They take the same policies.
+var cfgBrowsers = []struct{ name, label string }{{"chrome", "Chrome"}, {"edge", "Edge"}, {"brave", "Brave"}}
+
+func cfgBrowserKnown(name string) bool {
+	for _, b := range cfgBrowsers {
+		if b.name == name {
+			return true
+		}
+	}
+	return false
+}
+
+// browserLabel names the browsers a part is for: "Chrome and Edge".
+func browserLabel(s map[string]any) string {
+	chosen := anyStrings(s["browsers"])
+	var names []string
+	for _, b := range cfgBrowsers {
+		if slices.Contains(chosen, b.name) {
+			names = append(names, b.label)
+		}
+	}
+	switch len(names) {
+	case 0:
+		return cfgTypes["browser"].Label
+	case 1:
+		return names[0]
+	case 2:
+		return names[0] + " and " + names[1]
+	}
+	return strings.Join(names[:len(names)-1], ", ") + ", and " + names[len(names)-1]
+}
+
 var browserPolicyName = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9]{0,99}$`)
 
 func normalizeBrowser(raw json.RawMessage) (map[string]any, error) {
@@ -208,12 +246,12 @@ func normalizeBrowser(raw json.RawMessage) (map[string]any, error) {
 		return nil, err
 	}
 	if len(in.Browsers) == 0 {
-		return nil, settingErr("settings.browsers", "choose Chrome, Edge, or both")
+		return nil, settingErr("settings.browsers", "choose at least one browser")
 	}
 	browsers := []string{}
 	for _, b := range in.Browsers {
-		if b != "chrome" && b != "edge" {
-			return nil, settingErr("settings.browsers", "must be chrome or edge")
+		if !cfgBrowserKnown(b) {
+			return nil, settingErr("settings.browsers", "must be chrome, edge, or brave")
 		}
 		if slices.Contains(browsers, b) {
 			return nil, settingErr("settings.browsers", "%s is listed twice", b)
@@ -458,9 +496,12 @@ func normalizeSettings(t *cfgType, raw json.RawMessage) (map[string]any, error) 
 	return out, nil
 }
 
-// partLabel names a part for people: a Wi-Fi network by its SSID, a VPN connection by its name, any other part by its
-// type's label.
+// partLabel names a part for people: a Wi-Fi network by its SSID, a VPN connection by its name, browser policies by
+// their browsers, any other part by its type's label.
 func partLabel(typ string, settings map[string]any) string {
+	if typ == "browser" {
+		return browserLabel(settings)
+	}
 	field := map[string]string{"wifi": "ssid", "vpn": "name"}[typ]
 	if field != "" {
 		if v, _ := settings[field].(string); v != "" {
@@ -501,13 +542,21 @@ func minAgentFor(capability string) string {
 	return configMinAgent
 }
 
+// sentType is the type devices get a part as.
+func sentType(typ string) string {
+	if t := cfgTypes[typ]; t != nil && t.sendAs != "" {
+		return t.sendAs
+	}
+	return typ
+}
+
 // partCaps lists the capabilities (config.<name>) an agent needs for a part: its type, and wifi_enterprise for an
 // enterprise network (16.18), which earlier agents would refuse.
 func partCaps(typ string, settings map[string]any) []string {
 	if typ == "wifi" && wifiEnterprise(settings) {
 		return []string{"wifi", "wifi_enterprise"}
 	}
-	return []string{typ}
+	return []string{sentType(typ)}
 }
 
 // partSupported reports whether every capability a part needs is there.

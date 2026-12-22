@@ -1,10 +1,13 @@
-// Security sections: hardening (agent protocol 16.14), restrictions and privacy (16.15), and Windows features and
-// services (16.17).
+// Security sections: BitLocker (agent protocol 16.40), Windows Firewall (16.37), hardening (16.14), restrictions and
+// privacy (16.15), and Windows features and services (16.17).
 import { AlertTriangle, Plus, Trash2 } from "lucide-react";
-import { Button, IconButton, Input, Select } from "@/components/ui";
-import { featureProblem, HARDENING, RESTRICTIONS, SERVICE_STARTUP, serviceProblem } from "@/lib/configCatalog";
+import { Link } from "react-router";
+import { Button, Checkbox, IconButton, Input, Select } from "@/components/ui";
+import { featureProblem, HARDENING, RESTRICTIONS, SERVICE_STARTUP, serviceProblem, YES_NO } from "@/lib/configCatalog";
+import { FIREWALL_PROFILES } from "@/lib/configurations";
+import { useScope } from "@/lib/scope";
 import { randomId } from "../shared";
-import { LeaveSelect, RestartBadge, RowList, SettingRow, textBool } from "./fields";
+import { boolText, compact, LeaveSelect, RestartBadge, RowList, SettingRow, textBool } from "./fields";
 import type { PartDef, PartFieldsProps, Problems } from "./forms";
 
 const EMPTY = "Set at least one value.";
@@ -17,6 +20,94 @@ function Risk({ children }: { children: string }) {
   );
 }
 
+// ---------------------------------------------------------------- BitLocker
+
+export type BitlockerDraft = { method: string; used_space_only: string };
+
+function BitlockerFields({ draft: d, set }: PartFieldsProps<BitlockerDraft>) {
+  const scope = useScope();
+  return (
+    <div className="space-y-4">
+      <p className="text-[13px] text-ink-600">
+        Turns BitLocker on for the Windows drive of every device that is ready for it, without asking anyone. The recovery key
+        is stored here before the drive is protected.
+      </p>
+      <RowList>
+        <SettingRow label="Encryption" help="Both are strong. XTS-AES 256 is what some audits ask for. A drive that is encrypted already keeps its method.">
+          <Select aria-label="Encryption" className="w-40" value={d.method} onChange={(e) => { const method = e.target.value; set((x) => ({ ...x, method })); }}>
+            <option value="XtsAes128">XTS-AES 128</option>
+            <option value="XtsAes256">XTS-AES 256</option>
+          </Select>
+        </SettingRow>
+        <SettingRow label="Encrypt used space only" help="Yes: done in minutes, and new files are encrypted as they are written. No: the whole drive, so files deleted before cannot be recovered from it either.">
+          <Select aria-label="Encrypt used space only" className="w-40" value={d.used_space_only} onChange={(e) => { const used_space_only = e.target.value; set((x) => ({ ...x, used_space_only })); }}>
+            <option value="true">Yes</option>
+            <option value="false">No, the whole drive</option>
+          </Select>
+        </SettingRow>
+      </RowList>
+      <ul className="list-disc space-y-1 pl-5 text-[12.5px] text-ink-500">
+        <li>A device needs Windows Pro, Enterprise, or Education and a TPM. One that is not ready says what is missing on the Devices tab.</li>
+        <li>The device's policy must store BitLocker recovery keys (the setting is under Agent and tray). <Link to={scope.to("/bitlocker")} className="text-brand-700 hover:underline">Stored keys</Link> are on the BitLocker page.</li>
+        <li>Protection that stays suspended after a restart is turned back on after a day.</li>
+      </ul>
+    </div>
+  );
+}
+
+export const bitlockerDef: PartDef<BitlockerDraft> = {
+  blank: () => ({ method: "XtsAes128", used_space_only: "true" }),
+  draftOf: (s) => ({ method: s.method === "XtsAes256" ? "XtsAes256" : "XtsAes128", used_space_only: s.used_space_only === false ? "false" : "true" }),
+  settingsOf: (d) => ({ method: d.method, used_space_only: d.used_space_only === "true" }),
+  labelOf: () => "BitLocker",
+  problemsOf: (): Problems => ({}),
+  conflictKeys: () => ["bitlocker:system"],
+  Fields: BitlockerFields,
+};
+
+// ---------------------------------------------------------------- Windows Firewall
+
+export type FirewallProfilesDraft = { profiles: string[]; block_inbound: string; log_dropped: string };
+
+function FirewallProfilesFields({ draft: d, set, problems }: PartFieldsProps<FirewallProfilesDraft>) {
+  return (
+    <div className="space-y-4">
+      <div role="group" aria-label="Keep the firewall on for">
+        <div className="mb-1.5 text-[13px] font-medium text-ink-700">Keep Windows Firewall on for<span className="ml-0.5 text-brand-600">*</span></div>
+        <div className="flex flex-wrap gap-x-5 gap-y-2">
+          {FIREWALL_PROFILES.map((p) => (
+            <Checkbox key={p.value} label={p.label} help={p.help} checked={d.profiles.includes(p.value)}
+              onChange={(on) => set((x) => ({ ...x, profiles: FIREWALL_PROFILES.map((y) => y.value as string).filter((v) => (v === p.value ? on : x.profiles.includes(v))) }))} />
+          ))}
+        </div>
+        {problems.profiles && <span className="mt-1 block text-xs text-red-600">{problems.profiles}</span>}
+      </div>
+      <RowList>
+        <SettingRow label="Block unexpected inbound connections" help="Yes: only connections a firewall rule allows get in. This is how Windows is set up at first."
+          note={d.block_inbound === "true" ? <Risk>On servers, check first that every service has its firewall rule.</Risk> : undefined}>
+          <LeaveSelect ariaLabel="Block unexpected inbound connections" className="w-36" value={d.block_inbound} onChange={(block_inbound) => set((x) => ({ ...x, block_inbound }))} choices={YES_NO.slice(0, 1)} />
+        </SettingRow>
+        <SettingRow label="Log dropped packets" help="Yes: Windows writes each blocked packet to its firewall log on the device.">
+          <LeaveSelect ariaLabel="Log dropped packets" className="w-36" value={d.log_dropped} onChange={(log_dropped) => set((x) => ({ ...x, log_dropped }))} choices={YES_NO} />
+        </SettingRow>
+      </RowList>
+      <p className="text-[12.5px] text-ink-500">
+        A device whose firewall comes from another security product is left alone. Rules that let single programs or ports in are under Firewall rules.
+      </p>
+    </div>
+  );
+}
+
+export const firewallProfilesDef: PartDef<FirewallProfilesDraft> = {
+  blank: () => ({ profiles: FIREWALL_PROFILES.map((p) => p.value), block_inbound: "true", log_dropped: "" }),
+  draftOf: (s) => ({ profiles: [...(s.profiles ?? [])], block_inbound: boolText(s.block_inbound), log_dropped: boolText(s.log_dropped) }),
+  settingsOf: (d) => compact({ profiles: d.profiles, block_inbound: d.block_inbound === "true" ? true : undefined, log_dropped: textBool(d.log_dropped) }),
+  labelOf: () => "Windows Firewall",
+  problemsOf: (d): Problems => (d.profiles.length ? {} : { profiles: "Choose at least one kind of network." }),
+  conflictKeys: (d) => d.profiles.map((p) => `fwprofile:${p}`),
+  Fields: FirewallProfilesFields,
+};
+
 // ---------------------------------------------------------------- hardening
 
 export type HardeningDraft = Record<string, string>;
@@ -25,14 +116,16 @@ function HardeningFields({ draft: d, set, problems }: PartFieldsProps<HardeningD
   return (
     <div className="space-y-4">
       <p className="text-[13px] text-ink-600">
-        On turns the protection on; Off writes Windows' less safe setting. The device never restarts for a configuration: changes that need a restart wait for one.
+        The device never restarts for these: changes that need a restart wait for one.
       </p>
       <RowList>
         {HARDENING.map((h) => (
           <SettingRow key={h.key} label={h.label} help={h.help} badges={h.restart && <RestartBadge text={h.key === "lsa_protection" ? "Restart" : "May need a restart"} />}
-            note={h.risk && (h.key === "lsa_protection" || d[h.key] === "true") ? <Risk>{h.risk}</Risk> : undefined}>
+            // No is a setting too: it turns the protection off where a device has it, SMB1 back on for example.
+            note={d[h.key] === "false" ? <Risk>Takes this protection away from devices that have it. To change nothing, choose Leave alone.</Risk>
+              : h.risk && (h.key === "lsa_protection" || d[h.key] === "true") ? <Risk>{h.risk}</Risk> : undefined}>
             <LeaveSelect ariaLabel={h.label} className="w-36" value={d[h.key] ?? ""} onChange={(v) => set((x) => ({ ...x, [h.key]: v }))}
-              choices={h.onlyOn ? [{ value: "true", label: "On" }] : [{ value: "true", label: "On" }, { value: "false", label: "Off" }]} />
+              choices={h.onlyOn ? YES_NO.slice(0, 1) : YES_NO} />
           </SettingRow>
         ))}
       </RowList>

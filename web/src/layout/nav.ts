@@ -7,8 +7,8 @@ import {
 } from "lucide-react";
 import { FileSignature, FileText, FolderKanban, Gauge, Ghost, KeySquare, Mail, Mails, PackageCheck, ScreenShare, Signature } from "lucide-react";
 import { BarChart3, BookOpenCheck, CircleFadingArrowUp, CloudDownload, DatabaseBackup, History, MessageSquareText } from "lucide-react";
-import { Archive, Ban, Hourglass, ShieldUser, UserPlus } from "lucide-react";
-import { FileStack, Folder, FolderLock, Settings2 } from "lucide-react";
+import { Archive, Ban, ClipboardCheck, Hourglass, ShieldUser, UserPlus } from "lucide-react";
+import { FileStack, Folder, FolderLock, LibraryBig, Settings2 } from "lucide-react";
 
 export type Counts = Record<string, number>;
 
@@ -112,6 +112,7 @@ export const NAV: NavSection[] = [
       { label: "BitLocker", path: "/bitlocker", icon: Lock, perm: "devices.view", keywords: "bitlocker keys recovery keys key id recovery screen drive encryption disk encryption tpm" },
       { label: "BitLocker ready", path: "/bitlocker?tab=ready", icon: Lock, perm: "devices.view", searchOnly: true,
         keywords: "turn on enable bitlocker encrypt drives prerequisites not encrypted unprotected" },
+      { label: "Compliance", path: "/compliance", icon: ClipboardCheck, keywords: "compliant security requirements audit insurance encryption firewall antivirus updates end of support exceptions excused" },
       { label: "Software inventory", path: "/software-inventory", icon: PackageSearch, keywords: "installed applications apps programs duplicates replace with chocolatey failures uninstall more than once failed installs" },
       { label: "Remote sessions", path: "/remote-sessions", icon: ScreenShare, badge: "support_waiting", keywords: "remote control itkj remote chat file transfer support code waiting for support" },
       { label: "Guest links", path: "/guest-links", icon: UserPlus, perm: "remote.guest", keywords: "guest remote access vendor support invite link outside company" },
@@ -143,7 +144,7 @@ export const NAV: NavSection[] = [
       { label: "File library", path: "/file-library", icon: FileStack,
         keywords: "files installers tools configuration upload versions sha-256 virustotal send to devices library file variable msi exe zip" },
       { label: "Configurations", path: "/configurations", icon: Settings2,
-        keywords: "wi-fi wifi wireless ssid network password browser chrome edge homepage extensions taskbar start menu search widgets task view copilot windows settings push deploy" },
+        keywords: "wi-fi wifi wireless ssid network password browser chrome edge brave firefox homepage extensions taskbar start menu search widgets task view copilot windows settings push deploy group policy gpo registry" },
       { label: "Policies", path: "/policies", icon: SlidersHorizontal,
         keywords: "monitoring conditions thresholds patching antivirus defender asr lockdown isolation remote access ghost shell admin access jit turn on tray agent desktop previews third-party updates software files library configurations" },
       { label: "Scheduled tasks", path: "/tasks", icon: CalendarClock },
@@ -279,6 +280,8 @@ export const NAV: NavSection[] = [
         keywords: "agent installers install tokens revoke old installer deployment enrollment commands" },
       { label: "Chocolatey packages", path: "/admin/packages", icon: PackageCheck, admin: true,
         keywords: "software catalog choco install chocolatey for business c4b license package sources repository feed community internal" },
+      { label: "Policy templates", path: "/admin/policy-templates", icon: LibraryBig, admin: true,
+        keywords: "group policy gpo admx adml administrative templates policydefinitions import settings configurations" },
       { label: "Backup monitoring", path: "/admin/backups", icon: DatabaseBackup, admin: true, keywords: "backups snmp traps trap receiver email address monitor defaults alert severity tickets shared backup new time zone" },
       // The kill switches live on the workspaces page (one place to change them); this is the Administration way in.
       { label: "Ghost Shell", path: "/ghost-workspaces", icon: Ghost, admin: true, keywords: "kill switch host tools terminal ghost shell settings" },

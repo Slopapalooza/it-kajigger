@@ -15,6 +15,10 @@ mod stage2;
 pub use stage2::*;
 mod stage3;
 pub use stage3::*;
+mod firefox;
+pub use firefox::*;
+mod firewall_profiles;
+pub use firewall_profiles::*;
 pub mod x509;
 
 /// The capability for the whole feature, and one per type.
@@ -37,6 +41,11 @@ pub const CAPABILITIES_STAGE2: [&str; 12] = [
     "config.password_policy",
     "config.features_services",
 ];
+
+/// Report-only items (16.38): a mode of every type, not a type.
+pub const CAPABILITY_REPORT: &str = "config.report";
+/// `mode` of a report-only item, in the policy and in the report.
+pub const MODE_REPORT: &str = "report";
 
 /// Longest `name` of an item.
 pub const MAX_NAME_CHARS: usize = 200;
@@ -93,6 +102,8 @@ pub struct ConfigItem {
     pub secret_version: i64,
     /// Conflict keys a stronger configuration sets (compared case-insensitively).
     pub skip: BTreeSet<String>,
+    /// `mode: "report"` (16.38): the agent says what differs and changes nothing.
+    pub report: bool,
     /// The checked settings, or why they cannot be used (the item is then reported `failed` and changes nothing).
     pub body: Result<ConfigBody, String>,
 }
@@ -141,6 +152,8 @@ pub enum ConfigBody {
     OneDrive(OneDriveSettings),
     RemoteDesktop(RemoteDesktopSettings),
     Office(OfficeSettings),
+    Firefox(FirefoxSettings),
+    FirewallProfiles(FirewallProfilesSettings),
 }
 
 impl ConfigBody {
@@ -173,6 +186,8 @@ impl ConfigBody {
             ConfigBody::OneDrive(_) => "onedrive",
             ConfigBody::RemoteDesktop(_) => "remote_desktop",
             ConfigBody::Office(_) => "office",
+            ConfigBody::Firefox(_) => "firefox",
+            ConfigBody::FirewallProfiles(_) => "firewall_profiles",
         }
     }
 
@@ -224,6 +239,8 @@ impl ConfigBody {
             ConfigBody::OneDrive(o) => o.keys(),
             ConfigBody::RemoteDesktop(r) => r.keys(),
             ConfigBody::Office(o) => o.keys(),
+            ConfigBody::Firefox(f) => f.keys(),
+            ConfigBody::FirewallProfiles(f) => f.keys(),
         }
     }
 }
@@ -335,13 +352,20 @@ fn parse_wifi(s: &Map<String, Value>) -> Result<WifiSettings, String> {
 pub enum Browser {
     Chrome,
     Edge,
+    Brave,
 }
 
 impl Browser {
+    pub const ALL: [Browser; 3] = [Browser::Chrome, Browser::Edge, Browser::Brave];
+
+    fn parse(name: &str) -> Option<Browser> {
+        Browser::ALL.into_iter().find(|b| b.as_str() == name)
+    }
     pub fn as_str(self) -> &'static str {
         match self {
             Browser::Chrome => "chrome",
             Browser::Edge => "edge",
+            Browser::Brave => "brave",
         }
     }
     /// The policy key under `HKLM` (16.3).
@@ -349,12 +373,14 @@ impl Browser {
         match self {
             Browser::Chrome => r"SOFTWARE\Policies\Google\Chrome",
             Browser::Edge => r"SOFTWARE\Policies\Microsoft\Edge",
+            Browser::Brave => r"SOFTWARE\Policies\BraveSoftware\Brave",
         }
     }
     pub fn label(self) -> &'static str {
         match self {
             Browser::Chrome => "Chrome",
             Browser::Edge => "Edge",
+            Browser::Brave => "Brave",
         }
     }
 }
@@ -376,6 +402,8 @@ pub enum PolicyValue {
     Number(u32),
     Bool(bool),
     List(Vec<String>),
+    /// An object or a list of objects, as compact JSON (Firefox only, 16.36).
+    Json(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -404,17 +432,51 @@ fn policy_name_ok(name: &str) -> bool {
         && !name.eq_ignore_ascii_case("Recommended")
 }
 
+/// A policy's value: a text, a whole number, `true`/`false`, or a list of texts.
+fn policy_value(name: &str, value: Option<&Value>) -> Result<PolicyValue, String> {
+    Ok(match value {
+        Some(Value::String(t)) => {
+            if t.chars().count() > MAX_POLICY_TEXT_CHARS || t.contains('\0') {
+                return Err(format!("{name}: the text is too long or holds NUL"));
+            }
+            PolicyValue::Text(t.clone())
+        }
+        Some(Value::Bool(b)) => PolicyValue::Bool(*b),
+        Some(Value::Number(n)) => match n.as_u64() {
+            Some(v) if v <= u64::from(u32::MAX) => PolicyValue::Number(v as u32),
+            _ => return Err(format!("{name}: the number must be a whole number from 0 to 4294967295")),
+        },
+        Some(Value::Array(items)) => {
+            if items.is_empty() || items.len() > MAX_POLICY_LIST {
+                return Err(format!("{name}: the list must hold 1 to {MAX_POLICY_LIST} texts"));
+            }
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                match item.as_str() {
+                    Some(t) if t.chars().count() <= MAX_POLICY_LIST_ITEM_CHARS && !t.contains('\0') => {
+                        out.push(t.to_string())
+                    }
+                    _ => {
+                        return Err(format!(
+                            "{name}: every list entry must be a text of at most {MAX_POLICY_LIST_ITEM_CHARS} characters without NUL"
+                        ))
+                    }
+                }
+            }
+            PolicyValue::List(out)
+        }
+        Some(_) => return Err(format!("{name}: the value has a type that is not allowed")),
+        None => return Err(format!("{name}: the value is missing")),
+    })
+}
+
 fn parse_browser(s: &Map<String, Value>) -> Result<BrowserSettings, String> {
     let mut browsers = BTreeSet::new();
     match s.get("browsers") {
         Some(Value::Array(list)) => {
             for b in list {
-                match b.as_str() {
-                    Some("chrome") => browsers.insert(Browser::Chrome),
-                    Some("edge") => browsers.insert(Browser::Edge),
-                    Some(other) => return Err(format!("browser \"{}\" is not known", short(other))),
-                    None => return Err("browsers must be a list of texts".into()),
-                };
+                let b = b.as_str().ok_or("browsers must be a list of texts")?;
+                browsers.insert(Browser::parse(b).ok_or_else(|| format!("browser \"{}\" is not known", short(b)))?);
             }
         }
         Some(_) => return Err("browsers must be a list".into()),
@@ -444,11 +506,10 @@ fn parse_browser(s: &Map<String, Value>) -> Result<BrowserSettings, String> {
             Some(Value::Array(list)) => {
                 let mut own = BTreeSet::new();
                 for b in list {
-                    let b = match b.as_str() {
-                        Some("chrome") => Browser::Chrome,
-                        Some("edge") => Browser::Edge,
-                        _ => return Err(format!("{name}: browsers must name chrome or edge")),
-                    };
+                    let b = b
+                        .as_str()
+                        .and_then(Browser::parse)
+                        .ok_or_else(|| format!("{name}: browsers must name chrome, edge, or brave"))?;
                     if !browsers.contains(&b) {
                         return Err(format!("{name}: browser {} is not one of the item's browsers", b.as_str()));
                     }
@@ -466,36 +527,7 @@ fn parse_browser(s: &Map<String, Value>) -> Result<BrowserSettings, String> {
                 return Err(format!("policy {name} is listed twice for {}", b.label()));
             }
         }
-        let value = match entry.get("value") {
-            Some(Value::String(t)) => {
-                if t.chars().count() > MAX_POLICY_TEXT_CHARS || t.contains('\0') {
-                    return Err(format!("{name}: the text is too long or holds NUL"));
-                }
-                PolicyValue::Text(t.clone())
-            }
-            Some(Value::Bool(b)) => PolicyValue::Bool(*b),
-            Some(Value::Number(n)) => match n.as_u64() {
-                Some(v) if v <= u64::from(u32::MAX) => PolicyValue::Number(v as u32),
-                _ => return Err(format!("{name}: the number must be a whole number from 0 to 4294967295")),
-            },
-            Some(Value::Array(items)) => {
-                if items.is_empty() || items.len() > MAX_POLICY_LIST {
-                    return Err(format!("{name}: the list must hold 1 to {MAX_POLICY_LIST} texts"));
-                }
-                let mut out = Vec::with_capacity(items.len());
-                for item in items {
-                    match item.as_str() {
-                        Some(t) if t.chars().count() <= MAX_POLICY_LIST_ITEM_CHARS && !t.contains('\0') => {
-                            out.push(t.to_string())
-                        }
-                        _ => return Err(format!("{name}: every list entry must be a text of at most {MAX_POLICY_LIST_ITEM_CHARS} characters without NUL")),
-                    }
-                }
-                PolicyValue::List(out)
-            }
-            Some(_) => return Err(format!("{name}: the value has a type that is not allowed")),
-            None => return Err(format!("{name}: the value is missing")),
-        };
+        let value = policy_value(&name, entry.get("value"))?;
         let level = match text(entry, "level")?.as_deref() {
             None | Some("mandatory") => PolicyLevel::Mandatory,
             Some("recommended") => PolicyLevel::Recommended,
@@ -687,9 +719,16 @@ fn parse_item(id: i64, revision: i64, obj: &Map<String, Value>) -> ConfigItem {
         name: shown_name,
         secret_version: 0,
         skip: BTreeSet::new(),
+        report: obj.get("mode").and_then(Value::as_str) == Some(MODE_REPORT),
         body: Err(String::new()),
     };
     item.body = (|| {
+        // An unknown mode fails the item: it might mean "change nothing", so nothing is changed.
+        match obj.get("mode") {
+            None | Some(Value::Null) => {}
+            Some(m) if matches!(m.as_str(), Some("apply" | MODE_REPORT)) => {}
+            Some(m) => return Err(format!("mode \"{}\" is not known", short(m.as_str().unwrap_or("")))),
+        }
         if configuration_id.is_none() {
             return Err("configuration_id is missing or not a positive whole number".into());
         }
@@ -747,6 +786,10 @@ fn parse_item(id: i64, revision: i64, obj: &Map<String, Value>) -> ConfigItem {
             "onedrive" => ConfigBody::OneDrive(stage3::parse_onedrive(settings)?),
             "remote_desktop" => ConfigBody::RemoteDesktop(stage3::parse_remote_desktop(settings)?),
             "office" => ConfigBody::Office(stage3::parse_office(settings)?),
+            "firefox" => ConfigBody::Firefox(firefox::parse_firefox(settings)?),
+            "firewall_profiles" => {
+                ConfigBody::FirewallProfiles(firewall_profiles::parse_firewall_profiles(settings)?)
+            }
             other => return Err(format!("unsupported type \"{}\"", short(other))),
         };
         let scope = match body.scope() {
@@ -839,6 +882,8 @@ pub enum ItemState {
     WaitingNetwork,
     WaitingRestart,
     WaitingSignIn,
+    /// Report-only items (16.38): the device does not have what the item would set.
+    Differs,
     Removing,
     Contested,
     Applied,
@@ -854,6 +899,7 @@ impl ItemState {
             ItemState::WaitingNetwork => "waiting_network",
             ItemState::WaitingRestart => "waiting_restart",
             ItemState::WaitingSignIn => "waiting_sign_in",
+            ItemState::Differs => "differs",
             ItemState::Removing => "removing",
             ItemState::Contested => "contested",
             ItemState::Applied => "applied",
@@ -916,6 +962,9 @@ pub struct ItemReport {
     /// `admin_password` items (16.21).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rotation: Option<RotationReport>,
+    /// [`MODE_REPORT`] for a report-only item (16.38).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
 }
 
 /// The inventory section `configurations`.
@@ -1059,6 +1108,30 @@ mod tests {
     }
 
     #[test]
+    fn the_mode_of_an_item() {
+        let item = |mode: Value| {
+            one(json!({ "id": 7, "revision": 3, "type": "firewall_profiles", "name": "F", "scope": "machine", "mode": mode,
+                        "settings": { "profiles": ["domain"] } }))
+        };
+        assert!(item(json!("report")).report && item(json!("report")).body.is_ok());
+        for apply in [json!("apply"), json!(null)] {
+            assert!(!item(apply.clone()).report && item(apply).body.is_ok());
+        }
+        assert!(!one(json!({ "id": 7, "revision": 3, "type": "wifi" })).report);
+        for bad in [json!("Report"), json!("watch"), json!(true), json!("")] {
+            assert!(item(bad.clone()).body.is_err(), "{bad}");
+        }
+        // A report item that cannot be read is still one.
+        let broken = one(json!({ "id": 7, "revision": 3, "type": "nope", "mode": "report" }));
+        assert!(broken.report && broken.body.is_err());
+        assert_eq!(serde_json::to_value(ItemState::Differs).unwrap(), "differs");
+        assert_eq!(ItemState::Differs.as_str(), "differs");
+        use ItemState::*;
+        assert_eq!(ItemState::worst([Applied, Differs, Removing]), Some(Differs));
+        assert_eq!(ItemState::worst([Differs, WaitingSignIn]), Some(WaitingSignIn));
+    }
+
+    #[test]
     fn an_unreadable_section_or_item_is_contained() {
         assert!(parse_section(&json!("nope")).is_err());
         assert!(parse_section(&json!({ "items": {} })).is_err());
@@ -1117,6 +1190,18 @@ mod tests {
         assert!(item(json!([{ "name": "A", "value": 1 }, { "name": "a", "value": 2 }])).is_err());
         assert!(item(json!([{ "name": "A", "value": 1, "browsers": ["chrome"] }])).is_err(), "not one of the item's");
         assert!(item(json!([{ "name": "A", "value": 1, "browsers": [] }])).is_err());
+        let Ok(ConfigBody::Browser(brave)) = one(json!({ "id": 1, "revision": 1, "type": "browser",
+            "settings": { "browsers": ["brave", "chrome"], "policies": [
+                { "name": "DefaultNotificationsSetting", "value": 2 }, { "name": "TorDisabled", "value": true, "browsers": ["brave"] }] } }))
+        .body
+        else {
+            panic!("brave")
+        };
+        assert_eq!(brave.browsers, vec![Browser::Chrome, Browser::Brave]);
+        assert_eq!(
+            ConfigBody::Browser(brave).keys(),
+            vec!["chrome:defaultnotificationssetting", "brave:defaultnotificationssetting", "brave:tordisabled"]
+        );
         let both = |policies: Value| {
             one(json!({ "id": 1, "revision": 1, "type": "browser",
                         "settings": { "browsers": ["chrome", "edge"], "policies": policies } })).body

@@ -14,7 +14,7 @@ use kajigger_common::configs::{
     PERSONALIZATION_CSP,
 };
 
-use super::engine::{browser_desires, taskbar_desires, Desire, PlaceDesire, WINDOWS_11_BUILD};
+use super::engine::{browser_desires, firefox_desires, taskbar_desires, Desire, PlaceDesire, WINDOWS_11_BUILD};
 use super::ledger::Written;
 use super::sys::{Checked, Hive, Place, RegData, System};
 
@@ -149,6 +149,7 @@ pub fn machine(sys: &dyn System, reg: &Checked<'_>, items: &[ConfigItem], files:
         let skip = |k: &str| item.skips(k);
         match body {
             ConfigBody::Browser(b) => w.desires.extend(browser_desires(item, b)),
+            ConfigBody::Firefox(f) => w.desires.extend(firefox_desires(item, f)),
             ConfigBody::Registry(r) if !r.user => {
                 for v in &r.values {
                     let key = v.key(false);

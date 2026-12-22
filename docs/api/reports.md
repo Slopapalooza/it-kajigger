@@ -18,4 +18,5 @@ of rows.
 | `aging` | View billing | | unpaid balances as of today: not yet due, 1-30, 31-60, 61-90, over 90 days past due |
 | `recurring` | View billing | | active agreements' monthly and annual value (quarterly and annual spread over months; per-device and per-contact lines at today's counts) |
 | `devices` | View devices | client, os, role | devices, online, offline 7+ days, unhealthy, needing attention, patch compliance (no missing or failed critical or important updates), patches failed, restart pending, backed up, backup problems, open alerts |
+| `compliance` | View devices | device, client, check | security compliance now: per device each requirement and what is missing (exceptions with their reason), per client the share that complies, or per requirement the devices that meet it |
 | `summary` | Reports | | one client: service desk, time, devices (with alerts in the period by severity), and billing, each section only with its permission |

@@ -248,6 +248,8 @@ type policyCache struct {
 	// offline holds each offline device's offline condition (nil for none) for the offline check, which runs every
 	// 30 seconds over every offline device; it is kept longer than m and dropped with it on any policy change.
 	offline map[int64]cachedOffline
+	// gen rises with every clear, for work that follows policy changes (configurations_bitlocker.go).
+	gen int64
 }
 
 type cachedOffline struct {
@@ -262,7 +264,18 @@ func (pc *policyCache) clear() {
 	pc.mu.Lock()
 	pc.m = map[int64]cachedPolicy{}
 	pc.offline = nil
+	pc.gen++
 	pc.mu.Unlock()
+}
+
+// changedSince reports whether a policy changed since *gen was set by an earlier call, and sets it.
+func (pc *policyCache) changedSince(gen *int64) bool {
+	pc.mu.Lock()
+	defer pc.mu.Unlock()
+	// The first call counts as a change: nothing was looked at since the server started.
+	changed := *gen != pc.gen+1
+	*gen = pc.gen + 1
+	return changed
 }
 
 // offlineCondition returns the device's enabled offline condition, or nil when its policy has none.

@@ -94,17 +94,19 @@ function Table({ columns, rows, totals, bar }: { columns: Column[]; rows: Row[];
   const fmt = useFormat();
   const max = bar ? Math.max(0, ...rows.map((r) => Number(r[bar]) || 0)) : 0;
   const numeric = (c: Column) => c.kind !== "text";
+  // Many columns of words (the compliance report by device): headers wrap, so the last column, a sentence, gets the room.
+  const dense = columns.filter((c) => !numeric(c)).length > 6;
   return (
     <div className="overflow-x-auto">
       <table className="w-full text-left text-[13.5px]">
         <thead><tr className="border-b border-ink-100 text-[11px] font-semibold tracking-wider text-ink-500 uppercase">
-          {columns.map((c) => <th key={c.key} className={cx("px-4 py-2 whitespace-nowrap", numeric(c) && "text-right")}>{c.label}</th>)}
+          {columns.map((c) => <th key={c.key} className={cx("py-2", dense ? "px-2.5 first:pl-4 last:pr-4" : "px-4", (!dense || numeric(c)) && "whitespace-nowrap", numeric(c) && "text-right")}>{c.label}</th>)}
         </tr></thead>
         <tbody>
           {rows.map((r, i) => (
             <tr key={i} className="border-b border-ink-100 last:border-0">
               {columns.map((c) => (
-                <td key={c.key} className={cx("px-4 py-2", numeric(c) ? "text-right whitespace-nowrap tabular-nums" : "text-ink-900")}>
+                <td key={c.key} className={cx("py-2", dense ? "px-2.5 first:pl-4 first:whitespace-nowrap last:min-w-56 last:pr-4" : "px-4", numeric(c) ? "text-right whitespace-nowrap tabular-nums" : "text-ink-900")}>
                   {c.key === bar && max > 0 ? (
                     <span className="flex items-center justify-end gap-2">
                       <span className="hidden h-1.5 w-24 overflow-hidden rounded-full bg-ink-100 sm:block print:block"><span className="block h-full rounded-full bg-brand-500" style={{ width: `${Math.max(2, (Number(r[c.key]) / max) * 100)}%` }} /></span>

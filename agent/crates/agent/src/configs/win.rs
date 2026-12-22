@@ -19,10 +19,12 @@ use winreg::{RegKey, RegValue};
 
 use serde_json::Value;
 
-use super::sys::{Account, Hive, Place, PowerCaps, Profile, RegData, System, WlanError, CLASSES_SUFFIX, DEFAULT_MOUNT};
+use super::sys::{
+    Account, FirewallProfile, Hive, Place, PowerCaps, Profile, RegData, System, WlanError, CLASSES_SUFFIX, DEFAULT_MOUNT,
+};
 use super::win2;
 use super::win3;
-use kajigger_common::configs::SecretText;
+use kajigger_common::configs::{NetworkProfile, SecretText};
 use crate::platform::win::wide;
 
 const PROFILE_LIST: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList";
@@ -743,6 +745,18 @@ impl System for Windows {
 
     fn firewall_enable(&self, rules: &[(String, bool)]) -> io::Result<()> {
         win3::firewall_enable(rules)
+    }
+
+    fn firewall_profiles(&self) -> io::Result<Vec<FirewallProfile>> {
+        win3::firewall_profiles()
+    }
+
+    fn firewall_profiles_set(&self, set: &[(NetworkProfile, Value)]) -> io::Result<Vec<(NetworkProfile, String)>> {
+        win3::firewall_profiles_set(set)
+    }
+
+    fn other_firewalls(&self) -> Vec<String> {
+        win3::other_firewalls()
     }
 
     fn vpn_read(&self, name: &str) -> io::Result<Option<Value>> {

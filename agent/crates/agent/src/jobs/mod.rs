@@ -247,6 +247,7 @@ async fn execute(ctx: &JobCtx, permit: &JobPermit) -> JobResult {
             "list_processes" => system::list_processes(ctx).await,
             "uninstall_agent" => system::uninstall_agent(ctx, need_permit(permit)?).await,
             "bitlocker_enable" => crate::bitlocker::enable::run(ctx, need_permit(permit)?).await,
+            "bitlocker_resume" => crate::bitlocker::resume::run(ctx, need_permit(permit)?).await,
             "library_fetch" => crate::library::fetch_job(ctx, need_permit(permit)?).await,
             _ => JobResult::failed(UNSUPPORTED_JOB_KIND),
         })

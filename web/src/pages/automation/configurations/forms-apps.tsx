@@ -2,6 +2,7 @@
 // security settings (16.31).
 import { Plus, Trash2 } from "lucide-react";
 import { Button, Checkbox, Field, IconButton, Input, Select, Switch } from "@/components/ui";
+import { YES_NO } from "@/lib/configCatalog";
 import {
   GUID_RE, hostProblem, KNOWN_FOLDERS, OFFICE_APPS, PRINTER_DRIVERS, PRINTER_PROTOCOLS, printerNameProblem, PROTECTED_VIEW, uncProblem, UPDATE_CHANNELS,
   VBA_WARNINGS,
@@ -259,11 +260,11 @@ function OneDriveFields({ draft: d, set, problems }: PartFieldsProps<OneDriveDra
         </div>
       )}
       <RowList>
-        <SettingRow label="Files On-Demand" help="Files stay in the cloud until they are opened, which saves disk space.">
-          <LeaveSelect ariaLabel="Files On-Demand" value={d.files_on_demand} onChange={(files_on_demand) => patch({ files_on_demand })} choices={[{ value: "true", label: "On" }, { value: "false", label: "Off" }]} />
+        <SettingRow label="Use Files On-Demand" help="Files stay in the cloud until they are opened, which saves disk space.">
+          <LeaveSelect ariaLabel="Use Files On-Demand" value={d.files_on_demand} onChange={(files_on_demand) => patch({ files_on_demand })} choices={YES_NO} />
         </SettingRow>
-        <SettingRow label="Silent sign-in" help="OneDrive signs users in with their Windows account. Needs a device joined to Entra ID.">
-          <LeaveSelect ariaLabel="Silent sign-in" value={d.silent} onChange={(silent) => patch({ silent })} choices={[{ value: "true", label: "On" }, { value: "false", label: "Off" }]} />
+        <SettingRow label="Sign users in silently" help="OneDrive signs users in with their Windows account, without asking. Needs a device joined to Entra ID.">
+          <LeaveSelect ariaLabel="Sign users in silently" value={d.silent} onChange={(silent) => patch({ silent })} choices={YES_NO} />
         </SettingRow>
       </RowList>
       <p className="text-[12.5px] text-ink-500">
@@ -325,8 +326,8 @@ function OfficeFields({ draft: d, set, problems }: PartFieldsProps<OfficeDraft>)
           <LeaveSelect ariaLabel="Other macros" value={d.vba} onChange={(vba) => patch({ vba })} choices={VBA_WARNINGS} />
         </SettingRow>
         {PROTECTED_VIEW.map((p) => (
-          <SettingRow key={p.key} label={`Protected View: ${p.label.toLowerCase()}`} help="Opens such files read-only, with editing turned off until the user allows it. Word, Excel, and PowerPoint.">
-            <LeaveSelect ariaLabel={`Protected View: ${p.label}`} value={d.pv[p.key]} onChange={(v) => patch({ pv: { ...d.pv, [p.key]: v } })} choices={[{ value: "true", label: "On" }, { value: "false", label: "Off" }]} />
+          <SettingRow key={p.key} label={`Use Protected View for ${p.label.toLowerCase()}`} help="Opens such files read-only, with editing turned off until the user allows it. Word, Excel, and PowerPoint.">
+            <LeaveSelect ariaLabel={`Use Protected View for ${p.label.toLowerCase()}`} value={d.pv[p.key]} onChange={(v) => patch({ pv: { ...d.pv, [p.key]: v } })} choices={YES_NO} />
           </SettingRow>
         ))}
       </RowList>

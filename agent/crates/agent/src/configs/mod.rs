@@ -10,6 +10,7 @@ pub mod desires;
 pub mod desires3;
 pub mod engine;
 pub mod ledger;
+pub mod readonly;
 pub mod scripts;
 pub mod sys;
 pub mod wifi;
@@ -227,7 +228,10 @@ impl Configs {
         };
         let reports = ledger
             .as_ref()
-            .map(|l| l.items.values().filter_map(|m| m.last_report.clone()).collect())
+            .map(|l| {
+                let applied = l.items.values().filter_map(|m| m.last_report.clone());
+                applied.chain(l.observed.values().filter_map(|o| o.last_report.clone())).collect()
+            })
             .unwrap_or_default();
         Configs {
             ledger_path,
@@ -357,6 +361,7 @@ impl Configs {
             remote_tcp: targets.remote_tcp,
             remote_udp: targets.remote_udp,
             agent_exe: std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default(),
+            isolation: engine::IsolationGate(Some(core.lockdown.clone())),
         };
         let outcome = tokio::task::spawn_blocking(move || {
             let mut slot = ledger.lock().unwrap_or_else(|e| e.into_inner());
@@ -682,6 +687,12 @@ fn local_offset() -> i64 {
     #[cfg(not(windows))]
     {
         0
+    }
+}
+
+impl engine::Isolation for crate::lockdown::Manager {
+    fn while_released(&self, f: &mut dyn FnMut()) -> bool {
+        crate::lockdown::Manager::while_released(self, f)
     }
 }
 

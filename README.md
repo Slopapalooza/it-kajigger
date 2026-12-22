@@ -75,17 +75,24 @@ land in the right folder for their type.
 ![Policy editor showing the conditions section](docs/images/policy-editor.webp)
 
 **Configurations.** Bundle Windows settings under one name, like a Group Policy Object, and add the bundle to a policy
-or to a single device: Wi-Fi (including enterprise networks), VPN, firewall rules, Chrome and Edge, OneDrive and Office,
-the taskbar and File Explorer, drives and printers, domain join and naming, a rotating local admin password, local
-groups, certificates, hardening, and more. Devices apply it, put it back within the hour when something changes it, and
-undo it when it is removed; each device shows per configuration and per part whether it worked and why not. Passwords
-are never shown again after you save them and never sit in a device's policy.
+or to a single device: Wi-Fi (including enterprise networks), VPN, firewall rules, browsers (Chrome, Edge, Brave, and
+Firefox), OneDrive and Office, the taskbar and File Explorer, drives and printers, domain join and naming, a rotating
+local admin password, local groups, certificates, hardening, and more. Devices apply it, put it back within the hour
+when something changes it, and undo it when it is removed; each device shows per configuration and per part whether it
+worked and why not. Start from a ready-made security baseline, try a change on some devices before it reaches all of
+them, or only have devices report what differs. Passwords are never shown again after you save them and never sit in a
+device's policy.
+
+**Compliance.** One page answers which devices meet your security requirements (encryption, firewall, antivirus,
+updates, a supported version of Windows, and their configurations), what each of the others is missing, and which are
+excused and why. The report prints per client for audits and cyber insurance forms.
 
 **Microsoft Defender, ASR, and BitLocker.** Policies set Defender's protections and attack surface reduction rules
 (each rule on its own, with per-device overrides), and turning protections back on, scans, and threat actions are a
 click away. When a threat is found, a device can be isolated from the network except for IT-Kajigger and an allow
 list. BitLocker status is collected from every device, and one list shows every Windows drive that is ready for
-BitLocker but not protected yet. Turning BitLocker on escrows the recovery key first.
+BitLocker but not protected yet. Turn it on per device, or let a configuration do it everywhere; the recovery key is
+stored first.
 
 ![Antivirus: Defender status, protections turned off, definition age, and active threats](docs/images/antivirus.webp)
 

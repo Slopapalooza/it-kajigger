@@ -1,0 +1,161 @@
+package compliance
+
+import (
+	"strings"
+	"testing"
+	"time"
+)
+
+var now = time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+
+func healthy() *facts {
+	seen, name := now.Add(-time.Hour), "Microsoft Windows 11 Pro"
+	return &facts{
+		device:    Device{Type: "laptop", OSName: &name, LastSeenAt: &seen},
+		osVersion: "10.0.26200", osBuild: "26200.7309", encryptionAt: &seen, lastScanAt: &seen, configs: 2,
+		encryption: []byte(`{"supported": true, "readiness": {"mount_point": "C:"}, "volumes": [{"mount_point": "C:", "protection": "on", "status": "fully_encrypted"}]}`),
+		firewall:   []byte(`{"running": true, "profiles": {"domain": true, "private": true, "public": true}, "products": []}`),
+		av:         []byte(`{"antivirus_enabled": true, "realtime_enabled": true, "signature_age_days": 1, "running_mode": "Normal"}`),
+	}
+}
+
+func TestChecks(t *testing.T) {
+	two := now.Add(-20 * 24 * time.Hour)
+	for _, c := range []struct {
+		name, check string
+		change      func(*facts, *Settings)
+		state       string // of the check
+		device      string
+		detail      string
+	}{
+		{"all good", "encryption", func(*facts, *Settings) {}, Pass, Pass, "is on"},
+		{"off", "encryption", func(f *facts, _ *Settings) {
+			f.encryption = []byte(`{"supported": true, "volumes": [{"mount_point": "C:", "protection": "off", "status": "fully_decrypted"}]}`)
+		}, Fail, Fail, "not encrypted"},
+		{"suspended", "encryption", func(f *facts, _ *Settings) {
+			f.encryption = []byte(`{"supported": true, "volumes": [{"mount_point": "C:", "protection": "off", "status": "fully_encrypted"}]}`)
+		}, Fail, Fail, "does not protect"},
+		{"never reported", "encryption", func(f *facts, _ *Settings) { f.encryptionAt = nil }, Unknown, Unknown, ""},
+		{"a server by default", "encryption", func(f *facts, _ *Settings) { f.device.Type, f.encryptionAt = "server", nil }, NotApplicable, Pass, ""},
+		{"a server when all count", "encryption", func(f *facts, s *Settings) {
+			f.device.Type, f.encryptionAt, s.EncryptionFor = "server", nil, "all"
+		}, Unknown, Unknown, ""},
+		{"a desktop when laptops count", "encryption", func(f *facts, s *Settings) {
+			f.device.Type, f.encryptionAt, s.EncryptionFor = "desktop", nil, "laptops"
+		}, NotApplicable, Pass, ""},
+		{"a check that does not count", "encryption", func(f *facts, s *Settings) { f.encryptionAt, s.Checks["encryption"] = nil, false }, Unknown, Pass, ""},
+		{"excused", "encryption", func(f *facts, _ *Settings) {
+			f.encryptionAt, f.device.Exceptions = nil, map[string]Exception{"encryption": {Reason: "Kiosk"}}
+		}, Excepted, Pass, ""},
+		{"an exception that is not needed", "encryption", func(f *facts, _ *Settings) {
+			f.device.Exceptions = map[string]Exception{"encryption": {Reason: "Kiosk"}}
+		}, Pass, Pass, ""},
+		{"old agent", "firewall", func(f *facts, _ *Settings) { f.firewall = nil }, Unknown, Unknown, "0.1.44"},
+		{"json null", "firewall", func(f *facts, _ *Settings) { f.firewall = []byte("null") }, Unknown, Unknown, ""},
+		{"two profiles off", "firewall", func(f *facts, _ *Settings) {
+			f.firewall = []byte(`{"running": true, "profiles": {"domain": true, "private": false, "public": false}}`)
+		}, Fail, Fail, "private and public networks"},
+		{"service stopped", "firewall", func(f *facts, _ *Settings) {
+			f.firewall = []byte(`{"running": false, "profiles": {"domain": true, "private": true, "public": true}}`)
+		}, Fail, Fail, "not running"},
+		{"another firewall", "firewall", func(f *facts, _ *Settings) {
+			f.firewall = []byte(`{"running": true, "profiles": {"domain": false}, "products": ["Other Firewall"]}`)
+		}, Pass, Pass, "Other Firewall"},
+		{"Defender off", "antivirus", func(f *facts, _ *Settings) { f.av = []byte(`{"antivirus_enabled": false}`) }, Fail, Fail, "off"},
+		{"another antivirus", "antivirus", func(f *facts, _ *Settings) {
+			f.av, f.otherProducts = []byte(`{"antivirus_enabled": false}`), []byte(`[{"name": "Other AV", "enabled": true}]`)
+		}, Pass, Pass, "Other AV"},
+		{"another antivirus, off", "antivirus", func(f *facts, _ *Settings) {
+			f.av, f.otherProducts = []byte(`{"antivirus_enabled": false}`), []byte(`[{"name": "Other AV", "enabled": false}]`)
+		}, Fail, Fail, ""},
+		{"old definitions", "antivirus", func(f *facts, _ *Settings) {
+			f.av = []byte(`{"antivirus_enabled": true, "realtime_enabled": true, "signature_age_days": 9}`)
+		}, Fail, Fail, "9 days"},
+		{"empty status", "antivirus", func(f *facts, _ *Settings) { f.av = []byte(`{}`) }, Unknown, Unknown, ""},
+		{"overdue updates", "updates", func(f *facts, _ *Settings) { f.overdue, f.oldest = 3, &two }, Fail, Fail, "3 critical or important updates have been missing for up to 20 days"},
+		{"never scanned", "updates", func(f *facts, _ *Settings) { f.lastScanAt = nil }, Unknown, Unknown, ""},
+		{"failed configuration", "configurations", func(f *facts, _ *Settings) { f.configsFailed = []string{"Office Wi-Fi"} }, Fail, Fail, "Office Wi-Fi"},
+		{"differs", "configurations", func(f *facts, _ *Settings) { f.configsDiffer = []string{"Baseline"} }, Fail, Fail, "Differs from: Baseline"},
+		{"none", "configurations", func(f *facts, _ *Settings) { f.configs = 0 }, NotApplicable, Pass, ""},
+		{"long offline", "windows", func(f *facts, _ *Settings) { old := now.Add(-40 * 24 * time.Hour); f.device.LastSeenAt = &old }, Unknown, Unknown, "30 days"},
+		{"long offline, now back", "windows", func(f *facts, _ *Settings) {
+			old := now.Add(-40 * 24 * time.Hour)
+			f.device.LastSeenAt, f.device.Online = &old, true
+		}, Pass, Pass, ""},
+	} {
+		f, s := healthy(), Defaults()
+		c.change(f, &s)
+		evaluate(f, s, now)
+		r := f.device.Results[c.check]
+		if r.State != c.state || f.device.State != c.device || !strings.Contains(r.Detail, c.detail) {
+			t.Errorf("%s: check %s (%s), device %s; want %s, %s", c.name, r.State, r.Detail, f.device.State, c.state, c.device)
+		}
+	}
+}
+
+// One failure decides the device's state, whatever else is unknown.
+func TestFailBeatsUnknown(t *testing.T) {
+	f, s := healthy(), Defaults()
+	f.encryptionAt, f.configsFailed, f.lastScanAt = nil, []string{"x"}, nil
+	evaluate(f, s, now)
+	if f.device.State != Fail {
+		t.Errorf("state %s", f.device.State)
+	}
+	if c := Count([]Device{f.device}); c.Total != 1 || c.Fail != 1 || c.Checks["encryption"][Unknown] != 1 || c.Checks["configurations"][Fail] != 1 {
+		t.Errorf("tally: %+v", c)
+	}
+}
+
+func TestWindowsSupport(t *testing.T) {
+	for _, c := range []struct{ name, version, build, state, detail string }{
+		{"Microsoft Windows 11 Pro", "10.0.26200", "26200", Pass, "October 12, 2027"},
+		{"Microsoft Windows 11 Enterprise", "10.0.26200", "26200.1", Pass, "October 10, 2028"},
+		{"Microsoft Windows 11 Pro", "10.0.26100", "26100", Fail, "24H2 no longer"},
+		{"Microsoft Windows 11 Pro Education", "10.0.26100", "26100", Fail, "24H2"},
+		{"Microsoft Windows 11 Education", "10.0.26100", "26100", Pass, "October 12, 2027"},
+		{"Microsoft Windows 11 Enterprise LTSC", "", "26100", Pass, "October 9, 2029"},
+		{"Microsoft Windows 11 IoT Enterprise LTSC", "", "26100", Pass, "October 10, 2034"},
+		{"Microsoft Windows 10 Pro", "10.0.19045", "", Fail, "Windows 10 22H2"},
+		{"Microsoft Windows 10 Enterprise LTSC", "", "19044", Pass, "January 12, 2027"},
+		{"Microsoft Windows 10 Pro", "", "10240", Fail, "build 10240"},
+		{"Microsoft Windows 11 Pro", "", "29500", Pass, "newer"},
+		{"Microsoft Windows Server 2019 Standard", "10.0.17763", "17763", Pass, "January 9, 2029"},
+		{"Microsoft Windows Server 2012 R2 Standard", "6.3.9600", "9600", Fail, "no longer"},
+		{"Microsoft Windows Server 2025 Datacenter", "", "26100", Pass, "November 14, 2034"},
+		{"", "", "", Unknown, ""},
+	} {
+		r := windowsSupport(c.name, c.version, c.build, now)
+		if r.State != c.state || !strings.Contains(r.Detail, c.detail) {
+			t.Errorf("%s %s%s: %s (%s); want %s (%s)", c.name, c.version, c.build, r.State, r.Detail, c.state, c.detail)
+		}
+	}
+	// Server 2016 stops on January 12, 2027: the last day still counts, the next does not.
+	if r := windowsSupport("Windows Server 2016", "", "14393", time.Date(2027, 1, 12, 20, 0, 0, 0, time.UTC)); r.State != Pass {
+		t.Errorf("last day: %+v", r)
+	}
+	if r := windowsSupport("Windows Server 2016", "", "14393", time.Date(2027, 1, 14, 0, 0, 0, 0, time.UTC)); r.State != Fail {
+		t.Errorf("after the end: %+v", r)
+	}
+}
+
+func TestSettingsCheck(t *testing.T) {
+	if err := Defaults().Check(); err != nil {
+		t.Fatal(err)
+	}
+	for name, change := range map[string]func(*Settings){
+		"unknown check": func(s *Settings) { s.Checks["tpm"] = true },
+		"nothing counts": func(s *Settings) {
+			for id := range s.Checks {
+				s.Checks[id] = false
+			}
+		},
+		"encryption for": func(s *Settings) { s.EncryptionFor = "phones" },
+		"no days":        func(s *Settings) { s.UpdateDays = 0 },
+	} {
+		s := Defaults()
+		change(&s)
+		if s.Check() == nil {
+			t.Errorf("%s was accepted", name)
+		}
+	}
+}

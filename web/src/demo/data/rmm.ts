@@ -204,6 +204,7 @@ const policyDefs: PolicyDef[] = [
         { id: "b2f40c63-9d1e-4a2b-8c3d-5e7f9a1b3c14", configuration_id: 1 },
         { id: "c5d71e94-3a2b-4c6d-9e8f-1a3b5c7d9e20", configuration_id: 5 },
         { id: "e9a3c5f7-2d4b-4e6a-8b1c-3f5a7c9e1b26", configuration_id: 6 },
+        { id: "1f6b8d30-4c5e-4a7f-9b2d-6e8a0c2f4d38", configuration_id: 7 },
       ],
       software: { packages: [
         { id: "googlechrome", package: "googlechrome", name: "Google Chrome", action: "install", version: "", disabled: false },
@@ -231,6 +232,8 @@ const policyDefs: PolicyDef[] = [
       remote: { access: "unattended" },
       antivirus: { asr_rules: { [ASR.webshell]: "block" } },
       desktop_preview: { interval_minutes: 15 },
+      // Report only (configurations.ts): what the servers would need for the security baseline.
+      configurations: [{ id: "5a7c9e1b-6d8f-4b0a-8c3e-7f9b1d3a5c42", configuration_id: 8 }],
       scripts: [{ id: "disk-report", name: "Disk health report", script_id: 4, schedule: { type: "weekly", days: [1], time: "07:00" }, run_as: "system", disabled: false }],
     },
   },
@@ -1080,7 +1083,7 @@ const supportSessionRow = (s: (typeof supportSessions)[number]) => {
  */
 type BitLockerState = "protected" | "ready" | "waiting" | "encrypting" | "no_tpm" | "tpm_off" | "secure_boot_off";
 // The servers have no TPM; two workstations wait on a firmware setting, so the Not ready view has workstations too.
-const bitlockerState = (d: DemoDevice): BitLockerState =>
+export const bitlockerState = (d: DemoDevice): BitLockerState =>
   isServer(d) ? "no_tpm" : d === SRA_WS103 || d === BWL_WS102 ? "ready" : d === HVD_LT201 ? "waiting" : d === BWL_LT201 ? "encrypting"
     : d === SRA_WS101 ? "tpm_off" : d === HVD_WS102 ? "secure_boot_off" : "protected";
 const encrypted = (d: DemoDevice) => bitlockerState(d) === "protected";
@@ -1338,7 +1341,7 @@ function systemInventory(d: DemoDevice) {
   };
 }
 
-function avStatus(d: DemoDevice) {
+export function avStatus(d: DemoDevice) {
   const off = d.trait === "avoff";
   return {
     am_service_enabled: true, antivirus_enabled: true, antispyware_enabled: true, realtime_enabled: !off, behavior_monitor_enabled: !off, ioav_enabled: true, nis_enabled: !off,
@@ -1565,6 +1568,12 @@ function matchesDeviceFilters(d: DemoDevice, get: (k: string) => string | null):
     && bool("maintenance", d.in_maintenance) && bool("virtual", d.is_virtual) && bool("threats", d.active_threats > 0) && bool("alerts", d.open_alerts > 0)
     && bool("patches_pending", d.patch_summary.pending > 0) && bool("patches_failed", d.patch_summary.failed > 0);
 }
+/** The approved devices in a saved group, for a configuration's pilot. */
+export function groupDevices(id: number): DemoDevice[] {
+  const group = groups.find((g) => g.id === id);
+  return group ? devices.filter((d) => matchesDeviceFilters(d, (k) => group.filters[k] ?? null)) : [];
+}
+export const groupName = (id: number) => groups.find((g) => g.id === id)?.name ?? "";
 function deviceList(ctx: Ctx) {
   const q = ctx.query;
   let rows = devices.filter((d) => inClient(ctx, d.client_id) && matchesDeviceFilters(d, (k) => q.get(k)));

@@ -156,6 +156,21 @@ pub struct ScriptScope {
     pub session: u32,
 }
 
+/// What a report-only part (16.38) showed at the last pass, so an event is sent once per change. It records no change:
+/// nothing here is ever undone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct Observed {
+    pub revision: i64,
+    /// The keys that differed; a user's as `<sid>|<key>`.
+    pub differs: BTreeSet<String>,
+    /// Slow places that held what the part sets, by key: when they were read (see [`Place::slow`]).
+    pub held_at: BTreeMap<String, i64>,
+    pub scripts: ScriptRecord,
+    /// Sent again until the next pass, after a restart, too.
+    pub last_report: Option<ItemReport>,
+}
+
 /// The daily time check (16.6).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct NtpCheck {
@@ -330,6 +345,9 @@ pub struct NameRecord {
     /// The `secret_version` of the join part last tried for a rename in the domain (16.20).
     #[serde(default)]
     pub join_secret: i64,
+    /// The domain refused the join account's sign-in at the last attempt.
+    #[serde(default)]
+    pub credentials_refused: bool,
 }
 
 /// A restart that parts wait for (16.18).
@@ -416,6 +434,8 @@ pub struct Ledger {
     /// Outbound block rules added but not yet seen to leave the agent's connection alone: rule name → (part, key,
     /// revision). Written before the rules are added; one still here when a pass starts is removed (16.27).
     pub firewall_unverified: BTreeMap<String, (i64, String, i64)>,
+    /// Report-only parts (16.38).
+    pub observed: BTreeMap<i64, Observed>,
 }
 
 impl Ledger {

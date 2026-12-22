@@ -2,6 +2,7 @@
 // each "Not configured" until a part is added, and "Where it applies" last. The sections come from CONFIG_TYPES and
 // PART_DEFS, so a new part type shows up here without changes to this file.
 import { MapPin, Plus, ShieldAlert, Trash2 } from "lucide-react";
+import { useEffect, useRef } from "react";
 import { Button, Card, cx, IconButton, Select } from "@/components/ui";
 import {
   CONFIG_GROUPS, CONFIG_TYPE_ORDER, CONFIG_TYPES, DEVICE_CLASS_LABEL, MAX_PARTS, type ConfigType, type Configuration, type CredentialsRefused,
@@ -14,21 +15,68 @@ import { bundleRoots, NameFields, newPart, PART_DEFS, WhereFields, type BundleRe
 export const WHERE = "where";
 export type EditorSection = ConfigType | typeof WHERE;
 
-/** The section to show: the one asked for if it exists, else the first part type the bundle has, else the first. */
-export function pickSection(asked: string | null, f: ConfigForm): EditorSection {
+/** The section to show: the one asked for if it exists, else the first one in the menu the bundle has, else the first. */
+export function pickSection(asked: string | null, bundle: { parts: { type: ConfigType }[] }): EditorSection {
   if (asked === WHERE || CONFIG_TYPE_ORDER.includes(asked as ConfigType)) return asked as EditorSection;
-  return f.parts[0]?.type ?? CONFIG_TYPE_ORDER[0]!;
+  return CONFIG_TYPE_ORDER.find((t) => bundle.parts.some((p) => p.type === t)) ?? CONFIG_TYPE_ORDER[0]!;
+}
+
+/** The space the page leaves under its content, so a menu that ends there does not make the page scroll by itself. */
+const PAGE_END = 20;
+/** The menu keeps at least this much height where the window has less left. */
+const MENU_MIN = 240;
+
+/**
+ * The section menu is longer than the window, so it scrolls by itself. It ends at the window's bottom when the page
+ * opens, and grows as far as the section beside it goes once the page is scrolled; it never makes the page longer.
+ * It opens scrolled to the current section, so that entry is never out of sight.
+ */
+function useSectionMenu(section: EditorSection) {
+  const ref = useRef<HTMLElement>(null);
+  useEffect(() => {
+    const nav = ref.current;
+    const page = nav?.closest("main");
+    const grid = nav?.parentElement;
+    const fields = nav?.nextElementSibling;
+    if (!nav || !page || !grid || !fields) return;
+    const fit = () => {
+      const top = nav.getBoundingClientRect().top;
+      const unscrolled = page.clientHeight - (grid.getBoundingClientRect().top - page.getBoundingClientRect().top + page.scrollTop) - PAGE_END;
+      const room = page.getBoundingClientRect().bottom - top - PAGE_END;
+      const beside = fields.getBoundingClientRect().bottom - top;
+      nav.style.maxHeight = `${Math.floor(Math.max(MENU_MIN, unscrolled, Math.min(room, beside)))}px`;
+    };
+    fit();
+    // Banners and warnings above the menu come and go, and move it.
+    const watch = new ResizeObserver(fit);
+    watch.observe(page);
+    if (page.firstElementChild) watch.observe(page.firstElementChild);
+    watch.observe(fields);
+    page.addEventListener("scroll", fit, { passive: true });
+    return () => { watch.disconnect(); page.removeEventListener("scroll", fit); };
+  }, []);
+  useEffect(() => {
+    const nav = ref.current;
+    const item = nav?.querySelector<HTMLElement>("[aria-current]");
+    if (!nav || !item) return;
+    const box = nav.getBoundingClientRect();
+    const top = item.getBoundingClientRect().top - box.top + nav.scrollTop;
+    // In a low window the end of the menu may still be below the window's edge.
+    const seen = Math.min(nav.clientHeight, (nav.closest("main")?.getBoundingClientRect().bottom ?? box.bottom) - box.top);
+    if (top < nav.scrollTop || top + item.offsetHeight > nav.scrollTop + seen) nav.scrollTop = top - Math.max(0, seen - item.offsetHeight) / 2;
+  }, [section]);
+  return ref;
 }
 
 /** "Wi-Fi network", "registry values": a part type's label inside a sentence. */
 const NOUN: Partial<Record<ConfigType, string>> = {
-  wifi: "Wi-Fi network", registry: "registry values", script: "check and fix script", vpn: "VPN connection", firewall_rules: "set of firewall rules",
+  wifi: "Wi-Fi network", registry: "registry values", group_policy: "set of Group Policy settings", script: "check and fix script", vpn: "VPN connection", firewall_rules: "set of firewall rules",
   local_groups: "set of groups", mapped_drives: "set of drives", printers: "set of printers", certificates: "set of certificates",
 };
 const noun = (t: ConfigType) => NOUN[t] ?? CONFIG_TYPES[t].label;
 
 const PART_NOUN: Partial<Record<ConfigType, string>> = {
-  wifi: "network", registry: "set of values", script: "script", vpn: "connection", firewall_rules: "set of rules", local_groups: "set of groups",
+  wifi: "network", registry: "set of values", group_policy: "set of settings", script: "script", vpn: "connection", firewall_rules: "set of rules", local_groups: "set of groups",
   mapped_drives: "set of drives", printers: "set of printers", certificates: "set of certificates",
 };
 const plurals = (one: string) => (one.startsWith("set of ") ? one.replace("set of ", "sets of ") : `${one}s`);
@@ -57,8 +105,9 @@ function RefusedNote({ part }: { part: PartDraft }) {
       <div>
         <p className="font-medium">{refusedText(part.refused)}</p>
         <p className="text-[12.5px] text-red-800">
-          No other device tries it, so the account is not locked out. Changing the domain or user name also lets devices retry. {part.refused.detail ? `${part.refused.detail} · ` : ""}{timeAgo(part.refused.at)}
+          No other device tries it, so the account is not locked out. Changing the domain or user name also lets devices retry.
         </p>
+        <p className="text-[12.5px] text-red-800">Reported {timeAgo(part.refused.at)}{part.refused.detail ? `: ${part.refused.detail}` : ""}</p>
       </div>
     </div>
   );
@@ -114,11 +163,13 @@ const UNDO_NOTE: Partial<Record<ConfigType, string>> = {
   vpn: ", and connections it created are removed.",
   onedrive: ". Folders already moved to OneDrive stay there.",
   remote_desktop: ", and each firewall rule goes back to how it was.",
+  firewall_profiles: ", and the firewall is off again where it was off before.",
 };
 /** Types whose removal changes nothing on devices, with what stays. */
 const NO_UNDO: Partial<Record<ConfigType, string>> = {
   domain_join: "Removing a saved part changes nothing on devices: joined devices stay in the domain.",
   device_name: "Removing a saved part changes nothing on devices: they keep their names.",
+  bitlocker: "Removing a saved part changes nothing on devices: drives stay encrypted, and their recovery keys stay stored here.",
   admin_password: "Removing a saved part stops the rotation: the account stays, with its last password kept here.",
 };
 
@@ -169,6 +220,7 @@ export function BundleEditor({ form, set, problems, editing, canEdit, section, o
   section: EditorSection; onSection: (s: EditorSection) => void;
 }) {
   const { single } = useMode();
+  const menuRef = useSectionMenu(section);
   type NavItem = { id: EditorSection; label: string; icon: typeof MapPin; status: string; on: boolean; bad: boolean; group: string };
   const sections: NavItem[] = [
     ...CONFIG_TYPE_ORDER.map((t) => {
@@ -180,7 +232,7 @@ export function BundleEditor({ form, set, problems, editing, canEdit, section, o
     }),
     {
       id: WHERE, label: "Where it applies", icon: MapPin, on: true, bad: !!problems.general.clients, group: "Applies to",
-      status: `${single ? "" : form.all_clients ? "All clients · " : `${plural(form.client_ids.length, "client")} · `}${DEVICE_CLASS_LABEL[form.device_class]}`,
+      status: `${single ? "" : form.all_clients ? "All clients · " : `${plural(form.client_ids.length, "client")} · `}${DEVICE_CLASS_LABEL[form.device_class]}${form.mode === "report" ? " · report only" : ""}`,
     },
   ];
   return (
@@ -198,7 +250,7 @@ export function BundleEditor({ form, set, problems, editing, canEdit, section, o
             </optgroup>
           ))}
         </Select>
-        <nav aria-label="Configuration sections" className="rounded-xl border border-ink-200 bg-white p-1.5 shadow-card max-lg:hidden lg:sticky lg:top-0 lg:max-h-[calc(100vh-6rem)] lg:overflow-y-auto">
+        <nav ref={menuRef} aria-label="Configuration sections" className="rounded-xl border border-ink-200 bg-white p-1.5 shadow-card max-lg:hidden lg:sticky lg:top-0 lg:overflow-y-auto">
           {sections.map((s, i) => {
             const active = s.id === section;
             const heading = i === 0 || sections[i - 1]!.group !== s.group;
@@ -230,7 +282,7 @@ export function BundleEditor({ form, set, problems, editing, canEdit, section, o
         <div className="min-w-0">
           {section === WHERE ? (
             <div>
-              <PanelHeader title="Where it applies" description="Which clients' devices may get it, and which of a policy's devices do." />
+              <PanelHeader title="Where it applies" description="Which clients' devices may get it, which of a policy's devices do, and whether they apply it or only report." />
               <Card><WhereFields form={form} set={set} problems={problems.general} editing={editing} /></Card>
             </div>
           ) : (

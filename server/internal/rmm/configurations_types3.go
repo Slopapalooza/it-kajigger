@@ -49,6 +49,7 @@ func init() {
 				}
 				return "machine"
 			}},
+		{Name: "firefox", Label: "Firefox", Scope: "machine", normalize: normalizeFirefox, keys: firefoxKeys},
 	} {
 		t.Stage = 3
 		cfgTypes[t.Name] = t

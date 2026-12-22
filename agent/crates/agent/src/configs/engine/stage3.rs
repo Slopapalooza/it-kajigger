@@ -13,8 +13,8 @@ use serde_json::{json, Value};
 
 use kajigger_common::configs::{
     x509, AdminAccount, AdminPasswordEscrow, AdminPasswordSet, AdminPasswordSettings, CertStore, Certificate,
-    ConfigBody, ConfigItem, EscrowAccount, FirewallRule, GroupRef, ItemState, RestartMode, RotationReport, SecretText,
-    SetResult, TcpPrinter, VpnSettings, DEFAULT_PRINTER_KEY, DEVICE_NAME_KEY, DOMAIN_JOIN_KEY, FIREWALL_GROUP,
+    ConfigBody, ConfigItem, DomainJoinSettings, EscrowAccount, FirewallRule, GroupRef, ItemState, PrintersSettings,
+    RestartMode, RotationReport, SecretText, SetResult, TcpPrinter, VpnSettings, DEFAULT_PRINTER_KEY, DEVICE_NAME_KEY, DOMAIN_JOIN_KEY, FIREWALL_GROUP,
     FIREWALL_RULE_PREFIX, PASSWORD_GROUPS, RDP_RULE_GROUP,
 };
 use kajigger_common::protocol::Severity;
@@ -23,7 +23,7 @@ use kajigger_common::validate::clean_text;
 use super::super::ledger::{
     Backoff, JoinRecord, NameRecord, ObjectRecord, RestartWait, RotationPhase, RotationRecord, RotationStep, SetNotice,
 };
-use super::super::sys::{fields_hold, fw_fields, is_jit_account, printer_fields, vpn_fields, Hive, Object, RegData};
+use super::super::sys::{DomainInfo, fields_hold, fw_fields, is_jit_account, printer_fields, vpn_fields, Checked, Hive, Object, RegData, System};
 use super::{now_text, restarted_since, short, Ev, Inputs, Pass, SecretError, TrayAsk};
 
 /// A failed join or rename waits this long, doubling up to [`JOIN_BACKOFF_MAX`] (16.19).
@@ -47,6 +47,9 @@ pub const FIREWALL_VERIFY: Duration = Duration::from_secs(120);
 const LOST_CONNECTION: &str = "removed again: the agent could not reach the server after adding them";
 const STOPPED_DURING_CHECK: &str = "removed again: the agent stopped before it could check its connection after adding them";
 
+pub(super) const DC_NO_ACCOUNTS: &str = "a domain controller has no local accounts";
+pub(super) const LAPS_HANDLES: &str = "Windows' own local administrator password management handles this account here";
+
 const ADMINISTRATORS: &str = "S-1-5-32-544";
 const USERS: &str = "S-1-5-32-545";
 
@@ -59,7 +62,12 @@ fn next_backoff(prev: Option<&Backoff>, first: i64, max: i64, now: i64, error: S
     }
 }
 
-fn retry_text(b: &Backoff) -> String {
+/// Why an attempt failed and what comes next. After a refused sign-in (`refused`) waiting changes nothing: the server
+/// gives that password to no device again until it is saved again (16.19), so no time is named.
+fn retry_text(b: &Backoff, refused: bool) -> String {
+    if refused {
+        return format!("{}; waits until the join password is saved again", b.error);
+    }
     format!("{}; tried again after {}", b.error, now_text(b.next_at).unwrap_or_default())
 }
 
@@ -212,23 +220,23 @@ fn range_holds(a: &str, ip: std::net::IpAddr) -> bool {
 }
 
 impl Pass<'_> {
-    fn record(&self, o: &Object) -> Option<ObjectRecord> {
+    pub(super) fn record(&self, o: &Object) -> Option<ObjectRecord> {
         self.ledger.objects.iter().find(|r| r.object == *o).cloned()
     }
 
-    fn put_record(&mut self, rec: ObjectRecord) {
+    pub(super) fn put_record(&mut self, rec: ObjectRecord) {
         match self.ledger.objects.iter_mut().find(|r| r.object == rec.object) {
             Some(slot) => *slot = rec,
             None => self.ledger.objects.push(rec),
         }
     }
 
-    fn drop_record(&mut self, o: &Object) {
+    pub(super) fn drop_record(&mut self, o: &Object) {
         self.ledger.objects.retain(|r| r.object != *o);
     }
 
     /// Records not wanted any more, of one kind, whose owners are neither frozen nor held.
-    fn stale(&self, kind: impl Fn(&Object) -> bool, wanted: &[Object]) -> Vec<ObjectRecord> {
+    pub(super) fn stale(&self, kind: impl Fn(&Object) -> bool, wanted: &[Object]) -> Vec<ObjectRecord> {
         self.ledger
             .objects
             .iter()
@@ -597,29 +605,6 @@ impl Pass<'_> {
         }
     }
 
-    fn laps_manages(&self, account: &str, builtin: bool) -> bool {
-        let m = Hive::Machine;
-        for key in [r"SOFTWARE\Microsoft\Policies\LAPS", r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\LAPS"] {
-            let on = matches!(self.reg.get(&m, key, "BackupDirectory"), Ok(Some(RegData::Dword(d))) if d != 0);
-            if !on {
-                continue;
-            }
-            match self.reg.get(&m, key, "AdministratorAccountName") {
-                Ok(Some(RegData::Sz(n))) if !n.is_empty() => {
-                    if n.eq_ignore_ascii_case(account) {
-                        return true;
-                    }
-                }
-                _ if builtin => return true,
-                _ => {}
-            }
-        }
-        matches!(
-            self.reg.get(&m, r"SOFTWARE\Policies\Microsoft Services\AdmPwd", "AdmPwdEnabled"),
-            Ok(Some(RegData::Dword(1)))
-        )
-    }
-
     fn admin_one(
         &mut self,
         item: &ConfigItem,
@@ -629,7 +614,7 @@ impl Pass<'_> {
     ) -> (ItemState, String) {
         let id = item.id;
         if self.sys.domain_controller() {
-            return (ItemState::NotApplicable, "a domain controller has no local accounts".into());
+            return (ItemState::NotApplicable, DC_NO_ACCOUNTS.into());
         }
         let (name, builtin) = match &a.account {
             AdminAccount::Builtin => match self.sys.account(500) {
@@ -639,10 +624,10 @@ impl Pass<'_> {
             },
             AdminAccount::Named(n) => (n.clone(), false),
         };
-        if self.laps_manages(&name, builtin) {
+        if laps_manages(&self.reg, &name, builtin) {
             return (
                 ItemState::NotApplicable,
-                "Windows' own local administrator password management handles this account here".into(),
+                LAPS_HANDLES.into(),
             );
         }
         let user = match self.sys.local_user(&name) {
@@ -742,7 +727,7 @@ impl Pass<'_> {
         self.status(id).rotation = Some(report(&rec, self.sys));
         let Some(why) = why else { return (ItemState::Applied, String::new()) };
         if let Some(b) = rec.backoff.as_ref().filter(|b| b.next_at > self.now) {
-            return (ItemState::Failed, retry_text(b));
+            return (ItemState::Failed, retry_text(b, false));
         }
         if !self.secrets.online() {
             return if rec.set_at > 0 {
@@ -807,7 +792,7 @@ impl Pass<'_> {
             }
             let _ = self.save();
             let b = self.ledger.rotations.get(&id).and_then(|r| r.backoff.clone()).expect("just set");
-            return (ItemState::Failed, retry_text(&b));
+            return (ItemState::Failed, retry_text(&b, false));
         }
         if let Some(rec) = self.ledger.rotations.get_mut(&id) {
             if let Some(step) = rec.current.as_mut() {
@@ -1040,7 +1025,7 @@ impl Pass<'_> {
                 let _ = self.save();
                 continue;
             }
-            if let Some(why) = self.removal_refused(group, member, &current, &protected) {
+            if let Some(why) = removal_refused(self.sys, group, member, &current, &protected) {
                 self.key_state(r.owner, &r.key, ItemState::Removing, format!("left in the group: {why}"));
                 continue;
             }
@@ -1081,7 +1066,7 @@ impl Pass<'_> {
                 continue;
             }
             // Removal, with its guards.
-            let refuse = if present { self.removal_refused(&group, &member, &current, &protected) } else { None };
+            let refuse = if present { removal_refused(self.sys, &group, &member, &current, &protected) } else { None };
             if let Some(why) = refuse {
                 self.key_state(owner, &key, ItemState::Failed, why);
                 continue;
@@ -1126,28 +1111,6 @@ impl Pass<'_> {
             }
             let _ = self.save();
             self.key_state(owner, &key, ItemState::Applied, String::new());
-        }
-    }
-
-    /// Why a member must stay in a group (16.22), whoever asks to remove it: a part, or the undo of one.
-    fn removal_refused(&self, group: &str, member: &str, current: &[String], protected: &BTreeSet<String>) -> Option<String> {
-        let account = self.sys.account_of(member).unwrap_or_default();
-        if member.starts_with("S-1-5-21-") && member.ends_with("-500") {
-            Some("the built-in Administrator is never removed here".to_string())
-        } else if is_jit_account(&account) {
-            Some("the JIT module's temporary accounts are never removed here".into())
-        } else if protected.contains(member) {
-            Some("this account's password is managed by an admin_password part".into())
-        } else if group == USERS && (member == "S-1-5-4" || member == "S-1-5-11") {
-            Some("sign-in depends on this member of Users".into())
-        } else if group == ADMINISTRATORS {
-            let others = current.iter().filter(|s| s.as_str() != member).any(|s| {
-                let name = self.sys.account_of(s).unwrap_or_default();
-                !is_jit_account(&name) && self.sys.local_enabled(s) != Some(false)
-            });
-            (!others).then(|| "removing it would leave no enabled local administrator".to_string())
-        } else {
-            None
         }
     }
 
@@ -1722,14 +1685,7 @@ impl Pass<'_> {
                 .filter(|(rev, _)| *rev == item.revision)
                 .map(|(_, s)| s.clone())
                 .unwrap_or_default();
-            // As the user's printer list names it: a shared printer by its path, a TCP/IP printer by its name.
-            let name = p
-                .tcpip
-                .iter()
-                .find(|t| t.name.eq_ignore_ascii_case(printer))
-                .map(|t| t.name.clone())
-                .or_else(|| p.shared.iter().find(|s| s.eq_ignore_ascii_case(printer)).cloned())
-                .unwrap_or_else(|| printer.clone());
+            let name = default_printer_name(p, printer);
             for profile in profiles.iter().filter(|p| !is_jit_account(&p.account)) {
                 if *skip_admins && self.sys.is_admin(&profile.sid) {
                     continue;
@@ -1868,7 +1824,7 @@ impl Pass<'_> {
             let _ = self.save();
         }
         if let Some(b) = rec.backoff.as_ref().filter(|b| b.next_at > self.now) {
-            return (ItemState::Failed, retry_text(b), None);
+            return (ItemState::Failed, retry_text(b, rec.credentials_refused), None);
         }
         let info = self.sys.domain_info();
         if let Some(domain) = info.dns.clone() {
@@ -1906,12 +1862,14 @@ impl Pass<'_> {
                 Err(e) => {
                     let now = self.now;
                     let b = next_backoff(rec.backoff.as_ref(), JOIN_BACKOFF_FIRST, JOIN_BACKOFF_MAX, now, format!("the domain refused the rename: {e}"));
+                    let refused = e.credentials_refused();
                     if let Some(r) = self.ledger.device_name.as_mut() {
                         r.backoff = Some(b.clone());
+                        r.credentials_refused = refused;
                     }
                     let _ = self.save();
-                    let reason = e.credentials_refused().then(|| ("credentials_refused".to_string(), Some(ji.secret_version)));
-                    (ItemState::Failed, retry_text(&b), reason)
+                    let reason = refused.then(|| ("credentials_refused".to_string(), Some(ji.secret_version)));
+                    (ItemState::Failed, retry_text(&b, refused), reason)
                 }
             };
         }
@@ -1965,11 +1923,8 @@ impl Pass<'_> {
             return (ItemState::NotApplicable, "Windows Home cannot join a domain".into());
         }
         let info = self.sys.domain_info();
-        let netbios = j.username.split_once('\\').map(|(d, _)| d.to_lowercase());
         if let Some(dns) = &info.dns {
-            let same = dns.eq_ignore_ascii_case(&j.domain)
-                || info.netbios.as_ref().is_some_and(|n| netbios.as_ref() == Some(n) && dns.ends_with(&j.domain));
-            if !same {
+            if !joined_to(&info, j) {
                 return (ItemState::NotApplicable, format!("joined to {dns}; left as is"));
             }
             let joined_boot = self.ledger.join.as_ref().filter(|r| r.owner == item.id).and_then(|r| r.joined_boot);
@@ -1999,7 +1954,7 @@ impl Pass<'_> {
         }
         let retry_now = inputs.retry_scripts && self.now - rec.last_attempt >= 15 * 60;
         if let Some(b) = rec.backoff.as_ref().filter(|b| b.next_at > self.now && !retry_now) {
-            let text = retry_text(b);
+            let text = retry_text(b, rec.credentials_refused);
             self.ledger.join = Some(rec);
             return (ItemState::Failed, text);
         }
@@ -2043,12 +1998,13 @@ impl Pass<'_> {
         rec.last_attempt = self.now;
         let name = self.sys.computer_names().map(|(a, p)| if new_name { p } else { a }).unwrap_or_default();
         let failed = |p: &mut Pass<'_>, mut rec: JoinRecord, e: super::super::sys::NetError, what: &str| {
-            rec.credentials_refused = e.credentials_refused();
+            let refused = e.credentials_refused();
+            rec.credentials_refused = refused;
             let b = next_backoff(rec.backoff.as_ref(), JOIN_BACKOFF_FIRST, JOIN_BACKOFF_MAX, p.now, format!("{what}: {e}"));
             rec.backoff = Some(b.clone());
             p.ledger.join = Some(rec);
             let _ = p.save();
-            (ItemState::Failed, retry_text(&b))
+            (ItemState::Failed, retry_text(&b, refused))
         };
         if !j.reuse_existing_account {
             match self.sys.computer_account_exists(&dc, &j.username, &password, &name) {
@@ -2130,6 +2086,76 @@ impl Pass<'_> {
         w.item_ids = ids;
         let _ = self.save();
     }
+}
+
+/// Whether Windows' own local administrator password management handles this account (16.21).
+pub(super) fn laps_manages(reg: &Checked<'_>, account: &str, builtin: bool) -> bool {
+    let m = Hive::Machine;
+    for key in [r"SOFTWARE\Microsoft\Policies\LAPS", r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\LAPS"] {
+        let on = matches!(reg.get(&m, key, "BackupDirectory"), Ok(Some(RegData::Dword(d))) if d != 0);
+        if !on {
+            continue;
+        }
+        match reg.get(&m, key, "AdministratorAccountName") {
+            Ok(Some(RegData::Sz(n))) if !n.is_empty() => {
+                if n.eq_ignore_ascii_case(account) {
+                    return true;
+                }
+            }
+            _ if builtin => return true,
+            _ => {}
+        }
+    }
+    matches!(
+        reg.get(&m, r"SOFTWARE\Policies\Microsoft Services\AdmPwd", "AdmPwdEnabled"),
+        Ok(Some(RegData::Dword(1)))
+    )
+}
+
+/// Why a member must stay in a group (16.22), whoever asks to remove it: a part, or the undo of one.
+pub(super) fn removal_refused(
+    sys: &dyn System,
+    group: &str,
+    member: &str,
+    current: &[String],
+    protected: &BTreeSet<String>,
+) -> Option<String> {
+    let account = sys.account_of(member).unwrap_or_default();
+    if member.starts_with("S-1-5-21-") && member.ends_with("-500") {
+        Some("the built-in Administrator is never removed here".to_string())
+    } else if is_jit_account(&account) {
+        Some("the JIT module's temporary accounts are never removed here".into())
+    } else if protected.contains(member) {
+        Some("this account's password is managed by an admin_password part".into())
+    } else if group == USERS && (member == "S-1-5-4" || member == "S-1-5-11") {
+        Some("sign-in depends on this member of Users".into())
+    } else if group == ADMINISTRATORS {
+        let others = current.iter().filter(|s| s.as_str() != member).any(|s| {
+            let name = sys.account_of(s).unwrap_or_default();
+            !is_jit_account(&name) && sys.local_enabled(s) != Some(false)
+        });
+        (!others).then(|| "removing it would leave no enabled local administrator".to_string())
+    } else {
+        None
+    }
+}
+
+/// A printer as the user's printer list names it: a shared printer by its path, a TCP/IP printer by its name.
+pub(super) fn default_printer_name(p: &PrintersSettings, printer: &str) -> String {
+    p.tcpip
+        .iter()
+        .find(|t| t.name.eq_ignore_ascii_case(printer))
+        .map(|t| t.name.clone())
+        .or_else(|| p.shared.iter().find(|s| s.eq_ignore_ascii_case(printer)).cloned())
+        .unwrap_or_else(|| printer.to_string())
+}
+
+/// Whether the domain the device is joined to is the part's.
+pub(super) fn joined_to(info: &DomainInfo, j: &DomainJoinSettings) -> bool {
+    let Some(dns) = &info.dns else { return false };
+    let netbios = j.username.split_once('\\').map(|(d, _)| d.to_lowercase());
+    dns.eq_ignore_ascii_case(&j.domain)
+        || info.netbios.as_ref().is_some_and(|n| netbios.as_ref() == Some(n) && dns.ends_with(&j.domain))
 }
 
 fn printer_key(printer: &str) -> String {

@@ -40,6 +40,9 @@ func (m *module) mountConfigurations(r chi.Router) {
 	r.Post("/{id}/revisions/{revision}/restore", h(m.restoreConfigurationRevision))
 	r.Get("/{id}/devices", h(m.configurationDevices))
 	r.Post("/{id}/retry", h(m.retryConfiguration))
+	r.Post("/{id}/copy", h(m.copyConfiguration))
+	r.Post("/{id}/rollout/release", h(m.releaseConfiguration))
+	r.Post("/{id}/rollout/undo", h(m.undoConfigurationPilot))
 	r.Post("/{id}/policies", h(m.addConfigurationToPolicy))
 	r.Delete("/{id}/policies/{policy_id}", h(m.removeConfigurationFromPolicy))
 }
@@ -77,23 +80,28 @@ func (m *module) cfgVisible(r *http.Request, id int64) error {
 
 // ---------------------------------------------------------------- reading
 
-// cfgWorstSQL ranks a device's reports for one configuration by its worst part: 3 failed, 2 waiting (including a part
-// applied at an older revision), 1 applied, 0 other.
-const cfgWorstSQL = `max(case when dc.state = 'failed' then 3
-		when dc.state in ('waiting_sign_in', 'waiting_secret', 'waiting_download', 'waiting_network', 'waiting_restart', 'removing')
-			or dc.state = 'applied' and dc.revision < c.revision then 2
+// cfgWorstSQL ranks a device's reports for one configuration by its worst part: 4 failed, 3 differs (a report-only
+// part), 2 waiting (including a part reported at an older revision than the device should have), 1 applied, 0 other.
+const cfgWorstSQL = `max(case when dc.state = 'failed' then 4
+		when dc.state in ('waiting_sign_in', 'waiting_secret', 'waiting_download', 'waiting_network', 'waiting_restart', 'in_progress', 'removing')
+			or dc.state in ('applied', 'differs') and dc.revision < case when c.rollout_stage = 'pilot' and not dc.pilot
+				then coalesce(c.everyone_revision, c.revision) else c.revision end then 2
+		when dc.state = 'differs' then 3
 		when dc.state = 'applied' then 1 else 0 end)`
 
-// cfgCountsSQL counts a configuration's devices by their worst part, limited to the technician's clients (deviceCond).
+// cfgCountsSQL counts a configuration's devices by their worst part, limited to the technician's clients (deviceCond, which
+// may hold further conditions on dc).
 func cfgCountsSQL(deviceCond string) string {
 	return `(select jsonb_build_object('applied', count(*) filter (where w.g = 1), 'waiting', count(*) filter (where w.g = 2),
-			'failed', count(*) filter (where w.g = 3), 'other', count(*) filter (where w.g = 0))
+			'differs', count(*) filter (where w.g = 3), 'failed', count(*) filter (where w.g = 4), 'other', count(*) filter (where w.g = 0))
 		from (select ` + cfgWorstSQL + ` as g from device_configurations dc join devices d on d.id = dc.device_id
 			where dc.configuration_id = c.id and ` + deviceCond + ` group by dc.device_id) w)`
 }
 
 func cfgSelect(deviceCond string) string {
-	return `select c.id, c.name, c.description, c.all_clients, c.device_class, c.revision, c.created_at, c.updated_at,
+	return `select c.id, c.name, c.description, c.all_clients, c.device_class, c.mode, c.revision, c.created_at, c.updated_at,
+	c.rollout_stage, c.pilot_percent, c.pilot_group_id, c.pilot_group_name, c.pilot_release_hours, c.pilot_started_at, c.pilot_hold,
+	c.everyone_revision, c.everyone_mode, case when c.rollout_stage = 'pilot' then ` + cfgCountsSQL("dc.pilot and "+deviceCond) + ` end as pilot_devices,
 	(select u.name from users u where u.id = c.created_by) as created_by_name,
 	(select u.name from users u where u.id = c.updated_by) as updated_by_name,
 	coalesce((select jsonb_agg(jsonb_build_object('id', cl.id, 'name', cl.name) order by lower(cl.name)) from configuration_clients cc
@@ -158,6 +166,7 @@ func shapeCfgRow(row map[string]any, uses map[int64][]cfgUse) {
 	}
 	row["parts"] = parts
 	row["types"] = types
+	shapeRollout(row)
 	n := 0
 	for _, u := range uses[id] {
 		if !u.Disabled {
@@ -223,6 +232,22 @@ func (m *module) listConfigurations(w http.ResponseWriter, r *http.Request) erro
 	if s := strings.TrimSpace(q.Get("q")); s != "" {
 		args = append(args, "%"+strings.NewReplacer(`\`, `\\`, "%", `\%`, "_", `\_`).Replace(s)+"%")
 		conds = append(conds, fmt.Sprintf("(c.name ilike $%d or c.description ilike $%d)", len(args), len(args)))
+	}
+	switch q.Get("mode") {
+	case "":
+	case "apply", "report":
+		args = append(args, q.Get("mode"))
+		conds = append(conds, fmt.Sprintf("c.mode = $%d", len(args)))
+	default:
+		return httpx.BadRequest("mode must be apply or report")
+	}
+	switch q.Get("stage") {
+	case "":
+	case "all", "pilot":
+		args = append(args, q.Get("stage"))
+		conds = append(conds, fmt.Sprintf("c.rollout_stage = $%d", len(args)))
+	default:
+		return httpx.BadRequest("stage must be all or pilot")
 	}
 	if t := q.Get("type"); t != "" {
 		args = append(args, t)
@@ -391,8 +416,11 @@ type cfgInput struct {
 	AllClients  *bool           `json:"all_clients"`
 	ClientIDs   *[]int64        `json:"client_ids"`
 	DeviceClass *string         `json:"device_class"`
+	Mode        *string         `json:"mode"` // apply | report (agent protocol 16.38)
 	Parts       *[]cfgPartInput `json:"parts"`
 	Note        *string         `json:"note"`
+	// Who gets the change: absent, everyone (or the pilot devices while a pilot runs).
+	Rollout *cfgRolloutInput `json:"rollout"`
 }
 
 // cfgPart is a part of a configuration while a change is checked. ID 0 is a part not stored yet.
@@ -410,6 +438,7 @@ func (p *cfgPart) label() string { return partLabel(p.Type, p.Settings) }
 // cfgState is a configuration while a change is checked.
 type cfgState struct {
 	Name, Description, DeviceClass string
+	Mode                           string
 	AllClients                     bool
 	ClientIDs                      []int64
 	Parts                          []cfgPart
@@ -429,9 +458,9 @@ func (s *cfgState) clone() cfgState {
 	return next
 }
 
-// apply copies what the input sets onto s, checks the result, and reports whether the parts changed (settings,
-// secrets, parts added, removed, or moved).
-func (in *cfgInput) apply(s *cfgState) (partsChanged bool, err error) {
+// apply copies what the input sets onto s, checks the result, and reports whether devices get something else: the mode,
+// or the parts (settings, secrets, parts added, removed, or moved).
+func (in *cfgInput) apply(s *cfgState) (changed bool, err error) {
 	if in.Name != nil {
 		s.Name = strings.TrimSpace(*in.Name)
 	}
@@ -467,24 +496,35 @@ func (in *cfgInput) apply(s *cfgState) (partsChanged bool, err error) {
 	if s.DeviceClass != "workstation" && s.DeviceClass != "server" && s.DeviceClass != "all" {
 		return false, httpx.BadRequest("device_class must be workstation, server, or all")
 	}
+	was := nonEmpty(s.Mode, "apply")
+	if in.Mode != nil {
+		s.Mode = *in.Mode
+	}
+	if s.Mode == "" {
+		s.Mode = "apply"
+	}
+	if s.Mode != "apply" && s.Mode != "report" {
+		return false, httpx.BadRequest("mode must be apply or report")
+	}
+	changed = s.Mode != was
 	if in.Parts == nil {
 		if len(s.Parts) == 0 {
 			return false, httpx.BadRequest("parts: a configuration holds at least one part")
 		}
-		return false, nil
+		return changed, nil
 	}
 	parts, err := applyParts(s.Parts, *in.Parts)
 	if err != nil {
 		return false, err
 	}
-	partsChanged = len(parts) != len(s.Parts)
+	changed = changed || len(parts) != len(s.Parts)
 	for i := range parts {
 		if parts[i].SecretChanged || i >= len(s.Parts) || !samePart(&s.Parts[i], &parts[i]) {
-			partsChanged = true
+			changed = true
 		}
 	}
 	s.Parts = parts
-	return partsChanged, nil
+	return changed, nil
 }
 
 // samePart reports whether two parts are the same part with the same settings.
@@ -640,14 +680,14 @@ func mapsEqual(a, b map[string]string) bool {
 
 // loadCfgState reads a configuration with its parts' secrets opened; with lock, the row stays locked for the transaction.
 func (m *module) loadCfgState(ctx context.Context, q pgx.Tx, id int64, lock bool) (*cfgState, error) {
-	sql := `select name, description, device_class, all_clients, revision,
+	sql := `select name, description, device_class, mode, all_clients, revision,
 		coalesce((select array_agg(client_id order by client_id) from configuration_clients where configuration_id = c.id), '{}')
 		from configurations c where id = $1`
 	if lock {
 		sql += " for update"
 	}
 	var s cfgState
-	if err := q.QueryRow(ctx, sql, id).Scan(&s.Name, &s.Description, &s.DeviceClass, &s.AllClients, &s.Revision, &s.ClientIDs); err != nil {
+	if err := q.QueryRow(ctx, sql, id).Scan(&s.Name, &s.Description, &s.DeviceClass, &s.Mode, &s.AllClients, &s.Revision, &s.ClientIDs); err != nil {
 		return nil, notFoundErr(err, "configuration")
 	}
 	rows, err := q.Query(ctx, `select id, type, settings::text, secrets_enc, secret_version from configuration_parts
@@ -801,8 +841,8 @@ func saveRevision(ctx context.Context, tx pgx.Tx, id int64, s *cfgState, note st
 		parts[i] = cfgRevisionPart{ID: p.ID, Type: p.Type, Settings: b, SecretChanged: p.SecretChanged}
 	}
 	b, _ := json.Marshal(parts)
-	if _, err := tx.Exec(ctx, `insert into configuration_revisions(configuration_id, revision, parts, note, changed_by)
-		values($1, $2, $3::text::jsonb, $4, nullif($5, 0))`, id, s.Revision, string(b), cutRunes(note, 500), userID); err != nil {
+	if _, err := tx.Exec(ctx, `insert into configuration_revisions(configuration_id, revision, parts, note, changed_by, mode)
+		values($1, $2, $3::text::jsonb, $4, nullif($5, 0), $6)`, id, s.Revision, string(b), cutRunes(note, 500), userID, s.Mode); err != nil {
 		return err
 	}
 	_, err := tx.Exec(ctx, `delete from configuration_revisions where configuration_id = $1 and revision <= $2`, id, s.Revision-cfgRevisionsKept)
@@ -855,28 +895,33 @@ func (m *module) createConfiguration(w http.ResponseWriter, r *http.Request) err
 	if err := m.checkPartFiles(ctx, s); err != nil {
 		return err
 	}
+	plan, err := m.planRollout(ctx, in.Rollout)
+	if err != nil {
+		return err
+	}
 	s.Revision = 1
 	uid := userIDOf(r)
 	var id int64
-	err := pgx.BeginFunc(ctx, m.a.DB, func(tx pgx.Tx) error {
-		if err := tx.QueryRow(ctx, `insert into configurations(name, description, all_clients, device_class, revision, created_by, updated_by)
-			values($1, $2, $3, $4, 1, nullif($5, 0), nullif($5, 0)) returning id`,
-			s.Name, s.Description, s.AllClients, s.DeviceClass, uid).Scan(&id); err != nil {
-			return cfgWriteError(err, s.Name)
-		}
-		if err := setCfgClients(ctx, tx, id, s.ClientIDs); err != nil {
+	err = pgx.BeginFunc(ctx, m.a.DB, func(tx pgx.Tx) error {
+		if id, err = m.insertConfiguration(ctx, tx, s, deref(in.Note), uid); err != nil {
 			return err
 		}
-		if err := m.saveParts(ctx, tx, id, s.Parts); err != nil {
-			return err
+		if plan != nil && plan.in.Stage == "pilot" {
+			return startPilot(ctx, tx, id, plan, false)
 		}
-		return saveRevision(ctx, tx, id, s, deref(in.Note), uid)
+		return nil
 	})
 	if err != nil {
 		return err
 	}
-	m.a.Audit(r, "create", "configuration", id, cfgAuditClient(s), fmt.Sprintf("Created the configuration %s (%s) for %s",
-		s.Name, partList(s.Parts), m.describeScope(ctx, s.AllClients, s.ClientIDs)))
+	summary := fmt.Sprintf("Created the configuration %s (%s) for %s", s.Name, partList(s.Parts), m.describeScope(ctx, s.AllClients, s.ClientIDs))
+	if s.Mode == "report" {
+		summary += ", report only"
+	}
+	if plan != nil && plan.in.Stage == "pilot" {
+		summary += ", as a pilot for " + plan.describe()
+	}
+	m.a.Audit(r, "create", "configuration", id, cfgAuditClient(s), summary)
 	row, err := m.cfgRow(r, id)
 	if err != nil {
 		return err
@@ -899,6 +944,13 @@ func (m *module) describeCfgChanges(ctx context.Context, a, b *cfgState) string 
 	}
 	if a.DeviceClass != b.DeviceClass {
 		parts = append(parts, fmt.Sprintf("devices: %s -> %s", a.DeviceClass, b.DeviceClass))
+	}
+	if a.Mode != b.Mode {
+		if b.Mode == "report" {
+			parts = append(parts, "report only from now on")
+		} else {
+			parts = append(parts, "applied from now on, not only reported")
+		}
 	}
 	before := map[int64]*cfgPart{}
 	for i := range a.Parts {
@@ -977,6 +1029,10 @@ func (m *module) updateConfiguration(w http.ResponseWriter, r *http.Request) err
 			return err
 		}
 	}
+	plan, err := m.planRollout(ctx, in.Rollout)
+	if err != nil {
+		return err
+	}
 	uid := userIDOf(r)
 	var before, after *cfgState
 	err = pgx.BeginFunc(ctx, m.a.DB, func(tx pgx.Tx) error {
@@ -997,12 +1053,16 @@ func (m *module) updateConfiguration(w http.ResponseWriter, r *http.Request) err
 				return err
 			}
 		}
+		// Before anything is stored: a pilot that starts here keeps the stored parts for the other devices.
+		if err := applyRollout(ctx, tx, id, plan, changed); err != nil {
+			return err
+		}
 		if changed {
 			next.Revision++
 		}
 		if _, err := tx.Exec(ctx, `update configurations set name = $2, description = $3, all_clients = $4, device_class = $5, revision = $6,
-				updated_by = nullif($7, 0), updated_at = now()
-			where id = $1`, id, next.Name, next.Description, next.AllClients, next.DeviceClass, next.Revision, uid); err != nil {
+				updated_by = nullif($7, 0), updated_at = now(), mode = $8
+			where id = $1`, id, next.Name, next.Description, next.AllClients, next.DeviceClass, next.Revision, uid, next.Mode); err != nil {
 			return cfgWriteError(err, next.Name)
 		}
 		if err := setCfgClients(ctx, tx, id, next.ClientIDs); err != nil {
@@ -1022,16 +1082,14 @@ func (m *module) updateConfiguration(w http.ResponseWriter, r *http.Request) err
 	if err != nil {
 		return err
 	}
-	m.a.Audit(r, "update", "configuration", id, cfgAuditClient(after), "Changed the configuration "+after.Name+": "+
-		m.describeCfgChanges(ctx, before, after))
-	m.policies.clear()
-	m.refreshPolicies()
-	row, err := m.cfgRow(r, id)
-	if err != nil {
-		return err
+	summary := "Changed the configuration " + after.Name + ": " + m.describeCfgChanges(ctx, before, after)
+	if plan != nil && plan.in.Stage == "pilot" {
+		summary += "; pilot for " + plan.describe()
+	} else if plan != nil {
+		summary += "; for every device"
 	}
-	httpx.OK(w, row)
-	return nil
+	m.a.Audit(r, "update", "configuration", id, cfgAuditClient(after), summary)
+	return m.afterCfgChange(w, r, id, http.StatusOK)
 }
 
 // DELETE /rmm/configurations/{id}
@@ -1106,7 +1164,7 @@ func (m *module) configurationRevisions(w http.ResponseWriter, r *http.Request) 
 	if err := m.cfgVisible(r, id); err != nil {
 		return err
 	}
-	rows, err := m.a.QueryMaps(r.Context(), `select v.revision, v.parts::text as parts_text, v.note, v.changed_at,
+	rows, err := m.a.QueryMaps(r.Context(), `select v.revision, v.mode, v.parts::text as parts_text, v.note, v.changed_at,
 			(select u.name from users u where u.id = v.changed_by) as changed_by_name
 		from configuration_revisions v where v.configuration_id = $1 order by v.revision desc`, id)
 	if err != nil {
@@ -1206,6 +1264,10 @@ func (m *module) restoreConfigurationRevision(w http.ResponseWriter, r *http.Req
 			if errors.As(err, &he) {
 				return httpx.BadRequest(fmt.Sprintf("revision %d cannot be restored as it is: %s", rev, he.Message))
 			}
+			return err
+		}
+		// While a pilot runs, the restored settings go to the pilot devices.
+		if err := applyRollout(ctx, tx, id, nil, true); err != nil {
 			return err
 		}
 		next.Revision++

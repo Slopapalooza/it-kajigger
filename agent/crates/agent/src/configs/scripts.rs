@@ -59,8 +59,9 @@ fn broke(what: &str, run: &Run, timeout: u32) -> String {
     }
 }
 
-/// One check: the state, the detail, and whether a fix made the device compliant.
-pub async fn check<F, Fut>(settings: &ScriptSettings, mut run: F) -> (ItemState, String, bool)
+/// One check: the state, the detail, and whether a fix made the device compliant. For a report-only part (`report`,
+/// 16.38) the detection alone, whatever the settings hold.
+pub async fn check<F, Fut>(settings: &ScriptSettings, report: bool, mut run: F) -> (ItemState, String, bool)
 where
     F: FnMut(&'static str, String) -> Fut,
     Fut: Future<Output = Run>,
@@ -71,6 +72,9 @@ where
         (None, Some(0)) => return (ItemState::Applied, with_output("", &detect), false),
         (None, Some(1)) => {}
         _ => return (ItemState::Failed, broke("detection", &detect, timeout), false),
+    }
+    if report {
+        return (ItemState::Differs, with_output("not compliant", &detect), false);
     }
     let Some(fix) = &settings.fix else {
         return (ItemState::Failed, with_output("not compliant", &detect), false);
@@ -100,11 +104,22 @@ pub async fn run_job(_permit: &crate::safety::SystemChange, core: Arc<Core>, job
     };
     let sid = (!job.scope.is_empty()).then(|| job.scope.clone());
     let core2 = core.clone();
-    let (state, detail, fixed) = check(&settings, |phase, script| {
+    let id = job.item_id;
+    let (state, detail, fixed) = check(&settings, job.report, |phase, script| {
         let core = core2.clone();
         let sid = sid.clone();
         let timeout = settings.timeout_seconds;
-        async move { run_once(&core, &script, phase, run_as, sid.as_deref(), timeout).await }
+        async move {
+            // The part may have become report-only while its check waited or ran.
+            if phase == "fix" && report_only(&core.policy().config, id) {
+                return Run {
+                    exit: None,
+                    output: String::new(),
+                    error: Some("the part only reports now".into()),
+                };
+            }
+            run_once(&core, &script, phase, run_as, sid.as_deref(), timeout).await
+        }
     })
     .await;
     ScriptResult {
@@ -117,6 +132,15 @@ pub async fn run_job(_permit: &crate::safety::SystemChange, core: Arc<Core>, job
         detail,
         fixed,
         at: time::OffsetDateTime::now_utc().unix_timestamp(),
+        report: job.report,
+    }
+}
+
+/// Whether the policy lists this part as report-only (16.38).
+fn report_only(config: &kajigger_common::policy::PolicyConfig, id: i64) -> bool {
+    match &config.configurations {
+        kajigger_common::configs::Section::Present(s) => s.items.iter().any(|i| i.id == id && i.report),
+        _ => false,
     }
 }
 
@@ -206,9 +230,17 @@ mod tests {
 
     /// Answers each phase from a list and records the phases run.
     async fn scripted(s: &ScriptSettings, answers: Vec<Run>) -> ((ItemState, String, bool), Vec<&'static str>) {
+        scripted_as(s, false, answers).await
+    }
+
+    async fn scripted_as(
+        s: &ScriptSettings,
+        report: bool,
+        answers: Vec<Run>,
+    ) -> ((ItemState, String, bool), Vec<&'static str>) {
         let answers = std::sync::Mutex::new(answers.into_iter());
         let phases = std::sync::Mutex::new(Vec::new());
-        let result = check(s, |phase, _| {
+        let result = check(s, report, |phase, _| {
             phases.lock().unwrap().push(phase);
             let next = answers.lock().unwrap().next().expect("an answer");
             async move { next }
@@ -265,6 +297,37 @@ mod tests {
         };
         let ((_, d, _), _) = scripted(&settings(true), vec![no_start]).await;
         assert_eq!(d, "the detection script could not start: access denied");
+    }
+
+    #[tokio::test]
+    async fn a_report_only_part_never_runs_its_fix() {
+        let ((s, d, f), p) = scripted_as(&settings(true), true, vec![exit(Some(1), "spooler on")]).await;
+        assert_eq!(
+            (s, d.as_str(), f),
+            (ItemState::Differs, "not compliant: spooler on", false)
+        );
+        assert_eq!(p, vec!["detect"]);
+        let ((s, _, _), p) = scripted_as(&settings(true), true, vec![exit(Some(0), "")]).await;
+        assert_eq!((s, p), (ItemState::Applied, vec!["detect"]));
+        let ((s, _, _), p) = scripted_as(&settings(true), true, vec![exit(Some(2), "")]).await;
+        assert_eq!((s, p), (ItemState::Failed, vec!["detect"]));
+    }
+
+    #[test]
+    fn a_part_that_became_report_only_is_known() {
+        let config = |mode: &str| {
+            let item = serde_json::json!({ "id": 13, "configuration_id": 1, "revision": 1, "type": "script", "name": "x",
+                "scope": "machine", "mode": mode, "settings": { "run_as": "system", "detect": "exit 0" } });
+            kajigger_common::policy::PolicyConfig {
+                configurations: kajigger_common::configs::Section::Present(
+                    kajigger_common::configs::parse_section(&serde_json::json!({ "items": [item] })).unwrap(),
+                ),
+                ..Default::default()
+            }
+        };
+        assert!(report_only(&config("report"), 13));
+        assert!(!report_only(&config("apply"), 13));
+        assert!(!report_only(&config("report"), 14));
     }
 
     #[test]

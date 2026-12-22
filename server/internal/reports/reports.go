@@ -20,6 +20,7 @@ import (
 	"kajigger/internal/access"
 	"kajigger/internal/app"
 	"kajigger/internal/auth"
+	"kajigger/internal/compliance"
 	kdb "kajigger/internal/db"
 	"kajigger/internal/httpx"
 )
@@ -101,6 +102,9 @@ func init() {
 		{Key: "devices", Title: "Device health", Category: "Devices", perm: "devices.view",
 			Description: "Devices online and offline, patch compliance (no missing critical or important updates), restarts pending, backups, and open alerts.",
 			Groups:      []Option{{"client", "Client"}, {"os", "Operating system"}, {"role", "Role"}}, run: runDevices},
+		{Key: "compliance", Title: "Security compliance", Category: "Devices", perm: "devices.view",
+			Description: "Whether each device meets the security requirements: encryption, firewall, antivirus, updates, Windows version, and configurations. For audits and cyber insurance.",
+			Groups:      []Option{{"device", "Device"}, {"client", "Client"}, {"check", "Requirement"}}, run: runCompliance},
 		{Key: "summary", Title: "Client summary", Category: "Clients", Dated: true, NeedsClient: true, msp: true,
 			Description: "One client's period on one page, for business reviews: service desk, time, devices, and billing.", run: runSummary},
 	}
@@ -718,6 +722,113 @@ func runDevices(ctx context.Context, a *app.App, p *params) (*Result, error) {
 		{"patch_failed", "Patches failed", "number"}, {"reboot_pending", "Restart pending", "number"}, {"backed_up", "Backed up", "number"},
 		{"backup_problems", "Backup problems", "number"}, {"open_alerts", "Open alerts", "number"}},
 		Notes: []string{"Patch compliance: devices with no missing or failed critical or important updates. Backed up: a backup monitor protects or collects on the device. Backup problems: one of those monitors failed or missed a backup."}}, nil
+}
+
+// ---------------------------------------------------------------- security compliance
+
+func runCompliance(ctx context.Context, a *app.App, p *params) (*Result, error) {
+	s, err := compliance.LoadSettings(ctx, a)
+	if err != nil {
+		return nil, err
+	}
+	where := p.clients("d.client_id", false)
+	list, err := compliance.Load(ctx, a, s, where, p.args)
+	if err != nil {
+		return nil, err
+	}
+	var counted []compliance.Check
+	for _, c := range compliance.Checks {
+		if s.Checks[c.ID] {
+			counted = append(counted, c)
+		}
+	}
+	total := compliance.Count(list)
+	res := &Result{Rows: []map[string]any{}, Notes: complianceNotes(s, counted, total)}
+	switch p.group {
+	case "client":
+		res.Columns = []Column{{"name", "Client", "text"}, {"devices", "Devices", "number"}, {"compliant", "Compliant", "number"},
+			{"compliant_pct", "Compliance", "percent"}, {"unknown", "Not known", "number"}}
+		for _, c := range counted {
+			res.Columns = append(res.Columns, Column{c.ID, "Fails " + strings.ToLower(c.Label[:1]) + c.Label[1:], "number"})
+		}
+		row := func(name string, t compliance.Tally) map[string]any {
+			r := map[string]any{"name": name, "devices": t.Total, "compliant": t.Pass, "compliant_pct": pct(float64(t.Pass), float64(t.Total)), "unknown": t.Unknown}
+			for _, c := range counted {
+				r[c.ID] = t.Checks[c.ID][compliance.Fail]
+			}
+			return r
+		}
+		// The devices come by client.
+		for i := 0; i < len(list); {
+			j := i
+			for j < len(list) && list[j].ClientID == list[i].ClientID {
+				j++
+			}
+			res.Rows = append(res.Rows, row(list[i].ClientName, compliance.Count(list[i:j])))
+			i = j
+		}
+		res.Totals = row("Total", total)
+	case "check":
+		res.Columns = []Column{{"name", "Requirement", "text"}, {"requirement", "What a device needs", "text"}, {"pass", "Meets it", "number"},
+			{"fail", "Fails", "number"}, {"unknown", "Not known", "number"}, {"excepted", "Exception", "number"}, {"not_applicable", "Not for it", "number"}}
+		for _, c := range counted {
+			n := total.Checks[c.ID]
+			res.Rows = append(res.Rows, map[string]any{"name": c.Label, "requirement": c.Requirement, "pass": n[compliance.Pass], "fail": n[compliance.Fail],
+				"unknown": n[compliance.Unknown], "excepted": n[compliance.Excepted], "not_applicable": n[compliance.NotApplicable]})
+		}
+	default:
+		res.Columns = []Column{{"name", "Device", "text"}}
+		if p.clientID == 0 && !a.SingleCompany(ctx) {
+			res.Columns = append(res.Columns, Column{"client", "Client", "text"})
+		}
+		res.Columns = append(res.Columns, Column{"state", "Compliant", "text"})
+		for _, c := range counted {
+			res.Columns = append(res.Columns, Column{c.ID, c.Label, "text"})
+		}
+		res.Columns = append(res.Columns, Column{"why", "What is missing", "text"})
+		for _, d := range list {
+			r := map[string]any{"name": d.Name, "client": d.ClientName, "state": map[string]string{compliance.Pass: "Yes", compliance.Fail: "No"}[d.State]}
+			if r["state"] == "" {
+				r["state"] = "Not known"
+			}
+			var why []string
+			for _, c := range counted {
+				x := d.Results[c.ID]
+				r[c.ID] = complianceWords[x.State]
+				switch x.State {
+				case compliance.Fail, compliance.Unknown:
+					why = append(why, x.Detail)
+				case compliance.Excepted:
+					why = append(why, c.Label+" excepted: "+d.Exceptions[c.ID].Reason)
+				}
+			}
+			r["why"] = strings.Join(why, ". ")
+			res.Rows = append(res.Rows, r)
+		}
+	}
+	return res, nil
+}
+
+var complianceWords = map[string]string{compliance.Pass: "Yes", compliance.Fail: "No", compliance.Unknown: "Not known", compliance.Excepted: "Exception",
+	compliance.NotApplicable: "Not needed"}
+
+// complianceNotes says what the report counted, so it can be read without the settings at hand.
+func complianceNotes(s compliance.Settings, counted []compliance.Check, t compliance.Tally) []string {
+	notes := []string{fmt.Sprintf("As of %s: %d of %d Windows devices meet every requirement, %d do not, and %d have not reported enough to tell.",
+		kdb.Today().Format("January 2, 2006"), t.Pass, t.Total, t.Fail, t.Unknown)}
+	for _, c := range counted {
+		text := c.Requirement
+		switch c.ID {
+		case "encryption":
+			text += map[string]string{"laptops": " (laptops only)", "workstations": " (laptops and desktops)", "all": " (every device, servers and virtual machines included)"}[s.EncryptionFor]
+		case "antivirus":
+			text += fmt.Sprintf(" (at most %d days old)", s.SignatureDays)
+		case "updates":
+			text = fmt.Sprintf("No critical or important update has been missing for more than %d days", s.UpdateDays)
+		}
+		notes = append(notes, c.Label+": "+text+".")
+	}
+	return notes
 }
 
 // ---------------------------------------------------------------- client summary

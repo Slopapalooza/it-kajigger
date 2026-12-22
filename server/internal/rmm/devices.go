@@ -19,23 +19,17 @@ import (
 	"kajigger/internal/app"
 	"kajigger/internal/auth"
 	"kajigger/internal/crud"
+	"kajigger/internal/devices"
 	"kajigger/internal/httpx"
 	"kajigger/internal/jit"
 	"kajigger/internal/netbox"
 )
 
-// laptopModels finds laptops by their model name, for devices whose agent reports no chassis (agents before 0.1.37) or
-// could not tell: MacBook, EliteBook, ProBook, ZBook, ThinkBook, Surface Laptop, and the like. Lenovo reports a machine
-// type instead of a name, so its laptops wait for the agent's chassis (or a technician's choice).
-const laptopModels = `(laptop|notebook|book|thinkpad|latitude|surface (pro|go)|yoga|ideapad|xps 1[3-7])`
-
-// deviceDetectedTypeSQL is what the device d looks like, for its icon: a virtual machine, a server (by its role), a
-// laptop (by the chassis its agent reports, else by its model's name), or a desktop.
-const deviceDetectedTypeSQL = `(case when d.is_virtual then 'vm' when d.role = 'server' then 'server' when d.chassis = 'laptop' then 'laptop'
-	when coalesce(d.chassis, 'other') = 'other' and coalesce(d.model, '') ~* '` + laptopModels + `' then 'laptop' else 'desktop' end)`
-
-// deviceTypeSQL is the type a device shows: a technician's choice (type_override), else the detected one.
-const deviceTypeSQL = `coalesce(d.type_override, ` + deviceDetectedTypeSQL + `)`
+// What a device looks like, and the type it shows (internal/devices).
+const (
+	deviceDetectedTypeSQL = devices.DetectedTypeSQL
+	deviceTypeSQL         = devices.TypeSQL
+)
 
 // deviceTypes are the types a technician can choose for a device.
 var deviceTypes = map[string]bool{"laptop": true, "desktop": true, "server": true, "vm": true}

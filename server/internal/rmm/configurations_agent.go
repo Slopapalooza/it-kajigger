@@ -60,16 +60,23 @@ type resolvedPart struct {
 	Unsupported   bool          // the device's agent cannot apply it (too old, or does not know the type)
 	Overridden    bool          // every key was taken: it is not sent
 	Problem       string        // why the server cannot send it to this device (a wallpaper image not available to its client)
+	ServerSide    bool          // this server applies it (bitlocker): never in the agent's section
 }
 
 // Sent reports whether the part is in the agent's section.
-func (rp resolvedPart) Sent() bool { return !rp.Unsupported && !rp.Overridden && rp.Problem == "" }
+func (rp resolvedPart) Sent() bool { return !rp.ServerSide && rp.Active() }
+
+// Active reports whether the part takes effect on the device, sent to its agent or applied by this server.
+func (rp resolvedPart) Active() bool { return !rp.Unsupported && !rp.Overridden && rp.Problem == "" }
 
 // resolvedConfig is a configuration (a bundle of parts) as it applies to one device.
 type resolvedConfig struct {
 	ID       int64
 	Name     string
-	Revision int
+	Revision int    // the revision this device gets
+	Mode     string // apply | report (16.38)
+	Pilot    bool   // a pilot runs and this device is in it
+	Everyone bool   // a pilot runs and this device is not in it: its parts come from configuration_everyone_parts
 	Sources  []cfgSource
 	Parts    []resolvedPart
 }
@@ -130,7 +137,7 @@ func (m *module) configSupport(deviceID int64, agentVersion string) (bool, func(
 func (m *module) applyConfigurations(ctx context.Context, ep *effectivePolicy, deviceID, clientID int64, class, agentVersion string) {
 	supported, typeOK := m.configSupport(deviceID, agentVersion)
 	ep.ConfigsSupported = supported
-	ep.Configs = m.resolveConfigs(ctx, ep, clientID, class, typeOK, supported)
+	ep.Configs = m.resolveConfigs(ctx, ep, clientID, class, typeOK, supported, func(p cfgPilot) bool { return m.inConfigPilot(ctx, deviceID, p) })
 	if !supported {
 		return
 	}
@@ -153,8 +160,11 @@ func cfgItem(rc *resolvedConfig, rp *resolvedPart) map[string]any {
 	if skip == nil {
 		skip = []string{}
 	}
-	item := map[string]any{"id": rp.ID, "configuration_id": rc.ID, "revision": rc.Revision, "type": rp.Type,
+	item := map[string]any{"id": rp.ID, "configuration_id": rc.ID, "revision": rc.Revision, "type": sentType(rp.Type),
 		"name": cutRunes(rc.Name+": "+rp.Label, 200), "scope": rp.Scope, "settings": agentSettings(rp), "skip": skip}
+	if rc.Mode == "report" {
+		item["mode"] = "report"
+	}
 	// Types with secrets carry secret_version (16.1), except enterprise Wi-Fi networks, which have none (16.26).
 	if t := cfgTypes[rp.Type]; t != nil && len(t.Secrets) > 0 && !(rp.Type == "wifi" && wifiEnterprise(rp.Settings)) {
 		item["secret_version"] = rp.SecretVersion
@@ -165,6 +175,9 @@ func cfgItem(rc *resolvedConfig, rp *resolvedPart) map[string]any {
 // agentSettings is a part's settings as the agent gets them: without the fields only the server reads (an enterprise
 // network's roots_on_devices).
 func agentSettings(rp *resolvedPart) map[string]any {
+	if t := cfgTypes[rp.Type]; t != nil && t.agentSettings != nil {
+		return t.agentSettings(rp.Settings)
+	}
 	eap, _ := rp.Settings["eap"].(map[string]any)
 	if rp.Type != "wifi" || eap == nil || eap["roots_on_devices"] == nil {
 		return rp.Settings
@@ -270,39 +283,87 @@ func orderedConfigIDs(ep *effectivePolicy) ([]int64, map[int64][]cfgSource) {
 // resolveConfigs loads the configurations the policy lists that apply to the device (its client is in their scope and
 // its class matches), with their parts, and settles conflicts: for each conflict key the strongest part that the agent
 // can apply wins (configurations strongest first, parts in bundle order); the others skip it, and a part that loses
-// every key is overridden.
-func (m *module) resolveConfigs(ctx context.Context, ep *effectivePolicy, clientID int64, class string, typeOK func(string) bool, supported bool) []resolvedConfig {
+// every key is overridden. inPilot says whether the device is in a pilot: while one runs, the other devices keep the
+// parts they had when it started, or do not get the configuration yet.
+func (m *module) resolveConfigs(ctx context.Context, ep *effectivePolicy, clientID int64, class string, typeOK func(string) bool, supported bool,
+	inPilot func(cfgPilot) bool) []resolvedConfig {
 	ids, sources := orderedConfigIDs(ep)
 	devClass := cfgClass(class)
 	if len(ids) == 0 || devClass == "" {
 		return nil
 	}
-	rows, err := m.a.DB.Query(ctx, `select c.id, c.name, c.revision, p.id, p.type, p.secret_version, p.settings
-		from configurations c join configuration_parts p on p.configuration_id = c.id
+	rows, err := m.a.DB.Query(ctx, `select c.id, c.name, c.revision, c.mode, c.rollout_stage = 'pilot', c.pilot_percent,
+			c.everyone_revision, coalesce(c.everyone_mode, c.mode)
+		from configurations c
 		where c.id = any($1) and (c.device_class = 'all' or c.device_class = $3) and (c.all_clients or exists(select 1 from configuration_clients cc
-			where cc.configuration_id = c.id and cc.client_id = $2))
-		order by c.id, p.position, p.id`, ids, clientID, devClass)
+			where cc.configuration_id = c.id and cc.client_id = $2))`, ids, clientID, devClass)
 	if err != nil {
 		slog.Warn("load configurations", "err", err)
 		return nil
 	}
+	type pilotRow struct {
+		pilot        cfgPilot
+		everyone     *int
+		everyoneMode string
+	}
 	loaded := map[int64]resolvedConfig{}
+	pilots := map[int64]pilotRow{}
+	for rows.Next() {
+		var rc resolvedConfig
+		var running bool
+		var p pilotRow
+		if rows.Scan(&rc.ID, &rc.Name, &rc.Revision, &rc.Mode, &running, &p.pilot.Percent, &p.everyone, &p.everyoneMode) != nil {
+			continue
+		}
+		if running {
+			p.pilot.ID = rc.ID
+			pilots[rc.ID] = p
+		}
+		loaded[rc.ID] = rc
+	}
+	rows.Close()
+	// Asked after the rows are closed: it may take a query of its own.
+	current, everyone := []int64{}, []int64{}
+	for id, rc := range loaded {
+		if p, ok := pilots[id]; ok {
+			if inPilot(p.pilot) {
+				rc.Pilot = true
+			} else if p.everyone == nil {
+				delete(loaded, id)
+				continue
+			} else {
+				rc.Everyone, rc.Revision, rc.Mode = true, *p.everyone, p.everyoneMode
+			}
+			loaded[id] = rc
+		}
+		if rc.Everyone {
+			everyone = append(everyone, id)
+		} else {
+			current = append(current, id)
+		}
+	}
+	rows, err = m.a.DB.Query(ctx, `select configuration_id, id, type, secret_version, settings, position from configuration_parts where configuration_id = any($1)
+		union all select configuration_id, part_id, type, secret_version, settings, position from configuration_everyone_parts where configuration_id = any($2)
+		order by 1, 6, 2`, current, everyone)
+	if err != nil {
+		slog.Warn("load configuration parts", "err", err)
+		return nil
+	}
 	for rows.Next() {
 		var cid int64
-		var name string
-		var rev int
 		var rp resolvedPart
 		var raw []byte
-		if rows.Scan(&cid, &name, &rev, &rp.ID, &rp.Type, &rp.SecretVersion, &raw) != nil {
+		var position int
+		if rows.Scan(&cid, &rp.ID, &rp.Type, &rp.SecretVersion, &raw, &position) != nil {
 			continue
 		}
 		rc := loaded[cid]
-		rc.ID, rc.Name, rc.Revision = cid, name, rev
 		if t := cfgTypes[rp.Type]; t != nil {
 			rp.Settings = decodeSettings(raw)
 			rp.Scope = partScope(rp.Type, rp.Settings)
 			rp.Label = partLabel(rp.Type, rp.Settings)
 			rp.Keys = partKeys(rp.ID, rp.Type, rp.Settings)
+			rp.ServerSide = t.serverSide
 			rc.Parts = append(rc.Parts, rp)
 		}
 		loaded[cid] = rc
@@ -392,7 +453,8 @@ func (m *module) fillClientCode(ctx context.Context, loaded map[int64]resolvedCo
 }
 
 // settleConflicts orders the loaded configurations as ids does and gives each conflict key (compared case-insensitively)
-// to the first part that claims it and that the agent can apply.
+// to the first part that claims it and that the agent can apply. A report-only part leaves the keys it would set to the
+// weaker parts that apply them, and skips those a stronger part applies.
 func settleConflicts(ids []int64, loaded map[int64]resolvedConfig, sources map[int64][]cfgSource, typeOK func(string) bool, supported bool) []resolvedConfig {
 	type owner struct {
 		id, part int64
@@ -408,7 +470,7 @@ func settleConflicts(ids []int64, loaded map[int64]resolvedConfig, sources map[i
 		rc.Sources = sources[id]
 		parts := make([]resolvedPart, len(rc.Parts))
 		for i, rp := range rc.Parts {
-			rp.Unsupported = !supported || !partSupported(typeOK, rp.Type, rp.Settings)
+			rp.Unsupported = !rp.ServerSide && (!supported || !partSupported(typeOK, rp.Type, rp.Settings) || rc.Mode == "report" && !typeOK("report"))
 			if !rp.Unsupported && rp.Problem == "" {
 				for _, k := range rp.Keys {
 					lk := strings.ToLower(k)
@@ -417,7 +479,9 @@ func settleConflicts(ids []int64, loaded map[int64]resolvedConfig, sources map[i
 						rp.OverriddenBy = append(rp.OverriddenBy, cfgOverride{Key: k, ConfigurationID: o.id, PartID: o.part, Name: o.name})
 						continue
 					}
-					claimed[lk] = owner{id: rc.ID, part: rp.ID, name: rc.Name}
+					if rc.Mode != "report" {
+						claimed[lk] = owner{id: rc.ID, part: rp.ID, name: rc.Name}
+					}
 				}
 				sort.Strings(rp.Skip)
 				rp.Overridden = len(rp.Keys) > 0 && len(rp.Skip) == len(rp.Keys)
@@ -606,7 +670,12 @@ func (m *module) onConfigSecretRequest(ctx context.Context, c *agentConn, raw []
 	var enc []byte
 	var version int
 	var refused *int
-	if err := m.a.DB.QueryRow(ctx, `select secrets_enc, secret_version, refused_secret_version from configuration_parts where id = $1 and configuration_id = $2`,
+	// A device outside a running pilot has the parts, and the secrets, from before it.
+	from := `configuration_parts where id = $1 and configuration_id = $2`
+	if rc.Everyone {
+		from = `configuration_everyone_parts where part_id = $1 and configuration_id = $2`
+	}
+	if err := m.a.DB.QueryRow(ctx, `select secrets_enc, secret_version, refused_secret_version from `+from,
 		req.ItemID, rc.ID).Scan(&enc, &version, &refused); err != nil {
 		reply(map[string]any{"error": "not assigned to this device"})
 		return nil
@@ -647,9 +716,9 @@ func (m *module) onConfigSecretRequest(ctx context.Context, c *agentConn, raw []
 // ---------------------------------------------------------------- reports (16.34)
 
 var (
-	cfgItemStates = map[string]bool{"applied": true, "failed": true, "waiting_sign_in": true, "waiting_secret": true,
+	cfgItemStates = map[string]bool{"applied": true, "failed": true, "differs": true, "waiting_sign_in": true, "waiting_secret": true,
 		"waiting_download": true, "waiting_network": true, "waiting_restart": true, "not_applicable": true, "removing": true}
-	cfgKeyStates = map[string]bool{"applied": true, "failed": true, "waiting_sign_in": true, "waiting_secret": true,
+	cfgKeyStates = map[string]bool{"applied": true, "failed": true, "differs": true, "waiting_sign_in": true, "waiting_secret": true,
 		"waiting_download": true, "waiting_network": true, "waiting_restart": true, "not_applicable": true, "removing": true, "contested": true}
 	sidPattern = regexp.MustCompile(`^S-1-[0-9]+(-[0-9]+){1,15}$`)
 )
@@ -671,6 +740,7 @@ type cfgReportItem struct {
 	Revision         int               `json:"revision"`
 	Type             string            `json:"type"`
 	State            string            `json:"state"`
+	Mode             string            `json:"mode"`
 	Detail           string            `json:"detail"`
 	Warnings         []string          `json:"warnings"`
 	Keys             []json.RawMessage `json:"keys"`
@@ -696,6 +766,9 @@ func cleanReportItem(it cfgReportItem) (cfgReportItem, []map[string]any, []map[s
 		it.Revision = 0
 	}
 	it.Type = cfgLine(it.Type, 32)
+	if it.Mode != "report" {
+		it.Mode = "apply"
+	}
 	it.Detail = cfgLine(it.Detail, 500)
 	var warnings []string
 	for _, w := range it.Warnings {
@@ -775,11 +848,14 @@ func (m *module) ingestConfigurations(ctx context.Context, c *agentConn, data js
 		return err
 	}
 	applies := map[int64]int64{} // part -> its configuration
+	piloting := map[int64]bool{} // part -> this device has it as a pilot device
 	ep, _ := m.cachedPolicy(ctx, c.deviceID)
 	if ep != nil {
 		for _, rc := range ep.Configs {
 			for _, rp := range rc.Parts {
-				applies[rp.ID] = rc.ID
+				if !rp.ServerSide {
+					applies[rp.ID], piloting[rp.ID] = rc.ID, rc.Pilot
+				}
 			}
 		}
 	}
@@ -814,23 +890,25 @@ func (m *module) ingestConfigurations(ctx context.Context, c *agentConn, data js
 			sql := `update device_configurations set revision = $3, type = $4,
 					state_since = case when state = $5 then state_since else now() end, state = $5, detail = $6, warnings = $7::text::jsonb,
 					keys = $8::text::jsonb, users = $9::text::jsonb, applied_at = $10::text::timestamptz, checked_at = $11::text::timestamptz,
-					drift_corrections = $12, last_drift_at = $13::text::timestamptz, rotation = $15::text::jsonb, updated_at = now()
+					drift_corrections = $12, last_drift_at = $13::text::timestamptz, rotation = $15::text::jsonb, mode = $16, pilot = $17,
+					updated_at = now()
 				where device_id = $1 and part_id = $2 and $14::bigint >= 0`
 			cid, applied := applies[it.ID]
 			if applied {
 				sql = `insert into device_configurations(device_id, part_id, configuration_id, revision, type, state, detail, warnings, keys, users,
-					applied_at, checked_at, drift_corrections, last_drift_at, rotation)
+					applied_at, checked_at, drift_corrections, last_drift_at, rotation, mode, pilot)
 				select $1, $2, $14, $3, $4, $5, $6, $7::text::jsonb, $8::text::jsonb, $9::text::jsonb, $10::text::timestamptz, $11::text::timestamptz, $12,
-					$13::text::timestamptz, $15::text::jsonb
+					$13::text::timestamptz, $15::text::jsonb, $16, $17
 				where exists(select 1 from configuration_parts where id = $2 and configuration_id = $14)
+					or exists(select 1 from configuration_everyone_parts where part_id = $2 and configuration_id = $14)
 				on conflict (device_id, part_id) do update set configuration_id = excluded.configuration_id, revision = excluded.revision, type = excluded.type,
 					state_since = case when device_configurations.state = excluded.state then device_configurations.state_since else now() end,
 					state = excluded.state, detail = excluded.detail, warnings = excluded.warnings, keys = excluded.keys, users = excluded.users,
 					applied_at = excluded.applied_at, checked_at = excluded.checked_at, drift_corrections = excluded.drift_corrections,
-					last_drift_at = excluded.last_drift_at, rotation = excluded.rotation, updated_at = now()`
+					last_drift_at = excluded.last_drift_at, rotation = excluded.rotation, mode = excluded.mode, pilot = excluded.pilot, updated_at = now()`
 			}
 			tag, err := tx.Exec(ctx, sql, c.deviceID, it.ID, it.Revision, it.Type, it.State, it.Detail, string(wj), string(kj), string(uj),
-				it.AppliedAt, it.CheckedAt, it.DriftCorrections, it.LastDriftAt, cid, rotation)
+				it.AppliedAt, it.CheckedAt, it.DriftCorrections, it.LastDriftAt, cid, rotation, it.Mode, piloting[it.ID])
 			if err != nil {
 				return err
 			}
@@ -841,7 +919,8 @@ func (m *module) ingestConfigurations(ctx context.Context, c *agentConn, data js
 				refusals = append(refusals, it)
 			}
 		}
-		if _, err := tx.Exec(ctx, `delete from device_configurations where device_id = $1 and not (part_id = any($2))`, c.deviceID, kept); err != nil {
+		if _, err := tx.Exec(ctx, `delete from device_configurations where device_id = $1 and not (part_id = any($2)) and not (type = any($3))`,
+			c.deviceID, kept, cfgServerTypes()); err != nil {
 			return err
 		}
 		_, err := tx.Exec(ctx, `update devices set configurations_reported_at = now() where id = $1`, c.deviceID)
@@ -893,6 +972,11 @@ func (m *module) noteCredentialsRefused(ctx context.Context, ep *effectivePolicy
 		slog.Warn("record refused join credentials", "part", joinPart.ID, "err", err)
 		return
 	}
+	// While a pilot runs, the other devices may have the same password.
+	if _, err := m.a.DB.Exec(ctx, `update configuration_everyone_parts set refused_secret_version = $2 where part_id = $1 and secret_version = $2`,
+		joinPart.ID, version); err != nil {
+		slog.Warn("record refused join credentials", "part", joinPart.ID, "err", err)
+	}
 	if tag.RowsAffected() == 0 {
 		return
 	}
@@ -906,7 +990,7 @@ func (m *module) noteCredentialsRefused(ctx context.Context, ep *effectivePolicy
 func (m *module) onConfigurationEvent(ctx context.Context, c *agentConn, severity, message string, data map[string]any) {
 	action, _ := data["action"].(string)
 	switch action {
-	case "applied", "failed", "drift_corrected", "contested", "removed", "rotated":
+	case "applied", "failed", "drift_corrected", "contested", "removed", "rotated", "differs":
 	default:
 		action = "event"
 	}
@@ -934,7 +1018,8 @@ func (m *module) onConfigurationRestart(ctx context.Context, c *agentConn, sever
 	if len(ids) > 0 {
 		rows, err := m.a.DB.Query(ctx, `select dc.part_id, dc.configuration_id, c.name, p.type, p.settings
 			from device_configurations dc join configurations c on c.id = dc.configuration_id
-			left join configuration_parts p on p.id = dc.part_id
+			left join lateral (select x.type, x.settings from configuration_parts x where x.id = dc.part_id
+				union all select x.type, x.settings from configuration_everyone_parts x where x.part_id = dc.part_id limit 1) p on true
 			where dc.device_id = $1 and dc.part_id = any($2) order by lower(c.name), dc.part_id`, c.deviceID, ids)
 		if err == nil {
 			for rows.Next() {
@@ -985,7 +1070,7 @@ const cfgAlertAfter = time.Hour
 // and resolves it when none has.
 func (m *module) evalConfigAlert(ctx context.Context, deviceID int64) {
 	rows, err := m.a.DB.Query(ctx, `select c.name, bool_or(dc.state_since <= now() - $2::interval) from device_configurations dc
-		join configurations c on c.id = dc.configuration_id where dc.device_id = $1 and dc.state = 'failed'
+		join configurations c on c.id = dc.configuration_id where dc.device_id = $1 and dc.state = 'failed' and dc.mode = 'apply'
 		group by c.id, c.name order by lower(c.name)`,
 		deviceID, fmt.Sprintf("%d seconds", int(cfgAlertAfter.Seconds())))
 	if err != nil {

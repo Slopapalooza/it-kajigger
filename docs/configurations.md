@@ -21,7 +21,8 @@ A configuration has a section for each kind of setting. A section it does not co
 | Network | **Wi-Fi networks** | Networks every user of the device can join: name, WPA2-Personal, WPA3-Personal, or open with its own password; or WPA2-Enterprise and WPA3-Enterprise with PEAP, where users (or the device) sign in with their own account, checked against the RADIUS server's names and trusted roots. Connect automatically, hidden network. | Up to 50, each name once | The device |
 | Network | **VPN connections** | Connections in Windows' own VPN client for every user: IKEv2, SSTP, L2TP with a pre-shared key, or automatic; split tunneling with routes, a DNS suffix, remembered sign-in. | Up to 50, each name once | The device |
 | Network | **Firewall rules** | Windows Firewall rules that allow or block inbound or outbound traffic by protocol, ports, remote addresses, program, and network profile. A rule that would block the device's connection to IT-Kajigger is refused. | Up to 50 sets of up to 100 rules | The device |
-| Apps and browsers | **Chrome and Edge** | Browser policies: homepage, start pages, new tab page, extensions to install, block, or allow, the password manager, browser sign-in, sync, private windows, developer tools, dangerous site protection, pop-ups, and any other policy by its name, for both browsers or only one. | One | The device |
+| Apps and browsers | **Chrome, Edge, and Brave** | Browser policies: homepage, start pages, new tab page, extensions to install, block, or allow, the password manager, browser sign-in, sync, private windows, developer tools, dangerous site protection, pop-ups, website notifications; in Brave also Rewards, Wallet, VPN, the Leo AI assistant, and Tor windows; and any other policy by its name, for every browser you choose or only some of them. | One | The device |
+| Apps and browsers | **Firefox** | Firefox policies: homepage, what opens at start, new tab page, extensions to install, block, or allow, saving passwords, accounts and sync, private windows, telemetry, developer tools, about:config, pop-ups, website notifications, and any other policy by its name. | One | The device |
 | Apps and browsers | **OneDrive** | Back up Desktop, Documents, and Pictures to OneDrive without asking users, Files On-Demand, and silent sign-in with the Windows account. | One | The device |
 | Apps and browsers | **Office security** | Block macros in files from the internet, what Office does with other macros, Protected View, for Word, Excel, PowerPoint, Access, and Visio; and the Microsoft 365 apps' update channel. | One | Each user, and the device for the update channel |
 | User experience | **Taskbar and Start** | Start on the left or centered, Search, Task View, Widgets, the Copilot button, recent files in Start. | One | Each user |
@@ -39,10 +40,13 @@ A configuration has a section for each kind of setting. A section it does not co
 | Device | **Local groups** | Members to add to or remove from local groups such as Administrators and Remote Desktop Users. Members it does not name stay. | Up to 50 sets of up to 20 groups | The device |
 | Device | **Password and lockout policy** | Minimum length, age, history, and complexity of local passwords, and when accounts lock and for how long. | One | The device |
 | Device | **Remote Desktop** | Allow Remote Desktop connections, require Network Level Authentication, and turn Windows' Remote Desktop firewall rules on or off. | One | The device |
+| Security | **BitLocker** | Turns BitLocker on for the Windows drive of every device that is ready for it, without asking anyone. The recovery key is stored here before the drive is protected. | One | The device |
+| Security | **Windows Firewall** | Keeps Windows Firewall on for domain, private, and public networks, blocks inbound connections no rule allows, and logs dropped packets. It never turns the firewall off. | One | The device |
 | Security | **Certificates** | Public certificates for the device's Trusted Root, Intermediate, and Trusted Publisher stores, pasted or from a .cer file. The form shows each one's subject, expiry, and thumbprint, and asks you to confirm a trusted root. | Up to 50 sets of up to 20 certificates | The device |
 | Security | **Security hardening** | SMB1 off, SMB signing, LLMNR and NetBIOS off, WDigest, LSA protection, AutoRun off, Windows Script Host off, PowerShell logging, Remote Assistance off. The form names the risk of each and which need a restart. | One | The device |
 | Security | **Restrictions and privacy** | USB storage (read only or blocked), the camera, Microsoft accounts, consumer features, diagnostic data, the advertising ID, activity history, and location. Some are honored only on Enterprise and Education; the form says which. | One | The device |
 | Security | **Features and services** | Windows optional features on or off, and how services start and whether they run. Services Windows and IT-Kajigger need are refused. | One | The device |
+| Advanced | **Group Policy settings** | Any Group Policy setting by its name, Enabled or Disabled, with the options its template offers, from Microsoft's templates or a software vendor's (below). Settings another section covers are refused with that section's name. | Up to 50 sets of up to 200 settings | The device or each user |
 | Advanced | **Registry values** | Values to set or delete, in the device's hive or each user's, for what no other section covers. Places other sections own, and the ones Windows sign-in, the antivirus, the firewall, and IT-Kajigger depend on, are refused. | Up to 50 sets of up to 100 values | The device or each user |
 | Advanced | **Check and fix scripts** | A PowerShell check that runs every hour or day on the device by itself, and a fix that runs only when the check fails. Removing it undoes nothing. | Up to 50 | The device (as SYSTEM) or each signed-in user |
 
@@ -51,6 +55,48 @@ device whose agent does not support a section shows it as **Agent too old**.
 
 Each network, and each of the other sections, is a part of the configuration. Every save makes a new revision of the
 whole configuration; **History** lists the revisions and restores an earlier one.
+
+## Group Policy settings
+
+A Group Policy setting works here without a domain: pick it by name, choose Enabled or Disabled, and fill in its
+options. The section shows the setting's own explanation and the registry values it sets.
+
+The settings come from administrative templates, the .admx and .adml files Group Policy itself uses. IT-Kajigger ships
+none, so an administrator imports them once under **Administration > Policy templates**:
+
+- Every Windows PC has Microsoft's templates in `C:\Windows\PolicyDefinitions`. Compress that folder to a .zip file on a
+  PC with your newest version of Windows and upload it. Only the English texts are kept when the folder has them.
+- Software vendors offer templates for their own products. Upload the .zip file, or the .admx file with its .adml file.
+
+What to know:
+
+- **Newer templates.** Importing a file again replaces the older one. Devices keep the values they have until someone
+  saves the configuration again.
+- **Removing a template** changes nothing on devices. Its settings stay in the configurations that use them, with their
+  values, but cannot be changed until the template is imported again.
+- **A domain's Group Policy wins** where it sets the same value; the device then shows the setting as **Contested**.
+- **Lists.** Group Policy empties a list before it writes the entries, unless the template says to add to it. A
+  configuration only adds its entries: entries that were there before stay.
+- **Settings the registry alone does not switch on.** Windows applies a few settings, such as disk quotas, through a
+  component of Group Policy. The section says so on each of them; try those on one device first.
+- **Not offered**: settings whose place Windows sign-in, the antivirus, the firewall, or IT-Kajigger depends on. The
+  search shows them with the reason.
+
+## Starting points
+
+**New configuration** offers four ready-made sets of settings to start from, or nothing:
+
+| Starting point | For | What it holds |
+|---|---|---|
+| Workstation security | Workstations | BitLocker, Windows Firewall, security hardening, screen lock, password and lockout rules, Guest off |
+| Server security | Servers | Windows Firewall, security hardening with SMB signing, Remote Desktop with Network Level Authentication, password and lockout rules, Guest off |
+| Browser and Office security | Workstations | Dangerous sites and downloads blocked and no website notifications in Chrome and Edge, and no macros in files from the internet |
+| Clean desktop | Workstations | A quieter taskbar and File Explorer, file name extensions shown, and Windows' own ads and suggestions off |
+
+The form names what may stop working with each one, such as scanning to a folder from old copiers. You get a copy to
+review and change; a later version of IT-Kajigger that changes a starting point changes nothing you saved.
+
+**Duplicate**, in a configuration's menu, copies it with its stored passwords, for example to change it for one client.
 
 ## Applying one
 
@@ -63,6 +109,49 @@ whole configuration; **History** lists the revisions and restores an earlier one
 
 A policy that inherits a configuration can switch it off for its own devices, and a device's **Configurations** tab
 has **Not on this device** for one machine.
+
+## Trying a change on some devices first
+
+When you save changed settings, or create a configuration, choose **Some devices first** under **Who gets it first**.
+The pilot is a share of the configuration's devices (5 to 50 percent), the devices in a device group now, or both. The
+others keep the settings they have, or nothing yet for a new configuration.
+
+The configuration's page shows how the pilot devices are doing. **Release to every device** ends the pilot, and **Undo
+the pilot** gives its devices back what the others have. The pilot can also be released by itself after 1, 3, or 7
+days: it waits when a pilot device failed, or when none has applied the change yet, and the page says so. Changing the
+settings again during a pilot goes to the pilot devices, and the wait starts over.
+
+## Only reporting
+
+Under **Where it applies**, **Only report differences** makes a configuration change nothing. Devices compare
+themselves with it and show **As set** or **Differs**, with what would change. Use it to see what a security baseline
+would do to servers before you apply it, or to check devices something else manages. It takes no setting away from
+other configurations and opens no alerts.
+
+Switching a configuration from applying to reporting makes devices undo what it set first. Two sections always show
+**Differs**: **Firewall rules**, since only this configuration can create its own rules, and a **Device name** pattern
+with random characters.
+
+## Compliance
+
+**RMM › Compliance** answers which devices meet your security requirements, from what their agents already report:
+
+| Requirement | A device meets it when |
+|---|---|
+| Drive encryption | BitLocker protects the Windows drive. Laptops and desktops only, unless you change that. |
+| Firewall | Windows Firewall is on for every kind of network, or another firewall is. |
+| Antivirus | An antivirus is on, and Microsoft Defender's definitions are at most 7 days old. |
+| Updates | No critical or important update has been missing for more than 14 days. |
+| Windows version | Microsoft still sends updates for its version of Windows. |
+| Configurations | Every configuration on it is applied, and none differs. |
+
+A device that has not reported enough, or was offline for more than 30 days, is **Not known**. Administrators choose
+which requirements count, and the numbers, under **Requirements**.
+
+A device's Overview has the same checks with the way to fix each one. When a device cannot meet one, **Excuse** it with
+a reason and, if you like, a last day; it then counts as compliant without it. **Reports › Security compliance** lists
+the result per device, client, or requirement, with every exception and its reason, to print or export for an audit or
+a cyber insurance form.
 
 ## When two configurations set the same thing
 
@@ -93,6 +182,7 @@ from a configuration, such as one network, undoes only that part. Some things st
 
 - a time zone it set, a new name for the Administrator, and what check-and-fix scripts did;
 - a domain join and a device name: devices stay in the domain and keep their names;
+- BitLocker: drives stay encrypted, and their recovery keys stay stored here;
 - a local admin password: the account stays, with its last password kept here, and is no longer rotated;
 - members a Local groups part removed are not added back, so nobody regains administrator rights unnoticed;
 - folders OneDrive already backed up stay in OneDrive, and the default printer stays.
@@ -105,13 +195,15 @@ apply (a network on a desktop without Wi-Fi) does not hide the parts that did.
 
 | State | Meaning |
 |---|---|
-| Applied | In place. A warning may come with it, such as a browser policy Chrome and Edge ignore on this device. |
+| Applied | In place. A warning may come with it, such as a browser policy Chrome, Edge, and Brave ignore on this device. |
 | Pending | The device has not reported the current revision yet, often because it is offline. |
 | Waits for sign-in | Applied for the users signed in; the others get it when they sign in. |
 | Waits for the server | The device needs a password (Wi-Fi, domain join, VPN) and asks for it when it is connected. |
 | Downloading | An image from the file library is on its way to the device. |
 | Waits for the network | It needs something that is not there now: a domain controller for the domain, or a VPN connection that is in use and changes once it disconnects. |
 | Waits for a restart | Windows applies the change at the next restart. IT-Kajigger restarts a device only for a domain join or a new name, and only when that part says so (when nobody is signed in, or at a set time with a 15-minute notice). |
+| In progress | BitLocker is being turned on, or Windows is encrypting the drive. |
+| Differs | The configuration only reports, and the device has something else than it sets. Nothing was changed. |
 | Failed | The device tried and could not apply it; the reason is shown. **Retry** asks it to try every part again now. |
 | Not applicable | It cannot apply here, such as a Wi-Fi network on a desktop without a Wi-Fi adapter, or a setting this Windows edition ignores. |
 | Overridden | A stronger configuration sets everything this one sets. |
@@ -133,7 +225,7 @@ forgotten.
 server then gives it to no other device, so the account is not locked out across the fleet. The configuration says
 which device the domain refused it on. Fix the cause (the password, the user name, or a locked or disabled account),
 then save the password again: saving it, even unchanged, or changing the domain or user name lets every device try
-again. A failed join also waits an hour before the same device tries again, doubling up to a day.
+again. A join that fails for another reason is tried again after an hour, doubling up to a day.
 
 **Local admin passwords** go the other way: each device makes its own and stores it on the server before it changes
 the account to it, so the stored password always works. A device's **Details** tab shows the account, when it was last
@@ -144,9 +236,19 @@ are kept for 30 days, for a device restored from an older image.
 
 ## Things to know
 
-- **Chrome and Edge on devices outside a domain.** Both browsers ignore some policies (the homepage, the pages that open
-  at start, the new tab page, and extensions from outside their stores) on Windows devices that are neither joined to
-  a domain nor managed. The form marks those settings, and such devices show a warning.
+- **BitLocker** needs Windows Pro, Enterprise, or Education, a TPM that is ready, and **Store BitLocker recovery keys** on
+  in the device's policy. A device that is not ready shows what is missing. After a failure the server tries again
+  after 1, 4, and then every 24 hours. Protection that someone or an update suspended is turned back on once the device has
+  restarted and a day has passed. A drive that is encrypted already keeps its encryption method.
+- **Windows Firewall.** Blocking unexpected inbound connections is how Windows is set up at first, but a server where
+  someone turned the firewall off may run services without a rule. Try it there with **Only report differences** or a
+  pilot, and add the missing rules under **Firewall rules**. Where a domain's Group Policy turns the firewall off, the
+  device shows **Failed** and says so. A device protected by another firewall is left alone.
+- **Chrome, Edge, and Brave on devices outside a domain.** These browsers ignore some policies (the homepage, the pages
+  that open at start, the new tab page, and extensions from outside their stores) on Windows devices that are neither
+  joined to a domain nor managed. The form marks those settings, and such devices show a warning.
+- **Firefox** reads its policies when it starts, so a change reaches users the next time they open it. It takes them on
+  every device, joined to a domain or not. `about:policies` in Firefox lists what it took and what it could not read.
 - **WPA3.** Only devices whose Wi-Fi adapter supports WPA3 can join a WPA3-Personal network. For a network in WPA2/WPA3
   mixed mode, choose WPA2-Personal.
 - **Windows changes its taskbar.** Some Windows builds refuse the Widgets change or have no Copilot button; the device
@@ -166,5 +268,5 @@ are kept for 30 days, for a device restored from an older image.
   domain controllers, and Windows Home are left alone. A domain-joined device is renamed only when the same
   configuration also joins that domain, since renaming it needs the join account.
 - **Permissions.** Creating, changing, and adding configurations to policies needs **Edit automation** with access to
-  all clients, the same as editing policies. **Retry** needs **Edit automation** or **Manage devices**, for devices of
+  all clients, the same as editing policies. Importing and removing policy templates needs an administrator. **Retry** needs **Edit automation** or **Manage devices**, for devices of
   the clients a technician can see. Viewing them needs **View devices**.

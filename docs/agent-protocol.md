@@ -183,7 +183,11 @@ heartbeat to the next. The agent leaves out volumes Windows reports as removable
   utc_offset_minutes (current offset from UTC, for example -300), last_boot_at, local_ips[], mac_addresses[],
   bios: {vendor, version, date}, disks: [{model, size, media_type, serial, health}],
   nics: [{name, description, mac, ips[], gateway, dns[], dhcp, speed_bps}], gpus: [{name, driver_version}],
-  bitlocker: [{volume, protection_status}], tpm: {present, version}, secure_boot }`.
+  bitlocker: [{volume, protection_status}], tpm: {present, version}, secure_boot,
+  firewall: {running, profiles: {domain, private, public}, products: [name]} }`.
+  `firewall` (agent 0.1.44 and later): whether Windows Firewall's service runs, whether the firewall is on for each
+  network profile as it is in effect (Group Policy included), and the other firewalls Security Center lists as on
+  (workstations). Left out when it could not be read.
   The server stores the whole section for the device page up to 64 KiB (as JSON); a larger one updates the device's
   fields but leaves the stored section as it was. A device's own `system` reports start a NetBox synchronization at
   most every 10 minutes (enrollment and technician changes synchronize at once).
@@ -672,6 +676,7 @@ protects builds only.
 | `uninstall_agent` | `{ }` | Removes the service, tray, and data, after sending the final update. |
 | `library_fetch` | `{ files: [...] }` | Places library files ahead of time (section 15.3). At most 100 files. |
 | `bitlocker_enable` | `{ mount_point: "C:", encryption_method: "XtsAes128"\|"XtsAes256"\|"Aes128"\|"Aes256", used_space_only: true, hardware_test: false }` | Turns BitLocker on for the Windows drive, recovery key first (section 3.2). Final `result`: `{ mount_point, protector_id, status, protection, percent, method, used_space_only, restart_required }`. Followed by `encryption` inventory. |
+| `bitlocker_resume` | `{ mount_point: "C:" }` | Turns suspended BitLocker protection of the Windows drive back on (section 3.3). Final `result`: `{ mount_point, status, protection, percent, method }`. Followed by `encryption` inventory. |
 
 `run_as: "user"` runs the process in the active console session with the signed-in user's token
 (`WTSQueryUserToken` + `CreateProcessAsUser`). If nobody is signed in the job fails with `error: "no user is signed in"`.
@@ -828,6 +833,19 @@ The job's output describes each step (key IDs, never passwords). The server queu
 device whose agent announced `bitlocker_enable` and is not in safe mode, whose policy stores recovery keys
 (`agent.escrow_recovery_keys`), and which has no other `bitlocker_enable` job queued or running. Data drives are not
 covered yet.
+
+### 3.3 Resuming BitLocker (`bitlocker_resume`)
+
+For a Windows drive that is fully encrypted while its protection is suspended (protection off, protectors present).
+Capability `bitlocker_resume` (agent 0.1.44 and later).
+
+1. The agent reads the volume again. The job fails before any change when `mount_point` is not the Windows drive, the
+   drive is not fully encrypted, or it has no TPM protector or no recovery password. When protection is already on the
+   job succeeds and changes nothing.
+2. It runs `Resume-BitLocker` and reads the volume: the job succeeds only when protection is then on.
+
+It shares the lock of `bitlocker_enable` (one of either at a time), and the server queues it only when it holds a
+recovery key for the drive.
 
 ## 4. Policy config
 
@@ -1035,7 +1053,8 @@ The agent checks these once a minute and sends an `event` with `kind: "condition
 
 `itkj-agent run --safe` is for development on a machine you care about. In safe mode the agent refuses the
 job kinds `software_install`, `software_uninstall`, `software_upgrade`, `software_replace`, `patch_install`, `av_threat_action`,
-`av_enable`, `reboot`, `shutdown`, `process_kill`, `uninstall_agent`, `bitlocker_enable`, and `library_fetch` with
+`av_enable`, `reboot`, `shutdown`, `process_kill`, `uninstall_agent`, `bitlocker_enable`, `bitlocker_resume`, and
+`library_fetch` with
 `status: "failed", error: "refused: agent is in safe mode"`, never changes Defender preferences, and never
 touches the firewall. Scripts still run, as the user who started the agent, except scripts that name library files
 (section 15), which are refused the same way.
@@ -2551,7 +2570,7 @@ Sent after each change the library makes and with the hourly inventory:
 
 Configurations are Windows settings a technician defines once and policies apply (design:
 `docs/plans/configurations.md`). A configuration is a named bundle, like a Group Policy Object: it holds 1 to 50
-parts, each of one type (stage 1 has `wifi`, `browser`, and `taskbar`; 16.5 to 16.17 are the stage 2 contract and 16.18 to 16.31 the stage 3 contract), and policies and device overrides attach whole
+parts, each of one type (stage 1 has `wifi`, `browser`, and `taskbar`; 16.5 to 16.17 are the stage 2 contract and 16.18 to 16.31 the stage 3 contract; 16.36 to 16.40 came after), and policies and device overrides attach whole
 bundles. The agent never sees the bundle as such: each part arrives as one item of its own, carrying the bundle's ID
 and revision. The agent applies items, keeps them applied, undoes them when they are removed, and reports per item
 (that is, per part) how it went; the server rolls parts up into their bundle.
@@ -2655,24 +2674,24 @@ by `id`, like `files`) and the device's overrides:
                 { "name": "InPrivateModeAvailability", "value": 1, "browsers": ["edge"] } ] }
 ```
 
-- `browsers`: one or both of `chrome`, `edge`. `policies`: 1 to 200 entries.
+- `browsers`: one or more of `chrome`, `edge`, `brave`. `policies`: 1 to 200 entries. Firefox is a type of its own (16.36).
 - An entry's own `browsers` (optional) is a non-empty subset of the item's `browsers`; the entry is written only for
   those, and its conflict keys are only theirs. Absent means all of the item's browsers. It exists because some
-  policies have different names in the two browsers. Names are unique per browser (case ignored), so a
-  `HomepageLocation` entry for `chrome` and another for `edge` are both valid.
+  policies have different names in Edge, or exist in one browser only (`TorDisabled` in Brave). Names are unique per
+  browser (case ignored), so a `HomepageLocation` entry for `chrome` and another for `edge` are both valid.
 - `level` (default `mandatory`).
 - `name`: `^[A-Za-z][A-Za-z0-9]{0,99}$`, and not `Recommended` (case ignored): a list policy of that name would be
   the `Recommended` subkey itself, and setting it would replace every recommended policy. `value`: text (at most 8,192 characters, no NUL), a whole number from 0 to
   4,294,967,295, `true`/`false`, or a list of 1 to 1,000 texts (each at most 2,048 characters, no NUL). Dictionary
   policies are given as their JSON text.
-- Where it goes: `HKLM\SOFTWARE\Policies\Google\Chrome` (Chrome) and `HKLM\SOFTWARE\Policies\Microsoft\Edge` (Edge);
-  `level: recommended` uses the `Recommended` subkey of each. Text is `REG_SZ`, numbers `REG_DWORD`, `true`/`false`
+- Where it goes: `HKLM\SOFTWARE\Policies\Google\Chrome` (Chrome), `HKLM\SOFTWARE\Policies\Microsoft\Edge` (Edge), and
+  `HKLM\SOFTWARE\Policies\BraveSoftware\Brave` (Brave); `level: recommended` uses the `Recommended` subkey of each. Text is `REG_SZ`, numbers `REG_DWORD`, `true`/`false`
   `REG_DWORD` 1/0. A list is a subkey named after the policy holding `REG_SZ` values `1`, `2`, ... in order; the agent
   owns that whole subkey while it sets the policy. Nothing outside those keys is ever written.
 - When the policy changes level, the value at the old level is undone.
 - Warning (not a failure): on a device that is neither joined to a domain nor Entra-joined, the item is `applied`
-  with the warning `This device is not domain-joined or managed, so Chrome and Edge ignore some policies here (for
-  example the homepage and startup pages).`
+  with the warning `This device is not domain-joined or managed, so Chrome, Edge, and Brave ignore some policies here
+  (for example the homepage and startup pages).`
 - Conflict keys: `<browser>:<name in its given case>`, compared case-insensitively, one per browser the entry is
   written for (`chrome:HomepageLocation`), whatever the level.
 
@@ -2823,7 +2842,7 @@ Sections 16.6 to 16.17 are the stage 2 contract. Agents that support a type anno
 
 - `hive`: `machine` (`HKLM`, item scope `machine`) or `user` (`HKU\<SID>` of each user, item scope `user`).
   `skip_admins` (default false) only with `user`.
-- `values`: 1 to 100 entries, each `{ path, name, action, type, data, mode }`; `(path, name)` unique within the part,
+- `values`: 1 to 100 entries (up to 500 when they come from a `group_policy` part, 16.39; the agent accepts 500), each `{ path, name, action, type, data, mode }`; `(path, name)` unique within the part,
   compared case-insensitively.
   - `path`: key path below the hive, segments separated by `\`: 1 to 32 segments, each 1 to 255 characters, no
     control characters and no `|`, not `.` or `..`, at most 512 characters in all, no leading or trailing `\`.
@@ -3312,7 +3331,7 @@ absent (left alone). `wdigest_off` takes only `true`: turning it off would only 
 
 ### 16.18 Stage 3 types: common rules
 
-Sections 16.18 to 16.31 are the stage 3 contract. The common rules of 16.5 hold for them too (settings, unknown
+Sections 16.18 to 16.31, 16.36, and 16.37 are the stage 3 contract. The common rules of 16.5 hold for them too (settings, unknown
 fields refused, machine values enforced, user values as `taskbar`, typed places, Group Policy); this section adds
 what is new.
 
@@ -3331,6 +3350,8 @@ what is new.
 | `onedrive` | 16.29 | `config.onedrive` | machine | no |
 | `remote_desktop` | 16.30 | `config.remote_desktop` | machine | no |
 | `office` | 16.31 | `config.office` | `user` when a user setting is set, else `machine` | no |
+| `firefox` | 16.36 | `config.firefox` | machine | no |
+| `firewall_profiles` | 16.37 | `config.firewall_profiles` | machine | no |
 
 - **Capabilities.** As in stages 1 and 2, the server sends a part only to an agent that announced its type. An
   enterprise Wi-Fi part (16.26) also needs `config.wifi_enterprise`: earlier agents read `security` strictly and
@@ -3440,7 +3461,8 @@ what is new.
   - Success: `waiting_restart`, and the restart follows `restart`. After the restart the device reports the
     domain and the part is `applied`.
 - **Failures and backoff.** A failed join waits 1 hour before the next attempt, doubling after each failure up to
-  24 hours (`failed`, `detail` naming the error and when it is tried again). A new revision of the bundle or a new
+  24 hours (`failed`, `detail` naming the error and when it is tried again; after a refused sign-in no time, but that it
+  waits until the join password is saved again). A new revision of the bundle or a new
   `secret_version` ends the wait. `configurations_retry` naming the part tries at once only when the last attempt
   is at least 15 minutes old. So a wrong password never runs into the domain's lockout threshold from one device.
 - **Refused credentials, across devices.** When the domain refuses the join account's sign-in (`ERROR_LOGON_FAILURE`
@@ -4158,9 +4180,10 @@ Sent after each pass that changed something or found a new state, and with the h
   is the worst of its keys and users, in the order `failed`, `waiting_secret`, `waiting_sign_in`, `removing`,
   `applied`, `not_applicable` (all `not_applicable` is `not_applicable`). Stage 2 adds `waiting_download` and
   `waiting_restart` after `waiting_secret` (16.5); stage 3 adds `waiting_network` after `waiting_download`
-  (16.18). `detail` at most 500 characters; at most 10
+  (16.18), and a report-only item can be `differs`, after the waiting states and before `removing` (16.38). `detail` at most 500 characters; at most 10
   `warnings` of 300.
-- `keys`: per conflict key, for items with more than one setting (`failed` keys carry `detail`). At most 200.
+- `keys`: per conflict key, for items with more than one setting (`failed` keys carry `detail`). At most 200: of an
+  item with more (a `registry` item has up to 500 values) the worst are listed, and `state` counts all of them.
   `contested` is also a key state: the agent corrected that key three times within 24 hours, so something else
   (usually Group Policy) keeps changing it; it is still corrected at each hourly check, and counts as `applied` with a
   warning.
@@ -4185,6 +4208,7 @@ where `item_id` is the part and `configuration_id` its bundle (from the ledger o
 | `drift_corrected` | `warning` | A value or profile had changed and was set again (`key` says which). |
 | `contested` | `warning` | A key became `contested`. |
 | `removed` | `info` | An item was undone. |
+| `differs` | `info` | A report-only item became `differs`, or other keys of it differ now (16.38). |
 | `rotated` | `info` | Stage 3: a local administrator password was rotated and confirmed (16.21); `detail` names the account and why (due, on request, changed by someone else). Never the password. |
 
 **Local administrator passwords** (stage 3, 16.21). Agent to server, on the live connection only, never in the
@@ -4234,3 +4258,122 @@ tray that also lists the feature `wallpaper` receives `{ "type": "settings_chang
 (never a path from the link) and calls `SystemParametersInfoW(SPI_SETDESKWALLPAPER, ...)` before the broadcast. The tray broadcasts `WM_SETTINGCHANGE` (with `TraySettings`,
 then with no parameter) to its session's top-level windows, with `SMTO_ABORTIFHUNG` and a 2-second limit, and
 answers nothing.
+
+### 16.36 Type `firefox`: Firefox policies (machine)
+
+```json
+{ "policies": [ { "name": "Homepage\\URL", "value": "https://intranet.example" },
+                { "name": "Homepage\\Locked", "value": true },
+                { "name": "PopupBlocking\\Allow", "value": ["https://app.example"] },
+                { "name": "ExtensionSettings", "value": { "*": { "installation_mode": "blocked" } } } ] }
+```
+
+A type of its own beside `browser` (16.3): Firefox shares neither policy names nor value shapes with Chrome, Edge, and
+Brave, and has no recommended level.
+
+- `policies`: 1 to 200 entries of `name` and `value`, nothing else.
+- `name`: the policy as Mozilla's policy list writes it for Group Policy, without `Software\Policies\Mozilla\Firefox\`:
+  one to four levels separated by `\`, each 1 to 100 letters and digits with at least one letter. A level of digits
+  alone is refused: Firefox reads a key whose first entry is named `1` as a list. Names are unique (case ignored), and
+  a name inside another listed name (`Homepage\URL` next to `Homepage`) is refused, since Firefox would use only one.
+- `value`: as in 16.3 (text, whole number, `true`/`false`, a list of 1 to 1,000 texts), or a JSON object or a list of
+  1 to 1,000 objects: at most 16,384 characters as compact JSON, at most 10 levels, whole numbers only, no NUL.
+- Where it goes: under `HKLM\SOFTWARE\Policies\Mozilla\Firefox`, each level of the name but the last a subkey. Text is
+  `REG_SZ`, numbers `REG_DWORD`, `true`/`false` `REG_DWORD` 1/0. A list is a subkey named after the policy's last level
+  holding `REG_SZ` values `1`, `2`, ...; the agent owns that whole subkey while it sets the policy. A JSON value is
+  `REG_MULTI_SZ` with one line, the compact JSON with every object's keys in order (so an unchanged value is never
+  written again). Nothing outside that key is ever written.
+- Undo is that of the ledger (16.32); subkeys the undo leaves empty are deleted too, up to but not including the
+  `Firefox` key.
+- Firefox reads its policies when it starts, on every device, joined to a domain or not: there is no warning as in 16.3.
+- Conflict keys: `firefox:<name>`, compared case-insensitively. The whole key is a typed place (16.7).
+
+### 16.37 Type `firewall_profiles`: Windows Firewall kept on (machine)
+
+```json
+{ "profiles": ["domain", "private", "public"], "block_inbound": true, "log_dropped": true }
+```
+
+Capability `config.firewall_profiles`; one part per bundle. `firewall_rules` (16.27) adds rules; this type keeps the
+firewall itself on.
+
+- `profiles`: 1 to 3 of `domain`, `private`, `public`, each once: the network profiles the firewall is kept on for. A
+  profile left out is left alone. There is no way to turn the firewall off with this type.
+- `block_inbound` (optional, only `true`): inbound connections no rule allows are blocked (the default inbound action,
+  and "block all incoming connections" stays as it is). `log_dropped` (optional): whether dropped packets are written
+  to the profile's log file. Both apply to the listed profiles; absent means left alone. The outbound action is never
+  touched.
+- Mechanism: the local firewall store (`NetFirewallProfile`, as 16.27 does), never `SOFTWARE\Policies\Microsoft\
+  WindowsFirewall`, because lockdown (4.1) needs the local store to decide. The ledger records what each profile had.
+- **The firewall service** (`mpssvc`) must run: when it does not, every key is `failed` with `Windows Firewall is not
+  running`.
+- **Group Policy:** after writing, the agent reads the effective state (the active store). When a policy still turns the
+  profile off or lets inbound connections in, the key is `failed`: `Group Policy turns the firewall off for private
+  networks`.
+- **Another firewall:** on a workstation where Security Center lists another firewall that is on, a profile that
+  does not stay on is `not_applicable` with `<product> is this device's firewall`; when Windows Firewall is on
+  anyway, the key is `applied`.
+- **Lockdown:** while the device is isolated (4.1) nothing is written and nothing is undone: a profile that already
+  holds the settings is `applied`, any other is `waiting_network` with `checked again once the device is released from
+  isolation`.
+- Undo puts each profile's values back as they were, while they still hold what the agent wrote.
+- Conflict keys: `fwprofile:<profile>`. Typed place: `SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\
+  FirewallPolicy` stays on the never-written list of `registry` parts (16.7).
+- **Lab items:** each profile turned off by hand and corrected; a domain Group Policy that turns it off; a third-party
+  firewall; a device isolated and released while the part applies.
+
+### 16.38 Report-only items (`mode`)
+
+An item may carry `"mode": "report"`. The agent checks it like any other item and reports what differs, but changes
+nothing. Absent or `"apply"`: as before. Capability `config.report`: the server sends report items only to an agent
+that announced it.
+
+```json
+{ "id": 71, "configuration_id": 7, "revision": 3, "type": "hardening", "name": "Baseline: Security hardening",
+  "scope": "machine", "mode": "report", "settings": { "smb1_off": true, "llmnr_off": true }, "skip": [] }
+```
+
+- **Nothing is written for a report item**: no registry value, object, profile, or file; no ledger record of a change;
+  no script fix (the check of a `script` part runs, its fix does not); no secret is asked for; nothing is escrowed; no
+  restart is scheduled; no tray is asked anything; no library file is fetched.
+- **From apply to report:** what the ledger holds for an item that is now a report item is undone as if the item had
+  left (16.32). The item is `removing` until that is done, then reported as below. **From report to apply** it is an
+  ordinary new item.
+- **States.** Per key: `applied` when the device already has what the item sets, `differs` when it does not (`detail`
+  says what would change, for example `is 1, would be 0`, never a secret), and `not_applicable`, `waiting_sign_in`
+  (a user whose hive is not loaded), `waiting_network` (firewall profiles while the device is isolated),
+  `waiting_restart` (a new name that waits for one), or `failed` as usual: it could not be read, or the agent would
+  refuse the change, such as removing the only enabled administrator. `differs` is a new item, key, and user
+  state; in the order of 16.34 it comes after the waiting states and before `removing`.
+- `once` user values are compared with the current value, whether or not they were ever written.
+- What cannot be compared without the secret is compared without it: a Wi-Fi network by its profile's settings, a
+  VPN connection without its key. `admin_password` with a named account is `applied` when the account exists and is
+  enabled, and `differs` otherwise (`detail: "the account would be created"`); with the built-in Administrator it is
+  `applied` even while that account is disabled, since the part would not enable it. No password is rotated.
+- **Always `differs`:** `firewall_rules`, whose rules are named after the part, and a `device_name` pattern with random
+  characters. The profile new users start with is not compared, because reading it means loading its hive.
+- `skip` works as for other items. A report item never takes a key from another item: the server leaves its keys to the
+  weaker items that apply them.
+- **Report:** the entry in 16.34 carries `"mode": "report"`. `drift_corrections` stays 0 and `applied_at` null.
+- **Events:** none of 16.35's `applied`, `failed`, `drift_corrected`, or `contested`. When an item becomes `differs`, or
+  the set of differing keys changes, one event with action `differs`, severity `info`. The
+  `removed` event is still sent for what an item undoes when it goes from apply to report.
+
+### 16.39 Type `group_policy`: Group Policy settings from templates
+
+A server-side type: the technician picks settings by name from imported administrative templates (ADMX), and the
+server turns each into registry values. The agent gets an ordinary `registry` item (16.7, `type: "registry"`), so it
+needs only `config.registry` and knows nothing of templates. All of 16.7's rules apply to the values, places that are
+never written included. User values are sent with `mode: "enforce"`. For this type `values` may list up to 500 entries.
+Conflict keys are those of the registry values, so a `registry` part and a `group_policy` part can conflict. Group Policy
+empties a list's key before it writes the entries; a configuration does not, so entries that were there stay.
+
+### 16.40 Type `bitlocker`: BitLocker turned on automatically
+
+A server-side type: no item is sent. The server watches the `encryption` section (2.1) of each device the part
+applies to and, when `readiness` says `ready`, queues the same `bitlocker_enable` job a technician would (section 3.2),
+recovery key first. It needs the capability `bitlocker_enable`, not `configurations`.
+
+A drive that is encrypted while its protection is suspended is resumed with the job `bitlocker_resume` (section 3.3),
+once the device has restarted since the server first saw it suspended and a day has passed, so a firmware update that
+suspended BitLocker on purpose is not disturbed. Removing the part never decrypts anything.

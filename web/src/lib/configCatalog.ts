@@ -3,7 +3,8 @@
 
 export type Choice = { value: string; label: string };
 const shownHidden: Choice[] = [{ value: "true", label: "Shown" }, { value: "false", label: "Hidden" }];
-const onOff: Choice[] = [{ value: "true", label: "On" }, { value: "false", label: "Off" }];
+/** A setting that is a yes/no question: its label says what Yes does ("Turn off SMB1"), so it never reads "Turn off X: On". */
+export const YES_NO: Choice[] = [{ value: "true", label: "Yes" }, { value: "false", label: "No" }];
 
 // ---------------------------------------------------------------- File Explorer (16.13)
 
@@ -15,15 +16,15 @@ export const EXPLORER: ExplorerDef[] = [
   { key: "hidden_files", group: "Files", label: "Hidden files and folders", help: "Files marked hidden, such as AppData.", choices: shownHidden },
   { key: "protected_os_files", group: "Files", label: "Protected system files", help: "Windows' own hidden system files. Usually left hidden.", choices: shownHidden },
   { key: "full_path_in_title", group: "Files", label: "Full path in the title bar", help: "The folder's whole path instead of its name.", choices: shownHidden },
-  { key: "compact_view", group: "Files", label: "Compact view", help: "Less space between items. Windows 10 is compact already.", choices: onOff, win11: true },
-  { key: "item_check_boxes", group: "Files", label: "Item check boxes", help: "A check box on each item, for selecting without the keyboard.", choices: onOff },
+  { key: "compact_view", group: "Files", label: "Use compact view", help: "Less space between items. Windows 10 is compact already.", choices: YES_NO, win11: true },
+  { key: "item_check_boxes", group: "Files", label: "Item check boxes", help: "A check box on each item, for selecting without the keyboard.", choices: shownHidden },
   { key: "show_recent", group: "Home", label: "Recent files", help: "Recently opened files in Home (Quick Access on Windows 10).", choices: shownHidden },
   { key: "show_frequent", group: "Home", label: "Frequent folders", help: "Often used folders in Home (Quick Access on Windows 10).", choices: shownHidden },
   {
     key: "launch_to", group: "Opening", label: "File Explorer opens to", help: "The page a new File Explorer window starts on. Downloads needs a recent Windows 11.",
     choices: [{ value: "this_pc", label: "This PC" }, { value: "home", label: "Home (Quick Access)" }, { value: "downloads", label: "Downloads" }],
   },
-  { key: "expand_to_open_folder", group: "Navigation pane", label: "Expand to the open folder", help: "The navigation pane follows the folder you are in.", choices: onOff },
+  { key: "expand_to_open_folder", group: "Navigation pane", label: "Expand to the open folder", help: "The navigation pane follows the folder you are in.", choices: YES_NO },
   { key: "nav_home", group: "Navigation pane", label: "Home", help: "Windows 11 only.", choices: shownHidden, win11: true, restart: true },
   { key: "nav_gallery", group: "Navigation pane", label: "Gallery", help: "Windows 11 only, on builds that have Gallery.", choices: shownHidden, win11: true, restart: true },
   { key: "nav_onedrive", group: "Navigation pane", label: "OneDrive", help: "Personal OneDrive and OneDrive for work entries.", choices: shownHidden, restart: true },
@@ -48,15 +49,15 @@ export const HARDENING: HardeningDef[] = [
   { key: "smb_signing_required", label: "Require SMB signing", help: "File sharing traffic must be signed, so it cannot be tampered with on the way.", restart: "Server side at the next restart", risk: "Old NAS devices and printers that cannot sign stop working with this device." },
   { key: "llmnr_off", label: "Turn off LLMNR", help: "Stops name lookups by broadcast, which attackers on the network answer to steal passwords." },
   { key: "netbios_off", label: "Turn off NetBIOS over TCP/IP", help: "The same for the older NetBIOS lookups, on every network adapter. Takes effect when an adapter reconnects." },
-  { key: "wdigest_off", label: "Keep WDigest passwords out of memory", help: "Windows does not keep sign-in passwords readable in memory. Can only be turned on.", onlyOn: true },
+  { key: "wdigest_off", label: "Keep WDigest passwords out of memory", help: "Windows does not keep sign-in passwords readable in memory. Only Yes is offered: No would make them readable.", onlyOn: true },
   {
-    key: "lsa_protection", label: "LSA protection", help: "Runs the sign-in process protected, so tools cannot read passwords from it. Needs Windows 11 22H2 or later.", restart: "Yes",
+    key: "lsa_protection", label: "Turn on LSA protection", help: "Runs the sign-in process protected, so tools cannot read passwords from it. Needs Windows 11 22H2 or later.", restart: "Yes",
     risk: "Older password filters, smart card or single sign-on add-ons, and security products that are not signed for it are refused at the next start, and sign-ins that rely on them stop working. Turn it on for a few devices first and check Code Integrity events 3033 and 3063.",
   },
   { key: "autorun_off", label: "Turn off AutoRun and AutoPlay", help: "USB drives and discs do not start anything by themselves." },
   { key: "wsh_off", label: "Turn off Windows Script Host", help: "Stops .vbs and .js files from running, a common way malware arrives by email.", risk: "Also stops .vbs and .js sign-in scripts and some installers." },
-  { key: "ps_script_block_logging", label: "PowerShell script block logging", help: "Records the PowerShell code that runs in the event log, for investigations.", risk: "Script contents, the agent's script jobs included, become readable to administrators of the device, with any password in them." },
-  { key: "ps_module_logging", label: "PowerShell module logging", help: "Records the commands PowerShell modules run in the event log.", risk: "As script block logging: script contents become readable to the device's administrators." },
+  { key: "ps_script_block_logging", label: "Log PowerShell script blocks", help: "Records the PowerShell code that runs in the event log, for investigations.", risk: "Script contents, the agent's script jobs included, become readable to administrators of the device, with any password in them." },
+  { key: "ps_module_logging", label: "Log PowerShell module commands", help: "Records the commands PowerShell modules run in the event log.", risk: "As with script blocks: script contents become readable to the device's administrators." },
   { key: "remote_assistance_off", label: "Turn off Remote Assistance", help: "Windows' own Remote Assistance invitations. IT-Kajigger's remote control is not affected." },
 ];
 
@@ -76,7 +77,7 @@ export const RESTRICTIONS: RestrictionDef[] = [
     note: "Blocked is refused on a device while a local account is connected to a Microsoft account: those users would be locked out. Convert them to local accounts first.",
   },
   {
-    key: "consumer_features", label: "Consumer features and tips", help: "Suggested apps installed by Windows, and tips.", choices: [{ value: "off", label: "Off" }],
+    key: "consumer_features", label: "Turn off consumer features and tips", help: "Suggested apps installed by Windows, and tips.", choices: [{ value: "off", label: "Yes" }],
     note: "Windows honors this only on Enterprise and Education. On other editions nothing is written and the device shows it as not applicable.",
   },
   {
@@ -84,11 +85,11 @@ export const RESTRICTIONS: RestrictionDef[] = [
     choices: [{ value: "security", label: "Security only" }, { value: "required", label: "Required" }, { value: "optional", label: "Optional" }],
     note: "Security only is honored only on Enterprise, Education, and Server; elsewhere Windows treats it as Required.",
   },
-  { key: "advertising_id", label: "Advertising ID", help: "The ID apps use to show personalized ads.", choices: [{ value: "off", label: "Off" }] },
-  { key: "activity_history", label: "Activity history", help: "Windows' record of the apps and files used.", choices: [{ value: "off", label: "Off" }] },
+  { key: "advertising_id", label: "Turn off the advertising ID", help: "The ID apps use to show personalized ads.", choices: [{ value: "off", label: "Yes" }] },
+  { key: "activity_history", label: "Turn off activity history", help: "Windows' record of the apps and files used.", choices: [{ value: "off", label: "Yes" }] },
   {
-    key: "location", label: "Location services", help: "Whether Windows and apps can use the device's location.", choices: [{ value: "off", label: "Off" }, { value: "allowed", label: "Allowed" }],
-    note: "Off also stops automatic time zone and finding a lost device.",
+    key: "location", label: "Location services", help: "Whether Windows and apps can use the device's location.", choices: [{ value: "allowed", label: "Allowed" }, { value: "off", label: "Blocked" }],
+    note: "Blocked also stops automatic time zone and finding a lost device.",
   },
 ];
 

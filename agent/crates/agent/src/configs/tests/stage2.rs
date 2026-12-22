@@ -938,6 +938,7 @@ fn result(id: i64, revision: i64, scope: &str, state: ItemState, fixed: bool, at
         detail: String::new(),
         fixed,
         at,
+        report: false,
     }
 }
 

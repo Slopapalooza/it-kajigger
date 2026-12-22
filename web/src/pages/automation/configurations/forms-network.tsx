@@ -42,7 +42,7 @@ function RuleCard({ r, onChange, onRemove, error }: { r: RuleDraft; onChange: (r
     <li className="space-y-3 px-4 py-4">
       <div className="flex flex-wrap items-center gap-2">
         <Input aria-label="Rule name" className="min-w-48 flex-1" value={r.name} maxLength={80} placeholder="Line-of-business app" onChange={(e) => patch({ name: e.target.value })} />
-        <Switch checked={r.enabled} onChange={(enabled) => patch({ enabled })} label="On" />
+        <Switch checked={r.enabled} onChange={(enabled) => patch({ enabled })} label="Enabled" />
         <IconButton size="sm" icon={Trash2} label="Remove this rule" onClick={onRemove} />
       </div>
       <div className="flex flex-wrap items-center gap-2">

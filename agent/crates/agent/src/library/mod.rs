@@ -71,7 +71,8 @@ pub fn config_images(config: &kajigger_common::policy::PolicyConfig) -> Vec<Libr
         return Vec::new();
     };
     let mut out: Vec<LibraryFileEntry> = Vec::new();
-    for item in &section.items {
+    // A report-only item fetches nothing (16.38).
+    for item in section.items.iter().filter(|i| !i.report) {
         let Ok(kajigger_common::configs::ConfigBody::Wallpaper(w)) = &item.body else { continue };
         let images = w.desktop.iter().map(|d| &d.file).chain(w.lock_screen.iter());
         for img in images {

@@ -5,8 +5,7 @@ Revised 2026-12-21: a configuration is a named **bundle** of parts of different 
 policy object, instead of one setting of one type. Sections 1, 3, 4.1, 6, and 8 describe the bundle model.
 The stage 1 contract is section 16 of `docs/agent-protocol.md` and the Configurations section of
 `docs/api/rmm.md`; where they differ from this plan, they win. Read against
-`main` at f228d32a (server 0.1.25, agent 0.1.43). When it is approved, this file moves to `docs/plans/configurations.md`
-on the build branch.
+`main` at f228d32a (server 0.1.25, agent 0.1.43).
 
 ## 1. What it is
 
@@ -383,7 +382,8 @@ Value: how often an MSP needs it. Effort: S (days), M (a week), L (more).
 | Proxy (machine and user) | both | low | S | medium | later |
 | Windows Update experience (active hours, restart notices) | machine | low | S | conflicts with patching | belongs in the patching section |
 
-**Considered and left out:** BitLocker, Defender, and patching (already policy sections; not duplicated); default
+**Considered and left out:** Defender and patching (already policy sections; not duplicated); BitLocker, until stage 4
+added a part that turns it on through the existing job; default
 browser and file associations (Windows protects them; there is no supported way on unmanaged devices); Start menu
 pins (Windows offers it only through MDM). A later research item could look at Windows' local management (MDM)
 interface, which would unlock MDM-only settings like these on workgroup devices; it is not documented for this use, so
@@ -443,6 +443,23 @@ lock and sign-in, Wallpaper and lock screen, Local accounts, File Explorer optio
 wrong password, Home edition, restart modes), Mapped drives, Printers, Certificates, Enterprise Wi-Fi, Firewall
 rules, OneDrive folder backup, Remote Desktop.
 
+**Stage 4: security as a whole.** Built 2026-12-21, not lab-tested:
+
+- *BitLocker* (`bitlocker`, server side only): the server starts the existing `bitlocker_enable` job wherever a drive is
+  ready, one try at a time with growing waits, and resumes protection that stayed suspended. Nothing in it can turn
+  encryption off.
+- *Windows Firewall* (`firewall_profiles`): keeps the profiles on in the local store. It cannot turn one off, and it
+  waits while a device is isolated.
+- *Starting points*: four sets of parts shipped with the server and copied into a new configuration. No link stays, so
+  a server update never changes what a technician saved.
+- *Pilots*: a revision goes to a share of the devices or a device group first. The others keep the parts and mode they
+  had, stored beside the current ones, until the pilot is released or undone.
+- *Report only*: the agent compares and reports `differs`; such items never write, claim a key, or raise an alert.
+- *Compliance*: worked out on request from what agents already report, so it needs no new agent and stores only its
+  settings and the exceptions.
+- *Group Policy settings* (`group_policy`): picked by name from imported administrative templates; the server turns them
+  into registry values, so agents need nothing new. No template ships with IT-Kajigger.
+
 ## 11. Lab items (unverified until tested)
 
 - Which Chrome and Edge policies each browser ignores on workgroup Windows (section 7.2).
@@ -450,6 +467,11 @@ rules, OneDrive folder backup, Remote Desktop.
 - Which taskbar values recent Windows 11 builds refuse to direct writes, and which take effect without a new sign-in.
 - Writing the default profile hive while another process might load it.
 - Whether a profile write at `SessionLogon` lands before Explorer reads it, or needs the tray broadcast.
+- BitLocker started by a configuration on a PC with a TPM: the stored recovery key, the retry after a failure, and
+  protection resumed after a restart.
+- Windows Firewall turned back on after someone turned it off, with a domain's Group Policy, and beside another firewall.
+- Report-only configurations: that nothing on the device changes, for every type.
+- A few of Microsoft's own templates' settings, machine and user, on Windows 10 and 11.
 
 ## 12. Decisions
 

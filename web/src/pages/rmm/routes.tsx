@@ -4,6 +4,7 @@ import Alerts from "./Alerts";
 import Antivirus from "./Antivirus";
 import Backups from "@/pages/backups";
 import BitLocker from "./BitLocker";
+import Compliance from "./Compliance";
 import BackupSettings from "@/pages/backups/Settings";
 import DeviceGroups from "./DeviceGroups";
 import DevicePage from "./DevicePage";
@@ -29,6 +30,7 @@ export function rmmRoutes() {
       <Route path="patching" element={<Patching />} />
       <Route path="antivirus" element={<Antivirus />} />
       <Route path="bitlocker" element={<BitLocker />} />
+      <Route path="compliance" element={<Compliance />} />
       {/* The page was "BitLocker keys" at /recovery-keys before 0.1.15. */}
       <Route path="recovery-keys" element={<Navigate to="../bitlocker" replace />} />
       <Route path="backups" element={<Backups />} />

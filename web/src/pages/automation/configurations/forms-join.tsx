@@ -3,7 +3,7 @@
 import { AlertTriangle, Plus, Trash2 } from "lucide-react";
 import type { ReactNode } from "react";
 import { Button, Checkbox, Field, IconButton, Input, Select, Switch } from "@/components/ui";
-import { accountNameProblem } from "@/lib/configCatalog";
+import { accountNameProblem, YES_NO } from "@/lib/configCatalog";
 import {
   domainProblem, groupKey, groupLabel, groupNameProblem, joinUserProblem, LOCAL_GROUPS, memberProblem, NAME_TOKENS, ouProblem, previewName,
   safeNamePatternProblem,
@@ -371,8 +371,8 @@ function RemoteDesktopFields({ draft: d, set, problems }: PartFieldsProps<Remote
         <SettingRow label="Network Level Authentication" help="Users sign in before a session starts, which keeps the sign-in screen away from anyone who connects.">
           <LeaveSelect ariaLabel="Network Level Authentication" value={d.nla_required} onChange={(nla_required) => patch({ nla_required })} choices={[{ value: "true", label: "Required" }, { value: "false", label: "Not required" }]} />
         </SettingRow>
-        <SettingRow label="Firewall rules for Remote Desktop" help="Windows' built-in Remote Desktop rules, on or off. Removing this part puts each rule back as it was.">
-          <LeaveSelect ariaLabel="Firewall rules for Remote Desktop" value={d.firewall} onChange={(firewall) => patch({ firewall })} choices={[{ value: "true", label: "On" }, { value: "false", label: "Off" }]} />
+        <SettingRow label="Open the firewall for Remote Desktop" help="Yes turns Windows' built-in Remote Desktop rules on, No turns them off. Removing this part puts each rule back as it was.">
+          <LeaveSelect ariaLabel="Open the firewall for Remote Desktop" value={d.firewall} onChange={(firewall) => patch({ firewall })} choices={YES_NO} />
         </SettingRow>
       </RowList>
       {d.enabled === "false" && (

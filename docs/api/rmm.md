@@ -528,7 +528,7 @@ reach devices at once.
 Named bundles of Windows settings a technician defines once and policies apply, much as a group policy object holds
 settings of several kinds (design: `docs/plans/configurations.md`; the agent side is section 16 of
 `docs/agent-protocol.md`). A configuration holds 1 to 50 **parts**; each part has a `type` and settings in that
-type's shape (agent protocol 16.2 to 16.31; the table below). A configuration may hold several parts of a type
+type's shape (agent protocol 16.2 to 16.40; the table below). A configuration may hold several parts of a type
 marked "several" (one per Wi-Fi network, say), and at most one part of any other type. Each configuration is available to all
 clients or to chosen clients; devices of other clients never get it.
 
@@ -549,18 +549,24 @@ Row (`GET /rmm/configurations`, and the top of `GET /rmm/configurations/{id}`):
       "settings": { "ssid": "Acme", "security": "wpa2_personal", "auto_connect": true, "hidden": false },
       "secret_fields": ["password"], "secrets_needed": ["password"], "has_secrets": { "password": true }, "secret_version": 2,
       "credentials_refused": null },
-    { "id": 72, "type": "browser", "label": "Chrome and Edge", "scope": "machine", "settings": { ... },
+    { "id": 72, "type": "browser", "label": "Chrome and Edge", "scope": "machine", "settings": { "browsers": ["chrome", "edge"], ... },
       "secret_fields": [], "secrets_needed": [], "has_secrets": {}, "secret_version": 0, "credentials_refused": null } ],
-  "revision": 3, "used_by_count": 2, "devices": { "applied": 40, "waiting": 3, "failed": 1, "other": 2 },
+  "mode": "apply", "rollout": null,
+  "revision": 3, "used_by_count": 2, "devices": { "applied": 40, "waiting": 3, "differs": 0, "failed": 1, "other": 2 },
   "created_at": "...", "created_by_name": "Pat", "updated_at": "...", "updated_by_name": "Pat" }
 ```
 
 - A part's `id` is set by the server, unique across all configurations, and stays the same while the part exists;
   a removed part's id is never used again. Agents key everything they hold by it.
 - `types`: the distinct part types, in part order. `label`: a `wifi` part's SSID, a `vpn` part's connection name,
-  otherwise the type's name ("Chrome and Edge", "Taskbar and Start", "Registry values", ...). `scope` as the type
-  table below says.
+  a `browser` part's browsers ("Chrome and Edge"), otherwise the type's name ("Taskbar and Start", "Registry values",
+  ...). `scope` as the type table below says.
 - `device_class`: `workstation` (default), `server`, or `all`: which devices of the policies that list it get it.
+- `mode`: `apply` (default), or `report`: devices change nothing and report what differs (agent protocol 16.38). A
+  `report` configuration takes no conflict key from another one and opens no alert.
+- `rollout`: null, or the running pilot (below): `{ stage: "pilot", percent, group_id, group_name, release_hours,
+  started_at, releases_at, hold, everyone_revision, everyone_mode, devices }`, `devices` counted like the row's for the
+  pilot devices alone.
 - `secret_fields`: the secrets the part's type has (`wifi` and `domain_join`: `password`; `vpn`: `psk`); `has_secrets`
   says which are stored. `secrets_needed`: the ones the part's settings use (none for an `open` or enterprise Wi-Fi
   network or a VPN connection that is not L2TP; such a part keeps no secret). `secret_version` rises whenever the
@@ -575,13 +581,13 @@ Row (`GET /rmm/configurations`, and the top of `GET /rmm/configurations/{id}`):
   (`thumbprint`: SHA-1, lowercase hex, as Windows shows it).
 - `settings` for `browser`: each entry of `policies` is `{ name, value, level, browsers? }`. `browsers` (optional) is
   a non-empty subset of the part's `browsers` and limits the entry to those; absent, it applies to all of them.
-  It is for policies whose names differ between browsers (`IncognitoModeAvailability` in Chrome,
-  `InPrivateModeAvailability` in Edge). The name `Recommended` (any case) is refused: it is the browsers' subkey for
-  recommended policies. A name may appear once per browser: `HomepageLocation` for Chrome and again
+  It is for policies one browser alone has (`TorDisabled` in Brave) or whose names differ between browsers
+  (`IncognitoModeAvailability` in Chrome and Brave, `InPrivateModeAvailability` in Edge). The name `Recommended` (any
+  case) is refused: it is the browsers' subkey for recommended policies. A name may appear once per browser: `HomepageLocation` for Chrome and again
   for Edge is two entries, the same name twice for one browser is refused.
 - `devices`: what devices of the technician's clients last reported, each device counted once by its worst part:
-  `failed`, then `waiting` (`waiting_sign_in`, `waiting_secret`, `waiting_download`, `waiting_network`,
-  `waiting_restart`, `removing`, or applied at an older revision), then
+  `failed`, then `differs`, then `waiting` (`waiting_sign_in`, `waiting_secret`, `waiting_download`, `waiting_network`,
+  `waiting_restart`, `in_progress`, `removing`, or applied at an older revision than the device should have), then
   `applied` (at the current revision, warnings included), then `other` (`not_applicable`). Devices that have not
   reported yet, and the server-side states `pending`, `overridden`, and `unsupported`, are not counted here; the
   configuration's devices list shows them.
@@ -589,10 +595,12 @@ Row (`GET /rmm/configurations`, and the top of `GET /rmm/configurations/{id}`):
 | Type | Settings | Scope | Parts |
 |---|---|---|---|
 | `wifi` | Wi-Fi network, 16.2 (secret `password`) | machine | several |
-| `browser` | Chrome and Edge policies, 16.3 | machine | one |
+| `browser` | Chrome, Edge, and Brave policies, 16.3 | machine | one |
+| `firefox` | Firefox policies, 16.36 | machine | one |
 | `taskbar` | Taskbar and Start, 16.4 | user | one |
 | `time` | time zone and NTP, 16.6 | machine | one |
 | `registry` | registry values, 16.7 | `machine` or `user` (`settings.hive`) | several |
+| `group_policy` | Group Policy settings from templates, 16.39 | `machine` or `user` (`settings.hive`) | several |
 | `script` | check-and-fix script, 16.8 | `machine` or `user` (`settings.run_as`) | several |
 | `power` | power plan and timeouts, 16.9 | machine | one |
 | `screen_lock` | screen lock and sign-in, 16.10 | machine | one |
@@ -615,6 +623,8 @@ Row (`GET /rmm/configurations`, and the top of `GET /rmm/configurations/{id}`):
 | `onedrive` | OneDrive folder backup and sign-in, 16.29 | machine | one |
 | `remote_desktop` | Remote Desktop, 16.30 | machine | one |
 | `office` | Office security settings, 16.31 | `user` with a user setting, else `machine` | one |
+| `firewall_profiles` | Windows Firewall kept on, 16.37 | machine | one |
+| `bitlocker` | BitLocker turned on automatically, 16.40 | machine | one |
 
 `wifi` also takes enterprise networks (16.26): `security` `wpa2_enterprise` or `wpa3_enterprise` with `eap`.
 
@@ -702,6 +712,52 @@ In the stage 3 types (from `domain_join` on) the stage 2 rules hold too, and:
   `Security` values of each app it sets, and `Security\ProtectedView` of Word, Excel, and PowerPoint, so other apps'
   values stay open to `registry` parts).
 
+**Group Policy settings.** A `group_policy` part names settings of the imported templates (Policy templates, below):
+
+```json
+{ "hive": "machine", "policies": [
+  { "policy": "Acme.Policies.Client::AutoUpdate", "title": "Update Acme Client automatically", "category": "Acme > Acme Client",
+    "state": "enabled", "options": { "Channel": "Stable", "Hours": 12 },
+    "values": [{ "path": "Software\\Policies\\Acme\\Client", "name": "AutoUpdate", "action": "set", "type": "dword", "data": 1 }] } ] }
+```
+
+- Send `policy` (`<target namespace>::<name>`, case ignored), `state` (`enabled` or `disabled`), and with `enabled` the
+  `options` by element id. While a template defines the setting, the server fills in `title`, `category`, and `values` at
+  each save and ignores the ones sent. Once the template is deleted, it keeps the ones sent, and `values` is required.
+- `options`: `boolean` a boolean; `decimal` and `long_decimal` a number or a string of digits (stored as a string
+  for `long_decimal`); `text` a string; `multi_text` a list of strings; `enum` the `id` of a choice; `list` a list of strings, or of
+  `{ name, value }` when the element is `named`. An option left out takes the template's default. An unknown id is refused.
+- `values` have the shape of 16.7 without `mode`. A value Group Policy deletes is `{ path, name, action: "delete" }`.
+- 1 to 200 settings with at most 500 values together; the same setting or value twice is refused. `skip_admins` only with
+  `hive: "user"`.
+- The values follow every rule of a `registry` part. A setting whose place another section owns is refused with that
+  section's label, and one that sets no value in its state is refused too.
+- Conflict keys are those of the registry values, so a `registry` part and a `group_policy` part can conflict. Agents get
+  the part as a `registry` item, so it needs `config.registry`.
+- Device rows of these parts carry `key_labels` when a key is not simply applied: the setting's title by conflict key
+  (lowercase).
+
+**Pilots.** `rollout: { stage, group_id?, percent?, release_hours? }` in a POST, or in a PATCH that changes the parts or
+the mode, decides who gets the new revision:
+
+- `stage: "all"` (default): every device. In a PATCH during a pilot it also releases the pilot.
+- `stage: "pilot"`: `percent` of the devices (0 to 100; the same devices each time, chosen by a hash of device and
+  configuration), the devices in the group `group_id` when the pilot starts, or both. At least one is needed.
+- The other devices keep the parts and mode of `everyone_revision`; null means they do not have the configuration yet.
+- `release_hours` (1 to 720): released by itself that long after `started_at`, unless a pilot device failed or none has
+  applied it yet. `hold` then says why it waits, and it is released once the reason is gone. Null: only by hand.
+- A PATCH that changes the parts or the mode during a pilot goes to the pilot devices and sets `started_at` to now.
+  Restoring a revision does the same.
+- 400 when a pilot is asked for and nothing would change for devices.
+
+**BitLocker** (`bitlocker` parts, `{ method: "XtsAes128" | "XtsAes256", used_space_only }`). No item is sent to the agent.
+Within a minute of a device's report the server queues the `bitlocker_enable` job of Turning BitLocker on (above) when
+the drive is ready, the policy stores recovery keys, and the device is online; the job's `source` is `policy` and its `source_ref` `configuration:<id>`. Part states:
+`applied` (protected), `in_progress`, `waiting_restart`, `waiting_network` (offline), `failed` (with the prerequisite or
+the job's error), and `not_applicable` (a Windows edition without BitLocker, or a virtual machine without a TPM). After a
+failed job the next one waits 1 hour, then 4, then 24; Retry ends the wait. A suspended drive is resumed with
+`bitlocker_resume` once the device has restarted since, a day has passed, and its recovery key is stored.
+
 **Refused join credentials (cross-device lockout protection).** When a device reports a `domain_join` part (or a
 `device_name` part renaming a joined device with its bundle's join account) with a key whose `reason` is
 `credentials_refused` and the `secret_version` it tried, the server holds that against that version while it is still
@@ -751,18 +807,22 @@ Two parts may not set the same thing (the same SSID, case ignored): 400 names bo
 
 | Method | Path | Notes |
 |---|---|---|
-| GET | `/rmm/configurations` | `q` (name, description), `type` (configurations with a part of that type), `client_id` (available to that client), `state` (`failed`: only those with failing devices), `limit`, `offset`, `sort` (`name`, `type` (the first part's), `updated_at`, `failed`; `-` for descending). |
+| GET | `/rmm/configurations` | `q` (name, description), `type` (configurations with a part of that type), `client_id` (available to that client), `state` (`failed`: only those with failing devices), `mode` (`apply`, `report`), `stage` (`pilot`, `all`), `limit`, `offset`, `sort` (`name`, `type` (the first part's), `updated_at`, `failed`; `-` for descending). |
 | GET | `/rmm/configurations/{id}` | The row plus `used_by: [{ policy_id, policy_name, disabled }]` (policies listing it) and `overrides: [{ device_id, device_name, disabled }]` (device overrides naming it). |
-| POST | `/rmm/configurations` | `{ name*, description?, all_clients, client_ids[], device_class?, parts*, note? }` -> 201 the row. Names are unique (case ignored; 409 otherwise), at most 200 characters. A personal `wifi` part needs `secrets.password`, a `domain_join` part `secrets.password`, an L2TP `vpn` part `secrets.psk`. |
-| PATCH | `/rmm/configurations/{id}` | `name, description, all_clients, client_ids, device_class, parts, note`. Without `parts` the parts stay as they are. A part whose settings no longer use a secret (`wifi` changed to `open` or enterprise, `vpn` no longer L2TP) drops it. Any change to the parts (settings, secrets, a part added, removed, or moved) makes a new `revision`; `note` goes into that revision. Name, description, clients, and device class alone do not. |
+| GET | `/rmm/configuration-templates` | Starting points for a new configuration: `{ items: [{ id, name, description, device_class, notes[], parts: [{ type, label, settings }] }], total }`. A client copies the parts into its own POST. |
+| POST | `/rmm/configurations` | `{ name*, description?, all_clients, client_ids[], device_class?, mode?, parts*, rollout?, note? }` -> 201 the row. Names are unique (case ignored; 409 otherwise), at most 200 characters. A personal `wifi` part needs `secrets.password`, a `domain_join` part `secrets.password`, an L2TP `vpn` part `secrets.psk`. |
+| POST | `/rmm/configurations/{id}/copy` | `{ name }` -> 201 the copy: the same parts, stored secrets, mode, clients, and device class, in no policy. During a pilot the pilot's parts are copied. |
+| POST | `/rmm/configurations/{id}/rollout/release` | Gives the pilot's revision to every device -> the row. 409 when no pilot runs. |
+| POST | `/rmm/configurations/{id}/rollout/undo` | Ends the pilot with what the other devices have, saved as a new revision -> the row. 409 when no pilot runs, or when the other devices have nothing (`everyone_revision` null). |
+| PATCH | `/rmm/configurations/{id}` | `name, description, all_clients, client_ids, device_class, mode, parts, rollout, note`. Without `parts` the parts stay as they are. A part whose settings no longer use a secret (`wifi` changed to `open` or enterprise, `vpn` no longer L2TP) drops it. Any change to the parts (settings, secrets, a part added, removed, or moved) or the `mode` makes a new `revision`; `note` goes into that revision. Name, description, clients, and device class alone do not. |
 | DELETE | `/rmm/configurations/{id}` | 409 `InUse` with `used_by` and `overrides` while a policy or device override names it. 409 `StillRemoving` with `devices` (a count) while devices are still undoing it, since deleting would drop their reports: a device that reports a part of it as `removing`, or that reported it within the last hour and not yet as removed. Devices that have not reported it for 30 days are not waited for. |
-| GET | `/rmm/configurations/{id}/revisions` | `{ items: [{ revision, parts: [{ id, type, label, settings, secret_changed }], secret_changed, note, changed_at, changed_by_name }], total }`, newest first (the newest 20 are kept). Revisions keep no secrets. |
+| GET | `/rmm/configurations/{id}/revisions` | `{ items: [{ revision, mode, parts: [{ id, type, label, settings, secret_changed }], secret_changed, note, changed_at, changed_by_name }], total }`, newest first (the newest 20 are kept). Revisions keep no secrets. |
 | POST | `/rmm/configurations/{id}/revisions/{revision}/restore` | Saves that revision's parts as a new revision -> the row. Parts that still exist keep their stored secrets. A part removed since comes back with a new id; when it needs a secret (a personal `wifi` part, a `domain_join` part, an L2TP `vpn` part), the restore is refused with 400, since revisions keep no secrets: add that part again with its password instead. |
-| GET | `/rmm/configurations/{id}/devices` | `client_id`, `state` (a group of the device's state: `applied`; `waiting` = `pending`, `waiting_sign_in`, `waiting_secret`, `waiting_download`, `waiting_network`, `waiting_restart`, `removing`; `failed`; `other` = `not_applicable`, `overridden`, `unsupported`), `q` (device name), `limit`, `offset`. One row per device: `device_id, device_name, client_id, client_name, online, state, detail, revision, parts[], sources[], agent_supported`. `state` is its worst part's (failed, then waiting, then applied, then the others) and `detail` that part's, after its label when the configuration has several parts; `revision` is the lowest revision a part reported. `parts: [{ part_id, type, label, state, detail, revision, warnings[], keys[], users[], applied_at, checked_at, drift_corrections, last_drift_at, skipped_keys[], overridden_by[], rotation? }]` (`keys[]` may carry `reason: "credentials_refused"`; `rotation` for `admin_password` parts). Lists devices whose effective policy applies it (unreported parts as `pending`; a part skipped entirely as `overridden` with `detail` naming the stronger configuration; too old an agent as `unsupported`) and devices still reporting a part of it (`removing`, also for a part removed from the configuration). `sources`: `[{ kind: "policy", policy_id, policy_name } \| { kind: "device" }]`. |
+| GET | `/rmm/configurations/{id}/devices` | `client_id`, `pilot` (`true`, `false`), `state` (a group of the device's state: `applied`; `differs`; `waiting` = `pending`, `waiting_sign_in`, `waiting_secret`, `waiting_download`, `waiting_network`, `waiting_restart`, `in_progress`, `removing`; `failed`; `other` = `not_applicable`, `overridden`, `unsupported`), `q` (device name), `limit`, `offset`. One row per device: `device_id, device_name, client_id, client_name, online, state, detail, revision, pilot, mode, parts[], sources[], agent_supported`. `state` is its worst part's (failed, then waiting, then applied, then the others) and `detail` that part's, after its label when the configuration has several parts; `revision` is the lowest revision a part reported. `parts: [{ part_id, type, label, state, detail, revision, warnings[], keys[], users[], applied_at, checked_at, drift_corrections, last_drift_at, skipped_keys[], overridden_by[], rotation? }]` (`keys[]` may carry `reason: "credentials_refused"`; `rotation` for `admin_password` parts). Lists devices whose effective policy applies it (unreported parts as `pending`; a part skipped entirely as `overridden` with `detail` naming the stronger configuration; too old an agent as `unsupported`) and devices still reporting a part of it (`removing`, also for a part removed from the configuration). `sources`: `[{ kind: "policy", policy_id, policy_name } \| { kind: "device" }]`. |
 | POST | `/rmm/configurations/{id}/retry` | `{ device_ids[] }` (at most 500; empty = every device of the configuration in the technician's clients with a failing part) -> `{ sent, skipped: [{ device_id, device_name, reason }] }`. Sends `configurations_retry` naming the configuration's part ids to online agents. |
 | POST | `/rmm/configurations/{id}/policies` | `{ policy_id }`: appends the configuration to the policy's `configurations` list (item `id` `cfg-<configuration id>`, the same in every policy, so a stronger policy can cancel it with that `id` and `disabled: true`) -> `{ used_by }`. 409 when the policy already lists it (an item with `disabled: true` is switched back on instead). |
 | DELETE | `/rmm/configurations/{id}/policies/{policy_id}` | Removes the policy's items naming it -> `{ used_by }`. |
-| GET | `/rmm/devices/{id}/configurations` | `{ supported, items: [{ configuration_id, name, state, detail, revision, current_revision, sources[], parts[] }], reported_at }`: one item per configuration the device's policy applies or its agent still reports, `state` and `detail` its worst part's, `parts` as in the devices list above (`overridden_by: [{ key, configuration_id, part_id, name }]`). `supported` is false for an agent without the capability. |
+| GET | `/rmm/devices/{id}/configurations` | `{ supported, items: [{ configuration_id, name, state, detail, revision, current_revision, pilot, mode, sources[], parts[] }], reported_at }`: one item per configuration the device's policy applies or its agent still reports, `state` and `detail` its worst part's, `parts` as in the devices list above (`overridden_by: [{ key, configuration_id, part_id, name }]`). `supported` is false for an agent without the capability. |
 
 **Policies.** A policy applies whole configurations with `configurations: [{ id, configuration_id, disabled? }]`,
 merged by `id` like `files`: a stronger level lists the same `id` with `disabled: true` to cancel one. Device overrides
@@ -783,9 +843,48 @@ when a part of a configuration on it has been `failed` for an hour without a bre
 configurations and follow while it is open; it resolves when nothing has been failing for an hour.
 
 **Audit:** `configuration` records for create, update (what changed, per part; secrets only as "password changed"),
-delete, restore, `add_to_policy`, `remove_from_policy`, and `retry`. Each secret sent to a device is recorded in that
+delete, restore, `copy`, `release` and `undo_pilot`, `add_to_policy`, `remove_from_policy`, and `retry`. Each secret sent to a device is recorded in that
 device's activity. Local administrator passwords: `admin_password` records for `escrow`, `view_secret`, and `delete`,
 and `device` records for `rotate_password`.
+
+### Policy templates
+
+Administrative templates (`.admx` files with their `.adml` texts) that `group_policy` parts pick settings from. The server
+keeps the files compressed in the database and their settings in memory. Reading needs `devices.view`; importing and
+deleting need an administrator and are audited (`policy_template`: `import`, `delete`).
+
+| Method | Path | Notes |
+|---|---|---|
+| GET | `/rmm/policy-templates` | `q` (file name, namespace), `sort` (`file_name`, `settings`, `imported_at`; `-` for descending), `limit`, `offset` -> `{ items: [{ id, file_name, namespace, language, size, settings, problems: [{ policy, reason }], imported_at, imported_by_name, used_by_count }], total, settings }`. `settings` of a row: how many it defines; at the top: of all files. `problems`: settings that cannot be used, with the reason. `used_by_count`: configurations that use its settings. |
+| POST | `/rmm/policy-templates` | Multipart: `.admx` and `.adml` files, or a `.zip` of a PolicyDefinitions folder with its language folders -> 201 `{ imported: [{ id, file_name, settings, problems, replaced }], refused: [{ file_name, reason }], settings }`. A template with the same file name or namespace is replaced. An `.adml` file alone replaces the texts of a template imported before. Texts are taken in `en-US` when there, otherwise the first language found. Other files in a `.zip` are not read. 400 with the reasons when nothing could be imported. |
+| DELETE | `/rmm/policy-templates/{id}` | `{ ok: true }`. Configurations keep the settings and values they have. |
+| GET | `/rmm/policy-templates/settings` | Search: `q` (every word, in the name, category, explanation, or registry value names; matches in the name first), `class` (`machine` or `user`), `category` (a path such as `Acme > Acme Client`, with everything under it), `limit` (default 50, at most 200), `offset` -> `{ items: [{ policy, title, class, category, supported_on, refused }], total, categories: [{ category, name, count }], settings }`. `class` of an item: `machine`, `user`, or `both`. `refused`: `{ machine?: { type, reason }, user?: { type, reason } }`, why a part of that hive cannot use the setting (`type`: the part type that owns its place, or `""`). `categories`: the next level under `category`, with the matches in each. `settings`: how many all templates define, 0 when none is imported. |
+| GET | `/rmm/policy-templates/setting` | `policy` -> the setting: the search row's fields plus `explain`, `needs_extension` (Windows applies it through a Group Policy component, not from the registry alone), `key`, `value_name`, `enabled_value`, `disabled_value`, `enabled_list`, `disabled_list`, `options: [{ id, kind, label, key, value_name, required, default, ... }]`, and `layout: [{ option } \| { text }]`, the template's order of options and texts. 404 when no template defines it. |
+
+Limits of one upload: 64 MB, 8 MB for each file and 128 MB in all once uncompressed, 1,000 `.admx` files, and 20,000 entries
+in a `.zip`. The server keeps at most 2,000 templates.
+
+## Compliance
+
+Whether each approved Windows device meets the security requirements, worked out from what its agent already reported.
+Reading needs `devices.view`, limited to the technician's clients.
+
+Checks: `encryption`, `firewall`, `antivirus`, `updates`, `windows` (Microsoft still sends updates for the version), and
+`configurations`. States of a check: `pass`, `fail`, `unknown` (not reported, or the device was not online within
+`stale_days`), `excepted` (it fails or is unknown, and a technician excused the device), and `not_applicable`. A device is `fail`
+when any counted check fails, otherwise `unknown` when any counted check is unknown, otherwise `pass`.
+
+| Method | Path | Notes |
+|---|---|---|
+| GET | `/rmm/compliance/summary` | `client_id` -> `{ devices: { total, pass, fail, unknown }, checks: [{ id, label, requirement, counted, pass, fail, unknown, excepted, not_applicable }], settings }`. |
+| GET | `/rmm/compliance/devices` | `client_id`, `state`, `check` (then `state` is that check's), `q` (device, client), `limit`, `offset`. Row: `device_id, device_name, client_id, client_name, device_type, role, os_name, online, last_seen_at, state, checks: { <id>: { state, detail, fix } }, exceptions: { <id>: { reason, until, created_by_name, created_at } }`. |
+| GET | `/rmm/devices/{id}/compliance` | `{ checked, state, checks: [{ id, label, requirement, counted, state, detail, fix, exception }] }`. `checked` is false for a device the checks are not for (not approved, or not Windows). |
+| PUT | `/rmm/devices/{id}/compliance/{check}/exception` | `{ reason*, until? }` (`until`: the last day it counts, `YYYY-MM-DD`) excuses the device from the check -> as the GET. **Manage devices**; audited. |
+| DELETE | `/rmm/devices/{id}/compliance/{check}/exception` | Ends the exception -> as the GET. **Manage devices**; audited. |
+| GET | `/rmm/compliance/settings` | `{ settings, defaults, checks }`; `settings`: `{ checks: { <id>: bool }, encryption_for: laptops \| workstations \| all, update_days, signature_days, stale_days }`. |
+| PUT | `/rmm/compliance/settings` | Admin. The fields of `settings`; one left out keeps its value. At least one check must count. |
+
+The report `compliance` (`docs/api/reports.md`) prints the same results.
 
 ## Custom fields
 

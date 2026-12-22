@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<policyDefinitionResources revision="1.0" schemaVersion="1.0" xmlns="http://schemas.microsoft.com/GroupPolicy/2006/07/PolicyDefinitions">
+  <displayName>Base</displayName>
+  <description>Shared names of the example templates</description>
+  <resources>
+    <stringTable>
+      <string id="SupportedAny">At least Example 1.0</string>
+      <string id="Example">Example Software</string>
+      <string id="Tools">Tools</string>
+    </stringTable>
+  </resources>
+</policyDefinitionResources>

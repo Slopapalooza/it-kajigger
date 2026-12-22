@@ -4,25 +4,32 @@
 //! Everything here is synchronous and reaches Windows only through [`System`], so tests run it against a fake
 //! machine. A pass runs on a blocking thread; asking the server for a secret blocks it for at most 30 seconds.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
+use std::sync::Arc;
 
 use serde_json::{json, Value};
 
 use kajigger_common::configs::{
-    wifi_password_ok, BrowserSettings, ConfigBody, ConfigItem, ItemReport, ItemState, KeyReport, PolicyLevel,
-    PolicyValue, SecretText, TaskbarMode, TaskbarSetting, TaskbarSettings, UserReport, WifiSettings,
-    MAX_DETAIL_CHARS, MAX_REPORT_KEYS, MAX_REPORT_USERS, MAX_WARNINGS, MAX_WARNING_CHARS,
+    wifi_password_ok, BrowserSettings, ConfigBody, ConfigItem, FirefoxSettings, ItemReport, ItemState, KeyReport,
+    PolicyLevel, PolicyValue, RegValueData, ScriptSettings, SecretText, TaskbarMode, TaskbarSetting, TaskbarSettings,
+    UserReport, WifiSettings, FIREFOX_POLICY_KEY, MAX_DETAIL_CHARS, MAX_REPORT_KEYS, MAX_REPORT_USERS, MAX_WARNINGS,
+    MAX_WARNING_CHARS, MODE_REPORT,
 };
 
 use super::desires::{self, Files};
 use kajigger_common::protocol::Severity;
 use kajigger_common::validate::clean_text;
 
-use super::ledger::{Backoff, DriftMark, ItemMeta, Ledger, NtpCheck, PlaceRecord, Prior, ValueRecord, WifiRecord, Written};
+use super::ledger::{
+    Backoff, DriftMark, ItemMeta, Ledger, NtpCheck, PlaceRecord, Prior, ScriptRecord, ValueRecord, WifiRecord, Written,
+};
 use super::sys::{is_jit_account, Checked, Hive, Place, RegData, System, WlanError, CLASSES_SUFFIX, DEFAULT_MOUNT, USER_KEYS};
 use super::wifi;
 
+mod firewall_profiles;
+mod report;
 mod stage3;
 #[allow(unused_imports)]
 pub use stage3::{blocks_agent, generate_password, restart_due, rule_name, verify_self_signed};
@@ -40,7 +47,7 @@ pub const WIFI_BACKOFF_MAX: i64 = 6 * 3600;
 pub const WINDOWS_11_BUILD: u32 = 22000;
 
 /// The browser warning of 16.3.
-pub const NOT_JOINED_WARNING: &str = "This device is not domain-joined or managed, so Chrome and Edge ignore some \
+pub const NOT_JOINED_WARNING: &str = "This device is not domain-joined or managed, so Chrome, Edge, and Brave ignore some \
      policies here (for example the homepage and startup pages).";
 
 /// Why a secret could not be had.
@@ -126,6 +133,35 @@ pub struct TrayResult {
     pub error: Option<String>,
 }
 
+/// The lockdown (4.1), as the part that keeps Windows Firewall on sees it (16.37).
+pub trait Isolation: Send + Sync {
+    /// Runs `f` unless the device is isolated, and lets nothing isolate or release it meanwhile. `false` when it is
+    /// isolated and `f` did not run.
+    fn while_released(&self, f: &mut dyn FnMut()) -> bool;
+}
+
+/// The device's [`Isolation`]; the default is a device that is never isolated.
+#[derive(Clone, Default)]
+pub struct IsolationGate(pub Option<Arc<dyn Isolation>>);
+
+impl IsolationGate {
+    fn while_released(&self, f: &mut dyn FnMut()) -> bool {
+        match &self.0 {
+            Some(gate) => gate.while_released(f),
+            None => {
+                f();
+                true
+            }
+        }
+    }
+}
+
+impl std::fmt::Debug for IsolationGate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "IsolationGate({})", self.0.is_some())
+    }
+}
+
 /// What a pass gets besides the items: the state of library images (16.11) and finished check-and-fix runs (16.8).
 #[derive(Debug, Default)]
 pub struct Inputs {
@@ -147,6 +183,8 @@ pub struct Inputs {
     pub remote_udp: Vec<std::net::SocketAddr>,
     /// The agent's own executable.
     pub agent_exe: String,
+    /// Whether the device is isolated, asked when the firewall's profiles are due (16.37).
+    pub isolation: IsolationGate,
 }
 
 /// A check-and-fix run that ended (16.8).
@@ -163,6 +201,8 @@ pub struct ScriptResult {
     /// The fix ran and the verification passed.
     pub fixed: bool,
     pub at: i64,
+    /// It ran for a report-only item (16.38): the check alone.
+    pub report: bool,
 }
 
 /// A check-and-fix run the pass found due.
@@ -175,6 +215,8 @@ pub struct ScriptJob {
     /// The user's session (`run_as: "user"`).
     pub session: Option<u32>,
     pub settings: kajigger_common::configs::ScriptSettings,
+    /// For a report-only item (16.38): the check runs, the fix never does.
+    pub report: bool,
 }
 
 /// A check is due this long before its period ends, so an hourly pass that runs a little early does not skip it.
@@ -269,8 +311,33 @@ struct Done {
 }
 
 /// Runs one pass. `now` is in Unix seconds. The permit shows the agent is not in safe mode.
+///
+/// Report-only items (16.38) are left out of the part that changes the device, as if they were not listed: what the
+/// ledger holds for them is undone there. They are then compared by [`report`], which cannot write.
 #[allow(clippy::too_many_arguments)]
 pub fn run(
+    permit: &crate::safety::SystemChange,
+    sys: &dyn System,
+    ledger: &mut Ledger,
+    persist: Persist<'_>,
+    items: &[ConfigItem],
+    secrets: &dyn Secrets,
+    inputs: &Inputs,
+    now: i64,
+) -> Outcome {
+    let applied: Cow<'_, [ConfigItem]> = if items.iter().any(|i| i.report) {
+        Cow::Owned(items.iter().filter(|i| !i.report).cloned().collect())
+    } else {
+        Cow::Borrowed(items)
+    };
+    let mut outcome = enforce(permit, sys, ledger, &mut *persist, &applied, secrets, inputs, now);
+    report::run(sys, ledger, persist, items, inputs, now, &mut outcome);
+    outcome
+}
+
+/// The part of a pass that changes the device; `items` holds no report-only item.
+#[allow(clippy::too_many_arguments)]
+fn enforce(
     _permit: &crate::safety::SystemChange,
     sys: &dyn System,
     ledger: &mut Ledger,
@@ -311,6 +378,7 @@ pub fn run(
     pass.local_groups(items);
     pass.firewall(items, inputs);
     pass.rdp_firewall(items);
+    pass.firewall_profiles(items, inputs);
     pass.printers(items);
     let later = pass.machine(items);
     pass.users(items, inputs);
@@ -550,10 +618,7 @@ impl Pass<'_> {
     }
 
     fn read(&self, hive: &Hive, path: &str, name: Option<&str>) -> io::Result<CurrentValue> {
-        Ok(match name {
-            Some(n) => CurrentValue::Value(self.reg.get(hive, path, n)?),
-            None => CurrentValue::List(self.reg.list(hive, path)?),
-        })
+        read_value(&self.reg, hive, path, name)
     }
 
     fn holds(current: &CurrentValue, want: &Written) -> bool {
@@ -610,6 +675,9 @@ impl Pass<'_> {
             (Prior::Absent, None) => {
                 self.reg.replace_values(hive, &record.path, &[])?;
                 self.reg.delete_key_if_empty(hive, &record.path)?;
+                if let Some((above, _)) = record.path.rsplit_once('\\') {
+                    self.prune(hive, above, record.prune)?;
+                }
             }
             (Prior::List { values }, None) => self.reg.replace_values(hive, &record.path, values)?,
             (Prior::Unrestorable, Some(n)) => self.reg.delete(hive, &record.path, n)?,
@@ -1116,19 +1184,8 @@ impl Pass<'_> {
         }
 
         for (item, w) in wanted {
-            let (state, detail) = match &interfaces {
-                Err(WlanError::ServiceNotRunning) => (
-                    ItemState::NotApplicable,
-                    "the WLAN AutoConfig service is not running".to_string(),
-                ),
-                Err(WlanError::NotInstalled) => (
-                    ItemState::NotApplicable,
-                    "Windows has no Wi-Fi support installed on this device".to_string(),
-                ),
-                Err(WlanError::Other(e)) => (ItemState::Failed, format!("Wi-Fi cannot be used: {e}")),
-                Ok(list) if list.is_empty() => {
-                    (ItemState::NotApplicable, "this device has no wireless network adapter".to_string())
-                }
+            let (state, detail) = match wifi_adapters(&interfaces) {
+                Err(no_wifi) => no_wifi,
                 Ok(list) => match self.enterprise_check(w) {
                     Some(not_here) => not_here,
                     None => {
@@ -1144,11 +1201,8 @@ impl Pass<'_> {
     /// Why an enterprise network (16.26) cannot be set here, if it cannot.
     fn enterprise_check(&self, w: &WifiSettings) -> Option<(ItemState, String)> {
         let e = w.eap.as_ref()?;
-        if w.security == kajigger_common::configs::WifiSecurity::Wpa3Enterprise && self.sys.windows_build() < WINDOWS_11_BUILD {
-            return Some((ItemState::NotApplicable, "WPA3-Enterprise needs Windows 11".into()));
-        }
-        if e.authentication == kajigger_common::configs::EapAuth::Machine && !self.sys.ad_joined() {
-            return Some((ItemState::NotApplicable, "machine authentication needs a domain-joined device".into()));
+        if let Some(why) = enterprise_not_here(self.sys, w) {
+            return Some((ItemState::NotApplicable, why.into()));
         }
         for t in &e.trusted_roots {
             match self.sys.cert_has(kajigger_common::configs::CertStore::Root, t) {
@@ -1439,15 +1493,7 @@ impl Pass<'_> {
     fn users(&mut self, items: &[ConfigItem], inputs: &Inputs) {
         let user_items: Vec<&ConfigItem> = items
             .iter()
-            .filter(|i| {
-                matches!(
-                    &i.body,
-                    Ok(ConfigBody::Taskbar(_)) | Ok(ConfigBody::Explorer(_)) | Ok(ConfigBody::MappedDrives(_))
-                ) || matches!(&i.body, Ok(ConfigBody::Registry(r)) if r.user)
-                    || matches!(&i.body, Ok(ConfigBody::Wallpaper(w)) if w.desktop.is_some())
-                    || matches!(&i.body, Ok(ConfigBody::Office(o)) if o.user())
-                    || matches!(&i.body, Ok(ConfigBody::Printers(p)) if p.default_printer.is_some())
-            })
+            .filter(|i| has_user_part(i))
             .collect();
         // Drives a tray could not connect at the last pass (16.23).
         for r in inputs.tray_results.iter().filter(|r| r.key.starts_with("drive:")) {
@@ -1472,15 +1518,9 @@ impl Pass<'_> {
         };
         let profiles: Vec<_> = profiles.into_iter().filter(|p| !is_jit_account(&p.account)).collect();
         let build = self.sys.windows_build();
-        if build < WINDOWS_11_BUILD {
-            for item in &user_items {
-                if let Ok(ConfigBody::Taskbar(t)) = &item.body {
-                    if t.values.iter().any(|v| v.setting == TaskbarSetting::StartAlignment) {
-                        self.status(item.id)
-                            .warnings
-                            .push("Start alignment needs Windows 11; it does not apply on this device.".into());
-                    }
-                }
+        for item in &user_items {
+            if let Some(w) = start_alignment_warning(item, build) {
+                self.status(item.id).warnings.push(w.into());
             }
         }
 
@@ -1699,24 +1739,9 @@ impl Pass<'_> {
 
     fn scripts(&mut self, items: &[ConfigItem], inputs: &Inputs) {
         // Runs that ended: their state, and a fix after the first run of a revision counts as drift.
-        for r in &inputs.script_results {
+        for r in inputs.script_results.iter().filter(|r| !r.report) {
             let Some(item) = items.iter().find(|i| i.id == r.item_id && i.revision == r.revision) else { continue };
-            let record = self.ledger.scripts.entry(item.id).or_default();
-            if record.revision != r.revision {
-                record.revision = r.revision;
-                record.scopes.clear();
-            }
-            let first = !record.scopes.contains_key(&r.scope);
-            record.scopes.insert(
-                r.scope.clone(),
-                super::ledger::ScriptScope {
-                    account: r.account.clone(),
-                    last_run: r.at,
-                    state: r.state,
-                    detail: r.detail.clone(),
-                    session: r.session,
-                },
-            );
+            let first = keep_result(self.ledger.scripts.entry(item.id).or_default(), r);
             if r.fixed && !first {
                 self.drifted(item.id, &format!("script:{}", item.id), &r.scope, items);
             }
@@ -1728,84 +1753,18 @@ impl Pass<'_> {
             .collect();
         self.ledger.scripts.retain(|id, _| wanted.contains(id));
 
-        let signed_in = self.sys.signed_in();
         for item in items {
             let Ok(ConfigBody::Script(s)) = &item.body else { continue };
-            let record = self.ledger.scripts.get(&item.id).filter(|r| r.revision == item.revision).cloned();
-            let period = if s.daily { 24 * 3600 } else { 3600 } - SCRIPT_SLACK;
-            let due = |scope: &str, session: Option<u32>| -> bool {
-                match record.as_ref().and_then(|r| r.scopes.get(scope)) {
-                    None => true,
-                    Some(_) if inputs.retry_scripts => true,
-                    Some(sc) => {
-                        session.is_some_and(|n| n != sc.session) || self.now - sc.last_run >= period
-                    }
-                }
-            };
-            let mut jobs = Vec::new();
-            if !s.user {
-                if due("", None) {
-                    jobs.push(("".to_string(), "SYSTEM".to_string(), None));
-                }
-                match record.as_ref().and_then(|r| r.scopes.get("")) {
-                    Some(sc) => {
-                        self.status(item.id)
-                            .keys
-                            .insert(format!("script:{}", item.id), (sc.state, sc.detail.clone()));
-                    }
-                    None => {
-                        self.unreported.insert(item.id);
-                    }
-                }
-            } else {
-                let profiles = match self.sys.profiles() {
-                    Ok(p) => p,
-                    Err(e) => {
-                        self.status(item.id).explicit =
-                            Some((ItemState::Failed, format!("the user profiles cannot be read: {}", short(&e))));
-                        continue;
-                    }
-                };
-                let mut users = BTreeMap::new();
-                for p in profiles.iter().filter(|p| !is_jit_account(&p.account)) {
-                    if s.skip_admins && self.sys.is_admin(&p.sid) {
-                        continue;
-                    }
-                    let session = signed_in.iter().find(|(_, sid)| *sid == p.sid).map(|(n, _)| *n);
-                    if let Some(n) = session {
-                        if due(&p.sid, Some(n)) {
-                            jobs.push((p.sid.clone(), p.account.clone(), Some(n)));
-                        }
-                    }
-                    match record.as_ref().and_then(|r| r.scopes.get(&p.sid)) {
-                        Some(sc) => {
-                            users.insert(p.sid.clone(), (p.account.clone(), sc.state, sc.detail.clone()));
-                        }
-                        None if session.is_none() => {
-                            users.insert(p.sid.clone(), (p.account.clone(), ItemState::WaitingSignIn, String::new()));
-                        }
-                        // Signed in, not run yet: left out until it has.
-                        None => {}
-                    }
-                }
-                if profiles.is_empty() {
-                    self.status(item.id).explicit = Some((ItemState::NotApplicable, "no user profiles yet".into()));
-                } else if users.is_empty() {
-                    self.unreported.insert(item.id);
-                } else {
-                    self.status(item.id).users = users;
-                }
+            let record = self.ledger.scripts.get(&item.id).cloned();
+            let plan = script_plan(self.sys, item, s, record.as_ref(), inputs.retry_scripts, self.now);
+            if !plan.known {
+                self.unreported.insert(item.id);
             }
-            for (scope, account, session) in jobs {
-                self.outcome.scripts_due.push(ScriptJob {
-                    item_id: item.id,
-                    revision: item.revision,
-                    scope,
-                    account,
-                    session,
-                    settings: s.clone(),
-                });
-            }
+            let status = self.status(item.id);
+            status.explicit = plan.explicit.or(status.explicit.take());
+            status.keys.extend(plan.key.map(|k| (format!("script:{}", item.id), k)));
+            status.users.extend(plan.users);
+            self.outcome.scripts_due.extend(plan.jobs);
         }
         let _ = self.save();
     }
@@ -1856,45 +1815,16 @@ impl Pass<'_> {
                     });
                 }
             }
-            keys.truncate(MAX_REPORT_KEYS);
-            let users: Vec<UserReport> = status
-                .users
-                .iter()
-                .take(MAX_REPORT_USERS)
-                .map(|(sid, (account, state, detail))| UserReport {
-                    sid: sid.clone(),
-                    account: clean_text(account, 256, false),
-                    state: *state,
-                    detail: clean_text(detail, MAX_DETAIL_CHARS, false),
-                })
-                .collect();
-
-            let (state, detail) = match &status.explicit {
-                Some((s, d)) => (*s, d.clone()),
-                None => {
-                    let parts: Vec<ItemState> = keys
-                        .iter()
-                        .map(|k| k.state)
-                        .chain(status.users.values().map(|u| u.1))
-                        .collect();
-                    match ItemState::worst(parts) {
-                        None if status.no_users => (ItemState::Applied, "No user profiles yet".to_string()),
-                        None => (ItemState::Applied, String::new()),
-                        Some(s) => (s, item_detail(s, &keys, &status.users)),
-                    }
-                }
-            };
+            let users = user_reports(&status.users);
+            let (state, detail) = overall(&status, &keys);
+            cap_keys(&mut keys);
             let mut warnings = status.warnings.clone();
             for k in &contested {
                 warnings.push(format!(
                     "Something else keeps changing {k} (Group Policy, for example); the agent sets it again at each hourly check."
                 ));
             }
-            let warnings: Vec<String> = warnings
-                .iter()
-                .take(MAX_WARNINGS)
-                .map(|w| clean_text(w, MAX_WARNING_CHARS, false))
-                .collect();
+            let warnings = cap_warnings(&warnings);
             let detail = clean_text(&detail, MAX_DETAIL_CHARS, false);
 
             let meta = self.ledger.items.entry(item.id).or_default();
@@ -1957,6 +1887,7 @@ impl Pass<'_> {
                 drift_corrections: meta.drift_corrections,
                 last_drift_at: meta.last_drift_at.clone(),
                 rotation: status.rotation.clone(),
+                mode: None,
             };
             meta.last_report = Some(report.clone());
             self.outcome.reports.push(report);
@@ -2016,6 +1947,7 @@ impl Pass<'_> {
                     drift_corrections: meta.drift_corrections,
                     last_drift_at: meta.last_drift_at.clone(),
                     rotation: None,
+                    mode: None,
                 };
                 meta.last_state = Some(state);
                 meta.last_report = Some(report.clone());
@@ -2041,6 +1973,187 @@ impl Pass<'_> {
 enum CurrentValue {
     Value(Option<RegData>),
     List(Option<Vec<(String, RegData)>>),
+}
+
+/// The wireless adapters, or the state of every Wi-Fi network when there is nothing to set them on.
+fn wifi_adapters(interfaces: &Result<Vec<String>, WlanError>) -> Result<&[String], (ItemState, String)> {
+    let not_here = |why: &str| Err((ItemState::NotApplicable, why.to_string()));
+    match interfaces {
+        Err(WlanError::ServiceNotRunning) => not_here("the WLAN AutoConfig service is not running"),
+        Err(WlanError::NotInstalled) => not_here("Windows has no Wi-Fi support installed on this device"),
+        Err(WlanError::Other(e)) => Err((ItemState::Failed, format!("Wi-Fi cannot be used: {e}"))),
+        Ok(list) if list.is_empty() => not_here("this device has no wireless network adapter"),
+        Ok(list) => Ok(list),
+    }
+}
+
+/// Why an enterprise network (16.26) does not apply to this device, if it does not.
+fn enterprise_not_here(sys: &dyn System, w: &WifiSettings) -> Option<&'static str> {
+    let e = w.eap.as_ref()?;
+    if w.security == kajigger_common::configs::WifiSecurity::Wpa3Enterprise && sys.windows_build() < WINDOWS_11_BUILD {
+        return Some("WPA3-Enterprise needs Windows 11");
+    }
+    (e.authentication == kajigger_common::configs::EapAuth::Machine && !sys.ad_joined())
+        .then_some("machine authentication needs a domain-joined device")
+}
+
+fn read_value(reg: &Checked<'_>, hive: &Hive, path: &str, name: Option<&str>) -> io::Result<CurrentValue> {
+    Ok(match name {
+        Some(n) => CurrentValue::Value(reg.get(hive, path, n)?),
+        None => CurrentValue::List(reg.list(hive, path)?),
+    })
+}
+
+/// Whether an item sets something in user profiles (besides the user scope of a check-and-fix part).
+fn has_user_part(item: &ConfigItem) -> bool {
+    match &item.body {
+        Ok(ConfigBody::Taskbar(_) | ConfigBody::Explorer(_) | ConfigBody::MappedDrives(_)) => true,
+        Ok(ConfigBody::Registry(r)) => r.user,
+        Ok(ConfigBody::Wallpaper(w)) => w.desktop.is_some(),
+        Ok(ConfigBody::Office(o)) => o.user(),
+        Ok(ConfigBody::Printers(p)) => p.default_printer.is_some(),
+        _ => false,
+    }
+}
+
+fn start_alignment_warning(item: &ConfigItem, build: u32) -> Option<&'static str> {
+    let Ok(ConfigBody::Taskbar(t)) = &item.body else { return None };
+    (build < WINDOWS_11_BUILD && t.values.iter().any(|v| v.setting == TaskbarSetting::StartAlignment))
+        .then_some("Start alignment needs Windows 11; it does not apply on this device.")
+}
+
+/// Keeps the result of a check-and-fix run; `true` for the first of its scope at this revision.
+fn keep_result(record: &mut ScriptRecord, r: &ScriptResult) -> bool {
+    if record.revision != r.revision {
+        record.revision = r.revision;
+        record.scopes.clear();
+    }
+    let scope = super::ledger::ScriptScope {
+        account: r.account.clone(),
+        last_run: r.at,
+        state: r.state,
+        detail: r.detail.clone(),
+        session: r.session,
+    };
+    record.scopes.insert(r.scope.clone(), scope).is_none()
+}
+
+/// What a check-and-fix part (16.8) has found so far, and the runs that are due.
+struct ScriptPlan {
+    explicit: Option<(ItemState, String)>,
+    /// Its key's state, for a part that runs as SYSTEM.
+    key: Option<(ItemState, String)>,
+    users: BTreeMap<String, (String, ItemState, String)>,
+    /// `false` until it ran once at this revision: the item is left out of the report.
+    known: bool,
+    jobs: Vec<ScriptJob>,
+}
+
+fn script_plan(
+    sys: &dyn System,
+    item: &ConfigItem,
+    s: &ScriptSettings,
+    record: Option<&ScriptRecord>,
+    retry: bool,
+    now: i64,
+) -> ScriptPlan {
+    let mut plan = ScriptPlan { explicit: None, key: None, users: BTreeMap::new(), known: true, jobs: Vec::new() };
+    let scope_of = |scope: &str| record.filter(|r| r.revision == item.revision).and_then(|r| r.scopes.get(scope));
+    let period = if s.daily { 24 * 3600 } else { 3600 } - SCRIPT_SLACK;
+    let due = |scope: &str, session: Option<u32>| match scope_of(scope) {
+        None => true,
+        Some(sc) => retry || session.is_some_and(|n| n != sc.session) || now - sc.last_run >= period,
+    };
+    let job = |scope: &str, account: &str, session: Option<u32>| ScriptJob {
+        item_id: item.id,
+        revision: item.revision,
+        scope: scope.to_string(),
+        account: account.to_string(),
+        session,
+        // A report-only item's fix never leaves the engine (16.38).
+        settings: ScriptSettings { fix: s.fix.clone().filter(|_| !item.report), ..s.clone() },
+        report: item.report,
+    };
+    if !s.user {
+        if due("", None) {
+            plan.jobs.push(job("", "SYSTEM", None));
+        }
+        plan.key = scope_of("").map(|sc| (sc.state, sc.detail.clone()));
+        plan.known = plan.key.is_some();
+        return plan;
+    }
+    let profiles = match sys.profiles() {
+        Ok(p) => p,
+        Err(e) => {
+            plan.explicit = Some((ItemState::Failed, format!("the user profiles cannot be read: {}", short(&e))));
+            return plan;
+        }
+    };
+    let signed_in = sys.signed_in();
+    for p in profiles.iter().filter(|p| !is_jit_account(&p.account)) {
+        if s.skip_admins && sys.is_admin(&p.sid) {
+            continue;
+        }
+        let session = signed_in.iter().find(|(_, sid)| *sid == p.sid).map(|(n, _)| *n);
+        if session.is_some() && due(&p.sid, session) {
+            plan.jobs.push(job(&p.sid, &p.account, session));
+        }
+        match scope_of(&p.sid) {
+            Some(sc) => {
+                plan.users.insert(p.sid.clone(), (p.account.clone(), sc.state, sc.detail.clone()));
+            }
+            None if session.is_none() => {
+                plan.users.insert(p.sid.clone(), (p.account.clone(), ItemState::WaitingSignIn, String::new()));
+            }
+            // Signed in, not run yet: left out until it has.
+            None => {}
+        }
+    }
+    if profiles.is_empty() {
+        plan.explicit = Some((ItemState::NotApplicable, "no user profiles yet".into()));
+    } else {
+        plan.known = !plan.users.is_empty();
+    }
+    plan
+}
+
+/// The users of a report (16.34).
+fn user_reports(users: &BTreeMap<String, (String, ItemState, String)>) -> Vec<UserReport> {
+    users
+        .iter()
+        .take(MAX_REPORT_USERS)
+        .map(|(sid, (account, state, detail))| UserReport {
+            sid: sid.clone(),
+            account: clean_text(account, 256, false),
+            state: *state,
+            detail: clean_text(detail, MAX_DETAIL_CHARS, false),
+        })
+        .collect()
+}
+
+/// An item's state and detail, from all of its keys and users.
+fn overall(status: &Status, keys: &[KeyReport]) -> (ItemState, String) {
+    if let Some((s, d)) = &status.explicit {
+        return (*s, d.clone());
+    }
+    let parts = keys.iter().map(|k| k.state).chain(status.users.values().map(|u| u.1));
+    match ItemState::worst(parts) {
+        None if status.no_users => (ItemState::Applied, "No user profiles yet".to_string()),
+        None => (ItemState::Applied, String::new()),
+        Some(s) => (s, item_detail(s, keys, &status.users)),
+    }
+}
+
+/// A report lists at most [`MAX_REPORT_KEYS`] keys, and a `registry` part may have more (16.7, 16.34): the worst stay.
+fn cap_keys(keys: &mut Vec<KeyReport>) {
+    if keys.len() > MAX_REPORT_KEYS {
+        keys.sort_by_key(|k| k.state);
+        keys.truncate(MAX_REPORT_KEYS);
+    }
+}
+
+fn cap_warnings(warnings: &[String]) -> Vec<String> {
+    warnings.iter().take(MAX_WARNINGS).map(|w| clean_text(w, MAX_WARNING_CHARS, false)).collect()
 }
 
 fn item_detail(
@@ -2106,6 +2219,52 @@ fn not_here(p: &Place) -> String {
     }
 }
 
+/// Where a policy goes and what is written there: a list is a key of its own named after the policy, anything else one
+/// value of `base`. `prune` keys from `base` upward go with the policy when that leaves them empty.
+fn policy_desire(owner: i64, key: String, base: String, name: &str, value: &PolicyValue, prune: u8) -> Desire {
+    let one = |data| Written::Value { data };
+    let want = match value {
+        PolicyValue::Text(t) => one(RegData::Sz(t.clone())),
+        PolicyValue::Number(n) => one(RegData::Dword(*n)),
+        PolicyValue::Bool(v) => one(RegData::Dword(u32::from(*v))),
+        PolicyValue::Json(t) => one(super::desires::reg_data(&RegValueData::MultiSz(vec![t.clone()]))),
+        PolicyValue::List(items) => Written::List { items: items.clone() },
+    };
+    let (path, name) = match want {
+        Written::List { .. } => (format!(r"{base}\{name}"), None),
+        _ => (base, Some(name.to_string())),
+    };
+    Desire {
+        owner,
+        key,
+        path,
+        name,
+        want,
+        once: false,
+        keep: false,
+        restart: false,
+        prune,
+    }
+}
+
+/// The values a Firefox item wants, in `HKLM` (16.36): the levels of a policy's name are keys, its last one the value.
+pub fn firefox_desires(item: &ConfigItem, f: &FirefoxSettings) -> Vec<Desire> {
+    let mut out = Vec::new();
+    for p in &f.policies {
+        let key = p.key();
+        if item.skips(&key) {
+            continue;
+        }
+        let (base, name) = match p.name.rsplit_once('\\') {
+            Some((levels, name)) => (format!(r"{FIREFOX_POLICY_KEY}\{levels}"), name),
+            None => (FIREFOX_POLICY_KEY.to_string(), p.name.as_str()),
+        };
+        let levels = p.name.matches('\\').count() as u8;
+        out.push(policy_desire(item.id, key, base, name, &p.value, levels));
+    }
+    out
+}
+
 /// The values a browser item wants, in `HKLM` (16.3).
 pub fn browser_desires(item: &ConfigItem, b: &BrowserSettings) -> Vec<Desire> {
     let mut out = Vec::new();
@@ -2119,29 +2278,7 @@ pub fn browser_desires(item: &ConfigItem, b: &BrowserSettings) -> Vec<Desire> {
                 PolicyLevel::Mandatory => browser.policy_key().to_string(),
                 PolicyLevel::Recommended => format!(r"{}\Recommended", browser.policy_key()),
             };
-            let (path, name, want) = match &p.value {
-                PolicyValue::Text(t) => (base, Some(p.name.clone()), Written::Value { data: RegData::Sz(t.clone()) }),
-                PolicyValue::Number(n) => (base, Some(p.name.clone()), Written::Value { data: RegData::Dword(*n) }),
-                PolicyValue::Bool(v) => (
-                    base,
-                    Some(p.name.clone()),
-                    Written::Value {
-                        data: RegData::Dword(u32::from(*v)),
-                    },
-                ),
-                PolicyValue::List(items) => (format!(r"{base}\{}", p.name), None, Written::List { items: items.clone() }),
-            };
-            out.push(Desire {
-                owner: item.id,
-                key,
-                path,
-                name,
-                want,
-                once: false,
-                keep: false,
-                restart: false,
-                prune: 0,
-            });
+            out.push(policy_desire(item.id, key, base, &p.name, &p.value, 0));
         }
     }
     out
@@ -2227,6 +2364,7 @@ pub fn skipped_report(
         drift_corrections: meta.map(|m| m.drift_corrections).unwrap_or(0),
         last_drift_at: meta.and_then(|m| m.last_drift_at.clone()),
         rotation: meta.and_then(|m| m.last_report.as_ref()).and_then(|r| r.rotation.clone()),
+        mode: None,
     }
 }
 
@@ -2236,8 +2374,12 @@ pub fn skipped_reports(items: &[ConfigItem], ledger: Option<&Ledger>, detail: &s
     let mut out: Vec<ItemReport> = items
         .iter()
         .map(|i| {
-            let meta = ledger.and_then(|l| l.items.get(&i.id));
-            skipped_report(i.id, i.configuration_id, i.revision, &i.type_name, ItemState::Failed, detail, meta)
+            // A report-only item applied nothing and corrected nothing (16.38).
+            let meta = ledger.filter(|_| !i.report).and_then(|l| l.items.get(&i.id));
+            let mut r =
+                skipped_report(i.id, i.configuration_id, i.revision, &i.type_name, ItemState::Failed, detail, meta);
+            r.mode = i.report.then(|| MODE_REPORT.to_string());
+            r
         })
         .collect();
     if let Some(l) = ledger {

@@ -14,9 +14,9 @@ use windows_sys::Win32::NetworkManagement::NetManagement::*;
 use winreg::enums::*;
 use winreg::RegKey;
 
-use kajigger_common::configs::{CertStore, SecretText};
+use kajigger_common::configs::{CertStore, NetworkProfile, SecretText};
 
-use super::sys::{DomainInfo, LocalUser, NetError};
+use super::sys::{DomainInfo, FirewallProfile, LocalUser, NetError};
 use crate::platform::win::wide;
 
 fn other(text: impl Into<String>) -> io::Error {
@@ -142,17 +142,17 @@ ConvertTo-Json -InputObject @($out) -Depth 4 -Compress
 
 const FIREWALL_APPLY: &str = r#"
 $g = $env:KJ_GROUP
-$set = @(ConvertFrom-Json $env:KJ_SET)
-$remove = @(ConvertFrom-Json $env:KJ_REMOVE)
+$set = ConvertFrom-Json $env:KJ_SET
+$remove = ConvertFrom-Json $env:KJ_REMOVE
 $errors = @{}
-foreach ($n in $remove) {
+foreach ($n in @($remove)) {
     if (-not ([string]$n).StartsWith('ITKJCfg-')) { continue }
     try {
         $old = Get-NetFirewallRule -Name $n -ErrorAction SilentlyContinue
         if ($old -and $old.Group -eq $g) { Remove-NetFirewallRule -Name $n }
     } catch { $errors[[string]$n] = $_.Exception.Message }
 }
-foreach ($r in $set) {
+foreach ($r in @($set)) {
     try {
         if (-not ([string]$r.name).StartsWith('ITKJCfg-')) { throw 'not one of the agent rules' }
         $old = Get-NetFirewallRule -Name $r.name -ErrorAction SilentlyContinue
@@ -176,10 +176,63 @@ ConvertTo-Json -InputObject $errors -Compress
 "#;
 
 const FIREWALL_ENABLE: &str = r#"
-foreach ($r in @(ConvertFrom-Json $env:KJ_RULES)) {
+$rules = ConvertFrom-Json $env:KJ_RULES
+foreach ($r in @($rules)) {
     if ($r.on) { Enable-NetFirewallRule -Name $r.name } else { Disable-NetFirewallRule -Name $r.name }
 }
 '{}'
+"#;
+
+/// The network profiles in the local store and as in effect (the active store: Group Policy included). Read-only.
+const FIREWALL_PROFILES_READ: &str = r#"
+$out = @()
+foreach ($store in 'PersistentStore', 'ActiveStore') {
+    foreach ($p in @(Get-NetFirewallProfile -PolicyStore $store)) {
+        $out += [pscustomobject]@{
+            store = $store
+            profile = [string]$p.Name
+            enabled = [string]$p.Enabled
+            inbound = [string]$p.DefaultInboundAction
+            log_dropped = [string]$p.LogBlocked
+        }
+    }
+}
+ConvertTo-Json -InputObject @($out) -Compress
+"#;
+
+/// Sets the fields each entry names, in the local store (as the lockdown does). Every value goes through a fixed list,
+/// and the default for outgoing traffic is never touched (16.37).
+const FIREWALL_PROFILES_SET: &str = r#"
+$names = @{ domain = 'Domain'; private = 'Private'; public = 'Public' }
+$states = @{ True = 'True'; False = 'False'; NotConfigured = 'NotConfigured' }
+$actions = @{ Allow = 'Allow'; Block = 'Block'; NotConfigured = 'NotConfigured' }
+$errors = @{}
+$set = ConvertFrom-Json $env:KJ_SET
+foreach ($r in @($set)) {
+    try {
+        $p = @{ Name = $names[[string]$r.profile] }
+        if (-not $p.Name) { throw 'unknown profile' }
+        foreach ($f in @($r.values.PSObject.Properties)) {
+            switch ($f.Name) {
+                'enabled' { $p.Enabled = $states[[string]$f.Value]; if (-not $p.Enabled) { throw 'unknown state' } }
+                'inbound' { $p.DefaultInboundAction = $actions[[string]$f.Value]; if (-not $p.DefaultInboundAction) { throw 'unknown action' } }
+                'log_dropped' { $p.LogBlocked = $states[[string]$f.Value]; if (-not $p.LogBlocked) { throw 'unknown state' } }
+                default { throw 'unknown field' }
+            }
+        }
+        if ($p.Count -gt 1) { Set-NetFirewallProfile @p }
+    } catch { $errors[[string]$r.profile] = $_.Exception.Message }
+}
+ConvertTo-Json -InputObject $errors -Compress
+"#;
+
+/// The firewalls registered in Security Center, which servers do not have. Read-only.
+const OTHER_FIREWALLS: &str = r#"
+$out = @()
+foreach ($f in @(KjTry { Get-CimInstance -Namespace 'root/SecurityCenter2' -ClassName FirewallProduct })) {
+    if ($f) { $out += [pscustomobject]@{ name = [string]$f.displayName; state = [int64]$f.productState } }
+}
+ConvertTo-Json -InputObject @($out) -Compress
 "#;
 
 const VPN_READ: &str = r#"
@@ -336,6 +389,61 @@ pub fn firewall_apply(set: &[Value], remove: &[String]) -> io::Result<Vec<(Strin
                 .collect()
         })
         .unwrap_or_default())
+}
+
+/// The network profiles, each with its local and its effective settings (16.37).
+pub fn firewall_profiles() -> io::Result<Vec<FirewallProfile>> {
+    profiles_of(&ps_json(FIREWALL_PROFILES_READ, &[])?.unwrap_or(Value::Null))
+}
+
+fn profiles_of(rows: &Value) -> io::Result<Vec<FirewallProfile>> {
+    let find = |store: &str, profile: NetworkProfile| -> io::Result<Value> {
+        let row = rows.as_array().into_iter().flatten().find(|r| {
+            r["store"] == store && r["profile"].as_str().and_then(NetworkProfile::parse) == Some(profile)
+        });
+        let row = row.ok_or_else(|| other(format!("the {} firewall profile was not reported", profile.as_str())))?;
+        Ok(serde_json::json!({
+            "enabled": row["enabled"], "inbound": row["inbound"], "log_dropped": row["log_dropped"],
+        }))
+    };
+    NetworkProfile::ALL
+        .into_iter()
+        .map(|profile| {
+            Ok(FirewallProfile {
+                profile,
+                local: find("PersistentStore", profile)?,
+                active: find("ActiveStore", profile)?,
+            })
+        })
+        .collect()
+}
+
+pub fn firewall_profiles_set(set: &[(NetworkProfile, Value)]) -> io::Result<Vec<(NetworkProfile, String)>> {
+    let list: Vec<Value> = set
+        .iter()
+        .map(|(p, values)| serde_json::json!({ "profile": p.as_str(), "values": values }))
+        .collect();
+    let errors = ps_json(FIREWALL_PROFILES_SET, &[("KJ_SET", Value::Array(list).to_string())])?.unwrap_or(Value::Null);
+    let text = |e: &Value| kajigger_common::validate::clean_text(e.as_str().unwrap_or("unknown error"), 300, false);
+    Ok(errors
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(p, e)| Some((NetworkProfile::parse(p)?, text(e))))
+        .collect())
+}
+
+/// Other firewalls that are on, by Security Center's list.
+pub fn other_firewalls() -> Vec<String> {
+    let rows = ps_json(OTHER_FIREWALLS, &[]).ok().flatten().unwrap_or(Value::Null);
+    rows.as_array()
+        .into_iter()
+        .flatten()
+        .filter(|f| crate::defender::decode_product_state(f["state"].as_i64().unwrap_or(0)).0)
+        .filter_map(|f| f["name"].as_str())
+        .map(|n| kajigger_common::validate::clean_text(n, 100, false))
+        .filter(|n| !n.is_empty())
+        .collect()
 }
 
 pub fn firewall_enable(rules: &[(String, bool)]) -> io::Result<()> {
@@ -1086,9 +1194,35 @@ mod tests {
     fn scripts_are_ascii() {
         for s in [
             FIREWALL_READ, FIREWALL_APPLY, FIREWALL_ENABLE, VPN_READ, VPN_WRITE, VPN_REMOVE, CLIENT_CERT, PRINTER_READ,
-            PRINTER_WRITE, PRINTER_REMOVE, NAME_INPUTS,
+            PRINTER_WRITE, PRINTER_REMOVE, NAME_INPUTS, FIREWALL_PROFILES_READ, FIREWALL_PROFILES_SET, OTHER_FIREWALLS,
         ] {
             assert!(s.is_ascii());
+            // Windows PowerShell passes a JSON list on as one object, so `@(ConvertFrom-Json ...)` is a list of one
+            // list, and a loop over it runs once. The list goes into a variable first.
+            assert!(!s.contains("@(ConvertFrom-Json"));
         }
+    }
+
+    #[test]
+    fn firewall_profiles_are_read_from_both_stores() {
+        let row = |store: &str, profile: &str, enabled: &str, inbound: &str| {
+            serde_json::json!({ "store": store, "profile": profile, "enabled": enabled, "inbound": inbound,
+                "log_dropped": "False" })
+        };
+        let mut rows = Vec::new();
+        for p in ["Domain", "Private", "Public"] {
+            rows.push(row("PersistentStore", p, "NotConfigured", "NotConfigured"));
+            rows.push(row("ActiveStore", p, "True", "Block"));
+        }
+        let list = profiles_of(&Value::Array(rows.clone())).unwrap();
+        assert_eq!(list.iter().map(|p| p.profile).collect::<Vec<_>>(), NetworkProfile::ALL);
+        assert_eq!(list[1].local["enabled"], "NotConfigured");
+        assert_eq!(list[1].active["enabled"], "True");
+        assert_eq!(list[1].active["inbound"], "Block");
+        // A store that did not report a profile is an error, never a profile that is off.
+        rows.pop();
+        let e = profiles_of(&Value::Array(rows)).unwrap_err();
+        assert!(e.to_string().contains("public"));
+        assert!(profiles_of(&Value::Null).is_err());
     }
 }
