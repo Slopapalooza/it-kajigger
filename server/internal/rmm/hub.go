@@ -26,6 +26,9 @@ type agentConn struct {
 	done         chan struct{}
 	closeOnce    sync.Once
 	connected    time.Time
+	// revoked is set when the key this connection signed in with was replaced: nothing it sends counts any more, and
+	// nothing is sent to it.
+	revoked atomic.Bool
 	// iconsWanted holds the software icon hashes this connection was asked for and has not sent yet.
 	iconMu      sync.Mutex
 	iconsWanted map[string]bool
@@ -33,8 +36,31 @@ type agentConn struct {
 
 func (c *agentConn) close() { c.closeOnce.Do(func() { close(c.done) }) }
 
+// revoke ends a connection whose key was replaced. The final frames, if any, still go out: they take something back.
+func (c *agentConn) revoke(final ...any) {
+	if c.revoked.Swap(true) {
+		return
+	}
+	if len(final) == 0 {
+		c.close()
+		return
+	}
+	for _, v := range final {
+		if b, err := json.Marshal(v); err == nil {
+			select {
+			case c.send <- b:
+			default:
+			}
+		}
+	}
+	time.AfterFunc(time.Second, c.close) // the writer sends what is queued first
+}
+
 // push queues a frame; it drops the connection instead of blocking when the agent stops reading.
 func (c *agentConn) push(v any) bool {
+	if c.revoked.Load() {
+		return false
+	}
 	b, err := json.Marshal(v)
 	if err != nil {
 		return false

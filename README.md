@@ -400,7 +400,8 @@ cd server && go run ./cmd/kajigger
 # Web UI with hot reload (proxies /api and /agent to :8080, or to KAJIGGER_API in web/.env.local)
 cd web && npm ci && npm run dev
 
-# A simulated fleet that speaks the real agent protocol
+# A simulated fleet that speaks the real agent protocol. It keeps its device keys in the user's cache folder; run again
+# with -forget-keys to see computers that wait to be confirmed.
 cd server && go run ./cmd/fakeagent -deploy <deployment ID from Add device> -prefix DEMO -count 8
 
 # Demo clients and matching NetBox data (sites, racks, devices, VMs, IPAM)

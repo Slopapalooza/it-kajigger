@@ -600,10 +600,19 @@ func (m *module) onRemoteState(ctx context.Context, c *agentConn, raw []byte) er
 		// ID (a cloned machine), the viewer may reach either, so that is put in the device's activity feed.
 		var own string
 		var others int
-		_ = m.a.DB.QueryRow(ctx, `select coalesce((select regexp_replace(coalesce(remote ->> 'id', ''), '\D', '', 'g') from devices where id = $1), ''),
-				(select count(*) from devices where id <> $1 and regexp_replace(coalesce(remote ->> 'id', ''), '\D', '', 'g') = $2)`,
-			c.deviceID, moduleID).Scan(&own, &others)
+		var newKey bool // the device got a new key and has not reported its remote ID with it yet
+		if err := m.a.DB.QueryRow(ctx, `select regexp_replace(coalesce(remote ->> 'id', ''), '\D', '', 'g'),
+				key_changed_at is not null and (remote_reported_at is null or remote_reported_at <= key_changed_at),
+				(select count(*) from devices where id <> $1 and regexp_replace(coalesce(remote ->> 'id', ''), '\D', '', 'g') = $2)
+			from devices where id = $1`, c.deviceID, moduleID).Scan(&own, &newKey, &others); err != nil {
+			return refuse("The device's remote ID could not be checked. Try again.")
+		}
 		switch {
+		case newKey && own != moduleID:
+			// Until then only the ID known from before the key change is taken, so a session never goes to a computer
+			// the server has not heard of as this device.
+			slog.Warn("remote access: an arm answer named an unknown remote ID after a key change", "device", c.deviceID, "session", sid)
+			return refuse("The agent was enrolled again and has not reported its remote ID yet. Try again in a few minutes.")
 		case others > 0 && own != moduleID:
 			slog.Warn("remote access: an arm answer named another device's remote ID", "device", c.deviceID, "session", sid)
 			return refuse("The device answered with the remote ID of another device. Check the device, then start a new session.")

@@ -50,6 +50,7 @@ const deviceListCols = `d.id, d.client_id, d.hostname, d.display_name, d.descrip
 	(d.maintenance_until is not null and d.maintenance_until > now()) as in_maintenance,
 	(select c.name from clients c where c.id = d.client_id) as client_name,
 	(select count(*) from alerts a where a.device_id = d.id and a.status <> 'resolved') as open_alerts,
+	(select count(*) from enrollment_claims e where e.device_id = d.id and e.state = 'waiting') as claims_waiting,
 	(select count(*) from device_threats t where t.device_id = d.id and t.status in ('active','failed')) as active_threats,
 	(d.av -> 'status' ->> 'realtime_enabled')::boolean as av_realtime,
 	d.av ->> 'product' as av_product,
@@ -153,6 +154,7 @@ func (m *module) deviceWhere(ctx context.Context, q url.Values) (string, []any, 
 	boolFilter("threats", "exists (select 1 from device_threats t where t.device_id = d.id and t.status in ('active','failed'))")
 	boolFilter("alerts", "exists (select 1 from alerts a where a.device_id = d.id and a.status <> 'resolved')")
 	boolFilter("patches_pending", "exists (select 1 from device_patches p where p.device_id = d.id and p.status in ('pending','approved'))")
+	boolFilter("claims", "exists (select 1 from enrollment_claims e where e.device_id = d.id and e.state = 'waiting')")
 	boolFilter("patches_failed", "exists (select 1 from device_patches p where p.device_id = d.id and p.status = 'failed')")
 	if v := strings.TrimSpace(q.Get("q")); v != "" {
 		add(`(d.hostname ilike '%' || ? || '%' or d.display_name ilike '%' || ? || '%' or d.serial ilike '%' || ? || '%'
@@ -252,6 +254,9 @@ func (m *module) getDevice(w http.ResponseWriter, r *http.Request) error {
 		row["folder_path"] = m.folderPath(ctx, fid)
 	}
 	row["agent_update"] = m.deviceUpdateState(ctx, id)
+	if row["claims"], err = m.waitingClaims(ctx, id); err != nil {
+		return err
+	}
 	if row["volume_exclusions"], err = m.volumeExclusions(ctx, id); err != nil {
 		return err
 	}
@@ -530,6 +535,7 @@ func (m *module) deleteDevice(w http.ResponseWriter, r *http.Request) error {
 	if c := m.hub.get(id); c != nil {
 		c.close()
 	}
+	m.claims.closeWhere(func(c *claimConn) bool { return c.deviceID == id })
 	m.a.Audit(r, "delete", "device", id, dev.ClientID, dev.Name)
 	m.a.LogActivity(r.Context(), app.Activity{ClientID: dev.ClientID, UserID: auth.From(r.Context()).ID, Kind: "device.deleted", Severity: "warning", Message: "Device removed: " + dev.Name})
 	httpx.OK(w, map[string]any{"ok": true})
