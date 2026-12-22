@@ -10,6 +10,7 @@ pub mod desires;
 pub mod desires3;
 pub mod engine;
 pub mod ledger;
+mod reach;
 pub mod readonly;
 pub mod scripts;
 pub mod sys;
@@ -54,6 +55,10 @@ pub const AFTER_SIGN_IN: Duration = Duration::from_secs(5);
 pub const SECRET_WAIT: Duration = Duration::from_secs(30);
 /// How soon a ledger that could not be read is tried again.
 pub const LEDGER_RETRY: Duration = Duration::from_secs(60);
+/// How often the agent looks whether outbound block rules cut it off (16.27), and how long it tries to reach the server
+/// in each step of a test.
+const FIREWALL_WATCH_EVERY: Duration = Duration::from_secs(300);
+const FIREWALL_WATCH_REACH: Duration = Duration::from_secs(60);
 /// The detail of items skipped in safe mode.
 pub const SAFE_MODE_DETAIL: &str = "skipped: agent is in safe mode";
 
@@ -550,6 +555,31 @@ impl Configs {
         ));
     }
 
+    /// One look at whether outbound block rules cut the agent off ([`engine::watch_firewall`]).
+    async fn watch_firewall(self: &Arc<Self>, core: &Arc<Core>) {
+        let Ok(permit) = core.safe.authorize("check the firewall rules of configurations") else { return };
+        let _one = self.run_lock.lock().await;
+        let connected = core.is_connected();
+        let (ledger, path, system) = (self.ledger.clone(), self.ledger_path.clone(), self.system.clone());
+        let secrets = Live {
+            core: core.clone(),
+            configs: self.clone(),
+        };
+        let looked = tokio::task::spawn_blocking(move || {
+            let mut slot = ledger.lock().unwrap_or_else(|e| e.into_inner());
+            let Ok(ledger) = loaded(&mut slot, &path) else { return false };
+            let mut persist = |l: &Ledger| l.save(&path);
+            let mut reaches = || secrets.reaches_server(FIREWALL_WATCH_REACH);
+            engine::watch_firewall(&permit, system.as_ref(), ledger, &mut persist, connected, &mut reaches)
+        })
+        .await;
+        match looked {
+            Ok(true) => self.wake(),
+            Ok(false) => {}
+            Err(e) => log::error!(target: "configs", "looking after the firewall rules stopped unexpectedly: {e}"),
+        }
+    }
+
     /// The ledger, unless a pass holds it now (`None`, also before it was read).
     fn try_ledger(&self) -> Option<std::sync::MutexGuard<'_, Option<Ledger>>> {
         match self.ledger.try_lock() {
@@ -595,9 +625,14 @@ impl Configs {
         });
     }
 
-    /// Whether the ledger is waiting to be read again.
+    /// Whether the ledger is waiting to be read again. Never waits for it: whoever holds it has read it, and the watch
+    /// over the firewall rules can hold it for minutes.
     fn ledger_unread(&self) -> bool {
-        self.ledger.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+        match self.ledger.try_lock() {
+            Ok(slot) => slot.is_none(),
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner().is_none(),
+            Err(std::sync::TryLockError::WouldBlock) => false,
+        }
     }
 
     /// Keeps the reports, and sends them when they changed (besides `checked_at`).
@@ -861,39 +896,9 @@ impl Secrets for Live {
 
     fn reaches_server(&self, within: Duration) -> bool {
         let Ok(handle) = tokio::runtime::Handle::try_current() else { return false };
-        let url = format!("{}/", self.core.config().server.as_str());
-        let started = std::time::Instant::now();
-        loop {
-            let left = within.saturating_sub(started.elapsed());
-            if left.is_zero() {
-                return false;
-            }
-            if handle.block_on(fresh_contact(&url, left.min(Duration::from_secs(20)))) {
-                return true;
-            }
-            std::thread::sleep(Duration::from_secs(5).min(within.saturating_sub(started.elapsed())));
-        }
+        let route = reach::ToServer::new(&self.core.config().server);
+        handle.block_on(reach::reaches(&route, within))
     }
-}
-
-/// One request to the server over a connection of its own (no pooled connection is reused): any HTTP answer means
-/// the agent's path to the server is open.
-async fn fresh_contact(url: &str, timeout: Duration) -> bool {
-    let Ok(tls) = crate::net::tls_config() else { return false };
-    let client = match reqwest::Client::builder()
-        .use_preconfigured_tls((*tls).clone())
-        .user_agent(crate::net::USER_AGENT)
-        .connect_timeout(timeout)
-        .timeout(timeout)
-        .pool_max_idle_per_host(0)
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
-        .build()
-    {
-        Ok(c) => c,
-        Err(_) => return false,
-    };
-    client.get(url).send().await.is_ok()
 }
 
 /// Keeps configurations applied (see the module documentation).
@@ -926,6 +931,19 @@ pub async fn upkeep_task(core: Arc<Core>) {
             }
             _ = core.stop.canceled() => return,
         }
+    }
+}
+
+/// Looks every 5 minutes whether outbound block rules cut the agent off from the server (16.27). Not only while the
+/// device is approved, as the rest: without a connection it never is.
+pub async fn firewall_watch_task(core: Arc<Core>) {
+    let configs = core.configs.clone();
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep(FIREWALL_WATCH_EVERY) => {}
+            _ = core.stop.canceled() => return,
+        }
+        configs.watch_firewall(&core).await;
     }
 }
 

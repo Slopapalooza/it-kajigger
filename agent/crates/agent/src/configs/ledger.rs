@@ -214,6 +214,20 @@ pub struct WifiRecord {
     pub backoff: BTreeMap<String, Backoff>,
 }
 
+/// The watch over the agent's connection while outbound block rules are in place (16.27).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct FirewallWatch {
+    /// Looks in a row without a connection to the server.
+    pub missed: u32,
+    /// Looks before the next test, once a test found the reason elsewhere; 0 is the first interval.
+    pub wait: u32,
+    /// Rules a test turned off and may not have turned on again.
+    pub testing: BTreeSet<String>,
+    /// Of the unverified rules, the ones a test found to cut the connection.
+    pub cut_off: BTreeSet<String>,
+}
+
 /// When to try an interface again after `WlanSetProfile` failed on it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Backoff {
@@ -434,6 +448,8 @@ pub struct Ledger {
     /// Outbound block rules added but not yet seen to leave the agent's connection alone: rule name → (part, key,
     /// revision). Written before the rules are added; one still here when a pass starts is removed (16.27).
     pub firewall_unverified: BTreeMap<String, (i64, String, i64)>,
+    /// Whether outbound block rules cut the agent off later (16.27, `engine/firewall_watch.rs`).
+    pub firewall_watch: FirewallWatch,
     /// Report-only parts (16.38).
     pub observed: BTreeMap<i64, Observed>,
 }

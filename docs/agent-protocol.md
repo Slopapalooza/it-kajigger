@@ -3917,18 +3917,30 @@ Stage 3 extends `wifi` (16.2) with two `security` values and an `eap` object; ev
   to; and its program is empty or the agent's own executable. While the server's address cannot be resolved, every
   outbound TCP `block` rule without another program is refused.
 - **Checked after adding.** Outbound `block` rules are added only when the agent reaches the server first, with a
-  fresh connection (a new TCP and TLS handshake and an HTTP request, not the live connection, which can look up for
-  90 seconds after packets stop), tried for up to 30 seconds; otherwise they are `waiting_network` (`added once the
-  agent reaches the server`). Before adding them, the agent records them in the ledger as unverified. Afterwards it
-  tries fresh connections for up to 120 seconds; the first that works clears the record. If none does, it deletes
-  those rules again and reports them `failed` (`removed again: the agent could not reach the server after adding
-  them`). A pass that finds rules still unverified (the agent stopped during the check) deletes them the same way
-  (`removed again: the agent stopped before it could check its connection after adding them`). Either way the
-  ledger keeps it, and the rules are not added again until their part changes (a new revision). A rule that cannot
-  be deleted again keeps its ledger record, stays unverified, and is `failed` (`..., but it could not be removed:
-  <error>`); the next pass tries again.
+  fresh connection (a new name lookup, a new TCP and TLS handshake, and an HTTP request, not the live connection,
+  which can look up for 90 seconds after packets stop), tried for up to 30 seconds. Before each try the agent makes
+  Windows forget the names it looked up (`ipconfig /flushdns`; not when the server is given by its IP address), so a
+  rule that blocks name lookups shows in the check and not hours later. While the server is not reached, the rules are
+  `waiting_network` (`added once the agent reaches the server`). Before adding them, the agent records them in the
+  ledger as unverified. Afterwards it tries fresh connections for up to 120 seconds; the first that works clears the
+  record. If none does, it deletes those rules again and reports them `failed` (`removed again: the agent could not
+  reach the server after adding them`). A pass that finds rules still unverified (the agent stopped during the check)
+  deletes them the same way (`removed again: the agent stopped before it could check its connection after adding
+  them`). Either way the ledger keeps it, and the rules are not added again until their part changes (a new revision).
+  A rule that cannot be deleted again keeps its ledger record, stays unverified, and is `failed` (`..., but it could
+  not be removed: <error>`); the next pass tries again.
+- **Watched afterwards.** A rule can also cut the agent off later (when a DHCP lease runs out, or on another network).
+  So while outbound `block` rules are in place, the agent looks every 5 minutes whether it is connected. After 6 looks in
+  a row without a connection (30 minutes; the count is in the ledger and survives restarts) it tries to reach the server
+  as above, for up to 60 seconds. When it cannot, it turns its outbound `block` rules off and tries again. Still not
+  reached: the rules are not the reason, they go back on, and the next test comes after twice as many looks (at most
+  288, a day). Reached: they go on again part by part with a try after each, and the rules of a part that cuts the
+  connection stay off. The next pass deletes these and reports them `failed` (`removed again: the agent could not reach
+  the server while this part's outbound block rules were on`); they are not added again until their part changes. Rules
+  of other groups are never touched. In safe mode nothing is tested.
 - **Lockdown.** Windows applies block rules before allow rules, so while a device is isolated the lockdown's block
   rules win over any `allow` rule here; these rules stay in place during isolation, and lockdown never changes them.
+  The watch above works during isolation too: turning a `block` rule off opens nothing that lockdown closes.
 - **Group Policy:** when Group Policy makes a profile ignore local rules (`AllowLocalPolicyMerge` 0), the part is
   `applied` with the warning `Group Policy makes the firewall ignore local rules on the Domain profile; these rules
   do not apply there`.
@@ -3938,7 +3950,8 @@ Stage 3 extends `wifi` (16.2) with two `security` values and an `eap` object; ev
 - Conflict keys: `firewall:<part id>:<rule name in lowercase>`. Rules from different parts never conflict (they add
   up), so these keys are never skipped.
 - **Lab items:** 100 rules in one pass (time taken); each address keyword; the agent-connection refusal and the
-  60-second rollback; `AllowLocalPolicyMerge` from Group Policy; rules during and after isolation.
+  rollback after 120 seconds, with a rule that blocks UDP port 53; the test after 30
+  minutes without the server; `AllowLocalPolicyMerge` from Group Policy; rules during and after isolation.
 
 ### 16.28 Type `vpn`: VPN connections (machine; `multiple`)
 

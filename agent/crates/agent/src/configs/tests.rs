@@ -546,7 +546,17 @@ impl System for Fake {
     }
     fn firewall_enable(&self, rules: &[(String, bool)]) -> io::Result<()> {
         self.wrote("firewall_enable");
-        self.s3.borrow_mut().rdp_rules.extend(rules.iter().cloned());
+        let mut m = self.s3.borrow_mut();
+        for (name, on) in rules {
+            if !name.starts_with(kajigger_common::configs::FIREWALL_RULE_PREFIX) {
+                m.rdp_rules.insert(name.clone(), *on);
+                continue;
+            }
+            if m.firewall_fails.contains(name) {
+                return Err(io::Error::other("access is denied"));
+            }
+            m.rules.get_mut(name).ok_or_else(|| io::Error::other("no such rule"))?["enabled"] = json!(on);
+        }
         Ok(())
     }
     fn firewall_profiles(&self) -> io::Result<Vec<super::sys::FirewallProfile>> {
@@ -1458,4 +1468,5 @@ fn a_ledger_that_cannot_be_read_now_is_tried_again_and_never_replaced() {
 mod firewall_profiles;
 mod report;
 mod stage2;
+mod firewall_watch;
 mod stage3;

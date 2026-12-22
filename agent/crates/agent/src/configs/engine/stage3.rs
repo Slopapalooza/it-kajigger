@@ -38,7 +38,6 @@ pub const ESCROW_BACKOFF_MAX: i64 = 6 * 3600;
 pub const ROTATE_REQUEST_EVERY: i64 = 300;
 /// The slack when comparing a password's age with the time since the agent set it.
 pub const PASSWORD_AGE_SLACK: i64 = 120;
-/// How long the agent waits to see its connection survive new outbound block rules (16.27).
 /// How long the agent tries to reach the server before it adds outbound block rules (16.27).
 pub const FIREWALL_BASELINE: Duration = Duration::from_secs(30);
 /// How long it tries afterwards, with fresh connections, before it removes them again: longer than the time a dead
@@ -46,6 +45,7 @@ pub const FIREWALL_BASELINE: Duration = Duration::from_secs(30);
 pub const FIREWALL_VERIFY: Duration = Duration::from_secs(120);
 const LOST_CONNECTION: &str = "removed again: the agent could not reach the server after adding them";
 const STOPPED_DURING_CHECK: &str = "removed again: the agent stopped before it could check its connection after adding them";
+const CUT_OFF_LATER: &str = "removed again: the agent could not reach the server while this part's outbound block rules were on";
 
 pub(super) const DC_NO_ACCOUNTS: &str = "a domain controller has no local accounts";
 pub(super) const LAPS_HANDLES: &str = "Windows' own local administrator password management handles this account here";
@@ -1132,10 +1132,17 @@ impl Pass<'_> {
             }
         }
         // Outbound block rules a pass added but never saw the connection survive (the agent stopped during the
-        // check): they go first, and stay out until their part changes.
+        // check), and the ones that cut the agent off later (firewall_watch.rs): they go first, and stay out until their
+        // part changes.
         if !self.ledger.firewall_unverified.is_empty() {
-            let unverified = self.ledger.firewall_unverified.clone();
-            self.roll_back_rules(unverified, STOPPED_DURING_CHECK);
+            let cut_off = &self.ledger.firewall_watch.cut_off;
+            let (later, stopped): (BTreeMap<_, _>, BTreeMap<_, _>) =
+                self.ledger.firewall_unverified.clone().into_iter().partition(|(name, _)| cut_off.contains(name));
+            for (rules, why) in [(later, CUT_OFF_LATER), (stopped, STOPPED_DURING_CHECK)] {
+                if !rules.is_empty() {
+                    self.roll_back_rules(rules, why);
+                }
+            }
         }
         // A rule removed again stays out until its part changes.
         let before = self.ledger.firewall_rolled_back.len();
@@ -1322,6 +1329,7 @@ impl Pass<'_> {
             let detail = match errors.get(&name) {
                 None => {
                     self.ledger.firewall_unverified.remove(&name);
+                    self.ledger.firewall_watch.cut_off.remove(&name);
                     self.ledger.firewall_rolled_back.insert(name.clone(), (revision, why.to_string()));
                     self.drop_record(&Object::FirewallRule { name });
                     why.to_string()
