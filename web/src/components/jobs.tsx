@@ -14,10 +14,13 @@ export type Job = {
   id: number; device_id: number; device_name: string; client_id: number; client_name: string; kind: string; name: string;
   status: "queued" | "sent" | "running" | "success" | "failed" | "timeout" | "canceled" | "expired";
   source: string; run_as: string; created_at: string; started_at: string | null; finished_at: string | null;
-  /** A Chocolatey job waiting its turn behind others from the same network: it is not sent before this. */
+  /** Not sent before this: a Chocolatey job waiting its turn behind others from the same network, or a job the server tries to send again. */
   not_before?: string | null;
-  exit_code: number | null; error: string | null; output?: string; result?: any; created_by_name: string | null; device_online?: boolean;
+  exit_code: number | null; error: string | null; output?: string; result?: any; note?: string | null; created_by_name: string | null; device_online?: boolean;
 };
+
+/** Jobs that take turns per internet line (server/internal/rmm/choco_pacing.go). */
+const CHOCO_PACED = ["software_install", "software_upgrade", "software_replace", "patch_scan"];
 
 export const isJobActive = (status?: string) => status === "queued" || status === "sent" || status === "running";
 
@@ -40,7 +43,9 @@ export function JobOutput({ job, className }: { job: Job; className?: string }) 
   }, [job.output, job.status]);
   const waiting = job.status === "queued" || job.status === "sent";
   const held = job.status === "queued" && !!job.not_before && new Date(job.not_before).getTime() > Date.now();
-  const waitingText = held
+  const waitingText = held && !CHOCO_PACED.includes(job.kind)
+    ? `The server could not prepare this job. It tries again at ${fmtDateTime(job.not_before)}.`
+    : held
     ? `Waiting its turn until ${fmtDateTime(job.not_before)}: Chocolatey jobs of devices on the same network start a little apart, so the Chocolatey repository does not turn them away.`
     : job.device_online === false ? "Waiting for the device to come online…" : "Waiting for the agent to start the job…";
   return (
@@ -82,6 +87,7 @@ export function JobDrawer({ jobId, onClose }: { jobId: number | null; onClose: (
             ["Type", job.kind],
           ]} />
           {job.kind === "av_enable" && Array.isArray(job.result?.features) && <AvEnableResult features={job.result.features} />}
+          {job.note && <p className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[13px] break-words whitespace-pre-line text-amber-900">{job.note}</p>}
           <JobOutput job={job} className="max-h-[60vh]" />
         </div>
       )}

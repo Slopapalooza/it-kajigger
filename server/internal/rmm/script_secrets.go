@@ -14,6 +14,8 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"maps"
+	"slices"
 	"strings"
 
 	"kajigger/internal/httpx"
@@ -290,50 +292,50 @@ func (m *module) sealConfig(ctx context.Context, cfg map[string]any, stored ...m
 }
 
 // openPayloadVariables opens the sealed variable values of a script job's payload, just before it is sent to the
-// agent. Only the variables its script declares secret are opened (secret; nil for an ad hoc job, which has none);
-// any other sealed value, and a value that cannot be opened (the master key changed), is sent empty and logged.
-func (m *module) openPayloadVariables(jobID int64, payload json.RawMessage, secret map[string]bool) json.RawMessage {
+// agent. Only the variables its script declares secret are opened (secret; nil for an ad hoc job, which has none).
+// Any other sealed value (the variable was renamed or is no longer secret since the job was queued), and one that does
+// not open (the master key changed), is an unsendable: the script must not run with an empty password or key.
+func (m *module) openPayloadVariables(payload json.RawMessage, secret map[string]bool) (json.RawMessage, error) {
 	var p map[string]json.RawMessage
 	if json.Unmarshal(payload, &p) != nil || p == nil {
-		return payload
+		return payload, nil
 	}
 	raw, ok := p["variables"]
 	if !ok {
-		return payload
+		return payload, nil
 	}
 	var vars map[string]string
 	if json.Unmarshal(raw, &vars) != nil {
-		return payload
+		return payload, nil
 	}
 	changed := false
-	for k, v := range vars {
-		if !sealedLike(v) {
+	for _, k := range slices.Sorted(maps.Keys(vars)) {
+		if !sealedLike(vars[k]) {
 			continue
 		}
-		plain := ""
-		if !secret[k] || !isSealed(v) {
-			slog.Warn("a sealed value in a script variable that is not secret was not opened", "job", jobID, "variable", k)
-		} else if p, err := m.openValue(v); err != nil {
-			slog.Warn("open a sealed script variable", "job", jobID, "variable", k, "err", err)
-		} else {
-			plain = p
+		if !secret[k] {
+			return nil, unsendable("the value of " + k + " could not be read: the script no longer has a secret variable of that name")
+		}
+		plain, err := "", errors.New("unknown format")
+		if isSealed(vars[k]) {
+			plain, err = m.openValue(vars[k])
+		}
+		if err != nil {
+			slog.Warn("open a sealed script variable", "variable", k, "err", err)
+			return nil, unsendable("the value of " + k + " could not be read; enter it again where it is set (the script, task, or policy)")
 		}
 		vars[k] = plain
 		changed = true
 	}
 	if !changed {
-		return payload
+		return payload, nil
 	}
 	b, err := json.Marshal(vars)
 	if err != nil {
-		return payload
+		return nil, err
 	}
 	p["variables"] = b
-	out, err := json.Marshal(p)
-	if err != nil {
-		return payload
-	}
-	return out
+	return json.Marshal(p)
 }
 
 // sealStoredScriptSecrets seals the plain-text values of secret variables stored before sealing existed, in

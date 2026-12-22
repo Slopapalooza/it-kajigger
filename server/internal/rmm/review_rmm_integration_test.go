@@ -384,7 +384,7 @@ func TestRMMReviewSecretFieldsInScripts(t *testing.T) {
 		mustDo(t, err)
 		_, err = m.createJob(ctx, spec)
 		mustDo(t, err)
-		c := &agentConn{deviceID: deviceID, approved: true, send: make(chan []byte, 8), done: make(chan struct{})}
+		c := &agentConn{deviceID: deviceID, approved: true, caps: map[string]bool{scriptFieldsCap: true}, send: make(chan []byte, 8), done: make(chan struct{})}
 		m.hub.add(c)
 		defer m.hub.remove(c)
 		m.dispatch(ctx, deviceID)
@@ -392,11 +392,11 @@ func TestRMMReviewSecretFieldsInScripts(t *testing.T) {
 		case b := <-c.send:
 			var f struct {
 				Payload struct {
-					Variables map[string]string `json:"variables"`
+					Fields map[string]string `json:"fields"`
 				} `json:"payload"`
 			}
 			mustDo(t, json.Unmarshal(b, &f))
-			return f.Payload.Variables
+			return f.Payload.Fields
 		default:
 			t.Fatal("no job was sent")
 			return nil

@@ -1,6 +1,7 @@
 package rmm
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -102,12 +104,21 @@ func (m *module) createJob(ctx context.Context, s jobSpec) (int64, error) {
 	return id, nil
 }
 
-// dispatch sends queued jobs to a connected, approved agent.
+// unsendable is why a job cannot be sent to its device: something it needs cannot be read. The job fails with it.
+type unsendable string
+
+func (u unsendable) Error() string { return string(u) }
+
+// dispatch sends queued jobs to a connected, approved agent. Secrets are opened here, so they exist only in the frame
+// sent to the agent. A job whose secrets do not open fails instead of running without them; when the database does not
+// answer, the job goes back in the queue.
 func (m *module) dispatch(ctx context.Context, deviceID int64) {
 	c := m.hub.get(deviceID)
 	if c == nil || !c.approved {
 		return
 	}
+	// Jobs taken from the queue are sent whatever becomes of the request that queued one of them (a closed browser).
+	ctx = context.WithoutCancel(ctx)
 	// Jobs wait while the agent is replacing itself; they go out when it reconnects.
 	if m.updateInFlight(ctx, deviceID) {
 		return
@@ -116,94 +127,131 @@ func (m *module) dispatch(ctx context.Context, deviceID int64) {
 		where id in (select id from jobs where device_id = $1 and status = 'queued' and (expires_at is null or expires_at > now())
 			and (not_before is null or not_before <= now())
 			order by id limit 25 for update skip locked)
-		returning id, kind, name, run_as, timeout_seconds, payload, coalesce(script_id, 0), field_secrets`, deviceID)
+		returning id, kind, name, run_as, timeout_seconds, payload, coalesce(script_id, 0), field_secrets, coalesce(note, '')`, deviceID)
 	if err != nil {
 		slog.Warn("dispatch jobs", "device", deviceID, "err", err)
 		return
 	}
-	type out struct {
-		id       int64
-		kind     string
-		frame    map[string]any
-		payload  json.RawMessage
-		scriptID int64
-		secrets  bool // field_secrets
-	}
-	var batch []out
-	var scriptIDs []int64
+	var batch []outJob
 	for rows.Next() {
-		var o out
+		var o outJob
 		var name, runAs string
 		var timeout int
-		if err := rows.Scan(&o.id, &o.kind, &name, &runAs, &timeout, &o.payload, &o.scriptID, &o.secrets); err != nil {
+		if err := rows.Scan(&o.id, &o.kind, &name, &runAs, &timeout, &o.payload, &o.scriptID, &o.secrets, &o.note); err != nil {
 			continue
 		}
-		if o.kind == "script" && o.scriptID > 0 {
-			scriptIDs = append(scriptIDs, o.scriptID)
-		}
 		o.frame = map[string]any{"type": "job", "job_id": o.id, "kind": o.kind, "name": name, "run_as": runAs,
-			"timeout_seconds": timeout, "payload": o.payload}
+			"timeout_seconds": timeout}
 		batch = append(batch, o)
 	}
 	rows.Close()
-	// Chocolatey jobs carry the Chocolatey for Business settings (choco_business.go), opened here, so the license and
-	// source passwords exist only in the frame sent to the agent.
-	var choco map[string]any
-	chocoLoaded := false
-	for i := range batch {
-		if !chocoSettingKinds[batch[i].kind] {
-			continue
-		}
-		if !chocoLoaded {
-			chocoLoaded = true
-			if choco, err = m.chocoSettingsPayload(ctx); err != nil {
-				slog.Warn("chocolatey settings", "device", deviceID, "err", err)
-				choco = nil
-			}
-		}
-		if choco != nil {
-			batch[i].payload = withChocoSettings(batch[i].payload, choco)
-			batch[i].frame["payload"] = batch[i].payload
-		}
-	}
-	// Scripts read the device's custom fields as environment variables. Sealed secret variables are opened here,
-	// so their plain values exist only in the frame sent to the agent; only variables the script declares secret.
-	env := map[bool]map[string]string{} // with and without secret field values
-	var secret map[int64]map[string]bool
-	if len(scriptIDs) > 0 {
-		if secret, err = m.secretVarNames(ctx, scriptIDs); err != nil {
-			slog.Warn("look up secret script variables", "device", deviceID, "err", err)
-		}
-	}
-	for i, o := range batch {
-		if o.kind != "script" {
-			continue
-		}
-		o.payload = m.openPayloadVariables(o.id, o.payload, secret[o.scriptID])
-		batch[i].frame["payload"] = o.payload
-		if env[o.secrets] == nil {
-			e, err := fields.ScriptEnv(ctx, m.a, deviceID, o.secrets)
-			if err != nil {
-				slog.Warn("custom field variables", "device", deviceID, "err", err)
-				e = map[string]string{}
-			}
-			env[o.secrets] = e
-		}
-		batch[i].frame["payload"] = withFieldEnv(o.payload, env[o.secrets])
-	}
 	// Send in id order (RETURNING order is not guaranteed).
-	for i := 0; i < len(batch); i++ {
-		for j := i + 1; j < len(batch); j++ {
-			if batch[j].id < batch[i].id {
-				batch[i], batch[j] = batch[j], batch[i]
-			}
-		}
-	}
+	slices.SortFunc(batch, func(a, b outJob) int { return cmp.Compare(a.id, b.id) })
+	open := m.jobOpener(ctx, c, batch)
+	failed := false
 	for _, o := range batch {
+		payload, note, err := open(o)
+		var refused unsendable
+		if errors.As(err, &refused) {
+			m.failUnsent(ctx, deviceID, o.id, string(refused))
+			failed = true
+			continue
+		}
+		if err != nil {
+			slog.Warn("prepare a job", "job", o.id, "device", deviceID, "err", err)
+			// dispatchHeld tries it again.
+			_, _ = m.a.DB.Exec(ctx, `update jobs set status = 'queued', sent_at = null, not_before = now() + interval '1 minute'
+				where id = $1 and status = 'sent'`, o.id)
+			continue
+		}
+		if note != o.note {
+			_, _ = m.a.DB.Exec(ctx, `update jobs set note = nullif($2, '') where id = $1`, o.id, note)
+		}
+		o.frame["payload"] = payload
 		if !c.push(o.frame) {
 			_, _ = m.a.DB.Exec(ctx, `update jobs set status = 'queued', sent_at = null where id = $1 and status = 'sent'`, o.id)
 		}
 	}
+	if failed {
+		m.dispatch(ctx, deviceID) // the failed ones made room for jobs past the first 25
+	}
+}
+
+// outJob is a job on its way to the agent.
+type outJob struct {
+	id       int64
+	kind     string
+	frame    map[string]any
+	payload  json.RawMessage
+	scriptID int64
+	secrets  bool   // field_secrets
+	note     string // as stored, from an earlier sending
+}
+
+// jobOpener returns the function that completes a job's payload for connection c: the Chocolatey settings, a script's
+// sealed variables, and the custom fields scripts read. What several jobs of the batch need is looked up once. The
+// function's error is an unsendable when something stored does not open, and another error when a lookup failed.
+func (m *module) jobOpener(ctx context.Context, c *agentConn, batch []outJob) func(outJob) (json.RawMessage, string, error) {
+	// Chocolatey jobs carry the Chocolatey for Business settings (choco_business.go).
+	choco := sync.OnceValues(func() (map[string]any, error) { return m.chocoSettingsPayload(ctx) })
+	// Only variables the script declares secret are opened.
+	secret := sync.OnceValues(func() (map[int64]map[string]bool, error) {
+		var ids []int64
+		for _, o := range batch {
+			if o.kind == "script" && o.scriptID > 0 {
+				ids = append(ids, o.scriptID)
+			}
+		}
+		return m.secretVarNames(ctx, ids)
+	})
+	values := map[bool]func() (fields.ScriptValues, error){} // with and without secret field values
+	for _, withSecrets := range []bool{true, false} {
+		values[withSecrets] = sync.OnceValues(func() (fields.ScriptValues, error) {
+			return fields.ScriptEnv(ctx, m.a, c.deviceID, withSecrets)
+		})
+	}
+	return func(o outJob) (json.RawMessage, string, error) {
+		switch {
+		case chocoSettingKinds[o.kind]:
+			settings, err := choco()
+			if err != nil || settings == nil {
+				return o.payload, "", err
+			}
+			return withChocoSettings(o.payload, settings), "", nil
+		case o.kind == "script":
+			names, err := secret()
+			if err != nil {
+				return nil, "", err
+			}
+			payload, err := m.openPayloadVariables(o.payload, names[o.scriptID])
+			if err != nil {
+				return nil, "", err
+			}
+			v, err := values[o.secrets]()
+			if err != nil {
+				return nil, "", err
+			}
+			return withFields(payload, v, c.caps[scriptFieldsCap])
+		}
+		return o.payload, "", nil
+	}
+}
+
+// failUnsent ends a job taken from the queue that cannot be sent, with the same follow-up as a job the agent failed.
+func (m *module) failUnsent(ctx context.Context, deviceID, jobID int64, reason string) {
+	var kind, name, source string
+	var sourceRef *string
+	var payload json.RawMessage
+	if err := m.a.DB.QueryRow(ctx, `update jobs set status = 'failed', sent_at = null, finished_at = now(), error = $3
+		where id = $1 and device_id = $2 and status = 'sent' returning kind, name, source, source_ref, payload`,
+		jobID, deviceID, reason).Scan(&kind, &name, &source, &sourceRef, &payload); err != nil {
+		slog.Warn("fail a job that cannot be sent", "job", jobID, "err", err)
+		return
+	}
+	if kind == "script" {
+		m.afterScript(ctx, deviceID, jobID, source, sourceRef, "failed", nil)
+	}
+	m.afterJob(ctx, deviceID, jobID, kind, name, source, "failed", &reason, nil, payload)
 }
 
 // jobLostError is the error of a job the server gave up waiting for (housekeeping). The agent may still send its
@@ -264,6 +312,7 @@ func (m *module) onJobUpdate(ctx context.Context, c *agentConn, raw []byte) erro
 		return err
 	}
 	if kind == "script" {
+		m.noteSkippedFields(ctx, u.JobID, u.Result)
 		m.afterScript(ctx, c.deviceID, u.JobID, source, sourceRef, u.Status, u.ExitCode)
 	}
 	m.afterJob(ctx, c.deviceID, u.JobID, kind, name, source, u.Status, u.Error, u.Result, payload)
@@ -524,7 +573,7 @@ func (m *module) getJob(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	row, err := m.a.QueryMap(r.Context(), "select "+jobListCols+`, j.output, j.result,
+	row, err := m.a.QueryMap(r.Context(), "select "+jobListCols+`, j.output, j.result, j.note,
 		case when j.kind in ('script') then j.payload - 'content' - 'variables' else j.payload end as payload
 		from jobs j join devices d on d.id = j.device_id where j.id = $1`, id)
 	if err != nil {

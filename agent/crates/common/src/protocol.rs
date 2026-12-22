@@ -102,6 +102,7 @@ pub const CAPABILITIES: &[&str] = &[
     "software_replace",
     "choco_business",
     "file_library",
+    "script_fields",
 ];
 
 /// Announced in `hello` besides [`CAPABILITIES`] when the agent can relay to the JIT module's broker
@@ -1302,6 +1303,11 @@ pub struct ScriptPayload {
     pub content: String,
     #[serde(default, deserialize_with = "null_as_default")]
     pub variables: BTreeMap<String, String>,
+    /// The device's and its client's custom field values, by environment variable (`KJ_FIELD_<KEY>`,
+    /// `KJ_CLIENT_FIELD_<KEY>`). Kept as plain JSON: an entry the agent cannot accept is left out and named, and the
+    /// script still runs.
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub fields: BTreeMap<String, Value>,
     /// Library files the script uses (section 15.3), each set as the environment variable it names.
     #[serde(default, deserialize_with = "null_as_default")]
     pub files: Vec<ScriptLibraryFile>,
@@ -1313,6 +1319,7 @@ impl std::fmt::Debug for ScriptPayload {
             .field("language", &self.language)
             .field("content", &format_args!("<{} bytes>", self.content.len()))
             .field("variables", &self.variables.keys().collect::<Vec<_>>())
+            .field("fields", &self.fields.keys().collect::<Vec<_>>())
             .field("files", &self.files)
             .finish()
     }
@@ -2104,18 +2111,19 @@ mod tests {
     fn secrets_in_jobs_and_terminal_input_never_show_in_debug_output() {
         let job: Job = serde_json::from_value(json!({
             "job_id": 7, "kind": "script", "name": "Map drive",
-            "payload": {"language": "powershell", "content": "net use", "variables": {"DRIVE_PASSWORD": "Hunter2-Secret"}}
+            "payload": {"language": "powershell", "content": "net use", "variables": {"DRIVE_PASSWORD": "Hunter2-Secret"},
+                        "fields": {"KJ_FIELD_ADMIN_PW": "Hunter2-Field"}}
         }))
         .expect("job");
         let printed = format!("{job:?}");
         assert!(
-            !printed.contains("Hunter2-Secret") && printed.contains("Map drive"),
+            !printed.contains("Hunter2") && printed.contains("Map drive"),
             "{printed}"
         );
         let script: ScriptPayload = serde_json::from_value(job.payload.clone()).expect("payload");
         let printed = format!("{script:?}");
         assert!(
-            !printed.contains("Hunter2-Secret") && printed.contains("DRIVE_PASSWORD"),
+            !printed.contains("Hunter2") && printed.contains("DRIVE_PASSWORD") && printed.contains("KJ_FIELD_ADMIN_PW"),
             "{printed}"
         );
         assert_eq!(script.variables["DRIVE_PASSWORD"], "Hunter2-Secret");
@@ -2244,7 +2252,8 @@ mod tests {
         assert_eq!(v["safe_mode"], true);
         assert_eq!(v["server_url"], "https://rmm.example.com");
         assert_eq!(v["capabilities"][0], "script");
-        assert_eq!(v["capabilities"].as_array().map(|a| a.len()), Some(20));
+        assert_eq!(v["capabilities"].as_array().map(|a| a.len()), Some(21));
+        assert!(CAPABILITIES.contains(&"script_fields"));
         assert!(CAPABILITIES.contains(&"file_library"));
         assert!(CAPABILITIES.contains(&"software_replace"));
         assert!(CAPABILITIES.contains(&"choco_business"));
@@ -3167,7 +3176,7 @@ mod tests {
         .expect("script");
         assert_eq!(p.variables.get("NAME").map(String::as_str), Some("value"));
         let p: ScriptPayload = serde_json::from_value(json!({"language": "cmd", "content": "ver"})).expect("script");
-        assert!(p.variables.is_empty());
+        assert!(p.variables.is_empty() && p.fields.is_empty());
 
         let p: SoftwareInstallPayload = serde_json::from_value(json!({"package": "git"})).expect("install");
         assert_eq!((p.version, p.params), (None, None));
@@ -3188,8 +3197,9 @@ mod tests {
         assert!(p.all && p.packages.is_empty());
         // The same for the other lists and maps a Go server could leave unallocated; a wrong type stays an error.
         let p: ScriptPayload =
-            serde_json::from_value(json!({"language": "cmd", "content": "ver", "variables": null})).expect("script");
-        assert!(p.variables.is_empty());
+            serde_json::from_value(json!({"language": "cmd", "content": "ver", "variables": null, "fields": null}))
+                .expect("script");
+        assert!(p.variables.is_empty() && p.fields.is_empty());
         let p: AvEnablePayload = serde_json::from_value(json!({"features": null, "all": true})).expect("av enable");
         assert!(p.all && p.features.is_empty());
         let p: InventoryPayload = serde_json::from_value(json!({"sections": null})).expect("inventory");

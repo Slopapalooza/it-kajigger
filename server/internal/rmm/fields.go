@@ -6,6 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
+	"regexp"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -35,40 +38,131 @@ func (m *module) fieldsChanged(ctx context.Context, deviceID int64) {
 	m.recomputeHealth(ctx, deviceID)
 }
 
-// withFieldEnv adds custom field values to a script job's variables; the script's own variables win. The values
-// are added when the job is sent, so they are current and secrets are never stored with the job.
-func withFieldEnv(payload json.RawMessage, env map[string]string) json.RawMessage {
+// scriptFieldsCap marks agents that give scripts the custom field values in a script job's `fields`
+// (docs/agent-protocol.md section 3). Older ones ignore that key, and refuse a job that has the values among its
+// `variables`, whose names may not start with KJ_.
+const scriptFieldsCap = "script_fields"
+
+// maxFieldsBytes bounds the field values of one job as they are encoded: an agent drops the connection at a frame
+// over 4 MiB, of which the script itself may take 2.
+const maxFieldsBytes = 1 << 20
+
+const (
+	noteOldAgent      = "This script ran without the custom fields it reads: the device's agent is too old to pass them on. Update the agent."
+	noteFieldsMissing = "This script ran without these custom fields: "
+)
+
+// withFields adds custom field values to a script job's payload, under a key of their own. They are added when the
+// job is sent, so they are current and secrets are never stored with the job. supported says whether the agent passes
+// them on (scriptFieldsCap); the values are not sent to one that does not. The note is what the job's page says about
+// fields the script does without, "" when there is nothing to say. A script that names a secret field whose value it
+// would not get is an unsendable: like a secret variable, it must not run with an empty password or key.
+func withFields(payload json.RawMessage, v fields.ScriptValues, supported bool) (out json.RawMessage, note string, err error) {
 	var p map[string]json.RawMessage
-	if len(env) == 0 || json.Unmarshal(payload, &p) != nil || p == nil {
-		return payload
+	if len(v.Env)+len(v.Secret) == 0 || json.Unmarshal(payload, &p) != nil || p == nil {
+		return payload, "", nil
 	}
-	vars := map[string]string{}
-	if raw, ok := p["variables"]; ok {
-		_ = json.Unmarshal(raw, &vars)
+	var content string
+	_ = json.Unmarshal(p["content"], &content)
+	var missing []string
+	for _, name := range slices.Sorted(maps.Keys(v.Secret)) {
+		readable := v.Secret[name]
+		if supported && readable {
+			continue
+		}
+		if namesVariable(content, name) {
+			if !readable {
+				return nil, "", unsendable("the value of the custom field " + name + " could not be read; enter it again on the device or client")
+			}
+			return nil, "", unsendable("the script reads the secret custom field " + name + ", and the device's agent is too old to pass it on; update the agent")
+		}
+		missing = append(missing, name+" (its value could not be read)")
 	}
-	for k, v := range env {
-		if _, set := vars[k]; !set {
-			vars[k] = v
+	readsFields := strings.Contains(strings.ToUpper(content), "KJ_")
+	if !supported {
+		if readsFields {
+			note = noteOldAgent
+		}
+		return payload, note, nil
+	}
+	send, size := map[string]json.RawMessage{}, 0
+	for _, name := range slices.Sorted(maps.Keys(v.Env)) {
+		b, err := json.Marshal(v.Env[name])
+		if err != nil {
+			return nil, "", err
+		}
+		if size += len(name) + len(b); size > maxFieldsBytes {
+			size -= len(name) + len(b)
+			missing = append(missing, name+" (the fields together are too large)")
+			continue
+		}
+		send[name] = b
+	}
+	if len(missing) > 0 && readsFields {
+		note = noteFieldsMissing + strings.Join(missing, ", ") + "."
+	}
+	if p["fields"], err = json.Marshal(send); err != nil {
+		return nil, "", err
+	}
+	out, err = json.Marshal(p)
+	return out, note, err
+}
+
+// namesVariable reports whether a script's text has the variable's name as a whole word, whatever its case.
+func namesVariable(content, name string) bool {
+	content, name = strings.ToUpper(content), strings.ToUpper(name)
+	word := func(i int) bool {
+		return i >= 0 && i < len(content) && (content[i] == '_' || content[i] >= '0' && content[i] <= '9' || content[i] >= 'A' && content[i] <= 'Z')
+	}
+	for from := 0; ; {
+		i := strings.Index(content[from:], name)
+		if i < 0 {
+			return false
+		}
+		if i += from; !word(i-1) && !word(i+len(name)) {
+			return true
+		}
+		from = i + 1
+	}
+}
+
+// fieldVariable is the name of a custom field's variable, as an agent reports it.
+var fieldVariable = regexp.MustCompile(`^KJ_(CLIENT_)?FIELD_[A-Za-z0-9_]{1,100}$`)
+
+// noteSkippedFields adds to a job's note the custom fields its agent could not give the script (`skipped_fields` in
+// the result), when the script reads custom fields at all.
+func (m *module) noteSkippedFields(ctx context.Context, jobID int64, result json.RawMessage) {
+	var r struct {
+		Skipped []struct {
+			Name   string `json:"name"`
+			Reason string `json:"reason"`
+		} `json:"skipped_fields"`
+	}
+	if len(result) == 0 || json.Unmarshal(result, &r) != nil {
+		return
+	}
+	var names []string
+	for _, s := range r.Skipped[:min(len(r.Skipped), 50)] {
+		if fieldVariable.MatchString(s.Name) {
+			names = append(names, s.Name+" ("+clipText(s.Reason, 100)+")")
 		}
 	}
-	b, err := json.Marshal(vars)
-	if err != nil {
-		return payload
+	if len(names) == 0 {
+		return
 	}
-	p["variables"] = b
-	out, err := json.Marshal(p)
-	if err != nil {
-		return payload
+	if _, err := m.a.DB.Exec(ctx, `update jobs set note = concat_ws(E'\n', note, $2::text)
+		where id = $1 and payload->>'content' ilike '%kj\_%'`, jobID,
+		noteFieldsMissing+strings.Join(names, ", ")+"."); err != nil {
+		slog.Warn("note custom fields a script did not get", "job", jobID, "err", err)
 	}
-	return out
 }
 
 // afterScript applies a finished script's KJ-FIELD lines and, for a condition check, raises or resolves the alert.
 func (m *module) afterScript(ctx context.Context, deviceID, jobID int64, source string, sourceRef *string, status string, exitCode *int) {
-	var output string
+	var output, note string
 	var clientID int64
-	if err := m.a.DB.QueryRow(ctx, `select j.output, d.client_id from jobs j join devices d on d.id = j.device_id where j.id = $1`,
-		jobID).Scan(&output, &clientID); err != nil {
+	if err := m.a.DB.QueryRow(ctx, `select j.output, d.client_id, coalesce(j.note, '') from jobs j join devices d on d.id = j.device_id where j.id = $1`,
+		jobID).Scan(&output, &clientID, &note); err != nil {
 		return
 	}
 	res, err := fields.ApplyOutput(ctx, m.a, deviceID, clientID, jobID, output)
@@ -110,7 +204,7 @@ func (m *module) afterScript(ctx context.Context, deviceID, jobID int64, source 
 			Data: map[string]any{"job_id": jobID, "changed": res.Changed, "problems": res.Problems}})
 	}
 	if source == "condition" && sourceRef != nil && !strings.HasPrefix(*sourceRef, remediationRef) {
-		m.onScriptCondition(ctx, deviceID, *sourceRef, status, exitCode, res.Output)
+		m.onScriptCondition(ctx, deviceID, *sourceRef, status, exitCode, res.Output, note)
 	}
 	if res.DeviceChanged {
 		m.evalConditions(ctx, deviceID, nil)
@@ -118,8 +212,9 @@ func (m *module) afterScript(ctx context.Context, deviceID, jobID int64, source 
 }
 
 // onScriptCondition raises or resolves a script condition's alert from a check's result. A run that did not
-// finish (timed out, canceled, or never started) leaves the alert as it is.
-func (m *module) onScriptCondition(ctx context.Context, deviceID int64, ref, status string, exitCode *int, output string) {
+// finish (timed out, canceled, or never started) leaves the alert as it is. note is the job's: a check that ran without
+// custom fields it reads may have judged wrongly, so its alert says so.
+func (m *module) onScriptCondition(ctx context.Context, deviceID int64, ref, status string, exitCode *int, output, note string) {
 	if exitCode == nil || status == "timeout" || status == "canceled" {
 		return
 	}
@@ -132,13 +227,17 @@ func (m *module) onScriptCondition(ctx context.Context, deviceID int64, ref, sta
 			continue
 		}
 		met, msg := scriptConditionMet(c, *exitCode, output)
+		title := nonEmpty(c.Name, msg)
+		if note != "" {
+			msg += ". " + note
+		}
 		if !met {
 			if c.autoReset() {
 				m.resolveAlert(ctx, deviceID, ref, "The check passed: "+msg)
 			}
 			return
 		}
-		m.raiseAlert(ctx, alertInput{DeviceID: deviceID, Key: ref, Kind: "script", Severity: c.Severity, Title: nonEmpty(c.Name, msg),
+		m.raiseAlert(ctx, alertInput{DeviceID: deviceID, Key: ref, Kind: "script", Severity: c.Severity, Title: title,
 			Message: msg, Notify: c.notify(), CreateTicket: c.CreateTicket, RunScriptID: c.RunScriptID})
 		return
 	}

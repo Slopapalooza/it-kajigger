@@ -12,6 +12,7 @@ import (
 	"context"
 	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -19,6 +20,7 @@ import (
 	"strings"
 	"time"
 
+	"kajigger/internal/app"
 	"kajigger/internal/httpx"
 )
 
@@ -111,6 +113,7 @@ func (m *module) chocoLicenseInfo(ctx context.Context) (*chocoLicense, error) {
 }
 
 // GET /rmm/choco/business: the license (what it says, never the file) and the sources (never their passwords).
+// license_unreadable: a license is stored that does not open, so it has to be added again.
 func (m *module) getChocoBusiness(w http.ResponseWriter, r *http.Request) error {
 	ctx := r.Context()
 	b, _, err := m.loadChocoBusiness(ctx)
@@ -118,13 +121,14 @@ func (m *module) getChocoBusiness(w http.ResponseWriter, r *http.Request) error 
 		return err
 	}
 	lic, err := m.chocoLicenseInfo(ctx)
-	if err != nil {
+	unreadable := errors.Is(err, app.ErrSecretUnreadable)
+	if err != nil && !unreadable {
 		return err
 	}
 	if b.Sources == nil {
 		b.Sources = []chocoSource{}
 	}
-	httpx.OK(w, map[string]any{"license": lic, "sources": b.Sources, "community": b.community()})
+	httpx.OK(w, map[string]any{"license": lic, "license_unreadable": unreadable, "sources": b.Sources, "community": b.community()})
 	return nil
 }
 
@@ -253,13 +257,18 @@ func (m *module) deleteChocoLicense(w http.ResponseWriter, r *http.Request) erro
 }
 
 // chocoSettingsPayload is what a Chocolatey job carries to the agent: the license file and the sources with their
-// passwords, opened. Nil when Chocolatey for Business was never set up, so agents keep Chocolatey as it is.
+// passwords, opened. Nil when Chocolatey for Business was never set up, so agents keep Chocolatey as it is. A license
+// or password that does not open is an unsendable: without these settings the agent would use whatever sources the
+// device has, the community repository included.
 func (m *module) chocoSettingsPayload(ctx context.Context) (map[string]any, error) {
 	b, set, err := m.loadChocoBusiness(ctx)
 	if err != nil || !set {
 		return nil, err
 	}
 	lic, err := m.a.GetSecret(ctx, chocoBizLicenseKey)
+	if errors.Is(err, app.ErrSecretUnreadable) {
+		return nil, unsendable("the Chocolatey license could not be read; an administrator can upload it again under Administration > Chocolatey packages")
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -268,6 +277,10 @@ func (m *module) chocoSettingsPayload(ctx context.Context) (map[string]any, erro
 		src := map[string]any{"name": s.Name, "url": s.URL, "priority": s.Priority, "username": s.Username, "password": ""}
 		if s.HasPassword {
 			p, err := m.a.GetSecret(ctx, chocoBizPasswordKey(s.Name))
+			if errors.Is(err, app.ErrSecretUnreadable) {
+				return nil, unsendable("the password of the package source " + s.Name +
+					" could not be read; an administrator can enter it again under Administration > Chocolatey packages")
+			}
 			if err != nil {
 				return nil, err
 			}

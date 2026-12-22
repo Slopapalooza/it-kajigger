@@ -326,35 +326,45 @@ func Values(ctx context.Context, a *app.App, entity string, id int64, withHidden
 	return out, rows.Err()
 }
 
+// ScriptValues are the custom field values a script on a device can read, by environment variable.
+type ScriptValues struct {
+	Env map[string]string
+	// Secret names the variables of secret fields that have a value: true when Env holds it, false when the stored
+	// value does not open (it was sealed with another master key).
+	Secret map[string]bool
+}
+
 // ScriptEnv returns the values a script on the device can read, as environment variables: KJ_FIELD_<KEY> for
 // the device's fields and KJ_CLIENT_FIELD_<KEY> for its client's. Secrets are opened when withSecrets, and left out
 // otherwise (ad hoc code from a technician who may not reveal secrets).
-func ScriptEnv(ctx context.Context, a *app.App, deviceID int64, withSecrets bool) (map[string]string, error) {
+func ScriptEnv(ctx context.Context, a *app.App, deviceID int64, withSecrets bool) (ScriptValues, error) {
+	out := ScriptValues{Env: map[string]string{}, Secret: map[string]bool{}}
 	rows, err := a.DB.Query(ctx, `select `+fieldCols+`, v.value, v.value_enc
 		from custom_field_values v join custom_fields f on f.id = v.field_id
 		where f.scripts <> 'none' and (v.device_id = $1 or v.client_id = (select client_id from devices where id = $1))`, deviceID)
 	if err != nil {
-		return nil, err
+		return out, err
 	}
 	defer rows.Close()
-	env := map[string]string{}
 	for rows.Next() {
 		var f Field
 		var val *string
 		var enc []byte
 		if err := rows.Scan(append(f.scanArgs(), &val, &enc)...); err != nil {
-			return nil, err
+			return out, err
 		}
 		switch {
 		case val != nil:
-			env[EnvName(f)] = *val
+			out.Env[EnvName(f)] = *val
 		case enc != nil && withSecrets:
-			if s, err := a.Vault.Open(enc); err == nil {
-				env[EnvName(f)] = s
+			s, err := a.Vault.Open(enc)
+			if err == nil {
+				out.Env[EnvName(f)] = s
 			}
+			out.Secret[EnvName(f)] = err == nil
 		}
 	}
-	return env, rows.Err()
+	return out, rows.Err()
 }
 
 // minMaskedSecret is the shortest secret value MaskSecrets replaces: shorter ones would garble ordinary output.

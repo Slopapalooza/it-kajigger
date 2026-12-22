@@ -9,7 +9,8 @@ import { fmtDate } from "@/lib/format";
 
 type License = { id: string; name: string; type: string; expires: string | null };
 type Source = { name: string; url: string; priority: number; username: string; has_password: boolean };
-type Business = { license: License | null; sources: Source[]; community: boolean };
+/** license_unreadable: a license is stored, but the server cannot open it. */
+type Business = { license: License | null; license_unreadable?: boolean; sources: Source[]; community: boolean };
 /** A source as sent: the password left out keeps it, "" clears it. */
 type SourceIn = { name: string; url: string; priority: number; username: string; password?: string };
 
@@ -169,13 +170,15 @@ export function ChocoBusinessCard() {
               {expiresDay && <> · {expired ? "expired" : "expires"} {fmtDate(expiresDay)}</>}
               {expired && <Badge tone="red" className="ml-2">Expired</Badge>}
             </span>
+          ) : b.license_unreadable ? (
+            <span className="text-red-700">The saved license could not be read, so Chocolatey jobs fail. Upload it again, or remove it.</span>
           ) : (
             <span className="text-ink-600">No Chocolatey for Business license. Devices use Chocolatey's free edition.</span>
           )}
           <input ref={file} type="file" accept=".xml,text/xml,application/xml" className="hidden" onChange={(e) => void upload(e.target.files?.[0])} />
           <span className="ml-auto inline-flex gap-1.5">
             <Button size="sm" icon={Upload} loading={busy} onClick={() => file.current?.click()}>{b.license ? "Replace license" : "Upload license"}</Button>
-            {b.license && <Button size="sm" variant="ghost" icon={Trash2} onClick={() => void removeLicense()}>Remove</Button>}
+            {(b.license || b.license_unreadable) && <Button size="sm" variant="ghost" icon={Trash2} onClick={() => void removeLicense()}>Remove</Button>}
           </span>
         </div>
 

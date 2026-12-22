@@ -179,8 +179,8 @@ func TestReview3ScriptSecrets(t *testing.T) {
 	if strings.Contains(string(payload), "hunter2") {
 		t.Error("the job payload stores the secret in plain text")
 	}
-	if opened := string(m.openPayloadVariables(0, payload, map[string]bool{"PASSWORD": true})); !strings.Contains(opened, `"PASSWORD":"hunter2"`) {
-		t.Errorf("the payload sent to the agent = %s; want the opened value", opened)
+	if opened, err := m.openPayloadVariables(payload, map[string]bool{"PASSWORD": true}); err != nil || !strings.Contains(string(opened), `"PASSWORD":"hunter2"`) {
+		t.Errorf("the payload sent to the agent = %s, %v; want the opened value", opened, err)
 	}
 
 	// ---- policies, including an inherited entry being overridden

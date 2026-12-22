@@ -131,14 +131,14 @@ function ScriptsCard() {
   return (
     <Card title="In scripts">
       <div className="space-y-3 text-[13px] text-ink-600">
-        <p>Scripts get the values as environment variables: <span className="font-mono text-[12px]">KJ_FIELD_&lt;KEY&gt;</span> for the device's fields and <span className="font-mono text-[12px]">KJ_CLIENT_FIELD_&lt;KEY&gt;</span> for its client's.</p>
+        <p>Scripts get the values as environment variables: <span className="font-mono text-[12px]">KJ_FIELD_&lt;KEY&gt;</span> for the device's fields and <span className="font-mono text-[12px]">KJ_CLIENT_FIELD_&lt;KEY&gt;</span> for its client's. A device whose agent is too old for this runs the script without them, and the job says so.</p>
         <p>To set a value, print a line starting with <span className="font-mono text-[12px]">KJ-FIELD</span>. An empty value clears the field; a value in double quotes is read as a JSON string, for line breaks.</p>
         <pre className="overflow-x-auto rounded-lg bg-ink-900 p-3 font-mono text-[12px] leading-relaxed text-ink-100">{`$end = $env:KJ_FIELD_WARRANTY_END
 Write-Output "KJ-FIELD warranty_end=2027-03-31"
 Write-Output "KJ-FIELD bitlocker=On"
 Write-Output "KJ-CLIENT-FIELD site_code=HQ"`}</pre>
         <p>Any device of a client can set the client's fields that scripts can set, so treat their values as untrusted input: quote them, and never run them as commands.</p>
-        <p>Secret values reach saved scripts (scheduled tasks, policies, checks), and ad hoc code only when the technician who runs it may reveal secrets. A secret value a script prints is masked in the job output. Policies can alert on a field with a <span className="font-medium">Custom field</span> condition, or run a check script on a schedule with a <span className="font-medium">Script check</span> condition.</p>
+        <p>Secret values reach saved scripts (scheduled tasks, policies, checks), and ad hoc code only when the technician who runs it may reveal secrets. A saved script that names a secret field fails, instead of running without the value, when the value cannot be read or the agent is too old. A secret value a script prints is masked in the job output. Policies can alert on a field with a <span className="font-medium">Custom field</span> condition, or run a check script on a schedule with a <span className="font-medium">Script check</span> condition.</p>
       </div>
     </Card>
   );

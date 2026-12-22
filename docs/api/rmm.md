@@ -195,13 +195,20 @@ reports the `encryption` section every two minutes.
 `GET /rmm/jobs` filters `device_id, client_id, script_id, status` (`active` = queued/sent/running, or a comma list), `kind`, `source`, `q`.
 Row: `id, device_id, device_name, client_id, client_name, kind, name, status (queued|sent|running|success|failed|timeout|canceled|expired),
 source (manual|policy|schedule|condition|system), script_id, run_as, created_at, not_before, sent_at, started_at, finished_at, exit_code, error, timeout_seconds, created_by_name`.
-`GET /rmm/jobs/{id}` adds `output` (text, grows while running; poll every 1-2 s until the status is final), `result` (object), `payload`, `device_online`.
+`GET /rmm/jobs/{id}` adds `output` (text, grows while running; poll every 1-2 s until the status is final), `result` (object), `note`, `payload`, `device_online`.
+`note` (text or null) names custom fields a script ran without (see Custom fields).
 `POST /rmm/jobs/{id}/cancel`.
 
 A job sent to a device that went away before its agent said it started goes back to `queued` and waits for the
 device until it expires (7 days for manual runs). A started job with no result `timeout_seconds` plus 15 minutes after
 it started becomes `timeout` ("no result was received from the agent"); if the agent sends the result later (after a
 sleep or a lost connection it sends it again on reconnecting), the job takes that result after all.
+
+A job is not sent without a secret it needs. When a stored value does not open (the server's master key changed), or a
+secret script variable was renamed or is no longer secret since the job was queued, the job becomes `failed` with an
+`error` that names the value: `the value of PASSWORD could not be read`, `the password of the package source corp could
+not be read`. The same goes for the Chocolatey license and for a secret custom field the script names. When the
+database does not answer while a job is being sent, the job goes back to `queued` with `not_before` a minute later.
 
 Jobs that reach Chocolatey's community repository (`software_install`, `software_upgrade`, `software_replace`, and
 `patch_scan`, whose `choco outdated` asks it about every installed package) take turns per internet line, since the
@@ -544,9 +551,13 @@ audited).
 
 In scripts: device fields are environment variables `KJ_FIELD_<KEY>` and client fields `KJ_CLIENT_FIELD_<KEY>` (fields
 with `scripts` other than `none`). They are added when the job is sent to the agent, so they are current and never
-stored with the job; a script variable of the same name wins. Secret fields are included for saved scripts (runs,
-scheduled tasks, policy scripts, checks), and for ad hoc code only when the technician who started it has "Reveal
-secrets": ad hoc code can print what it reads, so "Run scripts" alone does not reveal secrets (`jobs.field_secrets`).
+stored with the job. Agents up to 0.1.43 do not pass them to scripts: there a script runs without the values, and when
+it reads any (its text has `KJ_`), the job's `note` says so, as does the alert of a script check. Newer agents leave out
+only a value they cannot accept (longer than 32 KB, for example), and the `note` names it. A script that names a secret
+field fails without running when the value cannot be read or the agent is too old to pass it on. Secret fields are
+included for saved scripts (runs, scheduled tasks, policy scripts, checks), and for ad hoc code only when the
+technician who started it has "Reveal secrets": ad hoc code can print what it reads, so "Run scripts" alone does not
+reveal secrets (`jobs.field_secrets`).
 Saved scripts are written by technicians who can edit automation, and anyone who can run them gets what they print:
 a script that prints a secret shows it, so secret values of the device and its client (4 characters or longer) are
 masked as `********` in job output, stored and shown. A new secret field defaults to `scripts: none` when the request
@@ -951,7 +962,9 @@ One Chocolatey license for every client, and the package sources Chocolatey uses
 something here is set; from then on every Chocolatey job (`software_install`, `software_uninstall`,
 `software_upgrade`, `software_replace`, `patch_scan`) carries the settings, added as the job is sent, so the license
 and passwords are never stored with a job. Agents from 0.1.35 put the license in place, install Chocolatey's licensed
-extension, and set the sources before they run Chocolatey (docs/agent-protocol.md section 3, `chocolatey`).
+extension, and set the sources before they run Chocolatey (docs/agent-protocol.md section 3, `chocolatey`). When the
+stored license or a source's password cannot be read, these jobs fail and say so; none runs with the sources the device
+happens to have. That includes `patch_scan`, so Windows Update scans wait as well until the value is entered again.
 
 A source's user name and password reach every device that runs Chocolatey jobs, and a device's administrators can
 read them (and process auditing can record the password while `choco source add` runs). The feed account must be able
@@ -959,7 +972,7 @@ to read packages only, never publish them. Sources apply to every client, so one
 
 | Method | Path | Notes |
 |---|---|---|
-| GET | `/rmm/choco/business` | `{license: null or {id, name, type, expires}, sources: [{name, url, priority, username, has_password}], community}`. Never the license file or a password |
+| GET | `/rmm/choco/business` | `{license: null or {id, name, type, expires}, license_unreadable, sources: [{name, url, priority, username, has_password}], community}`. `license_unreadable`: a license is stored but cannot be read, so it has to be uploaded again. Never the license file or a password |
 | PUT | `/rmm/choco/business` | admin. `{sources: [{name, url, priority, username, password?}], community}` (at most 10 sources). A name is letters, digits, dots, dashes, and underscores (not `chocolatey` or `chocolatey.licensed`); the address is http or https; priority 0 to 100 (1 first, 0 none). `password` left out keeps the saved one, `""` clears it. `community: false` turns Chocolatey's community repository off on devices. Passwords are sealed |
 | PUT | `/rmm/choco/business/license` | admin. `{license: "<license ...>"}`: the text of `chocolatey.license.xml` (a signed `<license>` document, at most 64 KiB) -> what it says. Sealed |
 | DELETE | `/rmm/choco/business/license` | admin. Devices remove the license they were given with their next Chocolatey job |
