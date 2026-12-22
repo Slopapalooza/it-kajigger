@@ -1,29 +1,34 @@
 //! Proving after a reinstall that this is the device the server knows (protocol section 1.1).
 //!
 //! The proof is a device key the computer has or had. An installation over an existing one takes the keys from
-//! `agent.json`. After an uninstall they are in `reinstall.json`, alone in the locked data folder and sealed like the
-//! ones in `agent.json`; the file counts for 30 days, only on the computer it was written on under the name it had
-//! (a copy made from a disk image gets a name of its own), and the next installation that completes removes it whatever it holds.
+//! `agent.json`. After an uninstall the current one is in `reinstall.json`, alone in the locked data folder and sealed
+//! like the ones in `agent.json`.
+//!
+//! Nothing of the agent is left then that could delete the file later, so its content ends by itself: the uninstall
+//! tells the server (`enroll::uninstalled`), and from that moment the key opens nothing and proves which device this is
+//! for 30 days by the server's clock. When the server does not confirm that, no file is written. The installation that
+//! follows uses the file only on the computer it was written on, under the name it had (a copy made from a disk image
+//! gets a name of its own), and the first one that completes deletes it whatever it holds.
 
 use anyhow::{Context, Result};
 use kajigger_common::files::write_json_atomic;
 use kajigger_common::paths::Paths;
 use serde::{Deserialize, Serialize};
 
-use crate::config::{seal, unseal, AgentConfig, Secret, ServerUrl, MAX_EARLIER_KEYS};
+use crate::config::{seal, unseal, AgentConfig, Secret, ServerUrl};
 
-/// How long the keys of a removed agent count.
+/// How long the key of a removed agent counts. The server has the last word; this only spares it the question.
 const KEPT_FOR_SECS: u64 = 30 * 24 * 60 * 60;
 
 #[derive(Serialize, Deserialize)]
-struct KeptKeys {
+struct KeptKey {
     server_url: String,
     machine_id: String,
     hostname: String,
     /// Unix seconds.
     saved_at: u64,
-    /// Sealed, newest first.
-    keys: Vec<String>,
+    /// Sealed.
+    key: String,
 }
 
 /// Who and when: what a kept file is written for and checked against.
@@ -63,7 +68,8 @@ fn may_send(old: &ServerUrl, new: &ServerUrl) -> bool {
 }
 
 /// Gathers the proof from the installation that is replaced, else from what an uninstall left (`kept`).
-pub fn proof(previous: Option<&AgentConfig>, server: &ServerUrl, kept: Vec<Secret>) -> Proof {
+pub fn proof(previous: Option<&AgentConfig>, server: &ServerUrl, kept: Option<Secret>) -> Proof {
+    let kept: Vec<Secret> = kept.into_iter().collect();
     let Some(config) = previous.filter(|c| may_send(&c.server, server)) else {
         return Proof {
             offer: kept.clone(),
@@ -84,25 +90,25 @@ pub fn proof(previous: Option<&AgentConfig>, server: &ServerUrl, kept: Vec<Secre
     Proof { offer, keep }
 }
 
-/// Leaves the device's keys for an installation that follows. The caller made the data folder and closed it.
-pub fn keep(paths: &Paths, config: &AgentConfig) -> Result<()> {
-    keep_at(paths, config, &Here::current())
+/// Leaves the key the server ended for an installation that follows. The caller made the data folder and closed it.
+pub fn keep(paths: &Paths, server: &ServerUrl, ended: &Secret) -> Result<()> {
+    keep_at(paths, server, ended, &Here::current())
 }
 
-fn keep_at(paths: &Paths, config: &AgentConfig, here: &Here) -> Result<()> {
-    let kept = KeptKeys {
-        server_url: config.server.as_str().to_string(),
+fn keep_at(paths: &Paths, server: &ServerUrl, ended: &Secret, here: &Here) -> Result<()> {
+    let kept = KeptKey {
+        server_url: server.as_str().to_string(),
         machine_id: here.machine_id.clone(),
         hostname: here.hostname.clone(),
         saved_at: here.now,
-        keys: config.approved_keys().iter().map(seal).collect::<Result<_>>()?,
+        key: seal(ended)?,
     };
     write_json_atomic(&paths.reinstall_file(), &kept)
         .with_context(|| format!("could not write {}", paths.reinstall_file().display()))
 }
 
-/// The keys an uninstall left, if they are this computer's and may go to `server`.
-pub fn kept(paths: &Paths, server: &ServerUrl) -> Vec<Secret> {
+/// The key an uninstall left, if it is this computer's and may go to `server`.
+pub fn kept(paths: &Paths, server: &ServerUrl) -> Option<Secret> {
     kept_at(paths, server, &Here::current())
 }
 
@@ -118,13 +124,9 @@ pub fn discard(paths: &Paths) {
     }
 }
 
-fn kept_at(paths: &Paths, server: &ServerUrl, here: &Here) -> Vec<Secret> {
-    let Ok(text) = std::fs::read_to_string(paths.reinstall_file()) else {
-        return Vec::new();
-    };
-    let Ok(kept) = serde_json::from_str::<KeptKeys>(&text) else {
-        return Vec::new();
-    };
+fn kept_at(paths: &Paths, server: &ServerUrl, here: &Here) -> Option<Secret> {
+    let text = std::fs::read_to_string(paths.reinstall_file()).ok()?;
+    let kept: KeptKey = serde_json::from_str(&text).ok()?;
     let ours = !here.machine_id.is_empty()
         && kept.machine_id == here.machine_id
         && kept.hostname.eq_ignore_ascii_case(&here.hostname)
@@ -132,13 +134,9 @@ fn kept_at(paths: &Paths, server: &ServerUrl, here: &Here) -> Vec<Secret> {
         && ServerUrl::parse(&kept.server_url).is_ok_and(|old| may_send(&old, server));
     if !ours {
         log::info!(target: "install", "the key an earlier installation left is not used: it is old, or for another computer or server");
-        return Vec::new();
+        return None;
     }
-    kept.keys
-        .iter()
-        .take(MAX_EARLIER_KEYS)
-        .filter_map(|k| unseal(k).ok())
-        .collect()
+    unseal(&kept.key).ok()
 }
 
 #[cfg(test)]
@@ -168,44 +166,40 @@ mod tests {
         let p = proof(
             Some(&config("https://RMM.example.com:8443", "new", false, &["old"])),
             &server,
-            Vec::new(),
+            None,
         );
         assert_eq!(
             (exposed(&p.offer), exposed(&p.keep)),
             (vec!["new", "old"], vec!["new", "old"])
         );
         // From http to https of the same server, but never the other way, and never to another server.
-        let p = proof(
-            Some(&config("http://rmm.example.com", "k", false, &[])),
-            &server,
-            Vec::new(),
-        );
+        let p = proof(Some(&config("http://rmm.example.com", "k", false, &[])), &server, None);
         assert_eq!(exposed(&p.offer), ["k"]);
         for (old, new) in [
             ("https://rmm.example.com", "http://rmm.example.com"),
             ("https://rmm.example.com", "https://rmm.example.net"),
         ] {
-            let p = proof(Some(&config(old, "k", false, &["e"])), &url(new), Vec::new());
+            let p = proof(Some(&config(old, "k", false, &["e"])), &url(new), None);
             assert!(p.offer.is_empty() && p.keep.is_empty(), "{old} -> {new}");
         }
         // One that waits for a technician is offered, so the request goes on, but it is not kept as proof.
         let p = proof(
             Some(&config("https://rmm.example.com", "waits", true, &["old"])),
             &server,
-            Vec::new(),
+            None,
         );
         assert_eq!(
             (exposed(&p.offer), exposed(&p.keep)),
             (vec!["waits", "old"], vec!["old"])
         );
         // Nothing installed: what the uninstall left.
-        let p = proof(None, &server, vec![Secret::new("kept")]);
+        let p = proof(None, &server, Some(Secret::new("kept")));
         assert_eq!((exposed(&p.offer), exposed(&p.keep)), (vec!["kept"], vec!["kept"]));
-        assert!(proof(None, &server, Vec::new()).offer.is_empty());
+        assert!(proof(None, &server, None).offer.is_empty());
     }
 
     #[test]
-    fn keys_left_by_an_uninstall_count_here_and_for_a_while() {
+    fn the_key_left_by_an_uninstall_counts_here_and_for_a_while() {
         let paths = Paths::new(
             std::env::temp_dir().join(format!("kajigger-reinstall-test-{}", uuid::Uuid::new_v4().as_simple())),
         );
@@ -217,21 +211,23 @@ mod tests {
         };
         let day = 24 * 60 * 60;
         let server = url("https://rmm.example.com");
-        let left = config("https://rmm.example.com", "kjd_42_current", false, &["kjd_42_earlier"]);
-        let leave = || keep_at(&paths, &left, &here("guid", "PC-1", 1000 * day)).expect("keep");
+        let leave = || {
+            let ended = Secret::new("kjd_42_ended");
+            keep_at(&paths, &server, &ended, &here("guid", "PC-1", 1000 * day)).expect("keep")
+        };
 
         leave();
         let text = std::fs::read_to_string(paths.reinstall_file()).expect("read");
         if cfg!(windows) {
             assert!(!text.contains("kjd_42_"), "keys must be sealed");
         }
-        let keys = kept_at(&paths, &server, &here("guid", "pc-1", 1029 * day));
-        assert_eq!(exposed(&keys), ["kjd_42_current", "kjd_42_earlier"]);
+        let key = kept_at(&paths, &server, &here("guid", "pc-1", 1029 * day));
+        assert_eq!(key.expect("kept").expose(), "kjd_42_ended");
         // Still there for an installation that was refused and starts again; gone after one that completed.
-        assert_eq!(kept_at(&paths, &server, &here("guid", "PC-1", 1000 * day)).len(), 2);
+        assert!(kept_at(&paths, &server, &here("guid", "PC-1", 1000 * day)).is_some());
         discard(&paths);
         discard(&paths);
-        assert!(kept_at(&paths, &server, &here("guid", "PC-1", 1000 * day)).is_empty());
+        assert!(kept_at(&paths, &server, &here("guid", "PC-1", 1000 * day)).is_none());
 
         for (why, server, here) in [
             (
@@ -262,7 +258,7 @@ mod tests {
             ),
         ] {
             leave();
-            assert!(kept_at(&paths, &url(server), &here).is_empty(), "{why}");
+            assert!(kept_at(&paths, &url(server), &here).is_none(), "{why}");
         }
         let _ = std::fs::remove_dir_all(&paths.data_dir);
     }

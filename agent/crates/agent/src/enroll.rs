@@ -106,6 +106,41 @@ pub async fn enroll(
     Ok(parsed)
 }
 
+/// How long an uninstall waits for the server.
+const UNINSTALLED_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Tells the server that this agent is being uninstalled. The server ends the device's key: from then on it opens
+/// nothing, and proves for 30 days, by the server's clock, that a new installation is this device. Returns that key: the
+/// one of `keys` (the approved ones, newest first) that the server knows as the device's.
+pub async fn uninstalled(http: &reqwest::Client, server: &ServerUrl, keys: &[Secret]) -> Result<Secret, String> {
+    let ask = async {
+        for key in keys {
+            let status = http
+                .post(server.agent_endpoint("/uninstalled"))
+                .bearer_auth(key.expose())
+                .send()
+                .await
+                .map_err(|e| format!("could not reach the server: {}", describe(&e)))?
+                .status();
+            match status.as_u16() {
+                200 => return Ok(key.clone()),
+                401 => continue,
+                404 => return Err("the server is older than this agent and cannot end the key".to_string()),
+                other => return Err(format!("the server answered {other}")),
+            }
+        }
+        Err("the server does not know this device's key".to_string())
+    };
+    tokio::time::timeout(UNINSTALLED_TIMEOUT, ask)
+        .await
+        .unwrap_or_else(|_| {
+            Err(format!(
+                "the server did not answer within {} seconds",
+                UNINSTALLED_TIMEOUT.as_secs()
+            ))
+        })
+}
+
 /// A request error without the URL (which never contains secrets here, but
 /// short messages read better in the log).
 pub fn describe(e: &reqwest::Error) -> String {
@@ -132,6 +167,58 @@ pub fn describe(e: &reqwest::Error) -> String {
 mod tests {
     use super::*;
     use kajigger_common::protocol::Approval;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A server that answers one request after another with these statuses, and returns what it was asked.
+    async fn answers(statuses: &'static [u16]) -> (ServerUrl, tokio::task::JoinHandle<Vec<String>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let url = format!("http://127.0.0.1:{}", listener.local_addr().expect("addr").port());
+        let task = tokio::spawn(async move {
+            let mut asked = Vec::new();
+            for status in statuses {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).await.expect("read");
+                asked.push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let reply = format!("HTTP/1.1 {status} X\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}");
+                stream.write_all(reply.as_bytes()).await.expect("write");
+            }
+            asked
+        });
+        (ServerUrl::parse(&url).expect("url"), task)
+    }
+
+    #[tokio::test]
+    async fn an_uninstall_ends_the_key_the_server_knows() {
+        let http = crate::net::http_client().expect("client");
+        let keys = [
+            Secret::new("kjd_42_newest"),
+            Secret::new("kjd_42_known"),
+            Secret::new("kjd_42_older"),
+        ];
+        // The first one is not the device's key there (a restored server); the next one is, and no other is sent.
+        let (server, asked) = answers(&[401, 200]).await;
+        let ended = uninstalled(&http, &server, &keys).await.expect("ended");
+        assert_eq!(ended.expose(), "kjd_42_known");
+        let asked = asked.await.expect("join");
+        assert!(asked[0].starts_with("POST /agent/v1/uninstalled ") && asked[0].contains("Bearer kjd_42_newest"));
+        assert!(asked[1].contains("Bearer kjd_42_known"), "{asked:?}");
+        // Without the server's word there is no key to keep.
+        for (statuses, why) in [
+            (&[401, 401, 401][..], "does not know"),
+            (&[404][..], "older than this agent"),
+            (&[403][..], "answered 403"),
+            (&[500][..], "answered 500"),
+        ] {
+            let (server, asked) = answers(statuses).await;
+            let e = uninstalled(&http, &server, &keys).await.expect_err(why);
+            assert!(e.contains(why), "{e}");
+            assert_eq!(asked.await.expect("join").len(), statuses.len());
+        }
+        let gone = ServerUrl::parse("http://127.0.0.1:1").expect("url");
+        let e = uninstalled(&http, &gone, &keys).await.expect_err("nobody there");
+        assert!(e.contains("could not reach the server"), "{e}");
+    }
 
     #[test]
     fn refusals_are_permanent() {

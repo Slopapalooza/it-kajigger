@@ -29,10 +29,11 @@ pub enum Command {
         #[arg(long)]
         allow_http: bool,
     },
-    /// Stop and remove the service, tray autostart, and data. For 30 days this computer keeps, readable by
-    /// administrators only, the key that lets a new installation prove that it is the same device.
+    /// Stop and remove the service, tray autostart, and data. One file stays, readable by administrators only: with
+    /// the key in it, an installation within 30 days proves that it is the same device. The server accepts that key
+    /// for nothing else, and not at all after 30 days.
     Uninstall {
-        /// Keep nothing: a later installation has to be confirmed by a technician. For a computer that becomes a
+        /// Leave no file: a later installation has to be confirmed by a technician. For a computer that becomes a
         /// disk image or goes to someone else.
         #[arg(long)]
         forget: bool,

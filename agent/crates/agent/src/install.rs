@@ -814,8 +814,9 @@ mod imp {
         }
     }
 
-    /// `itkj-agent uninstall`: reverses everything `install` did. Unless `forget`, the device's keys stay for 30 days in
-    /// one file only administrators can read, so an agent installed again proves that it is the same device.
+    /// `itkj-agent uninstall`: reverses everything `install` did. Unless `forget`, the server ends the device's key, and
+    /// the key stays in one file only administrators can read: for 30 days an agent installed again proves with it that
+    /// it is the same device.
     pub fn uninstall(forget: bool) -> Result<()> {
         require_elevation()?;
         let paths = Paths::resolve(None);
@@ -924,19 +925,25 @@ mod imp {
         } else {
             AgentConfig::load(&paths).ok().flatten()
         };
+        let ended = config
+            .filter(|c| !c.approved_keys().is_empty())
+            .map(|c| (end_key(&c), c.server));
         if paths.data_dir.exists() {
             if let Err(e) = std::fs::remove_dir_all(&paths.data_dir) {
                 problems.push(format!("could not remove {}: {e}", paths.data_dir.display()));
             }
         }
-        if let Some(config) = config.filter(|c| !c.approved_keys().is_empty()) {
-            match keep_keys(&paths, &config) {
+        if let Some((ended, server)) = ended {
+            match ended.and_then(|key| keep_key(&paths, &server, &key)) {
                 Ok(()) => println!(
-                    "{} keeps this device's key for 30 days, for administrators only, so that a new installation is recognized. \
-                     To keep nothing, run the uninstall with --forget.",
+                    "Installed again on this computer within 30 days, the agent is recognized as the same device. The key it proves \
+                     that with is in {}, for administrators only; the server accepts it for nothing else, and not at all after \
+                     30 days. The next installation deletes the file. Without one it stays, and you can delete it.",
                     paths.reinstall_file().display()
                 ),
-                Err(e) => println!("This device's key was not kept ({e:#}); a new installation has to be confirmed by a technician."),
+                Err(e) => println!(
+                    "Nothing was kept to recognize this device by ({e:#}). A technician may have to confirm a new installation."
+                ),
             }
         }
         // The SYSTEM children's temporary folder (B-14). Not a problem when something still holds a file in it.
@@ -961,9 +968,22 @@ mod imp {
         }
     }
 
+    /// Has the server end the device's key, and returns it.
+    fn end_key(config: &AgentConfig) -> Result<Secret> {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        let http = crate::net::http_client()?;
+        runtime
+            .block_on(crate::enroll::uninstalled(
+                &http,
+                &config.server,
+                &config.approved_keys(),
+            ))
+            .map_err(|e| anyhow!(e))
+    }
+
     /// Leaves the file `crate::reinstall` describes in an otherwise empty data folder, closed to everyone but SYSTEM
     /// and administrators before the file is written.
-    fn keep_keys(paths: &Paths, config: &AgentConfig) -> Result<()> {
+    fn keep_key(paths: &Paths, server: &ServerUrl, ended: &Secret) -> Result<()> {
         set_aside_untrusted_data_folders(paths)?;
         std::fs::create_dir_all(&paths.data_dir)
             .with_context(|| format!("could not create {}", paths.data_dir.display()))?;
@@ -972,7 +992,7 @@ mod imp {
         if look_at(&paths.data_dir)? != super::Found::Trusted {
             bail!("{} was replaced while it was being made", paths.data_dir.display());
         }
-        crate::reinstall::keep(paths, config)?;
+        crate::reinstall::keep(paths, server, ended)?;
         // Whichever administrator installs next trusts the folder.
         hand_to_administrators(paths);
         Ok(())

@@ -66,9 +66,12 @@ itkj-agent collect <system|software|patches|antivirus|threats|encryption|metrics
   that installation's device key that this is the same device; without a proof a technician has to accept the computer
   on the device's page, and `install` says so (protocol section 1.1).
 - `uninstall` (elevated) reverses all of it and releases network isolation if it is active. It finishes from a copy
-  of the agent in `%ProgramFiles%\ITKJ` (`itkj-uninstall-<random>.exe`, deleted at the next restart). It leaves the
-  device's keys in `reinstall.json` for 30 days, so that a new installation is recognized as the same device. With
-  `--forget` it leaves nothing: use that before the computer becomes a disk image or goes to someone else.
+  of the agent in `%ProgramFiles%\ITKJ` (`itkj-uninstall-<random>.exe`, deleted at the next restart). It tells
+  the server, which ends the device's key, and leaves the key in `reinstall.json`: for 30 days it proves that a new
+  installation is the same device, and the server accepts it for nothing else. The next installation deletes the file;
+  without one the file stays, and after 30 days the key in it is worth nothing. If the server does not confirm, no file
+  is left. With `--forget` it leaves no file and does not call the server: use that before the computer becomes a disk
+  image or goes to someone else.
 - `service` is what the service manager runs. It is not meant to be started by hand.
 - `run` runs the agent in a terminal until Ctrl+C. `--server` and `--deploy` (or `--token`) are only needed the
   first time for a data directory.
@@ -119,7 +122,7 @@ which the tray honors too; both are for development).
 | Path | Contents | Access |
 |---|---|---|
 | `agent.json` | Server URL, device id, device key, and the client's deployment ID (or, until the server sends that, an enrollment token), and up to three earlier device keys as proof for a later enrollment. The keys and the token are encrypted with DPAPI in machine scope. | SYSTEM, Administrators |
-| `reinstall.json` | Only after `uninstall`: the device's keys, encrypted the same way, for an installation that follows within 30 days on the same computer. The next installation that completes deletes it. | SYSTEM, Administrators |
+| `reinstall.json` | Only after `uninstall`: the device's key, encrypted the same way. For 30 days from the uninstall the server takes it as proof that a new installation on this computer is the same device, and for nothing else. The next installation that completes deletes the file; nothing else does. | SYSTEM, Administrators |
 | `policy.json` | The last policy the server sent, as received. | SYSTEM, Administrators |
 | `state.json` | Bookkeeping: reported threats, triggered conditions, last version, when Defender settings were applied. | SYSTEM, Administrators |
 | `runtime-status.json` | Connection state, and the last policy the agent refused, for `status`. | SYSTEM, Administrators |
