@@ -475,6 +475,8 @@ pub enum EventKind {
     Library,
     /// A configuration (section 16.35): `data.action` says what happened.
     Configuration,
+    /// The agent refused a policy and keeps the one it has (section 4).
+    PolicyRefused,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

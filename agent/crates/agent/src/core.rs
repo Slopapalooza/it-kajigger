@@ -62,8 +62,8 @@ pub struct RuntimeStatus {
     pub isolated: bool,
     pub safe_mode: bool,
     pub last_error: Option<String>,
-    /// The newest policy the agent refused, until a policy at least as new is applied. The protocol has no
-    /// message for it, so `itkj-agent status` is where a technician on the device sees it.
+    /// The newest policy the agent refused, until a policy at least as new is applied. The server gets a
+    /// `policy_refused` event; `itkj-agent status` is where a technician on the device sees it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refused_policy: Option<RefusedPolicy>,
 }
@@ -217,9 +217,6 @@ impl ReleaseGate {
         false
     }
 }
-
-/// The last policy version that was refused, so the same refusal is logged once and not after every reconnect.
-static REFUSED_POLICY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 
 /// While approval is pending the agent only sends heartbeats and `system` inventory.
 pub fn allowed_while_pending(message: &AgentMessage) -> bool {
@@ -736,19 +733,26 @@ impl Core {
         let config = match PolicyConfig::from_value(&raw) {
             Ok(c) => c,
             Err(e) => {
-                // The protocol has no event for a refused policy (the device keeps the version it applied, which its
-                // heartbeats report), so the log says so, once per version: the server sends the same policy again
-                // after every reconnect.
-                if REFUSED_POLICY.swap(version, Ordering::SeqCst) != version {
+                let reason = kajigger_common::validate::clean_text(&e.to_string(), REFUSED_POLICY_REASON_CHARS, false);
+                // Once per version, also across restarts: heartbeats go on reporting the version the device keeps, so
+                // the server sends the same policy again.
+                let reported = self.state.lock().unwrap_or_else(|e| e.into_inner()).refused_policy_reported;
+                if reported == Some(version) {
+                    log::debug!(target: "policy", "policy version {version} is not valid and was ignored again");
+                } else {
+                    let kept = self.policy().version;
                     log::error!(
                         target: "policy",
-                        "policy version {version} is not valid and was ignored; the device keeps policy version {}: {e}",
-                        self.policy().version
+                        "policy version {version} is not valid and was ignored; the device keeps policy version {kept}: {e}"
                     );
-                } else {
-                    log::debug!(target: "policy", "policy version {version} is not valid and was ignored again");
+                    self.emit_event(Event::other(
+                        EventKind::PolicyRefused,
+                        Severity::Error,
+                        format!("The agent refused policy version {version} and keeps the policy it has: {reason}"),
+                        json!({ "version": version, "kept_version": kept, "reason": reason }),
+                    ));
+                    self.with_state(|s| s.refused_policy_reported = Some(version));
                 }
-                let reason = kajigger_common::validate::clean_text(&e.to_string(), REFUSED_POLICY_REASON_CHARS, false);
                 self.update_runtime_status(|s| {
                     if s.refused_policy.as_ref().is_none_or(|r| r.version != version) {
                         s.refused_policy = Some(RefusedPolicy {
@@ -766,6 +770,10 @@ impl Core {
         }
         *self.policy.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(PolicyState { version, config });
         log::info!(target: "policy", "policy version {version} stored");
+        let reported = self.state.lock().unwrap_or_else(|e| e.into_inner()).refused_policy_reported;
+        if reported.is_some() {
+            self.with_state(|s| s.refused_policy_reported = None);
+        }
         self.update_runtime_status(|s| {
             if s.refused_policy.as_ref().is_some_and(|r| r.version <= version) {
                 s.refused_policy = None;
@@ -2273,7 +2281,7 @@ mod tests {
     }
 
     /// A refused policy shows in `itkj-agent status` (through `runtime-status.json`) until a policy at least as
-    /// new is applied. Nothing goes on the wire.
+    /// new is applied, and is reported to the server once.
     #[tokio::test]
     async fn a_refused_policy_is_shown_in_the_status_until_a_newer_one_applies() {
         let core = testing::core(false);
@@ -2293,13 +2301,37 @@ mod tests {
         assert_eq!(core.policy().version, 0, "the device keeps what it had");
         let text = crate::status::report(&core.paths).join("\n");
         assert!(text.contains("Refused policy:   version 5"), "{text}");
+        let reported = |core: &Core| -> Vec<Value> {
+            let events = core.outbox.pending(10).into_iter().map(|(_, m)| serde_json::to_value(m).expect("json"));
+            events.filter(|e| e["kind"] == "policy_refused").collect()
+        };
+        let events = reported(&core);
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0]["type"], "event");
+        assert_eq!(events[0]["severity"], "error");
+        assert_eq!(
+            events[0]["data"],
+            json!({ "version": 5, "kept_version": 0, "reason": refused.reason })
+        );
+        assert_eq!(
+            AgentState::load(&core.paths.state_file()).refused_policy_reported,
+            Some(5),
+            "a restarted agent does not report it again"
+        );
+        core.accept_policy(5, json!({"agent": {"heartbeat_seconds": "often"}})).await;
+        assert_eq!(reported(&core).len(), 1, "the same version again is not reported again");
+        core.accept_policy(7, json!({"agent": 7})).await;
+        assert_eq!(reported(&core).len(), 2, "another version is");
+        core.accept_policy(8, json!({})).await;
+        assert_eq!(core.with_state(|s| s.refused_policy_reported), None);
+        core.accept_policy(9, json!({"agent": 7})).await;
 
         core.accept_policy(4, json!({})).await;
         assert!(
             runtime(&core).refused_policy.is_some(),
             "an older policy does not clear it"
         );
-        core.accept_policy(6, json!({})).await;
+        core.accept_policy(10, json!({})).await;
         assert!(runtime(&core).refused_policy.is_none());
         testing::cleanup(&core);
     }

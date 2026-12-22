@@ -679,9 +679,17 @@ pub fn registry_refused(path: &str, name: Option<&str>, user: bool) -> Option<St
     None
 }
 
+/// Whether a text starts with an ASCII prefix, in any case. By bytes: the prefix's length may lie inside a letter of
+/// the text, where a slice of it would panic.
+pub(super) fn starts_ignore_case(text: &str, prefix: &str) -> bool {
+    text.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|b| b.eq_ignore_ascii_case(prefix.as_bytes()))
+}
+
 /// A path segment or value name that starts with `ITKJ`.
 fn itkj(path: &str, name: Option<&str>) -> bool {
-    let starts = |s: &str| s.len() >= 4 && s[..4].eq_ignore_ascii_case("itkj");
+    let starts = |s: &str| starts_ignore_case(s, "itkj");
     path.split('\\').any(starts) || name.is_some_and(starts)
 }
 
@@ -2152,7 +2160,7 @@ pub const SERVICES_NEVER: &[&str] = &[
 
 /// Why a service may not be managed, or `None`.
 pub fn service_refused(name: &str) -> Option<String> {
-    if name.len() >= 4 && name[..4].eq_ignore_ascii_case("itkj") {
+    if starts_ignore_case(name, "itkj") {
         return Some(format!(
             "{} is part of IT-Kajigger and is never managed here",
             short(name)
@@ -2497,5 +2505,27 @@ mod tests {
             json!({ "features": [{ "name": "MicrosoftWindowsPowerShellV2Root", "state": "disabled" }] })
         ))
         .is_ok());
+    }
+
+    /// The fourth byte of these names lies inside a letter: they are compared like any other name.
+    #[test]
+    fn names_with_letters_outside_ascii_are_read() {
+        for name in ["Menü", "Café", "Größe", "名前", "АСУ", "ab€", "ü"] {
+            let r = parse_registry(&obj(json!({ "hive": "machine", "values": [
+                { "path": format!(r"SOFTWARE\Acme\{name}"), "name": name, "type": "sz", "data": name } ] })))
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(r.values.len(), 1);
+            let f = parse_features_services(&obj(
+                json!({ "services": [{ "name": name, "startup": "manual" }] }),
+            ))
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(f.services[0].name, name);
+        }
+        // What starts with the product's letters stays refused, whatever follows them.
+        for name in ["ITKJü", "itkj名前"] {
+            assert!(service_refused(name).is_some(), "{name}");
+            let value = json!({ "path": r"SOFTWARE\Acme", "name": name, "type": "sz", "data": "x" });
+            assert!(parse_registry(&obj(json!({ "hive": "machine", "values": [value] }))).is_err(), "{name}");
+        }
     }
 }

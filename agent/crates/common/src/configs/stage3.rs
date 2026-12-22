@@ -4,7 +4,9 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use super::stage2::{choice, host_ok, mode, no_control, number, object, only, opt_flag, opt_text, present, under, Mode};
+use super::stage2::{
+    choice, host_ok, mode, no_control, number, object, only, opt_flag, opt_text, present, starts_ignore_case, under, Mode,
+};
 use super::{short, text, SecretText};
 
 /// The stage 3 capabilities (16.18).
@@ -1198,7 +1200,7 @@ pub fn program_ok(p: &str) -> bool {
     const VARS: [&str; 5] = ["%ProgramFiles%", "%ProgramFiles(x86)%", "%ProgramData%", "%SystemRoot%", "%SystemDrive%"];
     let b = p.as_bytes();
     let absolute = b.len() > 3 && b[0].is_ascii_alphabetic() && &b[1..3] == b":\\";
-    let var = VARS.iter().any(|v| p.len() > v.len() && p[..v.len()].eq_ignore_ascii_case(v) && b[v.len()] == b'\\');
+    let var = VARS.iter().any(|v| starts_ignore_case(p, v) && b.get(v.len()) == Some(&b'\\'));
     (absolute || var)
         && p.chars().count() <= 260
         && !p.starts_with(r"\\")
@@ -1894,6 +1896,31 @@ mod tests {
         .unwrap();
         assert_eq!(o.keys(), vec!["office:visio.vba_warnings", "office:word.vba_warnings", "office:word.protected_view"]);
         assert!(parse_office(&obj(json!({ "vba_warnings": "enable_all" }))).is_err());
+    }
+
+    /// Program paths with letters outside ASCII, some of them where one of the %variables% would end.
+    #[test]
+    fn program_paths_with_letters_outside_ascii_are_read() {
+        for path in [
+            r"C:\Program Files\Müller\app.exe",
+            r"C:\Programmé\x.exe",
+            r"C:\Apps\名前\名前.exe",
+            r"C:\Größe\Prüfung\Übersicht.exe",
+            r"%ProgramFiles%\Müller\app.exe",
+            r"%programdata%\名前\x.exe",
+        ] {
+            assert!(program_ok(path), "{path}");
+            let rule = json!({ "name": "Prüfung", "direction": "out", "action": "allow", "program": path });
+            let f = parse_firewall_rules(&obj(json!({ "rules": [rule] }))).unwrap_or_else(|e| panic!("{path}: {e}"));
+            assert_eq!(f.rules[0].program.as_deref(), Some(path));
+        }
+        // At every length, so a letter lies across the end of each variable's name.
+        for n in 0..24 {
+            for letter in ["é", "€", "😀"] {
+                assert!(!program_ok(&format!("{}{letter}{letter}", "x".repeat(n))));
+                assert!(!program_ok(&format!("%ProgramFiles{}{letter}", "%".repeat(n))));
+            }
+        }
     }
 
     #[test]

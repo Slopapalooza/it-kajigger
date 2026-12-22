@@ -361,6 +361,9 @@ pub struct AgentState {
     /// When the server first refused this device's own re-enrollment with an unknown deployment ID (Unix
     /// seconds): it keeps trying for 30 days from then (session.rs, `REENROLL_RETRY`).
     pub reenroll_refused_since: Option<u64>,
+    /// The policy version whose refusal was last reported: the server sends the same policy again and again, and hears
+    /// about it once.
+    pub refused_policy_reported: Option<u64>,
 }
 
 impl AgentState {

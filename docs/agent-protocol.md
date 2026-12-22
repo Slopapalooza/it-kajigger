@@ -300,7 +300,7 @@ password only through an audited request (see `docs/api/rmm.md`).
 **`event`** (things the agent noticed on its own)
 
 ```json
-{ "type": "event", "kind": "threat_detected | condition | isolation_changed | user_logon | agent_updated | agent_update | agent_update_failed | reboot_initiated | server_address | library | configuration",
+{ "type": "event", "kind": "threat_detected | condition | isolation_changed | user_logon | agent_updated | agent_update | agent_update_failed | reboot_initiated | server_address | library | configuration | policy_refused",
   "severity": "info | success | warning | error", "message": "human-readable", "data": { } }
 ```
 
@@ -320,6 +320,8 @@ Required `data` by kind:
 - `agent_update_failed` (severity `error`, section 10): `{ "component": "agent" | "tray", "version": "...", "reason": "..." }` for a
   downloaded build that was refused, or `{ "component": "signing", "reason": "..." }` for a publisher list that was
   refused (section 10.1).
+- `policy_refused` (severity `error`, section 4): `{ "version": 1234, "kept_version": 1200, "reason": "..." }`. Sent once per
+  version (stored with the other events, so it survives a lost connection).
 
 The server keeps an event's `data` in the device's activity only up to 16 KiB (as JSON); larger data is recorded as
 `{ "truncated": true, "bytes": n }` and the message is kept. It acts on the fields above as before.
@@ -852,10 +854,10 @@ recovery key for the drive.
 The server sends the *effective* policy (parent chain already merged). Every key is optional; the agent
 uses the defaults shown when a key is absent. `null` counts as absent (the default applies), and `null` items in a
 list are left out. A value of the wrong type (a number as a string, a fraction where a whole number belongs) makes
-the agent refuse the whole policy: it keeps the policy it had, logs why on the device (`itkj-agent status` shows it
-too, section 8), and its heartbeats go on
-reporting the old `policy_version`. Keys the agent does not know are ignored; `agent.trust_signing_certificate`
-(section 10) and `antivirus.on_threat.create_ticket` and `alert_severity` are for the server only.
+the agent refuse the whole policy, and so does a value that crashes the code that reads it: it keeps the policy it had,
+logs why on the device (`itkj-agent status` shows it too, section 8), reports a `policy_refused` event (section 2; the
+device's activity shows it), and its heartbeats go on reporting the old `policy_version`. Keys the agent does not know
+are ignored; `agent.trust_signing_certificate` (section 10) and `antivirus.on_threat.create_ticket` and `alert_severity` are for the server only.
 
 ```json
 {
