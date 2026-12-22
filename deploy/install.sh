@@ -972,8 +972,8 @@ EOF
 		if ((INTERACTIVE)); then
 			cat >/dev/tty <<'EOF'
 
-The script can create the first administrator, which closes the first-run page at once: until someone creates one,
-anyone who reaches that page can. Connecting NetBox and getting a certificate here need it.
+The script can create the first administrator, so nobody has to enter the setup code on the first-run page.
+Connecting NetBox and getting a certificate here need it.
 EOF
 			if ask_yn "Create the first administrator now?" y; then ADMIN=yes; fi
 		fi
@@ -1881,7 +1881,11 @@ read_first_run() {
 		# update volume was left on this host.
 		if ((EXISTING == 0)); then
 			SETUP_CODE=$(setup_code --reopen)
-			if [[ -n $SETUP_CODE ]]; then FIRST_RUN=code; fi
+			if [[ -n $SETUP_CODE ]]; then
+				FIRST_RUN=code
+				CHANGES+=("opened the first-run page again (this host had an earlier installation's update volume)")
+				info "Opened the first-run page again: it was closed because this host had an earlier installation's update volume."
+			fi
 		fi
 	elif contains "$st" '"setup_code_required":[[:space:]]*true'; then
 		FIRST_RUN=code
@@ -1894,7 +1898,7 @@ read_first_run() {
 }
 
 create_admin() {
-	local cookie args=()
+	local cookie out args=()
 	API_BASE=$(api_base)
 	read_first_run
 	if [[ -n $SETUP_CODE ]]; then
@@ -1912,8 +1916,17 @@ create_admin() {
 	log "API POST /api/v1/auth/setup: ${API_CODE:-no answer}"
 	if [[ $API_CODE == 409 ]]; then
 		rm -f "$TMP/setup.hdr"
-		warn "The server has an administrator already: someone created one before the script could." \
-			"If it was not you or a colleague, take this server off the network and install it afresh."
+		out=$(cat "$TMP/api.out" 2>/dev/null || true)
+		if contains "$out" '"code":[[:space:]]*"setup_closed"'; then
+			warn "The script could not create the administrator: this server was set up before, so its first-run page is closed." \
+				"To open it again, run: cd $DIR && docker compose exec kajigger /app/kajigger setup-code --reopen"
+		elif contains "$out" '"code":[[:space:]]*"set_up"|setup has already been completed'; then # the latter: up to 0.1.25
+			warn "The server has an administrator already: someone created one before the script could." \
+				"If it was not you or a colleague, take this server off the network and install it afresh."
+		else
+			out=$(api_error)
+			warn "Creating the administrator failed: ${out%.}."
+		fi
 		return 1
 	fi
 	if [[ $API_CODE != 200 ]]; then

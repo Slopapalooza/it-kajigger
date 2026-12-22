@@ -401,12 +401,17 @@ func (u *Updater) putBackEnv(st *release.Status) error {
 	return nil
 }
 
+// dropSetupCode deletes the setup code, which a first-run restore that worked has used up.
+func (u *Updater) dropSetupCode() {
+	_ = os.Remove(filepath.Join(u.updateDir, release.SetupCodeFile))
+}
+
 // endFirstRun tidies up after a first-run restore that worked: the setup code, the previous .env (it held the empty
 // server's key), and the backup of the empty server, which holds nothing. When the backups folder holds other backups, though, the
 // deployment had a past, and they may need the previous master key: then both are kept, the previous .env under a
 // name with the time (.env.before-restore-<UTC time>), and the log says where.
 func (u *Updater) endFirstRun(st *release.Status, freshBackup string) {
-	_ = os.Remove(filepath.Join(u.updateDir, release.SetupCodeFile)) // used up
+	u.dropSetupCode()
 	keep := false
 	for _, b := range u.listBackups() {
 		if b.Name != st.Backup && b.Name != freshBackup {

@@ -452,6 +452,30 @@ func TestInterruptedFirstRunRestoreOpensThePageAgain(t *testing.T) {
 	}
 }
 
+// An updater that stopped during the clean-up, after the restored server passed its checks, takes the restore for done,
+// and the setup code is used up all the same.
+func TestFirstRunRestoreInterruptedInCleanupUsesTheCodeUp(t *testing.T) {
+	u, _, _ := setup(t)
+	ctx := context.Background()
+	startFirstRun(t, u, "first-clean")
+	u.poll(ctx)
+	st := status(t, u)
+	if st.State != release.StateSucceeded {
+		t.Fatalf("restore: %s (%s)", st.State, st.Error)
+	}
+	st.State = release.StateVerifying
+	must(t, release.WriteJSON(u.deployDir, runFile, st, 0o600))
+	must(t, release.WriteJSON(u.updateDir, release.SetupCodeFile, release.SetupCode{Code: "ABCD-EFGH-JKLM"}, 0o600))
+	u.cur = nil
+	u.recoverRun(ctx)
+	if got := status(t, u); got.State != release.StateSucceeded {
+		t.Fatalf("recovery: %s (%s)", got.State, got.Error)
+	}
+	if done, code := setupFiles(t, u); done == nil || code != "" {
+		t.Errorf("after the recovery: record %+v, code %q", done, code)
+	}
+}
+
 // A restore from Server backups leaves the record alone, and does not look for administrators.
 func TestOtherRestoresLeaveTheFirstRunPageAlone(t *testing.T) {
 	u, f, _ := setup(t)

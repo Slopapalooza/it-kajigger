@@ -847,6 +847,9 @@ func (u *Updater) recoverRun(ctx context.Context) {
 	// Stopped after the new version passed its health check (during clean-up): the update worked; rolling it back
 	// would throw away everything written since.
 	if healthy && !rollingBack {
+		if st.Source == release.SourceFirstRun {
+			u.dropSetupCode()
+		}
 		u.finish(&st, release.StateSucceeded, "")
 		return
 	}

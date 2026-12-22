@@ -293,6 +293,7 @@ function RestoreProgress({ runId, onBack }: { runId: string; onBack: () => void 
     retry: false,
   });
   const logRef = useRef<HTMLDivElement>(null);
+  const [leaving, setLeaving] = useState(false);
   const p = q.data;
   useEffect(() => {
     logRef.current?.scrollTo({ top: logRef.current.scrollHeight });
@@ -313,6 +314,12 @@ function RestoreProgress({ runId, onBack }: { runId: string; onBack: () => void 
   const byStep = new Map(p.steps.map((s) => [s.step, s]));
   const shown = STEPS.filter(([k]) => (k === "rollback" ? byStep.has(k) : true));
   const done = TERMINAL.has(p.state);
+  // The page was closed while the restore ran: read whether it is open again before going back to it.
+  const back = async () => {
+    setLeaving(true);
+    await qc.refetchQueries({ queryKey: ["auth-status"] });
+    onBack();
+  };
   const signIn = async () => {
     follow(null);
     await qc.refetchQueries({ queryKey: ["auth-status"] });
@@ -363,7 +370,7 @@ function RestoreProgress({ runId, onBack }: { runId: string; onBack: () => void 
         ))}
       </div>
       {p.state === "succeeded" && <Button variant="primary" className="w-full" onClick={() => void signIn()}>Sign in</Button>}
-      {done && p.state !== "succeeded" && <Button className="w-full" onClick={onBack}>Back</Button>}
+      {done && p.state !== "succeeded" && <Button className="w-full" loading={leaving} onClick={() => void back()}>Back</Button>}
     </div>
   );
 }
