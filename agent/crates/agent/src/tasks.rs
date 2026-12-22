@@ -397,16 +397,8 @@ pub async fn lockdown_refresh(core: Arc<Core>) {
             lapse_reported = None;
             continue;
         }
-        let Ok(permit) = core.safe.authorize("lockdown refresh") else {
+        if !core.refresh_lockdown().await {
             continue;
-        };
-        let manager = core.lockdown.clone();
-        let request = core.lockdown_request(&manager.state().reason);
-        match tokio::task::spawn_blocking(move || manager.refresh(&permit, &request)).await {
-            Ok(Ok(true)) => log::info!(target: "lockdown", "allow rules updated after resolving host names again"),
-            Ok(Ok(false)) => {}
-            Ok(Err(e)) => log::error!(target: "lockdown", "could not refresh the allow rules: {e}"),
-            Err(e) => log::error!(target: "lockdown", "the refresh task failed: {e}"),
         }
         // Isolation was allowed because the policy that keeps a firewall profile open applied only to networks not
         // in use; on such a network now, containment has lapsed, and the server must hear it.

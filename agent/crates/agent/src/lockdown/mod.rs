@@ -53,6 +53,8 @@ pub const MAX_ALLOW_ENTRIES: usize = 1000;
 pub const MAX_ALLOW_HOSTS: usize = 64;
 /// Addresses kept per host name.
 pub const MAX_ADDRESSES_PER_HOST: usize = 32;
+/// Most addresses kept of those the server says it has.
+pub const MAX_TOLD_ADDRESSES: usize = 8;
 /// How long all lookups of one round may take together; they run side by side. A name not answered by then counts
 /// as not resolving (and keeps its last known addresses).
 pub const RESOLVE_BUDGET: Duration = Duration::from_secs(20);
@@ -236,6 +238,8 @@ pub struct State {
     pub addresses: Vec<String>,
     /// Addresses of the server among them (used when DNS is unavailable later).
     pub server_addresses: Vec<String>,
+    /// The addresses the server last said it has. They count while the server's name cannot be looked up.
+    pub told_addresses: Vec<String>,
     /// The agent isolated itself and the server has not confirmed it yet.
     pub awaiting_server: bool,
     /// The policy switches the current rules were built with.
@@ -306,6 +310,20 @@ pub enum StartupOutcome {
     /// had restored the firewall was finished ([`Manager::startup_finished_release`] tells which).
     Recovered,
     Failed(String),
+}
+
+/// Whether the address can be another computer's: not loopback, link-local, multicast, or unspecified.
+fn is_other_computer(ip: &IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            !(v4.is_unspecified() || v4.is_loopback() || v4.is_link_local() || v4.is_multicast() || v4.is_broadcast())
+        }
+        IpAddr::V6(v6) => {
+            let link_local = v6.segments()[0] & 0xffc0 == 0xfe80;
+            !(v6.is_unspecified() || v6.is_loopback() || link_local || v6.is_multicast())
+                && v6.to_ipv4_mapped().is_none()
+        }
+    }
 }
 
 /// Resolves `hosts` side by side and waits at most `budget` for all of them. A name whose lookup has not finished
@@ -439,6 +457,59 @@ impl Manager {
 
     pub fn is_isolated(&self) -> bool {
         self.state().isolated
+    }
+
+    /// Where to reach the server while the machine is isolated, without looking its name up: DNS may be blocked, by the
+    /// lockdown itself for one. The addresses the agent found come first, then those the server told it. Empty when
+    /// the machine is not isolated.
+    pub fn server_addresses(&self) -> Vec<IpAddr> {
+        let state = self.state();
+        let mut out: Vec<IpAddr> = Vec::new();
+        if state.isolated {
+            for a in state.server_addresses.iter().chain(&state.told_addresses) {
+                match a.parse() {
+                    Ok(ip) if !out.contains(&ip) => out.push(ip),
+                    _ => {}
+                }
+            }
+        }
+        out
+    }
+
+    /// Keeps the addresses the server says it has now. Only an isolated machine needs them, and only addresses another
+    /// computer can have are kept. True when they are new; a [`Manager::refresh`] then brings the rules up to date.
+    pub fn learn_server_addresses(&self, told: &[String]) -> bool {
+        let mut told: Vec<String> = told
+            .iter()
+            .take(MAX_ADDRESSES_PER_HOST)
+            .filter_map(|a| a.parse::<IpAddr>().ok())
+            .filter(is_other_computer)
+            .map(|ip| ip.to_string())
+            .collect();
+        told.sort();
+        told.dedup();
+        told.truncate(MAX_TOLD_ADDRESSES);
+        let state = self.state();
+        if told.is_empty() || !state.isolated || told == state.told_addresses {
+            return false;
+        }
+        let kept = self.update_state(|s| {
+            if s.isolated {
+                s.told_addresses = told;
+            }
+        });
+        if let Err(e) = &kept {
+            log::warn!(target: "lockdown", "{e}");
+        }
+        kept.is_ok()
+    }
+
+    /// Marks the machine isolated with these server addresses, without touching the firewall (tests of the connection).
+    #[cfg(test)]
+    pub fn pretend_isolated_with(&self, server_addresses: &[&str]) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.isolated = true;
+        state.server_addresses = server_addresses.iter().map(|a| a.to_string()).collect();
     }
 
     /// Marks the machine isolated without touching the firewall (tests of what waits for isolation to end).
@@ -601,13 +672,12 @@ impl Manager {
             Some(ip) => vec![ip],
             None => resolved.get(&request.server_host).cloned().unwrap_or_default(),
         };
+        let mut told: Vec<IpAddr> = Vec::new();
         if server_ips.is_empty() {
-            // DNS may be unavailable; keep what worked last time.
-            server_ips = previous
-                .server_addresses
-                .iter()
-                .filter_map(|a| a.parse().ok())
-                .collect();
+            // DNS may be unavailable; keep what worked last time, and add what the server says it has now.
+            let parsed = |known: &[String]| known.iter().filter_map(|a| a.parse().ok()).collect();
+            server_ips = parsed(&previous.server_addresses);
+            told = parsed(&previous.told_addresses);
         }
         let mut extra: Vec<String> = Vec::new();
         let mut hosts: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -694,7 +764,7 @@ impl Manager {
             );
             extra.truncate(MAX_ALLOW_ADDRESSES);
         }
-        let mut addresses: Vec<String> = server_ips.iter().map(|ip| ip.to_string()).collect();
+        let mut addresses: Vec<String> = server_ips.iter().chain(&told).map(|ip| ip.to_string()).collect();
         addresses.extend(extra);
         addresses.sort();
         addresses.dedup();
@@ -838,6 +908,7 @@ impl Manager {
             since: now_rfc3339(),
             addresses,
             server_addresses: server_ips.iter().map(|ip| ip.to_string()).collect(),
+            told_addresses: Vec::new(),
             awaiting_server: self_initiated,
             allow_dns: request.allow_dns,
             allow_dhcp: request.allow_dhcp,
@@ -912,6 +983,10 @@ impl Manager {
         let _ops = self.ops();
         let state = self.state();
         if !state.isolated || state.since != before.since {
+            return Ok(false);
+        }
+        if state.told_addresses != before.told_addresses {
+            // The server's addresses arrived in the meantime; the refresh that follows them has them in its rules.
             return Ok(false);
         }
         // The firewall is asked what of the lockdown it still holds: rules alone, or all of it, may have to be put
@@ -1671,6 +1746,77 @@ mod tests {
         assert_eq!(later.refresh(&permit(), &req), Ok(true));
         assert!(!later.state().addresses.contains(&"10.1.1.5".to_string()));
         assert!(later.state().hosts.is_empty());
+    }
+
+    /// The server's name cannot be looked up during the lockdown and the server gets another address: it says so over
+    /// the connection that is still up, and both addresses are allowed and tried from then on.
+    #[test]
+    fn the_server_tells_an_isolated_machine_its_new_address() {
+        let f = fixture(true);
+        let told = |list: &[&str]| list.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        assert!(
+            !f.manager.learn_server_addresses(&told(&["203.0.113.77"])),
+            "a machine that is not isolated looks the name up"
+        );
+        f.manager.isolate(&permit(), &request(), false).expect("isolate");
+        let before = f.manager.server_addresses();
+        assert_eq!(before, vec![ip("203.0.113.10"), ip("2001:db8::10")]);
+
+        // DNS stops answering, as it does when the lockdown blocks it.
+        let without_dns = || {
+            Manager::new(
+                Box::new(f.fw.clone()),
+                Box::new(FakeResolver(vec![])),
+                Box::new(FakeProbe {
+                    reachable: true,
+                    seen: f.probed.clone(),
+                }),
+                f.dir.join("lockdown-backup.json"),
+                f.dir.join("lockdown-state.json"),
+            )
+        };
+        let manager = without_dns();
+        assert_eq!(manager.refresh(&permit(), &request()), Ok(false), "nothing new yet");
+        let useless = told(&["127.0.0.1", "0.0.0.0", "169.254.1.1", "fe80::1", "224.0.0.1", "10.0.0.0/8", "nas", ""]);
+        assert!(!manager.learn_server_addresses(&useless));
+        assert!(manager.learn_server_addresses(&told(&["203.0.113.77", "203.0.113.10"])));
+        assert!(!manager.learn_server_addresses(&told(&["203.0.113.10", "203.0.113.77"])), "known already");
+        assert_eq!(manager.refresh(&permit(), &request()), Ok(true));
+        let rules = f.fw.get().rules.clone().expect("rules");
+        assert!(!blocked_by_rules(&rules, "203.0.113.77") && !blocked_by_rules(&rules, "203.0.113.10"));
+        assert!(blocked_by_rules(&rules, "203.0.113.78"), "nothing else is allowed");
+        assert_eq!(manager.server_addresses(), [before.clone(), vec![ip("203.0.113.77")]].concat());
+
+        // A restart keeps them. A longer list is cut.
+        let manager = without_dns();
+        assert_eq!(manager.startup(&permit(), &request()), StartupOutcome::Reapplied);
+        assert!(manager.server_addresses().contains(&ip("203.0.113.77")));
+        let many: Vec<String> = (1..=200).map(|i| format!("192.0.2.{i}")).collect();
+        assert!(manager.learn_server_addresses(&many));
+        assert_eq!(manager.state().told_addresses.len(), MAX_TOLD_ADDRESSES);
+
+        // Once the name can be looked up, what the lookup says is allowed and nothing more.
+        let manager = Manager::new(
+            Box::new(f.fw.clone()),
+            Box::new(FakeResolver(vec![
+                ("rmm.example.com", vec![ip("203.0.113.77")]),
+                ("dc01.corp.local", vec![ip("10.1.1.5")]),
+            ])),
+            Box::new(FakeProbe {
+                reachable: true,
+                seen: f.probed.clone(),
+            }),
+            f.dir.join("lockdown-backup.json"),
+            f.dir.join("lockdown-state.json"),
+        );
+        assert_eq!(manager.refresh(&permit(), &request()), Ok(true));
+        let rules = f.fw.get().rules.clone().expect("rules");
+        assert!(!blocked_by_rules(&rules, "203.0.113.77"));
+        assert!(blocked_by_rules(&rules, "203.0.113.10") && blocked_by_rules(&rules, "192.0.2.1"));
+
+        manager.release(&permit()).expect("release");
+        assert!(manager.server_addresses().is_empty(), "not isolated: the name is looked up");
+        assert!(manager.state().told_addresses.is_empty());
     }
 
     #[test]

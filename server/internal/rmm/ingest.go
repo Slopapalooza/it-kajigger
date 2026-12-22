@@ -116,6 +116,9 @@ func (m *module) onHeartbeat(ctx context.Context, c *agentConn, raw []byte) erro
 	m.recomputeHealth(ctx, c.deviceID)
 	m.considerUpdateSoon(ctx, c)
 	m.offerAddressSoon(c)
+	if hb.IsolationActual != nil && *hb.IsolationActual {
+		m.tellAddressesSoon(c)
+	}
 	return nil
 }
 

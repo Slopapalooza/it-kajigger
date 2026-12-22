@@ -4,6 +4,7 @@
 //! roots plus the Mozilla set) is used everywhere. Plain `http://` and
 //! `ws://` are supported for development servers.
 
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -41,8 +42,34 @@ pub fn tls_config() -> Result<Arc<rustls::ClientConfig>> {
     Ok(CONFIG.get_or_init(|| built).clone())
 }
 
+/// Answers with the addresses of a host when they are known without a lookup; empty when they are not.
+pub type KnownAddresses = Arc<dyn Fn(&str) -> Vec<IpAddr> + Send + Sync>;
+
+/// The client's name lookup: the known addresses first, the operating system's lookup for every other name.
+struct Lookup(KnownAddresses);
+
+impl reqwest::dns::Resolve for Lookup {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let known = (self.0)(name.as_str());
+        Box::pin(async move {
+            let found: Vec<SocketAddr> = if known.is_empty() {
+                tokio::net::lookup_host((name.as_str(), 0)).await?.collect()
+            } else {
+                known.into_iter().map(|ip| SocketAddr::new(ip, 0)).collect()
+            };
+            Ok(Box::new(found.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
 /// An HTTP client for the agent endpoints.
 pub fn http_client() -> Result<reqwest::Client> {
+    http_client_knowing(Arc::new(|_| Vec::new()))
+}
+
+/// As [`http_client`], reaching a host at its `known` addresses without looking its name up. Only the lookup is
+/// replaced: the TLS certificate must still be valid for the name.
+pub fn http_client_knowing(known: KnownAddresses) -> Result<reqwest::Client> {
     let tls = (*tls_config()?).clone();
     reqwest::Client::builder()
         .use_preconfigured_tls(tls)
@@ -51,6 +78,7 @@ pub fn http_client() -> Result<reqwest::Client> {
         .timeout(Duration::from_secs(120))
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
+        .dns_resolver(Arc::new(Lookup(known)))
         .build()
         .context("could not build the HTTP client")
 }

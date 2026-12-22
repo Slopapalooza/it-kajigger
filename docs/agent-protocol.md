@@ -379,6 +379,9 @@ The agent persists the policy to disk, applies it, and reports the new version i
 { "type": "state", "isolation_desired": true, "isolation_reason": "Threat detected: Trojan:Win32/..." }
 ```
 
+Every field is optional, and one that is absent changes nothing. `server_addresses` tells an isolated agent where the
+server is (section 4.1).
+
 **`job`**
 
 ```json
@@ -901,6 +904,20 @@ at the next start (`isolation_changed`, severity `warning`, source `startup`, `i
 release of device isolation was finished at startup`); one cut off before that leaves the device isolated, and
 isolation is applied again.
 While isolated, the agent rebuilds the rules whenever the resolved address set changes (FQDN re-resolution, server address change).
+
+An isolated agent needs no DNS to come back. It connects to the server's allowed addresses directly, for the
+WebSocket as well as for uploads and downloads, and looks the server's name up only when a WebSocket connection fails
+at all of them. TLS still checks the certificate against the server's name.
+
+When the lockdown blocks DNS, the agent cannot see that the server's address changes. While an isolated agent is
+connected, the server therefore looks up its own name and sends the addresses in a `state` message
+(`{ "type": "state", "server_addresses": ["203.0.113.10"] }`): at a heartbeat, every 15 minutes, and only to an agent
+that uses that name. The agent keeps up to 8 of them (no loopback, link-local, or multicast address) and allows them
+next to the ones it had, but only as long as its own lookup of the name gives nothing. A server whose address changes
+while an isolated device is not connected cannot be found by that device until it can look the name up. Agents up to
+0.1.43 ignore the message, and they find the server only by name: with `allow_dns` off, put DNS servers they can use on
+the allow list, or an isolated agent does not come back after its connection ends.
+
 Lockdown state survives reboots: the agent re-applies it at startup before connecting, whatever the firewall shows,
 and reports `Device isolation re-applied at startup` (severity `warning`), followed by the ignored allow-list
 entries as in step 6.

@@ -264,8 +264,20 @@ impl Core {
             policy_version: policy.version,
             ..RuntimeStatus::default()
         };
-        let http = crate::net::http_client()?;
         let config = Arc::new(Mutex::new(config));
+        let lockdown = Arc::new(lockdown);
+        // An isolated machine may have no DNS; the lockdown knows where the server is.
+        let http = crate::net::http_client_knowing({
+            let (config, lockdown) = (config.clone(), lockdown.clone());
+            Arc::new(move |host: &str| {
+                let server = config.lock().unwrap_or_else(|e| e.into_inner()).server.clone();
+                if server.host().eq_ignore_ascii_case(host) {
+                    lockdown.server_addresses()
+                } else {
+                    Vec::new()
+                }
+            })
+        })?;
         // The module's package is downloaded from whatever server the agent is enrolled with at that time.
         let server = {
             let config = config.clone();
@@ -320,7 +332,7 @@ impl Core {
             volatile_rx: tokio::sync::Mutex::new(volatile_rx),
             connected: AtomicBool::new(false),
             approved: AtomicBool::new(false),
-            lockdown: Arc::new(lockdown),
+            lockdown,
             remote: Remote::new(remote_manager),
             jit: crate::jit::Jit::new(jit_manager),
             link_changed: Notify::new(),
@@ -853,6 +865,31 @@ impl Core {
             }
             let reason = reason.unwrap_or_else(|| "Released by the server".to_string());
             self.set_isolation(false, IsolationSource::Server, &reason).await;
+        }
+    }
+
+    /// Looks the host names of a lockdown up again and updates its rules when their addresses changed. False when the
+    /// agent may not change the firewall.
+    pub async fn refresh_lockdown(&self) -> bool {
+        let Ok(permit) = self.safe.authorize("lockdown refresh") else {
+            return false;
+        };
+        let manager = self.lockdown.clone();
+        let request = self.lockdown_request(&manager.state().reason);
+        match tokio::task::spawn_blocking(move || manager.refresh(&permit, &request)).await {
+            Ok(Ok(true)) => log::info!(target: "lockdown", "allow rules updated after resolving host names again"),
+            Ok(Ok(false)) => {}
+            Ok(Err(e)) => log::error!(target: "lockdown", "could not refresh the allow rules: {e}"),
+            Err(e) => log::error!(target: "lockdown", "the refresh task failed: {e}"),
+        }
+        true
+    }
+
+    /// Takes the server's current addresses from a `state` message, for reaching it again without DNS.
+    pub async fn on_server_addresses(&self, told: &[String]) {
+        if self.lockdown.learn_server_addresses(told) {
+            log::info!(target: "lockdown", "the server's addresses changed; bringing the allow rules up to date");
+            self.refresh_lockdown().await;
         }
     }
 
