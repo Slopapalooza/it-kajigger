@@ -11,9 +11,9 @@ import { useCan, useScope } from "@/lib/scope";
 import { describeSchedule } from "@/pages/automation/ScheduleEditor";
 import { decidePatches, errorMessage } from "../actions";
 import { useAll, useLocalList, useParam } from "../lists";
-import { Ago, Chips, dash, LabelBadge } from "../parts";
+import { Ago, Chips, dash, LabelBadge, SeverityBadge } from "../parts";
 import {
-  autoApproveNote, autoApproveTip, decidedBy, failedTriesNote, OPTIONAL_ONE, PATCH_STATUS_HELP, PATCH_STATUSES, patchActionLabel, patchCategoryLabel, patchSeverityTone, patchStatusLabel, patchStatusTone,
+  autoApproveNote, autoApproveTip, decidedBy, failedTriesNote, OPTIONAL_ONE, PATCH_STATUS_HELP, PATCH_STATUSES, patchActionLabel, patchCategoryLabel, patchStatusLabel, patchStatusTone,
   RESTART_REQUIRED, SEVERITY_HELP, updateKindLabel, updateKindShort, updateKindTone,
 } from "../patchTerms";
 import type { DevicePatch } from "../types";
@@ -87,7 +87,7 @@ export default function PatchesTab() {
       ),
     },
     { key: "kind", header: "Type", sort: true, cell: (p) => <Badge tone={updateKindTone[p.kind]}>{updateKindShort[p.kind]}</Badge> },
-    { key: "severity", header: "Severity", sort: true, help: SEVERITY_HELP, cell: (p) => (p.kind === "os" ? <LabelBadge value={p.severity} tones={patchSeverityTone} /> : dash) },
+    { key: "rated_severity", header: "Severity", sort: true, help: SEVERITY_HELP, cell: (p) => (p.kind === "os" ? <SeverityBadge update={p} /> : dash) },
     { key: "released_at", header: "Released", className: "hidden min-[1400px]:table-cell", sort: true, cell: (p) => (p.released_at ? <span className="whitespace-nowrap tabular-nums">{fmtDate(p.released_at)}</span> : dash) },
     {
       key: "status", header: "Status", sort: true, help: PATCH_STATUS_HELP,

@@ -433,7 +433,8 @@ func (m *module) listPatches(w http.ResponseWriter, r *http.Request) error {
 		add("p.status = any(string_to_array(?, ','))", v)
 	}
 	if v := q.Get("severity"); v != "" {
-		add("p.severity = any(string_to_array(?, ','))", v)
+		// As the update counts everywhere else: an unrated security update is found under important.
+		add("p.rated_severity = any(string_to_array(?, ','))", v)
 	}
 	if v := q.Get("update_id"); v != "" {
 		add("p.update_id = ?", v)
@@ -444,7 +445,7 @@ func (m *module) listPatches(w http.ResponseWriter, r *http.Request) error {
 	}
 	cond := strings.Join(where, " and ")
 	limit := " limit " + strconv.Itoa(httpx.QInt(r, "limit", 100, 1, 1000)) + " offset " + strconv.Itoa(httpx.QInt(r, "offset", 0, 0, 1<<30))
-	sevOrder := "case p.severity when 'critical' then 0 when 'important' then 1 when 'moderate' then 2 when 'low' then 3 else 4 end"
+	sevOrder := "case p.rated_severity when 'critical' then 0 when 'important' then 1 when 'moderate' then 2 when 'low' then 3 else 4 end"
 	var total int64
 	var items []map[string]any
 	var err error
@@ -462,6 +463,7 @@ func (m *module) listPatches(w http.ResponseWriter, r *http.Request) error {
 		items, err = m.a.QueryMaps(r.Context(), `select p.kind, p.update_id, max(p.kb) as kb, max(p.title) as title,
 				-- The highest severity any device reports (max() on the text would rank "unspecified" above "critical").
 				(array['unspecified','low','moderate','important','critical'])[max(array_position(array['unspecified','low','moderate','important','critical'], p.severity))] as severity,
+				(array['unspecified','low','moderate','important','critical'])[max(array_position(array['unspecified','low','moderate','important','critical'], p.rated_severity))] as rated_severity,
 				max(p.category) as category, bool_or(p.optional) as optional, max(p.new_version) as new_version, max(p.released_at) as released_at,
 				count(*) as devices,
 				count(*) filter (where p.status = 'pending') as pending, count(*) filter (where p.status = 'approved') as approved,

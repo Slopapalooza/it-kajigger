@@ -50,8 +50,8 @@ func TestMain(m *testing.M) {
 }
 
 func TestReports(t *testing.T) {
-	if !strings.Contains(testApp.Cfg.DatabaseURL, "kajigger_features") {
-		t.Skip("set KAJIGGER_DATABASE_URL to the kajigger_features database")
+	if u := testApp.Cfg.DatabaseURL; !strings.Contains(u, "kajigger_features") && !strings.Contains(u, "kajigger_cr_") {
+		t.Skip("set KAJIGGER_DATABASE_URL to the kajigger_features database or a kajigger_cr_ review copy")
 	}
 	ctx := context.Background()
 	a := testApp
@@ -201,9 +201,39 @@ func TestReports(t *testing.T) {
 		t.Errorf("recurring totals: %v", rc)
 	}
 	dv := totals("/reports/devices?group=client" + c)
-	if dv["devices"] != 1.0 || dv["reboot_pending"] != 1.0 || dv["open_alerts"] != 1.0 || dv["patch_compliance_pct"] != 100.0 {
+	if dv["devices"] != 1.0 || dv["reboot_pending"] != 1.0 || dv["open_alerts"] != 1.0 {
 		t.Errorf("device totals: %v", dv)
 	}
+	// Patch compliance counts what is known: a device that never searched for updates, or not for a month, is not
+	// patched, and an unrated security update is an important one.
+	patched := func(when string, pct any, unknown float64) {
+		t.Helper()
+		for _, group := range []string{"client", "os", "role"} {
+			dv := totals("/reports/devices?group=" + group + c)
+			if dv["patch_compliance_pct"] != pct || dv["patch_unknown"] != unknown {
+				t.Errorf("%s, by %s: compliance %v and %v not known, want %v and %v", when, group, dv["patch_compliance_pct"], dv["patch_unknown"], pct, unknown)
+			}
+		}
+	}
+	searched := func(id int64, days int) {
+		t.Helper()
+		q(`update devices set patch_summary = jsonb_build_object('last_scan_at', now() - make_interval(days => $2)) where id = $1`, id, days)
+	}
+	patched("before the first search", nil, 1)
+	searched(deviceID, 1)
+	patched("after a search that found nothing", 100.0, 0)
+	searched(deviceID, 40)
+	patched("40 days after the last search", nil, 1)
+	searched(deviceID, 1)
+	var second int64
+	row(&second, `insert into devices(client_id, machine_id, agent_key_hash, hostname, approval) values($1, 'rt2-'||$2, 'x', 'RT2-'||$2, 'approved') returning id`, clientID, stamp)
+	patched("with a second device that never searched", 50.0, 1)
+	q(`insert into device_patches(device_id, update_id, kind, title, severity, category, status) values($1, 'rt-monthly', 'os', 'Monthly update', 'unspecified', 'security', 'pending')`, deviceID)
+	patched("without the monthly security update", 0.0, 1)
+	q(`delete from device_patches where device_id = $1`, deviceID)
+	q(`insert into device_patches(device_id, update_id, kind, title, severity, category, status) values($1, 'rt-driver', 'os', 'A driver', 'unspecified', 'driver', 'pending')`, deviceID)
+	patched("without a driver", 50.0, 1)
+	q(`delete from devices where id = $1`, second)
 	st, sum, body := get(admin, "/reports/summary?x=1"+c)
 	if st != 200 || len(sum["sections"].([]any)) != 4 {
 		t.Fatalf("summary: %d %s", st, body)

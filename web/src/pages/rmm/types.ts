@@ -95,6 +95,8 @@ export type Alert = {
 export type DevicePatch = {
   id: number; device_id: number; device_name: string; device_online: boolean; client_id: number; client_name: string; update_id: string;
   kind: "os" | "software"; kb: string | null; title: string; severity: string; category: string | null; current_version: string | null;
+  /** The severity the update counts as (UNRATED_COUNTS_AS); `severity` is Microsoft's. */
+  rated_severity: string;
   /** Windows Update offers the update only on request (a preview, say). Agents older than the flag never set it. */
   optional?: boolean;
   new_version: string | null; size_bytes: number | null; released_at: string | null; status: string; decided_by: string | null;
@@ -111,6 +113,8 @@ export type DevicePatch = {
 
 export type UpdateRow = {
   kind: "os" | "software"; update_id: string; kb: string | null; title: string; severity: string; category: string | null; optional?: boolean; new_version: string | null;
+  /** The severity the update counts as (UNRATED_COUNTS_AS); `severity` is Microsoft's. */
+  rated_severity: string;
   released_at: string | null; devices: number; pending: number; approved: number; rejected: number; installed: number; failed: number;
   /** Third-party updates: the program's own icon, as the devices that need the update report it. */
   icon_hash?: string | null;

@@ -307,7 +307,7 @@ const maxListedFailures = 25
 
 // failedUpdatesAtOrAbove lists a device's failed updates rated at or above min, highest severity first.
 func (m *module) failedUpdatesAtOrAbove(ctx context.Context, deviceID int64, min string) ([]failedUpdate, error) {
-	rows, err := m.a.DB.Query(ctx, `select id, kind, update_id, coalesce(kb, ''), title, severity, coalesce(category, ''), coalesce(error, '')
+	rows, err := m.a.DB.Query(ctx, `select id, kind, update_id, coalesce(kb, ''), title, rated_severity, coalesce(error, '')
 		from device_patches where device_id = $1 and status = 'failed' order by title, id`, deviceID)
 	if err != nil {
 		return nil, err
@@ -317,14 +317,8 @@ func (m *module) failedUpdatesAtOrAbove(ctx context.Context, deviceID int64, min
 	var out []failedUpdate
 	for rows.Next() {
 		var f failedUpdate
-		var category string
-		if err := rows.Scan(&f.ID, &f.Kind, &f.UpdateID, &f.KB, &f.Title, &f.Severity, &category, &f.Error); err != nil {
+		if err := rows.Scan(&f.ID, &f.Kind, &f.UpdateID, &f.KB, &f.Title, &f.Severity, &f.Error); err != nil {
 			return nil, err
-		}
-		if f.Kind == "os" {
-			f.Severity = severityKey(&missingPatch{Kind: "os", Severity: f.Severity, Category: category})
-		} else {
-			f.Severity = "unspecified"
 		}
 		if patchSeverityRank[f.Severity] >= floor {
 			out = append(out, f)

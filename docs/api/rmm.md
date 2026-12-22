@@ -749,10 +749,13 @@ status, data, ticket_id, ticket_number, triggered_at, acknowledged_at, acknowled
 
 ## Patching
 
-`GET /rmm/patches` filters `client_id, kind (os|software), status (comma list of pending,approved,rejected,installed,failed), severity (comma list), q`.
+`GET /rmm/patches` filters `client_id, kind (os|software), status (comma list of pending,approved,rejected,installed,failed), severity (comma list, compared with `rated_severity`), q`. The highest `rated_severity` comes first.
 
-- Without `device_id`: one row per update: `kind, update_id, kb, title, severity (critical|important|moderate|low|unspecified), category, optional, new_version, released_at, devices, pending, approved, rejected, installed, failed, waiting, auto_approve_from, auto_approve_until`, and for third-party updates `icon_hash` (the icon of the installed program whose name starts with the update's title, on the devices listed) when a device reported one.
-- With `device_id` (or `update_id` to list the devices needing one update): `id, device_id, device_name, device_online, client_id, client_name, update_id, kind, kb, title, severity, category, optional, current_version, new_version, size_bytes, released_at, status, decided_by, reboot_required, error, failed_tries, last_failed_at, retry_after, detected_at, installed_at, auto_approve_at`.
+- Without `device_id`: one row per update: `kind, update_id, kb, title, severity (critical|important|moderate|low|unspecified), rated_severity, category, optional, new_version, released_at, devices, pending, approved, rejected, installed, failed, waiting, auto_approve_from, auto_approve_until`, and for third-party updates `icon_hash` (the icon of the installed program whose name starts with the update's title, on the devices listed) when a device reported one.
+- With `device_id` (or `update_id` to list the devices needing one update): `id, device_id, device_name, device_online, client_id, client_name, update_id, kind, kb, title, severity, rated_severity, category, optional, current_version, new_version, size_bytes, released_at, status, decided_by, reboot_required, error, failed_tries, last_failed_at, retry_after, detected_at, installed_at, auto_approve_at`.
+
+`severity` is Microsoft's rating. `rated_severity` is what the update counts as in approvals, the `patch_failed` alert, and reports:
+an unrated security update counts as `important`, an unrated critical update as `critical`; third-party updates are `unspecified`.
 
 `auto_approve_at` is set on a `pending` update that waits out its deferral: the time the deferral ends, when the policy or a rule
 approves it. It is null for an update that waits for a technician, and for every other status. On the rows per update, `waiting`

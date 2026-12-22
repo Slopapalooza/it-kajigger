@@ -22,6 +22,7 @@ import (
 	"kajigger/internal/auth"
 	kdb "kajigger/internal/db"
 	"kajigger/internal/httpx"
+	"kajigger/internal/patching"
 )
 
 // Column describes one column of a report. Kinds: text, number, hours, money, percent.
@@ -99,7 +100,7 @@ func init() {
 		{Key: "recurring", Title: "Recurring revenue", Category: "Billing", perm: "billing.view", msp: true,
 			Description: "Monthly and annual value of active agreements at today's device and contact counts.", run: runRecurring},
 		{Key: "devices", Title: "Device health", Category: "Devices", perm: "devices.view",
-			Description: "Devices online and offline, patch compliance (no missing critical or important updates), restarts pending, backups, and open alerts.",
+			Description: "Devices online and offline, patch compliance (no critical or important update missing at a recent search), restarts pending, backups, and open alerts.",
 			Groups:      []Option{{"client", "Client"}, {"os", "Operating system"}, {"role", "Role"}}, run: runDevices},
 		{Key: "summary", Title: "Client summary", Category: "Clients", Dated: true, NeedsClient: true, msp: true,
 			Description: "One client's period on one page, for business reviews: service desk, time, devices, and billing.", run: runSummary},
@@ -679,13 +680,16 @@ func runDevices(ctx context.Context, a *app.App, p *params) (*Result, error) {
 	case "role":
 		key, name = "d.role", "initcap(d.role)"
 	}
+	// Without a recent search for updates, "nothing is missing" is not known.
+	searched := fmt.Sprintf("coalesce(%s >= now() - make_interval(days => %d), false)", patching.LastSearchSQL("d"), patching.KnownDays)
 	rows, err := a.QueryMaps(ctx, `select `+key+` as key, `+name+` as name,
 			count(*) as devices,
 			count(*) filter (where d.online) as online,
 			count(*) filter (where not d.online and (d.last_seen_at is null or d.last_seen_at < now() - interval '7 days')) as offline_7d,
 			count(*) filter (where d.health = 'unhealthy') as unhealthy,
 			count(*) filter (where d.health = 'attention') as attention,
-			count(*) filter (where pt.missing = 0) as patched,
+			count(*) filter (where pt.missing = 0 and `+searched+`) as patched,
+			count(*) filter (where pt.missing = 0 and not `+searched+`) as patch_unknown,
 			count(*) filter (where pt.failed > 0) as patch_failed,
 			count(*) filter (where d.reboot_pending) as reboot_pending,
 			count(*) filter (where bk.jobs > 0) as backed_up,
@@ -693,7 +697,7 @@ func runDevices(ctx context.Context, a *app.App, p *params) (*Result, error) {
 			coalesce(sum(al.n), 0)::bigint as open_alerts
 		from devices d
 		left join clients c on c.id = d.client_id
-		left join lateral (select count(*) filter (where x.status in ('pending', 'approved', 'failed') and x.severity in ('critical', 'important')) as missing,
+		left join lateral (select count(*) filter (where `+patching.MissingSQL("x")+`) as missing,
 				count(*) filter (where x.status = 'failed') as failed
 			from device_patches x where x.device_id = d.id) pt on true
 		left join lateral (select count(*) as jobs, count(*) filter (where b.health in ('failed', 'blocked', 'missed')) as bad
@@ -705,19 +709,27 @@ func runDevices(ctx context.Context, a *app.App, p *params) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	for _, r := range rows {
-		r["patch_compliance_pct"] = pct(num(r["patched"]), num(r["devices"]))
+	// The share of all devices, so one whose updates are not known lowers it; no figure when none is known.
+	compliance := func(r map[string]any) any {
+		if num(r["patch_unknown"]) == num(r["devices"]) {
+			return nil
+		}
+		return pct(num(r["patched"]), num(r["devices"]))
 	}
-	keys := []string{"devices", "online", "offline_7d", "unhealthy", "attention", "patched", "patch_failed", "reboot_pending", "backed_up", "backup_problems", "open_alerts"}
+	for _, r := range rows {
+		r["patch_compliance_pct"] = compliance(r)
+	}
+	keys := []string{"devices", "online", "offline_7d", "unhealthy", "attention", "patched", "patch_unknown", "patch_failed", "reboot_pending", "backed_up", "backup_problems", "open_alerts"}
 	tot := sumRows(rows, keys...)
 	tot["name"] = "Total"
-	tot["patch_compliance_pct"] = pct(num(tot["patched"]), num(tot["devices"]))
+	tot["patch_compliance_pct"] = compliance(tot)
 	return &Result{Rows: rows, Totals: tot, Columns: []Column{{"name", label(find("devices").Groups, p.group), "text"},
 		{"devices", "Devices", "number"}, {"online", "Online", "number"}, {"offline_7d", "Offline 7+ days", "number"},
 		{"unhealthy", "Unhealthy", "number"}, {"attention", "Need attention", "number"}, {"patch_compliance_pct", "Patch compliance", "percent"},
-		{"patch_failed", "Patches failed", "number"}, {"reboot_pending", "Restart pending", "number"}, {"backed_up", "Backed up", "number"},
+		{"patch_unknown", "Updates not known", "number"}, {"patch_failed", "Patches failed", "number"}, {"reboot_pending", "Restart pending", "number"}, {"backed_up", "Backed up", "number"},
 		{"backup_problems", "Backup problems", "number"}, {"open_alerts", "Open alerts", "number"}},
-		Notes: []string{"Patch compliance: devices with no missing or failed critical or important updates. Backed up: a backup monitor protects or collects on the device. Backup problems: one of those monitors failed or missed a backup."}}, nil
+		Notes: []string{fmt.Sprintf("Patch compliance: the share of devices known to have no missing or failed critical or important Windows update. A security update Microsoft gave no rating counts as important, a critical update as critical. Updates not known: devices that have not completed a search for Windows updates in the last %d days; they do not count as patched.", patching.KnownDays),
+			"Backed up: a backup monitor protects or collects on the device. Backup problems: one of those monitors failed or missed a backup."}}, nil
 }
 
 // ---------------------------------------------------------------- client summary
@@ -774,7 +786,7 @@ func runSummary(ctx context.Context, a *app.App, p *params) (*Result, error) {
 		dt := d.Totals
 		res.Sections = append(res.Sections, Section{Title: "Devices", Stats: []Stat{
 			{"Managed devices", dt["devices"], "number"}, {"Patch compliance", dt["patch_compliance_pct"], "percent"},
-			{"Backup problems now", dt["backup_problems"], "number"}, {"Restart pending", dt["reboot_pending"], "number"},
+			{"Devices with updates not known", dt["patch_unknown"], "number"}, {"Backup problems now", dt["backup_problems"], "number"}, {"Restart pending", dt["reboot_pending"], "number"},
 			{"Alerts in the period", raised, "number"}, {"Open alerts", dt["open_alerts"], "number"},
 		}, Columns: []Column{{"name", "Alerts by severity", "text"}, {"alerts", "Alerts", "number"}, {"with_ticket", "With a ticket", "number"}}, Rows: alerts})
 	}
