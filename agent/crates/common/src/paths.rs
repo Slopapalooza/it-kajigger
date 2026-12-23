@@ -183,6 +183,10 @@ impl Paths {
     pub fn config_file(&self) -> PathBuf {
         self.data_dir.join("agent.json")
     }
+    /// The device's keys, left by `uninstall` for an installation that follows.
+    pub fn reinstall_file(&self) -> PathBuf {
+        self.data_dir.join("reinstall.json")
+    }
     pub fn policy_file(&self) -> PathBuf {
         self.data_dir.join("policy.json")
     }

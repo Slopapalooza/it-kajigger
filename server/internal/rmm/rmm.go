@@ -20,6 +20,7 @@ type module struct {
 	a          *app.App
 	started    time.Time // when this process started; offline time is not counted from before it
 	hub        *hub
+	claims     claimConns // agents that wait for a technician to confirm their computer (enroll_claims.go)
 	policies   *policyCache
 	remote     remoteState
 	transfers  remoteTransfers // file transfer requests waiting for the agent (remote_transfer.go)
@@ -83,6 +84,9 @@ func Mount(pub, priv chi.Router, a *app.App) {
 			r.Post("/devices/{id}/"+verb, h(m.deviceVerb(verb)))
 		}
 		r.Delete("/devices/{id}/maintenance", h(m.deviceVerb("maintenance")))
+		for _, decision := range []string{"accept", "reject", "separate"} {
+			r.Post("/devices/{id}/claims/{cid}/"+decision, h(m.decideClaim(decision)))
+		}
 		r.Post("/devices/{id}/run", h(m.runOnDevice))
 		r.Get("/devices/{id}/software", h(m.deviceSoftware))
 		r.Post("/devices/{id}/software/replace", h(m.replaceSoftware))
@@ -258,11 +262,13 @@ func MountAgent(r chi.Router, a *app.App) {
 			for _, c := range m.hub.all() {
 				c.close()
 			}
+			m.claims.closeWhere(func(*claimConn) bool { return true })
 		}
 	})
 	r.Post("/enroll", httpx.H(m.enroll))
 	r.Get("/ws", m.agentSocket)
 	r.Get("/whoami", httpx.H(m.agentWhoami))
+	r.Post("/uninstalled", httpx.H(m.agentUninstalled))
 	r.Post("/tickets", httpx.H(m.agentTicket))
 	r.Get("/download/{component}", httpx.H(m.agentDownload))
 	r.Get("/library/{version}", httpx.H(m.agentLibraryDownload))

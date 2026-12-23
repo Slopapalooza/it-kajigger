@@ -185,6 +185,11 @@ export default function Devices() {
   const moveFolder = useMoveFolder(folders);
   const updateAgent = useBulkUpdateAgent(targets, (r) => report("Update agent", r));
   const viewingPending = f.approval === "pending";
+  const claimed = useQuery({
+    queryKey: ["list", "/rmm/devices", "claims-count", scope.query],
+    queryFn: () => api.get<List<Device>>("/rmm/devices", { ...scope.query, claims: true, approval: "all", limit: 1 }),
+    refetchInterval: 60_000,
+  });
   const manageItems: MenuItem[] = canManage ? [
     { label: "Maintenance mode…", icon: Wrench, onSelect: () => setDialog("maintenance") },
     { label: "End maintenance", icon: Wrench, onSelect: () => void bulk("End maintenance", "end_maintenance") },
@@ -386,6 +391,7 @@ export default function Devices() {
   );
 
   const pendingCount = pending.data?.total ?? 0;
+  const claimedCount = claimed.data?.total ?? 0;
   return (
     <>
       <PageHeader
@@ -406,6 +412,11 @@ export default function Devices() {
       {pendingCount > 0 && !viewingPending && (
         <Banner tone="purple" icon={UserCheck} action={<Button size="sm" onClick={() => list.replaceFilters({ approval: "pending" })}>Review</Button>}>
           <strong className="font-semibold">{plural(pendingCount, "device")}</strong> {pendingCount === 1 ? "is" : "are"} waiting for approval. The agent stays dormant until you approve it.
+        </Banner>
+      )}
+      {claimedCount > 0 && f.claims !== "true" && (
+        <Banner tone="purple" icon={UserCheck} action={<Button size="sm" onClick={() => list.replaceFilters({ claims: "true", approval: "all" })}>Review</Button>}>
+          <strong className="font-semibold">{plural(claimedCount, "device")}</strong> {claimedCount === 1 ? "has" : "have"} a computer that enrolled again and could not prove that it is the same one. It gets nothing until you accept it.
         </Banner>
       )}
       <div className="flex items-start gap-4">

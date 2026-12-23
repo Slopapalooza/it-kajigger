@@ -47,6 +47,7 @@ func (m *module) runWorkers(ctx context.Context) {
 		m.safely("ghost shell", func() { m.sweepGhost(ctx) })
 		if n%2 == 0 {
 			m.safely("agent updates", func() { m.sweepUpdates(ctx) })
+			m.safely("waiting enrollments", func() { m.sweepClaims(ctx) })
 			m.safely("backups", func() { m.backupTick(ctx) })
 		}
 		if n%4 == 0 {

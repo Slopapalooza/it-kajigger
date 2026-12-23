@@ -60,6 +60,8 @@ fn classify_handshake_failure(status: u16, body: Option<&[u8]>) -> ConnectError 
         .unwrap_or_default();
     if status == 401 && code == "unknown_device" {
         ConnectError::UnknownDevice
+    } else if status == 403 && code == "rejected" {
+        ConnectError::Other("a technician rejected this computer on the server".to_string())
     } else {
         ConnectError::Other(format!("the server answered {status} to the WebSocket request"))
     }
@@ -194,24 +196,25 @@ async fn pause(core: &Core, duration: Duration) -> bool {
 /// Enrolls with the stored deployment ID or token. `reenroll`: this device was enrolled before (the server
 /// refuses that for a device a technician removed); a fresh installation whose first try failed is not.
 async fn try_enroll(core: &Core, with: &Enrollment, reenroll: bool) -> Result<(), EnrollError> {
-    let server = core.config().server;
+    let config = core.config();
+    let server = config.server.clone();
     log::info!(target: "enroll", "enrolling with {}", server.as_str());
-    let response = enroll::enroll(&core.http, &server, with, reenroll).await?;
+    let response = enroll::enroll(&core.http, &server, with, reenroll, &config.earlier_keys).await?;
     // The service enrolling on its own only adopts a pin it does not have yet; replacing one is for an
     // installation by an administrator (signing::pin_at_install).
     if let Some(list) = response.signing.clone() {
         core.on_signing(list);
     }
-    core.update_config(|c| {
-        c.device_id = Some(response.device_id);
-        c.device_key = Some(Secret::new(response.device_key.clone()));
-    });
+    core.update_config(|c| c.adopt_key(&response));
     log::info!(
         target: "enroll",
         "enrolled as device {} ({})",
         response.device_id,
         if response.approval == Approval::Approved { "approved" } else { "pending approval" }
     );
+    if response.claim {
+        log::warn!(target: "enroll", "{}", enroll::CLAIM_NOTE);
+    }
     Ok(())
 }
 
@@ -322,10 +325,12 @@ pub async fn run(core: Arc<Core>) {
                 ) {
                     backoff.reset();
                 } else {
-                    log::error!(target: "session", "the server no longer knows this device; the device key is discarded");
-                    core.update_config(|c| c.device_key = None);
+                    // The key stays as the proof of which device this was (a server restored from a backup may not
+                    // know the newest one).
+                    log::error!(target: "session", "the server does not know this device's key; the agent enrolls again");
+                    core.update_config(crate::config::AgentConfig::retire_key);
                     core.update_runtime_status(|s| {
-                        s.last_error = Some("the device was deleted on the server".to_string())
+                        s.last_error = Some("the server does not know this device's key".to_string())
                     });
                 }
                 // Falls through to the backoff: a server that accepts the enrollment and then refuses the new
@@ -549,10 +554,18 @@ async fn connection(core: &Arc<Core>, mut socket: Socket) -> SessionEnd {
                         welcomed = true;
                         welcomed_at.get_or_insert_with(Instant::now);
                         core.set_approval(w.approval);
+                        core.update_runtime_status(|s| s.claim = w.claim);
+                        if core.is_approved() && core.config().key_unconfirmed {
+                            core.update_config(|c| c.key_unconfirmed = false);
+                        }
                         log::info!(
                             target: "session",
                             "welcome: {}, server policy version {}",
-                            if w.approval == Approval::Approved { "approved" } else { "pending approval" },
+                            match (w.approval, w.claim) {
+                                (Approval::Approved, _) => "approved",
+                                (_, true) => "a technician has to confirm this computer",
+                                _ => "pending approval",
+                            },
                             w.policy_version
                         );
                         if let (Some(theirs), Some(ours)) = (w.device_id, core.config().device_id) {
@@ -816,6 +829,7 @@ mod tests {
             (401u16, Some(&br#"{"error":"bad key","code":"invalid_key"}"#[..])),
             (401, None),
             (403, Some(&br#"{"code":"unknown_device"}"#[..])),
+            (403, Some(&br#"{"code":"rejected"}"#[..])),
             (404, Some(&b"not found"[..])),
             (502, Some(&b"<html>"[..])),
         ] {
@@ -1099,6 +1113,129 @@ INJECTED","x":1}"#;
             .expect("present");
         assert_eq!(stored.server.as_str(), new_url);
         assert!(stored.previous_server.is_none());
+        testing::cleanup(&core);
+    }
+
+    /// The server stops knowing the key: the agent enrolls again and proves with it which device it is. Told to wait for
+    /// a technician, it does, and says so; once accepted under the same key, it is the device again.
+    #[tokio::test]
+    async fn a_key_the_server_forgot_is_the_proof_of_the_next_enrollment() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let known = format!("kjd_42_{}", "k".repeat(43));
+        let waiting = format!("kjd_42_{}", "w".repeat(43));
+        let core = testing::core(true);
+        core.update_config(|c| {
+            c.server = crate::config::ServerUrl::parse(&format!("http://127.0.0.1:{port}")).expect("url");
+            c.device_id = Some(42);
+            c.device_key = Some(Secret::new(known.clone()));
+            c.earlier_keys = vec![Secret::new("kjd_42_before")];
+            c.deploy_id = Some("0b6f2c1e-8d1a-4f43-9d0e-2a7c5b9e4f10".into());
+        });
+        let (old_key, new_key) = (known.clone(), waiting.clone());
+        let server = tokio::spawn(async move {
+            let respond = |status: &str, body: Value| {
+                let body = body.to_string();
+                format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            };
+            let mut enrolled = Value::Null;
+            let mut welcomes = 0;
+            while welcomes < 2 {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let mut head = vec![0u8; 16 * 1024];
+                let n = stream.peek(&mut head).await.expect("peek");
+                let head = String::from_utf8_lossy(&head[..n]).into_owned();
+                if head.starts_with("POST /agent/v1/enroll") {
+                    let mut request = Vec::new();
+                    loop {
+                        let mut chunk = [0u8; 4096];
+                        let n = stream.read(&mut chunk).await.expect("read");
+                        request.extend_from_slice(&chunk[..n]);
+                        let text = String::from_utf8_lossy(&request);
+                        let body = text
+                            .split_once("\r\n\r\n")
+                            .map(|(_, b)| b.to_string())
+                            .unwrap_or_default();
+                        if let Ok(v) = serde_json::from_str::<Value>(&body) {
+                            enrolled = v;
+                            break;
+                        }
+                    }
+                    let answer = json!({"device_id": 42, "device_key": new_key, "approval": "pending", "claim": true});
+                    stream
+                        .write_all(respond("200 OK", answer).as_bytes())
+                        .await
+                        .expect("answer");
+                } else if head.contains(&old_key) {
+                    // Read what was peeked at: closing with unread data would reset the connection before the answer.
+                    let mut request = vec![0u8; 16 * 1024];
+                    let _ = stream.read(&mut request).await.expect("read");
+                    let answer = json!({"error": "this device is not enrolled", "code": "unknown_device"});
+                    stream
+                        .write_all(respond("401 Unauthorized", answer).as_bytes())
+                        .await
+                        .expect("refuse");
+                } else {
+                    assert!(head.contains(&new_key), "the session uses the new key");
+                    let mut ws = tokio_tungstenite::accept_async(stream).await.expect("handshake");
+                    let mut seen = Vec::new();
+                    next_of_type(&mut ws, "hello", &mut seen).await;
+                    let welcome = if welcomes == 0 {
+                        json!({"type": "welcome", "approval": "pending", "claim": true, "device_id": 42, "policy_version": 0})
+                    } else {
+                        json!({"type": "welcome", "approval": "approved", "device_id": 42, "policy_version": 0})
+                    };
+                    ws.send(Message::Text(welcome.to_string().into()))
+                        .await
+                        .expect("welcome");
+                    welcomes += 1;
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    let _ = ws.close(None).await;
+                }
+            }
+            enrolled
+        });
+        let session = tokio::spawn(run(core.clone()));
+        let until = |what: &'static str, ok: Box<dyn Fn(&Core) -> bool + Send>| {
+            let core = core.clone();
+            async move {
+                let deadline = Instant::now() + Duration::from_secs(60);
+                while !ok(&core) {
+                    assert!(Instant::now() < deadline, "waited for: {what}");
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+        };
+        let shown = |core: &Core| std::fs::read_to_string(core.paths.runtime_status_file()).unwrap_or_default();
+        until(
+            "the wait to show",
+            Box::new(move |c| shown(c).contains("\"claim\":true") || shown(c).contains("\"claim\": true")),
+        )
+        .await;
+        let config = core.config();
+        assert!(config.key_unconfirmed && !core.is_approved());
+        assert_eq!(config.device_key.as_ref().map(Secret::expose), Some(waiting.as_str()));
+        assert_eq!(config.earlier_keys[0].expose(), known);
+
+        until(
+            "the approval",
+            Box::new(|c| c.is_approved() && !c.config().key_unconfirmed),
+        )
+        .await;
+        assert!(!shown(&core).contains("\"claim\""));
+        core.stop.cancel();
+        let enrolled = tokio::time::timeout(Duration::from_secs(30), server)
+            .await
+            .expect("server done")
+            .expect("join");
+        let _ = tokio::time::timeout(Duration::from_secs(30), session).await;
+        assert_eq!(enrolled["reenroll"], true);
+        assert_eq!(enrolled["previous_key"], known.as_str());
+        assert_eq!(enrolled["earlier_keys"], json!(["kjd_42_before"]));
         testing::cleanup(&core);
     }
 

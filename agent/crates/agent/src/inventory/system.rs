@@ -316,6 +316,8 @@ pub async fn enroll_request() -> EnrollRequest {
         token: String::new(),
         deploy_id: String::new(),
         reenroll: false,
+        previous_key: String::new(),
+        earlier_keys: Vec::new(),
         machine_id: platform::machine_id().unwrap_or_default(),
         hostname: b.hostname,
         os_family: platform::os_family().to_string(),

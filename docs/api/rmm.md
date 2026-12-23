@@ -76,13 +76,13 @@ who sign in this way skip IT-Kajigger's own two-factor prompt (the identity prov
 `GET /rmm/devices` filters: `client_id`, `q`, `role` (workstation|server), `health` (comma list of healthy,attention,unhealthy,unknown),
 `approval` (default approved; `pending`, `rejected`, `all`), `os` (contains), `policy_id` (devices the policy applies to), `folder_id` (the folder and its subfolders; the global level: every device), `tag`, `software` (has title containing),
 `missing_software`, `patch` (update id still needed), `group_id`, and booleans (`true`/`false`): `online`, `reboot_pending`, `isolated`,
-`maintenance`, `virtual`, `threats`, `alerts`, `patches_pending`, `patches_failed`. `sort`: `hostname, client, os, last_seen_at, health, last_user, role, created_at, cpu, mem, disk, patches` (prefix `-` for descending). `cpu`, `mem`, and `disk` sort by the last heartbeat's CPU, memory, and fullest monitored volume; `patches` by pending plus failed updates. Devices without a value sort last either way.
+`maintenance`, `virtual`, `threats`, `alerts`, `patches_pending`, `patches_failed`, `claims` (computers wait to be confirmed as the device; see "Computers that wait to be confirmed"). `sort`: `hostname, client, os, last_seen_at, health, last_user, role, created_at, cpu, mem, disk, patches` (prefix `-` for descending). `cpu`, `mem`, and `disk` sort by the last heartbeat's CPU, memory, and fullest monitored volume; `patches` by pending plus failed updates. Devices without a value sort last either way.
 
 Device row: `id, client_id, client_name, hostname, display_name, description, role, device_type, device_type_detected, type_override,
 os_family, os_name, os_version, os_build, arch, domain, manufacturer, model, serial, is_virtual, cpu_model, cpu_cores, ram_bytes, last_user, public_ip, local_ips[], agent_version, last_boot_at,
 last_seen_at, online, approval, folder_id (its folder; the client root when it sits there), reboot_pending, health, maintenance_until, maintenance_reason,
 in_maintenance, isolation_desired, isolation_actual, isolation_reason, metrics, patch_summary, netbox_object_type, netbox_object_id, tags[],
-created_at, open_alerts, active_threats, av_realtime, av_product, unmonitored_volumes[]` (`unmonitored_volumes`: the names of the
+created_at, open_alerts, claims_waiting, active_threats, av_realtime, av_product, unmonitored_volumes[]` (`unmonitored_volumes`: the names of the
 volumes taken out of disk space monitoring on this device, or null; see "Volumes not monitored").
 
 - `device_type` (`laptop`, `desktop`, `server`, or `vm`) is what the device is, for its icon: `type_override` when a technician
@@ -100,7 +100,7 @@ volumes taken out of disk space monitoring on this device, or null; see "Volumes
 `GET /rmm/devices/{id}` adds: `machine_id, mac_addresses[], timezone, last_inventory_at, notes, av, inventory, policy_version_applied,
 isolation_changed_at, isolation_changed_by_name, software_count, patches_pending, patches_approved, patches_failed, jobs_active, open_tickets,
 credential_count, connected, safe_mode?, connected_since?, effective_policy: {id (the strongest policy that applies, or null), name, policies (how many apply), agent_version}, folder_path ("Client › Folder › Subfolder"), netbox_url?,
-volume_exclusions: [{volume, label, reason, excluded_at, excluded_by_name}]` (the volumes not monitored, below).
+volume_exclusions: [{volume, label, reason, excluded_at, excluded_by_name}]` (the volumes not monitored, below), and `claims[]` (below).
 
 - `inventory.system`: `{bios:{vendor,version,date}, disks:[{model,size,media_type,serial,health}], nics:[{name,description,mac,ips[],gateway,dns[],dhcp,speed_bps}], gpus:[{name,driver_version}], bitlocker:[{volume,protection_status}], tpm:{present,version}, secure_boot, ...}`
 - `av`: `{product, status:{am_service_enabled, antivirus_enabled, antispyware_enabled, realtime_enabled, behavior_monitor_enabled, ioav_enabled, nis_enabled, tamper_protected, running_mode, engine_version, product_version, signature_version, signature_updated_at, signature_age_days, quick_scan_at, full_scan_at}, preferences:{...}, other_products:[{name,enabled,up_to_date}]}`
@@ -110,6 +110,7 @@ volume_exclusions: [{volume, label, reason, excluded_at, excluded_by_name}]` (th
 | PATCH | `/rmm/devices/{id}` | any of `display_name, description, notes, role, type_override (laptop, desktop, server, vm, or null to follow the detected type), folder_id (a folder of the device's client), client_id, tags[], netbox_object_type, netbox_object_id`. Changing `client_id` without `folder_id` puts the device where a new device of its class would land in the new client |
 | DELETE | `/rmm/devices/{id}?uninstall=1` | removes the record; `uninstall=1` also tells a connected agent to uninstall |
 | POST | `/rmm/devices/{id}/approve`, `/reject` | pending devices |
+| POST | `/rmm/devices/{id}/claims/{cid}/accept`, `/reject`, `/separate` | Needs `devices.manage`. Decides about a computer that waits to be confirmed as this device -> the device as `GET` returns it. 409 when it no longer waits, or for `separate` when it has the device's host name |
 | POST | `/rmm/devices/{id}/isolate` | `{reason}` engage lockdown (network isolation). `POST .../release` lifts it. `isolation_actual` follows once the agent applies it |
 | POST | `/rmm/devices/{id}/maintenance` | `{hours}` or `{until}` plus `reason`. `DELETE` ends it |
 | GET | `/rmm/devices/{id}/volume-exclusions` | The volumes not monitored on this device: `{items: [{volume, label, reason, excluded_at, excluded_by_name}], total}` |
@@ -133,6 +134,33 @@ volume_exclusions: [{volume, label, reason, excluded_at, excluded_by_name}]` (th
 | POST | `/rmm/devices/{id}/netbox-sync` | find or create the NetBox record now; 409 when NetBox is not configured or the client has no tenant |
 | POST | `/rmm/devices/bulk` | `{device_ids[], action, params?, run?}` -> `{done, failed: [{device_id, error}], warnings?: [{device_id, warning}]}`. `action`: any action above, or `run` (with `run` = the body of `/run`), `approve`, `reject`, `isolate {reason}`, `release`, `maintenance {hours, reason}`, `end_maintenance`, `move_folder {folder_id}` (the folder must belong to each device's client; devices of other clients and unknown devices are reported in `failed`), `update_agent {version?}`. A role with any of `devices.manage`, `devices.run`, or `devices.isolate` reaches the endpoint; each action then needs the permission of its single-device route, checked before any device (403 otherwise): `devices.run` for `run` and every job action (`reboot`, `shutdown`, scans, `av_*`, `software_*`, `patch_install`, `process_kill`, ...); `devices.isolate` for `isolate` and `release`; `devices.manage` for `approve`, `reject`, `maintenance`, `end_maintenance`, `move_folder`, and `update_agent`. Audited as `bulk` once per client, with the client, the action or script name, and the devices it was done to (names in the summary, ids in `meta.device_ids`) |
 | crud | `/rmm/groups` | saved device searches: `name*, description, filters (object of the GET /rmm/devices query parameters), shared`. Use `?group_id=` on the device list |
+
+### Computers that wait to be confirmed
+
+An agent that enrolls as a known device without proving that it holds the device's key (after a reset of Windows, for
+example) waits for a technician, and the device stays as it is (docs/agent-protocol.md, section 1.1). `claims[]` on the
+device lists the ones that wait, newest first:
+
+`{id, hostname, address, agent_version, created_at, last_seen_at, connected, held_key_until, can_separate, facts: [{field, known, claimed, match}]}`
+
+- `field` is `hostname`, `serial`, `model`, `os`, `domain`, or `address`; `known` is the device's value, `claimed` the
+  waiting computer's, and `match` is `same`, `different`, or `unknown` (one of them is empty). The server sees the
+  address itself; the rest is what the computer reports.
+- `held_key_until`: the computer offered a key this device had until then; null when it did not.
+- `can_separate`: the host names differ, so the computer can become a device of its own.
+
+`accept` makes the waiting computer the device: its key replaces the device's, the agent connected until then is
+disconnected, and open remote sessions and Ghost Shell workspaces end. The device's `approval` does not change. `reject`
+turns the computer away. `separate` lets it enroll as a device of its own. The first decision about a computer counts;
+any later one gets `409` with a message that names who decided and what ("Alex already rejected this computer, so your
+decision was not applied; reload the page").
+
+At most 5 computers wait for a device, at most 3 of them from one source address.
+
+A device with waiting computers has one open alert of kind `enroll_claim`: `moderate`, or `major` while the device's own
+agent is connected. It resolves when the last one is decided or gives up (7 days without contact). Activity kinds:
+`device.claim_waiting`, `device.claim_accept`, `device.claim_reject`, `device.claim_separate`. `device.uninstalled` says
+that an agent was uninstalled and until when a new installation on that computer is recognized.
 
 ### Volumes not monitored
 

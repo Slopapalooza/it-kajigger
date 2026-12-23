@@ -14,6 +14,8 @@ All agent traffic goes to `{server}/agent/v1`. The agent only makes outbound con
 {
   "deploy_id": "0b6f2c1e-8d1a-4f43-9d0e-2a7c5b9e4f10",
   "reenroll": false,
+  "previous_key": "kjd_42_<43 url-safe chars>",
+  "earlier_keys": [],
   "machine_id": "stable id (Windows: MachineGuid from HKLM\\SOFTWARE\\Microsoft\\Cryptography)",
   "hostname": "BLUE-APP01",
   "os_family": "windows",
@@ -27,7 +29,7 @@ All agent traffic goes to `{server}/agent/v1`. The agent only makes outbound con
 Response `200`:
 
 ```json
-{ "device_id": 42, "device_key": "kjd_42_<43 url-safe chars>", "approval": "approved | pending", "server_time": "...",
+{ "device_id": 42, "device_key": "kjd_42_<43 url-safe chars>", "approval": "approved | pending", "claim": false, "server_time": "...",
   "signing": { "install_trust": false, "publishers": [ ... ], "list": { ... } }, "it_folder": "%ProgramData%\\ITKJ" }
 ```
 
@@ -45,22 +47,20 @@ Response `200`:
 - `reenroll` is `true` when the agent enrolls again on its own, after `unknown_device` (below), and absent for an
   installation. The server refuses it (`device_removed`) for a device a technician removed, so a removed device does
   not come back by itself; an installation enrolls it again and clears the removal.
-- `previous_key` (optional; agents 0.1.41 and older do not send it) is the device key the agent already holds, when a reinstall or a
-  re-enrollment has one. See "A connected device keeps its key" below.
+- `previous_key` is the device key the agent holds, or held last, and `earlier_keys` the ones before it, newest first:
+  the proof of which device this computer is (section 1.1). Both are left out when the agent has none; the server
+  looks at four keys at most. Agents before 0.1.44 never send them.
 - **New clients and approval.** The client's approval setting (`clients.device_approval`) decides whether a new device
   waits for a technician; a pending device gets no policy, jobs, or library files until it is approved. A new client
   starts with the server's `client_defaults` setting: manual approval on servers installed from 0.1.24, automatic on
   servers that had clients before (an administrator changes it on any client's settings page). A deployment ID is not a
   secret, so with automatic approval anyone who has it can add an approved device to the client.
-- **A connected device keeps its key** (review B-02). An enrollment that names the machine ID of a device whose agent
-  is connected right now is refused with `409` and code `device_connected`, unless `previous_key` is that device's
-  current key; the device's activity records the refusal (once per 10 minutes). A reinstall stops the old agent before
-  it enrolls, so it is not affected. Agents treat `409` as "try again later" (agents 0.1.41 and older included: every
-  answer that is not one of the refusal codes below is retried), so a reinstall that races the old connection's close
-  enrolls on the service's next try.
+- **A known device keeps its key.** An enrollment for a device the server knows gets a new key for it only with proof;
+  any other waits for a technician (section 1.1).
 - **Enrollment bounds** (review B-05). A source address may add 200 new devices an hour, and a deployment ID (or an
   enrollment token) 1000; an enrollment beyond either is answered `429` with code `rate_limited`, which agents retry
-  later. Only new devices count: a device that enrolls again is not limited.
+  later. Only new devices count; enrollments that wait for a technician have limits of their own (section 1.1), and an
+  enrollment that proves the device's key has none.
 
 - Errors use `{ "error": "...", "code": "..." }` with status 401/403: `invalid_deploy_id`, `device_removed`,
   `invalid_token`, `token_expired`, `token_exhausted`. The agent does not retry any of them with the same value, with
@@ -77,11 +77,19 @@ Response `200`:
   - A deployment ID the server does not know (a client created after the backup): for 30 days the server lists the
     agents' re-enrollments with it. An administrator can give the ID to a client (`deploy_id_aliases`); its agents
     then enroll into that client's root on their next try and take the client's own ID from the `welcome`.
-- Enrolling a `machine_id` that already exists under the same client keeps the same `device_id` and rotates the key,
-  unless the request evidently comes from another computer: both have serial numbers and they differ, or that device's
+- Enrolling a `machine_id` that already exists under the same client is an enrollment for that device (section 1.1): it
+  keeps the same `device_id` and, once proven or accepted, rotates the key. The exception is a request that evidently
+  comes from another computer: both have serial numbers and they differ, or that device's
   agent is connected (or was in the last two minutes) under another host name. Computers installed from one disk image
   can share a machine ID; such a computer gets a device of its own, stored under `<machine_id>#host:<host name>`, and
-  finds it again when it enrolls later (by that name, or by the device's current host name after a rename).
+  finds it again when it enrolls later (by that name, or by the device's current host name after a rename). This is
+  settled before any key is looked at, so such a computer gets its own device even with a key copied to it.
+- **Disk images with an installed agent.** A device key proves the device, not the hardware. If an image holds an
+  installed agent, a computer made from it acts as the device when it connects with the copied key, which needs no
+  enrollment, or when it enrolls with that key and nothing shows that it is another computer (above): the serial
+  numbers are equal or missing, and the device's agent is neither connected nor was in the last two minutes, or has the
+  same host name. Before making the image, run `itkj-agent uninstall --forget`: then there is no key in it, and each
+  computer enrolls when the agent is installed on it.
 - The agent stores `device_id`, `device_key`, the server URL, and what it enrolls with in
   `%ProgramData%\ITKJ\Endpoint Agent\agent.json`. The key (and an enrollment token) is protected with DPAPI (machine
   scope) and the file ACL allows only SYSTEM and Administrators. Every `welcome` names the deployment ID of the device's
@@ -89,9 +97,96 @@ Response `200`:
   token move to the client's deployment ID.
 
 Every later request sends `Authorization: Bearer <device_key>`. The server reads the device id from the key
-(`kjd_<id>_<secret>`) and compares a SHA-256 hash. `401` with code `unknown_device` means the device was deleted:
-the agent stops retrying with that key and enrolls again with its stored deployment ID (or enrollment token),
+(`kjd_<id>_<secret>`) and compares a SHA-256 hash. `401` with code `unknown_device` means the server does not take the
+key (the device was deleted, its key was replaced, or the server was restored from a backup): the agent stops retrying
+with that key, keeps it as proof, and enrolls again with its stored deployment ID (or enrollment token),
 `reenroll: true`. When it holds neither, or the server refuses, it keeps running idle until it is installed again.
+`403` means the key is known but may not do this: code `pending` while the computer waits for a technician, `rejected`
+when a technician rejected it (section 1.1). The agent keeps the key and tries again later.
+
+### 1.1 Proving which device it is
+
+The machine ID and host name can be read by any user of a computer, and a deployment ID is not a secret, so they do not
+show that an enrollment comes from the device they name. A device key does.
+
+**Proof.** An enrollment for a known device replaces its key at once, and closes the connection of the agent before it,
+when it offers (`previous_key`, `earlier_keys`)
+
+- the device's current key; or
+- the key before it, while the current one was never used (the answer with the new key was lost on the way).
+
+It needs no proof when the device's record is less than an hour old, no agent ever connected with its key, and it has
+the approval and the folder that this enrollment would give a new device: an installation that was cut short simply runs
+again.
+
+**After an uninstall** the key is proof for 30 days and nothing else. `itkj-agent uninstall` calls
+`POST /agent/v1/uninstalled` with the device key (agent 0.1.44 and later), and the server ends the key: it answers a
+connection or any other request with it `401` `unknown_device`, as for a key it does not know, and closes the connection
+that is open with it. As `previous_key` or in `earlier_keys` the key still counts until 30 days after that call, by the
+server's clock. After that it proves nothing, whoever still has it. An agent that comes back with an ended key (the
+computer was restored to an earlier state) therefore enrolls again by itself within the 30 days, and waits for a
+technician later.
+
+**Without proof** the enrollment waits for a technician. The device is unchanged: its key stays valid, its agent stays
+connected, and its record, inventory, and approval are not touched, whatever the client's approval setting says. The
+answer is a normal one with `"approval": "pending"` and `"claim": true`, the device's `device_id`, and a key of the
+waiting computer's own. That key opens the WebSocket and nothing else: every other request gets `403` with code
+`pending`. On the connection the server answers `hello` with a `welcome` with `"approval": "pending"` and
+`"claim": true`, and sends pings. The `deploy_id` in that `welcome` is the one of the client the computer enrolled for,
+also after a technician moved the device to another client. The server sends no policy, jobs, files, or remote control
+requests, no lockdown state (`isolation_desired` is left out, so a computer in lockdown stays in it), and ignores what
+the agent sends.
+
+What the agent does: it runs as any agent that waits for approval (section 2.2), logs why, and `itkj-agent status` and
+the installer say that a technician has to accept the computer on the device's page. Agents before 0.1.44 ignore
+`claim` and show a pending approval.
+
+**What technicians see.** The device's page lists each waiting computer: host name, serial number, model, Windows
+version, domain, and internet address beside the device's, which of them are the same, when it enrolled, whether it is
+connected, and until when the device had the key it offered, if it ever had it. The device gets one alert (kind
+`enroll_claim`): moderate, or major when the device's own agent is connected at the same time, since then there are two.
+A technician who may manage devices decides:
+
+- **Accept.** The waiting computer's key becomes the device's. The connection of the agent before it ends, with open
+  remote sessions and Ghost Shell workspaces. The device's approval stays as it is.
+- **Reject.** The key is answered `403` with code `rejected` from then on. Installing the agent again makes a new
+  request.
+- **Add as a separate device**, offered when the host names differ. The key is answered `unknown_device`, and the
+  agent's own re-enrollment creates a record for that host name.
+
+The first decision counts. Someone who decides about the same computer at the same moment, or on a page that was not
+reloaded, gets `409` with who decided what. Removing the device drops its waiting computers too: they are refused
+(`device_removed`) until the agent is installed on them again.
+
+**Limits.** At most 5 computers wait for one device, and at most 3 of them from one source address (for IPv6, one /64
+network). An address that has 3 replaces its own that has been silent longest, never one that is connected. When all 5
+places are taken, a computer from another address gets the place of one from the address with the most, even of a
+connected one, if its own address then still has fewer than that one had; failing that, the place of one of its own
+address that is not connected, or of any that has been silent for an hour. A source address may make 200 such
+enrollments an hour, and 20 for one device. Beyond any of this the answer is `429` with code `rate_limited`, and the
+agent tries again later. Many enrollments from one address therefore never keep a computer at another address from
+waiting. A computer that waits and enrolls again with its waiting key goes on with the same request. A request without
+contact for 7 days is dropped (a returning agent enrolls again), a decision after 90.
+
+**Keeping the proof** (agent 0.1.44 and later). The agent stores its last three approved keys besides the current one,
+sealed like it. The key of a computer that waits is not one of them until an approved `welcome` confirms it.
+
+- An update changes no key and does not enroll.
+- An installation over an existing one takes the keys from `agent.json`. They go only to the server they belong to,
+  and never from an https address to one without it.
+- `itkj-agent uninstall` has the server end the key (above) and then leaves it in
+  `%ProgramData%\ITKJ\Endpoint Agent\reinstall.json`, sealed, in a folder only SYSTEM and Administrators can read. The
+  next installation uses it if the machine ID, the host name, and the server are the same, and deletes the file when it
+  completes. Without another installation the file stays, because nothing of the agent is left to delete it, but after
+  30 days the server accepts the key in it for nothing. If the server does not confirm (it cannot be reached within 20
+  seconds, is older, or does not know the key), nothing is left, and a technician decides about a new installation.
+- `uninstall --forget` leaves no file and does not call the server; use it on a computer that becomes a disk image or
+  goes to someone else. An uninstall the server orders does the same.
+- After a reset of Windows, a new disk, or a reinstall with an older agent there is no proof, and a technician decides.
+
+**While the server is updated** to the first version with these rules, connected agents reconnect with the keys they
+have. An agent that enrolls again in that time, because its key was replaced or the server was restored, waits for a
+technician if it is older than 0.1.44, or if it offers a key the server never had.
 
 ## 2. WebSocket session
 
@@ -369,6 +464,9 @@ unchanged (section 14.3). Only while the device is approved; never stored in the
   "policy_version": 7, "isolation_desired": false, "isolation_reason": null,
   "deploy_id": "0b6f2c1e-8d1a-4f43-9d0e-2a7c5b9e4f10" }
 ```
+
+`"claim": true` comes with `pending` when the computer has to be confirmed by a technician as the device it enrolled as
+(section 1.1); the field is absent otherwise.
 
 `deploy_id` is the deployment ID of the device's client root (section 1), which the agent keeps for enrolling again.
 It is the client's and not the folder's, so deleting a folder never leaves agents with an ID that no longer works.
@@ -676,7 +774,7 @@ protects builds only.
 | `shutdown` | `{ delay_seconds: 60, message, force: true }` | |
 | `process_kill` | `{ pid }` | |
 | `list_processes` | `{ }` | Final `result`: `{ processes: [{pid, name, user, cpu_percent, mem_bytes}] }`. |
-| `uninstall_agent` | `{ }` | Removes the service, tray, and data, after sending the final update. |
+| `uninstall_agent` | `{ }` | Removes the service, tray, and data, after sending the final update. Keeps no device keys (section 1.1). |
 | `library_fetch` | `{ files: [...] }` | Places library files ahead of time (section 15.3). At most 100 files. |
 | `bitlocker_enable` | `{ mount_point: "C:", encryption_method: "XtsAes128"\|"XtsAes256"\|"Aes128"\|"Aes256", used_space_only: true, hardware_test: false }` | Turns BitLocker on for the Windows drive, recovery key first (section 3.2). Final `result`: `{ mount_point, protector_id, status, protection, percent, method, used_space_only, restart_required }`. Followed by `encryption` inventory. |
 
@@ -1126,6 +1224,7 @@ touches the firewall. Scripts still run, as the user who started the agent, exce
 | `POST /agent/v1/enroll` | deployment ID or enrollment token in body | section 1 |
 | `GET /agent/v1/ws` | device key | section 2 |
 | `GET /agent/v1/whoami` | device key | `{ "device_id": 42 }`: the device the key belongs to. Agents call it at a new server address before they move there (section 2.5). `401` as for the WebSocket. |
+| `POST /agent/v1/uninstalled` | device key | `itkj-agent uninstall` calls it: the key ends, and for 30 days only proves which device a new installation is (section 1.1). Response: `{ "proves_until": "<time>" }`. `401` when the key is not the device's or has ended already, `403` for a computer that waits to be confirmed; servers before these rules answer `404`. |
 | `POST /agent/v1/tickets` | device key | Help request from the tray. `multipart/form-data` with fields `subject`, `description`, `user_name`, `user_email` (optional), `phone` (optional) and an optional file part `screenshot` (PNG or JPEG, at most 10 MiB). Response: `{ "ticket_id": 7, "number": 1007 }`. The server keeps at most 300 bytes of `subject`, 20,000 of `description`, 200 of `user_name` and of `user_email`, and 60 of `phone`; text outside ASCII takes more than one byte a character, so it can end up shorter than the agent's limits (section 7). A `user_email` that is not one plain valid address is not stored as the requester; it is shown in the ticket text instead. The server also limits help requests on its own: at most 30 an hour and 100 a day from one device, and 500 a day for all devices of a client; over a limit it answers `429` with `code` `rate_limited` and creates nothing, and the agent keeps the request and tries again later. |
 | `GET /agent/v1/download/{component}?os=&arch=&version=` | none | A build file: `agent`, `tray`, `remote` (the ITKJ Remote installer for devices), `viewer` (ITKJ Remote Viewer for technicians), or one of the JIT admin module's programs `jit_broker`, `jit_ui`, `jit_credprov` (the last is a DLL, served as `itkj_jit_credprov.dll`), with `X-Kajigger-Version` and `X-Kajigger-SHA256` headers. Without `version`, the newest published build, skipping an agent build whose rollout has halted (what the install script uses); with it, exactly that version (what updates use) or `404`. `404` too when no build is published. |
 | `GET /agent/v1/library/{version_id}` | device key | A library file's content, with `X-Kajigger-SHA256` and `Range` support (section 15.4). `403` `not_in_scope`, `404`. |
@@ -1248,7 +1347,9 @@ up.
 ```
 itkj-agent install --server <url> --deploy <ID>      Install to %ProgramFiles%\ITKJ\Endpoint Agent, register the service, enroll, start.
                                                       --token <kje_...> in place of --deploy for an enrollment token.
-itkj-agent uninstall                                  Stop and remove the service, tray autostart, and data.
+itkj-agent uninstall [--forget]                       Stop and remove the service, tray autostart, and data. The device's key stays
+                                                      in one file, for administrators only, and proves for 30 days that a new
+                                                      installation is the same device (section 1.1). --forget leaves no file.
 itkj-agent service                                    Entry point used by the Windows service manager.
 itkj-agent run --server <url> [--deploy <ID> | --token <kje_...>] [--data-dir <dir>] [--safe]
                                                           Run in the foreground (development).
@@ -1310,7 +1411,8 @@ installing account was not made by an installation of the agent and is never car
 (the old service is started again), and `install` leaves it in place and says so.
 
 Firewall rules in the old group are replaced the next time the rule group is built and removed when isolation is
-released. `install` over an old installation replaces it (and enrolls again, as any install does); `uninstall`
+released. `install` over an old installation replaces it (and enrolls again, as any install does, with the key of that
+installation as proof); `uninstall`
 removes anything an old installation left behind.
 
 ## 9. ITKJ Remote (remote control)
@@ -1453,7 +1555,9 @@ Agent to server:
 - The server takes the `armed` answer's `id` (6 to 20 digits) for the session's launch link. It fails the session,
   and sends `disarm`, when `id` is longer than 20 digits, or is not the ID this device last reported in its
   inventory but is the ID another device reports. When this device and another report the same ID (a cloned
-  machine), the session goes ahead and the device's activity feed gets a warning.
+  machine), the session goes ahead and the device's activity feed gets a warning. After the device's key was replaced
+  (section 1.1), only the ID it reported before is taken until the agent has reported its `remote` inventory section
+  with the new key; an answer with any other ID fails the session.
 - Timing: the server waits 30 seconds for the answer; the agent gives itself 25. If an install or configuration is
   in progress the answer is `failed: ITKJ Remote is being installed or configured; try again in a few minutes`.
 - After `ttl_seconds` (default 120, limited to 10 seconds through 1 hour), or on `disarm`, whichever comes first,

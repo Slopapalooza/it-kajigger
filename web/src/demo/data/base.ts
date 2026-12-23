@@ -129,7 +129,7 @@ function makeDevice(clientId: number, code: string, p: Profile, index: number, i
       pending: trait === "patchfail" ? 2 : id % 3, approved: id % 4 === 0 ? 1 : 0, failed: trait === "patchfail" ? 1 : 0, rejected: 0,
     },
     netbox_object_type: p.virtual ? "virtualization.virtualmachine" : null, netbox_object_id: null, tags: p.role === "server" ? ["server"] : [],
-    created_at: daysAgo(120 - id), open_alerts: 0, active_threats: trait === "threat" ? 1 : 0,
+    created_at: daysAgo(120 - id), claims_waiting: 0, open_alerts: 0, active_threats: trait === "threat" ? 1 : 0,
     av_realtime: trait === "avoff" ? false : true, av_product: "Microsoft Defender Antivirus",
     remote: { policy_enabled: true, access: "prompt_if_signed_in", installed: true, version: REMOTE_VERSION, id: String(812_000_000 + id * 7919), service: "running", configured: true, error: null, reported_at: minutesAgo(10) },
     remote_ready: online,

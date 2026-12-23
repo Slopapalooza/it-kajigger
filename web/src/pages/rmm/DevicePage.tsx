@@ -27,6 +27,7 @@ import SoftwareTab from "./device/Software";
 import { LockdownDialog, MaintenanceDialog } from "./dialogs";
 import { GhostButton } from "./ghost/OpenGhost";
 import { devicesListBack } from "./lists";
+import { DeviceClaims } from "./DeviceClaims";
 import { GuestInviteDialog } from "./GuestInviteDialog";
 import { GuestLiveBanner } from "./GuestLinks";
 import { RemoteControlButton, RemoteControlDialog } from "./RemoteControlDialog";
@@ -296,6 +297,7 @@ export default function DevicePage() {
       {device.approval === "pending" && (
         <Banner tone="purple" icon={UserCheck}>This device is waiting for approval. Its agent stays dormant, so no monitoring, scripts, or patching run until you approve it.</Banner>
       )}
+      <DeviceClaims device={device} canManage={canManage} onDone={ops.refresh} />
       {device.isolation_desired !== device.isolation_actual && (
         <Banner tone="yellow" icon={Lock}>
           {device.isolation_desired ? "Lockdown has been requested." : "Lockdown release has been requested."} Waiting for the agent to apply it{device.online ? "." : "; the device is offline, so it applies when the device reconnects."}

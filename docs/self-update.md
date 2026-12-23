@@ -396,7 +396,9 @@ The server that asked never sees a successful restore end: its database is the o
   by number), open Ghost Shell workspaces are closed and new workspace numbers start far above the
   old ones, and each Admin access broker gets a new policy revision when it connects. Devices removed before
   the backup and clients created after it are handled at enrollment (docs/agent-protocol.md, section 1) and listed on
-  Server backups. What a restore cannot undo: agent builds and module builds uploaded after the backup are gone, so
+  Server backups. An agent that got a new key after the backup enrolls again: from agent 0.1.44 it proves with its
+  earlier key which device it is, and an older agent waits until a technician accepts it on the device's page (section
+  1.1 there). What a restore cannot undo: agent builds and module builds uploaded after the backup are gone, so
   agents keep the newer build they run; signing or Admin access keys replaced after the backup are lost with it, and
   agents that took the new keys refuse what the restored keys sign until they are installed again.
 - **Versions.** The server runs the backup's version afterwards, even an older one; the next release check offers

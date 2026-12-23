@@ -55,9 +55,10 @@ func (m *module) enroll(w http.ResponseWriter, r *http.Request) error {
 		Model        string `json:"model"`
 		Serial       string `json:"serial"`
 		Domain       string `json:"domain"`
-		// PreviousKey is the device key the agent holds, when it has one: it lets a reinstall replace the key of a
-		// device whose agent is still connected (review B-02). Optional; agents 0.1.41 and older do not send it.
-		PreviousKey string `json:"previous_key"`
+		// PreviousKey is the device key the agent holds, when it has one, and EarlierKeys the ones before it: proof that
+		// this is the known device (gateway_enroll.go). Optional; agents before 0.1.44 do not send them.
+		PreviousKey string   `json:"previous_key"`
+		EarlierKeys []string `json:"earlier_keys"`
 	}
 	if err := httpx.Decode(r, &in); err != nil {
 		return err
@@ -159,19 +160,34 @@ func (m *module) enroll(w http.ResponseWriter, r *http.Request) error {
 	var key, copyOf string
 	var readmitted *app.Restore // a removal from before a restored backup that this enrollment got past
 	var storedMachine string
-	var refusedTakeover int64 // a connected device this enrollment was refused for
+	var claim *newClaim // an enrollment for a known device that does not prove its key (enroll_claims.go)
+	// Count the use only while one is left: two installs racing for the last use of a token must not both enroll.
+	countUse := func(tx pgx.Tx) error {
+		if in.DeployID != "" {
+			return nil
+		}
+		tag, err := tx.Exec(ctx, `update enrollment_tokens set uses = uses + 1
+			where id = $1 and revoked_at is null and (max_uses is null or uses < max_uses)`, tokenID)
+		if err == nil && tag.RowsAffected() == 0 {
+			return errExhausted
+		}
+		return err
+	}
 	err = pgx.BeginFunc(ctx, m.a.DB, func(tx pgx.Tx) error {
 		machineID, other, err := m.enrollIdentity(ctx, tx, clientID, in.MachineID, in.Hostname, in.Serial)
 		if err != nil {
 			return err
 		}
 		copyOf, storedMachine = other, machineID
-		// What the enrollment would replace: a new device counts against the enrollment bounds, and a device whose agent
-		// is connected keeps its key unless the request proves it (gateway_enroll.go).
-		var existingID int64
-		var existingHash string
-		switch err := tx.QueryRow(ctx, `select id, agent_key_hash from devices where client_id = $1 and machine_id = $2`, clientID, machineID).
-			Scan(&existingID, &existingHash); {
+		// What the enrollment would replace. A new device counts against the enrollment bounds; a known one gets a new
+		// key only for an enrollment that may replace it, and any other waits for a technician. The row stays locked,
+		// so an enrollment and a technician's decision are settled one after the other.
+		var known knownDevice
+		switch err := tx.QueryRow(ctx, `select id, approval, agent_key_hash, previous_key_hash, key_changed_at, key_used_at, created_at,
+				coalesce(folder_id, 0), ended_key_hash, key_ended_at
+			from devices where client_id = $1 and machine_id = $2 for no key update`, clientID, machineID).
+			Scan(&known.ID, &known.Approval, &known.KeyHash, &known.PrevHash, &known.Changed, &known.Used, &known.Created,
+				&known.FolderID, &known.EndedHash, &known.EndedAt); {
 		case errors.Is(err, pgx.ErrNoRows):
 			credential := in.DeployID
 			if credential == "" {
@@ -182,9 +198,19 @@ func (m *module) enroll(w http.ResponseWriter, r *http.Request) error {
 			}
 		case err != nil:
 			return err
-		case m.hub.get(existingID) != nil && (in.PreviousKey == "" || existingHash == "" || auth.HashToken(in.PreviousKey) != existingHash):
-			refusedTakeover = existingID
-			return errEnrollConnected
+		default:
+			offered := proofHashes(in.PreviousKey, in.EarlierKeys)
+			ok, heldUntil := known.mayReplaceKey(offered, newRecord{Approval: approval, FolderID: folderID}, time.Now())
+			if ok {
+				break
+			}
+			claim = &newClaim{DeviceID: known.ID, ClientID: clientID, HeldKeyUntil: heldUntil, Offered: offered, Address: httpx.ClientIP(r),
+				Hostname: in.Hostname, OSName: in.OSName, OSVersion: in.OSVersion, OSBuild: in.OSBuild, Arch: in.Arch, AgentVersion: in.AgentVersion,
+				IsVirtual: in.IsVirtual, Manufacturer: in.Manufacturer, Model: in.Model, Serial: in.Serial, Domain: in.Domain}
+			if err := m.storeClaim(ctx, tx, claim, time.Now()); err != nil {
+				return err
+			}
+			return countUse(tx)
 		}
 		// A technician removed this device: its agent's own re-enrollment is refused, an explicit install clears it.
 		if in.Reenroll {
@@ -222,28 +248,20 @@ func (m *module) enroll(w http.ResponseWriter, r *http.Request) error {
 		}
 		secret, _ := auth.NewToken("")
 		key = fmt.Sprintf("kjd_%d_%s", deviceID, secret)
-		if _, err := tx.Exec(ctx, `update devices set agent_key_hash = $1 where id = $2`, auth.HashToken(key), deviceID); err != nil {
+		// The key it replaces is remembered only if it was in use: one that never was proves nothing later.
+		if _, err := tx.Exec(ctx, `update devices set agent_key_hash = $1, key_used_at = null,
+				previous_key_hash = case when key_used_at is null then previous_key_hash else agent_key_hash end,
+				key_changed_at = case when key_used_at is null then key_changed_at else now() end
+			where id = $2`, auth.HashToken(key), deviceID); err != nil {
 			return err
 		}
-		if in.DeployID != "" {
-			return nil
-		}
-		// Count the use only while one is left: two installs racing for the last use of a token must not both enroll.
-		tag, err := tx.Exec(ctx, `update enrollment_tokens set uses = uses + 1
-			where id = $1 and revoked_at is null and (max_uses is null or uses < max_uses)`, tokenID)
-		if err == nil && tag.RowsAffected() == 0 {
-			return errExhausted
-		}
-		return err
+		return countUse(tx)
 	})
-	if refusedTakeover != 0 && noteEnrollRefusal(refusedTakeover, time.Now()) {
-		m.a.LogActivity(ctx, app.Activity{ClientID: clientID, DeviceID: refusedTakeover, Kind: "device.enroll_refused", Severity: "warning",
-			Message: fmt.Sprintf("An enrollment for %s from %s was refused: the device's agent is connected. A reinstall enrolls by itself "+
-				"once the old agent has stopped; otherwise something on the network or the computer tried to take over the device.",
-				in.Hostname, httpx.ClientIP(r))})
-	}
 	if err != nil {
 		return err
+	}
+	if claim != nil {
+		return m.answerClaim(w, r, claim, clientID)
 	}
 	if err := m.a.DB.QueryRow(ctx, `select approval from devices where id = $1`, deviceID).Scan(&approval); err != nil {
 		return err
@@ -262,9 +280,7 @@ func (m *module) enroll(w http.ResponseWriter, r *http.Request) error {
 		m.noteReadmitted(ctx, readmitted, in.DeployID, clientID, deviceID, storedMachine, in.Hostname, httpx.ClientIP(r))
 	}
 	m.a.LogActivity(ctx, app.Activity{ClientID: clientID, DeviceID: deviceID, Kind: "device.enrolled", Severity: severity, Message: msg})
-	if old := m.hub.get(deviceID); old != nil {
-		old.close() // the old key is no longer valid
-	}
+	m.revokeConn(deviceID) // the old key is no longer valid
 	go m.syncNetBox(deviceID)
 	answer := map[string]any{"device_id": deviceID, "device_key": key, "approval": approval, "server_time": time.Now().UTC()}
 	if s := m.signingForEnrollment(ctx); s != nil {
@@ -286,6 +302,8 @@ func (m *module) enroll(w http.ResponseWriter, r *http.Request) error {
 // differ, or the record's agent is connected (or was in the last two minutes) under another host name. A reinstall
 // keeps the serial number and host name, and a renamed computer's old agent is no longer connected. Equal serial
 // numbers prove nothing, and so do not name records: some boards ship with the same placeholder.
+//
+// A computer a technician chose to add as a separate device (enroll_claims.go) gets its own record as well.
 //
 // It returns the machine ID to store and, when that is a new record of its own, the host name of the record it shares
 // the machine ID with.
@@ -322,7 +340,15 @@ func (m *module) enrollIdentity(ctx context.Context, tx pgx.Tx, clientID int64, 
 		known = strings.ToLower(strings.TrimSpace(*oldSerial))
 	}
 	otherSerial := serial != "" && known != "" && serial != known
-	otherHost := (recentSeen || m.hub.online(id)) && !strings.EqualFold(strings.TrimSpace(host), hostname)
+	otherHost := !strings.EqualFold(strings.TrimSpace(host), hostname)
+	separate := false // decided by a technician
+	if otherHost && !recentSeen && !m.hub.online(id) {
+		if err := tx.QueryRow(ctx, `select exists(select 1 from enrollment_claims where device_id = $1 and state = 'separate' and lower(hostname) = lower($2))`,
+			id, hostname).Scan(&separate); err != nil {
+			return "", "", err
+		}
+		otherHost = separate
+	}
 	if otherSerial || otherHost {
 		return own, host, nil
 	}
@@ -345,10 +371,26 @@ type agentDevice struct {
 	Hostname     string
 	Isolation    bool
 	IsoReason    *string
+	keyHash      string
+	// ClaimID is set when the key belongs to an enrollment that waits for a technician (enroll_claims.go): the caller is
+	// then not the device, and gets nothing that is the device's.
+	ClaimID int64
 }
 
-// authDevice validates "Authorization: Bearer kjd_<id>_<secret>".
+// authDevice validates "Authorization: Bearer kjd_<id>_<secret>" for a request that only the device may make.
 func (m *module) authDevice(r *http.Request) (*agentDevice, error) {
+	d, err := m.authKey(r)
+	if err != nil {
+		return nil, err
+	}
+	if d.ClaimID != 0 {
+		return nil, agentErr(http.StatusForbidden, "pending", "a technician has to confirm this computer first")
+	}
+	return d, nil
+}
+
+// authKey finds whose key a request carries: a device's, or that of an enrollment that waits for a technician.
+func (m *module) authKey(r *http.Request) (*agentDevice, error) {
 	key := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 	parts := strings.SplitN(key, "_", 3)
 	if len(parts) != 3 || parts[0] != "kjd" {
@@ -358,11 +400,11 @@ func (m *module) authDevice(r *http.Request) (*agentDevice, error) {
 	if err != nil {
 		return nil, agentErr(http.StatusUnauthorized, "unauthorized", "device key required")
 	}
-	d := &agentDevice{ID: id}
+	d := &agentDevice{ID: id, keyHash: auth.HashToken(key)}
 	err = m.a.DB.QueryRow(r.Context(), `select client_id, approval, hostname, isolation_desired, isolation_reason from devices
-		where id = $1 and agent_key_hash = $2`, id, auth.HashToken(key)).Scan(&d.ClientID, &d.Approval, &d.Hostname, &d.Isolation, &d.IsoReason)
+		where id = $1 and agent_key_hash = $2 and ended_key_hash is distinct from agent_key_hash`, id, d.keyHash).Scan(&d.ClientID, &d.Approval, &d.Hostname, &d.Isolation, &d.IsoReason)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, agentErr(http.StatusUnauthorized, "unknown_device", "this device is not enrolled")
+		return m.authClaim(r.Context(), id, d.keyHash)
 	}
 	if err != nil {
 		return nil, err
@@ -375,9 +417,13 @@ func (m *module) authDevice(r *http.Request) (*agentDevice, error) {
 
 // GET /agent/v1/ws
 func (m *module) agentSocket(w http.ResponseWriter, r *http.Request) {
-	dev, err := m.authDevice(r)
+	dev, err := m.authKey(r)
 	if err != nil {
 		httpx.Fail(w, r, err)
+		return
+	}
+	if dev.ClaimID != 0 {
+		m.claimSocket(w, r, dev)
 		return
 	}
 	ws, err := websocket.Accept(w, r, nil)
@@ -421,6 +467,15 @@ func (m *module) agentSocket(w http.ResponseWriter, r *http.Request) {
 	}
 	c.policyVer.Store(int64(hello.PolicyVersion))
 	m.hub.add(c)
+	// The key was checked before the hello, which may take its time. A key that was replaced since closed the
+	// connections it found; this one registered after that, so it looks again.
+	if tag, err := m.a.DB.Exec(ctx, `update devices set key_used_at = coalesce(key_used_at, now()) where id = $1 and agent_key_hash = $2
+			and ended_key_hash is distinct from agent_key_hash`,
+		dev.ID, dev.keyHash); err != nil || tag.RowsAffected() == 0 {
+		c.revoke()
+		m.hub.remove(c)
+		return
+	}
 	// The public address the agent connects from: the internet line the device is behind, which Chocolatey jobs take
 	// turns on (choco_pacing.go). A private address clears it: the device is now on the server's own network.
 	_, _ = m.a.DB.Exec(ctx, `update devices set online = true, last_seen_at = now(), agent_version = coalesce(nullif($2,''), agent_version),
@@ -498,6 +553,9 @@ func (m *module) agentSocket(w http.ResponseWriter, r *http.Request) {
 		_, raw, err := ws.Read(rctx)
 		rcancel()
 		if err != nil {
+			break
+		}
+		if c.revoked.Load() {
 			break
 		}
 		jit.AgentFrame(c.deviceID) // the JIT in-use alert counts the time the agent was demonstrably connected
