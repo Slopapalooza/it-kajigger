@@ -435,9 +435,10 @@ QuickBooks Online uses minor version 75. A total that differs from the invoice's
 a warning on the record. QuickBooks Desktop: a Web Connector run reads the catalog (items, sales tax items,
 accounts, customers, vendors) every 12 hours or when asked, then adds customers and vendors (looking one up when its
 name is taken), invoices, payments, surcharges, bills, bill payments, payout journal entries, and voids. The first run
-records the company file. A run with another file open gets no request; its error says which file is expected, and an
-`accounting.other_company` warning activity is added. Opening the recorded file again ends the question. Changes to
-invoices and bills already in QuickBooks Desktop are not sent. The Web Connector requires HTTPS except on localhost. An add
+records the company file. A run with another file open gets no request; its error and an `accounting.other_company` warning
+activity give the full paths of both files, because the same file by another path (a mapped drive, a share, or another PC)
+has the same name. Opening the recorded file again ends the question. Changes to invoices and bills already in QuickBooks
+Desktop are not sent. The Web Connector requires HTTPS except on localhost. An add
 request is marked in flight (`accounting_sync.sending_at`) until QuickBooks answers. When the answer is lost (the
 server restarts, the session expires, or QuickBooks reports an error after it may have applied the request), the next
 run looks the invoice, bill, or payout journal entry up by its reference number and adopts it, sending it again only

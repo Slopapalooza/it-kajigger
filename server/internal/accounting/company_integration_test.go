@@ -74,10 +74,10 @@ func (c *companies) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func newCompanies(t *testing.T) *companies {
 	c := &companies{sent: map[string][]string{}}
 	srv := httptest.NewServer(c)
-	was := []string{qboTokenURL, qboAPI, xeroTokenURL, xeroAPI}
-	qboTokenURL, qboAPI, xeroTokenURL, xeroAPI = srv.URL+"/token", srv.URL, srv.URL+"/token", srv.URL
+	was := []string{qboTokenURL, qboAPI, xeroTokenURL, xeroAPI, qboSandboxAPI}
+	qboTokenURL, qboAPI, xeroTokenURL, xeroAPI, qboSandboxAPI = srv.URL+"/token", srv.URL, srv.URL+"/token", srv.URL, srv.URL
 	t.Cleanup(func() {
-		qboTokenURL, qboAPI, xeroTokenURL, xeroAPI = was[0], was[1], was[2], was[3]
+		qboTokenURL, qboAPI, xeroTokenURL, xeroAPI, qboSandboxAPI = was[0], was[1], was[2], was[3], was[4]
 		srv.Close()
 	})
 	return c
@@ -429,7 +429,14 @@ func TestAnotherCompanyFile(t *testing.T) {
 
 	// The file was moved: it is the same company, by both paths.
 	refresh()
-	expect("the moved file", moved, "")
+	if reqs, last := run(moved); len(reqs) != 0 || !strings.Contains(last, moved) || !strings.Contains(last, first) {
+		t.Errorf("the moved file, which has the same name: requests %v, last error %q; want both paths", reqs, last)
+	}
+	var message string
+	f.must(testApp.DB.QueryRow(f.ctx, `select message from activities where kind = 'accounting.other_company' order by id desc limit 1`).Scan(&message))
+	if !strings.Contains(message, moved) || !strings.Contains(message, first) {
+		t.Errorf("the activity says %q, want both paths", message)
+	}
 	if code := f.decide(moved, "same_company"); code != http.StatusOK || f.links() != 3 {
 		t.Fatalf("same company: %d with %d links", code, f.links())
 	}

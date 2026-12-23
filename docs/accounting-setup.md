@@ -180,6 +180,10 @@ companies and asks:
 - **It is the same company, keep the links** is offered for QuickBooks Desktop, where the file can have been moved or
   renamed, and when the earlier company was disconnected before IT-Kajigger remembered it.
 
+QuickBooks Desktop gives no ID for a company, only the path of its file, so the page shows both full paths. The same file
+opened by another path (a mapped drive, a share, or from another PC) also asks: keep the links then. A copy of the file is
+another company: open the original again.
+
 Connecting the same company again, for example after its authorization ran out, keeps everything and asks nothing.
 
 ## Limits

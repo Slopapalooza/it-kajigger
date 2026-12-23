@@ -3,6 +3,7 @@ package accounting
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"slices"
@@ -287,10 +288,24 @@ func (m *module) checkCompany(ctx context.Context, provider string, conn *Connec
 		return err
 	}
 	if known != nil && !known.is(conn.TenantID) {
+		name, linked := conn.Company, known.Name
+		if strings.EqualFold(name, linked) {
+			name, linked = name+" ("+conn.TenantID+")", linked+" ("+known.ID+")"
+		}
 		return &httpx.Error{Status: http.StatusConflict, Code: "other_company",
-			Message: fmt.Sprintf("the connection is to %s, but the links and mappings belong to %s; connect again to choose what to do", conn.Company, known.Name)}
+			Message: fmt.Sprintf("the connection is to %s, but the links and mappings belong to %s; connect again to choose what to do", name, linked)}
 	}
 	return nil
+}
+
+// otherFile says how the open QuickBooks Desktop company file differs from the one the links belong to. It names both by
+// their full paths: the usual case is the same file by another path, which has the same name.
+func otherFile(open *newCompany, linked *company) string {
+	if strings.EqualFold(open.Name, linked.Name) {
+		return fmt.Sprintf("QuickBooks Desktop has %s open by another path: %s. The accounting links belong to %s. It can be the same file (a mapped drive, a share, or another PC) or a copy.",
+			open.Name, open.ID, linked.ID)
+	}
+	return fmt.Sprintf("QuickBooks Desktop has the company file %s open, but the accounting links belong to %s.", open.ID, linked.ID)
 }
 
 // checkFile decides whether the session may go on with the company file QuickBooks Desktop has open. The first file
@@ -334,9 +349,9 @@ func (m *module) checkFile(ctx context.Context, s *qbdSession, file string) erro
 				return err
 			}
 			m.a.LogActivity(ctx, app.Activity{Kind: "accounting.other_company", Severity: "warning",
-				Message: fmt.Sprintf("QuickBooks Desktop has the company file %s open, but the accounting links belong to %s. Nothing is sent to it. Open %s again, or decide under Administration > Accounting.", name, known.Name, known.Name)})
+				Message: otherFile(n, known) + " Nothing is sent to it until you decide under Administration > Accounting, or open the earlier file again."})
 		}
-		return fmt.Errorf("QuickBooks has the company file %s open, but the links in IT-Kajigger belong to %s. Nothing was sent. Open %s, or decide in IT-Kajigger under Administration > Accounting", name, known.Name, known.Name)
+		return errors.New(otherFile(n, known) + " Nothing was sent. Open the earlier file again, or decide in IT-Kajigger under Administration > Accounting")
 	case waiting != nil: // the company file is back
 		err = m.forgetNewCompany(ctx)
 	}
