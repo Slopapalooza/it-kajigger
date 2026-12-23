@@ -261,6 +261,53 @@ func (u *Updater) checkEmpty(ctx context.Context) error {
 	if out != "0" {
 		return errors.New("this server already has users, clients, devices, or tickets, so the first-run page does not replace its database and master key. Restore from Server backups, or by hand (docs/self-update.md, section 6)")
 	}
+	if done, err := release.Exists(u.updateDir, release.SetupDoneFile); err != nil || done {
+		return errors.New("this server was set up before, so its first-run page is closed (docs/self-update.md, section 11)")
+	}
+	return nil
+}
+
+// closeFirstRun closes the first-run page before a first-run restore replaces the database: whatever the backup holds,
+// nobody sets the restored server up again without the server's command line (docs/self-update.md, section 11).
+func (u *Updater) closeFirstRun(st *release.Status) error {
+	done := release.SetupDone{How: release.SetupRestore, At: u.clock().UTC(), RunID: st.RunID, Backup: st.Backup, From: st.RequestedFrom}
+	if err := release.WriteJSON(u.updateDir, release.SetupDoneFile, done, 0o644); err != nil {
+		return fmt.Errorf("close the first-run page: %w", err)
+	}
+	u.logf(st, "Closed the first-run page")
+	return nil
+}
+
+// reopenFirstRun opens the page again for the empty server a rollback puts back. The page was open before the restore
+// (checkEmpty). Its setup code is still the same.
+func (u *Updater) reopenFirstRun(st *release.Status) error {
+	err := os.Remove(filepath.Join(u.updateDir, release.SetupDoneFile))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("open the first-run page again: %w", err)
+	}
+	u.logf(st, "Opened the first-run page again")
+	return nil
+}
+
+// activeAdministrators counts the accounts that can sign in and manage the server.
+const activeAdministrators = "select count(*) from users u join roles r on r.id = u.role_id where not u.disabled and 'admin' = any(r.permissions)"
+
+// checkAdministrator refuses a first-run restore whose database has no administrator who can sign in: a backup of a
+// server in use has one, and without one nobody could manage the restored server. The database has the schema of the
+// version that runs by now.
+func (u *Updater) checkAdministrator(ctx context.Context) error {
+	cctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	out, err := u.psqlValue(cctx, activeAdministrators)
+	if err != nil {
+		return fmt.Errorf("the updater cannot check that the backup has an administrator: %w", err)
+	}
+	if out == "0" {
+		return errors.New("the backup has no active administrator, so nobody could manage a server restored from it")
+	}
 	return nil
 }
 
@@ -354,11 +401,17 @@ func (u *Updater) putBackEnv(st *release.Status) error {
 	return nil
 }
 
-// endFirstRun tidies up after a first-run restore that worked: the previous .env (it held the empty server's key)
-// and the backup of the empty server, which holds nothing. When the backups folder holds other backups, though, the
+// dropSetupCode deletes the setup code, which a first-run restore that worked has used up.
+func (u *Updater) dropSetupCode() {
+	_ = os.Remove(filepath.Join(u.updateDir, release.SetupCodeFile))
+}
+
+// endFirstRun tidies up after a first-run restore that worked: the setup code, the previous .env (it held the empty
+// server's key), and the backup of the empty server, which holds nothing. When the backups folder holds other backups, though, the
 // deployment had a past, and they may need the previous master key: then both are kept, the previous .env under a
 // name with the time (.env.before-restore-<UTC time>), and the log says where.
 func (u *Updater) endFirstRun(st *release.Status, freshBackup string) {
+	u.dropSetupCode()
 	keep := false
 	for _, b := range u.listBackups() {
 		if b.Name != st.Backup && b.Name != freshBackup {

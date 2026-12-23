@@ -305,3 +305,202 @@ func TestHeartbeatListsIncomingArchives(t *testing.T) {
 		}
 	}
 }
+
+// setupFiles reads what decides about the first-run page: its record of a server that was set up (nil when the page is
+// open) and its setup code ("" when there is none).
+func setupFiles(t *testing.T, u *Updater) (*release.SetupDone, string) {
+	t.Helper()
+	var code release.SetupCode
+	_, err := release.ReadJSON(u.updateDir, release.SetupCodeFile, &code)
+	must(t, err)
+	var done release.SetupDone
+	found, err := release.ReadJSON(u.updateDir, release.SetupDoneFile, &done)
+	must(t, err)
+	if !found {
+		return nil, code.Code
+	}
+	return &done, code.Code
+}
+
+// starts lists how the fake server was started: with the first-run page closed or open.
+func (f *fakeDocker) starts() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []string
+	for _, l := range f.log {
+		if s, ok := strings.CutPrefix(l, "started with the first-run page "); ok {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func startFirstRun(t *testing.T, u *Updater, runID string) {
+	t.Helper()
+	ctx := context.Background()
+	must(t, release.WriteJSON(u.updateDir, release.SetupCodeFile, release.SetupCode{Code: "ABCD-EFGH-JKLM"}, 0o600))
+	_, archive := newServer(t, u, "1.2.0")
+	firstRunRequest(t, u, runID, release.PhaseRestore, upload(t, u, archive), oldServerKey)
+	u.poll(ctx)
+	if st := status(t, u); st.State != release.StatePrepared {
+		t.Fatalf("prepare: %s (%s)", st.State, st.Error)
+	}
+	if done, _ := setupFiles(t, u); done != nil {
+		t.Fatal("preparing a restore closed the first-run page")
+	}
+	firstRunRequest(t, u, runID, release.PhaseInstall, "", nil)
+}
+
+// A restored server starts with its first-run page closed, whatever accounts the backup holds.
+func TestFirstRunRestoreClosesThePage(t *testing.T) {
+	u, f, _ := setup(t)
+	startFirstRun(t, u, "first-close")
+	u.poll(context.Background())
+	rec := runRecord(t, u)
+	if rec.State != release.StateSucceeded {
+		t.Fatalf("restore: %s (%s)\n%v", rec.State, rec.Error, rec.Log)
+	}
+	done, code := setupFiles(t, u)
+	if done == nil || done.How != release.SetupRestore || done.RunID != "first-close" || done.Backup != rec.Backup || done.From != "192.0.2.10" || done.At.IsZero() {
+		t.Errorf("record of the restore: %+v", done)
+	}
+	if code != "" {
+		t.Error("the setup code was not used up")
+	}
+	if got := f.starts(); len(got) != 1 || got[0] != "closed" {
+		t.Errorf("the restored server started with the page %v", got)
+	}
+
+	// Another restore is refused, also when the database has no accounts.
+	_, archive := newServer(t, u, "1.2.0")
+	firstRunRequest(t, u, "first-again", release.PhaseRestore, upload(t, u, archive), oldServerKey)
+	u.poll(context.Background())
+	if st := status(t, u); st.RunID != "first-again" || st.State != release.StateFailed || !strings.Contains(st.Error, "set up before") {
+		t.Errorf("a second first-run restore: %s (%s)", st.State, st.Error)
+	}
+}
+
+// A backup without an active administrator is refused, and the empty server comes back with its page open and the same
+// setup code.
+func TestBackupWithoutAnAdministratorIsPutBack(t *testing.T) {
+	u, f, _ := setup(t)
+	f.admins = "0"
+	startFirstRun(t, u, "first-noadmin")
+	u.poll(context.Background())
+	rec := runRecord(t, u)
+	if rec.State != release.StateRolledBack || !strings.Contains(rec.Error, "no active administrator") {
+		t.Fatalf("restore: %s (%s)\n%v", rec.State, rec.Error, rec.Log)
+	}
+	if envKey(t, u) != hex.EncodeToString(newServerKey) {
+		t.Error("the new server's master key was not put back")
+	}
+	if note, _ := os.ReadFile(filepath.Join(u.dataDir, "note.txt")); string(note) != "empty server" {
+		t.Errorf("the empty server's data folder was not put back: %q", note)
+	}
+	done, code := setupFiles(t, u)
+	if done != nil || code != "ABCD-EFGH-JKLM" {
+		t.Errorf("after the rollback: record %+v, code %q", done, code)
+	}
+	if got := strings.Join(f.starts(), " "); got != "closed open" {
+		t.Errorf("the server started with the page %q; want closed, then open", got)
+	}
+}
+
+// A restored server that does not start is put back, page and setup code included.
+func TestFailedFirstRunRestoreOpensThePageAgain(t *testing.T) {
+	u, f, _ := setup(t)
+	startFirstRun(t, u, "first-fail")
+	f.mu.Lock()
+	f.failNextUp = true
+	f.mu.Unlock()
+	u.poll(context.Background())
+	if rec := runRecord(t, u); rec.State != release.StateRolledBack {
+		t.Fatalf("restore: %s (%s)", rec.State, rec.Error)
+	}
+	if done, code := setupFiles(t, u); done != nil || code != "ABCD-EFGH-JKLM" {
+		t.Errorf("after the rollback: record %+v, code %q", done, code)
+	}
+}
+
+// An updater that stopped halfway puts the empty server back, and opens its page again.
+func TestInterruptedFirstRunRestoreOpensThePageAgain(t *testing.T) {
+	u, f, _ := setup(t)
+	ctx := context.Background()
+	startFirstRun(t, u, "first-stop")
+	stopped, cancel := context.WithCancel(ctx)
+	u.httpGet = func(context.Context, string) (int, error) {
+		cancel() // the updater is stopped while the restored server starts
+		return 0, context.Canceled
+	}
+	u.poll(stopped)
+	if rec := runRecord(t, u); release.Terminal(rec.State) {
+		t.Fatalf("the stopped updater finished the run: %s (%s)", rec.State, rec.Error)
+	}
+	if done, _ := setupFiles(t, u); done == nil {
+		t.Fatal("the page was not closed while the restored server started")
+	}
+	u.httpGet = func(context.Context, string) (int, error) { return 200, nil }
+	u.recoverRun(ctx)
+	if rec := runRecord(t, u); rec.State != release.StateRolledBack {
+		t.Fatalf("after the restart: %s (%s)\n%v", rec.State, rec.Error, rec.Log)
+	}
+	if done, code := setupFiles(t, u); done != nil || code != "ABCD-EFGH-JKLM" {
+		t.Errorf("after the rollback: record %+v, code %q", done, code)
+	}
+	if got := strings.Join(f.starts(), " "); got != "closed open" {
+		t.Errorf("the server started with the page %q; want closed, then open", got)
+	}
+}
+
+// An updater that stopped during the clean-up, after the restored server passed its checks, takes the restore for done,
+// and the setup code is used up all the same.
+func TestFirstRunRestoreInterruptedInCleanupUsesTheCodeUp(t *testing.T) {
+	u, _, _ := setup(t)
+	ctx := context.Background()
+	startFirstRun(t, u, "first-clean")
+	u.poll(ctx)
+	st := status(t, u)
+	if st.State != release.StateSucceeded {
+		t.Fatalf("restore: %s (%s)", st.State, st.Error)
+	}
+	st.State = release.StateVerifying
+	must(t, release.WriteJSON(u.deployDir, runFile, st, 0o600))
+	must(t, release.WriteJSON(u.updateDir, release.SetupCodeFile, release.SetupCode{Code: "ABCD-EFGH-JKLM"}, 0o600))
+	u.cur = nil
+	u.recoverRun(ctx)
+	if got := status(t, u); got.State != release.StateSucceeded {
+		t.Fatalf("recovery: %s (%s)", got.State, got.Error)
+	}
+	if done, code := setupFiles(t, u); done == nil || code != "" {
+		t.Errorf("after the recovery: record %+v, code %q", done, code)
+	}
+}
+
+// A restore from Server backups leaves the record alone, and does not look for administrators.
+func TestOtherRestoresLeaveTheFirstRunPageAlone(t *testing.T) {
+	u, f, _ := setup(t)
+	ctx := context.Background()
+	must(t, release.WriteJSON(u.updateDir, release.SetupDoneFile, release.SetupDone{How: release.SetupAccount}, 0o644))
+	name, _, err := u.backup(ctx, func(string, ...any) {}, backupOpts{Kind: release.BackupManual, From: "1.3.0", Image: oldImage, Live: true})
+	must(t, err)
+	f.admins = "0"
+	restoreRequest(t, u, "restore-x", release.PhaseRestore, name, nil)
+	u.poll(ctx)
+	restoreRequest(t, u, "restore-x", release.PhaseInstall, name, nil)
+	u.poll(ctx)
+	if rec := runRecord(t, u); rec.State != release.StateSucceeded {
+		t.Fatalf("restore: %s (%s)", rec.State, rec.Error)
+	}
+	if done, _ := setupFiles(t, u); done == nil || done.How != release.SetupAccount || f.saw("administrators counted") {
+		t.Errorf("record %+v", done)
+	}
+}
+
+func TestHeartbeatSaysThatTheUpdaterClosesThePage(t *testing.T) {
+	u, _, _ := setup(t)
+	u.heartbeat(context.Background())
+	var hb release.Updater
+	if found, err := release.ReadJSON(u.updateDir, release.UpdaterFile, &hb); err != nil || !found || !hb.SetupMarker {
+		t.Fatalf("heartbeat %+v (%v)", hb, err)
+	}
+}

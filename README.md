@@ -306,14 +306,15 @@ sudo bash install.sh
 
 It asks for the host name and how HTTPS is handled, installs Docker from Docker's repository if it is missing, checks
 the release's signature, writes `/opt/itkj` with a `.env` that holds a new database password and master key, and
-starts the server. At the end it shows the master key once: store it somewhere other than the server, because no
-backup can be read without it. `sudo bash install.sh --help` lists the options for an install without questions, such
-as `--yes --host rmm.example.com --https builtin`. Running it again keeps every setting and changes nothing that works.
+starts the server. At the end it shows the setup code, which the server's first-run page asks for, and the master key
+once: store the key somewhere other than the server, because no backup can be read without it.
+`sudo bash install.sh --help` lists the options for an install without questions, such as
+`--yes --host rmm.example.com --https builtin`. Running it again keeps every setting and changes nothing that works.
 
 It also offers what would otherwise wait for Administration, each one optional:
 
-- **The first administrator**, created right away, so the first-run page is never open to whoever reaches it first.
-  The steps below that change the server's settings need it.
+- **The first administrator**, created right away, so nobody has to enter the setup code on the first-run page. The
+  steps below that change the server's settings need it.
 - **A Let's Encrypt certificate** now, and the switch to https, when the server holds its own certificate and its
   name already points at it. If that does not work out, the server stays on http and Administration > HTTPS finishes it.
 - **ITKJ Remote's servers** on the same host: built from source there (about 12 minutes), started, and connected.
@@ -357,8 +358,14 @@ Agent updates**. The GitHub release attaches the same files.
 
 The updater service installs later releases from **Administration > Server updates**, after a backup.
 
-Open the public URL right away (until someone creates the first administrator, anyone who reaches the page can), create
-the first administrator, choose MSP or single company mode, then (to set up a new server
+Open the public URL. The first-run page asks for the server's setup code, which the install script shows when it ends
+and the server writes to its log. To see it, run this in the deployment folder:
+
+```sh
+docker compose exec kajigger /app/kajigger setup-code
+```
+
+Create the first administrator, choose MSP or single company mode, then (to set up a new server
 from a backup of a lost one instead, choose **Restore a backup** on that page: [docs/self-update.md](docs/self-update.md),
 "A new server from a backup"):
 

@@ -251,7 +251,7 @@ func (u *Updater) heartbeat(ctx context.Context) {
 	busy := u.busy
 	u.mu.Unlock()
 	hb := release.Updater{Version: version.Version, StartedAt: u.started, UpdatedAt: now, Now: now, HostDir: u.hostDir,
-		Image: img, Problem: p, Backups: u.listBackups(), Busy: busy, Restores: true, FirstRun: true, Incoming: u.listIncoming()}
+		Image: img, Problem: p, Backups: u.listBackups(), Busy: busy, Restores: true, FirstRun: true, SetupMarker: true, Incoming: u.listIncoming()}
 	if free, err := u.free(u.backupRoot()); err == nil {
 		hb.BackupsFree = free
 	} else if free, err := u.free(u.deployDir); err == nil {
@@ -798,6 +798,9 @@ func (u *Updater) rollback(ctx context.Context, st *release.Status, reason, back
 			if err := u.putBackEnv(st); err != nil {
 				return err
 			}
+			if err := u.reopenFirstRun(st); err != nil {
+				return err
+			}
 		}
 		since := time.Now()
 		if err := u.switchTo(ctx, st, st.FromImage); err != nil {
@@ -844,6 +847,9 @@ func (u *Updater) recoverRun(ctx context.Context) {
 	// Stopped after the new version passed its health check (during clean-up): the update worked; rolling it back
 	// would throw away everything written since.
 	if healthy && !rollingBack {
+		if st.Source == release.SourceFirstRun {
+			u.dropSetupCode()
+		}
 		u.finish(&st, release.StateSucceeded, "")
 		return
 	}

@@ -67,8 +67,11 @@ followed and canceled like an update (docs/self-update.md, section 7). A restore
 
 ## A new server from a backup
 
-The first-run page's restore (docs/self-update.md, section 7). No sign-in: these answer only while the server has no
-users (`409` code `set_up` afterwards), and the writes need the `X-Requested-With: kajigger` header. Archives are
+The first-run page's restore (docs/self-update.md, section 7). No sign-in: every request but the progress of a restore
+needs the server's setup code (section 11 there) in the `X-Setup-Code` header, in any case and with or without the
+dashes: `403` code `setup_code` without it or with another one. They answer only while the server has no users (`409`
+code `set_up` afterwards) and was not set up before (`409` code `setup_closed`), and the writes need the
+`X-Requested-With: kajigger` header. Archives are
 described as `{name, created_at, version, kind, opens, newer}`: `opens` when this server's own master key opens it,
 `newer` when it was taken with a newer version than this server runs.
 

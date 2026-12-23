@@ -6,7 +6,8 @@ import { BrandLogo } from "@/components/BrandLogo";
 import { Button, cx, ErrorNote, Field, Input, Loading } from "@/components/ui";
 import { api, ApiError } from "@/lib/api";
 import { useAuthStatus, useInvalidate } from "@/lib/scope";
-import { followedRestore, SetupRestore } from "./SetupRestore";
+import { CopyButton } from "./automation/shared";
+import { followedRestore, SetupRestore, setupCodeRefused } from "./SetupRestore";
 
 function AuthFrame({ title, subtitle, children }: { title: string; subtitle: string; children: React.ReactNode }) {
   const status = useAuthStatus();
@@ -53,6 +54,18 @@ function AuthFrame({ title, subtitle, children }: { title: string; subtitle: str
           {children}
         </div>
       </div>
+    </div>
+  );
+}
+
+/** Shows the setup code on the server, and says how to open the first-run page again (docs/self-update.md, section 11). */
+const SETUP_COMMAND = "docker compose exec kajigger /app/kajigger setup-code";
+
+function SetupCommand() {
+  return (
+    <div className="mt-1.5 flex items-center gap-2">
+      <code className="min-w-0 flex-1 rounded bg-ink-100 px-2 py-1 font-mono text-[12px] [overflow-wrap:anywhere] text-ink-800">{SETUP_COMMAND}</code>
+      <CopyButton text={SETUP_COMMAND} />
     </div>
   );
 }
@@ -136,6 +149,12 @@ export function Login() {
           Maintenance mode: {status.data.maintenance.reason}. You can sign in and look around, but nothing can be changed until it ends.
         </p>
       )}
+      {status.data?.setup_closed && (
+        <div className="mb-4 rounded-md bg-amber-50 px-3 py-2 text-[13px] text-amber-900">
+          This server was set up before, but it has no accounts now, so nobody can sign in. To set it up again, run this in the deployment folder on the server:
+          <SetupCommand />
+        </div>
+      )}
       {sso?.enabled && (
         <>
           <Button variant="primary" icon={KeyRound} className="w-full" onClick={ssoStart}>Sign in with {sso.label}</Button>
@@ -165,6 +184,46 @@ export function Login() {
   );
 }
 
+/** Asks for the setup code before anything else on the first-run page: only someone with access to the server has it. */
+function SetupCodeForm({ refused, onCode }: { refused: unknown; onCode: (code: string) => void }) {
+  const invalidate = useInvalidate();
+  const [value, setValue] = useState("");
+  const [error, setError] = useState<unknown>(refused);
+  const [busy, setBusy] = useState(false);
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    // As the server reads it: any case, with or without the dashes. Other characters cannot go in a header.
+    const code = value.toUpperCase().replace(/[^0-9A-Z]/g, "");
+    setBusy(true);
+    setError(null);
+    try {
+      await api("/setup/restore", { setupCode: code });
+      onCode(code);
+    } catch (err) {
+      setError(err);
+      if (err instanceof ApiError && err.status === 409) invalidate("auth-status"); // set up in the meantime
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <form onSubmit={submit} className="space-y-4">
+      {import.meta.env.MODE === "demo" && (
+        <p className="rounded-md bg-brand-50 px-3 py-2 text-[13px] text-brand-900">Demo: any code opens this page.</p>
+      )}
+      <Field label="Setup code" required>
+        <Input required autoFocus autoComplete="off" spellCheck={false} value={value} onChange={(e) => setValue(e.target.value)} placeholder="XXXX-XXXX-XXXX" className="font-mono" />
+      </Field>
+      <div className="text-[13px] text-ink-600">
+        The install script shows the code when it ends, and it is in the server's log. To see it again, run this in the deployment folder on the server:
+        <SetupCommand />
+      </div>
+      <ErrorNote error={error} />
+      <Button type="submit" variant="primary" loading={busy} className="w-full">Continue</Button>
+    </form>
+  );
+}
+
 export function Setup() {
   const status = useAuthStatus();
   const invalidate = useInvalidate();
@@ -174,11 +233,27 @@ export function Setup() {
   const [busy, setBusy] = useState(false);
   const [path, setPath] = useState<"new" | "restore">(() => (followedRestore() ? "restore" : "new"));
   const [restoring, setRestoring] = useState(() => !!followedRestore());
+  const [code, setCode] = useState("");
+  const [refused, setRefused] = useState<unknown>(null);
 
   if (status.isLoading) return <Loading />;
   // A restore started here carries on through the switch to the restored server, which has users. The demo shows
   // the page on its own address.
   if (status.data && !status.data.needs_setup && !restoring && import.meta.env.MODE !== "demo") return <Navigate to="/login" replace />;
+
+  // The server no longer takes the code (a new one was made on its command line): ask again.
+  const askAgain = (e: unknown) => {
+    setRefused(e);
+    setCode("");
+  };
+  // A restore under way is followed without the code.
+  if (!code && !restoring) {
+    return (
+      <AuthFrame title="Welcome to IT-Kajigger" subtitle="Enter this server's setup code to create the first administrator or restore a backup.">
+        <SetupCodeForm refused={refused} onCode={setCode} />
+      </AuthFrame>
+    );
+  }
 
   const set = (k: keyof typeof form) => (e: React.ChangeEvent<HTMLInputElement>) => setForm({ ...form, [k]: e.target.value });
   const submit = async (e: FormEvent) => {
@@ -186,11 +261,12 @@ export function Setup() {
     setBusy(true);
     setError(null);
     try {
-      await api.post("/auth/setup", form);
+      await api("/auth/setup", { method: "POST", body: form, setupCode: code });
       invalidate("auth-status");
       navigate("/");
     } catch (err) {
-      setError(err);
+      if (setupCodeRefused(err)) askAgain(err);
+      else setError(err);
     } finally {
       setBusy(false);
     }
@@ -213,7 +289,7 @@ export function Setup() {
     return (
       <AuthFrame title="Restore from a backup" subtitle="Set this server up from a backup of another IT-Kajigger server, with its data and accounts.">
         {choose}
-        <SetupRestore onRun={(id) => setRestoring(!!id)} />
+        <SetupRestore code={code} onRun={(id) => setRestoring(!!id)} onCodeRefused={askAgain} />
       </AuthFrame>
     );
   }

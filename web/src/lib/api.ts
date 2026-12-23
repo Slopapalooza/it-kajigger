@@ -21,8 +21,9 @@ export class ApiError extends Error {
 export type List<T> = { items: T[]; total: number };
 export type Query = Record<string, string | number | boolean | null | undefined>;
 
-/** `raw` sends bytes as they are (`application/octet-stream`), for chunked uploads. */
-type Options = { method?: string; body?: unknown; query?: Query; signal?: AbortSignal; form?: FormData; raw?: Blob };
+/** `raw` sends bytes as they are (`application/octet-stream`), for chunked uploads. `setupCode` goes along with the
+ * first-run page's requests. */
+type Options = { method?: string; body?: unknown; query?: Query; signal?: AbortSignal; form?: FormData; raw?: Blob; setupCode?: string };
 
 export function qs(query?: Query): string {
   if (!query) return "";
@@ -57,6 +58,7 @@ function unsafePath(path: string): boolean {
 export async function api<T = unknown>(path: string, opts: Options = {}): Promise<T> {
   if (unsafePath(path)) throw new ApiError(400, "This link is not valid.");
   const headers: Record<string, string> = { "X-Requested-With": "kajigger", Accept: "application/json" };
+  if (opts.setupCode) headers["X-Setup-Code"] = opts.setupCode;
   let body: BodyInit | undefined;
   if (opts.form) {
     body = opts.form;

@@ -256,7 +256,7 @@ const httpsOrders = ([[2, "renew", 20, "Automatic renewal"], [1, "order", 80, us
 
 export function register() {
   get("/auth/status", () => ({
-    needs_setup: false, user: signedIn ? me : null, company_name: COMPANY, logo_url: "", mode: "msp", version: SERVER_VERSION,
+    needs_setup: false, setup_code_required: false, setup_closed: false, user: signedIn ? me : null, company_name: COMPANY, logo_url: "", mode: "msp", version: SERVER_VERSION,
     sso: { enabled: false, label: "", password_login: "all" }, maintenance: null,
   }));
   // Any email and password sign in again as the demo administrator.

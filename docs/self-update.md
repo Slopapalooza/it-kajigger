@@ -140,6 +140,8 @@ Files in the update volume:
 | `backup-status.json` | updater | backup jobs with their logs (the last 10), the last scheduled backup, the last test restore, the next time, off-host copies (without credentials) |
 | `downloads/` | updater | a prepared download, `<id>.itkj-backup`, owned by the server's user; deleted by the server once sent, or by the updater after an hour |
 | `restored.json` | updater | written while a restore starts the restored server, removed when the restore ends: which run and backup, when it was taken (section 7) |
+| `setup-code.json` | server | the setup code of a server without accounts (section 11), readable only by the server's user and root; deleted once the server is set up |
+| `setup-done.json` | server, updater | that the server was set up, and how (section 11): its first-run page stays closed whatever the database holds |
 
 The server can write anything in the update volume, so the updater never takes decisions from what it reads back
 there: it keeps its own record of the current run in `deploy/.updater-run.json` (mode 0600, outside the server's
@@ -410,8 +412,8 @@ The server that asked never sees a successful restore end: its database is the o
 When the old host is lost, install IT-Kajigger on a new host (README, "Install"), open its address, and choose
 **Restore a backup** on the first-run page instead of creating an administrator. With the install script, give it the
 old master key, `sudo bash install.sh --master-key-file old-key.txt` (the file holds the key or the old `.env` line),
-so the page does not have to ask for it. The page is open only while the
-server has no users and holds no clients, devices, or tickets.
+so the page does not have to ask for it. The page asks for the server's setup code first (section 11). It restores
+only while the server has no users and holds no clients, devices, or tickets.
 
 - **The archive** is an off-host copy or a download from Server backups (`.itkj-backup`). Upload it from the page, or
   copy it into `backups/incoming/` in the new deployment folder (`mkdir -p backups/incoming` first), which is quicker
@@ -431,21 +433,19 @@ It is a restore run (`source` `first_run` in its status) with one more step and 
 
 | Step | Who | Site |
 |---|---|---|
-| 1. The server checks that it has no users or data, reads the archive's header, checks the key against it, records the run (requested by "First-run page"), and writes `request.json` (phase `restore`) with the archive and the sealed key. | server | first-run page |
-| 2. The updater checks the database itself (no users, clients, devices, or tickets; again before step 3), since the server's check is the server's word. Unpack the archive into `backups/` with every check of `kajigger archive unpack`, and pin the backup so retention keeps it; an upload is deleted once read. Then the checks of a restore, against the image the deployment runs. | updater | up |
-| 3. Maintenance mode, a backup of the empty server, then stop the server and restore the database and data folder. | both | read-only |
-| 4. Put the backup's master key into `.env` (the previous `.env` kept as `.env.before-restore`), recreate the server with it, and check its health. | updater | restarting |
-| 5a. Success: the backup of the empty server and `.env.before-restore` are deleted. When `backups/` held other backups too, the deployment had a past those backups may need the old key for, so both are kept instead, the previous `.env` as `.env.before-restore-<UTC time>`, and the run log says so. The restored server records the run and audits it, with the address the page was used from. An archive in `backups/incoming` stays until someone deletes it. | both | up |
-| 5b. Failure: the empty server's database, files, and `.env` are put back, and the first-run page opens again. The unpacked backup stays, so trying again skips the unpacking; the empty server's backup stays until retention removes it. | updater | restarting, then up |
+| 1. The server checks the setup code, that it has no users or data, and that the updater reports `setup_marker` (it closes the page and checks for an administrator, below); it reads the archive's header, checks the key against it, records the run (requested by "First-run page"), and writes `request.json` (phase `restore`) with the archive and the sealed key. | server | first-run page |
+| 2. The updater checks the server itself (no users, clients, devices, or tickets, and no `setup-done.json`; again before step 3), since the server's check is the server's word. Unpack the archive into `backups/` with every check of `kajigger archive unpack`, and pin the backup so retention keeps it; an upload is deleted once read. Then the checks of a restore, against the image the deployment runs. | updater | up |
+| 3. Maintenance mode, a backup of the empty server, then close the first-run page (`setup-done.json`), stop the server, and restore the database and data folder. | both | read-only |
+| 4. Put the backup's master key into `.env` (the previous `.env` kept as `.env.before-restore`), recreate the server with it, and check its health and that its database has an administrator who is not disabled. | updater | restarting |
+| 5a. Success: the setup code, the backup of the empty server, and `.env.before-restore` are deleted. When `backups/` held other backups too, the deployment had a past those backups may need the old key for, so both are kept instead, the previous `.env` as `.env.before-restore-<UTC time>`, and the run log says so. The restored server records the run and audits it, with the address the page was used from. An archive in `backups/incoming` stays until someone deletes it. | both | up |
+| 5b. Failure: the empty server's database, files, and `.env` are put back, and the first-run page opens again with the same setup code. The unpacked backup stays, so trying again skips the unpacking; the empty server's backup stays until retention removes it. | updater | restarting, then up |
 
 The page follows the run by its ID through the restart, then asks for a sign-in with an account from the backup.
 Agents reach the new server when it answers at the old address, so move the DNS name to the new host; "Agents" above
 says what a restore changes for them. Off-host copies go on with the restored settings.
 
 The archive's recorded image is never started, because an archive is authenticated only by its master key, which
-whoever made it has. That matters because whoever reaches a new server's first-run page first can restore their own
-archive, as they could create the first administrator: finish the first-run page right after installing, or keep the
-new server off the internet until then. An upload is at most 1 TiB, bounded by the free space (with 1 GiB to spare
+whoever made it has. An upload is at most 1 TiB, bounded by the free space (with 1 GiB to spare
 where uploads and backups go, checked again before each piece), replaced by the next one, and deleted after a day.
 
 ## 8. Windows builds
@@ -509,11 +509,17 @@ restored on the deployment's own image with the old master key, never the archiv
 unpacked; refused newer backups, wrong keys, damaged archives, paths, and an install after the updater lost the key
 by restarting; the incoming list in the heartbeat; a server with data refused, also between prepare and install; the
 previous key and the backup before it kept when there were backups before; an imported backup restored on the
-deployment's image; a backup naming an image from another repository refused), and the update volume (a symbolic link
+deployment's image; a backup naming an image from another repository refused; the page closed before the restored
+server starts, and open again with the same setup code when the restore fails, when the updater stops halfway, and
+when the backup has no active administrator), and the update volume (a symbolic link
 in place of `downloads` or of an upload, and a file in place of the folder, lead nowhere outside it), and copies and
 downloads refused during an update or of a damaged backup. `internal/update` tests the upload pieces (a piece sent twice,
 one too many bytes, one over the size limit, a file that is not an archive, a replaced and an expired upload) and
-the master key as typed. `internal/backuparchive` tests the archive (every chunk
+the master key as typed. `internal/app` tests the setup code and the record of a server that was set up (section 11),
+and the integration test `internal/update/firstrun_integration_test.go` every request of the first-run page on a new
+server, one updated from an older version, one whose accounts are gone, and one where only the database or only the
+update volume is new. `internal/updater/administrators_integration_test.go` checks which accounts count as active
+administrators. `internal/backuparchive` tests the archive (every chunk
 boundary, wrong key, cut-short, changed, and extra bytes, files that do not match `backup.json`), and
 `internal/offsite` the targets against an in-process S3-compatible bucket that checks every signature (path and host
 addressing, multipart with a retried part and an aborted upload, paging, refusals) and an in-process SSH server
@@ -592,3 +598,54 @@ Not exercised end to end: hosted
 S3-compatible storage (the lab's servers ran locally), a private ghcr.io pull with the token, the GitHub Actions workflow, the real Windows
 agent's on-disk job result buffer (the simulated agents do not keep one), and offline alerts after a maintenance
 window longer than the offline threshold.
+
+## 11. The first-run page
+
+Nobody can sign in to a server without accounts, so its first-run page creates the first administrator or restores a
+backup (section 7). Two things keep that for whoever runs the server:
+
+- **The setup code.** The page, and the API behind it, work only with the server's setup code, such as
+  `K7QF-9XWM-3TNP`. The server makes the code when it starts without accounts, keeps it in `setup-code.json` in the
+  update volume, and writes it to its log at every start until it is set up. The install script shows it at the end,
+  or uses it itself when it creates the administrator. To see it, run this in the deployment folder:
+
+  ```sh
+  docker compose exec kajigger /app/kajigger setup-code
+  ```
+
+  Following a restore needs no code: the page knows the run's ID, and the restored server has accounts.
+- **The page closes for good.** Once the server is set up, `setup-done.json` in the update volume says so. A restore
+  replaces the database and the data folder but not that volume, so the page stays closed whatever the database holds.
+  The server writes the file when the first administrator is created, and at startup when it has accounts (after an
+  update from 0.1.25 or earlier, or a restore by hand). The updater writes it before a restore from the first-run page
+  replaces the database, and removes it when it puts the empty server back.
+
+A server without KAJIGGER_UPDATE_DIR keeps both files in its data folder. An existing server notices nothing: with
+accounts, the page was closed and stays closed.
+
+| The server | Its first-run page |
+|---|---|
+| New | Open with the setup code, the same one after each restart |
+| Installed with 0.1.25 or earlier but never set up, then updated | Asks for the setup code from then on |
+| Set up | Closed |
+| A restore from the page failed and was put back | Open again with the same code |
+| Set up, but the database has no accounts (emptied, replaced, or a new database volume beside an old update volume) | Closed; the sign-in page says so |
+| A new update volume beside a database with accounts | Closed; recorded again at startup |
+
+### Getting back in from the command line
+
+When a server that was set up has no accounts, the sign-in page says so, and `setup-code` explains when and how the
+server was set up instead of showing a code. If you emptied or replaced the database yourself, open the page again in
+the deployment folder on the server:
+
+```sh
+docker compose exec kajigger /app/kajigger setup-code --reopen
+```
+
+This makes a new code, and the first-run page asks for it. It works only while the database has no accounts and no
+update or restore is running. If you did not empty the database, do not set the server up again: take it off the
+network, find out what happened (the command names the backup and the address a restore came from), and restore a
+backup you trust on a new server.
+
+A restore that fails and cannot be put back (`rollback_failed`) also leaves the page closed. Restore by hand
+(section 6), or start over with an empty database and `--reopen`.
