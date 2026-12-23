@@ -849,8 +849,8 @@ protects builds only.
 | `av_threat_action` | `{ threat_key, action: "remove"\|"quarantine"\|"allow" }` | Sets the threat's default action (`Add-MpPreference -ThreatIDDefaultAction...`), prints `Applied: the default action for threat <id> is now <action>.` as soon as it took effect, then (`remove`, `quarantine`) runs `Remove-MpThreat`. A job stopped during `Remove-MpThreat` keeps that line: the default action stays set. |
 | `av_enable` | `{ features: ["realtime_protection", ...], all: false }` | Turns Microsoft Defender protections back on (section 3.1). Followed by `antivirus` inventory. |
 | `inventory` | `{ sections: ["system", ...] }` | Empty list = all sections. |
-| `reboot` | `{ delay_seconds: 60, message, force: true }` | `shutdown /r`. |
-| `shutdown` | `{ delay_seconds: 60, message, force: true }` | |
+| `reboot` | `{ delay_seconds: 60, message, force: true }` | `shutdown /r`. A restart or shutdown that is already scheduled on the device, for example after updates, is called off first, and the job's output says so (agent 0.1.45 and later; earlier ones fail). |
+| `shutdown` | `{ delay_seconds: 60, message, force: true }` | `shutdown /s`, as `reboot`. |
 | `process_kill` | `{ pid }` | |
 | `list_processes` | `{ }` | Final `result`: `{ processes: [{pid, name, user, cpu_percent, mem_bytes}] }`. |
 | `uninstall_agent` | `{ }` | Removes the service, tray, and data, after sending the final update. Keeps no device keys (section 1.1). |
@@ -1287,7 +1287,9 @@ folders as one `|`-joined string). A device whose rule is already on block befor
 installer too; install it first, or turn the rule to audit until the policy has been applied once.
 
 When `manage` is true the agent applies these with `Set-MpPreference` whenever the policy changes and once a
-day to correct drift, then sends `antivirus` inventory. Exclusions are replaced, not merged. When `manage` is
+day to correct drift, then sends `antivirus` inventory. Exclusions are replaced, not merged. When Defender takes none of
+them, or stops answering on the way (error `0x800106ba`, while it starts or updates itself), the agent (0.1.45 and later)
+tries again 10 minutes later, then after 20, 40, and so on, up to once a day. When `manage` is
 false the agent only reports status. In `safe_mode` it never calls `Set-MpPreference`.
 
 The agent polls Defender detections every `threat_poll_seconds`. A new active threat sends a `threat_detected`
@@ -1321,6 +1323,10 @@ The agent checks these once a minute and sends an `event` with `kind: "condition
   start of the computer the 20 minutes begin again, because Defender starts too, so a computer that is always shut down
   sooner never sends this report; the server shows its last one as overdue. The section is sent at once when another
   antivirus is on. Agents up to 0.1.43 hold it back for as long as Defender does not answer.
+- While Defender replaces its own platform it can also answer that it is not running (`running_mode` `Not running`, or
+  `am_service_enabled` false). The agent (0.1.45 and later) holds the first such report back too, but asks again after only
+  5 minutes, and sends that answer as it is. From then on every inventory says so at once, until Defender runs again. The
+  section is sent at once when another antivirus is on.
 - The server notes when a device last reported its `antivirus` section. The report counts for two inventory intervals
   (`agent.inventory_minutes`) and two hours, four hours by default. After that the server shows the device's protection
   as not known, the compliance check no longer passes, and the `av_health` condition raises an alert once the device has
@@ -3837,7 +3843,8 @@ what is new.
   pattern has `{serial}` without `:N`, the serial is cut from the left (its last characters kept) until the name
   fits; otherwise it is `failed` (`the name ACME-LONGSERIAL01 is longer than 15 characters`). The name is worked out
   once per revision and kept in the ledger, so `{random4}` and a later change of serial never rename the device
-  again.
+  again. A name that could not be worked out is tried again at every check (agent 0.1.45 and later): an abbreviation
+  set on the client afterwards is enough, without a new revision.
 - **Goal state** (16.5): set once per revision. A device that already has the name is `applied` with no change. A
   name changed back by someone later is left alone until the next revision.
 - **Applies,** off a domain (workgroup, or Entra-joined): `SetComputerNameExW(ComputerNamePhysicalDnsHostname,
