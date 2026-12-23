@@ -209,7 +209,8 @@ A job is not sent without a secret it needs. When a stored value does not open (
 secret script variable was renamed or is no longer secret since the job was queued, the job becomes `failed` with an
 `error` that names the value: `the value of PASSWORD could not be read`, `the password of the package source corp could
 not be read`. The same goes for the Chocolatey license and for a secret custom field the script names. When the
-database does not answer while a job is being sent, the job goes back to `queued` with `not_before` a minute later.
+database does not answer while a job is being sent, the job goes back to `queued` with `not_before` a minute later, or as
+soon as the database answers again.
 
 Jobs that reach Chocolatey's community repository (`software_install`, `software_upgrade`, `software_replace`, and
 `patch_scan`, whose `choco outdated` asks it about every installed package) take turns per internet line, since the
@@ -391,7 +392,7 @@ Condition types and `params`:
 | `service` | `name`, `state` (`stopped`), `duration_minutes` | Windows service not running (checked by the agent) |
 | `process` | `name`, `state` (`running`|`not_running`), `duration_minutes` | (checked by the agent) |
 | `event_log` | `log`, `source`, `event_ids[]`, `count`, `window_minutes` | (checked by the agent) |
-| `script` | `script_id`, `every_minutes` (5-1440, default 60), `when` (`exit_nonzero` default, `exit_code` with `exit_codes[]`, `output_contains` or `output_missing` with `text`) | runs the check script on the interval (job source `condition`); the result raises or resolves the alert, with the script's last output line as the message. Timed-out or canceled runs change nothing. |
+| `script` | `script_id`, `every_minutes` (5-1440, default 60), `when` (`exit_nonzero` default, `exit_code` with `exit_codes[]`, `output_contains` or `output_missing` with `text`) | runs the check script on the interval (job source `condition`); the result raises or resolves the alert, with the script's last output line as the message. Timed-out or canceled runs change nothing. A run that was not sent, or that did without a custom field it reads, changes nothing either: it opens a separate `minor` alert "Check has no result: ..." (`condition_key` `no-result:cond:<id>`) with the reason, without a ticket, script, or notification. The next result closes it. |
 | `custom_field` | `field` (a device field key, or `client.<key>` for the client's), `operator` (`is_empty`, `is_not_empty`, `equals`, `not_equals`, `contains`, `not_contains`, `greater_than`, `less_than`, `within_days`), `value`, `days` | checked on each heartbeat and right after the device's fields change. `within_days` is met for dates within `days` from today and for past dates. Secret fields can't be compared. |
 
 ### Attack surface reduction rules and per-device overrides
@@ -553,12 +554,18 @@ audited).
 In scripts: device fields are environment variables `KJ_FIELD_<KEY>` and client fields `KJ_CLIENT_FIELD_<KEY>` (fields
 with `scripts` other than `none`). They are added when the job is sent to the agent, so they are current and never
 stored with the job. Agents up to 0.1.43 do not pass them to scripts: there a script runs without the values, and when
-it reads any (its text has `KJ_`), the job's `note` says so, as does the alert of a script check. Newer agents leave out
-only a value they cannot accept (longer than 32 KB, for example), and the `note` names it. A script that names a secret
-field fails without running when the value cannot be read or the agent is too old to pass it on. Secret fields are
-included for saved scripts (runs, scheduled tasks, policy scripts, checks), and for ad hoc code only when the
-technician who started it has "Reveal secrets": ad hoc code can print what it reads, so "Run scripts" alone does not
-reveal secrets (`jobs.field_secrets`).
+it reads any (its text has a name starting with `KJ_`), the job's `note` says so. Newer agents leave out only a value
+they cannot accept (longer than 32 KB, for example), and the `note` names it.
+
+A secret field goes only to a script that has the variable's whole name in its text; other values go to every script.
+What a script gets is in its process's environment, which the signed-in user can read when the script runs as that
+user, and every program it starts gets it too. So a script that lists the variables (`Env:KJ_FIELD_*`) or puts a name
+together does not get secrets, and the `note` names the ones left out: name them in the script, in a comment for
+example. The text of library files does not count. A script that names a secret field fails without running when the
+value cannot be read or the agent is too old to pass it on. Saved scripts (runs, scheduled tasks, policy scripts,
+checks) get the secrets they name, and ad hoc code only when the technician who started it has "Reveal secrets": ad hoc
+code can print what it reads, so "Run scripts" alone does not reveal secrets (`jobs.field_secrets`).
+
 Saved scripts are written by technicians who can edit automation, and anyone who can run them gets what they print:
 a script that prints a secret shows it, so secret values of the device and its client (4 characters or longer) are
 masked as `********` in job output, stored and shown. A new secret field defaults to `scripts: none` when the request
@@ -967,7 +974,8 @@ extension, and set the sources before they run Chocolatey (docs/agent-protocol.m
 stored license or a source's password cannot be read, these jobs fail and say so; none runs with the sources the device
 happens to have. Windows updates do not wait for it: a `patch_scan` is then sent for Windows updates only (its `note` says
 why), `patch_install` runs as always, and the server leaves out what devices report about third-party updates, so the ones
-listed keep their status until the value is entered again.
+listed keep their status until the value is entered again. A refused `software_upgrade` is no failed try of its updates:
+the first install window after the value is entered again installs them.
 
 A source's user name and password reach every device that runs Chocolatey jobs, and a device's administrators can
 read them (and process auditing can record the password while `choco source add` runs). The feed account must be able

@@ -686,17 +686,19 @@ Windows loads, or that the agent uses itself, are refused whatever their case (`
 
 **Custom fields in scripts.** `fields` of a `script` job holds the custom field values the script may read, by
 environment variable: `KJ_FIELD_<KEY>` for the device's fields and `KJ_CLIENT_FIELD_<KEY>` for its client's. They are
-apart from `variables`, where names starting with `KJ_` are refused. The server adds them to every script job of a
-device with such values, whether the script reads them or not, so a value the agent cannot accept never fails the job:
-the agent leaves it out and runs the script. It leaves out a name that is not one of the two forms, a value that is not
-text, holds a null character, or is longer than 32 KiB, and everything past the first 200 (by name). When it left any
-out, the final `result` is `{ skipped_fields: [{ name, reason }] }`, which the server shows with the job. The server
-sends at most 1 MiB of field values per job. Values can be secrets: they are never logged.
+apart from `variables`, where names starting with `KJ_` are refused. The server adds the values that are not secret to
+every script job of the device, whether the script reads them or not, and a secret field's value only when the script's
+`content` has the variable's name (whole, in any case). A value the agent cannot accept never fails the job: the agent
+leaves it out and runs the script. It leaves out a name that is not one of the two forms, a value that is not text,
+holds a null character, or is longer than 32 KiB, and everything past the first 200 (by name). When it left any out, the
+final `result` is `{ skipped_fields: [{ name, reason }] }`, which the server shows with the job. The server sends at most
+1 MiB of field values per job. Values can be secrets: they are never logged.
 `docs/protocol-samples/script-job.json` is a complete job; the tests of both sides read it.
 
 Agents without `script_fields` (0.1.43 and older) ignore `fields` and run the script without the values, so the server
-does not send them any. The job then says that the script ran without the custom fields it reads. A script that names a
-secret field is not sent to such an agent: the server fails the job, so the script never runs with an empty password.
+does not send them any. The job then says that the script ran without the custom fields it reads, and the server does not
+use the result of a script check that ran that way. A script that names a secret field is not sent to such an agent: the
+server fails the job, so the script never runs with an empty password.
 
 **Scans for Windows updates only.** When the server cannot read the Chocolatey license or a source's password, it does not
 send jobs that install, update, or remove packages, but Windows updates go on: `patch_scan` and `patch_install` carry

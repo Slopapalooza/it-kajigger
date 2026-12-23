@@ -109,6 +109,7 @@ func (m *module) housekeeping(ctx context.Context) {
 			m.recomputeHealth(ctx, id)
 		}
 	}
+	m.putBackUnsent(ctx)
 	// A job sent to a device that is gone without the agent saying it started (written into a connection that was
 	// already dead) goes back in the queue, so it waits for the device until it expires like any queued job, instead
 	// of timing out (review D1-12). Reconnecting does the same (requeueLost).

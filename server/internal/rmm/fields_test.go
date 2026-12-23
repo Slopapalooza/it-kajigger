@@ -108,12 +108,20 @@ func TestWithFields(t *testing.T) {
 		sent            string // "fields" as sent, "" for none
 		note, unsending string // what the note and the refusal contain
 	}{
-		{"new agent", "Get-Date", values, true, `{"KJ_FIELD_ADMIN_PW":"Tr0ub4dor","KJ_FIELD_ASSET_TAG":"A-1042"}`, "", ""},
-		{"new agent, a secret that does not open and the script does not name", reads, values, true,
-			`{"KJ_FIELD_ADMIN_PW":"Tr0ub4dor","KJ_FIELD_ASSET_TAG":"A-1042"}`, pin + " (its value could not be read)", ""},
+		// Values that are not secret go to every script; a secret goes to a script that has its variable's name.
+		{"new agent, a script without fields", "Get-Date", values, true, `{"KJ_FIELD_ASSET_TAG":"A-1042"}`, "", ""},
+		{"new agent, a script that reads another field", reads, values, true, `{"KJ_FIELD_ASSET_TAG":"A-1042"}`, "", ""},
+		{"new agent, a script that names the secret", "net user kiosk %kj_field_admin_pw%", values, true,
+			`{"KJ_FIELD_ADMIN_PW":"Tr0ub4dor","KJ_FIELD_ASSET_TAG":"A-1042"}`, "", ""},
+		{"new agent, a name that only starts like the secret's", "$env:KJ_FIELD_ADMIN_PW_AGE", values, true, `{"KJ_FIELD_ASSET_TAG":"A-1042"}`, "", ""},
+		{"new agent, a script that lists the fields", "Get-ChildItem Env:KJ_FIELD_*", values, true, `{"KJ_FIELD_ASSET_TAG":"A-1042"}`,
+			pin + " (secret: only a script with this name in its text gets it), " + pw + " (secret: only", ""},
+		{"new agent, a script that builds a name", `[Environment]::GetEnvironmentVariable("KJ_FIELD_$key")`, values, true,
+			`{"KJ_FIELD_ASSET_TAG":"A-1042"}`, pw + " (secret: only", ""},
 		{"new agent, a secret that does not open and the script names", "set-pin %KJ_CLIENT_FIELD_PIN%", values, true, "", "", pin + " could not be read"},
 		{"old agent, a script without fields", "Get-Date", values, false, "", "", ""},
 		{"old agent, a script that reads a field", reads, values, false, "", "too old", ""},
+		{"old agent, a script that uses the file library", `& "$env:ITKJ_LIBRARY\tool.exe" $env:ITKJ_IT_FOLDER`, values, false, "", "", ""},
 		{"old agent, a script that reads a secret field", "net user x ${env:KJ_FIELD_ADMIN_PW}", values, false, "", "", pw + ", and the device's agent is too old"},
 		{"old agent, a longer name that starts like the secret's", "$env:KJ_FIELD_ADMIN_PW_AGE; $env:MY_KJ_FIELD_ADMIN_PW", values, false, "", "too old", ""},
 		{"no values", reads, fields.ScriptValues{}, false, "", "", ""},
@@ -148,5 +156,24 @@ func TestWithFields(t *testing.T) {
 	if err != nil || len(out) > maxFieldsBytes+1000 || !strings.Contains(note, "KJ_FIELD_N39 (the fields together are too large)") ||
 		strings.Contains(note, "KJ_FIELD_N00") {
 		t.Errorf("large fields: %d bytes, note %q, error %v", len(out), note, err)
+	}
+}
+
+// A check is judged unless it did without a custom field it reads.
+func TestRanWithoutFields(t *testing.T) {
+	const tooLong = noteFieldsMissing + "KJ_FIELD_NOTES (its value is longer than 32 KB), KJ_CLIENT_FIELD_MAP (the fields together are too large)."
+	for _, c := range []struct {
+		note, content string
+		want          bool
+	}{
+		{"", "exit [int](-not $env:KJ_FIELD_NOTES)", false},
+		{noteOldAgent, "exit [int](-not $env:KJ_FIELD_NOTES)", true},
+		{tooLong, "exit [int](-not $env:kj_client_field_map)", true},
+		{tooLong, "exit [int](-not $env:KJ_FIELD_ASSET_TAG)", false},
+		{tooLong, "exit [int](-not $env:KJ_FIELD_NOTES_2)", false},
+	} {
+		if got := ranWithoutFields(c.note, c.content); got != c.want {
+			t.Errorf("%q with note %q: %v", c.content, c.note, got)
+		}
 	}
 }

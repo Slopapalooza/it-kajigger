@@ -181,6 +181,15 @@ func TestScriptsOnDevicesWithCustomFields(t *testing.T) {
 	if status, _, note := j.job(second); status != "sent" || note != "" {
 		t.Errorf("a script without fields on an older agent: %s, note %q", status, note)
 	}
+	// The library's folders are variables of every script, not custom fields.
+	tool := j.run(j.script("Run a tool", `& "$env:ITKJ_LIBRARY\tool.exe" $env:ITKJ_IT_FOLDER`, `[]`), nil)
+	if frames := j.connect(j.ctx, "script"); len(frames) != 1 {
+		t.Errorf("frames sent: %v", frames)
+	}
+	j.finish(tool, `"status":"success","exit_code":0,"output":"","result":{"skipped_fields":[{"name":"`+site+`","reason":"its value is longer than 32 KB"}]}`)
+	if status, _, note := j.job(tool); status != "success" || note != "" {
+		t.Errorf("a script that uses the file library: %s, note %q", status, note)
+	}
 	// The connection dropped before it started, and the agent was updated meanwhile: it gets the values, and the note goes.
 	mustExec(t, j.ctx, j.m.a.DB, `update jobs set status = 'queued' where id = $1`, first)
 	if frames := j.connect(j.ctx, scriptFieldsCap); len(frames) != 1 || frames[0]["payload"].(map[string]any)["fields"] == nil {
@@ -191,29 +200,270 @@ func TestScriptsOnDevicesWithCustomFields(t *testing.T) {
 	}
 }
 
-// A check script on a device whose agent does not pass custom fields on is judged, and its alert says what was missing.
+// check gives the device a policy with one script condition and returns a function that queues a run of its check, as the
+// schedules do.
+func (j *jobTest) check(c Condition, script *scriptRow) func() int64 {
+	c.Type, c.Params = "script", map[string]any{"script_id": float64(script.ID)}
+	ep := &effectivePolicy{}
+	ep.Cfg.Conditions = []Condition{c}
+	j.m.policies.m[j.deviceID] = cachedPolicy{ep: ep, at: time.Now().Add(time.Hour)}
+	return func() int64 {
+		j.t.Helper()
+		spec, err := j.m.scriptJob(j.ctx, script, j.deviceID, nil, "", false)
+		mustDo(j.t, err)
+		spec.Source, spec.SourceRef = "condition", "cond:"+c.ID
+		return j.queue(spec)
+	}
+}
+
+// alerts lists the device's open alerts, by key, as "severity title: message".
+func (j *jobTest) alerts() map[string]string {
+	j.t.Helper()
+	rows, err := j.m.a.DB.Query(j.ctx, `select condition_key, severity || ' ' || title || ': ' || message from alerts
+		where device_id = $1 and status <> 'resolved'`, j.deviceID)
+	mustDo(j.t, err)
+	defer rows.Close()
+	out := map[string]string{}
+	for rows.Next() {
+		var key, text string
+		mustDo(j.t, rows.Scan(&key, &text))
+		out[key] = text
+	}
+	mustDo(j.t, rows.Err())
+	return out
+}
+
+func (j *jobTest) count(query string, args ...any) (n int) {
+	j.t.Helper()
+	mustDo(j.t, j.m.a.DB.QueryRow(j.ctx, query, args...).Scan(&n))
+	return n
+}
+
+// A check that ran without the custom fields it reads, because the device's agent does not pass them on, says nothing
+// about the device: its condition neither alerts nor resolves, and one alert says that the agent needs an update. The
+// first check with its values closes that one.
 func TestScriptCheckWithoutItsCustomFields(t *testing.T) {
 	j := newJobTest(t)
+	notified := make(chan notification, 8)
+	alertNotify = func(_ *module, n notification) { notified <- n }
+	t.Cleanup(func() { alertNotify = (*module).notify })
 	tag := j.field("device", "warranty_end", "text", "2020-01-01", nil)
-	check := j.script("Check the warranty", "if (-not $env:"+tag+") { exit 1 }", `[]`)
-	cond := Condition{ID: "c1", Name: "Warranty", Type: "script", Severity: "minor", Params: map[string]any{"script_id": float64(check.ID)}}
-	ep := &effectivePolicy{}
-	ep.Cfg.Conditions = []Condition{cond}
-	j.m.policies.m[j.deviceID] = cachedPolicy{ep: ep, at: time.Now().Add(time.Hour)}
+	repair := j.script("Repair", "Restart-Computer", `[]`)
+	run := j.check(Condition{ID: "c1", Name: "Warranty", Severity: "critical", CreateTicket: true, RunScriptID: repair.ID},
+		j.script("Check the warranty", "if (-not $env:"+tag+") { exit 1 }", `[]`))
+	result := func(code int, caps ...string) {
+		t.Helper()
+		id := run()
+		if frames := j.connect(j.ctx, caps...); len(frames) != 1 {
+			t.Fatalf("frames sent: %v", frames)
+		}
+		j.finish(id, `"status":"failed","exit_code":`+itoa64(int64(code))+`,"output":"No warranty date\n"`)
+	}
+	followed := func() [3]int { // tickets, fix-it runs, notifications
+		time.Sleep(50 * time.Millisecond) // a notification starts beside the alert
+		return [3]int{j.count(`select count(*) from tickets where client_id = $1`, j.clientID),
+			j.count(`select count(*) from jobs where device_id = $1 and script_id = $2`, j.deviceID, repair.ID), len(notified)}
+	}
+	t.Cleanup(func() {
+		_, _ = j.m.a.DB.Exec(context.Background(), `delete from tickets where client_id = $1`, j.clientID)
+	})
+	const missed = "minor Check has no result: Warranty: The check's result does not count. " + noteOldAgent
 
-	spec, err := j.m.scriptJob(j.ctx, check, j.deviceID, nil, "", false)
+	result(1)
+	result(1)
+	if got := j.alerts(); !reflect.DeepEqual(got, map[string]string{"no-result:cond:c1": missed}) {
+		t.Errorf("checked on an older agent: %v", got)
+	}
+	if n := j.count(`select count(*) from activities where device_id = $1 and kind = 'alert.triggered'`, j.deviceID); n != 1 {
+		t.Errorf("two checks on an older agent: %d entries in the activity", n)
+	}
+	if got := followed(); got != [3]int{} {
+		t.Errorf("a check on an older agent led to %d tickets, %d fix-it runs, %d notifications", got[0], got[1], got[2])
+	}
+
+	// The agent was updated, and the check still fails: now it counts, and nothing says that the agent is too old.
+	result(1, scriptFieldsCap)
+	const failed = "critical Warranty: No warranty date (exit code 1)"
+	if got := j.alerts(); !reflect.DeepEqual(got, map[string]string{"cond:c1": failed}) {
+		t.Errorf("checked on an updated agent: %v", got)
+	}
+	if got := followed(); got != [3]int{1, 1, 1} {
+		t.Errorf("a check on an updated agent led to %d tickets, %d fix-it runs, %d notifications", got[0], got[1], got[2])
+	}
+	mustExec(t, j.ctx, j.m.a.DB, `delete from jobs where device_id = $1 and script_id = $2`, j.deviceID, repair.ID)
+
+	// A check that passes without its value does not close the condition's alert.
+	result(0)
+	if got := j.alerts(); !reflect.DeepEqual(got, map[string]string{"cond:c1": failed, "no-result:cond:c1": missed}) {
+		t.Errorf("passed on an older agent: %v", got)
+	}
+	result(0, scriptFieldsCap)
+	if got := j.alerts(); len(got) != 0 {
+		t.Errorf("passed on an updated agent: %v", got)
+	}
+}
+
+// A check that is not sent opens one alert with the reason, which follows the reason of the last run and closes with the
+// next result.
+func TestScriptChecksThatAreNotSent(t *testing.T) {
+	j := newJobTest(t)
+	other, err := vault.New([]byte("another key another key another!"))
 	mustDo(t, err)
-	spec.Source, spec.SourceRef = "condition", "cond:c1"
-	id := j.queue(spec)
-	if frames := j.connect(j.ctx); len(frames) != 1 {
-		t.Fatalf("frames sent: %v", frames)
+	enc, err := other.Seal("x")
+	mustDo(t, err)
+	pw := j.field("device", "admin_pw", "secret", "", enc)
+	run := j.check(Condition{ID: "c1", Name: "Local administrator", Severity: "major", CreateTicket: true},
+		j.script("Try the password", "Test-Password $env:"+pw, `[]`))
+	refused := func(when, reason string, caps ...string) {
+		t.Helper()
+		if frames := j.connect(j.ctx, caps...); len(frames) != 0 {
+			t.Errorf("%s: sent %v", when, frames)
+		}
+		if got, want := j.alerts(), "minor Check has no result: Local administrator: The check was not run: "+reason+"."; len(got) != 1 || got["no-result:cond:c1"] != want {
+			t.Errorf("%s: %v, want %s", when, got, want)
+		}
+		if n := j.count(`select count(*) from activities where device_id = $1 and kind = 'alert.triggered'`, j.deviceID); n != 1 {
+			t.Errorf("%s: %d entries in the activity", when, n)
+		}
 	}
-	j.finish(id, `"status":"failed","exit_code":1,"output":"No warranty date\n","error":"exit code 1"`)
-	var title, message string
-	mustDo(t, j.m.a.DB.QueryRow(j.ctx, `select title, message from alerts where device_id = $1 and condition_key = 'cond:c1'`, j.deviceID).Scan(&title, &message))
-	if title != "Warranty" || !strings.HasPrefix(message, "No warranty date (exit code 1). ") || !strings.Contains(message, "without the custom fields") {
-		t.Errorf("alert %q: %q", title, message)
+	unreadable := "the value of the custom field " + pw + " could not be read; enter it again on the device or client"
+	run()
+	refused("unreadable", unreadable, scriptFieldsCap)
+	run()
+	refused("unreadable again", unreadable, scriptFieldsCap)
+	enc, err = j.m.a.Vault.Seal("Tr0ub4dor")
+	mustDo(t, err)
+	mustExec(t, j.ctx, j.m.a.DB, `update custom_field_values set value_enc = $2 where device_id = $1`, j.deviceID, enc)
+	run()
+	refused("older agent", "the script reads the secret custom field "+pw+", and the device's agent is too old to pass it on; update the agent")
+	id := run()
+	if frames := j.connect(j.ctx, scriptFieldsCap); len(frames) != 1 {
+		t.Errorf("readable: sent %v", frames)
 	}
+	j.finish(id, `"status":"success","exit_code":0,"output":""`)
+	if got := j.alerts(); len(got) != 0 {
+		t.Errorf("after a result: %v", got)
+	}
+
+	// The same for a check that needs a library file the device cannot get.
+	run = j.check(Condition{ID: "c2", Name: "Tool", Severity: "major"}, j.script("Run the tool", "& $env:TOOL", `[{"name":"TOOL","type":"file","default":"1"}]`))
+	run()
+	if got := j.alerts(); len(got) != 1 || !strings.HasPrefix(got["no-result:cond:c2"], "minor Check has no result: Tool: The check was not run: this device's agent") {
+		t.Errorf("without its library file: %v", got)
+	}
+}
+
+// Third-party updates whose install is refused, because a package source's password cannot be read, were not tried: they
+// stay approved with no failed try, and the next install takes them once the password is entered again.
+func TestRefusedThirdPartyInstallsAreNoFailedTries(t *testing.T) {
+	j := newJobTest(t)
+	a := j.m.a
+	clear := func() {
+		_, _ = a.DB.Exec(context.Background(), `delete from settings where key = $1 or key like 'choco_business.%'`, chocoBizKey)
+	}
+	clear()
+	t.Cleanup(clear)
+	other, err := vault.New([]byte("another key another key another!"))
+	mustDo(t, err)
+	enc, err := other.Seal("x")
+	mustDo(t, err)
+	off := false
+	mustDo(t, a.SetSetting(j.ctx, chocoBizKey, chocoBusiness{Sources: []chocoSource{{Name: "corp", URL: "https://choco.example.test/v2", HasPassword: true}}, Community: &off}))
+	mustExec(t, j.ctx, a.DB, `insert into settings(key, value_enc) values($1, $2)`, chocoBizPasswordKey("corp"), enc)
+	mustExec(t, j.ctx, a.DB, `insert into device_patches(device_id, kind, update_id, title, status, failed_tries, error) values($1, 'software', 'git', 'git', 'approved', 0, null),
+		($1, 'software', 'zoom', 'zoom', 'failed', 1, 'Exit code 1603')`, j.deviceID)
+	window := func() []map[string]any {
+		t.Helper()
+		if n, err := j.m.installApproved(j.ctx, j.deviceID, nil, "policy", 0, true, true, []int64{}); err != nil || n != 1 {
+			t.Fatalf("install window: %d jobs, %v", n, err)
+		}
+		mustExec(t, j.ctx, a.DB, `update jobs set not_before = null where device_id = $1`, j.deviceID)
+		return j.connect(j.ctx)
+	}
+	for range 5 {
+		if frames := window(); len(frames) != 0 {
+			t.Fatalf("sent without the source's password: %v", frames)
+		}
+	}
+	var got string
+	mustDo(t, a.DB.QueryRow(j.ctx, `select string_agg(concat_ws(' ', update_id, status, failed_tries, retry_after, error), ', ' order by update_id)
+		from device_patches where device_id = $1`, j.deviceID).Scan(&got))
+	if got != "git approved 0, zoom failed 1 Exit code 1603" {
+		t.Errorf("after five refused installs: %s", got)
+	}
+	// The refusals are in the device's activity all the same.
+	if n := j.count(`select count(*) from activities where device_id = $1 and kind = 'job.failed' and message like '%password of the package source corp%'`, j.deviceID); n != 5 {
+		t.Errorf("%d entries in the activity", n)
+	}
+	mustDo(t, a.SetSecret(j.ctx, chocoBizPasswordKey("corp"), "pw"))
+	frames := window()
+	if len(frames) != 1 || !reflect.DeepEqual(frames[0]["payload"].(map[string]any)["packages"], []any{"git", "zoom"}) {
+		t.Errorf("after the password was entered: %v", frames)
+	}
+}
+
+// A job that was taken from the queue and could neither be sent nor put back, because the database went away, is put back
+// by housekeeping. It does not stay sent until it times out.
+func TestJobsThatCouldNotBePutBack(t *testing.T) {
+	j := newJobTest(t)
+	a := j.m.a
+	other, err := vault.New([]byte("another key another key another!"))
+	mustDo(t, err)
+	sealedElsewhere, err := (&module{a: &app.App{Vault: other}}).sealValue("hunter2")
+	mustDo(t, err)
+	clear := func() { _, _ = a.DB.Exec(context.Background(), `delete from settings where key = $1`, chocoBizKey) }
+	clear()
+	t.Cleanup(clear)
+	// away makes every update of a job of this device that was sent fail.
+	name := "job_test_away_" + j.stamp
+	restore := func() {
+		_, _ = a.DB.Exec(context.Background(), `drop trigger if exists `+name+` on jobs`)
+		_, _ = a.DB.Exec(context.Background(), `drop function if exists `+name+`()`)
+	}
+	t.Cleanup(restore)
+	mustExec(t, j.ctx, a.DB, `create function `+name+`() returns trigger language plpgsql as $$ begin raise exception 'the database is away'; end $$`)
+	away := func() {
+		mustExec(t, j.ctx, a.DB, `create trigger `+name+` before update on jobs for each row
+			when (old.status = 'sent' and old.device_id = `+itoa64(j.deviceID)+`) execute function `+name+`()`)
+	}
+	lookup := j.queue(jobSpec{Kind: "software_uninstall", Name: "Uninstall 7zip", Payload: map[string]any{"package": "7zip"}})
+	refused := j.run(j.script("Set a password", "net user kiosk $env:PASSWORD", `[{"name":"PASSWORD","type":"secret"}]`), map[string]string{"PASSWORD": sealedElsewhere})
+	enc, err := a.Vault.Seal("Tr0ub4dor")
+	mustDo(t, err)
+	j.field("device", "admin_pw", "secret", "", enc)
+	noted := j.run(j.script("List the fields", "Get-ChildItem Env:KJ_FIELD_*", `[]`), nil)
+	mustExec(t, j.ctx, a.DB, `insert into settings(key, value) values($1, '"damaged"')`, chocoBizKey) // the lookup fails
+	away()
+	if frames := j.connect(j.ctx, scriptFieldsCap); len(frames) != 0 {
+		t.Fatalf("sent: %v", frames)
+	}
+	status := func(want string) {
+		t.Helper()
+		first, _, _ := j.job(lookup)
+		second, _, _ := j.job(refused)
+		third, _, _ := j.job(noted)
+		if got := first + " " + second + " " + third; got != want {
+			t.Errorf("the jobs are %s, want %s", got, want)
+		}
+	}
+	status("sent sent sent")
+	j.m.putBackUnsent(j.ctx) // still away
+	status("sent sent sent")
+	restore()
+	clear()
+	j.m.housekeeping(j.ctx)
+	status("queued queued queued")
+	if frames := j.connect(j.ctx, scriptFieldsCap); len(frames) != 2 || int64(frames[0]["job_id"].(float64)) != lookup || int64(frames[1]["job_id"].(float64)) != noted {
+		t.Errorf("sent afterward: %v", frames)
+	}
+	if _, _, note := j.job(noted); !strings.Contains(note, "secret: only a script with this name") {
+		t.Errorf("note after sending: %q", note)
+	}
+	status("sent failed sent")
+	// What the agent has now is not put back again, also when an earlier sending was not.
+	j.m.unsent.add(outJob{id: lookup, taken: time.Now().Add(-time.Hour)})
+	j.m.housekeeping(j.ctx)
+	status("sent failed sent")
 }
 
 // A script whose secret does not open is not run without it: the job fails and says which value it is. Jobs after it

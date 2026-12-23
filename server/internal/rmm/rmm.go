@@ -26,6 +26,7 @@ type module struct {
 	signing    signingState
 	reportAuth remoteReportAuthState
 	ghost      *ghostState
+	unsent     unsentJobs // jobs that have to go back in the queue (jobs.go)
 	// guestLimits are the guest API's rate limits (remote_guest_public.go).
 	guestLimits guestLimiter
 	// supportLimits are remote support's limits on wrong codes (remote_support_public.go).
