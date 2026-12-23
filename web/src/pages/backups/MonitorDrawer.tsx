@@ -13,7 +13,7 @@ import { CopyField } from "@/pages/automation/shared";
 import { alertHref } from "@/pages/rmm/AlertDrawer";
 import { Ago, dash } from "@/pages/rmm/parts";
 import {
-  CHANNEL, DayStrip, keptText, HealthBadge, monitorInput, scheduleText, StatusBadge, StepView, useSources, type BackupMonitor, type Channel, type RelayStatus,
+  CHANNEL, DayStrip, jobText, keptText, HealthBadge, monitorInput, OnePer, scheduleText, StatusBadge, StepView, useSources, type BackupMonitor, type Channel, type RelayStatus,
   type Rule, type RuleSet, type Run, type Setup,
 } from "./shared";
 import { MonitorJobs } from "./MonitorJobs";
@@ -190,7 +190,7 @@ function History({ m }: { m: BackupMonitor }) {
                     <div className="flex flex-wrap items-center gap-x-2 text-ink-900">
                       <span title={`Received ${fmtDateTime(r.received_at)}`}>{fmtDateTime(r.finished_at ?? r.started_at ?? r.received_at)}</span>
                       {Icon && <span className="flex items-center gap-1 text-[12px] text-ink-500"><Icon className="size-3.5" />{CHANNEL[r.channel].label}</span>}
-                      {r.job && <span className="text-[12px] text-ink-600">{r.job}</span>}
+                      {(r.job || r.part) && <span className="text-[12px] text-ink-600">{jobText(r.job, r.part)}</span>}
                     </div>
                     <div className="text-[12px] text-ink-500">
                       {[r.duration_seconds != null ? fmtDuration(r.duration_seconds) : null, r.size_bytes != null ? fmtBytes(r.size_bytes) : null].filter(Boolean).join(" · ")}
@@ -300,6 +300,7 @@ function SetupTab({ m }: { m: BackupMonitor }) {
           <Card key={c} title={<span className="flex items-center gap-2"><Icon className="size-4 text-ink-500" />{CHANNEL[c].label}</span>}
             actions={sec.enabled ? <Badge tone="green">On</Badge> : <Badge tone="gray">Off: turn it on in Edit</Badge>}>
             <div className={cx("space-y-4", !sec.enabled && "opacity-75")}>
+              <OnePer text={sec.one_per} />
               {c === "email" && s.email && (s.email.address
                 ? (
                   <div className="space-y-1.5">
@@ -378,7 +379,7 @@ function RelayView({ relay, host, port, source }: { relay: RelayStatus; host: st
 // ---------------------------------------------------------------- rules
 
 type TestResult = {
-  outcome: { status: string; ignored: boolean; reason: string; job: string; message: string; explicit: boolean };
+  outcome: { status: string; ignored: boolean; reason: string; job: string; part: string; message: string; explicit: boolean };
   fields: { field: string; value: string }[]; job_matches: boolean; note: string;
 };
 
@@ -388,7 +389,7 @@ const OPS = [
 ];
 const FIELDS: Record<string, string[]> = {
   email: ["subject", "body", "from", "to", "any"],
-  webhook: ["status", "job", "message", "body", "any"],
+  webhook: ["status", "job", "host", "message", "body", "any"],
   snmp: ["trap", "varbinds", "source", "any"],
 };
 const SAMPLE: Record<string, string> = {
@@ -513,7 +514,16 @@ function RuleEditor({ m, channel, preset }: { m: BackupMonitor; channel: "email"
         <label className="block text-[13px]"><span className="inline-flex items-center gap-1 font-medium text-ink-700">Job pattern<HelpTip>A regular expression run on the job name field. Its first group in parentheses (or else the whole match) is the job name, for example "Job (.+) finished".</HelpTip></span>
           <Input className="mt-1 font-mono text-[12.5px]" value={rs.job_pattern ?? ""} onChange={(e) => setRs({ ...rs, job_pattern: e.target.value })} placeholder="Optional: (.+) captures the job" />
         </label>
+        <label className="block text-[13px]"><span className="inline-flex items-center gap-1 font-medium text-ink-700">Tell jobs with one name apart by field<HelpTip>The field that names the task, plan, or computer. Two values of it are two jobs, each with its own state, even when their job name is the same. A comma joins fields that all count, as in fields.type, fields.hostname.</HelpTip></span>
+          <Input className="mt-1 font-mono text-[12.5px]" list={`bk-fields-${channel}`} value={rs.part_field ?? ""} onChange={(e) => setRs({ ...rs, part_field: e.target.value })} placeholder="Optional" />
+        </label>
+        <label className="block text-[13px]"><span className="inline-flex items-center gap-1 font-medium text-ink-700">Its pattern<HelpTip>A regular expression run on that field. Its groups in parentheses (or else the whole match) tell the jobs apart. Leave out anything that changes with each run, such as a date.</HelpTip></span>
+          <Input className="mt-1 font-mono text-[12.5px]" value={rs.part_pattern ?? ""} onChange={(e) => setRs({ ...rs, part_pattern: e.target.value })} placeholder="Optional: on (.+) captures the computer" />
+        </label>
       </div>
+      {!(rs.job_field ?? "").trim() && (
+        <OnePer text="These rules read no job name, so all results count as one backup and a success of one job hides the failure of another. Say above which field names the job, or use one monitor per job." />
+      )}
       {canWrite && (
         <div className="flex flex-wrap gap-2">
           <Button variant="primary" disabled={!dirty} onClick={() => void save(rs)}>Save rules</Button>
@@ -544,7 +554,7 @@ function TestResultView({ r }: { r: TestResult }) {
         {o.ignored ? <Badge tone="gray">Skipped</Badge> : <StatusBadge status={o.status} />}
         <span className="text-ink-800">{r.note}</span>
       </div>
-      <DL items={[["Decided by", o.reason], ["Job", o.job || dash], ["Message", o.message || dash]]} />
+      <DL items={[["Decided by", o.reason], ["Job", jobText(o.job, o.part) || dash], ["Message", o.message || dash]]} />
       <details>
         <summary className="cursor-pointer text-[12.5px] text-ink-600">Fields the rules can use ({r.fields.length})</summary>
         <table className="mt-1.5 w-full text-[12px]">

@@ -7,10 +7,10 @@ import { api, errorMessage } from "@/lib/api";
 import { useCan, useInvalidate } from "@/lib/scope";
 import { RowMenu } from "@/pages/automation/shared";
 import { Ago } from "@/pages/rmm/parts";
-import { HealthBadge, namesOneJob, scheduleText, WEEKDAYS, type BackupMonitor, type MonitorJob, type Schedule } from "./shared";
+import { HealthBadge, jobText, namesOneJob, scheduleText, WEEKDAYS, type BackupMonitor, type MonitorJob, type Schedule } from "./shared";
 
 /** What a job is called on the page; results that name no job share one entry. */
-const jobName = (j: MonitorJob) => j.job || "Results without a job name";
+const jobName = (j: MonitorJob) => (j.job ? jobText(j.job, j.part) : `Results without a job name${j.part ? ` (${j.part})` : ""}`);
 
 export function MonitorJobs({ m }: { m: BackupMonitor }) {
   const canWrite = useCan("devices.manage");
@@ -18,12 +18,14 @@ export function MonitorJobs({ m }: { m: BackupMonitor }) {
   const invalidate = useInvalidate();
   const [due, setDue] = useState<MonitorJob | null>(null);
   const jobs = m.jobs ?? [];
-  if (namesOneJob(m.job_match) || jobs.length === 0) return null;
+  // Several tasks or computers can report under the one name a monitor watches.
+  if (jobs.length === 0 || (namesOneJob(m.job_match) && jobs.length < 2)) return null;
+  const full = jobs.length >= (m.jobs_limit ?? Infinity);
   const onlyProblems = m.schedule.type === "failures";
   const remove = async (j: MonitorJob) => {
     if (!(await confirm({
       title: `Remove ${jobName(j)}?`,
-      message: "For a job that was renamed or retired. It no longer counts for this monitor or its alert. Its results stay in the history, and a new result brings it back.",
+      message: "For a job that was renamed, retired, or moved to another computer. It no longer counts for this monitor or its alert. Its results stay in the history, and a new result brings it back.",
       confirmLabel: "Remove", danger: true,
     }))) return;
     try {
@@ -37,10 +39,23 @@ export function MonitorJobs({ m }: { m: BackupMonitor }) {
   return (
     <Card title={`Jobs (${jobs.length})`} pad={false}
       help="The monitor is as healthy as its worst job, and a failed job counts until that job succeeds. The monitor's schedule is met by a result of any job, so a single job that stops running is noticed only when it has a due time of its own.">
+      {full && (
+        <p className="border-b border-amber-200 bg-amber-50 px-4 py-2 text-[12.5px] text-amber-900">
+          A monitor keeps {m.jobs_limit} jobs at most, and this one has that many. Each new job takes the place of the healthy one that has been quiet the longest;
+          when every job has a problem or a due time of its own, a new job is not watched. Remove jobs that are gone, or split them over several monitors.
+          A date or a number in the job's name makes a new job each time.
+        </p>
+      )}
+      {jobs.some((j) => !j.job) && (
+        <p className="border-b border-ink-100 bg-ink-50 px-4 py-2 text-[12.5px] text-ink-700">
+          Results without a job name count as one backup, so a success of one job hides the failure of another. Use one monitor per job, or say on the Rules tab
+          where the job's name is.
+        </p>
+      )}
       <ul className="divide-y divide-ink-100">
         {jobs.map((j) => (
           <li key={j.id} className="flex items-start gap-3 px-4 py-2.5">
-            <div className="w-24 shrink-0 pt-px"><HealthBadge health={j.health} /></div>
+            <div className="w-28 shrink-0 pt-px"><HealthBadge health={j.health} label={j.health === "pending" ? "No backup yet" : undefined} /></div>
             <div className="min-w-0 flex-1 text-[13px]">
               <div className="font-medium break-words text-ink-900">{jobName(j)}</div>
               {j.health !== "ok" && <div className="break-words text-ink-700">{j.health_reason}</div>}

@@ -1179,6 +1179,8 @@ type MonitorSeed = {
   health: string; health_reason: string; sizeGb: number; minutes: number; days: Day["status"][]; message: string;
   /** For a monitor that watches every job: the jobs its results come from, in turn. */
   jobs?: string[];
+  /** A system database that never had a backup: shown, without an alert. */
+  neverBackedUp?: string;
 };
 const okDays = (n: number): Day["status"][] => Array.from({ length: n }, () => "success" as const);
 const monitorSeeds: MonitorSeed[] = [
@@ -1190,10 +1192,10 @@ const monitorSeeds: MonitorSeed[] = [
     health: "failed", health_reason: "The last result failed.", sizeGb: 846, minutes: 141, days: [...okDays(11), "warning", "success", "failed"],
     message: "Job finished with errors: 2 files could not be read because they were in use." },
   { id: 4, client: 2, name: "DentaChart SQL Server", source: "sql_server", source_name: "Microsoft SQL Server", job_match: "", channel: "agent", device: HVD_APP01,
-    health: "ok", health_reason: "The last backup of each job succeeded (2 jobs)", sizeGb: 22, minutes: 5, days: [...okDays(6), "warning", ...okDays(7)], message: "The job succeeded.",
-    jobs: ["DentaChart full backup", "Database DentaChart"] },
+    health: "ok", health_reason: "The last backup of each job succeeded (2 jobs). No backup yet: Database master", sizeGb: 22, minutes: 5, days: [...okDays(6), "warning", ...okDays(7)], message: "The job succeeded.",
+    jobs: ["DentaChart full backup", "Database DentaChart"], neverBackedUp: "Database master" },
 ];
-type Run = { id: number; status: string; channel: string; job: string; started_at: string | null; finished_at: string | null; received_at: string; size_bytes: number | null; duration_seconds: number | null; message: string; has_raw: boolean };
+type Run = { id: number; status: string; channel: string; job: string; part: string; started_at: string | null; finished_at: string | null; received_at: string; size_bytes: number | null; duration_seconds: number | null; message: string; has_raw: boolean };
 const runsByMonitor = new Map<number, Run[]>();
 for (const m of monitorSeeds) {
   const runs: Run[] = [];
@@ -1203,11 +1205,19 @@ for (const m of monitorSeeds) {
     const finished = after(started, m.minutes * 60);
     runs.push({
       id: m.id * 100 + i, status: status === "none" || status === "missed" ? "failed" : status, channel: m.channel, job: m.jobs ? m.jobs[i % m.jobs.length]! : m.job_match || "Daily backup",
+      part: m.channel === "webhook" ? m.device.hostname : "", // the sample scripts send the computer's name
       started_at: started, finished_at: finished, received_at: after(finished, 20), size_bytes: Math.round((m.sizeGb + i * 0.7) * GB), duration_seconds: m.minutes * 60,
       message: status === "success" ? m.message : status === "warning" ? "Completed with warnings: 1 file was skipped because it was locked." : m.message, has_raw: false,
     });
   });
-  runsByMonitor.set(m.id, runs.reverse());
+  runs.reverse();
+  if (m.neverBackedUp) {
+    runs.push({
+      id: m.id * 100 + 99, status: "failed", channel: m.channel, job: m.neverBackedUp, part: "", started_at: null, finished_at: null, received_at: daysAgo(150 - m.id * 20),
+      size_bytes: null, duration_seconds: null, message: "No full or differential backup is on record.", has_raw: false,
+    });
+  }
+  runsByMonitor.set(m.id, runs);
 }
 function monitorRow(m: MonitorSeed) {
   const runs = runsByMonitor.get(m.id)!;
@@ -1233,13 +1243,15 @@ function monitorDetail(m: MonitorSeed) {
   const runs = runsByMonitor.get(m.id)!;
   const row = monitorRow(m);
   return {
-    ...row,
+    ...row, jobs_limit: 500,
     jobs: [...new Set(runs.map((r) => r.job))].sort().map((job, i) => {
       const own = runs.filter((r) => r.job === job);
       const last = own[0]!;
-      const health = last.status === "success" ? "ok" : last.status;
+      const none = job === m.neverBackedUp;
+      const health = none ? "pending" : last.status === "success" ? "ok" : last.status;
       return {
-        id: m.id * 10 + i, job, health, health_reason: health === "ok" ? `${job} succeeded` : row.health_reason, last_status: last.status, last_result_at: last.received_at,
+        id: m.id * 10 + i, job, part: last.part, health,
+        health_reason: none ? `${job} has no backup yet: ${last.message}` : health === "ok" ? `${job}${last.part && ` (${last.part})`} succeeded` : row.health_reason, last_status: last.status, last_result_at: last.received_at,
         last_success_at: own.find((r) => r.status === "success")?.received_at ?? null, last_message: last.message, last_size_bytes: last.size_bytes,
         consecutive_failures: last.status === "failed" ? 1 : 0, schedule: null, created_at: row.created_at,
       };
@@ -1267,10 +1279,11 @@ function backupSetup(m: MonitorSeed) {
   const out: Record<string, unknown> = { source: src.key, source_name: src.name, channels: src.channels, revealed: false, job_missing: !m.job_match };
   for (const ch of src.channels) {
     const enabled = ch === m.channel;
-    if (ch === "email") out.email = { enabled, address: row.email_address, shared: "backups@kajigger.brightline-it.example", sender: row.email_from, steps: [{ text: "Send the backup product's job notifications to this address, successes too, so a missing success shows as missed." }] };
-    if (ch === "webhook") out.webhook = { enabled, url, steps: [{ title: "Test it", text: "Run this in PowerShell on the backup server to send a test success.", lang: "powershell", code: `Invoke-RestMethod -Method Post -Uri '${url}' -Body @{ status = 'success'; job = '${job}'; message = 'Test from ' + $env:COMPUTERNAME }` }] };
+    const one_per = (src as { one_per?: Record<string, string> }).one_per?.[ch] ?? "";
+    if (ch === "email") out.email = { enabled, one_per, address: row.email_address, shared: "backups@kajigger.brightline-it.example", sender: row.email_from, steps: [{ text: "Send the backup product's job notifications to this address, successes too, so a missing success shows as missed." }] };
+    if (ch === "webhook") out.webhook = { enabled, one_per, url, steps: [{ title: "Test it", text: "Run this in PowerShell on the backup server to send a test success.", lang: "powershell", code: `Invoke-RestMethod -Method Post -Uri '${url}' -Body @{ status = 'success'; job = '${job}'; host = $env:COMPUTERNAME; message = 'Test from ' + $env:COMPUTERNAME }` }] };
     if (ch === "agent") out.agent = {
-      enabled, script: (src as { agent_script?: string }).agent_script ?? "", device_id: row.agent_device_id, every_minutes: 240,
+      enabled, one_per, script: (src as { agent_script?: string }).agent_script ?? "", device_id: row.agent_device_id, every_minutes: 240,
       steps: src.key === "sql_server"
         ? [{ text: 'Choose the SQL Server as the device that collects. The agent runs "Report backup status: SQL Server", which reports each SQL Server Agent job\'s last run and each database\'s last full or differential backup ("Database <name>").' },
           { title: "Let the agent read msdb", text: "The agent runs as SYSTEM, which cannot read job history by default. Run this once on each SQL Server instance.", lang: "sql", code: SQL_GRANT }]
@@ -1282,7 +1295,11 @@ function backupSetup(m: MonitorSeed) {
 const backupSources = [
   { key: "windows_server_backup", name: "Windows Server Backup", platform: "Windows", summary: "The agent reads the backup event log on the server.", channels: ["agent", "webhook"], job_label: "Backup", job_hint: "Leave empty for every backup on the server.", schedule: { type: "interval", hours: 26 }, webhook: emptyRules },
   { key: "sql_server", name: "Microsoft SQL Server", platform: "Windows", summary: "SQL Server Agent backup jobs and database backups: by job steps that call a webhook, the job's notification email, or the agent reading msdb.", channels: ["webhook", "agent", "email"], job_label: "Job or database", job_hint: 'The SQL Server Agent job name (for example "DatabaseBackup - USER_DATABASES - FULL"). With the agent you can also watch one database\'s backups: "Database Sales".', agent_script: "Report backup status: SQL Server", agent_product: "SQL Server", lists_jobs: true, schedule: { type: "interval", hours: 26 }, webhook: emptyRules, email: emptyRules },
-  { key: "generic", name: "Generic (your own rules)", platform: "Any", summary: "Anything that can send an email, a webhook, or an SNMP trap, with your own rules.", channels: ["email", "webhook"], job_label: "Job", job_hint: "Text that identifies the job in the message.", schedule: { type: "interval", hours: 26 }, email: emptyRules, webhook: emptyRules },
+  { key: "generic", name: "Generic (your own rules)", platform: "Any", summary: "Anything that can send an email, a webhook, or an SNMP trap, with your own rules.", channels: ["email", "webhook"], job_label: "Job", job_hint: "Text that identifies the job in the message.", schedule: { type: "interval", hours: 26 }, email: emptyRules, webhook: emptyRules,
+    one_per: {
+      email: "The starting rules read no job name from an email, so all results count as one backup and one job's success hides another's failure. Use one monitor per job, or say on the Rules tab where the job's name is.",
+      webhook: "Send the job's name as job, and the computer's as host when several use this URL. Results without them count as one backup: use one monitor per job.",
+    } },
 ];
 
 // ---------------------------------------------------------------- device detail

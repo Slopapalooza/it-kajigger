@@ -1,6 +1,6 @@
 // Backup monitors: types, labels, and the small pieces the page, drawer, and form share.
 import { useQuery } from "@tanstack/react-query";
-import { Bot, Download, Mail, Network, Webhook, type LucideIcon } from "lucide-react";
+import { AlertTriangle, Bot, Download, Mail, Network, Webhook, type LucideIcon } from "lucide-react";
 import { Badge, Button, cx, Select, Tooltip, type Tone } from "@/components/ui";
 import { api, type List } from "@/lib/api";
 import { CopyButton } from "@/pages/automation/shared";
@@ -13,6 +13,8 @@ export type Rule = { field: string; op: string; value: string };
 export type RuleSet = {
   only?: Rule[]; failure: Rule[]; warning: Rule[]; running?: Rule[]; success: Rule[]; otherwise: string;
   job_field?: string; job_pattern?: string; message_field?: string;
+  /** What tells jobs with one name apart: the task, plan, or computer the message names. */
+  part_field?: string; part_pattern?: string;
 };
 export type Schedule = { type: "interval" | "days" | "failures" | "none"; hours?: number; days?: number[]; due?: string };
 
@@ -21,6 +23,8 @@ export type BackupSource = {
   email?: RuleSet; webhook?: RuleSet; snmp?: RuleSet; agent_script?: string; agent_product?: string;
   /** The agent's report script lists the product's jobs, so the form can offer them. */
   lists_jobs?: boolean;
+  /** By channel: what needs a monitor of its own, because the product's messages do not tell it apart. */
+  one_per?: Partial<Record<Channel, string>>;
 };
 
 /** The jobs a device's backup product has, as its report script last listed them (GET /rmm/devices/{id}/backup-jobs). */
@@ -31,9 +35,10 @@ export type DeviceBackupJobs = {
 
 export type Day = { date: string; status: "success" | "warning" | "failed" | "missed" | "none"; count: number };
 
-/** A job a monitor hears from, with its own state. `job` is "" for results that name no job. */
+/** A job a monitor hears from, with its own state. `job` is "" for results that name no job, and `part` is what tells the
+ * job apart from others with its name. */
 export type MonitorJob = {
-  id: number; job: string; health: Health; health_reason: string; last_status: RunStatus; last_result_at: string | null;
+  id: number; job: string; part: string; health: Health; health_reason: string; last_status: RunStatus; last_result_at: string | null;
   last_success_at: string | null; last_message: string; last_size_bytes: number | null; consecutive_failures: number;
   /** When this job's own result is due; null: only the monitor's schedule applies. */
   schedule: Schedule | null; created_at: string;
@@ -52,10 +57,12 @@ export type BackupMonitor = {
   days: Day[];
   /** On a single monitor (GET /rmm/backups/{id}), not in lists. */
   jobs?: MonitorJob[];
+  /** The most jobs a monitor keeps. */
+  jobs_limit?: number;
 };
 
 export type Run = {
-  id: number; status: RunStatus; channel: Channel | "api"; job: string; started_at: string | null; finished_at: string | null; received_at: string;
+  id: number; status: RunStatus; channel: Channel | "api"; job: string; part: string; started_at: string | null; finished_at: string | null; received_at: string;
   size_bytes: number | null; duration_seconds: number | null; message: string; has_raw: boolean; raw?: string;
 };
 
@@ -79,10 +86,10 @@ export type RelayStatus = {
 };
 export type Setup = {
   source: string; source_name: string; channels: Channel[]; revealed: boolean; job_missing: boolean;
-  email?: { enabled: boolean; address: string; shared: string; sender: string; steps: Step[] };
-  webhook?: { enabled: boolean; url: string; steps: Step[] };
-  snmp?: { enabled: boolean; listening: boolean; host: string; port: string; community: string; source: string; relay?: RelayStatus; steps: Step[] };
-  agent?: { enabled: boolean; script: string; device_id: number | null; every_minutes: number; steps: Step[] };
+  email?: { enabled: boolean; one_per: string; address: string; shared: string; sender: string; steps: Step[] };
+  webhook?: { enabled: boolean; one_per: string; url: string; steps: Step[] };
+  snmp?: { enabled: boolean; one_per: string; listening: boolean; host: string; port: string; community: string; source: string; relay?: RelayStatus; steps: Step[] };
+  agent?: { enabled: boolean; one_per: string; script: string; device_id: number | null; every_minutes: number; steps: Step[] };
 };
 
 export const HEALTH: Record<Health, { label: string; tone: Tone }> = {
@@ -92,7 +99,7 @@ export const HEALTH: Record<Health, { label: string; tone: Tone }> = {
 };
 
 /** The health states that are not self-explanatory, for the help tip on a Health heading. */
-export const HEALTH_HELP = "Missed: a due result did not arrive. Not receiving: the agent that relays the monitor's SNMP traps is offline or cannot take them. Waiting: no result yet.";
+export const HEALTH_HELP = "Missed: a due result did not arrive. Not receiving: the agent that relays the monitor's SNMP traps is offline or cannot take them. Waiting: no result yet, or no backup on record yet.";
 
 export const STATUS: Record<string, { label: string; tone: Tone }> = {
   success: { label: "Success", tone: "green" }, warning: { label: "Warning", tone: "yellow" }, failed: { label: "Failed", tone: "red" },
@@ -104,9 +111,9 @@ export const CHANNEL: Record<string, { label: string; icon: LucideIcon }> = {
   agent: { label: "Agent", icon: Bot }, api: { label: "API", icon: Webhook },
 };
 
-export function HealthBadge({ health }: { health: Health }) {
+export function HealthBadge({ health, label }: { health: Health; label?: string }) {
   const h = HEALTH[health] ?? HEALTH.pending;
-  return <Badge tone={h.tone} dot>{h.label}</Badge>;
+  return <Badge tone={h.tone} dot>{label ?? h.label}</Badge>;
 }
 
 export function StatusBadge({ status }: { status: string | null | undefined }) {
@@ -180,6 +187,19 @@ export function TimeZoneSelect({ value, onChange, emptyLabel }: { value: string;
 
 /** Whether a job match names a single job, so that every result of the monitor is that job's. */
 export const namesOneJob = (match: string) => match.trim() !== "" && !match.includes("*");
+
+/** A job's name with what tells it apart: "store1 (Verify)". */
+export const jobText = (job: string, part: string | undefined) => (part ? (job ? `${job} (${part})` : part) : job);
+
+/** What needs a monitor of its own because a channel's messages do not tell it apart. */
+export function OnePer({ text }: { text: string | undefined }) {
+  if (!text) return null;
+  return (
+    <p className="flex items-start gap-2 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-[12.5px] text-amber-900">
+      <AlertTriangle className="mt-0.5 size-4 shrink-0" />{text}
+    </p>
+  );
+}
 
 export function scheduleText(s: Schedule, tz?: string) {
   switch (s.type) {

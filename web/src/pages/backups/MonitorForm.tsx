@@ -10,7 +10,7 @@ import { DevicePickerDialog, deviceLabel, type PickedDevice } from "@/pages/auto
 import { Ago } from "@/pages/rmm/parts";
 import { BUILT_IN_DEFAULTS, useBackupSettings, type BackupSettings } from "./Settings";
 import {
-  browserZone, CHANNEL, monitorInput, SEVERITIES, TimeZoneSelect, useSources, type BackupMonitor, type BackupSource, type Channel, type DeviceBackupJobs,
+  browserZone, CHANNEL, monitorInput, OnePer, SEVERITIES, TimeZoneSelect, useSources, type BackupMonitor, type BackupSource, type Channel, type DeviceBackupJobs,
   type Schedule, WEEKDAYS,
 } from "./shared";
 
@@ -223,6 +223,10 @@ export function MonitorForm({ open, onClose, monitor, prefill, unmatchedId, onSa
               <Input value={form.job_match} maxLength={200} onChange={(e) => set({ job_match: e.target.value })} placeholder="Every job" />
             </Field>
           </div>
+          {/* Only the preset's rules have a known gap; a monitor's own rules say their part on the Rules tab. */}
+          {(["email", "webhook", "snmp"] as const).map((c) => (
+            <OnePer key={c} text={form[`${c}_enabled`] && supports(c) && !form.rules?.[c] ? src?.one_per?.[c] : undefined} />
+          ))}
         </Section>
 
         {src && (
