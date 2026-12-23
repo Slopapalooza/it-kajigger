@@ -59,6 +59,11 @@ pub struct Command {
     /// The output holds a secret (a BitLocker recovery password): every buffer it passes through is wiped once it
     /// has been handed on, instead of being freed with the secret still in it.
     pub secret_output: bool,
+    /// The program and everything it starts end with the run, however the run ends: also when it is dropped while the
+    /// program is being started, and when the agent itself goes away. Without this, a program that has started
+    /// something in the background leaves it running, and a run that is dropped before its program has started
+    /// leaves the program running. A program that cannot be tied this way is not started.
+    pub tied: bool,
 }
 
 impl Command {
@@ -73,6 +78,7 @@ impl Command {
             stdin: None,
             merge_stderr: false,
             secret_output: false,
+            tied: false,
         }
     }
     pub fn arg(mut self, arg: impl Into<String>) -> Command {
@@ -106,6 +112,11 @@ impl Command {
     /// See [`Command::secret_output`].
     pub fn secret(mut self) -> Command {
         self.secret_output = true;
+        self
+    }
+    /// See [`Command::tied`].
+    pub fn tied(mut self) -> Command {
+        self.tied = true;
         self
     }
 }
@@ -389,7 +400,10 @@ mod imp {
         CreateFileW, ReadFile, WriteFile, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
     };
     use windows_sys::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
-    use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW, TerminateJobObject};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+        TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
     use windows_sys::Win32::System::Pipes::CreatePipe;
     use windows_sys::Win32::System::Threading::{
         CreateProcessAsUserW, CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
@@ -413,6 +427,7 @@ mod imp {
 
     struct Child {
         process: Arc<Handle>,
+        /// The only handle to the job object. Closing it ends the processes of a tied command ([`Command::tied`]).
         job: Handle,
         stdout: Option<Arc<Handle>>,
         stderr: Option<Arc<Handle>>,
@@ -804,11 +819,31 @@ mod imp {
         let process = Handle(info.hProcess);
         let thread = Handle(info.hThread);
 
-        // SAFETY: plain calls on handles owned by this function.
+        // The program has not run yet (it was created suspended), so nothing it starts can be outside the job object.
+        // SAFETY: plain calls on handles owned by this function; the limits are a plain-data struct of the given size.
         let job = unsafe {
             let job = Handle(CreateJobObjectW(null(), null()));
-            if !job.is_valid() || AssignProcessToJobObject(job.raw(), process.raw()) == 0 {
-                log::warn!(target: "proc", "could not place a child in a job object: {}", io::Error::last_os_error());
+            let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ready = job.is_valid()
+                && (!cmd.tied
+                    || SetInformationJobObject(
+                        job.raw(),
+                        JobObjectExtendedLimitInformation,
+                        std::ptr::from_ref(&limits).cast(),
+                        std::mem::size_of_val(&limits) as u32,
+                    ) != 0)
+                && AssignProcessToJobObject(job.raw(), process.raw()) != 0;
+            if !ready {
+                let e = io::Error::last_os_error();
+                if cmd.tied {
+                    TerminateProcess(process.raw(), 1);
+                    return Err(io::Error::new(
+                        e.kind(),
+                        format!("could not place it in a job object: {e}"),
+                    ));
+                }
+                log::warn!(target: "proc", "could not place a child in a job object: {e}");
             }
             ResumeThread(thread.raw());
             job
@@ -1459,6 +1494,80 @@ mod tests {
                 .expect("run");
             assert_eq!(ended, Ended::Canceled);
             assert!(started.elapsed() < Duration::from_secs(20));
+        }
+
+        /// A program that starts another one in the background and goes on itself; each leaves a file when it gets that
+        /// far, and the first leaves one when it has started.
+        fn two_programs(dir: &std::path::Path) -> Command {
+            let script = concat!(
+                "@echo off\r\n",
+                "echo x> started.txt\r\n",
+                "start \"\" /b cmd /d /c .\\child.cmd\r\n",
+                "if \"%1\"==\"short\" exit /b 0\r\n",
+                "ping -n 4 127.0.0.1 >nul\r\n",
+                "echo x> own.txt\r\n",
+            );
+            std::fs::create_dir_all(dir).expect("mkdir");
+            std::fs::write(dir.join("own.cmd"), script).expect("write");
+            let child = "@echo off\r\nping -n 5 127.0.0.1 >nul\r\necho x> child.txt\r\n";
+            std::fs::write(dir.join("child.cmd"), child).expect("write");
+            let mut c = cmd().args(["/d", "/c", ".\\own.cmd"]);
+            c.cwd = Some(dir.to_path_buf());
+            c
+        }
+
+        /// How long both programs need when nobody ends them, with room to spare.
+        const BOTH_DONE: Duration = Duration::from_secs(9);
+
+        #[tokio::test]
+        async fn a_tied_run_ends_with_everything_it_started() {
+            let root = std::env::temp_dir().join(format!("kajigger-proc-tied-{}", uuid::Uuid::new_v4().as_simple()));
+            let (cancel, long) = (CancelFlag::new(), Duration::from_secs(60));
+
+            // Dropped while the program is being started. Several, because the moment differs.
+            let starting: Vec<_> = (0..8).map(|n| root.join(format!("starting-{n}"))).collect();
+            for dir in &starting {
+                let mut quiet = |_: Stream, _: &[u8]| {};
+                let run = run(two_programs(dir).tied(), long, &cancel, &mut quiet);
+                assert!(
+                    tokio::time::timeout(Duration::ZERO, run).await.is_err(),
+                    "dropped at once"
+                );
+            }
+            // Dropped while both programs run.
+            let running = root.join("running");
+            {
+                let mut quiet = |_: Stream, _: &[u8]| {};
+                let started = async {
+                    while !running.join("started.txt").exists() {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                };
+                tokio::select! {
+                    ended = run(two_programs(&running).tied(), long, &cancel, &mut quiet) => panic!("{ended:?}"),
+                    () = started => {}
+                }
+            }
+            // The program ends by itself, and what it left in the background ends with it. Without the tie that goes on.
+            let (left, kept) = (root.join("left"), root.join("kept"));
+            let (mut quiet, mut quiet2) = (|_: Stream, _: &[u8]| {}, |_: Stream, _: &[u8]| {});
+            let (a, b) = tokio::join!(
+                run(two_programs(&left).arg("short").tied(), long, &cancel, &mut quiet),
+                run(two_programs(&kept).arg("short"), long, &cancel, &mut quiet2),
+            );
+            assert_eq!((a.expect("run"), b.expect("run")), (Ended::Exited(0), Ended::Exited(0)));
+
+            tokio::time::sleep(BOTH_DONE).await;
+            let went_on = |dir: &std::path::Path| dir.join("own.txt").exists() || dir.join("child.txt").exists();
+            let count = starting.iter().filter(|dir| went_on(dir)).count();
+            assert_eq!(count, 0, "of 8 programs dropped while they started, so many went on");
+            assert!(!went_on(&running), "a running program or its child went on");
+            assert!(!went_on(&left), "the child of a tied run went on");
+            assert!(
+                kept.join("child.txt").exists(),
+                "a program that is not tied may leave something running"
+            );
+            let _ = std::fs::remove_dir_all(&root);
         }
 
         #[tokio::test]

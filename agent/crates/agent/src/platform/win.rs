@@ -501,6 +501,32 @@ fn open_for_security(path: &Path, directory: bool) -> io::Result<std::fs::File> 
     Ok(file)
 }
 
+/// Gives a folder of a test the rules in `sddl`.
+#[cfg(test)]
+pub fn set_folder_rules(path: &Path, sddl: &str) -> io::Result<()> {
+    const WRITE_DACL: u32 = 0x4_0000;
+    let handle = {
+        let path_w = wide(path);
+        // SAFETY: plain CreateFileW call with a NUL-terminated path; the handle is owned by `File` below.
+        unsafe {
+            CreateFileW(
+                path_w.as_ptr(),
+                READ_CONTROL | WRITE_DACL,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                null(),
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+                null_mut(),
+            )
+        }
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `handle` is a valid handle that `File` now owns and closes.
+    set_dacl(&unsafe { std::fs::File::from_raw_handle(handle as _) }, sddl)
+}
+
 /// Replaces the DACL of an open file or folder (protected from inheritance).
 fn set_dacl(file: &std::fs::File, sddl: &str) -> io::Result<()> {
     let sddl_w = wide(sddl);

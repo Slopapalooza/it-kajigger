@@ -65,7 +65,7 @@ pub enum DirAcl {
 #[derive(Debug)]
 pub struct ChangeableBy {
     pub path: PathBuf,
-    /// The account as the message names it, with its SID in it when it has one.
+    /// The account, as the message names it.
     pub who: String,
 }
 
@@ -80,13 +80,6 @@ impl ChangeableBy {
 
     pub fn of(e: &io::Error) -> Option<&ChangeableBy> {
         e.get_ref()?.downcast_ref()
-    }
-
-    /// The SID of the account, for a command that takes its rules away.
-    pub fn sid(&self) -> Option<&str> {
-        let at = self.who.find("S-1-")?;
-        let sid = self.who[at..].split(|c: char| c != '-' && c != 'S' && !c.is_ascii_digit()).next()?;
-        (sid.len() > "S-1-".len()).then_some(sid)
     }
 }
 

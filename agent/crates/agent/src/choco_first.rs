@@ -16,6 +16,9 @@
 //! So the installer runs with a `%TEMP%` of its own ([`WorkArea`]), and the agent makes the installation folder as soon
 //! as the work folder appears ([`run`]). When something else made the installation folder by then, the installer is
 //! stopped: Chocolatey gets a folder that was closed from the start, or is not installed.
+//!
+//! Jobs run side by side, and several may need Chocolatey on a new device. One of them installs it while the others wait
+//! ([`find_or_install`]): two installations at once would each find the other's folder.
 
 use std::future::Future;
 use std::io;
@@ -23,6 +26,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Result};
+use tokio::sync::Mutex;
 use tokio::time::MissedTickBehavior;
 
 use crate::platform::{self, DirAcl};
@@ -30,6 +34,32 @@ use crate::platform::{self, DirAcl};
 /// How often [`run`] looks for the work folder. The installer has a download of several megabytes, its unpacking, and
 /// the start of the setup between making the work folder and using the installation folder.
 const LOOK_EVERY: Duration = Duration::from_millis(20);
+
+/// Held while a job looks for Chocolatey and installs it, by one job in the whole agent.
+static ONE_AT_A_TIME: Mutex<()> = Mutex::const_new(());
+
+/// Finds Chocolatey with `locate`, or runs `install` and looks again. Only one job at a time does this; `waiting` is
+/// called in one that has to wait. A job that waited looks first, so it finds what the job before it installed, or
+/// installs it itself when that job did not get to the end.
+pub async fn find_or_install<E>(
+    locate: impl Fn() -> Result<Option<PathBuf>, E>,
+    install: impl Future<Output = Result<(), E>>,
+    waiting: impl FnOnce(),
+) -> Result<Option<PathBuf>, E> {
+    // Released when this returns or is dropped with its job.
+    let _one = match ONE_AT_A_TIME.try_lock() {
+        Ok(guard) => guard,
+        Err(_) => {
+            waiting();
+            ONE_AT_A_TIME.lock().await
+        }
+    };
+    if let Some(found) = locate()? {
+        return Ok(Some(found));
+    }
+    install.await?;
+    locate()
+}
 
 /// Whether anything has the name `path`: a link that leads nowhere counts too.
 fn exists(path: &Path) -> bool {
@@ -42,21 +72,31 @@ pub fn make_closed(target: &Path) -> io::Result<()> {
     platform::create_dir_with_rules(target, DirAcl::PublicRead)
 }
 
-/// Before the installer starts: removes the installation folder when it is empty, as an earlier installation that did
-/// not get far leaves it. Anything else with that name stays, and the error says that it is in the way. Whether the
-/// folder is trusted was judged before ([`crate::choco::check_install_folders`]).
-pub fn clear_empty(target: &Path) -> Result<()> {
-    match std::fs::remove_dir(target) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty => bail!(
+/// Before the installer starts: nothing may have the name of the installation folder, not even an empty folder. The agent
+/// removes none it did not make in the same run, because it cannot tell whose it is.
+pub fn check_free(target: &Path) -> Result<()> {
+    if exists(target) {
+        bail!(
             "{} exists but has no choco.exe, and Chocolatey's installer does not install into a folder that exists. Have an administrator check what is in it and remove or rename it, then try again",
             target.display()
-        ),
-        Err(e) => Err(anyhow!(
-            "Chocolatey's installer does not install into a folder that exists, and {} could not be removed: {e}",
-            target.display()
-        )),
+        );
+    }
+    Ok(())
+}
+
+/// The installation folder once [`run`] made it. When the run is over, or dropped with its job, it is removed again if
+/// the installer has put nothing in it: left behind, it would keep the installer from ever trying again.
+struct Made<'a> {
+    target: &'a Path,
+    made: bool,
+}
+
+impl Drop for Made<'_> {
+    fn drop(&mut self) {
+        if self.made {
+            // Only an empty folder can be removed this way.
+            let _ = std::fs::remove_dir(self.target);
+        }
     }
 }
 
@@ -116,8 +156,9 @@ impl Drop for WorkArea {
 /// whether Chocolatey is there: an installer that ends early leaves no `target` behind, or the empty one it was given,
 /// which is removed again.
 ///
-/// The error is the reason the installer was stopped (dropping `installer` ends its processes): something else made
-/// `target`, or the installer uses it without having made its work folder first.
+/// The error is the reason the installer was stopped: something else made `target`, or the installer uses it without
+/// having made its work folder first. Dropping `installer` has to end its processes, also in the first moments
+/// ([`crate::proc::Command::tied`]).
 pub async fn run<T>(
     target: &Path,
     work: &Path,
@@ -125,14 +166,9 @@ pub async fn run<T>(
     check: impl Fn(&Path) -> io::Result<()>,
     installer: impl Future<Output = T>,
 ) -> Result<T> {
-    let mut made = false;
-    // The installer is gone when this returns, whichever way.
-    let result = watch(target, work, make, check, installer, &mut made).await;
-    if made {
-        // Only an empty folder can be removed this way. Left behind, it would keep the installer from ever trying again.
-        let _ = std::fs::remove_dir(target);
-    }
-    result
+    let mut folder = Made { target, made: false };
+    // The installer is dropped before `folder`, whichever way this ends.
+    watch(target, work, make, check, installer, &mut folder.made).await
 }
 
 async fn watch<T>(
@@ -278,16 +314,14 @@ mod tests {
     #[tokio::test]
     async fn a_folder_that_was_there_before_stops_the_installation() {
         let d = Device::new();
-        // Empty, as an earlier installation that ended early leaves it: removed, and the installer can start.
+        check_free(&d.target).expect("nothing there");
+        // An empty one too: the agent did not make it in this run, so it stays, and the message says so.
         std::fs::create_dir(&d.target).expect("mkdir");
-        clear_empty(&d.target).expect("removed");
-        assert!(!exists(&d.target));
-        clear_empty(&d.target).expect("nothing there");
-        // With something in it: it stays, and the installer does not get to run on.
-        std::fs::create_dir(&d.target).expect("mkdir");
-        std::fs::write(d.target.join("notes.txt"), b"x").expect("write");
-        let e = clear_empty(&d.target).expect_err("in the way").to_string();
+        let e = check_free(&d.target).expect_err("in the way").to_string();
         assert!(e.contains("has no choco.exe") && e.contains("then try again"), "{e}");
+        assert!(exists(&d.target));
+        // The installer does not get to run on either.
+        std::fs::write(d.target.join("notes.txt"), b"x").expect("write");
         let e = run(&d.target, &d.work(), never, never, installer(&d, || {}, true)).await;
         let e = e.expect_err("stopped").to_string();
         assert!(
@@ -370,6 +404,112 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_dropped_installation_leaves_no_empty_folder() {
+        // The job ends at its time limit while the installer downloads.
+        let d = Device::new();
+        let made = |p: &Path| std::fs::create_dir(p);
+        let downloading = async {
+            std::fs::create_dir_all(d.work()).expect("work folder");
+            while !exists(&d.target) {
+                tokio::time::sleep(LOOK_EVERY).await;
+            }
+            std::fs::write(d.root.join("seen"), b"").expect("mark");
+            std::future::pending::<()>().await;
+        };
+        let work = d.work();
+        let run = run(&d.target, &work, made, passes, downloading);
+        assert!(tokio::time::timeout(STEP * 4, run).await.is_err());
+        assert!(d.root.join("seen").exists(), "the folder was there");
+        assert!(!exists(&d.target));
+    }
+
+    /// What a job does on a device without Chocolatey, with the installer's stand-in. Returns whether it had to wait.
+    async fn job(d: &Device, n: usize, download_works: bool) -> (Result<Option<PathBuf>, String>, bool) {
+        // Each run of the installer has its own temporary folder.
+        let work = work_folder(&d.temp.join(n.to_string()));
+        let choco = d.target.join("choco.exe");
+        let locate = || Ok(choco.is_file().then(|| choco.clone()));
+        let install = async {
+            check_free(&d.target).map_err(|e| e.to_string())?;
+            let installer = async {
+                std::fs::create_dir_all(&work).expect("work folder");
+                tokio::time::sleep(STEP * 2).await;
+                if !download_works {
+                    return 1;
+                }
+                // The setup makes the folder only when there is none.
+                if !exists(&d.target) {
+                    std::fs::write(d.root.join("open"), b"").expect("mark");
+                    std::fs::create_dir(&d.target).expect("installation folder");
+                }
+                std::fs::write(&choco, b"MZ").expect("choco.exe");
+                0
+            };
+            let made = |p: &Path| std::fs::create_dir(p);
+            match run(&d.target, &work, made, passes, installer).await {
+                Ok(0) => Ok(()),
+                Ok(code) => Err(format!("exit code {code}")),
+                Err(e) => Err(e.to_string()),
+            }
+        };
+        let waited = std::cell::Cell::new(false);
+        let found = find_or_install(locate, install, || waited.set(true)).await;
+        (found, waited.get())
+    }
+
+    /// Runs jobs on threads of their own, so they really work at the same time; the second starts a moment later, when
+    /// the first has made the folder and its installer is still downloading.
+    fn side_by_side(d: &Device, first_works: bool) -> [(Result<Option<PathBuf>, String>, bool); 2] {
+        let on_a_thread = |n: usize, works: bool| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+            runtime.block_on(async {
+                if n > 0 {
+                    while !exists(&d.target) {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                }
+                tokio::time::timeout(Duration::from_secs(30), job(d, n, works))
+                    .await
+                    .expect("no job waits forever")
+            })
+        };
+        std::thread::scope(|s| {
+            let first = s.spawn(|| on_a_thread(0, first_works));
+            let second = s.spawn(|| on_a_thread(1, true));
+            [first.join().expect("first"), second.join().expect("second")]
+        })
+    }
+
+    #[test]
+    fn two_jobs_at_the_same_time_install_it_once() {
+        let d = Device::new();
+        let choco = d.target.join("choco.exe");
+        let [first, second] = side_by_side(&d, true);
+        assert_eq!(first, (Ok(Some(choco.clone())), false));
+        assert_eq!(second, (Ok(Some(choco)), true), "the second waits and finds it");
+        assert!(
+            !d.root.join("open").exists(),
+            "the installer had to make the folder itself"
+        );
+        assert!(!d.temp.join("1").exists(), "the second started an installer");
+    }
+
+    #[test]
+    fn a_job_that_waited_for_one_that_failed_installs_it_itself() {
+        let d = Device::new();
+        let [first, second] = side_by_side(&d, false);
+        assert_eq!(first, (Err("exit code 1".to_string()), false));
+        assert_eq!(second, (Ok(Some(d.target.join("choco.exe"))), true));
+        assert!(
+            !d.root.join("open").exists(),
+            "the installer had to make the folder itself"
+        );
+    }
+
+    #[tokio::test]
     async fn a_folder_that_cannot_be_used_stops_the_installer() {
         let d = Device::new();
         let refused = |_: &Path| Err(io::Error::other("can be changed by a user"));
@@ -417,6 +557,8 @@ mod tests {
             make_closed(&d.target).expect_err("taken").kind(),
             io::ErrorKind::AlreadyExists
         );
+        // So that whoever runs the test may remove it.
+        platform::win::set_folder_rules(&d.target, "D:P(A;OICI;FA;;;WD)").expect("rules");
     }
 
     /// The same steps in a real process, started with the command the agent uses for the real installer.
@@ -450,5 +592,50 @@ mod tests {
         // Longer than it would have needed to go on.
         tokio::time::sleep(Duration::from_millis(2500)).await;
         assert!(!other.target.join("choco.exe").exists(), "the installer went on");
+    }
+    /// The folder appears while the installer's process is only being started.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_real_process_is_stopped_while_it_starts() {
+        use crate::proc::{self, CancelFlag};
+        // The script stays where it is: ending the process must be enough.
+        let command = |d: &Device| {
+            let script = d.root.join("stand-in.ps1");
+            std::fs::write(
+                &script,
+                "Set-Content -LiteralPath (Join-Path $env:TEMP 'went-on') -Value 'x'",
+            )
+            .expect("write");
+            let path = std::env::var("PATH").unwrap_or_default();
+            crate::choco::installer_command(&script, path, &d.temp, &d.target)
+        };
+        let (cancel, long) = (CancelFlag::new(), Duration::from_secs(120));
+        let devices: Vec<Device> = (0..8).map(|_| Device::new()).collect();
+        for d in &devices {
+            let mut quiet = |_: proc::Stream, _: &[u8]| {};
+            let process = proc::run(command(d), long, &cancel, &mut quiet);
+            let appears = async {
+                std::fs::create_dir(&d.target).expect("mkdir");
+                std::future::pending::<()>().await;
+            };
+            let installer = async {
+                tokio::select! {
+                    biased;
+                    _ = process => {}
+                    () = appears => {}
+                }
+            };
+            let result = run(&d.target, &d.work(), never, never, installer).await;
+            assert!(result.is_err(), "stopped as soon as the folder is seen");
+        }
+        // One that nobody stops, started after them, shows how long they would need. Then as long again.
+        let started = std::time::Instant::now();
+        let free = Device::new();
+        let mut quiet = |_: proc::Stream, _: &[u8]| {};
+        proc::run(command(&free), long, &cancel, &mut quiet).await.expect("run");
+        assert!(free.temp.join("went-on").exists(), "the stand-in works");
+        tokio::time::sleep(started.elapsed() + Duration::from_secs(1)).await;
+        let count = devices.iter().filter(|d| d.temp.join("went-on").exists()).count();
+        assert_eq!(count, 0, "of 8 installers, so many went on");
     }
 }

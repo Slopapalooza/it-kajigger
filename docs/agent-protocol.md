@@ -717,21 +717,32 @@ the agent does not install Chocolatey into an existing Chocolatey folder that fa
 (`Chocolatey will not be installed into <folder>: <reason>`). From agent 0.1.44 both also check every file and folder
 directly in the Chocolatey folder, each by its own owner and permissions: an item that was there before the folder was
 closed keeps its own. The agent does not change or remove such an item; an administrator has to look at it. Both messages
-end with what to do, for the item they name. An item that belongs to Chocolatey (`lib` after an installation by someone
-who is no longer an administrator, for example) is given back in a command prompt or PowerShell run as administrator:
+end with what to do about the item they name.
+
+Whoever could change the item may also have put something in it, so the administrator looks at the content first, not only
+at the name: `helpers` and `extensions` hold scripts that run as SYSTEM. An item that belongs to Chocolatey as a whole
+(`lib` after an installation by someone who is no longer an administrator, for example) is given back in a command prompt
+or PowerShell run as administrator:
 
 ```
-icacls "C:\ProgramData\chocolatey\lib" /setowner "*S-1-5-32-544" /T
-icacls "C:\ProgramData\chocolatey\lib" /reset /T
+icacls "C:\ProgramData\chocolatey\lib" /setowner "*S-1-5-32-544" /L
+icacls "C:\ProgramData\chocolatey\lib" /reset /L
 ```
 
-Anything else is removed. When the message names the Chocolatey folder itself, `/reset` would let every user add files to
-it, so the second command sets its rules instead; `/remove:g` takes away those of the account in the message:
+If in doubt, the item is removed and Chocolatey installed again. When the message names the Chocolatey folder itself,
+`/reset` leaves it with the rules of `%ProgramData%`, where every user may add files, so a third command follows at once
+and gives it the rules Chocolatey's setup would:
 
 ```
-icacls "C:\ProgramData\chocolatey" /setowner "*S-1-5-32-544" /T
-icacls "C:\ProgramData\chocolatey" /inheritance:r /remove:g "*<SID>" /grant:r "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX"
+icacls "C:\ProgramData\chocolatey" /setowner "*S-1-5-32-544" /L
+icacls "C:\ProgramData\chocolatey" /reset /L
+icacls "C:\ProgramData\chocolatey" /inheritance:r /grant:r "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" /L
 ```
+
+The commands also work when the account in the message was deleted. They change only the file or folder they name; what is inside follows where it inherits. Do not
+add `/T`: it goes through links to other folders and would change those too. What is deeper inside keeps its owner; when
+that is an account someone still uses, remove the item instead. On `logs`, `/reset` also takes away the right of users to
+write to Chocolatey's log.
 
 **The first installation of Chocolatey.** From agent 0.1.44 Chocolatey's folder is closed from the moment it exists:
 administrators and SYSTEM change it, users read it. Chocolatey's installer makes the folder first and closes it a moment
@@ -740,9 +751,11 @@ the installer runs. The installer gets a `TEMP` of its own, a new folder inside 
 work folder there, `chocolatey\chocoInstall`, after it looked for an existing installation and before it downloads
 Chocolatey. As soon as that work folder appears, the agent makes the installation folder in one step with its rules, and
 checks it. When something else made the installation folder by then, or the installer uses it without its work folder, the
-agent stops the installer and the job fails with `Chocolatey was not installed: <reason>`. A folder that is empty when the
-installer has ended, or that an earlier try left empty, is removed; one with files and no `choco.exe` stays, and the job
-fails and says so. The installation folder is the same as before, and an existing installation stays where it is.
+agent stops the installer with everything it started, and the job fails with `Chocolatey was not installed: <reason>`. The
+installer also ends when the agent does. The folder the agent made is removed again when the installer left it empty. Any
+other folder without a `choco.exe` stays, an empty one too, and the job fails and says that it is in the way. Jobs run side by
+side, but only one at a time looks for Chocolatey and installs it: a second one waits, then finds Chocolatey, or installs it
+itself when the first did not. The installation folder is the same as before, and an existing installation stays where it is.
 
 Chocolatey's own installer stops when any `choco`
 program is in `PATH` ("An existing Chocolatey installation was detected"), and another product may put its own copy of
