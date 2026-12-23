@@ -18,7 +18,7 @@ export type WhatsNewRelease = { version: string; items: WhatsNewItem[] };
 
 export const WHATS_NEW: WhatsNewRelease[] = [
   {
-    version: "0.1.26",
+    version: "0.1.27",
     items: [
       {
         title: "Configurations",
@@ -44,6 +44,73 @@ export const WHATS_NEW: WhatsNewRelease[] = [
         to: "/admin/policy-templates",
         link: "Open Policy templates",
         admin: true,
+      },
+    ],
+  },
+  {
+    version: "0.1.26",
+    items: [
+      {
+        title: "Update the agents soon after the server",
+        body: "Several fixes in this release work only once a device has agent 0.1.44: scripts that read custom fields, reinstalling without a question, a repair for Chocolatey's folder, and a Microsoft Defender that is switched off. Older agents go on as before.",
+        to: "/admin/agent-updates",
+        link: "Open Agent updates",
+        admin: true,
+      },
+      {
+        title: "Clients with two or more agreements: check past invoices",
+        body: "Hours that one of several agreements includes could lose their cover later and go on an automatic invoice. That no longer happens. Hours that are not billed yet are covered again where that is certain; the rest waits under Unbilled work, and the activity feed says how much for each client. Please look through past invoices of these clients for hours an agreement includes.",
+        to: "/unbilled",
+        link: "Open Unbilled work",
+        admin: true,
+      },
+      {
+        title: "Ending an agreement keeps the days that are paid for",
+        body: "When you set an agreement to Ended, the form fills in the last day that is invoiced, or today if that is later, and you can choose another. Labor up to that day stays covered. Agreements shows how many ended ones still have a later end date: open them and check the date.",
+        to: "/agreements",
+        link: "Open Agreements",
+        admin: true,
+      },
+      {
+        title: "Reinstalled computers wait for your decision",
+        body: "A computer that enrolls as a device you already have, and cannot prove that it is the same one, waits until you accept it, reject it, or add it as a separate device. The device's page shows what differs. Agents from 0.1.44 prove it by themselves, so update agents before you reinstall many of them. Run itkj-agent uninstall --forget before you make a disk image of a computer that had the agent.",
+        to: "/devices",
+        link: "Open Devices",
+      },
+      {
+        title: "Backup monitors follow each job",
+        body: "A monitor that takes several jobs now lists each one and is as healthy as its worst. A failed job keeps its alert until that job succeeds, so failures that another job's success used to cover can show up now. Open the monitor to give a job its own due time or to remove one that was renamed or retired. Scripts you installed for SQL Server on a named instance, or for Veeam Agent for Linux, may need the new version from the monitor's Setup tab.",
+        to: "/backups",
+        link: "Open Backups",
+      },
+      {
+        title: "Antivirus reports have an age",
+        body: "When a device stops reporting its antivirus, its pages say so instead of showing the last state as protected, and the Antivirus health condition raises an alert. Devices whose Defender was off before this update show as not known until their agent is updated.",
+        to: "/antivirus",
+        link: "Open Antivirus",
+      },
+      {
+        title: "Patch compliance counts only what is known",
+        body: "Security updates that Microsoft did not rate count as Important, and devices without a full search for updates in the last 30 days are listed as not known. Your percentage may be lower than before. When Windows Update or a package source does not answer, a device keeps its approvals and rejections, and its Patching tab says what happened.",
+        to: "/patching",
+        link: "Open Patching",
+      },
+      {
+        title: "Scripts read custom fields again",
+        body: "Scripts and script checks on devices with custom field values run again and get the values once the agent is updated. A secret field goes only to scripts that have its variable's name in their text. A check that could not run opens a minor alert with the reason instead of being judged.",
+        to: "/scripts",
+        link: "Open Scripts",
+      },
+      {
+        title: "NetBox 4.4.8 or later for a client's interfaces",
+        body: "A client's NetBox lists show only that client's records and no longer apply NetBox's saved filters. With a NetBox older than 4.4.8, a client's interfaces, ports, bays, inventory items, and virtual chassis are not shown until you update it, best to 4.5 or later. Test the connection to see whether yours is new enough.",
+        to: "/admin/netbox",
+        link: "Open NetBox integration",
+        admin: true,
+      },
+      {
+        title: "Remote sessions share the clipboard only with the window in front",
+        body: "With several sessions open, what you copy goes to the session you are working in, not to all of them. A copy from another program, such as a password manager, goes to each session you bring to the front, so select the right session first, then copy the password and go back to it. After you close a session you worked in, copy again for the next one. Install the new ITKJ Viewer to get this.",
       },
     ],
   },

@@ -56,7 +56,10 @@ the strongest match signal when linking them to the accounting system's records.
   accounting system and pick the company. (QuickBooks Online: turn on **Sandbox company** only for a sandbox.)
 - **QuickBooks Desktop:** choose **Make the password**, download the .qwc file, add it in the QuickBooks Web
   Connector on the bookkeeping PC (QuickBooks open with the company file), and enter the password. The server must be
-  reachable over HTTPS.
+  reachable over HTTPS. The first run records the company file, and later runs work only with that one.
+
+IT-Kajigger remembers the company its links and mappings belong to, also while disconnected. See
+[Changing to another company](#changing-to-another-company) when it changes.
 
 ## 2. Read the accounting system's lists
 
@@ -160,6 +163,28 @@ The Records tab lists what was sent and what did not go:
 - A total the accounting system computed differently (usually a tax mapping) is kept as a warning on the record.
 
 Every mapping change, link, and sync is in the audit log.
+
+## Changing to another company
+
+Customers, accounts, and items have other IDs in every company, so links and mappings made for one company point to the
+wrong records in another. When you connect another QuickBooks Online company or Xero organization, or the Web Connector
+runs with another QuickBooks Desktop company file open, nothing is sent to it. **Administration > Accounting** shows both
+companies and asks:
+
+- **Start with new links** connects the new company. The links, mappings, and the list of what was sent to the earlier
+  company are removed from IT-Kajigger (nothing changes in the accounting system); clients and vendors you skipped stay
+  skipped. Then go through steps 3 to 8 again. Take care with the **first date to send**: everything from that date on is
+  sent to the new company, so pick the day after the last invoice that is already in its books.
+- **Cancel** does not connect the new company. The connection you have goes on. With QuickBooks Desktop, open the
+  earlier company file again.
+- **It is the same company, keep the links** is offered for QuickBooks Desktop, where the file can have been moved or
+  renamed, and when the earlier company was disconnected before IT-Kajigger remembered it.
+
+QuickBooks Desktop gives no ID for a company, only the path of its file, so the page shows both full paths. The same file
+opened by another path (a mapped drive, a share, or from another PC) also asks: keep the links then. A copy of the file is
+another company: open the original again.
+
+Connecting the same company again, for example after its authorization ran out, keeps everything and asks nothing.
 
 ## Limits
 

@@ -96,6 +96,8 @@ const (
 	keyToken      = "accounting.token"
 	keyQBDPass    = "accounting.qbd_password"
 	qbdUser       = "kajigger"
+
+	passLock = 7342001 // the advisory lock a sync pass holds
 )
 
 func (s *Settings) syncFrom() string {
@@ -174,6 +176,7 @@ func Mount(pub, priv chi.Router, a *app.App) {
 		r.Post("/connect", httpx.H(m.connect))
 		r.Get("/callback", m.callback)
 		r.Post("/disconnect", httpx.H(m.disconnect))
+		r.Post("/company", httpx.H(m.decideCompany))
 		r.Post("/lists", httpx.H(m.refreshCatalog)) // the first version's name
 		r.Get("/catalog", httpx.H(m.catalogList))
 		r.Post("/catalog/refresh", httpx.H(m.refreshCatalog))
@@ -245,13 +248,13 @@ func (m *module) runPass(ctx context.Context) (Stats, error) {
 	}
 	defer conn.Release()
 	var got bool
-	if err := conn.QueryRow(ctx, `select pg_try_advisory_lock(7342001)`).Scan(&got); err != nil {
+	if err := conn.QueryRow(ctx, `select pg_try_advisory_lock($1)`, passLock).Scan(&got); err != nil {
 		return Stats{}, err
 	}
 	if !got {
 		return Stats{}, errBusy
 	}
-	defer conn.Exec(context.Background(), `select pg_advisory_unlock(7342001)`) //nolint:errcheck
+	defer conn.Exec(context.Background(), `select pg_advisory_unlock($1)`, passLock) //nolint:errcheck
 	r, cfg, err := m.remote(ctx)
 	if err != nil {
 		return Stats{}, err
@@ -427,6 +430,9 @@ func (m *module) remote(ctx context.Context) (remote, *Settings, error) {
 	if (cfg.Provider != "qbo" && cfg.Provider != "xero") || conn.TenantID == "" {
 		return nil, cfg, errNotConnected
 	}
+	if err := m.checkCompany(ctx, cfg.Provider, conn); err != nil {
+		return nil, cfg, err
+	}
 	c, err := m.httpClient(ctx, cfg)
 	if err != nil {
 		return nil, cfg, err
@@ -508,54 +514,73 @@ func (m *module) callback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	b, _ := json.Marshal(tok)
-	if err := m.a.SetSecret(ctx, keyToken, string(b)); err != nil {
-		back("The authorization could not be saved.")
-		return
-	}
-	conn, _ := loadConnection(ctx, m.a)
-	now := time.Now()
-	conn.ConnectedAt, conn.ConnectedBy, conn.LastError = &now, u.Name, ""
+	n := &newCompany{Provider: cfg.Provider, FoundAt: time.Now(), FoundBy: u.Name, token: string(b)}
 	client := &http.Client{Timeout: 30 * time.Second, Transport: &oauth2.Transport{Source: oauth2.StaticTokenSource(tok)}}
 	switch cfg.Provider {
 	case "qbo":
-		conn.TenantID = q.Get("realmId")
-		conn.Company, err = (&qbo{c: client, base: qboBase(cfg.Sandbox), realm: conn.TenantID, cfg: cfg}).company(ctx)
+		n.ID = q.Get("realmId")
+		n.Name, err = (&qbo{c: client, base: qboBase(cfg.Sandbox), realm: n.ID, cfg: cfg}).company(ctx)
 	case "xero":
-		conn.TenantID, conn.Company, err = xeroTenant(ctx, client)
+		n.ID, n.Name, err = xeroTenant(ctx, client)
 	}
-	if err != nil || conn.TenantID == "" {
+	if err != nil || n.ID == "" {
 		slog.Warn("accounting connect", "err", err)
-		back("Connected, but the company could not be read. Try Connect again.")
+		back("The company could not be read, so nothing changed. Try Connect again.")
 		return
 	}
-	if err := m.a.SetSetting(ctx, keyConnection, conn); err != nil {
+	waits, err := m.arrived(ctx, cfg, n)
+	if err != nil {
+		slog.Warn("accounting connect", "err", err)
+		var he *httpx.Error
+		if errors.As(err, &he) {
+			back("The connection was not saved: " + he.Message + ".")
+			return
+		}
 		back("The connection could not be saved.")
 		return
 	}
-	m.a.Audit(r, "connect", "accounting", cfg.Provider, 0, "Connected "+providerName(cfg.Provider)+": "+conn.Company)
-	if rm, _, err := m.remote(ctx); err == nil {
+	if waits {
+		http.Redirect(w, r, "/admin/accounting", http.StatusFound) // the page shows the company and asks
+		return
+	}
+	m.a.Audit(r, "connect", "accounting", cfg.Provider, 0, "Connected "+providerName(cfg.Provider)+": "+n.Name)
+	m.readLists(ctx)
+	back("")
+}
+
+// readLists reads the catalog of a company that was just connected.
+func (m *module) readLists(ctx context.Context) {
+	if rm, cfg, err := m.remote(ctx); err == nil {
 		if err := m.fetchCatalog(ctx, cfg.Provider, rm); err != nil {
 			slog.Warn("accounting catalog", "err", err)
 		}
 	}
-	back("")
 }
 
 func urlQueryEscape(s string) string {
 	return strings.NewReplacer("%", "%25", "&", "%26", "#", "%23", "+", "%2B", " ", "+", "?", "%3F", "=", "%3D").Replace(s)
 }
 
-// POST /accounting/disconnect forgets the authorization (the sync history stays).
+// POST /accounting/disconnect forgets the authorization (the sync history stays, with the company it belongs to).
 func (m *module) disconnect(w http.ResponseWriter, r *http.Request) error {
 	ctx := r.Context()
 	cfg, err := loadSettings(ctx, m.a)
 	if err != nil {
 		return err
 	}
+	conn, err := loadConnection(ctx, m.a)
+	if err != nil {
+		return err
+	}
+	if _, err := m.linkedCompany(ctx, cfg.Provider, conn); err != nil {
+		return err
+	}
 	if err := m.a.SetSecret(ctx, keyToken, ""); err != nil {
 		return err
 	}
-	conn, _ := loadConnection(ctx, m.a)
+	if err := m.forgetNewCompany(ctx); err != nil {
+		return err
+	}
 	conn.TenantID, conn.Company, conn.ConnectedAt, conn.ConnectedBy = "", "", nil, ""
 	if err := m.a.SetSetting(ctx, keyConnection, conn); err != nil {
 		return err
@@ -574,6 +599,14 @@ func (m *module) status(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	conn, err := loadConnection(ctx, m.a)
+	if err != nil {
+		return err
+	}
+	linked, err := m.linkedCompany(ctx, cfg.Provider, conn)
+	if err != nil {
+		return err
+	}
+	waiting, err := m.waitingCompany(ctx, cfg.Provider)
 	if err != nil {
 		return err
 	}
@@ -608,7 +641,7 @@ func (m *module) status(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	httpx.OK(w, map[string]any{
-		"settings": cfg, "connection": conn, "catalog": cat, "connected": m.isConnected(ctx, cfg, conn),
+		"settings": cfg, "connection": conn, "company": linked, "new_company": waiting, "catalog": cat, "connected": m.isConnected(ctx, cfg, conn),
 		"has_client_secret": secret != "", "has_qbd_password": qbdPass != "",
 		"redirect_url": m.redirectURL(), "qbwc_url": m.a.PublicURL() + "/api/v1/public/accounting/qbwc",
 		"counts": counts, "pending": pendingCount, "sync_from": cfg.syncFrom(),
@@ -618,18 +651,26 @@ func (m *module) status(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
-// PUT /accounting {settings..., client_secret}
+// PUT /accounting {settings..., client_secret, company_id}
 func (m *module) save(w http.ResponseWriter, r *http.Request) error {
 	ctx := r.Context()
 	var in struct {
 		Settings
 		ClientSecret *string `json:"client_secret"`
+		CompanyID    *string `json:"company_id"` // the company the page was loaded for
 	}
 	if err := httpx.Decode(r, &in); err != nil {
 		return err
 	}
 	old, err := loadSettings(ctx, m.a)
 	if err != nil {
+		return err
+	}
+	conn, err := loadConnection(ctx, m.a)
+	if err != nil {
+		return err
+	}
+	if err := m.checkPageCompany(ctx, old.Provider, conn, in.CompanyID); err != nil {
 		return err
 	}
 	s := in.Settings
@@ -651,9 +692,15 @@ func (m *module) save(w http.ResponseWriter, r *http.Request) error {
 		s.Map[k] = Ref{ID: strings.TrimSpace(ref.ID), Name: trunc(ref.Name, 500), Code: trunc(ref.Code, 50)}
 	}
 	if s.Provider != old.Provider || s.ClientID != old.ClientID || s.Sandbox != old.Sandbox {
-		// Another system or app: the old authorization, lists, and mappings no longer apply.
+		// Another system or app: the old authorization, lists, and mappings no longer apply. Links and records stay with
+		// their company, which the next connection is compared with.
+		if _, err := m.linkedCompany(ctx, old.Provider, conn); err != nil {
+			return err
+		}
+		if err := m.forgetNewCompany(ctx); err != nil {
+			return err
+		}
 		_ = m.a.SetSecret(ctx, keyToken, "")
-		conn, _ := loadConnection(ctx, m.a)
 		conn.TenantID, conn.Company, conn.ConnectedAt, conn.ConnectedBy, conn.LastError = "", "", nil, "", ""
 		_ = m.a.SetSetting(ctx, keyConnection, conn)
 		if s.Provider != old.Provider {

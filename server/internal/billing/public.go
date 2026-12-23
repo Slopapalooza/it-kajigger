@@ -5,11 +5,12 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/jackc/pgx/v5"
 	"github.com/stripe/stripe-go/v87"
 
 	"kajigger/internal/auth"
@@ -84,10 +85,21 @@ func (m *module) publicInvoice(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
+// checkToken refuses anything that cannot be a Stripe confirmation token.
+func checkToken(tokenID string) error {
+	if !strings.HasPrefix(tokenID, "ctoken_") || len(tokenID) > 200 {
+		return httpx.BadRequest("confirmation_token is required")
+	}
+	return nil
+}
+
 // tokenCharge prices a payment for the method held in a Stripe confirmation token.
 func (m *module) tokenCharge(r *http.Request, tokenID string) (*payable, *stripe.Client, *stripe.ConfirmationToken, charge, Settings, error) {
 	ctx := r.Context()
 	var zero charge
+	if err := checkToken(tokenID); err != nil {
+		return nil, nil, nil, zero, Settings{}, err
+	}
 	p, err := m.loadPayable(ctx, "i.public_key = $1", chi.URLParam(r, "key"))
 	if err != nil {
 		return nil, nil, nil, zero, Settings{}, err
@@ -96,16 +108,17 @@ func (m *module) tokenCharge(r *http.Request, tokenID string) (*payable, *stripe
 	if err != nil {
 		return nil, nil, nil, zero, s, err
 	}
-	// Bring any in-flight payment up to date first, so an abandoned attempt does not block a new one.
+	// Bring any in-flight payment up to date first, so an abandoned attempt does not block a new one, and record one whose
+	// answer was lost, so it is not made again.
 	m.syncPending(ctx, sc, p.ID)
+	if err := m.recordLost(ctx, sc, p); err != nil {
+		return nil, nil, nil, zero, s, err
+	}
 	if p, err = m.loadPayable(ctx, "i.id = $1", p.ID); err != nil {
 		return nil, nil, nil, zero, s, err
 	}
 	if err := m.checkPayable(ctx, p); err != nil {
 		return nil, nil, nil, zero, s, err
-	}
-	if !strings.HasPrefix(tokenID, "ctoken_") || len(tokenID) > 200 {
-		return nil, nil, nil, zero, s, httpx.BadRequest("confirmation_token is required")
 	}
 	ct, err := sc.V1ConfirmationTokens.Retrieve(ctx, tokenID, nil)
 	if err != nil {
@@ -155,14 +168,23 @@ func (m *module) publicPay(w http.ResponseWriter, r *http.Request) error {
 	if err := httpx.Decode(r, &in); err != nil {
 		return err
 	}
-	var invoiceID int64
-	if err := m.a.DB.QueryRow(r.Context(), `select id from invoices where public_key = $1`, chi.URLParam(r, "key")).Scan(&invoiceID); err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return httpx.NotFound("invoice")
-		}
+	// What can be refused without the lock is refused before it; tokenCharge checks again under the lock.
+	if err := checkToken(in.ConfirmationToken); err != nil {
 		return err
 	}
-	return m.withPaymentLock(r.Context(), invoiceID, func() error { return m.publicPayLocked(w, r, in.ConfirmationToken, in.ExpectedTotalCents, in.Save) })
+	p, err := m.loadPayable(r.Context(), "i.public_key = $1", chi.URLParam(r, "key"))
+	if err != nil {
+		return err
+	}
+	if err := p.open(); err != nil {
+		return err
+	}
+	if _, _, err := m.stripeClient(r.Context()); err != nil {
+		return err
+	}
+	return m.withPaymentLock(r.Context(), p.ID, func(ctx context.Context) error {
+		return m.publicPayLocked(w, r.WithContext(ctx), in.ConfirmationToken, in.ExpectedTotalCents, in.Save)
+	})
 }
 
 func (m *module) publicPayLocked(w http.ResponseWriter, r *http.Request, token string, expectedTotal int64, wantSave bool) error {
@@ -222,6 +244,42 @@ func (m *module) publicPayLocked(w http.ResponseWriter, r *http.Request, token s
 		}
 	}
 	httpx.OK(w, out)
+	return nil
+}
+
+// recordLost records payments of an invoice that Stripe made and this server does not know, because the server stopped or
+// the connection broke before Stripe's answer arrived. The webhook does the same, but it can be late or not set up.
+func (m *module) recordLost(ctx context.Context, sc *stripe.Client, p *payable) error {
+	if p.CustomerID == nil || *p.CustomerID == "" {
+		return nil // every online payment has a customer, stored before it is made
+	}
+	var since time.Time
+	var known []string
+	if err := m.a.DB.QueryRow(ctx, `select i.created_at, (select coalesce(array_agg(y.stripe_payment_intent_id), '{}') from payments y
+			where y.invoice_id = i.id and y.stripe_payment_intent_id is not null) from invoices i where i.id = $1`, p.ID).Scan(&since, &known); err != nil {
+		return err
+	}
+	// Not older than the invoice (the two clocks can differ a little): after a backup is restored, invoice IDs are given again.
+	params := &stripe.PaymentIntentListParams{Customer: p.CustomerID, CreatedRange: &stripe.RangeQueryParams{GreaterThanOrEqual: since.Add(-10 * time.Minute).Unix()}}
+	params.Limit = stripe.Int64(100)
+	params.AddExpand("data.latest_charge")
+	for pi, err := range sc.V1PaymentIntents.List(ctx, params).All(ctx) {
+		if err != nil {
+			return &httpx.Error{Status: http.StatusBadGateway, Message: stripeMessage(err)}
+		}
+		if pi.Metadata["kajigger_invoice_id"] != strconv.FormatInt(p.ID, 10) || slices.Contains(known, pi.ID) ||
+			(pi.Status != stripe.PaymentIntentStatusSucceeded && pi.Status != stripe.PaymentIntentStatusProcessing) {
+			continue
+		}
+		if err := m.applyIntent(ctx, pi); err != nil {
+			return err
+		}
+		if pi.LatestCharge != nil && pi.LatestCharge.AmountRefunded > 0 {
+			if err := m.applyRefundTotal(ctx, pi.ID, pi.LatestCharge.AmountRefunded); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
 }
 

@@ -96,7 +96,9 @@ func (f *moneyFixture) call(h func(http.ResponseWriter, *http.Request) error, id
 	r := httptest.NewRequest("POST", "/", rd)
 	r.Header.Set("Content-Type", "application/json")
 	rctx := chi.NewRouteContext()
-	rctx.URLParams.Add("id", strconv.FormatInt(id, 10))
+	if id != 0 { // 0: a new record
+		rctx.URLParams.Add("id", strconv.FormatInt(id, 10))
+	}
 	r = r.WithContext(context.WithValue(auth.WithUser(f.ctx, f.user), chi.RouteCtxKey, rctx))
 	w := httptest.NewRecorder()
 	if err := h(w, r); err != nil {

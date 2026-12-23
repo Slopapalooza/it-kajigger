@@ -95,7 +95,7 @@ export function DeviceBadges({ d, compact }: { d: Device; compact?: boolean }) {
       <LockdownBadge desired={d.isolation_desired} actual={d.isolation_actual} reason={d.isolation_reason} />
       {d.active_threats > 0 && <IconBadge tone="red" icon={ShieldAlert} tip="Active threats reported by antivirus">{d.active_threats} {d.active_threats === 1 ? "threat" : "threats"}</IconBadge>}
       {d.approval === "pending" && <IconBadge tone="purple" icon={UserCheck} tip="The agent stays dormant until a technician approves this device">Pending approval</IconBadge>}
-      {!!d.claims_waiting && <IconBadge tone="purple" icon={UserCheck} tip="A computer enrolled as this device without proving it. Accept or reject it on the device's page.">Computer to confirm</IconBadge>}
+      {!!d.claims_waiting && <IconBadge tone="purple" icon={UserCheck} tip="A computer enrolled as this device without proving it. Accept or reject it on the device's page.">To confirm</IconBadge>}
       {d.approval === "rejected" && <IconBadge tone="gray" icon={XCircle}>Rejected</IconBadge>}
       {d.reboot_pending && <IconBadge tone="yellow" icon={RotateCw} tip="Windows is waiting for a restart">{compact ? "Restart" : "Restart pending"}</IconBadge>}
       {d.in_maintenance && (
