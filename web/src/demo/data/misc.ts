@@ -50,6 +50,7 @@ const tasks = [
 
 const reportCatalog = [
   { key: "devices", title: "Device health", description: "Devices, health, patch compliance, and open alerts.", category: "Devices", groups: [{ value: "client", label: "Client" }, { value: "os", label: "Operating system" }, { value: "role", label: "Role" }], dated: false, needs_client: false },
+  { key: "compliance", title: "Security compliance", description: "Whether each device meets the security requirements: encryption, firewall, antivirus, updates, Windows version, and configurations. For audits and cyber insurance.", category: "Devices", groups: [{ value: "device", label: "Device" }, { value: "client", label: "Client" }, { value: "check", label: "Requirement" }], dated: false, needs_client: false },
   { key: "tickets", title: "Service desk", description: "Tickets opened and resolved, and how many are still open.", category: "Service desk", groups: [{ value: "client", label: "Client" }, { value: "priority", label: "Priority" }], dated: true, needs_client: false },
 ];
 

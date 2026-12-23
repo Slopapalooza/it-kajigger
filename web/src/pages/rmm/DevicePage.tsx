@@ -12,9 +12,11 @@ import { JobDrawer, RunScriptDialog } from "@/components/jobs";
 import { Badge, Button, Checkbox, EmptyState, ErrorNote, HelpTip, Loading, Menu, MetaList, Modal, PageHeader, useFeedback, type MenuItem } from "@/components/ui";
 import { api, ApiError, errorMessage } from "@/lib/api";
 import { useCan, useInvalidate, useScope } from "@/lib/scope";
+import { useDeviceConfigurations } from "@/lib/configurations";
 import AdminAccessTab from "@/pages/jit/DeviceTab";
 import { actionLabel, deviceAction } from "./actions";
 import ActivityTab from "./device/Activity";
+import ConfigurationsTab from "./device/Configurations";
 import AntivirusTab from "./device/Antivirus";
 import { DeviceContext, type DeviceOps } from "./device/context";
 import DetailsTab from "./device/Details";
@@ -41,7 +43,7 @@ const HEALTH_HELP = (
   </>
 );
 
-const TABS = ["overview", "details", "software", "patches", "antivirus", "encryption", "admin-access", "jobs", "activity", "settings"] as const;
+const TABS = ["overview", "details", "software", "patches", "antivirus", "encryption", "configurations", "admin-access", "jobs", "activity", "settings"] as const;
 
 function DeleteDeviceDialog({ device, open, onClose }: { device: DeviceDetail; open: boolean; onClose: () => void }) {
   const scope = useScope();
@@ -118,6 +120,11 @@ export default function DevicePage() {
     refetchInterval: 10_000,
     enabled: Number.isFinite(id),
   });
+  // The Configurations tab's count; the tab itself reads the same query.
+  const windows = device?.os_family === "windows";
+  const configs = useDeviceConfigurations(id, Number.isFinite(id) && windows);
+  const configCount = configs.data?.items?.length ?? 0;
+  const configFailed = (configs.data?.items ?? []).filter((c) => c.state === "failed").length;
 
   const ops = useMemo<DeviceOps | null>(() => {
     if (!device) return null;
@@ -313,6 +320,7 @@ export default function DevicePage() {
           { id: "patches", label: "Patching", count: patchCount, alert: device.patches_failed > 0 },
           { id: "antivirus", label: "Antivirus", count: device.active_threats, alert: true },
           { id: "encryption", label: "Encryption" },
+          ...(windows ? [{ id: "configurations", label: "Configurations", count: configFailed || configCount, alert: configFailed > 0 }] : []),
           ...(canJit ? [{ id: "admin-access", label: "Admin access" }] : []),
           { id: "jobs", label: "Jobs", count: device.jobs_active },
           { id: "activity", label: "Activity" },
@@ -323,6 +331,7 @@ export default function DevicePage() {
       {tab === "overview" && <OverviewTab />}
       {tab === "details" && <DetailsTab />}
       {tab === "encryption" && <EncryptionTab />}
+      {tab === "configurations" && <ConfigurationsTab />}
       {tab === "admin-access" && canJit && <AdminAccessTab />}
       {tab === "software" && <SoftwareTab />}
       {tab === "patches" && <PatchesTab />}

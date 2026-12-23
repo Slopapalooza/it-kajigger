@@ -79,17 +79,21 @@ pub fn http_client() -> Result<reqwest::Client> {
 /// As [`http_client`], reaching a host at its `known` addresses without looking its name up. Only the lookup is
 /// replaced: the TLS certificate must still be valid for the name.
 pub fn http_client_knowing(known: KnownAddresses) -> Result<reqwest::Client> {
-    let tls = (*tls_config()?).clone();
-    reqwest::Client::builder()
-        .use_preconfigured_tls(tls)
-        .user_agent(USER_AGENT)
+    client_builder(known)?
         .connect_timeout(Duration::from_secs(20))
         .timeout(Duration::from_secs(120))
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
-        .dns_resolver(Arc::new(Lookup(known)))
         .build()
         .context("could not build the HTTP client")
+}
+
+/// What every HTTP client of the agent has in common, without the time limits.
+pub fn client_builder(known: KnownAddresses) -> Result<reqwest::ClientBuilder> {
+    Ok(reqwest::Client::builder()
+        .use_preconfigured_tls((*tls_config()?).clone())
+        .user_agent(USER_AGENT)
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .dns_resolver(Arc::new(Lookup(known))))
 }
 
 /// Reads at most `limit` bytes of a response body.

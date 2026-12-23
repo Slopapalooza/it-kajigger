@@ -198,7 +198,8 @@ mod win {
         GetLastError, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER, SYSTEMTIME,
     };
     use windows_sys::Win32::Graphics::Printing::{
-        ClosePrinter, EnumJobsW, EnumPrintersW, GetDefaultPrinterW, GetJobW, OpenPrinterW, SetJobW, JOB_CONTROL_DELETE,
+        ClosePrinter, EnumJobsW, EnumPrintersW, GetDefaultPrinterW, GetJobW, OpenPrinterW, SetDefaultPrinterW, SetJobW,
+        JOB_CONTROL_DELETE,
         JOB_CONTROL_PAUSE, JOB_CONTROL_RESTART, JOB_CONTROL_RESUME, JOB_INFO_2W, PRINTER_DEFAULTSW, PRINTER_HANDLE,
         PRINTER_INFO_2W,
     };
@@ -334,6 +335,16 @@ mod win {
         }
         let end = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
         Some(String::from_utf16_lossy(&buffer[..end])).filter(|s| !s.is_empty())
+    }
+
+    /// Makes a printer the calling user's default (protocol section 16.24).
+    pub fn set_default_printer(name: &str) -> Result<(), String> {
+        let w = wide(name);
+        // SAFETY: a NUL-terminated name.
+        if unsafe { SetDefaultPrinterW(w.as_ptr()) } == 0 {
+            return Err(format!("Windows did not make {name} the default printer ({})", std::io::Error::last_os_error()));
+        }
+        Ok(())
     }
 
     fn job_from(j: &JOB_INFO_2W) -> Job {

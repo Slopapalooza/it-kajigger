@@ -34,6 +34,8 @@ type module struct {
 	supportLimits supportLimiter
 	// sealer signs ITKJ Remote Support again when the support address changes (remote_support_seal.go).
 	sealer supportSealer
+	// bitlocker is what the sweep of bitlocker parts remembers between passes (configurations_bitlocker.go).
+	bitlocker bitlockerSweep
 }
 
 var (
@@ -60,12 +62,16 @@ func Mount(pub, priv chi.Router, a *app.App) {
 			defer cancel()
 			m.sealStoredScriptSecrets(ctx)
 		}()
+		go m.loadPolicyTemplates()
 	}
 	admin := priv.With(auth.RequireAdmin)
 	h := httpx.H
 
 	admin.Delete("/rmm/recovery-keys/{id}", h(m.deleteRecoveryKey))
+	admin.Delete("/rmm/devices/{id}/admin-passwords/{pid}", h(m.deleteAdminPassword))
+	admin.Delete("/rmm/admin-passwords/{pid}", h(m.deleteAdminPassword))
 	m.mountRestoreRoutes(admin)
+	admin.Put("/rmm/compliance/settings", h(m.putComplianceSettings))
 	admin.Put("/rmm/choco/business", h(m.putChocoBusiness))
 	admin.Put("/rmm/choco/business/license", h(m.putChocoLicense))
 	admin.Delete("/rmm/choco/business/license", h(m.deleteChocoLicense))
@@ -126,6 +132,19 @@ func Mount(pub, priv chi.Router, a *app.App) {
 		r.Route("/library", m.mountLibrary)
 		r.Get("/devices/{id}/library", h(m.deviceLibrary))
 		r.Get("/it-folder", h(m.getITFolder))
+
+		// Configurations (configurations.go, configurations_agent.go, configurations_devices.go)
+		r.With(m.withPolicyCatalog).Route("/configurations", m.mountConfigurations)
+		r.Route("/policy-templates", m.mountPolicyTemplates)
+		r.Get("/configuration-templates", h(m.listConfigurationTemplates))
+		r.Get("/compliance/summary", h(m.complianceSummary))
+		r.Get("/compliance/devices", h(m.complianceDevices))
+		r.Get("/compliance/settings", h(m.getComplianceSettings))
+		r.Get("/devices/{id}/compliance", h(m.deviceCompliance))
+		r.Put("/devices/{id}/compliance/{check}/exception", h(m.putComplianceException))
+		r.Delete("/devices/{id}/compliance/{check}/exception", h(m.deleteComplianceException))
+		r.Get("/devices/{id}/configurations", h(m.deviceConfigurations))
+		m.mountAdminPasswords(r)
 
 		// Policies
 		r.Get("/policies", h(m.listPolicies))

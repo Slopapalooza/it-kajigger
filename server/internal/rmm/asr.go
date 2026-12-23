@@ -111,7 +111,8 @@ func (m *module) listASRRules(w http.ResponseWriter, r *http.Request) error {
 }
 
 // allowedOverrideSections are the policy sections a device may override on its own.
-var allowedOverrideSections = map[string]bool{"antivirus": true, "lockdown": true, "tray": true, "agent": true, "patching": true, "third_party": true, "agent_update": true}
+var allowedOverrideSections = map[string]bool{"antivirus": true, "lockdown": true, "tray": true, "agent": true, "patching": true, "third_party": true, "agent_update": true,
+	"configurations": true}
 
 // validateOverrides checks a device's policy_overrides document.
 func (m *module) validateOverrides(o map[string]any) error {

@@ -201,6 +201,122 @@ func (m *module) latestBitlockerJob(ctx context.Context, deviceID int64) (map[st
 	return row, err
 }
 
+// bitlockerRequest asks for BitLocker on a device's Windows drive.
+type bitlockerRequest struct {
+	MountPoint       string
+	EncryptionMethod string
+	UsedSpaceOnly    *bool
+	HardwareTest     bool
+	// Auto: a configuration asks (agent protocol 16.40), not a technician. What group policy on the device decides then
+	// wins over the choices, instead of being refused.
+	Auto      bool
+	SourceRef string // the configuration, for an automatic start
+	UserID    int64
+}
+
+// startBitLocker checks that BitLocker can be turned on for the device's Windows drive and queues the job. summary says
+// what was started, for the audit log and the device's activity.
+func (m *module) startBitLocker(ctx context.Context, dev *deviceBrief, in bitlockerRequest) (jobID int64, summary string, err error) {
+	id := dev.ID
+	doc, err := m.storedEncryption(ctx, id)
+	if err != nil {
+		return 0, "", err
+	}
+	ready := doc.Readiness
+	if ready == nil {
+		return 0, "", httpx.Conflict("the device has not reported whether BitLocker can be turned on; update its agent or refresh its inventory")
+	}
+	mount := strings.ToUpper(strings.TrimSpace(in.MountPoint))
+	if mount == "" {
+		mount = ready.MountPoint
+	}
+	if !driveRe.MatchString(mount) {
+		return 0, "", httpx.BadRequest("mount_point must be a drive such as C:")
+	}
+	if mount != ready.MountPoint {
+		return 0, "", httpx.BadRequest("BitLocker can only be turned on here for the Windows drive (" + ready.MountPoint + ")")
+	}
+	if !ready.Ready {
+		if f := firstFailure(ready.Checks); f != nil {
+			return 0, "", httpx.Conflict("BitLocker cannot be turned on: " + f.Label + ": " + f.Detail)
+		}
+		return 0, "", httpx.Conflict("BitLocker cannot be turned on for " + mount + " (" + strings.ReplaceAll(ready.State, "_", " ") + ")")
+	}
+	checks, err := m.bitlockerServerChecks(ctx, id)
+	if err != nil {
+		return 0, "", err
+	}
+	if f := firstFailure(checks); f != nil {
+		return 0, "", httpx.Conflict(f.Detail + " " + f.Fix)
+	}
+
+	method := strings.TrimSpace(in.EncryptionMethod)
+	usedSpaceOnly := true
+	pre, preEncrypted := encryptedByWindows(doc.Volumes, mount)
+	if preEncrypted {
+		// Windows encrypted the drive already and waits for a protector ("waiting for activation"). Turning BitLocker
+		// on only protects it: the drive keeps its method, nothing is encrypted again, and Windows runs no hardware
+		// test. The choices in the request do not apply.
+		method, usedSpaceOnly, in.HardwareTest = "XtsAes128", false, false
+		if _, ok := bitlockerMethods[pre.Method]; ok {
+			method = pre.Method
+		}
+	} else {
+		if in.Auto && ready.PolicyMethod != "" {
+			method = ready.PolicyMethod
+		}
+		if in.Auto && ready.PolicyUsedSpaceOnly != nil {
+			in.UsedSpaceOnly = ready.PolicyUsedSpaceOnly
+		}
+		if method == "" {
+			method = nonEmpty(ready.PolicyMethod, "XtsAes128")
+		}
+		if _, ok := bitlockerMethods[method]; !ok {
+			return 0, "", httpx.BadRequest("encryption_method must be XtsAes128, XtsAes256, Aes128, or Aes256")
+		}
+		if ready.PolicyMethod != "" && method != ready.PolicyMethod {
+			return 0, "", httpx.BadRequest("group policy on the device requires " + bitlockerMethods[ready.PolicyMethod])
+		}
+		if ready.PolicyUsedSpaceOnly != nil {
+			usedSpaceOnly = *ready.PolicyUsedSpaceOnly
+		}
+		if in.UsedSpaceOnly != nil {
+			if ready.PolicyUsedSpaceOnly != nil && *in.UsedSpaceOnly != *ready.PolicyUsedSpaceOnly {
+				return 0, "", httpx.BadRequest("group policy on the device decides whether only used space is encrypted")
+			}
+			usedSpaceOnly = *in.UsedSpaceOnly
+		}
+	}
+
+	spec := jobSpec{DeviceID: id, Kind: bitlockerJobKind, Name: "Turn on BitLocker (" + mount + ")",
+		Payload:   map[string]any{"mount_point": mount, "encryption_method": method, "used_space_only": usedSpaceOnly, "hardware_test": in.HardwareTest},
+		CreatedBy: in.UserID, Timeout: 600, ExpiresIn: 15 * time.Minute}
+	if in.Auto {
+		spec.Source, spec.SourceRef = "policy", in.SourceRef
+	}
+	jobID, err = m.createJob(ctx, spec)
+	var pg *pgconn.PgError
+	if errors.As(err, &pg) && pg.Code == "23505" {
+		return 0, "", httpx.Conflict("BitLocker is already being turned on for this device")
+	}
+	if err != nil {
+		return 0, "", err
+	}
+	if preEncrypted {
+		return jobID, fmt.Sprintf("Started turning on BitLocker for %s on %s (Windows had already encrypted it with %s)", mount, dev.Name,
+			nonEmpty(bitlockerMethods[pre.Method], pre.Method)), nil
+	}
+	space := "used space only"
+	if !usedSpaceOnly {
+		space = "full drive"
+	}
+	summary = fmt.Sprintf("Started turning on BitLocker for %s on %s (%s, %s)", mount, dev.Name, bitlockerMethods[method], space)
+	if in.HardwareTest {
+		summary += ", after a hardware test at the next restart"
+	}
+	return jobID, summary, nil
+}
+
 // POST /rmm/devices/{id}/bitlocker: turn BitLocker on for the Windows drive.
 // Body: { mount_point: "C:", encryption_method: "XtsAes128", used_space_only: true, hardware_test: false }.
 func (m *module) enableBitLocker(w http.ResponseWriter, r *http.Request) error {
@@ -222,96 +338,14 @@ func (m *module) enableBitLocker(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	doc, err := m.storedEncryption(ctx, id)
+	uid := auth.From(ctx).ID
+	jobID, summary, err := m.startBitLocker(ctx, dev, bitlockerRequest{MountPoint: in.MountPoint, EncryptionMethod: in.EncryptionMethod,
+		UsedSpaceOnly: in.UsedSpaceOnly, HardwareTest: in.HardwareTest, UserID: uid})
 	if err != nil {
 		return err
-	}
-	ready := doc.Readiness
-	if ready == nil {
-		return httpx.Conflict("the device has not reported whether BitLocker can be turned on; update its agent or refresh its inventory")
-	}
-	mount := strings.ToUpper(strings.TrimSpace(in.MountPoint))
-	if mount == "" {
-		mount = ready.MountPoint
-	}
-	if !driveRe.MatchString(mount) {
-		return httpx.BadRequest("mount_point must be a drive such as C:")
-	}
-	if mount != ready.MountPoint {
-		return httpx.BadRequest("BitLocker can only be turned on here for the Windows drive (" + ready.MountPoint + ")")
-	}
-	if !ready.Ready {
-		if f := firstFailure(ready.Checks); f != nil {
-			return httpx.Conflict("BitLocker cannot be turned on: " + f.Label + ": " + f.Detail)
-		}
-		return httpx.Conflict("BitLocker cannot be turned on for " + mount + " (" + strings.ReplaceAll(ready.State, "_", " ") + ")")
-	}
-	checks, err := m.bitlockerServerChecks(ctx, id)
-	if err != nil {
-		return err
-	}
-	if f := firstFailure(checks); f != nil {
-		return httpx.Conflict(f.Detail + " " + f.Fix)
-	}
-
-	method := strings.TrimSpace(in.EncryptionMethod)
-	usedSpaceOnly := true
-	pre, preEncrypted := encryptedByWindows(doc.Volumes, mount)
-	if preEncrypted {
-		// Windows encrypted the drive already and waits for a protector ("waiting for activation"). Turning BitLocker
-		// on only protects it: the drive keeps its method, nothing is encrypted again, and Windows runs no hardware
-		// test. The choices in the request do not apply.
-		method, usedSpaceOnly, in.HardwareTest = "XtsAes128", false, false
-		if _, ok := bitlockerMethods[pre.Method]; ok {
-			method = pre.Method
-		}
-	} else {
-		if method == "" {
-			method = nonEmpty(ready.PolicyMethod, "XtsAes128")
-		}
-		if _, ok := bitlockerMethods[method]; !ok {
-			return httpx.BadRequest("encryption_method must be XtsAes128, XtsAes256, Aes128, or Aes256")
-		}
-		if ready.PolicyMethod != "" && method != ready.PolicyMethod {
-			return httpx.BadRequest("group policy on the device requires " + bitlockerMethods[ready.PolicyMethod])
-		}
-		if ready.PolicyUsedSpaceOnly != nil {
-			usedSpaceOnly = *ready.PolicyUsedSpaceOnly
-		}
-		if in.UsedSpaceOnly != nil {
-			if ready.PolicyUsedSpaceOnly != nil && *in.UsedSpaceOnly != *ready.PolicyUsedSpaceOnly {
-				return httpx.BadRequest("group policy on the device decides whether only used space is encrypted")
-			}
-			usedSpaceOnly = *in.UsedSpaceOnly
-		}
-	}
-
-	jobID, err := m.createJob(ctx, jobSpec{DeviceID: id, Kind: bitlockerJobKind, Name: "Turn on BitLocker (" + mount + ")",
-		Payload:   map[string]any{"mount_point": mount, "encryption_method": method, "used_space_only": usedSpaceOnly, "hardware_test": in.HardwareTest},
-		CreatedBy: auth.From(ctx).ID, Timeout: 600, ExpiresIn: 15 * time.Minute})
-	var pg *pgconn.PgError
-	if errors.As(err, &pg) && pg.Code == "23505" {
-		return httpx.Conflict("BitLocker is already being turned on for this device")
-	}
-	if err != nil {
-		return err
-	}
-	var summary string
-	if preEncrypted {
-		summary = fmt.Sprintf("Started turning on BitLocker for %s on %s (Windows had already encrypted it with %s)", mount, dev.Name,
-			nonEmpty(bitlockerMethods[pre.Method], pre.Method))
-	} else {
-		space := "used space only"
-		if !usedSpaceOnly {
-			space = "full drive"
-		}
-		summary = fmt.Sprintf("Started turning on BitLocker for %s on %s (%s, %s)", mount, dev.Name, bitlockerMethods[method], space)
-		if in.HardwareTest {
-			summary += ", after a hardware test at the next restart"
-		}
 	}
 	m.a.Audit(r, "bitlocker_enable", "device", id, dev.ClientID, summary)
-	m.a.LogActivity(ctx, app.Activity{ClientID: dev.ClientID, DeviceID: id, UserID: auth.From(ctx).ID, Kind: "device.bitlocker_enable",
+	m.a.LogActivity(ctx, app.Activity{ClientID: dev.ClientID, DeviceID: id, UserID: uid, Kind: "device.bitlocker_enable",
 		Severity: "info", Message: summary, Data: map[string]any{"job_id": jobID}})
 	httpx.JSON(w, http.StatusCreated, map[string]any{"job_id": jobID, "online": m.hub.online(id)})
 	return nil

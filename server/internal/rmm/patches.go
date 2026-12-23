@@ -18,6 +18,7 @@ import (
 	"kajigger/internal/app"
 	"kajigger/internal/auth"
 	"kajigger/internal/httpx"
+	"kajigger/internal/patching"
 )
 
 type missingPatch struct {
@@ -306,6 +307,9 @@ func (m *module) ingestPatches(ctx context.Context, deviceID int64, data json.Ra
 			notFound = in.Scans.Software.notFound()
 		}
 		if osComplete {
+			if err := passOnMissingSince(ctx, tx, deviceID, osIDs); err != nil {
+				return err
+			}
 			if err := closeUnlistedPatches(ctx, tx, deviceID, "os", osIDs, nil); err != nil {
 				return err
 			}
@@ -351,6 +355,36 @@ func nullBytes(b []byte) *string {
 	}
 	s := string(b)
 	return &s
+}
+
+// passOnMissingSince lets an update that replaced another count as missing since the device first lacked the replaced
+// one. Windows Update lists only the newest monthly update, under a new id each time, so a device that never installs any
+// would otherwise start over every month. An update was replaced when a complete search no longer lists it and the device
+// did not say that it was installed. Its successor has the same title apart from numbers and dates; when no listed
+// update has, the critical and important ones that are new in this report take over the date. Runs before
+// closeUnlistedPatches, in the transaction that stored the report.
+//
+// Between two monthly updates Windows can list an optional preview in place of the first. Previews have no rating and do
+// not count as missing, but one that replaced a counted update keeps its date (missing_since is before detected_at) and
+// passes it on, also when a policy blocks optional updates. So "preview" does not count in the title either.
+func passOnMissingSince(ctx context.Context, tx pgx.Tx, deviceID int64, listed []string) error {
+	const (
+		words = `regexp_replace(lower(p.title), 'preview|[^[:alpha:]]', '', 'g')`
+		rated = `p.rated_severity in ('critical', 'important')`
+	)
+	_, err := tx.Exec(ctx, `with gone as (
+			select p.missing_since, `+words+` as words from device_patches p
+			where p.device_id = $1 and p.kind = 'os' and not (p.update_id = any($2)) and (`+patching.MissingSQL("p")+`
+				or (p.status <> 'installed' and p.missing_since < p.detected_at and not `+rated+`))),
+		here as (
+			select p.id, p.detected_at = now() and `+rated+` as new, `+words+` as words from device_patches p
+			where p.device_id = $1 and p.kind = 'os' and p.update_id = any($2))
+		update device_patches p set missing_since = s.since
+		from (select h.id, min(g.missing_since) as since from here h join gone g
+				on g.words = h.words or (h.new and not exists (select 1 from here x where x.words = g.words))
+			group by h.id) s
+		where p.id = s.id and s.since < p.missing_since`, deviceID, listed)
+	return err
 }
 
 // closeUnlistedPatches ends the tracking of a kind's updates that a complete search no longer lists: approved and

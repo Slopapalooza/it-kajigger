@@ -103,6 +103,39 @@ pub const CAPABILITIES: &[&str] = &[
     "choco_business",
     "file_library",
     "script_fields",
+    crate::configs::CAPABILITY,
+    crate::configs::CAPABILITY_WIFI,
+    crate::configs::CAPABILITY_BROWSER,
+    crate::configs::CAPABILITY_TASKBAR,
+    crate::configs::CAPABILITIES_STAGE2[0],
+    crate::configs::CAPABILITIES_STAGE2[1],
+    crate::configs::CAPABILITIES_STAGE2[2],
+    crate::configs::CAPABILITIES_STAGE2[3],
+    crate::configs::CAPABILITIES_STAGE2[4],
+    crate::configs::CAPABILITIES_STAGE2[5],
+    crate::configs::CAPABILITIES_STAGE2[6],
+    crate::configs::CAPABILITIES_STAGE2[7],
+    crate::configs::CAPABILITIES_STAGE2[8],
+    crate::configs::CAPABILITIES_STAGE2[9],
+    crate::configs::CAPABILITIES_STAGE2[10],
+    crate::configs::CAPABILITIES_STAGE2[11],
+    crate::configs::CAPABILITIES_STAGE3[0],
+    crate::configs::CAPABILITIES_STAGE3[1],
+    crate::configs::CAPABILITIES_STAGE3[2],
+    crate::configs::CAPABILITIES_STAGE3[3],
+    crate::configs::CAPABILITIES_STAGE3[4],
+    crate::configs::CAPABILITIES_STAGE3[5],
+    crate::configs::CAPABILITIES_STAGE3[6],
+    crate::configs::CAPABILITIES_STAGE3[7],
+    crate::configs::CAPABILITIES_STAGE3[8],
+    crate::configs::CAPABILITIES_STAGE3[9],
+    crate::configs::CAPABILITIES_STAGE3[10],
+    crate::configs::CAPABILITIES_STAGE3[11],
+    crate::configs::CAPABILITIES_STAGE3[12],
+    crate::configs::CAPABILITY_FIREFOX,
+    crate::configs::CAPABILITY_FIREWALL_PROFILES,
+    crate::configs::CAPABILITY_REPORT,
+    "bitlocker_resume",
 ];
 
 /// Announced in `hello` besides [`CAPABILITIES`] when the agent can relay to the JIT module's broker
@@ -264,6 +297,13 @@ pub enum AgentMessage {
     DesktopPreview(DesktopPreview),
     /// A frame from the JIT module's broker, relayed unchanged (`docs/jit-admin.md` 3.3 and 4.1).
     JitUp(JitFrame),
+    /// Asks for the secrets of a configuration part (section 16.33). Sent only on the live connection, never queued.
+    ConfigSecretRequest(crate::configs::SecretRequest),
+    /// A local administrator password the agent is about to set (section 16.35). Only on the live connection, never
+    /// queued, never logged.
+    AdminPasswordEscrow(crate::configs::AdminPasswordEscrow),
+    /// Whether it was set (section 16.35).
+    AdminPasswordSet(crate::configs::AdminPasswordSet),
     Pong,
 }
 
@@ -330,15 +370,18 @@ pub enum Section {
     /// The IT folder and the library files on the device (section 15.6). Reported by the file library, not by a
     /// collector.
     Library,
+    /// Configurations (section 16.34). Reported by the configurations engine, not by a collector.
+    Configurations,
 }
 
 impl Section {
     /// In sending order. `remote` comes early so that it never waits behind a Windows Update scan.
-    pub const ALL: [Section; 9] = [
+    pub const ALL: [Section; 10] = [
         Section::System,
         Section::Remote,
         Section::Jit,
         Section::Library,
+        Section::Configurations,
         Section::Software,
         Section::Patches,
         Section::Antivirus,
@@ -357,6 +400,7 @@ impl Section {
             Section::Encryption => "encryption",
             Section::Jit => "jit",
             Section::Library => "library",
+            Section::Configurations => "configurations",
         }
     }
 
@@ -444,6 +488,10 @@ pub enum EventKind {
     ServerAddress,
     /// The IT folder or a library file (section 15.7): `data.action` says what happened.
     Library,
+    /// A configuration (section 16.35): `data.action` says what happened.
+    Configuration,
+    /// The agent refused a policy and keeps the one it has (section 4).
+    PolicyRefused,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1021,6 +1069,13 @@ pub struct BitlockerEnablePayload {
     pub hardware_test: bool,
 }
 
+/// `bitlocker_resume` job payload.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BitlockerResumePayload {
+    /// The Windows drive, such as `C:`.
+    pub mount_point: String,
+}
+
 fn default_bitlocker_method() -> String {
     "XtsAes128".to_string()
 }
@@ -1144,6 +1199,16 @@ pub enum ServerMessage {
     JitDown(JitFrame),
     /// The server's address is now this https URL (section 2.5).
     ServerAddress(ServerAddressMessage),
+    /// The secrets of a configuration part, or why there are none (section 16.33).
+    ConfigSecret(crate::configs::SecretAnswer),
+    /// Run a configurations pass now (section 16.35).
+    ConfigurationsRetry(crate::configs::Retry),
+    /// The server stored an escrowed local administrator password (section 16.35).
+    AdminPasswordEscrowAck(crate::configs::AdminPasswordEscrowAck),
+    /// The server recorded a rotation's outcome.
+    AdminPasswordSetAck(crate::configs::AdminPasswordSetAck),
+    /// Rotate a local administrator password now.
+    AdminPasswordRotate(crate::configs::AdminPasswordRotate),
     /// Any `type` this agent does not know; ignored.
     #[serde(other)]
     Unknown,
@@ -1291,6 +1356,7 @@ pub const SAFE_MODE_REFUSED_KINDS: &[&str] = &[
     "process_kill",
     "uninstall_agent",
     "bitlocker_enable",
+    "bitlocker_resume",
     "library_fetch",
 ];
 
@@ -1314,6 +1380,7 @@ pub const JOB_KINDS: &[&str] = &[
     "list_processes",
     "uninstall_agent",
     "bitlocker_enable",
+    "bitlocker_resume",
     "library_fetch",
 ];
 
@@ -2303,9 +2370,15 @@ mod tests {
         assert_eq!(v["safe_mode"], true);
         assert_eq!(v["server_url"], "https://rmm.example.com");
         assert_eq!(v["capabilities"][0], "script");
-        assert_eq!(v["capabilities"].as_array().map(|a| a.len()), Some(21));
+        assert_eq!(v["capabilities"].as_array().map(|a| a.len()), Some(54));
         assert!(CAPABILITIES.contains(&"script_fields"));
+        for c in crate::configs::CAPABILITIES_STAGE2.iter().chain(&crate::configs::CAPABILITIES_STAGE3) {
+            assert!(CAPABILITIES.contains(&c), "{c}");
+        }
         assert!(CAPABILITIES.contains(&"file_library"));
+        for c in ["configurations", "config.wifi", "config.browser", "config.taskbar", "config.firefox", "config.firewall_profiles", "config.report"] {
+            assert!(CAPABILITIES.contains(&c), "{c}");
+        }
         assert!(CAPABILITIES.contains(&"software_replace"));
         assert!(CAPABILITIES.contains(&"choco_business"));
         assert!(CAPABILITIES.contains(&"server_address"));
@@ -2315,7 +2388,37 @@ mod tests {
         assert!(CAPABILITIES.contains(&"remote"));
         assert!(CAPABILITIES.contains(&"snmp_relay"));
         assert!(CAPABILITIES.contains(&"bitlocker_enable"));
+        assert!(CAPABILITIES.contains(&"bitlocker_resume"));
         assert!(CAPABILITIES.contains(&"desktop_preview"));
+    }
+
+    #[test]
+    fn admin_password_messages() {
+        use crate::configs::*;
+        let escrow = AgentMessage::AdminPasswordEscrow(AdminPasswordEscrow {
+            item_id: 75,
+            rotation_id: "r1".into(),
+            account: EscrowAccount { sid: "S-1-5-21-1-2-3-1004".into(), name: "itkj-admin".into(), builtin: false },
+            password: SecretText::new("Xy7!abcdEFGH2345"),
+        });
+        let v = serde_json::to_value(&escrow).unwrap();
+        assert_eq!(v["type"], "admin_password_escrow");
+        assert_eq!(v["password"], "Xy7!abcdEFGH2345");
+        assert!(!format!("{escrow:?}").contains("Xy7"), "Debug never shows the password");
+        let set = serde_json::to_value(AgentMessage::AdminPasswordSet(AdminPasswordSet {
+            item_id: 75,
+            rotation_id: "r1".into(),
+            result: SetResult::Unknown,
+            error: None,
+        }))
+        .unwrap();
+        assert_eq!((set["type"].as_str(), set["result"].as_str()), (Some("admin_password_set"), Some("unknown")));
+        let m: ServerMessage = serde_json::from_value(serde_json::json!({ "type": "admin_password_escrow_ack",
+            "item_id": 75, "rotation_id": "r1", "stored": true })).unwrap();
+        assert!(matches!(m, ServerMessage::AdminPasswordEscrowAck(a) if a.stored));
+        let m: ServerMessage = serde_json::from_value(serde_json::json!({ "type": "admin_password_rotate",
+            "id": "x", "item_id": 75 })).unwrap();
+        assert!(matches!(m, ServerMessage::AdminPasswordRotate(r) if r.item_id == 75));
     }
 
     #[test]
@@ -2354,6 +2457,9 @@ mod tests {
             ("XtsAes128", true, false)
         );
         assert!(SAFE_MODE_REFUSED_KINDS.contains(&"bitlocker_enable"));
+        let p: BitlockerResumePayload = serde_json::from_value(json!({"mount_point": "C:"})).expect("resume");
+        assert_eq!(p.mount_point, "C:");
+        assert!(JOB_KINDS.contains(&"bitlocker_resume") && SAFE_MODE_REFUSED_KINDS.contains(&"bitlocker_resume"));
         assert!(CAPABILITIES.contains(&"software_icons"));
     }
 
@@ -2627,8 +2733,9 @@ mod tests {
             assert_eq!(Section::parse(section.as_str()), Some(section));
         }
         assert_eq!(Section::parse("metrics"), None);
-        assert_eq!(Section::ALL.len(), 9);
+        assert_eq!(Section::ALL.len(), 10);
         assert_eq!(Section::parse("library"), Some(Section::Library));
+        assert_eq!(Section::parse("configurations"), Some(Section::Configurations));
         assert_eq!(Section::parse("services"), None);
         assert_eq!(Section::parse("remote"), Some(Section::Remote));
         assert_eq!(Section::parse("jit"), Some(Section::Jit));
@@ -3343,8 +3450,8 @@ mod tests {
         for kind in SAFE_MODE_REFUSED_KINDS {
             assert!(JOB_KINDS.contains(kind), "{kind}");
         }
-        assert_eq!(SAFE_MODE_REFUSED_KINDS.len(), 13);
-        assert_eq!(JOB_KINDS.len(), 19);
+        assert_eq!(SAFE_MODE_REFUSED_KINDS.len(), 14);
+        assert_eq!(JOB_KINDS.len(), 20);
         assert!(SAFE_MODE_REFUSED_KINDS.contains(&"library_fetch"));
     }
 

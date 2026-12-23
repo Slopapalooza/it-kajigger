@@ -67,7 +67,7 @@ export function Segmented<T extends string>({ value, onChange, options, disabled
   value: T | undefined; onChange: (v: T) => void; options: SegOption<T>[]; disabled?: boolean; label?: string;
 }) {
   return (
-    <div role="radiogroup" aria-label={label} className={cx("inline-flex rounded-md border border-ink-200 bg-ink-50 p-0.5", disabled && "opacity-70")}>
+    <div role="radiogroup" aria-label={label} className={cx("inline-flex rounded-md border border-ink-200 bg-ink-50 p-0.5 max-sm:flex-wrap", disabled && "opacity-70")}>
       {options.map((o) => {
         const active = o.value === value;
         return (

@@ -16,41 +16,36 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"kajigger/internal/access"
+	"kajigger/internal/antivirus"
 	"kajigger/internal/app"
 	"kajigger/internal/auth"
 	"kajigger/internal/crud"
+	"kajigger/internal/devices"
 	"kajigger/internal/httpx"
 	"kajigger/internal/jit"
 	"kajigger/internal/netbox"
 )
 
-// laptopModels finds laptops by their model name, for devices whose agent reports no chassis (agents before 0.1.37) or
-// could not tell: MacBook, EliteBook, ProBook, ZBook, ThinkBook, Surface Laptop, and the like. Lenovo reports a machine
-// type instead of a name, so its laptops wait for the agent's chassis (or a technician's choice).
-const laptopModels = `(laptop|notebook|book|thinkpad|latitude|surface (pro|go)|yoga|ideapad|xps 1[3-7])`
-
-// deviceDetectedTypeSQL is what the device d looks like, for its icon: a virtual machine, a server (by its role), a
-// laptop (by the chassis its agent reports, else by its model's name), or a desktop.
-const deviceDetectedTypeSQL = `(case when d.is_virtual then 'vm' when d.role = 'server' then 'server' when d.chassis = 'laptop' then 'laptop'
-	when coalesce(d.chassis, 'other') = 'other' and coalesce(d.model, '') ~* '` + laptopModels + `' then 'laptop' else 'desktop' end)`
-
-// deviceTypeSQL is the type a device shows: a technician's choice (type_override), else the detected one.
-const deviceTypeSQL = `coalesce(d.type_override, ` + deviceDetectedTypeSQL + `)`
+// What a device looks like, and the type it shows (internal/devices).
+const (
+	deviceDetectedTypeSQL = devices.DetectedTypeSQL
+	deviceTypeSQL         = devices.TypeSQL
+)
 
 // deviceTypes are the types a technician can choose for a device.
 var deviceTypes = map[string]bool{"laptop": true, "desktop": true, "server": true, "vm": true}
 
 // avRealtimeSQL is Defender's real-time protection as last reported; null when that is not known, also because the
 // antivirus report is overdue (av_report.go).
-const avRealtimeSQL = `(case when d.av_report_due_at < now() then null else (d.av -> 'status' ->> 'realtime_enabled')::boolean end)`
+var avRealtimeSQL = `(case when ` + antivirus.CountsSQL + ` then (d.av -> 'status' ->> 'realtime_enabled')::boolean end)`
 
 // avReportCols are when a device last reported its antivirus, whether that report is too old to count, what that means
-// (setAvState completes it), and the other product known instead.
-const avReportCols = `d.av_reported_at, coalesce(d.av_report_due_at < now(), false) as av_report_overdue, ` + avStateSQL + ` as av_report_state,
-	` + avStandInSQL + ` as av_known_product, case when ` + avStandInSQL + ` is not null then ` + avOtherAtSQL + ` end as av_known_product_at`
+// (setAvState completes it), when the device was last online if the answer is from then, and the other product known instead.
+var avReportCols = `d.av_reported_at, not ` + antivirus.CountsSQL + ` as av_report_overdue, ` + antivirus.AnswerStateSQL + ` as av_report_state,
+	` + antivirus.LastOnlineSQL + ` as av_last_online_at, ` + antivirus.AnswerStandInSQL + ` as av_known_product, ` + antivirus.AnswerStandInAtSQL + ` as av_known_product_at`
 
 // Columns returned in device lists (the heavy inventory/av documents are left out).
-const deviceListCols = `d.id, d.client_id, d.hostname, d.display_name, d.description, d.role, d.os_family, d.os_name, d.os_version, d.os_build, d.arch,
+var deviceListCols = `d.id, d.client_id, d.hostname, d.display_name, d.description, d.role, d.os_family, d.os_name, d.os_version, d.os_build, d.arch,
 	d.type_override, ` + deviceTypeSQL + ` as device_type, ` + deviceDetectedTypeSQL + ` as device_type_detected,
 	d.domain, d.manufacturer, d.model, d.serial, d.is_virtual, d.cpu_model, d.cpu_cores, d.ram_bytes, d.last_user, d.public_ip, d.local_ips,
 	d.agent_version, d.last_boot_at, d.last_seen_at, d.online, d.approval, ` + deviceFolderSQL + ` as folder_id, d.reboot_pending, d.health,
@@ -251,7 +246,8 @@ func (m *module) getDevice(w http.ResponseWriter, r *http.Request) error {
 		row["safe_mode"] = c.safeMode
 		row["connected_since"] = c.connected
 	}
-	if ep, err := m.resolvePolicy(ctx, id); err == nil {
+	ep, err := m.resolvePolicy(ctx, id)
+	if err == nil {
 		applied := 0
 		for _, l := range ep.Layers {
 			if l.Applied && l.PolicyID != 0 {
@@ -260,6 +256,7 @@ func (m *module) getDevice(w http.ResponseWriter, r *http.Request) error {
 		}
 		row["effective_policy"] = map[string]any{"id": nilIfZero(ep.PolicyID), "name": ep.PolicyName, "policies": applied, "agent_version": ep.AgentVer}
 	}
+	row["admin_password"] = m.adminPasswordSummary(ctx, id, ep)
 	if fid, ok := row["folder_id"].(int64); ok {
 		row["folder_path"] = m.folderPath(ctx, fid)
 	}
@@ -437,6 +434,11 @@ func (m *module) updateDevice(w http.ResponseWriter, r *http.Request) error {
 			return err
 		}
 		found = true
+		// Stored local administrator passwords follow the device's client, name, and serial (configurations_adminpw.go),
+		// so technicians of the client it left can no longer find or reveal them.
+		if err := refreshAdminPasswordDevice(r.Context(), tx, id); err != nil {
+			return err
+		}
 		switch {
 		case clientSet && to != from:
 			cc, err = jit.DeviceClientChanged(r.Context(), tx, id, from, to)
@@ -1110,7 +1112,7 @@ func (m *module) listAntivirus(w http.ResponseWriter, r *http.Request) error {
 			(select count(*) from device_threats t where t.device_id = d.id and t.status in ('active','failed')) as active_threats,
 			(select count(*) from device_threats t where t.device_id = d.id) as total_threats,
 			`+deviceFolderSQL+` as stack_folder_id, `+deviceClassSQL+` as stack_class, (d.policy_overrides #>> '{antivirus,manage}')::boolean as manage_override
-		from devices d where `+cond+` order by active_threats desc, (`+avStateSQL+` = '`+avStateOverdue+`' and not d.online) or `+avStateSQL+` in ('`+avStateOther+`', '`+avStateOldAgent+`'),
+		from devices d where `+cond+` order by active_threats desc, (`+antivirus.AnswerStateSQL+` = '`+avStateOverdue+`' and not d.online) or `+antivirus.AnswerStateSQL+` in ('`+avStateOther+`', '`+avStateOldAgent+`'),
 			`+avRealtimeSQL+` nulls first, 3
 		limit `+strconv.Itoa(httpx.QInt(r, "limit", 100, 1, 1000))+" offset "+strconv.Itoa(httpx.QInt(r, "offset", 0, 0, 1<<30)), args...)
 	if err != nil {

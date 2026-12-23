@@ -13,6 +13,13 @@ func MissingSQL(patch string) string {
 	return "(" + patch + ".status in ('pending', 'approved', 'failed') and " + patch + ".rated_severity in ('critical', 'important'))"
 }
 
+// BlockedSQL is a condition on a device_patches row (patch is its alias): the device lacks this critical or important
+// Windows update, and a technician or a rule rejected it. MissingSQL leaves these out, so a page that says nothing is
+// missing says how many there are.
+func BlockedSQL(patch string) string {
+	return "(" + patch + ".status = 'rejected' and " + patch + ".rated_severity in ('critical', 'important'))"
+}
+
 // LastSearchSQL is when a device (device is the alias of a devices row) last asked Windows Update what it lacks; null
 // when it never did. A search that Windows Update did not answer leaves the time as it was.
 func LastSearchSQL(device string) string {

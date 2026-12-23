@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"kajigger/internal/httpx"
+	"kajigger/internal/vault"
 )
 
 // Remote access ("ITKJ Remote"). IT-Kajigger brokers every session: it checks the technician, tells the
@@ -35,6 +36,10 @@ const (
 	remoteDefaultTTL     = 120
 	remoteStateTTL       = 10 * time.Second
 )
+
+// errRemoteStored says that something remote access keeps in the settings cannot be used. Like vault.ErrOpen, and
+// unlike a failed query, it stays that way until someone changes it.
+var errRemoteStored = errors.New("the stored value is not valid")
 
 // remoteSettings is the "remote" setting.
 type remoteSettings struct {
@@ -208,7 +213,10 @@ func (m *module) remoteSettingsChanged() {
 
 func (m *module) loadRemoteSettings(ctx context.Context) (remoteSettings, error) {
 	s := remoteSettings{SessionTTLSeconds: remoteDefaultTTL}
-	if _, err := m.a.GetSetting(ctx, remoteSettingKey, &s); err != nil {
+	if found, err := m.a.GetSetting(ctx, remoteSettingKey, &s); err != nil {
+		if found {
+			err = fmt.Errorf("remote access settings: %w: %v", errRemoteStored, err)
+		}
 		return s, err
 	}
 	if s.SessionTTLSeconds < 30 || s.SessionTTLSeconds > 600 {
@@ -342,7 +350,7 @@ func (m *module) remoteTokenKey(ctx context.Context) (ed25519.PrivateKey, error)
 		}
 		seed, err := base64.StdEncoding.DecodeString(stored)
 		if err != nil || len(seed) != ed25519.SeedSize {
-			return nil, errors.New("the stored remote access token key is not valid")
+			return nil, fmt.Errorf("remote access token key: %w", errRemoteStored)
 		}
 		return ed25519.NewKeyFromSeed(seed), nil
 	}
@@ -673,22 +681,37 @@ func (pc *PolicyConfig) remote() remotePolicy {
 // off unless the instance is ready, and (while remote access is on for the device) the rendezvous and relay
 // hosts join the lockdown allow list so an isolated device stays reachable. It then recomputes the policy
 // version, which is how agents learn of a settings change or a new package.
-func (m *module) applyRemote(ctx context.Context, ep *effectivePolicy, deviceID int64, osFamily, arch string) {
+//
+// A failed query is returned (resolvePolicy). A stored key or setting that cannot be used turns remote access off
+// instead: it would fail every time, and hold back the rest of every device's policy.
+func (m *module) applyRemote(ctx context.Context, ep *effectivePolicy, deviceID int64, osFamily, arch string) error {
 	rp := ep.Cfg.remote()
 	sec := map[string]any{"enabled": false, "access": rp.Access, "clipboard": rp.Clipboard,
 		"file_transfer": rp.FileTransfer, "audio": rp.Audio}
+	unusable := func(err error) bool { return errors.Is(err, errRemoteStored) || errors.Is(err, vault.ErrOpen) }
 	ri, err := m.remoteInstance(ctx)
-	if err != nil {
-		slog.Warn("remote access state unavailable; sending remote as disabled", "err", err)
-	} else {
+	switch {
+	case err == nil:
 		applyRemoteSection(ep.AgentCfg, sec, rp, ri, osFamily, arch)
 		if server, ok := sec["server"].(map[string]any); ok {
 			// The module reports to the device's own address (remote_reports_auth.go).
-			server["api"] = m.remoteReportURL(ctx, deviceID)
+			url, err := m.remoteReportURL(ctx, deviceID)
+			if err != nil {
+				if !unusable(err) {
+					return err
+				}
+				slog.Warn("remote access report key unavailable", "err", err)
+			}
+			server["api"] = url
 		}
+	case unusable(err):
+		slog.Warn("remote access state unavailable; sending remote as disabled", "err", err)
+	default:
+		return err
 	}
 	ep.AgentCfg["remote"] = sec
 	ep.AgentVer = agentConfigVersion(ep.AgentCfg)
+	return nil
 }
 
 // applyRemoteSection is the part of applyRemote that needs no database.

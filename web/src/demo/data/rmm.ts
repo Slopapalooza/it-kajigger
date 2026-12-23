@@ -198,6 +198,15 @@ const policyDefs: PolicyDef[] = [
         defer_days: 0, reboot: { mode: "if_required", delay_minutes: 30, message: "Your computer will restart in 30 minutes to finish installing updates." },
       },
       third_party: { enabled: true, mode: "managed", schedule: { type: "weekly", days: [3], time: "12:00" }, exclude: [] },
+      // Configurations (configurations.ts): browsers and taskbar for every client, the office Wi-Fi bundle for Bluewater only.
+      configurations: [
+        { id: "3c1d8a20-5e2f-4b7a-9c61-0d2e4f6a8b10", configuration_id: 2 },
+        { id: "7a9e2c41-1b3d-4f5e-8a70-2c4e6a8b0d12", configuration_id: 3 },
+        { id: "b2f40c63-9d1e-4a2b-8c3d-5e7f9a1b3c14", configuration_id: 1 },
+        { id: "c5d71e94-3a2b-4c6d-9e8f-1a3b5c7d9e20", configuration_id: 5 },
+        { id: "e9a3c5f7-2d4b-4e6a-8b1c-3f5a7c9e1b26", configuration_id: 6 },
+        { id: "1f6b8d30-4c5e-4a7f-9b2d-6e8a0c2f4d38", configuration_id: 7 },
+      ],
       software: { packages: [
         { id: "googlechrome", package: "googlechrome", name: "Google Chrome", action: "install", version: "", disabled: false },
         { id: "adobereader", package: "adobereader", name: "Adobe Acrobat Reader", action: "install", version: "", disabled: false },
@@ -224,6 +233,8 @@ const policyDefs: PolicyDef[] = [
       remote: { access: "unattended" },
       antivirus: { asr_rules: { [ASR.webshell]: "block" } },
       desktop_preview: { interval_minutes: 15 },
+      // Report only (configurations.ts): what the servers would need for the security baseline.
+      configurations: [{ id: "5a7c9e1b-6d8f-4b0a-8c3e-7f9b1d3a5c42", configuration_id: 8 }],
       scripts: [{ id: "disk-report", name: "Disk health report", script_id: 4, schedule: { type: "weekly", days: [1], time: "07:00" }, run_as: "system", disabled: false }],
     },
   },
@@ -247,6 +258,10 @@ const policyDefs: PolicyDef[] = [
       desktop_preview: { enabled: false },
       // The imaging bridge (library.ts), available to Harborview Dental only.
       files: [{ id: "8e6f2a90-7b1c-4d3e-a5f4-6c7d8e9f0a1b", file_id: 4 }],
+      // The clinic bundle: its Wi-Fi networks and its own taskbar, which wins over the workstations' taskbar here.
+      configurations: [
+        { id: "e4a61b85-2c3d-4e5f-9a71-3b5d7f9a1c16", configuration_id: 4 },
+      ],
     },
   },
 ];
@@ -368,6 +383,35 @@ function devicePolicy(d: DemoDevice) {
     resolved: { ghost: config.ghost, desktop_preview: { enabled: true, interval_minutes: 5, notify_user: true, keep: 6, ...config.desktop_preview } },
   };
 }
+/**
+ * The configurations a device's policies list (configurations.ts), strongest first, each with the policies that list
+ * it. Items switched off in a stronger policy are left out.
+ */
+export function configurationsOf(d: DemoDevice): { configuration_id: number; sources: { kind: "policy"; policy_id: number; policy_name: string }[] }[] {
+  const out = new Map<number, { kind: "policy"; policy_id: number; policy_name: string }[]>();
+  const off = new Set<number>();
+  for (const l of devicePolicy(d).layers) {
+    if (!l.applied || l.kind === "overrides") continue;
+    // A policy's own items are stronger than the ones it inherits from its parents.
+    const chain: Config[] = [];
+    for (let p: PolicyDef | null = policyDef(l.policy_id!); p; p = p.parent_id ? policyDef(p.parent_id) : null) chain.push(p.config);
+    for (const item of chain.flatMap((c) => (c.configurations ?? []) as { configuration_id: number; disabled?: boolean }[])) {
+      if (item.disabled) { off.add(item.configuration_id); continue; }
+      if (off.has(item.configuration_id)) continue;
+      const list = out.get(item.configuration_id) ?? [];
+      if (!list.some((x) => x.policy_id === l.policy_id)) list.push({ kind: "policy", policy_id: l.policy_id!, policy_name: l.policy_name! });
+      out.set(item.configuration_id, list);
+    }
+  }
+  return [...out].map(([configuration_id, sources]) => ({ configuration_id, sources }));
+}
+/** Policies whose own config lists a configuration, for its Used by tab. */
+export function policiesListing(configurationId: number) {
+  return policyDefs
+    .filter((p) => ((p.config.configurations ?? []) as { configuration_id: number }[]).some((x) => x.configuration_id === configurationId))
+    .map((p) => ({ policy_id: p.id, policy_name: p.name, disabled: ((p.config.configurations ?? []) as { configuration_id: number; disabled?: boolean }[]).every((x) => x.configuration_id !== configurationId || x.disabled) }));
+}
+
 /** The Ghost Shell part of a device's effective policy, for the Ghost Shell fixtures (ghost.ts). */
 export function ghostPolicyOf(d: DemoDevice) {
   const p = devicePolicy(d);
@@ -657,7 +701,7 @@ for (const d of devices) {
 }
 
 /** The severity an update counts as (migration 0321): an unrated security update is important, a critical one critical. */
-const ratedSeverity = (p: PatchRow) => (p.kind === "os" && p.severity === "unspecified" && (p.category === "security" ? "important" : p.category === "critical" && "critical")) || p.severity;
+export const ratedSeverity = (p: PatchRow) => (p.kind === "os" && p.severity === "unspecified" && (p.category === "security" ? "important" : p.category === "critical" && "critical")) || p.severity;
 
 const patchRow = (p: PatchRow) => ({ ...p, rated_severity: ratedSeverity(p), ...deviceRef(devById(p.device_id)!) });
 
@@ -1046,7 +1090,7 @@ const supportSessionRow = (s: (typeof supportSessions)[number]) => {
  */
 type BitLockerState = "protected" | "ready" | "waiting" | "encrypting" | "no_tpm" | "tpm_off" | "secure_boot_off";
 // The servers have no TPM; two workstations wait on a firmware setting, so the Not ready view has workstations too.
-const bitlockerState = (d: DemoDevice): BitLockerState =>
+export const bitlockerState = (d: DemoDevice): BitLockerState =>
   isServer(d) ? "no_tpm" : d === SRA_WS103 || d === BWL_WS102 ? "ready" : d === HVD_LT201 ? "waiting" : d === BWL_LT201 ? "encrypting"
     : d === SRA_WS101 ? "tpm_off" : d === HVD_WS102 ? "secure_boot_off" : "protected";
 const encrypted = (d: DemoDevice) => bitlockerState(d) === "protected";
@@ -1339,7 +1383,7 @@ function systemInventory(d: DemoDevice) {
   };
 }
 
-function avStatus(d: DemoDevice) {
+export function avStatus(d: DemoDevice) {
   const off = d.trait === "avoff";
   return {
     am_service_enabled: true, antivirus_enabled: true, antispyware_enabled: true, realtime_enabled: !off, behavior_monitor_enabled: !off, ioav_enabled: true, nis_enabled: !off,
@@ -1356,9 +1400,14 @@ function avInfo(d: DemoDevice) {
     asr_rules: Object.entries(asr).map(([id, action]) => ({ id, action })), asr_exclusions: null,
   };
 }
-/** When the device last reported its antivirus: with the hourly inventory while it was online. */
-const avReport = (d: DemoDevice) => ({
-  av_reported_at: d.online ? minutesAgo(5 + (d.id % 50)) : d.last_seen_at, av_report_overdue: !d.online, av_report_state: d.online ? "current" : "waiting",
+/**
+ * When the device last reported its antivirus: with the hourly inventory while it was online. A device that is offline keeps
+ * its answer from when it was last online (server/internal/antivirus): none has been away for 30 days.
+ */
+export const avReport = (d: DemoDevice) => ({
+  av_reported_at: d.online ? minutesAgo(5 + (d.id % 50)) : d.last_seen_at, av_report_overdue: false, av_report_state: d.online ? "current" : "kept",
+  av_last_online_at: d.online ? null : d.last_seen_at,
+  av_last_online: d.online ? null : new Date(d.last_seen_at).toLocaleString("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }),
   av_known_product: null, av_known_product_at: null,
 });
 
@@ -1589,6 +1638,12 @@ function matchesDeviceFilters(d: DemoDevice, get: (k: string) => string | null):
     && bool("patches_pending", d.patch_summary.pending > 0) && bool("patches_failed", d.patch_summary.failed > 0)
     && bool("claims", d.claims_waiting > 0);
 }
+/** The approved devices in a saved group, for a configuration's pilot. */
+export function groupDevices(id: number): DemoDevice[] {
+  const group = groups.find((g) => g.id === id);
+  return group ? devices.filter((d) => matchesDeviceFilters(d, (k) => group.filters[k] ?? null)) : [];
+}
+export const groupName = (id: number) => groups.find((g) => g.id === id)?.name ?? "";
 function deviceList(ctx: Ctx) {
   const q = ctx.query;
   let rows = devices.filter((d) => inClient(ctx, d.client_id) && matchesDeviceFilters(d, (k) => q.get(k)));

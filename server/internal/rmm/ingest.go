@@ -109,11 +109,15 @@ func (m *module) onHeartbeat(ctx context.Context, c *agentConn, raw []byte) erro
 		c.policyVer.Store(int64(*hb.PolicyVersion))
 		m.pushPolicy(ctx, c)
 	}
+	if c.signingVer.Load() == 0 {
+		m.pushSigning(ctx, c)
+	}
 	// Re-send desired isolation if the agent has drifted (for example it missed the message while offline).
 	if hb.IsolationActual != nil && *hb.IsolationActual != desired {
 		c.push(map[string]any{"type": "state", "isolation_desired": desired, "isolation_reason": reason})
 	}
 	m.evalConditions(ctx, c.deviceID, &mt)
+	m.evalConfigAlert(ctx, c.deviceID)
 	m.recomputeHealth(ctx, c.deviceID)
 	m.considerUpdateSoon(ctx, c)
 	m.offerAddressSoon(c)
@@ -135,6 +139,10 @@ func (m *module) onInventory(ctx context.Context, c *agentConn, raw []byte) erro
 	switch inv.Section {
 	case "system":
 		err = m.ingestSystem(ctx, c.deviceID, inv.Data)
+		if err == nil {
+			// The name and serial it reported (and its client) on its stored local administrator passwords.
+			err = refreshAdminPasswordDevice(ctx, m.a.DB, c.deviceID)
+		}
 	case "software":
 		var icons []string
 		icons, err = m.ingestSoftware(ctx, c.deviceID, inv.Data)
@@ -158,6 +166,8 @@ func (m *module) onInventory(ctx context.Context, c *agentConn, raw []byte) erro
 		err = m.ingestEncryption(ctx, c.deviceID, inv.Data)
 	case "library":
 		err = m.ingestLibrary(ctx, c, inv.Data)
+	case "configurations":
+		err = m.ingestConfigurations(ctx, c, inv.Data)
 	default:
 		return nil
 	}
@@ -439,6 +449,15 @@ func (m *module) onEvent(ctx context.Context, c *agentConn, raw []byte) error {
 		m.a.LogActivity(ctx, app.Activity{DeviceID: c.deviceID, Kind: "agent.agent_updated", Severity: ev.Severity, Message: nonEmpty(ev.Message, ev.Kind), Data: boundEventData(ev.Data)})
 	case "library":
 		m.onLibraryEvent(ctx, c, ev.Severity, ev.Message, ev.Data)
+	case "configuration":
+		m.onConfigurationEvent(ctx, c, ev.Severity, ev.Message, ev.Data)
+	case "reboot_initiated":
+		if src, _ := ev.Data["source"].(string); src == "configuration" {
+			m.onConfigurationRestart(ctx, c, ev.Severity, ev.Message, ev.Data)
+			return nil
+		}
+		m.a.LogActivity(ctx, app.Activity{DeviceID: c.deviceID, Kind: "agent.reboot_initiated", Severity: ev.Severity, Message: nonEmpty(ev.Message, ev.Kind),
+			Data: boundEventData(ev.Data)})
 	case "condition":
 		id, _ := ev.Data["condition_id"].(string)
 		state, _ := ev.Data["state"].(string)

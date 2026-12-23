@@ -9,7 +9,7 @@ export const COMPANY = "Brightline IT";
 /** The release the demo shows: what the server runs, the newest release, and What's new up to it. */
 export const SERVER_VERSION = "0.1.25";
 /** The newest agent, matching the latest release. The offline device is one version behind. */
-export const AGENT_VERSION = "0.1.43";
+export const AGENT_VERSION = "0.1.44";
 /** ITKJ Remote (the module on devices and the viewer), as the latest release ships it. */
 export const REMOTE_VERSION = "1.5.3-itkj.13";
 /** The version before `v` (same major and minor, patch minus one). */
@@ -131,7 +131,7 @@ function makeDevice(clientId: number, code: string, p: Profile, index: number, i
     netbox_object_type: p.virtual ? "virtualization.virtualmachine" : null, netbox_object_id: null, tags: p.role === "server" ? ["server"] : [],
     created_at: daysAgo(120 - id), claims_waiting: 0, open_alerts: 0, active_threats: trait === "threat" ? 1 : 0,
     // Not known for a device whose report is overdue (rmm.ts avReport).
-    av_realtime: trait === "offline" ? null : trait !== "avoff", av_product: "Microsoft Defender Antivirus",
+    av_realtime: trait !== "avoff", av_product: "Microsoft Defender Antivirus",
     remote: { policy_enabled: true, access: "prompt_if_signed_in", installed: true, version: REMOTE_VERSION, id: String(812_000_000 + id * 7919), service: "running", configured: true, error: null, reported_at: minutesAgo(10) },
     remote_ready: online,
     /** Demo only: what the other fixture modules key their data on. Not part of the server's shape. */

@@ -1,6 +1,6 @@
 // Overview tab: what is wrong (with the fix inline), performance over time, volumes, key facts, running jobs, remote sessions, and recent activity.
 import { useQuery } from "@tanstack/react-query";
-import { AlertOctagon, BellOff, CheckCircle2, ChevronRight, Lock, RotateCw, ShieldAlert, type LucideIcon } from "lucide-react";
+import { AlertOctagon, BellOff, CheckCircle2, ChevronRight, Lock, RotateCw, Settings2, ShieldAlert, type LucideIcon } from "lucide-react";
 import { useMemo, useState, type ReactNode } from "react";
 import { Link, useNavigate } from "react-router";
 import { ActivityFeed, jobStatusTone, severityTone, StatusBadge, type ActivityItem } from "@/components/bits";
@@ -8,6 +8,7 @@ import type { Job } from "@/components/jobs";
 import { Button, Card, cx, DL, ErrorNote, Loading } from "@/components/ui";
 import { api, type List } from "@/lib/api";
 import { useCan, useCanEdit, useScope } from "@/lib/scope";
+import { useDeviceConfigurations } from "@/lib/configurations";
 import { fmtBytes, fmtDateTime, fmtDuration, plural, titleCase } from "@/lib/format";
 import { AlertActions, AlertTicket } from "../AlertActions";
 import { alertHref } from "../AlertDrawer";
@@ -16,6 +17,7 @@ import { useAll } from "../lists";
 import { Ago, fmtBps } from "../parts";
 import type { Alert } from "../types";
 import AgentUpdateCard from "./AgentUpdate";
+import { ComplianceCard } from "./ComplianceCard";
 import { useDevice } from "./context";
 import { DesktopPreviewCard } from "./DesktopPreview";
 import { GuestLinksCard } from "../GuestLinks";
@@ -50,6 +52,8 @@ function HealthIssues() {
   const canManage = useCanEdit("devices.manage");
   const [stopping, setStopping] = useState<string | null>(null);
   const alerts = useAll<Alert>("rmm-device-alerts", "/rmm/alerts", { device_id: device.id }, { refetchInterval: 15_000 });
+  const configs = useDeviceConfigurations(device.id, device.os_family === "windows");
+  const failedConfigs = (configs.data?.items ?? []).filter((c) => c.state === "failed");
   const open = alerts.data ?? [];
   // Conditions that normally raise their own alert are only listed separately when no such alert is open.
   const covered = new Set(open.map((a) => a.kind));
@@ -89,6 +93,14 @@ function HealthIssues() {
   }
   if (device.patches_failed > 0 && !covered.has("patch_failed")) {
     rows.push(<IssueRow key="patches" icon={AlertOctagon} tone="red" title={`${plural(device.patches_failed, "update")} failed to install`} detail="The Patching tab shows the reason for each failure." action={view("patches", { status: "failed" })} />);
+  }
+  if (failedConfigs.length > 0 && !covered.has("configuration")) {
+    rows.push(
+      <IssueRow key="configurations" icon={Settings2} tone="red"
+        title={failedConfigs.length === 1 ? `Configuration failed: ${failedConfigs[0]!.name}` : `${plural(failedConfigs.length, "configuration")} failed`}
+        detail={failedConfigs.length === 1 ? (failedConfigs[0]!.parts ?? []).find((p) => p.state === "failed")?.detail || "The Configurations tab shows why." : failedConfigs.map((c) => c.name).join(", ")}
+        action={view("configurations")} />,
+    );
   }
   if (device.reboot_pending && !covered.has("reboot_pending")) {
     rows.push(<IssueRow key="reboot" icon={RotateCw} tone="yellow" title="Restart pending" detail="Windows needs a restart to finish installing updates." action={restart} />);
@@ -229,6 +241,7 @@ export default function OverviewTab() {
       <div className="min-w-0 space-y-4">
         <DesktopPreviewCard />
         <RunningJobs />
+        <ComplianceCard />
         <Card title="Device information">
           <DL items={[
             ["Host name", device.hostname],

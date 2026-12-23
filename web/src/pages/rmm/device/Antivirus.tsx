@@ -11,7 +11,7 @@ import {
   avFeatureLabel, DEFENDER_SILENT, defenderCanTurnOn, defenderInactive, knownProductNote, lockSource, overdueReport, showDefender, NETWORK_INSPECTION_GUIDANCE,
   protectionStates, TAMPER_GUIDANCE, type AvFeature, type ProtectionState,
 } from "@/lib/antivirus";
-import { defenderSilent, lockdownHint } from "@/lib/antivirusFacts";
+import { defenderSilent, keptAnswer, lockdownHint, protectionProblems } from "@/lib/antivirusFacts";
 import { api, errorMessage } from "@/lib/api";
 import { fmtDateTime } from "@/lib/format";
 import { useCan, useScope } from "@/lib/scope";
@@ -284,6 +284,10 @@ export default function AntivirusTab() {
   const managed = policy.data?.config?.antivirus?.manage === true;
   // Until the policy loads, a device where Defender is not active could still turn out to be managed.
   const deciding = !showDefender(st, false) && policy.isLoading;
+  // The same facts as the device's row on the Antivirus page.
+  const facts = { ...device, status: st ?? null, status_error: device.av?.status_error, other_products: others, defender_managed: managed };
+  const wrong = protectionProblems(facts, overdue);
+  const kept = deciding ? null : keptAnswer(facts, wrong);
   const defender = showDefender(st, managed);
   const offFeatures = protectionStates(st, device.av?.preferences, device.av?.policy_locks).filter((s) => s.on === false).map((s) => s.id);
 
@@ -330,6 +334,16 @@ export default function AntivirusTab() {
                 {!outdated && (!device.online ? " The device reports again when it is back online."
                   : device.av_report_state === "waiting" ? " The device has just connected: its next report is on the way."
                     : " The device is online: look at the agent's log to see why it does not report.")}
+              </span>
+            </p>
+          )}
+          {kept && (
+            <p className={cx("mb-3 flex items-start gap-2 rounded-lg border px-3 py-2 text-[13px]",
+              wrong.length > 0 ? "border-red-200 bg-red-50 text-red-900" : "border-ink-200 bg-ink-50 text-ink-700")}>
+              {wrong.length > 0 ? <ShieldAlert className="mt-0.5 size-4 shrink-0" /> : <ShieldCheck className="mt-0.5 size-4 shrink-0" />}
+              <span>
+                {kept}. What follows is what it reported then.
+                {device.online ? " The device has just connected: its next report is on the way." : " The device reports again when it is back online."}
               </span>
             </p>
           )}

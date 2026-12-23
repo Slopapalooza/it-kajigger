@@ -8,6 +8,7 @@ import ChocoCatalog from "./admin/ChocoCatalog";
 import CodeSigning from "./admin/CodeSigning";
 import Installers from "./admin/Installers";
 import Notifications from "./admin/Notifications";
+import PolicyTemplates from "./admin/PolicyTemplates";
 import { EmailTemplateEditor, EmailTemplatesList } from "./admin/EmailTemplates";
 import RemoteAccess from "./admin/RemoteAccess";
 import Settings from "./admin/Settings";
@@ -23,6 +24,9 @@ import ServerBackups from "./admin/ServerBackups";
 import Https from "./admin/Https";
 import ServerHealth from "./admin/ServerHealth";
 import ClientSettings from "./ClientSettings";
+import ConfigurationNew from "./configurations/ConfigurationNew";
+import ConfigurationPage from "./configurations/ConfigurationPage";
+import Configurations from "./configurations/Configurations";
 import CustomFields from "./CustomFields";
 import FileLibrary from "./library/FileLibrary";
 import FilePage from "./library/FilePage";
@@ -42,6 +46,9 @@ export function automationRoutes() {
       <Route path="scripts/:id" element={<ScriptEditor />} />
       <Route path="file-library" element={<FileLibrary />} />
       <Route path="file-library/:id" element={<FilePage />} />
+      <Route path="configurations" element={<Configurations />} />
+      <Route path="configurations/new" element={<ConfigurationNew />} />
+      <Route path="configurations/:id" element={<ConfigurationPage />} />
       <Route path="policies" element={<Policies />} />
       <Route path="policies/:id" element={<PolicyEditor />} />
       <Route path="tasks" element={<Tasks />} />
@@ -53,6 +60,7 @@ export function automationRoutes() {
       <Route path="admin/sso" element={<SSO />} />
       <Route path="admin/api-keys" element={<ApiKeys />} />
       <Route path="admin/packages" element={<ChocoCatalog />} />
+      <Route path="admin/policy-templates" element={<PolicyTemplates />} />
       <Route path="admin/ticket-email" element={<TicketEmail />} />
       <Route path="admin/email-templates" element={<EmailTemplatesList />} />
       <Route path="admin/email-templates/:key" element={<EmailTemplateEditor />} />

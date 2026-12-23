@@ -57,7 +57,9 @@ pub struct Command {
     /// Send standard error to the same pipe as standard output.
     pub merge_stderr: bool,
     /// The output holds a secret (a BitLocker recovery password): every buffer it passes through is wiped once it
-    /// has been handed on, instead of being freed with the secret still in it.
+    /// has been handed on, instead of being freed with the secret still in it. The `env` values may hold one too (a
+    /// VPN pre-shared key, protocol section 16.28): with this set, the agent's copies of them are wiped once the
+    /// process has started.
     pub secret_output: bool,
     /// The program and everything it starts end with the run, however the run ends: also when it is dropped while the
     /// program is being started, and when the agent itself goes away. Without this, a program that has started
@@ -575,6 +577,22 @@ mod imp {
         out
     }
 
+    /// Zeroes a block that held a secret when dropped (see [`Command::secret_output`]).
+    struct WipeOnDrop(*mut Vec<u16>, bool);
+
+    impl Drop for WipeOnDrop {
+        fn drop(&mut self) {
+            if self.1 {
+                // SAFETY: points at a local that outlives this guard (declared before it in the same scope).
+                unsafe {
+                    for x in (*self.0).iter_mut() {
+                        std::ptr::write_volatile(x, 0);
+                    }
+                }
+            }
+        }
+    }
+
     fn env_block(vars: &[(String, String)]) -> Vec<u16> {
         let mut block = Vec::new();
         for (key, value) in vars {
@@ -721,7 +739,15 @@ mod imp {
         if token.is_none() {
             crate::systemp::add_to(&mut overrides);
         }
-        let env = env_block(&merge_env(base_env, &overrides)?);
+        let mut merged = merge_env(base_env, &overrides)?;
+        let mut env = env_block(&merged);
+        if cmd.secret_output {
+            for (_, v) in overrides.iter_mut().chain(merged.iter_mut()) {
+                kajigger_common::secret::wipe_string(v);
+            }
+        }
+        // The block is wiped when this function ends, after the process has its own copy.
+        let _wipe_env = WipeOnDrop(&mut env as *mut Vec<u16>, cmd.secret_output);
         let mut desktop = wide("winsta0\\default");
 
         // Outside the lock, so a program someone holds delays no other start; kept open until it has started.
@@ -1019,7 +1045,15 @@ mod imp {
             .unwrap_or_default();
         // `spawn` only looks at whether input is wanted; the bytes are moved to the writer thread.
         cmd.stdin = if has_stdin { Some(Vec::new()) } else { None };
-        let mut child = tokio::task::spawn_blocking(move || spawn(&cmd))
+        let mut child = tokio::task::spawn_blocking(move || {
+            let child = spawn(&cmd);
+            if cmd.secret_output {
+                for (_, v) in cmd.env.iter_mut() {
+                    kajigger_common::secret::wipe_string(v);
+                }
+            }
+            child
+        })
             .await
             .map_err(|e| io::Error::other(format!("spawn task failed: {e}")))??;
 

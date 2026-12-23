@@ -101,6 +101,17 @@ const files: FileRec[] = [
     all_clients: false, client_ids: [2], hidden: false, unpack: "library", unpack_path: null, current: 402,
     created_at: daysAgo(90), created_by_name: "Marcus Lee", updated_at: daysAgo(21), updated_by_name: "Marcus Lee",
   },
+  // The images of the "Acme standard workstation" configuration (configurations.ts), which places them itself.
+  {
+    id: 5, name: "Acme wallpaper", file_name: "acme-wallpaper.jpg", description: "Desktop background for standard workstations.",
+    all_clients: true, client_ids: [], hidden: false, unpack: "none", unpack_path: null, current: 501,
+    created_at: daysAgo(15), created_by_name: "Priya Shah", updated_at: daysAgo(15), updated_by_name: "Priya Shah",
+  },
+  {
+    id: 6, name: "Acme lock screen", file_name: "acme-lock.jpg", description: "Lock screen image for standard workstations.",
+    all_clients: true, client_ids: [], hidden: false, unpack: "none", unpack_path: null, current: 601,
+    created_at: daysAgo(15), created_by_name: "Priya Shah", updated_at: daysAgo(15), updated_by_name: "Priya Shah",
+  },
 ];
 
 const versions: Version[] = [
@@ -112,6 +123,8 @@ const versions: Version[] = [
   version(3, 1, 6_412, "ledger-settings.xml", 30, "Jordan Ellis", { signature: { status: "unsigned", signer: null, device_id: null, device_name: "SRA-WS-101", reported_at: daysAgo(29) } }),
   version(4, 2, Math.round(41.8 * MiB), "ImagingBridge-5.1.zip", 21, "Marcus Lee", { note: "5.1: works with the new sensors", zip: { entries: 38, unpacked_size: Math.round(96.3 * MiB) } }),
   version(4, 1, Math.round(40.9 * MiB), "ImagingBridge-5.0.zip", 90, "Marcus Lee", { zip: { entries: 36, unpacked_size: Math.round(94.1 * MiB) } }),
+  version(5, 1, Math.round(1.8 * MiB), "acme-wallpaper.jpg", 15, "Priya Shah"),
+  version(6, 1, Math.round(2.1 * MiB), "acme-lock.jpg", 15, "Priya Shah"),
 ];
 // The driver's older version: one engine calls it suspicious (Make current asks first). The settings file is unknown.
 versions.find((v) => v.id === 201)!.vt = vtFound(versions.find((v) => v.id === 201)!.sha256, daysAgo(63), 0, 1);

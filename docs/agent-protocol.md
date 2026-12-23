@@ -35,7 +35,7 @@ Response `200`:
 
 - `signing` is the publisher list of section 10, so `itkj-agent install` pins it before the agent first connects.
 - `it_folder` is the IT folder for the device's client (section 15.1), which `itkj-agent install` creates and locks
-  before the service starts.
+  before the service starts. The server leaves it out when it cannot read it; the agent then gets it with its policy.
 - The request carries exactly one of `deploy_id` and `token`:
   - `deploy_id` is the deployment ID of a client root or a folder: a GUID that every client and folder has, which never
     changes and is not a secret. A client root's ID places a new device by its class (the deepest folder whose
@@ -247,7 +247,7 @@ connection started ends with it.
   "capabilities": ["script", "choco", "windows_update", "defender", "lockdown", "tray", "run_as_user", "remote", "ghost",
                    "ghost_user_context", "ghost_files", "ghost_files_tree", "snmp_relay", "bitlocker_enable",
                    "software_icons", "desktop_preview", "server_address", "software_replace", "choco_business",
-                   "file_library", "script_fields", "jit"] }
+                   "file_library", "script_fields", "jit", "configurations", "config.wifi", "config.browser", "config.taskbar"] }
 ```
 
 The server only sends a message that depends on a capability to an agent that announced it. `ghost` (section 11)
@@ -278,6 +278,7 @@ keeps the IT folder and library files (section 15): it reads the policy's `libra
 jobs, and runs `library_fetch`. The server sends jobs that name library files only to agents that announced it.
 `script_fields` (agent 0.1.44 and later) means the agent gives scripts the custom field values in a `script` job's
 `fields` (section 3). The server leaves `fields` out for an agent without it, which would ignore them.
+`configurations` and `config.<type>` (agent 0.1.44 and later) mean the agent applies configurations (section 16).
 
 `safe_mode` is true when the agent runs with `--safe` (development): it reports inventory and runs scripts but
 refuses anything that changes system protection or installs software (see section 5).
@@ -303,7 +304,7 @@ heartbeat to the next. The agent leaves out volumes Windows reports as removable
 **`inventory`** (one frame per section; sent after `welcome`, then every `inventory_minutes`, and after any job that changes it)
 
 ```json
-{ "type": "inventory", "section": "system | remote | jit | software | patches | antivirus | threats | encryption | library", "data": { } }
+{ "type": "inventory", "section": "system | remote | jit | software | patches | antivirus | threats | encryption | library | configurations", "data": { } }
 ```
 
 `data` per section:
@@ -313,7 +314,11 @@ heartbeat to the next. The agent leaves out volumes Windows reports as removable
   utc_offset_minutes (current offset from UTC, for example -300), last_boot_at, local_ips[], mac_addresses[],
   bios: {vendor, version, date}, disks: [{model, size, media_type, serial, health}],
   nics: [{name, description, mac, ips[], gateway, dns[], dhcp, speed_bps}], gpus: [{name, driver_version}],
-  bitlocker: [{volume, protection_status}], tpm: {present, version}, secure_boot }`.
+  bitlocker: [{volume, protection_status}], tpm: {present, version}, secure_boot,
+  firewall: {running, profiles: {domain, private, public}, products: [name]} }`.
+  `firewall` (agent 0.1.44 and later): whether Windows Firewall's service runs, whether the firewall is on for each
+  network profile as it is in effect (Group Policy included), and the other firewalls Security Center lists as on
+  (workstations). Left out when it could not be read.
   The server stores the whole section for the device page up to 64 KiB (as JSON); a larger one updates the device's
   fields but leaves the stored section as it was. A device's own `system` reports start a NetBox synchronization at
   most every 10 minutes (enrollment and technician changes synchronize at once).
@@ -452,7 +457,7 @@ password only through an audited request (see `docs/api/rmm.md`).
 **`event`** (things the agent noticed on its own)
 
 ```json
-{ "type": "event", "kind": "threat_detected | condition | isolation_changed | user_logon | agent_updated | agent_update | agent_update_failed | reboot_initiated | server_address | library",
+{ "type": "event", "kind": "threat_detected | condition | isolation_changed | user_logon | agent_updated | agent_update | agent_update_failed | reboot_initiated | server_address | library | configuration | policy_refused",
   "severity": "info | success | warning | error", "message": "human-readable", "data": { } }
 ```
 
@@ -466,9 +471,14 @@ Required `data` by kind:
 - `server_address` (section 2.5): `{ "state": "moved" | "waiting" | "failed" | "reverted", "from": "<url>", "to": "<url>", "error": "..." }`
   (`error` only with `failed` and `reverted`).
 - `library` (section 15.7): `{ "action": "...", "file_id": 12, "version_id": 40, "name": "...", "path": "...", "detail": "..." }`.
+- `configuration` (section 16.35): `{ "action": "...", "item_id": 71, "configuration_id": 7, "revision": 3, "name": "...", "key": "...", "detail": "..." }`.
+- `reboot_initiated` for a configuration (stage 3, section 16.18): `{ "delay_seconds": 900, "reason": "configuration", "source": "configuration", "item_ids": [75, 76] }`
+  (`delay_seconds` 900 with `at_time`, 60 with `when_idle`).
 - `agent_update_failed` (severity `error`, section 10): `{ "component": "agent" | "tray", "version": "...", "reason": "..." }` for a
   downloaded build that was refused, or `{ "component": "signing", "reason": "..." }` for a publisher list that was
   refused (section 10.1).
+- `policy_refused` (severity `error`, section 4): `{ "version": 1234, "kept_version": 1200, "reason": "..." }`. Sent once per
+  version (stored with the other events, so it survives a lost connection).
 
 The server keeps an event's `data` in the device's activity only up to 16 KiB (as JSON); larger data is recorded as
 `{ "truncated": true, "bytes": n }` and the message is kept. It acts on the fields above as before.
@@ -486,6 +496,13 @@ The recovery password the job just added. It travels only over the live connecti
 never logged, and never part of the job's output or result. The agent sends it again every 20 seconds until the
 server answers, for up to two minutes. The server accepts it only for a `bitlocker_enable` job of this device that is
 `sent` or `running`, for the job's drive, and with a well-formed key ID and password. Repeating it stores nothing new.
+
+**`config_secret_request`** `{ "type": "config_secret_request", "id", "item_id", "secret_version" }`: the
+agent asks for the secrets of one configuration part (section 16.33). Sent only on the live connection, never queued.
+
+**`admin_password_escrow`** and **`admin_password_set`** (agents with `config.admin_password`): a local
+administrator password the agent is about to set, and whether it set it (section 16.35). Only on the live
+connection, never queued; the password is never logged.
 
 **`jit_up`** `{ "type": "jit_up", "payload": { ... } }`: a frame from the JIT admin module's broker, relayed
 unchanged (section 14.3). Only while the device is approved; never stored in the outbox.
@@ -562,6 +579,13 @@ it again. Otherwise `stored: false` with an `error` that never repeats the passw
 agent is not waiting for is ignored.
 
 **`ping`** `{ "type": "ping" }`
+
+**`config_secret`** and **`configurations_retry`** (agents with `configurations`): a configuration part's secrets for the
+agent's `config_secret_request`, and "apply configurations now" (sections 16.33 and 16.35).
+
+**`admin_password_escrow_ack`**, **`admin_password_set_ack`**, and **`admin_password_rotate`** (agents with
+`config.admin_password`): the server stored an escrowed password, recorded its outcome, or asks for a rotation now
+(section 16.35).
 
 **`server_address`** `{ "type": "server_address", "url": "https://rmm.example.com" }`: the server's address is now
 this https URL; the agent checks it and moves there (section 2.5).
@@ -817,6 +841,7 @@ protects builds only.
 | `uninstall_agent` | `{ }` | Removes the service, tray, and data, after sending the final update. Keeps no device keys (section 1.1). |
 | `library_fetch` | `{ files: [...] }` | Places library files ahead of time (section 15.3). At most 100 files. |
 | `bitlocker_enable` | `{ mount_point: "C:", encryption_method: "XtsAes128"\|"XtsAes256"\|"Aes128"\|"Aes256", used_space_only: true, hardware_test: false }` | Turns BitLocker on for the Windows drive, recovery key first (section 3.2). Final `result`: `{ mount_point, protector_id, status, protection, percent, method, used_space_only, restart_required }`. Followed by `encryption` inventory. |
+| `bitlocker_resume` | `{ mount_point: "C:" }` | Turns suspended BitLocker protection of the Windows drive back on (section 3.3). Final `result`: `{ mount_point, status, protection, percent, method }`. Followed by `encryption` inventory. |
 
 `run_as: "user"` runs the process in the active console session with the signed-in user's token
 (`WTSQueryUserToken` + `CreateProcessAsUser`). If nobody is signed in the job fails with `error: "no user is signed in"`.
@@ -1041,15 +1066,28 @@ device whose agent announced `bitlocker_enable` and is not in safe mode, whose p
 (`agent.escrow_recovery_keys`), and which has no other `bitlocker_enable` job queued or running. Data drives are not
 covered yet.
 
+### 3.3 Resuming BitLocker (`bitlocker_resume`)
+
+For a Windows drive that is fully encrypted while its protection is suspended (protection off, protectors present).
+Capability `bitlocker_resume` (agent 0.1.44 and later).
+
+1. The agent reads the volume again. The job fails before any change when `mount_point` is not the Windows drive, the
+   drive is not fully encrypted, or it has no TPM protector or no recovery password. When protection is already on the
+   job succeeds and changes nothing.
+2. It runs `Resume-BitLocker` and reads the volume: the job succeeds only when protection is then on.
+
+It shares the lock of `bitlocker_enable` (one of either at a time), and the server queues it only when it holds a
+recovery key for the drive.
+
 ## 4. Policy config
 
 The server sends the *effective* policy (parent chain already merged). Every key is optional; the agent
 uses the defaults shown when a key is absent. `null` counts as absent (the default applies), and `null` items in a
 list are left out. A value of the wrong type (a number as a string, a fraction where a whole number belongs) makes
-the agent refuse the whole policy: it keeps the policy it had, logs why on the device (`itkj-agent status` shows it
-too, section 8), and its heartbeats go on
-reporting the old `policy_version`. Keys the agent does not know are ignored; `agent.trust_signing_certificate`
-(section 10) and `antivirus.on_threat.create_ticket` and `alert_severity` are for the server only.
+the agent refuse the whole policy, and so does a value that crashes the code that reads it: it keeps the policy it had,
+logs why on the device (`itkj-agent status` shows it too, section 8), reports a `policy_refused` event (section 2; the
+device's activity shows it), and its heartbeats go on reporting the old `policy_version`. Keys the agent does not know
+are ignored; `agent.trust_signing_certificate` (section 10) and `antivirus.on_threat.create_ticket` and `alert_severity` are for the server only.
 
 ```json
 {
@@ -1060,9 +1098,14 @@ reporting the old `policy_version`. Keys the agent does not know are ignored; `a
   "conditions": [ ...4.3, agent-evaluated types only... ],
   "desktop_preview": { ...section 13, present only while previews are on... },
   "jit": { ...section 14.1, present only while the JIT admin module is on... },
-  "library": { ...section 15.2... }
+  "library": { ...section 15.2... },
+  "configurations": { ...section 16.1... }
 }
 ```
+
+The agent takes back what a new policy no longer lists (configurations, library files, the JIT admin module), so the
+server sends a policy only when it could read every part of it. While its database does not answer, it sends none: the
+device keeps the policy it has, and the server looks again at the next heartbeat.
 
 Scheduled scripts, software deployment, and patch windows are scheduled by the server, which sends ordinary
 jobs when they are due. The agent does not need to understand those policy sections.
@@ -1265,10 +1308,15 @@ The agent checks these once a minute and sends an `event` with `kind: "condition
   antivirus is on. Agents up to 0.1.43 hold it back for as long as Defender does not answer.
 - The server notes when a device last reported its `antivirus` section. The report counts for two inventory intervals
   (`agent.inventory_minutes`) and two hours, four hours by default. After that the server shows the device's protection
-  as not known, and the `av_health` condition raises an alert once the device has been connected for two hours: enough
-  for a scan for updates and a first report that was held back. When the interval becomes shorter, the device has the new
-  limit from that moment, or what was left of the old one if that is less. A longer interval does not make an overdue
-  report current again; only the next report does.
+  as not known, the compliance check no longer passes, and the `av_health` condition raises an alert once the device has
+  been connected for two hours: enough for a scan for updates and a first report that was held back. A device that was
+  away when the report became overdue keeps its last answer, shown with the date of its last contact, for up to 30 days:
+  the server compares the times it noted itself, the last connection or heartbeat and when the report was due. Once the
+  device is back, the answer stays for two hours of connected time. The server adds up the connections, so a computer
+  that wakes for a minute at night keeps its answer, and one that is connected for two hours in all without a report does
+  not, until it reports. When the interval becomes shorter, the device has the new limit from that moment, or what was
+  left of the old one if that is less. A longer interval does not make an overdue report current again; only the next
+  report does.
 - Agents up to 0.1.43 send no `antivirus` section while Defender is off, which is how Windows leaves it beside another
   antivirus product. An overdue report of such an agent raises an alert only when Defender was the active antivirus in
   the last report, no other product is known, and that report arrived after the server began to note the time of reports
@@ -1305,7 +1353,8 @@ The agent checks these once a minute and sends an `event` with `kind: "condition
 
 `itkj-agent run --safe` is for development on a machine you care about. In safe mode the agent refuses the
 job kinds `software_install`, `software_uninstall`, `software_upgrade`, `software_replace`, `patch_install`, `av_threat_action`,
-`av_enable`, `reboot`, `shutdown`, `process_kill`, `uninstall_agent`, `bitlocker_enable`, and `library_fetch` with
+`av_enable`, `reboot`, `shutdown`, `process_kill`, `uninstall_agent`, `bitlocker_enable`, `bitlocker_resume`, and
+`library_fetch` with
 `status: "failed", error: "refused: agent is in safe mode"`, never changes Defender preferences, and never
 touches the firewall. Scripts still run, as the user who started the agent, except scripts that name library files
 (section 15), which are refused the same way.
@@ -1411,9 +1460,14 @@ service talk besides the files above.
 
 | Direction | `type` | Fields |
 |---|---|---|
-| tray to service, first | `hello` | `{ version, features: ["printers"] }`, within 3 seconds of connecting (10 before agent 0.1.42) |
+| tray to service, first | `hello` | `{ version, features: ["printers", "settings"] }`, within 3 seconds of connecting (10 before agent 0.1.42) |
 | service to tray | `printers_request` | `{ id, request }`. `request` is `{ op: "list" }`, `{ op: "jobs", printer }`, or `{ op: "job_control", printer, job_id, action: "cancel"\|"pause"\|"resume"\|"restart", expect: { document?, submitted? } }` |
 | tray to service | `printers_answer` | `{ id, status: "ok"\|"stale"\|"failed", error, result }` |
+| service to tray | `settings_changed` | `{ }`, to trays whose hello lists the feature `settings` (agent 0.1.44 and later), after values were written into that user's hive (section 16.35). No answer. Stage 2: `{ "wallpaper": true }` when the desktop wallpaper changed, for trays that also list `wallpaper` (16.11). |
+| service to tray | `drives_changed` | Stage 3, feature `drives`: `{ id, connect: ["S"], disconnect: [{ letter, path }] }` (16.23, 16.35) |
+| tray to service | `drives_result` | `{ id, results: [{ letter, ok, error }] }` |
+| service to tray | `set_default_printer` | Stage 3, feature `default_printer`: `{ id, printer }` (16.24, 16.35) |
+| tray to service | `default_printer_result` | `{ id, ok, error }` |
 
 - `list` answers `{ printers: [{ name, server, status: [..], jobs, driver, port, location, comment }], default }`:
   the user's connections (`EnumPrinters` with `PRINTER_ENUM_CONNECTIONS`) and their default printer.
@@ -2817,3 +2871,1874 @@ Sent after each change the library makes and with the hourly inventory:
 | `folder_problem` | `error` | The IT folder cannot be used (`detail` says why); nothing is placed until it can. |
 | `folder_moved` | `info` | The IT folder changed and the library files moved; the old folder's other content stayed. |
 | `failed` | `error` | A file kept by policy could not be placed (once per file and version, and again when the reason changes). |
+
+## 16. Configurations
+
+Configurations are Windows settings a technician defines once and policies apply (design:
+`docs/plans/configurations.md`). A configuration is a named bundle, like a Group Policy Object: it holds 1 to 50
+parts, each of one type (stage 1 has `wifi`, `browser`, and `taskbar`; 16.5 to 16.17 are the stage 2 contract and 16.18 to 16.31 the stage 3 contract; 16.36 to 16.40 came after), and policies and device overrides attach whole
+bundles. The agent never sees the bundle as such: each part arrives as one item of its own, carrying the bundle's ID
+and revision. The agent applies items, keeps them applied, undoes them when they are removed, and reports per item
+(that is, per part) how it went; the server rolls parts up into their bundle.
+
+Capabilities (agent 0.1.44 and later): `configurations` (the policy section, the inventory section, the events, the
+secret messages, and `configurations_retry`), and one per type: `config.wifi`, `config.browser`, `config.taskbar`. The
+server sends the section only to an agent that announced `configurations`, and an item only when the agent announced
+its type; while the device is offline it goes by the last reported agent version (0.1.44 supports all three).
+
+### 16.1 Policy section `configurations`
+
+The server adds this section for an agent with the capability, built from the policy's `configurations` list (merged
+by `id`, like `files`) and the device's overrides:
+
+```json
+"configurations": {
+  "items": [
+    { "id": 71, "configuration_id": 7, "revision": 3, "type": "wifi", "name": "Office: Acme", "scope": "machine",
+      "settings": { "ssid": "Acme", "security": "wpa2_personal", "auto_connect": true, "hidden": false },
+      "secret_version": 2, "skip": [] },
+    { "id": 72, "configuration_id": 7, "revision": 3, "type": "browser", "name": "Office: Chrome and Edge", "scope": "machine",
+      "settings": { "browsers": ["chrome", "edge"],
+                    "policies": [ { "name": "HomepageLocation", "value": "https://intranet.example", "level": "mandatory" },
+                                  { "name": "ExtensionInstallForcelist", "value": ["aapbdbdomjkkjkaonfhkkikfgjllcleb"], "level": "mandatory" },
+                                  { "name": "PasswordManagerEnabled", "value": false, "level": "recommended" } ] },
+      "skip": ["edge:HomepageLocation"] },
+    { "id": 91, "configuration_id": 9, "revision": 1, "type": "taskbar", "name": "Desktop: Taskbar and Start", "scope": "user",
+      "settings": { "skip_admins": false,
+                    "values": { "start_alignment": { "value": "left", "mode": "once" },
+                                "search": { "value": "hidden", "mode": "enforce" } } },
+      "skip": [] }
+  ]
+}
+```
+
+- Each item is one part of a configuration. `id` is the part's ID: unique across all configurations and stable
+  across edits, so the agent's ledger, reports, events, secrets, and retries all go by it. `configuration_id` is the
+  bundle's ID and `revision` the bundle's revision (it rises when any of its parts changes); all three are positive
+  integers. An item without a usable `configuration_id` is reported `failed` and changes nothing. `name` (at most 200
+  characters) is `<bundle name>: <part label>` (the label is the SSID for `wifi`, the type's name otherwise) and is
+  for reports and logs only.
+- `items` is ordered strongest first: bundles in the order the policy and overrides rank them, and each bundle's
+  parts in the bundle's order. A bundle may hold several `wifi` parts (different SSIDs) but at most one `browser` and
+  one `taskbar` part, and two parts of one bundle never share a conflict key; between bundles, conflicts are settled
+  by `skip` as below. `scope` is `machine` or `user` and always
+  matches the type (`taskbar` is `user`, the others `machine`).
+- `skip` lists the conflict keys (named in each type's section) of this item that a stronger item sets; the agent leaves those alone
+  for this item (it neither sets nor undoes them because of it). An item whose every key is skipped is not sent.
+- `secret_version` (types with secrets) rises whenever the secret changes; the secret itself is never in the policy
+  (16.33).
+- **Absent section** (an older server, or a section the agent cannot read): the agent changes nothing, applies
+  nothing new, and undoes nothing. A section it cannot read is logged, as for `library`, and does not refuse the rest of
+  the policy. `items: []` means every configuration was removed.
+- **Unknown type or bad settings:** the agent checks every item against the rules below. An item it cannot accept is
+  reported `failed` (`detail` says why, `unsupported type "x"` for an unknown type) and changes nothing; the other
+  items still apply.
+- **When it acts:** at once when the policy changes, at service start, 5 seconds after a user signs in (user scope),
+  when the server sends `configurations_retry`, and in an hourly check that reads what each item set and corrects what
+  differs (drift). In safe mode nothing is applied or undone: each item is reported `failed` with `detail: "skipped:
+  agent is in safe mode"`, and each configuration the ledger still holds changes for that is no longer in `items` is
+  reported `removing` with the same detail. Both keep `applied_at` and the drift counters from the ledger.
+
+### 16.2 Type `wifi` (machine)
+
+```json
+{ "ssid": "Acme", "security": "wpa2_personal | wpa3_personal | open", "auto_connect": true, "hidden": false }
+```
+
+- `ssid`: 1 to 32 bytes of UTF-8, no control characters. `security`: for a network in WPA2/WPA3 mixed mode use
+  `wpa2_personal`. `auto_connect` (default true): connect automatically when in range. `hidden` (default false): the
+  network does not broadcast its name. Secret `password` (all but `open`): 8 to 63 printable ASCII characters, or
+  exactly 64 hex digits.
+- The agent builds the WLAN profile XML itself from these fields (escaped; profile name = SSID; `WPA2PSK`/`AES`,
+  `WPA3SAE`/`AES`, or `open`/`none`; `passPhrase` or `networkKey`; key not protected, Windows protects it when it stores
+  it) and sets it as an all-users profile with `WlanSetProfile` on every wireless interface. Never `netsh`, so the
+  password is never on a command line.
+- Check: `WlanGetProfile` (with the plaintext key, as SYSTEM) on each interface; the fields must match and the key's
+  HMAC-SHA-256 under the agent's own random ledger key must equal the one recorded when it was set. A difference
+  is drift: the agent asks for the secret (16.33) and sets the profile again. The secret is asked for only when an
+  interface needs the profile set; interfaces that already match are left alone.
+- When `WlanSetProfile` fails on an interface, that interface waits 15 minutes before the next try, doubling after each
+  failure up to 6 hours (the item is `failed` until then, `detail` naming the error and when it is tried again); a
+  success ends the wait. So one broken adapter never spends the server's 10 requests an hour (16.33).
+- No wireless interface, the WLAN AutoConfig service not running, or no WLAN support installed (a server without
+  the Wireless LAN Service feature; the agent loads `wlanapi.dll` only when needed, so it starts there): 
+  `not_applicable` (`detail` says which); an interface added later gets the profile at the next check.
+- A profile of the same name that was there before is replaced (the ledger records that it existed). Undo deletes
+  the profile from every interface it was set on. An interface that is not present then (an unplugged USB adapter, or
+  every interface while the WLAN service is stopped) keeps the record, and the item stays `removing`, until it is
+  back. 30 days after the removal began the interfaces still missing are given up, with an `info` event naming how
+  many kept the profile.
+- Conflict key: `wifi:<ssid in lowercase>`.
+- Stage 3 adds enterprise networks (`wpa2_enterprise`, `wpa3_enterprise`, PEAP): 16.26.
+
+### 16.3 Type `browser` (machine)
+
+```json
+{ "browsers": ["chrome", "edge"],
+  "policies": [ { "name": "HomepageLocation", "value": "https://intranet.example", "level": "mandatory | recommended" },
+                { "name": "IncognitoModeAvailability", "value": 1, "browsers": ["chrome"] },
+                { "name": "InPrivateModeAvailability", "value": 1, "browsers": ["edge"] } ] }
+```
+
+- `browsers`: one or more of `chrome`, `edge`, `brave`. `policies`: 1 to 200 entries. Firefox is a type of its own (16.36).
+- An entry's own `browsers` (optional) is a non-empty subset of the item's `browsers`; the entry is written only for
+  those, and its conflict keys are only theirs. Absent means all of the item's browsers. It exists because some
+  policies have different names in Edge, or exist in one browser only (`TorDisabled` in Brave). Names are unique per
+  browser (case ignored), so a `HomepageLocation` entry for `chrome` and another for `edge` are both valid.
+- `level` (default `mandatory`).
+- `name`: `^[A-Za-z][A-Za-z0-9]{0,99}$`, and not `Recommended` (case ignored): a list policy of that name would be
+  the `Recommended` subkey itself, and setting it would replace every recommended policy. `value`: text (at most 8,192 characters, no NUL), a whole number from 0 to
+  4,294,967,295, `true`/`false`, or a list of 1 to 1,000 texts (each at most 2,048 characters, no NUL). Dictionary
+  policies are given as their JSON text.
+- Where it goes: `HKLM\SOFTWARE\Policies\Google\Chrome` (Chrome), `HKLM\SOFTWARE\Policies\Microsoft\Edge` (Edge), and
+  `HKLM\SOFTWARE\Policies\BraveSoftware\Brave` (Brave); `level: recommended` uses the `Recommended` subkey of each. Text is `REG_SZ`, numbers `REG_DWORD`, `true`/`false`
+  `REG_DWORD` 1/0. A list is a subkey named after the policy holding `REG_SZ` values `1`, `2`, ... in order; the agent
+  owns that whole subkey while it sets the policy. Nothing outside those keys is ever written.
+- When the policy changes level, the value at the old level is undone.
+- Warning (not a failure): on a device that is neither joined to a domain nor Entra-joined, the item is `applied`
+  with the warning `This device is not domain-joined or managed, so Chrome, Edge, and Brave ignore some policies here
+  (for example the homepage and startup pages).`
+- Conflict keys: `<browser>:<name in its given case>`, compared case-insensitively, one per browser the entry is
+  written for (`chrome:HomepageLocation`), whatever the level.
+
+### 16.4 Type `taskbar` (user)
+
+```json
+{ "skip_admins": false,
+  "values": { "start_alignment": { "value": "left | center", "mode": "once | enforce" },
+              "search": { "value": "hidden | icon | box | icon_label", "mode": "once" },
+              "task_view": { "value": false, "mode": "once" }, "widgets": { "value": false, "mode": "once" },
+              "copilot": { "value": false, "mode": "once" }, "start_recent_files": { "value": false, "mode": "once" } } }
+```
+
+At least one value. Each one, under `HKU\<SID>\Software\Microsoft\Windows\CurrentVersion\`:
+
+| Key | Value | Data |
+|---|---|---|
+| `start_alignment` | `Explorer\Advanced\TaskbarAl` | left 0, center 1 (Windows 11 only; on Windows 10 that value is `not_applicable`) |
+| `search` | `Search\SearchboxTaskbarMode` | hidden 0, icon 1, box 2, icon_label 3 |
+| `task_view` | `Explorer\Advanced\ShowTaskViewButton` | false 0, true 1 |
+| `widgets` | `Explorer\Advanced\TaskbarDa` | false 0, true 1 |
+| `copilot` | `Explorer\Advanced\ShowCopilotButton` | false 0, true 1 |
+| `start_recent_files` | `Explorer\Advanced\Start_TrackDocs` | false 0, true 1 |
+
+All are `REG_DWORD`. After writing, the agent reads each value back; one Windows refused or changed back is reported
+on that user (`failed`, `Windows refused the change to TaskbarDa`).
+
+- **Mode `once`** (default): written once per user profile and revision; when a later revision changes that value it
+  is written once again. Afterward the user may change it and the agent leaves it.
+- **Mode `enforce`:** written, and at each check written again when it differs (drift).
+- **Which users:** profiles in `ProfileList` whose SID starts with `S-1-5-21-` or `S-1-12-1-`, except the JIT admin
+  module's temporary accounts and, with `skip_admins`, members of the local Administrators group. A profile whose
+  hive is loaded (`HKU\<SID>`) is written at once; any other at its owner's next sign-in (`waiting_sign_in` until
+  then). The agent never loads a user's `NTUSER.DAT` itself.
+- **New users:** `once` values are also written into the default profile (`%SystemDrive%\Users\Default\NTUSER.DAT`,
+  loaded under `HKU\ITKJ_Default` for the write and unloaded at once), so new profiles start with them. When the
+  default hive cannot be loaded (in use), it is tried at the next check; this is a warning, not a failure.
+- **Taking effect:** after writing to a signed-in user, the service sends `settings_changed` to that user's tray
+  (16.35). Some values take effect only at the next sign-in; the agent never restarts Explorer.
+- Conflict keys: `taskbar:<key>` (`taskbar:search`).
+
+### 16.5 Stage 2 types: common rules
+
+Sections 16.6 to 16.17 are the stage 2 contract. Agents that support a type announce it
+(capabilities below), and the server sends an item of that type only to such agents, as in stage 1.
+
+| Type | Section | Capability | Scope | `multiple` |
+|---|---|---|---|---|
+| `time` | 16.6 | `config.time` | machine | no |
+| `registry` | 16.7 | `config.registry` | `machine` or `user` (from `settings.hive`) | yes |
+| `script` | 16.8 | `config.script` | `machine` or `user` (from `settings.run_as`) | yes |
+| `power` | 16.9 | `config.power` | machine | no |
+| `screen_lock` | 16.10 | `config.screen_lock` | machine | no |
+| `wallpaper` | 16.11 | `config.wallpaper` | `user` when `desktop` is set, else `machine` | no |
+| `local_accounts` | 16.12 | `config.local_accounts` | machine | no |
+| `explorer` | 16.13 | `config.explorer` | user | no |
+| `hardening` | 16.14 | `config.hardening` | machine | no |
+| `restrictions` | 16.15 | `config.restrictions` | machine | no |
+| `password_policy` | 16.16 | `config.password_policy` | machine | no |
+| `features_services` | 16.17 | `config.features_services` | machine | no |
+
+- **`multiple`** says whether one bundle may hold more than one part of the type (stage 1: `wifi` yes, `browser` and
+  `taskbar` no). Parts of one bundle still never share a conflict key.
+- **Scope** is fixed per type, except where the table names the setting that decides it; the item's `scope` must
+  match (16.1).
+- **Settings.** In the settings below, an optional field that is absent (or `null`) means "leave this alone": the
+  agent neither sets nor undoes it. At least one optional field per type must be set; the server refuses an empty
+  part and the agent reports it `failed`. In stage 2 types unknown fields are refused (`failed`, naming the field),
+  so a newer server's field is never silently ignored.
+- **Machine settings are enforced** (applied on change, checked hourly, drift corrected and counted, 16.32). **User
+  settings** take `mode: "once" | "enforce"` per value, as `taskbar` (16.4), default `once`, and reach users as
+  `taskbar` does: loaded hives at once, others at sign-in, `once` values also into the default profile, JIT accounts
+  left out, `skip_admins` where the type has it.
+- **Goal states** (time zone, the Administrator account's new name) are set once per revision and never undone; the
+  ledger records them only for the report.
+- **New states** (stage 2 agents): `waiting_download` (a file from the library is on its way, 16.11) and
+  `waiting_restart` (Windows applies the change at the next restart; undoing such a change waits for a restart
+  too, and keeps a removed part in the report until then: registry values Windows reads at start, and places
+  such as a feature whose undo returned 3010). A restart is told by Windows' boot counter, `BootId` under
+  `HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters`, which rises at every
+  start of Windows: the ledger records it with each change that waits, and the wait ends once it differs. The clock
+  plays no part, so setting the time (the `time` type's own resync included) never passes for a restart. While
+  the counter cannot be read, nothing counts as restarted. (Lab item: whether a start from fast startup, which
+  is not a restart, raises the counter too; if it does, such a start ends the wait early.) `waiting_restart` does not set the heartbeat's
+  `reboot_pending`, which keeps to Windows' own markers (section 4.4); the configuration's state says it. The agent
+  never restarts a device for a configuration (stage 3: except `domain_join` and `device_name` parts that ask for
+  it, 16.18). In the order of 16.34 they come after
+  `waiting_secret`: `failed`, `waiting_secret`, `waiting_download`, `waiting_restart`, `waiting_sign_in`, `removing`,
+  `applied`, `not_applicable`.
+- **Edition and build checks** use `EditionID` and `CurrentBuildNumber` from `HKLM\SOFTWARE\Microsoft\Windows
+  NT\CurrentVersion`. "Windows 11" means build 22000 or later.
+- **Typed places.** Every registry value a typed configuration writes (the tables in 16.2 to 16.17) belongs to that
+  type. A `registry` part (16.7) naming one is refused (`use the <type> type for <place>`), so each place has one
+  owner and one conflict key.
+- **Group Policy and MDM.** Where a type writes a value that domain Group Policy or MDM also sets, the hourly check
+  finds it changed back and the key becomes `contested` (16.34), as in stage 1. Types that name a domain rule
+  (`on_domain`) say so.
+- **Secrets:** none of the stage 2 types has one.
+
+### 16.6 Type `time` (machine)
+
+```json
+{ "time_zone": "W. Europe Standard Time", "automatic_time_zone": null,
+  "ntp": { "servers": ["ntp.example.com", "pool.ntp.org"], "interval_minutes": 60, "on_domain": "skip" } }
+```
+
+- `time_zone`: a Windows time zone ID, the name of a subkey of `HKLM\SOFTWARE\Microsoft\Windows
+  NT\CurrentVersion\Time Zones` (1 to 128 characters: letters, digits, spaces, and `.-+()`). The server checks it
+  against the list it ships; the agent checks that the subkey exists on the device (else that key is `failed`: `this
+  Windows does not know the time zone "<id>"`).
+- `automatic_time_zone`: `true` (Windows sets the zone from the device's location) or `false`. With `time_zone` set,
+  it must be absent or `false`; `time_zone` and `automatic_time_zone: true` together are refused.
+- `ntp.servers`: 1 to 5, each a DNS host name (at most 253 characters, RFC 1123 labels) or an IPv4 or IPv6 address,
+  unique. `ntp.interval_minutes`: 15 to 1,440, default 60. `ntp.on_domain`: `skip` (default) or `force`.
+- **Applies.**
+  - `time_zone`: the agent checks the zone's subkey and runs `tzutil.exe /s "<id>"` from System32 (which sets the
+    zone with its dynamic daylight saving rules and holds the privilege it needs), and sets automatic time zone off
+    (`HKLM\SYSTEM\CurrentControlSet\Services\tzautoupdate\Start` = 4) so Windows does not change it back.
+  - `automatic_time_zone`: `tzautoupdate\Start` = 3 (on) or 4 (off). Windows needs location access for it; when
+    `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\location\Value` is `Deny`,
+    or `restrictions.location` (16.15) turns location off, the key is `applied` with the warning `Location is off on
+    this device, so Windows cannot set the time zone by itself.` The agent never changes location consent.
+  - `ntp`: under `HKLM\SYSTEM\CurrentControlSet\Services\W32Time`: `Parameters\NtpServer` = the servers joined by
+    spaces, each with `,0x9` (`REG_SZ`), `Parameters\Type` = `NTP`, `TimeProviders\NtpClient\SpecialPollInterval` =
+    the interval in seconds (`REG_DWORD`), and `Start` = 2 (W32Time starts automatically; a workgroup device
+    otherwise starts it only now and then). Then it starts W32Time if it is stopped and runs `w32tm.exe /config
+    /update` and `w32tm.exe /resync /nowait` from System32.
+- **Checks** (hourly): `GetDynamicTimeZoneInformation().TimeZoneKeyName`, the `tzautoupdate` and W32Time values.
+  Once a day, and after each `ntp` change, the agent sends one SNTP request (RFC 4330, UDP 123, 5-second timeout) to
+  the first server that answers, in list order; an offset over 60 seconds, or no server answering, is a warning on
+  the item (`The clock is 95 seconds behind ntp.example.com.`, `No NTP server answered.`), not a failure.
+- **Domain.** On a device joined to Active Directory with `on_domain: "skip"`, the `time:ntp` key is
+  `not_applicable` (`joined to a domain; the clock follows the domain`). On a domain controller it is
+  `not_applicable` whatever `on_domain` says.
+- **Undo.** `time_zone` and `automatic_time_zone` are goal states (plan D3) and stay. `ntp` values go back to what
+  they were (ledger rules, 16.32), then `w32tm /config /update`.
+- Conflict keys: `time:time_zone` (for `time_zone` and `automatic_time_zone` alike), `time:ntp`.
+- Typed places: the `tzautoupdate\Start` value and the four W32Time values above.
+
+### 16.7 Type `registry` (machine or each user; `multiple`)
+
+```json
+{ "hive": "machine", "skip_admins": false,
+  "values": [ { "path": "SOFTWARE\\Acme\\Client", "name": "Server", "type": "sz", "data": "app.acme.local" },
+              { "path": "SOFTWARE\\Acme\\Client", "name": "Port", "type": "dword", "data": 8443 },
+              { "path": "SOFTWARE\\Acme\\Client", "name": "Legacy", "action": "delete" } ] }
+```
+
+- `hive`: `machine` (`HKLM`, item scope `machine`) or `user` (`HKU\<SID>` of each user, item scope `user`).
+  `skip_admins` (default false) only with `user`.
+- `values`: 1 to 100 entries (up to 500 when they come from a `group_policy` part, 16.39; the agent accepts 500), each `{ path, name, action, type, data, mode }`; `(path, name)` unique within the part,
+  compared case-insensitively.
+  - `path`: key path below the hive, segments separated by `\`: 1 to 32 segments, each 1 to 255 characters, no
+    control characters and no `|`, not `.` or `..`, at most 512 characters in all, no leading or trailing `\`.
+    For `machine` the first segment is `SOFTWARE` or the path starts with `SYSTEM\CurrentControlSet\` (never
+    `ControlSet00n`, `SAM`, `SECURITY`, `HARDWARE`, or `BCD00000000`). `SOFTWARE\WOW6432Node\...` names the 32-bit
+    view directly; the agent always opens the 64-bit view (`KEY_WOW64_64KEY`).
+  - `name`: the value name, 0 to 255 characters, no NUL; `""` is the key's default value.
+  - `action`: `set` (default) or `delete` (the value is removed; the key is left).
+  - `type` and `data` (`set` only):
+
+    | `type` | Windows type | `data` |
+    |---|---|---|
+    | `sz` | `REG_SZ` | text, at most 16,384 characters, no NUL |
+    | `expand_sz` | `REG_EXPAND_SZ` | text as `sz`; written unexpanded |
+    | `dword` | `REG_DWORD` | whole number 0 to 4,294,967,295 |
+    | `qword` | `REG_QWORD` | decimal text `"0"` to `"18446744073709551615"` (text, because JSON numbers lose precision past 2^53) |
+    | `multi_sz` | `REG_MULTI_SZ` | list of 0 to 1,000 texts, each 1 to 16,384 characters, no NUL |
+    | `binary` | `REG_BINARY` | hex text, even length, at most 4,096 digits (2,048 bytes), case ignored |
+
+  - `mode`: `once` or `enforce` (default `once`), only with `hive: "user"`; machine values are always enforced.
+- **Never written** (refused by the server when saved and by the agent, which reports that value `failed` and writes
+  nothing else of it). This list protects IT-Kajigger itself, not the machine from its technicians: a `registry` part
+  has the same power as a SYSTEM script, which `automation.edit` already grants, so anything left out here could be
+  done by a script anyway. What it stops is a configuration quietly disabling, hijacking, or fighting the agent, or
+  being an invisible second way to manage what another section owns.
+
+  | Place (machine unless said) | Why |
+  |---|---|
+  | Any path segment or value name that starts with `ITKJ` (case ignored), anywhere: `Services\ITKJEndpointAgent`, `ITKJJitBroker`, `ITKJ-Remote`, `SOFTWARE\ITKJ\JIT`, `Uninstall\ITKJEndpointAgent`, the `ITKJEndpointAgentTray` Run value, the `ITKJJitRun` verbs, the JIT module's hidden `itkjjit_` accounts in `Winlogon\SpecialAccounts\UserList` | The agent's, the JIT module's, and ITKJ Remote's own registration |
+  | `SOFTWARE\Classes\CLSID\{648cd6f3-87e8-46e0-837c-79732ec4e3b4}` and `{e88e057a-1439-488b-be14-c3708acfcdef}`, and the same CLSIDs under `...\Authentication\Credential Providers` | The JIT module's credential and elevation providers |
+  | `SYSTEM\CurrentControlSet\Control\Lsa` and everything below it | Authentication, notification, and security packages load code into LSASS; the JIT module and LSA protection (16.14) depend on it |
+  | `SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon` values `Userinit`, `Shell`, `AppSetup`, `Taskman`, `VmApplet`, and its `Notify` and `GPExtensions` subkeys | Code that runs at every sign-in, before the tray |
+  | `SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options` and `...\SilentProcessExit` (and their `WOW6432Node` twins) | A `Debugger` value there hijacks any program by name, the agent's included |
+  | `SOFTWARE\Microsoft\Windows NT\CurrentVersion\Windows` values `AppInit_DLLs`, `LoadAppInit_DLLs`; `SYSTEM\CurrentControlSet\Control\Session Manager\AppCertDlls` | DLLs loaded into every process, the agent's included |
+  | `SOFTWARE\Policies\Microsoft\Windows Defender` and `SOFTWARE\Microsoft\Windows Defender` (all below) | The antivirus section (4.2) manages Defender; exclusions written here would also be invisible to it |
+  | `SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy` | Lockdown (4.1) and the firewall section manage it |
+  | `SOFTWARE\Policies\Microsoft\WindowsFirewall` and everything below it | Group Policy's firewall store: `AllowLocalPolicyMerge` 0 or `DefaultOutboundAction` 1 there defeats lockdown (4.1) |
+  | `SYSTEM\CurrentControlSet\Control\SecurityProviders` value `SecurityProviders` | Like `Lsa`: the providers it names are loaded into LSASS |
+  | `SYSTEM\CurrentControlSet\Services\<name>` and everything below it, for every service that is never managed (16.17: the `ITKJ` services, `Dhcp`, `BFE`, `mpssvc`, `RpcSs`, `Winmgmt`, `Dnscache`, and the rest of that table) | The agent or another section depends on the service; its key holds how it starts and what it runs |
+  | `SYSTEM\CurrentControlSet\Services\<name>` values `Start` and `DelayedAutostart`, for any service (a whole service key too) | Typed places of `features_services` (16.17), so a `registry` part and a `features_services` part never set the same start type: `use the features_services type for Start` |
+  | Typed places (16.5) | Each belongs to its type |
+  | `user`: `Software\Classes` and below | A link into the user's classes hive, which the agent writes only for `explorer` (16.13) |
+
+  Paths are compared after joining segments, case ignored, as prefixes (a listed key covers everything below it;
+  a listed value only itself), in the 64-bit view and with `WOW6432Node` removed, so the 32-bit twin of a listed
+  place is listed too. The server refuses a part that names any of them when it is saved. The agent checks again
+  before writing, in both hives: a refused value is that key's `failed` with the reason (in user scope also on
+  each user it would reach), and nothing else of it is written; the part's other values still apply.
+- **Applies.** Missing keys are created. In user hives each step is opened without following registry links and a
+  link is refused (16.32). Each value is read back after writing; a value Windows changed or refused is that
+  value's `failed` (`Windows refused the change to <name>`). `delete` removes the value and reads that it is gone.
+- **Priors** (16.32) are kept up to 1 KiB of data for all six types (`REG_EXPAND_SZ`, `REG_QWORD`, `REG_MULTI_SZ`, and
+  `REG_BINARY` join `REG_DWORD` and `REG_SZ`); a larger or other value is `unrestorable` and its warning applies.
+  For `action: "delete"` of an unrestorable value, the warning says removing the configuration does not bring it
+  back.
+- **Undo** puts each value back as 16.32 says (a deleted value is written again from its prior).
+- **Not applicable:** never, apart from user scope with no user profiles.
+- Conflict keys: `registry:hklm:<path>|<name>` or `registry:hku:<path>|<name>`, lowercase, with `<path>` as given
+  (segments joined by single `\`) and `<name>` empty for the default value. Different parts may not name the same
+  place.
+
+### 16.8 Type `script`: check and fix (machine or each user; `multiple`)
+
+```json
+{ "run_as": "system", "language": "powershell", "check": "hourly", "timeout_seconds": 300, "skip_admins": false,
+  "detect": "if ((Get-Service Spooler).StartType -eq 'Disabled') { exit 0 } else { exit 1 }",
+  "fix": "Set-Service Spooler -StartupType Disabled; Stop-Service Spooler -Force" }
+```
+
+- `run_as`: `system` (item scope `machine`) or `user` (item scope `user`: each signed-in user, in their own session).
+  `language`: `powershell` (the only one in stage 2). `detect`: the detection script, 1 to 65,536 characters.
+  `fix`: the fix script, 1 to 65,536 characters, or absent (report only). `check`: `hourly` (default) or `daily`.
+  `timeout_seconds`: 10 to 3,600, default 300, per script run. `skip_admins` (default false) only with `user`.
+- **How a script runs** is how a `script` job runs (section 3): written to a temporary file in the agent's temp
+  folder (`-NoProfile -NonInteractive -ExecutionPolicy Bypass`, UTF-8 with a byte order mark), deleted afterward, in a
+  job object that is closed when the run ends or times out. `ITKJ_IT_FOLDER` and `ITKJ_LIBRARY` are set as for jobs,
+  plus `ITKJ_CHECK_PHASE` = `detect`, `fix`, or `verify`. `run_as: "user"` runs it with the user's token from
+  `WTSQueryUserToken` in that user's first active session, once per user (a user with two sessions runs it once).
+- **A check:** run `detect`.
+  - Exit 0: compliant. The item (or that user) is `applied`.
+  - Exit 1: not compliant. Without `fix`: `failed` with `detail` `not compliant` and the output. With `fix`: run it;
+    exit 0 is followed by `detect` again (`verify`), which must exit 0, and the item is `applied` and the fix counts
+    as a drift correction (`drift_corrected`, 16.35; the first fix after a new revision counts as `applied`
+    instead). A fix that exits non-zero, or a `verify` that does not exit 0, is `failed` (`the fix script failed
+    (exit 3)`, `still not compliant after the fix`).
+  - Any other exit code, a timeout, or a script that could not start: `failed` (`the detection script failed (exit
+    2)`, `the detection script timed out after 300 seconds`). `fix` is not run.
+  - `detail` ends with the last 400 characters of the output of the run that decided the state (standard output and
+    error together, control characters removed). Nothing else of the output is kept or sent.
+- **When it runs:** when the item is new or its revision changed, at `configurations_retry`, after a user signs in
+  (`user`), and when due: `hourly` at each hourly check, `daily` when the last check was 24 hours ago or more.
+  Changes to other items do not run it. A pass never waits for a script: the pass that finds a run due starts it in
+  a task of its own (at most two at a time per device, never two for the same part and user), and the run's result
+  is taken by the next pass, which starts as soon as the run ends. Until a part (or a signed-in user) has run at its
+  revision, the part (or that user) is left out of the inventory report; the server shows it as pending. The state
+  of a `system` part is the key `script:<part id>`, so contested shows on the key as for other types (16.34).
+- **Users** not signed in are `waiting_sign_in`, and run 5 seconds after they sign in.
+- **Undo:** none. Removing the part runs nothing and leaves what the fix scripts did; the item leaves the report at
+  the next pass.
+- **Contested:** three fixes in 24 hours (per user for `user`) make the key `contested` (16.34), and the item keeps
+  fixing at its own pace.
+- **How it differs from scheduled scripts** (automation): a scheduled script is a job sent by the server at set
+  times, runs whatever the device's state, and keeps its output in the job history. A check-and-fix part lives in the
+  device's policy, runs on the device by itself (offline too), runs `fix` only when `detect` says the device is not
+  compliant, and reports compliance as the configuration's state per device, with fixes counted as drift; it makes
+  no job history.
+- **Not applicable:** never, apart from user scope with no user profiles.
+- Conflict key: `script:<part id>`, which never conflicts.
+
+### 16.9 Type `power` (machine)
+
+```json
+{ "plan": "balanced",
+  "ac": { "sleep_minutes": 0, "display_minutes": 15, "hibernate_minutes": null, "lid": null, "power_button": "shut_down" },
+  "dc": { "sleep_minutes": 15, "display_minutes": 5, "hibernate_minutes": 180, "lid": "sleep", "power_button": "sleep" },
+  "hibernate": true }
+```
+
+- `plan`: `balanced`, `high_performance`, or `power_saver` (the built-in schemes `381b4222-f694-41f0-9685-ff5bb260df2e`,
+  `8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c`, `a1841308-3541-4fab-bc81-f71556f20b4a`).
+- `ac` (plugged in) and `dc` (on battery), each with: `sleep_minutes`, `display_minutes`, `hibernate_minutes`: 0
+  (never) to 1,440; `lid`, `power_button`: `nothing`, `sleep`, `hibernate`, or `shut_down`.
+- `hibernate`: `true` or `false`, whether the device can hibernate at all (the hibernation file).
+- **Applies.** `plan`: `PowerSetActiveScheme`. Timeouts and actions are written to one named scheme: the plan an
+  item sets (the strongest `power` part with `plan`, when this device has that plan), else the scheme active at the
+  check. They are written with `PowerWriteACValueIndex` / `PowerWriteDCValueIndex` into that scheme, which is made
+  current again with `PowerSetActiveScheme` only when it is the active one (another scheme is left inactive):
+  sleep `238c9fa8-0aad-41ed-83f4-97be242c8f20`/`29f6c1db-86da-48c5-9fdb-f2b67b1f44da`, hibernate
+  `238c9fa8-...`/`9d7815a6-7ee4-497e-8888-515a05f02364`, display `7516b95f-f776-4464-8c53-06167f40cc99`/
+  `3c0bc021-c8a8-4e07-a973-6b14cbcb2b7e`, lid `4f971e89-eebd-4455-a8de-9e59040e7347`/
+  `5ca83367-6e45-459f-a27b-476b1d01c936`, power button `4f971e89-...`/`7648efa3-dd9c-4e3e-b566-50f929386280`;
+  minutes become seconds, actions 0 to 3 in the order listed. `hibernate`: `powercfg.exe /hibernate on|off` from
+  System32.
+- **Checks** (hourly): the active scheme, each value through `PowerReadACValueIndex` / `PowerReadDCValueIndex` on the
+  scheme it was written to (when someone switched plans and no item sets `plan`, the values follow the new active
+  scheme: they are put back in the old one and written to the new one), and hibernation as
+  `SYSTEM_POWER_CAPABILITIES.HiberFilePresent` from `GetPwrCapabilities`, the state Windows acts on (never the
+  `HibernateEnabled` value, which is often absent and then means Windows' default, not off). When `HKLM\SOFTWARE\Policies\Microsoft\Power\PowerSettings\<setting
+  GUID>` holds a value for a setting, Group Policy decides it: that key is `applied` with the warning `Group Policy
+  sets <setting>; Windows uses that value.`
+- **Not applicable** (per key): `dc` values on a device without a battery (`SYSTEM_POWER_STATUS.BatteryFlag` 128);
+  `lid` without a lid (`SYSTEM_POWER_CAPABILITIES.LidPresent` false); `hibernate`, and `hibernate_minutes`, when the
+  device cannot hibernate (`SystemS4` false, as with some virtual machines); `plan` other than `balanced` when that
+  scheme does not exist (devices with Modern Standby have only Balanced: `this device has only the Balanced plan`).
+- **Undo:** values first, each into the scheme it was written to (the ledger records the scheme, the setting, and AC
+  or DC of each, 16.32), then the plan that was active before goes back. So a value is never undone into the plan
+  that becomes active again.
+- Conflict keys: `power:plan`, `power:hibernate`, and `power:ac.<field>` / `power:dc.<field>` per field
+  (`power:dc.lid`).
+
+### 16.10 Type `screen_lock`: screen lock and sign-in (machine)
+
+```json
+{ "inactivity_lock_minutes": 15, "banner": { "title": "Acme Ltd.", "text": "Authorized use only." },
+  "hide_last_user": true, "require_ctrl_alt_del": false }
+```
+
+All under `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System`:
+
+| Field | Rule | Value written |
+|---|---|---|
+| `inactivity_lock_minutes` | 1 to 9,999 | `InactivityTimeoutSecs` = minutes × 60 (`REG_DWORD`) |
+| `banner` | `title` 1 to 200 characters, `text` 1 to 4,000 characters (line breaks allowed), no NUL; both required | `LegalNoticeCaption`, `LegalNoticeText` (`REG_SZ`; line breaks written as CR LF) |
+| `hide_last_user` | `true` / `false` | `DontDisplayLastUserName` = 1 / 0 |
+| `require_ctrl_alt_del` | `true` / `false` | `DisableCAD` = 0 / 1 |
+
+- Applied, checked, and undone like browser policies (registry values, enforced, readback, 16.32).
+- `inactivity_lock_minutes` takes effect at the next restart, and the item is `waiting_restart` until then (it is
+  read when the device starts: lab item); the others at the next sign-in screen.
+- **Not applicable:** never.
+- Conflict keys: `screen_lock:inactivity`, `screen_lock:banner`, `screen_lock:hide_last_user`,
+  `screen_lock:ctrl_alt_del`.
+
+### 16.11 Type `wallpaper`: desktop and lock screen
+
+```json
+{ "desktop": { "file": { "file_id": 21, "version_id": 57, "name": "acme-wallpaper.jpg", "sha256": "<hex>",
+                         "size": 1843200 },
+               "style": "fill", "mode": "once" },
+  "lock_screen": { "file": { "file_id": 22, "version_id": 58, "name": "acme-lock.jpg", "sha256": "<hex>",
+                             "size": 2203136 } },
+  "skip_admins": false }
+```
+
+- **How the part names the image.** The technician picks a file from the file library (section 15) for each of
+  `desktop` and `lock_screen`; the server stores only its `file_id`. When it builds the policy it fills in `file`
+  with the file's current version, in the shape of a library entry (15.2: `file_id`, `version_id`, `name`, `sha256`,
+  `size`; `hidden` and `unpack` are never sent and count as `false` and `none`). A new version of the file therefore
+  changes the policy, and so reaches the devices, without a new revision of the configuration. The file must be
+  available to the device's client (as for `files`), end in `.jpg`, `.jpeg`, `.png`, or `.bmp` (case ignored), and be
+  at most 50 MiB; otherwise the server refuses the part, or leaves the item out of that device's policy with the
+  part `failed` on the device row (`the image is not available to this client`).
+- **How the agent gets it.** The way section 15 places a file: `GET /agent/v1/library/{version_id}`, resumed with
+  `Range`, staged and checked (size and SHA-256) and renamed into place (15.4), the folder checks of 15.1, and the
+  hourly and daily checks of 15.5 with a fresh download when a check fails. The file goes to
+  `<IT folder>\Library\.configurations\<version_id><extension>`, readable by Users (wallpaper is shown in the user's
+  session). When the policy's own `library.files` already keep that file at that version, the configuration uses
+  that copy instead of a second one (another version there fails the key: `the file library keeps this file in
+  another form or version`). The library places the file and keeps it in its manifest, so it is listed in the
+  `library` inventory section (15.6) with its path like any other file. Download starts at once (no random delay),
+  in the library's sync round; the configurations pass runs again as soon as the file is in place. While it is on
+  its way the key is `waiting_download`; a download that fails is retried at each hourly check (`failed` with the
+  reason in between). A file no item names any more is deleted at the library's next round. With no file library
+  section in the policy, or no usable IT folder, the key is `failed` (`the file library cannot place files on this
+  device: <reason>`); in safe mode nothing runs (as for every item).
+- `desktop.style`: `fill` (default), `fit`, `stretch`, `tile`, `center`, or `span`. `desktop.mode`: `once` (default)
+  or `enforce`. `skip_admins` (default false) only with `desktop`.
+- **Desktop** (user scope; item scope `user`): `HKU\<SID>\Control Panel\Desktop` values `Wallpaper` (the file's
+  path), `WallpaperStyle` and `TileWallpaper` (`REG_SZ`: fill 10/0, fit 6/0, stretch 2/0, tile 0/1, center 0/0, span
+  22/0). After writing to a signed-in user the service sends that user's tray `settings_changed` with `wallpaper:
+  true` (16.35), and a tray with the feature `wallpaper` calls `SystemParametersInfoW(SPI_SETDESKWALLPAPER, path,
+  SPIF_UPDATEINIFILE | SPIF_SENDCHANGE)` in the user's session, so the new image shows at once. Other users get it
+  at their next sign-in; `once` also goes into the default profile.
+- **Lock screen** (machine): `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\PersonalizationCSP` values
+  `LockScreenImagePath` and `LockScreenImageUrl` (the path) and `LockScreenImageStatus` = 1. Users cannot change it
+  while it is set. Shown from the next time the lock screen appears.
+- **Checks:** the values (enforced for the lock screen, per `mode` for the desktop) and the file (15.5).
+- **Undo:** values back per 16.32 (a user's own later wallpaper stays), the lock screen values removed (or put back),
+  and the image deleted once no item names it.
+- **Not applicable:** the lock screen on Windows Home (lab item: Home may ignore `PersonalizationCSP`), and on a
+  server without the desktop experience (Server Core); the desktop for users who have none. The `lock_screen` key
+  also gets the warning `Group Policy sets the lock screen image; Windows uses that.` when
+  `HKLM\SOFTWARE\Policies\Microsoft\Windows\Personalization\LockScreenImage` is set.
+- Item scope: `user` when `desktop` is set (the lock screen is applied in the same pass), else `machine`.
+- Conflict keys: `wallpaper:desktop`, `wallpaper:lock_screen`.
+- Typed places: the three desktop values and the three `PersonalizationCSP` lock screen values.
+
+### 16.12 Type `local_accounts` (machine)
+
+```json
+{ "administrator": { "rename_to": "acme-admin", "disabled": true }, "guest": { "disabled": true } }
+```
+
+- The accounts are found by RID, never by name: the built-in Administrator is the local account whose SID ends in
+  `-500`, Guest `-501`.
+- `administrator.rename_to`: 1 to 20 characters, none of `"/\[]:;|=,+*?<>@` or control characters, not only dots
+  and spaces, not `Administrator` or `Guest` (case ignored). `administrator.disabled`, `guest.disabled`: `true` or
+  `false`.
+- **Applies.** `rename_to`: `NetUserSetInfo` level 0. It is a goal state (plan D3): done once per revision (also when
+  the account has that name already) and never redone or undone, so a technician who renames it back on one device
+  is left alone. A name another local account or group already has is `failed` (`the name acme-admin is taken on
+  this device`). `disabled`: `NetUserSetInfo` level 1008 (`UF_ACCOUNTDISABLE`), enforced.
+- **Lockout guard.** The Administrator is not disabled while it is the only enabled member of the local
+  Administrators group (`NetLocalGroupGetMembers`, SID `S-1-5-32-544`; domain accounts and groups in it count as other
+  administrators, enabled or not, since the agent cannot see their state; JIT accounts do not count): that key is
+  `failed` (`it is the only enabled administrator on this device, so it was left on`) and checked again hourly.
+- **Checks:** hourly, `NetUserGetInfo` level 1 (flags) and level 0 (name, for the report only).
+- **Undo:** `disabled` goes back to what it was before (16.32). The new name stays.
+- **Not applicable:** on a domain controller (it has no local accounts): every key, `this device is a domain
+  controller`.
+- Conflict keys: `accounts:administrator.name`, `accounts:administrator.disabled`, `accounts:guest.disabled`.
+
+### 16.13 Type `explorer`: File Explorer options (user)
+
+```json
+{ "skip_admins": false,
+  "values": { "file_extensions": { "value": true, "mode": "enforce" },
+              "hidden_files": { "value": false, "mode": "once" },
+              "classic_context_menu": { "value": true, "mode": "once" },
+              "launch_to": { "value": "this_pc", "mode": "once" },
+              "nav_gallery": { "value": false, "mode": "once" },
+              "desktop_this_pc": { "value": true, "mode": "once" } } }
+```
+
+At least one value; each `{ value, mode }` with `mode` `once` (default) or `enforce`, as `taskbar` (16.4). All
+values are `REG_DWORD` in the user's hive (`HKU\<SID>\Software\Microsoft\Windows\CurrentVersion\Explorer\...`) unless
+the table says otherwise:
+
+| Key | Value | Where (under `...\Explorer\` unless said) | Data | Windows 10 | Takes effect |
+|---|---|---|---|---|---|
+| `file_extensions` | `true` shows them | `Advanced\HideFileExt` | `true` 0, `false` 1 | yes | new windows (broadcast) |
+| `hidden_files` | `true` shows them | `Advanced\Hidden` | `true` 1, `false` 2 | yes | new windows |
+| `protected_os_files` | `true` shows them | `Advanced\ShowSuperHidden` | 1 / 0 | yes | new windows |
+| `full_path_in_title` | `true` | `CabinetState\FullPath` | 1 / 0 | yes | new windows |
+| `compact_view` | `true` | `Advanced\UseCompactMode` | 1 / 0 | `not_applicable` (Windows 10 is compact already) | new windows |
+| `item_check_boxes` | `true` | `Advanced\AutoCheckSelect` | 1 / 0 | yes | new windows |
+| `expand_to_open_folder` | `true` | `Advanced\NavPaneExpandToCurrentFolder` | 1 / 0 | yes | new windows |
+| `show_recent` | `true` shows recent files in Home / Quick Access | `ShowRecent` | 1 / 0 | yes | new windows |
+| `show_frequent` | `true` shows frequent folders | `ShowFrequent` | 1 / 0 | yes | new windows |
+| `launch_to` | `this_pc`, `home` (Home, or Quick Access on Windows 10), `downloads` | `Advanced\LaunchTo` | 1, 2, 3 | `downloads` `not_applicable` (lab item: which build added it) | new windows |
+| `classic_context_menu` | `true`: the full right-click menu at once | user classes hive, see below | | `not_applicable` (Windows 10 has only that menu) | Explorer restart or sign-in |
+| `nav_home` | `false` hides Home | user classes hive, CLSID `{f874310e-b6b7-47dc-bc84-b9e6b38f5903}` | | `not_applicable` | Explorer restart or sign-in |
+| `nav_gallery` | `false` hides Gallery | user classes hive, `{e88865ea-0e1c-4e20-9aa6-edcd0212c87c}` | | `not_applicable` (and on Windows 11 builds without Gallery) | Explorer restart or sign-in |
+| `nav_onedrive` | `false` hides OneDrive | user classes hive, `{018D5C66-4533-4307-9B53-224DE2ED1FE6}` and the user's OneDrive for work entries (below) | | yes | Explorer restart or sign-in |
+| `nav_network` | `false` hides Network | user classes hive, `{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}` | | yes | Explorer restart or sign-in |
+| `nav_libraries` | `true` shows Libraries | user classes hive, `{031E4825-7B94-4dc3-B131-E946B44C8DD5}` | | yes | Explorer restart or sign-in |
+| `desktop_this_pc` | `true` shows the icon | `HideDesktopIcons\NewStartPanel\{20D04FE0-3AEA-1069-A2D8-08002B30309D}` | `true` 0, `false` 1 | yes | desktop refresh (broadcast) |
+| `desktop_recycle_bin` | `true` shows it | `...\NewStartPanel\{645FF040-5081-101B-9F08-00AA002F954E}` | `true` 0, `false` 1 | yes | desktop refresh |
+| `desktop_user_files` | `true` shows it | `...\NewStartPanel\{59031a47-3f72-44a7-89c5-5595fe6b30ee}` | `true` 0, `false` 1 | yes | desktop refresh |
+| `desktop_network` | `true` shows it | `...\NewStartPanel\{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}` | `true` 0, `false` 1 | yes | desktop refresh |
+
+- **The user's classes hive.** `HKU\<SID>\Software\Classes` is a link into `HKU\<SID>_Classes` (the user's
+  `UsrClass.dat`), which the link check of 16.32 refuses to follow. For the rows marked "user classes hive" the agent
+  opens `HKU\<SID>_Classes` itself (only for a SID it took from `ProfileList`), walks it without following links, and
+  may write only these places in it (a separate guard from 16.7's):
+  `CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}\InprocServer32` with an empty default value (`REG_SZ` `""`), for
+  `classic_context_menu: true` (`false` deletes that key and its empty CLSID parent; the ledger records what was there,
+  so undo puts it back); and the
+  `System.IsPinnedToNameSpaceTree` value (`REG_DWORD`, 1 shown, 0 hidden) of `CLSID\<one of the five CLSIDs above>`
+  or of a OneDrive for work entry. That hive is loaded only while the user is signed in, so these keys are
+  `waiting_sign_in` for everyone else, and they never go into the default profile (it has no classes hive): a new
+  user gets them at their first sign-in.
+- **OneDrive for work** entries are the subkeys of
+  `HKU\<SID>\Software\Microsoft\Windows\CurrentVersion\Explorer\Desktop\NameSpace` whose CLSID has, in the user's
+  classes hive, a `System.IsPinnedToNameSpaceTree` value and a default value starting with `OneDrive` (lab item:
+  OneDrive may set them back when it updates; `enforce` keeps them hidden).
+- **Navigation pane items with only a machine-wide switch are left out:** "This PC" and the "Desktop" and other
+  folder shortcuts in Home have no per-user switch Windows honors (only `HKLM` CLSID registrations, which would change
+  every user and which Windows updates rewrite).
+- **Taking effect.** After writing to a signed-in user the service sends that user's tray `settings_changed`
+  (16.35), whose broadcast makes new Explorer windows and the desktop pick up most values. The rows that need an
+  Explorer restart or a new sign-in say so; the agent never restarts Explorer, and the item is `applied` (the report
+  cannot see whether Explorer reloaded).
+- Applied, checked, and undone per user as `taskbar` (16.4, 16.32).
+- Conflict keys: `explorer:<key>` (`explorer:file_extensions`).
+- Typed places: every value in the table.
+
+### 16.14 Type `hardening`: security hardening (machine)
+
+```json
+{ "smb1_off": true, "smb_signing_required": true, "llmnr_off": true, "netbios_off": true, "wdigest_off": true,
+  "lsa_protection": null, "autorun_off": true, "wsh_off": false, "ps_script_block_logging": true,
+  "ps_module_logging": true, "remote_assistance_off": true }
+```
+
+Each switch is `true` (the protection on), `false` (explicitly off: Windows' less safe setting, written as such), or
+absent (left alone). `wdigest_off` takes only `true`: turning it off would only make passwords readable from memory.
+
+| Switch | Mechanism (`true` / `false`) | Restart | Not applicable |
+|---|---|---|---|
+| `smb1_off` | Optional feature `SMB1Protocol` disabled / enabled through the DISM API (`DismDisableFeature` / `DismEnableFeature`, online image, no restart) | when DISM says so: `waiting_restart` | the feature does not exist: `true` is `applied` (`SMB1 is not part of this Windows`), `false` is `not_applicable` |
+| `smb_signing_required` | `HKLM\SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters` and `...\LanmanServer\Parameters`: `RequireSecuritySignature` 1 and `EnableSecuritySignature` 1 / both 0 | the server side at the next restart: `waiting_restart` | never |
+| `llmnr_off` | `HKLM\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient\EnableMulticast` 0 / 1 | no | never |
+| `netbios_off` | `NetbiosOptions` 2 / 0 in each `HKLM\SYSTEM\CurrentControlSet\Services\NetBT\Parameters\Interfaces\Tcpip_{GUID}` | takes effect when the adapter reconnects | no `NetBT` (some Server Core installs) |
+| `wdigest_off` | `HKLM\SYSTEM\CurrentControlSet\Control\SecurityProviders\WDigest\UseLogonCredential` 0 | no (next sign-in) | never |
+| `lsa_protection` | `HKLM\SYSTEM\CurrentControlSet\Control\Lsa\RunAsPPL` 2 (protected, without the UEFI lock) / 0 | yes: `waiting_restart` | Windows builds before 22621 (Windows 11 22H2), where protection can be set only with a UEFI lock that the agent could not undo: `LSA protection without a UEFI lock needs Windows 11 22H2 or later` |
+| `autorun_off` | `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer`: `NoDriveTypeAutoRun` 255 and `NoAutorun` 1 / 145 and 0 (Windows' defaults); `HKLM\SOFTWARE\Policies\Microsoft\Windows\Explorer\NoAutoplayfornonVolume` 1 / 0 | no (new sign-ins and devices) | never |
+| `wsh_off` | `HKLM\SOFTWARE\Microsoft\Windows Script Host\Settings\Enabled` and its `WOW6432Node` twin: 0 / 1 | no | never |
+| `ps_script_block_logging` | `HKLM\SOFTWARE\Policies\Microsoft\Windows\PowerShell\ScriptBlockLogging\EnableScriptBlockLogging` and `...\Policies\Microsoft\PowerShellCore\ScriptBlockLogging\EnableScriptBlockLogging`: 1 / 0 | no (new PowerShell processes) | never |
+| `ps_module_logging` | `...\PowerShell\ModuleLogging\EnableModuleLogging` 1 / 0, and its `ModuleNames` subkey with value `*` = `*` (`REG_SZ`); the same under `PowerShellCore` | no | never |
+| `remote_assistance_off` | `HKLM\SYSTEM\CurrentControlSet\Control\Remote Assistance`: `fAllowToGetHelp` 0 and `fAllowFullControl` 0 / both 1 | no | never |
+
+- **NetBIOS and new adapters.** The ledger records each `Tcpip_{GUID}` key it wrote. An adapter that appears later
+  (a dock, a VPN) gets the value at the next hourly check, so `netbios_off` reaches it within the hour; one key,
+  `hardening:netbios`, covers them all, `applied` when every present adapter has the value.
+- **LSA protection risk.** With it on, LSASS loads only plug-ins signed for protected processes: an older password
+  filter, smart card or single sign-on add-on, or security product that is not is refused at the next start, and
+  sign-ins that rely on it stop working. Windows records each refusal (Code Integrity events 3033 and 3063). Turn it
+  on for a few devices first and check those events (lab item: with the JIT module installed).
+- **Other risks the form states:** SMB signing breaks old NAS devices and printers that cannot sign; turning SMB1
+  off breaks scan-to-folder on old copiers; `wsh_off` stops `.vbs` and `.js` sign-in scripts and some installers;
+  PowerShell logging writes every script it runs into the event log, the agent's script jobs included, so script
+  contents (and any password in them) become readable to administrators of the device.
+- **Undo:** values back per 16.32; `smb1_off` puts the feature back as it was (and is `waiting_restart` if Windows
+  asks); `lsa_protection` undone needs a restart too.
+- Conflict keys: `hardening:<switch>`, except `smb1_off`, whose key is `feature:smb1protocol`, shared with
+  `features_services` (16.17), so the two never both manage that feature.
+- Typed places: every value in the table (all adapters' `NetbiosOptions`).
+
+### 16.15 Type `restrictions`: device restrictions and privacy (machine)
+
+```json
+{ "removable_storage": "read_only", "camera": "allowed", "microsoft_accounts": "no_add",
+  "consumer_features": "off", "diagnostic_data": "required", "advertising_id": "off",
+  "activity_history": "off", "location": null }
+```
+
+| Field | Choices | Written (under `HKLM\SOFTWARE\Policies\Microsoft\Windows\` unless said) | Editions and notes |
+|---|---|---|---|
+| `removable_storage` | `allowed`, `read_only`, `blocked` | `RemovableStorageDevices`: `read_only`: `Deny_Write` 1 in the subkeys `{53f5630d-b6bf-11d0-94f2-00a0c91efb8b}` (removable disks), `{53f56308-b6bf-11d0-94f2-00a0c91efb8b}` (CD and DVD), `{6AC27878-A6FA-4155-BA85-F98F491D4F33}` and `{F33FDC04-D1AC-4E8E-9A30-19BBD4B108AE}` (phones and cameras, WPD); `blocked`: `Deny_All` 1 in `RemovableStorageDevices`; `allowed`: those values 0 | All editions. Takes effect for devices plugged in afterward; one already connected needs replugging. |
+| `camera` | `allowed`, `blocked` | `HKLM\SOFTWARE\Policies\Microsoft\Camera\AllowCamera` 1 / 0 | All editions (lab item: Home). |
+| `microsoft_accounts` | `allowed`, `no_add`, `blocked` | `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System\NoConnectedUser` 0 / 1 (users cannot add Microsoft accounts) / 3 (cannot add or sign in with them) | Guard: `blocked` is `failed` while any enabled local account is connected to a Microsoft account (`NetUserGetInfo` level 24, `usri24_internet_identity`), naming them: those users would be locked out. Convert them to local accounts first. |
+| `consumer_features` | `off` | `CloudContent`: `DisableWindowsConsumerFeatures` 1, `DisableSoftLanding` 1 (tips), `DisableCloudOptimizedContent` 1 | Windows honors these only on Enterprise and Education. On other editions the agent writes nothing and the key is `not_applicable` (`Windows Pro ignores this setting`). |
+| `diagnostic_data` | `security`, `required`, `optional` | `DataCollection\AllowTelemetry` 0 / 1 / 3 | `security` is honored only on Enterprise, Education, and Server; elsewhere Windows treats it as `required`, and the key is `applied` with that warning. |
+| `advertising_id` | `off` | `AdvertisingInfo\DisabledByGroupPolicy` 1 | All editions. |
+| `activity_history` | `off` | `System`: `EnableActivityFeed` 0, `PublishUserActivities` 0, `UploadUserActivities` 0 | All editions. |
+| `location` | `off`, `allowed` | `LocationAndSensors\DisableLocation` 1 / 0 | All editions. `off` also stops automatic time zone (16.6) and finding a lost device. |
+
+- **Bluetooth is left out:** Windows has no Group Policy setting for it; its policies (Policy CSP `Bluetooth/...`)
+  apply only through MDM enrollment. What can be enforced without MDM is turning Bluetooth off entirely by disabling
+  the `bthserv` service, which belongs in `features_services` (16.17).
+- **User-level suggestions** (the per-user `ContentDeliveryManager` values that Pro does honor) are user scope and
+  are left for a later type.
+- Applied, checked, and undone as registry values (16.32); the `off` / `blocked` choices are enforced.
+- Conflict keys: `restrictions:<field>`.
+- Typed places: every value in the table.
+
+### 16.16 Type `password_policy`: local password and lockout policy (machine)
+
+```json
+{ "min_length": 12, "max_age_days": 0, "min_age_days": 1, "history": 10, "complexity": true,
+  "lockout_threshold": 10, "lockout_duration_minutes": 15, "lockout_reset_minutes": 15, "on_domain": "skip" }
+```
+
+| Field | Range | Mechanism |
+|---|---|---|
+| `min_length` | 0 to 14 | `NetUserModalsSet` level 0, `usrmod0_min_passwd_len` |
+| `max_age_days` | 0 (never expires) to 999 | level 0, `usrmod0_max_passwd_age` (seconds; `TIMEQ_FOREVER` for 0) |
+| `min_age_days` | 0 to 998; below `max_age_days` when that is set and not 0 | level 0, `usrmod0_min_passwd_age` |
+| `history` | 0 to 24 | level 0, `usrmod0_password_hist_len` |
+| `complexity` | `true` / `false` | security policy (the API has no field for it): the agent writes an INF with `[System Access]` `PasswordComplexity = 1` or `0` into its temp folder and runs `secedit.exe /configure /db <temp>.sdb /cfg <inf> /areas SECURITYPOLICY /quiet` from System32, then deletes both files; it reads the value back with `secedit /export /areas SECURITYPOLICY` |
+| `lockout_threshold` | 0 (never) to 999 | `NetUserModalsSet` level 3, `usrmod3_lockout_threshold` |
+| `lockout_duration_minutes` | 0 (until an administrator unlocks) to 99,999; at least `lockout_reset_minutes` when not 0; at least 1 when the part also sets `lockout_threshold` above 0 | level 3, `usrmod3_lockout_duration` (seconds; `TIMEQ_FOREVER` for 0) |
+| `lockout_reset_minutes` | 1 to 99,999 | level 3, `usrmod3_lockout_observation_window` (seconds) |
+| `on_domain` | `skip` (default) or `force` | see below |
+
+- Each field is written by itself (read the level, change one field, write the level back), in the order of the
+  table. Windows keeps the reset window within the lockout duration, so lowering the duration also lowers the
+  window to it in the same call; a reset time above the device's duration is `failed` (`the reset time cannot be
+  longer than the lockout duration on this device (<n> minutes)`).
+- **Checks:** `NetUserModalsGet` levels 0 and 3 hourly; `complexity` once a day (secedit is slow).
+- **Domain.** On a device joined to Active Directory, the domain's account policy is applied to the local accounts
+  at each Group Policy refresh. With `on_domain: "skip"` every key is `not_applicable` (`joined to a domain; the
+  domain's password policy applies`); with `force` the agent writes it anyway, and the hourly check will mostly find
+  it `contested`. On a domain controller every key is `not_applicable` whatever `on_domain` says.
+- **Lockout** applies to the built-in Administrator too on current Windows. The agent never unlocks accounts; the
+  form says so. So no device is ever left locking accounts until an administrator unlocks them: the server refuses a
+  part with `lockout_threshold` above 0 and `lockout_duration_minutes` 0, and at each pass the agent works out the
+  pair the device would have afterward (each field from the strongest item that sets it, else the device's current
+  value). When that is a threshold above 0 with a duration of 0 (say, a part sets only the threshold and the device's
+  duration is 0), the part's `lockout_threshold` and `lockout_duration_minutes` keys are `failed` (`with this
+  lockout threshold, a locked account would stay locked until an administrator unlocks it (lockout duration 0),
+  which can lock out the built-in Administrator; set lockout_duration_minutes to at least 1. Nothing was changed`)
+  and neither is written; the part's other fields still apply.
+- **Undo:** each field back to what it was before (16.32; read with `NetUserModalsGet` and `secedit /export` before
+  the first change).
+- Conflict keys: `password:<field>` (`password:min_length`).
+
+### 16.17 Type `features_services`: Windows features and services (machine)
+
+```json
+{ "features": [ { "name": "TelnetClient", "state": "disabled" }, { "name": "NetFx3", "state": "enabled" } ],
+  "services": [ { "name": "Spooler", "startup": "disabled", "status": "stopped" },
+                { "name": "WSearch", "startup": "automatic_delayed" } ] }
+```
+
+- `features`: 0 to 50, each `{ name, state }`. `name`: an optional feature name as `Get-WindowsOptionalFeature
+  -Online` lists it, 1 to 128 characters of letters, digits, `-`, `_`, and `.`, unique (case ignored). `state`:
+  `enabled` or `disabled`.
+- `services`: 0 to 100, each `{ name, startup, status }`. `name`: the service's key name (not its display name), 1 to
+  256 characters, no `\` or `/`, unique (case ignored). `startup`: `automatic`, `automatic_delayed`, `manual`, or
+  `disabled`. `status`: `running`, `stopped`, or absent (leave it).
+- At least one feature or service.
+- **Features apply** through `dism.exe` from System32 (`/English /Online`): `/Get-FeatureInfo /FeatureName:<name>`
+  (the `State` line), then `/Enable-Feature /FeatureName:<name> /All /NoRestart` (parent features too; sources from
+  Windows Update allowed) or `/Disable-Feature /FeatureName:<name> /NoRestart` (the payload is kept). Exit code 3010
+  means Windows finishes at the next restart. A feature this Windows does not have (`0x800f080c`) is `not_applicable`
+  (`this Windows has no feature TelnetClient`). Places that are not registry values (time zone, power, accounts,
+  password policy, features, services) are handled at the end of a pass, after the registry and user values, so a
+  slow feature change (60-minute limit) holds up nothing else; the pass waits for it, one DISM call at a time. A
+  failure is `failed` with DISM's code and last lines (`0x800f081f: ...`). A feature left `Enable Pending` or
+  `Disable Pending`, or a call that asks for a restart, is `waiting_restart`.
+- **Services apply** through the service manager: `ChangeServiceConfigW` (start type only, `SERVICE_NO_CHANGE` for
+  the rest) and `ChangeServiceConfig2W` (`SERVICE_CONFIG_DELAYED_AUTO_START_INFO`): `automatic` = auto start, not
+  delayed; `automatic_delayed` = auto start, delayed; `manual` = demand start; `disabled`. Then `status`: `running`
+  starts a stopped service (`failed` when it does not reach running in 60 seconds); `stopped` stops a running one,
+  but not while services that depend on it are running (`failed`: `Spooler is needed by <names>, which are
+  running`). A service that is not installed is `not_applicable` (`no service Spooler on this device`). Windows
+  refuses changes to some protected services: `failed` (`Windows refused the change to <name>`). Drivers (kernel and
+  file system service types) are refused: they are not managed here.
+- **Never managed** (refused by the server and the agent): anything the agent needs to run, to stay connected, or to
+  do its other jobs, or that another section owns.
+
+  | Services | Why |
+  |---|---|
+  | Any name starting with `ITKJ` (`ITKJEndpointAgent`, `ITKJJitBroker`, `ITKJJitSupervisor`, `ITKJ-Remote`) | IT-Kajigger itself |
+  | `RpcSs`, `RpcEptMapper`, `DcomLaunch`, `PlugPlay`, `Power`, `BrokerInfrastructure`, `SystemEventsBroker`, `CoreMessagingRegistrar`, `LSM`, `SamSs`, `ProfSvc`, `EventLog`, `Winmgmt`, `Schedule`, `gpsvc` | Windows does not run, or the agent cannot sign users in, inventory, or run the JIT module's tasks, without them |
+  | `Dhcp`, `Dnscache`, `nsi`, `NlaSvc`, `netprofm`, `WinHttpAutoProxySvc`, `Wlansvc`, `WwanSvc`, `BFE`, `mpssvc`, `CryptSvc`, `KeyIso` | Network, proxy discovery, Wi-Fi and mobile broadband, the firewall lockdown relies on, and TLS: turning any off can cut the agent off from the server |
+  | `wuauserv`, `UsoSvc`, `BITS`, `TrustedInstaller`, `msiserver` | Patching and software installs |
+  | `WinDefend`, `WdNisSvc`, `Sense`, `SecurityHealthService`, `wscsvc` | The antivirus section |
+  | `W32Time`, `tzautoupdate` | The `time` type (16.6) |
+  | `Appinfo`, `Wcmsvc`, `UserManager` | Elevation (the JIT module's native route depends on it), connection management, and user sign-in |
+
+  Features: names starting with `Windows-Defender` (the antivirus section), and `MicrosoftWindowsPowerShell`,
+  `MicrosoftWindowsPowerShellRoot`, `PowerShellRoot`, and `PowerShell` (the agent's scripts need it;
+  `MicrosoftWindowsPowerShellV2` and `MicrosoftWindowsPowerShellV2Root` may be turned off).
+- **Checks** hourly (features through `dism /Get-FeatureInfo` once a day, since DISM is slow).
+- **Undo:** a feature goes back to the state it had (16.32; `waiting_restart` when Windows asks). A service gets its
+  earlier start type back, and is started again if it was running before and is now stopped; undo never stops a
+  service.
+- **Typed places:** every service's `Start` and `DelayedAutostart` values under `SYSTEM\CurrentControlSet\Services\<name>`
+  belong to this type (it sets them through the service manager, not as registry values), so a `registry` part may
+  not name them (16.7); the `time` type keeps `W32Time` and `tzautoupdate`.
+- Conflict keys: `feature:<name in lowercase>` and `service:<name in lowercase>`. `feature:smb1protocol` is shared
+  with `hardening.smb1_off` (16.14).
+
+### 16.18 Stage 3 types: common rules
+
+Sections 16.18 to 16.31, 16.36, and 16.37 are the stage 3 contract. The common rules of 16.5 hold for them too (settings, unknown
+fields refused, machine values enforced, user values as `taskbar`, typed places, Group Policy); this section adds
+what is new.
+
+| Type | Section | Capability | Scope | `multiple` |
+|---|---|---|---|---|
+| `domain_join` | 16.19 | `config.domain_join` | machine | no |
+| `device_name` | 16.20 | `config.device_name` | machine | no |
+| `admin_password` | 16.21 | `config.admin_password` | machine | no |
+| `local_groups` | 16.22 | `config.local_groups` | machine | yes |
+| `mapped_drives` | 16.23 | `config.mapped_drives` | user | yes |
+| `printers` | 16.24 | `config.printers` | machine | yes |
+| `certificates` | 16.25 | `config.certificates` | machine | yes |
+| `wifi` with enterprise security | 16.26 | `config.wifi_enterprise` (with `config.wifi`) | machine | yes |
+| `firewall_rules` | 16.27 | `config.firewall_rules` | machine | yes |
+| `vpn` | 16.28 | `config.vpn` | machine | yes |
+| `onedrive` | 16.29 | `config.onedrive` | machine | no |
+| `remote_desktop` | 16.30 | `config.remote_desktop` | machine | no |
+| `office` | 16.31 | `config.office` | `user` when a user setting is set, else `machine` | no |
+| `firefox` | 16.36 | `config.firefox` | machine | no |
+| `firewall_profiles` | 16.37 | `config.firewall_profiles` | machine | no |
+
+- **Capabilities.** As in stages 1 and 2, the server sends a part only to an agent that announced its type. An
+  enterprise Wi-Fi part (16.26) also needs `config.wifi_enterprise`: earlier agents read `security` strictly and
+  would report it `failed`.
+- **Order within a pass.** Machine parts run in this order, so each finds what it needs already in place:
+  certificates (Wi-Fi and VPN servers are checked against them), Wi-Fi, VPN, `admin_password` (it may create the
+  account that groups must not remove), `local_groups`, `firewall_rules`, `remote_desktop`, `printers`, the
+  registry values of every type, `device_name`, and `domain_join` last (it may join under the new name). The places
+  of 16.5 (features, services, power, accounts) still run at the end of the pass, before the restart decision.
+- **New state** `waiting_network`: the part needs something on the network that is not there now (no domain
+  controller found, 16.19; a VPN connection that is up and cannot be changed, 16.28). In the order of 16.34 it
+  comes after `waiting_download`: `failed`, `waiting_secret`, `waiting_download`, `waiting_network`,
+  `waiting_restart`, `waiting_sign_in`, `removing`, `applied`, `not_applicable`.
+- **Restarts.** Two stage 3 types can restart the device, and only when their part says so: `domain_join` and
+  `device_name`. (16.5 says the agent never restarts a device for a configuration; these two are the exceptions.)
+  Each has the field
+
+  ```json
+  "restart": { "mode": "none | when_idle | at_time", "time": "02:00", "message": "IT is restarting this computer to finish setting it up." }
+  ```
+
+  - `mode` (default `none`): `none` never restarts; the part is `waiting_restart` until someone else restarts the
+    device. `when_idle` restarts once nobody is signed in (no console or remote session, active or disconnected),
+    checked every 5 minutes. `at_time` restarts at the next `time` (`HH:MM`, 24-hour, the device's local time)
+    after the change; a device that was off then restarts at the next day's `time`.
+  - `message` (1 to 200 characters, no control characters; the default above): with `at_time`, users signed in
+    then are shown it with 15 minutes' notice (`shutdown.exe /r /t 900 /d p:2:4 /c <message>`: reason "operating
+    system: reconfiguration (planned)"); after the grace period their programs are closed. With `when_idle` nobody
+    is signed in, and the delay is 60 seconds; 40 seconds in, the agent looks again, and if someone signed in
+    meanwhile it calls the restart off (`shutdown.exe /a`), sends no event, and waits for the next idle check.
+  - No restart while an agent job runs or an agent update waits for its restart helper; it is tried again 5
+    minutes later.
+  - One restart serves every part that waits for one. When several such parts choose differently, the strongest
+    (first in `items`) of those not set to `none` decides.
+  - The restart is reported with the existing `reboot_initiated` event (section 2.1), whose message names the
+    parts (with `when_idle`, once the second look found nobody signed in). The restart decision is checked each pass and each 5 minutes; the ledger records the boot (16.5) at which
+    the wait began, so an agent restart in between changes nothing.
+- **Secrets.** `domain_join` has the secret `password` and `vpn` the secret `psk` (L2TP only). Both use 16.33 with
+  `secret_version`. The join password is never kept: it is asked for at each join or rename attempt and dropped
+  right after the call. The local administrator password (16.21) goes the other way, from the agent to the server,
+  with its own messages; it never travels as a `config_secret`.
+- **Never written by a `registry` part** (16.7), in addition to the stage 2 list: each stage 3 type's typed places
+  (named in its section), and these, which no configuration writes as registry values:
+
+  | Place (machine unless said) | Why |
+  |---|---|
+  | `SOFTWARE\Microsoft\SystemCertificates`, `SOFTWARE\Policies\Microsoft\SystemCertificates`, `SOFTWARE\Microsoft\EnterpriseCertificates` and everything below them | The certificate stores; `certificates` (16.25) writes them through the certificate API, and a root written here would be trusted without its checks |
+  | User hive: `Software\Microsoft\SystemCertificates` and `Software\Policies\Microsoft\SystemCertificates` and everything below them | The user's certificate stores: a root planted there is trusted for that user, around `certificates` |
+  | `SYSTEM\CurrentControlSet\Control\ComputerName` and everything below it; `SYSTEM\CurrentControlSet\Services\Tcpip\Parameters` values `Hostname`, `NV Hostname`, `Domain`, `NV Domain` | The device's name and domain: `device_name` (16.20) and `domain_join` (16.19) |
+  | `SYSTEM\CurrentControlSet\Control\Print\Connections` and everything below it | Per-machine printer connections (16.24) |
+  | `SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp` value `PortNumber` | The Remote Desktop port is never changed (16.30) |
+  | `SOFTWARE\Microsoft\Policies\LAPS`, `SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\LAPS`, `SOFTWARE\Microsoft\Windows\CurrentVersion\LAPS`, `SOFTWARE\Policies\Microsoft Services\AdmPwd` and everything below them | Windows' own local administrator password management, which `admin_password` (16.21) steps aside for; a part turning it on or off here would decide that silently |
+  | `user`: `Network` and everything below it | Mapped drives (16.23) |
+
+- **Lab items** are listed per type; nothing in stage 3 is verified on a real device until its lab passes.
+
+### 16.19 Type `domain_join` (machine)
+
+```json
+{ "domain": "corp.example", "username": "CORP\\svc-join", "ou": "OU=Workstations,OU=Acme,DC=corp,DC=example",
+  "reuse_existing_account": false,
+  "restart": { "mode": "when_idle" } }
+```
+
+- `domain`: the domain's DNS name, 3 to 253 characters, at least two labels, each 1 to 63 letters, digits, and
+  hyphens (not at either end); compared case-insensitively. Single-label domains are refused.
+- `username`: the join account, as `NETBIOS\name` or `name@dns.domain`, 1 to 256 characters, no control characters.
+  It is not a secret (it is in the policy and in reports). The form asks for a least-privilege account: one allowed
+  only to create (and, for 16.20, rename) computer objects in the OU.
+- Secret `password`: 1 to 256 characters, no NUL. Fetched with `config_secret_request` (16.33) for each attempt
+  and dropped right after the call; never cached, never in the ledger.
+- `ou` (optional): the distinguished name of the OU the computer account is created in, 1 to 1,024 characters,
+  starting `OU=` or `CN=` and ending with the `DC=` parts of `domain` (`DC=corp,DC=example`), case ignored. Absent:
+  the domain's default container for computers.
+- `reuse_existing_account` (default `false`): see below.
+- `restart` (16.18; default `{ "mode": "none" }`).
+- **Guards,** in this order; the first that holds decides, and no credentials are used before the last:
+  1. A domain controller: `not_applicable` (`this device is a domain controller`).
+  2. Windows Home (`EditionID` `Core`, `CoreN`, `CoreSingleLanguage`, `CoreCountrySpecific`): `not_applicable`
+     (`Windows Home cannot join a domain`).
+  3. Joined to a domain already (`NetGetJoinInformation` says `NetSetupDomainName`): the same domain (compared by
+     the DNS domain name, `GetComputerNameExW(ComputerNameDnsDomain)`, or the NetBIOS name `NetGetJoinInformation`
+     gives) is `applied`, also when someone else joined it, and `waiting_restart` when the agent joined it and the
+     device has not restarted since (16.5); another domain is `not_applicable` (`joined to other.example; left as
+     is`).
+  4. Joined to Entra ID (`NetGetAadJoinInformation` reports a device join, not a work account registration):
+     `not_applicable` (`this device is joined to Entra ID; left as is`). A device joined to both (hybrid) stops at 3.
+  5. A domain controller is found through DNS (`DsGetDcNameW` for `domain` with `DS_DIRECTORY_SERVICE_REQUIRED |
+     DS_IS_DNS_NAME | DS_RETURN_DNS_NAME`, and `DS_FORCE_REDISCOVERY` on each later try). None:
+     `waiting_network` (`no domain controller for corp.example found through DNS; DNS servers in use: 10.0.0.10,
+     1.1.1.1`), tried again every 15 minutes with no backoff, since no credentials are used.
+  6. The wait after a failed join (below) is over.
+- **Applies.** The agent asks for the password, then:
+  - With `reuse_existing_account: false` it first checks that the domain has no computer account of this device's
+    name: as the join account (`LogonUserW` with `LOGON32_LOGON_NEW_CREDENTIALS`, then impersonating it) it calls
+    `NetUserGetInfo` on the domain controller found for `<name>$`. One exists: `failed` (`a computer account named
+    PC01 already exists in corp.example; nothing was changed. Delete it, or allow reusing it`), with no join tried
+    and no backoff counted. The check cannot run (the account may not read it): `failed` with the error, counted
+    as a failed attempt.
+  - `NetJoinDomain(NULL, "<domain>\<dc>", ou, username, password, NETSETUP_JOIN_DOMAIN | NETSETUP_ACCT_CREATE)`,
+    against the domain controller found, plus `NETSETUP_JOIN_WITH_NEW_NAME` when a `device_name` part of this pass
+    set a new name that waits for the restart (16.20), so the account is created under the new name and one restart
+    serves both. With `reuse_existing_account: true` the agent does not check; the domain's own rules decide
+    whether an existing account may be taken over (recent domain controllers allow it only for the account's
+    creator or accounts the domain allows): a refusal is `failed` (`the domain refused to reuse the existing
+    computer account (2732)`).
+  - Success: `waiting_restart`, and the restart follows `restart`. After the restart the device reports the
+    domain and the part is `applied`.
+- **Failures and backoff.** A failed join waits 1 hour before the next attempt, doubling after each failure up to
+  24 hours (`failed`, `detail` naming the error and when it is tried again; after a refused sign-in no time, but that it
+  waits until the join password is saved again). A new revision of the bundle or a new
+  `secret_version` ends the wait. `configurations_retry` naming the part tries at once only when the last attempt
+  is at least 15 minutes old. So a wrong password never runs into the domain's lockout threshold from one device.
+- **Refused credentials, across devices.** When the domain refuses the join account's sign-in (`ERROR_LOGON_FAILURE`
+  1326, `ERROR_ACCOUNT_LOCKED_OUT` 1909, `ERROR_PASSWORD_EXPIRED` 1330, `ERROR_ACCOUNT_DISABLED` 1331,
+  `ERROR_ACCOUNT_RESTRICTION` 1327), the key carries `reason: "credentials_refused"` and `secret_version`, the
+  version whose password was tried (16.34). The server then
+  answers no more secret requests for that part and `secret_version` (`error: "the join account's sign-in was
+  refused on another device; enter the password again"`) until the secret changes. So a wrong password reaches
+  the domain controller once for the whole fleet, not once per device.
+- **Never:** the agent never leaves a domain (`NetUnjoinDomain` is never called), never joins a device that is
+  joined elsewhere, and never retries fast.
+- **Checks:** hourly, guards 1 to 4 only (no credentials).
+- **Undo:** none. Joining is a goal state (16.5): a removed part leaves the device joined, and the ledger record is
+  dropped.
+- Conflict key: `domain:join`.
+- **Risks the form states:** the password reaches every device the bundle applies to, for each attempt; a
+  personal or wrongly enrolled device in a folder the bundle applies to is joined; the bundle's device class
+  (workstations by default) limits which devices get it.
+- **Lab items:** a workgroup device joins (with and without `ou`); joined to the same domain; joined to another;
+  Entra-joined; no domain controller reachable; a wrong password (one attempt per device, then the server stops
+  answering); the reuse check with a least-privilege join account; reuse refused by a current domain controller;
+  rename and join with one restart; each restart mode; the JIT module on a newly joined device.
+
+### 16.20 Type `device_name` (machine)
+
+```json
+{ "pattern": "{client}-{serial:6}", "client_code": "ACME", "restart": { "mode": "at_time", "time": "02:00" } }
+```
+
+- `pattern`: 1 to 64 characters of literal text (letters, digits, `-`) and tokens:
+
+  | Token | Becomes |
+  |---|---|
+  | `{serial}`, `{serial:N}` | The device's BIOS serial number (`Win32_BIOS.SerialNumber`); with `:N` (1 to 15) its last `N` characters |
+  | `{client}` | `client_code`: the client's short code |
+  | `{asset}` | The SMBIOS asset tag (`Win32_SystemEnclosure.SMBIOSAssetTag`) |
+  | `{random4}` | Four random characters (`A` to `Z`, `2` to `9`), chosen once per revision |
+
+  Each token's text is made uppercase and keeps only letters, digits, and `-`. A serial or asset tag that is empty
+  after that, or a known placeholder (`0`, `NONE`, `DEFAULT STRING`, `TO BE FILLED BY O.E.M.`, `NOT SPECIFIED`,
+  `NO ASSET TAG`, `SYSTEM SERIAL NUMBER`, `CHASSIS SERIAL NUMBER`, or one character repeated), is `failed` (`this
+  device has no usable serial number`; `... no asset tag`). Tokens are case-insensitive; an unknown one is refused.
+- `client_code`: never written by the technician. The server adds it when it builds the policy (as it fills in
+  `file` for `wallpaper`, 16.11) from the device's client: the client's **abbreviation** (`clients.abbreviation`),
+  made uppercase, letters, digits, and `-` only. A client without one gets no `client_code`, and a pattern with
+  `{client}` is then `failed` (`this device's client has no abbreviation; set one on the client`). The agent alone
+  fills in the other tokens, from the device itself.
+- **The name.** The pattern with its tokens filled in, uppercase: 1 to 15 characters (the NetBIOS limit), letters,
+  digits, and `-`, not only digits, not starting or ending with `-`. When it is longer than 15 characters and the
+  pattern has `{serial}` without `:N`, the serial is cut from the left (its last characters kept) until the name
+  fits; otherwise it is `failed` (`the name ACME-LONGSERIAL01 is longer than 15 characters`). The name is worked out
+  once per revision and kept in the ledger, so `{random4}` and a later change of serial never rename the device
+  again.
+- **Goal state** (16.5): set once per revision. A device that already has the name is `applied` with no change. A
+  name changed back by someone later is left alone until the next revision.
+- **Applies,** off a domain (workgroup, or Entra-joined): `SetComputerNameExW(ComputerNamePhysicalDnsHostname,
+  name)`, which sets the NetBIOS name too. Windows takes it at the next restart: `waiting_restart` until the active
+  name (`GetComputerNameExW(ComputerNamePhysicalDnsHostname)`) is the new one, and the restart follows `restart`.
+- **On a domain-joined device** a rename must also rename the computer account in the domain, which takes domain
+  rights; a local rename alone would break the device's trust with the domain. Decision: the agent renames a
+  domain-joined device only when the **same bundle** (`configuration_id`) has a `domain_join` part (16.19) whose
+  `domain` is the domain the device is joined to. It then calls `NetRenameMachineInDomain(NULL, name, username,
+  password, NETSETUP_ACCT_CREATE)` with that part's `username` and its `password`, asked for with that part's
+  `item_id` and `secret_version` (16.33) and dropped right after the call; its backoff and refused-credential
+  rules apply here too (the key `device:name` carries `reason: "credentials_refused"` with that part's
+  `secret_version`), and a new `secret_version` of that part ends the backoff at once. Without such a part: `not_applicable` (`this device is joined to corp.example; renaming it
+  needs a domain join part for corp.example in this bundle`). Why: the join account already exists for this
+  purpose, has been chosen by the technician for these devices, and created their accounts (so it may rename them),
+  while a second credential just for renaming would be one more secret on every device.
+- **With a domain join in the same pass** (a workgroup device whose bundle has both): the name is set first, and
+  the join uses it (16.19), so one restart serves both.
+- **Not applicable:** a domain controller (`a domain controller is never renamed here`).
+- **Undo:** none (goal state).
+- Conflict key: `device:name`.
+- **Lab items:** a workgroup device renamed; an Entra-joined device renamed (and how long the new name takes to show
+  in Entra ID); a domain device renamed with the join account, for an account it created and one it did not;
+  rename and join with one restart; placeholder serials on common virtual machines.
+
+### 16.21 Type `admin_password`: local administrator password rotation (machine)
+
+```json
+{ "account": "named", "name": "itkj-admin", "take_over_existing": false, "every_days": 30, "length": 24 }
+```
+
+- `account`: `builtin` (the built-in Administrator, found by RID 500, whatever its name) or `named` (a local
+  account by `name`, which the agent creates if it is missing).
+- `name` (`named` only): as `local_accounts.rename_to` (16.12): 1 to 20 characters, none of `"/\[]:;|=,+*?<>@` or
+  control characters, not only dots and spaces, not `Administrator` or `Guest`; and not starting with `itkjjit_`
+  (the JIT module's temporary accounts), case ignored.
+- `take_over_existing` (`named` only, default `false`): whether an existing local account of that name that the
+  agent did not create may be managed.
+- `every_days`: 1 to 365 (default 30). `length`: 16 to 64 (default 24).
+- **The password.** Generated by the agent from the operating system's random source (through the agent's
+  cryptography library, the same one that checks signatures, with rejection sampling so every character is equally likely), from `ABCDEFGHJKLMNPQRSTUVWXYZ`,
+  `abcdefghijkmnopqrstuvwxyz`, `23456789`, and `!#%+-=?@_` (no look-alike characters), with at least one of each
+  group and never containing the account's name (case ignored), so Windows' complexity rule always accepts it. It
+  is held only in memory, in a zeroizing buffer, and never in the ledger, the outbox, logs, events, or the report;
+  the `admin_password_escrow` frame's JSON text, and each queued copy of the message, are wiped once sent or
+  dropped (the WebSocket and TLS libraries' own write buffers are not).
+- **Escrow first, then set.** A rotation goes:
+  1. The agent writes to the ledger that rotation `<uuid>` begins (phase `escrowing`), with no password.
+  2. It sends `admin_password_escrow` (16.35) over the live connection and repeats it every 20 seconds until the
+     server answers, for up to 2 minutes. Only while connected: a rotation that is due while the device is offline
+     waits for the connection.
+  3. `admin_password_escrow_ack` with `stored: true` (the server sealed it, committed it, read it back, and opened
+     it again, as for BitLocker, section 2.2): the ledger moves to phase `escrowed`. No answer, or `stored: false`:
+     the rotation is dropped, nothing on the device changed, and it is tried again after 15 minutes, doubling up to
+     6 hours (`failed`, `detail` saying why and when).
+  4. The agent sets the password (`NetUserSetInfo` level 1003) and drops it from memory. A new account is first
+     recorded in the ledger as being created (phase `creating`), then created with `NetUserAdd` level 1 with the
+     password: once the account exists it has the escrowed password and is the agent's (`set`), even when a later
+     step fails, such as adding it to Administrators (that is retried at the next pass, the part `failed` meanwhile).
+  5. The ledger records the result (phase `set`, `set` or `not_set` with Windows' error), and the agent sends
+     `admin_password_set` with it, again at each pass (each connection starts one) until `admin_password_set_ack`
+     comes. Then the rotation is done; the ledger keeps when it was set. A `not_set` is tried again after the
+     backoff of step 3, not at every pass.
+- **What the server keeps.** Each escrowed password is `pending` until its `admin_password_set` arrives. `set` makes
+  it `current` and every older one of the part `replaced`; `not_set` discards it; `unknown` (below) keeps it next
+  to `current`, both shown to the technician as "one of these works", until a later rotation is `set`. Replaced
+  passwords are kept for 30 days (a device restored from an older image or snapshot has an older password), then
+  deleted. So the server always holds the password that works: the device's password changes only in step 4, after
+  the server has stored the new one, and the server drops the old one only after the device confirmed the change.
+- **Crash safety.** At start, a rotation the ledger shows unfinished is settled: phase `escrowing` (the password was
+  never set, and is gone) is sent as `not_set`; phase `escrowed` (the agent cannot tell whether step 4 ran) as
+  `unknown`, followed by a new rotation at once, whose `set` settles which password works; phase `creating` as `set`
+  when the account exists (it was created with the escrowed password) and `not_set` when it does not; phase `set`
+  is sent again as recorded. A result the ledger could not save is still kept in memory and sent again until
+  acknowledged.
+- **When it rotates:** at the first pass of the part (a new account, or one not yet rotated by this part); when
+  `every_days` have passed since the last rotation; when the account or `name` changes in a new revision; when the
+  hourly check finds the password was changed by someone else (`usri1_password_age` from `NetUserGetInfo` is
+  shorter than the time since the agent set it, with 2 minutes' slack), counted as a drift correction; and when the
+  server sends `admin_password_rotate` (16.35), at most once per 5 minutes per part. Other changes (`every_days`,
+  `length`) take effect at the next rotation.
+- **The named account.** Created with `NetUserAdd` level 1 (`UF_SCRIPT | UF_DONT_EXPIRE_PASSWD | UF_NORMAL_ACCOUNT`,
+  comment `Managed by IT-Kajigger`; created only once its password is escrowed, step 4), then added to
+  Administrators (`S-1-5-32-544`) as a separate step. Enforced hourly: it exists (a deleted account is created again, with a new
+  rotation), is enabled, and is a member of Administrators. An existing account of that name that the agent did
+  not create: `failed` (`an account named itkj-admin already exists; this part does not take over existing
+  accounts`) unless `take_over_existing`, and `failed` whatever that says when it is the built-in Administrator or
+  Guest (`use account: builtin`), a JIT account, or linked to a Microsoft account (its password is the Microsoft
+  account's).
+- **The built-in Administrator:** its password is rotated; whether it is enabled or renamed belongs to
+  `local_accounts` (16.12) and is never changed here.
+- **Not applicable:** a domain controller (no local accounts); Windows' own local administrator password management
+  managing the same account (a `BackupDirectory` value other than 0 under one of its policy keys listed in 16.18,
+  for the account named by `AdministratorAccountName` there, or the built-in Administrator when that is absent; or
+  the older add-on's `AdmPwdEnabled` 1): `Windows' own local administrator password management handles this
+  account here`.
+- **Removal:** decision: the account is left as it is, with its last escrowed password, and no longer rotated; a
+  named account the agent created stays, in Administrators. A rotation in flight is finished first (the part is
+  `removing` until then). The server keeps the last password, marked "no longer rotated", until a technician
+  deletes it. Why: one more rotation at removal would need the server to receive yet another password at the moment
+  management ends, for no gain; deleting the account could lock out whoever relies on it.
+- **Report:** the item carries `rotation` (16.34): the account and when it was last rotated and is next due.
+  Each finished rotation is an `info` event `rotated` (16.35), without the password.
+- Conflict keys: `accounts:administrator.password` (`builtin`) and `accounts:<name in lowercase>.password`
+  (`named`). Different parts never manage the same account; `local_groups` never removes the managed account
+  (16.22).
+- **Lab items:** a rotation end to end (escrow, set, ack, the console shows it); a power cut between escrow and set
+  (the console shows both, the next rotation settles it); offline due dates; a password changed by hand found
+  within the hour; a domain password policy asking for more than `length` characters (the set fails with Windows'
+  error; a local policy cannot ask for more than 14); Windows' own password management configured.
+
+### 16.22 Type `local_groups`: local group membership (machine; `multiple`)
+
+```json
+{ "groups": [ { "group": "administrators", "add": ["CORP\\IT Admins", "S-1-12-1-1234-5678-9012-3456"],
+                "remove": ["PC01\\pat"] },
+              { "group": "remote_desktop_users", "add": ["CORP\\Sales"] } ] }
+```
+
+- `groups`: 1 to 20, each group once per part. `group` is one of these names, a built-in group's SID
+  `S-1-5-32-<rid>`, or the name of another local group (1 to 256 characters, none of `"/\[]:;|=,+*?<>`):
+
+  | Name | SID |
+  |---|---|
+  | `administrators` | `S-1-5-32-544` |
+  | `users` | `S-1-5-32-545` |
+  | `guests` | `S-1-5-32-546` |
+  | `power_users` | `S-1-5-32-547` |
+  | `backup_operators` | `S-1-5-32-551` |
+  | `remote_desktop_users` | `S-1-5-32-555` |
+  | `network_configuration_operators` | `S-1-5-32-556` |
+  | `performance_monitor_users` | `S-1-5-32-558` |
+  | `performance_log_users` | `S-1-5-32-559` |
+  | `distributed_com_users` | `S-1-5-32-562` |
+  | `event_log_readers` | `S-1-5-32-573` |
+  | `hyper_v_administrators` | `S-1-5-32-578` |
+  | `remote_management_users` | `S-1-5-32-580` |
+
+  A group the device does not have is `not_applicable` (`no group Hyper-V Administrators on this device`).
+- `add`, `remove`: 0 to 50 members each, at least one in all; a member in both is refused. A member is a SID
+  (`S-1-5-21-...` local or domain, `S-1-12-1-...` Entra ID, `S-1-5-32-...` built-in, `S-1-5-4` Interactive,
+  `S-1-5-11` Authenticated Users) or a name: `DOMAIN\name`, `AzureAD\user@example.com`, or `.\name` for a local
+  account (the device's own name in its place). At most 256 characters each.
+- **Members are resolved** to SIDs at each check (`LookupAccountNameW`). A domain name needs a reachable domain
+  controller; one that cannot be resolved is that member's `failed` (`cannot find CORP\IT Admins: no domain
+  controller reachable`), tried again hourly. Entra ID members are best given by SID (Windows resolves Entra names
+  only in some cases: lab item).
+- **Add:** `NetLocalGroupAddMembers` level 0. A member that was there already is recorded as such and never
+  removed by undo. Enforced: a member removed later is added again (drift).
+- **Remove:** `NetLocalGroupDelMembers` level 0. Enforced: a member added again later is removed again. Never
+  removed, whatever the part says (that member's `failed`, with the reason):
+  - the built-in Administrator (RID 500), from any group;
+  - the JIT module's temporary accounts;
+  - the account an `admin_password` part (16.21) manages on this device;
+  - Interactive (`S-1-5-4`) and Authenticated Users (`S-1-5-11`) from Users (sign-in depends on them);
+  - from Administrators, a member whose removal would leave no enabled local administrator and no domain or Entra
+    ID member (the guard of 16.12; JIT accounts do not count).
+- **Two parts, one member.** The server's conflict keys compare members as written; the agent compares resolved
+  SIDs. When two parts disagree about one member of one group (one adds, the other removes), the stronger (first in
+  `items`) holds and the weaker one's member is `failed` (`part 71 adds CORP\pat to this group`).
+- **No exact mode** in stage 3 (decision): a part never removes members it does not name. Why: "these and nobody
+  else" cannot be guarded from a list (an Entra role's SID that appears only at its first sign-in, a domain group
+  nested in, the device owner) and one wrong list locks everyone out of every device it reaches; named removals,
+  which are enforced, cover the common need. A later stage could offer it with the group's current members, from
+  inventory, to choose from.
+- **Undo** removes only the members the agent added, and only through the same guards as a removal (the built-in
+  Administrator, JIT accounts, an `admin_password` part's account, `INTERACTIVE` and `Authenticated Users` in
+  Users, the last enabled local administrator): a member a guard holds stays, and the key stays `removing`
+  (`left in the group: removing it would leave no enabled local administrator`) until the guard no longer holds.
+  Members it removed are **not** added back (an exception to
+  D3, decided here): putting administrator rights back on removal would grant access no technician approved at that
+  moment. The `removed` event names them, so a technician can add them back with intent.
+- **Not applicable:** a domain controller (it has no local groups).
+- **Typed:** this type never writes registry values; the Remote Desktop type (16.30) leaves who may connect to the
+  Remote Desktop Users group here.
+- Conflict keys: `group:<group SID>:<member as written>`, lowercase (`group:s-1-5-32-544:corp\it admins`).
+- **Lab items:** domain and Entra ID members by name and SID; an unreachable domain controller; the lockout guard
+  with only a domain member left; removing a member who is signed in.
+
+### 16.23 Type `mapped_drives` (user; `multiple`)
+
+```json
+{ "skip_admins": false,
+  "drives": [ { "letter": "S", "path": "\\\\files01.corp.example\\shared", "label": "Shared", "mode": "enforce" },
+              { "letter": "H", "path": "\\\\files01\\home$\\%USERNAME%", "replace_user_mapping": true } ] }
+```
+
+- `drives`: 1 to 20. `letter`: `D` to `Z`, unique in the part (case ignored). `path`: a UNC path
+  `\\server\share[\folder...]`, at most 260 characters; `server` a host name (letters, digits, `-`, `.`) or an IPv4
+  address; `share` and folders 1 to 80 characters, none of `\/:*?"<>|`, not `.` or `..`; no `@` (WebDAV is not
+  offered); `%USERNAME%` may appear in the folders and is expanded by Windows when it connects. `label` (optional):
+  1 to 32 characters, no control characters. `replace_user_mapping` (default `false`): see below. `mode`: `once`
+  or `enforce` (default `once`), as 16.5. No credentials: Windows connects as the signed-in user.
+- **Mechanism** (decision: both, for the reason given): the service writes the drive as a remembered connection in
+  the user's hive, which Windows restores at each sign-in by itself; and, for a user signed in now, it asks the
+  user's tray to connect it at once. The registry alone would wait for the next sign-in; the tray alone would not
+  survive a sign-in without the tray.
+  - The key `HKU\<SID>\Network\<letter>` (the type owns it whole while it sets the drive): `RemotePath` (`REG_SZ`,
+    the path), `UserName` (`REG_SZ`, empty), `ProviderName` (`REG_SZ`, `Microsoft Windows Network`), `ProviderType`
+    (`REG_DWORD` `0x20000`), `ConnectionType` (`REG_DWORD` 1), `DeferFlags` (`REG_DWORD` 4).
+  - The label: `HKU\<SID>\Software\Microsoft\Windows\CurrentVersion\Explorer\MountPoints2\<path with \ as #>`
+    value `_LabelFromReg` (`REG_SZ`).
+  - A signed-in user whose tray lists the feature `drives` gets `drives_changed` (16.35); the tray reads each
+    letter's `RemotePath` from its own `HKCU\Network\<letter>` (never a path from the link), connects it with
+    `WNetAddConnection2W` (disk, no profile update, no credentials), and answers per letter. A letter in use by a
+    disk or another connection is that user's `failed` (`S: is in use on this device`).
+- **A drive the user mapped themselves.** When `Network\<letter>` holds another path and the agent did not write
+  it, the drive is left alone for that user (`not_applicable`, `S: is mapped to \\nas\old by the user; left as is`)
+  unless `replace_user_mapping`, which records it as the prior (16.32) and replaces it.
+- **Users** as 16.5: loaded hives at once, others at their next sign-in, `once` drives also into the default
+  profile, JIT accounts left out, `skip_admins`.
+- **Undo:** the `Network\<letter>` key is deleted (or the user's earlier mapping put back) while it still holds the
+  agent's path, and the label value goes back; a signed-in user's tray is sent `drives_changed` with the letter in
+  `disconnect` (with the path, which it compares and never connects to), and disconnects it if it is still
+  connected to that path (not forced: a drive with open files stays until sign-out).
+- Conflict key: `drive:<letter in lowercase>`.
+- Typed places (user): the keys `Network\<letter>` (one letter) and their values, and the `_LabelFromReg` values of
+  `MountPoints2\##<server>#<share>` keys (the type may delete those keys when they are empty).
+- **Lab items:** Windows restores a written `Network` key at sign-in without the tray; `DeferFlags`; the label path
+  form; a file server that is unreachable at sign-in; `%USERNAME%` in the registry form.
+
+### 16.24 Type `printers` (machine; `multiple`)
+
+```json
+{ "shared": [ { "path": "\\\\print01.corp.example\\Accounting" } ],
+  "tcpip": [ { "name": "Front desk", "address": "10.0.5.20", "protocol": "raw", "port": 9100, "driver": "pcl6",
+               "location": "Reception" },
+             { "name": "Lab", "address": "lab-printer.corp.example", "protocol": "ipp", "tls": true } ],
+  "default_printer": { "printer": "Front desk", "skip_admins": false } }
+```
+
+- `shared`: 0 to 20 shared printers on a print server. `path`: `\\server\printer`, `server` as in 16.23, `printer`
+  1 to 80 characters, none of `\,!`, at most 260 in all; unique (case ignored).
+- `tcpip`: 0 to 20 network printers the device prints to directly. `name`: the printer's name on the device, 1 to
+  100 characters, none of `\,!*?[]` and no control characters (the printer cmdlets read `*?[]` as wildcards),
+  unique (case ignored). `address`: a host name or IPv4
+  address. `protocol`: `raw` (port default 9100), `lpr` (port default 515; `queue` required, 1 to 32 letters,
+  digits, `_`, `-`), or `ipp` (port default 631, 443 with `tls`; `queue` default `ipp/print`; `tls` default
+  `false`). `port`: 1 to 65,535. `driver` (`raw` and `lpr` only, default `pcl6`): `pcl6` (Windows' `Microsoft PCL6
+  Class Driver`) or `postscript` (`Microsoft PS Class Driver`); `ipp` printers use Windows' IPP class driver.
+  `location`, `comment` (optional): at most 256 characters, no control characters. Only Windows' own class drivers
+  are offered in stage 3: driver packages from the file library are left for later.
+- At least one of `shared` and `tcpip`.
+- `default_printer` (optional): `printer` names one of this part's printers (a `tcpip` `name` or a `shared`
+  `path`); `skip_admins` as 16.5. Best effort, below.
+- **Shared printers** are added for every user of the device with `AddPerMachineConnectionW(NULL, path, NULL,
+  NULL)`; Windows adds the connection to each user at their next sign-in. The driver comes from the print server,
+  and Windows' Point and Print restrictions keep users who are not administrators from installing it. So the agent
+  installs it first as SYSTEM: it connects to the printer in its own context (`AddPrinterConnection2W`), which
+  installs the server's driver, and removes that connection again; the driver stays. That works where the print
+  server lets the device's computer account in (a domain device); where it fails, the printer is still added, with
+  the warning `the driver for \\print01\Accounting could not be installed in advance; users who are not
+  administrators may be asked for an administrator's sign-in when it is first used` (lab item).
+- **TCP/IP printers** are added through the agent's embedded PowerShell (the `ps.rs` pattern: a fixed script, the
+  part's values in environment variables, never on a command line): `Add-PrinterDriver` for the class driver (from
+  Windows' driver store), `Add-PrinterPort -Name ITKJ_<address>_<port>` (`-PrinterHostAddress -PortNumber` for
+  `raw`, `-LprHostAddress -LprQueueName` for `lpr`), and `Add-Printer -Name -DriverName -PortName -Location
+  -Comment`; an `ipp` printer with `Add-Printer -IppURL ipp[s]://<address>:<port>/<queue>` where Windows supports
+  it, else `not_applicable` (`this Windows cannot add IPP printers by address`; lab item: which builds). A printer
+  of that name that the agent did not add is taken as is when its port has the same address and port (recorded as
+  existing, never removed), and from then on kept to the part's driver, location, and comment on its own port;
+  otherwise `failed` (`a printer named Front desk already exists here`). The scripts never pass a name to a
+  cmdlet's `-Name` (which takes wildcards): they pick printers and ports from the full list by exact name and pass
+  the objects on.
+- **Default printer** (best effort; never makes the part `failed`): once per user and revision, when the user is
+  signed in, the printer is in their list, and their tray lists the feature `default_printer`, the service sends
+  `set_default_printer` (16.35) and the tray calls `SetDefaultPrinterW` for its own user; the service also writes
+  `HKU\<SID>\Software\Microsoft\Windows NT\CurrentVersion\Windows\LegacyDefaultPrinterMode` 1 (once), so Windows
+  does not move the default to the last printer used. Each user is listed in `users` (`applied`, or
+  `waiting_sign_in` until it could be done); a failure is a warning naming the user.
+- **Checks** (hourly): the per-machine connections (`EnumPerMachineConnectionsW`), and the agent's printers and
+  ports (`Get-Printer`, `Get-PrinterPort`); one deleted is added again and a changed port address corrected (drift).
+- **Not applicable:** the Print Spooler service not running (`the Print Spooler service is not running`).
+- **Undo:** per-machine connections the agent added are deleted (`DeletePerMachineConnectionW`; users lose them at
+  their next sign-in); TCP/IP printers it added are removed, then their `ITKJ_` port when nothing else uses it;
+  drivers stay. `LegacyDefaultPrinterMode` goes back per 16.32; the default printer itself is not changed back.
+- Conflict keys: `printer:<path in lowercase>` (shared), `printer:<name in lowercase>` (TCP/IP), and
+  `printer:default`.
+- Typed places: the per-machine connection keys (16.18) and, per user, `LegacyDefaultPrinterMode`.
+- **Lab items:** a shared printer reaches a new and an existing user; driver installation as SYSTEM on a domain and
+  a workgroup device with Windows' default Point and Print restrictions; raw, LPR, and IPP printers with each class
+  driver; the default printer on Windows 10 and 11.
+
+### 16.25 Type `certificates` (machine; `multiple`)
+
+```json
+{ "certificates": [ { "store": "root", "name": "Acme Root CA 2026", "data": "-----BEGIN CERTIFICATE-----\nMIID...\n-----END CERTIFICATE-----" },
+                    { "store": "ca", "data": "MIIE...base64 DER..." } ] }
+```
+
+- `certificates`: 1 to 20. `store`: `root` (Trusted Root Certification Authorities), `ca` (Intermediate
+  Certification Authorities), or `trusted_publisher` (Trusted Publishers), all in the machine's stores
+  (`LocalMachine`). `data`: one certificate, as PEM (one `CERTIFICATE` block) or the base64 of its DER, at most
+  16 KiB (16,384 characters). `name` (optional): 1 to 100 characters, no control characters, set as the friendly
+  name of a certificate the agent adds. No private keys: a PFX or a `PRIVATE KEY` block is refused.
+- **Checked** by the server when saved and by the agent before adding (`failed` on that certificate's key, naming
+  the rule): it parses as an X.509 certificate (the agent reads the DER itself, before any Windows call); it has not expired (one not yet
+  valid is a warning); its key is RSA of at least 2,048 bits or EC of at least 256; in `root` it is self-signed
+  (issuer equals subject, and its signature verifies with its own key: RSA PKCS #1 with SHA-256, -384, or -512, or
+  ECDSA P-256 or P-384 with SHA-256 or -384; other algorithms are `failed`) and, if
+  it has basic constraints, they say CA; in `ca` it is a CA (basic constraints present and CA) and not self-signed
+  (`a self-signed certificate belongs in root`); in `trusted_publisher` it is not a CA. A thumbprint appears once
+  per part.
+- **Applies:** `CertOpenStore(CERT_STORE_PROV_SYSTEM_W, ..., CERT_SYSTEM_STORE_LOCAL_MACHINE, "Root" | "CA" |
+  "TrustedPublisher")` and `CertAddEncodedCertificateToStore` with `CERT_STORE_ADD_NEW`. A certificate already in
+  the store (`CRYPT_E_EXISTS`, including one Group Policy placed there) is recorded as existing and never removed.
+- **Checks** (hourly): each certificate is found by its SHA-1 thumbprint (`CertFindCertificateInStore`,
+  `CERT_FIND_SHA1_HASH`); one deleted is added again (drift). One that expired while applied stays, with the warning
+  `Acme Root CA 2026 expired on 2027-01-31`.
+- **Undo** deletes, by thumbprint, only certificates the agent added (`CertDeleteCertificateFromStore`), and only
+  when no other part still wants that certificate in that store (the ledger is per place, 16.32).
+- **The UI warns** before a `root` certificate is saved: every device the bundle reaches will trust whatever that
+  root signs, including certificates for any web site, so whoever holds its key can read those devices' encrypted
+  traffic. The technician confirms; the bundle's history records who did.
+- Conflict keys: `cert:<store>:<SHA-1 thumbprint, lowercase hex>`.
+- **Lab items:** each store; a certificate Group Policy also places; undo with two parts holding the same root;
+  Wi-Fi (16.26) trusting a root added in the same pass.
+
+### 16.26 Type `wifi`: enterprise security (machine; `multiple`)
+
+Stage 3 extends `wifi` (16.2) with two `security` values and an `eap` object; everything else in 16.2 stays.
+
+```json
+{ "ssid": "Acme-Corp", "security": "wpa2_enterprise", "auto_connect": true, "hidden": false,
+  "eap": { "method": "peap_mschapv2", "authentication": "user", "credentials": "windows_sign_in",
+           "server_names": ["nps01.corp.example"], "trusted_root_thumbprints": ["a1b2c3...40 hex"] } }
+```
+
+- `security`: adds `wpa2_enterprise` (profile `WPA2` / `AES`) and `wpa3_enterprise` (`WPA3ENT` / `AES`, Windows 11
+  only; on Windows 10 `not_applicable`, `WPA3-Enterprise needs Windows 11`). `eap` is required with these and
+  refused with the others. Enterprise networks have no secret and no `secret_version`.
+- `eap.method`: `peap_mschapv2` only.
+- `eap.authentication`: `user` (default), `machine`, or `machine_or_user` (profile `authMode` `user`, `machine`,
+  `machineOrUser`). Machine authentication with PEAP-MSCHAPv2 uses the computer's domain account: on a device not
+  joined to a domain, `machine` is `not_applicable` (`machine authentication needs a domain-joined device`) and
+  `machine_or_user` works as `user`.
+- `eap.credentials` (user authentication): `windows_sign_in` (default; the user's own sign-in, `UseWinLogonCredentials`)
+  or `prompt` (Windows asks at the first connection and keeps them).
+- `eap.server_names`: 1 to 10 host names (letters, digits, `-`, `.`; each at most 253), joined with `;` into
+  `ServerNames`: the RADIUS server's certificate must name one of them.
+- `eap.trusted_root_thumbprints`: 1 to 10 SHA-1 thumbprints (40 hex digits) of the roots the RADIUS server's
+  certificate must chain to (`TrustedRootCA`). Each must be in the machine's Root store when the part applies (after
+  the pass's `certificates`, 16.18): else `failed` (`the trusted root a1b2... is not on this device; add it with a
+  certificates part`). The server asks that each is a `root` in a `certificates` part of the same bundle, unless
+  the technician marks it as already on the devices.
+- `DisableUserPromptForServerValidation` is always set: users are never asked whether to trust an unknown server,
+  which is what keeps an impostor access point from collecting their passwords.
+- The agent builds the profile XML (`MSM` with `OneX`, EAP type 25 with inner type 26) as in 16.2, sets it with
+  `WlanSetProfile`, and checks it hourly by comparing the fields it set in the profile Windows returns.
+- **EAP-TLS is left out** (decision): it needs a client certificate with its private key for each device or user,
+  issued and renewed by a certificate authority. IT-Kajigger has no certificate enrollment, and `certificates` parts
+  carry public certificates only. It can come with enrollment. TTLS and TEAP are not offered either.
+- Conflict key: `wifi:<ssid in lowercase>`, as 16.2 (personal and enterprise parts for one SSID conflict).
+- **Lab items:** PEAP-MSCHAPv2 with Windows sign-in on a domain device and on an Entra-joined device; machine and
+  machine-or-user authentication; `prompt`; a wrong server name refused without a prompt; WPA3-Enterprise and the
+  builds that support it.
+
+### 16.27 Type `firewall_rules` (machine; `multiple`)
+
+```json
+{ "rules": [ { "name": "Line-of-business app", "direction": "in", "action": "allow", "protocol": "tcp",
+               "local_ports": ["8443", "9000-9010"], "remote_addresses": ["local_subnet", "10.20.0.0/16"],
+               "program": "%ProgramFiles%\\Acme\\server.exe", "profiles": ["domain", "private"], "enabled": true },
+             { "name": "No SMB out to the internet", "direction": "out", "action": "block", "protocol": "tcp",
+               "remote_ports": ["445"], "remote_addresses": ["internet"] } ] }
+```
+
+- `rules`: 1 to 100. `name`: 1 to 80 characters, no control characters, unique in the part (case ignored); shown
+  as the rule's display name.
+- `direction`: `in` or `out`. `action`: `allow` or `block`. `protocol`: `any` (default), `tcp`, `udp`, `icmpv4`,
+  `icmpv6`, or a protocol number 0 to 255. `local_ports`, `remote_ports` (`tcp` and `udp` only): 0 to 20 entries,
+  each a port (1 to 65,535) or a range `a-b`; empty means any. `remote_addresses`: 0 to 50 entries, each an IPv4 or
+  IPv6 address, a CIDR range, an `a-b` range, or one of `local_subnet`, `dns`, `dhcp`, `default_gateway`,
+  `intranet`, `internet`; empty means any. `program` (optional): a full path (`C:\...`) or one starting with
+  `%ProgramFiles%`, `%ProgramFiles(x86)%`, `%ProgramData%`, `%SystemRoot%`, or `%SystemDrive%`; at most 260
+  characters, no `..` and no UNC path. `profiles`: a non-empty subset of `domain`, `private`, `public` (default
+  all). `enabled` (default `true`).
+- **Where they go:** each rule in the local store, in the rule group `ITKJ Configurations`, with the unique name
+  `ITKJCfg-<part id>-<first 16 hex digits of the SHA-256 of the rule's name in lowercase>` and the description
+  `IT-Kajigger configuration part <part id>`. The agent changes and deletes only rules with that prefix in that
+  group, and never touches the group `ITKJ Lockdown` (4.1) or any rule outside its own.
+- **Mechanism** (decision: the embedded PowerShell of the `ps.rs` pattern, not the firewall COM interface): one
+  fixed script per pass reads the group (`Get-NetFirewallRule -Group` with its port, address, and application
+  filters), then creates, changes, or removes rules to match (`New-`, `Set-`, `Remove-NetFirewallRule`), with every
+  rule's values in an environment variable as JSON. Why: lockdown already uses this module, so its behavior on each
+  Windows build is known and tested; the COM interface would add a new interop layer for no gain; one script per
+  pass pays PowerShell's start-up once.
+- **The agent's own connection.** An outbound `block` rule is refused (`failed`: `this rule would block the agent's
+  connection to the server`) when it could match one of the agent's connections: TCP to the server, and while
+  remote control is on (section 9) TCP to ITKJ Remote's rendezvous and relay servers and UDP to its rendezvous
+  server. It could when its protocol is `any`, or `tcp` / `6` (`udp` / `17` for the UDP one); its remote ports are
+  empty or include that port; its remote addresses are empty, `internet`, or include an address the name resolves
+  to; and its program is empty or the agent's own executable. While the server's address cannot be resolved, every
+  outbound TCP `block` rule without another program is refused.
+- **DHCP.** An enabled outbound `block` rule that could keep the device from getting or renewing its network address is
+  refused too, by the server when the configuration is saved and by the agent (`failed`: `this rule would block DHCP, so
+  the device would lose its network address when it runs out; ...`). It does no harm until the address runs out, so
+  neither check below would find it in time. It could when all of these hold:
+  - its protocol is `any`, `udp`, or 17;
+  - its ports cover a DHCP request: local port 68 to remote port 67, or for IPv6 local port 546 to remote port 547 (empty
+    ports cover both);
+  - its remote addresses are empty, or hold `dhcp`, `local_subnet`, `intranet`, or the address Windows asks when nobody
+    renews its address (255.255.255.255, or for IPv6 ff02::1:2). A rule for other addresses, for example `internet`, is
+    not refused;
+  - its program is empty or `svchost.exe`, where Windows runs its DHCP client.
+
+  A rule for all UDP but DNS and DHCP names the remote ports `1-52`, `54-66`, `68-546`, and `548-65535`. A refused rule
+  that is on a device already is deleted at the next pass. The server, the agent, and the form read the same test
+  cases (`server/internal/rmm/testdata/dhcp_rules.json`).
+- **Checked after adding.** Outbound `block` rules are added only when the agent reaches the server first, with a
+  fresh connection (a new name lookup, a new TCP and TLS handshake, and an HTTP request, not the live connection,
+  which can look up for 90 seconds after packets stop), tried for up to 30 seconds. Before each try the agent makes
+  Windows forget the names it looked up (`ipconfig /flushdns`; not when the server is given by its IP address, and
+  not while the device is isolated, since lockdown can block name lookups), so a rule that blocks name lookups shows in
+  the check and not hours later. An isolated device tries the addresses its lockdown knows for the server first, then the
+  name, as for its connection (4.1). While the server is not reached, the rules are
+  `waiting_network` (`added once the agent reaches the server`). Before adding them, the agent records them in the
+  ledger as unverified. Afterwards it tries fresh connections for up to 120 seconds; the first that works clears the
+  record. If none does, it deletes those rules again and reports them `failed` (`removed again: the agent could not
+  reach the server after adding them`). A pass that finds rules still unverified (the agent stopped during the check)
+  deletes them the same way (`removed again: the agent stopped before it could check its connection after adding
+  them`). Either way the ledger keeps it, and the rules are not added again until their part changes (a new revision).
+  A rule that cannot be deleted again keeps its ledger record, stays unverified, and is `failed` (`..., but it could
+  not be removed: <error>`); the next pass tries again.
+- **Watched afterwards.** A rule can also cut the agent off later (for example on another network, where the server or
+  the name servers have other addresses).
+  So the agent looks every 5 minutes whether it is connected. After 6 looks in a row without a connection (30 minutes;
+  the count is in the ledger and survives restarts) it tries to reach the server as above, for up to 60 seconds. When
+  it cannot, it tests the outbound `block` rules that could be the reason:
+  1. It turns them off and tries again. Still not reached: they are not the reason and go back on.
+  2. Reached: they go on again part by part, with a try after each. The rules of a part that cuts the connection go
+     off once more, on, and off again. Only when the server is reached each time without them and never with them,
+     they stay off. The next pass deletes them and reports them `failed` (`removed again: the agent could not reach
+     the server while this part's outbound block rules were on`). They are not added again until their part changes.
+  - **Which rules:** `any` protocol, `icmpv6`, `tcp` with the server's port or 53, and `udp` with 53 (no
+    port counts as every port), for every program, the agent's, `svchost.exe`, or `System`. Every other rule stays on,
+    and so do rules of other groups. The addresses of a rule do not count, because the server's and the name servers'
+    can change.
+  - **How often:** after a test the next one waits for twice as many looks without a connection (12, 24, up to 288, a
+    day), whatever the test found. A connection in between does not end that wait; each 288 looks with a connection
+    halve it. It starts at 6 again when these rules change.
+  - **Rules never stay off:** a rule that does not go on again is tried at every look, with or without a connection.
+    When the agent stops during a test, turning the rules on again is the first thing it does at the next start, and
+    the wait for the next test holds. A rule that does not exist or cannot be changed is left out, and the test goes
+    on with the others.
+  - **Reported** as a `configuration` event with `action: "firewall_test"` (16.35), sent once the agent is connected.
+    In safe mode nothing is tested or changed.
+- **Lockdown.** Windows applies block rules before allow rules, so while a device is isolated the lockdown's block
+  rules win over any `allow` rule here; these rules stay in place during isolation, and lockdown never changes them.
+  The watch above works during isolation too: turning a `block` rule off opens nothing that lockdown closes.
+- **Group Policy:** when Group Policy makes a profile ignore local rules (`AllowLocalPolicyMerge` 0), the part is
+  `applied` with the warning `Group Policy makes the firewall ignore local rules on the Domain profile; these rules
+  do not apply there`.
+- **Checks** (hourly): the same script; a rule changed, disabled, or deleted is set again (drift).
+- **Not applicable:** never. Windows Firewall not running is `failed` (`Windows Firewall is not running`).
+- **Undo:** the part's rules are deleted, by their names in the ledger.
+- Conflict keys: `firewall:<part id>:<rule name in lowercase>`. Rules from different parts never conflict (they add
+  up), so these keys are never skipped.
+- **Lab items:** 100 rules in one pass (time taken); each address keyword; the agent-connection refusal, the
+  DHCP refusal, and the rollback after 120 seconds, with a rule that blocks UDP port 53; the test after 30
+  minutes without the server; `AllowLocalPolicyMerge` from Group Policy; rules during and after isolation.
+
+### 16.28 Type `vpn`: VPN connections (machine; `multiple`)
+
+```json
+{ "name": "Acme VPN", "server": "vpn.acme.example", "tunnel": "ikev2", "authentication": "eap_mschapv2",
+  "split_tunneling": true, "routes": ["10.20.0.0/16", "10.30.0.0/16"], "dns_suffix": "corp.example",
+  "remember_credentials": true, "replace_existing": false }
+```
+
+- `name`: 1 to 100 characters, none of `\/:*?"<>|[]` or control characters (the VPN cmdlets read `*?[]` as
+  wildcards). `server`: a host name or IP address, 1 to
+  255 characters. `tunnel`: `ikev2`, `sstp`, `l2tp`, or `automatic`. `authentication`, by tunnel:
+
+  | `tunnel` | `authentication` | Secret |
+  |---|---|---|
+  | `ikev2` | `eap_mschapv2` (default), `machine_certificate` | none |
+  | `sstp` | `mschapv2` (default), `eap_mschapv2` | none |
+  | `l2tp` | `mschapv2` (default), `eap_mschapv2` | `psk`: the pre-shared key, 1 to 255 printable ASCII characters |
+  | `automatic` | `mschapv2` (default), `eap_mschapv2` | none |
+
+  PAP, CHAP, and PPTP are not offered (weak). Users enter their user name and password when they connect;
+  `remember_credentials` (default `true`) lets Windows keep them. `machine_certificate` needs a certificate the
+  VPN server trusts in the machine's personal store, which IT-Kajigger does not issue: without one that has client
+  authentication, the part is `applied` with the warning `no machine certificate for client authentication on this
+  device`.
+- `split_tunneling` (default `false`); `routes`: 0 to 50 CIDR ranges, only with `split_tunneling`. `dns_suffix`
+  (optional): a DNS name.
+- `replace_existing` (default `false`): see below.
+- **Applies** through the embedded PowerShell (the `ps.rs` pattern): `Add-VpnConnection -AllUserConnection -Name
+  -ServerAddress -TunnelType -AuthenticationMethod -EncryptionLevel Required -SplitTunneling -DnsSuffix
+  -RememberCredential -Force`, and `Add-VpnConnectionRoute -AllUserConnection` per route. The `psk` never passes
+  through PowerShell (module logging would record a `-L2tpPsk` parameter in the event log): the agent sets it
+  natively on the entry in the all-users phonebook (`%ProgramData%\Microsoft\Network\Connections\Pbk\rasphone.pbk`),
+  turning on `RASEO2_UsePreSharedKey` with `RasSetEntryPropertiesW` and setting the key with `RasSetCredentialsW`
+  and `RASCM_PreSharedKey`, from a buffer it wipes afterwards. Windows keeps it where only SYSTEM can read it. It is asked for (16.33) when the connection is created
+  and whenever `secret_version` rises, and not otherwise: Windows does not show it, so it is not checked.
+- **An existing connection** of that name that the agent did not create: `failed` (`an all-users connection named
+  Acme VPN already exists here`) unless `replace_existing`, which removes it and creates the agent's own (with the
+  warning `the earlier connection Acme VPN was replaced; removing this part deletes it`). Either way the agent
+  removes later only connections it created.
+- **Connected connections** are never changed or removed while connected (`Get-VpnConnection` shows
+  `ConnectionStatus`): the part is `waiting_network` (`Acme VPN is connected; it is changed once it disconnects`)
+  and tried again at the next check.
+- **Checks** (hourly): `Get-VpnConnection -AllUserConnection -Name` and its routes; differences are set again
+  (`Set-VpnConnection`, routes added or removed), and a deleted connection is created again (asking for the `psk`).
+- **Undo:** the connection is removed (`Remove-VpnConnection -AllUserConnection -Force`) when the agent created it;
+  while it is connected the part stays `removing`.
+- Conflict key: `vpn:<name in lowercase>`.
+- **Lab items:** each tunnel and authentication; split tunneling with routes; an L2TP connection created without
+  `-L2tpPsk` and given its key natively connects; the `psk` never in process command lines or the PowerShell event
+  log; a connection changed while connected; machine certificates.
+
+### 16.29 Type `onedrive`: OneDrive folder backup and sign-in (machine)
+
+```json
+{ "tenant_id": "11111111-2222-3333-4444-555555555555",
+  "folder_backup": { "folders": ["desktop", "documents", "pictures"], "notify": false, "block_opt_out": true },
+  "files_on_demand": true, "silent_account_config": true }
+```
+
+- `tenant_id`: the organization's Entra ID tenant ID (a GUID), required with `folder_backup`.
+- `folder_backup` (optional): `folders`, a non-empty subset of `desktop`, `documents`, `pictures`; `notify`
+  (default `false`): tell users after their folders were moved; `block_opt_out` (default `false`): users cannot
+  move their folders back.
+- `files_on_demand`, `silent_account_config`: `true` or `false` (absent: left alone).
+- **Values,** all in `HKLM\SOFTWARE\Policies\Microsoft\OneDrive`, which the OneDrive sync app reads for every user
+  of the device:
+
+  | Setting | Value |
+  |---|---|
+  | `folder_backup` | `KFMSilentOptIn` (`REG_SZ`) = `tenant_id`; `KFMSilentOptInDesktop`, `KFMSilentOptInDocuments`, `KFMSilentOptInPictures` (`REG_DWORD`) 1 for each folder chosen (the others are not written) |
+  | `folder_backup.notify` | `KFMSilentOptInWithNotification` 1 / 0 |
+  | `folder_backup.block_opt_out` | `KFMBlockOptOut` 1 / 0 |
+  | `files_on_demand` | `FilesOnDemandEnabled` 1 / 0 |
+  | `silent_account_config` | `SilentAccountConfig` 1 / 0 |
+
+- Applied, checked, and undone as registry values (enforced, readback, 16.32). Undo does not move folders back out
+  of OneDrive; the form says so.
+- **Warnings, not failures** (the values take effect once the conditions are met): OneDrive not installed for the
+  machine (`%ProgramFiles%\Microsoft OneDrive\OneDrive.exe`) or for any user profile
+  (`AppData\Local\Microsoft\OneDrive\OneDrive.exe`): `OneDrive is not installed here; these settings take effect
+  once it is`. `silent_account_config` on a device that is not Entra-joined (or hybrid-joined): `silent sign-in
+  needs a device joined to Entra ID; users here sign in to OneDrive themselves`.
+- Conflict keys: `onedrive:folder_backup`, `onedrive:files_on_demand`, `onedrive:silent_account_config`.
+- Typed places: every value in the table.
+- **Lab items:** silent folder backup with one and with all three folders; `block_opt_out`; silent sign-in on an
+  Entra-joined device; a device where OneDrive is installed later.
+
+### 16.30 Type `remote_desktop` (machine)
+
+```json
+{ "enabled": true, "nla_required": true, "firewall": true }
+```
+
+| Setting | Mechanism (`true` / `false`) |
+|---|---|
+| `enabled` | `HKLM\SYSTEM\CurrentControlSet\Control\Terminal Server\fDenyTSConnections` 0 / 1 |
+| `nla_required` | `HKLM\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp\UserAuthentication` 1 / 0 |
+| `firewall` | Windows' built-in rule group "Remote Desktop", named language-neutrally `@FirewallAPI.dll,-28752`, enabled / disabled through the embedded PowerShell (`Get-NetFirewallRule -Group`, then `Enable-` or `Disable-NetFirewallRule`); the ledger records each rule's earlier state |
+
+- The values take effect at once (new connections); sessions open now continue. No restart.
+- **The port** is never changed and not offered: `PortNumber` is never written (16.18).
+- **Who may connect:** members of Administrators always; anyone else through the Remote Desktop Users group, which
+  a `local_groups` part (16.22) manages. Not duplicated here.
+- **Group Policy:** when `HKLM\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services` holds `fDenyTSConnections`
+  or `UserAuthentication`, Windows uses that: the key is `applied` with the warning `Group Policy decides <setting>
+  here`.
+- **Not applicable:** Windows Home (it cannot host Remote Desktop): every key, `Windows Home cannot accept Remote
+  Desktop connections`.
+- **The form warns** before `enabled: false` reaches servers: a server managed through Remote Desktop alone is then
+  reachable only through ITKJ Remote or the console.
+- **Undo:** values back per 16.32; each firewall rule back to the state it had.
+- Conflict keys: `rdp:enabled`, `rdp:nla_required`, `rdp:firewall`.
+- Typed places: the two values (and `PortNumber`, never written).
+- **Lab items:** each switch on Windows 10, 11, and Server; the rule group by its resource name on a non-English
+  Windows; Group Policy deciding.
+
+### 16.31 Type `office`: Office security settings (`user`, or `machine` for the update channel alone)
+
+```json
+{ "apps": ["word", "excel", "powerpoint"],
+  "block_internet_macros": true, "vba_warnings": "disable_with_notification",
+  "protected_view": { "internet_files": true, "attachments": true, "unsafe_locations": true },
+  "update_channel": "monthly_enterprise", "skip_admins": false }
+```
+
+- Only the current version family, `16.0` (Office 2016 and later, and the subscription versions).
+- `apps`: a non-empty subset of `word`, `excel`, `powerpoint`, `access`, `visio` (default the first three); the
+  user settings are written for each.
+- User settings, each optional, in `HKU\<SID>\Software\Policies\Microsoft\Office\16.0\<app>\Security`:
+
+  | Setting | Value |
+  |---|---|
+  | `block_internet_macros` (`true` / `false`) | `blockcontentexecutionfrominternet` 1 / 0 |
+  | `vba_warnings`: `disable_all`, `disable_with_notification`, `disable_except_signed` | `vbawarnings` 4, 2, 3 (`enable_all` is not offered) |
+  | `protected_view`: `internet_files`, `attachments`, `unsafe_locations`, each `true` (protected view on) / `false` | `ProtectedView\DisableInternetFilesInPV`, `DisableAttachmentsInPV`, `DisableUnsafeLocationsInPV`: 0 / 1; Word, Excel, and PowerPoint only |
+
+  All `REG_DWORD`. They are always enforced (no `mode`): users cannot write `Software\Policies`, so a change there
+  is a program's or an administrator's. Users as 16.5 (JIT accounts left out, `skip_admins`); not written into the
+  default profile, since new users get them at their first sign-in.
+- Machine setting `update_channel` (optional): `HKLM\SOFTWARE\Policies\Microsoft\Office\16.0\Common\OfficeUpdate`
+  value `UpdateBranch` (`REG_SZ`): `current` `Current`, `current_preview` `FirstReleaseCurrent`,
+  `monthly_enterprise` `MonthlyEnterprise`, `semi_annual` `Deferred`, `semi_annual_preview`
+  `FirstReleaseDeferred`. It applies to the subscription (Click-to-Run) installs only, at their next update check.
+  Written whatever the part's scope, as `wallpaper` does for the lock screen (16.11).
+- **Scope:** `user` when any user setting is set, else `machine`.
+- **Office installed:** Click-to-Run (`HKLM\SOFTWARE\Microsoft\Office\ClickToRun\Configuration` value
+  `VersionToReport` starting `16.`) or the Windows Installer version
+  (`HKLM\SOFTWARE\Microsoft\Office\16.0\Common\InstallRoot` value `Path`, or its `WOW6432Node` twin). Neither: every key `not_applicable` (`Office 16.0 is not
+  installed`). Without Click-to-Run, `update_channel` is `not_applicable` (`the update channel applies to Click-to-Run
+  installs only`). Whether each app is installed is not checked: values for one that is not are harmless.
+- The settings take effect the next time each app starts.
+- **Undo:** values back per 16.32.
+- Conflict keys: `office:<app>.block_internet_macros`, `office:<app>.vba_warnings`, `office:<app>.protected_view`,
+  `office:update_channel`.
+- Typed places: every value above (16.18).
+- **Lab items:** each setting with a document from the internet (mark of the web) in each app; the update channel
+  changing at the next update; the Windows Installer version.
+
+### 16.32 The ledger and undo
+
+The agent keeps a ledger in its data folder (SYSTEM and Administrators only): for each item, every registry value or
+list subkey it wrote (with what was there before: absent, or the type and data) and every object it created (Wi-Fi
+profiles), per user for user scope, plus the `once` writes it made.
+
+- What was there before is kept only when it is a `REG_DWORD` or a `REG_SZ` (from stage 2, any type the `registry`
+  type writes, 16.7) of at most 1 KiB (for a list subkey: at
+  most 1,000 such values). Anything else (a user can put a huge value in their own hive) is recorded as
+  `unrestorable`: undo then deletes the value (or empties the list subkey), and the item carries the warning `the
+  earlier value of <name> could not be kept (too large, or of another type); removing this configuration deletes
+  it`, prefixed with the account for user scope.
+- In a user's hive the agent opens each key one step at a time without following registry links, and refuses a key
+  that is a link, so a user cannot point its writes at a key of the machine's.
+
+- The ledger is kept per place (a registry value, a list subkey, a Wi-Fi profile), not per item. When a key moves
+  into an item's `skip` because a stronger item now sets it, the record passes to the stronger item, which writes its
+  value: nothing is undone in between, and the value from before either of them is what a later undo restores.
+- **Undo** happens when no item in `items` wants a place any more: its item left `items`, or the key left the
+  item's settings, or moved into its `skip` with no other item setting it. A value goes back to what it was before,
+  but only while it still holds what the agent wrote (a user's own later change stays); a list subkey is restored
+  the same way; a created Wi-Fi profile is deleted from every interface. User-scope undo runs in loaded hives at once
+  and in other profiles at their next sign-in, and in the default profile.
+- An item that is `failed` because its settings cannot be read keeps what it wrote earlier: nothing of it is undone
+  until it can be read again or leaves `items`.
+- An item still being undone is reported with `state: "removing"`; once done it leaves the report.
+- The ledger is written before each change it records (a change cut off by a restart is undone or finished at the
+  next pass, never forgotten). It is `configurations.json` in the data folder (at most 16 MiB). One that is too
+  large or not a ledger is first set aside as `configurations.json.unreadable`, and then the agent starts over (it
+  can no longer undo earlier changes); if it cannot be set aside, nothing runs. One that cannot be read for another
+  reason (in use, say) is never replaced: no pass runs, every item is reported `failed` with `detail` saying so, and
+  the agent tries to read it again a minute later.
+- Drift corrections count toward `contested` (16.34) separately for each user in user scope, so three users who each
+  change their own value once do not make a key contested.
+
+### 16.33 Secrets
+
+Secrets are never in the policy, `policy.json`, the outbox, inventory, events, or logs. When the agent needs one it
+asks over the live connection:
+
+```json
+{ "type": "config_secret_request", "id": "<uuid>", "item_id": 71, "secret_version": 2 }
+```
+
+```json
+{ "type": "config_secret", "id": "<uuid>", "item_id": 71, "secret_version": 2, "values": { "password": "..." } }
+{ "type": "config_secret", "id": "<uuid>", "item_id": 71, "error": "not assigned to this device" }
+```
+
+- `item_id` is the part (16.1) whose secret is asked for; the answer names the same `item_id`, and the agent drops an
+  answer that names another. The server answers only for an approved device, an item in the device's
+  `configurations` section right now, and the current `secret_version`; at most 10 requests per device and item per
+  hour (then `error: "too
+  many requests"`). Each answer with values is recorded in the device's activity.
+- The agent waits up to 30 seconds; without an answer, or while offline, the item is `waiting_secret` and tried at
+  the next pass. An `error` makes it `failed` with that text.
+- The agent keeps values only in memory, in zeroizing types whose `Debug` prints nothing, and drops them after use.
+- **Stage 3 secrets:** `domain_join` `password` (16.19), asked for at each join attempt and never kept between
+  attempts; a `device_name` part on a domain-joined device asks with the `item_id` and `secret_version` of the
+  `domain_join` part in its bundle (16.20), which the server answers under the same rules; `vpn` `psk` (16.28,
+  L2TP only), asked for when the connection is created and when `secret_version` rises.
+- **Refused credentials.** Once a device reports a key with `reason: "credentials_refused"` (16.34) for a
+  `domain_join` part, the server answers every later request for that part and `secret_version`, from any device,
+  with `error: "the join account's sign-in was refused on another device; enter the password again"`, until the
+  secret changes. The technician sees which device reported it.
+
+### 16.34 Inventory section `configurations`
+
+Sent after each pass that changed something or found a new state, and with the hourly inventory:
+
+```json
+{ "items": [
+  { "id": 71, "configuration_id": 7, "revision": 3, "type": "wifi", "state": "applied", "detail": "", "warnings": [],
+    "keys": [ { "key": "wifi:acme", "state": "applied", "detail": "" } ],
+    "users": [], "applied_at": "...", "checked_at": "...", "drift_corrections": 1, "last_drift_at": "..." },
+  { "id": 91, "configuration_id": 9, "revision": 1, "type": "taskbar", "state": "waiting_sign_in", "detail": "1 of 2 users waits for sign-in",
+    "warnings": [], "keys": [],
+    "users": [ { "sid": "S-1-5-21-...-1001", "account": "PC01\\pat", "state": "applied", "detail": "" },
+               { "sid": "S-1-5-21-...-1002", "account": "PC01\\sam", "state": "waiting_sign_in", "detail": "" } ],
+    "applied_at": "...", "checked_at": "...", "drift_corrections": 0, "last_drift_at": null } ] }
+```
+
+- One entry per item (part): `id` is the part's ID and `configuration_id` its bundle's (for an item still being
+  undone after it left the policy, the bundle it last belonged to, from the ledger).
+- `state`: `applied`, `failed`, `waiting_sign_in`, `waiting_secret`, `not_applicable`, or `removing`. The item's state
+  is the worst of its keys and users, in the order `failed`, `waiting_secret`, `waiting_sign_in`, `removing`,
+  `applied`, `not_applicable` (all `not_applicable` is `not_applicable`). Stage 2 adds `waiting_download` and
+  `waiting_restart` after `waiting_secret` (16.5); stage 3 adds `waiting_network` after `waiting_download`
+  (16.18), and a report-only item can be `differs`, after the waiting states and before `removing` (16.38). `detail` at most 500 characters; at most 10
+  `warnings` of 300.
+- `keys`: per conflict key, for items with more than one setting (`failed` keys carry `detail`). At most 200: of an
+  item with more (a `registry` item has up to 500 values) the worst are listed, and `state` counts all of them.
+  `contested` is also a key state: the agent corrected that key three times within 24 hours, so something else
+  (usually Group Policy) keeps changing it; it is still corrected at each hourly check, and counts as `applied` with a
+  warning.
+- A key may carry `reason` (stage 3), a fixed word the server acts on: `credentials_refused` (the domain refused
+  the join account's sign-in, 16.19, 16.20), always with `secret_version`, the version of the part's secret that
+  was tried (for a rename, the `domain_join` part's).
+- `rotation` (stage 3, `admin_password` items only, 16.21): `{ "account": "PC01\\itkj-admin", "sid": "S-1-5-21-...",
+  "rotated_at": "...", "due_at": "..." }`, `rotated_at` `null` before the first rotation. Never the password.
+- `users` (user scope, and stage 3 `printers` parts with a default printer): at most 100.
+- Items the agent still undoes are listed as `removing`; items it no longer holds anything for are left out, and the
+  server forgets them.
+
+### 16.35 Events and messages
+
+`event` with `kind: "configuration"` and `data: { action, item_id, configuration_id, revision, name, key?, detail }`,
+where `item_id` is the part and `configuration_id` its bundle (from the ledger once the part has left the policy):
+
+| action | severity | When |
+|---|---|---|
+| `applied` | `success` | An item reached `applied` from another state, or at a new revision. |
+| `failed` | `error` | An item became `failed` (again when the reason changes). |
+| `drift_corrected` | `warning` | A value or profile had changed and was set again (`key` says which). |
+| `contested` | `warning` | A key became `contested`. |
+| `removed` | `info` | An item was undone. |
+| `differs` | `info` | A report-only item became `differs`, or other keys of it differ now (16.38). |
+| `rotated` | `info` | Stage 3: a local administrator password was rotated and confirmed (16.21); `detail` names the account and why (due, on request, changed by someone else). Never the password. |
+| `firewall_test` | `info` or `warning` | Outbound `block` rules were off for a test of the connection (16.27). Other data, below. |
+
+`firewall_test` concerns several parts, so its data differs:
+
+```json
+{ "action": "firewall_test", "result": "not_the_reason | removed | unclear | restored",
+  "started_at": "2026-12-22T15:04:05Z", "seconds": 61,
+  "parts": [ { "item_id": 71, "configuration_id": 7, "name": "...", "rules": 2, "state": "on | off | removed" } ] }
+```
+
+- `started_at` and `seconds`: since when and for how long rules were off. `rules` counts the tested rules of the part, and
+  `state` is how they are now. At most 50 parts.
+- `result`: `removed`: at least one part cut the connection. `unclear`: the connection came back during the test.
+  `restored`: rules that had stayed off, because the agent stopped or they did not go on again, are on.
+- The severity is `warning` for `removed`, `restored`, and any part that is still `off`.
+
+**Local administrator passwords** (stage 3, 16.21). Agent to server, on the live connection only, never in the
+outbox or logs:
+
+```json
+{ "type": "admin_password_escrow", "item_id": 75, "rotation_id": "<uuid>",
+  "account": { "sid": "S-1-5-21-...-1004", "name": "itkj-admin", "builtin": false }, "password": "..." }
+{ "type": "admin_password_set", "item_id": 75, "rotation_id": "<uuid>", "result": "set | not_set | unknown", "error": null }
+```
+
+Server to agent:
+
+```json
+{ "type": "admin_password_escrow_ack", "item_id": 75, "rotation_id": "<uuid>", "stored": true, "error": null }
+{ "type": "admin_password_set_ack", "item_id": 75, "rotation_id": "<uuid>" }
+{ "type": "admin_password_rotate", "id": "<uuid>", "item_id": 75 }
+```
+
+- The server accepts an escrow only from an approved device, for an `admin_password` part in the device's
+  `configurations` section now, with an account SID of that device's form and a password of the part's length rules;
+  `stored: true` only after it sealed the password with its master key, committed it, read it back, and opened it
+  again. An `error` never repeats the password. Repeating an escrow with the same `rotation_id` stores nothing new.
+- `admin_password_set` is answered whatever the part's state (also after the part was removed), so a rotation in
+  flight always settles; the server applies the rules of 16.21 (`set` makes it current, `not_set` discards it,
+  `unknown` keeps it next to the current one).
+- `admin_password_rotate`: the technician asked for a rotation now (or the server's own rule, such as some hours
+  after a technician viewed the password). The agent rotates at once when connected and no rotation is in flight, at
+  most once per 5 minutes per part; others are dropped, and the item's `rotation` shows whether it happened.
+- Every escrow the server stores, every view of a password, and every rotation request is recorded in the
+  device's activity and the audit log.
+
+**Tray link, stage 3** (section 7.1). `drives_changed` (feature `drives`, 16.23): the tray connects each letter in
+`connect` from its own user's `Network\<letter>` value `RemotePath` (never a path from the link) and disconnects each
+letter in `disconnect` only while it is connected to the given `path`; it answers `drives_result` within 30 seconds
+(longer counts as no answer: the user stays as the service last knew). `set_default_printer` (feature
+`default_printer`, 16.24): the tray sets `printer` as its user's default only when it is in that user's printer
+list, and answers `default_printer_result`. The service treats answers as untrusted, as for `printers`.
+
+Server to agent `{ "type": "configurations_retry", "ids": [71, 72] }`: run a pass now. `ids` are item (part) IDs; a
+pass always covers every item, so they only say which ones the technician meant (empty: all).
+
+Tray link (section 7.1): a tray whose `hello` lists the feature `settings` receives `{ "type": "settings_changed" }`
+after the service wrote values into its user's hive. When the desktop wallpaper values were among them (16.11), a
+tray that also lists the feature `wallpaper` receives `{ "type": "settings_changed", "wallpaper": true }` instead
+(other trays get the frame without the field); it reads `Wallpaper` from its own user's `Control Panel\Desktop`
+(never a path from the link) and calls `SystemParametersInfoW(SPI_SETDESKWALLPAPER, ...)` before the broadcast. The tray broadcasts `WM_SETTINGCHANGE` (with `TraySettings`,
+then with no parameter) to its session's top-level windows, with `SMTO_ABORTIFHUNG` and a 2-second limit, and
+answers nothing.
+
+### 16.36 Type `firefox`: Firefox policies (machine)
+
+```json
+{ "policies": [ { "name": "Homepage\\URL", "value": "https://intranet.example" },
+                { "name": "Homepage\\Locked", "value": true },
+                { "name": "PopupBlocking\\Allow", "value": ["https://app.example"] },
+                { "name": "ExtensionSettings", "value": { "*": { "installation_mode": "blocked" } } } ] }
+```
+
+A type of its own beside `browser` (16.3): Firefox shares neither policy names nor value shapes with Chrome, Edge, and
+Brave, and has no recommended level.
+
+- `policies`: 1 to 200 entries of `name` and `value`, nothing else.
+- `name`: the policy as Mozilla's policy list writes it for Group Policy, without `Software\Policies\Mozilla\Firefox\`:
+  one to four levels separated by `\`, each 1 to 100 letters and digits with at least one letter. A level of digits
+  alone is refused: Firefox reads a key whose first entry is named `1` as a list. Names are unique (case ignored), and
+  a name inside another listed name (`Homepage\URL` next to `Homepage`) is refused, since Firefox would use only one.
+- `value`: as in 16.3 (text, whole number, `true`/`false`, a list of 1 to 1,000 texts), or a JSON object or a list of
+  1 to 1,000 objects: at most 16,384 characters as compact JSON, at most 10 levels, whole numbers only, no NUL.
+- Where it goes: under `HKLM\SOFTWARE\Policies\Mozilla\Firefox`, each level of the name but the last a subkey. Text is
+  `REG_SZ`, numbers `REG_DWORD`, `true`/`false` `REG_DWORD` 1/0. A list is a subkey named after the policy's last level
+  holding `REG_SZ` values `1`, `2`, ...; the agent owns that whole subkey while it sets the policy. A JSON value is
+  `REG_MULTI_SZ` with one line, the compact JSON with every object's keys in order (so an unchanged value is never
+  written again). Nothing outside that key is ever written.
+- Undo is that of the ledger (16.32); subkeys the undo leaves empty are deleted too, up to but not including the
+  `Firefox` key.
+- Firefox reads its policies when it starts, on every device, joined to a domain or not: there is no warning as in 16.3.
+- Conflict keys: `firefox:<name>`, compared case-insensitively. The whole key is a typed place (16.7).
+
+### 16.37 Type `firewall_profiles`: Windows Firewall kept on (machine)
+
+```json
+{ "profiles": ["domain", "private", "public"], "block_inbound": true, "log_dropped": true }
+```
+
+Capability `config.firewall_profiles`; one part per bundle. `firewall_rules` (16.27) adds rules; this type keeps the
+firewall itself on.
+
+- `profiles`: 1 to 3 of `domain`, `private`, `public`, each once: the network profiles the firewall is kept on for. A
+  profile left out is left alone. There is no way to turn the firewall off with this type.
+- `block_inbound` (optional, only `true`): inbound connections no rule allows are blocked (the default inbound action,
+  and "block all incoming connections" stays as it is). `log_dropped` (optional): whether dropped packets are written
+  to the profile's log file. Both apply to the listed profiles; absent means left alone. The outbound action is never
+  touched.
+- Mechanism: the local firewall store (`NetFirewallProfile`, as 16.27 does), never `SOFTWARE\Policies\Microsoft\
+  WindowsFirewall`, because lockdown (4.1) needs the local store to decide. The ledger records what each profile had.
+- **The firewall service** (`mpssvc`) must run: when it does not, every key is `failed` with `Windows Firewall is not
+  running`.
+- **Group Policy:** after writing, the agent reads the effective state (the active store). When a policy still turns the
+  profile off or lets inbound connections in, the key is `failed`: `Group Policy turns the firewall off for private
+  networks`.
+- **Another firewall:** on a workstation where Security Center lists another firewall that is on, a profile that
+  does not stay on is `not_applicable` with `<product> is this device's firewall`; when Windows Firewall is on
+  anyway, the key is `applied`.
+- **Lockdown:** while the device is isolated (4.1) nothing is written and nothing is undone: a profile that already
+  holds the settings is `applied`, any other is `waiting_network` with `checked again once the device is released from
+  isolation`.
+- Undo puts each profile's values back as they were, while they still hold what the agent wrote.
+- Conflict keys: `fwprofile:<profile>`. Typed place: `SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\
+  FirewallPolicy` stays on the never-written list of `registry` parts (16.7).
+- **Lab items:** each profile turned off by hand and corrected; a domain Group Policy that turns it off; a third-party
+  firewall; a device isolated and released while the part applies.
+
+### 16.38 Report-only items (`mode`)
+
+An item may carry `"mode": "report"`. The agent checks it like any other item and reports what differs, but changes
+nothing. Absent or `"apply"`: as before. Capability `config.report`: the server sends report items only to an agent
+that announced it.
+
+```json
+{ "id": 71, "configuration_id": 7, "revision": 3, "type": "hardening", "name": "Baseline: Security hardening",
+  "scope": "machine", "mode": "report", "settings": { "smb1_off": true, "llmnr_off": true }, "skip": [] }
+```
+
+- **Nothing is written for a report item**: no registry value, object, profile, or file; no ledger record of a change;
+  no script fix (the check of a `script` part runs, its fix does not); no secret is asked for; nothing is escrowed; no
+  restart is scheduled; no tray is asked anything; no library file is fetched.
+- **From apply to report:** what the ledger holds for an item that is now a report item is undone as if the item had
+  left (16.32). The item is `removing` until that is done, then reported as below. **From report to apply** it is an
+  ordinary new item.
+- **States.** Per key: `applied` when the device already has what the item sets, `differs` when it does not (`detail`
+  says what would change, for example `is 1, would be 0`, never a secret), and `not_applicable`, `waiting_sign_in`
+  (a user whose hive is not loaded), `waiting_network` (firewall profiles while the device is isolated),
+  `waiting_restart` (a new name that waits for one), or `failed` as usual: it could not be read, or the agent would
+  refuse the change, such as removing the only enabled administrator. `differs` is a new item, key, and user
+  state; in the order of 16.34 it comes after the waiting states and before `removing`.
+- `once` user values are compared with the current value, whether or not they were ever written.
+- What cannot be compared without the secret is compared without it: a Wi-Fi network by its profile's settings, a
+  VPN connection without its key. `admin_password` with a named account is `applied` when the account exists and is
+  enabled, and `differs` otherwise (`detail: "the account would be created"`); with the built-in Administrator it is
+  `applied` even while that account is disabled, since the part would not enable it. No password is rotated.
+- **Always `differs`:** `firewall_rules`, whose rules are named after the part, and a `device_name` pattern with random
+  characters. The profile new users start with is not compared, because reading it means loading its hive.
+- `skip` works as for other items. A report item never takes a key from another item: the server leaves its keys to the
+  weaker items that apply them.
+- **Report:** the entry in 16.34 carries `"mode": "report"`. `drift_corrections` stays 0 and `applied_at` null.
+- **Events:** none of 16.35's `applied`, `failed`, `drift_corrected`, or `contested`. When an item becomes `differs`, or
+  the set of differing keys changes, one event with action `differs`, severity `info`. The
+  `removed` event is still sent for what an item undoes when it goes from apply to report.
+
+### 16.39 Type `group_policy`: Group Policy settings from templates
+
+A server-side type: the technician picks settings by name from imported administrative templates (ADMX), and the
+server turns each into registry values. The agent gets an ordinary `registry` item (16.7, `type: "registry"`), so it
+needs only `config.registry` and knows nothing of templates. All of 16.7's rules apply to the values, places that are
+never written included. User values are sent with `mode: "enforce"`. For this type `values` may list up to 500 entries.
+Conflict keys are those of the registry values, so a `registry` part and a `group_policy` part can conflict. Group Policy
+empties a list's key before it writes the entries; a configuration does not, so entries that were there stay.
+
+### 16.40 Type `bitlocker`: BitLocker turned on automatically
+
+A server-side type: no item is sent. The server watches the `encryption` section (2.1) of each device the part
+applies to and, when `readiness` says `ready`, queues the same `bitlocker_enable` job a technician would (section 3.2),
+recovery key first. It needs the capability `bitlocker_enable`, not `configurations`.
+
+A drive that is encrypted while its protection is suspended is resumed with the job `bitlocker_resume` (section 3.3),
+once the device has restarted since the server first saw it suspended and a day has passed, so a firmware update that
+suspended BitLocker on purpose is not disturbed. Removing the part never decrypts anything.

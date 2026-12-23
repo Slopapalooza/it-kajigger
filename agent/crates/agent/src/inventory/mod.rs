@@ -42,6 +42,7 @@ pub async fn collect(section: Section, options: Options) -> Result<Value> {
         Section::Remote => anyhow::bail!("the remote section is reported by the running agent"),
         Section::Jit => anyhow::bail!("the jit section is reported by the running agent"),
         Section::Library => anyhow::bail!("the library section is reported by the running agent"),
+        Section::Configurations => anyhow::bail!("the configurations section is reported by the running agent"),
         Section::Software => software::collect().await,
         Section::Patches => crate::updates::scan(options.online_patch_scan, options.third_party).await,
         // The running agent does not come this way: it may hold the report back (see `Core::antivirus_report`).

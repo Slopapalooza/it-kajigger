@@ -171,15 +171,44 @@ async fn connect(core: &Core, key: &Secret) -> Result<Socket, ConnectError> {
     }
 }
 
+/// A frame's text that holds a secret: wiped when the last reference to it goes.
+struct WipedText(Vec<u8>);
+
+impl AsRef<[u8]> for WipedText {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Drop for WipedText {
+    fn drop(&mut self) {
+        kajigger_common::secret::wipe_bytes(&mut self.0);
+    }
+}
+
+/// Messages whose text holds a secret (a recovery password, a local administrator password).
+fn holds_secret(message: &AgentMessage) -> bool {
+    matches!(message, AgentMessage::BitlockerEscrow(_) | AgentMessage::AdminPasswordEscrow(_))
+}
+
 async fn send_frame(socket: &mut Socket, message: &AgentMessage) -> Result<(), String> {
-    let text = serde_json::to_string(message).map_err(|e| e.to_string())?;
-    if text.len() > MAX_FRAME_BYTES {
+    let mut text = serde_json::to_string(message).map_err(|e| e.to_string())?;
+    let len = text.len();
+    if len > MAX_FRAME_BYTES {
         // Dropping one oversized frame is better than losing the session.
-        log::error!(target: "session", "a frame of {} bytes exceeds the protocol limit and was dropped", text.len());
+        kajigger_common::secret::wipe_string(&mut text);
+        log::error!(target: "session", "a frame of {len} bytes exceeds the protocol limit and was dropped");
         return Ok(());
     }
-    let limit = send_timeout(text.len());
-    match tokio::time::timeout(limit, socket.send(Message::Text(text.into()))).await {
+    let body = if holds_secret(message) {
+        // The frame's text is wiped once sent (the WebSocket and TLS libraries' own write buffers are not).
+        let bytes = tokio_tungstenite::tungstenite::Bytes::from_owner(WipedText(text.into_bytes()));
+        tokio_tungstenite::tungstenite::Utf8Bytes::try_from(bytes).map_err(|e| e.to_string())?
+    } else {
+        text.into()
+    };
+    let limit = send_timeout(len);
+    match tokio::time::timeout(limit, socket.send(Message::Text(body))).await {
         Ok(sent) => sent.map_err(|e| e.to_string()),
         Err(_) => Err(format!("a frame could not be sent within {} seconds", limit.as_secs())),
     }
@@ -789,6 +818,22 @@ async fn connection(core: &Arc<Core>, mut socket: Socket) -> SessionEnd {
                             crate::desktop_preview::handle_request(core, request);
                         }
                     }
+                    ServerMessage::ConfigSecret(answer) => {
+                        // Never logged: it holds a password.
+                        core.configs.on_secret(answer);
+                    }
+                    ServerMessage::ConfigurationsRetry(retry) => {
+                        if core.is_approved() {
+                            core.configs.on_retry(&retry.ids);
+                        }
+                    }
+                    ServerMessage::AdminPasswordEscrowAck(ack) => core.configs.on_escrow_ack(ack),
+                    ServerMessage::AdminPasswordSetAck(ack) => core.configs.on_set_ack(ack),
+                    ServerMessage::AdminPasswordRotate(rotate) => {
+                        if core.is_approved() {
+                            core.configs.on_rotate(rotate.item_id);
+                        }
+                    }
                     ServerMessage::ServerAddress(message) => {
                         if core.is_approved() {
                             let c = core.clone();
@@ -955,6 +1000,23 @@ INJECTED","x":1}"#;
     }
 
     #[test]
+    fn frames_with_secrets_are_sent_from_text_that_is_wiped() {
+        use kajigger_common::configs::{AdminPasswordEscrow, EscrowAccount, SecretText};
+        let escrow = AgentMessage::AdminPasswordEscrow(AdminPasswordEscrow {
+            item_id: 1,
+            rotation_id: "r".into(),
+            account: EscrowAccount { sid: "S-1-5-21-1-500".into(), name: "Administrator".into(), builtin: true },
+            password: SecretText::new("Correct-Horse-9"),
+        });
+        assert!(holds_secret(&escrow));
+        assert!(!holds_secret(&AgentMessage::Pong));
+        let text = serde_json::to_string(&escrow).unwrap();
+        let bytes = tokio_tungstenite::tungstenite::Bytes::from_owner(WipedText(text.clone().into_bytes()));
+        let body = tokio_tungstenite::tungstenite::Utf8Bytes::try_from(bytes).unwrap();
+        assert_eq!(body.as_str(), text);
+    }
+
+    #[test]
     fn hello_reports_the_agent_state() {
         let core = testing::core(true);
         match hello(&core) {
@@ -963,15 +1025,19 @@ INJECTED","x":1}"#;
                 assert_eq!(h.policy_version, 0);
                 assert!(!h.isolation_actual);
                 assert_eq!(h.os_family, platform::os_family());
-                assert_eq!(h.capabilities.len(), 21);
+                assert_eq!(h.capabilities.len(), 54);
                 assert!(h.capabilities.iter().any(|c| c == "script_fields"));
+                assert!(h.capabilities.iter().any(|c| c == "config.admin_password"));
                 assert!(h.capabilities.iter().any(|c| c == "file_library"));
+                assert!(h.capabilities.iter().any(|c| c == "configurations"));
+                assert!(h.capabilities.iter().any(|c| c == "config.taskbar"));
                 assert!(h.capabilities.iter().any(|c| c == "server_address"));
                 assert!(h.capabilities.iter().any(|c| c == "software_replace"));
                 assert!(h.capabilities.iter().any(|c| c == "ghost_files"));
                 assert!(h.capabilities.iter().any(|c| c == "ghost_files_tree"));
                 assert_eq!(h.server_url, core.config().server.as_str());
                 assert!(h.capabilities.iter().any(|c| c == "bitlocker_enable"));
+                assert!(h.capabilities.iter().any(|c| c == "bitlocker_resume"));
                 assert!(h.capabilities.iter().any(|c| c == "software_icons"));
                 assert!(h.capabilities.iter().any(|c| c == "desktop_preview"));
                 assert!(h.capabilities.iter().any(|c| c == "ghost"));

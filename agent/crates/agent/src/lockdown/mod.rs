@@ -476,6 +476,18 @@ impl Manager {
         self.state().isolated
     }
 
+    /// Runs `f` unless the machine is isolated (or an attempt that was cut short still waits to be undone), and holds
+    /// back any isolation, release, or refresh meanwhile: they set and back up the same profiles. `false` when `f` did
+    /// not run. Blocking.
+    pub fn while_released(&self, f: &mut dyn FnMut()) -> bool {
+        let _ops = self.ops();
+        if self.is_isolated() || self.backup_file.exists() {
+            return false;
+        }
+        f();
+        true
+    }
+
     /// Where to reach the server while the machine is isolated, without looking its name up: DNS may be blocked, by the
     /// lockdown itself for one. The address used last comes first, then those the agent found, then those the server
     /// told it. Empty when the machine is not isolated.
@@ -2654,5 +2666,24 @@ mod tests {
         req.allow.pop();
         f.manager.isolate(&permit(), &req, false).expect("isolate");
         assert_eq!(f.manager.ignored_entries(), None);
+    }
+
+    #[test]
+    fn others_set_the_profiles_only_while_the_machine_is_released() {
+        let f = fixture(true);
+        let runs = || {
+            let mut ran = false;
+            let allowed = f.manager.while_released(&mut || ran = true);
+            assert_eq!(ran, allowed);
+            ran
+        };
+        assert!(runs());
+        f.manager.isolate(&permit(), &request(), false).expect("isolate");
+        assert!(!runs());
+        f.manager.release(&permit()).expect("release");
+        assert!(runs());
+        // A backup that is still there will be put back.
+        std::fs::write(f.dir.join("lockdown-backup.json"), "[]").expect("write");
+        assert!(!runs());
     }
 }

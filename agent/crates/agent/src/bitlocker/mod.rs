@@ -1,12 +1,15 @@
-//! Turning BitLocker on for the Windows drive (protocol section 3, `bitlocker_enable`).
+//! Turning BitLocker on for the Windows drive, and on again when it is suspended (protocol section 3,
+//! `bitlocker_enable` and `bitlocker_resume`).
 //!
 //! - [`readiness`] decides whether it can be turned on, check by check.
 //! - [`enable`] is the job: recovery key first, stored by the server, then encryption.
+//! - [`resume`] is the job for a drive whose protection is suspended.
 //! - [`State`] connects the job to the server's `bitlocker_escrow_ack` and keeps the `encryption` inventory
 //!   fresh while a drive is being encrypted.
 
 pub mod enable;
 pub mod readiness;
+pub mod resume;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -32,12 +35,13 @@ pub struct State {
     /// The last `encryption` inventory showed a drive being encrypted or decrypted.
     changing: AtomicBool,
     wake: Notify,
-    /// A `bitlocker_enable` job is running, or the removal of a key it left behind (see `enable::KeyCleanup`).
+    /// A `bitlocker_enable` or `bitlocker_resume` job is running, or the removal of a key it left behind (see
+    /// `enable::KeyCleanup`).
     enabling: Arc<AtomicBool>,
 }
 
-/// Held while a `bitlocker_enable` job runs; see [`State::begin_enable`]. It owns what it releases, so a task that
-/// outlives the job (removing a key the job left behind) can hold it until it is done.
+/// Held while a `bitlocker_enable` or `bitlocker_resume` job runs; see [`State::begin_enable`]. It owns what it
+/// releases, so a task that outlives the job (removing a key the job left behind) can hold it until it is done.
 pub struct EnableGuard(Arc<AtomicBool>);
 
 impl Drop for EnableGuard {
@@ -100,7 +104,8 @@ impl State {
     }
 
     /// Only one `bitlocker_enable` job may run at a time: two would each see the other's new protectors as their
-    /// own, and one job's cleanup could remove a recovery key the other is about to encrypt the drive with.
+    /// own, and one job's cleanup could remove a recovery key the other is about to encrypt the drive with. A
+    /// `bitlocker_resume` job takes the same turn.
     /// `None` while another one runs.
     pub fn begin_enable(&self) -> Option<EnableGuard> {
         self.enabling

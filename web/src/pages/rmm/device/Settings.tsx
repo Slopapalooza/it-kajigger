@@ -182,6 +182,7 @@ function PolicyCard() {
     { section: "software", keys: ["software"], label: "Software deployment", value: count((cfg.software?.packages ?? []).length, "package") },
     ...(windows ? [
       { section: "files", keys: ["files"], label: "Files", value: count((cfg.files ?? []).filter((f: any) => !f.disabled).length, "library file") },
+      { section: "configurations", keys: ["configurations"], label: "Configurations", value: count((cfg.configurations ?? []).filter((c: any) => !c.disabled).length, "configuration") },
       { section: "patching", keys: ["patching"], label: updateKindLabel.os, value: cfg.patching?.enabled ? `Install window: ${describeSchedule(cfg.patching.install_schedule)}` : off },
       { section: "third-party", keys: ["third_party"], label: updateKindLabel.software, value: cfg.third_party?.enabled ? `${thirdPartyMode[cfg.third_party.mode] ?? cfg.third_party.mode}; install window: ${describeSchedule(cfg.third_party.schedule)}` : off },
       {

@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"kajigger/internal/antivirus"
 )
 
 // How long a device's antivirus report counts (docs/agent-protocol.md section 4.4).
@@ -21,6 +23,9 @@ import (
 // Not every overdue report is a reason for an alert. Agents up to 0.1.43 send none while Defender is off, which is how
 // Windows leaves it beside another antivirus product. avOverdueSQL tells these cases apart, for the alert, the health
 // badge, and the pages alike.
+//
+// A device that is switched off sends nothing either. The pages and compliance keep its last answer, dated, when the report
+// still counted at its last contact (antivirus.LastOnlineSQL). The alert and the health badge do not look at that.
 
 const (
 	// avReportRounds and avReportSlack make the limit: this many inventory intervals and some time to spare. The scan
@@ -29,66 +34,20 @@ const (
 	// Defender does not answer.
 	avReportRounds = 2
 	avReportSlack  = 2 * time.Hour
-	// avFirstReport is how long a device may take to report after it connects. A device that was switched off comes back
-	// with an overdue report, which says nothing about its antivirus until this has passed. When Defender does not answer
-	// yet, the agent holds the first report back and asks again 20 to 25 minutes later, whatever the inventory interval is.
-	avFirstReport = 2 * time.Hour
+	// avFirstReport is how long a device may take to report after it connects.
+	avFirstReport = antivirus.FirstReport
 )
 
-// What an overdue antivirus report means (avOverdueSQL), as av_report_state in the API.
+// What an overdue antivirus report means, and the expressions that say so (internal/antivirus).
 const (
-	// avStateOverdue: the device should have reported and did not. It is alerted about.
-	avStateOverdue = "overdue"
-	// avStateOther: the agent does not report while Defender is off, and another antivirus product is known.
-	avStateOther = "other_product"
-	// avStateOldAgent: the agent does not report while Defender is off, and nothing says that Defender was on or that
-	// another product is there. Only a newer agent can tell. A report from before the server noted the time of reports
-	// (migration 0325) may be of any age, so it does not say that Defender was on.
-	avStateOldAgent = "agent_outdated"
-	// avStateWaiting is avStateOverdue on a device that is offline or has only just connected (API only).
-	avStateWaiting = "waiting"
-)
+	avStateOverdue  = antivirus.Overdue
+	avStateOther    = antivirus.Other
+	avStateOldAgent = antivirus.OldAgent
+	avStateWaiting  = antivirus.Waiting
 
-const (
-	// avTellsSQL is whether the agent reports its antivirus also while Defender is off or does not answer: from 0.1.44.
-	avTellsSQL = `coalesce(case when d.agent_version ~ '^[0-9]{1,6}[.][0-9]{1,6}[.][0-9]{1,6}([-+]|$)'
-		then string_to_array(regexp_replace(d.agent_version, '[-+].*$', ''), '.')::int[] >= '{0,1,44}'::int[] end, false)`
-
-	// avDefenderSQL is whether Defender was the active antivirus in the last report (avInventory.defenderActive).
-	avDefenderSQL = `(coalesce(jsonb_typeof(d.av -> 'status'), '') = 'object' and coalesce(d.av #>> '{status,antivirus_enabled}', 'true') <> 'false'
-		and coalesce(d.av #>> '{status,running_mode}', '') !~* 'passive|edr block|^\s*not running')`
-
-	// avServerSQL is whether the device runs Windows Server, which has no Security Center: its report never names
-	// another product.
-	avServerSQL = `(coalesce(d.os_name, '') ilike '%server%')`
-
-	// avListedSQL is the product besides Defender that was on in the last report.
-	avListedSQL = `(select o ->> 'name' from jsonb_array_elements(case when jsonb_typeof(d.av -> 'other_products') = 'array'
-		then d.av -> 'other_products' else '[]'::jsonb end) o where coalesce(o ->> 'enabled', 'true') <> 'false' and coalesce(o ->> 'name', '') <> '' limit 1)`
-
-	// avKnownFor is how long another product counts after it was last seen, in the software list or in a report. It is
-	// longer than the longest inventory interval (seven days), so a software list lasts until the next one. A product
-	// known from the list is gone with the next list that does not have it; one that the last report named stays for the
-	// whole time, since the names in the two can differ. A stored report without a time counts from its due time.
-	avKnownFor = `interval '8 days'`
-
-	// avOtherSQL is the antivirus product besides Defender that the device is known to have, null for none, and
-	// avOtherAtSQL when it was last seen (null when that is not known).
-	avOtherSQL = `(case when d.av_installed_at > now() - ` + avKnownFor + ` and d.av_installed is not null then d.av_installed
-		when coalesce(d.av_reported_at, d.av_report_due_at) > now() - ` + avKnownFor + ` then ` + avListedSQL + ` end)`
-	avOtherAtSQL = `(case when d.av_installed_at > now() - ` + avKnownFor + ` and d.av_installed is not null then d.av_installed_at else d.av_reported_at end)`
-
-	// avOverdueSQL is what it means that the device's report is overdue.
-	avOverdueSQL = `(case when ` + avTellsSQL + ` then '` + avStateOverdue + `' when ` + avOtherSQL + ` is not null then '` + avStateOther + `'
-		when d.av_reported_at is not null and ` + avDefenderSQL + ` then '` + avStateOverdue + `' else '` + avStateOldAgent + `' end)`
-
-	// avStateSQL is the state of the device's report: "current" while nothing is overdue.
-	avStateSQL = `(case when d.av_report_due_at < now() then ` + avOverdueSQL + ` else 'current' end)`
-
-	// avStandInSQL is the known product where it stands in for what the report cannot say: the report is overdue and the
-	// agent is one that stays silent, or Defender is not active on a Windows Server.
-	avStandInSQL = `(case when d.av_report_due_at < now() then case when ` + avOverdueSQL + ` = '` + avStateOther + `' then ` + avOtherSQL + ` end
-		when ` + avServerSQL + ` and not ` + avDefenderSQL + ` then ` + avOtherSQL + ` end)`
+	avOverdueSQL = antivirus.OverdueSQL
+	avStateSQL   = antivirus.StateSQL
+	avStandInSQL = antivirus.StandInSQL
 )
 
 // inventoryEvery is the device's inventory interval from its policy, bounded as the agent bounds it.
@@ -152,9 +111,13 @@ func (m *module) settleAvDue(ctx context.Context, deviceID int64, r *avReport, e
 	r.Due = &due
 }
 
-// setAvState puts av_report_state into a row for the API: an overdue report of a device that is offline or has only just
-// connected is still on its way.
+// setAvState completes av_report_state in a row for the API: an overdue report of a device that is offline or has only just
+// connected is still on its way. av_last_online is av_last_online_at as every page writes it.
 func (m *module) setAvState(row map[string]any, deviceID int64) {
+	row["av_last_online"] = nil
+	if at, ok := row["av_last_online_at"].(time.Time); ok {
+		row["av_last_online"] = antivirus.LastOnline(at)
+	}
 	if row["av_report_state"] == avStateOverdue && !m.avReportExpected(deviceID, time.Now()) {
 		row["av_report_state"] = avStateWaiting
 	}

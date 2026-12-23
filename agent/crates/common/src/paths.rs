@@ -227,6 +227,11 @@ impl Paths {
     pub fn jit_state_file(&self) -> PathBuf {
         self.data_dir.join("jit-state.json")
     }
+    /// The configurations ledger (protocol section 16.32): what configurations changed and what was there before. No
+    /// secrets.
+    pub fn configurations_file(&self) -> PathBuf {
+        self.data_dir.join("configurations.json")
+    }
     /// The SNMP trap relay's settings as the server last sent them, and the firewall rule made for them. Not secret.
     /// Help requests each account sent in the last hour, so a restart does not reset the limit.
     pub fn help_quota_file(&self) -> PathBuf {

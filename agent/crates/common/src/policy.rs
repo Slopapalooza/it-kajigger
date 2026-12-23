@@ -41,6 +41,10 @@ pub struct PolicyConfig {
     /// read as "no files" and delete them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub library: Option<LibraryPolicy>,
+    /// Configurations (section 16.1). Read leniently: a section that cannot be read counts as absent and never
+    /// refuses the rest of the policy; an item that breaks the rules is kept as a failed item.
+    #[serde(default, deserialize_with = "crate::configs::lenient_section", skip_serializing)]
+    pub configurations: crate::configs::Section,
 }
 
 /// Policy section `library` (section 15.2).
@@ -93,15 +97,30 @@ impl PolicyConfig {
     /// A `null` anywhere counts as absent (the setting takes its default; a `null` in a list is left out). The
     /// server copies the `agent`, `antivirus`, and `lockdown` sections through untyped, and a policy layer or
     /// device override that sets a key to `null` replaces the inherited value with `null`. A value of the wrong
-    /// type is still an error: the whole policy is refused, and the agent keeps the one it had.
+    /// type is still an error: the whole policy is refused, and the agent keeps the one it had. So is a policy that
+    /// crashes the code that reads it.
     pub fn from_value(v: &Value) -> Result<PolicyConfig, serde_json::Error> {
         if v.is_null() {
             return Ok(PolicyConfig::default());
         }
         let mut v = v.clone();
         drop_nulls(&mut v);
-        serde_json::from_value(v)
+        crash_is_an_error(|| {
+            #[cfg(test)]
+            assert!(v.get("crash_for_test").is_none(), "a crash for a test");
+            serde_json::from_value(v)
+        })
     }
+}
+
+/// Runs code that reads a policy, and turns a panic in it into an error. Without this a policy with such a value would
+/// end the connection each time the server sends it, and the server could not be told why.
+fn crash_is_an_error<T>(read: impl FnOnce() -> Result<T, serde_json::Error>) -> Result<T, serde_json::Error> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(read)).unwrap_or_else(|_| {
+        Err(serde::de::Error::custom(
+            "the agent crashed while it read the policy (its log says where)",
+        ))
+    })
 }
 
 /// Removes object members and list items that are `null`, at every depth.
@@ -489,6 +508,16 @@ pub struct ConditionSpec {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_crash_while_reading_is_an_error() {
+        assert_eq!(crash_is_an_error(|| Ok(5)).expect("read"), 5);
+        let text = "Menü";
+        let crashed = crash_is_an_error(|| Ok(text[..4].to_string())).expect_err("an error, not a crash");
+        assert!(crashed.to_string().contains("crashed while it read the policy"), "{crashed}");
+        let policy = PolicyConfig::from_value(&json!({ "crash_for_test": true })).expect_err("an error, not a crash");
+        assert!(policy.to_string().contains("crashed while it read the policy"), "{policy}");
+    }
 
     #[test]
     fn empty_policy_uses_defaults() {

@@ -229,6 +229,54 @@ if ($t) {
 } | ConvertTo-Json -Depth 5 -Compress
 "#;
 
+/// Windows Firewall's service, the state in effect per network profile, and the firewalls Security Center knows
+/// (workstations only). The active store holds what Group Policy and the local settings come to; it cannot be read
+/// while the service is stopped, and nothing is filtered then.
+const FIREWALL_SCRIPT: &str = r#"
+$service = KjTry { Get-Service -Name mpssvc }
+if (-not $service) { 'null'; return }
+$running = ([string]$service.Status -eq 'Running')
+$profiles = @()
+if ($running) {
+    foreach ($p in @(Get-NetFirewallProfile -PolicyStore ActiveStore)) {
+        $profiles += [pscustomobject]@{ name = [string]$p.Name; enabled = ([string]$p.Enabled -eq 'True') }
+    }
+}
+$products = @()
+foreach ($f in @(KjTry { Get-CimInstance -Namespace 'root/SecurityCenter2' -ClassName FirewallProduct })) {
+    if ($f) { $products += [pscustomobject]@{ name = [string]$f.displayName; state = [int64]$f.productState } }
+}
+@{ running = $running; profiles = $profiles; products = $products } | ConvertTo-Json -Depth 4 -Compress
+"#;
+
+/// The `firewall` object from what the script printed; `None` when it could not be read (the object is then left out).
+fn firewall_object(raw: &Value) -> Option<Value> {
+    let running = raw["running"].as_bool()?;
+    let mut profiles = serde_json::Map::new();
+    for name in ["domain", "private", "public"] {
+        let row = raw["profiles"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|p| p["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(name)));
+        // Without its service the firewall is on for no network.
+        let on = if running { row?["enabled"].as_bool()? } else { false };
+        profiles.insert(name.into(), json!(on));
+    }
+    let mut products: Vec<String> = raw["products"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|p| crate::defender::decode_product_state(p["state"].as_i64().unwrap_or(0)).0)
+        .filter_map(|p| p["name"].as_str())
+        .map(|n| kajigger_common::validate::clean_text(n, 100, false))
+        .filter(|n| !n.is_empty())
+        .take(20)
+        .collect();
+    products.dedup();
+    Some(json!({ "running": running, "profiles": profiles, "products": products }))
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct Hardware {
@@ -362,6 +410,13 @@ pub async fn collect() -> Result<Value> {
             Hardware::default()
         }
     };
+    let firewall = match crate::ps::run_json::<Value>(FIREWALL_SCRIPT, &[], Duration::from_secs(60)).await {
+        Ok(raw) => firewall_object(&raw),
+        Err(e) => {
+            log::debug!(target: "inventory", "the firewall's state is unavailable: {e:#}");
+            None
+        }
+    };
     let (cpu_model, cpu_cores, ram_bytes) = tokio::task::spawn_blocking(|| {
         let mut sys = System::new();
         sys.refresh_cpu_all();
@@ -393,7 +448,7 @@ pub async fn collect() -> Result<Value> {
         json!({ "present": null, "version": null })
     };
 
-    Ok(json!({
+    let mut out = json!({
         "hostname": b.hostname,
         "domain": domain,
         "os_name": b.os_name,
@@ -420,7 +475,11 @@ pub async fn collect() -> Result<Value> {
         "bitlocker": bitlocker,
         "tpm": tpm,
         "secure_boot": b.secure_boot,
-    }))
+    });
+    if let Some(f) = firewall {
+        out["firewall"] = f;
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -495,6 +554,35 @@ mod tests {
             vec!["10.0.0.2".to_string(), "fe80::1".to_string()]
         );
         assert_eq!(string_list(&nics, "mac"), vec!["AA:BB".to_string()]);
+    }
+
+    #[test]
+    fn the_firewall_is_reported_only_when_it_was_read() {
+        let rows = |d: bool, p: bool, u: bool| json!([{ "name": "Domain", "enabled": d }, { "name": "Private", "enabled": p }, { "name": "Public", "enabled": u }]);
+        let raw = json!({ "running": true, "profiles": rows(true, false, true),
+                          "products": [{ "name": "Acme Firewall", "state": 266240 }, { "name": "Old Firewall", "state": 262144 }] });
+        assert_eq!(
+            firewall_object(&raw),
+            Some(
+                json!({ "running": true, "profiles": { "domain": true, "private": false, "public": true },
+                         "products": ["Acme Firewall"] })
+            )
+        );
+        // Stopped: on for no network. Nothing in Security Center: an empty list, not a missing one.
+        assert_eq!(
+            firewall_object(&json!({ "running": false, "profiles": [], "products": [] })),
+            Some(
+                json!({ "running": false, "profiles": { "domain": false, "private": false, "public": false },
+                         "products": [] })
+            )
+        );
+        // Running, but a profile is missing: not read.
+        assert_eq!(
+            firewall_object(&json!({ "running": true, "profiles": [], "products": [] })),
+            None
+        );
+        assert_eq!(firewall_object(&Value::Null), None);
+        assert!(FIREWALL_SCRIPT.is_ascii());
     }
 
     #[cfg(windows)]

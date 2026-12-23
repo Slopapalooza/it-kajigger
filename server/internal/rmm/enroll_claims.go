@@ -259,8 +259,10 @@ func (m *module) answerClaim(w http.ResponseWriter, r *http.Request, n *newClaim
 				n.Hostname, n.Address), Data: map[string]any{"claim_id": n.ID}})
 	}
 	m.noteClaims(ctx, n.DeviceID)
-	answer := map[string]any{"device_id": n.DeviceID, "device_key": n.Key, "approval": "pending", "claim": true, "server_time": time.Now().UTC(),
-		"it_folder": m.itFolderFor(ctx, clientID)}
+	answer := map[string]any{"device_id": n.DeviceID, "device_key": n.Key, "approval": "pending", "claim": true, "server_time": time.Now().UTC()}
+	if folder, err := m.itFolderFor(ctx, clientID); err == nil {
+		answer["it_folder"] = folder
+	}
 	if s := m.signingForEnrollment(ctx); s != nil {
 		answer["signing"] = s
 	}

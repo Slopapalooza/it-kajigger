@@ -9,10 +9,10 @@ import { Badge, Button, cx, EmptyState, PageHeader, Tooltip, useFeedback } from 
 import { ScopeNote } from "@/layout/AppShell";
 import { api, type List } from "@/lib/api";
 import {
-  DEFENDER_SILENT, defenderInactive, knownProductNote, knownProductSeen, lockSource, otherProductProblems, overdueReport, protectionStates, showDefender, TAMPER_GUIDANCE,
+  defenderInactive, knownProductNote, knownProductSeen, lockSource, overdueReport, protectionStates, showDefender, TAMPER_GUIDANCE,
   type AvFeature,
 } from "@/lib/antivirus";
-import { defenderSilent, protectionState } from "@/lib/antivirusFacts";
+import { keptAnswer, protectionProblems, protectionState } from "@/lib/antivirusFacts";
 import { fmtDateTime, plural } from "@/lib/format";
 import { useCan, useInvalidate, useScope } from "@/lib/scope";
 import { bulkAction, deviceAction, errorMessage } from "./actions";
@@ -33,25 +33,7 @@ const activeOthers = (r: AvRow) => (r.other_products ?? []).filter((o) => o.enab
 /** Why the row's stored state does not count, or null. */
 const overdue: (r: AvRow) => string | null = overdueReport;
 
-/** What is wrong with a device's protection, most serious first. Empty when everything is fine. */
-function problems(r: AvRow): string[] {
-  const s = r.status;
-  const out: string[] = [];
-  if (r.active_threats > 0) out.push(`${r.active_threats} active ${r.active_threats === 1 ? "threat" : "threats"}`);
-  if (r.av_known_product) return out;
-  const old = overdue(r);
-  if (old) return [...out, old];
-  if (!s && defenderSilent(r.status_error, r.other_products)) return [...out, DEFENDER_SILENT];
-  if (!s && !r.other_products?.length) return [...out, "No status reported"];
-  if (!usesDefender(r)) return [...out, ...otherProductProblems(r.other_products)];
-  if (!s) return out;
-  if (s.realtime_enabled === false) out.push("Real-time protection is off");
-  if (s.antivirus_enabled === false) out.push("Antivirus is disabled");
-  if (s.am_service_enabled === false) out.push("Antimalware service is stopped");
-  if ((s.signature_age_days ?? 0) > 7) out.push("Definitions are out of date");
-  if (s.tamper_protected === false) out.push("Tamper protection is off");
-  return out;
-}
+const problems = (r: AvRow): string[] => protectionProblems(r, overdue(r));
 
 /** The protections that are off on one device, each with "Turn on" when the agent can change it. */
 function OffProtections({ row, onTurnOn }: { row: AvRow; onTurnOn: ((features: AvFeature[]) => void) | null }) {
@@ -160,20 +142,24 @@ function Protection() {
           );
         }
         if (state === "other") return <Tooltip content={knownProductNote(r)}><ShieldCheck className="size-4 text-ink-400" /></Tooltip>;
+        const kept = keptAnswer(r, p);
         return state === "problem"
-          ? <Tooltip content={<ul>{p.map((x) => <li key={x}>{x}</li>)}</ul>}><ShieldAlert className="size-4 text-red-500" /></Tooltip>
-          : <Tooltip content="Protected"><ShieldCheck className="size-4 text-emerald-500" /></Tooltip>;
+          ? <Tooltip content={kept ?? <ul>{p.map((x) => <li key={x}>{x}</li>)}</ul>}><ShieldAlert className="size-4 text-red-500" /></Tooltip>
+          : <Tooltip content={kept ?? "Protected"}><ShieldCheck className="size-4 text-emerald-500" /></Tooltip>;
       },
     },
     {
       key: "device_name", header: "Device",
       cell: (r) => {
         const old = overdue(r);
-        const p = problems(r).filter((x) => !PROTECTION_PROBLEMS.has(x) && x !== old);
+        const all = problems(r);
+        const kept = keptAnswer(r, all);
+        const p = kept ? [] : all.filter((x) => !PROTECTION_PROBLEMS.has(x) && x !== old);
         return (
           <div className="min-w-44">
             <DeviceWithClient id={r.id} clientId={r.client_id} name={r.device_name} online={r.online} tab="antivirus" clientName={scope.clientId ? null : r.client_name} />
             {p.length > 0 && <div className="pl-[18px] text-[12px] font-medium text-red-700">{p.join(" · ")}</div>}
+            {kept && <div className={cx("pl-[18px] text-[12px] font-medium", all.length > 0 ? "text-red-700" : "text-ink-500")}>{kept}</div>}
             {/* Amber only when the device should have reported: not while it is offline, nor with an agent that cannot tell. */}
             {old && <div className={cx("pl-[18px] text-[12px] font-medium", r.av_report_state === "overdue" ? "text-amber-800" : "text-ink-500")}>{old}</div>}
             {r.av_known_product && <div className="pl-[18px] text-[12px] font-medium text-ink-500">{r.av_known_product}, {knownProductSeen(r)}</div>}

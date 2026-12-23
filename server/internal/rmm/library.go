@@ -520,6 +520,9 @@ func (m *module) validatePolicyConfig(cfg map[string]any) error {
 			return httpx.BadRequest("Files names a library file that does not exist")
 		}
 	}
+	if err := m.validatePolicyConfigurations(pc.Configurations); err != nil {
+		return err
+	}
 	if err := validateASR(pc.Antivirus.ASRRules); err != nil {
 		return err
 	}

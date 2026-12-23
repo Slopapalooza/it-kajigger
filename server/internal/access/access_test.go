@@ -74,6 +74,21 @@ func TestRouteTablePermissions(t *testing.T) {
 		{"GET", "/contacts/3/custom-fields", []string{"docs.view"}},
 		{"PUT", "/contacts/3/custom-fields", []string{"docs.edit"}},
 		{"POST", "/contacts/3/custom-fields/pin/reveal", []string{"credentials.reveal"}},
+		{"GET", "/rmm/configurations/7/devices", []string{"devices.view"}},
+		{"POST", "/rmm/configurations", []string{"automation.edit"}},
+		{"PATCH", "/rmm/configurations/7", []string{"automation.edit"}},
+		{"POST", "/rmm/configurations/7/policies", []string{"automation.edit"}},
+		{"POST", "/rmm/configurations/7/retry", []string{"automation.edit", "devices.manage"}},
+		{"GET", "/rmm/policy-templates/settings", []string{"devices.view"}},
+		{"POST", "/rmm/policy-templates", []string{"admin"}},
+		{"DELETE", "/rmm/policy-templates/4", []string{"admin"}},
+		{"GET", "/rmm/devices/5/admin-passwords", []string{"devices.view"}},
+		{"POST", "/rmm/devices/5/admin-passwords/9/reveal", []string{"credentials.reveal"}},
+		{"POST", "/rmm/devices/5/admin-passwords/rotate", []string{"devices.manage"}},
+		{"DELETE", "/rmm/devices/5/admin-passwords/9", []string{"admin"}},
+		{"GET", "/rmm/admin-passwords", []string{"devices.view"}},
+		{"POST", "/rmm/admin-passwords/9/reveal", []string{"credentials.reveal"}},
+		{"DELETE", "/rmm/admin-passwords/9", []string{"admin"}},
 	}
 	for _, c := range cases {
 		got, ok := Match(c.method, c.path)
@@ -97,6 +112,7 @@ func TestCheckRoute(t *testing.T) {
 	viewerRevealer := user([]string{"credentials.reveal", "credentials.view", "tickets.view"}, true)
 	librarian := user([]string{"devices.view", "library.edit"}, true)
 	limitedLibrarian := user([]string{"devices.view", "library.edit"}, false, 4)
+	limitedManager := user([]string{"devices.view", "devices.manage"}, false, 4)
 
 	cases := []struct {
 		name         string
@@ -147,6 +163,26 @@ func TestCheckRoute(t *testing.T) {
 		{"tech cannot set a client's IT folder", tech, "PUT", "/rmm/clients/4/it-folder", false},
 		{"admin sets the IT folder", admin, "PUT", "/rmm/clients/4/it-folder", true},
 		{"readonly reads the IT folder", readonly, "GET", "/rmm/it-folder", true},
+		// Configurations: changing them is automation (across clients); Retry is open to device managers of some
+		// clients too, and the handler keeps to their devices.
+		{"tech creates configurations", tech, "POST", "/rmm/configurations", true},
+		{"limited cannot create configurations", limited, "POST", "/rmm/configurations", false},
+		{"limited manager retries", limitedManager, "POST", "/rmm/configurations/7/retry", true},
+		{"limited manager cannot change one", limitedManager, "PATCH", "/rmm/configurations/7", false},
+		{"readonly cannot retry", readonly, "POST", "/rmm/configurations/7/retry", false},
+		{"readonly reads configurations", readonly, "GET", "/rmm/configurations/7", true},
+		// Local administrator passwords: revealing needs "Reveal secrets" and the device; rotating is managing it.
+		{"revealer reveals an admin password", revealer, "POST", "/rmm/devices/1/admin-passwords/2/reveal", true},
+		{"tech cannot reveal an admin password", tech, "POST", "/rmm/devices/1/admin-passwords/2/reveal", false},
+		{"readonly lists admin passwords", readonly, "GET", "/rmm/devices/1/admin-passwords", true},
+		{"limited manager rotates", limitedManager, "POST", "/rmm/devices/1/admin-passwords/rotate", true},
+		{"tech cannot rotate", tech, "POST", "/rmm/devices/1/admin-passwords/rotate", false},
+		{"manager cannot delete a stored password", limitedManager, "DELETE", "/rmm/devices/1/admin-passwords/2", false},
+		{"admin deletes a stored password", admin, "DELETE", "/rmm/devices/1/admin-passwords/2", true},
+		{"revealer reveals one of a deleted device", revealer, "POST", "/rmm/admin-passwords/2/reveal", true},
+		{"tech cannot reveal one of a deleted device", tech, "POST", "/rmm/admin-passwords/2/reveal", false},
+		{"manager cannot forget one of a deleted device", limitedManager, "DELETE", "/rmm/admin-passwords/2", false},
+		{"admin forgets one of a deleted device", admin, "DELETE", "/rmm/admin-passwords/2", true},
 	}
 	for _, c := range cases {
 		err := checkRoute(c.u, c.method, split(c.path))

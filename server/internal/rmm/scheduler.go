@@ -28,6 +28,7 @@ func (m *module) runWorkers(ctx context.Context) {
 		}
 		m.runSchedules(ctx)
 	})
+	go m.every(ctx, "bitlocker by configuration", time.Minute, func() { m.sweepBitlocker(ctx) })
 	tick := time.NewTicker(30 * time.Second)
 	defer tick.Stop()
 	n := 0
@@ -50,6 +51,7 @@ func (m *module) runWorkers(ctx context.Context) {
 			m.safely("waiting enrollments", func() { m.sweepClaims(ctx) })
 			m.safely("lost lockdowns", func() { m.sweepLockdownLost(ctx) })
 			m.safely("backups", func() { m.backupTick(ctx) })
+			m.safely("configuration pilots", func() { m.releaseDuePilots(ctx) })
 		}
 		if n%4 == 0 {
 			// Catches a signing change made through another server that shares this database.
@@ -134,6 +136,7 @@ func (m *module) prune(ctx context.Context) {
 	m.pruneLibraryUploads(ctx)
 	m.sweepPreviews(ctx)
 	m.pruneOldBuilds(ctx) // agent_builds.go
+	m.pruneAdminPasswords(ctx)
 }
 
 type scheduledTask struct {
