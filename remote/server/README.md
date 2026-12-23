@@ -193,7 +193,7 @@ now spells out all of them, and the module and agent turn the same ones off on t
   ticket ("got paired with a valid pair ticket" / "without a pair ticket"). Turn it on when no pair is logged without
   one. hbbr refuses to start with the switch on and no `-k`.
 - **0020: registration table.** Registration limits count an IPv6 /64 as one source; the table drops stale entries
-  and refuses new sources at 100,000 live entries.
+  and holds at most 100,000 sources (since 0034, a source that finds it full registers without counts of its own).
 - **0021: new device IDs.** At most `ITKJ_MAX_NEW_IDS_PER_MINUTE` IDs register for the first time per minute; a new
   device beyond that registers on a later try.
 - **0022: live registrations stay put.** A device's registration moves to another address or port only after 30 s
@@ -268,8 +268,9 @@ devices, viewers, and databases keep working.
   breaks hbbs's rule (1 to 128 letters, digits, `-`, `_`) before logging or storing it. The Compose file caps each
   container's log at `ITKJ_LOG_MAX_SIZE` (default `20m`) times `ITKJ_LOG_MAX_FILES` (default 5).
 - **0031: registrations are bounded in size and in time.** A RegisterPk whose uuid is longer than 128 bytes is
-  dropped. Once an hour hbbs removes the entries it created more than a day before whose device never registered
-  again, from memory and from the database. Entries loaded from the database at startup are never removed this way.
+  dropped. Once an hour hbbs removes the entries it created more than a day before whose device was not heard
+  from again (since 0037: a refresh from the address it registered from, or another accepted registration), from
+  memory and from the database. Entries loaded from the database at startup are never removed this way.
 - **0032: every answer hbbs writes has a time limit.** A write that does not finish within 10 seconds closes that
   connection's sending half, so a viewer that stops reading cannot hold sockets and tasks open. The relay address in
   a device's answers must be a host and port (at most 262 characters), and a local address at most 32 bytes;
@@ -277,6 +278,19 @@ devices, viewers, and databases keep working.
 - **0033: one datagram cannot cost the UDP socket.** A datagram from port 0 is ignored, and an error while answering
   one datagram is logged (at most once a minute) instead of reopening the socket, which dropped device
   registrations queued on the old one.
+
+### 0034 to 0037: registrations under load
+
+- **0034: a full registration table.** Devices register while the table is full, and it is searched for stale sources
+  at most once a minute.
+- **0035: the database beside the loop.** hbbs keeps the registered IDs in memory (up to 1,000,000, some 20 MB) and
+  looks up only those; registrations are written to the file by a task of their own. With more IDs it looks up each
+  one, and logs that.
+- **0036: bounded memory, and writes that are tried again.** The registration table keeps hashes instead of IDs, at
+  most 1,000,000 for all sources (some 40 MB). A registration that cannot be written is tried again, at least once a
+  minute, and logged.
+- **0037: a new registration is kept only when its device is heard from again.** A refresh from another address no
+  longer keeps a registration that nobody uses. A device that was removed is asked to register again and keeps its ID.
 
 ### The containers
 
@@ -375,7 +389,8 @@ overwrites those headers, and only if a client needs WebSocket mode.
 
 hbbs creates `data/id_ed25519` (private, mode 0600) and `data/id_ed25519.pub` (public, world-readable) on first start
 and reuses them afterward. Back the folder up: a new key pair means every device and viewer has to be given the new
-public key. `data/db_v2.sqlite3` is the list of registered devices.
+public key. `data/db_v2.sqlite3` is the list of registered devices. hbbs reads it at the start. Rows added
+while it runs count within a minute; stop hbbs before you replace the file.
 
 Devices and viewers need the content of `id_ed25519.pub`. IT-Kajigger reads it by itself when it can see the file:
 mount it read-only into the IT-Kajigger container and point `KAJIGGER_REMOTE_KEY_FILE` at it, for example

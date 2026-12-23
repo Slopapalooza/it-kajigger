@@ -1,0 +1,597 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AI Slopapalooza <307952167+Slopapalooza@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 00:16:17 -0500
+Subject: [PATCH 123/123] Viewer: a closed session keeps a copy only if it was
+ used
+
+When a session is closed, the copy on the clipboard now stays with it only if it
+was really sent there and the technician pressed a key or a mouse button in that
+session since. A session that was only passed through, or whose clipboard or file
+transfer is off, no longer keeps it from the next one. Minimizing a window does
+not count as closing. To paste the same thing in another session after closing
+one that was used, copy it again.
+
+- When something was copied since, a paste that is running reads from the kept
+  list also if that list is the last one given. The kept list is served only to
+  the connection it was sent to, and only while a file is unchanged. That makes
+  the ten-minute limit unnecessary, so a paste may wait longer at a question on
+  the device.
+- A request for file contents that names no list is answered only while the
+  device was given the list of the files it is offered now.
+- Closing a tab to the right of the selected one leaves the selection where it is.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../lib/desktop/widgets/tabbar_widget.dart    |   5 +-
+ libs/clipboard/src/windows/wf_cliprdr.c       |   4 +-
+ src/client/io_loop.rs                         | 111 ++++++++--
+ src/itkj_clipboard.rs                         | 194 ++++++++++--------
+ 4 files changed, 210 insertions(+), 104 deletions(-)
+
+diff --git a/flutter/lib/desktop/widgets/tabbar_widget.dart b/flutter/lib/desktop/widgets/tabbar_widget.dart
+index d7202f970..545a09f50 100644
+--- a/flutter/lib/desktop/widgets/tabbar_widget.dart
++++ b/flutter/lib/desktop/widgets/tabbar_widget.dart
+@@ -136,7 +136,10 @@ class DesktopTabController {
+     final key = state.value.tabs[index].key;
+     final currentSelected = state.value.selected;
+     int toIndex = 0;
+-    if (index == len - 1) {
++    if (index > currentSelected) {
++      // ITKJ Remote: closing a tab to the right leaves the selection where it is.
++      toIndex = currentSelected;
++    } else if (index == len - 1) {
+       toIndex = max(0, currentSelected - 1);
+     } else if (index < len - 1 && index < currentSelected) {
+       toIndex = max(0, currentSelected - 1);
+diff --git a/libs/clipboard/src/windows/wf_cliprdr.c b/libs/clipboard/src/windows/wf_cliprdr.c
+index a8876741d..f88a184a5 100644
+--- a/libs/clipboard/src/windows/wf_cliprdr.c
++++ b/libs/clipboard/src/windows/wf_cliprdr.c
+@@ -5789,8 +5789,10 @@ wf_cliprdr_server_file_contents_request(CliprdrClientContext *context,
+ 
+ 	// A stream whose list is no longer the current one reads by path from the list it came from.
+ 	// Only lists sent to this connection are served.
++	// ITKJ Remote: the same when anything was copied since, so that no file changed since is read.
+ 	if (fileContentsRequest->haveClipDataId &&
+-		fileContentsRequest->clipDataId != clipboard->file_list_id)
++		(fileContentsRequest->clipDataId != clipboard->file_list_id ||
++		 GetClipboardSequenceNumber() != clipboard->file_list_seq))
+ 	{
+ 		ZeroMemory(&vStgMedium, sizeof(STGMEDIUM)); // read at exit
+ 		cbRequested = fileContentsRequest->dwFlags == FILECONTENTS_SIZE
+diff --git a/src/client/io_loop.rs b/src/client/io_loop.rs
+index efaac740a..e18566dd1 100644
+--- a/src/client/io_loop.rs
++++ b/src/client/io_loop.rs
+@@ -603,6 +603,7 @@ impl<T: InvokeUiSession> Remote<T> {
+                             self.initial_clipboard_pending = false;
+                         }
+                         if let clipboard::ClipboardFile::FormatList { format_list } = &clip {
++                            crate::itkj_clipboard::sent(&self.handler.get_id());
+                             self.file_lists.offer_ended();
+                             self.offered_clip_formats =
+                                 format_list.iter().map(|(id, _)| *id).collect();
+@@ -614,7 +615,7 @@ impl<T: InvokeUiSession> Remote<T> {
+                         } = &clip
+                         {
+                             if !self.offered_clip_formats.is_empty() {
+-                                self.file_lists.given(format_data, std::time::Instant::now());
++                                self.file_lists.given(format_data);
+                             }
+                         }
+                         let msg = crate::clipboard_file::clip_2_msg(clip);
+@@ -883,6 +884,7 @@ impl<T: InvokeUiSession> Remote<T> {
+                 }
+                 if let Some(msg) = msg {
+                     allow_err!(peer.send(&msg).await);
++                    crate::itkj_clipboard::sent(&self.handler.get_id());
+                 } else if !(cfg!(windows) && crate::itkj::clipboard_offer_current()) {
+                     // ITKJ Remote: there are no files either, so the read may have failed.
+                     crate::itkj_clipboard::nothing_sent(&self.handler.get_id());
+@@ -918,6 +920,18 @@ impl<T: InvokeUiSession> Remote<T> {
+                 {
+                     return true;
+                 }
++                // ITKJ Remote: the technician works in this session (see `itkj_clipboard`).
++                use crate::common::input::{MOUSE_TYPE_DOWN, MOUSE_TYPE_MASK};
++                let used = match &msg.union {
++                    Some(message::Union::KeyEvent(key)) => key.down || key.press || key.has_seq(),
++                    Some(message::Union::MouseEvent(mouse)) => {
++                        mouse.mask & MOUSE_TYPE_MASK == MOUSE_TYPE_DOWN
++                    }
++                    _ => false,
++                };
++                if used {
++                    crate::itkj_clipboard::used(&self.handler.get_id());
++                }
+                 match &msg.union {
+                     Some(message::Union::Cliprdr(_)) if !self.is_connected => {
+                         log::debug!("Discarding outgoing file clipboard message before login");
+@@ -3139,17 +3153,16 @@ impl<T: InvokeUiSession> Remote<T> {
+             // files are read from a list the device was given, also when the offer has ended
+             // while its paste is running (see `itkj_clipboard`).
+             let answers = match crate::itkj_clipboard::named_file_list(&clip) {
+-                Some(list) => {
+-                    file_transfer_enabled
+-                        && self.file_lists.may_read(list, std::time::Instant::now())
+-                }
++                Some(list) => file_transfer_enabled && self.file_lists.may_read(list),
+                 None => {
+                     crate::itkj::viewer_answers_clipboard_request(
+                         file_transfer_enabled,
+                         &self.offered_clip_formats,
+                         requested,
+-                    ) && (requested.is_none()
+-                        || crate::itkj_clipboard::shares_with(&self.handler.get_id()))
++                    ) && match requested {
++                        Some(_) => crate::itkj_clipboard::shares_with(&self.handler.get_id()),
++                        None => self.file_lists.offered(),
++                    }
+                 }
+             };
+             if !answers {
+@@ -3683,7 +3696,7 @@ mod tests {
+                 n_position_low: 0,
+                 n_position_high: 0,
+                 cb_requested: 4096,
+-                have_clip_data_id: true,
++                have_clip_data_id: clip_data_id != 0,
+                 clip_data_id,
+             })
+             .take_cliprdr()
+@@ -3693,8 +3706,10 @@ mod tests {
+         remote.handle_local_clipboard_msg(&mut peer, offer()).await;
+         assert!(arrives(&mut far).await, "the session in front got no offer");
+         let format = remote.offered_clip_formats[0];
+-        remote.handle_cliprdr_msg(read_on(77), &mut peer).await;
+-        assert!(refused(&mut far).await, "it read from a list it was not given");
++        for list in [77, 0] {
++            remote.handle_cliprdr_msg(read_on(list), &mut peer).await;
++            assert!(refused(&mut far).await, "it read from a list it was not given");
++        }
+         remote.handle_cliprdr_msg(format_data_request(format), &mut peer).await;
+         let list = clipboard::ClipboardFile::FormatDataResponse {
+             msg_flags: 1,
+@@ -3704,6 +3719,9 @@ mod tests {
+         assert!(arrives(&mut far).await, "it was not told which files");
+         // The ID of "foobar" in the clipboard code.
+         let given = 0xbf9c_f968_u32 as i32;
++        remote.handle_cliprdr_msg(read_on(0), &mut peer).await;
++        assert_eq!(remote.clip_answers_owed, 1, "an older module cannot paste");
++        remote.clip_answers_owed = 0;
+ 
+         crate::itkj_clipboard::tests::put_in_front("another device");
+         remote.handle_cliprdr_msg(format_data_request(format), &mut peer).await;
+@@ -3717,12 +3735,79 @@ mod tests {
+         crate::itkj::tests::set_clipboard_has_files(Some(false));
+         remote.handle_cliprdr_msg(read_on(given), &mut peer).await;
+         assert_eq!(remote.clip_answers_owed, 2, "a paste that runs was ended");
+-        remote.handle_cliprdr_msg(read_on(77), &mut peer).await;
+-        assert_eq!(remote.clip_answers_owed, 2);
+-        assert!(refused(&mut far).await, "it read the files of another session");
++        for list in [77, 0] {
++            remote.handle_cliprdr_msg(read_on(list), &mut peer).await;
++            assert_eq!(remote.clip_answers_owed, 2);
++            assert!(refused(&mut far).await, "it read the files of another session");
++        }
+         crate::itkj::tests::set_clipboard_has_files(None);
+     }
+ 
++    // ITKJ Remote: a session that is closed keeps the copy it was sent only if the technician
++    // pressed a key or a mouse button there since.
++    #[cfg(target_os = "windows")]
++    #[tokio::test]
++    async fn a_closed_session_keeps_a_copy_only_if_it_was_used() {
++        use crate::itkj_clipboard::{self as rules, tests::window};
++        let (mut remote, mut peer, _far) = remote_and_peer().await;
++        remote.is_connected = true;
++        remote.handler.lc.write().unwrap().config.enable_file_copy_paste.v = true;
++        *remote.handler.server_file_transfer_enabled.write().unwrap() = true;
++        *remote.handler.server_keyboard_enabled.write().unwrap() = true;
++        *remote.handler.server_clipboard_enabled.write().unwrap() = true;
++        let id = remote.handler.get_id();
++        let key = |down, press| {
++            let mut msg = Message::new();
++            msg.set_key_event(KeyEvent {
++                down,
++                press,
++                ..Default::default()
++            });
++            msg
++        };
++        let mouse = |mask| {
++            let mut msg = Message::new();
++            msg.set_mouse_event(MouseEvent {
++                mask,
++                ..Default::default()
++            });
++            msg
++        };
++        // With the left button: moved, pressed, released.
++        for (sent, input, keeps) in [
++            ("files", key(true, false), true),
++            ("text", key(true, false), true),
++            ("nothing", key(true, false), false),
++            ("files", key(false, true), true),
++            ("files", key(false, false), false),
++            ("files", mouse(1 << 3), false),
++            ("files", mouse(1 << 3 | 1), true),
++            ("files", mouse(1 << 3 | 2), false),
++        ] {
++            rules::connected(&id, false);
++            rules::connected("another device", false);
++            rules::copied(false);
++            rules::window_in_front(window(1), &id);
++            if sent == "files" {
++                let offer = Some(rules::file_offer());
++                remote.handle_local_clipboard_msg(&mut peer, offer).await;
++            } else if sent == "text" {
++                remote.initial_clipboard_pending = true;
++                let read = clipboard_listener::current_generation();
++                let text = Data::InitialClipboard(read, Some(Message::new()));
++                remote.handle_msg_from_ui(text, &mut peer).await;
++            }
++            let what = format!("{sent} sent, {input:?}");
++            remote
++                .handle_msg_from_ui(Data::Message(input), &mut peer)
++                .await;
++            rules::window_closed(window(1), &id);
++            let next_gets_it = rules::window_in_front(window(2), "another device");
++            assert_eq!(next_gets_it, !keeps, "{what}");
++            rules::window_left(window(2));
++        }
++    }
++
+     #[tokio::test]
+     async fn manual_fps_update_allows_the_same_automatic_limit_again() {
+         let (mut remote, mut peer, mut far) = remote_and_peer().await;
+diff --git a/src/itkj_clipboard.rs b/src/itkj_clipboard.rs
+index 7da499141..545403dc6 100644
+--- a/src/itkj_clipboard.rs
++++ b/src/itkj_clipboard.rs
+@@ -11,18 +11,19 @@
+ //!    session when its window comes to the front. While it is on the clipboard, that is every
+ //!    session the technician brings to the front, so that one copy can be pasted on several
+ //!    devices in turn, and so that a copy still arrives when another tab was in front first.
+-//!    A session that comes up only in passing gets it as well. But when a session that got the
+-//!    copy is closed, the copy counts as made for it (rule 2), because the technician did not
+-//!    choose the session that comes up next. On Windows the same goes for a window that was
+-//!    closed or minimized when the next one comes up.
++//!    A session that comes up only in passing gets it as well. But when a session is closed that
++//!    got the copy and in which the technician pressed a key or clicked since, the copy counts as
++//!    made for it (rule 2): the technician did not choose the session that comes up next. To
++//!    paste the same thing in another session, they copy it again.
+ //! 4. Only the session in front changes the technician's clipboard. When its window goes behind
+ //!    another program, a copy made on the device just before may still arrive for `LATE_COPY`,
+ //!    unless something was copied on this computer in the meantime.
+ //! 5. What a session put on the technician's clipboard goes to no other session.
+ //! 6. A device may ask what the copied files are only while its session is in front, or as long
+-//!    after that as rule 4 says. It reads files only from a list it was given, and only while
+-//!    that list is what it was offered last or a paste from it is running (`FileLists`). So a
+-//!    long paste goes on while the technician works, and copies, somewhere else.
++//!    after that as rule 4 says. It reads files only from a list it was given (`FileLists`).
++//!    After something else was copied it still can, so that a long paste goes on while the
++//!    technician works somewhere else; but then it gets no file that changed since
++//!    (`wf_cliprdr_read_served_file_list`).
+ //!
+ //! The viewer's option "Sync clipboard between sessions" (off by default) lifts rules 2 and 5: a
+ //! copy then goes to every session the technician brings to the front, whichever session it was
+@@ -35,7 +36,7 @@
+ //! what it was to get. Support sessions are sessions like any other.
+ 
+ use std::{
+-    collections::{HashMap, HashSet},
++    collections::HashMap,
+     sync::Mutex,
+     time::{Duration, Instant},
+ };
+@@ -49,11 +50,6 @@ pub const SESSION_WINDOW_KEY_PREFIX: &str = "itkj-session-window:";
+ /// How long a copy made on a device may take to arrive after its window left the front.
+ const LATE_COPY: Duration = Duration::from_secs(10);
+ 
+-/// How long a paste may read nothing, for example while the device asks whether to replace a
+-/// file, and still count as running.
+-#[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
+-const PASTE_PAUSE: Duration = Duration::from_secs(10 * 60);
+-
+ /// Off where no window reports to be in front: the mobile apps and the old Sciter interface,
+ /// which has one session in each process.
+ const ENABLED: bool = cfg!(all(
+@@ -92,8 +88,9 @@ struct Sharing {
+     has: HashMap<String, Option<u64>>,
+     // The same for devices whose session dropped and may connect again.
+     dropped: HashMap<String, Option<u64>>,
+-    // The devices the copy on the clipboard was sent to after it was made.
+-    got: HashSet<String>,
++    // The devices the copy on the clipboard was sent to after it was made, and whether the
++    // technician used the session since.
++    got: HashMap<String, bool>,
+ }
+ 
+ impl Sharing {
+@@ -110,19 +107,32 @@ impl Sharing {
+     }
+ 
+     /// The program's window `handle`, which shows `device`, is in front now. If the one before it
+-    /// is gone, this one came up in its place.
++    /// is gone, that was closed, and its session may report so only later.
+     fn note_window(&mut self, handle: usize, device: &str, is_gone: impl Fn(usize) -> bool) {
+         let last = self.last_window.replace((handle, device.to_owned()));
+         if let Some((last_handle, last_device)) = last {
+-            if last_handle != handle && is_gone(last_handle) {
++            // A session that moved to another window is not closed.
++            if last_handle != handle && last_device != device && is_gone(last_handle) {
+                 self.closed(&last_device);
+             }
+         }
+     }
+ 
+-    /// A window with `device` was closed or minimized.
++    /// The copy on the clipboard was sent to `device`.
++    fn sent(&mut self, device: &str) {
++        self.got.entry(device.to_owned()).or_insert(false);
++    }
++
++    /// The technician pressed a key or a mouse button in the session with `device`.
++    fn used(&mut self, device: &str) {
++        if let Some(used) = self.got.get_mut(device) {
++            *used = true;
++        }
++    }
++
++    /// A window with `device` was closed.
+     fn closed(&mut self, device: &str) {
+-        if self.copy_for == CopyFor::NextInFront && self.got.contains(device) {
++        if self.copy_for == CopyFor::NextInFront && self.got.get(device) == Some(&true) {
+             self.copy_for = CopyFor::Device(device.to_owned());
+         }
+     }
+@@ -190,7 +200,6 @@ impl Sharing {
+         if let Some(has) = self.has.get_mut(device) {
+             *has = None;
+         }
+-        self.got.remove(device);
+     }
+ 
+     fn is_for(&self, device: &str, sync_sessions: bool) -> bool {
+@@ -209,7 +218,6 @@ impl Sharing {
+         match self.has.get_mut(device) {
+             Some(has) if for_device && *has != Some(self.copy) => {
+                 *has = Some(self.copy);
+-                self.got.insert(device.to_owned());
+                 true
+             }
+             _ => false,
+@@ -224,7 +232,6 @@ impl Sharing {
+             self.not_sent(device);
+         } else if let Some(has) = self.has.get_mut(device) {
+             *has = Some(self.copy);
+-            self.got.insert(device.to_owned());
+         }
+         may
+     }
+@@ -280,13 +287,10 @@ fn program_in_front() -> bool {
+     own_window_in_front().is_some()
+ }
+ 
+-/// Whether the window was closed (the program hides or destroys it) or minimized.
++/// Whether the window was closed: the program hides or destroys it then.
+ fn is_window_gone(_handle: usize) -> bool {
+     #[cfg(all(windows, not(test)))]
+-    return unsafe {
+-        use winapi::um::winuser::{IsIconic, IsWindowVisible};
+-        IsWindowVisible(_handle as _) == 0 || IsIconic(_handle as _) != 0
+-    };
++    return unsafe { winapi::um::winuser::IsWindowVisible(_handle as _) == 0 };
+     #[cfg(not(all(windows, not(test))))]
+     return false;
+ }
+@@ -393,63 +397,59 @@ pub fn nothing_sent(device: &str) {
+     with(|s| s.not_sent(device));
+ }
+ 
++/// What is on the clipboard was sent to `device`, or offered to it if it is files.
++pub fn sent(device: &str) {
++    with(|s| s.sent(device));
++}
++
++/// The technician pressed a key or a mouse button in the session with `device` (rule 3).
++pub fn used(device: &str) {
++    with(|s| s.used(device));
++}
++
+ /// Whether the viewer takes the clipboard `device` sends (rule 4), and tells it which files were
+ /// copied (rule 6).
+ pub fn shares_with(device: &str) -> bool {
+     !ENABLED || with(|s| s.shares_with(device, Instant::now()))
+ }
+ 
+-/// The lists of copied files a session's device was given for the viewer's offers (rule 6).
++/// The lists of copied files a session's device was given (rule 6).
+ #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
+ #[derive(Default)]
+-pub struct FileLists(Vec<FileList>);
+-
+-#[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
+-struct FileList {
+-    id: i32,
+-    // It is what the device was offered last, and the files are still on the clipboard.
++pub struct FileLists {
++    given: Vec<i32>,
++    // The last one given is of the files the device is offered now.
+     offered: bool,
+-    // When the device got the list or read from it last.
+-    used: Instant,
+ }
+ 
+ #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
+ impl FileLists {
+-    /// The device was given `list`, the data of a `FormatDataResponse`.
+-    pub fn given(&mut self, list: &[u8], now: Instant) {
++    /// The device was given `list`, the data of a `FormatDataResponse`, for the current offer.
++    pub fn given(&mut self, list: &[u8]) {
+         // The ID the device names the list by (`wf_cliprdr_file_list_id`): FNV-1a.
+         let id = list.iter().fold(0x811c_9dc5_u32, |id, byte| {
+             (id ^ u32::from(*byte)).wrapping_mul(0x0100_0193)
+         }) as i32;
+-        self.0.retain(|l| l.id != id && l.is_open(now));
+-        self.0.push(FileList {
+-            id,
+-            offered: true,
+-            used: now,
+-        });
++        if !self.given.contains(&id) {
++            self.given.push(id);
++        }
++        self.offered = true;
+     }
+ 
+     /// Other files were copied, or the clipboard holds none any more.
+     pub fn offer_ended(&mut self) {
+-        self.0.iter_mut().for_each(|l| l.offered = false);
++        self.offered = false;
+     }
+ 
+-    /// Whether the device may read from the list `id` now.
+-    pub fn may_read(&mut self, id: i32, now: Instant) -> bool {
+-        match self.0.iter_mut().find(|l| l.id == id && l.is_open(now)) {
+-            Some(list) => {
+-                list.used = now;
+-                true
+-            }
+-            None => false,
+-        }
++    /// Whether the device was given the list of the files it is offered now. A request that names
++    /// no list reads those.
++    pub fn offered(&self) -> bool {
++        self.offered
+     }
+-}
+ 
+-#[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
+-impl FileList {
+-    fn is_open(&self, now: Instant) -> bool {
+-        self.offered || now.saturating_duration_since(self.used) <= PASTE_PAUSE
++    /// Whether the device may read from the list `id`.
++    pub fn may_read(&self, id: i32) -> bool {
++        self.given.contains(&id)
+     }
+ }
+ 
+@@ -521,7 +521,7 @@ pub(crate) mod tests {
+         s
+     }
+ 
+-    fn window(n: u128) -> Uuid {
++    pub(crate) fn window(n: u128) -> Uuid {
+         Uuid::from_u128(n)
+     }
+ 
+@@ -729,6 +729,8 @@ pub(crate) mod tests {
+         s.copied(false, false);
+         s.window_in_front(window(2), B);
+         assert!(s.take_owed(B, false));
++        s.sent(B);
++        s.used(B);
+         s.closed(B);
+         s.window_in_front(window(1), A);
+         assert!(!s.take_owed(A, false), "A gets the password used in B");
+@@ -736,27 +738,49 @@ pub(crate) mod tests {
+         // The next copy is for whoever comes to the front again.
+         s.copied(false, false);
+         assert!(s.take_owed(A, false));
++    }
+ 
+-        // B closes without having got the copy, for example because the read failed.
+-        s.copied(false, false);
+-        s.window_in_front(window(2), B);
+-        assert!(s.take_owed(B, false));
+-        s.not_sent(B);
+-        s.closed(B);
+-        s.window_in_front(window(1), A);
+-        assert!(s.take_owed(A, false));
++    #[test]
++    fn a_session_closed_on_the_way_keeps_nothing() {
++        // B comes up first and is closed: the copy was sent but B not used; B was used, but
++        // before the copy was sent; or it was not sent, because B's clipboard is off.
++        for (used_before, sent, used_after) in [
++            (false, true, false),
++            (true, true, false),
++            (true, false, true),
++        ] {
++            let mut s = two_sessions();
++            s.copied(false, false);
++            s.window_in_front(window(2), B);
++            assert!(s.take_owed(B, false));
++            if used_before {
++                s.used(B);
++            }
++            if sent {
++                s.sent(B);
++            }
++            if used_after {
++                s.used(B);
++            }
++            s.closed(B);
++            s.window_in_front(window(1), A);
++            assert!(s.take_owed(A, false), "the paste gives the old content");
++        }
+     }
+ 
+     #[test]
+-    fn a_closed_or_minimized_window_counts_as_a_closed_session() {
+-        for (is_gone, goes_on) in [(true, false), (false, true)] {
++    fn the_window_before_counts_as_closed_only_when_it_is_gone() {
++        // B's window was closed; it was minimized; or it is gone because B moved to another one.
++        for (is_gone, next, goes_on) in [(true, A, false), (false, A, true), (true, B, true)] {
+             let mut s = two_sessions();
+             s.copied(false, false);
+             s.note_window(20, B, |_| panic!("there was no window before"));
+             s.window_in_front(window(2), B);
+             assert!(s.take_owed(B, false));
++            s.sent(B);
++            s.used(B);
+             s.note_window(20, B, |_| panic!("it is the same window"));
+-            s.note_window(10, A, |handle| handle == 20 && is_gone);
++            s.note_window(10, next, |handle| handle == 20 && is_gone);
+             s.window_in_front(window(1), A);
+             assert_eq!(s.take_owed(A, false), goes_on);
+         }
+@@ -831,26 +855,18 @@ pub(crate) mod tests {
+     fn files_are_read_only_from_a_list_the_device_was_given() {
+         // IDs as in the clipboard code: "a" and "foobar" are test vectors of FNV-1a.
+         let (first, second) = (0xe40c_292c_u32 as i32, 0xbf9c_f968_u32 as i32);
+-        let start = Instant::now();
+         let mut lists = FileLists::default();
+-        assert!(!lists.may_read(first, start));
+-        lists.given(b"a", start);
+-        assert!(lists.may_read(first, start));
+-        assert!(!lists.may_read(second, start), "a list it was not given");
+-        let mut now = start + 2 * PASTE_PAUSE;
+-        assert!(lists.may_read(first, now), "it is what was offered last");
+-
+-        // Other files were copied: only a paste that is running reads on.
++        assert!(!lists.may_read(first) && !lists.offered());
++        lists.given(b"a");
++        assert!(lists.may_read(first) && lists.offered());
++        assert!(!lists.may_read(second), "a list it was not given");
++
++        // Something else was copied: a paste that is running reads on.
+         lists.offer_ended();
+-        for _ in 0..3 {
+-            now += PASTE_PAUSE;
+-            assert!(lists.may_read(first, now), "a long paste was ended");
+-        }
+-        lists.given(b"foobar", now);
+-        assert!(lists.may_read(first, now) && lists.may_read(second, now));
+-        now += PASTE_PAUSE + Duration::from_secs(1);
+-        assert!(!lists.may_read(first, now), "no paste was running any more");
+-        assert!(lists.may_read(second, now));
++        assert!(lists.may_read(first), "a long paste was ended");
++        assert!(!lists.offered());
++        lists.given(b"foobar");
++        assert!(lists.may_read(first) && lists.may_read(second) && lists.offered());
+     }
+ 
+     #[cfg(windows)]
