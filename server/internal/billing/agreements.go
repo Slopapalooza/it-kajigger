@@ -493,14 +493,15 @@ func checkPast(ctx context.Context, db pgx.Tx, clientID int64, covering []*agree
 					case certain:
 						found.again = append(found.again, id)
 					case covered:
-						back = append(back, id)
 						takes, err := h.takesHours(ctx, db, candidates)
 						if err != nil {
 							return found, err
 						}
-						if takes {
+						if takes { // it keeps its hours here until the period is done, so that no more waits than the agreement includes
 							found.wait = append(found.wait, id)
 							delete(held, id)
+						} else {
+							back = append(back, id)
 						}
 					default:
 						found.wait = append(found.wait, id)
