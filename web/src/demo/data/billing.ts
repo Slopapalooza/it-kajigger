@@ -453,6 +453,7 @@ function agreementRow(a: Row): Row {
     ...rest, client_name: clientName(a.client_id), starts_on: D(a.starts_on), ends_on: D(a.ends_on), next_bill_on: D(a.next_bill_on), last_billed_on: D(a.last_billed_on),
     device_count: devices.filter((d) => d.client_id === a.client_id).length, contact_count: contacts.filter((c) => c.client_id === a.client_id && !c.archived_at).length,
     period_amount: money(periodCents(a)), invoice_count: invoices.filter((i) => i.agreement_id === a.id).length,
+    still_covering: a.status === "ended" && a.covers_time && !!a.ends_on && a.ends_on > today() && (a.next_bill_on ?? a.starts_on) <= a.ends_on,
   };
 }
 function agreementDetail(a: Row) {
@@ -1011,10 +1012,11 @@ export function register() {
   get("/billing/agreements", (c) => {
     const status = c.query.get("status");
     const cid = Number(c.query.get("client_id")) || null;
-    const rows = agreements.filter((a) => (!status || a.status === status) && (!cid || a.client_id === cid)).map(agreementRow);
+    const rows = agreements.filter((a) => (!status || a.status === status) && (!cid || a.client_id === cid)).map(agreementRow)
+      .filter((a) => c.query.get("still_covering") !== "1" || a.still_covering);
     const active = rows.filter((a) => a.status === "active");
     const perMonth = (a: Row) => a.period_amount / (a.frequency === "quarterly" ? 3 : a.frequency === "annual" ? 12 : 1);
-    return { ...list(rows, without(c, "status"), { search: ["name", "client_name"], defaultSort: "client_name" }), active_count: active.length, monthly_amount: Math.round(active.reduce((n, a) => n + perMonth(a), 0) * 100) / 100 };
+    return { ...list(rows, without(c, "status", "still_covering"), { search: ["name", "client_name"], defaultSort: "client_name" }), active_count: active.length, still_covering_count: rows.filter((a) => a.still_covering).length, monthly_amount: Math.round(active.reduce((n, a) => n + perMonth(a), 0) * 100) / 100 };
   });
   get("/billing/agreements/:id", (c) => agreementDetail(find(agreements, c.params.id!, "agreement")));
   get("/billing/agreements/:id/preview", (c) => {

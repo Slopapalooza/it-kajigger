@@ -102,14 +102,20 @@ func refreshCoverage(ctx context.Context, db interface {
 	return pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error { return applyCoverage(ctx, tx, clientID) })
 }
 
+// lockCoverage takes the client's coverage lock until tx ends. Whoever also locks an agreement takes this one first.
+func lockCoverage(ctx context.Context, tx pgx.Tx, clientID int64) error {
+	_, err := tx.Exec(ctx, `select pg_advisory_xact_lock($1::int4, ($2::bigint % 2147483647)::int4)`, coverageLockClass, clientID)
+	return err
+}
+
 // applyCoverage recomputes which unbilled time of a client the client's agreements cover, for the current and the
 // previous period of each agreement. Older time keeps what it had. It runs inside tx and holds the client's coverage
 // lock until tx ends, so two runs (two technicians, the worker, a sweep) never both hand out the same allowance.
 func applyCoverage(ctx context.Context, db pgx.Tx, clientID int64) error {
-	if _, err := db.Exec(ctx, `select pg_advisory_xact_lock($1::int4, ($2::bigint % 2147483647)::int4)`, coverageLockClass, clientID); err != nil {
+	if err := lockCoverage(ctx, db, clientID); err != nil {
 		return err
 	}
-	// An ended agreement covers labor through its end date. One without a date was ended before it started.
+	// An ended agreement covers labor through its end date. One without a date never ran.
 	rows, err := db.Query(ctx, `select id from agreements where client_id = $1 and covers_time
 		and (status = 'active' or (status = 'ended' and ends_on is not null)) order by starts_on, id`, clientID)
 	if err != nil {
@@ -164,7 +170,7 @@ func applyCoverage(ctx context.Context, db pgx.Tx, clientID int64) error {
 			periods = append([][2]time.Time{{ps, pe}}, periods...)
 		}
 		for _, p := range periods {
-			if err := coverPeriod(ctx, db, a, clientID, p[0], p[1], nil); err != nil {
+			if err := coverPeriod(ctx, db, a, clientID, p[0], p[1], nil, false); err != nil {
 				return err
 			}
 		}
@@ -174,7 +180,9 @@ func applyCoverage(ctx context.Context, db pgx.Tx, clientID int64) error {
 
 // coverPeriod marks the client's unbilled time in one period of an agreement (from up to, not including, to) as covered,
 // in the order it was worked, until the included hours are used up. only limits it to these entries; nil is all of them.
-func coverPeriod(ctx context.Context, db pgx.Tx, a *agreement, clientID int64, from, to time.Time, only []int64) error {
+// Labor kept for billing by hand never takes included hours (other labor would lose them and be billed by itself), so
+// an agreement with included hours leaves it alone unless byHand says otherwise.
+func coverPeriod(ctx context.Context, db pgx.Tx, a *agreement, clientID int64, from, to time.Time, only []int64, byHand bool) error {
 	if from.Before(a.StartsOn) {
 		from = a.StartsOn
 	}
@@ -195,7 +203,8 @@ func coverPeriod(ctx context.Context, db pgx.Tx, a *agreement, clientID int64, f
 		where coalesce(t.client_id, e.client_id) = $1 and e.invoice_id is null and e.agreement_id is null and e.billable
 			and coalesce(wt.billable, true) and e.started_at >= $2 and e.started_at < $3
 			and (cardinality($4::bigint[]) = 0 or e.work_type_id = any($4)) and ($5::bigint[] is null or e.id = any($5))
-		order by e.started_at, e.id`, clientID, kdb.Midnight(from), kdb.Midnight(to), a.CoveredTypes, only)
+			and ($6 or not e.bill_by_hand)
+		order by e.started_at, e.id`, clientID, kdb.Midnight(from), kdb.Midnight(to), a.CoveredTypes, only, byHand || a.IncludedMinutes == nil)
 	if err != nil {
 		return err
 	}
@@ -227,11 +236,24 @@ func coverPeriod(ctx context.Context, db pgx.Tx, a *agreement, clientID int64, f
 	return err
 }
 
-// releaseLabor settles the client's agreements that ended without an end date until migration 0322 gave them one (or
-// that never started): labor after their end still counts as covered by them. It goes to another of the client's
-// covering agreements where that one covers it, within its included hours, and otherwise back to the unbilled list. There
-// it is marked for billing by hand, because it can be months of work that the client does not expect on the next automatic
-// invoice. It runs once per agreement, under the client's coverage lock.
+// coverFrom covers these entries under the agreement from a day on, period by period up to today.
+func coverFrom(ctx context.Context, db pgx.Tx, a *agreement, clientID int64, from time.Time, entries []int64, byHand bool) error {
+	if from.Before(a.StartsOn) {
+		from = a.StartsOn
+	}
+	for start, end := a.periodOf(from); !start.After(kdb.Today()) && end.After(start); start, end = end, a.next(end) {
+		if err := coverPeriod(ctx, db, a, clientID, start, end, entries, byHand); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// releaseLabor takes labor after the end off the client's ended agreements that are marked for it: by migration 0322,
+// or because their end was moved to an earlier day. It stays marked for billing by hand, because it can be months of work
+// that the client does not expect on the next automatic invoice: it waits under Unbilled work for a person. Only another
+// agreement that covers labor without a limit takes it, since that changes no invoice. It runs once each time an
+// agreement is marked, under the client's coverage lock.
 func releaseLabor(ctx context.Context, db pgx.Tx, clientID int64, covering []int64) error {
 	rows, err := db.Query(ctx, `select id from agreements where client_id = $1 and release_labor order by id for update`, clientID)
 	if err != nil {
@@ -246,14 +268,14 @@ func releaseLabor(ctx context.Context, db pgx.Tx, clientID int64, covering []int
 		if err != nil {
 			return err
 		}
-		var after *time.Time // nil: it never started, so nothing is covered
+		var after *time.Time // nil: it never ran, so nothing is covered
 		if ended.EndsOn != nil {
 			t := kdb.Midnight(ended.EndsOn.AddDate(0, 0, 1))
 			after = &t
 		}
 		var released []int64
 		var first *time.Time
-		if err := db.QueryRow(ctx, `with x as (update time_entries set agreement_id = null
+		if err := db.QueryRow(ctx, `with x as (update time_entries set agreement_id = null, bill_by_hand = true
 				where agreement_id = $1 and invoice_id is null and ($2::timestamptz is null or started_at >= $2) returning id, started_at)
 			select coalesce(array_agg(id), '{}'), min(started_at) from x`, id, after).Scan(&released, &first); err != nil {
 			return err
@@ -264,37 +286,64 @@ func releaseLabor(ctx context.Context, db pgx.Tx, clientID int64, covering []int
 				if err != nil {
 					return err
 				}
-				for start, end := a.periodOf(kdb.DateOf(*first)); !start.After(kdb.Today()) && end.After(start); start, end = end, a.next(end) {
-					if err := coverPeriod(ctx, db, a, clientID, start, end, released); err != nil {
-						return err
-					}
+				if err := coverFrom(ctx, db, a, clientID, kdb.DateOf(*first), released, false); err != nil {
+					return err
 				}
 			}
 		}
-		// What is ready to bill now is worth telling; time that is not billable anyway is not.
-		var minutes int
-		if err := db.QueryRow(ctx, `with x as (update time_entries set bill_by_hand = true where id = any($1) and agreement_id is null returning id)
-			select coalesce(sum(e.minutes), 0) from time_entries e left join tickets t on t.id = e.ticket_id left join work_types wt on wt.id = e.work_type_id
-			where e.id in (select id from x) and e.billable and coalesce(wt.billable, true) and (t.id is null or t.billable)`, released).Scan(&minutes); err != nil {
+		if _, err := db.Exec(ctx, `update agreements set release_labor = false where id = $1`, id); err != nil {
 			return err
 		}
-		if _, err := db.Exec(ctx, `update agreements set release_labor = false where id = $1`, id); err != nil {
+		// What is ready to bill now is worth telling; time that is not billable anyway is not.
+		var minutes int
+		if err := db.QueryRow(ctx, `select coalesce(sum(e.minutes), 0) from time_entries e left join tickets t on t.id = e.ticket_id left join work_types wt on wt.id = e.work_type_id
+			where e.id = any($1) and e.agreement_id is null and e.billable and coalesce(wt.billable, true) and (t.id is null or t.billable)`, released).Scan(&minutes); err != nil {
 			return err
 		}
 		if minutes == 0 {
 			continue
 		}
-		msg := fmt.Sprintf("The agreement %s was ended before it started, but still covered labor.", ended.Name)
+		msg := fmt.Sprintf("The agreement %s never ran, but labor counted as covered by it.", ended.Name)
 		if ended.EndsOn != nil {
-			msg = fmt.Sprintf("The agreement %s had no end date and kept covering labor after it was ended. It now ends on %s, the day of its last change.",
-				ended.Name, ended.EndsOn.Format("January 2, 2006"))
+			msg = fmt.Sprintf("The agreement %s ended on %s, but later labor still counted as covered by it.", ended.Name, ended.EndsOn.Format("January 2, 2006"))
 		}
-		msg += fmt.Sprintf(" %d h %d min of labor since then is back under Unbilled work. Automatic billing leaves it out: review it and bill it by hand.", minutes/60, minutes%60)
+		msg += fmt.Sprintf(" %d h %d min of that labor is back under Unbilled work. Automatic billing leaves it out: check whether another agreement includes it, and bill the rest by hand.", minutes/60, minutes%60)
 		if _, err := db.Exec(ctx, `insert into activities(client_id, kind, severity, message) values($1, 'billing.labor_released', 'warning', $2)`, clientID, msg); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// coverAgain gives an agreement whose end was moved to a later day, or that is active again, the labor back that waits
+// for billing by hand since the day after its earlier end, within its included hours. It returns all the labor it looked at:
+// the caller marks what is not covered in the end for billing by hand again (keepByHand).
+func coverAgain(ctx context.Context, db pgx.Tx, clientID, id int64, was *time.Time) ([]int64, error) {
+	a, err := loadAgreement(ctx, db, id)
+	if err != nil || !a.CoversTime {
+		return nil, err
+	}
+	from := a.StartsOn
+	if was != nil {
+		from = was.AddDate(0, 0, 1)
+	}
+	var entries []int64
+	if err := db.QueryRow(ctx, `select coalesce(array_agg(e.id), '{}') from time_entries e left join tickets t on t.id = e.ticket_id
+		where coalesce(t.client_id, e.client_id) = $1 and e.bill_by_hand and e.invoice_id is null and e.agreement_id is null and e.started_at >= $2`,
+		clientID, kdb.Midnight(from)).Scan(&entries); err != nil || len(entries) == 0 {
+		return nil, err
+	}
+	if err := coverFrom(ctx, db, a, clientID, from, entries, true); err != nil {
+		return nil, err
+	}
+	_, err = db.Exec(ctx, `update time_entries set bill_by_hand = false where id = any($1) and agreement_id = $2`, entries, id)
+	return entries, err
+}
+
+// keepByHand marks the labor of these entries that no agreement covers for billing by hand.
+func keepByHand(ctx context.Context, db pgx.Tx, entries []int64) error {
+	_, err := db.Exec(ctx, `update time_entries set bill_by_hand = true where id = any($1) and agreement_id is null and invoice_id is null`, entries)
+	return err
 }
 
 // agreementLines computes the invoice lines of one period, counting devices and contacts now.
@@ -448,8 +497,13 @@ const agreementSelect = `select a.*, c.name as client_name,
 			and (it.device_role = 'any' or d.role = it.device_role))
 		when 'per_contact' then it.unit_price * (select count(*) from contacts k where k.client_id = a.client_id and k.archived_at is null)
 		else it.unit_price * it.quantity end), 0) from agreement_items it where it.agreement_id = a.id) as period_amount,
-	(select count(*) from invoices i where i.agreement_id = a.id) as invoice_count
+	(select count(*) from invoices i where i.agreement_id = a.id) as invoice_count,
+	` + stillCovering + ` as still_covering
 	from agreements a join clients c on c.id = a.client_id`
+
+// stillCovering is the condition for an agreement that was ended early with a later end date: it is not billed, but
+// covers labor until that date. One that ends on schedule had its last period billed, so its next one is after the end.
+const stillCovering = `(a.status = 'ended' and a.covers_time and a.ends_on > current_date and coalesce(a.next_bill_on, a.starts_on) <= a.ends_on)`
 
 func (m *module) listAgreements(w http.ResponseWriter, r *http.Request) error {
 	where, args := []string{"true"}, []any{}
@@ -467,15 +521,18 @@ func (m *module) listAgreements(w http.ResponseWriter, r *http.Request) error {
 	if v := strings.TrimSpace(qs.Get("q")); v != "" {
 		add("(a.name ilike '%' || ? || '%' or c.name ilike '%' || ? || '%')", v)
 	}
+	if qs.Get("still_covering") == "1" {
+		where = append(where, stillCovering)
+	}
 	where = append(where, access.FilterArgs(r, "a.client_id", &args, false))
 	cond := strings.Join(where, " and ")
 	ctx := r.Context()
 	// The headline numbers cover every agreement in view, not just this page: active ones and their monthly value.
-	var total, active int64
+	var total, active, covering int64
 	var monthly float64
-	if err := m.a.DB.QueryRow(ctx, `select count(*), count(*) filter (where x.status = 'active'),
+	if err := m.a.DB.QueryRow(ctx, `select count(*), count(*) filter (where x.status = 'active'), count(*) filter (where x.still_covering),
 			coalesce(sum(x.period_amount / case x.frequency when 'quarterly' then 3 when 'annual' then 12 else 1 end) filter (where x.status = 'active'), 0)::float8
-		from (`+agreementSelect+` where `+cond+`) x`, args...).Scan(&total, &active, &monthly); err != nil {
+		from (`+agreementSelect+` where `+cond+`) x`, args...).Scan(&total, &active, &covering, &monthly); err != nil {
 		return err
 	}
 	order := "a.status = 'active' desc, c.name, a.name"
@@ -494,7 +551,7 @@ func (m *module) listAgreements(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	httpx.OK(w, map[string]any{"items": items, "total": total, "active_count": active, "monthly_amount": round2(monthly)})
+	httpx.OK(w, map[string]any{"items": items, "total": total, "active_count": active, "still_covering_count": covering, "monthly_amount": round2(monthly)})
 	return nil
 }
 
@@ -596,6 +653,12 @@ func (m *module) saveAgreement(w http.ResponseWriter, r *http.Request) error {
 		}
 	}
 	err := pgx.BeginFunc(ctx, m.a.DB, func(tx pgx.Tx) error {
+		var clientID int64
+		var again []int64 // labor that waited for billing by hand and may be covered again
+		var before struct {
+			status string // "new" for one that is created now
+			endsOn *time.Time
+		}
 		if id == 0 {
 			if in.ClientID == nil || in.Name == nil || strings.TrimSpace(*in.Name) == "" {
 				return httpx.BadRequest("client_id and name are required")
@@ -603,17 +666,21 @@ func (m *module) saveAgreement(w http.ResponseWriter, r *http.Request) error {
 			if err := access.Allowed(r, in.ClientID, false); err != nil {
 				return err
 			}
+			clientID, before.status = *in.ClientID, "new"
 			if err := tx.QueryRow(ctx, `insert into agreements (client_id, name, starts_on) values ($1, $2, coalesce($3::text::date, current_date)) returning id`,
-				*in.ClientID, strings.TrimSpace(*in.Name), in.StartsOn).Scan(&id); err != nil {
+				clientID, strings.TrimSpace(*in.Name), in.StartsOn).Scan(&id); err != nil {
 				return err
 			}
-		}
-		var before struct {
-			status string
-			endsOn *time.Time
-		}
-		if err := tx.QueryRow(ctx, `select status, ends_on from agreements where id = $1 for update`, id).Scan(&before.status, &before.endsOn); err != nil {
-			return err
+		} else {
+			if err := tx.QueryRow(ctx, `select client_id from agreements where id = $1`, id).Scan(&clientID); err != nil {
+				return err
+			}
+			if err := lockCoverage(ctx, tx, clientID); err != nil {
+				return err
+			}
+			if err := tx.QueryRow(ctx, `select status, ends_on from agreements where id = $1 for update`, id).Scan(&before.status, &before.endsOn); err != nil {
+				return err
+			}
 		}
 		included := in.IncludedMinutes
 		if _, err := tx.Exec(ctx, `update agreements set
@@ -626,20 +693,45 @@ func (m *module) saveAgreement(w http.ResponseWriter, r *http.Request) error {
 			in.CoversTime, in.CoveredTypes, in.Unlimited, included, in.Notes); err != nil {
 			return err
 		}
-		// An ended agreement ends on a day, today (in the company's time zone) when none was given, because it covers labor
-		// through that day. One that already ended keeps its day, and one that never started has none and covers nothing.
-		if before.status != "ended" {
-			before.endsOn = nil
+		// An ended agreement covers labor through its end date, so ending one that is active sets that date: the one in the
+		// request, or today (in the company's time zone), also when it was to end later. One that never ran (a draft, or one
+		// that has not started) gets no date and covers nothing. One that already ended keeps what it has.
+		given := in.EndsOn
+		if in.ClearEndsOn {
+			given = nil
 		}
-		if _, err := tx.Exec(ctx, `update agreements set ends_on = coalesce($2::date, current_date)
-			where id = $1 and status = 'ended' and ends_on is null and starts_on <= coalesce($2::date, current_date)`, id, before.endsOn); err != nil {
+		if _, err := tx.Exec(ctx, `update agreements set ends_on = case
+				when $2 = 'active' and starts_on <= current_date then coalesce($3::text::date, least($4::date, current_date))
+				when $2 = 'ended' then coalesce($3::text::date, $4::date)
+				when $2 = 'new' then $3::text::date
+				end
+			where id = $1 and status = 'ended'`, id, before.status, given, before.endsOn); err != nil {
 			return err
 		}
-		// Making it active again takes back an end that has come, unless this request sets one.
-		if before.endsOn != nil && in.EndsOn == nil {
-			if _, err := tx.Exec(ctx, `update agreements set ends_on = null where id = $1 and status = 'active' and ends_on <= current_date`, id); err != nil {
+		if before.status == "ended" {
+			// Making it active again takes back an end that has come, unless this request sets one.
+			if given == nil {
+				if _, err := tx.Exec(ctx, `update agreements set ends_on = null where id = $1 and status = 'active' and ends_on <= current_date`, id); err != nil {
+					return err
+				}
+			}
+			var longer bool
+			if err := tx.QueryRow(ctx, `select status = 'active' or (status = 'ended' and ends_on is not null and ($2::date is null or ends_on > $2::date)) from agreements where id = $1`,
+				id, before.endsOn).Scan(&longer); err != nil {
 				return err
 			}
+			if longer {
+				var err error
+				if again, err = coverAgain(ctx, tx, clientID, id, before.endsOn); err != nil {
+					return err
+				}
+			}
+		}
+		// Coverage is worked out again only for the current and the previous period, so labor after an earlier end is
+		// released here.
+		if _, err := tx.Exec(ctx, `update agreements a set release_labor = true where a.id = $1 and a.status = 'ended' and exists (select 1 from time_entries e
+			where e.agreement_id = a.id and e.invoice_id is null and (a.ends_on is null or e.started_at >= (a.ends_on + 1)::timestamptz))`, id); err != nil {
+			return err
 		}
 		// A new agreement bills its first period from its start.
 		if _, err := tx.Exec(ctx, `update agreements set next_bill_on = starts_on where id = $1 and next_bill_on is null`, id); err != nil {
@@ -668,11 +760,10 @@ func (m *module) saveAgreement(w http.ResponseWriter, r *http.Request) error {
 				}
 			}
 		}
-		var clientID int64
-		if err := tx.QueryRow(ctx, `select client_id from agreements where id = $1`, id).Scan(&clientID); err != nil {
+		if err := applyCoverage(ctx, tx, clientID); err != nil {
 			return err
 		}
-		return applyCoverage(ctx, tx, clientID)
+		return keepByHand(ctx, tx, again)
 	})
 	if err != nil {
 		return err
