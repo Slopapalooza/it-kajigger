@@ -18,8 +18,15 @@ export type WhatsNewRelease = { version: string; items: WhatsNewItem[] };
 
 export const WHATS_NEW: WhatsNewRelease[] = [
   {
-    version: "0.1.27",
+    version: "0.1.26",
     items: [
+      {
+        title: "Update the agents soon after the server",
+        body: "Configurations and several fixes work only once a device has agent 0.1.44, among them scripts that read custom fields, reinstalling without a question, a repair for Chocolatey's folder, and a Microsoft Defender that is switched off. Older agents go on as before.",
+        to: "/admin/agent-updates",
+        link: "Open Agent updates",
+        admin: true,
+      },
       {
         title: "Configurations",
         body: "Bundle Wi-Fi networks, browser settings (Chrome, Edge, Brave, and Firefox), and a taskbar layout under one name in Automation › Configurations, then add the bundle to a policy or a single device. Devices apply it, put it back within the hour when something changes it, and undo it when it is removed. The device page's Configurations tab shows how each one and each of its parts is doing. Needs agent 0.1.44.",
@@ -43,18 +50,6 @@ export const WHATS_NEW: WhatsNewRelease[] = [
         body: "Import Microsoft's administrative templates once, or a software vendor's, then pick any of their settings by name in a configuration.",
         to: "/admin/policy-templates",
         link: "Open Policy templates",
-        admin: true,
-      },
-    ],
-  },
-  {
-    version: "0.1.26",
-    items: [
-      {
-        title: "Update the agents soon after the server",
-        body: "Several fixes in this release work only once a device has agent 0.1.44: scripts that read custom fields, reinstalling without a question, a repair for Chocolatey's folder, and a Microsoft Defender that is switched off. Older agents go on as before.",
-        to: "/admin/agent-updates",
-        link: "Open Agent updates",
         admin: true,
       },
       {
