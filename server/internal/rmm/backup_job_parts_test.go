@@ -2,6 +2,9 @@ package rmm
 
 import (
 	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -32,9 +35,16 @@ func TestBackupPresetParts(t *testing.T) {
 		{"sql_server", "email", mail(`SQL Server Job System: 'Full' completed on \\SQL01\SALES`, "STATUS: Succeeded"), "Full", `SQL01\SALES`},
 		{"synology", "email", mail("Backup task Office on NAS01 has completed", ""), "Office", ""},
 		{"synology", "webhook", hook(`{"text":"[NAS01] Backup task Office has been completed."}`), "Office", ""},
-		{"datto", "email", mail("Backup alert", "Screenshot verification failed for SERVER01"), "SERVER01", ""},
+		{"synology", "webhook", hook(`{"text":"[NAS01] Integrity check of backup task Office has been completed."}`), "Office", "Integrity check"},
+		{"synology", "email", mail("Backup task Office on NAS01 failed", "The integrity check did not run."), "Office", ""},
+		{"datto", "email", mail("Backup alert", "Screenshot verification failed for SERVER01"), "SERVER01", "verification"},
+		{"datto", "email", mail("Backup alert", "Screenshot verification succeeded for SERVER01. The backup completed at 2:00."), "SERVER01", "verification"},
 		{"datto", "email", mail("Backup alert", "We were unable to backup SERVER01 from your account."), "SERVER01", ""},
+		{"datto", "email", mail("Backup alert", "Host: SERVER01\nBackup warning: 2 backups missed. The last screenshot verification succeeded."), "SERVER01", "warning"},
 		{"veeam_br", "email", mail("[Success] Daily Backup (3 machines)", ""), "Daily Backup", ""},
+		{"veeam_br", "email", mail("[Failed] SQL (2019) (3 objects) 1 failed", ""), "SQL", "2019"},
+		{"veeam_br", "email", mail("[Success] SQL (2019) logs (1 VMs)", ""), "SQL", "2019 logs"},
+		{"veeam_br", "email", mail("[Failed] Nightly (3 objects) 1 failed (2 warnings)", ""), "Nightly", ""},
 		{"veeam_br", "snmp", trap("1.3.6.1.4.1.31023.1.1.102 = Daily\n1.3.6.1.4.1.31023.1.1.103 = Success"), "Daily", "10.0.0.5"},
 		{"windows_server_backup", "webhook", hook(`{"status":"success","job":"Scheduled backup","host":"SRV1"}`), "Scheduled backup", "SRV1"},
 		{"generic", "webhook", webhookInput("", nil, url.Values{"status": {"ok"}, "job": {"Nightly"}}), "Nightly", ""},
@@ -58,6 +68,8 @@ var backupWordings = []struct{ source, failure, failureBody, success, successBod
 		"Datastore: store1\nTask ID:   UPID:pbs"},
 	{"acronis", "[Backup did not start] Device: PC-07 Plan: Servers", "", "[Backup succeeded] Device: PC-07 Plan: Servers", ""},
 	{"datto", "Backup alert", "We were unable to backup SERVER01 from your account. The last screenshot verification succeeded for SERVER01.", "Backup alert", "Backup succeeded: backup of SERVER01"},
+	{"datto", "Screenshot verification succeeded for SERVER01", "Host: SERVER01\n\nThe last backup failed.", "Backup alert", "Backup succeeded: backup of SERVER01"},
+	{"datto", "Backup alert", "The backup of SERVER01 failed.\nThe last screenshot verification succeeded for SERVER01.", "Backup alert", "Backup completed: backup of SERVER01"},
 	{"macrium", "Macrium Reflect Failure - PC01 - Daily", "", "Macrium Reflect Success - PC01 - Daily", ""},
 	{"synology", "Failed to run backup task Office on NAS01.", "", "Backup task Office on NAS01 has completed", ""},
 	{"synology", "Backup task Office on NAS01 partially failed", "", "Backup task Office on NAS01 has completed successfully", ""},
@@ -80,6 +92,117 @@ func TestBackupSuccessFindsTheFailure(t *testing.T) {
 	for _, s := range backupSources {
 		if s.Email != nil && s.Email.JobField != "" && !seen[s.Key] {
 			t.Errorf("%s reads a job from its emails: add a failure and a success", s.Key)
+		}
+	}
+}
+
+// TestBackupOtherSuccesses: a message about something else than the backup is not the success that ends its failure. It
+// counts for another part, or no rule recognizes it.
+func TestBackupOtherSuccesses(t *testing.T) {
+	for _, c := range []struct{ source, failure, subject, body string }{
+		{"datto", "Unable to back up FS01", "Screenshot alert", "Screenshot verification succeeded for FS01"},
+		{"datto", "Unable to back up FS01", "Screenshot alert", "Screenshot verification succeeded for FS01 (backup completed 2:00)"},
+		{"datto", "Unable to back up FS01", "Backup warning", "Host: FS01"},
+		{"synology", "Backup task Office on NAS01 failed", "Integrity check of backup task Office on NAS01 completed", ""},
+		{"synology", "Backup task Office on NAS01 failed", "NAS01", "Version rotation of backup task Office has completed"},
+		{"acronis", "[Backup failed] Device: PC-07 Plan: Servers", "[Malware is detected and blocked] Device: PC-07 Plan: Servers", "Severity: Warning\nThe file was successfully quarantined."},
+		{"acronis", "[Backup failed] Device: BACKUP-1 Plan: Backup to cloud", "[Patches installed successfully] Device: BACKUP-1 Plan: Backup to cloud", ""},
+		{"veeam_br", "[Failed] SQL (2019) (3 objects) 1 failed", "[Success] SQL (2022) (3 objects)", ""},
+	} {
+		rs := backupSourceByKey[c.source].Email
+		bad, other := rs.evaluate(email(c.failure, "", "")), rs.evaluate(email(c.subject, "", c.body))
+		if bad.Status != "failed" || other.Ignored {
+			t.Fatalf("%s: %+v, %+v", c.source, bad, other)
+		}
+		if bad.Job == other.Job && bad.Part == other.Part && !other.unread() {
+			t.Errorf("%s: %q (%s) ends the failure of %q", c.source, c.subject, other.Reason, c.failure)
+		}
+	}
+	// What says that the backup succeeded still does.
+	for subject, body := range map[string]string{
+		"[Backup succeeded] Device: PC-07 Plan: Servers": "",
+		"[Success] Device: PC-07 Plan: Servers":          "",
+		"[Activity ended] Device: PC-07 Plan: Servers":   "Backup plan 'Servers' completed successfully.",
+		"PC-07 Servers": "Result: success",
+		"Successful backup Device: PC-07 Plan: Servers":   "",
+		"[Backup] Device: PC-07 Plan: Servers, succeeded": "The backup was successful.",
+	} {
+		if out := backupSourceByKey["acronis"].Email.evaluate(email(subject, "", body)); out.Status != "success" {
+			t.Errorf("acronis %q: %+v", subject, out)
+		}
+	}
+	for subject, body := range map[string]string{"[Backup succeeded with warnings] Device: PC-07 Plan: Servers": "", "[Backup is waiting] Device: PC-07 Plan: Servers": "",
+		"[Backup status is unknown] Device: PC-07 Plan: Servers": "Severity: Warning"} {
+		if out := backupSourceByKey["acronis"].Email.evaluate(email(subject, "", body)); out.Status != "warning" || !out.Explicit {
+			t.Errorf("acronis %q: %+v", subject, out)
+		}
+	}
+}
+
+// TestBackupScriptsNameTheirJob: the sample scripts say which job they report, and never say that a backup ran when
+// they could not read its result.
+func TestBackupScriptsNameTheirJob(t *testing.T) {
+	// The instance is part of the host, so two instances with one job name are two jobs.
+	if strings.Contains(sqlStepsScript, "host = $env:COMPUTERNAME") || strings.Count(sqlStepsScript, "host = ' + @host") != 2 || !strings.Contains(sqlStepsScript, "SERVERPROPERTY('InstanceName')") {
+		t.Error("the SQL Server steps do not name the instance")
+	}
+	// The wrapper sends one job name: the example runs one command.
+	runs := 0
+	for _, st := range backupSourceByKey["linux_script"].Setup["webhook"] {
+		for _, line := range strings.Split(st.Code, "\n") {
+			if strings.Contains(line, "* * * /usr/local/bin/{{FILE}}.sh ") && !strings.HasPrefix(line, "#") {
+				runs++
+			}
+		}
+	}
+	if runs != 1 {
+		t.Errorf("the wrapper's example runs %d commands under one name", runs)
+	}
+	std := webhookStandard()
+	for name, script := range map[string]string{"Veeam Backup & Replication": veeamBRScript, "Windows Server Backup": wsbScript, "Veeam Agent for Linux": veeamLinuxScript} {
+		if !strings.Contains(script, "'unknown'") && !strings.Contains(script, "status=unknown") {
+			t.Errorf("%s: no status for a result that could not be read", name)
+		}
+	}
+	if out := std.evaluate(webhookInput("application/json", []byte(`{"status":"unknown","job":"Nightly"}`), nil)); !out.unread() {
+		t.Errorf("unknown: %+v", out)
+	}
+}
+
+// TestVeeamLinuxScript runs the script with stand-ins for veeamconfig and curl: another job's session is not this one's.
+func TestVeeamLinuxScript(t *testing.T) {
+	bash, err := exec.LookPath("bash")
+	if err != nil || strings.Contains(strings.ToLower(bash), "system32") || strings.Contains(strings.ToLower(bash), "windowsapps") {
+		t.Skip("needs bash")
+	}
+	const list = "Job name    Type    ID      State    Started at        Finished at\n" +
+		"Daily       Backup  {a-1}   Failed   2026-12-01 01:00  2026-12-01 01:10\n" +
+		"Daily2      Backup  {b-1}   Success  2026-12-01 02:00  2026-12-01 02:10\n" +
+		"My Daily\tBackup\t{c-1}\tWarning\t2026-12-01 03:00\t2026-12-01 03:10\n"
+	for job, want := range map[string]string{"Daily2": "success", "My Daily": "warning", "Weekly": "unknown", "Dail": "unknown", "Daily": "failed"} {
+		sessions := list
+		if job == "Daily" {
+			sessions = strings.Join(strings.SplitAfter(list, "\n")[:3], "") // a name that ends in " Daily" cannot be told apart
+		}
+		dir := t.TempDir()
+		for name, text := range map[string]string{
+			"sessions.txt": sessions,
+			"veeamconfig":  "#!/bin/bash\ncat sessions.txt\n",
+			"curl":         "#!/bin/bash\nprintf '%s\\n' \"$@\" > sent.txt\n",
+			"report.sh":    renderStep(backupStep{Lang: "bash", Code: veeamLinuxScript}, map[string]string{"JOB": job, "URL": "http://127.0.0.1:9/", "MONITOR": "M"}).Code,
+		} {
+			if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cmd := exec.Command(bash, "-c", `PATH="$PWD:$PATH" bash report.sh --now`)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%s: %v %s", job, err, out)
+		}
+		sent, _ := os.ReadFile(filepath.Join(dir, "sent.txt"))
+		if !strings.Contains(string(sent), "\nstatus="+want+"\n") || !strings.Contains(string(sent), "\njob="+job+"\n") {
+			t.Errorf("%s: want %s, sent %s", job, want, sent)
 		}
 	}
 }

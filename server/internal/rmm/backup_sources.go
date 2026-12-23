@@ -95,11 +95,16 @@ func webhookStandard() *backupRuleSet {
 	}
 }
 
+const (
+	failureWords = `fail(?:ed|ure|s)?|error(?:s|ed)?|unsuccessful|did not (?:start|complete)|could not|unable to|aborted|critical`
+	warningWords = `warnings?|partial(?:ly)?|completed with errors|skipped`
+)
+
 // keywords is a rule set for messages with no fixed format: failure, warning, and success words anywhere.
 func keywords(field string) *backupRuleSet {
 	return &backupRuleSet{
-		Failure:      []backupRule{bkRule(field, "matches", `\b(fail(ed|ure|s)?|error(s|ed)?|unsuccessful|did not (start|complete)|could not|unable to|aborted|critical)\b`)},
-		Warning:      []backupRule{bkRule(field, "matches", `\b(warnings?|partial(ly)?|completed with errors|skipped)\b`)},
+		Failure:      []backupRule{bkRule(field, "matches", `\b(`+failureWords+`)\b`)},
+		Warning:      []backupRule{bkRule(field, "matches", `\b(`+warningWords+`)\b`)},
 		Success:      []backupRule{bkRule(field, "matches", `\b(success(ful(ly)?)?|succeeded|completed|complete|finished|ok)\b`)},
 		Otherwise:    "warning",
 		MessageField: "subject|message|body",
@@ -135,8 +140,19 @@ const (
 	proxmoxTask = `\A(.+?)(?:\s+datastore)?\s+'[^']+'\s+(?:successful|failed)\b(?:[\s\S]*?^\s*Job ID:\s*(\S+))?`
 	// Synology does not document its wording, so nothing but the task's name is read from it, and the name ends before the
 	// words that say how the task went: a success has to find the task that failed.
-	synologyTask   = `(?:backup task|task)\s+\[?([^\]\n]+?)\]?\s+(?:on\s|has\s|was\s|is\s|could not\s|cannot\s|did not\s|(?:\w+ly\s+)?(?:failed|completed))`
+	synologyTask = `(?:backup task|task)\s+\[?([^\]\n]+?)\]?\s+(?:on\s|has\s|was\s|is\s|could not\s|cannot\s|did not\s|(?:\w+ly\s+)?(?:failed|completed))`
+	// A finished check, rotation, or restore is no backup, so it counts apart. A message with a problem never does: the
+	// next good backup ends it.
+	synologyOther  = `(?s)\A(?:.*\b(?:` + failureWords + `|` + warningWords + `)\b|.*?\b(integrity check|version rotation|restore task)\b)`
 	synologyOnePer = "Synology does not document its messages, so a task's name may not be read and several tasks can count as one. Use one monitor per task on each NAS, and test its rules with a real message."
+
+	// Datto does not document its wording either. A message that names a backup that failed counts for the machine's
+	// backup, whatever it says about a screenshot; every word here is also in the failure rule. A warning and a
+	// screenshot count apart, so neither ends the alert of a failed backup.
+	dattoFailed = `unable to back ?up|backup failed|backup of (?:[^.\n]|\.\S){1,200}? failed|critical error|has not been taken`
+	dattoOther  = `(?s)\A(?:.*\b(?:` + dattoFailed + `)\b|.*?\b(warning|missed)\b|.*?\b(verification)\s+(?:failed|succeeded)\b)`
+
+	acronisSuccess = `(?:succeeded|successful(?:ly)?|success)`
 )
 
 var backupSources = []*backupSource{
@@ -148,12 +164,15 @@ var backupSources = []*backupSource{
 		OnePer:   map[string]string{"email": "Veeam's email does not name the backup server. If two servers have jobs with the same name, use one monitor per server."},
 		Schedule: daily,
 		Email: &backupRuleSet{
-			Failure:      []backupRule{bkRule("subject", "matches", `^\s*\[failed\]`)},
-			Warning:      []backupRule{bkRule("subject", "matches", `^\s*\[warning\]`)},
-			Success:      []backupRule{bkRule("subject", "matches", `^\s*\[success\]`)},
-			Otherwise:    "warning",
-			JobField:     "subject",
-			JobPattern:   `^\s*\[[a-z]+\]\s+(.+?)(?:\s+\(\d+[^)]*\).*)?\s*$`,
+			Failure:    []backupRule{bkRule("subject", "matches", `^\s*\[failed\]`)},
+			Warning:    []backupRule{bkRule("subject", "matches", `^\s*\[warning\]`)},
+			Success:    []backupRule{bkRule("subject", "matches", `^\s*\[success\]`)},
+			Otherwise:  "warning",
+			JobField:   "subject",
+			JobPattern: `^\s*\[[a-z]+\]\s+(.+?)(?:\s+\(\d+[^)]*\).*)?\s*$`,
+			// The name ends before the count in "(3 objects)", and so before the year in "SQL (2019) (3 objects)".
+			PartField:    partOf("subject"),
+			PartPattern:  `^\s*\[[a-z]+\]\s+.+?\s+\((\d+[^)\s]*)\)\s*(.*?)\s*\(\d+\s+\pL[^)]*\)`,
 			MessageField: "subject",
 		},
 		EmailDetect: []backupRule{bkRule("subject", "matches", `^\s*\[(success|warning|failed)\]\s`)},
@@ -242,7 +261,7 @@ Register-ScheduledTask -TaskName 'IT-Kajigger backup report {{CODE}}' -Action $a
 		Setup: map[string][]backupStep{
 			"webhook": {
 				{Title: "Save the report script", Text: "Save this as /usr/local/bin/{{FILE}}.sh on the Linux computer and make it executable (chmod 755). It needs curl.", Lang: "bash", File: "{{FILE}}.sh", Code: veeamLinuxScript},
-				{Title: "Run it after the job", Text: `Set it as the job's post-job script (veeamconfig ui > the job > Advanced > Scripts, or veeamconfig job edit). Veeam has not finished the session while the script runs, so it waits in the background for the session to end. Check that veeamconfig session list on your version shows the job name and result on one line.`},
+				{Title: "Run it after the job", Text: `Set it as the job's post-job script (veeamconfig ui > the job > Advanced > Scripts, or veeamconfig job edit). Veeam has not finished the session while the script runs, so it waits in the background for the session to end. Check that veeamconfig session list on your version shows the job name and result on one line. The script finds the job by its name, so no other job's name may contain it as a word ("Daily" and "Daily full").`},
 				{Title: "Test it", Text: "Run it with --now to report the last session right away.", Lang: "bash", Code: `/usr/local/bin/{{FILE}}.sh --now`},
 			},
 		},
@@ -251,7 +270,7 @@ Register-ScheduledTask -TaskName 'IT-Kajigger backup report {{CODE}}' -Action $a
 		Key: "windows_server_backup", Name: "Windows Server Backup", Platform: "Windows",
 		Summary:  "The built-in Windows Server Backup: read by the agent, or reported by a scheduled task when a backup finishes.",
 		Channels: []string{"agent", "webhook"},
-		JobLabel: "Job name", JobHint: `Windows Server Backup has one scheduled backup; leave this empty.`,
+		JobLabel: "Job name", JobHint: `Windows Server Backup has one scheduled backup; leave this empty. A backup started by hand counts as well, because Windows tells only how the last one went.`,
 		Schedule:    daily,
 		Webhook:     webhookStandard(),
 		AgentScript: "Report backup status: Windows Server Backup", AgentProduct: "Windows Server Backup",
@@ -291,7 +310,7 @@ Register-ScheduledTask -TaskName 'IT-Kajigger backup report {{CODE}}' -Action $a
 		Setup: map[string][]backupStep{
 			"webhook": {
 				{Title: "Add report steps to the job", Text: `Run this once in SQL Server Management Studio on the server that runs the job "{{JOB}}". It adds two steps: one reports success after the last step, the other reports a failure when a step fails. Both run powershell.exe as CmdExec steps; if the job's owner is not a sysadmin, give the steps a proxy that may run CmdExec.`, Lang: "sql", File: "{{FILE}}.sql", Code: sqlStepsScript},
-				{Title: "Test it", Text: "Start the job (or run this in PowerShell on the server to send a test success).", Lang: "powershell",
+				{Title: "Test it", Text: `Start the job (or run this in PowerShell on the server to send a test success; for a named instance, put $env:COMPUTERNAME + '\INSTANCE' as the host, as the steps do).`, Lang: "powershell",
 					Code: `Invoke-RestMethod -Method Post -Uri '{{URL}}' -Body @{ status = 'success'; job = '{{JOB}}'; host = $env:COMPUTERNAME; message = 'Test from ' + $env:COMPUTERNAME }`},
 			},
 			"agent": {
@@ -310,7 +329,7 @@ EXEC msdb.dbo.sp_update_job @job_name = N'{{JOB}}', @notify_level_email = 3, @no
 		Key: "proxmox_ve", Name: "Proxmox VE backups (vzdump)", Platform: "Linux",
 		Summary:  "Scheduled backup jobs on a Proxmox VE cluster: by its webhook notification target (8.3 and later) or its email.",
 		Channels: []string{"webhook", "email"},
-		JobLabel: "Job ID", JobHint: "The backup job's ID (Datacenter > Backup > the job > Job Detail), for example backup-5b8f1a2c-91d3. Leave it empty to take every backup job on the cluster. With email, it is the node's full name.",
+		JobLabel: "Job ID", JobHint: "The backup job's ID (Datacenter > Backup > the job > Job Detail), for example backup-5b8f1a2c-91d3. Leave it empty to take every backup job on the cluster. With email, it is the node's full name. Backups started by hand have no ID: those of a node count as one.",
 		OnePer:   map[string]string{"email": "Proxmox's email names the node but not the backup job, so all jobs of a node count as one. If a node has several backup jobs, use one monitor per job, each with its own address, or the webhook, which names the job."},
 		Schedule: daily,
 		Webhook:  proxmoxWebhook(`^vzdump$`, "fields.job-id|fields.hostname", "fields.hostname"),
@@ -376,11 +395,13 @@ EXEC msdb.dbo.sp_update_job @job_name = N'{{JOB}}', @notify_level_email = 3, @no
 		Email: func() *backupRuleSet {
 			k := keywords("any")
 			k.JobField, k.JobPattern = "any", synologyTask
+			k.PartField, k.PartPattern = partOf("any"), synologyOther
 			return k
 		}(),
 		Webhook: func() *backupRuleSet {
 			k := keywords("any")
 			k.JobField, k.JobPattern = "any", synologyTask
+			k.PartField, k.PartPattern = partOf("any"), synologyOther
 			k.MessageField = "text|any"
 			return k
 		}(),
@@ -400,12 +421,19 @@ EXEC msdb.dbo.sp_update_job @job_name = N'{{JOB}}', @notify_level_email = 3, @no
 		Summary:  "Acronis Cyber Protect or Cyber Protect Cloud protection plans, from alert email.",
 		Channels: []string{"email"},
 		JobLabel: "Device or plan", JobHint: `The device name from the subject ("Device: <name>"). Leave it empty for every device. Each plan of a device keeps its own state.`,
-		OnePer:   map[string]string{"email": "Device and plan are read from the default subject. With any other subject, use one monitor per device and plan."},
+		OnePer:   map[string]string{"email": "Device and plan are read from the default subject. With any other subject, use one monitor per device and plan. Only a message that speaks of a backup counts as its success, so an alert can stay open too long: test the rules with a real success message."},
 		Schedule: daily,
 		Email: &backupRuleSet{
-			Failure:      []backupRule{bkRule("any", "matches", `\b(backup failed|failed|did not start|is corrupted|corrupt|quota exceeded|error)\b`)},
-			Warning:      []backupRule{bkRule("any", "matches", `\b(warnings?|is waiting|interaction required)\b`)},
-			Success:      []backupRule{bkRule("any", "matches", `\b(succeeded|successful(ly)?|completed successfully|success)\b`)},
+			Failure: []backupRule{bkRule("any", "matches", `\b(backup failed|failed|did not start|is corrupted|corrupt|quota exceeded|error)\b`)},
+			Warning: []backupRule{bkRule("any", "matches", `\b(is waiting|interaction required)\b`),
+				bkRule("any", "matches", `(?s)\bback ?ups?\b.*\bwarnings?\b|\bwarnings?\b.*\bback ?ups?\b`)},
+			// A protection plan also scans, patches, and blocks. The alert's name, or a line of the text, has to say that a
+			// backup succeeded; with a subject that has no alert name in brackets, any word of success counts.
+			Success: []backupRule{
+				bkRule("any", "matches", `\bback ?ups?\b[^\]\n]*\b`+acronisSuccess+`\b|\b`+acronisSuccess+`\b[^\]\n]*\bback ?ups?\b`),
+				bkRule("subject", "matches", `^\s*\[\s*`+acronisSuccess+`\s*\]`),
+				bkRule("any", "matches", `\A[^\[\n]*(?:\n(?s:.*))?\b`+acronisSuccess+`\b`),
+			},
 			Otherwise:    "warning",
 			JobField:     "subject",
 			JobPattern:   `Device:\s*(.+?)\s+Plan:`,
@@ -425,22 +453,24 @@ EXEC msdb.dbo.sp_update_job @job_name = N'{{JOB}}', @notify_level_email = 3, @no
 		Summary:  "Datto SIRIS, ALTO, and Endpoint Backup alert email. Datto sends problems (and screenshot results), not every successful backup, so a problem clears itself after a quiet period.",
 		Channels: []string{"email"},
 		JobLabel: "Protected machine", JobHint: "The protected machine (agent) name as Datto shows it. Leave it empty for every machine on the appliance.",
-		OnePer:   map[string]string{"email": "A machine's backup alerts and screenshot alerts count as one, so a good screenshot can hide a backup that failed. Use one monitor for each of the two, with its own address."},
+		OnePer:   map[string]string{"email": "One monitor can take all of Datto's alerts: a good screenshot does not end the alert of a backup that failed. Datto does not document its messages, so an alert can stay open longer than the problem, until the quiet period ends. Two monitors, one for backup alerts and one for screenshot alerts, are clearer."},
 		Schedule: problemOnly,
 		Email: &backupRuleSet{
 			Only:         []backupRule{bkRule("subject", "not_contains", "weekly backup report"), bkRule("subject", "not_contains", "log digest")},
-			Failure:      []backupRule{bkRule("any", "matches", `\b(unable to back ?up|screenshot verification failed|verification failed|critical error|backup failed|has not been taken)\b`)},
+			Failure:      []backupRule{bkRule("any", "matches", `\b(`+dattoFailed+`|screenshot verification failed|verification failed)\b`)},
 			Warning:      []backupRule{bkRule("any", "matches", `\b(backup warning|warning|missed)\b`)},
 			Success:      []backupRule{bkRule("any", "matches", `\b(screenshot verification succeeded|verification succeeded|backup (completed|succeeded))\b`)},
 			Otherwise:    "ignore",
 			JobField:     "any",
 			JobPattern:   `(?:unable to back ?up|verification (?:failed|succeeded) for|backup of|Host:)\s*\[?([^\s\].,]+)`,
+			PartField:    partOf("any"),
+			PartPattern:  dattoOther,
 			MessageField: "subject",
 		},
 		EmailDetect: []backupRule{bkRule("from", "matches", `datto\.com$`)},
 		Setup: map[string][]backupStep{
 			"email": {
-				{Text: "On the appliance (Reporting & Alerting) or in the Partner Portal, add {{EMAIL}} to Backup Warnings and Critical Errors. Send Screenshot alerts to a second monitor's address. Weekly reports and log digests are skipped. Datto emails Endpoint Backup alerts from noreply@datto.com."},
+				{Text: "On the appliance (Reporting & Alerting) or in the Partner Portal, add {{EMAIL}} to Backup Warnings, Critical Errors, and Screenshot alerts. To keep screenshots apart, send Screenshot alerts to a second monitor's address instead. Weekly reports and log digests are skipped. Datto emails Endpoint Backup alerts from noreply@datto.com."},
 			},
 		},
 	},
@@ -497,16 +527,17 @@ EXEC msdb.dbo.sp_update_job @job_name = N'{{JOB}}', @notify_level_email = 3, @no
 		Summary:  "Any backup command on Linux, run through a small wrapper that reports its exit code: restic, BorgBackup, rsync, pg_dump, mysqldump, or your own script.",
 		Channels: []string{"webhook"},
 		JobLabel: "Job name", JobHint: "A name for the backup; the wrapper sends it as entered here.",
+		OnePer:   map[string]string{"webhook": "The wrapper reports every command it runs under one job name, so one command's success hides another's failure. Use one monitor per backup command, each with its own wrapper."},
 		Schedule: daily,
 		Webhook:  webhookStandard(),
 		Setup: map[string][]backupStep{
 			"webhook": {
 				{Title: "Save the wrapper", Text: "Save this as /usr/local/bin/{{FILE}}.sh and make it executable (chmod 755). It needs curl. It runs the backup command you give it, reports the result, and exits with the command's exit code. Exit 0 is success; Borg's 1, rsync's 24, and restic's 3 are warnings; anything else is a failure.", Lang: "bash", File: "{{FILE}}.sh", Code: linuxWrapperScript},
-				{Title: "Run your backup through it", Text: "Put the wrapper in front of the backup command, in cron or a systemd timer. For a pipeline, run it in bash with pipefail so a failed dump is not hidden.", Lang: "bash",
+				{Title: "Run your backup through it", Text: "Put the wrapper in front of the backup command, in cron or a systemd timer. Use it for this one command; another backup needs a monitor and a wrapper of its own. For a pipeline, run it in bash with pipefail so a failed dump is not hidden.", Lang: "bash",
 					Code: `# crontab -e
 30 1 * * * /usr/local/bin/{{FILE}}.sh restic backup /srv --tag nightly
-# a database dump through a pipe:
-0 2 * * * /usr/local/bin/{{FILE}}.sh bash -o pipefail -c 'pg_dump -Fc mydb > /backup/mydb.dump'`},
+# or a database dump through a pipe:
+# 0 2 * * * /usr/local/bin/{{FILE}}.sh bash -o pipefail -c 'pg_dump -Fc mydb > /backup/mydb.dump'`},
 			},
 		},
 	},
@@ -623,7 +654,7 @@ try {
     if (-not $report.message) { $report.message = "Veeam result: $result" }
     Send-Report $report
 } catch {
-    Send-Report @{ status = 'warning'; job = $JobName; message = "The report script could not read the job's result: $($_.Exception.Message)" }
+    Send-Report @{ status = 'unknown'; job = $JobName; message = "The report script could not read the job's result: $($_.Exception.Message)" }
     exit 1
 }
 `
@@ -659,7 +690,7 @@ try {
     } else { '{0} backup versions are available.' -f $s.NumberOfVersions }
     $report = @{ status = $status; job = $JobName; finished_at = Get-Iso $s.LastBackupTime; message = "$message".Trim() }
 } catch {
-    $report = @{ status = 'warning'; job = $JobName; message = "Could not read Windows Server Backup: $($_.Exception.Message)" }
+    $report = @{ status = 'unknown'; job = $JobName; message = "Could not read Windows Server Backup: $($_.Exception.Message)" }
 }
 $report.host = $env:COMPUTERNAME
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
@@ -680,7 +711,9 @@ fi
 [ "$1" = "--waiting" ] && sleep 20
 line=""
 for i in $(seq 1 720); do
-  line=$(veeamconfig session list 2>/dev/null | grep -F -- "$JOB" | tail -n 1)
+  # The job's name has to stand by itself: "Daily" is not "Daily2".
+  line=$(veeamconfig session list 2>/dev/null | JOB="$JOB" awk '{ line = $0 " "; gsub(/\t/, " ", line); at = index(line, ENVIRON["JOB"] " ") }
+    at == 1 || (at > 1 && substr(line, at - 1, 1) == " ")' | tail -n 1)
   case "$line" in
     *Running*|*Starting*) [ "$1" = "--waiting" ] && { sleep 30; continue; } ;;
   esac
@@ -690,7 +723,7 @@ case "$line" in
   *Success*) status=success ;;
   *Warning*) status=warning ;;
   *Failed*)  status=failed ;;
-  "") status=warning; line="No session of job $JOB was found by veeamconfig session list." ;;
+  "") status=unknown; line="No session of job $JOB was found by veeamconfig session list." ;;
   *) status=running ;;
 esac
 curl -fsS -m 60 -o /dev/null --data-urlencode "status=$status" --data-urlencode "job=$JOB" \
@@ -735,6 +768,10 @@ USE msdb;
 SET NOCOUNT ON;
 DECLARE @job sysname = N'{{JOB}}';
 DECLARE @last int, @step int;
+-- The computer, and the instance unless it is the default one: jobs of two instances can have one name.
+DECLARE @host nvarchar(300) = N'$env:COMPUTERNAME' + ISNULL(N' + ''\' + CAST(SERVERPROPERTY('InstanceName') AS nvarchar(128)) + N'''', N'');
+DECLARE @success nvarchar(max) = N'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = ''Tls12''; Invoke-RestMethod -Method Post -Uri ''{{URL:sqlps}}'' -Body @{ status = ''success''; job = ''{{JOB:sqlps}}''; host = ' + @host + N' } -TimeoutSec 60 | Out-Null"';
+DECLARE @failure nvarchar(max) = N'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = ''Tls12''; Invoke-RestMethod -Method Post -Uri ''{{URL:sqlps}}'' -Body @{ status = ''failed''; job = ''{{JOB:sqlps}}''; host = ' + @host + N'; message = ''A step of the job failed; see the job history on the server.'' } -TimeoutSec 60 | Out-Null"';
 IF NOT EXISTS (SELECT 1 FROM dbo.sysjobs WHERE name = @job)
     THROW 50000, 'No SQL Server Agent job has that name.', 1;
 IF EXISTS (SELECT 1 FROM dbo.sysjobsteps s JOIN dbo.sysjobs j ON j.job_id = s.job_id WHERE j.name = @job AND s.step_name LIKE N'Report % to IT-Kajigger')
@@ -742,10 +779,10 @@ IF EXISTS (SELECT 1 FROM dbo.sysjobsteps s JOIN dbo.sysjobs j ON j.job_id = s.jo
 SELECT @last = MAX(s.step_id) FROM dbo.sysjobsteps s JOIN dbo.sysjobs j ON j.job_id = s.job_id WHERE j.name = @job;
 
 EXEC dbo.sp_add_jobstep @job_name = @job, @step_name = N'Report success to IT-Kajigger', @subsystem = N'CmdExec',
-    @command = N'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = ''Tls12''; Invoke-RestMethod -Method Post -Uri ''{{URL:sqlps}}'' -Body @{ status = ''success''; job = ''{{JOB:sqlps}}''; host = $env:COMPUTERNAME } -TimeoutSec 60 | Out-Null"',
+    @command = @success,
     @on_success_action = 1, @on_fail_action = 1;
 EXEC dbo.sp_add_jobstep @job_name = @job, @step_name = N'Report failure to IT-Kajigger', @subsystem = N'CmdExec',
-    @command = N'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = ''Tls12''; Invoke-RestMethod -Method Post -Uri ''{{URL:sqlps}}'' -Body @{ status = ''failed''; job = ''{{JOB:sqlps}}''; host = $env:COMPUTERNAME; message = ''A step of the job failed; see the job history on the server.'' } -TimeoutSec 60 | Out-Null"',
+    @command = @failure,
     @on_success_action = 2, @on_fail_action = 2;
 
 -- Steps that stop the job on failure now go to the failure report first; the last step goes on to the success report.

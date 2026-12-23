@@ -537,6 +537,10 @@ func recordBackupJob(ctx context.Context, tx pgx.Tx, monitorID int64, key backup
 			return false, err
 		}
 	}
+	// A message that no rule recognizes does not say that the backup ran, so it does not end a failure.
+	if res.Unread && s.Status == "failed" {
+		return full, nil
+	}
 	s.take(res, at)
 	if key.ID != 0 {
 		_, err = tx.Exec(ctx, `update backup_monitor_jobs set job = $2, last_status = $3, last_result_at = $4, last_success_at = $5, last_message = $6,

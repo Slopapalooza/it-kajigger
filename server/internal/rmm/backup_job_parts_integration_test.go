@@ -211,6 +211,12 @@ func TestBackupJobsWithOneName(t *testing.T) {
 			mail("Macrium Reflect Success - PC01 - Daily Image"), "Daily Image (PC01)"},
 		{"acronis", "PC-07", mail("[Backup failed] Device: PC-07 Plan: Servers to cloud"), mail("[Backup succeeded] Device: PC-07 Plan: Local"),
 			mail("[Backup succeeded] Device: PC-07 Plan: Servers to cloud"), "PC-07 (Servers to cloud)"},
+		{"veeam_br", "SQL", mail("[Failed] SQL (2019) (3 objects) 1 failed"), mail("[Success] SQL (2022) (3 objects)"), mail("[Success] SQL (2019) (2 objects)"), "SQL (2019)"},
+		{"datto", "FS01", mail("Unable to back up FS01"), mail("Screenshot verification succeeded for FS01"), mail("Backup succeeded: backup of FS01"), "FS01"},
+		{"datto", "FS01", message{subject: "Screenshot verification succeeded for FS01", body: "Host: FS01\nThe last backup failed."},
+			mail("Screenshot verification succeeded for FS01"), mail("Backup completed: backup of FS01"), "FS01"},
+		{"synology", "Office", mail("Backup task Office on NAS01 failed"), mail("Integrity check of backup task Office on NAS01 completed"),
+			mail("Backup task Office on NAS01 completed"), "Office"},
 		{"veeam_agent_windows", "Backup Job 1", mail("[Failed] PC01: Backup Job 1"), mail("[Success] PC02: Backup Job 1"), mail("[Success] PC01: Backup Job 1"), "Backup Job 1 (PC01)"},
 		{"sql_server", "Full", message{subject: `SQL Server Job System: 'Full' completed on \\SQL01`, body: "STATUS: \tFailed"},
 			message{subject: `SQL Server Job System: 'Full' completed on \\SQL02\SALES`, body: "STATUS: \tSucceeded"},
@@ -244,6 +250,56 @@ func TestBackupJobsWithOneName(t *testing.T) {
 			}
 		}
 	}
+}
+
+// TestBackupJobsUnrecognized: a message that no rule recognizes counts as a warning, but it does not end a failure, and
+// the failures around it are in a row.
+func TestBackupJobsUnrecognized(t *testing.T) {
+	l := newBackupLab(t)
+	id := l.monitor("Protection plan", byEmail("acronis"))
+	l.email(id, "[Backup failed] Device: PC-07 Plan: Servers", "", 5*time.Hour)
+	l.email(id, "[Malware is detected and blocked] Device: PC-07 Plan: Servers", "Severity: Warning\nThe file was successfully quarantined.", 4*time.Hour)
+	l.expect("a message about malware", id, "failed", true, "PC-07 (Servers) failed")
+	l.email(id, "[Backup succeeded] Device: PC-07 Plan: Servers", "", 3*time.Hour)
+	l.expect("a good backup", id, "ok", false, "")
+	l.email(id, "[Malware is detected and blocked] Device: PC-07 Plan: Servers", "", 2*time.Hour)
+	l.expect("without a failure", id, "warning", false, "PC-07 (Servers) finished with warnings")
+
+	// A monitor for one job counts messages that name no job.
+	settings := byEmail("veeam_br")
+	settings["job_match"] = "Nightly"
+	id = l.monitor("One job", settings)
+	l.email(id, "[Failed] Nightly (3 objects) 1 failed", "", 3*time.Hour)
+	l.email(id, "Your license expires in 7 days", "", 2*time.Hour)
+	l.expect("a message about the license", id, "failed", true, "The last backup failed")
+	l.email(id, "[Warning] Nightly (3 objects) 1 issue", "", time.Hour)
+	l.expect("a backup that ran with warnings", id, "warning", false, "")
+
+	settings = byWebhook("veeam_br")
+	settings["failures_to_alert"] = 2
+	id = l.monitor("Script", settings)
+	for i, status := range []string{"failed", "unknown", "failed"} {
+		l.expect("before "+status, id, []string{"pending", "failed", "failed"}[i], false, "")
+		l.hook(id, map[string]any{"status": status, "job": "Nightly", "host": "SRV1"}, time.Duration(5-i)*time.Hour)
+	}
+	l.expect("two failures", id, "failed", true, "Nightly (SRV1) failed (2 failed results in a row)")
+}
+
+// TestBackupJobsProblemsOnly: for a product that reports only problems, a warning and a good screenshot leave the alert
+// of a failed backup open; it closes after the quiet period.
+func TestBackupJobsProblemsOnly(t *testing.T) {
+	l := newBackupLab(t)
+	id := l.monitor("Appliance", map[string]any{"source": "datto", "agent_enabled": false, "agent_device_id": nil, "email_enabled": true,
+		"schedule": map[string]any{"type": "failures", "hours": 24}})
+	l.email(id, "Unable to back up FS01", "", 5*time.Hour)
+	l.email(id, "Backup alert", "Host: FS01\nBackup warning: the backup is late", 4*time.Hour)
+	l.email(id, "Screenshot verification succeeded for FS01", "", 3*time.Hour)
+	l.expect("a warning and a good screenshot", id, "failed", true, "FS01 failed")
+	if got := l.parts(id); got != "FS01/ failed; FS01/verification ok; FS01/warning warning" {
+		t.Errorf("jobs: %s", got)
+	}
+	l.quiet(id, 24*time.Hour)
+	l.expect("a quiet day", id, "ok", false, "")
 }
 
 // TestBackupJobsTwoServersAtOnce: two servers that finish the same job in the same second are two results.

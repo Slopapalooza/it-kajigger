@@ -328,6 +328,7 @@ type backupResult struct {
 	Part            string     `json:"part,omitempty"` // what tells the job apart from others with its name
 	Computer        string     `json:"-"`              // the monitor's collecting device, when it reports: known, but not part of the job
 	Status          string     `json:"status"`
+	Unread          bool       `json:"unread,omitempty"` // a warning because no rule recognized the message
 	Message         string     `json:"message"`
 	StartedAt       *time.Time `json:"started_at"`
 	FinishedAt      *time.Time `json:"finished_at"`

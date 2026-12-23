@@ -187,7 +187,7 @@ func (m *module) emailToMonitor(ctx context.Context, mon *backupMonitor, in *mai
 
 // emailResult is the result an email gives with what a monitor's rules made of it.
 func emailResult(in *mail.Inbound, out backupOutcome) backupResult {
-	res := backupResult{Channel: "email", Job: out.Job, Part: out.Part, Status: out.Status, Message: out.Message, Raw: emailRaw(in)}
+	res := backupResult{Channel: "email", Job: out.Job, Part: out.Part, Status: out.Status, Unread: out.unread(), Message: out.Message, Raw: emailRaw(in)}
 	if !in.Date.IsZero() {
 		t := in.Date.UTC()
 		res.FinishedAt = &t
@@ -224,7 +224,7 @@ func (m *module) emailUnmatched(ctx context.Context, in *mail.Inbound, input *ba
 	if note != "" {
 		summary += " (" + note + ")"
 	}
-	res := backupResult{Channel: "email", Job: out.Job, Part: out.Part, Status: out.Status, Message: out.Message}
+	res := backupResult{Channel: "email", Job: out.Job, Part: out.Part, Status: out.Status, Unread: out.unread(), Message: out.Message}
 	if !in.Date.IsZero() {
 		t := in.Date.UTC()
 		res.FinishedAt = &t
@@ -318,7 +318,7 @@ func (m *module) backupWebhook(w http.ResponseWriter, r *http.Request) error {
 
 // webhookResult builds the result from a webhook's fields: times, size, and duration when the payload has them.
 func webhookResult(input *backupInput, out backupOutcome, body []byte, now time.Time) backupResult {
-	res := backupResult{Channel: "webhook", Job: out.Job, Part: out.Part, Status: out.Status, Message: out.Message, Raw: string(body)}
+	res := backupResult{Channel: "webhook", Job: out.Job, Part: out.Part, Status: out.Status, Unread: out.unread(), Message: out.Message, Raw: string(body)}
 	if res.Raw == "" {
 		res.Raw = input.get("any")
 	}
@@ -493,7 +493,7 @@ func (m *module) backupFromTrap(ctx context.Context, pkt *gosnmp.SnmpPacket, ip 
 	if mon := bestMonitor(claim); mon != nil {
 		as := func(mon *backupMonitor) backupResult {
 			out := mon.ruleSet("snmp").evaluate(input)
-			res := backupResult{Channel: "snmp", Job: out.Job, Part: mon.trapPart(out.Part, ip), Status: out.Status, Message: out.Message, Raw: raw}
+			res := backupResult{Channel: "snmp", Job: out.Job, Part: mon.trapPart(out.Part, ip), Status: out.Status, Unread: out.unread(), Message: out.Message, Raw: raw}
 			if !relay.At.IsZero() {
 				at := relay.At
 				res.FinishedAt, res.DedupeKey = &at, relay.Key
@@ -525,7 +525,7 @@ func (m *module) backupFromTrap(ctx context.Context, pkt *gosnmp.SnmpPacket, ip 
 	}
 	m.addUnmatched(ctx, backupUnmatched{Channel: "snmp", ClientID: relay.ClientID, DeviceID: relay.DeviceID, Source: key, Sender: ip,
 		Job: out.Job, Status: out.Status, Summary: "Trap " + input.get("trap"), Raw: raw,
-		Result: backupResult{Channel: "snmp", Job: out.Job, Status: out.Status, Message: out.Message}})
+		Result: backupResult{Channel: "snmp", Job: out.Job, Status: out.Status, Unread: out.unread(), Message: out.Message}})
 	return false
 }
 

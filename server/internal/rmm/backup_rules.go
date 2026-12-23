@@ -222,6 +222,9 @@ type backupOutcome struct {
 	Explicit bool `json:"explicit"`
 }
 
+// unread says that no rule recognized the message, so it counts as a warning although it does not say how a backup went.
+func (o *backupOutcome) unread() bool { return o.Status == "warning" && !o.Explicit }
+
 func (rs *backupRuleSet) evaluate(in *backupInput) backupOutcome {
 	out := backupOutcome{Job: rs.job(in), Part: rs.part(in), Message: trimRunes(strings.TrimSpace(firstLine(in.get(rs.MessageField))), 1000)}
 	for _, r := range rs.Only {

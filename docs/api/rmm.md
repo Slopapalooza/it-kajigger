@@ -591,14 +591,22 @@ per name. The presets read:
 | `proxmox_bs` | the kind of task (a sync with its remote) and the job ID by email; the kind of task and the host by webhook |
 | `proxmox_ve` | the node (webhook) |
 | `macrium`, `veeam_agent_windows` | the computer in the subject |
+| `veeam_br` | what follows the name when it holds a number in parentheses: `2019` in "SQL (2019) (3 objects)" (email) |
 | `acronis` | the plan |
-| `sql_server` | the server in the job's email |
+| `datto` | `verification` for a screenshot, `warning` or `missed` for a warning; none for a backup, also when the message about a failed backup mentions a screenshot |
+| `synology` | an integrity check, a version rotation, or a restore that finished; none for a backup and for every message with a problem |
+| `sql_server` | the server and its instance (email; by webhook in `host`) |
 | SNMP (Veeam, generic) | the sender's address, unless `snmp_source` is a single address |
 | webhooks with the sample scripts | `host` |
 | agent, for a monitor without a collecting device | the device |
 
 Where a product's messages name none of these, or its wording is not documented (`synology`, `datto`), `one_per` says
-what needs a monitor of its own. Reports through the API have no part.
+what needs a monitor of its own, or that an alert can stay open longer than the problem: where the wording leaves a
+doubt, the rules keep the alert open. Reports through the API have no part.
+
+Only a message that says how the backup went ends a job's failure. One that no rule recognizes (`otherwise: warning`,
+such as the status `unknown` that the sample scripts send when they cannot read a result) counts as a warning, but a
+failed job stays failed, and its failures in a row go on.
 
 The agent on the collecting device and a script or email that names that device report the same job. The names are
 compared without case and domain, and by the first 15 characters where one is cut there, as Windows does. A result that
