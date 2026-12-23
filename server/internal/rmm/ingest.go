@@ -444,6 +444,7 @@ func (m *module) onEvent(ctx context.Context, c *agentConn, raw []byte) error {
 		state, _ := ev.Data["state"].(string)
 		return m.onAgentCondition(ctx, c.deviceID, id, state, ev.Message)
 	case "isolation_changed":
+		delete(ev.Data, lostAlertWaits) // the server's own mark
 		isolated, _ := ev.Data["isolated"].(bool)
 		source, _ := ev.Data["source"].(string)
 		reason, _ := ev.Data["reason"].(string)

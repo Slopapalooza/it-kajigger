@@ -588,3 +588,20 @@ func TestAntivirusReportOfAnAcceptedComputer(t *testing.T) {
 		}
 	}
 }
+
+// What an agent sends cannot raise the alert that waits for the end of maintenance, or put its data there.
+func TestAnAgentCannotAskForTheLostAlert(t *testing.T) {
+	f := newEnrollFixture(t)
+	dev := f.must("asks", "ASKS-PC", nil)
+	f.joins(dev.Key, false)
+	f.lockDown(dev.DeviceID, true)
+	mustDo(t, f.m.onEvent(f.ctx, f.m.hub.get(dev.DeviceID), []byte(`{"type":"event","kind":"isolation_changed","severity":"warning","message":"Made up",
+		"data":{"isolated":false,"source":"rollback","`+lostAlertWaits+`":true,"other_device_id":1,"other_device_name":{"a":1}}}`)))
+	if a := f.activity(dev.DeviceID, "lockdown.failed"); !says(a, "Made up") {
+		t.Errorf("the event itself: %q", a)
+	}
+	f.m.sweepLockdownLost(f.ctx)
+	if a := f.alerts(dev.DeviceID, lockdownLostKey); a != "" {
+		t.Errorf("an alert with the agent's own words: %q", a)
+	}
+}

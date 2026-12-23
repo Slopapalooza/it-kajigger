@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/jackc/pgx/v5"
@@ -151,6 +152,9 @@ type newComputer struct {
 // name soon after it was connected, it has the machine ID of the known device (sharedID, else ""). The new record is not
 // in lockdown, so technicians are told, on the device that is. At most one alert comes from one new record.
 func (m *module) noteNewBesideLockdown(ctx context.Context, n newComputer, sharedID string) {
+	// There is one chance: the next enrollment is of a known device. It must not depend on who is still connected.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer cancel()
 	if sharedID != "" && m.noteSeparateFromLockdown(ctx, n, sharedID) {
 		return
 	}
@@ -226,7 +230,8 @@ func tellingSerial(s string) string {
 	s = strings.ToLower(strings.TrimSpace(s))
 	switch s {
 	case "to be filled by o.e.m.", "to be filled by oem", "default string", "default", "system serial number", "chassis serial number", "serial number",
-		"not specified", "not applicable", "not available", "unknown", "invalid", "none", "empty", "o.e.m.":
+		"not specified", "none specified", "not applicable", "not available", "not set", "undefined", "unknown", "invalid", "invalid serial", "serialnumber",
+		"none", "empty", "o.e.m.", "0123456789abcdef":
 		return ""
 	}
 	bare := strings.Map(func(r rune) rune {
