@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
@@ -228,9 +229,9 @@ func (m *module) decorateBackupMonitors(ctx context.Context, items []map[string]
 	for _, mon := range mons {
 		byID[mon.ID] = mon
 	}
-	rows, err := m.a.DB.Query(ctx, `select monitor_id, job, status, coalesce(finished_at, received_at) from backup_runs
+	rows, err := m.a.DB.Query(ctx, `select monitor_id, job, coalesce(part, ''), status, coalesce(finished_at, received_at) from backup_runs
 		where monitor_id = any($1) and status <> 'running' and coalesce(finished_at, received_at) > now() - interval '24 days'
-		order by 4, id`, ids)
+		order by 5, id`, ids)
 	if err != nil {
 		return err
 	}
@@ -238,7 +239,7 @@ func (m *module) decorateBackupMonitors(ctx context.Context, items []map[string]
 	for rows.Next() {
 		var id int64
 		var ra backupRunAt
-		if rows.Scan(&id, &ra.Job, &ra.Status, &ra.At) == nil {
+		if rows.Scan(&id, &ra.Job, &ra.Part, &ra.Status, &ra.At) == nil {
 			runs[id] = append(runs[id], ra)
 		}
 	}
@@ -257,6 +258,9 @@ func (m *module) decorateBackupMonitors(ctx context.Context, items []map[string]
 			it["email_address"] = monitorAddress(base, mon.EmailCode)
 		}
 		it["source_name"] = mon.source().Name
+		if len(mon.Rules) > 0 {
+			it["rules"] = mon.Rules // with what the preset adds to them
+		}
 		delete(it, "email_code")
 	}
 	return nil
@@ -264,6 +268,7 @@ func (m *module) decorateBackupMonitors(ctx context.Context, items []map[string]
 
 type backupRunAt struct {
 	Job    string
+	Part   string
 	Status string
 	At     time.Time
 }
@@ -288,12 +293,20 @@ func backupDays(mon *backupMonitor, runs []backupRunAt, now time.Time, n int) []
 		index[out[i].Date] = i
 	}
 	latest := make([]map[string]string, n) // each day's latest result by job
+	jobKey := func(job, part string) string { return strings.ToLower(job + "\x00" + part) }
+	waiting := map[string]bool{} // system databases without a backup, which are no failure
+	for i := range mon.Jobs {
+		if j := &mon.Jobs[i]; mon.neverBackedUp(j) {
+			waiting[jobKey(j.Job, j.Part)] = true
+		}
+	}
 	for _, ra := range runs {
-		if i, ok := index[key(ra.At)]; ok {
+		job := jobKey(stateJob(mon.JobMatch, ra.Job), ra.Part)
+		if i, ok := index[key(ra.At)]; ok && !waiting[job] {
 			if latest[i] == nil {
 				latest[i] = map[string]string{}
 			}
-			latest[i][strings.ToLower(stateJob(mon.JobMatch, ra.Job))] = ra.Status
+			latest[i][job] = ra.Status
 			out[i].Count++
 		}
 	}
@@ -353,7 +366,7 @@ func (m *module) backupMonitorMap(ctx context.Context, id int64) (map[string]any
 	if err != nil {
 		return nil, err
 	}
-	row["jobs"] = mon.jobRows(time.Now())
+	row["jobs"], row["jobs_limit"] = mon.jobRows(time.Now()), maxMonitorJobs
 	return row, nil
 }
 
@@ -387,7 +400,7 @@ func (m *module) backupMonitorRuns(w http.ResponseWriter, r *http.Request) error
 	if err := m.a.DB.QueryRow(r.Context(), "select count(*) from backup_runs where "+cond, args...).Scan(&total); err != nil {
 		return err
 	}
-	items, err := m.a.QueryMaps(r.Context(), `select id, status, channel, job, started_at, finished_at, received_at, size_bytes, duration_seconds,
+	items, err := m.a.QueryMaps(r.Context(), `select id, status, channel, job, coalesce(part, '') as part, started_at, finished_at, received_at, size_bytes, duration_seconds,
 			message, raw <> '' as has_raw from backup_runs where `+cond+` order by coalesce(finished_at, received_at) desc, id desc
 		limit `+strconv.Itoa(httpx.QInt(r, "limit", 50, 1, 500))+" offset "+strconv.Itoa(httpx.QInt(r, "offset", 0, 0, 1<<30)), args...)
 	if err != nil {
@@ -408,7 +421,7 @@ func (m *module) backupMonitorRun(w http.ResponseWriter, r *http.Request) error 
 	if err != nil {
 		return err
 	}
-	row, err := m.a.QueryMap(r.Context(), `select id, status, channel, job, started_at, finished_at, received_at, size_bytes, duration_seconds,
+	row, err := m.a.QueryMap(r.Context(), `select id, status, channel, job, coalesce(part, '') as part, started_at, finished_at, received_at, size_bytes, duration_seconds,
 		message, raw from backup_runs where id = $1 and monitor_id = $2`, run, id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return httpx.NotFound("backup result")
@@ -572,6 +585,7 @@ func (m *module) cleanBackupInput(ctx context.Context, in *backupMonitorInput, c
 		if err := rs.validate(); err != nil {
 			return httpx.BadRequest(ch + " rules: " + err.Error())
 		}
+		in.Rules[ch] = rs.withPreset(src.rules(ch))
 	}
 	if in.Schedule == nil {
 		s := src.Schedule
@@ -745,6 +759,17 @@ func (m *module) updateBackupMonitor(w http.ResponseWriter, r *http.Request) err
 	if err != nil {
 		return err
 	}
+	// Other rules, or other senders of traps, can tell the jobs apart in another way.
+	changed := []string{}
+	before, after := &backupMonitor{Source: cur.Source, Rules: cur.Rules}, &backupMonitor{Source: in.Source, Rules: in.Rules}
+	for _, ch := range []string{"email", "webhook", "snmp"} {
+		if !reflect.DeepEqual(before.ruleSet(ch), after.ruleSet(ch)) || ch == "snmp" && in.SNMPSource != cur.SNMPSource {
+			changed = append(changed, ch)
+		}
+	}
+	if err := forgetBackupParts(ctx, tx, id, changed); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(ctx, `update backup_monitors set name = $2, source = $3, job_match = $4, notes = $5, enabled = $6, email_enabled = $7,
 			email_from = $8, webhook_enabled = $9, snmp_enabled = $10, snmp_source = $11, snmp_community_enc = $12, agent_enabled = $13,
 			agent_device_id = $14, agent_every_minutes = $15, rules = $16, schedule = $17, timezone = $18, alert_failure = $19, alert_warning = $20,
@@ -843,7 +868,7 @@ func (m *module) changeBackupJob(r *http.Request, change func(ctx context.Contex
 	if err != nil {
 		return nil, "", err
 	}
-	if namesOneJob(mon.JobMatch) {
+	if !mon.several() {
 		return nil, "", httpx.BadRequest("this monitor watches one job: change the monitor's own job and schedule")
 	}
 	name, err := change(ctx, tx, mon, jobID)
@@ -886,9 +911,10 @@ func (m *module) updateBackupJob(w http.ResponseWriter, r *http.Request) error {
 		if in.Schedule != nil && mon.Schedule.Type == "failures" {
 			return "", httpx.BadRequest("this monitor expects only problems to be reported, so no result of a job is ever due")
 		}
-		err = tx.QueryRow(ctx, `update backup_monitor_jobs set schedule = $3 where id = $1 and monitor_id = $2 and removed_at is null returning job`,
-			job, mon.ID, in.Schedule).Scan(&name)
-		return name, err
+		var part string
+		err = tx.QueryRow(ctx, `update backup_monitor_jobs set schedule = $3 where id = $1 and monitor_id = $2 and removed_at is null
+			returning job, coalesce(part, '')`, job, mon.ID, in.Schedule).Scan(&name, &part)
+		return backupJobName(name, part), err
 	})
 	if err != nil {
 		return err
@@ -908,9 +934,15 @@ func (m *module) updateBackupJob(w http.ResponseWriter, r *http.Request) error {
 // history, and its next new result brings it back.
 func (m *module) removeBackupJob(w http.ResponseWriter, r *http.Request) error {
 	mon, job, err := m.changeBackupJob(r, func(ctx context.Context, tx pgx.Tx, mon *backupMonitor, job int64) (name string, err error) {
-		err = tx.QueryRow(ctx, `update backup_monitor_jobs set removed_at = $3, schedule = null, consecutive_failures = 0
-			where id = $1 and monitor_id = $2 and removed_at is null returning job`, job, mon.ID, time.Now()).Scan(&name)
-		return name, err
+		var part string
+		if err = tx.QueryRow(ctx, `update backup_monitor_jobs set removed_at = $3, schedule = null, consecutive_failures = 0
+			where id = $1 and monitor_id = $2 and removed_at is null returning job, coalesce(part, '')`, job, mon.ID, time.Now()).Scan(&name, &part); err != nil {
+			return "", err
+		}
+		// Removed jobs are remembered so that their old results do not bring them back, the latest ones of them.
+		_, err = tx.Exec(ctx, `delete from backup_monitor_jobs where id in (select id from backup_monitor_jobs
+			where monitor_id = $1 and removed_at is not null order by removed_at desc offset $2)`, mon.ID, maxMonitorJobs)
+		return backupJobName(name, part), err
 	})
 	if err != nil {
 		return err
@@ -1107,7 +1139,11 @@ func (m *module) backupSetup(reveal bool) httpx.Handler {
 				steps = append(steps, renderStep(st, vals))
 			}
 			sec := map[string]any{"enabled": map[string]bool{"email": mon.EmailEnabled, "webhook": mon.WebhookEnabled, "snmp": mon.SNMPEnabled, "agent": mon.AgentEnabled}[ch],
-				"steps": steps}
+				"steps": steps, "one_per": ""}
+			// The preset's rules cannot tell everything apart; a monitor's own rules may.
+			if mon.Rules[ch] == nil {
+				sec["one_per"] = src.OnePer[ch]
+			}
 			switch ch {
 			case "email":
 				sec["address"], sec["shared"], sec["sender"] = email, shared, mon.EmailFrom
@@ -1250,7 +1286,7 @@ func (m *module) testBackupMonitor(w http.ResponseWriter, r *http.Request) error
 		}
 		in.Channel, in.Text = channel, raw
 	}
-	rs := in.Rules
+	rs := in.Rules.withPreset(mon.source().rules(in.Channel))
 	if rs == nil {
 		rs = mon.ruleSet(in.Channel)
 	}
@@ -1394,6 +1430,10 @@ func (m *module) monitorFromUnmatched(w http.ResponseWriter, r *http.Request) er
 		result.Status = backupStatuses[result.Status]
 		result.Raw = raw
 		if mon, err := m.backupMonitor(ctx, monID); err == nil {
+			// The monitor's rules read the job and its part from now on; the list may have used others.
+			if part, ok := mon.partOfRaw(result.Channel, raw, result.Job); ok && result.Part == "" {
+				result.Part = part
+			}
 			_, _ = m.recordBackupResult(ctx, mon, result)
 		}
 	}

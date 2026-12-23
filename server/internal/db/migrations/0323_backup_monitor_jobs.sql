@@ -1,21 +1,29 @@
 -- The jobs a backup monitor has heard from, each with its own latest state (rmm/backup_state.go): a monitor that takes
--- several jobs is as healthy as its worst one. Results that name no job share one row (job ''), and a monitor that
--- names one job has one row for all of its results.
+-- several jobs is as healthy as its worst one. Results that name no job share one row (job ''). Where a message also
+-- says which task, plan, or computer a result is from, that is the row's part, and two parts of one name are two jobs.
 create table backup_monitor_jobs (
     id                   bigint generated always as identity primary key,
     monitor_id           bigint not null references backup_monitors(id) on delete cascade,
     job                  text not null default '',     -- as its latest result named it; case does not matter
+    part                 text,                         -- what tells jobs with one name apart; null: not known yet, read from
+                                                       -- the job's last result when the next one arrives
+    channel              text not null default '',     -- how the results that named the row arrived
     last_status          text not null check (last_status in ('success', 'warning', 'failed', 'running')),
     last_result_at       timestamptz,
     last_success_at      timestamptz,
     last_message         text not null default '',
     last_size_bytes      bigint,
     consecutive_failures integer not null default 0,
+    untimed              boolean not null default false, -- the latest result is a failure without a time: what the product has
+                                                       -- on record (a database without a backup), not a run that failed
     schedule             jsonb,                        -- when this job's own result is due; null: not checked by itself
     removed_at           timestamptz,                  -- taken out by a technician; its next new result brings it back
     created_at           timestamptz not null default now()
 );
-create unique index backup_monitor_jobs_uq on backup_monitor_jobs (monitor_id, lower(job));
+create unique index backup_monitor_jobs_uq on backup_monitor_jobs (monitor_id, lower(job), lower(coalesce(part, '')));
+
+-- The part of the job a result was from; null for results from before parts were read.
+alter table backup_runs add column part text;
 
 -- Counts the changes to a monitor's jobs, so a health worked out from an older state is not stored.
 alter table backup_monitors add column jobs_rev bigint not null default 0;
@@ -78,8 +86,16 @@ insert into backup_monitor_jobs (monitor_id, job, last_status, last_message)
 select id, last_job, last_status, last_message
 from backup_monitors
 where last_status = 'running' and (btrim(job_match) = '' or strpos(job_match, '*') > 0)
-on conflict (monitor_id, lower(job)) do update set last_status = excluded.last_status, last_message = excluded.last_message
+on conflict (monitor_id, lower(job), lower(coalesce(part, ''))) do update set last_status = excluded.last_status, last_message = excluded.last_message
     where backup_monitor_jobs.last_status <> 'failed';
+
+-- Databases that the SQL Server report lists without a backup.
+update backup_monitor_jobs j set untimed = true
+from backup_monitors m
+where m.id = j.monitor_id and m.source = 'sql_server' and j.last_status = 'failed' and (
+    select r.channel = 'agent' and r.finished_at is null from backup_runs r
+    where r.monitor_id = j.monitor_id and lower(r.job) = lower(j.job) and r.status <> 'running'
+    order by least(coalesce(r.finished_at, r.received_at), r.received_at) desc, r.id desc limit 1);
 
 -- Failures in a row are counted per job: a monitor shows the highest count of its jobs.
 update backup_monitors m set consecutive_failures = j.failures

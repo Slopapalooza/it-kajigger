@@ -719,6 +719,8 @@ func TestBackupHealthOfSeveralJobs(t *testing.T) {
 		{"nothing from any job", daily, 1, []backupMonitorJob{job("Files", "success", 30, 0), job("SQL", "success", 40, 0)}, "missed", "No result in the last 26 hours", true},
 		{"an old failure, and nothing from any job", daily, 1, []backupMonitorJob{job("Files", "success", 30, 0), job("SQL", "failed", 40, 1)}, "failed",
 			"SQL failed; No result in the last 26 hours", true},
+		{"nothing from any job since a failure", daily, 2, []backupMonitorJob{job("Files", "success", 40, 0), job("SQL", "failed", 30, 1)}, "failed",
+			"SQL failed; No result in the last 26 hours", true},
 		{"failures and warnings", daily, 1, []backupMonitorJob{job("Files", "warning", 1, 0), job("Mail", "failed", 9, 1), job("SQL", "failed", 5, 3)}, "failed",
 			"SQL failed (3 failed results in a row); Mail failed; Files finished with warnings", true},
 		{"each job counts its own failures", daily, 2, []backupMonitorJob{job("Files", "failed", 1, 1), job("SQL", "failed", 5, 1)}, "failed", "Files failed; SQL failed", false},

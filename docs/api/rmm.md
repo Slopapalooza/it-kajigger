@@ -578,14 +578,41 @@ A monitor that takes several jobs keeps the latest state of each and is as healt
 counts until that job succeeds, whatever the others report, and failures in a row are counted per job. Its one alert
 stays open while any job has a problem, and a job that joins it is told with an activity, a note on the ticket, and a
 notification. Results that name no job share one state. The monitor's schedule is met by a result of any job; a job is
-missed by itself only when it has a schedule of its own (Jobs, below). A monitor that names one job has one state for
-all of its results.
+missed by itself only when it has a schedule of its own (Jobs, below). When no job reports any more (`missed`) or
+results cannot arrive (`blocked`) while the alert is already open for a failed job, that is told in the same way.
+
+A job is known by its name and its **part**: the task, plan, or computer that the message names, as the rules
+read it (`part_field`, below). Two parts with one name are two jobs, each with its own state, on a monitor for
+every job and on one that names that job. `job_match` compares the name only. Results without a part share one state
+per name. The presets read:
+
+| Source | Part |
+|---|---|
+| `proxmox_bs` | the kind of task (a sync with its remote) and the job ID by email; the kind of task and the host by webhook |
+| `proxmox_ve` | the node (webhook) |
+| `macrium`, `veeam_agent_windows` | the computer in the subject |
+| `acronis` | the plan |
+| `sql_server` | the server in the job's email |
+| `datto` | whether it is a backup or its verification |
+| `synology` | the NAS, where the message names it |
+| SNMP (Veeam, generic) | the sender's address, unless `snmp_source` is a single address |
+| webhooks with the sample scripts | `host` |
+| agent, for a monitor without a collecting device | the device |
+
+Where a product's messages name none of these, `one_per` says what needs a monitor of its own. Reports through the API
+have no part.
+
+A database that SQL Server has no backup of on record ("Database <name>") alerts at once, whatever
+`failures_to_alert` says. The system databases `master`, `model`, and `msdb` are the exception on a monitor that takes
+several jobs: one without any backup in the history is `pending` ("has no backup yet") and does not alert; one that had
+a backup counts like any other database.
 
 ### Sources
 
 `GET /rmm/backup-sources` lists the presets: `key, name, platform, summary, channels, job_label, job_hint, schedule`,
-the rule sets per channel (`email`, `webhook`, `snmp`), `agent_script`/`agent_product`, and `lists_jobs` (the agent's
-script also lists the product's jobs; Veeam Backup & Replication and SQL Server):
+the rule sets per channel (`email`, `webhook`, `snmp`), `agent_script`/`agent_product`, `lists_jobs` (the agent's
+script also lists the product's jobs; Veeam Backup & Replication and SQL Server), and `one_per` (by channel: what needs
+a monitor of its own because the product's messages do not tell it apart; left out when nothing does):
 
 | Key | Product | Channels |
 |---|---|---|
@@ -618,7 +645,8 @@ last_success_at, last_message, last_job, last_size_bytes, consecutive_failures, 
 `days[]` (the last 14 days in the monitor's time zone: `{date, status, count}`, status
 `success|warning|failed|missed|none` from the day's latest result, the worst of them when several jobs reported;
 `missed` when a `days` schedule's result never came). `last_*` describe the latest result of any job, and
-`consecutive_failures` is the highest of its jobs. `GET /rmm/backups/{id}` is one row, with `jobs[]`.
+`consecutive_failures` is the highest of its jobs. `GET /rmm/backups/{id}` is one row, with `jobs[]` and `jobs_limit`
+(the most jobs a monitor keeps).
 
 `POST /rmm/backups` and `PUT /rmm/backups/{id}` ("Manage devices"; a monitor stays with its client) take:
 `client_id*` (create), `name*`, `source*`, `job_match` (the job as the product names it; empty for any job; `*` is a
@@ -645,9 +673,10 @@ Datto and Cove do; a problem clears after `hours` without another), or `{"type":
 `DELETE /rmm/backups/{id}` deletes the monitor and its history and resolves its alert.
 
 **Jobs.** `jobs[]` has the jobs a monitor has heard from (at most 500), those with a problem first: `id, job` (as its
-latest result named it; `""` for results that name no job), `health, health_reason, last_status, last_result_at,
-last_success_at, last_message, last_size_bytes, consecutive_failures, schedule, created_at`. For a monitor that takes
-several jobs ("Manage devices"; 400 for one that names a single job):
+latest result named it; `""` for results that name no job), `part` (`""` for none), `health, health_reason, last_status,
+last_result_at, last_success_at, last_message, last_size_bytes, consecutive_failures, schedule, created_at`. For a
+monitor that takes several jobs, by its job match or because several parts report under one name ("Manage devices"; 400
+for any other):
 
 - `PUT /rmm/backups/{id}/jobs/{job} {schedule}` (`{job}` is the job's `id`) sets when that job's own result is due: a
   `schedule` of type `interval` or `days`, in the monitor's time zone, or `null` for none. Not for a monitor whose own
@@ -656,13 +685,21 @@ several jobs ("Manage devices"; 400 for one that names a single job):
   resolves when no other job has a problem. Its results stay in the history, and its next new result brings it back.
 
 Changing `job_match` drops the jobs it no longer takes; changing the source of a monitor that takes several jobs drops
-them all.
+them all. When a job's next result goes to a more specific monitor, such as a new one that names the job, the job leaves
+the monitor that had it, with an activity (`backup.job_moved`) and a note on that monitor's open ticket. A job that is
+sent to another monitor's own address or URL instead has to be removed from the first one.
 
-`GET /rmm/backups/{id}/runs?status=&limit=&offset=` lists results newest first (`id, status, channel, job, started_at,
-finished_at, received_at, size_bytes, duration_seconds, message, has_raw`); `GET /rmm/backups/{id}/runs/{run}` adds
-`raw`, what arrived (the email, payload, or trap variables). `POST /rmm/backups/{id}/collect` runs the agent's
-collection now. When the monitor watches more than one job, `health_reason` names each job with a problem, the worst
-first (five at most, then how many more), with its result's message (for Veeam, each VM that warned or failed and why).
+At 500 jobs, a new job takes the place of the healthy one that has been quiet the longest. A job with a problem or with
+a schedule of its own is never dropped; when no other is left, the new job is not watched and its result is only in the
+history. `health_reason` names the limit when it is reached and all is well, and an activity (`backup.job_limit`)
+records it once.
+
+`GET /rmm/backups/{id}/runs?status=&limit=&offset=` lists results newest first (`id, status, channel, job, part,
+started_at, finished_at, received_at, size_bytes, duration_seconds, message, has_raw`); `GET
+/rmm/backups/{id}/runs/{run}` adds `raw`, what arrived (the email, payload, or trap variables). `POST
+/rmm/backups/{id}/collect` runs the agent's collection now. When the monitor watches more than one job, `health_reason`
+names each job with a problem, the worst first (five at most, then how many more), with its result's message (for Veeam,
+each VM that warned or failed and why).
 
 `GET /rmm/devices/{id}/backup-jobs?source=` ("View devices") returns the jobs a device's backup product has, for a
 source with `lists_jobs`: `device_id, device_name, online, source, jobs[] {name, type, scheduled}, collected_at`
@@ -671,22 +708,26 @@ time it was asked brought no list). `POST /rmm/devices/{id}/backup-jobs {source}
 now: it runs the source's script with its results set aside (job source `system`, `source_ref` `backup-list:<source>`;
 one at a time; it waits up to 15 minutes for an offline device) and returns the same. `POST /rmm/backups/{id}/webhook/rotate` replaces the webhook URL (the old one stops working). `POST /rmm/backups/{id}/email/rotate` replaces the monitor's email address (mail to the old one goes to Unmatched).
 
-`GET /rmm/backups/{id}/setup` returns, per channel the source supports, `enabled` and `steps[] {title, text, code,
-lang, file}` with this monitor's address, URL, job, and file names filled into the sample scripts, plus `email
-{address, shared, sender}`, `webhook {url}`, `snmp {listening, host, port, community, source, relay}`, `agent {script,
-device_id, every_minutes}`, and `job_missing`. With a relay, `host` and `port` are the relay device's first IPv4
-address (private ones first) and the monitor's relay port, and `relay` is `{device_id, device_name, agent_version,
-online, addresses[], desired {ports, allow}, sent_at, unsupported_version, state, state_at, traps, last_trap_at,
-last_trap_from}`: `state` is the agent's last report (`docs/agent-protocol.md` section 12), `unsupported_version` the
-version of an agent that connected without the relay (older than 0.1.19), and `traps` the number it forwarded. The webhook URL and community string are masked; `POST
-/rmm/backups/{id}/setup/reveal` shows them and is audited.
+`GET /rmm/backups/{id}/setup` returns, per channel the source supports, `enabled`, `one_per` (`""` for a monitor with
+rules of its own), and `steps[] {title, text, code, lang, file}` with this monitor's address, URL, job, and file names
+filled into the sample scripts, plus `email {address, shared, sender}`, `webhook {url}`, `snmp {listening, host, port,
+community, source, relay}`, `agent {script, device_id, every_minutes}`, and `job_missing`. With a relay, `host` and
+`port` are the relay device's first IPv4 address (private ones first) and the monitor's relay port, and `relay` is
+`{device_id, device_name, agent_version, online, addresses[], desired {ports, allow}, sent_at, unsupported_version,
+state, state_at, traps, last_trap_at, last_trap_from}`: `state` is the agent's last report (`docs/agent-protocol.md`
+section 12), `unsupported_version` the version of an agent that connected without the relay (older than 0.1.19), and
+`traps` the number it forwarded. The webhook URL and community string are masked; `POST /rmm/backups/{id}/setup/reveal`
+shows them and is audited.
 
 ### Rules
 
 A rule set per channel: `only[]` (every rule must match, or the message is skipped: other notifications on the same
 channel), then `failure[]`, `warning[]`, `running[]`, `success[]` (the first list with a matching rule gives the
 status), `otherwise` (`warning`, `failed`, or `ignore`), `job_field` and `job_pattern` (group 1, or the whole match, is
-the job), `message_field`. A rule is `{field, op, value}`; ops `contains`, `not_contains`, `equals`, `matches` (a
+the job), `part_field` and `part_pattern` (what tells jobs with one name apart: all groups, or the whole match; a comma
+joins fields that all count, as in `fields.type, fields.hostname`; leave out anything that changes with each run),
+`message_field`. Rules that leave `part_field` out take the source's when they read the job as the source does; `""`
+means none. A rule is `{field, op, value}`; ops `contains`, `not_contains`, `equals`, `matches` (a
 regular expression, case-insensitive, multi-line), `present`, `absent`. A field may list several, `a|b`: the first set.
 
 Fields: email `subject, body, from, from_name, to, any`; webhook `body` (as received), every JSON key (nested keys
@@ -696,7 +737,7 @@ each variable by its OID (no leading dot), and `varbinds`. `any` is all of the t
 
 `POST /rmm/backups/{id}/test {channel, rules?, job_match?, text | subject, from, body, content_type, address, run_id}`
 tries rules (the monitor's, or edited ones) on a sample or on a stored result (`run_id`); `POST /rmm/backup-rules/test
-{source, channel, ...}` does the same before a monitor exists. Both return `{outcome {status, ignored, reason, job,
+{source, channel, ...}` does the same before a monitor exists. Both return `{outcome {status, ignored, reason, job, part,
 message, explicit}, fields[], job_matches, note}`. For email, `text` is the message with its headers, a blank line,
 and the body.
 
@@ -710,15 +751,16 @@ monitors (`{severity, failures_to_alert (1-20), alert_warning, notify, create_ti
 in, existing monitors keep their own); GET adds `company_timezone`, and PUT changes only the fields it sends. Envelope recipients (`Delivered-To`,
 `X-Original-To`) count, so Bcc and forwarding work. Without the tag, a message from a monitor's `email_from` is taken
 when the monitor's rules recognize it (a rule, not `otherwise`, gave the status) and its job matches; the most
-specific monitor wins. A message to the shared address that no monitor claims goes to Unmatched, and so does one for a
+specific monitor wins (one that names the job before one with `*`, and that before one for every job). A message to the
+shared address that no monitor claims goes to Unmatched, and so does one for a
 job its monitor does not watch. Anything else becomes a ticket as usual.
 
-**Webhook.** `GET, POST, or PUT /api/v1/public/backup-hooks/{token}` (no sign-in; the token is the monitor's, sealed
-at rest; 120 calls a minute). The body may be JSON (read leniently: raw control characters are tolerated), a form, or
-text; query parameters count too. Read: `status`, `job`, `message`, `started_at` and `finished_at` (RFC 3339, Unix
-seconds, or `/Date(ms)/`; `timestamp` counts as the finish), `size_bytes`, `duration_seconds`. Replies `202 {ok,
-status, job, duplicate}`, or `200 {ok, ignored, reason}` when the rules skip it or the job is another one's. A result
-with a finish time is stored once.
+**Webhook.** `GET, POST, or PUT /api/v1/public/backup-hooks/{token}` (no sign-in; the token is the monitor's, sealed at
+rest; 120 calls a minute). The body may be JSON (read leniently: raw control characters are tolerated), a form, or text;
+query parameters count too. Read: `status`, `job`, `host` (the computer, when several report to one URL), `message`,
+`started_at` and `finished_at` (RFC 3339, Unix seconds, or `/Date(ms)/`; `timestamp` counts as the finish),
+`size_bytes`, `duration_seconds`. Replies `202 {ok, status, job, duplicate}`, or `200 {ok, ignored, reason}` when the
+rules skip it or the job is another one's. A result with a finish time is stored once per job and part.
 
 **SNMP traps.** Two ways in. Through a relay (`snmp_relay_device_id`): the agent on a device in the client's network
 listens on `snmp_relay_port` and forwards each trap over its own connection (agent 0.1.19 and later;

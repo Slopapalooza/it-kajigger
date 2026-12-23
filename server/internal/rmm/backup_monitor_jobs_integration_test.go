@@ -225,7 +225,7 @@ func TestBackupJobsWithoutATime(t *testing.T) {
 	time.Sleep(5 * time.Millisecond)
 	l.report("SQL Server", "Database Stock", "success", 0)
 	l.report("SQL Server", "Database Sales", "failed", 0)
-	l.expect("Sales was never backed up", id, "failed", true, "Database Sales failed")
+	l.expect("Sales was never backed up", id, "failed", true, "Database Sales has no backup")
 	time.Sleep(5 * time.Millisecond)
 	l.report("SQL Server", "Database Sales", "success", 0)
 	l.expect("Sales was backed up", id, "ok", false, "")
@@ -445,7 +445,7 @@ func TestBackupJobsRepeatedReport(t *testing.T) {
 	l.m.refreshBackupMonitor(l.ctx, id, true)
 	l.expect("no state for Sales", id, "ok", false, "succeeded")
 	l.report("SQL Server", "Database Sales", "failed", 0)
-	l.expect("reported again", id, "failed", true, "Database Sales failed")
+	l.expect("reported again", id, "failed", true, "Database Sales has no backup")
 	if n := l.jobs(id)["Database Sales"]["consecutive_failures"]; n != 1.0 {
 		t.Errorf("failures in a row: %v", n)
 	}
@@ -485,6 +485,7 @@ func TestBackupJobsUpgrade(t *testing.T) {
 	}
 	run(`drop table backup_monitor_jobs`)
 	run(`alter table backup_monitors drop column jobs_rev`)
+	run(`alter table backup_runs drop column part`)
 	monitor := func(match, status, job, ago string, failures int, extra string) (id int64) {
 		t.Helper()
 		mustDo(t, tx.QueryRow(l.ctx, `insert into backup_monitors(client_id, name, source, job_match, email_code, agent_enabled, agent_device_id,
@@ -527,6 +528,13 @@ func TestBackupJobsUpgrade(t *testing.T) {
 	started := monitor("", "running", "A", "26 hours", 0, "")
 	result(started, "A", "success", "26 hours")
 	purged := monitor("", "success", "Old", "500 days", 0, "")
+	databases := monitor("", "success", "Database Sales", "3 hours", 0, "")
+	run(`update backup_monitors set source = 'sql_server' where id = $1`, databases)
+	result(databases, "Database Sales", "success", "3 hours")
+	result(databases, "Database Stock", "failed", "3 days")
+	for _, db := range []string{"master", "msdb"} {
+		run(`insert into backup_runs(monitor_id, status, channel, job, received_at) values($1, 'failed', 'agent', $2, now() - interval '2 days')`, databases, "Database "+db)
+	}
 	fresh := monitor("", "", "", "0", 0, "")
 	run(`update backup_monitors set last_result_at = null, last_success_at = null where id = $1`, fresh)
 
@@ -562,6 +570,7 @@ func TestBackupJobsUpgrade(t *testing.T) {
 		{"started", started, []state{{"A", "running", 0}}},
 		{"results already deleted", purged, []state{{"Old", "success", 0}}},
 		{"no result yet", fresh, nil},
+		{"databases", databases, []state{{"Database Sales", "success", 0}, {"Database Stock", "failed", 1}, {"Database master", "failed", 1}, {"Database msdb", "failed", 1}}},
 	} {
 		got := jobs(c.id)
 		ok := len(got) == len(c.want)
@@ -571,5 +580,12 @@ func TestBackupJobsUpgrade(t *testing.T) {
 		if !ok {
 			t.Errorf("%s: %v, want %v", c.what, got, c.want)
 		}
+	}
+	// Failures without a time are what SQL Server has on record; which part a job is, its next result finds out.
+	var untimed []string
+	var known int
+	mustDo(t, tx.QueryRow(l.ctx, `select array_agg(job order by job) filter (where untimed), count(part) from backup_monitor_jobs where monitor_id = $1`, databases).Scan(&untimed, &known))
+	if !slices.Equal(untimed, []string{"Database master", "Database msdb"}) || known != 0 {
+		t.Errorf("without a time: %q; parts known: %d", untimed, known)
 	}
 }

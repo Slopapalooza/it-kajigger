@@ -172,15 +172,22 @@ type backupMonitor struct {
 	CreatedAt         time.Time
 }
 
-const backupMonitorCols = `id, client_id, name, source, job_match, enabled, email_enabled, email_code, email_from, webhook_enabled,
+// backupMonitorCols reads a monitor with its jobs, and backupMatchCols without them, for finding the monitor a message
+// belongs to.
+const (
+	backupMonitorCols = backupMatchBase + `(select json_agg(x) from (select j.id, j.job, coalesce(j.part, '') as part, j.last_status, j.last_result_at,
+			j.last_success_at, j.last_message, j.last_size_bytes, j.consecutive_failures, j.untimed, j.schedule, j.created_at
+		from backup_monitor_jobs j where j.monitor_id = backup_monitors.id and j.removed_at is null order by lower(j.job), lower(j.part)) x) as job_states`
+	backupMatchCols = backupMatchBase + `null::json as job_states`
+)
+
+const backupMatchBase = `id, client_id, name, source, job_match, enabled, email_enabled, email_code, email_from, webhook_enabled,
 	snmp_enabled, snmp_source, snmp_community_enc, snmp_relay_device_id, snmp_relay_port, agent_enabled, agent_device_id,
 	agent_every_minutes, rules, schedule, timezone, alert_failure, alert_warning, alert_missed, failures_to_alert, severity, notify, create_ticket, health, health_reason,
 	last_result_at, jobs_rev, created_at,
-	(select json_agg(x) from (select j.id, j.job, j.last_status, j.last_result_at, j.last_success_at, j.last_message, j.last_size_bytes,
-			j.consecutive_failures, j.schedule, j.created_at
-		from backup_monitor_jobs j where j.monitor_id = backup_monitors.id and j.removed_at is null order by lower(j.job)) x) as job_states,
 	(select row_to_json(x) from (select coalesce(d.display_name, d.hostname) as name, d.online, d.last_seen_at, r.unsupported_version, r.state
-		from devices d left join snmp_relays r on r.device_id = d.id where d.id = backup_monitors.snmp_relay_device_id) x) as relay_info`
+		from devices d left join snmp_relays r on r.device_id = d.id where d.id = backup_monitors.snmp_relay_device_id) x) as relay_info,
+	`
 
 func scanBackupMonitor(row pgx.Row) (*backupMonitor, error) {
 	var mon backupMonitor
@@ -190,7 +197,7 @@ func scanBackupMonitor(row pgx.Row) (*backupMonitor, error) {
 		&mon.SNMPRelayPort, &mon.AgentEnabled,
 		&mon.AgentDeviceID, &mon.AgentEvery, &rules, &sched, &mon.Timezone, &mon.AlertFailure, &mon.AlertWarning, &mon.AlertMissed,
 		&mon.FailuresToAlert, &mon.Severity, &mon.Notify, &mon.CreateTicket, &mon.Health, &mon.HealthReason,
-		&mon.LastResultAt, &mon.JobsRev, &mon.CreatedAt, &jobs, &relay)
+		&mon.LastResultAt, &mon.JobsRev, &mon.CreatedAt, &relay, &jobs)
 	if err != nil {
 		return nil, err
 	}
@@ -201,6 +208,9 @@ func scanBackupMonitor(row pgx.Row) (*backupMonitor, error) {
 	}
 	if len(rules) > 0 {
 		_ = json.Unmarshal(rules, &mon.Rules)
+		for channel, rs := range mon.Rules {
+			mon.Rules[channel] = rs.withPreset(mon.source().rules(channel))
+		}
 	}
 	_ = json.Unmarshal(sched, &mon.Schedule)
 	if len(relay) > 0 {
@@ -211,7 +221,16 @@ func scanBackupMonitor(row pgx.Row) (*backupMonitor, error) {
 }
 
 func (m *module) backupMonitors(ctx context.Context, where string, args ...any) ([]*backupMonitor, error) {
-	rows, err := m.a.DB.Query(ctx, `select `+backupMonitorCols+` from backup_monitors where `+where+` order by id`, args...)
+	return m.backupMonitorRows(ctx, backupMonitorCols, where, args...)
+}
+
+// backupMatches is backupMonitors without the monitors' jobs, for messages that many monitors could claim.
+func (m *module) backupMatches(ctx context.Context, where string, args ...any) ([]*backupMonitor, error) {
+	return m.backupMonitorRows(ctx, backupMatchCols, where, args...)
+}
+
+func (m *module) backupMonitorRows(ctx context.Context, cols, where string, args ...any) ([]*backupMonitor, error) {
+	rows, err := m.a.DB.Query(ctx, `select `+cols+` from backup_monitors where `+where+` order by id`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -306,6 +325,7 @@ func (mon *backupMonitor) quietHours() float64 {
 type backupResult struct {
 	Channel         string     `json:"channel"`
 	Job             string     `json:"job"`
+	Part            string     `json:"part,omitempty"` // what tells the job apart from others with its name
 	Status          string     `json:"status"`
 	Message         string     `json:"message"`
 	StartedAt       *time.Time `json:"started_at"`
@@ -336,6 +356,7 @@ func (m *module) recordBackupResult(ctx context.Context, mon *backupMonitor, res
 		at = now
 	}
 	res.Job, res.Message = trimRunes(strings.TrimSpace(res.Job), 200), trimRunes(strings.TrimSpace(res.Message), 1000)
+	res.Part = trimRunes(strings.TrimSpace(res.Part), 200)
 	var dedupe *string
 	if res.DedupeKey != "" {
 		k := trimRunes(res.DedupeKey, 400)
@@ -354,9 +375,12 @@ func (m *module) recordBackupResult(ctx context.Context, mon *backupMonitor, res
 		Scan(&match, &latest.Job, &latest.Status, &latest.ResultAt, &latest.SuccessAt, &latest.Message, &latest.SizeBytes); err != nil {
 		return false, err
 	}
-	job := stateJob(match, res.Job)
+	key, err := findBackupJob(ctx, tx, mon, match, &res)
+	if err != nil {
+		return false, err
+	}
 	duplicate := func() (bool, error) {
-		added, err := knowBackupJob(ctx, tx, mon.ID, match, job)
+		added, err := knowBackupJob(ctx, tx, mon.ID, match, key, &res)
 		if err != nil || !added {
 			return false, err
 		}
@@ -387,17 +411,18 @@ func (m *module) recordBackupResult(ctx context.Context, mon *backupMonitor, res
 	}
 	var runID int64
 	err = tx.QueryRow(ctx, `insert into backup_runs(monitor_id, status, channel, job, started_at, finished_at, size_bytes, duration_seconds,
-			message, raw, dedupe_key)
-		values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) on conflict (monitor_id, dedupe_key) do nothing returning id`,
+			message, raw, dedupe_key, part)
+		values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) on conflict (monitor_id, dedupe_key) do nothing returning id`,
 		mon.ID, res.Status, res.Channel, res.Job, res.StartedAt, res.FinishedAt, res.SizeBytes, res.DurationSeconds, res.Message,
-		trimRunes(res.Raw, 20000), dedupe).Scan(&runID)
+		trimRunes(res.Raw, 20000), dedupe, key.Part).Scan(&runID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return duplicate()
 	}
 	if err != nil {
 		return false, err
 	}
-	if err := recordBackupJob(ctx, tx, mon.ID, job, &res, at); err != nil {
+	full, err := recordBackupJob(ctx, tx, mon.ID, key, &res, at)
+	if err != nil {
 		return false, err
 	}
 	// The monitor's own row shows the latest result of any job.
@@ -412,6 +437,11 @@ func (m *module) recordBackupResult(ctx context.Context, mon *backupMonitor, res
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return false, err
+	}
+	if full {
+		m.a.LogActivity(ctx, app.Activity{ClientID: mon.ClientID, Kind: "backup.job_limit", Severity: "warning",
+			Message: fmt.Sprintf("Backup monitor %s now has %d jobs, the most it keeps: each new job takes the place of a healthy one", mon.Name, maxMonitorJobs),
+			Data:    map[string]any{"backup_monitor_id": mon.ID}})
 	}
 	m.refreshBackupMonitor(ctx, mon.ID, false)
 	return true, nil
@@ -519,18 +549,17 @@ func (m *module) backupAlert(ctx context.Context, mon *backupMonitor, alerting [
 		severity = "minor"
 	}
 	title := backupTitle(alerting[0].Health, mon.Name)
-	about := map[string]any{"backup_monitor_id": mon.ID, "health": alerting[0].Health}
-	if !namesOneJob(mon.JobMatch) {
-		// The jobs the alert is about, so a job that joins them is told as well.
-		jobs := []string{}
-		for _, v := range alerting {
-			if v.Job != nil {
-				jobs = append(jobs, v.Job.Job)
-			}
+	// What the alert is about, so that a problem that joins it is told as well: the jobs, and whether the results of all
+	// of them are missed or blocked.
+	jobs, results := []int64{}, ""
+	for _, v := range alerting {
+		if v.Job != nil {
+			jobs = append(jobs, v.Job.ID)
+		} else {
+			results = v.Health
 		}
-		about["jobs"] = jobs
 	}
-	data, _ := json.Marshal(about)
+	data, _ := json.Marshal(map[string]any{"backup_monitor_id": mon.ID, "health": alerting[0].Health, "jobs": jobs, "results": results})
 	var id int64
 	err := m.a.DB.QueryRow(ctx, `insert into alerts(device_id, client_id, condition_key, kind, severity, title, message, data)
 		values(null, $1, $2, 'backup', $3, $4, $5, $6::text::jsonb)
@@ -539,13 +568,15 @@ func (m *module) backupAlert(ctx context.Context, mon *backupMonitor, alerting [
 	if errors.Is(err, pgx.ErrNoRows) {
 		// Already open: keep it current.
 		var ticketID *int64
-		var before []byte
-		if err := m.a.DB.QueryRow(ctx, `with open as (select id, data -> 'jobs' as jobs from alerts
-				where client_id = $1 and condition_key = $2 and device_id is null and status <> 'resolved' for update)
+		var known []byte
+		var silent bool
+		if err := m.a.DB.QueryRow(ctx, `with open as (select id, data -> 'jobs' as jobs,
+					coalesce(data ->> 'results', case when data ->> 'health' in ('missed', 'blocked') then 'missed' else '' end) <> '' as silent
+				from alerts where client_id = $1 and condition_key = $2 and device_id is null and status <> 'resolved' for update)
 			update alerts a set title = $3, message = $4, severity = $5, data = a.data || $6::text::jsonb
-			from open where a.id = open.id returning a.id, a.ticket_id, open.jobs`,
-			mon.ClientID, key, title, reason, severity, string(data)).Scan(&id, &ticketID, &before); err == nil {
-			m.backupAlertJoined(ctx, mon, alerting, before, id, ticketID, severity)
+			from open where a.id = open.id returning a.id, a.ticket_id, open.jobs, open.silent`,
+			mon.ClientID, key, title, reason, severity, string(data)).Scan(&id, &ticketID, &known, &silent); err == nil {
+			m.backupAlertJoined(ctx, mon, alerting, known, silent, id, ticketID, severity)
 		}
 		return
 	}
@@ -570,16 +601,23 @@ func (m *module) backupAlert(ctx context.Context, mon *backupMonitor, alerting [
 	}
 }
 
-// backupAlertJoined tells about jobs that joined an open alert, which until then was about other jobs of the monitor:
-// in the activity feed, on the ticket, and as a notification. before is the list of jobs the alert was about; an
-// alert without one (from an earlier version, or about a monitor's one job) tells nothing.
-func (m *module) backupAlertJoined(ctx context.Context, mon *backupMonitor, alerting []backupVerdict, before []byte, alertID int64, ticketID *int64, severity string) {
-	var known []string
-	if namesOneJob(mon.JobMatch) || json.Unmarshal(before, &known) != nil || known == nil {
+// backupAlertJoined tells about problems that joined an open alert, which until then was about others of the monitor:
+// a job, or that no job reports any more. It tells in the activity feed, on the ticket, and as a notification. jobs is
+// the list of the jobs the alert was about (none in an alert from an earlier version, which tells of no job), and
+// silent whether it was about missing results already. A monitor with one job has one problem at a time.
+func (m *module) backupAlertJoined(ctx context.Context, mon *backupMonitor, alerting []backupVerdict, jobs []byte, silent bool, alertID int64, ticketID *int64, severity string) {
+	if len(mon.Jobs) < 2 {
 		return
 	}
+	var known []int64
+	if json.Unmarshal(jobs, &known) != nil {
+		known = nil
+	}
 	joined := slices.DeleteFunc(slices.Clone(alerting), func(v backupVerdict) bool {
-		return v.Job == nil || slices.ContainsFunc(known, func(job string) bool { return strings.EqualFold(job, v.Job.Job) })
+		if v.Job == nil {
+			return silent
+		}
+		return known == nil || slices.Contains(known, v.Job.ID)
 	})
 	if len(joined) == 0 {
 		return
@@ -612,6 +650,12 @@ func claimClients(list []*backupMonitor) int {
 func bestMonitor(list []*backupMonitor) *backupMonitor {
 	var best *backupMonitor
 	for _, mon := range list {
+		if best != nil && namesOneJob(mon.JobMatch) != namesOneJob(best.JobMatch) {
+			if namesOneJob(mon.JobMatch) {
+				best = mon
+			}
+			continue
+		}
 		if best == nil || len(strings.TrimSpace(mon.JobMatch)) > len(strings.TrimSpace(best.JobMatch)) {
 			best = mon
 		}
@@ -890,11 +934,11 @@ func (m *module) backupFromDevice(ctx context.Context, deviceID int64, rep backu
 		return err
 	}
 	var clientID int64
-	var host string
-	if err := m.a.DB.QueryRow(ctx, `select client_id, coalesce(display_name, hostname) from devices where id = $1`, deviceID).Scan(&clientID, &host); err != nil {
+	var host, computer string
+	if err := m.a.DB.QueryRow(ctx, `select client_id, coalesce(display_name, hostname), hostname from devices where id = $1`, deviceID).Scan(&clientID, &host, &computer); err != nil {
 		return err
 	}
-	mons, err := m.backupMonitors(ctx, `client_id = $1 and agent_enabled and (agent_device_id = $2 or (agent_device_id is null and
+	mons, err := m.backupMatches(ctx, `client_id = $1 and agent_enabled and (agent_device_id = $2 or (agent_device_id is null and
 		exists (select 1 from backup_monitor_devices d where d.monitor_id = backup_monitors.id and d.device_id = $2)))`, clientID, deviceID)
 	if err != nil {
 		return err
@@ -911,8 +955,19 @@ func (m *module) backupFromDevice(ctx context.Context, deviceID int64, rep backu
 	}
 	res := rep.result(channel, deviceID)
 	if mon := bestMonitor(claim); mon != nil {
-		_, err := m.recordBackupResult(ctx, mon, res)
-		return err
+		// A monitor without a collecting device hears from each device linked to it, so the device is part of the job.
+		as := func(mon *backupMonitor) backupResult {
+			r := res
+			if mon.AgentDeviceID == nil {
+				r.Part = computer
+			}
+			return r
+		}
+		if _, err := m.recordBackupResult(ctx, mon, as(mon)); err != nil {
+			return err
+		}
+		m.jobGoesTo(ctx, mon, claim, as)
+		return nil
 	}
 	source := ""
 	if s := sourceForProduct(rep.Product); s != nil {
