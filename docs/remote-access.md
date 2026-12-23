@@ -1032,6 +1032,52 @@ Decisions:
 Rolling back: client 0108-0120 and server 0029-0033 change no stored data except that hbbs deletes registrations
 that never came back; going back is a release or image swap.
 
+## Clipboard and registrations (2026-12-22)
+
+### The clipboard belongs to the session in front
+
+With several sessions open, the viewer shares the technician's clipboard only with the session whose window is in front
+(client patches 0121-0123, release 1.5.3-itkj.14). Only that session can change it, up to ten seconds after its window
+went behind another program. A copy made in a session's window stays with that session.
+
+A copy made in another program, such as a password manager, goes to each session the technician brings to the front
+while it is on the clipboard. **That includes a session they only pass through:** when the viewer comes up with one tab
+and the technician then selects another, both devices get the copy. To give a password to one device only, select its
+session first, then copy the password and go straight back; copy something else before going to another session.
+
+After you close a session you worked in, copy again to paste the same thing in another one. The viewer option "Sync
+clipboard between sessions" (off by default) also passes on what was copied in another session, except files.
+
+A paste of files that is running goes on when something else is copied. It takes only files that have not changed since
+they were copied.
+
+The rules are in the viewer, so they work with every module. The module's part of 0123 matters only for files copied on
+the device.
+
+### Registrations when many arrive at once
+
+Server patches 0034-0037 keep registered devices reachable, and let them change their address, while very many
+registrations arrive. hbbs keeps the registered IDs in memory, writes to its database in a task of its own, and tries a
+write again that failed. A new registration is kept only when its device is heard from again within a day. Nothing to
+configure, and nothing changes for modules and viewers. See `remote/server/README.md`.
+
+### Lab checks still to run
+
+- Two devices, as two tabs and as two windows: text, pictures, formatted text, and files both ways; nothing arrives at
+  the session behind; a copy made there does not reach the technician's clipboard.
+- Paste at once after going from another program to a session: the new text, not the older one.
+- A paste of more than 1 GB, and one with a question left open on the device, while other files are copied for the
+  second device: both finish.
+- A session closed after it was used, and one that was only passed through; a tab dragged into its own window; the
+  network lost and back.
+- "Sync clipboard between sessions" on, then off; a policy without the clipboard for one of the two devices.
+- hbbs on Linux: a registered device under very many registrations; `docker stop` right after a registration; a full
+  data folder; a new module left running for more than 25 hours, also with a changed address.
+
+### Rolling back
+
+The patches change no stored data. Going back is a release or image swap; server 0033 reads the database as it is.
+
 ## Rolling back
 
 Roll back in the reverse order of the upgrade (rendezvous and relay, then the module and viewer release, then
@@ -1040,8 +1086,9 @@ needed. Rendezvous images: **0028** (server patches 0001-0028: hbbs follows the 
 0001-0027 is an image swap, but then set `ITKJ_SERVER_URL` to the https address yourself if the server has HTTPS
 only on), **P3** (0001-0027; going back to 0001-0026 is an image swap with no setting change), **P2** (0001-0023), **P1** (0001-0014), **0005** (0001-0005). Client releases: **itkj.6** (client patches
 0001-0027), **itkj.7** (0001-0076), **itkj.8** (0001-0099, review pass 3), **itkj.9** (0001-0100), **itkj.10**
-(0001-0104, the lab run's fixes), and **itkj.11** (0001-0106: reconnecting after a drop, device names in titles;
-going back to itkj.10 needs no server change, its viewer just gives up sooner and shows IDs). What works together:
+(0001-0104, the lab run's fixes), **itkj.11** (0001-0106: reconnecting after a drop, device names in titles;
+going back to itkj.10 needs no server change, its viewer just gives up sooner and shows IDs), **itkj.12** (0001-0107),
+**itkj.13** (0001-0120), and **itkj.14** (0001-0123: the clipboard of the session in front). What works together:
 
 | Client | 0005 | P1 | P2, P3 | `ITKJ_REQUIRE_KEY_EXCHANGE=1` | `ITKJ_RELAY_REQUIRE_TICKET=1` |
 |---|---|---|---|---|---|
