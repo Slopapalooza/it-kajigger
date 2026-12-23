@@ -240,6 +240,9 @@ pub struct State {
     pub server_addresses: Vec<String>,
     /// The addresses the server last said it has. They count while the server's name cannot be looked up.
     pub told_addresses: Vec<String>,
+    /// Where the server last proved to be the server (see [`Manager::server_answered_at`]); empty when that was before
+    /// the isolation. It stays allowed until the server does so at another address, whatever lookups and the server say.
+    pub used_address: String,
     /// The agent isolated itself and the server has not confirmed it yet.
     pub awaiting_server: bool,
     /// The policy switches the current rules were built with.
@@ -262,6 +265,8 @@ struct Targets {
     addresses: Vec<String>,
     /// The server's addresses; empty when the server cannot be resolved.
     server_ips: Vec<IpAddr>,
+    /// The address in use, which may not be among them.
+    used: Option<IpAddr>,
     /// The addresses each allow-list host name stands for now.
     hosts: BTreeMap<String, Vec<String>>,
     /// The allow-list entries left out.
@@ -323,6 +328,15 @@ fn is_other_computer(ip: &IpAddr) -> bool {
             !(v6.is_unspecified() || v6.is_loopback() || link_local || v6.is_multicast())
                 && v6.to_ipv4_mapped().is_none()
         }
+    }
+}
+
+/// Whether the address means another computer in another network: private IPv4 ranges, the range shared by carriers and
+/// overlay networks (100.64.0.0/10), and unique local or site-local IPv6 addresses.
+fn is_private(ip: &IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_private() || (v4.octets()[0] == 100 && v4.octets()[1] & 0xc0 == 64),
+        IpAddr::V6(v6) => v6.segments()[0] & 0xfe00 == 0xfc00 || v6.segments()[0] & 0xffc0 == 0xfec0,
     }
 }
 
@@ -388,6 +402,8 @@ pub struct Manager {
     ignored: Mutex<Option<String>>,
     /// The last `startup` finished an interrupted release rather than undoing an interrupted attempt.
     finished_release: AtomicBool,
+    /// The server's end of the connection that is up now, once the server has proved to be the server on it.
+    server_at: Mutex<Option<IpAddr>>,
 }
 
 /// What `refresh` and `startup` found and did when the firewall held nothing of a lockdown the agent records.
@@ -429,6 +445,7 @@ impl Manager {
             gone: Mutex::new(None),
             ignored: Mutex::new(None),
             finished_release: AtomicBool::new(false),
+            server_at: Mutex::new(None),
         }
     }
 
@@ -460,13 +477,14 @@ impl Manager {
     }
 
     /// Where to reach the server while the machine is isolated, without looking its name up: DNS may be blocked, by the
-    /// lockdown itself for one. The addresses the agent found come first, then those the server told it. Empty when
-    /// the machine is not isolated.
+    /// lockdown itself for one. The address used last comes first, then those the agent found, then those the server
+    /// told it. Empty when the machine is not isolated.
     pub fn server_addresses(&self) -> Vec<IpAddr> {
         let state = self.state();
         let mut out: Vec<IpAddr> = Vec::new();
         if state.isolated {
-            for a in state.server_addresses.iter().chain(&state.told_addresses) {
+            let used = std::iter::once(&state.used_address);
+            for a in used.chain(&state.server_addresses).chain(&state.told_addresses) {
                 match a.parse() {
                     Ok(ip) if !out.contains(&ip) => out.push(ip),
                     _ => {}
@@ -476,20 +494,64 @@ impl Manager {
         out
     }
 
+    /// Notes where the server is: the other end of a connection on which it proved to be the server, with its
+    /// certificate (over https) and its welcome. True when that is news to an isolated machine; a [`Manager::refresh`]
+    /// then closes the address used before, unless something else still allows it.
+    pub fn server_answered_at(&self, address: IpAddr) -> bool {
+        *self.server_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(address);
+        let used = address.to_string();
+        let state = self.state();
+        if !state.isolated || state.used_address == used || !is_other_computer(&address) {
+            return false;
+        }
+        let kept = self.update_state(|s| {
+            if s.isolated {
+                s.used_address = used;
+            }
+        });
+        if let Err(e) = &kept {
+            log::warn!(target: "lockdown", "{e}");
+        }
+        kept.is_ok()
+    }
+
+    /// The connection has ended. An isolated machine keeps the address; the next one starts without it.
+    pub fn server_gone(&self) {
+        *self.server_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// The server's end of the connection that is up now.
+    pub fn server_at(&self) -> Option<IpAddr> {
+        *self.server_at.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Keeps the addresses the server says it has now. Only an isolated machine needs them, and only addresses another
-    /// computer can have are kept. True when they are new; a [`Manager::refresh`] then brings the rules up to date.
+    /// computer can have are kept. A private address is another computer in every network but the server's, so the
+    /// server's word is not enough for one: only those the machine itself found or used for the server stay allowed.
+    /// True when they are new; a [`Manager::refresh`] then brings the rules up to date.
     pub fn learn_server_addresses(&self, told: &[String]) -> bool {
+        let state = self.state();
+        let own = |ip: &IpAddr| {
+            let ip = ip.to_string();
+            state.used_address == ip || state.server_addresses.contains(&ip)
+        };
         let mut told: Vec<String> = told
             .iter()
             .take(MAX_ADDRESSES_PER_HOST)
             .filter_map(|a| a.parse::<IpAddr>().ok())
             .filter(is_other_computer)
+            .filter(|ip| {
+                let take = !is_private(ip) || own(ip);
+                if !take {
+                    log::debug!(target: "lockdown", "the server names the private address {ip}, which this device has not used for it; not allowed");
+                }
+                take
+            })
             .map(|ip| ip.to_string())
             .collect();
         told.sort();
         told.dedup();
         told.truncate(MAX_TOLD_ADDRESSES);
-        let state = self.state();
         if told.is_empty() || !state.isolated || told == state.told_addresses {
             return false;
         }
@@ -679,6 +741,8 @@ impl Manager {
             server_ips = parsed(&previous.server_addresses);
             told = parsed(&previous.told_addresses);
         }
+        // The address in use stays allowed, also when a lookup or the server names others: they may be wrong, or early.
+        let used: Option<IpAddr> = previous.used_address.parse().ok();
         let mut extra: Vec<String> = Vec::new();
         let mut hosts: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut covered_v4: u128 = 0;
@@ -764,13 +828,14 @@ impl Manager {
             );
             extra.truncate(MAX_ALLOW_ADDRESSES);
         }
-        let mut addresses: Vec<String> = server_ips.iter().chain(&told).map(|ip| ip.to_string()).collect();
+        let mut addresses: Vec<String> = server_ips.iter().chain(&told).chain(&used).map(|ip| ip.to_string()).collect();
         addresses.extend(extra);
         addresses.sort();
         addresses.dedup();
         Targets {
             addresses,
             server_ips,
+            used,
             hosts,
             ignored,
         }
@@ -818,10 +883,14 @@ impl Manager {
     /// Isolates the machine. Blocking; call from a blocking thread.
     pub fn isolate(&self, permit: &SystemChange, request: &Request, self_initiated: bool) -> Result<(), IsolateError> {
         let _ops = self.ops();
-        let previous = self.state();
+        let mut previous = self.state();
         if previous.isolated {
             return Ok(());
         }
+        previous.used_address = match self.server_at().filter(is_other_computer) {
+            Some(ip) => ip.to_string(),
+            None => String::new(),
+        };
         // A removed lockdown that was not reported yet belongs to the isolation that ended; this one starts afresh.
         self.gone.lock().unwrap_or_else(|e| e.into_inner()).take();
 
@@ -829,6 +898,7 @@ impl Manager {
         let Targets {
             addresses,
             server_ips,
+            used,
             hosts,
             ignored,
         } = self.resolve_targets(request, &previous);
@@ -888,6 +958,7 @@ impl Manager {
         // 5. Prove the server is still reachable.
         let server: Vec<SocketAddr> = server_ips
             .iter()
+            .chain(&used)
             .map(|ip| SocketAddr::new(*ip, request.server_port))
             .collect();
         if !self.verify(&server) {
@@ -909,6 +980,7 @@ impl Manager {
             addresses,
             server_addresses: server_ips.iter().map(|ip| ip.to_string()).collect(),
             told_addresses: Vec::new(),
+            used_address: previous.used_address,
             awaiting_server: self_initiated,
             allow_dns: request.allow_dns,
             allow_dhcp: request.allow_dhcp,
@@ -977,6 +1049,7 @@ impl Manager {
         let Targets {
             addresses,
             server_ips,
+            used: _,
             hosts,
             ignored: _,
         } = self.resolve_targets(request, &before);
@@ -985,7 +1058,7 @@ impl Manager {
         if !state.isolated || state.since != before.since {
             return Ok(false);
         }
-        if state.told_addresses != before.told_addresses {
+        if state.told_addresses != before.told_addresses || state.used_address != before.used_address {
             // The server's addresses arrived in the meantime; the refresh that follows them has them in its rules.
             return Ok(false);
         }
@@ -1018,10 +1091,14 @@ impl Manager {
             }
             return Ok(false);
         }
+        let server_addresses: Vec<String> = server_ips.iter().map(|ip| ip.to_string()).collect();
         if unchanged {
-            if hosts != state.hosts {
-                // Same rules, but what each host name stands for is worth remembering for a later DNS failure.
-                self.update_state(|s| s.hosts = hosts)?;
+            if hosts != state.hosts || server_addresses != state.server_addresses {
+                // Same rules, but what each name stands for is worth remembering for a later DNS failure.
+                self.update_state(|s| {
+                    s.hosts = hosts;
+                    s.server_addresses = server_addresses;
+                })?;
             }
             return Ok(false);
         }
@@ -1034,7 +1111,7 @@ impl Manager {
         }
         self.update_state(|s| {
             s.addresses = addresses;
-            s.server_addresses = server_ips.iter().map(|ip| ip.to_string()).collect();
+            s.server_addresses = server_addresses;
             s.allow_dns = request.allow_dns;
             s.allow_dhcp = request.allow_dhcp;
             s.rule_format = RULE_FORMAT;
@@ -1089,6 +1166,7 @@ impl Manager {
         let Targets {
             mut addresses,
             server_ips,
+            used: _,
             hosts,
             ignored,
         } = self.resolve_targets(request, &state);
@@ -1817,6 +1895,147 @@ mod tests {
         manager.release(&permit()).expect("release");
         assert!(manager.server_addresses().is_empty(), "not isolated: the name is looked up");
         assert!(manager.state().told_addresses.is_empty());
+    }
+
+    /// The agent after a restart, where the server's name stands for `lookup` (empty: no DNS).
+    fn restarted(f: &Fixture, lookup: &[&str]) -> Manager {
+        let names = match lookup {
+            [] => vec![],
+            found => vec![("rmm.example.com", found.iter().map(|a| ip(a)).collect())],
+        };
+        Manager::new(
+            Box::new(f.fw.clone()),
+            Box::new(FakeResolver(names)),
+            Box::new(FakeProbe {
+                reachable: true,
+                seen: f.probed.clone(),
+            }),
+            f.dir.join("lockdown-backup.json"),
+            f.dir.join("lockdown-state.json"),
+        )
+    }
+
+    fn open(f: &Fixture, address: &str) -> bool {
+        !blocked_by_rules(f.fw.get().rules.as_ref().expect("rules"), address)
+    }
+
+    /// The server's address changes twice, the second time by mistake or too early: the address in use stays open until
+    /// the server has answered at another one. Then it closes.
+    #[test]
+    fn the_address_in_use_stays_open_until_the_server_answers_at_another() {
+        let f = fixture(true);
+        let told = |a: &str| vec![a.to_string()];
+        assert!(!f.manager.server_answered_at(ip("203.0.113.10")), "not isolated");
+        f.manager.isolate(&permit(), &request(), false).expect("isolate");
+
+        let manager = restarted(&f, &[]);
+        assert!(manager.learn_server_addresses(&told("203.0.113.77")));
+        assert_eq!(manager.refresh(&permit(), &request()), Ok(true));
+        assert!(open(&f, "203.0.113.10") && open(&f, "203.0.113.77"));
+        assert!(manager.server_answered_at(ip("203.0.113.77")), "the server moved there");
+        assert!(!manager.server_answered_at(ip("203.0.113.77")), "known already");
+        let _ = manager.refresh(&permit(), &request()).expect("refresh");
+
+        // The name now stands for an address where the server is not.
+        assert!(manager.learn_server_addresses(&told("203.0.113.99")));
+        assert_eq!(manager.refresh(&permit(), &request()), Ok(true));
+        assert!(open(&f, "203.0.113.77"), "the address in use was closed");
+        assert!(open(&f, "203.0.113.99"));
+
+        // Neither another change nor a restart closes it. The wrong address goes.
+        assert!(manager.learn_server_addresses(&told("203.0.113.100")));
+        assert_eq!(manager.refresh(&permit(), &request()), Ok(true));
+        assert!(open(&f, "203.0.113.77") && open(&f, "203.0.113.100") && !open(&f, "203.0.113.99"));
+        let manager = restarted(&f, &[]);
+        assert_eq!(manager.startup(&permit(), &request()), StartupOutcome::Reapplied);
+        assert_eq!(manager.server_addresses().first(), Some(&ip("203.0.113.77")), "tried first");
+        assert_eq!(manager.refresh(&permit(), &request()), Ok(false), "nothing new");
+        assert!(open(&f, "203.0.113.77"));
+
+        // The server answers at the new address.
+        assert!(manager.server_answered_at(ip("203.0.113.100")));
+        assert_eq!(manager.refresh(&permit(), &request()), Ok(true));
+        assert!(open(&f, "203.0.113.100") && !open(&f, "203.0.113.77"));
+
+        // The same with DNS: the lookup is right about the future, or wrong.
+        let manager = restarted(&f, &["203.0.113.55"]);
+        assert_eq!(manager.refresh(&permit(), &request()), Ok(true));
+        assert!(open(&f, "203.0.113.55") && open(&f, "203.0.113.100"));
+        assert!(!open(&f, "203.0.113.10"), "neither used nor found any more");
+        assert!(manager.server_answered_at(ip("203.0.113.55")));
+        assert_eq!(manager.refresh(&permit(), &request()), Ok(true));
+        assert!(open(&f, "203.0.113.55") && !open(&f, "203.0.113.100"));
+    }
+
+    /// A lookup that finds the address in use beside the known ones changes no rule, but it counts when DNS is gone later.
+    #[test]
+    fn a_lookup_that_finds_the_address_in_use_is_remembered() {
+        let f = fixture(true);
+        f.manager.isolate(&permit(), &request(), false).expect("isolate");
+        let manager = restarted(&f, &["203.0.113.10", "2001:db8::10", "203.0.113.77"]);
+        assert!(manager.server_answered_at(ip("203.0.113.77")));
+        manager.update_state(|s| s.addresses.push("203.0.113.77".into())).expect("state");
+        manager.update_state(|s| s.addresses.sort()).expect("state");
+        assert_eq!(manager.refresh(&permit(), &request()), Ok(false));
+        let manager = restarted(&f, &[]);
+        assert!(manager.server_answered_at(ip("203.0.113.10")));
+        manager.refresh(&permit(), &request()).expect("refresh");
+        assert!(manager.state().addresses.contains(&"203.0.113.77".to_string()));
+    }
+
+    /// The server names a private address, which in this device's network is some other computer.
+    #[test]
+    fn a_private_address_the_server_names_is_not_allowed() {
+        let f = fixture(true);
+        f.manager.isolate(&permit(), &request(), false).expect("isolate");
+        let manager = restarted(&f, &[]);
+        let private = ["192.168.1.20", "172.16.0.9", "100.64.3.4", "fd00::5", "::ffff:10.9.9.9"];
+        let list = |more: &[&str]| private.iter().chain(more).map(|a| a.to_string()).collect::<Vec<_>>();
+        assert!(!manager.learn_server_addresses(&list(&[])), "nothing to learn");
+        assert!(manager.learn_server_addresses(&list(&["203.0.113.77"])));
+        assert_eq!(manager.refresh(&permit(), &request()), Ok(true));
+        assert!(open(&f, "203.0.113.77"));
+        for a in private {
+            assert!(!open(&f, a), "{a} was opened");
+            assert!(!manager.server_addresses().contains(&ip(a)), "{a} would be tried");
+        }
+    }
+
+    /// A server with private addresses: the device found one and was connected at another before it was isolated. Both
+    /// keep working without DNS and after a restart, whatever the server says; a third one does not count.
+    #[test]
+    fn a_server_with_a_private_address_stays_reachable() {
+        let f = fixture(true);
+        let manager = restarted(&f, &["192.168.7.20"]);
+        assert!(!manager.server_answered_at(ip("192.168.7.21")));
+        manager.isolate(&permit(), &request(), false).expect("isolate");
+        assert!(
+            f.probed.lock().expect("probed").iter().any(|a| a.ip() == ip("192.168.7.21")),
+            "the address in use counts when the agent checks that the server can be reached"
+        );
+        let all = ["192.168.7.20", "192.168.7.21", "192.168.7.99"].map(String::from);
+        for manager in [restarted(&f, &[]), restarted(&f, &[])] {
+            assert_eq!(manager.startup(&permit(), &request()), StartupOutcome::Reapplied);
+            manager.learn_server_addresses(&all);
+            manager.refresh(&permit(), &request()).expect("refresh");
+            assert!(open(&f, "192.168.7.20") && open(&f, "192.168.7.21") && !open(&f, "192.168.7.99"));
+            assert_eq!(manager.server_addresses(), vec![ip("192.168.7.21"), ip("192.168.7.20")]);
+        }
+    }
+
+    /// An address counts as in use only while the connection is up when the device is isolated.
+    #[test]
+    fn the_address_of_a_connection_that_ended_is_not_in_use() {
+        let f = fixture(true);
+        let manager = restarted(&f, &["203.0.113.10"]);
+        manager.server_answered_at(ip("192.168.7.21"));
+        manager.server_gone();
+        manager.isolate(&permit(), &request(), false).expect("isolate");
+        assert!(!open(&f, "192.168.7.21"));
+        manager.release(&permit()).expect("release");
+        manager.server_answered_at(ip("127.0.0.1"));
+        manager.isolate(&permit(), &request(), false).expect("isolate");
+        assert_eq!(manager.state().used_address, "", "a server on this computer needs no rule");
     }
 
     #[test]

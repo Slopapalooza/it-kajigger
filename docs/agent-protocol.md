@@ -913,10 +913,21 @@ When the lockdown blocks DNS, the agent cannot see that the server's address cha
 connected, the server therefore looks up its own name and sends the addresses in a `state` message
 (`{ "type": "state", "server_addresses": ["203.0.113.10"] }`): at a heartbeat, every 15 minutes, and only to an agent
 that uses that name. The agent keeps up to 8 of them (no loopback, link-local, or multicast address) and allows them
-next to the ones it had, but only as long as its own lookup of the name gives nothing. A server whose address changes
-while an isolated device is not connected cannot be found by that device until it can look the name up. Agents up to
-0.1.43 ignore the message, and they find the server only by name: with `allow_dns` off, put DNS servers they can use on
-the allow list, or an isolated agent does not come back after its connection ends.
+next to those its own lookup found last, but only as long as a lookup of the name gives nothing. A new list replaces the
+one before.
+
+The address in use stays allowed, and is tried first, whatever a lookup or the server says: the end of the connection
+on which the server last welcomed the agent, over https with a certificate valid for its name. It closes once the server
+has welcomed the agent at another address, unless a lookup or the server still names it.
+
+A private address (RFC 1918, 100.64.0.0/10, or fc00::/7) is another computer in every network but the server's. The agent
+takes one from the message only when its own lookup found it or it is the address in use. A device isolated in the
+server's own network therefore keeps working at the server's private address, also after a restart.
+
+Two changes of address leave an isolated device without a way to the server until it can look the name up: one while the
+device is not connected, and one to a new private address. With `allow_dns` off, put DNS servers the devices can use on
+the allow list, or release them before such a change. Agents up to 0.1.43 ignore the message, and they find the server
+only by name: they need those DNS servers, or an isolated agent does not come back after its connection ends.
 
 Lockdown state survives reboots: the agent re-applies it at startup before connecting, whatever the firewall shows,
 and reports `Device isolation re-applied at startup` (severity `warning`), followed by the ignored allow-list

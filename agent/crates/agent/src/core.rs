@@ -885,6 +885,14 @@ impl Core {
         true
     }
 
+    /// The server welcomed this device on a connection to `address`.
+    pub fn on_server_answered(self: &Arc<Self>, address: std::net::IpAddr) {
+        if self.lockdown.server_answered_at(address) {
+            let core = self.clone();
+            tokio::spawn(async move { core.refresh_lockdown().await });
+        }
+    }
+
     /// Takes the server's current addresses from a `state` message, for reaching it again without DNS.
     pub async fn on_server_addresses(&self, told: &[String]) {
         if self.lockdown.learn_server_addresses(told) {

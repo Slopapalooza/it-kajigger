@@ -154,6 +154,9 @@ async fn connect(core: &Core, key: &Secret) -> Result<Socket, ConnectError> {
         }
         log::info!(target: "session", "the server did not answer at its known addresses; looking its name up");
     }
+    if crate::net::never_resolves(config.server.host()) {
+        return Err(other(format!("{} is not the name of a computer", config.server.host())));
+    }
     let attempt = tokio_tungstenite::connect_async_tls_with_config(request, Some(ws_config), true, Some(connector));
     match tokio::time::timeout_at(deadline, attempt).await {
         Err(_) => Err(other("connecting timed out".to_string())),
@@ -364,6 +367,7 @@ pub async fn run(core: Arc<Core>) {
                 core.set_connected(true);
                 let end = connection(&core, socket).await;
                 core.set_connected(false);
+                core.lockdown.server_gone();
                 // A reconnect the relay asked for on this connection is done by this end, whatever ended it.
                 core.jit.relay.connection_ended();
                 // A session that failed right after a move may send the agent back to its previous address.
@@ -524,6 +528,16 @@ async fn send_outbox(core: &Core, socket: &mut Socket) -> Result<(), String> {
     }
 }
 
+/// The address of the machine at the other end.
+fn peer_address(socket: &Socket) -> Option<IpAddr> {
+    let stream = match socket.get_ref() {
+        MaybeTlsStream::Plain(stream) => stream,
+        MaybeTlsStream::Rustls(tls) => tls.get_ref().0,
+        _ => return None,
+    };
+    stream.peer_addr().ok().map(|a| a.ip())
+}
+
 async fn connection(core: &Arc<Core>, mut socket: Socket) -> SessionEnd {
     let mut welcomed = false;
     let mut welcomed_at: Option<Instant> = None;
@@ -628,6 +642,9 @@ async fn connection(core: &Arc<Core>, mut socket: Socket) -> SessionEnd {
                         if first {
                             // A move to this address is complete.
                             crate::relocate::session_welcomed(core, &connected_to);
+                            if let Some(address) = peer_address(&socket) {
+                                core.on_server_answered(address);
+                            }
                             // Releases held back and heartbeats sent on an earlier connection say nothing here.
                             core.release_gate().reset();
                             spawn_heartbeat(core);
@@ -1266,6 +1283,37 @@ INJECTED","x":1}"#;
             .expect("present");
         assert_eq!(stored.server.as_str(), new_url);
         assert!(stored.previous_server.is_none());
+        testing::cleanup(&core);
+    }
+
+    /// The lockdown knows where the server is from its welcome to the end of the session.
+    #[tokio::test]
+    async fn a_session_notes_where_the_server_answered() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let core = testing::core(true);
+        core.update_config(|c| {
+            c.server = crate::config::ServerUrl::parse(&format!("http://127.0.0.1:{port}")).expect("url");
+            c.device_id = Some(42);
+            c.device_key = Some(Secret::new(format!("kjd_42_{}", "k".repeat(43))));
+        });
+        let server = tokio::spawn(welcome_one(listener));
+        let session = tokio::spawn(run(core.clone()));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while core.lockdown.server_at().is_none() {
+            assert!(Instant::now() < deadline, "the address was not noted");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(core.lockdown.server_at(), Some(IpAddr::from([127, 0, 0, 1])));
+        assert!(core.is_approved(), "noted before the welcome");
+        core.stop.cancel();
+        for task in [server, tokio::spawn(async move { session.await.map(|()| Value::Null).expect("join") })] {
+            tokio::time::timeout(Duration::from_secs(30), task)
+                .await
+                .expect("the session ends")
+                .expect("join");
+        }
+        assert_eq!(core.lockdown.server_at(), None);
         testing::cleanup(&core);
     }
 
